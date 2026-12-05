@@ -113,394 +113,90 @@ impl GpuBackend {
                 )
                 .map(GpuBboxResult::Stats),
             (
-                GpuBboxBands::Dem {
-                    cache_key,
-                    src,
-                    algorithm,
-                    dx_m,
-                    dy_m,
-                },
-                GpuBboxOutput::StyledLut {
-                    style,
-                    rgb_lut,
-                    return_mask,
-                },
-            ) => self
-                .try_render_bbox_dem_with_lut(
-                    *cache_key,
-                    coords,
-                    src,
-                    DemTileParams {
-                        algorithm: *algorithm,
-                        pixel_size_x_m: *dx_m,
-                        pixel_size_y_m: *dy_m,
-                    },
-                    StyledOutput {
-                        style,
-                        rgb_lut,
-                        return_mask: *return_mask,
-                    },
-                )
-                .map(GpuBboxResult::Bytes),
+                GpuBboxBands::Dem { .. } | GpuBboxBands::DemFromExpr { .. },
+                out,
+            ) => {
+                let (input, dem) = match bands {
+                    GpuBboxBands::Dem { cache_key, src, algorithm, dx_m, dy_m } => (
+                        super::dem_terrain::DemInput::Single { cache_key: *cache_key, src },
+                        DemTileParams { algorithm: *algorithm, pixel_size_x_m: *dx_m, pixel_size_y_m: *dy_m },
+                    ),
+                    GpuBboxBands::DemFromExpr { cache_key, srcs, prog, algorithm, dx_m, dy_m } => (
+                        super::dem_terrain::DemInput::Expr(ExprBands { cache_key: *cache_key, srcs, prog }),
+                        DemTileParams { algorithm: *algorithm, pixel_size_x_m: *dx_m, pixel_size_y_m: *dy_m },
+                    ),
+                    _ => unreachable!(),
+                };
+                match out {
+                    GpuBboxOutput::StyledLut { style, rgb_lut, return_mask } => self
+                        .try_render_bbox_dem_styled(
+                            input,
+                            coords,
+                            dem,
+                            StyledDemOutput {
+                                styled: StyledOutput { style, rgb_lut, return_mask: *return_mask },
+                                color_formula: None,
+                            },
+                        )
+                        .map(GpuBboxResult::Bytes),
+                    GpuBboxOutput::StyledShadedRelief { style, rgb_lut, color_formula, return_mask } => self
+                        .try_render_bbox_dem_styled(
+                            input,
+                            coords,
+                            dem,
+                            StyledDemOutput {
+                                styled: StyledOutput { style, rgb_lut, return_mask: *return_mask },
+                                color_formula: *color_formula,
+                            },
+                        )
+                        .map(GpuBboxResult::Bytes),
+                    GpuBboxOutput::ShadedReliefF32 { style, rgb_lut } => self
+                        .try_render_bbox_dem_shaded_relief_f32_input(input, coords, dem, style, rgb_lut)
+                        .map(GpuBboxResult::Bytes),
+                    GpuBboxOutput::F32 { resample } => self
+                        .try_render_bbox_dem_f32_input(input, coords, dem, *resample)
+                        .map(GpuBboxResult::Bytes),
+                    GpuBboxOutput::Stats { resample, num_bins, hist_range, percentiles } => self
+                        .try_render_bbox_dem_stats_input(
+                            input,
+                            coords,
+                            dem,
+                            BboxStatsSpec { resample: *resample, num_bins: *num_bins, hist_range: *hist_range, percentiles },
+                        )
+                        .map(GpuBboxResult::Stats),
+                    _ => None,
+                }
+            }
             (
-                GpuBboxBands::Dem {
-                    cache_key,
-                    src,
-                    algorithm,
-                    dx_m,
-                    dy_m,
-                },
-                GpuBboxOutput::StyledShadedRelief {
-                    style,
-                    rgb_lut,
-                    color_formula,
-                    return_mask,
-                },
-            ) => self
-                .try_render_bbox_dem_shaded_relief(
-                    *cache_key,
-                    coords,
-                    src,
-                    DemTileParams {
-                        algorithm: *algorithm,
-                        pixel_size_x_m: *dx_m,
-                        pixel_size_y_m: *dy_m,
-                    },
-                    StyledDemOutput {
-                        styled: StyledOutput {
-                            style,
-                            rgb_lut,
-                            return_mask: *return_mask,
-                        },
-                        color_formula: *color_formula,
-                    },
-                )
-                .map(GpuBboxResult::Bytes),
-            (
-                GpuBboxBands::Dem {
-                    cache_key,
-                    src,
-                    algorithm,
-                    dx_m,
-                    dy_m,
-                },
-                GpuBboxOutput::ShadedReliefF32 { style, rgb_lut },
-            ) => self
-                .try_render_bbox_dem_shaded_relief_f32(
-                    *cache_key,
-                    coords,
-                    src,
-                    DemTileParams {
-                        algorithm: *algorithm,
-                        pixel_size_x_m: *dx_m,
-                        pixel_size_y_m: *dy_m,
-                    },
-                    style,
-                    rgb_lut,
-                )
-                .map(GpuBboxResult::Bytes),
-            (
-                GpuBboxBands::Dem {
-                    cache_key,
-                    src,
-                    algorithm,
-                    dx_m,
-                    dy_m,
-                },
-                GpuBboxOutput::F32 { resample },
-            ) => self
-                .try_render_bbox_dem_f32(
-                    *cache_key,
-                    coords,
-                    src,
-                    DemTileParams {
-                        algorithm: *algorithm,
-                        pixel_size_x_m: *dx_m,
-                        pixel_size_y_m: *dy_m,
-                    },
-                    *resample,
-                )
-                .map(GpuBboxResult::Bytes),
-            (
-                GpuBboxBands::Dem {
-                    cache_key,
-                    src,
-                    algorithm,
-                    dx_m,
-                    dy_m,
-                },
-                GpuBboxOutput::Stats {
-                    resample,
-                    num_bins,
-                    hist_range,
-                    percentiles,
-                },
-            ) => self
-                .try_render_bbox_dem_stats(
-                    *cache_key,
-                    coords,
-                    src,
-                    DemTileParams {
-                        algorithm: *algorithm,
-                        pixel_size_x_m: *dx_m,
-                        pixel_size_y_m: *dy_m,
-                    },
-                    BboxStatsSpec {
-                        resample: *resample,
-                        num_bins: *num_bins,
-                        hist_range: *hist_range,
-                        percentiles,
-                    },
-                )
-                .map(GpuBboxResult::Stats),
-            (
-                GpuBboxBands::DemFromExpr {
-                    cache_key,
-                    srcs,
-                    prog,
-                    algorithm,
-                    dx_m,
-                    dy_m,
-                },
-                GpuBboxOutput::StyledLut {
-                    style,
-                    rgb_lut,
-                    return_mask,
-                },
-            ) => self
-                .try_render_bbox_dem_from_expr_with_lut(
-                    coords,
-                    ExprBands {
-                        cache_key: *cache_key,
-                        srcs,
-                        prog,
-                    },
-                    DemTileParams {
-                        algorithm: *algorithm,
-                        pixel_size_x_m: *dx_m,
-                        pixel_size_y_m: *dy_m,
-                    },
-                    StyledDemOutput {
-                        styled: StyledOutput {
-                            style,
-                            rgb_lut,
-                            return_mask: *return_mask,
-                        },
-                        color_formula: None,
-                    },
-                )
-                .map(GpuBboxResult::Bytes),
-            (
-                GpuBboxBands::DemFromExpr {
-                    cache_key,
-                    srcs,
-                    prog,
-                    algorithm,
-                    dx_m,
-                    dy_m,
-                },
-                GpuBboxOutput::StyledShadedRelief {
-                    style,
-                    rgb_lut,
-                    color_formula,
-                    return_mask,
-                },
-            ) => self
-                .try_render_bbox_dem_from_expr_with_lut(
-                    coords,
-                    ExprBands {
-                        cache_key: *cache_key,
-                        srcs,
-                        prog,
-                    },
-                    DemTileParams {
-                        algorithm: *algorithm,
-                        pixel_size_x_m: *dx_m,
-                        pixel_size_y_m: *dy_m,
-                    },
-                    StyledDemOutput {
-                        styled: StyledOutput {
-                            style,
-                            rgb_lut,
-                            return_mask: *return_mask,
-                        },
-                        color_formula: *color_formula,
-                    },
-                )
-                .map(GpuBboxResult::Bytes),
-            (
-                GpuBboxBands::DemFromExpr {
-                    cache_key,
-                    srcs,
-                    prog,
-                    algorithm,
-                    dx_m,
-                    dy_m,
-                },
-                GpuBboxOutput::ShadedReliefF32 { style, rgb_lut },
-            ) => self
-                .try_render_bbox_dem_from_expr_shaded_relief_f32(
-                    coords,
-                    ExprBands {
-                        cache_key: *cache_key,
-                        srcs,
-                        prog,
-                    },
-                    DemTileParams {
-                        algorithm: *algorithm,
-                        pixel_size_x_m: *dx_m,
-                        pixel_size_y_m: *dy_m,
-                    },
-                    style,
-                    rgb_lut,
-                )
-                .map(GpuBboxResult::Bytes),
-            (
-                GpuBboxBands::DemFromExpr {
-                    cache_key,
-                    srcs,
-                    prog,
-                    algorithm,
-                    dx_m,
-                    dy_m,
-                },
-                GpuBboxOutput::F32 { resample },
-            ) => self
-                .try_render_bbox_dem_from_expr_f32(
-                    coords,
-                    ExprBands {
-                        cache_key: *cache_key,
-                        srcs,
-                        prog,
-                    },
-                    DemTileParams {
-                        algorithm: *algorithm,
-                        pixel_size_x_m: *dx_m,
-                        pixel_size_y_m: *dy_m,
-                    },
-                    *resample,
-                )
-                .map(GpuBboxResult::Bytes),
-            (
-                GpuBboxBands::DemFromExpr {
-                    cache_key,
-                    srcs,
-                    prog,
-                    algorithm,
-                    dx_m,
-                    dy_m,
-                },
-                GpuBboxOutput::Stats {
-                    resample,
-                    num_bins,
-                    hist_range,
-                    percentiles,
-                },
-            ) => self
-                .try_render_bbox_dem_from_expr_stats(
-                    coords,
-                    ExprBands {
-                        cache_key: *cache_key,
-                        srcs,
-                        prog,
-                    },
-                    DemTileParams {
-                        algorithm: *algorithm,
-                        pixel_size_x_m: *dx_m,
-                        pixel_size_y_m: *dy_m,
-                    },
-                    BboxStatsSpec {
-                        resample: *resample,
-                        num_bins: *num_bins,
-                        hist_range: *hist_range,
-                        percentiles,
-                    },
-                )
-                .map(GpuBboxResult::Stats),
-            (
-                GpuBboxBands::Terrain {
-                    cache_key,
-                    src,
-                    algorithm,
-                },
-                GpuBboxOutput::StyledTerrain {
-                    resample,
-                    format,
-                    return_mask,
-                },
-            ) => self
-                .try_render_bbox_terrain(
-                    *cache_key,
-                    coords,
-                    src,
-                    TerrainOutputParams {
-                        algorithm: *algorithm,
-                        resample: *resample,
-                        format: *format,
-                    },
-                    *return_mask,
-                )
-                .map(GpuBboxResult::Bytes),
-            (
-                GpuBboxBands::Terrain {
-                    cache_key,
-                    src,
-                    algorithm,
-                },
-                GpuBboxOutput::F32 { resample },
-            ) => self
-                .try_render_bbox_terrain_f32(
-                    *cache_key, coords, src, *algorithm, *resample,
-                )
-                .map(GpuBboxResult::Bytes),
-            (
-                GpuBboxBands::TerrainFromExpr {
-                    cache_key,
-                    srcs,
-                    prog,
-                    algorithm,
-                },
-                GpuBboxOutput::StyledTerrain {
-                    resample,
-                    format,
-                    return_mask,
-                },
-            ) => self
-                .try_render_bbox_terrain_from_expr(
-                    coords,
-                    ExprBands {
-                        cache_key: *cache_key,
-                        srcs,
-                        prog,
-                    },
-                    TerrainOutputParams {
-                        algorithm: *algorithm,
-                        resample: *resample,
-                        format: *format,
-                    },
-                    *return_mask,
-                )
-                .map(GpuBboxResult::Bytes),
-            (
-                GpuBboxBands::TerrainFromExpr {
-                    cache_key,
-                    srcs,
-                    prog,
-                    algorithm,
-                },
-                GpuBboxOutput::F32 { resample },
-            ) => self
-                .try_render_bbox_terrain_from_expr_f32(
-                    coords,
-                    ExprBands {
-                        cache_key: *cache_key,
-                        srcs,
-                        prog,
-                    },
-                    *algorithm,
-                    *resample,
-                )
-                .map(GpuBboxResult::Bytes),
+                GpuBboxBands::Terrain { .. } | GpuBboxBands::TerrainFromExpr { .. },
+                out,
+            ) => {
+                let (input, algorithm) = match bands {
+                    GpuBboxBands::Terrain { cache_key, src, algorithm } => (
+                        super::dem_terrain::DemInput::Single { cache_key: *cache_key, src },
+                        *algorithm,
+                    ),
+                    GpuBboxBands::TerrainFromExpr { cache_key, srcs, prog, algorithm } => (
+                        super::dem_terrain::DemInput::Expr(ExprBands { cache_key: *cache_key, srcs, prog }),
+                        *algorithm,
+                    ),
+                    _ => unreachable!(),
+                };
+                match out {
+                    GpuBboxOutput::StyledTerrain { resample, format, return_mask } => self
+                        .try_render_bbox_terrain_input(
+                            input,
+                            coords,
+                            TerrainOutputParams { algorithm, resample: *resample, format: *format },
+                            *return_mask,
+                        )
+                        .map(GpuBboxResult::Bytes),
+                    GpuBboxOutput::F32 { resample } => self
+                        .try_render_bbox_terrain_f32_input(input, coords, algorithm, *resample)
+                        .map(GpuBboxResult::Bytes),
+                    _ => None,
+                }
+            }
             (
                 GpuBboxBands::Spectral {
                     cache_key,

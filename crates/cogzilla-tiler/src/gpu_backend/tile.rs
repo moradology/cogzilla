@@ -148,6 +148,34 @@ impl GpuBackend {
             .await
     }
 
+    async fn try_render_dem_input<const N: usize>(
+        &self,
+        input: super::dem_terrain::DemInput<'_>,
+        plan: &CoordPlan<N>,
+        dem: DemTileParams,
+        style: &SingleBandStyle,
+    ) -> Option<Bytes> {
+        let coords = BboxCoordSource::from_coord_plan(plan);
+        let (active, _guard) = self.enter_in_flight();
+        let styled = StyledOutput {
+            style,
+            rgb_lut: &style.colormap.lut().rgb,
+            return_mask: true,
+        };
+        let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_dem_input(
+            input,
+            coords,
+            dem,
+            StyledDemOutput {
+                styled,
+                color_formula: None,
+            },
+            active,
+        )?;
+        self.submit_styled_async(job, out_kind, (dst_w, dst_h), styled)
+            .await
+    }
+
     /// Attempt GPU-accelerated DEM Horn 3×3 tile rendering (non-blocking async coalesced).
     /// Pass `source_id = None` for derived planes (e.g. band-math outputs) that have no
     /// `(cog_id, ifd_idx, band0)` slab-cache identity.
@@ -159,28 +187,10 @@ impl GpuBackend {
         dem: DemTileParams,
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
-        let coords = BboxCoordSource::from_coord_plan(plan);
-        let (active, _guard) = self.enter_in_flight();
-        let styled = StyledOutput {
-            style,
-            rgb_lut: &style.colormap.lut().rgb,
-            return_mask: true,
-        };
         let cache_key = source_id.and_then(|id| {
             source_slab_key(id.cog_id, id.ifd_idx, DecodeMask::Apply, id.band0, src)
         });
-        let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_dem(
-            cache_key,
-            coords,
-            src,
-            dem,
-            StyledDemOutput {
-                styled,
-                color_formula: None,
-            },
-            active,
-        )?;
-        self.submit_styled_async(job, out_kind, (dst_w, dst_h), styled)
+        self.try_render_dem_input(super::dem_terrain::DemInput::Single { cache_key, src }, plan, dem, style)
             .await
     }
 
@@ -194,28 +204,25 @@ impl GpuBackend {
         dem: DemTileParams,
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
+        self.try_render_dem_input(
+            super::dem_terrain::DemInput::Expr(ExprBands { cache_key, srcs, prog }),
+            plan,
+            dem,
+            style,
+        )
+        .await
+    }
+
+    async fn try_render_terrain_input<const N: usize>(
+        &self,
+        input: super::dem_terrain::DemInput<'_>,
+        plan: &CoordPlan<N>,
+        terrain: TerrainOutputParams,
+    ) -> Option<Bytes> {
         let coords = BboxCoordSource::from_coord_plan(plan);
         let (active, _guard) = self.enter_in_flight();
-        let styled = StyledOutput {
-            style,
-            rgb_lut: &style.colormap.lut().rgb,
-            return_mask: true,
-        };
-        let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_dem_from_expr(
-            coords,
-            ExprBands {
-                cache_key,
-                srcs,
-                prog,
-            },
-            dem,
-            StyledDemOutput {
-                styled,
-                color_formula: None,
-            },
-            active,
-        )?;
-        self.submit_styled_async(job, out_kind, (dst_w, dst_h), styled)
+        let (job, dst_w, dst_h) = self.prepare_bbox_terrain_input(input, coords, terrain, active)?;
+        self.submit_rgba_async(job, dst_w, dst_h, terrain.format, true)
             .await
     }
 
@@ -229,14 +236,10 @@ impl GpuBackend {
         src: &BandSource<'_>,
         terrain: TerrainOutputParams,
     ) -> Option<Bytes> {
-        let coords = BboxCoordSource::from_coord_plan(plan);
-        let (active, _guard) = self.enter_in_flight();
         let cache_key = source_id.and_then(|id| {
             source_slab_key(id.cog_id, id.ifd_idx, DecodeMask::Apply, id.band0, src)
         });
-        let (job, dst_w, dst_h) =
-            self.prepare_bbox_terrain(cache_key, coords, src, terrain, active)?;
-        self.submit_rgba_async(job, dst_w, dst_h, terrain.format, true)
+        self.try_render_terrain_input(super::dem_terrain::DemInput::Single { cache_key, src }, plan, terrain)
             .await
     }
 
@@ -249,20 +252,12 @@ impl GpuBackend {
         prog: &ExprProgram,
         terrain: TerrainOutputParams,
     ) -> Option<Bytes> {
-        let coords = BboxCoordSource::from_coord_plan(plan);
-        let (active, _guard) = self.enter_in_flight();
-        let (job, dst_w, dst_h) = self.prepare_bbox_terrain_from_expr(
-            coords,
-            ExprBands {
-                cache_key,
-                srcs,
-                prog,
-            },
+        self.try_render_terrain_input(
+            super::dem_terrain::DemInput::Expr(ExprBands { cache_key, srcs, prog }),
+            plan,
             terrain,
-            active,
-        )?;
-        self.submit_rgba_async(job, dst_w, dst_h, terrain.format, true)
-            .await
+        )
+        .await
     }
 
     pub async fn try_render_spectral<const N: usize>(

@@ -8,7 +8,7 @@ use cogzilla_kernel::{BandSource, ColormapName, DemAlgorithm, ResampleMode, Sing
 
 use super::*;
 
-enum DemInput<'a> {
+pub(super) enum DemInput<'a> {
     Single {
         cache_key: Option<SlabKey>,
         src: &'a BandSource<'a>,
@@ -121,7 +121,7 @@ impl GpuBackend {
         Some((job, dst_w, dst_h))
     }
 
-    fn prepare_bbox_dem_inner(
+    pub(super) fn prepare_bbox_dem_input(
         &self,
         input: DemInput<'_>,
         coords: BboxCoordSource<'_>,
@@ -174,79 +174,20 @@ impl GpuBackend {
         Some((job, out_kind, dst_w, dst_h))
     }
 
-    pub(super) fn prepare_bbox_dem(
+    pub(super) fn try_render_bbox_dem_styled(
         &self,
-        cache_key: Option<SlabKey>,
+        input: DemInput<'_>,
         coords: BboxCoordSource<'_>,
-        src: &BandSource<'_>,
-        dem: DemTileParams,
-        out: StyledDemOutput<'_>,
-        active: usize,
-    ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
-        self.prepare_bbox_dem_inner(DemInput::Single { cache_key, src }, coords, dem, out, active)
-    }
-
-    pub(super) fn prepare_bbox_dem_from_expr(
-        &self,
-        coords: BboxCoordSource<'_>,
-        expr: ExprBands<'_>,
-        dem: DemTileParams,
-        out: StyledDemOutput<'_>,
-        active: usize,
-    ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
-        self.prepare_bbox_dem_inner(DemInput::Expr(expr), coords, dem, out, active)
-    }
-
-    /// DEM numpy-gradient GPU render with an explicit 256-entry RGB LUT (supporting `CustomColormap`
-    /// and zero-cost `ColorFormula` folding).
-    pub(super) fn try_render_bbox_dem_with_lut(
-        &self,
-        cache_key: Option<SlabKey>,
-        coords: BboxCoordSource<'_>,
-        src: &BandSource<'_>,
-        dem: DemTileParams,
-        out: StyledOutput<'_>,
-    ) -> Option<Bytes> {
-        self.try_render_bbox_dem_shaded_relief(
-            cache_key,
-            coords,
-            src,
-            dem,
-            StyledDemOutput {
-                styled: out,
-                color_formula: None,
-            },
-        )
-    }
-
-    pub(super) fn try_render_bbox_dem_shaded_relief(
-        &self,
-        cache_key: Option<SlabKey>,
-        coords: BboxCoordSource<'_>,
-        src: &BandSource<'_>,
         dem: DemTileParams,
         out: StyledDemOutput<'_>,
     ) -> Option<Bytes> {
         let (active, _guard) = self.enter_in_flight();
         let (job, out_kind, dst_w, dst_h) =
-            self.prepare_bbox_dem(cache_key, coords, src, dem, out, active)?;
+            self.prepare_bbox_dem_input(input, coords, dem, out, active)?;
         self.submit_styled(job, out_kind, (dst_w, dst_h), out.styled)
     }
 
-    pub(super) fn try_render_bbox_dem_from_expr_with_lut(
-        &self,
-        coords: BboxCoordSource<'_>,
-        expr: ExprBands<'_>,
-        dem: DemTileParams,
-        out: StyledDemOutput<'_>,
-    ) -> Option<Bytes> {
-        let (active, _guard) = self.enter_in_flight();
-        let (job, out_kind, dst_w, dst_h) =
-            self.prepare_bbox_dem_from_expr(coords, expr, dem, out, active)?;
-        self.submit_styled(job, out_kind, (dst_w, dst_h), out.styled)
-    }
-
-    fn try_render_bbox_dem_shaded_relief_f32_inner(
+    pub(super) fn try_render_bbox_dem_shaded_relief_f32_input(
         &self,
         input: DemInput<'_>,
         coords: BboxCoordSource<'_>,
@@ -284,42 +225,7 @@ impl GpuBackend {
         self.coalescer.submit(job).ok().map(Bytes::from)
     }
 
-    pub(super) fn try_render_bbox_dem_shaded_relief_f32(
-        &self,
-        cache_key: Option<SlabKey>,
-        coords: BboxCoordSource<'_>,
-        src: &BandSource<'_>,
-        dem: DemTileParams,
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-    ) -> Option<Bytes> {
-        self.try_render_bbox_dem_shaded_relief_f32_inner(
-            DemInput::Single { cache_key, src },
-            coords,
-            dem,
-            style,
-            rgb_lut,
-        )
-    }
-
-    pub(super) fn try_render_bbox_dem_from_expr_shaded_relief_f32(
-        &self,
-        coords: BboxCoordSource<'_>,
-        expr: ExprBands<'_>,
-        dem: DemTileParams,
-        style: &SingleBandStyle,
-        rgb_lut: &[[u8; 3]; 256],
-    ) -> Option<Bytes> {
-        self.try_render_bbox_dem_shaded_relief_f32_inner(
-            DemInput::Expr(expr),
-            coords,
-            dem,
-            style,
-            rgb_lut,
-        )
-    }
-
-    fn prepare_bbox_terrain_inner(
+    pub(super) fn prepare_bbox_terrain_input(
         &self,
         input: DemInput<'_>,
         coords: BboxCoordSource<'_>,
@@ -350,57 +256,20 @@ impl GpuBackend {
         )
     }
 
-    pub(super) fn prepare_bbox_terrain(
+    pub(super) fn try_render_bbox_terrain_input(
         &self,
-        cache_key: Option<SlabKey>,
+        input: DemInput<'_>,
         coords: BboxCoordSource<'_>,
-        src: &BandSource<'_>,
-        terrain: TerrainOutputParams,
-        active: usize,
-    ) -> Option<(CoalescedJob, usize, usize)> {
-        self.prepare_bbox_terrain_inner(DemInput::Single { cache_key, src }, coords, terrain, active)
-    }
-
-    pub(super) fn prepare_bbox_terrain_from_expr(
-        &self,
-        coords: BboxCoordSource<'_>,
-        expr: ExprBands<'_>,
-        terrain: TerrainOutputParams,
-        active: usize,
-    ) -> Option<(CoalescedJob, usize, usize)> {
-        self.prepare_bbox_terrain_inner(DemInput::Expr(expr), coords, terrain, active)
-    }
-
-    /// Attempt GPU-accelerated Terrarium / TerrainRGB / Contours rendering for `/cog/preview` & `/cog/bbox`
-    /// (sync, for `spawn_blocking` callers).
-    pub(super) fn try_render_bbox_terrain(
-        &self,
-        cache_key: Option<SlabKey>,
-        coords: BboxCoordSource<'_>,
-        src: &BandSource<'_>,
         terrain: TerrainOutputParams,
         return_mask: bool,
     ) -> Option<Bytes> {
         let (active, _guard) = self.enter_in_flight();
         let (job, dst_w, dst_h) =
-            self.prepare_bbox_terrain(cache_key, coords, src, terrain, active)?;
+            self.prepare_bbox_terrain_input(input, coords, terrain, active)?;
         self.submit_rgba(job, dst_w, dst_h, terrain.format, return_mask)
     }
 
-    pub(super) fn try_render_bbox_terrain_from_expr(
-        &self,
-        coords: BboxCoordSource<'_>,
-        expr: ExprBands<'_>,
-        terrain: TerrainOutputParams,
-        return_mask: bool,
-    ) -> Option<Bytes> {
-        let (active, _guard) = self.enter_in_flight();
-        let (job, dst_w, dst_h) =
-            self.prepare_bbox_terrain_from_expr(coords, expr, terrain, active)?;
-        self.submit_rgba(job, dst_w, dst_h, terrain.format, return_mask)
-    }
-
-    fn try_render_bbox_terrain_f32_inner(
+    pub(super) fn try_render_bbox_terrain_f32_input(
         &self,
         input: DemInput<'_>,
         coords: BboxCoordSource<'_>,
@@ -433,33 +302,7 @@ impl GpuBackend {
         self.coalescer.submit(job).ok().map(Bytes::from)
     }
 
-    pub(super) fn try_render_bbox_terrain_f32(
-        &self,
-        cache_key: Option<SlabKey>,
-        coords: BboxCoordSource<'_>,
-        src: &BandSource<'_>,
-        algorithm: DemAlgorithm,
-        resample: ResampleMode,
-    ) -> Option<Bytes> {
-        self.try_render_bbox_terrain_f32_inner(
-            DemInput::Single { cache_key, src },
-            coords,
-            algorithm,
-            resample,
-        )
-    }
-
-    pub(super) fn try_render_bbox_terrain_from_expr_f32(
-        &self,
-        coords: BboxCoordSource<'_>,
-        expr: ExprBands<'_>,
-        algorithm: DemAlgorithm,
-        resample: ResampleMode,
-    ) -> Option<Bytes> {
-        self.try_render_bbox_terrain_f32_inner(DemInput::Expr(expr), coords, algorithm, resample)
-    }
-
-    fn try_render_bbox_dem_f32_inner(
+    pub(super) fn try_render_bbox_dem_f32_input(
         &self,
         input: DemInput<'_>,
         coords: BboxCoordSource<'_>,
@@ -496,8 +339,89 @@ impl GpuBackend {
         self.coalescer.submit(job).ok().map(Bytes::from)
     }
 
-    /// Attempt GPU-accelerated raw `f32` DEM Horn 3×3 (`Hillshade` / `Slope` / `Aspect`)
-    /// evaluation for `.npy`, `.tif`, `.f32`, and mosaic routes.
+    #[cfg(test)]
+    pub(super) fn try_render_bbox_dem_with_lut(
+        &self,
+        cache_key: Option<SlabKey>,
+        coords: BboxCoordSource<'_>,
+        src: &BandSource<'_>,
+        dem: DemTileParams,
+        out: StyledOutput<'_>,
+    ) -> Option<Bytes> {
+        self.try_render_bbox_dem_styled(
+            DemInput::Single { cache_key, src },
+            coords,
+            dem,
+            StyledDemOutput { styled: out, color_formula: None },
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_render_bbox_dem_shaded_relief(
+        &self,
+        cache_key: Option<SlabKey>,
+        coords: BboxCoordSource<'_>,
+        src: &BandSource<'_>,
+        dem: DemTileParams,
+        out: StyledDemOutput<'_>,
+    ) -> Option<Bytes> {
+        self.try_render_bbox_dem_styled(DemInput::Single { cache_key, src }, coords, dem, out)
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_render_bbox_dem_shaded_relief_f32(
+        &self,
+        cache_key: Option<SlabKey>,
+        coords: BboxCoordSource<'_>,
+        src: &BandSource<'_>,
+        dem: DemTileParams,
+        style: &SingleBandStyle,
+        rgb_lut: &[[u8; 3]; 256],
+    ) -> Option<Bytes> {
+        self.try_render_bbox_dem_shaded_relief_f32_input(
+            DemInput::Single { cache_key, src },
+            coords,
+            dem,
+            style,
+            rgb_lut,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_render_bbox_terrain(
+        &self,
+        cache_key: Option<SlabKey>,
+        coords: BboxCoordSource<'_>,
+        src: &BandSource<'_>,
+        terrain: TerrainOutputParams,
+        return_mask: bool,
+    ) -> Option<Bytes> {
+        self.try_render_bbox_terrain_input(
+            DemInput::Single { cache_key, src },
+            coords,
+            terrain,
+            return_mask,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn try_render_bbox_terrain_f32(
+        &self,
+        cache_key: Option<SlabKey>,
+        coords: BboxCoordSource<'_>,
+        src: &BandSource<'_>,
+        algorithm: DemAlgorithm,
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        self.try_render_bbox_terrain_f32_input(
+            DemInput::Single { cache_key, src },
+            coords,
+            algorithm,
+            resample,
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn try_render_bbox_dem_f32(
         &self,
         cache_key: Option<SlabKey>,
@@ -506,21 +430,11 @@ impl GpuBackend {
         dem: DemTileParams,
         resample: ResampleMode,
     ) -> Option<Bytes> {
-        self.try_render_bbox_dem_f32_inner(
+        self.try_render_bbox_dem_f32_input(
             DemInput::Single { cache_key, src },
             coords,
             dem,
             resample,
         )
-    }
-
-    pub(super) fn try_render_bbox_dem_from_expr_f32(
-        &self,
-        coords: BboxCoordSource<'_>,
-        expr: ExprBands<'_>,
-        dem: DemTileParams,
-        resample: ResampleMode,
-    ) -> Option<Bytes> {
-        self.try_render_bbox_dem_f32_inner(DemInput::Expr(expr), coords, dem, resample)
     }
 }
