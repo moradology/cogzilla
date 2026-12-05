@@ -231,10 +231,10 @@ mod tests {
     use crate::tile_cache::CachedTile;
     use http_body_util::BodyExt;
     use hyper::header::{ALLOW, CACHE_CONTROL, CONTENT_LENGTH, ETAG};
-    use serde_json::{Value, json};
-    use std::path::PathBuf;
+    use serde_json::Value;
+    use super::super::test_fixtures::{make_temp_dir, write_geo_zarr_v3_grid};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
 
     async fn send_router_zarr(
         engine: &Arc<TileEngine>,
@@ -256,75 +256,8 @@ mod tests {
         handle_request(Arc::clone(engine), req).await.unwrap()
     }
 
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn make_temp_dir(tag: &str) -> TempDirGuard {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "cogzilla_zarr_routes_test_{}_{}_{}",
-            std::process::id(),
-            tag,
-            id
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        TempDirGuard(dir)
-    }
-
     fn write_minimal_zarr_v3(dir: &std::path::Path) -> String {
-        std::fs::create_dir_all(dir.join("x/c")).unwrap();
-        std::fs::create_dir_all(dir.join("y/c")).unwrap();
-        std::fs::create_dir_all(dir.join("band/c/0")).unwrap();
-        let xs: [f64; 2] = [0.5, 1.5];
-        let ys: [f64; 2] = [1.5, 0.5];
-        let vals: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
-        let root = json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {"crs": "EPSG:4326"},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "x": {
-                        "zarr_format": 3, "node_type": "array", "shape": [2],
-                        "data_type": "float64",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "fill_value": "NaN",
-                        "dimension_names": ["x"],
-                        "attributes": {}
-                    },
-                    "y": {
-                        "zarr_format": 3, "node_type": "array", "shape": [2],
-                        "data_type": "float64",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "fill_value": "NaN",
-                        "dimension_names": ["y"],
-                        "attributes": {}
-                    },
-                    "band": {
-                        "zarr_format": 3, "node_type": "array", "shape": [2, 2],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "fill_value": "NaN",
-                        "dimension_names": ["y", "x"],
-                        "attributes": {}
-                    }
-                }
-            }
-        });
-        std::fs::write(dir.join("zarr.json"), serde_json::to_vec(&root).unwrap()).unwrap();
-        std::fs::write(dir.join("x/c/0"), xs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
-        std::fs::write(dir.join("y/c/0"), ys.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
-        std::fs::write(dir.join("band/c/0/0"), vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
-        dir.to_string_lossy().to_string()
+        write_geo_zarr_v3_grid(dir, &[0.5, 1.5], &[1.5, 0.5], &[1.0, 2.0, 3.0, 4.0])
     }
 
     async fn dispatch_zarr(

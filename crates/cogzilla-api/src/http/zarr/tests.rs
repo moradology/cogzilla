@@ -1,7 +1,7 @@
 //! Unit tests for `/zarr/*` HTTP status table, caches, query parsing, and render specs.
 
 use super::metadata::require_tms;
-use super::query::{ZarrQuery, parse_output_format, zarr_render_spec_from_query};
+use super::query::{parse_output_format, zarr_render_spec_from_query};
 use super::render::{encode_zarr_plane, reproject_bbox_between_crs, resolve_zarr_tile_size};
 use super::*;
 use cogzilla_tiler::deps::kernel::OutputFormat;
@@ -111,11 +111,7 @@ pub(super) async fn spawn_mock_http_server(
     (addr, routes, srv)
 }
 
-fn parse_zarr_q(qs: &str) -> ZarrQuery {
-    let parsed = super::super::query::parse_zarr_request(qs);
-    let super::super::query::FamilyParams::Zarr(zp) = parsed.family else { unreachable!() };
-    ZarrQuery::from_parts(parsed.common, *zp)
-}
+use super::test_fixtures::parse_zarr_q;
 
 /// Asserts every single row of #388's failure-to-HTTP-status table: both the status code AND
 /// that the JSON `detail` message names the offending thing.

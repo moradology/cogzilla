@@ -38,67 +38,52 @@ use crate::http::responses::json_full_ok as json_ok;
 use super::routes::{binary_ok_from_cached_tile, binary_ok_with_etag};
 use super::ServerZarrReader;
 
-fn io_err_to_zarr_err(io_e: &cogzilla_tiler::deps::io::IoError) -> ZarrError {
-    let msg = io_e.to_string();
-    match crate::http::responses::classify_io_error(io_e) {
+fn http_class_to_zarr_err(
+    class: crate::http::HttpErrorClass,
+    msg: String,
+    upstream_refused: Option<(String, u16)>,
+) -> ZarrError {
+    match class {
         crate::http::HttpErrorClass::NotFound => ZarrError::NotFound { key: msg },
-        crate::http::HttpErrorClass::Forbidden => match io_e.root() {
-            cogzilla_tiler::deps::io::IoError::HttpStatus { status, .. } => {
-                ZarrError::UpstreamRefused {
-                    key: msg,
-                    status: *status,
-                }
-            }
-            _ => ZarrError::Forbidden(msg),
+        crate::http::HttpErrorClass::Forbidden => match upstream_refused {
+            Some((key, status)) => ZarrError::UpstreamRefused { key, status },
+            None => ZarrError::Forbidden(msg),
         },
-        crate::http::HttpErrorClass::UpstreamTimeout => ZarrError::UpstreamTimeout {
-            key: String::new(),
-            detail: msg,
-        },
+        crate::http::HttpErrorClass::UpstreamTimeout => {
+            ZarrError::UpstreamTimeout { key: String::new(), detail: msg }
+        }
         crate::http::HttpErrorClass::NotImplemented => {
             ZarrError::UnsupportedOperation { detail: msg }
         }
         crate::http::HttpErrorClass::UpstreamFault | crate::http::HttpErrorClass::Internal => {
-            ZarrError::UpstreamError {
-                key: String::new(),
-                detail: msg,
-            }
+            ZarrError::UpstreamError { key: String::new(), detail: msg }
         }
         crate::http::HttpErrorClass::ClientFault
-        | crate::http::HttpErrorClass::PayloadTooLarge => ZarrError::InvalidSelection { detail: msg },
+        | crate::http::HttpErrorClass::PayloadTooLarge => {
+            ZarrError::InvalidSelection { detail: msg }
+        }
     }
+}
+
+fn io_err_to_zarr_err(io_e: &cogzilla_tiler::deps::io::IoError) -> ZarrError {
+    let msg = io_e.to_string();
+    let refused = match io_e.root() {
+        cogzilla_tiler::deps::io::IoError::HttpStatus { status, .. } => Some((msg.clone(), *status)),
+        _ => None,
+    };
+    http_class_to_zarr_err(crate::http::responses::classify_io_error(io_e), msg, refused)
 }
 
 fn tiler_err_to_zarr_err_ref(err: &TilerError) -> ZarrError {
     match err {
         TilerError::Shared(inner) => tiler_err_to_zarr_err_ref(inner),
-        TilerError::Zarr(z) => match crate::http::zarr::classify_zarr_error(z) {
-            crate::http::HttpErrorClass::NotFound => ZarrError::NotFound { key: z.to_string() },
-            crate::http::HttpErrorClass::Forbidden => match z {
-                ZarrError::UpstreamRefused { key, status } => ZarrError::UpstreamRefused {
-                    key: key.clone(),
-                    status: *status,
-                },
-                _ => ZarrError::Forbidden(z.to_string()),
-            },
-            crate::http::HttpErrorClass::UpstreamTimeout => ZarrError::UpstreamTimeout {
-                key: String::new(),
-                detail: z.to_string(),
-            },
-            crate::http::HttpErrorClass::NotImplemented => ZarrError::UnsupportedOperation {
-                detail: z.to_string(),
-            },
-            crate::http::HttpErrorClass::UpstreamFault | crate::http::HttpErrorClass::Internal => {
-                ZarrError::UpstreamError {
-                    key: String::new(),
-                    detail: z.to_string(),
-                }
-            }
-            crate::http::HttpErrorClass::ClientFault
-            | crate::http::HttpErrorClass::PayloadTooLarge => ZarrError::InvalidSelection {
-                detail: z.to_string(),
-            },
-        },
+        TilerError::Zarr(z) => {
+            let refused = match z {
+                ZarrError::UpstreamRefused { key, status } => Some((key.clone(), *status)),
+                _ => None,
+            };
+            http_class_to_zarr_err(crate::http::zarr::classify_zarr_error(z), z.to_string(), refused)
+        }
         TilerError::NotFound(key) => ZarrError::NotFound { key: key.clone() },
         TilerError::NotImplemented(detail) => ZarrError::UnsupportedOperation {
             detail: detail.clone(),
@@ -803,97 +788,13 @@ pub(super) async fn handle_bbox(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_fixtures::{make_temp_dir, parse_zarr_q, write_geo_zarr_v3};
     use super::*;
     use cogzilla_tiler::deps::io::IoError;
     use cogzilla_tiler::deps::proj::ProjError;
     use cogzilla_tiler::deps::tms::TmsError;
     use http_body_util::BodyExt;
     use hyper::StatusCode;
-    use serde_json::json;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn make_temp_dir(tag: &str) -> TempDirGuard {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT_ID.fetch_add(1, AtomicOrdering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "cogzilla_zarr_render_test_{}_{}_{}",
-            std::process::id(),
-            tag,
-            id
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        TempDirGuard(dir)
-    }
-
-    /// Write a minimal 4×4 geographic (EPSG:4326) Zarr v3 store covering lon [0, 4], lat [0, 4].
-    fn write_geo_zarr_v3(dir: &std::path::Path, vals: &[f32; 16]) -> String {
-        std::fs::create_dir_all(dir.join("x/c")).unwrap();
-        std::fs::create_dir_all(dir.join("y/c")).unwrap();
-        std::fs::create_dir_all(dir.join("band/c/0")).unwrap();
-        let xs: [f64; 4] = [0.5, 1.5, 2.5, 3.5];
-        let ys: [f64; 4] = [3.5, 2.5, 1.5, 0.5];
-        let root = json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {"crs": "EPSG:4326"},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "x": {
-                        "zarr_format": 3, "node_type": "array", "shape": [4],
-                        "data_type": "float64",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "fill_value": "NaN",
-                        "dimension_names": ["x"],
-                        "attributes": {}
-                    },
-                    "y": {
-                        "zarr_format": 3, "node_type": "array", "shape": [4],
-                        "data_type": "float64",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "fill_value": "NaN",
-                        "dimension_names": ["y"],
-                        "attributes": {}
-                    },
-                    "band": {
-                        "zarr_format": 3, "node_type": "array", "shape": [4, 4],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "fill_value": "NaN",
-                        "dimension_names": ["y", "x"],
-                        "attributes": {}
-                    }
-                }
-            }
-        });
-        std::fs::write(dir.join("zarr.json"), serde_json::to_vec(&root).unwrap()).unwrap();
-        let f64_bytes: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect();
-        std::fs::write(dir.join("x/c/0"), f64_bytes).unwrap();
-        let f64_bytes_y: Vec<u8> = ys.iter().flat_map(|v| v.to_le_bytes()).collect();
-        std::fs::write(dir.join("y/c/0"), f64_bytes_y).unwrap();
-        let f32_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        std::fs::write(dir.join("band/c/0/0"), f32_bytes).unwrap();
-        dir.to_string_lossy().to_string()
-    }
-
-    fn parse_zarr_q(qs: &str) -> ZarrQuery {
-        let parsed = crate::http::query::parse_zarr_request(qs);
-        let crate::http::query::FamilyParams::Zarr(zp) = parsed.family else {
-            unreachable!()
-        };
-        ZarrQuery::from_parts(parsed.common, *zp)
-    }
 
     #[test]
     fn io_err_to_zarr_err_maps_every_http_class() {
