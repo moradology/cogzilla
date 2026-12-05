@@ -1,6 +1,5 @@
 #![cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 
-use std::convert::Infallible;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -9,12 +8,8 @@ use cogzilla_io::cloud::{
     AzureConfig, AzureTarget, GcsConfig, GcsRequestContext, list_azure_prefix, list_gcs_prefix,
 };
 use cogzilla_io::s3::{S3Config, fetch_web_identity_credentials_from, list_s3_prefix};
+use cogzilla_io::test_http::{MockHttpServer, MockRequest, MockResponse};
 use cogzilla_io::{AimdLimiter, GcsTokenCache, IoError, IoMetrics};
-use http_body_util::Full;
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode, Uri};
-use hyper_util::rt::TokioIo;
 
 macro_rules! fixture {
     ($filename:literal) => {
@@ -29,39 +24,25 @@ enum Provider {
     Azure,
 }
 
-async fn serve(status: u16, body: Bytes) -> String {
-    serve_with_request_target(status, body, |_| {}).await
+async fn serve(status: u16, body: Bytes) -> MockHttpServer {
+    serve_with_request(status, body, |_| {}).await
 }
 
-async fn serve_with_request_target(
+async fn serve_with_request(
     status: u16,
     body: Bytes,
-    record_target: impl Fn(&Uri) + Send + 'static,
-) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.unwrap();
-        let handler = service_fn(move |request: Request<Incoming>| {
-            record_target(request.uri());
-            let response = Response::builder()
-                .status(StatusCode::from_u16(status).unwrap())
-                .header("content-type", "application/xml")
-                .body(Full::new(body.clone()))
-                .unwrap();
-            async { Ok::<_, Infallible>(response) }
-        });
-        // The client can close the connection after rejecting an oversized Content-Length.
-        let _ = hyper::server::conn::http1::Builder::new()
-            .serve_connection(TokioIo::new(socket), handler)
-            .await;
-    });
-    format!("http://{addr}")
+    record: impl Fn(&MockRequest) + Send + Sync + 'static,
+) -> MockHttpServer {
+    MockHttpServer::spawn(move |req| {
+        record(&req);
+        MockResponse::status(status, body.to_vec()).header("content-type", "application/xml")
+    })
+    .await
 }
 
 async fn list(provider: Provider, status: u16, body: Bytes) -> Result<Vec<String>, IoError> {
-    let endpoint = serve(status, body).await;
-    list_at_endpoint(provider, endpoint).await
+    let srv = serve(status, body).await;
+    list_at_endpoint(provider, srv.url()).await
 }
 
 async fn list_at_endpoint(provider: Provider, endpoint: String) -> Result<Vec<String>, IoError> {
@@ -141,8 +122,8 @@ async fn list_with(
 // Asks for exactly the keys on the page, so a fixture captured mid-listing (`IsTruncated`
 // true) is read as one page.
 async fn assert_keys(name: &str, provider: Provider, xml: &'static str, expected: &[&str]) {
-    let endpoint = serve(200, Bytes::from_static(xml.as_bytes())).await;
-    let keys = list_with(provider, endpoint, "", expected.len())
+    let srv = serve(200, Bytes::from_static(xml.as_bytes())).await;
+    let keys = list_with(provider, srv.url(), "", expected.len())
         .await
         .unwrap();
     println!("{name}: {keys:?}");
@@ -151,18 +132,18 @@ async fn assert_keys(name: &str, provider: Provider, xml: &'static str, expected
 
 #[tokio::test]
 async fn s3_listing_requests_url_encoding() {
-    let request_target = Arc::new(OnceLock::new());
-    let recorded_target = Arc::clone(&request_target);
-    let endpoint = serve_with_request_target(
+    let request_query = Arc::new(OnceLock::new());
+    let recorded_query = Arc::clone(&request_query);
+    let srv = serve_with_request(
         200,
         Bytes::from_static(b"<ListBucketResult/>"),
-        move |target| recorded_target.set(target.clone()).unwrap(),
+        move |req| recorded_query.set(req.query.clone()).unwrap(),
     )
     .await;
 
-    list_at_endpoint(Provider::S3, endpoint).await.unwrap();
+    list_at_endpoint(Provider::S3, srv.url()).await.unwrap();
 
-    let query = request_target.get().unwrap().query().unwrap();
+    let query = request_query.get().unwrap();
     assert!(
         query.starts_with("encoding-type=url&list-type=2&"),
         "{query}"
@@ -343,31 +324,17 @@ async fn listing_http_errors_and_malformed_successes() {
 }
 
 /// Serves `pages[n]` to the n-th request (the last page repeats) and records each request target.
-async fn serve_pages(pages: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+async fn serve_pages(pages: Vec<String>) -> (MockHttpServer, Arc<Mutex<Vec<String>>>) {
     let targets = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&targets);
-    let pages = Arc::new(pages);
-    tokio::spawn(async move {
-        loop {
-            let (socket, _) = listener.accept().await.unwrap();
-            let recorded = Arc::clone(&recorded);
-            let pages = Arc::clone(&pages);
-            tokio::spawn(async move {
-                let handler = service_fn(move |request: Request<Incoming>| {
-                    let mut seen = recorded.lock().unwrap();
-                    let page = pages[seen.len().min(pages.len() - 1)].clone();
-                    seen.push(request.uri().to_string());
-                    async { Ok::<_, Infallible>(Response::new(Full::new(Bytes::from(page)))) }
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(socket), handler)
-                    .await;
-            });
-        }
-    });
-    (format!("http://{addr}"), targets)
+    let srv = MockHttpServer::spawn(move |req| {
+        let mut seen = recorded.lock().unwrap();
+        let page = pages[seen.len().min(pages.len() - 1)].clone();
+        seen.push(req.target());
+        MockResponse::ok(page)
+    })
+    .await;
+    (srv, targets)
 }
 
 fn s3_page(keys: &[&str], next_token: Option<&str>) -> String {
@@ -388,13 +355,13 @@ fn s3_page(keys: &[&str], next_token: Option<&str>) -> String {
 /// contains `+`, `/` and `=`, which must be percent-encoded when sent back.
 #[tokio::test]
 async fn s3_listing_follows_continuation_tokens() {
-    let (endpoint, targets) = serve_pages(vec![
+    let (srv, targets) = serve_pages(vec![
         fixture!("s3-truncated").to_string(),
         s3_page(&["z/3.nc", "z/4.nc"], Some("second token")),
         s3_page(&["z/5.nc"], None),
     ])
     .await;
-    let keys = list_with(Provider::S3, endpoint, "ABI-L1b-RadC/", 1000)
+    let keys = list_with(Provider::S3, srv.url(), "ABI-L1b-RadC/", 1000)
         .await
         .unwrap();
     assert_eq!(keys, [
@@ -423,9 +390,9 @@ async fn s3_listing_follows_continuation_tokens() {
 
 #[tokio::test]
 async fn listing_stops_at_max_keys_without_reading_further_pages() {
-    let (endpoint, targets) =
+    let (srv, targets) =
         serve_pages(vec![s3_page(&["a", "b", "c"], Some("more"))]).await;
-    let keys = list_with(Provider::S3, endpoint, "", 3).await.unwrap();
+    let keys = list_with(Provider::S3, srv.url(), "", 3).await.unwrap();
     assert_eq!(keys, ["a", "b", "c"]);
     assert_eq!(targets.lock().unwrap().len(), 1);
 }
@@ -434,12 +401,12 @@ async fn listing_stops_at_max_keys_without_reading_further_pages() {
 async fn more_than_one_service_page_can_be_requested() {
     let first: Vec<String> = (0..1000).map(|i| format!("k{i:04}")).collect();
     let first: Vec<&str> = first.iter().map(String::as_str).collect();
-    let (endpoint, targets) = serve_pages(vec![
+    let (srv, targets) = serve_pages(vec![
         s3_page(&first, Some("t")),
         s3_page(&["k1000", "k1001"], Some("t2")),
     ])
     .await;
-    let keys = list_with(Provider::S3, endpoint, "", 1001).await.unwrap();
+    let keys = list_with(Provider::S3, srv.url(), "", 1001).await.unwrap();
     assert_eq!(keys.len(), 1001);
     assert_eq!(keys[1000], "k1000");
     let targets = targets.lock().unwrap();
@@ -451,11 +418,11 @@ async fn more_than_one_service_page_can_be_requested() {
 /// take the place of one.
 #[tokio::test]
 async fn store_listing_does_not_count_the_directory_marker() {
-    let (endpoint, targets) =
+    let (srv, targets) =
         serve_pages(vec![s3_page(&["dir/", "dir/a", "dir/b"], Some("more"))]).await;
     let mut store = cogzilla_io::CogStore::new(1 << 20);
     store.s3_cfg = Some(S3Config {
-        endpoint_url: Some(endpoint),
+        endpoint_url: Some(srv.url()),
         no_sign_request: true,
         force_path_style: true,
         max_retries: 0,
@@ -473,8 +440,8 @@ async fn store_listing_does_not_count_the_directory_marker() {
 #[tokio::test]
 async fn listing_that_never_completes_is_an_error() {
     let pages: Vec<String> = (0..260).map(|i| s3_page(&[], Some(&format!("p{i}")))).collect();
-    let (endpoint, targets) = serve_pages(pages).await;
-    let result = list_with(Provider::S3, endpoint, "", 1000).await;
+    let (srv, targets) = serve_pages(pages).await;
+    let result = list_with(Provider::S3, srv.url(), "", 1000).await;
     assert!(
         matches!(&result, Err(IoError::Transport(message)) if message.contains("256 pages")),
         "{result:?}"
@@ -486,8 +453,8 @@ async fn listing_that_never_completes_is_an_error() {
 /// the second page instead of spinning or silently deduplicating into a truncated `Ok`.
 #[tokio::test]
 async fn listing_with_repeated_cursor_fails_immediately() {
-    let (endpoint, targets) = serve_pages(vec![s3_page(&["a.tif", "b.tif"], Some("stuck"))]).await;
-    let result = list_with(Provider::S3, endpoint, "", 10).await;
+    let (srv, targets) = serve_pages(vec![s3_page(&["a.tif", "b.tif"], Some("stuck"))]).await;
+    let result = list_with(Provider::S3, srv.url(), "", 10).await;
     assert!(
         matches!(&result, Err(IoError::Transport(message)) if message.contains("repeated continuation cursor")),
         "{result:?}"
@@ -503,13 +470,13 @@ async fn gcs_listing_follows_next_marker() {
     // A version 1 page that is truncated but has no NextMarker continues after its last key.
     let no_marker = "<ListBucketResult><IsTruncated>true</IsTruncated>\
         <Contents><Key>LC08/y+1 &amp;.TIF</Key></Contents></ListBucketResult>";
-    let (endpoint, targets) = serve_pages(vec![
+    let (srv, targets) = serve_pages(vec![
         fixture!("gcs").to_string(),
         no_marker.to_string(),
         last.to_string(),
     ])
     .await;
-    let keys = list_with(Provider::Gcs, endpoint, "LC08/", 1000)
+    let keys = list_with(Provider::Gcs, srv.url(), "LC08/", 1000)
         .await
         .unwrap();
     assert_eq!(keys.len(), 5);
@@ -530,9 +497,9 @@ async fn gcs_listing_follows_next_marker() {
 async fn azure_listing_follows_next_marker() {
     let last = "<EnumerationResults><Blobs><Blob><Name>z.parquet</Name></Blob></Blobs>\
         <NextMarker /></EnumerationResults>";
-    let (endpoint, targets) =
+    let (srv, targets) =
         serve_pages(vec![fixture!("azure").to_string(), last.to_string()]).await;
-    let keys = list_with(Provider::Azure, endpoint, "", 1000).await.unwrap();
+    let keys = list_with(Provider::Azure, srv.url(), "", 1000).await.unwrap();
     assert_eq!(keys.len(), 3);
     assert_eq!(keys[2], "z.parquet");
     let targets = targets.lock().unwrap();
@@ -595,16 +562,16 @@ async fn url_encoded_keys_round_trip() {
         let echoed = format!(
             "<ListBucketResult><EncodingType>url</EncodingType><Contents><Key>{wire}</Key></Contents></ListBucketResult>"
         );
-        let endpoint = serve(200, Bytes::from(echoed)).await;
-        let keys = list_at_endpoint(Provider::S3, endpoint).await.unwrap();
+        let srv = serve(200, Bytes::from(echoed)).await;
+        let keys = list_at_endpoint(Provider::S3, srv.url()).await.unwrap();
         assert_eq!(keys, [key], "{store} {wire} with EncodingType");
 
         // A store that ignores the parameter returns the key itself; nothing is decoded.
         let literal = format!(
             "<ListBucketResult><Prefix></Prefix><Contents><Key>{wire}</Key></Contents></ListBucketResult>"
         );
-        let endpoint = serve(200, Bytes::from(literal)).await;
-        let keys = list_at_endpoint(Provider::S3, endpoint).await.unwrap();
+        let srv = serve(200, Bytes::from(literal)).await;
+        let keys = list_at_endpoint(Provider::S3, srv.url()).await.unwrap();
         assert_eq!(keys, [wire], "{store} {wire} without EncodingType");
     }
     assert_keys(
@@ -624,8 +591,8 @@ async fn url_encoding_without_encoding_type_is_detected_from_the_prefix() {
     let encoded = "<ListBucketResult><Prefix>tasks/ad+hoc/</Prefix>\
         <Contents><Key>tasks/ad+hoc/a%2Bb.tif</Key></Contents>\
         <Contents><Key>tasks/ad+hoc/scene+1.tif</Key></Contents></ListBucketResult>";
-    let endpoint = serve(200, Bytes::from_static(encoded.as_bytes())).await;
-    let keys = list_with(Provider::S3, endpoint, "tasks/ad hoc/", 1000)
+    let srv = serve(200, Bytes::from_static(encoded.as_bytes())).await;
+    let keys = list_with(Provider::S3, srv.url(), "tasks/ad hoc/", 1000)
         .await
         .unwrap();
     assert_eq!(keys, ["tasks/ad hoc/a+b.tif", "tasks/ad hoc/scene 1.tif"]);
@@ -634,15 +601,15 @@ async fn url_encoding_without_encoding_type_is_detected_from_the_prefix() {
     let literal = "<ListBucketResult><Prefix>tasks/ad hoc/</Prefix>\
         <Contents><Key>tasks/ad hoc/a%2Bb.tif</Key></Contents>\
         <Contents><Key>tasks/ad hoc/scene+1.tif</Key></Contents></ListBucketResult>";
-    let endpoint = serve(200, Bytes::from_static(literal.as_bytes())).await;
-    let keys = list_with(Provider::S3, endpoint, "tasks/ad hoc/", 1000)
+    let srv = serve(200, Bytes::from_static(literal.as_bytes())).await;
+    let keys = list_with(Provider::S3, srv.url(), "tasks/ad hoc/", 1000)
         .await
         .unwrap();
     assert_eq!(keys, ["tasks/ad hoc/a%2Bb.tif", "tasks/ad hoc/scene+1.tif"]);
 
     // GCS is not asked to encode, so its echoed prefix is never taken as evidence.
-    let endpoint = serve(200, Bytes::from_static(encoded.as_bytes())).await;
-    let keys = list_with(Provider::Gcs, endpoint, "tasks/ad hoc/", 1000)
+    let srv = serve(200, Bytes::from_static(encoded.as_bytes())).await;
+    let keys = list_with(Provider::Gcs, srv.url(), "tasks/ad hoc/", 1000)
         .await
         .unwrap();
     assert_eq!(keys, ["tasks/ad+hoc/a%2Bb.tif", "tasks/ad+hoc/scene+1.tif"]);
@@ -682,14 +649,14 @@ async fn sts_credential_responses() {
         }
     };
 
-    let credentials = fetch(serve(200, Bytes::from_static(fixture!("sts").as_bytes())).await)
-        .await
-        .unwrap();
-    let status_error =
-        fetch(serve(400, Bytes::from_static(fixture!("sts-error").as_bytes())).await).await;
-    let parse_error =
-        fetch(serve(200, Bytes::from_static(fixture!("sts-error").as_bytes())).await).await;
-    let oversized = fetch(serve(200, Bytes::from(vec![b'x'; 4 * 1024 * 1024 + 1])).await).await;
+    let s_ok = serve(200, Bytes::from_static(fixture!("sts").as_bytes())).await;
+    let credentials = fetch(s_ok.url()).await.unwrap();
+    let s_err = serve(400, Bytes::from_static(fixture!("sts-error").as_bytes())).await;
+    let status_error = fetch(s_err.url()).await;
+    let s_parse = serve(200, Bytes::from_static(fixture!("sts-error").as_bytes())).await;
+    let parse_error = fetch(s_parse.url()).await;
+    let s_big = serve(200, Bytes::from(vec![b'x'; 4 * 1024 * 1024 + 1])).await;
+    let oversized = fetch(s_big.url()).await;
     std::fs::remove_file(token_path).unwrap();
 
     println!(

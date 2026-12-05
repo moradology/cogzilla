@@ -26,6 +26,16 @@ pub struct MockRequest {
 }
 
 impl MockRequest {
+    /// Reconstruct the raw request target (`path` or `path?query`).
+    #[must_use]
+    pub fn target(&self) -> String {
+        if self.query.is_empty() {
+            self.path.clone()
+        } else {
+            format!("{}?{}", self.path, self.query)
+        }
+    }
+
     /// Look up the first header matching `name` (ASCII case-insensitive).
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&str> {
@@ -117,7 +127,9 @@ impl MockResponse {
         match status {
             200 => "OK",
             206 => "Partial Content",
+            301 => "Moved Permanently",
             304 => "Not Modified",
+            307 => "Temporary Redirect",
             400 => "Bad Request",
             403 => "Forbidden",
             404 => "Not Found",

@@ -73,9 +73,7 @@ web-sys.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cogzilla-codec = { workspace = true, default-features = true, features = ["c-codecs"] }
-hyper.workspace = true
-hyper-util.workspace = true
-http-body-util.workspace = true
+cogzilla-io = { path = ".", features = ["test-util"] }
 
 [lints]
 workspace = true
