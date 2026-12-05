@@ -510,6 +510,65 @@ impl From<AlignedF32Slab> for BandData {
     }
 }
 
+#[inline(always)]
+fn sample_int64<T: Copy + PartialEq>(
+    data: &[T],
+    nodata: Option<T>,
+    valid: Option<&[u8]>,
+    index: usize,
+    wrap: impl FnOnce(T) -> SampleValue,
+) -> Option<Sample> {
+    let v = *data.get(index)?;
+    let masked = valid.is_some_and(|m| m.get(index).copied().unwrap_or(0) == 0);
+    Some(Sample {
+        value: wrap(v),
+        valid: !masked && nodata != Some(v),
+    })
+}
+
+#[inline(always)]
+fn int64_opt<T: Copy + PartialEq>(
+    data: &[T],
+    nodata: Option<T>,
+    valid: Option<&[u8]>,
+    idx: usize,
+) -> Option<T> {
+    if valid.is_some_and(|m| m[idx] == 0) {
+        return None;
+    }
+    let v = data[idx];
+    (nodata != Some(v)).then_some(v)
+}
+
+/// # Safety
+/// `idx` must be `< data.len()`, and `< m.len()` when `valid` is `Some(m)`.
+#[inline(always)]
+unsafe fn int64_opt_unchecked<T: Copy + PartialEq>(
+    data: &[T],
+    nodata: Option<T>,
+    valid: Option<&[u8]>,
+    idx: usize,
+) -> Option<T> {
+    // SAFETY: Caller guarantees `idx < data.len()` and `idx < m.len()` when `valid` is `Some`.
+    if let Some(m) = valid
+        && unsafe { *m.get_unchecked(idx) } == 0
+    {
+        return None;
+    }
+    let v = unsafe { *data.get_unchecked(idx) };
+    (nodata != Some(v)).then_some(v)
+}
+
+#[inline(always)]
+fn scalar_or_nan<T: Copy + PartialEq, F>(
+    v: T,
+    nodata: Option<T>,
+    nan: F,
+    cast: impl FnOnce(T) -> F,
+) -> F {
+    if nodata == Some(v) { nan } else { cast(v) }
+}
+
 impl BandData {
     #[inline(always)]
     pub fn len(&self) -> usize {
@@ -648,30 +707,12 @@ impl BandData {
                 data,
                 nodata,
                 valid,
-            } => {
-                let v = *data.get(index)?;
-                let masked = valid
-                    .as_ref()
-                    .is_some_and(|m| m.get(index).copied().unwrap_or(0) == 0);
-                Some(Sample {
-                    value: SampleValue::I64(v),
-                    valid: !masked && *nodata != Some(v),
-                })
-            }
+            } => sample_int64(data, *nodata, valid.as_deref(), index, SampleValue::I64),
             Self::U64 {
                 data,
                 nodata,
                 valid,
-            } => {
-                let v = *data.get(index)?;
-                let masked = valid
-                    .as_ref()
-                    .is_some_and(|m| m.get(index).copied().unwrap_or(0) == 0);
-                Some(Sample {
-                    value: SampleValue::U64(v),
-                    valid: !masked && *nodata != Some(v),
-                })
-            }
+            } => sample_int64(data, *nodata, valid.as_deref(), index, SampleValue::U64),
             Self::RgbU8Channel {
                 rgb,
                 channel,
@@ -772,25 +813,15 @@ impl BandData {
             Self::F32(s) => unsafe { *s.as_slice().get_unchecked(idx) },
             // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
             Self::F64(s) => unsafe { *s.get_unchecked(idx) as f32 },
+            // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
             Self::I64 { data, nodata, valid } => {
-                // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
-                if let Some(m) = valid
-                    && unsafe { *m.get_unchecked(idx) } == 0
-                {
-                    return f32::NAN;
-                }
-                let v = unsafe { *data.get_unchecked(idx) };
-                if *nodata == Some(v) { f32::NAN } else { v as f32 }
+                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                    .map_or(f32::NAN, |v| v as f32)
             }
+            // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
             Self::U64 { data, nodata, valid } => {
-                // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
-                if let Some(m) = valid
-                    && unsafe { *m.get_unchecked(idx) } == 0
-                {
-                    return f32::NAN;
-                }
-                let v = unsafe { *data.get_unchecked(idx) };
-                if *nodata == Some(v) { f32::NAN } else { v as f32 }
+                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                    .map_or(f32::NAN, |v| v as f32)
             }
             // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
             Self::ComplexF32 { re, im } => unsafe {
@@ -804,37 +835,21 @@ impl BandData {
                 let i = *im.get_unchecked(idx);
                 if r.is_finite() && i.is_finite() { r.hypot(i) as f32 } else { f32::NAN }
             },
+            // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
             Self::U16 { data, nodata } => {
-                // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
-                let v = unsafe { *data.get_unchecked(idx) };
-                if *nodata == Some(v) {
-                    f32::NAN
-                } else {
-                    v as f32
-                }
+                scalar_or_nan(unsafe { *data.get_unchecked(idx) }, *nodata, f32::NAN, |v| v as f32)
             }
+            // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
             Self::U8 { data, nodata } => {
-                // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
-                let v = unsafe { *data.get_unchecked(idx) };
-                if *nodata == Some(v) {
-                    f32::NAN
-                } else {
-                    v as f32
-                }
+                scalar_or_nan(unsafe { *data.get_unchecked(idx) }, *nodata, f32::NAN, |v| v as f32)
             }
-            Self::RgbU8Channel {
-                rgb,
-                channel,
-                nodata,
-            } => {
-                // SAFETY: Caller guarantees `idx < self.len() == rgb.len() / 3` and `*channel < 3`.
-                let v = unsafe { *rgb.get_unchecked(idx * 3 + (*channel as usize)) };
-                if *nodata == Some(v) {
-                    f32::NAN
-                } else {
-                    v as f32
-                }
-            }
+            // SAFETY: Caller guarantees `idx < self.len() == rgb.len() / 3` and `*channel < 3`.
+            Self::RgbU8Channel { rgb, channel, nodata } => scalar_or_nan(
+                unsafe { *rgb.get_unchecked(idx * 3 + (*channel as usize)) },
+                *nodata,
+                f32::NAN,
+                |v| v as f32,
+            ),
         }
     }
 
@@ -846,18 +861,10 @@ impl BandData {
             Self::F32(s) => s.as_slice()[idx],
             Self::F64(s) => s[idx] as f32,
             Self::I64 { data, nodata, valid } => {
-                if valid.as_ref().is_some_and(|m| m[idx] == 0) {
-                    return f32::NAN;
-                }
-                let v = data[idx];
-                if *nodata == Some(v) { f32::NAN } else { v as f32 }
+                int64_opt(data, *nodata, valid.as_deref(), idx).map_or(f32::NAN, |v| v as f32)
             }
             Self::U64 { data, nodata, valid } => {
-                if valid.as_ref().is_some_and(|m| m[idx] == 0) {
-                    return f32::NAN;
-                }
-                let v = data[idx];
-                if *nodata == Some(v) { f32::NAN } else { v as f32 }
+                int64_opt(data, *nodata, valid.as_deref(), idx).map_or(f32::NAN, |v| v as f32)
             }
             Self::ComplexF32 { re, im } => {
                 let r = re.as_slice()[idx];
@@ -869,33 +876,10 @@ impl BandData {
                 let i = im[idx];
                 if r.is_finite() && i.is_finite() { r.hypot(i) as f32 } else { f32::NAN }
             }
-            Self::U16 { data, nodata } => {
-                let v = data[idx];
-                if *nodata == Some(v) {
-                    f32::NAN
-                } else {
-                    v as f32
-                }
-            }
-            Self::U8 { data, nodata } => {
-                let v = data[idx];
-                if *nodata == Some(v) {
-                    f32::NAN
-                } else {
-                    v as f32
-                }
-            }
-            Self::RgbU8Channel {
-                rgb,
-                channel,
-                nodata,
-            } => {
-                let v = rgb[idx * 3 + (*channel as usize)];
-                if *nodata == Some(v) {
-                    f32::NAN
-                } else {
-                    v as f32
-                }
+            Self::U16 { data, nodata } => scalar_or_nan(data[idx], *nodata, f32::NAN, |v| v as f32),
+            Self::U8 { data, nodata } => scalar_or_nan(data[idx], *nodata, f32::NAN, |v| v as f32),
+            Self::RgbU8Channel { rgb, channel, nodata } => {
+                scalar_or_nan(rgb[idx * 3 + (*channel as usize)], *nodata, f32::NAN, |v| v as f32)
             }
         }
     }
@@ -907,18 +891,10 @@ impl BandData {
         match self {
             Self::F64(s) => s[idx],
             Self::I64 { data, nodata, valid } => {
-                if valid.as_ref().is_some_and(|m| m[idx] == 0) {
-                    return f64::NAN;
-                }
-                let v = data[idx];
-                if *nodata == Some(v) { f64::NAN } else { v as f64 }
+                int64_opt(data, *nodata, valid.as_deref(), idx).map_or(f64::NAN, |v| v as f64)
             }
             Self::U64 { data, nodata, valid } => {
-                if valid.as_ref().is_some_and(|m| m[idx] == 0) {
-                    return f64::NAN;
-                }
-                let v = data[idx];
-                if *nodata == Some(v) { f64::NAN } else { v as f64 }
+                int64_opt(data, *nodata, valid.as_deref(), idx).map_or(f64::NAN, |v| v as f64)
             }
             Self::F32(s) => s.as_slice()[idx] as f64,
             Self::ComplexF64 { re, im } => {
@@ -931,33 +907,10 @@ impl BandData {
                 let i = f64::from(im.as_slice()[idx]);
                 if r.is_finite() && i.is_finite() { r.hypot(i) } else { f64::NAN }
             }
-            Self::U16 { data, nodata } => {
-                let v = data[idx];
-                if *nodata == Some(v) {
-                    f64::NAN
-                } else {
-                    v as f64
-                }
-            }
-            Self::U8 { data, nodata } => {
-                let v = data[idx];
-                if *nodata == Some(v) {
-                    f64::NAN
-                } else {
-                    v as f64
-                }
-            }
-            Self::RgbU8Channel {
-                rgb,
-                channel,
-                nodata,
-            } => {
-                let v = rgb[idx * 3 + (*channel as usize)];
-                if *nodata == Some(v) {
-                    f64::NAN
-                } else {
-                    v as f64
-                }
+            Self::U16 { data, nodata } => scalar_or_nan(data[idx], *nodata, f64::NAN, |v| v as f64),
+            Self::U8 { data, nodata } => scalar_or_nan(data[idx], *nodata, f64::NAN, |v| v as f64),
+            Self::RgbU8Channel { rgb, channel, nodata } => {
+                scalar_or_nan(rgb[idx * 3 + (*channel as usize)], *nodata, f64::NAN, |v| v as f64)
             }
         }
     }
@@ -972,25 +925,15 @@ impl BandData {
         match self {
             // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
             Self::F64(s) => unsafe { *s.get_unchecked(idx) },
+            // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
             Self::I64 { data, nodata, valid } => {
-                // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
-                if let Some(m) = valid
-                    && unsafe { *m.get_unchecked(idx) } == 0
-                {
-                    return f64::NAN;
-                }
-                let v = unsafe { *data.get_unchecked(idx) };
-                if *nodata == Some(v) { f64::NAN } else { v as f64 }
+                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                    .map_or(f64::NAN, |v| v as f64)
             }
+            // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
             Self::U64 { data, nodata, valid } => {
-                // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
-                if let Some(m) = valid
-                    && unsafe { *m.get_unchecked(idx) } == 0
-                {
-                    return f64::NAN;
-                }
-                let v = unsafe { *data.get_unchecked(idx) };
-                if *nodata == Some(v) { f64::NAN } else { v as f64 }
+                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
+                    .map_or(f64::NAN, |v| v as f64)
             }
             // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
             Self::F32(s) => unsafe { *s.as_slice().get_unchecked(idx) as f64 },
@@ -1006,37 +949,21 @@ impl BandData {
                 let i = f64::from(*im.as_slice().get_unchecked(idx));
                 if r.is_finite() && i.is_finite() { r.hypot(i) } else { f64::NAN }
             },
+            // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
             Self::U16 { data, nodata } => {
-                // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
-                let v = unsafe { *data.get_unchecked(idx) };
-                if *nodata == Some(v) {
-                    f64::NAN
-                } else {
-                    v as f64
-                }
+                scalar_or_nan(unsafe { *data.get_unchecked(idx) }, *nodata, f64::NAN, |v| v as f64)
             }
+            // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
             Self::U8 { data, nodata } => {
-                // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
-                let v = unsafe { *data.get_unchecked(idx) };
-                if *nodata == Some(v) {
-                    f64::NAN
-                } else {
-                    v as f64
-                }
+                scalar_or_nan(unsafe { *data.get_unchecked(idx) }, *nodata, f64::NAN, |v| v as f64)
             }
-            Self::RgbU8Channel {
-                rgb,
-                channel,
-                nodata,
-            } => {
-                // SAFETY: Caller guarantees `idx < self.len() == rgb.len() / 3` and `*channel < 3`.
-                let v = unsafe { *rgb.get_unchecked(idx * 3 + (*channel as usize)) };
-                if *nodata == Some(v) {
-                    f64::NAN
-                } else {
-                    v as f64
-                }
-            }
+            // SAFETY: Caller guarantees `idx < self.len() == rgb.len() / 3` and `*channel < 3`.
+            Self::RgbU8Channel { rgb, channel, nodata } => scalar_or_nan(
+                unsafe { *rgb.get_unchecked(idx * 3 + (*channel as usize)) },
+                *nodata,
+                f64::NAN,
+                |v| v as f64,
+            ),
         }
     }
 
@@ -1044,13 +971,7 @@ impl BandData {
     #[inline(always)]
     pub fn get_i64(&self, idx: usize) -> Option<i64> {
         match self {
-            Self::I64 { data, nodata, valid } => {
-                if valid.as_ref().is_some_and(|m| m[idx] == 0) {
-                    return None;
-                }
-                let v = data[idx];
-                if *nodata == Some(v) { None } else { Some(v) }
-            }
+            Self::I64 { data, nodata, valid } => int64_opt(data, *nodata, valid.as_deref(), idx),
             _ => None,
         }
     }
@@ -1059,13 +980,7 @@ impl BandData {
     #[inline(always)]
     pub fn get_u64(&self, idx: usize) -> Option<u64> {
         match self {
-            Self::U64 { data, nodata, valid } => {
-                if valid.as_ref().is_some_and(|m| m[idx] == 0) {
-                    return None;
-                }
-                let v = data[idx];
-                if *nodata == Some(v) { None } else { Some(v) }
-            }
+            Self::U64 { data, nodata, valid } => int64_opt(data, *nodata, valid.as_deref(), idx),
             _ => None,
         }
     }
@@ -1077,14 +992,9 @@ impl BandData {
     #[inline(always)]
     pub unsafe fn get_i64_unchecked(&self, idx: usize) -> Option<i64> {
         match self {
+            // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
             Self::I64 { data, nodata, valid } => {
-                if let Some(m) = valid
-                    && unsafe { *m.get_unchecked(idx) } == 0
-                {
-                    return None;
-                }
-                let v = unsafe { *data.get_unchecked(idx) };
-                if *nodata == Some(v) { None } else { Some(v) }
+                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
             }
             _ => None,
         }
@@ -1097,14 +1007,9 @@ impl BandData {
     #[inline(always)]
     pub unsafe fn get_u64_unchecked(&self, idx: usize) -> Option<u64> {
         match self {
+            // SAFETY: Caller guarantees `idx < self.len() == data.len()` and `valid.len() == data.len()` when `Some`.
             Self::U64 { data, nodata, valid } => {
-                if let Some(m) = valid
-                    && unsafe { *m.get_unchecked(idx) } == 0
-                {
-                    return None;
-                }
-                let v = unsafe { *data.get_unchecked(idx) };
-                if *nodata == Some(v) { None } else { Some(v) }
+                unsafe { int64_opt_unchecked(data, *nodata, valid.as_deref(), idx) }
             }
             _ => None,
         }

@@ -92,26 +92,40 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
         {
             Self::with_shard_count(default_num_shards(), cap)
         }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            let map = rustc_hash::FxHashMap::with_capacity_and_hasher(cap, Default::default());
+            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+            let inner = std::cell::RefCell::new(map);
+            #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+            let inner = std::sync::RwLock::new(map);
+            Self { inner }
+        }
+    }
+
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    #[inline(always)]
+    fn with_map<R>(&self, f: impl FnOnce(&rustc_hash::FxHashMap<K, V>) -> R) -> R {
         #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
         {
-            Self {
-                inner: std::cell::RefCell::new(rustc_hash::FxHashMap::with_capacity_and_hasher(
-                    cap,
-                    Default::default(),
-                )),
-            }
+            f(&self.inner.borrow())
         }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
         {
-            Self {
-                inner: std::sync::RwLock::new(rustc_hash::FxHashMap::with_capacity_and_hasher(
-                    cap,
-                    Default::default(),
-                )),
-            }
+            f(&self.inner.read().unwrap_or_else(|e| e.into_inner()))
+        }
+    }
+
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    #[inline(always)]
+    fn with_map_mut<R>(&self, f: impl FnOnce(&mut rustc_hash::FxHashMap<K, V>) -> R) -> R {
+        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        {
+            f(&mut self.inner.borrow_mut())
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+        {
+            f(&mut self.inner.write().unwrap_or_else(|e| e.into_inner()))
         }
     }
 
@@ -120,19 +134,17 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn with_shard_count(num_shards: usize, cap: usize) -> Self {
         debug_assert!(num_shards.is_power_of_two());
-        {
-            let per_shard = if cap == 0 { 0 } else { cap.div_ceil(num_shards) };
-            let mut shards = Vec::with_capacity(num_shards);
-            for _ in 0..num_shards {
-                shards.push(Shard {
-                    table: parking_lot::RwLock::new(hashbrown::HashTable::with_capacity(per_shard)),
-                });
-            }
-            Self {
-                shards: shards.into_boxed_slice(),
-                shard_mask: num_shards - 1,
-                hasher: ahash::RandomState::new(),
-            }
+        let per_shard = if cap == 0 { 0 } else { cap.div_ceil(num_shards) };
+        let mut shards = Vec::with_capacity(num_shards);
+        for _ in 0..num_shards {
+            shards.push(Shard {
+                table: parking_lot::RwLock::new(hashbrown::HashTable::with_capacity(per_shard)),
+            });
+        }
+        Self {
+            shards: shards.into_boxed_slice(),
+            shard_mask: num_shards - 1,
+            hasher: ahash::RandomState::new(),
         }
     }
 
@@ -166,16 +178,9 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
         {
             self.shards.iter().map(|s| s.table.read().len()).sum()
         }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
-            self.inner.borrow().len()
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            self.inner.read().unwrap_or_else(|e| e.into_inner()).len()
+            self.with_map(|m| m.len())
         }
     }
 
@@ -198,16 +203,9 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
                 s.table.write().clear();
             }
         }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
-            self.inner.borrow_mut().clear();
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            self.inner.write().unwrap_or_else(|e| e.into_inner()).clear();
+            self.with_map_mut(|m| m.clear());
         }
     }
 
@@ -217,29 +215,7 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            let (hash, shard) = self.hash_and_shard(key);
-            shard
-                .table
-                .read()
-                .find(hash, |(k, _)| k.borrow() == key)
-                .is_some()
-        }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        {
-            self.inner.borrow().contains_key(key)
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            self.inner
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(key)
-        }
+        self.with_value(key, |_| ()).is_some()
     }
 
     #[inline(always)]
@@ -249,30 +225,7 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
         Q: Hash + Eq + ?Sized,
         V: Clone,
     {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            let (hash, shard) = self.hash_and_shard(key);
-            shard
-                .table
-                .read()
-                .find(hash, |(k, _)| k.borrow() == key)
-                .map(|(_, v)| v.clone())
-        }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        {
-            self.inner.borrow().get(key).cloned()
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            self.inner
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(key)
-                .cloned()
-        }
+        self.with_value(key, V::clone)
     }
 
     #[inline(always)]
@@ -290,20 +243,9 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
                 .find(hash, |(k, _)| k.borrow() == key)
                 .map(|(_, v)| f(v))
         }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
-            self.inner.borrow().get(key).map(f)
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            self.inner
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(key)
-                .map(f)
+            self.with_map(|m| m.get(key).map(f))
         }
     }
 
@@ -322,20 +264,9 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
                 .find_mut(hash, |(k, _)| k.borrow() == key)
                 .map(|(_, v)| f(v))
         }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
-            self.inner.borrow_mut().get_mut(key).map(f)
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            self.inner
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_mut(key)
-                .map(f)
+            self.with_map_mut(|m| m.get_mut(key).map(f))
         }
     }
 
@@ -355,19 +286,9 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
                 }
             }
         }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
-            self.inner.borrow_mut().insert(key, value)
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            self.inner
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, value)
+            self.with_map_mut(|m| m.insert(key, value))
         }
     }
 
@@ -386,19 +307,9 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
                 .ok()
                 .map(|occ| occ.remove().0)
         }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
-            self.inner.borrow_mut().remove_entry(key)
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            self.inner
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove_entry(key)
+            self.with_map_mut(|m| m.remove_entry(key))
         }
     }
 
@@ -420,28 +331,15 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
             }
             None
         }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
-            let mut guard = self.inner.borrow_mut();
-            let should_remove = guard.get_key_value(key).is_some_and(|(k, v)| pred(k, v));
-            if should_remove {
-                guard.remove_entry(key)
-            } else {
-                None
-            }
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            let should_remove = guard.get_key_value(key).is_some_and(|(k, v)| pred(k, v));
-            if should_remove {
-                guard.remove_entry(key)
-            } else {
-                None
-            }
+            self.with_map_mut(|m| {
+                if m.get_key_value(key).is_some_and(|(k, v)| pred(k, v)) {
+                    m.remove_entry(key)
+                } else {
+                    None
+                }
+            })
         }
     }
 
@@ -461,23 +359,12 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
                 hashbrown::hash_table::Entry::Vacant(vac) => vac.insert((key, f())).get().1.clone(),
             }
         }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
-            self.inner.borrow_mut().entry(key).or_insert_with(f).clone()
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            {
-                let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-                if let Some(v) = guard.get(&key) {
-                    return v.clone();
-                }
+            if let Some(v) = self.with_map(|m| m.get(&key).cloned()) {
+                return v;
             }
-            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            guard.entry(key).or_insert_with(f).clone()
+            self.with_map_mut(|m| m.entry(key).or_insert_with(f).clone())
         }
     }
 
@@ -501,34 +388,17 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
                 }
             }
         }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
             use std::collections::hash_map::Entry;
-            let mut guard = self.inner.borrow_mut();
-            match guard.entry(key) {
+            self.with_map_mut(|m| match m.entry(key) {
                 Entry::Occupied(occ) => on_occupied(occ.get()),
                 Entry::Vacant(vac) => {
                     let (v, res) = make_vacant();
                     vac.insert(v);
                     res
                 }
-            }
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            use std::collections::hash_map::Entry;
-            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            match guard.entry(key) {
-                Entry::Occupied(occ) => on_occupied(occ.get()),
-                Entry::Vacant(vac) => {
-                    let (v, res) = make_vacant();
-                    vac.insert(v);
-                    res
-                }
-            }
+            })
         }
     }
 
@@ -550,30 +420,13 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
                 }
             }
         }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
-            let mut guard = self.inner.borrow_mut();
-            match guard.entry(key) {
-                std::collections::hash_map::Entry::Occupied(o) => f(o.get(), false),
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    let r = v.insert(init());
-                    f(r, true)
-                }
-            }
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            match guard.entry(key) {
-                std::collections::hash_map::Entry::Occupied(o) => f(o.get(), false),
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    let r = v.insert(init());
-                    f(r, true)
-                }
-            }
+            use std::collections::hash_map::Entry;
+            self.with_map_mut(|m| match m.entry(key) {
+                Entry::Occupied(o) => f(o.get(), false),
+                Entry::Vacant(v) => f(v.insert(init()), true),
+            })
         }
     }
 
@@ -584,19 +437,9 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
                 s.table.write().retain(|(k, v)| f(k, v));
             }
         }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
-            self.inner.borrow_mut().retain(|k, v| f(k, v));
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            self.inner
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|k, v| f(k, v));
+            self.with_map_mut(|m| m.retain(|k, v| f(k, v)));
         }
     }
 
@@ -632,22 +475,13 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
                 }
             }
         }
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
-            let guard = self.inner.borrow();
-            for (k, v) in guard.iter() {
-                f(k, v);
-            }
-        }
-        #[cfg(all(
-            not(all(feature = "native-io", not(target_arch = "wasm32"))),
-            not(all(target_arch = "wasm32", not(target_feature = "atomics")))
-        ))]
-        {
-            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-            for (k, v) in guard.iter() {
-                f(k, v);
-            }
+            self.with_map(|m| {
+                for (k, v) in m.iter() {
+                    f(k, v);
+                }
+            });
         }
     }
 
