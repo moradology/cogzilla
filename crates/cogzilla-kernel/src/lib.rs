@@ -135,6 +135,12 @@ pub mod pixel_selection;
 pub mod png_fast;
 pub mod point_expr;
 pub mod render;
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+pub(crate) mod simd_f32;
 pub mod source;
 pub mod vector;
 pub mod webp_fast;
