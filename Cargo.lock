@@ -870,6 +870,7 @@ name = "cogzilla-zonal"
 version = "0.14.0"
 dependencies = [
  "bytes",
+ "cogzilla-codec",
  "cogzilla-io",
  "cogzilla-kernel",
  "cogzilla-parquet",
