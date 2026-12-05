@@ -1999,7 +1999,6 @@ fn format_rfc1123_now() -> String {
         .replace("+0000", "GMT")
 }
 
-/// Top-level keys only. Accepts string values only. Ignores a leading BOM. Invalid JSON returns `None`.
 /// Non-empty `access_token` from a token-endpoint JSON body, else a `parse`-stage error.
 fn require_access_token(
     text: &str,
@@ -2011,6 +2010,7 @@ fn require_access_token(
         .ok_or_else(|| CredentialError::new(provider, "parse", detail))
 }
 
+/// Top-level keys only. Accepts string values only. Ignores a leading BOM. Invalid JSON returns `None`.
 fn extract_json_str(json: &str, key: &str) -> Option<String> {
     let json = json.strip_prefix('\u{feff}').unwrap_or(json);
     let value = serde_json::from_str::<serde_json::Value>(json).ok()?;

@@ -85,6 +85,12 @@ impl std::str::FromStr for VectorTileFormat {
 pub use crate::plan::VectorExtractMode;
 
 impl VectorExtractMode {
+    /// MVT layer name for this mode; same as [`Self::as_str`].
+    #[deprecated(note = "use `as_str`")]
+    pub const fn layer_name(self) -> &'static str {
+        self.as_str()
+    }
+
     pub fn from_tile_algorithm(alg: Option<&str>) -> Result<Self, TilerError> {
         match alg.map(str::trim) {
             Some(s) if s.eq_ignore_ascii_case("contours") => Ok(Self::Contours),

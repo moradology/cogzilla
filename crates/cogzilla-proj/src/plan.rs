@@ -75,6 +75,7 @@ fn wrap_rad_pi(d: f64) -> f64 {
 /// high side for bilinear taps. Returns `(min_col, max_col, min_row, max_row)`, or `None`
 /// when the clamped window is empty.
 #[inline(always)]
+#[doc(hidden)]
 pub fn checked_src_bounds(
     min_u: f32,
     max_u: f32,
@@ -93,6 +94,7 @@ pub fn checked_src_bounds(
 /// Whether the source `u/v` extent, including the `+1` bilinear tap, lies wholly inside the
 /// raster, so samplers can skip per-pixel bounds checks.
 #[inline(always)]
+#[doc(hidden)]
 pub fn src_window_all_in_bounds(
     min_u: f32,
     max_u: f32,
@@ -111,6 +113,7 @@ pub fn src_window_all_in_bounds(
 /// knot except the last row/column, plus the last output pixel's position on the far edge
 /// cells (a pixel-exact bound rather than the knot box).
 #[inline]
+#[doc(hidden)]
 pub fn grid2d_uv_minmax<const N: usize>(
     grid_u: &[f32; GRID_DIM * GRID_DIM],
     grid_v: &[f32; GRID_DIM * GRID_DIM],
