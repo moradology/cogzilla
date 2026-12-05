@@ -3,7 +3,7 @@
 
 use cogzilla_tiler::mosaic::catalog_ops::{ResolvedMosaic, flatten_grouped_hrefs};
 use crate::http::mosaicjson::{MosaicEndpoint, mosaic_reader, query_scenes_3857, query_scenes_wgs84};
-use crate::http::statistics::dispatch_geojson_stats;
+use crate::http::statistics::{FailedAssetSink, dispatch_geojson_stats};
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::OutputFormat;
 use cogzilla_tiler::deps::proj::TileCoord;
@@ -381,10 +381,11 @@ where
     let mosaic = Arc::new(endpoint.resolve(engine).await?);
     let (bounds, stats_opts, pq_shared) = (mosaic.effective_bounds_wgs84(), build_stats_options(&pq, false)?, Arc::new(pq.clone()));
 
+    let failed_sink = FailedAssetSink::default();
     let compute_for_mask = {
-        let (eng_m, mosaic_m, opts_m, pq_m) = (Arc::clone(engine), Arc::clone(&mosaic), stats_opts.clone(), Arc::clone(&pq_shared));
+        let (eng_m, mosaic_m, opts_m, pq_m, sink_m) = (Arc::clone(engine), Arc::clone(&mosaic), stats_opts.clone(), Arc::clone(&pq_shared), failed_sink.clone());
         Arc::new(move |mask: Arc<PolygonMask>, bbox: [f64; 4]| {
-            let (eng, mosaic_c, opts, pq_c) = (Arc::clone(&eng_m), Arc::clone(&mosaic_m), opts_m.clone(), Arc::clone(&pq_m));
+            let (eng, mosaic_c, opts, pq_c, sink) = (Arc::clone(&eng_m), Arc::clone(&mosaic_m), opts_m.clone(), Arc::clone(&pq_m), sink_m.clone());
             async move {
                 let (_, scenes) = if mask.is_empty() {
                     (Vec::new(), Vec::new())
@@ -394,7 +395,9 @@ where
                 if scenes.is_empty() {
                     return compute_mosaic_empty_polygon_stats(&eng, &mosaic_c, &mask, &pq_c, &opts).await;
                 }
-                compute_mosaic_scenes_statistics_with_fold(&eng, &scenes, bbox, Some(&mask), &pq_c, &opts).await
+                let (json, used, failed) = compute_mosaic_scenes_statistics_with_fold(&eng, &scenes, bbox, Some(&mask), &pq_c, &opts).await?;
+                sink.extend(failed);
+                Ok((json, used))
             }
         })
     };
@@ -407,12 +410,15 @@ where
     }
     if *method == Method::GET || body_bytes.is_empty() {
         let (_, scenes) = query_scenes_wgs84(&mosaic, bounds, &pq, None).await?;
-        let (json, used) = compute_mosaic_scenes_statistics_with_fold(engine, &scenes, bounds, None, &pq, &stats_opts).await?;
+        let (json, used, failed) = compute_mosaic_scenes_statistics_with_fold(engine, &scenes, bounds, None, &pq, &stats_opts).await?;
         let mut resp = plain_resp(StatusCode::OK, Bytes::from(json.to_string()), "application/json");
         attach_x_assets(&mut resp, &used);
+        crate::tile_cache::attach_failed_assets(&mut resp, &failed);
         return Ok(resp);
     }
-    dispatch_geojson_stats(&body_bytes, pq.coord_crs.as_ref(), pq.return_geometry, ndjson, true, compute_for_mask).await
+    let mut resp = dispatch_geojson_stats(&body_bytes, pq.coord_crs.as_ref(), pq.return_geometry, ndjson, true, compute_for_mask).await?;
+    failed_sink.attach(&mut resp);
+    Ok(resp)
 }
 
 #[cfg(test)]

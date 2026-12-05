@@ -20,7 +20,7 @@ use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
 use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_rgba_output};
-use crate::error::{TilerError, asset_fetch_error};
+use crate::error::TilerError;
 use crate::mosaic::fold::{FirstAccumulator, SceneErrorTracker};
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::mosaic::render_ops::{
@@ -744,7 +744,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
 
 /// Compute statistics over a mosaicked set of assets folded through [`Fold`]
 /// (honouring all 9 `pixel_selection` methods, `bidx`, `unscale`, `nodata`, `width`/`height`,
-/// `max_size`, and optional `poly_mask`), returning `(stats_json, used_assets)`.
+/// `max_size`, and optional `poly_mask`), returning `(stats_json, used_assets, failed_assets)`.
 #[allow(clippy::too_many_arguments)]
 pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     tiler: &TilerContext<S>,
@@ -755,7 +755,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     stats_opts: &StatsOptions,
     build_expr_bands: impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
     resolve_fallback_dims: impl Fn(&OpenedCog, [f64; 4], u32) -> (u32, u32),
-) -> Result<(Value, Vec<String>), TilerError> {
+) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
     if scenes.is_empty() {
         return Err(TilerError::NotFound(
             "no mosaic scenes intersect requested geometry".into(),
@@ -764,6 +764,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     let scenes = &scenes[..scenes.len().min(64)];
     let method = opts.pixel_selection;
     let dst_crs = CrsModel::Geographic;
+    let mut tracker = SceneErrorTracker::default();
 
     if let Some(mask) = poly_mask
         && opts.width.is_none()
@@ -772,7 +773,6 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         && scenes.iter().all(|s| s.len() == 1)
     {
         let mut opened: Vec<(String, Arc<OpenedCog>)> = Vec::with_capacity(scenes.len());
-        let mut open_err: Option<TilerError> = None;
         for scene in scenes {
             let u = &scene[0];
             match tiler
@@ -781,13 +781,11 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 .map(|c| tiler.store.with_nodata(&c, opts.nodata))
             {
                 Ok(c) => opened.push((u.clone(), c)),
-                Err(e) if e.is_fatal() => return Err(e),
-                Err(TilerError::Io(e)) => open_err = Some(asset_fetch_error(u, e)),
-                Err(e) => open_err = Some(e),
+                Err(e) => tracker.record_open_error(scene, e, true, false)?,
             }
         }
         if opened.is_empty() {
-            return Err(open_err.unwrap_or_else(|| {
+            return Err(tracker.last_err.unwrap_or_else(|| {
                 TilerError::NotFound("no readable mosaic scenes intersect requested bounds".into())
             }));
         }
@@ -817,7 +815,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         )
         .await?
         {
-            return Ok(exact);
+            return Ok((exact.0, exact.1, tracker.failed_assets));
         }
     }
 
@@ -831,11 +829,16 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     let mut fold_f64: Option<Fold<f64>> = None;
     let mut fold: Option<Fold> = None;
     let mut taken = 0usize;
-    let mut tracker = SceneErrorTracker::default();
+    // Scenes the exact fast path already failed to open stay recorded in `tracker` (so they still
+    // reach `X-Failed-Assets` when `First` finishes early) and are not re-fetched here.
+    let fast_path_failed = tracker.failed_assets.len();
 
     for (scene_i, scene) in scenes.iter().enumerate() {
         if scene_i > 0 {
             tokio::task::consume_budget().await;
+        }
+        if scene.first().is_some_and(|u| tracker.failed_assets[..fast_path_failed].contains(u)) {
+            continue;
         }
         let Some(cogs) =
             try_open_scene_cogs(&tiler.store, scene, opts.nodata, &mut tracker).await?
@@ -1087,13 +1090,14 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                     geom_kind,
                 ),
                 Vec::new(),
+                Vec::new(),
             ));
         }
         return Err(TilerError::NotFound(
             "no readable mosaic scenes intersect requested bounds".into(),
         ));
     }
-    let used_assets = tracker.used_assets;
+    let (used_assets, failed_assets) = (tracker.used_assets, tracker.failed_assets);
 
     let (out_w, out_h) = out_dims.unwrap_or((1, 1));
     let total_px = (out_w as usize).saturating_mul(out_h as usize);
@@ -1158,7 +1162,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 mask,
                 &eff_opts,
             )?;
-            return Ok((json, used_assets));
+            return Ok((json, used_assets, failed_assets));
         }
         let mut out = Map::new();
         for bi in 0..out_nb {
@@ -1166,7 +1170,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             let (key, desc) = key_desc(bi);
             out.insert(key, compute_f64_band_stats(plane, &desc, &eff_opts));
         }
-        return Ok((Value::Object(out), used_assets));
+        return Ok((Value::Object(out), used_assets, failed_assets));
     }
     let (out_nb, combined): (usize, Vec<f32>) = match fold.and_then(Fold::finish) {
         Some(Selected { bands, values }) => (bands, values),
@@ -1202,7 +1206,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             mask,
             &eff_opts,
         )?;
-        return Ok((json, used_assets));
+        return Ok((json, used_assets, failed_assets));
     }
 
     let mut out = Map::new();
@@ -1211,7 +1215,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         let (key, desc) = key_desc(bi);
         out.insert(key, compute_f32_band_stats(plane, &desc, &eff_opts));
     }
-    Ok((Value::Object(out), used_assets))
+    Ok((Value::Object(out), used_assets, failed_assets))
 }
 
 type ResolvedMosaicStatsBands = (Vec<u16>, Vec<String>, Option<RenderStyle>);
@@ -2607,7 +2611,7 @@ mod tests {
         assert!(matches!(err, TilerError::NotFound(_)));
 
         // Selection::First early-exits after scene 1 fills all pixels
-        let (v_first, used_first) = compute_mosaic_scenes_statistics_with_fold(
+        let (v_first, used_first, _) = compute_mosaic_scenes_statistics_with_fold(
             &tiler,
             &scenes,
             bbox,
@@ -2623,7 +2627,7 @@ mod tests {
         assert_eq!(v_first["b1"]["mean"], 10.0);
 
         // Selection::Mean averages 10 and 30 -> 20
-        let (v_mean, used_mean) = compute_mosaic_scenes_statistics_with_fold(
+        let (v_mean, used_mean, _) = compute_mosaic_scenes_statistics_with_fold(
             &tiler,
             &scenes,
             bbox,
@@ -2641,7 +2645,7 @@ mod tests {
         assert_eq!(v_mean["b1"]["max"], 20.0);
 
         // Selection::Highest picks 30
-        let (v_max, _) = compute_mosaic_scenes_statistics_with_fold(
+        let (v_max, _, _) = compute_mosaic_scenes_statistics_with_fold(
             &tiler,
             &scenes,
             bbox,
@@ -2657,7 +2661,7 @@ mod tests {
         assert_eq!(v_max["b1"]["min"], 30.0);
 
         // Selection::Count reports 2.0 per pixel with description "count"
-        let (v_count, _) = compute_mosaic_scenes_statistics_with_fold(
+        let (v_count, _, _) = compute_mosaic_scenes_statistics_with_fold(
             &tiler,
             &scenes,
             bbox,
@@ -2696,7 +2700,7 @@ mod tests {
 
         // Global f64 fold stats: mean over all (y in 0..4, x in 0..4) of base + 10*y + x + 0.25
         // = base + 15.0 + 1.5 + 0.25 = 1_000_000_016.75.
-        let (v_global, _) = compute_mosaic_scenes_statistics_with_fold(
+        let (v_global, _, _) = compute_mosaic_scenes_statistics_with_fold(
             &tiler,
             &scenes,
             bbox,
@@ -2723,7 +2727,7 @@ mod tests {
         let mut opts_poly = default_stats_opts(Selection::Mean);
         opts_poly.width = Some(4);
         opts_poly.height = Some(4);
-        let (v_poly, _) = compute_mosaic_scenes_statistics_with_fold(
+        let (v_poly, _, _) = compute_mosaic_scenes_statistics_with_fold(
             &tiler,
             &scenes,
             bbox,
@@ -2747,7 +2751,7 @@ mod tests {
         // With area_weighted=false, rows 2 and 3 have equal weight -> exact 1_000_000_025.75.
         let mut unweighted_stats_opts = stats_opts.clone();
         unweighted_stats_opts.area_weighted = false;
-        let (v_poly_unweighted, _) = compute_mosaic_scenes_statistics_with_fold(
+        let (v_poly_unweighted, _, _) = compute_mosaic_scenes_statistics_with_fold(
             &tiler,
             &scenes,
             bbox,
@@ -2780,7 +2784,7 @@ mod tests {
 
         // Native exact mosaic fold fast path (poly_mask=Some, width/height/expr=None, single-asset scenes)
         let poly = rect_polygon_mask([0.25, 0.25, 1.75, 1.75]);
-        let (v_exact, used_exact) = compute_mosaic_scenes_statistics_with_fold(
+        let (v_exact, used_exact, _) = compute_mosaic_scenes_statistics_with_fold(
             &tiler,
             &scenes,
             [0.25, 0.25, 1.75, 1.75],
@@ -2800,7 +2804,7 @@ mod tests {
         );
 
         // Degenerate point bbox expands by 0.5 pixel and still computes valid stats
-        let (v_pt, _) = compute_mosaic_scenes_statistics_with_fold(
+        let (v_pt, _, _) = compute_mosaic_scenes_statistics_with_fold(
             &tiler,
             &scenes,
             [1.0, 1.0, 1.0, 1.0],
@@ -2821,7 +2825,7 @@ mod tests {
         let mut oob_opts = default_stats_opts(Selection::Mean);
         oob_opts.width = Some(4);
         oob_opts.height = Some(4);
-        let (v_oob, used_oob) = compute_mosaic_scenes_statistics_with_fold(
+        let (v_oob, used_oob, _) = compute_mosaic_scenes_statistics_with_fold(
             &tiler,
             &scenes,
             oob_bbox,
@@ -2870,7 +2874,7 @@ mod tests {
         opts.expr_raw = Some("b1+b2");
         opts.orig_expr_raw = Some("b1 + b2");
 
-        let (v, used) = compute_mosaic_scenes_statistics_with_fold(
+        let (v, used, _) = compute_mosaic_scenes_statistics_with_fold(
             &tiler,
             &scenes,
             bbox,
