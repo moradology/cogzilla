@@ -42,17 +42,18 @@ fn build_mosaic_tilejson(
     minzoom: u8,
     maxzoom: u8,
 ) -> serde_json::Value {
-    serde_json::json!({
-        "tilejson": "3.0.0",
-        "version": doc_version,
-        "scheme": "xyz",
-        "tiles": [],
-        "minzoom": minzoom,
-        "maxzoom": maxzoom,
-        "bounds": bounds,
-        "center": [0.5 * (bounds[0] + bounds[2]), 0.5 * (bounds[1] + bounds[3]), minzoom],
-        "raster_layers": {},
-    })
+    let mut tj = crate::api::ogc_docs::build_tilejson_3(&crate::api::ogc_docs::TileJsonSpec {
+        name: None,
+        version: doc_version,
+        tiles: Vec::new(),
+        minzoom: i64::from(minzoom),
+        maxzoom: i64::from(maxzoom),
+        bounds,
+    });
+    if let Some(obj) = tj.as_object_mut() {
+        obj.insert("raster_layers".into(), serde_json::json!({}));
+    }
+    tj
 }
 
 
@@ -546,6 +547,7 @@ pub(super) async fn handle_mosaic_get(
                         tile_query: &tile_q,
                         capabilities_query: raw_query,
                         use_epsg: pq.use_epsg,
+                        layer_identifier: None,
                     },
                 )
             };

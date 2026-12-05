@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use cogzilla_pgstac::{PgStac, SearchRecord};
 use crate::pgstac_http::query_params::query_value;
-use crate::pgstac_http::search_meta::{build_collection_search, tile_limits};
-use cogzilla_tiler::pgstac_ops::{tms_tile_limits, tms_tilejson_extent};
+use crate::pgstac_http::search_meta::{build_collection_search, pgstac_tile_matrix_set_limits};
+use cogzilla_tiler::pgstac_ops::tms_tilejson_extent;
 use crate::http::Resp;
 use crate::http::pgstac::{Ctx, db_error, detail, invalid_param, json_resp, missing_query_param, param_error};
 use http_body_util::Full;
@@ -108,11 +108,7 @@ pub(super) fn tileset(
         Ok(e) => e,
         Err(r) => return r,
     };
-    let limits: Vec<Value> = if tms == "WebMercatorQuad" {
-        (minzoom.clamp(0, 30)..=maxzoom.clamp(0, 30)).map(|z| tile_limits(z, bounds)).collect()
-    } else {
-        tms_tile_limits(tms_def, minzoom, maxzoom, bounds)
-    };
+    let limits = pgstac_tile_matrix_set_limits(tms_def, minzoom, maxzoom, bounds);
     json_resp(
         StatusCode::OK,
         &build_tileset_doc(ctx.host, base, tms, tms_def.crs_uri, limits, bounds, pairs),

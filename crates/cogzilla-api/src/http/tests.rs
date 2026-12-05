@@ -429,6 +429,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
         tile_query: "url=https://ex.com/a.tif&rescale=0,100",
         capabilities_query: "url=https://ex.com/a.tif&rescale=0,100&tile_format=webp&tile_scale=2",
         use_epsg: false,
+        layer_identifier: None,
     });
     for needle in ["xmlns=\"http://www.opengis.net/wmts/1.0\"", "Test &amp; &lt;Layer&gt;", "http://localhost:8080/cog/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}@2x.webp?url=https://ex.com/a.tif&amp;rescale=0,100", "<TileWidth>512</TileWidth>", "<ows:Identifier>8</ows:Identifier>", "<ows:Identifier>10</ows:Identifier>"] {
         assert!(xml.contains(needle), "missing {needle}");
@@ -514,6 +515,7 @@ fn geospatial_bounds_reproject_and_user_defined_crs_parity() {
         tile_query: "url=a.tif",
         capabilities_query: "url=a.tif&tile_format=tif",
         use_epsg: false,
+        layer_identifier: None,
     });
     assert!(tif_xml.contains("<Format>image/tiff; application=geotiff</Format>"));
     let pq_mh = parse_query(Some("url=a.tif&width=256"));

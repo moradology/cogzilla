@@ -574,6 +574,7 @@ async fn handle_cog_wmts(
         tile_query: &tile_q,
         capabilities_query: raw_query,
         use_epsg: pq.use_epsg,
+        layer_identifier: None,
     };
     let xml = if let Some(tms) = explicit_tms {
         let (dmin, dmax) = cog_tms_zoom_range_with_ortho(&engine.tiler, &cogs[0], tms, &ortho)?;
