@@ -394,59 +394,17 @@ pub async fn eval_single_epoch_spatial_alg_stats_native<S: CogBlockStore + crate
     alg_name: &str,
     stats_opts: &cogzilla_zonal::StatsOptions,
 ) -> Result<serde_json::Value, TilerError> {
-    if all_cog
-        && dem_slots.is_none()
-        && crate::stac::server_ops::is_single_band_fast_stats(bands)
-    {
-        let cogs: Vec<_> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
-        let default_ortho = OrthoOptions::default();
-        let stat = crate::bbox::render_native_preview_stats_style(
-            tiler,
-            &cogs,
-            &crate::bbox::BboxStatsRequest {
-                bbox,
-                width: out_w,
-                height: out_h,
-                poly_mask: None,
-                style: bands,
-                resample,
-                nodata_override: nodata,
-                unscale,
-                description: alg_name,
-                stats_opts,
-                ortho: &default_ortho,
-            },
-        )
-        .await?;
-        return Ok(serde_json::json!({ "b1": stat }));
-    }
+    let cogs: Option<Vec<Arc<OpenedCog>>> = all_cog
+        .then(|| assets.iter().filter_map(|a| a.as_cog().cloned()).collect());
     let default_ortho = OrthoOptions::default();
-    let raw = render_stac_raster_bbox_opt_with_ortho(
-        tiler,
-        assets,
-        dem_slots,
-        &crate::bbox::BboxRenderRequest {
-            bbox,
-            dst_crs: &CrsModel::Geographic,
-            native_preview: true,
-            width: out_w,
-            height: out_h,
-            poly_mask: None,
-            style: bands,
-            resample,
-            format: OutputFormat::RawF32,
-            nodata_override: nodata,
-            custom_lut: None,
-            color_formula: None,
-            return_mask: true,
-            unscale,
-            ortho: &default_ortho,
-        },
+    let req = crate::stac::server_ops::raw_f32_stats_render_req(
+        bbox, &CrsModel::Geographic, true, (out_w, out_h), None,
+        bands, resample, nodata, unscale, &default_ortho,
+    );
+    crate::stac::server_ops::eval_spatial_alg_stats_core(
+        tiler, assets, cogs.as_deref(), dem_slots, alg_name, stats_opts, &req,
     )
-    .await?;
-    Ok(crate::stac::server_helpers::raw_f32_planes_to_stats_map(
-        tiler, &raw, (out_w as usize) * (out_h as usize), alg_name, stats_opts,
-    ))
+    .await
 }
 
 /// Union WGS84 bounds across `assets` (fallback when single STAC item has no `bbox`).

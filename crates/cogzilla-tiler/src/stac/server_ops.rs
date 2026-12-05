@@ -317,6 +317,82 @@ pub fn check_epochs_intersect_tile_native<S: CogBlockStore>(
 
 /// Evaluate compiled expressions over a bbox for `GET /stac/statistics` (single- or multi-epoch).
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn raw_f32_stats_render_req<'a>(
+    bbox: [f64; 4],
+    dst_crs: &'a CrsModel,
+    native_preview: bool,
+    dims: (u32, u32),
+    poly_mask: Option<&'a PolygonMask>,
+    style: &'a RenderStyle,
+    resample: ResampleMode,
+    nodata_override: Option<f64>,
+    unscale: bool,
+    ortho: &'a OrthoOptions,
+) -> crate::bbox::BboxRenderRequest<'a> {
+    crate::bbox::BboxRenderRequest {
+        bbox,
+        dst_crs,
+        native_preview,
+        width: dims.0,
+        height: dims.1,
+        poly_mask,
+        style,
+        resample,
+        format: OutputFormat::RawF32,
+        nodata_override,
+        custom_lut: None,
+        color_formula: None,
+        return_mask: true,
+        unscale,
+        ortho,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn eval_spatial_alg_stats_core<S: CogBlockStore + crate::stac::ZarrByteStore>(
+    ctx: &TilerContext<S>,
+    assets: &[NativeStacAsset<S>],
+    cogs_opt: Option<&[Arc<OpenedCog>]>,
+    dem_slots: Option<&[u16]>,
+    alg_name: &str,
+    stats_opts: &StatsOptions,
+    req: &crate::bbox::BboxRenderRequest<'_>,
+) -> Result<Value, TilerError> {
+    if let Some(cogs) = cogs_opt
+        && dem_slots.is_none()
+        && is_single_band_fast_stats(req.style)
+    {
+        let stats_req = crate::bbox::BboxStatsRequest {
+            bbox: req.bbox,
+            width: req.width,
+            height: req.height,
+            poly_mask: req.poly_mask,
+            style: req.style,
+            resample: req.resample,
+            nodata_override: req.nodata_override,
+            unscale: req.unscale,
+            description: alg_name,
+            stats_opts,
+            ortho: req.ortho,
+        };
+        let stat = if req.native_preview {
+            render_native_preview_stats_style(ctx, cogs, &stats_req).await?
+        } else {
+            render_wgs84_bbox_stats_style_with_ortho(ctx, cogs, &stats_req).await?
+        };
+        return Ok(json!({ "b1": stat }));
+    }
+    let raw = if req.native_preview {
+        crate::stac::tile_helpers::render_stac_raster_bbox_opt_with_ortho(ctx, assets, dem_slots, req).await?
+    } else {
+        render_mixed_raster_bbox_with_ortho(ctx, assets, req, dem_slots).await?
+    };
+    Ok(raw_f32_planes_to_stats_map(
+        ctx, &raw, (req.width as usize) * (req.height as usize), alg_name, stats_opts,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn eval_compiled_expr_stats_native<S: CogBlockStore + crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
@@ -368,29 +444,11 @@ pub async fn eval_compiled_expr_stats_native<S: CogBlockStore + crate::stac::Zar
             .await?
         } else {
             let default_ortho = OrthoOptions::default();
-            let pixels = render_expr_f32_plane(
-                ctx,
-                assets,
-                &crate::bbox::BboxRenderRequest {
-                    bbox,
-                    dst_crs: eval_crs,
-                    native_preview,
-                    width: out_w,
-                    height: out_h,
-                    poly_mask: None,
-                    style: &bands,
-                    resample,
-                    format: OutputFormat::RawF32,
-                    nodata_override: nodata,
-                    custom_lut: None,
-                    color_formula: None,
-                    return_mask: true,
-                    unscale,
-                    ortho: &default_ortho,
-                },
-                slot_bands,
-            )
-            .await?;
+            let req = raw_f32_stats_render_req(
+                bbox, eval_crs, native_preview, (out_w, out_h), None,
+                &bands, resample, nodata, unscale, &default_ortho,
+            );
+            let pixels = render_expr_f32_plane(ctx, assets, &req, slot_bands).await?;
             compute_f32_band_stats_with_context(ctx, &pixels, &desc, stats_opts)
         };
         map.insert(format!("b{}", idx + 1), stat);
@@ -457,57 +515,12 @@ pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore + crate::stac::
         return Ok(empty_alg_stats_map(alg_name, stats_opts));
     }
     let (def_w, def_h) = aspect_preserving_dims(poly_bbox, max_size);
-    let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
-    if let Some(cogs) = cogs_opt
-        && dem_slots.is_none()
-        && is_single_band_fast_stats(bands)
-    {
-        let stat = render_wgs84_bbox_stats_style_with_ortho(
-            ctx,
-            cogs,
-            &crate::bbox::BboxStatsRequest {
-                bbox: poly_bbox,
-                width: out_w,
-                height: out_h,
-                poly_mask: Some(mask),
-                style: bands,
-                resample,
-                nodata_override: nodata,
-                unscale,
-                description: alg_name,
-                stats_opts,
-                ortho,
-            },
-        )
-        .await?;
-        return Ok(json!({ "b1": stat }));
-    }
-    let raw = render_mixed_raster_bbox_with_ortho(
-        ctx,
-        assets,
-        &crate::bbox::BboxRenderRequest {
-            bbox: poly_bbox,
-            dst_crs: &CrsModel::Geographic,
-            native_preview: false,
-            width: out_w,
-            height: out_h,
-            poly_mask: Some(mask),
-            style: bands,
-            resample,
-            format: OutputFormat::RawF32,
-            nodata_override: nodata,
-            custom_lut: None,
-            color_formula: None,
-            return_mask: true,
-            unscale,
-            ortho,
-        },
-        dem_slots,
-    )
-    .await?;
-    Ok(raw_f32_planes_to_stats_map(
-        ctx, &raw, (out_w as usize) * (out_h as usize), alg_name, stats_opts,
-    ))
+    let dims = resolve_query_dims(def_w, def_h, width, height);
+    let req = raw_f32_stats_render_req(
+        poly_bbox, &CrsModel::Geographic, false, dims, Some(mask),
+        bands, resample, nodata, unscale, ortho,
+    );
+    eval_spatial_alg_stats_core(ctx, assets, cogs_opt, dem_slots, alg_name, stats_opts, &req).await
 }
 
 /// Parameters for [`eval_post_expr_polygon_stats_native`].
@@ -650,29 +663,11 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore + crate::stac:
         if unscale {
             apply_unscale(&mut bands);
         }
-        let pixels = render_expr_f32_plane(
-            ctx,
-            assets,
-            &crate::bbox::BboxRenderRequest {
-                bbox: eval_bbox,
-                dst_crs: &eval_crs,
-                native_preview: false,
-                width: out_w,
-                height: out_h,
-                poly_mask: None,
-                style: &bands,
-                resample,
-                format: OutputFormat::RawF32,
-                nodata_override: nodata,
-                custom_lut: None,
-                color_formula: None,
-                return_mask: true,
-                unscale,
-                ortho,
-            },
-            slots,
-        )
-        .await?;
+        let req = raw_f32_stats_render_req(
+            eval_bbox, &eval_crs, false, (out_w, out_h), None,
+            &bands, resample, nodata, unscale, ortho,
+        );
+        let pixels = render_expr_f32_plane(ctx, assets, &req, slots).await?;
         rendered.push((format!("b{}", idx + 1), desc, pixels));
     }
     let plane_refs: Vec<(&str, &str, &[f32])> = rendered
