@@ -239,6 +239,8 @@ impl<S: CogBlockStore> TilerContext<S> {
         let grid_w = tx1 - tx0 + 1;
         let grid_h = ty1 - ty0 + 1;
         let band0 = elev.band_1based.saturating_sub(1);
+        // Read the GPU slot once: it may fill mid-request, and the branches below must agree.
+        let gpu = self.gpu.get();
 
         let mut math_read = match elev.math {
             Some(prog) => Some(
@@ -250,7 +252,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         band_1based: elev.band_1based,
                         math: Some(prog),
                         unscale: req.unscale,
-                        defer_math: self.gpu.is_some(),
+                        defer_math: gpu.is_some(),
                     },
                 ))
                 .await?,
@@ -261,7 +263,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         if let Some(prog) = elev.math
             && let Some(read) = math_read.as_mut()
         {
-            if let Some(gpu) = self.gpu.as_ref() {
+            if let Some(gpu) = gpu {
                 let ref_vecs: Vec<_> = prog.used_bands.iter().map(|&b| read.band(b)).collect();
                 let srcs: Vec<BandSource<'_>> = prog
                     .used_bands
@@ -333,7 +335,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             read.compute_math(cog, prog, req.unscale);
         }
 
-        let mut gpu_decision = if elev.math.is_some() && self.gpu.is_some() {
+        let mut gpu_decision = if elev.math.is_some() && gpu.is_some() {
             GpuDecision::Declined
         } else {
             GpuDecision::NotAttempted
@@ -369,7 +371,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
 
         if elev.math.is_none()
-            && let Some(gpu) = self.gpu.as_ref()
+            && let Some(gpu) = gpu
         {
             let source_id = Some(crate::gpu_types::CogBandSourceId {
                 cog_id: cog.id,
@@ -541,7 +543,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     resample: req.resample,
                     format: req.format,
                 };
-                let gpu_decision = if let Some(gpu) = &self.gpu {
+                let gpu_decision = if let Some(gpu) = self.gpu.get() {
                     if let Some(bytes) = gpu
                         .try_render_single_band::<N>(
                             crate::gpu_types::CogBandSourceId {
@@ -650,7 +652,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let refs = fetched.band_refs();
                 let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
                 let srcs = fetched.band_sources(grid, &refs, req.unscale);
-                let gpu_decision = if let Some(gpu) = &self.gpu {
+                let gpu_decision = if let Some(gpu) = self.gpu.get() {
                     if let Some(bytes) = gpu
                         .try_render_spectral::<N>(
                             crate::gpu_types::CogMultiBandSourceId {
@@ -694,7 +696,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     fetched.make_source(1, grid, &refs[1], req.unscale),
                     fetched.make_source(2, grid, &refs[2], req.unscale),
                 ];
-                let gpu_decision = if let Some(gpu) = &self.gpu {
+                let gpu_decision = if let Some(gpu) = self.gpu.get() {
                     if let Some(bytes) = gpu
                         .try_render_lupton_rgb::<N>(
                             crate::gpu_types::CogMultiBandSourceId {
@@ -745,7 +747,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     fetched.make_source(0, grid, &refs[0], req.unscale),
                     fetched.make_source(1, grid, &refs[1], req.unscale),
                 ];
-                let gpu_decision = if let Some(gpu) = &self.gpu {
+                let gpu_decision = if let Some(gpu) = self.gpu.get() {
                     if let Some(bytes) = gpu
                         .try_render_sar_rgb::<N>(
                             cog.id,
@@ -797,7 +799,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
-                let gpu_decision = if let Some(gpu) = &self.gpu {
+                let gpu_decision = if let Some(gpu) = self.gpu.get() {
                     if let Some(bytes) = gpu
                         .try_render_rgb::<N>(cog.id, ifd_idx, *bands_1based, &plan, &srcs, &style)
                         .await
@@ -851,7 +853,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let refs = fetched.band_refs();
                 let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
                 let srcs = fetched.band_sources(grid, &refs, req.unscale);
-                let gpu_decision = if let Some(gpu) = &self.gpu {
+                let gpu_decision = if let Some(gpu) = self.gpu.get() {
                     if let Some(bytes) = gpu
                         .try_render_expr::<N>(cog.id, ifd_idx, &plan, &srcs, prog, &style)
                         .await
@@ -898,7 +900,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let refs = fetched.band_refs();
                 let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
                 let srcs = fetched.band_sources(grid, &refs, req.unscale);
-                let gpu_decision = if let Some(ref gpu) = self.gpu {
+                let gpu_decision = if let Some(gpu) = self.gpu.get() {
                     if let Some(bytes) = gpu
                         .try_render_speckle::<N>(
                             crate::gpu_types::CogMultiBandSourceId {

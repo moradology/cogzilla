@@ -67,7 +67,7 @@ async fn render(ctx: TilerContext<MemoryByteStore>) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn contexts_sharing_a_gpu_backend_keep_their_datasets_apart() {
     let main = ctx_with(cog(10.0));
-    let Some(shared_gpu) = main.gpu.clone() else {
+    let Some(shared_gpu) = main.gpu.cloned() else {
         eprintln!("skipping: no GPU adapter");
         return;
     };
@@ -77,9 +77,9 @@ async fn contexts_sharing_a_gpu_backend_keep_their_datasets_apart() {
     assert_ne!(a_own, b_own);
 
     let mut ctx_a = ctx_with(cog(10.0));
-    ctx_a.gpu = Some(shared_gpu.clone());
+    ctx_a.gpu = cogzilla_tiler::GpuSlot::ready(shared_gpu.clone());
     let mut ctx_b = ctx_with(cog(190.0));
-    ctx_b.gpu = Some(shared_gpu.clone());
+    ctx_b.gpu = cogzilla_tiler::GpuSlot::ready(shared_gpu.clone());
     assert!(render(ctx_a).await == a_own);
     assert!(
         render(ctx_b).await == b_own,

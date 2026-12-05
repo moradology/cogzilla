@@ -438,7 +438,7 @@ async fn open_reader_from_source(
             let gpu = if ctx.gpu {
                 ctx.tiler().map_err(ReopenError::Context)?.gpu.clone()
             } else {
-                None
+                cogzilla_tiler::GpuSlot::none()
             };
             let mem_tiler = Arc::new(TilerContext::new_with_gpu(py_store, ctx.cache_bytes, gpu));
             let reader = CogReader::open(mem_tiler, mem_uri)

@@ -192,7 +192,7 @@ async fn main() {
     let main_cog = store.register_local("main", &main_tif).unwrap();
     let nan_cog = store.register_local("nan", &nan_tif).unwrap();
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(Arc::clone(&store), 0));
-    let Some(ref gpu) = engine.gpu else {
+    let Some(gpu) = engine.gpu.get() else {
         eprintln!("No GPU adapter available");
         return;
     };
@@ -648,7 +648,7 @@ async fn main() {
                         let rgb: [&[&[f32]]; 3] = [&refs, &refs, &refs];
                         if let Some(jpg) = eng2
                             .gpu
-                            .as_ref()
+                            .get()
                             .unwrap()
                             .try_composite_mosaic(
                                 &cogzilla_tiler::gpu::MosaicCompositeRequest {

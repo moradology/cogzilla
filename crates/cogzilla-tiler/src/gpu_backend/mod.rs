@@ -3,6 +3,7 @@
 mod bbox;
 mod dem_terrain;
 mod expr_translate;
+mod init;
 mod mosaic;
 mod speckle_rgb;
 mod stats;
@@ -11,6 +12,7 @@ mod tile;
 mod tests;
 
 pub use crate::gpu_types::*;
+pub use init::InitSlot;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1082,47 +1084,15 @@ impl std::ops::Deref for TestGpuBackend {
     }
 }
 
-/// Default wall-clock budget for GPU initialization before falling back to CPU.
-const DEFAULT_GPU_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Longest a caller that needs a GPU answer now waits for initialization before using CPU.
+pub const DEFAULT_GPU_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Run GPU initialization `f` on a dedicated OS thread with a bounded wall-clock timeout.
-///
-/// Returns `Some(val)` if `f` completes within `timeout`, or `None` if initialization stalls,
-/// panics, or the thread cannot be spawned — allowing the engine to fall back to CPU instead of
-/// hanging indefinitely on a wedged GPU driver (issue #2018).
-fn run_with_init_timeout<T, F>(timeout: std::time::Duration, f: F) -> Option<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> T + Send + 'static,
-{
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let spawn_res = std::thread::Builder::new()
-        .name("cogzilla-gpu-init".into())
-        .spawn(move || {
-            let result = f();
-            let _ = tx.send(result);
-        });
-    if let Err(e) = spawn_res {
-        tracing::warn!("failed to spawn GPU init thread ({e}); falling back to CPU");
-        return None;
-    }
-    match rx.recv_timeout(timeout) {
-        Ok(val) => Some(val),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            tracing::warn!(
-                timeout_secs = timeout.as_secs_f64(),
-                "GPU backend initialization timed out; falling back to CPU"
-            );
-            None
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            tracing::warn!(
-                "GPU backend initialization thread exited without a result; falling back to CPU"
-            );
-            None
-        }
-    }
-}
+/// The one worker that runs every GPU init in this process, one at a time.
+static GPU_INIT_WORKER: init::InitWorker = init::InitWorker::new();
+
+/// A context's GPU backend: empty while the background init runs (or when there is no GPU),
+/// set once when it finishes. Clones share the slot.
+pub type GpuSlot = InitSlot<Arc<GpuBackend>>;
 
 impl GpuBackend {
     #[cfg(test)]
@@ -1226,29 +1196,53 @@ impl GpuBackend {
     }
 
     /// Initialize GPU context + calibrated `DispatchPolicy` if a hardware GPU is available and
-    /// `COGZILLA_GPU_POLICY != never`.
+    /// `COGZILLA_GPU_POLICY != never`, waiting for the answer.
     ///
-    /// Runs initialization on a dedicated thread bounded by `DEFAULT_GPU_INIT_TIMEOUT` so a
-    /// wedged driver (or a thread waiting behind one on `GPU_INIT_LOCK`) falls back to CPU
-    /// instead of hanging indefinitely.
+    /// Waits while inits make progress and gives up once [`DEFAULT_GPU_INIT_TIMEOUT`] passes
+    /// without any; returns `None` at once when the init in flight has stalled that long, so a
+    /// wedged driver costs CPU fallback, not a hang. Prefer [`Self::init_in_background`] where
+    /// the caller can start on CPU: it does not wait and never discards a slow init.
     pub fn try_init(slab_cache_bytes: usize) -> Option<Arc<Self>> {
         if PolicyOverride::from_env() == PolicyOverride::Never {
             return None;
         }
-        run_with_init_timeout(DEFAULT_GPU_INIT_TIMEOUT, move || {
-            Self::try_init_inner(slab_cache_bytes)
-        })
-        .flatten()
+        GPU_INIT_WORKER.run_with_timeout(DEFAULT_GPU_INIT_TIMEOUT, Self::init_job(slab_cache_bytes))
     }
 
-    fn try_init_inner(slab_cache_bytes: usize) -> Option<Arc<Self>> {
-        let ctx = match GpuContext::new_default() {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::info!("GPU backend disabled (no hardware adapter): {e}");
-                return None;
+    /// Queue GPU init and return at once. The returned slot is empty until init finishes, then
+    /// holds the backend (or stays empty when there is no GPU); nothing is discarded for being
+    /// slow.
+    pub fn init_in_background(slab_cache_bytes: usize) -> GpuSlot {
+        if PolicyOverride::from_env() == PolicyOverride::Never {
+            return GpuSlot::none();
+        }
+        GPU_INIT_WORKER.start(Self::init_job(slab_cache_bytes))
+    }
+
+    /// Device creation runs on the shared GPU init thread, one at a time (concurrent Vulkan
+    /// device creation can deadlock the NVIDIA driver, #2018). Calibration and pipeline builds,
+    /// most of the init time, then finish on their own thread, as they did before, so the next
+    /// device can start and inits finish as fast as when each engine had its own init thread.
+    fn init_job(slab_cache_bytes: usize) -> impl FnOnce(init::Fill<Arc<Self>>) + Send + 'static {
+        move |fill| {
+            let ctx = match GpuContext::new_default() {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::info!("GPU backend disabled (no hardware adapter): {e}");
+                    return;
+                }
+            };
+            let finish = move || fill.set(Some(Self::from_context(ctx, slab_cache_bytes)));
+            if let Err(e) = std::thread::Builder::new()
+                .name("cogzilla-gpu-init-pipelines".into())
+                .spawn(finish)
+            {
+                tracing::warn!("failed to spawn GPU init thread ({e}); falling back to CPU");
             }
-        };
+        }
+    }
+
+    fn from_context(ctx: GpuContext, slab_cache_bytes: usize) -> Arc<Self> {
         let mut policy = DispatchPolicy::calibrate(&ctx);
         // `GpuCoalescer` packs up to 32 concurrent jobs per batch asynchronously (without
         // blocking Tokio worker threads), so allow up to 128 coalesced batches (4,096 concurrent
@@ -1281,7 +1275,7 @@ impl GpuBackend {
         let stats = Mutex::new(GpuStatsReducer::with_pipeline(&ctx, stats_pipeline));
         let weighted_stats = Mutex::new(GpuWeightedStatsReducer::new(&ctx));
         let temporal = Arc::new(Mutex::new(GpuTemporalReducer::new(&ctx)));
-        Some(Arc::new(Self {
+        Arc::new(Self {
             ctx,
             policy,
             slab_cache: GpuSlabCache::new(slab_cache_bytes),
@@ -1296,7 +1290,7 @@ impl GpuBackend {
             in_flight: AtomicUsize::new(0),
             policy_declines: std::array::from_fn(|_| AtomicU64::new(0)),
             fallbacks: std::array::from_fn(|_| AtomicU64::new(0)),
-        }))
+        })
     }
 
     /// Force GPU dispatch regardless of heuristic crossover thresholds (useful for parity tests).

@@ -506,7 +506,8 @@ pub struct TileEngine {
     pgstac: std::sync::OnceLock<Arc<cogzilla_pgstac::PgStac>>,
     pub aimd: crate::aimd::AimdLimiter,
     pub(crate) http_telemetry: HttpTelemetry,
-    pub gpu: Option<Arc<cogzilla_tiler::gpu::GpuBackend>>,
+    /// Shares the tiler's GPU slot: empty until background init finishes.
+    pub gpu: cogzilla_tiler::GpuSlot,
     trust_proxy_headers: bool,
     public_url: Option<String>,
     disable_html_ui: bool,
@@ -553,7 +554,8 @@ impl TileEngine {
     pub fn with_store_and_tile_cache(store: Arc<CogStore>, tile_cache_max_bytes: usize) -> Self {
         let tiler = Arc::new(TilerContext::from_cog_store((*store).clone()));
         let gpu = tiler.gpu.clone();
-        let has_gpu = gpu.is_some();
+        // Size admission for the GPU while its init is still running in the background.
+        let has_gpu = gpu.is_some() || gpu.is_pending();
         let auto_rescale_cache = Arc::clone(&tiler.auto_rescale_cache);
         let stats = Arc::clone(&tiler.stats);
         let mosaicjson_cache = Arc::new(BoundedDocCache::new(DEFAULT_MOSAICJSON_CACHE_BYTES));
@@ -731,7 +733,7 @@ impl TileEngine {
 
     /// Force `PolicyOverride::Always` on this engine's GPU backend when exclusively owned.
     pub fn force_gpu_always(&mut self) {
-        self.gpu = None;
+        self.gpu = cogzilla_tiler::GpuSlot::none();
         if let Some(tiler) = Arc::get_mut(&mut self.tiler) {
             tiler.force_gpu_always();
             self.gpu = tiler.gpu.clone();

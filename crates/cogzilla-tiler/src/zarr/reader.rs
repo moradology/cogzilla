@@ -18,7 +18,7 @@ use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStor
 use crate::engine_stats::EngineStats;
 use crate::encode::raster_content_type;
 use crate::error::TilerError;
-use crate::gpu::GpuBackend;
+use crate::gpu::GpuSlot;
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
     PointResult, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
@@ -77,7 +77,7 @@ pub struct ZarrReader<S: ByteStore> {
     pub asset: Arc<OpenedZarrAsset<S>>,
     pub hierarchy: Arc<ZarrHierarchy>,
     pub selection: ZarrBandSelection,
-    pub gpu: Option<Arc<GpuBackend>>,
+    pub gpu: GpuSlot,
     pub stats: Option<Arc<EngineStats>>,
 }
 
@@ -96,7 +96,7 @@ struct ZarrReaderInitParams<'a, S: ZarrByteStore> {
     hierarchy: Arc<ZarrHierarchy>,
     validator: String,
     caches: &'a Arc<ZarrCaches>,
-    gpu: Option<Arc<GpuBackend>>,
+    gpu: GpuSlot,
     stats: Option<Arc<EngineStats>>,
     uri: &'a str,
     variable: Option<&'a str>,
@@ -230,7 +230,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     pub async fn open_zarr(
         store: &S,
         caches: &Arc<ZarrCaches>,
-        gpu: Option<Arc<GpuBackend>>,
+        gpu: GpuSlot,
         stats: Option<Arc<EngineStats>>,
         uri: &str,
         variable: Option<&str>,
@@ -265,7 +265,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     pub async fn open_zarr_for_tile(
         store: &S,
         caches: &Arc<ZarrCaches>,
-        gpu: Option<Arc<GpuBackend>>,
+        gpu: GpuSlot,
         stats: Option<Arc<EngineStats>>,
         uri: &str,
         variable: Option<&str>,
@@ -306,13 +306,13 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         .await
     }
 
-    /// Open a [`ZarrReader<S>`] directly from a store, [`ZarrCaches`], optional [`GpuBackend`],
+    /// Open a [`ZarrReader<S>`] directly from a store, [`ZarrCaches`], a [`GpuSlot`],
     /// URI, optional variable/group, and [`ZarrOpenOpts`].
     #[allow(clippy::too_many_arguments)]
     pub async fn open(
         store: &S,
         caches: &Arc<ZarrCaches>,
-        gpu: Option<Arc<GpuBackend>>,
+        gpu: GpuSlot,
         stats: Option<Arc<EngineStats>>,
         uri: &str,
         variable: Option<&str>,
@@ -1121,9 +1121,10 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         expression: Option<&str>,
     ) -> Result<Value, ZarrError> {
         let sel_var = self.asset.selected_variable();
+        let gpu = self.gpu.as_deref();
         compute_zarr_mask_stats_bands(
             &ZarrMaskStatsParams {
-                gpu_backend: self.gpu.as_deref(),
+                gpu_backend: gpu,
                 stats: self.stats.as_deref(),
                 caches: &self.asset.caches,
                 store: &self.asset.store,
@@ -1136,7 +1137,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 nodata,
                 opts,
                 empty_if_outside,
-                temporal_gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+                temporal_gpu: gpu.and_then(|g| g.temporal_cube_gpu()),
             },
             bands,
             expression,
@@ -1209,8 +1210,9 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         empty_if_outside: bool,
     ) -> Result<Value, ZarrError> {
         let sel_var = self.asset.selected_variable();
+        let gpu = self.gpu.as_deref();
         compute_zarr_mask_stats(&ZarrMaskStatsParams {
-            gpu_backend: self.gpu.as_deref(),
+            gpu_backend: gpu,
             stats: self.stats.as_deref(),
             caches: &self.asset.caches,
             store: &self.asset.store,
@@ -1223,7 +1225,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             nodata,
             opts,
             empty_if_outside,
-            temporal_gpu: self.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+            temporal_gpu: gpu.and_then(|g| g.temporal_cube_gpu()),
         })
         .await
     }
@@ -1386,7 +1388,7 @@ mod tests {
             ..ZarrOpenOpts::default()
         };
         assert!(!opts.require_pinned);
-        let reader = ZarrReader::open(&mem, &caches, None, None, "mem://sel.zarr", Some("temp"), None, &opts)
+        let reader = ZarrReader::open(&mem, &caches, crate::gpu::GpuSlot::none(), None, "mem://sel.zarr", Some("temp"), None, &opts)
             .await
             .expect("open zarr with sel");
         assert_eq!(
@@ -1410,7 +1412,7 @@ mod tests {
             ..ZarrOpenOpts::default()
         };
         let bidx_reader =
-            ZarrReader::open(&mem, &caches, None, None, "mem://sel.zarr", Some("temp"), None, &bidx_opts)
+            ZarrReader::open(&mem, &caches, crate::gpu::GpuSlot::none(), None, "mem://sel.zarr", Some("temp"), None, &bidx_opts)
                 .await
                 .expect("open zarr with bidx_0based");
         let bidx_buf = bidx_reader.read(&geobox, &ReadOpts::default()).await.unwrap();
@@ -1441,7 +1443,7 @@ mod tests {
         };
 
         let reader =
-            ZarrReader::open(&mem, &caches, None, None, "mem://caps.zarr", Some("temp"), None, &opts)
+            ZarrReader::open(&mem, &caches, crate::gpu::GpuSlot::none(), None, "mem://caps.zarr", Some("temp"), None, &opts)
                 .await
                 .expect("open zarr with custom caps");
 
@@ -1496,7 +1498,7 @@ mod tests {
         let valid_reader = ZarrReader::open(
             &mem,
             &caches,
-            None,
+            crate::gpu::GpuSlot::none(),
             None,
             "mem://valid_meta.zarr",
             Some("temp"),
@@ -1556,7 +1558,7 @@ mod tests {
         let crs_err = ZarrReader::open(
             &mem,
             &caches,
-            None,
+            crate::gpu::GpuSlot::none(),
             None,
             "mem://bad_crs.zarr",
             Some("var"),
@@ -1618,7 +1620,7 @@ mod tests {
         let bounds_err = ZarrReader::open(
             &mem,
             &caches,
-            None,
+            crate::gpu::GpuSlot::none(),
             None,
             "mem://no_bounds.zarr",
             Some("var"),
@@ -1693,7 +1695,7 @@ mod tests {
         let reader = ZarrReader::open(
             &mem,
             &caches,
-            None,
+            crate::gpu::GpuSlot::none(),
             None,
             "mem://speckle_seam.zarr",
             Some("amp"),
@@ -1851,7 +1853,7 @@ mod tests {
         let reader = ZarrReader::open(
             &mem,
             &caches,
-            None,
+            crate::gpu::GpuSlot::none(),
             None,
             "mem://reject_bands.zarr",
             Some("temp"),

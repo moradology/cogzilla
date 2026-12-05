@@ -1284,7 +1284,7 @@ mod tests {
 
         // An engine without an initialized GPU must omit all GPU metric families.
         let mut cpu_engine = TileEngine::new(8 * 1024 * 1024);
-        cpu_engine.gpu = None;
+        cpu_engine.gpu = cogzilla_tiler::GpuSlot::none();
         let cpu_parsed = parse_and_validate_prometheus(&render_prometheus_metrics(&cpu_engine));
         assert!(!cpu_parsed.sample_families.contains("cogzilla_gpu_healthy"));
         assert!(!cpu_parsed.sample_families.contains("cogzilla_gpu_coalescer_batch_size"));
@@ -1441,7 +1441,7 @@ mod tests {
             return;
         };
         let mut engine = TileEngine::new(8 * 1024 * 1024);
-        engine.gpu = Some(gpu);
+        engine.gpu = cogzilla_tiler::GpuSlot::ready(gpu);
         let text = render_prometheus_metrics(&engine);
         let parsed = parse_and_validate_prometheus(&text);
         for fam in [
