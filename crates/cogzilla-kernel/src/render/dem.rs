@@ -1806,6 +1806,208 @@ pub fn eval_tpi_windowed(elev: &[f32], w: usize, h: usize, halo: usize) -> Vec<f
     out
 }
 
+/// Grid geometry for evaluating a padded `(w + 2*halo) x (h + 2*halo)` DEM elevation plane.
+#[derive(Debug, Clone, Copy)]
+pub struct DemPlaneGrid {
+    pub w: usize,
+    pub h: usize,
+    pub halo: usize,
+    pub dx_m: f32,
+    pub dy_m: f32,
+}
+
+/// Evaluate any scalar [`DemAlgorithm`] (horizon, windowed TPI + optional normalization, or 3x3
+/// stencil) over a padded `(w + 2*halo) x (h + 2*halo)` elevation plane.
+///
+/// Uses unchecked ring indexing when `grid.halo >= 1` and bounds-checked edge clamping when
+/// `grid.halo == 0` (automatically NaN-padding for windowed TPI `radius > 1`).
+pub fn eval_dem_scalar_plane(
+    padded: &[f32],
+    grid: DemPlaneGrid,
+    alg: DemAlgorithm,
+) -> Vec<f32> {
+    let DemPlaneGrid {
+        w,
+        h,
+        halo,
+        dx_m,
+        dy_m,
+    } = grid;
+    let mean_dxy = 0.5 * (f64::from(dx_m) + f64::from(dy_m));
+    let resolved = alg.resolve_for_pixel_size(mean_dxy);
+    if resolved.is_horizon() {
+        return super::horizon::eval_horizon_plane(padded, w, h, halo, dx_m, dy_m, resolved);
+    }
+    if let DemAlgorithm::Tpi {
+        radius, normalize, ..
+    } = resolved
+        && radius > 1
+    {
+        let r = usize::from(radius);
+        let mut out = if halo == r {
+            eval_tpi_windowed(padded, w, h, r)
+        } else {
+            let rw = w + 2 * halo;
+            let (pad_w, pad_h) = (w + 2 * r, h + 2 * r);
+            let mut re_padded = vec![f32::NAN; pad_w * pad_h];
+            for row in 0..h {
+                for col in 0..w {
+                    re_padded[(row + r) * pad_w + (col + r)] =
+                        padded[(row + halo) * rw + (col + halo)];
+                }
+            }
+            eval_tpi_windowed(&re_padded, w, h, r)
+        };
+        if normalize {
+            let inv_r = (1.0 / (f64::from(radius) * mean_dxy.max(1e-9))) as f32;
+            for v in &mut out {
+                *v *= inv_r;
+            }
+        }
+        return out;
+    }
+    let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
+    let rw = w + 2 * halo;
+    let rh = h + 2 * halo;
+    let mut out = vec![f32::NAN; w * h];
+    if halo >= 1 {
+        for row in 0..h {
+            let r0 = (row + halo - 1) * rw;
+            let r1 = (row + halo) * rw;
+            let r2 = (row + halo + 1) * rw;
+            for col in 0..w {
+                let stencil = DemStencil3x3::from_ring(padded, r0, r1, r2, col + halo);
+                out[row * w + col] = eval_dem_stencil(stencil, inv_dx, inv_dy, resolved);
+            }
+        }
+    } else {
+        let at = |r: usize, c: usize, ok: bool| -> f32 {
+            if ok { padded[r * rw + c] } else { f32::NAN }
+        };
+        for row in 0..h {
+            let rm = row.saturating_sub(1);
+            let rp = (row + 1).min(rh.saturating_sub(1));
+            for col in 0..w {
+                let cm = col.saturating_sub(1);
+                let cp = (col + 1).min(rw.saturating_sub(1));
+                let stencil = DemStencil3x3::new(
+                    at(rm, cm, row > 0 && col > 0),
+                    at(rm, col, row > 0),
+                    at(rm, cp, row > 0 && col + 1 < rw),
+                    at(row, cm, col > 0),
+                    padded[row * rw + col],
+                    at(row, cp, col + 1 < rw),
+                    at(rp, cm, row + 1 < rh && col > 0),
+                    at(rp, col, row + 1 < rh),
+                    at(rp, cp, row + 1 < rh && col + 1 < rw),
+                );
+                out[row * w + col] = eval_dem_stencil(stencil, inv_dx, inv_dy, resolved);
+            }
+        }
+    }
+    out
+}
+
+/// Evaluate [`DemAlgorithm::ShadedRelief`] (both horizon-lit and 5-neighbor cross stencil) over a
+/// padded `(w + 2*halo) x (h + 2*halo)` elevation plane into `w * h` RGBA pixels.
+pub fn eval_shaded_relief_plane(
+    padded: &[f32],
+    grid: DemPlaneGrid,
+    style: ShadedReliefStyle<'_>,
+) -> Vec<[u8; 4]> {
+    let DemPlaneGrid {
+        w,
+        h,
+        halo,
+        dx_m,
+        dy_m,
+    } = grid;
+    if style.alg.uses_horizon_lighting() {
+        let all_fin = padded.iter().all(|v| v.is_finite());
+        return super::horizon::eval_shaded_relief_horizon_plane(
+            padded,
+            super::horizon::HorizonPlaneGrid {
+                w,
+                h,
+                halo,
+                dx_m,
+                dy_m,
+            },
+            style,
+            all_fin,
+        );
+    }
+    let rw = w + 2 * halo;
+    let rh = h + 2 * halo;
+    let mut out = vec![[0u8; 4]; w * h];
+    if halo >= 1 {
+        for row in 0..h {
+            let r0 = (row + halo - 1) * rw;
+            let r1 = (row + halo) * rw;
+            let r2 = (row + halo + 1) * rw;
+            for col in 0..w {
+                let c = col + halo;
+                out[row * w + col] = eval_shaded_relief_pixel(
+                    [
+                        padded[r0 + c],
+                        padded[r1 + c - 1],
+                        padded[r1 + c],
+                        padded[r1 + c + 1],
+                        padded[r2 + c],
+                    ],
+                    style,
+                );
+            }
+        }
+    } else {
+        for row in 0..h {
+            let rm = row.saturating_sub(1);
+            let rp = (row + 1).min(rh.saturating_sub(1));
+            for col in 0..w {
+                let cm = col.saturating_sub(1);
+                let cp = (col + 1).min(rw.saturating_sub(1));
+                let n = if row > 0 { padded[rm * rw + col] } else { f32::NAN };
+                let s = if row + 1 < rh { padded[rp * rw + col] } else { f32::NAN };
+                let west = if col > 0 { padded[row * rw + cm] } else { f32::NAN };
+                let east = if col + 1 < rw { padded[row * rw + cp] } else { f32::NAN };
+                out[row * w + col] =
+                    eval_shaded_relief_pixel([n, west, padded[row * rw + col], east, s], style);
+            }
+        }
+    }
+    out
+}
+
+/// Evaluate [`DemAlgorithm::ShadedRelief`] into a packed `w * h * 4` RGBA byte buffer.
+pub fn eval_shaded_relief_plane_rgba(
+    padded: &[f32],
+    grid: DemPlaneGrid,
+    style: ShadedReliefStyle<'_>,
+) -> Vec<u8> {
+    let pixels = eval_shaded_relief_plane(padded, grid, style);
+    let mut rgba = Vec::with_capacity(pixels.len() * 4);
+    for px in pixels {
+        rgba.extend_from_slice(&px);
+    }
+    rgba
+}
+
+/// Encode a scalar elevation plane into a packed `plane.len() * 4` Terrain-RGB / Terrarium RGBA
+/// byte buffer, applying [`terrain_missing_rgba`] for non-finite samples when configured.
+pub fn encode_terrain_plane_rgba(plane: &[f32], alg: DemAlgorithm) -> Vec<u8> {
+    let fill = terrain_missing_rgba(alg);
+    let mut rgba = Vec::with_capacity(plane.len() * 4);
+    for &val in plane {
+        if val.is_finite() {
+            let [r, g, b] = encode_terrain_pixel(alg, val);
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        } else {
+            rgba.extend_from_slice(&fill);
+        }
+    }
+    rgba
+}
+
 #[inline(always)]
 fn encode_dem_plane<const N: usize, F>(
     style: &SingleBandStyle,

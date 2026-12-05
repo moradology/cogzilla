@@ -200,10 +200,16 @@ pub(super) fn eval_dem_planes<'a>(
         dy = (dy * c).max(1e-6);
     }
 
+    let grid = cogzilla_kernel::DemPlaneGrid {
+        w,
+        h,
+        halo,
+        dx_m: dx as f32,
+        dy_m: dy as f32,
+    };
     if resolved.is_colorized_rgba() {
         let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
         let lut_rgb = &colormap.lut().rgb;
-        let mut rgba_out = vec![0u8; w * h * 4];
         let sr_style = cogzilla_kernel::ShadedReliefStyle {
             min_val: rescale.0,
             inv_range: inv,
@@ -211,93 +217,19 @@ pub(super) fn eval_dem_planes<'a>(
             custom: custom_lut,
             alg: resolved,
         };
-        if resolved.uses_horizon_lighting() {
-            let all_fin = base.iter().all(|v| v.is_finite());
-            let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
-                &base,
-                cogzilla_kernel::HorizonPlaneGrid {
-                    w,
-                    h,
-                    halo,
-                    dx_m: dx as f32,
-                    dy_m: dy as f32,
-                },
-                sr_style,
-                all_fin,
-            );
-            for (idx, px) in h_rgba.into_iter().enumerate() {
-                if dem_poly_keep.is_some_and(|k| !k[idx]) {
-                    continue;
-                }
-                rgba_out[idx * 4..idx * 4 + 4].copy_from_slice(&px);
-            }
-        } else {
-            for row in 0..h {
-                let r0 = (row + halo - 1) * rw;
-                let r1 = (row + halo) * rw;
-                let r2 = (row + halo + 1) * rw;
-                for col in 0..w {
-                    let idx = row * w + col;
-                    if dem_poly_keep.is_some_and(|k| !k[idx]) {
-                        continue;
-                    }
-                    let cx = col + halo;
-                    let px = cogzilla_kernel::eval_shaded_relief_pixel(
-                        [
-                            base[r0 + cx],
-                            base[r1 + cx - 1],
-                            base[r1 + cx],
-                            base[r1 + cx + 1],
-                            base[r2 + cx],
-                        ],
-                        sr_style,
-                    );
-                    rgba_out[idx * 4..idx * 4 + 4].copy_from_slice(&px);
+        let mut rgba_out = cogzilla_kernel::eval_shaded_relief_plane_rgba(&base, grid, sr_style);
+        if let Some(keep) = dem_poly_keep {
+            for (idx, &k) in keep.iter().enumerate() {
+                if !k {
+                    rgba_out[idx * 4..idx * 4 + 4].fill(0);
                 }
             }
         }
         (None, Some(rgba_out))
-    } else if resolved.is_horizon() {
-        let mut out = cogzilla_kernel::eval_horizon_plane(
-            &base, w, h, halo, dx as f32, dy as f32, resolved,
-        );
-        if let Some(keep) = dem_poly_keep {
-            apply_bool_mask_nan(&mut out, keep);
-        }
-        (Some(out), None)
-    } else if let DemAlgorithm::Tpi {
-        radius, normalize, ..
-    } = resolved
-        && radius > 1
-    {
-        let mut out = cogzilla_kernel::eval_tpi_windowed(&base, w, h, halo);
-        if normalize {
-            let inv_r = (1.0 / ((radius as f64) * (0.5 * (dx + dy)).max(1e-9))) as f32;
-            for v in &mut out {
-                *v *= inv_r;
-            }
-        }
-        if let Some(keep) = dem_poly_keep {
-            apply_bool_mask_nan(&mut out, keep);
-        }
-        (Some(out), None)
     } else {
-        let inv_dx = (1.0 / dx) as f32;
-        let inv_dy = (1.0 / dy) as f32;
-        let mut out = vec![f32::NAN; w * h];
-        for row in 0..h {
-            let r0 = (row + halo - 1) * rw;
-            let r1 = (row + halo) * rw;
-            let r2 = (row + halo + 1) * rw;
-            for col in 0..w {
-                let idx = row * w + col;
-                if dem_poly_keep.is_some_and(|k| !k[idx]) {
-                    continue;
-                }
-                let stencil =
-                    cogzilla_kernel::DemStencil3x3::from_ring(&base, r0, r1, r2, col + halo);
-                out[idx] = cogzilla_kernel::eval_dem_stencil(stencil, inv_dx, inv_dy, resolved);
-            }
+        let mut out = cogzilla_kernel::eval_dem_scalar_plane(&base, grid, resolved);
+        if let Some(keep) = dem_poly_keep {
+            apply_bool_mask_nan(&mut out, keep);
         }
         (Some(out), None)
     }
