@@ -514,9 +514,9 @@ mod tests {
     use cogzilla_io::MemoryByteStore;
     use cogzilla_proj::CrsModel;
     use cogzilla_raster::SampleType;
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
     use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
-        write_geotiff_with_options,
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffWriteOptions,
     };
 
     fn parse_npy(bytes: &[u8]) -> (&str, &[u8]) {
@@ -547,24 +547,18 @@ mod tests {
         bbox: [f64; 4],
         raw: &[u8],
     ) -> Bytes {
-        let spec = GeoTiffSpec {
-            width,
-            height,
-            bands,
-            sample,
-            sample_format_tag: true,
-            layout,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples,
-            nodata,
-            bbox,
-            epsg: 4326,
-        };
-        let opts = GeoTiffWriteOptions {
-            tile_size: Some(16),
-            ..GeoTiffWriteOptions::default()
-        };
-        write_geotiff_with_options(&spec, opts, |buf| buf.extend_from_slice(raw))
+        let mut b = GeoTiffBuilder::new(width, height)
+            .bounds(bbox)
+            .photometric(GeoTiffPhotometric::MinIsBlack)
+            .extra_samples(extra_samples)
+            .options(GeoTiffWriteOptions {
+                tile_size: Some(16),
+                ..GeoTiffWriteOptions::default()
+            });
+        if let Some(nd) = nodata {
+            b = b.nodata_str(nd);
+        }
+        Bytes::from(b.build_raw(bands, sample, layout, |buf| buf.extend_from_slice(raw)))
     }
 
     #[tokio::test]

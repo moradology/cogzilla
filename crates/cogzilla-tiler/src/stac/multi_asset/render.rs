@@ -75,111 +75,6 @@ mod tests {
             .build_f32_fn(bands.len(), |b, x, y| bands[b](x, y))
     }
 
-    /// Build a minimal uncompressed georeferenced TIFF (EPSG:4326) with arbitrary
-    /// sample format, bits-per-sample, band count, and optional `GDAL_METADATA` XML.
-    fn make_raw_tiff(
-        dims: (u32, u32),
-        bbox: [f64; 4],
-        bands: u16,
-        bps: u16,
-        sample_format: u16,
-        pixel_bytes: &[u8],
-        gdal_metadata_xml: Option<&str>,
-    ) -> Vec<u8> {
-        let (w, h) = dims;
-        const TYPE_SHORT: u16 = 3;
-        const TYPE_LONG: u16 = 4;
-        const TYPE_ASCII: u16 = 2;
-        const TYPE_DOUBLE: u16 = 12;
-
-        let mut entries: Vec<(u16, u16, u32, u32)> = Vec::new();
-        let n_entries: u16 = 14 + u16::from(gdal_metadata_xml.is_some());
-        let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
-        let mut extra = Vec::new();
-
-        let data_off = (ifd_end + extra.len()) as u32;
-        extra.extend_from_slice(pixel_bytes);
-
-        let bps_val_or_off = match bands {
-            1 => u32::from(bps),
-            2 => u32::from(bps) | (u32::from(bps) << 16),
-            _ => {
-                let off = (ifd_end + extra.len()) as u32;
-                for _ in 0..bands {
-                    extra.extend_from_slice(&bps.to_le_bytes());
-                }
-                off
-            }
-        };
-
-        let sf_val_or_off = match bands {
-            1 => u32::from(sample_format),
-            2 => u32::from(sample_format) | (u32::from(sample_format) << 16),
-            _ => {
-                let off = (ifd_end + extra.len()) as u32;
-                for _ in 0..bands {
-                    extra.extend_from_slice(&sample_format.to_le_bytes());
-                }
-                off
-            }
-        };
-
-        let dx = (bbox[2] - bbox[0]) / f64::from(w);
-        let dy = (bbox[3] - bbox[1]) / f64::from(h);
-        let scale_off = (ifd_end + extra.len()) as u32;
-        for v in [dx, dy, 0.0f64] {
-            extra.extend_from_slice(&v.to_le_bytes());
-        }
-        let tie_off = (ifd_end + extra.len()) as u32;
-        for v in [0.0f64, 0.0, 0.0, bbox[0], bbox[3], 0.0] {
-            extra.extend_from_slice(&v.to_le_bytes());
-        }
-        let gkd_off = (ifd_end + extra.len()) as u32;
-        for v in [1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326] {
-            extra.extend_from_slice(&v.to_le_bytes());
-        }
-
-        if let Some(xml) = gdal_metadata_xml {
-            let xml_off = (ifd_end + extra.len()) as u32;
-            extra.extend_from_slice(xml.as_bytes());
-            extra.push(0);
-            entries.push((42112, TYPE_ASCII, (xml.len() + 1) as u32, xml_off));
-        }
-
-        entries.extend([
-            (256, TYPE_LONG, 1, w),
-            (257, TYPE_LONG, 1, h),
-            (258, TYPE_SHORT, u32::from(bands), bps_val_or_off),
-            (259, TYPE_SHORT, 1, 1), // uncompressed
-            (262, TYPE_SHORT, 1, 1), // MinIsBlack
-            (273, TYPE_LONG, 1, data_off),
-            (277, TYPE_SHORT, 1, u32::from(bands)),
-            (278, TYPE_LONG, 1, h),
-            (279, TYPE_LONG, 1, pixel_bytes.len() as u32),
-            (284, TYPE_SHORT, 1, 1), // chunky
-            (339, TYPE_SHORT, u32::from(bands), sf_val_or_off),
-            (33550, TYPE_DOUBLE, 3, scale_off),
-            (33922, TYPE_DOUBLE, 6, tie_off),
-            (34735, TYPE_SHORT, 12, gkd_off),
-        ]);
-        entries.sort_by_key(|e| e.0);
-
-        let mut tiff = Vec::with_capacity(ifd_end + extra.len());
-        tiff.extend_from_slice(b"II");
-        tiff.extend_from_slice(&42u16.to_le_bytes());
-        tiff.extend_from_slice(&8u32.to_le_bytes());
-        tiff.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, typ, cnt, val) in entries {
-            tiff.extend_from_slice(&tag.to_le_bytes());
-            tiff.extend_from_slice(&typ.to_le_bytes());
-            tiff.extend_from_slice(&cnt.to_le_bytes());
-            tiff.extend_from_slice(&val.to_le_bytes());
-        }
-        tiff.extend_from_slice(&0u32.to_le_bytes());
-        tiff.extend_from_slice(&extra);
-        tiff
-    }
-
     fn make_f64_cog_bytes(
         w: u32,
         h: u32,
@@ -191,7 +86,11 @@ mod tests {
         for _ in 0..(w * h) {
             raw.extend_from_slice(&val.to_le_bytes());
         }
-        make_raw_tiff((w, h), bbox, 1, 64, 3, &raw, gdal_metadata_xml)
+        let mut b = cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h).bounds(bbox);
+        if let Some(xml) = gdal_metadata_xml {
+            b = b.gdal_metadata(xml);
+        }
+        b.build_raw_ifd(1, 64, 3, &raw)
     }
 
     fn make_cfloat32_cog_bytes(
@@ -208,7 +107,9 @@ mod tests {
                 raw.extend_from_slice(&im.to_le_bytes());
             }
         }
-        make_raw_tiff((w, h), bbox, bands, 64, 6, &raw, None)
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .build_raw_ifd(bands, 64, 6, &raw)
     }
 
     #[cfg(feature = "zarr")]

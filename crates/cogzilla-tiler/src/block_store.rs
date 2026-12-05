@@ -613,9 +613,9 @@ impl CogBlockStore for cogzilla_io::CogStore {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
     use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
-        write_geotiff_with_options,
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffWriteOptions,
     };
 
     #[allow(clippy::too_many_arguments)]
@@ -629,24 +629,18 @@ mod tests {
         tile_size: Option<u32>,
         pixels: &[u8],
     ) -> Bytes {
-        let spec = GeoTiffSpec {
-            width,
-            height,
-            bands,
-            sample: GeoTiffSample::U8,
-            sample_format_tag: false,
-            layout,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples,
-            nodata,
-            bbox: [0.0, 0.0, 10.0, 10.0],
-            epsg: 4326,
-        };
-        let opts = GeoTiffWriteOptions {
-            tile_size,
-            ..GeoTiffWriteOptions::default()
-        };
-        write_geotiff_with_options(&spec, opts, |buf| buf.extend_from_slice(pixels))
+        let mut b = GeoTiffBuilder::new(width, height)
+            .bounds([0.0, 0.0, 10.0, 10.0])
+            .photometric(GeoTiffPhotometric::MinIsBlack)
+            .extra_samples(extra_samples)
+            .options(GeoTiffWriteOptions {
+                tile_size,
+                ..GeoTiffWriteOptions::default()
+            });
+        if let Some(nd) = nodata {
+            b = b.nodata_str(nd);
+        }
+        Bytes::from(b.build_raw(bands, GeoTiffSample::U8, layout, |buf| buf.extend_from_slice(pixels)))
     }
 
     fn valid_rpc() -> cogzilla_tiff::RpcCoeffs {
