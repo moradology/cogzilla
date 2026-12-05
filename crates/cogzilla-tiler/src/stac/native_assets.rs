@@ -14,7 +14,7 @@ use crate::stac::item::{
     load_stac_item_with_cache,
 };
 #[cfg(feature = "zarr")]
-use crate::zarr::OpenedZarrAsset;
+use crate::zarr::{ZarrAssetOpenOpts, ZarrByteStore, ZarrCaches, open_zarr_asset};
 
 /// Format-polymorphic raster handle (`Cog` or `Zarr`) shared across `/stac/*` routes.
 pub type NativeStacAsset<S = cogzilla_io::CogStore> = StacRasterAsset<Arc<S>>;
@@ -98,39 +98,39 @@ struct NativeOpenSlot {
     sidecar: Option<String>,
 }
 
+/// Options for opening STAC assets with optional Zarr hints and nodata override.
 #[cfg(feature = "zarr")]
 #[derive(Debug, Clone, Copy)]
-struct NativeZarrOpenOpts<'a> {
-    top_variable: Option<&'a str>,
-    top_group: Option<&'a str>,
-    top_sel: &'a [String],
-    decode_times: bool,
-    nodata: Option<f64>,
-    require_pinned: bool,
+pub struct NativeZarrOpenOpts<'a> {
+    pub top_variable: Option<&'a str>,
+    pub top_group: Option<&'a str>,
+    pub top_sel: &'a [String],
+    pub decode_times: bool,
+    pub nodata: Option<f64>,
+    pub require_pinned: bool,
 }
 
 #[cfg(feature = "zarr")]
-async fn open_native_slots_with_zarr<S: CogBlockStore, F, Fut>(
+impl Default for NativeZarrOpenOpts<'_> {
+    fn default() -> Self {
+        Self {
+            top_variable: None,
+            top_group: None,
+            top_sel: &[],
+            decode_times: true,
+            nodata: None,
+            require_pinned: false,
+        }
+    }
+}
+
+#[cfg(feature = "zarr")]
+async fn open_native_slots_with_zarr<S: CogBlockStore + ZarrByteStore>(
     store: &Arc<S>,
+    zarr_caches: &Arc<ZarrCaches>,
     slots: Vec<NativeOpenSlot>,
-    opts: NativeZarrOpenOpts<'_>,
-    open_zarr: F,
-) -> Result<NativeResolvedAssets<S>, TilerError>
-where
-    F: Fn(
-            Arc<S>,
-            String,
-            Option<String>,
-            Option<String>,
-            Vec<String>,
-            Option<u64>,
-            bool,
-            Option<Vec<String>>,
-            bool,
-        ) -> Fut
-        + Clone,
-    Fut: std::future::Future<Output = Result<Arc<OpenedZarrAsset<Arc<S>>>, TilerError>>,
-{
+    opts: &NativeZarrOpenOpts<'_>,
+) -> Result<NativeResolvedAssets<S>, TilerError> {
     let NativeZarrOpenOpts {
         top_variable,
         top_group,
@@ -138,68 +138,58 @@ where
         decode_times,
         nodata,
         require_pinned,
-    } = opts;
-    let futs = slots.into_iter().map(|slot| {
-        let store_c = Arc::clone(store);
-        let top_var = top_variable.map(str::to_string);
-        let top_grp = top_group.map(str::to_string);
-        let top_s = top_sel.to_vec();
-        let open_z = open_zarr.clone();
-        Box::pin(async move {
-            match slot.meta.format {
-                AssetFormat::Cog => open_stac_cog_asset(
-                    store_c.as_ref(), &slot.meta, slot.item_rpc, slot.sidecar.as_deref(), nodata,
+    } = *opts;
+    let futs = slots.into_iter().map(|slot| async move {
+        match slot.meta.format {
+            AssetFormat::Cog => open_stac_cog_asset(
+                store.as_ref(), &slot.meta, slot.item_rpc, slot.sidecar.as_deref(), nodata,
+            )
+            .await
+            .map(NativeStacAsset::Cog),
+            AssetFormat::Zarr => {
+                let (v, g, s, bidx, ch) = resolve_stac_zarr_open_params(
+                    &slot.meta,
+                    slot.slot_opt,
+                    top_variable.map(str::to_string),
+                    top_group.map(str::to_string),
+                    top_sel.to_vec(),
+                    slot.cube_hint,
+                );
+                open_zarr_asset(
+                    store,
+                    zarr_caches,
+                    &slot.meta.href,
+                    &ZarrAssetOpenOpts {
+                        variable_hint: v.as_deref(),
+                        group_hint: g.as_deref(),
+                        sel: &s,
+                        bidx_0based: bidx,
+                        decode_times,
+                        cube_vars_hint: ch.as_deref(),
+                        require_pinned,
+                    },
                 )
                 .await
-                .map(NativeStacAsset::Cog),
-                AssetFormat::Zarr => {
-                    let (v, g, s, bidx, ch) = resolve_stac_zarr_open_params(
-                        &slot.meta, slot.slot_opt, top_var, top_grp, top_s, slot.cube_hint,
-                    );
-                    open_z(store_c, slot.meta.href, v, g, s, bidx, decode_times, ch, require_pinned)
-                        .await
-                        .map(NativeStacAsset::Zarr)
-                }
+                .map(NativeStacAsset::Zarr)
             }
-        })
+        }
     });
     Ok(NativeResolvedAssets::from_vec(
-        Box::pin(futures_util::future::try_join_all(futs)).await?,
+        futures_util::future::try_join_all(futs).await?,
     ))
 }
 
-/// Open and resolve STAC assets for a single item using `open_zarr` for Zarr assets.
+/// Open and resolve STAC assets for a single item using `zarr_caches` for Zarr assets.
 #[cfg(feature = "zarr")]
-#[allow(clippy::too_many_arguments)]
-pub async fn resolve_stac_assets_with_zarr<S: CogBlockStore, F, Fut>(
+pub async fn resolve_stac_assets_with_zarr<S: CogBlockStore + ZarrByteStore>(
     store: &Arc<S>,
+    zarr_caches: &Arc<ZarrCaches>,
     item: &StacItem,
     requested_assets: &[String],
     slot_zarr_opts: &[StacZarrSlotOpts],
-    top_variable: Option<&str>,
-    top_group: Option<&str>,
-    top_sel: &[String],
-    decode_times: bool,
     expr_raw: Option<&str>,
-    nodata: Option<f64>,
-    require_pinned: bool,
-    open_zarr: F,
-) -> Result<(Vec<String>, NativeResolvedAssets<S>, Option<String>), TilerError>
-where
-    F: Fn(
-            Arc<S>,
-            String,
-            Option<String>,
-            Option<String>,
-            Vec<String>,
-            Option<u64>,
-            bool,
-            Option<Vec<String>>,
-            bool,
-        ) -> Fut
-        + Clone,
-    Fut: std::future::Future<Output = Result<Arc<OpenedZarrAsset<Arc<S>>>, TilerError>>,
-{
+    opts: &NativeZarrOpenOpts<'_>,
+) -> Result<(Vec<String>, NativeResolvedAssets<S>, Option<String>), TilerError> {
     let names = crate::stac::item::select_stac_asset_names(item, requested_assets, expr_raw)?;
     let cube_hint = (!item.cube_data_variables.is_empty()).then(|| item.cube_data_variables.clone());
     let mut slots = Vec::with_capacity(names.len());
@@ -222,54 +212,20 @@ where
             sidecar: item.rpc_sidecar_href.clone(),
         });
     }
-    let resolved = open_native_slots_with_zarr(
-        store,
-        slots,
-        NativeZarrOpenOpts {
-            top_variable,
-            top_group,
-            top_sel,
-            decode_times,
-            nodata,
-            require_pinned,
-        },
-        open_zarr,
-    )
-    .await?;
+    let resolved = open_native_slots_with_zarr(store, zarr_caches, slots, opts).await?;
     let rewritten_expr = expr_raw.map(|e| crate::stac::item::rewrite_stac_expr(e, &names)).transpose()?;
     Ok((names, resolved, rewritten_expr))
 }
 
-/// Open multi-epoch STAC assets for a [`crate::stac::MultiEpochPlan`] using `open_zarr` for Zarr assets.
+/// Open multi-epoch STAC assets for a [`crate::stac::MultiEpochPlan`] using `zarr_caches` for Zarr assets.
 #[cfg(feature = "zarr")]
-#[allow(clippy::too_many_arguments)]
-pub async fn open_multi_epoch_assets_with_zarr<S: CogBlockStore, F, Fut>(
+pub async fn open_multi_epoch_assets_with_zarr<S: CogBlockStore + ZarrByteStore>(
     store: &Arc<S>,
+    zarr_caches: &Arc<ZarrCaches>,
     items: &[Arc<StacItem>],
     plan: &crate::stac::MultiEpochPlan,
-    top_variable: Option<&str>,
-    top_group: Option<&str>,
-    top_sel: &[String],
-    decode_times: bool,
-    nodata: Option<f64>,
-    require_pinned: bool,
-    open_zarr: F,
-) -> Result<NativeResolvedAssets<S>, TilerError>
-where
-    F: Fn(
-            Arc<S>,
-            String,
-            Option<String>,
-            Option<String>,
-            Vec<String>,
-            Option<u64>,
-            bool,
-            Option<Vec<String>>,
-            bool,
-        ) -> Fut
-        + Clone,
-    Fut: std::future::Future<Output = Result<Arc<OpenedZarrAsset<Arc<S>>>, TilerError>>,
-{
+    opts: &NativeZarrOpenOpts<'_>,
+) -> Result<NativeResolvedAssets<S>, TilerError> {
     let mut slots = Vec::with_capacity(plan.selections.len());
     for sel in &plan.selections {
         let item = &items[sel.epoch_1based - 1];
@@ -291,20 +247,7 @@ where
             sidecar: item.rpc_sidecar_href.clone(),
         });
     }
-    open_native_slots_with_zarr(
-        store,
-        slots,
-        NativeZarrOpenOpts {
-            top_variable,
-            top_group,
-            top_sel,
-            decode_times,
-            nodata,
-            require_pinned,
-        },
-        open_zarr,
-    )
-    .await
+    open_native_slots_with_zarr(store, zarr_caches, slots, opts).await
 }
 
 
