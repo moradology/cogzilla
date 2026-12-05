@@ -393,6 +393,55 @@ pub fn compose_algorithm_over_expression(
     }))
 }
 
+fn resolve_rgb_rescale(
+    rescale_vals: &[(f32, f32)],
+    default: ([f32; 3], [f32; 3]),
+    err_msg: impl FnOnce(usize) -> String,
+) -> Result<([f32; 3], [f32; 3]), TilerError> {
+    match rescale_vals {
+        [] => Ok(default),
+        &[(lo, hi)] => Ok(([lo; 3], [hi; 3])),
+        &[(l0, h0), (l1, h1), (l2, h2)] => Ok(([l0, l1, l2], [h0, h1, h2])),
+        other => Err(TilerError::BadRequest(err_msg(other.len()))),
+    }
+}
+
+fn sar_rgb_rescale(rescale_vals: &[(f32, f32)]) -> Result<([f32; 3], [f32; 3]), TilerError> {
+    resolve_rgb_rescale(
+        rescale_vals,
+        ([-20.0, -25.0, 0.0], [0.0, -5.0, 15.0]),
+        |n| format!("expected 1 or 3 rescale pairs for 3-band SAR RGB output, got {n}"),
+    )
+}
+
+fn dtype_rgb_rescale(
+    rescale_vals: &[(f32, f32)],
+    sample_type: SampleType,
+    band_label: &str,
+) -> Result<([f32; 3], [f32; 3]), TilerError> {
+    let (lo, hi) = default_rescale_for_dtype(sample_type, false);
+    resolve_rgb_rescale(rescale_vals, ([lo; 3], [hi; 3]), |n| {
+        format!("rescale count ({n}) does not match {band_label} (3); expected 1 or 3 rescale ranges")
+    })
+}
+
+fn reject_colormap(pq: &StyleInputs<'_>, msg: &str) -> Result<(), TilerError> {
+    if pq.colormap_explicit || pq.has_custom_colormap {
+        return Err(TilerError::BadRequest(msg.into()));
+    }
+    Ok(())
+}
+
+fn ensure_single_rescale(
+    rescale_vals: &[(f32, f32)],
+    err_msg: impl FnOnce(usize) -> String,
+) -> Result<(), TilerError> {
+    if rescale_vals.len() > 1 {
+        return Err(TilerError::BadRequest(err_msg(rescale_vals.len())));
+    }
+    Ok(())
+}
+
 pub fn build_render_style(
     pq: &StyleInputs<'_>,
     default_bands: u16,
@@ -553,19 +602,7 @@ pub fn build_render_style(
                     }
                 };
                 let (rescale_min, rescale_max) = if matches!(post, Some(SpectralExpr::SarRgb)) {
-                    match rescale_vals.len() {
-                        0 => ([-20.0, -25.0, 0.0], [0.0, -5.0, 15.0]),
-                        1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
-                        3 => (
-                            [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
-                            [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
-                        ),
-                        n => {
-                            return Err(TilerError::BadRequest(format!(
-                                "expected 1 or 3 rescale pairs for 3-band SAR RGB output, got {n}"
-                            )));
-                        }
-                    }
+                    sar_rgb_rescale(rescale_vals)?
                 } else if matches!(post, Some(SpectralExpr::Db)) || pq.speckle_to_db {
                     let r = rescale_vals.first().copied().unwrap_or((-25.0, 0.0));
                     ([r.0; 3], [r.1; 3])
@@ -577,15 +614,8 @@ pub fn build_render_style(
                     ([r.0; 3], [r.1; 3])
                 } else if bands_1based.len() == 3 {
                     let dr = default_rescale_for_dtype(sample_type, true);
-                    match rescale_vals.len() {
-                        0 => ([dr.0; 3], [dr.1; 3]),
-                        1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
-                        3 => (
-                            [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
-                            [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
-                        ),
-                        _ => ([dr.0; 3], [dr.1; 3]),
-                    }
+                    resolve_rgb_rescale(rescale_vals, ([dr.0; 3], [dr.1; 3]), |_| String::new())
+                        .unwrap_or(([dr.0; 3], [dr.1; 3]))
                 } else {
                     let r = rescale_vals.first().copied().unwrap_or((0.0, 0.5));
                     ([r.0; 3], [r.1; 3])
@@ -661,22 +691,8 @@ pub fn build_render_style(
                 } else {
                     ResampleMode::Bilinear
                 };
-                let (rmin, rmax) = match rescale_vals.len() {
-                    0 => {
-                        let (lo, hi) = default_rescale_for_dtype(sample_type, false);
-                        ([lo; 3], [hi; 3])
-                    }
-                    1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
-                    3 => (
-                        [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
-                        [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
-                    ),
-                    n => {
-                        return Err(TilerError::BadRequest(format!(
-                            "rescale count ({n}) does not match output band count (3); expected 1 or 3 rescale ranges"
-                        )));
-                    }
-                };
+                let (rmin, rmax) =
+                    dtype_rgb_rescale(rescale_vals, sample_type, "output band count")?;
                 return Ok(RenderStyle::Pansharpen {
                     bands_1based,
                     band_count: bands.len() as u8,
@@ -742,19 +758,7 @@ pub fn build_render_style(
                 } else {
                     [1, 2]
                 };
-                let (rmin, rmax) = match rescale_vals.len() {
-                    0 => ([-20.0, -25.0, 0.0], [0.0, -5.0, 15.0]),
-                    1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
-                    3 => (
-                        [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
-                        [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
-                    ),
-                    n => {
-                        return Err(TilerError::BadRequest(format!(
-                            "expected 1 or 3 rescale pairs for 3-band SAR RGB output, got {n}"
-                        )));
-                    }
-                };
+                let (rmin, rmax) = sar_rgb_rescale(rescale_vals)?;
                 return Ok(RenderStyle::SarRgb {
                     bands_1based: bs,
                     rescale_min: rmin,
@@ -791,11 +795,7 @@ pub fn build_render_style(
         }
         let parts = split_expression_outputs(raw_expr, 15)?;
         if parts.len() == 3 {
-            if pq.colormap_explicit || pq.has_custom_colormap {
-                return Err(TilerError::BadRequest(
-                    "colormap cannot be applied to 3-band RGB output".into(),
-                ));
-            }
+            reject_colormap(pq, "colormap cannot be applied to 3-band RGB output")?;
             // Direct-band RGB fast path for trivial `bR;bG;bB` expressions.
             // Keep `ExprRgb` for unrescaled, unscaled Uint8 requests so `wants_f32_geotiff`
             // preserves exact GeoTIFF dtype semantics (`RawF32` -> `Int32` retype).
@@ -824,22 +824,7 @@ pub fn build_render_style(
             } else {
                 None
             };
-            let (rmin, rmax) = match rescale_vals.len() {
-                0 => {
-                    let (lo, hi) = default_rescale_for_dtype(sample_type, false);
-                    ([lo; 3], [hi; 3])
-                }
-                1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
-                3 => (
-                    [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
-                    [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
-                ),
-                n => {
-                    return Err(TilerError::BadRequest(format!(
-                        "rescale count ({n}) does not match band count (3); expected 1 or 3 rescale ranges"
-                    )));
-                }
-            };
+            let (rmin, rmax) = dtype_rgb_rescale(rescale_vals, sample_type, "band count")?;
             if let Some(bands_1based) = trivial_rgb {
                 return Ok(RenderStyle::Rgb {
                     bands_1based,
@@ -858,23 +843,19 @@ pub fn build_render_style(
                 rescale_max: rmax,
             });
         } else if parts.len() != 1 {
-            if pq.colormap_explicit || pq.has_custom_colormap {
-                return Err(TilerError::BadRequest(
-                    "colormap cannot be applied to multi-band expression output".into(),
-                ));
-            }
+            reject_colormap(
+                pq,
+                "colormap cannot be applied to multi-band expression output",
+            )?;
             let mut progs = Vec::with_capacity(parts.len());
             for p in &parts {
                 progs.push(compile_expr_cached(p, pq.expr_op_budget)?);
             }
             return Ok(RenderStyle::ExprMulti { progs });
         }
-        if rescale_vals.len() > 1 {
-            return Err(TilerError::BadRequest(format!(
-                "rescale count ({}) does not match band count (1); expected 1 rescale range",
-                rescale_vals.len()
-            )));
-        }
+        ensure_single_rescale(rescale_vals, |n| {
+            format!("rescale count ({n}) does not match band count (1); expected 1 rescale range")
+        })?;
         let rescale = rescale_vals.first().copied().unwrap_or((-1.0, 1.0));
         // Direct-band fast path for trivial `bN` expressions.
         // Keep `ExprVm` for unstyled, unscaled Uint8 requests so `wants_f32_geotiff`
@@ -921,12 +902,9 @@ pub fn build_render_style(
                     }
                 )));
             };
-            if rescale_vals.len() > 1 {
-                return Err(TilerError::BadRequest(format!(
-                    "expected 1 rescale pair for complex coherence output, got {}",
-                    rescale_vals.len()
-                )));
-            }
+            ensure_single_rescale(rescale_vals, |n| {
+                format!("expected 1 rescale pair for complex coherence output, got {n}")
+            })?;
             let rescale = rescale_vals.first().copied().unwrap_or((0.0, 1.0));
             return Ok(RenderStyle::ComplexCoherence {
                 bands_1based: bs,
@@ -936,12 +914,9 @@ pub fn build_render_style(
             });
         }
         if pq.bidx.len() <= 1 {
-            if rescale_vals.len() > 1 {
-                return Err(TilerError::BadRequest(format!(
-                    "expected 1 rescale pair for complex-band output, got {}",
-                    rescale_vals.len()
-                )));
-            }
+            ensure_single_rescale(rescale_vals, |n| {
+                format!("expected 1 rescale pair for complex-band output, got {n}")
+            })?;
             let band_1based = pq.bidx.first().copied().unwrap_or(1);
             let rescale = rescale_vals
                 .first()
@@ -976,61 +951,38 @@ pub fn build_render_style(
                 pq.bidx.len()
             )));
         }
-        if (pq.colormap_explicit || pq.has_custom_colormap) && pq.bidx.len() != 2 {
-            return Err(TilerError::BadRequest(
-                "colormap cannot be applied to multi-band output".into(),
-            ));
+        if pq.bidx.len() != 2 {
+            reject_colormap(pq, "colormap cannot be applied to multi-band output")?;
         }
         return Ok(RenderStyle::MultiBand {
             bands_1based: pq.bidx.to_vec(),
         });
     }
 
-    if pq.bidx.is_empty() && default_bands == 2 && (pq.colormap_explicit || pq.has_custom_colormap) {
-        return Err(TilerError::BadRequest(
-            "colormap cannot be applied to 2-band output without bidx or expression".into(),
-        ));
+    if pq.bidx.is_empty() && default_bands == 2 {
+        reject_colormap(
+            pq,
+            "colormap cannot be applied to 2-band output without bidx or expression",
+        )?;
     }
 
     if pq.bidx.len() == 3 || (pq.bidx.is_empty() && default_bands >= 3) {
-        if pq.colormap_explicit || pq.has_custom_colormap {
-            return Err(TilerError::BadRequest(
-                "colormap cannot be applied to 3-band RGB output".into(),
-            ));
-        }
+        reject_colormap(pq, "colormap cannot be applied to 3-band RGB output")?;
         let bs = if pq.bidx.len() == 3 {
             [pq.bidx[0], pq.bidx[1], pq.bidx[2]]
         } else {
             [1, 2, 3]
         };
-        let (rmin, rmax) = match rescale_vals.len() {
-            0 => {
-                let (lo, hi) = default_rescale_for_dtype(sample_type, false);
-                ([lo; 3], [hi; 3])
-            }
-            1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
-            3 => (
-                [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
-                [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
-            ),
-            n => {
-                return Err(TilerError::BadRequest(format!(
-                    "rescale count ({n}) does not match band count (3); expected 1 or 3 rescale ranges"
-                )));
-            }
-        };
+        let (rmin, rmax) = dtype_rgb_rescale(rescale_vals, sample_type, "band count")?;
         Ok(RenderStyle::Rgb {
             bands_1based: bs,
             rescale_min: rmin,
             rescale_max: rmax,
         })
     } else {
-        if rescale_vals.len() > 1 {
-            return Err(TilerError::BadRequest(format!(
-                "expected 1 rescale pair for single-band output, got {}",
-                rescale_vals.len()
-            )));
-        }
+        ensure_single_rescale(rescale_vals, |n| {
+            format!("expected 1 rescale pair for single-band output, got {n}")
+        })?;
         let b = pq.bidx.first().copied().unwrap_or(1);
         let default_range = default_rescale_for_dtype(sample_type, true);
         let rescale = rescale_vals.first().copied().unwrap_or(default_range);
