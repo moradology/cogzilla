@@ -936,71 +936,20 @@ mod tests {
     }
 
     fn build_2x2_v3_store(dtype_str: &str, fill_json: &str, raw_chunk: Vec<u8>) -> MemoryStore {
-        let mut store = MemoryStore::new();
-        store.insert(
-            "zarr.json",
-            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#.to_vec(),
-        );
-        let var_json = format!(
-            r#"{{
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [2, 2],
-                "data_type": "{dtype_str}",
-                "chunk_grid": {{"name": "regular", "configuration": {{"chunk_shape": [2, 2]}}}},
-                "chunk_key_encoding": {{"name": "default", "configuration": {{"separator": "/"}}}},
-                "fill_value": {fill_json},
-                "codecs": [{{"name": "bytes", "configuration": {{"endian": "little"}}}}],
-                "dimension_names": ["y", "x"],
-                "attributes": {{"_FillValue": {fill_json}}}
-            }}"#
-        );
-        store.insert("data/zarr.json", var_json.into_bytes());
-        store.insert("data/c/0/0", raw_chunk);
-
-        let y_json = br#"{
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [2],
-            "data_type": "float64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-            "fill_value": "NaN",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["y"],
-            "attributes": {"standard_name": "latitude", "units": "degrees_north"}
-        }"#;
-        store.insert("y/zarr.json", y_json.to_vec());
-        store.insert(
-            "y/c/0",
-            [1.5f64, 0.5f64]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        );
-
-        let x_json = br#"{
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [2],
-            "data_type": "float64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-            "fill_value": "NaN",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["x"],
-            "attributes": {"standard_name": "longitude", "units": "degrees_east"}
-        }"#;
-        store.insert("x/zarr.json", x_json.to_vec());
-        store.insert(
-            "x/c/0",
-            [0.5f64, 1.5f64]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        );
-
-        store
+        let fill: serde_json::Value = serde_json::from_str(fill_json).unwrap();
+        cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
+            .array_meta(
+                "data",
+                &[2, 2],
+                &[2, 2],
+                dtype_str,
+                &["y", "x"],
+                fill.clone(),
+                serde_json::json!({"_FillValue": fill}),
+            )
+            .chunk("data", &[0, 0], raw_chunk)
+            .lat_lon_f64(&[1.5, 0.5], &[0.5, 1.5])
+            .build_memory()
     }
 
     #[tokio::test]

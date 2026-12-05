@@ -24,6 +24,7 @@ c-codecs = ["cogzilla-codec/c-codecs"]
 native-io = ["dep:tokio"]
 brotli = ["cogzilla-codec/brotli"]
 pcodec = ["dep:pco"]
+test-util = []
 
 [dependencies]
 cogzilla-codec = { workspace = true, features = ["deflate", "zstd"] }

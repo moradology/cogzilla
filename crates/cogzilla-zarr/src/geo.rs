@@ -1719,26 +1719,17 @@ mod tests {
 
     #[tokio::test]
     async fn allows_non_spatial_2d_aux_coords_and_discovers_2d_curvilinear_pairs() {
-        let mut store = crate::MemoryStore::new();
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "latitude": {"zarr_format":3,"node_type":"array","shape":[2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["latitude"],"attributes":{"axis":"Y"}},
-                    "longitude": {"zarr_format":3,"node_type":"array","shape":[2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["longitude"],"attributes":{"axis":"X"}},
-                    "valid_time": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"int64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["init_time","lead_time"],"attributes":{"standard_name":"time"}},
-                    "curv_lat": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["latitude","longitude"],"attributes":{"standard_name":"latitude"}},
-                    "curv_lon": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["latitude","longitude"],"attributes":{"standard_name":"longitude"}},
-                    "temp": {"zarr_format":3,"node_type":"array","shape":[2,2,2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1,2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["init_time","lead_time","latitude","longitude"],"attributes":{"coordinates":"valid_time"}},
-                    "incomplete_curv": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["latitude","longitude"],"attributes":{"coordinates":"curv_lat"}},
-                    "curv_var": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"dimension_names":["latitude","longitude"],"attributes":{"coordinates":"curv_lat curv_lon"}}
-                }
-            }
-        });
-        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let store = crate::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .array_meta("latitude", &[2], &[2], "float64", &["latitude"], serde_json::json!("NaN"), serde_json::json!({"axis": "Y"}))
+            .array_meta("longitude", &[2], &[2], "float64", &["longitude"], serde_json::json!("NaN"), serde_json::json!({"axis": "X"}))
+            .array_meta("valid_time", &[2, 2], &[2, 2], "int64", &["init_time", "lead_time"], serde_json::json!(0), serde_json::json!({"standard_name": "time"}))
+            .array_meta("curv_lat", &[2, 2], &[2, 2], "float64", &["latitude", "longitude"], serde_json::json!("NaN"), serde_json::json!({"standard_name": "latitude"}))
+            .array_meta("curv_lon", &[2, 2], &[2, 2], "float64", &["latitude", "longitude"], serde_json::json!("NaN"), serde_json::json!({"standard_name": "longitude"}))
+            .array_meta("temp", &[2, 2, 2, 2], &[1, 1, 2, 2], "float32", &["init_time", "lead_time", "latitude", "longitude"], serde_json::json!("NaN"), serde_json::json!({"coordinates": "valid_time"}))
+            .array_meta("incomplete_curv", &[2, 2], &[2, 2], "float32", &["latitude", "longitude"], serde_json::json!("NaN"), serde_json::json!({"coordinates": "curv_lat"}))
+            .array_meta("curv_var", &[2, 2], &[2, 2], "float32", &["latitude", "longitude"], serde_json::json!("NaN"), serde_json::json!({"coordinates": "curv_lat curv_lon"}))
+            .build_memory();
         let h = crate::ZarrHierarchy::open(&store).await.unwrap();
         let g = h.group(None).unwrap();
         let crs = geo_crs();
@@ -1808,52 +1799,13 @@ mod tests {
 
     #[tokio::test]
     async fn curvilinear_cap_enforced_before_chunk_fetch_and_transposed_2d_coords() {
-        let mut store = crate::MemoryStore::new();
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    // Transposed [x=3, y=2] 2D coords while data array is [y=2, x=3]
-                    "lon2d": {
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [3, 2],
-                        "data_type": "float64",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3, 2]}},
-                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "dimension_names": ["x", "y"],
-                        "attributes": {"standard_name": "longitude"}
-                    },
-                    "lat2d": {
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [3, 2],
-                        "data_type": "float64",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3, 2]}},
-                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "dimension_names": ["x", "y"],
-                        "attributes": {"standard_name": "latitude"}
-                    },
-                    "sst": {
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [2, 3],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 3]}},
-                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "dimension_names": ["y", "x"],
-                        "attributes": {"coordinates": "lat2d lon2d"}
-                    }
-                }
-            }
-        });
-        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        // Transposed [x=3, y=2] 2D coords while data array is [y=2, x=3]
+        let mut store = crate::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .array_meta("lon2d", &[3, 2], &[3, 2], "float64", &["x", "y"], serde_json::json!("NaN"), serde_json::json!({"standard_name": "longitude"}))
+            .array_meta("lat2d", &[3, 2], &[3, 2], "float64", &["x", "y"], serde_json::json!("NaN"), serde_json::json!({"standard_name": "latitude"}))
+            .array_meta("sst", &[2, 3], &[2, 3], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"coordinates": "lat2d lon2d"}))
+            .build_memory();
         let h = crate::ZarrHierarchy::open(&store).await.unwrap();
         let g = h.group(None).unwrap();
         // data_variables() must exclude lat2d & lon2d

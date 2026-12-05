@@ -53,7 +53,7 @@ pmtiles = ["dep:cogzilla-pmtiles"]
 stac = []
 mosaic = ["stac", "dep:cogzilla-catalog", "parquet"]
 server-compat = ["native-io", "zarr", "pmtiles", "stac", "mosaic"]
-test-util = ["cogzilla-io/test-util"]
+test-util = ["cogzilla-io/test-util", "cogzilla-zarr?/test-util"]
 
 [dependencies]
 cogzilla-raster.workspace = true
@@ -84,6 +84,7 @@ tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 cogzilla-tiff = { workspace = true, features = ["test-util"] }
+cogzilla-zarr = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cogzilla-io = { workspace = true, features = ["test-util"] }

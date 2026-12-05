@@ -386,23 +386,14 @@ mod tests {
 
     #[tokio::test]
     async fn selects_variables_refuses_ranks_and_extracts_valid_range() {
-        let mut store = MemoryStore::new();
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "y": array_json(&[8], &["y"], serde_json::json!({})),
-                    "x": array_json(&[8], &["x"], serde_json::json!({})),
-                    "a2d": array_json(&[8, 8], &["y", "x"], serde_json::json!({"valid_range": [0.0, 100.0]})),
-                    "b3d": array_json(&[8, 8, 3], &["y", "x", "band"], serde_json::json!({})),
-                    "c4d": array_json(&[2, 2, 8, 8], &["e", "t", "y", "x"], serde_json::json!({})),
-                }
-            }
-        });
-        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let store = crate::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .array_meta("y", &[8], &[8], "float32", &["y"], serde_json::json!("NaN"), serde_json::json!({}))
+            .array_meta("x", &[8], &[8], "float32", &["x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .array_meta("a2d", &[8, 8], &[8, 8], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"valid_range": [0.0, 100.0]}))
+            .array_meta("b3d", &[8, 8, 3], &[8, 8, 3], "float32", &["y", "x", "band"], serde_json::json!("NaN"), serde_json::json!({}))
+            .array_meta("c4d", &[2, 2, 8, 8], &[2, 2, 8, 8], "float32", &["e", "t", "y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .build_memory();
         let h = ZarrHierarchy::open(&store).await.unwrap();
 
         // Ambiguous when omitted and >1 data variable exists
@@ -537,25 +528,16 @@ mod tests {
         assert!(matches!(err_named, ZarrError::VariableNotFound { ref requested, .. } if requested == "other"));
 
         // 2. Single-variable auto-select and multi-variable select_variables in a subgroup
-        let mut group_store = MemoryStore::new();
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "solo": {"zarr_format": 3, "node_type": "group", "attributes": {}},
-                    "solo/y": array_json(&[4], &["y"], serde_json::json!({})),
-                    "solo/x": array_json(&[4], &["x"], serde_json::json!({})),
-                    "solo/temp": array_json(&[4, 4], &["y", "x"], serde_json::json!({})),
-                    "multi": {"zarr_format": 3, "node_type": "group", "attributes": {}},
-                    "multi/r": array_json(&[4, 4], &["y", "x"], serde_json::json!({})),
-                    "multi/g": array_json(&[4, 4], &["y", "x"], serde_json::json!({})),
-                }
-            }
-        });
-        group_store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let group_store = crate::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group("solo", serde_json::json!({}))
+            .array_meta("solo/y", &[4], &[4], "float32", &["y"], serde_json::json!("NaN"), serde_json::json!({}))
+            .array_meta("solo/x", &[4], &[4], "float32", &["x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .array_meta("solo/temp", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .group("multi", serde_json::json!({}))
+            .array_meta("multi/r", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .array_meta("multi/g", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .build_memory();
         let h = ZarrHierarchy::open(&group_store).await.unwrap();
 
         let auto = select_variable(&h, Some("solo"), None).unwrap();
@@ -585,35 +567,14 @@ mod tests {
 
     #[tokio::test]
     async fn valid_min_max_precedence_and_partial_fallback() {
-        let mut store = MemoryStore::new();
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "explicit": array_json(&[4, 4], &["y", "x"], serde_json::json!({
-                        "valid_min": -10.0,
-                        "valid_max": 50.0,
-                        "valid_range": [0.0, 100.0]
-                    })),
-                    "min_plus_range": array_json(&[4, 4], &["y", "x"], serde_json::json!({
-                        "valid_min": 5.0,
-                        "valid_range": [0.0, 99.0]
-                    })),
-                    "max_plus_range": array_json(&[4, 4], &["y", "x"], serde_json::json!({
-                        "valid_max": 42.0,
-                        "valid_range": [-5.0, 99.0]
-                    })),
-                    "bad_range": array_json(&[4, 4], &["y", "x"], serde_json::json!({
-                        "valid_range": [1.0, 2.0, 3.0]
-                    })),
-                    "none": array_json(&[4, 4], &["y", "x"], serde_json::json!({})),
-                }
-            }
-        });
-        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let store = crate::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .array_meta("explicit", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"valid_min": -10.0, "valid_max": 50.0, "valid_range": [0.0, 100.0]}))
+            .array_meta("min_plus_range", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"valid_min": 5.0, "valid_range": [0.0, 99.0]}))
+            .array_meta("max_plus_range", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"valid_max": 42.0, "valid_range": [-5.0, 99.0]}))
+            .array_meta("bad_range", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"valid_range": [1.0, 2.0, 3.0]}))
+            .array_meta("none", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .build_memory();
         let h = ZarrHierarchy::open(&store).await.unwrap();
         let g = h.group(None).unwrap();
 

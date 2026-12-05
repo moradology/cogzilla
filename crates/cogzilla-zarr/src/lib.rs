@@ -114,6 +114,8 @@ pub mod codecs;
 pub mod crs;
 pub mod curvilinear;
 pub mod decode_pool;
+#[cfg(any(test, feature = "test-util"))]
+pub mod fixture;
 pub mod geo;
 pub mod hierarchy;
 pub mod icechunk;

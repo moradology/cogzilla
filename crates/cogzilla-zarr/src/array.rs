@@ -1353,31 +1353,11 @@ mod tests {
     #[tokio::test]
     async fn read_cf_window_float32_packed_precision_bounds_and_sentinels_1882() {
         let make_store = |attrs: serde_json::Value, row: [f32; 4]| {
-            let mut store = MemoryStore::new();
-            let root = serde_json::json!({
-                "zarr_format": 3,
-                "node_type": "group",
-            });
-            let elev = serde_json::json!({
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [2, 4],
-                "data_type": "float32",
-                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 4]}},
-                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                "fill_value": 0,
-                "dimension_names": ["y", "x"],
-                "attributes": attrs,
-            });
-            store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
-            store.insert("elev/zarr.json", serde_json::to_vec(&elev).unwrap());
-            let chunk: Vec<u8> = row
-                .into_iter()
-                .chain(row)
-                .flat_map(f32::to_le_bytes)
-                .collect();
-            store.insert("elev/c/0/0", chunk);
-            store
+            let chunk: Vec<u8> = row.into_iter().chain(row).flat_map(f32::to_le_bytes).collect();
+            crate::fixture::ZarrFixtureBuilder::v3()
+                .array_meta("elev", &[2, 4], &[2, 4], "float32", &["y", "x"], serde_json::json!(0), attrs)
+                .chunk("elev", &[0, 0], chunk)
+                .build_memory()
         };
 
         let row = [0.1_f32, 0.1_f32.next_up(), 0.05_f32, 0.09_f32];
@@ -1465,31 +1445,15 @@ mod tests {
     #[tokio::test]
     async fn read_cf_window_float16_packed_precision_bounds_and_sentinels_1882() {
         let make_store = |attrs: serde_json::Value, row: [half::f16; 4]| {
-            let mut store = MemoryStore::new();
-            let root = serde_json::json!({
-                "zarr_format": 3,
-                "node_type": "group",
-            });
-            let elev = serde_json::json!({
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [2, 4],
-                "data_type": "float16",
-                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 4]}},
-                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                "fill_value": 0,
-                "dimension_names": ["y", "x"],
-                "attributes": attrs,
-            });
-            store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
-            store.insert("elev/zarr.json", serde_json::to_vec(&elev).unwrap());
             let chunk: Vec<u8> = row
                 .into_iter()
                 .chain(row)
                 .flat_map(half::f16::to_le_bytes)
                 .collect();
-            store.insert("elev/c/0/0", chunk);
-            store
+            crate::fixture::ZarrFixtureBuilder::v3()
+                .array_meta("elev", &[2, 4], &[2, 4], "float16", &["y", "x"], serde_json::json!(0), attrs)
+                .chunk("elev", &[0, 0], chunk)
+                .build_memory()
         };
 
         let win = PixelWindow::new(0..4, 0..2).unwrap();
@@ -1576,25 +1540,9 @@ mod tests {
         // Unwritten Float16 chunk with storage fill_value = 0.3 materializes at f16 precision,
         // stays valid without CF _FillValue, and is masked when CF _FillValue = 0.3 is set
         let make_unwritten_f16_store = |attrs: serde_json::Value| {
-            let mut store = MemoryStore::new();
-            let root = serde_json::json!({
-                "zarr_format": 3,
-                "node_type": "group",
-            });
-            let elev = serde_json::json!({
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [2, 2],
-                "data_type": "float16",
-                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
-                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                "fill_value": 0.3,
-                "dimension_names": ["y", "x"],
-                "attributes": attrs,
-            });
-            store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
-            store.insert("elev/zarr.json", serde_json::to_vec(&elev).unwrap());
-            store
+            crate::fixture::ZarrFixtureBuilder::v3()
+                .array_meta("elev", &[2, 2], &[2, 2], "float16", &["y", "x"], serde_json::json!(0.3), attrs)
+                .build_memory()
         };
         let hole_win = PixelWindow::new(0..2, 0..2).unwrap();
         let expected_fill = f16_03.to_f32();
