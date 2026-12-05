@@ -76,31 +76,23 @@ pub(super) fn resolve_child_uri(base_uri: &str, child: &str) -> String {
     if trimmed.contains("://") || trimmed.starts_with('/') {
         return trimmed.to_string();
     }
+    if let Some(base) = cogzilla_raster::uri::classify_uri_base(base_uri)
+        && !matches!(base, cogzilla_raster::uri::UriBase::Filesystem { .. })
+        && let Some(resolved) = cogzilla_raster::uri::resolve_against_base(base, trimmed)
+    {
+        return resolved;
+    }
     let rel = trimmed.trim_start_matches("./");
-    if let Some(scheme_end) = base_uri.find("://") {
-        let base_no_qf = base_uri.split(['?', '#']).next().unwrap_or(base_uri);
-        if base_no_qf.ends_with('/') {
-            format!("{base_no_qf}{rel}")
-        } else {
-            let after_scheme = scheme_end + 3;
-            if let Some(rel_idx) = base_no_qf[after_scheme..].rfind('/') {
-                format!("{}/{rel}", &base_no_qf[..after_scheme + rel_idx])
-            } else {
-                format!("{base_no_qf}/{rel}")
-            }
-        }
+    let base_path = std::path::Path::new(base_uri);
+    let dir = if base_uri.ends_with('/') || base_path.is_dir() {
+        base_path
     } else {
-        let base_path = std::path::Path::new(base_uri);
-        let dir = if base_uri.ends_with('/') || base_path.is_dir() {
-            base_path
-        } else {
-            base_path.parent().unwrap_or_else(|| std::path::Path::new(""))
-        };
-        if dir.as_os_str().is_empty() {
-            rel.to_string()
-        } else {
-            dir.join(rel).to_string_lossy().into_owned()
-        }
+        base_path.parent().unwrap_or_else(|| std::path::Path::new(""))
+    };
+    if dir.as_os_str().is_empty() {
+        rel.to_string()
+    } else {
+        dir.join(rel).to_string_lossy().into_owned()
     }
 }
 
