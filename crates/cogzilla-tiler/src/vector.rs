@@ -81,13 +81,8 @@ impl std::str::FromStr for VectorTileFormat {
     }
 }
 
-/// Vector extraction algorithm selected via `?algorithm=`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VectorExtractMode {
-    Contours,
-    Isobands,
-    Polygonize,
-}
+/// Vector extraction algorithm selected via `?algorithm=` (the plan-level type).
+pub use crate::plan::VectorExtractMode;
 
 impl VectorExtractMode {
     pub fn from_tile_algorithm(alg: Option<&str>) -> Result<Self, TilerError> {
@@ -111,39 +106,6 @@ impl VectorExtractMode {
                 "unsupported vector algorithm '{other}' on /contours (expected contours, isobands, or polygonize)"
             ))),
         }
-    }
-
-    pub const fn layer_name(self) -> &'static str {
-        match self {
-            Self::Contours => "contours",
-            Self::Isobands => "isobands",
-            Self::Polygonize => "polygonize",
-        }
-    }
-}
-
-impl From<crate::plan::VectorExtractMode> for VectorExtractMode {
-    #[inline]
-    fn from(mode: crate::plan::VectorExtractMode) -> Self {
-        match mode {
-            crate::plan::VectorExtractMode::Contours => Self::Contours,
-            crate::plan::VectorExtractMode::Isobands => Self::Isobands,
-            crate::plan::VectorExtractMode::Polygonize => Self::Polygonize,
-        }
-    }
-}
-
-impl std::fmt::Display for VectorExtractMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.layer_name())
-    }
-}
-
-impl std::str::FromStr for VectorExtractMode {
-    type Err = cogzilla_raster::ParseEnumError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse::<crate::plan::VectorExtractMode>().map(Self::from)
     }
 }
 
@@ -559,7 +521,7 @@ pub fn extract_vector_mvt(
         ]
     };
 
-    let mut layer = MvtLayer::new(mode.layer_name(), extent);
+    let mut layer = MvtLayer::new(mode.as_str(), extent);
 
     if let Some((data_min, data_max)) = grid.finite_min_max() {
         match mode {
