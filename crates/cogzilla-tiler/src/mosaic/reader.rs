@@ -749,9 +749,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         use crate::output::product::ValidatedProduct;
         use cogzilla_kernel::OutputFormat;
 
-        let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
-        let grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
-
+        // Defer before classifying: `LastBand*` folds drop the quality band, so a 2- or 4-band
+        // selection is a legal image on the general path.
         if self.query.pixel_selection != Selection::First
             || self.query.quality_expr.is_some()
             || plan.ortho.is_explicitly_requested()
@@ -759,6 +758,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         {
             return Ok(None);
         }
+        let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
+        let grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
         let fmt = match product {
             ValidatedProduct::Visual(f) | ValidatedProduct::Numeric(f) => f,
             ValidatedProduct::AutoVisual => OutputFormat::Png,
