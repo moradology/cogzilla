@@ -883,91 +883,16 @@ mod tests {
         tile_offsets: Vec<u64>,
         tile_byte_counts: Vec<u32>,
     ) -> Arc<OpenedCog> {
-        use cogzilla_tiff::{
-            Affine2D, BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta,
-            PlanarConfig, Predictor,
-        };
-        let res_x = (bbox[2] - bbox[0]) / f64::from(width);
-        let res_y = (bbox[3] - bbox[1]) / f64::from(height);
-        let pixel_to_crs = Affine2D {
-            a: res_x,
-            b: 0.0,
-            c: bbox[0],
-            d: 0.0,
-            e: -res_y,
-            f: bbox[3],
-        };
-        let crs_to_pixel = pixel_to_crs.invert().expect("invertible affine");
-        let tiles_across = width.div_ceil(tile_width);
-        let tiles_down = height.div_ceil(tile_height);
-        let ifd = IfdMeta {
-            width,
-            height,
-            tile_width,
-            tile_height,
-            tiles_across,
-            tiles_down,
-            sample_type: SampleType::Uint8,
-            samples_per_pixel: bands,
-            planar_config: PlanarConfig::Planar,
-            compression: Compression::None,
-            predictor: Predictor::None,
-            photometric: if bands >= 3 { 2 } else { 1 },
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout: BlockLayout {
-                tile_width,
-                tile_height,
-                sample_type: SampleType::Uint8,
-                samples_per_pixel: bands,
-                planar_config: PlanarConfig::Planar,
-                compression: Compression::None,
-                predictor: Predictor::None,
-                byte_order: ByteOrder::Little,
-                photometric: if bands >= 3 { 2 } else { 1 },
-                extra_samples: Vec::new(),
-                jpeg_tables: None,
-                is_stripped: false,
-                ycbcr: None,
-            },
-            pixel_to_crs,
-            crs_to_pixel,
-            gcp_poly: None,
-            tile_offsets: tile_offsets.into_boxed_slice(),
-            tile_byte_counts: tile_byte_counts.into_boxed_slice(),
-        };
-        let n_bands = usize::from(bands);
-        let index = CogIndex {
-            byte_order: ByteOrder::Little,
-            is_bigtiff: false,
-            is_georeferenced: true,
-            has_geo_transform: true,
-            has_rpc: false,
-            rpc: None,
-            main_ifd_offset: 8,
-            ifd_offsets: vec![8],
-            gcp_residual_px: None,
-            geo_keys: GeoKeys {
-                model_type: Some(2),
-                geographic_type: Some(4326),
-                ..GeoKeys::default()
-            },
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            scales: vec![1.0; n_bands],
-            offsets: vec![0.0; n_bands],
-            scales_f64: vec![1.0; n_bands],
-            offsets_f64: vec![0.0; n_bands],
-            band_metadata: vec![Vec::new(); n_bands],
-            band_descriptions: vec![String::new(); n_bands],
-            color_map: None,
-            ifds: vec![ifd].into(),
-        };
+        use cogzilla_tiff::PlanarConfig;
+        use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+        let ifd = IfdMetaBuilder::new(width, height)
+            .tile_size(tile_width, tile_height)
+            .bands(bands)
+            .planar(PlanarConfig::Planar)
+            .bbox(bbox)
+            .offsets_and_counts(tile_offsets, tile_byte_counts)
+            .build();
+        let index = CogIndexBuilder::from_ifd(ifd).epsg(4326).build();
         Arc::new(OpenedCog::from_index(id, uri, index))
     }
 

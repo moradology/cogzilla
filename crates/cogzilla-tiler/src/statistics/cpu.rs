@@ -466,13 +466,9 @@ pub(super) fn compute_statistics_cpu(
 mod tests {
     use std::sync::Arc;
 
-    use cogzilla_codec::{
-        AlignedF32Slab, BandData, BlockLayout, BlockStats, ByteOrder, Compression, DecodedBand,
-        DecodedTile, PlanarConfig, Predictor,
-    };
+    use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile, PlanarConfig};
     use cogzilla_kernel::ExprProgram;
-    use cogzilla_raster::{Affine2D, GeoKeys, SampleType};
-    use cogzilla_tiff::{CogIndex, IfdMeta};
+    use cogzilla_raster::{GeoKeys, SampleType};
 
     use super::*;
 
@@ -510,79 +506,19 @@ mod tests {
         scales: Vec<f32>,
         offsets: Vec<f32>,
     ) -> OpenedCog {
-        let tiles_across = width.div_ceil(tile_w);
-        let tiles_down = height.div_ceil(tile_h);
-        let n_entries = match planar {
-            PlanarConfig::Chunky => (tiles_across * tiles_down) as usize,
-            PlanarConfig::Planar => (bands as usize) * (tiles_across * tiles_down) as usize,
-        };
-        let layout = BlockLayout {
-            tile_width: tile_w,
-            tile_height: tile_h,
-            sample_type: SampleType::Float32,
-            samples_per_pixel: bands,
-            planar_config: planar,
-            compression: Compression::None,
-            predictor: Predictor::None,
-            byte_order: ByteOrder::Little,
-            photometric: 1,
-            extra_samples: extra_samples.clone(),
-            jpeg_tables: None,
-            is_stripped: false,
-            ycbcr: Default::default(),
-        };
-        let identity = Affine2D::from_gdal([0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-        let ifd = IfdMeta {
-            width,
-            height,
-            tile_width: tile_w,
-            tile_height: tile_h,
-            tiles_across,
-            tiles_down,
-            sample_type: SampleType::Float32,
-            samples_per_pixel: bands,
-            planar_config: planar,
-            compression: Compression::None,
-            predictor: Predictor::None,
-            photometric: 1,
-            extra_samples,
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout,
-            pixel_to_crs: identity,
-            crs_to_pixel: identity,
-            gcp_poly: None,
-            tile_offsets: vec![0u64; n_entries].into_boxed_slice(),
-            tile_byte_counts: vec![1u32; n_entries].into_boxed_slice(),
-        };
-        let scales_f64 = scales.iter().map(|&v| v as f64).collect();
-        let offsets_f64 = offsets.iter().map(|&v| v as f64).collect();
-        let index = CogIndex {
-            byte_order: ByteOrder::Little,
-            is_bigtiff: false,
-            is_georeferenced: true,
-            has_geo_transform: true,
-            has_rpc: false,
-            rpc: None,
-            main_ifd_offset: 8,
-            ifd_offsets: vec![8],
-            gcp_residual_px: None,
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
-            scales,
-            offsets,
-            scales_f64,
-            offsets_f64,
-            band_metadata: vec![Vec::new(); bands as usize],
-            band_descriptions: Vec::new(),
-            color_map: None,
-            geo_keys: GeoKeys::default(),
-            ifds: vec![ifd].into(),
-        };
+        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(width, height)
+            .tile_size(tile_w, tile_h)
+            .sample_type(SampleType::Float32)
+            .bands(bands)
+            .planar(planar)
+            .photometric(1)
+            .extra_samples(extra_samples)
+            .default_tile_byte_count(1)
+            .build();
+        let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+            .geo_keys(GeoKeys::default())
+            .scales_offsets(scales, offsets)
+            .build();
         OpenedCog::from_index(id, format!("mem://stats_cpu_{id}.tif"), index)
     }
 
