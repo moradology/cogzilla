@@ -539,7 +539,7 @@ where
                 (pq.algorithm, pq.algorithm_error, pq.algorithm_params_unread) = (None, None, None);
             }
             pq.pixel_selection = Selection::First;
-            match pgstac::item_asset_options(rest, req_ctx.raw_query) {
+            match pgstac::item_asset_options(rest, req_ctx.query_pairs) {
                 Err(resp) => return PgStacItemOutcome::Done(resp),
                 Ok(Some((per_asset, own))) => {
                     pq.bidx = own;
@@ -548,8 +548,7 @@ where
                 }
                 Ok(None) => {}
             }
-            let pairs = pgstac::query_pairs(req_ctx.raw_query);
-            let has_asset_math = pgstac::asset_math_asked(&pairs);
+            let has_asset_math = pgstac::asset_math_asked(req_ctx.query_pairs);
             if (pgstac::item_preview_route(rest) || matches!(rest, ["statistics"]))
                 && pq.asset_entries.iter().any(|e| e.listed)
             {
@@ -557,7 +556,7 @@ where
                 pq.assets = pq.asset_entries.iter().map(|e| e.name.clone()).collect();
             }
             if matches!(rest, ["point", _]) && has_asset_math {
-                pgstac::point_asset_math_reads(pq, req_ctx.raw_query);
+                pgstac::point_asset_math_reads(pq, req_ctx.query_pairs);
             }
             if matches!(rest, ["point", _]) && pq.expr_raw.take().is_some() {
                 pq.bidx.clear();
@@ -574,7 +573,12 @@ where
     }
 }
 
-fn validate_request_query(segs: &[&str], pq: &ParsedQuery, is_pgstac_item: bool) -> Option<Resp> {
+fn validate_request_query(
+    segs: &[&str],
+    pq: &ParsedQuery,
+    dialect: query::QueryDialect,
+    is_pgstac_item: bool,
+) -> Option<Resp> {
     if let Err(err) = validate_query(segs, pq) {
         if !is_pgstac_item {
             let loc = match err.param_name() {
@@ -593,8 +597,16 @@ fn validate_request_query(segs: &[&str], pq: &ParsedQuery, is_pgstac_item: bool)
     }
 
     // pgSTAC search/collection routes perform their own pixel_selection and algorithm checks.
-    if matches!(segs.first(), Some(&("searches" | "collections"))) {
+    #[cfg(feature = "pgstac")]
+    if dialect.is_strict() && matches!(segs.first(), Some(&("searches" | "collections"))) {
         return None;
+    }
+    #[cfg(not(feature = "pgstac"))]
+    {
+        let _ = dialect;
+        if matches!(segs.first(), Some(&("searches" | "collections"))) {
+            return None;
+        }
     }
 
     let supports_ps = route_supports_pixel_selection(segs)
@@ -756,16 +768,6 @@ where
         std::borrow::Cow::Borrowed(raw_query_orig)
     };
     let raw_query_orig: &str = raw_query_braced.as_ref();
-    #[cfg(feature = "pgstac")]
-    let raw_query_cow: std::borrow::Cow<'_, str> = if path.starts_with("/searches/") || path.starts_with("/collections/") {
-        std::borrow::Cow::Owned(pgstac::plain_numbers(raw_query_orig))
-    } else {
-        std::borrow::Cow::Borrowed(raw_query_orig)
-    };
-    #[cfg(feature = "pgstac")]
-    let raw_query: &str = raw_query_cow.as_ref();
-    #[cfg(not(feature = "pgstac"))]
-    let raw_query: &str = raw_query_orig;
 
     let if_none_match_hv = (method != Method::POST)
         .then(|| req.headers().get(IF_NONE_MATCH).cloned())
@@ -786,13 +788,28 @@ where
         None => ("", ""),
     };
     #[cfg(feature = "pgstac")]
-    let query::FamilyRequestParams { common: mut pq, family: req_family } =
-        query::parse_family_request(segs.first().copied(), raw_query);
+    let query::FamilyRequestParams {
+        common: mut pq,
+        family: req_family,
+        dialect: req_dialect,
+        pairs: req_pairs,
+        normalized_query,
+    } = query::parse_family_request(path, segs.first().copied(), raw_query_orig);
     #[cfg(not(feature = "pgstac"))]
-    let query::FamilyRequestParams { common: pq, family: req_family } =
-        query::parse_family_request(segs.first().copied(), raw_query);
+    let query::FamilyRequestParams {
+        common: pq,
+        family: req_family,
+        dialect: req_dialect,
+    } = query::parse_family_request(path, segs.first().copied(), raw_query_orig);
+    #[cfg(feature = "pgstac")]
+    let raw_query: &str = normalized_query.as_deref().unwrap_or(raw_query_orig);
+    #[cfg(not(feature = "pgstac"))]
+    let raw_query: &str = raw_query_orig;
     let req_ctx = RequestCtx {
-        engine, path, raw_query, host,
+        engine, path, raw_query,
+        #[cfg(feature = "pgstac")]
+        query_pairs: &req_pairs,
+        host,
         forwarded_prefix, if_none_match,
     };
 
@@ -828,7 +845,7 @@ where
     let (pgstac_item, stac_prefix): (Option<Arc<StacItem>>, std::borrow::Cow<'_, str>) =
         (None, std::borrow::Cow::Borrowed("stac"));
 
-    if let Some(resp) = validate_request_query(&segs, &pq, pgstac_item.is_some()) {
+    if let Some(resp) = validate_request_query(&segs, &pq, req_dialect, pgstac_item.is_some()) {
         return Ok(resp);
     }
 
@@ -911,7 +928,7 @@ mod tests {
             "width",
             "completely reworded diagnostic without any prefix",
         ));
-        let resp = validate_request_query(&["cog", "preview.png"], &pq, false).unwrap();
+        let resp = validate_request_query(&["cog", "preview.png"], &pq, query::QueryDialect::StandardCogzilla, false).unwrap();
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -927,7 +944,7 @@ mod tests {
             QueryErrorKind::InvalidRange,
             "reworded range failure",
         ));
-        let resp_range = validate_request_query(&["cog", "WebMercatorQuad", "tilejson.json"], &pq_range, false).unwrap();
+        let resp_range = validate_request_query(&["cog", "WebMercatorQuad", "tilejson.json"], &pq_range, query::QueryDialect::StandardCogzilla, false).unwrap();
         assert_eq!(resp_range.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let bytes_range = resp_range.into_body().collect().await.unwrap().to_bytes();
         let body_range: serde_json::Value = serde_json::from_slice(&bytes_range).unwrap();
@@ -940,7 +957,7 @@ mod tests {
             QueryErrorKind::UnsupportedParam,
             "reworded without the word in quotes",
         ));
-        assert!(validate_request_query(&["stac", "point", "0,0"], &pq_expr, true).is_none());
+        assert!(validate_request_query(&["stac", "point", "0,0"], &pq_expr, query::QueryDialect::StrictTiTilerPgStac, true).is_none());
 
         // Non-expression errors on pgSTAC item point route still return 400 Bad Request.
         let mut pq_other = query::parse_query(None);
@@ -948,7 +965,7 @@ mod tests {
             "nodata",
             "contains 'expression' as a red herring",
         ));
-        let resp_other = validate_request_query(&["stac", "point", "0,0"], &pq_other, true).unwrap();
+        let resp_other = validate_request_query(&["stac", "point", "0,0"], &pq_other, query::QueryDialect::StrictTiTilerPgStac, true).unwrap();
         assert_eq!(resp_other.status(), StatusCode::BAD_REQUEST);
     }
 

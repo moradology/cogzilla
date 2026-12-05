@@ -563,18 +563,19 @@ mod tests {
             let raw_owned = raw_query.to_string();
             let body_owned = body.cloned();
             async move {
+                let pairs = super::super::query_pairs(&raw_owned);
                 let ctx = Ctx {
                     engine: &engine,
                     host: "http://localhost:8080",
                     forwarded_prefix: "",
                     path: "/searches/abc123",
                     raw_query: &raw_owned,
+                    query_pairs: &pairs,
                     if_none_match: None,
                     only: None,
                 };
                 let rest_refs: Vec<&str> = rest_owned.iter().map(String::as_str).collect();
                 let pq = crate::http::query::parse_query(Some(&raw_owned));
-                let pairs = super::super::query_pairs(&raw_owned);
                 handle_pgstac_temporal_mosaic(
                     &ctx,
                     &pg,
@@ -657,17 +658,18 @@ mod tests {
         let pg = lazy_pgstac();
         let rec = dummy_search_record("abc123");
         let raw_query = "datetime_a=2024-01-01/2024-01-31&datetime_b=2024-06-01/2024-06-30&assets=red&expression=t2_b1-t1_b1&algorithm=hillshade";
+        let pairs = super::super::query_pairs(raw_query);
         let ctx = Ctx {
             engine: &engine,
             host: "http://localhost:8080",
             forwarded_prefix: "",
             path: "/searches/abc123",
             raw_query,
+            query_pairs: &pairs,
             if_none_match: None,
             only: None,
         };
         let pq = crate::http::query::parse_query(Some(raw_query));
-        let pairs = super::super::query_pairs(raw_query);
         let resp = handle_pgstac_temporal_mosaic(
             &ctx,
             &pg,

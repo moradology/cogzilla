@@ -216,7 +216,7 @@ where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
-    let RequestCtx { engine, path, raw_query, host, forwarded_prefix, if_none_match } = ctx;
+    let RequestCtx { engine, path, raw_query, host, forwarded_prefix, if_none_match, .. } = ctx;
     let engine = Arc::clone(engine);
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
     let cog_array = array_asked(&pq, sub.last());

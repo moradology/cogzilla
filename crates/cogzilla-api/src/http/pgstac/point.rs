@@ -6,7 +6,7 @@ use cogzilla_tiler::pgstac_ops::{AssetSpec, apply_point_asset_math, sample_mosai
 use crate::http::Resp;
 use crate::http::pgstac::{Ctx, MAX_SCENES_PER_POINT, MosaicSource, PixelItemsQuery, db_error, engine_error, invalid_param, json_resp, missing_query_param, no_content, pixel_items};
 use crate::http::pgstac::search::collect_named_scenes;
-use crate::http::pgstac::validation::{in_degrees, parse_assets, parse_error, parse_limits, parse_lookup, parse_resample, point_coords, point_query_error, query_pairs};
+use crate::http::pgstac::validation::{in_degrees, parse_assets, parse_error, parse_limits, parse_lookup, parse_resample, point_coords, point_query_error};
 use crate::http::query::{ParsedQuery, parse_bool};
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -24,8 +24,8 @@ pub(super) fn point_asset_math(
     apply_point_asset_math(doc, &specs, chosen, as_band)
 }
 
-pub(in crate::http) fn point_asset_math_reads(pq: &mut ParsedQuery, raw_query: &str) {
-    let Ok(specs) = parse_assets(&query_pairs(raw_query)) else { return };
+pub(in crate::http) fn point_asset_math_reads(pq: &mut ParsedQuery, pairs: &[(String, String)]) {
+    let Ok(specs) = parse_assets(pairs) else { return };
     pq.asset_bidx.clear();
     pq.assets = specs.into_iter().map(|s| s.name).collect();
     pq.bidx.clear();

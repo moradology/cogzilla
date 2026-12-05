@@ -9,7 +9,8 @@ use crate::http::pgstac::items::{grid_extent, item_picture_by_asset, without_sea
 use crate::http::pgstac::point::point_asset_math;
 use crate::http::pgstac::search::{split_register_body, tile_polygon};
 use crate::http::pgstac::stats::stats_options;
-use crate::http::pgstac::validation::{check_mosaic_query, normalized_index_as_band_math, parse_assets, parse_limits, parse_zxy, part_grid, part_size_from_query, planes_read_all, point_coords, renderer_assets, resample_method, tileset_format_error, wants_planes};
+use crate::http::pgstac::validation::{check_mosaic_query, normalized_index_as_band_math, parse_assets, parse_limits, parse_zxy, part_grid, part_size_from_query, planes_read_all, point_coords, renderer_assets, tileset_format_error, wants_planes};
+use crate::http::query::QueryDialect;
 use super::*;
 use crate::http::format::item_stack_names;
 use cogzilla_tiler::zonal_grid as zonal;
@@ -32,7 +33,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     assert_eq!(item_stack_names(&strs(&["nir", "red"]), &[1, 1], &[plain.clone(), plain], true), ["nir", "red"]);
 }
 #[test] fn asset_math_drops_the_assets_own_band_choice() {
-    let options = |q: &str| item_asset_options(&["point", "1,2"], q).ok().flatten();
+    let options = |q: &str| item_asset_options(&["point", "1,2"], &query_pairs(q)).ok().flatten();
     assert_eq!(options("assets=visual%7Cexpression%3Db3%7Cbidx%3D1"), Some((vec![], vec![])));
     assert_eq!(options("assets=visual%7Cexpression%3Db3%7Cbidx%3D1&assets=red%7Cbidx%3D1"), Some((vec![("red".into(), vec![1])], vec![])));
     assert_eq!(options("assets=visual%7Cexpression%3Db3"), None);
@@ -85,19 +86,19 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     }
     let raw = "assets=red%7Cexpression%3Db1*2&assets=red&bidx=1&asset_bidx=red%7C1&asset_as_band=true";
     let mut pq = crate::http::query::parse_query(Some(raw));
-    point_asset_math_reads(&mut pq, raw);
+    point_asset_math_reads(&mut pq, &query_pairs(raw));
     assert_eq!(pq.assets, strs(&["red", "red"]));
     assert!(pq.bidx.is_empty() && pq.asset_bidx.is_empty() && pq.asset_exprs.is_empty() && !pq.asset_as_band);
 }
 #[test] fn every_resampling_method_is_its_own_kernel() {
     for p in ["resampling", "reproject"] {
-        assert_eq!(resample_method(p, "cubic_spline"), Some(ResampleMode::CubicSpline));
-        assert_eq!(resample_method(p, "lanczos"), Some(ResampleMode::Lanczos));
-        assert_eq!(resample_method(p, "cubic"), Some(ResampleMode::Cubic));
-        assert_eq!(resample_method(p, "cubicspline"), None);
+        assert_eq!(QueryDialect::StrictTiTilerPgStac.parse_resample(p, "cubic_spline"), Some(ResampleMode::CubicSpline));
+        assert_eq!(QueryDialect::StrictTiTilerPgStac.parse_resample(p, "lanczos"), Some(ResampleMode::Lanczos));
+        assert_eq!(QueryDialect::StrictTiTilerPgStac.parse_resample(p, "cubic"), Some(ResampleMode::Cubic));
+        assert_eq!(QueryDialect::StrictTiTilerPgStac.parse_resample(p, "cubicspline"), None);
     }
-    assert_eq!(resample_method("reproject", "gauss"), None);
-    assert_eq!(resample_method("resampling", "sum"), None);
+    assert_eq!(QueryDialect::StrictTiTilerPgStac.parse_resample("reproject", "gauss"), None);
+    assert_eq!(QueryDialect::StrictTiTilerPgStac.parse_resample("resampling", "sum"), None);
 }
 #[test] fn complaints_are_matched_by_the_parameter_they_name() {
     use crate::http::query::{QueryErrorKind, QueryParseError};
@@ -239,7 +240,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
 #[test] fn item_answers_are_reshaped_like_titiler_pgstac() {
     let extent = ItemExtent { wgs84: [5.0, 43.0, 7.0, 44.0], mercator: None, minzoom: 7, maxzoom: 13 };
     let fix = |sub: &[&str], q: &str, body: Value| -> Value {
-        serde_json::from_slice(&item_fixup(sub, Some(&extent), q, Bytes::from(body.to_string()), "application/json").unwrap().0).unwrap()
+        serde_json::from_slice(&item_fixup(sub, Some(&extent), &query_pairs(q), Bytes::from(body.to_string()), "application/json").unwrap().0).unwrap()
     };
     let info = json!({ "visual": { "dtype": "uint8", "minzoom": 9, "maxzoom": 14, "wgs84_bounds": [1, 2, 3, 4] } });
     assert_eq!(fix(&["info"], "", info.clone()), json!({ "visual": { "dtype": "uint8" } }));
@@ -251,8 +252,8 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     assert_eq!((&fixed["minzoom"], &fixed["maxzoom"], &fixed["center"]), (&json!(7), &json!(13), &json!([6.0, 43.5, 7])));
     let fixed = fix(&["WebMercatorQuad", "tilejson.json"], "assets=visual&minzoom=10", tj);
     assert_eq!((&fixed["minzoom"], &fixed["maxzoom"]), (&json!(9), &json!(13)));
-    assert_eq!(item_fixup(&["tiles", "WebMercatorQuad", "1", "2", "3.jpg"], None, "", Bytes::from_static(b"x"), "image/jpeg").unwrap().1, "image/jpg");
-    let png = item_fixup(&["tiles", "WebMercatorQuad", "1", "2", "3.png"], None, "", Bytes::from_static(b"x"), "image/png").unwrap();
+    assert_eq!(item_fixup(&["tiles", "WebMercatorQuad", "1", "2", "3.jpg"], None, &[], Bytes::from_static(b"x"), "image/jpeg").unwrap().1, "image/jpg");
+    let png = item_fixup(&["tiles", "WebMercatorQuad", "1", "2", "3.png"], None, &[], Bytes::from_static(b"x"), "image/png").unwrap();
     assert_eq!((png.0.as_ref(), png.1), (b"x".as_ref(), "image/png"));
     for (sub, want) in [(&["info"][..], true), (&["preview.png"], true), (&["tiles", "WebMercatorQuad", "1", "2", "3"], true), (&["assets"], false), (&["tiles", "WebMercatorQuad"], false), (&["nope"], false)] {
         assert_eq!(item_route_needs_assets(sub), want, "{sub:?}");
@@ -261,7 +262,8 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
 #[test] fn wmts_lists_default_layers_and_the_query_layer() {
     let engine = Arc::new(TileEngine::new(1 << 20));
     let raw_query = "assets=visual&rescale=0,255&tilesize=512&tile_format=jpg&zooms=WebMercatorQuad::8,9";
-    let ctx = Ctx { engine: &engine, host: "http://example.test", forwarded_prefix: "", path: "/searches/abc/WMTSCapabilities.xml", raw_query, if_none_match: None, only: None };
+    let pairs = query_pairs(raw_query);
+    let ctx = Ctx { engine: &engine, host: "http://example.test", forwarded_prefix: "", path: "/searches/abc/WMTSCapabilities.xml", raw_query, query_pairs: &pairs, if_none_match: None, only: None };
     let source = || WmtsSource { title: "abc", bounds: [5.0, 43.5, 12.0, 48.0], minzoom: 7, maxzoom: 8, default_layers: vec![("rgb".into(), "tilesize=256&assets=visual".into())] };
     let body = |resp: Resp| {
         use http_body_util::BodyExt;
@@ -450,7 +452,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     assert_eq!(point_expression("b1+b2", &[Value::Null, json!(1.0)], &names).unwrap().0, [Value::Null]);
     assert_eq!(point_expression("nir-red", &values, &names).unwrap_err().to_string(), "invalid request: Invalid band/asset name 'nir'");
     let body = json!({ "coordinates": [1.0, 2.0], "values": [1060.0, 2386.0], "band_names": ["red_b1", "nir_b1"], "band_descriptions": ["red_b1", "nir_b1"] });
-    let fix = |q: &str| item_fixup(&["point", "1,2"], None, q, Bytes::from(body.to_string()), "application/json");
+    let fix = |q: &str| item_fixup(&["point", "1,2"], None, &query_pairs(q), Bytes::from(body.to_string()), "application/json");
     let doc: Value = serde_json::from_slice(&fix("assets=red&assets=nir&expression=b2-b1").unwrap().0).unwrap();
     assert_eq!((&doc["values"], &doc["band_names"], &doc["band_descriptions"]), (&json!([1326.0]), &json!(["b1"]), &json!(["nir_b1-red_b1"])));
     assert_eq!(fix("assets=red&expression=nope").unwrap_err().status(), StatusCode::BAD_REQUEST);

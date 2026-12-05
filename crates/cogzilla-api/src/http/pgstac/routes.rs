@@ -14,7 +14,7 @@ use crate::http::pgstac::point::point_values;
 use crate::http::pgstac::search::{find_search, geometry_assets, list, register, tile_assets_geom, tile_polygon, tms_tile_polygon};
 use crate::http::pgstac::stats::mosaic_statistics;
 use crate::http::pgstac::tile::{PgTileReq, render_non_mercator_tms_tile, tile};
-use crate::http::pgstac::validation::{check_tms, format_error, in_degrees, parse_limits, parse_tms_addr, parse_zxy, part_grid, part_size_from_query, path_size, point_coords, query_pairs, render_query_error, tile_bounds_error, tileset_format_error};
+use crate::http::pgstac::validation::{check_tms, format_error, in_degrees, parse_limits, parse_tms_addr, parse_zxy, part_grid, part_size_from_query, path_size, point_coords, render_query_error, tile_bounds_error, tileset_format_error};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::read_limited_body;
 use crate::stats::build_map_html;
@@ -43,12 +43,12 @@ where
     let Some(pg) = ctx.engine.pgstac() else {
         return detail(StatusCode::SERVICE_UNAVAILABLE, "pgSTAC is not configured: set DATABASE_URL, or PGHOST and the other PG* variables");
     };
-    let (pg, pairs, get) = (pg as &PgStac, query_pairs(ctx.raw_query), method == Method::GET);
+    let (pg, pairs, get) = (pg as &PgStac, ctx.query_pairs, method == Method::GET);
     let not_found = || detail(StatusCode::NOT_FOUND, "Not Found");
 
     match segs {
         ["searches", "register"] if method == Method::POST => register(&ctx, pg, req).await,
-        ["searches"] | ["searches", ""] | ["searches", "list"] if get => list(&ctx, pg, &pairs).await,
+        ["searches"] | ["searches", ""] | ["searches", "list"] if get => list(&ctx, pg, pairs).await,
         ["collections", _, "items", ..] => not_found(),
         ["searches" | "collections", _, rest @ ..] if route_method(rest).is_some_and(|takes| takes != method) => {
             method_not_allowed(route_method(rest))
@@ -59,7 +59,7 @@ where
                 _ => None,
             };
             if let Some(Err(r)) = tms.map(check_tms) { return r; }
-            let rec = match if *family == "searches" { find_search(pg, id).await } else { collection_mosaic(pg, id, &pairs).await } {
+            let rec = match if *family == "searches" { find_search(pg, id).await } else { collection_mosaic(pg, id, pairs).await } {
                 Ok(rec) => rec,
                 Err(r) => return r,
             };
@@ -75,7 +75,7 @@ where
                 }
             };
             let base = format!("/{family}/{id}");
-            Box::pin(mosaic_route(&ctx, pg, &MosaicRouteReq { base: &base, source, rest, body: body.as_ref() }, pq, &pairs)).await
+            Box::pin(mosaic_route(&ctx, pg, &MosaicRouteReq { base: &base, source, rest, body: body.as_ref() }, pq, pairs)).await
         }
         _ => not_found(),
     }
@@ -185,29 +185,38 @@ pub(super) async fn mosaic_route(
     }
     match rest {
         ["info"] => json_resp(StatusCode::OK, &build_info_doc(ctx.host, base, rec)),
-        [_, "tilejson.json" | "map.html"] if render_query_error(pairs).is_some() => render_query_error(pairs).unwrap_or_else(not_found),
-        [_, "tilejson.json" | "map.html"] if query_value(pairs, "tile_format").is_some_and(|f| !is_known_format(f)) => {
-            invalid_param("query", "tile_format", "Input should be an image format")
+        [tms, "tilejson.json"] => {
+            if let Some(err) = render_query_error(pairs) { return err; }
+            if query_value(pairs, "tile_format").is_some_and(|f| !is_known_format(f)) {
+                return invalid_param("query", "tile_format", "Input should be an image format");
+            }
+            tilejson(ctx, base, rec, tms, pairs)
         }
-        [_, "map.html"] if query_value(pairs, "assets").is_none() => missing_query_param("assets"),
-        [_, "map.html"] if ["tilesize", "minzoom", "maxzoom"].iter().any(|k| query_value(pairs, k).is_some_and(|v| !py_whole(v))) => {
-            invalid_param("query", "tilesize", "Input should be a valid integer")
-        }
-        ["WMTSCapabilities.xml"] if render_query_error(&pairs.iter().filter(|(k, _)| k != "tilesize").cloned().collect::<Vec<_>>()).is_some() => {
-            detail(StatusCode::BAD_REQUEST, "a parameter of the tiles this document describes is not valid")
-        }
-        [tms, "tilejson.json"] => tilejson(ctx, base, rec, tms, pairs),
         [tms, "map.html"] => {
+            if let Some(err) = render_query_error(pairs) { return err; }
+            if query_value(pairs, "tile_format").is_some_and(|f| !is_known_format(f)) {
+                return invalid_param("query", "tile_format", "Input should be an image format");
+            }
+            if query_value(pairs, "assets").is_none() { return missing_query_param("assets"); }
+            if ["tilesize", "minzoom", "maxzoom"].iter().any(|k| query_value(pairs, k).is_some_and(|v| !py_whole(v))) {
+                return invalid_param("query", "tilesize", "Input should be a valid integer");
+            }
             let url = format!("{}{base}/{tms}/tilejson.json?{}", ctx.forwarded_prefix, ctx.raw_query);
             let mut resp = Response::new(crate::http::RespBody::Full(Full::new(Bytes::from(build_map_html(&url)))));
             resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
             resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             resp
         }
-        ["WMTSCapabilities.xml"] => match mosaic_extent(&rec.metadata, &[]) {
-            Ok((minzoom, maxzoom, bounds)) => wmts(ctx, base, WmtsSource { title: &rec.hash, bounds, minzoom, maxzoom, default_layers: layer_queries(&rec.metadata, true) }, pairs),
-            Err(r) => r,
-        },
+        ["WMTSCapabilities.xml"] => {
+            let without_ts: Vec<(String, String)> = pairs.iter().filter(|(k, _)| k != "tilesize").cloned().collect();
+            if render_query_error(&without_ts).is_some() {
+                return detail(StatusCode::BAD_REQUEST, "a parameter of the tiles this document describes is not valid");
+            }
+            match mosaic_extent(&rec.metadata, &[]) {
+                Ok((minzoom, maxzoom, bounds)) => wmts(ctx, base, WmtsSource { title: &rec.hash, bounds, minzoom, maxzoom, default_layers: layer_queries(&rec.metadata, true) }, pairs),
+                Err(r) => r,
+            }
+        }
         ["tiles"] | ["tiles", _] if tileset_format_error(pairs).is_some() => tileset_format_error(pairs).unwrap_or_else(not_found),
         ["tiles"] => tilesets(ctx, base, &rec.metadata, pairs),
         ["tiles", tms] => tileset(ctx, base, &rec.metadata, tms, pairs),

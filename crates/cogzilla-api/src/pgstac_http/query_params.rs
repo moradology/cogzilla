@@ -412,45 +412,6 @@ pub fn tile_bounds_error(pairs: &[(String, String)]) -> Option<ParamError> {
     None
 }
 
-/// Normalize Python-spelled numbers in `raw_query` and drop zero `width`/`height`/`max_size`.
-pub fn plain_numbers(
-    raw_query: &str,
-    query_key: impl Fn(&str) -> String,
-    percent_decode: impl Fn(&str) -> String,
-) -> String {
-    let plain = |part: &str| -> Option<String> {
-        let (key, value) = part.split_once('=')?;
-        let key = query_key(key);
-        let value = percent_decode(value);
-        let written = match key.as_str() {
-            "tilesize" | "padding" | "items_limit" | "scan_limit" | "time_limit" | "width" | "height" | "max_size"
-                if py_whole(&value) =>
-            {
-                let n = py_number(&value)?;
-                let n = if key == "padding" { n.min(64.0) } else { n };
-                (n.abs() < 1e15).then(|| format!("{}", n as i64))?
-            }
-            "buffer" => py_number(&value).filter(|n| n.is_finite()).map(|n| format!("{n}"))?,
-            _ => return None,
-        };
-        (written != value).then(|| format!("{key}={written}"))
-    };
-    let unset = |part: &str| {
-        part.split_once('=').is_some_and(|(key, value)| {
-            let decoded = percent_decode(value);
-            matches!(query_key(key).as_str(), "width" | "height" | "max_size")
-                && py_whole(&decoded)
-                && py_number(&decoded) == Some(0.0)
-        })
-    };
-    raw_query
-        .split('&')
-        .filter(|part| !unset(part))
-        .map(|part| plain(part).unwrap_or_else(|| part.to_string()))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
 /// Raw part-size fields `(max_size, width, height, exact)` parsed from a path segment.
 pub type RawPathPartSize = (Option<u32>, Option<u32>, Option<u32>, bool);
 
@@ -569,80 +530,6 @@ pub fn validate_colormap_name(
         input: name.to_string(),
         expected: None,
     })
-}
-
-/// Validate FastAPI picture query parameters before rendering or describing a mosaic.
-pub fn validate_render_query(
-    pairs: &[(String, String)],
-    is_valid_resample: impl Fn(&str, &str) -> bool,
-    is_valid_selection: impl Fn(&str) -> bool,
-    is_valid_formula: impl Fn(&str) -> bool,
-    is_valid_algorithm: impl Fn(&str) -> bool,
-    is_valid_colormap: impl Fn(&str) -> bool,
-) -> Option<ParamError> {
-    if let Some(err) = tile_bounds_error(pairs) {
-        return Some(err);
-    }
-    if let Some(map) = query_value(pairs, "colormap")
-        && !map.is_empty()
-        && !matches!(map.trim(), "NaN" | "Infinity" | "-Infinity")
-        && serde_json::from_str::<Value>(map).map_or(true, |v| v.is_string())
-    {
-        return Some(ParamError::BadRequest("Could not parse the colormap value.".into()));
-    }
-    if let Some(err) = validate_colormap_name(pairs, is_valid_colormap) {
-        return Some(err);
-    }
-    for (key, value) in pairs {
-        let wrong = match key.as_str() {
-            "rescale" => {
-                let pair = |v: &Value| {
-                    v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(Value::is_number))
-                };
-                let good = if value.trim_start().starts_with('[') {
-                    serde_json::from_str::<Value>(value).is_ok_and(|v| {
-                        pair(&v) || v.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(pair))
-                    })
-                } else {
-                    let parts: Vec<&str> = value.split(',').collect();
-                    parts.len() == 2 && parts.iter().all(|p| py_number(p).is_some())
-                };
-                (!good).then_some(("rescale", "Input should be a range, as min,max"))
-            }
-            "resampling" => (!is_valid_resample("resampling", value))
-                .then_some(("resampling", "Input should be a resampling method")),
-            "reproject" => (!is_valid_resample("reproject", value))
-                .then_some(("reproject", "Input should be a resampling method")),
-            "pixel_selection" => (!is_valid_selection(value))
-                .then_some(("pixel_selection", "Input should be a pixel selection method")),
-            "color_formula" => (value.is_empty()
-                || value.starts_with(char::is_whitespace)
-                || (!is_valid_formula(value)
-                    && !value.split_whitespace().next().is_some_and(|op| {
-                        matches!(op.to_ascii_lowercase().as_str(), "gamma" | "sigmoidal" | "saturation")
-                    })))
-            .then_some(("color_formula", "Input should be a colour formula")),
-            "nodata" => py_number(value).is_none().then_some(("nodata", "Input should be a valid number")),
-            "unscale" => parse_bool_strict(value).is_none().then_some(("unscale", "Input should be a valid boolean")),
-            "return_mask" => parse_bool_strict(value).is_none().then_some(("return_mask", "Input should be a valid boolean")),
-            "asset_as_band" => parse_bool_strict(value).is_none().then_some(("asset_as_band", "Input should be a valid boolean")),
-            "exitwhenfull" => parse_bool_strict(value).is_none().then_some(("exitwhenfull", "Input should be a valid boolean")),
-            "skipcovered" => parse_bool_strict(value).is_none().then_some(("skipcovered", "Input should be a valid boolean")),
-            "items_limit" => (!py_whole(value)).then_some(("items_limit", "Input should be a valid integer")),
-            "time_limit" => (!py_whole(value)).then_some(("time_limit", "Input should be a valid integer")),
-            "scan_limit" => (!py_whole(value)).then_some(("scan_limit", "Input should be a valid integer")),
-            "algorithm" => (!is_valid_algorithm(value))
-                .then_some(("algorithm", "Input should be the name of an algorithm")),
-            "algorithm_params" => serde_json::from_str::<Value>(value)
-                .is_err()
-                .then_some(("algorithm_params", "Input should be valid JSON")),
-            _ => None,
-        };
-        if let Some((name, msg)) = wrong {
-            return Some(ParamError::invalid("query", name, msg));
-        }
-    }
-    None
 }
 
 /// Map a typed shared-parser complaint to 422 (for FastAPI-checked params) or 400.

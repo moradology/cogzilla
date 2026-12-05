@@ -13,7 +13,7 @@ use crate::http::pgstac::{Ctx, db_error, detail, engine_error, json_resp, param_
 use crate::http::pgstac::collections::{WmtsSource, tileset, tilesets, wmts};
 use crate::http::pgstac::point::point_asset_math;
 use crate::http::pgstac::routes::{MosaicRouteReq, item_path_error, mosaic_route};
-use crate::http::pgstac::validation::{check_tms, parse_zxy, point_query_error, query_pairs, tile_bounds_error, tileset_format_error};
+use crate::http::pgstac::validation::{check_tms, parse_zxy, point_query_error, tile_bounds_error, tileset_format_error};
 use crate::http::query::{ParsedQuery, QueryParseError};
 use crate::stac::{StacItem, stac_item_from_json};
 use hyper::{Method, StatusCode};
@@ -28,8 +28,8 @@ use crate::pgstac_http::item_meta::{
 
 pub(in crate::http) type AssetBidx = Vec<(String, Vec<u16>)>;
 
-pub(in crate::http) fn item_asset_options(rest: &[&str], raw_query: &str) -> Result<Option<(AssetBidx, Vec<u16>)>, Resp> {
-    check_item_asset_options(rest, &query_pairs(raw_query)).map_err(param_error)
+pub(in crate::http) fn item_asset_options(rest: &[&str], pairs: &[(String, String)]) -> Result<Option<(AssetBidx, Vec<u16>)>, Resp> {
+    check_item_asset_options(rest, pairs).map_err(param_error)
 }
 
 fn item_route_reads(method: &Method, rest: &[&str], name: &str) -> bool {
@@ -140,7 +140,7 @@ pub(in crate::http) fn check_item_band_math_names(expression: &str) -> Result<()
 }
 
 pub(in crate::http) fn item_fixup(
-    sub: &[&str], extent: Option<&ItemExtent>, raw_query: &str, body: Bytes, content_type: &'static str,
+    sub: &[&str], extent: Option<&ItemExtent>, pairs: &[(String, String)], body: Bytes, content_type: &'static str,
 ) -> Result<(Bytes, &'static str), Resp> {
     if let ["tiles", .., last] = sub && last.ends_with(".jpg") && content_type == "image/jpeg" {
         return Ok((body, "image/jpg"));
@@ -149,9 +149,8 @@ pub(in crate::http) fn item_fixup(
         return Ok((body, content_type));
     }
     let Ok(mut doc) = serde_json::from_slice::<Value>(&body) else { return Ok((body, content_type)); };
-    let pairs = query_pairs(raw_query);
     let ext_tuple = extent.map(|e| (e.wgs84, e.minzoom, e.maxzoom));
-    fixup_item_json_doc(sub, ext_tuple, &pairs, &mut doc, point_asset_math, point_expression)
+    fixup_item_json_doc(sub, ext_tuple, pairs, &mut doc, point_asset_math, point_expression)
         .map_err(|err| {
             let msg = match err {
                 EngineError::BadRequest(msg) => msg,
@@ -176,8 +175,8 @@ pub(in crate::http) async fn item_route(
     let Some(pg) = ctx.engine.pgstac() else {
         return Done(detail(StatusCode::SERVICE_UNAVAILABLE, "pgSTAC is not configured: set DATABASE_URL, or PGHOST and the other PG* variables"));
     };
-    let pairs = query_pairs(ctx.raw_query);
-    if let Some(resp) = item_path_error(method, rest, pq, &pairs) { return Done(resp); }
+    let pairs = ctx.query_pairs;
+    if let Some(resp) = item_path_error(method, rest, pq, pairs) { return Done(resp); }
     let base = format!("/collections/{collection}/items/{item_id}");
     let (collection, item_id) = (percent_decode(collection), percent_decode(item_id));
     let doc = match pg.get_item_cached(&collection, &item_id).await {
@@ -218,25 +217,25 @@ pub(in crate::http) async fn item_route(
                 title: "TiTiler", bounds: extent.wgs84, minzoom: extent.minzoom, maxzoom: extent.maxzoom,
                 default_layers: item_renders(&doc).into_iter().filter(|r| r.valid).map(|r| (r.name, urlencode_doseq(&r.params))).collect(),
             };
-            return Done(wmts(ctx, &base, source, &pairs));
+            return Done(wmts(ctx, &base, source, pairs));
         }
         ["tiles"] | ["tiles", _] if get => {
             if let ["tiles", tms] = rest && let Err(r) = check_tms(tms) { return Done(r); }
-            if let Some(r) = tileset_format_error(&pairs) { return Done(r); }
+            if let Some(r) = tileset_format_error(pairs) { return Done(r); }
             let extent = match item_extent(ctx, &doc, &item, &readable, pq).await { Ok(e) => e, Err(r) => return Done(r) };
             let metadata = json!({ "bounds": extent.wgs84, "minzoom": extent.minzoom, "maxzoom": extent.maxzoom });
             return Done(match rest {
-                ["tiles", tms] => tileset(ctx, &base, &metadata, tms, &pairs),
-                _ => tilesets(ctx, &base, &metadata, &pairs),
+                ["tiles", tms] => tileset(ctx, &base, &metadata, tms, pairs),
+                _ => tilesets(ctx, &base, &metadata, pairs),
             });
         }
         _ => {}
     }
 
-    if let (["tiles", _, _, _, _] | [_, "tilejson.json" | "map.html"], Some(resp)) = (rest, tile_bounds_error(&pairs)) { return Done(resp); }
-    if let (["point", _], Some(resp)) = (rest, point_query_error(&pairs)) { return Done(resp); }
+    if let (["tiles", _, _, _, _] | [_, "tilejson.json" | "map.html"], Some(resp)) = (rest, tile_bounds_error(pairs)) { return Done(resp); }
+    if let (["point", _], Some(resp)) = (rest, point_query_error(pairs)) { return Done(resp); }
     if item_route_needs_assets(rest) {
-        if let Err(e) = validate_item_asset_bidx(&pairs, &readable) { return Done(param_error(e)); }
+        if let Err(e) = validate_item_asset_bidx(pairs, &readable) { return Done(param_error(e)); }
         if let Err(e) = validate_item_readable_assets(&pq.assets, &readable) { return Done(param_error(e)); }
     }
     let extent = if matches!(rest, ["info.geojson"] | ["tiles", _, _, _, _] | [_, "tilejson.json"]) {
@@ -251,7 +250,7 @@ pub(in crate::http) async fn item_route(
             return Done(detail(StatusCode::NOT_FOUND, format!("Tile(x={}, y={}, z={}) is outside bounds", tile.x, tile.y, tile.z)));
         }
     }
-    if (get && item_picture_by_asset(rest, &pairs)) || (*method == Method::POST && rest == ["statistics"]) {
+    if (get && item_picture_by_asset(rest, pairs)) || (*method == Method::POST && rest == ["statistics"]) {
         if let ["tiles", _, zs, xs, ys] = rest
             && let (Ok(z), Ok(x), Some((y, _, _))) = (zs.parse::<u32>(), xs.parse::<u64>(), crate::http::parsing::parse_y_scale_ext(ys))
             && (z > 30 || x >= (1u64 << z) || u64::from(y) >= (1u64 << z))
@@ -266,8 +265,8 @@ pub(in crate::http) async fn item_route(
         };
         let ctx = Ctx { only: Some(&only), ..*ctx };
         let query = filter_item_search_query(ctx.raw_query, *method == Method::POST, rest, |k| crate::http::query_key(k).into_owned());
-        let (own, pairs) = (crate::http::query::parse_searches_request(&query).common, query_pairs(&query));
-        return Done(Box::pin(mosaic_route(&ctx, pg, &MosaicRouteReq { base: &base, source: crate::http::pgstac::MosaicSource::Ephemeral(&rec), rest, body: body.as_ref() }, own, &pairs)).await);
+        let filtered = crate::http::query::parse_searches_request(&query);
+        return Done(Box::pin(mosaic_route(&ctx, pg, &MosaicRouteReq { base: &base, source: crate::http::pgstac::MosaicSource::Ephemeral(&rec), rest, body: body.as_ref() }, filtered.common, &filtered.pairs)).await);
     }
     ItemRoute::Stac(item, extent)
 }
@@ -290,6 +289,7 @@ mod tests {
     use super::*;
     use crate::engine::TileEngine;
     use crate::http::RespBody;
+    use crate::http::pgstac::query_pairs;
     use crate::http::query::parse_query;
     use http_body_util::{BodyExt, Full};
     use hyper::Response;
@@ -309,19 +309,19 @@ mod tests {
     #[tokio::test]
     async fn item_asset_options_handles_empty_bidx_and_unsupported_per_asset_expression() {
         // Preview/statistics routes bypass per-asset option parsing.
-        assert_eq!(item_asset_options(&["preview"], "assets=red|bidx=1").unwrap(), None);
-        assert_eq!(item_asset_options(&["statistics"], "assets=red|bidx=1").unwrap(), None);
+        assert_eq!(item_asset_options(&["preview"], &query_pairs("assets=red|bidx=1")).unwrap(), None);
+        assert_eq!(item_asset_options(&["statistics"], &query_pairs("assets=red|bidx=1")).unwrap(), None);
 
         // Plain asset list with no per-asset bidx/expression yields None.
         assert_eq!(
-            item_asset_options(&["tiles", "WebMercatorQuad", "0", "0", "0"], "assets=red").unwrap(),
+            item_asset_options(&["tiles", "WebMercatorQuad", "0", "0", "0"], &query_pairs("assets=red")).unwrap(),
             None
         );
 
         // Per-asset bidx is extracted alongside top-level bidx.
         let parsed = item_asset_options(
             &["tiles", "WebMercatorQuad", "0", "0", "0"],
-            "assets=red|bidx=1,2&bidx=3",
+            &query_pairs("assets=red|bidx=1,2&bidx=3"),
         )
         .unwrap()
         .expect("expected parsed asset options");
@@ -331,7 +331,7 @@ mod tests {
         // Per-asset expression is rejected on non-point routes with 400.
         let err_resp = item_asset_options(
             &["tiles", "WebMercatorQuad", "0", "0", "0"],
-            "assets=red|expression=b1*2",
+            &query_pairs("assets=red|expression=b1*2"),
         )
         .unwrap_err();
         let (status, body) = resp_json(err_resp).await;
@@ -539,7 +539,7 @@ mod tests {
         let (body, ct) = item_fixup(
             &["tiles", "WebMercatorQuad", "0", "0", "0.jpg"],
             None,
-            "",
+            &[],
             Bytes::from_static(b"jpegbytes"),
             "image/jpeg",
         )
@@ -551,7 +551,7 @@ mod tests {
         let (_, ct_png) = item_fixup(
             &["tiles", "WebMercatorQuad", "0", "0", "0.png"],
             None,
-            "",
+            &[],
             Bytes::from_static(b"pngbytes"),
             "image/png",
         )
@@ -559,7 +559,7 @@ mod tests {
         assert_eq!(ct_png, "image/png");
 
         // Invalid JSON on info route is passed through untouched.
-        let (raw, ct_raw) = item_fixup(&["info"], None, "", Bytes::from_static(b"not json"), "application/json").unwrap();
+        let (raw, ct_raw) = item_fixup(&["info"], None, &[], Bytes::from_static(b"not json"), "application/json").unwrap();
         assert_eq!(raw, Bytes::from_static(b"not json"));
         assert_eq!(ct_raw, "application/json");
 
@@ -574,7 +574,7 @@ mod tests {
         let (tj_out, _) = item_fixup(
             &["WebMercatorQuad", "tilejson.json"],
             Some(&extent),
-            "",
+            &[],
             tj_in,
             "application/json",
         )
@@ -589,7 +589,7 @@ mod tests {
         let err_resp = item_fixup(
             &["point", "0,0"],
             None,
-            "expression=invalid_syntax+",
+            &query_pairs("expression=invalid_syntax+"),
             pt_in,
             "application/json",
         )
@@ -662,6 +662,7 @@ mod tests {
             host: "http://localhost:8080",
             forwarded_prefix: "",
             raw_query: "",
+            query_pairs: &[],
             if_none_match: None,
             only: None,
         };

@@ -333,3 +333,131 @@
             })
         );
     }
+
+#[test]
+fn query_dialect_enforces_standard_vs_strict_titiler_rules() {
+    use super::parse::parse_query_with_dialect;
+
+    // Case-sensitive colormap_name under StrictTiTilerPgStac vs case-insensitive under StandardCogzilla.
+    let std_cm = parse_query_with_dialect(Some("colormap_name=VIRIDIS"), QueryDialect::StandardCogzilla);
+    assert!(std_cm.errors.is_empty());
+    assert_eq!(std_cm.colormap, ColormapName::Viridis);
+
+    let strict_cm_bad = parse_query_with_dialect(Some("colormap_name=VIRIDIS"), QueryDialect::StrictTiTilerPgStac);
+    assert!(!strict_cm_bad.colormap_name_set);
+    // Strict-only uppercase rejection does not pollute common errors so point/info routes and
+    // duplicate last-value-wins queries keep exact titiler-pgstac semantics.
+    assert!(strict_cm_bad.errors.is_empty());
+    assert_eq!(QueryDialect::StrictTiTilerPgStac.parse_colormap_name("VIRIDIS"), None);
+
+    let strict_cm_ok = parse_query_with_dialect(Some("colormap_name=viridis"), QueryDialect::StrictTiTilerPgStac);
+    assert!(strict_cm_ok.errors.is_empty());
+    assert_eq!(strict_cm_ok.colormap, ColormapName::Viridis);
+
+    // Resampling/reproject allowlists: cubicspline, gauss-on-reproject, and max-on-resampling.
+    let std_rs = parse_query_with_dialect(
+        Some("resampling=cubicspline&reproject=gauss"),
+        QueryDialect::StandardCogzilla,
+    );
+    assert!(std_rs.errors.is_empty());
+    assert_eq!(std_rs.resample, ResampleMode::CubicSpline);
+    assert_eq!(std_rs.reproject, ResampleMode::Gauss);
+
+    for (param, value) in [
+        ("resampling", "cubicspline"),
+        ("reproject", "gauss"),
+        ("resampling", "max"),
+    ] {
+        assert_eq!(
+            QueryDialect::StrictTiTilerPgStac.parse_resample(param, value),
+            None,
+            "expected strict dialect to reject {param}={value}"
+        );
+        let strict = parse_query_with_dialect(
+            Some(&format!("{param}={value}")),
+            QueryDialect::StrictTiTilerPgStac,
+        );
+        assert_eq!(strict.resample, ResampleMode::Nearest);
+        assert_eq!(strict.reproject, ResampleMode::Nearest);
+        assert!(strict.errors.is_empty());
+    }
+
+    let strict_rs_ok = parse_query_with_dialect(
+        Some("resampling=gauss&reproject=max"),
+        QueryDialect::StrictTiTilerPgStac,
+    );
+    assert!(strict_rs_ok.errors.is_empty());
+    assert_eq!(strict_rs_ok.resample, ResampleMode::Gauss);
+    assert_eq!(strict_rs_ok.reproject, ResampleMode::Max);
+
+    #[cfg(feature = "pgstac")]
+    {
+        use super::dialect::is_valid_strict_rescale;
+        for ok in ["0,255", "0_1,100.5", "[0, 255]", "[[0, 1], [2, 3]]"] {
+            assert!(is_valid_strict_rescale(ok), "expected valid strict rescale: {ok}");
+        }
+        for bad in ["auto", "p2,p98", "0,1,2", "[]", "[1]"] {
+            assert!(!is_valid_strict_rescale(bad), "expected invalid strict rescale: {bad}");
+        }
+    }
+}
+
+#[test]
+fn pmtiles_single_pass_parses_encoding_zoom_and_error_recovery() {
+    let req = parse_pmtiles_request("encoding=bogus&terrain_encoding=terrarium&z=12&bidx=1");
+    let FamilyParams::PmTiles(pp) = req.family else { unreachable!() };
+    assert_eq!(pp.terrain_encoding, Some(cogzilla_tiler::deps::pmtiles::TerrainEncoding::Terrarium));
+    assert_eq!(pp.z, Some(12));
+    assert!(pp.first_error().is_none());
+    assert_eq!(req.common.bidx, vec![1]);
+
+    let bad = parse_pmtiles_request("z=notzoom&encoding=bogus");
+    let FamilyParams::PmTiles(pp_bad) = bad.family else { unreachable!() };
+    assert!(pp_bad.first_error().unwrap().contains("unsupported encoding"));
+
+    let bare = parse_pmtiles_request("z");
+    let FamilyParams::PmTiles(pp_bare) = bare.family else { unreachable!() };
+    assert!(pp_bare.first_error().unwrap().contains("invalid zoom parameter"));
+}
+
+#[cfg(feature = "pgstac")]
+#[test]
+fn pgstac_single_pass_normalizes_numbers_and_captures_pairs() {
+    let req = parse_family_request(
+        "/searches/abc/tiles/WebMercatorQuad/0/0/0.png",
+        Some("searches"),
+        "tilesize=256.0&padding=100&width=0&buffer=1_0.5&bare&assets=red",
+    );
+    assert_eq!(req.dialect, QueryDialect::StrictTiTilerPgStac);
+    let norm = req.normalized_query.as_deref().expect("expected normalized query");
+    assert_eq!(norm, "tilesize=256&padding=64&buffer=10.5&bare&assets=red");
+    assert_eq!(req.common.tile_size, 256);
+    assert_eq!(req.common.buffer, 10.5);
+    assert_eq!(req.common.width, None);
+    assert_eq!(req.common.assets, vec!["red"]);
+    assert!(req.pairs.iter().any(|(k, v)| k == "bare" && v.is_empty()));
+    assert!(!req.pairs.iter().any(|(k, _)| k == "width"));
+
+    // `/searches` without trailing slash does not rewrite numbers, but still captures pairs.
+    let list_req = parse_family_request("/searches", Some("searches"), "limit=10&width=0");
+    assert_eq!(list_req.dialect, QueryDialect::StrictTiTilerPgStac);
+    assert!(list_req.normalized_query.is_none());
+    assert!(list_req.pairs.iter().any(|(k, v)| k == "width" && v == "0"));
+
+    // Exact-string normalization with encoded key, empty segments, dropped zero dim, bare key,
+    // and encoded `&` delimiter inside a value.
+    let exact = parse_family_request(
+        "/collections/demo/tiles/WebMercatorQuad/0/0/0.png",
+        Some("collections"),
+        "w%69dth=0&&bare&x=a%26b&padding=100&",
+    );
+    assert_eq!(exact.normalized_query.as_deref(), Some("&bare&x=a%26b&padding=64&"));
+    assert_eq!(
+        exact.pairs,
+        vec![
+            ("bare".to_string(), String::new()),
+            ("x".to_string(), "a&b".to_string()),
+            ("padding".to_string(), "64".to_string()),
+        ]
+    );
+}
