@@ -334,6 +334,12 @@ impl AlgorithmDef {
         matches!(self.id, AlgorithmId::ShadedRelief)
     }
 
+    /// True for terrain/DEM algorithms that do not support `rescale=auto` / percentile rescaling.
+    #[cfg(any(feature = "zarr", feature = "server-compat"))]
+    pub(crate) const fn rejects_percentile_rescale(&self) -> bool {
+        matches!(self.kind, AlgorithmKind::Dem)
+    }
+
     /// Whether `query` matches this algorithm's canonical name or any of its aliases (ASCII case-insensitive).
     pub fn matches_name(&self, query: &str) -> bool {
         self.name.eq_ignore_ascii_case(query)
