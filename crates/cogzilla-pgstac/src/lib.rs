@@ -183,33 +183,7 @@ pub enum Lookup {
     Reference,
 }
 
-/// High-level cause classification for [`PgStacError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ErrorKind {
-    /// Malformed or invalid caller input (bad connection configuration, invalid SQL filter/queryable).
-    InvalidInput,
-    /// Requested search, collection, or item does not exist.
-    NotFound,
-    /// Query falls outside the spatial, temporal, or zoom extent.
-    OutOfBounds,
-    /// Access refused by read-only mode, local-asset policy, or PostgreSQL authorization.
-    Forbidden,
-    /// Requested operation or feature is not supported.
-    Unsupported,
-    /// Request or payload exceeded a configured policy cap or size limit.
-    LimitExceeded,
-    /// PostgreSQL backend or connection pool failed or is unavailable.
-    Upstream,
-    /// Database query or operation timed out (e.g. `QUERY_CANCELED`).
-    Timeout,
-    /// PostgreSQL returned an unexpected or malformed result shape.
-    Corrupt,
-    /// Local filesystem or generic I/O failure.
-    Io,
-    /// Unexpected internal error.
-    Internal,
-}
+pub use cogzilla_raster::ErrorKind;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]

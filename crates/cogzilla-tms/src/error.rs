@@ -1,33 +1,7 @@
 use cogzilla_proj::ProjError;
 use thiserror::Error;
 
-/// High-level cause classification for [`TmsError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ErrorKind {
-    /// Malformed or invalid caller input (bad GeoBox, CRS mismatch, invalid coordinate or CRS string).
-    InvalidInput,
-    /// Requested TileMatrixSet does not exist.
-    NotFound,
-    /// Tile coordinate falls outside the TileMatrixSet zoom or matrix extent.
-    OutOfBounds,
-    /// Access refused by policy or authorization.
-    Forbidden,
-    /// CRS or projection is not supported.
-    Unsupported,
-    /// Request or payload exceeded a configured policy cap or size limit.
-    LimitExceeded,
-    /// Remote origin or upstream service failed.
-    Upstream,
-    /// Request or upstream operation timed out.
-    Timeout,
-    /// Input data is structurally corrupt or truncated.
-    Corrupt,
-    /// Local filesystem or generic I/O failure.
-    Io,
-    /// Unexpected internal error.
-    Internal,
-}
+pub use cogzilla_raster::ErrorKind;
 
 /// Errors returned by OGC TileMatrixSet lookups, `GeoBox` construction, and UTM zone selection.
 #[derive(Debug, Error)]
@@ -67,14 +41,6 @@ pub enum TmsError {
     Proj(#[from] ProjError),
 }
 
-fn classify_proj_error(err: &ProjError) -> ErrorKind {
-    match err {
-        ProjError::UnsupportedCrs { .. } => ErrorKind::Unsupported,
-        ProjError::InvalidCrsString { .. } => ErrorKind::InvalidInput,
-        _ => ErrorKind::InvalidInput,
-    }
-}
-
 impl TmsError {
     /// Classify this error into a high-level [`ErrorKind`] cause.
     pub fn kind(&self) -> ErrorKind {
@@ -85,7 +51,7 @@ impl TmsError {
             Self::InvalidGeoBox(_) | Self::CrsMismatch { .. } | Self::InvalidCoord { .. } => {
                 ErrorKind::InvalidInput
             }
-            Self::Proj(p) => classify_proj_error(p),
+            Self::Proj(p) => p.kind(),
         }
     }
 }

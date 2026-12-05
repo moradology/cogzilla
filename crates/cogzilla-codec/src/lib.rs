@@ -551,33 +551,7 @@ pub fn decompress_gzip_limited(input: &[u8], max_out_bytes: usize) -> Result<Vec
     }
 }
 
-/// High-level cause classification for [`CodecError`] and downstream codec/container errors.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ErrorKind {
-    /// Malformed or invalid caller input.
-    InvalidInput,
-    /// Requested object or entry does not exist.
-    NotFound,
-    /// Coordinate or index falls outside the valid range.
-    OutOfBounds,
-    /// Access refused by policy or authorization.
-    Forbidden,
-    /// Codec, compression method, predictor, or sample layout is not supported.
-    Unsupported,
-    /// Decompressed output exceeded a configured size limit.
-    LimitExceeded,
-    /// Remote origin or upstream service failed.
-    Upstream,
-    /// Request or upstream operation timed out.
-    Timeout,
-    /// Compressed stream or encoded block is structurally corrupt, truncated, or mismatched in size.
-    Corrupt,
-    /// Underlying I/O failure.
-    Io,
-    /// Unexpected internal error.
-    Internal,
-}
+pub use cogzilla_raster::ErrorKind;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]

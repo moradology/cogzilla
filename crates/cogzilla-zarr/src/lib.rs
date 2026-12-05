@@ -187,34 +187,8 @@ pub use temporal::{
     harmonic_angular_freq, normalize_temporal_slices, parse_temporal_op, resolve_trend_unit,
 };
 
-/// High-level cause classification for [`ZarrError`], mirroring `cogzilla_io::ErrorKind`
-/// without adding a dependency edge from `cogzilla-zarr` to `cogzilla-io`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ZarrErrorKind {
-    /// Malformed or invalid caller input (bad selection, ambiguous variable, non-Zarr prefix).
-    InvalidInput,
-    /// Requested store, group, variable, key, or chunk does not exist.
-    NotFound,
-    /// Query or `sel` value falls outside the array's spatial or coordinate extent.
-    OutOfBounds,
-    /// Access refused by local policy/allowlist or upstream authentication/authorization.
-    Forbidden,
-    /// Zarr version, data type, rank, codec, CRS, calendar, grid, or operation is not supported.
-    Unsupported,
-    /// Request or decoded chunk exceeded a configured policy cap or size limit.
-    LimitExceeded,
-    /// Remote origin or upstream service failed or returned a truncated response.
-    Upstream,
-    /// Upstream store operation timed out.
-    Timeout,
-    /// Metadata JSON, schema fields, or compressed chunk stream is structurally corrupt.
-    Corrupt,
-    /// Generic store or filesystem I/O failure.
-    Io,
-    /// Unexpected internal error.
-    Internal,
-}
+/// High-level cause classification for [`ZarrError`], aliased to [`cogzilla_raster::ErrorKind`].
+pub type ZarrErrorKind = cogzilla_raster::ErrorKind;
 
 /// Anything that can go wrong reading Zarr metadata, navigating a store, or decoding chunks.
 #[derive(Debug, thiserror::Error)]

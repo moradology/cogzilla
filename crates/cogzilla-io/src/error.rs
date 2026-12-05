@@ -6,33 +6,7 @@ use std::sync::atomic::AtomicU64;
 use bytes::Bytes;
 use thiserror::Error;
 
-/// High-level cause classification shared by [`IoError`] and downstream library error types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ErrorKind {
-    /// Malformed or invalid caller input (bad URI, invalid parameters, invalid CRS/projection).
-    InvalidInput,
-    /// Requested dataset, asset, object, or tile matrix set does not exist.
-    NotFound,
-    /// Query falls outside the dataset's spatial, temporal, or zoom extent (or produced no content).
-    OutOfBounds,
-    /// Access refused by policy allowlist or upstream authentication/authorization (HTTP 401/403).
-    Forbidden,
-    /// Feature, compression, sample format, codec, or operation is not supported.
-    Unsupported,
-    /// Request or payload exceeded a configured policy cap or size limit.
-    LimitExceeded,
-    /// Remote origin or upstream service failed (HTTP 5xx, transport error, source mutated mid-read).
-    Upstream,
-    /// Request or upstream operation timed out.
-    Timeout,
-    /// Input file or compressed stream is structurally corrupt or truncated.
-    Corrupt,
-    /// Local filesystem or generic I/O failure.
-    Io,
-    /// Unexpected internal error.
-    Internal,
-}
+pub use cogzilla_raster::ErrorKind;
 
 fn format_limit_exceeded(what: &str, limit: u64, actual: u64) -> String {
     const MIB: u64 = 1024 * 1024;
@@ -88,35 +62,6 @@ pub enum IoError {
     Shared(Arc<IoError>),
 }
 
-fn classify_codec_error(err: &cogzilla_codec::CodecError) -> ErrorKind {
-    match err {
-        cogzilla_codec::CodecError::Unsupported(_) => ErrorKind::Unsupported,
-        cogzilla_codec::CodecError::OutputLimitExceeded { .. } => ErrorKind::LimitExceeded,
-        _ => ErrorKind::Corrupt,
-    }
-}
-
-fn classify_tiff_error(err: &cogzilla_tiff::TiffError) -> ErrorKind {
-    use cogzilla_tiff::TiffError;
-    match err {
-        TiffError::UnsupportedSampleFormat { .. }
-        | TiffError::UnsupportedCompression(_)
-        | TiffError::UnsupportedPredictor(_)
-        | TiffError::UnsupportedPredictorForSampleType { .. }
-        | TiffError::UnsupportedPhotometric { .. }
-        | TiffError::NotTiled
-        | TiffError::MissingGeoTransform
-        | TiffError::UnsupportedGcpGeoreferencing(_) => ErrorKind::Unsupported,
-        TiffError::TileOutOfRange { .. } => ErrorKind::OutOfBounds,
-        TiffError::Codec(c) => classify_codec_error(c),
-        TiffError::NeedMoreBytes { .. }
-        | TiffError::NeedRange { .. }
-        | TiffError::InvalidHeader
-        | TiffError::Corrupt(_)
-        | _ => ErrorKind::Corrupt,
-    }
-}
-
 impl IoError {
     /// Unwrap any [`IoError::Shared`] singleflight wrapper to inspect the underlying cause.
     pub fn root(&self) -> &IoError {
@@ -164,8 +109,8 @@ impl IoError {
             IoError::ResponseTooLarge { .. } | IoError::LimitExceeded { .. } => {
                 ErrorKind::LimitExceeded
             }
-            IoError::Tiff(e) => classify_tiff_error(e),
-            IoError::Codec(c) => classify_codec_error(c),
+            IoError::Tiff(e) => e.kind(),
+            IoError::Codec(c) => c.kind(),
             IoError::InvalidUri(_) | IoError::InvalidZone(_) => ErrorKind::InvalidInput,
             IoError::Forbidden(_) => ErrorKind::Forbidden,
             IoError::Shared(_) => ErrorKind::Internal,
