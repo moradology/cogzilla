@@ -25,307 +25,171 @@ use cogzilla_io::{ByteStore, IoError, RemoteValidator, TileByteReq};
 use crate::zone_types::{DefaultZoneStore, ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
 
 const LEAF_BATCH_TARGET_FEATURES: usize = 64;
-const MAX_WKB_DEPTH: u8 = 8;
 
 use cogzilla_raster::bboxes_intersect;
+use cogzilla_raster::wkb::{WkbCoordIter, WkbDecodeError, WkbKind, WkbVisitor, walk_wkb};
 
 // ============================================================================
 // Pure-Rust, bounds-checked ISO WKB / EWKB -> ZoneGeometry decoder
 // ============================================================================
 
-struct WkbReader<'a> {
-    bytes: &'a [u8],
-    at: usize,
+enum ZoneCollectionFrame {
+    MultiPoint(Vec<[f64; 2]>),
+    MultiLineString(Vec<Vec<[f64; 2]>>),
+    MultiPolygon(Vec<Vec<Vec<[f64; 2]>>>),
+    GeometryCollection(Vec<ZoneGeometry>),
 }
 
-impl<'a> WkbReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, at: 0 }
-    }
+#[derive(Default)]
+struct ZoneWkbVisitor {
+    top_srid: Option<u32>,
+    stack: Vec<ZoneCollectionFrame>,
+    current_poly: Option<Vec<Vec<[f64; 2]>>>,
+    result: Option<ZoneGeometry>,
+}
 
-    #[inline]
-    fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.at)
-    }
-
-    #[inline]
-    fn take(&mut self, n: usize) -> Result<&'a [u8], IoError> {
-        let end = self
-            .at
-            .checked_add(n)
-            .ok_or_else(|| IoError::InvalidZone("WKB offset overflow".into()))?;
-        let slice = self
-            .bytes
-            .get(self.at..end)
-            .ok_or_else(|| IoError::InvalidZone("truncated WKB geometry payload".into()))?;
-        self.at = end;
-        Ok(slice)
-    }
-
-    #[inline]
-    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], IoError> {
-        self.take(N)?
-            .try_into()
-            .map_err(|_| IoError::InvalidZone("truncated WKB geometry payload".into()))
-    }
-
-    #[inline]
-    fn u32(&mut self, little: bool) -> Result<u32, IoError> {
-        let b = self.take_array::<4>()?;
-        Ok(if little {
-            u32::from_le_bytes(b)
-        } else {
-            u32::from_be_bytes(b)
-        })
-    }
-
-    #[inline]
-    fn f64(&mut self, little: bool) -> Result<f64, IoError> {
-        let b = self.take_array::<8>()?;
-        Ok(if little {
-            f64::from_le_bytes(b)
-        } else {
-            f64::from_be_bytes(b)
-        })
-    }
-
-    fn read_point_xy(&mut self, little: bool, dims: usize) -> Result<[f64; 2], IoError> {
-        let x = self.f64(little)?;
-        let y = self.f64(little)?;
-        if dims > 2 {
-            self.take((dims - 2) * 8)?;
+impl ZoneWkbVisitor {
+    fn emit(&mut self, geom: ZoneGeometry) -> Result<(), WkbDecodeError> {
+        let Some(frame) = self.stack.last_mut() else {
+            self.result = Some(geom);
+            return Ok(());
+        };
+        match (frame, geom) {
+            (_, ZoneGeometry::Null) => Ok(()),
+            (ZoneCollectionFrame::MultiPoint(pts), ZoneGeometry::Point(p)) => {
+                pts.push(p);
+                Ok(())
+            }
+            (ZoneCollectionFrame::MultiPoint(_), _) => Err(WkbDecodeError::Malformed(
+                "unexpected child geometry inside WKB MultiPoint".into(),
+            )),
+            (ZoneCollectionFrame::MultiLineString(lines), ZoneGeometry::LineString(l)) => {
+                lines.push(l);
+                Ok(())
+            }
+            (ZoneCollectionFrame::MultiLineString(_), _) => Err(WkbDecodeError::Malformed(
+                "unexpected child geometry inside WKB MultiLineString".into(),
+            )),
+            (ZoneCollectionFrame::MultiPolygon(polys), ZoneGeometry::Polygon(p)) => {
+                polys.push(p);
+                Ok(())
+            }
+            (ZoneCollectionFrame::MultiPolygon(_), _) => Err(WkbDecodeError::Malformed(
+                "unexpected child geometry inside WKB MultiPolygon".into(),
+            )),
+            (ZoneCollectionFrame::GeometryCollection(geoms), other) => {
+                geoms.push(other);
+                Ok(())
+            }
         }
-        Ok([x, y])
+    }
+}
+
+impl WkbVisitor for ZoneWkbVisitor {
+    fn on_srid(&mut self, srid: u32) -> Result<(), WkbDecodeError> {
+        if srid != 0 {
+            if let Some(prev) = self.top_srid {
+                if prev != srid {
+                    return Err(WkbDecodeError::Malformed(format!(
+                        "mixed EWKB SRIDs within geometry ({prev} vs {srid})"
+                    )));
+                }
+            } else {
+                self.top_srid = Some(srid);
+            }
+        }
+        Ok(())
     }
 
-    fn decode_geometry(
+    fn on_point(&mut self, xy: [f64; 2]) -> Result<(), WkbDecodeError> {
+        let geom = if xy[0].is_nan() && xy[1].is_nan() {
+            ZoneGeometry::Null
+        } else {
+            ZoneGeometry::Point(xy)
+        };
+        self.emit(geom)
+    }
+
+    fn on_linestring(&mut self, coords: WkbCoordIter<'_>) -> Result<(), WkbDecodeError> {
+        let geom = if coords.len() == 0 {
+            ZoneGeometry::Null
+        } else {
+            ZoneGeometry::LineString(coords.collect())
+        };
+        self.emit(geom)
+    }
+
+    fn begin_polygon(&mut self, num_rings: usize) -> Result<(), WkbDecodeError> {
+        self.current_poly = Some(Vec::with_capacity(num_rings));
+        Ok(())
+    }
+
+    fn on_ring(&mut self, coords: WkbCoordIter<'_>) -> Result<(), WkbDecodeError> {
+        if let Some(poly) = self.current_poly.as_mut()
+            && coords.len() > 0
+        {
+            poly.push(coords.collect());
+        }
+        Ok(())
+    }
+
+    fn end_polygon(&mut self) -> Result<(), WkbDecodeError> {
+        let poly = self.current_poly.take().unwrap_or_default();
+        self.emit(if poly.is_empty() {
+            ZoneGeometry::Null
+        } else {
+            ZoneGeometry::Polygon(poly)
+        })
+    }
+
+    fn begin_collection(
         &mut self,
-        depth: u8,
-        top_srid: &mut Option<u32>,
-    ) -> Result<ZoneGeometry, IoError> {
-        if depth > MAX_WKB_DEPTH {
-            return Err(IoError::InvalidZone(
-                "WKB geometry nesting depth exceeds limit".into(),
-            ));
-        }
-        let order = self.take(1)?[0];
-        let little = match order {
-            0 => false,
-            1 => true,
-            _ => {
-                return Err(IoError::InvalidZone(format!(
-                    "invalid WKB byte order tag {order}"
-                )));
+        kind: WkbKind,
+        num_children: usize,
+    ) -> Result<(), WkbDecodeError> {
+        let frame = match kind {
+            WkbKind::MultiPoint => ZoneCollectionFrame::MultiPoint(Vec::with_capacity(num_children)),
+            WkbKind::MultiLineString => {
+                ZoneCollectionFrame::MultiLineString(Vec::with_capacity(num_children))
             }
+            WkbKind::MultiPolygon => {
+                ZoneCollectionFrame::MultiPolygon(Vec::with_capacity(num_children))
+            }
+            WkbKind::GeometryCollection => {
+                ZoneCollectionFrame::GeometryCollection(Vec::with_capacity(num_children))
+            }
+            _ => unreachable!("walker only calls begin_collection for collection kinds"),
         };
-        let code = self.u32(little)?;
-        let has_z = (code & 0x8000_0000) != 0;
-        let has_m = (code & 0x4000_0000) != 0;
-        let has_srid = (code & 0x2000_0000) != 0;
-        let plain = code & 0x0FFF_FFFF;
-        let (kind, iso_dims) = match plain / 1000 {
-            0 => (plain, 0),
-            1 | 2 => (plain % 1000, 1),
-            3 => (plain % 1000, 2),
-            _ => {
-                return Err(IoError::InvalidZone(format!(
-                    "unsupported WKB geometry type code {code}"
-                )));
-            }
-        };
-        let dims = 2 + iso_dims + usize::from(has_z) + usize::from(has_m);
-        if has_srid {
-            let srid = self.u32(little)?;
-            if srid != 0 {
-                if let Some(prev) = *top_srid {
-                    if prev != srid {
-                        return Err(IoError::InvalidZone(format!(
-                            "mixed EWKB SRIDs within geometry ({prev} vs {srid})"
-                        )));
-                    }
-                } else {
-                    *top_srid = Some(srid);
-                }
-            }
-        }
+        self.stack.push(frame);
+        Ok(())
+    }
 
-        match kind {
-            1 => {
-                let [x, y] = self.read_point_xy(little, dims)?;
-                if x.is_nan() && y.is_nan() {
-                    Ok(ZoneGeometry::Null)
-                } else {
-                    Ok(ZoneGeometry::Point([x, y]))
-                }
+    fn end_collection(&mut self, _kind: WkbKind) -> Result<(), WkbDecodeError> {
+        let Some(frame) = self.stack.pop() else {
+            return Ok(());
+        };
+        let geom = match frame {
+            ZoneCollectionFrame::MultiPoint(pts) if !pts.is_empty() => ZoneGeometry::MultiPoint(pts),
+            ZoneCollectionFrame::MultiLineString(lines) if !lines.is_empty() => {
+                ZoneGeometry::MultiLineString(lines)
             }
-            2 => {
-                let n = self.u32(little)? as usize;
-                let need = n
-                    .checked_mul(dims * 8)
-                    .ok_or_else(|| IoError::InvalidZone("WKB LineString length overflow".into()))?;
-                if need > self.remaining() {
-                    return Err(IoError::InvalidZone(
-                        "WKB LineString vertex count exceeds payload".into(),
-                    ));
-                }
-                if n == 0 {
-                    return Ok(ZoneGeometry::Null);
-                }
-                let mut pts = Vec::with_capacity(n);
-                for _ in 0..n {
-                    pts.push(self.read_point_xy(little, dims)?);
-                }
-                Ok(ZoneGeometry::LineString(pts))
+            ZoneCollectionFrame::MultiPolygon(polys) if !polys.is_empty() => {
+                ZoneGeometry::MultiPolygon(polys)
             }
-            3 => {
-                let rings = self.u32(little)? as usize;
-                let min_ring_hdr = rings
-                    .checked_mul(4)
-                    .ok_or_else(|| IoError::InvalidZone("WKB Polygon ring count overflow".into()))?;
-                if min_ring_hdr > self.remaining() {
-                    return Err(IoError::InvalidZone(
-                        "WKB Polygon ring count exceeds payload".into(),
-                    ));
-                }
-                if rings == 0 {
-                    return Ok(ZoneGeometry::Null);
-                }
-                let mut poly = Vec::with_capacity(rings);
-                for _ in 0..rings {
-                    let n = self.u32(little)? as usize;
-                    let need = n
-                        .checked_mul(dims * 8)
-                        .ok_or_else(|| IoError::InvalidZone("WKB Polygon ring length overflow".into()))?;
-                    if need > self.remaining() {
-                        return Err(IoError::InvalidZone(
-                            "WKB Polygon ring vertex count exceeds payload".into(),
-                        ));
-                    }
-                    let mut ring = Vec::with_capacity(n);
-                    for _ in 0..n {
-                        ring.push(self.read_point_xy(little, dims)?);
-                    }
-                    if !ring.is_empty() {
-                        poly.push(ring);
-                    }
-                }
-                if poly.is_empty() {
-                    Ok(ZoneGeometry::Null)
-                } else {
-                    Ok(ZoneGeometry::Polygon(poly))
-                }
+            ZoneCollectionFrame::GeometryCollection(geoms) if !geoms.is_empty() => {
+                ZoneGeometry::GeometryCollection(geoms)
             }
-            4 => {
-                let n = self.u32(little)? as usize;
-                if n > self.remaining() / 5 {
-                    return Err(IoError::InvalidZone(
-                        "WKB MultiPoint child count exceeds payload".into(),
-                    ));
-                }
-                let mut pts = Vec::with_capacity(n);
-                for _ in 0..n {
-                    match self.decode_geometry(depth + 1, top_srid)? {
-                        ZoneGeometry::Point(p) => pts.push(p),
-                        ZoneGeometry::Null => {}
-                        _ => {
-                            return Err(IoError::InvalidZone(
-                                "unexpected child geometry inside WKB MultiPoint".into(),
-                            ));
-                        }
-                    }
-                }
-                if pts.is_empty() {
-                    Ok(ZoneGeometry::Null)
-                } else {
-                    Ok(ZoneGeometry::MultiPoint(pts))
-                }
-            }
-            5 => {
-                let n = self.u32(little)? as usize;
-                if n > self.remaining() / 5 {
-                    return Err(IoError::InvalidZone(
-                        "WKB MultiLineString child count exceeds payload".into(),
-                    ));
-                }
-                let mut lines = Vec::with_capacity(n);
-                for _ in 0..n {
-                    match self.decode_geometry(depth + 1, top_srid)? {
-                        ZoneGeometry::LineString(l) => lines.push(l),
-                        ZoneGeometry::Null => {}
-                        _ => {
-                            return Err(IoError::InvalidZone(
-                                "unexpected child geometry inside WKB MultiLineString".into(),
-                            ));
-                        }
-                    }
-                }
-                if lines.is_empty() {
-                    Ok(ZoneGeometry::Null)
-                } else {
-                    Ok(ZoneGeometry::MultiLineString(lines))
-                }
-            }
-            6 => {
-                let n = self.u32(little)? as usize;
-                if n > self.remaining() / 5 {
-                    return Err(IoError::InvalidZone(
-                        "WKB MultiPolygon child count exceeds payload".into(),
-                    ));
-                }
-                let mut polys = Vec::with_capacity(n);
-                for _ in 0..n {
-                    match self.decode_geometry(depth + 1, top_srid)? {
-                        ZoneGeometry::Polygon(p) => polys.push(p),
-                        ZoneGeometry::Null => {}
-                        _ => {
-                            return Err(IoError::InvalidZone(
-                                "unexpected child geometry inside WKB MultiPolygon".into(),
-                            ));
-                        }
-                    }
-                }
-                if polys.is_empty() {
-                    Ok(ZoneGeometry::Null)
-                } else {
-                    Ok(ZoneGeometry::MultiPolygon(polys))
-                }
-            }
-            7 => {
-                let n = self.u32(little)? as usize;
-                if n > self.remaining() / 5 {
-                    return Err(IoError::InvalidZone(
-                        "WKB GeometryCollection child count exceeds payload".into(),
-                    ));
-                }
-                let mut geoms = Vec::with_capacity(n);
-                for _ in 0..n {
-                    match self.decode_geometry(depth + 1, top_srid)? {
-                        ZoneGeometry::Null => {}
-                        other => geoms.push(other),
-                    }
-                }
-                if geoms.is_empty() {
-                    Ok(ZoneGeometry::Null)
-                } else {
-                    Ok(ZoneGeometry::GeometryCollection(geoms))
-                }
-            }
-            other => Err(IoError::InvalidZone(format!(
-                "unsupported WKB geometry type {other}"
-            ))),
-        }
+            _ => ZoneGeometry::Null,
+        };
+        self.emit(geom)
     }
 }
 
 /// Decode an ISO WKB / EWKB byte slice into a 2D [`ZoneGeometry`] and optional EWKB SRID.
 pub fn wkb_to_zone_geometry(wkb: &[u8]) -> Result<(ZoneGeometry, Option<u32>), IoError> {
-    if wkb.is_empty() {
-        return Err(IoError::InvalidZone("empty WKB geometry buffer".into()));
-    }
-    let mut reader = WkbReader::new(wkb);
-    let mut top_srid = None;
-    let geom = reader.decode_geometry(0, &mut top_srid)?;
-    Ok((geom, top_srid))
+    let mut visitor = ZoneWkbVisitor::default();
+    walk_wkb(wkb, false, &mut visitor).map_err(|e| IoError::InvalidZone(e.to_string()))?;
+    Ok((visitor.result.unwrap_or(ZoneGeometry::Null), visitor.top_srid))
 }
 
 // ============================================================================

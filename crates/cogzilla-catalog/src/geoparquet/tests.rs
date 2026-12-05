@@ -2300,14 +2300,9 @@ fn build_rich_stac_geoparquet_handles_empty_row_group() {
     assert!(bytes.ends_with(PARQUET_MAGIC));
 }
 
-fn encode_wkb_point_le(x: f64, y: f64) -> Vec<u8> {
-    let mut b = Vec::with_capacity(21);
-    b.push(1u8);
-    b.extend_from_slice(&1u32.to_le_bytes());
-    b.extend_from_slice(&x.to_le_bytes());
-    b.extend_from_slice(&y.to_le_bytes());
-    b
-}
+use cogzilla_raster::wkb::{
+    encode_wkb_bbox_polygon as encode_wkb_rect_polygon_le, encode_wkb_point as encode_wkb_point_le,
+};
 
 fn encode_wkb_linestring_le(pts: &[[f64; 2]]) -> Vec<u8> {
     let mut b = Vec::with_capacity(9 + pts.len() * 16);
@@ -2315,21 +2310,6 @@ fn encode_wkb_linestring_le(pts: &[[f64; 2]]) -> Vec<u8> {
     b.extend_from_slice(&2u32.to_le_bytes());
     b.extend_from_slice(&(pts.len() as u32).to_le_bytes());
     for [x, y] in pts {
-        b.extend_from_slice(&x.to_le_bytes());
-        b.extend_from_slice(&y.to_le_bytes());
-    }
-    b
-}
-
-fn encode_wkb_rect_polygon_le(bb: [f64; 4]) -> Vec<u8> {
-    let [x0, y0, x1, y1] = bb;
-    let ring = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
-    let mut b = Vec::with_capacity(13 + ring.len() * 16);
-    b.push(1u8);
-    b.extend_from_slice(&3u32.to_le_bytes());
-    b.extend_from_slice(&1u32.to_le_bytes());
-    b.extend_from_slice(&(ring.len() as u32).to_le_bytes());
-    for [x, y] in ring {
         b.extend_from_slice(&x.to_le_bytes());
         b.extend_from_slice(&y.to_le_bytes());
     }
