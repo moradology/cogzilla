@@ -214,11 +214,7 @@ pub(super) fn render_cpu_raw_f32(
             let miss = cogzilla_kernel::terrain_missing_planes(*algorithm);
             sampler.coord_map.for_each_uv(sampler.w, sampler.h, |_, u, v| {
                 let elev = sampler.sample(src, u, v);
-                w3.push(if elev.is_nan() {
-                    miss
-                } else {
-                    cogzilla_kernel::encode_terrain_pixel(*algorithm, elev).map(f32::from)
-                });
+                w3.push(cogzilla_kernel::terrain_sample_f32(*algorithm, elev, 255, miss));
             });
             w3.finish();
         }),
@@ -399,19 +395,21 @@ pub(super) fn render_cpu_rgba(
             algorithm,
             math,
         } => {
+            // Defer nodata_height fill until after `color_formula` so formulas cannot corrupt
+            // packed nodata elevations.
+            let missing = if color_formula.is_some() {
+                [0; 4]
+            } else {
+                cogzilla_kernel::terrain_missing_rgba(*algorithm)
+            };
             with_dem_src(sampler, *band_1based, math.as_ref(), |src| {
                 sampler.coord_map.for_each_uv(w, h, |i, u, v| {
                     let val = sampler.sample(src, u, v);
-                    if !val.is_nan() {
-                        let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, val);
-                        rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, 255]);
-                    }
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&cogzilla_kernel::terrain_sample_rgba(
+                        *algorithm, val, 255, missing,
+                    ));
                 });
             });
-            // A `nodata_height` is written as data where there was no sample.
-            if let Some(fill) = bands.terrain_nodata_fill() {
-                crate::encode::fill_clear_pixels(&mut rgba, fill);
-            }
         }
         RenderStyle::Dem {
             band_1based,
@@ -618,6 +616,9 @@ pub(super) fn render_cpu_rgba(
         && let Some(cf) = color_formula
     {
         cf.apply_buffer_in_place(&mut rgba, 4);
+        if let Some(fill) = bands.terrain_nodata_fill() {
+            crate::encode::fill_clear_pixels(&mut rgba, fill);
+        }
     }
 
     if let Some(alpha) = continuous_alpha {
