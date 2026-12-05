@@ -401,7 +401,6 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
                 return None;
             }
             let vs = entry.virtual_store.as_ref()?;
-            caches.hierarchies.touch(entry);
             Some((
                 ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
                 Arc::clone(&entry.hierarchy),
@@ -415,9 +414,9 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
     // Serialize `config.yaml` probing with hierarchy publication under `lock_inflight(&hkey)` so
     // an older concurrent `config.yaml` fetch cannot overwrite a newer config after acquiring the
     // lock. Restart if a clear lands while awaiting the inflight lock.
-    let (start_epoch, cfg_bytes, expected_revision, _guard) = loop {
-        let guard = caches.hierarchies.lock_inflight(&hkey).await;
-        let start_epoch = caches.hierarchies.clear_epoch();
+    let (cfg_bytes, expected_revision, lease) = loop {
+        let lease = caches.hierarchies.lock_inflight(&hkey).await;
+        let start_epoch = lease.start_epoch();
         let (cfg_bytes, cfg_digest) = fetch_icechunk_config_bytes_and_digest(&backing).await?;
         let expected_revision = ZarrSourceRevision::Icechunk {
             snapshot_id: Arc::from(snapshot_id.as_str()),
@@ -429,7 +428,6 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
             }
             let vs = entry.virtual_store.as_ref()?;
             entry.fetched_at = Timestamp::now();
-            caches.hierarchies.touch(entry);
             Some((
                 ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
                 Arc::clone(&entry.hierarchy),
@@ -439,7 +437,7 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
             return Ok(hit);
         }
         if caches.hierarchies.clear_epoch() == start_epoch {
-            break (start_epoch, cfg_bytes, expected_revision, guard);
+            break (cfg_bytes, expected_revision, lease);
         }
     };
 
@@ -454,10 +452,7 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
     let vstore: Arc<dyn ZarrStore> = ice;
     let revision = expected_revision;
     caches.metrics.stores_opened.fetch_add(1, Ordering::Relaxed);
-    let stamp = caches.hierarchies.next_stamp();
-    caches.hierarchies.insert_if_epoch(
-        start_epoch,
-        hkey.clone(),
+    let _ = lease.put_if_current_with_limit(
         CachedZarrStore {
             hierarchy: Arc::clone(&hierarchy),
             virtual_store: Some(Arc::clone(&vstore)),
@@ -466,9 +461,9 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
             geo_cache: Arc::new(ZarrGeoCache::default()),
             fetched_at: Timestamp::now(),
-            last_used: AtomicU64::new(stamp),
         },
-        store.zarr_max_open_uris(),
+        1,
+        store.zarr_max_open_uris().max(1) as u64,
     );
     Ok((ByteStoreZarrAdapter::Virtual(vstore), hierarchy, revision))
 }
@@ -533,7 +528,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     if let Some(reval) = &entry.parquet_revalidator {
                         return Some(Err(Arc::clone(reval)));
                     }
-                    caches.hierarchies.touch(entry);
                     let out_store = match &entry.virtual_store {
                         Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
                         None => adapter.clone(),
@@ -565,7 +559,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                                 entry.revision = revision.clone();
                                 entry.geo_cache = Arc::new(ZarrGeoCache::default());
                             }
-                            caches.hierarchies.touch(entry);
                             let out_store = match &entry.virtual_store {
                                 Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
                                 None => adapter.clone(),
@@ -629,7 +622,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 };
             let revision = root_or_parquet_revision(base_root, parquet_revalidator.as_ref());
             caches.metrics.stores_opened.fetch_add(1, Ordering::Relaxed);
-            let stamp = caches.hierarchies.next_stamp();
             caches.hierarchies.insert_if_epoch(
                 start_epoch,
                 url.to_string(),
@@ -641,7 +633,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
                     geo_cache: Arc::new(ZarrGeoCache::default()),
                     fetched_at: Timestamp::now(),
-                    last_used: AtomicU64::new(stamp),
                 },
                 store.zarr_max_open_uris(),
             );
@@ -666,7 +657,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     if *is_remote && entry.fetched_at.elapsed() >= ttl {
                         return None;
                     }
-                    caches.hierarchies.touch(entry);
                     let out_store = match &entry.virtual_store {
                         Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
                         None => adapter.with_revision(&entry.revision),
@@ -678,20 +668,19 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     ))
                 })
             };
-            let (start_epoch, _guard) = loop {
+            let lease = loop {
                 if let Some(hit) = lookup_cached() {
                     return Ok(hit);
                 }
-                let start_epoch = caches.hierarchies.clear_epoch();
-                let guard = caches.hierarchies.lock_inflight(url).await;
+                let lease = caches.hierarchies.lock_inflight(url).await;
                 if let Some(hit) = lookup_cached() {
                     return Ok(hit);
                 }
-                if caches.hierarchies.clear_epoch() != start_epoch {
-                    drop(guard);
+                if caches.hierarchies.clear_epoch() != lease.start_epoch() {
+                    drop(lease);
                     continue;
                 }
-                break (start_epoch, guard);
+                break lease;
             };
 
             let mut remote_root: Option<ZarrRootRevision> = None;
@@ -755,7 +744,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                             }
                         }
                         entry.fetched_at = Timestamp::now();
-                        caches.hierarchies.touch(entry);
                         let out_store = match &entry.virtual_store {
                             Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
                             None => adapter.with_revision(&entry.revision),
@@ -769,7 +757,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         return None;
                     }
                     entry.fetched_at = Timestamp::now();
-                    caches.hierarchies.touch(entry);
                     // On ordinary mutable Zarr stores, root metadata ETag validates the
                     // hierarchy but does NOT freeze individual chunks, shards, or coordinate
                     // arrays (#1703). Advance a fresh data generation AND rotate the coordinate
@@ -832,7 +819,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         .await =>
                 {
                     let backing_clone = adapter.clone();
-                    drop(_guard);
+                    drop(lease);
                     return Box::pin(open_icechunk_store(
                         store,
                         caches,
@@ -857,10 +844,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
                 None => scoped_adapter,
             };
-            let stamp = caches.hierarchies.next_stamp();
-            caches.hierarchies.insert_if_epoch(
-                start_epoch,
-                url.to_string(),
+            let _ = lease.put_if_current_with_limit(
                 CachedZarrStore {
                     hierarchy: Arc::clone(&hierarchy),
                     virtual_store,
@@ -869,9 +853,9 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
                     geo_cache: Arc::new(ZarrGeoCache::default()),
                     fetched_at: Timestamp::now(),
-                    last_used: AtomicU64::new(stamp),
                 },
-                max_open,
+                1,
+                max_open.max(1) as u64,
             );
             Ok((out_store, hierarchy, revision))
         }

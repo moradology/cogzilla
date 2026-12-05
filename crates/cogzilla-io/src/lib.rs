@@ -148,6 +148,8 @@ pub mod retry;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod s3;
 #[forbid(unsafe_code)]
+pub mod singleflight;
+#[forbid(unsafe_code)]
 pub mod store;
 pub mod sync_map;
 #[forbid(unsafe_code)]
@@ -183,6 +185,10 @@ pub use range_classify::{
 pub use budget::{
     ByteBudget, EvictTarget, FlightLockGuard, FlightLockRegistry, SampledCandidates,
     SingleflightLruCache, StampedMapEvictTarget,
+};
+pub use singleflight::{
+    Broadcast, BroadcastClaim, BroadcastGuard, Flight, FlightPolicy, RetryLease, RetrySerially,
+    VersionedSingleflightCache, WriteTxn,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use budget::{FlightClaim, StripedFlightOwner, StripedFlights, UnprobedFlightClaim};

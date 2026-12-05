@@ -375,6 +375,19 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
         on_occupied: impl FnOnce(&V) -> R,
         make_vacant: impl FnOnce() -> (V, R),
     ) -> R {
+        self.try_acquire_or_insert(key, on_occupied, || {
+            let (v, res) = make_vacant();
+            (Some(v), res)
+        })
+    }
+
+    #[inline(always)]
+    pub fn try_acquire_or_insert<R>(
+        &self,
+        key: K,
+        on_occupied: impl FnOnce(&V) -> R,
+        on_vacant: impl FnOnce() -> (Option<V>, R),
+    ) -> R {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         {
             let (hash, shard) = self.hash_and_shard(&key);
@@ -382,8 +395,10 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
             match guard.entry(hash, |(k, _)| *k == key, |(k, _)| self.hasher.hash_one(k)) {
                 hashbrown::hash_table::Entry::Occupied(occ) => on_occupied(&occ.get().1),
                 hashbrown::hash_table::Entry::Vacant(vac) => {
-                    let (v, res) = make_vacant();
-                    vac.insert((key, v));
+                    let (opt_v, res) = on_vacant();
+                    if let Some(v) = opt_v {
+                        vac.insert((key, v));
+                    }
                     res
                 }
             }
@@ -394,8 +409,10 @@ impl<K: Eq + Hash, V> SyncMap<K, V> {
             self.with_map_mut(|m| match m.entry(key) {
                 Entry::Occupied(occ) => on_occupied(occ.get()),
                 Entry::Vacant(vac) => {
-                    let (v, res) = make_vacant();
-                    vac.insert(v);
+                    let (opt_v, res) = on_vacant();
+                    if let Some(v) = opt_v {
+                        vac.insert(v);
+                    }
                     res
                 }
             })

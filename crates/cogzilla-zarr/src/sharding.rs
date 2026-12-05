@@ -5,13 +5,14 @@
 //! exact inner-chunk byte ranges through [`ZarrStore::get_range`].
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
 
 use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 
 use crate::codec_primitives::{MAX_DECODED_CHUNK_BYTES, crc32c};
 use crate::codecs::decode_chunk_with_shape;
+use crate::lru::BoundedLruCache;
 use crate::store::ZarrStore;
 use crate::{ArrayMeta, CodecSpec, Endianness, ZarrError};
 
@@ -327,22 +328,44 @@ impl ShardIndex {
     }
 }
 
-/// Thread-safe cache of parsed shard indices keyed by shard store key.
-#[derive(Debug, Default)]
+/// Default maximum number of shard index entries (including negative missing-shard entries)
+/// retained in [`ShardIndexCache`].
+pub const DEFAULT_MAX_SHARD_INDEX_ENTRIES: usize = 1024;
+
+/// Thread-safe, entry-bounded LRU cache of parsed shard indices keyed by shard store key.
+///
+/// Retains up to `DEFAULT_MAX_SHARD_INDEX_ENTRIES` entries by default (including cached negative
+/// missing-shard lookups).
+#[derive(Debug)]
 pub struct ShardIndexCache {
-    indices: RwLock<HashMap<String, Option<Arc<ShardIndex>>>>,
+    indices: Mutex<BoundedLruCache<String, Option<Arc<ShardIndex>>>>,
+}
+
+impl Default for ShardIndexCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ShardIndexCache {
+    /// Create a shard index cache bounded to [`DEFAULT_MAX_SHARD_INDEX_ENTRIES`] entries.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(DEFAULT_MAX_SHARD_INDEX_ENTRIES)
+    }
+
+    /// Create a shard index cache bounded to `max_entries.max(1)` entries.
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            indices: Mutex::new(BoundedLruCache::new(max_entries)),
+        }
     }
 
     /// Evict a cached shard index (e.g. after detecting a concurrent shard replacement).
     pub fn remove(&self, shard_key: &str) {
-        if let Ok(mut guard) = self.indices.write() {
-            guard.remove(shard_key);
-        }
+        self.indices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(shard_key);
     }
 
     fn parse_validate_and_cache(
@@ -408,9 +431,10 @@ impl ShardIndexCache {
                 });
             }
         }
-        if let Ok(mut guard) = self.indices.write() {
-            guard.insert(shard_key.to_string(), Some(Arc::clone(&parsed)));
-        }
+        self.indices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(shard_key.to_string(), Some(Arc::clone(&parsed)));
         Ok(parsed)
     }
 
@@ -422,10 +446,14 @@ impl ShardIndexCache {
         shard_key: &str,
         cfg: &ShardingConfig,
     ) -> Result<Option<Arc<ShardIndex>>, ZarrError> {
-        if let Ok(guard) = self.indices.read()
-            && let Some(cached) = guard.get(shard_key)
+        if let Some(cached) = self
+            .indices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(shard_key)
+            .cloned()
         {
-            return Ok(cached.clone());
+            return Ok(cached);
         }
 
         let index_bytes = cfg.index_encoded_bytes(shard_key)?;
@@ -460,9 +488,10 @@ impl ShardIndexCache {
         };
 
         let Some(raw) = raw_opt else {
-            if let Ok(mut guard) = self.indices.write() {
-                guard.insert(shard_key.to_string(), None);
-            }
+            self.indices
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(shard_key.to_string(), None);
             return Ok(None);
         };
 
@@ -665,10 +694,14 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                 for attempt in 0..2 {
                     let mut tail_buf: Option<crate::ShardIndexTail> = None;
                     let shard_index_opt = if cfg.index_location == IndexLocation::End {
-                        if let Ok(guard) = index_cache.indices.read()
-                            && let Some(cached) = guard.get(&group.shard_key)
-                        {
-                            cached.clone()
+                        let cached_opt = index_cache
+                            .indices
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get(&group.shard_key)
+                            .cloned();
+                        if let Some(cached) = cached_opt {
+                            cached
                         } else {
                             let index_bytes = cfg.index_encoded_bytes(&group.shard_key)?;
                             match store
@@ -682,9 +715,11 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                                 .await?
                             {
                                 None => {
-                                    if let Ok(mut guard) = index_cache.indices.write() {
-                                        guard.insert(group.shard_key.clone(), None);
-                                    }
+                                    index_cache
+                                        .indices
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .insert(group.shard_key.clone(), None);
                                     None
                                 }
                                 Some(tail) => {

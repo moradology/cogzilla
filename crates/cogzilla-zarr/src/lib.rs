@@ -120,6 +120,7 @@ pub mod geo;
 pub mod hierarchy;
 pub mod icechunk;
 pub mod kerchunk;
+mod lru;
 pub mod multiscales;
 pub mod reader;
 mod scientific;

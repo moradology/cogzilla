@@ -6,9 +6,12 @@ use std::future::Future;
 use std::pin::Pin;
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 use std::cell::RefCell;
-#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+#[cfg(all(
+    any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))),
+    not(all(target_arch = "wasm32", not(target_feature = "atomics")))
+))]
 use std::sync::Mutex;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
 use std::task::{Context, Poll};
@@ -18,6 +21,7 @@ use cogzilla_codec::DecodedTile;
 
 use crate::backend::IoError;
 use crate::budget::{ByteBudget, EvictTarget, SampledCandidates};
+use crate::singleflight::{Broadcast, BroadcastClaim, Flight, VersionedSingleflightCache};
 use crate::sync_map::SyncMap;
 
 #[cfg(any(test, not(all(feature = "native-io", not(target_arch = "wasm32")))))]
@@ -223,71 +227,7 @@ pub struct BlockKey {
 /// - `Some(Err(err))`: leader failed with an explicit upstream/decode error (waiters fail immediately
 ///   in 1 RTT instead of triggering `K` serialized retry storms).
 /// - `None`: leader was cancelled/dropped before completing (waiters retry and elect a new leader).
-pub struct InFlightBlock {
-    pub notify: SingleflightNotify,
-    start_epoch: u64,
-    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-    outcome: RefCell<Option<Result<Arc<DecodedTile>, Arc<IoError>>>>,
-    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-    outcome: Mutex<Option<Result<Arc<DecodedTile>, Arc<IoError>>>>,
-}
-
-impl std::fmt::Debug for InFlightBlock {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InFlightBlock").finish_non_exhaustive()
-    }
-}
-
-impl InFlightBlock {
-    fn new(start_epoch: u64) -> Self {
-        Self {
-            notify: SingleflightNotify::new(),
-            start_epoch,
-            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-            outcome: RefCell::new(None),
-            #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-            outcome: Mutex::new(None),
-        }
-    }
-
-    pub fn notified(&self) -> SingleflightNotified<'_> {
-        self.notify.notified()
-    }
-
-    pub fn take_outcome(&self) -> Option<Result<Arc<DecodedTile>, Arc<IoError>>> {
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        {
-            self.outcome.borrow().clone()
-        }
-        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-        {
-            self.outcome
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        }
-    }
-
-    fn set_outcome(&self, res: Result<Arc<DecodedTile>, Arc<IoError>>) {
-        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
-        {
-            *self.outcome.borrow_mut() = Some(res);
-        }
-        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-        {
-            *self.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-        }
-    }
-}
-
-enum CacheEntry {
-    Ready {
-        tile: Arc<DecodedTile>,
-        /// Value of the cache clock when this block was last inserted or read.
-        last_used: AtomicU64,
-    },
-    InFlight(Arc<InFlightBlock>),
-}
+pub type InFlightBlock = Flight<Result<Arc<DecodedTile>, Arc<IoError>>>;
 
 #[inline(always)]
 fn tile_bytes(tile: &DecodedTile) -> usize {
@@ -297,22 +237,13 @@ fn tile_bytes(tile: &DecodedTile) -> usize {
 /// Sharded lock-free singleflight cache for decoded `AlignedF32Slab` COG blocks.
 /// Deduplicates concurrent misses across parallel HTTP tile requests (`BM-07: PanBurst32`).
 ///
-/// Eviction is least-recently-used, approximated with a per-entry timestamp: every insert and hit
-/// stamps the entry from a shared counter, and eviction removes the entries with the oldest stamps.
-/// Hits stay lock-free (one relaxed store into the entry).
+/// Backed by [`VersionedSingleflightCache`] with [`Broadcast<IoError>`] semantics: hits stay
+/// lock-free (zero atomic RMWs under steady state), concurrent misses coalesce on one leader,
+/// and invalidation (`clear` / `evict_dataset`) is epoch- and identity-checked.
 pub struct SingleflightBlockCache {
-    map: SyncMap<BlockKey, CacheEntry>,
-    budget: ByteBudget,
+    inner: VersionedSingleflightCache<BlockKey, Arc<DecodedTile>, Broadcast<IoError>>,
     /// Optional peer L2 compressed-block cache sharing the same total RAM cache budget.
     peer_raw: Option<Arc<RawBlockCache>>,
-    /// Monotonically incremented on every [`Self::clear`] under `publish_lock.write()` so
-    /// pre-clear singleflight leaders cannot publish stale tiles after invalidation.
-    clear_epoch: AtomicU64,
-    /// Serializes invalidation (`clear`, `evict_dataset` taking `.write()`) against singleflight
-    /// miss registration and tile publication (`acquire` miss path, `complete`, `complete_flight`
-    /// taking `.read()`). Lock order: `publish_lock` -> `map` shard -> `flight.outcome`;
-    /// `flight.notify` is always signalled after releasing all locks.
-    publish_lock: RwLock<()>,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub coalesced_waiters: AtomicU64,
@@ -321,9 +252,9 @@ pub struct SingleflightBlockCache {
 impl std::fmt::Debug for SingleflightBlockCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SingleflightBlockCache")
-            .field("entries", &self.map.len())
-            .field("current_bytes", &self.budget.current_bytes())
-            .field("max_bytes", &self.budget.max_bytes())
+            .field("entries", &self.inner.len())
+            .field("current_bytes", &self.inner.current_weight())
+            .field("max_bytes", &self.inner.limit())
             .field("hits", &self.hits.load(Ordering::Relaxed))
             .field("misses", &self.misses.load(Ordering::Relaxed))
             .field("coalesced_waiters", &self.coalesced_waiters.load(Ordering::Relaxed))
@@ -348,11 +279,8 @@ impl SingleflightBlockCache {
 
     pub fn new_with_peer(max_bytes: usize, peer_raw: Option<Arc<RawBlockCache>>) -> Self {
         Self {
-            map: SyncMap::with_capacity(2048),
-            budget: ByteBudget::new(max_bytes as u64),
+            inner: VersionedSingleflightCache::with_capacity(2048, max_bytes as u64, u64::MAX),
             peer_raw,
-            clear_epoch: AtomicU64::new(0),
-            publish_lock: RwLock::new(()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             coalesced_waiters: AtomicU64::new(0),
@@ -362,12 +290,12 @@ impl SingleflightBlockCache {
     /// Current invalidation epoch incremented on every [`Self::clear`].
     #[inline]
     pub fn clear_epoch(&self) -> u64 {
-        self.clear_epoch.load(Ordering::Acquire)
+        self.inner.clear_epoch()
     }
 
     #[inline(always)]
     fn effective_limit(&self) -> u64 {
-        let max = self.budget.max_bytes();
+        let max = self.inner.limit();
         match &self.peer_raw {
             Some(peer) => {
                 let peer_bytes = peer.current_bytes() as u64;
@@ -380,73 +308,46 @@ impl SingleflightBlockCache {
     /// Resize the decoded-block cache budget in place, evicting excess `Ready` entries while
     /// preserving all `InFlight` singleflight flights and their waiters.
     pub fn set_max_bytes(&self, max_bytes: usize) {
-        self.budget.set_max_bytes(max_bytes as u64);
-        self.budget
-            .evict_with_limit(self, || self.effective_limit());
-    }
-
-    #[inline(always)]
-    fn tick(&self) -> u64 {
-        self.budget.touch()
+        self.inner
+            .set_limit_with_fn(max_bytes as u64, || self.effective_limit());
     }
 
     /// Check current state of `key`: `Some(Ok(tile))` if ready, `Some(Err(current_flight))` if
     /// in-flight (returning the live owner's `InFlightBlock`), or `None` if removed/aborted.
     #[inline(always)]
     pub fn peek_state(&self, key: &BlockKey) -> Option<Result<Arc<DecodedTile>, Arc<InFlightBlock>>> {
-        self.map.with_value(key, |val| match val {
-            CacheEntry::Ready { tile, last_used } => {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                self.budget.touch_hit(last_used);
-                Ok(tile.clone())
-            }
-            CacheEntry::InFlight(f) => Err(f.clone()),
-        })
+        let state = self.inner.peek_state(key);
+        if matches!(state, Some(Ok(_))) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        state
     }
 
     #[inline(always)]
     pub fn try_get_fast(&self, key: &BlockKey) -> Option<Arc<DecodedTile>> {
-        self.map
-            .with_value(key, |val| match val {
-                CacheEntry::Ready { tile, last_used } => {
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    self.budget.touch_hit(last_used);
-                    Some(tile.clone())
-                }
-                CacheEntry::InFlight(_) => None,
-            })
-            .flatten()
+        let hit = self.inner.get(key);
+        if hit.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
     }
 
     /// Acquire either a cached tile, singleflight ownership to fetch it, or a waiter handle.
     pub fn acquire(&self, key: BlockKey) -> LookupResult {
-        if let Some(tile) = self.try_get_fast(&key) {
-            return LookupResult::Hit(tile);
-        }
-
-        let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-        let start_epoch = self.clear_epoch.load(Ordering::Acquire);
-        self.map.acquire_or_insert(
-            key,
-            |val| match val {
-                CacheEntry::Ready { tile, last_used } => {
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    self.budget.touch_hit(last_used);
-                    LookupResult::Hit(tile.clone())
-                }
-                CacheEntry::InFlight(flight) => {
-                    self.coalesced_waiters.fetch_add(1, Ordering::Relaxed);
-                    LookupResult::Wait(flight.clone())
-                }
-            },
-            || {
+        match self.inner.acquire(key) {
+            BroadcastClaim::Hit(tile) => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                LookupResult::Hit(tile)
+            }
+            BroadcastClaim::Leader(flight) => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
-                #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-                let flight = Arc::new(InFlightBlock::new(start_epoch));
-                let owner_flight = flight.clone();
-                (CacheEntry::InFlight(flight), LookupResult::Owner(owner_flight))
-            },
-        )
+                LookupResult::Owner(flight)
+            }
+            BroadcastClaim::Wait(flight) => {
+                self.coalesced_waiters.fetch_add(1, Ordering::Relaxed);
+                LookupResult::Wait(flight)
+            }
+        }
     }
 
     /// Insert a ready tile directly (for non-singleflight paths such as synthetic sparse/fill
@@ -454,36 +355,11 @@ impl SingleflightBlockCache {
     /// `clear_epoch` checked.
     pub fn insert_ready(&self, key: BlockKey, tile: Arc<DecodedTile>) {
         let new_bytes = tile_bytes(&tile) as u64;
-        let (flight, now_bytes) = {
-            let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-            let mut now_bytes = self.budget.add(new_bytes);
-            let entry = CacheEntry::Ready {
-                tile,
-                last_used: AtomicU64::new(self.tick()),
-            };
-            let (flight, old_bytes) = match self.map.insert(key, entry) {
-                Some(CacheEntry::InFlight(f)) => (Some(f), 0),
-                Some(CacheEntry::Ready { tile: old, .. }) => (None, tile_bytes(&old) as u64),
-                None => (None, 0),
-            };
-            if old_bytes > 0 {
-                now_bytes = self.budget.sub(old_bytes);
-            }
-            (flight, now_bytes)
-        };
-        if let Some(f) = flight {
-            f.notify.notify_waiters();
-        }
-        let limit = self.effective_limit();
-        if now_bytes > limit {
-            self.budget.evict_to_limit(self, limit);
-        }
+        self.inner
+            .put_authoritative_with_limit(key, tile, new_bytes, || self.effective_limit());
     }
 
-    /// Identity- and epoch-checked completion for an [`InFlightGuard`]: publishes `tile` into
-    /// `self.map` only if `clear_epoch` matches `flight.start_epoch` AND `flight` is still the
-    /// active `InFlight` entry under `publish_lock.read()`, and unconditionally sets `flight`'s
-    /// outcome and wakes all enrolled waiters (#1662).
+    /// Identity- and epoch-checked completion for an [`InFlightGuard`].
     fn complete_flight(
         &self,
         key: BlockKey,
@@ -491,61 +367,25 @@ impl SingleflightBlockCache {
         tile: Arc<DecodedTile>,
     ) {
         let new_bytes = tile_bytes(&tile) as u64;
-        let stamp = self.tick();
-        // Guard ready-cache publication with `publish_lock.read()` + BOTH `clear_epoch` AND active
-        // flight identity in `self.map` (matching `clear()` / `evict_dataset()`'s
-        // `publish_lock.write()` -> shard lock order) so a pre-clear or pre-evict leader can never
-        // publish stale tiles or inflate `budget` after invalidation.
-        let now_bytes = {
-            let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-            if self.clear_epoch.load(Ordering::Acquire) == flight.start_epoch {
-                self.map
-                    .with_value_mut(&key, |entry| match entry {
-                        CacheEntry::InFlight(cur) if Arc::ptr_eq(cur, flight) => {
-                            let now = self.budget.add(new_bytes);
-                            flight.set_outcome(Ok(tile.clone()));
-                            *entry = CacheEntry::Ready {
-                                tile: tile.clone(),
-                                last_used: AtomicU64::new(stamp),
-                            };
-                            Some(now)
-                        }
-                        _ => None,
-                    })
-                    .flatten()
-            } else {
-                None
-            }
-        };
-        if now_bytes.is_none() {
-            flight.set_outcome(Ok(tile));
-        }
-        flight.notify.notify_waiters();
-        if let Some(now) = now_bytes {
-            let limit = self.effective_limit();
-            if now > limit {
-                self.budget.evict_to_limit(self, limit);
-            }
-        }
+        let _ = self.inner.complete_flight(
+            key,
+            flight,
+            tile,
+            new_bytes,
+            true,
+            |_, _| true,
+            || self.effective_limit(),
+        );
     }
 
-    /// Identity-checked failure for an [`InFlightGuard`]: records `err` on `flight`, removes
-    /// `key` only if `flight` is still the active entry, and unconditionally wakes waiters (#1662).
+    /// Identity-checked failure for an [`InFlightGuard`].
     fn fail_flight(&self, key: &BlockKey, flight: &Arc<InFlightBlock>, err: Arc<IoError>) {
-        flight.set_outcome(Err(err));
-        self.map.remove_if(key, |_, v| {
-            matches!(v, CacheEntry::InFlight(cur) if Arc::ptr_eq(cur, flight))
-        });
-        flight.notify.notify_waiters();
+        self.inner.fail_flight(key, flight, err);
     }
 
-    /// Identity-checked abort for an [`InFlightGuard`]: removes `key` only if `flight` is still
-    /// the active entry, and unconditionally wakes waiters (#1662).
+    /// Identity-checked abort for an [`InFlightGuard`].
     fn abort_flight(&self, key: &BlockKey, flight: &Arc<InFlightBlock>) {
-        self.map.remove_if(key, |_, v| {
-            matches!(v, CacheEntry::InFlight(cur) if Arc::ptr_eq(cur, flight))
-        });
-        flight.notify.notify_waiters();
+        self.inner.abort_flight(key, flight);
     }
 
     /// Create an RAII guard pinned to `flight` that automatically aborts on `Drop` (e.g. HTTP
@@ -559,123 +399,33 @@ impl SingleflightBlockCache {
         }
     }
 
-    fn invalidate(&self, dataset_id: Option<u64>) {
-        let mut detached_flights: Vec<Arc<InFlightBlock>> = Vec::new();
-        {
-            let _publish_guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
-            if dataset_id.is_none() {
-                self.clear_epoch.fetch_add(1, Ordering::AcqRel);
-            }
-            self.budget.remove_where(&self.map, |key, entry| {
-                if dataset_id.is_some_and(|id| key.dataset_id != id) {
-                    return None;
-                }
-                match entry {
-                    CacheEntry::InFlight(f) => {
-                        detached_flights.push(f.clone());
-                        Some(0)
-                    }
-                    CacheEntry::Ready { tile, .. } => Some(tile_bytes(tile) as u64),
-                }
-            });
-        }
-        for flight in detached_flights {
-            flight.notify.notify_waiters();
-        }
-    }
-
     /// Clear all cached Ready blocks and detach active InFlight singleflight entries under
-    /// `publish_lock.write()`, bumping `clear_epoch` so pre-clear leaders cannot publish stale
+    /// `gate.write()`, bumping `clear_epoch` so pre-clear leaders cannot publish stale
     /// tiles after invalidation while parked waiters are woken cleanly without deadlocking.
     pub fn clear(&self) {
-        self.invalidate(None);
+        self.inner.clear();
     }
 
     /// Evict all cached ready blocks and detach active in-flight singleflight entries belonging
-    /// to `dataset_id` under `publish_lock.write()`, waking parked waiters on detached flights
+    /// to `dataset_id` under `gate.write()`, waking parked waiters on detached flights
     /// while leaving all other datasets untouched.
     pub fn evict_dataset(&self, dataset_id: u64) {
-        self.invalidate(Some(dataset_id));
+        self.inner
+            .evict_where(|k, _| k.dataset_id == dataset_id, |k, _| k.dataset_id == dataset_id);
     }
 
     pub fn current_bytes(&self) -> usize {
-        self.budget.current_bytes_acquire() as usize
+        self.inner.current_weight() as usize
     }
 
     /// Recompute actual Ready bytes in the map (for diagnostics and invariant tests).
     pub fn exact_ready_bytes(&self) -> usize {
-        let mut total = 0usize;
-        self.map.for_each(|_, val| {
-            if let CacheEntry::Ready { tile, .. } = val {
-                total += tile_bytes(tile);
-            }
-        });
-        total
+        self.inner.exact_ready_weight() as usize
     }
 
     /// Number of currently in-flight entries (should be 0 when idle).
     pub fn in_flight_count(&self) -> usize {
-        let mut count = 0usize;
-        self.map.for_each(|_, val| {
-            if matches!(val, CacheEntry::InFlight(_)) {
-                count += 1;
-            }
-        });
-        count
-    }
-}
-
-impl EvictTarget for SingleflightBlockCache {
-    type Key = BlockKey;
-
-    fn candidates(&self) -> Vec<(u64, BlockKey)> {
-        let mut out = Vec::new();
-        self.map.for_each(|k, val| {
-            if let CacheEntry::Ready { last_used, .. } = val {
-                out.push((last_used.load(Ordering::Relaxed), *k));
-            }
-        });
-        out
-    }
-
-    fn sample_candidates(
-        &self,
-        start_shard: usize,
-        shard_count: usize,
-    ) -> Option<SampledCandidates<BlockKey>> {
-        let total = self.map.shard_count();
-        if total <= 1 {
-            return None;
-        }
-        let mut out = Vec::new();
-        self.map
-            .for_each_in_shards(start_shard, shard_count, |k, val| {
-                if let CacheEntry::Ready { last_used, .. } = val {
-                    out.push((last_used.load(Ordering::Relaxed), *k));
-                }
-            });
-        Some((out, total))
-    }
-
-    fn remove_if_cold(&self, key: &BlockKey, expected_stamp: u64) -> Option<u64> {
-        let removed = self.map.remove_if(key, |_, v| {
-            matches!(v, CacheEntry::Ready { last_used, .. }
-                if last_used.load(Ordering::Relaxed) == expected_stamp)
-        });
-        match removed {
-            Some((_, CacheEntry::Ready { tile, .. })) => Some(tile_bytes(&tile) as u64),
-            _ => None,
-        }
-    }
-
-    fn remove_now(&self, key: &BlockKey) -> Option<u64> {
-        let removed = self
-            .map
-            .remove_if(key, |_, v| matches!(v, CacheEntry::Ready { .. }));
-        match removed {
-            Some((_, CacheEntry::Ready { tile, .. })) => Some(tile_bytes(&tile) as u64),
-            _ => None,
-        }
+        self.inner.inflight_len()
     }
 }
 
@@ -943,7 +693,7 @@ mod tests {
     }
 
     fn contains(cache: &SingleflightBlockCache, i: u32) -> bool {
-        cache.map.contains_key(&key(i))
+        cache.inner.contains_key(&key(i))
     }
 
     #[test]
@@ -1275,7 +1025,7 @@ mod tests {
         notified.as_mut().enable();
 
         // Detach f1 directly from the map WITHOUT notifying waiters, then install a second leader.
-        let _ = cache.map.remove(&key(10));
+        let _ = cache.inner.invalidate_key(&key(10));
         let LookupResult::Owner(f2) = cache.acquire(key(10)) else {
             panic!("expected second Owner");
         };
@@ -1401,7 +1151,7 @@ mod tests {
         let LookupResult::Wait(stale_ok_waiter) = cache.acquire(key(21)) else {
             panic!("expected Wait");
         };
-        let _ = cache.map.remove(&key(21));
+        let _ = cache.inner.invalidate_key(&key(21));
         let LookupResult::Owner(live_flight) = cache.acquire(key(21)) else {
             panic!("expected Owner for live replacement");
         };
@@ -1431,7 +1181,7 @@ mod tests {
         let LookupResult::Wait(stale_err_waiter) = cache.acquire(key(22)) else {
             panic!("expected Wait");
         };
-        let _ = cache.map.remove(&key(22));
+        let _ = cache.inner.invalidate_key(&key(22));
         let LookupResult::Owner(live_flight2) = cache.acquire(key(22)) else {
             panic!("expected Owner for live replacement");
         };

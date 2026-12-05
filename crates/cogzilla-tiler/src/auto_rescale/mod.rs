@@ -8,7 +8,6 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(all(feature = "zarr", feature = "server-compat"))]
 use cogzilla_zarr::{
@@ -21,7 +20,7 @@ use cogzilla_kernel::ExprProgram;
 #[cfg(all(feature = "zarr", feature = "server-compat"))]
 use crate::algorithms::{AlgorithmId, lookup_algorithm};
 use crate::error::TilerError;
-use cogzilla_io::{ByteBudget, StampedMapEvictTarget, SyncMap};
+use cogzilla_io::{Broadcast, VersionedSingleflightCache};
 
 /// Maximum number of finite values retained per sorted quantile sketch (`65,536 * 8 B = 512 KiB`).
 pub const MAX_SKETCH_SAMPLES: usize = 65_536;
@@ -33,67 +32,33 @@ const MAX_CACHED_SKETCHES: usize = 4096;
 /// publish an orphaned sketch after [`AutoRescaleCache::evict_sources`] runs.
 const MAX_EVICTED_SOURCES: usize = 256;
 
+#[derive(Clone)]
 struct CachedSketch {
     sorted: Arc<Vec<f64>>,
     /// `OpenedCog::source_id` of every source the sketch was sampled from.
-    source_ids: Box<[u64]>,
-    stamp: AtomicU64,
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-type SketchResult = Result<Arc<Vec<f64>>, Arc<TilerError>>;
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-struct InFlightSlot {
-    notify: tokio::sync::Notify,
-    result: std::sync::Mutex<Option<SketchResult>>,
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-type InflightCell = Arc<InFlightSlot>;
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-struct InflightGuard<'a> {
-    map: &'a SyncMap<String, InflightCell>,
-    key: String,
-    cell: InflightCell,
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-impl InflightGuard<'_> {
-    fn complete(self, res: Result<Arc<Vec<f64>>, Arc<TilerError>>) {
-        *self.cell.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-    }
-}
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-impl Drop for InflightGuard<'_> {
-    fn drop(&mut self) {
-        self.map
-            .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.cell));
-        self.cell.notify.notify_waiters();
-    }
+    source_ids: Arc<[u64]>,
 }
 
 /// Process-wide singleflight cache mapping `(dataset_validator, band_or_expr, unscale, nodata)`
 /// to a sorted finite `f64` sketch (`<= 65,536` values).
 pub struct AutoRescaleCache {
-    sketches: SyncMap<String, CachedSketch>,
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    inflight: SyncMap<String, InflightCell>,
-    clear_epoch: AtomicU64,
-    /// Serializes miss-path epoch-checked publication (read lock) against `clear()` and
-    /// `evict_sources()` (write lock) without touching the warm `get_cached` hit path (#1663).
-    /// Stores a bounded ring of recently evicted source IDs so an in-flight sample cannot
-    /// publish an orphaned sketch after `evict_sources()` runs.
-    publish_lock: std::sync::RwLock<VecDeque<u64>>,
-    budget: ByteBudget,
+    /// Unified singleflight + LRU + clear-epoch cache. Gate state holds a bounded ring of
+    /// recently evicted source IDs so late-starting samples holding an old source handle cannot
+    /// publish an orphaned sketch after `evict_sources()` runs, while active flights for evicted
+    /// sources are detached immediately via per-flight `Arc<[u64]>` metadata.
+    inner: VersionedSingleflightCache<
+        String,
+        CachedSketch,
+        Broadcast<TilerError>,
+        VecDeque<u64>,
+        Arc<[u64]>,
+    >,
 }
 
 impl std::fmt::Debug for AutoRescaleCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AutoRescaleCache")
-            .field("sketches_len", &self.sketches.len())
+            .field("sketches_len", &self.inner.len())
             .finish_non_exhaustive()
     }
 }
@@ -111,99 +76,64 @@ impl AutoRescaleCache {
 
     fn with_capacity(max_sketches: usize) -> Self {
         Self {
-            sketches: SyncMap::new(),
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            inflight: SyncMap::new(),
-            clear_epoch: AtomicU64::new(0),
-            publish_lock: std::sync::RwLock::new(VecDeque::new()),
-            budget: ByteBudget::new(max_sketches.max(1) as u64),
+            inner: VersionedSingleflightCache::with_state(
+                max_sketches.max(1) as u64,
+                u64::MAX,
+                VecDeque::new(),
+            ),
         }
     }
 
     pub fn clear(&self) {
-        let mut evicted = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
-        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
-        evicted.clear();
-        self.sketches.clear();
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        self.inflight.clear();
+        self.inner.clear_with(|evicted| evicted.clear());
     }
 
-    fn insert_if_epoch(
-        &self,
-        start_epoch: u64,
-        key: String,
-        sorted: Arc<Vec<f64>>,
-        source_ids: &[u64],
-    ) -> bool {
-        let evicted = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-        if self.clear_epoch.load(Ordering::Acquire) != start_epoch {
-            return false;
-        }
-        if !source_ids.is_empty() && source_ids.iter().any(|id| evicted.contains(id)) {
-            return false;
-        }
-        self.insert_bounded(key, sorted, source_ids);
-        true
-    }
-
-    /// Evict only cached rescale sketches whose key references any URI in `uris` (#1224).
+    /// Evict only cached rescale sketches (and detach active flights) whose key references any
+    /// URI in `uris` (#1224).
     pub fn evict_uris(&self, uris: &[&str]) {
         if uris.is_empty() {
             return;
         }
-        self.sketches
-            .retain(|k, _| !uris.iter().any(|u| k.contains(u)));
+        self.inner.evict_where(
+            |k, _| uris.iter().any(|u| k.contains(u)),
+            |k, _| uris.iter().any(|u| k.contains(u)),
+        );
     }
 
-    /// Evict cached rescale sketches sampled from any source in `source_ids`.
+    /// Evict cached rescale sketches and detach active flights sampled from any source in
+    /// `source_ids`.
     pub fn evict_sources(&self, source_ids: &[u64]) {
         if source_ids.is_empty() {
             return;
         }
-        let mut evicted = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
-        for &id in source_ids {
-            if let Some(pos) = evicted.iter().position(|&existing| existing == id) {
-                evicted.remove(pos);
-            } else if evicted.len() >= MAX_EVICTED_SOURCES {
-                evicted.pop_front();
+        self.inner.write_transaction(|txn| {
+            let evicted = txn.state_mut();
+            for &id in source_ids {
+                if let Some(pos) = evicted.iter().position(|&existing| existing == id) {
+                    evicted.remove(pos);
+                } else if evicted.len() >= MAX_EVICTED_SOURCES {
+                    evicted.pop_front();
+                }
+                evicted.push_back(id);
             }
-            evicted.push_back(id);
-        }
-        self.sketches
-            .retain(|_, v| !v.source_ids.iter().any(|id| source_ids.contains(id)));
+            txn.detach_flights_where(|_, flight_sources| {
+                flight_sources.iter().any(|id| source_ids.contains(id))
+            });
+            txn.remove_ready_where(|_, v| v.source_ids.iter().any(|id| source_ids.contains(id)));
+        });
     }
 
     /// Number of cached sketches.
     pub fn len(&self) -> usize {
-        self.sketches.len()
+        self.inner.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.sketches.is_empty()
+        self.inner.is_empty()
     }
 
     pub fn get_cached(&self, key: &str) -> Option<Arc<Vec<f64>>> {
-        self.sketches.with_value(key, |entry| {
-            self.budget.touch_hit(&entry.stamp);
-            Arc::clone(&entry.sorted)
-        })
-    }
-
-    fn insert_bounded(&self, key: String, sorted: Arc<Vec<f64>>, source_ids: &[u64]) {
-        let ts = self.budget.touch();
-        self.sketches.insert(
-            key,
-            CachedSketch {
-                sorted,
-                source_ids: source_ids.into(),
-                stamp: AtomicU64::new(ts),
-            },
-        );
-        if (self.sketches.len() as u64) > self.budget.max_bytes() {
-            let target = StampedMapEvictTarget::count_bounded(&self.sketches, |e| &e.stamp);
-            self.budget.evict_to_budget(&target);
-        }
+        self.inner.get_if(key, |entry| Some(Arc::clone(&entry.sorted)))
     }
 
     /// Return cached sketch for `key` or coalesce concurrent callers so `sample_fn` executes once.
@@ -235,88 +165,31 @@ impl AutoRescaleCache {
             return Ok(hit);
         }
 
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            loop {
-                if let Some(hit) = self.get_cached(&key) {
-                    return Ok(hit);
-                }
-                // Bind flight admission and `start_epoch` under `publish_lock.read()` so `clear()`
-                // (which holds `publish_lock.write()`) can never intervene between admitting the
-                // flight and snapshotting its epoch (#1663).
-                let (cell, is_owner, start_epoch) = {
-                    let _pub_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-                    let epoch = self.clear_epoch.load(Ordering::Acquire);
-                    let (cell, is_owner) = self.inflight.entry_or_insert_with(
-                        key.clone(),
-                        || {
-                            Arc::new(InFlightSlot {
-                                notify: tokio::sync::Notify::new(),
-                                result: std::sync::Mutex::new(None),
-                            })
-                        },
-                        |cell, inserted| (Arc::clone(cell), inserted),
-                    );
-                    (cell, is_owner, epoch)
-                };
-                if is_owner {
-                    let guard = InflightGuard {
-                        map: &self.inflight,
-                        key: key.clone(),
-                        cell: Arc::clone(&cell),
-                    };
-                    let res = sample_fn().await;
-                    return match res {
-                        Ok(mut vals) => {
-                            vals.retain(|v| v.is_finite());
-                            vals.sort_by(f64::total_cmp);
-                            let arc = Arc::new(vals);
-                            self.insert_if_epoch(start_epoch, key, Arc::clone(&arc), source_ids);
-                            guard.complete(Ok(Arc::clone(&arc)));
-                            Ok(arc)
-                        }
-                        Err(e) => {
-                            let shared = Arc::new(e);
-                            guard.complete(Err(Arc::clone(&shared)));
-                            Err(TilerError::Shared(shared))
-                        }
-                    };
-                } else {
-                    let notified = cell.notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-
-                    if let Some(res) = cell.result.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                    {
-                        return res.map_err(TilerError::Shared);
-                    }
-                    let still_same = self
-                        .inflight
-                        .with_value(&key, |c| Arc::ptr_eq(c, &cell))
-                        .unwrap_or(false);
-                    if still_same {
-                        let _upstream_wait = cogzilla_io::track_upstream_wait();
-                        notified.await;
-                    }
-                    if let Some(res) = cell.result.lock().unwrap_or_else(|e| e.into_inner()).clone()
-                    {
-                        return res.map_err(TilerError::Shared);
-                    }
-                    // Owner cancelled or cache cleared before result: retry.
-                }
-            }
-        }
-
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            let start_epoch = self.clear_epoch.load(Ordering::Acquire);
-            let mut vals = sample_fn().await?;
-            vals.retain(|v| v.is_finite());
-            vals.sort_by(f64::total_cmp);
-            let arc = Arc::new(vals);
-            self.insert_if_epoch(start_epoch, key, Arc::clone(&arc), source_ids);
-            Ok(arc)
-        }
+        let sources: Arc<[u64]> = Arc::from(source_ids);
+        let sources_for_sketch = Arc::clone(&sources);
+        self.inner
+            .get_or_try_broadcast(
+                key,
+                sources,
+                |_| 1,
+                |evicted, sketch| {
+                    sketch.source_ids.is_empty()
+                        || !sketch.source_ids.iter().any(|id| evicted.contains(id))
+                },
+                true,
+                || async move {
+                    let mut vals = sample_fn().await?;
+                    vals.retain(|v| v.is_finite());
+                    vals.sort_by(f64::total_cmp);
+                    Ok(CachedSketch {
+                        sorted: Arc::new(vals),
+                        source_ids: sources_for_sketch,
+                    })
+                },
+            )
+            .await
+            .map(|sketch| sketch.sorted)
+            .map_err(TilerError::Shared)
     }
 }
 
@@ -686,7 +559,7 @@ mod key_tests {
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     #[tokio::test]
@@ -814,6 +687,12 @@ mod tests {
 
         started.notified().await;
         cache.evict_sources(&[42]);
+        // Evict source 42 and then 257 additional distinct sources (aging 42 out of the
+        // 256-entry ring) — the detached flight must still be rejected by Arc::ptr_eq.
+        cache.evict_sources(&[42]);
+        for extra in 1000..1257u64 {
+            cache.evict_sources(&[extra]);
+        }
         release.notify_one();
 
         let v1 = h1.await.unwrap();
@@ -838,7 +717,14 @@ mod tests {
     fn byte_budget_evicts_cold_sketches_and_preserves_hot_sketches() {
         let cache = AutoRescaleCache::with_capacity(4);
         for name in ["s_a", "s_b", "s_c", "s_d"] {
-            cache.insert_bounded(name.into(), Arc::new(vec![1.0, 2.0]), &[]);
+            cache.inner.put(
+                name.into(),
+                CachedSketch {
+                    sorted: Arc::new(vec![1.0, 2.0]),
+                    source_ids: Arc::from([]),
+                },
+                1,
+            );
         }
         assert_eq!(cache.len(), 4);
 
@@ -846,7 +732,14 @@ mod tests {
         assert!(cache.get_cached("s_a").is_some());
 
         // Inserting s_e past capacity evicts cold s_b while preserving hot s_a and new s_e.
-        cache.insert_bounded("s_e".into(), Arc::new(vec![3.0, 4.0]), &[]);
+        cache.inner.put(
+            "s_e".into(),
+            CachedSketch {
+                sorted: Arc::new(vec![3.0, 4.0]),
+                source_ids: Arc::from([]),
+            },
+            1,
+        );
         assert!(cache.len() <= 4);
         assert!(cache.get_cached("s_b").is_none());
         assert!(cache.get_cached("s_a").is_some());
