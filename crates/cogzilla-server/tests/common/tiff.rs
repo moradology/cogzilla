@@ -20,6 +20,7 @@ pub struct GeoTiffBuilder {
     gdal_metadata: Option<String>,
     colormap: Option<Vec<u16>>,
     tiled: Option<(u32, u32)>,
+    rows_per_strip: Option<u32>,
     scale: Option<[f64; 3]>,
     tiepoints: Vec<f64>,
     geokeys: Vec<u16>,
@@ -48,6 +49,7 @@ impl GeoTiffBuilder {
             gdal_metadata: None,
             colormap: None,
             tiled: None,
+            rows_per_strip: None,
             scale: None,
             tiepoints: Vec::new(),
             geokeys: Vec::new(),
@@ -72,6 +74,7 @@ impl GeoTiffBuilder {
     pub fn gdal_metadata(mut self, s: impl Into<String>) -> Self { self.gdal_metadata = Some(s.into()); self }
     pub fn colormap(mut self, cm: Vec<u16>) -> Self { self.photometric = 3; self.colormap = Some(cm); self }
     pub fn tiled(mut self, tw: u32, th: u32) -> Self { self.tiled = Some((tw, th)); self }
+    pub fn rows_per_strip(mut self, rps: u32) -> Self { self.rows_per_strip = Some(rps); self }
     pub fn new_subfile_type(mut self, ty: u32) -> Self { self.new_subfile_type = Some(ty); self }
     pub fn overview(mut self, mut ovr: GeoTiffBuilder) -> Self {
         if ovr.new_subfile_type.is_none() {
@@ -221,7 +224,7 @@ impl GeoTiffBuilder {
             tags.push((323, 4, 1, u32_tag(th)));
             (324u16, 325u16)
         } else {
-            tags.push((278, 4, 1, u32_tag(self.height)));
+            tags.push((278, 4, 1, u32_tag(self.rows_per_strip.unwrap_or(self.height))));
             (273u16, 279u16)
         };
         let counts_bytes: Vec<u8> = if let Some(n) = self.repeat_block_count {
@@ -289,7 +292,8 @@ impl GeoTiffBuilder {
                 }
             } else {
                 for blk in &self.blocks {
-                    offs_bytes.extend_from_slice(&cur_block_off.to_le_bytes());
+                    let off = if blk.is_empty() { 0u32 } else { cur_block_off };
+                    offs_bytes.extend_from_slice(&off.to_le_bytes());
                     cur_block_off += blk.len() as u32;
                 }
             }
