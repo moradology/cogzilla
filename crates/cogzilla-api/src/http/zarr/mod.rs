@@ -462,3 +462,133 @@ mod tests_mod {
         }
     }
 }
+
+#[cfg(test)]
+pub(super) mod test_fixtures {
+    use super::query::ZarrQuery;
+    use serde_json::{Value, json};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) struct TempDirGuard(pub(super) PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(super) fn make_temp_dir(tag: &str) -> TempDirGuard {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla_zarr_test_{}_{}_{}",
+            std::process::id(),
+            tag,
+            id
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDirGuard(dir)
+    }
+
+    pub(super) fn parse_zarr_q(qs: &str) -> ZarrQuery {
+        let parsed = crate::http::query::parse_zarr_request(qs);
+        let crate::http::query::FamilyParams::Zarr(zp) = parsed.family else {
+            unreachable!()
+        };
+        ZarrQuery::from_parts(parsed.common, *zp)
+    }
+
+    pub(super) fn zarr_v3_array_meta(
+        shape: &[usize],
+        dtype: &str,
+        dims: &[&str],
+        fill: Value,
+        attrs: Value,
+    ) -> Value {
+        json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": shape,
+            "data_type": dtype,
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": shape}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": fill,
+            "dimension_names": dims,
+            "attributes": attrs
+        })
+    }
+
+    fn write_f64_le(path: &Path, vals: &[f64]) {
+        std::fs::write(path, vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    }
+
+    fn write_f32_le(path: &Path, vals: &[f32]) {
+        std::fs::write(path, vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    }
+
+    /// Write a consolidated EPSG:4326 Zarr v3 store on `(xs, ys)` with 2D `band` (`vals`).
+    pub(super) fn write_geo_zarr_v3_grid(dir: &Path, xs: &[f64], ys: &[f64], vals: &[f32]) -> String {
+        for sub in ["x/c", "y/c", "band/c/0"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let root = json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {"crs": "EPSG:4326"},
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    "x": zarr_v3_array_meta(&[xs.len()], "float64", &["x"], json!("NaN"), json!({})),
+                    "y": zarr_v3_array_meta(&[ys.len()], "float64", &["y"], json!("NaN"), json!({})),
+                    "band": zarr_v3_array_meta(&[ys.len(), xs.len()], "float32", &["y", "x"], json!("NaN"), json!({})),
+                }
+            }
+        });
+        std::fs::write(dir.join("zarr.json"), serde_json::to_vec(&root).unwrap()).unwrap();
+        write_f64_le(&dir.join("x/c/0"), xs);
+        write_f64_le(&dir.join("y/c/0"), ys);
+        write_f32_le(&dir.join("band/c/0/0"), vals);
+        dir.to_string_lossy().to_string()
+    }
+
+    /// Write a minimal 4×4 geographic (EPSG:4326) Zarr v3 store covering lon [0, 4], lat [0, 4].
+    pub(super) fn write_geo_zarr_v3(dir: &Path, vals: &[f32; 16]) -> String {
+        write_geo_zarr_v3_grid(dir, &[0.5, 1.5, 2.5, 3.5], &[3.5, 2.5, 1.5, 0.5], vals)
+    }
+
+    /// Write a minimal 2×4×4 (time, y, x) geographic Zarr v3 store for temporal_op tests.
+    pub(super) fn write_temporal_zarr_v3(dir: &Path) -> String {
+        for sub in ["time/c", "x/c", "y/c", "band/c/0/0"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let times: [i64; 2] = [0, 1];
+        let xs: [f64; 4] = [0.5, 1.5, 2.5, 3.5];
+        let ys: [f64; 4] = [3.5, 2.5, 1.5, 0.5];
+        let vals: Vec<f32> = (0..32).map(|i| i as f32).collect();
+        let root = json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {"crs": "EPSG:4326"},
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    "time": zarr_v3_array_meta(&[2], "int64", &["time"], json!(0), json!({"units": "days since 2024-01-01"})),
+                    "x": zarr_v3_array_meta(&[4], "float64", &["x"], json!("NaN"), json!({})),
+                    "y": zarr_v3_array_meta(&[4], "float64", &["y"], json!("NaN"), json!({})),
+                    "band": zarr_v3_array_meta(&[2, 4, 4], "float32", &["time", "y", "x"], json!("NaN"), json!({})),
+                }
+            }
+        });
+        std::fs::write(dir.join("zarr.json"), serde_json::to_vec(&root).unwrap()).unwrap();
+        std::fs::write(
+            dir.join("time/c/0"),
+            times.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        write_f64_le(&dir.join("x/c/0"), &xs);
+        write_f64_le(&dir.join("y/c/0"), &ys);
+        write_f32_le(&dir.join("band/c/0/0/0"), &vals);
+        dir.to_string_lossy().to_string()
+    }
+}

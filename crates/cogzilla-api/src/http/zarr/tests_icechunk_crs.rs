@@ -367,32 +367,20 @@ fn write_test_zarr_v3(
     }
     let write_json = |rel: &str, v: Value| std::fs::write(dir.join(rel), serde_json::to_vec(&v).unwrap()).unwrap();
     write_json("zarr.json", json!({"zarr_format": 3, "node_type": "group", "attributes": {}}));
-    write_json("gm/zarr.json", json!({
-        "zarr_format": 3, "node_type": "array", "shape": [], "data_type": "int32",
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-        "chunk_key_encoding": {"name": "default"},
-        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-        "fill_value": 0, "attributes": gm_attrs
-    }));
+    write_json("gm/zarr.json", super::test_fixtures::zarr_v3_array_meta(&[], "int32", &[], json!(0), gm_attrs));
     for (name, axis, vals, units) in [("x", "X", x_vals, x_units), ("y", "Y", y_vals, y_units)] {
         let mut attrs = serde_json::Map::from_iter([("axis".into(), json!(axis))]);
         if let Some(u) = units { attrs.insert("units".into(), json!(u)); }
-        write_json(&format!("{name}/zarr.json"), json!({
-            "zarr_format": 3, "node_type": "array", "shape": [vals.len()], "data_type": "float64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [vals.len()]}},
-            "chunk_key_encoding": {"name": "default"},
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "fill_value": 0.0, "dimension_names": [name], "attributes": attrs
-        }));
+        write_json(
+            &format!("{name}/zarr.json"),
+            super::test_fixtures::zarr_v3_array_meta(&[vals.len()], "float64", &[name], json!(0.0), Value::Object(attrs)),
+        );
         std::fs::write(dir.join(format!("{name}/c/0")), vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
     }
-    write_json("band/zarr.json", json!({
-        "zarr_format": 3, "node_type": "array", "shape": [y_vals.len(), x_vals.len()], "data_type": "float32",
-        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [y_vals.len(), x_vals.len()]}},
-        "chunk_key_encoding": {"name": "default"},
-        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-        "fill_value": "NaN", "dimension_names": ["y", "x"], "attributes": {"grid_mapping": "gm"}
-    }));
+    write_json(
+        "band/zarr.json",
+        super::test_fixtures::zarr_v3_array_meta(&[y_vals.len(), x_vals.len()], "float32", &["y", "x"], json!("NaN"), json!({"grid_mapping": "gm"})),
+    );
     std::fs::write(dir.join("band/c/0/0"), data.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
 }
 
