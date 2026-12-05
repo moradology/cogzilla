@@ -1261,6 +1261,55 @@ mod tests {
     }
 
     #[test]
+    fn hann_strips_sharing_one_weight_buffer_match_the_full_grid_blend() {
+        // Overlapping patches 8 and 10 px wide alternate within every 2-row strip, and the
+        // lower pair lies outside the top strips, so the one weight buffer is refilled per
+        // width and carried from strip to strip.
+        let patch = |i: usize, (px, py): (u32, u32), (w, h): (u32, u32)| StitchPatch {
+            patch_id: format!("p{i}"),
+            epsg: 32610,
+            affine: [10.0, 0.0, f64::from(px) * 10.0, 0.0, -10.0, -f64::from(py) * 10.0],
+            width: w,
+            height: h,
+            channels: 1,
+            data: (0..w * h).map(|k| (i * 100) as f32 + (k % w) as f32 + 10.0 * (k / w) as f32).collect(),
+            exact_i64: None,
+            valid_mask: None,
+        };
+        let patches = [
+            patch(0, (0, 0), (8, 6)),
+            patch(1, (6, 0), (10, 6)),
+            patch(2, (0, 4), (8, 8)),
+            patch(3, (6, 4), (10, 8)),
+        ];
+        let layout = compute_mosaic_layout(&patches).unwrap();
+        let (w, h) = (layout.width as usize, layout.height as usize);
+        assert_eq!((w, h), (16, 12));
+        // Reference: each pixel's Hann-weighted mean, with every weight computed afresh.
+        let mut full = vec![f32::NAN; w * h];
+        for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+            let (mut num, mut den) = (0.0f64, 0.0f64);
+            for (p, &(ox, oy)) in patches.iter().zip(&layout.offsets) {
+                let (pw, ph) = (p.width as usize, p.height as usize);
+                if (ox..ox + pw).contains(&x) && (oy..oy + ph).contains(&y) {
+                    let wt = hann_weight_1d(y - oy, ph) * hann_weight_1d(x - ox, pw);
+                    num += wt * f64::from(p.data[(y - oy) * pw + (x - ox)]);
+                    den += wt;
+                }
+            }
+            if den > 0.0 {
+                full[y * w + x] = (num / den) as f32;
+            }
+        }
+        let mut hann_wx = Vec::new();
+        let strips: Vec<f32> = (0..h)
+            .step_by(2)
+            .flat_map(|row| blend_strip(&patches, &layout, row, 2, BlendMode::Hann, f32::NAN, &mut hann_wx))
+            .collect();
+        assert_eq!(full.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), strips.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn center_crop_preserves_exact_discrete_class_ids() {
         let mut patches = Vec::new();
         for px in [0u32, 16u32] {
