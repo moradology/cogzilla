@@ -481,71 +481,33 @@ where
                 .map_err(|e| wrap_feature_error(idx, feat, e))
         })
         .collect::<Result<_, _>>()?;
-    let mut extras = Vec::with_capacity(n_feats);
-    if n_feats <= 1 {
-        for (idx, (mask, bbox)) in parsed.into_iter().enumerate() {
-            let (stats, extra) = compute(mask, bbox)
-                .await
-                .map_err(|e| wrap_feature_error(idx, &features[idx], e))?;
-            insert_feature_stats(&mut features[idx], stats);
-            extras.push(extra);
-        }
-    } else {
-        const MAX_FC_BUSY_RETRIES_PER_FEATURE: u8 = 2;
-        let compute = Arc::new(compute);
-        let upstream_tracker = cogzilla_tiler::deps::io::current_upstream_wait_tracker();
-        let mut set = tokio::task::JoinSet::new();
-        let mut pending: std::collections::VecDeque<(usize, u8)> =
-            (0..n_feats).map(|i| (i, 0u8)).collect();
-        let mut cur_max_workers = fc_worker_count(n_feats);
-        while !pending.is_empty() || !set.is_empty() {
-            while set.len() < cur_max_workers
-                && let Some((idx, retries)) = pending.pop_front()
-            {
-                let (mask, bbox) = parsed[idx].clone();
-                let compute_c = Arc::clone(&compute);
-                let tracker_c = upstream_tracker.clone();
-                let was_parallel = cur_max_workers > 1;
-                set.spawn(async move {
-                    let res = cogzilla_tiler::deps::io::maybe_scope_upstream_wait(
-                        tracker_c,
-                        compute_c(mask, bbox),
-                    )
-                    .await;
-                    (idx, retries, was_parallel, res)
-                });
+    let tracker = cogzilla_tiler::deps::io::current_upstream_wait_tracker();
+    let results = cogzilla_tiler::run_batch_with_busy_fallback(
+        n_feats,
+        fc_worker_count(n_feats),
+        move |idx| {
+            let (mask, bbox) = parsed[idx].clone();
+            let (fut, tracker) = (compute(mask, bbox), tracker.clone());
+            async move {
+                cogzilla_tiler::deps::io::maybe_scope_upstream_wait(tracker, fut)
+                    .await
+                    .map_err(|e| (Some(idx), e))
             }
-            let Some(joined) = set.join_next().await else {
-                break;
-            };
-            let (idx, retries, was_parallel, res) = joined
-                .map_err(|e| EngineError::BadRequest(format!("statistics worker failed: {e}")))?;
-            match res {
-                Ok((stats, extra)) => {
-                    insert_feature_stats(&mut features[idx], stats);
-                    extras.push(extra);
-                }
-                Err(EngineError::Work(cogzilla_tiler::deps::raster::WorkError::Busy { .. }))
-                    if !set.is_empty() && retries < MAX_FC_BUSY_RETRIES_PER_FEATURE =>
-                {
-                    // Sibling workers of this FeatureCollection are still active; throttle
-                    // parallelism and retry (bounded) once an active worker releases its lease (#1755).
-                    cur_max_workers = set.len().max(1);
-                    pending.push_front((idx, retries + 1));
-                }
-                Err(EngineError::Work(cogzilla_tiler::deps::raster::WorkError::Busy { .. }))
-                    if was_parallel && retries < MAX_FC_BUSY_RETRIES_PER_FEATURE =>
-                {
-                    // Sibling finished right before this Busy was joined; do one fresh serial
-                    // admission attempt before shedding with 503 (#1755).
-                    cur_max_workers = 1;
-                    pending.push_front((idx, retries + 1));
-                }
-                Err(e) => return Err(wrap_feature_error(idx, &features[idx], e)),
-            }
-        }
-    }
-    Ok(extras)
+        },
+        |(_, err)| err.is_work_busy(),
+        |msg| (None, EngineError::BadRequest(format!("statistics worker failed: {msg}"))),
+    )
+    .await
+    .map_err(|(idx, err)| if let Some(i) = idx { wrap_feature_error(i, &features[i], err) } else { err })?;
+
+    Ok(features
+        .iter_mut()
+        .zip(results)
+        .map(|(feat, (stats, extra))| {
+            insert_feature_stats(feat, stats);
+            extra
+        })
+        .collect())
 }
 
 async fn read_limited_body_with_limit_and_timeout<B>(
@@ -1049,13 +1011,12 @@ mod tests {
                 unit_square_feature(serde_json::json!(4), 4.0)
             ]
         });
-        let mut extras = run_feature_collection_stats(&mut multi, None, |_mask, bbox| async move {
+        let extras = run_feature_collection_stats(&mut multi, None, |_mask, bbox| async move {
             Ok((serde_json::json!({ "minx": bbox[0] }), bbox[0] as i32))
         })
         .await
         .unwrap();
-        extras.sort_unstable();
-        assert_eq!(extras, vec![0, 1, 3, 4]);
+        assert_eq!(extras, vec![1, 0, 3, 4]);
         assert_eq!(multi["features"][0]["properties"]["statistics"]["minx"], 1.0);
         assert_eq!(multi["features"][1]["properties"]["statistics"]["minx"], 0.0);
         assert_eq!(multi["features"][2]["properties"]["statistics"]["minx"], 3.0);

@@ -1290,6 +1290,81 @@ fn discover_s3_region_redirect(
         .filter(|s| is_valid_aws_region(s) && s != current_region)
 }
 
+async fn resolve_s3_dynamic_creds(
+    cfg: &S3Config,
+    dynamic_creds: Option<&Arc<DynamicCredsCache>>,
+    client: &reqwest::Client,
+) -> (Option<AwsCredentials>, Option<CredentialError>) {
+    if !cfg.no_sign_request
+        && !cfg.has_credentials()
+        && let Some(dc) = dynamic_creds
+    {
+        return match dc.resolve_dynamic_with_error(client).await {
+            Ok(creds) => (Some(creds), None),
+            Err(err) => (None, err),
+        };
+    }
+    (None, None)
+}
+
+fn s3_fetch_deadline(
+    limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
+) -> (Duration, tokio::time::Instant) {
+    let fetch_deadline = limiter
+        .map(|l| l.fetch_deadline())
+        .unwrap_or_else(|| Duration::from_secs(crate::limiter::DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS));
+    (fetch_deadline, tokio::time::Instant::now() + fetch_deadline)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_s3_auth_headers(
+    mut req: reqwest::RequestBuilder,
+    cfg: &S3Config,
+    resolved_dynamic: Option<&AwsCredentials>,
+    region: &str,
+    host: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    range_header: Option<&str>,
+    unsigned_requester_pays: bool,
+) -> reqwest::RequestBuilder {
+    let creds = if cfg.no_sign_request {
+        None
+    } else if cfg.has_credentials() {
+        Some((
+            cfg.access_key.as_str(),
+            cfg.secret_key.as_str(),
+            cfg.session_token.as_deref(),
+        ))
+    } else {
+        resolved_dynamic.map(|c| {
+            (
+                c.access_key.as_str(),
+                c.secret_key.as_str(),
+                c.session_token.as_deref(),
+            )
+        })
+    };
+    if let Some((access_key, secret_key, session_token)) = creds {
+        for (k, v) in sign_s3_get_with_query(&S3SignRequest {
+            access_key,
+            secret_key,
+            session_token,
+            region,
+            host,
+            canonical_uri,
+            canonical_query,
+            range_header,
+            requester_pays: cfg.requester_pays,
+        }) {
+            req = req.header(k, v);
+        }
+    } else if unsigned_requester_pays && cfg.requester_pays {
+        req = req.header("x-amz-request-payer", "requester");
+    }
+    req
+}
+
 /// Revalidate a cached S3 object using a 1-byte `Range: bytes=0-0` conditional GET
 /// (`If-None-Match` or `If-Modified-Since`). Returns `Ok(true)` if unchanged (`304` or matching
 /// `ETag`/`Last-Modified`), `Ok(false)` if modified, or `Err` on HTTP/transport failure.
@@ -1315,25 +1390,13 @@ pub(crate) async fn revalidate_s3_object(
         .get(&region_key)
         .unwrap_or_else(|| cfg.region.clone());
 
-    let fetch_deadline = limiter
-        .map(|l| l.fetch_deadline())
-        .unwrap_or_else(|| Duration::from_secs(crate::limiter::DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS));
-    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+    let (fetch_deadline, overall_deadline) = s3_fetch_deadline(limiter);
     let mut region_redirected = false;
     let mut attempt = 0u32;
 
     loop {
-        let (resolved_dynamic, fallback_error) = if !cfg.no_sign_request && !cfg.has_credentials() {
-            match dynamic_creds {
-                Some(dc) => match dc.resolve_dynamic_with_error(client).await {
-                    Ok(creds) => (Some(creds), None),
-                    Err(err) => (None, err),
-                },
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
+        let (resolved_dynamic, fallback_error) =
+            resolve_s3_dynamic_creds(cfg, dynamic_creds, client).await;
 
         let permit = match limiter {
             Some(l) => Some(l.acquire_until(overall_deadline).await?),
@@ -1345,82 +1408,38 @@ pub(crate) async fn revalidate_s3_object(
         }
 
         let (url, host, canonical_uri) = build_s3_endpoint(bucket, key, &region, cfg);
-        let range_header = Some("bytes=0-0");
+        let redacted_url = crate::error::redact_http_url(&url);
         let mut req = client.get(&url).header("Range", "bytes=0-0");
         if let Some(ref etag) = validator.etag {
             req = req.header("If-None-Match", etag);
         } else if let Some(ref lm) = validator.last_modified {
             req = req.header("If-Modified-Since", lm);
         }
+        req = apply_s3_auth_headers(
+            req,
+            cfg,
+            resolved_dynamic.as_ref(),
+            &region,
+            &host,
+            &canonical_uri,
+            "",
+            Some("bytes=0-0"),
+            true,
+        );
 
-        if !cfg.no_sign_request {
-            if cfg.has_credentials() {
-                for (k, v) in sign_s3_get(&S3SignRequest {
-                    access_key: &cfg.access_key,
-                    secret_key: &cfg.secret_key,
-                    session_token: cfg.session_token.as_deref(),
-                    region: &region,
-                    host: &host,
-                    canonical_uri: &canonical_uri,
-                    canonical_query: "",
-                    range_header,
-                    requester_pays: cfg.requester_pays,
-                }) {
-                    req = req.header(k, v);
-                }
-            } else if let Some(ref creds) = resolved_dynamic {
-                for (k, v) in sign_s3_get(&S3SignRequest {
-                    access_key: &creds.access_key,
-                    secret_key: &creds.secret_key,
-                    session_token: creds.session_token.as_deref(),
-                    region: &region,
-                    host: &host,
-                    canonical_uri: &canonical_uri,
-                    canonical_query: "",
-                    range_header,
-                    requester_pays: cfg.requester_pays,
-                }) {
-                    req = req.header(k, v);
-                }
-            } else if cfg.requester_pays {
-                req = req.header("x-amz-request-payer", "requester");
-            }
-        } else if cfg.requester_pays {
-            req = req.header("x-amz-request-payer", "requester");
-        }
-
-        let resp = match tokio::time::timeout_at(overall_deadline, req.send()).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                if let Some(p) = permit {
-                    if e.is_timeout() {
-                        p.on_throttle();
-                    } else {
-                        drop(p);
-                    }
-                }
-                if attempt < cfg.max_retries
-                    && is_retryable_transport_error(&e)
-                    && crate::retry::sleep_before_retry(
-                        retry_backoff_duration(attempt, None),
-                        overall_deadline,
-                    )
-                    .await
-                {
-                    attempt += 1;
-                    continue;
-                }
-                return Err(crate::error::io_error_from_reqwest(e));
-            }
-            Err(_) => {
-                if let Some(p) = permit {
-                    p.on_throttle();
-                }
-                return Err(crate::retry::deadline_exceeded_error(
-                    fetch_deadline,
-                    &crate::error::redact_http_url(&url),
-                ));
-            }
+        let Some((resp, permit)) = crate::retry::send_with_deadline(
+            req,
+            permit,
+            attempt,
+            cfg.max_retries,
+            fetch_deadline,
+            overall_deadline,
+            &redacted_url,
+        )
+        .await?
+        else {
+            attempt += 1;
+            continue;
         };
 
         let status = resp.status().as_u16();
@@ -1445,24 +1464,7 @@ pub(crate) async fn revalidate_s3_object(
                     last_modified: resp_lm.as_deref(),
                 },
             );
-            // Keep the origin `AimdPermit` across the bounded 206 body drain so a stalled body
-            // or cancelled caller never overshoots origin concurrency (#1666).
-            let drained_ok = if status == 206 && resp.content_length().is_some_and(|n| n <= 64) {
-                matches!(
-                    tokio::time::timeout_at(overall_deadline, resp.bytes()).await,
-                    Ok(Ok(_))
-                )
-            } else {
-                drop(resp);
-                true
-            };
-            if let Some(p) = permit {
-                if drained_ok {
-                    p.on_success();
-                } else {
-                    drop(p);
-                }
-            }
+            crate::retry::drain_revalidation_206(resp, status, overall_deadline, permit).await;
             return Ok(unchanged);
         }
 
@@ -1475,38 +1477,24 @@ pub(crate) async fn revalidate_s3_object(
             continue;
         }
 
-        if is_retryable_status(status) {
-            let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
-            let retry_after = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            // Drop the unread error response *before* releasing the origin permit and sleeping
-            // so a stalled 429/503 body never holds a connection past permit release (#1666).
-            drop(resp);
-            if let Some(p) = permit {
-                if crate::retry::is_throttle_response(status, has_retry_after) {
-                    p.on_throttle();
-                } else {
-                    drop(p);
-                }
-            }
-            if attempt < cfg.max_retries
-                && crate::retry::sleep_before_retry(
-                    retry_backoff_duration(attempt, retry_after),
-                    overall_deadline,
-                )
-                .await
-            {
-                attempt += 1;
-                continue;
-            }
+        if is_retryable_status(status)
+            && crate::retry::handle_retryable_status_response(
+                resp,
+                status,
+                permit,
+                attempt,
+                cfg.max_retries,
+                overall_deadline,
+            )
+            .await
+        {
+            attempt += 1;
+            continue;
         }
         return Err(attach_credential_diagnostic(
             IoError::HttpStatus {
                 status,
-                url: crate::error::redact_http_url(&url),
+                url: redacted_url,
             },
             fallback_error,
         ));
@@ -1556,22 +1544,9 @@ async fn list_s3_page(
         percent_encode_component(prefix)
     );
 
-    let (resolved_dynamic, fallback_error) = if !cfg.no_sign_request && !cfg.has_credentials() {
-        match dynamic_creds {
-            Some(dc) => match dc.resolve_dynamic_with_error(client).await {
-                Ok(creds) => (Some(creds), None),
-                Err(err) => (None, err),
-            },
-            None => (None, None),
-        }
-    } else {
-        (None, None)
-    };
-
-    let fetch_deadline = limiter
-        .map(|l| l.fetch_deadline())
-        .unwrap_or_else(|| Duration::from_secs(crate::limiter::DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS));
-    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+    let (resolved_dynamic, fallback_error) =
+        resolve_s3_dynamic_creds(cfg, dynamic_creds, client).await;
+    let (fetch_deadline, overall_deadline) = s3_fetch_deadline(limiter);
 
     let mut attempt = 0u32;
     let mut region_redirected = false;
@@ -1586,70 +1561,31 @@ async fn list_s3_page(
         }
         let (base_url, host, canonical_uri) = build_s3_endpoint(bucket, "", &region, cfg);
         let url = format!("{base_url}?{canonical_query}");
-        let mut req = client.get(&url);
-        if !cfg.no_sign_request {
-            if cfg.has_credentials() {
-                for (k, v) in sign_s3_get_with_query(&S3SignRequest {
-                    access_key: &cfg.access_key,
-                    secret_key: &cfg.secret_key,
-                    session_token: cfg.session_token.as_deref(),
-                    region: &region,
-                    host: &host,
-                    canonical_uri: &canonical_uri,
-                    canonical_query: &canonical_query,
-                    range_header: None,
-                    requester_pays: cfg.requester_pays,
-                }) {
-                    req = req.header(k, v);
-                }
-            } else if let Some(ref creds) = resolved_dynamic {
-                for (k, v) in sign_s3_get_with_query(&S3SignRequest {
-                    access_key: &creds.access_key,
-                    secret_key: &creds.secret_key,
-                    session_token: creds.session_token.as_deref(),
-                    region: &region,
-                    host: &host,
-                    canonical_uri: &canonical_uri,
-                    canonical_query: &canonical_query,
-                    range_header: None,
-                    requester_pays: cfg.requester_pays,
-                }) {
-                    req = req.header(k, v);
-                }
-            }
-        }
-        let resp = match tokio::time::timeout_at(overall_deadline, req.send()).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                if let Some(p) = permit {
-                    if e.is_timeout() {
-                        p.on_throttle();
-                    } else {
-                        drop(p);
-                    }
-                }
-                if is_retryable_transport_error(&e)
-                    && attempt < cfg.max_retries
-                    && crate::retry::sleep_before_retry(
-                        retry_backoff_duration(attempt, None),
-                        overall_deadline,
-                    )
-                    .await
-                {
-                    attempt += 1;
-                    continue;
-                }
-                return Err(crate::error::io_error_from_reqwest(e));
-            }
-            Err(_) => {
-                if let Some(p) = permit {
-                    p.on_throttle();
-                }
-                return Err(crate::retry::deadline_exceeded_error(
-                    fetch_deadline,
-                    &crate::error::redact_http_url(&url),
-                ));
-            }
+        let redacted_url = crate::error::redact_http_url(&url);
+        let req = apply_s3_auth_headers(
+            client.get(&url),
+            cfg,
+            resolved_dynamic.as_ref(),
+            &region,
+            &host,
+            &canonical_uri,
+            &canonical_query,
+            None,
+            false,
+        );
+        let Some((resp, permit)) = crate::retry::send_with_deadline(
+            req,
+            permit,
+            attempt,
+            cfg.max_retries,
+            fetch_deadline,
+            overall_deadline,
+            &redacted_url,
+        )
+        .await?
+        else {
+            attempt += 1;
+            continue;
         };
         let status = resp.status().as_u16();
         if let Some(new_region) =
@@ -1661,23 +1597,13 @@ async fn list_s3_page(
             continue;
         }
         if !resp.status().is_success() {
-            let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
-            let retry_after = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            if let Some(p) = permit {
-                if crate::retry::is_throttle_response(status, has_retry_after) {
-                    p.on_throttle();
-                } else {
-                    drop(p);
-                }
-            }
             if is_retryable_status(status)
-                && attempt < cfg.max_retries
-                && crate::retry::sleep_before_retry(
-                    retry_backoff_duration(attempt, retry_after),
+                && crate::retry::handle_retryable_status_response(
+                    resp,
+                    status,
+                    permit,
+                    attempt,
+                    cfg.max_retries,
                     overall_deadline,
                 )
                 .await
@@ -1688,7 +1614,7 @@ async fn list_s3_page(
             return Err(attach_credential_diagnostic(
                 IoError::HttpStatus {
                     status,
-                    url: crate::error::redact_http_url(&url),
+                    url: redacted_url,
                 },
                 fallback_error,
             ));
@@ -1707,7 +1633,7 @@ async fn list_s3_page(
                 }
                 return Err(crate::retry::deadline_exceeded_error(
                     fetch_deadline,
-                    &crate::error::redact_http_url(&url),
+                    &redacted_url,
                 ));
             }
         };
@@ -1747,27 +1673,15 @@ async fn fetch_s3_inner(
         .and_then(|v| v.etag.as_deref())
         .filter(|e| !e.trim_start().starts_with("W/"));
 
-    let fetch_deadline = limiter
-        .map(|l| l.fetch_deadline())
-        .unwrap_or_else(|| Duration::from_secs(crate::limiter::DEFAULT_UPSTREAM_FETCH_DEADLINE_SECS));
-    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+    let (fetch_deadline, overall_deadline) = s3_fetch_deadline(limiter);
     let mut region_redirected = false;
     let mut attempt = 0u32;
 
     loop {
         // Resolve dynamic credentials BEFORE acquiring an AimdLimiter permit so IMDSv2/ECS
         // metadata hops never consume upstream S3 concurrency slots.
-        let (resolved_dynamic, fallback_error) = if !cfg.no_sign_request && !cfg.has_credentials() {
-            match dynamic_creds {
-                Some(dc) => match dc.resolve_dynamic_with_error(client).await {
-                    Ok(creds) => (Some(creds), None),
-                    Err(err) => (None, err),
-                },
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
+        let (resolved_dynamic, fallback_error) =
+            resolve_s3_dynamic_creds(cfg, dynamic_creds, client).await;
 
         let permit = match limiter {
             Some(l) => Some(l.acquire_until(overall_deadline).await?),
@@ -1779,6 +1693,7 @@ async fn fetch_s3_inner(
         }
 
         let (url, host, canonical_uri) = build_s3_endpoint(bucket, key, &region, cfg);
+        let redacted_url = crate::error::redact_http_url(&url);
         let mut req = client.get(&url);
         if let Some(rng) = range_header {
             req = req.header("Range", rng);
@@ -1786,76 +1701,32 @@ async fn fetch_s3_inner(
         if let Some(etag) = strong_etag {
             req = req.header("If-Match", etag);
         }
-
         // Sign request using static config or pre-resolved dynamic ECS/IMDSv2 creds
-        if !cfg.no_sign_request {
-            if cfg.has_credentials() {
-                for (k, v) in sign_s3_get(&S3SignRequest {
-                    access_key: &cfg.access_key,
-                    secret_key: &cfg.secret_key,
-                    session_token: cfg.session_token.as_deref(),
-                    region: &region,
-                    host: &host,
-                    canonical_uri: &canonical_uri,
-                    canonical_query: "",
-                    range_header,
-                    requester_pays: cfg.requester_pays,
-                }) {
-                    req = req.header(k, v);
-                }
-            } else if let Some(ref creds) = resolved_dynamic {
-                for (k, v) in sign_s3_get(&S3SignRequest {
-                    access_key: &creds.access_key,
-                    secret_key: &creds.secret_key,
-                    session_token: creds.session_token.as_deref(),
-                    region: &region,
-                    host: &host,
-                    canonical_uri: &canonical_uri,
-                    canonical_query: "",
-                    range_header,
-                    requester_pays: cfg.requester_pays,
-                }) {
-                    req = req.header(k, v);
-                }
-            } else if cfg.requester_pays {
-                req = req.header("x-amz-request-payer", "requester");
-            }
-        } else if cfg.requester_pays {
-            req = req.header("x-amz-request-payer", "requester");
-        }
+        req = apply_s3_auth_headers(
+            req,
+            cfg,
+            resolved_dynamic.as_ref(),
+            &region,
+            &host,
+            &canonical_uri,
+            "",
+            range_header,
+            true,
+        );
 
-        let resp = match tokio::time::timeout_at(overall_deadline, req.send()).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                if let Some(p) = permit {
-                    if e.is_timeout() {
-                        p.on_throttle();
-                    } else {
-                        drop(p);
-                    }
-                }
-                if attempt < cfg.max_retries
-                    && is_retryable_transport_error(&e)
-                    && crate::retry::sleep_before_retry(
-                        retry_backoff_duration(attempt, None),
-                        overall_deadline,
-                    )
-                    .await
-                {
-                    attempt += 1;
-                    continue;
-                }
-                return Err(IoError::Http(e.without_url()));
-            }
-            Err(_) => {
-                if let Some(p) = permit {
-                    p.on_throttle();
-                }
-                return Err(crate::retry::deadline_exceeded_error(
-                    fetch_deadline,
-                    &crate::error::redact_http_url(&url),
-                ));
-            }
+        let Some((resp, permit)) = crate::retry::send_with_deadline(
+            req,
+            permit,
+            attempt,
+            cfg.max_retries,
+            fetch_deadline,
+            overall_deadline,
+            &redacted_url,
+        )
+        .await?
+        else {
+            attempt += 1;
+            continue;
         };
 
         let status = resp.status().as_u16();
@@ -1871,7 +1742,6 @@ async fn fetch_s3_inner(
             continue;
         }
 
-        let redacted_url = crate::error::redact_http_url(&url);
         let (resp_etag, resp_lm) = crate::retry::extract_reqwest_validators(&resp);
         let shape = crate::range_classify::parse_range_header_shape(range_header);
         let read_spec = crate::range_classify::ReadSpec {
@@ -1891,30 +1761,15 @@ async fn fetch_s3_inner(
             crate::range_classify::ReadDecision::Partial { total } => (true, total),
             crate::range_classify::ReadDecision::Full => (false, None),
             crate::range_classify::ReadDecision::Retryable => {
-                // Transient S3 retry (429 SlowDown, 500, 502, 503 ServiceUnavailable, 504).
-                // Only explicit throttling (429 or 503 with Retry-After) shrinks the per-origin AIMD limit.
-                let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
-                let retry_after = resp
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<u64>().ok());
-                // Drop the unread error response *before* releasing the origin permit and sleeping
-                // so a stalled 429/503 body never holds a connection past permit release (#1666).
-                drop(resp);
-                if let Some(p) = permit {
-                    if crate::retry::is_throttle_response(status, has_retry_after) {
-                        p.on_throttle();
-                    } else {
-                        drop(p);
-                    }
-                }
-                if attempt < cfg.max_retries
-                    && crate::retry::sleep_before_retry(
-                        retry_backoff_duration(attempt, retry_after),
-                        overall_deadline,
-                    )
-                    .await
+                if crate::retry::handle_retryable_status_response(
+                    resp,
+                    status,
+                    permit,
+                    attempt,
+                    cfg.max_retries,
+                    overall_deadline,
+                )
+                .await
                 {
                     attempt += 1;
                     continue;
@@ -1977,25 +1832,16 @@ async fn fetch_s3_inner(
                 return Err(IoError::RangeNotSupported { url: redacted_url });
             }
             Ok(Err(IoError::Http(e))) => {
-                if let Some(p) = permit {
-                    if e.is_timeout() {
-                        p.on_throttle();
-                    } else {
-                        drop(p);
-                    }
-                }
-                if attempt < cfg.max_retries
-                    && is_retryable_transport_error(&e)
-                    && crate::retry::sleep_before_retry(
-                        retry_backoff_duration(attempt, None),
-                        overall_deadline,
-                    )
-                    .await
-                {
-                    attempt += 1;
-                    continue;
-                }
-                return Err(IoError::Http(e.without_url()));
+                crate::retry::handle_transport_error(
+                    e,
+                    permit,
+                    attempt,
+                    cfg.max_retries,
+                    overall_deadline,
+                )
+                .await?;
+                attempt += 1;
+                continue;
             }
             Ok(Err(e)) => return Err(e),
             Err(_) => {

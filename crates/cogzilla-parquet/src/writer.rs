@@ -556,33 +556,92 @@ fn emit_data_page(
     })
 }
 
-fn write_f64_chunk(
+fn encode_nullable_def_levels<T>(values: &[Option<T>], nullable: bool, raw: &mut Vec<u8>) {
+    if nullable {
+        let present: Vec<bool> = values.iter().map(Option::is_some).collect();
+        encode_def_levels_bitwidth1(&present, raw);
+    }
+}
+
+fn required_null_err(type_name: &str) -> ParquetError {
+    ParquetError::Format(format!("null value in REQUIRED {type_name} column"))
+}
+
+fn write_int_chunk<T: Copy + Ord, const N: usize>(
     file: &mut Vec<u8>,
     leaf: usize,
-    values: &[Option<f64>],
+    values: &[Option<T>],
     nullable: bool,
     options: &ParquetWriterOptions,
+    type_name: &str,
+    to_le: fn(T) -> [u8; N],
+) -> Result<WrittenChunk, ParquetError> {
+    let mut raw = Vec::new();
+    let mut null_count = 0i64;
+    let mut min_v: Option<T> = None;
+    let mut max_v: Option<T> = None;
+    encode_nullable_def_levels(values, nullable, &mut raw);
+    for &opt in values {
+        match opt {
+            Some(v) => {
+                raw.extend_from_slice(&to_le(v));
+                min_v = Some(min_v.map_or(v, |m| m.min(v)));
+                max_v = Some(max_v.map_or(v, |m| m.max(v)));
+            }
+            None => {
+                if !nullable {
+                    return Err(required_null_err(type_name));
+                }
+                null_count += 1;
+            }
+        }
+    }
+    emit_data_page(
+        file,
+        leaf,
+        values.len(),
+        &raw,
+        options,
+        PageStats {
+            null_count,
+            nan_count: None,
+            min_value: min_v.map(|v| to_le(v).to_vec()),
+            max_value: max_v.map(|v| to_le(v).to_vec()),
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_float_chunk<T: Copy, const N: usize>(
+    file: &mut Vec<u8>,
+    leaf: usize,
+    values: &[Option<T>],
+    nullable: bool,
+    options: &ParquetWriterOptions,
+    type_name: &str,
+    to_le: fn(T) -> [u8; N],
+    is_finite: fn(T) -> bool,
+    is_nan: fn(T) -> bool,
+    min_fn: fn(T, T) -> T,
+    max_fn: fn(T, T) -> T,
 ) -> Result<WrittenChunk, ParquetError> {
     let mut raw = Vec::new();
     let mut null_count = 0i64;
     let mut nan_count = 0i64;
-    let mut min_v: Option<f64> = None;
-    let mut max_v: Option<f64> = None;
+    let mut min_v: Option<T> = None;
+    let mut max_v: Option<T> = None;
     let mut saw_non_finite = false;
 
-    if nullable {
-        let present: Vec<bool> = values.iter().map(Option::is_some).collect();
-        encode_def_levels_bitwidth1(&present, &mut raw);
-    }
+    encode_nullable_def_levels(values, nullable, &mut raw);
     for &opt in values {
         match opt {
             Some(v) => {
-                raw.extend_from_slice(&v.to_le_bytes());
-                if v.is_finite() {
-                    min_v = Some(min_v.map_or(v, |m| m.min(v)));
-                    max_v = Some(max_v.map_or(v, |m| m.max(v)));
+                raw.extend_from_slice(&to_le(v));
+                if is_finite(v) {
+                    min_v = Some(min_v.map_or(v, |m| min_fn(m, v)));
+                    max_v = Some(max_v.map_or(v, |m| max_fn(m, v)));
                 } else {
-                    if v.is_nan() {
+                    if is_nan(v) {
                         nan_count += 1;
                     }
                     saw_non_finite = true;
@@ -590,9 +649,7 @@ fn write_f64_chunk(
             }
             None => {
                 if !nullable {
-                    return Err(ParquetError::Format(
-                        "null value in REQUIRED f64 column".into(),
-                    ));
+                    return Err(required_null_err(type_name));
                 }
                 null_count += 1;
             }
@@ -602,8 +659,8 @@ fn write_f64_chunk(
         (None, None)
     } else {
         (
-            min_v.map(|v| v.to_le_bytes().to_vec()),
-            max_v.map(|v| v.to_le_bytes().to_vec()),
+            min_v.map(|v| to_le(v).to_vec()),
+            max_v.map(|v| to_le(v).to_vec()),
         )
     };
     emit_data_page(
@@ -621,6 +678,73 @@ fn write_f64_chunk(
     )
 }
 
+fn write_bytes_chunk<T: AsRef<[u8]>>(
+    file: &mut Vec<u8>,
+    leaf: usize,
+    values: &[Option<T>],
+    nullable: bool,
+    options: &ParquetWriterOptions,
+    type_name: &str,
+) -> Result<WrittenChunk, ParquetError> {
+    let mut raw = Vec::new();
+    let mut null_count = 0i64;
+    let mut min_v: Option<&[u8]> = None;
+    let mut max_v: Option<&[u8]> = None;
+    encode_nullable_def_levels(values, nullable, &mut raw);
+    for opt in values {
+        match opt {
+            Some(v) => {
+                let b = v.as_ref();
+                raw.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                raw.extend_from_slice(b);
+                min_v = Some(min_v.map_or(b, |m| m.min(b)));
+                max_v = Some(max_v.map_or(b, |m| m.max(b)));
+            }
+            None => {
+                if !nullable {
+                    return Err(required_null_err(type_name));
+                }
+                null_count += 1;
+            }
+        }
+    }
+    emit_data_page(
+        file,
+        leaf,
+        values.len(),
+        &raw,
+        options,
+        PageStats {
+            null_count,
+            nan_count: None,
+            min_value: min_v.map(|b| b.to_vec()),
+            max_value: max_v.map(|b| b.to_vec()),
+        },
+    )
+}
+
+fn write_f64_chunk(
+    file: &mut Vec<u8>,
+    leaf: usize,
+    values: &[Option<f64>],
+    nullable: bool,
+    options: &ParquetWriterOptions,
+) -> Result<WrittenChunk, ParquetError> {
+    write_float_chunk(
+        file,
+        leaf,
+        values,
+        nullable,
+        options,
+        "f64",
+        f64::to_le_bytes,
+        f64::is_finite,
+        f64::is_nan,
+        f64::min,
+        f64::max,
+    )
+}
+
 fn write_scalar_chunk(
     file: &mut Vec<u8>,
     leaf: usize,
@@ -629,17 +753,12 @@ fn write_scalar_chunk(
     nullable: bool,
     options: &ParquetWriterOptions,
 ) -> Result<WrittenChunk, ParquetError> {
-    let n = range.len();
-    let mut raw = Vec::new();
-    let mut null_count = 0i64;
-
     match data {
         WriteColumnData::Bool(vals) => {
             let slice = &vals[range];
-            if nullable {
-                let present: Vec<bool> = slice.iter().map(Option::is_some).collect();
-                encode_def_levels_bitwidth1(&present, &mut raw);
-            }
+            let mut raw = Vec::new();
+            let mut null_count = 0i64;
+            encode_nullable_def_levels(slice, nullable, &mut raw);
             let mut bit_idx = 0usize;
             let mut cur_byte = 0u8;
             let mut min_v: Option<bool> = None;
@@ -660,9 +779,7 @@ fn write_scalar_chunk(
                     }
                     None => {
                         if !nullable {
-                            return Err(ParquetError::Format(
-                                "null value in REQUIRED bool column".into(),
-                            ));
+                            return Err(required_null_err("bool"));
                         }
                         null_count += 1;
                     }
@@ -674,7 +791,7 @@ fn write_scalar_chunk(
             emit_data_page(
                 file,
                 leaf,
-                n,
+                slice.len(),
                 &raw,
                 options,
                 PageStats {
@@ -686,222 +803,32 @@ fn write_scalar_chunk(
             )
         }
         WriteColumnData::Int32(vals) => {
-            let slice = &vals[range];
-            if nullable {
-                let present: Vec<bool> = slice.iter().map(Option::is_some).collect();
-                encode_def_levels_bitwidth1(&present, &mut raw);
-            }
-            let mut min_v: Option<i32> = None;
-            let mut max_v: Option<i32> = None;
-            for &opt in slice {
-                match opt {
-                    Some(v) => {
-                        raw.extend_from_slice(&v.to_le_bytes());
-                        min_v = Some(min_v.map_or(v, |m| m.min(v)));
-                        max_v = Some(max_v.map_or(v, |m| m.max(v)));
-                    }
-                    None => {
-                        if !nullable {
-                            return Err(ParquetError::Format(
-                                "null value in REQUIRED i32 column".into(),
-                            ));
-                        }
-                        null_count += 1;
-                    }
-                }
-            }
-            emit_data_page(
-                file,
-                leaf,
-                n,
-                &raw,
-                options,
-                PageStats {
-                    null_count,
-                    nan_count: None,
-                    min_value: min_v.map(|v| v.to_le_bytes().to_vec()),
-                    max_value: max_v.map(|v| v.to_le_bytes().to_vec()),
-                },
-            )
+            write_int_chunk(file, leaf, &vals[range], nullable, options, "i32", i32::to_le_bytes)
         }
         WriteColumnData::Int64(vals) => {
-            let slice = &vals[range];
-            if nullable {
-                let present: Vec<bool> = slice.iter().map(Option::is_some).collect();
-                encode_def_levels_bitwidth1(&present, &mut raw);
-            }
-            let mut min_v: Option<i64> = None;
-            let mut max_v: Option<i64> = None;
-            for &opt in slice {
-                match opt {
-                    Some(v) => {
-                        raw.extend_from_slice(&v.to_le_bytes());
-                        min_v = Some(min_v.map_or(v, |m| m.min(v)));
-                        max_v = Some(max_v.map_or(v, |m| m.max(v)));
-                    }
-                    None => {
-                        if !nullable {
-                            return Err(ParquetError::Format(
-                                "null value in REQUIRED i64 column".into(),
-                            ));
-                        }
-                        null_count += 1;
-                    }
-                }
-            }
-            emit_data_page(
-                file,
-                leaf,
-                n,
-                &raw,
-                options,
-                PageStats {
-                    null_count,
-                    nan_count: None,
-                    min_value: min_v.map(|v| v.to_le_bytes().to_vec()),
-                    max_value: max_v.map(|v| v.to_le_bytes().to_vec()),
-                },
-            )
+            write_int_chunk(file, leaf, &vals[range], nullable, options, "i64", i64::to_le_bytes)
         }
-        WriteColumnData::Float32(vals) => {
-            let slice = &vals[range];
-            if nullable {
-                let present: Vec<bool> = slice.iter().map(Option::is_some).collect();
-                encode_def_levels_bitwidth1(&present, &mut raw);
-            }
-            let mut min_v: Option<f32> = None;
-            let mut max_v: Option<f32> = None;
-            let mut nan_count = 0i64;
-            let mut saw_non_finite = false;
-            for &opt in slice {
-                match opt {
-                    Some(v) => {
-                        raw.extend_from_slice(&v.to_le_bytes());
-                        if v.is_finite() {
-                            min_v = Some(min_v.map_or(v, |m| m.min(v)));
-                            max_v = Some(max_v.map_or(v, |m| m.max(v)));
-                        } else {
-                            if v.is_nan() {
-                                nan_count += 1;
-                            }
-                            saw_non_finite = true;
-                        }
-                    }
-                    None => {
-                        if !nullable {
-                            return Err(ParquetError::Format(
-                                "null value in REQUIRED f32 column".into(),
-                            ));
-                        }
-                        null_count += 1;
-                    }
-                }
-            }
-            let (min_b, max_b) = if saw_non_finite {
-                (None, None)
-            } else {
-                (
-                    min_v.map(|v| v.to_le_bytes().to_vec()),
-                    max_v.map(|v| v.to_le_bytes().to_vec()),
-                )
-            };
-            emit_data_page(
-                file,
-                leaf,
-                n,
-                &raw,
-                options,
-                PageStats {
-                    null_count,
-                    nan_count: Some(nan_count),
-                    min_value: min_b,
-                    max_value: max_b,
-                },
-            )
-        }
+        WriteColumnData::Float32(vals) => write_float_chunk(
+            file,
+            leaf,
+            &vals[range],
+            nullable,
+            options,
+            "f32",
+            f32::to_le_bytes,
+            f32::is_finite,
+            f32::is_nan,
+            f32::min,
+            f32::max,
+        ),
         WriteColumnData::Float64(vals) => {
             write_f64_chunk(file, leaf, &vals[range], nullable, options)
         }
         WriteColumnData::Utf8(vals) => {
-            let slice = &vals[range];
-            if nullable {
-                let present: Vec<bool> = slice.iter().map(Option::is_some).collect();
-                encode_def_levels_bitwidth1(&present, &mut raw);
-            }
-            let mut min_v: Option<&str> = None;
-            let mut max_v: Option<&str> = None;
-            for opt in slice {
-                match opt {
-                    Some(s) => {
-                        let b = s.as_bytes();
-                        raw.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                        raw.extend_from_slice(b);
-                        min_v = Some(min_v.map_or(s.as_str(), |m| m.min(s.as_str())));
-                        max_v = Some(max_v.map_or(s.as_str(), |m| m.max(s.as_str())));
-                    }
-                    None => {
-                        if !nullable {
-                            return Err(ParquetError::Format(
-                                "null value in REQUIRED utf8 column".into(),
-                            ));
-                        }
-                        null_count += 1;
-                    }
-                }
-            }
-            emit_data_page(
-                file,
-                leaf,
-                n,
-                &raw,
-                options,
-                PageStats {
-                    null_count,
-                    nan_count: None,
-                    min_value: min_v.map(|s| s.as_bytes().to_vec()),
-                    max_value: max_v.map(|s| s.as_bytes().to_vec()),
-                },
-            )
+            write_bytes_chunk(file, leaf, &vals[range], nullable, options, "utf8")
         }
         WriteColumnData::Binary(vals) => {
-            let slice = &vals[range];
-            if nullable {
-                let present: Vec<bool> = slice.iter().map(Option::is_some).collect();
-                encode_def_levels_bitwidth1(&present, &mut raw);
-            }
-            let mut min_v: Option<&[u8]> = None;
-            let mut max_v: Option<&[u8]> = None;
-            for opt in slice {
-                match opt {
-                    Some(b) => {
-                        raw.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                        raw.extend_from_slice(b);
-                        min_v = Some(min_v.map_or(b.as_slice(), |m| m.min(b.as_slice())));
-                        max_v = Some(max_v.map_or(b.as_slice(), |m| m.max(b.as_slice())));
-                    }
-                    None => {
-                        if !nullable {
-                            return Err(ParquetError::Format(
-                                "null value in REQUIRED binary column".into(),
-                            ));
-                        }
-                        null_count += 1;
-                    }
-                }
-            }
-            emit_data_page(
-                file,
-                leaf,
-                n,
-                &raw,
-                options,
-                PageStats {
-                    null_count,
-                    nan_count: None,
-                    min_value: min_v.map(|b| b.to_vec()),
-                    max_value: max_v.map(|b| b.to_vec()),
-                },
-            )
+            write_bytes_chunk(file, leaf, &vals[range], nullable, options, "binary")
         }
         WriteColumnData::BboxStruct(_) => unreachable!("handled by caller"),
     }

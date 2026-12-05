@@ -185,15 +185,9 @@ pub fn load_stitch_patches(
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("patch");
-            if stem.ends_with(".mask") {
+            let Some(base_id) = filter_patch_stem(stem, modality_filter) else {
                 continue;
-            }
-            if let Some(mf) = modality_filter
-                && !stem.ends_with(&format!(".{mf}"))
-            {
-                continue;
-            }
-            let base_id = stem.split('.').next().unwrap_or(stem);
+            };
             let sidecar = load_optional_sidecar(&input.join(format!("{base_id}.json")));
             let raw = std::fs::read(&path)?;
             patches.push(decode_patch_safetensors(base_id, &raw, sidecar.as_ref(), tensor_name)?);
@@ -201,6 +195,18 @@ pub fn load_stitch_patches(
     }
 
     Ok(patches)
+}
+
+fn filter_patch_stem<'a>(stem: &'a str, modality_filter: Option<&str>) -> Option<&'a str> {
+    if stem.ends_with(".mask") {
+        return None;
+    }
+    if let Some(mf) = modality_filter
+        && !stem.strip_suffix(mf).is_some_and(|s| s.ends_with('.'))
+    {
+        return None;
+    }
+    Some(stem.split('.').next().unwrap_or(stem))
 }
 
 fn load_optional_sidecar(path: &Path) -> Option<Value> {
@@ -224,16 +230,10 @@ fn load_patches_from_tar_bytes(
                 jsons.insert(stem.to_string(), v);
             }
         } else if let Some(stem) = name.strip_suffix(".safetensors") {
-            if stem.ends_with(".mask") {
+            let Some(base) = filter_patch_stem(stem, modality_filter) else {
                 continue;
-            }
-            if let Some(mf) = modality_filter
-                && !stem.ends_with(&format!(".{mf}"))
-            {
-                continue;
-            }
-            let base = stem.split('.').next().unwrap_or(stem).to_string();
-            tensors.push((base, name, data));
+            };
+            tensors.push((base.to_string(), name, data));
         }
     }
 
@@ -266,31 +266,21 @@ fn decode_patch_safetensors(
             })?
     };
 
-    let (channels, height, width) = match shape.as_slice() {
-        [c, h, w] => {
-            let h_u32 = u32::try_from(*h).map_err(|_| {
-                MlError::InvalidArgument(format!("patch {patch_id} height {h} exceeds u32::MAX"))
-            })?;
-            let w_u32 = u32::try_from(*w).map_err(|_| {
-                MlError::InvalidArgument(format!("patch {patch_id} width {w} exceeds u32::MAX"))
-            })?;
-            (*c, h_u32, w_u32)
-        }
-        [h, w] => {
-            let h_u32 = u32::try_from(*h).map_err(|_| {
-                MlError::InvalidArgument(format!("patch {patch_id} height {h} exceeds u32::MAX"))
-            })?;
-            let w_u32 = u32::try_from(*w).map_err(|_| {
-                MlError::InvalidArgument(format!("patch {patch_id} width {w} exceeds u32::MAX"))
-            })?;
-            (1usize, h_u32, w_u32)
-        }
+    let (channels, h, w) = match shape.as_slice() {
+        [c, h, w] => (*c, *h, *w),
+        [h, w] => (1usize, *h, *w),
         other => {
             return Err(MlError::InvalidArgument(format!(
                 "unsupported tensor shape {other:?} in {patch_id} (expected [C,H,W] or [H,W])"
             )));
         }
     };
+    let height = u32::try_from(h).map_err(|_| {
+        MlError::InvalidArgument(format!("patch {patch_id} height {h} exceeds u32::MAX"))
+    })?;
+    let width = u32::try_from(w).map_err(|_| {
+        MlError::InvalidArgument(format!("patch {patch_id} width {w} exceeds u32::MAX"))
+    })?;
 
     let data = decode_bytes_to_f32(*dtype, bytes)?;
     let exact_i64 = decode_bytes_to_i64(*dtype, bytes, patch_id)?;
@@ -360,7 +350,7 @@ fn decode_patch_safetensors(
     Ok(patch)
 }
 
-fn decode_bytes_to_f32(dtype: SafeTensorDtype, bytes: &[u8]) -> Result<Vec<f32>, MlError> {
+fn validate_tensor_bytes(dtype: SafeTensorDtype, bytes: &[u8]) -> Result<(), MlError> {
     let w = dtype.byte_width();
     if w == 0 || !bytes.len().is_multiple_of(w) {
         return Err(MlError::InvalidArgument(format!(
@@ -368,66 +358,33 @@ fn decode_bytes_to_f32(dtype: SafeTensorDtype, bytes: &[u8]) -> Result<Vec<f32>,
             bytes.len()
         )));
     }
-    let n = bytes.len() / w;
-    let mut out = Vec::with_capacity(n);
-    match dtype {
-        SafeTensorDtype::F32 => {
-            for c in bytes.chunks_exact(4) {
-                out.push(f32::from_le_bytes(c.try_into().unwrap()));
-            }
-        }
-        SafeTensorDtype::F64 => {
-            for c in bytes.chunks_exact(8) {
-                out.push(f64::from_le_bytes(c.try_into().unwrap()) as f32);
-            }
-        }
-        SafeTensorDtype::U8 | SafeTensorDtype::Bool => {
-            for &b in bytes {
-                out.push(f32::from(b));
-            }
-        }
-        SafeTensorDtype::I8 => {
-            for &b in bytes {
-                out.push(f32::from(b as i8));
-            }
-        }
-        SafeTensorDtype::U16 => {
-            for c in bytes.chunks_exact(2) {
-                out.push(f32::from(u16::from_le_bytes(c.try_into().unwrap())));
-            }
-        }
-        SafeTensorDtype::I16 => {
-            for c in bytes.chunks_exact(2) {
-                out.push(f32::from(i16::from_le_bytes(c.try_into().unwrap())));
-            }
-        }
-        SafeTensorDtype::U32 => {
-            for c in bytes.chunks_exact(4) {
-                out.push(u32::from_le_bytes(c.try_into().unwrap()) as f32);
-            }
-        }
-        SafeTensorDtype::I32 => {
-            for c in bytes.chunks_exact(4) {
-                out.push(i32::from_le_bytes(c.try_into().unwrap()) as f32);
-            }
-        }
-        SafeTensorDtype::U64 => {
-            for c in bytes.chunks_exact(8) {
-                out.push(u64::from_le_bytes(c.try_into().unwrap()) as f32);
-            }
-        }
-        SafeTensorDtype::I64 => {
-            for c in bytes.chunks_exact(8) {
-                out.push(i64::from_le_bytes(c.try_into().unwrap()) as f32);
-            }
-        }
+    Ok(())
+}
+
+#[inline]
+fn decode_chunks<const N: usize, T>(bytes: &[u8], f: impl Fn([u8; N]) -> T) -> Vec<T> {
+    bytes.as_chunks::<N>().0.iter().copied().map(f).collect()
+}
+
+fn decode_bytes_to_f32(dtype: SafeTensorDtype, bytes: &[u8]) -> Result<Vec<f32>, MlError> {
+    validate_tensor_bytes(dtype, bytes)?;
+    Ok(match dtype {
+        SafeTensorDtype::F32 => decode_chunks(bytes, f32::from_le_bytes),
+        SafeTensorDtype::F64 => decode_chunks(bytes, |c| f64::from_le_bytes(c) as f32),
+        SafeTensorDtype::U8 | SafeTensorDtype::Bool => bytes.iter().map(|&b| f32::from(b)).collect(),
+        SafeTensorDtype::I8 => bytes.iter().map(|&b| f32::from(b as i8)).collect(),
+        SafeTensorDtype::U16 => decode_chunks(bytes, |c| f32::from(u16::from_le_bytes(c))),
+        SafeTensorDtype::I16 => decode_chunks(bytes, |c| f32::from(i16::from_le_bytes(c))),
+        SafeTensorDtype::U32 => decode_chunks(bytes, |c| u32::from_le_bytes(c) as f32),
+        SafeTensorDtype::I32 => decode_chunks(bytes, |c| i32::from_le_bytes(c) as f32),
+        SafeTensorDtype::U64 => decode_chunks(bytes, |c| u64::from_le_bytes(c) as f32),
+        SafeTensorDtype::I64 => decode_chunks(bytes, |c| i64::from_le_bytes(c) as f32),
         SafeTensorDtype::F16 => {
             return Err(MlError::InvalidArgument(
                 "F16 stitch decoding is not yet supported".into(),
             ));
         }
-    }
-    Ok(out)
+    })
 }
 
 fn decode_bytes_to_i64(
@@ -435,68 +392,30 @@ fn decode_bytes_to_i64(
     bytes: &[u8],
     patch_id: &str,
 ) -> Result<Option<Vec<i64>>, MlError> {
-    let w = dtype.byte_width();
-    if w == 0 || !bytes.len().is_multiple_of(w) {
-        return Err(MlError::InvalidArgument(format!(
-            "tensor byte length {} is not a multiple of element width {w} for {dtype:?}",
-            bytes.len()
-        )));
-    }
-    let n = bytes.len() / w;
-    let out = match dtype {
+    validate_tensor_bytes(dtype, bytes)?;
+    Ok(Some(match dtype {
         SafeTensorDtype::F32 | SafeTensorDtype::F64 | SafeTensorDtype::F16 => return Ok(None),
         SafeTensorDtype::U8 | SafeTensorDtype::Bool => bytes.iter().map(|&b| i64::from(b)).collect(),
         SafeTensorDtype::I8 => bytes.iter().map(|&b| i64::from(b as i8)).collect(),
-        SafeTensorDtype::U16 => {
-            let mut v = Vec::with_capacity(n);
-            for c in bytes.chunks_exact(2) {
-                v.push(i64::from(u16::from_le_bytes(c.try_into().unwrap())));
-            }
-            v
-        }
-        SafeTensorDtype::I16 => {
-            let mut v = Vec::with_capacity(n);
-            for c in bytes.chunks_exact(2) {
-                v.push(i64::from(i16::from_le_bytes(c.try_into().unwrap())));
-            }
-            v
-        }
-        SafeTensorDtype::U32 => {
-            let mut v = Vec::with_capacity(n);
-            for c in bytes.chunks_exact(4) {
-                v.push(i64::from(u32::from_le_bytes(c.try_into().unwrap())));
-            }
-            v
-        }
-        SafeTensorDtype::I32 => {
-            let mut v = Vec::with_capacity(n);
-            for c in bytes.chunks_exact(4) {
-                v.push(i64::from(i32::from_le_bytes(c.try_into().unwrap())));
-            }
-            v
-        }
-        SafeTensorDtype::I64 => {
-            let mut v = Vec::with_capacity(n);
-            for c in bytes.chunks_exact(8) {
-                v.push(i64::from_le_bytes(c.try_into().unwrap()));
-            }
-            v
-        }
-        SafeTensorDtype::U64 => {
-            let mut v = Vec::with_capacity(n);
-            for c in bytes.chunks_exact(8) {
-                let raw = u64::from_le_bytes(c.try_into().unwrap());
-                let val = i64::try_from(raw).map_err(|_| {
+        SafeTensorDtype::U16 => decode_chunks(bytes, |c| i64::from(u16::from_le_bytes(c))),
+        SafeTensorDtype::I16 => decode_chunks(bytes, |c| i64::from(i16::from_le_bytes(c))),
+        SafeTensorDtype::U32 => decode_chunks(bytes, |c| i64::from(u32::from_le_bytes(c))),
+        SafeTensorDtype::I32 => decode_chunks(bytes, |c| i64::from(i32::from_le_bytes(c))),
+        SafeTensorDtype::I64 => decode_chunks(bytes, i64::from_le_bytes),
+        SafeTensorDtype::U64 => bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| {
+                let raw = u64::from_le_bytes(c);
+                i64::try_from(raw).map_err(|_| {
                     MlError::InvalidArgument(format!(
                         "patch {patch_id:?} contains U64 value {raw} exceeding i64::MAX"
                     ))
-                })?;
-                v.push(val);
-            }
-            v
-        }
-    };
-    Ok(Some(out))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    }))
 }
 
 struct MosaicLayout {
@@ -707,6 +626,43 @@ fn compute_mosaic_layout(patches: &[StitchPatch]) -> Result<MosaicLayout, MlErro
 
 /// Blend a horizontal strip `[row_start .. row_start + strip_h)` of the output mosaic with
 /// bounded RAM (`channels * strip_h * out_w`).
+#[inline(always)]
+fn visit_patch_strip<R>(
+    patch: &StitchPatch,
+    (ox, oy): (usize, usize),
+    out_w: usize,
+    row_start: usize,
+    strip_h: usize,
+    mut row_state: impl FnMut(usize) -> R,
+    mut on_pixel: impl FnMut(&R, usize, usize, usize),
+) {
+    let pw = patch.width as usize;
+    let ph = patch.height as usize;
+    let row_end = row_start + strip_h;
+    let py_start = row_start.saturating_sub(oy);
+    let py_end = row_end.saturating_sub(oy).min(ph);
+    if py_start >= py_end || oy >= row_end || oy + ph <= row_start {
+        return;
+    }
+    let px_end = pw.min(out_w.saturating_sub(ox));
+    for py in py_start..py_end {
+        let state = row_state(py);
+        let sy = (oy + py) - row_start;
+        let mask_row = patch
+            .valid_mask
+            .as_deref()
+            .map(|m| &m[py * pw..(py + 1) * pw]);
+        for px in 0..px_end {
+            if let Some(mr) = mask_row
+                && mr[px] == 0
+            {
+                continue;
+            }
+            on_pixel(&state, px, sy * out_w + ox + px, py * pw + px);
+        }
+    }
+}
+
 fn blend_strip(
     patches: &[StitchPatch],
     layout: &MosaicLayout,
@@ -718,7 +674,6 @@ fn blend_strip(
     let out_w = layout.width as usize;
     let channels = layout.channels;
     let strip_pixels = strip_h * out_w;
-    let row_end = row_start + strip_h;
 
     let mut out = vec![nodata_fill; channels * strip_pixels];
 
@@ -728,38 +683,18 @@ fn blend_strip(
             let mut den = vec![0.0f64; channels * strip_pixels];
 
             for (p_idx, patch) in patches.iter().enumerate() {
-                let (ox, oy) = layout.offsets[p_idx];
-                let pw = patch.width as usize;
-                let ph = patch.height as usize;
-                let py_start = row_start.saturating_sub(oy);
-                let py_end = row_end.saturating_sub(oy).min(ph);
-                if py_start >= py_end || oy >= row_end || oy + ph <= row_start {
-                    continue;
-                }
-                let wx: Vec<f64> = (0..pw).map(|x| hann_weight_1d(x, pw)).collect();
+                let (pw, ph) = (patch.width as usize, patch.height as usize);
                 let patch_pixels = pw * ph;
-
-                for py in py_start..py_end {
-                    let wy = hann_weight_1d(py, ph);
-                    let sy = (oy + py) - row_start;
-                    let mask_row = patch
-                        .valid_mask
-                        .as_deref()
-                        .map(|m| &m[py * pw..(py + 1) * pw]);
-
-                    for px in 0..pw {
-                        let gx = ox + px;
-                        if gx >= out_w {
-                            continue;
-                        }
-                        if let Some(mr) = mask_row
-                            && mr[px] == 0
-                        {
-                            continue;
-                        }
+                let wx: Vec<f64> = (0..pw).map(|x| hann_weight_1d(x, pw)).collect();
+                visit_patch_strip(
+                    patch,
+                    layout.offsets[p_idx],
+                    out_w,
+                    row_start,
+                    strip_h,
+                    |py| hann_weight_1d(py, ph),
+                    |&wy, px, dst_pix, src_pix| {
                         let w = wy * wx[px];
-                        let dst_pix = sy * out_w + gx;
-                        let src_pix = py * pw + px;
                         for c in 0..channels {
                             let val = patch.data[c * patch_pixels + src_pix];
                             if val.is_finite() {
@@ -768,8 +703,8 @@ fn blend_strip(
                                 den[idx] += w;
                             }
                         }
-                    }
-                }
+                    },
+                );
             }
 
             for i in 0..out.len() {
@@ -782,39 +717,19 @@ fn blend_strip(
             let mut best_dist = vec![f64::INFINITY; channels * strip_pixels];
 
             for (p_idx, patch) in patches.iter().enumerate() {
-                let (ox, oy) = layout.offsets[p_idx];
-                let pw = patch.width as usize;
-                let ph = patch.height as usize;
-                let py_start = row_start.saturating_sub(oy);
-                let py_end = row_end.saturating_sub(oy).min(ph);
-                if py_start >= py_end || oy >= row_end || oy + ph <= row_start {
-                    continue;
-                }
+                let (pw, ph) = (patch.width as usize, patch.height as usize);
+                let patch_pixels = pw * ph;
                 let cx = 0.5 * ((pw as f64) - 1.0);
                 let cy = 0.5 * ((ph as f64) - 1.0);
-                let patch_pixels = pw * ph;
-
-                for py in py_start..py_end {
-                    let dy = ((py as f64) - cy).abs();
-                    let sy = (oy + py) - row_start;
-                    let mask_row = patch
-                        .valid_mask
-                        .as_deref()
-                        .map(|m| &m[py * pw..(py + 1) * pw]);
-
-                    for px in 0..pw {
-                        let gx = ox + px;
-                        if gx >= out_w {
-                            continue;
-                        }
-                        if let Some(mr) = mask_row
-                            && mr[px] == 0
-                        {
-                            continue;
-                        }
+                visit_patch_strip(
+                    patch,
+                    layout.offsets[p_idx],
+                    out_w,
+                    row_start,
+                    strip_h,
+                    |py| ((py as f64) - cy).abs(),
+                    |&dy, px, dst_pix, src_pix| {
                         let dist = dy.max(((px as f64) - cx).abs());
-                        let dst_pix = sy * out_w + gx;
-                        let src_pix = py * pw + px;
                         for c in 0..channels {
                             let val = patch.data[c * patch_pixels + src_pix];
                             if val.is_finite() {
@@ -825,8 +740,8 @@ fn blend_strip(
                                 }
                             }
                         }
-                    }
-                }
+                    },
+                );
             }
         }
     }
@@ -853,36 +768,17 @@ fn blend_center_crop_band0_f64(
     let mut selected: Vec<Option<(usize, SelectedBand0)>> = vec![None; pixels];
 
     for (p_idx, patch) in patches.iter().enumerate() {
-        let (ox, oy) = layout.offsets[p_idx];
-        let pw = patch.width as usize;
-        let ph = patch.height as usize;
-        let cx = 0.5 * ((pw as f64) - 1.0);
-        let cy = 0.5 * ((ph as f64) - 1.0);
-
-        for py in 0..ph {
-            let gy = oy + py;
-            if gy >= out_h {
-                continue;
-            }
-            let dy = ((py as f64) - cy).abs();
-            let mask_row = patch
-                .valid_mask
-                .as_deref()
-                .map(|m| &m[py * pw..(py + 1) * pw]);
-
-            for px in 0..pw {
-                let gx = ox + px;
-                if gx >= out_w {
-                    continue;
-                }
-                if let Some(mr) = mask_row
-                    && mr[px] == 0
-                {
-                    continue;
-                }
+        let cx = 0.5 * ((patch.width as f64) - 1.0);
+        let cy = 0.5 * ((patch.height as f64) - 1.0);
+        visit_patch_strip(
+            patch,
+            layout.offsets[p_idx],
+            out_w,
+            0,
+            out_h,
+            |py| ((py as f64) - cy).abs(),
+            |&dy, px, dst_pix, src_pix| {
                 let dist = dy.max(((px as f64) - cx).abs());
-                let dst_pix = gy * out_w + gx;
-                let src_pix = py * pw + px;
                 if let Some(ref ints) = patch.exact_i64 {
                     if dist < best_dist[dst_pix] {
                         best_dist[dst_pix] = dist;
@@ -895,8 +791,8 @@ fn blend_center_crop_band0_f64(
                         selected[dst_pix] = Some((p_idx, SelectedBand0::Float(f64::from(val))));
                     }
                 }
-            }
-        }
+            },
+        );
     }
 
     let mut out = Vec::with_capacity(pixels);
@@ -956,7 +852,7 @@ pub fn stitch_patches(
     let layout = compute_mosaic_layout(patches)?;
     let nodata_fill = cfg.nodata.unwrap_or(f32::NAN);
 
-    match cfg.format {
+    let features_emitted = match cfg.format {
         StitchOutputFormat::Cog => {
             let ts = cfg.tile_size.max(16);
             let nodata_str = cfg.nodata.map(|v| v.to_string()).unwrap_or_else(|| "nan".to_string());
@@ -1034,15 +930,7 @@ pub fn stitch_patches(
             .map_err(|e| MlError::Raster(format!("failed to encode stitched COG: {e}")))?;
 
             write_atomic(&cfg.out, &cog_bytes)?;
-            Ok(StitchSummary {
-                width: layout.width,
-                height: layout.height,
-                channels: layout.channels,
-                epsg: layout.epsg,
-                bbox: layout.bbox,
-                patches_stitched: patches.len(),
-                features_emitted: 0,
-            })
+            0
         }
         StitchOutputFormat::GeoParquet
         | StitchOutputFormat::GeoJsonSeq
@@ -1073,19 +961,19 @@ pub fn stitch_patches(
 
             let src_crs = CrsModel::from_epsg(layout.epsg)?;
             let features = extract_vector_features(&grid, &src_crs, cfg)?;
-            let count = features.len();
             write_vector_features(&cfg.out, cfg.format, &features)?;
-            Ok(StitchSummary {
-                width: layout.width,
-                height: layout.height,
-                channels: layout.channels,
-                epsg: layout.epsg,
-                bbox: layout.bbox,
-                patches_stitched: patches.len(),
-                features_emitted: count,
-            })
+            features.len()
         }
-    }
+    };
+    Ok(StitchSummary {
+        width: layout.width,
+        height: layout.height,
+        channels: layout.channels,
+        epsg: layout.epsg,
+        bbox: layout.bbox,
+        patches_stitched: patches.len(),
+        features_emitted,
+    })
 }
 
 struct VectorFeatureOut {

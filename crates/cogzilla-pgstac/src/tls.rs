@@ -31,63 +31,15 @@ pub enum TlsVerify {
     Full,
 }
 
+/// Custom server certificate verifier for `sslmode=prefer`/`require` (`roots: None`, encrypt only)
+/// and `sslmode=verify-ca` (`roots: Some(...)`, verify chain and validity without hostname check).
 #[derive(Debug)]
-struct AcceptAnyServerCert(Arc<CryptoProvider>);
-
-impl ServerCertVerifier for AcceptAnyServerCert {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
-}
-
-/// Checks that the certificate chains to a trusted root and is in date, and leaves the
-/// host name alone, so a server reached through an alias or an address still passes.
-#[derive(Debug)]
-struct ChainOnly {
-    roots: RootCertStore,
+struct CustomCertVerifier {
+    roots: Option<RootCertStore>,
     provider: Arc<CryptoProvider>,
 }
 
-impl ServerCertVerifier for ChainOnly {
+impl ServerCertVerifier for CustomCertVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -96,14 +48,16 @@ impl ServerCertVerifier for ChainOnly {
         _ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let cert = ParsedCertificate::try_from(end_entity)?;
-        verify_server_cert_signed_by_trust_anchor(
-            &cert,
-            &self.roots,
-            intermediates,
-            now,
-            self.provider.signature_verification_algorithms.all,
-        )?;
+        if let Some(ref roots) = self.roots {
+            let cert = ParsedCertificate::try_from(end_entity)?;
+            verify_server_cert_signed_by_trust_anchor(
+                &cert,
+                roots,
+                intermediates,
+                now,
+                self.provider.signature_verification_algorithms.all,
+            )?;
+        }
         Ok(ServerCertVerified::assertion())
     }
 
@@ -206,14 +160,12 @@ pub(crate) fn make_connector(
         .with_safe_default_protocol_versions()
         .map_err(|e| PgStacError::Config(format!("TLS setup failed: {e}")))?;
     let config = match verify {
-        TlsVerify::None => builder
+        TlsVerify::None | TlsVerify::Ca => builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
-            .with_no_client_auth(),
-        TlsVerify::Ca => builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(ChainOnly {
-                roots: trusted_roots(root_cert)?,
+            .with_custom_certificate_verifier(Arc::new(CustomCertVerifier {
+                roots: (verify == TlsVerify::Ca)
+                    .then(|| trusted_roots(root_cert))
+                    .transpose()?,
                 provider,
             }))
             .with_no_client_auth(),
@@ -257,9 +209,9 @@ mod tests {
         UnixTime::since_unix_epoch(std::time::Duration::from_secs(1_900_000_000))
     }
 
-    fn chain_only(root_file: &str) -> ChainOnly {
-        ChainOnly {
-            roots: load_root_file(&format!("{TESTDATA}/{root_file}")).unwrap(),
+    fn chain_only(root_file: &str) -> CustomCertVerifier {
+        CustomCertVerifier {
+            roots: Some(load_root_file(&format!("{TESTDATA}/{root_file}")).unwrap()),
             provider: Arc::new(rustls::crypto::ring::default_provider()),
         }
     }
