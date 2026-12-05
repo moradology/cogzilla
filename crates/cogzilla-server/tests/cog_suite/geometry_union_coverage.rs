@@ -5,9 +5,7 @@
 use crate::common;
 use std::fs;
 
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
 use common::{Grid4326, TempDir, post_json, test_engine, write_zarr_v3_f32_4326};
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -37,23 +35,7 @@ async fn overlapping_parts_count_once_inside_and_outside_the_raster() {
 
     // 10x10 all-valid float32 rasters over [0, 0, 10, 10] degrees, one pixel per degree.
     let cog_path = tmp.join("ones.tif");
-    let raw: Vec<u8> = (0..SIZE * SIZE).flat_map(|_| 1.0f32.to_le_bytes()).collect();
-    let bytes = write_geotiff(
-        &GeoTiffSpec {
-            width: SIZE,
-            height: SIZE,
-            bands: 1,
-            sample: GeoTiffSample::F32,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata: None,
-            bbox: [0.0, 0.0, f64::from(SIZE), f64::from(SIZE)],
-            epsg: 4326,
-        },
-        |buf| buf.extend_from_slice(&raw),
-    );
+    let bytes = GeoTiffBuilder::new(SIZE, SIZE).build_f32_const(&[1.0]);
     fs::write(&cog_path, bytes).unwrap();
     let zarr_dir = tmp.join("ones.zarr");
     write_zarr_v3_f32_4326(
@@ -115,23 +97,7 @@ async fn overlapping_parts_crossing_the_seam_of_a_0_360_raster_count_once() {
     let tmp = TempDir::new("geometry_union_coverage_0_360");
     let (w, h) = (360u32, 30u32);
     let cog_path = tmp.join("ones_0_360.tif");
-    let raw: Vec<u8> = (0..w * h).flat_map(|_| 1.0f32.to_le_bytes()).collect();
-    let bytes = write_geotiff(
-        &GeoTiffSpec {
-            width: w,
-            height: h,
-            bands: 1,
-            sample: GeoTiffSample::F32,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata: None,
-            bbox: [0.0, 0.0, f64::from(w), f64::from(h)],
-            epsg: 4326,
-        },
-        |buf| buf.extend_from_slice(&raw),
-    );
+    let bytes = GeoTiffBuilder::new(w, h).build_f32_const(&[1.0]);
     fs::write(&cog_path, bytes).unwrap();
     let zarr_dir = tmp.join("ones_0_360.zarr");
     write_zarr_v3_f32_4326(
