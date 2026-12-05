@@ -52,8 +52,11 @@ pub(crate) fn resize_lease(
     Ok(())
 }
 
-/// Run `n` indexed async items with bounded `concurrency` in input order, falling back to
-/// sequential panic-isolated execution for remaining items after any `is_busy` error drains.
+/// Run `n` indexed async items with bounded `concurrency`, returning results in input order.
+/// On an `is_busy` error the item is requeued (at most twice) and concurrency drops to the
+/// number of items still running, so the batch keeps as much parallelism as memory allows
+/// (#1755). A busy item with nothing else running gets one serial retry before the error is
+/// returned.
 #[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
 pub async fn run_batch_with_busy_fallback<T, E, F, Fut, B, J>(
     n: usize,
@@ -72,46 +75,30 @@ where
 {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     if n > 1 && concurrency > 1 {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-        let state = Arc::new((run, is_busy, AtomicUsize::new(0), AtomicBool::new(false)));
-        let mut set = tokio::task::JoinSet::new();
-        for _ in 0..concurrency.min(n) {
-            let st = Arc::clone(&state);
-            set.spawn(async move {
-                let mut local = Vec::new();
-                while !st.3.load(Ordering::Acquire) {
-                    let i = st.2.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    match (st.0)(i).await {
-                        Ok(val) => local.push((i, val)),
-                        Err(err) if (st.1)(&err) => {
-                            st.3.store(true, Ordering::Release);
-                            break;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-                Ok::<_, E>(local)
-            });
-        }
-
+        const MAX_BUSY_RETRIES: u8 = 2;
+        let run = Arc::new(run);
         let mut slots: Vec<Option<T>> = std::iter::repeat_with(|| None).take(n).collect();
-        while let Some(joined) = set.join_next().await {
-            for (i, val) in joined.map_err(|e| on_join_err(e.to_string()))?? {
-                slots[i] = Some(val);
+        let mut pending: std::collections::VecDeque<(usize, u8)> = (0..n).map(|i| (i, 0)).collect();
+        let mut cap = concurrency.min(n);
+        let mut set = tokio::task::JoinSet::new();
+        while !pending.is_empty() || !set.is_empty() {
+            while set.len() < cap
+                && let Some((i, retries)) = pending.pop_front()
+            {
+                let (run, parallel) = (Arc::clone(&run), cap > 1);
+                set.spawn(async move { (i, retries, parallel, run(i).await) });
             }
-        }
-        if state.3.load(Ordering::Acquire) {
-            let mut serial = tokio::task::JoinSet::new();
-            for (i, slot) in slots.iter_mut().enumerate().filter(|(_, s)| s.is_none()) {
-                let st = Arc::clone(&state);
-                serial.spawn(async move { (st.0)(i).await });
-                if let Some(joined) = serial.join_next().await {
-                    *slot = Some(joined.map_err(|e| on_join_err(e.to_string()))??);
+            let Some(joined) = set.join_next().await else {
+                break;
+            };
+            let (i, retries, parallel, res) = joined.map_err(|e| on_join_err(e.to_string()))?;
+            match res {
+                Ok(val) => slots[i] = Some(val),
+                Err(err) if is_busy(&err) && retries < MAX_BUSY_RETRIES && (parallel || !set.is_empty()) => {
+                    cap = set.len().max(1);
+                    pending.push_front((i, retries + 1));
                 }
+                Err(err) => return Err(err),
             }
         }
         return slots
