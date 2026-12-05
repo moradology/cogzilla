@@ -254,8 +254,8 @@ pub use serde_json::Value as JsonValue;
 // construct a `GeoBox` and `RenderPlan`, and render/read/point/stats without extra crates.
 #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_catalog::{
-    GeoparquetCatalog, GeoparquetOptions, decoded_column_to_row_values_with_dt,
-    is_geoparquet_catalog_uri,
+    GeoparquetCatalog, GeoparquetOptions, SceneExtent, decoded_column_to_row_values_with_dt,
+    is_geoparquet_catalog_uri, query_geoparquet_extents,
 };
 #[cfg(feature = "mosaic")]
 pub use cogzilla_catalog::{

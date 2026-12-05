@@ -44,6 +44,7 @@ use partitions::{
     parse_hive_partition_metadata, parse_iceberg_metadata, parse_json_manifest, resolve_child_uri,
     sum_partition_rows, union_partition_bounds, uri_is_remote,
 };
+pub use query::{SceneExtent, query_geoparquet_extents};
 use query::{BoundedQueryCache, surviving_rgs_in_partition};
 
 const DEFAULT_SCAN_LIMIT: usize = 200;

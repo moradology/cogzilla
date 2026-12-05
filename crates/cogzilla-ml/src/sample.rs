@@ -1,19 +1,14 @@
 //! `cogzilla-ml sample` — stratified, deterministic, 64-bit Morton-ordered `GeoBox` patch
 //! manifest generator (`GeoParquet v1.1` or `JSONL`).
 
-use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cogzilla_tiler::cql2::{Cql2Filter, PruneDecision, RowValue};
-use cogzilla_tiler::parquet::{
-    DecodedColumn, SPECULATIVE_FOOTER_BYTES, decode_row_group_leaves, find_bbox_cols,
-    is_geoparquet_path, parse_footer_with_fetch, parse_geo_metadata, plan_row_group_leaves,
-};
+use cogzilla_tiler::cql2::{Cql2Filter, RowValue};
+use cogzilla_tiler::parquet::is_geoparquet_path;
 use cogzilla_tiler::{
     Affine2D, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CrsModel, DatasetReader,
-    GeoBox, PinnedTailReader, TileByteReq, TilerContext, auto_utm_epsg, burn_zones_to_grid,
-    decoded_column_to_row_values_with_dt, wkb_envelope,
+    GeoBox, SceneExtent, TilerContext, auto_utm_epsg, burn_zones_to_grid, query_geoparquet_extents,
 };
 
 use crate::MlError;
@@ -72,13 +67,6 @@ impl Default for SampleConfig {
     }
 }
 
-#[derive(Debug, Clone)]
-struct SampleScene {
-    id: String,
-    bbox: [f64; 4],
-    timestamp: Option<String>,
-}
-
 /// Generate a deterministic, Morton-ordered list of [`ManifestPatch`]es (and write to `cfg.out`
 /// if provided).
 pub async fn sample_patches_with_store<S>(
@@ -129,12 +117,12 @@ where
 
     // 2. Discover scenes from GeoParquet catalog or single COG URI.
     let scenes = if is_geoparquet_path(&cfg.catalog) {
-        read_catalog_scenes(&store, &cfg.catalog, aoi_union, parsed_cql2.as_ref()).await?
+        query_geoparquet_extents(&store, &cfg.catalog, aoi_union, parsed_cql2.as_ref()).await?
     } else {
         let ctx = Arc::new(TilerContext::new(store.clone(), 16 * 1024 * 1024));
         let reader = CogReader::open(ctx, &cfg.catalog).await?;
         let info = reader.info();
-        let scene = SampleScene {
+        let scene = SceneExtent {
             id: cfg.catalog.clone(),
             bbox: info.bounds_wgs84,
             timestamp: None,
@@ -361,367 +349,6 @@ fn resolve_target_epsg(crs_spec: &str, lon: f64, lat: f64) -> Result<u16, MlErro
     code_str
         .parse::<u16>()
         .map_err(|_| MlError::InvalidArgument(format!("invalid --crs {crs_spec:?}")))
-}
-
-async fn read_catalog_scenes<S: ByteStore>(
-    store: &S,
-    uri: &str,
-    query_bbox: Option<[f64; 4]>,
-    cql2: Option<&Cql2Filter>,
-) -> Result<Vec<SampleScene>, MlError> {
-    let mut tail_reader =
-        PinnedTailReader::open(store, uri, SPECULATIVE_FOOTER_BYTES, 0, None, None)
-            .await?
-            .ok_or_else(|| MlError::InvalidArgument(format!("unable to determine size of {uri:?}")))?;
-    let total_size = tail_reader.file_size;
-    let tail_clone = tail_reader.tail.clone();
-    let meta = parse_footer_with_fetch(
-        &tail_clone,
-        total_size,
-        |offset, length| {
-            let reader = &mut tail_reader;
-            async move { reader.fetch_range(store, offset, length, None).await.map_err(MlError::from) }
-        },
-        MlError::Parquet,
-    )
-    .await?;
-
-    let geo = parse_geo_metadata(&meta)?;
-    let primary_geo = geo.as_ref().and_then(|g| g.primary());
-    if let Some(col) = primary_geo {
-        match col.crs_state() {
-            cogzilla_tiler::parquet::GeoCrsState::DefaultCrs84 => {}
-            cogzilla_tiler::parquet::GeoCrsState::Unknown => {
-                return Err(MlError::InvalidArgument(format!(
-                    "GeoParquet catalog {uri:?} has unknown CRS (\"crs\": null); declare EPSG:4326 / OGC:CRS84 or omit \"crs\" for default OGC:CRS84"
-                )));
-            }
-            cogzilla_tiler::parquet::GeoCrsState::Declared(crs) if !crs.is_wgs84() => {
-                return Err(MlError::InvalidArgument(format!(
-                    "GeoParquet catalog {uri:?} uses non-WGS84 CRS; reproject catalog to EPSG:4326 / OGC:CRS84"
-                )));
-            }
-            cogzilla_tiler::parquet::GeoCrsState::Declared(_) => {}
-        }
-    }
-    let covering = primary_geo.and_then(|c| c.covering_bbox.as_ref());
-    let bbox_cols = find_bbox_cols(&meta, covering);
-    let geom_leaf = {
-        let primary_name = geo
-            .as_ref()
-            .map(|g| g.primary_column.as_str())
-            .unwrap_or("geometry");
-        let wkb_ok = primary_geo
-            .is_none_or(|c| c.encoding.is_empty() || c.encoding.eq_ignore_ascii_case("WKB"));
-        if wkb_ok {
-            meta.leaf_by_path(&[primary_name])
-                .or_else(|| {
-                    let parts: Vec<&str> = primary_name.split('.').collect();
-                    meta.leaf_by_path(&parts)
-                })
-                .or_else(|| meta.leaf_by_path(&["geometry"]))
-        } else {
-            None
-        }
-    };
-    if bbox_cols.is_none() && geom_leaf.is_none() {
-        return Err(MlError::InvalidArgument(format!(
-            "GeoParquet catalog {uri:?} has no bbox covering columns or WKB geometry column"
-        )));
-    }
-
-    let id_leaf = meta
-        .leaf_by_path(&["id"])
-        .or_else(|| meta.leaf_by_path(&["href"]))
-        .or_else(|| meta.leaf_by_path(&["patch_id"]));
-    let dt_leaf = meta
-        .leaf_by_path(&["datetime"])
-        .or_else(|| meta.leaf_by_path(&["timestamp"]));
-
-    // Map CQL2 property names to Parquet leaf indices.
-    let mut prop_leaves: HashMap<String, usize> = HashMap::new();
-    for leaf in &meta.leaves {
-        if leaf.path.len() == 1 {
-            prop_leaves.insert(leaf.path[0].clone(), leaf.leaf_index);
-            prop_leaves.insert(format!("properties.{}", leaf.path[0]), leaf.leaf_index);
-        } else if leaf.path.len() == 2 && leaf.path[0] == "properties" {
-            prop_leaves.insert(leaf.path[1].clone(), leaf.leaf_index);
-            prop_leaves.insert(format!("properties.{}", leaf.path[1]), leaf.leaf_index);
-        }
-        prop_leaves.insert(leaf.path.join("."), leaf.leaf_index);
-    }
-    if let Some(dt) = dt_leaf {
-        prop_leaves.entry("datetime".into()).or_insert(dt.leaf_index);
-        prop_leaves.entry("timestamp".into()).or_insert(dt.leaf_index);
-    }
-    if let Some(idl) = id_leaf {
-        prop_leaves.entry("id".into()).or_insert(idl.leaf_index);
-    }
-
-    // Validate that every CQL2-referenced property can be evaluated against this catalog.
-    let mut cql_prop_leaves: Vec<(String, usize)> = Vec::new();
-    if let Some(filter) = cql2 {
-        for prop in filter.referenced_properties() {
-            if matches!(prop.as_str(), "bbox" | "geometry") {
-                continue;
-            }
-            let Some(&li) = prop_leaves.get(prop) else {
-                return Err(MlError::InvalidArgument(format!(
-                    "--filter references property {prop:?} which is not present in catalog {uri:?}"
-                )));
-            };
-            cql_prop_leaves.push((prop.clone(), li));
-        }
-    }
-
-    let mut scenes = Vec::new();
-    for (rg_idx, rg) in meta.row_groups.iter().enumerate() {
-        // Row-group bbox pruning!
-        if let Some(qb) = query_bbox
-            && cogzilla_tiler::parquet::extract_rg_bbox_evidence_with_meta(
-                rg,
-                bbox_cols,
-                &meta,
-            )
-            .can_prune_for_query(qb)
-        {
-            continue;
-        }
-        // Row-group CQL2 statistics pruning!
-        if let Some(filter) = cql2
-            && filter.prune_row_group(&meta, rg, &|prop| prop_leaves.get(prop).copied())
-                == PruneDecision::DefiniteSkip
-        {
-            continue;
-        }
-
-        let mut leaf_set = HashSet::new();
-        let mut leaves = Vec::new();
-        if let Some(bb) = bbox_cols {
-            for li in [bb.xmin, bb.ymin, bb.xmax, bb.ymax] {
-                if leaf_set.insert(li) {
-                    leaves.push(li);
-                }
-            }
-        } else if let Some(gl) = geom_leaf
-            && leaf_set.insert(gl.leaf_index)
-        {
-            leaves.push(gl.leaf_index);
-        }
-        if let Some(l) = id_leaf
-            && leaf_set.insert(l.leaf_index)
-        {
-            leaves.push(l.leaf_index);
-        }
-        if let Some(l) = dt_leaf
-            && leaf_set.insert(l.leaf_index)
-        {
-            leaves.push(l.leaf_index);
-        }
-        for &(_, li) in &cql_prop_leaves {
-            if leaf_set.insert(li) {
-                leaves.push(li);
-            }
-        }
-        for &li in &leaves {
-            if li >= rg.columns.len() {
-                return Err(MlError::InvalidArgument(format!(
-                    "catalog {uri:?} row group {rg_idx} missing column {li} (only {} columns)",
-                    rg.columns.len()
-                )));
-            }
-        }
-        let planned = plan_row_group_leaves(&meta, rg_idx, total_size, &leaves)?;
-        let reqs: Vec<TileByteReq> = planned
-            .iter()
-            .enumerate()
-            .map(|(slot, p)| {
-                let len = u32::try_from(p.length).map_err(|_| {
-                    MlError::InvalidArgument("Parquet column chunk exceeds 4 GiB span".into())
-                })?;
-                Ok(TileByteReq {
-                    slot,
-                    offset: p.offset,
-                    len,
-                })
-            })
-            .collect::<Result<_, MlError>>()?;
-        let fetched = store.get_ranges(uri, &reqs, 4).await?;
-        let mut cols = decode_row_group_leaves(&meta, rg_idx, &planned, &fetched)?;
-
-        // Pre-decode CQL2 columns before consuming id/dt leaves from `cols`.
-        let mut cql_cols: HashMap<String, Vec<RowValue>> = HashMap::new();
-        for (prop, li) in &cql_prop_leaves {
-            let dc = cols.get(li).ok_or_else(|| {
-                MlError::InvalidArgument(format!(
-                    "missing decoded column for --filter property {prop:?}"
-                ))
-            })?;
-            let leaf = meta.leaves.get(*li).ok_or_else(|| {
-                MlError::InvalidArgument(format!("missing leaf metadata for column {li}"))
-            })?;
-            let vals = decoded_column_to_row_values_with_dt(dc, leaf, dc.def_levels.len(), true)?;
-            cql_cols.insert(prop.clone(), vals);
-        }
-
-        let take_f64 = |li: usize,
-                        map: &mut HashMap<usize, DecodedColumn>|
-         -> Result<Vec<Option<f64>>, MlError> {
-            let dc = map
-                .remove(&li)
-                .ok_or_else(|| MlError::InvalidArgument("missing column metadata".into()))?;
-            Ok(dc.into_flat_f64()?)
-        };
-        let (row_bboxes, mut wkbs, n_rows) = if let Some(bb) = bbox_cols {
-            let xmins = take_f64(bb.xmin, &mut cols)?;
-            let ymins = take_f64(bb.ymin, &mut cols)?;
-            let xmaxs = take_f64(bb.xmax, &mut cols)?;
-            let ymaxs = take_f64(bb.ymax, &mut cols)?;
-            let n_rows = xmins.len();
-            if ymins.len() != n_rows || xmaxs.len() != n_rows || ymaxs.len() != n_rows {
-                return Err(MlError::InvalidArgument(format!(
-                    "catalog {uri:?} row group {rg_idx} has mismatched bbox column lengths"
-                )));
-            }
-            let row_bboxes: Vec<Option<[f64; 4]>> = (0..n_rows)
-                .map(|i| match (xmins[i], ymins[i], xmaxs[i], ymaxs[i]) {
-                    (Some(x0), Some(y0), Some(x1), Some(y1))
-                        if x0.is_finite()
-                            && y0.is_finite()
-                            && x1.is_finite()
-                            && y1.is_finite() =>
-                    {
-                        Some([x0, y0, x1, y1])
-                    }
-                    _ => None,
-                })
-                .collect();
-            (row_bboxes, None::<Vec<Option<Vec<u8>>>>, n_rows)
-        } else {
-            let gl = geom_leaf.ok_or_else(|| {
-                MlError::InvalidArgument("missing geometry column metadata".into())
-            })?;
-            let dc = cols.remove(&gl.leaf_index).ok_or_else(|| {
-                MlError::InvalidArgument("missing geometry column metadata".into())
-            })?;
-            let geom_bytes = dc.take_flat_bytes()?;
-            let n_rows = geom_bytes.len();
-            (vec![None; n_rows], Some(geom_bytes), n_rows)
-        };
-        // Lazily fetch the geometry column when any row has a null or non-finite bbox.
-        if wkbs.is_none()
-            && row_bboxes.iter().any(Option::is_none)
-            && let Some(gl) = geom_leaf
-        {
-            if gl.leaf_index >= rg.columns.len() {
-                return Err(MlError::InvalidArgument(format!(
-                    "catalog {uri:?} row group {rg_idx} missing geometry column {} (only {} columns)",
-                    gl.leaf_index,
-                    rg.columns.len()
-                )));
-            }
-            let geom_planned =
-                plan_row_group_leaves(&meta, rg_idx, total_size, &[gl.leaf_index])?;
-            let geom_reqs: Vec<TileByteReq> = geom_planned
-                .iter()
-                .enumerate()
-                .map(|(slot, p)| {
-                    let len = u32::try_from(p.length).map_err(|_| {
-                        MlError::InvalidArgument("Parquet column chunk exceeds 4 GiB span".into())
-                    })?;
-                    Ok(TileByteReq {
-                        slot,
-                        offset: p.offset,
-                        len,
-                    })
-                })
-                .collect::<Result<_, MlError>>()?;
-            let geom_fetched = store.get_ranges(uri, &geom_reqs, 4).await?;
-            let mut geom_cols =
-                decode_row_group_leaves(&meta, rg_idx, &geom_planned, &geom_fetched)?;
-            if let Some(dc) = geom_cols.remove(&gl.leaf_index) {
-                let geom_bytes = dc.take_flat_bytes()?;
-                if geom_bytes.len() != n_rows {
-                    return Err(MlError::InvalidArgument(format!(
-                        "catalog {uri:?} row group {rg_idx} geometry column length {} != {n_rows}",
-                        geom_bytes.len()
-                    )));
-                }
-                wkbs = Some(geom_bytes);
-            }
-        }
-        let ids = match id_leaf.and_then(|l| cols.remove(&l.leaf_index)) {
-            Some(dc) => dc.into_flat_strings()?,
-            None => vec![None; n_rows],
-        };
-        if ids.len() != n_rows {
-            return Err(MlError::InvalidArgument(format!(
-                "catalog {uri:?} row group {rg_idx} id column length {} != {n_rows}",
-                ids.len()
-            )));
-        }
-        let dts = match dt_leaf.and_then(|l| cols.remove(&l.leaf_index)) {
-            Some(dc) => dc.into_flat_strings().unwrap_or_else(|_| vec![None; n_rows]),
-            None => vec![None; n_rows],
-        };
-        if dts.len() != n_rows {
-            return Err(MlError::InvalidArgument(format!(
-                "catalog {uri:?} row group {rg_idx} datetime column length {} != {n_rows}",
-                dts.len()
-            )));
-        }
-        for (prop, vals) in &cql_cols {
-            if vals.len() != n_rows {
-                return Err(MlError::InvalidArgument(format!(
-                    "catalog {uri:?} row group {rg_idx} property {prop:?} length {} != {n_rows}",
-                    vals.len()
-                )));
-            }
-        }
-
-        for i in 0..n_rows {
-            let bb = if let Some(bb) = row_bboxes[i] {
-                bb
-            } else if let Some(wkb) = wkbs.as_ref().and_then(|v| v.get(i)).and_then(Option::as_deref) {
-                let env = wkb_envelope(wkb).map_err(|reason| {
-                    MlError::InvalidArgument(format!(
-                        "invalid WKB geometry in {uri:?} row group {rg_idx} row {i}: {reason}"
-                    ))
-                })?;
-                let Some(eb) = env else {
-                    continue;
-                };
-                eb
-            } else {
-                continue;
-            };
-            if let Some(qb) = query_bbox
-                && !bboxes_intersect(bb, qb)
-            {
-                continue;
-            }
-            if let Some(filter) = cql2 {
-                let matched = filter.eval_row(&|prop| {
-                    if matches!(prop, "bbox" | "geometry") {
-                        return Some(RowValue::Bbox(bb));
-                    }
-                    cql_cols.get(prop).and_then(|col| col.get(i)).cloned()
-                });
-                if !matched {
-                    continue;
-                }
-            }
-            let id = ids[i]
-                .clone()
-                .unwrap_or_else(|| format!("rg{rg_idx}_row{i}"));
-            scenes.push(SampleScene {
-                id,
-                bbox: bb,
-                timestamp: dts[i].clone(),
-            });
-        }
-    }
-    Ok(scenes)
 }
 
 fn wgs84_bbox_to_crs(crs: &CrsModel, wgs: [f64; 4]) -> Result<[f64; 4], MlError> {
@@ -1175,7 +802,7 @@ mod tests {
         store.insert("mem://partly_null.parquet", pq_bytes);
 
         let query_bbox = [-122.50, 37.70, -122.49, 37.71];
-        let scenes = read_catalog_scenes(&store, "mem://partly_null.parquet", Some(query_bbox), None)
+        let scenes = query_geoparquet_extents(&store, "mem://partly_null.parquet", Some(query_bbox), None)
             .await
             .unwrap();
         assert_eq!(scenes.len(), 1);

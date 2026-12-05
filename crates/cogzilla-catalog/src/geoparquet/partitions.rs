@@ -100,6 +100,14 @@ pub(super) async fn open_parquet_partition<S: ByteStore>(
     io: &S,
     uri: &str,
 ) -> Result<Arc<OpenedPartition>, CatalogError> {
+    open_parquet_partition_inner(io, uri, true).await
+}
+
+pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
+    io: &S,
+    uri: &str,
+    require_assets: bool,
+) -> Result<Arc<OpenedPartition>, CatalogError> {
     cogzilla_io::check_uri_allowed(uri)?;
     let mut tail_reader = cogzilla_io::PinnedTailReader::open(
         io,
@@ -175,7 +183,11 @@ pub(super) async fn open_parquet_partition<S: ByteStore>(
         .leaf_by_path(&["id"])
         .or_else(|| meta.leaf_by_path(&["properties", "id"]))
         .map(|l| l.leaf_index);
-    let asset_schema = detect_asset_schema(&meta)?;
+    let asset_schema = if require_assets {
+        detect_asset_schema(&meta)?
+    } else {
+        detect_asset_schema(&meta).unwrap_or(super::AssetSchema::None)
+    };
 
     let rg_bounds: Vec<SpatialBoundEvidence> = meta
         .row_groups
