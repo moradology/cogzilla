@@ -576,19 +576,30 @@ pub fn densify_ring_lonlat_to_pixel(
     })
 }
 
-/// Compute signed area of a closed ring in pixel coordinates (`> 0` for CCW in standard Cartesian).
+/// Keep the ring closed across vertices outside the projection domain.
 #[inline]
-fn ring_signed_area(ring: &[(f64, f64)]) -> f64 {
+fn finite_ring(ring: &[(f64, f64)]) -> Option<std::borrow::Cow<'_, [(f64, f64)]>> {
     if ring.len() < 3 {
-        return 0.0;
+        return None;
     }
+    let finite = |&(x, y): &(f64, f64)| x.is_finite() && y.is_finite();
+    if ring.iter().all(finite) {
+        return Some(std::borrow::Cow::Borrowed(ring));
+    }
+    let vertices: Vec<_> = ring.iter().copied().filter(finite).collect();
+    (vertices.len() >= 3).then_some(std::borrow::Cow::Owned(vertices))
+}
+
+/// Twice the signed area of a ring, positive for counterclockwise vertices.
+#[inline]
+fn shoelace_sum(ring: &[(f64, f64)]) -> f64 {
     let mut sum = 0.0_f64;
     for i in 0..ring.len() {
         let (x0, y0) = ring[i];
         let (x1, y1) = ring[(i + 1) % ring.len()];
         sum += x0 * y1 - x1 * y0;
     }
-    0.5 * sum
+    sum
 }
 
 #[derive(Clone, Copy)]
@@ -755,28 +766,10 @@ pub fn rasterize_exact_coverage(
             st.run_delta[..win_h * stride_delta].fill(0.0);
 
             for (ring_idx, ring) in poly.iter().enumerate() {
-                if ring.len() < 3 {
+                let Some(eff_ring) = finite_ring(ring) else {
                     continue;
-                }
-                // Filter out non-finite projected vertices (e.g. poles/far-antimeridian vertices
-                // outside a projected CRS domain) so the ring remains closed instead of leaking
-                // unmatched `run_delta` across scanlines. Zero-alloc on the all-finite hot path.
-                let finite_ring: Vec<(f64, f64)>;
-                let eff_ring: &[(f64, f64)] =
-                    if ring.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
-                        ring
-                    } else {
-                        finite_ring = ring
-                            .iter()
-                            .copied()
-                            .filter(|&(x, y)| x.is_finite() && y.is_finite())
-                            .collect();
-                        if finite_ring.len() < 3 {
-                            continue;
-                        }
-                        &finite_ring
-                    };
-                let sa = ring_signed_area(eff_ring);
+                };
+                let sa = 0.5 * shoelace_sum(&eff_ring);
                 if !sa.is_finite() || sa.abs() < 1e-18 {
                     continue;
                 }
@@ -1064,30 +1057,7 @@ pub fn rasterize_line_geodesic_lengths_m(
 
 /// Exact shoelace area (in squared native IFD pixels) of a single polygon ring.
 pub fn ring_area_px(ring: &[(f64, f64)]) -> f64 {
-    if ring.len() < 3 {
-        return 0.0;
-    }
-    let finite: Vec<(f64, f64)>;
-    let eff: &[(f64, f64)] = if ring.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
-        ring
-    } else {
-        finite = ring
-            .iter()
-            .copied()
-            .filter(|&(x, y)| x.is_finite() && y.is_finite())
-            .collect();
-        if finite.len() < 3 {
-            return 0.0;
-        }
-        &finite
-    };
-    let mut sum = 0.0_f64;
-    for i in 0..eff.len() {
-        let (x0, y0) = eff[i];
-        let (x1, y1) = eff[(i + 1) % eff.len()];
-        sum += x0 * y1 - x1 * y0;
-    }
-    0.5 * sum.abs()
+    finite_ring(ring).map_or(0.0, |vertices| 0.5 * shoelace_sum(&vertices).abs())
 }
 
 /// Largest grid [`polygon_union_area_px`] rasterizes a geometry's own extent on (2048²); larger
