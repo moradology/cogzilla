@@ -36,32 +36,159 @@ pub struct TileStrideWindow {
     pub step: usize,
 }
 
-#[inline]
-fn for_each_strided_idx(
-    win: TileStrideWindow,
-    mask_bits: Option<&[u8]>,
-    mut visit: impl FnMut(usize),
-) {
-    let mut mi = 0usize;
-    let mut ly = win.ly0;
-    while ly < win.y_max {
-        let base = ly * win.tile_width;
-        let mut lx = win.lx0;
-        while lx < win.x_max {
-            let keep = match mask_bits {
-                Some(bits) => {
-                    let k = bits.get(mi).copied().unwrap_or(0) != 0;
-                    mi += 1;
-                    k
-                }
-                None => true,
-            };
-            if keep {
-                visit(base + lx);
+trait PixelIndices {
+    fn for_each_idx(self, f: impl FnMut(usize));
+}
+
+struct UnmaskedRect {
+    tw: usize,
+    x_max: usize,
+    y_max: usize,
+}
+
+impl PixelIndices for UnmaskedRect {
+    #[inline(always)]
+    fn for_each_idx(self, mut f: impl FnMut(usize)) {
+        for ly in 0..self.y_max {
+            let base = ly * self.tw;
+            for lx in 0..self.x_max {
+                f(base + lx);
             }
-            lx += win.step;
         }
-        ly += win.step;
+    }
+}
+
+struct MaskedRect<'a> {
+    tw: usize,
+    x_max: usize,
+    y_max: usize,
+    mask_bits: &'a [u8],
+}
+
+impl PixelIndices for MaskedRect<'_> {
+    #[inline(always)]
+    fn for_each_idx(self, mut f: impl FnMut(usize)) {
+        for ly in 0..self.y_max {
+            let mrow = &self.mask_bits[ly * self.x_max..(ly + 1) * self.x_max];
+            let base = ly * self.tw;
+            for lx in 0..self.x_max {
+                if mrow[lx] != 0 {
+                    f(base + lx);
+                }
+            }
+        }
+    }
+}
+
+struct StridedGrid<'a> {
+    win: TileStrideWindow,
+    mask_bits: Option<&'a [u8]>,
+}
+
+impl PixelIndices for StridedGrid<'_> {
+    #[inline(always)]
+    fn for_each_idx(self, mut f: impl FnMut(usize)) {
+        let mut mi = 0usize;
+        let mut ly = self.win.ly0;
+        while ly < self.win.y_max {
+            let base = ly * self.win.tile_width;
+            let mut lx = self.win.lx0;
+            while lx < self.win.x_max {
+                let keep = match self.mask_bits {
+                    Some(bits) => {
+                        let k = bits.get(mi).copied().unwrap_or(0) != 0;
+                        mi += 1;
+                        k
+                    }
+                    None => true,
+                };
+                if keep {
+                    f(base + lx);
+                }
+                lx += self.win.step;
+            }
+            ly += self.win.step;
+        }
+    }
+}
+
+struct CoordGrid<'a> {
+    tw: usize,
+    xs: &'a [usize],
+    ys: &'a [usize],
+}
+
+impl PixelIndices for CoordGrid<'_> {
+    #[inline(always)]
+    fn for_each_idx(self, mut f: impl FnMut(usize)) {
+        for &ly in self.ys {
+            let base = ly * self.tw;
+            for &lx in self.xs {
+                f(base + lx);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn push_hist_unmasked_slice<T: Copy + PartialEq + Into<usize>>(
+    hist: &mut [u64],
+    slice: &[T],
+    nodata: Option<T>,
+    tw: usize,
+    x_max: usize,
+    y_max: usize,
+) {
+    if let Some(nd) = nodata {
+        for ly in 0..y_max {
+            for &v in &slice[ly * tw..ly * tw + x_max] {
+                if v != nd {
+                    hist[v.into()] += 1;
+                }
+            }
+        }
+    } else {
+        for ly in 0..y_max {
+            for &v in &slice[ly * tw..ly * tw + x_max] {
+                hist[v.into()] += 1;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn push_hist_masked_slice<T: Copy + PartialEq + Into<usize>>(
+    hist: &mut [u64],
+    slice: &[T],
+    nodata: Option<T>,
+    tw: usize,
+    x_max: usize,
+    y_max: usize,
+    mask_bits: &[u8],
+) {
+    for ly in 0..y_max {
+        let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
+        let row = &slice[ly * tw..ly * tw + x_max];
+        for lx in 0..x_max {
+            if mrow[lx] != 0 {
+                let v = row[lx];
+                if nodata != Some(v) {
+                    hist[v.into()] += 1;
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn push_hist_f32<const CHECK_ND_OV: bool>(
+    hist: &mut [u64],
+    max_val: f32,
+    v: f32,
+    nd_ov: Option<f64>,
+) {
+    if v.is_finite() && (!CHECK_ND_OV || nd_ov != Some(f64::from(v))) {
+        hist[v.clamp(0.0, max_val) as usize] += 1;
     }
 }
 
@@ -176,6 +303,46 @@ impl BandStatsAcc {
         Ok(())
     }
 
+    #[inline(always)]
+    fn push_from_indices<const CHECK_HIST_ND_OV: bool>(
+        &mut self,
+        data: &cogzilla_raster::BandData,
+        params: TileTransformParams,
+        indices: impl PixelIndices,
+    ) {
+        let nd_ov = params.nodata_override.filter(|v| !v.is_nan());
+        match self {
+            Self::Floats64(vals) => indices.for_each_idx(|idx| {
+                let mut v = data.get_f64(idx);
+                if v.is_finite() && nd_ov != Some(v) {
+                    if params.unscale {
+                        v = v * params.scale + params.offset;
+                    }
+                    vals.push(v);
+                }
+            }),
+            Self::HistU8(hist) => indices.for_each_idx(|idx| {
+                push_hist_f32::<CHECK_HIST_ND_OV>(hist, 255.0, data.get_f32(idx), nd_ov);
+            }),
+            Self::HistU16(hist) => indices.for_each_idx(|idx| {
+                push_hist_f32::<CHECK_HIST_ND_OV>(hist, 65535.0, data.get_f32(idx), nd_ov);
+            }),
+            Self::Floats(vals) => {
+                let sc = params.scale as f32;
+                let off = params.offset as f32;
+                indices.for_each_idx(|idx| {
+                    let mut v = data.get_f32(idx);
+                    if v.is_finite() && nd_ov != Some(f64::from(v)) {
+                        if params.unscale {
+                            v = v * sc + off;
+                        }
+                        vals.push(v);
+                    }
+                });
+            }
+        }
+    }
+
     /// Accumulate an unmasked tile region `[0..x_max) x [0..y_max)` directly from `BandData`.
     pub fn push_tile_unmasked(
         &mut self,
@@ -186,12 +353,6 @@ impl BandStatsAcc {
         transform: TileTransformParams,
     ) -> Result<(), ZonalError> {
         use cogzilla_raster::BandData;
-        let TileTransformParams {
-            unscale,
-            scale,
-            offset,
-            nodata_override,
-        } = transform;
         if x_max == 0 || y_max == 0 {
             return Ok(());
         }
@@ -199,23 +360,7 @@ impl BandStatsAcc {
         validate_tile_rect(data, tw, x_max, y_max)?;
         match (self, data) {
             (Self::HistU8(hist), BandData::U8 { data: slice, nodata }) => {
-                if let Some(nd) = *nodata {
-                    for ly in 0..y_max {
-                        let row = &slice[ly * tw..ly * tw + x_max];
-                        for &v in row {
-                            if v != nd {
-                                hist[v as usize] += 1;
-                            }
-                        }
-                    }
-                } else {
-                    for ly in 0..y_max {
-                        let row = &slice[ly * tw..ly * tw + x_max];
-                        for &v in row {
-                            hist[v as usize] += 1;
-                        }
-                    }
-                }
+                push_hist_unmasked_slice(hist, slice, *nodata, tw, x_max, y_max);
             }
             (
                 Self::HistU8(hist),
@@ -246,33 +391,16 @@ impl BandStatsAcc {
                 }
             }
             (Self::HistU16(hist), BandData::U16 { data: slice, nodata }) => {
-                if let Some(nd) = *nodata {
-                    for ly in 0..y_max {
-                        let row = &slice[ly * tw..ly * tw + x_max];
-                        for &v in row {
-                            if v != nd {
-                                hist[v as usize] += 1;
-                            }
-                        }
-                    }
-                } else {
-                    for ly in 0..y_max {
-                        let row = &slice[ly * tw..ly * tw + x_max];
-                        for &v in row {
-                            hist[v as usize] += 1;
-                        }
-                    }
-                }
+                push_hist_unmasked_slice(hist, slice, *nodata, tw, x_max, y_max);
             }
             (Self::Floats(vals), BandData::F32(slab)) => {
                 let slice = slab.as_slice();
-                let nd_ov = nodata_override.filter(|v| !v.is_nan());
-                if unscale {
-                    let sc = scale as f32;
-                    let off = offset as f32;
+                let nd_ov = transform.nodata_override.filter(|v| !v.is_nan());
+                if transform.unscale {
+                    let sc = transform.scale as f32;
+                    let off = transform.offset as f32;
                     for ly in 0..y_max {
-                        let row = &slice[ly * tw..ly * tw + x_max];
-                        for &v in row {
+                        for &v in &slice[ly * tw..ly * tw + x_max] {
                             if v.is_finite() && nd_ov != Some(f64::from(v)) {
                                 vals.push(v * sc + off);
                             }
@@ -280,8 +408,7 @@ impl BandStatsAcc {
                     }
                 } else {
                     for ly in 0..y_max {
-                        let row = &slice[ly * tw..ly * tw + x_max];
-                        for &v in row {
+                        for &v in &slice[ly * tw..ly * tw + x_max] {
                             if v.is_finite() && nd_ov != Some(f64::from(v)) {
                                 vals.push(v);
                             }
@@ -289,60 +416,9 @@ impl BandStatsAcc {
                     }
                 }
             }
-            (Self::Floats64(vals), other) => {
-                let nd_ov = nodata_override.filter(|v| !v.is_nan());
-                for ly in 0..y_max {
-                    let base = ly * tw;
-                    for lx in 0..x_max {
-                        let mut v = other.get_f64(base + lx);
-                        if v.is_finite() && nd_ov != Some(v) {
-                            if unscale {
-                                v = v * scale + offset;
-                            }
-                            vals.push(v);
-                        }
-                    }
-                }
-            }
             // Fallback if tile storage variant differs from IFD sample type
-            (Self::Floats(vals), other) => {
-                let nd_ov = nodata_override.filter(|v| !v.is_nan());
-                let sc = scale as f32;
-                let off = offset as f32;
-                for ly in 0..y_max {
-                    let base = ly * tw;
-                    for lx in 0..x_max {
-                        let mut v = other.get_f32(base + lx);
-                        if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                            if unscale {
-                                v = v * sc + off;
-                            }
-                            vals.push(v);
-                        }
-                    }
-                }
-            }
-            (Self::HistU8(hist), other) => {
-                for ly in 0..y_max {
-                    let base = ly * tw;
-                    for lx in 0..x_max {
-                        let v = other.get_f32(base + lx);
-                        if v.is_finite() {
-                            hist[(v.clamp(0.0, 255.0)) as usize] += 1;
-                        }
-                    }
-                }
-            }
-            (Self::HistU16(hist), other) => {
-                for ly in 0..y_max {
-                    let base = ly * tw;
-                    for lx in 0..x_max {
-                        let v = other.get_f32(base + lx);
-                        if v.is_finite() {
-                            hist[(v.clamp(0.0, 65535.0)) as usize] += 1;
-                        }
-                    }
-                }
+            (acc, _) => {
+                acc.push_from_indices::<false>(data, transform, UnmaskedRect { tw, x_max, y_max });
             }
         }
         Ok(())
@@ -359,12 +435,6 @@ impl BandStatsAcc {
         transform: TileTransformParams,
     ) -> Result<(), ZonalError> {
         use cogzilla_raster::BandData;
-        let TileTransformParams {
-            unscale,
-            scale,
-            offset,
-            nodata_override,
-        } = transform;
         if x_max == 0 || y_max == 0 {
             return Ok(());
         }
@@ -386,18 +456,7 @@ impl BandStatsAcc {
         }
         match (self, data) {
             (Self::HistU8(hist), BandData::U8 { data: slice, nodata }) => {
-                for ly in 0..y_max {
-                    let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
-                    let row = &slice[ly * tw..ly * tw + x_max];
-                    for lx in 0..x_max {
-                        if mrow[lx] != 0 {
-                            let v = row[lx];
-                            if *nodata != Some(v) {
-                                hist[v as usize] += 1;
-                            }
-                        }
-                    }
-                }
+                push_hist_masked_slice(hist, slice, *nodata, tw, x_max, y_max, mask_bits);
             }
             (
                 Self::HistU8(hist),
@@ -422,24 +481,13 @@ impl BandStatsAcc {
                 }
             }
             (Self::HistU16(hist), BandData::U16 { data: slice, nodata }) => {
-                for ly in 0..y_max {
-                    let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
-                    let row = &slice[ly * tw..ly * tw + x_max];
-                    for lx in 0..x_max {
-                        if mrow[lx] != 0 {
-                            let v = row[lx];
-                            if *nodata != Some(v) {
-                                hist[v as usize] += 1;
-                            }
-                        }
-                    }
-                }
+                push_hist_masked_slice(hist, slice, *nodata, tw, x_max, y_max, mask_bits);
             }
             (Self::Floats(vals), BandData::F32(slab)) => {
                 let slice = slab.as_slice();
-                let nd_ov = nodata_override.filter(|v| !v.is_nan());
-                let sc = scale as f32;
-                let off = offset as f32;
+                let nd_ov = transform.nodata_override.filter(|v| !v.is_nan());
+                let sc = transform.scale as f32;
+                let off = transform.offset as f32;
                 for ly in 0..y_max {
                     let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
                     let row = &slice[ly * tw..ly * tw + x_max];
@@ -447,7 +495,7 @@ impl BandStatsAcc {
                         if mrow[lx] != 0 {
                             let mut v = row[lx];
                             if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                                if unscale {
+                                if transform.unscale {
                                     v = v * sc + off;
                                 }
                                 vals.push(v);
@@ -456,73 +504,17 @@ impl BandStatsAcc {
                     }
                 }
             }
-            (Self::Floats64(vals), other) => {
-                let nd_ov = nodata_override.filter(|v| !v.is_nan());
-                for ly in 0..y_max {
-                    let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
-                    let base = ly * tw;
-                    for lx in 0..x_max {
-                        if mrow[lx] != 0 {
-                            let mut v = other.get_f64(base + lx);
-                            if v.is_finite() && nd_ov != Some(v) {
-                                if unscale {
-                                    v = v * scale + offset;
-                                }
-                                vals.push(v);
-                            }
-                        }
-                    }
-                }
-            }
-            (Self::HistU8(hist), other) => {
-                let nd_ov = nodata_override.filter(|v| !v.is_nan());
-                for ly in 0..y_max {
-                    let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
-                    let base = ly * tw;
-                    for lx in 0..x_max {
-                        if mrow[lx] != 0 {
-                            let v = other.get_f32(base + lx);
-                            if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                                hist[(v.clamp(0.0, 255.0)) as usize] += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            (Self::HistU16(hist), other) => {
-                let nd_ov = nodata_override.filter(|v| !v.is_nan());
-                for ly in 0..y_max {
-                    let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
-                    let base = ly * tw;
-                    for lx in 0..x_max {
-                        if mrow[lx] != 0 {
-                            let v = other.get_f32(base + lx);
-                            if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                                hist[(v.clamp(0.0, 65535.0)) as usize] += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            (Self::Floats(vals), other) => {
-                let nd_ov = nodata_override.filter(|v| !v.is_nan());
-                let sc = scale as f32;
-                let off = offset as f32;
-                for ly in 0..y_max {
-                    let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
-                    let base = ly * tw;
-                    for lx in 0..x_max {
-                        if mrow[lx] != 0 {
-                            let mut v = other.get_f32(base + lx);
-                            if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                                if unscale {
-                                    v = v * sc + off;
-                                }
-                                vals.push(v);
-                            }
-                        }
-                    }
-                }
+            (acc, _) => {
+                acc.push_from_indices::<true>(
+                    data,
+                    transform,
+                    MaskedRect {
+                        tw,
+                        x_max,
+                        y_max,
+                        mask_bits,
+                    },
+                );
             }
         }
         Ok(())
@@ -548,49 +540,14 @@ impl BandStatsAcc {
         }
         self.validate_hist_cap()?;
         validate_tile_rect(data, window.tile_width, window.x_max, window.y_max)?;
-        let nd_ov = params.nodata_override.filter(|v| !v.is_nan());
-        match self {
-            Self::Floats64(vals) => {
-                for_each_strided_idx(window, mask_bits, |idx| {
-                    let mut v = data.get_f64(idx);
-                    if v.is_finite() && nd_ov != Some(v) {
-                        if params.unscale {
-                            v = v * params.scale + params.offset;
-                        }
-                        vals.push(v);
-                    }
-                });
-            }
-            Self::HistU8(hist) => {
-                for_each_strided_idx(window, mask_bits, |idx| {
-                    let v = data.get_f32(idx);
-                    if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                        hist[(v.clamp(0.0, 255.0)) as usize] += 1;
-                    }
-                });
-            }
-            Self::HistU16(hist) => {
-                for_each_strided_idx(window, mask_bits, |idx| {
-                    let v = data.get_f32(idx);
-                    if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                        hist[(v.clamp(0.0, 65535.0)) as usize] += 1;
-                    }
-                });
-            }
-            Self::Floats(vals) => {
-                let sc = params.scale as f32;
-                let off = params.offset as f32;
-                for_each_strided_idx(window, mask_bits, |idx| {
-                    let mut v = data.get_f32(idx);
-                    if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                        if params.unscale {
-                            v = v * sc + off;
-                        }
-                        vals.push(v);
-                    }
-                });
-            }
-        }
+        self.push_from_indices::<true>(
+            data,
+            params,
+            StridedGrid {
+                win: window,
+                mask_bits,
+            },
+        );
         Ok(())
     }
 
@@ -602,12 +559,6 @@ impl BandStatsAcc {
         ys: &[usize],
         transform: TileTransformParams,
     ) -> Result<(), ZonalError> {
-        let TileTransformParams {
-            unscale,
-            scale,
-            offset,
-            nodata_override,
-        } = transform;
         if xs.is_empty() || ys.is_empty() {
             return Ok(());
         }
@@ -624,62 +575,7 @@ impl BandStatsAcc {
                 ))
             })?;
         validate_band_len(data, required)?;
-
-        let nd_ov = nodata_override.filter(|v| !v.is_nan());
-        match self {
-            Self::Floats64(vals) => {
-                for &ly in ys {
-                    let base = ly * tw;
-                    for &lx in xs {
-                        let mut v = data.get_f64(base + lx);
-                        if v.is_finite() && nd_ov != Some(v) {
-                            if unscale {
-                                v = v * scale + offset;
-                            }
-                            vals.push(v);
-                        }
-                    }
-                }
-            }
-            Self::HistU8(hist) => {
-                for &ly in ys {
-                    let base = ly * tw;
-                    for &lx in xs {
-                        let v = data.get_f32(base + lx);
-                        if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                            hist[(v.clamp(0.0, 255.0)) as usize] += 1;
-                        }
-                    }
-                }
-            }
-            Self::HistU16(hist) => {
-                for &ly in ys {
-                    let base = ly * tw;
-                    for &lx in xs {
-                        let v = data.get_f32(base + lx);
-                        if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                            hist[(v.clamp(0.0, 65535.0)) as usize] += 1;
-                        }
-                    }
-                }
-            }
-            Self::Floats(vals) => {
-                let sc = scale as f32;
-                let off = offset as f32;
-                for &ly in ys {
-                    let base = ly * tw;
-                    for &lx in xs {
-                        let mut v = data.get_f32(base + lx);
-                        if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                            if unscale {
-                                v = v * sc + off;
-                            }
-                            vals.push(v);
-                        }
-                    }
-                }
-            }
-        }
+        self.push_from_indices::<true>(data, transform, CoordGrid { tw, xs, ys });
         Ok(())
     }
 }
@@ -772,16 +668,14 @@ fn build_categorical_histogram(
     }
 }
 
-/// Compute TiTiler-compatible band statistics from a dense `f32` slice where `NaN` marks masked pixels.
-pub fn compute_f32_band_stats(
-    pixels: &[f32],
+fn finalize_dense_acc(
+    acc: BandStatsAcc,
+    denom_pixels: usize,
     description: &str,
     opts: &StatsOptions,
 ) -> serde_json::Value {
-    let denom = pixels.len();
-    let valid: Vec<f32> = pixels.iter().copied().filter(|v| v.is_finite()).collect();
-    BandStatsAcc::Floats(valid).finalize(&BandStatsFinalize {
-        denom_pixels: denom,
+    acc.finalize(&BandStatsFinalize {
+        denom_pixels,
         unscale: false,
         scale: 1.0,
         offset: 0.0,
@@ -792,6 +686,16 @@ pub fn compute_f32_band_stats(
     })
 }
 
+/// Compute TiTiler-compatible band statistics from a dense `f32` slice where `NaN` marks masked pixels.
+pub fn compute_f32_band_stats(
+    pixels: &[f32],
+    description: &str,
+    opts: &StatsOptions,
+) -> serde_json::Value {
+    let valid: Vec<f32> = pixels.iter().copied().filter(|v| v.is_finite()).collect();
+    finalize_dense_acc(BandStatsAcc::Floats(valid), pixels.len(), description, opts)
+}
+
 /// Exact 64-bit `f64` variant of [`compute_f32_band_stats`] preserving >24-bit integer and
 /// double-precision values (`Int32`/`Uint32`/`Int64`/`Uint64`/`Float64`) on CPU.
 pub fn compute_f64_band_stats(
@@ -799,18 +703,8 @@ pub fn compute_f64_band_stats(
     description: &str,
     opts: &StatsOptions,
 ) -> serde_json::Value {
-    let denom = pixels.len();
     let valid: Vec<f64> = pixels.iter().copied().filter(|v| v.is_finite()).collect();
-    BandStatsAcc::Floats64(valid).finalize(&BandStatsFinalize {
-        denom_pixels: denom,
-        unscale: false,
-        scale: 1.0,
-        offset: 0.0,
-        nodata_override: None,
-        description,
-        opts,
-        dtype: opts.hist_dtype,
-    })
+    finalize_dense_acc(BandStatsAcc::Floats64(valid), pixels.len(), description, opts)
 }
 
 /// Scalar band-statistic value preserving native `f32` vs `f64` JSON formatting.
@@ -1678,55 +1572,33 @@ impl BandStatsAcc {
             opts,
             dtype,
         } = *params;
+        let finalize_hist = |hist: &mut [u64]| {
+            if let Some(nd) = nodata_override
+                && nd.is_finite()
+                && (0.0..=(hist.len().saturating_sub(1) as f64)).contains(&nd)
+                && nd.fract() == 0.0
+            {
+                hist[nd as usize] = 0;
+            }
+            Self::finalize_hist_with_opts(
+                hist,
+                HistFinalizeParams {
+                    denom_pixels,
+                    unscale,
+                    scale,
+                    offset,
+                    description,
+                    opts,
+                    dtype: dtype.unwrap_or(HistDtype::for_sample_type(
+                        cogzilla_raster::SampleType::Uint16,
+                        unscale,
+                    )),
+                },
+            )
+        };
         match self {
-            Self::HistU8(mut hist) => {
-                if let Some(nd) = nodata_override
-                    && nd.is_finite()
-                    && (0.0..=255.0).contains(&nd)
-                    && nd.fract() == 0.0
-                {
-                    hist[nd as usize] = 0;
-                }
-                Self::finalize_hist_with_opts(
-                    &hist,
-                    HistFinalizeParams {
-                        denom_pixels,
-                        unscale,
-                        scale,
-                        offset,
-                        description,
-                        opts,
-                        dtype: dtype.unwrap_or(HistDtype::for_sample_type(
-                            cogzilla_raster::SampleType::Uint16,
-                            unscale,
-                        )),
-                    },
-                )
-            }
-            Self::HistU16(mut hist) => {
-                if let Some(nd) = nodata_override
-                    && nd.is_finite()
-                    && (0.0..=65535.0).contains(&nd)
-                    && nd.fract() == 0.0
-                {
-                    hist[nd as usize] = 0;
-                }
-                Self::finalize_hist_with_opts(
-                    &hist,
-                    HistFinalizeParams {
-                        denom_pixels,
-                        unscale,
-                        scale,
-                        offset,
-                        description,
-                        opts,
-                        dtype: dtype.unwrap_or(HistDtype::for_sample_type(
-                            cogzilla_raster::SampleType::Uint16,
-                            unscale,
-                        )),
-                    },
-                )
-            }
+            Self::HistU8(mut hist) => finalize_hist(&mut hist),
+            Self::HistU16(mut hist) => finalize_hist(&mut hist),
             Self::Floats(vals) => {
                 let eff_dtype = if vals.is_empty() {
                     dtype.unwrap_or(HistDtype::Float64)
@@ -1768,20 +1640,38 @@ pub(crate) fn sortable_u32_to_f32(k: u32) -> f32 {
 }
 
 #[inline(always)]
-fn f64_to_sortable_u64(v: f64) -> u64 {
+pub(crate) fn f64_to_sortable_u64(v: f64) -> u64 {
     let bits = (v + 0.0).to_bits();
     let mask = ((bits as i64) >> 63) as u64 | 0x8000_0000_0000_0000;
     bits ^ mask
 }
 
-#[inline]
-fn prefix_sum_in_place(counts: &mut [usize]) {
+#[inline(always)]
+fn scatter_pass<T: Copy>(
+    data: &mut [T],
+    tmp: &mut [T],
+    in_tmp: &mut bool,
+    counts: &mut [usize],
+    bucket: impl Fn(&T) -> usize,
+) {
     let mut sum = 0usize;
-    for c in counts {
+    for c in counts.iter_mut() {
         let v = *c;
         *c = sum;
         sum += v;
     }
+    let (src, dst): (&[T], &mut [T]) = if *in_tmp {
+        (tmp, data)
+    } else {
+        (data, tmp)
+    };
+    for &item in src {
+        let b = bucket(&item);
+        let pos = counts[b];
+        counts[b] = pos + 1;
+        dst[pos] = item;
+    }
+    *in_tmp = !*in_tmp;
 }
 
 /// Fused-histogram 3-pass `11 + 11 + 10`-bit LSD radix sort keyed by an order-preserving `u32`:
@@ -1827,22 +1717,11 @@ pub(crate) fn radix_sort_by_u32<T: Copy + Default>(data: &mut [T], key: impl Fn(
         let mut in_tmp = false;
         for (sh, counts) in &mut passes {
             let sh = *sh;
-            if counts[((k0 >> sh) & 0xFF) as usize] == n {
-                continue;
+            if counts[((k0 >> sh) & 0xFF) as usize] != n {
+                scatter_pass(data, &mut tmp, &mut in_tmp, &mut counts[..], |item| {
+                    ((key(item) >> sh) & 0xFF) as usize
+                });
             }
-            prefix_sum_in_place(&mut counts[..]);
-            let (src, dst): (&[T], &mut [T]) = if in_tmp {
-                (&tmp, data)
-            } else {
-                (data, &mut tmp)
-            };
-            for &item in src {
-                let b = ((key(&item) >> sh) & 0xFF) as usize;
-                let pos = counts[b];
-                counts[b] = pos + 1;
-                dst[pos] = item;
-            }
-            in_tmp = !in_tmp;
         }
         if in_tmp {
             data.copy_from_slice(&tmp);
@@ -1872,44 +1751,19 @@ pub(crate) fn radix_sort_by_u32<T: Copy + Default>(data: &mut [T], key: impl Fn(
     let mut in_tmp = false;
 
     if a0 {
-        prefix_sum_in_place(&mut c0);
-        for &item in data.iter() {
-            let b = (key(&item) & 0x7FF) as usize;
-            let pos = c0[b];
-            c0[b] = pos + 1;
-            tmp[pos] = item;
-        }
-        in_tmp = true;
+        scatter_pass(data, &mut tmp, &mut in_tmp, &mut c0, |item| {
+            (key(item) & 0x7FF) as usize
+        });
     }
     if a1 {
-        prefix_sum_in_place(&mut c1);
-        let (src, dst): (&[T], &mut [T]) = if in_tmp {
-            (&tmp, data)
-        } else {
-            (data, &mut tmp)
-        };
-        for &item in src {
-            let b = ((key(&item) >> 11) & 0x7FF) as usize;
-            let pos = c1[b];
-            c1[b] = pos + 1;
-            dst[pos] = item;
-        }
-        in_tmp = !in_tmp;
+        scatter_pass(data, &mut tmp, &mut in_tmp, &mut c1, |item| {
+            ((key(item) >> 11) & 0x7FF) as usize
+        });
     }
     if a2 {
-        prefix_sum_in_place(&mut c2);
-        let (src, dst): (&[T], &mut [T]) = if in_tmp {
-            (&tmp, data)
-        } else {
-            (data, &mut tmp)
-        };
-        for &item in src {
-            let b = (key(&item) >> 22) as usize;
-            let pos = c2[b];
-            c2[b] = pos + 1;
-            dst[pos] = item;
-        }
-        in_tmp = !in_tmp;
+        scatter_pass(data, &mut tmp, &mut in_tmp, &mut c2, |item| {
+            (key(item) >> 22) as usize
+        });
     }
 
     if in_tmp {
@@ -1958,10 +1812,10 @@ pub fn sort_f64_radix(data: &mut [f64]) {
         (44, 0x3FF, &mut c4),
         (54, 0x3FF, &mut c5),
     ];
-    let any_active = passes
+    if !passes
         .iter()
-        .any(|(sh, mask, counts)| counts[((k0 >> sh) & mask) as usize] != n);
-    if !any_active {
+        .any(|(sh, mask, counts)| counts[((k0 >> sh) & mask) as usize] != n)
+    {
         return;
     }
 
@@ -1969,22 +1823,11 @@ pub fn sort_f64_radix(data: &mut [f64]) {
     let mut in_tmp = false;
 
     for (sh, mask, counts) in passes {
-        if counts[((k0 >> sh) & mask) as usize] == n {
-            continue;
+        if counts[((k0 >> sh) & mask) as usize] != n {
+            scatter_pass(data, &mut tmp, &mut in_tmp, counts, |&v| {
+                ((f64_to_sortable_u64(v) >> sh) & mask) as usize
+            });
         }
-        prefix_sum_in_place(counts);
-        let (src, dst): (&[f64], &mut [f64]) = if in_tmp {
-            (&tmp, data)
-        } else {
-            (data, &mut tmp)
-        };
-        for &v in src {
-            let b = ((f64_to_sortable_u64(v) >> sh) & mask) as usize;
-            let pos = counts[b];
-            counts[b] = pos + 1;
-            dst[pos] = v;
-        }
-        in_tmp = !in_tmp;
     }
 
     if in_tmp {
