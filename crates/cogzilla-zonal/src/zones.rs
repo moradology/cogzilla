@@ -2208,8 +2208,9 @@ pub mod test_fgb_builder {
         out.extend_from_slice(&hdr_buf);
 
         if index_node_size > 0 && !encoded_feats.is_empty() {
-            let levels = packed_rtree_level_bounds(encoded_feats.len() as u64, index_node_size)
-                .expect("test tree fits in u64");
+            let Ok(levels) = packed_rtree_level_bounds(encoded_feats.len() as u64, index_node_size) else {
+                unreachable!("test tree size fits in u64");
+            };
             let b = usize::from(index_node_size.max(2));
             let Some(&(leaf_start, total_nodes_u64)) = levels.last() else {
                 unreachable!("packed_rtree_level_bounds is non-empty for non-empty features");
