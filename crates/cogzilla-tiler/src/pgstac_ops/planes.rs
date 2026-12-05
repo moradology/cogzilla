@@ -17,7 +17,7 @@ use crate::cog::{TileRequest, TilerContext};
 use crate::error::TilerError;
 use crate::array_type::{DtypeRule, default_rescale_for_dtype};
 use crate::mosaic::fold::{
-    ClosedFold, FoldStep, OpenFold, initial_mosaic_ahead, ramp_mosaic_ahead,
+    FoldStep, OpenFold, initial_mosaic_ahead, ramp_mosaic_ahead,
 };
 use crate::mosaic::loader::OrderedLoads;
 use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, wanted_bands};
@@ -89,6 +89,7 @@ pub struct ItemBands<T = f32> {
     pub sample_type: SampleType,
     pub widest: SampleType,
     pub(crate) dtype_rule: DtypeRule,
+    pub(crate) source_nodata: Option<f64>,
 }
 
 /// What one asset brings: its planes, its sample type, and whether they are its own numbers.
@@ -148,13 +149,14 @@ impl Window {
         &self,
         tiler: &TilerContext<S>,
         p: &WindowReadParams<'_>,
-    ) -> Result<(Vec<Vec<T>>, SampleType), TilerError> {
+    ) -> Result<(Vec<Vec<T>>, SampleType, Option<f64>), TilerError> {
         let WindowReadParams {
             href, bands_1based, resampling, reproject, max_values, pool, nodata,
         } = *p;
         let (bbox, mercator, width, height, size, mask, burn_mask, unscale) = match self {
             Window::Tile(request) => {
                 let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
+                let source_nodata = cog.index.nodata_f64.or_else(|| cog.index.nodata.map(f64::from));
                 let crs = tiler.get_or_build_crs(&cog)?;
                 let resample = if matches!(crs, CrsModel::Epsg3857) { resampling } else { reproject };
                 let full = cog.index.full_res();
@@ -168,7 +170,7 @@ impl Window {
                         && !engine_gathers_too_little(&crs, &cog, resample, request.tile.z)
                     {
                         let (planes, sample_type) = tiler.raster_planes(href, bands_1based, request, resampling, reproject, nodata).await?;
-                        return Ok((T::in_raster_type(T::from_f32_planes(planes), sample_type, request.unscale), sample_type));
+                        return Ok((T::in_raster_type(T::from_f32_planes(planes), sample_type, request.unscale), sample_type, source_nodata));
                     }
                     if wanted.len() * side * side > max_values {
                         return Err(TilerError::BadRequest(format!(
@@ -196,7 +198,7 @@ impl Window {
                         Err(TilerError::NotFound(_)) => vec![vec![T::NAN; side * side]; wanted.len()],
                         Err(e) => return Err(e),
                     };
-                    return Ok((T::in_raster_type(planes, full.sample_type, request.unscale), full.sample_type));
+                    return Ok((T::in_raster_type(planes, full.sample_type, request.unscale), full.sample_type, source_nodata));
                 };
                 if wanted.len() * side * side > max_values {
                     return Err(TilerError::BadRequest(format!(
@@ -229,13 +231,14 @@ impl Window {
                         TilerError::BadRequest("unexpected number of planes from the reader".into())
                     })?);
                 }
-                return Ok((planes, full.sample_type));
+                return Ok((planes, full.sample_type, source_nodata));
             }
             Window::Part { bbox, mercator, width, height, size, mask, burn_mask, unscale } => {
                 (*bbox, *mercator, *width, *height, *size, mask, *burn_mask, *unscale)
             }
         };
         let cog = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?;
+        let source_nodata = cog.index.nodata_f64.or_else(|| cog.index.nodata.map(f64::from));
         let full = cog.index.full_res();
         let sample_type = full.sample_type;
         let wanted = wanted_bands(full.samples_per_pixel, full.extra_samples.len(), bands_1based)?;
@@ -343,7 +346,7 @@ impl Window {
                     }
                 }
             }
-            return Ok((planes, sample_type));
+            return Ok((planes, sample_type, source_nodata));
         }
         let shape = mask.as_ref().map(|(mask, _)| mask.as_ref());
         let planes = resampled_planes_typed::<T, S>(
@@ -361,7 +364,7 @@ impl Window {
             },
         )
         .await?;
-        Ok((T::in_raster_type(planes, sample_type, unscale), sample_type))
+        Ok((T::in_raster_type(planes, sample_type, unscale), sample_type, source_nodata))
     }
 
     /// Bands of one raster over the window, each a plane of `f32` on the window's grid.
@@ -370,7 +373,7 @@ impl Window {
         tiler: &TilerContext<S>,
         p: &WindowReadParams<'_>,
     ) -> Result<(Vec<Vec<f32>>, SampleType), TilerError> {
-        self.read_typed::<f32, S>(tiler, p).await
+        self.read_typed::<f32, S>(tiler, p).await.map(|(p, st, _)| (p, st))
     }
 
     /// `f64` twin of [`Self::read`], preserving full precision for wide rasters.
@@ -379,7 +382,7 @@ impl Window {
         tiler: &TilerContext<S>,
         p: &WindowReadParams<'_>,
     ) -> Result<(Vec<Vec<f64>>, SampleType), TilerError> {
-        self.read_typed::<f64, S>(tiler, p).await
+        self.read_typed::<f64, S>(tiler, p).await.map(|(p, st, _)| (p, st))
     }
 }
 
@@ -389,12 +392,12 @@ impl PlanesTile {
         tiler: &TilerContext<S>,
         href: &str,
         spec: &AssetSpec,
-    ) -> Result<AssetRead<T>, TilerError> {
+    ) -> Result<(AssetRead<T>, Option<f64>), TilerError> {
         let wanted: &[u16] = match (&spec.expression, &spec.indexes) {
             (None, Some(indexes)) => indexes,
             _ => &[],
         };
-        let (planes, sample_type) = self
+        let (planes, sample_type, source_nodata) = self
             .window
             .read_typed::<T, S>(
                 tiler,
@@ -416,7 +419,7 @@ impl PlanesTile {
         if self.as_band && planes.len() != 1 {
             return Err(TilerError::BadRequest("Can't use `asset_as_band` for multibands asset".into()));
         }
-        Ok((planes, sample_type, spec.expression.is_none()))
+        Ok(((planes, sample_type, spec.expression.is_none()), source_nodata))
     }
 
     pub async fn asset<S: CogBlockStore>(
@@ -425,30 +428,30 @@ impl PlanesTile {
         href: &str,
         spec: &AssetSpec,
     ) -> Result<AssetRead, TilerError> {
-        self.asset_typed::<f32, S>(tiler, href, spec).await
+        self.asset_typed::<f32, S>(tiler, href, spec).await.map(|(r, _)| r)
     }
 
     #[allow(clippy::type_complexity)]
     fn assemble_item<T>(
         &self,
-        parts: Vec<AssetRead<T>>,
+        parts: Vec<(AssetRead<T>, Option<f64>)>,
         eval_math: fn(&str, &[Vec<T>]) -> Result<Vec<Vec<T>>, TilerError>,
     ) -> Result<ItemBands<T>, TilerError> {
-        let sample_type = parts.first().map_or(SampleType::Uint8, |(_, st, _)| *st);
-        let dtype_rule: DtypeRule = parts.iter().map(|(_, st, _)| *st).collect();
+        let sample_type = parts.first().map_or(SampleType::Uint8, |((_, st, _), _)| *st);
+        let dtype_rule: DtypeRule = parts.iter().map(|((_, st, _), _)| *st).collect();
         let widest = dtype_rule.resolve().unwrap_or(sample_type);
+        let source_nodata = parts.last().and_then(|(_, nd)| *nd);
         let integer = self.expression.is_none()
             && !self.window.unscale()
-            && parts
-                .iter()
-                .all(|(_, st, own)| *own && st.storable_range().is_some());
-        let stacked: usize = parts.iter().map(|(planes, _, _)| planes.len()).sum();
+            && dtype_rule.is_all_integer()
+            && parts.iter().all(|((_, _, own), _)| *own);
+        let stacked: usize = parts.iter().map(|((planes, _, _), _)| planes.len()).sum();
         if stacked > MAX_BANDS_PER_ITEM {
             return Err(TilerError::BadRequest(format!(
                 "{stacked} bands per item are too many for a tile (at most {MAX_BANDS_PER_ITEM}); choose bands with `bidx`"
             )));
         }
-        let mut bands: Vec<Vec<T>> = parts.into_iter().flat_map(|(planes, _, _)| planes).collect();
+        let mut bands: Vec<Vec<T>> = parts.into_iter().flat_map(|((planes, _, _), _)| planes).collect();
         let score_bands = if let Some(expression) = &self.expression {
             if self.selection.accepts_quality_expr() {
                 let raw = bands;
@@ -469,11 +472,12 @@ impl PlanesTile {
             sample_type,
             widest,
             dtype_rule,
+            source_nodata,
         })
     }
 
     async fn item_typed<T: PlaneFloat, S: CogBlockStore>(&self, tiler: &TilerContext<S>, hrefs: &[String]) -> Result<ItemBands<T>, TilerError> {
-        let mut reads: Vec<Reading<'_, AssetRead<T>>> = Vec::with_capacity(hrefs.len());
+        let mut reads: Vec<Reading<'_, (AssetRead<T>, Option<f64>)>> = Vec::with_capacity(hrefs.len());
         for (href, spec) in hrefs.iter().zip(&self.assets) {
             reads.push(Box::pin(self.asset_typed::<T, S>(tiler, href, spec)));
         }
@@ -497,8 +501,7 @@ impl PlanesTile {
     {
         let pixels = self.window.pixels();
         let scene_count = items.len();
-        let mut open_fold: Option<OpenFold<T>> = None;
-        let mut closed_fold: Option<ClosedFold<T>> = None;
+        let mut fold_step: Option<FoldStep<T>> = None;
         let small = matches!(self.window, Window::Tile(_)) && pixels <= 512 * 512;
         let mut ahead = initial_mosaic_ahead(self.selection, small, MOSAIC_SCENES_AHEAD);
         {
@@ -511,8 +514,12 @@ impl PlanesTile {
                     (2 * MAX_PLANE_VALUES / (item.stacked.max(item.bands.len()).max(1) * pixels).max(1))
                         .clamp(1, MOSAIC_SCENES_AHEAD)
                 };
-                let open = match open_fold.take() {
-                    Some(open) => open,
+                let open = match fold_step.take() {
+                    Some(FoldStep::Continue(open)) => open,
+                    Some(done @ FoldStep::Done(_)) => {
+                        fold_step = Some(done);
+                        break;
+                    }
                     None => {
                         let bands = item.bands.len();
                         if bands == 0 || (self.selection.by_last_band() && bands < 2) {
@@ -530,11 +537,8 @@ impl PlanesTile {
                             pixels,
                             true,
                         )?;
-                        OpenFold::new(
-                            new.absent_as(T::from_f64(self.nodata.unwrap_or(0.0))),
-                            item.sample_type,
-                            item.dtype_rule,
-                        )
+                        let absent = self.nodata.or(item.source_nodata).unwrap_or(0.0);
+                        OpenFold::new(new.absent_as(T::from_f64(absent)), item.sample_type, item.dtype_rule)
                     }
                 };
                 if item.bands.len() != open.bands()
@@ -563,23 +567,22 @@ impl PlanesTile {
                     open.push_scene(item.bands.iter().flatten().copied(), item.dtype_rule, item.integer)
                 };
                 match step {
-                    FoldStep::Done(closed) => {
-                        closed_fold = Some(closed);
+                    done @ FoldStep::Done(_) => {
+                        fold_step = Some(done);
                         break;
                     }
                     FoldStep::Continue(next_open) => {
                         if left > 4 && !self.array {
-                            closed_fold = Some(next_open.close());
+                            fold_step = Some(FoldStep::Done(next_open.close()));
                             break;
                         }
-                        open_fold = Some(next_open);
+                        fold_step = Some(FoldStep::Continue(next_open));
                         ahead = ramp_mosaic_ahead(ahead, max_ahead);
                     }
                 }
             }
         }
-        let closed = closed_fold.or_else(|| open_fold.map(OpenFold::close));
-        Ok(closed.and_then(|c| {
+        Ok(fold_step.map(FoldStep::into_closed).and_then(|c| {
             let (fold, sample_type, widest) = c.into_parts();
             finish(fold).map(|selected| (selected, sample_type, widest))
         }))
@@ -1766,5 +1769,67 @@ mod tests {
         }
         assert_eq!(store.active.load(Ordering::SeqCst), 0);
         assert!(store.opened.lock().unwrap().iter().all(|u| u != "mem://1983_pg/s2.tif"));
+    }
+
+    #[tokio::test]
+    async fn planes_mosaic_last_asset_absent_as_respects_source_nodata_1902() {
+        let tile = TileCoord { z: 4, x: 5, y: 6 };
+        let (minx, miny, maxx, maxy) = tile_bounds_3857(tile);
+        let bbox = [minx, miny, maxx, maxy];
+        let mem = MemoryByteStore::new();
+        mem.insert(
+            "mem://p_a_data.tif".to_string(),
+            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, Some(0.0), |_, _, _| 100.0),
+        );
+        mem.insert(
+            "mem://p_a_qual.tif".to_string(),
+            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, Some(-9999.0), |_, _, _| f64::NAN),
+        );
+        mem.insert(
+            "mem://p_b_data.tif".to_string(),
+            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, Some(0.0), |_, _, _| 42.0),
+        );
+        mem.insert(
+            "mem://p_b_qual.tif".to_string(),
+            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, Some(-9999.0), |_, _, _| -5.0),
+        );
+        let tiler = TilerContext::new(mem, 0);
+        let scenes = vec![
+            vec!["mem://p_a_data.tif".to_string(), "mem://p_a_qual.tif".to_string()],
+            vec!["mem://p_b_data.tif".to_string(), "mem://p_b_qual.tif".to_string()],
+        ];
+        let mut pt = make_planes_tile(
+            vec![
+                AssetSpec { name: "data".into(), indexes: Some(vec![1]), expression: None },
+                AssetSpec { name: "qual".into(), indexes: Some(vec![1]), expression: None },
+            ],
+            Window::Tile(make_tile_request(tile.z, tile.x, tile.y, 8, false)),
+        );
+        pt.selection = Selection::LastBandHigh;
+        let (sel, _, _) = pt.mosaic(&tiler, &scenes).await.unwrap().unwrap();
+        assert!(sel.values.iter().all(|&v| (v - 42.0).abs() < 1e-4), "got {:?}", &sel.values[..4]);
+
+        // Explicit nodata override (-1.0 > -5.0) flips the winner back to scene A (100.0).
+        let mem_ovr = MemoryByteStore::new();
+        mem_ovr.insert(
+            "mem://p_a_data.tif".to_string(),
+            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, Some(0.0), |_, _, _| 100.0),
+        );
+        mem_ovr.insert(
+            "mem://p_a_qual.tif".to_string(),
+            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, None, |_, _, _| f64::NAN),
+        );
+        mem_ovr.insert(
+            "mem://p_b_data.tif".to_string(),
+            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, Some(0.0), |_, _, _| 42.0),
+        );
+        mem_ovr.insert(
+            "mem://p_b_qual.tif".to_string(),
+            make_typed_cog(1, 8, 8, bbox, 3857, SampleType::Float32, None, |_, _, _| -5.0),
+        );
+        let tiler_ovr = TilerContext::new(mem_ovr, 0);
+        pt.nodata = Some(-1.0);
+        let (sel_ovr, _, _) = pt.mosaic(&tiler_ovr, &scenes).await.unwrap().unwrap();
+        assert!(sel_ovr.values.iter().all(|&v| (v - 100.0).abs() < 1e-4), "got {:?}", &sel_ovr.values[..4]);
     }
 }
