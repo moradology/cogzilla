@@ -197,8 +197,7 @@ pub(super) fn render_cpu_raw_f32(
         } => with_dem_src(sampler, *band_1based, math.as_ref(), |src| {
             let mut w3 = ThreePlaneWriter::new(&mut out, npix);
             let miss = cogzilla_kernel::terrain_missing_planes(*algorithm);
-            sampler.coord_map.for_each_uv(sampler.w, sampler.h, |_, u, v| {
-                let elev = sampler.sample(src, u, v);
+            sampler.for_each_nearest_or_sample(src, |_, elev| {
                 w3.push(cogzilla_kernel::terrain_sample_f32(*algorithm, elev, 255, miss));
             });
             w3.finish();
@@ -363,8 +362,7 @@ pub(super) fn render_cpu_rgba(
                 cogzilla_kernel::terrain_missing_rgba(*algorithm)
             };
             with_dem_src(sampler, *band_1based, math.as_ref(), |src| {
-                sampler.coord_map.for_each_uv(w, h, |i, u, v| {
-                    let val = sampler.sample(src, u, v);
+                sampler.for_each_nearest_or_sample(src, |i, val| {
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&cogzilla_kernel::terrain_sample_rgba(
                         *algorithm, val, 255, missing,
                     ));
@@ -1366,5 +1364,143 @@ mod tests {
             None,
         );
         assert_eq!(&coh_rgba[0..4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn nearest_separable_matches_exact2d_for_raw_rgba_alpha_and_terrain() {
+        // 4x4 4-band tile (R, G, B with partial NaNs, plus intermediate alpha band)
+        let r = make_f32_band(
+            4,
+            4,
+            &[
+                10.0, f32::NAN, 30.0, 40.0,
+                50.0, 60.0, 70.0, 80.0,
+                90.0, 100.0, f32::NAN, 120.0,
+                130.0, 140.0, 150.0, 160.0,
+            ],
+        );
+        let g = make_f32_band(
+            4,
+            4,
+            &[
+                20.0, 25.0, f32::NAN, 45.0,
+                55.0, 65.0, 75.0, 85.0,
+                95.0, 105.0, f32::NAN, 125.0,
+                135.0, 145.0, 155.0, 165.0,
+            ],
+        );
+        let b = make_f32_band(
+            4,
+            4,
+            &[
+                30.0, f32::NAN, 35.0, 50.0,
+                60.0, 70.0, 80.0, 90.0,
+                100.0, 110.0, f32::NAN, 130.0,
+                140.0, 150.0, 160.0, 170.0,
+            ],
+        );
+        let alpha = make_f32_band(
+            4,
+            4,
+            &[
+                128.0, 255.0, 0.0, 64.0,
+                200.0, f32::NAN, 100.0, 255.0,
+                50.0, 150.0, 250.0, 0.0,
+                255.0, 128.0, 64.0, 32.0,
+            ],
+        );
+        let tiles = make_tile(vec![r, g, b, alpha]);
+
+        let u_cols = vec![-0.6, 0.0, 0.6, 1.4, 2.2, 3.0, 3.6];
+        let v_rows = vec![-0.5, 0.2, 1.0, 1.0, 2.2, 3.5];
+        let w = u_cols.len();
+        let h = v_rows.len();
+
+        let sep_cmap = BboxCoordMap::Separable {
+            u_cols: u_cols.clone(),
+            v_rows: v_rows.clone(),
+        };
+        let mut u_map = Vec::with_capacity(w * h);
+        let mut v_map = Vec::with_capacity(w * h);
+        for &vv in &v_rows {
+            for &uu in &u_cols {
+                u_map.push(uu);
+                v_map.push(vv);
+            }
+        }
+        let exact_cmap = BboxCoordMap::Exact2D { u_map, v_map };
+
+        let mut p_sep = sampler_params(w, h, &sep_cmap, &tiles);
+        p_sep.ifd_width = 4;
+        p_sep.ifd_height = 4;
+        p_sep.ifd_tile_width = 4;
+        p_sep.ifd_tile_height = 4;
+        p_sep.resample = ResampleMode::Nearest;
+        let s_sep = BboxSampler::new(p_sep);
+
+        let mut p_ex = sampler_params(w, h, &exact_cmap, &tiles);
+        p_ex.ifd_width = 4;
+        p_ex.ifd_height = 4;
+        p_ex.ifd_tile_width = 4;
+        p_ex.ifd_tile_height = 4;
+        p_ex.resample = ResampleMode::Nearest;
+        let s_ex = BboxSampler::new(p_ex);
+
+        // Continuous alpha parity (non-finite / OOB pixels become 0.0 in both)
+        let alpha_sep = s_sep.sample_continuous_alpha(Some((4, 255.0))).unwrap();
+        let alpha_ex = s_ex.sample_continuous_alpha(Some((4, 255.0))).unwrap();
+        assert_eq!(
+            alpha_sep.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            alpha_ex.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        );
+
+        let styles = [
+            RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 200.0),
+                colormap: ColormapName::Grayscale,
+            },
+            RenderStyle::Rgb {
+                bands_1based: [1, 2, 3],
+                rescale_min: [0.0; 3],
+                rescale_max: [200.0; 3],
+            },
+            RenderStyle::MultiBand {
+                bands_1based: vec![1, 2, 3],
+            },
+            RenderStyle::Terrain {
+                band_1based: 1,
+                algorithm: DemAlgorithm::Terrarium {
+                    nodata_height: None,
+                },
+                math: None,
+            },
+        ];
+
+        for style in &styles {
+            let raw_sep = render_cpu_raw_f32(&s_sep, style, None);
+            let raw_ex = render_cpu_raw_f32(&s_ex, style, None);
+            assert_eq!(raw_sep, raw_ex, "RawF32 mismatch for {style:?}");
+
+            let rgba_sep = render_cpu_rgba(
+                &s_sep,
+                style,
+                OutputFormat::RawRgba,
+                true,
+                None,
+                None,
+                Some(&alpha_sep),
+            );
+            let rgba_ex = render_cpu_rgba(
+                &s_ex,
+                style,
+                OutputFormat::RawRgba,
+                true,
+                None,
+                None,
+                Some(&alpha_ex),
+            );
+            assert_eq!(rgba_sep, rgba_ex, "RGBA mismatch for {style:?}");
+        }
     }
 }
