@@ -489,9 +489,7 @@ mod tests {
     use cogzilla_catalog::catalog::{DatetimeRange, wgs84_bbox_to_3857};
     use cogzilla_catalog::coverage::SampleGrid;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-    };
+    
 
     #[derive(Clone)]
     struct TimedScene {

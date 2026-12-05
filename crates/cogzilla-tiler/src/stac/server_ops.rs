@@ -815,10 +815,8 @@ mod tests {
 
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::DemAlgorithm;
-    use cogzilla_raster::{SampleType, SpeckleAlgorithm};
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-    };
+    use cogzilla_raster::SpeckleAlgorithm;
+    
 
     use crate::stac::{StacAssetMeta, StacItem};
 

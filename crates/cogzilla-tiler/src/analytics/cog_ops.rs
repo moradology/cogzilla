@@ -366,7 +366,7 @@ mod tests {
     use super::*;
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::DemAlgorithm;
-    use cogzilla_raster::SampleType;
+    
     fn make_synthetic_cog(bands: usize, w: u32, h: u32) -> Vec<u8> {
         cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
             .bounds([-10.0, 40.0, -9.0, 41.0])

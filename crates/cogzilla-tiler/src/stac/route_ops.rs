@@ -617,11 +617,9 @@ mod tests {
 
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::{ColormapName, DemAlgorithm};
-    use cogzilla_raster::SampleType;
+    
     use cogzilla_tiff::RpcCoeffs;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-    };
+    
     use serde_json::json;
 
     use crate::stac::{

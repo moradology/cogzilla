@@ -1187,9 +1187,7 @@ mod tests {
     use cogzilla_catalog::{InMemoryCatalog, SceneEntry};
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::ExprProgram;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-    };
+    
     use serde_json::json;
 
     use crate::mosaic::catalog_ops::{CatalogFilterParams, ResolvedMosaic};

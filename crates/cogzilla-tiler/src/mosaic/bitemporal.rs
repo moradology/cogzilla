@@ -815,9 +815,7 @@ mod tests {
     use cogzilla_catalog::CatalogError;
     use cogzilla_catalog::catalog::DatetimeRange;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-    };
+    
     use serde_json::json;
 
     #[derive(Clone)]
