@@ -931,25 +931,6 @@ pub(crate) fn scene_absent_f64(nodata_override: Option<f64>, cog: &OpenedCog) ->
         .unwrap_or(0.0)
 }
 
-/// Probe up to 63 subsequent scenes to check whether any requires `f64` exact precision.
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-#[allow(dead_code)]
-pub(crate) async fn any_later_scene_needs_f64<S: CogBlockStore>(
-    tiler: &TilerContext<S>,
-    later_scenes: &[Vec<String>],
-) -> bool {
-    for later in later_scenes.iter().take(63) {
-        for href in later {
-            if let Ok(cog) = tiler.open_cog(href).await
-                && cog.index.full_res().sample_type.needs_f64()
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Resolve the typed `.npy` [`SampleType`] for `f64` mosaic outputs.
 #[inline]
 #[allow(dead_code)]

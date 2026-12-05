@@ -9,9 +9,8 @@ use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
-use futures_util::StreamExt;
 
-use crate::array_type::{DtypeRule, SceneRounding, wider_type};
+use crate::array_type::{DtypeRule, SceneRounding, wider_type_many};
 use crate::bbox::render_crs_bbox_style_with_ortho;
 use crate::block_store::{CogBlockStore, next_block_store_cog_id};
 use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
@@ -19,7 +18,7 @@ use crate::plan::RenderStyle;
 use crate::encode::{encode_mosaic_rgba_output, encode_rgba_output};
 use crate::error::{TilerError, asset_fetch_error};
 use crate::geo::web_mercator_buffered_3857_bbox;
-use crate::mosaic::engine::{catalog_err_to_tiler, is_skippable_scene_error, on_one_grid};
+use crate::mosaic::engine::{MAX_MOSAIC_SCENES_PER_TILE, catalog_err_to_tiler, is_skippable_scene_error, on_one_grid};
 use crate::mosaic::fold::{
     FirstAccumulator, FoldStep, MosaicFoldState, OpenFold, SceneErrorTracker,
     encode_f32_raw_or_npy, encode_f64_raw_or_npy, encode_rgba_with_gpu_fallback,
@@ -27,6 +26,7 @@ use crate::mosaic::fold::{
     style_is_full_identity_bands,
 };
 use crate::mosaic::loader::OrderedLoads;
+pub use crate::mosaic::loader::headers::MosaicHeaders;
 use crate::ortho::OrthoOptions;
 use crate::stac::multi_asset::render_multi_asset_bbox_with_ortho;
 
@@ -65,39 +65,25 @@ pub fn scene_data_bands_and_dtype(cogs: &[Arc<OpenedCog>]) -> (u16, SampleType) 
         };
         (db, full.sample_type)
     } else {
-        let st = cogs
-            .iter()
-            .map(|c| c.index.full_res().sample_type)
-            .reduce(wider_type)
+        let st = wider_type_many(cogs.iter().map(|c| c.index.full_res().sample_type))
             .unwrap_or(SampleType::Float32);
         (cogs.len().min(u16::MAX as usize) as u16, st)
     }
-}
-
-/// Concurrently probe scene headers (bounded to 8 in-flight opens) to widen an optional
-/// initial sample type before choosing `f32` vs `f64` or 16-bit PNG output formats.
-/// Callers should cap the number of scenes before flattening into `uris`.
-pub async fn prescan_widest_sample_type<S: CogBlockStore>(
-    tiler: &TilerContext<S>,
-    uris: Vec<String>,
-    initial: Option<SampleType>,
-) -> Option<SampleType> {
-    let mut rule = initial.map_or(DtypeRule::empty(), DtypeRule::of);
-    let mut stream = futures_util::stream::iter(uris)
-        .map(|href| async move { tiler.open_cog(&href).await })
-        .buffer_unordered(8);
-    while let Some(res) = stream.next().await {
-        if let Ok(cog) = res {
-            rule.insert(cog.index.full_res().sample_type);
-        }
-    }
-    rule.resolve()
 }
 
 pub async fn open_scene_cogs<S: CogBlockStore>(
     store: &S,
     scene: &[String],
     nodata: Option<f64>,
+) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
+    open_scene_cogs_with_headers(store, scene, nodata, None).await
+}
+
+async fn open_scene_cogs_with_headers<S: CogBlockStore>(
+    store: &S,
+    scene: &[String],
+    nodata: Option<f64>,
+    headers: Option<&MosaicHeaders>,
 ) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
     if scene.is_empty() {
         return Err(TilerError::BadRequest(
@@ -110,23 +96,26 @@ pub async fn open_scene_cogs<S: CogBlockStore>(
             scene.len()
         )));
     }
-    if scene.len() == 1 {
-        let cog = store
-            .open_cog(&scene[0], next_block_store_cog_id())
-            .await
-            .map_err(|e| asset_fetch_error(&scene[0], e))?;
+    if let [href] = scene {
+        let cog = match headers.and_then(|headers| headers.get(href)) {
+            Some(result) => result,
+            None => store.open_cog(href, next_block_store_cog_id()).await,
+        }
+        .map_err(|e| asset_fetch_error(href, e))?;
         return Ok(vec![store.with_nodata(&cog, nodata)]);
     }
     let mut js = tokio::task::JoinSet::new();
-    for (idx, u) in scene.iter().enumerate() {
-        let s = store.clone();
-        let url = u.clone();
+    for (idx, url) in scene.iter().enumerate() {
+        let cached = headers.and_then(|headers| headers.get(url));
+        let store = store.clone();
+        let url = url.clone();
         js.spawn(async move {
-            let res = s
-                .open_cog(&url, next_block_store_cog_id())
-                .await
-                .map_err(|e| asset_fetch_error(&url, e));
-            (idx, res)
+            let result = match cached {
+                Some(result) => result,
+                None => store.open_cog(&url, next_block_store_cog_id()).await,
+            }
+            .map_err(|e| asset_fetch_error(&url, e));
+            (idx, result)
         });
     }
     let mut slots: Vec<Option<Arc<OpenedCog>>> = vec![None; scene.len()];
@@ -179,8 +168,9 @@ pub(crate) async fn try_open_scene_cogs<S: CogBlockStore>(
     scene: &[String],
     nodata: Option<f64>,
     tracker: &mut SceneErrorTracker,
+    headers: Option<&MosaicHeaders>,
 ) -> Result<Option<Vec<Arc<OpenedCog>>>, TilerError> {
-    match open_scene_cogs(store, scene, nodata).await {
+    match open_scene_cogs_with_headers(store, scene, nodata, headers).await {
         Ok(cogs) => Ok(Some(cogs)),
         Err(e) => {
             tracker.record_open_error(scene, e, true, false)?;
@@ -440,6 +430,8 @@ pub async fn render_scene_crs_bbox<S: CogBlockStore>(
 /// Request parameters needed by mosaic tile rendering and pixel selection.
 #[derive(Debug, Clone)]
 pub struct MosaicTileRenderOpts<'a> {
+    pub headers: Option<&'a MosaicHeaders>,
+    pub output_dtype: Option<SampleType>,
     pub pixel_selection: Selection,
     pub nodata: Option<f64>,
     pub buffer: f32,
@@ -502,7 +494,7 @@ where
         resolve_resample,
         paint_fn,
     } = cb;
-    let scenes = &scenes[..scenes.len().min(64)];
+    let scenes = &scenes[..scenes.len().min(MAX_MOSAIC_SCENES_PER_TILE)];
     let out_dim = (treq.tile_size as f32 + 2.0 * opts.buffer).round() as u32;
     let bbox_3857 = web_mercator_buffered_3857_bbox(
         treq.tile.z,
@@ -546,7 +538,7 @@ where
         async move {
             let mut local_tracker = SceneErrorTracker::default();
             let Some(cogs) =
-                try_open_scene_cogs(&tiler.store, scene, opts.nodata, &mut local_tracker).await?
+                try_open_scene_cogs(&tiler.store, scene, opts.nodata, &mut local_tracker, opts.headers).await?
             else {
                 return Ok::<_, TilerError>(ScenePipelineOutcome {
                     local_tracker,
@@ -700,12 +692,12 @@ where
             && (method.holds_scenes() || n_px >= 512 * 512);
         return block_in_place_if_multithread(offload_cpu, || {
             let selected = fold_state.finish_f64(default_nb, n_px, f64::NAN);
-            let kind = resolve_f64_npy_sample_type(
+            let kind = opts.output_dtype.unwrap_or_else(|| resolve_f64_npy_sample_type(
                 method,
                 scenes.len(),
                 opts.unscale,
                 widest_sample_type,
-            );
+            ));
             Ok(encode_f64_raw_or_npy(
                 &selected.values,
                 selected.bands,
@@ -1019,7 +1011,9 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         return_mask: opts.return_mask,
         mosaic_mode: true,
     };
-    let mut needs_bbox_mosaic = !first_on_one_grid || !fast_check.can_use_fast_path();
+    let mut needs_bbox_mosaic = !first_on_one_grid || !fast_check.can_use_fast_path()
+        || opts.output_dtype.is_some()
+        || (treq.format == OutputFormat::NpyF64 && scenes.len() > 1);
     if !needs_bbox_mosaic
         && !opts.colormap_explicit
         && !opts.has_custom_colormap
@@ -1029,7 +1023,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
     }
 
     if needs_bbox_mosaic {
-        let scenes = &scenes[..scenes.len().min(64)];
+        let scenes = &scenes[..scenes.len().min(MAX_MOSAIC_SCENES_PER_TILE)];
         let out_dim = (treq.tile_size as f32 + 2.0 * opts.buffer).round() as u32;
         let bbox_3857 = web_mercator_buffered_3857_bbox(
             treq.tile.z,
@@ -1068,7 +1062,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                     }
                     let mut local_tracker = SceneErrorTracker::default();
                     let cogs =
-                        try_open_scene_cogs(&tiler.store, scene, opts.nodata, &mut local_tracker)
+                        try_open_scene_cogs(&tiler.store, scene, opts.nodata, &mut local_tracker, opts.headers)
                             .await?;
                     Ok::<_, TilerError>((scene.as_slice(), cogs, local_tracker))
                 }
@@ -1153,11 +1147,11 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         if matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
             let default_nb = default_raw_band_count(&treq.style, opts.pixel_selection);
             let (nb, vals, _, _, out_kind) = acc.into_f64(default_nb);
-            let kind = if opts.unscale {
+            let kind = opts.output_dtype.unwrap_or_else(|| if opts.unscale {
                 SampleType::Float64
             } else {
                 out_kind.unwrap_or(SampleType::Float64)
-            };
+            });
             let bytes = encode_f64_raw_or_npy(
                 &vals,
                 nb,
@@ -1165,7 +1159,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 out_dim as usize,
                 treq.format,
                 kind,
-                None,
+                crate::output::select::npy_absent_fill(opts.unscale, opts.return_mask, opts.nodata),
                 opts.return_mask,
             );
             return Ok(MosaicStyledTile { bytes, has_unfilled_pixels });
@@ -1390,6 +1384,8 @@ mod tests {
         // 2) render_ops.rs needs_bbox_mosaic RGBA path (buffer > 0)
         let mut failed = Vec::new();
         let opts_buf = MosaicTileRenderOpts {
+            headers: None,
+            output_dtype: None,
             pixel_selection: Selection::First,
             nodata: None,
             buffer: 1.0,
@@ -1491,6 +1487,7 @@ mod tests {
         // 5) composite_ops.rs bbox composite path
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
         let bbox_opts = MosaicBboxCompositeOpts {
+            output_dtype: None,
             pixel_selection: Selection::First,
             nodata: None,
             unscale: false,
@@ -1660,6 +1657,8 @@ mod tests {
         let tiler = TilerContext::new(store, 16 * 1024 * 1024);
 
         let opts = MosaicTileRenderOpts {
+            headers: None,
+            output_dtype: None,
             pixel_selection: Selection::First,
             nodata: Some(-9999.0),
             buffer: 0.0,
@@ -2017,6 +2016,8 @@ mod tests {
                     unscale: false,
                 },
                 &MosaicTileRenderOpts {
+                    headers: None,
+                    output_dtype: None,
                     pixel_selection: method,
                     nodata: None,
                     buffer: 0.0,
@@ -2104,6 +2105,8 @@ mod tests {
                 unscale: false,
             },
             &MosaicTileRenderOpts {
+                headers: None,
+                output_dtype: None,
                 pixel_selection: Selection::QualityHigh,
                 nodata: None,
                 buffer: 0.0,
@@ -2194,6 +2197,8 @@ mod tests {
                         unscale: false,
                     },
                     &MosaicTileRenderOpts {
+                        headers: None,
+                        output_dtype: None,
                         pixel_selection: method,
                         nodata: None,
                         buffer: 0.0,
@@ -2307,6 +2312,8 @@ mod tests {
                     unscale: false,
                 },
                 &MosaicTileRenderOpts {
+                    headers: None,
+                    output_dtype: None,
                     pixel_selection: method,
                     nodata: None,
                     buffer: 0.0,

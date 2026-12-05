@@ -100,6 +100,7 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) bbox_crs: Option<(cogzilla_tiler::deps::proj::CrsModel, u16)>,
     pub(in crate::http) bbox_param: Option<[f64; 4]>,
     pub(in crate::http) format_param: Option<String>,
+    pub(in crate::http) output_dtype: Option<String>,
     pub(in crate::http) minzoom: Option<u8>,
     pub(in crate::http) maxzoom: Option<u8>,
     pub(in crate::http) tile_format: Option<String>,

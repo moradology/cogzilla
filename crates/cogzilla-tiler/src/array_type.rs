@@ -114,6 +114,12 @@ impl DtypeRule {
         self.mask != 0 && (self.mask & Self::ANY_FLOAT_MASK) == 0
     }
 
+    /// Whether any original input requires f64 to preserve its samples.
+    #[inline]
+    pub(crate) const fn has_wide_input(self) -> bool {
+        self.mask & !Self::NARROW_FOR_F32_MASK != 0
+    }
+
     /// Record another sample type into this accumulator.
     #[inline]
     pub fn insert(&mut self, st: SampleType) {
@@ -138,7 +144,7 @@ impl DtypeRule {
             return Some(Self::ALL_TYPES[self.mask.trailing_zeros() as usize]);
         }
         if (self.mask & Self::ANY_FLOAT_MASK) != 0 {
-            return Some(if (self.mask & !Self::NARROW_FOR_F32_MASK) == 0 {
+            return Some(if !self.has_wide_input() {
                 T::Float32
             } else {
                 T::Float64

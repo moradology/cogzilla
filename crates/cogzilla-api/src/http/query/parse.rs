@@ -75,7 +75,7 @@ fn new_parsed_query() -> ParsedQuery {
         unscale: false, strict: false, return_mask: super::spec::DEFAULT_RETURN_MASK, return_geometry: true, zones_url: None,
         id_field: None, columns: None, shape_mask: true, buffer: 0.0, alg_buffer: None,
         coord_crs_3857: false, coord_crs: None, coord_crs_epsg: None, dst_crs: None,
-        bounds_crs: None, bbox_crs: None, bbox_param: None, format_param: None, minzoom: None,
+        bounds_crs: None, bbox_crs: None, bbox_param: None, format_param: None, output_dtype: None, minzoom: None,
         maxzoom: None, tile_format: None, tile_scale: None, algorithm: None, azimuth: dem.azimuth,
         azimuth_param: dem.azimuth_param, altitude: dem.altitude, z_factor: dem.z_factor,
         blend_intensity: dem.blend_intensity, multidirectional: dem.multidirectional,
@@ -368,6 +368,7 @@ fn parse_single_part(
             "normalize" => set_bool(&mut pq.dem_normalize, v, &mut bad),
             "cast_shadows" => set_bool(&mut pq.cast_shadows, v, &mut bad),
             "format" | "f" => pq.format_param = Some(super::types::decode_format_alias(v)),
+            "output_dtype" => pq.output_dtype = Some(v.to_owned()),
             "bbox" => match parse_bbox4(&percent_decode(v)) {
                 Some((b, None)) => pq.bbox_param = Some(b),
                 _ => bad("expected bbox=minx,miny,maxx,maxy"),

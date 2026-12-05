@@ -1,9 +1,10 @@
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::io::{ByteBudget, EvictTarget, SampledCandidates, SyncMap};
+use cogzilla_tiler::deps::io::{ByteBudget, CogSourceVersion, EvictTarget, SampledCandidates, SyncMap};
 use dashmap::DashMap;
 use hyper::header::{HeaderName, HeaderValue};
 use tokio::sync::Notify;
@@ -159,8 +160,27 @@ pub fn attach_failed_assets<B>(resp: &mut hyper::Response<B>, failed: &[String])
     attach_cached_headers(resp, &extra.headers, extra.has_failed_assets);
 }
 
+type SourceVersions = Arc<[CogSourceVersion]>;
+pub(crate) type SourceValidator<'a> =
+    dyn Fn(SourceVersions) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> + Sync + 'a;
+
+type RenderOutput = (Bytes, &'static str, Option<String>, TileHeaders);
+
+struct RenderedTile {
+    output: RenderOutput,
+    sources: Option<SourceVersions>,
+}
+
+impl From<RenderOutput> for RenderedTile {
+    fn from(output: RenderOutput) -> Self {
+        Self { output, sources: None }
+    }
+}
+
 struct ReadyEntry {
     tile: CachedTile,
+    sources: Option<SourceVersions>,
+    generation: u64,
     byte_len: usize,
     last_used: AtomicU64,
 }
@@ -326,6 +346,16 @@ impl TileCache {
     /// so post-invalidation callers start fresh renders and stale completions never repopulate
     /// `ready`.
     pub fn evict_uris(&self, uris: &[&str]) {
+        self.evict_matching_uris(uris, true);
+    }
+
+    /// Legacy URI checks may report uncertainty for a whole candidate list.
+    /// Entries with recorded versions perform their own checks on lookup.
+    pub(crate) fn evict_for_unverified_uris(&self, uris: &[&str]) {
+        self.evict_matching_uris(uris, false);
+    }
+
+    fn evict_matching_uris(&self, uris: &[&str], include_versioned: bool) {
         if uris.is_empty() {
             return;
         }
@@ -343,7 +373,12 @@ impl TileCache {
         });
         let mut removed = 0u64;
         self.ready.retain(|key, entry| {
-            if tile_key_affected_by_uris(key, uris) {
+            let affected = match &entry.sources {
+                Some(sources) => include_versioned
+                    && sources.iter().any(|source| uris.contains(&source.uri.as_str())),
+                None => tile_key_affected_by_uris(key, uris),
+            };
+            if affected {
                 removed = removed.saturating_add(entry.byte_len as u64);
                 false
             } else {
@@ -360,7 +395,7 @@ impl TileCache {
         self.budget.touch()
     }
 
-    fn insert_ready(&self, key: Arc<str>, tile: CachedTile) {
+    fn insert_ready(&self, key: Arc<str>, tile: CachedTile, sources: Option<SourceVersions>) {
         if self.budget.max_bytes() == 0 || tile.has_failed_assets() {
             return;
         }
@@ -369,7 +404,12 @@ impl TileCache {
             .iter()
             .map(|(k, v)| k.as_str().len() + v.len() + 16)
             .sum();
-        let byte_len = tile.bytes.len() + key.len() + headers_bytes + 64;
+        let source_bytes = sources.as_ref().map_or(0, |sources| {
+            sources.iter().map(|source| {
+                std::mem::size_of::<CogSourceVersion>() + source.uri.capacity()
+            }).sum()
+        });
+        let byte_len = tile.bytes.len() + key.len() + headers_bytes + source_bytes + 64;
         if (byte_len as u64) > self.budget.max_bytes() {
             return;
         }
@@ -382,6 +422,8 @@ impl TileCache {
                 key,
                 ReadyEntry {
                     tile,
+                    sources,
+                    generation: stamp,
                     byte_len,
                     last_used: AtomicU64::new(stamp),
                 },
@@ -425,7 +467,7 @@ impl TileCache {
             has_failed_assets: false,
             extra_headers: Arc::from([]),
         };
-        self.insert_ready(Arc::from(key), tile);
+        self.insert_ready(Arc::from(key), tile, None);
     }
 
     /// Execute `render_fn` with request-level singleflight deduplication and optional LRU caching.
@@ -470,7 +512,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
     {
-        self.get_or_render_full(key, false, policy, || async move {
+        self.get_or_render_full(key, false, policy, None, || async move {
             let (bytes, ct) = render_fn().await?;
             Ok((bytes, ct, None, TileHeaders::default()))
         })
@@ -488,7 +530,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
     {
-        self.get_or_render_full(key, true, CachePolicy::CacheAndCoalesce, || async move {
+        self.get_or_render_full(key, true, CachePolicy::CacheAndCoalesce, None, || async move {
             let (bytes, ct) = render_fn().await?;
             Ok((bytes, ct, None, TileHeaders::default()))
         })
@@ -507,7 +549,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str, TileHeaders), EngineError>>,
     {
-        self.get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, || async move {
+        self.get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, None, || async move {
             let (bytes, ct, headers) = render_fn().await?;
             Ok((bytes, ct, None, headers))
         })
@@ -558,7 +600,7 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
     {
-        self.get_or_render_full(key, false, policy, || async move {
+        self.get_or_render_full(key, false, policy, None, || async move {
             let (bytes, ct, etag_extra) = render_fn().await?;
             Ok((bytes, ct, etag_extra, TileHeaders::default()))
         })
@@ -582,7 +624,7 @@ impl TileCache {
             >,
         >,
     {
-        self.get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, render_fn)
+        self.get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, None, render_fn)
             .await
     }
 
@@ -624,37 +666,88 @@ impl TileCache {
             >,
         >,
     {
-        self.get_or_render_full(key, false, policy, render_fn).await
+        self.get_or_render_full(key, false, policy, None, render_fn).await
     }
 
-    async fn get_or_render_full<F, Fut>(
+    /// Validate an exact ready entry's source generations before serving it.
+    /// An incomplete source trace can be shared by waiters but is never retained.
+    #[cfg(any(feature = "pgstac", test))]
+    pub(crate) async fn get_or_render_with_sources<F, Fut>(
         &self,
         key: String,
-        force_etag: bool,
-        policy: CachePolicy,
+        validate: &SourceValidator<'_>,
         render_fn: F,
     ) -> Result<CachedTile, EngineError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<
-            Output = Result<
-                (Bytes, &'static str, Option<String>, TileHeaders),
-                EngineError,
-            >,
-        >,
+        Fut: Future<Output = Result<(Bytes, &'static str, Option<Vec<CogSourceVersion>>), EngineError>>,
     {
-        let use_ready = matches!(policy, CachePolicy::CacheAndCoalesce);
+        self.get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, Some(validate), || async move {
+            let (bytes, ct, sources) = render_fn().await?;
+            Ok(RenderedTile {
+                output: (bytes, ct, None, TileHeaders::default()),
+                sources: sources.filter(|sources| !sources.is_empty()).map(Arc::from),
+            })
+        }).await
+    }
+
+    async fn ready_hit(
+        &self,
+        key: &str,
+        validate: Option<&SourceValidator<'_>>,
+    ) -> Option<CachedTile> {
+        let get_tile = |entry: &ReadyEntry| {
+            self.budget.touch_hit(&entry.last_used);
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            entry.tile.clone()
+        };
+        let Some(validate) = validate else {
+            return self.ready.with_value(key, |entry| entry.sources.is_none().then(|| get_tile(entry)))?;
+        };
+        loop {
+            let (generation, sources) =
+                self.ready.with_value(key, |entry| (entry.generation, entry.sources.clone()))?;
+            if let Some(sources) = sources
+                && validate(sources).await
+            {
+                if let Some(tile) = self.ready.with_value(key, |entry| {
+                    (entry.generation == generation).then(|| get_tile(entry))
+                }).flatten() {
+                    return Some(tile);
+                }
+            } else {
+                // Once an entry can be removed here, the render that published
+                // it has detached. A miss cannot join that completed flight.
+                let _publish_guard = self.publish_lock.write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some((_, entry)) =
+                    self.ready.remove_if(key, |_, entry| entry.generation == generation)
+                {
+                    self.budget.sub(entry.byte_len as u64);
+                }
+            }
+            // Validation awaited without holding the map lock. A concurrent
+            // replacement must be validated on its own source versions.
+        }
+    }
+
+    async fn get_or_render_full<F, Fut, Product>(
+        &self,
+        key: String,
+        force_etag: bool,
+        policy: CachePolicy,
+        validate: Option<&SourceValidator<'_>>,
+        render_fn: F,
+    ) -> Result<CachedTile, EngineError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Product, EngineError>>,
+        Product: Into<RenderedTile>,
+    {
+        let use_ready = matches!(policy, CachePolicy::CacheAndCoalesce) && self.max_bytes() > 0;
         let use_coalesce = !matches!(policy, CachePolicy::Bypass);
 
-        // 1. Fast path: encoded tile micro-cache hit (zero Arc allocation on hit!)
-        if use_ready
-            && self.max_bytes() > 0
-            && let Some(tile) = self.ready.with_value(key.as_str(), |entry| {
-                self.budget.touch_hit(&entry.last_used);
-                entry.tile.clone()
-            })
-        {
-            self.hits.fetch_add(1, Ordering::Relaxed);
+        if use_ready && let Some(tile) = self.ready_hit(&key, validate).await {
             return Ok(tile);
         }
 
@@ -666,15 +759,8 @@ impl TileCache {
         // `render_fn().await` site below avoids duplicating `Fut` in this async state machine.
         let singleflight = if use_coalesce {
             loop {
-                // Re-check ready cache in case a previous owner just completed
-                if use_ready
-                    && self.max_bytes() > 0
-                    && let Some(tile) = self.ready.with_value(&key, |entry| {
-                        self.budget.touch_hit(&entry.last_used);
-                        entry.tile.clone()
-                    })
-                {
-                    self.hits.fetch_add(1, Ordering::Relaxed);
+                // Re-check in case a previous singleflight owner just published.
+                if use_ready && let Some(tile) = self.ready_hit(&key, validate).await {
                     return Ok(tile);
                 }
 
@@ -746,7 +832,9 @@ impl TileCache {
         };
 
         match Box::pin(render_fn()).await {
-            Ok((bytes, content_type, etag_extra, extra_headers)) => {
+            Ok(product) => {
+                let RenderedTile { output: (bytes, content_type, etag_extra, extra_headers), sources } =
+                    product.into();
                 let has_failed = extra_headers.has_failed_assets;
                 let etag = (!has_failed && (force_etag || is_binary_content_type(content_type)))
                     .then(|| match etag_extra {
@@ -768,16 +856,15 @@ impl TileCache {
                     // Publish into `ready` under `publish_lock.read()` BEFORE detaching `inflight`
                     // so a concurrent `clear()` or scoped `evict_uris()` (write lock) cannot slip
                     // between the staleness check and `ready` insertion (#1626).
-                    if use_ready && !has_failed {
-                        let _publish_guard = self
-                            .publish_lock
-                            .read()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if !slot_ref.stale.load(Ordering::Acquire)
-                            && self.clear_epoch.load(Ordering::Acquire) == start_epoch
-                        {
-                            self.insert_ready(key, tile.clone());
-                        }
+                    let retain = use_ready && !has_failed && (validate.is_none() || sources.is_some());
+                    let _publish_guard = retain.then(|| {
+                        self.publish_lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    });
+                    if retain
+                        && !slot_ref.stale.load(Ordering::Acquire)
+                        && self.clear_epoch.load(Ordering::Acquire) == start_epoch
+                    {
+                        self.insert_ready(key, tile.clone(), sources);
                     }
                     guard.detach();
                 }
@@ -1324,6 +1411,107 @@ mod tests {
             "/cog/tiles/WebMercatorQuad/0/0/0.png?url=http%3A%2F%2Forigin-a%2F%FF.tif",
             &["http://origin-a/\u{FFFD}.tif"],
         ));
+    }
+
+    #[tokio::test]
+    async fn dependency_validation_only_applies_to_the_entry_it_checked() {
+        let uri = "https://origin.test/a.tif";
+        let key = "/collections/first/tiles/0/0/0.png";
+        let sources = |source_id| Some(vec![CogSourceVersion { uri: uri.into(), source_id }]);
+        let always_fresh: &SourceValidator<'_> = &|_| Box::pin(async { true });
+
+        for old_is_fresh in [true, false] {
+            let cache = TileCache::new(64 * 1024);
+            cache.get_or_render_with_sources(key.into(), always_fresh, || async {
+                Ok((Bytes::from_static(b"old"), "image/png", sources(1)))
+            }).await.unwrap();
+
+            let started = Notify::new();
+            let release = Notify::new();
+            let checked = std::sync::Mutex::new(Vec::new());
+            let validate: &SourceValidator<'_> = &|versions| {
+                let (started, release, checked) = (&started, &release, &checked);
+                Box::pin(async move {
+                    let source_id = versions[0].source_id;
+                    checked.lock().unwrap().push(source_id);
+                    if source_id == 1 {
+                        started.notify_one();
+                        release.notified().await;
+                        old_is_fresh
+                    } else {
+                        true
+                    }
+                })
+            };
+
+            let request = cache.get_or_render_with_sources(key.into(), validate, || async {
+                panic!("the replacement tile should be a cache hit")
+            });
+            tokio::pin!(request);
+            tokio::select! {
+                _ = started.notified() => {}
+                _ = &mut request => panic!("the first validation should wait for release"),
+            }
+
+            cache.evict_uris(&[uri]);
+            cache.get_or_render_with_sources(key.into(), always_fresh, || async {
+                Ok((Bytes::from_static(b"new"), "image/png", sources(2)))
+            }).await.unwrap();
+
+            release.notify_one();
+            assert_eq!(&request.await.unwrap().bytes[..], b"new");
+            assert_eq!(*checked.lock().unwrap(), [1, 2]);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalidated_source_render_cannot_replace_new_ready_tile() {
+        let cache = TileCache::new(64 * 1024);
+        let uri = "https://origin.test/a.tif";
+        let key = "/collections/first/tiles/0/0/0.png";
+        let validate: &SourceValidator<'_> = &|_| Box::pin(async { true });
+        let sources = |source_id| Some(vec![CogSourceVersion { uri: uri.into(), source_id }]);
+        let started = Notify::new();
+        let release = Notify::new();
+        let old = cache.get_or_render_with_sources(key.into(), validate, || async {
+            started.notify_one();
+            release.notified().await;
+            Ok((Bytes::from_static(b"old"), "image/png", sources(1)))
+        });
+        tokio::pin!(old);
+        tokio::select! {
+            _ = started.notified() => {}
+            _ = &mut old => panic!("the old render should wait for release"),
+        }
+
+        cache.evict_uris(&[uri]);
+        let new = cache.get_or_render_with_sources(key.into(), validate, || async {
+            Ok((Bytes::from_static(b"new"), "image/png", sources(2)))
+        }).await.unwrap();
+        assert_eq!(&new.bytes[..], b"new");
+        release.notify_one();
+        let _ = old.await.unwrap();
+
+        let ready = cache.get_or_render_with_sources(key.into(), validate, || async {
+            panic!("the new render should still be cached")
+        }).await.unwrap();
+        assert_eq!(&ready.bytes[..], b"new");
+    }
+
+    #[tokio::test]
+    async fn source_checked_render_without_a_complete_trace_is_not_retained() {
+        let cache = TileCache::new(64 * 1024);
+        let key = "/collections/first/tiles/0/0/0.png";
+        let validate: &SourceValidator<'_> = &|_| Box::pin(async {
+            panic!("an incomplete trace must never become a ready entry")
+        });
+        for (bytes, sources) in [(b"one", None), (b"two", Some(Vec::new()))] {
+            let tile = cache.get_or_render_with_sources(key.into(), validate, || async {
+                Ok((Bytes::from_static(bytes), "image/png", sources))
+            }).await.unwrap();
+            assert_eq!(&tile.bytes[..], bytes);
+        }
+        assert_eq!(cache.current_bytes(), 0);
     }
 
     #[tokio::test]

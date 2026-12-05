@@ -17,8 +17,9 @@ use crate::ortho::OrthoOptions;
 use crate::cog::{BandRequest, TilerContext};
 use crate::encode::encode_rgba_output_colour;
 use crate::error::TilerError;
+use crate::mosaic::loader::headers::MosaicHeaders;
 use crate::mosaic::fold::{
-    FirstAccumulator, add_f32_le_bytes_to_fold, any_later_scene_needs_f64,
+    FirstAccumulator, add_f32_le_bytes_to_fold,
     band_request_is_full_identity, decode_f64_or_f32_samples, feed_f64_or_widened_f32_to_fold,
     rgba_is_all_opaque, rgba_is_grey, scene_absent_f64,
 };
@@ -109,15 +110,17 @@ where
     let mut first_acc: Option<FirstAccumulator> = None;
     let mut selecting: Option<(Fold, Option<BandRequest>, usize)> = None;
     let mut selecting_f64: Option<(Fold<f64>, usize)> = None;
+    let mut exact_first = false;
     let visual_array = p.colormap_explicit || formula.is_some() || p.has_rescale;
     let mut map_after: Option<MapAfterFormula> = None;
     let mut one_grey = false;
+    let mut headers = MosaicHeaders::default();
     let mut raw_read_rules: Vec<DtypeRule> = Vec::new();
 
     for (n, scene) in p.scenes.iter().enumerate() {
         let mut cogs = Vec::with_capacity(scene.len());
         for href in scene {
-            cogs.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, p.nodata))?);
+            cogs.push(headers.open(tiler, href, p.nodata).await?);
         }
         if raw_read_rules.is_empty() {
             raw_read_rules = cogs
@@ -220,22 +223,22 @@ where
             };
             let absent_cog = cogs.last().unwrap_or(&cogs[0]);
             let absent = scene_absent_f64(p.nodata, absent_cog);
-            let mut any_wide = raw_read_rules
-                .iter()
-                .filter_map(|r| r.resolve())
-                .any(|st| st.needs_f64());
-            if n == 0 && raw_values && !p.unscale && !any_wide && p.scenes.len() > 1 {
-                any_wide = any_later_scene_needs_f64(tiler, &p.scenes[1..]).await;
-            }
-            let use_f64 = raw_values
-                && !p.unscale
-                && any_wide
-                && crate::output::select::supports_exact_f64_resample(resample)
-                && matches!(
-                    bands,
-                    BandRequest::Single { .. } | BandRequest::Rgb { .. } | BandRequest::MultiBand { .. }
-                );
             if n == 0 {
+                let can_use_f64 = raw_values
+                    && !p.unscale
+                    && crate::output::select::supports_exact_f64_resample(resample)
+                    && matches!(
+                        bands,
+                        BandRequest::Single { .. } | BandRequest::Rgb { .. } | BandRequest::MultiBand { .. }
+                    );
+                // First can switch precision on demand, using only scenes that
+                // can still contribute a value.
+                exact_first = can_use_f64 && method == Selection::First;
+                if can_use_f64 && !exact_first {
+                    let hrefs = p.scenes[1..].iter().flatten().cloned().collect();
+                    headers = MosaicHeaders::scan(tiler, hrefs, &cogs, true).await;
+                }
+                let use_f64 = headers.needs_f64() || (exact_first && scene_dtype_rule.has_wide_input());
                 if use_f64 {
                     selecting_f64 = Some((
                         fold_within_limits_with_score_bands::<f64>(
@@ -277,13 +280,31 @@ where
                     ));
                 }
             }
+            if exact_first
+                && scene_dtype_rule.has_wide_input()
+                && let Some((narrow, _, bands)) = selecting.take()
+            {
+                let mut wide = fold_within_limits_with_score_bands::<f64>(
+                    Selection::First, None, p.scenes.len(), bands, bands, width * height, false,
+                )?;
+                if let Some(selected) = narrow.finish() {
+                    // A first-valid fold only needs the values already set.
+                    wide.add(selected.values.into_iter().map(f64::from), false);
+                }
+                selecting_f64 = Some((wide, bands));
+            }
             let kind = scene_dtype_rule.resolve();
             let round = kind.and_then(|k| SceneRounding::of(reads_whole, k, resample));
             // The score bands are the bands as read, which round whatever `bands` is.
             let score_whole = !p.unscale && scene_dtype_rule.is_all_integer();
             let score_round = kind.and_then(|k| SceneRounding::of(score_whole, k, resample));
             if let Some((fold, expected_count)) = &mut selecting_f64 {
-                let values = render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&bands, OutputFormat::RawF64)).await?;
+                let format = if method == Selection::First && !scene_dtype_rule.has_wide_input() {
+                    OutputFormat::RawF32
+                } else {
+                    OutputFormat::RawF64
+                };
+                let values = render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&bands, format)).await?;
                 let score_vals = if needs_raw_score {
                     if score_count != fold.score_bands() {
                         continue;
@@ -1318,5 +1339,101 @@ mod tests {
             "bidx=2&quality_expr=b1 without expression: expected scene 1 (200.0), got {:?}",
             &vals[..4]
         );
+    }
+
+    #[tokio::test]
+    async fn numeric_mosaic_keeps_a_wide_sample_after_scene_64() {
+        let store = MemoryByteStore::new();
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let narrow = "mem://1804_narrow.tif";
+        let wide = "mem://1804_wide.tif";
+        store.insert(
+            narrow,
+            make_cog(1, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 1.0),
+        );
+        store.insert(
+            wide,
+            make_cog(1, 4, 4, bbox, 4326, SampleType::Int32, None, |_, _, _| 16_777_217.0),
+        );
+        let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+        for position in [64, 65] {
+            let mut scenes = vec![vec![narrow.to_string()]; 65];
+            scenes[position - 1] = vec![wide.to_string()];
+            let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+            p.fixed_dims = Some((4, 4));
+            p.selection = Some(Selection::Highest);
+            p.want_array = true;
+            p.return_mask = false;
+            let default_cb = default_single_band_callbacks();
+            let cb = CrsMosaicCallbacks {
+                build_bands: default_cb.build_bands,
+                apply_unscale: default_cb.apply_unscale,
+                paint_selected: default_cb.paint_selected,
+                resolve_raw_st: |reads: &[SampleType]| reads[0],
+            };
+            let (npy, _) = render_crs_bbox_mosaic(&tiler, &p, cb).await.unwrap();
+            let start = 10 + usize::from(u16::from_le_bytes(npy[8..10].try_into().unwrap()));
+            let header = std::str::from_utf8(&npy[10..start]).unwrap();
+            assert!(header.contains("<i4"), "{header}");
+            let sample = i32::from_le_bytes(npy[start..start + 4].try_into().unwrap());
+            assert_eq!(sample, 16_777_217, "wide scene at position {position}");
+        }
+    }
+
+    #[tokio::test]
+    async fn numeric_first_only_opens_scenes_needed_for_coverage() {
+        use crate::mosaic::loader::gated_store::{GateMode, GatedStore};
+
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let mem = MemoryByteStore::new();
+        let full = "mem://first/full.tif";
+        let hole = "mem://first/hole.tif";
+        let wide = "mem://first/wide.tif";
+        let rear = "mem://first/rear.tif";
+        mem.insert(full, make_cog(1, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 7.0));
+        mem.insert(hole, make_cog(1, 4, 4, bbox, 4326, SampleType::Uint8, Some(0.0), |_, x, _| {
+            if x < 2 { 7.0 } else { 0.0 }
+        }));
+        mem.insert(wide, make_cog(1, 4, 4, bbox, 4326, SampleType::Int32, None, |_, _, _| 16_777_217.0));
+        mem.insert(rear, make_cog(1, 4, 4, bbox, 4326, SampleType::Float64, None, |_, _, _| 1.25));
+
+        for (front, descr, filled_right, expected_opens) in [
+            (full, "|u1", 7, vec![full]),
+            (hole, "<i4", 16_777_217, vec![hole, wide]),
+        ] {
+            let scenes: Vec<_> = [front, wide, rear].map(|href| vec![href.to_owned()]).into();
+            let store = GatedStore::new(mem.clone(), GateMode::Exact(front.into()), None);
+            let tiler = TilerContext::new(store.clone(), 0);
+            let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
+            p.fixed_dims = Some((4, 4));
+            p.want_array = true;
+            p.return_mask = false;
+            let render = render_crs_bbox_mosaic(&tiler, &p, default_single_band_callbacks());
+            tokio::pin!(render);
+            tokio::select! {
+                biased;
+                _ = &mut render => panic!("front scene must wait for release"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(*store.opened.lock().unwrap(), [front]);
+            store.release();
+
+            let (npy, _) = render.await.unwrap();
+            let start = 10 + usize::from(u16::from_le_bytes(npy[8..10].try_into().unwrap()));
+            let header = std::str::from_utf8(&npy[10..start]).unwrap();
+            assert!(header.contains(descr), "{header}");
+            let sample = |i| {
+                if descr == "|u1" {
+                    i32::from(npy[start + i])
+                } else {
+                    let offset = start + i * 4;
+                    i32::from_le_bytes(npy[offset..offset + 4].try_into().unwrap())
+                }
+            };
+            assert_eq!((sample(0), sample(2)), (7, filled_right));
+            let mut opened = store.opened.lock().unwrap().clone();
+            opened.dedup();
+            assert_eq!(opened, expected_opens);
+        }
     }
 }

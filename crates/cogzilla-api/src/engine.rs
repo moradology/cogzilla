@@ -325,6 +325,7 @@ pub struct MosaicJsonCacheEntry {
 struct CatalogEntry {
     catalog: Arc<dyn SceneCatalog>,
     source: Option<NamedCatalogSource>,
+    output_dtype: Option<cogzilla_tiler::deps::raster::SampleType>,
     is_startup: bool,
     dynamic_bytes: Option<u64>,
     generation: u64,
@@ -992,6 +993,7 @@ impl TileEngine {
                 CatalogEntry {
                     catalog,
                     source,
+                    output_dtype: None,
                     is_startup: true,
                     dynamic_bytes: None,
                     generation,
@@ -1017,7 +1019,7 @@ impl TileEngine {
         catalog: Arc<dyn SceneCatalog>,
         approx_bytes: u64,
     ) -> Result<bool, RegisterCatalogError> {
-        self.register_dynamic_catalog_inner(name, catalog, approx_bytes, None)
+        self.register_dynamic_catalog_with_dtype(name, catalog, approx_bytes, None, None)
     }
 
     /// Dynamically register or replace a GeoParquet spatial catalog via HTTP `POST /mosaic/register`,
@@ -1031,10 +1033,10 @@ impl TileEngine {
         catalog: Arc<dyn SceneCatalog>,
         approx_bytes: u64,
     ) -> Result<bool, RegisterCatalogError> {
-        self.register_dynamic_catalog_inner(name, catalog, approx_bytes, Some((url, opts)))
+        self.register_dynamic_catalog_with_dtype(name, catalog, approx_bytes, Some((url, opts)), None)
     }
 
-    fn register_dynamic_catalog_inner(
+    pub(crate) fn register_dynamic_catalog_with_dtype(
         &self,
         name: String,
         catalog: Arc<dyn SceneCatalog>,
@@ -1043,6 +1045,7 @@ impl TileEngine {
             String,
             cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions,
         )>,
+        output_dtype: Option<cogzilla_tiler::deps::raster::SampleType>,
     ) -> Result<bool, RegisterCatalogError> {
         let displaced = {
             let _guard = self
@@ -1089,6 +1092,7 @@ impl TileEngine {
                 CatalogEntry {
                     catalog,
                     source,
+                    output_dtype,
                     is_startup,
                     dynamic_bytes: Some(requested_bytes),
                     generation,
@@ -1144,14 +1148,21 @@ impl TileEngine {
         &self,
         name: &str,
     ) -> Result<Option<Arc<dyn SceneCatalog>>, EngineError> {
+        Ok(self.resolve_catalog_with_dtype(name).await?.map(|(catalog, _)| catalog))
+    }
+
+    pub(crate) async fn resolve_catalog_with_dtype(
+        &self,
+        name: &str,
+    ) -> Result<Option<(Arc<dyn SceneCatalog>, Option<cogzilla_tiler::deps::raster::SampleType>)>, EngineError> {
         let entry = self
             .catalogs
             .get(name)
-            .map(|e| (Arc::clone(&e.catalog), e.source.clone(), e.generation));
-        let Some((catalog, source, generation)) = entry else {
+            .map(|e| (Arc::clone(&e.catalog), e.source.clone(), e.generation, e.output_dtype));
+        let Some((catalog, source, generation, output_dtype)) = entry else {
             return Ok(None);
         };
-        match source {
+        let catalog = match source {
             Some(NamedCatalogSource::Geoparquet { url, opts }) => {
                 let cat = cogzilla_tiler::mosaic::catalog_ops::resolve_geoparquet_catalog_cached(
                     &self.geoparquet_cache,
@@ -1160,16 +1171,17 @@ impl TileEngine {
                     opts,
                 )
                 .await?;
-                Ok(Some(cat as Arc<dyn SceneCatalog>))
+                cat as Arc<dyn SceneCatalog>
             }
             Some(NamedCatalogSource::Json { uri, cached }) => {
                 let cat = self
                     .resolve_json_catalog_cached(name, &uri, &cached, generation)
                     .await?;
-                Ok(Some(cat))
+                cat
             }
-            None => Ok(Some(catalog)),
-        }
+            None => catalog,
+        };
+        Ok(Some((catalog, output_dtype)))
     }
 
     async fn resolve_json_catalog_cached(

@@ -330,9 +330,12 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
         ])]), "application/json");
 
     // Tiles (4 TiTiler variants)
-    let tile_q = concat(&[&extra_render, &ps(&[
+    let mut tile_q = concat(&[&extra_render, &ps(&[
         P::Int("tilesize", "Tile pixel dimension"), P::Num("buffer", "Tile buffer in pixels"), P::Int("padding", "Accepted (0..=64) for TiTiler compatibility (no-op; ignored)"),
     ])]);
+    if caps.mosaic {
+        tile_q.push(P::Str("output_dtype", "Fixed sample dtype for numeric NPY or GeoTIFF tiles, for example float64. Defaults to the mosaic declaration or per-tile inference.").to_json());
+    }
     add_tile_variants(
         paths,
         &TileVariantSpec {
@@ -562,6 +565,7 @@ pub(crate) fn pgstac_paths() -> Value {
             P::Bool("exitwhenfull", "Stop scanning once the geometry is fully covered (default true)"),
             P::Bool("skipcovered", "Skip items fully covered by earlier ones (default true)"),
             P::Str("pixel_selection", "Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, lastbandlow, lastbandhigh, count)"),
+            P::Str("output_dtype", "Fixed sample dtype for numeric NPY or GeoTIFF tiles, for example float64. Defaults to the registered search declaration or per-tile inference."),
             P::Str("ids", "Comma-separated item IDs"),
             P::Str("bbox", "Bounding box filter minx,miny,maxx,maxy"),
             P::Str("datetime", "RFC 3339 timestamp or start/end interval filter"),
@@ -703,6 +707,7 @@ pub(crate) fn pgstac_paths() -> Value {
             _ if tail.starts_with("tiles/") => {
                 image(&mut names); names.push("tilesize"); names.extend(source(true)); names.extend(LAYER); names.extend(selection);
                 names.extend(["buffer", "padding"]); names.extend(RENDER);
+                if !item { names.push("output_dtype"); }
                 (assets, content_type) = (Some(true), "image/png");
             }
             _ if tail.starts_with("bbox/") || tail.starts_with("feature") || tail.starts_with("preview") => {
@@ -737,7 +742,7 @@ pub(crate) fn pgstac_paths() -> Value {
                 let mut operation = post_op(tag, summary, params, GEOJSON_REF, content_type);
                 operation["requestBody"]["content"]["application/json"]["schema"] = json!({
                     "type": "object",
-                    "description": "STAC API search (collections, ids, bbox, intersects, datetime, query, filter, filter-lang, sortby) with an optional metadata object"
+                    "description": "STAC API search with optional metadata. Set metadata.cogzilla.output_dtype to declare the dtype of numeric mosaic tiles."
                 });
                 operation
             }

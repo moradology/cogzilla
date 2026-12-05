@@ -75,10 +75,25 @@ pub(super) async fn stac_items_array_in_its_type(engine: &TileEngine, asked: Opt
     };
     apply_asked(asked, &assets, rw.as_deref(), data)
 }
-pub(super) async fn mosaic_array_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, urls: &[String], sel: cogzilla_tiler::deps::kernel::pixel_selection::Selection, data: Bytes) -> Bytes {
+pub(super) async fn mosaic_array_in_its_type(
+    engine: &TileEngine,
+    asked: Option<ArrayAsked>,
+    urls: &[String],
+    sel: cogzilla_tiler::deps::kernel::pixel_selection::Selection,
+    data: Bytes,
+    headers: Option<&cogzilla_tiler::mosaic::render_ops::MosaicHeaders>,
+) -> Bytes {
     tiler_ar::apply_mosaic_array_asked(asked, urls, sel, data, |cap| async move {
         let mut cogs = Vec::with_capacity(cap);
-        for u in urls.iter().take(cap) { if let Ok(c) = engine.store.open_uri(u).await { cogs.push(c); } }
+        if let Some(headers) = headers {
+            cogs.extend(urls.iter().filter_map(|url| headers.get(url)?.ok()));
+        } else {
+            for url in urls.iter().take(cap) {
+                if let Ok(cog) = engine.store.open_uri(url).await {
+                    cogs.push(cog);
+                }
+            }
+        }
         cogs
     }, ParsedQuery::geotiff_write_options, shown_array).await
 }

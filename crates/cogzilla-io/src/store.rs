@@ -2193,6 +2193,26 @@ pub struct CogStore {
     invalidation_log: Arc<InvalidationLog>,
 }
 
+/// The in-process generation of a COG source consulted by a render.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CogSourceVersion {
+    pub uri: String,
+    pub source_id: u64,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct CogReadScope {
+    store_id: u64,
+    sources: HashMap<String, u64>,
+    complete: bool,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+tokio::task_local! {
+    static COG_READ_SCOPE: std::cell::RefCell<CogReadScope>;
+}
+
 /// Identifies a single invalidated COG source for scoped downstream cache eviction (#1224).
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3515,9 +3535,80 @@ impl CogStore {
         self.open_source_unchecked(uri)
     }
 
+    /// Capture the COG versions opened by a render on this store in the current task.
+    ///
+    /// A failed open or two different versions of the same URI makes the result
+    /// unsuitable for a warm cache. Detached tasks do not inherit the capture.
+    pub async fn capture_cog_reads<T>(
+        &self,
+        render: impl std::future::Future<Output = T>,
+    ) -> (T, Option<Vec<CogSourceVersion>>) {
+        // A nested scope would otherwise hide its reads from the outer render.
+        let _ = COG_READ_SCOPE.try_with(|scope| scope.borrow_mut().complete = false);
+        let scope = std::cell::RefCell::new(CogReadScope {
+            store_id: self.store_id(),
+            sources: HashMap::new(),
+            complete: true,
+        });
+        COG_READ_SCOPE.scope(scope, async {
+            let result = render.await;
+            let sources = COG_READ_SCOPE.with(|scope| {
+                let mut scope = scope.borrow_mut();
+                (scope.complete && !scope.sources.is_empty()).then(|| {
+                    scope.sources.drain().map(|(uri, source_id)| CogSourceVersion { uri, source_id }).collect()
+                })
+            });
+            (result, sources)
+        }).await
+    }
+
+    /// Check that the metadata cache still holds the exact generations used by a render.
+    pub fn cog_sources_are_current(&self, sources: &[CogSourceVersion]) -> bool {
+        sources.iter().all(|source| {
+            self.inner.datasets_by_uri.with_value(&source.uri, |entry| {
+                entry.view.source_id == source.source_id
+            }) == Some(true)
+        })
+    }
+
+    /// Validate the original generations without opening a missing or replaced source.
+    pub async fn revalidate_cog_sources(&self, sources: &[CogSourceVersion]) -> bool {
+        for source in sources {
+            let Some(cog) = self.get_ready_uri(&source.uri) else {
+                return false;
+            };
+            if cog.source_id != source.source_id
+                || !matches!(self.is_cached_cog_fresh(&source.uri, &cog).await, Ok(true))
+            {
+                return false;
+            }
+        }
+        // An earlier dependency can be replaced while a later one awaits its validator.
+        self.cog_sources_are_current(sources)
+    }
+
     /// Open (or fetch from metadata cache) any local path, `file://`, `http(s)://`, or `s3://` COG.
     /// Singleflight-deduplicated so a 32-tile cold burst against a new S3 COG issues only 1 header GET.
     pub async fn open_uri(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
+        let result = self.open_uri_inner(uri).await;
+        let _ = COG_READ_SCOPE.try_with(|scope| {
+            let mut scope = scope.borrow_mut();
+            if scope.store_id != self.store_id() {
+                scope.complete = false;
+            } else if let Ok(cog) = &result {
+                match scope.sources.get(uri) {
+                    Some(&source_id) if source_id != cog.source_id => scope.complete = false,
+                    Some(_) => {}
+                    None => { scope.sources.insert(uri.to_owned(), cog.source_id); }
+                }
+            } else {
+                scope.complete = false;
+            }
+        });
+        result
+    }
+
+    async fn open_uri_inner(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
         self.allowlist.check_url(uri)?;
         loop {
             if let Some(cog) = self.get_ready_uri(uri) {
@@ -7829,6 +7920,42 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
             .await
             .unwrap();
         assert_eq!(status, crate::UriFreshness::Unknown);
+    }
+
+    #[tokio::test]
+    async fn cog_reads_distinguish_a_reopened_uri_from_its_original_generation() {
+        let bytes = build_sparse_tiled_tiff(16, 8, 1);
+        let server = crate::test_http::MockHttpServer::spawn(move |request| {
+            crate::test_http::MockResponse::range_bytes(&request, &bytes).header("ETag", r#""test""#)
+        }).await;
+        let a = format!("{}/a.tif", server.url());
+        let b = format!("{}/b.tif", server.url());
+        let base = CogStore::new(1024 * 1024);
+        let store = CogStore::with_limits(1024 * 1024, 1, Arc::clone(&base.upstream_limiter));
+
+        let (old_id, sources) = store.capture_cog_reads(async {
+            let first = store.open_uri(&a).await.unwrap();
+            let again = store.open_uri(&a).await.unwrap();
+            assert_eq!(first.source_id, again.source_id);
+            first.source_id
+        }).await;
+        let sources = sources.unwrap();
+        assert_eq!(sources, [CogSourceVersion { uri: a.clone(), source_id: old_id }]);
+        assert!(store.revalidate_cog_sources(&sources).await);
+
+        store.open_uri(&b).await.unwrap();
+        assert!(!store.revalidate_cog_sources(&sources).await);
+        let reopened = store.open_uri(&a).await.unwrap();
+        assert_ne!(reopened.source_id, old_id);
+        assert_eq!(store.ensure_uris_fresh(&[a.clone()]).await.unwrap(), crate::UriFreshness::Fresh);
+        assert!(!store.revalidate_cog_sources(&sources).await);
+
+        let (_, mixed) = store.capture_cog_reads(async {
+            store.open_uri(&a).await.unwrap();
+            store.open_uri(&b).await.unwrap();
+            store.open_uri(&a).await.unwrap();
+        }).await;
+        assert!(mixed.is_none());
     }
 
     #[test]
