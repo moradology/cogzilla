@@ -3558,6 +3558,33 @@ mod tests {
     }
 
     #[test]
+    fn masked_64bit_stats_round_once_from_the_integer() {
+        // Rounding through f64 first would give 2^62 / 2^63 (bits 0x5e800000 / 0x5f000000).
+        let i = (1i64 << 62) + (1 << 38) + 1;
+        let u = (1u64 << 63) + (1 << 39) + 1;
+        let band = |data: BandData| DecodedBand {
+            width: 2,
+            height: 1,
+            data,
+            stats: BlockStats { all_nodata: false, no_nodata: true, min: 0.0, max: 0.0 },
+        };
+        let i64_band = || BandData::I64 { data: vec![i, 7].into(), nodata: None, valid: None };
+        let u64_band = || BandData::U64 { data: vec![u, 7].into(), nodata: None, valid: None };
+        let cases: [(&dyn Fn() -> BandData, u32); 2] = [(&i64_band, 0x5e80_0001), (&u64_band, 0x5f00_0001)];
+        let alpha = band(BandData::U8 { data: vec![255, 0].into(), nodata: None });
+        for (data, bits) in cases {
+            let mut masked = DecodedTile { bands: vec![band(data())] };
+            apply_mask_to_tile(&mut masked, &[255, 0]);
+            let mut alpha_masked = DecodedTile { bands: vec![band(data())] };
+            apply_alpha_band_to_tile(&mut alpha_masked, &alpha);
+            for tile in [masked, alpha_masked] {
+                let stats = &tile.bands[0].stats;
+                assert_eq!((stats.min.to_bits(), stats.max.to_bits()), (bits, bits));
+            }
+        }
+    }
+
+    #[test]
     fn chunky_rgba_and_gray_alpha_ignore_gdal_nodata_on_alpha_channel() {
         let mut layout = BlockLayout {
             tile_width: 2,
