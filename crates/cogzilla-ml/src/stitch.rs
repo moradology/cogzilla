@@ -624,8 +624,9 @@ fn compute_mosaic_layout(patches: &[StitchPatch]) -> Result<MosaicLayout, MlErro
     })
 }
 
-/// Blend a horizontal strip `[row_start .. row_start + strip_h)` of the output mosaic with
-/// bounded RAM (`channels * strip_h * out_w`).
+/// Visit every unmasked pixel of `patch` that lands in rows `[row_start .. row_start + strip_h)`
+/// of the mosaic, calling `row_state` once per patch row and `on_pixel` with
+/// `(state, px, dst_pix, src_pix)`.
 #[inline(always)]
 fn visit_patch_strip<R>(
     patch: &StitchPatch,
@@ -663,6 +664,11 @@ fn visit_patch_strip<R>(
     }
 }
 
+/// Blend a horizontal strip `[row_start .. row_start + strip_h)` of the output mosaic with
+/// bounded RAM (`channels * strip_h * out_w`).
+///
+/// `hann_wx` caches the Hann column weights of the last patch width seen; callers that blend
+/// many strips pass the same buffer so the weights are computed once per width, not per strip.
 fn blend_strip(
     patches: &[StitchPatch],
     layout: &MosaicLayout,
@@ -670,6 +676,7 @@ fn blend_strip(
     strip_h: usize,
     blend: BlendMode,
     nodata_fill: f32,
+    hann_wx: &mut Vec<f64>,
 ) -> Vec<f32> {
     let out_w = layout.width as usize;
     let channels = layout.channels;
@@ -684,8 +691,16 @@ fn blend_strip(
 
             for (p_idx, patch) in patches.iter().enumerate() {
                 let (pw, ph) = (patch.width as usize, patch.height as usize);
+                let oy = layout.offsets[p_idx].1;
+                if oy >= row_start + strip_h || oy + ph <= row_start {
+                    continue;
+                }
+                if hann_wx.len() != pw {
+                    hann_wx.clear();
+                    hann_wx.extend((0..pw).map(|x| hann_weight_1d(x, pw)));
+                }
+                let wx = &hann_wx[..];
                 let patch_pixels = pw * ph;
-                let wx: Vec<f64> = (0..pw).map(|x| hann_weight_1d(x, pw)).collect();
                 visit_patch_strip(
                     patch,
                     layout.offsets[p_idx],
@@ -832,6 +847,7 @@ pub fn stitch_to_f32_grid(
         layout.height as usize,
         blend,
         nodata_fill,
+        &mut Vec::new(),
     );
     Ok((
         data,
@@ -889,6 +905,7 @@ pub fn stitch_patches(
             let mut cached_ty: Option<u32> = None;
             let mut cached_strip: Vec<f32> = Vec::new();
             let mut cached_strip_h: usize = 0;
+            let mut hann_wx: Vec<f64> = Vec::new();
 
             let cog_bytes = try_write_geotiff_tiled_with_options(&spec, opts, |tx, ty, band, dst| {
                 if cached_ty != Some(ty) {
@@ -901,6 +918,7 @@ pub fn stitch_patches(
                         strip_h,
                         cfg.blend,
                         nodata_fill,
+                        &mut hann_wx,
                     );
                     cached_strip_h = strip_h;
                     cached_ty = Some(ty);
@@ -945,6 +963,7 @@ pub fn stitch_patches(
                     layout.height as usize,
                     cfg.blend,
                     f32::NAN,
+                    &mut Vec::new(),
                 );
                 let pixels = (layout.width as usize) * (layout.height as usize);
                 blended[..pixels].iter().map(|&v| f64::from(v)).collect()
