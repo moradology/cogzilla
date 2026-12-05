@@ -6,6 +6,7 @@ use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize, gpu_band_stats_to_json};
 
+use super::band_unscale_needs_f64;
 use super::tiles::StatsTiles;
 
 pub(super) fn build_stats_separable_coords(
@@ -125,6 +126,7 @@ pub(super) fn compute_expression_statistics_cpu(
     // 1-pass fused GPU fast path for unmasked `/cog/statistics?expression=...`:
     // evaluates each expression + 3-stage histogram/percentile reduction directly on the GPU
     // (12 KB readback, zero CPU pixel loop, zero 67 MB Vec<f32> alloc/upload).
+    // The GPU unscales in f32, so a scale/offset f32 cannot hold takes the CPU's f64 unscale.
     if poly_mask.is_none()
         && tile_masks.is_none()
         && !opts.categorical
@@ -133,6 +135,12 @@ pub(super) fn compute_expression_statistics_cpu(
         && exprs
             .iter()
             .all(|(_, prog)| !prog.used_bands.is_empty() && prog.used_bands.len() <= 8)
+        && !(unscale
+            && exprs.iter().any(|(_, prog)| {
+                prog.used_bands
+                    .iter()
+                    .any(|&b1| band_unscale_needs_f64(cog, usize::from(b1.saturating_sub(1))))
+            }))
     {
         let (u_cols, v_rows) = build_stats_separable_coords(ifd, step, tile_xs, tile_ys);
         if u_cols.len().saturating_mul(v_rows.len()) == denom_pixels
