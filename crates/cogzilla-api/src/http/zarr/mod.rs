@@ -30,7 +30,7 @@ mod tests_icechunk_crs;
 #[cfg(test)]
 mod tests_kerchunk;
 
-pub(crate) use self::bridge::{ZarrOpenOpts, build_zarr_asset_info_value, open_zarr_asset, zarr_zoom_range};
+pub(crate) use self::bridge::{build_zarr_asset_info_value, zarr_zoom_range};
 pub(super) use self::routes::handle;
 
 /// Store adapter bridging local filesystem paths, remote URIs, and Kerchunk/Icechunk virtual
