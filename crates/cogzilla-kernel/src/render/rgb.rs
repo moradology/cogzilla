@@ -1940,6 +1940,142 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
     }
 }
 
+/// Borrowed scratch-backed row sink for packed RGB8 (`RGBA == false`) or RGBA8 (`RGBA == true`)
+/// `N x N` image tiles (`Png`, `Webp`, `Jpeg`, `RawRgba`).
+///
+/// Supports both push-style streaming ([`Self::write_row`], avoiding intermediate full-tile planes
+/// on the clean widened RGB hot path) and pull-style encoding via [`encode_packed_rgb_rows`] /
+/// [`encode_packed_rgb_rows_with_scratch`].
+pub(super) struct PackedRgbRowSink<'a, const N: usize, const RGBA: bool> {
+    format: OutputFormat,
+    img_buf: &'a mut Vec<u8>,
+    row_buf: &'a mut Vec<u8>,
+    stride: usize,
+    total: usize,
+}
+
+impl<'a, const N: usize, const RGBA: bool> PackedRgbRowSink<'a, N, RGBA> {
+    const BPP: usize = if RGBA { 4 } else { 3 };
+    const PNG_COLOR: u8 = if RGBA { 6 } else { 2 };
+
+    #[inline(always)]
+    pub(super) fn new(
+        format: OutputFormat,
+        img_buf: &'a mut Vec<u8>,
+        row_buf: &'a mut Vec<u8>,
+    ) -> Self {
+        let (stride, total) = if matches!(format, OutputFormat::Png) {
+            let stride = 1 + N * Self::BPP;
+            let total = N * stride;
+            if img_buf.len() < total {
+                img_buf.resize(total, 0);
+            }
+            if row_buf.len() < N * Self::BPP {
+                row_buf.resize(N * Self::BPP, 0);
+            }
+            (stride, total)
+        } else {
+            let stride = N * Self::BPP;
+            let total = N * stride;
+            if img_buf.len() < total {
+                img_buf.resize(total, 0);
+            }
+            (stride, total)
+        };
+        Self {
+            format,
+            img_buf,
+            row_buf,
+            stride,
+            total,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn write_row(&mut self, py: usize, fill: impl FnOnce(&mut [u8])) {
+        if matches!(self.format, OutputFormat::Png) {
+            let row = &mut self.row_buf[..N * Self::BPP];
+            fill(row);
+            let dst = &mut self.img_buf[py * self.stride..(py + 1) * self.stride];
+            if RGBA {
+                filter_sub_rgba_row(row, dst);
+            } else {
+                filter_sub_rgb_row(row, dst);
+            }
+        } else {
+            fill(&mut self.img_buf[py * self.stride..(py + 1) * self.stride]);
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn finish(self) -> Bytes {
+        if matches!(self.format, OutputFormat::Png) {
+            encode_filtered_png(N as u32, N as u32, Self::PNG_COLOR, &self.img_buf[..self.total])
+        } else {
+            encode_rgba_or_rgb_tail(N as u32, &self.img_buf[..self.total], !RGBA, self.format)
+        }
+    }
+}
+
+/// Encode an `N x N` packed RGB8 (`RGBA == false`) or RGBA8 (`RGBA == true`) image tile using
+/// caller-borrowed scratch buffers and a monomorphized row-producing closure `fill_row(py, row)`.
+#[inline(always)]
+pub(super) fn encode_packed_rgb_rows_with_scratch<const N: usize, const RGBA: bool>(
+    format: OutputFormat,
+    img_buf: &mut Vec<u8>,
+    row_buf: &mut Vec<u8>,
+    mut fill_row: impl FnMut(usize, &mut [u8]),
+) -> Bytes {
+    let mut sink = PackedRgbRowSink::<N, RGBA>::new(format, img_buf, row_buf);
+    for py in 0..N {
+        sink.write_row(py, |row| fill_row(py, row));
+    }
+    sink.finish()
+}
+
+/// Encode an `N x N` packed RGB8 (`RGBA == false`) or RGBA8 (`RGBA == true`) image tile, borrowing
+/// thread-local [`SCRATCH`] buffers.
+#[inline(always)]
+pub(super) fn encode_packed_rgb_rows<const N: usize, const RGBA: bool>(
+    format: OutputFormat,
+    fill_row: impl FnMut(usize, &mut [u8]),
+) -> Bytes {
+    SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let sc = &mut *guard;
+        encode_packed_rgb_rows_with_scratch::<N, RGBA>(
+            format,
+            &mut sc.img_buf,
+            &mut sc.row_buf,
+            fill_row,
+        )
+    })
+}
+
+/// Encode 3 planar CHW `f32` channels (`N * N * 3 * 4` headerless little-endian bytes) by driving
+/// `plan` pixel-by-pixel with `sample_rgb(u, v) -> [f32; 3]`.
+#[inline(always)]
+pub(super) fn encode_rgb_f32_planes<const N: usize>(
+    plan: &CoordPlan<N>,
+    mut sample_rgb: impl FnMut(f32, f32) -> [f32; 3],
+) -> Bytes {
+    let plane_bytes = N * N * 4;
+    let mut out = vec![0u8; plane_bytes * 3];
+    let (r_plane, rest) = out.split_at_mut(plane_bytes);
+    let (g_plane, b_plane) = rest.split_at_mut(plane_bytes);
+    for py in 0..N {
+        let row_off = py * N;
+        for_each_pixel_in_row(plan, py, |px, u, v| {
+            let [r, g, b] = sample_rgb(u, v);
+            let off = (row_off + px) * 4;
+            r_plane[off..off + 4].copy_from_slice(&r.to_le_bytes());
+            g_plane[off..off + 4].copy_from_slice(&g.to_le_bytes());
+            b_plane[off..off + 4].copy_from_slice(&b.to_le_bytes());
+        });
+    }
+    Bytes::from(out)
+}
+
 fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: bool>(
     plan: &CoordPlan<N>,
     srcs: &[BandSource<'_>; 3],
@@ -1970,108 +2106,22 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
             }
             out.freeze()
         }
-        OutputFormat::Png => SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let sc = &mut *guard;
+        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
             if CLEAN {
-                let stride = 1 + N * 3;
-                let total = N * stride;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                if sc.row_buf.len() < N * 3 {
-                    sc.row_buf.resize(N * 3, 0);
-                }
-                let nearest_plan = if !BILINEAR {
-                    Some(CleanRgbNearestPlan::build(plan, srcs, inv, mins))
-                } else {
-                    None
-                };
-                for py in 0..N {
-                    let row_rgb = &mut sc.row_buf[..N * 3];
+                let nearest_plan = (!BILINEAR).then(|| CleanRgbNearestPlan::build(plan, srcs, inv, mins));
+                encode_packed_rgb_rows::<N, false>(style.format, |py, row_rgb| {
                     if BILINEAR {
                         sample_rgb_bilinear_row_clean(plan, py, srcs, inv, mins, row_rgb);
                     } else if let Some(ref np) = nearest_plan {
                         np.sample_row(plan, py, srcs, inv, mins, row_rgb);
                     }
-                    filter_sub_rgb_row(row_rgb, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-                }
-                encode_filtered_png(N as u32, N as u32, 2, &sc.img_buf[..total])
+                })
             } else {
-                let stride = 1 + N * 4;
-                let total = N * stride;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                if sc.row_buf.len() < N * 4 {
-                    sc.row_buf.resize(N * 4, 0);
-                }
-                for py in 0..N {
-                    let row_rgba = &mut sc.row_buf[..N * 4];
+                encode_packed_rgb_rows::<N, true>(style.format, |py, row_rgba| {
                     sample_rgb_row_nonclean::<N, BILINEAR>(plan, py, srcs, inv, mins, fill, row_rgba);
-                    filter_sub_rgba_row(row_rgba, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-                }
-                encode_filtered_png(N as u32, N as u32, 6, &sc.img_buf[..total])
+                })
             }
-        }),
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let sc = &mut *guard;
-            if CLEAN {
-                let total = N * N * 3;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                let buf = &mut sc.img_buf[..total];
-                let nearest_plan = if !BILINEAR {
-                    Some(CleanRgbNearestPlan::build(plan, srcs, inv, mins))
-                } else {
-                    None
-                };
-                for py in 0..N {
-                    let row_off = py * N * 3;
-                    if BILINEAR {
-                        sample_rgb_bilinear_row_clean(
-                            plan,
-                            py,
-                            srcs,
-                            inv,
-                            mins,
-                            &mut buf[row_off..row_off + N * 3],
-                        );
-                    } else if let Some(ref np) = nearest_plan {
-                        np.sample_row(
-                            plan,
-                            py,
-                            srcs,
-                            inv,
-                            mins,
-                            &mut buf[row_off..row_off + N * 3],
-                        );
-                    }
-                }
-                encode_rgba_or_rgb_tail(N as u32, buf, true, style.format)
-            } else {
-                let total = N * N * 4;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                let buf = &mut sc.img_buf[..total];
-                for py in 0..N {
-                    let row_off = py * N * 4;
-                    sample_rgb_row_nonclean::<N, BILINEAR>(
-                        plan,
-                        py,
-                        srcs,
-                        inv,
-                        mins,
-                        fill,
-                        &mut buf[row_off..row_off + N * 4],
-                    );
-                }
-                encode_rgba_or_rgb_tail(N as u32, buf, false, style.format)
-            }
-        }),
+        }
     }
 }
 
@@ -2128,47 +2178,8 @@ pub fn render_rgb_bands<const N: usize>(
                     return SCRATCH.with(|cell| {
                         let mut guard = cell.borrow_mut();
                         let sc = &mut *guard;
-                        if matches!(style.format, OutputFormat::Png) {
-                            let stride = 1 + N * 3;
-                            let total = N * stride;
-                            if sc.img_buf.len() < total {
-                                sc.img_buf.resize(total, 0);
-                            }
-                            if sc.row_buf.len() < N * 3 {
-                                sc.row_buf.resize(N * 3, 0);
-                            }
-                            widened_rgb_separable_stream_clean(
-                                u,
-                                v,
-                                srcs,
-                                SeparableTables {
-                                    mode,
-                                    scale_x: sx,
-                                    scale_y: sy,
-                                    cols: &cols,
-                                    rows: &rows,
-                                },
-                                |py, rr, rg, rb| {
-                                    let row = &mut sc.row_buf[..N * 3];
-                                    for px in 0..N {
-                                        let off = px * 3;
-                                        row[off] = rescale_u8(rr[px], inv[0], mins[0]);
-                                        row[off + 1] = rescale_u8(rg[px], inv[1], mins[1]);
-                                        row[off + 2] = rescale_u8(rb[px], inv[2], mins[2]);
-                                    }
-                                    filter_sub_rgb_row(
-                                        row,
-                                        &mut sc.img_buf[py * stride..(py + 1) * stride],
-                                    );
-                                },
-                            );
-                            return encode_filtered_png(N as u32, N as u32, 2, &sc.img_buf[..total]);
-                        }
-                        let total = N * N * 3;
-                        if sc.img_buf.len() < total {
-                            sc.img_buf.resize(total, 0);
-                        }
-                        let buf = &mut sc.img_buf[..total];
+                        let mut sink =
+                            PackedRgbRowSink::<N, false>::new(style.format, &mut sc.img_buf, &mut sc.row_buf);
                         widened_rgb_separable_stream_clean(
                             u,
                             v,
@@ -2181,16 +2192,17 @@ pub fn render_rgb_bands<const N: usize>(
                                 rows: &rows,
                             },
                             |py, rr, rg, rb| {
-                                let row = &mut buf[py * N * 3..(py + 1) * N * 3];
-                                for px in 0..N {
-                                    let off = px * 3;
-                                    row[off] = rescale_u8(rr[px], inv[0], mins[0]);
-                                    row[off + 1] = rescale_u8(rg[px], inv[1], mins[1]);
-                                    row[off + 2] = rescale_u8(rb[px], inv[2], mins[2]);
-                                }
+                                sink.write_row(py, |row| {
+                                    for px in 0..N {
+                                        let off = px * 3;
+                                        row[off] = rescale_u8(rr[px], inv[0], mins[0]);
+                                        row[off + 1] = rescale_u8(rg[px], inv[1], mins[1]);
+                                        row[off + 2] = rescale_u8(rb[px], inv[2], mins[2]);
+                                    }
+                                });
                             },
                         );
-                        encode_rgba_or_rgb_tail(N as u32, buf, true, style.format)
+                        sink.finish()
                     });
                 }
                 RGB_PLANE_SCRATCH.with(|cell| {
@@ -2273,20 +2285,9 @@ fn render_rgb_planes<const N: usize>(
             }
             out.freeze()
         }
-        OutputFormat::Png => SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let sc = &mut *guard;
-            if clean {
-                let stride = 1 + N * 3;
-                let total = N * stride;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                if sc.row_buf.len() < N * 3 {
-                    sc.row_buf.resize(N * 3, 0);
-                }
-                for py in 0..N {
-                    let row = &mut sc.row_buf[..N * 3];
+        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+            if clean && !matches!(style.format, OutputFormat::RawRgba) {
+                encode_packed_rgb_rows::<N, false>(style.format, |py, row| {
                     let base = py * N;
                     let rr = &pr[base..base + N];
                     let rg = &pg[base..base + N];
@@ -2297,82 +2298,31 @@ fn render_rgb_planes<const N: usize>(
                         row[off + 1] = rescale_u8(rg[px], inv[1], mins[1]);
                         row[off + 2] = rescale_u8(rb[px], inv[2], mins[2]);
                     }
-                    filter_sub_rgb_row(row, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-                }
-                return encode_filtered_png(N as u32, N as u32, 2, &sc.img_buf[..total]);
-            }
-            let stride = 1 + N * 4;
-            let total = N * stride;
-            if sc.img_buf.len() < total {
-                sc.img_buf.resize(total, 0);
-            }
-            if sc.row_buf.len() < N * 4 {
-                sc.row_buf.resize(N * 4, 0);
-            }
-            for py in 0..N {
-                let row = &mut sc.row_buf[..N * 4];
-                let base = py * N;
-                let rr = &pr[base..base + N];
-                let rg = &pg[base..base + N];
-                let rb = &pb[base..base + N];
-                for px in 0..N {
-                    let (r, g, b) = (rr[px], rg[px], rb[px]);
-                    let off = px * 4;
-                    if r.is_nan() && g.is_nan() && b.is_nan() {
-                        row[off..off + 4].fill(0);
-                    } else {
-                        let r = if r.is_nan() { fill[0] } else { r };
-                        let g = if g.is_nan() { fill[1] } else { g };
-                        let b = if b.is_nan() { fill[2] } else { b };
-                        row[off] = rescale_u8(r, inv[0], mins[0]);
-                        row[off + 1] = rescale_u8(g, inv[1], mins[1]);
-                        row[off + 2] = rescale_u8(b, inv[2], mins[2]);
-                        row[off + 3] = 255;
+                })
+            } else {
+                encode_packed_rgb_rows::<N, true>(style.format, |py, row| {
+                    let base = py * N;
+                    let rr = &pr[base..base + N];
+                    let rg = &pg[base..base + N];
+                    let rb = &pb[base..base + N];
+                    for px in 0..N {
+                        let (r, g, b) = (rr[px], rg[px], rb[px]);
+                        let off = px * 4;
+                        if r.is_nan() && g.is_nan() && b.is_nan() {
+                            row[off..off + 4].fill(0);
+                        } else {
+                            let r = if r.is_nan() { fill[0] } else { r };
+                            let g = if g.is_nan() { fill[1] } else { g };
+                            let b = if b.is_nan() { fill[2] } else { b };
+                            row[off] = rescale_u8(r, inv[0], mins[0]);
+                            row[off + 1] = rescale_u8(g, inv[1], mins[1]);
+                            row[off + 2] = rescale_u8(b, inv[2], mins[2]);
+                            row[off + 3] = 255;
+                        }
                     }
-                }
-                filter_sub_rgba_row(row, &mut sc.img_buf[py * stride..(py + 1) * stride]);
+                })
             }
-            encode_filtered_png(N as u32, N as u32, 6, &sc.img_buf[..total])
-        }),
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let sc = &mut *guard;
-            if clean && !matches!(style.format, OutputFormat::RawRgba) {
-                let total = N * N * 3;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                let buf = &mut sc.img_buf[..total];
-                for i in 0..N * N {
-                    let off = i * 3;
-                    buf[off] = rescale_u8(pr[i], inv[0], mins[0]);
-                    buf[off + 1] = rescale_u8(pg[i], inv[1], mins[1]);
-                    buf[off + 2] = rescale_u8(pb[i], inv[2], mins[2]);
-                }
-                return encode_rgba_or_rgb_tail(N as u32, buf, true, style.format);
-            }
-            let total = N * N * 4;
-            if sc.img_buf.len() < total {
-                sc.img_buf.resize(total, 0);
-            }
-            let buf = &mut sc.img_buf[..total];
-            for i in 0..N * N {
-                let (r, g, b) = (pr[i], pg[i], pb[i]);
-                let off = i * 4;
-                if r.is_nan() && g.is_nan() && b.is_nan() {
-                    buf[off..off + 4].fill(0);
-                } else {
-                    let r = if r.is_nan() { fill[0] } else { r };
-                    let g = if g.is_nan() { fill[1] } else { g };
-                    let b = if b.is_nan() { fill[2] } else { b };
-                    buf[off] = rescale_u8(r, inv[0], mins[0]);
-                    buf[off + 1] = rescale_u8(g, inv[1], mins[1]);
-                    buf[off + 2] = rescale_u8(b, inv[2], mins[2]);
-                    buf[off + 3] = 255;
-                }
-            }
-            encode_rgba_or_rgb_tail(N as u32, buf, false, style.format)
-        }),
+        }
     }
 }
 
@@ -2401,20 +2351,9 @@ fn render_rgb_cubic<const N: usize>(
             }
             out.freeze()
         }
-        OutputFormat::Png => SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let sc = &mut *guard;
-            if clean {
-                let stride = 1 + N * 3;
-                let total = N * stride;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                if sc.row_buf.len() < N * 3 {
-                    sc.row_buf.resize(N * 3, 0);
-                }
-                for py in 0..N {
-                    let row = &mut sc.row_buf[..N * 3];
+        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+            if clean && matches!(style.format, OutputFormat::Png) {
+                encode_packed_rgb_rows::<N, false>(style.format, |py, row| {
                     for_each_pixel_in_row(plan, py, |px, u, v| {
                         let r = sample_band(0, u, v);
                         let g = sample_band(1, u, v);
@@ -2424,70 +2363,29 @@ fn render_rgb_cubic<const N: usize>(
                         row[off + 1] = rescale_u8(g, inv[1], mins[1]);
                         row[off + 2] = rescale_u8(b, inv[2], mins[2]);
                     });
-                    filter_sub_rgb_row(row, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-                }
-                return encode_filtered_png(N as u32, N as u32, 2, &sc.img_buf[..total]);
+                })
+            } else {
+                encode_packed_rgb_rows::<N, true>(style.format, |py, row| {
+                    for_each_pixel_in_row(plan, py, |px, u, v| {
+                        let r = sample_band(0, u, v);
+                        let g = sample_band(1, u, v);
+                        let b = sample_band(2, u, v);
+                        let off = px * 4;
+                        if r.is_nan() && g.is_nan() && b.is_nan() {
+                            row[off..off + 4].fill(0);
+                        } else {
+                            let r = if r.is_nan() { fill[0] } else { r };
+                            let g = if g.is_nan() { fill[1] } else { g };
+                            let b = if b.is_nan() { fill[2] } else { b };
+                            row[off] = rescale_u8(r, inv[0], mins[0]);
+                            row[off + 1] = rescale_u8(g, inv[1], mins[1]);
+                            row[off + 2] = rescale_u8(b, inv[2], mins[2]);
+                            row[off + 3] = 255;
+                        }
+                    });
+                })
             }
-            let stride = 1 + N * 4;
-            let total = N * stride;
-            if sc.img_buf.len() < total {
-                sc.img_buf.resize(total, 0);
-            }
-            if sc.row_buf.len() < N * 4 {
-                sc.row_buf.resize(N * 4, 0);
-            }
-            for py in 0..N {
-                let row = &mut sc.row_buf[..N * 4];
-                for_each_pixel_in_row(plan, py, |px, u, v| {
-                    let r = sample_band(0, u, v);
-                    let g = sample_band(1, u, v);
-                    let b = sample_band(2, u, v);
-                    let off = px * 4;
-                    if r.is_nan() && g.is_nan() && b.is_nan() {
-                        row[off..off + 4].fill(0);
-                    } else {
-                        let r = if r.is_nan() { fill[0] } else { r };
-                        let g = if g.is_nan() { fill[1] } else { g };
-                        let b = if b.is_nan() { fill[2] } else { b };
-                        row[off] = rescale_u8(r, inv[0], mins[0]);
-                        row[off + 1] = rescale_u8(g, inv[1], mins[1]);
-                        row[off + 2] = rescale_u8(b, inv[2], mins[2]);
-                        row[off + 3] = 255;
-                    }
-                });
-                filter_sub_rgba_row(row, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-            }
-            encode_filtered_png(N as u32, N as u32, 6, &sc.img_buf[..total])
-        }),
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let sc = &mut *guard;
-            let total = N * N * 4;
-            if sc.img_buf.len() < total {
-                sc.img_buf.resize(total, 0);
-            }
-            let buf = &mut sc.img_buf[..total];
-            for py in 0..N {
-                for_each_pixel_in_row(plan, py, |px, u, v| {
-                    let r = sample_band(0, u, v);
-                    let g = sample_band(1, u, v);
-                    let b = sample_band(2, u, v);
-                    let off = (py * N + px) * 4;
-                    if r.is_nan() && g.is_nan() && b.is_nan() {
-                        buf[off..off + 4].fill(0);
-                    } else {
-                        let r = if r.is_nan() { fill[0] } else { r };
-                        let g = if g.is_nan() { fill[1] } else { g };
-                        let b = if b.is_nan() { fill[2] } else { b };
-                        buf[off] = rescale_u8(r, inv[0], mins[0]);
-                        buf[off + 1] = rescale_u8(g, inv[1], mins[1]);
-                        buf[off + 2] = rescale_u8(b, inv[2], mins[2]);
-                        buf[off + 3] = 255;
-                    }
-                });
-            }
-            encode_rgba_or_rgb_tail(N as u32, buf, false, style.format)
-        }),
+        }
     }
 }
 
@@ -2625,47 +2523,22 @@ pub fn render_lupton_rgb<const N: usize>(
 
     match format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            let plane_bytes = N * N * 4;
-            let mut out = vec![0u8; plane_bytes * 3];
-            let (r_plane, rest) = out.split_at_mut(plane_bytes);
-            let (g_plane, b_plane) = rest.split_at_mut(plane_bytes);
-            for py in 0..N {
-                let row_off = py * N;
-                for_each_pixel_in_row(plan, py, |px, u, v| {
-                    let (r, g, b) = sample_rgb(u, v);
-                    let off = (row_off + px) * 4;
-                    if !r.is_finite() && !g.is_finite() && !b.is_finite() {
-                        r_plane[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-                        g_plane[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-                        b_plane[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-                    } else {
-                        let [rf, gf, bf] = lupton_rgb_f32(
-                            if r.is_finite() { r } else { fill[0] },
-                            if g.is_finite() { g } else { fill[1] },
-                            if b.is_finite() { b } else { fill[2] },
-                            params,
-                        );
-                        r_plane[off..off + 4].copy_from_slice(&rf.to_le_bytes());
-                        g_plane[off..off + 4].copy_from_slice(&gf.to_le_bytes());
-                        b_plane[off..off + 4].copy_from_slice(&bf.to_le_bytes());
-                    }
-                });
-            }
-            Bytes::from(out)
+            encode_rgb_f32_planes(plan, |u, v| {
+                let (r, g, b) = sample_rgb(u, v);
+                if !r.is_finite() && !g.is_finite() && !b.is_finite() {
+                    [f32::NAN; 3]
+                } else {
+                    lupton_rgb_f32(
+                        if r.is_finite() { r } else { fill[0] },
+                        if g.is_finite() { g } else { fill[1] },
+                        if b.is_finite() { b } else { fill[2] },
+                        params,
+                    )
+                }
+            })
         }
-        OutputFormat::Png => SCRATCH.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let sc = &mut *guard;
-            let stride = 1 + N * 4;
-            let total = N * stride;
-            if sc.img_buf.len() < total {
-                sc.img_buf.resize(total, 0);
-            }
-            if sc.row_buf.len() < N * 4 {
-                sc.row_buf.resize(N * 4, 0);
-            }
-            for py in 0..N {
-                let row = &mut sc.row_buf[..N * 4];
+        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+            encode_packed_rgb_rows::<N, true>(format, |py, row| {
                 for_each_pixel_in_row(plan, py, |px, u, v| {
                     let (r, g, b) = sample_rgb(u, v);
                     let off = px * 4;
@@ -2684,40 +2557,6 @@ pub fn render_lupton_rgb<const N: usize>(
                         row[off + 3] = 255;
                     }
                 });
-                filter_sub_rgba_row(row, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-            }
-            encode_filtered_png(N as u32, N as u32, 6, &sc.img_buf[..total])
-        }),
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
-            SCRATCH.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                let sc = &mut *guard;
-                let total = N * N * 4;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                let buf = &mut sc.img_buf[..total];
-                for py in 0..N {
-                    for_each_pixel_in_row(plan, py, |px, u, v| {
-                        let (r, g, b) = sample_rgb(u, v);
-                        let off = (py * N + px) * 4;
-                        if !r.is_finite() && !g.is_finite() && !b.is_finite() {
-                            buf[off..off + 4].fill(0);
-                        } else {
-                            let [ru, gu, bu] = lupton_rgb_u8(
-                                if r.is_finite() { r } else { fill[0] },
-                                if g.is_finite() { g } else { fill[1] },
-                                if b.is_finite() { b } else { fill[2] },
-                                params,
-                            );
-                            buf[off] = ru;
-                            buf[off + 1] = gu;
-                            buf[off + 2] = bu;
-                            buf[off + 3] = 255;
-                        }
-                    });
-                }
-                encode_rgba_or_rgb_tail(N as u32, buf, false, format)
             })
         }
     }
