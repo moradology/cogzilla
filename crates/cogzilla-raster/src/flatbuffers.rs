@@ -356,13 +356,18 @@ impl FbBuilder {
         }
     }
 
+    /// Push a NUL-terminated raw byte string (allowing arbitrary non-UTF-8 test bytes) and return its offset.
+    pub fn push_str_raw(&mut self, bytes: &[u8]) -> usize {
+        self.pad_to_align_after(bytes.len() + 1, 4);
+        self.buf.push(0);
+        self.write_bytes_rev(bytes);
+        self.write_bytes_rev(&(bytes.len() as u32).to_le_bytes());
+        self.cur_off()
+    }
+
     /// Push a NUL-terminated UTF-8 string and return its offset.
     pub fn push_str(&mut self, s: &str) -> usize {
-        self.pad_to_align_after(s.len() + 1, 4);
-        self.buf.push(0);
-        self.write_bytes_rev(s.as_bytes());
-        self.write_bytes_rev(&(s.len() as u32).to_le_bytes());
-        self.cur_off()
+        self.push_str_raw(s.as_bytes())
     }
 
     /// Push a byte vector and return its offset.
