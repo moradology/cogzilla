@@ -1395,9 +1395,6 @@ pub fn reconstruct_u8(
 // Forward Predictor 2 Encoders (NEON / AVX2 + Scalar)
 // ============================================================================
 
-/// In-place NEON forward horizontal differencing for stride-1 `u8` rows.
-///
-/// # Safety
 /// In-place SIMD forward horizontal differencing for stride-1 little-endian rows (`ELEM_BYTES`
 /// in `{1, 2, 4, 8}`) on `aarch64` NEON and `x86_64` AVX2.
 ///
@@ -1430,11 +1427,13 @@ unsafe fn diff_stride1_simd<const ELEM_BYTES: usize>(row: &mut [u8]) {
             // SAFETY: `pbuf` is a 16-byte stack array.
             unsafe { ops::store16(pbuf.as_mut_ptr(), prev) };
         }
+        // At most `16 / ELEM_BYTES - 1` samples remain; the `take` bound keeps LLVM from
+        // vectorizing this tail with 256-bit ops, whose exit `vzeroupper` costs every row.
         let tail = &mut row[i..byte_len];
         match ELEM_BYTES {
             1 => {
                 let mut prev_s = pbuf[15];
-                for b in tail {
+                for b in tail.iter_mut().take(15) {
                     let orig = *b;
                     *b = orig.wrapping_sub(prev_s);
                     prev_s = orig;
@@ -1442,7 +1441,7 @@ unsafe fn diff_stride1_simd<const ELEM_BYTES: usize>(row: &mut [u8]) {
             }
             2 => {
                 let mut prev_s = u16::from_le_bytes([pbuf[14], pbuf[15]]);
-                for c in tail.chunks_exact_mut(2) {
+                for c in tail.chunks_exact_mut(2).take(7) {
                     let orig = u16::from_le_bytes([c[0], c[1]]);
                     c.copy_from_slice(&orig.wrapping_sub(prev_s).to_le_bytes());
                     prev_s = orig;
@@ -1450,7 +1449,7 @@ unsafe fn diff_stride1_simd<const ELEM_BYTES: usize>(row: &mut [u8]) {
             }
             4 => {
                 let mut prev_s = u32::from_le_bytes([pbuf[12], pbuf[13], pbuf[14], pbuf[15]]);
-                for c in tail.chunks_exact_mut(4) {
+                for c in tail.chunks_exact_mut(4).take(3) {
                     let orig = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                     c.copy_from_slice(&orig.wrapping_sub(prev_s).to_le_bytes());
                     prev_s = orig;
@@ -1460,7 +1459,7 @@ unsafe fn diff_stride1_simd<const ELEM_BYTES: usize>(row: &mut [u8]) {
                 let mut prev_s = u64::from_le_bytes([
                     pbuf[8], pbuf[9], pbuf[10], pbuf[11], pbuf[12], pbuf[13], pbuf[14], pbuf[15],
                 ]);
-                for c in tail.chunks_exact_mut(8) {
+                for c in tail.chunks_exact_mut(8).take(1) {
                     let orig = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
                     c.copy_from_slice(&orig.wrapping_sub(prev_s).to_le_bytes());
                     prev_s = orig;
