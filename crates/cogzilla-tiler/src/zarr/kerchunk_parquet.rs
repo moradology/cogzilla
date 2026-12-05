@@ -743,7 +743,7 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
         &self,
         key: &str,
         token: cogzilla_zarr::DecodedChunkToken,
-    ) -> Option<Arc<Vec<u8>>> {
+    ) -> Option<Arc<cogzilla_zarr::ValidatedChunkEntry>> {
         let cogzilla_zarr::RefsGeneration(generation) = token.refs_generation?;
         if self.refs_generation() != generation {
             return None;
@@ -760,7 +760,7 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
         &self,
         key: &str,
         token: cogzilla_zarr::DecodedChunkToken,
-        bytes: Arc<Vec<u8>>,
+        entry: Arc<cogzilla_zarr::ValidatedChunkEntry>,
     ) {
         let Some(cogzilla_zarr::RefsGeneration(generation)) = token.refs_generation else {
             return;
@@ -775,59 +775,14 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
             refs_generation: None,
         };
         self.inner
-            .put_decoded_chunk_at(&scoped, inner_token, bytes);
+            .put_decoded_chunk_at(&scoped, inner_token, entry);
     }
 
-    fn get_resolved_store_key<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        self.inner.get(key)
-    }
-
+    cogzilla_zarr::impl_store_forwarding!(inner; resolved_key, listing, external_io);
     cogzilla_zarr::impl_resolved_reads!();
-
-    fn list_dir<'a>(
-        &'a self,
-        prefix: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
-        self.inner.list_dir(prefix)
-    }
-
-    fn list_prefix_objects<'a>(
-        &'a self,
-        prefix: &'a str,
-        max_keys: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
-        self.inner.list_prefix_objects(prefix, max_keys)
-    }
 
     fn virtual_resolver(&self) -> Option<&dyn VirtualChunkResolver> {
         Some(self)
-    }
-
-    fn is_remote_store(&self) -> bool {
-        self.inner.is_remote_store()
-    }
-
-    fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
-        self.inner.check_external_uri(uri)
-    }
-
-    fn get_external_ranges<'a>(
-        &'a self,
-        uri: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        self.inner.get_external_ranges(uri, ranges)
-    }
-
-    fn get_external_object<'a>(
-        &'a self,
-        uri: &'a str,
-        max_bytes: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        self.inner.get_external_object(uri, max_bytes)
     }
 }
 
@@ -1386,7 +1341,7 @@ mod tests {
 
         struct DecodedCachingStore {
             inner: Arc<MutableCountingStore>,
-            decoded: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+            decoded: Mutex<HashMap<String, Arc<cogzilla_zarr::ValidatedChunkEntry>>>,
             pause_range: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
         }
 
@@ -1399,7 +1354,7 @@ mod tests {
                 &self,
                 key: &str,
                 _token: cogzilla_zarr::DecodedChunkToken,
-            ) -> Option<Arc<Vec<u8>>> {
+            ) -> Option<Arc<cogzilla_zarr::ValidatedChunkEntry>> {
                 self.decoded.lock().unwrap().get(key).cloned()
             }
 
@@ -1407,9 +1362,9 @@ mod tests {
                 &self,
                 key: &str,
                 _token: cogzilla_zarr::DecodedChunkToken,
-                bytes: Arc<Vec<u8>>,
+                entry: Arc<cogzilla_zarr::ValidatedChunkEntry>,
             ) {
-                self.decoded.lock().unwrap().insert(key.to_string(), bytes);
+                self.decoded.lock().unwrap().insert(key.to_string(), entry);
             }
 
             fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
@@ -1544,7 +1499,11 @@ mod tests {
         release.notify_one();
         let loc_v1 = resolve_v1.await.unwrap().expect("gen-0 location");
         assert!(matches!(loc_v1, ChunkLocation::ByteRange { ref uri, .. } if uri.as_ref() == "https://cdn.example/c1.bin"));
-        pstore.put_decoded_chunk_at("v/0.0", tok0, Arc::new(chunk_v1));
+        pstore.put_decoded_chunk_at(
+            "v/0.0",
+            tok0,
+            Arc::new(cogzilla_zarr::ValidatedChunkEntry::unvalidated(chunk_v1)),
+        );
 
         // 4. Generation-1 decoded cache MUST NOT be poisoned by gen-0 data, and row-group cache
         //    MUST NOT have cached the stale gen-0 row group!
@@ -1928,7 +1887,13 @@ mod tests {
         // Capture token before clear; clear decoded cache with unchanged refs_generation.
         let pre_clear_tok = pstore.decoded_chunk_token();
         caches.decoded_chunks.clear();
-        pstore.put_decoded_chunk_at("v/0.0", pre_clear_tok, Arc::new(b"STALE_PARQ".to_vec()));
+        pstore.put_decoded_chunk_at(
+            "v/0.0",
+            pre_clear_tok,
+            Arc::new(cogzilla_zarr::ValidatedChunkEntry::unvalidated(
+                b"STALE_PARQ".to_vec(),
+            )),
+        );
         assert!(
             pstore.get_decoded_chunk("v/0.0").is_none(),
             "ParquetRefStore must respect inner decoded_chunks clear_epoch even when refs_generation is unchanged"
@@ -1937,9 +1902,18 @@ mod tests {
         // Post-clear token publishes normally.
         let post_clear_tok = pstore.decoded_chunk_token();
         assert_ne!(pre_clear_tok.clear_epoch, post_clear_tok.clear_epoch);
-        pstore.put_decoded_chunk_at("v/0.0", post_clear_tok, Arc::new(b"FRESH_PARQ".to_vec()));
+        pstore.put_decoded_chunk_at(
+            "v/0.0",
+            post_clear_tok,
+            Arc::new(cogzilla_zarr::ValidatedChunkEntry::unvalidated(
+                b"FRESH_PARQ".to_vec(),
+            )),
+        );
         assert_eq!(
-            pstore.get_decoded_chunk("v/0.0").as_deref().map(Vec::as_slice),
+            pstore
+                .get_decoded_chunk("v/0.0")
+                .as_deref()
+                .map(|e| e.payload.as_slice()),
             Some(b"FRESH_PARQ".as_slice())
         );
     }

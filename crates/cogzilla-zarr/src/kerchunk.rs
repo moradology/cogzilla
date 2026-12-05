@@ -280,38 +280,7 @@ impl<S: ZarrStore> KerchunkStore<S> {
 }
 
 impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
-    fn has_decoded_chunk_cache(&self) -> bool {
-        self.inner.has_decoded_chunk_cache()
-    }
-
-    fn decoded_chunk_token(&self) -> crate::DecodedChunkToken {
-        self.inner.decoded_chunk_token()
-    }
-
-    fn get_decoded_chunk_at(
-        &self,
-        key: &str,
-        token: crate::DecodedChunkToken,
-    ) -> Option<Arc<Vec<u8>>> {
-        self.inner.get_decoded_chunk_at(key, token)
-    }
-
-    fn put_decoded_chunk_at(
-        &self,
-        key: &str,
-        token: crate::DecodedChunkToken,
-        bytes: Arc<Vec<u8>>,
-    ) {
-        self.inner.put_decoded_chunk_at(key, token, bytes);
-    }
-
-    fn get_resolved_store_key<'a>(
-        &'a self,
-        key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        self.inner.get(key)
-    }
-
+    crate::impl_store_forwarding!(inner; decoded_cache, resolved_key, external_io);
     crate::impl_resolved_reads!();
 
     fn list_dir<'a>(
@@ -325,30 +294,6 @@ impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
 
     fn virtual_resolver(&self) -> Option<&dyn VirtualChunkResolver> {
         Some(self)
-    }
-
-    fn is_remote_store(&self) -> bool {
-        self.inner.is_remote_store()
-    }
-
-    fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
-        self.inner.check_external_uri(uri)
-    }
-
-    fn get_external_ranges<'a>(
-        &'a self,
-        uri: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        self.inner.get_external_ranges(uri, ranges)
-    }
-
-    fn get_external_object<'a>(
-        &'a self,
-        uri: &'a str,
-        max_bytes: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        self.inner.get_external_object(uri, max_bytes)
     }
 }
 

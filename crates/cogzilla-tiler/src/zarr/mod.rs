@@ -94,6 +94,7 @@ pub use self::asset::{
     compute_zarr_polygon_stats, open_zarr_asset, query_zarr_point_value, sample_zarr_footprint,
     sample_zarr_plane, zarr_asset_covers_bbox, zarr_zoom_range,
 };
+pub use cogzilla_zarr::ValidatedChunkEntry;
 pub use self::cache::{
     DataGeneration, MAX_ZARR_DECODED_CHUNK_CACHE_BYTES, MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES,
     MAX_ZARR_SHARD_INDEX_CACHE_BYTES, OpenId, RootObject, ZarrCacheStats, ZarrCaches,
