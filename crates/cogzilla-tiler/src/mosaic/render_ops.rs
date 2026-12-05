@@ -20,7 +20,7 @@ use crate::encode::{encode_mosaic_rgba_output, encode_rgba_output};
 use crate::error::{TilerError, asset_fetch_error};
 use crate::geo::web_mercator_buffered_3857_bbox;
 use crate::mosaic::engine::{catalog_err_to_tiler, is_skippable_scene_error, on_one_grid};
-use crate::mosaic::fold::{FirstAccumulator, SceneErrorTracker, SceneRenderStep};
+use crate::mosaic::fold::{FirstAccumulator, SceneErrorTracker};
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::ortho::OrthoOptions;
 use crate::stac::multi_asset::render_multi_asset_bbox_with_ortho;
@@ -258,15 +258,6 @@ pub(crate) async fn try_open_scene_cogs<S: CogBlockStore>(
             Ok(None)
         }
     }
-}
-
-/// Classify a per-scene render result using the unified mosaic error policy.
-pub(crate) fn classify_scene_render_result(
-    res: Result<Bytes, TilerError>,
-    scene: &[String],
-    tracker: &mut SceneErrorTracker,
-) -> Result<SceneRenderStep, TilerError> {
-    tracker.classify_render(res, scene, true)
 }
 
 pub(crate) struct RawSceneFoldParams<'a, T = f32> {
@@ -567,7 +558,7 @@ where
     // for `first_lut`, `resolve_lut` error ordering, tie-breaking, `failed_out`, and `last_err`.
     struct OpenedSceneOutcome {
         lut_info: (Arc<OpenedCog>, RenderStyle),
-        step: Result<SceneRenderStep, TilerError>,
+        rendered: Result<Option<Bytes>, TilerError>,
         score_raw: Option<Bytes>,
         dtype_rule: DtypeRule,
         integer: bool,
@@ -623,7 +614,7 @@ where
             } else {
                 OutputFormat::RawF32
             };
-            let step = classify_scene_render_result(
+            let rendered = local_tracker.observe_render(
                 render_scene_crs_bbox(
                     tiler,
                     &SceneCrsBboxParams {
@@ -645,9 +636,9 @@ where
                 )
                 .await,
                 scene,
-                &mut local_tracker,
+                true,
             );
-            let score_raw = if matches!(step, Ok(SceneRenderStep::Rendered(_)))
+            let score_raw = if matches!(rendered, Ok(Some(_)))
                 && opts.has_expr
                 && method.accepts_quality_expr()
                 && data_bands >= 1
@@ -697,7 +688,7 @@ where
                 local_tracker,
                 opened: Some(Box::new(OpenedSceneOutcome {
                     lut_info,
-                    step,
+                    rendered,
                     score_raw,
                     dtype_rule: scene_dtype_rule,
                     integer,
@@ -732,7 +723,7 @@ where
         };
         let OpenedSceneOutcome {
             lut_info: (first_cog, scene_bands),
-            step,
+            rendered,
             score_raw,
             dtype_rule: scene_dtype_rule,
             integer,
@@ -743,7 +734,7 @@ where
             first_lut = resolve_lut(&first_cog, &scene_bands)?;
         }
         tracker.merge(local_tracker);
-        if let Some(raw) = tracker.observe(step?) {
+        if let Some(raw) = rendered? {
             if wide_f64 {
                 push_raw_f64_scene_to_fold(
                     &mut fold_f64,
@@ -780,10 +771,10 @@ where
     }
 
     let widest_sample_type = dtype_rule.resolve();
-    tracker.drain_failed_into(failed_out);
+    failed_out.append(&mut tracker.failed_assets);
 
     if !tracker.any_ok()
-        && let Some(err) = tracker.take_last_err()
+        && let Some(err) = tracker.last_err.take()
     {
         return Err(err);
     }
@@ -1194,7 +1185,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         // behind `alpha == 0` / nodata to match `/cog/tiles`.
         let per_scene_mask = opts.return_mask || scenes.len() > 1 || probe_unfilled;
         if matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
-            let mut acc = FirstAccumulator::f64(n_px);
+            let mut acc = FirstAccumulator::f64(n_px, None);
             let mut tracker = SceneErrorTracker::default();
             for (scene_i, scene) in scenes.iter().enumerate() {
                 if scene_i > 0 {
@@ -1216,7 +1207,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                     apply_unscale(&mut scene_bands, &cogs);
                 }
                 let resample = resolve_resample(&cogs[0]);
-                let step = classify_scene_render_result(
+                let Some(raw) = tracker.observe_render(
                     render_scene_crs_bbox(
                         tiler,
                         &SceneCrsBboxParams {
@@ -1238,9 +1229,8 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                     )
                     .await,
                     scene,
-                    &mut tracker,
-                )?;
-                let Some(raw) = tracker.observe(step) else {
+                    true,
+                )? else {
                     continue;
                 };
                 let expected_nb = scene_bands.output_bands().max(1);
@@ -1249,9 +1239,9 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                     break;
                 }
             }
-            tracker.drain_failed_into(failed_out);
+            failed_out.append(&mut tracker.failed_assets);
             if !tracker.any_ok()
-                && let Some(err) = tracker.take_last_err()
+                && let Some(err) = tracker.last_err.take()
             {
                 return Err(err);
             }
@@ -1287,7 +1277,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
             });
         }
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
-            let mut acc = FirstAccumulator::f32(n_px);
+            let mut acc = FirstAccumulator::f32(n_px, None);
             let mut tracker = SceneErrorTracker::default();
             for (scene_i, scene) in scenes.iter().enumerate() {
                 if scene_i > 0 {
@@ -1304,7 +1294,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                     apply_unscale(&mut scene_bands, &cogs);
                 }
                 let resample = resolve_resample(&cogs[0]);
-                let step = classify_scene_render_result(
+                let Some(raw) = tracker.observe_render(
                     render_scene_crs_bbox(
                         tiler,
                         &SceneCrsBboxParams {
@@ -1326,19 +1316,18 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                     )
                     .await,
                     scene,
-                    &mut tracker,
-                )?;
-                let Some(raw) = tracker.observe(step) else {
+                    true,
+                )? else {
                     continue;
                 };
-                acc.push_f32_bytes(&raw);
+                acc.push_f32_bytes(&raw, false);
                 if acc.is_complete() {
                     break;
                 }
             }
-            tracker.drain_failed_into(failed_out);
+            failed_out.append(&mut tracker.failed_assets);
             if !tracker.any_ok()
-                && let Some(err) = tracker.take_last_err()
+                && let Some(err) = tracker.last_err.take()
             {
                 return Err(err);
             }
@@ -1386,7 +1375,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
             }
             let scene_lut = resolve_lut(&cogs[0], &scene_bands)?;
             let resample = resolve_resample(&cogs[0]);
-            let step = classify_scene_render_result(
+            let Some(scene_rgba) = tracker.observe_render(
                 render_scene_crs_bbox(
                     tiler,
                     &SceneCrsBboxParams {
@@ -1408,9 +1397,8 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 )
                 .await,
                 scene,
-                &mut tracker,
-            )?;
-            let Some(scene_rgba) = tracker.observe(step) else {
+                true,
+            )? else {
                 continue;
             };
             acc.push_rgba(&scene_rgba);
@@ -1418,9 +1406,9 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 break;
             }
         }
-        tracker.drain_failed_into(failed_out);
+        failed_out.append(&mut tracker.failed_assets);
         if !tracker.any_ok()
-            && let Some(err) = tracker.take_last_err()
+            && let Some(err) = tracker.last_err.take()
         {
             return Err(err);
         }

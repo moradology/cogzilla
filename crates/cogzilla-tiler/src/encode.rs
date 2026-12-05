@@ -143,9 +143,6 @@ pub(crate) fn fill_clear_pixels(rgba: &mut [u8], fill: [u8; 4]) {
     }
 }
 
-/// [`encode_rgba_output`] for a mosaic's composited picture of `style`: a terrain encoding that
-/// asked for a `nodata_height` has it written into the clear pixels first
-/// ([`fill_clear_pixels`]).
 #[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 pub(crate) fn encode_mosaic_rgba_output(
     style: &RenderStyle,
@@ -155,20 +152,12 @@ pub(crate) fn encode_mosaic_rgba_output(
     format: OutputFormat,
     return_mask: bool,
 ) -> Bytes {
-    match style.terrain_nodata_fill() {
-        Some(fill) => {
-            let mut filled = rgba[..w.saturating_mul(h) * 4].to_vec();
-            fill_clear_pixels(&mut filled, fill);
-            encode_rgba_output(w, h, &filled, format, return_mask)
-        }
-        None => encode_rgba_output(w, h, rgba, format, return_mask),
-    }
+    encode_mosaic_rgba_format(style, w, h, rgba, &crate::plan::TilerOutputFormat::Raster(format), return_mask).0
 }
 
-/// Encode a mosaic's composited RGBA buffer for `format` (including [`crate::plan::TilerOutputFormat::Auto`]),
-/// applying terrain `nodata_height` alpha-0 fill *before* resolving effective output alpha for
-/// `Auto` JPEG/PNG selection via [`encode_auto_image`].
-#[cfg(any(feature = "mosaic", test))]
+/// Encode a mosaic's RGBA buffer for `format` (including `Auto`), applying terrain `nodata_height`
+/// fill before resolving effective output alpha via [`encode_auto_image`].
+#[cfg(any(feature = "mosaic", test, all(feature = "native-io", not(target_arch = "wasm32"))))]
 pub(crate) fn encode_mosaic_rgba_format(
     style: &RenderStyle,
     w: usize,
@@ -177,25 +166,23 @@ pub(crate) fn encode_mosaic_rgba_format(
     format: &crate::plan::TilerOutputFormat,
     return_mask: bool,
 ) -> (Bytes, &'static str) {
-    let n_bytes = w.saturating_mul(h).saturating_mul(4).min(rgba.len());
-    let effective: std::borrow::Cow<'_, [u8]> = match style.terrain_nodata_fill() {
+    let n = w.saturating_mul(h).saturating_mul(4).min(rgba.len());
+    let mut owned = Vec::new();
+    let eff = match style.terrain_nodata_fill() {
         Some(fill) => {
-            let mut filled = rgba[..n_bytes].to_vec();
-            fill_clear_pixels(&mut filled, fill);
-            std::borrow::Cow::Owned(filled)
+            owned.extend_from_slice(&rgba[..n]);
+            fill_clear_pixels(&mut owned, fill);
+            &owned[..]
         }
-        None => std::borrow::Cow::Borrowed(&rgba[..n_bytes]),
+        None => &rgba[..n],
     };
     match format {
-        crate::plan::TilerOutputFormat::Auto => {
-            encode_auto_image(w, h, &effective, 85, return_mask)
+        crate::plan::TilerOutputFormat::Auto => encode_auto_image(w, h, eff, 85, return_mask),
+        crate::plan::TilerOutputFormat::Raster(f) => {
+            (encode_rgba_output(w, h, eff, *f, return_mask), raster_content_type(*f))
         }
-        crate::plan::TilerOutputFormat::Raster(f) => (
-            encode_rgba_output(w, h, &effective, *f, return_mask),
-            raster_content_type(*f),
-        ),
         _ => (
-            encode_rgba_output(w, h, &effective, OutputFormat::Png, return_mask),
+            encode_rgba_output(w, h, eff, OutputFormat::Png, return_mask),
             raster_content_type(OutputFormat::Png),
         ),
     }

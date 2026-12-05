@@ -932,6 +932,16 @@ mod tests {
             uri_t2,
             make_cog(1, 8, 8, bbox, 4326, SampleType::Float32, None, |_, _, _| 50.0),
         );
+        let uri_int = "mem://bitemp_int2.tif";
+        let uri_flt = "mem://bitemp_flt3.tif";
+        store.insert(
+            uri_int,
+            make_cog(1, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 2.0),
+        );
+        store.insert(
+            uri_flt,
+            make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| 3.0),
+        );
         let tiler = TilerContext::new(store, 4 * 1024 * 1024);
 
         let assets = [AssetSpec { name: "data".into(), indexes: None, expression: None }];
@@ -997,27 +1007,28 @@ mod tests {
             },
             TemporalWindowScenes { selection: Selection::First, scenes: vec![] },
         ];
+        let partial_params = TemporalRasterParams {
+            assets: &assets,
+            asset_names: &asset_names,
+            bidx: &[],
+            expr_raw: "t1_b1; t2_b1",
+            resampling: ResampleMode::Nearest,
+            reproject: ResampleMode::Nearest,
+            quality_expr: None,
+            nodata: None,
+            unscale: false,
+            bbox,
+            dst_crs: &CrsModel::Geographic,
+            dst_epsg: 4326,
+            out_w: 2,
+            out_h: 2,
+            poly_mask: None,
+            max_scenes_per_tile: 10,
+        };
         let (partial, used_partial, _) = composite_windows_raster(
             &tiler,
             &windows_partial,
-            &TemporalRasterParams {
-                assets: &assets,
-                asset_names: &asset_names,
-                bidx: &[],
-                expr_raw: "t1_b1; t2_b1",
-                resampling: ResampleMode::Nearest,
-                reproject: ResampleMode::Nearest,
-                quality_expr: None,
-                nodata: None,
-                unscale: false,
-                bbox,
-                dst_crs: &CrsModel::Geographic,
-                dst_epsg: 4326,
-                out_w: 2,
-                out_h: 2,
-                poly_mask: None,
-                max_scenes_per_tile: 10,
-            },
+            &partial_params,
             noop_unscale,
             whole_integer,
         )
@@ -1029,63 +1040,17 @@ mod tests {
         assert_eq!(used_partial, vec!["t1:a"]);
 
         // Mixed [Uint8(2), Float32(3.0)] Mean must downgrade integer mode to float in BOTH orders.
-        let store_mixed = MemoryByteStore::new();
-        let uri_int = "mem://bitemp_int2.tif";
-        let uri_flt = "mem://bitemp_flt3.tif";
-        store_mixed.insert(
-            uri_int,
-            make_cog(1, 4, 4, bbox, 4326, SampleType::Uint8, None, |_, _, _| 2.0),
-        );
-        store_mixed.insert(
-            uri_flt,
-            make_cog(1, 4, 4, bbox, 4326, SampleType::Float32, None, |_, _, _| 3.0),
-        );
-        let tiler_mixed = TilerContext::new(store_mixed, 4 * 1024 * 1024);
+        let mixed_params = TemporalRasterParams { expr_raw: "t1_b1", ..partial_params };
         for scenes in [
-            vec![
-                ("int".into(), vec![uri_int.into()]),
-                ("flt".into(), vec![uri_flt.into()]),
-            ],
-            vec![
-                ("flt".into(), vec![uri_flt.into()]),
-                ("int".into(), vec![uri_int.into()]),
-            ],
+            vec![("int".into(), vec![uri_int.into()]), ("flt".into(), vec![uri_flt.into()])],
+            vec![("flt".into(), vec![uri_flt.into()]), ("int".into(), vec![uri_int.into()])],
         ] {
-            let win = [TemporalWindowScenes {
-                selection: Selection::Mean,
-                scenes,
-            }];
-            let (sel, _, _) = composite_windows_raster(
-                &tiler_mixed,
-                &win,
-                &TemporalRasterParams {
-                    assets: &assets,
-                    asset_names: &asset_names,
-                    bidx: &[],
-                    expr_raw: "t1_b1",
-                    resampling: ResampleMode::Nearest,
-                    reproject: ResampleMode::Nearest,
-                    quality_expr: None,
-                    nodata: None,
-                    unscale: false,
-                    bbox,
-                    dst_crs: &CrsModel::Geographic,
-                    dst_epsg: 4326,
-                    out_w: 2,
-                    out_h: 2,
-                    poly_mask: None,
-                    max_scenes_per_tile: 10,
-                },
-                noop_unscale,
-                whole_integer,
-            )
-            .await
-            .expect("mixed int/float mean");
-            assert!(
-                sel.values.iter().all(|&v| (v - 2.5).abs() < 1e-5),
-                "mixed [int 2, float 3.0] mean must equal 2.5 regardless of order, got {:?}",
-                sel.values
-            );
+            let win = [TemporalWindowScenes { selection: Selection::Mean, scenes }];
+            let (sel, _, _) =
+                composite_windows_raster(&tiler, &win, &mixed_params, noop_unscale, whole_integer)
+                    .await
+                    .unwrap();
+            assert!(sel.values.iter().all(|&v| (v - 2.5).abs() < 1e-5));
         }
     }
 

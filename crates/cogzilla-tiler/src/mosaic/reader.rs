@@ -776,102 +776,102 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         Some((tile, fmt))
     }
 
-    fn empty_fast_xyz_output(tile_size: u32, fmt: OutputFormat, plan: &RenderPlan) -> EncodedOutput {
-        let (bytes, effective_fmt) = match plan.format {
-            TilerOutputFormat::Auto => {
-                if !plan.return_mask || plan.style.terrain_nodata_fill().is_some() {
-                    let jpeg_fmt = OutputFormat::Jpeg { quality: 85 };
-                    let jpeg =
-                        crate::encode::empty_tile_for_style(tile_size, jpeg_fmt, &plan.style);
-                    if !jpeg.is_empty() {
-                        (jpeg, jpeg_fmt)
-                    } else {
-                        (
-                            crate::encode::empty_tile_for_style(
-                                tile_size,
-                                OutputFormat::Png,
-                                &plan.style,
-                            ),
-                            OutputFormat::Png,
-                        )
-                    }
-                } else {
-                    (
-                        crate::encode::empty_tile_for_style(
-                            tile_size,
-                            OutputFormat::Png,
-                            &plan.style,
-                        ),
-                        OutputFormat::Png,
-                    )
-                }
-            }
-            _ => (
-                crate::encode::empty_tile_for_style(tile_size, fmt, &plan.style),
-                fmt,
-            ),
-        };
-        EncodedOutput {
-            bytes,
-            content_type: raster_content_type(effective_fmt),
-            path: RenderPath::FusedCpu,
-        }
-    }
-
-    fn fast_xyz_needs_rgba_post(fmt: OutputFormat, plan: &RenderPlan) -> bool {
-        let is_auto = matches!(plan.format, TilerOutputFormat::Auto);
-        let is_float_fmt = matches!(
-            fmt,
-            OutputFormat::RawF32
-                | OutputFormat::RawF64
-                | OutputFormat::Npy
-                | OutputFormat::NpyF64
-        );
-        (is_auto || plan.color_formula.is_some() || !plan.return_mask) && !is_float_fmt
-    }
-
-    fn finish_fast_xyz_output(
-        dim: usize,
-        raw: bytes::Bytes,
+    async fn render_fast_xyz_scenes(
+        &self,
+        scenes: &[Vec<String>],
+        tile: cogzilla_proj::TileCoord,
+        tile_size: u32,
         fmt: OutputFormat,
         plan: &RenderPlan,
-        path: RenderPath,
-        needs_rgba_post: bool,
-    ) -> EncodedOutput {
-        if !needs_rgba_post {
-            return EncodedOutput {
-                bytes: raw,
-                content_type: raster_content_type(fmt),
-                path,
+        with_report: bool,
+    ) -> Result<MosaicRenderReport, TilerError> {
+        if scenes.is_empty() {
+            let jpeg_fmt = OutputFormat::Jpeg { quality: 85 };
+            let (bytes, eff_fmt) = if matches!(plan.format, TilerOutputFormat::Auto)
+                && (!plan.return_mask || plan.style.terrain_nodata_fill().is_some())
+            {
+                let jpeg = crate::encode::empty_tile_for_style(tile_size, jpeg_fmt, &plan.style);
+                if !jpeg.is_empty() {
+                    (jpeg, jpeg_fmt)
+                } else {
+                    (crate::encode::empty_tile_for_style(tile_size, fmt, &plan.style), fmt)
+                }
+            } else {
+                (crate::encode::empty_tile_for_style(tile_size, fmt, &plan.style), fmt)
             };
+            return Ok(MosaicRenderReport {
+                output: EncodedOutput {
+                    bytes,
+                    content_type: raster_content_type(eff_fmt),
+                    path: RenderPath::FusedCpu,
+                },
+                failed_assets: Vec::new(),
+            });
         }
-        let rgba: std::borrow::Cow<'_, [u8]> = if let Some(cf) = plan.color_formula.as_ref() {
-            let mut buf = raw.to_vec();
-            cf.apply_buffer_in_place(&mut buf, 4);
-            std::borrow::Cow::Owned(buf)
-        } else {
-            std::borrow::Cow::Borrowed(&raw)
+
+        let is_float = matches!(
+            fmt,
+            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
+        );
+        let needs_rgba_post = !is_float
+            && (matches!(plan.format, TilerOutputFormat::Auto)
+                || plan.color_formula.is_some()
+                || !plan.return_mask);
+        let dispatch = TileDispatch {
+            tile,
+            tile_size,
+            style: &plan.style,
+            resample: plan.resample,
+            format: if needs_rgba_post { OutputFormat::RawRgba } else { fmt },
+            unscale: plan.unscale,
         };
-        let (bytes, content_type) = if matches!(plan.format, TilerOutputFormat::Auto) {
-            crate::encode::encode_auto_image(dim, dim, &rgba, 85, plan.return_mask)
+        let (raw, failed_assets, path) = if with_report {
+            self.ctx
+                .render_mosaic_scenes_style_with_report_and_path(
+                    scenes,
+                    dispatch,
+                    self.query.tolerate_asset_failure,
+                )
+                .await?
         } else {
-            (
-                crate::encode::encode_rgba_output(dim, dim, &rgba, fmt, plan.return_mask),
-                raster_content_type(fmt),
-            )
+            let (raw, path) = self
+                .ctx
+                .render_mosaic_scenes_style_with_path(
+                    scenes,
+                    dispatch,
+                    self.query.tolerate_asset_failure,
+                )
+                .await?;
+            (raw, Vec::new(), path)
         };
-        EncodedOutput {
-            bytes,
-            content_type,
-            path,
-        }
+        let output = if !needs_rgba_post {
+            EncodedOutput { bytes: raw, content_type: raster_content_type(fmt), path }
+        } else {
+            let dim = tile_size as usize;
+            let mut buf = Vec::new();
+            let rgba = match plan.color_formula.as_ref() {
+                Some(cf) => {
+                    buf.extend_from_slice(&raw);
+                    cf.apply_buffer_in_place(&mut buf, 4);
+                    &buf[..]
+                }
+                None => &raw[..],
+            };
+            let (bytes, content_type) = if matches!(plan.format, TilerOutputFormat::Auto) {
+                crate::encode::encode_auto_image(dim, dim, rgba, 85, plan.return_mask)
+            } else {
+                (
+                    crate::encode::encode_rgba_output(dim, dim, rgba, fmt, plan.return_mask),
+                    raster_content_type(fmt),
+                )
+            };
+            EncodedOutput { bytes, content_type, path }
+        };
+        Ok(MosaicRenderReport { output, failed_assets })
     }
 
-    /// Fast-path front-to-back WebMercator XYZ tile render over pre-resolved `scenes`, preserving
-    /// zero-decode JPEG/WebP passthrough, GPU/SIMD per-scene rendering, `color_formula`, and
-    /// failed-asset reporting. Returns `Ok(None)` when the request requires the general
-    /// pixel-selection / bbox fold renderer (for example `scenes.len() > 64`, non-`First`
-    /// selection, `!return_mask`, or non-XYZ geoboxes).
+    /// Fast-path front-to-back WebMercator XYZ tile render over pre-resolved `scenes`.
+    /// Returns `Ok(None)` when the request requires the general pixel-selection / bbox renderer.
     pub async fn try_render_fast_scenes(
         &self,
         scenes: &[Vec<String>],
@@ -886,43 +886,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let Some((tile, fmt)) = self.xyz_fast_path_tile(geobox, plan) else {
             return Ok(None);
         };
-
-        if scenes.is_empty() {
-            return Ok(Some(MosaicRenderReport {
-                output: Self::empty_fast_xyz_output(geobox.width, fmt, plan),
-                failed_assets: Vec::new(),
-            }));
-        }
-
-        let needs_rgba_post = Self::fast_xyz_needs_rgba_post(fmt, plan);
-        let dispatch = TileDispatch {
-            tile,
-            tile_size: geobox.width,
-            style: &plan.style,
-            resample: plan.resample,
-            format: if needs_rgba_post { OutputFormat::RawRgba } else { fmt },
-            unscale: plan.unscale,
-        };
-        let (raw, failed_assets, path) = self
-            .ctx
-            .render_mosaic_scenes_style_with_report_and_path(
-                scenes,
-                dispatch,
-                self.query.tolerate_asset_failure,
-            )
-            .await?;
-        let output = Self::finish_fast_xyz_output(
-            geobox.width as usize,
-            raw,
-            fmt,
-            plan,
-            path,
-            needs_rgba_post,
-        );
-        Ok(Some(MosaicRenderReport {
-            output,
-            failed_assets,
-        }))
+        Ok(Some(
+            self.render_fast_xyz_scenes(scenes, tile, geobox.width, fmt, plan, true)
+                .await?,
+        ))
     }
 
     /// Sample each intersecting scene at `(lon, lat)` (with pre-computed WebMercator `(mx, my)`),
@@ -1098,9 +1065,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             self.catalog_scene_hrefs(target_geobox, true).await?;
 
         let mut acc = if is_f64_out {
-            FirstAccumulator::f64(n_px)
+            FirstAccumulator::f64(n_px, None)
         } else if is_f32_out {
-            FirstAccumulator::f32(n_px)
+            FirstAccumulator::f32(n_px, None)
         } else {
             FirstAccumulator::rgba(n_px)
         };
@@ -1213,9 +1180,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     )
                     .await
                 };
-                let step =
-                    tracker.classify_render(render_res, hrefs, self.query.tolerate_asset_failure)?;
-                let Some(scene_bytes) = tracker.observe(step) else {
+                let Some(scene_bytes) = tracker.observe_render(
+                    render_res,
+                    hrefs,
+                    self.query.tolerate_asset_failure,
+                )? else {
                     continue;
                 };
 
@@ -1223,7 +1192,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     let expected_nb = scene_style.output_bands().max(1);
                     acc.push_f64_bytes_exact(&scene_bytes, expected_nb, h, w)?;
                 } else if is_f32_out {
-                    acc.push_f32_bytes_finite(&scene_bytes);
+                    acc.push_f32_bytes(&scene_bytes, true);
                 } else {
                     acc.push_rgba(&scene_bytes);
                 }
@@ -1258,7 +1227,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         }
 
         if !tracker.any_ok()
-            && let Some(err) = tracker.take_last_err()
+            && let Some(err) = tracker.last_err.take()
         {
             return Err(err);
         }
@@ -1503,42 +1472,17 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 // scenes with nodata holes can fall through to rear scenes.
                 let (scene_hrefs, _) = self.catalog_scene_hrefs(&target_geobox, false).await?;
                 if !(plan.color_formula.is_some() && scene_hrefs.iter().any(|s| s.len() > 1)) {
-                    if scene_hrefs.is_empty() {
-                        return Ok(Self::empty_fast_xyz_output(
+                    return Ok(self
+                        .render_fast_xyz_scenes(
+                            &scene_hrefs,
+                            tile,
                             target_geobox.width,
                             fmt,
                             &plan,
-                        ));
-                    }
-                    let needs_rgba_post = Self::fast_xyz_needs_rgba_post(fmt, &plan);
-                    let dispatch = TileDispatch {
-                        tile,
-                        tile_size: target_geobox.width,
-                        style: &plan.style,
-                        resample: plan.resample,
-                        format: if needs_rgba_post {
-                            OutputFormat::RawRgba
-                        } else {
-                            fmt
-                        },
-                        unscale: plan.unscale,
-                    };
-                    let (raw, path) = self
-                        .ctx
-                        .render_mosaic_scenes_style_with_path(
-                            &scene_hrefs,
-                            dispatch,
-                            self.query.tolerate_asset_failure,
+                            false,
                         )
-                        .await?;
-                    return Ok(Self::finish_fast_xyz_output(
-                        target_geobox.width as usize,
-                        raw,
-                        fmt,
-                        &plan,
-                        path,
-                        needs_rgba_post,
-                    ));
+                        .await?
+                        .output);
                 }
             }
 
