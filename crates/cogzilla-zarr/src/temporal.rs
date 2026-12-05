@@ -746,45 +746,35 @@ pub(crate) fn decode_sample_f64(
     scale_offset: Option<(f64, f64)>,
     valid_range: crate::reader::ValidRangeFilter,
 ) -> f64 {
+    let check_f64 = |v: f64| -> f64 {
+        if nodata.contains(&v) || valid_range.rejects_f64(v) {
+            f64::NAN
+        } else {
+            v
+        }
+    };
+    let check_complex = |re: f64, im: f64, f32_cmp: bool| -> f64 {
+        let is_nd = !re.is_finite()
+            || !im.is_finite()
+            || nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
+            || complex_nodata.iter().any(|&(nr, ni)| {
+                !nr.is_nan()
+                    && !ni.is_nan()
+                    && if f32_cmp {
+                        (re as f32) == (nr as f32) && (im as f32) == (ni as f32)
+                    } else {
+                        re == nr && im == ni
+                    }
+            });
+        if is_nd { f64::NAN } else { re.hypot(im) }
+    };
     let raw = match dtype {
-        SampleType::Uint8 | SampleType::Bool => {
-            let v = f64::from(bytes[elem_idx]);
-            if nodata.contains(&v) || valid_range.rejects_f64(v) {
-                f64::NAN
-            } else {
-                v
-            }
-        }
-        SampleType::Int8 => {
-            let v = f64::from(bytes[elem_idx] as i8);
-            if nodata.contains(&v) || valid_range.rejects_f64(v) {
-                f64::NAN
-            } else {
-                v
-            }
-        }
-        SampleType::Uint16 => {
-            let off = elem_idx * 2;
-            let v = f64::from(u16::from_ne_bytes([bytes[off], bytes[off + 1]]));
-            if nodata.contains(&v) || valid_range.rejects_f64(v) {
-                f64::NAN
-            } else {
-                v
-            }
-        }
-        SampleType::Int16 => {
-            let off = elem_idx * 2;
-            let v = f64::from(i16::from_ne_bytes([bytes[off], bytes[off + 1]]));
-            if nodata.contains(&v) || valid_range.rejects_f64(v) {
-                f64::NAN
-            } else {
-                v
-            }
-        }
+        SampleType::Uint8 | SampleType::Bool => check_f64(f64::from(bytes[elem_idx])),
+        SampleType::Int8 => check_f64(f64::from(bytes[elem_idx] as i8)),
+        SampleType::Uint16 => check_f64(f64::from(u16::from_ne_bytes(bytes.as_chunks::<2>().0[elem_idx]))),
+        SampleType::Int16 => check_f64(f64::from(i16::from_ne_bytes(bytes.as_chunks::<2>().0[elem_idx]))),
         SampleType::Float16 => {
-            let off = elem_idx * 2;
-            let bits = u16::from_ne_bytes([bytes[off], bytes[off + 1]]);
-            let v = half::f16::from_bits(bits).to_f32();
+            let v = half::f16::from_bits(u16::from_ne_bytes(bytes.as_chunks::<2>().0[elem_idx])).to_f32();
             if nd_f16.contains(&v) || valid_range.rejects_f64(f64::from(v)) {
                 f64::NAN
             } else {
@@ -792,32 +782,15 @@ pub(crate) fn decode_sample_f64(
             }
         }
         SampleType::Float32 => {
-            let off = elem_idx * 4;
-            let v = f32::from_ne_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+            let v = f32::from_ne_bytes(bytes.as_chunks::<4>().0[elem_idx]);
             if nodata.iter().any(|&nd| (nd as f32) == v) || valid_range.rejects_f64(f64::from(v)) {
                 f64::NAN
             } else {
                 f64::from(v)
             }
         }
-        SampleType::Int32 => {
-            let off = elem_idx * 4;
-            let v = f64::from(i32::from_ne_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]));
-            if nodata.contains(&v) || valid_range.rejects_f64(v) {
-                f64::NAN
-            } else {
-                v
-            }
-        }
-        SampleType::Uint32 => {
-            let off = elem_idx * 4;
-            let v = f64::from(u32::from_ne_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]));
-            if nodata.contains(&v) || valid_range.rejects_f64(v) {
-                f64::NAN
-            } else {
-                v
-            }
-        }
+        SampleType::Int32 => check_f64(f64::from(i32::from_ne_bytes(bytes.as_chunks::<4>().0[elem_idx]))),
+        SampleType::Uint32 => check_f64(f64::from(u32::from_ne_bytes(bytes.as_chunks::<4>().0[elem_idx]))),
         SampleType::Int64 => {
             let raw = i64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
             let is_nd = match exact_int64_nodata {
@@ -826,11 +799,7 @@ pub(crate) fn decode_sample_f64(
                     .iter()
                     .any(|&nd| crate::reader::exact_i64_from_f64(nd) == Some(raw)),
             };
-            if is_nd || valid_range.rejects_i64(raw) {
-                f64::NAN
-            } else {
-                raw as f64
-            }
+            if is_nd || valid_range.rejects_i64(raw) { f64::NAN } else { raw as f64 }
         }
         SampleType::Uint64 => {
             let raw = u64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
@@ -840,79 +809,24 @@ pub(crate) fn decode_sample_f64(
                     .iter()
                     .any(|&nd| crate::reader::exact_u64_from_f64(nd) == Some(raw)),
             };
-            if is_nd || valid_range.rejects_u64(raw) {
-                f64::NAN
-            } else {
-                raw as f64
-            }
+            if is_nd || valid_range.rejects_u64(raw) { f64::NAN } else { raw as f64 }
         }
-        SampleType::Float64 => {
-            let v = f64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
-            if nodata.contains(&v) || valid_range.rejects_f64(v) {
-                f64::NAN
-            } else {
-                v
-            }
-        }
+        SampleType::Float64 => check_f64(f64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx])),
         SampleType::CInt16 => {
-            let off = elem_idx * 4;
-            let re = f64::from(i16::from_ne_bytes([bytes[off], bytes[off + 1]]));
-            let im = f64::from(i16::from_ne_bytes([bytes[off + 2], bytes[off + 3]]));
-            if nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
-                || complex_nodata.iter().any(|&(nr, ni)| {
-                    !nr.is_nan() && !ni.is_nan() && (re as f32) == (nr as f32) && (im as f32) == (ni as f32)
-                })
-            {
-                f64::NAN
-            } else {
-                re.hypot(im)
-            }
+            let [re_b, im_b] = bytes.as_chunks::<2>().0.as_chunks::<2>().0[elem_idx];
+            check_complex(f64::from(i16::from_ne_bytes(re_b)), f64::from(i16::from_ne_bytes(im_b)), true)
         }
         SampleType::CInt32 => {
             let [re_b, im_b] = bytes.as_chunks::<4>().0.as_chunks::<2>().0[elem_idx];
-            let re = f64::from(i32::from_ne_bytes(re_b));
-            let im = f64::from(i32::from_ne_bytes(im_b));
-            if nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
-                || complex_nodata
-                    .iter()
-                    .any(|&(nr, ni)| !nr.is_nan() && !ni.is_nan() && re == nr && im == ni)
-            {
-                f64::NAN
-            } else {
-                re.hypot(im)
-            }
+            check_complex(f64::from(i32::from_ne_bytes(re_b)), f64::from(i32::from_ne_bytes(im_b)), false)
         }
         SampleType::CFloat32 => {
             let [re_b, im_b] = bytes.as_chunks::<4>().0.as_chunks::<2>().0[elem_idx];
-            let re = f64::from(f32::from_ne_bytes(re_b));
-            let im = f64::from(f32::from_ne_bytes(im_b));
-            if !re.is_finite()
-                || !im.is_finite()
-                || nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
-                || complex_nodata.iter().any(|&(nr, ni)| {
-                    !nr.is_nan() && !ni.is_nan() && (re as f32) == (nr as f32) && (im as f32) == (ni as f32)
-                })
-            {
-                f64::NAN
-            } else {
-                re.hypot(im)
-            }
+            check_complex(f64::from(f32::from_ne_bytes(re_b)), f64::from(f32::from_ne_bytes(im_b)), true)
         }
         SampleType::CFloat64 => {
             let [re_b, im_b] = bytes.as_chunks::<8>().0.as_chunks::<2>().0[elem_idx];
-            let re = f64::from_ne_bytes(re_b);
-            let im = f64::from_ne_bytes(im_b);
-            if !re.is_finite()
-                || !im.is_finite()
-                || nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
-                || complex_nodata
-                    .iter()
-                    .any(|&(nr, ni)| !nr.is_nan() && !ni.is_nan() && re == nr && im == ni)
-            {
-                f64::NAN
-            } else {
-                re.hypot(im)
-            }
+            check_complex(f64::from_ne_bytes(re_b), f64::from_ne_bytes(im_b), false)
         }
         SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12 => f64::NAN,
     };

@@ -1313,74 +1313,31 @@ fn resolve_2d_coord_dims(
     })
 }
 
+#[inline]
+fn push_native_chunks<const N: usize>(
+    bytes: &[u8],
+    count: usize,
+    out: &mut Vec<f64>,
+    f: impl Fn([u8; N]) -> f64,
+) {
+    out.extend(bytes[..count * N].as_chunks::<N>().0.iter().map(|&c| f(c)));
+}
+
 fn append_native_as_f64(bytes: &[u8], dtype: SampleType, count: usize, out: &mut Vec<f64>) {
     match dtype {
-        SampleType::Float64 => {
-            for &c in bytes[..count * 8].as_chunks::<8>().0 {
-                out.push(f64::from_ne_bytes(c));
-            }
-        }
-        SampleType::Float32 => {
-            for &c in bytes[..count * 4].as_chunks::<4>().0 {
-                out.push(f32::from_ne_bytes(c) as f64);
-            }
-        }
-        SampleType::Int64 => {
-            for &c in bytes[..count * 8].as_chunks::<8>().0 {
-                out.push(i64::from_ne_bytes(c) as f64);
-            }
-        }
-        SampleType::Uint64 => {
-            for &c in bytes[..count * 8].as_chunks::<8>().0 {
-                out.push(u64::from_ne_bytes(c) as f64);
-            }
-        }
-        SampleType::Int32 => {
-            for &c in bytes[..count * 4].as_chunks::<4>().0 {
-                out.push(i32::from_ne_bytes(c) as f64);
-            }
-        }
-        SampleType::Uint32 => {
-            for &c in bytes[..count * 4].as_chunks::<4>().0 {
-                out.push(u32::from_ne_bytes(c) as f64);
-            }
-        }
-        SampleType::Int16 => {
-            for &c in bytes[..count * 2].as_chunks::<2>().0 {
-                out.push(i16::from_ne_bytes(c) as f64);
-            }
-        }
-        SampleType::Uint16 => {
-            for &c in bytes[..count * 2].as_chunks::<2>().0 {
-                out.push(u16::from_ne_bytes(c) as f64);
-            }
-        }
-        SampleType::Int8 => {
-            for &b in &bytes[..count] {
-                out.push((b as i8) as f64);
-            }
-        }
-        SampleType::Uint8 | SampleType::Bool => {
-            for &b in &bytes[..count] {
-                out.push(b as f64);
-            }
-        }
-        SampleType::Float16 => {
-            for c in bytes[..count * 2].chunks_exact(2) {
-                let bits = u16::from_ne_bytes([c[0], c[1]]);
-                let sign = ((bits & 0x8000) as u32) << 16;
-                let exp = ((bits >> 10) & 0x1F) as u32;
-                let mant = (bits & 0x03FF) as u32;
-                let f = if exp == 0 {
-                    f32::from_bits(sign)
-                } else if exp == 31 {
-                    f32::from_bits(sign | 0x7F80_0000 | (mant << 13))
-                } else {
-                    f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
-                };
-                out.push(f as f64);
-            }
-        }
+        SampleType::Float64 => push_native_chunks::<8>(bytes, count, out, f64::from_ne_bytes),
+        SampleType::Float32 => push_native_chunks::<4>(bytes, count, out, |c| f32::from_ne_bytes(c) as f64),
+        SampleType::Int64 => push_native_chunks::<8>(bytes, count, out, |c| i64::from_ne_bytes(c) as f64),
+        SampleType::Uint64 => push_native_chunks::<8>(bytes, count, out, |c| u64::from_ne_bytes(c) as f64),
+        SampleType::Int32 => push_native_chunks::<4>(bytes, count, out, |c| i32::from_ne_bytes(c) as f64),
+        SampleType::Uint32 => push_native_chunks::<4>(bytes, count, out, |c| u32::from_ne_bytes(c) as f64),
+        SampleType::Int16 => push_native_chunks::<2>(bytes, count, out, |c| i16::from_ne_bytes(c) as f64),
+        SampleType::Uint16 => push_native_chunks::<2>(bytes, count, out, |c| u16::from_ne_bytes(c) as f64),
+        SampleType::Int8 => out.extend(bytes[..count].iter().map(|&b| (b as i8) as f64)),
+        SampleType::Uint8 | SampleType::Bool => out.extend(bytes[..count].iter().map(|&b| b as f64)),
+        SampleType::Float16 => push_native_chunks::<2>(bytes, count, out, |c| {
+            half::f16::from_bits(u16::from_ne_bytes(c)).to_f64()
+        }),
         SampleType::Uint1
         | SampleType::Uint4
         | SampleType::Uint12
