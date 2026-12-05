@@ -1,17 +1,15 @@
 //! Pure [`RenderStyle`] builder and algorithm-over-expression composition.
 
-use std::borrow::{Borrow, Cow};
-use std::hash::Hash;
+use std::borrow::Cow;
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use cogzilla_io::SyncMap;
 use cogzilla_kernel::{ColormapName, ExprProgram, ResampleMode, SpectralExpr};
 use cogzilla_raster::{ComplexMode, SampleType};
 
 use crate::algorithms::{AlgorithmDef, AlgorithmId, DemParams, lookup_algorithm, resolve_dem_spec};
 use crate::array_type::ArrayRule;
+use crate::context::BoundedLruMap;
 use crate::error::TilerError;
 use crate::array_type::default_rescale_for_dtype;
 use crate::plan::RenderStyle;
@@ -23,111 +21,42 @@ use crate::algorithms::params as algorithm_params;
 /// Maximum number of cached compiled [`ExprProgram`] entries per budget tier.
 const MAX_EXPR_CACHE_ENTRIES: usize = 512;
 
-struct CachedExpr {
-    prog: ExprProgram,
-    stamp: AtomicU64,
-}
-
-/// Bounded concurrent LRU cache of compiled [`ExprProgram`]s backed by [`SyncMap`].
-///
-/// Hot-path lookups update per-entry recency via an atomic relaxed store (no write lock on
-/// `DashMap`), and inserts at capacity evict only the least-recently-used entry.
-struct BoundedExprCache<K> {
-    map: SyncMap<K, CachedExpr>,
-    clock: AtomicU64,
-    cap: usize,
-}
-
-impl<K: Eq + Hash + Clone> BoundedExprCache<K> {
-    fn new(cap: usize) -> Self {
-        Self {
-            map: SyncMap::new(),
-            clock: AtomicU64::new(0),
-            cap: cap.max(1),
-        }
-    }
-
-    #[inline]
-    fn get<Q>(&self, key: &Q) -> Option<ExprProgram>
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.with_value(key, |entry| {
-            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.stamp.store(ts, Ordering::Relaxed);
-            entry.prog.clone()
-        })
-    }
-
-    fn insert(&self, key: K, prog: ExprProgram) {
-        while self.map.len() >= self.cap && !self.map.contains_key(&key) {
-            let Some(oldest) = self
-                .map
-                .find_min_by_key(|v| v.stamp.load(Ordering::Relaxed))
-            else {
-                break;
-            };
-            self.map.remove(&oldest);
-        }
-        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        self.map.insert(
-            key,
-            CachedExpr {
-                prog,
-                stamp: AtomicU64::new(ts),
-            },
-        );
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    #[cfg(test)]
-    fn contains_key<Q>(&self, key: &Q) -> bool
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        self.map.contains_key(key)
-    }
-}
+/// Bounded LRU cache of compiled [`ExprProgram`]s.
+type ExprCache<K> = BoundedLruMap<K, ExprProgram>;
 
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-static EXPR_DEFAULT_CACHE: OnceLock<BoundedExprCache<String>> = OnceLock::new();
+static EXPR_DEFAULT_CACHE: OnceLock<ExprCache<String>> = OnceLock::new();
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
-static EXPR_BUDGET_CACHE: OnceLock<BoundedExprCache<(usize, String)>> = OnceLock::new();
+static EXPR_BUDGET_CACHE: OnceLock<ExprCache<(usize, String)>> = OnceLock::new();
 
 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 thread_local! {
-    static EXPR_DEFAULT_CACHE: BoundedExprCache<String> = BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES);
-    static EXPR_BUDGET_CACHE: BoundedExprCache<(usize, String)> = BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES);
+    static EXPR_DEFAULT_CACHE: ExprCache<String> = ExprCache::new(MAX_EXPR_CACHE_ENTRIES);
+    static EXPR_BUDGET_CACHE: ExprCache<(usize, String)> = ExprCache::new(MAX_EXPR_CACHE_ENTRIES);
 }
 
 #[inline]
-fn with_default_expr_cache<R>(f: impl FnOnce(&BoundedExprCache<String>) -> R) -> R {
+fn with_default_expr_cache<R>(f: impl FnOnce(&ExprCache<String>) -> R) -> R {
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
         EXPR_DEFAULT_CACHE.with(f)
     }
     #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     {
-        let cache = EXPR_DEFAULT_CACHE.get_or_init(|| BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES));
+        let cache = EXPR_DEFAULT_CACHE.get_or_init(|| ExprCache::new(MAX_EXPR_CACHE_ENTRIES));
         f(cache)
     }
 }
 
 #[inline]
-fn with_budget_expr_cache<R>(f: impl FnOnce(&BoundedExprCache<(usize, String)>) -> R) -> R {
+fn with_budget_expr_cache<R>(f: impl FnOnce(&ExprCache<(usize, String)>) -> R) -> R {
     #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
         EXPR_BUDGET_CACHE.with(f)
     }
     #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     {
-        let cache = EXPR_BUDGET_CACHE.get_or_init(|| BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES));
+        let cache = EXPR_BUDGET_CACHE.get_or_init(|| ExprCache::new(MAX_EXPR_CACHE_ENTRIES));
         f(cache)
     }
 }
@@ -1468,7 +1397,7 @@ mod tests {
 
     #[test]
     fn expr_cache_evicts_lru_without_clear_all_storm() {
-        let cache: BoundedExprCache<String> = BoundedExprCache::new(MAX_EXPR_CACHE_ENTRIES);
+        let cache: ExprCache<String> = ExprCache::new(MAX_EXPR_CACHE_ENTRIES);
         for i in 0..MAX_EXPR_CACHE_ENTRIES {
             let expr = format!("b1 + {i}");
             let prog = ExprProgram::compile(&expr).unwrap();

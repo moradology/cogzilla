@@ -503,11 +503,6 @@ pub(super) async fn handle_get_contours(
     } else {
         ResampleMode::Bilinear
     };
-    let plan_mode = match mode_extract {
-        cogzilla_tiler::vector::VectorExtractMode::Contours => cogzilla_tiler::VectorExtractMode::Contours,
-        cogzilla_tiler::vector::VectorExtractMode::Isobands => cogzilla_tiler::VectorExtractMode::Isobands,
-        cogzilla_tiler::vector::VectorExtractMode::Polygonize => cogzilla_tiler::VectorExtractMode::Polygonize,
-    };
     let plan_fmt = match vfmt {
         cogzilla_tiler::vector::VectorTileFormat::GeoJson => TilerOutputFormat::GeoJson,
         cogzilla_tiler::vector::VectorTileFormat::Mvt => TilerOutputFormat::Mvt,
@@ -516,7 +511,7 @@ pub(super) async fn handle_get_contours(
         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
     let plan = RenderPlan {
         style: RenderStyle::Vector {
-            band_1based: 1, math: render_spec.expr, mode: plan_mode,
+            band_1based: 1, math: render_spec.expr, mode: mode_extract,
             spec: cogzilla_tiler::ContourExtractSpec {
                 increment: contour_spec.increment as f32,
                 minz: contour_spec.minz.map(|v| v as f32),
