@@ -1,9 +1,11 @@
 //! Fluent test-fixture GeoTIFF/COG builder gated behind `#[cfg(any(test, feature = "test-util"))]`.
 
+use bytes::BytesMut;
 use cogzilla_raster::SampleType;
 
 use crate::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
+    GeoTiffGridSpec, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
+    GeoTiffWriteOptions, write_geotiff, write_geotiff_typed_f32_chw_with_options,
     write_geotiff_typed_f64_with_nodata_and_options,
 };
 
@@ -160,5 +162,36 @@ impl GeoTiffBuilder {
             self.grid_spec(),
         )
         .to_vec()
+    }
+
+    /// Build a GeoTIFF via [`write_geotiff`] with explicit band count, sample format, layout, and pixel writer.
+    #[must_use]
+    pub fn build_raw(
+        self,
+        bands: u16,
+        sample: GeoTiffSample,
+        layout: GeoTiffLayout,
+        write_pixels: impl FnOnce(&mut BytesMut),
+    ) -> Vec<u8> {
+        let nodata_str = self.nodata.map(|v| v.to_string());
+        let photometric = if bands >= 3 {
+            GeoTiffPhotometric::Rgb
+        } else {
+            GeoTiffPhotometric::MinIsBlack
+        };
+        let spec = GeoTiffSpec {
+            width: self.width,
+            height: self.height,
+            bands,
+            sample,
+            sample_format_tag: !matches!(sample, GeoTiffSample::U8),
+            layout,
+            photometric,
+            extra_samples: &[],
+            nodata: nodata_str.as_deref(),
+            bbox: self.bbox,
+            epsg: self.epsg,
+        };
+        write_geotiff(&spec, write_pixels).to_vec()
     }
 }

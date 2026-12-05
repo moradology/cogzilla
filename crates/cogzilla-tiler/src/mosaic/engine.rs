@@ -893,12 +893,9 @@ impl<S: CogBlockStore> TilerContext<S> {
 mod tests {
     use super::*;
     use cogzilla_io::{IoError, MemoryByteStore};
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
-        write_geotiff, write_geotiff_typed_f32_chw_with_options,
-    };
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
     use cogzilla_proj::{TileCoord, tile_bounds_3857};
-    use cogzilla_raster::SampleType;
 
     fn make_3band_f64_3857_cog(
         tile: TileCoord,
@@ -906,30 +903,18 @@ mod tests {
         pixel_fn: impl Fn(u32, u32) -> [f64; 3],
     ) -> Vec<u8> {
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-        let spec = GeoTiffSpec {
-            width: dim,
-            height: dim,
-            bands: 3,
-            sample: GeoTiffSample::F64,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Planar,
-            photometric: GeoTiffPhotometric::Rgb,
-            extra_samples: &[],
-            nodata: None,
-            bbox: [min_x, min_y, max_x, max_y],
-            epsg: 3857,
-        };
-        write_geotiff(&spec, |buf| {
-            for b in 0..3 {
-                for y in 0..dim {
-                    for x in 0..dim {
-                        let v = pixel_fn(x, y)[b];
-                        buf.extend_from_slice(&v.to_le_bytes());
+        GeoTiffBuilder::new(dim, dim)
+            .bounds([min_x, min_y, max_x, max_y])
+            .epsg(3857)
+            .build_raw(3, GeoTiffSample::F64, GeoTiffLayout::Planar, |buf| {
+                for b in 0..3 {
+                    for y in 0..dim {
+                        for x in 0..dim {
+                            buf.extend_from_slice(&pixel_fn(x, y)[b].to_le_bytes());
+                        }
                     }
                 }
-            }
-        })
-        .to_vec()
+            })
     }
 
     fn make_3band_3857_cog(
@@ -938,34 +923,10 @@ mod tests {
         pixel_fn: impl Fn(u32, u32) -> [f32; 3],
     ) -> Vec<u8> {
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-        let n_px = (dim * dim) as usize;
-        let mut raw = vec![0u8; 3 * n_px * 4];
-        for y in 0..dim {
-            for x in 0..dim {
-                let idx = (y * dim + x) as usize;
-                let vals = pixel_fn(x, y);
-                for (b, v) in vals.into_iter().enumerate() {
-                    let off = (b * n_px + idx) * 4;
-                    raw[off..off + 4].copy_from_slice(&v.to_le_bytes());
-                }
-            }
-        }
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                width: dim,
-                height: dim,
-                bbox: [min_x, min_y, max_x, max_y],
-                epsg: 3857,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        GeoTiffBuilder::new(dim, dim)
+            .bounds([min_x, min_y, max_x, max_y])
+            .epsg(3857)
+            .build_f32_fn(3, |b, x, y| pixel_fn(x, y)[b])
     }
 
     fn parse_npy_header_len(npy: &[u8]) -> usize {
@@ -1229,27 +1190,17 @@ mod tests {
         pixel_fn: impl Fn(u32, u32) -> [u8; 3],
     ) -> Vec<u8> {
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-        let spec = GeoTiffSpec {
-            width: dim,
-            height: dim,
-            bands: 3,
-            sample: GeoTiffSample::U8,
-            sample_format_tag: false,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::Rgb,
-            extra_samples: &[],
-            nodata: Some(nodata),
-            bbox: [min_x, min_y, max_x, max_y],
-            epsg: 3857,
-        };
-        write_geotiff(&spec, |buf| {
-            for y in 0..dim {
-                for x in 0..dim {
-                    buf.extend_from_slice(&pixel_fn(x, y));
+        GeoTiffBuilder::new(dim, dim)
+            .bounds([min_x, min_y, max_x, max_y])
+            .epsg(3857)
+            .nodata(nodata.parse().ok())
+            .build_raw(3, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+                for y in 0..dim {
+                    for x in 0..dim {
+                        buf.extend_from_slice(&pixel_fn(x, y));
+                    }
                 }
-            }
-        })
-        .to_vec()
+            })
     }
 
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -1260,29 +1211,19 @@ mod tests {
         pixel_fn: impl Fn(u32, u32) -> [i16; 3],
     ) -> Vec<u8> {
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-        let spec = GeoTiffSpec {
-            width: dim,
-            height: dim,
-            bands: 3,
-            sample: GeoTiffSample::I16,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Planar,
-            photometric: GeoTiffPhotometric::Rgb,
-            extra_samples: &[],
-            nodata: Some(nodata),
-            bbox: [min_x, min_y, max_x, max_y],
-            epsg: 3857,
-        };
-        write_geotiff(&spec, |buf| {
-            for b in 0..3 {
-                for y in 0..dim {
-                    for x in 0..dim {
-                        buf.extend_from_slice(&pixel_fn(x, y)[b].to_le_bytes());
+        GeoTiffBuilder::new(dim, dim)
+            .bounds([min_x, min_y, max_x, max_y])
+            .epsg(3857)
+            .nodata(nodata.parse().ok())
+            .build_raw(3, GeoTiffSample::I16, GeoTiffLayout::Planar, |buf| {
+                for b in 0..3 {
+                    for y in 0..dim {
+                        for x in 0..dim {
+                            buf.extend_from_slice(&pixel_fn(x, y)[b].to_le_bytes());
+                        }
                     }
                 }
-            }
-        })
-        .to_vec()
+            })
     }
 
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
