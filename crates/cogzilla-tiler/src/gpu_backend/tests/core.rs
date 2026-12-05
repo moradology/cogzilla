@@ -1550,9 +1550,8 @@ fn gpu_policy_decline_and_error_reason_mapping_is_exhaustive() {
 async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiband() {
     use cogzilla_io::MemoryByteStore;
     use cogzilla_proj::CrsModel;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-    };
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 
     use crate::bbox::{BboxRenderRequest, render_crs_bbox_style_with_ortho_and_path};
     use crate::context::TilerContext;
@@ -1569,27 +1568,19 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
     let w = 16u32;
     let h = 16u32;
     let bbox = [0.0, 0.0, 16.0, 16.0];
-    let spec = GeoTiffSpec {
-        width: w,
-        height: h,
-        bands: 4,
-        sample: GeoTiffSample::U8,
-        sample_format_tag: false,
-        layout: GeoTiffLayout::Chunky,
-        photometric: GeoTiffPhotometric::Rgb,
-        extra_samples: &[2], // unassociated alpha
-        nodata: None,
-        bbox,
-        epsg: 4326,
-    };
-    let tif_bytes = write_geotiff(&spec, |buf| {
-        for _y in 0..h {
-            for x in 0..w {
-                let alpha = if x < w / 2 { 255u8 } else { 0u8 };
-                buf.extend_from_slice(&[42u8, 77u8, 111u8, alpha]);
-            }
-        }
-    });
+    let tif_bytes = bytes::Bytes::from(
+        GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .extra_samples(&[2]) // unassociated alpha
+            .build_raw(4, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+                for _y in 0..h {
+                    for x in 0..w {
+                        let alpha = if x < w / 2 { 255u8 } else { 0u8 };
+                        buf.extend_from_slice(&[42u8, 77u8, 111u8, alpha]);
+                    }
+                }
+            }),
+    );
 
     let gpu_store = MemoryByteStore::new();
     gpu_store.insert("mem://rgba_mask_1835.tif", tif_bytes.clone());
