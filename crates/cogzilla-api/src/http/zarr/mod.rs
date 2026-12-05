@@ -519,36 +519,18 @@ pub(super) mod test_fixtures {
         })
     }
 
-    fn write_f64_le(path: &Path, vals: &[f64]) {
-        std::fs::write(path, vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
-    }
-
-    fn write_f32_le(path: &Path, vals: &[f32]) {
-        std::fs::write(path, vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
-    }
-
     /// Write a consolidated EPSG:4326 Zarr v3 store on `(xs, ys)` with 2D `band` (`vals`).
     pub(super) fn write_geo_zarr_v3_grid(dir: &Path, xs: &[f64], ys: &[f64], vals: &[f32]) -> String {
-        for sub in ["x/c", "y/c", "band/c/0"] {
-            std::fs::create_dir_all(dir.join(sub)).unwrap();
-        }
-        let root = json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {"crs": "EPSG:4326"},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "x": zarr_v3_array_meta(&[xs.len()], "float64", &["x"], json!("NaN"), json!({})),
-                    "y": zarr_v3_array_meta(&[ys.len()], "float64", &["y"], json!("NaN"), json!({})),
-                    "band": zarr_v3_array_meta(&[ys.len(), xs.len()], "float32", &["y", "x"], json!("NaN"), json!({})),
-                }
-            }
-        });
-        std::fs::write(dir.join("zarr.json"), serde_json::to_vec(&root).unwrap()).unwrap();
-        write_f64_le(&dir.join("x/c/0"), xs);
-        write_f64_le(&dir.join("y/c/0"), ys);
-        write_f32_le(&dir.join("band/c/0/0"), vals);
+        use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+        let band_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(json!({"crs": "EPSG:4326"}))
+            .coord_f64("x", xs, json!({}))
+            .coord_f64("y", ys, json!({}))
+            .array_meta("band", &[ys.len() as u64, xs.len() as u64], &[ys.len() as u64, xs.len() as u64], "float32", &["y", "x"], json!("NaN"), json!({}))
+            .chunk("band", &[0, 0], band_bytes)
+            .write_to_dir(dir);
         dir.to_string_lossy().to_string()
     }
 
@@ -559,36 +541,19 @@ pub(super) mod test_fixtures {
 
     /// Write a minimal 2×4×4 (time, y, x) geographic Zarr v3 store for temporal_op tests.
     pub(super) fn write_temporal_zarr_v3(dir: &Path) -> String {
-        for sub in ["time/c", "x/c", "y/c", "band/c/0/0"] {
-            std::fs::create_dir_all(dir.join(sub)).unwrap();
-        }
-        let times: [i64; 2] = [0, 1];
-        let xs: [f64; 4] = [0.5, 1.5, 2.5, 3.5];
-        let ys: [f64; 4] = [3.5, 2.5, 1.5, 0.5];
-        let vals: Vec<f32> = (0..32).map(|i| i as f32).collect();
-        let root = json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {"crs": "EPSG:4326"},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "time": zarr_v3_array_meta(&[2], "int64", &["time"], json!(0), json!({"units": "days since 2024-01-01"})),
-                    "x": zarr_v3_array_meta(&[4], "float64", &["x"], json!("NaN"), json!({})),
-                    "y": zarr_v3_array_meta(&[4], "float64", &["y"], json!("NaN"), json!({})),
-                    "band": zarr_v3_array_meta(&[2, 4, 4], "float32", &["time", "y", "x"], json!("NaN"), json!({})),
-                }
-            }
-        });
-        std::fs::write(dir.join("zarr.json"), serde_json::to_vec(&root).unwrap()).unwrap();
-        std::fs::write(
-            dir.join("time/c/0"),
-            times.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
-        )
-        .unwrap();
-        write_f64_le(&dir.join("x/c/0"), &xs);
-        write_f64_le(&dir.join("y/c/0"), &ys);
-        write_f32_le(&dir.join("band/c/0/0/0"), &vals);
+        use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+        let t_bytes: Vec<u8> = [0_i64, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let vals: Vec<u8> = (0..32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(json!({"crs": "EPSG:4326"}))
+            .array_meta("time", &[2], &[2], "int64", &["time"], json!(0), json!({"units": "days since 2024-01-01"}))
+            .chunk("time", &[0], t_bytes)
+            .coord_f64("x", &[0.5, 1.5, 2.5, 3.5], json!({}))
+            .coord_f64("y", &[3.5, 2.5, 1.5, 0.5], json!({}))
+            .array_meta("band", &[2, 4, 4], &[2, 4, 4], "float32", &["time", "y", "x"], json!("NaN"), json!({}))
+            .chunk("band", &[0, 0, 0], vals)
+            .write_to_dir(dir);
         dir.to_string_lossy().to_string()
     }
 }

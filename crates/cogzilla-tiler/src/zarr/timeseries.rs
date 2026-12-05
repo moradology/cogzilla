@@ -1593,22 +1593,11 @@ mod tests {
         // 4x2 chunk grid (shape=[2, 4, 8], chunks=[2, 2, 2], lon=[0,8], lat=[0,4]):
         // Morton order [(0,0)=0, (0,1)=2, (1,1)=3, (2,0)=4] differs from both
         // input order [(2,0), (1,1), (0,1), (0,0), (2,0)] and row-major [(0,0), (2,0), (0,1), (1,1)].
-        let mut store = MemoryStore::new();
-        store.insert(
-            "zarr.json",
-            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#.to_vec(),
-        );
-        store.insert(
-            "temp/zarr.json",
-            br#"{
-                "zarr_format": 3, "node_type": "array", "shape": [2, 4, 8], "data_type": "float32",
-                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2, 2]}},
-                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                "fill_value": "NaN", "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                "dimension_names": ["time", "y", "x"], "attributes": {}
-            }"#
-            .to_vec(),
-        );
+        let mut b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
+            .consolidated(false)
+            .coord_f64("time", &[0.0, 1.0], serde_json::json!({}))
+            .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
+            .array_meta("temp", &[2, 4, 8], &[2, 2, 2], "float32", &["time", "y", "x"], serde_json::json!("NaN"), serde_json::json!({}));
         for ty in 0usize..2 {
             for tx in 0usize..4 {
                 let mut buf = Vec::with_capacity(2 * 2 * 2 * 4);
@@ -1622,23 +1611,10 @@ mod tests {
                         }
                     }
                 }
-                store.insert(format!("temp/c/0/{ty}/{tx}"), buf);
+                b = b.chunk("temp", &[0, ty, tx], buf);
             }
         }
-        for (name, len, vals, attrs) in [
-            ("time", 2, vec![0.0f64, 1.0], r#"{}"#),
-            ("y", 4, vec![3.5, 2.5, 1.5, 0.5], r#"{"standard_name":"latitude"}"#),
-            ("x", 8, vec![0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5], r#"{"standard_name":"longitude"}"#),
-        ] {
-            let meta = format!(
-                r#"{{"zarr_format":3,"node_type":"array","shape":[{len}],"data_type":"float64","chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":[{len}]}}}},"chunk_key_encoding":{{"name":"default","configuration":{{"separator":"/"}}}},"fill_value":"NaN","codecs":[{{"name":"bytes","configuration":{{"endian":"little"}}}}],"dimension_names":["{name}"],"attributes":{attrs}}}"#
-            );
-            store.insert(format!("{name}/zarr.json"), meta.into_bytes());
-            store.insert(
-                format!("{name}/c/0"),
-                vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
-            );
-        }
+        let store = b.build_memory();
 
         let store = Arc::new(store);
         let hier = ZarrHierarchy::open(store.as_ref()).await.unwrap();

@@ -425,49 +425,15 @@ mod tests {
         vals.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
 
-    fn f64_le_bytes(vals: &[f64]) -> Vec<u8> {
-        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-    }
-
     /// Build a 3D `(time=4, y=4, x=4)` Zarr v2 store with 2 temporal chunks (`chunks=[2,4,4]`).
     /// Cell value at `(t, r, c)` is `10 * (t + 1) + c` so left columns (`c in 0..2`) and
     /// right columns (`c in 2..4`) have distinct values and means at every timestep.
     fn insert_v2_3d_store(mem: &MemoryByteStore, base: &str) {
-        let zmeta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {},
-                "time/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "time/.zattrs": {
-                    "_ARRAY_DIMENSIONS": ["time"],
-                    "units": "days since 2024-01-01"
-                },
-                "x/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                "y/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                "temp/.zarray": {
-                    "zarr_format": 2, "shape": [4, 4, 4], "chunks": [2, 4, 4],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
-            }
-        });
-        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-        mem.insert(format!("{base}/time/0"), f64_le_bytes(&[0.0, 1.0, 2.0, 3.0]));
-        mem.insert(format!("{base}/x/0"), f64_le_bytes(&[0.5, 1.5, 2.5, 3.5]));
-        mem.insert(format!("{base}/y/0"), f64_le_bytes(&[3.5, 2.5, 1.5, 0.5]));
-
+        let mut b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .coord_f64("time", &[0.0, 1.0, 2.0, 3.0], json!({"units": "days since 2024-01-01"}))
+            .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
+            .array_meta("temp", &[4, 4, 4], &[2, 4, 4], "<f4", &["time", "y", "x"], json!("NaN"), json!({}));
         for chunk_t in 0..2usize {
             let mut vals = Vec::with_capacity(32);
             for lt in 0..2usize {
@@ -478,7 +444,10 @@ mod tests {
                     }
                 }
             }
-            mem.insert(format!("{base}/temp/{chunk_t}.0.0"), f32_le_bytes(&vals));
+            b = b.chunk("temp", &[chunk_t, 0, 0], f32_le_bytes(&vals));
+        }
+        for (k, v) in b.build_files() {
+            mem.insert(format!("{base}/{k}"), v);
         }
     }
 
