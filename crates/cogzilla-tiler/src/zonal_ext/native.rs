@@ -16,10 +16,14 @@ use cogzilla_zonal::{
 };
 use futures_util::future::try_join_all;
 
+#[cfg(feature = "mosaic")]
+use crate::array_type::DtypeRule;
 use crate::block_store::CogBlockStore;
 use crate::cog::block_in_place_if_multithread;
 use crate::context::TilerContext;
 use crate::error::TilerError;
+#[cfg(feature = "mosaic")]
+use crate::mosaic::fold::{FoldStep, OpenFold};
 #[cfg(feature = "mosaic")]
 use crate::work::resize_lease_checked;
 use crate::work::{
@@ -486,10 +490,17 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         acquire_lease_checked(&ctx.working_mem, WorkingMemorySite::NativeZonal, init_est)?;
     let max_asset_tile_bytes = max_asset_tile_bytes.unwrap_or(0);
 
-    let absent = nodata_override.map(|v| v as f32).or(primary.index.nodata).unwrap_or(0.0);
-    let mut fold = Fold::<f32>::try_new(method, nb, win.n_px, quality_expr)
-        .map_err(catalog_err_to_tiler)?
-        .absent_as(absent);
+    let absent = nodata_override
+        .or(primary.index.nodata_f64)
+        .or_else(|| primary.index.nodata.map(f64::from))
+        .unwrap_or(0.0) as f32;
+    let mut fold_step: Option<FoldStep<f32>> = Some(FoldStep::Continue(OpenFold::new(
+        Fold::<f32>::try_new(method, nb, win.n_px, quality_expr)
+            .map_err(catalog_err_to_tiler)?
+            .absent_as(absent),
+        ifd.sample_type,
+        DtypeRule::of(ifd.sample_type),
+    )));
     let mut taken = 0usize;
     let mut used_assets: Vec<String> = Vec::new();
     let mut scene_buf = vec![f32::NAN; scene_samples];
@@ -505,13 +516,8 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         if sel_bands.iter().any(|&b1| b1 > asset_ifd.samples_per_pixel) {
             continue;
         }
-        let scene_integer = !unscale
-            && !matches!(
-                asset_ifd.sample_type,
-                cogzilla_raster::SampleType::Float16
-                    | cogzilla_raster::SampleType::Float32
-                    | cogzilla_raster::SampleType::Float64
-            );
+        let scene_rule = DtypeRule::of(asset_ifd.sample_type);
+        let scene_integer = !unscale && scene_rule.is_all_integer();
         taken += 1;
         Fold::<f32>::check_held_limit(method, taken, nb, win.n_px, max_fold_bytes, "max_size or band count")
             .map_err(catalog_err_to_tiler)?;
@@ -554,17 +560,23 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
                 dst_plane,
             );
         }
-        fold.add(scene_buf.iter().copied(), scene_integer);
+        let Some(FoldStep::Continue(open)) = fold_step.take() else {
+            break;
+        };
+        let next_step = open.push_scene(scene_buf.iter().copied(), scene_rule, scene_integer);
+        let done = next_step.is_done();
+        fold_step = Some(next_step);
         used_assets.push(url.clone());
-        if fold.is_done() {
+        if done {
             break;
         }
     }
 
-    let (out_nb, combined): (usize, Vec<f32>) = match fold.finish() {
-        Some(Selected { bands, values }) => (bands, values),
-        None => return Ok(Some((empty_result(), used_assets))),
-    };
+    let (out_nb, combined): (usize, Vec<f32>) =
+        match fold_step.and_then(|s| s.into_closed().into_parts().0.finish()) {
+            Some(Selected { bands, values }) => (bands, values),
+            None => return Ok(Some((empty_result(), used_assets))),
+        };
     drop(scene_buf);
     let post_fold_bytes = cogzilla_raster::checked_working_bytes(&[out_nb, win.n_px, 4])
         .and_then(|b| {
