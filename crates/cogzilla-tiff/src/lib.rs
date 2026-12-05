@@ -52,6 +52,8 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod block;
+#[cfg(any(test, feature = "test-util"))]
+pub mod fixture;
 pub mod gcp;
 mod gdal_meta;
 pub mod geotiff;

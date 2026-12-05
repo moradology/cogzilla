@@ -1187,9 +1187,7 @@ mod tests {
     use cogzilla_catalog::{InMemoryCatalog, SceneEntry};
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::ExprProgram;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-    };
+    
     use serde_json::json;
 
     use crate::mosaic::catalog_ops::{CatalogFilterParams, ResolvedMosaic};
@@ -1242,29 +1240,10 @@ mod tests {
         bbox: [f64; 4],
         nodata: Option<f32>,
     ) -> Vec<u8> {
-        let n_px = (w * h) as usize;
-        let mut values = Vec::with_capacity(planes.len() * n_px);
-        for plane in planes {
-            assert_eq!(plane.len(), n_px);
-            for &v in plane {
-                values.push(f64::from(v));
-            }
-        }
-        write_geotiff_typed_f64_with_nodata_and_options(
-            &values,
-            planes.len(),
-            SampleType::Float32,
-            nodata.map(f64::from),
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .nodata(nodata.map(f64::from))
+            .build_f32_planes(planes)
     }
 
     fn make_f64_cog(
@@ -1274,27 +1253,10 @@ mod tests {
         bbox: [f64; 4],
         nodata: Option<f64>,
     ) -> Vec<u8> {
-        let n_px = (w * h) as usize;
-        let mut values = Vec::with_capacity(planes.len() * n_px);
-        for plane in planes {
-            assert_eq!(plane.len(), n_px);
-            values.extend_from_slice(plane);
-        }
-        write_geotiff_typed_f64_with_nodata_and_options(
-            &values,
-            planes.len(),
-            SampleType::Float64,
-            nodata,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .nodata(nodata)
+            .build_f64_planes(planes)
     }
 
     fn make_u8_cog(
@@ -1304,33 +1266,10 @@ mod tests {
         bbox: [f64; 4],
         nodata: Option<u8>,
     ) -> Vec<u8> {
-        let n_px = (w * h) as usize;
-        let mut values = Vec::with_capacity(planes.len() * n_px);
-        for plane in planes {
-            assert_eq!(plane.len(), n_px);
-            for &v in plane {
-                if nodata == Some(v) {
-                    values.push(f64::NAN);
-                } else {
-                    values.push(f64::from(v));
-                }
-            }
-        }
-        write_geotiff_typed_f64_with_nodata_and_options(
-            &values,
-            planes.len(),
-            SampleType::Uint8,
-            nodata.map(f64::from),
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .nodata(nodata.map(f64::from))
+            .build_u8_planes(planes)
     }
 
     fn default_bbox_opts(selection: Selection) -> MosaicBboxCompositeOpts<'static> {

@@ -550,9 +550,7 @@ mod tests {
     };
     use cogzilla_proj::{CrsModel, RpcCoeffs};
     use cogzilla_raster::{ComplexMode, SampleType, WorkingMemoryBudget};
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-    };
+    use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 
     use crate::ortho::OrthoOptions;
     use crate::plan::{ContourExtractSpec, VectorExtractMode};
@@ -570,21 +568,12 @@ mod tests {
         options: GeoTiffWriteOptions,
     ) -> Vec<u8> {
         assert_eq!(values.len(), bands * (w as usize) * (h as usize));
-        write_geotiff_typed_f64_with_nodata_and_options(
-            values,
-            bands,
-            kind,
-            nodata,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg,
-                return_mask: false,
-                options,
-            },
-        )
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .epsg(epsg)
+            .nodata(nodata)
+            .options(options)
+            .build_typed_f64(kind, bands, values)
     }
 
     fn ramp_values(w: u32, h: u32) -> Vec<f64> {

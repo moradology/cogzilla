@@ -815,10 +815,8 @@ mod tests {
 
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::DemAlgorithm;
-    use cogzilla_raster::{SampleType, SpeckleAlgorithm};
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-    };
+    use cogzilla_raster::SpeckleAlgorithm;
+    
 
     use crate::stac::{StacAssetMeta, StacItem};
 
@@ -830,30 +828,10 @@ mod tests {
         epsg: u16,
         pixel_fn: impl Fn(usize, u32, u32) -> f32,
     ) -> Vec<u8> {
-        let mut raw = Vec::with_capacity(bands * (w * h) as usize * 4);
-        for b in 0..bands {
-            for y in 0..h {
-                for x in 0..w {
-                    raw.extend_from_slice(&pixel_fn(b, x, y).to_le_bytes());
-                }
-            }
-        }
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .epsg(epsg)
+            .build_f32_fn(bands, pixel_fn)
     }
 
     fn make_stac_item(id: &str, bbox: Option<[f64; 4]>, asset_names: &[&str]) -> Arc<StacItem> {

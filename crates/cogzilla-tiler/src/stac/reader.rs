@@ -1054,80 +1054,25 @@ mod tests {
         use crate::plan::{ContourExtractSpec, VectorExtractMode};
         use cogzilla_io::MemoryByteStore;
         use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
-        use cogzilla_tiff::geotiff::{
-            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-        };
+        use cogzilla_tiff::geotiff::{GeoTiffGridSpec, GeoTiffWriteOptions};
         use cogzilla_zonal::StatCount;
 
         fn make_cog_f32(w: u32, h: u32, bounds: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
-            let n = (w * h) as usize;
-            let mut raw = Vec::with_capacity(band_vals.len() * n * 4);
-            for &v in band_vals {
-                for _ in 0..n {
-                    raw.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            write_geotiff_typed_f32_chw_with_options(
-                &raw,
-                SampleType::Float32,
-                None,
-                None,
-                |v| v,
-                GeoTiffGridSpec {
-                    width: w,
-                    height: h,
-                    bbox: bounds,
-                    epsg: 4326,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions::default(),
-                },
-            )
-            .to_vec()
+            cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+                .bounds(bounds)
+                .build_f32_const(band_vals)
         }
 
         fn make_ramp_cog_f32(w: u32, h: u32, bounds: [f64; 4]) -> Vec<u8> {
-            let mut raw = Vec::with_capacity((w * h) as usize * 4);
-            for y in 0..h {
-                for x in 0..w {
-                    let v = (x + y * 2) as f32;
-                    raw.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            write_geotiff_typed_f32_chw_with_options(
-                &raw,
-                SampleType::Float32,
-                None,
-                None,
-                |v| v,
-                GeoTiffGridSpec {
-                    width: w,
-                    height: h,
-                    bbox: bounds,
-                    epsg: 4326,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions::default(),
-                },
-            )
-            .to_vec()
+            cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+                .bounds(bounds)
+                .build_f32_fn(1, |_, x, y| (x + y * 2) as f32)
         }
 
         fn make_cog_f64(w: u32, h: u32, bounds: [f64; 4], val: f64) -> Vec<u8> {
-            let vals = vec![val; (w * h) as usize];
-            write_geotiff_typed_f64_with_nodata_and_options(
-                &vals,
-                1,
-                SampleType::Float64,
-                None,
-                GeoTiffGridSpec {
-                    width: w,
-                    height: h,
-                    bbox: bounds,
-                    epsg: 4326,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions::default(),
-                },
-            )
-            .to_vec()
+            cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+                .bounds(bounds)
+                .build_f64_const(&[val])
         }
 
         #[cfg(feature = "zarr")]
