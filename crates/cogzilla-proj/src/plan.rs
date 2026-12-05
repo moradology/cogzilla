@@ -71,6 +71,11 @@ fn wrap_rad_pi(d: f64) -> f64 {
     (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
 }
 
+#[inline]
+fn bilinear_high_tap(max_coord: f32) -> i32 {
+    (max_coord.floor() as i32).saturating_add(1)
+}
+
 /// Clamp a source `u/v` extent to the raster's pixel window, padded by one pixel on the
 /// high side for bilinear taps. Returns `(min_col, max_col, min_row, max_row)`, or `None`
 /// when the clamped window is empty.
@@ -85,9 +90,9 @@ pub fn checked_src_bounds(
     ifd_h: u32,
 ) -> Option<(i32, i32, i32, i32)> {
     let c0 = (min_u.floor() as i32).max(0);
-    let c1 = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
+    let c1 = bilinear_high_tap(max_u).min(ifd_w as i32 - 1);
     let r0 = (min_v.floor() as i32).max(0);
-    let r1 = (max_v.floor() as i32).saturating_add(1).min(ifd_h as i32 - 1);
+    let r1 = bilinear_high_tap(max_v).min(ifd_h as i32 - 1);
     (c0 <= c1 && r0 <= r1).then_some((c0, c1, r0, r1))
 }
 
@@ -105,8 +110,8 @@ pub fn src_window_all_in_bounds(
 ) -> bool {
     min_u >= 0.0
         && min_v >= 0.0
-        && (max_u.floor() as i32).saturating_add(1) < ifd_w as i32
-        && (max_v.floor() as i32).saturating_add(1) < ifd_h as i32
+        && bilinear_high_tap(max_u) < ifd_w as i32
+        && bilinear_high_tap(max_v) < ifd_h as i32
 }
 
 /// `(min_u, max_u, min_v, max_v)` over the `u/v` a `Grid2D` plan actually samples: every
