@@ -228,6 +228,171 @@ pub(crate) fn validate_window_quality_expr(
     Ok(())
 }
 
+pub(crate) type TemporalPointEval = (Vec<Value>, Vec<String>, Vec<String>);
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn feed_raster_window_fold(
+    fold: &mut Option<Fold<f32>>,
+    taken: &mut usize,
+    method: Selection,
+    nb: usize,
+    total_px: usize,
+    (max_work_bytes, max_held_bytes): (usize, usize),
+    quality_expr: Option<&str>,
+    absent: f32,
+    raw: &[u8],
+    integer: bool,
+) -> Result<(bool, bool), TilerError> {
+    let fold_ref = match fold {
+        Some(f) => f,
+        None => {
+            if method.by_last_band() && nb < 2 {
+                return Err(TilerError::BadRequest(
+                    "pixel_selection by the last band needs at least two bands".into(),
+                ));
+            }
+            Fold::<f32>::check_working_limit(
+                method, nb, total_px, max_work_bytes,
+                "temporal window tile_size, width, height, or band count",
+            )
+            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+            let qe = method.accepts_quality_expr().then_some(quality_expr).flatten();
+            fold.insert(
+                Fold::try_new(method, nb, total_px, qe)
+                    .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
+                    .absent_as(absent),
+            )
+        }
+    };
+    if fold_ref.bands() != nb {
+        return Ok((false, false));
+    }
+    *taken += 1;
+    Fold::<f32>::check_held_limit(
+        method, *taken, nb, total_px, max_held_bytes,
+        "temporal window scene count, tile_size, or band count",
+    )
+    .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+    fold_ref.add_le_bytes(raw, integer);
+    Ok((true, fold_ref.is_done()))
+}
+
+pub(crate) fn eval_temporal_window_planes(
+    per_window: Vec<Option<Selected>>,
+    total_px: usize,
+    fallback_nb: usize,
+    expr_raw: &str,
+    asset_names: Option<&[String]>,
+    empty_err: fn() -> TilerError,
+) -> Result<(Selected, Vec<String>), TilerError> {
+    if per_window.iter().all(Option::is_none) {
+        return Err(empty_err());
+    }
+    let mut window_bands = Vec::with_capacity(per_window.len());
+    let mut all_planes: Vec<Vec<f32>> = Vec::new();
+    for sel_opt in per_window {
+        match sel_opt {
+            Some(sel) => {
+                window_bands.push(sel.bands);
+                for b in 0..sel.bands {
+                    all_planes.push(sel.values[b * total_px..(b + 1) * total_px].to_vec());
+                }
+            }
+            None => {
+                window_bands.push(fallback_nb);
+                all_planes.extend((0..fallback_nb).map(|_| vec![f32::NAN; total_px]));
+            }
+        }
+    }
+    let (rewritten, _, _) = rewrite_temporal_window_expr(expr_raw, &window_bands, asset_names)?;
+    let orig_parts: Vec<String> = expression_parts(expr_raw).map(str::to_string).collect();
+    let rw_parts: Vec<&str> = expression_parts(&rewritten).collect();
+    let mut out_vals = Vec::with_capacity(rw_parts.len().max(1) * total_px);
+    let all_slices: Vec<&[f32]> = all_planes.iter().map(Vec::as_slice).collect();
+    for part in &rw_parts {
+        let prog = ExprProgram::compile_with_limit(part, 1024).map_err(|e| {
+            TilerError::BadRequest(format!("invalid temporal window expression '{part}': {e}"))
+        })?;
+        out_vals.extend_from_slice(&eval_expr_on_planes(&prog, &all_slices, total_px)?);
+    }
+    Ok((Selected { bands: rw_parts.len().max(1), values: out_vals }, orig_parts))
+}
+
+pub(crate) fn feed_point_window_fold(
+    fold: &mut Option<Fold<f64>>,
+    raw_nb_opt: &mut Option<usize>,
+    method: Selection,
+    quality_expr: Option<&str>,
+    nodata: Option<f64>,
+    vals: Vec<f64>,
+) -> Result<(bool, bool), TilerError> {
+    let nb = vals.len();
+    let f = match fold {
+        Some(f) => f,
+        None => {
+            if method.by_last_band() && nb < 2 {
+                return Err(TilerError::BadRequest(
+                    "lastbandlow/lastbandhigh pixel_selection requires at least 2 bands".into(),
+                ));
+            }
+            *raw_nb_opt = Some(nb);
+            let win_qe = quality_expr.filter(|_| method.accepts_quality_expr());
+            let mut nf = Fold::<f64>::try_new(method, nb, 1, win_qe)
+                .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+            if let Some(nd) = nodata {
+                nf = nf.absent_as(nd);
+            }
+            fold.insert(nf)
+        }
+    };
+    if *raw_nb_opt != Some(nb) {
+        return Ok((false, false));
+    }
+    f.add(vals.into_iter(), false);
+    Ok((true, f.is_done()))
+}
+
+pub(crate) fn eval_temporal_window_point(
+    per_win_vals: Vec<Option<Vec<f64>>>,
+    fallback_nb: usize,
+    expr_raw: &str,
+    asset_names: Option<&[String]>,
+    mode: EpochFootprintMode,
+) -> Result<TemporalPointEval, TilerError> {
+    if per_win_vals.iter().all(Option::is_none) {
+        return Err(TilerError::NoContent);
+    }
+    let mut window_bands = Vec::with_capacity(per_win_vals.len());
+    let mut stacked_row: Vec<f64> = Vec::new();
+    for v_opt in per_win_vals {
+        match v_opt {
+            Some(v) => {
+                window_bands.push(v.len());
+                stacked_row.extend_from_slice(&v);
+            }
+            None => {
+                window_bands.push(fallback_nb);
+                stacked_row.resize(stacked_row.len() + fallback_nb, f64::NAN);
+            }
+        }
+    }
+    let (rewritten, _, _) = rewrite_temporal_window_expr(expr_raw, &window_bands, asset_names)?;
+    let prog = cogzilla_kernel::point_expr::Program::parse(&rewritten, stacked_row.len())
+        .map_err(TilerError::BadRequest)?;
+    let orig_parts: Vec<String> = expression_parts(expr_raw).map(str::to_string).collect();
+    let mut out_vals = Vec::with_capacity(prog.len());
+    let mut band_names = Vec::with_capacity(prog.len());
+    for p in 0..prog.len() {
+        let val = prog.eval(p, &stacked_row);
+        out_vals.push(if val.is_finite() { Value::from(val) } else { Value::Null });
+        band_names.push(format!("b{}", p + 1));
+    }
+    if out_vals.iter().all(Value::is_null) && mode == EpochFootprintMode::Intersection {
+        return Err(TilerError::NoContent);
+    }
+    Ok((out_vals, band_names, orig_parts))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -340,53 +505,14 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
             }
             let integer =
                 crate::plan::dims::reads_whole_numbers(opts.unscale, &scene_bands, full.sample_type);
-            let fold_ref = match &mut fold {
-                Some(f) => f,
-                None => {
-                    if method.by_last_band() && nb < 2 {
-                        return Err(TilerError::BadRequest(
-                            "pixel_selection by the last band needs at least two bands".into(),
-                        ));
-                    }
-                    Fold::<f32>::check_working_limit(
-                        method,
-                        nb,
-                        total_px,
-                        per_window_budget,
-                        "temporal window tile_size, width, height, or band count",
-                    )
-                    .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-                    let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
-                    fold.insert(
-                        Fold::try_new(
-                            method,
-                            nb,
-                            total_px,
-                            method.accepts_quality_expr().then_some(opts.quality_expr).flatten(),
-                        )
-                        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
-                        .absent_as(absent),
-                    )
-                }
-            };
-            if fold_ref.bands() != nb {
-                continue;
-            }
-            taken += 1;
-            Fold::<f32>::check_held_limit(
-                method,
-                taken,
-                nb,
-                total_px,
-                per_window_budget,
-                "temporal window scene count, tile_size, or band count",
-            )
-            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-            fold_ref.add_le_bytes(&raw, integer);
+            let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
+            let (accepted, done) = feed_raster_window_fold(
+                &mut fold, &mut taken, method, nb, total_px, (per_window_budget, per_window_budget),
+                opts.quality_expr, absent, &raw, integer,
+            )?;
+            if !accepted { continue; }
             used_assets.push(format!("t{}:{u}", w_idx + 1));
-            if fold_ref.is_done() {
-                break;
-            }
+            if done { break; }
         }
 
         if !tracker.rendered_any
@@ -402,53 +528,17 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
         per_window.push(finished);
     }
 
-    if per_window.iter().all(Option::is_none) {
-        return Err(empty_err());
-    }
-
     let fallback_nb = ref_bands
         .unwrap_or(if opts.bidx.is_empty() { 1 } else { opts.bidx.len() })
         .max(1);
-    let mut window_bands = Vec::with_capacity(n_epochs);
-    let mut all_planes: Vec<Vec<f32>> = Vec::new();
-    for sel_opt in per_window {
-        match sel_opt {
-            Some(sel) => {
-                window_bands.push(sel.bands);
-                for b in 0..sel.bands {
-                    all_planes.push(sel.values[b * total_px..(b + 1) * total_px].to_vec());
-                }
-            }
-            None => {
-                window_bands.push(fallback_nb);
-                for _ in 0..fallback_nb {
-                    all_planes.push(vec![f32::NAN; total_px]);
-                }
-            }
-        }
-    }
-
-    let (rewritten, _, _) = rewrite_temporal_window_expr(opts.expr_raw, &window_bands, None)?;
-    let orig_parts: Vec<&str> = expression_parts(opts.expr_raw).collect();
-    let rw_parts: Vec<&str> = expression_parts(&rewritten).collect();
-    let mut out_vals = Vec::with_capacity(rw_parts.len().max(1) * total_px);
-    let all_slices: Vec<&[f32]> = all_planes.iter().map(Vec::as_slice).collect();
-    for part in &rw_parts {
-        let prog = ExprProgram::compile_with_limit(part, 1024).map_err(|e| {
-            TilerError::BadRequest(format!("invalid temporal window expression '{part}': {e}"))
-        })?;
-        let plane = eval_expr_on_planes(&prog, &all_slices, total_px)?;
-        out_vals.extend_from_slice(&plane);
-    }
+    let (selected, expr_descs) =
+        eval_temporal_window_planes(per_window, total_px, fallback_nb, opts.expr_raw, None, empty_err)?;
 
     Ok(TemporalComposite {
-        selected: Selected {
-            bands: rw_parts.len().max(1),
-            values: out_vals,
-        },
+        selected,
         used_assets,
         failed_assets,
-        expr_descs: orig_parts.into_iter().map(str::to_string).collect(),
+        expr_descs,
     })
 }
 

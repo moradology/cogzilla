@@ -14,8 +14,9 @@ use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::mosaic::fold::SceneErrorTracker;
 use crate::mosaic::bitemporal::{
-    TemporalWindow, check_windows_availability, query_catalog_window_with_assets_wgs84,
-    query_catalog_windows_with_assets_wgs84, validate_temporal_assets, validate_window_quality_expr,
+    TemporalWindow, check_windows_availability, eval_temporal_window_point, feed_point_window_fold,
+    query_catalog_window_with_assets_wgs84, query_catalog_windows_with_assets_wgs84,
+    validate_temporal_assets, validate_window_quality_expr,
 };
 use crate::ortho::OrthoOptions;
 use crate::point_batch::{SampledPointMatrix, sample_cog_points_at_ifd};
@@ -116,36 +117,14 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
                 }
                 out
             };
-            let nb = sel_vals.len();
-            if nb == 0 {
-                continue;
-            }
-            let f = match &mut fold {
-                Some(f) => f,
-                None => {
-                    if method.by_last_band() && nb < 2 {
-                        return Err(TilerError::BadRequest(
-                            "lastbandlow/lastbandhigh pixel_selection requires at least 2 bands"
-                                .into(),
-                        ));
-                    }
-                    raw_nb_opt = Some(nb);
-                    let win_qe = quality_expr.filter(|_| method.accepts_quality_expr());
-                    let mut nf = Fold::<f64>::try_new(method, nb, 1, win_qe)
-                        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-                    if let Some(nd) = nodata {
-                        nf = nf.absent_as(nd);
-                    }
-                    fold.insert(nf)
-                }
-            };
-            if raw_nb_opt == Some(nb) {
+            if sel_vals.is_empty() { continue; }
+            let (accepted, done) = feed_point_window_fold(
+                &mut fold, &mut raw_nb_opt, method, quality_expr, nodata, sel_vals,
+            )?;
+            if accepted {
                 any_hit = true;
                 used_assets.push(format!("t{}:{u}", w_idx + 1));
-                f.add(sel_vals.into_iter(), false);
-                if f.is_done() {
-                    break;
-                }
+                if done { break; }
             }
         }
         if !tracker.rendered_any
@@ -166,41 +145,11 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
         per_win_vals.push(Some(res_vals));
     }
 
-    if per_win_vals.iter().all(Option::is_none) {
-        return Err(TilerError::NoContent);
-    }
     let fallback_nb = ref_bands
         .unwrap_or(if bidx.is_empty() { 1 } else { bidx.len() })
         .max(1);
-    let mut window_bands = Vec::with_capacity(windows.len());
-    let mut stacked_row: Vec<f64> = Vec::new();
-    for v_opt in per_win_vals {
-        match v_opt {
-            Some(v) => {
-                window_bands.push(v.len());
-                stacked_row.extend_from_slice(&v);
-            }
-            None => {
-                window_bands.push(fallback_nb);
-                stacked_row.resize(stacked_row.len() + fallback_nb, f64::NAN);
-            }
-        }
-    }
-    let (rewritten, _, _) = rewrite_temporal_window_expr(expr_raw, &window_bands, None)?;
-    let prog = cogzilla_kernel::point_expr::Program::parse(&rewritten, stacked_row.len())
-        .map_err(TilerError::BadRequest)?;
-    let n_parts = prog.len();
-    let orig_parts: Vec<String> = expression_parts(expr_raw).map(str::to_string).collect();
-    let mut out_json = Vec::with_capacity(n_parts);
-    let mut band_names = Vec::with_capacity(n_parts);
-    for p in 0..n_parts {
-        let val = prog.eval(p, &stacked_row);
-        out_json.push(if val.is_finite() { Value::from(val) } else { Value::Null });
-        band_names.push(format!("b{}", p + 1));
-    }
-    if out_json.iter().all(Value::is_null) && mode == EpochFootprintMode::Intersection {
-        return Err(TilerError::NoContent);
-    }
+    let (out_json, band_names, orig_parts) =
+        eval_temporal_window_point(per_win_vals, fallback_nb, expr_raw, None, mode)?;
     Ok((
         json!({
             "coordinates": [x, y],
