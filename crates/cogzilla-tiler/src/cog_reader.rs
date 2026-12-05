@@ -2842,8 +2842,11 @@ mod tests {
         };
         let receipt_plans = [
             RenderPlan::new(receipt_style.clone(), TilerOutputFormat::Raster(OutputFormat::RawRgba)),
+            RenderPlan::new(receipt_style.clone(), TilerOutputFormat::Raster(OutputFormat::RawF32)),
             RenderPlan::new(receipt_style, TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default())),
         ];
+        // 600x600 takes the bulk prepare/await path (`w * h > 512 * 512`).
+        let bulk = GeoBox::from_bbox([0.0, 0.0, 4.0, 4.0], CrsModel::Geographic, 600, 600).unwrap();
         #[allow(unused_mut)]
         let mut cases: Vec<(Option<Arc<crate::gpu::GpuBackend>>, ExecutionReceipt)> = vec![(
             None,
@@ -2868,12 +2871,29 @@ mod tests {
         }
         for (gpu, expected) in cases {
             let mut c = TilerContext::new(store.clone(), 1024 * 1024);
-            c.gpu = gpu;
+            c.gpu = gpu.clone();
             let r = CogReader::open(Arc::new(c), "mem://ramp_src.tif").await.unwrap();
-            for p in &receipt_plans {
-                let (out, receipt) = r.render_with_receipt(&north_up, p).await.unwrap();
-                assert_eq!(receipt, expected);
-                assert_eq!(out.path, expected.to_render_path());
+            // A declined render counts its policy decline once, even when the bulk path's
+            // prepare step declined before the CPU fallback.
+            #[cfg(feature = "gpu")]
+            let forced_cpu = || {
+                gpu.as_ref().map(|g| {
+                    g.fallback_snapshot().policy_declines
+                        [crate::GpuPolicyDeclineReason::PolicyForcedCpu.index()]
+                })
+            };
+            #[cfg(not(feature = "gpu"))]
+            let forced_cpu = || None::<u64>;
+            for geobox in [&north_up, &bulk] {
+                for p in &receipt_plans {
+                    let before = forced_cpu();
+                    let (out, receipt) = r.render_with_receipt(geobox, p).await.unwrap();
+                    assert_eq!(receipt, expected, "{}x{} {:?}", geobox.width, geobox.height, p.format);
+                    assert_eq!(out.path, expected.to_render_path());
+                    if expected == ExecutionReceipt::fused_cpu(GpuDecision::Declined) {
+                        assert_eq!(forced_cpu(), before.map(|n| n + 1), "{}x{} {:?}", geobox.width, geobox.height, p.format);
+                    }
+                }
             }
         }
     }
