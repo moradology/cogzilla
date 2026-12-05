@@ -2416,6 +2416,8 @@ mod tests {
     use super::*;
     use cogzilla_catalog::{InMemoryCatalog, MosaicJsonCatalog, SceneEntry};
     use cogzilla_io::MemoryByteStore;
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 
     #[test]
     fn mosaic_reader_info_derives_bounds_and_zoom_from_catalog() {
@@ -2477,39 +2479,24 @@ mod tests {
         bounds: [f64; 4],
         nodata: f32,
     ) -> Vec<u8> {
-        use cogzilla_tiff::geotiff::{
-            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-        };
-        let nodata_str = format!("{nodata}");
-        let spec = GeoTiffSpec {
-            width: w,
-            height: h,
-            bands,
-            sample: GeoTiffSample::F32,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata: Some(&nodata_str),
-            bbox: bounds,
-            epsg: 4326,
-        };
-        write_geotiff(&spec, |buf| {
-            for y in 0..h {
-                for x in 0..w {
-                    for b in 0..bands {
-                        // Top-left quadrant is nodata (25% of pixels).
-                        let v = if x < w / 2 && y < h / 2 {
-                            nodata
-                        } else {
-                            (x as f32) * 2.0 + (y as f32) * 3.0 + (b as f32) * 10.0 + 20.0
-                        };
-                        buf.extend_from_slice(&v.to_le_bytes());
+        GeoTiffBuilder::new(w, h)
+            .bounds(bounds)
+            .nodata(Some(f64::from(nodata)))
+            .build_raw(bands, GeoTiffSample::F32, GeoTiffLayout::Chunky, |buf| {
+                for y in 0..h {
+                    for x in 0..w {
+                        for b in 0..bands {
+                            // Top-left quadrant is nodata (25% of pixels).
+                            let v = if x < w / 2 && y < h / 2 {
+                                nodata
+                            } else {
+                                (x as f32) * 2.0 + (y as f32) * 3.0 + (b as f32) * 10.0 + 20.0
+                            };
+                            buf.extend_from_slice(&v.to_le_bytes());
+                        }
                     }
                 }
-            }
-        })
-        .to_vec()
+            })
     }
 
     #[tokio::test]
@@ -2953,59 +2940,23 @@ mod tests {
 
     #[tokio::test]
     async fn mosaic_reader_mixed_int_float_scene_order_does_not_truncate() {
-        use cogzilla_tiff::geotiff::{
-            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-        };
-
         let bounds = [-10.0, 40.0, -9.0, 41.0];
         let bbox_3857 = wgs84_bbox_to_3857(bounds);
         let store = MemoryByteStore::new();
 
         // Scene A: UInt16 constant value 1
-        let u16_cog = write_geotiff(
-            &GeoTiffSpec {
-                width: 8,
-                height: 8,
-                bands: 1,
-                sample: GeoTiffSample::U16,
-                sample_format_tag: true,
-                layout: GeoTiffLayout::Chunky,
-                photometric: GeoTiffPhotometric::MinIsBlack,
-                extra_samples: &[],
-                nodata: None,
-                bbox: bounds,
-                epsg: 4326,
-            },
-            |buf| {
+        let u16_cog = GeoTiffBuilder::new(8, 8)
+            .bounds(bounds)
+            .build_raw(1, GeoTiffSample::U16, GeoTiffLayout::Chunky, |buf| {
                 for _ in 0..64 {
                     buf.extend_from_slice(&1u16.to_le_bytes());
                 }
-            },
-        )
-        .to_vec();
+            });
 
         // Scene B: Float32 constant value 2.5
-        let f32_cog = write_geotiff(
-            &GeoTiffSpec {
-                width: 8,
-                height: 8,
-                bands: 1,
-                sample: GeoTiffSample::F32,
-                sample_format_tag: true,
-                layout: GeoTiffLayout::Chunky,
-                photometric: GeoTiffPhotometric::MinIsBlack,
-                extra_samples: &[],
-                nodata: None,
-                bbox: bounds,
-                epsg: 4326,
-            },
-            |buf| {
-                for _ in 0..64 {
-                    buf.extend_from_slice(&2.5f32.to_le_bytes());
-                }
-            },
-        )
-        .to_vec();
+        let f32_cog = GeoTiffBuilder::new(8, 8)
+            .bounds(bounds)
+            .build_f32_const(&[2.5]);
 
         store.insert("mem://mixed/int.tif", u16_cog);
         store.insert("mem://mixed/float.tif", f32_cog);
@@ -3051,9 +3002,6 @@ mod tests {
 
     #[tokio::test]
     async fn rectangular_two_band_mosaic_raw_f64_returns_exact_96_bytes_and_chw_values() {
-        use cogzilla_tiff::geotiff::{
-            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-        };
         let store = MemoryByteStore::new();
         let bounds = [0.0, 0.0, 3.0, 2.0];
         let bbox_3857 = wgs84_bbox_to_3857(bounds);
@@ -3061,27 +3009,9 @@ mod tests {
         // 2 bands × 2 rows × 3 cols = 12 samples = 96 bytes as RawF64.
         let band1: [f64; 6] = [10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
         let band2: [f64; 6] = [20.5, 21.5, 22.5, 23.5, 24.5, 25.5];
-        let cog_bytes = write_geotiff(
-            &GeoTiffSpec {
-                width: 3,
-                height: 2,
-                bands: 2,
-                sample: GeoTiffSample::F64,
-                sample_format_tag: true,
-                layout: GeoTiffLayout::Planar,
-                photometric: GeoTiffPhotometric::MinIsBlack,
-                extra_samples: &[],
-                nodata: None,
-                bbox: bounds,
-                epsg: 4326,
-            },
-            |buf| {
-                for v in band1.iter().chain(band2.iter()) {
-                    buf.extend_from_slice(&v.to_le_bytes());
-                }
-            },
-        )
-        .to_vec();
+        let cog_bytes = GeoTiffBuilder::new(3, 2)
+            .bounds(bounds)
+            .build_f64_planes(&[band1.to_vec(), band2.to_vec()]);
 
         store.insert("mem://rect/two_band.tif", cog_bytes);
         let ctx = Arc::new(TilerContext::new(store, 0));
@@ -3113,34 +3043,14 @@ mod tests {
 
     #[tokio::test]
     async fn per_scene_where_isnan_does_not_turn_scene_nodata_into_valid_value() {
-        use cogzilla_tiff::geotiff::{
-            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-        };
         let bounds = [-10.0, 40.0, -9.0, 41.0];
         let bbox_3857 = wgs84_bbox_to_3857(bounds);
         let store = MemoryByteStore::new();
         let make_1b = |fill: &dyn Fn(usize, usize) -> f32| {
-            let spec = GeoTiffSpec {
-                width: 8,
-                height: 8,
-                bands: 1,
-                sample: GeoTiffSample::F32,
-                sample_format_tag: true,
-                layout: GeoTiffLayout::Chunky,
-                photometric: GeoTiffPhotometric::MinIsBlack,
-                extra_samples: &[],
-                nodata: Some("-9999"),
-                bbox: bounds,
-                epsg: 4326,
-            };
-            write_geotiff(&spec, |buf| {
-                for y in 0..8 {
-                    for x in 0..8 {
-                        buf.extend_from_slice(&fill(x, y).to_le_bytes());
-                    }
-                }
-            })
-            .to_vec()
+            GeoTiffBuilder::new(8, 8)
+                .bounds(bounds)
+                .nodata(Some(-9999.0))
+                .build_f32_fn(1, |_, x, y| fill(x as usize, y as usize))
         };
         // Scene 1: top-left 4x4 quadrant is nodata (-9999), rest is 100.
         let s1 = make_1b(&|x, y| if x < 4 && y < 4 { -9999.0 } else { 100.0 });
@@ -3188,29 +3098,13 @@ mod tests {
         // scene 2), while pixel (1,0) has b1=nodata and b2=77 (scene 1 IS valid there, so
         // `where(isnan(b1), b2, b1)` must recover 77.0 without over-masking).
         let make_2b = |fill: &dyn Fn(usize, usize) -> (f32, f32)| {
-            let spec = GeoTiffSpec {
-                width: 8,
-                height: 8,
-                bands: 2,
-                sample: GeoTiffSample::F32,
-                sample_format_tag: true,
-                layout: GeoTiffLayout::Chunky,
-                photometric: GeoTiffPhotometric::MinIsBlack,
-                extra_samples: &[],
-                nodata: Some("-9999"),
-                bbox: bounds,
-                epsg: 4326,
-            };
-            write_geotiff(&spec, |buf| {
-                for y in 0..8 {
-                    for x in 0..8 {
-                        let (v1, v2) = fill(x, y);
-                        buf.extend_from_slice(&v1.to_le_bytes());
-                        buf.extend_from_slice(&v2.to_le_bytes());
-                    }
-                }
-            })
-            .to_vec()
+            GeoTiffBuilder::new(8, 8)
+                .bounds(bounds)
+                .nodata(Some(-9999.0))
+                .build_f32_fn(2, |b, x, y| {
+                    let (v1, v2) = fill(x as usize, y as usize);
+                    if b == 0 { v1 } else { v2 }
+                })
         };
         let store2 = MemoryByteStore::new();
         store2.insert(
@@ -3247,34 +3141,10 @@ mod tests {
 
     #[tokio::test]
     async fn quality_expr_scores_raw_scene_bands_when_expression_narrows_outputs() {
-        use cogzilla_tiff::geotiff::{
-            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-        };
         let bounds = [-10.0, 40.0, -9.0, 41.0];
         let bbox_3857 = wgs84_bbox_to_3857(bounds);
         let store = MemoryByteStore::new();
-        let make_2b = |b1: f32, b2: f32| {
-            let spec = GeoTiffSpec {
-                width: 4,
-                height: 4,
-                bands: 2,
-                sample: GeoTiffSample::F32,
-                sample_format_tag: true,
-                layout: GeoTiffLayout::Chunky,
-                photometric: GeoTiffPhotometric::MinIsBlack,
-                extra_samples: &[],
-                nodata: None,
-                bbox: bounds,
-                epsg: 4326,
-            };
-            write_geotiff(&spec, |buf| {
-                for _ in 0..16 {
-                    buf.extend_from_slice(&b1.to_le_bytes());
-                    buf.extend_from_slice(&b2.to_le_bytes());
-                }
-            })
-            .to_vec()
-        };
+        let make_2b = |b1: f32, b2: f32| GeoTiffBuilder::new(4, 4).bounds(bounds).build_f32_const(&[b1, b2]);
         store.insert("mem://qexpr/s1.tif", make_2b(10.0, 1.0));
         store.insert("mem://qexpr/s2.tif", make_2b(20.0, 9.0));
 
@@ -3331,33 +3201,10 @@ mod tests {
 
     #[tokio::test]
     async fn mean_of_square_expression_evaluates_per_scene_through_mosaic_reader_read() {
-        use cogzilla_tiff::geotiff::{
-            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-        };
         let bounds = [-10.0, 40.0, -9.0, 41.0];
         let bbox_3857 = wgs84_bbox_to_3857(bounds);
         let store = MemoryByteStore::new();
-        let make_const = |v: f32| {
-            let spec = GeoTiffSpec {
-                width: 4,
-                height: 4,
-                bands: 1,
-                sample: GeoTiffSample::F32,
-                sample_format_tag: true,
-                layout: GeoTiffLayout::Chunky,
-                photometric: GeoTiffPhotometric::MinIsBlack,
-                extra_samples: &[],
-                nodata: None,
-                bbox: bounds,
-                epsg: 4326,
-            };
-            write_geotiff(&spec, |buf| {
-                for _ in 0..16 {
-                    buf.extend_from_slice(&v.to_le_bytes());
-                }
-            })
-            .to_vec()
-        };
+        let make_const = |v: f32| GeoTiffBuilder::new(4, 4).bounds(bounds).build_f32_const(&[v]);
         store.insert("mem://sq/s1.tif", make_const(2.0));
         store.insert("mem://sq/s2.tif", make_const(4.0));
 
@@ -3385,34 +3232,12 @@ mod tests {
 
     #[tokio::test]
     async fn south_up_mean_mosaic_geotiff_preserves_affine_and_first_rejects_south_up() {
-        use cogzilla_tiff::geotiff::{
-            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-        };
         let bounds = [-10.0, 40.0, -9.0, 41.0];
         let bbox_3857 = wgs84_bbox_to_3857(bounds);
         let store = MemoryByteStore::new();
-        let spec = GeoTiffSpec {
-            width: 8,
-            height: 8,
-            bands: 1,
-            sample: GeoTiffSample::F32,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata: None,
-            bbox: bounds,
-            epsg: 4326,
-        };
-        let ramp = write_geotiff(&spec, |buf| {
-            for row in 0..8 {
-                for col in 0..8 {
-                    let v = (row * 10 + col) as f32;
-                    buf.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-        })
-        .to_vec();
+        let ramp = GeoTiffBuilder::new(8, 8)
+            .bounds(bounds)
+            .build_f32_fn(1, |_, col, row| (row * 10 + col) as f32);
         store.insert("mem://south_up/ramp.tif", ramp);
 
         let ctx = Arc::new(TilerContext::new(store.clone(), 0));
@@ -3493,9 +3318,6 @@ mod tests {
     #[tokio::test]
     async fn mosaic_reader_quality_expr_mixed_mean_and_last_band_negative_nodata() {
         use cogzilla_catalog::{InMemoryCatalog, SceneEntry};
-        use cogzilla_tiff::geotiff::{
-            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-        };
 
         let bbox = [0.0, 0.0, 1.0, 1.0];
         let bbox_3857 = wgs84_bbox_to_3857(bbox);
@@ -3506,21 +3328,10 @@ mod tests {
             for &v in vals {
                 data.extend(std::iter::repeat_n(v, 16));
             }
-            write_geotiff_typed_f64_with_nodata_and_options(
-                &data,
-                bands,
-                kind,
-                nodata,
-                GeoTiffGridSpec {
-                    width: 4,
-                    height: 4,
-                    bbox,
-                    epsg: 4326,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions::default(),
-                },
-            )
-            .to_vec()
+            GeoTiffBuilder::new(4, 4)
+                .bounds(bbox)
+                .nodata(nodata)
+                .build_typed_f64(kind, bands, &data)
         };
 
         let store = cogzilla_io::MemoryByteStore::new();
@@ -3650,9 +3461,6 @@ mod tests {
     #[tokio::test]
     async fn issue_1885_pruning_fallback_fills_nodata_holes_and_short_circuits_opaque_front() {
         use cogzilla_catalog::CatalogScene;
-        use cogzilla_tiff::geotiff::{
-            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-        };
         use std::collections::BTreeMap;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3742,27 +3550,18 @@ mod tests {
 
         let bounds = [-2.0, -2.0, 48.0, 44.0];
         let make_u32_tif = |top_val: u32, bottom_val: u32| -> bytes::Bytes {
-            let spec = GeoTiffSpec {
-                width: 256,
-                height: 256,
-                bands: 1,
-                sample: GeoTiffSample::U32,
-                sample_format_tag: true,
-                layout: GeoTiffLayout::Chunky,
-                photometric: GeoTiffPhotometric::MinIsBlack,
-                extra_samples: &[],
-                nodata: Some("0"),
-                bbox: bounds,
-                epsg: 4326,
-            };
-            write_geotiff(&spec, |buf| {
-                for y in 0..256u32 {
-                    let v = if y < 128 { top_val } else { bottom_val };
-                    for _x in 0..256u32 {
-                        buf.extend_from_slice(&v.to_le_bytes());
+            GeoTiffBuilder::new(256, 256)
+                .bounds(bounds)
+                .nodata(Some(0.0))
+                .build_raw(1, GeoTiffSample::U32, GeoTiffLayout::Chunky, |buf| {
+                    for y in 0..256u32 {
+                        let v = if y < 128 { top_val } else { bottom_val };
+                        for _x in 0..256u32 {
+                            buf.extend_from_slice(&v.to_le_bytes());
+                        }
                     }
-                }
-            })
+                })
+                .into()
         };
 
         let store = MemoryByteStore::new();
@@ -4032,9 +3831,6 @@ mod tests {
     /// to the nearest) before the pixel selection, and casts the selection's result back.
     #[tokio::test]
     async fn resampled_uint8_two_scene_npy_f64_matches_cog_reader_2059() {
-        use cogzilla_tiff::geotiff::{
-            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-        };
         let (min_x, min_y, max_x, max_y) =
             cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord { z: 4, x: 8, y: 5 });
         let bbox_3857 = [min_x, min_y, max_x, max_y];
@@ -4048,27 +3844,17 @@ mod tests {
             ("20", |_, _| 20),
         ];
         for (name, value) in rasters {
-            let spec = GeoTiffSpec {
-                width: 256,
-                height: 256,
-                bands: 1,
-                sample: GeoTiffSample::U8,
-                sample_format_tag: false,
-                layout: GeoTiffLayout::Chunky,
-                photometric: GeoTiffPhotometric::MinIsBlack,
-                extra_samples: &[],
-                nodata: None,
-                bbox: bbox_3857,
-                epsg: 3857,
-            };
-            let cog = write_geotiff(&spec, |buf| {
-                for y in 0u32..256 {
-                    for x in 0u32..256 {
-                        buf.extend_from_slice(&[value(x, y) as u8]);
+            let cog = GeoTiffBuilder::new(256, 256)
+                .bounds(bbox_3857)
+                .epsg(3857)
+                .build_raw(1, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| {
+                    for y in 0u32..256 {
+                        for x in 0u32..256 {
+                            buf.extend_from_slice(&[value(x, y) as u8]);
+                        }
                     }
-                }
-            });
-            store.insert(format!("mem://r2059/{name}.tif"), cog.to_vec());
+                });
+            store.insert(format!("mem://r2059/{name}.tif"), cog);
         }
         let ctx = Arc::new(TilerContext::new(store, 0));
         let mosaic = |selection, names: [&str; 2]| {

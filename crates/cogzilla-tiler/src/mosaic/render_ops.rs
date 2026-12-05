@@ -1305,32 +1305,15 @@ mod tests {
         MosaicBboxCompositeOpts, render_mosaic_scenes_bbox_composite,
     };
     use cogzilla_kernel::ColormapName;
-    use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
     use cogzilla_proj::{TileCoord, tile_bounds_3857};
 
     fn write_temp_cog(name: &str, tile: TileCoord, bands: usize, val: f32) -> std::path::PathBuf {
-        let dim = 8u32;
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-        let n_px = (dim * dim) as usize;
-        let mut raw = Vec::with_capacity(bands * n_px * 4);
-        for _ in 0..(bands * n_px) {
-            raw.extend_from_slice(&val.to_le_bytes());
-        }
-        let bytes = write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                width: dim,
-                height: dim,
-                bbox: [min_x, min_y, max_x, max_y],
-                epsg: 3857,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        );
+        let bytes = GeoTiffBuilder::new(8, 8)
+            .bounds([min_x, min_y, max_x, max_y])
+            .epsg(3857)
+            .build_f32_const(&vec![val; bands]);
         let dir = std::env::temp_dir().join(format!(
             "cogzilla-mosaic-err-policy-{}-{name}",
             std::process::id()
@@ -1613,9 +1596,7 @@ mod tests {
     #[tokio::test]
     async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
         use cogzilla_proj::{TileCoord, tile_bounds_3857};
-        use cogzilla_tiff::geotiff::{
-            GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-        };
+        use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
         use std::path::PathBuf;
 
         let tile = TileCoord { z: 9, x: 270, y: 173 };
@@ -1629,34 +1610,24 @@ mod tests {
 
         let write_scene = |name: &str, sample: GeoTiffSample, top_val: f64, bot_val: f64| -> PathBuf {
             let p = dir.join(name);
-            let spec = GeoTiffSpec {
-                width: dim,
-                height: dim,
-                bands: 2,
-                sample,
-                sample_format_tag: true,
-                layout: GeoTiffLayout::Planar,
-                photometric: GeoTiffPhotometric::MinIsBlack,
-                extra_samples: &[],
-                nodata: None,
-                bbox: [min_x, min_y, max_x, max_y],
-                epsg: 3857,
-            };
-            let bytes = write_geotiff(&spec, |buf| {
-                for b in 0..2 {
-                    for y in 0..dim {
-                        for _x in 0..dim {
-                            let base = if y < dim / 2 { top_val } else { bot_val };
-                            let v = if base == -9999.0 { base } else { base + (b as f64) * 10.0 };
-                            match sample {
-                                GeoTiffSample::I32 => buf.extend_from_slice(&(v as i32).to_le_bytes()),
-                                GeoTiffSample::F64 => buf.extend_from_slice(&v.to_le_bytes()),
-                                _ => unreachable!(),
+            let bytes = GeoTiffBuilder::new(dim, dim)
+                .bounds([min_x, min_y, max_x, max_y])
+                .epsg(3857)
+                .build_raw(2, sample, GeoTiffLayout::Planar, |buf| {
+                    for b in 0..2 {
+                        for y in 0..dim {
+                            for _x in 0..dim {
+                                let base = if y < dim / 2 { top_val } else { bot_val };
+                                let v = if base == -9999.0 { base } else { base + (b as f64) * 10.0 };
+                                match sample {
+                                    GeoTiffSample::I32 => buf.extend_from_slice(&(v as i32).to_le_bytes()),
+                                    GeoTiffSample::F64 => buf.extend_from_slice(&v.to_le_bytes()),
+                                    _ => unreachable!(),
+                                }
                             }
                         }
                     }
-                }
-            });
+                });
             std::fs::write(&p, bytes).unwrap();
             p
         };
@@ -1834,25 +1805,10 @@ mod tests {
         // Insert a valid tiny COG for the first asset, omit the second so it fails to fetch.
         let valid_uri = "https://example.com/ok.tif";
         let missing_uri = "https://example.com/missing-band.tif";
-        let raw: Vec<u8> = vec![1.0f32; 16]
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        let tiff = write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            cogzilla_tiff::geotiff::GeoTiffGridSpec {
-                width: 4,
-                height: 4,
-                bbox: [0.0, 0.0, 100.0, 100.0],
-                epsg: 3857,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        );
+        let tiff = GeoTiffBuilder::new(4, 4)
+            .bounds([0.0, 0.0, 100.0, 100.0])
+            .epsg(3857)
+            .build_f32_const(&[1.0]);
         store.insert(valid_uri, tiff);
 
         let err = open_scene_cogs(
@@ -1951,9 +1907,6 @@ mod tests {
         use cogzilla_io::MemoryByteStore;
         use cogzilla_kernel::{ColormapName, ExprProgram};
         use cogzilla_proj::{TileCoord, tile_bounds_3857};
-        use cogzilla_tiff::geotiff::{
-            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-        };
 
         let tile = TileCoord { z: 4, x: 8, y: 5 };
         let (w, s, e, n) = tile_bounds_3857(tile);
@@ -1961,25 +1914,11 @@ mod tests {
         let tile_size = 8u32;
         let px = (tile_size * tile_size) as usize;
 
-        let make_cog = |b1: f64, b2: f64| -> Vec<u8> {
-            let mut vals = Vec::with_capacity(2 * px);
-            vals.extend(std::iter::repeat_n(b1, px));
-            vals.extend(std::iter::repeat_n(b2, px));
-            write_geotiff_typed_f64_with_nodata_and_options(
-                &vals,
-                2,
-                SampleType::Float32,
-                None,
-                GeoTiffGridSpec {
-                    width: tile_size,
-                    height: tile_size,
-                    bbox: bbox_3857,
-                    epsg: 3857,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions::default(),
-                },
-            )
-            .to_vec()
+        let make_cog = |b1: f32, b2: f32| -> Vec<u8> {
+            GeoTiffBuilder::new(tile_size, tile_size)
+                .bounds(bbox_3857)
+                .epsg(3857)
+                .build_f32_const(&[b1, b2])
         };
 
         let store = MemoryByteStore::new();
@@ -2104,9 +2043,6 @@ mod tests {
         use cogzilla_io::MemoryByteStore;
         use cogzilla_kernel::ColormapName;
         use cogzilla_proj::{TileCoord, tile_bounds_3857};
-        use cogzilla_tiff::geotiff::{
-            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-        };
 
         let tile = TileCoord { z: 4, x: 8, y: 5 };
         let (w, s, e, n) = tile_bounds_3857(tile);
@@ -2114,26 +2050,11 @@ mod tests {
         let tile_size = 8u32;
         let px = (tile_size * tile_size) as usize;
 
-        let make_4band = |bands: [f64; 4]| -> Vec<u8> {
-            let mut vals = Vec::with_capacity(4 * px);
-            for b in bands {
-                vals.extend(std::iter::repeat_n(b, px));
-            }
-            write_geotiff_typed_f64_with_nodata_and_options(
-                &vals,
-                4,
-                SampleType::Float32,
-                None,
-                GeoTiffGridSpec {
-                    width: tile_size,
-                    height: tile_size,
-                    bbox: bbox_3857,
-                    epsg: 3857,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions::default(),
-                },
-            )
-            .to_vec()
+        let make_4band = |bands: [f32; 4]| -> Vec<u8> {
+            GeoTiffBuilder::new(tile_size, tile_size)
+                .bounds(bbox_3857)
+                .epsg(3857)
+                .build_f32_const(&bands)
         };
 
         // bidx=2&quality_expr=b1&pixel_selection=quality_high (no expression -> has_expr=false)
@@ -2210,9 +2131,6 @@ mod tests {
         use cogzilla_io::MemoryByteStore;
         use cogzilla_kernel::{ColormapName, ExprProgram};
         use cogzilla_proj::{TileCoord, tile_bounds_3857};
-        use cogzilla_tiff::geotiff::{
-            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-        };
 
         let tile = TileCoord { z: 4, x: 8, y: 5 };
         let (w, s, e, _) = tile_bounds_3857(tile);
@@ -2220,15 +2138,10 @@ mod tests {
         // 0.3 of a pixel off the tile's grid, so columns of 18 and 20 read as 18.6 and 19.4.
         let cog = |bands: [fn(u32) -> f64; 2]| {
             let vals: Vec<f64> = bands.iter().flat_map(|b| (0..16 * 16).map(move |i| b(i % 16))).collect();
-            let grid = GeoTiffGridSpec {
-                width: 16,
-                height: 16,
-                bbox: [w - 4.3 * res, s - 4.0 * res, w + 11.7 * res, s + 12.0 * res],
-                epsg: 3857,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            };
-            write_geotiff_typed_f64_with_nodata_and_options(&vals, 2, SampleType::Uint8, None, grid).to_vec()
+            GeoTiffBuilder::new(16, 16)
+                .bounds([w - 4.3 * res, s - 4.0 * res, w + 11.7 * res, s + 12.0 * res])
+                .epsg(3857)
+                .build_typed_f64(SampleType::Uint8, 2, &vals)
         };
         let store = MemoryByteStore::new();
         store.insert("mem://r2059_a.tif", cog([|_| 100.0, |x| 18.0 + 2.0 * f64::from(x % 2)]));
@@ -2304,35 +2217,18 @@ mod tests {
         use cogzilla_io::MemoryByteStore;
         use cogzilla_kernel::{ColormapName, ExprProgram};
         use cogzilla_proj::{TileCoord, tile_bounds_3857};
-        use cogzilla_tiff::geotiff::{
-            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64_with_nodata_and_options,
-        };
 
         let tile = TileCoord { z: 4, x: 8, y: 5 };
         let (w, s, e, n) = tile_bounds_3857(tile);
         let bbox_3857 = [w, s, e, n];
         let tile_size = 8u32;
-        let px = (tile_size * tile_size) as usize;
 
-        let make_cog = |b1: f64, b2: f64, nodata: Option<f64>| -> Vec<u8> {
-            let mut vals = Vec::with_capacity(2 * px);
-            vals.extend(std::iter::repeat_n(b1, px));
-            vals.extend(std::iter::repeat_n(b2, px));
-            write_geotiff_typed_f64_with_nodata_and_options(
-                &vals,
-                2,
-                SampleType::Float32,
-                nodata,
-                GeoTiffGridSpec {
-                    width: tile_size,
-                    height: tile_size,
-                    bbox: bbox_3857,
-                    epsg: 3857,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions::default(),
-                },
-            )
-            .to_vec()
+        let make_cog = |b1: f32, b2: f32, nodata: Option<f64>| -> Vec<u8> {
+            GeoTiffBuilder::new(tile_size, tile_size)
+                .bounds(bbox_3857)
+                .epsg(3857)
+                .nodata(nodata)
+                .build_f32_const(&[b1, b2])
         };
 
         let store = MemoryByteStore::new();
