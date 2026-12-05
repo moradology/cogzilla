@@ -8,7 +8,7 @@ use cogzilla_zonal::{PolygonMask, StatsOptions};
 use crate::error::TilerError;
 
 use super::reader::ZarrReader;
-use super::render::resolve_temporal_axis_and_slices;
+use super::render::{ResolvedTemporalAxis, resolve_temporal_axis_and_slices};
 use super::store_adapter::{ZarrByteStore, zarr_err_to_tiler_err};
 use super::timeseries::{
     TimeseriesPointsOutput, TimeseriesZonesOutput, ZarrPointsTimeseriesParams,
@@ -16,21 +16,17 @@ use super::timeseries::{
 };
 
 impl<S: ZarrByteStore> ZarrReader<S> {
-    /// Chunk-amortized timeseries at one or more WGS84 `(lon, lat)` points.
-    pub async fn timeseries_at_points(
+    async fn resolve_timeseries_axis(
         &self,
         sel_params: &[String],
         decode_times: bool,
-        points_lonlat: &[(f64, f64)],
-        nodata: Option<f64>,
-        unscale: bool,
-    ) -> Result<TimeseriesPointsOutput, TilerError> {
+    ) -> Result<ResolvedTemporalAxis, TilerError> {
         let grp = self
             .hierarchy
             .group(self.asset.group_path.as_deref())
             .map_err(zarr_err_to_tiler_err)?;
         let sel_var = self.asset.selected_variable();
-        let resolved = resolve_temporal_axis_and_slices(
+        resolve_temporal_axis_and_slices(
             &self.asset.store,
             &self.hierarchy,
             &grp,
@@ -40,7 +36,19 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             false,
         )
         .await
-        .map_err(zarr_err_to_tiler_err)?;
+        .map_err(zarr_err_to_tiler_err)
+    }
+
+    /// Chunk-amortized timeseries at one or more WGS84 `(lon, lat)` points.
+    pub async fn timeseries_at_points(
+        &self,
+        sel_params: &[String],
+        decode_times: bool,
+        points_lonlat: &[(f64, f64)],
+        nodata: Option<f64>,
+        unscale: bool,
+    ) -> Result<TimeseriesPointsOutput, TilerError> {
+        let resolved = self.resolve_timeseries_axis(sel_params, decode_times).await?;
         let store_arc: Arc<dyn ZarrStore> = Arc::new(self.asset.store.clone());
         timeseries_at_points(ZarrPointsTimeseriesParams {
             store: store_arc,
@@ -70,22 +78,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         unscale: bool,
         stats_opts: &StatsOptions,
     ) -> Result<TimeseriesZonesOutput, TilerError> {
-        let grp = self
-            .hierarchy
-            .group(self.asset.group_path.as_deref())
-            .map_err(zarr_err_to_tiler_err)?;
-        let sel_var = self.asset.selected_variable();
-        let resolved = resolve_temporal_axis_and_slices(
-            &self.asset.store,
-            &self.hierarchy,
-            &grp,
-            &sel_var,
-            sel_params,
-            decode_times,
-            false,
-        )
-        .await
-        .map_err(zarr_err_to_tiler_err)?;
+        let resolved = self.resolve_timeseries_axis(sel_params, decode_times).await?;
         let store_arc: Arc<dyn ZarrStore> = Arc::new(self.asset.store.clone());
         timeseries_over_zones(ZarrZonesTimeseriesParams {
             store: store_arc,
@@ -104,5 +97,4 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         })
         .await
     }
-
 }
