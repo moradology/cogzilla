@@ -146,7 +146,7 @@ pub(crate) fn fill_clear_pixels(rgba: &mut [u8], fill: [u8; 4]) {
 /// [`encode_rgba_output`] for a mosaic's composited picture of `style`: a terrain encoding that
 /// asked for a `nodata_height` has it written into the clear pixels first
 /// ([`fill_clear_pixels`]).
-#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
+#[cfg(any(test, all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32"))))]
 pub(crate) fn encode_mosaic_rgba_output(
     style: &RenderStyle,
     w: usize,
