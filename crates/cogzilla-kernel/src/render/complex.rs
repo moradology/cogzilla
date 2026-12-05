@@ -131,14 +131,14 @@ fn eval_nearest_pair(src: &BandSource<'_>, u: f32, v: f32) -> (f32, f32) {
 }
 
 #[inline(always)]
-fn eval_footprint_pair(
+fn visit_footprint(
     src: &BandSource<'_>,
     u: f32,
     v: f32,
     scale_x: f32,
     scale_y: f32,
-    sum_only: bool,
-) -> (f32, f32) {
+    mut on_sample: impl FnMut(f64, f64, f64),
+) -> f64 {
     let sx = f64::from(scale_x).abs().max(1e-6);
     let sy = f64::from(scale_y).abs().max(1e-6);
     let cx = f64::from(u) + 0.5;
@@ -148,17 +148,12 @@ fn eval_footprint_pair(
     let y0 = (cy - 0.5 * sy).clamp(0.0, f64::from(src.ifd_h()));
     let y1 = (cy + 0.5 * sy).clamp(0.0, f64::from(src.ifd_h()));
     if x1 <= x0 + 1e-12 || y1 <= y0 + 1e-12 {
-        return (f32::NAN, f32::NAN);
+        return 0.0;
     }
     let ix0 = x0.floor() as i32;
     let ix1 = x1.next_down().floor() as i32;
     let iy0 = y0.floor() as i32;
     let iy1 = y1.next_down().floor() as i32;
-    if ix0 == ix1 && iy0 == iy1 {
-        return src.sample_complex_checked(ix0, iy0);
-    }
-    let mut sre = 0.0f64;
-    let mut sim = 0.0f64;
     let mut wsum = 0.0f64;
     for iy in iy0..=iy1 {
         let oy = ((iy + 1) as f64).min(y1) - (iy as f64).max(y0);
@@ -173,12 +168,28 @@ fn eval_footprint_pair(
             let (re, im) = src.sample_complex_f64_checked(ix, iy);
             if re.is_finite() && im.is_finite() {
                 let area = ox * oy;
-                sre += re * area;
-                sim += im * area;
+                on_sample(re, im, area);
                 wsum += area;
             }
         }
     }
+    wsum
+}
+
+#[inline(always)]
+fn eval_footprint_pair(
+    src: &BandSource<'_>,
+    u: f32,
+    v: f32,
+    scale_x: f32,
+    scale_y: f32,
+    sum_only: bool,
+) -> (f32, f32) {
+    let (mut sre, mut sim) = (0.0f64, 0.0f64);
+    let wsum = visit_footprint(src, u, v, scale_x, scale_y, |re, im, area| {
+        sre += re * area;
+        sim += im * area;
+    });
     if wsum <= 1e-12 {
         (f32::NAN, f32::NAN)
     } else if sum_only {
@@ -186,6 +197,31 @@ fn eval_footprint_pair(
     } else {
         ((sre / wsum) as f32, (sim / wsum) as f32)
     }
+}
+
+#[inline(always)]
+fn eval_separable_pair<const N: usize>(
+    src: &BandSource<'_>,
+    x0: i32,
+    y0: i32,
+    offset: i32,
+    wx: [f32; N],
+    wy: [f32; N],
+) -> Option<(f32, f32)> {
+    let (mut sre, mut sim, mut wsum) = (0.0f32, 0.0f32, 0.0f32);
+    for j in 0..N {
+        let ry = y0 + (j as i32) - offset;
+        for i in 0..N {
+            let (re, im) = src.sample_complex_checked(x0 + (i as i32) - offset, ry);
+            if re.is_finite() && im.is_finite() {
+                let w = wx[i] * wy[j];
+                sre += re * w;
+                sim += im * w;
+                wsum += w;
+            }
+        }
+    }
+    (wsum >= 0.5).then(|| (sre / wsum, sim / wsum))
 }
 
 /// Resample a complex [`BandSource`] in Cartesian `(re, im)` coordinates across any [`ResampleMode`]
@@ -285,26 +321,8 @@ pub fn sample_complex_pair_scaled(
             }
             let (x0, fx) = fast_floor_i32(u);
             let (y0, fy) = fast_floor_i32(v);
-            let wx = cubic_spline_weights(fx);
-            let wy = cubic_spline_weights(fy);
-            let (mut sre, mut sim, mut wsum) = (0.0f32, 0.0f32, 0.0f32);
-            for j in 0..4 {
-                let ry = y0 + (j as i32) - 1;
-                for i in 0..4 {
-                    let (re, im) = src.sample_complex_checked(x0 + (i as i32) - 1, ry);
-                    if re.is_finite() && im.is_finite() {
-                        let w = wx[i] * wy[j];
-                        sre += re * w;
-                        sim += im * w;
-                        wsum += w;
-                    }
-                }
-            }
-            if wsum >= 0.5 {
-                (sre / wsum, sim / wsum)
-            } else {
-                (f32::NAN, f32::NAN)
-            }
+            eval_separable_pair(src, x0, y0, 1, cubic_spline_weights(fx), cubic_spline_weights(fy))
+                .unwrap_or((f32::NAN, f32::NAN))
         }
         ResampleMode::Lanczos => {
             if !src.contains_sample(u, v) {
@@ -312,40 +330,9 @@ pub fn sample_complex_pair_scaled(
             }
             let (x0, fx) = fast_floor_i32(u);
             let (y0, fy) = fast_floor_i32(v);
-            let wx = [
-                lanczos3_weight(-2.0 - fx),
-                lanczos3_weight(-1.0 - fx),
-                lanczos3_weight(-fx),
-                lanczos3_weight(1.0 - fx),
-                lanczos3_weight(2.0 - fx),
-                lanczos3_weight(3.0 - fx),
-            ];
-            let wy = [
-                lanczos3_weight(-2.0 - fy),
-                lanczos3_weight(-1.0 - fy),
-                lanczos3_weight(-fy),
-                lanczos3_weight(1.0 - fy),
-                lanczos3_weight(2.0 - fy),
-                lanczos3_weight(3.0 - fy),
-            ];
-            let (mut sre, mut sim, mut wsum) = (0.0f32, 0.0f32, 0.0f32);
-            for j in 0..6 {
-                let ry = y0 + (j as i32) - 2;
-                for i in 0..6 {
-                    let (re, im) = src.sample_complex_checked(x0 + (i as i32) - 2, ry);
-                    if re.is_finite() && im.is_finite() {
-                        let w = wx[i] * wy[j];
-                        sre += re * w;
-                        sim += im * w;
-                        wsum += w;
-                    }
-                }
-            }
-            if wsum >= 0.5 {
-                (sre / wsum, sim / wsum)
-            } else {
-                eval_bilinear_pair(src, u, v)
-            }
+            let l6 = |f: f32| std::array::from_fn::<_, 6, _>(|i| lanczos3_weight((i as f32 - 2.0) - f));
+            eval_separable_pair(src, x0, y0, 2, l6(fx), l6(fy))
+                .unwrap_or_else(|| eval_bilinear_pair(src, u, v))
         }
         ResampleMode::Gauss => {
             if !src.contains_sample(u, v) {
@@ -404,41 +391,10 @@ pub fn sample_complex_general_scaled(
         && matches!(mode, ResampleMode::Average | ResampleMode::Rms | ResampleMode::Sum)
         && (scale_x.abs() > 1.25 || scale_y.abs() > 1.25)
     {
-        let sx = f64::from(scale_x).abs().max(1e-6);
-        let sy = f64::from(scale_y).abs().max(1e-6);
-        let cx = f64::from(u) + 0.5;
-        let cy = f64::from(v) + 0.5;
-        let x0 = (cx - 0.5 * sx).clamp(0.0, f64::from(src.ifd_w()));
-        let x1 = (cx + 0.5 * sx).clamp(0.0, f64::from(src.ifd_w()));
-        let y0 = (cy - 0.5 * sy).clamp(0.0, f64::from(src.ifd_h()));
-        let y1 = (cy + 0.5 * sy).clamp(0.0, f64::from(src.ifd_h()));
-        if x1 <= x0 + 1e-12 || y1 <= y0 + 1e-12 {
-            return f32::NAN;
-        }
-        let ix0 = x0.floor() as i32;
-        let ix1 = x1.next_down().floor() as i32;
-        let iy0 = y0.floor() as i32;
-        let iy1 = y1.next_down().floor() as i32;
         let mut spow = 0.0f64;
-        let mut wsum = 0.0f64;
-        for iy in iy0..=iy1 {
-            let oy = ((iy + 1) as f64).min(y1) - (iy as f64).max(y0);
-            if oy <= 0.0 {
-                continue;
-            }
-            for ix in ix0..=ix1 {
-                let ox = ((ix + 1) as f64).min(x1) - (ix as f64).max(x0);
-                if ox <= 0.0 {
-                    continue;
-                }
-                let (re, im) = src.sample_complex_f64_checked(ix, iy);
-                if re.is_finite() && im.is_finite() {
-                    let area = ox * oy;
-                    spow += (re * re + im * im) * area;
-                    wsum += area;
-                }
-            }
-        }
+        let wsum = visit_footprint(src, u, v, scale_x, scale_y, |re, im, area| {
+            spow += (re * re + im * im) * area;
+        });
         if wsum <= 1e-12 {
             return f32::NAN;
         }
@@ -488,11 +444,10 @@ pub fn sample_complex_f64_general_scaled(
 }
 
 /// Separable $O(1)/\text{px}$ box-sum helper over a halo-padded `(out_w + 2*halo) x (out_h + 2*halo)` plane.
-fn box_sum_halo_into(src: &[f64], out_w: usize, out_h: usize, halo: usize, out: &mut [f64]) {
+fn box_sum_halo(src: &[f64], out_w: usize, out_h: usize, halo: usize, h_sum: &mut [f64]) -> Vec<f64> {
     let pw = out_w + 2 * halo;
     let win = 2 * halo + 1;
     let inter_h = out_h + 2 * halo;
-    let mut h_sum = vec![0.0f64; inter_h * out_w];
     for y in 0..inter_h {
         let srow = y * pw;
         let drow = y * out_w;
@@ -506,6 +461,7 @@ fn box_sum_halo_into(src: &[f64], out_w: usize, out_h: usize, halo: usize, out: 
             h_sum[drow + x] = acc;
         }
     }
+    let mut out = vec![0.0f64; out_w * out_h];
     for x in 0..out_w {
         let mut vs = 0.0f64;
         for y in 0..win {
@@ -517,6 +473,7 @@ fn box_sum_halo_into(src: &[f64], out_w: usize, out_h: usize, halo: usize, out: 
             out[y * out_w + x] = vs;
         }
     }
+    out
 }
 
 /// Evaluate two-band complex interferometric coherence
@@ -557,14 +514,11 @@ pub fn eval_coherence_plane(
             p2[i] = r2 * r2 + i2 * i2;
         }
     }
-    let mut s_re = vec![0.0f64; nout];
-    let mut s_im = vec![0.0f64; nout];
-    let mut s_p1 = vec![0.0f64; nout];
-    let mut s_p2 = vec![0.0f64; nout];
-    box_sum_halo_into(&c_re, out_w, out_h, halo, &mut s_re);
-    box_sum_halo_into(&c_im, out_w, out_h, halo, &mut s_im);
-    box_sum_halo_into(&p1, out_w, out_h, halo, &mut s_p1);
-    box_sum_halo_into(&p2, out_w, out_h, halo, &mut s_p2);
+    let mut h_sum = vec![0.0f64; (out_h + 2 * halo) * out_w];
+    let s_re = box_sum_halo(&c_re, out_w, out_h, halo, &mut h_sum);
+    let s_im = box_sum_halo(&c_im, out_w, out_h, halo, &mut h_sum);
+    let s_p1 = box_sum_halo(&p1, out_w, out_h, halo, &mut h_sum);
+    let s_p2 = box_sum_halo(&p2, out_w, out_h, halo, &mut h_sum);
 
     let mut out = vec![f32::NAN; nout];
     for y in 0..out_h {
