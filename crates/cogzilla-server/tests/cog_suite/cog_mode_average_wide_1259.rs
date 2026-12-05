@@ -7,9 +7,8 @@ use crate::common;
 use std::fs;
 use std::path::Path;
 
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use common::{ParsedNpy, TempDir, get, parse_npy, test_engine};
 use hyper::StatusCode;
 
@@ -20,48 +19,14 @@ fn write_epsg4326_geotiff(
     sample: GeoTiffSample,
     raw: &[u8],
 ) {
-    let bytes = write_geotiff(
-        &GeoTiffSpec {
-            width,
-            height,
-            bands: 1,
-            sample,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Planar,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata: None,
-            bbox: [0.0, 0.0, f64::from(width), f64::from(height)],
-            epsg: 4326,
-        },
-        |buf| buf.extend_from_slice(raw),
-    );
+    let bytes = GeoTiffBuilder::new(width, height)
+        .build_raw(1, sample, GeoTiffLayout::Planar, |buf| buf.extend_from_slice(raw));
     fs::write(path, bytes).expect("write geotiff");
 }
 
-fn read_u32_plane(npy: &ParsedNpy<'_>) -> Vec<u32> {
-    assert_eq!(npy.descr, "<u4");
-    npy.body
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect()
-}
-
-fn read_i32_plane(npy: &ParsedNpy<'_>) -> Vec<i32> {
-    assert_eq!(npy.descr, "<i4");
-    npy.body
-        .chunks_exact(4)
-        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
-        .collect()
-}
-
-fn read_f64_plane(npy: &ParsedNpy<'_>) -> Vec<f64> {
-    assert_eq!(npy.descr, "<f8");
-    npy.body
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
-        .collect()
-}
+fn read_u32_plane(npy: &ParsedNpy<'_>) -> Vec<u32> { npy.as_u32() }
+fn read_i32_plane(npy: &ParsedNpy<'_>) -> Vec<i32> { npy.as_i32() }
+fn read_f64_plane(npy: &ParsedNpy<'_>) -> Vec<f64> { npy.as_f64() }
 
 #[tokio::test]
 async fn cog_uint32_mode_and_average_preserve_native_grid_and_reduced_mode() {

@@ -18,9 +18,8 @@ use std::sync::Arc;
 
 use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use cogzilla_tiler::pgstac_ops::warp_io::{WarpNearestParams, warp_nearest, warp_nearest_f64};
 use cogzilla_tiler::pgstac_ops::{
     AssetSpec, PartSize, StatsPlanesParams, WarpPath, burn_polygon_counts,
@@ -40,49 +39,27 @@ const ZERO_VAL: u32 = 0;
 /// Write a 3x1 WGS84 `uint32` GeoTIFF covering `[0.0, 0.0, 3.0, 1.0]` with file nodata `7`
 /// and pixels `[16777217, 7, 0]` at pixel centers `(0.5, 0.5)`, `(1.5, 0.5)`, `(2.5, 0.5)`.
 fn write_u32_fixture_cog(path: &Path) {
-    let pixels = [HIGH_VAL, FILE_NODATA, ZERO_VAL];
-    let spec = GeoTiffSpec {
-        width: 3,
-        height: 1,
-        bands: 1,
-        sample: GeoTiffSample::U32,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: Some("7"),
-        bbox: [0.0, 0.0, 3.0, 1.0],
-        epsg: 4326,
-    };
-    let bytes = write_geotiff(&spec, |buf| {
-        for v in pixels {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-    });
+    let bytes = GeoTiffBuilder::new(3, 1)
+        .bounds([0.0, 0.0, 3.0, 1.0])
+        .nodata(Some(7.0))
+        .build_raw(1, GeoTiffSample::U32, GeoTiffLayout::Planar, |buf| {
+            for v in [HIGH_VAL, FILE_NODATA, ZERO_VAL] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        });
     fs::write(path, bytes).expect("write uint32 fixture COG");
 }
 
 /// Write a 3x1 WGS84 `uint16` GeoTIFF covering `[0.0, 0.0, 3.0, 1.0]` with file nodata `7`.
 fn write_u16_fixture_cog(path: &Path) {
-    let pixels: [u16; 3] = [100, 7, 0];
-    let spec = GeoTiffSpec {
-        width: 3,
-        height: 1,
-        bands: 1,
-        sample: GeoTiffSample::U16,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: Some("7"),
-        bbox: [0.0, 0.0, 3.0, 1.0],
-        epsg: 4326,
-    };
-    let bytes = write_geotiff(&spec, |buf| {
-        for v in pixels {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-    });
+    let bytes = GeoTiffBuilder::new(3, 1)
+        .bounds([0.0, 0.0, 3.0, 1.0])
+        .nodata(Some(7.0))
+        .build_raw(1, GeoTiffSample::U16, GeoTiffLayout::Planar, |buf| {
+            for v in [100u16, 7, 0] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        });
     fs::write(path, bytes).expect("write uint16 fixture COG");
 }
 

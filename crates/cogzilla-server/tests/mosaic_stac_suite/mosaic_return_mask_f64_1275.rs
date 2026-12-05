@@ -9,9 +9,9 @@ use std::fs;
 use std::path::Path;
 
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
+use cogzilla_raster::SampleType;
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::GeoTiffSample;
 use common::{TempDir, get, parse_npy, post_json, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -54,37 +54,19 @@ fn write_single_band_cog(
     fill_val: f64,
 ) {
     let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-    let nodata_str = nodata.map(|v| v.to_string());
-    let spec = GeoTiffSpec {
-        width: dim,
-        height: dim,
-        bands: 1,
-        sample,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: nodata_str.as_deref(),
-        bbox: [min_x, min_y, max_x, max_y],
-        epsg: 3857,
+    let st = match sample {
+        GeoTiffSample::F64 => SampleType::Float64,
+        GeoTiffSample::I32 => SampleType::Int32,
+        GeoTiffSample::U32 => SampleType::Uint32,
+        _ => unreachable!(),
     };
-    let bytes = write_geotiff(&spec, |buf| {
-        for y in 0..dim {
-            for _x in 0..dim {
-                let v = if y < hole_rows {
-                    nodata.expect("hole_rows > 0 requires nodata")
-                } else {
-                    fill_val
-                };
-                match sample {
-                    GeoTiffSample::F64 => buf.extend_from_slice(&v.to_le_bytes()),
-                    GeoTiffSample::I32 => buf.extend_from_slice(&(v as i32).to_le_bytes()),
-                    GeoTiffSample::U32 => buf.extend_from_slice(&(v as u32).to_le_bytes()),
-                    _ => unreachable!(),
-                }
-            }
-        }
-    });
+    let bytes = GeoTiffBuilder::new(dim, dim)
+        .epsg(3857)
+        .bounds([min_x, min_y, max_x, max_y])
+        .nodata(nodata)
+        .build_typed_f64_fn(st, 1, |_, _, y| {
+            if y < hole_rows { nodata.expect("hole_rows > 0 requires nodata") } else { fill_val }
+        });
     fs::write(path, bytes).expect("write single-band cog");
 }
 

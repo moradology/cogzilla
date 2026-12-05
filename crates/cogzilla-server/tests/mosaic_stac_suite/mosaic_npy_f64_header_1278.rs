@@ -11,9 +11,9 @@ use std::fs;
 use std::path::Path;
 
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
+use cogzilla_raster::SampleType;
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::GeoTiffSample;
 use common::{
     TempDir, get, npy_elem_bytes as sample_elem_bytes, parse_npy, post_json,
     read_npy_elem_as_f64 as read_elem_as_f64, test_engine,
@@ -168,37 +168,21 @@ fn write_2band_wide_cog(path: &Path, cog: &WideCogSpec) {
         masked_rows,
     } = *cog;
     let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-    let spec = GeoTiffSpec {
-        width: dim,
-        height: dim,
-        bands: 2,
-        sample,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata: None, // Deliberately no embedded nodata; supplied via `?nodata=...`
-        bbox: [min_x, min_y, max_x, max_y],
-        epsg: 3857,
+    let st = match sample {
+        GeoTiffSample::I32 => SampleType::Int32,
+        GeoTiffSample::U32 => SampleType::Uint32,
+        GeoTiffSample::F64 => SampleType::Float64,
+        GeoTiffSample::I64 => SampleType::Int64,
+        GeoTiffSample::U64 => SampleType::Uint64,
+        _ => unreachable!(),
     };
-    let bytes = write_geotiff(&spec, |buf| {
-        for b in 0..2 {
-            let valid_val = if b == 0 { b1_valid } else { b2_valid };
-            for y in 0..dim {
-                for _x in 0..dim {
-                    let v = if y < masked_rows { nodata_val } else { valid_val };
-                    match sample {
-                        GeoTiffSample::I32 => buf.extend_from_slice(&(v as i32).to_le_bytes()),
-                        GeoTiffSample::U32 => buf.extend_from_slice(&(v as u32).to_le_bytes()),
-                        GeoTiffSample::F64 => buf.extend_from_slice(&v.to_le_bytes()),
-                        GeoTiffSample::I64 => buf.extend_from_slice(&(v as i64).to_le_bytes()),
-                        GeoTiffSample::U64 => buf.extend_from_slice(&(v as u64).to_le_bytes()),
-                        _ => unreachable!(),
-                    }
-                }
-            }
-        }
-    });
+    // Deliberately no embedded nodata; supplied via `?nodata=...`
+    let bytes = GeoTiffBuilder::new(dim, dim)
+        .epsg(3857)
+        .bounds([min_x, min_y, max_x, max_y])
+        .build_typed_f64_fn(st, 2, |b, _, y| {
+            if y < masked_rows { nodata_val } else if b == 0 { b1_valid } else { b2_valid }
+        });
     fs::write(path, bytes).expect("write wide cog");
 }
 

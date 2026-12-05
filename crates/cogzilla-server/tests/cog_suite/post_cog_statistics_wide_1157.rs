@@ -7,9 +7,8 @@ use crate::common;
 use std::fs;
 use std::path::Path;
 
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use common::{TempDir, get, post_json, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -23,23 +22,12 @@ fn write_epsg4326_geotiff(
     nodata: Option<&str>,
     raw: &[u8],
 ) {
-    let bytes = write_geotiff(
-        &GeoTiffSpec {
-            width,
-            height,
-            bands: 1,
-            sample,
-            sample_format_tag: true,
-            layout,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata,
-            bbox: [0.0, 0.0, f64::from(width), f64::from(height)],
-            epsg: 4326,
-        },
-        |buf| buf.extend_from_slice(raw),
-    );
-    fs::write(path, bytes).expect("write geotiff");
+    let mut b = GeoTiffBuilder::new(width, height);
+    if let Some(nd) = nodata {
+        b = b.nodata_str(nd);
+    }
+    fs::write(path, b.build_raw(1, sample, layout, |buf| buf.extend_from_slice(raw)))
+        .expect("write geotiff");
 }
 
 fn full_footprint_feature(width: u32, height: u32) -> Value {

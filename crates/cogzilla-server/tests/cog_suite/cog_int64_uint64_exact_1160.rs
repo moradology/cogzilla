@@ -8,13 +8,27 @@ use std::fs;
 use std::path::Path;
 
 use cogzilla_codec::decode_tile_rows_with_nodata;
-use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
-    write_geotiff_with_options,
-};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions};
 use cogzilla_tiff::{Compression, Predictor, SampleType, parse_cog};
 use common::{TempDir, get, parse_npy, test_engine};
 use hyper::StatusCode;
+
+fn write_int64_geotiff(
+    path: &Path,
+    width: u32,
+    height: u32,
+    sample: GeoTiffSample,
+    nodata: Option<&str>,
+    options: GeoTiffWriteOptions,
+    fill: impl FnOnce(&mut bytes::BytesMut),
+) {
+    let mut b = GeoTiffBuilder::new(width, height).options(options);
+    if let Some(nd) = nodata {
+        b = b.nodata_str(nd);
+    }
+    fs::write(path, b.build_raw(1, sample, GeoTiffLayout::Planar, fill)).expect("write 64-bit geotiff");
+}
 
 fn write_u64_geotiff(
     path: &Path,
@@ -24,25 +38,11 @@ fn write_u64_geotiff(
     nodata: Option<&str>,
     options: GeoTiffWriteOptions,
 ) {
-    let spec = GeoTiffSpec {
-        width,
-        height,
-        bands: 1,
-        sample: GeoTiffSample::U64,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata,
-        bbox: [0.0, 0.0, width as f64, height as f64],
-        epsg: 4326,
-    };
-    let bytes = write_geotiff_with_options(&spec, options, |buf| {
+    write_int64_geotiff(path, width, height, GeoTiffSample::U64, nodata, options, |buf| {
         for &v in values {
             buf.extend_from_slice(&v.to_le_bytes());
         }
     });
-    fs::write(path, bytes).expect("write u64 geotiff");
 }
 
 fn write_i64_geotiff(
@@ -53,95 +53,49 @@ fn write_i64_geotiff(
     nodata: Option<&str>,
     options: GeoTiffWriteOptions,
 ) {
-    let spec = GeoTiffSpec {
-        width,
-        height,
-        bands: 1,
-        sample: GeoTiffSample::I64,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &[],
-        nodata,
-        bbox: [0.0, 0.0, width as f64, height as f64],
-        epsg: 4326,
-    };
-    let bytes = write_geotiff_with_options(&spec, options, |buf| {
+    write_int64_geotiff(path, width, height, GeoTiffSample::I64, nodata, options, |buf| {
         for &v in values {
             buf.extend_from_slice(&v.to_le_bytes());
         }
     });
-    fs::write(path, bytes).expect("write i64 geotiff");
+}
+
+fn decode_geotiff_pixels<T>(
+    tif: &[u8],
+    expected_type: SampleType,
+    read_val: impl Fn(&cogzilla_raster::BandData, usize) -> T,
+) -> (Vec<T>, Option<Vec<u8>>) {
+    let index = parse_cog(tif).expect("parse output geotiff");
+    let ifd = index.full_res();
+    assert_eq!(ifd.sample_type, expected_type);
+    assert_eq!((ifd.width, ifd.height), (3, 2));
+    let (off, len) = (ifd.tile_offsets[0] as usize, ifd.tile_byte_counts[0] as usize);
+    let decoded = decode_tile_rows_with_nodata(
+        &tif[off..off + len],
+        &ifd.layout,
+        cogzilla_codec::TileNodata {
+            f64: index.nodata_f64,
+            i64: index.nodata_i64,
+            u64: index.nodata_u64,
+        },
+        ifd.height,
+    )
+    .expect("decode output geotiff tile");
+    let vals = (0..6).map(|i| read_val(&decoded.bands[0].data, i)).collect();
+    let mask = ifd.mask_ifd.as_deref().map(|m| {
+        let (moff, mlen) = (m.tile_offsets[0] as usize, m.tile_byte_counts[0] as usize);
+        cogzilla_codec::decode_mask_tile_rows(&tif[moff..moff + mlen], &m.layout, m.height)
+            .expect("decode mask ifd")
+    });
+    (vals, mask)
 }
 
 fn decode_geotiff_u64_pixels(tif: &[u8]) -> (Vec<u64>, Option<Vec<u8>>) {
-    let index = parse_cog(tif).expect("parse output u64 geotiff");
-    let ifd = index.full_res();
-    assert_eq!(ifd.sample_type, SampleType::Uint64);
-    assert_eq!(ifd.width, 3);
-    assert_eq!(ifd.height, 2);
-    let off = ifd.tile_offsets[0] as usize;
-    let len = ifd.tile_byte_counts[0] as usize;
-    let decoded = decode_tile_rows_with_nodata(
-        &tif[off..off + len],
-        &ifd.layout,
-        cogzilla_codec::TileNodata {
-            f64: index.nodata_f64,
-            i64: index.nodata_i64,
-            u64: index.nodata_u64,
-        },
-        ifd.height,
-    )
-    .expect("decode output u64 geotiff tile");
-    let vals: Vec<u64> = (0..6)
-        .map(|i| decoded.bands[0].data.get_u64(i).expect("valid u64 pixel"))
-        .collect();
-    let mask = ifd.mask_ifd.as_deref().map(|m| {
-        let moff = m.tile_offsets[0] as usize;
-        let mlen = m.tile_byte_counts[0] as usize;
-        cogzilla_codec::decode_mask_tile_rows(
-            &tif[moff..moff + mlen],
-            &m.layout,
-            m.height,
-        )
-        .expect("decode mask ifd")
-    });
-    (vals, mask)
+    decode_geotiff_pixels(tif, SampleType::Uint64, |d, i| d.get_u64(i).expect("valid u64 pixel"))
 }
 
 fn decode_geotiff_i64_pixels(tif: &[u8]) -> (Vec<i64>, Option<Vec<u8>>) {
-    let index = parse_cog(tif).expect("parse output i64 geotiff");
-    let ifd = index.full_res();
-    assert_eq!(ifd.sample_type, SampleType::Int64);
-    assert_eq!(ifd.width, 3);
-    assert_eq!(ifd.height, 2);
-    let off = ifd.tile_offsets[0] as usize;
-    let len = ifd.tile_byte_counts[0] as usize;
-    let decoded = decode_tile_rows_with_nodata(
-        &tif[off..off + len],
-        &ifd.layout,
-        cogzilla_codec::TileNodata {
-            f64: index.nodata_f64,
-            i64: index.nodata_i64,
-            u64: index.nodata_u64,
-        },
-        ifd.height,
-    )
-    .expect("decode output i64 geotiff tile");
-    let vals: Vec<i64> = (0..6)
-        .map(|i| decoded.bands[0].data.get_i64(i).expect("valid i64 pixel"))
-        .collect();
-    let mask = ifd.mask_ifd.as_deref().map(|m| {
-        let moff = m.tile_offsets[0] as usize;
-        let mlen = m.tile_byte_counts[0] as usize;
-        cogzilla_codec::decode_mask_tile_rows(
-            &tif[moff..moff + mlen],
-            &m.layout,
-            m.height,
-        )
-        .expect("decode mask ifd")
-    });
-    (vals, mask)
+    decode_geotiff_pixels(tif, SampleType::Int64, |d, i| d.get_i64(i).expect("valid i64 pixel"))
 }
 
 #[tokio::test]

@@ -17,6 +17,7 @@ pub struct GeoTiffBuilder {
     bbox: [f64; 4],
     epsg: u16,
     nodata: Option<f64>,
+    nodata_str: Option<String>,
     options: GeoTiffWriteOptions,
 }
 
@@ -30,6 +31,7 @@ impl GeoTiffBuilder {
             bbox: [0.0, 0.0, f64::from(width), f64::from(height)],
             epsg: 4326,
             nodata: None,
+            nodata_str: None,
             options: GeoTiffWriteOptions::default(),
         }
     }
@@ -52,6 +54,13 @@ impl GeoTiffBuilder {
     #[must_use]
     pub fn nodata(mut self, nodata: Option<f64>) -> Self {
         self.nodata = nodata;
+        self
+    }
+
+    /// Set an exact `GDAL_NODATA` string (for exact `i64`/`u64` values beyond `2^53`).
+    #[must_use]
+    pub fn nodata_str(mut self, nodata: impl Into<String>) -> Self {
+        self.nodata_str = Some(nodata.into());
         self
     }
 
@@ -192,7 +201,7 @@ impl GeoTiffBuilder {
         layout: GeoTiffLayout,
         write_pixels: impl FnOnce(&mut BytesMut),
     ) -> Vec<u8> {
-        let nodata_str = self.nodata.map(|v| v.to_string());
+        let nodata_str = self.nodata_str.or_else(|| self.nodata.map(|v| v.to_string()));
         let photometric = if bands >= 3 {
             GeoTiffPhotometric::Rgb
         } else {
