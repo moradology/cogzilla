@@ -229,182 +229,21 @@ struct ParsedIsoTimestamp {
     has_tz: bool,
 }
 
-fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
-/// Howard Hinnant's civil-to-days conversion (days since `1970-01-01`).
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let m = u64::from(month);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
-}
-
-fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut val = 0u32;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-    }
-    Some(val)
-}
-
 /// Parse an ISO-8601 / RFC-3339 date or datetime string into UTC epoch nanoseconds.
 fn parse_iso8601_timestamp(raw: &str) -> Result<ParsedIsoTimestamp, String> {
-    let s = raw.trim();
-    if !s.is_ascii() || s.len() < 10 {
-        return Err(format!("invalid ISO-8601/RFC-3339 timestamp {raw:?}"));
+    let trimmed = raw.trim();
+    if trimmed.as_bytes().get(10) == Some(&b'_') {
+        return Err(format!(
+            "invalid date/time separator in timestamp {raw:?}"
+        ));
     }
-    let bytes = s.as_bytes();
-    if bytes[4] != b'-' || bytes[7] != b'-' {
-        return Err(format!("invalid ISO-8601/RFC-3339 date {raw:?}"));
-    }
-    let year = i64::from(
-        parse_ascii_digits(&bytes[0..4])
-            .ok_or_else(|| format!("invalid year in timestamp {raw:?}"))?,
-    );
-    let month = parse_ascii_digits(&bytes[5..7])
-        .ok_or_else(|| format!("invalid month in timestamp {raw:?}"))?;
-    let day = parse_ascii_digits(&bytes[8..10])
-        .ok_or_else(|| format!("invalid day in timestamp {raw:?}"))?;
-    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
-        return Err(format!("out-of-range calendar date in timestamp {raw:?}"));
-    }
-
-    let mut pos = 10usize;
-    let mut hour = 0u32;
-    let mut minute = 0u32;
-    let mut second = 0u32;
-    let mut nanos_frac = 0u32;
-    let mut offset_secs = 0i64;
-    let mut has_tz = false;
-
-    if pos < bytes.len() {
-        if !matches!(bytes[pos], b'T' | b't' | b' ') {
-            return Err(format!(
-                "invalid date/time separator in timestamp {raw:?}"
-            ));
-        }
-        pos += 1;
-        if bytes.len() < pos + 5 || bytes[pos + 2] != b':' {
-            return Err(format!("invalid HH:MM time in timestamp {raw:?}"));
-        }
-        hour = parse_ascii_digits(&bytes[pos..pos + 2])
-            .ok_or_else(|| format!("invalid hour in timestamp {raw:?}"))?;
-        minute = parse_ascii_digits(&bytes[pos + 3..pos + 5])
-            .ok_or_else(|| format!("invalid minute in timestamp {raw:?}"))?;
-        if hour > 23 || minute > 59 {
-            return Err(format!("out-of-range hour/minute in timestamp {raw:?}"));
-        }
-        pos += 5;
-
-        if pos < bytes.len() && bytes[pos] == b':' {
-            pos += 1;
-            if bytes.len() < pos + 2 {
-                return Err(format!("truncated seconds in timestamp {raw:?}"));
-            }
-            second = parse_ascii_digits(&bytes[pos..pos + 2])
-                .ok_or_else(|| format!("invalid second in timestamp {raw:?}"))?;
-            if second > 59 {
-                return Err(format!("out-of-range second in timestamp {raw:?}"));
-            }
-            pos += 2;
-
-            if pos < bytes.len() && bytes[pos] == b'.' {
-                pos += 1;
-                let frac_start = pos;
-                while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-                    pos += 1;
-                }
-                if pos == frac_start {
-                    return Err(format!("empty fractional seconds in timestamp {raw:?}"));
-                }
-                let mut scale = 100_000_000u32;
-                for &b in &bytes[frac_start..pos.min(frac_start + 9)] {
-                    nanos_frac += u32::from(b - b'0') * scale;
-                    scale /= 10;
-                }
-            }
-        }
-
-        if pos < bytes.len() {
-            match bytes[pos] {
-                b'Z' | b'z' => {
-                    has_tz = true;
-                    pos += 1;
-                }
-                b'+' | b'-' => {
-                    let sign = if bytes[pos] == b'+' { 1i64 } else { -1i64 };
-                    pos += 1;
-                    let remaining = bytes.len() - pos;
-                    let (tz_h, tz_m) = if remaining == 5 && bytes[pos + 2] == b':' {
-                        let h = parse_ascii_digits(&bytes[pos..pos + 2])
-                            .ok_or_else(|| format!("invalid tz hour in timestamp {raw:?}"))?;
-                        let m = parse_ascii_digits(&bytes[pos + 3..pos + 5])
-                            .ok_or_else(|| format!("invalid tz minute in timestamp {raw:?}"))?;
-                        pos += 5;
-                        (h, m)
-                    } else if remaining == 4 {
-                        let h = parse_ascii_digits(&bytes[pos..pos + 2])
-                            .ok_or_else(|| format!("invalid tz hour in timestamp {raw:?}"))?;
-                        let m = parse_ascii_digits(&bytes[pos + 2..pos + 4])
-                            .ok_or_else(|| format!("invalid tz minute in timestamp {raw:?}"))?;
-                        pos += 4;
-                        (h, m)
-                    } else {
-                        return Err(format!("invalid timezone offset in timestamp {raw:?}"));
-                    };
-                    if tz_h > 23 || tz_m > 59 {
-                        return Err(format!(
-                            "out-of-range timezone offset in timestamp {raw:?}"
-                        ));
-                    }
-                    offset_secs = sign * (i64::from(tz_h) * 3_600 + i64::from(tz_m) * 60);
-                    has_tz = true;
-                }
-                _ => {
-                    return Err(format!("unexpected trailing characters in timestamp {raw:?}"));
-                }
-            }
-        }
-    }
-
-    if pos != bytes.len() {
-        return Err(format!("unexpected trailing characters in timestamp {raw:?}"));
-    }
-
-    let days = days_from_civil(year, month, day);
-    let secs = days * 86_400
-        + i64::from(hour) * 3_600
-        + i64::from(minute) * 60
-        + i64::from(second)
-        - offset_secs;
-    let nanos_utc = i128::from(secs) * 1_000_000_000 + i128::from(nanos_frac);
-    Ok(ParsedIsoTimestamp { nanos_utc, has_tz })
+    let parsed = cogzilla_raster::datetime::parse_rfc3339_parts(trimmed)
+        .filter(|p| !p.is_leap_second)
+        .ok_or_else(|| format!("invalid ISO-8601/RFC-3339 timestamp {raw:?}"))?;
+    Ok(ParsedIsoTimestamp {
+        nanos_utc: parsed.nanos_utc,
+        has_tz: parsed.has_tz,
+    })
 }
 
 /// Resolve the index of the most recent coordinate on a strictly monotonic ascending or descending

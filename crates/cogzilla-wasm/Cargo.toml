@@ -15,6 +15,7 @@ crate-type = ["cdylib", "rlib"]
 full-codecs = ["cogzilla-tiler/full-codecs"]
 
 [dependencies]
+cogzilla-raster.workspace = true
 cogzilla-tiler = { workspace = true, features = ["zarr", "mosaic"] }
 bytes.workspace = true
 futures-util.workspace = true
