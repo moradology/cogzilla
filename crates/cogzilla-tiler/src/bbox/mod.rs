@@ -525,7 +525,7 @@ async fn render_bbox_style_impl_with_ortho_and_path<S: CogBlockStore>(
         return Ok((bytes, crate::plan::RenderPath::FusedCpu));
     }
     match Box::pin(render_bbox_core_with_ortho(engine, cogs, *req, None)).await? {
-        BboxRenderOutput::Bytes(b, path) => Ok((b, path)),
+        BboxRenderOutput::Bytes(b, receipt) => Ok((b, receipt.to_render_path())),
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
 }

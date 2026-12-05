@@ -1,5 +1,7 @@
 //! Unified GPU dispatch for bbox renders (fused stats, raw f32/npy, and styled RGBA).
 
+use std::cell::Cell;
+
 use bytes::Bytes;
 use cogzilla_kernel::{
     BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram,
@@ -27,9 +29,17 @@ pub(super) struct GpuBboxDispatcher<'a> {
     pub return_mask: bool,
     pub custom_lut: Option<&'a CustomColormap>,
     pub color_formula: Option<&'a ColorFormula>,
+    pub attempted: Cell<bool>,
 }
 
 impl<'a> GpuBboxDispatcher<'a> {
+    pub(super) fn fallback_decision(&self) -> crate::dispatch::GpuDecision {
+        if self.attempted.get() {
+            crate::dispatch::GpuDecision::Declined
+        } else {
+            crate::dispatch::GpuDecision::NotAttempted
+        }
+    }
     fn single_band_key(&self, b1: u16) -> (u64, u16, DecodeMask) {
         if self.sampler.num_cogs > 1 {
             let slot = (b1.saturating_sub(1) as usize).min(self.asset_ids.len().saturating_sub(1));
@@ -52,11 +62,11 @@ impl<'a> GpuBboxDispatcher<'a> {
             .flatten()
     }
 
-    fn with_single_src(
+    fn with_single_src<R>(
         &self,
         b1: u16,
-        f: impl FnOnce(Option<SlabKey>, &BandSource<'_>) -> Option<GpuBboxResult>,
-    ) -> Option<GpuBboxResult> {
+        f: impl FnOnce(Option<SlabKey>, &BandSource<'_>) -> Option<R>,
+    ) -> Option<R> {
         let refs = self.sampler.band_refs(b1);
         let src = self.sampler.make_src(&refs);
         let (cid, b0, decode_mask) = self.single_band_key(b1);
@@ -66,18 +76,28 @@ impl<'a> GpuBboxDispatcher<'a> {
         )
     }
 
-    fn with_band_srcs(
+    fn with_band_srcs<R>(
         &self,
         b1s: &[u16],
-        f: impl FnOnce(Option<MultiBandSlabKey>, &[BandSource<'_>]) -> Option<GpuBboxResult>,
-    ) -> Option<GpuBboxResult> {
+        f: impl FnOnce(Option<MultiBandSlabKey>, &[BandSource<'_>]) -> Option<R>,
+    ) -> Option<R> {
         let ref_vecs: Vec<_> = b1s.iter().map(|&b| self.sampler.band_refs(b)).collect();
         let srcs: Vec<_> = ref_vecs.iter().map(|r| self.sampler.make_src(r)).collect();
         f(self.mb_key(b1s, &srcs), &srcs)
     }
 
     fn render(&self, bands: &GpuBboxBands<'_>, out: &GpuBboxOutput<'_>) -> Option<GpuBboxResult> {
+        self.attempted.set(true);
         self.gpu.try_render_bbox(self.coords, bands, out)
+    }
+
+    fn prepare(
+        &self,
+        bands: &GpuBboxBands<'_>,
+        out: &GpuBboxOutput<'_>,
+    ) -> Option<PreparedGpuBboxJob> {
+        self.attempted.set(true);
+        self.gpu.prepare_bbox_job(self.coords, bands, out)
     }
 
     fn dispatch_single(&self, b1: u16, out: &GpuBboxOutput<'_>) -> Option<GpuBboxResult> {
@@ -270,51 +290,18 @@ impl<'a> GpuBboxDispatcher<'a> {
     }
 
     pub(super) fn try_prepare_f32(&self, bands: &RenderStyle) -> Option<PreparedGpuBboxJob> {
-        let f32_out = GpuBboxOutput::F32 {
-            resample: self.sampler.resample,
-        };
+        let f32_out = GpuBboxOutput::F32 { resample: self.sampler.resample };
         match bands {
-            RenderStyle::SingleBand { band_1based, .. } => {
-                let refs = self.sampler.band_refs(*band_1based);
-                let src = self.sampler.make_src(&refs);
-                let (cid, b0, decode_mask) = self.single_band_key(*band_1based);
-                let cache_key = GpuBackend::cog_slab_key(cid, self.ifd_idx, decode_mask, b0, &src);
-                self.gpu.prepare_bbox_job(
-                    self.coords,
-                    &GpuBboxBands::Single {
-                        cache_key,
-                        src: &src,
-                    },
-                    &f32_out,
-                )
-            }
-            RenderStyle::Rgb { bands_1based, .. } => {
-                let ref_vecs: Vec<_> = bands_1based.iter().map(|&b| self.sampler.band_refs(b)).collect();
-                let srcs: Vec<_> = ref_vecs.iter().map(|r| self.sampler.make_src(r)).collect();
-                let cache_key = self.mb_key(bands_1based, &srcs);
-                self.gpu.prepare_bbox_job(
-                    self.coords,
-                    &GpuBboxBands::MultiBand {
-                        cache_key,
-                        srcs: &srcs,
-                    },
-                    &f32_out,
-                )
-            }
-            RenderStyle::MultiBand { bands_1based }
-                if !bands_1based.is_empty() && bands_1based.len() <= 8 =>
-            {
-                let ref_vecs: Vec<_> = bands_1based.iter().map(|&b| self.sampler.band_refs(b)).collect();
-                let srcs: Vec<_> = ref_vecs.iter().map(|r| self.sampler.make_src(r)).collect();
-                let cache_key = self.mb_key(bands_1based, &srcs);
-                self.gpu.prepare_bbox_job(
-                    self.coords,
-                    &GpuBboxBands::MultiBand {
-                        cache_key,
-                        srcs: &srcs,
-                    },
-                    &f32_out,
-                )
+            RenderStyle::SingleBand { band_1based, .. } => self.with_single_src(*band_1based, |cache_key, src| {
+                self.prepare(&GpuBboxBands::Single { cache_key, src }, &f32_out)
+            }),
+            RenderStyle::Rgb { bands_1based, .. } => self.with_band_srcs(bands_1based, |cache_key, srcs| {
+                self.prepare(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
+            }),
+            RenderStyle::MultiBand { bands_1based } if (1..=8).contains(&bands_1based.len()) => {
+                self.with_band_srcs(bands_1based, |cache_key, srcs| {
+                    self.prepare(&GpuBboxBands::MultiBand { cache_key, srcs }, &f32_out)
+                })
             }
             _ => None,
         }
@@ -322,58 +309,24 @@ impl<'a> GpuBboxDispatcher<'a> {
 
     pub(super) fn try_prepare_rgba(&self, bands: &RenderStyle) -> Option<PreparedGpuBboxJob> {
         match bands {
-            RenderStyle::SingleBand {
-                band_1based,
-                rescale,
-                colormap,
-            } => {
-                let rgb_lut = GpuBackend::resolve_styled_rgb_lut(
-                    *colormap,
-                    self.custom_lut,
-                    self.color_formula,
-                )?;
+            RenderStyle::SingleBand { band_1based, rescale, colormap } => {
+                let rgb_lut = GpuBackend::resolve_styled_rgb_lut(*colormap, self.custom_lut, self.color_formula)?;
                 let style = self.single_style(*rescale, *colormap);
-                let out = GpuBboxOutput::StyledLut {
-                    style: &style,
-                    rgb_lut: &rgb_lut,
-                    return_mask: self.return_mask,
-                };
-                let refs = self.sampler.band_refs(*band_1based);
-                let src = self.sampler.make_src(&refs);
-                let (cid, b0, decode_mask) = self.single_band_key(*band_1based);
-                let cache_key = GpuBackend::cog_slab_key(cid, self.ifd_idx, decode_mask, b0, &src);
-                self.gpu.prepare_bbox_job(
-                    self.coords,
-                    &GpuBboxBands::Single {
-                        cache_key,
-                        src: &src,
-                    },
-                    &out,
-                )
+                let out = GpuBboxOutput::StyledLut { style: &style, rgb_lut: &rgb_lut, return_mask: self.return_mask };
+                self.with_single_src(*band_1based, |cache_key, src| {
+                    self.prepare(&GpuBboxBands::Single { cache_key, src }, &out)
+                })
             }
-            RenderStyle::Rgb {
-                bands_1based,
-                rescale_min,
-                rescale_max,
-            } if self.custom_lut.is_none() => {
+            RenderStyle::Rgb { bands_1based, rescale_min, rescale_max } if self.custom_lut.is_none() => {
                 let style = self.rgb_style(*rescale_min, *rescale_max);
                 let out = GpuBboxOutput::StyledRgb {
                     style: &style,
                     color_formula: self.color_formula,
                     return_mask: self.return_mask,
                 };
-                let ref_vecs: Vec<_> = bands_1based.iter().map(|&b| self.sampler.band_refs(b)).collect();
-                let srcs: Vec<_> = ref_vecs.iter().map(|r| self.sampler.make_src(r)).collect();
-                let cache_key = self.mb_key(bands_1based, &srcs);
-                let arr: &[BandSource<'_>; 3] = srcs.as_slice().try_into().ok()?;
-                self.gpu.prepare_bbox_job(
-                    self.coords,
-                    &GpuBboxBands::Rgb {
-                        cache_key,
-                        srcs: arr,
-                    },
-                    &out,
-                )
+                self.with_band_srcs(bands_1based, |cache_key, srcs| {
+                    self.prepare(&GpuBboxBands::Rgb { cache_key, srcs: srcs.try_into().ok()? }, &out)
+                })
             }
             _ => None,
         }

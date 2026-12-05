@@ -13,7 +13,7 @@ use cogzilla_zarr::{
 use cogzilla_zonal::PolygonMask;
 use serde_json::{Value, json};
 
-use crate::algorithms::DemParams;
+use crate::algorithms::{DemParams, lookup_algorithm};
 use crate::zarr::cache::{ZarrCacheStats, ZarrCaches};
 use crate::zarr::render::{
     ZarrAlg, ZarrBandSelection, ZarrRenderSpec, ZarrSelectionParams, resolve_zarr_selection,
@@ -58,24 +58,25 @@ pub fn build_zarr_render_spec(p: ZarrRenderSpecParams<'_>) -> Result<ZarrRenderS
     };
     let alg = match p.algorithm {
         Some(name) => {
-            let parsed = ZarrAlg::from_name(
-                name,
-                &p.dem,
-                p.threshold,
-                p.speckle_window,
-                p.speckle_looks,
-                p.speckle_to_db,
-            )?;
-            if matches!(parsed, ZarrAlg::DemStencil { .. } | ZarrAlg::TerrainRgb(_))
-                && p.is_percentile_rescale
-            {
+            let def = lookup_algorithm(name).ok_or_else(|| ZarrError::InvalidSelection {
+                detail: format!("unknown algorithm '{name}'"),
+            })?;
+            if p.is_percentile_rescale && def.rejects_percentile_rescale() {
                 return Err(ZarrError::InvalidSelection {
                     detail: format!(
                         "rescale=auto / percentile rescale is not supported with DEM algorithm '{name}'"
                     ),
                 });
             }
-            Some(parsed)
+            Some(ZarrAlg::from_algorithm_id(
+                def.id,
+                name,
+                &p.dem,
+                p.threshold,
+                p.speckle_window,
+                p.speckle_looks,
+                p.speckle_to_db,
+            )?)
         }
         None => None,
     };
@@ -738,13 +739,16 @@ mod tests {
 
     #[test]
     fn build_zarr_render_spec_handles_algorithms_expressions_cmap_and_formula() {
-        // DEM + percentile rescale rejected.
-        for dem_alg in ["hillshade", "terrarium"] {
+        // DEM + percentile rescale rejected (including shaded_relief).
+        for dem_alg in ["hillshade", "terrarium", "shaded_relief"] {
             let mut p = default_render_spec_params();
             p.algorithm = Some(dem_alg);
             p.is_percentile_rescale = true;
-            let err = build_zarr_render_spec(p).unwrap_err().to_string();
-            assert!(err.contains("percentile rescale"), "unexpected err: {err}");
+            let err = build_zarr_render_spec(p).unwrap_err();
+            assert!(
+                matches!(err, ZarrError::InvalidSelection { ref detail } if detail.contains("percentile rescale")),
+                "unexpected err for {dem_alg}: {err}"
+            );
         }
 
         // DEM without percentile rescale succeeds.
