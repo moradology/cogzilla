@@ -1,4 +1,6 @@
-use cogzilla_tiler::deps::kernel::{ColormapName, ResampleMode};
+use cogzilla_tiler::deps::kernel::ColormapName;
+#[cfg(test)]
+use cogzilla_tiler::deps::kernel::ResampleMode;
 use crate::http::parse_coord_crs_with_epsg;
 use crate::http::parsing::{parse_ext_format, parse_pixel_selection, parse_u32_like, parse_u8_like, percent_decode, percent_decode_opts};
 use crate::http::query::{QueryDialect, decode_non_empty, push_sel_spec};
@@ -214,7 +216,7 @@ pub(super) fn parse_extended_param(
                     if parse_resample_mode(&dec.trim().to_ascii_lowercase()).is_none() {
                         bad(if is_reproject { "unsupported reproject method" } else { "unsupported resampling method" });
                     }
-                    *dst = ResampleMode::Nearest;
+                    *dst = super::spec::DEFAULT_RESAMPLE;
                 }
             }
         }

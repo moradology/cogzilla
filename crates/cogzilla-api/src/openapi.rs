@@ -91,20 +91,35 @@ fn zarr_extra_params() -> Vec<Value> {
     ])
 }
 
+use crate::http::query::spec::{ParamSurface, return_mask_param};
+
+/// Swap `resampling`, `rescale`, and `return_mask` for the declarations of `surface`.
+fn declared(mut params: Vec<Value>, surface: ParamSurface) -> Vec<Value> {
+    for p in &mut params {
+        match p["name"].as_str() {
+            Some("resampling") => *p = surface.resampling_param(),
+            Some("rescale") => *p = surface.rescale_param(),
+            Some("return_mask") => *p = return_mask_param(),
+            _ => {}
+        }
+    }
+    params
+}
+
 fn common_band_render_params() -> Vec<Value> {
-    ps(&[
+    declared(ps(&[
         P::Arr("bidx", "integer", "1-based band indexes"),
         P::Str("expression", "Band math expression (e.g. (b1-b2)/(b1+b2))"),
         P::Str("nodata", "Override internal nodata value (number or 'nan')"),
         P::Bool("unscale", "Apply dataset internal scale/offset"),
-        P::Str("resampling", "Resampling method (nearest, bilinear, cubic, lanczos)"),
+        P::Str("resampling", ""),
         P::Str("reproject", "Warp resampling method"),
-        P::Arr("rescale", "string", "Numeric min,max rescale range(s), or overview-backed quantile stretch 'auto' / p<lo>,p<hi> (e.g. p2,p98) on /cog, /stac, and /zarr"),
+        P::Arr("rescale", "string", ""),
         P::Str("color_formula", "rio-color formula (e.g. Gamma RGB 1.5)"),
         P::Str("colormap_name", "Named rio-tiler colormap"),
         P::Str("colormap", "JSON-encoded custom discrete or interval colormap"),
         P::Str("colormap_type", "Colormap type (explicit or linear)"),
-        P::Bool("return_mask", "Include alpha/validity mask in output"),
+        P::Bool("return_mask", ""),
         P::Str("algorithm", "Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...)"),
         P::Str("algorithm_params", "JSON-encoded algorithm parameters"),
         P::Str("complex_mode", "Complex SAR projection (amplitude, intensity, db, phase, real, imag, coherence)"),
@@ -113,7 +128,7 @@ fn common_band_render_params() -> Vec<Value> {
         P::Bool("tiff_tiled", "Emit Cloud-Optimized tiled GeoTIFF (256x256 default tile size)"),
         P::Int("tiff_tile_size", "COG tile width/height in pixels (multiple of 16 in 16..=4096; implies tiff_tiled=true)"),
         P::Bool("tiff_overviews", "Include 2x downsampled overview IFDs in coarsest-to-finest COG order"),
-    ])
+    ]), ParamSurface::Raster)
 }
 
 fn stac_asset_params() -> Vec<Value> {
@@ -362,12 +377,12 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
 
     // Point
     get(paths, format!("{prefix}/point/{{lon}},{{lat}}"), tag, format!("Sample {tag} pixel values at point"),
-        concat(&[&ps(&[P::Path("lon", "number", "Longitude or X coordinate"), P::Path("lat", "number", "Latitude or Y coordinate")]), &extra, &ps(&[
+        concat(&[&ps(&[P::Path("lon", "number", "Longitude or X coordinate"), P::Path("lat", "number", "Latitude or Y coordinate")]), &extra, &declared(ps(&[
             P::Arr("bidx", "integer", "1-based band indexes"), P::Str("expression", "Band math expression"),
             P::Str("nodata", "Override nodata value"), P::Bool("unscale", "Apply dataset scale/offset"),
-            P::Str("resampling", "Resampling method"), P::Str("reproject", "Warp resampling method"),
+            P::Str("resampling", ""), P::Str("reproject", "Warp resampling method"),
             P::Str("coord_crs", "CRS of lon,lat coordinates (default EPSG:4326)"),
-        ])]), "application/json");
+        ]), ParamSurface::Raster)]), "application/json");
 
     // BBox & Feature crops
     let crop_dims = ps(&[
@@ -428,17 +443,17 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     let pts_p = concat(&[&extra, &ps(&[
         P::Str("bidx", "Comma-separated 1-based band indices"), P::Str("expression", pts_expr_desc),
         P::Str("coord_crs", "CRS of incoming coordinates (default WGS84; legacy GeoJSON 'crs' also supported)"),
-        P::Str("resampling", "Point interpolation method: nearest (default), bilinear, or cubic"),
+        P::Str("resampling", ""),
         P::Bool("unscale", "Apply TIFF/Zarr scale & offset"), P::Str("nodata", "Override nodata sentinel"),
     ])]);
     post(paths, format!("{prefix}/points"), tag, format!("Morton-ordered batch multi-point sampling on {tag} (up to COGZILLA_MAX_BATCH_POINTS coordinates)"),
-        pts_p.clone(), GEOJSON_REF, "application/json");
+        declared(pts_p.clone(), ParamSurface::Point), GEOJSON_REF, "application/json");
     post(paths, format!("{prefix}/profile"), tag, format!("Geodesic elevation/band transect profile along LineString or MultiLineString on {tag}"),
-        concat(&[&pts_p, &ps(&[
+        declared(concat(&[&pts_p, &ps(&[
             P::Int("samples", "Uniform geodesic sample count (2..=4096, default 256)"),
             P::Str("step_m", "Fixed geodesic sample interval in metres (capped at 10,000 samples; always includes final endpoint)"),
             P::Str("mode", "Set to 'native' to emit exact native grid cell intersections along the transect"),
-        ])]), GEOJSON_REF, "application/json");
+        ])]), ParamSurface::Profile), GEOJSON_REF, "application/json");
 
     // Preview + OGC Maps + Contours (COG, STAC & Zarr)
     if !caps.mosaic {
@@ -703,7 +718,16 @@ pub(crate) fn pgstac_paths() -> Value {
             Some(false) => params.extend(pick(&["assets"])),
             None => {}
         }
-        params.extend(pick(&names));
+        // Item routes parse like `/stac` except the point, which checks like titiler-pgstac;
+        // mosaic TileJSON, map, and WMTS documents check render parameters strictly up front.
+        let surface = if item && !tail.starts_with("point/") {
+            ParamSurface::Raster
+        } else if matches!(tail, "WMTSCapabilities.xml" | "{tileMatrixSetId}/tilejson.json" | "{tileMatrixSetId}/map.html") {
+            ParamSurface::PgRenderCheck
+        } else {
+            ParamSurface::PgStac
+        };
+        params.extend(declared(pick(&names), surface));
         let operation = match method {
             "get" => op(tag, summary, params, content_type),
             "post" if path == "/searches/register" => {
@@ -819,15 +843,15 @@ pub fn build_openapi_spec() -> Value {
     get(&mut paths, "/zarr/dataset/coordinates/{name}", "Zarr", "Return 1-D coordinate array values (with optional CF time decoding)",
         concat(&[&[P::Path("name", "string", "Coordinate array name").to_json()], &zarr_ug, &[P::Bool("decode_times", "Decode CF time coordinates to ISO-8601 (default true)").to_json()]]), "application/json");
 
-    let ts_common = ps(&[
+    let ts_common = declared(ps(&[
         P::ReqStr("url", "Zarr store URL"), P::Str("variable", "Zarr array variable name"), P::Str("group", "Group subtree path"),
         P::Arr("sel", "string", "Repeatable xarray-style selector (including sel=time=start..end and non-time dimension pinning)"),
         P::Bool("decode_times", "Decode CF time coordinates to ISO-8601 (default true)"),
         P::Str("coord_crs", "CRS of input coordinates (e.g. EPSG:3857)"),
-        P::Str("resampling", "Point resampling method (nearest, bilinear, cubic)"),
+        P::Str("resampling", ""),
         P::Str("nodata", "Override internal nodata value"), P::Bool("unscale", "Apply dataset internal scale/offset"),
         P::Str("f", "Response format (json or ndjson)"),
-    ]);
+    ]), ParamSurface::Point);
     get(&mut paths, "/zarr/timeseries/{lon},{lat}", "Zarr", "Chunk-amortized point time-series extraction (JSON or streaming ?f=ndjson)",
         concat(&[&ps(&[P::Path("lon", "number", "Point X / longitude coordinate"), P::Path("lat", "number", "Point Y / latitude coordinate")]), &ts_common]), "application/json");
     post(&mut paths, "/zarr/timeseries", "Zarr", "Chunk-amortized batch point or analytical zonal time-series extraction (JSON or streaming ?f=ndjson)",

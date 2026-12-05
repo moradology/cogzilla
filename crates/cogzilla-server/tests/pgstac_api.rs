@@ -1014,3 +1014,116 @@ async fn lean_lookup_preserves_order_across_512_row_boundary_and_empty_leading_c
 
     let _ = db.execute("SELECT pgstac.delete_collection($1)", &[&cid_empty]).await;
 }
+
+/// Every pgSTAC GET route that advertises `resampling`, `rescale`, or `return_mask` in
+/// `/openapi.json` accepts exactly the values it advertises (#1985).
+#[tokio::test]
+async fn pgstac_routes_accept_exactly_what_openapi_advertises() {
+    use cogzilla_tiler::deps::raster::SampleType;
+    use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+
+    let Ok(url) = std::env::var("COGZILLA_TEST_DATABASE_URL") else {
+        eprintln!("COGZILLA_TEST_DATABASE_URL not set; skipping pgSTAC parameter contract test");
+        return;
+    };
+    let tif = std::env::temp_dir().join(format!("cogzilla_pgstac_params_{}.tif", std::process::id()));
+    let px: Vec<f64> = (0..3 * 256 * 256).map(|i| f64::from(i % 97)).collect();
+    let grid = GeoTiffGridSpec::uncompressed(256, 256, [6.0, 44.0, 8.0, 46.0], 4326, false);
+    std::fs::write(&tif, write_geotiff_typed_f64(&px, 3, SampleType::Float32, grid).as_ref()).unwrap();
+
+    let (cid, iid) = ("cogzilla-test-params", "cogzilla-test-params-item");
+    let db = writer(&url).await;
+    upsert(&db, "upsert_collection", &collection_doc(cid, [6.0, 44.0, 8.0, 46.0], None)).await;
+    let asset = json!({ "href": tif.to_string_lossy(), "type": "image/tiff; application=geotiff; profile=cloud-optimized" });
+    upsert(&db, "upsert_item", &item_doc(cid, iid, "2024-06-01", [6.0, 44.0, 8.0, 46.0], json!({}), json!({ "visual": asset }))).await;
+    let (_, http) = start_pgstac(&url, None).await;
+    let reg = body_json(http.post_json("/searches/register", &json!({ "collections": [cid] })).await).await;
+    let sid = reg["id"].as_str().unwrap().to_string();
+
+    let spec = http.get_json("/openapi.json").await;
+    let fill = |path: &str| {
+        path.replace("{search_id}", &sid)
+            .replace("{collection_id}", cid)
+            .replace("{item_id}", iid)
+            .replace("{tileMatrixSetId}", "WebMercatorQuad")
+            .replace("{z}/{x}/{y}", "7/66/45")
+            .replace("{lon},{lat}", "7,45")
+            .replace("{minx},{miny},{maxx},{maxy}", "6.5,44.5,7.5,45.5")
+            .replace("{width}x{height}", "64x64")
+            .replace("{format}", "png")
+    };
+    let candidates = |name: &str| -> Vec<&str> {
+        match name {
+            "resampling" => vec![
+                "nearest", "bilinear", "cubic", "cubic_spline", "cubicspline", "lanczos", "average", "mode",
+                "gauss", "rms", "min", "max", "med", "q1", "q3", "sum", "Bilinear", "bogus",
+            ],
+            "return_mask" => vec!["true", "false", "maybe"],
+            _ => vec![],
+        }
+    };
+    let (mut checked, mut mismatches) = (0, Vec::new());
+    for (path, ops) in spec["paths"].as_object().unwrap() {
+        let Some(params) = ops["get"]["parameters"].as_array() else { continue };
+        // Known runtime bugs: extensionless mosaic tiles (#2296) and the item WMTS document (#2297).
+        let known_bug = path.ends_with("/tiles/{tileMatrixSetId}/{z}/{x}/{y}") && !path.contains("/items/")
+            || path == "/collections/{collection_id}/items/{item_id}/WMTSCapabilities.xml";
+        if !(path.starts_with("/searches/") || path.starts_with("/collections/")) || fill(path).contains('{') || known_bug {
+            continue;
+        }
+        let base = format!("{}?assets=visual", fill(path));
+        let http = &http;
+        let status = |query: String| {
+            let uri = format!("{base}{query}");
+            async move {
+                let resp = http.get(&uri).await;
+                let code = resp.status().as_u16();
+                (code, if code >= 400 { String::from_utf8_lossy(&resp.bytes().await.unwrap()).chars().take(200).collect() } else { String::new() })
+            }
+        };
+        let baseline = status(String::new()).await.0;
+        for p in params {
+            let name = p["name"].as_str().unwrap();
+            let schema = &p["schema"];
+            let mut cases: Vec<(String, bool)> = match name {
+                "resampling" => {
+                    let folds = p["description"].as_str().unwrap().contains("case-insensitive");
+                    candidates(name)
+                        .into_iter()
+                        .map(|v| {
+                            let listed = if folds { v.to_ascii_lowercase() } else { v.to_string() };
+                            (v.to_string(), schema["enum"].as_array().unwrap().contains(&json!(listed)))
+                        })
+                        .collect()
+                }
+                "return_mask" => candidates(name).into_iter().map(|v| (v.to_string(), v != "maybe")).collect(),
+                "rescale" => {
+                    let mut cases: Vec<(String, bool)> = p["examples"]
+                        .as_object()
+                        .unwrap()
+                        .values()
+                        .map(|e| (e["value"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>().join("&rescale="), true))
+                        .collect();
+                    if p["description"].as_str().unwrap().contains("Percentile stretches ('auto', p<lo>,p<hi>) are rejected") {
+                        cases.extend([("auto".to_string(), false), ("p2,p98".to_string(), false)]);
+                    }
+                    cases
+                }
+                _ => continue,
+            };
+            if name == "rescale" {
+                cases.push(("0,".to_string(), false));
+            }
+            for (value, accepted) in cases {
+                let (got, detail) = status(format!("&{name}={value}")).await;
+                if (got == baseline) != accepted {
+                    mismatches.push(format!("GET {path} {name}={value}: {got} {detail} (without it {baseline}), advertised {}", if accepted { "accepted" } else { "rejected" }));
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 100, "only {checked} cases checked");
+    assert!(mismatches.is_empty(), "{} of {checked} cases disagree with /openapi.json:\n{}", mismatches.len(), mismatches.join("\n"));
+    let _ = std::fs::remove_file(&tif);
+}

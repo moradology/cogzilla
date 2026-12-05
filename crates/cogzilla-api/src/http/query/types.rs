@@ -447,24 +447,7 @@ pub(in crate::http) fn validate_stac_datetime_range(raw: &str) -> bool {
 pub(crate) use cogzilla_tiler::deps::catalog::cql2::looks_like_rfc3339_datetime;
 
 pub(in crate::http) fn parse_resample_mode(raw: &str) -> Option<ResampleMode> {
-    match raw {
-        "nearest" => Some(ResampleMode::Nearest),
-        "bilinear" => Some(ResampleMode::Bilinear),
-        "cubic" => Some(ResampleMode::Cubic),
-        "cubic_spline" | "cubicspline" => Some(ResampleMode::CubicSpline),
-        "lanczos" => Some(ResampleMode::Lanczos),
-        "average" => Some(ResampleMode::Average),
-        "mode" => Some(ResampleMode::Mode),
-        "gauss" => Some(ResampleMode::Gauss),
-        "rms" => Some(ResampleMode::Rms),
-        "min" => Some(ResampleMode::Min),
-        "max" => Some(ResampleMode::Max),
-        "med" => Some(ResampleMode::Med),
-        "q1" => Some(ResampleMode::Q1),
-        "q3" => Some(ResampleMode::Q3),
-        "sum" => Some(ResampleMode::Sum),
-        _ => None,
-    }
+    super::spec::parse_standard(raw)
 }
 
 #[cfg(test)]
