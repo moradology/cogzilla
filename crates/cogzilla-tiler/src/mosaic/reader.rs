@@ -886,6 +886,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let Some((tile, fmt)) = self.xyz_fast_path_tile(geobox, plan, false) else {
             return Ok(None);
         };
+        // Classify after the deferrals above: `LastBand*` folds drop the quality band, so a 2- or
+        // 4-band selection is a legal image on the general path.
+        crate::output::product::ValidatedProduct::classify(&plan.style, &plan.format)?;
         Ok(Some(
             self.render_fast_xyz_scenes(scenes, tile, geobox.width, fmt, plan, true)
                 .await?,
@@ -1026,14 +1029,6 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
     ) -> Result<EncodedOutput, TilerError> {
         crate::plan::grid::ValidatedGrid::try_new(target_geobox)?
             .require_north_up("MosaicReader First render")?;
-        if matches!(
-            plan.format,
-            TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt
-        ) {
-            return Err(TilerError::BadRequest(
-                "vector output format requires a vector style".into(),
-            ));
-        }
         let w = target_geobox.width as usize;
         let h = target_geobox.height as usize;
         let n_px = w.saturating_mul(h);
@@ -1398,63 +1393,63 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         let geobox = geobox.clone();
         let plan = plan.clone();
         async move {
-            let target_geobox = if plan.buffer_px > 0 {
-                geobox
-                    .pad_pixels(plan.buffer_px)
-                    .unwrap_or_else(|_| geobox.clone())
-            } else {
-                geobox.clone()
-            };
-            #[cfg(target_arch = "wasm32")]
-            if matches!(plan.style, RenderStyle::Vector { .. }) {
+            use crate::output::product::ValidatedProduct;
+
+            let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
+            let target_geobox =
+                crate::plan::grid::ValidatedGrid::try_new(&geobox)?.padded_geobox(plan.buffer_px)?;
+            crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?;
+
+            if matches!(
+                product,
+                ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson
+            ) {
+                #[cfg(target_arch = "wasm32")]
                 return Err(TilerError::NotImplemented(
                     "vector tile extraction is not enabled on wasm32".into(),
                 ));
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if let RenderStyle::Vector {
-                band_1based,
-                ref math,
-                mode,
-                spec,
-                mvt_buffer,
-                corner_lattice,
-                ..
-            } = plan.style
-            {
-                let bands = match math {
-                    Some(prog) => BandSelection::Expr(prog.clone()),
-                    None => BandSelection::Indices(vec![band_1based]),
-                };
-                let sample_geobox = vector_sample_geobox(&target_geobox, mode, corner_lattice)?;
-                let read_opts = ReadOpts {
-                    bands,
-                    resample: plan.resample,
-                    unscale: plan.unscale,
-                    nodata_override: plan.nodata_override,
-                    return_mask: true,
-                    ortho: plan.ortho.clone(),
-                };
-                let (buf, _, _) = self.composite_geobox(&sample_geobox, &read_opts).await?;
-                let plane = buf
-                    .band_to_f32(0)
-                    .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
-                let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
-                return encode_vector_grid(
-                    grid_vals,
-                    &crate::cog_reader::EncodeVectorGridParams {
-                        target_geobox: &target_geobox,
-                        clip_bbox: geobox.bounds(),
-                        grid_w: sample_geobox.width,
-                        grid_h: sample_geobox.height,
-                        mode,
-                        spec: &spec,
-                        mvt_buffer,
-                        corner_lattice,
-                        format: &plan.format,
-                        geojson_crs: None,
-                    },
-                );
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let RenderStyle::Vector {
+                        band_1based, ref math, mode, spec, mvt_buffer, corner_lattice, ..
+                    } = plan.style
+                    else {
+                        unreachable!();
+                    };
+                    let bands = match math {
+                        Some(prog) => BandSelection::Expr(prog.clone()),
+                        None => BandSelection::Indices(vec![band_1based]),
+                    };
+                    let sample_geobox = vector_sample_geobox(&target_geobox, mode, corner_lattice)?;
+                    let read_opts = ReadOpts {
+                        bands,
+                        resample: plan.resample,
+                        unscale: plan.unscale,
+                        nodata_override: plan.nodata_override,
+                        return_mask: true,
+                        ortho: plan.ortho.clone(),
+                    };
+                    let (buf, _, _) = self.composite_geobox(&sample_geobox, &read_opts).await?;
+                    let plane = buf
+                        .band_to_f32(0)
+                        .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
+                    let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
+                    return encode_vector_grid(
+                        grid_vals,
+                        &crate::cog_reader::EncodeVectorGridParams {
+                            target_geobox: &target_geobox,
+                            clip_bbox: geobox.bounds(),
+                            grid_w: sample_geobox.width,
+                            grid_h: sample_geobox.height,
+                            mode,
+                            spec: &spec,
+                            mvt_buffer,
+                            corner_lattice,
+                            format: &plan.format,
+                            geojson_crs: None,
+                        },
+                    );
+                }
             }
 
             // Fast front-to-back mosaic tile path (`Selection::First` on WebMercator XYZ tiles):
@@ -1486,6 +1481,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
             if self.query.pixel_selection == Selection::First
                 && self.query.quality_expr.is_none()
             {
+                #[cfg(not(target_arch = "wasm32"))]
+                if matches!(product, ValidatedProduct::GeoTiff(_)) {
+                    crate::reader::check_geotiff_render_dims(&target_geobox)?;
+                }
                 return self.render_first_selection_bbox(&target_geobox, &plan).await;
             }
 
@@ -1533,7 +1532,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                 ortho: plan.ortho.clone(),
             };
             let (buf, _, gpu_used) = self.composite_geobox(&target_geobox, &read_opts).await?;
-            let mut out = encode_mosaic_composited_buffer(&buf, &plan)?;
+            let mut out = encode_mosaic_composited_buffer(&buf, &plan, product)?;
             if gpu_used {
                 out.path = RenderPath::Gpu;
             }
@@ -1974,6 +1973,7 @@ fn open_error(href: &str, err: TilerError) -> TilerError {
 fn encode_mosaic_composited_buffer(
     buf: &RasterBuffer,
     plan: &RenderPlan,
+    product: crate::output::product::ValidatedProduct,
 ) -> Result<EncodedOutput, TilerError> {
     let w = buf.width();
     let h = buf.height();
@@ -2102,15 +2102,16 @@ fn encode_mosaic_composited_buffer(
         None => planes.clone(),
     };
 
-    match &plan.format {
+    use crate::output::product::ValidatedProduct;
+    match product {
         #[cfg(target_arch = "wasm32")]
-        TilerOutputFormat::GeoTiff(_) => {
+        ValidatedProduct::GeoTiff(_) => {
             return Err(TilerError::NotImplemented(
                 "GeoTIFF output encoding is not enabled on wasm32".into(),
             ));
         }
         #[cfg(not(target_arch = "wasm32"))]
-        TilerOutputFormat::GeoTiff(gt_opts) => {
+        ValidatedProduct::GeoTiff(gt_opts) => {
             let epsg = geobox_geotiff_epsg(&buf.geobox)?;
             let nodata_str = buf
                 .band_meta
@@ -2149,7 +2150,7 @@ fn encode_mosaic_composited_buffer(
             let bytes = cogzilla_tiff::geotiff::try_write_geotiff_affine_with_options(
                 &spec,
                 affine,
-                *gt_opts,
+                gt_opts,
                 |out| {
                     for p in &raw_planes {
                         for &v in p.iter().take(n) {
@@ -2171,75 +2172,65 @@ fn encode_mosaic_composited_buffer(
                 path: RenderPath::Generic,
             });
         }
-        TilerOutputFormat::Raster(OutputFormat::Npy) => {
-            let mut vals = Vec::with_capacity(raw_planes.len() * n);
-            for p in &raw_planes {
-                vals.extend_from_slice(p);
-            }
-            return Ok(EncodedOutput {
-                bytes: crate::encode::encode_raw_f32_or_npy(
-                    &vals,
-                    raw_planes.len(),
-                    w as u32,
-                    h as u32,
-                    true,
-                    plan.return_mask,
-                ),
-                content_type: raster_content_type(OutputFormat::Npy),
-                path: RenderPath::Generic,
-            });
-        }
-        TilerOutputFormat::Raster(OutputFormat::NpyF64) => {
-            let mut vals = Vec::with_capacity(raw_planes.len() * n);
-            for p in &raw_planes {
-                vals.extend(p.iter().map(|&v| f64::from(v)));
-            }
-            return Ok(EncodedOutput {
-                bytes: cogzilla_kernel::encode_npy_typed_f64(
-                    &vals,
-                    raw_planes.len(),
-                    h,
-                    w,
-                    SampleType::Float64,
-                    None,
-                    plan.return_mask,
-                ),
-                content_type: raster_content_type(OutputFormat::NpyF64),
-                path: RenderPath::Generic,
-            });
-        }
-        TilerOutputFormat::Raster(OutputFormat::RawF32) => {
-            let mut out = Vec::with_capacity(raw_planes.len() * n * 4);
-            for p in &raw_planes {
-                for &v in *p {
-                    out.extend_from_slice(&v.to_le_bytes());
+        ValidatedProduct::Numeric(fmt) => {
+            let bytes = match fmt {
+                OutputFormat::Npy => {
+                    let mut vals = Vec::with_capacity(raw_planes.len() * n);
+                    for p in &raw_planes {
+                        vals.extend_from_slice(p);
+                    }
+                    crate::encode::encode_raw_f32_or_npy(
+                        &vals,
+                        raw_planes.len(),
+                        w as u32,
+                        h as u32,
+                        true,
+                        plan.return_mask,
+                    )
                 }
-            }
-            return Ok(EncodedOutput {
-                bytes: bytes::Bytes::from(out),
-                content_type: raster_content_type(OutputFormat::RawF32),
-                path: RenderPath::Generic,
-            });
-        }
-        TilerOutputFormat::Raster(OutputFormat::RawF64) => {
-            let mut out = Vec::with_capacity(raw_planes.len() * n * 8);
-            for p in &raw_planes {
-                for &v in *p {
-                    out.extend_from_slice(&f64::from(v).to_le_bytes());
+                OutputFormat::NpyF64 => {
+                    let mut vals = Vec::with_capacity(raw_planes.len() * n);
+                    for p in &raw_planes {
+                        vals.extend(p.iter().map(|&v| f64::from(v)));
+                    }
+                    cogzilla_kernel::encode_npy_typed_f64(
+                        &vals,
+                        raw_planes.len(),
+                        h,
+                        w,
+                        SampleType::Float64,
+                        None,
+                        plan.return_mask,
+                    )
                 }
-            }
+                OutputFormat::RawF32 => {
+                    let mut out = Vec::with_capacity(raw_planes.len() * n * 4);
+                    for p in &raw_planes {
+                        for &v in *p {
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    bytes::Bytes::from(out)
+                }
+                OutputFormat::RawF64 => {
+                    let mut out = Vec::with_capacity(raw_planes.len() * n * 8);
+                    for p in &raw_planes {
+                        for &v in *p {
+                            out.extend_from_slice(&f64::from(v).to_le_bytes());
+                        }
+                    }
+                    bytes::Bytes::from(out)
+                }
+                _ => unreachable!("ValidatedProduct::Numeric only wraps RawF32/RawF64/Npy/NpyF64"),
+            };
             return Ok(EncodedOutput {
-                bytes: bytes::Bytes::from(out),
-                content_type: raster_content_type(OutputFormat::RawF64),
+                bytes,
+                content_type: raster_content_type(fmt),
                 path: RenderPath::Generic,
             });
         }
-        TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {
-            return Err(TilerError::BadRequest(
-                "vector output format requires a vector style".into(),
-            ));
-        }
-        TilerOutputFormat::Auto | TilerOutputFormat::Raster(_) => {}
+        ValidatedProduct::VectorGeoJson | ValidatedProduct::VectorMvt => unreachable!(),
+        ValidatedProduct::AutoVisual | ValidatedProduct::Visual(_) => {}
     }
 
     let custom_lut = plan.custom_colormap.as_ref();

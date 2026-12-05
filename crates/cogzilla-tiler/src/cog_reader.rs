@@ -81,11 +81,8 @@ impl<S: CogBlockStore> CogReader<S> {
         use crate::output::product::ValidatedProduct;
 
         let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
-        let geobox = if plan.buffer_px > 0 {
-            geobox.pad_pixels(plan.buffer_px).unwrap_or_else(|_| geobox.clone())
-        } else {
-            geobox.clone()
-        };
+        let geobox =
+            crate::plan::grid::ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
         let grid = crate::plan::grid::ValidatedGrid::try_new(&geobox)?;
         let cog = self.ctx.store.with_nodata(&self.cog, plan.nodata_override);
         let effective_nodata = normalize_nodata_override(&cog, plan.nodata_override);

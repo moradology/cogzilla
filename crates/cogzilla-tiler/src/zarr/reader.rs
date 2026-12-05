@@ -19,9 +19,11 @@ use crate::engine_stats::EngineStats;
 use crate::encode::raster_content_type;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
+use crate::output::product::ValidatedProduct;
+use crate::plan::grid::ValidatedGrid;
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
+    PointResult, ReadOpts, RenderPlan, RenderStyle,
 };
 use crate::reader::{DatasetReader, json_to_band_stats};
 
@@ -401,6 +403,9 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     }
 
     async fn read_impl(&self, geobox: &GeoBox, opts: &ReadOpts) -> Result<RasterBuffer, TilerError> {
+        let grid = ValidatedGrid::try_new(geobox)?;
+        let north_up = grid.require_north_up("ZarrReader::read")?;
+
         match &opts.bands {
             BandSelection::ExprMulti(_) => {
                 return Err(TilerError::NotImplemented(
@@ -417,20 +422,15 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                     "ZarrReader::read does not support BandSelection::Pansharpen".into(),
                 ));
             }
-            BandSelection::Speckle { post: Some(_), .. } => {
-                return Err(TilerError::NotImplemented(
-                    "ZarrReader::read does not support post-speckle spectral presets".into(),
-                ));
+            BandSelection::Speckle { bands_1based, algorithm, post } => {
+                validate_zarr_speckle(bands_1based, *algorithm, *post)?;
             }
             BandSelection::All
             | BandSelection::Indices(_)
             | BandSelection::Expr(_)
-            | BandSelection::Complex { .. }
-            | BandSelection::Speckle { post: None, .. } => {}
+            | BandSelection::Complex { .. } => {}
         }
 
-        let grid = crate::plan::grid::ValidatedGrid::try_new(geobox)?;
-        let north_up = grid.require_north_up("ZarrReader::read")?;
         let out_w = grid.width();
         let out_h = grid.height();
         let halo = opts.bands.halo_pixels();
@@ -584,15 +584,8 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         plan: &RenderPlan,
         geojson_crs: Option<&CrsModel>,
     ) -> Result<EncodedOutput, TilerError> {
-        let target_geobox = if plan.buffer_px > 0 {
-            geobox
-                .pad_pixels(plan.buffer_px)
-                .unwrap_or_else(|_| geobox.clone())
-        } else {
-            geobox.clone()
-        };
-        crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?
-            .require_north_up("ZarrReader::render")?;
+        let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
+        ValidatedGrid::try_new(&target_geobox)?.require_north_up("ZarrReader::render")?;
         let RenderStyle::Vector {
             math,
             mode,
@@ -664,26 +657,21 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         geobox: &GeoBox,
         plan: &RenderPlan,
     ) -> Result<EncodedOutput, TilerError> {
+        let product = ValidatedProduct::classify(&plan.style, &plan.format)?;
+        let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
+        let grid = ValidatedGrid::try_new(&target_geobox)?;
         // Vector extraction fast path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813).
-        #[cfg(target_arch = "wasm32")]
-        if matches!(plan.style, RenderStyle::Vector { .. }) {
+        if matches!(
+            product,
+            ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson
+        ) {
+            #[cfg(target_arch = "wasm32")]
             return Err(TilerError::NotImplemented(
                 "vector tile extraction is not enabled on wasm32".into(),
             ));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if matches!(plan.style, RenderStyle::Vector { .. }) {
+            #[cfg(not(target_arch = "wasm32"))]
             return self.render_vector_impl(geobox, plan, None).await;
         }
-
-        let target_geobox = if plan.buffer_px > 0 {
-            geobox
-                .pad_pixels(plan.buffer_px)
-                .unwrap_or_else(|_| geobox.clone())
-        } else {
-            geobox.clone()
-        };
-        let grid = crate::plan::grid::ValidatedGrid::try_new(&target_geobox)?;
         let north_up = grid.require_north_up("ZarrReader::render")?;
         let dst_bounds = north_up.bbox();
         let out_w = grid.width();
@@ -751,13 +739,15 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                 spec.alg = Some(ZarrAlg::TerrainRgb(*algorithm));
             }
             RenderStyle::Speckle {
+                bands_1based,
                 algorithm,
+                post,
                 rescale_min,
                 rescale_max,
                 colormap,
-                ..
             } => {
-                spec.alg = Some(ZarrAlg::Speckle(*algorithm));
+                let alg = validate_zarr_speckle(bands_1based, *algorithm, *post)?;
+                spec.alg = Some(ZarrAlg::Speckle(alg));
                 opts.rescale = Some((rescale_min[0], rescale_max[0]));
                 opts.colormap = *colormap;
                 opts.colormap_explicit = true;
@@ -790,10 +780,13 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             }
         }
 
-        if matches!(plan.format, TilerOutputFormat::Raster(OutputFormat::RawF32)) {
-            let dst_epsg = crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or_else(|_| {
-                if target_geobox.crs.is_geographic() { 4326 } else { 0 }
-            });
+        let dst_epsg = if matches!(product, ValidatedProduct::GeoTiff(_)) {
+            crate::reader::geobox_geotiff_epsg(&target_geobox)?
+        } else {
+            crate::reader::geobox_geotiff_epsg(&target_geobox)
+                .unwrap_or_else(|_| if target_geobox.crs.is_geographic() { 4326 } else { 0 })
+        };
+        if matches!(product, ValidatedProduct::Numeric(OutputFormat::RawF32)) {
             let bytes = self
                 .render_raw_f32(&target_geobox.crs, dst_bounds, dst_epsg, out_w, out_h, None, &opts, spec)
                 .await
@@ -810,34 +803,21 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             });
         }
 
-        let (fmt, content_type, requires_geotiff_epsg) = match &plan.format {
-            TilerOutputFormat::GeoTiff(topt) => {
-                opts.tiff_options = *topt;
-                (OutputFormat::RawF32, "image/tiff; application=geotiff", true)
+        let (fmt, content_type) = match product {
+            ValidatedProduct::GeoTiff(topt) => {
+                opts.tiff_options = topt;
+                (OutputFormat::RawF32, "image/tiff; application=geotiff")
             }
-            TilerOutputFormat::Raster(f @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) => {
+            ValidatedProduct::Numeric(f @ (OutputFormat::RawF64 | OutputFormat::NpyF64)) => {
                 return Err(TilerError::NotImplemented(format!(
                     "Zarr render does not support format '{f:?}' directly; use GeoTIFF or NPY"
                 )));
             }
-            TilerOutputFormat::Raster(f) => (*f, raster_content_type(*f), false),
-            TilerOutputFormat::Auto => (OutputFormat::Png, "image/png", false),
-            TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {
-                return Err(TilerError::BadRequest(
-                    "vector output format requires a vector style".into(),
-                ));
+            ValidatedProduct::Visual(f) | ValidatedProduct::Numeric(f) => {
+                (f, raster_content_type(f))
             }
-        };
-        let dst_epsg = if requires_geotiff_epsg {
-            crate::reader::geobox_geotiff_epsg(&target_geobox)?
-        } else {
-            crate::reader::geobox_geotiff_epsg(&target_geobox).unwrap_or_else(|_| {
-                if target_geobox.crs.is_geographic() {
-                    4326
-                } else {
-                    0
-                }
-            })
+            ValidatedProduct::AutoVisual => (OutputFormat::Png, "image/png"),
+            ValidatedProduct::VectorGeoJson | ValidatedProduct::VectorMvt => unreachable!(),
         };
 
         self.render_rect(
@@ -1307,9 +1287,29 @@ impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
     }
 }
 
+/// Validate single-band Zarr speckle (`bands_1based == [1]`, `post: None`).
+fn validate_zarr_speckle(
+    bands_1based: &[u16],
+    algorithm: cogzilla_kernel::SpeckleAlgorithm,
+    post: Option<cogzilla_kernel::SpectralExpr>,
+) -> Result<cogzilla_kernel::SpeckleAlgorithm, TilerError> {
+    if let Some(post) = post {
+        return Err(TilerError::NotImplemented(format!(
+            "ZarrReader does not support post-speckle spectral preset {post:?}"
+        )));
+    }
+    if bands_1based != [1] {
+        return Err(TilerError::BadRequest(format!(
+            "ZarrReader speckle requires bands_1based == [1], got {bands_1based:?}"
+        )));
+    }
+    Ok(algorithm)
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use crate::plan::TilerOutputFormat;
     use cogzilla_io::MemoryByteStore;
     use serde_json::json;
 
@@ -1826,6 +1826,25 @@ mod tests {
         assert!((union_read[row_y2 * 8 + 4] - expected_5_2).abs() < 1e-4);
         assert!((left_render[row_y2 * 4 + 3] - expected_4_2).abs() < 1e-4);
         assert!((right_render[row_y2 * 4] - expected_5_2).abs() < 1e-4);
+
+        let speckle_read = |bands: &[u16], post| ReadOpts {
+            bands: BandSelection::Speckle { bands_1based: bands.to_vec(), algorithm: alg, post },
+            ..ReadOpts::default()
+        };
+        let speckle_render = |bands: &[u16], post, fmt| RenderPlan::new(
+            RenderStyle::Speckle {
+                bands_1based: bands.to_vec(), algorithm: alg, post,
+                rescale_min: [0.0; 3], rescale_max: [500.0; 3], colormap: ColormapName::Viridis,
+            },
+            TilerOutputFormat::Raster(fmt),
+        );
+        for bad in [&[][..], &[2], &[1, 2]] {
+            assert!(matches!(reader.read(&left_gb, &speckle_read(bad, None)).await, Err(TilerError::BadRequest(_))));
+            assert!(matches!(reader.render(&left_gb, &speckle_render(bad, None, OutputFormat::RawF32)).await, Err(TilerError::BadRequest(_))));
+        }
+        let sar = Some(cogzilla_kernel::SpectralExpr::SarRgb);
+        assert!(matches!(reader.read(&left_gb, &speckle_read(&[1, 2], sar)).await, Err(TilerError::NotImplemented(_))));
+        assert!(matches!(reader.render(&left_gb, &speckle_render(&[1, 2], sar, OutputFormat::Png)).await, Err(TilerError::NotImplemented(_))));
     }
 
     #[tokio::test]
