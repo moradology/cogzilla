@@ -21,6 +21,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["c-codecs", "full-codecs"]
 c-codecs = ["cogzilla-codec/c-codecs"]
 full-codecs = ["cogzilla-codec/all-pure"]
+test-util = []
 
 [dependencies]
 bytes.workspace = true

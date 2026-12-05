@@ -53,35 +53,13 @@ mod tests {
         OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
     };
     use cogzilla_proj::CrsModel;
-    use cogzilla_raster::{ComplexMode, SampleType};
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-    };
+    use cogzilla_raster::ComplexMode;
     use cogzilla_zonal::PolygonMask;
 
     fn make_const_cog_bytes(w: u32, h: u32, bbox: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
-        let mut raw = Vec::with_capacity((w * h) as usize * band_vals.len() * 4);
-        for &val in band_vals {
-            for _ in 0..(w * h) {
-                raw.extend_from_slice(&val.to_le_bytes());
-            }
-        }
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .build_f32_const(band_vals)
     }
 
     fn make_fn_cog_bytes(
@@ -91,30 +69,10 @@ mod tests {
         epsg: u16,
         bands: &[&dyn Fn(u32, u32) -> f32],
     ) -> Vec<u8> {
-        let mut raw = Vec::with_capacity((w * h) as usize * bands.len() * 4);
-        for f in bands {
-            for y in 0..h {
-                for x in 0..w {
-                    raw.extend_from_slice(&f(x, y).to_le_bytes());
-                }
-            }
-        }
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .epsg(epsg)
+            .build_f32_fn(bands.len(), |b, x, y| bands[b](x, y))
     }
 
     /// Build a minimal uncompressed georeferenced TIFF (EPSG:4326) with arbitrary

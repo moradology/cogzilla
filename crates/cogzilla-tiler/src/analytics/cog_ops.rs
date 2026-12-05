@@ -367,34 +367,12 @@ mod tests {
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::DemAlgorithm;
     use cogzilla_raster::SampleType;
-    use cogzilla_tiff::geotiff::{GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
-
     fn make_synthetic_cog(bands: usize, w: u32, h: u32) -> Vec<u8> {
-        let mut raw = Vec::with_capacity(bands * (w * h) as usize * 4);
-        for b in 0..bands {
-            for y in 0..h {
-                for x in 0..w {
-                    let v = (b as f32) * 100.0 + (x as f32) * 2.0 + (y as f32) * 3.0 + 10.0;
-                    raw.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-        }
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox: [-10.0, 40.0, -9.0, 41.0],
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds([-10.0, 40.0, -9.0, 41.0])
+            .build_f32_fn(bands, |b, x, y| {
+                (b as f32) * 100.0 + (x as f32) * 2.0 + (y as f32) * 3.0 + 10.0
+            })
     }
 
     #[tokio::test]

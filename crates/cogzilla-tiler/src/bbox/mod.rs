@@ -537,10 +537,6 @@ mod tests {
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
     use cogzilla_proj::CrsModel;
-    use cogzilla_raster::SampleType;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-    };
 
     use crate::cog::BandRequest;
     use crate::context::TilerContext;
@@ -553,29 +549,9 @@ mod tests {
     };
 
     fn make_f32_ramp_cog(w: u32, h: u32, bbox: [f64; 4]) -> Vec<u8> {
-        let mut raw = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let v = (y * 100 + x) as f32;
-                raw.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .build_f32_fn(1, |_, x, y| (y * 100 + x) as f32)
     }
 
     async fn setup_ramp_cog(

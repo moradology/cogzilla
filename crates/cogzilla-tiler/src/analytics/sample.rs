@@ -747,32 +747,10 @@ pub async fn finish_zarr_profile_bands_json(
 mod tests {
     use super::*;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_raster::SampleType;
-    use cogzilla_tiff::geotiff::{GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
-
     fn make_const_cog(vals_per_band: &[f32], w: u32, h: u32) -> Vec<u8> {
-        let mut raw = Vec::with_capacity(vals_per_band.len() * (w * h) as usize * 4);
-        for &v in vals_per_band {
-            for _ in 0..(w * h) {
-                raw.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox: [-10.0, 40.0, -9.0, 41.0],
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds([-10.0, 40.0, -9.0, 41.0])
+            .build_f32_const(vals_per_band)
     }
 
     #[tokio::test]

@@ -463,28 +463,9 @@ mod tests {
     use cogzilla_zonal::PolygonMask;
 
     fn make_const_cog_bytes(w: u32, h: u32, bbox: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
-        let mut raw = Vec::with_capacity((w * h) as usize * band_vals.len() * 4);
-        for &val in band_vals {
-            for _ in 0..(w * h) {
-                raw.extend_from_slice(&val.to_le_bytes());
-            }
-        }
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .build_f32_const(band_vals)
     }
 
     fn make_split_cog_bytes(

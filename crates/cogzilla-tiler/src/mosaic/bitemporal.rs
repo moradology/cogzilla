@@ -925,28 +925,10 @@ mod tests {
         band_vals: &[f32],
         nodata: Option<f32>,
     ) -> Vec<u8> {
-        let nodata_str = nodata.map(|v| format!("{v}"));
-        let spec = GeoTiffSpec {
-            width,
-            height,
-            bands: band_vals.len() as u16,
-            sample: GeoTiffSample::F32,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata: nodata_str.as_deref(),
-            bbox,
-            epsg: 4326,
-        };
-        write_geotiff(&spec, |buf| {
-            for _ in 0..(width * height) {
-                for &v in band_vals {
-                    buf.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-        })
-        .to_vec()
+        cogzilla_tiff::fixture::GeoTiffBuilder::new(width, height)
+            .bounds(bbox)
+            .nodata(nodata.map(f64::from))
+            .build_f32_const(band_vals)
     }
 
     fn make_default_opts<'a>(expr_raw: &'a str) -> TemporalRasterOpts<'a> {
