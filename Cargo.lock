@@ -740,6 +740,9 @@ dependencies = [
 [[package]]
 name = "cogzilla-raster"
 version = "0.14.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "cogzilla-server"

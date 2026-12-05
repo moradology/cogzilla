@@ -1452,10 +1452,10 @@ mod tests {
         let mut empty = AlignedF32Slab::new_uninit(0);
         assert!(empty.is_empty());
         assert_eq!(empty.len(), 0);
-        assert_eq!(empty.as_slice(), &[]);
-        assert_eq!(empty.as_mut_slice(), &mut []);
-        assert_eq!(&*empty, &[]);
-        assert_eq!(&mut *empty, &mut []);
+        assert_eq!(empty.as_slice(), &[0.0_f32; 0]);
+        assert_eq!(empty.as_mut_slice(), &mut [0.0_f32; 0]);
+        assert_eq!(&*empty, &[0.0_f32; 0]);
+        assert_eq!(&mut *empty, &mut [0.0_f32; 0]);
 
         let empty_filled = AlignedF32Slab::filled(0, 7.0);
         assert!(empty_filled.is_empty());

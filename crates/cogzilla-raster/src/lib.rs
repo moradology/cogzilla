@@ -66,6 +66,8 @@ pub mod datetime;
 pub mod dem;
 pub mod flatbuffers;
 pub mod fs_identity;
+#[cfg(feature = "geojson")]
+pub mod geojson;
 pub mod georef;
 pub mod mercator;
 pub mod pansharpen;

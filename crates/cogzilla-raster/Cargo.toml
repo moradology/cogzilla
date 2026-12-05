@@ -10,5 +10,11 @@ readme = "README.md"
 keywords = ["gis", "geospatial", "raster", "geotiff", "dem"]
 categories = ["science::geo", "data-structures"]
 
+[features]
+geojson = ["dep:serde_json"]
+
+[dependencies]
+serde_json = { workspace = true, optional = true }
+
 [lints]
 workspace = true
