@@ -21,77 +21,20 @@ use hyper::StatusCode;
 /// every pixel has value `fill`, so tile 0 and tile 1 occupy separate blocks and total file
 /// size is > 8 KiB when `tile_size >= 64`.
 fn write_two_tile_geotiff_u8(path: &Path, tile_size: u32, bbox: [f64; 4], fill: u8) -> Vec<u8> {
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+    use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions};
     let width = tile_size * 2;
     let height = tile_size;
-    let tile_bytes = (tile_size as usize) * (tile_size as usize);
-
-    let push_tag = |buf: &mut Vec<u8>, tag: u16, typ: u16, cnt: u32, val: u32| {
-        buf.extend_from_slice(&tag.to_le_bytes());
-        buf.extend_from_slice(&typ.to_le_bytes());
-        buf.extend_from_slice(&cnt.to_le_bytes());
-        buf.extend_from_slice(&val.to_le_bytes());
-    };
-
-    let mut buf = Vec::with_capacity(512 + tile_bytes * 2);
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    buf.extend_from_slice(&8u32.to_le_bytes());
-
-    let n_entries: u16 = 14;
-    let ifd_end = 8u32 + 2 + u32::from(n_entries) * 12 + 4;
-    let offsets_off = ifd_end;
-    let counts_off = offsets_off + 8;
-    let scale_off = counts_off + 8;
-    let tie_off = scale_off + 24;
-    let geokey_off = tie_off + 48;
-    let tile0_off = geokey_off + 32;
-    let tile1_off = tile0_off + tile_bytes as u32;
-
-    buf.extend_from_slice(&n_entries.to_le_bytes());
-    push_tag(&mut buf, 256, 4, 1, width);
-    push_tag(&mut buf, 257, 4, 1, height);
-    push_tag(&mut buf, 258, 3, 1, 8);
-    push_tag(&mut buf, 259, 3, 1, 1); // Uncompressed
-    push_tag(&mut buf, 262, 3, 1, 1); // MinIsBlack
-    push_tag(&mut buf, 277, 3, 1, 1); // SamplesPerPixel = 1
-    push_tag(&mut buf, 284, 3, 1, 1); // Chunky
-    push_tag(&mut buf, 322, 4, 1, tile_size); // TileWidth
-    push_tag(&mut buf, 323, 4, 1, tile_size); // TileLength
-    push_tag(&mut buf, 324, 4, 2, offsets_off); // TileOffsets
-    push_tag(&mut buf, 325, 4, 2, counts_off); // TileByteCounts
-    push_tag(&mut buf, 33550, 12, 3, scale_off); // ModelPixelScale
-    push_tag(&mut buf, 33922, 12, 6, tie_off); // ModelTiepoint
-    push_tag(&mut buf, 34735, 3, 16, geokey_off); // GeoKeyDirectory
-    buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
-
-    // TileOffsets (2 x u32)
-    buf.extend_from_slice(&tile0_off.to_le_bytes());
-    buf.extend_from_slice(&tile1_off.to_le_bytes());
-    // TileByteCounts (2 x u32)
-    buf.extend_from_slice(&(tile_bytes as u32).to_le_bytes());
-    buf.extend_from_slice(&(tile_bytes as u32).to_le_bytes());
-
-    let [minx, miny, maxx, maxy] = bbox;
-    let sx = (maxx - minx) / f64::from(width);
-    let sy = (maxy - miny) / f64::from(height);
-    for v in [sx, sy, 0.0f64] {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for v in [0.0f64, 0.0, 0.0, minx, maxy, 0.0] {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    let geokeys: [u16; 16] = [
-        1, 1, 0, 3, // header: 3 keys
-        1024, 0, 1, 1, // GTModelTypeGeoKey = Projected
-        1025, 0, 1, 1, // GTRasterTypeGeoKey = PixelIsArea
-        3072, 0, 1, 3857, // ProjectedCSTypeGeoKey = EPSG:3857
-    ];
-    for k in geokeys {
-        buf.extend_from_slice(&k.to_le_bytes());
-    }
-
-    assert_eq!(buf.len(), tile0_off as usize);
-    buf.resize(buf.len() + tile_bytes * 2, fill);
+    let buf = GeoTiffBuilder::new(width, height)
+        .bounds(bbox)
+        .epsg(3857)
+        .options(GeoTiffWriteOptions {
+            tile_size: Some(tile_size),
+            ..GeoTiffWriteOptions::default()
+        })
+        .build_raw(1, GeoTiffSample::U8, GeoTiffLayout::Chunky, |dst| {
+            dst.resize((width * height) as usize, fill);
+        });
     std::fs::write(path, &buf).unwrap();
     buf
 }

@@ -53,7 +53,7 @@ pmtiles = ["dep:cogzilla-pmtiles"]
 stac = []
 mosaic = ["stac", "dep:cogzilla-catalog", "parquet"]
 server-compat = ["native-io", "zarr", "pmtiles", "stac", "mosaic"]
-test-util = ["cogzilla-io/test-util"]
+test-util = ["cogzilla-io/test-util", "cogzilla-tiff/test-util"]
 
 [dependencies]
 cogzilla-raster.workspace = true
