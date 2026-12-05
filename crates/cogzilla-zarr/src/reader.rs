@@ -3570,6 +3570,170 @@ struct ChunkBlockDims {
     valid_h: u32,
 }
 
+#[inline(always)]
+fn classify_nodata_single<T: Copy + PartialEq>(
+    nodata_values: &[f64],
+    conv: impl Fn(f64) -> Option<T>,
+) -> (usize, Option<T>) {
+    let mut nd_count = 0usize;
+    let mut nd0 = None;
+    for &v in nodata_values {
+        if let Some(u) = conv(v) {
+            if nd_count == 0 {
+                nd0 = Some(u);
+                nd_count = 1;
+            } else if nd0 != Some(u) {
+                return (2, None);
+            }
+        }
+    }
+    (nd_count, nd0)
+}
+
+#[inline(always)]
+fn collect_unique_nodata<T: Copy + PartialEq>(
+    nodata_values: &[f64],
+    conv: impl Fn(f64) -> Option<T>,
+) -> Vec<T> {
+    let mut out = Vec::new();
+    for &v in nodata_values {
+        if let Some(u) = conv(v)
+            && !out.contains(&u)
+        {
+            out.push(u);
+        }
+    }
+    out
+}
+
+#[inline(always)]
+fn block_stats_from_counts(total: usize, nd_hits: u32, min: f32, max: f32) -> BlockStats {
+    if (nd_hits as usize) == total {
+        BlockStats::ALL_NODATA
+    } else {
+        BlockStats {
+            all_nodata: false,
+            no_nodata: nd_hits == 0,
+            min,
+            max,
+        }
+    }
+}
+
+#[inline(always)]
+fn decode_ne_vec<T, const N: usize>(
+    bytes: &[u8],
+    total: usize,
+    from_ne: impl Fn([u8; N]) -> T,
+) -> Box<[T]> {
+    let mut vals = Vec::with_capacity(total);
+    for &c in bytes[..total * N].as_chunks::<N>().0 {
+        vals.push(from_ne(c));
+    }
+    vals.into_boxed_slice()
+}
+
+#[inline(always)]
+fn fill_f32_masked<const N: usize>(
+    dst: &mut [f32],
+    bytes: &[u8],
+    nd_f32s: &[f32],
+    valid_range: ValidRangeFilter,
+    decode: impl Fn([u8; N]) -> f32,
+) {
+    let total = dst.len();
+    for (d, &c) in dst.iter_mut().zip(bytes[..total * N].as_chunks::<N>().0) {
+        let v = decode(c);
+        *d = if nd_f32s.contains(&v) || valid_range.rejects_f64(f64::from(v)) {
+            f32::NAN
+        } else {
+            v
+        };
+    }
+}
+
+#[inline(always)]
+fn fill_f64_masked<const N: usize>(
+    dst: &mut [f64],
+    bytes: &[u8],
+    nd_f64s: &[f64],
+    valid_range: ValidRangeFilter,
+    decode: impl Fn([u8; N]) -> f64,
+) {
+    let total = dst.len();
+    for (d, &c) in dst.iter_mut().zip(bytes[..total * N].as_chunks::<N>().0) {
+        let v = decode(c);
+        *d = if nd_f64s.contains(&v) || valid_range.rejects_f64(v) {
+            f64::NAN
+        } else {
+            v
+        };
+    }
+}
+
+#[inline(always)]
+fn fill_f64_exact_int_masked<T: Copy + PartialEq>(
+    dst: &mut [f64],
+    bytes: &[u8],
+    nd_ints: &[T],
+    decode: impl Fn([u8; 8]) -> T,
+    rejects: impl Fn(T) -> bool,
+    to_f64: impl Fn(T) -> f64,
+) {
+    let total = dst.len();
+    for (d, &c) in dst.iter_mut().zip(bytes[..total * 8].as_chunks::<8>().0) {
+        let raw = decode(c);
+        *d = if nd_ints.contains(&raw) || rejects(raw) {
+            f64::NAN
+        } else {
+            to_f64(raw)
+        };
+    }
+}
+
+#[inline(always)]
+fn decode_complex_pairs<const N: usize, F: ComplexFloat>(
+    bytes: &[u8],
+    re_dst: &mut [F],
+    im_dst: &mut [F],
+    nodata_values: &[f64],
+    complex_nodata: &[(f64, f64)],
+    check_finite: bool,
+    decode: impl Fn([u8; N]) -> F,
+) {
+    let nd_vals: Vec<F> = nodata_values
+        .iter()
+        .copied()
+        .filter(|v| !v.is_nan())
+        .map(F::from_f64)
+        .collect();
+    let c_nd: Vec<(F, F)> = complex_nodata
+        .iter()
+        .copied()
+        .filter(|&(nr, ni)| !nr.is_nan() && !ni.is_nan())
+        .map(|(nr, ni)| (F::from_f64(nr), F::from_f64(ni)))
+        .collect();
+    let total = re_dst.len();
+    for ((r_slot, i_slot), &[re_b, im_b]) in re_dst
+        .iter_mut()
+        .zip(im_dst.iter_mut())
+        .zip(bytes[..total * N * 2].as_chunks::<N>().0.as_chunks::<2>().0)
+    {
+        let rv = decode(re_b);
+        let iv = decode(im_b);
+        if (check_finite && (!rv.is_finite() || !iv.is_finite()))
+            || nd_vals.iter().any(|&nd| rv == nd && (iv == F::ZERO || iv == nd))
+            || c_nd.iter().any(|&(nr, ni)| rv == nr && iv == ni)
+        {
+            *r_slot = F::NAN;
+            *i_slot = F::NAN;
+        } else {
+            *r_slot = rv;
+            *i_slot = iv;
+        }
+    }
+}
+
 fn bytes_to_exact_int64_block(
     bytes: &[u8],
     dtype: SampleType,
@@ -3585,38 +3749,22 @@ fn bytes_to_exact_int64_block(
     } = dims;
     let total = (tile_w as usize) * (tile_h as usize);
     let data = match dtype {
-        SampleType::Int64 => {
-            let mut vals = Vec::with_capacity(total);
-            for &c in bytes[..total * 8].as_chunks::<8>().0 {
-                vals.push(i64::from_ne_bytes(c));
-            }
-            let nodata = match exact_nodata {
+        SampleType::Int64 => ExactInt64BlockData::I64 {
+            data: decode_ne_vec(bytes, total, i64::from_ne_bytes),
+            nodata: match exact_nodata {
                 Some(ExactInt64NodataList::I64(list)) => list.clone(),
                 _ => Vec::new(),
-            };
-            let nodata_override = nodata_override.and_then(exact_i64_from_f64);
-            ExactInt64BlockData::I64 {
-                data: vals.into_boxed_slice(),
-                nodata,
-                nodata_override,
-            }
-        }
-        SampleType::Uint64 => {
-            let mut vals = Vec::with_capacity(total);
-            for &c in bytes[..total * 8].as_chunks::<8>().0 {
-                vals.push(u64::from_ne_bytes(c));
-            }
-            let nodata = match exact_nodata {
+            },
+            nodata_override: nodata_override.and_then(exact_i64_from_f64),
+        },
+        SampleType::Uint64 => ExactInt64BlockData::U64 {
+            data: decode_ne_vec(bytes, total, u64::from_ne_bytes),
+            nodata: match exact_nodata {
                 Some(ExactInt64NodataList::U64(list)) => list.clone(),
                 _ => Vec::new(),
-            };
-            let nodata_override = nodata_override.and_then(exact_u64_from_f64);
-            ExactInt64BlockData::U64 {
-                data: vals.into_boxed_slice(),
-                nodata,
-                nodata_override,
-            }
-        }
+            },
+            nodata_override: nodata_override.and_then(exact_u64_from_f64),
+        },
         _ => unreachable!("bytes_to_exact_int64_block called for non-int64/uint64 dtype"),
     };
     ExactInt64Block {
@@ -3750,22 +3898,8 @@ fn bytes_to_decoded_band_with_exact_nodata(
 
     match dtype {
         SampleType::Uint8 | SampleType::Bool => {
-            let mut nd_count = 0usize;
-            let mut nd0 = 0u8;
-            for &v in nodata_values {
-                if v.is_finite() && (0.0..=255.0).contains(&v) && v.fract() == 0.0 {
-                    let u = v as u8;
-                    if nd_count == 0 {
-                        nd0 = u;
-                        nd_count = 1;
-                    } else if u != nd0 {
-                        nd_count = 2;
-                        break;
-                    }
-                }
-            }
+            let (nd_count, nd_u8) = classify_nodata_single(nodata_values, u8::from_f64_exact);
             if nd_count <= 1 && !has_range {
-                let nd_u8 = (nd_count == 1).then_some(nd0);
                 let data: Box<[u8]> = bytes[..total].into();
                 let stats = compute_stats_uint(&data, tw, vw, vh, nd_u8);
                 DecodedBand {
@@ -3777,15 +3911,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
             } else {
                 // Multiple distinct u8 nodata sentinels or CF valid_min/valid_max:
                 // promote to `F32` (lossless for u8) with all invalid values masked to `NaN`.
-                let mut nd_u8s: Vec<u8> = Vec::new();
-                for &v in nodata_values {
-                    if v.is_finite() && (0.0..=255.0).contains(&v) && v.fract() == 0.0 {
-                        let u = v as u8;
-                        if !nd_u8s.contains(&u) {
-                            nd_u8s.push(u);
-                        }
-                    }
-                }
+                let nd_u8s = collect_unique_nodata(nodata_values, u8::from_f64_exact);
                 let mut slab = AlignedF32Slab::new_uninit(total);
                 for (d, &b) in slab.as_mut_slice().iter_mut().zip(&bytes[..total]) {
                     *d = if nd_u8s.contains(&b) || valid_range.rejects_f64(f64::from(b)) {
@@ -3804,22 +3930,8 @@ fn bytes_to_decoded_band_with_exact_nodata(
             }
         }
         SampleType::Uint16 => {
-            let mut nd_count = 0usize;
-            let mut nd0 = 0u16;
-            for &v in nodata_values {
-                if v.is_finite() && (0.0..=65535.0).contains(&v) && v.fract() == 0.0 {
-                    let u = v as u16;
-                    if nd_count == 0 {
-                        nd0 = u;
-                        nd_count = 1;
-                    } else if u != nd0 {
-                        nd_count = 2;
-                        break;
-                    }
-                }
-            }
+            let (nd_count, nd_u16) = classify_nodata_single(nodata_values, u16::from_f64_exact);
             if nd_count <= 1 && !has_range {
-                let nd_u16 = (nd_count == 1).then_some(nd0);
                 let mut data = vec![0u16; total].into_boxed_slice();
                 let stats = if full_chunk {
                     match nd_u16 {
@@ -3832,16 +3944,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                                 min_v = min_v.min(v);
                                 max_v = max_v.max(v);
                             }
-                            if total == 0 {
-                                BlockStats::ALL_NODATA
-                            } else {
-                                BlockStats {
-                                    all_nodata: false,
-                                    no_nodata: true,
-                                    min: f32::from(min_v),
-                                    max: f32::from(max_v),
-                                }
-                            }
+                            block_stats_from_counts(total, 0, f32::from(min_v), f32::from(max_v))
                         }
                         Some(nd) => {
                             let mut min_v = u16::MAX;
@@ -3855,16 +3958,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                                 min_v = min_v.min(if is_nd { u16::MAX } else { v });
                                 max_v = max_v.max(if is_nd { 0 } else { v });
                             }
-                            if (nd_hits as usize) == total {
-                                BlockStats::ALL_NODATA
-                            } else {
-                                BlockStats {
-                                    all_nodata: false,
-                                    no_nodata: nd_hits == 0,
-                                    min: f32::from(min_v),
-                                    max: f32::from(max_v),
-                                }
-                            }
+                            block_stats_from_counts(total, nd_hits, f32::from(min_v), f32::from(max_v))
                         }
                     }
                 } else {
@@ -3882,22 +3976,10 @@ fn bytes_to_decoded_band_with_exact_nodata(
             } else {
                 // Multiple distinct u16 nodata sentinels: promote to `F32` (lossless for u16)
                 // with all sentinels masked to `NaN`.
-                let mut nd_u16s: Vec<u16> = Vec::new();
-                for &v in nodata_values {
-                    if v.is_finite() && (0.0..=65535.0).contains(&v) && v.fract() == 0.0 {
-                        let u = v as u16;
-                        if !nd_u16s.contains(&u) {
-                            nd_u16s.push(u);
-                        }
-                    }
-                }
+                let nd_u16s = collect_unique_nodata(nodata_values, u16::from_f64_exact);
                 let mut slab = AlignedF32Slab::new_uninit(total);
-                for (d, chunk) in slab
-                    .as_mut_slice()
-                    .iter_mut()
-                    .zip(bytes[..total * 2].chunks_exact(2))
-                {
-                    let u = u16::from_ne_bytes([chunk[0], chunk[1]]);
+                for (d, &c) in slab.as_mut_slice().iter_mut().zip(bytes[..total * 2].as_chunks::<2>().0) {
+                    let u = u16::from_ne_bytes(c);
                     *d = if nd_u16s.contains(&u) || valid_range.rejects_f64(f64::from(u)) {
                         f32::NAN
                     } else {
@@ -3916,20 +3998,9 @@ fn bytes_to_decoded_band_with_exact_nodata(
         SampleType::Float32 | SampleType::Float16 | SampleType::Int8 | SampleType::Int16 => {
             let mut slab = AlignedF32Slab::new_uninit(total);
             let dst = slab.as_mut_slice();
-            let mut nd_count = 0usize;
-            let mut nd0 = 0.0f32;
-            for &v in nodata_values {
-                if !v.is_nan() {
-                    let vf = v as f32;
-                    if nd_count == 0 {
-                        nd0 = vf;
-                        nd_count = 1;
-                    } else if vf != nd0 {
-                        nd_count = 2;
-                        break;
-                    }
-                }
-            }
+            let (nd_count, nd0_opt) =
+                classify_nodata_single(nodata_values, |v| (!v.is_nan()).then_some(v as f32));
+            let nd0 = nd0_opt.unwrap_or(0.0);
             let stats = match dtype {
                 SampleType::Float32 if full_chunk && nd_count == 0 && !has_range => {
                     let mut min_v = f32::INFINITY;
@@ -3942,16 +4013,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                         min_v = if v < min_v { v } else { min_v };
                         max_v = if v > max_v { v } else { max_v };
                     }
-                    if (nan_hits as usize) == total {
-                        BlockStats::ALL_NODATA
-                    } else {
-                        BlockStats {
-                            all_nodata: false,
-                            no_nodata: nan_hits == 0,
-                            min: min_v,
-                            max: max_v,
-                        }
-                    }
+                    block_stats_from_counts(total, nan_hits, min_v, max_v)
                 }
                 SampleType::Float32 if full_chunk && nd_count == 1 && !has_range => {
                     let mut min_v = f32::INFINITY;
@@ -3966,16 +4028,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                         min_v = if v < min_v { v } else { min_v };
                         max_v = if v > max_v { v } else { max_v };
                     }
-                    if (nd_hits as usize) == total {
-                        BlockStats::ALL_NODATA
-                    } else {
-                        BlockStats {
-                            all_nodata: false,
-                            no_nodata: nd_hits == 0,
-                            min: min_v,
-                            max: max_v,
-                        }
-                    }
+                    block_stats_from_counts(total, nd_hits, min_v, max_v)
                 }
                 SampleType::Int16 if full_chunk && nd_count == 0 && !has_range => {
                     let mut min_v = i16::MAX;
@@ -3986,16 +4039,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                         min_v = min_v.min(raw);
                         max_v = max_v.max(raw);
                     }
-                    if total == 0 {
-                        BlockStats::ALL_NODATA
-                    } else {
-                        BlockStats {
-                            all_nodata: false,
-                            no_nodata: true,
-                            min: f32::from(min_v),
-                            max: f32::from(max_v),
-                        }
-                    }
+                    block_stats_from_counts(total, 0, f32::from(min_v), f32::from(max_v))
                 }
                 SampleType::Int16 if full_chunk && nd_count == 1 && !has_range => {
                     let mut min_v = f32::INFINITY;
@@ -4010,16 +4054,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                         min_v = if out < min_v { out } else { min_v };
                         max_v = if out > max_v { out } else { max_v };
                     }
-                    if (nd_hits as usize) == total {
-                        BlockStats::ALL_NODATA
-                    } else {
-                        BlockStats {
-                            all_nodata: false,
-                            no_nodata: nd_hits == 0,
-                            min: min_v,
-                            max: max_v,
-                        }
-                    }
+                    block_stats_from_counts(total, nd_hits, min_v, max_v)
                 }
                 SampleType::Int8 if full_chunk && nd_count == 0 && !has_range => {
                     let mut min_v = i8::MAX;
@@ -4030,16 +4065,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                         min_v = min_v.min(raw);
                         max_v = max_v.max(raw);
                     }
-                    if total == 0 {
-                        BlockStats::ALL_NODATA
-                    } else {
-                        BlockStats {
-                            all_nodata: false,
-                            no_nodata: true,
-                            min: f32::from(min_v),
-                            max: f32::from(max_v),
-                        }
-                    }
+                    block_stats_from_counts(total, 0, f32::from(min_v), f32::from(max_v))
                 }
                 _ => {
                     let nd_f32s: Vec<f32> = nodata_values
@@ -4050,26 +4076,17 @@ fn bytes_to_decoded_band_with_exact_nodata(
                     match dtype {
                         SampleType::Float32 => {
                             if nd_f32s.is_empty() && !has_range {
-                                for (d, c) in dst.iter_mut().zip(bytes[..total * 4].chunks_exact(4)) {
-                                    *d = f32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+                                for (d, &c) in dst.iter_mut().zip(bytes[..total * 4].as_chunks::<4>().0) {
+                                    *d = f32::from_ne_bytes(c);
                                 }
                             } else if nd_f32s.len() == 1 && !has_range {
                                 let nd = nd_f32s[0];
-                                for (d, c) in dst.iter_mut().zip(bytes[..total * 4].chunks_exact(4)) {
-                                    let v = f32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+                                for (d, &c) in dst.iter_mut().zip(bytes[..total * 4].as_chunks::<4>().0) {
+                                    let v = f32::from_ne_bytes(c);
                                     *d = if v == nd { f32::NAN } else { v };
                                 }
                             } else {
-                                for (d, c) in dst.iter_mut().zip(bytes[..total * 4].chunks_exact(4)) {
-                                    let v = f32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
-                                    *d = if nd_f32s.contains(&v)
-                                        || valid_range.rejects_f64(f64::from(v))
-                                    {
-                                        f32::NAN
-                                    } else {
-                                        v
-                                    };
-                                }
+                                fill_f32_masked(dst, bytes, &nd_f32s, valid_range, f32::from_ne_bytes);
                             }
                         }
                         SampleType::Float16 => {
@@ -4078,40 +4095,19 @@ fn bytes_to_decoded_band_with_exact_nodata(
                                 .filter(|v| !v.is_nan())
                                 .map(|&v| half::f16::from_f64(v).to_f32())
                                 .collect();
-                            for (d, c) in dst.iter_mut().zip(bytes[..total * 2].chunks_exact(2)) {
-                                let v = half::f16::from_bits(u16::from_ne_bytes([c[0], c[1]])).to_f32();
-                                *d = if nd_f16s.contains(&v)
-                                    || valid_range.rejects_f64(f64::from(v))
-                                {
-                                    f32::NAN
-                                } else {
-                                    v
-                                };
-                            }
+                            fill_f32_masked(dst, bytes, &nd_f16s, valid_range, |c: [u8; 2]| {
+                                half::f16::from_bits(u16::from_ne_bytes(c)).to_f32()
+                            });
                         }
                         SampleType::Int8 => {
-                            for (d, &b) in dst.iter_mut().zip(&bytes[..total]) {
-                                let v = (b as i8) as f32;
-                                *d = if nd_f32s.contains(&v)
-                                    || valid_range.rejects_f64(f64::from(v))
-                                {
-                                    f32::NAN
-                                } else {
-                                    v
-                                };
-                            }
+                            fill_f32_masked(dst, bytes, &nd_f32s, valid_range, |c: [u8; 1]| {
+                                (c[0] as i8) as f32
+                            });
                         }
                         SampleType::Int16 => {
-                            for (d, c) in dst.iter_mut().zip(bytes[..total * 2].chunks_exact(2)) {
-                                let v = i16::from_ne_bytes([c[0], c[1]]) as f32;
-                                *d = if nd_f32s.contains(&v)
-                                    || valid_range.rejects_f64(f64::from(v))
-                                {
-                                    f32::NAN
-                                } else {
-                                    v
-                                };
-                            }
+                            fill_f32_masked(dst, bytes, &nd_f32s, valid_range, |c: [u8; 2]| {
+                                i16::from_ne_bytes(c) as f32
+                            });
                         }
                         _ => unreachable!(),
                     }
@@ -4132,57 +4128,19 @@ fn bytes_to_decoded_band_with_exact_nodata(
         | SampleType::Uint64
         | SampleType::Float64 => {
             let mut data = vec![0.0f64; total].into_boxed_slice();
-            let mut nd_count = 0usize;
-            let mut nd0 = 0.0f64;
-            for &v in nodata_values {
-                if !v.is_nan() {
-                    if nd_count == 0 {
-                        nd0 = v;
-                        nd_count = 1;
-                    } else if v != nd0 {
-                        nd_count = 2;
-                        break;
-                    }
-                }
-            }
+            let (nd_count, nd0_opt) =
+                classify_nodata_single(nodata_values, |v| (!v.is_nan()).then_some(v));
+            let nd0 = nd0_opt.unwrap_or(0.0);
             let stats = match dtype {
-                SampleType::Float64 if full_chunk && nd_count == 0 && !has_range => {
+                SampleType::Float64 if full_chunk && nd_count <= 1 && !has_range => {
                     let mut min_v = f64::INFINITY;
                     let mut max_v = f64::NEG_INFINITY;
                     let mut has_nan = false;
                     let mut has_valid = false;
-                    for (d, &c) in data.iter_mut().zip(bytes[..total * 8].as_chunks::<8>().0) {
-                        let v = f64::from_ne_bytes(c);
-                        *d = v;
-                        let is_nan = v.is_nan();
-                        has_nan |= is_nan;
-                        has_valid |= !is_nan;
-                        if v < min_v {
-                            min_v = v;
-                        }
-                        if v > max_v {
-                            max_v = v;
-                        }
-                    }
-                    if !has_valid {
-                        BlockStats::ALL_NODATA
-                    } else {
-                        BlockStats {
-                            all_nodata: false,
-                            no_nodata: !has_nan,
-                            min: min_v as f32,
-                            max: max_v as f32,
-                        }
-                    }
-                }
-                SampleType::Float64 if full_chunk && nd_count == 1 && !has_range => {
-                    let mut min_v = f64::INFINITY;
-                    let mut max_v = f64::NEG_INFINITY;
-                    let mut has_nan = false;
-                    let mut has_valid = false;
+                    let has_nd = nd_count == 1;
                     for (d, &c) in data.iter_mut().zip(bytes[..total * 8].as_chunks::<8>().0) {
                         let raw = f64::from_ne_bytes(c);
-                        let is_nd = (raw == nd0) | raw.is_nan();
+                        let is_nd = raw.is_nan() | (has_nd && raw == nd0);
                         let v = if is_nd { f64::NAN } else { raw };
                         *d = v;
                         has_nan |= is_nd;
@@ -4213,70 +4171,45 @@ fn bytes_to_decoded_band_with_exact_nodata(
                         .collect();
                     match dtype {
                         SampleType::Int32 => {
-                            for (d, c) in data.iter_mut().zip(bytes[..total * 4].chunks_exact(4)) {
-                                let v = i32::from_ne_bytes([c[0], c[1], c[2], c[3]]) as f64;
-                                *d = if nd_f64s.contains(&v) || valid_range.rejects_f64(v) {
-                                    f64::NAN
-                                } else {
-                                    v
-                                };
-                            }
+                            fill_f64_masked(&mut data, bytes, &nd_f64s, valid_range, |c: [u8; 4]| {
+                                i32::from_ne_bytes(c) as f64
+                            });
                         }
                         SampleType::Uint32 => {
-                            for (d, c) in data.iter_mut().zip(bytes[..total * 4].chunks_exact(4)) {
-                                let v = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) as f64;
-                                *d = if nd_f64s.contains(&v) || valid_range.rejects_f64(v) {
-                                    f64::NAN
-                                } else {
-                                    v
-                                };
-                            }
+                            fill_f64_masked(&mut data, bytes, &nd_f64s, valid_range, |c: [u8; 4]| {
+                                u32::from_ne_bytes(c) as f64
+                            });
                         }
                         SampleType::Int64 => {
                             let nd_i64s: Vec<i64> = match exact_int64_nodata {
                                 Some(ExactInt64NodataList::I64(list)) => list.clone(),
-                                _ => nd_f64s
-                                    .iter()
-                                    .copied()
-                                    .filter_map(exact_i64_from_f64)
-                                    .collect(),
+                                _ => nd_f64s.iter().copied().filter_map(exact_i64_from_f64).collect(),
                             };
-                            for (d, &c) in data.iter_mut().zip(bytes[..total * 8].as_chunks::<8>().0) {
-                                let raw = i64::from_ne_bytes(c);
-                                *d = if nd_i64s.contains(&raw) || valid_range.rejects_i64(raw) {
-                                    f64::NAN
-                                } else {
-                                    raw as f64
-                                };
-                            }
+                            fill_f64_exact_int_masked(
+                                &mut data,
+                                bytes,
+                                &nd_i64s,
+                                i64::from_ne_bytes,
+                                |raw| valid_range.rejects_i64(raw),
+                                |raw| raw as f64,
+                            );
                         }
                         SampleType::Uint64 => {
                             let nd_u64s: Vec<u64> = match exact_int64_nodata {
                                 Some(ExactInt64NodataList::U64(list)) => list.clone(),
-                                _ => nd_f64s
-                                    .iter()
-                                    .copied()
-                                    .filter_map(exact_u64_from_f64)
-                                    .collect(),
+                                _ => nd_f64s.iter().copied().filter_map(exact_u64_from_f64).collect(),
                             };
-                            for (d, &c) in data.iter_mut().zip(bytes[..total * 8].as_chunks::<8>().0) {
-                                let raw = u64::from_ne_bytes(c);
-                                *d = if nd_u64s.contains(&raw) || valid_range.rejects_u64(raw) {
-                                    f64::NAN
-                                } else {
-                                    raw as f64
-                                };
-                            }
+                            fill_f64_exact_int_masked(
+                                &mut data,
+                                bytes,
+                                &nd_u64s,
+                                u64::from_ne_bytes,
+                                |raw| valid_range.rejects_u64(raw),
+                                |raw| raw as f64,
+                            );
                         }
                         SampleType::Float64 => {
-                            for (d, &c) in data.iter_mut().zip(bytes[..total * 8].as_chunks::<8>().0) {
-                                let v = f64::from_ne_bytes(c);
-                                *d = if nd_f64s.contains(&v) || valid_range.rejects_f64(v) {
-                                    f64::NAN
-                                } else {
-                                    v
-                                };
-                            }
+                            fill_f64_masked(&mut data, bytes, &nd_f64s, valid_range, f64::from_ne_bytes);
                         }
                         _ => unreachable!(),
                     }
@@ -4293,58 +4226,25 @@ fn bytes_to_decoded_band_with_exact_nodata(
         SampleType::CInt16 | SampleType::CFloat32 => {
             let mut re_slab = AlignedF32Slab::new_uninit(total);
             let mut im_slab = AlignedF32Slab::new_uninit(total);
-            let re_dst = re_slab.as_mut_slice();
-            let im_dst = im_slab.as_mut_slice();
-            let nd_f32s: Vec<f32> = nodata_values
-                .iter()
-                .filter(|v| !v.is_nan())
-                .map(|&v| v as f32)
-                .collect();
             match dtype {
-                SampleType::CFloat32 => {
-                    for ((r_slot, i_slot), c) in re_dst
-                        .iter_mut()
-                        .zip(im_dst.iter_mut())
-                        .zip(bytes[..total * 8].chunks_exact(8))
-                    {
-                        let rv = f32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
-                        let iv = f32::from_ne_bytes([c[4], c[5], c[6], c[7]]);
-                        if !rv.is_finite()
-                            || !iv.is_finite()
-                            || nd_f32s.iter().any(|&nd| rv == nd && (iv == 0.0 || iv == nd))
-                            || complex_nodata.iter().any(|&(nr, ni)| {
-                                !nr.is_nan() && !ni.is_nan() && rv == (nr as f32) && iv == (ni as f32)
-                            })
-                        {
-                            *r_slot = f32::NAN;
-                            *i_slot = f32::NAN;
-                        } else {
-                            *r_slot = rv;
-                            *i_slot = iv;
-                        }
-                    }
-                }
-                SampleType::CInt16 => {
-                    for ((r_slot, i_slot), c) in re_dst
-                        .iter_mut()
-                        .zip(im_dst.iter_mut())
-                        .zip(bytes[..total * 4].chunks_exact(4))
-                    {
-                        let rv = i16::from_ne_bytes([c[0], c[1]]) as f32;
-                        let iv = i16::from_ne_bytes([c[2], c[3]]) as f32;
-                        if nd_f32s.iter().any(|&nd| rv == nd && (iv == 0.0 || iv == nd))
-                            || complex_nodata.iter().any(|&(nr, ni)| {
-                                !nr.is_nan() && !ni.is_nan() && rv == (nr as f32) && iv == (ni as f32)
-                            })
-                        {
-                            *r_slot = f32::NAN;
-                            *i_slot = f32::NAN;
-                        } else {
-                            *r_slot = rv;
-                            *i_slot = iv;
-                        }
-                    }
-                }
+                SampleType::CFloat32 => decode_complex_pairs(
+                    bytes,
+                    re_slab.as_mut_slice(),
+                    im_slab.as_mut_slice(),
+                    nodata_values,
+                    complex_nodata,
+                    true,
+                    f32::from_ne_bytes,
+                ),
+                SampleType::CInt16 => decode_complex_pairs(
+                    bytes,
+                    re_slab.as_mut_slice(),
+                    im_slab.as_mut_slice(),
+                    nodata_values,
+                    complex_nodata,
+                    false,
+                    |c: [u8; 2]| i16::from_ne_bytes(c) as f32,
+                ),
                 _ => unreachable!(),
             }
             let stats = compute_stats_complex(re_slab.as_slice(), im_slab.as_slice(), tw, vw, vh);
@@ -4359,54 +4259,29 @@ fn bytes_to_decoded_band_with_exact_nodata(
             }
         }
         SampleType::CInt32 | SampleType::CFloat64 => {
-            let mut re_vec = Vec::with_capacity(total);
-            let mut im_vec = Vec::with_capacity(total);
-            let nd_f64s: Vec<f64> = nodata_values
-                .iter()
-                .copied()
-                .filter(|v| !v.is_nan())
-                .collect();
+            let mut re = vec![0.0f64; total].into_boxed_slice();
+            let mut im = vec![0.0f64; total].into_boxed_slice();
             match dtype {
-                SampleType::CFloat64 => {
-                    for &[re_b, im_b] in bytes[..total * 16].as_chunks::<8>().0.as_chunks::<2>().0 {
-                        let rv = f64::from_ne_bytes(re_b);
-                        let iv = f64::from_ne_bytes(im_b);
-                        if !rv.is_finite()
-                            || !iv.is_finite()
-                            || nd_f64s.iter().any(|&nd| rv == nd && (iv == 0.0 || iv == nd))
-                            || complex_nodata
-                                .iter()
-                                .any(|&(nr, ni)| !nr.is_nan() && !ni.is_nan() && rv == nr && iv == ni)
-                        {
-                            re_vec.push(f64::NAN);
-                            im_vec.push(f64::NAN);
-                        } else {
-                            re_vec.push(rv);
-                            im_vec.push(iv);
-                        }
-                    }
-                }
-                SampleType::CInt32 => {
-                    for &[re_b, im_b] in bytes[..total * 8].as_chunks::<4>().0.as_chunks::<2>().0 {
-                        let rv = f64::from(i32::from_ne_bytes(re_b));
-                        let iv = f64::from(i32::from_ne_bytes(im_b));
-                        if nd_f64s.iter().any(|&nd| rv == nd && (iv == 0.0 || iv == nd))
-                            || complex_nodata
-                                .iter()
-                                .any(|&(nr, ni)| !nr.is_nan() && !ni.is_nan() && rv == nr && iv == ni)
-                        {
-                            re_vec.push(f64::NAN);
-                            im_vec.push(f64::NAN);
-                        } else {
-                            re_vec.push(rv);
-                            im_vec.push(iv);
-                        }
-                    }
-                }
+                SampleType::CFloat64 => decode_complex_pairs(
+                    bytes,
+                    &mut re,
+                    &mut im,
+                    nodata_values,
+                    complex_nodata,
+                    true,
+                    f64::from_ne_bytes,
+                ),
+                SampleType::CInt32 => decode_complex_pairs(
+                    bytes,
+                    &mut re,
+                    &mut im,
+                    nodata_values,
+                    complex_nodata,
+                    false,
+                    |c: [u8; 4]| f64::from(i32::from_ne_bytes(c)),
+                ),
                 _ => unreachable!(),
             }
-            let re = re_vec.into_boxed_slice();
-            let im = im_vec.into_boxed_slice();
             let stats = compute_stats_complex(&re, &im, tw, vw, vh);
             DecodedBand {
                 data: BandData::ComplexF64 { re, im },
@@ -4425,6 +4300,7 @@ trait CompactUint: Copy + Ord {
     const ZERO: Self;
     const MAX_VAL: Self;
     fn to_f32(self) -> f32;
+    fn from_f64_exact(v: f64) -> Option<Self>;
 }
 
 impl CompactUint for u8 {
@@ -4434,6 +4310,10 @@ impl CompactUint for u8 {
     fn to_f32(self) -> f32 {
         f32::from(self)
     }
+    #[inline(always)]
+    fn from_f64_exact(v: f64) -> Option<Self> {
+        (v.is_finite() && (0.0..=255.0).contains(&v) && v.fract() == 0.0).then_some(v as u8)
+    }
 }
 
 impl CompactUint for u16 {
@@ -4442,6 +4322,10 @@ impl CompactUint for u16 {
     #[inline(always)]
     fn to_f32(self) -> f32 {
         f32::from(self)
+    }
+    #[inline(always)]
+    fn from_f64_exact(v: f64) -> Option<Self> {
+        (v.is_finite() && (0.0..=65535.0).contains(&v) && v.fract() == 0.0).then_some(v as u16)
     }
 }
 
@@ -4531,16 +4415,25 @@ fn compute_stats_f32(data: &[f32], stride: usize, vw: usize, vh: usize) -> Block
 }
 
 trait ComplexFloat: Copy + PartialOrd {
+    const ZERO: Self;
+    const NAN: Self;
     const INF: Self;
     const NEG_INF: Self;
+    fn from_f64(v: f64) -> Self;
     fn is_finite(self) -> bool;
     fn hypot(self, other: Self) -> Self;
     fn to_clamped_f32(self) -> f32;
 }
 
 impl ComplexFloat for f32 {
+    const ZERO: Self = 0.0;
+    const NAN: Self = f32::NAN;
     const INF: Self = f32::INFINITY;
     const NEG_INF: Self = f32::NEG_INFINITY;
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        v as f32
+    }
     #[inline(always)]
     fn is_finite(self) -> bool {
         f32::is_finite(self)
@@ -4556,8 +4449,14 @@ impl ComplexFloat for f32 {
 }
 
 impl ComplexFloat for f64 {
+    const ZERO: Self = 0.0;
+    const NAN: Self = f64::NAN;
     const INF: Self = f64::INFINITY;
     const NEG_INF: Self = f64::NEG_INFINITY;
+    #[inline(always)]
+    fn from_f64(v: f64) -> Self {
+        v
+    }
     #[inline(always)]
     fn is_finite(self) -> bool {
         f64::is_finite(self)
