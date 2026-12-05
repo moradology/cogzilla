@@ -198,8 +198,7 @@ pub(crate) fn prepare_mask_slots_into_lease(
                     u64::MAX,
                 ))
             })?;
-        crate::zarr::zonal::ensure_zarr_lease(budget, req_lease, peak_bytes)
-            .map_err(zarr_err_to_tiler_err)?;
+        crate::work::resize_lease(budget, req_lease, cogzilla_raster::WorkingMemorySite::NativeZonal, peak_bytes)?;
     }
     let geom_kind = zone.geom_kind();
     let total_poly_area_px = zone.total_poly_area_px();

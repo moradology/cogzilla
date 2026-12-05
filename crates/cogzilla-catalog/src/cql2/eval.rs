@@ -111,11 +111,7 @@ impl Cql2Filter {
                 "unsupported filter-lang '{lang}' (expected 'cql2-text' or 'cql2-json')"
             )));
         }
-        let ast = if lang == "cql2-json" {
-            let given: Value = serde_json::from_str(filter)
-                .map_err(|e| CatalogError::InvalidCql2(format!("invalid CQL2 JSON filter: {e}")))?;
-            cql2_text::json_to_json_exact(&given)?
-        } else if filter.trim_start().starts_with('{') {
+        let ast = if lang == "cql2-json" || filter.trim_start().starts_with('{') {
             let given: Value = serde_json::from_str(filter)
                 .map_err(|e| CatalogError::InvalidCql2(format!("invalid CQL2 JSON filter: {e}")))?;
             cql2_text::json_to_json_exact(&given)?
@@ -367,6 +363,22 @@ enum Literal {
     Interval(Option<i128>, Option<i128>),
 }
 
+fn parse_str_ts_interval(s: &str) -> Option<(Option<i128>, Option<i128>)> {
+    let (ns, date_only) = parse_rfc3339_to_utc_ns(s)?;
+    Some((
+        Some(ns),
+        Some(if date_only { ns + NS_PER_DAY - 1 } else { ns }),
+    ))
+}
+
+fn parse_ts_or_date_obj(map: &serde_json::Map<String, Value>) -> Option<i128> {
+    let raw = map
+        .get("timestamp")
+        .or_else(|| map.get("date"))
+        .and_then(Value::as_str)?;
+    parse_rfc3339_to_utc_ns(raw).map(|(ns, _)| ns)
+}
+
 fn parse_literal(v: &Value) -> Option<Literal> {
     match v {
         Value::Null => Some(Literal::Null),
@@ -382,42 +394,28 @@ fn parse_literal(v: &Value) -> Option<Literal> {
         }
         Value::String(s) => Some(Literal::Str(s.clone())),
         Value::Object(map) => {
-            if let Some(ts) = map.get("timestamp").and_then(Value::as_str) {
-                let (ns, _) = parse_rfc3339_to_utc_ns(ts)?;
-                return Some(Literal::TimestampNs(ns));
-            }
-            if let Some(d) = map.get("date").and_then(Value::as_str) {
-                let (ns, _) = parse_rfc3339_to_utc_ns(d)?;
+            if let Some(ns) = parse_ts_or_date_obj(map) {
                 return Some(Literal::TimestampNs(ns));
             }
             if let Some(ends) = map.get("interval").and_then(Value::as_array)
                 && ends.len() == 2
             {
                 let parse_side = |item: &Value, is_upper: bool| -> Option<Option<i128>> {
-                    match item {
-                        Value::String(s) if s == ".." => Some(None),
-                        Value::String(s) => {
-                            let (ns, date_only) = parse_rfc3339_to_utc_ns(s)?;
-                            Some(Some(if is_upper && date_only {
-                                ns + NS_PER_DAY - 1
-                            } else {
-                                ns
-                            }))
-                        }
-                        Value::Object(m) => {
-                            let raw = m
-                                .get("timestamp")
-                                .or_else(|| m.get("date"))
-                                .and_then(Value::as_str)?;
-                            let (ns, date_only) = parse_rfc3339_to_utc_ns(raw)?;
-                            Some(Some(if is_upper && date_only {
-                                ns + NS_PER_DAY - 1
-                            } else {
-                                ns
-                            }))
-                        }
-                        _ => None,
-                    }
+                    let raw = match item {
+                        Value::String(s) if s == ".." => return Some(None),
+                        Value::String(s) => s.as_str(),
+                        Value::Object(m) => m
+                            .get("timestamp")
+                            .or_else(|| m.get("date"))
+                            .and_then(Value::as_str)?,
+                        _ => return None,
+                    };
+                    let (ns, date_only) = parse_rfc3339_to_utc_ns(raw)?;
+                    Some(Some(if is_upper && date_only {
+                        ns + NS_PER_DAY - 1
+                    } else {
+                        ns
+                    }))
                 };
                 return Some(Literal::Interval(
                     parse_side(&ends[0], false)?,
@@ -434,13 +432,7 @@ fn literal_to_ts_interval(lit: &Literal) -> Option<(Option<i128>, Option<i128>)>
     match lit {
         Literal::TimestampNs(ns) => Some((Some(*ns), Some(*ns))),
         Literal::Interval(a, b) => Some((*a, *b)),
-        Literal::Str(s) => {
-            let (ns, date_only) = parse_rfc3339_to_utc_ns(s)?;
-            Some((
-                Some(ns),
-                Some(if date_only { ns + NS_PER_DAY - 1 } else { ns }),
-            ))
-        }
+        Literal::Str(s) => parse_str_ts_interval(s),
         _ => None,
     }
 }
@@ -647,6 +639,20 @@ where
     }
 }
 
+#[inline]
+fn cmp_op_matches(op: &str, ord: std::cmp::Ordering) -> Option<bool> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    Some(match op {
+        "=" => ord == Equal,
+        "<>" => ord != Equal,
+        "<" => ord == Less,
+        "<=" => ord != Greater,
+        ">" => ord == Greater,
+        ">=" => ord != Less,
+        _ => return None,
+    })
+}
+
 fn eval_str_values_cmp(op: &str, vals: &[String], c: &str, no_nulls: bool) -> TriBool {
     if vals.is_empty() {
         return TriBool::Unknown;
@@ -654,25 +660,13 @@ fn eval_str_values_cmp(op: &str, vals: &[String], c: &str, no_nulls: bool) -> Tr
     let mut any_true = false;
     let mut all_true = true;
     for v in vals {
-        let hit = match op {
-            "=" => v == c,
-            "<>" => v != c,
-            "<" => v.as_str() < c,
-            "<=" => v.as_str() <= c,
-            ">" => v.as_str() > c,
-            ">=" => v.as_str() >= c,
-            _ => return TriBool::Unknown,
+        let Some(hit) = cmp_op_matches(op, v.as_str().cmp(c)) else {
+            return TriBool::Unknown;
         };
         any_true |= hit;
         all_true &= hit;
     }
-    if !any_true {
-        TriBool::False
-    } else if all_true && no_nulls {
-        TriBool::True
-    } else {
-        TriBool::Unknown
-    }
+    tri_from_bounds(!any_true, all_true, no_nulls)
 }
 
 /// Exact mathematical comparison of an `i128` against a finite `f64` without rounding `i` to `f64`.
@@ -729,6 +723,17 @@ fn interval_cmp_ord<T: Ord + Copy>(op: &str, bmin: T, bmax: T, c: T, no_nulls: b
     interval_cmp_asym(op, bmin.cmp(&c), bmax.cmp(&c), bmin == bmax, no_nulls)
 }
 
+#[inline]
+fn tri_from_bounds(def_false: bool, def_true: bool, no_nulls: bool) -> TriBool {
+    if def_false {
+        TriBool::False
+    } else if no_nulls && def_true {
+        TriBool::True
+    } else {
+        TriBool::Unknown
+    }
+}
+
 fn interval_cmp_asym(
     op: &str,
     min_vs_c: std::cmp::Ordering,
@@ -738,64 +743,26 @@ fn interval_cmp_asym(
 ) -> TriBool {
     use std::cmp::Ordering::{Equal, Greater, Less};
     match op {
-        "=" => {
-            if min_vs_c == Greater || max_vs_c == Less {
-                TriBool::False
-            } else if no_nulls && single_point && min_vs_c == Equal {
-                TriBool::True
-            } else {
-                TriBool::Unknown
-            }
-        }
+        "=" => tri_from_bounds(
+            min_vs_c == Greater || max_vs_c == Less,
+            single_point && min_vs_c == Equal,
+            no_nulls,
+        ),
         "<>" => {
-            if single_point && min_vs_c == Equal {
-                if no_nulls {
-                    TriBool::False
-                } else {
-                    TriBool::Unknown
-                }
-            } else if no_nulls && (min_vs_c == Greater || max_vs_c == Less) {
-                TriBool::True
-            } else {
+            if !no_nulls {
                 TriBool::Unknown
-            }
-        }
-        "<" => {
-            if min_vs_c != Less {
+            } else if single_point && min_vs_c == Equal {
                 TriBool::False
-            } else if no_nulls && max_vs_c == Less {
+            } else if min_vs_c == Greater || max_vs_c == Less {
                 TriBool::True
             } else {
                 TriBool::Unknown
             }
         }
-        "<=" => {
-            if min_vs_c == Greater {
-                TriBool::False
-            } else if no_nulls && max_vs_c != Greater {
-                TriBool::True
-            } else {
-                TriBool::Unknown
-            }
-        }
-        ">" => {
-            if max_vs_c != Greater {
-                TriBool::False
-            } else if no_nulls && min_vs_c == Greater {
-                TriBool::True
-            } else {
-                TriBool::Unknown
-            }
-        }
-        ">=" => {
-            if max_vs_c == Less {
-                TriBool::False
-            } else if no_nulls && min_vs_c != Less {
-                TriBool::True
-            } else {
-                TriBool::Unknown
-            }
-        }
+        "<" => tri_from_bounds(min_vs_c != Less, max_vs_c == Less, no_nulls),
+        "<=" => tri_from_bounds(min_vs_c == Greater, max_vs_c != Greater, no_nulls),
+        ">" => tri_from_bounds(max_vs_c != Greater, min_vs_c == Greater, no_nulls),
+        ">=" => tri_from_bounds(max_vs_c == Less, min_vs_c != Less, no_nulls),
         _ => TriBool::Unknown,
     }
 }
@@ -831,56 +798,22 @@ where
     };
 
     match op {
-        "t_after" => {
-            let Some(hi) = t1 else {
-                return TriBool::False;
-            };
-            if bmax <= hi {
-                TriBool::False
-            } else if no_nulls && bmin > hi {
-                TriBool::True
-            } else {
-                TriBool::Unknown
-            }
-        }
-        "t_before" => {
-            let Some(lo) = t0 else {
-                return TriBool::False;
-            };
-            if bmin >= lo {
-                TriBool::False
-            } else if no_nulls && bmax < lo {
-                TriBool::True
-            } else {
-                TriBool::Unknown
-            }
-        }
-        "t_during" | "t_intersects" => {
-            if let Some(lo) = t0
-                && bmax < lo
-            {
-                return TriBool::False;
-            }
-            if let Some(hi) = t1
-                && bmin > hi
-            {
-                return TriBool::False;
-            }
-            if no_nulls && t0.is_none_or(|lo| bmin >= lo) && t1.is_none_or(|hi| bmax <= hi) {
-                TriBool::True
-            } else {
-                TriBool::Unknown
-            }
-        }
-        "t_disjoint" => {
-            if no_nulls && (t0.is_some_and(|lo| bmax < lo) || t1.is_some_and(|hi| bmin > hi)) {
-                TriBool::True
-            } else if t0.is_none_or(|lo| bmin >= lo) && t1.is_none_or(|hi| bmax <= hi) {
-                TriBool::False
-            } else {
-                TriBool::Unknown
-            }
-        }
+        "t_after" => t1.map_or(TriBool::False, |hi| {
+            tri_from_bounds(bmax <= hi, bmin > hi, no_nulls)
+        }),
+        "t_before" => t0.map_or(TriBool::False, |lo| {
+            tri_from_bounds(bmin >= lo, bmax < lo, no_nulls)
+        }),
+        "t_during" | "t_intersects" => tri_from_bounds(
+            t0.is_some_and(|lo| bmax < lo) || t1.is_some_and(|hi| bmin > hi),
+            t0.is_none_or(|lo| bmin >= lo) && t1.is_none_or(|hi| bmax <= hi),
+            no_nulls,
+        ),
+        "t_disjoint" => tri_from_bounds(
+            t0.is_none_or(|lo| bmin >= lo) && t1.is_none_or(|hi| bmax <= hi),
+            t0.is_some_and(|lo| bmax < lo) || t1.is_some_and(|hi| bmin > hi),
+            no_nulls,
+        ),
         "t_equals" => match (t0, t1) {
             (Some(lo), Some(hi)) if lo == hi => interval_cmp_ord("=", bmin, bmax, lo, no_nulls),
             _ => TriBool::Unknown,
@@ -924,10 +857,7 @@ where
             Some(_) => TriBool::False,
         },
         "=" | "<>" | "<" | "<=" | ">" | ">=" if args.len() == 2 => {
-            let Some(lv) = eval_expr_row(&args[0], lookup) else {
-                return TriBool::Unknown;
-            };
-            let Some(rv) = eval_expr_row(&args[1], lookup) else {
+            let (Some(lv), Some(rv)) = (eval_expr_row(&args[0], lookup), eval_expr_row(&args[1], lookup)) else {
                 return TriBool::Unknown;
             };
             if matches!(lv, EvalValue::Null) || matches!(rv, EvalValue::Null) {
@@ -936,13 +866,11 @@ where
             compare_eval_values(op, &lv, &rv)
         }
         "between" if args.len() == 3 => {
-            let Some(xv) = eval_expr_row(&args[0], lookup) else {
-                return TriBool::Unknown;
-            };
-            let Some(lo) = eval_expr_row(&args[1], lookup) else {
-                return TriBool::Unknown;
-            };
-            let Some(hi) = eval_expr_row(&args[2], lookup) else {
+            let (Some(xv), Some(lo), Some(hi)) = (
+                eval_expr_row(&args[0], lookup),
+                eval_expr_row(&args[1], lookup),
+                eval_expr_row(&args[2], lookup),
+            ) else {
                 return TriBool::Unknown;
             };
             if matches!(xv, EvalValue::Null)
@@ -1054,12 +982,7 @@ where
             if let Some(prop) = obj.get("property").and_then(Value::as_str) {
                 return Some(lookup(prop).map_or(EvalValue::Null, EvalValue::from));
             }
-            if let Some(ts) = obj.get("timestamp").and_then(Value::as_str) {
-                let (ns, _) = parse_rfc3339_to_utc_ns(ts)?;
-                return Some(EvalValue::TimestampNs(ns));
-            }
-            if let Some(d) = obj.get("date").and_then(Value::as_str) {
-                let (ns, _) = parse_rfc3339_to_utc_ns(d)?;
+            if let Some(ns) = parse_ts_or_date_obj(obj) {
                 return Some(EvalValue::TimestampNs(ns));
             }
             if let Some(op) = obj.get("op").and_then(Value::as_str)
@@ -1069,85 +992,47 @@ where
                     let lv = eval_expr_row(&args[0], lookup)?;
                     let rv = eval_expr_row(&args[1], lookup)?;
                     if let (EvalValue::Int(a), EvalValue::Int(b)) = (&lv, &rv) {
-                        match op {
-                            "+" => {
-                                if let Some(v) = a.checked_add(*b) {
-                                    return Some(EvalValue::Int(v));
-                                }
-                            }
-                            "-" => {
-                                if let Some(v) = a.checked_sub(*b) {
-                                    return Some(EvalValue::Int(v));
-                                }
-                            }
-                            "*" => {
-                                if let Some(v) = a.checked_mul(*b) {
-                                    return Some(EvalValue::Int(v));
-                                }
-                            }
-                            "%" => {
-                                if *b == 0 {
-                                    return None;
-                                }
-                                if let Some(v) = a.checked_rem(*b) {
-                                    return Some(EvalValue::Int(v));
-                                }
-                            }
-                            "div" => {
-                                if *b == 0 {
-                                    return None;
-                                }
-                                if let Some(v) = a.checked_div(*b) {
-                                    return Some(EvalValue::Int(v));
-                                }
-                            }
-                            _ => {}
+                        if matches!(op, "%" | "div") && *b == 0 {
+                            return None;
+                        }
+                        let int_res = match op {
+                            "+" => a.checked_add(*b),
+                            "-" => a.checked_sub(*b),
+                            "*" => a.checked_mul(*b),
+                            "%" => a.checked_rem(*b),
+                            "div" => a.checked_div(*b),
+                            _ => None,
+                        };
+                        if let Some(v) = int_res {
+                            return Some(EvalValue::Int(v));
                         }
                     }
-                    let a = eval_as_f64(&lv)?;
-                    let b = eval_as_f64(&rv)?;
+                    let (a, b) = (eval_as_f64(&lv)?, eval_as_f64(&rv)?);
+                    if matches!(op, "/" | "%" | "div") && b == 0.0 {
+                        return None;
+                    }
                     let out = match op {
                         "+" => a + b,
                         "-" => a - b,
                         "*" => a * b,
-                        "/" => {
-                            if b == 0.0 {
-                                return None;
-                            }
-                            a / b
-                        }
-                        "%" => {
-                            if b == 0.0 {
-                                return None;
-                            }
-                            a % b
-                        }
-                        "div" => {
-                            if b == 0.0 {
-                                return None;
-                            }
-                            (a / b).trunc()
-                        }
+                        "/" => a / b,
+                        "%" => a % b,
+                        "div" => (a / b).trunc(),
                         "^" => a.powf(b),
                         _ => return None,
                     };
                     return out.is_finite().then_some(EvalValue::Float(out));
                 }
-                if op == "casei" && args.len() == 1 {
-                    let s = match eval_expr_row(&args[0], lookup)? {
-                        EvalValue::Str(s) => s,
-                        EvalValue::Null => return Some(EvalValue::Null),
-                        _ => return None,
+                if matches!(op, "casei" | "accenti") && args.len() == 1 {
+                    return match eval_expr_row(&args[0], lookup)? {
+                        EvalValue::Str(s) => Some(EvalValue::Str(if op == "casei" {
+                            s.to_lowercase()
+                        } else {
+                            fold_accents(&s)
+                        })),
+                        EvalValue::Null => Some(EvalValue::Null),
+                        _ => None,
                     };
-                    return Some(EvalValue::Str(s.to_lowercase()));
-                }
-                if op == "accenti" && args.len() == 1 {
-                    let s = match eval_expr_row(&args[0], lookup)? {
-                        EvalValue::Str(s) => s,
-                        EvalValue::Null => return Some(EvalValue::Null),
-                        _ => return None,
-                    };
-                    return Some(EvalValue::Str(fold_accents(&s)));
                 }
             }
             None
@@ -1182,17 +1067,8 @@ fn compare_eval_values(op: &str, a: &EvalValue, b: &EvalValue) -> TriBool {
         }
         _ => None,
     };
-    let Some(ord) = ord else {
+    let Some(hit) = ord.and_then(|o| cmp_op_matches(op, o)) else {
         return TriBool::Unknown;
-    };
-    let hit = match op {
-        "=" => ord == Ordering::Equal,
-        "<>" => ord != Ordering::Equal,
-        "<" => ord == Ordering::Less,
-        "<=" => ord != Ordering::Greater,
-        ">" => ord == Ordering::Greater,
-        ">=" => ord != Ordering::Less,
-        _ => return TriBool::Unknown,
     };
     if hit { TriBool::True } else { TriBool::False }
 }
@@ -1226,48 +1102,26 @@ where
         }
         match eval_expr_row(v, lookup)? {
             EvalValue::TimestampNs(ns) => Some((Some(ns), Some(ns))),
-            EvalValue::Str(s) => {
-                let (ns, date_only) = parse_rfc3339_to_utc_ns(&s)?;
-                Some((
-                    Some(ns),
-                    Some(if date_only { ns + NS_PER_DAY - 1 } else { ns }),
-                ))
-            }
-            EvalValue::Null => None,
+            EvalValue::Str(s) => parse_str_ts_interval(&s),
             _ => None,
         }
     };
     let (Some((a0, a1)), Some((b0, b1))) = (parse_arg(left), parse_arg(right)) else {
         return TriBool::Unknown;
     };
+    let enclosed = |inner: (Option<i128>, Option<i128>), outer: (Option<i128>, Option<i128>)| {
+        outer.0.is_none_or(|os| inner.0.is_some_and(|is| is >= os))
+            && outer.1.is_none_or(|oe| inner.1.is_some_and(|ie| ie <= oe))
+    };
+    let is_disjoint = matches!((a1, b0), (Some(ae), Some(bs)) if ae < bs)
+        || matches!((a0, b1), (Some(as_), Some(be)) if as_ > be);
     let matched = match op {
         "t_after" => matches!((a0, b1), (Some(s), Some(e)) if s > e),
         "t_before" => matches!((a1, b0), (Some(e), Some(s)) if e < s),
-        "t_during" => {
-            let lo_ok = b0.is_none_or(|bs| a0.is_some_and(|as_| as_ >= bs));
-            let hi_ok = b1.is_none_or(|be| a1.is_some_and(|ae| ae <= be));
-            lo_ok && hi_ok
-        }
-        "t_contains" => {
-            let lo_ok = a0.is_none_or(|as_| b0.is_some_and(|bs| bs >= as_));
-            let hi_ok = a1.is_none_or(|ae| b1.is_some_and(|be| be <= ae));
-            lo_ok && hi_ok
-        }
-        "t_intersects" => {
-            let not_before = match (a1, b0) {
-                (Some(ae), Some(bs)) => ae >= bs,
-                _ => true,
-            };
-            let not_after = match (a0, b1) {
-                (Some(as_), Some(be)) => as_ <= be,
-                _ => true,
-            };
-            not_before && not_after
-        }
-        "t_disjoint" => {
-            matches!((a1, b0), (Some(ae), Some(bs)) if ae < bs)
-                || matches!((a0, b1), (Some(as_), Some(be)) if as_ > be)
-        }
+        "t_during" => enclosed((a0, a1), (b0, b1)),
+        "t_contains" => enclosed((b0, b1), (a0, a1)),
+        "t_intersects" => !is_disjoint,
+        "t_disjoint" => is_disjoint,
         "t_equals" => a0 == b0 && a1 == b1,
         "t_meets" => matches!((a1, b0), (Some(ae), Some(bs)) if ae == bs),
         "t_metBy" => matches!((a0, b1), (Some(as_), Some(be)) if as_ == be),

@@ -25,6 +25,56 @@ use super::{
     OpenedPartition, PartitionSource, QUERY_CACHE_CAP,
 };
 
+type ScannedRow = (Option<i128>, CatalogScene, Option<Vec<Polygon>>);
+
+struct SceneCollector {
+    scenes: Vec<CatalogScene>,
+    cover: Option<Coverage>,
+    contributing: usize,
+    redundant: usize,
+    max_redundant: usize,
+    scan_limit: usize,
+}
+
+impl SceneCollector {
+    fn new(cover: Option<Coverage>, scan_limit: usize) -> Self {
+        let max_redundant = if scan_limit <= 1 {
+            0
+        } else {
+            (scan_limit / 10).clamp(4, 16).min(scan_limit - 1)
+        };
+        Self {
+            scenes: Vec::new(),
+            cover,
+            contributing: 0,
+            redundant: 0,
+            max_redundant,
+            scan_limit,
+        }
+    }
+
+    /// Push a scene, applying optional polygon-coverage pruning. Returns `true` when the scan
+    /// limit or full coverage has been reached and the caller should stop early.
+    fn push(&mut self, scene: CatalogScene, polys_opt: Option<&[Polygon]>) -> bool {
+        if let (Some(cov), Some(polys)) = (self.cover.as_mut(), polys_opt) {
+            // Keep a bounded ordered prefix of redundant scenes (so a nodata hole in `A` can still
+            // be filled by `B` before `C`), without letting deep stacks of edge-overlapping scenes
+            // starve `scan_limit` and drop the full-tile scene `C`.
+            if cov.add(polys) > 0 {
+                self.contributing += 1;
+                self.scenes.push(scene);
+            } else if self.redundant < self.max_redundant {
+                self.redundant += 1;
+                self.scenes.push(scene);
+            }
+            cov.is_full() || self.contributing >= self.scan_limit
+        } else {
+            self.scenes.push(scene);
+            self.scenes.len() >= self.scan_limit
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RowGroupScanParams<'a> {
     wgs84_bbox: [f64; 4],
@@ -268,7 +318,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             return Ok(Vec::new());
         }
 
-        let mut cover = if allow_coverage_pruning {
+        let cover = if allow_coverage_pruning {
             let tile_poly: Polygon = vec![vec![
                 [west, south],
                 [east, south],
@@ -281,142 +331,56 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             None
         };
         let use_early_exit = allow_coverage_pruning && !eff_sort_by_datetime && cover.is_some();
-
-        let mut collected: Vec<(Option<i128>, CatalogScene, Option<Vec<Polygon>>)> = Vec::new();
-        let mut scenes_fast: Vec<CatalogScene> = Vec::new();
-
         let extra_props: Vec<String> = cql_filter
             .as_ref()
             .map(|f| f.referenced_properties().to_vec())
             .unwrap_or_default();
+        let scan_params = RowGroupScanParams {
+            wgs84_bbox,
+            dt_range,
+            collections: &eff_collections,
+            cql_filter: cql_filter.as_ref(),
+            extra_props: &extra_props,
+            wanted_assets: &eff_assets,
+            need_datetime: eff_sort_by_datetime,
+        };
 
+        let mut collector = SceneCollector::new(cover, eff_scan_limit);
         if use_early_exit {
-            let mut contributing: usize = 0;
-            let mut redundant: usize = 0;
-            let max_redundant: usize = if eff_scan_limit <= 1 {
-                0
-            } else {
-                (eff_scan_limit / 10).clamp(4, 16).min(eff_scan_limit - 1)
-            };
             // Scan surviving partitions in controlled waves so full coverage exits before opening
             // remaining partition footers.
             let mut offset = 0usize;
             let mut batch_size = 1usize;
-            'part_waves: while offset < surviving_parts.len() {
+            while offset < surviving_parts.len() {
                 let end = (offset + batch_size).min(surviving_parts.len());
                 let wave =
                     open_partitions_bounded(self, &epoch, &surviving_parts[offset..end]).await?;
                 offset = end;
                 batch_size = MAX_CONCURRENT_FOOTER_OPENS;
-
-                for (part_idx, part) in wave {
-                    if part.bounds_wgs84.can_prune_for_query(wgs84_bbox) {
-                        continue;
-                    }
-                    let rg_indices = surviving_rgs_in_partition(
-                        &part,
-                        wgs84_bbox,
-                        dt_range,
-                        &eff_collections,
-                        cql_filter.as_ref(),
-                    );
-                    for rg_idx in rg_indices {
-                        let rows = self
-                            .scan_row_group(
-                                &epoch,
-                                part_idx,
-                                &part,
-                                rg_idx,
-                                RowGroupScanParams {
-                                    wgs84_bbox,
-                                    dt_range,
-                                    collections: &eff_collections,
-                                    cql_filter: cql_filter.as_ref(),
-                                    extra_props: &extra_props,
-                                    wanted_assets: &eff_assets,
-                                    need_datetime: eff_sort_by_datetime,
-                                },
-                            )
-                            .await?;
-                        for (_, scene, polys_opt) in rows {
-                            if let (Some(cov), Some(polys)) = (cover.as_mut(), polys_opt.as_ref()) {
-                                // Keep a bounded ordered prefix of redundant scenes (so a nodata
-                                // hole in `A` can still be filled by `B` before `C`), without
-                                // letting deep stacks of edge-overlapping scenes starve
-                                // `eff_scan_limit` and drop the full-tile scene `C`.
-                                let newly_covered = cov.add(polys);
-                                if newly_covered > 0 {
-                                    contributing += 1;
-                                    scenes_fast.push(scene);
-                                } else if redundant < max_redundant {
-                                    redundant += 1;
-                                    scenes_fast.push(scene);
-                                }
-                                if cov.is_full() || contributing >= eff_scan_limit {
-                                    break 'part_waves;
-                                }
-                            } else {
-                                scenes_fast.push(scene);
-                                if scenes_fast.len() >= eff_scan_limit {
-                                    break 'part_waves;
-                                }
-                            }
-                        }
-                    }
+                if self
+                    .scan_partition_wave(&epoch, wave, scan_params, |rows| {
+                        rows.into_iter()
+                            .any(|(_, scene, polys)| collector.push(scene, polys.as_deref()))
+                    })
+                    .await?
+                {
+                    break;
                 }
             }
-            if Arc::ptr_eq(&self.current_epoch(), &epoch) {
-                epoch
-                    .query_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key, scenes_fast.clone());
-            }
-            return Ok(scenes_fast);
-        }
-
-        // Non-early-exit / sorted path: open surviving partition footers concurrently (bounded)
-        let opened_parts = open_partitions_bounded(self, &epoch, &surviving_parts).await?;
-        if eff_sort_by_datetime {
-            // Bounded top-K heap over ALL matching rows across every surviving partition/row-group
-            // so the newest scene is never missed regardless of row order.
-            let heap_cap = if cover.is_some() {
-                eff_scan_limit.saturating_mul(4).max(eff_scan_limit)
-            } else {
-                eff_scan_limit
-            };
-            let mut top_k: BinaryHeap<SortedSceneCandidate> = BinaryHeap::with_capacity(heap_cap);
-            let mut seq: usize = 0;
-
-            for (part_idx, part) in opened_parts {
-                if part.bounds_wgs84.can_prune_for_query(wgs84_bbox) {
-                    continue;
-                }
-                let rg_indices = surviving_rgs_in_partition(
-                    &part,
-                    wgs84_bbox,
-                    dt_range,
-                    &eff_collections,
-                    cql_filter.as_ref(),
-                );
-                for rg_idx in rg_indices {
-                    let rows = self
-                        .scan_row_group(
-                            &epoch,
-                            part_idx,
-                            &part,
-                            rg_idx,
-                            RowGroupScanParams {
-                                wgs84_bbox,
-                                dt_range,
-                                collections: &eff_collections,
-                                cql_filter: cql_filter.as_ref(),
-                                extra_props: &extra_props,
-                                wanted_assets: &eff_assets,
-                                need_datetime: true,
-                            },
-                        )
-                        .await?;
+        } else {
+            // Non-early-exit / sorted path: open surviving partition footers concurrently (bounded)
+            let opened_parts = open_partitions_bounded(self, &epoch, &surviving_parts).await?;
+            let collected: Vec<ScannedRow> = if eff_sort_by_datetime {
+                // Bounded top-K heap over ALL matching rows across every surviving partition/row-group
+                // so the newest scene is never missed regardless of row order.
+                let heap_cap = if collector.cover.is_some() {
+                    eff_scan_limit.saturating_mul(4).max(eff_scan_limit)
+                } else {
+                    eff_scan_limit
+                };
+                let mut top_k: BinaryHeap<SortedSceneCandidate> = BinaryHeap::with_capacity(heap_cap);
+                let mut seq: usize = 0;
+                self.scan_partition_wave(&epoch, opened_parts, scan_params, |rows| {
                     for (ts_ns, scene, polys) in rows {
                         let cand = SortedSceneCandidate {
                             ts_ns,
@@ -433,82 +397,36 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                             *worst = cand;
                         }
                     }
-                }
-            }
-
-            collected = top_k
-                .into_sorted_vec()
-                .into_iter()
-                .map(|c| (c.ts_ns, c.scene, c.polys))
-                .collect();
-        } else {
-            'unsorted: for (part_idx, part) in opened_parts {
-                if part.bounds_wgs84.can_prune_for_query(wgs84_bbox) {
-                    continue;
-                }
-                let rg_indices = surviving_rgs_in_partition(
-                    &part,
-                    wgs84_bbox,
-                    dt_range,
-                    &eff_collections,
-                    cql_filter.as_ref(),
-                );
-                for rg_idx in rg_indices {
-                    let rows = self
-                        .scan_row_group(
-                            &epoch,
-                            part_idx,
-                            &part,
-                            rg_idx,
-                            RowGroupScanParams {
-                                wgs84_bbox,
-                                dt_range,
-                                collections: &eff_collections,
-                                cql_filter: cql_filter.as_ref(),
-                                extra_props: &extra_props,
-                                wanted_assets: &eff_assets,
-                                need_datetime: false,
-                            },
-                        )
-                        .await?;
+                    false
+                })
+                .await?;
+                top_k
+                    .into_sorted_vec()
+                    .into_iter()
+                    .map(|c| (c.ts_ns, c.scene, c.polys))
+                    .collect()
+            } else {
+                let mut collected = Vec::new();
+                self.scan_partition_wave(&epoch, opened_parts, scan_params, |rows| {
                     for row in rows {
                         collected.push(row);
                         if collected.len() >= eff_scan_limit {
-                            break 'unsorted;
+                            return true;
                         }
                     }
+                    false
+                })
+                .await?;
+                collected
+            };
+            for (_, scene, polys) in collected {
+                if collector.push(scene, polys.as_deref()) {
+                    break;
                 }
             }
         }
 
-        let mut out = Vec::new();
-        let mut contributing: usize = 0;
-        let mut redundant: usize = 0;
-        let max_redundant: usize = if eff_scan_limit <= 1 {
-            0
-        } else {
-            (eff_scan_limit / 10).clamp(4, 16).min(eff_scan_limit - 1)
-        };
-        for (_, scene, polys_opt) in collected {
-            if let (Some(cov), Some(polys)) = (cover.as_mut(), polys_opt.as_ref()) {
-                let newly_covered = cov.add(polys);
-                if newly_covered > 0 {
-                    contributing += 1;
-                    out.push(scene);
-                } else if redundant < max_redundant {
-                    redundant += 1;
-                    out.push(scene);
-                }
-                if cov.is_full() || contributing >= eff_scan_limit {
-                    break;
-                }
-            } else {
-                out.push(scene);
-                if out.len() >= eff_scan_limit {
-                    break;
-                }
-            }
-        }
+        let out = collector.scenes;
         if Arc::ptr_eq(&self.current_epoch(), &epoch) {
             epoch
                 .query_cache
@@ -519,6 +437,36 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         Ok(out)
     }
 
+    async fn scan_partition_wave(
+        &self,
+        epoch: &Arc<CatalogEpochState>,
+        parts: Vec<(usize, Arc<OpenedPartition>)>,
+        params: RowGroupScanParams<'_>,
+        mut on_rows: impl FnMut(Vec<ScannedRow>) -> bool,
+    ) -> Result<bool, CatalogError> {
+        for (part_idx, part) in parts {
+            if part.bounds_wgs84.can_prune_for_query(params.wgs84_bbox) {
+                continue;
+            }
+            let rg_indices = surviving_rgs_in_partition(
+                &part,
+                params.wgs84_bbox,
+                params.dt_range,
+                params.collections,
+                params.cql_filter,
+            );
+            for rg_idx in rg_indices {
+                let rows = self
+                    .scan_row_group(epoch, part_idx, &part, rg_idx, params)
+                    .await?;
+                if on_rows(rows) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     async fn scan_row_group(
         &self,
         epoch: &Arc<CatalogEpochState>,
@@ -526,7 +474,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         part: &Arc<OpenedPartition>,
         rg_idx: usize,
         params: RowGroupScanParams<'_>,
-    ) -> Result<Vec<(Option<i128>, CatalogScene, Option<Vec<Polygon>>)>, CatalogError> {
+    ) -> Result<Vec<ScannedRow>, CatalogError> {
         let RowGroupScanParams {
             wgs84_bbox,
             dt_range,
@@ -646,32 +594,20 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             }
         }
 
+        let mut take_f64_col = |leaf_idx: usize| -> Result<Vec<Option<f64>>, CatalogError> {
+            Ok(col_map
+                .remove(&leaf_idx)
+                .map(|c| c.into_flat_f64())
+                .transpose()
+                .map_err(parse_err)?
+                .unwrap_or_else(|| vec![None; n_rows]))
+        };
         let (xmins, ymins, xmaxs, ymaxs) = if let Some(bb) = part.bbox_cols {
             (
-                col_map
-                    .remove(&bb.xmin)
-                    .map(|c| c.into_flat_f64())
-                    .transpose()
-                    .map_err(parse_err)?
-                    .unwrap_or_else(|| vec![None; n_rows]),
-                col_map
-                    .remove(&bb.ymin)
-                    .map(|c| c.into_flat_f64())
-                    .transpose()
-                    .map_err(parse_err)?
-                    .unwrap_or_else(|| vec![None; n_rows]),
-                col_map
-                    .remove(&bb.xmax)
-                    .map(|c| c.into_flat_f64())
-                    .transpose()
-                    .map_err(parse_err)?
-                    .unwrap_or_else(|| vec![None; n_rows]),
-                col_map
-                    .remove(&bb.ymax)
-                    .map(|c| c.into_flat_f64())
-                    .transpose()
-                    .map_err(parse_err)?
-                    .unwrap_or_else(|| vec![None; n_rows]),
+                take_f64_col(bb.xmin)?,
+                take_f64_col(bb.ymin)?,
+                take_f64_col(bb.xmax)?,
+                take_f64_col(bb.ymax)?,
             )
         } else {
             (
@@ -693,36 +629,18 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         };
 
         let datetime_intervals: Vec<Option<(i128, i128)>> = if project_datetime {
-            let primary = match part
-                .datetime_leaf
-                .and_then(|li| col_map.remove(&li).map(|dc| (li, dc)))
-            {
-                Some((li, dc)) => {
-                    let leaf = &part.meta.leaves[li];
-                    decode_datetime_intervals_column(dc, leaf, n_rows).map_err(parse_err)?
-                }
-                None => vec![None; n_rows],
+            let mut take_dt_col = |leaf_opt: Option<usize>| {
+                leaf_opt
+                    .and_then(|li| col_map.remove(&li).map(|dc| (li, dc)))
+                    .map(|(li, dc)| {
+                        decode_datetime_intervals_column(dc, &part.meta.leaves[li], n_rows)
+                            .map_err(parse_err)
+                    })
+                    .transpose()
             };
-            let starts = match part
-                .start_datetime_leaf
-                .and_then(|li| col_map.remove(&li).map(|dc| (li, dc)))
-            {
-                Some((li, dc)) => {
-                    let leaf = &part.meta.leaves[li];
-                    Some(decode_datetime_intervals_column(dc, leaf, n_rows).map_err(parse_err)?)
-                }
-                None => None,
-            };
-            let ends = match part
-                .end_datetime_leaf
-                .and_then(|li| col_map.remove(&li).map(|dc| (li, dc)))
-            {
-                Some((li, dc)) => {
-                    let leaf = &part.meta.leaves[li];
-                    Some(decode_datetime_intervals_column(dc, leaf, n_rows).map_err(parse_err)?)
-                }
-                None => None,
-            };
+            let primary = take_dt_col(part.datetime_leaf)?.unwrap_or_else(|| vec![None; n_rows]);
+            let starts = take_dt_col(part.start_datetime_leaf)?;
+            let ends = take_dt_col(part.end_datetime_leaf)?;
             if starts.is_none() && ends.is_none() {
                 primary
             } else {
@@ -804,6 +722,12 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 _ => None,
             };
 
+            let wkb_err = |reason: &str| {
+                CatalogError::BadRequest(format!(
+                    "invalid WKB geometry in {:?} row group {rg_idx} row {row}: {reason}",
+                    part.uri
+                ))
+            };
             let mut decoded_wkb_polys: Option<Vec<Polygon>> = None;
             let effective_bbox = if let Some(bb) = row_bbox {
                 if bb[2] < west || bb[0] > east || bb[3] < south || bb[1] > north {
@@ -829,10 +753,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                         None
                     }
                     Err(WkbDecodeError::Malformed(reason) | WkbDecodeError::NonFinite(reason)) => {
-                        return Err(CatalogError::BadRequest(format!(
-                            "invalid WKB geometry in {:?} row group {rg_idx} row {row}: {reason}",
-                            part.uri
-                        )));
+                        return Err(wkb_err(&reason));
                     }
                 }
             } else {
@@ -863,12 +784,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                         // failing the whole row group.
                         None
                     }
-                    Err(WkbDecodeError::Malformed(reason)) => {
-                        return Err(CatalogError::BadRequest(format!(
-                            "invalid WKB geometry in {:?} row group {rg_idx} row {row}: {reason}",
-                            part.uri
-                        )));
-                    }
+                    Err(WkbDecodeError::Malformed(reason)) => return Err(wkb_err(&reason)),
                 }
             } else {
                 effective_bbox.map(|[x0, y0, x1, y1]| {
