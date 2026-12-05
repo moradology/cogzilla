@@ -1462,7 +1462,7 @@ fn require_two_parallels(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MemoryStore, ZarrHierarchy};
+    use crate::{fixture::ZarrFixtureBuilder, ZarrHierarchy};
     use cogzilla_proj::{
         LambertAzimuthalEqualArea, LambertConformalConic, Mercator, PolarStereographic,
     };
@@ -1483,61 +1483,19 @@ mod tests {
     #[tokio::test]
     async fn geozarr_proj_and_unmodellable_crs_are_handled_explicitly() {
         // 1. GeoZarr `proj:code`
-        let mut s1 = MemoryStore::new();
-        let root1 = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "band": {
-                        "zarr_format": 3, "node_type": "array", "shape": [8, 8],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
-                        "attributes": {"proj:code": "EPSG:32610"}
-                    }
-                }
-            }
-        });
-        s1.insert("zarr.json", serde_json::to_vec(&root1).unwrap());
-        let h1 = ZarrHierarchy::open(&s1).await.unwrap();
-        let g1 = h1.group(None).unwrap();
-        let crs1 = resolve_crs(&g1, g1.array("band").unwrap()).unwrap();
+        let crs1 = resolve_with_attrs(
+            serde_json::json!({}),
+            serde_json::json!({"proj:code": "EPSG:32610"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(crs1.epsg, Some(32610));
         assert!(matches!(crs1.model, CrsModel::TransverseMercator(_)));
 
         // 2. Unmodellable CF grid_mapping must return UnsupportedCrs (never silent 4326!)
-        let mut s2 = MemoryStore::new();
-        let root2 = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "gm": {
-                        "zarr_format": 3, "node_type": "array", "shape": [],
-                        "data_type": "int32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
-                        "attributes": {"grid_mapping_name": "polyconic"}
-                    },
-                    "band": {
-                        "zarr_format": 3, "node_type": "array", "shape": [8, 8],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
-                        "attributes": {"grid_mapping": "gm"}
-                    }
-                }
-            }
-        });
-        s2.insert("zarr.json", serde_json::to_vec(&root2).unwrap());
-        let h2 = ZarrHierarchy::open(&s2).await.unwrap();
-        let g2 = h2.group(None).unwrap();
-        let err = resolve_crs(&g2, g2.array("band").unwrap()).unwrap_err();
+        let err = resolve_cf_grid_mapping(serde_json::json!({"grid_mapping_name": "polyconic"}))
+            .await
+            .unwrap_err();
         assert!(
             matches!(&err, ZarrError::UnsupportedCrs { crs, .. } if crs == "polyconic"),
             "{err}"
@@ -1546,114 +1504,85 @@ mod tests {
 
     #[tokio::test]
     async fn resolves_cf_geos_omerc_rotated_pole_and_krovak_with_units() {
-        let mut s = MemoryStore::new();
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "gm_geos_x": {
-                        "zarr_format": 3, "node_type": "array", "shape": [],
-                        "data_type": "int32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
-                        "attributes": {
-                            "grid_mapping_name": "geostationary",
-                            "perspective_point_height": 35_786_023.0,
-                            "longitude_of_projection_origin": -75.0,
-                            "sweep_angle_axis": "x",
-                            "semi_major_axis": 6_378_137.0,
-                            "inverse_flattening": 298.257_222_101
-                        }
-                    },
-                    "gm_geos_fixed": {
-                        "zarr_format": 3, "node_type": "array", "shape": [],
-                        "data_type": "int32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
-                        "attributes": {
-                            "grid_mapping_name": "geostationary",
-                            "perspective_point_height": 35_785_831.0,
-                            "longitude_of_projection_origin": 0.0,
-                            "fixed_angle_axis": "x"
-                        }
-                    },
-                    "gm_omerc": {
-                        "zarr_format": 3, "node_type": "array", "shape": [],
-                        "data_type": "int32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
-                        "attributes": {
-                            "grid_mapping_name": "oblique_mercator",
-                            "latitude_of_projection_origin": 27.5,
-                            "longitude_of_projection_origin": 52.6,
-                            "azimuth_of_central_line": 10.0,
-                            "scale_factor_at_projection_origin": 0.9998
-                        }
-                    },
-                    "gm_rot": {
-                        "zarr_format": 3, "node_type": "array", "shape": [],
-                        "data_type": "int32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
-                        "attributes": {
-                            "grid_mapping_name": "rotated_latitude_longitude",
-                            "grid_north_pole_latitude": 39.25,
-                            "grid_north_pole_longitude": -162.0,
-                            "north_pole_grid_longitude": 0.0
-                        }
-                    },
-                    "gm_krovak": {
-                        "zarr_format": 3, "node_type": "array", "shape": [],
-                        "data_type": "int32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
-                        "attributes": {
-                            "grid_mapping_name": "krovak",
-                            "crs_wkt": "PROJCRS[\"S-JTSK / Krovak East North\",ID[\"EPSG\",5514]]"
-                        }
-                    },
-                    "b_geos": {
-                        "zarr_format": 3, "node_type": "array", "shape": [8, 8],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
-                        "attributes": {"grid_mapping": "gm_geos_x"}
-                    },
-                    "b_geos_fixed": {
-                        "zarr_format": 3, "node_type": "array", "shape": [8, 8],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
-                        "attributes": {"grid_mapping": "gm_geos_fixed"}
-                    },
-                    "b_omerc": {
-                        "zarr_format": 3, "node_type": "array", "shape": [8, 8],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
-                        "attributes": {"grid_mapping": "gm_omerc"}
-                    },
-                    "b_rot": {
-                        "zarr_format": 3, "node_type": "array", "shape": [8, 8],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
-                        "attributes": {"grid_mapping": "gm_rot"}
-                    },
-                    "b_krovak": {
-                        "zarr_format": 3, "node_type": "array", "shape": [8, 8],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
-                        "attributes": {"grid_mapping": "gm_krovak"}
-                    }
-                }
-            }
-        });
-        s.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let s = ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .array_meta(
+                "gm_geos_x",
+                &[],
+                &[],
+                "int32",
+                &[],
+                serde_json::json!(0),
+                serde_json::json!({
+                    "grid_mapping_name": "geostationary",
+                    "perspective_point_height": 35_786_023.0,
+                    "longitude_of_projection_origin": -75.0,
+                    "sweep_angle_axis": "x",
+                    "semi_major_axis": 6_378_137.0,
+                    "inverse_flattening": 298.257_222_101
+                }),
+            )
+            .array_meta(
+                "gm_geos_fixed",
+                &[],
+                &[],
+                "int32",
+                &[],
+                serde_json::json!(0),
+                serde_json::json!({
+                    "grid_mapping_name": "geostationary",
+                    "perspective_point_height": 35_785_831.0,
+                    "longitude_of_projection_origin": 0.0,
+                    "fixed_angle_axis": "x"
+                }),
+            )
+            .array_meta(
+                "gm_omerc",
+                &[],
+                &[],
+                "int32",
+                &[],
+                serde_json::json!(0),
+                serde_json::json!({
+                    "grid_mapping_name": "oblique_mercator",
+                    "latitude_of_projection_origin": 27.5,
+                    "longitude_of_projection_origin": 52.6,
+                    "azimuth_of_central_line": 10.0,
+                    "scale_factor_at_projection_origin": 0.9998
+                }),
+            )
+            .array_meta(
+                "gm_rot",
+                &[],
+                &[],
+                "int32",
+                &[],
+                serde_json::json!(0),
+                serde_json::json!({
+                    "grid_mapping_name": "rotated_latitude_longitude",
+                    "grid_north_pole_latitude": 39.25,
+                    "grid_north_pole_longitude": -162.0,
+                    "north_pole_grid_longitude": 0.0
+                }),
+            )
+            .array_meta(
+                "gm_krovak",
+                &[],
+                &[],
+                "int32",
+                &[],
+                serde_json::json!(0),
+                serde_json::json!({
+                    "grid_mapping_name": "krovak",
+                    "crs_wkt": "PROJCRS[\"S-JTSK / Krovak East North\",ID[\"EPSG\",5514]]"
+                }),
+            )
+            .array_meta("b_geos", &[8, 8], &[8, 8], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"grid_mapping": "gm_geos_x"}))
+            .array_meta("b_geos_fixed", &[8, 8], &[8, 8], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"grid_mapping": "gm_geos_fixed"}))
+            .array_meta("b_omerc", &[8, 8], &[8, 8], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"grid_mapping": "gm_omerc"}))
+            .array_meta("b_rot", &[8, 8], &[8, 8], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"grid_mapping": "gm_rot"}))
+            .array_meta("b_krovak", &[8, 8], &[8, 8], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({"grid_mapping": "gm_krovak"}))
+            .build_memory();
         let h = ZarrHierarchy::open(&s).await.unwrap();
         let g = h.group(None).unwrap();
 
@@ -1681,25 +1610,11 @@ mod tests {
         group_attrs: serde_json::Value,
         array_attrs: serde_json::Value,
     ) -> Result<ZarrCrs, ZarrError> {
-        let mut s = MemoryStore::new();
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": group_attrs,
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "band": {
-                        "zarr_format": 3, "node_type": "array", "shape": [8, 8],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
-                        "attributes": array_attrs
-                    }
-                }
-            }
-        });
-        s.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let s = ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .group_attrs(group_attrs)
+            .array_meta("band", &[8, 8], &[8, 8], "float32", &["y", "x"], serde_json::json!("NaN"), array_attrs)
+            .build_memory();
         let h = ZarrHierarchy::open(&s).await.unwrap();
         let g = h.group(None).unwrap();
         resolve_crs(&g, g.array("band").unwrap())
@@ -1900,50 +1815,21 @@ mod tests {
     #[tokio::test]
     async fn default_epsg_4326_applies_only_for_no_crs_with_geographic_coords() {
         let make_store = |xs: &[f64], ys: &[f64], group_attrs: serde_json::Value| {
-            let mut s = MemoryStore::new();
-            let x_bytes: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let y_bytes: Vec<u8> = ys.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let root = serde_json::json!({
-                "zarr_format": 3,
-                "node_type": "group",
-                "attributes": group_attrs,
-                "consolidated_metadata": {
-                    "kind": "inline",
-                    "metadata": {
-                        "x": {
-                            "zarr_format": 3, "node_type": "array", "shape": [xs.len()],
-                            "data_type": "float64",
-                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [xs.len()]}},
-                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                            "fill_value": "NaN",
-                            "dimension_names": ["x"],
-                            "attributes": {}
-                        },
-                        "y": {
-                            "zarr_format": 3, "node_type": "array", "shape": [ys.len()],
-                            "data_type": "float64",
-                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [ys.len()]}},
-                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                            "fill_value": "NaN",
-                            "dimension_names": ["y"],
-                            "attributes": {}
-                        },
-                        "band": {
-                            "zarr_format": 3, "node_type": "array", "shape": [ys.len(), xs.len()],
-                            "data_type": "float32",
-                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [ys.len(), xs.len()]}},
-                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                            "fill_value": "NaN",
-                            "dimension_names": ["y", "x"],
-                            "attributes": {}
-                        }
-                    }
-                }
-            });
-            s.insert("zarr.json", serde_json::to_vec(&root).unwrap());
-            s.insert("x/c/0", x_bytes);
-            s.insert("y/c/0", y_bytes);
-            s
+            ZarrFixtureBuilder::v3()
+                .consolidated(true)
+                .group_attrs(group_attrs)
+                .coord_f64("x", xs, serde_json::json!({}))
+                .coord_f64("y", ys, serde_json::json!({}))
+                .array_meta(
+                    "band",
+                    &[ys.len() as u64, xs.len() as u64],
+                    &[ys.len() as u64, xs.len() as u64],
+                    "float32",
+                    &["y", "x"],
+                    serde_json::json!("NaN"),
+                    serde_json::json!({}),
+                )
+                .build_memory()
         };
 
         // Geographic coordinates with no CRS -> defaults to EPSG:4326
@@ -1991,32 +1877,7 @@ mod tests {
     #[tokio::test]
     async fn refuses_wkt_and_projjson_epsg_parameter_contradictions_issue_1267() {
         async fn resolve_with_group_attrs(attrs: Value) -> Result<ZarrCrs, ZarrError> {
-            let mut store = MemoryStore::new();
-            let root = serde_json::json!({
-                "zarr_format": 3,
-                "node_type": "group",
-                "attributes": attrs,
-                "consolidated_metadata": {
-                    "kind": "inline",
-                    "metadata": {
-                        "band": {
-                            "zarr_format": 3,
-                            "node_type": "array",
-                            "shape": [4, 4],
-                            "data_type": "float32",
-                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
-                            "chunk_key_encoding": {"name": "default"},
-                            "fill_value": 0.0,
-                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                            "attributes": {}
-                        }
-                    }
-                }
-            });
-            store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
-            let h = ZarrHierarchy::open(&store).await.unwrap();
-            let g = h.group(None).unwrap();
-            resolve_crs(&g, g.array("band").unwrap())
+            resolve_with_attrs(attrs, serde_json::json!({})).await
         }
 
         // NAD27 / Clarke 1866 UTM 11N WKT1 with contradicting AUTHORITY["EPSG","32611"]
@@ -2131,35 +1992,7 @@ mod tests {
     }
 
     async fn resolve_cf_grid_mapping(gm_attrs: Value) -> Result<ZarrCrs, ZarrError> {
-        let mut s = MemoryStore::new();
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "spatial_ref": {
-                        "zarr_format": 3, "node_type": "array", "shape": [],
-                        "data_type": "int32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
-                        "attributes": gm_attrs
-                    },
-                    "band": {
-                        "zarr_format": 3, "node_type": "array", "shape": [20, 36],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [20, 36]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
-                        "attributes": {"grid_mapping": "spatial_ref"}
-                    }
-                }
-            }
-        });
-        s.insert("zarr.json", serde_json::to_vec(&root).unwrap());
-        let h = ZarrHierarchy::open(&s).await.unwrap();
-        let g = h.group(None).unwrap();
-        resolve_crs(&g, g.array("band").unwrap())
+        resolve_cf_grid_mapping_with_units(gm_attrs, None, None).await
     }
 
     #[tokio::test]
@@ -2461,32 +2294,19 @@ mod tests {
         x_units: Option<&str>,
         y_units: Option<&str>,
     ) -> Result<ZarrCrs, ZarrError> {
-        let mut s = MemoryStore::new();
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "spatial_ref": {
-                        "zarr_format": 3, "node_type": "array", "shape": [],
-                        "data_type": "int32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
-                        "attributes": gm_attrs
-                    },
-                    "band": {
-                        "zarr_format": 3, "node_type": "array", "shape": [20, 36],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [20, 36]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
-                        "attributes": {"grid_mapping": "spatial_ref"}
-                    }
-                }
-            }
-        });
-        s.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let s = ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .array_meta("spatial_ref", &[], &[], "int32", &[], serde_json::json!(0), gm_attrs)
+            .array_meta(
+                "band",
+                &[20, 36],
+                &[20, 36],
+                "float32",
+                &["y", "x"],
+                serde_json::json!("NaN"),
+                serde_json::json!({"grid_mapping": "spatial_ref"}),
+            )
+            .build_memory();
         let h = ZarrHierarchy::open(&s).await.unwrap();
         let g = h.group(None).unwrap();
         resolve_crs_with_units(&g, g.array("band").unwrap(), x_units, y_units)
@@ -3080,50 +2900,15 @@ mod tests {
             array_attrs: Value,
             gm_attrs: Option<Value>,
         ) -> Result<ZarrCrs, ZarrError> {
-            let mut store = MemoryStore::new();
-            let mut metadata = serde_json::Map::new();
             let mut band_attrs = array_attrs.as_object().cloned().unwrap_or_default();
+            let mut b = ZarrFixtureBuilder::v3().consolidated(true).group_attrs(group_attrs);
             if let Some(gm) = gm_attrs {
                 band_attrs.insert("grid_mapping".into(), Value::String("gm".into()));
-                metadata.insert(
-                    "gm".into(),
-                    serde_json::json!({
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [],
-                        "data_type": "int32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "chunk_key_encoding": {"name": "default"},
-                        "fill_value": 0,
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "attributes": gm
-                    }),
-                );
+                b = b.array_meta("gm", &[], &[], "int32", &[], serde_json::json!(0), gm);
             }
-            metadata.insert(
-                "band".into(),
-                serde_json::json!({
-                    "zarr_format": 3,
-                    "node_type": "array",
-                    "shape": [4, 4],
-                    "data_type": "float32",
-                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
-                    "chunk_key_encoding": {"name": "default"},
-                    "fill_value": 0.0,
-                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                    "attributes": Value::Object(band_attrs)
-                }),
-            );
-            let root = serde_json::json!({
-                "zarr_format": 3,
-                "node_type": "group",
-                "attributes": group_attrs,
-                "consolidated_metadata": {
-                    "kind": "inline",
-                    "metadata": Value::Object(metadata)
-                }
-            });
-            store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+            let store = b
+                .array_meta("band", &[4, 4], &[4, 4], "float32", &["y", "x"], serde_json::json!(0.0), Value::Object(band_attrs))
+                .build_memory();
             let h = ZarrHierarchy::open(&store).await.unwrap();
             let g = h.group(None).unwrap();
             resolve_crs(&g, g.array("band").unwrap())
@@ -3436,43 +3221,17 @@ mod tests {
     #[tokio::test]
     async fn geostationary_spatial_ref_wkt_never_leaks_epsg_zero_and_honors_rad_units() {
         let goes_wkt = r#"PROJCS["unnamed",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Geostationary_Satellite"],PARAMETER["central_meridian",-75],PARAMETER["satellite_height",35786023],PARAMETER["false_easting",0],PARAMETER["false_northing",0],UNIT["metre",1],EXTENSION["PROJ4","+proj=geos +h=35786023 +lon_0=-75 +sweep=x +datum=WGS84 +units=m +no_defs"]]"#;
-        let mut store = MemoryStore::new();
-        let root = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "metadata": {
-                    "spatial_ref": {
-                        "zarr_format": 3, "node_type": "array", "shape": [],
-                        "data_type": "int32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": 0,
-                        "attributes": {
-                            "spatial_ref": goes_wkt,
-                            "grid_mapping_name": "geostationary",
-                            "perspective_point_height": 35_786_023.0,
-                            "longitude_of_projection_origin": -75.0,
-                            "sweep_angle_axis": "x"
-                        }
-                    },
-                    "band": {
-                        "zarr_format": 3, "node_type": "array", "shape": [4, 4],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}], "fill_value": "NaN",
-                        "attributes": { "grid_mapping": "spatial_ref" }
-                    }
-                }
-            }
+        let gm_attrs = serde_json::json!({
+            "spatial_ref": goes_wkt,
+            "grid_mapping_name": "geostationary",
+            "perspective_point_height": 35_786_023.0,
+            "longitude_of_projection_origin": -75.0,
+            "sweep_angle_axis": "x"
         });
-        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
-        let h = ZarrHierarchy::open(&store).await.unwrap();
-        let g = h.group(None).unwrap();
-        let meta = g.array("band").unwrap();
 
-        let crs_m = resolve_crs(&g, meta).expect("Geostationary spatial_ref should resolve");
+        let crs_m = resolve_cf_grid_mapping(gm_attrs.clone())
+            .await
+            .expect("Geostationary spatial_ref should resolve");
         assert_eq!(crs_m.epsg, None, "must never leak Some(0) into epsg");
         assert!(matches!(
             crs_m.model,
@@ -3480,7 +3239,8 @@ mod tests {
                 if p.sweep == SweepAxis::X && (p.h - 35_786_023.0).abs() < 1e-6 && (p.unit - 1.0).abs() < 1e-12
         ));
 
-        let crs_rad = resolve_crs_with_units(&g, meta, Some("rad"), Some("rad"))
+        let crs_rad = resolve_cf_grid_mapping_with_units(gm_attrs, Some("rad"), Some("rad"))
+            .await
             .expect("Geostationary spatial_ref with radian axis units should resolve");
         assert_eq!(crs_rad.epsg, None);
         assert!(matches!(
