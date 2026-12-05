@@ -878,7 +878,8 @@ impl PreparedZonesTimeseries {
 mod tests {
     use super::*;
     use cogzilla_zarr::{
-        MemoryStore, TemporalSlabSlice, ZarrHierarchy, resolve_geo, select_variable,
+        MemoryStore, TemporalSlabSlice, ZarrHierarchy, fixture::ZarrFixtureBuilder, resolve_geo,
+        select_variable,
     };
 
     /// Build a 3D `(time=3, y=4, x=4)` Zarr v3 store with chunk shape `(2, 2, 2)`,
@@ -886,24 +887,18 @@ mod tests {
     /// Pixel `(t, row, col)` has value `(t + 1) * 100 + row * 10 + col` as `f32`, except
     /// `(t=1, row=0, col=0)` which is `-9999.0` (the `_FillValue` nodata).
     fn build_3d_zarr_v3_store() -> MemoryStore {
-        let mut store = MemoryStore::new();
-        store.insert(
-            "zarr.json",
-            br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#.to_vec(),
-        );
-        let var_json = br#"{
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [3, 4, 4],
-            "data_type": "float32",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2, 2]}},
-            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-            "fill_value": -9999.0,
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["time", "y", "x"],
-            "attributes": {"_FillValue": -9999.0}
-        }"#;
-        store.insert("temp/zarr.json", var_json.to_vec());
+        let mut b = ZarrFixtureBuilder::v3()
+            .array_meta(
+                "temp",
+                &[3, 4, 4],
+                &[2, 2, 2],
+                "float32",
+                &["time", "y", "x"],
+                json!(-9999.0),
+                json!({"_FillValue": -9999.0}),
+            )
+            .coord_f64("time", &[0.0, 1.0, 2.0], json!({}))
+            .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5]);
 
         // Write all 2 * 2 * 2 = 8 chunks (tz in 0..2, ty in 0..2, tx in 0..2).
         for tz in 0usize..2 {
@@ -925,75 +920,11 @@ mod tests {
                             }
                         }
                     }
-                    store.insert(format!("temp/c/{tz}/{ty}/{tx}"), buf);
+                    b = b.chunk("temp", &[tz, ty, tx], buf);
                 }
             }
         }
-
-        let time_json = br#"{
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [3],
-            "data_type": "float64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3]}},
-            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-            "fill_value": "NaN",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["time"],
-            "attributes": {}
-        }"#;
-        store.insert("time/zarr.json", time_json.to_vec());
-        store.insert(
-            "time/c/0",
-            [0.0f64, 1.0, 2.0]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        );
-
-        let y_json = br#"{
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [4],
-            "data_type": "float64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
-            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-            "fill_value": "NaN",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["y"],
-            "attributes": {"standard_name": "latitude", "units": "degrees_north"}
-        }"#;
-        store.insert("y/zarr.json", y_json.to_vec());
-        store.insert(
-            "y/c/0",
-            [3.5f64, 2.5, 1.5, 0.5]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        );
-
-        let x_json = br#"{
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [4],
-            "data_type": "float64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
-            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-            "fill_value": "NaN",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["x"],
-            "attributes": {"standard_name": "longitude", "units": "degrees_east"}
-        }"#;
-        store.insert("x/zarr.json", x_json.to_vec());
-        store.insert(
-            "x/c/0",
-            [0.5f64, 1.5, 2.5, 3.5]
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        );
-
-        store
+        b.build_memory()
     }
 
     fn make_resolved_temporal_axis() -> ResolvedTemporalAxis {
