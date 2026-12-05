@@ -2064,19 +2064,23 @@ fn encode_mosaic_composited_buffer(
             }
             Some(vec![r, g, b])
         }
-        RenderStyle::Terrain { algorithm, .. } => {
-            let [miss_r, miss_g, miss_b] = cogzilla_kernel::terrain_missing_planes(*algorithm);
-            let mut r = vec![miss_r; n];
-            let mut g = vec![miss_g; n];
-            let mut b = vec![miss_b; n];
-            for i in 0..n {
-                let v = planes[0][i];
-                if alpha_at(i) != 0 && v.is_finite() {
-                    let [ru, gu, bu] = cogzilla_kernel::encode_terrain_pixel(*algorithm, v);
-                    r[i] = f32::from(ru);
-                    g[i] = f32::from(gu);
-                    b[i] = f32::from(bu);
-                }
+        RenderStyle::Terrain { algorithm, .. }
+            if matches!(
+                product,
+                crate::output::product::ValidatedProduct::GeoTiff(_)
+                    | crate::output::product::ValidatedProduct::Numeric(_)
+            ) =>
+        {
+            let missing = cogzilla_kernel::terrain_missing_planes(*algorithm);
+            let mut r = Vec::with_capacity(n);
+            let mut g = Vec::with_capacity(n);
+            let mut b = Vec::with_capacity(n);
+            for (i, &v) in planes[0].iter().enumerate() {
+                let [rv, gv, bv] =
+                    cogzilla_kernel::terrain_sample_f32(*algorithm, v, alpha_at(i), missing);
+                r.push(rv);
+                g.push(gv);
+                b.push(bv);
             }
             Some(vec![r, g, b])
         }
@@ -2370,14 +2374,16 @@ fn encode_mosaic_composited_buffer(
         }
         RenderStyle::Terrain { algorithm, .. } => {
             apply_rgba_color_formula = true;
-            for i in 0..n {
-                let v = planes[0][i];
-                let a = alpha_at(i);
-                if a != 0 && v.is_finite() {
-                    let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, v);
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, a]);
-                }
-            }
+            // Pass `[0; 4]` as missing so `color_formula` runs before `encode_mosaic_rgba_format`
+            // fills clear pixels with `terrain_nodata_fill` (avoiding formula mutation of packed
+            // nodata heights).
+            cogzilla_kernel::write_terrain_plane_rgba(
+                &mut rgba,
+                planes[0],
+                alpha_slice,
+                *algorithm,
+                [0; 4],
+            );
         }
         RenderStyle::MultiBand { .. } | RenderStyle::ExprMulti { .. } => {
             return Err(TilerError::BadRequest(
@@ -4125,5 +4131,48 @@ mod tests {
                 assert_eq!(off, 0, "{names:?} {format:?}: {:?}", &got[..4]);
             }
         }
+    }
+
+    #[test]
+    fn mosaic_terrain_color_formula_runs_before_nodata_height_fill() {
+        let geobox = GeoBox::from_bbox([0.0, 0.0, 2.0, 1.0], CrsModel::Epsg3857, 2, 1).unwrap();
+        let buf = RasterBuffer::try_new(
+            geobox,
+            RasterStorage::ContiguousChw {
+                bands: 1,
+                data: RasterPlanes::F32(cogzilla_kernel::AlignedF32Slab::filled(2, 0.0)),
+            },
+            RasterMask::AlphaU8(vec![255, 0]),
+            vec![crate::buffer::BandMeta::default()],
+        )
+        .unwrap();
+
+        let alg = cogzilla_kernel::DemAlgorithm::TerrainRgb {
+            nodata_height: Some(-9999.0),
+        };
+        let mut plan = RenderPlan::new(
+            RenderStyle::Terrain {
+                band_1based: 1,
+                algorithm: alg,
+                math: None,
+            },
+            TilerOutputFormat::Raster(OutputFormat::RawRgba),
+        );
+        plan.color_formula = Some(cogzilla_kernel::ColorFormula::parse("Gamma RGB 2.0").unwrap());
+
+        let out = encode_mosaic_composited_buffer(
+            &buf,
+            &plan,
+            crate::output::product::ValidatedProduct::Visual(OutputFormat::RawRgba),
+        )
+        .unwrap();
+        assert_eq!(out.bytes.len(), 8);
+        assert_ne!(&out.bytes[0..4], &[1, 134, 160, 255], "gamma should modify valid pixel");
+        assert_eq!(out.bytes[3], 255);
+        assert_eq!(
+            &out.bytes[4..8],
+            &[0, 0, 10, 255],
+            "masked pixel must keep exact packed nodata_height (-9999m) unmutated by color_formula"
+        );
     }
 }

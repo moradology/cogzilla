@@ -123,12 +123,7 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
             let p = ev.terrain_plane(*band_1based);
             let missing = cogzilla_kernel::terrain_missing_planes(*algorithm);
             put_rgb_f32_iter(&mut out, npix, |i| {
-                if p[i].is_nan() {
-                    missing
-                } else {
-                    let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, p[i]);
-                    [r as f32, g as f32, b as f32]
-                }
+                cogzilla_kernel::terrain_sample_f32(*algorithm, p[i], 255, missing)
             });
             3
         }
@@ -383,9 +378,19 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             paint_rgb_planes(&mut rgba, planes, *rescale_min, *rescale_max, npix, false);
         }
         RenderStyle::Terrain { band_1based, algorithm, .. } => {
-            rgba = cogzilla_kernel::encode_terrain_plane_rgba(
+            // Defer nodata_height fill until after `color_formula` so formulas cannot corrupt
+            // packed nodata elevations.
+            let missing = if color_formula.is_some() {
+                [0; 4]
+            } else {
+                cogzilla_kernel::terrain_missing_rgba(*algorithm)
+            };
+            cogzilla_kernel::write_terrain_plane_rgba(
+                &mut rgba,
                 ev.terrain_plane(*band_1based),
+                None,
                 *algorithm,
+                missing,
             );
         }
         RenderStyle::Spectral { bands_1based, expr, rescale, colormap } => {
@@ -545,6 +550,9 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
         && let Some(cf) = color_formula
     {
         cf.apply_buffer_in_place(&mut rgba, 4);
+        if let Some(fill) = bands.terrain_nodata_fill() {
+            crate::encode::fill_clear_pixels(&mut rgba, fill);
+        }
     }
     Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
 }
@@ -981,6 +989,16 @@ mod tests {
             0.0,
         );
         assert_eq!(&t_raw[12..16], &[fr, fg, fb, 255]);
+
+        // Color formula modifies valid pixels without corrupting packed nodata_height fill.
+        let cf = ColorFormula::parse("Gamma RGB 2.0").unwrap();
+        let cf_params = VisualEncodeParams {
+            color_formula: Some(&cf),
+            ..base_params
+        };
+        let t_cf = encode_visual_rgba(&ctx, &terrain, &ev, &cf_params).unwrap();
+        assert_ne!(&t_cf[0..4], &t_raw[0..4]);
+        assert_eq!(&t_cf[12..16], &[fr, fg, fb, 255]);
     }
 
     #[test]

@@ -55,6 +55,7 @@ pub use self::dem::{
     eval_shaded_relief_pixel, eval_shaded_relief_plane, eval_shaded_relief_plane_rgba,
     eval_tpi_windowed, oklab_modulate_rgb, render_dem_algorithm, empty_terrain_tile_bytes,
     render_terrain_tile, safe_rescale_denom, terrain_missing_planes, terrain_missing_rgba,
+    terrain_sample_f32, terrain_sample_rgba, write_terrain_plane_rgba,
 };
 pub use self::horizon::{
     HorizonModulateParams, HorizonPlaneGrid, eval_horizon_plane, eval_horizon_plane_with_clean,
