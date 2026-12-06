@@ -408,7 +408,7 @@ pub(crate) fn decode_column_chunk_admitted(
 
     while pos < chunk_bytes.len()
         && (def_levels.len() < total_target
-            || dict.is_none() && col_meta.dictionary_page_offset.is_some())
+            || (total_target == 0 && col_meta.dictionary_page_offset.is_some() && dict.is_none()))
     {
         let (hdr, hdr_len) = read_page_header(&chunk_bytes[pos..])?;
         pos += hdr_len;
@@ -601,10 +601,6 @@ pub(crate) fn decode_column_chunk_admitted(
                 )?;
             }
             PageHeaderKind::Other => {}
-        }
-
-        if def_levels.len() >= total_target && total_target > 0 {
-            break;
         }
     }
 

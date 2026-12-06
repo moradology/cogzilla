@@ -1198,8 +1198,7 @@ pub(crate) struct PlaneSlicePlan {
     outer_checksums: Vec<Checksum>,
     pub(crate) compressor: Option<PlaneCompressor>,
     pub(crate) wire_total_bytes: usize,
-    pub(crate) wire_endian: Endianness,
-    pub(crate) needs_byte_swap: bool,
+    swap_from: Option<Endianness>,
     pub(crate) dtype: SampleType,
     pub(crate) elem_size: usize,
     pub(crate) ch: usize,
@@ -1255,22 +1254,21 @@ impl PlaneSlicePlan {
 
         let mut outer_checksums = Vec::new();
         let mut compressor: Option<PlaneCompressor> = None;
-        let mut wire_endian = meta.endianness;
+        let mut bytes_endian: Option<Endianness> = None;
         let mut transpose_order: Option<Vec<usize>> = None;
-        let mut seen_bytes = false;
-        let mut seen_bytes_or_array = false;
 
         // Inspect in decode order (reverse of encode order).
         for stage in stages.iter().rev() {
+            let past_byte_filters = bytes_endian.is_some() || transpose_order.is_some();
             match &stage.op {
                 StageOp::Checksum(checksum) => {
-                    if compressor.is_some() || seen_bytes_or_array {
+                    if compressor.is_some() || past_byte_filters {
                         return Ok(None);
                     }
                     outer_checksums.push(*checksum);
                 }
                 StageOp::Gzip | StageOp::Zlib | StageOp::Zstd | StageOp::Lz4 | StageOp::Blosc => {
-                    if compressor.is_some() || seen_bytes_or_array || stage.decoded_size.is_none() {
+                    if compressor.is_some() || past_byte_filters || stage.decoded_size.is_none() {
                         return Ok(None);
                     }
                     compressor = Some(match stage.op {
@@ -1283,17 +1281,14 @@ impl PlaneSlicePlan {
                     });
                 }
                 StageOp::Bytes(endian) => {
-                    if seen_bytes {
+                    if bytes_endian.is_some() {
                         // Decline repeated `bytes` stages so malformed double-swap chains stay
                         // on the full decoder and match its exact behavior.
                         return Ok(None);
                     }
-                    seen_bytes = true;
-                    seen_bytes_or_array = true;
-                    wire_endian = *endian;
+                    bytes_endian = Some(*endian);
                 }
                 StageOp::Transpose { order, .. } => {
-                    seen_bytes_or_array = true;
                     if transpose_order.is_some() || order.len() != rank {
                         return Ok(None);
                     }
@@ -1350,15 +1345,13 @@ impl PlaneSlicePlan {
             return Ok(None);
         }
 
-        let needs_byte_swap =
-            seen_bytes && dtype.component_bytes() > 1 && wire_endian != native_endian();
+        let swap_from = bytes_endian.filter(|&endian| dtype.component_bytes() > 1 && endian != native_endian());
 
         Ok(Some(Self {
             outer_checksums,
             compressor,
             wire_total_bytes: logical_bytes,
-            wire_endian,
-            needs_byte_swap,
+            swap_from,
             dtype,
             elem_size,
             ch,
@@ -1420,7 +1413,7 @@ impl PlaneSlicePlan {
         let xs = self.x_stride_bytes;
         let plane_len = ch * cw * elem_size;
 
-        if xs == elem_size && ys == cw * elem_size && !self.needs_byte_swap {
+        if xs == elem_size && ys == cw * elem_size && self.swap_from.is_none() {
             return Cow::Borrowed(&src[base_bytes..base_bytes + plane_len]);
         }
 
@@ -1434,8 +1427,8 @@ impl PlaneSlicePlan {
                 plane[dst_row..dst_row + row_bytes]
                     .copy_from_slice(&src[src_row..src_row + row_bytes]);
             }
-            if self.needs_byte_swap {
-                convert_endian_to_native(&mut plane, self.dtype.component_bytes(), self.wire_endian);
+            if let Some(endian) = self.swap_from {
+                convert_endian_to_native(&mut plane, self.dtype.component_bytes(), endian);
             }
             return Cow::Owned(plane);
         }
@@ -1457,8 +1450,8 @@ impl PlaneSlicePlan {
                 }
             }
         }
-        if self.needs_byte_swap {
-            convert_endian_to_native(&mut plane, self.dtype.component_bytes(), self.wire_endian);
+        if let Some(endian) = self.swap_from {
+            convert_endian_to_native(&mut plane, self.dtype.component_bytes(), endian);
         }
         Cow::Owned(plane)
     }
@@ -1538,8 +1531,8 @@ impl PlaneSlicePlan {
                 }
             }
         }
-        if self.needs_byte_swap {
-            convert_endian_to_native(&mut plane, self.dtype.component_bytes(), self.wire_endian);
+        if let Some(endian) = self.swap_from {
+            convert_endian_to_native(&mut plane, self.dtype.component_bytes(), endian);
         }
         Ok(plane)
     }
