@@ -5,7 +5,7 @@
 
 use cogzilla_zonal::{
     BandHistogram, BandStats, COV_EPS, HistDtype, PIXEL_SET_EPS, PixelAreaModel, StatCount,
-    StatScalar, StatsOptions, bin_of, snap_near_int, unsorted_weighted_counts,
+    StatScalar, StatsOptions, bin_of, unsorted_weighted_counts,
     weighted_valid_percent_and_masked,
 };
 
@@ -39,6 +39,7 @@ fn prepare_gpu_zonal_weights(
         }
         PixelAreaModel::Lattice { .. }
         | PixelAreaModel::Separable { .. }
+        | PixelAreaModel::Covered { .. }
         | PixelAreaModel::PerCell { .. } => return None,
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -100,18 +101,21 @@ fn weighted_gpu_stats_to_json(
         values,
     } = fmt;
     let edges = opts.histogram_bin_edges(Some((gs.min, gs.max)), dtype);
-    let counts = match values {
-        Some((v, cov)) => unsorted_weighted_counts(v, cov, COV_EPS, &edges),
-        None if gs.min == gs.max => {
-            let mut c = vec![0.0f64; edges.len().saturating_sub(1)];
-            if let Some(b) = bin_of(&edges, gs.min) {
-                c[b] = gs.count_cov;
+    let histogram = BandHistogram::from_edges(edges, |edges| {
+        let counts = match values {
+            Some((v, cov)) => unsorted_weighted_counts(v, cov, COV_EPS, &edges),
+            None if gs.min == gs.max => {
+                let mut c = vec![0.0f64; edges.len().saturating_sub(1)];
+                if let Some(b) = bin_of(&edges, gs.min) {
+                    c[b] = gs.count_cov;
+                }
+                c
             }
-            c
-        }
-        None => gs.hist_counts.clone(),
-    };
-    let count_out = snap_near_int(gs.count_cov);
+            None => gs.hist_counts.clone(),
+        };
+        BandHistogram::NumericFloat(counts, edges)
+    });
+    let count_out = cogzilla_zonal::reducers::snap_count(gs.count_cov);
     let (valid_percent, masked_pixels) = weighted_valid_percent_and_masked(
         gs.count_cov,
         gs.valid_pixels,
@@ -137,7 +141,7 @@ fn weighted_gpu_stats_to_json(
             .iter()
             .map(|&(p, val)| (p, Some(StatScalar::F64(val))))
             .collect(),
-        histogram: BandHistogram::NumericFloat(counts, edges),
+        histogram,
         categories: None,
         category_areas: None,
         area: Some(Some(gs.area_valid_m2 * area_scale)),

@@ -83,19 +83,22 @@ fn gpu_band_stats_to_json_impl(
         return empty_band_stats_json(masked_pixels, description, opts, dtype);
     }
     let edges = opts.histogram_bin_edges(gs.min.zip(gs.max), dtype);
-    let counts = match values {
-        Some(v) => cogzilla_zonal::unsorted_counts(v, &edges),
-        None if gs.min.is_some() && gs.min == gs.max => {
-            let mut c = vec![0u64; edges.len().saturating_sub(1)];
-            if let Some(v) = gs.min
-                && let Some(b) = cogzilla_zonal::bin_of(&edges, v)
-            {
-                c[b] = gs.valid_pixels as u64;
+    let histogram = BandHistogram::from_edges(edges, |edges| {
+        let counts = match values {
+            Some(v) => cogzilla_zonal::unsorted_counts(v, &edges),
+            None if gs.min.is_some() && gs.min == gs.max => {
+                let mut c = vec![0u64; edges.len().saturating_sub(1)];
+                if let Some(v) = gs.min
+                    && let Some(b) = cogzilla_zonal::bin_of(&edges, v)
+                {
+                    c[b] = gs.valid_pixels as u64;
+                }
+                c
             }
-            c
-        }
-        None => gs.hist_counts.clone(),
-    };
+            None => gs.hist_counts.clone(),
+        };
+        BandHistogram::NumericInt(counts, edges)
+    });
     let valid_percent = if denom_pixels > 0 {
         ((gs.valid_pixels as f64 / denom_pixels as f64) * 100.0 * 100.0).round() / 100.0
     } else {
@@ -120,7 +123,7 @@ fn gpu_band_stats_to_json_impl(
             .iter()
             .map(|&(p, val)| (p, val.map(StatScalar::from)))
             .collect(),
-        histogram: BandHistogram::NumericInt(counts, edges),
+        histogram,
         categories: None,
         category_areas: None,
         area: None,

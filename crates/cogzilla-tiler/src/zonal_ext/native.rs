@@ -1336,15 +1336,15 @@ mod tests {
         use cogzilla_raster::{WorkError, WorkingMemoryBudget};
 
         // 512x512 1-band f32 COGs (1 MiB per scene):
-        // - 1-scene Median estimate: 12 MiB (single-scene native exact fast path)
-        // - 12-scene Median estimate: max(fold 14 MiB, eval 11 MiB) = 14 MiB
+        // - 1-scene Median estimate: 14 MiB (single-scene native exact fast path)
+        // - 14-scene Median estimate: max(fold 16 MiB, eval 13 MiB) = 16 MiB
         let (w, h) = (512u32, 512u32);
         let bbox = [-10.0, 40.0, -9.0, 41.0];
         let (pm, _) = PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None).unwrap();
         let stats_opts = StatsOptions { area_weighted: false, ..StatsOptions::default() };
 
         let store = MemoryByteStore::new();
-        for i in 0..12usize {
+        for i in 0..14usize {
             let val = (i + 1) as f32;
             store.insert(
                 format!("mem://s{i}.tif"),
@@ -1352,18 +1352,18 @@ mod tests {
             );
         }
 
-        // Budget of 12 MiB fits 1 scene (12 MiB) but NOT 12 scenes (14 MiB).
-        let mid_budget = Arc::new(WorkingMemoryBudget::new(12 * 1024 * 1024));
+        // The 14 MiB budget fits one scene. Fourteen scenes require 16 MiB.
+        let mid_budget = Arc::new(WorkingMemoryBudget::new(14 * 1024 * 1024));
         let ctx_mid = TilerContext::new(store.clone(), 4 * 1024 * 1024)
             .with_working_mem(Arc::clone(&mid_budget));
-        let mut cogs_mid = Vec::with_capacity(12);
-        for i in 0..12usize {
+        let mut cogs_mid = Vec::with_capacity(14);
+        for i in 0..14usize {
             let url = format!("mem://s{i}.tif");
             let cog = ctx_mid.open_cog(&url).await.unwrap();
             cogs_mid.push((url, cog));
         }
 
-        // 1. Single scene succeeds within the 12 MiB budget.
+        // 1. Single scene succeeds within the 14 MiB budget.
         let (one_res, _) = compute_native_exact_mosaic_fold_stats(
             &ctx_mid,
             &cogs_mid[..1],
@@ -1384,7 +1384,7 @@ mod tests {
         assert!((one_res["b1"]["mean"].as_f64().unwrap() - 1.0).abs() < 1e-4);
         assert_eq!(mid_budget.snapshot().live_bytes, 0);
 
-        // 2. 8 scenes exceed the 12 MiB budget as the median fold lease grows -> WorkError::TooLarge.
+        // 2. 14 scenes exceed the 14 MiB budget as the median fold lease grows -> WorkError::TooLarge.
         let err_multi = compute_native_exact_mosaic_fold_stats(
             &ctx_mid,
             &cogs_mid,
@@ -1407,12 +1407,12 @@ mod tests {
         );
         assert_eq!(mid_budget.snapshot().live_bytes, 0);
 
-        // 3. Generous 32 MiB budget succeeds for all 8 scenes (median of 1..=8 is 4.5).
+        // 3. Generous 32 MiB budget succeeds for all 14 scenes (median of 1..=14 is 7.5).
         let big_budget = Arc::new(WorkingMemoryBudget::new(32 * 1024 * 1024));
         let ctx_big = TilerContext::new(store, 4 * 1024 * 1024)
             .with_working_mem(Arc::clone(&big_budget));
-        let mut cogs_big = Vec::with_capacity(12);
-        for i in 0..12usize {
+        let mut cogs_big = Vec::with_capacity(14);
+        for i in 0..14usize {
             let url = format!("mem://s{i}.tif");
             let cog = ctx_big.open_cog(&url).await.unwrap();
             cogs_big.push((url, cog));
@@ -1434,8 +1434,8 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(used.len(), 12);
-        assert!((all_res["b1"]["mean"].as_f64().unwrap() - 6.5).abs() < 1e-4);
+        assert_eq!(used.len(), 14);
+        assert!((all_res["b1"]["mean"].as_f64().unwrap() - 7.5).abs() < 1e-4);
         assert_eq!(big_budget.snapshot().live_bytes, 0);
     }
 }

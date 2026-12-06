@@ -1103,17 +1103,17 @@ mod unit_tests {
             PolygonMask::from_zone_geometry_in_crs(&square_poly(-10.0, 40.0, -9.0, 41.0), None)
                 .unwrap();
 
-        // 1024x1024 1-band f32 post-read peak: max(4 + 1 + 4 = 9 MiB, 4 + 40 = 44 MiB).
+        // 1024x1024 1-band f32 post-read peak: max(4 + 1 + 4 = 9 MiB, 4 + 48 = 52 MiB).
         assert_eq!(
             estimate_dataset_zonal_working_bytes(1024, 1024, 1, 4, false),
-            Some(44 * 1024 * 1024)
+            Some(52 * 1024 * 1024)
         );
         assert_eq!(
             estimate_dataset_zonal_working_bytes(1024, 1024, 1, 4, true),
-            Some(60 * 1024 * 1024)
+            Some(68 * 1024 * 1024)
         );
 
-        // 1. Oversized (16 MiB budget < 28 MiB peak) -> WorkError::TooLarge.
+        // 1. Oversized (16 MiB budget < 68 MiB peak) -> WorkError::TooLarge.
         let store1 = MemoryByteStore::new();
         store1.insert("mem://ds_wm.tif", tif.clone());
         let tight = Arc::new(WorkingMemoryBudget::new(16 * 1024 * 1024));
@@ -1136,10 +1136,10 @@ mod unit_tests {
         );
         assert_eq!(tight.snapshot().live_bytes, 0);
 
-        // 2. Contended (64 MiB budget with 32 MiB held -> 32 MiB free < 44 MiB) -> WorkError::Busy.
+        // 2. Contended (80 MiB budget with 32 MiB held -> 48 MiB free < 68 MiB) -> WorkError::Busy.
         let store2 = MemoryByteStore::new();
         store2.insert("mem://ds_wm.tif", tif);
-        let shared = Arc::new(WorkingMemoryBudget::new(64 * 1024 * 1024));
+        let shared = Arc::new(WorkingMemoryBudget::new(80 * 1024 * 1024));
         let ctx2 = Arc::new(
             TilerContext::new(store2, 4 * 1024 * 1024).with_working_mem(Arc::clone(&shared)),
         );
@@ -1160,7 +1160,7 @@ mod unit_tests {
             "expected WorkError::Busy, got {err_busy:?}"
         );
 
-        // 3. Idle 32 MiB budget succeeds on a 1024x1024 1-band COG read (no nested Busy with reader.read).
+        // 3. Idle 80 MiB budget succeeds on a 1024x1024 1-band COG read (no nested Busy with reader.read).
         drop(held);
         let ok = compute_dataset_polygon_stats(
             &reader2,

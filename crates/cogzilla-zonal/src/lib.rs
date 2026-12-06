@@ -102,6 +102,7 @@ pub mod crs;
 pub mod error;
 pub mod histogram;
 pub mod polygon;
+mod polygon_area;
 pub mod reducers;
 pub mod zone_types;
 pub mod zones;

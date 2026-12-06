@@ -508,7 +508,7 @@ impl ClipEdge {
 
 /// Sutherland-Hodgman polygon ring clipper against `[min_x, min_y, max_x, max_y]`.
 /// Returns an open ring (without duplicate closing vertex), or empty if clipped away.
-pub(crate) fn sutherland_hodgman_clip_ring(
+pub fn sutherland_hodgman_clip_ring(
     ring: &[[f64; 2]],
     min_x: f64,
     min_y: f64,

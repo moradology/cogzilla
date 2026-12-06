@@ -233,11 +233,11 @@ pub fn burn_polygon_mask(
 }
 
 /// Histogram options for a float32 band (matching numpy's float32 `linspace` edges).
-pub fn float32_bins(opts: &StatsOptions, band: &[f64]) -> StatsOptions {
+pub fn float32_bins(opts: &StatsOptions, band: &[f64]) -> Result<StatsOptions, TilerError> {
     let mut out = opts.clone();
-    let Bins::Count(count) = opts.bins else { return out };
+    let Bins::Count(count) = opts.bins else { return Ok(out) };
     if count == 0 {
-        return out;
+        return Ok(out);
     }
     let data_min_max = if opts.range.is_none() {
         let (lo, hi) = band
@@ -247,7 +247,7 @@ pub fn float32_bins(opts: &StatsOptions, band: &[f64]) -> StatsOptions {
                 (lo.min(v as f32), hi.max(v as f32))
             });
         if lo >= hi || !lo.is_finite() || !hi.is_finite() {
-            return out;
+            return Ok(out);
         }
         Some((f64::from(lo), f64::from(hi)))
     } else {
@@ -259,8 +259,8 @@ pub fn float32_bins(opts: &StatsOptions, band: &[f64]) -> StatsOptions {
         opts.range,
         data_min_max,
         cogzilla_zonal::HistDtype::Float32,
-    ));
-    out
+    ).map_err(|e| TilerError::BadRequest(e.to_string()))?);
+    Ok(out)
 }
 
 /// Mask and compute per-band zonal statistics over planes given a [`GridShape`] and [`StatsOptions`].
@@ -295,7 +295,7 @@ pub fn compute_band_statistics_from_planes(
             }
         }
         let stats = if single {
-            band_statistics(band, &coverage, description, &float32_bins(opts, band))
+            band_statistics(band, &coverage, description, &float32_bins(opts, band)?)
         } else {
             band_statistics(band, &coverage, description, opts)
         };

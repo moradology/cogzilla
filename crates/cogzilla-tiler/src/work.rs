@@ -95,7 +95,7 @@ pub(crate) fn exact_cpu_reducer_scratch_bytes(
 }
 
 /// Peak transient bytes for exact coverage + CPU weighted reduction over `(win_w, win_h)`:
-/// `max(exact_coverage_burn_bytes, 8*N retained cov + exact_cpu_reducer_scratch_bytes)`.
+/// `max(exact_coverage_burn_bytes, 16*N retained coverage and area/length + exact_cpu_reducer_scratch_bytes)`.
 pub(crate) fn exact_zonal_eval_bytes(
     win_w: usize,
     win_h: usize,
@@ -103,9 +103,9 @@ pub(crate) fn exact_zonal_eval_bytes(
 ) -> Option<u64> {
     let n_px = win_w.checked_mul(win_h)?;
     let burn = exact_coverage_burn_bytes(win_w, win_h)?;
-    let cov_retained = checked_working_bytes(&[n_px, 8])?;
+    let geometry_retained = checked_working_bytes(&[n_px, 16])?;
     let reducer = exact_cpu_reducer_scratch_bytes(n_px, area_weighted)?;
-    Some(burn.max(cov_retained.checked_add(reducer)?))
+    Some(burn.max(geometry_retained.checked_add(reducer)?))
 }
 
 /// Decoded source-block working bytes for `n_blocks` tiles/strips of `ifd` at native sample width.

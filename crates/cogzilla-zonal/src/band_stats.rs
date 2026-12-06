@@ -605,7 +605,7 @@ pub struct StatsOptions {
 
 impl StatsOptions {
     /// numpy's histogram bin edges for this request over data spanning `min_max`.
-    pub fn histogram_bin_edges(&self, min_max: Option<(f64, f64)>, dtype: HistDtype) -> Vec<f64> {
+    pub fn histogram_bin_edges(&self, min_max: Option<(f64, f64)>, dtype: HistDtype) -> Result<Vec<f64>, ZonalError> {
         crate::histogram::bin_edges(
             self.histogram_bins.clamp(1, 1000),
             self.histogram_edges.as_deref(),
@@ -757,11 +757,25 @@ pub enum BandHistogram {
     NumericInt(Vec<u64>, Vec<f64>),
     NumericFloat(Vec<f64>, Vec<f64>),
     Categorical(serde_json::Value),
+    /// The requested numeric bins cannot be represented at the selected precision.
+    Error(String),
 }
 
 impl BandHistogram {
+    /// Build a numeric histogram, retaining an edge error alongside other valid band statistics.
+    pub fn from_edges(
+        edges: Result<Vec<f64>, ZonalError>,
+        build: impl FnOnce(Vec<f64>) -> Self,
+    ) -> Self {
+        match edges {
+            Ok(edges) => build(edges),
+            Err(err) => Self::Error(err.to_string()),
+        }
+    }
+
     fn to_json(&self) -> serde_json::Value {
         match self {
+            Self::Error(message) => serde_json::json!({"error": message}),
             Self::NumericInt(counts, edges) => serde_json::json!([counts, edges]),
             Self::NumericFloat(counts, edges) => serde_json::json!([counts, edges]),
             Self::Categorical(val) => val.clone(),
@@ -811,8 +825,9 @@ impl BandStats {
             BandHistogram::Categorical(serde_json::json!([[], []]))
         } else {
             let edges = opts.histogram_bin_edges(None, dtype);
-            let counts = vec![0u64; edges.len().saturating_sub(1)];
-            BandHistogram::NumericInt(counts, edges)
+            BandHistogram::from_edges(edges, |edges| {
+                BandHistogram::NumericInt(vec![0; edges.len() - 1], edges)
+            })
         };
         Self {
             min: None,
@@ -1006,28 +1021,23 @@ pub fn compute_weighted_step_band_stats(
             .collect();
         BandHistogram::Categorical(serde_json::json!([counts, labels]))
     } else {
-        let edges = if let Some(ref e) = opts.histogram_edges {
-            e.clone()
-        } else {
-            let min_max = pairs.first().zip(pairs.last()).map(|(a, b)| (a.0, b.0));
-            crate::histogram::bin_edges(
-                opts.histogram_bins,
-                None,
-                opts.histogram_range,
-                min_max,
-                HistDtype::Float64,
-            )
+        let min_max = pairs.first().zip(pairs.last()).map(|(a, b)| (a.0, b.0));
+        let edges = match &opts.histogram_edges {
+            Some(edges) => Ok(edges.clone()),
+            None => crate::histogram::bin_edges(
+                opts.histogram_bins, None, opts.histogram_range, min_max, HistDtype::Float64,
+            ),
         };
-        let mut counts = vec![0u64; edges.len().saturating_sub(1)];
-        if !counts.is_empty() {
+        BandHistogram::from_edges(edges, |edges| {
+            let mut counts = vec![0; edges.len().saturating_sub(1)];
             let mut binner = AscendingBins::new(&edges);
             for &(v, _) in &pairs {
                 if let Some(bin) = binner.bin_of(v) {
                     counts[bin] += 1;
                 }
             }
-        }
-        BandHistogram::NumericInt(counts, edges)
+            BandHistogram::NumericInt(counts, edges)
+        })
     };
 
     let mut stats = BandStats {
@@ -1063,15 +1073,15 @@ pub fn compute_weighted_step_band_stats(
         pairs.iter().map(|p| f64::from(p.1) * (p.0 - mean).powi(2)).sum::<f64>() / count;
 
     let mut running = Vec::with_capacity(valid);
-    let mut acc = 0f32;
+    let mut acc = 0f64;
     for p in &pairs {
-        acc += p.1;
+        acc += f64::from(p.1);
         running.push(acc);
     }
-    let total = f64::from(acc);
+    let total = acc;
     let quantile = |q: f64| -> f64 {
         let target = q * total;
-        let at = running.partition_point(|c| f64::from(*c) < target).min(valid - 1);
+        let at = running.partition_point(|c| *c < target).min(valid - 1);
         pairs[at].0
     };
 
@@ -1268,8 +1278,9 @@ impl BandStatsAcc {
         let mut var_sum = 0.0f64;
         // Each distinct value goes to numpy's bin with its whole count.
         let edges = opts.histogram_bin_edges(Some((min as f64, max as f64)), dtype);
-        let mut counts = vec![0u64; edges.len() - 1];
-        let mut ascending = AscendingBins::new(&edges);
+        let bins = edges.as_deref().unwrap_or_default();
+        let mut counts = vec![0; bins.len().saturating_sub(1)];
+        let mut ascending = AscendingBins::new(bins);
         for (k, &c) in hist.iter().enumerate() {
             if c == 0 {
                 continue;
@@ -1277,7 +1288,7 @@ impl BandStatsAcc {
             let v = to_val(k) as f64;
             let d = v - mean;
             var_sum += d * d * (c as f64);
-            let bin = if reverse { bin_of(&edges, v) } else { ascending.bin_of(v) };
+            let bin = if reverse { bin_of(bins, v) } else { ascending.bin_of(v) };
             if let Some(bin) = bin {
                 counts[bin] += c;
             }
@@ -1286,7 +1297,7 @@ impl BandStatsAcc {
         let histogram = if categories.is_some() {
             BandHistogram::Categorical(build_categorical_histogram(&cat_observed, &opts.categories))
         } else {
-            BandHistogram::NumericInt(counts, edges)
+            BandHistogram::from_edges(edges, |edges| BandHistogram::NumericInt(counts, edges))
         };
         BandStats {
             min: Some(StatScalar::from(min)),
@@ -1510,10 +1521,6 @@ impl BandStatsAcc {
         let mean_d = sum_d / n_f;
         let var_scaled = (sum_d2 / n_f - mean_d * mean_d).max(0.0);
         let edges = opts.histogram_bin_edges(Some((min_f, max_f)), dtype);
-        let counts: Vec<u64> = sorted_bin_ranges(&vals, &edges, |&v| v.into())
-            .iter()
-            .map(|r| r.len() as u64)
-            .collect();
         let std = var_scaled.sqrt() * var_scale;
         let median = vals[quantile_rank(valid_px, 0.5)];
         let p_vals: Vec<T> = opts
@@ -1524,7 +1531,11 @@ impl BandStatsAcc {
         let histogram = if categories.is_some() {
             BandHistogram::Categorical(build_categorical_histogram(&cat_observed, &opts.categories))
         } else {
-            BandHistogram::NumericInt(counts, edges)
+            BandHistogram::from_edges(edges, |edges| {
+                let counts = sorted_bin_ranges(&vals, &edges, |&v| v.into())
+                    .iter().map(|r| r.len() as u64).collect();
+                BandHistogram::NumericInt(counts, edges)
+            })
         };
         BandStats {
             min: Some(min.into()),
@@ -2369,6 +2380,14 @@ mod band_stats_unit_tests {
         assert_eq!(stats["unique"], 1);
         assert_eq!(stats["percentile_2"].as_f64().unwrap(), 5.0);
         assert_eq!(stats["percentile_98"].as_f64().unwrap(), 5.0);
+    }
+
+    #[test]
+    fn weighted_step_p100_reaches_the_last_tiny_mass() {
+        let opts = StatsOptions { percentiles: vec![100.0], ..Default::default() };
+        let w = 2.0_f32.powi(-25);
+        let stats = compute_weighted_step_band_stats(&[1., 2., 3.], &[1., w, w], "", &opts);
+        assert_eq!(stats.to_json()["percentile_100"], 3.0);
     }
 
     #[test]

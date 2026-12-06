@@ -14,7 +14,7 @@ use cogzilla_zonal::{
     RingToPixelOpts, StatsOptions, WeightedStatsParams, ZonalGeomKind,
     compute_typed_weighted_band_stats, compute_typed_weighted_f64_band_stats,
     densify_ring_lonlat_to_pixel, densify_ring_lonlat_with, lon_period_px, lonlat_to_dataset_crs,
-    polygon_total_area_px, polygon_union_area_px, rasterize_exact_coverage,
+    polygon_total_area_px, polygon_union_area_px, rasterize_exact_coverage, rasterize_lines_and_points_into,
     rasterize_line_geodesic_lengths_m, rasterize_line_geodesic_lengths_m_with, ring_lon_shifts,
     snap_near_int, wgs84_geographic_cell_area_m2, wgs84_lonlat_segment_length_m,
     wgs84_radii_and_cos,
@@ -248,16 +248,19 @@ impl PreparedZarrZone {
             )?;
         }
 
-        let cov = rasterize_exact_coverage(&px_polys, &px_lines, &px_points, c0, r0, win_w, win_h);
+        let mut cov = rasterize_exact_coverage(&px_polys, &[], &[], c0, r0, win_w, win_h);
         let geom = if !px_polys.is_empty() {
-            let area_model = build_zarr_pixel_area_model(geo, c0, r0, win_w, win_h);
-            let polygons_only =
-                px_lines.is_empty() && px_points.is_empty() && planar.coverage_matches();
+            let area_model = build_zarr_pixel_area_model(geo, c0, r0, win_w, win_h)
+                .for_polygon(&px_polys, &cov, [c0, r0], win_w,
+                    !px_lines.is_empty() || !px_points.is_empty(), |x, y| {
+                        let (sx, sy) = geo.pixel_to_crs(x, y);
+                        geo.crs.model.to_lonlat_deg(sx, sy)
+                    }).map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
             let total_area_px = Some(polygon_union_area_px(
                 &planar.polys_px,
                 parts_area_px,
                 planar.lon_period_px,
-                polygons_only.then_some(&cov[..]),
+                planar.coverage_matches().then_some(&cov[..]),
                 c0,
                 r0,
                 win_w,
@@ -273,6 +276,9 @@ impl PreparedZarrZone {
         } else {
             PreparedZonalGeom::Point
         };
+        rasterize_lines_and_points_into(
+            &px_lines, &px_points, !px_polys.is_empty(), c0, r0, win_w, win_h, &mut cov,
+        );
         let zone = Self {
             c0,
             r0,
@@ -293,6 +299,7 @@ impl PreparedZarrZone {
             PreparedZonalGeom::Polygon { area_model, .. } => match area_model {
                 PixelAreaModel::Constant(_) => 0,
                 PixelAreaModel::PerRow(vals)
+                | PixelAreaModel::Covered { vals, .. }
                 | PixelAreaModel::PerCell { vals, .. }
                 | PixelAreaModel::Lattice { vals, .. } => (vals.len() as u64).saturating_mul(8),
                 PixelAreaModel::Separable {
@@ -379,7 +386,7 @@ impl PreparedZarrZone {
                 let lx = gx % tile_w;
                 let (area_m2, length_m, weight) = match &self.geom {
                     PreparedZonalGeom::Polygon { area_model, .. } => {
-                        let a = c * area_model.area_at(dx, dy);
+                        let a = area_model.covered_area_at(dx, dy, c);
                         (a, 0.0, if use_area_w { a } else { c })
                     }
                     PreparedZonalGeom::Line { line_len_m } => {

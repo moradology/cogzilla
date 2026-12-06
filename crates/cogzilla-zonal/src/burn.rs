@@ -577,6 +577,14 @@ impl<'a> BurnContext<'a> {
         out
     }
 
+    fn target_lon_shifts(&self, points: &[[f64; 2]]) -> Vec<f64> {
+        if !self.projector.is_geo {
+            return vec![0.0];
+        }
+        let coords: Vec<_> = points.iter().map(|&[x, y]| (x, y)).collect();
+        self.projector.lon_shifts(&coords)
+    }
+
     fn project_polygon(
         &self,
         rings: &[Vec<[f64; 2]>],
@@ -587,12 +595,7 @@ impl<'a> BurnContext<'a> {
             return;
         }
         if self.same_crs {
-            let shifts = if self.projector.is_geo {
-                let outer_ll: Vec<(f64, f64)> = rings[0].iter().map(|&[x, y]| (x, y)).collect();
-                self.projector.lon_shifts(&outer_ll)
-            } else {
-                vec![0.0]
-            };
+            let shifts = self.target_lon_shifts(&rings[0]);
             self.collect_shifted_polygon(&shifts, rings.len(), out, |ring_idx, shift| {
                 rings[ring_idx]
                     .iter()
@@ -670,16 +673,18 @@ impl<'a> BurnContext<'a> {
             return;
         }
         if self.same_crs {
-            let mut lpx: Vec<(f64, f64)> = Vec::with_capacity(pts.len());
-            for &[x, y] in pts {
-                let (px, py) = self.projector.target_to_pixel(x, y);
-                if px.is_finite() && py.is_finite() {
-                    out.include_cell_pt(px, py);
-                    lpx.push((px, py));
+            for shift in self.target_lon_shifts(pts) {
+                let mut line = Vec::with_capacity(pts.len());
+                for &[x, y] in pts {
+                    let (px, py) = self.projector.target_to_pixel(x + shift, y);
+                    if px.is_finite() && py.is_finite() {
+                        out.include_cell_pt(px, py);
+                        line.push((px, py));
+                    }
                 }
-            }
-            if lpx.len() >= 2 {
-                out.lines_px.push(lpx);
+                if line.len() >= 2 {
+                    out.lines_px.push(line);
+                }
             }
             return;
         }
@@ -707,7 +712,7 @@ impl<'a> BurnContext<'a> {
 
     fn project_point(&self, [x, y]: [f64; 2], out: &mut ProjectedFeature) {
         if self.same_crs {
-            let (px, py) = self.projector.target_to_pixel(x, y);
+            let (px, py) = self.projector.target_to_pixel(self.projector.shift_point_lon(x), y);
             if px.is_finite() && py.is_finite() {
                 out.include_cell_pt(px, py);
                 out.pts_px.push((px, py));
@@ -2251,6 +2256,18 @@ mod tests {
         for (i, &v) in data.iter().enumerate() {
             let want = if i == 4 + 1 { 0.09 } else { 0.0 };
             assert!((v - want).abs() < 1e-5, "pixel {i}: expected {want}, got {v}");
+        }
+    }
+
+    #[test]
+    fn geographic_point_and_line_burn_on_the_next_longitude_turn() {
+        let geo = CrsModel::Geographic;
+        let grid = Affine2D::from_gdal([180.0, 1.0, 0.0, 1.0, 0.0, -1.0]);
+        for geom in [ZoneGeometry::Point([-179.5, 0.5]),
+            ZoneGeometry::LineString(vec![[-179.75, 0.5], [-179.25, 0.5]])] {
+            let labels = burn_zones_to_grid(&geo, grid, 1, 1, &[feat(geom, vec![])], &geo,
+                BurnMode::Constant { fill_value: 7, background: 0, all_touched: true }).unwrap();
+            assert_eq!(unwrap_i32(labels), [7]);
         }
     }
 
