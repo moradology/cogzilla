@@ -1106,13 +1106,104 @@ impl PgStac {
         Ok(obj)
     }
 
+    async fn with_client<T>(
+        &self,
+        f: impl AsyncFnOnce(&mut TrackedObject) -> Result<T, PgStacError>,
+    ) -> Result<T, PgStacError> {
+        let mut client = self.client().await?;
+        let res = f(&mut client).await;
+        client.mark_clean();
+        res
+    }
+
+    async fn cached_search(
+        &self,
+        cache_key: SearchCacheKey,
+        load: impl std::future::Future<Output = Result<SearchRecord, PgStacError>>,
+    ) -> Result<Arc<SearchRecord>, PgStacError> {
+        let cached = self.searches.as_ref().map(|c| c.get_with_epoch(&cache_key));
+        if let Some((Some(hit), _)) = cached {
+            return Ok(hit);
+        }
+        let rec = Arc::new(load.await?);
+        if let (Some(cache), Some((_, epoch))) = (&self.searches, cached) {
+            cache.put_if_epoch(cache_key, rec.clone(), epoch);
+        }
+        Ok(rec)
+    }
+
+    async fn cached_items<F, Fut>(
+        &self,
+        key: impl FnOnce() -> ItemCacheKey,
+        load: F,
+    ) -> Result<Arc<Vec<MosaicItem>>, PgStacError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<Arc<Vec<MosaicItem>>, PgStacError>>,
+    {
+        match &self.items {
+            Some(cache) => cache.get_or_try_init(key(), load).await,
+            None => {
+                let mut load = load;
+                load().await
+            }
+        }
+    }
+
+    async fn items_for_pixels_with_fallback<FL, FutL, FF, FutF>(
+        &self,
+        lookup: Lookup,
+        key: impl FnOnce() -> ItemCacheKey,
+        fallback_label: &'static str,
+        load_lean: FL,
+        load_fallback: FF,
+    ) -> Result<Arc<Vec<MosaicItem>>, PgStacError>
+    where
+        FL: Fn() -> FutL,
+        FutL: std::future::Future<Output = Result<Option<Vec<MosaicItem>>, PgStacError>>,
+        FF: Fn() -> FutF,
+        FutF: std::future::Future<Output = Result<Arc<Vec<MosaicItem>>, PgStacError>>,
+    {
+        if !self.use_lean(lookup).await {
+            return load_fallback().await;
+        }
+        let load = || {
+            let lean_fut = load_lean();
+            let fallback = &load_fallback;
+            async move {
+                match lean_fut.await {
+                    Ok(Some(items)) => Ok(Arc::new(items)),
+                    Ok(None) => fallback().await,
+                    // No connection to be had: the reference path would only wait for one again.
+                    Err(e @ PgStacError::Unavailable(_)) => Err(e),
+                    Err(e) => {
+                        use std::sync::atomic::Ordering;
+                        if self.lean_warned.swap(true, Ordering::Relaxed) {
+                            tracing::debug!(error = %e, fallback = fallback_label, "lean pgSTAC lookup failed; answering with fallback");
+                        } else {
+                            tracing::warn!(
+                                error = %e,
+                                fallback = fallback_label,
+                                "lean pgSTAC lookup failed; answering with fallback (later failures are logged at debug)"
+                            );
+                        }
+                        fallback().await
+                    }
+                }
+            }
+        };
+        // Whichever path answered, the answer is kept under this request's key, so one the
+        // lean lookup cannot answer does not walk again on every repeat.
+        self.cached_items(key, load).await
+    }
+
     /// The installed pgSTAC version, which doubles as a connectivity check.
     pub async fn version(&self) -> Result<String, PgStacError> {
-        let mut client = self.client().await?;
-        let res = client.query_one("SELECT get_version()", &[]).await;
-        client.mark_clean();
-        let row = res?;
-        row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))
+        self.with_client(async |client| {
+            let row = client.query_one("SELECT get_version()", &[]).await?;
+            row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))
+        })
+        .await
     }
 
     /// Clear all in-memory pgSTAC TTL caches (items, searches, collections, item docs, and lean plans).
@@ -1156,8 +1247,7 @@ impl PgStac {
         search: &Value,
         metadata: &Value,
     ) -> Result<SearchRecord, PgStacError> {
-        let mut client = self.client().await?;
-        let res: Result<SearchRecord, PgStacError> = async {
+        self.with_client(async |client| {
             // Older pgSTAC versions have no readonly(); they are never read-only.
             if let Ok(row) = client.query_one("SELECT readonly()", &[]).await
                 && row.try_get::<_, bool>(0).unwrap_or(false)
@@ -1170,10 +1260,8 @@ impl PgStac {
             let stmt = client.prepare_cached(&sql).await?;
             let row = client.query_one(&stmt, &[search, metadata]).await?;
             search_from_row(&row)
-        }
-        .await;
-        client.mark_clean();
-        res
+        })
+        .await
     }
 
     /// Compile a STAC search using pgSTAC's own SQL functions (`search_query`) inside a
@@ -1185,34 +1273,31 @@ impl PgStac {
         search: &Value,
         metadata: &Value,
     ) -> Result<SearchRecord, PgStacError> {
-        let mut client = self.client().await?;
-        let res: Result<tokio_postgres::Row, PgStacError> = async {
-            let tx = client.transaction().await?;
-            let q: Result<tokio_postgres::Row, PgStacError> = async {
-                tx.execute("SELECT set_config('pgstac.readonly', 'true', true)", &[])
-                    .await?;
-                let sql = format!(
-                    "SELECT {SEARCH_COLUMNS} FROM search_query($1::jsonb, false, $2::jsonb)"
-                );
-                let stmt = tx.prepare_cached(&sql).await?;
-                let row = tx.query_one(&stmt, &[search, metadata]).await?;
-                Ok(row)
-            }
-            .await;
-            match q {
-                Ok(row) => {
-                    tx.commit().await?;
-                    Ok(row)
+        let row = self
+            .with_client(async |client| {
+                let tx = client.transaction().await?;
+                let q: Result<tokio_postgres::Row, PgStacError> = async {
+                    tx.execute("SELECT set_config('pgstac.readonly', 'true', true)", &[])
+                        .await?;
+                    let sql = format!(
+                        "SELECT {SEARCH_COLUMNS} FROM search_query($1::jsonb, false, $2::jsonb)"
+                    );
+                    let stmt = tx.prepare_cached(&sql).await?;
+                    Ok(tx.query_one(&stmt, &[search, metadata]).await?)
                 }
-                Err(e) => {
-                    let _ = tx.rollback().await;
-                    Err(e)
+                .await;
+                match q {
+                    Ok(row) => {
+                        tx.commit().await?;
+                        Ok(row)
+                    }
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        Err(e)
+                    }
                 }
-            }
-        }
-        .await;
-        client.mark_clean();
-        let row = res?;
+            })
+            .await?;
         search_from_row(&row)
     }
 
@@ -1231,15 +1316,8 @@ impl PgStac {
             canonical_search: canonical_json(search),
             canonical_metadata: canonical_json(metadata),
         };
-        let cached = self.searches.as_ref().map(|c| c.get_with_epoch(&cache_key));
-        if let Some((Some(hit), _)) = cached {
-            return Ok(hit);
-        }
-        let rec = Arc::new(self.compile_search(search, metadata).await?);
-        if let (Some(cache), Some((_, epoch))) = (&self.searches, cached) {
-            cache.put_if_epoch(cache_key, rec.clone(), epoch);
-        }
-        Ok(rec)
+        self.cached_search(cache_key, self.compile_search(search, metadata))
+            .await
     }
 
     /// [`Self::register_search`] behind the time-limited cache, for searches that are
@@ -1256,15 +1334,8 @@ impl PgStac {
             canonical_search: canonical_json(search),
             canonical_metadata: canonical_json(metadata),
         };
-        let cached = self.searches.as_ref().map(|c| c.get_with_epoch(&cache_key));
-        if let Some((Some(hit), _)) = cached {
-            return Ok(hit);
-        }
-        let rec = Arc::new(self.register_search(search, metadata).await?);
-        if let (Some(cache), Some((_, epoch))) = (&self.searches, cached) {
-            cache.put_if_epoch(cache_key, rec.clone(), epoch);
-        }
-        Ok(rec)
+        self.cached_search(cache_key, self.register_search(search, metadata))
+            .await
     }
 
     /// [`Self::get_collection`] behind the time-limited cache. Only collections that exist
@@ -1313,17 +1384,14 @@ impl PgStac {
         sql: &str,
         params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
     ) -> Result<Option<Value>, PgStacError> {
-        let mut client = self.client().await?;
-        let res: Result<Option<Value>, PgStacError> = async {
+        self.with_client(async |client| {
             let stmt = client.prepare_cached(sql).await?;
             let row = client.query_one(&stmt, params).await?;
             let value: Option<Value> =
                 row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
             Ok(value.filter(|v| !v.is_null()))
-        }
-        .await;
-        client.mark_clean();
-        res
+        })
+        .await
     }
 
     /// Whether `lookup` resolves to the lean lookup under this client's configured mode.
@@ -1341,18 +1409,15 @@ impl PgStac {
 
     /// Look a registered search up by its hash.
     pub async fn get_search(&self, hash: &str) -> Result<Option<SearchRecord>, PgStacError> {
-        let mut client = self.client().await?;
-        let res: Result<Option<SearchRecord>, PgStacError> = async {
+        self.with_client(async |client| {
             let sql = format!("SELECT {SEARCH_COLUMNS} FROM searches WHERE hash = $1");
             let stmt = client.prepare_cached(&sql).await?;
             match client.query_opt(&stmt, &[&hash]).await? {
                 Some(row) => search_from_row(&row).map(Some),
                 None => Ok(None),
             }
-        }
-        .await;
-        client.mark_clean();
-        res
+        })
+        .await
     }
 
     /// [`Self::get_search`] behind the time-limited cache, for per-tile use. Only searches
@@ -1384,8 +1449,7 @@ impl PgStac {
         order: &[SearchOrder],
         metadata: &[(String, String)],
     ) -> Result<(Vec<SearchRecord>, i64), PgStacError> {
-        let mut client = self.client().await?;
-        let res: Result<(Vec<SearchRecord>, i64), PgStacError> = async {
+        self.with_client(async |client| {
             // Nothing of the request is written into the SQL: the metadata asked for and the
             // metadata keys sorted by are parameters, and the rest is fixed text. As in
             // titiler-pgstac a metadata value is compared as text, whatever its JSON type.
@@ -1440,10 +1504,8 @@ impl PgStac {
                 .map(search_from_row)
                 .collect::<Result<Vec<_>, _>>()?;
             Ok((searches, matched))
-        }
-        .await;
-        client.mark_clean();
-        res
+        })
+        .await
     }
 
     /// The items of a search that cover `geometry` (GeoJSON, WGS84), in the search's
@@ -1454,61 +1516,33 @@ impl PgStac {
         search_hash: &str,
         limits: SearchLimits,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
-        let load = || async {
-            let mut client = self.client().await?;
-            let res: Result<Arc<Vec<MosaicItem>>, PgStacError> = async {
+        self.cached_items(
+            || ItemCacheKey::for_registered(ItemCacheNamespace::RegisteredGeometry, search_hash, limits, None, &[], geometry),
+            || self.with_client(async |client| {
                 let stmt = client
                     .prepare_cached(
                         "SELECT geojsonsearch($1::jsonb, $2::text, $3::jsonb, $4::int, $5::int, \
                          $6::text::interval, $7::bool, $8::bool)",
                     )
                     .await?;
-                let fields = serde_json::json!({
-                    "include": ["assets", "id", "bbox", "collection", "links"]
-                });
+                let fields = serde_json::json!({ "include": ["assets", "id", "bbox", "collection", "links"] });
                 let time_limit = format!("{} seconds", limits.time_limit_secs);
                 let row = client
                     .query_one(
                         &stmt,
-                        &[
-                            geometry,
-                            &search_hash,
-                            &fields,
-                            &limits.scan_limit,
-                            &limits.items_limit,
-                            &time_limit,
-                            &limits.exitwhenfull,
-                            &limits.skipcovered,
-                        ],
+                        &[geometry, &search_hash, &fields, &limits.scan_limit, &limits.items_limit, &time_limit, &limits.exitwhenfull, &limits.skipcovered],
                     )
                     .await?;
-                let collection: Value =
-                    row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
+                let collection: Value = row.try_get(0).map_err(|e| PgStacError::Shape(e.to_string()))?;
                 let items: Vec<MosaicItem> = collection
                     .get("features")
                     .and_then(Value::as_array)
                     .map(|fs| fs.iter().filter_map(MosaicItem::from_feature).collect())
                     .unwrap_or_default();
                 Ok(Arc::new(items))
-            }
-            .await;
-            client.mark_clean();
-            res
-        };
-        match &self.items {
-            Some(cache) => {
-                let key = ItemCacheKey::for_registered(
-                    ItemCacheNamespace::RegisteredGeometry,
-                    search_hash,
-                    limits,
-                    None,
-                    &[],
-                    geometry,
-                );
-                cache.get_or_try_init(key, load).await
-            }
-            None => load().await,
-        }
+            }),
+        )
+        .await
     }
 
     /// Evaluate an unregistered (compiled) search against `geometry` with the same PostGIS
@@ -1520,26 +1554,13 @@ impl PgStac {
         search: &SearchRecord,
         limits: SearchLimits,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
-        let load = || async {
-            let mut client = self.client().await?;
-            let res = lean::reference_items_for_search(&mut client, search, geometry, limits).await;
-            client.mark_clean();
-            Ok(Arc::new(res?))
-        };
-        match &self.items {
-            Some(cache) => {
-                let key = ItemCacheKey::for_compiled(
-                    ItemCacheNamespace::CompiledGeometry,
-                    search,
-                    limits,
-                    None,
-                    &[],
-                    geometry,
-                );
-                cache.get_or_try_init(key, load).await
-            }
-            None => load().await,
-        }
+        self.cached_items(
+            || ItemCacheKey::for_compiled(ItemCacheNamespace::CompiledGeometry, search, limits, None, &[], geometry),
+            || self.with_client(async |client| {
+                Ok(Arc::new(lean::reference_items_for_search(client, search, geometry, limits).await?))
+            }),
+        )
+        .await
     }
 
     /// Evaluate an unregistered (compiled) search for pixel rendering, using the lean lookup
@@ -1554,45 +1575,14 @@ impl PgStac {
         grid: Option<SampleGrid>,
         lookup: Lookup,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
-        if !self.use_lean(lookup).await {
-            return self.items_for_search_geometry(geometry, search, limits).await;
-        }
-        let load = || async {
-            match self
-                .lean_items_for_record(geometry, search, limits, assets, grid)
-                .await
-            {
-                Ok(Some(items)) => Ok(Arc::new(items)),
-                Ok(None) => self.items_for_search_geometry(geometry, search, limits).await,
-                Err(e @ PgStacError::Unavailable(_)) => Err(e),
-                Err(e) => {
-                    use std::sync::atomic::Ordering;
-                    if self.lean_warned.swap(true, Ordering::Relaxed) {
-                        tracing::debug!(error = %e, "lean pgSTAC lookup failed; answering with read-only reference lookup");
-                    } else {
-                        tracing::warn!(
-                            error = %e,
-                            "lean pgSTAC lookup failed; answering with read-only reference lookup (later failures are logged at debug)"
-                        );
-                    }
-                    self.items_for_search_geometry(geometry, search, limits).await
-                }
-            }
-        };
-        match &self.items {
-            Some(cache) => {
-                let key = ItemCacheKey::for_compiled(
-                    ItemCacheNamespace::CompiledPixels,
-                    search,
-                    limits,
-                    grid,
-                    assets,
-                    geometry,
-                );
-                cache.get_or_try_init(key, load).await
-            }
-            None => load().await,
-        }
+        self.items_for_pixels_with_fallback(
+            lookup,
+            || ItemCacheKey::for_compiled(ItemCacheNamespace::CompiledPixels, search, limits, grid, assets, geometry),
+            "read-only reference lookup",
+            || self.lean_items_for_record(geometry, search, limits, assets, grid),
+            || self.items_for_search_geometry(geometry, search, limits),
+        )
+        .await
     }
 
     /// The items a picture of `geometry` is made from: an id and, for each of `assets`,
@@ -1611,45 +1601,14 @@ impl PgStac {
         grid: Option<SampleGrid>,
         lookup: Lookup,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
-        if !self.use_lean(lookup).await {
-            return self.items_for_geometry(geometry, search_hash, limits).await;
-        }
-        let load = || async {
-            match self.lean_items(geometry, search_hash, limits, assets, grid).await {
-                Ok(Some(items)) => Ok(Arc::new(items)),
-                Ok(None) => self.items_for_geometry(geometry, search_hash, limits).await,
-                // No connection to be had: the reference path would only wait for one again.
-                Err(e @ PgStacError::Unavailable(_)) => Err(e),
-                Err(e) => {
-                    use std::sync::atomic::Ordering;
-                    if self.lean_warned.swap(true, Ordering::Relaxed) {
-                        tracing::debug!(error = %e, "lean pgSTAC lookup failed; answering with geojsonsearch");
-                    } else {
-                        tracing::warn!(
-                            error = %e,
-                            "lean pgSTAC lookup failed; answering with geojsonsearch (later failures are logged at debug)"
-                        );
-                    }
-                    self.items_for_geometry(geometry, search_hash, limits).await
-                }
-            }
-        };
-        // Whichever path answered, the answer is kept under this request's key, so one the
-        // lean lookup cannot answer does not walk again on every repeat.
-        match &self.items {
-            Some(cache) => {
-                let key = ItemCacheKey::for_registered(
-                    ItemCacheNamespace::RegisteredPixels,
-                    search_hash,
-                    limits,
-                    grid,
-                    assets,
-                    geometry,
-                );
-                cache.get_or_try_init(key, load).await
-            }
-            None => load().await,
-        }
+        self.items_for_pixels_with_fallback(
+            lookup,
+            || ItemCacheKey::for_registered(ItemCacheNamespace::RegisteredPixels, search_hash, limits, grid, assets, geometry),
+            "geojsonsearch",
+            || self.lean_items(geometry, search_hash, limits, assets, grid),
+            || self.items_for_geometry(geometry, search_hash, limits),
+        )
+        .await
     }
 
     /// Whether the installed pgSTAC is a version the lean lookup was checked against. A
@@ -1724,8 +1683,7 @@ impl PgStac {
         assets: &[String],
         grid: Option<SampleGrid>,
     ) -> Result<Option<Vec<MosaicItem>>, PgStacError> {
-        let mut client = self.client().await?;
-        let res: Result<Option<Vec<MosaicItem>>, PgStacError> = async {
+        self.with_client(async |client| {
             let plan_key = PlanCacheKey(Box::new(CompiledSearchIdentity {
                 hash: search.hash.clone(),
                 where_clause: search.where_clause.clone(),
@@ -1736,24 +1694,22 @@ impl PgStac {
             let plan = match cached_plan {
                 Some((Some(plan), _)) => plan,
                 other => {
-                    let plan = Arc::new(lean::Plan::build(&mut client, search).await?);
+                    let plan = Arc::new(lean::Plan::build(client, search).await?);
                     if let (Some(cache), Some((_, epoch))) = (&self.plans, other) {
                         cache.put_if_epoch(plan_key, plan.clone(), epoch);
                     }
                     plan
                 }
             };
-            match plan.items(&mut client, geometry, limits, assets, grid).await? {
+            match plan.items(client, geometry, limits, assets, grid).await? {
                 lean::Outcome::Items(items) => Ok(Some(items)),
                 lean::Outcome::Aside(why) => {
                     tracing::debug!(?why, "lean pgSTAC lookup stood aside");
                     Ok(None)
                 }
             }
-        }
-        .await;
-        client.mark_clean();
-        res
+        })
+        .await
     }
 }
 
