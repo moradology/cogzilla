@@ -36,8 +36,9 @@ fn classify_jxl_error(err: &(dyn std::error::Error + 'static)) -> CodecError {
 #[inline]
 fn decode_jxl_float_sample(raw: i32, bits_per_sample: u32, exp_bits: u32) -> f32 {
     let raw_u = raw as u32;
-    if bits_per_sample == 32 && exp_bits == 8 {
-        return f32::from_bits(raw_u);
+    if exp_bits == 8 {
+        // Same exponent bias as binary32, including exponent zero for subnormals.
+        return f32::from_bits(raw_u << (32 - bits_per_sample));
     }
     if bits_per_sample == 16 && exp_bits == 5 {
         return f16_to_f32((raw_u & 0xFFFF) as u16);
@@ -682,7 +683,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum JxlTestBitDepth {
         Uint(u32),
-        Float16,
+        Float16(u64),
         Float32,
     }
 
@@ -698,10 +699,10 @@ mod tests {
                 bw.write_bool(false);
                 bw.write_u32_dist(bits, Some(8), Some(10), Some((12, 0)), (1, 6));
             }
-            JxlTestBitDepth::Float16 => {
+            JxlTestBitDepth::Float16(exp_bits) => {
                 bw.write_bool(true);
                 bw.write_bits(2, 1); // 16 bits
-                bw.write_bits(4, 4); // exp_bits - 1 = 4 -> 5
+                bw.write_bits(4, exp_bits - 1);
             }
             JxlTestBitDepth::Float32 => {
                 bw.write_bool(true);
@@ -924,7 +925,7 @@ mod tests {
     fn jxl_decodes_float16_and_unbounded_float32_bit_exact() {
         // float16 including +0.0, -2.5, 42.0, subnormal 0x0001
         let f16_raw_bits = [0x0000i32, 0xC100, 0x5140, 0x0001]; // 0.0, -2.5, 42.0, 2^-24
-        let cs16 = encode_modular_jxl(2, 2, 1, JxlTestBitDepth::Float16, &[], &[&f16_raw_bits]);
+        let cs16 = encode_modular_jxl(2, 2, 1, JxlTestBitDepth::Float16(5), &[], &[&f16_raw_bits]);
         let ifd16 = test_ifd(2, 2, 1, SampleType::Float16, PlanarConfig::Chunky, vec![]);
         let t16 = decode_tile(&cs16, &ifd16, None).unwrap();
         let s16 = t16.bands[0].data.as_f32_slice().unwrap();
@@ -932,6 +933,13 @@ mod tests {
         assert_eq!(s16[1], -2.5);
         assert_eq!(s16[2], 42.0);
         assert!((s16[3] - 5.9604645e-8).abs() < 1e-12);
+
+        let cs = encode_modular_jxl(2, 1, 1, JxlTestBitDepth::Float16(8), &[], &[&[1, 0x8001]]);
+        let layout = test_ifd(2, 1, 1, SampleType::Float32, PlanarConfig::Chunky, vec![]);
+        let tile = decode_tile(&cs, &layout, Some(0.0)).unwrap();
+        assert_eq!(tile.bands[0].data.get_f32(0).to_bits(), 0x0001_0000);
+        assert_eq!(tile.bands[0].data.get_f32(1).to_bits(), 0x8001_0000);
+        assert!(tile.bands[0].stats.no_nodata);
 
         // unbounded DEM float32: -500.25, 0.0, 8848.75, -9999.0 (nodata)
         let f32_vals = [-500.25f32, 0.0, 8848.75, -9999.0];

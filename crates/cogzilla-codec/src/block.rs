@@ -4,7 +4,7 @@ use cogzilla_raster::{BandIndex, Sample, SampleType, SampleValue, Size};
 
 use crate::{
     BlockLayout, CodecError, DecodedBand, DecodedTile, PlanarConfig, TileNodata,
-    alpha_channel_index, decode_tile_rows_ignoring_alpha_with_nodata,
+    TileDecodeMode, alpha_channel_index, decode_tile_rows_exact_impl,
 };
 
 /// Options for [`decode_block`], carrying the actual stored row count, optional typed nodata,
@@ -155,10 +155,7 @@ impl<'a> DecodedBlockBand<'a> {
         let raw = self.band.data.sample(index)?;
         let (value, base_valid) = to_native_sample(self.sample_type, raw);
         let alpha_valid = match self.alpha {
-            Some(alpha_band) => {
-                let a = alpha_band.data.get_f32(index);
-                !a.is_nan() && a > 0.0
-            }
+            Some(alpha_band) => alpha_band.data.get_f64(index) > 0.0,
             None => true,
         };
         let valid = base_valid
@@ -202,11 +199,12 @@ pub fn decode_block(
     // Decode without substituting nodata or zero-alpha values with NaN so
     // `DecodedBlockBand::sample` preserves the exact native SampleValue while reporting
     // `valid: false` separately, while preserving intrinsic LERC validity bitmaps.
-    let tile = decode_tile_rows_ignoring_alpha_with_nodata(
+    let tile = decode_tile_rows_exact_impl(
         bytes,
         layout,
         TileNodata::default(),
         opts.actual_rows,
+        TileDecodeMode::Native,
     )?;
     let alpha_band = if layout.planar_config == PlanarConfig::Chunky {
         alpha_channel_index(tile.bands.len(), &layout.extra_samples)
@@ -331,6 +329,86 @@ mod tests {
             is_stripped: true,
             ycbcr: None,
         }
+    }
+
+    #[test]
+    fn tiny_positive_f64_alpha_is_opaque() {
+        let mut layout = make_layout(2, 1, SampleType::Float64, 2);
+        layout.extra_samples = vec![2];
+        let bytes: Vec<_> = [42.0, 2.0f64.powi(-150), 42.0, 0.0]
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        let block = decode_block(&bytes, &layout, &BlockDecodeOptions::new(1)).unwrap();
+        let gray = block.band(BandIndex::new(1).unwrap()).unwrap();
+        assert_eq!(
+            gray.sample(0),
+            Some(Sample {
+                value: SampleValue::F64(42.0),
+                valid: true
+            })
+        );
+        assert_eq!(gray.is_valid(1), Some(false));
+        let tile = crate::decode_tile(&bytes, &layout, None).unwrap();
+        assert_eq!(tile.bands[0].data.get_f64(0), 42.0);
+        assert!(tile.bands[0].data.get_f64(1).is_nan());
+    }
+
+    #[test]
+    fn typed_complex_sample_retains_invalid_components() {
+        let layout = make_layout(1, 1, SampleType::CFloat32, 1);
+        let nan = f32::from_bits(0x7fc1_2345);
+        let bytes: Vec<_> = [7.0, nan].into_iter().flat_map(f32::to_le_bytes).collect();
+        let block = decode_block(&bytes, &layout, &BlockDecodeOptions::new(1)).unwrap();
+        let sample = block
+            .band(BandIndex::new(1).unwrap())
+            .unwrap()
+            .sample(0)
+            .unwrap();
+        assert!(!sample.valid);
+        assert!(
+            matches!(sample.value, SampleValue::ComplexF32(7.0, im) if im.to_bits() == nan.to_bits())
+        );
+        let tile = crate::decode_tile(&bytes, &layout, None).unwrap();
+        let (re, im) = tile.bands[0].data.get_complex_f32(0);
+        assert!(re.is_nan() && im.is_nan());
+    }
+
+    #[test]
+    fn full_lzw_block_rejects_excess_but_tolerates_missing_framing() {
+        let mut layout = make_layout(1, 1, SampleType::Uint8, 1);
+        layout.compression = Compression::Lzw;
+        let opts = BlockDecodeOptions::new(1);
+        let first = BandIndex::new(1).unwrap();
+        for src in [[0x80, 0x10, 0x40], [0x20, 0xc0, 0x40]] {
+            let mut dst = [0; 2];
+            assert_eq!(
+                crate::lzw::LzwDecoder::new()
+                    .decode(&src, &mut dst)
+                    .unwrap(),
+                1
+            );
+            assert_eq!(dst[0], b'A');
+            let block = decode_block(&src, &layout, &opts).unwrap();
+            assert_eq!(
+                block.band(first).unwrap().sample(0).unwrap().value,
+                SampleValue::U8(b'A')
+            );
+        }
+        let ab = [0x80, 0x10, 0x48, 0x50, 0x10];
+        assert!(matches!(
+            decode_block(&ab, &layout, &opts),
+            Err(CodecError::SizeMismatch {
+                expected: 1,
+                got: 2
+            })
+        ));
+        layout.tile_height = 2;
+        let prefix = decode_block(&ab, &layout, &opts).unwrap();
+        assert_eq!(
+            prefix.band(first).unwrap().sample(0).unwrap().value,
+            SampleValue::U8(b'A')
+        );
     }
 
     #[test]

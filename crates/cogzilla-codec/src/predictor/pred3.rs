@@ -669,7 +669,7 @@ pub fn reconstruct_f64(
 }
 
 trait ComplexFloatSample: Copy {
-    type Bits: Copy + Default;
+    type Word: Copy + Default;
     type Chunk: Copy;
     type Slab: std::ops::DerefMut<Target = [Self]>;
     const COMP_BYTES: usize;
@@ -679,17 +679,17 @@ trait ComplexFloatSample: Copy {
     fn nodata_from_f64(nd: Option<f64>) -> Option<Self>;
     fn from_planes(planes: &[&[u8]; 8], idx: usize) -> Self;
     fn as_chunks(raw: &[u8]) -> &[Self::Chunk];
-    fn bits_from_chunk(chunk: Self::Chunk, bo: ByteOrder) -> Self::Bits;
-    fn add_bits(a: Self::Bits, b: Self::Bits) -> Self::Bits;
-    fn from_bits(b: Self::Bits) -> Self;
+    fn read_word(chunk: Self::Chunk, bo: ByteOrder, horizontal: bool) -> Self::Word;
+    fn add_words(a: Self::Word, b: Self::Word) -> Self::Word;
+    fn components(word: Self::Word) -> (Self, Self);
     fn check(re: Self, im: Self, nodata: Option<Self>, stat: &mut BandStatAcc<Self>) -> (Self, Self);
     fn into_band_data(re: Self::Slab, im: Self::Slab) -> BandData;
     fn finalize_stat(stat: BandStatAcc<Self>) -> crate::slab::BlockStats;
 }
 
 impl ComplexFloatSample for f32 {
-    type Bits = u32;
-    type Chunk = [u8; 4];
+    type Word = u64;
+    type Chunk = [u8; 8];
     type Slab = AlignedF32Slab;
     const COMP_BYTES: usize = 4;
     const EMPTY_STAT: BandStatAcc<f32> = BandStatAcc::<f32>::EMPTY;
@@ -712,23 +712,23 @@ impl ComplexFloatSample for f32 {
         ])
     }
     #[inline(always)]
-    fn as_chunks(raw: &[u8]) -> &[[u8; 4]] {
-        raw.as_chunks::<4>().0
+    fn as_chunks(raw: &[u8]) -> &[[u8; 8]] {
+        raw.as_chunks::<8>().0
     }
     #[inline(always)]
-    fn bits_from_chunk(b: [u8; 4], bo: ByteOrder) -> u32 {
-        match bo {
-            ByteOrder::Little => u32::from_le_bytes(b),
-            ByteOrder::Big => u32::from_be_bytes(b),
-        }
+    fn read_word(chunk: Self::Chunk, bo: ByteOrder, horizontal: bool) -> Self::Word {
+        u64::from_le_bytes(super::complex_le_bytes(chunk, bo, horizontal))
     }
     #[inline(always)]
-    fn add_bits(a: u32, b: u32) -> u32 {
+    fn add_words(a: Self::Word, b: Self::Word) -> Self::Word {
         a.wrapping_add(b)
     }
     #[inline(always)]
-    fn from_bits(b: u32) -> f32 {
-        f32::from_bits(b)
+    fn components(word: Self::Word) -> (Self, Self) {
+        (
+            Self::from_bits(word as u32),
+            Self::from_bits((word >> 32) as u32),
+        )
     }
     #[inline(always)]
     fn check(re: f32, im: f32, nodata: Option<f32>, s: &mut BandStatAcc<f32>) -> (f32, f32) {
@@ -753,8 +753,8 @@ impl ComplexFloatSample for f32 {
 }
 
 impl ComplexFloatSample for f64 {
-    type Bits = u64;
-    type Chunk = [u8; 8];
+    type Word = u128;
+    type Chunk = [u8; 16];
     type Slab = Vec<f64>;
     const COMP_BYTES: usize = 8;
     const EMPTY_STAT: BandStatAcc<f64> = BandStatAcc::<f64>::EMPTY;
@@ -772,23 +772,23 @@ impl ComplexFloatSample for f64 {
         f64::from_le_bytes(std::array::from_fn(|k| planes[7 - k][idx]))
     }
     #[inline(always)]
-    fn as_chunks(raw: &[u8]) -> &[[u8; 8]] {
-        raw.as_chunks::<8>().0
+    fn as_chunks(raw: &[u8]) -> &[[u8; 16]] {
+        raw.as_chunks::<16>().0
     }
     #[inline(always)]
-    fn bits_from_chunk(b: [u8; 8], bo: ByteOrder) -> u64 {
-        match bo {
-            ByteOrder::Little => u64::from_le_bytes(b),
-            ByteOrder::Big => u64::from_be_bytes(b),
-        }
+    fn read_word(chunk: Self::Chunk, bo: ByteOrder, horizontal: bool) -> Self::Word {
+        u128::from_le_bytes(super::complex_le_bytes(chunk, bo, horizontal))
     }
     #[inline(always)]
-    fn add_bits(a: u64, b: u64) -> u64 {
+    fn add_words(a: Self::Word, b: Self::Word) -> Self::Word {
         a.wrapping_add(b)
     }
     #[inline(always)]
-    fn from_bits(b: u64) -> f64 {
-        f64::from_bits(b)
+    fn components(word: Self::Word) -> (Self, Self) {
+        (
+            Self::from_bits(word as u64),
+            Self::from_bits((word >> 64) as u64),
+        )
     }
     #[inline(always)]
     fn check(re: f64, im: f64, nodata: Option<f64>, s: &mut BandStatAcc<f64>) -> (f64, f64) {
@@ -821,6 +821,7 @@ fn reconstruct_complex_float_typed<S: ComplexFloatSample>(
     tile: super::ReconstructTileSpec,
     predictor: crate::Predictor,
     nodata_f64: Option<f64>,
+    preserve_components: bool,
 ) -> Result<Vec<DecodedBand>, CodecError> {
     let super::ReconstructTileSpec {
         tile_w,
@@ -862,6 +863,15 @@ fn reconstruct_complex_float_typed<S: ComplexFloatSample>(
     let mut im_slabs: Vec<S::Slab> = (0..bands_in_tile).map(|_| S::new_slab(pixels)).collect();
     let mut stats = vec![S::EMPTY_STAT; bands_in_tile];
 
+    let sample = |re, im, stat: &mut BandStatAcc<S>| {
+        let normalized = S::check(re, im, finite_nodata, stat);
+        if preserve_components {
+            (re, im)
+        } else {
+            normalized
+        }
+    };
+
     match predictor {
         crate::Predictor::FloatingPoint => {
             let Some(buf) = buf_mut else {
@@ -888,7 +898,7 @@ fn reconstruct_complex_float_typed<S: ComplexFloatSample>(
                         let idx_re = (x * bands_in_tile + b) * 2;
                         let re_raw = S::from_planes(&planes, idx_re);
                         let im_raw = S::from_planes(&planes, idx_re + 1);
-                        (*re_out, *im_out) = S::check(re_raw, im_raw, finite_nodata, &mut s);
+                        (*re_out, *im_out) = sample(re_raw, im_raw, &mut s);
                     }
                     *stat = s;
                 }
@@ -904,24 +914,16 @@ fn reconstruct_complex_float_typed<S: ComplexFloatSample>(
                     let re_row = &mut slab[row_off..row_off + w];
                     let mut s = *stat;
                     let im_row = &mut im_slabs[b][row_off..row_off + w];
-                    let (mut acc_re, mut acc_im) = (S::Bits::default(), S::Bits::default());
+                    let mut acc = S::Word::default();
                     for (x, (re_out, im_out)) in re_row.iter_mut().zip(im_row).enumerate() {
-                        let idx_re = (row_off + x) * comp_stride + b * 2;
-                        let d_re = S::bits_from_chunk(chunks[idx_re], byte_order);
-                        let d_im = S::bits_from_chunk(chunks[idx_re + 1], byte_order);
-                        let (re_bits, im_bits) = if horizontal {
-                            acc_re = S::add_bits(acc_re, d_re);
-                            acc_im = S::add_bits(acc_im, d_im);
-                            (acc_re, acc_im)
-                        } else {
-                            (d_re, d_im)
-                        };
-                        (*re_out, *im_out) = S::check(
-                            S::from_bits(re_bits),
-                            S::from_bits(im_bits),
-                            finite_nodata,
-                            &mut s,
-                        );
+                        let idx = (row_off + x) * bands_in_tile + b;
+                        let mut word = S::read_word(chunks[idx], byte_order, horizontal);
+                        if horizontal {
+                            word = S::add_words(acc, word);
+                            acc = word;
+                        }
+                        let (re, im) = S::components(word);
+                        (*re_out, *im_out) = sample(re, im, &mut s);
                     }
                     *stat = s;
                 }
@@ -944,7 +946,7 @@ fn reconstruct_complex_float_typed<S: ComplexFloatSample>(
 
 /// Reconstruct complex floating-point tiles (`CFloat32` when `!is_f64`, `CFloat64` when `is_f64`)
 /// across Predictor 1 (`None`), Predictor 2 (`HorizontalInt`), and Predictor 3 (`FloatingPoint`)
-/// using component stride `2 * bands_in_tile`, deinterleaving `(re, im)` into paired planar slabs.
+/// deinterleaving `(re, im)` into paired planar slabs.
 pub fn reconstruct_complex_float(
     raw: &[u8],
     raw_mut: Option<&mut [u8]>,
@@ -953,10 +955,36 @@ pub fn reconstruct_complex_float(
     predictor: crate::Predictor,
     nodata_f64: Option<f64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
+    reconstruct_complex_float_impl(raw, raw_mut, tile, is_f64, predictor, nodata_f64, false)
+}
+
+pub(crate) fn reconstruct_complex_float_impl(
+    raw: &[u8],
+    raw_mut: Option<&mut [u8]>,
+    tile: super::ReconstructTileSpec,
+    is_f64: bool,
+    predictor: crate::Predictor,
+    nodata_f64: Option<f64>,
+    preserve_components: bool,
+) -> Result<Vec<DecodedBand>, CodecError> {
     if is_f64 {
-        reconstruct_complex_float_typed::<f64>(raw, raw_mut, tile, predictor, nodata_f64)
+        reconstruct_complex_float_typed::<f64>(
+            raw,
+            raw_mut,
+            tile,
+            predictor,
+            nodata_f64,
+            preserve_components,
+        )
     } else {
-        reconstruct_complex_float_typed::<f32>(raw, raw_mut, tile, predictor, nodata_f64)
+        reconstruct_complex_float_typed::<f32>(
+            raw,
+            raw_mut,
+            tile,
+            predictor,
+            nodata_f64,
+            preserve_components,
+        )
     }
 }
 
@@ -1739,23 +1767,16 @@ mod tests {
 
             // Predictor::HorizontalInt
             let mut raw_p2 = Vec::new();
-            for y in 0..2 {
-                let mut prev = (0u32, 0u32);
-                for x in 0..2 {
-                    let (r, i) = cf32_pairs[y * 2 + x];
-                    let dr = r.to_bits().wrapping_sub(prev.0);
-                    let di = i.to_bits().wrapping_sub(prev.1);
-                    prev = (r.to_bits(), i.to_bits());
-                    match bo {
-                        ByteOrder::Little => {
-                            raw_p2.extend_from_slice(&dr.to_le_bytes());
-                            raw_p2.extend_from_slice(&di.to_le_bytes());
-                        }
-                        ByteOrder::Big => {
-                            raw_p2.extend_from_slice(&dr.to_be_bytes());
-                            raw_p2.extend_from_slice(&di.to_be_bytes());
-                        }
-                    }
+            for row in cf32_pairs.chunks_exact(2) {
+                let mut prev = 0;
+                for &(r, i) in row {
+                    let word = (u64::from(i.to_bits()) << 32) | u64::from(r.to_bits());
+                    let diff = word.wrapping_sub(prev);
+                    prev = word;
+                    raw_p2.extend(match bo {
+                        ByteOrder::Little => diff.to_le_bytes(),
+                        ByteOrder::Big => diff.to_be_bytes(),
+                    });
                 }
             }
             let b_p2 = reconstruct_complex_float(
@@ -1811,23 +1832,16 @@ mod tests {
             assert_eq!(b_none[0].stats.max, 13.0);
 
             let mut raw_p2 = Vec::new();
-            for y in 0..2 {
-                let mut prev = (0u64, 0u64);
-                for x in 0..2 {
-                    let (r, i) = cf64_pairs[y * 2 + x];
-                    let dr = r.to_bits().wrapping_sub(prev.0);
-                    let di = i.to_bits().wrapping_sub(prev.1);
-                    prev = (r.to_bits(), i.to_bits());
-                    match bo {
-                        ByteOrder::Little => {
-                            raw_p2.extend_from_slice(&dr.to_le_bytes());
-                            raw_p2.extend_from_slice(&di.to_le_bytes());
-                        }
-                        ByteOrder::Big => {
-                            raw_p2.extend_from_slice(&dr.to_be_bytes());
-                            raw_p2.extend_from_slice(&di.to_be_bytes());
-                        }
-                    }
+            for row in cf64_pairs.chunks_exact(2) {
+                let mut prev = 0;
+                for &(r, i) in row {
+                    let word = (u128::from(i.to_bits()) << 64) | u128::from(r.to_bits());
+                    let diff = word.wrapping_sub(prev);
+                    prev = word;
+                    raw_p2.extend(match bo {
+                        ByteOrder::Little => diff.to_le_bytes(),
+                        ByteOrder::Big => diff.to_be_bytes(),
+                    });
                 }
             }
             let b_p2 = reconstruct_complex_float(

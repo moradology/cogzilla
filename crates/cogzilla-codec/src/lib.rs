@@ -652,6 +652,7 @@ impl ThreadCodecState {
         compression: Compression,
         compressed: &[u8],
         dst: &mut [u8],
+        partial_rows: bool,
     ) -> Result<(), CodecError> {
         let written = match compression {
             Compression::None => {
@@ -712,7 +713,7 @@ impl ThreadCodecState {
                     zstd_into(compressed, dst)?
                 }
             }
-            Compression::Lzw => self.lzw.decode(compressed, dst)?,
+            Compression::Lzw => self.lzw.decode_into(compressed, dst, partial_rows)?,
             _ => {
                 return Err(CodecError::Deflate(
                     "unsupported compression in internal mask IFD".into(),
@@ -733,12 +734,14 @@ impl ThreadCodecState {
         compression: Compression,
         compressed: &[u8],
         expected: usize,
+        partial_rows: bool,
     ) -> Result<(), CodecError> {
         if self.scratch.len() < expected {
             self.scratch.resize(expected, 0);
         }
         let mut buf = std::mem::take(&mut self.scratch);
-        let res = self.decompress_block_into(compression, compressed, &mut buf[..expected]);
+        let res =
+            self.decompress_block_into(compression, compressed, &mut buf[..expected], partial_rows);
         self.scratch = buf;
         res
     }
@@ -1906,8 +1909,7 @@ pub fn decode_tile_rows_exact(
         layout,
         TileNodata::from_f64(nodata_f64),
         actual_rows,
-        true,
-        true,
+        TileDecodeMode::Masked,
     )
 }
 
@@ -1918,7 +1920,13 @@ pub fn decode_tile_rows_with_nodata(
     nodata: TileNodata,
     actual_rows: u32,
 ) -> Result<DecodedTile, CodecError> {
-    decode_tile_rows_exact_impl(compressed, layout, nodata, actual_rows, true, true)
+    decode_tile_rows_exact_impl(
+        compressed,
+        layout,
+        nodata,
+        actual_rows,
+        TileDecodeMode::Masked,
+    )
 }
 
 /// Like [`decode_tile_rows_with_nodata`], keeping LERC internal validity masks active while
@@ -1930,7 +1938,13 @@ pub fn decode_tile_rows_ignoring_alpha_with_nodata(
     nodata: TileNodata,
     actual_rows: u32,
 ) -> Result<DecodedTile, CodecError> {
-    decode_tile_rows_exact_impl(compressed, layout, nodata, actual_rows, false, true)
+    decode_tile_rows_exact_impl(
+        compressed,
+        layout,
+        nodata,
+        actual_rows,
+        TileDecodeMode::IgnoreAlpha,
+    )
 }
 
 /// Like [`decode_tile_rows_exact`], but preserves underlying color samples behind `alpha == 0`
@@ -1946,8 +1960,7 @@ pub fn decode_tile_rows_exact_unmasked(
         layout,
         TileNodata::from_f64(nodata_f64),
         actual_rows,
-        false,
-        false,
+        TileDecodeMode::Unmasked,
     )
 }
 
@@ -1958,7 +1971,21 @@ pub fn decode_tile_rows_unmasked_with_nodata(
     nodata: TileNodata,
     actual_rows: u32,
 ) -> Result<DecodedTile, CodecError> {
-    decode_tile_rows_exact_impl(compressed, layout, nodata, actual_rows, false, false)
+    decode_tile_rows_exact_impl(
+        compressed,
+        layout,
+        nodata,
+        actual_rows,
+        TileDecodeMode::Unmasked,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TileDecodeMode {
+    Masked,
+    IgnoreAlpha,
+    Unmasked,
+    Native,
 }
 
 fn decode_tile_rows_exact_impl(
@@ -1966,9 +1993,10 @@ fn decode_tile_rows_exact_impl(
     ifd: &BlockLayout,
     tile_nodata: TileNodata,
     actual_rows: u32,
-    apply_alpha_mask: bool,
-    apply_lerc_mask: bool,
+    mode: TileDecodeMode,
 ) -> Result<DecodedTile, CodecError> {
+    let apply_alpha_mask = mode == TileDecodeMode::Masked;
+    let apply_lerc_mask = mode != TileDecodeMode::Unmasked;
     let byte_order = ifd.byte_order;
     let nodata_f64 = tile_nodata.f64;
     let nodata: Option<f32> = nodata_f64.map(|v| v as f32);
@@ -2084,6 +2112,7 @@ fn decode_tile_rows_exact_impl(
             RawTileBuf::Shared(&compressed[..expected_bytes]),
             ifd,
             ReconstructBandsParams {
+                preserve_components: mode == TileDecodeMode::Native,
                 tile_h,
                 bands_in_tile,
                 byte_order,
@@ -2115,7 +2144,12 @@ fn decode_tile_rows_exact_impl(
             | Compression::Deflate
             | Compression::Zstd
             | Compression::Lzw => {
-                st.decompress_block_into_scratch(ifd.compression, compressed, expected_bytes)?;
+                st.decompress_block_into_scratch(
+                    ifd.compression,
+                    compressed,
+                    expected_bytes,
+                    tile_h < ifd.tile_height,
+                )?;
             }
             Compression::Jpeg => {
                 let raw_slice = &mut st.scratch[..expected_bytes];
@@ -2406,6 +2440,7 @@ fn decode_tile_rows_exact_impl(
             RawTileBuf::Mut(raw_slice),
             ifd,
             ReconstructBandsParams {
+                preserve_components: mode == TileDecodeMode::Native,
                 tile_h,
                 bands_in_tile,
                 byte_order: eff_byte_order,
@@ -2598,7 +2633,7 @@ fn alpha_is_all_opaque(alpha: &DecodedBand) -> bool {
     if alpha.stats.no_nodata && alpha.stats.min > 0.0 {
         return true;
     }
-    (0..alpha.data.len()).all(|i| alpha.data.get_f32(i) > 0.0)
+    (0..alpha.data.len()).all(|i| alpha.data.get_f64(i) > 0.0)
 }
 
 fn apply_rgba_alpha_if_present(
@@ -2753,6 +2788,7 @@ impl RawTileBuf<'_> {
 
 #[derive(Debug, Clone, Copy)]
 struct ReconstructBandsParams {
+    preserve_components: bool,
     tile_h: u32,
     bands_in_tile: usize,
     byte_order: ByteOrder,
@@ -2785,6 +2821,7 @@ fn reconstruct_bands(
     params: ReconstructBandsParams,
 ) -> Result<Vec<DecodedBand>, CodecError> {
     let ReconstructBandsParams {
+        preserve_components,
         tile_h,
         bands_in_tile,
         byte_order,
@@ -2950,48 +2987,21 @@ fn reconstruct_bands(
         (SampleType::CInt32, _, r) => {
             predictor::reconstruct_complex_int(r.as_slice(), tile, true, horiz, recon_nodata_f64)
         }
-        (SampleType::CFloat32, Predictor::FloatingPoint, RawTileBuf::Mut(r)) => {
-            predictor::reconstruct_complex_float(
-                &[],
-                Some(r),
+        (SampleType::CFloat32 | SampleType::CFloat64, p, r) => {
+            let (raw, raw_mut) = match r {
+                RawTileBuf::Mut(buf) if p == Predictor::FloatingPoint => (&[][..], Some(buf)),
+                _ => (r.as_slice(), None),
+            };
+            predictor::reconstruct_complex_float_impl(
+                raw,
+                raw_mut,
                 tile,
-                false,
-                Predictor::FloatingPoint,
+                ifd.sample_type == SampleType::CFloat64,
+                p,
                 recon_nodata_f64,
+                preserve_components,
             )
         }
-        (SampleType::CFloat32, Predictor::FloatingPoint, RawTileBuf::Shared(_)) => {
-            unreachable!("CFloat32 Predictor::FloatingPoint always uses scratch buffer")
-        }
-        (SampleType::CFloat32, p, r) => predictor::reconstruct_complex_float(
-            r.as_slice(),
-            None,
-            tile,
-            false,
-            p,
-            recon_nodata_f64,
-        ),
-        (SampleType::CFloat64, Predictor::FloatingPoint, RawTileBuf::Mut(r)) => {
-            predictor::reconstruct_complex_float(
-                &[],
-                Some(r),
-                tile,
-                true,
-                Predictor::FloatingPoint,
-                recon_nodata_f64,
-            )
-        }
-        (SampleType::CFloat64, Predictor::FloatingPoint, RawTileBuf::Shared(_)) => {
-            unreachable!("CFloat64 Predictor::FloatingPoint always uses scratch buffer")
-        }
-        (SampleType::CFloat64, p, r) => predictor::reconstruct_complex_float(
-            r.as_slice(),
-            None,
-            tile,
-            true,
-            p,
-            recon_nodata_f64,
-        ),
         (SampleType::Bool, _, _) => {
             unreachable!("TIFF IFDs never produce Bool sample types")
         }
@@ -3100,7 +3110,7 @@ pub fn apply_alpha_band_to_tile(tile: &mut DecodedTile, alpha: &DecodedBand) {
 
 fn apply_alpha_data_to_band(b: &mut DecodedBand, alpha: &BandData) {
     mask_band_where(b, alpha.len(), |i, _| {
-        let a = alpha.get_f32(i);
+        let a = alpha.get_f64(i);
         a <= 0.0 || a.is_nan()
     });
 }
@@ -3153,7 +3163,12 @@ pub fn decode_mask_tile_rows(
             let mut guard = cell.borrow_mut();
             let st_guard = ScratchShrinkGuard(&mut guard);
             let st = &mut *st_guard.0;
-            st.decompress_block_into_scratch(mask.compression, compressed, expected)?;
+            st.decompress_block_into_scratch(
+                mask.compression,
+                compressed,
+                expected,
+                h < mask.tile_height as usize,
+            )?;
             let packed = &st.scratch[..expected];
             if w.is_multiple_of(8) && packed.iter().all(|&b| b == 0xFF) {
                 return Ok(vec![255u8; w * h]);
@@ -3173,7 +3188,7 @@ pub fn decode_mask_tile_rows(
         let mut out = vec![0u8; expected];
         CODEC_STATE.with(|cell| {
             cell.borrow_mut()
-                .decompress_block_into(mask.compression, compressed, &mut out)
+                .decompress_block_into(mask.compression, compressed, &mut out, h < mask.tile_height as usize)
         })?;
         if mask.predictor == Predictor::HorizontalInt {
             for r in 0..h {
