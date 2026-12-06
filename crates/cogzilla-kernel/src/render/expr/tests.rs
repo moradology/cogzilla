@@ -479,7 +479,6 @@ fn render_expr_vm_pointwise_matches_bandmath_and_handles_where_and_oob() {
         }
     }
 
-    // All-nodata short-circuit when !contains_where(), vs non-short-circuit when contains_where().
     let empty_blk: [Option<&DecodedBand>; 1] = [None];
     let nd_src = all_nodata_src(32, 32, &empty_blk);
     let style = raw_f32_style(ResampleMode::Nearest);
@@ -511,23 +510,12 @@ fn render_expr_vm_pointwise_matches_bandmath_and_handles_where_and_oob() {
         }
     }
 
-    let nd_src3 = all_nodata_src(32, 32, &empty_blk);
-    let where_oob = decode_f32_plane(&render_expr_vm(
-        &oob_plan,
-        &[nd_src3],
-        &with_where,
-        &style,
-        (32, 32),
-    ));
-    for py in 0..N {
-        for px in 0..N {
-            let v = where_oob[py * N + px];
-            if px < 2 {
-                assert!(v.is_nan(), "where OOB pixel ({px},{py}) must be NaN, got {v}");
-            } else {
-                assert_eq!(v, 42.0, "where in-bounds pixel ({px},{py})");
-            }
-        }
+    let isnan = ExprProgram::compile("isnan(b1)").unwrap();
+    let src = all_nodata_src(32, 32, &empty_blk);
+    let values = decode_f32_plane(&render_expr_vm(&oob_plan, &[src], &isnan, &style, (32, 32)));
+    for row in values.chunks_exact(N) {
+        assert!(row[..2].iter().all(|v| v.is_nan()));
+        assert!(row[2..].iter().all(|&v| v == 1.0));
     }
 }
 

@@ -99,7 +99,7 @@ fn synthetic_2x_pansharpening_recovers_sharp_edges_and_nan_mask() {
         let (mut or, mut og, mut ob) = (vec![0.0f32; w * h], vec![0.0f32; w * h], vec![0.0f32; w * h]);
         pansharpen_scanline(
             [&up_r, &up_g, &up_b],
-            None,
+            Some(&[]),
             &pan,
             &params,
             [&mut or, &mut og, &mut ob],
@@ -213,7 +213,7 @@ fn hpm_preserves_2x_4x_spectral_ratios_and_is_seamless_and_shadow_safe() {
         let mut hpm_b = vec![0.0f32; w * h];
         pansharpen_hpm_strip(
             [&up_r, &up_g, &up_b],
-            None,
+            Some(&[]),
             &pan_pad,
             (w, h, halo),
             &params,
