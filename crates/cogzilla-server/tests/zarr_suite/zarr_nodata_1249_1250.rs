@@ -5,10 +5,8 @@
 use crate::common;
 use std::path::Path;
 
-use common::{
-    TempDir, decode_npy_f32, get, get_ok_json, post_json, test_engine, write_zarr_v3_coord_f64,
-    write_zarr_v3_group,
-};
+use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use common::{TempDir, decode_npy_f32, get, get_ok_json, post_json, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
@@ -16,52 +14,8 @@ fn i16_le(vals: &[i16]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-struct V3ChunkedArraySpec<'a> {
-    name: &'a str,
-    dtype: &'a str,
-    shape: &'a [u64],
-    chunk_shape: &'a [u64],
-    dims: &'a [&'a str],
-    fill_value: Value,
-    attrs: Value,
-}
-
-fn write_v3_array_chunks(root: &Path, spec: &V3ChunkedArraySpec<'_>, chunks: &[(&str, Vec<u8>)]) {
-    let V3ChunkedArraySpec {
-        name,
-        dtype,
-        shape,
-        chunk_shape,
-        dims,
-        ref fill_value,
-        ref attrs,
-    } = *spec;
-    let arr_dir = root.join(name);
-    std::fs::create_dir_all(&arr_dir).unwrap();
-    let meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": shape,
-        "data_type": dtype,
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": chunk_shape } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": fill_value,
-        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-        "dimension_names": dims,
-        "attributes": attrs,
-    });
-    std::fs::write(arr_dir.join("zarr.json"), meta.to_string()).unwrap();
-    for (rel_key, bytes) in chunks {
-        let p = arr_dir.join("c").join(rel_key);
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        std::fs::write(p, bytes).unwrap();
-    }
-}
-
 fn write_zarr_v2_2x3_i16_store(root: &Path, attrs: Value, data: &[i16]) {
-    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+    ZarrFixtureBuilder::v2()
         .coord_f64("x", &[0.5, 1.5, 2.5], json!({}))
         .coord_f64("y", &[1.5, 0.5], json!({}))
         .array_meta("v", &[2, 3], &[2, 3], "<i2", &["y", "x"], json!(-12345), attrs)
@@ -155,25 +109,12 @@ async fn issue_1249_vector_missing_value_masks_all_entries_and_preserves_v3_fill
     // 5) Zarr v3 control: vector missing_value masks [-9999, -32768], while storage fill_value
     // (-12345) remains valid when physically written and not declared in CF attributes (#1334).
     let v3_path = dir.path().join("v3.zarr");
-    write_zarr_v3_group(&v3_path, json!({}));
-    write_zarr_v3_coord_f64(&v3_path, "x", "x", &[0.5, 1.5, 2.5], Some("degrees_east"));
-    write_zarr_v3_coord_f64(&v3_path, "y", "y", &[1.5, 0.5], Some("degrees_north"));
-    write_v3_array_chunks(
-        &v3_path,
-        &V3ChunkedArraySpec {
-            name: "v",
-            dtype: "int16",
-            shape: &[2, 3],
-            chunk_shape: &[2, 3],
-            dims: &["y", "x"],
-            fill_value: json!(-12345),
-            attrs: json!({"missing_value": [-9999, -32768]}),
-        },
-        &[(
-            "0/0",
-            i16_le(&[-9999, -32768, -12345, 20, 30, 40]),
-        )],
-    );
+    ZarrFixtureBuilder::v3()
+        .coord_f64("x", &[0.5, 1.5, 2.5], json!({"units": "degrees_east"}))
+        .coord_f64("y", &[1.5, 0.5], json!({"units": "degrees_north"}))
+        .array_meta("v", &[2, 3], &[2, 3], "int16", &["y", "x"], json!(-12345), json!({"missing_value": [-9999, -32768]}))
+        .chunk("v", &[0, 0], i16_le(&[-9999, -32768, -12345, 20, 30, 40]))
+        .write_to_dir(&v3_path);
     let v3_url = format!("file://{}", v3_path.display());
     let (st, v3_pts) = post_json(
         &eng,
@@ -192,26 +133,14 @@ async fn issue_1249_vector_missing_value_masks_all_entries_and_preserves_v3_fill
 async fn issue_1250_nodata_override_adds_to_sentinel_consistently_across_all_routes() {
     let dir = TempDir::new("zarr_1250_nodata_override");
     let store_path = dir.path().join("v3_3d.zarr");
-    write_zarr_v3_group(&store_path, json!({}));
-    write_zarr_v3_coord_f64(&store_path, "time", "time", &[0.0, 1.0], Some("days since 2020-01-01"));
-    write_zarr_v3_coord_f64(&store_path, "x", "x", &[0.5, 1.5, 2.5], Some("degrees_east"));
-    write_zarr_v3_coord_f64(&store_path, "y", "y", &[1.5, 0.5], Some("degrees_north"));
-    write_v3_array_chunks(
-        &store_path,
-        &V3ChunkedArraySpec {
-            name: "v",
-            dtype: "int16",
-            shape: &[2, 2, 3],
-            chunk_shape: &[1, 2, 3],
-            dims: &["time", "y", "x"],
-            fill_value: json!(-9999),
-            attrs: json!({"_FillValue": -9999}),
-        },
-        &[
-            ("0/0/0", i16_le(&[-9999, -7, 10, 20, 30, 40])),
-            ("1/0/0", i16_le(&[-9999, -7, 11, 21, 31, 41])),
-        ],
-    );
+    ZarrFixtureBuilder::v3()
+        .coord_f64("time", &[0.0, 1.0], json!({"units": "days since 2020-01-01"}))
+        .coord_f64("x", &[0.5, 1.5, 2.5], json!({"units": "degrees_east"}))
+        .coord_f64("y", &[1.5, 0.5], json!({"units": "degrees_north"}))
+        .array_meta("v", &[2, 2, 3], &[1, 2, 3], "int16", &["time", "y", "x"], json!(-9999), json!({"_FillValue": -9999}))
+        .chunk("v", &[0, 0, 0], i16_le(&[-9999, -7, 10, 20, 30, 40]))
+        .chunk("v", &[1, 0, 0], i16_le(&[-9999, -7, 11, 21, 31, 41]))
+        .write_to_dir(&store_path);
 
     let eng = test_engine();
     let url = format!("file://{}", store_path.display());
