@@ -426,7 +426,8 @@ pub(super) async fn handle_mosaic_get(
             let (bounds, minz, maxz) = match endpoint.resolve_optional(engine).await? {
                 Some(m) => {
                     let info = mosaic_reader(engine, &m, pq).info();
-                    (m.bounds_wgs84(), pq.minzoom.or(Some(info.minzoom)), pq.maxzoom.or(Some(info.maxzoom)))
+                    let (minz, maxz) = resolve_zoom_range(info.minzoom, info.maxzoom, pq.minzoom, pq.maxzoom);
+                    (m.bounds_wgs84(), Some(minz), Some(maxz))
                 }
                 None => (None, pq.minzoom, pq.maxzoom),
             };

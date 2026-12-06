@@ -8,7 +8,7 @@ use crate::engine::{EngineError, TileEngine};
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, geotiff_render_format};
 use crate::http::geo::reproject_wgs84_bounds;
 use crate::http::ogc::apply_point_filters;
-use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_y_scale_ext, percent_decode};
+use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_y_scale_ext, percent_decode, resolve_zoom_range};
 use crate::http::pmtiles::{finalize_pmtiles_output, pmtiles_error_to_response};
 use crate::http::query::{ParsedQuery, PmTilesParams};
 use crate::http::request_helpers::plain_resp;
@@ -252,11 +252,8 @@ async fn handle_wmts(
     require_pmtiles_tms(tms_id)?;
     let (archive, meta) = open_archive_and_metadata(io, pmtiles, url).await?;
     let bounds = meta.bounds.unwrap_or_else(|| archive.header.wgs84_bounds());
-    let (minzoom, maxzoom) = crate::http::parsing::resolve_zoom_range(
-        archive.header.min_zoom,
-        archive.header.max_zoom,
-        pq.minzoom,
-        pq.maxzoom,
+    let (minzoom, maxzoom) = resolve_zoom_range(
+        archive.header.min_zoom, archive.header.max_zoom, pq.minzoom, pq.maxzoom,
     );
     let tile_format = pq
         .tile_format
@@ -334,19 +331,15 @@ async fn handle_point(
     Ok(json_ok(&pt, "application/json"))
 }
 
-fn has_explicit_tilesize(pq: &ParsedQuery) -> bool {
-    pq.keys.iter().any(|k| matches!(k.as_str(), "tile_size" | "tilesize" | "size" | "scale"))
-}
-
-fn can_zero_decode_passthrough(
-    archive: &OpenedPmTiles,
+fn passthrough_content_type(
+    native: TileType,
     scale_opt: Option<u32>,
-    ext_opt: Option<&str>,
+    output_ext: Option<&str>,
     pq: &ParsedQuery,
     pp: &PmTilesParams,
-) -> bool {
+) -> Option<&'static str> {
     if scale_opt.is_some_and(|s| s != 1)
-        || has_explicit_tilesize(pq)
+        || pq.has_explicit_tile_size()
         || pq.buffer > 0.0
         || pq.algorithm.is_some()
         || pq.expr_raw.is_some()
@@ -362,12 +355,12 @@ fn can_zero_decode_passthrough(
         || pq.resample != ResampleMode::Nearest
         || pq.reproject != ResampleMode::Nearest
     {
-        return false;
+        return None;
     }
-    match ext_opt.or(pq.format_param.as_deref()) {
-        None => archive.header.tile_type.content_type().is_some(),
-        Some(ext) => ext_matches_tile_type(&ext.to_ascii_lowercase(), archive.header.tile_type),
+    if output_ext.is_some_and(|ext| !ext_matches_tile_type(&ext.to_ascii_lowercase(), native)) {
+        return None;
     }
+    native.content_type()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -459,12 +452,17 @@ async fn handle_tile(
 
         // 1. Zero-decode pass-through fast path (re-evaluated per archive on retry so format
         //    changes such as PNG -> JPEG on a .png request fall back to decoded re-encoding).
-        let rendered = if can_zero_decode_passthrough(&archive, scale_opt, ext_opt, pq, pp) {
-            let ct = archive
-                .header
-                .tile_type
-                .content_type()
-                .ok_or_else(|| TilerError::NotImplemented("unsupported PMTiles tile_type".into()))?;
+        let native = archive.header.tile_type;
+        let native_quality = match native {
+            TileType::Webp => pq.keys.iter().any(|k| k == "quality"),
+            TileType::Jpeg => pq.webp_quality.is_some(),
+            _ => false,
+        };
+        let requested_ext = ext_opt.or(pq.format_param.as_deref());
+        let passthrough_ct = passthrough_content_type(native, scale_opt, requested_ext, pq, pp);
+        let output_ext = requested_ext
+            .or_else(|| native.default_ext().filter(|_| passthrough_ct.is_some() && native_quality));
+        let rendered = if let Some(ct) = passthrough_ct.filter(|_| !native_quality) {
             engine
                 .tile_cache
                 .get_or_render(cache_key, || {
@@ -502,9 +500,9 @@ async fn handle_tile(
                 )));
             }
 
-            let req_ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+            let req_ext = output_ext.unwrap_or("png").to_ascii_lowercase();
             let (base_fmt, content_type) =
-                parse_ext_format(req_ext, pq.webp_quality, pq.jpeg_quality)?;
+                parse_ext_format(&req_ext, pq.webp_quality, pq.jpeg_quality)?;
             let use_terrain_decode = terrain_encoding.is_some()
                 && (pq.algorithm.is_some()
                     || !pq.rescale.is_empty()
@@ -516,7 +514,7 @@ async fn handle_tile(
 
             let render_params = PmTilesRenderParams {
                 z, x, y, scale_opt,
-                has_explicit_ts: has_explicit_tilesize(pq),
+                has_explicit_ts: pq.has_explicit_tile_size(),
                 requested_tile_size: pq.tile_size,
                 max_ts: crate::config::Config::global().max_tilesize,
                 buffer: pq.buffer,

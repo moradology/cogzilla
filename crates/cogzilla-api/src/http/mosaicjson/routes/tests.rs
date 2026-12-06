@@ -712,13 +712,16 @@ async fn ogc_tilesets_list_and_single_tms_routes() {
     let (st, _, body) = send_req(
         &engine,
         Method::GET,
-        "/mosaic/demo/tiles/WebMercatorQuad",
+        "/mosaic/demo/tiles/WebMercatorQuad?minzoom=8",
         &[],
         Bytes::new(),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     let ts: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let limits = ts["tileMatrixSetLimits"].as_array().unwrap();
+    assert_eq!(limits.len(), 1);
+    assert_eq!(limits[0]["tileMatrix"], "8");
     assert!(ts.get("tileMatrixSetURI").is_some() || ts.get("crs").is_some());
 
     let (st, _, _) =
