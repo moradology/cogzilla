@@ -1245,6 +1245,67 @@ impl OpenedCog {
     }
 }
 
+/// Construct a synthetic uniform tile for `ifd` (`fill = Some(v)` for sparse unwritten-tile fill,
+/// or `fill = None` for an all-nodata / sparse-transparent tile) matching all 6 `BandData` types.
+fn synthetic_tile_for_ifd(ifd: &IfdMeta, actual_rows: u32, fill: Option<f64>) -> DecodedTile {
+    let bands = match ifd.planar_config {
+        PlanarConfig::Chunky => ifd.samples_per_pixel.max(1) as usize,
+        _ => 1,
+    };
+    let px = (ifd.tile_width as usize) * (actual_rows as usize);
+    let wide = ifd.sample_type.needs_f64();
+    let complex = ifd.sample_type.is_complex();
+    let stats = match fill {
+        Some(v) => cogzilla_codec::BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: v.abs() as f32,
+            max: v.abs() as f32,
+        },
+        None => cogzilla_codec::BlockStats::ALL_NODATA,
+    };
+    let band = || cogzilla_codec::DecodedBand {
+        data: if complex && wide {
+            let (re_v, im_v) = fill.map_or((f64::NAN, f64::NAN), |v| (v, 0.0));
+            BandData::ComplexF64 {
+                re: vec![re_v; px].into_boxed_slice(),
+                im: vec![im_v; px].into_boxed_slice(),
+            }
+        } else if complex {
+            let (re_v, im_v) = fill.map_or((f32::NAN, f32::NAN), |v| (v as f32, 0.0));
+            BandData::ComplexF32 {
+                re: cogzilla_codec::AlignedF32Slab::filled(px, re_v),
+                im: cogzilla_codec::AlignedF32Slab::filled(px, im_v),
+            }
+        } else if ifd.sample_type == cogzilla_raster::SampleType::Int64 {
+            BandData::I64 {
+                data: vec![fill.map_or(0, |v| v as i64); px].into_boxed_slice(),
+                nodata: None,
+                valid: fill.is_none().then(|| vec![0u8; px].into_boxed_slice()),
+            }
+        } else if ifd.sample_type == cogzilla_raster::SampleType::Uint64 {
+            BandData::U64 {
+                data: vec![fill.map_or(0, |v| v as u64); px].into_boxed_slice(),
+                nodata: None,
+                valid: fill.is_none().then(|| vec![0u8; px].into_boxed_slice()),
+            }
+        } else if wide {
+            BandData::F64(vec![fill.unwrap_or(f64::NAN); px].into_boxed_slice())
+        } else {
+            BandData::F32(cogzilla_codec::AlignedF32Slab::filled(
+                px,
+                fill.map_or(f32::NAN, |v| v as f32),
+            ))
+        },
+        width: ifd.tile_width,
+        height: actual_rows,
+        stats,
+    };
+    DecodedTile {
+        bands: (0..bands).map(|_| band()).collect(),
+    }
+}
+
 /// Build or fetch from `cache` the shared fill tile for an unwritten (`byte_count == 0`) sparse
 /// tile of `cog`'s IFD `ifd_idx`.
 pub(crate) fn sparse_tile_for_cog(
@@ -1262,53 +1323,7 @@ pub(crate) fn sparse_tile_for_cog(
         return Some(t);
     }
     let ifd = &cog.index.ifds[ifd_idx];
-    let bands = match ifd.planar_config {
-        PlanarConfig::Chunky => ifd.samples_per_pixel.max(1) as usize,
-        _ => 1,
-    };
-    let px = (ifd.tile_width as usize) * (ifd.tile_height as usize);
-    let wide = ifd.sample_type.needs_f64();
-    let complex = ifd.sample_type.is_complex();
-    let band = || cogzilla_codec::DecodedBand {
-        data: if complex && wide {
-            BandData::ComplexF64 {
-                re: vec![fill; px].into_boxed_slice(),
-                im: vec![0.0; px].into_boxed_slice(),
-            }
-        } else if complex {
-            BandData::ComplexF32 {
-                re: cogzilla_codec::AlignedF32Slab::filled(px, fill as f32),
-                im: cogzilla_codec::AlignedF32Slab::filled(px, 0.0),
-            }
-        } else if ifd.sample_type == cogzilla_raster::SampleType::Int64 {
-            BandData::I64 {
-                data: vec![fill as i64; px].into_boxed_slice(),
-                nodata: None,
-                valid: None,
-            }
-        } else if ifd.sample_type == cogzilla_raster::SampleType::Uint64 {
-            BandData::U64 {
-                data: vec![fill as u64; px].into_boxed_slice(),
-                nodata: None,
-                valid: None,
-            }
-        } else if wide {
-            BandData::F64(vec![fill; px].into_boxed_slice())
-        } else {
-            BandData::F32(cogzilla_codec::AlignedF32Slab::filled(px, fill as f32))
-        },
-        width: ifd.tile_width,
-        height: ifd.tile_height,
-        stats: cogzilla_codec::BlockStats {
-            all_nodata: false,
-            no_nodata: true,
-            min: fill.abs() as f32,
-            max: fill.abs() as f32,
-        },
-    };
-    let tile = Arc::new(DecodedTile {
-        bands: (0..bands).map(|_| band()).collect(),
-    });
+    let tile = Arc::new(synthetic_tile_for_ifd(ifd, ifd.tile_height, Some(fill)));
     cache.insert_ready(key, tile.clone());
     Some(tile)
 }
@@ -1798,6 +1813,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
         let mut req_targets: Vec<BatchRangeTarget> = Vec::new();
         let mut sidecars = SidecarBatch::new(owned.len());
 
+        let mut from_raw_cache = vec![false; owned.len()];
         for (oi, &(slot, _, offset, count)) in owned.iter().enumerate() {
             let tile_idx = tile_indices[slot];
             if sidecars.plan_slot(oi, ifd, sidecar, tile_idx, &mut reqs, &mut req_targets) {
@@ -1812,6 +1828,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                 && let Some(hit) = rc.get(&bkey)
             {
                 primary_bytes[oi] = Some(hit);
+                from_raw_cache[oi] = true;
             } else {
                 req_targets.push(BatchRangeTarget::Primary(oi));
                 reqs.push(TileByteReq {
@@ -1849,40 +1866,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             let actual_rows = ifd.block_height(tile_idx);
 
             if sidecars.sparse_transparent[oi] {
-                let bands = match ifd.planar_config {
-                    PlanarConfig::Chunky => ifd.samples_per_pixel.max(1) as usize,
-                    _ => 1,
-                };
-                let px = (ifd.tile_width as usize) * (actual_rows as usize);
-                let mut tile = DecodedTile {
-                    bands: (0..bands)
-                        .map(|_| cogzilla_codec::DecodedBand {
-                            data: match ifd.sample_type {
-                                cogzilla_raster::SampleType::Int64 => BandData::I64 {
-                                    data: vec![0i64; px].into_boxed_slice(),
-                                    nodata: None,
-                                    valid: Some(vec![0u8; px].into_boxed_slice()),
-                                },
-                                cogzilla_raster::SampleType::Uint64 => BandData::U64 {
-                                    data: vec![0u64; px].into_boxed_slice(),
-                                    nodata: None,
-                                    valid: Some(vec![0u8; px].into_boxed_slice()),
-                                },
-                                st if st.needs_f64() => {
-                                    BandData::F64(vec![f64::NAN; px].into_boxed_slice())
-                                }
-                                _ => {
-                                    BandData::F32(cogzilla_codec::AlignedF32Slab::filled(px, f32::NAN))
-                                }
-                            },
-                            width: ifd.tile_width,
-                            height: actual_rows,
-                            stats: cogzilla_codec::BlockStats::ALL_NODATA,
-                        })
-                        .collect(),
-                };
-                mark_tile_all_nodata(&mut tile);
-                let arc = Arc::new(tile);
+                let arc = Arc::new(synthetic_tile_for_ifd(ifd, actual_rows, None));
                 if let Some(g) = guard {
                     g.complete(arc.clone());
                 }
@@ -1893,14 +1877,6 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             let Some(raw) = primary_bytes[oi].take() else {
                 continue;
             };
-            if let Some(rc) = raw_cache {
-                let bkey = BlockKey {
-                    dataset_id: cog.source_id,
-                    ifd_idx: ifd_idx as u16,
-                    tile_idx,
-                };
-                rc.put(bkey, raw.clone(), decoded_block_bytes);
-            }
 
             let decoded_res = decode_tile_rows_for_mode::<APPLY_MASK>(
                 &raw,
@@ -1923,7 +1899,18 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                 Ok(tile)
             });
 
-            results[slot] = Some(finish_block_guard(guard, decoded_res)?);
+            let arc = finish_block_guard(guard, decoded_res)?;
+            if !from_raw_cache[oi]
+                && let Some(rc) = raw_cache
+            {
+                let bkey = BlockKey {
+                    dataset_id: cog.source_id,
+                    ifd_idx: ifd_idx as u16,
+                    tile_idx,
+                };
+                rc.put(bkey, raw, decoded_block_bytes);
+            }
+            results[slot] = Some(arc);
         }
     }
 
@@ -4618,15 +4605,17 @@ impl CogStore {
         let sidecar = ctx.ifd.validity_sidecar(APPLY_MASK);
 
         for (i, item) in owned.iter().enumerate() {
+            if let Some(Some(tidx)) = ctx.tile_indices.get(item.slot)
+                && sidecars.plan_slot(i, ctx.ifd, sidecar, *tidx, &mut reqs, &mut targets)
+            {
+                continue;
+            }
             targets.push(BatchRangeTarget::Primary(i));
             reqs.push(TileByteReq {
                 slot: targets.len() - 1,
                 offset: item.offset,
                 len: item.count,
             });
-            if let Some(Some(tidx)) = ctx.tile_indices.get(item.slot) {
-                sidecars.plan_slot(i, ctx.ifd, sidecar, *tidx, &mut reqs, &mut targets);
-            }
         }
 
         let mut spans = coalesce_ranges(reqs, range_gap_threshold_bytes(), MAX_COALESCED_SPAN);
@@ -4713,6 +4702,15 @@ impl CogStore {
             let nodata = cog_tile_nodata(&ctx.cog.index);
             for (i, owned_slot) in owned.iter_mut().enumerate() {
                 let orig_slot = owned_slot.slot;
+                let rows = ctx.block_rows(orig_slot);
+                if sidecars.sparse_transparent[i] {
+                    let arc = Arc::new(synthetic_tile_for_ifd(ctx.ifd, rows, None));
+                    if let Some(guard) = owned_slot.guard.take() {
+                        guard.complete(arc.clone());
+                    }
+                    results[orig_slot] = Some(arc);
+                    continue;
+                }
                 let Some(ref raw_primary) = primary_bytes[i] else {
                     fetch_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
                         required: owned_slot.offset.saturating_add(owned_slot.count as u64),
@@ -4720,7 +4718,6 @@ impl CogStore {
                     }));
                     break;
                 };
-                let rows = ctx.block_rows(orig_slot);
                 let tidx = ctx.tile_indices.get(orig_slot).and_then(|o| *o);
                 match decode_tile_rows_for_mode::<APPLY_MASK>(
                     raw_primary,
