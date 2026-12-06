@@ -468,7 +468,7 @@ fn insert_for_fetch_overflow_is_noop_and_preserves_state_1665() {
 
     // Overflowing range ends on insert_for_fetch and get must neither panic nor corrupt state.
     let ep_ovf = cache.begin_fetch();
-    cache.insert_for_fetch(uri, u64::MAX, &mk_resp(&[9], Some("\"v1\"")), ep_ovf);
+    cache.insert_for_fetch(uri, u64::MAX, &mk_resp(&[9], Some("\"v2\"")), ep_ovf);
     cache.insert_for_fetch(uri, u64::MAX - 2, &mk_resp(&[9, 9, 9, 9], Some("\"v1\"")), ep_ovf);
 
     assert_eq!(cache.used_bytes(), 4);

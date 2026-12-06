@@ -8,6 +8,14 @@ use lambda_http::{
     Body, Error, Request, RequestExt, Response, request::RequestContext, run, service_fn,
 };
 
+fn stage_remainder<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    match path.strip_prefix(prefix)? {
+        "" => Some("/"),
+        rest if rest.starts_with('/') => Some(rest),
+        _ => None,
+    }
+}
+
 /// Strip a leading `/{stage}` prefix added by API Gateway v1 (REST) or API Gateway v2 named stages
 /// (anything other than `$default`), preserving any query string and mapping `/{stage}` -> `/`.
 /// Returns `(rewritten_uri, Some("/{stage}"))` when a stage prefix was stripped so downstream
@@ -21,15 +29,7 @@ fn strip_stage_prefix(
     };
     let path = uri.path();
     let prefix = format!("/{s}");
-    let stripped = if let Some(rest) = path.strip_prefix(&prefix) {
-        if rest.is_empty() {
-            "/"
-        } else if rest.starts_with('/') {
-            rest
-        } else {
-            return (uri.clone(), None);
-        }
-    } else {
+    let Some(stripped) = stage_remainder(path, &prefix) else {
         return (uri.clone(), None);
     };
     let new_pq = match uri.query() {
@@ -68,14 +68,9 @@ async fn lambda_handler(engine: Arc<TileEngine>, event: Request) -> Result<Respo
     // Only inject `x-forwarded-prefix: /{stage}` when the public request path actually begins
     // with `/{stage}` (avoids breaking custom domains mapped to a named stage).
     if let Some(prefix) = stage_prefix {
-        let public_has_stage = match public_path.as_deref() {
-            Some(p) => {
-                p == prefix.as_str()
-                    || p.strip_prefix(prefix.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            }
-            None => true,
-        };
+        let public_has_stage = public_path
+            .as_deref()
+            .is_none_or(|path| stage_remainder(path, &prefix).is_some());
         if public_has_stage && !parts.headers.contains_key("x-forwarded-prefix")
             && let Ok(hv) = lambda_http::http::HeaderValue::from_str(&prefix) {
                 parts.headers.insert("x-forwarded-prefix", hv);

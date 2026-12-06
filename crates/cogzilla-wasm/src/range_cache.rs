@@ -23,28 +23,7 @@ struct CachedSpan {
     start: u64,
     end: u64, // exclusive
     total_size: Option<u64>,
-    etag: Option<String>,
-    last_modified: Option<String>,
     bytes: Bytes,
-}
-
-impl CachedSpan {
-    fn matches_validator(&self, validator: Option<&RemoteValidator>) -> bool {
-        let Some(v) = validator else {
-            return true;
-        };
-        if let Some(ref want_etag) = v.etag
-            && self.etag.as_deref() != Some(want_etag.as_str())
-        {
-            return false;
-        }
-        if let Some(ref want_lm) = v.last_modified
-            && self.last_modified.as_deref() != Some(want_lm.as_str())
-        {
-            return false;
-        }
-        true
-    }
 }
 
 /// Per-URI resident generation and its cached byte spans.
@@ -59,6 +38,25 @@ struct UriEntry {
     /// request from clobbering a newer generation that finished first.
     version_epoch: u64,
     spans: Vec<CachedSpan>,
+}
+
+impl UriEntry {
+    fn matches_validator(&self, validator: Option<&RemoteValidator>) -> bool {
+        let Some(v) = validator else {
+            return true;
+        };
+        if let Some(ref want_etag) = v.etag
+            && self.version.0.as_deref() != Some(want_etag.as_str())
+        {
+            return false;
+        }
+        if let Some(ref want_lm) = v.last_modified
+            && self.version.1.as_deref() != Some(want_lm.as_str())
+        {
+            return false;
+        }
+        true
+    }
 }
 
 /// Bounded high-water mark table of recently evicted/invalidated/oversized URI epochs so
@@ -207,9 +205,10 @@ impl CompressedRangeCache {
         }
         let end = offset.checked_add(len)?;
         let entry = self.by_uri.get_mut(uri)?;
-        let found = entry.spans.iter_mut().find(|s| {
-            s.start <= offset && end <= s.end && s.matches_validator(validator)
-        })?;
+        if !entry.matches_validator(validator) {
+            return None;
+        }
+        let found = entry.spans.iter_mut().find(|s| s.start <= offset && end <= s.end)?;
 
         let rel_start = usize::try_from(offset - found.start).ok()?;
         let rel_end = usize::try_from(end - found.start).ok()?;
@@ -218,8 +217,8 @@ impl CompressedRangeCache {
         }
         let resp = RangeResponse {
             bytes: found.bytes.slice(rel_start..rel_end),
-            etag: found.etag.clone(),
-            last_modified: found.last_modified.clone(),
+            etag: entry.version.0.clone(),
+            last_modified: entry.version.1.clone(),
             total_size: found.total_size,
         };
         // Advance `found.id` so earlier queue markers for this span become stale and are
@@ -255,7 +254,11 @@ impl CompressedRangeCache {
         if fetch_epoch < self.clear_epoch {
             return;
         }
-        // Always check generation changes first so even an oversized or empty response invalidates
+        let len = resp.bytes.len();
+        let Some(end) = start.checked_add(len as u64) else {
+            return;
+        };
+        // Check generation changes before the size budget so even an oversized or empty response invalidates
         // stale spans from an older generation of the same URI (including tagged <-> untagged).
         if self.recent_epoch(uri).is_some_and(|ep| fetch_epoch < ep) {
             return;
@@ -271,16 +274,12 @@ impl CompressedRangeCache {
             }
         }
 
-        let len = resp.bytes.len();
         if self.max_bytes == 0 || len == 0 || len > self.max_bytes {
             if self.max_bytes > 0 {
                 self.record_recent_epoch(uri, fetch_epoch);
             }
             return;
         }
-        let Some(end) = start.checked_add(len as u64) else {
-            return;
-        };
 
         // Avoid storing duplicate identical span within the same resident generation.
         if let Some(entry) = self.by_uri.get(uri)
@@ -302,8 +301,6 @@ impl CompressedRangeCache {
             start,
             end,
             total_size: resp.total_size,
-            etag: resp.etag.clone(),
-            last_modified: resp.last_modified.clone(),
             bytes: resp.bytes.clone(),
         };
         self.used_bytes += len;
