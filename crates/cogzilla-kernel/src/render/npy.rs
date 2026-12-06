@@ -167,26 +167,47 @@ pub fn encode_npy_typed(
     absent: Option<f32>,
     mask: bool,
 ) -> Bytes {
+    encode_npy_typed_slice(
+        values, bands, height, width, kind, absent.map(f64::from), None, mask, f64::from,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_npy_typed_slice<T: Copy>(
+    values: &[T],
+    bands: usize,
+    height: usize,
+    width: usize,
+    kind: SampleType,
+    absent: Option<f64>,
+    alpha_mask: Option<&[f32]>,
+    mask: bool,
+    to_f64: impl Fn(T) -> f64,
+) -> Bytes {
     let pixels = width * height;
     let planes = bands + usize::from(mask);
     let hdr = encode_npy_header(npy_descr(kind), &[planes, height, width]);
     let mut out = Vec::with_capacity(hdr.len() + planes * pixels * kind.bytes_per_sample());
     out.extend_from_slice(&hdr);
-    let absent = absent.map_or(
-        if kind.storable_range().is_none() {
-            f64::NAN
-        } else {
-            0.0
-        },
-        f64::from,
-    );
+    let absent = absent.unwrap_or(if kind.storable_range().is_none() { f64::NAN } else { 0.0 });
     let data = &values[..(bands * pixels).min(values.len())];
-    let vals = data
-        .iter()
-        .map(|v| if v.is_nan() { absent } else { f64::from(*v) });
+    let vals = data.iter().map(|&v| {
+        let f = to_f64(v);
+        if f.is_nan() { absent } else { f }
+    });
+    if mask && let Some(alpha) = alpha_mask.filter(|a| a.len() == pixels) {
+        if supports_continuous_alpha(kind) {
+            write_npy_typed_planes(&mut out, kind, vals, None::<std::iter::Empty<bool>>);
+            write_continuous_alpha_plane(&mut out, kind, alpha.iter().copied());
+            return Bytes::from(out);
+        }
+        let mask_bits = Some(alpha.iter().map(|&m| is_valid_mask_sample(f64::from(m))));
+        write_npy_typed_planes(&mut out, kind, vals, mask_bits);
+        return Bytes::from(out);
+    }
     let mask_bits = mask.then(|| {
         (0..pixels).map(|i| {
-            (0..bands).any(|band| data.get(band * pixels + i).is_some_and(|v| !v.is_nan()))
+            (0..bands).any(|band| data.get(band * pixels + i).is_some_and(|&v| !to_f64(v).is_nan()))
         })
     });
     write_npy_typed_planes(&mut out, kind, vals, mask_bits);
@@ -369,38 +390,39 @@ pub fn encode_npy_typed_f64_with_alpha(
     mask: bool,
     prepare: impl Fn(f64) -> f64,
 ) -> Bytes {
+    encode_npy_typed_slice(values, bands, height, width, kind, absent, alpha_mask, mask, |v| {
+        if v.is_nan() { v } else { prepare(v) }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_npy_exact_int<T: Copy>(
+    descr: &str,
+    values: &[Option<T>],
+    bands: usize,
+    height: usize,
+    width: usize,
+    fill: T,
+    mask: bool,
+    mask_valid: T,
+    mask_invalid: T,
+    to_le: fn(T) -> [u8; 8],
+) -> Bytes {
     let pixels = width * height;
     let planes = bands + usize::from(mask);
-    let hdr = encode_npy_header(npy_descr(kind), &[planes, height, width]);
-    let mut out = Vec::with_capacity(hdr.len() + planes * pixels * kind.bytes_per_sample());
+    let hdr = encode_npy_header(descr, &[planes, height, width]);
+    let mut out = Vec::with_capacity(hdr.len() + planes * pixels * 8);
     out.extend_from_slice(&hdr);
-    let absent = absent.unwrap_or(if kind.storable_range().is_none() {
-        f64::NAN
-    } else {
-        0.0
-    });
     let data = &values[..(bands * pixels).min(values.len())];
-    let vals = data
-        .iter()
-        .map(|&v| if v.is_nan() { absent } else { prepare(v) });
-    if mask
-        && let Some(alpha) = alpha_mask.filter(|a| a.len() == pixels)
-    {
-        if supports_continuous_alpha(kind) {
-            write_npy_typed_planes(&mut out, kind, vals, None::<std::iter::Empty<bool>>);
-            write_continuous_alpha_plane(&mut out, kind, alpha.iter().copied());
-            return Bytes::from(out);
-        }
-        let mask_bits = Some(alpha.iter().map(|&m| is_valid_mask_sample(f64::from(m))));
-        write_npy_typed_planes(&mut out, kind, vals, mask_bits);
-        return Bytes::from(out);
+    for &v in data {
+        out.extend_from_slice(&to_le(v.unwrap_or(fill)));
     }
-    let mask_bits = mask.then(|| {
-        (0..pixels).map(|i| {
-            (0..bands).any(|band| data.get(band * pixels + i).is_some_and(|v| !v.is_nan()))
-        })
-    });
-    write_npy_typed_planes(&mut out, kind, vals, mask_bits);
+    if mask {
+        for i in 0..pixels {
+            let valid = (0..bands).any(|b| data.get(b * pixels + i).is_some_and(Option::is_some));
+            out.extend_from_slice(&to_le(if valid { mask_valid } else { mask_invalid }));
+        }
+    }
     Bytes::from(out)
 }
 
@@ -414,24 +436,10 @@ pub fn encode_npy_exact_i64(
     absent: Option<i64>,
     mask: bool,
 ) -> Bytes {
-    let pixels = width * height;
-    let planes = bands + usize::from(mask);
-    let hdr = encode_npy_header("<i8", &[planes, height, width]);
-    let mut out = Vec::with_capacity(hdr.len() + planes * pixels * 8);
-    out.extend_from_slice(&hdr);
-    let fill = absent.unwrap_or(0);
-    let data = &values[..(bands * pixels).min(values.len())];
-    for &v in data {
-        out.extend_from_slice(&v.unwrap_or(fill).to_le_bytes());
-    }
-    if mask {
-        for i in 0..pixels {
-            let valid = (0..bands).any(|b| data.get(b * pixels + i).is_some_and(Option::is_some));
-            let m = if valid { i64::MAX } else { i64::MIN };
-            out.extend_from_slice(&m.to_le_bytes());
-        }
-    }
-    Bytes::from(out)
+    encode_npy_exact_int(
+        "<i8", values, bands, height, width, absent.unwrap_or(0), mask, i64::MAX, i64::MIN,
+        i64::to_le_bytes,
+    )
 }
 
 /// Encode exact CHW `u64` planes (`Option<u64>`, where `None` is filled with `absent.unwrap_or(0)`
@@ -444,24 +452,10 @@ pub fn encode_npy_exact_u64(
     absent: Option<u64>,
     mask: bool,
 ) -> Bytes {
-    let pixels = width * height;
-    let planes = bands + usize::from(mask);
-    let hdr = encode_npy_header("<u8", &[planes, height, width]);
-    let mut out = Vec::with_capacity(hdr.len() + planes * pixels * 8);
-    out.extend_from_slice(&hdr);
-    let fill = absent.unwrap_or(0);
-    let data = &values[..(bands * pixels).min(values.len())];
-    for &v in data {
-        out.extend_from_slice(&v.unwrap_or(fill).to_le_bytes());
-    }
-    if mask {
-        for i in 0..pixels {
-            let valid = (0..bands).any(|b| data.get(b * pixels + i).is_some_and(Option::is_some));
-            let m = if valid { u64::MAX } else { u64::MIN };
-            out.extend_from_slice(&m.to_le_bytes());
-        }
-    }
-    Bytes::from(out)
+    encode_npy_exact_int(
+        "<u8", values, bands, height, width, absent.unwrap_or(0), mask, u64::MAX, u64::MIN,
+        u64::to_le_bytes,
+    )
 }
 
 /// Prepend a NumPy v1.0 `.npy` `<f4` header to raw CHW little-endian float32 bytes.
@@ -512,43 +506,12 @@ pub fn wrap_raw_f32_as_npy_with_alpha_mask(
     let zero_le = 0.0f32.to_le_bytes();
     if alpha_mask.is_none() && raw.len() >= bands * plane_bytes {
         for (px, dst_slot) in mask_out.chunks_exact_mut(4).enumerate() {
-            let px_off = px * 4;
-            let mut any_valid = false;
-            for b in 0..bands {
-                let off = b * plane_bytes + px_off;
-                let bits = u32::from_le_bytes([
-                    raw[off],
-                    raw[off + 1],
-                    raw[off + 2],
-                    raw[off + 3],
-                ]);
-                // IEEE-754 f32 is finite iff exponent bits (0x7f80_0000) are not all 1s.
-                if (bits & 0x7f80_0000) != 0x7f80_0000 {
-                    any_valid = true;
-                    break;
-                }
-            }
+            let any_valid = any_band_finite_le_f32::<false>(&raw, bands, plane_bytes, px * 4);
             dst_slot.copy_from_slice(if any_valid { &valid_le } else { &zero_le });
         }
     } else {
         for (px, dst_slot) in mask_out.chunks_exact_mut(4).enumerate() {
-            let px_off = px * 4;
-            let mut any_valid = false;
-            for b in 0..bands {
-                let off = b * plane_bytes + px_off;
-                if off + 4 <= raw.len() {
-                    let bits = u32::from_le_bytes([
-                        raw[off],
-                        raw[off + 1],
-                        raw[off + 2],
-                        raw[off + 3],
-                    ]);
-                    if (bits & 0x7f80_0000) != 0x7f80_0000 {
-                        any_valid = true;
-                        break;
-                    }
-                }
-            }
+            let any_valid = any_band_finite_le_f32::<true>(&raw, bands, plane_bytes, px * 4);
             if !any_valid {
                 dst_slot.copy_from_slice(&zero_le);
             } else if let Some(alpha) = alpha_mask {
@@ -565,6 +528,27 @@ pub fn wrap_raw_f32_as_npy_with_alpha_mask(
         }
     }
     Bytes::from(out)
+}
+
+#[inline(always)]
+fn any_band_finite_le_f32<const CHECKED: bool>(
+    raw: &[u8],
+    bands: usize,
+    plane_bytes: usize,
+    px_off: usize,
+) -> bool {
+    for b in 0..bands {
+        let off = b * plane_bytes + px_off;
+        if CHECKED && off + 4 > raw.len() {
+            continue;
+        }
+        let bits = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        // IEEE-754 f32 is finite iff exponent bits (0x7f80_0000) are not all 1s.
+        if (bits & 0x7f80_0000) != 0x7f80_0000 {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
