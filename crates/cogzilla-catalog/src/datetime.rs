@@ -49,7 +49,7 @@ pub fn parse_iso_datetime_bounds_ns(s: &str) -> Result<(i128, i128), crate::Cata
 
 /// Normalize a raw integer epoch timestamp (seconds, ms, us, or ns) to UTC nanoseconds.
 pub fn epoch_int_to_ns(v: i64) -> i128 {
-    let a = v.abs() as i128;
+    let a = v.unsigned_abs();
     let v = v as i128;
     if a < 100_000_000_000 {
         v * 1_000_000_000
@@ -120,6 +120,10 @@ impl DatetimeRange {
             )));
         }
         Ok(range)
+    }
+
+    pub(crate) fn inclusive_bounds(self) -> (i128, i128) {
+        (self.start_ns.unwrap_or(i128::MIN), self.end_ns.unwrap_or(i128::MAX))
     }
 
     #[inline]
@@ -207,13 +211,18 @@ pub fn extract_json_datetime_bounds(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<(i128, i128)> {
     let r = extract_json_datetime_range(obj)?;
-    Some((r.start_ns.unwrap_or(i128::MIN), r.end_ns.unwrap_or(i128::MAX)))
+    Some(r.inclusive_bounds())
 }
 
 /// Extract an item's inclusive `(start_ns, end_ns)` interval from a STAC Feature or
 /// plain catalog item JSON value (unwrapping `properties` if present).
 pub fn extract_json_datetime_interval(v: &serde_json::Value) -> Option<(i128, i128)> {
     let props = v.get("properties").unwrap_or(v).as_object()?;
+    if let Some(raw) = props.get("datetime").and_then(serde_json::Value::as_str)
+        && let Ok(range) = DatetimeRange::parse(raw)
+    {
+        return Some(range.inclusive_bounds());
+    }
     let r = extract_json_datetime_range(props)?;
     match (r.start_ns, r.end_ns) {
         (Some(s), Some(e)) => Some((s, e.max(s))),
@@ -467,6 +476,13 @@ mod tests {
         let (ns, _) = parse_rfc3339_to_utc_ns("2024-06-30T23:59:59.500Z").unwrap();
         assert_eq!(extract_json_datetime_interval(&stac_item), Some((ns, ns)));
 
+        let open = serde_json::json!({"datetime": "1970-01-01T00:00:00Z/.."});
+        assert!(
+            DatetimeRange::parse("1970-01-01T00:00:01Z")
+                .unwrap()
+                .intersects(extract_json_datetime_interval(&open).unwrap())
+        );
+
         let part_meta = serde_json::json!({
             "datetime": { "min": "2024-06-01", "max": "2024-06-30" }
         });
@@ -543,6 +559,7 @@ mod tests {
 
     #[test]
     fn epoch_int_to_ns_scales_all_units_and_negative_epochs() {
+        assert_eq!(epoch_int_to_ns(i64::MIN), i128::from(i64::MIN));
         assert_eq!(epoch_int_to_ns(0), 0);
         // Seconds (< 1e11)
         assert_eq!(epoch_int_to_ns(1_700_000_000), 1_700_000_000_000_000_000);

@@ -216,6 +216,7 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
         tail: tail_reader,
         meta: Arc::new(meta),
         bbox_cols,
+        spherical_edges: primary_geo.is_some_and(|c| c.spherical_edges),
         rg_bounds,
         geometry_leaf,
         datetime_leaf,
@@ -712,7 +713,7 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
         let mut collections: Option<Vec<String>> = None;
         let mut dt_lo: Option<i128> = None;
         let mut dt_hi: Option<i128> = None;
-        let mut bbox_mins = [None::<f64>; 4]; // xmin, ymin, xmax, ymax
+        let mut bbox_ranges = [None; 4]; // xmin, ymin, xmax, ymax
         let mut bbox_has_nulls = false;
 
         // Extract partition values
@@ -771,42 +772,23 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
                 if let Some(sum) =
                     iceberg_bounds_to_summary(&prop_name, ftype, lb_val, ub_val, nc, nr_i64)
                 {
-                    match prop_name.as_str() {
-                        "bbox.xmin" | "xmin" => {
-                            if !bbox_component_proven_clean {
-                                bbox_has_nulls = true;
-                            } else if let Some(PropertyBound::Float(lo, _)) = sum.bound {
-                                bbox_mins[0] = Some(lo);
-                            }
+                    let axis = match prop_name.as_str() {
+                        "bbox.xmin" | "xmin" => Some(0),
+                        "bbox.ymin" | "ymin" => Some(1),
+                        "bbox.xmax" | "xmax" => Some(2),
+                        "bbox.ymax" | "ymax" => Some(3),
+                        _ => None,
+                    };
+                    if let Some(axis) = axis {
+                        bbox_has_nulls |= !bbox_component_proven_clean;
+                        if let Some(PropertyBound::Float(lo, hi)) = sum.bound {
+                            bbox_ranges[axis] = Some((lo, hi));
                         }
-                        "bbox.ymin" | "ymin" => {
-                            if !bbox_component_proven_clean {
-                                bbox_has_nulls = true;
-                            } else if let Some(PropertyBound::Float(lo, _)) = sum.bound {
-                                bbox_mins[1] = Some(lo);
-                            }
-                        }
-                        "bbox.xmax" | "xmax" => {
-                            if !bbox_component_proven_clean {
-                                bbox_has_nulls = true;
-                            } else if let Some(PropertyBound::Float(_, hi)) = sum.bound {
-                                bbox_mins[2] = Some(hi);
-                            }
-                        }
-                        "bbox.ymax" | "ymax" => {
-                            if !bbox_component_proven_clean {
-                                bbox_has_nulls = true;
-                            } else if let Some(PropertyBound::Float(_, hi)) = sum.bound {
-                                bbox_mins[3] = Some(hi);
-                            }
-                        }
-                        "datetime" | "properties.datetime" => {
-                            if let Some(PropertyBound::TimestampNs(a, b)) = sum.bound {
-                                dt_lo = Some(a);
-                                dt_hi = Some(b);
-                            }
-                        }
-                        _ => {}
+                    } else if matches!(prop_name.as_str(), "datetime" | "properties.datetime")
+                        && let Some(PropertyBound::TimestampNs(a, b)) = sum.bound
+                    {
+                        dt_lo = Some(a);
+                        dt_hi = Some(b);
                     }
                     properties_bounds.insert(prop_name, sum);
                 }
@@ -818,8 +800,8 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
         } else if let Some(b) = df.get("bbox").and_then(parse_bbox4_ordered) {
             SpatialBoundEvidence::KnownOuterBound(b)
         } else if !bbox_has_nulls
-            && let [Some(x0), Some(y0), Some(x1), Some(y1)] = bbox_mins
-            && x0 <= x1
+            && let [Some((x0, max_west)), Some((y0, _)), Some((min_east, x1)), Some((_, y1))] = bbox_ranges
+            && max_west <= min_east
             && y0 <= y1
         {
             SpatialBoundEvidence::KnownOuterBound([x0, y0, x1, y1])
@@ -1498,7 +1480,7 @@ mod tests {
         assert_eq!(parts[0].num_rows, Some(25));
         assert_eq!(
             parts[0].bbox_wgs84,
-            SpatialBoundEvidence::KnownOuterBound([-5.0, 10.0, 4.0, 15.0])
+            SpatialBoundEvidence::Unknown // max(xmin) = 0 exceeds min(xmax) = -1
         );
         assert_eq!(
             parts[0].datetime_ns,

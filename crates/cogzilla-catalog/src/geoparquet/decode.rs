@@ -82,16 +82,6 @@ pub(super) fn detect_asset_schema(meta: &FileMetaData) -> Result<AssetSchema, Ca
     ))
 }
 
-fn parse_datetime_interval_str(s: &str) -> Option<(i128, i128)> {
-    let r = DatetimeRange::parse(s).ok()?;
-    match (r.start_ns, r.end_ns) {
-        (Some(lo), Some(hi)) => Some((lo, hi.max(lo))),
-        (Some(lo), None) => Some((lo, lo)),
-        (None, Some(hi)) => Some((hi, hi)),
-        (None, None) => None,
-    }
-}
-
 pub(super) fn decode_datetime_intervals_column(
     dc: DecodedColumn,
     leaf: &cogzilla_parquet::LeafColumn,
@@ -102,7 +92,7 @@ pub(super) fn decode_datetime_intervals_column(
             let strs = dc.into_flat_strings()?;
             Ok(strs
                 .into_iter()
-                .map(|s| s.and_then(|v| parse_datetime_interval_str(&v)))
+                .map(|s| s.and_then(|v| DatetimeRange::parse(&v).ok().map(DatetimeRange::inclusive_bounds)))
                 .collect())
         }
         TypedValues::Int64(_) | TypedValues::Int32(_) => {
@@ -165,6 +155,11 @@ fn map_def_values<T>(
     Ok(())
 }
 
+pub(super) fn is_datetime_string_leaf(leaf: &cogzilla_parquet::LeafColumn) -> bool {
+    leaf.physical_type == PhysicalType::ByteArray
+        && leaf.path.last().is_some_and(|name| name == "datetime" || name == "timestamp")
+}
+
 /// Convert a decoded Parquet column into `n_rows` CQL2 [`RowValue`]s with bounds-checked
 /// definition-level alignment. When `parse_dt_strings` is `true`, UTF-8 byte-array columns
 /// named `datetime` or `timestamp` are parsed as RFC 3339 [`RowValue::TimestampNs`].
@@ -174,6 +169,12 @@ pub fn decoded_column_to_row_values_with_dt(
     n_rows: usize,
     parse_dt_strings: bool,
 ) -> Result<Vec<RowValue>, cogzilla_parquet::ParquetError> {
+    if leaf.is_decimal() {
+        return Err(cogzilla_parquet::ParquetError::Unsupported(format!(
+            "CQL2 DECIMAL operand {:?}",
+            leaf.path.join(".")
+        )));
+    }
     let cap = n_rows.max(dc.def_levels.len());
     let mut out = Vec::new();
     out.try_reserve_exact(cap).map_err(|_| {
@@ -194,14 +195,19 @@ pub fn decoded_column_to_row_values_with_dt(
         TypedValues::Int64(vals) => {
             let ts_unit = leaf.timestamp_unit();
             map_def_values(dc, vals, &mut out, leaf, |&v| {
-                ts_unit.map_or(RowValue::Int(v), |(u, _)| RowValue::TimestampNs(scale_ts_to_ns(v, u)))
+                if let Some((unit, _)) = ts_unit {
+                    RowValue::TimestampNs(scale_ts_to_ns(v, unit))
+                } else if leaf.is_unsigned_int() {
+                    RowValue::Uint(v as u64)
+                } else {
+                    RowValue::Int(v)
+                }
             })?;
         }
         TypedValues::Float(vals) => map_def_values(dc, vals, &mut out, leaf, |&v| RowValue::Float(f64::from(v)))?,
         TypedValues::Double(vals) => map_def_values(dc, vals, &mut out, leaf, |&v| RowValue::Float(v))?,
         TypedValues::ByteArray(vals) => {
-            let is_dt_col = parse_dt_strings
-                && leaf.path.last().is_some_and(|n| n == "datetime" || n == "timestamp");
+            let is_dt_col = parse_dt_strings && is_datetime_string_leaf(leaf);
             map_def_values(dc, vals, &mut out, leaf, |raw| {
                 let s = if parse_dt_strings {
                     String::from_utf8_lossy(raw).into_owned()
@@ -245,12 +251,14 @@ pub(super) fn extract_row_assets(
 
     match schema {
         AssetSchema::Map { key_leaf, href_leaf } => {
-            let keys_by_row = match cols.remove(key_leaf) {
-                Some(dc) => dc.into_row_grouped_strings(n_rows)?,
-                None => vec![Vec::new(); n_rows],
+            let Some(keys) = cols.remove(key_leaf) else {
+                return Ok(vec![BTreeMap::new(); n_rows]);
             };
+            // A Parquet MAP key is required, so its definition level identifies an entry.
+            let entry_level = keys.max_def_level;
+            let keys_by_row = keys.into_row_grouped_strings_at(n_rows, entry_level)?;
             let hrefs_by_row = match cols.remove(href_leaf) {
-                Some(dc) => dc.into_row_grouped_strings(n_rows)?,
+                Some(dc) => dc.into_row_grouped_strings_at(n_rows, entry_level)?,
                 None => vec![Vec::new(); n_rows],
             };
             let mut out = vec![BTreeMap::new(); n_rows];
@@ -584,10 +592,8 @@ mod tests {
         let (iv_lo, iv_hi) = out[2].unwrap();
         assert_eq!(iv_hi - iv_lo, NS_PER_DAY);
 
-        // Open-ended start collapses to (lo, lo)
-        assert_eq!(out[3], Some((iv_lo, iv_lo)));
-        // Open-ended end collapses to (hi, hi)
-        assert_eq!(out[4], Some((iv_hi, iv_hi)));
+        assert_eq!(out[3], Some((iv_lo, i128::MAX)));
+        assert_eq!(out[4], Some((i128::MIN, iv_hi)));
         // Unbounded, invalid, and null all yield None
         assert_eq!(out[5], None);
         assert_eq!(out[6], None);
@@ -751,6 +757,30 @@ mod tests {
             ]
         );
 
+        let decimal = make_leaf(
+            0,
+            &["v"],
+            PhysicalType::Int32,
+            Some(LogicalType::Decimal { precision: 4, scale: 2 }),
+            None,
+        );
+        let raw =
+            DecodedColumn { values: TypedValues::Int32(vec![125]), def_levels: vec![1], ..dc_i32.clone() };
+        let err = decoded_column_to_row_values(&raw, &decimal, 1).unwrap_err();
+        assert!(matches!(err, cogzilla_parquet::ParquetError::Unsupported(msg) if msg.contains("DECIMAL")));
+
+        let unsigned = make_leaf(
+            0,
+            &["v"],
+            PhysicalType::Int64,
+            Some(LogicalType::Integer { bit_width: 64, is_signed: false }),
+            None,
+        );
+        let raw = DecodedColumn { values: TypedValues::Int64(vec![-1]), ..raw };
+        let vals = decoded_column_to_row_values(&raw, &unsigned, 1).unwrap();
+        assert_eq!(vals, [RowValue::Uint(u64::MAX)]);
+        assert!(!crate::cql2::Cql2Filter::parse("v < 0", None).unwrap().eval_row(&|_| Some(vals[0].clone())));
+
         // Int64: plain int vs timestamp (converted_type = 9 -> Millis)
         let i64_plain = make_leaf(4, &["x"], PhysicalType::Int64, None, None);
         let i64_ts = make_leaf(5, &["ts"], PhysicalType::Int64, None, Some(9));
@@ -814,6 +844,28 @@ mod tests {
                 RowValue::Null,
             ]
         );
+    }
+
+    #[test]
+    fn null_map_value_preserves_the_following_href_key() {
+        let keys = DecodedColumn {
+            max_def_level: 2,
+            max_rep_level: 1,
+            def_levels: vec![2, 2],
+            rep_levels: vec![0, 1],
+            values: TypedValues::ByteArray(vec![b"red".to_vec(), b"nir".to_vec()]),
+        };
+        let hrefs = DecodedColumn {
+            max_def_level: 4,
+            def_levels: vec![2, 4],
+            values: TypedValues::ByteArray(vec![b"nir.tif".to_vec()]),
+            ..keys.clone()
+        };
+        let mut cols = HashMap::from([(0, keys), (1, hrefs)]);
+        let rows =
+            extract_row_assets(&AssetSchema::Map { key_leaf: 0, href_leaf: 1 }, &[], &mut cols, 1, &[])
+                .unwrap();
+        assert_eq!(rows, [BTreeMap::from([("nir".into(), "nir.tif".into())])]);
     }
 
     #[test]

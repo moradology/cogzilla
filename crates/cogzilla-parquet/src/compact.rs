@@ -321,8 +321,8 @@ impl CompactWriter {
     }
 
     pub fn write_field_hdr(&mut self, last_id: &mut i16, id: i16, wire: CompactType) {
-        let delta = id - *last_id;
-        if delta > 0 && delta <= 15 {
+        let delta = i32::from(id) - i32::from(*last_id);
+        if (1..=15).contains(&delta) {
             self.buf.push(((delta as u8) << 4) | (wire as u8));
         } else {
             self.buf.push(wire as u8);
@@ -401,6 +401,14 @@ mod tests {
 
     use super::*;
     use crate::metadata::{PARQUET_MAGIC, parse_footer_from_tail};
+
+    #[test]
+    fn full_field_id_delta_spans_i16_range() {
+        let mut writer = CompactWriter::new();
+        let mut last = i16::MAX;
+        writer.write_field_hdr(&mut last, i16::MIN, CompactType::I32);
+        assert_eq!(writer.buf, [0x05, 0xff, 0xff, 0x03]);
+    }
 
     /// Build a minimal Parquet file wrapping `meta_bytes` as the Thrift footer.
     fn wrap_parquet_footer(meta_bytes: &[u8]) -> Vec<u8> {
