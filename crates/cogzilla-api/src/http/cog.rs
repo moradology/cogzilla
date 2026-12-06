@@ -674,16 +674,9 @@ async fn handle_cog_bbox(
     let grid_cog = target_grid_cog(&r.cogs, &r.render.style);
     let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
     let bbox_max = effective_bbox_max_size(pq);
-    let target_dst = resolve_bbox_dst_crs(pq).filter(|(_, e)| *e != 4326 && *e != 3857).or_else(|| pq.dst_crs.clone());
-
-    let (dst_crs, out_bbox, epsg) = if let Some((dst_crs, dst_epsg)) = target_dst {
-        let dst_bbox = if pq.coord_crs_epsg == Some(dst_epsg) { bbox } else { reproject_wgs84_bounds(wgs_bbox, &dst_crs)? };
-        (dst_crs, dst_bbox, dst_epsg)
-    } else if pq.coord_crs_3857 {
-        (cogzilla_tiler::deps::proj::CrsModel::Epsg3857, bbox, 3857u16)
-    } else {
-        (cogzilla_tiler::deps::proj::CrsModel::Geographic, wgs_bbox, 4326u16)
-    };
+    let (dst_crs, out_bbox, epsg) = cogzilla_tiler::stac::server_render::select_bbox_target(
+        bbox, wgs_bbox, resolve_bbox_dst_crs(pq), pq.dst_crs.clone(), pq.coord_crs_epsg, pq.coord_crs_3857,
+    )?;
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
         resolve_bbox_query_dims_with_ortho(engine, grid_cog, &BboxDimsQuery { dst_crs: &dst_crs, wgs_bbox, dst_bbox: out_bbox, max_dim: bbox_max, q_w: pq.width, q_h: pq.height, ortho: &r.ortho })
     });

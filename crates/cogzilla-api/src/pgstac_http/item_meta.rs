@@ -436,28 +436,19 @@ pub fn validate_item_asset_bidx(
     pairs: &[(String, String)],
     readable: &[String],
 ) -> Result<(), super::query_params::ParamError> {
-    use super::query_params::{ParamError, parse_asset_bidx_entries};
+    use super::query_params::{ParamError, asset_entries, parse_asset_bidx_entries, validate_explicit_asset_bidx};
     let by_name = parse_asset_bidx_entries(pairs)?;
     if by_name.is_empty() {
         return Ok(());
     }
-    let explicit_assets: Vec<&str> = pairs
-        .iter()
-        .filter(|(k, _)| k == "assets")
-        .flat_map(|(_, v)| {
-            let whole = v.contains('|');
-            v.split(move |c| c == ',' && !whole).filter(|part| !part.is_empty())
-        })
-        .map(|entry| entry.split('|').next().unwrap_or(entry))
+    let explicit_names: Vec<_> = asset_entries(pairs)
+        .map(|entry| entry.split_once('|').map_or(entry, |(name, _)| name))
         .collect();
+    if !explicit_names.is_empty() {
+        return validate_explicit_asset_bidx(&by_name, explicit_names.iter().copied());
+    }
     for (name, _) in &by_name {
-        if !explicit_assets.is_empty() {
-            if !explicit_assets.iter().any(|a| a == name) {
-                return Err(ParamError::BadRequest(format!(
-                    "asset_bidx references unknown asset '{name}' (not in requested assets)"
-                )));
-            }
-        } else if !readable.iter().any(|r| r == name) {
+        if !readable.iter().any(|r| r == name) {
             return Err(ParamError::BadRequest(format!(
                 "asset_bidx references unknown asset '{name}'"
             )));
