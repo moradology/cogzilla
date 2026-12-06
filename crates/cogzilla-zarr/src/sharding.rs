@@ -715,7 +715,8 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
     let shard_results: Vec<Result<ShardBatchOutcome, ZarrError>> =
         stream::iter(groups)
             .map(|group| async move {
-                for attempt in 0..2 {
+                let mut replaced = false;
+                loop {
                     let mut tail_buf: Option<crate::ShardIndexTail> = None;
                     let shard_index_opt = if cfg.index_location == IndexLocation::End {
                         if let Ok(guard) = index_cache.indices.read()
@@ -781,7 +782,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                                 group.shard_key,
                                 ShardFetchMeta {
                                     validator: None,
-                                    replaced: attempt > 0,
+                                    replaced,
                                 },
                                 Vec::new(),
                             ))
@@ -844,7 +845,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                             group.shard_key,
                             ShardFetchMeta {
                                 validator: shard_validator,
-                                replaced: attempt > 0,
+                                replaced,
                             },
                             delivered,
                         ));
@@ -859,8 +860,17 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                         .await
                     {
                         Ok(f) => f,
-                        Err(ZarrError::SourceChanged { .. }) if attempt == 0 => {
-                            index_cache.remove(&group.shard_key);
+                        Err(err @ ZarrError::SourceChanged { .. }) => {
+                            if let Ok(mut cache) = index_cache.indices.write()
+                                && let Some(Some(cached)) = cache.get(&group.shard_key)
+                                && Arc::ptr_eq(cached, &shard_index)
+                            {
+                                cache.remove(&group.shard_key);
+                            }
+                            if replaced {
+                                return Err(err);
+                            }
+                            replaced = true;
                             continue;
                         }
                         Err(err) => return Err(err),
@@ -905,14 +915,11 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                         group.shard_key,
                         ShardFetchMeta {
                             validator: shard_validator,
-                            replaced: attempt > 0,
+                            replaced,
                         },
                         delivered,
                     ));
                 }
-                Err(ZarrError::SourceChanged {
-                    key: group.shard_key,
-                })
             })
             .buffer_unordered((concurrency / 4).max(1))
             .collect()
