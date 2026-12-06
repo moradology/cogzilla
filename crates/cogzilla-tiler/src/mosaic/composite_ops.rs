@@ -986,73 +986,81 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     } else {
         selected_bidx.len().max(1)
     };
-    if use_f64 {
+    let json = if use_f64 {
         let Selected { bands: out_nb, values: combined } =
             fold_state.finish_f64(empty_nb, total_px, f64::NAN);
-        if let Some(mask) = poly_mask {
-            let keys_descs: Vec<(String, String)> = (0..out_nb).map(key_desc).collect();
-            let plane_refs: Vec<(&str, &str, &[f64])> = keys_descs
-                .iter()
-                .enumerate()
-                .map(|(bi, (k, d))| {
-                    (
-                        k.as_str(),
-                        d.as_str(),
-                        &combined[bi * total_px..(bi + 1) * total_px],
-                    )
-                })
-                .collect();
-            let json = compute_exact_grid_polygon_stats_f64(
-                &plane_refs,
-                eff_bbox,
-                out_w as usize,
-                out_h as usize,
-                mask,
-                &eff_opts,
-            )?;
-            return Ok((json, used_assets, failed_assets));
-        }
-        let mut out = Map::new();
-        for bi in 0..out_nb {
-            let plane = &combined[bi * total_px..(bi + 1) * total_px];
-            let (key, desc) = key_desc(bi);
-            out.insert(key, compute_f64_band_stats(plane, &desc, &eff_opts));
-        }
-        return Ok((Value::Object(out), used_assets, failed_assets));
-    }
-    let Selected { bands: out_nb, values: combined } =
-        fold_state.finish_f32(None, empty_nb, total_px, f32::NAN);
-    if let Some(mask) = poly_mask {
-        let keys_descs: Vec<(String, String)> = (0..out_nb).map(key_desc).collect();
-        let plane_refs: Vec<(&str, &str, &[f32])> = keys_descs
-            .iter()
-            .enumerate()
-            .map(|(bi, (k, d))| {
-                (
-                    k.as_str(),
-                    d.as_str(),
-                    &combined[bi * total_px..(bi + 1) * total_px],
-                )
-            })
-            .collect();
-        let json = compute_exact_grid_polygon_stats(
-            &plane_refs,
+        finalize_mosaic_stats_planes(
+            &combined,
+            out_nb,
+            total_px,
             eff_bbox,
             out_w as usize,
             out_h as usize,
-            mask,
+            poly_mask,
             &eff_opts,
-        )?;
-        return Ok((json, used_assets, failed_assets));
-    }
+            &key_desc,
+            compute_exact_grid_polygon_stats_f64,
+            compute_f64_band_stats,
+        )?
+    } else {
+        let Selected { bands: out_nb, values: combined } =
+            fold_state.finish_f32(None, empty_nb, total_px, f32::NAN);
+        finalize_mosaic_stats_planes(
+            &combined,
+            out_nb,
+            total_px,
+            eff_bbox,
+            out_w as usize,
+            out_h as usize,
+            poly_mask,
+            &eff_opts,
+            &key_desc,
+            compute_exact_grid_polygon_stats,
+            compute_f32_band_stats,
+        )?
+    };
+    Ok((json, used_assets, failed_assets))
+}
 
+type PolyStatsFn<T> = fn(
+    &[(&str, &str, &[T])],
+    [f64; 4],
+    usize,
+    usize,
+    &PolygonMask,
+    &StatsOptions,
+) -> Result<Value, cogzilla_zonal::ZonalError>;
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_mosaic_stats_planes<T>(
+    combined: &[T],
+    out_nb: usize,
+    total_px: usize,
+    eff_bbox: [f64; 4],
+    out_w: usize,
+    out_h: usize,
+    poly_mask: Option<&PolygonMask>,
+    eff_opts: &StatsOptions,
+    key_desc: &impl Fn(usize) -> (String, String),
+    compute_poly: PolyStatsFn<T>,
+    compute_band: fn(&[T], &str, &StatsOptions) -> Value,
+) -> Result<Value, TilerError> {
+    if let Some(mask) = poly_mask {
+        let keys_descs: Vec<(String, String)> = (0..out_nb).map(key_desc).collect();
+        let plane_refs: Vec<(&str, &str, &[T])> = keys_descs
+            .iter()
+            .enumerate()
+            .map(|(bi, (k, d))| (k.as_str(), d.as_str(), &combined[bi * total_px..(bi + 1) * total_px]))
+            .collect();
+        return Ok(compute_poly(&plane_refs, eff_bbox, out_w, out_h, mask, eff_opts)?);
+    }
     let mut out = Map::new();
     for bi in 0..out_nb {
         let plane = &combined[bi * total_px..(bi + 1) * total_px];
         let (key, desc) = key_desc(bi);
-        out.insert(key, compute_f32_band_stats(plane, &desc, &eff_opts));
+        out.insert(key, compute_band(plane, &desc, eff_opts));
     }
-    Ok((Value::Object(out), used_assets, failed_assets))
+    Ok(Value::Object(out))
 }
 
 type ResolvedMosaicStatsBands = (Vec<u16>, Vec<String>, Option<RenderStyle>);
