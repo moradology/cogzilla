@@ -64,7 +64,48 @@ pub(crate) const TERRAIN_WGSL: &str = concat!(
     include_str!("shaders/common_eval_uv.wgsl"),
 );
 
+fn pan_eval_uv_wgsl() -> String {
+    let src = include_str!("shaders/common_eval_uv.wgsl");
+    let Some((head, _)) = src.split_once("\nfn eval_uv_extrap_col") else {
+        panic!("common_eval_uv.wgsl must define eval_uv_extrap_col");
+    };
+    head.replace("fn eval_uv(", "fn eval_pan_uv(")
+        .replace("params.coord_mode", "pan_params.pan_coord_mode")
+        .replace("params.dst_w", "pan_params.dst_w")
+        .replace("params.dst_h", "pan_params.dst_h")
+        .replace("u_coords", "pan_u_coords")
+        .replace("v_coords", "pan_v_coords")
+}
+
+fn pan_sample_wgsl() -> String {
+    let src = include_str!("shaders/common_sample.wgsl");
+    let Some(start) = src.find("fn sample_checked(") else {
+        panic!("common_sample.wgsl must define sample_checked");
+    };
+    let Some((body, _)) = src[start..].split_once("\n/// Evaluate widened GDAL convolution") else {
+        panic!("common_sample.wgsl must define sample_widened_band_pass");
+    };
+    body.replace("sample_checked(", "pan_sample_checked(")
+        .replace("sample_bilinear_raw(", "pan_sample_bilinear_raw(")
+        .replace("sample_cubic(", "pan_sample_cubic(")
+        .replace("sample_lanczos3(", "pan_sample_lanczos3(")
+        .replace("sample_fixed_band(", "pan_sample_fixed_band(")
+        .replace("params.src_w", "pan_params.pan_src_w")
+        .replace("params.src_h", "pan_params.pan_src_h")
+        .replace("params.src_stride", "pan_params.pan_src_stride")
+        .replace(
+            "in_sample_extent(u, v)",
+            "dims_contain_sample(u, v, pan_params.pan_src_w, pan_params.pan_src_h)",
+        )
+        .replace(
+            "sample_load(sample_band_base(band) + u32(y) * pan_params.pan_src_stride + u32(x))",
+            "pan_slab[u32(y) * pan_params.pan_src_stride + u32(x)]",
+        )
+}
+
 pub(crate) static EXPR_WGSL: LazyLock<String> = LazyLock::new(|| {
+    let pan_uv = pan_eval_uv_wgsl();
+    let pan_sample = pan_sample_wgsl();
     let mut out = String::with_capacity(COMMON_EXPR_VM_WGSL.len() + 42_000);
     for part in [
         include_str!("shaders/common_math.wgsl"),
@@ -75,6 +116,8 @@ pub(crate) static EXPR_WGSL: LazyLock<String> = LazyLock::new(|| {
         include_str!("shaders/common_sample_multiband.wgsl"),
         include_str!("shaders/common_sample.wgsl"),
         include_str!("shaders/common_eval_uv.wgsl"),
+        pan_uv.as_str(),
+        pan_sample.as_str(),
     ] {
         if !out.is_empty() {
             out.push('\n');
