@@ -564,9 +564,14 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
 
     let mut id_to_name: HashMap<i64, String> = HashMap::new();
     let mut id_to_type: HashMap<i64, String> = HashMap::new();
-    if let Some(fields) = schema_obj.and_then(|s| s.get("fields")).and_then(Value::as_array) {
+    let fields = schema_obj.and_then(|s| s.get("fields")).and_then(Value::as_array);
+    if let Some(fields) = fields {
         collect_iceberg_fields(fields, "", &mut id_to_name, &mut id_to_type);
     }
+
+    let no_datetime_fallback = fields.is_some() && !id_to_name.values().any(|name| {
+        matches!(name.strip_prefix("properties.").unwrap_or(name), "start_datetime" | "end_datetime")
+    });
 
     // Partition spec fields
     let def_spec_id = val.get("default-spec-id").and_then(Value::as_i64);
@@ -711,8 +716,7 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
 
         let mut properties_bounds: HashMap<String, ColumnStatSummary> = HashMap::new();
         let mut collections: Option<Vec<String>> = None;
-        let mut dt_lo: Option<i128> = None;
-        let mut dt_hi: Option<i128> = None;
+        let mut datetime_ns = None;
         let mut bbox_ranges = [None; 4]; // xmin, ymin, xmax, ymax
         let mut bbox_has_nulls = false;
 
@@ -725,8 +729,7 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
         let mut part_acc = IcebergPartitionAcc {
             props: &mut properties_bounds,
             collections: &mut collections,
-            dt_lo: &mut dt_lo,
-            dt_hi: &mut dt_hi,
+            datetime_ns: &mut datetime_ns,
         };
         if let Some(p_obj) = df.get("partition").and_then(Value::as_object) {
             for (k, v) in p_obj {
@@ -785,10 +788,10 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
                             bbox_ranges[axis] = Some((lo, hi));
                         }
                     } else if matches!(prop_name.as_str(), "datetime" | "properties.datetime")
+                        && (nc == Some(0) || no_datetime_fallback)
                         && let Some(PropertyBound::TimestampNs(a, b)) = sum.bound
                     {
-                        dt_lo = Some(a);
-                        dt_hi = Some(b);
+                        datetime_ns = Some((a, b));
                     }
                     properties_bounds.insert(prop_name, sum);
                 }
@@ -807,10 +810,6 @@ pub(super) async fn parse_iceberg_metadata<S: ByteStore>(
             SpatialBoundEvidence::KnownOuterBound([x0, y0, x1, y1])
         } else {
             SpatialBoundEvidence::Unknown
-        };
-        let datetime_ns = match (dt_lo, dt_hi) {
-            (Some(a), Some(b)) => Some((a, b)),
-            _ => None,
         };
 
         partitions.push(PartitionSource {
@@ -906,8 +905,7 @@ struct IcebergPartitionCtx<'a> {
 struct IcebergPartitionAcc<'a> {
     props: &'a mut HashMap<String, ColumnStatSummary>,
     collections: &'a mut Option<Vec<String>>,
-    dt_lo: &'a mut Option<i128>,
-    dt_hi: &'a mut Option<i128>,
+    datetime_ns: &'a mut Option<(i128, i128)>,
 }
 
 fn apply_iceberg_partition_kv(
@@ -938,10 +936,7 @@ fn apply_iceberg_partition_kv(
                 }
                 _ => None,
             };
-            if let Some((a, b)) = range {
-                *acc.dt_lo = Some(a);
-                *acc.dt_hi = Some(b);
-            }
+            *acc.datetime_ns = range.or(*acc.datetime_ns);
         }
     }
     if key == "collection"

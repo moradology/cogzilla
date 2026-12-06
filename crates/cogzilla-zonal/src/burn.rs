@@ -214,27 +214,54 @@ impl OccupiedBits {
     }
 
     #[inline]
-    fn get(&self, idx: usize) -> bool {
-        (self.words[idx >> 6] & (1u64 << (idx & 63))) != 0
+    fn mark_first(&mut self, idx: usize) -> bool {
+        let word = &mut self.words[idx >> 6];
+        let mask = 1u64 << (idx & 63);
+        let first = *word & mask == 0;
+        *word |= mask;
+        first
+    }
+}
+
+enum MergeState {
+    Last,
+    First(OccupiedBits),
+    Min(OccupiedBits),
+    Max(OccupiedBits),
+}
+
+impl MergeState {
+    fn new(merge: BurnMerge, pixels: usize) -> Self {
+        match merge {
+            BurnMerge::Last => Self::Last,
+            BurnMerge::First => Self::First(OccupiedBits::new(pixels)),
+            BurnMerge::MinClassId => Self::Min(OccupiedBits::new(pixels)),
+            BurnMerge::MaxClassId => Self::Max(OccupiedBits::new(pixels)),
+        }
     }
 
-    #[inline]
-    fn set(&mut self, idx: usize) {
-        self.words[idx >> 6] |= 1u64 << (idx & 63);
+    fn write<T: Ord>(&mut self, data: &mut [T], idx: usize, val: T) {
+        let replace = match self {
+            Self::Last => true,
+            Self::First(bits) => bits.mark_first(idx),
+            Self::Min(bits) => bits.mark_first(idx) || val < data[idx],
+            Self::Max(bits) => bits.mark_first(idx) || val > data[idx],
+        };
+        if replace {
+            data[idx] = val;
+        }
     }
 }
 
 enum BurnTarget {
     I32 {
         data: Vec<i32>,
-        occupied: Option<OccupiedBits>,
-        merge: BurnMerge,
+        merge: MergeState,
         all_touched: bool,
     },
     U32 {
         data: Vec<u32>,
-        occupied: Option<OccupiedBits>,
-        merge: BurnMerge,
+        merge: MergeState,
         all_touched: bool,
         next_instance_id: u32,
     },
@@ -293,8 +320,7 @@ impl<'a> BurnContext<'a> {
                 check_u32_alloc()?;
                 BurnTarget::I32 {
                     data: vec![*background; pixels],
-                    occupied: None,
-                    merge: BurnMerge::Last,
+                    merge: MergeState::Last,
                     all_touched: *all_touched,
                 }
             }
@@ -307,8 +333,7 @@ impl<'a> BurnContext<'a> {
                 check_u32_alloc()?;
                 BurnTarget::I32 {
                     data: vec![*background; pixels],
-                    occupied: (*merge != BurnMerge::Last).then(|| OccupiedBits::new(pixels)),
-                    merge: *merge,
+                    merge: MergeState::new(*merge, pixels),
                     all_touched: *all_touched,
                 }
             }
@@ -316,8 +341,7 @@ impl<'a> BurnContext<'a> {
                 check_u32_alloc()?;
                 BurnTarget::U32 {
                     data: vec![0u32; pixels],
-                    occupied: (*merge != BurnMerge::Last).then(|| OccupiedBits::new(pixels)),
-                    merge: *merge,
+                    merge: MergeState::new(*merge, pixels),
                     all_touched: *all_touched,
                     next_instance_id: 0,
                 }
@@ -338,11 +362,13 @@ impl<'a> BurnContext<'a> {
                 } else {
                     1
                 };
-                let cap = max_bytes.unwrap_or(DEFAULT_MAX_BURN_BYTES);
-                let total_elems = classes.checked_mul(pixels);
-                let req = total_elems
-                    .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
-                    .unwrap_or(usize::MAX);
+                let cap = max_bytes.unwrap_or(DEFAULT_MAX_BURN_BYTES).min(isize::MAX as usize);
+                let overflow = || ZonalError::AllocationLimitExceeded {
+                    requested_bytes: usize::MAX,
+                    max_bytes: cap,
+                };
+                let total_elems = classes.checked_mul(pixels).ok_or_else(overflow)?;
+                let req = total_elems.checked_mul(size_of::<f32>()).ok_or_else(overflow)?;
                 if req > cap {
                     return Err(ZonalError::AllocationLimitExceeded {
                         requested_bytes: req,
@@ -350,7 +376,7 @@ impl<'a> BurnContext<'a> {
                     });
                 }
                 BurnTarget::FractionalF32 {
-                    data: vec![0.0f32; total_elems.unwrap_or(0)],
+                    data: vec![0.0f32; total_elems],
                     classes,
                 }
             }
@@ -516,30 +542,26 @@ impl<'a> BurnContext<'a> {
             (
                 BurnTarget::I32 {
                     data,
-                    occupied,
                     merge,
                     all_touched,
                 },
                 FeatureLabel::I32(val),
             ) => {
-                let merge = *merge;
                 rasterize_discrete(&projected, window, *all_touched, &mut |col, row| {
-                    write_discrete(data, occupied.as_mut(), row * width + col, val, merge)
+                    merge.write(data, row * width + col, val)
                 });
             }
             (
                 BurnTarget::U32 {
                     data,
-                    occupied,
                     merge,
                     all_touched,
                     ..
                 },
                 FeatureLabel::Instance,
             ) => {
-                let merge = *merge;
                 rasterize_discrete(&projected, window, *all_touched, &mut |col, row| {
-                    write_discrete(data, occupied.as_mut(), row * width + col, instance_id, merge)
+                    merge.write(data, row * width + col, instance_id)
                 });
             }
             _ => unreachable!(),
@@ -794,47 +816,6 @@ impl ProjectedFeature {
             None
         } else {
             Some((c0, c1, r0, r1))
-        }
-    }
-}
-
-#[inline]
-fn write_discrete<T: Copy + Ord>(
-    data: &mut [T],
-    occupied: Option<&mut OccupiedBits>,
-    idx: usize,
-    val: T,
-    merge: BurnMerge,
-) {
-    match merge {
-        BurnMerge::Last => data[idx] = val,
-        BurnMerge::First => {
-            if let Some(occ) = occupied
-                && !occ.get(idx)
-            {
-                occ.set(idx);
-                data[idx] = val;
-            }
-        }
-        BurnMerge::MaxClassId => {
-            if let Some(occ) = occupied {
-                if !occ.get(idx) {
-                    occ.set(idx);
-                    data[idx] = val;
-                } else if val > data[idx] {
-                    data[idx] = val;
-                }
-            }
-        }
-        BurnMerge::MinClassId => {
-            if let Some(occ) = occupied {
-                if !occ.get(idx) {
-                    occ.set(idx);
-                    data[idx] = val;
-                } else if val < data[idx] {
-                    data[idx] = val;
-                }
-            }
         }
     }
 }
