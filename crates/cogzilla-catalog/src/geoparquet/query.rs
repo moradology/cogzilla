@@ -277,13 +277,8 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
             push_leaf(li);
         }
 
-        let planned = plan_row_group_leaves(&part.meta, rg_idx, part.tail.file_size, &leaves)?;
-        let mut projection =
-            cogzilla_parquet::reserve_row_group(io.decode_working_memory(), rg, &planned)?;
-        let ranges: Vec<(u64, u64)> = planned.iter().map(|p| (p.offset, p.length)).collect();
-        let fetched = part.read_ranges(io, &ranges, 4).await?;
-        let mut cols =
-            decode_admitted_row_group(&part.meta, rg_idx, &planned, &fetched, &mut projection)?;
+        let (mut cols, _projection) =
+            read_and_decode_row_group(io, &part, rg_idx, &leaves, 4).await?;
 
         let mut cql_cols: HashMap<String, Vec<RowValue>> = HashMap::new();
         for (prop, li) in &cql_prop_leaves {
@@ -295,25 +290,8 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
         }
 
         let (row_bboxes, mut wkbs, n_rows) = if let Some(bb) = part.bbox_cols {
-            let mut take_f64 = |li: usize| -> Result<Vec<Option<f64>>, CatalogError> {
-                let dc = cols.remove(&li).ok_or_else(|| CatalogError::BadRequest("missing bbox column".into()))?;
-                Ok(dc.into_flat_f64()?)
-            };
-            let (xs0, ys0, xs1, ys1) = (take_f64(bb.xmin)?, take_f64(bb.ymin)?, take_f64(bb.xmax)?, take_f64(bb.ymax)?);
-            let n = xs0.len();
-            if ys0.len() != n || xs1.len() != n || ys1.len() != n {
-                return Err(CatalogError::BadRequest(format!("catalog {uri:?} row group {rg_idx} has mismatched bbox column lengths")));
-            }
-            let rbs = (0..n)
-                .map(|i| match (xs0[i], ys0[i], xs1[i], ys1[i]) {
-                    (Some(x0), Some(y0), Some(x1), Some(y1))
-                        if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() =>
-                    {
-                        Some([x0, y0, x1, y1])
-                    }
-                    _ => None,
-                })
-                .collect();
+            let rbs = extract_row_bboxes(&mut cols, bb, None, uri, rg_idx)?;
+            let n = rbs.len();
             (rbs, None, n)
         } else {
             let gl = part.geometry_leaf.ok_or_else(|| CatalogError::BadRequest("missing geometry column".into()))?;
@@ -322,18 +300,15 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
             (vec![None; n], Some(geom_bytes), n)
         };
 
-        let mut geometry;
+        let _geometry_lease;
         if wkbs.is_none()
             && row_bboxes.iter().any(Option::is_none)
             && let Some(gl) = part.geometry_leaf
         {
-            let gp = plan_row_group_leaves(&part.meta, rg_idx, part.tail.file_size, &[gl])?;
-            geometry = cogzilla_parquet::reserve_row_group(io.decode_working_memory(), rg, &gp)?;
-            let gr: Vec<(u64, u64)> = gp.iter().map(|p| (p.offset, p.length)).collect();
-            let gf = part.read_ranges(io, &gr, 4).await?;
-            if let Some(dc) =
-                decode_admitted_row_group(&part.meta, rg_idx, &gp, &gf, &mut geometry)?.remove(&gl)
-            {
+            let (mut gcols, glease) =
+                read_and_decode_row_group(io, &part, rg_idx, &[gl], 4).await?;
+            _geometry_lease = glease;
+            if let Some(dc) = gcols.remove(&gl) {
                 let gb = dc.take_flat_bytes()?;
                 if gb.len() != n_rows {
                     return Err(CatalogError::BadRequest(format!("catalog {uri:?} row group {rg_idx} geometry column length {} != {n_rows}", gb.len())));
@@ -397,6 +372,93 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
         }
     }
     Ok(scenes)
+}
+
+/// Plan, admit into working memory, fetch, and decode the requested leaf columns for a single
+/// Parquet row group, returning the decoded columns alongside the held working-memory lease.
+async fn read_and_decode_row_group<S: ByteStore>(
+    io: &S,
+    part: &OpenedPartition,
+    rg_idx: usize,
+    leaves: &[usize],
+    concurrency: usize,
+) -> Result<(HashMap<usize, cogzilla_parquet::DecodedColumn>, cogzilla_raster::WorkingMemoryLease), CatalogError> {
+    let planned = plan_row_group_leaves(&part.meta, rg_idx, part.tail.file_size, leaves)?;
+    let mut projection = cogzilla_parquet::reserve_row_group(
+        io.decode_working_memory(),
+        &part.meta.row_groups[rg_idx],
+        &planned,
+    )?;
+    let fetched = if planned.is_empty() {
+        Vec::new()
+    } else {
+        let ranges: Vec<(u64, u64)> = planned.iter().map(|p| (p.offset, p.length)).collect();
+        part.read_ranges(io, &ranges, concurrency).await?
+    };
+    let cols = decode_admitted_row_group(&part.meta, rg_idx, &planned, &fetched, &mut projection)?;
+    Ok((cols, projection))
+}
+
+/// Extract per-row finite `[xmin, ymin, xmax, ymax]` bboxes from decoded Parquet columns.
+///
+/// When `expected_rows` is `None`, all 4 bbox columns must be present and share identical length;
+/// when `Some(n)`, missing columns fall back to `None` entries and lengths are bounded to `n`.
+fn extract_row_bboxes(
+    cols: &mut HashMap<usize, cogzilla_parquet::DecodedColumn>,
+    bb: cogzilla_parquet::BboxCols,
+    expected_rows: Option<usize>,
+    uri: &str,
+    rg_idx: usize,
+) -> Result<Vec<Option<[f64; 4]>>, CatalogError> {
+    let mut take_f64 = |li: usize| -> Result<Vec<Option<f64>>, CatalogError> {
+        match expected_rows {
+            Some(n) => Ok(cols
+                .remove(&li)
+                .map(|c| c.into_flat_f64())
+                .transpose()
+                .map_err(|e| CatalogError::BadRequest(e.to_string()))?
+                .unwrap_or_else(|| vec![None; n])),
+            None => {
+                let dc = cols
+                    .remove(&li)
+                    .ok_or_else(|| CatalogError::BadRequest("missing bbox column".into()))?;
+                Ok(dc.into_flat_f64()?)
+            }
+        }
+    };
+    let (xs0, ys0, xs1, ys1) = (
+        take_f64(bb.xmin)?,
+        take_f64(bb.ymin)?,
+        take_f64(bb.xmax)?,
+        take_f64(bb.ymax)?,
+    );
+    let n = match expected_rows {
+        Some(n) => n,
+        None => {
+            let n = xs0.len();
+            if ys0.len() != n || xs1.len() != n || ys1.len() != n {
+                return Err(CatalogError::BadRequest(format!(
+                    "catalog {uri:?} row group {rg_idx} has mismatched bbox column lengths"
+                )));
+            }
+            n
+        }
+    };
+    Ok((0..n)
+        .map(|i| match (
+            xs0.get(i).copied().flatten(),
+            ys0.get(i).copied().flatten(),
+            xs1.get(i).copied().flatten(),
+            ys1.get(i).copied().flatten(),
+        ) {
+            (Some(x0), Some(y0), Some(x1), Some(y1))
+                if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() =>
+            {
+                Some([x0, y0, x1, y1])
+            }
+            _ => None,
+        })
+        .collect())
 }
 
 impl<S: ByteStore> GeoparquetCatalog<S> {
@@ -725,30 +787,24 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             leaf_indices.push(li);
         }
 
-        let planned = plan_row_group_leaves(&part.meta, rg_idx, part.tail.file_size, &leaf_indices)
-            .map_err(|er| CatalogError::BadRequest(er.to_string()))?;
-        let mut projection = cogzilla_parquet::reserve_row_group(
-            self.io.decode_working_memory(),
-            &part.meta.row_groups[rg_idx],
-            &planned,
-        )?;
-        let fetched = if planned.is_empty() {
-            Vec::new()
-        } else {
-            let ranges: Vec<(u64, u64)> = planned.iter().map(|p| (p.offset, p.length)).collect();
-            match part.read_ranges(self.io.as_ref(), &ranges, 8).await {
-                Ok(v) => v,
-                Err(CatalogError::Io(io_err))
-                    if matches!(io_err.root(), cogzilla_io::IoError::SourceChanged { .. }) =>
-                {
-                    self.rotate_epoch_if_current(epoch, part_idx, part);
-                    return Err(CatalogError::Io(io_err));
-                }
-                Err(e) => return Err(e),
+        let (mut col_map, _projection) = match read_and_decode_row_group(
+            self.io.as_ref(),
+            part,
+            rg_idx,
+            &leaf_indices,
+            8,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(CatalogError::Io(io_err))
+                if matches!(io_err.root(), cogzilla_io::IoError::SourceChanged { .. }) =>
+            {
+                self.rotate_epoch_if_current(epoch, part_idx, part);
+                return Err(CatalogError::Io(io_err));
             }
+            Err(e) => return Err(e),
         };
-        let mut col_map =
-            decode_admitted_row_group(&part.meta, rg_idx, &planned, &fetched, &mut projection)?;
 
         let parse_err = |e: cogzilla_parquet::ParquetError| CatalogError::BadRequest(e.to_string());
 
@@ -767,28 +823,10 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             }
         }
 
-        let mut take_f64_col = |leaf_idx: usize| -> Result<Vec<Option<f64>>, CatalogError> {
-            Ok(col_map
-                .remove(&leaf_idx)
-                .map(|c| c.into_flat_f64())
-                .transpose()
-                .map_err(parse_err)?
-                .unwrap_or_else(|| vec![None; n_rows]))
-        };
-        let (xmins, ymins, xmaxs, ymaxs) = if let Some(bb) = part.bbox_cols {
-            (
-                take_f64_col(bb.xmin)?,
-                take_f64_col(bb.ymin)?,
-                take_f64_col(bb.xmax)?,
-                take_f64_col(bb.ymax)?,
-            )
+        let row_bboxes = if let Some(bb) = part.bbox_cols {
+            extract_row_bboxes(&mut col_map, bb, Some(n_rows), &part.tail.uri, rg_idx)?
         } else {
-            (
-                vec![None; n_rows],
-                vec![None; n_rows],
-                vec![None; n_rows],
-                vec![None; n_rows],
-            )
+            vec![None; n_rows]
         };
 
         let wkbs = match part.geometry_leaf.and_then(|li| col_map.remove(&li)) {
@@ -881,19 +919,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 }
             }
 
-            let row_bbox = match (
-                xmins.get(row).copied().flatten(),
-                ymins.get(row).copied().flatten(),
-                xmaxs.get(row).copied().flatten(),
-                ymaxs.get(row).copied().flatten(),
-            ) {
-                (Some(x0), Some(y0), Some(x1), Some(y1))
-                    if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() =>
-                {
-                    Some([x0, y0, x1, y1])
-                }
-                _ => None,
-            };
+            let row_bbox = row_bboxes[row];
 
             let wkb_err = |reason: &str| {
                 CatalogError::BadRequest(format!(
