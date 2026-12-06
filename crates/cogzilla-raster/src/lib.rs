@@ -226,16 +226,51 @@ pub fn retype_value_with_mask(v: f64, mask_sample: Option<f64>, nodata_fill: Opt
     }
 }
 
-/// The shape of a float32 `.npy` this workspace writes (`<f4`, C order), and where its data starts.
-pub fn f32_npy_shape(npy: &[u8]) -> Option<(Vec<usize>, usize)> {
-    if npy.len() < 10 || &npy[..8] != b"\x93NUMPY\x01\x00" {
+/// Parsed NumPy `.npy` v1/v2/v3 header metadata and payload byte offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NpyHeader<'a> {
+    /// Format major version (`1`, `2`, or `3`).
+    pub major: u8,
+    /// Format minor version.
+    pub minor: u8,
+    /// Raw NumPy dtype descriptor (e.g. `"<f4"`, `"|u1"`).
+    pub descr: &'a str,
+    /// Whether the array is stored in Fortran (column-major) order.
+    pub fortran_order: bool,
+    /// Array dimensions in header order.
+    pub shape: Vec<usize>,
+    /// Byte offset where the raw array payload starts.
+    pub data_offset: usize,
+}
+
+/// Parse a NumPy `.npy` v1/v2/v3 header, returning its descriptor, order, shape, and payload offset.
+pub fn parse_npy_header(npy: &[u8]) -> Option<NpyHeader<'_>> {
+    if npy.get(..6)? != b"\x93NUMPY" {
         return None;
     }
-    let start = 10 + usize::from(u16::from_le_bytes([npy[8], npy[9]]));
-    let dict = std::str::from_utf8(npy.get(10..start)?).ok()?;
-    if !dict.contains("'descr': '<f4'") || !dict.contains("'fortran_order': False") {
+    let major = *npy.get(6)?;
+    let minor = *npy.get(7)?;
+    let (hdr_off, head_len) = match major {
+        1 => (
+            10usize,
+            usize::from(u16::from_le_bytes([*npy.get(8)?, *npy.get(9)?])),
+        ),
+        2 | 3 => (
+            12usize,
+            u32::from_le_bytes([*npy.get(8)?, *npy.get(9)?, *npy.get(10)?, *npy.get(11)?]) as usize,
+        ),
+        _ => return None,
+    };
+    let data_offset = hdr_off.checked_add(head_len)?;
+    let dict = std::str::from_utf8(npy.get(hdr_off..data_offset)?).ok()?;
+    let descr = dict.split("'descr': '").nth(1)?.split('\'').next()?;
+    let fortran_order = if dict.contains("'fortran_order': False") {
+        false
+    } else if dict.contains("'fortran_order': True") {
+        true
+    } else {
         return None;
-    }
+    };
     let from = dict.find("'shape': (")? + "'shape': (".len();
     let shape = dict[from..from + dict[from..].find(')')?]
         .split(',')
@@ -243,7 +278,23 @@ pub fn f32_npy_shape(npy: &[u8]) -> Option<(Vec<usize>, usize)> {
         .filter(|dim| !dim.is_empty())
         .map(|dim| dim.parse().ok())
         .collect::<Option<Vec<usize>>>()?;
-    Some((shape, start))
+    Some(NpyHeader {
+        major,
+        minor,
+        descr,
+        fortran_order,
+        shape,
+        data_offset,
+    })
+}
+
+/// The shape of a float32 `.npy` this workspace writes (`<f4`, C order), and where its data starts.
+pub fn f32_npy_shape(npy: &[u8]) -> Option<(Vec<usize>, usize)> {
+    let hdr = parse_npy_header(npy)?;
+    if hdr.major != 1 || hdr.minor != 0 || hdr.descr != "<f4" || hdr.fortran_order {
+        return None;
+    }
+    Some((hdr.shape, hdr.data_offset))
 }
 
 /// True when two axis-aligned 2D bounding boxes `[min_x, min_y, max_x, max_y]` intersect (inclusive).
