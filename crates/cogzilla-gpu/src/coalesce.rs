@@ -1286,41 +1286,6 @@ impl PendingRequest {
     }
 }
 
-struct StatsSlotBuffers {
-    params_buf: wgpu::Buffer,
-    partials_buf: wgpu::Buffer,
-    resolved_buf: wgpu::Buffer,
-    hist_buf: wgpu::Buffer,
-    var_buf: wgpu::Buffer,
-}
-
-impl StatsSlotBuffers {
-    fn new(device: &wgpu::Device) -> Result<Self, GpuError> {
-        let storage_src = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-        with_error_scopes(device, || Self {
-            params_buf: create_uniform_buf::<crate::stats::StatsParams>(device, "cogzilla-coal-stats-params"),
-            partials_buf: create_buf(
-                device, "cogzilla-coal-stats-partials",
-                (crate::stats::MAX_WG as usize * std::mem::size_of::<crate::stats::PartialStats>()) as u64,
-                wgpu::BufferUsages::STORAGE,
-            ),
-            resolved_buf: create_buf(
-                device, "cogzilla-coal-stats-resolved",
-                std::mem::size_of::<crate::stats::ResolvedStats>() as u64, storage_src,
-            ),
-            hist_buf: create_buf(
-                device, "cogzilla-coal-stats-hist",
-                (2 * crate::stats::CDF_BINS * std::mem::size_of::<u32>()) as u64,
-                storage_src | wgpu::BufferUsages::COPY_DST,
-            ),
-            var_buf: create_buf(
-                device, "cogzilla-coal-stats-var",
-                (crate::stats::MAX_WG as usize * std::mem::size_of::<f32>()) as u64, storage_src,
-            ),
-        })
-    }
-}
-
 /// Steady-state VRAM retention caps for per-slot and per-frame coalescer buffers.
 /// Small and medium tiles (`<= 512x512`) stay hot with zero buffer churn, while oversized
 /// transient crop allocations (e.g. `2048x2048` `16 MiB` output/JPEG/coord buffers) are
@@ -1352,7 +1317,7 @@ struct JobSlot {
     jpeg_inv_q_buf: wgpu::Buffer,
     jpeg_out_buf: Option<wgpu::Buffer>,
     jpeg_out_cap_words: usize,
-    stats_slot: Option<StatsSlotBuffers>,
+    stats_slot: Option<crate::stats::StatsBuffers>,
     shrink_tracker: IdleShrinkTracker,
     used_oversized_this_frame: bool,
 }
@@ -1469,16 +1434,13 @@ impl JobSlot {
         Ok(())
     }
 
-    fn ensure_stats_slot(
-        &mut self,
-        device: &wgpu::Device,
-    ) -> Result<&StatsSlotBuffers, GpuError> {
+    fn ensure_stats_slot(&mut self, device: &wgpu::Device) -> Result<(), GpuError> {
         if self.stats_slot.is_none() {
-            self.stats_slot = Some(StatsSlotBuffers::new(device)?);
+            self.stats_slot = Some(with_error_scopes(device, || {
+                crate::stats::StatsBuffers::new(device, "cogzilla-coal-stats")
+            })?);
         }
-        self.stats_slot
-            .as_ref()
-            .ok_or_else(|| GpuError::DeviceError("stats slot missing".into()))
+        Ok(())
     }
 
     fn is_oversized(&self) -> bool {
@@ -1581,8 +1543,9 @@ impl JobSlot {
 }
 
 #[derive(Clone, Copy)]
+#[repr(usize)]
 enum PipeKind {
-    CmRgba8,
+    CmRgba8 = 0,
     CmIndexed,
     CmF32,
     TrRgba8,
@@ -1617,6 +1580,67 @@ enum PipeKind {
     PansharpenRgba8,
     PansharpenF32,
 }
+
+#[derive(Clone, Copy)]
+enum PipeGroup {
+    Cm,
+    Speckle,
+    Tr,
+    Expr,
+    Pansharpen,
+}
+
+impl PipeKind {
+    const COUNT: usize = 34;
+
+    const SPECS: [(PipeKind, PipeGroup, &'static str, &'static str); Self::COUNT] = [
+        (Self::CmRgba8, PipeGroup::Cm, "coal-cm-rgba8", "fused_colormap_rgba8"),
+        (Self::CmIndexed, PipeGroup::Cm, "coal-cm-idx", "fused_colormap_indexed_u8"),
+        (Self::CmF32, PipeGroup::Cm, "coal-cm-f32", "resample_f32"),
+        (Self::TrRgba8, PipeGroup::Tr, "coal-tr-rgba8", "dem_horn_rgba8"),
+        (Self::TrIndexed, PipeGroup::Tr, "coal-tr-idx", "dem_horn_indexed_u8"),
+        (Self::TrF32, PipeGroup::Tr, "coal-tr-f32", "dem_horn_f32"),
+        (Self::TrRgb, PipeGroup::Tr, "coal-tr-rgb", "dem_terrain_rgb"),
+        (Self::TrRgbF32, PipeGroup::Tr, "coal-tr-rgb-f32", "dem_terrain_rgb_f32"),
+        (Self::TrShadedRelief, PipeGroup::Tr, "coal-tr-shaded-relief", "dem_shaded_relief_rgba8"),
+        (Self::TrShadedReliefF32, PipeGroup::Tr, "coal-tr-shaded-relief-f32", "dem_shaded_relief_f32"),
+        (Self::TrHorizonRgba8, PipeGroup::Tr, "coal-tr-horizon-rgba8", "dem_horizon_rgba8"),
+        (Self::TrHorizonIndexed, PipeGroup::Tr, "coal-tr-horizon-idx", "dem_horizon_indexed_u8"),
+        (Self::TrHorizonF32, PipeGroup::Tr, "coal-tr-horizon-f32", "dem_horizon_f32"),
+        (Self::TrShadedReliefHorizon, PipeGroup::Tr, "coal-tr-shaded-relief-horizon", "dem_shaded_relief_horizon_rgba8"),
+        (Self::TpiHoriz, PipeGroup::Tr, "coal-tpi-horiz", "tpi_horiz_pass"),
+        (Self::TpiVertRgba8, PipeGroup::Tr, "coal-tpi-vert-rgba8", "tpi_vert_rgba8"),
+        (Self::TpiVertIndexed, PipeGroup::Tr, "coal-tpi-vert-idx", "tpi_vert_indexed_u8"),
+        (Self::TpiVertF32, PipeGroup::Tr, "coal-tpi-vert-f32", "tpi_vert_f32"),
+        (Self::SpeckleRgba8, PipeGroup::Speckle, "coal-speckle-rgba8", "speckle_eval_rgba8"),
+        (Self::SpeckleIndexed, PipeGroup::Speckle, "coal-speckle-idx", "speckle_eval_indexed_u8"),
+        (Self::SpeckleF32, PipeGroup::Speckle, "coal-speckle-f32", "speckle_eval_f32"),
+        (Self::ExprRgba8, PipeGroup::Expr, "coal-expr-rgba8", "expr_eval_rgba8"),
+        (Self::ExprIndexed, PipeGroup::Expr, "coal-expr-idx", "expr_eval_indexed_u8"),
+        (Self::ExprF32, PipeGroup::Expr, "coal-expr-f32", "expr_eval_f32"),
+        (Self::ExprSlabF32, PipeGroup::Expr, "coal-expr-slab-f32", "expr_eval_slab_f32"),
+        (Self::RgbFormula, PipeGroup::Expr, "coal-rgb-formula", "rgb_color_formula_rgba8"),
+        (Self::LuptonRgbF32, PipeGroup::Expr, "coal-lupton-rgb-f32", "lupton_rgb_f32"),
+        (Self::SarRgbFormula, PipeGroup::Expr, "coal-sar-rgb-formula", "sar_rgb_color_formula_rgba8"),
+        (Self::SarRgbF32, PipeGroup::Expr, "coal-sar-rgb-f32", "sar_rgb_f32"),
+        (Self::ExprRgbFormula, PipeGroup::Expr, "coal-expr-rgb-formula", "expr_rgb_color_formula_rgba8"),
+        (Self::MbResampleF32, PipeGroup::Expr, "coal-mb-f32", "multiband_resample_f32"),
+        (Self::ExprRgbF32, PipeGroup::Expr, "coal-expr-rgb-f32", "expr_rgb_f32"),
+        (Self::PansharpenRgba8, PipeGroup::Pansharpen, "coal-pansharpen-rgba8", "pansharpen_rgba8"),
+        (Self::PansharpenF32, PipeGroup::Pansharpen, "coal-pansharpen-f32", "pansharpen_f32"),
+    ];
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < PipeKind::COUNT {
+        assert!(
+            PipeKind::SPECS[i].0 as usize == i,
+            "PipeKind::SPECS order must match PipeKind discriminants"
+        );
+        i += 1;
+    }
+};
 
 enum PreparedOutput {
     Rgba8 { dst_w: usize, dst_h: usize },
@@ -1847,40 +1871,7 @@ struct WorkerGpu {
     tr_bgl: wgpu::BindGroupLayout,
     expr_bgl: wgpu::BindGroupLayout,
     pan_bgl: wgpu::BindGroupLayout,
-    cm_rgba8: wgpu::ComputePipeline,
-    cm_indexed: wgpu::ComputePipeline,
-    cm_f32: wgpu::ComputePipeline,
-    tr_rgba8: wgpu::ComputePipeline,
-    tr_indexed: wgpu::ComputePipeline,
-    tr_f32: wgpu::ComputePipeline,
-    tr_rgb: wgpu::ComputePipeline,
-    tr_rgb_f32: wgpu::ComputePipeline,
-    tr_shaded_relief: wgpu::ComputePipeline,
-    tr_shaded_relief_f32: wgpu::ComputePipeline,
-    tr_horizon_rgba8: wgpu::ComputePipeline,
-    tr_horizon_indexed: wgpu::ComputePipeline,
-    tr_horizon_f32: wgpu::ComputePipeline,
-    tr_shaded_relief_horizon: wgpu::ComputePipeline,
-    tpi_horiz: wgpu::ComputePipeline,
-    tpi_vert_rgba8: wgpu::ComputePipeline,
-    tpi_vert_indexed: wgpu::ComputePipeline,
-    tpi_vert_f32: wgpu::ComputePipeline,
-    speckle_rgba8: wgpu::ComputePipeline,
-    speckle_indexed: wgpu::ComputePipeline,
-    speckle_f32: wgpu::ComputePipeline,
-    expr_rgba8: wgpu::ComputePipeline,
-    expr_indexed: wgpu::ComputePipeline,
-    expr_f32: wgpu::ComputePipeline,
-    expr_slab_f32: wgpu::ComputePipeline,
-    rgb_formula: wgpu::ComputePipeline,
-    lupton_rgb_f32: wgpu::ComputePipeline,
-    sar_rgb_formula: wgpu::ComputePipeline,
-    sar_rgb_f32: wgpu::ComputePipeline,
-    expr_rgb_formula: wgpu::ComputePipeline,
-    mb_resample_f32: wgpu::ComputePipeline,
-    expr_rgb_f32: wgpu::ComputePipeline,
-    pansharpen_rgba8: wgpu::ComputePipeline,
-    pansharpen_f32: wgpu::ComputePipeline,
+    pipelines: [wgpu::ComputePipeline; PipeKind::COUNT],
     jpeg_pipeline: Arc<JpegDctPipeline>,
     stats_pipeline: Arc<StatsPipeline>,
 }
@@ -2119,41 +2110,6 @@ impl WorkerGpu {
             push_constant_ranges: &[],
         });
 
-        let mk_pipe = |label: &str,
-                       layout: &wgpu::PipelineLayout,
-                       module: &wgpu::ShaderModule,
-                       entry: &str| {
-            create_compute_pipeline(&device, label, layout, module, entry)
-        };
-
-        let cm_rgba8 = mk_pipe("coal-cm-rgba8", &pl, &cm_shader, "fused_colormap_rgba8");
-        let cm_indexed = mk_pipe("coal-cm-idx", &pl, &cm_shader, "fused_colormap_indexed_u8");
-        let cm_f32 = mk_pipe("coal-cm-f32", &pl, &cm_shader, "resample_f32");
-        let speckle_rgba8 = mk_pipe("coal-speckle-rgba8", &pl, &speckle_shader, "speckle_eval_rgba8");
-        let speckle_indexed = mk_pipe("coal-speckle-idx", &pl, &speckle_shader, "speckle_eval_indexed_u8");
-        let speckle_f32 = mk_pipe("coal-speckle-f32", &pl, &speckle_shader, "speckle_eval_f32");
-
-        let tr_rgba8 = mk_pipe("coal-tr-rgba8", &tr_pl, &tr_shader, "dem_horn_rgba8");
-        let tr_indexed = mk_pipe("coal-tr-idx", &tr_pl, &tr_shader, "dem_horn_indexed_u8");
-        let tr_f32 = mk_pipe("coal-tr-f32", &tr_pl, &tr_shader, "dem_horn_f32");
-        let tr_rgb = mk_pipe("coal-tr-rgb", &tr_pl, &tr_shader, "dem_terrain_rgb");
-        let tr_rgb_f32 = mk_pipe("coal-tr-rgb-f32", &tr_pl, &tr_shader, "dem_terrain_rgb_f32");
-        let tr_shaded_relief = mk_pipe("coal-tr-shaded-relief", &tr_pl, &tr_shader, "dem_shaded_relief_rgba8");
-        let tr_shaded_relief_f32 = mk_pipe("coal-tr-shaded-relief-f32", &tr_pl, &tr_shader, "dem_shaded_relief_f32");
-        let tr_horizon_rgba8 = mk_pipe("coal-tr-horizon-rgba8", &tr_pl, &tr_shader, "dem_horizon_rgba8");
-        let tr_horizon_indexed = mk_pipe("coal-tr-horizon-idx", &tr_pl, &tr_shader, "dem_horizon_indexed_u8");
-        let tr_horizon_f32 = mk_pipe("coal-tr-horizon-f32", &tr_pl, &tr_shader, "dem_horizon_f32");
-        let tr_shaded_relief_horizon = mk_pipe(
-            "coal-tr-shaded-relief-horizon",
-            &tr_pl,
-            &tr_shader,
-            "dem_shaded_relief_horizon_rgba8",
-        );
-        let tpi_horiz = mk_pipe("coal-tpi-horiz", &tr_pl, &tr_shader, "tpi_horiz_pass");
-        let tpi_vert_rgba8 = mk_pipe("coal-tpi-vert-rgba8", &tr_pl, &tr_shader, "tpi_vert_rgba8");
-        let tpi_vert_indexed = mk_pipe("coal-tpi-vert-idx", &tr_pl, &tr_shader, "tpi_vert_indexed_u8");
-        let tpi_vert_f32 = mk_pipe("coal-tpi-vert-f32", &tr_pl, &tr_shader, "tpi_vert_f32");
-
         // 7-binding layout for expr.wgsl:
         // 0: uniform ExprParams, 1: multi-band slab, 2: u, 3: v, 4: instrs, 5: lut, 6: dst_words
         let expr_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2173,18 +2129,6 @@ impl WorkerGpu {
             bind_group_layouts: &[&expr_bgl],
             push_constant_ranges: &[],
         });
-        let mk_expr_pipe = |label: &str, entry: &str| mk_pipe(label, &expr_pl, &expr_shader, entry);
-        let expr_rgba8 = mk_expr_pipe("coal-expr-rgba8", "expr_eval_rgba8");
-        let expr_indexed = mk_expr_pipe("coal-expr-idx", "expr_eval_indexed_u8");
-        let expr_f32 = mk_expr_pipe("coal-expr-f32", "expr_eval_f32");
-        let expr_slab_f32 = mk_expr_pipe("coal-expr-slab-f32", "expr_eval_slab_f32");
-        let rgb_formula = mk_expr_pipe("coal-rgb-formula", "rgb_color_formula_rgba8");
-        let lupton_rgb_f32 = mk_expr_pipe("coal-lupton-rgb-f32", "lupton_rgb_f32");
-        let sar_rgb_formula = mk_expr_pipe("coal-sar-rgb-formula", "sar_rgb_color_formula_rgba8");
-        let sar_rgb_f32 = mk_expr_pipe("coal-sar-rgb-f32", "sar_rgb_f32");
-        let expr_rgb_formula = mk_expr_pipe("coal-expr-rgb-formula", "expr_rgb_color_formula_rgba8");
-        let mb_resample_f32 = mk_expr_pipe("coal-mb-f32", "multiband_resample_f32");
-        let expr_rgb_f32 = mk_expr_pipe("coal-expr-rgb-f32", "expr_rgb_f32");
 
         // 4-binding @group(1) layout for dual-CoordPlan pansharpening:
         // 0: uniform PanParams, 1: pan_slab, 2: pan_u_coords, 3: pan_v_coords
@@ -2202,8 +2146,18 @@ impl WorkerGpu {
             bind_group_layouts: &[&expr_bgl, &pan_bgl],
             push_constant_ranges: &[],
         });
-        let pansharpen_rgba8 = mk_pipe("coal-pansharpen-rgba8", &pansharpen_pl, &expr_shader, "pansharpen_rgba8");
-        let pansharpen_f32 = mk_pipe("coal-pansharpen-f32", &pansharpen_pl, &expr_shader, "pansharpen_f32");
+
+        let pipelines = std::array::from_fn(|i| {
+            let (_, group, label, entry) = PipeKind::SPECS[i];
+            let (layout, module) = match group {
+                PipeGroup::Cm => (&pl, &cm_shader),
+                PipeGroup::Speckle => (&pl, &speckle_shader),
+                PipeGroup::Tr => (&tr_pl, &tr_shader),
+                PipeGroup::Expr => (&expr_pl, &expr_shader),
+                PipeGroup::Pansharpen => (&pansharpen_pl, &expr_shader),
+            };
+            create_compute_pipeline(&device, label, layout, module, entry)
+        });
 
         Self {
             device,
@@ -2215,40 +2169,7 @@ impl WorkerGpu {
             tr_bgl,
             expr_bgl,
             pan_bgl,
-            cm_rgba8,
-            cm_indexed,
-            cm_f32,
-            tr_rgba8,
-            tr_indexed,
-            tr_f32,
-            tr_rgb,
-            tr_rgb_f32,
-            tr_shaded_relief,
-            tr_shaded_relief_f32,
-            tr_horizon_rgba8,
-            tr_horizon_indexed,
-            tr_horizon_f32,
-            tr_shaded_relief_horizon,
-            tpi_horiz,
-            tpi_vert_rgba8,
-            tpi_vert_indexed,
-            tpi_vert_f32,
-            speckle_rgba8,
-            speckle_indexed,
-            speckle_f32,
-            expr_rgba8,
-            expr_indexed,
-            expr_f32,
-            expr_slab_f32,
-            rgb_formula,
-            lupton_rgb_f32,
-            sar_rgb_formula,
-            sar_rgb_f32,
-            expr_rgb_formula,
-            mb_resample_f32,
-            expr_rgb_f32,
-            pansharpen_rgba8,
-            pansharpen_f32,
+            pipelines,
             jpeg_pipeline,
             stats_pipeline,
         }
@@ -2359,42 +2280,7 @@ impl WorkerGpu {
 
     #[inline]
     fn pipeline_for(&self, kind: PipeKind) -> &wgpu::ComputePipeline {
-        match kind {
-            PipeKind::CmRgba8 => &self.cm_rgba8,
-            PipeKind::CmIndexed => &self.cm_indexed,
-            PipeKind::CmF32 => &self.cm_f32,
-            PipeKind::TrRgba8 => &self.tr_rgba8,
-            PipeKind::TrIndexed => &self.tr_indexed,
-            PipeKind::TrF32 => &self.tr_f32,
-            PipeKind::TrRgb => &self.tr_rgb,
-            PipeKind::TrRgbF32 => &self.tr_rgb_f32,
-            PipeKind::TrShadedRelief => &self.tr_shaded_relief,
-            PipeKind::TrShadedReliefF32 => &self.tr_shaded_relief_f32,
-            PipeKind::TrHorizonRgba8 => &self.tr_horizon_rgba8,
-            PipeKind::TrHorizonIndexed => &self.tr_horizon_indexed,
-            PipeKind::TrHorizonF32 => &self.tr_horizon_f32,
-            PipeKind::TrShadedReliefHorizon => &self.tr_shaded_relief_horizon,
-            PipeKind::TpiHoriz => &self.tpi_horiz,
-            PipeKind::TpiVertRgba8 => &self.tpi_vert_rgba8,
-            PipeKind::TpiVertIndexed => &self.tpi_vert_indexed,
-            PipeKind::TpiVertF32 => &self.tpi_vert_f32,
-            PipeKind::SpeckleRgba8 => &self.speckle_rgba8,
-            PipeKind::SpeckleIndexed => &self.speckle_indexed,
-            PipeKind::SpeckleF32 => &self.speckle_f32,
-            PipeKind::ExprRgba8 => &self.expr_rgba8,
-            PipeKind::ExprIndexed => &self.expr_indexed,
-            PipeKind::ExprF32 => &self.expr_f32,
-            PipeKind::ExprSlabF32 => &self.expr_slab_f32,
-            PipeKind::RgbFormula => &self.rgb_formula,
-            PipeKind::LuptonRgbF32 => &self.lupton_rgb_f32,
-            PipeKind::SarRgbFormula => &self.sar_rgb_formula,
-            PipeKind::SarRgbF32 => &self.sar_rgb_f32,
-            PipeKind::ExprRgbFormula => &self.expr_rgb_formula,
-            PipeKind::MbResampleF32 => &self.mb_resample_f32,
-            PipeKind::ExprRgbF32 => &self.expr_rgb_f32,
-            PipeKind::PansharpenRgba8 => &self.pansharpen_rgba8,
-            PipeKind::PansharpenF32 => &self.pansharpen_f32,
-        }
+        &self.pipelines[kind as usize]
     }
 
     fn prepare_job(
@@ -3561,18 +3447,11 @@ impl WorkerGpu {
             .ok_or_else(|| GpuError::BufferMap("stats slot buffers not allocated".into()))?;
         self.queue
             .write_buffer(&sb.params_buf, 0, bytemuck::bytes_of(&params));
-        let stats_bg = crate::wgpu_util::create_bind_group_buffers(
+        let stats_bg = sb.create_bind_group(
             &self.device,
             "cogzilla-coal-stats-bg",
             &self.stats_pipeline.bgl,
-            [
-                &sb.params_buf,
-                slot.out_buf.get(),
-                &sb.partials_buf,
-                &sb.resolved_buf,
-                &sb.hist_buf,
-                &sb.var_buf,
-            ],
+            slot.out_buf.get(),
         );
         dispatch.output = PreparedOutput::Stats {
             num_wg,
@@ -3666,13 +3545,7 @@ impl WorkerGpu {
             match &job.output {
                 PreparedOutput::Stats { num_wg, .. } => {
                     if let Some(sb) = slots[job.slot_idx].stats_slot.as_ref() {
-                        let rb = (PreparedOutput::STATS_RESOLVED_WORDS * 4) as u64;
-                        let hb = (PreparedOutput::STATS_HIST_WORDS * 4) as u64;
-                        let vb = (*num_wg as usize * std::mem::size_of::<f32>()) as u64;
-                        let off = job.staging_byte_off;
-                        encoder.copy_buffer_to_buffer(&sb.resolved_buf, 0, staging_buf, off, rb);
-                        encoder.copy_buffer_to_buffer(&sb.hist_buf, 0, staging_buf, off + rb, hb);
-                        encoder.copy_buffer_to_buffer(&sb.var_buf, 0, staging_buf, off + rb + hb, vb);
+                        sb.copy_to_staging(&mut encoder, staging_buf, job.staging_byte_off, *num_wg);
                     }
                 }
                 PreparedOutput::JpegCoeffs { .. } => {
