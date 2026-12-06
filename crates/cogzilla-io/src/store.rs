@@ -10,7 +10,7 @@ use std::time::Duration;
 use cogzilla_codec::{
     BandData, DecodedTile, TileNodata, apply_alpha_band_to_tile, apply_mask_to_tile,
     decode_mask_tile_rows, decode_tile_rows_exact_unmasked as decode_tile_rows_unmasked,
-    decode_tile_rows_unmasked_with_nodata, decode_tile_rows_with_nodata,
+    decode_tile_rows_with_mode,
 };
 
 #[inline]
@@ -52,41 +52,9 @@ fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
     tile_idx: Option<u32>,
     actual_rows: u32,
 ) -> Result<DecodedTile, cogzilla_codec::CodecError> {
-    // Never apply GDAL_NODATA when reading a planar ExtraSamples alpha plane directly
-    // (e.g. GDAL_NODATA=255 must keep opaque alpha=255 valid, matching TiffBlock).
-    let effective_nodata =
-        if let (Some(tidx), Some(alpha_plane)) = (tile_idx, ifd.planar_alpha_plane()) {
-            let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
-            if (tidx as usize) / per_plane == alpha_plane {
-                TileNodata::default()
-            } else {
-                nodata
-            }
-        } else {
-            nodata
-        };
-    if !APPLY_MASK {
-        return decode_tile_rows_unmasked_with_nodata(
-            compressed,
-            &ifd.layout,
-            effective_nodata,
-            actual_rows,
-        );
-    }
-    // When an internal transparency mask IFD governs validity, suppress chunky alpha masking
-    // during tile decode (while preserving intrinsic LERC validity) so the internal mask has
-    // exclusive precedence over conflicting alpha.
-    let has_authoritative_mask = matches!(ifd.validity_sidecar(true), ValiditySidecar::Mask(_));
-    if has_authoritative_mask && !ifd.layout.extra_samples.is_empty() {
-        cogzilla_codec::decode_tile_rows_ignoring_alpha_with_nodata(
-            compressed,
-            &ifd.layout,
-            effective_nodata,
-            actual_rows,
-        )
-    } else {
-        decode_tile_rows_with_nodata(compressed, &ifd.layout, effective_nodata, actual_rows)
-    }
+    let (nodata, mode) =
+        ifd.tile_decode_policy(tile_idx.map(|idx| idx as usize), nodata, APPLY_MASK);
+    decode_tile_rows_with_mode(compressed, &ifd.layout, nodata, actual_rows as usize, mode)
 }
 #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_tiff::parse_cog;

@@ -2,7 +2,7 @@
 
 use cogzilla_codec::{
     BlockDecodeOptions, BlockLayout, CodecError, DecodedBlock, MaskBlockLayout, PlanarConfig,
-    TileNodata, decode_block, decode_mask_tile_rows, decode_tile_rows_unmasked_with_nodata,
+    TileDecodeMode, TileNodata, decode_block, decode_mask_tile_rows, decode_tile_rows_with_mode,
 };
 use cogzilla_raster::{BandIndex, ByteRange, Sample, SampleType, SampleValue, Size};
 
@@ -352,6 +352,35 @@ impl IfdMeta {
         )
     }
 
+    /// Resolve nodata and masking for a tile in TIFF storage order. A direct read of a planar
+    /// alpha tile uses the default (absent) nodata value. An internal mask takes precedence
+    /// over alpha while preserving intrinsic LERC validity.
+    #[inline]
+    pub fn tile_decode_policy<T: Default>(
+        &self,
+        tile_idx: Option<usize>,
+        nodata: T,
+        apply_mask: bool,
+    ) -> (T, TileDecodeMode) {
+        let plane = tile_idx.map(|idx| {
+            let per_plane = u64::from(self.tiles_across) * u64::from(self.tiles_down);
+            (idx as u64 / per_plane.max(1)) as usize
+        });
+        let nodata = if plane.is_some() && plane == self.planar_alpha_plane() {
+            T::default()
+        } else {
+            nodata
+        };
+        let mode = if !apply_mask {
+            TileDecodeMode::Unmasked
+        } else if matches!(self.validity_sidecar(true), ValiditySidecar::Mask(_)) {
+            TileDecodeMode::IgnoreAlpha
+        } else {
+            TileDecodeMode::Masked
+        };
+        (nodata, mode)
+    }
+
     /// Select the governing [`ValiditySidecar`] for this IFD.
     ///
     /// When `apply_mask` is `true`, an internal `mask_ifd` takes exclusive precedence over any
@@ -400,9 +429,10 @@ pub struct TiffBlock<'a> {
     coord: (u32, u32),
     band: BandIndex,
     range: ByteRange,
-    layout: &'a BlockLayout,
+    ifd: &'a IfdMeta,
     stored_rows: u32,
     nodata: Option<SampleValue>,
+    mode: TileDecodeMode,
     sidecar: BlockSidecarPlan<'a>,
 }
 
@@ -479,7 +509,7 @@ impl<'a> TiffBlock<'a> {
     /// Codec layout of this tile or strip.
     #[inline]
     pub const fn layout(&self) -> &'a BlockLayout {
-        self.layout
+        &self.ifd.layout
     }
 
     /// Codec layout of the paired internal transparency mask IFD, if any.
@@ -513,7 +543,7 @@ impl<'a> TiffBlock<'a> {
         if let Some(nd) = self.nodata {
             opts = opts.with_nodata(nd);
         }
-        if matches!(self.validity_sidecar(), ValiditySidecar::Mask(_)) {
+        if matches!(self.mode, TileDecodeMode::IgnoreAlpha) {
             opts = opts.with_apply_alpha_mask(false);
         }
         opts
@@ -544,8 +574,8 @@ impl<'a> TiffBlock<'a> {
         sample_bytes: &[u8],
         validity: DecodedValidity,
     ) -> Result<DecodedTiffBand, CodecError> {
-        let block = decode_block(sample_bytes, self.layout, &self.decode_options())?;
-        let block_band = match self.layout.planar_config {
+        let block = decode_block(sample_bytes, self.layout(), &self.decode_options())?;
+        let block_band = match self.layout().planar_config {
             PlanarConfig::Chunky => self.band,
             PlanarConfig::Planar => BandIndex::new(1)
                 .ok_or_else(|| CodecError::Unsupported("invalid planar block band index".into()))?,
@@ -628,11 +658,15 @@ impl<'a> TiffBlock<'a> {
                 ));
             }
             (BlockSidecarPlan::AlphaRange { .. }, Some(abytes)) => {
-                let alpha_tile = decode_tile_rows_unmasked_with_nodata(
+                // Sidecar bytes are raw opacity samples and carry no dataset nodata.
+                let (nodata, mode) =
+                    self.ifd.tile_decode_policy(None, TileNodata::default(), false);
+                let alpha_tile = decode_tile_rows_with_mode(
                     abytes,
-                    self.layout,
-                    TileNodata::default(),
-                    self.stored_rows,
+                    self.layout(),
+                    nodata,
+                    self.stored_rows as usize,
+                    mode,
                 )?;
                 let alpha_band = alpha_tile.bands.first().ok_or_else(|| {
                     CodecError::Unsupported("decoded planar alpha tile has no bands".into())
@@ -851,7 +885,10 @@ impl CogIndex {
         let range = ByteRange::from_offset_len(offset, u64::from(len))
             .ok_or(TiffError::Corrupt("tile byte range overflows u64"))?;
 
-        let tile_idx = ifd.tile_index(tx, ty, band_zero) as u32;
+        let tile_idx = ifd.tile_index(tx, ty, band_zero);
+        let (nodata, mode) =
+            ifd.tile_decode_policy(Some(tile_idx), self.typed_nodata(ifd.sample_type), true);
+        let tile_idx = tile_idx as u32;
         let stored_rows = ifd.block_height(tile_idx);
 
         let checked_range = |offset, len| {
@@ -896,21 +933,15 @@ impl CogIndex {
                 }
             },
         };
-        let is_planar_alpha_band = ifd.planar_alpha_plane() == Some(band_zero as usize);
-        let nodata = if is_planar_alpha_band {
-            None
-        } else {
-            self.typed_nodata(ifd.sample_type)
-        };
-
         Ok(Some(TiffBlock {
             ifd_index,
             coord,
             band,
             range,
-            layout: &ifd.layout,
+            ifd,
             stored_rows,
             nodata,
+            mode,
             sidecar,
         }))
     }
