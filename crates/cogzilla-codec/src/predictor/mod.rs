@@ -22,6 +22,7 @@ pub use pred2::{
     reconstruct_int32, reconstruct_int64, reconstruct_int64_exact, reconstruct_predictor2,
     reconstruct_u16, reconstruct_u8,
 };
+pub(crate) use pred3::reconstruct_complex_float_impl;
 pub use pred3::{
     encode_predictor3_f16, encode_predictor3_f32, encode_predictor3_f64, reconstruct_complex_float,
     reconstruct_f16, reconstruct_f64, reconstruct_predictor3,
@@ -41,6 +42,25 @@ pub struct ReconstructTileSpec {
     pub bands_in_tile: usize,
     /// Byte order of multi-byte samples in the raw tile buffer.
     pub byte_order: ByteOrder,
+}
+
+/// Convert a complex sample to a little-endian word with the real component in its low half.
+/// LibTIFF swaps the entire Predictor 2 difference word. Raw samples swap each component.
+fn complex_le_bytes<const N: usize>(
+    mut bytes: [u8; N],
+    byte_order: ByteOrder,
+    horizontal: bool,
+) -> [u8; N] {
+    if byte_order == ByteOrder::Big {
+        if horizontal {
+            bytes.reverse();
+        } else {
+            let (re, im) = bytes.split_at_mut(N / 2);
+            re.reverse();
+            im.reverse();
+        }
+    }
+    bytes
 }
 
 /// Validate tile dimensions and input buffer length once before entering any reconstruction loop.
@@ -92,8 +112,9 @@ pub(crate) fn finalize_stats(any_valid: bool, any_nodata: bool, min: f32, max: f
         BlockStats {
             all_nodata: false,
             no_nodata: !any_nodata,
-            min,
-            max,
+            // Give zero extrema a stable representation across scalar and SIMD reductions.
+            min: if min == 0.0 { 0.0 } else { min },
+            max: if max == 0.0 { 0.0 } else { max },
         }
     }
 }

@@ -221,7 +221,110 @@ fn reconstruct_f16_supports_none_horizontal_and_floating_point_predictors() {
 }
 
 #[test]
-fn complex_cint16_cfloat32_cfloat64_predictors_decode_with_component_stride() {
+fn complex_predictor2_matches_libtiff_4_7_2_strips() {
+    // Inflated TIFFWriteEncodedStrip output for CInt16 [(1,7),(0,7)] and
+    // CFloat32 [(2,1),(1,1)], written with TIFFOpen modes "wl" and "wb".
+    for (byte_order, ints, floats) in [
+        (
+            ByteOrder::Little,
+            [1, 0, 7, 0, 255, 255, 255, 255],
+            [
+                0, 0, 0, 64, 0, 0, 128, 63, 0, 0, 128, 255, 255, 255, 255, 255,
+            ],
+        ),
+        (
+            ByteOrder::Big,
+            [0, 7, 0, 1, 255, 255, 255, 255],
+            [
+                63, 128, 0, 0, 64, 0, 0, 0, 255, 255, 255, 255, 255, 128, 0, 0,
+            ],
+        ),
+    ] {
+        let tile = ReconstructTileSpec {
+            tile_w: 2,
+            tile_h: 1,
+            bands_in_tile: 1,
+            byte_order,
+        };
+        let i = reconstruct_complex_int(&ints, tile, false, true, None).unwrap();
+        let f = reconstruct_complex_float(
+            &floats,
+            None,
+            tile,
+            false,
+            crate::Predictor::HorizontalInt,
+            None,
+        )
+        .unwrap();
+        assert_eq!(i[0].data.get_complex_f32(0), (1.0, 7.0));
+        assert_eq!(i[0].data.get_complex_f32(1), (0.0, 7.0));
+        assert_eq!(f[0].data.get_complex_f32(0), (2.0, 1.0));
+        assert_eq!(f[0].data.get_complex_f32(1), (1.0, 1.0));
+    }
+}
+
+#[test]
+fn predictor1_signaling_nan_preserves_extrema_and_zero_stats_are_canonical() {
+    for byte_order in [ByteOrder::Little, ByteOrder::Big] {
+        let decode = |row: [f32; 16]| {
+            let raw: Vec<_> = row
+                .into_iter()
+                .flat_map(|v| match byte_order {
+                    ByteOrder::Little => v.to_le_bytes(),
+                    ByteOrder::Big => v.to_be_bytes(),
+                })
+                .collect();
+            reconstruct_predictor1(&raw, 16, 1, 1, byte_order, None)
+                .unwrap()
+                .remove(0)
+        };
+        let mut row = [1.0; 16];
+        row[4] = f32::from_bits(0x7f80_0001);
+        for extreme in [-9.0f32, 9.0] {
+            row[0] = extreme;
+            let band = decode(row);
+            assert_eq!(
+                (band.stats.min, band.stats.max),
+                (extreme.min(1.0), extreme.max(1.0))
+            );
+            assert_eq!(band.data.get_f32(4).to_bits(), f32::NAN.to_bits());
+        }
+        let mut zeros = [0.0; 16];
+        zeros[1] = -0.0;
+        let band = decode(zeros);
+        assert_eq!((band.stats.min.to_bits(), band.stats.max.to_bits()), (0, 0));
+        assert_eq!(band.data.get_f32(1).to_bits(), (-0.0f32).to_bits());
+    }
+}
+
+#[test]
+fn float_predictors_canonicalize_nan_in_simd_lanes_and_tail() {
+    for width in [17, 33] {
+        let mut row = vec![1.0f32; width];
+        row[0] = f32::from_bits(0x7fc1_2345);
+        row[width - 1] = row[0];
+        let raw: Vec<_> = row.into_iter().flat_map(f32::to_le_bytes).collect();
+        let w = width as u32;
+        let le = ByteOrder::Little;
+        let mut p2 = raw.clone();
+        let mut p3 = raw.clone();
+        encode_predictor2_le(&mut p2, w, 1, 1, 4).unwrap();
+        encode_predictor3_f32(&mut p3, w, 1, 1).unwrap();
+        for bands in [
+            reconstruct_predictor1(&raw, w, 1, 1, le, None),
+            reconstruct_predictor2(&p2, w, 1, 1, le, None),
+            reconstruct_predictor3(&mut p3, w, 1, 1, None),
+        ] {
+            let band = &bands.unwrap()[0];
+            for i in [0, width - 1] {
+                assert_eq!(band.data.get_f32(i).to_bits(), f32::NAN.to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn complex_float_predictor3_decodes_with_component_stride() {
     // 1. CFloat32 Predictor 3 (4 byte-planes at component stride 2 * 1 = 2 per pixel)
     let pairs: [(f32, f32); 4] = [(1.5, -2.25), (-0.75, 4.5), (0.0, -3.0), (12.25, 0.5)];
     let mut raw_cf32_p3 = Vec::new();
@@ -257,26 +360,7 @@ fn complex_cint16_cfloat32_cfloat64_predictors_decode_with_component_stride() {
         assert!((re - want_re).abs() < 1e-6 && (im - want_im).abs() < 1e-6);
     }
 
-    // 2. CInt16 Predictor 2 (i16 component stride 2, avoiding carry leak across re/im)
-    let ipairs: [(i16, i16); 4] = [(10, -20), (-300, 400), (32000, -32000), (-15, 25)];
-    let mut raw_ci16_p2 = Vec::new();
-    for row in 0..2 {
-        let (r0, i0) = ipairs[row * 2];
-        let (r1, i1) = ipairs[row * 2 + 1];
-        raw_ci16_p2.extend_from_slice(&r0.to_be_bytes());
-        raw_ci16_p2.extend_from_slice(&i0.to_be_bytes());
-        raw_ci16_p2.extend_from_slice(&r1.wrapping_sub(r0).to_be_bytes());
-        raw_ci16_p2.extend_from_slice(&i1.wrapping_sub(i0).to_be_bytes());
-    }
-    let ibands = reconstruct_complex_int(&raw_ci16_p2, ReconstructTileSpec { tile_w: 2, tile_h: 2, bands_in_tile: 1, byte_order: ByteOrder::Big }, false, true, None)
-    .unwrap();
-    for (i, &(want_re, want_im)) in ipairs.iter().enumerate() {
-        let (re, im) = ibands[0].data.get_complex_f32(i);
-        assert_eq!(re, want_re as f32);
-        assert_eq!(im, want_im as f32);
-    }
-
-    // 3. CFloat64 Predictor 3 (8 byte-planes at component stride 2)
+    // 2. CFloat64 Predictor 3 (8 byte-planes at component stride 2)
     let dpairs: [(f64, f64); 2] = [(1.125e9, -2.5e-4), (-3.75, 42.125)];
     let mut raw_cf64_p3 = Vec::new();
     let dcomps = [dpairs[0].0, dpairs[0].1, dpairs[1].0, dpairs[1].1];
