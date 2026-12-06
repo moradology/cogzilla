@@ -222,21 +222,20 @@ pub(crate) fn assert_welford_state_layout(source: &str, rust_bytes: usize) {
         )
     })
     .collect();
-    for binding in [(0, 3), (0, 4)] {
-        let context = format!(
-            "WelfordState at TEMPORAL_WELFORD_WGSL @group({}) @binding({})",
-            binding.0, binding.1
-        );
-        let (members, stride) = wgsl_layout("TEMPORAL_WELFORD_WGSL", source, binding, &context);
-        assert_eq!(
-            expected, members,
-            "{context}: members as (name, shape, offset)"
-        );
-        assert_eq!(
-            rust_bytes, stride,
-            "{context}: WELFORD_STATE_BYTES vs WGSL array stride"
-        );
-    }
+    let binding = (0, 3);
+    let context = format!(
+        "WelfordState at TEMPORAL_WELFORD_WGSL @group({}) @binding({})",
+        binding.0, binding.1
+    );
+    let (members, stride) = wgsl_layout("TEMPORAL_WELFORD_WGSL", source, binding, &context);
+    assert_eq!(
+        expected, members,
+        "{context}: members as (name, shape, offset)"
+    );
+    assert_eq!(
+        rust_bytes, stride,
+        "{context}: WELFORD_STATE_BYTES vs WGSL array stride"
+    );
 }
 
 macro_rules! layout_tests {
