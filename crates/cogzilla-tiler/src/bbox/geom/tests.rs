@@ -232,6 +232,7 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
     .unwrap();
     let np = build_bbox_grid_geom(
         &ctx,
+        &Default::default(),
         &cog,
         BboxGridGeomParams {
             crs: &crs,
@@ -281,6 +282,7 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
     .unwrap();
     let sep = build_bbox_grid_geom(
         &ctx,
+        &Default::default(),
         &cog,
         BboxGridGeomParams {
             crs: &crs,
@@ -316,6 +318,7 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
     .expect("polygon mask");
     let masked = build_bbox_grid_geom(
         &ctx,
+        &Default::default(),
         &cog,
         BboxGridGeomParams {
             crs: &crs,
@@ -354,6 +357,7 @@ async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
     .expect("disjoint polygon");
     let empty_masked = build_bbox_grid_geom(
         &ctx,
+        &Default::default(),
         &cog,
         BboxGridGeomParams {
             crs: &crs,
@@ -411,6 +415,7 @@ async fn build_bbox_grid_geom_non_separable_grid2d_and_out_of_bounds_error() {
     .expect("select_ifd for UTM");
     let geom = build_bbox_grid_geom(
         &ctx,
+        &Default::default(),
         &cog,
         BboxGridGeomParams {
             crs: &crs,
@@ -459,6 +464,7 @@ async fn build_bbox_grid_geom_non_separable_grid2d_and_out_of_bounds_error() {
     .expect("select_ifd OOB");
     let err = build_bbox_grid_geom(
         &ctx,
+        &Default::default(),
         &cog,
         BboxGridGeomParams {
             crs: &crs,
@@ -531,20 +537,20 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
     };
 
     // Nearest without halo stays strictly inside tile (1, 1)
-    let nearest = build_bbox_grid_geom(&ctx, &cog, make_params(ResampleMode::Nearest, 0))
+    let nearest = build_bbox_grid_geom(&ctx, &Default::default(), &cog, make_params(ResampleMode::Nearest, 0))
         .await
         .unwrap();
     assert!(!nearest.widen_kernel);
     assert_eq!((nearest.tx0, nearest.tx1, nearest.ty0, nearest.ty1), (1, 1, 1, 1));
 
     // Lanczos margin (lo=2, hi=3) crosses boundaries into neighboring tiles 0..=2
-    let lanczos = build_bbox_grid_geom(&ctx, &cog, make_params(ResampleMode::Lanczos, 0))
+    let lanczos = build_bbox_grid_geom(&ctx, &Default::default(), &cog, make_params(ResampleMode::Lanczos, 0))
         .await
         .unwrap();
     assert_eq!((lanczos.tx0, lanczos.tx1, lanczos.ty0, lanczos.ty1), (0, 2, 0, 2));
 
     // Nearest with halo_out_px=2 also expands into neighboring tiles 0..=2
-    let halo = build_bbox_grid_geom(&ctx, &cog, make_params(ResampleMode::Nearest, 2))
+    let halo = build_bbox_grid_geom(&ctx, &Default::default(), &cog, make_params(ResampleMode::Nearest, 2))
         .await
         .unwrap();
     assert_eq!((halo.tx0, halo.tx1, halo.ty0, halo.ty1), (0, 2, 0, 2));
@@ -563,6 +569,7 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
     .unwrap();
     let widened = build_bbox_grid_geom(
         &ctx,
+        &Default::default(),
         &cog,
         BboxGridGeomParams {
             crs: &crs,
@@ -593,6 +600,7 @@ async fn build_bbox_grid_geom_resample_margins_halo_and_widened_kernel() {
     // Footprint mode (Average) at 4x downscale uses exact footprint bounds without kernel widening
     let avg = build_bbox_grid_geom(
         &ctx,
+        &Default::default(),
         &cog,
         BboxGridGeomParams {
             crs: &crs,

@@ -127,6 +127,7 @@ impl TilerError {
             Self::BadGateway(_) => ErrorKind::Upstream,
             Self::NoContent => ErrorKind::OutOfBounds,
             Self::Work(w) => match w {
+                cogzilla_raster::WorkError::Cancelled => ErrorKind::Cancelled,
                 cogzilla_raster::WorkError::TooLarge { .. }
                 | cogzilla_raster::WorkError::Busy { .. } => ErrorKind::LimitExceeded,
             },

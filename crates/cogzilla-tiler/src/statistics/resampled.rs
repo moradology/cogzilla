@@ -111,7 +111,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         worker_est,
     )?;
     let admitted_raw = Admitted::with_lease(raw, work_lease);
-    let compute = move || -> serde_json::Value {
+    let compute = move |probe: &cogzilla_raster::work::CancelProbe| -> Result<_, TilerError> {
         let (raw, _work_lease) = admitted_raw.into_parts();
         // Each band as read: GDAL rounds a resampled value into an integer type; NaN is masked.
         let value = |c: &[u8], (scale, offset): (f64, f64)| -> f64 {
@@ -158,6 +158,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         if let Some(exprs) = &opts.expressions {
             let slot = |b: u16| read_bands.iter().position(|&r| r == b);
             for (i, (expr_str, prog)) in exprs.iter().enumerate() {
+                probe.check()?;
                 let width = prog.used_bands.iter().copied().max().unwrap_or(1) as usize;
                 let mut px = vec![f32::NAN; width];
                 let allow_nan = prog.contains_where();
@@ -178,6 +179,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
             }
         } else if wide {
             for ((plane, &so), &b) in raw.chunks_exact(n_px * sample_bytes).zip(&scales).zip(&read_bands) {
+                probe.check()?;
                 let name = format!("b{b}");
                 let vals = plane.chunks_exact(sample_bytes).map(|c| value(c, so)).filter(|v| v.is_finite());
                 let val = finish(BandStatsAcc::Floats64(vals.collect()), &name, band_dtype);
@@ -185,17 +187,18 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
             }
         } else {
             for (plane, &b) in planes.into_iter().zip(&read_bands) {
+                probe.check()?;
                 let name = format!("b{b}");
                 let val = finish(floats(plane), &name, band_dtype);
                 out.insert(name, val);
             }
         }
-        serde_json::Value::Object(out)
+        Ok(serde_json::Value::Object(out))
     };
     if n_px > 256 * 256 {
-        Ok(engine.run_heavy_cpu(compute).await)
+        engine.run_heavy_cpu_owned(compute).await
     } else {
-        Ok(compute())
+        compute(&crate::work::current_cancel_probe())
     }
 }
 

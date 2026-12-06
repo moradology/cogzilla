@@ -119,6 +119,8 @@ pub use work::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ErrorKind {
+    /// The caller cancelled the work.
+    Cancelled,
     /// Malformed or invalid caller input (bad URI, invalid parameters, invalid CRS/projection).
     InvalidInput,
     /// Requested dataset, asset, object, or tile matrix set does not exist.

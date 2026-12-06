@@ -760,3 +760,22 @@ async fn cached_tile_render_releases_working_memory_budget_1759() {
         "live_bytes must return to 0 while tile stays resident in TileCache"
     );
 }
+
+#[tokio::test]
+async fn cooperative_owner_cancellation_allows_subscriber_takeover() {
+    use futures_util::FutureExt;
+    let cache = TileCache::new(1024);
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let mut owner = Box::pin(cache.get_or_render("key".into(), || async {
+        wait.await.unwrap();
+        Err(EngineError::Work(cogzilla_tiler::WorkError::Cancelled))
+    }));
+    assert!(owner.as_mut().now_or_never().is_none());
+    let mut subscriber = Box::pin(cache.get_or_render("key".into(), || async {
+        Ok((Bytes::from_static(b"replacement"), "image/png"))
+    }));
+    assert!(subscriber.as_mut().now_or_never().is_none());
+    release.send(()).unwrap();
+    assert!(matches!(owner.await, Err(EngineError::Work(cogzilla_tiler::WorkError::Cancelled))));
+    assert_eq!(subscriber.await.unwrap().bytes, "replacement");
+}

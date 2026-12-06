@@ -107,3 +107,18 @@ fn grid2d_and_masked_bilinear_interpolation_and_exact2d() {
     exact.for_each_uv(2, 2, |idx, u, v| seen_e.push((idx, u, v)));
     assert_eq!(seen_e, vec![(0, 1.0, 10.0), (1, 2.0, 20.0), (2, 3.0, 30.0), (3, 4.0, 40.0)]);
 }
+
+#[test]
+fn cancellation_stops_sampling_at_the_next_scanline() {
+    let owner = cogzilla_raster::work::CancelTrigger::default();
+    let probe = owner.probe();
+    let mut owner = Some(owner);
+    let mut visited = 0;
+    let map = BboxCoordMap::Separable { u_cols: vec![0.0; 8], v_rows: vec![0.0; 3] };
+    let result = map.for_each_uv_checked(&probe, 8, 3, |_, _, _| {
+        visited += 1;
+        drop(owner.take());
+    });
+    assert_eq!(result, Err(cogzilla_raster::WorkError::Cancelled));
+    assert_eq!(visited, 8);
+}

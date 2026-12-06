@@ -199,3 +199,31 @@ fn attach_lease_to_bytes_retains_output_charge_until_last_clone_drops_1755() {
     drop(clone);
     assert_eq!(budget.live_bytes(), 0, "charge releases when last clone drops");
 }
+
+#[tokio::test]
+async fn dropped_request_keeps_cpu_and_memory_admission_until_worker_exits() {
+    let ctx = Arc::new(TilerContext::new(MemoryByteStore::new(), 1024).with_cpu_render_permits(1));
+    let lease = ctx.working_mem.try_acquire(64).unwrap();
+    let (started, running) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (finished, outcome) = tokio::sync::oneshot::channel();
+    let worker = ctx.clone();
+    let task = tokio::spawn(crate::work::cancellation::request(async move {
+        worker.run_heavy_cpu_owned(move |probe| {
+            let _lease = lease;
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            finished.send(probe.check()).unwrap();
+            Ok(())
+        }).await
+    }));
+    running.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(ctx.cpu_render_sem.available_permits(), 0);
+    assert_eq!(ctx.working_mem.live_bytes(), 64);
+    release.send(()).unwrap();
+    assert_eq!(outcome.await.unwrap(), Err(cogzilla_raster::WorkError::Cancelled));
+    let _permit = ctx.cpu_render_sem.acquire().await.unwrap();
+    assert_eq!(ctx.working_mem.live_bytes(), 0);
+}

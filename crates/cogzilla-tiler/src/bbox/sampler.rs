@@ -240,6 +240,7 @@ impl NearestGrid {
 }
 
 pub(super) struct BboxSampler<'a> {
+    pub probe: cogzilla_raster::work::CancelProbe,
     pub w: usize,
     pub h: usize,
     pub ifd_width: u32,
@@ -276,6 +277,7 @@ pub(super) struct BboxSampler<'a> {
 }
 
 pub(super) struct BboxSamplerParams<'a> {
+    pub probe: cogzilla_raster::work::CancelProbe,
     pub w: usize,
     pub h: usize,
     pub ifd_width: u32,
@@ -309,6 +311,7 @@ pub(super) struct BboxSamplerParams<'a> {
 impl<'a> BboxSampler<'a> {
     pub(super) fn new(p: BboxSamplerParams<'a>) -> Self {
         Self {
+            probe: p.probe,
             w: p.w,
             h: p.h,
             ifd_width: p.ifd_width,

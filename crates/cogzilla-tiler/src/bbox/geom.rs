@@ -205,6 +205,7 @@ pub(super) struct BboxGridGeomParams<'a> {
 
 pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     engine: &TilerContext<S>,
+    admission: &super::core::BboxAdmission,
     primary: &OpenedCog,
     params: BboxGridGeomParams<'_>,
 ) -> Result<BboxGridGeom, TilerError> {
@@ -596,7 +597,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 let rpc_ctx = rpc_ctx.clone();
                 let dem = dem.clone();
                 let poly_mask_owned = poly_mask.cloned();
-                let build_uv_maps = move || {
+                let build_uv_maps = move |probe: &cogzilla_raster::work::CancelProbe| {
                     let touched_mask: Option<Vec<bool>> = poly_mask_owned
                         .as_ref()
                         .map(|pm| pm.rasterize_all_touched(w, h, bbox, &dst_crs));
@@ -635,6 +636,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                         }
                     };
                     for gy in 0..gh {
+                        probe.check()?;
                         let row = (gy * STEP).min(h) as f64;
                         for gx in 0..gw {
                             let col = (gx * STEP).min(w) as f64;
@@ -649,6 +651,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
 
                     let mid_tol = if rpc_ctx.is_some() { 0.05 } else { 1e-3 };
                     for gy in 0..(gh - 1) {
+                        probe.check()?;
                         let y0 = gy * STEP;
                         let y1 = ((gy + 1) * STEP).min(h);
                         if y0 >= y1 {
@@ -767,13 +770,13 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                             }
                         }
                     }
-                    (u_map, v_map, min_u, max_u, min_v, max_v)
+                    Ok((u_map, v_map, min_u, max_u, min_v, max_v))
                 };
                 let (u_map, v_map, min_u, max_u, min_v, max_v) =
                     if w * h >= 65_536 || poly_mask.is_some() {
-                        engine.run_heavy_cpu(build_uv_maps).await
+                        admission.run(engine, build_uv_maps).await?
                     } else {
-                        build_uv_maps()
+                        build_uv_maps(&crate::work::current_cancel_probe())?
                     };
                 (BboxCoordMap::Exact2D { u_map, v_map }, min_u, max_u, min_v, max_v)
             }

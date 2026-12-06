@@ -51,7 +51,7 @@ fn stitch_tiles_f64_and_stats_preserve_wide_precision_and_nodata_1157() {
     // 1. uint32 samples with nodata 16_777_216 (16_777_217 collides with 16_777_216 in f32).
     let u32_vals = [16_777_217.0, 16_777_216.0, 16_777_219.0, 0.0, 17.0, 2_147_483_651.0];
     let tiles = vec![Some(make_f64_tile(3, 2, &u32_vals))];
-    let stitched = win.stitch_tiles_f64(&tiles, 0, 3, 2, Some(16_777_216.0), None);
+    let stitched = win.stitch_tiles_f64(&Default::default(), &tiles, StitchTileSpec { band_in_tile: 0, tile_w: 3, tile_h: 2, eff_nodata: Some(16_777_216.0), scale_off: None }).unwrap();
     let stats = geom.stats_for_plane_f64(&stitched, "b1", &opts);
     assert_eq!(stats["count"].as_f64(), Some(5.0));
     assert_eq!(stats["masked_pixels"].as_f64(), Some(1.0));
@@ -62,7 +62,7 @@ fn stitch_tiles_f64_and_stats_preserve_wide_precision_and_nodata_1157() {
     // 2. int32 max 2_147_483_627 must not round up to 2_147_483_648.
     let i32_vals = [-100.0, 0.0, 16_777_217.0, 16_777_219.0, 42.0, 2_147_483_627.0];
     let tiles_i32 = vec![Some(make_f64_tile(3, 2, &i32_vals))];
-    let stitched_i32 = win.stitch_tiles_f64(&tiles_i32, 0, 3, 2, None, None);
+    let stitched_i32 = win.stitch_tiles_f64(&Default::default(), &tiles_i32, StitchTileSpec { band_in_tile: 0, tile_w: 3, tile_h: 2, eff_nodata: None, scale_off: None }).unwrap();
     let stats_i32 = geom.stats_for_plane_f64(&stitched_i32, "b1", &opts);
     assert_eq!(stats_i32["count"].as_f64(), Some(6.0));
     assert_eq!(stats_i32["masked_pixels"].as_f64(), Some(0.0));
@@ -80,7 +80,7 @@ fn stitch_tiles_f64_and_stats_preserve_wide_precision_and_nodata_1157() {
         1_000_000.000_6,
     ];
     let tiles_f64 = vec![Some(make_f64_tile(3, 2, &f64_vals))];
-    let stitched_f64 = win.stitch_tiles_f64(&tiles_f64, 0, 3, 2, None, None);
+    let stitched_f64 = win.stitch_tiles_f64(&Default::default(), &tiles_f64, StitchTileSpec { band_in_tile: 0, tile_w: 3, tile_h: 2, eff_nodata: None, scale_off: None }).unwrap();
     let stats_f64 = geom.stats_for_plane_f64(&stitched_f64, "b1", &opts);
     assert_eq!(stats_f64["count"].as_f64(), Some(6.0));
     assert_eq!(stats_f64["masked_pixels"].as_f64(), Some(0.0));

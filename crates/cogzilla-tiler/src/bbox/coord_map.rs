@@ -83,15 +83,33 @@ impl BboxCoordMap {
     /// Visit every pixel `(idx, u, v)` in row-major order without materializing a dense 2D map.
     /// Hoists the variant dispatch and per-row state out of the inner pixel loop.
     #[inline]
-    pub(super) fn for_each_uv(&self, w: usize, h: usize, mut f: impl FnMut(usize, f32, f32)) {
+    pub(super) fn for_each_uv(&self, w: usize, h: usize, f: impl FnMut(usize, f32, f32)) {
+        let Ok(()) = self.visit_rows(w, h, || Ok::<(), std::convert::Infallible>(()), f);
+    }
+
+    pub(super) fn for_each_uv_checked(
+        &self, probe: &cogzilla_raster::work::CancelProbe, w: usize, h: usize,
+        f: impl FnMut(usize, f32, f32),
+    ) -> Result<(), cogzilla_raster::WorkError> {
+        self.visit_rows(w, h, || probe.check(), f)
+    }
+
+    fn visit_rows<E>(
+        &self, w: usize, h: usize, check: impl Fn() -> Result<(), E>,
+        mut f: impl FnMut(usize, f32, f32),
+    ) -> Result<(), E> {
         match self {
             Self::Exact2D { u_map, v_map } => {
-                for i in 0..(w * h) {
-                    f(i, u_map[i], v_map[i]);
+                for py in 0..h {
+                    check()?;
+                    for i in py * w..(py + 1) * w {
+                        f(i, u_map[i], v_map[i]);
+                    }
                 }
             }
             Self::Separable { u_cols, v_rows } => {
                 for py in 0..h {
+                    check()?;
                     let vv = v_rows[py];
                     let row_off = py * w;
                     if !vv.is_finite() {
@@ -112,6 +130,7 @@ impl BboxCoordMap {
             }
             Self::SeparableMasked { u_cols, v_rows, mask_bits } => {
                 for py in 0..h {
+                    check()?;
                     let vv = v_rows[py];
                     let row_off = py * w;
                     if !vv.is_finite() {
@@ -137,6 +156,7 @@ impl BboxCoordMap {
                 let inv_w = 16.0f32 / (w as f32);
                 let inv_h = 16.0f32 / (h as f32);
                 for py in 0..h {
+                    check()?;
                     let gy_f = (py as f32) * inv_h;
                     let gy = (gy_f as usize).min(15);
                     let ty = gy_f - (gy as f32);
@@ -159,6 +179,7 @@ impl BboxCoordMap {
                 let inv_w = 16.0f32 / (w as f32);
                 let inv_h = 16.0f32 / (h as f32);
                 for py in 0..h {
+                    check()?;
                     let gy_f = (py as f32) * inv_h;
                     let gy = (gy_f as usize).min(15);
                     let ty = gy_f - (gy as f32);
@@ -183,6 +204,7 @@ impl BboxCoordMap {
                 }
             }
         }
+        Ok(())
     }
 
     pub(super) fn as_gpu_source(&self, w: usize, h: usize) -> crate::gpu::BboxCoordSource<'_> {

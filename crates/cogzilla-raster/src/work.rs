@@ -15,11 +15,52 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Typed failure returned by [`WorkingMemoryBudget`] admission.
+/// Request owner. The shared flag is allocated only when work asks for a probe.
+#[derive(Debug, Default)]
+pub struct CancelTrigger(std::sync::OnceLock<Arc<AtomicBool>>);
+
+impl CancelTrigger {
+    /// Obtain a read-only handle for a worker.
+    pub fn probe(&self) -> CancelProbe {
+        CancelProbe(Some(self.0.get_or_init(Default::default).clone()))
+    }
+
+    /// End a successfully completed request without signalling its workers.
+    pub fn disarm(mut self) {
+        self.0.take();
+    }
+}
+
+impl Drop for CancelTrigger {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.get() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Read-only cancellation checkpoint. The default probe is inert.
+#[derive(Clone, Debug, Default)]
+pub struct CancelProbe(Option<Arc<AtomicBool>>);
+
+impl CancelProbe {
+    /// Return the typed cancellation error if the owner has dropped its armed trigger.
+    pub fn check(&self) -> Result<(), WorkError> {
+        if self.0.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            Err(WorkError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Failure during working-memory admission or cooperative execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkError {
+    /// The request owning this work ended early.
+    Cancelled,
     /// A single operation's estimated working-memory demand exceeds the entire configured budget.
     TooLarge {
         /// Bytes requested by the operation.
@@ -41,6 +82,7 @@ pub enum WorkError {
 impl fmt::Display for WorkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Cancelled => f.write_str("work cancelled"),
             Self::TooLarge { needed, limit } => write!(
                 f,
                 "working-memory demand ({needed} bytes) exceeds configured limit ({limit} bytes)"
