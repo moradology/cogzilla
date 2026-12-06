@@ -747,17 +747,8 @@ async fn prepare_cog_stats_inputs(
 ) -> Result<(Vec<Arc<cogzilla_tiler::OpenedCog>>, u16, bool), EngineError> {
     let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let db = data_band_count(cogs[0].index.full_res());
-    let dem_def = pq.algorithm.as_deref().and_then(cogzilla_tiler::algorithms::lookup_algorithm);
-    if let Some(def) = dem_def && def.is_visual_only() {
-        return Err(EngineError::BadRequest(format!(
-            "algorithm '{}' produces visual colorized RGB and is not supported on /statistics",
-            def.name
-        )));
-    }
-    let is_dem_alg = dem_def.is_some_and(|d| {
-        matches!(d.kind, cogzilla_tiler::algorithms::AlgorithmKind::Dem | cogzilla_tiler::algorithms::AlgorithmKind::Windowed)
-            || matches!(d.id, cogzilla_tiler::algorithms::AlgorithmId::LuptonRgb | cogzilla_tiler::algorithms::AlgorithmId::Pansharpen)
-    });
+    let (_, is_dem_alg) =
+        cogzilla_tiler::stac::server_helpers::check_stats_algorithm(pq.algorithm.as_deref(), true)?;
     Ok((cogs, db, is_dem_alg))
 }
 
@@ -843,45 +834,76 @@ where
 
     let (cogs, db, is_dem_alg) = prepare_cog_stats_inputs(engine, &pq).await?;
     let ortho = pq.ortho_options();
-
-    if let Some(zones_url) = pq.zones_url.as_deref() {
-        let stats_opts = if is_dem_alg { build_stats_options(&pq, false)? } else { build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))? };
-        let ds_bounds = cog_bounds(engine, &cogs[0], &ortho).ok();
-        let (eng_c, cogs_c, pq_c, ortho_c) = (Arc::clone(engine), cogs.clone(), Arc::new(pq.clone()), ortho.clone());
-        return super::statistics::execute_zones_statistics(
-            engine, &pq, zones_url, pq.coord_crs.as_ref(), ds_bounds, ndjson,
-            move |mask, bbox| {
-                let (eng, cogs_i, opts_i, pq_i, ortho_i) = (Arc::clone(&eng_c), cogs_c.clone(), stats_opts.clone(), Arc::clone(&pq_c), ortho_c.clone());
-                async move {
-                    if is_dem_alg {
-                        let alg_name = pq_i.algorithm.as_deref().unwrap_or("algorithm");
-                        if mask.is_empty() {
-                            return Ok((serde_json::json!({ "b1": compute_f32_band_stats(&[], alg_name, &opts_i) }), Vec::new()));
-                        }
-                        let (def_w, def_h) = aspect_preserving_dims(bbox, pq_i.max_size);
-                        let (out_w, out_h) = resolve_query_dims(def_w, def_h, pq_i.width, pq_i.height);
-                        let bands = build_dem_bands(&pq_i, &cogs_i)?;
-                        let stat = render_wgs84_bbox_stats_with_ortho(&eng.tiler, &cogs_i, bbox, out_w, out_h, Some(&mask), &bands, pq_i.resample, effective_nodata_override(&cogs_i, pq_i.nodata), pq_i.unscale, alg_name, &opts_i, &ortho_i).await?;
-                        return Ok((serde_json::json!({ "b1": stat }), Vec::new()));
-                    }
-                    let stats = compute_statistics_with_options_and_ortho(&eng.tiler, &cogs_i[0], pq_i.max_size, Some(&mask), pq_i.unscale, effective_nodata_override(&cogs_i, pq_i.nodata), &opts_i, &ortho_i).await?;
-                    Ok((stats, Vec::new()))
-                }
-            },
-        ).await;
-    }
-
-    let stats_opts = build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?;
-    let (eng_c, cog_c, opts_c, ortho_c) = (Arc::clone(engine), cogs[0].clone(), stats_opts, ortho);
-    let (max_size, unscale, nodata) = (pq.max_size, pq.unscale, effective_nodata_override(&cogs, pq.nodata));
-    let compute_for_mask = Arc::new(move |mask: Arc<crate::stats::PolygonMask>, _: [f64; 4]| {
-        let (eng_c, cog_c, opts_c, ortho_c) = (Arc::clone(&eng_c), cog_c.clone(), opts_c.clone(), ortho_c.clone());
+    let stats_opts = if is_dem_alg {
+        build_stats_options(&pq, false)?
+    } else {
+        build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?
+    };
+    let ds_bounds = pq.zones_url.is_some().then(|| cog_bounds(engine, &cogs[0], &ortho).ok()).flatten();
+    let (eng_c, cogs_c, pq_c, ortho_c) =
+        (Arc::clone(engine), cogs, Arc::new(pq.clone()), ortho);
+    let compute_for_mask = Arc::new(move |mask: Arc<crate::stats::PolygonMask>, bbox: [f64; 4]| {
+        let (eng, cogs_i, opts_i, pq_i, ortho_i) = (
+            Arc::clone(&eng_c),
+            cogs_c.clone(),
+            stats_opts.clone(),
+            Arc::clone(&pq_c),
+            ortho_c.clone(),
+        );
         async move {
-            Ok((compute_statistics_with_options_and_ortho(&eng_c.tiler, &cog_c, max_size, Some(&mask), unscale, nodata, &opts_c, &ortho_c).await?, Vec::new()))
+            if is_dem_alg {
+                let alg_name = pq_i.algorithm.as_deref().unwrap_or("algorithm");
+                if mask.is_empty() {
+                    return Ok((
+                        serde_json::json!({ "b1": compute_f32_band_stats(&[], alg_name, &opts_i) }),
+                        Vec::new(),
+                    ));
+                }
+                let (def_w, def_h) = aspect_preserving_dims(bbox, pq_i.max_size);
+                let (out_w, out_h) = resolve_query_dims(def_w, def_h, pq_i.width, pq_i.height);
+                let bands = build_dem_bands(&pq_i, &cogs_i)?;
+                let stat = render_wgs84_bbox_stats_with_ortho(
+                    &eng.tiler,
+                    &cogs_i,
+                    bbox,
+                    out_w,
+                    out_h,
+                    Some(&mask),
+                    &bands,
+                    pq_i.resample,
+                    effective_nodata_override(&cogs_i, pq_i.nodata),
+                    pq_i.unscale,
+                    alg_name,
+                    &opts_i,
+                    &ortho_i,
+                )
+                .await?;
+                return Ok((serde_json::json!({ "b1": stat }), Vec::new()));
+            }
+            let stats = compute_statistics_with_options_and_ortho(
+                &eng.tiler,
+                &cogs_i[0],
+                pq_i.max_size,
+                Some(&mask),
+                pq_i.unscale,
+                effective_nodata_override(&cogs_i, pq_i.nodata),
+                &opts_i,
+                &ortho_i,
+            )
+            .await?;
+            Ok((stats, Vec::new()))
         }
     });
-    super::statistics::dispatch_geojson_stats(
-        &body_bytes, pq.coord_crs.as_ref(), pq.return_geometry, ndjson, false, compute_for_mask,
+    super::statistics::dispatch_zones_or_geojson_stats(
+        engine,
+        &pq,
+        &body_bytes,
+        pq.coord_crs.as_ref(),
+        ds_bounds,
+        ndjson,
+        false,
+        None,
+        compute_for_mask,
     )
     .await
 }

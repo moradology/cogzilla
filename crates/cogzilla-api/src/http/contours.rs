@@ -20,12 +20,10 @@ use crate::engine::{RenderStyle, EngineError, TileEngine};
 
 use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho};
 use crate::http::format::{data_band_count, widest_sample_type};
-use crate::http::geo::tile_intersects_cog_with_ortho;
 use crate::http::ogc::build_style_for_output;
 use crate::http::parsing::resolve_input_bbox;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::open_query_urls;
-use crate::http::stac::helpers::expand_stac_asset_bidx;
 
 pub(super) use cogzilla_tiler::contours::{
     VectorTilePlan, build_vector_tile_plan, encode_vector_tile_bytes,
@@ -113,20 +111,21 @@ fn resolve_vector_tile_size(
     z: u8,
     scale_opt: Option<u32>,
 ) -> Result<u32, EngineError> {
+    let max_ts = crate::config::Config::global().max_tilesize;
     let base_tile_size = if tms == "WebMercatorQuad" {
         256
     } else {
         tms_def
             .matrix(z)
-            .map(|m| m.tile_width.clamp(64, 4096))
+            .map(|m| m.tile_width.clamp(64, max_ts))
             .unwrap_or(256)
     };
     match scale_opt {
         Some(sc) if (1..=4).contains(&sc) => {
             let sz = sc.saturating_mul(base_tile_size);
-            if sz > 4096 {
+            if sz > max_ts {
                 return Err(EngineError::BadRequest(format!(
-                    "scaled tile size {sz} exceeds maximum (4096) for {tms}"
+                    "scaled tile size {sz} exceeds maximum ({max_ts}) for {tms}"
                 )));
             }
             Ok(sz)
@@ -177,35 +176,27 @@ async fn resolve_stac_contour_cogs(
     stac_source: &crate::stac::StacSource,
     pq: &ParsedQuery,
 ) -> Result<StacContourCogs, EngineError> {
-    let items = stac_source.load_epochs(engine).await?;
     let mut pq_stac = pq.clone();
-    if items.len() == 1 {
-        let (names, cogs, rw) = crate::stac::resolve_stac_assets(engine, &items[0], &pq.assets, pq.expr_raw.as_deref(), pq.nodata).await?;
-        let n = cogs.len();
-        let (cogs, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, cogs, rw, true)?;
-        return Ok(StacContourCogs {
-            cogs, slot_bands, pq: pq_stac, slot_epochs: vec![1; n],
-            referenced_epochs: vec![1], footprint_mode: crate::stac::EpochFootprintMode::Union,
-        });
-    }
-    let plan = crate::stac::plan_multi_epoch_stac(&items, &pq.asset_entries, &pq.asset_bidx_by_name, pq.expr_raw.as_deref(), &pq.bidx)?;
-    let resolved = crate::stac::open_multi_epoch_assets(
-        engine, &items, &plan, &pq.stac_zarr_open_opts(pq.nodata, true),
-    ).await?;
-    let pre_assets = resolved.as_polymorphic();
-    let slot_epochs = crate::stac::multi_epoch_slot_epochs(&plan, &pre_assets, pq.asset_as_band);
-    let (exp_assets, slot_bands, rw, _) = crate::stac::finalize_multi_epoch_expr(&items, &plan, pre_assets, pq.expr_raw.as_deref(), pq.asset_as_band)?;
-    let cogs: Vec<_> = exp_assets.into_iter().map(|a| match a {
-        crate::stac::StacRasterAsset::Cog(c) => Ok(c),
-        crate::stac::StacRasterAsset::Zarr(_) => Err(EngineError::BadRequest("this operation requires COG/GeoTIFF assets; found a Zarr asset".into())),
-    }).collect::<Result<_, _>>()?;
-    pq_stac.expr_raw = rw;
-    pq_stac.asset_exprs.clear();
-    pq_stac.asset_bidx.clear();
-    pq_stac.bidx.clear();
+    let expanded =
+        super::stac::helpers::resolve_stac_epochs_for_render(engine, stac_source, &mut pq_stac, "stac", true)
+            .await?;
+    let cogs: Vec<Arc<OpenedCog>> = expanded
+        .assets
+        .into_iter()
+        .map(|a| match a {
+            crate::stac::StacRasterAsset::Cog(c) => Ok(c),
+            crate::stac::StacRasterAsset::Zarr(_) => Err(EngineError::BadRequest(
+                "this operation requires COG/GeoTIFF assets; found a Zarr asset".into(),
+            )),
+        })
+        .collect::<Result<_, _>>()?;
     Ok(StacContourCogs {
-        cogs, slot_bands, pq: pq_stac, slot_epochs,
-        referenced_epochs: plan.referenced_epochs, footprint_mode: plan.footprint_mode,
+        cogs,
+        slot_bands: expanded.slot_bands,
+        pq: pq_stac,
+        slot_epochs: expanded.slot_epochs,
+        referenced_epochs: expanded.referenced_epochs,
+        footprint_mode: expanded.footprint_mode,
     })
 }
 
@@ -363,24 +354,21 @@ pub(super) async fn handle_stac_vector_tile(
     let (plan, tms_crs, dst_crs) = plan_vector_tile_from_query(pq, tms, coord, scale_opt, fmt)?;
     let stac = resolve_stac_contour_cogs(engine, &stac_source, pq).await?;
     let ortho = pq.ortho_options();
-    let mut epoch_hit = vec![false; stac.referenced_epochs.len()];
-    let mut any_intersects = false;
-    for (idx, c) in stac.cogs.iter().enumerate() {
-        if tile_intersects_cog_with_ortho(engine, c, tms, coord, plan.intersection_buffer, plan.base_ts, &ortho)? {
-            any_intersects = true;
-            let ep = stac.slot_epochs.get(idx).copied().unwrap_or(1);
-            if let Some(pos) = stac.referenced_epochs.iter().position(|&e| e == ep) {
-                epoch_hit[pos] = true;
-            }
-        }
-    }
-    let passes = match stac.footprint_mode {
-        crate::stac::EpochFootprintMode::Intersection => !epoch_hit.is_empty() && epoch_hit.iter().all(|&h| h),
-        crate::stac::EpochFootprintMode::Union => any_intersects,
-    };
-    if !passes {
-        return Err(EngineError::NotFound("tile is outside STAC asset bounds".into()));
-    }
+    let assets: Vec<crate::stac::StacRasterAsset> =
+        stac.cogs.iter().cloned().map(crate::stac::StacRasterAsset::Cog).collect();
+    cogzilla_tiler::stac::route_ops::check_stac_tile_bounds_native(
+        &engine.tiler,
+        &assets,
+        true,
+        &stac.slot_epochs,
+        &stac.referenced_epochs,
+        stac.footprint_mode,
+        tms,
+        coord,
+        plan.intersection_buffer,
+        plan.base_ts,
+        &ortho,
+    )?;
     let values = render_stac_scalar_grid(engine, &stac, &ScalarGridSpec { bbox: plan.render_bbox, crs: &tms_crs, w: plan.sample_w, h: plan.sample_h, resample: plan.resample, ortho: &ortho, label: "STAC scalar vector tile" }).await?;
     encode_vector_tile_bytes(&plan, values, &tms_crs, &dst_crs, fmt)
 }
