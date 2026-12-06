@@ -783,6 +783,7 @@ dependencies = [
  "bytes",
  "cogzilla-codec",
  "cogzilla-raster",
+ "cogzilla-tiff",
  "thiserror 2.0.21",
 ]
 

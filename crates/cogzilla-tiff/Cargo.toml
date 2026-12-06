@@ -29,5 +29,8 @@ cogzilla-codec = { workspace = true, features = ["deflate", "zstd", "jpeg", "web
 cogzilla-raster.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+cogzilla-tiff = { path = ".", features = ["test-util"] }
+
 [lints]
 workspace = true
