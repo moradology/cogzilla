@@ -322,10 +322,10 @@ fn top_level_dem_sar_contour_and_bidx_params_validate_and_clamp() {
 fn post_parse_colormap_precedence_and_algorithm_radius_range_check() {
     // colormap_name always clears custom_colormap_json regardless of parameter order.
     let cm = parse_query(Some(
-        "colormap_name=viridis&colormap=%7B%220%22%3A%5B0%2C0%2C0%2C255%5D%7D",
+        "colormap_name=viridis&colormap=plasma&colormap=%7B%220%22%3A%5B0%2C0%2C0%2C255%5D%7D",
     ));
     assert!(cm.errors.is_empty());
-    assert!(cm.colormap_name_set);
+    assert!(cm.colormap_name_set && cm.colormap == ColormapName::Viridis);
     assert!(cm.custom_colormap_json.is_none());
 
     // Top-level radius valid in 1..=64 but outside a specific algorithm's narrower range

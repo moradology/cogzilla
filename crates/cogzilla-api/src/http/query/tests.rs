@@ -18,7 +18,7 @@
             "&asset_as_band=true&assets=red&assets=nir&bbox=-122.5,46.5,-121.5,47.5&c=1&c=2&categorical=true",
             "&colormap=%7B%220%22%3A%5B0%2C0%2C0%2C255%5D%7D&colormap_name=viridis&coord_crs=epsg:3857",
             "&cover_scale=10&dst_crs=epsg:4326&expression=(b2-b1)/(b2%2Bb1)&f=png&format=webp",
-            "&histogram_bins=16&histogram_range=0,100&max_size=512&maxzoom=14&minzoom=4&p=5&p=95",
+            "&histogram_bins=0,1,2&histogram_bins=16&histogram_range=0,100&max_size=512&maxzoom=14&minzoom=4&p=5&p=95",
             "&pixel_selection=median&tile_format=png&tilesize=512&use_epsg=true",
         );
         let pq = parse_query(Some(qs));
@@ -35,7 +35,7 @@
         assert_eq!(pq.dst_crs.as_ref().map(|(_, e)| *e), Some(4326));
         assert_eq!(pq.expr_raw.as_deref(), Some("(b2-b1)/(b2+b1)"));
         assert_eq!(pq.format_param.as_deref(), Some("webp"));
-        assert_eq!((pq.histogram_bins, pq.histogram_range), (Some(16), Some((0.0, 100.0))));
+        assert_eq!((pq.histogram_bins, pq.histogram_range), (Some(HistogramBinsSpec::Count(16)), Some((0.0, 100.0))));
         assert_eq!((pq.max_size, pq.minzoom, pq.maxzoom, pq.tile_size), (512, Some(4), Some(14), 512));
         assert_eq!(pq.percentiles, vec![5.0, 95.0]);
         assert_eq!(pq.pixel_selection, Selection::Median);

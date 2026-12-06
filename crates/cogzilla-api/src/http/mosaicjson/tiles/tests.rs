@@ -42,26 +42,6 @@ async fn read_resp_bytes(resp: Resp) -> (StatusCode, hyper::HeaderMap, Bytes) {
 }
 
 #[test]
-fn prepare_mosaic_pq_cow_borrows_when_unchanged_and_owns_when_rewriting_asset_expr() {
-    let pq_none = parse_query(None);
-    assert!(matches!(prepare_mosaic_pq_cow(&pq_none).unwrap(), Cow::Borrowed(_)));
-
-    let pq_no_assets = parse_query(Some("expression=b1%2Bb2"));
-    assert!(matches!(prepare_mosaic_pq_cow(&pq_no_assets).unwrap(), Cow::Borrowed(_)));
-
-    let pq_bidx_expr = parse_query(Some("assets=red&assets=nir&expression=b1%2Bb2"));
-    assert!(matches!(prepare_mosaic_pq_cow(&pq_bidx_expr).unwrap(), Cow::Borrowed(_)));
-
-    let pq_named = parse_query(Some("assets=red&assets=nir&expression=(nir-red)/(nir%2Bred)"));
-    let out = prepare_mosaic_pq_cow(&pq_named).unwrap();
-    assert!(matches!(out, Cow::Owned(_)));
-    let rewritten = out.expr_raw.as_deref().unwrap();
-    assert!(!rewritten.contains("nir"));
-    assert!(!rewritten.contains("red"));
-    assert!(rewritten.contains("b1") && rewritten.contains("b2"));
-}
-
-#[test]
 fn empty_default_bands_respects_assets_colormap_and_clamp() {
     assert_eq!(empty_default_bands(&parse_query(None)), 3);
     assert_eq!(empty_default_bands(&parse_query(Some("assets=red&assets=nir"))), 2);

@@ -228,6 +228,8 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
     }
 
     let cached = engine.tile_cache.get_or_render_with_headers(format!("{path}?{raw_query}"), || async {
+        let eff_pq = prepare_mosaic_pq(pq)?;
+        let pq = eff_pq.as_ref();
         let first_cog = open_first_mosaic_cog(engine, &pq.urls).await?;
         let (db, st) = (data_band_count(first_cog.index.full_res()), first_cog.index.full_res().sample_type);
         let (mut treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st }, false, Some(&first_cog))?;

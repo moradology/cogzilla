@@ -1,4 +1,5 @@
 use super::*;
+use crate::http::query::HistogramBinsSpec;
 use crate::http::query::parse_query;
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_tiler::deps::proj::CrsModel;
@@ -7,9 +8,11 @@ use cogzilla_tiler::deps::tiff::{Compression, Predictor};
 fn run_ext(pairs: &[(&str, &str)]) -> (ParsedQuery, Vec<QueryParseError>) {
     let mut pq = parse_query(None);
     let mut errors = Vec::new();
+    let mut colormap = ColormapChoice::default();
     for &(k, v) in pairs {
-        parse_extended_param(k, v, QueryDialect::StandardCogzilla, &mut pq, &mut errors);
+        parse_extended_param(k, v, QueryDialect::StandardCogzilla, &mut colormap, &mut pq, &mut errors);
     }
+    colormap.apply(&mut pq);
     (pq, errors)
 }
 
@@ -73,10 +76,10 @@ fn colormap_and_colormap_name_handle_json_names_empty_and_unknown() {
     assert!(errs_arr.is_empty());
     assert_eq!(pq_arr.custom_colormap_json.as_deref(), Some("[[[0,10],[255,0,0,255]]]"));
 
-    let (pq_named, errs_named) = run_ext(&[("colormap", "viridis")]);
+    let (pq_named, errs_named) = run_ext(&[("colormap", "[[1,2]]"), ("colormap", "viridis")]);
     assert!(errs_named.is_empty());
     assert_eq!(pq_named.colormap, ColormapName::Viridis);
-    assert!(pq_named.colormap_explicit);
+    assert!(pq_named.colormap_explicit && pq_named.custom_colormap_json.is_none());
     assert!(!pq_named.colormap_name_set);
 
     let (pq_cm_name, errs_cm_name) = run_ext(&[("colormap_name", "plasma")]);
@@ -299,7 +302,7 @@ fn stats_pixel_selection_datetime_zarr_and_tiff_params() {
     ]);
     assert!(errs.is_empty(), "unexpected errors: {errs:?}");
     assert_eq!(pq.percentiles, vec![0.0, 50.0, 100.0]);
-    assert_eq!(pq.histogram_bins, Some(16));
+    assert_eq!(pq.histogram_bins, Some(HistogramBinsSpec::Count(16)));
     assert_eq!(pq.histogram_range, Some((0.0, 255.0)));
     assert_eq!(pq.categories, vec![1.0, 2.5, -3.0]);
     assert_eq!(pq.pixel_selection, Selection::Median);
@@ -334,7 +337,7 @@ fn stats_pixel_selection_datetime_zarr_and_tiff_params() {
         ("tiff_predictor", "auto"),
     ]);
     assert!(errs_edges.is_empty());
-    assert_eq!(pq_edges.histogram_edges, Some(vec![0.0, 10.0, 20.0]));
+    assert_eq!(pq_edges.histogram_bins, Some(HistogramBinsSpec::Edges(vec![0.0, 10.0, 20.0])));
     assert!(!pq_edges.colormap_type_linear);
     assert_eq!(pq_edges.tiff_compression, Compression::Deflate);
     assert_eq!(pq_edges.tiff_predictor, None);

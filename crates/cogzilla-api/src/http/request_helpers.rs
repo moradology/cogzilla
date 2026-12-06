@@ -69,7 +69,7 @@ pub(super) fn resolve_custom_lut_opt(
     cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
     bands: &RenderStyle,
 ) -> Result<Option<CustomColormap>, EngineError> {
-    if let Some(ref j) = pq.custom_colormap_json {
+    if let Some(j) = pq.custom_colormap_json.as_deref() {
         return CustomColormap::parse_opt(j, !pq.rescale.is_empty(), pq.colormap_type_linear)
             .map_err(EngineError::BadRequest);
     }

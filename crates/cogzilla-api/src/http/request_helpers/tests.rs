@@ -104,7 +104,7 @@ fn resolve_custom_lut_opt_handles_none_valid_and_invalid_json() {
     ));
     assert!(resolve_custom_lut_opt(&pq_valid, None, &style).unwrap().is_some());
 
-    let pq_empty_obj = crate::http::query::parse_query(Some("colormap=%7B%7D"));
+    let pq_empty_obj = crate::http::query::parse_query(Some("colormap=[[1,2]]&colormap=%7B%7D"));
     assert!(pq_empty_obj.custom_colormap_json.is_none());
     assert!(resolve_custom_lut_opt(&pq_empty_obj, None, &style).unwrap().is_none());
 

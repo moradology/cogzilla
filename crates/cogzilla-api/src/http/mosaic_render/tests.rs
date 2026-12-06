@@ -81,19 +81,19 @@ fn validate_mosaic_tile_params_enforces_min_and_max_bounds() {
 fn prepare_mosaic_pq_rewrites_asset_expressions_and_leaves_others_unchanged() {
     // No expression -> unchanged.
     let pq_none = parse_query(Some("assets=red,nir"));
-    assert_eq!(prepare_mosaic_pq(&pq_none).unwrap().expr_raw, None);
+    assert!(matches!(prepare_mosaic_pq(&pq_none).unwrap(), Cow::Borrowed(_)));
 
     // Expression without assets -> unchanged.
     let pq_no_assets = parse_query(Some("expression=b1+b2"));
-    assert_eq!(prepare_mosaic_pq(&pq_no_assets).unwrap().expr_raw.as_deref(), Some("b1+b2"));
+    assert!(matches!(prepare_mosaic_pq(&pq_no_assets).unwrap(), Cow::Borrowed(_)));
 
     // Expression not referencing asset names -> unchanged.
     let pq_band_expr = parse_query(Some("assets=red,nir&expression=b1-b2"));
-    assert_eq!(prepare_mosaic_pq(&pq_band_expr).unwrap().expr_raw.as_deref(), Some("b1-b2"));
+    assert!(matches!(prepare_mosaic_pq(&pq_band_expr).unwrap(), Cow::Borrowed(_)));
 
     // Expression referencing asset names -> rewritten to b1/b2.
     let pq_asset_expr = parse_query(Some("assets=red,nir&expression=(nir-red)/(nir+red)"));
-    let rewritten = prepare_mosaic_pq(&pq_asset_expr).unwrap();
+    let Cow::Owned(rewritten) = prepare_mosaic_pq(&pq_asset_expr).unwrap() else { panic!("expected rewritten query") };
     assert_eq!(rewritten.expr_raw.as_deref(), Some("(b2-b1)/(b2+b1)"));
 }
 

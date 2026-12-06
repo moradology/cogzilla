@@ -26,22 +26,12 @@ use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sourc
 use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
 use crate::stats::{PolygonMask, encode_auto_image};
 use hyper::{Method, Request, StatusCode};
-use std::borrow::Cow;
 use std::sync::Arc;
 use cogzilla_tiler::mosaic::catalog_ops::{
     empty_mosaic_tile_bytes, empty_mosaic_tile_error,
 };
 use crate::tile_cache::TileHeaders;
 use cogzilla_tiler::{RenderPath, RenderPlan, RenderStyle, TilerOutputFormat};
-
-fn prepare_mosaic_pq_cow<'a>(pq: &'a ParsedQuery) -> Result<Cow<'a, ParsedQuery>, EngineError> {
-    if let Some(raw) = pq.expr_raw.as_deref().filter(|_| !pq.assets.is_empty())
-        && cogzilla_tiler::stac::tile_helpers::names_in_expression(raw, &pq.assets)
-    {
-        return prepare_mosaic_pq(pq).map(Cow::Owned);
-    }
-    Ok(Cow::Borrowed(pq))
-}
 
 enum MosaicTilePlan {
     WebMercator {
@@ -139,7 +129,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
     pq: &ParsedQuery,
 ) -> Resp {
     let MosaicTileReq { tms, zs, xs, ys, path, raw_query, last_seg, if_none_match } = *req;
-    let eff_pq = match prepare_mosaic_pq_cow(pq) {
+    let eff_pq = match prepare_mosaic_pq(pq) {
         Ok(p) => p,
         Err(e) => return to_http_response(engine, Err(e), if_none_match),
     };
