@@ -22,7 +22,7 @@ use crate::sharding::{
     fetch_sharded_raw_batch, fetch_sharded_raw_batch_with_meta,
 };
 use crate::temporal::{
-    TemporalOp, TemporalParams, TemporalSample, TemporalSlice, TileTemporalAccumulator, compute_stats_f64,
+    TemporalOp, TemporalParams, TemporalSample, TemporalSlice, TileTemporalAccumulator,
     decode_temporal_sample,
 };
 use crate::validity::{Complex, PackedValidity, Scalar};
@@ -1399,6 +1399,24 @@ fn required_strided_block_len(tile_w: u32, valid_w: u32, valid_h: u32) -> usize 
     }
 }
 
+#[inline]
+fn repeat_boxed<T: Copy>(src: &[T], len: usize) -> Box<[T]> {
+    if len > 0 {
+        vec![src[0]; len].into_boxed_slice()
+    } else {
+        Box::new([])
+    }
+}
+
+#[inline]
+fn repeat_slab(src: &AlignedF32Slab, len: usize) -> AlignedF32Slab {
+    let mut slab = AlignedF32Slab::new_uninit(len);
+    if len > 0 {
+        slab.as_mut_slice().fill(src.as_slice()[0]);
+    }
+    slab
+}
+
 /// Construct a constant-filled [`DecodedBand`] of length `len` and valid extent
 /// `(valid_w, valid_h)` by repeating the single valid sample from a 1×1 `probe`.
 fn repeat_constant_decoded_band(
@@ -1408,95 +1426,33 @@ fn repeat_constant_decoded_band(
     valid_h: u32,
 ) -> DecodedBand {
     let data = match &probe.data {
-        BandData::F32(s) => {
-            let mut slab = AlignedF32Slab::new_uninit(len);
-            if len > 0 {
-                slab.as_mut_slice().fill(s.as_slice()[0]);
-            }
-            BandData::F32(slab)
-        }
+        BandData::F32(s) => BandData::F32(repeat_slab(s, len)),
         BandData::U16 { data, nodata } => BandData::U16 {
-            data: if len > 0 {
-                vec![data[0]; len].into_boxed_slice()
-            } else {
-                Box::new([])
-            },
+            data: repeat_boxed(data, len),
             nodata: *nodata,
         },
         BandData::U8 { data, nodata } => BandData::U8 {
-            data: if len > 0 {
-                vec![data[0]; len].into_boxed_slice()
-            } else {
-                Box::new([])
-            },
+            data: repeat_boxed(data, len),
             nodata: *nodata,
         },
-        BandData::F64(data) => BandData::F64(if len > 0 {
-            vec![data[0]; len].into_boxed_slice()
-        } else {
-            Box::new([])
-        }),
-        BandData::ComplexF32 { re, im } => {
-            let mut re_slab = AlignedF32Slab::new_uninit(len);
-            let mut im_slab = AlignedF32Slab::new_uninit(len);
-            if len > 0 {
-                re_slab.as_mut_slice().fill(re.as_slice()[0]);
-                im_slab.as_mut_slice().fill(im.as_slice()[0]);
-            }
-            BandData::ComplexF32 {
-                re: re_slab,
-                im: im_slab,
-            }
-        }
+        BandData::F64(data) => BandData::F64(repeat_boxed(data, len)),
+        BandData::ComplexF32 { re, im } => BandData::ComplexF32 {
+            re: repeat_slab(re, len),
+            im: repeat_slab(im, len),
+        },
         BandData::ComplexF64 { re, im } => BandData::ComplexF64 {
-            re: if len > 0 {
-                vec![re[0]; len].into_boxed_slice()
-            } else {
-                Box::new([])
-            },
-            im: if len > 0 {
-                vec![im[0]; len].into_boxed_slice()
-            } else {
-                Box::new([])
-            },
+            re: repeat_boxed(re, len),
+            im: repeat_boxed(im, len),
         },
-        BandData::I64 {
-            data,
-            nodata,
-            valid,
-        } => BandData::I64 {
-            data: if len > 0 {
-                vec![data[0]; len].into_boxed_slice()
-            } else {
-                Box::new([])
-            },
+        BandData::I64 { data, nodata, valid } => BandData::I64 {
+            data: repeat_boxed(data, len),
             nodata: *nodata,
-            valid: valid.as_ref().map(|v| {
-                if len > 0 {
-                    vec![v[0]; len].into_boxed_slice()
-                } else {
-                    Box::new([])
-                }
-            }),
+            valid: valid.as_ref().map(|v| repeat_boxed(v, len)),
         },
-        BandData::U64 {
-            data,
-            nodata,
-            valid,
-        } => BandData::U64 {
-            data: if len > 0 {
-                vec![data[0]; len].into_boxed_slice()
-            } else {
-                Box::new([])
-            },
+        BandData::U64 { data, nodata, valid } => BandData::U64 {
+            data: repeat_boxed(data, len),
             nodata: *nodata,
-            valid: valid.as_ref().map(|v| {
-                if len > 0 {
-                    vec![v[0]; len].into_boxed_slice()
-                } else {
-                    Box::new([])
-                }
-            }),
+            valid: valid.as_ref().map(|v| repeat_boxed(v, len)),
         },
         BandData::RgbU8Channel { .. } => {
             unreachable!("Zarr chunk decoder never produces RgbU8Channel")
@@ -1524,29 +1480,13 @@ fn repeat_constant_exact_int64_block(
     valid_h: u32,
 ) -> ExactInt64Block {
     let data = match &probe.data {
-        ExactInt64BlockData::I64 {
-            data,
-            nodata,
-            nodata_override,
-        } => ExactInt64BlockData::I64 {
-            data: if len > 0 {
-                vec![data[0]; len].into_boxed_slice()
-            } else {
-                Box::new([])
-            },
+        ExactInt64BlockData::I64 { data, nodata, nodata_override } => ExactInt64BlockData::I64 {
+            data: repeat_boxed(data, len),
             nodata: nodata.clone(),
             nodata_override: *nodata_override,
         },
-        ExactInt64BlockData::U64 {
-            data,
-            nodata,
-            nodata_override,
-        } => ExactInt64BlockData::U64 {
-            data: if len > 0 {
-                vec![data[0]; len].into_boxed_slice()
-            } else {
-                Box::new([])
-            },
+        ExactInt64BlockData::U64 { data, nodata, nodata_override } => ExactInt64BlockData::U64 {
+            data: repeat_boxed(data, len),
             nodata: nodata.clone(),
             nodata_override: *nodata_override,
         },
@@ -3015,7 +2955,7 @@ impl<'a> TemporalWindowRequest<'a> {
                         let mut slab = AlignedF32Slab::new_uninit(slot_plane);
                         slab.as_mut_slice()
                             .copy_from_slice(&gpu_out[start..start + slot_plane]);
-                        let stats = compute_stats_f32(slab.as_slice(), tw, vw, vh);
+                        let stats = compute_stats_float(slab.as_slice(), tw, vw, vh);
                         (!stats.all_nodata).then_some(DecodedBand {
                             data: BandData::F32(slab),
                             width: vw as u32,
@@ -3320,7 +3260,7 @@ fn bytes_to_decoded_band(bytes: &[u8], dims: ChunkBlockDims, validity: &PackedVa
                 $rule,
                 $decode,
                 f32::from,
-                compute_stats_f32,
+                compute_stats_float::<f32>,
             );
             (BandData::F32(slab), stats)
         }};
@@ -3335,7 +3275,7 @@ fn bytes_to_decoded_band(bytes: &[u8], dims: ChunkBlockDims, validity: &PackedVa
                 $rule,
                 $decode,
                 $project,
-                compute_stats_f64,
+                compute_stats_float::<f64>,
             );
             (BandData::F64(data), stats)
         }};
@@ -3487,11 +3427,16 @@ fn uint_stats<T: CompactUint>(samples: impl Iterator<Item = T>, nodata: Option<T
     }
 }
 
-fn compute_stats_f32(data: &[f32], stride: usize, vw: usize, vh: usize) -> BlockStats {
+pub(crate) fn compute_stats_float<F: BandFloat>(
+    data: &[F],
+    stride: usize,
+    vw: usize,
+    vh: usize,
+) -> BlockStats {
     let mut has_valid = false;
     let mut has_nan = false;
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
+    let mut min = F::INF;
+    let mut max = F::NEG_INF;
     for r in 0..vh {
         for &v in &data[r * stride..r * stride + vw] {
             let is_nan = v.is_nan();
@@ -3511,16 +3456,17 @@ fn compute_stats_f32(data: &[f32], stride: usize, vw: usize, vh: usize) -> Block
         BlockStats {
             all_nodata: false,
             no_nodata: !has_nan,
-            min,
-            max,
+            min: min.to_clamped_f32(),
+            max: max.to_clamped_f32(),
         }
     }
 }
 
-trait BandFloat: Copy + PartialOrd + Into<f64> {
+pub(crate) trait BandFloat: Copy + PartialOrd + Into<f64> {
     const NAN: Self;
     const INF: Self;
     const NEG_INF: Self;
+    fn is_nan(self) -> bool;
     fn is_finite(self) -> bool;
     fn hypot(self, other: Self) -> Self;
     fn to_clamped_f32(self) -> f32;
@@ -3530,6 +3476,10 @@ impl BandFloat for f32 {
     const NAN: Self = f32::NAN;
     const INF: Self = f32::INFINITY;
     const NEG_INF: Self = f32::NEG_INFINITY;
+    #[inline(always)]
+    fn is_nan(self) -> bool {
+        f32::is_nan(self)
+    }
     #[inline(always)]
     fn is_finite(self) -> bool {
         f32::is_finite(self)
@@ -3548,6 +3498,10 @@ impl BandFloat for f64 {
     const NAN: Self = f64::NAN;
     const INF: Self = f64::INFINITY;
     const NEG_INF: Self = f64::NEG_INFINITY;
+    #[inline(always)]
+    fn is_nan(self) -> bool {
+        f64::is_nan(self)
+    }
     #[inline(always)]
     fn is_finite(self) -> bool {
         f64::is_finite(self)
