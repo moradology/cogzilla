@@ -4125,6 +4125,38 @@ impl GpuCoalescer {
                     }
                 };
 
+                let drain_queue = |queue: &mut VecDeque<PendingRequest>,
+                                   batch: &mut Vec<PendingRequest>,
+                                   limit: usize|
+                 -> (u64, bool) {
+                    let mut staging_bytes: u64 = 0;
+                    let mut split_hit = false;
+                    while batch.len() < limit {
+                        let Some(req) = queue.pop_front() else {
+                            break;
+                        };
+                        if req.is_cancelled() {
+                            w_telemetry
+                                .cancelled_before_submit
+                                .fetch_add(1, Ordering::Relaxed);
+                            (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
+                            continue;
+                        }
+                        let (req_bytes, _) = req.job.estimated_staging_and_slot_bytes();
+                        if !batch.is_empty()
+                            && staging_bytes.saturating_add(req_bytes) > max_frame_staging_bytes
+                        {
+                            w_telemetry.staging_splits.fetch_add(1, Ordering::Relaxed);
+                            queue.push_front(req);
+                            split_hit = true;
+                            break;
+                        }
+                        staging_bytes = staging_bytes.saturating_add(req_bytes);
+                        batch.push(req);
+                    }
+                    (staging_bytes, split_hit)
+                };
+
                 let max_ingress_per_pass = max_batch.saturating_mul(4).max(64);
                 loop {
                     // 1. Always harvest any GPU frames that have already finished (non-blocking)
@@ -4236,33 +4268,9 @@ impl GpuCoalescer {
                     let run_interactive =
                         can_interactive && (!can_bulk || interactive_streak < 4);
 
-                    let frame_idx = if run_interactive {
-                        let mut batch_staging_bytes: u64 = 0;
-                        let mut split_hit = false;
-                        while batch.len() < max_batch {
-                            let Some(req) = interactive_q.pop_front() else {
-                                break;
-                            };
-                            if req.is_cancelled() {
-                                w_telemetry
-                                    .cancelled_before_submit
-                                    .fetch_add(1, Ordering::Relaxed);
-                                (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
-                                continue;
-                            }
-                            let (req_bytes, _) = req.job.estimated_staging_and_slot_bytes();
-                            if !batch.is_empty()
-                                && batch_staging_bytes.saturating_add(req_bytes)
-                                    > max_frame_staging_bytes
-                            {
-                                w_telemetry.staging_splits.fetch_add(1, Ordering::Relaxed);
-                                interactive_q.push_front(req);
-                                split_hit = true;
-                                break;
-                            }
-                            batch_staging_bytes = batch_staging_bytes.saturating_add(req_bytes);
-                            batch.push(req);
-                        }
+                    if run_interactive {
+                        let (mut batch_staging_bytes, mut split_hit) =
+                            drain_queue(&mut interactive_q, &mut batch, max_batch);
 
                         // Adaptive coalescing window for interactive batches only.
                         let active_waiters = p_stat.load(Ordering::Acquire);
@@ -4323,67 +4331,41 @@ impl GpuCoalescer {
                                 }
                             }
                         }
-
-                        if batch.is_empty() {
-                            continue;
-                        }
-                        interactive_streak = interactive_streak.saturating_add(1);
-                        let Some(idx) = state.select_free_interactive_frame(bulk_q.is_empty())
-                        else {
-                            // Unreachable because `can_interactive` was true, but stay safe.
-                            while let Some(r) = batch.pop() {
-                                interactive_q.push_front(r);
-                            }
-                            continue;
-                        };
-                        idx
                     } else {
                         // Bulk dispatch: when interactive traffic is active, cap at 1 bulk job on
                         // the dedicated bulk ring frame; when pure bulk (no interactive traffic),
                         // batch up to `max_frame_staging_bytes` across all free ring frames.
-                        let mut bulk_staging_bytes: u64 = 0;
                         let bulk_limit = if interactive_active { 1 } else { max_batch };
-                        while batch.len() < bulk_limit {
-                            let Some(req) = bulk_q.pop_front() else {
-                                break;
-                            };
-                            if req.is_cancelled() {
-                                w_telemetry
-                                    .cancelled_before_submit
-                                    .fetch_add(1, Ordering::Relaxed);
-                                (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
-                                continue;
-                            }
-                            let (req_bytes, _) = req.job.estimated_staging_and_slot_bytes();
-                            if !batch.is_empty()
-                                && bulk_staging_bytes.saturating_add(req_bytes)
-                                    > max_frame_staging_bytes
-                            {
-                                w_telemetry.staging_splits.fetch_add(1, Ordering::Relaxed);
-                                bulk_q.push_front(req);
-                                break;
-                            }
-                            bulk_staging_bytes = bulk_staging_bytes.saturating_add(req_bytes);
-                            batch.push(req);
-                        }
-                        if batch.is_empty() {
-                            continue;
-                        }
+                        drain_queue(&mut bulk_q, &mut batch, bulk_limit);
+                    }
+
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    let frame_opt = if run_interactive {
+                        interactive_streak = interactive_streak.saturating_add(1);
+                        state.select_free_interactive_frame(bulk_q.is_empty())
+                    } else {
                         interactive_streak = 0;
-                        let frame_opt = if interactive_active {
+                        if interactive_active {
                             state.select_free_bulk_frame()
                         } else {
                             state
                                 .select_free_bulk_frame()
                                 .or_else(|| state.select_any_free_frame())
+                        }
+                    };
+                    let Some(frame_idx) = frame_opt else {
+                        // Unreachable because `can_interactive`/`can_bulk` was true, but stay safe.
+                        let target_q = if run_interactive {
+                            &mut interactive_q
+                        } else {
+                            &mut bulk_q
                         };
-                        let Some(idx) = frame_opt else {
-                            while let Some(r) = batch.pop() {
-                                bulk_q.push_front(r);
-                            }
-                            continue;
-                        };
-                        idx
+                        while let Some(r) = batch.pop() {
+                            target_q.push_front(r);
+                        }
+                        continue;
                     };
 
                     let k = batch.len();
