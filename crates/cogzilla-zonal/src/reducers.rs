@@ -351,6 +351,31 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
     let mut cat_map_all: std::collections::BTreeMap<OrderedF64, (f64, f64)> =
         std::collections::BTreeMap::new();
 
+    let mut record_valid = |vf: f64, c: f64, in_pixel_set: bool, cell_area_m2: f64| {
+        valid_pixels_all += 1;
+        count_cov += c;
+        sum_cov += c * vf;
+        min_v_all = min_v_all.min(vf);
+        max_v_all = max_v_all.max(vf);
+        if in_pixel_set {
+            valid_pixels += 1;
+            min_v = min_v.min(vf);
+            max_v = max_v.max(vf);
+        }
+        if is_categorical {
+            let key = OrderedF64::new(vf);
+            if in_pixel_set {
+                let entry = cat_map.entry(key).or_insert((0.0, 0.0));
+                entry.0 += c;
+                entry.1 += cell_area_m2;
+            } else if valid_pixels == 0 {
+                let entry = cat_map_all.entry(key).or_insert((0.0, 0.0));
+                entry.0 += c;
+                entry.1 += cell_area_m2;
+            }
+        }
+    };
+
     if w_eq_c {
         for i in 0..total {
             let c = cov[i];
@@ -362,9 +387,7 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
             let vf = vs.to_f64();
             if !vf.is_finite() {
                 masked_pixels_all += 1;
-                if in_pixel_set {
-                    masked_pixels += 1;
-                }
+                masked_pixels += usize::from(in_pixel_set);
                 continue;
             }
             let key_k = vs.to_sort_key();
@@ -380,26 +403,9 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
                     length_valid_m += line_len_m[i];
                     0.0
                 }
-                _ => 0.0,
+                _ => const_poly_area.map_or(0.0, |area| c * area),
             };
-            valid_pixels_all += 1;
-            count_cov += c;
-            sum_cov += c * vf;
-            if vf < min_v_all {
-                min_v_all = vf;
-            }
-            if vf > max_v_all {
-                max_v_all = vf;
-            }
-            if in_pixel_set {
-                valid_pixels += 1;
-                if vf < min_v {
-                    min_v = vf;
-                }
-                if vf > max_v {
-                    max_v = vf;
-                }
-            }
+            record_valid(vf, c, in_pixel_set, cell_area_m2);
             if all_unit {
                 if c == 1.0 {
                     unit_keys.push(key_k);
@@ -415,19 +421,6 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
                 }
             } else {
                 cov_vals.push((key_k, c));
-            }
-            if is_categorical {
-                let cell_area_m2 = const_poly_area.map_or(cell_area_m2, |area| c * area);
-                let key = OrderedF64::new(vf);
-                if in_pixel_set {
-                    let entry = cat_map.entry(key).or_insert((0.0, 0.0));
-                    entry.0 += c;
-                    entry.1 += cell_area_m2;
-                } else if valid_pixels == 0 {
-                    let entry = cat_map_all.entry(key).or_insert((0.0, 0.0));
-                    entry.0 += c;
-                    entry.1 += cell_area_m2;
-                }
             }
         }
         w_total = count_cov;
@@ -450,9 +443,7 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
                 let vf = vs.to_f64();
                 if !vf.is_finite() {
                     masked_pixels_all += 1;
-                    if in_pixel_set {
-                        masked_pixels += 1;
-                    }
+                    masked_pixels += usize::from(in_pixel_set);
                     continue;
                 }
                 let mut cell_area_m2 = 0.0_f64;
@@ -469,43 +460,14 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
                     }
                     WeightedGeom::Point => c,
                 };
-                valid_pixels_all += 1;
-                count_cov += c;
-                sum_cov += c * vf;
                 w_total += w;
                 w_sum += w * vf;
                 if w > 0.0 {
                     weight_min = weight_min.min(vf);
                     weight_max = weight_max.max(vf);
                 }
-                if vf < min_v_all {
-                    min_v_all = vf;
-                }
-                if vf > max_v_all {
-                    max_v_all = vf;
-                }
-                if in_pixel_set {
-                    valid_pixels += 1;
-                    if vf < min_v {
-                        min_v = vf;
-                    }
-                    if vf > max_v {
-                        max_v = vf;
-                    }
-                }
+                record_valid(vf, c, in_pixel_set, cell_area_m2);
                 weighted_vals.push((vs.to_sort_key(), w, c));
-                if is_categorical {
-                    let key = OrderedF64::new(vf);
-                    if in_pixel_set {
-                        let entry = cat_map.entry(key).or_insert((0.0, 0.0));
-                        entry.0 += c;
-                        entry.1 += cell_area_m2;
-                    } else if valid_pixels == 0 {
-                        let entry = cat_map_all.entry(key).or_insert((0.0, 0.0));
-                        entry.0 += c;
-                        entry.1 += cell_area_m2;
-                    }
-                }
             }
         }
     }
