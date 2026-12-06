@@ -137,18 +137,10 @@ impl ExprDialect {
             "isnan" => Some((ResolvedCall::IsNan, 1)),
             "isinf" => Some((ResolvedCall::IsInf, 1)),
             // Shared binary
-            "minimum" => Some((ResolvedCall::Minimum, 2)),
-            "maximum" => Some((ResolvedCall::Maximum, 2)),
             "xor" => Some((ResolvedCall::BitXor, 2)),
             // Shared ternary
             "where" => Some((ResolvedCall::Where, 3)),
             // TileF32-only functions & aliases
-            "log2" if self == Self::TileF32 => Some((ResolvedCall::Log2, 1)),
-            "db" if self == Self::TileF32 => Some((ResolvedCall::Db, 1)),
-            "sign" if self == Self::TileF32 => Some((ResolvedCall::Sign, 1)),
-            "trunc" if self == Self::TileF32 => Some((ResolvedCall::Trunc, 1)),
-            "min" if self == Self::TileF32 => Some((ResolvedCall::Minimum, 2)),
-            "max" if self == Self::TileF32 => Some((ResolvedCall::Maximum, 2)),
             "clip" if self == Self::TileF32 => Some((ResolvedCall::Clip, 3)),
             // PointF64-only numexpr functions
             "fmod" if self == Self::PointF64 => Some((ResolvedCall::Fmod, 2)),
@@ -279,20 +271,25 @@ macro_rules! pilot_result_kind_returns_bool {
     };
 }
 
+// The VM and its public wire names abbreviate these two resolved calls.
+macro_rules! resolved_call {
+    ($variant:ident as $call:ident) => { ResolvedCall::$call };
+    ($variant:ident) => { ResolvedCall::$variant };
+}
+pub(crate) use resolved_call;
+
 macro_rules! define_pilot_ast_bindings {
     (
-        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+        $($variant:ident $(as $call:ident)?: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
             $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
     ) => {
         fn resolve_pilot_call(dialect: ExprDialect, lower: &str) -> Option<(ResolvedCall, usize)> {
             match lower {
                 $(
-                    $name => Some((ResolvedCall::$variant, crate::expr_ops::pilot_arity_count!($arity))),
-                    $(
-                        $alias if dialect == ExprDialect::TileF32 => {
-                            Some((ResolvedCall::$variant, crate::expr_ops::pilot_arity_count!($arity)))
-                        }
-                    )*
+                    $name $(| $alias)* if dialect == ExprDialect::TileF32
+                        || (crate::expr_ops::supports_point!($point_kind) && lower == $name) => {
+                        Some((resolved_call!($variant $(as $call)?), crate::expr_ops::pilot_arity_count!($arity)))
+                    }
                 )*
                 _ => None,
             }
@@ -301,7 +298,7 @@ macro_rules! define_pilot_ast_bindings {
         const fn pilot_returns_bool(call: ResolvedCall, arg_bools: &[bool]) -> Option<bool> {
             match call {
                 $(
-                    ResolvedCall::$variant => {
+                    resolved_call!($variant $(as $call)?) => {
                         Some(pilot_result_kind_returns_bool!($result_kind, arg_bools))
                     }
                 )*

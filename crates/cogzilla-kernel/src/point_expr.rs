@@ -16,6 +16,7 @@
 use crate::expr_ast::{
     BinaryOp, CmpOp, Expr, ExprDialect, ResolvedCall, UnaryOp, parse_expr, push_unique,
 };
+use crate::expr_vm::{maximum, minimum};
 
 /// A parsed expression: one tree per `;`-separated part.
 pub struct Program {
@@ -98,15 +99,6 @@ pub enum Kind {
 /// Exact integer range of IEEE-754 `f64` (`|x| <= 2^53`).
 fn whole(x: f64) -> Option<i64> {
     (x.is_finite() && x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_992.0).then_some(x as i64)
-}
-
-/// numpy's `minimum` and `maximum`: a NaN on either side is the answer.
-fn minimum(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() { f64::NAN } else { a.min(b) }
-}
-
-fn maximum(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) }
 }
 
 impl Node {
@@ -500,17 +492,10 @@ impl Lowerer {
                     let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
                     (More::Predicate(pred, arg), Kind::Bool)
                 }
-                ResolvedCall::Fmod
-                | ResolvedCall::Minimum
-                | ResolvedCall::Maximum => {
-                    let function: fn(f64, f64) -> f64 = match resolved {
-                        ResolvedCall::Fmod => |a, b| a % b,
-                        ResolvedCall::Minimum => minimum,
-                        _ => maximum,
-                    };
+                ResolvedCall::Fmod => {
                     let b = args.pop().unwrap_or(Node::Num(f64::NAN));
                     let a = args.pop().unwrap_or(Node::Num(f64::NAN));
-                    (More::Call2(function, a, b), Kind::Double)
+                    (More::Call2(|a, b| a % b, a, b), Kind::Double)
                 }
                 ResolvedCall::Where => {
                     let b = args.pop().unwrap_or(Node::Num(f64::NAN));
@@ -584,6 +569,7 @@ macro_rules! pilot_point_node {
 }
 
 macro_rules! pilot_point_binary_arm {
+    (TileOnly(), $($rest:tt)*) => { unreachable!("tile-only call in point dialect") };
     (UnaryFn($func:path), $point_plain:literal, $result_kind:ident, $a:ident, $b:ident, $kinds:ident, $extended:ident) => {
         unreachable!("unary pilot op cannot be lowered as binary")
     };
@@ -620,9 +606,17 @@ macro_rules! pilot_point_binary_arm {
     }};
 }
 
+macro_rules! pilot_point_call {
+    (TileOnly(), $($rest:tt)*) => { None };
+    ($binding:ident($($arg:tt)*), $plain:literal, $kind:ident, $args:ident, $kinds:ident, $extended:ident) => {{
+        *$extended |= !$plain;
+        Some((pilot_point_node!($binding($($arg)*), $args), pilot_point_kind!($kind, $kinds)))
+    }};
+}
+
 macro_rules! define_pilot_point_lowering {
     (
-        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+        $($variant:ident $(as $call:ident)?: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
             $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
     ) => {
         fn lower_pilot_call(
@@ -633,11 +627,8 @@ macro_rules! define_pilot_point_lowering {
         ) -> Option<(Node, Kind)> {
             match resolved {
                 $(
-                    ResolvedCall::$variant => {
-                        *extended |= !$point_plain;
-                        let node = pilot_point_node!($point_kind($($point_arg)*), args);
-                        let kind = pilot_point_kind!($result_kind, kinds);
-                        Some((node, kind))
+                    crate::expr_ast::resolved_call!($variant $(as $call)?) => {
+                        pilot_point_call!($point_kind($($point_arg)*), $point_plain, $result_kind, args, kinds, extended)
                     }
                 )*
                 _ => None,
@@ -655,7 +646,7 @@ macro_rules! define_pilot_point_lowering {
             let kinds = [lk, rk, Kind::Double];
             match resolved {
                 $(
-                    ResolvedCall::$variant => pilot_point_binary_arm!(
+                    crate::expr_ast::resolved_call!($variant $(as $call)?) => pilot_point_binary_arm!(
                         $point_kind($($point_arg)*),
                         $point_plain,
                         $result_kind,

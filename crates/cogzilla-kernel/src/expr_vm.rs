@@ -115,73 +115,6 @@ impl ExprCapabilities {
     }
 }
 
-/// Map a resolved pointwise `TileF32` function call to its VM [`Op`].
-/// Returns `None` for spatial neighborhood operators and `PointF64`-only calls.
-pub const fn pointwise_op(call: ResolvedCall) -> Option<Op> {
-    if let Some(op) = lower_pilot_vm_call(call) {
-        return Some(op);
-    }
-    Some(match call {
-        ResolvedCall::Log2 => Op::Log2,
-        ResolvedCall::Db => Op::Db,
-        ResolvedCall::Sign => Op::Sign,
-        ResolvedCall::Trunc => Op::Trunc,
-        ResolvedCall::IsFinite => Op::IsFinite,
-        ResolvedCall::IsNan => Op::IsNan,
-        ResolvedCall::IsInf => Op::IsInf,
-        ResolvedCall::Minimum => Op::Min,
-        ResolvedCall::Maximum => Op::Max,
-        ResolvedCall::Clip => Op::Clip,
-        ResolvedCall::Where => Op::Where,
-        ResolvedCall::In(n) => Op::In(n),
-        ResolvedCall::Median(n) => Op::Median(n),
-        ResolvedCall::Std(n) => Op::Std(n),
-        ResolvedCall::Var(n) => Op::Var(n),
-        ResolvedCall::Sqrt
-        | ResolvedCall::Abs
-        | ResolvedCall::Exp
-        | ResolvedCall::Expm1
-        | ResolvedCall::Ln
-        | ResolvedCall::Log10
-        | ResolvedCall::Log1p
-        | ResolvedCall::Sin
-        | ResolvedCall::Cos
-        | ResolvedCall::Tan
-        | ResolvedCall::Arcsin
-        | ResolvedCall::Arccos
-        | ResolvedCall::Arctan
-        | ResolvedCall::Sinh
-        | ResolvedCall::Cosh
-        | ResolvedCall::Tanh
-        | ResolvedCall::Floor
-        | ResolvedCall::Ceil
-        | ResolvedCall::Round
-        | ResolvedCall::BitAnd
-        | ResolvedCall::BitOr
-        | ResolvedCall::BitXor
-        | ResolvedCall::BitNotInt
-        | ResolvedCall::Shl
-        | ResolvedCall::Shr
-        | ResolvedCall::Bit
-        | ResolvedCall::Arctan2 => {
-            panic!("lowered from with_pilot_expr_ops! above")
-        }
-        ResolvedCall::FocalMax
-        | ResolvedCall::FocalMin
-        | ResolvedCall::FocalMean
-        | ResolvedCall::FocalStd
-        | ResolvedCall::Dx
-        | ResolvedCall::Dy
-        | ResolvedCall::Grad
-        | ResolvedCall::Fmod
-        | ResolvedCall::Arcsinh
-        | ResolvedCall::Arccosh
-        | ResolvedCall::Arctanh
-        | ResolvedCall::Real
-        | ResolvedCall::OnesLike => return None,
-    })
-}
-
 /// Whether `call` lowers to a GPU-supported WGSL VM opcode.
 pub const fn gpu_supports_call(call: ResolvedCall) -> bool {
     match pointwise_op(call) {
@@ -209,7 +142,7 @@ macro_rules! pilot_scalar_arm_body {
 macro_rules! dispatch_vm_scalar_inner {
     (
         [ $op:expr, $stack:ident, $sp:ident, { $($rest:tt)* } ]
-        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+        $($variant:ident $(as $call:ident)?: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
             $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
     ) => {
         match $op {
@@ -246,6 +179,8 @@ mod scalar64 {
     }
     include!("expr_vm/scalar.rs");
 }
+
+pub(crate) use scalar64::{maximum, minimum};
 
 use scalar32::{
     eval_arccos_scalar as eval_arccos_f32, eval_arcsin_scalar as eval_arcsin_f32, eval_bit,
@@ -826,7 +761,7 @@ pub enum Op {
 macro_rules! gpu_wire_ops_with_pilots {
     (
         [ $( $variant:ident $( ( $($pat:tt)* ) )? => $id:expr ),* $(,)? ]
-        $($p_variant:ident: $p_name:literal, [$($p_alias:literal),*], $p_arity:ident, $p_result_kind:ident, $p_point_plain:literal,
+        $($p_variant:ident $(as $p_call:ident)?: $p_name:literal, [$($p_alias:literal),*], $p_arity:ident, $p_result_kind:ident, $p_point_plain:literal,
             $p_point_kind:ident($($p_point_arg:tt)*), $p_vm_scalar:path, $p_vm_row_kind:ident($($p_vm_row_arg:tt)*), $p_wire:literal, $p_wgsl_fn:literal, cases $p_cases:tt;)*
     ) => {
         const GPU_WIRE_OPCODE_COUNT: usize =
@@ -897,8 +832,12 @@ macro_rules! gpu_wire_ops {
     };
 }
 
-// Non-pilot GPU wire opcodes; pilot ops (`Sqrt = 13`, `BitAnd = 33`, `Arctan2 = 42`) are
-// merged directly from `crate::expr_ops::with_pilot_expr_ops!`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn eval_log2_row_wasm(s: &mut [f32]) {
+    eval_log_row_wasm(s, 1.0);
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn eval_ln_row_wasm(s: &mut [f32]) {
@@ -932,10 +871,6 @@ gpu_wire_ops! {
     Div => 5,
     Pow => 6,
     Neg => 7,
-    Log2 => 10,
-    Db => 11,
-    Min => 18,
-    Max => 19,
     Clip => 20,
     Lt => 21,
     Le => 22,
@@ -947,8 +882,6 @@ gpu_wire_ops! {
     Mod => 31,
     ModPow2(_) => 32,
     BitNot => 35,
-    Sign => 38,
-    Trunc => 46,
     In(_) => 52,
 }
 
@@ -1012,7 +945,7 @@ macro_rules! pilot_row_arm_body {
 macro_rules! dispatch_vm_row_inner {
     (
         [ $op:expr, $stack:ident, $sp:ident, $n:ident, { $($rest:tt)* } ]
-        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+        $($variant:ident $(as $call:ident)?: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
             $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
     ) => {
         match $op {
@@ -1041,14 +974,37 @@ macro_rules! dispatch_vm_row {
 
 macro_rules! define_pilot_vm_lowering {
     (
-        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+        $($variant:ident $(as $call:ident)?: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
             $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
     ) => {
-        const fn lower_pilot_vm_call(resolved: ResolvedCall) -> Option<Op> {
-            match resolved {
-                $( ResolvedCall::$variant => Some(Op::$variant), )*
-                _ => None,
-            }
+        /// Map a resolved pointwise `TileF32` function call to its VM [`Op`].
+        /// Returns `None` for spatial neighborhood operators and `PointF64`-only calls.
+        pub const fn pointwise_op(call: ResolvedCall) -> Option<Op> {
+            Some(match call {
+                ResolvedCall::IsFinite => Op::IsFinite,
+                ResolvedCall::IsNan => Op::IsNan,
+                ResolvedCall::IsInf => Op::IsInf,
+                ResolvedCall::Clip => Op::Clip,
+                ResolvedCall::Where => Op::Where,
+                ResolvedCall::In(n) => Op::In(n),
+                ResolvedCall::Median(n) => Op::Median(n),
+                ResolvedCall::Std(n) => Op::Std(n),
+                ResolvedCall::Var(n) => Op::Var(n),
+                ResolvedCall::FocalMax
+                | ResolvedCall::FocalMin
+                | ResolvedCall::FocalMean
+                | ResolvedCall::FocalStd
+                | ResolvedCall::Dx
+                | ResolvedCall::Dy
+                | ResolvedCall::Grad
+                | ResolvedCall::Fmod
+                | ResolvedCall::Arcsinh
+                | ResolvedCall::Arccosh
+                | ResolvedCall::Arctanh
+                | ResolvedCall::Real
+                | ResolvedCall::OnesLike => return None,
+                $( crate::expr_ast::resolved_call!($variant $(as $call)?) => Op::$variant, )*
+            })
         }
 
         const fn pilot_stack_pop_delta(op: Op) -> Option<usize> {
@@ -1115,8 +1071,6 @@ fn compute_max_depth(ops: &[Op]) -> Result<u8, String> {
             | Op::Shl
             | Op::Shr
             | Op::Bit
-            | Op::Min
-            | Op::Max
             | Op::Lt
             | Op::Le
             | Op::Gt
@@ -2057,62 +2011,6 @@ fn eval_ops_row_with_slice<const N: usize>(
                         s[i] = -s[i];
                     }
                 }
-                Op::Log2 => {
-                    let s = &mut stack[sp - 1];
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                    eval_log_row_wasm(s, 1.0);
-                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                    for i in 0..N {
-                        let x = s[i];
-                        s[i] = if x > 0.0 { x.log2() } else { f32::NAN };
-                    }
-                }
-                Op::Db => {
-                    let s = &mut stack[sp - 1];
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                    eval_db_row_wasm(s);
-                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                    for i in 0..N {
-                        s[i] = fast_db_from_power(s[i]);
-                    }
-                }
-                Op::Sign => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        let x = s[i];
-                        s[i] = if x.is_nan() {
-                            f32::NAN
-                        } else if x > 0.0 {
-                            1.0
-                        } else if x < 0.0 {
-                            -1.0
-                        } else {
-                            0.0
-                        };
-                    }
-                }
-                Op::Min => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        let a = lhs[i];
-                        let b = rhs[i];
-                        lhs[i] = if a.is_nan() || b.is_nan() { f32::NAN } else { a.min(b) };
-                    }
-                }
-                Op::Max => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        let a = lhs[i];
-                        let b = rhs[i];
-                        lhs[i] = if a.is_nan() || b.is_nan() { f32::NAN } else { a.max(b) };
-                    }
-                }
                 Op::Clip => {
                     let (lo_part, hi_part) = stack.split_at_mut(sp - 2);
                     let target = &mut lo_part[sp - 3];
@@ -2214,12 +2112,6 @@ fn eval_ops_row_with_slice<const N: usize>(
                         cond[i] = if c.is_nan() { f32::NAN } else { v };
                     }
                     sp -= 2;
-                }
-                Op::Trunc => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = s[i].trunc();
-                    }
                 }
                 Op::IsFinite => {
                     let s = &mut stack[sp - 1];
@@ -2391,7 +2283,7 @@ impl VmCompiler {
                     }
                     BinaryOp::Pow => Op::Pow,
                     BinaryOp::BitAnd => {
-                        let Some(pilot_op) = lower_pilot_vm_call(ResolvedCall::BitAnd) else {
+                        let Some(pilot_op) = pointwise_op(ResolvedCall::BitAnd) else {
                             unreachable!("BitAnd is declared in expr_ops::with_pilot_expr_ops!");
                         };
                         self.ops.push(pilot_op);
