@@ -603,14 +603,14 @@ pub fn build_render_style(
                 let (bands_1based, post) = bind_speckle_inputs(def.name, pq.bidx, pq.expr_raw)?;
                 let (rescale_min, rescale_max) = if matches!(post, Some(SpectralExpr::SarRgb)) {
                     sar_rgb_rescale(rescale_vals)?
-                } else if matches!(post, Some(SpectralExpr::Db)) || pq.speckle_to_db {
+                } else if pq.speckle_to_db {
                     let r = rescale_vals.first().copied().unwrap_or((-25.0, 0.0));
                     ([r.0; 3], [r.1; 3])
-                } else if matches!(post, Some(SpectralExpr::Evi)) {
-                    let r = rescale_vals.first().copied().unwrap_or((-0.2, 0.8));
-                    ([r.0; 3], [r.1; 3])
-                } else if post.is_some() {
-                    let r = rescale_vals.first().copied().unwrap_or((-1.0, 1.0));
+                } else if let Some(preset) = post {
+                    let r = rescale_vals
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| preset.default_rescale());
                     ([r.0; 3], [r.1; 3])
                 } else if bands_1based.len() == 3 {
                     let dr = default_rescale_for_dtype(sample_type, true);
