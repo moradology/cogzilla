@@ -65,30 +65,37 @@ impl PyRasterArray {
         data: &Bound<'_, PyAny>,
         geobox: &PyGeoBox,
     ) -> PyResult<Self> {
+        fn build_from_array<T: numpy::Element>(
+            arr: PyReadonlyArray3<'_, T>,
+            gbox: cogzilla_tiler::GeoBox,
+            to_planes: impl FnOnce(&PyReadonlyArray3<'_, T>) -> RasterPlanes,
+        ) -> PyResult<PyRasterArray> {
+            let dims = arr.dims();
+            let (expected_h, expected_w) = (gbox.height as usize, gbox.width as usize);
+            if dims[1] != expected_h || dims[2] != expected_w {
+                return Err(PyValueError::new_err(format!(
+                    "array spatial shape ({}, {}) does not match GeoBox ({expected_h}, {expected_w})",
+                    dims[1], dims[2]
+                )));
+            }
+            let bands = dims[0];
+            Ok(PyRasterArray::from_buffer(RasterBuffer {
+                geobox: gbox,
+                storage: RasterStorage::ContiguousChw {
+                    bands,
+                    data: to_planes(&arr),
+                },
+                mask: RasterMask::AllValid,
+                band_meta: vec![BandMeta::default(); bands],
+            }))
+        }
+
         let gbox = geobox.inner.clone();
-        let expected_h = gbox.height as usize;
-        let expected_w = gbox.width as usize;
 
         macro_rules! try_extract {
             ($ty:ty, $variant:ident) => {
                 if let Ok(arr) = data.extract::<PyReadonlyArray3<'_, $ty>>() {
-                    let dims = arr.dims();
-                    if dims[1] != expected_h || dims[2] != expected_w {
-                        return Err(PyValueError::new_err(format!(
-                            "array spatial shape ({}, {}) does not match GeoBox ({expected_h}, {expected_w})",
-                            dims[1], dims[2]
-                        )));
-                    }
-                    let bands = dims[0];
-                    return Ok(Self::from_buffer(RasterBuffer {
-                        geobox: gbox,
-                        storage: RasterStorage::ContiguousChw {
-                            bands,
-                            data: RasterPlanes::$variant(copy_chw_vec(&arr)),
-                        },
-                        mask: RasterMask::AllValid,
-                        band_meta: vec![BandMeta::default(); bands],
-                    }));
+                    return build_from_array(arr, gbox, |a| RasterPlanes::$variant(copy_chw_vec(a)));
                 }
             };
         }
@@ -104,60 +111,32 @@ impl PyRasterArray {
         try_extract!(f64, F64);
 
         if let Ok(arr) = data.extract::<PyReadonlyArray3<'_, f32>>() {
-            let dims = arr.dims();
-            if dims[1] != expected_h || dims[2] != expected_w {
-                return Err(PyValueError::new_err(format!(
-                    "array spatial shape ({}, {}) does not match GeoBox ({expected_h}, {expected_w})",
-                    dims[1], dims[2]
-                )));
-            }
-            let view = arr.as_array();
-            let bands = dims[0];
-            let mut slab = cogzilla_tiler::AlignedF32Slab::new_uninit(view.len());
-            if let Some(slice) = view.as_slice() {
-                slab.as_mut_slice().copy_from_slice(slice);
-            } else {
-                for (dst, &src) in slab.as_mut_slice().iter_mut().zip(view.iter()) {
-                    *dst = src;
+            return build_from_array(arr, gbox, |a| {
+                let view = a.as_array();
+                let mut slab = cogzilla_tiler::AlignedF32Slab::new_uninit(view.len());
+                if let Some(slice) = view.as_slice() {
+                    slab.as_mut_slice().copy_from_slice(slice);
+                } else {
+                    for (dst, &src) in slab.as_mut_slice().iter_mut().zip(view.iter()) {
+                        *dst = src;
+                    }
                 }
-            }
-            return Ok(Self::from_buffer(RasterBuffer {
-                geobox: gbox,
-                storage: RasterStorage::ContiguousChw {
-                    bands,
-                    data: RasterPlanes::F32(slab),
-                },
-                mask: RasterMask::AllValid,
-                band_meta: vec![BandMeta::default(); bands],
-            }));
+                RasterPlanes::F32(slab)
+            });
         }
 
         if let Ok(arr) = data.extract::<PyReadonlyArray3<'_, bool>>() {
-            let dims = arr.dims();
-            if dims[1] != expected_h || dims[2] != expected_w {
-                return Err(PyValueError::new_err(format!(
-                    "array spatial shape ({}, {}) does not match GeoBox ({expected_h}, {expected_w})",
-                    dims[1], dims[2]
-                )));
-            }
-            let view = arr.as_array();
-            let bands = dims[0];
-            let raw: Vec<u8> = if let Some(slice) = view.as_slice() {
-                slice.iter().map(|&b| u8::from(b)).collect()
-            } else {
-                let mut out = Vec::with_capacity(view.len());
-                out.extend(view.iter().map(|&b| u8::from(b)));
-                out
-            };
-            return Ok(Self::from_buffer(RasterBuffer {
-                geobox: gbox,
-                storage: RasterStorage::ContiguousChw {
-                    bands,
-                    data: RasterPlanes::Bool(raw),
-                },
-                mask: RasterMask::AllValid,
-                band_meta: vec![BandMeta::default(); bands],
-            }));
+            return build_from_array(arr, gbox, |a| {
+                let view = a.as_array();
+                let raw: Vec<u8> = if let Some(slice) = view.as_slice() {
+                    slice.iter().map(|&b| u8::from(b)).collect()
+                } else {
+                    let mut out = Vec::with_capacity(view.len());
+                    out.extend(view.iter().map(|&b| u8::from(b)));
+                    out
+                };
+                RasterPlanes::Bool(raw)
+            });
         }
 
         Err(PyValueError::new_err(
