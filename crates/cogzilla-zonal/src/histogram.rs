@@ -144,7 +144,8 @@ pub fn bin_edges(
         first = f64::from(first as f32);
         last = f64::from(last as f32);
     }
-    if first == last {
+    let was_constant = first == last;
+    if was_constant {
         first -= 0.5;
         last += 0.5;
     }
@@ -157,6 +158,12 @@ pub fn bin_edges(
             v
         }
     };
+    if was_constant && first == last {
+        let edge = cast(first);
+        if edge.is_finite() {
+            return Ok(vec![edge; n + 1]);
+        }
+    }
     let make_edges = |native: bool| {
         (0..=n).map(|k| {
             if k == n {
