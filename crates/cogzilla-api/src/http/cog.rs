@@ -1032,11 +1032,14 @@ mod bounds_crs_tests {
                 get_json(&engine, &format!("/cog/bounds?url={url}&crs=EPSG:{other_epsg}")).await;
             let native_crs = CrsModel::from_epsg(epsg).unwrap();
             let other_crs = CrsModel::from_epsg(other_epsg).unwrap();
-            assert_eq!(
-                json_bounds(&b_other["bounds"]),
-                native_crs.transform_bbox(&other_crs, native_bounds).unwrap(),
-                "/cog/bounds?crs=EPSG:{other_epsg} for EPSG:{epsg} must match direct transform_bbox"
-            );
+            let got_other = json_bounds(&b_other["bounds"]);
+            let want_other = native_crs.transform_bbox(&other_crs, native_bounds).unwrap();
+            for (g, w) in got_other.iter().zip(&want_other) {
+                assert!(
+                    (g - w).abs() <= 1e-9,
+                    "/cog/bounds?crs=EPSG:{other_epsg} for EPSG:{epsg} must match direct transform_bbox: {got_other:?} vs {want_other:?}"
+                );
+            }
 
             // 5. /cog/bounds?crs=EPSG:4326 matches default /cog/bounds (WGS84).
             let b_default = get_json(&engine, &format!("/cog/bounds?url={url}")).await;

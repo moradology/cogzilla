@@ -389,6 +389,9 @@ impl CogIndex {
         if self.geo_keys.model_type == Some(1) {
             return None;
         }
+        if self.geo_keys.geographic_type == Some(4326) && self.geo_keys.vertical_type == Some(4979) {
+            return Some(4979);
+        }
         self.geo_keys
             .geographic_type
             .filter(|&gcs| gcs != 0 && gcs != USER_DEFINED)

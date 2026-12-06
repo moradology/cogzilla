@@ -47,8 +47,7 @@ pub const SHIFTED_GCS: &[u16] = &[
 /// Amersfoort `4289`), and the generated [`SHIFTED_GCS`] table.
 #[inline]
 pub fn is_geographic_epsg(code: u16) -> bool {
-    code == 4326
-        || matches!(code, 4149 | 4150 | 4267 | 4277 | 4289)
+    matches!(code, 4326 | 4979 | 4149 | 4150 | 4267 | 4277 | 4289)
         || WGS84_LIKE_GCS.binary_search(&code).is_ok()
         || SHIFTED_GCS.binary_search(&code).is_ok()
 }
@@ -59,6 +58,8 @@ pub struct GeoKeys {
     pub model_type: Option<u16>,
     pub raster_type: Option<u16>,
     pub geographic_type: Option<u16>,
+    /// VerticalGeoKey (4096), including the 3D geographic CRS for ellipsoidal height.
+    pub vertical_type: Option<u16>,
     pub projected_cs_type: Option<u16>,
     /// ProjectionGeoKey (3074); `32767` is user-defined.
     pub projection_code: Option<u16>,
@@ -193,6 +194,20 @@ fn dot_terms(coefs: &[f64; 10], basis: &[f64; 10], n: usize) -> f64 {
     sum
 }
 
+/// Derivatives with respect to the normalized polynomial inputs.
+fn gradient(c: &[f64; 10], u: f64, v: f64, order: u8) -> (f64, f64) {
+    let (mut du, mut dv) = (c[1], c[2]);
+    if order >= 2 {
+        du += 2.0 * c[3] * u + c[4] * v;
+        dv += c[4] * u + 2.0 * c[5] * v;
+    }
+    if order >= 3 {
+        du += 3.0 * c[6] * u * u + 2.0 * c[7] * u * v + c[8] * v * v;
+        dv += c[7] * u * u + 2.0 * c[8] * u * v + 3.0 * c[9] * v * v;
+    }
+    (du, dv)
+}
+
 impl GcpPoly {
     /// Evaluate forward: pixel `(col, row)` -> CRS `(x, y)`.
     #[inline(always)]
@@ -204,14 +219,39 @@ impl GcpPoly {
         (dot_terms(&self.fwd_x, &b, n), dot_terms(&self.fwd_y, &b, n))
     }
 
-    /// Evaluate inverse: CRS `(x, y)` -> pixel `(col, row)`.
-    #[inline(always)]
+    /// Refine the reverse fit against the forward map, keeping the best estimate if the
+    /// local Jacobian is singular or a Newton step fails to reduce the residual.
     pub fn crs_to_pixel(&self, x: f64, y: f64) -> (f64, f64) {
         let xn = (x - self.x_mean) / self.x_scale;
         let yn = (y - self.y_mean) / self.y_scale;
         let b = eval_basis(xn, yn, self.order);
         let n = term_count(self.order);
-        (dot_terms(&self.inv_c, &b, n), dot_terms(&self.inv_r, &b, n))
+        let mut pixel = (dot_terms(&self.inv_c, &b, n), dot_terms(&self.inv_r, &b, n));
+        let mut projected = self.pixel_to_crs(pixel.0, pixel.1);
+        for _ in 0..10 {
+            let (dx, dy) = (x - projected.0, y - projected.1);
+            if dx == 0.0 && dy == 0.0 {
+                break;
+            }
+            let u = (pixel.0 - self.u_mean) / self.u_scale;
+            let v = (pixel.1 - self.v_mean) / self.v_scale;
+            let (xu, xv) = gradient(&self.fwd_x, u, v, self.order);
+            let (yu, yv) = gradient(&self.fwd_y, u, v, self.order);
+            let det = xu * yv - xv * yu;
+            if det == 0.0 || !det.is_finite() {
+                break;
+            }
+            let col = pixel.0 + (yv * dx - xv * dy) / det * self.u_scale;
+            let row = pixel.1 + (xu * dy - yu * dx) / det * self.v_scale;
+            let next = self.pixel_to_crs(col, row);
+            if (x - next.0).hypot(y - next.1) < dx.hypot(dy) {
+                pixel = (col, row);
+                projected = next;
+            } else {
+                break;
+            }
+        }
+        pixel
     }
 
     /// Scale this polynomial from full-resolution pixel coordinates to an overview IFD where
@@ -570,6 +610,7 @@ mod tests {
         // WGS84, first/last table entries, common datums, and datum-shifted geographic CRSes
         for code in [
             4326,
+            4979,
             WGS84_LIKE_GCS[0],
             *WGS84_LIKE_GCS.last().unwrap(),
             4269,
@@ -649,6 +690,21 @@ mod tests {
     }
 
     #[test]
+    fn fitted_quadratic_inverts_between_controls() {
+        let mut tiepoints = Vec::new();
+        for row in [0.0, 50.0, 100.0] {
+            for col in [0.0, 50.0, 100.0] {
+                tiepoints.extend([col, row, 0.0, col + 0.01 * col * col, row, 0.0]);
+            }
+        }
+        let poly = fit_gcps(&tiepoints, false).unwrap().poly.unwrap();
+        let (x, y) = poly.pixel_to_crs(25.0, 25.0);
+        assert!((x - 31.25).hypot(y - 25.0) < 1e-9);
+        let (col, row) = poly.crs_to_pixel(31.25, 25.0);
+        assert!((col - 25.0).hypot(row - 25.0) < 1e-9, "({col}, {row})");
+    }
+
+    #[test]
     fn fit_gcps_order2_and_order3_polynomial_and_overview_scaling() {
         // Order-2 warp with 9 GCPs (3x3 grid) -> should pick order 2
         let mut tiepoints2 = Vec::new();
@@ -699,6 +755,25 @@ mod tests {
         let fit_small = fit_gcps(&tiepoints2[..24], false).unwrap();
         assert!(fit_small.poly.is_none());
         assert!(fit_small.residual_px > 0.05);
+    }
+
+    #[test]
+    fn fitted_cubic_inverts_off_center_uv2_term() {
+        let mut tiepoints = Vec::new();
+        for c in [0.0, 25.0, 50.0, 75.0, 100.0] {
+            for r in [0.0, 25.0, 50.0, 75.0, 100.0] {
+                let x = c + 1e-4 * c * r * r;
+                let y = r + 5e-5 * c * r * r;
+                tiepoints.extend_from_slice(&[c, r, 0.0, x, y, 0.0]);
+            }
+        }
+        let fit = fit_gcps(&tiepoints, false).unwrap();
+        let poly = fit.poly.expect("order-3 polynomial fit");
+        assert_eq!(poly.order, 3);
+        let (x, y) = poly.pixel_to_crs(80.0, 85.0);
+        let (col, row) = poly.crs_to_pixel(x, y);
+        assert!((col - 80.0).abs() < 1e-9, "got col={col}");
+        assert!((row - 85.0).abs() < 1e-9, "got row={row}");
     }
 
     fn sample_linear_rpc(pixel_is_area: bool) -> RpcCoeffs {

@@ -57,19 +57,19 @@ pub fn mercator_to_lonlat_deg(mx: f64, my: f64) -> (f64, f64) {
 /// an unclamped, domain-checked point projection over `(-90°, +90°)`.
 #[inline(always)]
 pub fn lonlat_deg_to_mercator(lon_deg: f64, lat_deg: f64) -> (f64, f64) {
-    let lat_clamped = lat_deg
-        .clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT)
-        .to_radians();
-    let mx = lon_deg.to_radians() * WEB_MERCATOR_R;
-    let my = (std::f64::consts::FRAC_PI_4 + 0.5 * lat_clamped).tan().ln() * WEB_MERCATOR_R;
-    (mx, my)
+    forward_mercator(lon_deg, lat_deg.clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT))
+}
+
+#[inline]
+fn forward_mercator(lon_deg: f64, lat_deg: f64) -> (f64, f64) {
+    (lon_deg.to_radians() * WEB_MERCATOR_R, lat_deg.to_radians().tan().asinh() * WEB_MERCATOR_R)
 }
 
 /// Checked forward Web Mercator (`EPSG:3857`) projection without tile-matrix latitude clamping:
 /// `(lon_deg, lat_deg)` -> `Option<(mx, my)>` in metres.
 ///
 /// Evaluates the spherical Web Mercator formula `x = R * lon_rad`,
-/// `y = R * ln(tan(pi/4 + lat_rad/2))` on the open latitude domain `(-90°, +90°)` with finite
+/// `y = R * asinh(tan(lat_rad))` on the open latitude domain `(-90°, +90°)` with finite
 /// longitudes. Unlike [`lonlat_deg_to_mercator`], latitudes above `±WEB_MERCATOR_MAX_LAT`
 /// (~`±85.051129°`) are projected directly rather than clamped to the `WebMercatorQuad` tile
 /// edge; non-finite inputs, latitudes outside `(-90°, +90°)` (including the `±90°` pole
@@ -79,11 +79,7 @@ pub fn lonlat_deg_to_mercator_checked(lon_deg: f64, lat_deg: f64) -> Option<(f64
     if !lon_deg.is_finite() || !lat_deg.is_finite() || lat_deg.abs() >= 90.0 {
         return None;
     }
-    let mx = lon_deg.to_radians() * WEB_MERCATOR_R;
-    let my = (std::f64::consts::FRAC_PI_4 + 0.5 * lat_deg.to_radians())
-        .tan()
-        .ln()
-        * WEB_MERCATOR_R;
+    let (mx, my) = forward_mercator(lon_deg, lat_deg);
     (mx.is_finite() && my.is_finite()).then_some((mx, my))
 }
 
@@ -179,9 +175,10 @@ mod tests {
         assert!(lonlat_deg_to_mercator_checked(0.0, f64::INFINITY).is_none());
         assert!(lonlat_deg_to_mercator_checked(f64::NEG_INFINITY, 0.0).is_none());
         assert!(lonlat_deg_to_mercator_checked(0.0, f64::NAN).is_none());
-        // Near-pole finite latitude succeeds
-        let (_, near_pole) = lonlat_deg_to_mercator_checked(0.0, 89.99).unwrap();
-        assert!(near_pole.is_finite() && near_pole > ORIGIN_SHIFT);
+        for sign in [-1.0, 1.0] {
+            let (_, northing) = lonlat_deg_to_mercator_checked(0.0, sign * 89.99999999999999).unwrap();
+            assert!((northing - sign * 232_758_972.51).abs() < 0.01, "{northing}");
+        }
     }
 
     #[test]

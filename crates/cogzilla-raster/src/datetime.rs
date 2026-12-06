@@ -204,10 +204,11 @@ pub fn format_utc_ns_rfc3339(ns: i128) -> Option<String> {
     let frac_ns = ns.rem_euclid(NS_PER_SEC) as u32;
     let days = i64::try_from(total_secs.div_euclid(86_400)).ok()?;
     let of_day = total_secs.rem_euclid(86_400) as u32;
-    let (y, mo, d) = civil_from_days(days);
-    if !(0..=9999).contains(&y) {
+    const DAYS: std::ops::Range<i64> = days_from_civil(0, 1, 1)..days_from_civil(10000, 1, 1);
+    if !DAYS.contains(&days) {
         return None;
     }
+    let (y, mo, d) = civil_from_days(days);
     let hh = of_day / 3600;
     let mm = (of_day % 3600) / 60;
     let ss = of_day % 60;
@@ -233,4 +234,20 @@ pub fn normalize_rfc3339_timestamp(text: &str) -> Option<String> {
         return None;
     }
     format_utc_ns_rfc3339(ns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_rejects_days_outside_four_digit_years() {
+        for ns in [i128::MIN, i128::from(i64::MAX) * NS_PER_DAY, i128::MAX] {
+            assert_eq!(format_utc_ns_rfc3339(ns), None);
+        }
+        for date in ["0000-01-01T00:00:00Z", "9999-12-31T23:59:59.999999999Z"] {
+            let (ns, _) = parse_rfc3339_to_utc_ns(date).unwrap();
+            assert_eq!(format_utc_ns_rfc3339(ns).as_deref(), Some(date));
+        }
+    }
 }
