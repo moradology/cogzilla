@@ -2298,11 +2298,12 @@ impl WorkerGpu {
             j @ (CoalescedJob::Rgb { .. } | CoalescedJob::SarRgb { .. }) => {
                 self.prepare_rgb(slot_idx, slot, j)
             }
-            j @ CoalescedJob::ExprRgb { .. } => self.prepare_expr_rgb(slot_idx, slot, j),
+            j @ (CoalescedJob::ExprRgb { .. } | CoalescedJob::ExprRgbF32 { .. }) => {
+                self.prepare_expr_rgb(slot_idx, slot, j)
+            }
             CoalescedJob::MultiBandF32 { slab, plan, mode } => {
                 self.prepare_multi_band_f32(slot_idx, slot, slab, plan, mode)
             }
-            j @ CoalescedJob::ExprRgbF32 { .. } => self.prepare_expr_rgb_f32(slot_idx, slot, j),
             j @ CoalescedJob::Speckle { .. } => self.prepare_speckle(slot_idx, slot, j),
             j @ CoalescedJob::Pansharpen { .. } => self.prepare_pansharpen(slot_idx, slot, j),
         }
@@ -2697,6 +2698,32 @@ impl WorkerGpu {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn finish_expr_dispatch(
+        &self,
+        slot_idx: usize,
+        slot: &JobSlot,
+        slab: &GpuMultiBandSlab,
+        params: &ExprParams,
+        instrs: Option<&[GpuInstr]>,
+        u_slice: &[u8],
+        v_slice: &[u8],
+        bg_label: &str,
+        out: PreparedOutput,
+        wg: (u32, u32, u32),
+        pipe_kind: PipeKind,
+    ) -> PreparedDispatch {
+        self.queue
+            .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(params));
+        if let Some(ops) = instrs {
+            self.queue
+                .write_buffer(&slot.instr_buf, 0, bytemuck::cast_slice(ops));
+        }
+        self.upload_coords(slot, u_slice, v_slice);
+        let bind_group = self.bind_group_expr(bg_label, &slab.buffer, slot, slot.out_buf.get());
+        PreparedDispatch::single(slot_idx, out, wg.0, wg.1, wg.2, pipe_kind, bind_group)
+    }
+
     fn prepare_expr(
         &self,
         slot_idx: usize,
@@ -2734,17 +2761,10 @@ impl WorkerGpu {
             inv_range_255,
             ..ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale_x, scale_y)
         };
-        self.queue
-            .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
-        self.queue
-            .write_buffer(&slot.instr_buf, 0, bytemuck::cast_slice(&instrs));
         if !matches!(output, CoalescedOutput::RawF32) {
             self.queue
                 .write_buffer(&slot.lut_buf, 0, bytemuck::cast_slice(&lut_u32));
         }
-        self.upload_coords(slot, u_slice, v_slice);
-
-        let bind_group = self.bind_group_expr("coal-expr-bg", &slab.buffer, slot, slot.out_buf.get());
         let (wg_x, pipe_kind) = match out {
             PreparedOutput::Rgba8 { .. } => ((dst_w as u32).div_ceil(16), PipeKind::ExprRgba8),
             PreparedOutput::IndexedU8 { words_per_row, .. } => {
@@ -2752,14 +2772,18 @@ impl WorkerGpu {
             }
             _ => ((dst_w as u32).div_ceil(16), PipeKind::ExprF32),
         };
-        Ok(PreparedDispatch::single(
+        Ok(self.finish_expr_dispatch(
             slot_idx,
+            slot,
+            &slab,
+            &params,
+            Some(&instrs),
+            u_slice,
+            v_slice,
+            "coal-expr-bg",
             out,
-            wg_x,
-            (dst_h as u32).div_ceil(16),
-            1,
+            (wg_x, (dst_h as u32).div_ceil(16), 1),
             pipe_kind,
-            bind_group,
         ))
     }
 
@@ -2858,16 +2882,6 @@ impl WorkerGpu {
             rgb_nodata_fill: [nodata_fill[0], nodata_fill[1], nodata_fill[2], 0.0],
             ..ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale_x, scale_y)
         };
-        self.queue
-            .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
-        self.upload_coords(slot, u_slice, v_slice);
-
-        let bind_group = self.bind_group_expr(
-            if is_sar { "coal-sar-rgb-bg" } else { "coal-rgb-bg" },
-            &slab.buffer,
-            slot,
-            slot.out_buf.get(),
-        );
         let pipe_kind = if is_sar {
             PipeKind::SarRgbFormula
         } else if output == CoalescedOutput::RawF32 {
@@ -2875,14 +2889,18 @@ impl WorkerGpu {
         } else {
             PipeKind::RgbFormula
         };
-        Ok(PreparedDispatch::single(
+        Ok(self.finish_expr_dispatch(
             slot_idx,
+            slot,
+            &slab,
+            &params,
+            None,
+            u_slice,
+            v_slice,
+            if is_sar { "coal-sar-rgb-bg" } else { "coal-rgb-bg" },
             out,
-            (dst_w as u32).div_ceil(16),
-            (dst_h as u32).div_ceil(16),
-            1,
+            ((dst_w as u32).div_ceil(16), (dst_h as u32).div_ceil(16), 1),
             pipe_kind,
-            bind_group,
         ))
     }
 
@@ -2892,18 +2910,14 @@ impl WorkerGpu {
         slot: &mut JobSlot,
         job: CoalescedJob,
     ) -> Result<PreparedDispatch, GpuError> {
-        let CoalescedJob::ExprRgb {
-            slab,
-            plan,
-            mode,
-            instrs,
-            lens,
-            rescale_min,
-            rescale_max,
-            formula,
-        } = job
-        else {
-            unreachable!()
+        let (slab, plan, mode, instrs, lens, visual) = match job {
+            CoalescedJob::ExprRgb {
+                slab, plan, mode, instrs, lens, rescale_min, rescale_max, formula,
+            } => (slab, plan, mode, instrs, lens, Some((rescale_min, rescale_max, formula))),
+            CoalescedJob::ExprRgbF32 { slab, plan, mode, instrs, lens } => {
+                (slab, plan, mode, instrs, lens, None)
+            }
+            _ => unreachable!(),
         };
         let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
         let total_len = lens[0] as usize + lens[1] as usize + lens[2] as usize;
@@ -2911,41 +2925,47 @@ impl WorkerGpu {
             || total_len > crate::expr::GPU_MAX_OPS
             || total_len != instrs.len()
         {
+            let name = if visual.is_some() { "expr_rgb" } else { "expr_rgb_f32" };
             return Err(GpuError::InvalidDimensions(format!(
-                "expr_rgb job requires non-zero dims and valid 1..={} packed instrs",
+                "{name} job requires non-zero dims and valid 1..={} packed instrs",
                 crate::expr::GPU_MAX_OPS,
             )));
         }
         let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
-        let out = PreparedOutput::Rgba8 { dst_w, dst_h };
+        let out = if visual.is_some() {
+            PreparedOutput::Rgba8 { dst_w, dst_h }
+        } else {
+            PreparedOutput::RawF32 { dst_w, dst_h, planes: 3 }
+        };
         slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out.staging_words())?;
 
-        let (flags, saturation) = self.upload_color_formula(&slot.lut_buf, 0, &formula);
         let packed_lens = (lens[0] as u32) | ((lens[1] as u32) << 8) | ((lens[2] as u32) << 16);
-        let params = ExprParams {
+        let mut params = ExprParams {
             num_instrs: packed_lens,
-            formula_flags: flags,
-            saturation,
-            rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
-            rgb_inv_255: crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max),
             ..ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale_x, scale_y)
         };
-        self.queue
-            .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
-        self.queue
-            .write_buffer(&slot.instr_buf, 0, bytemuck::cast_slice(&instrs));
-        self.upload_coords(slot, u_slice, v_slice);
-
-        let bind_group =
-            self.bind_group_expr("coal-expr-rgb-bg", &slab.buffer, slot, slot.out_buf.get());
-        Ok(PreparedDispatch::single(
+        let (bg_label, pipe_kind) = if let Some((rescale_min, rescale_max, formula)) = visual {
+            let (flags, saturation) = self.upload_color_formula(&slot.lut_buf, 0, &formula);
+            params.formula_flags = flags;
+            params.saturation = saturation;
+            params.rgb_min = [rescale_min[0], rescale_min[1], rescale_min[2], 0.0];
+            params.rgb_inv_255 = crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max);
+            ("coal-expr-rgb-bg", PipeKind::ExprRgbFormula)
+        } else {
+            ("coal-expr-rgb-f32-bg", PipeKind::ExprRgbF32)
+        };
+        Ok(self.finish_expr_dispatch(
             slot_idx,
+            slot,
+            &slab,
+            &params,
+            Some(&instrs),
+            u_slice,
+            v_slice,
+            bg_label,
             out,
-            (dst_w as u32).div_ceil(16),
-            (dst_h as u32).div_ceil(16),
-            1,
-            PipeKind::ExprRgbFormula,
-            bind_group,
+            ((dst_w as u32).div_ceil(16), (dst_h as u32).div_ceil(16), 1),
+            pipe_kind,
         ))
     }
 
@@ -2969,75 +2989,18 @@ impl WorkerGpu {
 
         let params =
             ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale_x, scale_y);
-        self.queue
-            .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
-        self.upload_coords(slot, u_slice, v_slice);
-
-        let bind_group =
-            self.bind_group_expr("coal-mb-f32-bg", &slab.buffer, slot, slot.out_buf.get());
-        Ok(PreparedDispatch::single(
+        Ok(self.finish_expr_dispatch(
             slot_idx,
+            slot,
+            &slab,
+            &params,
+            None,
+            u_slice,
+            v_slice,
+            "coal-mb-f32-bg",
             out,
-            (dst_w as u32).div_ceil(16),
-            (dst_h as u32).div_ceil(16),
-            slab.num_bands,
+            ((dst_w as u32).div_ceil(16), (dst_h as u32).div_ceil(16), slab.num_bands),
             PipeKind::MbResampleF32,
-            bind_group,
-        ))
-    }
-
-    fn prepare_expr_rgb_f32(
-        &self,
-        slot_idx: usize,
-        slot: &mut JobSlot,
-        job: CoalescedJob,
-    ) -> Result<PreparedDispatch, GpuError> {
-        let CoalescedJob::ExprRgbF32 {
-            slab,
-            plan,
-            mode,
-            instrs,
-            lens,
-        } = job
-        else {
-            unreachable!()
-        };
-        let (dst_w, dst_h, coord_mode, u_slice, v_slice) = Self::validate_plan(&plan)?;
-        let total_len = lens[0] as usize + lens[1] as usize + lens[2] as usize;
-        if total_len == 0
-            || total_len > crate::expr::GPU_MAX_OPS
-            || total_len != instrs.len()
-        {
-            return Err(GpuError::InvalidDimensions(format!(
-                "expr_rgb_f32 job requires non-zero dims and valid 1..={} packed instrs",
-                crate::expr::GPU_MAX_OPS,
-            )));
-        }
-        let (scale_x, scale_y) = Self::checked_widened_scale(&plan, mode)?;
-        let out = PreparedOutput::RawF32 { dst_w, dst_h, planes: 3 };
-        slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out.staging_words())?;
-
-        let packed_lens = (lens[0] as u32) | ((lens[1] as u32) << 8) | ((lens[2] as u32) << 16);
-        let params = ExprParams {
-            num_instrs: packed_lens,
-            ..ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale_x, scale_y)
-        };
-        self.queue
-            .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
-        self.queue
-            .write_buffer(&slot.instr_buf, 0, bytemuck::cast_slice(&instrs));
-        self.upload_coords(slot, u_slice, v_slice);
-
-        let bind_group =
-            self.bind_group_expr("coal-expr-rgb-f32-bg", &slab.buffer, slot, slot.out_buf.get());
-        Ok(PreparedDispatch::single(
-            slot_idx,
-            out,
-            (dst_w as u32).div_ceil(16),
-            (dst_h as u32).div_ceil(16),
-            1,
-            PipeKind::ExprRgbF32,
-            bind_group,
         ))
     }
 
