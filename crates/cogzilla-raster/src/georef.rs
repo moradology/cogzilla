@@ -387,19 +387,17 @@ fn fit_poly_pair(
 /// Fit an affine (or order 2–3 polynomial when residuals exceed 0.05 px) to TIFF `ModelTiepointTag`
 /// 6-tuples `(col, row, z_px, x, y, z)`.
 pub fn fit_gcps(tiepoints: &[f64], pixel_is_point: bool) -> Option<GcpFit> {
-    let n_gcps = tiepoints.len() / 6;
-    if n_gcps < 3 {
+    let (records, remainder) = tiepoints.as_chunks::<6>();
+    let n_gcps = records.len();
+    if !remainder.is_empty() || n_gcps < 3 {
         return None;
     }
     let shift = if pixel_is_point { 0.5 } else { 0.0 };
     let mut fwd_pts = Vec::with_capacity(n_gcps);
     let mut inv_pts = Vec::with_capacity(n_gcps);
-    for g in 0..n_gcps {
-        let base = g * 6;
-        let col = tiepoints[base] + shift;
-        let row = tiepoints[base + 1] + shift;
-        let x = tiepoints[base + 3];
-        let y = tiepoints[base + 4];
+    for &[col, row, _, x, y, _] in records {
+        let col = col + shift;
+        let row = row + shift;
         if !col.is_finite() || !row.is_finite() || !x.is_finite() || !y.is_finite() {
             return None;
         }

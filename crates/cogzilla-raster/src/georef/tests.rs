@@ -70,6 +70,15 @@ fn fit_gcps_rejects_too_few_collinear_and_non_finite() {
     assert!(fit_gcps(&[0.0; 12], false).is_none());
     assert!(fit_gcps(&[0.0; 17], false).is_none());
 
+    let mut tiepoints = vec![
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        10.0, 0.0, 0.0, 100.0, 0.0, 0.0,
+        0.0, 10.0, 0.0, 0.0, 100.0, 0.0,
+    ];
+    assert!(fit_gcps(&tiepoints, false).is_some());
+    tiepoints.push(42.0);
+    assert!(fit_gcps(&tiepoints, false).is_none());
+
     // Non-finite value in tiepoints
     let bad_nan = [
         0.0, 0.0, 0.0, 0.0, 0.0, 0.0,

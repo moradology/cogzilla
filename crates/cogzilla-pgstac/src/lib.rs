@@ -576,7 +576,14 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
         K: std::borrow::Borrow<Q>,
         Q: Eq + std::hash::Hash + ?Sized,
     {
-        let mut st = self.state.lock();
+        self.get_locked(&mut self.state.lock(), key)
+    }
+
+    fn get_locked<Q>(&self, st: &mut TtlCacheState<K, V, E>, key: &Q) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + std::hash::Hash + ?Sized,
+    {
         let next_seq = st.access_seq.wrapping_add(1);
         match st.entries.get_mut(key) {
             Some(entry) if entry.inserted_at.elapsed() < self.ttl => {
@@ -659,15 +666,8 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
         loop {
             let wait_or_lead = {
                 let mut st = self.state.lock();
-                let next_seq = st.access_seq.wrapping_add(1);
-                if let Some(entry) = st.entries.get_mut(&key) {
-                    if entry.inserted_at.elapsed() < self.ttl {
-                        entry.last_used_seq = next_seq;
-                        let value = entry.value.clone();
-                        st.access_seq = next_seq;
-                        return Ok(Some(value));
-                    }
-                    st.entries.remove(&key);
+                if let Some(value) = self.get_locked(&mut st, &key) {
+                    return Ok(Some(value));
                 }
                 if let Some(existing) = st.in_flight.get(&key) {
                     let slot = Arc::clone(existing);
