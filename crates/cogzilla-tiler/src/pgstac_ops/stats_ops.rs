@@ -99,6 +99,44 @@ pub fn polygons_of_collection(feature: &Value) -> Cow<'_, Value> {
 /// Callback that burns a [`PolygonMask`] onto a `(width, height)` grid over `bounds`.
 pub type BurnMaskCountsFn = fn(&PolygonMask, [f64; 4], (usize, usize), bool) -> Result<Vec<u32>, TilerError>;
 
+struct StatsMeta {
+    input_bands: usize,
+    descriptions: Vec<String>,
+    program: Option<Program>,
+    whole: bool,
+}
+
+enum StatsAccum {
+    AwaitingCompleteScene,
+    FillingCanvas { meta: StatsMeta, canvas: Vec<Vec<f64>> },
+    Folding { meta: StatsMeta, method: Selection, step: FoldStep<f64>, taken: usize },
+}
+
+fn eval_program_into(program: &Program, planes: &[Vec<f64>], dst: &mut [Vec<f64>], single: bool) {
+    let mut pixel = vec![0f64; planes.len()];
+    let n_px = dst.first().map_or(0, Vec::len);
+    for i in 0..n_px {
+        if dst.iter().all(|band| !band[i].is_nan()) {
+            continue;
+        }
+        for (value, plane) in pixel.iter_mut().zip(planes) {
+            *value = plane[i];
+        }
+        for (part, band) in dst.iter_mut().enumerate() {
+            if band[i].is_nan() {
+                let v = program.eval(part, &pixel);
+                if v.is_finite() {
+                    band[i] = if single {
+                        f64::from(cogzilla_kernel::band_math_nan_to_num(v as f32))
+                    } else {
+                        v
+                    };
+                }
+            }
+        }
+    }
+}
+
 /// Read, warp, composite, and post-process all scenes for a feature statistics query.
 pub async fn compute_feature_stats_planes<S: CogBlockStore>(
     tiler: &TilerContext<S>,
@@ -109,18 +147,11 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
 ) -> Result<Option<StatsPlanes>, TilerError> {
     let assets = params.assets;
     let mercator = params.mercator;
-    let mut canvas: Vec<Vec<f64>> = Vec::new();
-    let mut canvas_bands = 0usize;
-    let mut descriptions: Vec<String> = Vec::new();
-    let mut program: Option<Program> = None;
-    let mut program_bands = 0;
-    let mut whole = false;
+    let mut accum = StatsAccum::AwaitingCompleteScene;
     let mut used: Vec<String> = Vec::new();
     let (mut width, mut height, mut bounds) = (0usize, 0usize, params.bbox);
-    let mut fold: Option<FoldStep<f64>> = None;
     let mut work_lease = WorkingMemoryLease::inert();
     let mut retained_bytes = 0u64;
-    let mut taken = 0usize;
     let scene_count = scenes.len();
     let pad = params.algorithm.map_or(0, BandAlgorithm::buffer);
     let site = WorkingMemorySite::StatisticsPolygonPlanes;
@@ -305,29 +336,32 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
             } else {
                 total = total.checked_add(checked_working_bytes(&[n_canvas, n_px, 8])?)?;
             }
-            if has_prog {
-                let score_n = usize::from(params.selection.is_some_and(Selection::accepts_quality_expr)) * n_planes;
+            if has_prog && let Some(method) = params.selection {
+                let score_n = usize::from(method.accepts_quality_expr()) * n_planes;
                 total = total.checked_add(checked_working_bytes(&[n_canvas.checked_add(score_n)?, n_px, 8])?)?;
             }
             Some(total)
         };
-        if canvas_bands == 0 {
-            if let Some(expression) = params.expression {
-                let parsed = Program::parse(expression, planes.len()).map_err(TilerError::BadRequest)?;
-                program_bands = planes.len();
-                descriptions = parsed.describe(&names);
-                program = Some(parsed);
-            } else {
-                descriptions = names;
-            }
-            let bands = planes.len().max(descriptions.len()) as u64;
+        if planes.is_empty() {
+            continue;
+        }
+        if matches!(accum, StatsAccum::AwaitingCompleteScene) {
+            let input_bands = planes.len();
+            let (program, descriptions) = match params.expression {
+                Some(expression) => {
+                    let parsed = Program::parse(expression, input_bands).map_err(TilerError::BadRequest)?;
+                    let described = parsed.describe(&names);
+                    (Some(parsed), described)
+                }
+                None => (None, names),
+            };
+            let canvas_bands = descriptions.len();
+            let bands = input_bands.max(canvas_bands) as u64;
             if bands * (width * height) as u64 > MAX_STATS_VALUES {
                 return Err(TilerError::BadRequest(format!(
                     "{bands} bands at {width}x{height} pixels are too many to hold; pass max_size, or width and height"
                 )));
             }
-            canvas_bands = descriptions.len();
-            whole = scene_whole;
             if let Some(method) = params.selection {
                 if method.by_last_band() && canvas_bands < 2 {
                     return Err(TilerError::BadRequest(
@@ -346,27 +380,17 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 &tiler.working_mem,
                 &mut work_lease,
                 site,
-                scene_peak(1, planes.len(), canvas_bands, program.is_some()),
+                scene_peak(1, input_bands, canvas_bands, program.is_some()),
             )?;
-            if let Some(method) = params.selection {
-                let new = if program.is_some() && method.accepts_quality_expr() {
+            let meta = StatsMeta { input_bands, descriptions, program, whole: scene_whole };
+            accum = if let Some(method) = params.selection {
+                let new = if meta.program.is_some() && method.accepts_quality_expr() {
                     fold_within_limits_with_score_bands::<f64>(
-                        method,
-                        params.quality_expr,
-                        scene_count,
-                        canvas_bands,
-                        program_bands,
-                        width * height,
-                        false,
+                        method, params.quality_expr, scene_count, canvas_bands, input_bands, width * height, false,
                     )?
                 } else {
                     fold_within_limits::<f64>(
-                        method,
-                        params.quality_expr,
-                        scene_count,
-                        canvas_bands,
-                        width * height,
-                        false,
+                        method, params.quality_expr, scene_count, canvas_bands, width * height, false,
                     )?
                 };
                 let absent = cogs.last().map_or_else(
@@ -374,128 +398,110 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                     |c| scene_absent_f64(params.nodata, c),
                 );
                 let first_st = scene_dtype_rule.resolve().unwrap_or(SampleType::Float64);
-                fold = Some(FoldStep::Continue(OpenFold::new(
-                    new.absent_as(absent),
-                    first_st,
-                    scene_dtype_rule,
-                )));
+                StatsAccum::Folding {
+                    meta,
+                    method,
+                    step: FoldStep::Continue(OpenFold::new(new.absent_as(absent), first_st, scene_dtype_rule)),
+                    taken: 0,
+                }
             } else {
-                canvas = vec![vec![f64::NAN; width * height]; canvas_bands];
-            }
-        } else {
-            whole &= scene_whole;
-        }
-        if program.is_some() && planes.len() != program_bands {
-            return Err(TilerError::BadRequest(
-                "the items under the feature do not have the same number of bands".into(),
-            ));
-        }
-        if program.is_none() && planes.len() != canvas_bands {
-            return Err(TilerError::BadRequest(
-                "the items under the feature do not have the same number of bands".into(),
-            ));
-        }
-        taken += 1;
-        if taken > 1 && params.selection.is_some() {
-            resize_lease_checked(
-                &tiler.working_mem,
-                &mut work_lease,
-                site,
-                scene_peak(taken, planes.len(), canvas_bands, program.is_some()),
-            )?;
-        }
-        retained_bytes = if let Some(method) = params.selection {
-            (Fold::<f64>::working_bytes(method, canvas_bands, width * height) as u64)
-                .saturating_add(Fold::<f64>::held_bytes(method, taken, canvas_bands, width * height) as u64)
-        } else {
-            checked_working_bytes(&[canvas_bands, width, height, 8]).unwrap_or(u64::MAX)
-        };
-        let scene_integer = program.as_ref().is_none_or(|p| p.kind() == Kind::Whole) && scene_whole;
-        let score_planes_opt: Option<Vec<f64>> =
-            if program.is_some() && params.selection.is_some_and(Selection::accepts_quality_expr) {
-                Some(
-                    planes
-                        .iter()
-                        .flatten()
-                        .map(|v| if v.is_finite() { *v } else { f64::NAN })
-                        .collect(),
-                )
-            } else {
-                None
+                StatsAccum::FillingCanvas {
+                    meta,
+                    canvas: vec![vec![f64::NAN; width * height]; canvas_bands],
+                }
             };
-        let bands: Vec<Vec<f64>> = match &program {
-            Some(program) => {
-                let mut bands = if fold.is_some() {
-                    vec![vec![f64::NAN; width * height]; canvas_bands]
+        } else {
+            let (StatsAccum::FillingCanvas { meta, .. } | StatsAccum::Folding { meta, .. }) = &mut accum else {
+                unreachable!();
+            };
+            if planes.len() != meta.input_bands {
+                return Err(TilerError::BadRequest(
+                    "the items under the feature do not have the same number of bands".into(),
+                ));
+            }
+            meta.whole &= scene_whole;
+        }
+        let done;
+        accum = match accum {
+            StatsAccum::AwaitingCompleteScene => unreachable!(),
+            StatsAccum::FillingCanvas { meta, mut canvas } => {
+                retained_bytes = checked_working_bytes(&[canvas.len(), width, height, 8]).unwrap_or(u64::MAX);
+                if let Some(ref program) = meta.program {
+                    eval_program_into(program, &planes, &mut canvas, params.single);
                 } else {
-                    canvas.clone()
-                };
-                let mut pixel = vec![0f64; planes.len()];
-                for i in 0..width * height {
-                    if bands.iter().all(|band| !band[i].is_nan()) {
-                        continue;
-                    }
-                    for (value, plane) in pixel.iter_mut().zip(&planes) {
-                        *value = plane[i];
-                    }
-                    for (part, band) in bands.iter_mut().enumerate() {
-                        if band[i].is_nan() {
-                            let v = program.eval(part, &pixel);
-                            if v.is_finite() {
-                                band[i] = if params.single {
-                                    f64::from(cogzilla_kernel::band_math_nan_to_num(v as f32))
-                                } else {
-                                    v
-                                };
+                    for (band, plane) in canvas.iter_mut().zip(&planes) {
+                        for (dst, src) in band.iter_mut().zip(plane) {
+                            if dst.is_nan() && src.is_finite() {
+                                *dst = *src;
                             }
                         }
                     }
                 }
-                bands
+                done = canvas.iter().all(|band| band.iter().all(|v| !v.is_nan()));
+                StatsAccum::FillingCanvas { meta, canvas }
             }
-            None => planes,
-        };
-        if let Some(FoldStep::Continue(open)) = fold.take() {
-            let values = bands
-                .iter()
-                .flatten()
-                .map(|v| if v.is_finite() { *v } else { f64::NAN });
-            let step = if let Some(ref score_flat) = score_planes_opt {
-                open.push_scene_with_score_planes(values, score_flat, scene_dtype_rule, scene_integer)
-            } else {
-                open.push_scene(values, scene_dtype_rule, scene_integer)
-            };
-            let done = step.is_done();
-            fold = Some(step);
-            used.push(name);
-            if done {
-                break;
-            }
-            continue;
-        }
-        for (band, plane) in canvas.iter_mut().zip(&bands) {
-            for (dst, src) in band.iter_mut().zip(plane) {
-                if dst.is_nan() && src.is_finite() {
-                    *dst = *src;
+            StatsAccum::Folding { meta, method, step, mut taken } => {
+                let canvas_bands = meta.descriptions.len();
+                taken += 1;
+                if taken > 1 {
+                    resize_lease_checked(
+                        &tiler.working_mem,
+                        &mut work_lease,
+                        site,
+                        scene_peak(taken, planes.len(), canvas_bands, meta.program.is_some()),
+                    )?;
                 }
+                retained_bytes = (Fold::<f64>::working_bytes(method, canvas_bands, width * height) as u64)
+                    .saturating_add(Fold::<f64>::held_bytes(method, taken, canvas_bands, width * height) as u64);
+                let scene_integer = meta.program.as_ref().is_none_or(|p| p.kind() == Kind::Whole) && scene_whole;
+                let score_planes_opt = (meta.program.is_some() && method.accepts_quality_expr()).then(|| {
+                    planes.iter().flatten().map(|v| if v.is_finite() { *v } else { f64::NAN }).collect::<Vec<f64>>()
+                });
+                let bands = match &meta.program {
+                    Some(program) => {
+                        let mut bands = vec![vec![f64::NAN; width * height]; canvas_bands];
+                        eval_program_into(program, &planes, &mut bands, params.single);
+                        bands
+                    }
+                    None => planes,
+                };
+                let step = match step {
+                    FoldStep::Continue(open) => {
+                        let values = bands.iter().flatten().map(|v| if v.is_finite() { *v } else { f64::NAN });
+                        if let Some(ref score_flat) = score_planes_opt {
+                            open.push_scene_with_score_planes(values, score_flat, scene_dtype_rule, scene_integer)
+                        } else {
+                            open.push_scene(values, scene_dtype_rule, scene_integer)
+                        }
+                    }
+                    done_step @ FoldStep::Done(_) => done_step,
+                };
+                done = step.is_done();
+                StatsAccum::Folding { meta, method, step, taken }
             }
-        }
+        };
         used.push(name);
-        if canvas.iter().all(|band| band.iter().all(|v| !v.is_nan())) {
+        if done {
             break;
         }
     }
-    if canvas_bands == 0 {
-        return Ok(None);
-    }
-    if let Some(selected) = fold.and_then(|s| s.into_closed().into_parts().0.finish()) {
-        let bools = program.as_ref().is_some_and(|p| p.kind() == Kind::Bool);
-        let cast = |v: f64| if bools && v.is_finite() { f64::from(u8::from(v != 0.0)) } else { v + 0.0 };
-        canvas = selected.values.chunks(width * height).map(|band| band.iter().map(|&v| cast(v)).collect()).collect();
-        descriptions.truncate(selected.bands);
-    } else if canvas.is_empty() {
-        canvas = vec![vec![f64::NAN; width * height]; canvas_bands];
-    }
+    let (mut canvas, mut descriptions, program, whole) = match accum {
+        StatsAccum::AwaitingCompleteScene => return Ok(None),
+        StatsAccum::FillingCanvas { meta, canvas } => {
+            (canvas, meta.descriptions, meta.program, meta.whole)
+        }
+        StatsAccum::Folding { mut meta, step, .. } => {
+            let canvas = if let Some(selected) = step.into_closed().into_parts().0.finish() {
+                let bools = meta.program.as_ref().is_some_and(|p| p.kind() == Kind::Bool);
+                let cast = |v: f64| if bools && v.is_finite() { f64::from(u8::from(v != 0.0)) } else { v + 0.0 };
+                meta.descriptions.truncate(selected.bands);
+                selected.values.chunks(width * height).map(|band| band.iter().map(|&v| cast(v)).collect()).collect()
+            } else {
+                vec![vec![f64::NAN; width * height]; meta.descriptions.len()]
+            };
+            (canvas, meta.descriptions, meta.program, meta.whole)
+        }
+    };
     if let Some(algorithm) = params.algorithm {
         let alg_est = checked_working_bytes(&[canvas.len().saturating_add(4), width, height, 8])
             .and_then(|b| {

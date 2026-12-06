@@ -72,9 +72,19 @@ pub(in crate::http) fn expand_stac_asset_bidx<A: StacAssetLike>(
     )?;
     pq.expr_raw = plan.expr_raw;
     if plan.band_math_type.is_some() { pq.band_math_type = plan.band_math_type; }
-    if plan.clear_asset_exprs { pq.asset_exprs.clear(); }
-    if plan.clear_asset_bidx { pq.asset_bidx.clear(); }
-    if plan.clear_bidx { pq.bidx.clear(); } else if let Some(bidx) = plan.override_bidx { pq.bidx = bidx; }
+    match plan.query_edit {
+        tile_helpers::AssetQueryEdit::Keep => {}
+        tile_helpers::AssetQueryEdit::ReplaceGlobalBands(bidx) => pq.bidx = bidx,
+        tile_helpers::AssetQueryEdit::ConsumeSingleAssetExpr => {
+            pq.asset_exprs.clear();
+            pq.asset_bidx.clear();
+            pq.bidx.clear();
+        }
+        tile_helpers::AssetQueryEdit::ConsumeStackedAssetExpr => {
+            pq.asset_exprs.clear();
+            pq.bidx.clear();
+        }
+    }
     let Some(slots) = plan.expanded_slots else { return Ok((cogs, None)); };
     let (expanded_cogs, slot_bands): (Vec<_>, Vec<_>) = slots.into_iter().map(|(i, b)| (cogs[i].clone(), b)).unzip();
     Ok((expanded_cogs, Some(slot_bands)))
