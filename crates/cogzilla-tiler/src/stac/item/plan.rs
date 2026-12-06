@@ -56,7 +56,14 @@ pub struct MultiEpochPlan {
     pub qualified_names: Vec<String>,
     pub referenced_epochs: Vec<usize>,
     pub footprint_mode: EpochFootprintMode,
+}
+
+/// Post-open bound multi-epoch slots, rewritten `b1..bN` expression, and per-slot descriptions.
+#[derive(Debug, Clone)]
+pub(crate) struct BoundMultiEpochPlan {
+    pub picked: Vec<Vec<u16>>,
     pub rewritten_expr: Option<String>,
+    pub slot_descriptions: Vec<String>,
 }
 
 /// Plan a multi-epoch STAC request (`items.len() in 1..=4`) BEFORE opening any raster assets.
@@ -213,14 +220,24 @@ pub fn plan_multi_epoch_stac(
                 }
             }
         }
-        for tok in &expr_tokens {
-            if let EpochToken::Asset { epoch, asset, .. } = tok
-                && !selections
-                    .iter()
-                    .any(|s| s.epoch_1based == *epoch && s.asset_name == *asset)
+    }
+
+    for tok in &expr_tokens {
+        if let EpochToken::Asset { epoch, asset, band } = tok {
+            let sel = selections
+                .iter()
+                .find(|s| s.epoch_1based == *epoch && s.asset_name == *asset)
+                .ok_or_else(|| {
+                    TilerError::BadRequest(format!(
+                        "expression references 't{epoch}_{asset}' which is not included in 'assets'"
+                    ))
+                })?;
+            let k = band.unwrap_or(1);
+            if let Some(ref b) = sel.explicit_bidx
+                && !b.iter().any(|&v| usize::from(v) == k)
             {
                 return Err(TilerError::BadRequest(format!(
-                    "expression references 't{epoch}_{asset}' which is not included in 'assets'"
+                    "band {k} of 't{epoch}:{asset}' is not selected in |bidx="
                 )));
             }
         }
@@ -247,56 +264,121 @@ pub fn plan_multi_epoch_stac(
         .map(|s| format!("t{}:{}", s.epoch_1based, s.asset_name))
         .collect();
 
+    Ok(MultiEpochPlan {
+        selections,
+        qualified_names,
+        referenced_epochs,
+        footprint_mode,
+    })
+}
+
+/// Bind opened per-selection band counts into ordered slots and rewrite `expr_raw` once to `b1..bN`.
+pub(crate) fn bind_multi_epoch_slots(
+    items: &[Arc<StacItem>],
+    plan: &MultiEpochPlan,
+    band_counts: &[u16],
+    expr_raw: Option<&str>,
+    asset_as_band: bool,
+) -> Result<BoundMultiEpochPlan, TilerError> {
+    if band_counts.len() != plan.selections.len() {
+        return Err(TilerError::BadRequest("multi-epoch asset count mismatch".into()));
+    }
+    let mut picked: Vec<Vec<u16>> = Vec::with_capacity(band_counts.len());
+    for (sel, &nb) in plan.selections.iter().zip(band_counts) {
+        let bands = match &sel.explicit_bidx {
+            Some(b) => {
+                if let Some(&bad_b) = b.iter().find(|&&v| v == 0 || v > nb) {
+                    return Err(TilerError::BadRequest(format!(
+                        "band {bad_b} out of range for 't{}:{}' (dataset has {nb} bands)",
+                        sel.epoch_1based, sel.asset_name
+                    )));
+                }
+                b.clone()
+            }
+            None if asset_as_band => {
+                if nb != 1 {
+                    return Err(TilerError::BadRequest(format!(
+                        "Can't use `asset_as_band` for multibands asset ('t{}:{}' gives {nb} bands)",
+                        sel.epoch_1based, sel.asset_name
+                    )));
+                }
+                vec![1]
+            }
+            None => (1..=nb).collect(),
+        };
+        picked.push(bands);
+    }
+
+    let total_slots: usize = picked.iter().map(Vec::len).sum();
+    if total_slots > MAX_STAC_EXPR_SLOTS {
+        return Err(TilerError::BadRequest(format!(
+            "{total_slots} bands across STAC epochs exceed maximum {MAX_STAC_EXPR_SLOTS} slots; select fewer assets or use |bidx="
+        )));
+    }
+    if expr_raw.is_none() && total_slots > 15 {
+        return Err(TilerError::BadRequest(format!(
+            "{total_slots} bands across STAC epochs exceed the 15 output bands allowed without 'expression'"
+        )));
+    }
+
+    let mut at = 0usize;
+    let offsets: Vec<usize> = picked
+        .iter()
+        .map(|b| {
+            let off = at;
+            at += b.len();
+            off
+        })
+        .collect();
+
+    let mut slot_descriptions = Vec::with_capacity(total_slots);
+    for (sel, bands) in plan.selections.iter().zip(&picked) {
+        for &b in bands {
+            if asset_as_band {
+                slot_descriptions.push(format!("t{}:{}", sel.epoch_1based, sel.asset_name));
+            } else {
+                slot_descriptions.push(format!("t{}:{}_b{b}", sel.epoch_1based, sel.asset_name));
+            }
+        }
+    }
+
     let rewritten_expr = if let Some(expr) = expr_raw {
-        let mut at = 0usize;
-        let sel_offsets: Vec<usize> = selections
-            .iter()
-            .map(|s| {
-                let off = at;
-                at += s.explicit_bidx.as_ref().map_or(1, Vec::len);
-                off
-            })
-            .collect();
         let (rw, _) = scan_and_rewrite_multi_epoch_expr(expr, items, |tok| match tok {
             EpochToken::Asset { epoch, asset, band } => {
-                let idx = selections
+                let idx = plan
+                    .selections
                     .iter()
                     .position(|s| s.epoch_1based == *epoch && s.asset_name == *asset)
                     .ok_or_else(|| {
                         TilerError::BadRequest(format!("asset 't{epoch}_{asset}' not in selections"))
                     })?;
                 let k = band.unwrap_or(1);
-                if let Some(ref b) = selections[idx].explicit_bidx {
-                    let pos = b
-                        .iter()
-                        .position(|&v| usize::from(v) == k)
-                        .ok_or_else(|| {
-                            TilerError::BadRequest(format!(
-                                "band {k} of 't{epoch}:{asset}' is not selected in |bidx="
-                            ))
-                        })?;
-                    Ok(sel_offsets[idx] + pos + 1)
-                } else {
-                    Ok(sel_offsets[idx] + k)
-                }
+                let pos = picked[idx]
+                    .iter()
+                    .position(|&b| usize::from(b) == k)
+                    .ok_or_else(|| {
+                        TilerError::BadRequest(format!(
+                            "band {k} of 't{epoch}:{asset}' is out of range or not read"
+                        ))
+                    })?;
+                Ok(offsets[idx] + pos + 1)
             }
             EpochToken::Positional { epoch, band } => {
-                let epoch_sels: Vec<usize> = selections
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.epoch_1based == *epoch)
-                    .map(|(i, _)| i)
-                    .collect();
-                if epoch_sels.len() == 1 {
-                    Ok(sel_offsets[epoch_sels[0]] + band)
-                } else if *band <= epoch_sels.len() {
-                    Ok(sel_offsets[epoch_sels[band - 1]] + 1)
-                } else {
-                    Err(TilerError::BadRequest(format!(
-                        "positional band t{epoch}_b{band} out of range (epoch t{epoch} has {} selections)",
-                        epoch_sels.len()
-                    )))
+                let mut rem = *band;
+                let mut total_epoch = 0usize;
+                for (idx, s) in plan.selections.iter().enumerate() {
+                    if s.epoch_1based == *epoch {
+                        let n = picked[idx].len();
+                        if rem > 0 && rem <= n {
+                            return Ok(offsets[idx] + rem);
+                        }
+                        rem = rem.saturating_sub(n);
+                        total_epoch += n;
+                    }
                 }
+                Err(TilerError::BadRequest(format!(
+                    "band t{epoch}_b{band} out of range (epoch t{epoch} has {total_epoch} bands)"
+                )))
             }
         })?;
         Some(rw)
@@ -304,12 +386,10 @@ pub fn plan_multi_epoch_stac(
         None
     };
 
-    Ok(MultiEpochPlan {
-        selections,
-        qualified_names,
-        referenced_epochs,
-        footprint_mode,
+    Ok(BoundMultiEpochPlan {
+        picked,
         rewritten_expr,
+        slot_descriptions,
     })
 }
 
@@ -425,7 +505,6 @@ mod tests {
 
         assert_eq!(plan.referenced_epochs, vec![1, 2]);
         assert_eq!(plan.footprint_mode, EpochFootprintMode::Intersection);
-        assert!(plan.rewritten_expr.is_none());
         assert_eq!(
             plan.qualified_names,
             vec!["t1:red", "t1:nir", "t2:red", "t2:nir"]
@@ -454,8 +533,9 @@ mod tests {
             plan.qualified_names,
             vec!["t1:nir", "t1:red", "t3:nir", "t3:red"]
         );
+        let bound = bind_multi_epoch_slots(&items, &plan, &[1, 1, 1, 1], Some(expr), false).unwrap();
         assert_eq!(
-            plan.rewritten_expr.as_deref(),
+            bound.rewritten_expr.as_deref(),
             Some("(b3 - b4) / (b3 + b4) - (b1 - b2) / (b1 + b2)")
         );
     }
@@ -464,18 +544,13 @@ mod tests {
     fn infers_sole_asset_for_positional_tokens_and_rejects_ambiguous_or_empty_items() {
         // Single-asset epochs allow positional tokens without explicit assets.
         let single_asset_items = vec![make_item("e1", &["visual"]), make_item("e2", &["visual"])];
-        let plan = plan_multi_epoch_stac(
-            &single_asset_items,
-            &[],
-            &[],
-            Some("(t2_b1 + t2_b2) - (t1_b1 + t1_b2)"),
-            &[],
-        )
-        .unwrap();
+        let expr = "(t2_b1 + t2_b2) - (t1_b1 + t1_b2)";
+        let plan = plan_multi_epoch_stac(&single_asset_items, &[], &[], Some(expr), &[]).unwrap();
         assert_eq!(plan.qualified_names, vec!["t1:visual", "t2:visual"]);
+        let bound = bind_multi_epoch_slots(&single_asset_items, &plan, &[2, 2], Some(expr), false).unwrap();
         assert_eq!(
-            plan.rewritten_expr.as_deref(),
-            Some("(b2 + b3) - (b1 + b2)")
+            bound.rewritten_expr.as_deref(),
+            Some("(b3 + b4) - (b1 + b2)")
         );
 
         // Multi-asset epoch cannot resolve positional token without explicit `assets`.
@@ -533,7 +608,8 @@ mod tests {
         let plan =
             plan_multi_epoch_stac(&items, &assets, &[], Some("t2_nir - t1_red"), &[]).unwrap();
         assert_eq!(plan.qualified_names, vec!["t1:red", "t2:nir"]);
-        assert_eq!(plan.rewritten_expr.as_deref(), Some("b2 - b1"));
+        let bound = bind_multi_epoch_slots(&items, &plan, &[1, 1], Some("t2_nir - t1_red"), false).unwrap();
+        assert_eq!(bound.rewritten_expr.as_deref(), Some("b2 - b1"));
 
         // When every item literally has an asset named `t1_red`, treat it as a shared asset.
         let literal_items = vec![
@@ -620,7 +696,8 @@ mod tests {
         let plan = plan_multi_epoch_stac(&items, &[], &[], Some("t1_red_b2"), &[2]).unwrap();
         assert_eq!(plan.selections[0].explicit_bidx, Some(vec![2]));
         assert_eq!(plan.selections[0].zarr_opts.bidx_0based, None);
-        assert_eq!(plan.rewritten_expr.as_deref(), Some("b1"));
+        let bound = bind_multi_epoch_slots(&items, &plan, &[2], Some("t1_red_b2"), false).unwrap();
+        assert_eq!(bound.rewritten_expr.as_deref(), Some("b1"));
 
         // 5. `top_bidx` does NOT apply when `asset_entries.len() > 1`.
         let multi = vec![AssetSpec::named("red"), AssetSpec::named("nir")];
@@ -656,18 +733,10 @@ mod tests {
         ];
 
         // Slots: t1_visual_b4 -> b1, t1_visual_b2 -> b2, t2_visual_b3 -> b3, t2_visual_b1/t2_visual -> b4.
-        let plan = plan_multi_epoch_stac(
-            &items,
-            &assets,
-            &[],
-            Some("t1_visual_b4 + t1_visual_b2 + t2_visual_b3 + t2_visual"),
-            &[],
-        )
-        .unwrap();
-        assert_eq!(
-            plan.rewritten_expr.as_deref(),
-            Some("b1 + b2 + b3 + b4")
-        );
+        let expr = "t1_visual_b4 + t1_visual_b2 + t2_visual_b3 + t2_visual";
+        let plan = plan_multi_epoch_stac(&items, &assets, &[], Some(expr), &[]).unwrap();
+        let bound = bind_multi_epoch_slots(&items, &plan, &[4, 4], Some(expr), false).unwrap();
+        assert_eq!(bound.rewritten_expr.as_deref(), Some("b1 + b2 + b3 + b4"));
 
         // Requesting a band not present in `explicit_bidx` returns BadRequest.
         let err = plan_multi_epoch_stac(
@@ -693,17 +762,13 @@ mod tests {
             bands: Some(vec![1, 2]),
             ..Default::default()
         }];
-        let plan = plan_multi_epoch_stac(
-            &single_items,
-            &single_assets,
-            &[],
-            Some("t1_b1 + t1_b2 + t2_b1 + t2_b2"),
-            &[],
-        )
-        .unwrap();
-        assert_eq!(plan.rewritten_expr.as_deref(), Some("b1 + b2 + b3 + b4"));
+        let single_expr = "t1_b1 + t1_b2 + t2_b1 + t2_b2";
+        let plan = plan_multi_epoch_stac(&single_items, &single_assets, &[], Some(single_expr), &[]).unwrap();
+        let bound = bind_multi_epoch_slots(&single_items, &plan, &[3, 3], Some(single_expr), false).unwrap();
+        assert_eq!(bound.rewritten_expr.as_deref(), Some("b1 + b2 + b3 + b4"));
 
-        // Multiple assets per epoch with heterogeneous band counts: positional band selects asset slot.
+        // Multiple assets per epoch with heterogeneous band counts (2 + 1 = 3 bands per epoch):
+        // positional bands bind once post-open across expanded slots, so `t1_b3` resolves to nir.
         let multi_items = vec![
             make_item("e1", &["rgb", "nir"]),
             make_item("e2", &["rgb", "nir"]),
@@ -716,26 +781,15 @@ mod tests {
             },
             AssetSpec::named("nir"),
         ];
-        // Offsets: t1:rgb=0 (len 2), t1:nir=2 (len 1), t2:rgb=3 (len 2), t2:nir=5 (len 1).
-        let plan = plan_multi_epoch_stac(
-            &multi_items,
-            &multi_assets,
-            &[],
-            Some("t1_b1 + t1_b2 + t2_b1 + t2_b2"),
-            &[],
-        )
-        .unwrap();
-        assert_eq!(plan.rewritten_expr.as_deref(), Some("b1 + b3 + b4 + b6"));
+        let multi_expr = "t1_b1 + t1_b2 + t1_b3 + t2_b1 + t2_b3";
+        let plan = plan_multi_epoch_stac(&multi_items, &multi_assets, &[], Some(multi_expr), &[]).unwrap();
+        let bound = bind_multi_epoch_slots(&multi_items, &plan, &[3, 1, 3, 1], Some(multi_expr), false).unwrap();
+        assert_eq!(bound.rewritten_expr.as_deref(), Some("b1 + b2 + b3 + b4 + b6"));
 
-        // Out-of-range positional band for multi-asset epoch -> BadRequest.
-        let err = plan_multi_epoch_stac(
-            &multi_items,
-            &multi_assets,
-            &[],
-            Some("t1_b3 - t2_b1"),
-            &[],
-        )
-        .unwrap_err();
+        // Out-of-range positional band for multi-asset epoch -> BadRequest during post-open bind.
+        let oob_expr = "t1_b4 - t2_b1";
+        let oob_plan = plan_multi_epoch_stac(&multi_items, &multi_assets, &[], Some(oob_expr), &[]).unwrap();
+        let err = bind_multi_epoch_slots(&multi_items, &oob_plan, &[3, 1, 3, 1], Some(oob_expr), false).unwrap_err();
         assert!(
             matches!(err, TilerError::BadRequest(ref msg) if msg.contains("out of range")),
             "unexpected error: {err:?}"
@@ -751,19 +805,11 @@ mod tests {
             plan_multi_epoch_stac(&items, &assets, &[], Some("t2_red - t1_red"), &[]).unwrap();
         assert_eq!(inter.footprint_mode, EpochFootprintMode::Intersection);
 
-        let union = plan_multi_epoch_stac(
-            &items,
-            &assets,
-            &[],
-            Some("where(t1_red > 0, t1_red, t2_red)"),
-            &[],
-        )
-        .unwrap();
+        let union_expr = "where(t1_red > 0, t1_red, t2_red)";
+        let union = plan_multi_epoch_stac(&items, &assets, &[], Some(union_expr), &[]).unwrap();
         assert_eq!(union.footprint_mode, EpochFootprintMode::Union);
-        assert_eq!(
-            union.rewritten_expr.as_deref(),
-            Some("where(b1 > 0, b1, b2)")
-        );
+        let bound = bind_multi_epoch_slots(&items, &union, &[1, 1], Some(union_expr), false).unwrap();
+        assert_eq!(bound.rewritten_expr.as_deref(), Some("where(b1 > 0, b1, b2)"));
 
         // Multi-part semicolon expression where any part uses `where(...)` upgrades to Union.
         let multi_part = plan_multi_epoch_stac(

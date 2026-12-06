@@ -21,7 +21,7 @@ pub use self::expr::{
     rewrite_stac_expr, rewrite_stac_expr_to, rewrite_stac_expr_with, rewrite_temporal_window_expr,
     select_stac_asset_names,
 };
-pub(crate) use self::expr::{EpochToken, scan_and_rewrite_multi_epoch_expr};
+pub(crate) use self::plan::bind_multi_epoch_slots;
 pub use self::plan::{
     AssetSpec, EpochAssetSelection, MultiEpochPlan, StacZarrSlotOpts, plan_multi_epoch_stac,
 };

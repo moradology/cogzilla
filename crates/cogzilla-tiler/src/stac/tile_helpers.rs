@@ -48,14 +48,20 @@ pub fn occurrences(names: &[String]) -> Vec<usize> {
 
 pub use crate::algorithm_math::compose_over_results;
 
+/// How [`expand_stac_asset_bidx_plan`] edits the caller's parsed STAC query parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetQueryEdit {
+    Keep,
+    ReplaceGlobalBands(Vec<u16>),
+    ConsumeSingleAssetExpr,
+    ConsumeStackedAssetExpr,
+}
+
 /// Output of [`expand_stac_asset_bidx_plan`] describing how to update query state and expand slots.
 #[derive(Debug)]
 pub struct StacAssetExpansionPlan {
     pub expr_raw: Option<String>,
-    pub clear_asset_exprs: bool,
-    pub clear_asset_bidx: bool,
-    pub clear_bidx: bool,
-    pub override_bidx: Option<Vec<u16>>,
+    pub query_edit: AssetQueryEdit,
     pub band_math_type: Option<SampleType>,
     /// If `Some`, each `(asset_idx, band_1based)` produces one expanded slot.
     pub expanded_slots: Option<Vec<(usize, u16)>>,
@@ -110,8 +116,7 @@ pub fn expand_stac_asset_bidx_plan(
         None
     };
 
-    let (mut clear_asset_exprs, mut clear_asset_bidx, mut clear_bidx, mut override_bidx) =
-        (false, false, false, None);
+    let mut query_edit = AssetQueryEdit::Keep;
 
     if names.len() == 1 {
         match &options[0] {
@@ -121,9 +126,7 @@ pub fn expand_stac_asset_bidx_plan(
                     None => own.clone(),
                     Some(request) => compose_over_results(&request, &results)?,
                 });
-                clear_asset_exprs = true;
-                clear_asset_bidx = true;
-                clear_bidx = true;
+                query_edit = AssetQueryEdit::ConsumeSingleAssetExpr;
             }
             (None, Some(sel)) => match original_expr.as_deref() {
                 Some(expr) if expr_raw.is_some() => {
@@ -147,14 +150,13 @@ pub fn expand_stac_asset_bidx_plan(
                         },
                     )?);
                 }
-                _ if bidx_empty => override_bidx = Some(sel.clone()),
+                _ if bidx_empty => query_edit = AssetQueryEdit::ReplaceGlobalBands(sel.clone()),
                 _ => {}
             },
             _ => {}
         }
         return Ok(StacAssetExpansionPlan {
-            expr_raw, clear_asset_exprs, clear_asset_bidx, clear_bidx, override_bidx,
-            band_math_type, expanded_slots: None,
+            expr_raw, query_edit, band_math_type, expanded_slots: None,
         });
     }
 
@@ -197,8 +199,7 @@ pub fn expand_stac_asset_bidx_plan(
             None => results.join(";"),
             Some(request) => compose_over_results(&request, &results)?,
         });
-        clear_asset_exprs = true;
-        clear_bidx = true;
+        query_edit = AssetQueryEdit::ConsumeStackedAssetExpr;
     } else if named
         && let Some(expr) = original_expr
     {
@@ -219,8 +220,7 @@ pub fn expand_stac_asset_bidx_plan(
 
     if picked.iter().all(|bands| bands.as_slice() == [1]) {
         return Ok(StacAssetExpansionPlan {
-            expr_raw, clear_asset_exprs, clear_asset_bidx, clear_bidx, override_bidx,
-            band_math_type, expanded_slots: None,
+            expr_raw, query_edit, band_math_type, expanded_slots: None,
         });
     }
     let slots: usize = picked.iter().map(Vec::len).sum();
@@ -229,7 +229,7 @@ pub fn expand_stac_asset_bidx_plan(
             "{slots} bands over the assets are more than the 16 read at once; choose bands with `|bidx=`"
         )));
     }
-    if expr_raw.is_none() && (bidx_empty || clear_bidx) && slots > 15 {
+    if expr_raw.is_none() && bidx_empty && slots > 15 {
         return Err(TilerError::BadRequest(format!(
             "{slots} bands over the assets are more than the 15 an answer holds; choose bands with `|bidx=` or `expression`"
         )));
@@ -240,8 +240,7 @@ pub fn expand_stac_asset_bidx_plan(
         .flat_map(|(idx, bands)| bands.into_iter().map(move |b| (idx, b)))
         .collect();
     Ok(StacAssetExpansionPlan {
-        expr_raw, clear_asset_exprs, clear_asset_bidx, clear_bidx, override_bidx,
-        band_math_type, expanded_slots: Some(expanded_slots),
+        expr_raw, query_edit, band_math_type, expanded_slots: Some(expanded_slots),
     })
 }
 
@@ -428,7 +427,7 @@ mod tests {
     use cogzilla_raster::SampleType;
 
     use super::{
-        describe_stac_stats_expr_parts, expand_stac_asset_bidx_plan, occurrences,
+        AssetQueryEdit, describe_stac_stats_expr_parts, expand_stac_asset_bidx_plan, occurrences,
     };
     use crate::error::TilerError;
 
@@ -475,10 +474,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(plan.expr_raw.as_deref(), Some("b1 + b2"));
-        assert!(!plan.clear_asset_exprs);
-        assert!(!plan.clear_asset_bidx);
-        assert!(!plan.clear_bidx);
-        assert_eq!(plan.override_bidx, None);
+        assert_eq!(plan.query_edit, AssetQueryEdit::Keep);
         assert_eq!(plan.band_math_type, None);
         assert_eq!(plan.expanded_slots, None);
     }
@@ -503,13 +499,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.expr_raw, None);
-        assert_eq!(plan.override_bidx, Some(vec![3, 1]));
-        assert!(!plan.clear_asset_exprs);
-        assert!(!plan.clear_asset_bidx);
-        assert!(!plan.clear_bidx);
+        assert_eq!(plan.query_edit, AssetQueryEdit::ReplaceGlobalBands(vec![3, 1]));
         assert_eq!(plan.expanded_slots, None);
 
-        // No expression + bidx_empty=false -> caller's bidx is preserved (override_bidx is None).
+        // No expression + bidx_empty=false -> caller's bidx is preserved.
         let plan_nonempty = expand_stac_asset_bidx_plan(
             &names,
             &[4],
@@ -523,9 +516,9 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(plan_nonempty.override_bidx, None);
+        assert_eq!(plan_nonempty.query_edit, AssetQueryEdit::Keep);
 
-        // original_expr present but rewritten is None -> still takes the override_bidx branch.
+        // original_expr present but rewritten is None -> still replaces global bands.
         let plan_unrewritten = expand_stac_asset_bidx_plan(
             &names,
             &[4],
@@ -539,7 +532,7 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(plan_unrewritten.override_bidx, Some(vec![3, 1]));
+        assert_eq!(plan_unrewritten.query_edit, AssetQueryEdit::ReplaceGlobalBands(vec![3, 1]));
     }
 
     #[test]
@@ -562,7 +555,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.expr_raw.as_deref(), Some("(b3 - b1) / b3"));
-        assert_eq!(plan.override_bidx, None);
+        assert_eq!(plan.query_edit, AssetQueryEdit::Keep);
 
         // Positional tokens map through sel (b1 -> b3, b2 -> b1).
         let plan_pos = expand_stac_asset_bidx_plan(
@@ -648,10 +641,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.expr_raw.as_deref(), Some("b1 + b2"));
-        assert!(plan.clear_asset_exprs);
-        assert!(plan.clear_asset_bidx);
-        assert!(plan.clear_bidx);
-        assert_eq!(plan.override_bidx, None);
+        assert_eq!(plan.query_edit, AssetQueryEdit::ConsumeSingleAssetExpr);
         assert_eq!(plan.band_math_type, Some(SampleType::Int32));
         assert_eq!(plan.expanded_slots, None);
 
@@ -687,9 +677,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(composed.expr_raw.as_deref(), Some("(b3 - b1) / (b1 + b2)"));
-        assert!(composed.clear_asset_exprs);
-        assert!(composed.clear_asset_bidx);
-        assert!(composed.clear_bidx);
+        assert_eq!(composed.query_edit, AssetQueryEdit::ConsumeSingleAssetExpr);
         assert_eq!(composed.band_math_type, Some(SampleType::Float64));
 
         // Out-of-range result reference in request expression -> BadRequest.
@@ -879,8 +867,7 @@ mod tests {
         .unwrap();
         assert_eq!(plan.expr_raw.as_deref(), Some("b1 + b2"));
         assert_eq!(plan.expanded_slots, None);
-        assert!(!plan.clear_asset_exprs);
-        assert!(!plan.clear_bidx);
+        assert_eq!(plan.query_edit, AssetQueryEdit::Keep);
 
         // Even >16 single-band assets (all selecting [1]) bypass expansion and slot caps.
         let many_names: Vec<String> = (1..=20).map(|i| format!("a{i}")).collect();
@@ -938,8 +925,7 @@ mod tests {
         .unwrap();
         assert_eq!(plan.expr_raw.as_deref(), Some("(b4 - b2) / (b3 + b1)"));
         assert_eq!(plan.expanded_slots, Some(vec![(0, 3), (0, 1), (1, 1), (1, 2)]));
-        assert!(!plan.clear_asset_exprs);
-        assert!(!plan.clear_bidx);
+        assert_eq!(plan.query_edit, AssetQueryEdit::Keep);
         assert_eq!(plan.band_math_type, None);
 
         // Referencing an unread band of an asset returns BadRequest.
@@ -1022,9 +1008,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.expr_raw.as_deref(), Some("b1 + b2;b3 * 2;b4;b6 - b5"));
-        assert!(plan.clear_asset_exprs);
-        assert!(!plan.clear_asset_bidx);
-        assert!(plan.clear_bidx);
+        assert_eq!(plan.query_edit, AssetQueryEdit::ConsumeStackedAssetExpr);
         assert_eq!(plan.band_math_type, Some(SampleType::Int32));
         assert_eq!(
             plan.expanded_slots,
