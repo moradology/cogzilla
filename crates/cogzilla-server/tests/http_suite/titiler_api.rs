@@ -172,42 +172,13 @@ struct NpyArray {
 
 impl NpyArray {
     fn parse(bytes: &[u8]) -> Self {
-        assert!(bytes.starts_with(b"\x93NUMPY"), "not an npy payload");
-        let hlen = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-        let header = std::str::from_utf8(&bytes[10..10 + hlen]).unwrap().to_string();
-        let descr = header
-            .split("'descr': '")
-            .nth(1)
-            .unwrap()
-            .split('\'')
-            .next()
-            .unwrap()
-            .to_string();
-        let shape = header
-            .split("'shape': (")
-            .nth(1)
-            .unwrap()
-            .split(')')
-            .next()
-            .unwrap()
-            .split(',')
-            .filter_map(|d| d.trim().parse().ok())
-            .collect();
-        Self { header, descr, shape, data: bytes[10 + hlen..].to_vec() }
+        let p = crate::common::parse_npy(bytes);
+        Self { header: p.header.to_string(), descr: p.descr, shape: p.shape, data: p.body.to_vec() }
     }
 
     fn as_f64(&self) -> Vec<f64> {
-        match self.descr.as_str() {
-            "|u1" => self.data.iter().map(|&v| f64::from(v)).collect(),
-            "|i1" => self.data.iter().map(|&v| f64::from(v as i8)).collect(),
-            "<u2" => self.data.chunks_exact(2).map(|c| f64::from(u16::from_le_bytes([c[0], c[1]]))).collect(),
-            "<i2" => self.data.chunks_exact(2).map(|c| f64::from(i16::from_le_bytes([c[0], c[1]]))).collect(),
-            "<u4" => self.data.chunks_exact(4).map(|c| f64::from(u32::from_le_bytes(c.try_into().unwrap()))).collect(),
-            "<i4" => self.data.chunks_exact(4).map(|c| f64::from(i32::from_le_bytes(c.try_into().unwrap()))).collect(),
-            "<f4" => self.data.chunks_exact(4).map(|c| f64::from(f32::from_le_bytes(c.try_into().unwrap()))).collect(),
-            "<f8" => self.data.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect(),
-            other => panic!("unexpected npy dtype {other}"),
-        }
+        let step = crate::common::npy_elem_bytes(&self.descr);
+        self.data.chunks_exact(step).map(|c| crate::common::read_npy_elem_as_f64(&self.descr, c)).collect()
     }
 
     fn as_f32(&self) -> Vec<f32> {
@@ -228,74 +199,21 @@ fn png_dims(png: &[u8]) -> (u32, u32) {
 }
 
 fn decode_png(png: &[u8]) -> (u32, u32, u8, Vec<u8>) {
-    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-    let (mut pos, mut w, mut h, mut color_type, mut idat) = (8usize, 0u32, 0u32, 0u8, Vec::new());
-    while pos + 8 <= png.len() {
-        let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
-        let ctype = &png[pos + 4..pos + 8];
-        let data = &png[pos + 8..pos + 8 + len];
-        if ctype == b"IHDR" {
-            w = u32::from_be_bytes(data[0..4].try_into().unwrap());
-            h = u32::from_be_bytes(data[4..8].try_into().unwrap());
-            color_type = data[9];
-        } else if ctype == b"IDAT" {
-            idat.extend_from_slice(data);
-        }
-        pos += 12 + len;
-    }
-    let bpp: usize = match color_type {
-        0 => 1,
-        2 => 3,
-        4 => 2,
-        6 => 4,
-        other => panic!("unexpected PNG color_type {other}"),
-    };
-    let stride = (w as usize) * bpp;
-    let mut raw = vec![0u8; (h as usize) * (1 + stride)];
-    let n = libdeflater::Decompressor::new()
-        .zlib_decompress(&idat, &mut raw)
-        .expect("zlib decompress PNG IDAT");
-    assert_eq!(n, raw.len());
-    let mut unfilt = vec![0u8; (h as usize) * stride];
-    for y in 0..h as usize {
-        let filter = raw[y * (1 + stride)];
-        let src = &raw[y * (1 + stride) + 1..(y + 1) * (1 + stride)];
-        for x in 0..stride {
-            let left = if x >= bpp { unfilt[y * stride + x - bpp] } else { 0 };
-            let up = if y > 0 { unfilt[(y - 1) * stride + x] } else { 0 };
-            let up_left = if x >= bpp && y > 0 { unfilt[(y - 1) * stride + x - bpp] } else { 0 };
-            unfilt[y * stride + x] = match filter {
-                0 => src[x],
-                1 => src[x].wrapping_add(left),
-                2 => src[x].wrapping_add(up),
-                3 => src[x].wrapping_add(((u16::from(left) + u16::from(up)) / 2) as u8),
-                4 => {
-                    let p = i32::from(left) + i32::from(up) - i32::from(up_left);
-                    let (pa, pb, pc) = (
-                        (p - i32::from(left)).abs(),
-                        (p - i32::from(up)).abs(),
-                        (p - i32::from(up_left)).abs(),
-                    );
-                    let pr = if pa <= pb && pa <= pc { left } else if pb <= pc { up } else { up_left };
-                    src[x].wrapping_add(pr)
-                }
-                other => panic!("unexpected PNG filter {other}"),
-            };
-        }
-    }
-    (w, h, color_type, unfilt)
+    let img = cogzilla_tiler::deps::codec::decode_png_image(png).expect("decode PNG");
+    let color_type = png[25];
+    (img.width, img.height, color_type, img.pixels)
 }
 
 fn decode_png_rgba(png: &[u8]) -> (u32, u32, Vec<[u8; 4]>) {
-    let (w, h, ct, px) = decode_png(png);
-    assert_eq!(ct, 6, "expected RGBA8 PNG, got color_type {ct}");
+    assert_eq!(png[25], 6, "expected RGBA8 PNG, got color_type {}", png[25]);
+    let (w, h, px) = crate::common::decode_png_rgba(png);
     (w, h, px.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect())
 }
 
 fn decode_png_alpha(png: &[u8]) -> (u32, u32, Vec<u8>) {
-    let (w, h, ct, px) = decode_png(png);
-    let bpp = match ct { 4 => 2, 6 => 4, o => panic!("expected alpha PNG (4 or 6), got {o}") };
-    (w, h, px.chunks_exact(bpp).map(|c| c[bpp - 1]).collect())
+    assert!(matches!(png[25], 4 | 6), "expected alpha PNG (4 or 6), got {}", png[25]);
+    let (w, h, px) = crate::common::decode_png_rgba(png);
+    (w, h, px.chunks_exact(4).map(|c| c[3]).collect())
 }
 
 fn stac_item(id: &str, bbox: [f64; 4], assets: Value) -> Value {
@@ -2380,12 +2298,10 @@ async fn nodata_override_preserves_f64_precision_for_uint32_and_int32() {
 
         // PNG render must render nodata pixels transparent (alpha == 0) and valid pixels opaque (alpha == 255).
         let png = srv.get_png(&format!("/cog/preview.png?url={url}&nodata={nd_str}&rescale={rescale}")).await;
-        let (pw, ph, ct, px) = decode_png(&png);
+        let (pw, ph, alpha) = decode_png_alpha(&png);
         assert_eq!((pw, ph), (w, h), "{label} png dims");
-        let bpp = match ct { 4 => 2usize, 6 => 4usize, other => panic!("{label} expected alpha PNG, got color_type={other}") };
-        let alpha_at = |r: usize, c: usize| px[(r * pw as usize + c) * bpp + (bpp - 1)];
-        assert_eq!(alpha_at(32, 4), 0, "{label} nodata pixel must be transparent");
-        assert_eq!(alpha_at(32, 60), 255, "{label} valid pixel must be opaque");
+        assert_eq!(alpha[32 * pw as usize + 4], 0, "{label} nodata pixel must be transparent");
+        assert_eq!(alpha[32 * pw as usize + 60], 255, "{label} valid pixel must be opaque");
     }
 
     // Verify typed-array nodata fill preserves exact > 2^24 integer values on asymmetric per-band NaN

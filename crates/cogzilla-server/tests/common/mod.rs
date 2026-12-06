@@ -155,93 +155,7 @@ pub async fn spawn_http_server(engine: Arc<TileEngine>) -> String {
 
 /// Decode an 8-bit non-interlaced PNG (grayscale, RGB, palette+tRNS, gray+alpha, RGBA) to `(w, h, rgba)`.
 pub fn decode_png_rgba(png: &[u8]) -> (u32, u32, Vec<u8>) {
-    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
-    let (mut at, mut header, mut palette, mut clear, mut packed) =
-        (8, Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    while at + 8 <= png.len() {
-        let length = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
-        let body = &png[at + 8..at + 8 + length];
-        match &png[at + 4..at + 8] {
-            b"IHDR" => header = body.to_vec(),
-            b"PLTE" => palette = body.to_vec(),
-            b"tRNS" => clear = body.to_vec(),
-            b"IDAT" => packed.extend_from_slice(body),
-            b"IEND" => break,
-            _ => {}
-        }
-        at += 12 + length;
-    }
-    let width = u32::from_be_bytes(header[0..4].try_into().unwrap()) as usize;
-    let height = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize;
-    assert_eq!((header[8], header[12]), (8, 0), "8-bit non-interlaced PNG expected");
-    let kind = header[9];
-    let samples = match kind {
-        0 | 3 => 1,
-        2 => 3,
-        4 => 2,
-        6 => 4,
-        other => panic!("unexpected PNG colour type {other}"),
-    };
-    let stride = width * samples;
-    let mut lines = vec![0u8; height * (stride + 1)];
-    let wrote = libdeflater::Decompressor::new()
-        .zlib_decompress(&packed, &mut lines)
-        .expect("zlib decompress PNG");
-    assert_eq!(wrote, lines.len());
-    let mut flat = vec![0u8; height * stride];
-    for row in 0..height {
-        let filter = lines[row * (stride + 1)];
-        for i in 0..stride {
-            let left = if i >= samples { flat[row * stride + i - samples] as i32 } else { 0 };
-            let up = if row > 0 { flat[(row - 1) * stride + i] as i32 } else { 0 };
-            let corner = if row > 0 && i >= samples {
-                flat[(row - 1) * stride + i - samples] as i32
-            } else {
-                0
-            };
-            let predicted = match filter {
-                0 => 0,
-                1 => left,
-                2 => up,
-                3 => (left + up) / 2,
-                4 => {
-                    let p = left + up - corner;
-                    let (a, b, c) = ((p - left).abs(), (p - up).abs(), (p - corner).abs());
-                    if a <= b && a <= c {
-                        left
-                    } else if b <= c {
-                        up
-                    } else {
-                        corner
-                    }
-                }
-                other => panic!("unexpected PNG filter {other}"),
-            };
-            flat[row * stride + i] = lines[row * (stride + 1) + 1 + i].wrapping_add(predicted as u8);
-        }
-    }
-    let rgba: Vec<u8> = if kind == 6 {
-        flat
-    } else {
-        flat.chunks_exact(samples)
-            .flat_map(|px| match kind {
-                0 => [px[0], px[0], px[0], 255],
-                2 => [px[0], px[1], px[2], 255],
-                3 => {
-                    let i = px[0] as usize;
-                    [
-                        palette[i * 3],
-                        palette[i * 3 + 1],
-                        palette[i * 3 + 2],
-                        clear.get(i).copied().unwrap_or(255),
-                    ]
-                }
-                4 => [px[0], px[0], px[0], px[1]],
-                _ => unreachable!(),
-            })
-            .collect()
-    };
-    (width as u32, height as u32, rgba)
+    cogzilla_tiler::deps::codec::decode_png_rgba(png).expect("decode PNG")
 }
 
 /// Parsed NumPy `.npy` (v1 or v2) payload.
@@ -377,6 +291,8 @@ pub fn parse_u8_npy_band0(npy: &[u8]) -> Vec<u8> {
 /// Element byte width for common `.npy` dtype descriptors.
 pub fn npy_elem_bytes(descr: &str) -> usize {
     match descr {
+        "|u1" | "|i1" => 1,
+        "<u2" | "<i2" => 2,
         "<i4" | "<u4" | "<f4" => 4,
         "<i8" | "<u8" | "<f8" => 8,
         other => panic!("unexpected npy descr: {other}"),
@@ -386,8 +302,13 @@ pub fn npy_elem_bytes(descr: &str) -> usize {
 /// Decode a single little-endian `.npy` element as `f64`.
 pub fn read_npy_elem_as_f64(descr: &str, chunk: &[u8]) -> f64 {
     match descr {
+        "|u1" => f64::from(chunk[0]),
+        "|i1" => f64::from(chunk[0] as i8),
+        "<u2" => f64::from(u16::from_le_bytes(chunk.try_into().unwrap())),
+        "<i2" => f64::from(i16::from_le_bytes(chunk.try_into().unwrap())),
         "<i4" => f64::from(i32::from_le_bytes(chunk.try_into().unwrap())),
         "<u4" => f64::from(u32::from_le_bytes(chunk.try_into().unwrap())),
+        "<f4" => f64::from(f32::from_le_bytes(chunk.try_into().unwrap())),
         "<f8" => f64::from_le_bytes(chunk.try_into().unwrap()),
         "<i8" => i64::from_le_bytes(chunk.try_into().unwrap()) as f64,
         "<u8" => u64::from_le_bytes(chunk.try_into().unwrap()) as f64,
