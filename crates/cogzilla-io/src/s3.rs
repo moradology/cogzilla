@@ -104,6 +104,13 @@ pub struct AwsCredentials {
 }
 
 impl AwsCredentials {
+    fn ensure_valid(self, provider: &'static str) -> Result<Self, CredentialError> {
+        if self.expires_at.is_some_and(|exp| exp <= Instant::now()) {
+            return Err(CredentialError::new(provider, "expiration", "credentials have expired"));
+        }
+        Ok(self)
+    }
+
     pub fn is_expired_soon(&self) -> bool {
         match self.expires_at {
             Some(exp) => Instant::now() + Duration::from_secs(60) >= exp,
@@ -458,7 +465,7 @@ pub async fn fetch_ecs_credentials(
             "parse",
             "malformed ECS JSON response (missing AccessKeyId or SecretAccessKey)",
         )
-    })
+    })?.ensure_valid("aws-ecs")
 }
 
 /// Resolve the AWS STS endpoint URL for `AssumeRoleWithWebIdentity`, honouring
@@ -586,7 +593,8 @@ pub async fn fetch_web_identity_credentials_from(
     std::str::from_utf8(&body)
         .ok()
         .and_then(parse_sts_xml_credentials)
-        .ok_or_else(|| CredentialError::new("aws-sts", "parse", "invalid STS credentials XML"))
+        .ok_or_else(|| CredentialError::new("aws-sts", "parse", "invalid STS credentials XML"))?
+        .ensure_valid("aws-sts")
 }
 
 /// Parse the credentials in an AWS STS `AssumeRoleWithWebIdentityResponse`.
@@ -667,7 +675,7 @@ async fn fetch_imds_v2_credentials(
             "parse",
             "malformed IMDSv2 JSON response (missing AccessKeyId or SecretAccessKey)",
         )
-    })
+    })?.ensure_valid("aws-imds")
 }
 
 /// Minimal dependency-free JSON parser for AWS ECS / IMDSv2 credential responses

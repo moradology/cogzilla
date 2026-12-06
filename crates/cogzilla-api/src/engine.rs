@@ -1171,7 +1171,11 @@ impl TileEngine {
                     opts,
                 )
                 .await?;
-                cat as Arc<dyn SceneCatalog>
+                let cat = cat as Arc<dyn SceneCatalog>;
+                if !Arc::ptr_eq(&catalog, &cat) {
+                    self.publish_refreshed_catalog(name, generation, &cat);
+                }
+                cat
             }
             Some(NamedCatalogSource::Json { uri, cached }) => {
                 self.resolve_json_catalog_cached(name, &uri, &cached, generation).await?
@@ -1255,25 +1259,34 @@ impl TileEngine {
                 };
                 guard.cache_epoch = cur_epoch;
                 guard.catalog = Arc::clone(&new_cat);
-                // Commit the refreshed catalog only if this exact registration generation still
-                // owns `name` so a concurrent delete/replace cannot be resurrected or overwritten (#1631).
-                let displaced = {
-                    let _reg = self
-                        .catalog_registry_lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(mut entry) = self.catalogs.get_mut(name)
-                        && entry.generation == expected_generation
-                    {
-                        Some(std::mem::replace(&mut entry.catalog, Arc::clone(&new_cat)))
-                    } else {
-                        None
-                    }
-                };
-                drop(displaced);
+                self.publish_refreshed_catalog(name, expected_generation, &new_cat);
                 Ok(new_cat)
             }
         }
+    }
+
+    fn publish_refreshed_catalog(
+        &self,
+        name: &str,
+        expected_generation: u64,
+        catalog: &Arc<dyn SceneCatalog>,
+    ) {
+        // Commit the refreshed catalog only if this exact registration generation still
+        // owns `name` so a concurrent delete/replace cannot be resurrected or overwritten (#1631).
+        let displaced = {
+            let _reg = self
+                .catalog_registry_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(mut entry) = self.catalogs.get_mut(name)
+                && entry.generation == expected_generation
+            {
+                Some(std::mem::replace(&mut entry.catalog, Arc::clone(catalog)))
+            } else {
+                None
+            }
+        };
+        drop(displaced);
     }
 
     /// Look up this engine's cached MosaicJSON content hash for `uri` without scanning other
@@ -1295,13 +1308,17 @@ impl TileEngine {
     ) -> Result<Vec<Arc<OpenedCog>>, EngineError> {
         let name_str = name.into();
         let mut cogs = Vec::with_capacity(paths.len());
-        for (i, p) in paths.iter().enumerate() {
-            let key = format!("{name_str}__band{i}");
-            let cog = self.store.register_local(key, p)?;
+        for p in paths {
+            let cog = self.store.open_local_cog_for_path(p.as_ref())?;
             let _ = self.get_or_build_crs(&cog)?;
             cogs.push(cog);
         }
-        self.scenes.insert(name_str, cogs.clone());
+        // Hold the scene entry across publication so freshness checks see one registration.
+        let mut scene = self.scenes.entry(name_str).or_default();
+        for (i, cog) in cogs.iter().enumerate() {
+            self.store.register_opened_local(format!("{}__band{i}", scene.key()), cog);
+        }
+        *scene = cogs.clone();
         Ok(cogs)
     }
 
@@ -1330,8 +1347,11 @@ impl TileEngine {
             }
             updated.push(fresh);
         }
-        if changed {
-            self.scenes.insert(name.to_string(), updated.clone());
+        if changed && let Some(mut cur) = self.scenes.get_mut(name)
+            && cur.len() == existing.len()
+            && cur.iter().zip(&existing).all(|(a, b)| a.id == b.id)
+        {
+            *cur = updated.clone();
         }
         Ok(Some(updated))
     }

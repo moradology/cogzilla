@@ -747,10 +747,6 @@ impl TileCache {
         let use_ready = matches!(policy, CachePolicy::CacheAndCoalesce) && self.max_bytes() > 0;
         let use_coalesce = !matches!(policy, CachePolicy::Bypass);
 
-        if use_ready && let Some(tile) = self.ready_hit(&key, validate).await {
-            return Ok(tile);
-        }
-
         let key: Arc<str> = Arc::from(key);
 
         // 2. Acquire singleflight ownership unless the caller explicitly requested
@@ -805,6 +801,14 @@ impl TileCache {
                         continue;
                     }
                     Entry::Vacant(vac) => {
+                        // Retry validation outside the shard lock if the previous owner published.
+                        if use_ready
+                            && self.ready.with_value(&key, |entry| {
+                                validate.is_some() || entry.sources.is_none()
+                            }) == Some(true)
+                        {
+                            continue;
+                        }
                         let slot = Arc::new(InFlightSlot {
                             notify: Notify::new(),
                             result: std::sync::Mutex::new(None),

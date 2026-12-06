@@ -607,6 +607,9 @@ impl<'a> AimdPermit<'a> {
     /// Create and attach the [`UpstreamWaitTracker`] of this request. While the tracker has a wait
     /// open, the request does not count against its class's concurrency limit.
     pub fn track_upstream_waits(&mut self) -> Arc<UpstreamWaitTracker> {
+        if let Some(existing) = &self.upstream_wait_tracker {
+            return Arc::clone(existing);
+        }
         let tracker = Arc::new(if self.limiter.enabled {
             let window: Arc<ClassWindow> = Arc::clone(self.limiter.window(self.class));
             UpstreamWaitTracker::with_observer(window)
@@ -620,6 +623,12 @@ impl<'a> AimdPermit<'a> {
     /// Attach a task-local [`UpstreamWaitTracker`] whose accumulated remote I/O wait time is
     /// subtracted from wall-clock RTT when this permit is dropped.
     pub fn set_upstream_wait_tracker(&mut self, tracker: Arc<UpstreamWaitTracker>) {
+        if let Some(existing) = &self.upstream_wait_tracker {
+            if Arc::ptr_eq(existing, &tracker) {
+                return;
+            }
+            self.upstream_wait_extra = self.upstream_wait_extra.saturating_add(existing.finish());
+        }
         self.upstream_wait_tracker = Some(tracker);
     }
 

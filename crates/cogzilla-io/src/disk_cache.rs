@@ -176,7 +176,7 @@ impl DiskBlockCache {
 
         // Dedicated background writer thread so disk flushes never block Tokio workers or responses.
         let writer_cache = Arc::downgrade(&cache);
-        let _ = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("cogzilla-disk-cache".into())
             .spawn(move || {
                 while let Ok(msg) = rx.recv() {
@@ -195,7 +195,7 @@ impl DiskBlockCache {
                         }
                     }
                 }
-            });
+            })?;
 
         Ok(cache)
     }
@@ -318,7 +318,14 @@ impl DiskBlockCache {
     /// Synchronous read + CRC32 verification for a pre-looked-up disk entry (call from
     /// `spawn_blocking` on async paths). Zero-copy slice into the read `Vec<u8>`.
     pub fn read_verified_sync(&self, key: [u8; 16], path: &Path) -> Option<Bytes> {
-        let observed_gen = self.entries.get(&key).map(|e| e.generation);
+        self.read_verified_with_gen(key, path).map(|(bytes, _)| bytes)
+    }
+
+    pub(crate) fn read_verified_with_gen(&self, key: [u8; 16], path: &Path) -> Option<(Bytes, u32)> {
+        let Some(generation) = self.entries.get(&key).map(|e| e.generation) else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
         let raw = match fs::read(path) {
             Ok(b) => b,
             Err(e) => {
@@ -327,9 +334,7 @@ impl DiskBlockCache {
                 }
                 // Conditionally prune only if the entry generation still matches what we observed,
                 // so a stale read can never unlink a freshly repaired replacement (#1667).
-                if let Some(g) = observed_gen {
-                    self.remove_entry_if_gen(key, g);
-                }
+                self.remove_entry_if_gen(key, generation);
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
@@ -337,24 +342,20 @@ impl DiskBlockCache {
 
         if raw.len() < HEADER_LEN || raw[..4] != MAGIC {
             self.read_errors.fetch_add(1, Ordering::Relaxed);
-            if let Some(g) = observed_gen {
-                self.remove_entry_if_gen(key, g);
-            }
+            self.remove_entry_if_gen(key, generation);
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let expected_crc = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
         if crc32fast::hash(&raw[HEADER_LEN..]) != expected_crc {
             self.read_errors.fetch_add(1, Ordering::Relaxed);
-            if let Some(g) = observed_gen {
-                self.remove_entry_if_gen(key, g);
-            }
+            self.remove_entry_if_gen(key, generation);
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         }
 
         self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(Bytes::from(raw).slice(HEADER_LEN..))
+        Some((Bytes::from(raw).slice(HEADER_LEN..), generation))
     }
 
     /// Remove all cached block files on disk and clear the in-memory index.
@@ -379,9 +380,15 @@ impl DiskBlockCache {
     /// Async wrapper: checks the in-memory index synchronously first (zero blocking-pool hops on
     /// misses), and only dispatches to `spawn_blocking` when a cached file actually exists.
     pub async fn get(self: &Arc<Self>, uri: &str, ifd_idx: u16, tile_idx: u32) -> Option<Bytes> {
+        self.get_with_gen(uri, ifd_idx, tile_idx).await.map(|(bytes, _)| bytes)
+    }
+
+    pub(crate) async fn get_with_gen(
+        self: &Arc<Self>, uri: &str, ifd_idx: u16, tile_idx: u32,
+    ) -> Option<(Bytes, u32)> {
         let (key, path) = self.lookup_path(uri, ifd_idx, tile_idx)?;
         let c = self.clone();
-        tokio::task::spawn_blocking(move || c.read_verified_sync(key, &path))
+        tokio::task::spawn_blocking(move || c.read_verified_with_gen(key, &path))
             .await
             .ok()
             .flatten()
@@ -541,7 +548,7 @@ impl DiskBlockCache {
         }
     }
 
-    fn remove_entry_if_gen(&self, key: [u8; 16], expected_gen: u32) {
+    pub(crate) fn remove_entry_if_gen(&self, key: [u8; 16], expected_gen: u32) {
         let _kguard = self.key_lock(&key);
         if let Some((_, entry)) = self
             .entries
