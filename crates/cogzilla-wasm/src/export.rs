@@ -519,18 +519,6 @@ fn encode_geotiff_buffer(
     Ok(encode_raster_buffer(buf, &plan).map_err(WasmError::from)?.bytes)
 }
 
-fn build_derived_raw_f32_plan(
-    render: &RenderOptions,
-    band_count: u16,
-    asset_count: usize,
-) -> Result<RenderPlan, WasmError> {
-    let mut plan =
-        build_render_plan(render, band_count, asset_count).map_err(WasmError::bad_request)?;
-    plan.format = TilerOutputFormat::Raster(OutputFormat::RawF32);
-    plan.return_mask = false;
-    Ok(plan)
-}
-
 fn build_crop_read_opts(req: &CogExportRequest, cog: &OpenedCog, resample: ResampleMode) -> ReadOpts {
     ReadOpts {
         bands: BandSelection::Indices(resolve_export_bands(req, cog)),
@@ -718,15 +706,22 @@ fn encode_derived_raw_f32_cog(
     encode_geotiff_buffer(&buf, gt_opts, include_mask.unwrap_or(has_masked))
 }
 
-fn finish_derived_export(
-    raw_f32: &[u8],
+async fn render_derived_export(
+    reader: &impl DatasetReader,
     geobox: GeoBox,
-    include_mask: Option<bool>,
+    req: &CogExportRequest,
+    band_count: u16,
+    asset_count: usize,
     gt_opts: GeoTiffWriteOptions,
     on_progress: &mut impl FnMut(&'static str, f32),
 ) -> Result<Bytes, WasmError> {
+    let mut plan =
+        build_render_plan(&req.render, band_count, asset_count).map_err(WasmError::bad_request)?;
+    plan.format = TilerOutputFormat::Raster(OutputFormat::RawF32);
+    plan.return_mask = false;
+    let raw = reader.render(&geobox, &plan).await.map_err(WasmError::from)?;
     on_progress("encoding", 0.85);
-    let bytes = encode_derived_raw_f32_cog(raw_f32, geobox, include_mask, gt_opts)?;
+    let bytes = encode_derived_raw_f32_cog(&raw.bytes, geobox, req.include_mask, gt_opts)?;
     on_progress("done", 1.0);
     Ok(bytes)
 }
@@ -786,13 +781,8 @@ impl WasmEngine {
             on_progress("reading", 0.45);
             let mosaic = self.build_mosaic_reader(&resolved_urls, &opened_cogs, method);
             if is_derived_product(&req.render) {
-                let plan = build_derived_raw_f32_plan(
-                    &req.render,
-                    primary.index.full_res().samples_per_pixel,
-                    1,
-                )?;
-                let raw = mosaic.render(&geobox, &plan).await.map_err(WasmError::from)?;
-                return finish_derived_export(&raw.bytes, geobox, req.include_mask, gt_opts, &mut on_progress);
+                let bands = primary.index.full_res().samples_per_pixel;
+                return render_derived_export(&mosaic, geobox, req, bands, 1, gt_opts, &mut on_progress).await;
             }
 
             let read_opts = build_crop_read_opts(req, primary, resample);
@@ -816,16 +806,10 @@ impl WasmEngine {
             let geobox = resolve_export_geobox(primary, req)?;
 
             on_progress("reading", 0.45);
-            let plan = build_derived_raw_f32_plan(
-                &req.render,
-                primary.index.full_res().samples_per_pixel,
-                cogs.len(),
-            )?;
-            let raw = MultiCogReader::new(Arc::clone(&self.ctx), cogs)
-                .render(&geobox, &plan)
-                .await
-                .map_err(WasmError::from)?;
-            return finish_derived_export(&raw.bytes, geobox, req.include_mask, gt_opts, &mut on_progress);
+            let bands = primary.index.full_res().samples_per_pixel;
+            let asset_count = cogs.len();
+            let reader = MultiCogReader::new(Arc::clone(&self.ctx), cogs);
+            return render_derived_export(&reader, geobox, req, bands, asset_count, gt_opts, &mut on_progress).await;
         }
 
         // 3. Single-COG path: plain crop (preserving native dtype) vs derived calculation.
@@ -837,9 +821,8 @@ impl WasmEngine {
 
         on_progress("reading", 0.45);
         if is_derived_product(&req.render) {
-            let plan = build_derived_raw_f32_plan(&req.render, reader.info().band_count, 1)?;
-            let raw = reader.render(&geobox, &plan).await.map_err(WasmError::from)?;
-            return finish_derived_export(&raw.bytes, geobox, req.include_mask, gt_opts, &mut on_progress);
+            let bands = reader.info().band_count;
+            return render_derived_export(&reader, geobox, req, bands, 1, gt_opts, &mut on_progress).await;
         }
 
         // Plain crop: read RasterBuffer and encode preserving native SampleType (when not unscaled).

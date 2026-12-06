@@ -217,8 +217,12 @@ fn parse_iso8601_timestamp(raw: &str) -> Result<ParsedIsoTimestamp, String> {
 }
 
 /// Resolve the index of the most recent coordinate on a strictly monotonic ascending or descending
-/// numeric coordinate axis.
-fn resolve_latest_ord_index<T: Ord>(dim: &str, vals: &[T]) -> Result<usize, WasmError> {
+/// coordinate axis using `cmp`.
+fn resolve_latest_by<T>(
+    dim: &str,
+    vals: &[T],
+    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Result<usize, WasmError> {
     if vals.is_empty() {
         return Err(WasmError::bad_request(format!(
             "coordinate '{dim}' is empty"
@@ -227,10 +231,10 @@ fn resolve_latest_ord_index<T: Ord>(dim: &str, vals: &[T]) -> Result<usize, Wasm
     if vals.len() == 1 {
         return Ok(0);
     }
-    if vals.windows(2).all(|w| w[0] < w[1]) {
+    if vals.windows(2).all(|w| cmp(&w[0], &w[1]).is_lt()) {
         return Ok(vals.len() - 1);
     }
-    if vals.windows(2).all(|w| w[0] > w[1]) {
+    if vals.windows(2).all(|w| cmp(&w[0], &w[1]).is_gt()) {
         return Ok(0);
     }
     Err(WasmError::bad_request(format!(
@@ -238,29 +242,19 @@ fn resolve_latest_ord_index<T: Ord>(dim: &str, vals: &[T]) -> Result<usize, Wasm
     )))
 }
 
+fn resolve_latest_ord_index<T: Ord>(dim: &str, vals: &[T]) -> Result<usize, WasmError> {
+    resolve_latest_by(dim, vals, T::cmp)
+}
+
 fn resolve_latest_numeric_index(dim: &str, nums: &[f64]) -> Result<usize, WasmError> {
-    if nums.is_empty() {
-        return Err(WasmError::bad_request(format!(
-            "coordinate '{dim}' is empty"
-        )));
-    }
     if nums.iter().any(|v| !v.is_finite()) {
         return Err(WasmError::bad_request(format!(
             "coordinate '{dim}' contains non-finite values; cannot resolve 'latest'"
         )));
     }
-    if nums.len() == 1 {
-        return Ok(0);
-    }
-    if nums.windows(2).all(|w| w[0] < w[1]) {
-        return Ok(nums.len() - 1);
-    }
-    if nums.windows(2).all(|w| w[0] > w[1]) {
-        return Ok(0);
-    }
-    Err(WasmError::bad_request(format!(
-        "coordinate '{dim}' is not strictly monotonic; cannot resolve 'latest' unambiguously"
-    )))
+    resolve_latest_by(dim, nums, |a, b| {
+        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+    })
 }
 
 /// Resolve the index of the most recent coordinate on a strictly monotonic ascending or descending
@@ -287,18 +281,7 @@ fn resolve_latest_string_index(dim: &str, strs: &[String]) -> Result<usize, Wasm
             "coordinate '{dim}' mixes timezone-aware and naive timestamps; cannot resolve 'latest' unambiguously"
         )));
     }
-    if parsed.len() == 1 {
-        return Ok(0);
-    }
-    if parsed.windows(2).all(|w| w[0].nanos_utc < w[1].nanos_utc) {
-        return Ok(parsed.len() - 1);
-    }
-    if parsed.windows(2).all(|w| w[0].nanos_utc > w[1].nanos_utc) {
-        return Ok(0);
-    }
-    Err(WasmError::bad_request(format!(
-        "coordinate '{dim}' is not strictly monotonic; cannot resolve 'latest' unambiguously"
-    )))
+    resolve_latest_by(dim, &parsed, |a, b| a.nanos_utc.cmp(&b.nanos_utc))
 }
 
 #[cfg(target_arch = "wasm32")]
