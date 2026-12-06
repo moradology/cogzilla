@@ -690,7 +690,7 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
                 };
                 let fnums: std::borrow::Cow<'_, [f64]> = match &vals {
                     CoordValues::Numeric(nums) => std::borrow::Cow::Borrowed(nums),
-                    _ => std::borrow::Cow::Owned(vals.to_f64_vec().expect("numeric coordinates")),
+                    _ => std::borrow::Cow::Owned(vals.to_f64_vec().unwrap_or_default()),
                 };
                 let pairs: Vec<(usize, f64)> = if let Some(spec) = matching_spec {
                     if spec.values.iter().any(|v| v.contains("..")) {
