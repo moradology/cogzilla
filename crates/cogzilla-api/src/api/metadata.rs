@@ -236,13 +236,13 @@ fn build_zarr_tileset_entry(
         crs: tms.crs_uri,
         bounds: wgs84,
         bbox_crs: CRS84_URI,
-        id: None,
-        tile_matrix_set_id: None,
+        id: Some(tms.id),
+        tile_matrix_set_id: Some(tms.id),
         tile_matrix_set_uri: Some(format!(
             "http://www.opengis.net/def/tilematrixset/OGC/1.0/{}",
             tms.id
         )),
-        access_constraints: None,
+        access_constraints: Some("unclassified"),
         limits,
         links: vec![
             json!({ "href": format!("{origin}/zarr/tiles/{}{qs}", tms.id), "rel": "self", "type": "application/json" }),
@@ -270,9 +270,22 @@ pub fn build_zarr_tileset_json(
     host: &str,
     raw_query: &str,
 ) -> Value {
+    build_zarr_tileset_json_with_zoom(tms, geo, host, raw_query, None, None)
+}
+
+pub(crate) fn build_zarr_tileset_json_with_zoom(
+    tms: &TmsDef,
+    geo: &ZarrGeo,
+    host: &str,
+    raw_query: &str,
+    minzoom_override: Option<u8>,
+    maxzoom_override: Option<u8>,
+) -> Value {
     let origin = normalize_http_origin(host);
     let wgs84 = geo.wgs84_bounds();
-    let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);
+    let (def_min, def_max) = zoom_range_for_zarr_geo(tms, geo);
+    let minz = minzoom_override.unwrap_or(def_min);
+    let maxz = maxzoom_override.unwrap_or(def_max).max(minz);
     let limits: Vec<Value> = (minz..=maxz)
         .filter_map(|z| Some(tile_matrix_limits_json(tms, tms.matrix(z)?, wgs84)))
         .collect();
@@ -320,7 +333,20 @@ pub fn build_zarr_wmts_xml(
     var_name: &str,
     opts: &ZarrWmtsOptions<'_>,
 ) -> String {
-    let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);
+    build_zarr_wmts_xml_with_zoom(tms, geo, var_name, opts, None, None)
+}
+
+pub(crate) fn build_zarr_wmts_xml_with_zoom(
+    tms: &TmsDef,
+    geo: &ZarrGeo,
+    var_name: &str,
+    opts: &ZarrWmtsOptions<'_>,
+    minzoom_override: Option<u8>,
+    maxzoom_override: Option<u8>,
+) -> String {
+    let (def_min, def_max) = zoom_range_for_zarr_geo(tms, geo);
+    let minz = minzoom_override.unwrap_or(def_min);
+    let maxz = maxzoom_override.unwrap_or(def_max).max(minz);
     let tile_q = filter_tile_template_query(opts.raw_query);
     build_wmts_capabilities(
         tms.id,
