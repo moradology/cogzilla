@@ -197,16 +197,23 @@ pub struct ArrayMeta {
 pub struct UnreadableArray {
     pub field: &'static str,
     pub detail: String,
-    /// When set, the array is unreadable because its data type is unsupported, and
-    /// [`ArrayMeta::require_readable`] returns [`ZarrError::UnsupportedSampleType`].
-    pub unsupported_dtype: Option<String>,
-    /// When set, the array names a codec id this build does not implement, and
-    /// [`ArrayMeta::require_readable`] returns [`ZarrError::UnsupportedCodecId`].
-    pub unsupported_codec: Option<String>,
-    /// When set, the array uses an unsupported Zarr layout or encoding feature (such as a
-    /// non-`regular` `chunk_grid.name` or a custom `chunk_key_encoding.name`), and
-    /// [`ArrayMeta::require_readable`] returns [`ZarrError::UnsupportedOperation`].
-    pub unsupported_operation: Option<String>,
+    pub cause: UnreadableCause,
+}
+
+/// Classifies the failure reported by [`ArrayMeta::require_readable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnreadableCause {
+    BadField,
+    UnsupportedDtype(String),
+    UnsupportedCodec(String),
+    UnsupportedOperation,
+}
+
+fn note_unreadable(
+    unreadable: &mut Option<Box<UnreadableArray>>,
+    reason: impl FnOnce() -> UnreadableArray,
+) {
+    unreadable.get_or_insert_with(|| Box::new(reason()));
 }
 
 impl UnreadableArray {
@@ -214,19 +221,18 @@ impl UnreadableArray {
         Self {
             field,
             detail,
-            unsupported_dtype: None,
-            unsupported_codec: None,
-            unsupported_operation: None,
+            cause: UnreadableCause::BadField,
         }
     }
 
     fn unsupported_codec(field: &'static str, codec: String) -> Self {
         Self {
             field,
-            detail: format!("unsupported codec id {codec} (accepted ids: {})", V2_CODEC_IDS.join(", ")),
-            unsupported_dtype: None,
-            unsupported_codec: Some(codec),
-            unsupported_operation: None,
+            detail: format!(
+                "unsupported codec id {codec} (accepted ids: {})",
+                V2_CODEC_IDS.join(", ")
+            ),
+            cause: UnreadableCause::UnsupportedCodec(codec),
         }
     }
 
@@ -234,19 +240,15 @@ impl UnreadableArray {
         Self {
             field,
             detail: format!("unsupported data type {dtype_name}"),
-            unsupported_dtype: Some(dtype_name),
-            unsupported_codec: None,
-            unsupported_operation: None,
+            cause: UnreadableCause::UnsupportedDtype(dtype_name),
         }
     }
 
     fn unsupported_operation(field: &'static str, detail: String) -> Self {
         Self {
             field,
-            detail: detail.clone(),
-            unsupported_dtype: None,
-            unsupported_codec: None,
-            unsupported_operation: Some(detail),
+            detail,
+            cause: UnreadableCause::UnsupportedOperation,
         }
     }
 }
@@ -275,26 +277,23 @@ impl ArrayMeta {
     pub fn require_readable(&self) -> Result<(), ZarrError> {
         match self.unreadable.as_deref() {
             None => Ok(()),
-            Some(why) => {
-                if let Some(dtype_name) = &why.unsupported_dtype {
-                    Err(ZarrError::UnsupportedSampleType(dtype_name.clone()))
-                } else if let Some(codec) = &why.unsupported_codec {
-                    Err(ZarrError::UnsupportedCodecId {
-                        field: why.field,
-                        codec: codec.clone(),
-                        supported: V2_CODEC_IDS.join(", "),
-                    })
-                } else if let Some(detail) = &why.unsupported_operation {
-                    Err(ZarrError::UnsupportedOperation {
-                        detail: detail.clone(),
-                    })
-                } else {
-                    Err(ZarrError::BadField {
-                        field: why.field,
-                        detail: why.detail.clone(),
-                    })
+            Some(why) => Err(match &why.cause {
+                UnreadableCause::BadField => ZarrError::BadField {
+                    field: why.field,
+                    detail: why.detail.clone(),
+                },
+                UnreadableCause::UnsupportedDtype(name) => {
+                    ZarrError::UnsupportedSampleType(name.clone())
                 }
-            }
+                UnreadableCause::UnsupportedCodec(codec) => ZarrError::UnsupportedCodecId {
+                    field: why.field,
+                    codec: codec.clone(),
+                    supported: V2_CODEC_IDS.join(", "),
+                },
+                UnreadableCause::UnsupportedOperation => ZarrError::UnsupportedOperation {
+                    detail: why.detail.clone(),
+                },
+            }),
         }
     }
 
@@ -348,17 +347,18 @@ impl ArrayMeta {
                 });
             }
         };
-        let (mut codecs, bytes_index, mut unreadable) = parse_v2_codecs(v)?;
+        let (mut codecs, bytes_index, codec_error) = parse_v2_codecs(v)?;
+        let mut unreadable = None;
 
         let dtype_val = v
             .get("dtype")
             .ok_or(ZarrError::MissingField { field: "dtype" })?;
-        let (dtype, string_dtype, endianness, has_unsupported_dtype) = match dtype_val {
+        let (dtype, string_dtype, endianness) = match dtype_val {
             Value::Array(_) => {
-                unreadable.get_or_insert_with(|| {
+                note_unreadable(&mut unreadable, || {
                     UnreadableArray::unsupported_dtype("dtype", dtype_val.to_string())
                 });
-                (SampleType::Uint8, None, Endianness::Little, true)
+                (SampleType::Uint8, None, Endianness::Little)
             }
             Value::String(dtype_str) => match parse_v2_string_dtype(dtype_str, &codecs) {
                 Ok(Some(sd)) => {
@@ -366,20 +366,21 @@ impl ArrayMeta {
                         StringDtype::FixedUtf32 { endianness, .. } => *endianness,
                         _ => Endianness::Little,
                     };
-                    (SampleType::Uint8, Some(sd), end, false)
+                    (SampleType::Uint8, Some(sd), end)
                 }
                 Err(ZarrError::UnsupportedSampleType(name)) => {
-                    unreadable
-                        .get_or_insert_with(|| UnreadableArray::unsupported_dtype("dtype", name));
-                    (SampleType::Uint8, None, Endianness::Little, true)
+                    note_unreadable(&mut unreadable, || {
+                        UnreadableArray::unsupported_dtype("dtype", name)
+                    });
+                    (SampleType::Uint8, None, Endianness::Little)
                 }
                 Err(other) => return Err(other),
                 Ok(None) => match parse_v2_dtype(dtype_str) {
                     Err(ZarrError::UnsupportedSampleType(name)) => {
-                        unreadable.get_or_insert_with(|| {
+                        note_unreadable(&mut unreadable, || {
                             UnreadableArray::unsupported_dtype("dtype", name)
                         });
-                        (SampleType::Uint8, None, Endianness::Little, true)
+                        (SampleType::Uint8, None, Endianness::Little)
                     }
                     Err(other) => return Err(other),
                     Ok((dt, end)) => {
@@ -402,8 +403,8 @@ impl ArrayMeta {
                             }
                         }
                         // An unreadable chain is kept as the store states it: there is nothing to convert.
-                        let bytes_index = bytes_index.filter(|_| unreadable.is_none());
-                        let order_f = order_f && unreadable.is_none();
+                        let bytes_index = bytes_index.filter(|_| codec_error.is_none());
+                        let order_f = order_f && codec_error.is_none();
                         if let Some(index) = bytes_index {
                             // The serialized dtype is the one the last array-to-array codec encodes to.
                             // When that codec declares an explicit byte order (even if the array dtype is
@@ -460,7 +461,7 @@ impl ArrayMeta {
                                 },
                             );
                         }
-                        (dt, None, end, false)
+                        (dt, None, end)
                     }
                 },
             },
@@ -491,7 +492,7 @@ impl ArrayMeta {
             _ => None,
         };
 
-        ArrayMeta {
+        let mut meta = ArrayMeta {
             version: ZarrVersion::V2,
             shape,
             chunk_shape,
@@ -504,10 +505,13 @@ impl ArrayMeta {
             chunk_key: ChunkKeyEncoding::V2 { separator },
             dimension_names,
             attributes,
-            unreadable: unreadable.map(Box::new),
+            unreadable,
             cf_unsigned: false,
         }
-        .finalize_cf(has_unsupported_dtype, v.get("fill_value"))
+        .finalize_cf(v.get("fill_value"))?;
+        // CF needs the actual dtype failure, even when an earlier codec error wins for reads.
+        meta.unreadable = codec_error.or(meta.unreadable);
+        Ok(meta)
     }
 
     /// Parse a v3 array from its `zarr.json`.
@@ -538,34 +542,34 @@ impl ArrayMeta {
             .get("data_type")
             .ok_or(ZarrError::MissingField { field: "data_type" })?;
         let mut unreadable = None;
-        let (dtype, string_dtype, has_unsupported_dtype) = match dtype_val {
+        let (dtype, string_dtype) = match dtype_val {
             Value::String(raw_dtype) => {
                 if raw_dtype == "string" {
-                    (SampleType::Uint8, Some(StringDtype::VlenUtf8), false)
+                    (SampleType::Uint8, Some(StringDtype::VlenUtf8))
                 } else {
                     match parse_v3_dtype(raw_dtype) {
-                        Ok(dt) => (dt, None, false),
+                        Ok(dt) => (dt, None),
                         Err(ZarrError::UnsupportedSampleType(name)) => {
-                            unreadable =
-                                Some(UnreadableArray::unsupported_dtype("data_type", name));
-                            (SampleType::Uint8, None, true)
+                            note_unreadable(&mut unreadable, || {
+                                UnreadableArray::unsupported_dtype("data_type", name)
+                            });
+                            (SampleType::Uint8, None)
                         }
                         Err(other) => return Err(other),
                     }
                 }
             }
             Value::Object(obj) => {
-                let name = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or(ZarrError::MissingField {
-                        field: "data_type.name",
-                    })?;
-                unreadable = Some(UnreadableArray::unsupported_dtype(
-                    "data_type",
-                    name.to_string(),
-                ));
-                (SampleType::Uint8, None, true)
+                let name =
+                    obj.get("name")
+                        .and_then(Value::as_str)
+                        .ok_or(ZarrError::MissingField {
+                            field: "data_type.name",
+                        })?;
+                note_unreadable(&mut unreadable, || {
+                    UnreadableArray::unsupported_dtype("data_type", name.to_string())
+                });
+                (SampleType::Uint8, None)
             }
             other => {
                 return Err(ZarrError::BadField {
@@ -603,7 +607,7 @@ impl ArrayMeta {
             validate_shape_and_chunks(&shape, &cs)?;
             cs
         } else {
-            unreadable.get_or_insert_with(|| {
+            note_unreadable(&mut unreadable, || {
                 UnreadableArray::unsupported_operation(
                     "chunk_grid.name",
                     format!(
@@ -624,8 +628,7 @@ impl ArrayMeta {
             }
         }
         // v3 states byte order in the `bytes` codec rather than in the dtype.
-        let require_bytes_endian =
-            !has_unsupported_dtype && string_dtype.is_none() && dtype.bytes_per_sample() > 1;
+        let require_bytes_endian = string_dtype.is_none() && dtype.bytes_per_sample() > 1;
         let mut endianness = Endianness::Little;
         let mut seen_bytes_endian = false;
         for c in &codecs {
@@ -667,7 +670,7 @@ impl ArrayMeta {
                         separator: parse_v3_separator(enc, '/')?,
                     },
                     other => {
-                        unreadable.get_or_insert_with(|| {
+                        note_unreadable(&mut unreadable, || {
                             UnreadableArray::unsupported_operation(
                                 "chunk_key_encoding.name",
                                 format!(
@@ -735,18 +738,14 @@ impl ArrayMeta {
             chunk_key,
             dimension_names,
             attributes,
-            unreadable: unreadable.map(Box::new),
+            unreadable,
             cf_unsigned: false,
         }
-        .finalize_cf(has_unsupported_dtype, v.get("fill_value"))
+        .finalize_cf(v.get("fill_value"))
     }
 
-    fn finalize_cf(
-        mut self,
-        has_unsupported_dtype: bool,
-        raw_fill_value: Option<&Value>,
-    ) -> Result<Self, ZarrError> {
-        if !has_unsupported_dtype {
+    fn finalize_cf(mut self, raw_fill_value: Option<&Value>) -> Result<Self, ZarrError> {
+        if self.unsupported_dtype().is_none() {
             let cf_u = parse_cf_unsigned(&self.attributes)?;
             let (dt, unsigned) = apply_cf_unsigned(self.dtype, self.string_dtype.as_ref(), cf_u)?;
             self.dtype = dt;
@@ -755,7 +754,7 @@ impl ArrayMeta {
                 if let Err(why) =
                     validate_cf_fill_attrs(&self.attributes, self.dtype, self.endianness)
                 {
-                    self.unreadable.get_or_insert_with(|| Box::new(why));
+                    note_unreadable(&mut self.unreadable, || why);
                 }
                 if let Some(fv) = raw_fill_value {
                     self.fill_value_typed = decode_storage_fill_value(
@@ -866,14 +865,17 @@ impl ArrayMeta {
         })
     }
 
+    fn unsupported_dtype(&self) -> Option<&str> {
+        match &self.unreadable.as_deref()?.cause {
+            UnreadableCause::UnsupportedDtype(name) => Some(name),
+            _ => None,
+        }
+    }
+
     /// Human-readable dtype string (preserves `"|S8"`, `"<U12"`, `"string"` on string arrays,
     /// and the unsupported dtype name on unreadable arrays).
     pub fn dtype_label(&self) -> String {
-        if let Some(dtype_name) = self
-            .unreadable
-            .as_ref()
-            .and_then(|u| u.unsupported_dtype.as_deref())
-        {
+        if let Some(dtype_name) = self.unsupported_dtype() {
             return dtype_name.to_string();
         }
         match &self.string_dtype {
@@ -1054,7 +1056,7 @@ enum V2CodecKind {
     ByteToByte,
 }
 
-type ParsedV2Codecs = (Vec<CodecSpec>, Option<usize>, Option<UnreadableArray>);
+type ParsedV2Codecs = (Vec<CodecSpec>, Option<usize>, Option<Box<UnreadableArray>>);
 
 /// The v2 `filters` then `compressor` as one chain, the index at which the `bytes` codec belongs
 /// (`None` when an array-to-bytes codec is already there), and the first reason the chain cannot
@@ -1086,7 +1088,7 @@ fn parse_v2_codecs(v: &Value) -> Result<ParsedV2Codecs, ZarrError> {
         let codec = match CodecSpec::from_v2(value, field)? {
             Ok(codec) => codec,
             Err((codec, why)) => {
-                unreadable.get_or_insert(why);
+                note_unreadable(&mut unreadable, || why);
                 codecs.push(codec);
                 continue;
             }
@@ -1099,7 +1101,7 @@ fn parse_v2_codecs(v: &Value) -> Result<ParsedV2Codecs, ZarrError> {
             _ => V2CodecKind::ByteToByte,
         };
         if kind < last_kind || (kind == last_kind && kind == V2CodecKind::ArrayToBytes) {
-            unreadable.get_or_insert_with(|| {
+            note_unreadable(&mut unreadable, || {
                 UnreadableArray::bad_field(field, format!("codec {:?} is out of order", codec.name))
             });
         }
