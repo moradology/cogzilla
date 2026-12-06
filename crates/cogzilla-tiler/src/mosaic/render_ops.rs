@@ -365,6 +365,21 @@ async fn sample_wide_last_band_scene<S: CogBlockStore>(
     if base.out_w > 4096 || base.out_h > 4096 {
         return Err(TilerError::BadRequest("last-band score grid exceeds the sampler dimensions".into()));
     }
+    // Native sampling holds coordinate maps, typed samples and encoded planes at once.
+    let working_bytes = pixels.saturating_mul(
+        2 * size_of::<f64>()
+            + bands_to_sample.len() * (size_of::<Option<u64>>() + size_of::<f64>())
+            + size_of::<Option<LastBandScore>>(),
+    ) as u64;
+    let _bulk = (pixels > crate::context::BULK_EXPORT_PIXEL_THRESHOLD as usize)
+        .then(|| tiler.try_acquire_bulk_export_permit(working_bytes))
+        .transpose()?;
+    let _lease = (working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD)
+        .then(|| tiler.working_mem.try_acquire_at(
+            cogzilla_raster::WorkingMemorySite::BboxRender,
+            working_bytes,
+        ))
+        .transpose()?;
     let ortho = OrthoOptions::default();
     let req = ExactF64RenderRequest {
         bbox: base.bbox,
