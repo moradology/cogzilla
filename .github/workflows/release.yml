@@ -12,6 +12,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -22,8 +23,27 @@ env:
   IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
+  # Gate releases on a green CI run for the tagged commit (#928).
+  verify-ci:
+    name: Verify CI passed for tagged commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check green CI run for tagged SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          count=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&status=completed&per_page=20" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')
+          echo "Completed successful CI runs for ${GITHUB_SHA}: ${count}"
+          if [ "${count:-0}" -lt 1 ]; then
+            echo "::error::Refusing to release ${GITHUB_SHA}: no successful CI workflow run found for this commit."
+            exit 1
+          fi
+
   binaries:
     name: Binary (${{ matrix.target }})
+    needs: verify-ci
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -105,6 +125,7 @@ jobs:
 
   image:
     name: Image (${{ matrix.platform }})
+    needs: verify-ci
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
