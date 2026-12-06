@@ -162,29 +162,54 @@ fn exact_fill_pat8(out: &mut [u8], pat8: u64) {
     }
 }
 
-/// Fast-loop small-offset match copier (`offset < 16`, >= 64 bytes slack after `op + length`).
+/// Copy an overlapping match via doubling copies from `op - offset`.
 #[inline(always)]
-fn copy_small_offset_fast(dst: &mut [u8], op: usize, offset: usize, length: usize) {
+fn copy_overlap_doubling(dst: &mut [u8], op: usize, offset: usize, length: usize) {
+    let mut copied = offset.min(length);
+    {
+        let (left, right) = dst.split_at_mut(op);
+        let src_start = op - offset;
+        right[..copied].copy_from_slice(&left[src_start..src_start + copied]);
+    }
+    while copied < length {
+        let step = copied.min(length - copied);
+        let (left, right) = dst.split_at_mut(op + copied);
+        right[..step].copy_from_slice(&left[op..op + step]);
+        copied += step;
+    }
+}
+
+/// Fill `dst[op..]` with repeated 8-byte pattern `p8` using either padded wild writes
+/// (`WILD = true`, >= 64 bytes slack) or exact length (`WILD = false`).
+#[inline(always)]
+fn fill_pat8<const WILD: bool>(dst: &mut [u8], op: usize, length: usize, p8: u64) {
+    if WILD {
+        if length <= 16 {
+            wild_fill_pat8_16(dst, op, p8);
+        } else {
+            wild_fill_pat8_32(dst, op, length, p8);
+        }
+    } else {
+        exact_fill_pat8(&mut dst[op..op + length], p8);
+    }
+}
+
+/// Small-offset match copier (`1 <= offset < 16`).
+/// When `WILD = true`, assumes >= 64 bytes slack after `op + length` for padded/wild writes.
+#[inline(always)]
+fn copy_small_offset<const WILD: bool>(dst: &mut [u8], op: usize, offset: usize, length: usize) {
     match offset {
         2 => {
             let Some(p) = dst.get(op - 2..op) else { return };
             let p2 = u16::from_ne_bytes([p[0], p[1]]) as u64;
             let p8 = p2.wrapping_mul(0x0001_0001_0001_0001u64);
-            if length <= 16 {
-                wild_fill_pat8_16(dst, op, p8);
-            } else {
-                wild_fill_pat8_32(dst, op, length, p8);
-            }
+            fill_pat8::<WILD>(dst, op, length, p8);
         }
         1 => {
             let b = dst[op - 1];
             if length < 1024 {
                 let p8 = (b as u64).wrapping_mul(0x0101_0101_0101_0101u64);
-                if length <= 16 {
-                    wild_fill_pat8_16(dst, op, p8);
-                } else {
-                    wild_fill_pat8_32(dst, op, length, p8);
-                }
+                fill_pat8::<WILD>(dst, op, length, p8);
             } else {
                 dst[op..op + length].fill(b);
             }
@@ -192,24 +217,12 @@ fn copy_small_offset_fast(dst: &mut [u8], op: usize, offset: usize, length: usiz
         4 => {
             let Some(p) = dst.get(op - 4..op) else { return };
             let p4 = u32::from_ne_bytes([p[0], p[1], p[2], p[3]]) as u64;
-            let p8 = p4 | (p4 << 32);
-            if length <= 16 {
-                wild_fill_pat8_16(dst, op, p8);
-            } else {
-                wild_fill_pat8_32(dst, op, length, p8);
-            }
+            fill_pat8::<WILD>(dst, op, length, p4 | (p4 << 32));
         }
         8 => {
             let Some(p) = dst.get(op - 8..op) else { return };
             let p8 = u64::from_ne_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
-            if length <= 16 {
-                wild_fill_pat8_16(dst, op, p8);
-            } else {
-                wild_fill_pat8_32(dst, op, length, p8);
-            }
-        }
-        0 => {
-            dst[op..op + length].fill(0);
+            fill_pat8::<WILD>(dst, op, length, p8);
         }
         3 => {
             // 3 register words = 24 bytes (8 copies of the 3-byte period), ZERO stack array!
@@ -218,93 +231,30 @@ fn copy_small_offset_fast(dst: &mut [u8], op: usize, offset: usize, length: usiz
             let w0 = [b0, b1, b2, b0, b1, b2, b0, b1];
             let w1 = [b2, b0, b1, b2, b0, b1, b2, b0];
             let w2 = [b1, b2, b0, b1, b2, b0, b1, b2];
-            let padded = length.div_ceil(24) * 24;
-            if let Some(out) = dst.get_mut(op..op + padded) {
-                let (chunks, _) = out.as_chunks_mut::<24>();
+            if WILD {
+                let padded = length.div_ceil(24) * 24;
+                if let Some(out) = dst.get_mut(op..op + padded) {
+                    let (chunks, _) = out.as_chunks_mut::<24>();
+                    for c in chunks {
+                        c[0..8].copy_from_slice(&w0);
+                        c[8..16].copy_from_slice(&w1);
+                        c[16..24].copy_from_slice(&w2);
+                    }
+                }
+            } else {
+                let (chunks, rem) = dst[op..op + length].as_chunks_mut::<24>();
                 for c in chunks {
                     c[0..8].copy_from_slice(&w0);
                     c[8..16].copy_from_slice(&w1);
                     c[16..24].copy_from_slice(&w2);
                 }
+                let pat = [b0, b1, b2];
+                for (i, d) in rem.iter_mut().enumerate() {
+                    *d = pat[i % 3];
+                }
             }
         }
-        _ => {
-            copy_small_offset_exact(dst, op, offset, length);
-        }
-    }
-}
-
-/// Exact-length small-offset match copier (tail path without slack).
-#[inline(always)]
-fn copy_small_offset_exact(dst: &mut [u8], op: usize, offset: usize, length: usize) {
-    let end = op + length;
-    match offset {
-        0 => {
-            dst[op..end].fill(0);
-        }
-        1 => {
-            let b = dst[op - 1];
-            if length < 1024 {
-                let p8 = (b as u64).wrapping_mul(0x0101_0101_0101_0101u64);
-                exact_fill_pat8(&mut dst[op..end], p8);
-            } else {
-                dst[op..end].fill(b);
-            }
-        }
-        2 => {
-            let p2 = u16::from_ne_bytes([dst[op - 2], dst[op - 1]]) as u64;
-            let p8 = p2.wrapping_mul(0x0001_0001_0001_0001u64);
-            exact_fill_pat8(&mut dst[op..end], p8);
-        }
-        4 => {
-            let p4 = u32::from_ne_bytes([dst[op - 4], dst[op - 3], dst[op - 2], dst[op - 1]]) as u64;
-            let p8 = p4 | (p4 << 32);
-            exact_fill_pat8(&mut dst[op..end], p8);
-        }
-        8 => {
-            let p8 = u64::from_ne_bytes([
-                dst[op - 8],
-                dst[op - 7],
-                dst[op - 6],
-                dst[op - 5],
-                dst[op - 4],
-                dst[op - 3],
-                dst[op - 2],
-                dst[op - 1],
-            ]);
-            exact_fill_pat8(&mut dst[op..end], p8);
-        }
-        3 => {
-            let (b0, b1, b2) = (dst[op - 3], dst[op - 2], dst[op - 1]);
-            let w0 = [b0, b1, b2, b0, b1, b2, b0, b1];
-            let w1 = [b2, b0, b1, b2, b0, b1, b2, b0];
-            let w2 = [b1, b2, b0, b1, b2, b0, b1, b2];
-            let out = &mut dst[op..end];
-            let (chunks, rem) = out.as_chunks_mut::<24>();
-            for c in chunks {
-                c[0..8].copy_from_slice(&w0);
-                c[8..16].copy_from_slice(&w1);
-                c[16..24].copy_from_slice(&w2);
-            }
-            let pat = [b0, b1, b2];
-            for (i, d) in rem.iter_mut().enumerate() {
-                *d = pat[i % 3];
-            }
-        }
-        _ => {
-            let mut copied = offset.min(length);
-            {
-                let (left, right) = dst.split_at_mut(op);
-                let src_start = op - offset;
-                right[..copied].copy_from_slice(&left[src_start..src_start + copied]);
-            }
-            while copied < length {
-                let step = copied.min(length - copied);
-                let (left, right) = dst.split_at_mut(op + copied);
-                right[..step].copy_from_slice(&left[op..op + step]);
-                copied += step;
-            }
-        }
+        _ => copy_overlap_doubling(dst, op, offset, length),
     }
 }
 
@@ -356,7 +306,7 @@ fn copy_short_match_18(dst: &mut [u8], op: usize, offset: usize) {
 #[inline(always)]
 fn copy_match_fastloop(dst: &mut [u8], op: usize, offset: usize, length: usize) {
     if offset < 16 {
-        copy_small_offset_fast(dst, op, offset, length);
+        copy_small_offset::<true>(dst, op, offset, length);
         return;
     }
     let match_pos = op - offset;
@@ -412,24 +362,14 @@ fn copy_match_fastloop(dst: &mut [u8], op: usize, offset: usize, length: usize) 
         tail[..length].copy_from_slice(&history[match_pos..match_pos + length]);
         return;
     }
-    let mut copied = offset;
-    {
-        let (history, tail) = dst.split_at_mut(op);
-        tail[..offset].copy_from_slice(&history[match_pos..match_pos + offset]);
-    }
-    while copied < length {
-        let step = copied.min(length - copied);
-        let (left, right) = dst.split_at_mut(op + copied);
-        right[..step].copy_from_slice(&left[op..op + step]);
-        copied += step;
-    }
+    copy_overlap_doubling(dst, op, offset, length);
 }
 
 /// Exact-length match copier (safe tail path).
 #[inline(always)]
 fn copy_match_general(dst: &mut [u8], op: usize, offset: usize, length: usize) {
     if offset < 16 {
-        copy_small_offset_exact(dst, op, offset, length);
+        copy_small_offset::<false>(dst, op, offset, length);
         return;
     }
     if offset >= length {
@@ -438,18 +378,7 @@ fn copy_match_general(dst: &mut [u8], op: usize, offset: usize, length: usize) {
         tail[..length].copy_from_slice(&history[src_start..src_start + length]);
         return;
     }
-    let mut copied = offset;
-    {
-        let (history, tail) = dst.split_at_mut(op);
-        let src_start = op - offset;
-        tail[..offset].copy_from_slice(&history[src_start..src_start + offset]);
-    }
-    while copied < length {
-        let step = copied.min(length - copied);
-        let (left, right) = dst.split_at_mut(op + copied);
-        right[..step].copy_from_slice(&left[op..op + step]);
-        copied += step;
-    }
+    copy_overlap_doubling(dst, op, offset, length);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
