@@ -487,6 +487,66 @@ pub fn reconstruct_predictor3(
 }
 
 /// Reconstruct IEEE 754 `float16` (Predictor 1, Predictor 2, or 2-plane Predictor 3) -> `BandData::F32`.
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_float_pred<Out, Slab, const B: usize>(
+    raw: &mut [u8],
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+    is_floating_point: bool,
+    mut slabs: Vec<Slab>,
+    empty_stat: BandStatAcc<Out>,
+    mut check: impl FnMut(Out) -> (Out, bool),
+    mut from_planes: impl FnMut(&[u8], usize, usize) -> Out,
+    mut decode_int_row: impl FnMut(&[[u8; B]], usize, &mut [Out], &mut BandStatAcc<Out>),
+    to_band: impl Fn(Slab, BandStatAcc<Out>) -> DecodedBand,
+) -> Result<Vec<DecodedBand>, CodecError>
+where
+    Out: Copy + PartialOrd,
+    Slab: std::ops::DerefMut<Target = [Out]>,
+{
+    const { assert!(B == 2 || B == 8) };
+    let (_, samples_per_row, row_bytes) =
+        validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, B)?;
+    let w = tile_w as usize;
+    let h = tile_h as usize;
+    let mut stats = vec![empty_stat; bands_in_tile];
+
+    if is_floating_point {
+        for y in 0..h {
+            let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
+            prefix_sum_scalar(row, bands_in_tile);
+            let row = &*row;
+            // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
+            for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
+                let dst = &mut slab[y * w..(y + 1) * w];
+                let mut s = *stat;
+                for (x, out) in dst.iter_mut().enumerate() {
+                    let (v, is_nd) = check(from_planes(row, samples_per_row, x * bands_in_tile + b));
+                    *out = v;
+                    s.record(v, is_nd);
+                }
+                *stat = s;
+            }
+        }
+    } else {
+        for y in 0..h {
+            let (row, _) = raw[y * row_bytes..(y + 1) * row_bytes].as_chunks::<B>();
+            for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
+                let mut s = *stat;
+                decode_int_row(row, b, &mut slab[y * w..(y + 1) * w], &mut s);
+                *stat = s;
+            }
+        }
+    }
+
+    Ok(slabs
+        .into_iter()
+        .zip(stats)
+        .map(|(slab, stat)| to_band(slab, stat))
+        .collect())
+}
+
 pub fn reconstruct_f16(
     raw: &mut [u8],
     tile_w: u32,
@@ -496,84 +556,49 @@ pub fn reconstruct_f16(
     predictor: crate::Predictor,
     nodata: Option<f32>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let is_floating_point = match predictor {
+    let is_fp = match predictor {
         crate::Predictor::None => {
-            return reconstruct_f16_uncompressed(
-                raw,
-                tile_w,
-                tile_h,
-                bands_in_tile,
-                byte_order,
-                nodata,
-            );
+            return reconstruct_f16_uncompressed(raw, tile_w, tile_h, bands_in_tile, byte_order, nodata);
         }
         crate::Predictor::FloatingPoint => true,
         crate::Predictor::HorizontalInt => false,
     };
-
-    let (pixels, samples_per_row, row_bytes) =
-        validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 2)?;
+    let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 2)?;
     let finite_nodata = nodata.filter(|v| !v.is_nan()).map(quantize_f16_nodata);
-    let w = tile_w as usize;
-    let h = tile_h as usize;
-    let mut slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
+    let slabs = (0..bands_in_tile)
         .map(|_| AlignedF32Slab::new_uninit(pixels))
         .collect();
-    let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
-
-    if is_floating_point {
-        for y in 0..h {
-            let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
-            prefix_sum_scalar(row, bands_in_tile);
-            let (hi, lo) = row.split_at(samples_per_row);
-            // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
-            for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
-                let dst = &mut slab[y * w..(y + 1) * w];
-                let mut s = *stat;
-                for (x, out) in dst.iter_mut().enumerate() {
-                    let idx = x * bands_in_tile + b;
-                    let bits = u16::from_be_bytes([hi[idx], lo[idx]]);
-                    let (v, is_nd) = check_val(f16_to_f32(bits), finite_nodata);
-                    *out = v;
-                    s.record(v, is_nd);
-                }
-                *stat = s;
+    reconstruct_float_pred::<f32, AlignedF32Slab, 2>(
+        raw,
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        is_fp,
+        slabs,
+        BandStatAcc::<f32>::EMPTY,
+        |v| check_val(v, finite_nodata),
+        |row, spr, idx| f16_to_f32(u16::from_be_bytes([row[idx], row[spr + idx]])),
+        |row, b, dst, s| {
+            let mut acc = 0u16;
+            for (x, out) in dst.iter_mut().enumerate() {
+                let bytes = row[x * bands_in_tile + b];
+                let delta = match byte_order {
+                    ByteOrder::Little => u16::from_le_bytes(bytes),
+                    ByteOrder::Big => u16::from_be_bytes(bytes),
+                };
+                acc = acc.wrapping_add(delta);
+                let (v, is_nd) = check_val(f16_to_f32(acc), finite_nodata);
+                *out = v;
+                s.record(v, is_nd);
             }
-        }
-    } else {
-        for y in 0..h {
-            let (row, _) = raw[y * row_bytes..(y + 1) * row_bytes].as_chunks::<2>();
-            // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
-            for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
-                let dst = &mut slab[y * w..(y + 1) * w];
-                let mut s = *stat;
-                let mut acc = 0u16;
-                for (x, out) in dst.iter_mut().enumerate() {
-                    let bytes = row[x * bands_in_tile + b];
-                    let delta = match byte_order {
-                        ByteOrder::Little => u16::from_le_bytes(bytes),
-                        ByteOrder::Big => u16::from_be_bytes(bytes),
-                    };
-                    acc = acc.wrapping_add(delta);
-                    let (v, is_nd) = check_val(f16_to_f32(acc), finite_nodata);
-                    *out = v;
-                    s.record(v, is_nd);
-                }
-                *stat = s;
-            }
-        }
-    }
-
-    Ok(slabs
-        .into_iter()
-        .enumerate()
-        .map(|(b, slab)| DecodedBand {
+        },
+        |slab, stat| DecodedBand {
             data: BandData::F32(slab),
             width: tile_w,
             height: tile_h,
-            stats: stats[b].finalize(),
-        })
-        .collect())
+            stats: stat.finalize(),
+        },
+    )
 }
 
 /// Reconstruct `float64` (Predictor 1, Predictor 2, or 8-plane Predictor 3) -> exact `BandData::F64`.
@@ -586,86 +611,47 @@ pub fn reconstruct_f64(
     predictor: crate::Predictor,
     nodata: Option<f64>,
 ) -> Result<Vec<DecodedBand>, CodecError> {
-    let is_floating_point = match predictor {
+    let is_fp = match predictor {
         crate::Predictor::None => {
-            return reconstruct_f64_uncompressed(
-                raw,
-                tile_w,
-                tile_h,
-                bands_in_tile,
-                byte_order,
-                nodata,
-            );
+            return reconstruct_f64_uncompressed(raw, tile_w, tile_h, bands_in_tile, byte_order, nodata);
         }
         crate::Predictor::FloatingPoint => true,
         crate::Predictor::HorizontalInt => false,
     };
-    let (pixels, samples_per_row, row_bytes) =
-        validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 8)?;
+    let (pixels, _, _) = validate_tile_buf(raw.len(), tile_w, tile_h, bands_in_tile, 8)?;
     let finite_nodata = nodata.filter(|v| !v.is_nan());
-    let w = tile_w as usize;
-    let h = tile_h as usize;
-    let mut slabs: Vec<Vec<f64>> = (0..bands_in_tile)
-        .map(|_| vec![0.0f64; pixels])
-        .collect();
-    let mut stats = vec![BandStatAcc::<f64>::EMPTY; bands_in_tile];
-
-    if is_floating_point {
-        for y in 0..h {
-            let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
-            prefix_sum_scalar(row, bands_in_tile);
-            let row = &*row;
-            // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
-            for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
-                let dst = &mut slab[y * w..(y + 1) * w];
-                let mut s = *stat;
-                for (x, out) in dst.iter_mut().enumerate() {
-                    let idx = x * bands_in_tile + b;
-                    let vf = f64::from_le_bytes(std::array::from_fn(|k| {
-                        row[(7 - k) * samples_per_row + idx]
-                    }));
-                    let (v, is_nd) = check_val_f64(vf, finite_nodata);
-                    *out = v;
-                    s.record(v, is_nd);
-                }
-                *stat = s;
+    let slabs = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
+    reconstruct_float_pred::<f64, Vec<f64>, 8>(
+        raw,
+        tile_w,
+        tile_h,
+        bands_in_tile,
+        is_fp,
+        slabs,
+        BandStatAcc::<f64>::EMPTY,
+        |v| check_val_f64(v, finite_nodata),
+        |row, spr, idx| f64::from_le_bytes(std::array::from_fn(|k| row[(7 - k) * spr + idx])),
+        |row, b, dst, s| {
+            let mut acc = 0u64;
+            for (x, out) in dst.iter_mut().enumerate() {
+                let bytes = row[x * bands_in_tile + b];
+                let delta = match byte_order {
+                    ByteOrder::Little => u64::from_le_bytes(bytes),
+                    ByteOrder::Big => u64::from_be_bytes(bytes),
+                };
+                acc = acc.wrapping_add(delta);
+                let (v, is_nd) = check_val_f64(f64::from_bits(acc), finite_nodata);
+                *out = v;
+                s.record(v, is_nd);
             }
-        }
-    } else {
-        let (chunks, _) = raw.as_chunks::<8>();
-        for y in 0..h {
-            let row_off = y * w;
-            // Band-outer per row: stats stay in registers; per-band sample order is unchanged.
-            for (b, (slab, stat)) in slabs.iter_mut().zip(stats.iter_mut()).enumerate() {
-                let dst = &mut slab[row_off..row_off + w];
-                let mut s = *stat;
-                let mut acc = 0u64;
-                for (x, out) in dst.iter_mut().enumerate() {
-                    let bytes = chunks[(row_off + x) * bands_in_tile + b];
-                    let delta = match byte_order {
-                        ByteOrder::Little => u64::from_le_bytes(bytes),
-                        ByteOrder::Big => u64::from_be_bytes(bytes),
-                    };
-                    acc = acc.wrapping_add(delta);
-                    let (v, is_nd) = check_val_f64(f64::from_bits(acc), finite_nodata);
-                    *out = v;
-                    s.record(v, is_nd);
-                }
-                *stat = s;
-            }
-        }
-    }
-
-    Ok(slabs
-        .into_iter()
-        .enumerate()
-        .map(|(b, data)| DecodedBand {
+        },
+        |data, stat| DecodedBand {
             data: BandData::F64(data.into_boxed_slice()),
             width: tile_w,
             height: tile_h,
-            stats: stats[b].finalize(),
-        })
-        .collect())
+            stats: stat.finalize(),
+        },
+    )
 }
 
 trait ComplexFloatSample: Copy {
@@ -1081,13 +1067,7 @@ unsafe fn shuffle_f32_row_avx2(src: &[u8], shuffled: &mut [u8], samples_per_row:
         // SAFETY: `i * 4 + 64 <= samples_per_row * 4 <= src.len()`.
         let r3 = unsafe { _mm_loadu_si128(sptr.add(i * 4 + 48) as *const __m128i) };
 
-        let t0 = _mm_unpacklo_epi8(r0, r1); // s0b0,s4b0, s0b1,s4b1, ...
-        let t1 = _mm_unpackhi_epi8(r0, r1);
-        let t2 = _mm_unpacklo_epi8(r2, r3);
-        let t3 = _mm_unpackhi_epi8(r2, r3);
-
         let shuf = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
-        let _ = (t0, t1, t2, t3);
         let a0 = _mm_shuffle_epi8(r0, shuf);
         let a1 = _mm_shuffle_epi8(r1, shuf);
         let a2 = _mm_shuffle_epi8(r2, shuf);
@@ -1112,12 +1092,16 @@ unsafe fn shuffle_f32_row_avx2(src: &[u8], shuffled: &mut [u8], samples_per_row:
         }
         i += 16;
     }
-    while i < samples_per_row {
+    shuffle_f32_row_scalar(src, shuffled, samples_per_row, i);
+}
+
+#[inline(always)]
+fn shuffle_f32_row_scalar(src: &[u8], shuffled: &mut [u8], samples_per_row: usize, start: usize) {
+    for i in start..samples_per_row {
         shuffled[i] = src[i * 4 + 3];
         shuffled[samples_per_row + i] = src[i * 4 + 2];
         shuffled[2 * samples_per_row + i] = src[i * 4 + 1];
         shuffled[3 * samples_per_row + i] = src[i * 4];
-        i += 1;
     }
 }
 
@@ -1175,37 +1159,17 @@ fn encode_predictor3_le_impl<const B: usize>(
                     }
                     i += 16;
                 }
-                while i < samples_per_row {
-                    shuffled[i] = row[i * 4 + 3];
-                    shuffled[samples_per_row + i] = row[i * 4 + 2];
-                    shuffled[2 * samples_per_row + i] = row[i * 4 + 1];
-                    shuffled[3 * samples_per_row + i] = row[i * 4];
-                    i += 1;
-                }
+                shuffle_f32_row_scalar(row, shuffled, samples_per_row, i);
             }
             #[cfg(target_arch = "x86_64")]
-            {
-                if has_avx2 {
-                    // SAFETY: AVX2 availability verified above; `row.len() == shuffled.len() == samples_per_row * 4`.
-                    unsafe { shuffle_f32_row_avx2(row, shuffled, samples_per_row) };
-                } else {
-                    for i in 0..samples_per_row {
-                        shuffled[i] = row[i * 4 + 3];
-                        shuffled[samples_per_row + i] = row[i * 4 + 2];
-                        shuffled[2 * samples_per_row + i] = row[i * 4 + 1];
-                        shuffled[3 * samples_per_row + i] = row[i * 4];
-                    }
-                }
+            if has_avx2 {
+                // SAFETY: AVX2 availability verified above; `row.len() == shuffled.len() == samples_per_row * 4`.
+                unsafe { shuffle_f32_row_avx2(row, shuffled, samples_per_row) };
+            } else {
+                shuffle_f32_row_scalar(row, shuffled, samples_per_row, 0);
             }
             #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-            {
-                for i in 0..samples_per_row {
-                    shuffled[i] = row[i * 4 + 3];
-                    shuffled[samples_per_row + i] = row[i * 4 + 2];
-                    shuffled[2 * samples_per_row + i] = row[i * 4 + 1];
-                    shuffled[3 * samples_per_row + i] = row[i * 4];
-                }
-            }
+            shuffle_f32_row_scalar(row, shuffled, samples_per_row, 0);
         } else {
             for i in 0..samples_per_row {
                 for k in 0..B {
