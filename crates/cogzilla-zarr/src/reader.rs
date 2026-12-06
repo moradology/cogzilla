@@ -1498,6 +1498,78 @@ fn repeat_constant_exact_int64_block(
     }
 }
 
+struct ResolvedPins {
+    base_chunk_coords: Vec<u64>,
+    local_non_spatial: Vec<(usize, usize)>,
+}
+
+fn resolve_non_spatial_pins(
+    meta: &ArrayMeta,
+    dims: &ArrangedDims,
+    pinned: &[(usize, u64)],
+    effective_chunk_shape: &[u64],
+    reserved_axis: Option<usize>,
+) -> Result<ResolvedPins, ZarrError> {
+    let rank = meta.rank();
+    let mut pinned_by_axis: Vec<Option<u64>> = vec![None; rank];
+    for &(ax, idx) in pinned {
+        if ax >= rank || ax == dims.y_axis || ax == dims.x_axis || Some(ax) == reserved_axis {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("invalid non-spatial slice axis {ax} for rank-{rank} array"),
+            });
+        }
+        if pinned_by_axis[ax].is_some() {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("duplicate slice index for axis {ax}"),
+            });
+        }
+        let depth = meta.shape[ax];
+        if idx >= depth {
+            let dim_label = meta
+                .dimension_names
+                .as_ref()
+                .and_then(|n| n.get(ax))
+                .and_then(|o| o.as_deref())
+                .unwrap_or("dim");
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("index {idx} out of range for dimension {dim_label:?} (size {depth})"),
+            });
+        }
+        pinned_by_axis[ax] = Some(idx);
+    }
+
+    let mut base_chunk_coords = vec![0u64; rank];
+    let mut local_non_spatial: Vec<(usize, usize)> = Vec::with_capacity(dims.non_spatial.len());
+    for ns in &dims.non_spatial {
+        let ax = ns.axis;
+        if Some(ax) == reserved_axis {
+            continue;
+        }
+        let idx = match pinned_by_axis[ax] {
+            Some(v) => v,
+            None if ns.len == 1 => 0,
+            None => {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!(
+                        "missing 'sel' pinning for non-spatial dimension {:?} (axis {ax}, size {})",
+                        ns.name.as_deref().unwrap_or("unnamed"),
+                        ns.len
+                    ),
+                });
+            }
+        };
+        let cd = effective_chunk_shape[ax];
+        if cd == 0 {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("array has chunk size 0 on axis {ax}"),
+            });
+        }
+        base_chunk_coords[ax] = idx / cd;
+        local_non_spatial.push((ax, (idx % cd) as usize));
+    }
+    Ok(ResolvedPins { base_chunk_coords, local_non_spatial })
+}
+
 async fn read_chunk_coords_with_slices_and_caps_map<T, F, U>(
     store: &dyn ZarrStore,
     req: &ChunkCoordsReadRequest<'_>,
@@ -1555,60 +1627,8 @@ where
         });
     }
 
-    let rank = meta.rank();
-    let mut pinned_by_axis: Vec<Option<u64>> = vec![None; rank];
-    for &(ax, idx) in pinned {
-        if ax >= rank || ax == dims.y_axis || ax == dims.x_axis {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!("invalid non-spatial slice axis {ax} for rank-{rank} array"),
-            });
-        }
-        if pinned_by_axis[ax].is_some() {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!("duplicate slice index for axis {ax}"),
-            });
-        }
-        let depth = meta.shape[ax];
-        if idx >= depth {
-            let dim_label = meta
-                .dimension_names
-                .as_ref()
-                .and_then(|n| n.get(ax))
-                .and_then(|o| o.as_deref())
-                .unwrap_or("dim");
-            return Err(ZarrError::InvalidSelection {
-                detail: format!("index {idx} out of range for dimension {dim_label:?} (size {depth})"),
-            });
-        }
-        pinned_by_axis[ax] = Some(idx);
-    }
-
-    let mut base_chunk_coords = vec![0u64; rank];
-    let mut local_non_spatial: Vec<(usize, usize)> = Vec::with_capacity(dims.non_spatial.len());
-    for ns in &dims.non_spatial {
-        let ax = ns.axis;
-        let idx = match pinned_by_axis[ax] {
-            Some(v) => v,
-            None if ns.len == 1 => 0,
-            None => {
-                return Err(ZarrError::InvalidSelection {
-                    detail: format!(
-                        "missing 'sel' pinning for non-spatial dimension {:?} (axis {ax}, size {})",
-                        ns.name.as_deref().unwrap_or("unnamed"),
-                        ns.len
-                    ),
-                });
-            }
-        };
-        let cd = effective_chunk_shape[ax];
-        if cd == 0 {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!("array has chunk size 0 on axis {ax}"),
-            });
-        }
-        base_chunk_coords[ax] = idx / cd;
-        local_non_spatial.push((ax, (idx % cd) as usize));
-    }
+    let ResolvedPins { base_chunk_coords, local_non_spatial } =
+        resolve_non_spatial_pins(meta, dims, pinned, effective_chunk_shape, None)?;
 
     let has_fill = meta.has_fill_value();
     let prefix = array_prefix.trim_matches('/');
@@ -2151,62 +2171,8 @@ impl TemporalChunkPlan {
             });
         }
 
-        let mut pinned_by_axis: Vec<Option<u64>> = vec![None; rank];
-        for &(ax, idx) in pinned {
-            if ax >= rank || ax == dims.y_axis || ax == dims.x_axis || ax == time_axis {
-                return Err(ZarrError::InvalidSelection {
-                    detail: format!("invalid non-spatial slice axis {ax} for rank-{rank} array"),
-                });
-            }
-            if pinned_by_axis[ax].is_some() {
-                return Err(ZarrError::InvalidSelection {
-                    detail: format!("duplicate slice index for axis {ax}"),
-                });
-            }
-            let dlen = meta.shape[ax];
-            if idx >= dlen {
-                let dim_label = meta
-                    .dimension_names
-                    .as_ref()
-                    .and_then(|n| n.get(ax))
-                    .and_then(|o| o.as_deref())
-                    .unwrap_or("dim");
-                return Err(ZarrError::InvalidSelection {
-                    detail: format!("index {idx} out of range for dimension {dim_label:?} (size {dlen})"),
-                });
-            }
-            pinned_by_axis[ax] = Some(idx);
-        }
-
-        let mut base_chunk_coords = vec![0u64; rank];
-        let mut local_non_spatial: Vec<(usize, usize)> = Vec::new();
-        for ns in &dims.non_spatial {
-            let ax = ns.axis;
-            if ax == time_axis {
-                continue;
-            }
-            let idx = match pinned_by_axis[ax] {
-                Some(v) => v,
-                None if ns.len == 1 => 0,
-                None => {
-                    return Err(ZarrError::InvalidSelection {
-                        detail: format!(
-                            "missing 'sel' pinning for non-spatial dimension {:?} (axis {ax}, size {})",
-                            ns.name.as_deref().unwrap_or("unnamed"),
-                            ns.len
-                        ),
-                    });
-                }
-            };
-            let cd = effective_chunk_shape[ax];
-            if cd == 0 {
-                return Err(ZarrError::InvalidSelection {
-                    detail: format!("array has chunk size 0 on axis {ax}"),
-                });
-            }
-            base_chunk_coords[ax] = idx / cd;
-            local_non_spatial.push((ax, (idx % cd) as usize));
-        }
+        let ResolvedPins { base_chunk_coords, local_non_spatial } =
+            resolve_non_spatial_pins(meta, dims, pinned, &effective_chunk_shape, Some(time_axis))?;
 
         let mut tz_map: BTreeMap<u64, Vec<TemporalSlabSlice>> = BTreeMap::new();
         for s in slices {
