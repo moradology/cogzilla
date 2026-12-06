@@ -536,141 +536,140 @@ fn required_null_err(type_name: &str) -> ParquetError {
     ParquetError::Format(format!("null value in REQUIRED {type_name} column"))
 }
 
-fn write_int_chunk<T: Copy + Ord, const N: usize>(
-    file: &mut Vec<u8>,
+struct ChunkSink<'a> {
+    file: &'a mut Vec<u8>,
     leaf: usize,
-    values: &[Option<T>],
     nullable: bool,
-    options: &ParquetWriterOptions,
+    options: &'a ParquetWriterOptions,
+}
+
+impl ChunkSink<'_> {
+    fn write_values<'a, T, B: Copy, S>(
+        &mut self,
+        values: &'a [Option<T>],
+        type_name: &str,
+        mut state: S,
+        mut on_value: impl FnMut(&'a T, &mut S, &mut Vec<u8>, &mut PageBounds<B>),
+        finish: impl FnOnce(S, &mut Vec<u8>) -> Option<i64>,
+        encode_bound: impl Fn(B) -> Vec<u8>,
+    ) -> Result<WrittenChunk, ParquetError> {
+        let mut raw = Vec::new();
+        let mut null_count = 0i64;
+        let mut bounds = PageBounds::Empty;
+        encode_nullable_def_levels(values, self.nullable, &mut raw);
+        for opt in values {
+            match opt {
+                Some(v) => on_value(v, &mut state, &mut raw, &mut bounds),
+                None => {
+                    if !self.nullable {
+                        return Err(required_null_err(type_name));
+                    }
+                    null_count += 1;
+                }
+            }
+        }
+        let nan_count = finish(state, &mut raw);
+        emit_data_page(
+            self.file,
+            self.leaf,
+            values.len(),
+            &raw,
+            self.options,
+            PageStats { null_count, nan_count, bounds: bounds.encode(encode_bound) },
+        )
+    }
+}
+
+trait FloatChunk: Copy {
+    const TYPE_NAME: &'static str;
+    fn push_le(self, out: &mut Vec<u8>);
+    fn to_le_vec(self) -> Vec<u8>;
+    fn is_finite(self) -> bool;
+    fn is_nan(self) -> bool;
+    fn min(self, other: Self) -> Self;
+    fn max(self, other: Self) -> Self;
+}
+
+impl FloatChunk for f32 {
+    const TYPE_NAME: &'static str = "f32";
+    fn push_le(self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn to_le_vec(self) -> Vec<u8> { self.to_le_bytes().to_vec() }
+    fn is_finite(self) -> bool { f32::is_finite(self) }
+    fn is_nan(self) -> bool { f32::is_nan(self) }
+    fn min(self, other: Self) -> Self { f32::min(self, other) }
+    fn max(self, other: Self) -> Self { f32::max(self, other) }
+}
+
+impl FloatChunk for f64 {
+    const TYPE_NAME: &'static str = "f64";
+    fn push_le(self, out: &mut Vec<u8>) { out.extend_from_slice(&self.to_le_bytes()); }
+    fn to_le_vec(self) -> Vec<u8> { self.to_le_bytes().to_vec() }
+    fn is_finite(self) -> bool { f64::is_finite(self) }
+    fn is_nan(self) -> bool { f64::is_nan(self) }
+    fn min(self, other: Self) -> Self { f64::min(self, other) }
+    fn max(self, other: Self) -> Self { f64::max(self, other) }
+}
+
+fn write_int_chunk<T: Copy + Ord, const N: usize>(
+    sink: &mut ChunkSink<'_>,
+    values: &[Option<T>],
     type_name: &str,
     to_le: fn(T) -> [u8; N],
 ) -> Result<WrittenChunk, ParquetError> {
-    let mut raw = Vec::new();
-    let mut null_count = 0i64;
-    let mut bounds = PageBounds::Empty;
-    encode_nullable_def_levels(values, nullable, &mut raw);
-    for &opt in values {
-        match opt {
-            Some(v) => {
-                raw.extend_from_slice(&to_le(v));
-                bounds.observe_ord(v);
-            }
-            None => {
-                if !nullable {
-                    return Err(required_null_err(type_name));
-                }
-                null_count += 1;
-            }
-        }
-    }
-    emit_data_page(
-        file,
-        leaf,
-        values.len(),
-        &raw,
-        options,
-        PageStats {
-            null_count,
-            nan_count: None,
-            bounds: bounds.encode(|v| to_le(v).to_vec()),
+    sink.write_values(
+        values,
+        type_name,
+        (),
+        |&v, (), raw, bounds| {
+            raw.extend_from_slice(&to_le(v));
+            bounds.observe_ord(v);
         },
+        |(), _| None,
+        |v| to_le(v).to_vec(),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_float_chunk<T: Copy, const N: usize>(
-    file: &mut Vec<u8>,
-    leaf: usize,
+fn write_float_chunk<T: FloatChunk>(
+    sink: &mut ChunkSink<'_>,
     values: &[Option<T>],
-    nullable: bool,
-    options: &ParquetWriterOptions,
-    type_name: &str,
-    to_le: fn(T) -> [u8; N],
-    is_finite: fn(T) -> bool,
-    is_nan: fn(T) -> bool,
-    min_fn: fn(T, T) -> T,
-    max_fn: fn(T, T) -> T,
 ) -> Result<WrittenChunk, ParquetError> {
-    let mut raw = Vec::new();
-    let mut null_count = 0i64;
-    let mut nan_count = 0i64;
-    let mut bounds = PageBounds::Empty;
-
-    encode_nullable_def_levels(values, nullable, &mut raw);
-    for &opt in values {
-        match opt {
-            Some(v) => {
-                raw.extend_from_slice(&to_le(v));
-                if is_finite(v) {
-                    bounds.observe(v, min_fn, max_fn);
-                } else {
-                    if is_nan(v) {
-                        nan_count += 1;
-                    }
-                    bounds = PageBounds::Suppressed;
+    sink.write_values(
+        values,
+        T::TYPE_NAME,
+        0i64,
+        |&v, nan_count, raw, bounds| {
+            v.push_le(raw);
+            if v.is_finite() {
+                bounds.observe(v, T::min, T::max);
+            } else {
+                if v.is_nan() {
+                    *nan_count += 1;
                 }
+                *bounds = PageBounds::Suppressed;
             }
-            None => {
-                if !nullable {
-                    return Err(required_null_err(type_name));
-                }
-                null_count += 1;
-            }
-        }
-    }
-    emit_data_page(
-        file,
-        leaf,
-        values.len(),
-        &raw,
-        options,
-        PageStats {
-            null_count,
-            nan_count: Some(nan_count),
-            bounds: bounds.encode(|v| to_le(v).to_vec()),
         },
+        |nan_count, _| Some(nan_count),
+        T::to_le_vec,
     )
 }
 
 fn write_bytes_chunk<T: AsRef<[u8]>>(
-    file: &mut Vec<u8>,
-    leaf: usize,
+    sink: &mut ChunkSink<'_>,
     values: &[Option<T>],
-    nullable: bool,
-    options: &ParquetWriterOptions,
     type_name: &str,
 ) -> Result<WrittenChunk, ParquetError> {
-    let mut raw = Vec::new();
-    let mut null_count = 0i64;
-    let mut bounds = PageBounds::Empty;
-    encode_nullable_def_levels(values, nullable, &mut raw);
-    for opt in values {
-        match opt {
-            Some(v) => {
-                let b = v.as_ref();
-                raw.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                raw.extend_from_slice(b);
-                bounds.observe_ord(b);
-            }
-            None => {
-                if !nullable {
-                    return Err(required_null_err(type_name));
-                }
-                null_count += 1;
-            }
-        }
-    }
-    emit_data_page(
-        file,
-        leaf,
-        values.len(),
-        &raw,
-        options,
-        PageStats {
-            null_count,
-            nan_count: None,
-            bounds: bounds.encode(|b| b.to_vec()),
+    sink.write_values(
+        values,
+        type_name,
+        (),
+        |v, (), raw, bounds| {
+            let b = v.as_ref();
+            raw.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            raw.extend_from_slice(b);
+            bounds.observe_ord(b);
         },
+        |(), _| None,
+        |b: &[u8]| b.to_vec(),
     )
 }
 
@@ -681,19 +680,7 @@ fn write_f64_chunk(
     nullable: bool,
     options: &ParquetWriterOptions,
 ) -> Result<WrittenChunk, ParquetError> {
-    write_float_chunk(
-        file,
-        leaf,
-        values,
-        nullable,
-        options,
-        "f64",
-        f64::to_le_bytes,
-        f64::is_finite,
-        f64::is_nan,
-        f64::min,
-        f64::max,
-    )
+    write_float_chunk(&mut ChunkSink { file, leaf, nullable, options }, values)
 }
 
 fn write_scalar_chunk(
@@ -704,80 +691,41 @@ fn write_scalar_chunk(
     nullable: bool,
     options: &ParquetWriterOptions,
 ) -> Result<WrittenChunk, ParquetError> {
+    let mut sink = ChunkSink { file, leaf, nullable, options };
     match data {
-        WriteColumnData::Bool(vals) => {
-            let slice = &vals[range];
-            let mut raw = Vec::new();
-            let mut null_count = 0i64;
-            encode_nullable_def_levels(slice, nullable, &mut raw);
-            let mut bit_idx = 0usize;
-            let mut cur_byte = 0u8;
-            let mut bounds = PageBounds::Empty;
-            for &opt in slice {
-                match opt {
-                    Some(b) => {
-                        if b {
-                            cur_byte |= 1u8 << (bit_idx & 7);
-                        }
-                        bit_idx += 1;
-                        if (bit_idx & 7) == 0 {
-                            raw.push(cur_byte);
-                            cur_byte = 0;
-                        }
-                        bounds.observe_ord(b);
-                    }
-                    None => {
-                        if !nullable {
-                            return Err(required_null_err("bool"));
-                        }
-                        null_count += 1;
-                    }
+        WriteColumnData::Bool(vals) => sink.write_values(
+            &vals[range],
+            "bool",
+            (0usize, 0u8),
+            |&b, (bit_idx, cur_byte), raw, bounds| {
+                if b {
+                    *cur_byte |= 1u8 << (*bit_idx & 7);
                 }
-            }
-            if (bit_idx & 7) != 0 {
-                raw.push(cur_byte);
-            }
-            emit_data_page(
-                file,
-                leaf,
-                slice.len(),
-                &raw,
-                options,
-                PageStats {
-                    null_count,
-                    nan_count: None,
-                    bounds: bounds.encode(|b| vec![u8::from(b)]),
-                },
-            )
-        }
+                *bit_idx += 1;
+                if (*bit_idx & 7) == 0 {
+                    raw.push(*cur_byte);
+                    *cur_byte = 0;
+                }
+                bounds.observe_ord(b);
+            },
+            |(bit_idx, cur_byte), raw| {
+                if (bit_idx & 7) != 0 {
+                    raw.push(cur_byte);
+                }
+                None
+            },
+            |b| vec![u8::from(b)],
+        ),
         WriteColumnData::Int32(vals) => {
-            write_int_chunk(file, leaf, &vals[range], nullable, options, "i32", i32::to_le_bytes)
+            write_int_chunk(&mut sink, &vals[range], "i32", i32::to_le_bytes)
         }
         WriteColumnData::Int64(vals) => {
-            write_int_chunk(file, leaf, &vals[range], nullable, options, "i64", i64::to_le_bytes)
+            write_int_chunk(&mut sink, &vals[range], "i64", i64::to_le_bytes)
         }
-        WriteColumnData::Float32(vals) => write_float_chunk(
-            file,
-            leaf,
-            &vals[range],
-            nullable,
-            options,
-            "f32",
-            f32::to_le_bytes,
-            f32::is_finite,
-            f32::is_nan,
-            f32::min,
-            f32::max,
-        ),
-        WriteColumnData::Float64(vals) => {
-            write_f64_chunk(file, leaf, &vals[range], nullable, options)
-        }
-        WriteColumnData::Utf8(vals) => {
-            write_bytes_chunk(file, leaf, &vals[range], nullable, options, "utf8")
-        }
-        WriteColumnData::Binary(vals) => {
-            write_bytes_chunk(file, leaf, &vals[range], nullable, options, "binary")
-        }
+        WriteColumnData::Float32(vals) => write_float_chunk(&mut sink, &vals[range]),
+        WriteColumnData::Float64(vals) => write_float_chunk(&mut sink, &vals[range]),
+        WriteColumnData::Utf8(vals) => write_bytes_chunk(&mut sink, &vals[range], "utf8"),
+        WriteColumnData::Binary(vals) => write_bytes_chunk(&mut sink, &vals[range], "binary"),
         WriteColumnData::BboxStruct(_) => unreachable!("handled by caller"),
     }
 }

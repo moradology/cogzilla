@@ -383,7 +383,7 @@ pub(crate) fn decode_column_chunk_admitted(
     col_meta: &ColumnMetaData,
     chunk_bytes: &[u8],
     max_column_bytes: usize,
-    mut lease: Option<&mut cogzilla_raster::WorkingMemoryLease>,
+    lease: Option<&mut cogzilla_raster::WorkingMemoryLease>,
 ) -> Result<DecodedColumn, ParquetError> {
     let mut dict: Option<TypedValues> = None;
     let mut def_levels = Vec::new();
@@ -406,8 +406,17 @@ pub(crate) fn decode_column_chunk_admitted(
         )));
     }
 
+    let mut out = PageOut {
+        def_levels: &mut def_levels,
+        rep_levels: &mut rep_levels,
+        values: &mut values,
+        decoded_bytes: &mut decoded_bytes,
+        max_column_bytes,
+        lease,
+    };
+
     while pos < chunk_bytes.len()
-        && (def_levels.len() < total_target
+        && (out.def_levels.len() < total_target
             || (total_target == 0 && col_meta.dictionary_page_offset.is_some() && dict.is_none()))
     {
         let (hdr, hdr_len) = read_page_header(&chunk_bytes[pos..])?;
@@ -419,7 +428,7 @@ pub(crate) fn decode_column_chunk_admitted(
         let compressed_slice = &chunk_bytes[pos..payload_end];
         pos = payload_end;
 
-        if lease.is_some() {
+        if out.lease.is_some() {
             remaining_plain = remaining_plain
                 .checked_sub(hdr.uncompressed_page_size as u64)
                 .ok_or_else(|| {
@@ -473,17 +482,7 @@ pub(crate) fn decode_column_chunk_admitted(
                 num_values,
                 encoding,
             } => {
-                let remaining = total_target.saturating_sub(def_levels.len());
-                if num_values > remaining {
-                    return Err(ParquetError::Format(format!(
-                        "Parquet data page num_values {num_values} exceeds remaining column chunk values {remaining}"
-                    )));
-                }
-                if num_values > MAX_PAGE_VALUES {
-                    return Err(ParquetError::Format(format!(
-                        "Parquet data page num_values {num_values} exceeds cap {MAX_PAGE_VALUES}"
-                    )));
-                }
+                validate_data_page_num_values("data page", num_values, total_target, out.def_levels.len())?;
                 let raw = decompress_page(
                     col_meta.codec,
                     compressed_slice,
@@ -492,28 +491,13 @@ pub(crate) fn decode_column_chunk_admitted(
                 let mut cur = raw.as_slice();
                 let rep_bytes = LevelBytes::take_v1(&mut cur, rep_encoding, leaf.max_rep_level, num_values)?;
                 let def_bytes = LevelBytes::take_v1(&mut cur, def_encoding, leaf.max_def_level, num_values)?;
-                let max_non_null =
-                    max_encodable_values(leaf.physical_type, leaf.type_length, encoding, cur.len())?;
-
                 decode_and_append_data_page(
                     leaf,
                     encoding,
                     num_values,
-                    DataPageSlices {
-                        rep_bytes,
-                        def_bytes,
-                        val_bytes: cur,
-                        max_non_null,
-                    },
+                    DataPageSlices { rep_bytes, def_bytes, val_bytes: cur },
                     dict.as_ref(),
-                    &mut PageOut {
-                        def_levels: &mut def_levels,
-                        rep_levels: &mut rep_levels,
-                        values: &mut values,
-                        decoded_bytes: &mut decoded_bytes,
-                        max_column_bytes,
-                        lease: lease.as_deref_mut(),
-                    },
+                    &mut out,
                 )?;
             }
             PageHeaderKind::DataV2 {
@@ -523,31 +507,15 @@ pub(crate) fn decode_column_chunk_admitted(
                 rep_levels_byte_len,
                 is_compressed,
             } => {
-                let remaining = total_target.saturating_sub(def_levels.len());
-                if num_values > remaining {
-                    return Err(ParquetError::Format(format!(
-                        "Parquet DataPageV2 num_values {num_values} exceeds remaining column chunk values {remaining}"
-                    )));
-                }
-                if num_values > MAX_PAGE_VALUES {
-                    return Err(ParquetError::Format(format!(
-                        "Parquet DataPageV2 num_values {num_values} exceeds cap {MAX_PAGE_VALUES}"
-                    )));
-                }
+                validate_data_page_num_values("DataPageV2", num_values, total_target, out.def_levels.len())?;
                 let lvl_end = rep_levels_byte_len
                     .checked_add(def_levels_byte_len)
                     .filter(|&e| e <= compressed_slice.len())
                     .ok_or_else(|| ParquetError::Format("truncated DataPageV2 levels".into()))?;
-                let rep_bytes = if leaf.max_rep_level > 0 {
-                    Some(LevelBytes::Rle(&compressed_slice[..rep_levels_byte_len]))
-                } else {
-                    None
-                };
-                let def_bytes = if leaf.max_def_level > 0 {
-                    Some(LevelBytes::Rle(&compressed_slice[rep_levels_byte_len..lvl_end]))
-                } else {
-                    None
-                };
+                let rep_bytes = (leaf.max_rep_level > 0)
+                    .then_some(LevelBytes::Rle(&compressed_slice[..rep_levels_byte_len]));
+                let def_bytes = (leaf.max_def_level > 0)
+                    .then_some(LevelBytes::Rle(&compressed_slice[rep_levels_byte_len..lvl_end]));
                 let val_compressed = &compressed_slice[lvl_end..];
 
                 let expected_vals = hdr
@@ -572,32 +540,13 @@ pub(crate) fn decode_column_chunk_admitted(
                     }
                     val_compressed.to_vec()
                 };
-                let max_non_null = max_encodable_values(
-                    leaf.physical_type,
-                    leaf.type_length,
-                    encoding,
-                    val_raw.len(),
-                )?;
-
                 decode_and_append_data_page(
                     leaf,
                     encoding,
                     num_values,
-                    DataPageSlices {
-                        rep_bytes,
-                        def_bytes,
-                        val_bytes: &val_raw,
-                        max_non_null,
-                    },
+                    DataPageSlices { rep_bytes, def_bytes, val_bytes: &val_raw },
                     dict.as_ref(),
-                    &mut PageOut {
-                        def_levels: &mut def_levels,
-                        rep_levels: &mut rep_levels,
-                        values: &mut values,
-                        decoded_bytes: &mut decoded_bytes,
-                        max_column_bytes,
-                        lease: lease.as_deref_mut(),
-                    },
+                    &mut out,
                 )?;
             }
             PageHeaderKind::Other => {}
@@ -833,7 +782,6 @@ struct DataPageSlices<'a> {
     rep_bytes: Option<LevelBytes<'a>>,
     def_bytes: Option<LevelBytes<'a>>,
     val_bytes: &'a [u8],
-    max_non_null: Option<usize>,
 }
 
 struct PageOut<'a> {
@@ -882,6 +830,26 @@ fn max_encodable_values(
     Ok(Some(cap))
 }
 
+fn validate_data_page_num_values(
+    label: &str,
+    num_values: usize,
+    total_target: usize,
+    decoded: usize,
+) -> Result<(), ParquetError> {
+    let remaining = total_target.saturating_sub(decoded);
+    if num_values > remaining {
+        return Err(ParquetError::Format(format!(
+            "Parquet {label} num_values {num_values} exceeds remaining column chunk values {remaining}"
+        )));
+    }
+    if num_values > MAX_PAGE_VALUES {
+        return Err(ParquetError::Format(format!(
+            "Parquet {label} num_values {num_values} exceeds cap {MAX_PAGE_VALUES}"
+        )));
+    }
+    Ok(())
+}
+
 fn decode_and_append_data_page(
     leaf: &LeafColumn,
     encoding: Encoding,
@@ -890,11 +858,17 @@ fn decode_and_append_data_page(
     dict: Option<&TypedValues>,
     out: &mut PageOut<'_>,
 ) -> Result<(), ParquetError> {
+    let max_non_null = max_encodable_values(
+        leaf.physical_type,
+        leaf.type_length,
+        encoding,
+        slices.val_bytes.len(),
+    )?;
     let (defs, non_null) = match slices.def_bytes {
-        Some(levels) => levels.decode(leaf.max_def_level, num_values, slices.max_non_null)?,
+        Some(levels) => levels.decode(leaf.max_def_level, num_values, max_non_null)?,
         None => (Vec::new(), num_values),
     };
-    if let Some(cap) = slices.max_non_null
+    if let Some(cap) = max_non_null
         && non_null > cap
     {
         return Err(ParquetError::Format(format!(
