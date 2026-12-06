@@ -119,6 +119,8 @@ struct RowGroupRecord {
     chunks: Vec<FixtureChunk>,
     dict_offsets: Vec<Option<i64>>,
     encodings_override: Vec<Vec<Encoding>>,
+    legacy_stats: bool,
+    float_nan_count: Option<Option<i64>>,
     num_rows: i64,
     total_byte_size: i64,
 }
@@ -208,9 +210,26 @@ impl ParquetFixtureBuilder {
             chunks,
             dict_offsets: Vec::new(),
             encodings_override: Vec::new(),
+            legacy_stats: false,
+            float_nan_count: None,
             num_rows,
             total_byte_size,
         });
+    }
+
+    /// Emit legacy `Statistics` fields 1 (`max`) / 2 (`min`) instead of 5/6 on the last row group.
+    pub fn with_last_rg_legacy_stats(&mut self, legacy: bool) {
+        if let Some(rg) = self.row_groups.last_mut() {
+            rg.legacy_stats = legacy;
+        }
+    }
+
+    /// Override `Statistics` field 9 (`nan_value_counts`) on float/double columns of the last row group.
+    /// `Some(n)` emits `n`; `None` omits field 9 altogether (default is `Some(0)`).
+    pub fn with_last_rg_float_nan_count(&mut self, nan_count: Option<i64>) {
+        if let Some(rg) = self.row_groups.last_mut() {
+            rg.float_nan_count = Some(nan_count);
+        }
     }
 
     /// Attach per-column dictionary page offsets (Thrift field 11) to the most recently pushed row group.
@@ -385,17 +404,31 @@ impl ParquetFixtureBuilder {
                 {
                     fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
                     let mut st = 0i16;
-                    if let Some(nc) = ch.null_count {
-                        fmd.write_i64_field(&mut st, 3, nc);
-                    }
-                    if let Some(mx) = &ch.max_value {
-                        fmd.write_binary_field(&mut st, 5, mx);
-                    }
-                    if let Some(mn) = &ch.min_value {
-                        fmd.write_binary_field(&mut st, 6, mn);
-                    }
-                    if matches!(ch.pt, PhysicalType::Float | PhysicalType::Double) {
-                        fmd.write_i64_field(&mut st, 9, 0);
+                    if rg.legacy_stats {
+                        if let Some(mx) = &ch.max_value {
+                            fmd.write_binary_field(&mut st, 1, mx);
+                        }
+                        if let Some(mn) = &ch.min_value {
+                            fmd.write_binary_field(&mut st, 2, mn);
+                        }
+                        if let Some(nc) = ch.null_count {
+                            fmd.write_i64_field(&mut st, 3, nc);
+                        }
+                    } else {
+                        if let Some(nc) = ch.null_count {
+                            fmd.write_i64_field(&mut st, 3, nc);
+                        }
+                        if let Some(mx) = &ch.max_value {
+                            fmd.write_binary_field(&mut st, 5, mx);
+                        }
+                        if let Some(mn) = &ch.min_value {
+                            fmd.write_binary_field(&mut st, 6, mn);
+                        }
+                        if matches!(ch.pt, PhysicalType::Float | PhysicalType::Double)
+                            && let Some(nan_c) = rg.float_nan_count.unwrap_or(Some(0))
+                        {
+                            fmd.write_i64_field(&mut st, 9, nan_c);
+                        }
                     }
                     fmd.write_stop();
                 }
