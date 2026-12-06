@@ -50,7 +50,7 @@ enum MosaicTilePlan {
     },
     OtherTms {
         epsg: u16,
-        dst_crs: cogzilla_tiler::deps::proj::CrsModel,
+        dst_crs: Box<cogzilla_tiler::deps::proj::CrsModel>,
         wgs: [f64; 4],
         scenes: Vec<Vec<String>>,
     },
@@ -180,7 +180,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
         let wgs = match bbox_to_wgs84(grid.out_bbox, Some(&dst_crs)) { Ok(w) => w, Err(e) => return to_http_response(engine, Err(e), if_none_match) };
         let (_, scenes) = match query_scenes_wgs84(&mosaic, wgs, pq, None).await { Ok(res) => res, Err(e) => return to_http_response(engine, Err(e), if_none_match) };
         let _ = ensure_sources_fresh_for_cache(engine, &flatten_grouped_hrefs(&scenes), pq.dem_url.as_deref()).await;
-        MosaicTilePlan::OtherTms { epsg: tms_def.epsg, dst_crs, wgs, scenes }
+        MosaicTilePlan::OtherTms { epsg: tms_def.epsg, dst_crs: Box::new(dst_crs), wgs, scenes }
     } else {
         let (_, mut scenes) = match query_scenes_3857(
             &mosaic, grid.out_bbox, pq,

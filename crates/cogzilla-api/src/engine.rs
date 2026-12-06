@@ -1174,10 +1174,7 @@ impl TileEngine {
                 cat as Arc<dyn SceneCatalog>
             }
             Some(NamedCatalogSource::Json { uri, cached }) => {
-                let cat = self
-                    .resolve_json_catalog_cached(name, &uri, &cached, generation)
-                    .await?;
-                cat
+                self.resolve_json_catalog_cached(name, &uri, &cached, generation).await?
             }
             None => catalog,
         };

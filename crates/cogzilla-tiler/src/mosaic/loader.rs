@@ -49,7 +49,6 @@ where
 #[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
 pub(crate) mod headers {
     use std::collections::{HashMap, HashSet};
-    use std::future::Future;
     use std::sync::Arc;
 
     use cogzilla_io::{IoError, OpenedCog};
@@ -73,36 +72,34 @@ pub(crate) mod headers {
         /// Probe the caller's admitted assets, with bounded in-flight opens.
         /// Precision-only callers can stop at the first wide type. A complete
         /// scan is required when using the combined rule to choose an output dtype.
-        pub fn scan<S: CogBlockStore>(
+        pub async fn scan<S: CogBlockStore>(
             tiler: &TilerContext<S>,
             mut hrefs: Vec<String>,
             first: &[Arc<OpenedCog>],
             stop_at_wide: bool,
-        ) -> impl Future<Output = Self> + Send {
-            async move {
-                let mut headers = Self::default();
-                for cog in first {
-                    headers.record(cog.uri.clone(), Ok(Arc::clone(cog)));
-                }
-                if stop_at_wide && headers.needs_f64() {
-                    return headers;
-                }
-                let mut seen: HashSet<_> = first.iter().map(|cog| cog.uri.clone()).collect();
-                hrefs.retain(|href| seen.insert(href.clone()));
-                let mut opens = stream::iter(hrefs)
-                    .map(|href| async move {
-                        let result = tiler.open_cog_io(&href).await;
-                        (href, result)
-                    })
-                    .buffer_unordered(HEADER_OPENS_AHEAD);
-                while let Some((href, result)) = opens.next().await {
-                    headers.record(href, result);
-                    if stop_at_wide && headers.needs_f64() {
-                        break;
-                    }
-                }
-                headers
+        ) -> Self {
+            let mut headers = Self::default();
+            for cog in first {
+                headers.record(cog.uri.clone(), Ok(Arc::clone(cog)));
             }
+            if stop_at_wide && headers.needs_f64() {
+                return headers;
+            }
+            let mut seen: HashSet<_> = first.iter().map(|cog| cog.uri.clone()).collect();
+            hrefs.retain(|href| seen.insert(href.clone()));
+            let mut opens = stream::iter(hrefs)
+                .map(|href| async move {
+                    let result = tiler.open_cog_io(&href).await;
+                    (href, result)
+                })
+                .buffer_unordered(HEADER_OPENS_AHEAD);
+            while let Some((href, result)) = opens.next().await {
+                headers.record(href, result);
+                if stop_at_wide && headers.needs_f64() {
+                    break;
+                }
+            }
+            headers
         }
 
         fn record(&mut self, href: String, result: Result<Arc<OpenedCog>, IoError>) {

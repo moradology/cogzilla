@@ -12,8 +12,8 @@ use cogzilla_raster::SampleType;
 
 use crate::cog::{BandRequest, TileRequest, TilerContext};
 use crate::error::TilerError;
-use crate::array_type::{SceneRounding, wider_type};
-use crate::mosaic::fold::{add_f32_le_bytes_to_fold, rgba_is_grey};
+use crate::array_type::SceneRounding;
+use crate::mosaic::fold::{add_f32_le_bytes_to_fold, add_f64_le_bytes_to_fold, rgba_is_grey};
 use crate::mosaic::{FoldGpuExt as _, MOSAIC_SCENES_AHEAD, on_one_grid, value_bands};
 
 use super::encoding::{
@@ -368,13 +368,54 @@ where
                 return Err(TilerError::BadRequest("raw array formats are not supported with pixel_selection other than 'first' yet".into()));
             }
             let bands = value_bands(&treq.bands);
+            let mut opened_rule = crate::array_type::DtypeRule::default();
+            opened_rule.insert(full.sample_type);
+            if array && !p.has_rescale && !p.unscale {
+                let mut fold = fold_within_limits::<f64>(method, p.quality_expr, p.scenes.len(), bands, dim * dim, true)?;
+                let pixels = bands * dim * dim * 8;
+                let mut rounded: Vec<f64> = Vec::new();
+                tiler
+                    .mosaic_scene_values_f64(p.scenes, &treq, &mut opened_rule, |scene, kind| {
+                        let kind = kind.unwrap_or(full.sample_type);
+                        let integer = (cb.reads_whole_numbers)(&treq.bands, kind);
+                        let round = SceneRounding::of(integer, kind, treq.resample);
+                        if round.is_none() || scene.len() == pixels {
+                            add_f64_le_bytes_to_fold(&mut fold, scene, round, integer, &mut rounded);
+                        }
+                    })
+                    .await?;
+                let selected = fold.finish();
+                let inferred_kind = opened_rule.resolve().unwrap_or(full.sample_type);
+                let kind = p.output_dtype.unwrap_or(match method {
+                    Selection::Count => SampleType::Uint8,
+                    s if s.is_dispersion() => SampleType::Float64,
+                    _ => inferred_kind,
+                });
+                let whole = !matches!(kind, SampleType::Float16 | SampleType::Float32 | SampleType::Float64);
+                let values: Vec<f64> = match selected {
+                    Some(selected) => selected.values,
+                    None => vec![f64::NAN; if method == Selection::Count { 1 } else { bands } * dim * dim],
+                };
+                let shown = values.len() / (dim * dim);
+                let npy = cogzilla_kernel::encode_npy_typed_f64_with(
+                    &values,
+                    shown,
+                    dim,
+                    dim,
+                    kind,
+                    None,
+                    p.return_mask,
+                    |v| if whole { v.round() } else { v },
+                );
+                return Ok((npy, content_type));
+            }
             let mut fold = fold_within_limits::<f32>(method, p.quality_expr, p.scenes.len(), bands, dim * dim, true)?;
             let pixels = bands * dim * dim * 4;
             // Rounded in a pass of its own, which vectorises: inside the fold's loop it cost
             // about 4% of a 512-pixel two-scene tile, this way under 1%.
             let mut rounded: Vec<f32> = Vec::new();
             tiler
-                .mosaic_scene_values(p.scenes, &treq, |scene, kind| {
+                .mosaic_scene_values_with_rule(p.scenes, &treq, &mut opened_rule, |scene, kind| {
                     // Each scene rounds into its own type, as GDAL reads it for TiTiler.
                     let kind = kind.unwrap_or(full.sample_type);
                     let integer = (cb.reads_whole_numbers)(&treq.bands, kind);
@@ -386,19 +427,12 @@ where
                 .await?;
             let selected = fold.try_gpu_composite(tiler, dim as u32, dim as u32).or_else(|| fold.finish());
             if array {
-                let mut kind = full.sample_type;
-                for scene in p.scenes.iter().take(64) {
-                    for uri in scene {
-                        if let Ok(c) = tiler.open_cog(uri).await {
-                            kind = wider_type(kind, c.index.full_res().sample_type);
-                        }
-                    }
-                }
+                let inferred_kind = opened_rule.resolve().unwrap_or(full.sample_type);
                 let kind = p.output_dtype.unwrap_or(match method {
                     Selection::Count => SampleType::Uint8,
                     s if s.is_dispersion() => SampleType::Float64,
                     _ if p.unscale => SampleType::Float32,
-                    _ => kind,
+                    _ => inferred_kind,
                 });
                 let whole = !matches!(kind, SampleType::Float16 | SampleType::Float32 | SampleType::Float64);
                 let values: Vec<f32> = match selected {

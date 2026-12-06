@@ -21,7 +21,8 @@ use crate::geo::web_mercator_buffered_3857_bbox;
 use crate::mosaic::engine::{MAX_MOSAIC_SCENES_PER_TILE, catalog_err_to_tiler, is_skippable_scene_error, on_one_grid};
 use crate::mosaic::fold::{
     FirstAccumulator, FoldStep, MosaicFoldState, OpenFold, SceneErrorTracker,
-    encode_f32_raw_or_npy, encode_f64_raw_or_npy, encode_rgba_with_gpu_fallback,
+    encode_f32_raw_or_npy, encode_f64_raw_or_npy, encode_f64_raw_or_npy_with_alpha,
+    encode_rgba_with_gpu_fallback,
     promote_by_last_band_style, resolve_f64_npy_sample_type, scene_absent_f64,
     style_is_full_identity_bands,
 };
@@ -1038,7 +1039,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         // `return_mask == false` and no rear scenes to probe, preserve raw RGB/band values
         // behind `alpha == 0` / nodata to match `/cog/tiles`.
         let per_scene_mask = opts.return_mask || scenes.len() > 1 || probe_unfilled;
-        let carry_npy_alpha = matches!(treq.format, OutputFormat::Npy) && opts.return_mask;
+        let carry_npy_alpha = matches!(treq.format, OutputFormat::Npy | OutputFormat::NpyF64) && opts.return_mask;
         let (scene_fmt, mut acc) = match treq.format {
             OutputFormat::RawF64 | OutputFormat::NpyF64 => {
                 (OutputFormat::RawF64, FirstAccumulator::f64(n_px, None))
@@ -1052,6 +1053,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
             _ => (OutputFormat::RawRgba, FirstAccumulator::rgba(n_px)),
         };
         let mut alpha_out = carry_npy_alpha.then(|| vec![0.0f32; n_px]);
+        let mut used_continuous_alpha = false;
         let mut tracker = SceneErrorTracker::default();
         {
             let mut opens = OrderedLoads::new((0..scenes.len()).map(|scene_i| {
@@ -1089,6 +1091,19 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 let is_rgba = matches!(scene_fmt, OutputFormat::RawRgba);
                 let scene_lut = if is_rgba { resolve_lut(&cogs[0], &scene_bands)? } else { None };
                 let resample = resolve_resample(&cogs[0]);
+                let scene_has_alpha = matches!(scene_fmt, OutputFormat::RawF64)
+                    && carry_npy_alpha
+                    && cogs.iter().any(|c| {
+                        let full = c.index.full_res();
+                        cogzilla_codec::alpha_channel_index(full.samples_per_pixel as usize, &full.extra_samples).is_some()
+                    });
+                let scene_needs_f64 = cogs.iter().any(|c| c.index.full_res().sample_type.needs_f64());
+                let scene_has_continuous_alpha = scene_has_alpha && !scene_needs_f64;
+                let effective_scene_fmt = if scene_has_continuous_alpha {
+                    OutputFormat::Npy
+                } else {
+                    scene_fmt
+                };
                 let Some(raw) = tracker.observe_render(
                     render_scene_crs_bbox(
                         tiler,
@@ -1101,7 +1116,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                             poly_mask: None,
                             bands: &scene_bands,
                             resample,
-                            fmt: scene_fmt,
+                            fmt: effective_scene_fmt,
                             nodata: None,
                             custom_lut: scene_lut.as_ref(),
                             cf: is_rgba.then_some(opts.color_formula).flatten(),
@@ -1121,7 +1136,61 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                         let round = scene_rule.and_then(|r| r.resolve()).and_then(|kind| {
                             SceneRounding::of(reads_whole_numbers(opts.unscale, &scene_bands, kind), kind, resample)
                         });
-                        acc.push_f64_bytes_exact(&raw, expected_nb, out_dim as usize, out_dim as usize, round)?;
+                        if scene_has_continuous_alpha {
+                            used_continuous_alpha = true;
+                            if let Some(alpha_buf) = alpha_out.as_mut() {
+                                acc.push_f32_npy_into_f64_with_alpha(
+                                    &raw,
+                                    expected_nb,
+                                    out_dim as usize,
+                                    out_dim as usize,
+                                    round,
+                                    alpha_buf,
+                                )?;
+                            }
+                        } else if scene_has_alpha {
+                            let alpha_npy = render_scene_crs_bbox(
+                                tiler,
+                                &SceneCrsBboxParams {
+                                    cogs: &cogs,
+                                    bbox: bbox_3857,
+                                    dst_crs: &CrsModel::Epsg3857,
+                                    out_w: out_dim,
+                                    out_h: out_dim,
+                                    poly_mask: None,
+                                    bands: &scene_bands,
+                                    resample,
+                                    fmt: OutputFormat::Npy,
+                                    nodata: None,
+                                    custom_lut: None,
+                                    cf: None,
+                                    return_mask: per_scene_mask,
+                                    unscale: opts.unscale,
+                                },
+                            )
+                            .await?;
+                            used_continuous_alpha = true;
+                            if let Some(alpha_buf) = alpha_out.as_mut() {
+                                acc.push_f64_bytes_with_npy_alpha(
+                                    &raw,
+                                    &alpha_npy,
+                                    expected_nb,
+                                    out_dim as usize,
+                                    out_dim as usize,
+                                    round,
+                                    alpha_buf,
+                                )?;
+                            }
+                        } else {
+                            acc.push_f64_bytes_exact_with_alpha(
+                                &raw,
+                                expected_nb,
+                                out_dim as usize,
+                                out_dim as usize,
+                                round,
+                                alpha_out.as_deref_mut(),
+                            )?;
+                        }
                     }
                     OutputFormat::Npy => {
                         if let Some(alpha_buf) = alpha_out.as_mut() {
@@ -1152,7 +1221,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
             } else {
                 out_kind.unwrap_or(SampleType::Float64)
             });
-            let bytes = encode_f64_raw_or_npy(
+            let bytes = encode_f64_raw_or_npy_with_alpha(
                 &vals,
                 nb,
                 out_dim as usize,
@@ -1160,6 +1229,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 treq.format,
                 kind,
                 crate::output::select::npy_absent_fill(opts.unscale, opts.return_mask, opts.nodata),
+                alpha_out.as_deref().filter(|_| used_continuous_alpha),
                 opts.return_mask,
             );
             return Ok(MosaicStyledTile { bytes, has_unfilled_pixels });

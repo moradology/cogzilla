@@ -23,7 +23,7 @@ use crate::encode::{GEOTIFF_CONTENT_TYPE, f32_slice_to_le_bytes};
 use crate::error::TilerError;
 use crate::mosaic::fold::{
     FirstAccumulator, MosaicFoldState, SceneErrorTracker,
-    encode_f64_raw_or_npy, encode_rgba_with_gpu_fallback, promote_by_last_band_style,
+    encode_f64_raw_or_npy_with_alpha, encode_rgba_with_gpu_fallback, promote_by_last_band_style,
     resolve_f64_npy_sample_type, scene_absent_f64,
 };
 use crate::mosaic::render_ops::{
@@ -150,6 +150,8 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let mut first_bands: Option<RenderStyle> = None;
     let mut first_lut: Option<CustomColormap> = None;
     let mut first_acc: Option<FirstAccumulator> = None;
+    let mut first_alpha_out: Option<Vec<f32>> = None;
+    let mut first_used_continuous_alpha = false;
     let mut fold_state = MosaicFoldState::new();
     let mut tracker = SceneErrorTracker::default();
 
@@ -273,19 +275,46 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 MAX_FIRST_F64_WORKING_BYTES,
                 "width, height, or band count",
             )?;
+            let carry_alpha = matches!(scene_fmt, OutputFormat::NpyF64) && opts.return_mask;
+            let scene_has_alpha = carry_alpha
+                && cogs.iter().any(|c| {
+                    let full = c.index.full_res();
+                    cogzilla_codec::alpha_channel_index(full.samples_per_pixel as usize, &full.extra_samples).is_some()
+                });
+            let scene_needs_f64 = cogs.iter().any(|c| c.index.full_res().sample_type.needs_f64());
+            let scene_has_continuous_alpha = scene_has_alpha && !scene_needs_f64;
+            let fetch_fmt = if scene_has_continuous_alpha { OutputFormat::Npy } else { OutputFormat::RawF64 };
             let Some(raw) = tracker.observe_render(
-                render_scene_crs_bbox(tiler, &make_scene_params(OutputFormat::RawF64, false, true)).await,
+                render_scene_crs_bbox(tiler, &make_scene_params(fetch_fmt, false, true)).await,
                 scene,
                 true,
             )? else {
                 continue;
             };
             let acc = first_acc.get_or_insert_with(|| FirstAccumulator::f64(total_px, None));
+            let alpha_buf = if carry_alpha {
+                Some(first_alpha_out.get_or_insert_with(|| vec![0.0f32; total_px]).as_mut_slice())
+            } else {
+                None
+            };
             let expected_nb = bands.output_bands().max(1);
             let integer =
                 reads_whole_numbers(opts.unscale, &bands, sample_type) && scene_rule.is_all_integer();
             let round = SceneRounding::of(integer, sample_type, resample);
-            acc.push_f64_bytes_exact(&raw, expected_nb, out_h as usize, out_w as usize, round)?;
+            if scene_has_continuous_alpha {
+                first_used_continuous_alpha = true;
+                if let Some(alpha_buf) = alpha_buf {
+                    acc.push_f32_npy_into_f64_with_alpha(&raw, expected_nb, out_h as usize, out_w as usize, round, alpha_buf)?;
+                }
+            } else if scene_has_alpha {
+                let alpha_npy = render_scene_crs_bbox(tiler, &make_scene_params(OutputFormat::Npy, false, true)).await?;
+                first_used_continuous_alpha = true;
+                if let Some(alpha_buf) = alpha_buf {
+                    acc.push_f64_bytes_with_npy_alpha(&raw, &alpha_npy, expected_nb, out_h as usize, out_w as usize, round, alpha_buf)?;
+                }
+            } else {
+                acc.push_f64_bytes_exact_with_alpha(&raw, expected_nb, out_h as usize, out_w as usize, round, alpha_buf)?;
+            }
             acc.merge_dtype(scene_rule);
             tracker.used_assets.extend(scene.iter().cloned());
             if acc.is_complete() {
@@ -407,7 +436,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 }
             }
         }
-        let encoded = encode_f64_raw_or_npy(
+        let encoded = encode_f64_raw_or_npy_with_alpha(
             &vals_f64,
             out_nb,
             out_w as usize,
@@ -415,6 +444,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             final_fmt,
             opts.output_dtype.unwrap_or(kind),
             crate::output::select::npy_absent_fill(opts.unscale, opts.return_mask, opts.nodata),
+            first_alpha_out.as_deref().filter(|_| first_used_continuous_alpha),
             opts.return_mask,
         );
         let body = if matches!(final_fmt, OutputFormat::NpyF64) && ct != GEOTIFF_CONTENT_TYPE {

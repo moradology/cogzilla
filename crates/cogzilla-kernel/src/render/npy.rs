@@ -318,6 +318,23 @@ pub fn encode_npy_typed_f64_with(
     mask: bool,
     prepare: impl Fn(f64) -> f64,
 ) -> Bytes {
+    encode_npy_typed_f64_with_alpha(values, bands, height, width, kind, absent, None, mask, prepare)
+}
+
+/// Like [`encode_npy_typed_f64_with`], optionally writing a continuous `0.0..=255.0` alpha mask
+/// plane when `mask` is `true` and `alpha_mask` is provided.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_npy_typed_f64_with_alpha(
+    values: &[f64],
+    bands: usize,
+    height: usize,
+    width: usize,
+    kind: SampleType,
+    absent: Option<f64>,
+    alpha_mask: Option<&[f32]>,
+    mask: bool,
+    prepare: impl Fn(f64) -> f64,
+) -> Bytes {
     let pixels = width * height;
     let planes = bands + usize::from(mask);
     let hdr = encode_npy_header(npy_descr(kind), &[planes, height, width]);
@@ -332,6 +349,57 @@ pub fn encode_npy_typed_f64_with(
     let vals = data
         .iter()
         .map(|&v| if v.is_nan() { absent } else { prepare(v) });
+    if mask
+        && let Some(alpha) = alpha_mask.filter(|a| a.len() == pixels)
+    {
+        if matches!(
+            kind,
+            SampleType::Uint8 | SampleType::Uint16 | SampleType::Float32 | SampleType::Float64
+        ) {
+            write_npy_typed_planes(&mut out, kind, vals, None::<std::iter::Empty<bool>>);
+            match kind {
+                SampleType::Uint8 => {
+                    for &m in alpha {
+                        let b = if !m.is_finite() || m <= 0.0 {
+                            0u8
+                        } else if m >= 255.0 {
+                            255u8
+                        } else {
+                            m.round() as u8
+                        };
+                        out.push(b);
+                    }
+                }
+                SampleType::Uint16 => {
+                    for &m in alpha {
+                        let u = if !m.is_finite() || m <= 0.0 {
+                            0u16
+                        } else if m >= 255.0 {
+                            u16::MAX
+                        } else {
+                            (f64::from(m) * (f64::from(u16::MAX) / 255.0)).round() as u16
+                        };
+                        out.extend_from_slice(&u.to_le_bytes());
+                    }
+                }
+                SampleType::Float32 => {
+                    for &m in alpha {
+                        out.extend_from_slice(&m.to_le_bytes());
+                    }
+                }
+                SampleType::Float64 => {
+                    for &m in alpha {
+                        out.extend_from_slice(&f64::from(m).to_le_bytes());
+                    }
+                }
+                _ => unreachable!(),
+            }
+            return Bytes::from(out);
+        }
+        let mask_bits = Some(alpha.iter().map(|&m| is_valid_mask_sample(f64::from(m))));
+        write_npy_typed_planes(&mut out, kind, vals, mask_bits);
+        return Bytes::from(out);
+    }
     let mask_bits = mask.then(|| {
         (0..pixels).map(|i| {
             (0..bands).any(|band| data.get(band * pixels + i).is_some_and(|v| !v.is_nan()))

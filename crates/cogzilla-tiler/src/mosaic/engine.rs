@@ -444,6 +444,47 @@ impl<S: CogBlockStore> TilerContext<S> {
         Ok((planes, sample_type))
     }
 
+    /// Stream each contributing scene's raw `f64` CHW values over the tile to `each`,
+    /// merging every opened scene's sample-type rule into `opened_rule` regardless of pixel content.
+    pub async fn mosaic_scene_values_f64(
+        &self,
+        scenes: &[Vec<String>],
+        req: &TileRequest,
+        opened_rule: &mut crate::array_type::DtypeRule,
+        mut each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
+    ) -> Result<(), TilerError> {
+        let style = RenderStyle::from(&req.bands);
+        let dispatch = req.dispatch(&style);
+        if scenes.is_empty() || scenes.iter().any(|s| s.is_empty()) {
+            return Err(TilerError::BadRequest(
+                "mosaic requires at least one asset per scene".into(),
+            ));
+        }
+        let len = dispatch.style.output_bands() * (dispatch.tile_size as usize).pow(2) * 8;
+        let scene_req = TileDispatch {
+            format: OutputFormat::RawF64,
+            ..dispatch
+        };
+        let mut reading = OrderedLoads::new(
+            (0..scenes.len()).map(|i| self.render_mosaic_scene(&scenes[i], scene_req, false)),
+        );
+        let nothing = |scene: &[u8]| {
+            scene
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .all(|&v| f64::from_le_bytes(v).is_nan())
+        };
+        while let Some(scene) = reading.next(MOSAIC_SCENES_AHEAD).await {
+            let (scene, kind) = scene.map_err(SceneFailure::into_error)?;
+            opened_rule.merge(kind);
+            if scene.len() == len && !nothing(&scene) {
+                each(&scene, kind.resolve());
+            }
+        }
+        Ok(())
+    }
+
     /// Stream each contributing scene's raw `f32` CHW values over the tile to `each`.
     pub async fn mosaic_scene_values(
         &self,
@@ -451,15 +492,29 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
         each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
     ) -> Result<(), TilerError> {
+        let mut ignored = crate::array_type::DtypeRule::default();
+        self.mosaic_scene_values_with_rule(scenes, req, &mut ignored, each).await
+    }
+
+    /// Like [`Self::mosaic_scene_values`], also merging every opened scene's sample-type rule
+    /// into `opened_rule` regardless of pixel content.
+    pub async fn mosaic_scene_values_with_rule(
+        &self,
+        scenes: &[Vec<String>],
+        req: &TileRequest,
+        opened_rule: &mut crate::array_type::DtypeRule,
+        each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
+    ) -> Result<(), TilerError> {
         let style = RenderStyle::from(&req.bands);
         let dispatch = req.dispatch(&style);
-        self.mosaic_scene_values_style(scenes, dispatch, each).await
+        self.mosaic_scene_values_style(scenes, dispatch, opened_rule, each).await
     }
 
     pub(crate) async fn mosaic_scene_values_style(
         &self,
         scenes: &[Vec<String>],
         req: TileDispatch<'_>,
+        opened_rule: &mut crate::array_type::DtypeRule,
         mut each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
     ) -> Result<(), TilerError> {
         if scenes.is_empty() || scenes.iter().any(|s| s.is_empty()) {
@@ -482,6 +537,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         };
         while let Some(scene) = reading.next(MOSAIC_SCENES_AHEAD).await {
             let (scene, kind) = scene.map_err(SceneFailure::into_error)?;
+            opened_rule.merge(kind);
             if scene.len() == len && !nothing(&scene) {
                 each(&scene, kind.resolve());
             }

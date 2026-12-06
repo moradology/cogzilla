@@ -159,6 +159,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"Explicit vector sampling grid width (>= 2)\",\"in\":\"query\",\"name\":\"width\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Filter or target CRS\",\"in\":\"query\",\"name\":\"crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Fixed geodesic sample interval in metres (capped at 10,000 samples; always includes final endpoint)\",\"in\":\"query\",\"name\":\"step_m\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Fixed sample dtype for numeric NPY or GeoTIFF tiles, for example float64. Defaults to the mosaic declaration or per-tile inference.\",\"in\":\"query\",\"name\":\"output_dtype\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Format of a GetFeatureInfo answer: text/html (required in 1.3.0)\",\"in\":\"query\",\"name\":\"INFO_FORMAT\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"GeoTIFF compression codec (none, deflate, zlib, zstd)\",\"in\":\"query\",\"name\":\"tiff_compression\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Group subtree path\",\"in\":\"query\",\"name\":\"group\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
@@ -752,7 +753,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /mosaic/{name}/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding output_dtype format",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Mosaic Catalog tile (auto format)",
       "tags": [
@@ -760,7 +761,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /mosaic/{name}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {format}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {format}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding output_dtype",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Mosaic Catalog tile",
       "tags": [
@@ -776,7 +777,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /mosaic/{name}/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding output_dtype format",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Mosaic Catalog scaled tile (auto format)",
       "tags": [
@@ -784,7 +785,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /mosaic/{name}/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x.{format}": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {format}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {format}* {name}* assets asset_as_band asset_bidx asset_expression datetime collections filter filter-lang scan_limit sort_by_datetime pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding output_dtype",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Mosaic Catalog scaled tile",
       "tags": [
@@ -944,7 +945,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /mosaicjson/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding output_dtype format",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render MosaicJSON tile (auto format)",
       "tags": [
@@ -952,7 +953,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /mosaicjson/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {format}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {format}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding output_dtype",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render MosaicJSON tile",
       "tags": [
@@ -968,7 +969,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /mosaicjson/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding output_dtype format",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render MosaicJSON scaled tile (auto format)",
       "tags": [
@@ -976,7 +977,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /mosaicjson/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x.{format}": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {format}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {format}* url* pixel_selection quality_expr datetime_a datetime_b datetime_c datetime_d pixel_selection_a pixel_selection_b pixel_selection_c pixel_selection_d bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding output_dtype",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render MosaicJSON scaled tile",
       "tags": [
