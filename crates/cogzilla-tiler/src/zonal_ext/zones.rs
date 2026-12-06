@@ -159,27 +159,18 @@ where
             x_assets,
         })
     } else {
-        let mut features = Vec::new();
-        let mut x_assets = Vec::new();
-        while let Some(batch) = zone_stream.next_batch().await? {
-            if batch.is_empty() {
-                continue;
-            }
-            let (processed, used) = process_zone_batch(
-                batch,
-                effective_crs.as_ref(),
-                return_geometry,
-                max_workers,
-                &compute,
-            )
-            .await?;
-            if x_assets.is_empty() && !used.is_empty() {
-                x_assets = used;
-            }
-            for pz in processed {
-                features.push(pz.into_geojson_feature(return_geometry));
-            }
-        }
+        let (processed, x_assets) = super::stream::collect_zone_stats_from_stream(
+            &mut zone_stream,
+            effective_crs.as_ref(),
+            return_geometry,
+            max_workers,
+            &compute,
+        )
+        .await?;
+        let features: Vec<serde_json::Value> = processed
+            .into_iter()
+            .map(|pz| pz.into_geojson_feature(return_geometry))
+            .collect();
         let fc = serde_json::json!({
             "type": "FeatureCollection",
             "features": features,

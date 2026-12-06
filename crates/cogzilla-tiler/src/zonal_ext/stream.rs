@@ -593,6 +593,36 @@ pub async fn open_zone_stream<S: ByteStore>(
     Ok((stream, effective_crs))
 }
 
+pub(super) async fn collect_zone_stats_from_stream<S, F, Fut>(
+    stream: &mut ZoneFeatureStream<S>,
+    effective_crs: Option<&CrsModel>,
+    return_geometry: bool,
+    max_workers: usize,
+    compute: &Arc<F>,
+) -> Result<(Vec<ZoneStatsRecord>, Vec<String>), TilerError>
+where
+    S: ByteStore,
+    F: Fn(Arc<PolygonMask>, [f64; 4]) -> Fut + MaybeSend + MaybeSync + 'static,
+    Fut: Future<Output = Result<(serde_json::Value, Vec<String>), TilerError>>
+        + MaybeSend
+        + 'static,
+{
+    let mut records = Vec::new();
+    let mut x_assets = Vec::new();
+    while let Some(batch) = stream.next_batch().await? {
+        if batch.is_empty() {
+            continue;
+        }
+        let (processed, used) =
+            process_zone_batch(batch, effective_crs, return_geometry, max_workers, compute).await?;
+        if x_assets.is_empty() && !used.is_empty() {
+            x_assets = used;
+        }
+        records.extend(processed);
+    }
+    Ok((records, x_assets))
+}
+
 /// Stream all zones from `zones_url` (`FlatGeobuf` / `GeoParquet`) over `store`, evaluate
 /// `compute` per zone, and collect structured [`ZoneStatsRecord`]s.
 pub async fn collect_zone_stats<S, F, Fut>(
@@ -610,26 +640,14 @@ where
 {
     let (mut stream, effective_crs) = open_zone_stream(store, zones_url, opts).await?;
     let compute = Arc::new(compute);
-    let mut records = Vec::new();
-    let mut x_assets = Vec::new();
-    while let Some(batch) = stream.next_batch().await? {
-        if batch.is_empty() {
-            continue;
-        }
-        let (processed, used) = process_zone_batch(
-            batch,
-            effective_crs.as_ref(),
-            opts.return_geometry,
-            opts.max_workers,
-            &compute,
-        )
-        .await?;
-        if x_assets.is_empty() && !used.is_empty() {
-            x_assets = used;
-        }
-        records.extend(processed);
-    }
-    Ok((records, x_assets))
+    collect_zone_stats_from_stream(
+        &mut stream,
+        effective_crs.as_ref(),
+        opts.return_geometry,
+        opts.max_workers,
+        &compute,
+    )
+    .await
 }
 
 /// Estimate peak transient working memory (bytes) for [`compute_dataset_polygon_stats`]
