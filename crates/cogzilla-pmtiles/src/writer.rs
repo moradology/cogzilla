@@ -13,6 +13,8 @@ use crate::directory::{DirEntry, compress_pmtiles_bytes, encode_directory};
 use crate::header::{Compression, PMTILES_HEADER_LEN, PmTilesHeader, TileType, xyz_wgs84_bounds};
 use crate::hilbert::zxy_to_tile_id;
 
+const MAX_ROOT_BYTES: usize = 16_384 - PMTILES_HEADER_LEN;
+
 /// Builder assembling a clustered PMTiles v3 binary archive in memory.
 #[derive(Debug)]
 pub struct PmTilesBuilder {
@@ -53,8 +55,9 @@ impl PmTilesBuilder {
         self
     }
 
+    /// Set the root splitting threshold in bytes, clamped to `16..=16_257`.
     pub fn with_max_root_bytes(mut self, max_root_bytes: usize) -> Self {
-        self.max_root_bytes = max_root_bytes.max(16);
+        self.max_root_bytes = max_root_bytes.clamp(16, MAX_ROOT_BYTES);
         self
     }
 
@@ -93,10 +96,9 @@ impl PmTilesBuilder {
         let mut addressed_tiles_count = 0u64;
         let mut tile_contents_count = 0u64;
 
+        let mut previous_id = None;
         for (tile_id, raw_payload, z, x, y) in self.tiles {
-            if let Some(prev) = entries.last()
-                && prev.tile_id == tile_id
-            {
+            if previous_id.replace(tile_id) == Some(tile_id) {
                 return Err(PmTilesError::InvalidDirectory(format!(
                     "duplicate tile_id {tile_id} ({z}/{x}/{y})"
                 )));
@@ -189,7 +191,6 @@ impl PmTilesBuilder {
         let tile_data_offset = leaf_dirs_offset + leaf_dirs_len;
         let tile_data_len = tile_data.len() as u64;
 
-        let clamp_e7 = |deg: f64| -> i32 { (deg * 1e7).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32 };
         let header = PmTilesHeader {
             root_dir_offset,
             root_dir_bytes,
@@ -208,13 +209,13 @@ impl PmTilesBuilder {
             tile_type: self.tile_type,
             min_zoom,
             max_zoom,
-            min_lon_e7: clamp_e7(min_lon),
-            min_lat_e7: clamp_e7(min_lat),
-            max_lon_e7: clamp_e7(max_lon),
-            max_lat_e7: clamp_e7(max_lat),
+            min_lon_e7: (min_lon * 1e7).floor() as i32,
+            min_lat_e7: (min_lat * 1e7).floor() as i32,
+            max_lon_e7: (max_lon * 1e7).ceil() as i32,
+            max_lat_e7: (max_lat * 1e7).ceil() as i32,
             center_zoom: ((min_zoom as u16 + max_zoom as u16) / 2) as u8,
-            center_lon_e7: clamp_e7(0.5 * (min_lon + max_lon)),
-            center_lat_e7: clamp_e7(0.5 * (min_lat + max_lat)),
+            center_lon_e7: (0.5 * (min_lon + max_lon) * 1e7).round() as i32,
+            center_lat_e7: (0.5 * (min_lat + max_lat) * 1e7).round() as i32,
         };
 
         let total_len = (tile_data_offset + tile_data_len) as usize;
@@ -251,9 +252,63 @@ mod tests {
             Err(PmTilesError::InvalidTileCoord(_))
         ));
 
-        b.add_tile(2, 1, 1, vec![1, 2]).unwrap();
-        b.add_tile(2, 1, 1, vec![3, 4]).unwrap();
+        b.add_tile(0, 0, 0, vec![1]).unwrap();
+        b.add_tile(1, 0, 0, vec![1]).unwrap(); // merges into the run starting at ID 0
+        b.add_tile(1, 0, 0, vec![2]).unwrap();
+        assert!(matches!(b.build(), Err(PmTilesError::InvalidDirectory(msg))
+            if msg.contains("duplicate tile_id 1")));
+    }
+
+    #[test]
+    fn build_rejects_empty_stored_payload() {
+        let mut b = PmTilesBuilder::new(TileType::Mvt).with_tile_compression(Compression::None);
+        b.add_tile(0, 0, 0, vec![]).unwrap();
         assert!(matches!(b.build(), Err(PmTilesError::InvalidDirectory(_))));
+
+        let mut b = PmTilesBuilder::new(TileType::Mvt).with_tile_compression(Compression::Gzip);
+        b.add_tile(0, 0, 0, vec![]).unwrap();
+        let hdr = PmTilesHeader::parse(&b.build().unwrap()).unwrap();
+        assert!(hdr.tile_data_bytes > 0);
+    }
+
+    #[test]
+    fn zoom_31_header_round_trips_and_accepts_its_tile() {
+        let mut b = PmTilesBuilder::new(TileType::Png);
+        b.add_tile(31, 0, 0, vec![1]).unwrap();
+        let mut hdr = PmTilesHeader::parse(&b.build().unwrap()).unwrap();
+        assert_eq!((hdr.min_zoom, hdr.max_zoom), (31, 31));
+        assert!(hdr.tile_within_bounds(31, 0, 0));
+        hdr.max_zoom = 32;
+        assert!(matches!(
+            PmTilesHeader::parse(&hdr.encode()),
+            Err(PmTilesError::InvalidHeader(_))
+        ));
+        assert!(!hdr.tile_within_bounds(32, 0, 0));
+    }
+
+    #[test]
+    fn polar_tile_bounds_round_outwards_and_center_rounds_to_nearest_e7() {
+        let mut b = PmTilesBuilder::new(TileType::Png);
+        b.add_tile(30, 0, 0, vec![1]).unwrap();
+        let hdr = PmTilesHeader::parse(&b.build().unwrap()).unwrap();
+        assert_eq!((hdr.min_lon_e7, hdr.max_lon_e7), (-1_800_000_000, -1_799_999_996));
+        assert_eq!((hdr.min_lat_e7, hdr.max_lat_e7), (850_511_287, 850_511_288));
+        assert_eq!((hdr.center_lon_e7, hdr.center_lat_e7), (-1_799_999_998, 850_511_288));
+    }
+
+    #[test]
+    fn oversized_root_budget_still_keeps_root_in_first_16_kib() {
+        let mut b = PmTilesBuilder::new(TileType::Png)
+            .with_internal_compression(Compression::None)
+            .with_deduplicate(false)
+            .with_max_root_bytes(20_000);
+        for id in 0..4096 {
+            let (z, x, y) = crate::tile_id_to_zxy(id).unwrap();
+            b.add_tile(z, x, y, vec![1]).unwrap();
+        }
+        let hdr = PmTilesHeader::parse(&b.build().unwrap()).unwrap();
+        assert!(hdr.root_dir_offset + hdr.root_dir_bytes <= 16_384);
+        assert!(hdr.leaf_dirs_bytes > 0);
     }
 
     #[test]

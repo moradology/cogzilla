@@ -19,9 +19,17 @@ pub struct DirEntry {
     pub tile_id: u64,
     /// Relative byte offset (`leaf_dirs_offset` if `run_length == 0`, else `tile_data_offset`).
     pub offset: u64,
+    /// Stored byte length, which must be positive for both tiles and leaf pointers.
     pub length: u64,
     /// `0` denotes a leaf directory pointer; `>= 1` denotes a run of identical tiles.
     pub run_length: u64,
+}
+
+fn check_entry_length(length: u64) -> Result<(), PmTilesError> {
+    if length == 0 {
+        return Err(PmTilesError::InvalidDirectory("directory entry has zero length".into()));
+    }
+    Ok(())
 }
 
 /// Result of looking up `tile_id` inside one directory table.
@@ -165,6 +173,7 @@ pub fn parse_uncompressed_directory(raw: &[u8]) -> Result<Vec<DirEntry>, PmTiles
     }
     for e in &mut entries {
         e.length = read_varint(raw, &mut pos)?;
+        check_entry_length(e.length)?;
     }
     for i in 0..count {
         let tmp = read_varint(raw, &mut pos)?;
@@ -221,6 +230,7 @@ pub fn encode_uncompressed_directory(entries: &[DirEntry]) -> Result<Vec<u8>, Pm
         write_varint(&mut out, e.run_length);
     }
     for e in entries {
+        check_entry_length(e.length)?;
         write_varint(&mut out, e.length);
     }
     for (i, e) in entries.iter().enumerate() {
@@ -272,10 +282,11 @@ fn resolve_tile_span(
     offset: u64,
     length: u64,
 ) -> Result<(u64, u64), PmTilesError> {
+    check_entry_length(length)?;
     let rel_end = offset.checked_add(length).ok_or_else(|| {
         PmTilesError::InvalidDirectory("tile entry offset + length overflow".into())
     })?;
-    if header.tile_data_bytes > 0 && rel_end > header.tile_data_bytes {
+    if rel_end > header.tile_data_bytes {
         return Err(PmTilesError::InvalidDirectory(format!(
             "tile entry range {offset}..{rel_end} exceeds tile_data_bytes ({})",
             header.tile_data_bytes
@@ -294,7 +305,7 @@ fn resolve_tile_span(
 /// pair ready for range reads.
 ///
 /// Rejects leaf directory pointers (`run_length == 0`), `u64` offset/end overflows, and
-/// (when `header.tile_data_bytes > 0`) entries extending past `tile_data_bytes`.
+/// entries extending past `tile_data_bytes`.
 pub fn resolve_tile(
     header: &PmTilesHeader,
     entry: &DirEntry,
@@ -311,8 +322,7 @@ pub fn resolve_tile(
 /// Resolve a relative [`DirLookup`] result against `header` into an absolute archive byte range
 /// (`tile_data_offset + offset` for tiles vs `leaf_dirs_offset + offset` for leaf directories).
 ///
-/// Rejects `u64` offset overflows and (when the corresponding header section length is non-zero)
-/// ranges that extend past the declared section bounds.
+/// Rejects `u64` offset overflows and ranges that extend past the declared section bounds.
 pub fn resolve_dir_lookup(
     header: &PmTilesHeader,
     lookup: DirLookup,
@@ -327,15 +337,11 @@ pub fn resolve_dir_lookup(
             Ok(TileLookupStep::Tile { start, end })
         }
         DirLookup::Leaf { offset, length } => {
-            if length == 0 {
-                return Err(PmTilesError::InvalidDirectory(
-                    "leaf directory entry has zero length".into(),
-                ));
-            }
+            check_entry_length(length)?;
             let rel_end = offset.checked_add(length).ok_or_else(|| {
                 PmTilesError::InvalidDirectory("leaf entry offset + length overflow".into())
             })?;
-            if header.leaf_dirs_bytes > 0 && rel_end > header.leaf_dirs_bytes {
+            if rel_end > header.leaf_dirs_bytes {
                 return Err(PmTilesError::InvalidDirectory(format!(
                     "leaf entry range {offset}..{rel_end} exceeds leaf_dirs_bytes ({})",
                     header.leaf_dirs_bytes
@@ -766,13 +772,29 @@ mod tests {
         let overflow = [DirEntry {
             tile_id: 0,
             offset: u64::MAX,
-            length: 0,
+            length: 1,
             run_length: 1,
         }];
         assert!(matches!(
             encode_uncompressed_directory(&overflow),
             Err(PmTilesError::InvalidDirectory(_))
         ));
+    }
+
+    #[test]
+    fn directory_rejects_zero_stored_length_for_tiles_and_leaves() {
+        for run_length in [0, 1] {
+            let entry = DirEntry { tile_id: 0, offset: 0, length: 0, run_length };
+            assert!(matches!(
+                encode_uncompressed_directory(&[entry]),
+                Err(PmTilesError::InvalidDirectory(_))
+            ));
+            let raw = [1, 0, run_length as u8, 0, 1];
+            assert!(matches!(
+                parse_uncompressed_directory(&raw),
+                Err(PmTilesError::InvalidDirectory(_))
+            ));
+        }
     }
 
     #[test]
@@ -983,7 +1005,6 @@ mod tests {
         ));
 
         hdr.leaf_dirs_offset = u64::MAX - 5;
-        hdr.leaf_dirs_bytes = 0;
         assert!(matches!(
             resolve_dir_lookup(
                 &hdr,
@@ -994,6 +1015,22 @@ mod tests {
             ),
             Err(PmTilesError::InvalidDirectory(_))
         ));
+    }
+
+    #[test]
+    fn empty_sections_reject_one_byte_entries() {
+        let mut hdr = test_header();
+        hdr.tile_data_bytes = 0;
+        hdr.leaf_dirs_bytes = 0;
+        for entry in [
+            DirLookup::Tile { offset: 0, length: 1 },
+            DirLookup::Leaf { offset: 0, length: 1 },
+        ] {
+            assert!(matches!(
+                resolve_dir_lookup(&hdr, entry),
+                Err(PmTilesError::InvalidDirectory(_))
+            ));
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! PMTiles v3 127-byte binary header parser, serializer, and coordinate bounds helpers.
 
 use crate::PmTilesError;
+use crate::hilbert::MAX_ZOOM;
 
 /// Exact byte length of the PMTiles v3 binary header.
 pub const PMTILES_HEADER_LEN: usize = 127;
@@ -301,9 +302,9 @@ impl PmTilesHeader {
                 "min_zoom ({min_zoom}) > max_zoom ({max_zoom})"
             )));
         }
-        if max_zoom > 30 {
+        if max_zoom > MAX_ZOOM {
             return Err(PmTilesError::InvalidHeader(format!(
-                "max_zoom ({max_zoom}) exceeds supported WebMercator range 0..=30"
+                "max_zoom ({max_zoom}) exceeds supported WebMercator range 0..={MAX_ZOOM}"
             )));
         }
 
@@ -408,7 +409,7 @@ impl PmTilesHeader {
     /// True if XYZ tile `(z, x, y)` falls within `[min_zoom..=max_zoom]`, WebMercator matrix
     /// bounds `0..2^z`, and (when declared) overlaps the archive's WGS84 bounds.
     pub fn tile_within_bounds(&self, z: u8, x: u32, y: u32) -> bool {
-        if z < self.min_zoom || z > self.max_zoom || z > 30 {
+        if z < self.min_zoom || z > self.max_zoom || z > MAX_ZOOM {
             return false;
         }
         let n = 1u64 << (z as u32);
@@ -420,13 +421,11 @@ impl PmTilesHeader {
         }
         let [tw, ts, te, tn] = xyz_wgs84_bounds(z, x, y);
         let [aw, as_, ae, an] = self.wgs84_bounds();
-        // Scale the boundary-touching tolerance to the smaller of the tile and archive spans
-        // (capped at 1e-6 deg) so high-zoom tiles (up to z30, ~3.35e-7 deg wide) with tight
-        // E7-rounded archive bounds are accepted while exact boundary-touching neighbors
-        // (including floating-point jitter from mercator_to_lonlat_deg) are still rejected.
-        let lon_eps = ((te - tw).min(ae - aw) * 1e-3).min(1e-6);
-        let lat_eps = ((tn - ts).min(an - as_) * 1e-3).min(1e-6);
-        te > aw + lon_eps && tw < ae - lon_eps && tn > as_ + lat_eps && ts < an - lat_eps
+        let south = ts.max(as_);
+        let north = tn.min(an);
+        // Longitude grid edges are exact. Allow for roundoff in inverse-Mercator latitude.
+        let lat_roundoff = 2.0 * f64::EPSILON * north.abs().max(south.abs());
+        te.min(ae) > tw.max(aw) && north - south > lat_roundoff
     }
 
     /// True if `(lon, lat)` falls within `[min_lon..=max_lon] × [min_lat..=max_lat]` (or global WebMercator).
@@ -448,11 +447,12 @@ impl PmTilesHeader {
 
 /// WGS84 `[min_lon, min_lat, max_lon, max_lat]` of WebMercator XYZ tile `(z, x, y)`.
 pub fn xyz_wgs84_bounds(z: u8, x: u32, y: u32) -> [f64; 4] {
-    let (min_x, min_y, max_x, max_y) =
-        cogzilla_raster::tile_bounds_3857(cogzilla_raster::TileCoord { z, x, y });
-    let (min_lon, min_lat) = cogzilla_raster::mercator_to_lonlat_deg(min_x, min_y);
-    let (max_lon, max_lat) = cogzilla_raster::mercator_to_lonlat_deg(max_x, max_y);
-    [min_lon, min_lat, max_lon, max_lat]
+    let n = (1u64 << z) as f64;
+    // Evaluate each shared grid edge from its integer index, including the equator and dateline.
+    let lon = |col: f64| 360.0 * (col / n) - 180.0;
+    let lat = |row: f64| ((1.0 - 2.0 * row / n) * std::f64::consts::PI).sinh().atan().to_degrees();
+    let (x, y) = (f64::from(x), f64::from(y));
+    [lon(x), lat(y + 1.0), lon(x + 1.0), lat(y)]
 }
 
 #[cfg(test)]
@@ -598,6 +598,21 @@ mod tests {
         assert!(!h.tile_within_bounds(2, 2, 1));
         assert!(!h.tile_within_bounds(2, 1, 2));
         assert!(!h.tile_within_bounds(2, 3, 3));
+    }
+
+    #[test]
+    fn tile_within_bounds_detects_one_e7_of_overlap() {
+        let mut h = global_header();
+        h.min_lon_e7 = -10_000_000;
+        h.min_lat_e7 = -10_000_000;
+        h.max_lon_e7 = 1;
+        h.max_lat_e7 = 1;
+        assert!(h.tile_within_bounds(1, 1, 0));
+        h.max_lon_e7 = 0;
+        assert!(!h.tile_within_bounds(1, 1, 0));
+        assert!(h.tile_within_bounds(1, 0, 0));
+        h.max_lat_e7 = 0;
+        assert!(!h.tile_within_bounds(1, 0, 0));
     }
 
     #[test]
