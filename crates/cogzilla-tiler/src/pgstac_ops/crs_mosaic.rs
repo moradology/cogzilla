@@ -424,6 +424,7 @@ where
             width,
             height,
             crate::encode::EncodePictureOptions {
+                two_band: false,
                 formula: None,
                 asked,
                 jpeg_quality: p.jpeg_quality,

@@ -725,8 +725,8 @@ impl PlanesTile {
         }
         let mut formula = look.formula;
         let max_read_ahead = if first { 1 } else { MOSAIC_SCENES_AHEAD };
-        let (rgba, bands, full) = match self.mosaic_f32(tiler, scenes, &headers, max_read_ahead).await? {
-            None => (vec![0u8; pixels * 4], 1, false),
+        let (rgba, bands) = match self.mosaic_f32(tiler, scenes, &headers, max_read_ahead).await? {
+            None => (vec![0u8; pixels * 4], 1),
             Some((selected, sample_type, widest)) => {
                 let math = self.expression.is_some() || self.assets.iter().any(|a| a.expression.is_some());
                 let default = match (math, selected.bands) {
@@ -735,15 +735,6 @@ impl PlanesTile {
                     (true, _) => (-1.0, 1.0),
                 };
                 let per_band = selected.values.len() / selected.bands.max(1);
-                let full =
-                    (0..per_band).all(|i| selected.values.iter().skip(i).step_by(per_band).any(|v| !v.is_nan()));
-                let driver = match look.asked {
-                    Some((OutputFormat::Jpeg { .. }, _)) => "JPEG",
-                    Some((OutputFormat::Webp { .. }, _)) => "WEBP",
-                    Some(_) => "PNG",
-                    None if full => "JPEG",
-                    None => "PNG",
-                };
                 if (look.custom.is_some() || look.mapped) && selected.bands != 1 {
                     return Err(TilerError::BadRequest("Source data must be 1 band".into()));
                 }
@@ -781,31 +772,22 @@ impl PlanesTile {
                     formula = None;
                 }
                 let rgba = paint_bands(&selected, pixels, look.rescale, default, look.colormap, look.custom, before_map).map_err(|bands| {
+                    let driver = match look.asked {
+                        Some((OutputFormat::Jpeg { .. }, _)) => "JPEG",
+                        Some((OutputFormat::Webp { .. }, _)) => "WEBP",
+                        Some(_) => "PNG",
+                        None if (0..per_band).all(|i| selected.values.iter().skip(i).step_by(per_band).any(|v| !v.is_nan())) => "JPEG",
+                        None => "PNG",
+                    };
                     TilerError::BadRequest(format!(
                         "Could not encode array of shape ({bands},{height},{width}) and of datatype `uint8` using {driver} driver"
                     ))
                 })?;
-                let full = if look.custom.is_some() { rgba.chunks_exact(4).all(|p| p[3] != 0) } else { full };
-                (rgba, selected.bands, full)
+                (rgba, selected.bands)
             }
         };
-        let asked = match look.asked {
-            Some(asked) => asked,
-            None => {
-                if full {
-                    (OutputFormat::Jpeg { quality: look.jpeg_quality }, "image/jpeg")
-                } else {
-                    (OutputFormat::Png, "image/png")
-                }
-            }
-        };
-        if bands == 2 && matches!(asked.0, OutputFormat::Jpeg { .. }) {
-            return Err(TilerError::BadRequest(format!(
-                "Could not encode array of shape (2,{height},{width}) and of datatype `uint8` using JPEG driver"
-            )));
-        }
         let grey = bands == 1 && !look.mapped && look.custom.is_none();
-        if let (OutputFormat::Npy, content_type) = asked {
+        if let Some((OutputFormat::Npy, content_type)) = look.asked {
             let mut rgba = rgba;
             if let Some(formula) = formula {
                 formula.apply_buffer_in_place(&mut rgba, 4);
@@ -823,7 +805,8 @@ impl PlanesTile {
             height,
             crate::encode::EncodePictureOptions {
                 formula,
-                asked: Some(asked),
+                asked: look.asked,
+                two_band: bands == 2,
                 jpeg_quality: look.jpeg_quality,
                 return_mask: look.return_mask,
                 grey,

@@ -342,17 +342,14 @@ where
             && one_grey_band(&treq.bands)
             && !(cb.has_embedded_palette)(&first, &treq.bands);
         let mut rgba = if first_selection && exact {
-            if (cb.paint_selected)(&treq.bands, &Selected { bands: 0, values: Vec::new() }, 0).is_none() {
-                return Err(TilerError::BadRequest("not a band of values".into()));
-            }
             treq.format = OutputFormat::RawF32;
             let raw = tiler.render_mosaic_scenes_serial(p.scenes, &treq).await?;
-            let values = f32s(&raw);
-            if values.len() == dim * dim {
-                (cb.paint_selected)(&treq.bands, &Selected { bands: 1, values }, dim * dim).unwrap_or_else(|| vec![0u8; dim * dim * 4])
-            } else {
-                vec![0u8; dim * dim * 4]
+            let pixels = dim * dim;
+            if raw.len() != pixels * size_of::<f32>() {
+                return Err(TilerError::BadGateway("unexpected grayscale mosaic byte length".into()));
             }
+            (cb.paint_selected)(&treq.bands, &Selected { bands: 1, values: f32s(&raw) }, pixels)
+                .ok_or_else(|| TilerError::BadRequest("not a band of values".into()))?
         } else if let Some(method) = p.selection.filter(|&method| method != Selection::First) {
             if (cb.paint_selected)(&treq.bands, &Selected { bands: 0, values: Vec::new() }, 0).is_none() {
                 return Err(TilerError::BadRequest("pixel_selection other than 'first' cannot be used with a terrain encoding".into()));
@@ -487,6 +484,7 @@ where
             dim,
             dim,
             crate::encode::EncodePictureOptions {
+                two_band: false,
                 formula,
                 asked,
                 jpeg_quality: p.jpeg_quality,

@@ -89,6 +89,7 @@ fn encode_raw_f32_or_npy_preserves_rectangular_height_width_1670() {
 fn pgstac_ops_encoding_reexports_produce_exact_same_bytes() {
     let rgba = vec![10u8, 20, 30, 255, 40, 50, 60, 0, 70, 80, 90, 255, 100, 110, 120, 255];
     let opts = EncodePictureOptions {
+        two_band: false,
         formula: None,
         asked: Some((OutputFormat::Png, "image/png")),
         jpeg_quality: 85,

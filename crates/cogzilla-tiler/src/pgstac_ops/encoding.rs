@@ -127,8 +127,10 @@ pub fn one_grey_band(bands: &RenderStyle) -> bool {
             | RenderStyle::ComplexCoherence { colormap: ColormapName::Grayscale, .. }
             | RenderStyle::Spectral { colormap: ColormapName::Grayscale, .. }
             | RenderStyle::ExprVm { colormap: ColormapName::Grayscale, .. }
-            | RenderStyle::Speckle { post: None, colormap: ColormapName::Grayscale, .. }
             | RenderStyle::Speckle { post: Some(cogzilla_kernel::SpectralExpr::Db), colormap: ColormapName::Grayscale, .. }
+    ) || matches!(
+        bands,
+        RenderStyle::Speckle { post: None, bands_1based, colormap: ColormapName::Grayscale, .. } if bands_1based.len() == 1
     ) || matches!(
         bands,
         RenderStyle::Dem { algorithm, colormap: ColormapName::Grayscale, .. } if !algorithm.is_colorized_rgba()
