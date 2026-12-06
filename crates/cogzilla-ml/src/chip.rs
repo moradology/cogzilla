@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::MlError;
-use crate::manifest::{ManifestPatch, write_atomic};
+use crate::manifest::{ManifestPatch, TempFileGuard, write_atomic};
 use crate::tensor::{
     SafeTensorDtype, TarWriter, TensorEntry, encode_safetensors, f32_slice_to_le_bytes,
     i32_slice_to_le_bytes, parse_tar_entries, u32_slice_to_le_bytes,
@@ -1067,52 +1067,7 @@ where
                     chunk.to_vec()
                 };
 
-                struct PartFileGuard {
-                    path: std::path::PathBuf,
-                    committed: bool,
-                }
-                impl Drop for PartFileGuard {
-                    fn drop(&mut self) {
-                        if !self.committed {
-                            let _ = std::fs::remove_file(&self.path);
-                        }
-                    }
-                }
-                static PART_SEQ: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(1);
-                // Arm `PartFileGuard` ONLY *after* exclusive `create_new` succeeds so an
-                // `AlreadyExists` error can never unlink a pre-existing file (#1667).
-                let (file, part_path) = {
-                    let mut attempts = 0u32;
-                    loop {
-                        let part_seq =
-                            PART_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let cand = cfg.out_dir.join(format!(
-                            "shard-{shard_idx:05}.tar.part.{}.{part_seq}",
-                            std::process::id()
-                        ));
-                        match std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&cand)
-                        {
-                            Ok(f) => break (f, cand),
-                            Err(e)
-                                if e.kind() == std::io::ErrorKind::AlreadyExists
-                                    && attempts < 8 =>
-                            {
-                                attempts += 1;
-                            }
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
-                };
-                // Declare `part_guard` BEFORE `tw` so Rust closes/drops `tw` before `PartFileGuard::drop`
-                // unlinks `part_path` on async cancellation or error (#1667).
-                let mut part_guard = PartFileGuard {
-                    path: part_path.clone(),
-                    committed: false,
-                };
+                let (part_guard, file) = TempFileGuard::sibling(&final_path, "part")?;
                 let mut tw = TarWriter::new(std::io::BufWriter::new(file));
                 for (name, data) in &kept_entries {
                     tw.write_entry(name, data)?;
@@ -1149,7 +1104,8 @@ where
                     }
                 }
 
-                let need_write = !emitted_ids.is_empty()
+                let empty = emitted_ids.is_empty();
+                let need_write = !empty
                     && (newly_emitted_in_shard > 0
                         || !final_path.exists()
                         || kept_entries.len() != existing_entries_len);
@@ -1168,12 +1124,11 @@ where
                 }
                 if need_write {
                     tw.finish()?;
-                    std::fs::rename(&part_path, &final_path)?;
-                    part_guard.committed = true;
+                    part_guard.commit()?;
                     summary.shards_written += 1;
                 } else {
                     drop(tw);
-                    if replacement.is_some() && final_path.try_exists()? {
+                    if empty && final_path.try_exists()? {
                         std::fs::remove_file(&final_path)?;
                     }
                 }

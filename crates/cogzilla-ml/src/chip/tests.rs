@@ -520,7 +520,7 @@ async fn run_chip_webdataset_tar_error_cleans_up_part_file_and_preserves_existin
         .unwrap_err();
     assert!(!err.to_string().is_empty());
 
-    // Original shard must remain untouched and PartFileGuard must unlink the `.tar.part.*` file.
+    // Original shard must remain untouched and TempFileGuard must unlink the `.tar.part.*` file.
     assert_eq!(std::fs::read(&shard_path).unwrap(), sentinel);
     assert_no_stray_temp_or_part_files(tmp.path());
 }
@@ -609,7 +609,7 @@ async fn run_chip_webdataset_tar_drop_cancels_cleanly_and_unlinks_part_file() {
             1,
             "expected active .tar.part.* file before cancellation, found: {part_files:?}"
         );
-        // `fut` drops here, exercising `PartFileGuard::drop` after `TarWriter` drops.
+        // `fut` drops here, exercising `TempFileGuard::drop` after `TarWriter` drops.
     }
 
     assert_no_stray_temp_or_part_files(tmp.path());

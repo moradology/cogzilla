@@ -255,10 +255,18 @@ pub(crate) mod wasm_impl {
         waiter: Rc<RefCell<WaiterState>>,
     }
 
+    #[derive(Default)]
     struct PendingBatch {
         items: Vec<QueuedRange>,
         queued_bytes: u64,
-        flushed: bool,
+    }
+
+    impl PendingBatch {
+        fn push(&mut self, range: QueuedRange, cfg: &CoalescerConfig) -> bool {
+            self.queued_bytes = self.queued_bytes.saturating_add(u64::from(range.len));
+            self.items.push(range);
+            self.items.len() >= cfg.early_flush_items || self.queued_bytes >= cfg.early_flush_bytes
+        }
     }
 
     async fn yield_microtask() {
@@ -643,7 +651,6 @@ pub(crate) mod wasm_impl {
 
         let mut active = slots.len();
         let mut stream_pos = span_start;
-        let mut total_bytes_read: u64 = 0;
         let mut clean_eof = false;
 
         loop {
@@ -692,7 +699,7 @@ pub(crate) mod wasm_impl {
             let chunk_start = stream_pos;
             let chunk_end = stream_pos.saturating_add(chunk_len as u64);
             stream_pos = chunk_end;
-            total_bytes_read = total_bytes_read.saturating_add(chunk_len as u64);
+            on_remote_bytes(chunk_len as u64);
 
             for slot in &mut slots {
                 if slot.done {
@@ -743,9 +750,6 @@ pub(crate) mod wasm_impl {
         }
 
         drop(_lock_guard);
-        if total_bytes_read > 0 {
-            on_remote_bytes(total_bytes_read);
-        }
 
         // Handle remaining incomplete (non-cancelled) slots with the same EOF contract as the
         // buffered path: a clean EOF with unknown total length satisfies range probes, whereas a
@@ -874,32 +878,12 @@ pub(crate) mod wasm_impl {
 
             let (batch_rc, is_new, should_early_flush) = {
                 let mut map = self.pending.borrow_mut();
-                if let Some(existing) = map.get(&key).cloned() {
-                    let mut b = existing.borrow_mut();
-                    b.items.push(QueuedRange {
-                        offset,
-                        len: len_u32,
-                        waiter: Rc::clone(&waiter),
-                    });
-                    b.queued_bytes = b.queued_bytes.saturating_add(len);
-                    let early = b.items.len() >= cfg.early_flush_items
-                        || b.queued_bytes >= cfg.early_flush_bytes;
-                    drop(b);
-                    (existing, false, early)
-                } else {
-                    let batch = Rc::new(RefCell::new(PendingBatch {
-                        items: vec![QueuedRange {
-                            offset,
-                            len: len_u32,
-                            waiter: Rc::clone(&waiter),
-                        }],
-                        queued_bytes: len,
-                        flushed: false,
-                    }));
-                    let early = 1 >= cfg.early_flush_items || len >= cfg.early_flush_bytes;
-                    map.insert(key.clone(), Rc::clone(&batch));
-                    (batch, true, early)
-                }
+                let batch = map.entry(key.clone()).or_default();
+                let mut pending = batch.borrow_mut();
+                let is_new = pending.items.is_empty();
+                let range = QueuedRange { offset, len: len_u32, waiter: Rc::clone(&waiter) };
+                let early = pending.push(range, &cfg);
+                (Rc::clone(batch), is_new, early)
             };
 
             if should_early_flush {
@@ -927,22 +911,13 @@ pub(crate) mod wasm_impl {
             F: Fn(u64) + Clone + 'static,
         {
             let items = {
-                let mut b = batch_rc.borrow_mut();
-                if b.flushed {
+                let mut map = self.pending.borrow_mut();
+                if !map.get(&key).is_some_and(|cur| Rc::ptr_eq(cur, &batch_rc)) {
                     return;
                 }
-                b.flushed = true;
-                std::mem::take(&mut b.items)
+                map.remove(&key);
+                std::mem::take(&mut batch_rc.borrow_mut().items)
             };
-            {
-                let mut map = self.pending.borrow_mut();
-                if map
-                    .get(&key)
-                    .is_some_and(|cur| Rc::ptr_eq(cur, &batch_rc))
-                {
-                    map.remove(&key);
-                }
-            }
             // Pre-dispatch pruning (#1393 / #1385): drop any caller that canceled before flush!
             let items: Vec<QueuedRange> = items
                 .into_iter()

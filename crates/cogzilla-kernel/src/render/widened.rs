@@ -718,6 +718,37 @@ struct WideScratch {
 }
 
 impl WideScratch {
+    fn prepare(
+        &mut self,
+        us: &[f32],
+        vs: &[f32],
+        src: &BandSource<'_>,
+        tbl: SeparableTables<'_>,
+        seg_w: usize,
+        need_inbounds: bool,
+    ) -> bool {
+        for (mask, coords, taps, size) in [
+            (&mut self.col_ok, us, tbl.cols, src.ifd_w()),
+            (&mut self.row_ok, vs, tbl.rows, src.ifd_h()),
+        ] {
+            mask.clear();
+            mask.extend(coords.iter().enumerate().map(|(k, &coord)| {
+                let (start, weights) = taps.taps(k);
+                BandSource::axis_contains_sample(coord, size)
+                    && (!need_inbounds || (start >= 0 && start + weights.len() as i32 <= size))
+            }));
+        }
+        // Fixed-width dots may read past the segment into this zero-weight tail.
+        let end = seg_w + tbl.cols.stride;
+        if self.seg.len() < end {
+            self.seg.resize(end, 0.0);
+        }
+        self.seg[seg_w..end].fill(0.0);
+        self.tags.clear();
+        self.tags.resize(tbl.rows.stride + 1, i32::MIN);
+        self.col_ok.iter().all(|&ok| ok)
+    }
+
     #[inline]
     fn trim_oversized(&mut self) {
         super::trim_tls_vec(&mut self.hs, 64 * 1024);
@@ -1268,34 +1299,9 @@ pub(super) fn widened_plane_separable_into_with_tables(
     WIDE_SCRATCH.with(|cell| {
         let mut guard = WideScratchGuard(cell.borrow_mut());
         let sc = &mut *guard.0;
-        // Columns / rows the passes handle: sample point in range and, on clean or positive-kernel
-        // data, the whole footprint inside the raster (border pixels whose kernel overhangs the
-        // raster fall through to `sample_kernel_widened`, which compares against `0.5 * in_wtot`).
-        let need_inbounds = clean || positive;
-        sc.col_ok.clear();
-        let mut all_cols_ok = true;
-        for k in 0..w {
-            let (st, t) = cols.taps(k);
-            let ok = BandSource::axis_contains_sample(us[k], src.ifd_w())
-                && (!need_inbounds || (st >= 0 && st + t.len() as i32 <= src.ifd_w()));
-            all_cols_ok &= ok;
-            sc.col_ok.push(ok);
-        }
-        sc.row_ok.clear();
-        for k in 0..h {
-            let (st, t) = rows.taps(k);
-            sc.row_ok.push(
-                BandSource::axis_contains_sample(vs[k], src.ifd_h())
-                    && (!need_inbounds || (st >= 0 && st + t.len() as i32 <= src.ifd_h())),
-            );
-        }
         let seg_w = if gc0 <= gc1 { (gc1 - gc0 + 1) as usize } else { 0 };
-        // Zero tail so fixed-width dots may read past the last column (with zero weights).
         let pad = cols.stride;
-        if sc.seg.len() < seg_w + pad {
-            sc.seg.resize(seg_w + pad, 0.0);
-        }
-        sc.seg[seg_w..seg_w + pad].fill(0.0);
+        let all_cols_ok = sc.prepare(us, vs, src, tbl, seg_w, clean || positive);
         for buf in [&mut sc.hs, &mut sc.hw] {
             if buf.len() < ring * w {
                 buf.resize(ring * w, 0.0);
@@ -1304,8 +1310,6 @@ pub(super) fn widened_plane_separable_into_with_tables(
         if sc.wrow.len() < w {
             sc.wrow.resize(w, 0.0);
         }
-        sc.tags.clear();
-        sc.tags.resize(ring, i32::MIN);
         let WideScratch { seg, hs, hw, tags, wrow, col_ok, row_ok } = sc;
         let seg = &mut seg[..seg_w + pad];
         let wrow = &mut wrow[..w];
@@ -1508,36 +1512,12 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
     WIDE_SCRATCH.with(|cell| {
         let mut guard = WideScratchGuard(cell.borrow_mut());
         let sc = &mut *guard.0;
-        sc.col_ok.clear();
-        let mut all_cols_ok = true;
-        for k in 0..N {
-            let (st, t) = cols.taps(k);
-            let ok = BandSource::axis_contains_sample(u[k], srcs[0].ifd_w())
-                && st >= 0
-                && st + t.len() as i32 <= srcs[0].ifd_w();
-            all_cols_ok &= ok;
-            sc.col_ok.push(ok);
-        }
-        sc.row_ok.clear();
-        for k in 0..N {
-            let (st, t) = rows.taps(k);
-            sc.row_ok.push(
-                BandSource::axis_contains_sample(v[k], srcs[0].ifd_h())
-                    && st >= 0
-                    && st + t.len() as i32 <= srcs[0].ifd_h(),
-            );
-        }
         let pad = cols.stride;
-        if sc.seg.len() < seg_w + pad {
-            sc.seg.resize(seg_w + pad, 0.0);
-        }
-        sc.seg[seg_w..seg_w + pad].fill(0.0);
+        let all_cols_ok = sc.prepare(u, v, &srcs[0], tbl, seg_w, true);
         // Pack all 3 bands' ring buffers contiguously in `sc.hs` (3 * ring * N floats).
         if sc.hs.len() < 3 * band_ring {
             sc.hs.resize(3 * band_ring, 0.0);
         }
-        sc.tags.clear();
-        sc.tags.resize(ring, i32::MIN);
         let WideScratch { seg, hs, tags, col_ok, row_ok, .. } = sc;
         let seg = &mut seg[..seg_w + pad];
         let mut row_r = [0.0f32; N];

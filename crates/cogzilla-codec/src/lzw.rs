@@ -5,6 +5,38 @@ const EOI_CODE: u16 = 257;
 const FIRST_CODE: u16 = 258;
 const MAX_TABLE: usize = 4096;
 
+struct DictionaryCursor {
+    next_code: u16,
+    code_bits: u32,
+    max_code: u16,
+}
+
+impl DictionaryCursor {
+    fn reset() -> Self {
+        Self { next_code: FIRST_CODE, code_bits: 9, max_code: (1 << 9) - 1 }
+    }
+
+    #[inline(always)]
+    fn insert<const GROW_WIDTH: bool>(&mut self, entries: &mut [u64; MAX_TABLE], entry: u64) {
+        entries[self.next_code as usize] = entry;
+        self.next_code += 1;
+        if GROW_WIDTH && self.next_code == self.max_code && self.code_bits < 12 {
+            self.code_bits += 1;
+            self.max_code = (1 << self.code_bits) - 1;
+        }
+    }
+}
+
+#[inline(always)]
+fn extend_entry(prev: u64, suffix: u8, offset: usize) -> u64 {
+    let len = prev >> 48;
+    if len < 6 {
+        (prev + (1 << 48)) | ((suffix as u64) << (len * 8))
+    } else {
+        ((len + 1) << 48) | ((offset as u64) << 16) | (prev & 0xff)
+    }
+}
+
 /// Reusable thread-local flat-table state for high-throughput MSB-first TIFF LZW decoding.
 ///
 /// Compact 8-byte dictionary entries (`[u64; 4096]` = 32 KiB, 100% L1d-resident on Zen 4 & M5):
@@ -69,9 +101,7 @@ impl LzwDecoder {
         let mut bit_pos: usize = 0;
         let mut out_pos: usize = 0;
 
-        let mut code_bits: u32 = 9;
-        let mut max_code: u16 = (1u16 << 9) - 1;
-        let mut next_code: u16 = FIRST_CODE;
+        let mut cursor = DictionaryCursor::reset();
         let mut prev_code: u16 = CLEAR_CODE;
         let mut prev_out_pos: usize = 0;
         let mut prev_entry: u64 = 0;
@@ -108,7 +138,7 @@ impl LzwDecoder {
         // The 12-bit batch has a fixed code width and can skip dictionary insertion once full.
         macro_rules! emit_normal {
             ($code:expr, insert: $insert_table:expr, grow_width: $variable_width:expr) => {{
-                // SAFETY: Caller verified `$code < next_code <= MAX_TABLE == entries.len()`.
+                // SAFETY: Caller verified `$code < cursor.next_code <= MAX_TABLE == entries.len()`.
                 let entry = unsafe { *entries.get_unchecked($code as usize) };
                 let len = (entry >> 48) as usize;
                 let first = entry as u8;
@@ -156,22 +186,9 @@ impl LzwDecoder {
                     }
                     return excess(out_pos + len);
                 }
-                if $insert_table && (next_code as usize) < MAX_TABLE {
-                    let prev_len = prev_entry >> 48;
-                    let new_entry = if prev_len < 6 {
-                        (prev_entry + (1u64 << 48)) | ((first as u64) << (prev_len * 8))
-                    } else {
-                        ((prev_len + 1) << 48)
-                            | ((prev_out_pos as u64) << 16)
-                            | (prev_entry & 0xFF)
-                    };
-                    // SAFETY: `(next_code as usize) < MAX_TABLE == entries.len()`.
-                    unsafe { *entries.get_unchecked_mut(next_code as usize) = new_entry };
-                    next_code += 1;
-                    if $variable_width && next_code == max_code && code_bits < 12 {
-                        code_bits += 1;
-                        max_code = (1u16 << code_bits) - 1;
-                    }
+                if $insert_table && (cursor.next_code as usize) < MAX_TABLE {
+                    let new_entry = extend_entry(prev_entry, first, prev_out_pos);
+                    cursor.insert::<$variable_width>(entries, new_entry);
                 }
                 prev_out_pos = out_pos;
                 prev_entry = entry;
@@ -181,14 +198,14 @@ impl LzwDecoder {
 
         // Fast inner loop: guaranteed `byte_pos + 8 <= src_len` and `out_pos + 16 <= out_len`
         // so bit reading is completely branchless and inline 8-byte stores need zero bounds checks.
-        // Crucially, literals `0..256` and dictionary entries `258..next_code` share the EXACT
+        // Crucially, literals `0..256` and dictionary entries `258..cursor.next_code` share the EXACT
         // same `entries[code]` fast path, eliminating the 50/50 unpredictable `code < 256` branch
         // misprediction storm on high-entropy `LZW_P1` blocks!
         'main: while (bit_pos >> 3) + 8 <= src_len && out_pos + 16 <= out_len {
             // Specialized 4-code 12-bit batch fast path: 4 * 12 + (<=7) = 55 <= 64 bits, so a
             // single `u64::from_be_bytes` load feeds 4 codes with zero refill branches, constant
-            // shifts, and no `code_bits` growth checks.
-            if code_bits == 12 && prev_code != CLEAR_CODE {
+            // shifts, and no `cursor.code_bits` growth checks.
+            if cursor.code_bits == 12 && prev_code != CLEAR_CODE {
                 while (bit_pos >> 3) + 8 <= src_len && out_pos + 40 <= out_len {
                     let byte_pos = bit_pos >> 3;
                     let bit_off = (bit_pos & 7) as u32;
@@ -202,16 +219,16 @@ impl LzwDecoder {
                     let c2 = ((aligned >> 28) & 0xFFF) as u16;
                     let c3 = ((aligned >> 16) & 0xFFF) as u16;
 
-                    if c0 < next_code
+                    if c0 < cursor.next_code
                         && (c0 & !1) != CLEAR_CODE
-                        && c1 < next_code
+                        && c1 < cursor.next_code
                         && (c1 & !1) != CLEAR_CODE
-                        && c2 < next_code
+                        && c2 < cursor.next_code
                         && (c2 & !1) != CLEAR_CODE
-                        && c3 < next_code
+                        && c3 < cursor.next_code
                         && (c3 & !1) != CLEAR_CODE
                     {
-                        if (next_code as usize) == MAX_TABLE {
+                        if (cursor.next_code as usize) == MAX_TABLE {
                             emit_normal!(c0, insert: false, grow_width: false);
                             emit_normal!(c1, insert: false, grow_width: false);
                             emit_normal!(c2, insert: false, grow_width: false);
@@ -239,19 +256,17 @@ impl LzwDecoder {
             let chunk = u64::from_be_bytes(unsafe {
                 (src_ptr.add(byte_pos) as *const [u8; 8]).read_unaligned()
             });
-            let code = ((chunk << bit_off) >> (64 - code_bits)) as u16;
-            bit_pos += code_bits as usize;
+            let code = ((chunk << bit_off) >> (64 - cursor.code_bits)) as u16;
+            bit_pos += cursor.code_bits as usize;
 
-            if code < next_code && (code & !1) != CLEAR_CODE {
+            if code < cursor.next_code && (code & !1) != CLEAR_CODE {
                 emit_normal!(code, insert: prev_code != CLEAR_CODE, grow_width: true);
                 prev_code = code;
                 continue;
             }
 
             if code == CLEAR_CODE {
-                code_bits = 9;
-                max_code = (1u16 << 9) - 1;
-                next_code = FIRST_CODE;
+                cursor = DictionaryCursor::reset();
                 prev_code = CLEAR_CODE;
                 continue;
             }
@@ -264,15 +279,14 @@ impl LzwDecoder {
                 return Ok(out_pos);
             }
 
-            if code == next_code && prev_code != CLEAR_CODE {
+            if prev_code == CLEAR_CODE {
+                return Err(CodecError::Lzw("first code after CLEAR must be literal"));
+            }
+            if code == cursor.next_code {
                 let first = prev_entry as u8;
                 let prev_len = prev_entry >> 48;
                 let new_len = (prev_len as usize) + 1;
-                let new_entry = if prev_len < 6 {
-                    (prev_entry + (1u64 << 48)) | ((first as u64) << (prev_len * 8))
-                } else {
-                    ((prev_len + 1) << 48) | ((out_pos as u64) << 16) | (first as u64)
-                };
+                let new_entry = extend_entry(prev_entry, first, out_pos);
 
                 if new_len <= 6 {
                     // SAFETY: Main loop guard guarantees `out_pos + 16 <= out_len`, so 8 writable bytes exist at `out_ptr.add(out_pos)`.
@@ -306,14 +320,8 @@ impl LzwDecoder {
                     return excess(out_pos + new_len);
                 }
 
-                if (next_code as usize) < MAX_TABLE {
-                    // SAFETY: `(next_code as usize) < MAX_TABLE == entries.len()`.
-                    unsafe { *entries.get_unchecked_mut(next_code as usize) = new_entry };
-                    next_code += 1;
-                    if next_code == max_code && code_bits < 12 {
-                        code_bits += 1;
-                        max_code = (1u16 << code_bits) - 1;
-                    }
+                if (cursor.next_code as usize) < MAX_TABLE {
+                    cursor.insert::<true>(entries, new_entry);
                 }
                 prev_out_pos = out_pos;
                 prev_entry = new_entry;
@@ -326,9 +334,9 @@ impl LzwDecoder {
         }
 
         // Tail loop (last <= 8 input bytes or last <= 16 output bytes)
-        while bit_pos + (code_bits as usize) <= src_bits && (!allow_prefix || out_pos < out_len) {
-            // SAFETY: `src_ptr` is valid for `src_len` bytes and `code_bits` is in `9..=12`.
-            let Some(code) = (unsafe { read_code_slow(src_ptr, src_len, &mut bit_pos, code_bits) })
+        while bit_pos + (cursor.code_bits as usize) <= src_bits && (!allow_prefix || out_pos < out_len) {
+            // SAFETY: `src_ptr` is valid for `src_len` bytes and `cursor.code_bits` is in `9..=12`.
+            let Some(code) = (unsafe { read_code_slow(src_ptr, src_len, &mut bit_pos, cursor.code_bits) })
             else {
                 break;
             };
@@ -336,9 +344,7 @@ impl LzwDecoder {
                 break;
             }
             if code == CLEAR_CODE {
-                code_bits = 9;
-                max_code = (1u16 << 9) - 1;
-                next_code = FIRST_CODE;
+                cursor = DictionaryCursor::reset();
                 prev_code = CLEAR_CODE;
                 continue;
             }
@@ -351,29 +357,16 @@ impl LzwDecoder {
                 }
                 // SAFETY: Checked above that `out_pos < out_len`.
                 unsafe { *out_ptr.add(out_pos) = code as u8 };
-                if prev_code != CLEAR_CODE && (next_code as usize) < MAX_TABLE {
-                    let prev_len = prev_entry >> 48;
-                    let new_entry = if prev_len < 6 {
-                        (prev_entry + (1u64 << 48)) | ((code as u64) << (prev_len * 8))
-                    } else {
-                        ((prev_len + 1) << 48)
-                            | ((prev_out_pos as u64) << 16)
-                            | (prev_entry & 0xFF)
-                    };
-                    // SAFETY: `(next_code as usize) < MAX_TABLE == entries.len()`.
-                    unsafe { *entries.get_unchecked_mut(next_code as usize) = new_entry };
-                    next_code += 1;
-                    if next_code == max_code && code_bits < 12 {
-                        code_bits += 1;
-                        max_code = (1u16 << code_bits) - 1;
-                    }
+                if prev_code != CLEAR_CODE && (cursor.next_code as usize) < MAX_TABLE {
+                    let new_entry = extend_entry(prev_entry, code as u8, prev_out_pos);
+                    cursor.insert::<true>(entries, new_entry);
                 }
                 prev_out_pos = out_pos;
                 prev_entry = (1u64 << 48) | (code as u64);
                 prev_code = code;
                 out_pos += 1;
-            } else if code < next_code {
-                // SAFETY: `code < next_code <= MAX_TABLE == entries.len()`.
+            } else if code < cursor.next_code {
+                // SAFETY: `code < cursor.next_code <= MAX_TABLE == entries.len()`.
                 let entry = unsafe { *entries.get_unchecked(code as usize) };
                 let len = (entry >> 48) as usize;
                 let first = entry as u8;
@@ -394,28 +387,15 @@ impl LzwDecoder {
                 if avail < len {
                     return excess(out_pos + len);
                 }
-                if (next_code as usize) < MAX_TABLE {
-                    let prev_len = prev_entry >> 48;
-                    let new_entry = if prev_len < 6 {
-                        (prev_entry + (1u64 << 48)) | ((first as u64) << (prev_len * 8))
-                    } else {
-                        ((prev_len + 1) << 48)
-                            | ((prev_out_pos as u64) << 16)
-                            | (prev_entry & 0xFF)
-                    };
-                    // SAFETY: `(next_code as usize) < MAX_TABLE == entries.len()`.
-                    unsafe { *entries.get_unchecked_mut(next_code as usize) = new_entry };
-                    next_code += 1;
-                    if next_code == max_code && code_bits < 12 {
-                        code_bits += 1;
-                        max_code = (1u16 << code_bits) - 1;
-                    }
+                if (cursor.next_code as usize) < MAX_TABLE {
+                    let new_entry = extend_entry(prev_entry, first, prev_out_pos);
+                    cursor.insert::<true>(entries, new_entry);
                 }
                 prev_out_pos = out_pos;
                 prev_entry = entry;
                 prev_code = code;
                 out_pos += len;
-            } else if code == next_code {
+            } else if code == cursor.next_code {
                 let first = prev_entry as u8;
                 let prev_len = prev_entry >> 48;
                 let new_len = (prev_len as usize) + 1;
@@ -435,19 +415,9 @@ impl LzwDecoder {
                 if avail < new_len {
                     return excess(out_pos + new_len);
                 }
-                let new_entry = if prev_len < 6 {
-                    (prev_entry + (1u64 << 48)) | ((first as u64) << (prev_len * 8))
-                } else {
-                    ((prev_len + 1) << 48) | ((out_pos as u64) << 16) | (first as u64)
-                };
-                if (next_code as usize) < MAX_TABLE {
-                    // SAFETY: `(next_code as usize) < MAX_TABLE == entries.len()`.
-                    unsafe { *entries.get_unchecked_mut(next_code as usize) = new_entry };
-                    next_code += 1;
-                    if next_code == max_code && code_bits < 12 {
-                        code_bits += 1;
-                        max_code = (1u16 << code_bits) - 1;
-                    }
+                let new_entry = extend_entry(prev_entry, first, out_pos);
+                if (cursor.next_code as usize) < MAX_TABLE {
+                    cursor.insert::<true>(entries, new_entry);
                 }
                 prev_out_pos = out_pos;
                 prev_entry = new_entry;

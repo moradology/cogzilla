@@ -257,7 +257,7 @@ fn write_atomic_failure_preserves_existing_target_and_cleans_up_temp() {
     let tmp = TestTempDir::new("atomic_fail");
 
     // Case 1: rename fails because target path is an existing directory;
-    // TmpGuard must unlink the sibling temp file created before rename.
+    // TempFileGuard must unlink the sibling temp file created before rename.
     let dir_target = tmp.path().join("blocked.jsonl");
     std::fs::create_dir(&dir_target).unwrap();
     let sentinel = dir_target.join("sentinel.txt");
