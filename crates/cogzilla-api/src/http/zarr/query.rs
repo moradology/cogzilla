@@ -116,10 +116,9 @@ impl ZarrQuery {
             temporal_op: if require_pinned { self.zp.temporal_op.clone() } else { None },
             trend_unit: if require_pinned { self.zp.trend_unit.clone() } else { None },
             threshold_explicit: if require_pinned { self.zp.threshold_explicit } else { None },
-            cube_vars_hint: None,
             require_pinned,
             default_multiscale,
-            caps: None,
+            ..ZarrOpenOpts::default()
         })
     }
 }

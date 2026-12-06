@@ -12,11 +12,10 @@ use rustc_hash::FxHashMap;
 
 use bytes::Bytes;
 use cogzilla_tiler::{
-    CfTimeUnits, CogReader, ColormapName, CoordValues, CustomColormap, DatasetReader,
-    InMemoryCatalog, IoError, MosaicQuery, MosaicReader, MultiCogReader, OpenedCog, OutputFormat,
-    RenderPlan, RenderStyle, ResampleMode, SceneEntry, TilerContext, TilerError, TilerOutputFormat,
-    ZarrBandSelection, ZarrCaches, ZarrError, ZarrOpenOpts, ZarrReader, parse_sel_params,
-    read_coord_1d_values, resolve_sel_indices_values, wgs84_bbox_to_3857,
+    CogReader, ColormapName, CoordValues, CustomColormap, DatasetReader, InMemoryCatalog, IoError,
+    MosaicQuery, MosaicReader, MultiCogReader, OpenedCog, OutputFormat, RenderPlan, RenderStyle,
+    ResampleMode, SceneEntry, TilerContext, TilerError, TilerOutputFormat, ZarrCaches, ZarrError,
+    ZarrOpenOpts, ZarrReader, read_coord_1d_values, wgs84_bbox_to_3857,
 };
 use futures_util::future::try_join_all;
 
@@ -1190,154 +1189,16 @@ impl WasmEngine {
         } else {
             self.ctx.store.without_prefix_reload()
         };
-        let reader = if shorthand_pins.is_empty() {
-            let open_opts = ZarrOpenOpts {
-                sel: parsed_sel.explicit_sel,
-                require_pinned: true,
-                decode_times: true,
-                ..ZarrOpenOpts::default()
-            };
-            self.open_zarr_reader_raw(&open_store, &self.ctx.zarr_caches, &base_url, var_opt, &open_opts)
-                .await?
-        } else {
-            let open_opts = ZarrOpenOpts {
-                require_pinned: false,
-                decode_times: true,
-                ..ZarrOpenOpts::default()
-            };
-            let reader = self
-                .open_zarr_reader_raw(&open_store, &self.ctx.zarr_caches, &base_url, var_opt, &open_opts)
-                .await?;
-            let explicit_specs = if parsed_sel.explicit_sel.is_empty() {
-                Vec::new()
-            } else {
-                parse_sel_params(&parsed_sel.explicit_sel)?
-            };
-            let selectable: Vec<&str> = reader
-                .asset
-                .dims
-                .non_spatial
-                .iter()
-                .filter_map(|ns| ns.name.as_deref())
-                .collect();
-            for dim in shorthand_pins.keys() {
-                if !selectable.contains(&dim.as_str()) {
-                    return Err(WasmError::bad_request(format!(
-                        "unknown or spatial dimension {dim:?} in sel (selectable non-spatial dimensions: {selectable:?})"
-                    )));
-                }
-            }
-            for spec in &explicit_specs {
-                if !selectable.contains(&spec.dim.as_str()) {
-                    return Err(WasmError::bad_request(format!(
-                        "unknown or spatial dimension {:?} in sel (selectable non-spatial dimensions: {selectable:?})",
-                        spec.dim
-                    )));
-                }
-                if shorthand_pins.contains_key(&spec.dim) {
-                    return Err(WasmError::bad_request(format!(
-                        "dimension {:?} specified with both shorthand and explicit selector",
-                        spec.dim
-                    )));
-                }
-            }
-            let group = if explicit_specs.is_empty() {
-                None
-            } else {
-                Some(reader.hierarchy.group(None).map_err(|e| {
-                    WasmError::new(
-                        WasmError::classify_zarr(&e),
-                        format!("failed to open Zarr root group: {e}"),
-                    )
-                })?)
-            };
-            let rank = reader.asset.meta.shape.len();
-            let mut pinned = Vec::with_capacity(reader.asset.dims.non_spatial.len());
-            let mut missing = Vec::new();
-            for ns in &reader.asset.dims.non_spatial {
-                if let Some(&idx) = ns.name.as_deref().and_then(|d| shorthand_pins.get(d)) {
-                    if idx >= ns.len {
-                        return Err(WasmError::bad_request(format!(
-                            "resolved index {idx} out of bounds for dimension {:?} (len {})",
-                            ns.name.as_deref().unwrap_or(""),
-                            ns.len
-                        )));
-                    }
-                    pinned.push((ns.axis, idx));
-                } else if let Some(spec) = ns
-                    .name
-                    .as_deref()
-                    .and_then(|d| explicit_specs.iter().find(|s| s.dim == d))
-                {
-                    let grp = group.as_ref().expect("group loaded for explicit specs");
-                    let coord_meta = grp.array(&spec.dim).ok_or_else(|| {
-                        WasmError::bad_request(format!(
-                            "dimension '{}' has no 1D coordinate array",
-                            spec.dim
-                        ))
-                    })?;
-                    let vals = read_coord_1d_values(
-                        &reader.asset.store,
-                        &grp.child_prefix(&spec.dim),
-                        coord_meta,
-                    )
-                    .await
-                    .map_err(|e| {
-                        WasmError::new(
-                            WasmError::classify_zarr(&e),
-                            format!(
-                                "failed to read coordinate values for dimension '{}': {e}",
-                                spec.dim
-                            ),
-                        )
-                    })?;
-                    let cf = if !coord_meta.is_string() {
-                        CfTimeUnits::from_meta(coord_meta).map_err(|e| {
-                            WasmError::bad_request(format!(
-                                "invalid CF time units for coordinate '{}': {e}",
-                                spec.dim
-                            ))
-                        })?
-                    } else {
-                        None
-                    };
-                    let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
-                    if idxs.len() != 1 {
-                        return Err(WasmError::bad_request(format!(
-                            "dimension {:?} matched {} slices via 'sel'; single-band raster operation requires a single pinned value",
-                            spec.dim,
-                            idxs.len()
-                        )));
-                    }
-                    pinned.push((ns.axis, idxs[0] as u64));
-                } else if rank == 3 || ns.len == 1 {
-                    pinned.push((ns.axis, 0));
-                } else {
-                    missing.push(
-                        ns.name
-                            .clone()
-                            .unwrap_or_else(|| format!("axis_{}", ns.axis)),
-                    );
-                }
-            }
-            if !missing.is_empty() {
-                return Err(WasmError::bad_request(format!(
-                    "{rank}D variable {:?} requires 'sel' pinning for all non-spatial dimensions; missing: {}",
-                    reader.asset.variable,
-                    missing.join(", ")
-                )));
-            }
-            let mut asset = (*reader.asset).clone();
-            asset.pinned = pinned.clone();
-            #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-            Arc::new(ZarrReader {
-                asset: Arc::new(asset),
-                hierarchy: Arc::clone(&reader.hierarchy),
-                selection: ZarrBandSelection::Single(pinned),
-                gpu: reader.gpu.clone(),
-                stats: reader.stats.clone(),
-            })
+        let open_opts = ZarrOpenOpts {
+            sel: parsed_sel.explicit_sel,
+            pinned_indices: shorthand_pins.into_iter().collect(),
+            require_pinned: true,
+            decode_times: true,
+            ..ZarrOpenOpts::default()
         };
+        let reader = self
+            .open_zarr_reader_raw(&open_store, &self.ctx.zarr_caches, &base_url, var_opt, &open_opts)
+            .await?;
 
         let (time_steps, selected_time_idx) = reader
             .asset

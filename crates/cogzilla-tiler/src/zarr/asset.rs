@@ -46,6 +46,9 @@ pub struct ZarrOpenOpts {
     /// Non-spatial dimension selectors in `"dim=value"` or `"dim=start..end"` range syntax
     /// (default: empty).
     pub sel: Vec<String>,
+    /// Pre-resolved `(dimension_name, 0-based index)` pins applied directly without coordinate
+    /// string round-trips (default: empty). Cannot overlap with `sel` on the same dimension.
+    pub pinned_indices: Vec<(String, u64)>,
     /// Optional 0-based index along the first unpinned non-spatial dimension when not selected
     /// via `sel` (default: `None`).
     pub bidx_0based: Option<u64>,
@@ -80,6 +83,7 @@ impl Default for ZarrOpenOpts {
         Self {
             icechunk_ref: IcechunkRef::Default,
             sel: Vec::new(),
+            pinned_indices: Vec::new(),
             bidx_0based: None,
             decode_times: false,
             temporal_op: None,

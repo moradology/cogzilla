@@ -402,6 +402,13 @@ async fn format_missing_pins_err<Z: ZarrStore>(
 pub async fn resolve_non_spatial_slices_parts<Z: ZarrStore>(
     params: &ZarrNonSpatialSliceParams<'_, Z>,
 ) -> Result<Vec<(usize, u64)>, ZarrError> {
+    resolve_non_spatial_slices_with_pins(params, &[]).await
+}
+
+pub(crate) async fn resolve_non_spatial_slices_with_pins<Z: ZarrStore>(
+    params: &ZarrNonSpatialSliceParams<'_, Z>,
+    pinned_indices: &[(String, u64)],
+) -> Result<Vec<(usize, u64)>, ZarrError> {
     let ZarrNonSpatialSliceParams {
         store,
         hierarchy,
@@ -414,6 +421,30 @@ pub async fn resolve_non_spatial_slices_parts<Z: ZarrStore>(
         decode_times,
     } = *params;
     let specs = parse_and_validate_sel(sel_params, dims, false)?;
+    if !pinned_indices.is_empty() {
+        let selectable: Vec<&str> = dims.non_spatial.iter().filter_map(|ns| ns.name.as_deref()).collect();
+        for (i, (dim, idx)) in pinned_indices.iter().enumerate() {
+            if !selectable.contains(&dim.as_str()) {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!(
+                        "unknown or spatial dimension {dim:?} in sel (selectable non-spatial dimensions: {selectable:?})"
+                    ),
+                });
+            }
+            if specs.iter().any(|s| s.dim == *dim) {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!(
+                        "dimension {dim:?} specified with both pinned index and explicit selector"
+                    ),
+                });
+            }
+            if pinned_indices[..i].iter().any(|(d, p)| d == dim && p != idx) {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!("conflicting pinned indices for dimension {dim:?}"),
+                });
+            }
+        }
+    }
     if rank == 2 {
         return Ok(Vec::new());
     }
@@ -421,7 +452,22 @@ pub async fn resolve_non_spatial_slices_parts<Z: ZarrStore>(
     let mut pinned = Vec::with_capacity(dims.non_spatial.len());
     let mut missing: Vec<(String, u64)> = Vec::new();
     for ns in &dims.non_spatial {
-        if let Some(spec) = ns.name.as_deref().and_then(|d| specs.iter().find(|s| s.dim == d)) {
+        if let Some(&(_, idx)) = ns
+            .name
+            .as_deref()
+            .and_then(|d| pinned_indices.iter().find(|(pd, _)| pd == d))
+        {
+            if idx >= ns.len {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!(
+                        "resolved index {idx} out of bounds for dimension {:?} (len {})",
+                        ns.name.as_deref().unwrap_or(""),
+                        ns.len
+                    ),
+                });
+            }
+            pinned.push((ns.axis, idx));
+        } else if let Some(spec) = ns.name.as_deref().and_then(|d| specs.iter().find(|s| s.dim == d)) {
             let idx = resolve_pinned_dim_index(
                 store,
                 hierarchy,
@@ -759,6 +805,13 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrSelectionParams<'_, Z> {
 pub async fn resolve_zarr_selection<Z: ZarrStore>(
     params: &ZarrSelectionParams<'_, Z>,
 ) -> Result<ZarrBandSelection, ZarrError> {
+    resolve_zarr_selection_with_pins(params, &[]).await
+}
+
+pub(crate) async fn resolve_zarr_selection_with_pins<Z: ZarrStore>(
+    params: &ZarrSelectionParams<'_, Z>,
+    pinned_indices: &[(String, u64)],
+) -> Result<ZarrBandSelection, ZarrError> {
     let ZarrSelectionParams {
         store,
         hierarchy,
@@ -780,20 +833,29 @@ pub async fn resolve_zarr_selection<Z: ZarrStore>(
                 detail: "parameter 'trend_unit' requires 'temporal_op'".into(),
             });
         }
-        let pinned = resolve_non_spatial_slices_parts(&ZarrNonSpatialSliceParams {
-            store,
-            hierarchy,
-            group,
-            var_name: &sel_var.name,
-            rank: sel_var.meta.rank(),
-            dims: &sel_var.dims,
-            sel_params,
-            bidx_0based,
-            decode_times,
-        })
+        let pinned = resolve_non_spatial_slices_with_pins(
+            &ZarrNonSpatialSliceParams {
+                store,
+                hierarchy,
+                group,
+                var_name: &sel_var.name,
+                rank: sel_var.meta.rank(),
+                dims: &sel_var.dims,
+                sel_params,
+                bidx_0based,
+                decode_times,
+            },
+            pinned_indices,
+        )
         .await?;
         return Ok(ZarrBandSelection::Single(pinned));
     };
+
+    if !pinned_indices.is_empty() {
+        return Err(ZarrError::InvalidSelection {
+            detail: "pre-resolved pinned_indices are not supported with 'temporal_op'".into(),
+        });
+    }
 
     let resolved = resolve_temporal_axis_and_slices(
         store,
