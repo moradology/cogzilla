@@ -85,7 +85,7 @@ fn read_var_len_single_and_multi_byte_boundaries() {
     for val in [0u8, 1, 127, 254] {
         let buf = [val];
         let mut ip = 0;
-        assert_eq!(read_var_len(&buf, &mut ip, buf.len(), true), Ok(val as usize));
+        assert_eq!(read_var_len(&buf, &mut ip, buf.len()), Ok(val as usize));
         assert_eq!(ip, 1);
     }
 
@@ -94,7 +94,7 @@ fn read_var_len_single_and_multi_byte_boundaries() {
         let buf = [255, tail];
         let mut ip = 0;
         assert_eq!(
-            read_var_len(&buf, &mut ip, buf.len(), true),
+            read_var_len(&buf, &mut ip, buf.len()),
             Ok(255 + tail as usize)
         );
         assert_eq!(ip, 2);
@@ -104,7 +104,7 @@ fn read_var_len_single_and_multi_byte_boundaries() {
     let mut buf = vec![255u8; 9];
     buf.push(0);
     let mut ip = 0;
-    assert_eq!(read_var_len(&buf, &mut ip, buf.len(), true), Ok(9 * 255));
+    assert_eq!(read_var_len(&buf, &mut ip, buf.len()), Ok(9 * 255));
     assert_eq!(ip, 10);
 
     // 17 x 255 + 42 (two 8-byte u64::MAX iterations + remainder).
@@ -112,7 +112,7 @@ fn read_var_len_single_and_multi_byte_boundaries() {
     buf.push(42);
     let mut ip = 0;
     assert_eq!(
-        read_var_len(&buf, &mut ip, buf.len(), true),
+        read_var_len(&buf, &mut ip, buf.len()),
         Ok(17 * 255 + 42)
     );
     assert_eq!(ip, 18);
@@ -122,29 +122,24 @@ fn read_var_len_single_and_multi_byte_boundaries() {
 fn read_var_len_rejects_truncated_and_limit_violations() {
     // Empty input.
     let mut ip = 0;
-    assert_eq!(read_var_len(&[], &mut ip, 0, true), Err(DecodeError));
-    assert_eq!(read_var_len(&[], &mut ip, 0, false), Err(DecodeError));
+    assert_eq!(read_var_len(&[], &mut ip, 0), Err(DecodeError));
 
-    // initial_check = true rejects pos >= ilimit even when byte exists.
+    // A byte at the limit cannot start an extension.
     let buf = [5u8];
     let mut ip = 0;
-    assert_eq!(read_var_len(&buf, &mut ip, 0, true), Err(DecodeError));
-
-    // initial_check = false still rejects when pos + 1 > ilimit.
-    let mut ip = 0;
-    assert_eq!(read_var_len(&buf, &mut ip, 0, false), Err(DecodeError));
+    assert_eq!(read_var_len(&buf, &mut ip, 0), Err(DecodeError));
 
     // Unterminated 0xFF sequences (short and >= 16 bytes).
     for count in [1usize, 2, 8, 9, 17] {
         let buf = vec![255u8; count];
         let mut ip = 0;
-        assert_eq!(read_var_len(&buf, &mut ip, buf.len(), true), Err(DecodeError));
+        assert_eq!(read_var_len(&buf, &mut ip, buf.len()), Err(DecodeError));
     }
 
     // Terminator lies past ilimit.
     let buf = [255u8, 255, 10];
     let mut ip = 0;
-    assert_eq!(read_var_len(&buf, &mut ip, 2, true), Err(DecodeError));
+    assert_eq!(read_var_len(&buf, &mut ip, 2), Err(DecodeError));
 }
 
 #[test]

@@ -636,7 +636,6 @@ struct CogParseState {
     has_geo_transform: bool,
     has_rpc: bool,
     rpc: Option<Box<crate::rpc::RpcCoeffs>>,
-    rpc_tag_doubles: Option<Vec<f64>>,
     gcp_residual_px: Option<f64>,
     total_meta_bytes: usize,
     parsed_tag_bytes: usize,
@@ -658,7 +657,6 @@ impl CogParseState {
             has_geo_transform: true,
             has_rpc: false,
             rpc: None,
-            rpc_tag_doubles: None,
             gcp_residual_px: None,
             total_meta_bytes: 0,
             parsed_tag_bytes: 0,
@@ -703,6 +701,8 @@ struct RawIfdGeoref {
 
 /// All raw tag values decoded from a single IFD before validation and layout resolution.
 struct RawIfdTags {
+    has_rpc_tag: bool,
+    rpc_tag_doubles: Option<Vec<f64>>,
     subfile_type: u32,
     width: u32,
     height: u32,
@@ -736,6 +736,8 @@ struct RawIfdTags {
 impl Default for RawIfdTags {
     fn default() -> Self {
         Self {
+            has_rpc_tag: false,
+            rpc_tag_doubles: None,
             subfile_type: 0,
             width: 0,
             height: 0,
@@ -1053,10 +1055,10 @@ fn decode_ifd_tags(
                 }
             }
             TAG_RPC_COEFFICIENT if is_first_image_ifd => {
-                state.has_rpc = true;
+                raw.has_rpc_tag = true;
                 if entry.ty == TYPE_DOUBLE && entry.count == 92 {
                     state.charge_tag(entry.count, 8)?;
-                    state.rpc_tag_doubles = Some(try_read!(entry.read_typed_vec::<f64>(r)));
+                    raw.rpc_tag_doubles = Some(try_read!(entry.read_typed_vec::<f64>(r)));
                 }
             }
             TAG_MODEL_PIXEL_SCALE if is_first_image_ifd => {
@@ -1500,32 +1502,26 @@ fn finalize_single_ifd(
             state.gdal_metadata_xml = raw.gdal_metadata_xml;
         }
         state.nodata = raw.nodata;
-        if state.rpc.is_none() {
-            let (xml_items, pixel_is_area) = state
-                .gdal_metadata_xml
-                .as_deref()
-                .map(extract_gdal_rpc_items)
-                .unwrap_or_default();
-            if !xml_items.is_empty() {
-                state.has_rpc = true;
-            }
-            let parsed = state
-                .rpc_tag_doubles
-                .as_deref()
-                .and_then(|vals| crate::rpc::parse_rpc_tag_50844(vals, pixel_is_area))
-                .or_else(|| {
-                    (!xml_items.is_empty()).then(|| {
-                        let refs: Vec<(&str, &str)> = xml_items
-                            .iter()
-                            .map(|(k, v)| (k.as_str(), v.as_str()))
-                            .collect();
-                        crate::rpc::parse_rpc_gdal_metadata_items(&refs, pixel_is_area)
-                    })?
-                });
-            if let Some(rpc_coeffs) = parsed {
-                state.rpc = Some(Box::new(rpc_coeffs));
-            }
-        }
+        let (xml_items, pixel_is_area) = state
+            .gdal_metadata_xml
+            .as_deref()
+            .map(extract_gdal_rpc_items)
+            .unwrap_or_default();
+        state.has_rpc = raw.has_rpc_tag || !xml_items.is_empty();
+        state.rpc = raw
+            .rpc_tag_doubles
+            .as_deref()
+            .and_then(|vals| crate::rpc::parse_rpc_tag_50844(vals, pixel_is_area))
+            .or_else(|| {
+                (!xml_items.is_empty()).then(|| {
+                    let refs: Vec<(&str, &str)> = xml_items
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect();
+                    crate::rpc::parse_rpc_gdal_metadata_items(&refs, pixel_is_area)
+                })?
+            })
+            .map(Box::new);
     }
 
     let sample_type = resolve_sample_type(
