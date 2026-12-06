@@ -1231,7 +1231,7 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
     use crate::plan::VectorExtractMode::{Contours, Polygonize};
     for (label, gb) in [("south_up", &south_up), ("x_flipped", &x_flipped)] {
         for corner_lattice in [false, true] {
-            let sampled = crate::cog_reader::vector_sample_geobox(gb, Contours, corner_lattice).unwrap();
+            let sampled = crate::vector::vector_sample_geobox(gb, Contours, corner_lattice).unwrap();
             assert!(
                 crate::plan::grid::ValidatedGrid::try_new(&sampled).unwrap().is_north_up(),
                 "{label} (corner_lattice={corner_lattice}): expected north-up sample GeoBox"
@@ -1239,7 +1239,7 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
         }
     }
     for corner_lattice in [false, true] {
-        let verr = crate::cog_reader::vector_sample_geobox(&rotated, Contours, corner_lattice).unwrap_err();
+        let verr = crate::vector::vector_sample_geobox(&rotated, Contours, corner_lattice).unwrap_err();
         assert!(
             matches!(verr, TilerError::NotImplemented(_)),
             "rotated (corner_lattice={corner_lattice}): expected NotImplemented, got {verr:?}"
@@ -1250,19 +1250,19 @@ async fn read_mixed_raster_geobox_rejects_non_north_up_and_vector_sample_allows_
     // lattice is (W + 1) x (H + 1), with sample centers on the exact pixel corners; Polygonize
     // keeps pixel-center sampling even when corner_lattice is set.
     let rect = GeoBox::from_bbox([0.0, 0.0, 4.0, 2.0], CrsModel::Geographic, 8, 4).unwrap();
-    let lattice = crate::cog_reader::vector_sample_geobox(&rect, Contours, true).unwrap();
+    let lattice = crate::vector::vector_sample_geobox(&rect, Contours, true).unwrap();
     assert_eq!((lattice.width, lattice.height), (9, 5));
     assert_eq!(lattice.bounds(), [-0.25, -0.25, 4.25, 2.25]);
     for corner_lattice in [false, true] {
-        let poly = crate::cog_reader::vector_sample_geobox(&rect, Polygonize, corner_lattice).unwrap();
+        let poly = crate::vector::vector_sample_geobox(&rect, Polygonize, corner_lattice).unwrap();
         assert_eq!((poly.width, poly.height, poly.bounds()), (8, 4, rect.bounds()));
     }
     // Polygonize accepts a single-row grid, which needs no 2x2 marching-squares cell.
     let row = GeoBox::from_bbox([0.0, 0.0, 4.0, 1.0], CrsModel::Geographic, 4, 1).unwrap();
     for corner_lattice in [false, true] {
-        let out = crate::cog_reader::encode_vector_grid(
+        let out = crate::vector::encode_vector_grid(
             vec![1.0, 1.0, 2.0, 2.0],
-            &crate::cog_reader::EncodeVectorGridParams {
+            &crate::vector::EncodeVectorGridParams {
                 target_geobox: &row,
                 clip_bbox: row.bounds(),
                 grid_w: 4,

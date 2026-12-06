@@ -587,21 +587,12 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     ) -> Result<EncodedOutput, TilerError> {
         let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
         ValidatedGrid::try_new(&target_geobox)?.require_north_up("ZarrReader::render")?;
-        let RenderStyle::Vector {
-            math,
-            mode,
-            spec,
-            mvt_buffer,
-            corner_lattice,
-            ..
-        } = &plan.style
-        else {
+        let Some(vector) = crate::vector::extract_vector_spec(plan) else {
             return Err(TilerError::BadRequest(
                 "render_vector_in_crs requires RenderStyle::Vector".into(),
             ));
         };
-        let sample_geobox =
-            crate::cog_reader::vector_sample_geobox(&target_geobox, *mode, *corner_lattice)?;
+        let sample_geobox = vector.sample_geobox(&target_geobox)?;
         let (plane, render_spec, _) = self
             .render_scalar_plane(
                 &sample_geobox.crs,
@@ -616,7 +607,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
                     ..ZarrRenderOpts::default()
                 },
                 ZarrRenderSpec {
-                    expr: math.clone(),
+                    expr: vector.math.cloned(),
                     ..ZarrRenderSpec::default()
                 },
                 None,
@@ -624,20 +615,12 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             .await
             .map_err(TilerError::Zarr)?;
         let vals = eval_scalar_plane_expr_f64(plane, &render_spec);
-        crate::cog_reader::encode_vector_grid(
+        vector.encode(
             vals,
-            &crate::cog_reader::EncodeVectorGridParams {
-                target_geobox: &target_geobox,
-                clip_bbox: geobox.bounds(),
-                grid_w: sample_geobox.width,
-                grid_h: sample_geobox.height,
-                mode: *mode,
-                spec,
-                mvt_buffer: *mvt_buffer,
-                corner_lattice: *corner_lattice,
-                format: &plan.format,
-                geojson_crs,
-            },
+            &target_geobox,
+            geobox.bounds(),
+            &sample_geobox,
+            geojson_crs,
         )
     }
 
