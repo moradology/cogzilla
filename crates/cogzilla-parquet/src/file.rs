@@ -163,9 +163,9 @@ impl ParquetFile {
                         leaf.leaf_index
                     ))
                 })?;
-            if leaf.max_rep_level == 0 && col_meta.num_values > rg.num_rows {
+            if leaf.max_rep_level == 0 && col_meta.num_values != rg.num_rows {
                 return Err(ParquetError::Format(format!(
-                    "Parquet column '{}' num_values {} exceeds row group num_rows {}",
+                    "Parquet column '{}' num_values {} does not match row group num_rows {}",
                     leaf.path.join("."),
                     col_meta.num_values,
                     rg.num_rows

@@ -1066,11 +1066,6 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
         let parent_rep = top.rep_depth;
 
         let depth = stack.len();
-        if depth > MAX_SCHEMA_DEPTH {
-            return Err(ParquetError::Format(format!(
-                "Parquet schema nesting depth exceeds limit {MAX_SCHEMA_DEPTH}"
-            )));
-        }
 
         let elem = schema
             .get(idx)
