@@ -231,14 +231,27 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             .unwrap_or_else(|e| e.into_inner())
             .entries_snapshot();
         let mut stale: HashSet<String> = HashSet::new();
+        let mut drop_negatives: HashSet<String> = HashSet::new();
         for (parq_key, footer) in snapshot {
-            let validator = footer.as_ref().and_then(|f| f.validator.as_ref());
-            if validator.is_none() || kv.probe_key(&parq_key).await.as_ref() != validator {
-                stale.insert(parq_key);
+            match footer.as_ref() {
+                Some(f) => {
+                    if f.validator.is_none() || kv.probe_key(&parq_key).await != f.validator {
+                        stale.insert(parq_key);
+                    }
+                }
+                None => {
+                    if kv.probe_key(&parq_key).await.is_some() {
+                        stale.insert(parq_key);
+                    } else {
+                        // Drop cached misses so validator-less backends re-check on next lookup
+                        // without spuriously bumping store generation when nothing changed.
+                        drop_negatives.insert(parq_key);
+                    }
+                }
             }
         }
 
-        if stale.is_empty() {
+        if stale.is_empty() && drop_negatives.is_empty() {
             return false;
         }
 
@@ -246,7 +259,10 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         self.footers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain_keys(|k| !stale.contains(k));
+            .retain_keys(|k| !stale.contains(k) && !drop_negatives.contains(k));
+        if stale.is_empty() {
+            return false;
+        }
         self.row_groups
             .lock()
             .unwrap_or_else(|e| e.into_inner())
