@@ -362,7 +362,7 @@ impl ClassWindow {
         // ratchets the limit down) or triggers an acute >= 50%-slow burst of >= 4 slow samples.
         const WINDOW_SAMPLES: u32 = 100;
         let mut cur = self.stats_window.load(Ordering::Relaxed);
-        let (total_cnt, slow_cnt) = loop {
+        let high_conc_backoff = loop {
             let (base_total, base_slow) = if reset_idle {
                 (0u32, 0u32)
             } else {
@@ -383,20 +383,15 @@ impl ClassWindow {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => break (next_total, next_slow),
+                Ok(_) => break acute_burst || (window_full && next_slow.saturating_mul(20) >= next_total),
                 Err(actual) => cur = actual,
             }
         };
         // Shrinking the limit only helps when several requests were competing for this server.
-        if prev.running > 1 {
-            let high_conc_backoff = (total_cnt >= WINDOW_SAMPLES
-                && slow_cnt.saturating_mul(20) >= total_cnt)
-                || (slow_cnt >= 4 && slow_cnt.saturating_mul(2) >= total_cnt);
-            if (prev_in_flight <= 16 && is_slow) || (prev_in_flight > 16 && high_conc_backoff) {
-                self.decrease_limit(epoch);
-            } else if !is_slow {
-                self.increase_limit(epoch, prev_in_flight);
-            }
+        if prev.running > 1
+            && ((prev_in_flight <= 16 && is_slow) || (prev_in_flight > 16 && high_conc_backoff))
+        {
+            self.decrease_limit(epoch);
         } else if !is_slow {
             self.increase_limit(epoch, prev_in_flight);
         }

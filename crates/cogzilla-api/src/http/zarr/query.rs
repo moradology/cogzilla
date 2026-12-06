@@ -25,17 +25,15 @@ pub(super) struct ZarrQuery {
     pub(super) dst_crs: Option<u16>,
     pub(super) shape_mask: bool,
     pub(super) area_weighted: bool,
-    pub(super) stats_opts: Result<crate::stats::StatsOptions, Arc<crate::engine::EngineError>>,
 }
 
 impl ZarrQuery {
     pub(super) fn from_parts(common: RequestParams, zp: ZarrParams) -> Self {
-        let stats_opts = crate::http::ogc::build_stats_options(&common, false).map_err(Arc::new);
         let rescale = common.rescale.last().copied();
         let coord_crs = zp.coord_crs_raw_epsg;
         let dst_crs = zp.dst_crs_raw_epsg.or_else(|| common.dst_crs.as_ref().map(|(_, epsg)| *epsg));
         let (shape_mask, area_weighted) = (common.shape_mask, common.area_weighted);
-        Self { common, zp, rescale, coord_crs, dst_crs, shape_mask, area_weighted, stats_opts }
+        Self { common, zp, rescale, coord_crs, dst_crs, shape_mask, area_weighted }
     }
 
     pub(super) fn validate_resample(&self) -> Result<(), ZarrError> {
