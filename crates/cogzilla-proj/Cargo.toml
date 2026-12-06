@@ -10,8 +10,13 @@ readme = "README.md"
 keywords = ["gis", "crs", "epsg", "projection", "geodesic"]
 categories = ["science::geo", "mathematics", "algorithms"]
 
+[features]
+# PROJJSON parameter/identifier extraction (needs serde_json).
+projjson = ["dep:serde_json"]
+
 [dependencies]
 cogzilla-raster.workspace = true
+serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [lints]

@@ -1,4 +1,5 @@
 use super::*;
+use cogzilla_proj::projjson::{projjson_unit_to_degrees, projjson_unit_to_metres};
 use crate::{fixture::ZarrFixtureBuilder, ZarrHierarchy};
 use cogzilla_proj::{
     LambertAzimuthalEqualArea, LambertConformalConic, Mercator, PolarStereographic,
