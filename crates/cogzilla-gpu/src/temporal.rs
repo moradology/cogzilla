@@ -14,7 +14,7 @@ use bytemuck::{Pod, Zeroable};
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::wgpu_util::{
     IdleShrinkTracker, ShrinkableBuffer, bgl_storage_ro, bgl_storage_rw, bgl_uniform,
-    create_bind_group_buffers, create_buffer_checked, create_compute_pipeline, with_error_scopes,
+    create_bind_group_buffers, create_compute_pipeline, with_error_scopes,
 };
 use cogzilla_raster::TemporalOp;
 
@@ -24,6 +24,133 @@ const MAX_RETAINED_STATE_ELEMS: usize = 512 * 512;
 const MAX_RETAINED_PARTIALS_ELEMS: usize = 512 * 512;
 const MAX_RETAINED_OUT_ELEMS: usize = 512 * 512;
 const MAX_RETAINED_STAGING_ELEMS: usize = 512 * 512;
+
+#[derive(Clone, Copy)]
+struct BufSpec {
+    label: &'static str,
+    elem_bytes: usize,
+    usage: wgpu::BufferUsages,
+    max_retained: usize,
+}
+
+impl BufSpec {
+    const CUBE: Self = Self {
+        label: "cogzilla-temporal-cube",
+        elem_bytes: 4,
+        usage: wgpu::BufferUsages::STORAGE
+            .union(wgpu::BufferUsages::COPY_DST)
+            .union(wgpu::BufferUsages::COPY_SRC),
+        max_retained: MAX_RETAINED_CUBE_ELEMS,
+    };
+    const META: Self = Self {
+        label: "cogzilla-temporal-meta",
+        elem_bytes: std::mem::size_of::<SliceMeta>(),
+        usage: wgpu::BufferUsages::STORAGE
+            .union(wgpu::BufferUsages::COPY_DST)
+            .union(wgpu::BufferUsages::COPY_SRC),
+        max_retained: MAX_RETAINED_META_ELEMS,
+    };
+    const STATES: Self = Self {
+        label: "cogzilla-temporal-states",
+        elem_bytes: WELFORD_STATE_BYTES,
+        usage: wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST),
+        max_retained: MAX_RETAINED_STATE_ELEMS,
+    };
+    const REQ_STATES: Self = Self {
+        label: "cogzilla-temporal-req-states",
+        ..Self::STATES
+    };
+    const PARTIALS: Self = Self {
+        label: "cogzilla-temporal-partials",
+        max_retained: MAX_RETAINED_PARTIALS_ELEMS,
+        ..Self::STATES
+    };
+    const OUT: Self = Self {
+        label: "cogzilla-temporal-out",
+        elem_bytes: 4,
+        usage: wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_SRC),
+        max_retained: MAX_RETAINED_OUT_ELEMS,
+    };
+    const STAGING: Self = Self {
+        label: "cogzilla-temporal-staging",
+        elem_bytes: 4,
+        usage: wgpu::BufferUsages::MAP_READ.union(wgpu::BufferUsages::COPY_DST),
+        max_retained: MAX_RETAINED_STAGING_ELEMS,
+    };
+
+    fn alloc(self, device: &wgpu::Device, elems: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(self.label),
+            size: (elems.max(1) * self.elem_bytes) as u64,
+            usage: self.usage,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn new_shrinkable(self, device: &wgpu::Device) -> ShrinkableBuffer<wgpu::Buffer> {
+        ShrinkableBuffer::new(self.alloc(device, self.max_retained), self.max_retained)
+    }
+
+    fn grow(
+        self,
+        device: &wgpu::Device,
+        buf: &mut ShrinkableBuffer<wgpu::Buffer>,
+        elems: usize,
+        max_elems: Option<usize>,
+    ) -> Result<(), GpuError> {
+        if elems <= buf.capacity() {
+            return Ok(());
+        }
+        let mut next_cap = elems.next_power_of_two();
+        if let Some(limit) = max_elems {
+            next_cap = next_cap.min(limit);
+        }
+        buf.grow_to(next_cap.max(elems), |cap| {
+            with_error_scopes(device, || self.alloc(device, cap))
+        })
+    }
+
+    fn shrink(self, device: &wgpu::Device, buf: &mut ShrinkableBuffer<wgpu::Buffer>) {
+        buf.shrink_to(self.max_retained, |cap| {
+            with_error_scopes(device, || self.alloc(device, cap))
+        });
+    }
+}
+
+fn encode_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    pipeline: &wgpu::ComputePipeline,
+    bg: &wgpu::BindGroup,
+    wg_x: u32,
+    wg_y: u32,
+    wg_z: u32,
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some(label),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bg, &[]);
+    pass.dispatch_workgroups(wg_x, wg_y, wg_z);
+}
+
+fn build_slice_metas(t_vals: &[f32], is_last: &[bool]) -> Vec<SliceMeta> {
+    t_vals
+        .iter()
+        .zip(is_last.iter())
+        .map(|(&t_val, &last)| SliceMeta {
+            t_val,
+            is_last: u32::from(last),
+        })
+        .collect()
+}
+
+fn decode_f32_le(raw: &[u8]) -> Vec<f32> {
+    raw.chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect()
+}
 
 /// Contiguous `(batch_t, height, width)` temporal slice batch targeting a VRAM slot.
 #[derive(Debug, Clone, Copy)]
@@ -158,34 +285,12 @@ impl GpuTemporalReducer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let cube_buf = ShrinkableBuffer::new(
-            Self::alloc_cube(&device, MAX_RETAINED_CUBE_ELEMS),
-            MAX_RETAINED_CUBE_ELEMS,
-        );
-        let meta_buf = ShrinkableBuffer::new(
-            Self::alloc_meta(&device, MAX_RETAINED_META_ELEMS),
-            MAX_RETAINED_META_ELEMS,
-        );
-        let state_buf = ShrinkableBuffer::new(
-            Self::alloc_states(&device, "cogzilla-temporal-states", MAX_RETAINED_STATE_ELEMS),
-            MAX_RETAINED_STATE_ELEMS,
-        );
-        let partials_buf = ShrinkableBuffer::new(
-            Self::alloc_states(
-                &device,
-                "cogzilla-temporal-partials",
-                MAX_RETAINED_PARTIALS_ELEMS,
-            ),
-            MAX_RETAINED_PARTIALS_ELEMS,
-        );
-        let out_buf = ShrinkableBuffer::new(
-            Self::alloc_out(&device, MAX_RETAINED_OUT_ELEMS),
-            MAX_RETAINED_OUT_ELEMS,
-        );
-        let staging_buf = ShrinkableBuffer::new(
-            Self::alloc_staging(&device, MAX_RETAINED_STAGING_ELEMS),
-            MAX_RETAINED_STAGING_ELEMS,
-        );
+        let cube_buf = BufSpec::CUBE.new_shrinkable(&device);
+        let meta_buf = BufSpec::META.new_shrinkable(&device);
+        let state_buf = BufSpec::STATES.new_shrinkable(&device);
+        let partials_buf = BufSpec::PARTIALS.new_shrinkable(&device);
+        let out_buf = BufSpec::OUT.new_shrinkable(&device);
+        let staging_buf = BufSpec::STAGING.new_shrinkable(&device);
 
         Self {
             device,
@@ -208,51 +313,6 @@ impl GpuTemporalReducer {
             used_oversized_this_job: false,
             grid_active: false,
         }
-    }
-
-    fn alloc_cube(device: &wgpu::Device, elems: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-temporal-cube"),
-            size: (elems.max(1) * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        })
-    }
-
-    fn alloc_meta(device: &wgpu::Device, elems: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-temporal-meta"),
-            size: (elems.max(1) * std::mem::size_of::<SliceMeta>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        })
-    }
-
-    fn alloc_states(device: &wgpu::Device, label: &str, elems: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: (elems.max(1) * WELFORD_STATE_BYTES) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
-    fn alloc_out(device: &wgpu::Device, elems: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-temporal-out"),
-            size: (elems.max(1) * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        })
-    }
-
-    fn alloc_staging(device: &wgpu::Device, elems: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-temporal-staging"),
-            size: (elems.max(1) * 4) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
     }
 
     pub fn max_grid_state_elems(&self) -> usize {
@@ -278,45 +338,16 @@ impl GpuTemporalReducer {
                 req_state_bytes.max(req_part_bytes)
             )));
         }
-        let max_elems = max_b / WELFORD_STATE_BYTES;
         if state_elems > MAX_RETAINED_STATE_ELEMS || partial_elems > MAX_RETAINED_PARTIALS_ELEMS {
             self.used_oversized_this_job = true;
         }
-        let device = &self.device;
-        if state_elems > self.state_buf.capacity() {
-            let next_cap = state_elems.next_power_of_two().min(max_elems).max(state_elems);
-            self.state_buf.grow_to(next_cap, |cap| {
-                with_error_scopes(device, || {
-                    Self::alloc_states(device, "cogzilla-temporal-states", cap)
-                })
-            })?;
-        }
-        if partial_elems > self.partials_buf.capacity() {
-            let next_cap = partial_elems
-                .next_power_of_two()
-                .min(max_elems)
-                .max(partial_elems);
-            self.partials_buf.grow_to(next_cap, |cap| {
-                with_error_scopes(device, || {
-                    Self::alloc_states(device, "cogzilla-temporal-partials", cap)
-                })
-            })?;
-        }
-        if state_elems > self.out_buf.capacity() {
-            let max_f32 = max_b / 4;
-            let next_cap = state_elems.next_power_of_two().min(max_f32).max(state_elems);
-            self.out_buf.grow_to(next_cap, |cap| {
-                with_error_scopes(device, || Self::alloc_out(device, cap))
-            })?;
-        }
-        if state_elems > self.staging_buf.capacity() {
-            let max_f32 = (device.limits().max_buffer_size / 4) as usize;
-            let next_cap = state_elems.next_power_of_two().min(max_f32).max(state_elems);
-            self.staging_buf.grow_to(next_cap, |cap| {
-                with_error_scopes(device, || Self::alloc_staging(device, cap))
-            })?;
-        }
-        Ok(())
+        let max_states = Some(max_b / WELFORD_STATE_BYTES);
+        let max_f32 = Some(max_b / 4);
+        let max_staging = Some((self.device.limits().max_buffer_size / 4) as usize);
+        BufSpec::STATES.grow(&self.device, &mut self.state_buf, state_elems, max_states)?;
+        BufSpec::PARTIALS.grow(&self.device, &mut self.partials_buf, partial_elems, max_states)?;
+        BufSpec::OUT.grow(&self.device, &mut self.out_buf, state_elems, max_f32)?;
+        BufSpec::STAGING.grow(&self.device, &mut self.staging_buf, state_elems, max_staging)
     }
 
     fn ensure_cube_and_meta(&mut self, cube_elems: usize, meta_elems: usize) -> Result<(), GpuError> {
@@ -329,24 +360,19 @@ impl GpuTemporalReducer {
                 "temporal cube buffer ({req_cube_bytes} B) exceeds device limit ({max_b} B)"
             )));
         }
-        let max_f32 = max_b / 4;
         if cube_elems > MAX_RETAINED_CUBE_ELEMS || meta_elems > MAX_RETAINED_META_ELEMS {
             self.used_oversized_this_job = true;
         }
-        let device = &self.device;
-        if cube_elems > self.cube_buf.capacity() {
-            let next_cap = cube_elems.next_power_of_two().min(max_f32).max(cube_elems);
-            self.cube_buf.grow_to(next_cap, |cap| {
-                with_error_scopes(device, || Self::alloc_cube(device, cap))
-            })?;
-        }
-        if meta_elems > self.meta_buf.capacity() {
-            let next_cap = meta_elems.next_power_of_two().max(meta_elems);
-            self.meta_buf.grow_to(next_cap, |cap| {
-                with_error_scopes(device, || Self::alloc_meta(device, cap))
-            })?;
-        }
-        Ok(())
+        BufSpec::CUBE.grow(&self.device, &mut self.cube_buf, cube_elems, Some(max_b / 4))?;
+        BufSpec::META.grow(&self.device, &mut self.meta_buf, meta_elems, None)
+    }
+
+    fn clear_state_buf(&self, label: &str, buf: &wgpu::Buffer, bytes: u64) {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        encoder.clear_buffer(buf, 0, Some(bytes));
+        self.queue.submit(Some(encoder.finish()));
     }
 
     fn create_bg_for(
@@ -389,40 +415,16 @@ impl GpuTemporalReducer {
                 "temporal grid state ({req_state_bytes} B) exceeds device limit ({max_b} B)"
             )));
         }
-        let state_buf = create_buffer_checked(
-            &self.device,
-            &wgpu::BufferDescriptor {
-                label: Some("cogzilla-temporal-req-states"),
-                size: (total_state_elems.max(1) * WELFORD_STATE_BYTES) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
-        let out_buf = create_buffer_checked(
-            &self.device,
-            &wgpu::BufferDescriptor {
-                label: Some("cogzilla-temporal-out"),
-                size: (total_state_elems.max(1) * 4) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            },
-        )?;
-        let staging_buf = create_buffer_checked(
-            &self.device,
-            &wgpu::BufferDescriptor {
-                label: Some("cogzilla-temporal-staging"),
-                size: (total_state_elems.max(1) * 4) as u64,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        )?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("cogzilla-temporal-req-clear"),
-            });
-        encoder.clear_buffer(&state_buf, 0, Some(req_state_bytes as u64));
-        self.queue.submit(Some(encoder.finish()));
+        let state_buf = with_error_scopes(&self.device, || {
+            BufSpec::REQ_STATES.alloc(&self.device, total_state_elems)
+        })?;
+        let out_buf = with_error_scopes(&self.device, || {
+            BufSpec::OUT.alloc(&self.device, total_state_elems)
+        })?;
+        let staging_buf = with_error_scopes(&self.device, || {
+            BufSpec::STAGING.alloc(&self.device, total_state_elems)
+        })?;
+        self.clear_state_buf("cogzilla-temporal-req-clear", &state_buf, req_state_bytes as u64);
         Ok(GpuTemporalGrid {
             state_buf,
             out_buf,
@@ -439,17 +441,11 @@ impl GpuTemporalReducer {
             return Err(GpuError::InvalidDimensions("zero temporal grid size".into()));
         }
         self.ensure_state_and_out(total_state_elems, 1)?;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("cogzilla-temporal-clear"),
-            });
-        encoder.clear_buffer(
+        self.clear_state_buf(
+            "cogzilla-temporal-clear",
             self.state_buf.get(),
-            0,
-            Some((total_state_elems * WELFORD_STATE_BYTES) as u64),
+            (total_state_elems * WELFORD_STATE_BYTES) as u64,
         );
-        self.queue.submit(Some(encoder.finish()));
         self.grid_active = true;
         Ok(())
     }
@@ -494,16 +490,7 @@ impl GpuTemporalReducer {
         while t0 < t_count {
             let bt = (t_count - t0).min(max_t_per_batch);
             let sub_slices = &slices_f32[t0 * plane..(t0 + bt) * plane];
-            let sub_t = &t_vals[t0..t0 + bt];
-            let sub_last = &is_last[t0..t0 + bt];
-            let metas: Vec<SliceMeta> = sub_t
-                .iter()
-                .zip(sub_last.iter())
-                .map(|(&t_val, &last)| SliceMeta {
-                    t_val,
-                    is_last: u32::from(last),
-                })
-                .collect();
+            let metas = build_slice_metas(&t_vals[t0..t0 + bt], &is_last[t0..t0 + bt]);
 
             self.ensure_cube_and_meta(bt * plane, bt)?;
             let params = TemporalParams {
@@ -535,24 +522,8 @@ impl GpuTemporalReducer {
                 });
             let wg_x = width.div_ceil(16);
             let wg_y = height.div_ceil(16);
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("cogzilla-temporal-push-shift-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipe_shift);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("cogzilla-temporal-push-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipe_accum);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
+            encode_pass(&mut encoder, "cogzilla-temporal-push-shift-pass", &self.pipe_shift, &bg, wg_x, wg_y, 1);
+            encode_pass(&mut encoder, "cogzilla-temporal-push-pass", &self.pipe_accum, &bg, wg_x, wg_y, 1);
             self.queue.submit(Some(encoder.finish()));
             t0 += bt;
             cur_merge = true;
@@ -629,24 +600,21 @@ impl GpuTemporalReducer {
         };
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("cogzilla-temporal-fin-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipe_finalize);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(disp_w.div_ceil(16), disp_h.div_ceil(16), 1);
-        }
+        encode_pass(
+            &mut encoder,
+            "cogzilla-temporal-fin-pass",
+            &self.pipe_finalize,
+            &bg,
+            disp_w.div_ceil(16),
+            disp_h.div_ceil(16),
+            1,
+        );
         let copy_bytes = (total_out_elems * 4) as u64;
         encoder.copy_buffer_to_buffer(out_buf, 0, staging_buf, 0, copy_bytes);
         self.queue.submit(Some(encoder.finish()));
 
-        self.poller.readback_staging(staging_buf, copy_bytes, |raw| {
-            raw.chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                .collect::<Vec<f32>>()
-        })
+        self.poller
+            .readback_staging(staging_buf, copy_bytes, decode_f32_le)
     }
 
     /// Finalize a per-request [`GpuTemporalGrid`] inside ONE `queue.submit()` and ONE readback.
@@ -692,31 +660,14 @@ impl GpuTemporalReducer {
         {
             return;
         }
-        let device = &self.device;
-        self.cube_buf.shrink_to(MAX_RETAINED_CUBE_ELEMS, |cap| {
-            with_error_scopes(device, || Self::alloc_cube(device, cap))
-        });
-        self.meta_buf.shrink_to(MAX_RETAINED_META_ELEMS, |cap| {
-            with_error_scopes(device, || Self::alloc_meta(device, cap))
-        });
+        BufSpec::CUBE.shrink(&self.device, &mut self.cube_buf);
+        BufSpec::META.shrink(&self.device, &mut self.meta_buf);
         if can_shrink_state {
-            self.state_buf.shrink_to(MAX_RETAINED_STATE_ELEMS, |cap| {
-                with_error_scopes(device, || {
-                    Self::alloc_states(device, "cogzilla-temporal-states", cap)
-                })
-            });
+            BufSpec::STATES.shrink(&self.device, &mut self.state_buf);
         }
-        self.partials_buf.shrink_to(MAX_RETAINED_PARTIALS_ELEMS, |cap| {
-            with_error_scopes(device, || {
-                Self::alloc_states(device, "cogzilla-temporal-partials", cap)
-            })
-        });
-        self.out_buf.shrink_to(MAX_RETAINED_OUT_ELEMS, |cap| {
-            with_error_scopes(device, || Self::alloc_out(device, cap))
-        });
-        self.staging_buf.shrink_to(MAX_RETAINED_STAGING_ELEMS, |cap| {
-            with_error_scopes(device, || Self::alloc_staging(device, cap))
-        });
+        BufSpec::PARTIALS.shrink(&self.device, &mut self.partials_buf);
+        BufSpec::OUT.shrink(&self.device, &mut self.out_buf);
+        BufSpec::STAGING.shrink(&self.device, &mut self.staging_buf);
     }
 
     /// Finalize all streaming spatial slots `(state_base, state_row_stride, vw, vh)` inside **ONE**
@@ -807,14 +758,7 @@ impl GpuTemporalReducer {
             for s in slices {
                 flat.extend_from_slice(&s[..npix]);
             }
-            let metas: Vec<SliceMeta> = t_vals
-                .iter()
-                .zip(is_last.iter())
-                .map(|(&t_val, &last)| SliceMeta {
-                    t_val,
-                    is_last: u32::from(last),
-                })
-                .collect();
+            let metas = build_slice_metas(t_vals, is_last);
 
             let params = TemporalParams {
                 width,
@@ -845,42 +789,12 @@ impl GpuTemporalReducer {
                 });
             let wg_x = width.div_ceil(16);
             let wg_y = height.div_ceil(16);
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("cogzilla-temporal-shift-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipe_shift);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("cogzilla-temporal-accum-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipe_accum);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, num_groups);
-            }
+            encode_pass(&mut encoder, "cogzilla-temporal-shift-pass", &self.pipe_shift, &bg, wg_x, wg_y, 1);
+            encode_pass(&mut encoder, "cogzilla-temporal-accum-pass", &self.pipe_accum, &bg, wg_x, wg_y, num_groups);
             if num_groups > 1 {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("cogzilla-temporal-merge-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipe_merge);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                encode_pass(&mut encoder, "cogzilla-temporal-merge-pass", &self.pipe_merge, &bg, wg_x, wg_y, 1);
             }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("cogzilla-temporal-finalize-pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.pipe_finalize);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
+            encode_pass(&mut encoder, "cogzilla-temporal-finalize-pass", &self.pipe_finalize, &bg, wg_x, wg_y, 1);
             let copy_bytes = (npix * 4) as u64;
             encoder.copy_buffer_to_buffer(
                 self.out_buf.get(),
@@ -891,11 +805,9 @@ impl GpuTemporalReducer {
             );
             self.queue.submit(Some(encoder.finish()));
 
-            let out = self.poller.readback_staging(self.staging_buf.get_mut(), copy_bytes, |raw| {
-                raw.chunks_exact(4)
-                    .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                    .collect::<Vec<f32>>()
-            })?;
+            let out = self
+                .poller
+                .readback_staging(self.staging_buf.get_mut(), copy_bytes, decode_f32_le)?;
             let used_oversized = std::mem::take(&mut self.used_oversized_this_job);
             self.maybe_shrink_oversized(used_oversized);
             return Ok(out);
