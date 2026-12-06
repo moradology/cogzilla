@@ -391,18 +391,6 @@ pub fn encode_zarr_raw_tif(
     }
 }
 
-fn rgba_to_f32_chw(rgba: &[u8], npix: usize) -> Vec<f32> {
-    let mut planes = vec![f32::NAN; npix * 3];
-    for i in 0..npix {
-        if rgba[i * 4 + 3] > 0 {
-            planes[i] = f32::from(rgba[i * 4]);
-            planes[npix + i] = f32::from(rgba[i * 4 + 1]);
-            planes[2 * npix + i] = f32::from(rgba[i * 4 + 2]);
-        }
-    }
-    planes
-}
-
 fn encode_rgba_for_format(
     rgba: &[u8],
     out_w: u32,
@@ -415,7 +403,7 @@ fn encode_rgba_for_format(
     let (w, h) = (out_w as usize, out_h as usize);
     match fmt {
         OutputFormat::Npy => {
-            let planes = rgba_to_f32_chw(rgba, w * h);
+            let planes = crate::encode::rgba_to_f32_chw(rgba, w * h);
             encode_npy_typed(&planes, 3, h, w, SampleType::Uint8, None, opts.return_mask)
         }
         OutputFormat::RawF32 => encode_geotiff_rgba_with_options(
@@ -653,7 +641,7 @@ pub fn encode_zarr_plane_raw_f32(
 ) -> Bytes {
     match eval_zarr_plane_with_halo(plane, out_w, out_h, halo, dst_bounds, dst_epsg, opts, spec) {
         ZarrEvaluatedPlane::Rgba(rgba) => {
-            let planes = rgba_to_f32_chw(&rgba, (out_w as usize) * (out_h as usize));
+            let planes = crate::encode::rgba_to_f32_chw(&rgba, (out_w as usize) * (out_h as usize));
             Bytes::from(f32_plane_to_le_bytes(&planes))
         }
         ZarrEvaluatedPlane::Scalar { plane, .. } => Bytes::from(f32_plane_to_le_bytes(&plane)),

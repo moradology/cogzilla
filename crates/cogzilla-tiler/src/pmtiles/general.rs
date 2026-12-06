@@ -187,27 +187,13 @@ pub fn render_pmtiles_general_terrain(
                 if let Some(cf) = color_formula {
                     cf.apply_buffer_in_place(&mut rgba, 4);
                 }
-                if matches!(format, OutputFormat::Npy) {
-                    let npix = w * h;
-                    let mut planes = vec![f32::NAN; npix * 3];
-                    for i in 0..npix {
-                        if rgba[i * 4 + 3] > 0 {
-                            planes[i] = f32::from(rgba[i * 4]);
-                            planes[npix + i] = f32::from(rgba[i * 4 + 1]);
-                            planes[2 * npix + i] = f32::from(rgba[i * 4 + 2]);
-                        }
-                    }
-                    return Ok(cogzilla_kernel::encode_npy_typed(
-                        &planes,
-                        3,
-                        h,
-                        w,
-                        cogzilla_raster::SampleType::Uint8,
-                        None,
-                        opts.return_mask,
-                    ));
-                }
-                return Ok(encode_rgba_output(w, h, &rgba, format, opts.return_mask));
+                return Ok(encode_pmtiles_rgba_or_array(
+                    w,
+                    h,
+                    &rgba,
+                    format,
+                    opts.return_mask,
+                ));
             }
             (
                 eval_dem_scalar_plane(&padded, grid, resolved),
@@ -255,6 +241,20 @@ pub fn render_pmtiles_general_terrain(
         }
     };
 
+    if let Some(alg) = is_terrain_rgb_alg {
+        let mut rgba = encode_terrain_plane_rgba(&out_plane, alg);
+        if let Some(cf) = color_formula {
+            cf.apply_buffer_in_place(&mut rgba, 4);
+        }
+        return Ok(encode_pmtiles_rgba_or_array(
+            w,
+            h,
+            &rgba,
+            format,
+            opts.return_mask,
+        ));
+    }
+
     if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {
         return Ok(encode_f32_planes_raw_or_npy(
             &[&out_plane],
@@ -264,28 +264,53 @@ pub fn render_pmtiles_general_terrain(
         ));
     }
 
-    let (mut rgba, post_formula) = if let Some(alg) = is_terrain_rgb_alg {
-        (encode_terrain_plane_rgba(&out_plane, alg), color_formula)
-    } else {
-        (
-            colorize_f32_plane_rgba(
-                &out_plane,
-                default_rescale,
-                default_cmap,
-                custom_cmap,
-                color_formula,
-            ),
-            None,
-        )
-    };
+    let mut rgba = colorize_f32_plane_rgba(
+        &out_plane,
+        default_rescale,
+        default_cmap,
+        custom_cmap,
+        color_formula,
+    );
     Ok(finalize_pmtiles_rgba(
         &mut rgba,
         None,
-        post_formula,
+        None,
         w,
         format,
         opts.return_mask,
     ))
+}
+
+fn encode_pmtiles_rgba_or_array(
+    w: usize,
+    h: usize,
+    rgba: &[u8],
+    format: OutputFormat,
+    return_mask: bool,
+) -> Bytes {
+    match format {
+        OutputFormat::Npy => {
+            let planes = crate::encode::rgba_to_f32_chw(rgba, w * h);
+            cogzilla_kernel::encode_npy_typed(
+                &planes,
+                3,
+                h,
+                w,
+                cogzilla_raster::SampleType::Uint8,
+                None,
+                return_mask,
+            )
+        }
+        OutputFormat::RawF32 => {
+            let planes = crate::encode::rgba_to_f32_chw(rgba, w * h);
+            let mut out = Vec::with_capacity(planes.len() * 4);
+            for v in planes {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Bytes::from(out)
+        }
+        _ => encode_rgba_output(w, h, rgba, format, return_mask),
+    }
 }
 
 pub fn render_pmtiles_general_raster(
