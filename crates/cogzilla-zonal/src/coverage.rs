@@ -2186,7 +2186,7 @@ pub(crate) fn traverse_segment_dda(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cogzilla_tiff::{Compression, IfdMeta, PlanarConfig, Predictor, SampleType};
+    use cogzilla_tiff::IfdMeta;
 
     fn sq(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Vec<(f64, f64)>> {
         vec![vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]]
@@ -2355,44 +2355,9 @@ mod tests {
     }
 
     fn test_ifd(width: u32, height: u32, p2c: Affine2D) -> IfdMeta {
-        IfdMeta {
-            width,
-            height,
-            tile_width: width,
-            tile_height: height,
-            tiles_across: 1,
-            tiles_down: 1,
-            sample_type: SampleType::Float32,
-            samples_per_pixel: 1,
-            planar_config: PlanarConfig::Chunky,
-            compression: Compression::None,
-            predictor: Predictor::None,
-            photometric: 1,
-            extra_samples: Vec::new(),
-            jpeg_tables: None,
-            mask_ifd: None,
-            is_stripped: false,
-            layout: cogzilla_tiff::BlockLayout {
-                tile_width: width,
-                tile_height: height,
-                sample_type: SampleType::Float32,
-                samples_per_pixel: 1,
-                planar_config: PlanarConfig::Chunky,
-                compression: Compression::None,
-                predictor: Predictor::None,
-                byte_order: cogzilla_tiff::ByteOrder::Little,
-                photometric: 1,
-                extra_samples: Vec::new(),
-                jpeg_tables: None,
-                is_stripped: false,
-                ycbcr: None,
-            },
-            pixel_to_crs: p2c,
-            crs_to_pixel: p2c.invert().unwrap(),
-            gcp_poly: None,
-            tile_offsets: Box::new([0]),
-            tile_byte_counts: Box::new([0]),
-        }
+        cogzilla_tiff::fixture::IfdMetaBuilder::new(width, height)
+            .pixel_to_crs(p2c)
+            .build()
     }
 
     #[test]
