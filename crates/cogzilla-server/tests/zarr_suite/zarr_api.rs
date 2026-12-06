@@ -997,8 +997,8 @@ async fn zarr_scientific_codecs_http_v2_v3_sharded_and_errors() {
             "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4], "dtype": "<f8", "fill_value": null,
             "filters": [
                 {"id": "quantize", "digits": 2, "dtype": "<f8"},
-                {"id": "bitround", "keepbits": 12},
-                {"id": "astype", "encode_dtype": "<f4", "decode_dtype": "<f8"}
+                {"id": "astype", "encode_dtype": "<f4", "decode_dtype": "<f8"},
+                {"id": "bitround", "keepbits": 12}
             ],
             "compressor": {"id": "zstd", "level": 3}
         }))

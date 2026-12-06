@@ -14,7 +14,7 @@ use crate::reader::{
 use crate::sel::{CfTimeUnits, SelDimSpec, SelMethod, resolve_sel_indices_values};
 use crate::select::{ArrangedDims, arrange_dims};
 use crate::store::ZarrStore;
-use crate::{ArrayMeta, ShardingConfig, ZarrCaps, ZarrError, ZarrHierarchy, ZarrNode};
+use crate::{ArrayMeta, ZarrCaps, ZarrError, ZarrHierarchy, ZarrNode};
 
 /// A pinned non-spatial dimension on a [`ZarrArray`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -543,91 +543,8 @@ impl<'a> ZarrArray<'a> {
     /// [`ZarrArray::read_cf_window`] for explicit CF interpretation.
     pub async fn read_window(&self, window: PixelWindow) -> Result<ZarrWindow, ZarrError> {
         let pinned = self.require_all_non_spatial_pinned()?;
-        let array_w = u32::try_from(self.meta.shape[self.dims.x_axis]).map_err(|_| {
-            ZarrError::InvalidSelection {
-                detail: format!(
-                    "array width {} exceeds u32::MAX",
-                    self.meta.shape[self.dims.x_axis]
-                ),
-            }
-        })?;
-        let array_h = u32::try_from(self.meta.shape[self.dims.y_axis]).map_err(|_| {
-            ZarrError::InvalidSelection {
-                detail: format!(
-                    "array height {} exceeds u32::MAX",
-                    self.meta.shape[self.dims.y_axis]
-                ),
-            }
-        })?;
-        if window.col_end() > array_w || window.row_end() > array_h {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!(
-                    "window cols {}..{} × rows {}..{} exceeds array spatial extent {array_w}×{array_h}",
-                    window.col_start(),
-                    window.col_end(),
-                    window.row_start(),
-                    window.row_end()
-                ),
-            });
-        }
-
-        let sharding = ShardingConfig::from_meta(&self.meta)?;
-        let eff_chunks = sharding
-            .as_ref()
-            .map(|s| s.inner_chunk_shape.as_slice())
-            .unwrap_or(&self.meta.chunk_shape);
-        let tile_w = u32::try_from(eff_chunks[self.dims.x_axis]).map_err(|_| {
-            ZarrError::InvalidSelection {
-                detail: format!(
-                    "chunk width {} exceeds u32::MAX",
-                    eff_chunks[self.dims.x_axis]
-                ),
-            }
-        })?;
-        let tile_h = u32::try_from(eff_chunks[self.dims.y_axis]).map_err(|_| {
-            ZarrError::InvalidSelection {
-                detail: format!(
-                    "chunk height {} exceeds u32::MAX",
-                    eff_chunks[self.dims.y_axis]
-                ),
-            }
-        })?;
-        if tile_w == 0 || tile_h == 0 {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!("invalid chunk spatial dimensions {tile_w}×{tile_h}"),
-            });
-        }
-
-        let tx0 = window.col_start() / tile_w;
-        let ty0 = window.row_start() / tile_h;
-        let tx1 = (window.col_end() - 1) / tile_w;
-        let ty1 = (window.row_end() - 1) / tile_h;
-        let chunk_window = ChunkWindow {
-            ifd_w: array_w,
-            ifd_h: array_h,
-            tile_w,
-            tile_h,
-            tx0,
-            ty0,
-            grid_w: tx1 - tx0 + 1,
-            grid_h: ty1 - ty0 + 1,
-        };
-
-        let planes = read_raw_chunk_planes_with_slices_and_caps(
-            self.store,
-            &RawChunkPlanesRequest {
-                array_prefix: &self.path,
-                meta: &self.meta,
-                dims: &self.dims,
-                pinned: &pinned,
-                window: &chunk_window,
-                max_concurrency: 16,
-                caps: &self.caps,
-            },
-        )
-        .await?;
-
-        let data = assemble_window_data(&window, &chunk_window, &planes, &self.meta)?;
+        let data =
+            read_window_data(self.store, &self.path, &self.meta, &self.dims, &pinned, &self.caps, &window).await?;
 
         Ok(ZarrWindow {
             window,
@@ -650,26 +567,9 @@ impl<'a> ZarrArray<'a> {
     ///   (`raw * scale_factor + add_offset`) while invalid samples become `f64::NAN`.
     pub async fn read_cf_window(&self, window: PixelWindow) -> Result<ZarrWindow, ZarrError> {
         let raw = self.read_window(window).await?;
-        let exact_int64_nodata = resolve_exact_int64_nodata(&self.meta, None);
-        let nodata_values = self.meta.nodata_values();
-        let complex_nodata = self.meta.complex_nodata_values();
-        let valid_range = ValidRangeFilter::from_meta(&self.meta);
-        let scale_offset = self.meta.scale_offset_f64();
-
-        let len = raw.len();
-        let mut valid = vec![true; len];
-        compute_cf_validity(
-            raw.dtype,
-            &raw.data,
-            &nodata_values,
-            &complex_nodata,
-            exact_int64_nodata.as_ref(),
-            valid_range,
-            &mut valid,
-        );
-
-        if let Some((scale, offset)) = scale_offset {
-            let scaled = scale_window_to_f64(&raw.data, &valid, scale, offset);
+        let valid = cf_validity(&self.meta, &raw.data);
+        if let Some(packing) = CfPacking::from_meta(&self.meta) {
+            let scaled = scale_window_to_f64(&raw.data, &valid, packing);
             Ok(ZarrWindow {
                 window: raw.window,
                 dtype: SampleType::Float64,
@@ -741,6 +641,44 @@ impl<'a> ZarrArray<'a> {
     }
 }
 
+pub(crate) async fn read_window_data(
+    store: &dyn ZarrStore,
+    path: &str,
+    meta: &ArrayMeta,
+    dims: &ArrangedDims,
+    pinned: &[(usize, u64)],
+    caps: &ZarrCaps,
+    window: &PixelWindow,
+) -> Result<ZarrWindowData, ZarrError> {
+    let cw = ChunkWindow::from_pixel_window_dims(
+        meta,
+        dims,
+        window.col_start(),
+        window.row_start(),
+        window.col_end(),
+        window.row_end(),
+    )?;
+    if window.col_end() > cw.ifd_w || window.row_end() > cw.ifd_h {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "window cols {}..{} × rows {}..{} exceeds array spatial extent {}×{}",
+                window.col_start(),
+                window.col_end(),
+                window.row_start(),
+                window.row_end(),
+                cw.ifd_w,
+                cw.ifd_h
+            ),
+        });
+    }
+    let planes = read_raw_chunk_planes_with_slices_and_caps(
+        store,
+        &RawChunkPlanesRequest { array_prefix: path, meta, dims, pinned, window: &cw, max_concurrency: 16, caps },
+    )
+    .await?;
+    assemble_window_data(window, &cw, &planes, meta)
+}
+
 fn parent_group_path(array_path: &str) -> &str {
     match array_path.rsplit_once('/') {
         Some((parent, _)) => parent,
@@ -760,14 +698,15 @@ fn copy_window_rows(
     for gy in 0..cw.grid_h {
         let chunk_y0 = (cw.ty0 + gy) * cw.tile_h;
         let y_lo = window.row_start().max(chunk_y0);
-        let y_hi = window.row_end().min(chunk_y0 + cw.tile_h);
+        let y_hi = u64::from(window.row_end()).min(u64::from(chunk_y0) + u64::from(cw.tile_h)) as u32;
         for gx in 0..cw.grid_w {
             let Some(plane_bytes) = planes[(gy * cw.grid_w + gx) as usize].as_deref() else {
                 continue;
             };
             let chunk_x0 = (cw.tx0 + gx) * cw.tile_w;
             let x_lo = window.col_start().max(chunk_x0);
-            let copy_cols = (window.col_end().min(chunk_x0 + cw.tile_w) - x_lo) as usize;
+            let x_hi = u64::from(window.col_end()).min(u64::from(chunk_x0) + u64::from(cw.tile_w)) as u32;
+            let copy_cols = (x_hi - x_lo) as usize;
             let src_col = (x_lo - chunk_x0) as usize;
             let dst_col = (x_lo - window.col_start()) as usize;
             for y in y_lo..y_hi {
@@ -841,7 +780,7 @@ fn assemble_window_data(
             cw,
             planes,
             total,
-            half::f16::from_f64(fv).to_f32(),
+            crate::packed_f16(fv).to_f32(),
             |b| half::f16::from_ne_bytes(b).to_f32(),
         )),
         SampleType::Float32 => ZarrWindowData::F32(assemble_typed(window, cw, planes, total, fv as f32, f32::from_ne_bytes)),
@@ -891,7 +830,7 @@ fn assemble_window_data(
 }
 
 #[inline]
-fn is_f64_valid(v: f64, nodata: &[f64], valid_range: ValidRangeFilter) -> bool {
+pub(crate) fn is_f64_valid(v: f64, nodata: &[f64], valid_range: ValidRangeFilter) -> bool {
     if v.is_nan() {
         return false;
     }
@@ -911,6 +850,20 @@ fn mark_f64_valid<T: Copy>(
     for (&v, ok) in vals.iter().zip(valid.iter_mut()) {
         *ok = is_f64_valid(to_f64(v), nodata, valid_range);
     }
+}
+
+pub(crate) fn cf_validity(meta: &ArrayMeta, data: &ZarrWindowData) -> Vec<bool> {
+    let mut valid = vec![true; data.len()];
+    compute_cf_validity(
+        meta.dtype,
+        data,
+        &meta.nodata_values(),
+        &meta.complex_nodata_values(),
+        resolve_exact_int64_nodata(meta, None).as_ref(),
+        ValidRangeFilter::from_meta(meta),
+        &mut valid,
+    );
+    valid
 }
 
 fn compute_cf_validity(
@@ -950,22 +903,10 @@ fn compute_cf_validity(
         }
         ZarrWindowData::F32(vals) => {
             // Quantize CF nodata sentinels to packed sample precision so e.g. `0.1_f32` or
-            // `half::f16::from_f64(0.1)` matches `_FillValue: 0.1` / `missing_value: 0.1` (#1882).
+            // `crate::packed_f16(0.1)` matches `_FillValue: 0.1` / `missing_value: 0.1` (#1882).
             // Drop finite sentinels that overflow to ±Inf in the narrower packed dtype so they
             // cannot spuriously mask stored ±Inf samples.
-            let nd_f32s: Vec<f32> = nodata_values
-                .iter()
-                .filter_map(|&v| {
-                    if v.is_nan() {
-                        return None;
-                    }
-                    let q = match dtype {
-                        SampleType::Float16 => half::f16::from_f64(v).to_f32(),
-                        _ => v as f32,
-                    };
-                    (v.is_finite() == q.is_finite() || !v.is_finite()).then_some(q)
-                })
-                .collect();
+            let nd_f32s = packed_float_nodata(dtype, nodata_values);
             for (v, ok) in vals.iter().zip(valid.iter_mut()) {
                 *ok = !v.is_nan()
                     && !nd_f32s.contains(v)
@@ -993,38 +934,68 @@ fn compute_cf_validity(
     }
 }
 
-fn scale_slice<T: Copy>(
-    vals: &[T],
-    valid: &[bool],
-    scale: f64,
-    offset: f64,
-    to_f64: impl Fn(T) -> f64,
-) -> Vec<f64> {
-    vals.iter()
-        .zip(valid)
-        .map(|(&x, &ok)| if ok { to_f64(x) * scale + offset } else { f64::NAN })
+pub(crate) fn packed_float_nodata(dtype: SampleType, values: &[f64]) -> Vec<f32> {
+    values
+        .iter()
+        .filter_map(|&v| {
+            let q = if dtype == SampleType::Float16 { crate::packed_f16(v).to_f32() } else { v as f32 };
+            (!v.is_nan() && (!v.is_finite() || q.is_finite())).then_some(q)
+        })
         .collect()
 }
 
-fn scale_window_to_f64(
-    data: &ZarrWindowData,
-    valid: &[bool],
+#[derive(Clone, Copy)]
+pub(crate) struct CfPacking {
     scale: f64,
     offset: f64,
-) -> Vec<f64> {
+    integers: Option<(i128, i128)>,
+}
+
+impl CfPacking {
+    pub(crate) const IDENTITY: Self = Self { scale: 1.0, offset: 0.0, integers: Some((1, 0)) };
+
+    pub(crate) fn from_meta(meta: &ArrayMeta) -> Option<Self> {
+        let (scale, offset) = meta.scale_offset_f64()?;
+        let integer = |name, f: f64| {
+            let val = crate::cf_scalar(meta.attributes.get(name));
+            val.and_then(|v| v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from)))
+                .or_else(|| (f.fract() == 0.0 && f >= i128::MIN as f64 && f < -(i128::MIN as f64)).then_some(f as i128))
+        };
+        Some(Self { scale, offset, integers: integer("scale_factor", scale).zip(integer("add_offset", offset)) })
+    }
+
+    pub(crate) fn unpack_int(self, value: i128) -> f64 {
+        if let Some((s, o)) = self.integers
+            && let Some(n) = value.checked_mul(s).and_then(|n| n.checked_add(o))
+        {
+            return n as f64;
+        }
+        self.unpack(value as f64)
+    }
+
+    pub(crate) fn unpack(self, value: f64) -> f64 {
+        value * self.scale + self.offset
+    }
+}
+
+fn scale_slice<T: Copy>(vals: &[T], valid: &[bool], unpack: impl Fn(T) -> f64) -> Vec<f64> {
+    vals.iter().zip(valid).map(|(&x, &ok)| if ok { unpack(x) } else { f64::NAN }).collect()
+}
+
+pub(crate) fn scale_window_to_f64(data: &ZarrWindowData, valid: &[bool], p: CfPacking) -> Vec<f64> {
     match data {
-        ZarrWindowData::U8(v) => scale_slice(v, valid, scale, offset, f64::from),
-        ZarrWindowData::I8(v) => scale_slice(v, valid, scale, offset, f64::from),
-        ZarrWindowData::U16(v) => scale_slice(v, valid, scale, offset, f64::from),
-        ZarrWindowData::I16(v) => scale_slice(v, valid, scale, offset, f64::from),
-        ZarrWindowData::U32(v) => scale_slice(v, valid, scale, offset, f64::from),
-        ZarrWindowData::I32(v) => scale_slice(v, valid, scale, offset, f64::from),
-        ZarrWindowData::U64(v) => scale_slice(v, valid, scale, offset, |x| x as f64),
-        ZarrWindowData::I64(v) => scale_slice(v, valid, scale, offset, |x| x as f64),
-        ZarrWindowData::F32(v) => scale_slice(v, valid, scale, offset, f64::from),
-        ZarrWindowData::F64(v) => scale_slice(v, valid, scale, offset, |x| x),
-        ZarrWindowData::ComplexF32(v) => scale_slice(v, valid, scale, offset, |(r, i)| f64::from(r).hypot(f64::from(i))),
-        ZarrWindowData::ComplexF64(v) => scale_slice(v, valid, scale, offset, |(r, i)| r.hypot(i)),
+        ZarrWindowData::U8(v) => scale_slice(v, valid, |x| p.unpack_int(i128::from(x))),
+        ZarrWindowData::I8(v) => scale_slice(v, valid, |x| p.unpack_int(i128::from(x))),
+        ZarrWindowData::U16(v) => scale_slice(v, valid, |x| p.unpack_int(i128::from(x))),
+        ZarrWindowData::I16(v) => scale_slice(v, valid, |x| p.unpack_int(i128::from(x))),
+        ZarrWindowData::U32(v) => scale_slice(v, valid, |x| p.unpack_int(i128::from(x))),
+        ZarrWindowData::I32(v) => scale_slice(v, valid, |x| p.unpack_int(i128::from(x))),
+        ZarrWindowData::U64(v) => scale_slice(v, valid, |x| p.unpack_int(i128::from(x))),
+        ZarrWindowData::I64(v) => scale_slice(v, valid, |x| p.unpack_int(i128::from(x))),
+        ZarrWindowData::F32(v) => scale_slice(v, valid, |x| p.unpack(f64::from(x))),
+        ZarrWindowData::F64(v) => scale_slice(v, valid, |x| p.unpack(x)),
+        ZarrWindowData::ComplexF32(v) => scale_slice(v, valid, |(r, i)| p.unpack(f64::from(r).hypot(f64::from(i)))),
+        ZarrWindowData::ComplexF64(v) => scale_slice(v, valid, |(r, i)| p.unpack(r.hypot(i))),
     }
 }
 
@@ -1032,6 +1003,48 @@ fn scale_window_to_f64(
 mod tests {
     use super::*;
     use crate::MemoryStore;
+
+    #[tokio::test]
+    async fn padded_edge_chunk_ends_exceed_u32() {
+        use serde_json::json;
+        for (shape, chunk, key, window) in [
+            ([u32::MAX as u64, 1], [2, 1], [u32::MAX as usize / 2, 0], PixelWindow::new(0..1, u32::MAX - 1..u32::MAX)),
+            ([1, u32::MAX as u64], [1, 2], [0, u32::MAX as usize / 2], PixelWindow::new(u32::MAX - 1..u32::MAX, 0..1)),
+        ] {
+            let store = crate::fixture::ZarrFixtureBuilder::v3()
+                .array_meta("a", &shape, &chunk, "uint8", &["y", "x"], json!(0), json!({}))
+                .chunk("a", &key, vec![7, 0])
+                .build_memory();
+            let array = ZarrArray::open(&store, "a").await.unwrap();
+            assert_eq!(array.read_window(window.unwrap()).await.unwrap().as_u8_slice(), Some(&[7][..]));
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_integer_unpacking_and_single_round_half_fill() {
+        use serde_json::json;
+        let base = 1i64 << 53;
+        let fill = 1.0 + 2f64.powi(-11) + 2f64.powi(-40);
+        let store = crate::fixture::ZarrFixtureBuilder::v3()
+            .array_meta("wide", &[1, 1], &[1, 1], "int64", &["y", "x"], json!(0), json!({"add_offset":-base}))
+            .array_meta("offset", &[1, 1], &[1, 1], "int64", &["y", "x"], json!(-base), json!({"add_offset":[base+1]}))
+            .array_meta("half", &[1, 3], &[1, 1], "float16", &["y", "x"], json!(fill), json!({"_FillValue":fill}))
+            .chunk("wide", &[0, 0], (base + 1).to_le_bytes().to_vec())
+            .chunk("half", &[0, 0], 0x3c00u16.to_le_bytes().to_vec())
+            .chunk("half", &[0, 1], 0x3c01u16.to_le_bytes().to_vec())
+            .build_memory();
+        for name in ["wide", "offset"] {
+            let a = ZarrArray::open(&store, name).await.unwrap();
+            assert_eq!(
+                a.read_cf_window(PixelWindow::new(0..1, 0..1).unwrap()).await.unwrap().as_f64_slice(),
+                Some(&[1.][..])
+            );
+        }
+        let a = ZarrArray::open(&store, "half").await.unwrap();
+        let w = a.read_cf_window(PixelWindow::new(0..3, 0..1).unwrap()).await.unwrap();
+        assert_eq!(w.validity().unwrap(), [true, false, false]);
+        assert_eq!(w.as_f32_slice().unwrap(), [1., 1.0009766, 1.0009766]);
+    }
 
     #[test]
     fn parent_group_path_splits_nested_and_root_paths() {
@@ -1187,7 +1200,8 @@ mod tests {
             &mut valid_c,
         );
         assert_eq!(valid_c, vec![true, false, false]);
-        let scaled_c = scale_window_to_f64(&data_c, &valid_c, 2.0, 1.0);
+        let scaled_c =
+            scale_window_to_f64(&data_c, &valid_c, CfPacking { scale: 2.0, offset: 1.0, integers: Some((2, 1)) });
         assert_eq!(scaled_c[0], 11.0);
         assert!(scaled_c[1].is_nan());
         assert!(scaled_c[2].is_nan());

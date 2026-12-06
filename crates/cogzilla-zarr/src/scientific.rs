@@ -71,20 +71,25 @@ fn parse_optional_dtype_field(
 }
 
 /// Validated configuration for `bitround` (decode is an identity no-op).
-pub(crate) fn validate_bitround_config(
+pub(crate) fn bitround_wire_dtype(
     cfg: &Value,
     logical_dtype: SampleType,
+    v2: bool,
     chunk_key: &str,
-) -> Result<(), ZarrError> {
-    let max_bits = match logical_dtype {
-        SampleType::Float16 => 10u64,
-        SampleType::Float32 => 23u64,
-        SampleType::Float64 => 52u64,
+) -> Result<SampleType, ZarrError> {
+    use SampleType::*;
+    let (max_bits, rounded_dtype) = match logical_dtype {
+        Float16 => (10, Int16),
+        Float32 => (23, Int32),
+        Float64 => (52, Int64),
+        Int8 | Uint8 | Int16 | Uint16 | Int32 | Uint32 | Int64 | Uint64 if !v2 => {
+            ((logical_dtype.bytes_per_sample() * 8) as u64, logical_dtype)
+        }
         other => {
             return Err(codec_err(
                 "bitround",
                 chunk_key,
-                format!("bitround requires floating-point dtype, got {}", other.numpy_name()),
+                format!("unsupported bitround dtype {}", other.numpy_name()),
             ));
         }
     };
@@ -104,7 +109,7 @@ pub(crate) fn validate_bitround_config(
             ),
         ));
     }
-    Ok(())
+    Ok(if v2 && keepbits < max_bits { rounded_dtype } else { logical_dtype })
 }
 
 /// Validated configuration for `quantize` (returns wire `(dtype, endian)`).
@@ -357,7 +362,7 @@ impl Scalar {
     fn as_f16_bits(self) -> u16 {
         match self {
             Self::F16(bits) => bits,
-            other => f16::from_f64(other.as_f64()).to_bits(),
+            other => crate::packed_f16(other.as_f64()).to_bits(),
         }
     }
 }
@@ -416,6 +421,17 @@ fn read_scalar(chunk: &[u8], dtype: SampleType, endian: Endianness) -> Scalar {
 
 #[inline]
 fn write_scalar_ne(out: &mut Vec<u8>, dtype: SampleType, val: Scalar) {
+    // NumPy narrows 8- and 16-bit integer outputs via a signed 32-bit conversion.
+    let val = match val {
+        Scalar::F16(_) | Scalar::F32(_) | Scalar::F64(_) => match dtype {
+            SampleType::Uint8 | SampleType::Int8 | SampleType::Uint16 | SampleType::Int16 | SampleType::Int32 => {
+                Scalar::I64(i64::from(val.as_f64() as i32))
+            }
+            SampleType::Uint32 => Scalar::U64(u64::from(val.as_f64() as u32)),
+            _ => val,
+        },
+        _ => val,
+    };
     match dtype {
         SampleType::Bool => out.push(u8::from(!val.is_zero())),
         SampleType::Uint8 => out.push(val.as_u64() as u8),
@@ -533,9 +549,8 @@ pub(crate) fn decode_fixedscaleoffset(
     Ok(out)
 }
 
-/// Decode `numcodecs.Delta`: cast each wire sample from `(in_dtype, in_endian)` to
-/// `out_dtype`, then take the cumulative sum in `out_dtype` (wrapping on integers) in native
-/// endianness.
+/// Decode `numcodecs.Delta`: accumulate in the promoted dtype, casting each emitted value to
+/// the native-endian output dtype.
 pub(crate) fn decode_delta(
     src: &[u8],
     in_dtype: SampleType,
@@ -552,7 +567,17 @@ pub(crate) fn decode_delta(
         return Ok(Vec::new());
     };
 
-    match out_dtype {
+    use SampleType::*;
+    let accumulator = match (in_dtype, out_dtype) {
+        (Float64, _) | (_, Float64) => Float64,
+        (Float16 | Float32, Int32 | Uint32 | Int64 | Uint64) | (Int32 | Uint32 | Int64 | Uint64, Float16 | Float32) => {
+            Float64
+        }
+        (Float32, _) | (_, Float32) | (Float16, Int16 | Uint16) | (Int16 | Uint16, Float16) => Float32,
+        (Float16, _) | (_, Float16) => Float16,
+        _ => out_dtype,
+    };
+    match accumulator {
         SampleType::Int8 | SampleType::Int16 | SampleType::Int32 | SampleType::Int64 => {
             let mut acc: i64 = 0;
             for chunk in src.chunks_exact(in_bps) {
@@ -573,21 +598,21 @@ pub(crate) fn decode_delta(
                 let x = read_scalar(chunk, in_dtype, in_endian).as_f32();
                 let f = f16::from_f64((acc + x) as f64);
                 acc = f.to_f32();
-                out.extend_from_slice(&f.to_bits().to_ne_bytes());
+                write_scalar_ne(&mut out, out_dtype, Scalar::F16(f.to_bits()));
             }
         }
         SampleType::Float32 => {
             let mut acc: f32 = 0.0;
             for chunk in src.chunks_exact(in_bps) {
                 acc += read_scalar(chunk, in_dtype, in_endian).as_f32();
-                out.extend_from_slice(&acc.to_ne_bytes());
+                write_scalar_ne(&mut out, out_dtype, Scalar::F32(acc));
             }
         }
         SampleType::Float64 => {
             let mut acc: f64 = 0.0;
             for chunk in src.chunks_exact(in_bps) {
                 acc += read_scalar(chunk, in_dtype, in_endian).as_f64();
-                out.extend_from_slice(&acc.to_ne_bytes());
+                write_scalar_ne(&mut out, out_dtype, Scalar::F64(acc));
             }
         }
         SampleType::Bool
@@ -872,22 +897,22 @@ mod tests {
 
     #[test]
     fn bitround_config_validates_dtype_and_keepbits_bounds() {
-        assert!(validate_bitround_config(&json!({"keepbits": 0}), SampleType::Float16, "c").is_ok());
-        assert!(validate_bitround_config(&json!({"keepbits": 10}), SampleType::Float16, "c").is_ok());
-        assert!(validate_bitround_config(&json!({"keepbits": 23}), SampleType::Float32, "c").is_ok());
-        assert!(validate_bitround_config(&json!({"keepbits": 52}), SampleType::Float64, "c").is_ok());
+        assert!(bitround_wire_dtype(&json!({"keepbits": 0}), SampleType::Float16, true, "c").is_ok());
+        assert!(bitround_wire_dtype(&json!({"keepbits": 10}), SampleType::Float16, true, "c").is_ok());
+        assert!(bitround_wire_dtype(&json!({"keepbits": 23}), SampleType::Float32, true, "c").is_ok());
+        assert!(bitround_wire_dtype(&json!({"keepbits": 52}), SampleType::Float64, true, "c").is_ok());
 
         // Exceeding mantissa bits is rejected
-        assert!(validate_bitround_config(&json!({"keepbits": 11}), SampleType::Float16, "c").is_err());
-        assert!(validate_bitround_config(&json!({"keepbits": 24}), SampleType::Float32, "c").is_err());
-        assert!(validate_bitround_config(&json!({"keepbits": 53}), SampleType::Float64, "c").is_err());
+        assert!(bitround_wire_dtype(&json!({"keepbits": 11}), SampleType::Float16, true, "c").is_err());
+        assert!(bitround_wire_dtype(&json!({"keepbits": 24}), SampleType::Float32, true, "c").is_err());
+        assert!(bitround_wire_dtype(&json!({"keepbits": 53}), SampleType::Float64, true, "c").is_err());
 
         // Missing / invalid keepbits or non-float dtype
-        assert!(validate_bitround_config(&json!({}), SampleType::Float32, "c").is_err());
-        assert!(validate_bitround_config(&json!({"keepbits": -1}), SampleType::Float32, "c").is_err());
-        assert!(validate_bitround_config(&json!({"keepbits": "4"}), SampleType::Float32, "c").is_err());
-        assert!(validate_bitround_config(&json!({"keepbits": 4}), SampleType::Int32, "c").is_err());
-        assert!(validate_bitround_config(&json!({"keepbits": 4}), SampleType::Bool, "c").is_err());
+        assert!(bitround_wire_dtype(&json!({}), SampleType::Float32, true, "c").is_err());
+        assert!(bitround_wire_dtype(&json!({"keepbits": -1}), SampleType::Float32, true, "c").is_err());
+        assert!(bitround_wire_dtype(&json!({"keepbits": "4"}), SampleType::Float32, true, "c").is_err());
+        assert!(bitround_wire_dtype(&json!({"keepbits": 4}), SampleType::Int32, true, "c").is_err());
+        assert!(bitround_wire_dtype(&json!({"keepbits": 4}), SampleType::Bool, true, "c").is_err());
     }
 
     #[test]
@@ -1009,6 +1034,22 @@ mod tests {
             SampleType::Float32,
             "c",
         ).is_err());
+    }
+
+    #[test]
+    fn fixedscaleoffset_casts_at_each_integer_width() {
+        use SampleType::*;
+        let cast = |dtype, value: f64| {
+            decode_fixedscaleoffset(&value.to_le_bytes(), Float64, Endianness::Little, dtype, 1.0, 0.0, "c").unwrap()
+        };
+        assert_eq!(cast(Uint8, -1.125), [255]);
+        assert_eq!(cast(Int8, 128.75), i8::MIN.to_ne_bytes());
+        assert_eq!(cast(Uint16, -1.125), u16::MAX.to_ne_bytes());
+        assert_eq!(cast(Int16, 32768.75), i16::MIN.to_ne_bytes());
+        assert_eq!(cast(Uint32, 4_000_000_000.75), 4_000_000_000u32.to_ne_bytes());
+        assert_eq!(cast(Int32, -2_000_000_000.75), (-2_000_000_000i32).to_ne_bytes());
+        assert_eq!(cast(Uint64, 2f64.powi(63)), (1u64 << 63).to_ne_bytes());
+        assert_eq!(cast(Int64, -2f64.powi(55)), (-(1i64 << 55)).to_ne_bytes());
     }
 
     #[test]
