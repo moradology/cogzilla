@@ -29,10 +29,17 @@ jobs:
     timeout-minutes: 5
     outputs:
       code: ${{ steps.filter.outputs.code || (github.event_name != 'pull_request' && 'true' || 'false') }}
+      gpu: ${{ steps.filter.outputs.gpu || (github.event_name != 'pull_request' && 'true' || 'false') }}
+      wasm: ${{ steps.filter.outputs.wasm || (github.event_name != 'pull_request' && 'true' || 'false') }}
+      arm64: ${{ steps.filter.outputs.arm64 || (github.event_name != 'pull_request' && 'true' || 'false') }}
+      python: ${{ steps.filter.outputs.python || (github.event_name != 'pull_request' && 'true' || 'false') }}
+      deps: ${{ steps.filter.outputs.deps || (github.event_name != 'pull_request' && 'true' || 'false') }}
+      docker: ${{ steps.filter.outputs.docker || (github.event_name != 'pull_request' && 'true' || 'false') }}
     steps:
       # On pull requests, dorny/paths-filter queries the GitHub API directly
-      # without checking out the repository. Pure prose/asset PRs skip the
-      # heavy build/test jobs; pushes to main always run the full suite.
+      # without checking out the repository. PRs run core Test + Clippy plus
+      # path-scoped jobs for touched subsystems; pushes to main and merge_group
+      # always run the full 13-job swath.
       - name: Classify pull request changes
         if: github.event_name == 'pull_request'
         id: filter
@@ -45,6 +52,38 @@ jobs:
               - '!README.md'
               - '!SECURITY.md'
               - '!assets/**'
+            gpu:
+              - 'crates/cogzilla-gpu/**'
+              - 'crates/cogzilla-tiler/src/gpu*'
+              - 'crates/cogzilla-tiler/src/gpu_backend/**'
+              - 'crates/cogzilla-kernel/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+            wasm:
+              - 'crates/cogzilla-wasm/**'
+              - 'examples/wasm-demo/**'
+              - 'benches/wasm/**'
+              - 'scripts/build-wasm.sh'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+            arm64:
+              - 'crates/cogzilla-codec/**'
+              - 'crates/cogzilla-kernel/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+            python:
+              - 'crates/cogzilla-py/**'
+              - 'benches/*oracle*'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+            deps:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/**/Cargo.toml'
+              - 'deny.toml'
+            docker:
+              - 'Dockerfile*'
+              - '.dockerignore'
 
   test:
     name: Test
@@ -113,7 +152,7 @@ jobs:
   test-cpu-only:
     name: Test (CPU-only server)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -154,7 +193,7 @@ jobs:
   pgstac-09:
     name: Test (pgSTAC 0.9)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -190,7 +229,7 @@ jobs:
   gpu-parity:
     name: GPU-vs-CPU Parity (Lavapipe)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.gpu == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -247,7 +286,7 @@ jobs:
   feature-matrix:
     name: Pure-Rust Feature Matrix
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -287,7 +326,7 @@ jobs:
   arm64-neon:
     name: ARM64 (NEON)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.arm64 == 'true'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
     env:
@@ -342,7 +381,7 @@ jobs:
   msrv:
     name: MSRV (Rust 1.88)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -395,7 +434,7 @@ jobs:
   wasm32:
     name: WASM32 Build Check
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.wasm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -447,7 +486,7 @@ jobs:
   deny:
     name: Security & License Audit
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.deps == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -460,7 +499,7 @@ jobs:
   docker:
     name: Docker build
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.docker == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -481,7 +520,7 @@ jobs:
   python:
     name: Python Bindings (maturin + pytest)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
