@@ -2,6 +2,8 @@
 
 use crate::PmTilesError;
 
+pub(crate) const MAX_ZOOM: u8 = 31;
+
 #[inline]
 fn rotate(n: u64, x: &mut u64, y: &mut u64, rx: u64, ry: u64) {
     if ry == 0 {
@@ -16,9 +18,9 @@ fn rotate(n: u64, x: &mut u64, y: &mut u64, rx: u64, ry: u64) {
 /// Starting Hilbert `tile_id` for zoom level `z` (`(4^z - 1) / 3`).
 #[inline]
 pub fn zoom_base_tile_id(z: u8) -> Result<u64, PmTilesError> {
-    if z > 31 {
+    if z > MAX_ZOOM {
         return Err(PmTilesError::InvalidTileCoord(format!(
-            "zoom {z} exceeds PMTiles v3 64-bit tile_id range (0..=31)"
+            "zoom {z} exceeds PMTiles v3 64-bit tile_id range (0..={MAX_ZOOM})"
         )));
     }
     Ok(((1u64 << (2 * z as u32)) - 1) / 3)
@@ -26,11 +28,7 @@ pub fn zoom_base_tile_id(z: u8) -> Result<u64, PmTilesError> {
 
 /// Convert WebMercator XYZ tile coordinates `(z, x, y)` into PMTiles v3 Hilbert `tile_id`.
 pub fn zxy_to_tile_id(z: u8, x: u32, y: u32) -> Result<u64, PmTilesError> {
-    if z > 31 {
-        return Err(PmTilesError::InvalidTileCoord(format!(
-            "zoom {z} exceeds PMTiles v3 range (0..=31)"
-        )));
-    }
+    let base = zoom_base_tile_id(z)?;
     let n = 1u64 << (z as u32);
     let mut tx = x as u64;
     let mut ty = y as u64;
@@ -39,7 +37,6 @@ pub fn zxy_to_tile_id(z: u8, x: u32, y: u32) -> Result<u64, PmTilesError> {
             "tile ({z}, {x}, {y}) out of matrix range 0..{n}"
         )));
     }
-    let base = zoom_base_tile_id(z)?;
     let mut d = 0u64;
     let mut s = n / 2;
     while s > 0 {
@@ -57,7 +54,7 @@ pub fn zxy_to_tile_id(z: u8, x: u32, y: u32) -> Result<u64, PmTilesError> {
 /// Convert a PMTiles v3 Hilbert `tile_id` back into WebMercator `(z, x, y)`.
 pub fn tile_id_to_zxy(tile_id: u64) -> Result<(u8, u32, u32), PmTilesError> {
     let mut acc = 0u64;
-    for z in 0u8..=31 {
+    for z in 0..=MAX_ZOOM {
         let count = 1u64 << (2 * z as u32);
         if tile_id < acc.saturating_add(count) {
             let mut t = tile_id - acc;

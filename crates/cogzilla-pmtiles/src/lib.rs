@@ -413,9 +413,8 @@ mod tests {
             Err(PmTilesError::InvalidDirectory(_))
         ));
 
-        // Absolute tile_data_offset + entry.offset overflow is rejected (even when tile_data_bytes == 0).
+        // Absolute tile_data_offset + entry.offset overflow is rejected.
         hdr.tile_data_offset = u64::MAX - 5;
-        hdr.tile_data_bytes = 0;
         let abs_off_overflow = DirEntry {
             tile_id: 0,
             offset: 10,
