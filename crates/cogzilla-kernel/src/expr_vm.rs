@@ -122,14 +122,9 @@ pub const fn pointwise_op(call: ResolvedCall) -> Option<Op> {
         return Some(op);
     }
     Some(match call {
-        ResolvedCall::Log10 => Op::Log10,
-        ResolvedCall::Ln => Op::Ln,
         ResolvedCall::Log2 => Op::Log2,
         ResolvedCall::Db => Op::Db,
-        ResolvedCall::Exp => Op::Exp,
         ResolvedCall::Sign => Op::Sign,
-        ResolvedCall::Sin => Op::Sin,
-        ResolvedCall::Cos => Op::Cos,
         ResolvedCall::Trunc => Op::Trunc,
         ResolvedCall::IsFinite => Op::IsFinite,
         ResolvedCall::IsNan => Op::IsNan,
@@ -138,20 +133,19 @@ pub const fn pointwise_op(call: ResolvedCall) -> Option<Op> {
         ResolvedCall::Maximum => Op::Max,
         ResolvedCall::Clip => Op::Clip,
         ResolvedCall::Where => Op::Where,
-        ResolvedCall::BitOr => Op::BitOr,
-        ResolvedCall::BitXor => Op::BitXor,
-        ResolvedCall::BitNotInt => Op::BitNotInt,
-        ResolvedCall::Shl => Op::Shl,
-        ResolvedCall::Shr => Op::Shr,
-        ResolvedCall::Bit => Op::Bit,
         ResolvedCall::In(n) => Op::In(n),
         ResolvedCall::Median(n) => Op::Median(n),
         ResolvedCall::Std(n) => Op::Std(n),
         ResolvedCall::Var(n) => Op::Var(n),
         ResolvedCall::Sqrt
         | ResolvedCall::Abs
+        | ResolvedCall::Exp
         | ResolvedCall::Expm1
+        | ResolvedCall::Ln
+        | ResolvedCall::Log10
         | ResolvedCall::Log1p
+        | ResolvedCall::Sin
+        | ResolvedCall::Cos
         | ResolvedCall::Tan
         | ResolvedCall::Arcsin
         | ResolvedCall::Arccos
@@ -163,6 +157,12 @@ pub const fn pointwise_op(call: ResolvedCall) -> Option<Op> {
         | ResolvedCall::Ceil
         | ResolvedCall::Round
         | ResolvedCall::BitAnd
+        | ResolvedCall::BitOr
+        | ResolvedCall::BitXor
+        | ResolvedCall::BitNotInt
+        | ResolvedCall::Shl
+        | ResolvedCall::Shr
+        | ResolvedCall::Bit
         | ResolvedCall::Arctan2 => {
             panic!("lowered from with_pilot_expr_ops! above")
         }
@@ -249,10 +249,13 @@ mod scalar64 {
 
 use scalar32::{
     eval_arccos_scalar as eval_arccos_f32, eval_arcsin_scalar as eval_arcsin_f32, eval_bit,
-    eval_bit_binary, eval_bit_not_int, eval_bitand_scalar as eval_bitand_f32,
-    eval_log1p_scalar as eval_log1p_f32, eval_ops_scalar, eval_pow as eval_pow_f32, eval_shl,
-    eval_shr, eval_sqrt_scalar as eval_sqrt_f32, mod_pow2_finish,
+    eval_bit_not_int, eval_bitand_scalar as eval_bitand_f32, eval_bitor_scalar as eval_bitor_f32,
+    eval_bitxor_scalar as eval_bitxor_f32, eval_log1p_scalar as eval_log1p_f32, eval_ops_scalar,
+    eval_pow as eval_pow_f32, eval_shl, eval_shr, eval_sqrt_scalar as eval_sqrt_f32,
+    mod_pow2_finish,
 };
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+use scalar32::{eval_ln_scalar as eval_ln_f32, eval_log10_scalar as eval_log10_f32};
 pub(crate) use scalar32::tile_div;
 
 /// Fast IEEE-754 `10 * log10(power)` for SAR gamma-naught linear power -> decibels (dB).
@@ -896,6 +899,30 @@ macro_rules! gpu_wire_ops {
 
 // Non-pilot GPU wire opcodes; pilot ops (`Sqrt = 13`, `BitAnd = 33`, `Arctan2 = 42`) are
 // merged directly from `crate::expr_ops::with_pilot_expr_ops!`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn eval_ln_row_wasm(s: &mut [f32]) {
+    eval_log_row_wasm(s, core::f32::consts::LN_2);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn eval_log10_row_wasm(s: &mut [f32]) {
+    eval_log_row_wasm(s, core::f32::consts::LOG10_2);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn eval_sin_row_wasm(s: &mut [f32]) {
+    eval_sin_cos_row_wasm(s, false);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn eval_cos_row_wasm(s: &mut [f32]) {
+    eval_sin_cos_row_wasm(s, true);
+}
+
 gpu_wire_ops! {
     PushConst(_) => 0,
     LoadBand(_) => 1,
@@ -905,13 +932,8 @@ gpu_wire_ops! {
     Div => 5,
     Pow => 6,
     Neg => 7,
-    Log10 => 8,
-    Ln => 9,
     Log2 => 10,
     Db => 11,
-    Exp => 12,
-    Sin => 15,
-    Cos => 16,
     Min => 18,
     Max => 19,
     Clip => 20,
@@ -924,15 +946,9 @@ gpu_wire_ops! {
     Where => 27,
     Mod => 31,
     ModPow2(_) => 32,
-    BitOr => 34,
     BitNot => 35,
     Sign => 38,
     Trunc => 46,
-    BitXor => 47,
-    BitNotInt => 48,
-    Shl => 49,
-    Shr => 50,
-    Bit => 51,
     In(_) => 52,
 }
 
@@ -959,8 +975,23 @@ macro_rules! pilot_row_arm_body {
         }
     }};
     (
+        Unary,
+        Specialized(wasm_simd = $wasm_fn:ident, fallback = $fallback_fn:path $(,)?),
+        $stack:ident,
+        $sp:ident,
+        $n:ident
+    ) => {{
+        let s = &mut $stack[$sp - 1];
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        $wasm_fn(s);
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        for i in 0..$n {
+            s[i] = $fallback_fn(s[i]);
+        }
+    }};
+    (
         Binary,
-        Specialized(wasm_simd = $wasm_fn:ident, fallback = $fallback_fn:ident $(,)?),
+        Specialized(wasm_simd = $wasm_fn:ident, fallback = $fallback_fn:path $(,)?),
         $stack:ident,
         $sp:ident,
         $n:ident
@@ -2016,15 +2047,6 @@ fn eval_ops_row_with_slice<const N: usize>(
                         lhs[i] = eval_pow_f32(lhs[i], rhs[i]);
                     }
                 }
-                Op::BitOr => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        lhs[i] = eval_bit_binary(lhs[i], rhs[i], |a, b| a | b, |a, b| a | b);
-                    }
-                }
                 Op::BitNot => {
                     let s = &mut stack[sp - 1];
                     for i in 0..N {
@@ -2036,48 +2058,6 @@ fn eval_ops_row_with_slice<const N: usize>(
                         } else {
                             0.0
                         };
-                    }
-                }
-                Op::BitXor => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        lhs[i] = eval_bit_binary(lhs[i], rhs[i], |a, b| a ^ b, |a, b| a ^ b);
-                    }
-                }
-                Op::BitNotInt => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = eval_bit_not_int(s[i]);
-                    }
-                }
-                Op::Shl => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        lhs[i] = eval_shl(lhs[i], rhs[i]);
-                    }
-                }
-                Op::Shr => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        lhs[i] = eval_shr(lhs[i], rhs[i]);
-                    }
-                }
-                Op::Bit => {
-                    sp -= 1;
-                    let (lo, hi) = stack.split_at_mut(sp);
-                    let lhs = &mut lo[sp - 1];
-                    let rhs = &hi[0];
-                    for i in 0..N {
-                        lhs[i] = eval_bit(lhs[i], rhs[i]);
                     }
                 }
                 Op::In(n) => {
@@ -2108,26 +2088,6 @@ fn eval_ops_row_with_slice<const N: usize>(
                         s[i] = -s[i];
                     }
                 }
-                Op::Log10 => {
-                    let s = &mut stack[sp - 1];
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                    eval_log_row_wasm(s, core::f32::consts::LOG10_2);
-                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                    for i in 0..N {
-                        let x = s[i];
-                        s[i] = if x > 0.0 { x.log10() } else { f32::NAN };
-                    }
-                }
-                Op::Ln => {
-                    let s = &mut stack[sp - 1];
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                    eval_log_row_wasm(s, core::f32::consts::LN_2);
-                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                    for i in 0..N {
-                        let x = s[i];
-                        s[i] = if x > 0.0 { x.ln() } else { f32::NAN };
-                    }
-                }
                 Op::Log2 => {
                     let s = &mut stack[sp - 1];
                     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -2147,15 +2107,6 @@ fn eval_ops_row_with_slice<const N: usize>(
                         s[i] = fast_db_from_power(s[i]);
                     }
                 }
-                Op::Exp => {
-                    let s = &mut stack[sp - 1];
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                    eval_exp_row_wasm(s);
-                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                    for i in 0..N {
-                        s[i] = s[i].exp();
-                    }
-                }
                 Op::Sign => {
                     let s = &mut stack[sp - 1];
                     for i in 0..N {
@@ -2169,24 +2120,6 @@ fn eval_ops_row_with_slice<const N: usize>(
                         } else {
                             0.0
                         };
-                    }
-                }
-                Op::Sin => {
-                    let s = &mut stack[sp - 1];
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                    eval_sin_cos_row_wasm(s, false);
-                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                    for i in 0..N {
-                        s[i] = s[i].sin();
-                    }
-                }
-                Op::Cos => {
-                    let s = &mut stack[sp - 1];
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                    eval_sin_cos_row_wasm(s, true);
-                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                    for i in 0..N {
-                        s[i] = s[i].cos();
                     }
                 }
                 Op::Min => {

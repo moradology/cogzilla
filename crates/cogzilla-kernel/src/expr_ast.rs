@@ -133,27 +133,16 @@ impl ExprDialect {
         let fixed: Option<(ResolvedCall, usize)> = resolve_pilot_call(self, lower.as_str())
             .or_else(|| match lower.as_str() {
             // Shared unary
-            "exp" => Some((ResolvedCall::Exp, 1)),
-            "log" => Some((ResolvedCall::Ln, 1)),
-            "log10" => Some((ResolvedCall::Log10, 1)),
-            "sin" => Some((ResolvedCall::Sin, 1)),
-            "cos" => Some((ResolvedCall::Cos, 1)),
             "isfinite" => Some((ResolvedCall::IsFinite, 1)),
             "isnan" => Some((ResolvedCall::IsNan, 1)),
             "isinf" => Some((ResolvedCall::IsInf, 1)),
-            "bitnot" => Some((ResolvedCall::BitNotInt, 1)),
             // Shared binary
             "minimum" => Some((ResolvedCall::Minimum, 2)),
             "maximum" => Some((ResolvedCall::Maximum, 2)),
-            "bitor" => Some((ResolvedCall::BitOr, 2)),
-            "xor" | "bitxor" => Some((ResolvedCall::BitXor, 2)),
-            "shl" => Some((ResolvedCall::Shl, 2)),
-            "shr" => Some((ResolvedCall::Shr, 2)),
-            "bit" => Some((ResolvedCall::Bit, 2)),
+            "xor" => Some((ResolvedCall::BitXor, 2)),
             // Shared ternary
             "where" => Some((ResolvedCall::Where, 3)),
             // TileF32-only functions & aliases
-            "ln" if self == Self::TileF32 => Some((ResolvedCall::Ln, 1)),
             "log2" if self == Self::TileF32 => Some((ResolvedCall::Log2, 1)),
             "db" if self == Self::TileF32 => Some((ResolvedCall::Db, 1)),
             "sign" if self == Self::TileF32 => Some((ResolvedCall::Sign, 1)),
@@ -265,10 +254,7 @@ impl ResolvedCall {
             return b;
         }
         match self {
-            Self::IsFinite | Self::IsNan | Self::IsInf | Self::Bit | Self::In(_) => true,
-            Self::BitOr | Self::BitXor => {
-                arg_bools.len() >= 2 && arg_bools[0] && arg_bools[1]
-            }
+            Self::IsFinite | Self::IsNan | Self::IsInf | Self::In(_) => true,
             Self::Where => arg_bools.len() >= 3 && arg_bools[1] && arg_bools[2],
             _ => false,
         }
@@ -277,6 +263,15 @@ impl ResolvedCall {
 
 macro_rules! pilot_result_kind_returns_bool {
     (AlwaysDouble, $arg_bools:ident) => {
+        false
+    };
+    (AlwaysBool, $arg_bools:ident) => {
+        true
+    };
+    (JoinWhole, $arg_bools:ident) => {
+        false
+    };
+    (JoinWhole1, $arg_bools:ident) => {
         false
     };
     (JoinOperands, $arg_bools:ident) => {
