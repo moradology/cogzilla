@@ -746,27 +746,33 @@ impl GpuTemporalReducer {
 
         // Streaming batch fallback when (T * H * W * 4) exceeds max single-submit chunk buffer.
         self.begin_grid(npix)?;
-        let mut flat = Vec::with_capacity(max_t_per_batch * npix);
-        let mut t0 = 0usize;
-        while t0 < t_total {
-            let bt = (t_total - t0).min(max_t_per_batch);
-            flat.clear();
-            for s in &slices[t0..t0 + bt] {
-                flat.extend_from_slice(&s[..npix]);
+        let res = (|| {
+            let mut flat = Vec::with_capacity(max_t_per_batch * npix);
+            let mut t0 = 0usize;
+            while t0 < t_total {
+                let bt = (t_total - t0).min(max_t_per_batch);
+                flat.clear();
+                for s in &slices[t0..t0 + bt] {
+                    flat.extend_from_slice(&s[..npix]);
+                }
+                self.push_slot_batch(TemporalSlotBatch {
+                    state_base: 0,
+                    state_row_stride: width,
+                    width,
+                    height,
+                    slices_f32: &flat,
+                    t_vals: &t_vals[t0..t0 + bt],
+                    is_last: &is_last[t0..t0 + bt],
+                    merge: t0 > 0,
+                })?;
+                t0 += bt;
             }
-            self.push_slot_batch(TemporalSlotBatch {
-                state_base: 0,
-                state_row_stride: width,
-                width,
-                height,
-                slices_f32: &flat,
-                t_vals: &t_vals[t0..t0 + bt],
-                is_last: &is_last[t0..t0 + bt],
-                merge: t0 > 0,
-            })?;
-            t0 += bt;
+            self.finish_grid(op, &[(0, width, width, height)], npix)
+        })();
+        if res.is_err() {
+            self.grid_active = false;
         }
-        self.finish_grid(op, &[(0, width, width, height)], npix)
+        res
     }
 }
 
