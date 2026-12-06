@@ -256,7 +256,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                     return Ok((bytes, ct, TileHeaders::default()));
                 }
 
-                let first_cogs = open_first_mosaic_scene_cogs(engine, &scenes).await?;
+                let first_cogs = open_first_mosaic_scene_cogs(engine, &scenes[..scenes.len().min(16)]).await?;
                 let (db, st) = scene_data_bands_and_dtype(&first_cogs);
                 let first_has_colormap = first_cogs.len() == 1 && first_cogs[0].index.color_map.is_some();
                 let first_on_one_grid = first_cogs.len() == 1 || cogzilla_tiler::mosaic::engine::on_one_grid(&first_cogs);

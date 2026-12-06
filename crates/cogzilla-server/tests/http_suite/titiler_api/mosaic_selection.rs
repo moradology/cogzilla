@@ -302,3 +302,22 @@ async fn mosaic_selection_rejects_a_scoreless_scene_in_either_order() {
         }
     }
 }
+
+#[tokio::test]
+async fn geographic_mosaic_selection_finds_supplied_metadata_after_failed_scenes() {
+    let tmp = TempDir::new("mosaic_geographic_readable_scene");
+    let srv = TestServer::start().await;
+    let mut scenes = (0..16)
+        .map(|index| tmp.path(&format!("missing_{index}.tif")))
+        .collect::<Vec<_>>();
+    scenes.push(scene(&tmp, "readable.tif", &[40, 100, 160, 2], 16, 0));
+    let path = mosaic(&tmp, "mosaic.json", &scenes);
+    let count = srv
+        .get_npy(&format!(
+            "{GEOGRAPHIC_TILE}.npy?url={}&pixel_selection=count&return_mask=false&bidx=4",
+            path.display()
+        ))
+        .await;
+    let values = count.as_f64();
+    assert_eq!(values[values.len() / 2], 1.0);
+}

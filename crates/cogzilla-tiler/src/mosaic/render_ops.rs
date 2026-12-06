@@ -149,7 +149,7 @@ pub async fn open_first_mosaic_scene_cogs<S: CogBlockStore>(
     scenes: &[Vec<String>],
 ) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
     let mut last_err: Option<TilerError> = None;
-    for scene in scenes.iter().take(16) {
+    for scene in scenes {
         match open_scene_cogs(store, scene, None).await {
             Ok(cogs) => return Ok(cogs),
             Err(e) if is_skippable_scene_error(&e) => last_err = Some(e),
