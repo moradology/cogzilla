@@ -1,6 +1,7 @@
 //! Thin tile rendering handler (`/stac/tiles/{tms}/{z}/{x}/{y}`) backed by
 //! [`StacReader`](cogzilla_tiler::StacReader) (`DatasetReader`) with TileCache & ETag.
 
+use super::StacRouteMode;
 use crate::http::stac::helpers::{
     SelectedStacTilePlan, open_stac_tile_plan_for_render, plan_stac_tile_assets,
     render_stac_with_plan,
@@ -15,7 +16,7 @@ use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_resolve::{ArrayAsked, finalize_image_output_with_nodata, geotiff_stage_options, stac_tile_in_its_type};
 use crate::http::band_request::resolve_resample;
-use crate::http::format::{data_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type};
+use crate::http::format::{data_band_count, default_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type};
 use crate::http::ogc::{TileRequestParams, build_resolved_tile_request_for_tms, build_tile_request_for_tms, resolve_geotiff_nodata};
 use crate::http::parsing::parse_tile_path;
 use crate::http::query::ParsedQuery;
@@ -32,7 +33,7 @@ use cogzilla_tiler::{RenderPlan, TilerOutputFormat};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct StacTileReq<'a> {
-    pub(super) stac_prefix: &'a str,
+    pub(super) route_mode: StacRouteMode<'a>,
     pub(super) sub: &'a [&'a str],
     pub(super) tms: &'a str,
     pub(super) zs: &'a str,
@@ -66,12 +67,12 @@ pub(super) async fn handle_tile(
     req: &StacTileReq<'_>,
     stac_array: Option<ArrayAsked>,
 ) -> Resp {
-    let StacTileReq { stac_prefix, sub: _sub, tms, zs, xs, ys, path, raw_query, if_none_match, stac_has_typed_retype } = *req;
+    let StacTileReq { route_mode, sub: _sub, tms, zs, xs, ys, path, raw_query, if_none_match, stac_has_typed_retype } = *req;
     let plan = match plan_stac_tile_assets(engine, &stac_source, &pq).await {
         Ok(p) => p,
         Err(e) => {
             #[cfg(feature = "pgstac")]
-            if stac_prefix != "stac" {
+            if route_mode.is_pgstac_item() {
                 return pgstac::engine_error(&e);
             }
             return error_to_http_response(&e);
@@ -111,16 +112,16 @@ pub(super) async fn handle_tile(
         extra_headers.push_assets(&plan.names);
         let (bytes, ct, auto_etag) = stac_tile_in_its_type(engine, stac_array.clone(), stac_source, async {
             let mut pq_stac = pq;
-            let r = open_stac_tile_plan_for_render(engine, plan, &mut pq_stac, stac_prefix, true).await?;
+            let r = open_stac_tile_plan_for_render(engine, plan, &mut pq_stac, route_mode, true).await?;
             let Some((z, x, y, sc, ext)) = parsed_xyz else {
                 return Err(EngineError::BadRequest("invalid z/x/y tile coord".into()));
             };
             let all_cog = r.assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
-            let (slot_bands, ortho, item_route) = (r.slot_bands, pq_stac.ortho_options(), stac_prefix != "stac");
+            let (slot_bands, ortho, item_route) = (r.slot_bands, pq_stac.ortho_options(), route_mode.is_pgstac_item());
             let auto_fmt = ext.is_none() && pq_stac.format_param.is_none();
             let item_auto_format = item_route && auto_fmt;
             let (coord, first_cog) = (TileCoord { z, x, y }, r.assets[0].as_cog().map(|c| c.as_ref()));
-            let db = if r.assets.len() > 1 { r.assets.len() as u16 } else { r.assets[0].band_count() };
+            let db = default_band_count(&r.assets);
             let st = widest_sample_type(&r.assets);
 
             let (mut treq, ct, auto_etag) = if all_cog {
@@ -197,11 +198,11 @@ pub(super) async fn handle_tile(
     }).await;
 
     #[cfg(feature = "pgstac")]
-    if stac_prefix != "stac" && let Err(e) = &cached { return pgstac::engine_error(e); }
+    if route_mode.is_pgstac_item() && let Err(e) = &cached { return pgstac::engine_error(e); }
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
     if let Some((z, x, y, sc, _)) = parsed_xyz {
         let mut opts = stac_tile_geo;
-        opts.use_python_float = stac_prefix != "stac";
+        opts.use_python_float = route_mode.is_pgstac_item();
         attach_tile_geo_headers_opts(&mut resp, tms, z, x, y, sc, opts);
     }
     resp

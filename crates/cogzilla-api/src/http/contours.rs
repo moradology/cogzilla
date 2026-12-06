@@ -178,7 +178,7 @@ async fn resolve_stac_contour_cogs(
 ) -> Result<StacContourCogs, EngineError> {
     let mut pq_stac = pq.clone();
     let expanded =
-        super::stac::helpers::resolve_stac_epochs_for_render_items(engine, items.to_vec(), &mut pq_stac, "stac", true)
+        super::stac::helpers::resolve_stac_epochs_for_render_items(engine, items.to_vec(), &mut pq_stac, super::stac::StacRouteMode::Stac, true)
             .await?;
     let cogs: Vec<Arc<OpenedCog>> = expanded
         .assets

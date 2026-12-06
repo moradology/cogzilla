@@ -1,5 +1,6 @@
 //! Thin `/stac/*` route family dispatcher, modularized into `metadata`, `render`, `point`, `stats`, and `tiles`.
 
+pub(super) use cogzilla_tiler::stac::server_helpers::StacRouteMode;
 use crate::http::{analytics, contours};
 #[cfg(feature = "pgstac")]
 use crate::http::pgstac;
@@ -31,7 +32,7 @@ use cogzilla_tiler::stac::route_ops::resolve_stac_header_assets;
 use crate::stac::AssetSpec;
 
 pub(super) struct StacContext<'a> {
-    pub(super) prefix: &'a str,
+    pub(super) route_mode: StacRouteMode<'a>,
     pub(super) pgstac_item: Option<Arc<StacItem>>,
     #[cfg(feature = "pgstac")]
     pub(super) pgstac_item_extent: Option<pgstac::ItemExtent>,
@@ -49,7 +50,7 @@ where
     #[cfg(not(feature = "pgstac"))]
     let RequestCtx { engine, path, raw_query, host, forwarded_prefix, if_none_match } = ctx;
     let engine = Arc::clone(engine);
-    let StacContext { prefix: stac_prefix, mut pgstac_item, #[cfg(feature = "pgstac")] pgstac_item_extent } = stac;
+    let StacContext { route_mode, mut pgstac_item, #[cfg(feature = "pgstac")] pgstac_item_extent } = stac;
     let stac_array = array_asked(&pq, sub.last());
     let stac_has_typed_retype = matches!(stac_array, Some(ArrayAsked::Typed(..)));
 
@@ -71,7 +72,7 @@ where
             stac_source,
             pq,
             &tiles::StacTileReq {
-                stac_prefix,
+                route_mode,
                 sub,
                 tms,
                 zs,
@@ -113,7 +114,7 @@ where
     };
 
     if (method == Method::POST && sub == ["statistics"]) || (method == Method::GET && sub == ["statistics"] && pq.zones_url.is_some()) {
-        let mut resp = stats_post::handle_post_statistics(&engine, &method, stac_source, stac_prefix, pq, req).await.unwrap_or_else(|e| error_to_http_response(&e));
+        let mut resp = stats_post::handle_post_statistics(&engine, &method, stac_source, route_mode, pq, req).await.unwrap_or_else(|e| error_to_http_response(&e));
         attach_resolved_stac_assets(&mut resp);
         return resp;
     }
@@ -125,58 +126,58 @@ where
         (Method::GET, ["info"]) => metadata::handle_info(&engine, &stac_source, &pq, false).await,
         (Method::GET, ["info.geojson"]) => metadata::handle_info(&engine, &stac_source, &pq, true).await,
         (Method::GET, ["asset_statistics"]) => stats::handle_asset_statistics(&engine, &stac_source, &pq).await,
-        (Method::GET, ["statistics"]) => stats::handle_get_statistics(&engine, stac_source, stac_prefix, pq).await,
+        (Method::GET, ["statistics"]) => stats::handle_get_statistics(&engine, stac_source, route_mode, pq).await,
         (Method::GET, ["tiles"]) => metadata::handle_tiles_list(&engine, &stac_source, &pq, host, forwarded_prefix, raw_query).await,
         (Method::GET, ["tiles", tms]) => metadata::handle_tileset(&engine, &stac_source, &pq, host, forwarded_prefix, tms, raw_query).await,
         (Method::GET, [_, "tilejson.json"]) | (Method::GET, ["tilejson.json"]) => {
-            metadata::handle_tilejson(&engine, &stac_source, &pq, host, stac_prefix, if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" }, raw_query).await
+            metadata::handle_tilejson(&engine, &stac_source, &pq, host, route_mode.as_prefix(), if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" }, raw_query).await
         }
-        (Method::GET, ["viewer"]) if stac_prefix != "stac" => Err(EngineError::NotFound("Not Found".into())),
+        (Method::GET, ["viewer"]) if route_mode.is_pgstac_item() => Err(EngineError::NotFound("Not Found".into())),
         (Method::GET, [_, "map.html"]) | (Method::GET, ["map.html"]) | (Method::GET, ["viewer"]) => {
             let tms = if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" };
-            Ok((Bytes::from(build_map_html(&format!("{forwarded_prefix}/{stac_prefix}/{tms}/tilejson.json?{raw_query}"))), "text/html; charset=utf-8"))
+            Ok((Bytes::from(build_map_html(&format!("{forwarded_prefix}/{}/{tms}/tilejson.json?{raw_query}", route_mode.as_prefix()))), "text/html; charset=utf-8"))
         }
         (Method::GET, ["renders"]) => metadata::handle_renders(&engine, stac_source, host, forwarded_prefix, None).await,
         (Method::GET, ["renders", render_id]) => metadata::handle_renders(&engine, stac_source, host, forwarded_prefix, Some(render_id)).await,
-        (Method::GET, ["map"]) => render::handle_map(&engine, &stac_source, stac_prefix, pq, stac_has_typed_retype, &mut geo_meta).await,
+        (Method::GET, ["map"]) => render::handle_map(&engine, &stac_source, route_mode, pq, stac_has_typed_retype, &mut geo_meta).await,
         (Method::GET, [_, "WMTSCapabilities.xml"]) | (Method::GET, ["WMTSCapabilities.xml"]) => {
             metadata::handle_wmts(&engine, &stac_source, &pq, host, (sub.len() == 2).then_some(sub[0]), raw_query).await
         }
         (Method::GET, ["contours"]) => contours::handle_stac_contours(&engine, stac_source, &pq).await,
         (Method::POST, ["points"]) => async {
             let body = read_limited_body(req.into_body()).await?;
-            analytics::handle_stac_points(&engine, stac_source, stac_prefix, &pq, &body).await
+            analytics::handle_stac_points(&engine, stac_source, route_mode.as_prefix(), &pq, &body).await
         }.await,
         (Method::POST, ["profile"]) => async {
             let body = read_limited_body(req.into_body()).await?;
-            analytics::handle_stac_profile(&engine, stac_source, stac_prefix, &pq, raw_query, &body).await
+            analytics::handle_stac_profile(&engine, stac_source, route_mode.as_prefix(), &pq, raw_query, &body).await
         }.await,
-        (Method::GET, ["point", coord]) => point::handle_point(&engine, &stac_source, stac_prefix, &pq, coord).await,
+        (Method::GET, ["point", coord]) => point::handle_point(&engine, &stac_source, route_mode.as_prefix(), &pq, coord).await,
         (Method::GET, [p]) if *p == "preview" || p.starts_with("preview.") => {
-            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, stac_prefix, stac_has_typed_retype };
+            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, route_mode, stac_has_typed_retype };
             render::handle_preview(&rctx, pq, None, p.strip_prefix("preview."), &mut geo_meta).await
         }
         (Method::GET, ["preview", dims_ext]) => match parse_wxh_ext(dims_ext) {
             Ok((w, h, ext_opt)) => {
-                let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, stac_prefix, stac_has_typed_retype };
+                let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, route_mode, stac_has_typed_retype };
                 render::handle_preview(&rctx, pq, Some((w, h)), ext_opt, &mut geo_meta).await
             }
             Err(e) => Err(EngineError::BadRequest(e.to_string())),
         },
         (Method::GET, ["bbox", bbox_seg]) => {
-            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, stac_prefix, stac_has_typed_retype };
+            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, route_mode, stac_has_typed_retype };
             render::handle_bbox(&rctx, pq, bbox_seg, None, &mut geo_meta).await
         }
         (Method::GET, ["bbox", bbox_seg, dims_ext]) => {
-            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, stac_prefix, stac_has_typed_retype };
+            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, route_mode, stac_has_typed_retype };
             render::handle_bbox(&rctx, pq, bbox_seg, Some(dims_ext), &mut geo_meta).await
         }
         (Method::POST, ["feature", dims_ext]) => {
-            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, stac_prefix, stac_has_typed_retype };
+            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, route_mode, stac_has_typed_retype };
             render::handle_feature(&rctx, pq, Some(dims_ext), None, req, &mut geo_meta).await
         }
         (Method::POST, [f]) if *f == "feature" || f.starts_with("feature.") => {
-            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, stac_prefix, stac_has_typed_retype };
+            let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, route_mode, stac_has_typed_retype };
             render::handle_feature(&rctx, pq, None, f.strip_prefix("feature."), req, &mut geo_meta).await
         }
         _ => Err(stac_allowed_methods(sub).map_or_else(|| EngineError::NotFound(path.to_string()), EngineError::MethodNotAllowed)),
@@ -194,7 +195,7 @@ where
     };
 
     #[cfg(feature = "pgstac")]
-    if stac_prefix != "stac" {
+    if route_mode.is_pgstac_item() {
         return match res {
             Err(e) => pgstac::engine_error(&e),
             Ok((body, ct)) => match pgstac::item_fixup(sub, pgstac_item_extent.as_ref(), query_pairs, body, ct) {

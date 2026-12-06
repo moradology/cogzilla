@@ -191,7 +191,7 @@ async fn open_stac_tile_plan_for_render_errors_when_multi_epoch_plan_missing() {
         cog_urls: vec![],
     };
     let mut pq = parse_query("assets=red");
-    let err = open_stac_tile_plan_for_render(&engine, plan, &mut pq, "stac", false)
+    let err = open_stac_tile_plan_for_render(&engine, plan, &mut pq, StacRouteMode::Stac, false)
         .await
         .expect_err("missing multi-epoch plan should error");
     assert!(matches!(err, EngineError::BadRequest(ref s) if s.contains("multi-epoch plan missing")));
@@ -210,7 +210,7 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
     // Single-epoch resolve + plan + open + metadata/style/dims/resample helpers
     let src1 = StacSource::Item(Arc::clone(&item1));
     let mut pq1 = parse_query("assets=red&resampling=bilinear");
-    let expanded1 = resolve_stac_epochs_for_render(&engine, &src1, &mut pq1, "stac", false)
+    let expanded1 = resolve_stac_epochs_for_render(&engine, &src1, &mut pq1, StacRouteMode::Stac, false)
         .await
         .expect("single-epoch resolve");
     assert_eq!(expanded1.assets.len(), 1);
@@ -290,7 +290,7 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
 
     let mut pq2 = parse_query("assets=red");
     let plan2 = plan_stac_tile_assets(&engine, &src2, &pq2).await.unwrap();
-    let expanded2 = open_stac_tile_plan_for_render(&engine, plan2, &mut pq2, "stac", false)
+    let expanded2 = open_stac_tile_plan_for_render(&engine, plan2, &mut pq2, StacRouteMode::Stac, false)
         .await
         .expect("multi-epoch open");
     assert_eq!(expanded2.items.len(), 2);

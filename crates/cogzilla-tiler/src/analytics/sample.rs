@@ -172,7 +172,7 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
     let mode = PointStackMode::prepare(
         &names,
         &entry_opts,
-        opts.stac_prefix,
+        crate::stac::server_helpers::StacRouteMode::from_prefix(opts.stac_prefix),
         opts.expr_raw,
         rewritten_expr.is_some(),
     )?;

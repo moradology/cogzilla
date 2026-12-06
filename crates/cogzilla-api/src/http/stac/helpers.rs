@@ -1,5 +1,6 @@
 //! Thin `/stac/*` asset-resolution, bounds, and multi-epoch planning glue over [`cogzilla_tiler::stac`].
 
+use super::StacRouteMode;
 use crate::stac::{EpochFootprintMode, ResolvedAssets, StacRasterAsset, select_stac_asset_names};
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::ResampleMode;
@@ -300,13 +301,13 @@ async fn open_multi_epoch_raw(
 }
 
 fn expand_raw_stac_for_render(
-    raw: ResolvedStacRaw, pq: &mut ParsedQuery, stac_prefix: &str,
+    raw: ResolvedStacRaw, pq: &mut ParsedQuery, route_mode: StacRouteMode<'_>,
 ) -> Result<ResolvedStacExpanded, EngineError> {
     match raw {
         ResolvedStacRaw::Single { item, names, resolved, rewritten_expr } => {
-            let rewritten_expr = if stac_prefix != "stac" { pq.expr_raw.clone() } else { rewritten_expr };
+            let rewritten_expr = if route_mode.is_pgstac_item() { pq.expr_raw.clone() } else { rewritten_expr };
             let selection_opts = stac_entry_options(pq, &names);
-            let (assets, slot_bands) = expand_stac_asset_bidx(pq, &names, resolved.as_polymorphic(), rewritten_expr, stac_prefix == "stac")?;
+            let (assets, slot_bands) = expand_stac_asset_bidx(pq, &names, resolved.as_polymorphic(), rewritten_expr, !route_mode.is_pgstac_item())?;
             let slot_epochs = vec![1usize; assets.len()];
             Ok(ResolvedStacExpanded {
                 items: vec![item], names, assets, slot_bands, slot_epochs,
@@ -435,7 +436,7 @@ pub(super) async fn open_stac_tile_plan_for_render(
     engine: &TileEngine,
     plan: SelectedStacTilePlan,
     pq: &mut ParsedQuery,
-    stac_prefix: &str,
+    route_mode: StacRouteMode<'_>,
     require_pinned: bool,
 ) -> Result<ResolvedStacExpanded, EngineError> {
     let raw = match <[_; 1]>::try_from(plan.items) {
@@ -459,21 +460,21 @@ pub(super) async fn open_stac_tile_plan_for_render(
             ResolvedStacRaw::Multi(open_multi_epoch_raw(engine, items, multi_plan, pq, pq.nodata, require_pinned).await?)
         }
     };
-    expand_raw_stac_for_render(raw, pq, stac_prefix)
+    expand_raw_stac_for_render(raw, pq, route_mode)
 }
 
 pub(in crate::http) async fn resolve_stac_epochs_for_render_items(
-    engine: &TileEngine, items: Vec<Arc<crate::stac::StacItem>>, pq: &mut ParsedQuery, stac_prefix: &str, require_pinned: bool,
+    engine: &TileEngine, items: Vec<Arc<crate::stac::StacItem>>, pq: &mut ParsedQuery, route_mode: StacRouteMode<'_>, require_pinned: bool,
 ) -> Result<ResolvedStacExpanded, EngineError> {
     let raw = resolve_stac_epochs_raw_from_items(engine, items, pq, pq.expr_raw.as_deref(), pq.nodata, require_pinned).await?;
-    expand_raw_stac_for_render(raw, pq, stac_prefix)
+    expand_raw_stac_for_render(raw, pq, route_mode)
 }
 
 pub(in crate::http) async fn resolve_stac_epochs_for_render(
-    engine: &TileEngine, stac_source: &StacSource, pq: &mut ParsedQuery, stac_prefix: &str, require_pinned: bool,
+    engine: &TileEngine, stac_source: &StacSource, pq: &mut ParsedQuery, route_mode: StacRouteMode<'_>, require_pinned: bool,
 ) -> Result<ResolvedStacExpanded, EngineError> {
     let items = stac_source.load_epochs(engine).await?;
-    resolve_stac_epochs_for_render_items(engine, items, pq, stac_prefix, require_pinned).await
+    resolve_stac_epochs_for_render_items(engine, items, pq, route_mode, require_pinned).await
 }
 
 #[cfg(test)]

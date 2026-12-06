@@ -23,14 +23,14 @@ pub(crate) use crate::encode::GEOTIFF_CONTENT_TYPE;
 pub use compat::{
     OutputInputs, StacAssetLike, geotiff_render_format, masked_f32_render_format, parse_ext_format, reads_type,
     render_output_format, u16_png_render_format, wants_f32_geotiff, wants_u16_png,
-    widest_sample_type, wrap_geotiff_fmt, wrap_geotiff_fmt_with_nodata,
+    default_band_count, widest_sample_type, wrap_geotiff_fmt, wrap_geotiff_fmt_with_nodata,
 };
 #[cfg(not(feature = "server-compat"))]
 #[allow(unused_imports)]
 pub(crate) use compat::{
     OutputInputs, StacAssetLike, geotiff_render_format, masked_f32_render_format, parse_ext_format, reads_type,
     render_output_format, u16_png_render_format, wants_f32_geotiff, wants_u16_png,
-    widest_sample_type, wrap_geotiff_fmt, wrap_geotiff_fmt_with_nodata,
+    default_band_count, widest_sample_type, wrap_geotiff_fmt, wrap_geotiff_fmt_with_nodata,
 };
 
 /// Single source of truth for the `absent` fill value passed to typed `.npy` encoders:
@@ -344,6 +344,15 @@ mod compat {
         }
         fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog> {
             self.as_cog().map(|c| c.as_ref())
+        }
+    }
+
+    /// Use a lone asset's band count, one band per stacked asset, or one for an empty selection.
+    pub fn default_band_count<A: StacAssetLike>(assets: &[A]) -> u16 {
+        match assets {
+            [] => 1,
+            [asset] => asset.asset_band_count(),
+            stack => stack.len() as u16,
         }
     }
 

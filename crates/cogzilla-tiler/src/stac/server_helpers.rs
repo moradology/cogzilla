@@ -301,6 +301,33 @@ pub fn apply_point_filters(
     Ok(())
 }
 
+/// Route family and URL prefix for single-item STAC operations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StacRouteMode<'a> {
+    Stac,
+    PgstacItem(&'a str),
+}
+
+impl<'a> StacRouteMode<'a> {
+    pub fn from_prefix(prefix: &'a str) -> Self {
+        match prefix {
+            "stac" => Self::Stac,
+            prefix => Self::PgstacItem(prefix),
+        }
+    }
+
+    pub fn as_prefix(self) -> &'a str {
+        match self {
+            Self::Stac => "stac",
+            Self::PgstacItem(prefix) => prefix,
+        }
+    }
+
+    pub fn is_pgstac_item(self) -> bool {
+        matches!(self, Self::PgstacItem(_))
+    }
+}
+
 /// Pre-validated stacking & expression-rewriting mode shared by single-point (`/stac/point`) and
 /// multi-point (`/stac/points`, `/stac/profile`) STAC samplers.
 pub(crate) enum PointStackMode {
@@ -324,7 +351,7 @@ impl PointStackMode {
     pub(crate) fn prepare(
         names: &[String],
         entry_opts: &[(Option<String>, Option<Vec<u16>>)],
-        stac_prefix: &str,
+        route_mode: StacRouteMode<'_>,
         expr_raw: Option<&str>,
         has_rewritten_expr: bool,
     ) -> Result<Self, TilerError> {
@@ -337,7 +364,7 @@ impl PointStackMode {
                 _ => {}
             }
         }
-        if stac_prefix == "stac" && names.len() > 1
+        if !route_mode.is_pgstac_item() && names.len() > 1
             && expr_raw.is_some_and(|expr| names_in_expression(expr, names))
         {
             if entry_opts.iter().any(|(own, _)| own.is_some()) {
@@ -417,10 +444,11 @@ pub fn assemble_single_epoch_stac_point(
 ) -> Result<Value, TilerError> {
     let mut all_vals = Vec::new();
     let mut all_names = Vec::new();
+    let route_mode = StacRouteMode::from_prefix(stac_prefix);
     let mode = PointStackMode::prepare(
         &names,
         &entry_opts,
-        stac_prefix,
+        route_mode,
         expr_raw,
         rewritten_expr.is_some(),
     )?;
@@ -481,7 +509,7 @@ pub fn assemble_single_epoch_stac_point(
     let rewritten_expr = match (expr_raw, &mode) {
         (Some(expr), PointStackMode::Named) => Some(rewrite_named_stac_point_expr(expr, &asset_names, &stacked)?),
         (Some(expr), PointStackMode::SingleAsset { pick: Some(sel) }) => {
-            let read: &[String] = if stac_prefix == "stac" { &asset_names } else { &[] };
+            let read: &[String] = if !route_mode.is_pgstac_item() { &asset_names } else { &[] };
             Some(rewrite_stac_expr_with(
                 expr,
                 read,
@@ -511,7 +539,7 @@ pub fn assemble_single_epoch_stac_point(
             .map(|part| {
                 json!(substitute_band_tokens(part, |k| {
                     let token = format!("b{k}");
-                    if mode.pick().is_none() && stac_prefix == "stac" && asset_names.contains(&token) {
+                    if mode.pick().is_none() && !route_mode.is_pgstac_item() && asset_names.contains(&token) {
                         return None;
                     }
                     stack_names.get(k.wrapping_sub(1)).cloned()
