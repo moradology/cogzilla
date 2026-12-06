@@ -54,17 +54,7 @@ pub use crate::plan::dims::reads_whole_numbers;
 pub fn scene_data_bands_and_dtype(cogs: &[Arc<OpenedCog>]) -> (u16, SampleType) {
     if cogs.len() == 1 {
         let full = cogs[0].index.full_res();
-        let db = if cogzilla_codec::alpha_channel_index(
-            full.samples_per_pixel as usize,
-            &full.extra_samples,
-        )
-        .is_some()
-        {
-            full.samples_per_pixel.saturating_sub(1).max(1)
-        } else {
-            full.samples_per_pixel
-        };
-        (db, full.sample_type)
+        (crate::output::data_band_count(full), full.sample_type)
     } else {
         let st = wider_type_many(cogs.iter().map(|c| c.index.full_res().sample_type))
             .unwrap_or(SampleType::Float32);
