@@ -208,7 +208,7 @@ impl ZarrGeoCache {
     }
 
     pub(crate) fn insert_multiscale_if_epoch(&self, expected_epoch: u64, var_key: String, value: Option<Arc<MultiscalePyramid>>) {
-        let epoch = self.clear_epoch.read().unwrap_or_else(|e| e.into_inner());
+        let epoch = self.clear_epoch.write().unwrap_or_else(|e| e.into_inner());
         if *epoch == expected_epoch && self.multiscales.len() < MAX_ZARR_GEO_CACHE_ENTRIES {
             self.multiscales.insert(var_key, value);
         }

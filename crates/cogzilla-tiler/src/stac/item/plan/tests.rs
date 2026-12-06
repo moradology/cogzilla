@@ -294,11 +294,10 @@ fn band_selection_precedence_own_expr_and_zarr_opts() {
     assert_eq!(plan.selections[0].explicit_bidx, Some(vec![1]));
     assert_eq!(plan.selections[0].zarr_opts.bidx_0based, Some(0));
 
-    // 4. `top_bidx` also applies when `asset_entries` is empty (inferred from expr),
-    //    while `zarr_opts` stays default because no `AssetSpec` entry was provided.
+    // 4. An expression-inferred asset carries `top_bidx` into its zero-based Zarr band selection.
     let plan = plan_multi_epoch_stac(&items, &[], &[], Some("t1_red_b2"), &[2]).unwrap();
     assert_eq!(plan.selections[0].explicit_bidx, Some(vec![2]));
-    assert_eq!(plan.selections[0].zarr_opts.bidx_0based, None);
+    assert_eq!(plan.selections[0].zarr_opts.bidx_0based, Some(1));
     let bound = bind_multi_epoch_slots(&items, &plan, &[2], Some("t1_red_b2"), false).unwrap();
     assert_eq!(bound.rewritten_expr.as_deref(), Some("b1"));
 
