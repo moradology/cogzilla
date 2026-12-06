@@ -61,6 +61,48 @@ pub struct PreparedZarrZone {
     pub geom: PreparedZonalGeom,
 }
 
+#[inline]
+pub(super) fn outside_result(empty_if_outside: bool) -> Result<Option<PreparedZarrZone>, ZarrError> {
+    if empty_if_outside {
+        Ok(None)
+    } else {
+        Err(ZarrError::OutOfBounds {
+            detail: "GeoJSON feature does not intersect Zarr dataset bounds".into(),
+        })
+    }
+}
+
+type PixelPath = Vec<(f64, f64)>;
+
+pub(super) fn project_lines_and_points(
+    mask: &PolygonMask,
+    geo: &ZarrGeo,
+    mut include_px: impl FnMut(f64, f64),
+) -> (Vec<PixelPath>, PixelPath) {
+    let mut px_lines = Vec::new();
+    let mut px_points = Vec::new();
+    for line in &mask.lines {
+        let shifts = zarr_ring_lon_shifts(line, geo);
+        for &shift in &shifts {
+            let densified = project_line_lonlat_to_pixel_for_zarr(line, geo, shift, line.len());
+            for &(c, r) in &densified {
+                include_px(c, r);
+            }
+            if !densified.is_empty() {
+                px_lines.push(densified);
+            }
+        }
+    }
+    for &(lon, lat) in &mask.points {
+        if let Some((c, r)) = geo.lonlat_to_pixel(lon, lat) {
+            include_px(c, r);
+            px_points.push((c, r));
+        }
+    }
+
+    (px_lines, px_points)
+}
+
 impl PreparedZarrZone {
     pub fn prepare(
         var_meta: &ArrayMeta,
@@ -118,7 +160,7 @@ impl PreparedZarrZone {
         if !mask.polygons.is_empty()
             && let ZarrGrid::Curvilinear2D(curv) = &geo.grid
         {
-            return crate::zarr::zonal_curvilinear::prepare_curvilinear_into_lease(
+            let result = crate::zarr::zonal_curvilinear::prepare_curvilinear_into_lease(
                 var_meta,
                 dims,
                 geo,
@@ -129,13 +171,15 @@ impl PreparedZarrZone {
                 work_lease,
                 base_retained_bytes,
             );
+            if result.is_err() {
+                work_lease.shrink_to(base_retained_bytes);
+            }
+            return result;
         }
         let ifd_w = var_meta.shape[dims.x_axis] as usize;
         let ifd_h = var_meta.shape[dims.y_axis] as usize;
 
         let mut px_polys: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
-        let mut px_lines: Vec<Vec<(f64, f64)>> = Vec::new();
-        let mut px_points: Vec<(f64, f64)> = Vec::new();
         let mut min_c = f64::INFINITY;
         let mut max_c = f64::NEG_INFINITY;
         let mut min_r = f64::INFINITY;
@@ -175,24 +219,8 @@ impl PreparedZarrZone {
             planar.add(&shifts, &copies, |shift| project(poly, shift));
             px_polys.extend(copies);
         }
-        for line in &mask.lines {
-            let shifts = zarr_ring_lon_shifts(line, geo);
-            for &shift in &shifts {
-                let densified = project_line_lonlat_to_pixel_for_zarr(line, geo, shift, line.len());
-                for &(c, r) in &densified {
-                    include_pt(c, r, true);
-                }
-                if !densified.is_empty() {
-                    px_lines.push(densified);
-                }
-            }
-        }
-        for &(lon, lat) in &mask.points {
-            if let Some((c, r)) = geo.lonlat_to_pixel(lon, lat) {
-                include_pt(c, r, true);
-                px_points.push((c, r));
-            }
-        }
+        let (px_lines, px_points) =
+            project_lines_and_points(mask, geo, |c, r| include_pt(c, r, true));
 
         if !min_c.is_finite()
             || max_c < 0.0
@@ -200,12 +228,7 @@ impl PreparedZarrZone {
             || min_c >= ifd_w as f64
             || min_r >= ifd_h as f64
         {
-            if empty_if_outside {
-                return Ok(None);
-            }
-            return Err(ZarrError::OutOfBounds {
-                detail: "GeoJSON feature does not intersect Zarr dataset bounds".into(),
-            });
+            return outside_result(empty_if_outside);
         }
 
         let c0 = (min_c.floor().max(0.0) as usize).min(ifd_w.saturating_sub(1));
@@ -787,7 +810,7 @@ fn collect_rectilinear_edge_breaks(
 /// On `Rectilinear1D` grids with unevenly spaced axes, splits each CRS segment directly at every
 /// rectilinear cell-edge crossing before mapping to pixel space so pixel-space chords never cut
 /// across the wrong cells.
-pub(crate) fn project_line_lonlat_to_pixel_for_zarr(
+fn project_line_lonlat_to_pixel_for_zarr(
     line: &[(f64, f64)],
     geo: &ZarrGeo,
     lon_shift_deg: f64,
@@ -1863,6 +1886,143 @@ use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs};
         assert!(matches!(err_disjoint, ZarrError::OutOfBounds { .. }));
     }
 
+    fn zonal_meta(width: u32, height: u32) -> (ArrayMeta, ArrangedDims) {
+        let meta = ArrayMeta::from_v2_value(
+            &serde_json::json!({
+                "zarr_format": 2,
+                "shape": [height, width],
+                "chunks": [height, width],
+                "dtype": "<f4",
+                "compressor": null,
+                "fill_value": "NaN",
+                "order": "C",
+                "filters": null
+            }),
+            Some(&serde_json::json!({ "_ARRAY_DIMENSIONS": ["y", "x"] })),
+        )
+        .unwrap();
+        let dims = ArrangedDims {
+            rank: 2,
+            x_axis: 1,
+            y_axis: 0,
+            x_name: Some("x".to_string()),
+            y_name: Some("y".to_string()),
+            non_spatial: Vec::new(),
+        };
+        (meta, dims)
+    }
+
+    fn central_projected_swath(crs: CrsModel) -> ZarrGeo {
+        let grid = cogzilla_zarr::CurvilinearGrid2D::new(
+            "x",
+            "y",
+            2,
+            2,
+            vec![0.0, 40_000.0, 0.0, 40_000.0],
+            vec![0.0, 0.0, 40_000.0, 40_000.0],
+            false,
+        )
+        .unwrap();
+        test_zarr_geo(
+            crs,
+            ZarrGrid::Curvilinear2D(grid.into()),
+            2,
+            2,
+            [-20_000.0, -20_000.0, 60_000.0, 60_000.0],
+        )
+    }
+
+    #[test]
+    fn curvilinear_hole_closing_edge_crosses_projection_antipode() {
+        use cogzilla_proj::{Ellipsoid, LambertAzimuthalEqualArea};
+
+        let geo = central_projected_swath(CrsModel::Laea(LambertAzimuthalEqualArea::new(
+            Ellipsoid::WGS84,
+            0.0,
+            180.0,
+            0.0,
+            0.0,
+        )));
+        // All vertices project. Only the midpoint of the hole's implicit closing edge
+        // hits the antipode (0,0). The whole feature is far from the swath at 180°.
+        let gj = serde_json::json!({
+            "type": "Polygon",
+            "coordinates": [
+                [[-2,-2],[2,-2],[2,2],[-2,2]],
+                [[0,-1],[1,-1],[1,1],[0,1]]
+            ],
+        });
+        let (mask, _) = PolygonMask::from_geojson_in_crs(&gj, None).unwrap();
+        let (meta, dims) = zonal_meta(2, 2);
+        assert!(
+            PreparedZarrZone::prepare(&meta, &dims, &geo, &mask, true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn curvilinear_wide_ring_covers_dateline_swath() {
+        let xs = (0..22).map(|i| 179.5 + (i % 11) as f64).collect();
+        let ys = (0..22).map(|i| if i < 11 { -0.5 } else { 0.5 }).collect();
+        let grid =
+            cogzilla_zarr::CurvilinearGrid2D::new("lon", "lat", 11, 2, xs, ys, true).unwrap();
+        let geo = test_zarr_geo(
+            CrsModel::Geographic,
+            ZarrGrid::Curvilinear2D(grid.into()),
+            11,
+            2,
+            [179.0, -1.0, 190.0, 1.0],
+        );
+        let gj = serde_json::json!({
+            "type": "Polygon", "coordinates": [[[-176,-2],[176,-2],[176,2],[-176,2]]],
+        });
+        let (mask, _) = PolygonMask::from_geojson_in_crs(&gj, None).unwrap();
+        let (meta, dims) = zonal_meta(11, 2);
+        let zone = PreparedZarrZone::prepare(&meta, &dims, &geo, &mask, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!((zone.c0, zone.r0, zone.win_w, zone.win_h), (5, 0, 6, 2));
+        assert!(zone.cov.iter().all(|&v| (v - 1.0).abs() < 1e-12));
+    }
+
+    #[test]
+    fn curvilinear_geostationary_union_across_projection_horizon() {
+        use cogzilla_proj::{Ellipsoid, Geostationary, SweepAxis};
+
+        let crs = CrsModel::Geostationary(Geostationary::new(
+            Ellipsoid::WGS84,
+            35_785_831.0,
+            0.0,
+            SweepAxis::X,
+            0.0,
+            0.0,
+        ));
+        let geo = central_projected_swath(crs);
+        let (meta, dims) = zonal_meta(2, 2);
+        let west = [[-2, -2], [0, -2], [0, 2], [-2, 2]];
+        let east = [[0, -2], [100, -2], [100, 2], [0, 2]];
+        // Cell (0,0) straddles the central meridian. Each part covers one half.
+        for (parts, expected) in [
+            (vec![vec![west]], 0.5),
+            (vec![vec![east]], 0.5),
+            (vec![vec![west], vec![east]], 1.0),
+            (vec![vec![east], vec![west]], 1.0),
+        ] {
+            let gj = serde_json::json!({ "type": "MultiPolygon", "coordinates": parts });
+            let (mask, _) = PolygonMask::from_geojson_in_crs(&gj, None).unwrap();
+            let zone = PreparedZarrZone::prepare(&meta, &dims, &geo, &mask, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!((zone.c0, zone.r0), (0, 0));
+            assert!(
+                (zone.cov[0] - expected).abs() < 1e-10,
+                "coverage {}",
+                zone.cov[0]
+            );
+        }
+    }
+
     #[test]
     fn curvilinear_zonal_holes_multipart_union_and_mixed_geometry_1879() {
         use std::sync::Arc;
@@ -1885,28 +2045,7 @@ use cogzilla_zarr::{RectilinearAxis, RectilinearGrid, ZarrCrs};
             4,
             [359.0, -2.0, 363.0, 2.0],
         );
-        let meta = ArrayMeta::from_v2_value(
-            &serde_json::json!({
-                "zarr_format": 2,
-                "shape": [4, 4],
-                "chunks": [4, 4],
-                "dtype": "<f4",
-                "compressor": null,
-                "fill_value": "NaN",
-                "order": "C",
-                "filters": null
-            }),
-            Some(&serde_json::json!({ "_ARRAY_DIMENSIONS": ["y", "x"] })),
-        )
-        .unwrap();
-        let dims = ArrangedDims {
-            rank: 2,
-            x_axis: 1,
-            y_axis: 0,
-            x_name: Some("x".to_string()),
-            y_name: Some("y".to_string()),
-            non_spatial: Vec::new(),
-        };
+        let (meta, dims) = zonal_meta(4, 4);
 
         // 1. Hole enclosing the entire swath -> empty (Ok(None) / OutOfBounds).
         let holed_all = serde_json::json!({

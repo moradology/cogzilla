@@ -125,7 +125,7 @@ pub use self::coverage::{
     polygon_total_area_px, polygon_union_area_px, lon_period_px, PlanarParts, project_mask_to_ifd,
     rasterize_exact_coverage, rasterize_lines_and_points_into,
     rasterize_line_geodesic_lengths_m, rasterize_line_geodesic_lengths_m_with, ring_area_px,
-    ring_lon_shifts, snap_near_int,
+    finite_points_bounds, ring_lon_shifts, ring_signed_area, snap_near_int, visit_densified_lonlat,
     wgs84_authalic_q, wgs84_geographic_cell_area_m2, wgs84_lonlat_segment_length_m,
     wgs84_radii_and_cos,
 };
