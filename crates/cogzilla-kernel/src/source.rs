@@ -471,9 +471,9 @@ impl<'a> BandSource<'a> {
         self.sample_complex_inbounds(col as u32, row as u32)
     }
 
-    /// Resolve an in-bounds pixel `(col, row)` to its containing block and linear pixel index.
+    /// Resolve a pixel to its block-grid index, decoded block, and linear index within the block.
     #[inline(always)]
-    fn resolve_inbounds(&self, col: u32, row: u32) -> Option<(&'a DecodedBand, usize)> {
+    fn resolve_inbounds(&self, col: u32, row: u32) -> Option<(usize, &'a DecodedBand, usize)> {
         let (tx, lx) = match self.shift_x {
             Some(s) => (col >> s, col & self.mask_x),
             None => (col / self.tile_w, col % self.tile_w),
@@ -492,7 +492,7 @@ impl<'a> BandSource<'a> {
         // overflow, and `gx < grid_w && gy < grid_h` guarantees `bidx < self.blocks.len()`.
         match unsafe { *self.blocks.get_unchecked(bidx) } {
             Some(blk) if ly < blk.height && lx < blk.width => {
-                Some((blk, (ly as usize) * (self.tile_w as usize) + (lx as usize)))
+                Some((bidx, blk, (ly as usize) * (self.tile_w as usize) + (lx as usize)))
             }
             _ => None,
         }
@@ -503,13 +503,13 @@ impl<'a> BandSource<'a> {
         if col < 0 || row < 0 || col >= self.ifd_w || row >= self.ifd_h {
             return None;
         }
-        self.resolve_inbounds(col as u32, row as u32)
+        self.resolve_inbounds(col as u32, row as u32).map(|(_, blk, pidx)| (blk, pidx))
     }
 
     /// Sample complex `(re, im)` pixel `(col, row)` guaranteed in `[0..ifd_w, 0..ifd_h]`.
     #[inline(always)]
     pub fn sample_complex_inbounds(&self, col: u32, row: u32) -> (f32, f32) {
-        let Some((blk, pidx)) = self.resolve_inbounds(col, row) else {
+        let Some((_, blk, pidx)) = self.resolve_inbounds(col, row) else {
             return (f32::NAN, f32::NAN);
         };
         let (re, im) = blk.data.get_complex_f32(pidx);
@@ -554,7 +554,7 @@ impl<'a> BandSource<'a> {
     /// Sample source pixel `(col, row)` guaranteed in `[0..ifd_w, 0..ifd_h]`.
     #[inline(always)]
     pub fn sample_inbounds(&self, col: u32, row: u32) -> f32 {
-        let Some((blk, pidx)) = self.resolve_inbounds(col, row) else {
+        let Some((_, blk, pidx)) = self.resolve_inbounds(col, row) else {
             return f32::NAN;
         };
         // SAFETY: `resolve_inbounds` checks `ly < blk.height && lx < blk.width`, and
@@ -1004,27 +1004,7 @@ impl<'a> BandSource<'a> {
     /// all 3 RGB bands.
     #[inline(always)]
     pub fn pixel_loc(&self, col: u32, row: u32) -> Option<(usize, usize)> {
-        let (tx, lx) = match self.shift_x {
-            Some(s) => (col >> s, col & self.mask_x),
-            None => (col / self.tile_w, col % self.tile_w),
-        };
-        let (ty, ly) = match self.shift_y {
-            Some(s) => (row >> s, row & self.mask_y),
-            None => (row / self.tile_h, row % self.tile_h),
-        };
-        let gx = tx.wrapping_sub(self.tx0);
-        let gy = ty.wrapping_sub(self.ty0);
-        if gx < self.grid_w && gy < self.grid_h {
-            let bidx = (gy * self.grid_w + gx) as usize;
-            // SAFETY: `BandSource::try_new` enforces `blocks.len() == grid_w * grid_h` without
-            // overflow, and `gx < grid_w && gy < grid_h` guarantees `bidx < self.blocks.len()`.
-            if let Some(blk) = unsafe { *self.blocks.get_unchecked(bidx) }
-                && ly < blk.height && lx < blk.width {
-                    let pidx = (ly as usize) * (self.tile_w as usize) + (lx as usize);
-                    return Some((bidx, pidx));
-                }
-        }
-        None
+        self.resolve_inbounds(col, row).map(|(bidx, _, pidx)| (bidx, pidx))
     }
 
     /// The block holding the whole `w x h` pixel rectangle at `(x0, y0)` when it is in bounds and
