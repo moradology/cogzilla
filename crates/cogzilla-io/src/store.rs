@@ -6309,33 +6309,12 @@ mod tests {
     /// and TIFF SampleFormat (1=uint, 2=int, 3=float). `TileByteCounts` is 0 so the buffer is
     /// ~200 bytes regardless of tile dimensions.
     fn build_sparse_tiled_tiff(tile_dim: u32, bits_per_sample: u16, sample_format: u16) -> Vec<u8> {
-        let entries: [(u16, u16, u32, u32); 12] = [
-            (256, 4, 1, tile_dim),              // ImageWidth
-            (257, 4, 1, tile_dim),              // ImageLength
-            (258, 3, 1, bits_per_sample as u32), // BitsPerSample
-            (259, 3, 1, 1),                     // Compression: none
-            (262, 3, 1, 1),                     // MinIsBlack
-            (277, 3, 1, 1),                     // SamplesPerPixel
-            (284, 3, 1, 1),                     // PlanarConfiguration: chunky
-            (322, 4, 1, tile_dim),              // TileWidth
-            (323, 4, 1, tile_dim),              // TileLength
-            (324, 4, 1, 0),                     // TileOffsets: [0] (inline)
-            (325, 4, 1, 0),                     // TileByteCounts: [0] (inline sparse)
-            (339, 3, 1, sample_format as u32),  // SampleFormat
-        ];
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes());
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, ty, count, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&ty.to_le_bytes());
-            buf.extend_from_slice(&count.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf
+        cogzilla_tiff::fixture::RawTiffBuilder::new(tile_dim, tile_dim)
+            .bps(bits_per_sample)
+            .sample_format(sample_format)
+            .tiled(tile_dim, tile_dim)
+            .tiles_bytes(vec![Vec::new()])
+            .build()
     }
 
     fn write_sparse_tiled_tiff(
@@ -6965,36 +6944,11 @@ mod tests {
 
     fn build_non_sparse_tiled_u8_tiff(tile_dim: u32) -> Vec<u8> {
         let tile_bytes = (tile_dim * tile_dim) as usize;
-        let tile_offset: u32 = 8 + 2 + 12 * 12 + 4;
-        let entries: [(u16, u16, u32, u32); 12] = [
-            (256, 4, 1, tile_dim),          // ImageWidth
-            (257, 4, 1, tile_dim),          // ImageLength
-            (258, 3, 1, 8),                 // BitsPerSample
-            (259, 3, 1, 1),                 // Compression: none
-            (262, 3, 1, 1),                 // MinIsBlack
-            (277, 3, 1, 1),                 // SamplesPerPixel
-            (284, 3, 1, 1),                 // PlanarConfiguration: chunky
-            (322, 4, 1, tile_dim),          // TileWidth
-            (323, 4, 1, tile_dim),          // TileLength
-            (324, 4, 1, tile_offset),       // TileOffsets
-            (325, 4, 1, tile_bytes as u32), // TileByteCounts
-            (339, 3, 1, 1),                 // SampleFormat: uint
-        ];
-        let mut buf = Vec::with_capacity(tile_offset as usize + tile_bytes);
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes());
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, ty, count, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&ty.to_le_bytes());
-            buf.extend_from_slice(&count.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(buf.len(), tile_offset as usize);
-        buf.extend((0..tile_bytes).map(|i| (i % 251) as u8));
-        buf
+        cogzilla_tiff::fixture::RawTiffBuilder::new(tile_dim, tile_dim)
+            .sample_format(1)
+            .tiled(tile_dim, tile_dim)
+            .pixels_bytes((0..tile_bytes).map(|i| (i % 251) as u8).collect())
+            .build()
     }
 
     fn sample_valid_rpc(lat_off: f64) -> cogzilla_tiff::RpcCoeffs {
@@ -7433,46 +7387,12 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
     }
 
     fn build_two_tile_u8_tiff(tile_dim: u32, fill: u8) -> Vec<u8> {
-        let tile_bytes = tile_dim * tile_dim;
-        let ifd_end: u32 = 8 + 2 + 12 * 12 + 4;
-        let offsets_pos = ifd_end;
-        let counts_pos = offsets_pos + 8;
-        let tile0_off = counts_pos + 8;
-        let tile1_off = tile0_off + tile_bytes;
-        let entries: [(u16, u16, u32, u32); 12] = [
-            (256, 4, 1, tile_dim * 2), // ImageWidth
-            (257, 4, 1, tile_dim),     // ImageLength
-            (258, 3, 1, 8),            // BitsPerSample
-            (259, 3, 1, 1),            // Compression: none
-            (262, 3, 1, 1),            // MinIsBlack
-            (277, 3, 1, 1),            // SamplesPerPixel
-            (284, 3, 1, 1),            // PlanarConfiguration: chunky
-            (322, 4, 1, tile_dim),     // TileWidth
-            (323, 4, 1, tile_dim),     // TileLength
-            (324, 4, 2, offsets_pos),  // TileOffsets (2 tiles -> external)
-            (325, 4, 2, counts_pos),   // TileByteCounts (2 tiles -> external)
-            (339, 3, 1, 1),            // SampleFormat: uint
-        ];
-        let mut buf = Vec::with_capacity((tile1_off + tile_bytes) as usize);
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes());
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, ty, count, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&ty.to_le_bytes());
-            buf.extend_from_slice(&count.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(buf.len(), offsets_pos as usize);
-        buf.extend_from_slice(&tile0_off.to_le_bytes());
-        buf.extend_from_slice(&tile1_off.to_le_bytes());
-        buf.extend_from_slice(&tile_bytes.to_le_bytes());
-        buf.extend_from_slice(&tile_bytes.to_le_bytes());
-        assert_eq!(buf.len(), tile0_off as usize);
-        buf.resize((tile1_off + tile_bytes) as usize, fill);
-        buf
+        let tile = vec![fill; (tile_dim * tile_dim) as usize];
+        cogzilla_tiff::fixture::RawTiffBuilder::new(tile_dim * 2, tile_dim)
+            .sample_format(1)
+            .tiled(tile_dim, tile_dim)
+            .tiles_bytes(vec![tile.clone(), tile])
+            .build()
     }
 
     #[tokio::test]
@@ -8197,90 +8117,27 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
     #[tokio::test]
     async fn planar_gray_alpha_tiff_block_and_cog_store_agree_with_and_without_mask_ifd_1698() {
         use cogzilla_raster::{BandIndex, Sample, SampleValue};
-        use cogzilla_tiff::tags::*;
+        use cogzilla_tiff::fixture::RawTiffBuilder;
 
         fn build_planar_ga(gray: [u8; 2], alpha: [u8; 2], mask: Option<[u8; 2]>) -> Vec<u8> {
-            let mut buf = Vec::new();
-            buf.extend_from_slice(b"II");
-            buf.extend_from_slice(&42u16.to_le_bytes());
-            buf.extend_from_slice(&8u32.to_le_bytes());
-
-            let n_entries: u16 = 13;
-            let ifd0_end = 8 + 2 + (n_entries as usize) * 12 + 4;
-            let mut extra = Vec::new();
-            let bps_inline = u32::from_le_bytes([8, 0, 8, 0]);
-            let sf_inline = u32::from_le_bytes([1, 0, 1, 0]);
-            let gray_off = (ifd0_end + extra.len()) as u32;
-            extra.extend_from_slice(&gray);
-            let alpha_off = (ifd0_end + extra.len()) as u32;
-            extra.extend_from_slice(&alpha);
-            let offsets_off = (ifd0_end + extra.len()) as u32;
-            extra.extend_from_slice(&gray_off.to_le_bytes());
-            extra.extend_from_slice(&alpha_off.to_le_bytes());
-            let counts_off = (ifd0_end + extra.len()) as u32;
-            extra.extend_from_slice(&2u32.to_le_bytes());
-            extra.extend_from_slice(&2u32.to_le_bytes());
-            let next_ifd_off = if mask.is_some() {
-                (ifd0_end + extra.len()) as u32
-            } else {
-                0u32
-            };
-
-            let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-                (TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, 0),
-                (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2),
-                (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
-                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 2, bps_inline),
-                (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-                (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-                (TAG_STRIP_OFFSETS, TYPE_LONG, 2, offsets_off),
-                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 2),
-                (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 1),
-                (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 2, counts_off),
-                (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 2),
-                (TAG_EXTRA_SAMPLES, TYPE_SHORT, 1, 2),
-                (TAG_SAMPLE_FORMAT, TYPE_SHORT, 2, sf_inline),
-            ];
-            entries.sort_by_key(|e| e.0);
-            buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-            for (tag, typ, cnt, val) in entries {
-                buf.extend_from_slice(&tag.to_le_bytes());
-                buf.extend_from_slice(&typ.to_le_bytes());
-                buf.extend_from_slice(&cnt.to_le_bytes());
-                buf.extend_from_slice(&val.to_le_bytes());
-            }
-            buf.extend_from_slice(&next_ifd_off.to_le_bytes());
-            buf.extend_from_slice(&extra);
-
+            let mut b = RawTiffBuilder::new(2, 1)
+                .new_subfile_type(0)
+                .bands(2)
+                .sample_format(1)
+                .planar(2)
+                .extra_samples(2)
+                .rows_per_strip(1)
+                .tiles_bytes(vec![gray.to_vec(), alpha.to_vec()]);
             if let Some(mask_bytes) = mask {
-                let mask_ifd_start = buf.len();
-                let mask_n_entries: u16 = 11;
-                let mask_data_off = (mask_ifd_start + 2 + (mask_n_entries as usize) * 12 + 4) as u32;
-                let mut m_entries: Vec<(u16, u16, u32, u32)> = vec![
-                    (TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, 4),
-                    (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2),
-                    (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
-                    (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 8),
-                    (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-                    (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 4),
-                    (TAG_STRIP_OFFSETS, TYPE_LONG, 1, mask_data_off),
-                    (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-                    (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 1),
-                    (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 2),
-                    (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-                ];
-                m_entries.sort_by_key(|e| e.0);
-                buf.extend_from_slice(&(m_entries.len() as u16).to_le_bytes());
-                for (tag, typ, cnt, val) in m_entries {
-                    buf.extend_from_slice(&tag.to_le_bytes());
-                    buf.extend_from_slice(&typ.to_le_bytes());
-                    buf.extend_from_slice(&cnt.to_le_bytes());
-                    buf.extend_from_slice(&val.to_le_bytes());
-                }
-                buf.extend_from_slice(&0u32.to_le_bytes());
-                buf.extend_from_slice(&mask_bytes);
+                b = b.page(
+                    RawTiffBuilder::new(2, 1)
+                        .new_subfile_type(4)
+                        .photometric(4)
+                        .rows_per_strip(1)
+                        .pixels_u8(&mask_bytes),
+                );
             }
-            buf
+            b.build()
         }
 
         let dir = std::env::temp_dir().join(format!(
@@ -8335,78 +8192,26 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
 
     #[tokio::test]
     async fn local_single_block_sync_preserves_internal_mask_over_chunky_alpha_and_caches_valid_1698() {
-        use cogzilla_tiff::tags::*;
+        use cogzilla_tiff::fixture::RawTiffBuilder;
 
         // Chunky Gray+Alpha (1x1): color=7, alpha=0, internal mask=255.
         // Internal mask must take exclusive precedence over alpha=0 on BOTH the cold
         // single-block `try_get_blocks_sync` miss AND the subsequent cache hit.
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes());
-
-        let n_entries: u16 = 13;
-        let ifd0_end = 8 + 2 + (n_entries as usize) * 12 + 4;
-        let mut extra = Vec::new();
-        let bps_inline = u32::from_le_bytes([8, 0, 8, 0]);
-        let sf_inline = u32::from_le_bytes([1, 0, 1, 0]);
-        let data_off = (ifd0_end + extra.len()) as u32;
-        extra.extend_from_slice(&[7u8, 0u8]); // gray=7, alpha=0
-        let next_ifd_off = (ifd0_end + extra.len()) as u32;
-
-        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-            (TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, 0),
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 1),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 2, bps_inline),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, data_off),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 2),
-            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 1),
-            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 2),
-            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1), // Chunky
-            (TAG_EXTRA_SAMPLES, TYPE_SHORT, 1, 2), // Unassociated alpha
-            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 2, sf_inline),
-        ];
-        entries.sort_by_key(|e| e.0);
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, typ, cnt, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&typ.to_le_bytes());
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&next_ifd_off.to_le_bytes());
-        buf.extend_from_slice(&extra);
-
-        // Internal mask IFD: 1x1 byte = 255 (valid)
-        let mask_ifd_start = buf.len();
-        let mask_n_entries: u16 = 11;
-        let mask_data_off = (mask_ifd_start + 2 + (mask_n_entries as usize) * 12 + 4) as u32;
-        let mut m_entries: Vec<(u16, u16, u32, u32)> = vec![
-            (TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, 4),
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 1),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 8),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 4),
-            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, mask_data_off),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 1),
-            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 1),
-            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-        ];
-        m_entries.sort_by_key(|e| e.0);
-        buf.extend_from_slice(&(m_entries.len() as u16).to_le_bytes());
-        for (tag, typ, cnt, val) in m_entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&typ.to_le_bytes());
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.push(255u8);
+        let buf = RawTiffBuilder::new(1, 1)
+            .new_subfile_type(0)
+            .bands(2)
+            .sample_format(1)
+            .extra_samples(2)
+            .rows_per_strip(1)
+            .pixels_u8(&[7, 0])
+            .page(
+                RawTiffBuilder::new(1, 1)
+                    .new_subfile_type(4)
+                    .photometric(4)
+                    .rows_per_strip(1)
+                    .pixels_u8(&[255]),
+            )
+            .build();
 
         let dir = std::env::temp_dir().join(format!(
             "cogzilla_1698_sync_mask_{}",
@@ -8447,62 +8252,23 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
     #[tokio::test]
     async fn planar_alpha_direct_band_read_ignores_gdal_nodata_255_in_tiff_block_and_cog_store_1698() {
         use cogzilla_raster::{BandIndex, Sample, SampleValue};
-        use cogzilla_tiff::tags::*;
+        use cogzilla_tiff::fixture::RawTiffBuilder;
 
         // Planar Gray+Alpha (2x1) with GDAL_NODATA="255":
         //   gray  = [7, 255]
         //   alpha = [255, 0]
         // Reading the planar alpha band (plane 1 / BandIndex 2) directly must keep 255 valid
         // through BOTH TiffBlock and CogStore.
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes());
-
-        let nodata_str = b"255\0";
-        let n_entries: u16 = 14;
-        let ifd0_end = 8 + 2 + (n_entries as usize) * 12 + 4;
-        let mut extra = Vec::new();
-        let bps_inline = u32::from_le_bytes([8, 0, 8, 0]);
-        let sf_inline = u32::from_le_bytes([1, 0, 1, 0]);
-        let gray_off = (ifd0_end + extra.len()) as u32;
-        extra.extend_from_slice(&[7u8, 255u8]);
-        let alpha_off = (ifd0_end + extra.len()) as u32;
-        extra.extend_from_slice(&[255u8, 0u8]);
-        let offsets_off = (ifd0_end + extra.len()) as u32;
-        extra.extend_from_slice(&gray_off.to_le_bytes());
-        extra.extend_from_slice(&alpha_off.to_le_bytes());
-        let counts_off = (ifd0_end + extra.len()) as u32;
-        extra.extend_from_slice(&2u32.to_le_bytes());
-        extra.extend_from_slice(&2u32.to_le_bytes());
-        let nodata_inline = u32::from_le_bytes(*nodata_str);
-
-        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-            (TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, 0),
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 2, bps_inline),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-            (TAG_STRIP_OFFSETS, TYPE_LONG, 2, offsets_off),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 2),
-            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 1),
-            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 2, counts_off),
-            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 2), // Planar
-            (TAG_EXTRA_SAMPLES, TYPE_SHORT, 1, 2), // Unassociated alpha
-            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 2, sf_inline),
-            (TAG_GDAL_NODATA, TYPE_ASCII, nodata_str.len() as u32, nodata_inline),
-        ];
-        entries.sort_by_key(|e| e.0);
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, typ, cnt, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&typ.to_le_bytes());
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&extra);
+        let buf = RawTiffBuilder::new(2, 1)
+            .new_subfile_type(0)
+            .bands(2)
+            .sample_format(1)
+            .planar(2)
+            .extra_samples(2)
+            .nodata("255")
+            .rows_per_strip(1)
+            .tiles_bytes(vec![vec![7, 255], vec![255, 0]])
+            .build();
 
         // 1. TiffBlock direct read of planar alpha band (BandIndex 2).
         let idx = parse_cog(&buf).unwrap();
