@@ -11,8 +11,8 @@ use cogzilla_raster::Affine2D;
 
 use crate::ZonalError;
 use crate::coverage::{
-    COV_EPS, GridProjector, RasterWindow, TouchedPolicy, TouchedRasterizer,
-    rasterize_exact_coverage, ring_area_px,
+    COV_EPS, GridProjector, PixelBoundsAcc, RasterWindow, TouchedPolicy, TouchedRasterizer,
+    collect_shifted_polygon_rings, rasterize_exact_coverage,
 };
 
 /// Default memory cap (512 MiB) for burned label tensors.
@@ -664,30 +664,20 @@ impl<'a> BurnContext<'a> {
         shifts: &[f64],
         ring_count: usize,
         out: &mut ProjectedFeature,
-        mut project_ring: impl FnMut(usize, f64) -> Vec<(f64, f64)>,
+        project_ring: impl FnMut(usize, f64) -> Vec<(f64, f64)>,
     ) {
-        for &shift in shifts {
-            let mut rings_px: Vec<Vec<(f64, f64)>> = Vec::with_capacity(ring_count);
-            let mut outer_ok = true;
-            for ring_idx in 0..ring_count {
-                let rpx = project_ring(ring_idx, shift);
-                if rpx.len() < 3 || ring_area_px(&rpx) <= COV_EPS {
-                    if ring_idx == 0 {
-                        // Never promote a hole ring to exterior when outer ring is degenerate.
-                        outer_ok = false;
-                        break;
-                    }
-                    continue;
+        collect_shifted_polygon_rings(
+            shifts,
+            ring_count,
+            true,
+            &mut out.polys_px,
+            |rpx| {
+                for &(px, py) in rpx {
+                    out.bounds.include_pt(px, py);
                 }
-                for &(px, py) in &rpx {
-                    out.include_pt(px, py);
-                }
-                rings_px.push(rpx);
-            }
-            if outer_ok && !rings_px.is_empty() {
-                out.polys_px.push(rings_px);
-            }
-        }
+            },
+            project_ring,
+        );
     }
 
     fn project_line(&self, pts: &[[f64; 2]], total_verts: usize, out: &mut ProjectedFeature) {
@@ -758,65 +748,22 @@ impl<'a> BurnContext<'a> {
     }
 }
 
+#[derive(Default)]
 struct ProjectedFeature {
     polys_px: Vec<Vec<Vec<(f64, f64)>>>,
     lines_px: Vec<Vec<(f64, f64)>>,
     pts_px: Vec<(f64, f64)>,
-    min_c: f64,
-    max_c: f64,
-    min_r: f64,
-    max_r: f64,
-}
-
-impl Default for ProjectedFeature {
-    fn default() -> Self {
-        Self {
-            polys_px: Vec::new(),
-            lines_px: Vec::new(),
-            pts_px: Vec::new(),
-            min_c: f64::INFINITY,
-            max_c: f64::NEG_INFINITY,
-            min_r: f64::INFINITY,
-            max_r: f64::NEG_INFINITY,
-        }
-    }
+    bounds: PixelBoundsAcc,
 }
 
 impl ProjectedFeature {
     #[inline]
-    fn include_pt(&mut self, px: f64, py: f64) {
-        self.min_c = self.min_c.min(px);
-        self.max_c = self.max_c.max(px);
-        self.min_r = self.min_r.min(py);
-        self.max_r = self.max_r.max(py);
-    }
-
-    #[inline]
     fn include_cell_pt(&mut self, px: f64, py: f64) {
-        self.min_c = self.min_c.min(px);
-        self.max_c = self.max_c.max(px + 1.0);
-        self.min_r = self.min_r.min(py);
-        self.max_r = self.max_r.max(py + 1.0);
+        self.bounds.include_cell_pt(px, py);
     }
 
     fn clamped_window(&self, width: usize, height: usize) -> Option<(usize, usize, usize, usize)> {
-        if !self.min_c.is_finite() || !self.min_r.is_finite() {
-            return None;
-        }
-        let wf = width as f64;
-        let hf = height as f64;
-        if self.max_c < 0.0 || self.min_c >= wf || self.max_r < 0.0 || self.min_r >= hf {
-            return None;
-        }
-        let c0 = self.min_c.floor().clamp(0.0, wf) as usize;
-        let c1 = self.max_c.ceil().clamp(c0 as f64, wf) as usize;
-        let r0 = self.min_r.floor().clamp(0.0, hf) as usize;
-        let r1 = self.max_r.ceil().clamp(r0 as f64, hf) as usize;
-        if c1 <= c0 || r1 <= r0 {
-            None
-        } else {
-            Some((c0, c1, r0, r1))
-        }
+        self.bounds.clamped_window(width, height)
     }
 }
 
