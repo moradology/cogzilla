@@ -9,7 +9,7 @@ use bytes::Bytes;
 use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
 use crate::engine::{EngineError, RegisterCatalogError, TileEngine};
 use crate::http::Resp;
-use crate::http::array_resolve::{array_asked, finalize_image_output_with_nodata, mosaic_array_in_its_type};
+use crate::http::array_resolve::{array_asked, mosaic_array_in_its_type};
 use crate::http::format::data_band_count;
 use crate::http::geo::{bbox_to_wgs84, coord_to_lonlat};
 use crate::http::mosaic_composite::{MosaicCompositeTarget, render_mosaic_scenes_bbox_composite};
@@ -17,11 +17,10 @@ use crate::http::mosaic_render::{prepare_mosaic_pq, prepare_mosaic_tile_format, 
 use crate::http::ogc::{TileRequestParams, apply_point_filters, build_tile_request, build_wmts_params, lookup_tms_or_404, ogc_tileset_resp, ogc_tilesets_list_resp, strip_null_object_fields};
 use crate::http::parsing::{apply_info_bounds_crs, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_y_scale_ext, resolve_input_bbox, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_first_mosaic_cog, plain_resp, read_limited_body};
+use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_first_mosaic_cog, plain_resp, read_feature_polygon_mask, read_limited_body};
 use crate::http::responses::{MosaicResponseMeta, attach_tile_geo_headers, error_to_http_response, json_error_resp, to_http_response, to_http_response_cached};
 use crate::http::stac::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{PolygonMask, build_map_html, build_wmts_capabilities_multi};
-use crate::tile_cache::TileHeaders;
 use hyper::{Request, StatusCode};
 use std::sync::Arc;
 use crate::api::build_register_response_json;
@@ -248,13 +247,24 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         let b = render_mosaic_scenes_styled_with_coverage(
             engine, &scenes, treq, pq, first_cog.index.color_map.is_some(), true, false, &mut failed, headers.as_ref(), None,
         ).await?.bytes;
-        let mut extra_headers = TileHeaders::new();
-        extra_headers.push_failed_assets(&failed);
-        let ok_assets: Vec<String> = pq.urls.iter().filter(|a| !failed.contains(a)).cloned().collect();
-        extra_headers.push_assets(&ok_assets);
-        let geotiff_nodata = crate::http::ogc::resolve_geotiff_nodata(pq, Some(&first_cog));
-        let (data, out_ct) = finalize_image_output_with_nodata(b, ct, fmt, auto_fmt, out_dim, out_dim, buf_bbox, 3857, pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(), pq.geotiff_write_options());
-        Ok((mosaic_array_in_its_type(engine, array_asked(pq, segs.last()), &ok_assets, pq.pixel_selection, data, headers.as_ref()).await, out_ct, extra_headers))
+        Ok(tiles::finalize_mosaic_tile_output(
+            engine,
+            pq,
+            b,
+            tiles::MosaicTileFinalizeSpec {
+                ct,
+                fmt,
+                auto_fmt,
+                out_dim,
+                buf_bbox,
+                first_cog: Some(&first_cog),
+                all_assets: pq.urls.iter().cloned(),
+                failed: &failed,
+                asked_array: array_asked(pq, segs.last()),
+                headers: headers.as_ref(),
+            },
+        )
+        .await)
     }).await;
 
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
@@ -322,8 +332,7 @@ where
 {
     let (explicit_dims, ext_opt) = parse_dims_and_ext(path.dims_ext_opt, path.feat_ext_opt)?;
     let mosaic = endpoint.resolve(engine).await?;
-    let geojson: serde_json::Value = serde_json::from_slice(&read_limited_body(req.into_body()).await?).map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
-    let (mask, bbox) = PolygonMask::from_geojson_in_crs(&geojson, pq.coord_crs.as_ref())?;
+    let (mask, bbox) = read_feature_polygon_mask(req.into_body(), pq.coord_crs.as_ref()).await?;
     let (_, scenes) = query_scenes_wgs84(&mosaic, bbox, pq, None).await?;
     let (dst_crs, dst_epsg, out_bbox, out_w, out_h) = resolve_mosaic_feature_grid(&mask, bbox, resolve_bbox_dst_crs(pq), pq.coord_crs_epsg, explicit_dims, pq.max_size, pq.width, pq.height)?;
     composite_and_attach(

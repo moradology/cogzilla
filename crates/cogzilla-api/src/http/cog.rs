@@ -19,11 +19,11 @@ use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonla
 use crate::http::ogc::{FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, build_wmts_params, effective_bbox_max_size, finalize_prepared_render_style, lookup_tms_or_404, ogc_tileset_resp, ogc_tilesets_list_resp, reads_type, resolve_geotiff_nodata, utc_now_rfc3339};
 use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_wxh_ext, parse_y_scale_ext, percent_decode, project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_query_urls, open_query_urls_exact, plain_resp, read_limited_body, resolve_custom_lut};
+use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_query_urls, open_query_urls_exact, plain_resp, read_feature_polygon_mask, read_limited_body, resolve_custom_lut};
 use crate::http::responses::{TileGeoOpts, attach_geo_headers, attach_tile_geo_headers_opts, error_to_http_response, to_http_response, to_http_response_cached};
 use crate::http::stac::helpers::resolve_bbox_dst_crs;
 use crate::http::wms::handle_cog_wms;
-use crate::stats::{PolygonMask, build_map_html, build_wmts_capabilities, build_wmts_capabilities_multi, compute_f32_band_stats};
+use crate::stats::{build_map_html, build_wmts_capabilities, build_wmts_capabilities_multi, compute_f32_band_stats};
 use hyper::{Method, Request, StatusCode};
 use std::sync::Arc;
 use crate::http::query::parse_bool_encoded as parse_bool_param;
@@ -702,10 +702,7 @@ where
     B::Error: std::fmt::Display,
 {
     let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
-    let body_bytes = read_limited_body(req.into_body()).await?;
-    let geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
-        .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
-    let (mask, bbox) = PolygonMask::from_geojson_in_crs(&geojson, pq.coord_crs.as_ref())?;
+    let (mask, bbox) = read_feature_polygon_mask(req.into_body(), pq.coord_crs.as_ref()).await?;
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
     let grid_cog = target_grid_cog(&r.cogs, &r.render.style);
     let eff_dst = resolve_bbox_dst_crs(pq);

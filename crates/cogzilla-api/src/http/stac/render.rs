@@ -12,7 +12,7 @@ use crate::http::geo::{bbox_to_wgs84, normalize_render_bbox, reproject_wgs84_bou
 use crate::http::ogc::{FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, effective_bbox_max_size, finalize_prepared_render_style};
 use crate::http::parsing::{parse_bbox4, parse_ext_format, resolve_input_bbox, resolve_query_dims};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::read_limited_body;
+use crate::http::request_helpers::read_feature_polygon_mask;
 use super::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stac::{StacItem, StacSource};
 use crate::stats::PolygonMask;
@@ -228,8 +228,7 @@ where
     let StacRenderCtx { engine, stac_source, stac_prefix, stac_has_typed_retype } = *ctx;
     let (ortho, (explicit_dims, ext_opt)) = (pq.ortho_options(), parse_dims_and_ext(dims_ext_opt, feat_ext_opt)?);
     let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
-    let geojson: serde_json::Value = serde_json::from_slice(&read_limited_body(req.into_body()).await?).map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
-    let (mask, bbox) = PolygonMask::from_geojson_in_crs(&geojson, pq.coord_crs.as_ref())?;
+    let (mask, bbox) = read_feature_polygon_mask(req.into_body(), pq.coord_crs.as_ref()).await?;
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, stac_prefix, true).await?;
     check_epochs_intersect_wgs84(engine, &r.items, &r.assets, &r.slot_epochs, &r.referenced_epochs, r.footprint_mode, bbox)?;
     let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png").to_string();
