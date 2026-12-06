@@ -1397,8 +1397,10 @@ impl CrsModel {
                             acc.min_y = -90.0;
                         }
                     } else if dst.is_web_mercator() {
-                        acc.min_x = -ORIGIN_SHIFT;
-                        acc.max_x = ORIGIN_SHIFT;
+                        if !is_line_pole {
+                            acc.min_x = -ORIGIN_SHIFT;
+                            acc.max_x = ORIGIN_SHIFT;
+                        }
                         if pole_lat > 0.0 {
                             acc.max_y = acc.max_y.max(ORIGIN_SHIFT);
                         } else {

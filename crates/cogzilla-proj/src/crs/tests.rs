@@ -1140,6 +1140,22 @@ fn polar_bbox_preserves_projected_edge_northings() {
 }
 
 #[test]
+fn line_pole_polar_strip_does_not_expand_to_global_3857_width() {
+    // Narrow 20°-wide polar strip straddling lon=0° in EPSG:6933 (CylindricalEqualArea).
+    let cea = CrsModel::from_epsg(6933).unwrap();
+    let (x0, y0) = cea.from_lonlat_deg(-10.0, 80.0);
+    let (x1, y1) = cea.from_lonlat_deg(10.0, 90.0);
+    let bbox_3857 = cea.transform_bbox(&CrsModel::Epsg3857, [x0, y0, x1, y1]).unwrap();
+    let (m_west, _) = CrsModel::Epsg3857.from_lonlat_deg(-10.0, 80.0);
+    let (m_east, _) = CrsModel::Epsg3857.from_lonlat_deg(10.0, 80.0);
+    assert!(
+        (bbox_3857[0] - m_west).abs() < 1.0 && (bbox_3857[2] - m_east).abs() < 1.0,
+        "narrow CEA polar strip unexpectedly expanded to global 3857 width: {bbox_3857:?}"
+    );
+    assert!(bbox_3857[3] >= ORIGIN_SHIFT - 1.0, "north pole should reach ORIGIN_SHIFT: {bbox_3857:?}");
+}
+
+#[test]
 fn mollweide_bbox_crosses_offset_cut_at_widest_parallel() {
     let moll = CrsModel::Mollweide(Mollweide::new(Ellipsoid::WGS84, -30.0, 0.0, 0.0));
     let bbox = CrsModel::Geographic.transform_bbox(&moll, [100.0, -10.0, 180.0, 10.0]).unwrap();
