@@ -13,7 +13,7 @@ use cogzilla_kernel::{
 };
 use cogzilla_proj::{CoordPlan, TileCoord};
 
-pub(crate) use render::resolve_dem_algorithm_and_pixel_size;
+pub(crate) use render::TileSourceKind;
 pub(crate) use crate::context::TilerContext;
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]

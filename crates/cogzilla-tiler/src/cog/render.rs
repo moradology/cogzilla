@@ -152,7 +152,188 @@ impl FetchedTileBands {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TileSourceKind<'a> {
+    Single {
+        cog: &'a OpenedCog,
+        ifd_idx: usize,
+        tile_range: (u32, u32, u32, u32),
+    },
+    Multi {
+        cogs: &'a [Arc<OpenedCog>],
+        ifd_idx: usize,
+        ifd: &'a IfdMeta,
+        tile_range: (u32, u32, u32, u32),
+        all_refs: &'a [Vec<Option<&'a cogzilla_codec::DecodedBand>>],
+    },
+}
+
+impl<'a> TileSourceKind<'a> {
+    fn ifd(&self) -> &'a IfdMeta {
+        match *self {
+            Self::Single { cog, ifd_idx, .. } => &cog.index.ifds[ifd_idx],
+            Self::Multi { ifd, .. } => ifd,
+        }
+    }
+
+    fn tile_range(&self) -> (u32, u32, u32, u32) {
+        match *self {
+            Self::Single { tile_range, .. } | Self::Multi { tile_range, .. } => tile_range,
+        }
+    }
+
+    fn ifd_idx(&self) -> usize {
+        match *self {
+            Self::Single { ifd_idx, .. } | Self::Multi { ifd_idx, .. } => ifd_idx,
+        }
+    }
+
+    fn single_gpu_id(&self, band_1based: u16) -> crate::gpu_types::CogBandSourceId {
+        match *self {
+            Self::Single { cog, ifd_idx, .. } => crate::gpu_types::CogBandSourceId {
+                cog_id: cog.id,
+                ifd_idx,
+                band0: band_1based.saturating_sub(1),
+            },
+            Self::Multi { cogs, ifd_idx, .. } => crate::gpu_types::CogBandSourceId {
+                cog_id: cogs[band_1based.saturating_sub(1) as usize].id,
+                ifd_idx,
+                band0: 0,
+            },
+        }
+    }
+
+    fn miniswhite_cog(&self, band_1based: u16) -> &'a OpenedCog {
+        match *self {
+            Self::Single { cog, .. } => cog,
+            Self::Multi { cogs, .. } => &cogs[band_1based.saturating_sub(1) as usize],
+        }
+    }
+
+    fn scene_cog_id(&self, bands_1based: &[u16]) -> u64 {
+        match *self {
+            Self::Single { cog, .. } => cog.id,
+            Self::Multi { cogs, .. } => {
+                // Deterministic FNV-1a hash with high-bit tag so multi-COG scene keys never collide
+                // with single-COG `OpenedCog::id` values in `GpuMultiBandCache`.
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in bands_1based {
+                    let cid = cogs.get(b.saturating_sub(1) as usize).map_or(0, |c| c.id);
+                    for byte in cid.to_le_bytes() {
+                        h ^= byte as u64;
+                        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+                h | (1u64 << 63)
+            }
+        }
+    }
+
+    fn make_multi_src(&self, b_1based: u16, apply_unscale: bool) -> Result<BandSource<'a>, TilerError> {
+        let Self::Multi { cogs, ifd, tile_range: (tx0, tx1, ty0, ty1), all_refs, .. } = *self else {
+            unreachable!("make_multi_src only called on Multi")
+        };
+        let idx = b_1based.saturating_sub(1) as usize;
+        if b_1based == 0 || idx >= all_refs.len() {
+            return Err(TilerError::BadRequest(format!(
+                "band b{b_1based} out of range (only {} assets were provided)",
+                all_refs.len()
+            )));
+        }
+        let (sc, off) = if apply_unscale {
+            (
+                cogs[idx].index.scales.first().copied().unwrap_or(1.0),
+                cogs[idx].index.offsets.first().copied().unwrap_or(0.0),
+            )
+        } else {
+            (1.0, 0.0)
+        };
+        Ok(BandSource::new(
+            ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
+            tx0, ty0, tx1 - tx0 + 1, ty1 - ty0 + 1, &all_refs[idx],
+        )
+        .with_scale_offset(sc, off))
+    }
+}
+
+enum ResolvedBandBatch<'a> {
+    Single {
+        fetched: FetchedTileBands,
+        grid: BandSourceGrid<'a>,
+        apply_unscale: bool,
+    },
+    Multi {
+        source: TileSourceKind<'a>,
+        bands_1based: Vec<u16>,
+        apply_unscale: bool,
+    },
+}
+
+impl<'a> ResolvedBandBatch<'a> {
+    fn single_refs(&self) -> Vec<Vec<Option<&cogzilla_codec::DecodedBand>>> {
+        match self {
+            Self::Single { fetched, .. } => fetched.band_refs(),
+            Self::Multi { .. } => Vec::new(),
+        }
+    }
+
+    fn sources<'b>(&'b self, refs: &'b [Vec<Option<&'b cogzilla_codec::DecodedBand>>]) -> Vec<BandSource<'b>>
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Single { fetched, grid, apply_unscale } => {
+                fetched.band_sources(*grid, refs, *apply_unscale)
+            }
+            Self::Multi { source, bands_1based, apply_unscale } => bands_1based
+                .iter()
+                .map(|&b| {
+                    source
+                        .make_multi_src(b, *apply_unscale)
+                        .unwrap_or_else(|e| unreachable!("validated in prepare_tile_bands: {e}"))
+                })
+                .collect(),
+        }
+    }
+}
+
 impl<S: CogBlockStore> TilerContext<S> {
+    async fn prepare_tile_bands<'a>(
+        &self,
+        source: &TileSourceKind<'a>,
+        bands_1based: &[u16],
+        apply_unscale: bool,
+        require_nonzero: bool,
+        expr_err_fmt: bool,
+    ) -> Result<ResolvedBandBatch<'a>, TilerError> {
+        match *source {
+            TileSourceKind::Single { cog, ifd_idx, tile_range } => {
+                let fetched = self
+                    .fetch_tile_bands(cog, ifd_idx, tile_range, bands_1based, require_nonzero, expr_err_fmt)
+                    .await?;
+                let (tx0, tx1, ty0, ty1) = tile_range;
+                let grid = BandSourceGrid {
+                    ifd: &cog.index.ifds[ifd_idx],
+                    tx0,
+                    ty0,
+                    grid_w: tx1 - tx0 + 1,
+                    grid_h: ty1 - ty0 + 1,
+                    cog,
+                };
+                Ok(ResolvedBandBatch::Single { fetched, grid, apply_unscale })
+            }
+            TileSourceKind::Multi { .. } => {
+                for &b in bands_1based {
+                    let _ = source.make_multi_src(b, apply_unscale)?;
+                }
+                Ok(ResolvedBandBatch::Multi {
+                    source: *source,
+                    bands_1based: bands_1based.to_vec(),
+                    apply_unscale,
+                })
+            }
+        }
+    }
     async fn fetch_tile_bands(
         &self,
         cog: &OpenedCog,
@@ -228,112 +409,92 @@ impl<S: CogBlockStore> TilerContext<S> {
 
     async fn render_elevation_tile<const N: usize>(
         &self,
-        cog: &OpenedCog,
-        ifd_idx: usize,
-        tile_range: (u32, u32, u32, u32),
+        source: &TileSourceKind<'_>,
         plan: &CoordPlan<N>,
         req: TileDispatch<'_>,
         elev: ElevationDispatch<'_>,
     ) -> Result<(Bytes, ExecutionReceipt), TilerError> {
-        let ifd = &cog.index.ifds[ifd_idx];
-        let (tx0, tx1, ty0, ty1) = tile_range;
+        let ifd = source.ifd();
+        let ifd_idx = source.ifd_idx();
+        let tile_range @ (tx0, tx1, ty0, ty1) = source.tile_range();
         let grid_w = tx1 - tx0 + 1;
         let grid_h = ty1 - ty0 + 1;
-        let band0 = elev.band_1based.saturating_sub(1);
         // Read the GPU slot once: it may fill mid-request, and the branches below must agree.
         let gpu = self.gpu.get();
 
-        let mut math_read = match elev.math {
-            Some(prog) => Some(
-                Box::pin(self.read_terrain_blocks(
-                    cog,
-                    ifd_idx,
-                    super::context::TerrainBlockRead {
-                        tile_range,
-                        band_1based: elev.band_1based,
-                        math: Some(prog),
-                        unscale: req.unscale,
-                        defer_math: gpu.is_some(),
-                    },
-                ))
-                .await?,
-            ),
-            None => None,
-        };
+        let mut single_math_read = None;
+        let mut multi_math_blocks = None;
 
-        if let Some(prog) = elev.math
-            && let Some(read) = math_read.as_mut()
-        {
-            if let Some(gpu) = gpu {
-                let ref_vecs: Vec<_> = prog.used_bands.iter().map(|&b| read.band(b)).collect();
-                let srcs: Vec<BandSource<'_>> = prog
-                    .used_bands
-                    .iter()
-                    .zip(&ref_vecs)
-                    .map(|(&b, refs)| {
-                        let (sc, off) = if req.unscale {
-                            band_scale_offset(cog, b)
-                        } else {
-                            (1.0, 0.0)
-                        };
-                        BandSource::new(
-                            ifd.width,
-                            ifd.height,
-                            ifd.tile_width,
-                            ifd.tile_height,
-                            tx0,
-                            ty0,
-                            grid_w,
-                            grid_h,
-                            refs,
-                        )
-                        .with_scale_offset(sc, off)
-                    })
-                    .collect();
-                let cache_key = crate::gpu::GpuBackend::multiband_key(
-                    cog.id,
-                    ifd_idx,
-                    cogzilla_raster::DecodeMask::Apply,
-                    &prog.used_bands,
-                    &srcs,
-                );
-                let gpu_bytes = match &elev.mode {
-                    ElevationMode::Terrain { algorithm } => {
-                        gpu.try_render_terrain_from_expr::<N>(
-                            cache_key,
-                            plan,
-                            &srcs,
-                            prog,
-                            crate::gpu_types::TerrainOutputParams {
-                                algorithm: *algorithm,
-                                resample: req.resample,
-                                format: req.format,
-                            },
-                        )
-                        .await
+        if let Some(prog) = elev.math {
+            match *source {
+                TileSourceKind::Single { cog, .. } => {
+                    let mut read = Box::pin(self.read_terrain_blocks(
+                        cog,
+                        ifd_idx,
+                        super::context::TerrainBlockRead {
+                            tile_range,
+                            band_1based: elev.band_1based,
+                            math: Some(prog),
+                            unscale: req.unscale,
+                            defer_math: gpu.is_some(),
+                        },
+                    ))
+                    .await?;
+                    if let Some(gpu) = gpu {
+                        let ref_vecs: Vec<_> = prog.used_bands.iter().map(|&b| read.band(b)).collect();
+                        let srcs: Vec<BandSource<'_>> = prog
+                            .used_bands
+                            .iter()
+                            .zip(&ref_vecs)
+                            .map(|(&b, refs)| {
+                                let (sc, off) = if req.unscale { band_scale_offset(cog, b) } else { (1.0, 0.0) };
+                                BandSource::new(
+                                    ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
+                                    tx0, ty0, grid_w, grid_h, refs,
+                                )
+                                .with_scale_offset(sc, off)
+                            })
+                            .collect();
+                        let cache_key = crate::gpu::GpuBackend::multiband_key(
+                            cog.id, ifd_idx, cogzilla_raster::DecodeMask::Apply, &prog.used_bands, &srcs,
+                        );
+                        if let Some(bytes) = Self::try_gpu_elevation_expr::<N>(gpu, cache_key, plan, &srcs, prog, req, &elev.mode).await {
+                            self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            return Ok((bytes, ExecutionReceipt::gpu()));
+                        }
                     }
-                    ElevationMode::Dem {
-                        algorithm,
-                        pixel_size_m,
-                        style,
-                    } => {
-                        gpu.try_render_dem_from_expr::<N>(
-                            cache_key,
-                            plan,
-                            &srcs,
-                            prog,
-                            crate::gpu_types::DemTileParams::isotropic(*algorithm, *pixel_size_m),
-                            style,
-                        )
-                        .await
+                    read.compute_math(cog, prog, req.unscale);
+                    single_math_read = Some(read);
+                }
+                TileSourceKind::Multi { cogs, all_refs, .. } => {
+                    let apply_unscale = req.unscale && req.style.needs_source_unscale(req.format);
+                    let srcs = prog
+                        .used_bands
+                        .iter()
+                        .map(|&b| source.make_multi_src(b, apply_unscale))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if let Some(gpu) = gpu
+                        && let Some(bytes) = Self::try_gpu_elevation_expr::<N>(gpu, None, plan, &srcs, prog, req, &elev.mode).await
+                    {
+                        self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                        return Ok((bytes, ExecutionReceipt::gpu()));
                     }
-                };
-                if let Some(bytes) = gpu_bytes {
-                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    return Ok((bytes, ExecutionReceipt::gpu()));
+                    let mut inputs = Vec::with_capacity(prog.used_bands.len());
+                    for &b in &prog.used_bands {
+                        let idx = b.saturating_sub(1) as usize;
+                        let scale_offset = req.unscale.then(|| {
+                            (
+                                cogs[idx].index.scales.first().copied().unwrap_or(1.0),
+                                cogs[idx].index.offsets.first().copied().unwrap_or(0.0),
+                            )
+                        });
+                        inputs.push((&all_refs[idx][..], None, scale_offset));
+                    }
+                    multi_math_blocks = Some(super::block_in_place_if_multithread(true, || {
+                        cogzilla_kernel::band_math_blocks(prog, &inputs)
+                    }));
                 }
             }
-            read.compute_math(cog, prog, req.unscale);
         }
 
         let mut gpu_decision = if elev.math.is_some() && gpu.is_some() {
@@ -342,43 +503,42 @@ impl<S: CogBlockStore> TilerContext<S> {
             GpuDecision::NotAttempted
         };
 
-        let fetched;
-        let fetched_refs;
+        let batch;
+        let batch_refs;
         let math_refs;
-        let src = if let Some(read) = &math_read {
+        let multi_refs;
+        let src = if let Some(read) = &single_math_read {
             math_refs = read.refs(elev.band_1based);
             BandSource::new(
-                ifd.width,
-                ifd.height,
-                ifd.tile_width,
-                ifd.tile_height,
-                tx0,
-                ty0,
-                grid_w,
-                grid_h,
-                &math_refs,
+                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
+                tx0, ty0, grid_w, grid_h, &math_refs,
+            )
+        } else if let Some(blocks) = &multi_math_blocks {
+            multi_refs = blocks.iter().map(Option::as_ref).collect::<Vec<_>>();
+            BandSource::new(
+                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
+                tx0, ty0, grid_w, grid_h, &multi_refs,
             )
         } else {
-            fetched = self
-                .fetch_tile_bands(cog, ifd_idx, tile_range, &[elev.band_1based], false, false)
+            let apply_unscale = match source {
+                TileSourceKind::Single { .. } => req.unscale,
+                TileSourceKind::Multi { .. } => req.unscale && req.style.needs_source_unscale(req.format),
+            };
+            batch = self
+                .prepare_tile_bands(source, &[elev.band_1based], apply_unscale, false, false)
                 .await?;
-            fetched_refs = fetched.band_refs();
-            let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
-            fetched.make_source(0, grid, &fetched_refs[0], req.unscale)
+            batch_refs = batch.single_refs();
+            batch.sources(&batch_refs).swap_remove(0)
         };
 
-        if src.all_nodata() {
+        if matches!(source, TileSourceKind::Single { .. }) && src.all_nodata() {
             self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
         }
 
         if elev.math.is_none()
             && let Some(gpu) = gpu
         {
-            let source_id = Some(crate::gpu_types::CogBandSourceId {
-                cog_id: cog.id,
-                ifd_idx,
-                band0,
-            });
+            let source_id = Some(source.single_gpu_id(elev.band_1based));
             let gpu_bytes = match &elev.mode {
                 ElevationMode::Terrain { algorithm } => {
                     gpu.try_render_terrain::<N>(
@@ -393,11 +553,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     )
                     .await
                 }
-                ElevationMode::Dem {
-                    algorithm,
-                    pixel_size_m,
-                    style,
-                } => {
+                ElevationMode::Dem { algorithm, pixel_size_m, style } => {
                     gpu.try_render_dem::<N>(
                         source_id,
                         plan,
@@ -422,11 +578,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 })
                 .await
             }
-            ElevationMode::Dem {
-                algorithm,
-                pixel_size_m,
-                style,
-            } => {
+            ElevationMode::Dem { algorithm, pixel_size_m, style } => {
                 self.run_cpu_render(N, style.resample, || {
                     render_dem_algorithm::<N>(plan, &src, algorithm, pixel_size_m, &style)
                 })
@@ -434,6 +586,44 @@ impl<S: CogBlockStore> TilerContext<S> {
             }
         };
         Ok((bytes, ExecutionReceipt::fused_cpu(gpu_decision)))
+    }
+
+    async fn try_gpu_elevation_expr<const N: usize>(
+        gpu: &crate::gpu::GpuBackend,
+        cache_key: Option<crate::gpu::MultiBandSlabKey>,
+        plan: &CoordPlan<N>,
+        srcs: &[BandSource<'_>],
+        prog: &cogzilla_kernel::ExprProgram,
+        req: TileDispatch<'_>,
+        mode: &ElevationMode,
+    ) -> Option<Bytes> {
+        match mode {
+            ElevationMode::Terrain { algorithm } => {
+                gpu.try_render_terrain_from_expr::<N>(
+                    cache_key,
+                    plan,
+                    srcs,
+                    prog,
+                    crate::gpu_types::TerrainOutputParams {
+                        algorithm: *algorithm,
+                        resample: req.resample,
+                        format: req.format,
+                    },
+                )
+                .await
+            }
+            ElevationMode::Dem { algorithm, pixel_size_m, style } => {
+                gpu.try_render_dem_from_expr::<N>(
+                    cache_key,
+                    plan,
+                    srcs,
+                    prog,
+                    crate::gpu_types::DemTileParams::isotropic(*algorithm, *pixel_size_m),
+                    style,
+                )
+                .await
+            }
+        }
     }
 
     async fn finish_gpu_or_cpu<'a, GFut, Fut>(
@@ -526,34 +716,46 @@ impl<S: CogBlockStore> TilerContext<S> {
 
         let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
         let tile_pixel_size_m = (bx1 - bx0) / N as f64;
-        let tile_range @ (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(
+        let tile_range = tile_fetch_range_for_plan(
             &plan,
             req.resample,
             req.style.halo_out_px_for_pixel_size(tile_pixel_size_m),
             ifd,
         );
-        let grid_w = tx1 - tx0 + 1;
-        let grid_h = ty1 - ty0 + 1;
+        self.dispatch_tile_style::<N>(
+            TileSourceKind::Single { cog, ifd_idx, tile_range },
+            &plan,
+            req,
+            tile_pixel_size_m,
+        )
+        .await
+    }
+
+    pub(crate) async fn dispatch_tile_style<const N: usize>(
+        &self,
+        source: TileSourceKind<'_>,
+        plan: &CoordPlan<N>,
+        req: TileDispatch<'_>,
+        tile_pixel_size_m: f64,
+    ) -> Result<(Bytes, ExecutionReceipt), TilerError> {
+        let ifd = source.ifd();
+        let ifd_idx = source.ifd_idx();
+        let is_single = matches!(source, TileSourceKind::Single { .. });
+        let apply_unscale_visual = req.unscale && req.style.needs_source_unscale(req.format);
+        let apply_unscale_math = if is_single { req.unscale } else { apply_unscale_visual };
 
         match req.style {
-            RenderStyle::SingleBand {
-                band_1based,
-                rescale,
-                colormap,
-            } => {
-                let band0 = band_1based.saturating_sub(1);
-                let fetched = self
-                    .fetch_tile_bands(cog, ifd_idx, tile_range, &[*band_1based], false, false)
+            RenderStyle::SingleBand { band_1based, rescale, colormap } => {
+                let batch = self
+                    .prepare_tile_bands(&source, &[*band_1based], apply_unscale_visual, false, false)
                     .await?;
-                let refs = fetched.band_refs();
-                let apply_unscale = req.unscale && req.style.needs_source_unscale(req.format);
-                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
-                let src = fetched.make_source(0, grid, &refs[0], apply_unscale);
-                if src.all_nodata() {
+                let refs = batch.single_refs();
+                let src = batch.sources(&refs).swap_remove(0);
+                if is_single && src.all_nodata() {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
                 let eff_rescale = crate::output::select::apply_miniswhite_visual_rescale(
-                    cog,
+                    source.miniswhite_cog(*band_1based),
                     *rescale,
                     *colormap,
                     req.format,
@@ -566,56 +768,29 @@ impl<S: CogBlockStore> TilerContext<S> {
                     resample: req.resample,
                     format: req.format,
                 };
+                let src_id = source.single_gpu_id(*band_1based);
                 self.finish_gpu_or_cpu(
-                    |gpu| {
-                        gpu.try_render_single_band::<N>(
-                            crate::gpu_types::CogBandSourceId { cog_id: cog.id, ifd_idx, band0 },
-                            &plan,
-                            &src,
-                            &style,
-                        )
-                    },
-                    || {
-                        self.run_cpu_render(N, style.resample, || {
-                            render_single_band::<N>(&plan, &src, &style)
-                        })
-                    },
+                    |gpu| gpu.try_render_single_band::<N>(src_id, plan, &src, &style),
+                    || self.run_cpu_render(N, style.resample, || render_single_band::<N>(plan, &src, &style)),
                 )
                 .await
             }
-            RenderStyle::Terrain {
-                band_1based,
-                algorithm,
-                math,
-            } => {
+            RenderStyle::Terrain { band_1based, algorithm, math } => {
                 self.render_elevation_tile::<N>(
-                    cog,
-                    ifd_idx,
-                    tile_range,
-                    &plan,
+                    &source,
+                    plan,
                     req,
                     ElevationDispatch {
                         band_1based: *band_1based,
                         math: math.as_ref(),
-                        mode: ElevationMode::Terrain {
-                            algorithm: *algorithm,
-                        },
+                        mode: ElevationMode::Terrain { algorithm: *algorithm },
                     },
                 )
                 .await
             }
-            RenderStyle::Dem {
-                band_1based,
-                algorithm,
-                rescale,
-                colormap,
-                math,
-            } => {
+            RenderStyle::Dem { band_1based, algorithm, rescale, colormap, math } => {
                 let (resolved_algorithm, pixel_size_m) = resolve_dem_algorithm_and_pixel_size(
-                    *algorithm,
-                    req.tile,
-                    N as u32,
-                    tile_pixel_size_m,
+                    *algorithm, req.tile, N as u32, tile_pixel_size_m,
                 );
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
@@ -625,29 +800,18 @@ impl<S: CogBlockStore> TilerContext<S> {
                     format: req.format,
                 };
                 self.render_elevation_tile::<N>(
-                    cog,
-                    ifd_idx,
-                    tile_range,
-                    &plan,
+                    &source,
+                    plan,
                     req,
                     ElevationDispatch {
                         band_1based: *band_1based,
                         math: math.as_ref(),
-                        mode: ElevationMode::Dem {
-                            algorithm: resolved_algorithm,
-                            pixel_size_m,
-                            style,
-                        },
+                        mode: ElevationMode::Dem { algorithm: resolved_algorithm, pixel_size_m, style },
                     },
                 )
                 .await
             }
-            RenderStyle::Spectral {
-                expr,
-                bands_1based,
-                rescale,
-                colormap,
-            } => {
+            RenderStyle::Spectral { expr, bands_1based, rescale, colormap } => {
                 let nb = expr.required_bands();
                 let active_1based = &bands_1based[..nb];
                 let style = SingleBandStyle {
@@ -657,135 +821,90 @@ impl<S: CogBlockStore> TilerContext<S> {
                     resample: req.resample,
                     format: req.format,
                 };
-                let fetched = self
-                    .fetch_tile_bands(cog, ifd_idx, tile_range, active_1based, false, false)
+                let batch = self
+                    .prepare_tile_bands(&source, active_1based, apply_unscale_math, false, false)
                     .await?;
-                let refs = fetched.band_refs();
-                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
-                let srcs = fetched.band_sources(grid, &refs, req.unscale);
+                let refs = batch.single_refs();
+                let srcs = batch.sources(&refs);
+                let sid = source.scene_cog_id(active_1based);
+                let seq_bands: Vec<u16> = (1..=nb as u16).collect();
+                let gpu_bands = if is_single { active_1based } else { &seq_bands };
                 self.finish_gpu_or_cpu(
                     |gpu| {
                         gpu.try_render_spectral::<N>(
-                            crate::gpu_types::CogMultiBandSourceId {
-                                cog_id: cog.id,
-                                ifd_idx,
-                                bands_1based: active_1based,
-                            },
-                            &plan,
-                            &srcs,
-                            *expr,
-                            &style,
+                            crate::gpu_types::CogMultiBandSourceId { cog_id: sid, ifd_idx, bands_1based: gpu_bands },
+                            plan, &srcs, *expr, &style,
                         )
                     },
-                    || {
-                        self.run_cpu_render(N, style.resample, || {
-                            render_bandmath::<N>(&plan, &srcs, *expr, &style)
-                        })
-                    },
+                    || self.run_cpu_render(N, style.resample, || render_bandmath::<N>(plan, &srcs, *expr, &style)),
                 )
                 .await
             }
-            RenderStyle::LuptonRgb {
-                bands_1based,
-                params,
-            } => {
-                let fetched = self
-                    .fetch_tile_bands(cog, ifd_idx, tile_range, bands_1based, false, false)
+            RenderStyle::LuptonRgb { bands_1based, params } => {
+                let batch = self
+                    .prepare_tile_bands(&source, bands_1based, apply_unscale_math, false, false)
                     .await?;
-                let refs = fetched.band_refs();
-                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
-                let srcs = [
-                    fetched.make_source(0, grid, &refs[0], req.unscale),
-                    fetched.make_source(1, grid, &refs[1], req.unscale),
-                    fetched.make_source(2, grid, &refs[2], req.unscale),
-                ];
+                let refs = batch.single_refs();
+                let Ok(srcs): Result<[BandSource<'_>; 3], _> = batch.sources(&refs).try_into() else {
+                    unreachable!("LuptonRgb always requests 3 bands")
+                };
+                let sid = source.scene_cog_id(bands_1based);
+                let gpu_bands: &[u16] = if is_single { bands_1based } else { &[1, 2, 3] };
                 self.finish_gpu_or_cpu(
                     |gpu| {
                         gpu.try_render_lupton_rgb::<N>(
-                            crate::gpu_types::CogMultiBandSourceId {
-                                cog_id: cog.id,
-                                ifd_idx,
-                                bands_1based,
-                            },
-                            &plan,
-                            &srcs,
-                            params,
-                            req.resample,
-                            req.format,
+                            crate::gpu_types::CogMultiBandSourceId { cog_id: sid, ifd_idx, bands_1based: gpu_bands },
+                            plan, &srcs, params, req.resample, req.format,
                         )
                     },
-                    || {
-                        self.run_cpu_render(N, req.resample, || {
-                            render_lupton_rgb::<N>(&plan, &srcs, params, req.resample, req.format)
-                        })
-                    },
+                    || self.run_cpu_render(N, req.resample, || render_lupton_rgb::<N>(plan, &srcs, params, req.resample, req.format)),
                 )
                 .await
             }
-            RenderStyle::SarRgb {
-                bands_1based,
-                rescale_min,
-                rescale_max,
-            } => {
+            RenderStyle::SarRgb { bands_1based, rescale_min, rescale_max } => {
                 let style = RgbStyle {
                     rescale_min: *rescale_min,
                     rescale_max: *rescale_max,
                     resample: req.resample,
                     format: req.format,
                 };
-                let fetched = self
-                    .fetch_tile_bands(cog, ifd_idx, tile_range, bands_1based, false, false)
+                let batch = self
+                    .prepare_tile_bands(&source, bands_1based, apply_unscale_math, false, false)
                     .await?;
-                let refs = fetched.band_refs();
-                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
-                let srcs = [
-                    fetched.make_source(0, grid, &refs[0], req.unscale),
-                    fetched.make_source(1, grid, &refs[1], req.unscale),
-                ];
+                let refs = batch.single_refs();
+                let Ok(srcs): Result<[BandSource<'_>; 2], _> = batch.sources(&refs).try_into() else {
+                    unreachable!("SarRgb always requests 2 bands")
+                };
+                let sid = source.scene_cog_id(bands_1based);
+                let gpu_bands = if is_single { *bands_1based } else { [1, 2] };
                 self.finish_gpu_or_cpu(
-                    |gpu| {
-                        gpu.try_render_sar_rgb::<N>(cog.id, ifd_idx, *bands_1based, &plan, &srcs, &style)
-                    },
-                    || {
-                        self.run_cpu_render(N, style.resample, || {
-                            render_sar_rgb::<N>(&plan, &srcs, &style)
-                        })
-                    },
+                    |gpu| gpu.try_render_sar_rgb::<N>(sid, ifd_idx, gpu_bands, plan, &srcs, &style),
+                    || self.run_cpu_render(N, style.resample, || render_sar_rgb::<N>(plan, &srcs, &style)),
                 )
                 .await
             }
-            RenderStyle::Rgb {
-                bands_1based,
-                rescale_min,
-                rescale_max,
-            } => {
+            RenderStyle::Rgb { bands_1based, rescale_min, rescale_max } => {
                 let style = RgbStyle {
                     rescale_min: *rescale_min,
                     rescale_max: *rescale_max,
                     resample: req.resample,
                     format: req.format,
                 };
-                let fetched = self
-                    .fetch_tile_bands(cog, ifd_idx, tile_range, bands_1based, false, false)
+                let batch = self
+                    .prepare_tile_bands(&source, bands_1based, apply_unscale_visual, false, false)
                     .await?;
-                let refs = fetched.band_refs();
-                let apply_unscale = req.unscale && req.style.needs_source_unscale(req.format);
-                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
-                let srcs = [
-                    fetched.make_source(0, grid, &refs[0], apply_unscale),
-                    fetched.make_source(1, grid, &refs[1], apply_unscale),
-                    fetched.make_source(2, grid, &refs[2], apply_unscale),
-                ];
-                if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
+                let refs = batch.single_refs();
+                let Ok(srcs): Result<[BandSource<'_>; 3], _> = batch.sources(&refs).try_into() else {
+                    unreachable!("Rgb always requests 3 bands")
+                };
+                if is_single && srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
+                let sid = source.scene_cog_id(bands_1based);
+                let gpu_bands = if is_single { *bands_1based } else { [1, 2, 3] };
                 self.finish_gpu_or_cpu(
-                    |gpu| gpu.try_render_rgb::<N>(cog.id, ifd_idx, *bands_1based, &plan, &srcs, &style),
-                    || {
-                        self.run_cpu_render(N, style.resample, || {
-                            render_rgb_bands::<N>(&plan, &srcs, &style)
-                        })
-                    },
+                    |gpu| gpu.try_render_rgb::<N>(sid, ifd_idx, gpu_bands, plan, &srcs, &style),
+                    || self.run_cpu_render(N, style.resample, || render_rgb_bands::<N>(plan, &srcs, &style)),
                 )
                 .await
             }
@@ -796,11 +915,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             | RenderStyle::Vector { .. } => Err(TilerError::BadRequest(
                 "multi-band custom expressions, pansharpening, and vector extraction are rendered via bbox/vector pipeline".into(),
             )),
-            RenderStyle::ExprVm {
-                prog,
-                rescale,
-                colormap,
-            } => {
+            RenderStyle::ExprVm { prog, rescale, colormap } => {
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -808,38 +923,33 @@ impl<S: CogBlockStore> TilerContext<S> {
                     resample: req.resample,
                     format: req.format,
                 };
-                if prog.used_bands.is_empty() {
+                if is_single && prog.used_bands.is_empty() {
                     return Ok((
                         self.run_heavy_cpu_render(|| {
-                            render_expr_vm::<N>(&plan, &[], prog, &style, (ifd.width, ifd.height))
+                            render_expr_vm::<N>(plan, &[], prog, &style, (ifd.width, ifd.height))
                         })
                         .await,
                         ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
                     ));
                 }
-                let fetched = self
-                    .fetch_tile_bands(cog, ifd_idx, tile_range, &prog.used_bands, true, true)
+                let batch = self
+                    .prepare_tile_bands(&source, &prog.used_bands, apply_unscale_math, true, true)
                     .await?;
-                let refs = fetched.band_refs();
-                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
-                let srcs = fetched.band_sources(grid, &refs, req.unscale);
+                let refs = batch.single_refs();
+                let srcs = batch.sources(&refs);
+                let sid = source.scene_cog_id(&prog.used_bands);
                 self.finish_gpu_or_cpu(
-                    |gpu| gpu.try_render_expr::<N>(cog.id, ifd_idx, &plan, &srcs, prog, &style),
+                    |gpu| gpu.try_render_expr::<N>(sid, ifd_idx, plan, &srcs, prog, &style),
                     || {
                         self.run_heavy_cpu_render(|| {
-                            render_expr_vm::<N>(&plan, &srcs, prog, &style, (ifd.width, ifd.height))
+                            render_expr_vm::<N>(plan, &srcs, prog, &style, (ifd.width, ifd.height))
                         })
                     },
                 )
                 .await
             }
             RenderStyle::Speckle {
-                bands_1based,
-                algorithm,
-                post,
-                rescale_min,
-                rescale_max,
-                colormap,
+                bands_1based, algorithm, post, rescale_min, rescale_max, colormap,
             } => {
                 let single_style = SingleBandStyle {
                     rescale_min: rescale_min[0],
@@ -854,12 +964,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                     resample: req.resample,
                     format: req.format,
                 };
-                let fetched = self
-                    .fetch_tile_bands(cog, ifd_idx, tile_range, bands_1based, true, false)
+                let batch = self
+                    .prepare_tile_bands(&source, bands_1based, apply_unscale_math, true, false)
                     .await?;
-                let refs = fetched.band_refs();
-                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
-                let srcs = fetched.band_sources(grid, &refs, req.unscale);
+                let refs = batch.single_refs();
+                let srcs = batch.sources(&refs);
                 let spec = crate::gpu_types::SpeckleTileSpec {
                     algorithm: *algorithm,
                     post: *post,
@@ -867,46 +976,35 @@ impl<S: CogBlockStore> TilerContext<S> {
                     rgb_style: Some(&rgb_style),
                 };
                 let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
+                let (gpu_cog_id, gpu_ifd_idx) = match source {
+                    TileSourceKind::Single { cog, ifd_idx, .. } => (cog.id, ifd_idx),
+                    TileSourceKind::Multi { .. } => (0, 0),
+                };
                 self.finish_gpu_or_cpu(
                     |gpu| {
                         gpu.try_render_speckle::<N>(
                             crate::gpu_types::CogMultiBandSourceId {
-                                cog_id: cog.id,
-                                ifd_idx,
+                                cog_id: gpu_cog_id,
+                                ifd_idx: gpu_ifd_idx,
                                 bands_1based,
                             },
-                            &plan,
-                            &srcs,
-                            &spec,
+                            plan, &srcs, &spec,
                         )
                     },
                     || {
                         self.run_cpu_render(N, ResampleMode::Cubic, || {
-                            render_speckle_tile::<N>(
-                                &plan,
-                                &src_refs,
-                                *algorithm,
-                                *post,
-                                &single_style,
-                                Some(&rgb_style),
-                            )
+                            render_speckle_tile::<N>(plan, &src_refs, *algorithm, *post, &single_style, Some(&rgb_style))
                         })
                     },
                 )
                 .await
             }
-            RenderStyle::Complex {
-                band_1based,
-                mode,
-                rescale,
-                colormap,
-            } => {
-                let fetched = self
-                    .fetch_tile_bands(cog, ifd_idx, tile_range, &[*band_1based], true, false)
+            RenderStyle::Complex { band_1based, mode, rescale, colormap } => {
+                let batch = self
+                    .prepare_tile_bands(&source, &[*band_1based], apply_unscale_math, true, false)
                     .await?;
-                let refs = fetched.band_refs();
-                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
-                let src = fetched.make_source(0, grid, &refs[0], req.unscale);
+                let refs = batch.single_refs();
+                let src = batch.sources(&refs).swap_remove(0);
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -916,26 +1014,18 @@ impl<S: CogBlockStore> TilerContext<S> {
                 };
                 let mode = *mode;
                 Ok((
-                    self.run_cpu_render(N, req.resample, || {
-                        render_complex_tile::<N>(&plan, &src, &style, mode)
-                    })
-                    .await,
+                    self.run_cpu_render(N, req.resample, || render_complex_tile::<N>(plan, &src, &style, mode)).await,
                     ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
                 ))
             }
-            RenderStyle::ComplexCoherence {
-                bands_1based,
-                window,
-                rescale,
-                colormap,
-            } => {
-                let fetched = self
-                    .fetch_tile_bands(cog, ifd_idx, tile_range, bands_1based, true, false)
+            RenderStyle::ComplexCoherence { bands_1based, window, rescale, colormap } => {
+                let batch = self
+                    .prepare_tile_bands(&source, bands_1based, apply_unscale_math, true, false)
                     .await?;
-                let refs = fetched.band_refs();
-                let grid = BandSourceGrid { ifd, tx0, ty0, grid_w, grid_h, cog };
-                let src0 = fetched.make_source(0, grid, &refs[0], req.unscale);
-                let src1 = fetched.make_source(1, grid, &refs[1], req.unscale);
+                let refs = batch.single_refs();
+                let Ok([src0, src1]): Result<[BandSource<'_>; 2], _> = batch.sources(&refs).try_into() else {
+                    unreachable!("ComplexCoherence always requests 2 bands")
+                };
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -946,7 +1036,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let window = *window;
                 Ok((
                     self.run_cpu_render(N, ResampleMode::Cubic, || {
-                        render_complex_coherence_tile::<N>(&plan, &src0, &src1, window, &style)
+                        render_complex_coherence_tile::<N>(plan, &src0, &src1, window, &style)
                     })
                     .await,
                     ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
