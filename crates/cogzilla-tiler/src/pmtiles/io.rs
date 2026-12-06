@@ -185,11 +185,10 @@ pub async fn open_pmtiles<S: CogBlockStore>(
         return Ok(existing);
     }
 
-    let _guard = cache.lock_inflight(store_id, url).await;
+    let guard = cache.lock_inflight(store_id, url).await;
     if let Some(existing) = try_get_fresh_cached(io, pmtiles, store_id, url).await? {
         return Ok(existing);
     }
-    let start_epoch = cache.clear_epoch();
 
     let opened_res: Result<Arc<OpenedPmTiles>, TilerError> = async {
         let Some(source) = io.try_open_native_source(url)? else {
@@ -322,7 +321,7 @@ pub async fn open_pmtiles<S: CogBlockStore>(
                 .archives_opened
                 .fetch_add(1, Ordering::Relaxed);
             cache.insert_if_epoch(
-                start_epoch,
+                guard.epoch(),
                 archive_cache_key(store_id, url),
                 Arc::clone(&arc),
                 io.max_open_uris(),

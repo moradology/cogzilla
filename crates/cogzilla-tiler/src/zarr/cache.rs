@@ -459,17 +459,16 @@ impl std::fmt::Debug for CachedZarrRef {
     }
 }
 
-struct ZarrRefEntry {
-    entry: CachedZarrRef,
-    last_used: AtomicU64,
+impl CachedZarrRef {
+    fn is_fresh(&self, is_remote: bool, ttl: Duration) -> bool {
+        self.immutable || (is_remote && ttl > Duration::ZERO && self.fetched_at.elapsed() < ttl)
+    }
 }
 
-/// Bounded LRU cache of resolved Icechunk snapshot IDs for snapshot refs and TTL-bounded tag and branch refs.
+/// Bounded LRU cache of resolved Icechunk snapshot IDs for snapshot refs and TTL-bounded tag and
+/// branch refs, deduplicated per ref key via [`SingleflightLruCache`].
 pub struct ZarrRefCache {
-    map: SyncMap<String, ZarrRefEntry>,
-    clear_epoch: AtomicU64,
-    publish_lock: std::sync::RwLock<()>,
-    budget: ByteBudget,
+    inner: SingleflightLruCache<CachedZarrRef>,
 }
 
 impl Default for ZarrRefCache {
@@ -481,7 +480,7 @@ impl Default for ZarrRefCache {
 impl std::fmt::Debug for ZarrRefCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ZarrRefCache")
-            .field("len", &self.map.len())
+            .field("len", &self.inner.len())
             .finish_non_exhaustive()
     }
 }
@@ -493,77 +492,87 @@ impl ZarrRefCache {
 
     pub(crate) fn with_capacity(max_entries: usize) -> Self {
         Self {
-            map: SyncMap::new(),
-            clear_epoch: AtomicU64::new(0),
-            publish_lock: std::sync::RwLock::new(()),
-            budget: ByteBudget::new(max_entries.max(1) as u64),
+            inner: SingleflightLruCache::new(max_entries.max(1) as u64),
         }
-    }
-
-    #[inline(always)]
-    pub(crate) fn clear_epoch(&self) -> u64 {
-        self.clear_epoch.load(Ordering::Acquire)
-    }
-
-    pub fn insert_if_epoch(
-        &self,
-        expected_epoch: u64,
-        key: String,
-        snapshot_id: String,
-        immutable: bool,
-    ) -> bool {
-        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-        if self.clear_epoch.load(Ordering::Acquire) != expected_epoch {
-            return false;
-        }
-        self.insert(key, snapshot_id, immutable);
-        true
     }
 
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.inner.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.len() == 0
+        self.inner.is_empty()
     }
 
     pub fn get_fresh(&self, key: &str, is_remote: bool, ttl: Duration) -> Option<String> {
-        self.map.with_value(key, |e| {
-            let fresh = e.entry.immutable
-                || (is_remote && ttl > Duration::ZERO && e.entry.fetched_at.elapsed() < ttl);
-            if fresh {
-                self.budget.touch_hit(&e.last_used);
-                Some(e.entry.snapshot_id.clone())
-            } else {
-                None
-            }
-        })?
+        self.inner
+            .get(key)
+            .filter(|e| e.is_fresh(is_remote, ttl))
+            .map(|e| e.snapshot_id)
     }
 
     pub fn insert(&self, key: String, snapshot_id: String, immutable: bool) {
-        let stamp = self.budget.touch();
-        self.map.insert(
-            key,
-            ZarrRefEntry {
-                entry: CachedZarrRef {
-                    snapshot_id,
-                    fetched_at: Timestamp::now(),
-                    immutable,
-                },
-                last_used: AtomicU64::new(stamp),
+        self.inner.put(
+            Arc::from(key),
+            CachedZarrRef {
+                snapshot_id,
+                fetched_at: Timestamp::now(),
+                immutable,
             },
+            1,
         );
-        if (self.map.len() as u64) > self.budget.max_bytes() {
-            let target = StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used);
-            self.budget.evict_to_budget(&target);
+    }
+
+    pub async fn get_or_try_resolve<E, F, Fut>(
+        &self,
+        key: &str,
+        is_remote: bool,
+        ttl: Duration,
+        immutable: bool,
+        resolve: F,
+    ) -> Result<String, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<String, E>>,
+    {
+        if !immutable && (!is_remote || ttl.is_zero()) {
+            return resolve().await;
+        }
+        match self
+            .inner
+            .get_or_try_refresh(
+                key,
+                |_, _| 1,
+                |e| e.is_fresh(is_remote, ttl),
+                |_| async move {
+                    Ok(Some(CachedZarrRef {
+                        snapshot_id: resolve().await?,
+                        fetched_at: Timestamp::now(),
+                        immutable,
+                    }))
+                },
+            )
+            .await?
+        {
+            Some(entry) => Ok(entry.snapshot_id),
+            None => unreachable!("get_or_try_refresh always wraps resolved ref in Some"),
         }
     }
 
     pub fn clear(&self) {
-        let _guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
-        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
-        self.map.clear();
+        self.inner.clear();
+    }
+}
+
+pub(crate) struct HierarchyFlightGuard<'a> {
+    epoch: u64,
+    _guard: FlightLockGuard<'a, String>,
+}
+
+impl HierarchyFlightGuard<'_> {
+    #[inline(always)]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
     }
 }
 
@@ -657,8 +666,56 @@ impl ZarrHierarchyCache {
         true
     }
 
-    pub(crate) async fn lock_inflight(&self, url: &str) -> FlightLockGuard<'_, String> {
-        self.inflight.lock(url.to_string()).await
+    fn enroll_with_epoch(&self, key: String) -> (u64, FlightLockGuard<'_, String>) {
+        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+        let epoch = self.clear_epoch.load(Ordering::Acquire);
+        let guard = self.inflight.enroll(key);
+        (epoch, guard)
+    }
+
+    pub(crate) async fn lock_inflight(&self, url: &str) -> HierarchyFlightGuard<'_> {
+        loop {
+            let (epoch, mut guard) = self.enroll_with_epoch(url.to_string());
+            guard.acquire().await;
+            if self.clear_epoch() == epoch {
+                return HierarchyFlightGuard {
+                    epoch,
+                    _guard: guard,
+                };
+            }
+        }
+    }
+
+    pub(crate) fn commit_revalidated_refs<R>(
+        &self,
+        url: &str,
+        expected_root: &ZarrRootRevision,
+        reval: &Arc<dyn super::kerchunk_parquet::ParquetRefsRevalidator>,
+        on_commit: impl FnOnce(&mut CachedZarrStore) -> R,
+    ) -> Option<R> {
+        self.get_mut_if(url, |entry| {
+            if entry.revision.root() != Some(expected_root)
+                || !entry
+                    .parquet_revalidator
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, reval))
+            {
+                return None;
+            }
+            let revision = ZarrSourceRevision::ParquetRefs {
+                root: expected_root.clone(),
+                refs_generation: cogzilla_zarr::RefsGeneration(reval.refs_generation()),
+            };
+            if entry.revision != revision {
+                entry.revision = revision;
+                #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+                {
+                    entry.geo_cache = Arc::new(ZarrGeoCache::default());
+                }
+            }
+            self.touch(entry);
+            Some(on_commit(entry))
+        })
     }
 
     #[inline(always)]

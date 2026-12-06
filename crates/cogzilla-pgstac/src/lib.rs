@@ -163,7 +163,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deadpool_postgres::{Manager, ManagerConfig, RecyclingMethod, Runtime};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -526,7 +526,6 @@ struct TtlCacheState<K, V, E> {
     entries: std::collections::HashMap<K, TtlEntry<V>>,
     in_flight: std::collections::HashMap<K, Arc<InFlightSlot<V, E>>>,
     access_seq: u64,
-    epoch: u64,
 }
 
 impl<K, V, E> Default for TtlCacheState<K, V, E> {
@@ -535,7 +534,6 @@ impl<K, V, E> Default for TtlCacheState<K, V, E> {
             entries: std::collections::HashMap::new(),
             in_flight: std::collections::HashMap::new(),
             access_seq: 0,
-            epoch: 0,
         }
     }
 }
@@ -559,9 +557,9 @@ impl<K: Eq + std::hash::Hash, V, E> Drop for InFlightGuard<'_, K, V, E> {
     }
 }
 
-/// A bounded, time-limited LRU memo with per-key async singleflight and invalidation-epoch
-/// gating, standing in for titiler-pgstac's `TTLCache` so repeated or concurrent requests for a
-/// tile do not stampede Postgres and pre-clear loads cannot republish after [`Self::clear`].
+/// A bounded, time-limited LRU memo with per-key async singleflight, standing in for
+/// titiler-pgstac's `TTLCache` so repeated or concurrent requests for a tile do not stampede
+/// Postgres. Whole-cache invalidation is handled by atomically swapping [`CacheSet`].
 struct TtlCache<K, V, E = PgStacError> {
     ttl: Duration,
     max_entries: usize,
@@ -577,6 +575,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
         })
     }
 
+    #[cfg(test)]
     fn from_config(config: &PgStacConfig) -> Option<Self> {
         if config.cache_disabled {
             return None;
@@ -584,27 +583,14 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
         Self::new(Duration::from_secs(config.cache_ttl_secs), config.cache_max_entries)
     }
 
-    #[cfg(test)]
     fn get<Q>(&self, key: &Q) -> Option<V>
     where
         K: std::borrow::Borrow<Q>,
         Q: Eq + std::hash::Hash + ?Sized,
     {
-        self.get_with_epoch(key).0
-    }
-
-    /// Look up `key` and capture the cache's current invalidation epoch under the same lock,
-    /// so a caller performing a direct `get -> await -> put` fill can pass the captured epoch
-    /// to [`Self::put_if_epoch`] and never republish stale pre-clear data.
-    fn get_with_epoch<Q>(&self, key: &Q) -> (Option<V>, u64)
-    where
-        K: std::borrow::Borrow<Q>,
-        Q: Eq + std::hash::Hash + ?Sized,
-    {
         let mut st = self.state.lock();
-        let epoch = st.epoch;
         let next_seq = st.access_seq.wrapping_add(1);
-        let hit = match st.entries.get_mut(key) {
+        match st.entries.get_mut(key) {
             Some(entry) if entry.inserted_at.elapsed() < self.ttl => {
                 entry.last_used_seq = next_seq;
                 let value = entry.value.clone();
@@ -616,8 +602,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
                 None
             }
             None => None,
-        };
-        (hit, epoch)
+        }
     }
 
     fn put_locked(&self, st: &mut TtlCacheState<K, V, E>, key: K, value: V) {
@@ -648,21 +633,9 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
         st.entries.insert(key, TtlEntry { inserted_at: now, last_used_seq: seq, value });
     }
 
-    #[cfg(test)]
     fn put(&self, key: K, value: V) {
         let mut st = self.state.lock();
         self.put_locked(&mut st, key, value);
-    }
-
-    /// Insert `value` only if the cache has not been cleared since `expected_epoch` was captured.
-    /// Returns `true` if inserted, `false` if discarded as stale.
-    fn put_if_epoch(&self, key: K, value: V, expected_epoch: u64) -> bool {
-        let mut st = self.state.lock();
-        if st.epoch != expected_epoch {
-            return false;
-        }
-        self.put_locked(&mut st, key, value);
-        true
     }
 
     /// Look up `key`, coalescing concurrent misses on the same key into one `load` call.
@@ -689,8 +662,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
     /// Both `Ok(None)` misses and `Err(e)` failures are shared with already-queued waiters for the
     /// same flight (without caching them) so bursts do not serialize N sequential backend queries
     /// or N sequential timeouts. If the leader future is cancelled before completing, a waiter
-    /// promotes to leader and retries. If [`Self::clear`] runs while a load is in flight, its
-    /// singleflight slot is detached and its result is not published into the post-clear cache.
+    /// promotes to leader and retries.
     async fn get_or_try_init_opt<F, Fut>(&self, key: K, mut load: F) -> Result<Option<V>, E>
     where
         F: FnMut() -> Fut,
@@ -718,13 +690,12 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
                         notify: Arc::new(tokio::sync::Notify::new()),
                         outcome: Mutex::new(None),
                     });
-                    let observed_epoch = st.epoch;
                     st.in_flight.insert(key.clone(), Arc::clone(&slot));
-                    Ok((slot, observed_epoch))
+                    Ok(slot)
                 }
             };
             match wait_or_lead {
-                Ok((slot, observed_epoch)) => {
+                Ok(slot) => {
                     let _guard = InFlightGuard {
                         state: &self.state,
                         key: key.clone(),
@@ -733,16 +704,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
                     match load().await {
                         Ok(Some(value)) => {
                             let mut st = self.state.lock();
-                            // Publish into `entries` only if the cache was not cleared and this
-                            // flight is still active (not detached by a concurrent `clear()`, #1663).
-                            if st.epoch == observed_epoch
-                                && st
-                                    .in_flight
-                                    .get(&key)
-                                    .is_some_and(|cur| Arc::ptr_eq(cur, &slot))
-                            {
-                                self.put_locked(&mut st, key, value.clone());
-                            }
+                            self.put_locked(&mut st, key, value.clone());
                             *slot.outcome.lock() = Some(Ok(Some(value.clone())));
                             return Ok(Some(value));
                         }
@@ -769,16 +731,6 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
                 }
             }
         }
-    }
-
-    fn clear(&self) {
-        let mut st = self.state.lock();
-        st.epoch = st.epoch.wrapping_add(1);
-        st.entries.clear();
-        // Detach pre-clear flights so post-clear callers start a fresh load and pre-clear loads
-        // cannot publish stale values back into `entries` (#1663). `InFlightGuard::drop` still
-        // notifies pre-clear waiters unconditionally.
-        st.in_flight.clear();
     }
 
     fn len(&self) -> usize {
@@ -1039,14 +991,30 @@ where
 type CancelAwarePool = deadpool::managed::Pool<CancelAwareManager<Manager>>;
 type TrackedObject = deadpool::managed::Object<CancelAwareManager<Manager>>;
 
+struct CacheSet {
+    items: TtlCache<ItemCacheKey, Arc<Vec<MosaicItem>>>,
+    searches: TtlCache<SearchCacheKey, Arc<SearchRecord>>,
+    collections: TtlCache<String, Arc<Value>>,
+    item_docs: TtlCache<(String, String), Arc<Value>>,
+    plans: TtlCache<PlanCacheKey, Arc<lean::Plan>>,
+}
+
+impl CacheSet {
+    fn new(ttl: Duration, max_entries: usize) -> Option<Self> {
+        Some(Self {
+            items: TtlCache::new(ttl, max_entries)?,
+            searches: TtlCache::new(ttl, max_entries)?,
+            collections: TtlCache::new(ttl, max_entries)?,
+            item_docs: TtlCache::new(ttl, max_entries)?,
+            plans: TtlCache::new(ttl, max_entries)?,
+        })
+    }
+}
+
 /// A pooled connection to one pgSTAC database.
 pub struct PgStac {
     pool: CancelAwarePool,
-    items: Option<TtlCache<ItemCacheKey, Arc<Vec<MosaicItem>>>>,
-    searches: Option<TtlCache<SearchCacheKey, Arc<SearchRecord>>>,
-    collections: Option<TtlCache<String, Arc<Value>>>,
-    item_docs: Option<TtlCache<(String, String), Arc<Value>>>,
-    plans: Option<TtlCache<PlanCacheKey, Arc<lean::Plan>>>,
+    caches: Option<RwLock<Arc<CacheSet>>>,
     lean_mode: LeanMode,
     /// Whether the installed pgSTAC is a version the lean lookup was checked against.
     lean_checked: tokio::sync::OnceCell<bool>,
@@ -1057,7 +1025,7 @@ impl std::fmt::Debug for PgStac {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PgStac")
             .field("lean_mode", &self.lean_mode)
-            .field("cache_enabled", &self.items.is_some())
+            .field("cache_enabled", &self.caches.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1081,17 +1049,21 @@ impl PgStac {
             .create_timeout(Some(config.acquire_timeout))
             .build()
             .map_err(|e| PgStacError::Config(e.to_string()))?;
+        let caches = (!config.cache_disabled)
+            .then(|| CacheSet::new(Duration::from_secs(config.cache_ttl_secs), config.cache_max_entries))
+            .flatten()
+            .map(|set| RwLock::new(Arc::new(set)));
         Ok(Self {
             pool,
-            items: TtlCache::from_config(&config),
-            searches: TtlCache::from_config(&config),
-            collections: TtlCache::from_config(&config),
-            item_docs: TtlCache::from_config(&config),
-            plans: TtlCache::from_config(&config),
+            caches,
             lean_mode: config.lean,
             lean_checked: tokio::sync::OnceCell::new(),
             lean_warned: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    fn cache_snapshot(&self) -> Option<Arc<CacheSet>> {
+        self.caches.as_ref().map(|lock| Arc::clone(&lock.read()))
     }
 
     async fn client(&self) -> Result<TrackedObject, PgStacError> {
@@ -1118,22 +1090,23 @@ impl PgStac {
 
     async fn cached_search(
         &self,
+        caches: Option<&CacheSet>,
         cache_key: SearchCacheKey,
         load: impl std::future::Future<Output = Result<SearchRecord, PgStacError>>,
     ) -> Result<Arc<SearchRecord>, PgStacError> {
-        let cached = self.searches.as_ref().map(|c| c.get_with_epoch(&cache_key));
-        if let Some((Some(hit), _)) = cached {
+        if let Some(hit) = caches.and_then(|c| c.searches.get(&cache_key)) {
             return Ok(hit);
         }
         let rec = Arc::new(load.await?);
-        if let (Some(cache), Some((_, epoch))) = (&self.searches, cached) {
-            cache.put_if_epoch(cache_key, rec.clone(), epoch);
+        if let Some(c) = caches {
+            c.searches.put(cache_key, rec.clone());
         }
         Ok(rec)
     }
 
     async fn cached_items<F, Fut>(
         &self,
+        caches: Option<&CacheSet>,
         key: impl FnOnce() -> ItemCacheKey,
         load: F,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError>
@@ -1141,8 +1114,8 @@ impl PgStac {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<Arc<Vec<MosaicItem>>, PgStacError>>,
     {
-        match &self.items {
-            Some(cache) => cache.get_or_try_init(key(), load).await,
+        match caches {
+            Some(c) => c.items.get_or_try_init(key(), load).await,
             None => {
                 let mut load = load;
                 load().await
@@ -1152,7 +1125,7 @@ impl PgStac {
 
     async fn items_for_pixels_with_fallback<FL, FutL, FF, FutF>(
         &self,
-        lookup: Lookup,
+        caches: Option<&CacheSet>,
         key: impl FnOnce() -> ItemCacheKey,
         fallback_label: &'static str,
         load_lean: FL,
@@ -1164,9 +1137,6 @@ impl PgStac {
         FF: Fn() -> FutF,
         FutF: std::future::Future<Output = Result<Arc<Vec<MosaicItem>>, PgStacError>>,
     {
-        if !self.use_lean(lookup).await {
-            return load_fallback().await;
-        }
         let load = || {
             let lean_fut = load_lean();
             let fallback = &load_fallback;
@@ -1194,7 +1164,7 @@ impl PgStac {
         };
         // Whichever path answered, the answer is kept under this request's key, so one the
         // lean lookup cannot answer does not walk again on every repeat.
-        self.cached_items(key, load).await
+        self.cached_items(caches, key, load).await
     }
 
     /// The installed pgSTAC version, which doubles as a connectivity check.
@@ -1208,35 +1178,27 @@ impl PgStac {
 
     /// Clear all in-memory pgSTAC TTL caches (items, searches, collections, item docs, and lean plans).
     pub fn clear_caches(&self) {
-        if let Some(c) = &self.items {
-            c.clear();
-        }
-        if let Some(c) = &self.searches {
-            c.clear();
-        }
-        if let Some(c) = &self.collections {
-            c.clear();
-        }
-        if let Some(c) = &self.item_docs {
-            c.clear();
-        }
-        if let Some(c) = &self.plans {
-            c.clear();
+        if let Some(lock) = &self.caches {
+            let mut guard = lock.write();
+            if let Some(fresh) = CacheSet::new(guard.items.ttl, guard.items.max_entries) {
+                *guard = Arc::new(fresh);
+            }
         }
     }
 
     /// Snapshot current deadpool-postgres pool status and TTL cache entry counts.
     pub fn stats(&self) -> PgStacStats {
         let s = self.pool.status();
+        let caches = self.cache_snapshot();
         PgStacStats {
             pool_size: s.size,
             pool_available: s.available,
             pool_waiting: s.waiting,
-            cache_items: self.items.as_ref().map_or(0, TtlCache::len),
-            cache_searches: self.searches.as_ref().map_or(0, TtlCache::len),
-            cache_collections: self.collections.as_ref().map_or(0, TtlCache::len),
-            cache_item_docs: self.item_docs.as_ref().map_or(0, TtlCache::len),
-            cache_plans: self.plans.as_ref().map_or(0, TtlCache::len),
+            cache_items: caches.as_ref().map_or(0, |c| c.items.len()),
+            cache_searches: caches.as_ref().map_or(0, |c| c.searches.len()),
+            cache_collections: caches.as_ref().map_or(0, |c| c.collections.len()),
+            cache_item_docs: caches.as_ref().map_or(0, |c| c.item_docs.len()),
+            cache_plans: caches.as_ref().map_or(0, |c| c.plans.len()),
         }
     }
 
@@ -1316,8 +1278,13 @@ impl PgStac {
             canonical_search: canonical_json(search),
             canonical_metadata: canonical_json(metadata),
         };
-        self.cached_search(cache_key, self.compile_search(search, metadata))
-            .await
+        let caches = self.cache_snapshot();
+        self.cached_search(
+            caches.as_deref(),
+            cache_key,
+            self.compile_search(search, metadata),
+        )
+        .await
     }
 
     /// [`Self::register_search`] behind the time-limited cache, for searches that are
@@ -1334,16 +1301,21 @@ impl PgStac {
             canonical_search: canonical_json(search),
             canonical_metadata: canonical_json(metadata),
         };
-        self.cached_search(cache_key, self.register_search(search, metadata))
-            .await
+        let caches = self.cache_snapshot();
+        self.cached_search(
+            caches.as_deref(),
+            cache_key,
+            self.register_search(search, metadata),
+        )
+        .await
     }
 
     /// [`Self::get_collection`] behind the time-limited cache. Only collections that exist
     /// are remembered.
     pub async fn get_collection_cached(&self, id: &str) -> Result<Option<Arc<Value>>, PgStacError> {
         let load = || async { Ok(self.get_collection(id).await?.map(Arc::new)) };
-        match &self.collections {
-            Some(cache) => cache.get_or_try_init_opt(id.to_string(), load).await,
+        match self.cache_snapshot() {
+            Some(caches) => caches.collections.get_or_try_init_opt(id.to_string(), load).await,
             None => load().await,
         }
     }
@@ -1362,9 +1334,10 @@ impl PgStac {
         id: &str,
     ) -> Result<Option<Arc<Value>>, PgStacError> {
         let load = || async { Ok(self.get_item(collection, id).await?.map(Arc::new)) };
-        match &self.item_docs {
-            Some(cache) => {
-                cache
+        match self.cache_snapshot() {
+            Some(caches) => {
+                caches
+                    .item_docs
                     .get_or_try_init_opt((collection.to_string(), id.to_string()), load)
                     .await
             }
@@ -1426,17 +1399,25 @@ impl PgStac {
         &self,
         hash: &str,
     ) -> Result<Option<Arc<SearchRecord>>, PgStacError> {
+        let caches = self.cache_snapshot();
+        self.get_search_cached_in(caches.as_deref(), hash).await
+    }
+
+    async fn get_search_cached_in(
+        &self,
+        caches: Option<&CacheSet>,
+        hash: &str,
+    ) -> Result<Option<Arc<SearchRecord>>, PgStacError> {
         let cache_key = SearchCacheKey::RegisteredHash(hash.to_string());
-        let cached = self.searches.as_ref().map(|c| c.get_with_epoch(&cache_key));
-        if let Some((Some(hit), _)) = cached {
+        if let Some(hit) = caches.and_then(|c| c.searches.get(&cache_key)) {
             return Ok(Some(hit));
         }
         let Some(found) = self.get_search(hash).await? else {
             return Ok(None);
         };
         let found = Arc::new(found);
-        if let (Some(cache), Some((_, epoch))) = (&self.searches, cached) {
-            cache.put_if_epoch(cache_key, found.clone(), epoch);
+        if let Some(c) = caches {
+            c.searches.put(cache_key, found.clone());
         }
         Ok(Some(found))
     }
@@ -1516,7 +1497,20 @@ impl PgStac {
         search_hash: &str,
         limits: SearchLimits,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
+        let caches = self.cache_snapshot();
+        self.items_for_geometry_in(caches.as_deref(), geometry, search_hash, limits)
+            .await
+    }
+
+    async fn items_for_geometry_in(
+        &self,
+        caches: Option<&CacheSet>,
+        geometry: &Value,
+        search_hash: &str,
+        limits: SearchLimits,
+    ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
         self.cached_items(
+            caches,
             || ItemCacheKey::for_registered(ItemCacheNamespace::RegisteredGeometry, search_hash, limits, None, &[], geometry),
             || self.with_client(async |client| {
                 let stmt = client
@@ -1554,7 +1548,20 @@ impl PgStac {
         search: &SearchRecord,
         limits: SearchLimits,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
+        let caches = self.cache_snapshot();
+        self.items_for_search_geometry_in(caches.as_deref(), geometry, search, limits)
+            .await
+    }
+
+    async fn items_for_search_geometry_in(
+        &self,
+        caches: Option<&CacheSet>,
+        geometry: &Value,
+        search: &SearchRecord,
+        limits: SearchLimits,
+    ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
         self.cached_items(
+            caches,
             || ItemCacheKey::for_compiled(ItemCacheNamespace::CompiledGeometry, search, limits, None, &[], geometry),
             || self.with_client(async |client| {
                 Ok(Arc::new(lean::reference_items_for_search(client, search, geometry, limits).await?))
@@ -1575,12 +1582,17 @@ impl PgStac {
         grid: Option<SampleGrid>,
         lookup: Lookup,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
+        if !self.use_lean(lookup).await {
+            return self.items_for_search_geometry(geometry, search, limits).await;
+        }
+        let caches = self.cache_snapshot();
+        let caches = caches.as_deref();
         self.items_for_pixels_with_fallback(
-            lookup,
+            caches,
             || ItemCacheKey::for_compiled(ItemCacheNamespace::CompiledPixels, search, limits, grid, assets, geometry),
             "read-only reference lookup",
-            || self.lean_items_for_record(geometry, search, limits, assets, grid),
-            || self.items_for_search_geometry(geometry, search, limits),
+            || self.lean_items_for_record(caches, geometry, search, limits, assets, grid),
+            || self.items_for_search_geometry_in(caches, geometry, search, limits),
         )
         .await
     }
@@ -1601,12 +1613,17 @@ impl PgStac {
         grid: Option<SampleGrid>,
         lookup: Lookup,
     ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
+        if !self.use_lean(lookup).await {
+            return self.items_for_geometry(geometry, search_hash, limits).await;
+        }
+        let caches = self.cache_snapshot();
+        let caches = caches.as_deref();
         self.items_for_pixels_with_fallback(
-            lookup,
+            caches,
             || ItemCacheKey::for_registered(ItemCacheNamespace::RegisteredPixels, search_hash, limits, grid, assets, geometry),
             "geojsonsearch",
-            || self.lean_items(geometry, search_hash, limits, assets, grid),
-            || self.items_for_geometry(geometry, search_hash, limits),
+            || self.lean_items(caches, geometry, search_hash, limits, assets, grid),
+            || self.items_for_geometry_in(caches, geometry, search_hash, limits),
         )
         .await
     }
@@ -1618,50 +1635,37 @@ impl PgStac {
     /// connection/timeout failures) fall back to the reference path for the current request
     /// without permanently latching `lean_checked = false`.
     async fn lean_checked(&self) -> bool {
-        if let Some(known) = self.lean_checked.get() {
-            return *known;
-        }
-        let probe = self.version().await;
-        match &probe {
-            Ok(version) => self.apply_lean_version_probe(Ok(version.as_str())),
-            Err(PgStacError::Shape(_)) => {
-                self.apply_lean_version_probe(Err(LeanProbeFailure::Shape))
-            }
-            Err(PgStacError::Db(e)) => match e.as_db_error() {
-                Some(db) => {
-                    self.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(db.code())))
-                }
-                None => self.apply_lean_version_probe(Err(LeanProbeFailure::Transient)),
-            },
-            Err(_) => self.apply_lean_version_probe(Err(LeanProbeFailure::Transient)),
-        }
+        self.lean_checked
+            .get_or_try_init(|| async {
+                let probe = self.version().await;
+                classify_lean_version_probe(match &probe {
+                    Ok(version) => Ok(version.as_str()),
+                    Err(PgStacError::Shape(_)) => Err(LeanProbeFailure::Shape),
+                    Err(PgStacError::Db(e)) => match e.as_db_error() {
+                        Some(db) => Err(LeanProbeFailure::SqlState(db.code())),
+                        None => Err(LeanProbeFailure::Transient),
+                    },
+                    Err(_) => Err(LeanProbeFailure::Transient),
+                })
+            })
+            .await
+            .copied()
+            .unwrap_or(false)
     }
 
-    fn apply_lean_version_probe(&self, result: Result<&str, LeanProbeFailure<'_>>) -> bool {
-        if let Some(known) = self.lean_checked.get() {
-            return *known;
-        }
-        let (checked, settled) = match result {
-            Ok(version) => (lean_checked_version(version), true),
-            // The database answered with an unexpected result shape: that will not change.
-            Err(LeanProbeFailure::Shape) => (false, true),
-            // Permanent missing-function / undefined-object / schema error: latch false.
-            Err(LeanProbeFailure::SqlState(code)) if lean_version_sql_state_is_permanent(code) => {
-                (false, true)
-            }
-            // Transient server or transport error (query_canceled, shutdown, deadlock, timeout,
-            // connection failure): fall back for this call and probe again next time.
-            Err(LeanProbeFailure::SqlState(_) | LeanProbeFailure::Transient) => (false, false),
-        };
-        if settled {
-            let _ = self.lean_checked.set(checked);
-        }
-        checked
+    #[cfg(test)]
+    async fn apply_lean_version_probe(&self, result: Result<&str, LeanProbeFailure<'_>>) -> bool {
+        self.lean_checked
+            .get_or_try_init(|| async { classify_lean_version_probe(result) })
+            .await
+            .copied()
+            .unwrap_or(false)
     }
 
     /// `None` when the lean lookup stands aside.
     async fn lean_items(
         &self,
+        caches: Option<&CacheSet>,
         geometry: &Value,
         search_hash: &str,
         limits: SearchLimits,
@@ -1669,14 +1673,16 @@ impl PgStac {
         grid: Option<SampleGrid>,
     ) -> Result<Option<Vec<MosaicItem>>, PgStacError> {
         // An unknown search is the reference path's error to raise.
-        let Some(search) = self.get_search_cached(search_hash).await? else {
+        let Some(search) = self.get_search_cached_in(caches, search_hash).await? else {
             return Ok(None);
         };
-        self.lean_items_for_record(geometry, &search, limits, assets, grid).await
+        self.lean_items_for_record(caches, geometry, &search, limits, assets, grid)
+            .await
     }
 
     async fn lean_items_for_record(
         &self,
+        caches: Option<&CacheSet>,
         geometry: &Value,
         search: &SearchRecord,
         limits: SearchLimits,
@@ -1690,13 +1696,12 @@ impl PgStac {
                 orderby: search.orderby.clone(),
                 canonical_search: canonical_json(&search.search),
             }));
-            let cached_plan = self.plans.as_ref().map(|c| c.get_with_epoch(&plan_key));
-            let plan = match cached_plan {
-                Some((Some(plan), _)) => plan,
-                other => {
+            let plan = match caches.and_then(|c| c.plans.get(&plan_key)) {
+                Some(plan) => plan,
+                None => {
                     let plan = Arc::new(lean::Plan::build(client, search).await?);
-                    if let (Some(cache), Some((_, epoch))) = (&self.plans, other) {
-                        cache.put_if_epoch(plan_key, plan.clone(), epoch);
+                    if let Some(c) = caches {
+                        c.plans.put(plan_key, plan.clone());
                     }
                     plan
                 }
@@ -1717,6 +1722,21 @@ enum LeanProbeFailure<'a> {
     Shape,
     SqlState(&'a tokio_postgres::error::SqlState),
     Transient,
+}
+
+fn classify_lean_version_probe(result: Result<&str, LeanProbeFailure<'_>>) -> Result<bool, ()> {
+    match result {
+        Ok(version) => Ok(lean_checked_version(version)),
+        // The database answered with an unexpected result shape: that will not change.
+        Err(LeanProbeFailure::Shape) => Ok(false),
+        // Permanent missing-function / undefined-object / schema error: latch false.
+        Err(LeanProbeFailure::SqlState(code)) if lean_version_sql_state_is_permanent(code) => {
+            Ok(false)
+        }
+        // Transient server or transport error (query_canceled, shutdown, deadlock, timeout,
+        // connection failure): fall back for this call and probe again next time.
+        Err(LeanProbeFailure::SqlState(_) | LeanProbeFailure::Transient) => Err(()),
+    }
 }
 
 /// Returns `true` for permanent PostgreSQL server errors (including `42501` insufficient
@@ -1823,14 +1843,21 @@ mod tests {
 
     #[test]
     fn ttl_cache_clear_and_len() {
-        let cache = TtlCache::<String, _, ()>::new(Duration::from_secs(60), 8).unwrap();
-        assert_eq!(cache.len(), 0);
-        cache.put("k1".into(), 1usize);
-        cache.put("k2".into(), 2usize);
-        assert_eq!(cache.len(), 2);
-        cache.clear();
-        assert_eq!(cache.len(), 0);
-        assert!(cache.get("k1").is_none());
+        let cfg = PgStacConfig::from_lookup(&|k| match k {
+            "PGHOST" => Some("127.0.0.1".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let pg = PgStac::new(cfg).unwrap();
+        let snap_a = pg.cache_snapshot().unwrap();
+        assert_eq!(snap_a.collections.len(), 0);
+        snap_a.collections.put("k1".into(), Arc::new(serde_json::json!(1)));
+        snap_a.collections.put("k2".into(), Arc::new(serde_json::json!(2)));
+        assert_eq!(pg.stats().cache_collections, 2);
+        pg.clear_caches();
+        assert_eq!(pg.stats().cache_collections, 0);
+        assert!(pg.cache_snapshot().unwrap().collections.get("k1").is_none());
     }
 
     #[test]
@@ -2054,16 +2081,12 @@ mod tests {
 
         // PgStac::new wires cache settings from PgStacConfig directly.
         let pg_enabled = PgStac::new(cfg).unwrap();
-        assert!(pg_enabled.items.is_some());
-        assert_eq!(pg_enabled.items.as_ref().unwrap().ttl, Duration::from_secs(12));
-        assert_eq!(pg_enabled.items.as_ref().unwrap().max_entries, 3);
+        let enabled_caches = pg_enabled.cache_snapshot().expect("caches should be enabled");
+        assert_eq!(enabled_caches.items.ttl, Duration::from_secs(12));
+        assert_eq!(enabled_caches.items.max_entries, 3);
 
         let pg_disabled = PgStac::new(disabled).unwrap();
-        assert!(pg_disabled.items.is_none());
-        assert!(pg_disabled.searches.is_none());
-        assert!(pg_disabled.collections.is_none());
-        assert!(pg_disabled.item_docs.is_none());
-        assert!(pg_disabled.plans.is_none());
+        assert!(pg_disabled.cache_snapshot().is_none());
     }
 
     #[test]
@@ -2407,63 +2430,66 @@ mod tests {
 
     #[tokio::test]
     async fn issue_1704_ttl_cache_epoch_gates_singleflight_and_direct_fills_across_clear() {
-        // 1. Singleflight path: pause loader A, clear(), run B on same key, release A last.
-        //    Post-clear callers and cache must see B, never stale A.
-        let cache =
-            Arc::new(TtlCache::<String, &'static str, ()>::new(Duration::from_secs(60), 16).unwrap());
+        let cfg = PgStacConfig::from_lookup(&|k| match k {
+            "PGHOST" => Some("127.0.0.1".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let pg = PgStac::new(cfg).unwrap();
+
+        // 1. Singleflight path: pause loader A on pre-clear snapshot, clear_caches(), run B on
+        //    post-clear snapshot, release A last. Fresh snapshot must see B, never stale A.
+        let snap_a = pg.cache_snapshot().unwrap();
         let a_started = Arc::new(tokio::sync::Notify::new());
         let release_a = Arc::new(tokio::sync::Notify::new());
 
-        let c_a = Arc::clone(&cache);
+        let c_a = Arc::clone(&snap_a);
         let s_a = Arc::clone(&a_started);
         let r_a = Arc::clone(&release_a);
         let task_a = tokio::spawn(async move {
-            c_a.get_or_try_init("k".into(), || {
-                let s = Arc::clone(&s_a);
-                let r = Arc::clone(&r_a);
-                async move {
-                    s.notify_one();
-                    r.notified().await;
-                    Ok("A")
-                }
-            })
-            .await
-            .unwrap()
+            c_a.collections
+                .get_or_try_init("k".into(), || {
+                    let s = Arc::clone(&s_a);
+                    let r = Arc::clone(&r_a);
+                    async move {
+                        s.notify_one();
+                        r.notified().await;
+                        Ok(Arc::new(serde_json::json!("A")))
+                    }
+                })
+                .await
+                .unwrap()
         });
 
         a_started.notified().await;
-        // Clear detaches A's in-flight slot and advances the epoch.
-        cache.clear();
+        // Swapping CacheSet isolates A's in-flight slot and publishes an empty fresh set.
+        pg.clear_caches();
+        let snap_b = pg.cache_snapshot().unwrap();
 
-        // Post-clear loader B must NOT coalesce onto A and must publish B.
-        let b_res = cache
-            .get_or_try_init("k".into(), || async { Ok("B") })
+        // Post-clear loader B must NOT coalesce onto A and must publish B into snap_b.
+        let b_res = snap_b
+            .collections
+            .get_or_try_init("k".into(), || async { Ok(Arc::new(serde_json::json!("B"))) })
             .await
             .unwrap();
-        assert_eq!(b_res, "B");
-        assert_eq!(cache.get("k"), Some("B"));
+        assert_eq!(*b_res, serde_json::json!("B"));
+        assert_eq!(snap_b.collections.get("k").as_deref(), Some(&serde_json::json!("B")));
 
-        // Release pre-clear loader A last: A completes for its own caller, but must NOT overwrite B.
+        // Release pre-clear loader A last: A completes for its own caller, but cannot overwrite B.
         release_a.notify_one();
-        assert_eq!(task_a.await.unwrap(), "A");
-        assert_eq!(cache.get("k"), Some("B"));
+        assert_eq!(*task_a.await.unwrap(), serde_json::json!("A"));
+        assert_eq!(snap_b.collections.get("k").as_deref(), Some(&serde_json::json!("B")));
 
-        // 2. Direct get_with_epoch -> await -> put_if_epoch fill path:
-        //    capture epoch for A, clear(), run B and put_if_epoch, release A last.
-        let (hit_a, epoch_a) = cache.get_with_epoch("direct");
-        assert!(hit_a.is_none());
-
-        cache.clear();
-
-        let (hit_b, epoch_b) = cache.get_with_epoch("direct");
-        assert!(hit_b.is_none());
-        assert_ne!(epoch_a, epoch_b);
-        assert!(cache.put_if_epoch("direct".into(), "B", epoch_b));
-        assert_eq!(cache.get("direct"), Some("B"));
-
-        // Pre-clear A attempts to publish with stale epoch_a: must be rejected.
-        assert!(!cache.put_if_epoch("direct".into(), "A", epoch_a));
-        assert_eq!(cache.get("direct"), Some("B"));
+        // 2. Direct fill path: hold snapshot A, clear_caches(), publish through A, verify fresh
+        //    snapshot B does not observe A's write.
+        let direct_a = pg.cache_snapshot().unwrap();
+        pg.clear_caches();
+        let direct_b = pg.cache_snapshot().unwrap();
+        direct_a
+            .collections
+            .put("direct".into(), Arc::new(serde_json::json!("A")));
+        assert!(direct_b.collections.get("direct").is_none());
     }
 
     #[test]
@@ -2475,8 +2501,9 @@ mod tests {
         .unwrap()
         .unwrap();
         let pg = PgStac::new(cfg).unwrap();
-        let searches = pg.searches.as_ref().unwrap();
-        let items = pg.items.as_ref().unwrap();
+        let caches = pg.cache_snapshot().unwrap();
+        let searches = &caches.searches;
+        let items = &caches.items;
 
         let rec_a = Arc::new(SearchRecord {
             hash: "compiled-hash".into(),
@@ -2601,7 +2628,8 @@ mod tests {
         .unwrap()
         .unwrap();
         let pg = PgStac::new(cfg).unwrap();
-        let items = pg.items.as_ref().unwrap();
+        let caches = pg.cache_snapshot().unwrap();
+        let items = &caches.items;
 
         let geom = serde_json::json!({
             "type": "Polygon",
@@ -2716,8 +2744,8 @@ mod tests {
         assert_eq!(items.get(&pix_where).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["p-col-b-1"]);
     }
 
-    #[test]
-    fn issue_1704_lean_checked_recovers_from_transient_sql_errors_and_latches_permanent() {
+    #[tokio::test]
+    async fn issue_1704_lean_checked_recovers_from_transient_sql_errors_and_latches_permanent() {
         use tokio_postgres::error::SqlState;
 
         let new_pg = || {
@@ -2743,14 +2771,14 @@ mod tests {
             SqlState::CONNECTION_FAILURE,
         ] {
             assert!(!lean_version_sql_state_is_permanent(&transient), "{transient:?}");
-            assert!(!pg.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&transient))));
+            assert!(!pg.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&transient))).await);
             assert_eq!(pg.lean_checked.get(), None, "{transient:?} must not latch lean_checked");
         }
-        assert!(!pg.apply_lean_version_probe(Err(LeanProbeFailure::Transient)));
+        assert!(!pg.apply_lean_version_probe(Err(LeanProbeFailure::Transient)).await);
         assert_eq!(pg.lean_checked.get(), None);
 
         // Once the transient failure clears, a valid pgSTAC version enables and latches lean path.
-        assert!(pg.apply_lean_version_probe(Ok("0.10.0")));
+        assert!(pg.apply_lean_version_probe(Ok("0.10.0")).await);
         assert_eq!(pg.lean_checked.get(), Some(&true));
 
         // 2. Permanent server errors (missing function/object/schema, insufficient privilege, etc.)
@@ -2765,19 +2793,19 @@ mod tests {
         ] {
             assert!(lean_version_sql_state_is_permanent(&permanent), "{permanent:?}");
             let pg_perm = new_pg();
-            assert!(!pg_perm.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&permanent))));
+            assert!(!pg_perm.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&permanent))).await);
             assert_eq!(
                 pg_perm.lean_checked.get(),
                 Some(&false),
                 "{permanent:?} must permanently latch lean_checked = false"
             );
             // Subsequent probe stays latched false.
-            assert!(!pg_perm.apply_lean_version_probe(Ok("0.10.0")));
+            assert!(!pg_perm.apply_lean_version_probe(Ok("0.10.0")).await);
         }
 
         // Shape error also latches false.
         let pg_shape = new_pg();
-        assert!(!pg_shape.apply_lean_version_probe(Err(LeanProbeFailure::Shape)));
+        assert!(!pg_shape.apply_lean_version_probe(Err(LeanProbeFailure::Shape)).await);
         assert_eq!(pg_shape.lean_checked.get(), Some(&false));
     }
 
@@ -3031,60 +3059,74 @@ mod tests {
 
     #[tokio::test]
     async fn ttl_cache_clear_detaches_inflight_and_blocks_stale_v1_publish_1663() {
-        let cache =
-            Arc::new(TtlCache::<String, String, PgStacError>::new(Duration::from_secs(60), 16).unwrap());
+        let cfg = PgStacConfig::from_lookup(&|k| match k {
+            "PGHOST" => Some("127.0.0.1".into()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        let pg = PgStac::new(cfg).unwrap();
+        let snap_v1 = pg.cache_snapshot().unwrap();
         let v1_started = Arc::new(tokio::sync::Notify::new());
         let v1_release = Arc::new(tokio::sync::Notify::new());
 
-        let c1 = Arc::clone(&cache);
+        let c1 = Arc::clone(&snap_v1);
         let s1 = Arc::clone(&v1_started);
         let r1 = Arc::clone(&v1_release);
         let h_v1 = tokio::spawn(async move {
-            c1.get_or_try_init_opt("k".into(), move || {
-                let s1 = Arc::clone(&s1);
-                let r1 = Arc::clone(&r1);
-                async move {
-                    s1.notify_one();
-                    r1.notified().await;
-                    Ok(Some("v1".to_string()))
-                }
-            })
-            .await
-            .unwrap()
+            c1.collections
+                .get_or_try_init_opt("k".into(), move || {
+                    let s1 = Arc::clone(&s1);
+                    let r1 = Arc::clone(&r1);
+                    async move {
+                        s1.notify_one();
+                        r1.notified().await;
+                        Ok(Some(Arc::new(serde_json::json!("v1"))))
+                    }
+                })
+                .await
+                .unwrap()
         });
 
         v1_started.notified().await;
         // Pre-clear follower enrolls on v1's flight.
-        let c_wait = Arc::clone(&cache);
+        let c_wait = Arc::clone(&snap_v1);
         let h_wait = tokio::spawn(async move {
             c_wait
-                .get_or_try_init_opt("k".into(), || async { Ok(Some("unexpected".to_string())) })
+                .collections
+                .get_or_try_init_opt("k".into(), || async {
+                    Ok(Some(Arc::new(serde_json::json!("unexpected"))))
+                })
                 .await
                 .unwrap()
         });
         tokio::task::yield_now().await;
 
-        // Clear detaches v1's flight; post-clear v2 must NOT join v1 and publishes v2.
-        cache.clear();
-        let v2 = cache
-            .get_or_try_init_opt("k".into(), || async { Ok(Some("v2".to_string())) })
+        // Swapping CacheSet isolates v1's flight; post-clear v2 must NOT join v1 and publishes v2.
+        pg.clear_caches();
+        let snap_v2 = pg.cache_snapshot().unwrap();
+        let v2 = snap_v2
+            .collections
+            .get_or_try_init_opt("k".into(), || async {
+                Ok(Some(Arc::new(serde_json::json!("v2"))))
+            })
             .await
             .unwrap();
-        assert_eq!(v2.as_deref(), Some("v2"));
+        assert_eq!(v2.as_deref(), Some(&serde_json::json!("v2")));
 
         // Release v1 last: both v1 and its pre-clear waiter receive v1 without hanging,
-        // and the cached value remains v2.
+        // and the post-clear CacheSet value remains v2.
         v1_release.notify_one();
-        assert_eq!(h_v1.await.unwrap().as_deref(), Some("v1"));
+        assert_eq!(h_v1.await.unwrap().as_deref(), Some(&serde_json::json!("v1")));
         assert_eq!(
             tokio::time::timeout(Duration::from_millis(200), h_wait)
                 .await
                 .expect("pre-clear waiter must wake")
                 .unwrap()
                 .as_deref(),
-            Some("v1")
+            Some(&serde_json::json!("v1"))
         );
-        assert_eq!(cache.get("k").as_deref(), Some("v2"));
+        assert_eq!(snap_v2.collections.get("k").as_deref(), Some(&serde_json::json!("v2")));
     }
 
     #[tokio::test]

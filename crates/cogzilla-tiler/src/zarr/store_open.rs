@@ -372,20 +372,19 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
         IcechunkRef::Snapshot(s) => s.clone(),
         _ => {
             let rkey = format!("{url}#ref:{}", ice_ref.cache_key_suffix());
-            if let Some(sid) = caches.refs.get_fresh(&rkey, backing.is_remote_store(), ttl) {
-                sid
-            } else {
-                let ref_epoch = caches.refs.clear_epoch();
-                let uncached = backing.uncached();
-                let sid = cogzilla_zarr::icechunk::resolve_snapshot_id(&uncached, ice_ref).await?;
-                caches.refs.insert_if_epoch(
-                    ref_epoch,
-                    rkey,
-                    sid.clone(),
+            caches
+                .refs
+                .get_or_try_resolve(
+                    &rkey,
+                    backing.is_remote_store(),
+                    ttl,
                     ice_ref.is_immutable(),
-                );
-                sid
-            }
+                    || async {
+                        let uncached = backing.uncached();
+                        cogzilla_zarr::icechunk::resolve_snapshot_id(&uncached, ice_ref).await
+                    },
+                )
+                .await?
         }
     };
 
@@ -414,10 +413,9 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
 
     // Serialize `config.yaml` probing with hierarchy publication under `lock_inflight(&hkey)` so
     // an older concurrent `config.yaml` fetch cannot overwrite a newer config after acquiring the
-    // lock. Restart if a clear lands while awaiting the inflight lock.
-    let (start_epoch, cfg_bytes, expected_revision, _guard) = loop {
+    // lock. Restart if a clear lands while probing `config.yaml`.
+    let (cfg_bytes, expected_revision, guard) = loop {
         let guard = caches.hierarchies.lock_inflight(&hkey).await;
-        let start_epoch = caches.hierarchies.clear_epoch();
         let (cfg_bytes, cfg_digest) = fetch_icechunk_config_bytes_and_digest(&backing).await?;
         let expected_revision = ZarrSourceRevision::Icechunk {
             snapshot_id: Arc::from(snapshot_id.as_str()),
@@ -438,8 +436,8 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
         }) {
             return Ok(hit);
         }
-        if caches.hierarchies.clear_epoch() == start_epoch {
-            break (start_epoch, cfg_bytes, expected_revision, guard);
+        if caches.hierarchies.clear_epoch() == guard.epoch() {
+            break (cfg_bytes, expected_revision, guard);
         }
     };
 
@@ -456,7 +454,7 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
     caches.metrics.stores_opened.fetch_add(1, Ordering::Relaxed);
     let stamp = caches.hierarchies.next_stamp();
     caches.hierarchies.insert_if_epoch(
-        start_epoch,
+        guard.epoch(),
         hkey.clone(),
         CachedZarrStore {
             hierarchy: Arc::clone(&hierarchy),
@@ -548,30 +546,18 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     Some(Ok(hit)) => return Ok(hit),
                     Some(Err(reval)) => {
                         reval.revalidate_refs().await;
-                        if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
-                            if entry.revision.root() != Some(cur_root)
-                                || !entry
-                                    .parquet_revalidator
-                                    .as_ref()
-                                    .is_some_and(|cur| Arc::ptr_eq(cur, &reval))
-                            {
-                                return None;
-                            }
-                            let revision = ZarrSourceRevision::ParquetRefs {
-                                root: cur_root.clone(),
-                                refs_generation: RefsGeneration(reval.refs_generation()),
-                            };
-                            if entry.revision != revision {
-                                entry.revision = revision.clone();
-                                entry.geo_cache = Arc::new(ZarrGeoCache::default());
-                            }
-                            caches.hierarchies.touch(entry);
-                            let out_store = match &entry.virtual_store {
-                                Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-                                None => adapter.clone(),
-                            };
-                            Some((out_store, Arc::clone(&entry.hierarchy), revision))
-                        }) {
+                        if let Some(hit) = caches.hierarchies.commit_revalidated_refs(
+                            url,
+                            cur_root,
+                            &reval,
+                            |entry| {
+                                let out_store = match &entry.virtual_store {
+                                    Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
+                                    None => adapter.clone(),
+                                };
+                                (out_store, Arc::clone(&entry.hierarchy), entry.revision.clone())
+                            },
+                        ) {
                             return Ok(hit);
                         }
                     }
@@ -678,21 +664,13 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     ))
                 })
             };
-            let (start_epoch, _guard) = loop {
-                if let Some(hit) = lookup_cached() {
-                    return Ok(hit);
-                }
-                let start_epoch = caches.hierarchies.clear_epoch();
-                let guard = caches.hierarchies.lock_inflight(url).await;
-                if let Some(hit) = lookup_cached() {
-                    return Ok(hit);
-                }
-                if caches.hierarchies.clear_epoch() != start_epoch {
-                    drop(guard);
-                    continue;
-                }
-                break (start_epoch, guard);
-            };
+            if let Some(hit) = lookup_cached() {
+                return Ok(hit);
+            }
+            let guard = caches.hierarchies.lock_inflight(url).await;
+            if let Some(hit) = lookup_cached() {
+                return Ok(hit);
+            }
 
             let mut remote_root: Option<ZarrRootRevision> = None;
             if *is_remote {
@@ -731,37 +709,19 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                 });
                 if let Some(reval) = parq_reval {
                     reval.revalidate_refs().await;
-                    if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
-                        if entry.revision.root() != Some(remote_root)
-                            || !entry
-                                .parquet_revalidator
-                                .as_ref()
-                                .is_some_and(|cur| Arc::ptr_eq(cur, &reval))
-                        {
-                            return None;
-                        }
-                        let revision = ZarrSourceRevision::ParquetRefs {
-                            root: remote_root.clone(),
-                            refs_generation: RefsGeneration(reval.refs_generation()),
-                        };
-                        if entry.revision != revision {
-                            entry.revision = revision.clone();
-                            #[cfg_attr(
-                                target_arch = "wasm32",
-                                allow(clippy::arc_with_non_send_sync)
-                            )]
-                            {
-                                entry.geo_cache = Arc::new(ZarrGeoCache::default());
-                            }
-                        }
-                        entry.fetched_at = Timestamp::now();
-                        caches.hierarchies.touch(entry);
-                        let out_store = match &entry.virtual_store {
-                            Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
-                            None => adapter.with_revision(&entry.revision),
-                        };
-                        Some((out_store, Arc::clone(&entry.hierarchy), revision))
-                    }) {
+                    if let Some(hit) = caches.hierarchies.commit_revalidated_refs(
+                        url,
+                        remote_root,
+                        &reval,
+                        |entry| {
+                            entry.fetched_at = Timestamp::now();
+                            let out_store = match &entry.virtual_store {
+                                Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
+                                None => adapter.with_revision(&entry.revision),
+                            };
+                            (out_store, Arc::clone(&entry.hierarchy), entry.revision.clone())
+                        },
+                    ) {
                         return Ok(hit);
                     }
                 } else if let Some(hit) = caches.hierarchies.get_mut_if(url, |entry| {
@@ -832,7 +792,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         .await =>
                 {
                     let backing_clone = adapter.clone();
-                    drop(_guard);
+                    drop(guard);
                     return Box::pin(open_icechunk_store(
                         store,
                         caches,
@@ -859,7 +819,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
             };
             let stamp = caches.hierarchies.next_stamp();
             caches.hierarchies.insert_if_epoch(
-                start_epoch,
+                guard.epoch(),
                 url.to_string(),
                 CachedZarrStore {
                     hierarchy: Arc::clone(&hierarchy),
