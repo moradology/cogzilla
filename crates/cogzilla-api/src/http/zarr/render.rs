@@ -19,12 +19,12 @@ use cogzilla_tiler::zarr::{
 #[cfg(test)]
 pub(super) use cogzilla_tiler::zarr::reproject_bbox_between_crs;
 use cogzilla_tiler::deps::tms::GeoBox;
-use cogzilla_tiler::{DatasetReader, RenderPath, RenderPlan, RenderStyle, TilerError, TilerOutputFormat};
+use cogzilla_tiler::{DatasetReader, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat};
 use cogzilla_tiler::deps::zarr::ZarrError;
 use http_body_util::Full;
 use hyper::{Response, header::HeaderValue};
 
-use crate::engine::TileEngine;
+use crate::engine::{EngineError, TileEngine};
 
 use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
 use super::metadata::require_tms;
@@ -34,78 +34,6 @@ use super::query::{
 };
 use crate::http::responses::{cached_binary_response, json_full_ok as json_ok};
 use super::ServerZarrReader;
-
-fn http_class_to_zarr_err(class: crate::http::HttpErrorClass, msg: String) -> ZarrError {
-    use crate::http::HttpErrorClass;
-    match class {
-        HttpErrorClass::NotFound => ZarrError::NotFound { key: msg },
-        HttpErrorClass::Forbidden => ZarrError::Forbidden(msg),
-        HttpErrorClass::UpstreamTimeout => ZarrError::UpstreamTimeout {
-            key: String::new(),
-            detail: msg,
-        },
-        HttpErrorClass::NotImplemented => ZarrError::UnsupportedOperation { detail: msg },
-        HttpErrorClass::UpstreamFault | HttpErrorClass::Internal => ZarrError::UpstreamError {
-            key: String::new(),
-            detail: msg,
-        },
-        HttpErrorClass::ClientFault | HttpErrorClass::PayloadTooLarge => {
-            ZarrError::InvalidSelection { detail: msg }
-        }
-    }
-}
-
-fn io_err_to_zarr_err(io_e: &cogzilla_tiler::deps::io::IoError) -> ZarrError {
-    let msg = io_e.to_string();
-    if let cogzilla_tiler::deps::io::IoError::HttpStatus { status: status @ (401 | 403), .. } =
-        io_e.root()
-    {
-        return ZarrError::UpstreamRefused { key: msg, status: *status };
-    }
-    http_class_to_zarr_err(crate::http::responses::classify_io_error(io_e), msg)
-}
-
-fn tiler_err_to_zarr_err_ref(err: &TilerError) -> ZarrError {
-    match err {
-        TilerError::Shared(inner) => tiler_err_to_zarr_err_ref(inner),
-        TilerError::Zarr(ZarrError::UpstreamRefused { key, status }) => ZarrError::UpstreamRefused {
-            key: key.clone(),
-            status: *status,
-        },
-        TilerError::Zarr(z) => {
-            http_class_to_zarr_err(crate::http::zarr::classify_zarr_error(z), z.to_string())
-        }
-        TilerError::NotFound(msg)
-        | TilerError::NotImplemented(msg)
-        | TilerError::BadGateway(msg)
-        | TilerError::RequestTimeout(msg)
-        | TilerError::BadRequest(msg)
-        | TilerError::PayloadTooLarge(msg) => {
-            http_class_to_zarr_err(crate::http::HttpErrorClass::from_kind(err.kind()), msg.clone())
-        }
-        TilerError::Io(io_e) => io_err_to_zarr_err(io_e),
-        TilerError::Proj(e) => ZarrError::UnsupportedCrs {
-            crs: String::new(),
-            detail: e.to_string(),
-        },
-        TilerError::Tms(e @ cogzilla_tiler::deps::tms::TmsError::UnknownTileMatrixSet(_)) => {
-            ZarrError::NotFound { key: e.to_string() }
-        }
-        TilerError::Tms(e) => ZarrError::InvalidSelection { detail: e.to_string() },
-        other => ZarrError::InvalidSelection { detail: other.to_string() },
-    }
-}
-
-pub(super) fn tiler_err_to_zarr_err(err: TilerError) -> ZarrError {
-    match err {
-        TilerError::Zarr(z) => z,
-        TilerError::Shared(inner) => match Arc::try_unwrap(inner) {
-            Ok(owned) => tiler_err_to_zarr_err(owned),
-            Err(shared) => tiler_err_to_zarr_err_ref(&shared),
-        },
-        other => tiler_err_to_zarr_err_ref(&other),
-    }
-}
 
 pub(super) async fn resolve_zarr_auto_rescale(
     engine: &TileEngine,
@@ -239,16 +167,16 @@ pub(super) async fn render_zarr_via_reader(
     q: &ZarrQuery,
     fmt: OutputFormat,
     content_type: &'static str,
-) -> Result<Bytes, ZarrError> {
+) -> Result<Bytes, EngineError> {
     let ZarrRenderGrid { dst_crs, dst_bounds, dst_epsg, out_w, out_h } = *grid;
     let (opts, spec) = (q.to_render_opts(), zarr_render_spec_from_query(q)?);
     if fmt == OutputFormat::RawF32 && content_type == "application/octet-stream" {
-        return reader.render_raw_f32(dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, &opts, spec).await;
+        return Ok(reader.render_raw_f32(dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, &opts, spec).await?);
     }
     let out = if poly_mask.is_none() && let Some(plan) = try_zarr_plan(reader, &opts, &spec, fmt, dst_epsg) {
         let geobox = GeoBox::from_bbox(dst_bounds, dst_crs.clone(), out_w, out_h)
             .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
-        reader.render(&geobox, &plan).await.map_err(tiler_err_to_zarr_err)?
+        reader.render(&geobox, &plan).await?
     } else {
         reader.render_rect(dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, &opts, &spec, fmt, content_type).await?
     };
@@ -287,7 +215,7 @@ pub(super) async fn handle_tile(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     req: &ZarrTileReq<'_>,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, EngineError> {
     let ZarrTileReq { path, tms_id, zs, xs, ys, raw_query, if_none_match } = *req;
     let tms = require_tms(tms_id)?;
     let (Some(z), Some(x), Some((y, scale_opt, ext_opt))) =
@@ -295,13 +223,15 @@ pub(super) async fn handle_tile(
     else {
         return Err(ZarrError::InvalidSelection {
             detail: format!("invalid tile coordinate z={zs} x={xs} y={ys}"),
-        });
+        }
+        .into());
     };
 
     let Some(matrix) = tms.matrix(z) else {
         return Err(ZarrError::NotFound {
             key: format!("tile {z}/{x}/{y} is out of matrix bounds for {tms_id}"),
-        });
+        }
+        .into());
     };
 
     let tile_size = resolve_zarr_tile_size(q, tms_id, matrix.tile_width, scale_opt)?;
@@ -323,12 +253,14 @@ pub(super) async fn handle_tile(
                 "buffered tile size {out_dim} (tile_size={tile_size}, buffer={}) exceeds maximum ({max_buffered}) for {tms_id}",
                 q.common.buffer
             ),
-        });
+        }
+        .into());
     }
     let Some(tile_bounds) = tms.tile_bounds(z, x, y, q.common.buffer, tile_size) else {
         return Err(ZarrError::NotFound {
             key: format!("tile {z}/{x}/{y} is out of matrix bounds for {tms_id}"),
-        });
+        }
+        .into());
     };
     let dst_crs = tms.crs_model().map_err(|e| ZarrError::UnsupportedCrs {
         crs: tms_id.to_string(),
@@ -410,7 +342,7 @@ pub(super) async fn handle_tile(
                 let out = if tile_size != 256 && let Some(plan) = try_zarr_plan(&reader, &opts, &spec, fmt, tms.epsg) {
                     let geobox = GeoBox::from_bbox(tile_bounds, dst_crs.clone(), out_dim, out_dim)
                         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
-                    reader.render(&geobox, &plan).await.map_err(tiler_err_to_zarr_err)?
+                    reader.render(&geobox, &plan).await?
                 } else {
                     reader.render_tile_raster(
                         tms_id, tms.epsg, TileCoord { z, x, y }, &dst_crs, tile_bounds,
@@ -425,17 +357,13 @@ pub(super) async fn handle_tile(
         .await;
 
     engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
-    match rendered {
-        Ok(mut cached) => {
-            if revision.is_chunk_immutable() {
-                cached.etag = Some(crate::tile_cache::compute_tile_etag(Some(&rev_key), &cached.bytes));
-            }
-            let mut resp = zarr_binary_ok(cached.bytes, cached.content_type, cached.etag, None, if_none_match);
-            crate::http::responses::attach_geo_headers(&mut resp, tile_bounds, Some(tms.epsg), tms_id == "WorldCRS84Quad");
-            Ok(resp)
-        }
-        Err(e) => Ok(crate::http::responses::error_to_full_http_response(&e)),
+    let mut cached = rendered?;
+    if revision.is_chunk_immutable() {
+        cached.etag = Some(crate::tile_cache::compute_tile_etag(Some(&rev_key), &cached.bytes));
     }
+    let mut resp = zarr_binary_ok(cached.bytes, cached.content_type, cached.etag, None, if_none_match);
+    crate::http::responses::attach_geo_headers(&mut resp, tile_bounds, Some(tms.epsg), tms_id == "WorldCRS84Quad");
+    Ok(resp)
 }
 
 pub(super) async fn handle_get_contours(
@@ -443,7 +371,7 @@ pub(super) async fn handle_get_contours(
     q: &ZarrQuery,
     raw_query: &str,
     if_none_match: Option<&str>,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, EngineError> {
     q.validate_single_band_bidx()?;
     let contour_spec = zarr_contour_spec(q)?;
     let reader = open_zarr_reader(engine, q, true, true).await?;
@@ -505,7 +433,7 @@ pub(super) async fn handle_get_contours(
         return_mask: q.common.return_mask, buffer_px: 0, custom_colormap: None, color_formula: None,
         ortho: Default::default(),
     };
-    let out = reader.render_vector_in_crs(&geobox, &plan, &geobox.crs).await.map_err(tiler_err_to_zarr_err)?;
+    let out = reader.render_vector_in_crs(&geobox, &plan, &geobox.crs).await?;
     debug_assert_ne!(out.path, RenderPath::Generic);
 
     let etag_key = format!("zarr:contours:{out_w}x{out_h}?{raw_query}#{}", reader.asset.revision.stable_etag_token());
@@ -565,7 +493,7 @@ async fn handle_rect_common(
     meta: &RectReqMeta<'_>,
     target: Option<(CrsModel, u16, [f64; 4])>,
     dims: Option<(u32, u32)>,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, EngineError> {
     let RectReqMeta { ext, raw_query, if_none_match, etag_prefix } = *meta;
     q.validate_single_band_bidx()?;
     let _spec = zarr_render_spec_from_query(q)?;
@@ -651,7 +579,7 @@ pub(super) async fn handle_preview(
     ext: Option<&str>,
     raw_query: &str,
     if_none_match: Option<&str>,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, EngineError> {
     handle_rect_common(engine, q, &RectReqMeta { ext, raw_query, if_none_match, etag_prefix: "zarr:preview" }, None, dims).await
 }
 
@@ -663,7 +591,7 @@ pub(super) async fn handle_bbox(
     ext: Option<&str>,
     raw_query: &str,
     if_none_match: Option<&str>,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, EngineError> {
     let target = resolve_zarr_bbox_request(bbox_str, q.coord_crs, q.dst_crs)?;
     let prefix = format!("zarr:bbox:{bbox_str}");
     handle_rect_common(engine, q, &RectReqMeta { ext, raw_query, if_none_match, etag_prefix: &prefix }, Some(target), dims).await
@@ -673,186 +601,8 @@ pub(super) async fn handle_bbox(
 mod tests {
     use super::super::test_fixtures::{make_temp_dir, parse_zarr_q, write_geo_zarr_v3};
     use super::*;
-    use cogzilla_tiler::deps::io::IoError;
-    use cogzilla_tiler::deps::proj::ProjError;
-    use cogzilla_tiler::deps::tms::TmsError;
     use http_body_util::BodyExt;
     use hyper::StatusCode;
-
-    #[test]
-    fn io_err_to_zarr_err_maps_every_http_class() {
-        assert!(matches!(
-            io_err_to_zarr_err(&IoError::HttpStatus {
-                url: "https://example.invalid/missing".into(),
-                status: 404,
-            }),
-            ZarrError::NotFound { .. }
-        ));
-        assert!(matches!(
-            io_err_to_zarr_err(&IoError::HttpStatus {
-                url: "https://example.invalid/a".into(),
-                status: 403,
-            }),
-            ZarrError::UpstreamRefused { status: 403, .. }
-        ));
-        assert!(matches!(
-            io_err_to_zarr_err(&IoError::Forbidden("blocked host".into())),
-            ZarrError::Forbidden(_)
-        ));
-        assert!(matches!(
-            io_err_to_zarr_err(&IoError::HttpStatus {
-                url: "https://example.invalid/a".into(),
-                status: 504,
-            }),
-            ZarrError::UpstreamTimeout { .. }
-        ));
-        assert!(matches!(
-            io_err_to_zarr_err(&IoError::Unsupported("not implemented".into())),
-            ZarrError::UnsupportedOperation { .. }
-        ));
-        assert!(matches!(
-            io_err_to_zarr_err(&IoError::HttpStatus {
-                url: "https://example.invalid/a".into(),
-                status: 502,
-            }),
-            ZarrError::UpstreamError { .. }
-        ));
-        assert!(matches!(
-            io_err_to_zarr_err(&IoError::InvalidUri("bad://url".into())),
-            ZarrError::InvalidSelection { .. }
-        ));
-    }
-
-    #[test]
-    fn tiler_err_to_zarr_err_covers_owned_shared_and_variant_mappings() {
-        // Direct owned ZarrError passes through unchanged.
-        let direct = tiler_err_to_zarr_err(TilerError::Zarr(ZarrError::UnsupportedRank(1)));
-        assert!(matches!(direct, ZarrError::UnsupportedRank(1)));
-
-        // Single-owner Shared unwraps to the exact inner ZarrError.
-        let single_shared = tiler_err_to_zarr_err(TilerError::Shared(Arc::new(
-            TilerError::Zarr(ZarrError::UnsupportedRank(5)),
-        )));
-        assert!(matches!(single_shared, ZarrError::UnsupportedRank(5)));
-
-        // Multi-owner Shared takes tiler_err_to_zarr_err_ref and reclassifies ZarrError variants.
-        type ZarrPred = fn(&ZarrError) -> bool;
-        let zarr_cases: Vec<(ZarrError, ZarrPred)> = vec![
-            (
-                ZarrError::NotFound { key: "k".into() },
-                |e| matches!(e, ZarrError::NotFound { .. }),
-            ),
-            (
-                ZarrError::UpstreamRefused { key: "k".into(), status: 401 },
-                |e| matches!(e, ZarrError::UpstreamRefused { status: 401, .. }),
-            ),
-            (
-                ZarrError::Forbidden("no".into()),
-                |e| matches!(e, ZarrError::Forbidden(_)),
-            ),
-            (
-                ZarrError::UpstreamTimeout { key: "k".into(), detail: "t".into() },
-                |e| matches!(e, ZarrError::UpstreamTimeout { .. }),
-            ),
-            (
-                ZarrError::UnsupportedOperation { detail: "u".into() },
-                |e| matches!(e, ZarrError::UnsupportedOperation { .. }),
-            ),
-            (
-                ZarrError::MissingChunk { chunk_key: "c/0".into() },
-                |e| matches!(e, ZarrError::UpstreamError { .. }),
-            ),
-            (
-                ZarrError::InvalidSelection { detail: "bad".into() },
-                |e| matches!(e, ZarrError::InvalidSelection { .. }),
-            ),
-        ];
-        for (ze, pred) in zarr_cases {
-            let shared = Arc::new(TilerError::Zarr(ze));
-            let _keep_alive = Arc::clone(&shared);
-            let mapped = tiler_err_to_zarr_err(TilerError::Shared(shared));
-            assert!(pred(&mapped), "unexpected mapped error: {mapped:?}");
-        }
-
-        // Non-Zarr TilerError variants.
-        assert!(matches!(
-            tiler_err_to_zarr_err(TilerError::NotFound("tile".into())),
-            ZarrError::NotFound { .. }
-        ));
-        assert!(matches!(
-            tiler_err_to_zarr_err(TilerError::NotImplemented("op".into())),
-            ZarrError::UnsupportedOperation { .. }
-        ));
-        assert!(matches!(
-            tiler_err_to_zarr_err(TilerError::BadGateway("gw".into())),
-            ZarrError::UpstreamError { .. }
-        ));
-        assert!(matches!(
-            tiler_err_to_zarr_err(TilerError::RequestTimeout("to".into())),
-            ZarrError::UpstreamTimeout { .. }
-        ));
-        assert!(matches!(
-            tiler_err_to_zarr_err(TilerError::BadRequest("br".into())),
-            ZarrError::InvalidSelection { .. }
-        ));
-        assert!(matches!(
-            tiler_err_to_zarr_err(TilerError::PayloadTooLarge("big".into())),
-            ZarrError::InvalidSelection { .. }
-        ));
-        assert!(matches!(
-            tiler_err_to_zarr_err(TilerError::Proj(ProjError::UnsupportedCrs {
-                reason: "unknown".into(),
-                projected: Some(9999),
-                geographic: None,
-                coord_trans: None,
-            })),
-            ZarrError::UnsupportedCrs { .. }
-        ));
-        assert!(matches!(
-            tiler_err_to_zarr_err(TilerError::Tms(TmsError::UnknownTileMatrixSet("Bogus".into()))),
-            ZarrError::NotFound { .. }
-        ));
-        assert!(matches!(
-            tiler_err_to_zarr_err(TilerError::Tms(TmsError::InvalidGeoBox("bad".into()))),
-            ZarrError::InvalidSelection { ref detail }
-                if detail == &TmsError::InvalidGeoBox("bad".into()).to_string()
-        ));
-        assert!(matches!(
-            tiler_err_to_zarr_err(TilerError::Io(IoError::HttpStatus {
-                url: "https://example.invalid/missing".into(),
-                status: 404,
-            })),
-            ZarrError::NotFound { .. }
-        ));
-
-        // WorkError::Busy ownership contrast: owned preserves 503 + Retry-After,
-        // multiply-owned Shared collapses through Internal -> 502 without Retry-After.
-        let busy = || cogzilla_tiler::deps::raster::WorkError::Busy {
-            needed: 128,
-            available: 64,
-            limit: 256,
-        };
-        let owned_resp = crate::http::zarr::zarr_error_to_response(&tiler_err_to_zarr_err(
-            TilerError::Zarr(ZarrError::Work(busy())),
-        ));
-        assert_eq!(owned_resp.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(owned_resp.headers().get(hyper::header::RETRY_AFTER).unwrap(), "1");
-
-        let shared_busy = Arc::new(TilerError::Zarr(ZarrError::Work(busy())));
-        let _keep_alive = Arc::clone(&shared_busy);
-        let shared_resp = crate::http::zarr::zarr_error_to_response(&tiler_err_to_zarr_err(
-            TilerError::Shared(shared_busy),
-        ));
-        assert_eq!(shared_resp.status(), hyper::StatusCode::BAD_GATEWAY);
-        assert!(shared_resp.headers().get(hyper::header::RETRY_AFTER).is_none());
-
-        let direct_work_resp =
-            crate::http::zarr::zarr_error_to_response(&tiler_err_to_zarr_err(TilerError::Work(
-                busy(),
-            )));
-        assert_eq!(direct_work_resp.status(), hyper::StatusCode::BAD_REQUEST);
-        assert!(direct_work_resp.headers().get(hyper::header::RETRY_AFTER).is_none());
-    }
 
     #[test]
     fn resolve_zarr_tile_size_handles_scale_explicit_default_and_bounds() {
@@ -1016,7 +766,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err_tms, ZarrError::InvalidSelection { .. }));
+        assert!(matches!(err_tms, EngineError::Zarr(ZarrError::InvalidSelection { .. })));
 
         let err_coord = handle_tile(
             &engine,
@@ -1033,7 +783,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err_coord, ZarrError::InvalidSelection { .. }));
+        assert!(matches!(err_coord, EngineError::Zarr(ZarrError::InvalidSelection { .. })));
 
         let err_zoom = handle_tile(
             &engine,
@@ -1050,7 +800,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err_zoom, ZarrError::NotFound { .. }));
+        assert!(matches!(err_zoom, EngineError::Zarr(ZarrError::NotFound { .. })));
 
         let q_multi_bidx = parse_zarr_q("url=file:///nonexistent.zarr&bidx=1&bidx=2");
         let err_bidx = handle_tile(
@@ -1068,13 +818,13 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err_bidx, ZarrError::InvalidSelection { .. }));
+        assert!(matches!(err_bidx, EngineError::Zarr(ZarrError::InvalidSelection { .. })));
 
         // handle_bbox rejects malformed bbox string before opening store.
         let err_bbox = handle_bbox(&engine, &q_ok, "1,2,3", None, Some("png"), "", None)
             .await
             .unwrap_err();
-        assert!(matches!(err_bbox, ZarrError::InvalidSelection { .. }));
+        assert!(matches!(err_bbox, EngineError::Zarr(ZarrError::InvalidSelection { .. })));
     }
 
     #[tokio::test]
