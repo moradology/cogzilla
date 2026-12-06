@@ -823,6 +823,45 @@ impl ThreadCodecState {
             return Err(CodecError::Zstd(rc));
         }
     }
+    #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
+    fn decompress_zstd_limited_vec(
+        &mut self,
+        src: &[u8],
+        max_out_bytes: usize,
+    ) -> Result<Vec<u8>, CodecError> {
+        if max_out_bytes == 0 {
+            return Err(CodecError::ZstdHeader("zstd payload exceeds 0 B limit"));
+        }
+        validate_zstd_header(src, max_out_bytes)?;
+        // SAFETY: `validate_zstd_header` checked `src.len() >= 4` and a valid non-error header.
+        let content_size =
+            unsafe { zstd_sys::ZSTD_getFrameContentSize(src.as_ptr().cast(), src.len()) };
+        let initial_cap = if content_size != zstd_sys::ZSTD_CONTENTSIZE_UNKNOWN as u64 {
+            let sz = usize::try_from(content_size).unwrap_or(max_out_bytes).min(max_out_bytes);
+            let ratio_cap = src
+                .len()
+                .saturating_mul(16)
+                .clamp(4096usize.min(max_out_bytes), max_out_bytes);
+            sz.min(ratio_cap).max(1)
+        } else {
+            src.len()
+                .saturating_mul(8)
+                .clamp(4096usize.min(max_out_bytes), max_out_bytes)
+        };
+        self.decompress_zstd_capped_vec(src, max_out_bytes, initial_cap)
+    }
+
+    #[cfg(all(
+        feature = "lerc",
+        not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))
+    ))]
+    fn decompress_zstd_limited_vec(
+        &mut self,
+        src: &[u8],
+        max_out_bytes: usize,
+    ) -> Result<Vec<u8>, CodecError> {
+        decompress_zstd_limited(src, max_out_bytes)
+    }
 }
 
 struct ScratchShrinkGuard<'a>(&'a mut ThreadCodecState);
@@ -1193,28 +1232,9 @@ pub fn brotli_to_vec(_src: &[u8], _max_bytes: usize) -> Result<Vec<u8>, CodecErr
 /// when the frame header omits `content_size` (`ZSTD_CONTENTSIZE_UNKNOWN`).
 #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
 pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    if max_out_bytes == 0 {
-        return Err(CodecError::ZstdHeader("zstd payload exceeds 0 B limit"));
-    }
-    validate_zstd_header(src, max_out_bytes)?;
-    // SAFETY: `validate_zstd_header` checked `src.len() >= 4` and non-error header.
-    let content_size =
-        unsafe { zstd_sys::ZSTD_getFrameContentSize(src.as_ptr().cast(), src.len()) };
-    if content_size != zstd_sys::ZSTD_CONTENTSIZE_UNKNOWN as u64 {
-        let exact = usize::try_from(content_size).unwrap_or(max_out_bytes).min(max_out_bytes);
-        let cap = exact.max(1);
-        let mut dst = vec![0u8; cap];
-        let n = zstd_into(src, &mut dst)?;
-        dst.truncate(n);
-        return Ok(dst);
-    }
-    let cap = src
-        .len()
-        .saturating_mul(8)
-        .clamp(4096usize.min(max_out_bytes), max_out_bytes);
     CODEC_STATE.with(|cell| {
         cell.borrow_mut()
-            .decompress_zstd_capped_vec(src, max_out_bytes, cap)
+            .decompress_zstd_limited_vec(src, max_out_bytes)
     })
 }
 
@@ -2264,43 +2284,7 @@ fn decode_tile_rows_exact_impl(
                     }
                     Compression::LercZstd => {
                         let max_cap = expected_bytes.saturating_mul(2).clamp(65_536, MAX_DECODED_TILE_BYTES);
-                        #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
-                        let out = {
-                            // SAFETY: `compressed` is valid for `compressed.len()` readable bytes.
-                            let content_sz = unsafe {
-                                zstd_sys::ZSTD_getFrameContentSize(
-                                    compressed.as_ptr().cast(),
-                                    compressed.len(),
-                                )
-                            };
-                            if content_sz == zstd_sys::ZSTD_CONTENTSIZE_ERROR as u64 {
-                                return Err(CodecError::Lerc(
-                                    "invalid LERC_ZSTD frame header".into(),
-                                ));
-                            }
-                            let cap = if content_sz != zstd_sys::ZSTD_CONTENTSIZE_UNKNOWN as u64 {
-                                let sz = content_sz as usize;
-                                if sz > max_cap {
-                                    return Err(CodecError::Lerc(
-                                        "LERC_ZSTD payload exceeds tile size cap".into(),
-                                    ));
-                                }
-                                let ratio_cap = compressed
-                                    .len()
-                                    .saturating_mul(16)
-                                    .clamp(4096usize.min(max_cap), max_cap);
-                                sz.min(ratio_cap).max(1)
-                            } else {
-                                compressed
-                                    .len()
-                                    .saturating_mul(8)
-                                    .clamp(65_536usize.min(max_cap), max_cap)
-                            };
-                            st.decompress_zstd_capped_vec(compressed, max_cap, cap)?
-                        };
-                        #[cfg(not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32"))))]
-                        let out = decompress_zstd_limited(compressed, max_cap)?;
-                        Some(out)
+                        Some(st.decompress_zstd_limited_vec(compressed, max_cap)?)
                     }
                     _ => None,
                 };
