@@ -29,7 +29,7 @@
 //!   (`Retry-After: 1`) instead of queueing into multi-second latency collapse or Tokio worker
 //!   starvation.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -243,6 +243,12 @@ impl Slots {
     }
 }
 
+#[derive(Debug)]
+struct LimitAdjustments {
+    last_inc_ms: i64,
+    last_dec_ms: i64,
+}
+
 /// Cache-line-aligned per-class AIMD state to eliminate cross-class false sharing under load.
 #[repr(align(64))]
 #[derive(Debug)]
@@ -255,8 +261,7 @@ struct ClassWindow {
     /// Requests allowed to wait on origins beyond `limit`, per idle slot (see [`Self::admits`]).
     extra_waiting: usize,
     target_us: u64,
-    last_inc_ms: AtomicI64,
-    last_dec_ms: AtomicI64,
+    adjustments: Mutex<LimitAdjustments>,
     last_activity_ms: AtomicI64,
     /// Single-atomic packed `(total: u32, slow: u32)` rolling sample window for outlier-resistant
     /// multiplicative decrease. Rolls by sample count (every 20 completions, or on idle > 1 s /
@@ -281,8 +286,7 @@ impl ClassWindow {
             max_limit,
             extra_waiting: EXTRA_WAITING_PER_IDLE_SLOT,
             target_us: target_ms.max(1) * 1000,
-            last_inc_ms: AtomicI64::new(-1000),
-            last_dec_ms: AtomicI64::new(-1000),
+            adjustments: Mutex::new(LimitAdjustments { last_inc_ms: -1000, last_dec_ms: -1000 }),
             last_activity_ms: AtomicI64::new(0),
             stats_window: AtomicU64::new(0),
             idle_recovery_interval_ms: DEFAULT_IDLE_RECOVERY_INTERVAL_MS,
@@ -399,11 +403,20 @@ impl ClassWindow {
         self.local_work.observe(&HTTP_DURATION_US_BOUNDS, work_us);
     }
 
+    fn adjustments(&self) -> std::sync::MutexGuard<'_, LimitAdjustments> {
+        self.adjustments.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn maybe_recover_idle(&self, epoch: Instant) {
         if self.limit.load(Ordering::Relaxed) >= self.initial_limit {
             return;
         }
         if self.slots.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let _writer = self.adjustments();
+        let cur = self.limit.load(Ordering::Relaxed);
+        if cur >= self.initial_limit {
             return;
         }
         let now_ms = epoch.elapsed().as_millis() as i64;
@@ -425,77 +438,37 @@ impl ClassWindow {
         {
             let step_size = (self.initial_limit.saturating_sub(self.min_limit) / 4).max(2);
             let delta = step_size.saturating_mul(steps);
-            self.cas_update_limit(|cur| {
-                if cur >= self.initial_limit {
-                    return None;
-                }
-                let next = cur.saturating_add(delta).min(self.initial_limit);
-                (next != cur).then_some(next)
-            });
+            self.limit.store(cur.saturating_add(delta).min(self.initial_limit), Ordering::Relaxed);
         }
     }
 
     fn increase_limit(&self, epoch: Instant, prev_in_flight: usize) {
-        let lim = self.limit.load(Ordering::Relaxed);
-        let recovering_baseline = lim < self.initial_limit;
-        let probing_under_load = prev_in_flight >= lim / 2 && lim < self.max_limit;
-        if recovering_baseline || probing_under_load {
-            let now_ms = epoch.elapsed().as_millis() as i64;
-            // Do not increase immediately after a recent multiplicative decrease.
-            let last_dec = self.last_dec_ms.load(Ordering::Relaxed);
-            let prev_inc = self.last_inc_ms.load(Ordering::Relaxed);
-            if now_ms - last_dec >= 100
-                && now_ms - prev_inc >= 50
-                && self
-                    .last_inc_ms
-                    .compare_exchange(prev_inc, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-                    .is_ok()
-            {
-                // True additive increase (+2 per 50 ms window): recovers back up to
-                // `initial_limit` once overload subsides, or probes up to `max_limit`
-                // under >=50% load.
-                self.cas_update_limit(|cur| {
-                    let cap = if prev_in_flight >= cur / 2 && cur < self.max_limit {
-                        self.max_limit
-                    } else if cur < self.initial_limit {
-                        self.initial_limit
-                    } else {
-                        return None;
-                    };
-                    let next = cur.saturating_add(2).min(cap);
-                    (next != cur).then_some(next)
-                });
-            }
+        let cur = self.limit.load(Ordering::Relaxed);
+        let cap = if prev_in_flight >= cur / 2 { self.max_limit } else { self.initial_limit };
+        if cur >= cap {
+            return;
+        }
+        let mut adjustments = self.adjustments();
+        let now_ms = epoch.elapsed().as_millis() as i64;
+        if now_ms - adjustments.last_dec_ms < 100 || now_ms - adjustments.last_inc_ms < 50 {
+            return;
+        }
+        let cur = self.limit.load(Ordering::Relaxed);
+        let cap = if prev_in_flight >= cur / 2 { self.max_limit } else { self.initial_limit };
+        if cur < cap {
+            adjustments.last_inc_ms = now_ms;
+            self.limit.store(cur.saturating_add(2).min(cap), Ordering::Relaxed);
         }
     }
 
     fn decrease_limit(&self, epoch: Instant) {
+        let mut adjustments = self.adjustments();
         let now_ms = epoch.elapsed().as_millis() as i64;
         self.last_activity_ms.store(now_ms, Ordering::Release);
-        let prev = self.last_dec_ms.load(Ordering::Relaxed);
-        if now_ms - prev >= 100
-            && self
-                .last_dec_ms
-                .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            self.cas_update_limit(|cur| {
-                let next = ((cur as f64 * 0.85) as usize).max(self.min_limit);
-                (next != cur).then_some(next)
-            });
-        }
-    }
-
-    fn cas_update_limit(&self, f: impl Fn(usize) -> Option<usize>) {
-        let mut cur = self.limit.load(Ordering::Acquire);
-        while let Some(next) = f(cur) {
-            match self
-                .limit
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
+        if now_ms - adjustments.last_dec_ms >= 100 {
+            adjustments.last_dec_ms = now_ms;
+            let cur = self.limit.load(Ordering::Relaxed);
+            self.limit.store(((cur as f64 * 0.85) as usize).max(self.min_limit), Ordering::Relaxed);
         }
     }
 
@@ -566,13 +539,14 @@ pub(crate) struct OwnedAimdPermit {
     class: WorkloadClass,
     started: Instant,
     record_rtt: bool,
+    reached_eof: bool,
     upstream_wait_tracker: Option<Arc<UpstreamWaitTracker>>,
     upstream_wait_extra: Duration,
 }
 
 impl OwnedAimdPermit {
-    pub(crate) fn ignore_rtt(&mut self) {
-        self.record_rtt = false;
+    pub(crate) fn finish_stream(mut self) {
+        self.reached_eof = true;
     }
 }
 
@@ -588,7 +562,7 @@ impl Drop for OwnedAimdPermit {
             .saturating_sub(tracked);
         self.engine
             .aimd
-            .release(self.class, local_work, self.record_rtt);
+            .release(self.class, local_work, self.record_rtt && self.reached_eof);
     }
 }
 
@@ -644,6 +618,7 @@ impl<'a> AimdPermit<'a> {
             class: self.class,
             started: self.started,
             record_rtt: self.record_rtt,
+            reached_eof: false,
             upstream_wait_tracker: self.upstream_wait_tracker.take(),
             upstream_wait_extra: self.upstream_wait_extra,
         }
@@ -1036,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn aimd_concurrent_increase_and_decrease_cas_safety() {
+    fn aimd_concurrent_increase_and_decrease_stay_in_bounds() {
         use std::sync::{Arc, Barrier};
 
         let lim = Arc::new(AimdLimiter::new(true, 64, 8, 256, 50));
@@ -1051,10 +1026,11 @@ mod tests {
                     barrier.wait();
                     for i in 0..200 {
                         // Reset cooldown timestamps on alternating iterations to force heavy
-                        // concurrent CAS contention between `increase_limit` and `decrease_limit`.
+                        // contention between `increase_limit` and `decrease_limit`.
                         if i % 4 == 0 {
-                            lim.tile.last_inc_ms.store(-1000, Ordering::Relaxed);
-                            lim.tile.last_dec_ms.store(-1000, Ordering::Relaxed);
+                            let mut adjustments = lim.tile.adjustments();
+                            adjustments.last_inc_ms = -1000;
+                            adjustments.last_dec_ms = -1000;
                         }
                         if (tid + i) % 2 == 0 {
                             lim.tile.increase_limit(lim.epoch, lim.current_limit());
@@ -1064,7 +1040,7 @@ mod tests {
                         let cur = lim.current_limit();
                         assert!(
                             (8..=256).contains(&cur),
-                            "limit {cur} escaped bounds [8, 256] under concurrent CAS updates"
+                            "limit {cur} escaped bounds [8, 256] under concurrent updates"
                         );
                     }
                 })
@@ -1123,8 +1099,8 @@ mod tests {
         // Drive Tile and Heavy limits down toward floor via repeated overloads.
         for _ in 0..5 {
             lim.record_overload();
-            lim.tile.last_dec_ms.store(-1000, Ordering::Relaxed);
-            lim.heavy.last_dec_ms.store(-1000, Ordering::Relaxed);
+            lim.tile.adjustments().last_dec_ms = -1000;
+            lim.heavy.adjustments().last_dec_ms = -1000;
         }
         let shrunk_tile = lim.current_limit();
         assert!(
