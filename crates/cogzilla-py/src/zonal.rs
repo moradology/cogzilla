@@ -8,9 +8,9 @@ use cogzilla_tiler::zones::{
     ZoneFeature, ZoneGeometry, ZoneValue, geojson_value_to_zone_features,
 };
 use cogzilla_tiler::{
-    BurnMerge, BurnMode, ByteStore, CrsModel, DatasetReader, GeoBox, PolygonMask, ReadOpts,
-    StatsOptions, ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox,
-    compute_dataset_polygon_stats, compute_dataset_zone_stats, compute_f32_band_stats,
+    BurnMerge, BurnMode, ByteStore, CrsModel, DatasetReader, PolygonMask, ReadOpts, StatsOptions,
+    ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox,
+    compute_dataset_polygon_stats_with_mode, compute_dataset_zone_stats_with_mode,
     extract_geojson_crs, open_zone_stream, wkb_to_zone_geometry, zone_value_to_json,
 };
 use pyo3::exceptions::PyValueError;
@@ -316,74 +316,6 @@ fn build_stats_options(stats: Option<&[String]>) -> StatsOptions {
     opts
 }
 
-async fn compute_dataset_polygon_stats_mode<R: DatasetReader>(
-    reader: &R,
-    pm: &PolygonMask,
-    bbox_wgs84: [f64; 4],
-    max_size: u32,
-    read_opts: &ReadOpts,
-    stats_opts: &StatsOptions,
-    exact: bool,
-) -> Result<serde_json::Value, cogzilla_tiler::TilerError> {
-    if exact {
-        return compute_dataset_polygon_stats(
-            reader,
-            pm,
-            bbox_wgs84,
-            max_size,
-            read_opts,
-            stats_opts,
-        )
-        .await;
-    }
-    // Non-exact mode: evaluate pixel-center binary containment (`PolygonMask::contains`)
-    // and compute unweighted band statistics on the resulting grid.
-    let dim = max_size.clamp(16, 4096);
-    let dx = (bbox_wgs84[2] - bbox_wgs84[0]).abs().max(1e-9);
-    let dy = (bbox_wgs84[3] - bbox_wgs84[1]).abs().max(1e-9);
-    let (w, h) = if dx >= dy {
-        (dim, ((dim as f64 * (dy / dx)).round() as u32).clamp(1, dim))
-    } else {
-        (((dim as f64 * (dx / dy)).round() as u32).clamp(1, dim), dim)
-    };
-    let geobox = GeoBox::from_bbox(bbox_wgs84, CrsModel::Geographic, w, h)?;
-    let buf = reader.read(&geobox, read_opts).await?;
-    let n = buf.pixels();
-    let alpha = buf.mask.to_alpha_vec(n);
-    let w_us = w as usize;
-    let h_us = h as usize;
-    let mut center_inside = vec![false; n];
-    for r in 0..h_us {
-        let lat = bbox_wgs84[3] - (r as f64 + 0.5) * dy / (h as f64);
-        for c in 0..w_us {
-            let lon = bbox_wgs84[0] + (c as f64 + 0.5) * dx / (w as f64);
-            if pm.contains(lon, lat) {
-                center_inside[r * w_us + c] = true;
-            }
-        }
-    }
-    let mut out = serde_json::Map::new();
-    for b in 0..buf.bands() {
-        let mut p = buf
-            .band_to_f32(b)
-            .ok_or_else(|| cogzilla_tiler::TilerError::BadRequest(format!("missing band {b}")))?;
-        for (i, v) in p.iter_mut().enumerate() {
-            if alpha[i] == 0 || !center_inside[i] {
-                *v = f32::NAN;
-            }
-        }
-        let key = format!("b{}", b + 1);
-        let name = buf
-            .band_meta
-            .get(b)
-            .map(|m| m.name.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| key.clone());
-        out.insert(key, compute_f32_band_stats(&p, &name, stats_opts));
-    }
-    Ok(serde_json::Value::Object(out))
-}
-
 struct ZonalRunOpts {
     read_opts: ReadOpts,
     stats_opts: StatsOptions,
@@ -416,9 +348,23 @@ async fn eval_zone_features<R: DatasetReader>(
             .or_else(|| feat.id.as_ref().map(zone_value_to_json))
             .unwrap_or_else(|| serde_json::Value::from(*row_idx));
         *row_idx += 1;
-        let (pm, bbox) = PolygonMask::from_zone_geometry_in_crs(&feat.geometry, crs)
+        let feat_crs = if crs.is_none()
+            && let Some(srid) = feat.srid.filter(|&s| s > 0 && s != 4326)
+        {
+            let code = u16::try_from(srid).map_err(|_| {
+                cogzilla_tiler::TilerError::BadRequest(format!("unsupported EWKB SRID {srid}"))
+            })?;
+            Some(
+                CrsModel::from_epsg(code)
+                    .map_err(|e| cogzilla_tiler::TilerError::BadRequest(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let eff_crs = crs.or(feat_crs.as_ref());
+        let (pm, bbox) = PolygonMask::from_zone_geometry_in_crs(&feat.geometry, eff_crs)
             .map_err(|e| cogzilla_tiler::TilerError::BadRequest(e.to_string()))?;
-        let statistics = compute_dataset_polygon_stats_mode(
+        let statistics = compute_dataset_polygon_stats_with_mode(
             reader, &pm, bbox, max_size, read_opts, stats_opts, exact,
         )
         .await?;
@@ -452,38 +398,17 @@ async fn run_zonal_on_reader<R: DatasetReader + 'static>(
                 return_geometry: false,
                 ..ZoneStreamOptions::default()
             };
-            if exact {
-                compute_dataset_zone_stats(
-                    store,
-                    reader,
-                    &url,
-                    max_size,
-                    read_opts,
-                    stats_opts,
-                    &stream_opts,
-                )
-                .await
-            } else {
-                let (mut stream, resolved_crs) = open_zone_stream(store, &url, &stream_opts).await?;
-                let mut records = Vec::new();
-                let mut row_idx = 0u64;
-                while let Some(batch) = stream.next_batch().await? {
-                    eval_zone_features(
-                        reader.as_ref(),
-                        batch,
-                        resolved_crs.as_ref(),
-                        stream_opts.id_field.as_deref(),
-                        &mut row_idx,
-                        max_size,
-                        &read_opts,
-                        &stats_opts,
-                        false,
-                        &mut records,
-                    )
-                    .await?;
-                }
-                Ok(records)
-            }
+            compute_dataset_zone_stats_with_mode(
+                store,
+                reader,
+                &url,
+                max_size,
+                read_opts,
+                stats_opts,
+                &stream_opts,
+                exact,
+            )
+            .await
         }
         ZonesInput::GeoJson(val) => {
             let (features, crs) = geojson_value_to_zone_features_with_crs(&val)

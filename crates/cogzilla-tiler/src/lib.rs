@@ -391,7 +391,8 @@ pub use crate::zarr::{
 pub use crate::zonal_ext::{MosaicFoldStatsParams, compute_native_exact_mosaic_fold_stats};
 pub use crate::zonal_ext::{
     MultiCogExprStatsParams, ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox,
-    compute_dataset_polygon_stats, compute_dataset_zone_stats,
+    compute_dataset_polygon_stats, compute_dataset_polygon_stats_with_mode,
+    compute_dataset_zone_stats, compute_dataset_zone_stats_with_mode,
     compute_native_exact_multi_cog_expr_stats, open_zone_stream,
     parse_crs_identifier,
 };
