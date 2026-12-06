@@ -355,6 +355,21 @@ fn fetch_local_range(
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) fn parse_http_uri(uri: &str) -> Result<Option<&str>, IoError> {
+    if let Some(rest) = uri.strip_prefix("/vsicurl/") {
+        if rest.starts_with("http://") || rest.starts_with("https://") {
+            Ok(Some(rest))
+        } else {
+            Err(IoError::InvalidUri(uri.to_string()))
+        }
+    } else if uri.starts_with("http://") || uri.starts_with("https://") {
+        Ok(Some(uri))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl CogSource {
     pub fn open_local(path: impl AsRef<Path>) -> Result<Self, IoError> {
         let file = File::open(path)?;
@@ -409,6 +424,18 @@ impl CogSource {
         limiter: Arc<AimdLimiter>,
         caches: CloudAuthCaches,
     ) -> Result<Self, IoError> {
+        Self::open_remote_with_configs(uri, client, s3_cfg, None, metrics, limiter, caches)
+    }
+
+    pub(crate) fn open_remote_with_configs(
+        uri: &str,
+        client: reqwest::Client,
+        s3_cfg: Option<S3Config>,
+        gcs_cfg: Option<GcsConfig>,
+        metrics: Arc<IoMetrics>,
+        limiter: Arc<AimdLimiter>,
+        caches: CloudAuthCaches,
+    ) -> Result<Self, IoError> {
         let CloudAuthCaches {
             dynamic_creds,
             gcs_token_cache,
@@ -432,7 +459,7 @@ impl CogSource {
                 bucket: bucket.to_string(),
                 key: key.to_string(),
                 client,
-                cfg: GcsConfig::from_env(),
+                cfg: gcs_cfg.unwrap_or_else(GcsConfig::from_env),
                 token_cache: gcs_token_cache,
                 metrics,
                 limiter,
@@ -454,13 +481,7 @@ impl CogSource {
             || uri.starts_with("/vsiaz/")
         {
             Err(IoError::InvalidUri(uri.to_string()))
-        } else if let Some(http_url) = uri
-            .strip_prefix("/vsicurl/")
-            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-            .or_else(|| {
-                (uri.starts_with("http://") || uri.starts_with("https://")).then_some(uri)
-            })
-        {
+        } else if let Some(http_url) = parse_http_uri(uri)? {
             let max_retries = crate::retry::RetryPolicy::from_env().max_retries;
             Ok(Self::RemoteHttp {
                 url: http_url.to_string(),
@@ -469,8 +490,6 @@ impl CogSource {
                 metrics,
                 limiter,
             })
-        } else if uri.starts_with("/vsicurl/") {
-            Err(IoError::InvalidUri(uri.to_string()))
         } else {
             let local_path = resolve_local_or_reject_scheme(uri)?;
             Self::open_local(local_path)
@@ -807,6 +826,195 @@ impl CogSource {
                 .await
             }
             _ => unreachable!("cloud variants handled above"),
+        }
+    }
+
+    /// Fetch a whole object (cloud, HTTP(S), or local file) up to `max_bytes`.
+    pub(crate) async fn fetch_object_capped(&self, max_bytes: usize) -> Result<Bytes, IoError> {
+        if let Some(cloud) = self.cloud_target() {
+            return match cloud {
+                CloudTarget::S3 { ctx, bucket, key } => {
+                    crate::s3::fetch_s3_object_capped(&ctx, bucket, key, None, max_bytes).await
+                }
+                CloudTarget::Gcs { ctx, bucket, key } => {
+                    crate::cloud::fetch_gcs_object_capped(&ctx, bucket, key, max_bytes).await
+                }
+                CloudTarget::Azure { ctx, target } => {
+                    crate::cloud::fetch_azure_object_capped_with_cache(
+                        ctx.client,
+                        target,
+                        ctx.cfg,
+                        ctx.token_cache,
+                        max_bytes,
+                        ctx.metrics,
+                        ctx.limiter,
+                    )
+                    .await
+                }
+            };
+        }
+        match self {
+            Self::RemoteHttp {
+                url,
+                client,
+                max_retries,
+                metrics,
+                limiter,
+            } => {
+                let redacted = redact_http_url(url);
+                crate::retry::execute_get_bytes_with_retry(
+                    || Ok((client.get(url), redacted.clone())),
+                    crate::retry::FetchSpec {
+                        range: None,
+                        max_bytes: Some(max_bytes),
+                        validator: None,
+                        max_retries: *max_retries,
+                    },
+                    limiter,
+                    metrics,
+                )
+                .await
+            }
+            Self::LocalFile { file, .. } => {
+                let meta = file.metadata()?;
+                if !meta.is_file() {
+                    return Err(IoError::Fs(std::io::Error::other(
+                        "local path is not a regular file",
+                    )));
+                }
+                if meta.len() > max_bytes as u64 {
+                    return Err(IoError::ResponseTooLarge {
+                        limit: max_bytes,
+                        actual: Some(meta.len()),
+                    });
+                }
+                let len = (meta.len() as usize).min(max_bytes);
+                let mut buf = vec![0u8; len];
+                let got = pread_up_to(file, &mut buf, 0)?;
+                buf.truncate(got);
+                if got == max_bytes {
+                    let mut extra = [0u8; 1];
+                    if pread_up_to(file, &mut extra, got as u64)? > 0 {
+                        return Err(IoError::ResponseTooLarge {
+                            limit: max_bytes,
+                            actual: None,
+                        });
+                    }
+                }
+                Ok(Bytes::from(buf))
+            }
+            _ => unreachable!("cloud variants handled above"),
+        }
+    }
+
+    /// Fetch a whole object up to `max_bytes`, conditionally revalidating against `validator`
+    /// on HTTP(S) and cloud origins.
+    pub(crate) async fn fetch_object_capped_conditional(
+        &self,
+        max_bytes: usize,
+        validator: Option<&RemoteValidator>,
+    ) -> Result<crate::store::ConditionalBytes, IoError> {
+        if self.cloud_target().is_some() {
+            if let Some(v) = validator
+                && v.is_present()
+            {
+                match self.revalidate_remote(v).await {
+                    Ok(true) => return Ok(crate::store::ConditionalBytes::NotModified),
+                    // `416` is how cloud stores answer the 1-byte probe on an empty object.
+                    Ok(false) | Err(IoError::HttpStatus { status: 416, .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let resp = self.fetch_object_capped_with_meta(max_bytes).await?;
+            let next_validator = RemoteValidator::from_response(&resp);
+            return Ok(crate::store::ConditionalBytes::Modified {
+                bytes: resp.bytes,
+                validator: next_validator,
+            });
+        }
+        match self {
+            Self::RemoteHttp {
+                url,
+                client,
+                max_retries,
+                metrics,
+                limiter,
+            } => {
+                let redacted = redact_http_url(url);
+                let res = crate::retry::execute_conditional_get_with_retry(
+                    || {
+                        let mut req = client.get(url);
+                        if let Some(v) = validator {
+                            if let Some(ref etag) = v.etag {
+                                req = req.header("If-None-Match", etag);
+                            } else if let Some(ref lm) = v.last_modified {
+                                req = req.header("If-Modified-Since", lm);
+                            }
+                        }
+                        Ok((req, redacted.clone()))
+                    },
+                    max_bytes,
+                    *max_retries,
+                    limiter,
+                    metrics,
+                )
+                .await?;
+                Ok(match res {
+                    None => crate::store::ConditionalBytes::NotModified,
+                    Some(resp) => {
+                        let next_validator = RemoteValidator::from_response(&resp);
+                        crate::store::ConditionalBytes::Modified {
+                            bytes: resp.bytes,
+                            validator: next_validator,
+                        }
+                    }
+                })
+            }
+            Self::LocalFile { .. } => Ok(crate::store::ConditionalBytes::Modified {
+                bytes: self.fetch_object_capped(max_bytes).await?,
+                validator: None,
+            }),
+            _ => unreachable!("cloud variants handled above"),
+        }
+    }
+
+    /// List cloud object keys under this source's prefix (after applying `strip_probe` to the
+    /// key/blob), returning `(resolved_prefix, raw_keys)`.
+    pub(crate) async fn list_cloud_prefix(
+        &self,
+        strip_probe: impl Fn(&str) -> String,
+        max_keys: usize,
+    ) -> Result<(String, Vec<String>), IoError> {
+        match self.cloud_target() {
+            Some(CloudTarget::S3 { ctx, bucket, key }) => {
+                let prefix = strip_probe(key);
+                let keys = crate::s3::list_s3_prefix(&ctx, bucket, &prefix, max_keys).await?;
+                Ok((prefix, keys))
+            }
+            Some(CloudTarget::Gcs { ctx, bucket, key }) => {
+                let prefix = strip_probe(key);
+                let keys = crate::cloud::list_gcs_prefix(&ctx, bucket, &prefix, max_keys).await?;
+                Ok((prefix, keys))
+            }
+            Some(CloudTarget::Azure { ctx, target }) => {
+                let prefix = strip_probe(&target.blob);
+                let mut target = target.clone();
+                target.blob = prefix.clone();
+                let keys = crate::cloud::list_azure_prefix_with_cache(
+                    ctx.client,
+                    &target,
+                    ctx.cfg,
+                    ctx.token_cache,
+                    max_keys,
+                    ctx.metrics,
+                    ctx.limiter,
+                )
+                .await?;
+                Ok((prefix, keys))
+            }
+            None => Err(IoError::Unsupported(
+                "list_cloud_prefix is only supported for cloud sources".into(),
+            )),
         }
     }
 

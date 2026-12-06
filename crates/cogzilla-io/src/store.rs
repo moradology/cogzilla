@@ -2726,12 +2726,17 @@ impl CogStore {
         )
     }
 
-    fn resolve_gcs_config(&self) -> crate::cloud::GcsConfig {
+    fn gcs_cfg_override(&self) -> Option<crate::cloud::GcsConfig> {
         #[cfg(test)]
         if let Some(cfg) = &self.gcs_cfg {
-            return cfg.clone();
+            return Some(cfg.clone());
         }
-        crate::cloud::GcsConfig::from_env()
+        None
+    }
+
+    fn resolve_gcs_config(&self) -> crate::cloud::GcsConfig {
+        self.gcs_cfg_override()
+            .unwrap_or_else(crate::cloud::GcsConfig::from_env)
     }
 
     /// Return the per-origin [`AimdLimiter`] for `uri`, using each backend's canonical
@@ -3538,7 +3543,7 @@ impl CogStore {
     }
 
     fn open_source_unchecked(&self, uri: &str) -> Result<CogSource, IoError> {
-        CogSource::open_remote_with_caches(
+        CogSource::open_remote_with_configs(
             uri,
             if is_cloud_scheme(uri) {
                 self.cloud_client.clone()
@@ -3546,6 +3551,7 @@ impl CogStore {
                 self.client.clone()
             },
             self.s3_cfg.clone(),
+            self.gcs_cfg_override(),
             self.metrics.clone(),
             self.limiter_for_uri(uri),
             crate::backend::CloudAuthCaches {
@@ -5343,133 +5349,9 @@ impl CogStore {
         max_bytes: usize,
     ) -> Result<bytes::Bytes, IoError> {
         self.allowlist.check_url(uri)?;
-
-        if let Some((bucket, key)) = crate::s3::parse_s3_uri(uri) {
-            let cfg = self
-                .s3_cfg
-                .clone()
-                .unwrap_or_else(crate::s3::S3Config::from_env_full);
-            let origin_key = upstream_origin_key(uri, cfg.endpoint_url.as_deref(), None, None);
-            let limiter = self.upstream_limiter.for_origin(&origin_key);
-            return crate::s3::fetch_s3_object_capped(
-                &crate::s3::S3RequestContext {
-                    client: &self.cloud_client,
-                    cfg: &cfg,
-                    dynamic_creds: Some(&self.inner.dynamic_creds),
-                    limiter: Some(&limiter),
-                    metrics: Some(&self.metrics),
-                },
-                bucket,
-                key,
-                None,
-                max_bytes,
-            )
-            .await;
-        }
-        if uri.starts_with("s3://") || uri.starts_with("/vsis3/") {
-            return Err(IoError::InvalidUri(uri.to_string()));
-        }
-
-        if let Some((bucket, key)) = crate::cloud::parse_gcs_uri(uri) {
-            let cfg = self.resolve_gcs_config();
-            let origin_key = upstream_origin_key(uri, None, Some(&cfg.endpoint), None);
-            let limiter = self.upstream_limiter.for_origin(&origin_key);
-            return crate::cloud::fetch_gcs_object_capped(
-                &crate::cloud::GcsRequestContext {
-                    client: &self.cloud_client,
-                    cfg: &cfg,
-                    token_cache: &self.inner.gcs_token_cache,
-                    metrics: &self.metrics,
-                    limiter: &limiter,
-                },
-                bucket,
-                key,
-                max_bytes,
-            )
-            .await;
-        }
-        if uri.starts_with("gs://") || uri.starts_with("/vsigs/") {
-            return Err(IoError::InvalidUri(uri.to_string()));
-        }
-
-        if let Some(target) = crate::cloud::parse_azure_uri(uri, None) {
-            let az_cfg = crate::cloud::AzureConfig::from_env();
-            let origin_key =
-                upstream_origin_key(uri, None, None, az_cfg.endpoint_override.as_deref());
-            let limiter = self.upstream_limiter.for_origin(&origin_key);
-            return crate::cloud::fetch_azure_object_capped_with_cache(
-                &self.cloud_client,
-                &target,
-                &az_cfg,
-                &self.inner.azure_token_cache,
-                max_bytes,
-                &self.metrics,
-                &limiter,
-            )
-            .await;
-        }
-        if uri.starts_with("az://")
-            || uri.starts_with("abfs://")
-            || uri.starts_with("abfss://")
-            || uri.starts_with("/vsiaz/")
-        {
-            return Err(IoError::InvalidUri(uri.to_string()));
-        }
-
-        let http_uri = if let Some(rest) = uri.strip_prefix("/vsicurl/") {
-            if rest.starts_with("http://") || rest.starts_with("https://") {
-                Some(rest)
-            } else {
-                return Err(IoError::InvalidUri(uri.to_string()));
-            }
-        } else if uri.starts_with("http://") || uri.starts_with("https://") {
-            Some(uri)
-        } else {
-            None
-        };
-        if let Some(uri) = http_uri {
-            let max_retries = crate::retry::RetryPolicy::global().max_retries;
-            let redacted = crate::backend::redact_http_url(uri);
-            let limiter = self.limiter_for_uri(uri);
-            return crate::retry::execute_get_bytes_with_retry(
-                || Ok((self.client.get(uri), redacted.clone())),
-                crate::retry::FetchSpec {
-                    range: None,
-                    max_bytes: Some(max_bytes),
-                    validator: None,
-                    max_retries,
-                },
-                &limiter,
-                &self.metrics,
-            )
-            .await;
-        }
-
-        let local = crate::backend::resolve_local_or_reject_scheme(uri)?;
-        let meta = std::fs::metadata(local)?;
-        if !meta.is_file() {
-            return Err(IoError::Fs(std::io::Error::other(format!(
-                "local path '{local}' is not a regular file"
-            ))));
-        }
-        if meta.len() > max_bytes as u64 {
-            return Err(IoError::ResponseTooLarge {
-                limit: max_bytes,
-                actual: Some(meta.len()),
-            });
-        }
-        use std::io::Read;
-        let file = std::fs::File::open(local)?;
-        let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
-        file.take((max_bytes as u64).saturating_add(1))
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > max_bytes {
-            return Err(IoError::ResponseTooLarge {
-                limit: max_bytes,
-                actual: None,
-            });
-        }
-        Ok(bytes::Bytes::from(bytes))
+        self.open_source_unchecked(uri)?
+            .fetch_object_capped(max_bytes)
+            .await
     }
 
     /// Fetch a full metadata object like [`Self::fetch_uri_bytes`], optionally revalidating
@@ -5486,85 +5368,9 @@ impl CogStore {
         validator: Option<&crate::backend::RemoteValidator>,
     ) -> Result<ConditionalBytes, IoError> {
         self.allowlist.check_url(uri)?;
-
-        let http_uri = if let Some(rest) = uri.strip_prefix("/vsicurl/") {
-            if rest.starts_with("http://") || rest.starts_with("https://") {
-                Some(rest)
-            } else {
-                return Err(IoError::InvalidUri(uri.to_string()));
-            }
-        } else if uri.starts_with("http://") || uri.starts_with("https://") {
-            Some(uri)
-        } else {
-            None
-        };
-        if let Some(http_uri) = http_uri {
-            let max_retries = crate::retry::RetryPolicy::global().max_retries;
-            let redacted = crate::backend::redact_http_url(http_uri);
-            let limiter = self.limiter_for_uri(http_uri);
-            let res = crate::retry::execute_conditional_get_with_retry(
-                || {
-                    let mut req = self.client.get(http_uri);
-                    if let Some(v) = validator {
-                        if let Some(ref etag) = v.etag {
-                            req = req.header("If-None-Match", etag);
-                        } else if let Some(ref lm) = v.last_modified {
-                            req = req.header("If-Modified-Since", lm);
-                        }
-                    }
-                    Ok((req, redacted.clone()))
-                },
-                max_bytes,
-                max_retries,
-                &limiter,
-                &self.metrics,
-            )
-            .await?;
-            return Ok(match res {
-                None => ConditionalBytes::NotModified,
-                Some(resp) => {
-                    let next_validator =
-                        if resp.etag.is_some() || resp.last_modified.is_some() {
-                            Some(crate::backend::RemoteValidator {
-                                etag: resp.etag,
-                                last_modified: resp.last_modified,
-                            })
-                        } else {
-                            None
-                        };
-                    ConditionalBytes::Modified {
-                        bytes: resp.bytes,
-                        validator: next_validator,
-                    }
-                }
-            });
-        }
-
-        if is_cloud_scheme(uri) {
-            let source = self.open_source_unchecked(uri)?;
-            if let Some(v) = validator
-                && v.is_present()
-            {
-                match source.revalidate_remote(v).await {
-                    Ok(true) => return Ok(ConditionalBytes::NotModified),
-                    // `416` is how cloud stores answer the 1-byte probe on an empty object.
-                    Ok(false) | Err(IoError::HttpStatus { status: 416, .. }) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            let resp = source.fetch_object_capped_with_meta(max_bytes).await?;
-            let next_validator = crate::backend::RemoteValidator::from_response(&resp);
-            return Ok(ConditionalBytes::Modified {
-                bytes: resp.bytes,
-                validator: next_validator,
-            });
-        }
-
-        let bytes = self.fetch_uri_bytes(uri, max_bytes).await?;
-        Ok(ConditionalBytes::Modified {
-            bytes,
-            validator: None,
-        })
+        self.open_source_unchecked(uri)?
+            .fetch_object_capped_conditional(max_bytes, validator)
+            .await
     }
 
     /// Fetch an exclusive half-open byte range `[start, end)` from any URI supported by
@@ -5984,8 +5790,7 @@ impl CogStore {
     ) -> Result<Vec<String>, IoError> {
         self.allowlist.check_url(uri_prefix)?;
         let capped = max_keys.clamp(1, crate::xml::MAX_LIST_KEYS);
-        let http_uri = uri_prefix.strip_prefix("/vsicurl/").unwrap_or(uri_prefix);
-        if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
+        if crate::backend::parse_http_uri(uri_prefix)?.is_some() {
             return Err(IoError::Unsupported(
                 "prefix listing is unavailable on plain HTTP(S) origins (use s3://, gs://, az://, local filesystem, or specify an explicit snapshot or tag)".into(),
             ));
@@ -5995,109 +5800,41 @@ impl CogStore {
         // A directory-marker object named exactly like the prefix is dropped below; ask for
         // one more key so it does not take the place of a real one.
         let backend_keys = capped + usize::from(ends_slash);
-        let probe = if ends_slash {
-            format!("{uri_prefix}__probe__")
-        } else {
-            uri_prefix.to_string()
-        };
-        let strip_probe = |k: &str| -> String {
-            if ends_slash {
-                k.strip_suffix("__probe__").unwrap_or(k).to_string()
+        if is_cloud_scheme(uri_prefix) {
+            let probe = if ends_slash {
+                format!("{uri_prefix}__probe__")
             } else {
-                k.to_string()
-            }
-        };
-        let normalize_relative = |keys: Vec<String>, prefix: &str| -> Vec<String> {
+                uri_prefix.to_string()
+            };
+            let source = self
+                .open_source_unchecked(&probe)
+                .map_err(|e| match e {
+                    IoError::InvalidUri(_) => IoError::InvalidUri(uri_prefix.to_string()),
+                    other => other,
+                })?;
+            let (prefix, keys) = source
+                .list_cloud_prefix(
+                    |k| {
+                        if ends_slash {
+                            k.strip_suffix("__probe__").unwrap_or(k).to_string()
+                        } else {
+                            k.to_string()
+                        }
+                    },
+                    backend_keys,
+                )
+                .await?;
             let mut rel: Vec<String> = keys
                 .into_iter()
                 .filter_map(|k| {
-                    let s = k.strip_prefix(prefix).unwrap_or(&k).trim_start_matches('/');
+                    let s = k.strip_prefix(&prefix).unwrap_or(&k).trim_start_matches('/');
                     (!s.is_empty()).then(|| s.to_string())
                 })
                 .collect();
             rel.sort();
             rel.dedup();
             rel.truncate(capped);
-            rel
-        };
-
-        if let Some((bucket, raw_key)) = crate::s3::parse_s3_uri(&probe) {
-            let prefix = strip_probe(raw_key);
-            let cfg = self
-                .s3_cfg
-                .clone()
-                .unwrap_or_else(crate::s3::S3Config::from_env_full);
-            let origin_key =
-                upstream_origin_key(&probe, cfg.endpoint_url.as_deref(), None, None);
-            let limiter = self.upstream_limiter.for_origin(&origin_key);
-            let keys = crate::s3::list_s3_prefix(
-                &crate::s3::S3RequestContext {
-                    client: &self.cloud_client,
-                    cfg: &cfg,
-                    dynamic_creds: Some(&self.inner.dynamic_creds),
-                    limiter: Some(&limiter),
-                    metrics: Some(&self.metrics),
-                },
-                bucket,
-                &prefix,
-                backend_keys,
-            )
-            .await?;
-            return Ok(normalize_relative(keys, &prefix));
-        }
-        if uri_prefix.starts_with("s3://") || uri_prefix.starts_with("/vsis3/") {
-            return Err(IoError::InvalidUri(uri_prefix.to_string()));
-        }
-
-        if let Some((bucket, raw_key)) = crate::cloud::parse_gcs_uri(&probe) {
-            let prefix = strip_probe(raw_key);
-            let cfg = crate::cloud::GcsConfig::from_env();
-            let origin_key = upstream_origin_key(&probe, None, Some(&cfg.endpoint), None);
-            let limiter = self.upstream_limiter.for_origin(&origin_key);
-            let keys = crate::cloud::list_gcs_prefix(
-                &crate::cloud::GcsRequestContext {
-                    client: &self.cloud_client,
-                    cfg: &cfg,
-                    token_cache: &self.inner.gcs_token_cache,
-                    metrics: &self.metrics,
-                    limiter: &limiter,
-                },
-                bucket,
-                &prefix,
-                backend_keys,
-            )
-            .await?;
-            return Ok(normalize_relative(keys, &prefix));
-        }
-        if uri_prefix.starts_with("gs://") || uri_prefix.starts_with("/vsigs/") {
-            return Err(IoError::InvalidUri(uri_prefix.to_string()));
-        }
-
-        if let Some(mut target) = crate::cloud::parse_azure_uri(&probe, None) {
-            let prefix = strip_probe(&target.blob);
-            target.blob = prefix.clone();
-            let az_cfg = crate::cloud::AzureConfig::from_env();
-            let origin_key =
-                upstream_origin_key(&probe, None, None, az_cfg.endpoint_override.as_deref());
-            let limiter = self.upstream_limiter.for_origin(&origin_key);
-            let keys = crate::cloud::list_azure_prefix_with_cache(
-                &self.cloud_client,
-                &target,
-                &az_cfg,
-                &self.inner.azure_token_cache,
-                backend_keys,
-                &self.metrics,
-                &limiter,
-            )
-            .await?;
-            return Ok(normalize_relative(keys, &prefix));
-        }
-        if uri_prefix.starts_with("az://")
-            || uri_prefix.starts_with("abfs://")
-            || uri_prefix.starts_with("abfss://")
-            || uri_prefix.starts_with("/vsiaz/")
-        {
-            return Err(IoError::InvalidUri(uri_prefix.to_string()));
+            return Ok(rel);
         }
 
         let local_raw = crate::backend::resolve_local_or_reject_scheme(uri_prefix)?;
