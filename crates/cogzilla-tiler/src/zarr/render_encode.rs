@@ -538,8 +538,15 @@ fn eval_zarr_plane_with_halo<'a>(
             ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
         };
         let lut_rgb = &cmap.lut().rgb;
-        let (dx, dy) = if alg.uses_horizon_lighting() {
-            zarr_ground_meters_dxy(dst_bounds, dst_epsg, out_w, out_h, true, 1e-6)
+        let (dx_m, dy_m) = if alg.uses_horizon_lighting() {
+            let g = crate::algorithms::ResolvedDemGrid::from_bbox_epsg(
+                alg,
+                dst_bounds,
+                dst_epsg,
+                out_w as usize,
+                out_h as usize,
+            );
+            (g.dx_m, g.dy_m)
         } else {
             (1.0, 1.0)
         };
@@ -556,8 +563,8 @@ fn eval_zarr_plane_with_halo<'a>(
                 w,
                 h,
                 halo,
-                dx_m: dx as f32,
-                dy_m: dy as f32,
+                dx_m,
+                dy_m,
             },
             sr_style,
         );
@@ -578,24 +585,23 @@ fn eval_zarr_plane_with_halo<'a>(
             default_rescale,
             default_cmap,
         }) => {
-            let (raw_dx, raw_dy) =
-                zarr_ground_meters_dxy(dst_bounds, dst_epsg, out_w, out_h, false, 1e-12);
-            let resolved = alg.resolve_for_pixel_size(0.5 * (raw_dx + raw_dy));
-            let (dx, dy) = if resolved.uses_ground_meters() {
-                zarr_ground_meters_dxy(dst_bounds, dst_epsg, out_w, out_h, true, 1e-9)
-            } else {
-                (raw_dx.max(1e-9), raw_dy.max(1e-9))
-            };
+            let g = crate::algorithms::ResolvedDemGrid::from_bbox_epsg(
+                alg,
+                dst_bounds,
+                dst_epsg,
+                out_w as usize,
+                out_h as usize,
+            );
             let out = eval_dem_scalar_plane(
                 &base_plane,
                 DemPlaneGrid {
                     w,
                     h,
                     halo,
-                    dx_m: dx as f32,
-                    dy_m: dy as f32,
+                    dx_m: g.dx_m,
+                    dy_m: g.dy_m,
                 },
-                resolved,
+                g.algorithm,
             );
             (Some(out), default_rescale, default_cmap)
         }

@@ -183,29 +183,14 @@ pub(super) fn eval_dem_planes<'a>(
         None => get_plane(*band_1based).to_vec(),
     };
 
-    let mut dx = ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64))
-        .abs()
-        .max(1e-12);
-    let mut dy = ((eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64))
-        .abs()
-        .max(1e-12);
-    if eff_crs.is_geographic() {
-        let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
-            .meters_per_degree(0.5 * (eff_bbox[1] + eff_bbox[3]));
-        dx = (dx * mx).max(1e-6);
-        dy = (dy * my).max(1e-6);
-    } else if resolved.uses_ground_meters() && matches!(eff_crs, CrsModel::Epsg3857) {
-        let c = cogzilla_proj::mercator_cos_lat(0.5 * (eff_bbox[1] + eff_bbox[3]));
-        dx = (dx * c).max(1e-6);
-        dy = (dy * c).max(1e-6);
-    }
-
+    let dem_grid =
+        crate::algorithms::ResolvedDemGrid::from_bbox(resolved, eff_bbox, eff_crs, w, h);
     let grid = cogzilla_kernel::DemPlaneGrid {
         w,
         h,
         halo,
-        dx_m: dx as f32,
-        dy_m: dy as f32,
+        dx_m: dem_grid.dx_m,
+        dy_m: dem_grid.dy_m,
     };
     if resolved.is_colorized_rgba() {
         let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);

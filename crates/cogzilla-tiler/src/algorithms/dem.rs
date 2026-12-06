@@ -256,6 +256,113 @@ pub fn resolve_dem_spec(id: AlgorithmId, p: &DemParams) -> Option<(DemAlgorithm,
     Some((alg, defs))
 }
 
+/// Resolved DEM algorithm, effective `(dx_m, dy_m)` spacing, and halo radius for one render grid.
+///
+/// Computed once in `f64` before halo planning, tile fetch, or CPU/GPU dispatch so same-grid CPU,
+/// GPU, mixed-grid, Zarr, COG-tile, and PMTiles routes always agree on spacing and `radius_m`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedDemGrid {
+    pub algorithm: DemAlgorithm,
+    pub dx_m: f32,
+    pub dy_m: f32,
+    pub halo: usize,
+}
+
+impl ResolvedDemGrid {
+    /// Resolve from raw `(dx, dy)` in CRS units and an optional `(mx, my)` ground-metre scale
+    /// multiplier (`meters_per_degree` for geographic CRSs or `mercator_cos_lat` for EPSG:3857).
+    #[inline]
+    pub fn from_scaled(
+        algorithm: DemAlgorithm,
+        dx: f64,
+        dy: f64,
+        is_geographic: bool,
+        ground_scale: Option<(f64, f64)>,
+        min_clamp: f64,
+    ) -> Self {
+        let mut dx_f64 = dx.abs().max(1e-9);
+        let mut dy_f64 = dy.abs().max(1e-9);
+        if (is_geographic || algorithm.uses_ground_meters())
+            && let Some((mx, my)) = ground_scale
+        {
+            dx_f64 = (dx_f64 * mx).max(min_clamp);
+            dy_f64 = (dy_f64 * my).max(min_clamp);
+        }
+        let resolved = algorithm.resolve_for_pixel_size(0.5 * (dx_f64 + dy_f64));
+        let halo = resolved.halo_pixels().max(1) as usize;
+        Self {
+            algorithm: resolved,
+            dx_m: dx_f64 as f32,
+            dy_m: dy_f64 as f32,
+            halo,
+        }
+    }
+
+    /// Resolve for a bbox `[min_x, min_y, max_x, max_y]` in `crs` at output size `(w, h)`.
+    pub fn from_bbox(
+        algorithm: DemAlgorithm,
+        bbox: [f64; 4],
+        crs: &cogzilla_proj::CrsModel,
+        w: usize,
+        h: usize,
+    ) -> Self {
+        let dx = ((bbox[2] - bbox[0]) / w.max(1) as f64).abs().max(1e-12);
+        let dy = ((bbox[3] - bbox[1]) / h.max(1) as f64).abs().max(1e-12);
+        let mid_y = 0.5 * (bbox[1] + bbox[3]);
+        let ground_scale = if crs.is_geographic() {
+            Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(mid_y))
+        } else if matches!(crs, cogzilla_proj::CrsModel::Epsg3857) {
+            let c = cogzilla_proj::mercator_cos_lat(mid_y);
+            Some((c, c))
+        } else {
+            None
+        };
+        Self::from_scaled(algorithm, dx, dy, crs.is_geographic(), ground_scale, 1e-6)
+    }
+
+    /// Resolve for a bbox `[min_x, min_y, max_x, max_y]` in `epsg` at output size `(w, h)`.
+    ///
+    /// Falls back to raw CRS spacing if `epsg` is not a recognized [`cogzilla_proj::CrsModel`].
+    pub fn from_bbox_epsg(
+        algorithm: DemAlgorithm,
+        bbox: [f64; 4],
+        epsg: u16,
+        w: usize,
+        h: usize,
+    ) -> Self {
+        if let Ok(crs) = cogzilla_proj::CrsModel::from_epsg(epsg) {
+            Self::from_bbox(algorithm, bbox, &crs, w, h)
+        } else {
+            let dx = ((bbox[2] - bbox[0]) / w.max(1) as f64).abs().max(1e-12);
+            let dy = ((bbox[3] - bbox[1]) / h.max(1) as f64).abs().max(1e-12);
+            Self::from_scaled(algorithm, dx, dy, false, None, 1e-6)
+        }
+    }
+
+    /// Resolve for an EPSG:3857 Web Mercator tile with raw map spacing `tile_pixel_size_m`.
+    #[inline]
+    pub fn from_tile_3857(
+        algorithm: DemAlgorithm,
+        tile: cogzilla_proj::TileCoord,
+        tile_size: u32,
+        tile_pixel_size_m: f64,
+    ) -> Self {
+        let (dx_f64, dy_f64) = if algorithm.uses_ground_meters() {
+            cogzilla_proj::tile_ground_dxy_3857(tile, tile_size)
+        } else {
+            (tile_pixel_size_m, tile_pixel_size_m)
+        };
+        let resolved = algorithm.resolve_for_pixel_size(0.5 * (dx_f64 + dy_f64));
+        let halo = resolved.halo_pixels().max(1) as usize;
+        Self {
+            algorithm: resolved,
+            dx_m: dx_f64 as f32,
+            dy_m: dy_f64 as f32,
+            halo,
+        }
+    }
+}
+
 #[cfg(all(test, feature = "mosaic"))]
 mod tests {
     use super::*;
@@ -366,5 +473,64 @@ mod tests {
         assert_eq!(usize::from(tpi_r), ba_tpi_r);
         assert_eq!(tpi_r as f64, param_f64("tpi", "radius"));
         assert!(!tpi_n);
+    }
+}
+
+#[cfg(test)]
+mod resolved_grid_tests {
+    use super::*;
+
+    #[test]
+    fn resolved_dem_grid_matches_mean_spacing_ground_meters_and_f64_tie() {
+        let tpi = |rm: f32| DemAlgorithm::Tpi {
+            radius: 1,
+            radius_m: Some(rm),
+            normalize: false,
+        };
+
+        // 1. Rectangular 10m x 30m EPSG:3857 bbox at equator: mean spacing is 20m -> r = 2.
+        let rect = ResolvedDemGrid::from_bbox(
+            tpi(40.0),
+            [0.0, -150.0, 100.0, 150.0],
+            &cogzilla_proj::CrsModel::Epsg3857,
+            10,
+            10,
+        );
+        assert_eq!(
+            rect.algorithm,
+            DemAlgorithm::Tpi { radius: 2, radius_m: None, normalize: false }
+        );
+        assert_eq!(rect.halo, 2);
+
+        // 2. 60°N Web Mercator: 100m map spacing -> 50m ground spacing -> 200m / 50m = r 4.
+        let (_, y60) = cogzilla_proj::CrsModel::Epsg3857.from_lonlat_deg(0.0, 60.0);
+        let merc60 = ResolvedDemGrid::from_bbox(
+            tpi(200.0),
+            [0.0, y60 - 500.0, 1000.0, y60 + 500.0],
+            &cogzilla_proj::CrsModel::Epsg3857,
+            10,
+            10,
+        );
+        assert_eq!(
+            merc60.algorithm,
+            DemAlgorithm::Tpi { radius: 4, radius_m: None, normalize: false }
+        );
+        assert_eq!(merc60.halo, 4);
+        assert!((merc60.dx_m - 50.0).abs() < 0.05);
+
+        // 3. f64 tie-break: dx = 1, dy = 1 + 2^-23 => mean > 1 => 2.5 / mean < 2.5 => r = 2.
+        let tie = ResolvedDemGrid::from_scaled(
+            tpi(2.5),
+            1.0,
+            1.0 + 2.0_f64.powi(-23),
+            false,
+            None,
+            1e-9,
+        );
+        assert_eq!(
+            tie.algorithm,
+            DemAlgorithm::Tpi { radius: 2, radius_m: None, normalize: false }
+        );
+        assert_eq!(tie.halo, 2);
     }
 }

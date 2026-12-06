@@ -256,10 +256,23 @@ pub fn make_zarr_multiband_key(
     GpuBackend::zarr_multiband_key(&zkey, &[1], std::slice::from_ref(src))
 }
 
-fn alg_halo_pixels(alg: Option<&ZarrAlg>, step_x: f64) -> usize {
+fn alg_halo_pixels(
+    alg: Option<&ZarrAlg>,
+    dst_bounds: [f64; 4],
+    dst_crs: &CrsModel,
+    out_w: u32,
+    out_h: u32,
+) -> usize {
     match alg {
         Some(ZarrAlg::DemStencil { alg, .. }) | Some(ZarrAlg::ShadedRelief { alg, .. }) => {
-            alg.halo_pixels_for_pixel_size(step_x.abs().max(1e-9)).max(1) as usize
+            crate::algorithms::ResolvedDemGrid::from_bbox(
+                *alg,
+                dst_bounds,
+                dst_crs,
+                out_w as usize,
+                out_h as usize,
+            )
+            .halo
         }
         Some(ZarrAlg::Speckle(alg)) => alg.halo_pixels(),
         _ => 0,
@@ -338,19 +351,14 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
         src,
     );
     let dem_params = |alg: DemAlgorithm| -> (DemAlgorithm, f32, f32) {
-        let (raw_dx, raw_dy) = super::render_encode::zarr_ground_meters_dxy(
-            dst_bounds, dst_epsg, out_w, out_h, false, 1e-12,
-        );
-        let eff_alg = alg.resolve_for_pixel_size(0.5 * (raw_dx + raw_dy));
-        let (dx, dy) = super::render_encode::zarr_ground_meters_dxy(
+        let g = crate::algorithms::ResolvedDemGrid::from_bbox_epsg(
+            alg,
             dst_bounds,
             dst_epsg,
-            out_w,
-            out_h,
-            eff_alg.uses_ground_meters(),
-            1e-9,
+            out_w as usize,
+            out_h as usize,
         );
-        (eff_alg, dx as f32, dy as f32)
+        (g.algorithm, g.dx_m, g.dy_m)
     };
 
     let styled_array = matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy)
@@ -596,11 +604,9 @@ pub(crate) async fn render_zarr_rect_scalar_with_ctx<Z: ZarrStore>(
         mode_override,
         gpu,
     } = target;
-    let step_x = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
-
     let mode = mode_override.unwrap_or(opts.resample);
     let expr_halo = spec.expr.as_ref().map_or(0, ExprProgram::halo_pixels);
-    let alg_halo = alg_halo_pixels(spec.alg.as_ref(), step_x);
+    let alg_halo = alg_halo_pixels(spec.alg.as_ref(), dst_bounds, dst_crs, out_w, out_h);
     let halo = expr_halo + alg_halo;
     let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
         dst_crs,
@@ -821,9 +827,8 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         return Ok((gpu_bytes, RenderPath::Gpu));
     }
 
-    let step_x = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
     let halo = if poly_mask.is_none() {
-        alg_halo_pixels(spec.alg.as_ref(), step_x)
+        alg_halo_pixels(spec.alg.as_ref(), dst_bounds, dst_crs, out_w, out_h)
     } else {
         0
     };
