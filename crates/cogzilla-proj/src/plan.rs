@@ -822,6 +822,9 @@ impl<const N: usize> CoordPlan<N> {
             let my = max_y - (py as f64 + 0.5) * step_y;
             let mx = min_x + (px as f64 + 0.5) * step_x;
             let (sx, sy) = crs.from_3857(mx, my);
+            if !sx.is_finite() || !sy.is_finite() {
+                return (f32::NAN, f32::NAN);
+            }
             let (col, row) = poly.crs_to_pixel(domain.wrap_lon_into_domain(sx), sy);
             ((col - 0.5) as f32, (row - 0.5) as f32)
         })
@@ -1166,15 +1169,18 @@ impl<const N: usize> CoordPlan<N> {
         let step_x = (max_x - min_x) / (N as f64);
         let step_y = (max_y - min_y) / (N as f64);
 
+        let lon: [f64; N] = std::array::from_fn(|px| {
+            mercator_to_lonlat_deg(min_x + (px as f64 + 0.5) * step_x, 0.0).0
+        });
         let lat: [f64; N] = std::array::from_fn(|py| {
             mercator_to_lonlat_deg(0.0, max_y - (py as f64 + 0.5) * step_y).1
         });
         Self::build_exact_2d(ifd_w, ifd_h, |px, py| {
-            let lon = mercator_to_lonlat_deg(min_x + (px as f64 + 0.5) * step_x, 0.0).0;
+            let (lon, lat) = (lon[px], lat[py]);
             let h = dem
-                .and_then(|d| d.sample_lonlat(lon, lat[py]))
+                .and_then(|d| d.sample_lonlat(lon, lat))
                 .unwrap_or(rpc_height);
-            let (u, v) = rpc.forward_to_ifd_uv(lon, lat[py], h, scale_x, scale_y);
+            let (u, v) = rpc.forward_to_ifd_uv(lon, lat, h, scale_x, scale_y);
             (u as f32, v as f32)
         })
     }

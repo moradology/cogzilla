@@ -1,175 +1,100 @@
-//! Conservative fixed-height RPC footprint bounds.
-use super::{INVERSE_ITERS, INVERSE_PIXEL_TOL, MAX_STEP, RpcModel, eval_rpc00b_basis};
-use crate::{Bounds, zoom::walk_edge_bounds};
+//! Fixed-height bounds of the inverse-projected image footprint.
+use super::RpcModel;
+use crate::{Bounds, zoom::EdgeBoundsAcc};
 
-// Bound one RPC polynomial on boxes within a single horizontal quadrant.
-struct HeightPolynomial {
-    coeff: [f64; 10],
-    roundoff: f64,
-}
-
-impl HeightPolynomial {
-    fn new(c: &[f64; 20], h: f64, max_basis: &[f64; 20]) -> Self {
-        // Substitution leaves ten horizontal monomials. Bound roundoff against
-        // the original terms, including cancellation between different powers of H.
-        let magnitude: f64 = c.iter().zip(max_basis).map(|(c, b)| c.abs() * b).sum();
-        Self {
-            coeff: [
-                c[0] + h * (c[3] + h * (c[9] + h * c[19])),
-                c[1] + h * (c[5] + h * c[13]),
-                c[2] + h * (c[6] + h * c[16]),
-                c[4] + h * c[10],
-                c[7] + h * c[17],
-                c[8] + h * c[18],
-                c[11],
-                c[12],
-                c[14],
-                c[15],
-            ],
-            roundoff: 64.0 * f64::EPSILON * magnitude,
+// Refine where an edge bends enough to affect the envelope. Reuse both endpoint
+// inverses when splitting, and only contribute points returned by the inverse.
+fn refine_edge(
+    sample: &impl Fn(f64) -> (f64, f64),
+    interval: std::ops::Range<f64>,
+    a: (f64, f64),
+    b: (f64, f64),
+    pad: (f64, f64),
+    depth: u8,
+    acc: &mut EdgeBoundsAcc,
+) {
+    let t = interval.start.midpoint(interval.end);
+    let m = sample(t);
+    acc.push_point(Some(m));
+    let needs_refinement = |a: f64, m: f64, b: f64, lo: f64, hi: f64, pad: f64| {
+        if !(a.is_finite() && m.is_finite() && b.is_finite()) {
+            // Follow the transition to a failed inverse.
+            return a.is_finite() || m.is_finite() || b.is_finite();
         }
+        let bend = (m - a.midpoint(b)).abs();
+        bend > pad && (a.min(m).min(b) - bend < lo || a.max(m).max(b) + bend > hi)
+    };
+    if depth > 0
+        && (needs_refinement(a.0, m.0, b.0, acc.min_x, acc.max_x, pad.0)
+            || needs_refinement(a.1, m.1, b.1, acc.min_y, acc.max_y, pad.1))
+    {
+        refine_edge(sample, interval.start..t, a, m, pad, depth - 1, acc);
+        refine_edge(sample, t..interval.end, m, b, pad, depth - 1, acc);
     }
-
-    fn range(&self, near: &[f64; 10], far: &[f64; 10]) -> (f64, f64) {
-        let (mut lo, mut hi) = (0.0, 0.0);
-        for i in 0..10 {
-            let a = self.coeff[i] * near[i];
-            let b = self.coeff[i] * far[i];
-            lo += a.min(b);
-            hi += a.max(b);
-        }
-        (lo - self.roundoff, hi + self.roundoff)
-    }
-}
-
-fn horizontal_basis(l: f64, p: f64) -> [f64; 10] {
-    [
-        1.0,
-        l,
-        p,
-        l * p,
-        l * l,
-        p * p,
-        l * l * l,
-        l * p * p,
-        l * l * p,
-        p * p * p,
-    ]
-}
-
-fn ratio_misses((n0, n1): (f64, f64), (d0, d1): (f64, f64), (lo, hi): (f64, f64)) -> bool {
-    if d0 <= 0.0 && d1 >= 0.0 {
-        return false;
-    }
-    let q = [n0 / d0, n0 / d1, n1 / d0, n1 / d1];
-    q.iter().all(|&x| x < lo) || q.iter().all(|&x| x > hi)
 }
 
 impl RpcModel {
-    /// Enclose the fixed-height footprint as `[west, south, east, north]` in WGS84 degrees.
-    /// Edge samples seed the bounds. Forward polynomial ranges enclose extrema between
-    /// samples, retaining the entire candidate region if refinement exhausts its budget.
+    /// Estimate the fixed-height footprint as `[west, south, east, north]` in WGS84 degrees.
+    /// Sample the image interior and refine its four edges on the branch selected by the inverse.
     pub fn wgs84_bounds(&self, width: u32, height: u32, height_m: f64) -> [f64; 4] {
-        let c = &self.coeffs;
-        let h = (height_m - c.height_off) / c.height_scale;
         let w = f64::from(width.max(1));
-        let rows = f64::from(height.max(1));
-        // Edge samples seed the envelope. Work in degrees relative to the offsets
-        // so a continuous footprint across the antimeridian stays continuous.
-        let acc = walk_edge_bounds(w, rows, 16, 180.0, |x, y| {
+        let h = f64::from(height.max(1));
+        let project = |x: f64, y: f64| {
             let (s, r) = self.corner_to_rpc_samp_line(x, y);
             let (lon, lat) = self.inverse_pixel_h(s, r, height_m);
-            Some((crate::wrap_degrees(lon - c.long_off), lat - c.lat_off))
-        });
+            // Keep longitudes continuous around the sensor offset until the final wrap.
+            (crate::wrap_degrees(lon - self.coeffs.long_off), lat)
+        };
+        let mut acc = EdgeBoundsAcc::new(180.0);
+        for y in 1..4 {
+            for x in 1..4 {
+                acc.push_point(Some(project(
+                    w * f64::from(x) / 4.0,
+                    h * f64::from(y) / 4.0,
+                )));
+            }
+        }
+
+        // Use the same subpixel margin to stop refining and to pad the final bounds.
+        let pixels = 32.0 * w.min(h);
+        let margin = |span: f64| (span / pixels).max(1e-12);
+        const SEGMENTS: usize = 8;
+        for edge in 0..4 {
+            let sample = |t| match edge {
+                0 => project(t * w, 0.0),
+                1 => project(t * w, h),
+                2 => project(0.0, t * h),
+                _ => project(w, t * h),
+            };
+            let at = |i: usize| i as f64 / SEGMENTS as f64;
+            let points: [_; SEGMENTS + 1] = std::array::from_fn(|i| {
+                let point = sample(at(i));
+                acc.push_point(Some(point));
+                point
+            });
+            let pad = (margin(acc.max_x - acc.min_x), margin(acc.max_y - acc.min_y));
+            for i in 0..SEGMENTS {
+                refine_edge(
+                    &sample,
+                    at(i)..at(i + 1),
+                    points[i],
+                    points[i + 1],
+                    pad,
+                    10,
+                    &mut acc,
+                );
+            }
+        }
         if !acc.is_valid() {
             return [-180.0, -90.0, 180.0, 90.0];
         }
-        let seed = Bounds::from_array(acc.bounds());
-        let pixels = 32.0 * w.min(rows);
-        let pad_x = (seed.width() / pixels).max(1e-12);
-        let pad_y = (seed.height() / pixels).max(1e-12);
-        let mut bounds = seed.expand(pad_x, pad_y);
-        let (s0, r0) = self.corner_to_rpc_samp_line(0.0, 0.0);
-        let (s1, r1) = self.corner_to_rpc_samp_line(w, rows);
-        let image_range = |lo, hi, off, scale| {
-            let a: f64 = (lo - INVERSE_PIXEL_TOL - off) / scale;
-            let b: f64 = (hi + INVERSE_PIXEL_TOL - off) / scale;
-            (a.min(b), a.max(b))
-        };
-        let samp = image_range(s0, s1, c.samp_off, c.samp_scale);
-        let line = image_range(r0, r1, c.line_off, c.line_scale);
-
-        // All returned inverses are within this many normalized units of their
-        // starting ground offset, including the bounded step to the alternate seed.
-        let reach = INVERSE_ITERS as f64 * MAX_STEP;
-        let dx = (reach * c.long_scale.abs()).min(180.0);
-        let dy = (reach * c.lat_scale.abs()).min(90.0 + c.lat_off.abs());
-        let max_basis = eval_rpc00b_basis(reach, reach, h.abs());
-        let at_height = |coeff| HeightPolynomial::new(coeff, h, &max_basis);
-        let (sn, sd) = (at_height(&c.samp_num_coeff), at_height(&c.samp_den_coeff));
-        let (ln, ld) = (at_height(&c.line_num_coeff), at_height(&c.line_den_coeff));
-        for x in [-dx, dx] {
-            for y in [-dy, dy] {
-                // Search only outside the already enclosed rectangle. Split at its
-                // sides first so straight edges can be certified in a single test.
-                let cut_x =
-                    if x < 0.0 { bounds.min_x } else { bounds.max_x }.clamp(x.min(0.0), x.max(0.0));
-                let cut_y =
-                    if y < 0.0 { bounds.min_y } else { bounds.max_y }.clamp(y.min(0.0), y.max(0.0));
-                let mut pending = vec![
-                    (0.0, 0.0, cut_x, cut_y),
-                    (cut_x, 0.0, x, cut_y),
-                    (0.0, cut_y, cut_x, y),
-                    (cut_x, cut_y, x, y),
-                ];
-                let mut splits = 0;
-                while let Some((x0, y0, x1, y1)) = pending.pop() {
-                    if bounds.contains(x0, y0) && bounds.contains(x1, y1) {
-                        continue;
-                    }
-                    // In one quadrant each RPC monomial takes its extrema at the
-                    // near and far corners. Interval evaluation thus also covers
-                    // unsampled stationary points and cells containing a pole.
-                    let near = horizontal_basis(x0 / c.long_scale, y0 / c.lat_scale);
-                    let far = horizontal_basis(x1 / c.long_scale, y1 / c.lat_scale);
-                    if ratio_misses(sn.range(&near, &far), sd.range(&near, &far), samp)
-                        || ratio_misses(ln.range(&near, &far), ld.range(&near, &far), line)
-                    {
-                        continue;
-                    }
-                    let width = (x1 - x0).abs() / pad_x;
-                    let height = (y1 - y0).abs() / pad_y;
-                    // Bound metadata work for ill-conditioned models. Every
-                    // unresolved box is included whole when subdivision stops.
-                    if width.max(height) <= 1.0 || splits >= 4096 {
-                        bounds = bounds.union(Bounds::new(
-                            x0.min(x1),
-                            y0.min(y1),
-                            x0.max(x1),
-                            y0.max(y1),
-                        ));
-                    } else if width > height {
-                        let xm = x0.midpoint(x1);
-                        pending.extend([(xm, y0, x1, y1), (x0, y0, xm, y1)]);
-                        splits += 1;
-                    } else {
-                        let ym = y0.midpoint(y1);
-                        pending.extend([(x0, ym, x1, y1), (x0, y0, x1, ym)]);
-                        splits += 1;
-                    }
-                }
-            }
+        let bounds = Bounds::from_array(acc.bounds());
+        let bounds = bounds.expand(margin(bounds.width()), margin(bounds.height()));
+        let mut west = crate::wrap_degrees(bounds.min_x + self.coeffs.long_off);
+        let mut east = crate::wrap_degrees(bounds.max_x + self.coeffs.long_off);
+        if west > east || bounds.width() >= 360.0 {
+            (west, east) = (-180.0, 180.0);
         }
-        let mut w = crate::wrap_degrees(bounds.min_x + c.long_off);
-        let mut e = crate::wrap_degrees(bounds.max_x + c.long_off);
-        if w > e || bounds.width() >= 360.0 {
-            (w, e) = (-180.0, 180.0);
-        }
-        [
-            w,
-            (bounds.min_y + c.lat_off).max(-90.0),
-            e,
-            (bounds.max_y + c.lat_off).min(90.0),
-        ]
+        [west, bounds.min_y.max(-90.0), east, bounds.max_y.min(90.0)]
     }
 }

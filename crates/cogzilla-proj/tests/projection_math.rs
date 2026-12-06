@@ -109,6 +109,42 @@ fn rpc_zoom_uses_resolution_at_requested_height() {
 }
 
 #[test]
+fn rpc_bounds_exclude_far_field_denominator_pole() {
+    let mut c = unit_rpc();
+    c.samp_den_coeff[1] = 0.1;
+    // On the image branch, L = samp / (1 - 0.1 samp).
+    assert_tight_rpc_bounds(c, -1.0 / 1.1, 1.0 / 0.9);
+}
+
+#[test]
+fn rpc_bounds_exclude_disconnected_cubic_roots() {
+    let mut c = unit_rpc();
+    c.samp_num_coeff[11] = -0.01;
+    // The inner positive root of L - 0.01 L^3 = 1.
+    let east = 1.010_312_578_810_108;
+    assert_tight_rpc_bounds(c, -east, east);
+}
+
+fn assert_tight_rpc_bounds(mut c: RpcCoeffs, west: f64, east: f64) {
+    // Both normalized image axes cover [-1, 1] at the outer pixel corners.
+    c.pixel_is_area = true;
+    c.samp_off = 512.0;
+    c.line_off = 512.0;
+    c.samp_scale = 512.0;
+    c.line_scale = 512.0;
+    let model = RpcModel::new(c).unwrap();
+    let bounds = model.wgs84_bounds(1024, 1024, 0.0);
+    for excess in [
+        west - bounds[0],
+        -1.0 - bounds[1],
+        bounds[2] - east,
+        bounds[3] - 1.0,
+    ] {
+        assert!((0.0..1e-4).contains(&excess), "{bounds:?}");
+    }
+}
+
+#[test]
 fn rpc_bounds_enclose_eastern_edge_extremum_and_last_pixel_center() {
     let mut c = unit_rpc();
     c.pixel_is_area = true;
