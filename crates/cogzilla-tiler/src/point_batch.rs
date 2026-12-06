@@ -975,3 +975,37 @@ pub async fn sample_zarr_points_bands(
 
 #[cfg(test)]
 mod tests;
+
+/// Canonical single-COG WGS84 point sample: normalizes longitude, drops a redundant
+/// `nodata_override`, samples IFD 0 with nearest resampling and all bands, and maps an
+/// outside-bounds point to [`TilerError::NotFound`].
+pub(crate) async fn sample_single_cog_point<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    cog: &OpenedCog,
+    (lon, lat): (f64, f64),
+    unscale: bool,
+    nodata_override: Option<f64>,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<SampledPointMatrix, TilerError> {
+    let outside = || TilerError::NotFound(format!("point ({lon}, {lat}) is outside dataset bounds"));
+    let norm_lon = normalize_geographic_lon(lon).ok_or_else(outside)?;
+    let sampled = sample_cog_points_at_ifd_with_ortho(
+        ctx,
+        cog,
+        &[(norm_lon, lat)],
+        &CogPointSampleOptions {
+            ifd_idx: 0,
+            selected_bands_1based: None,
+            resample: ResampleMode::Nearest,
+            unscale,
+            nodata_override: crate::cog_reader::normalize_nodata_override(cog, nodata_override),
+            max_blocks: 0,
+            ortho,
+        },
+    )
+    .await?;
+    if sampled.in_bounds_points == 0 {
+        return Err(outside());
+    }
+    Ok(sampled)
+}

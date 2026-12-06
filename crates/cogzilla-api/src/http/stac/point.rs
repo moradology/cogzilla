@@ -51,12 +51,7 @@ pub(super) async fn handle_point(
                 .await?
                 .into_iter()
                 .map(|pt| {
-                    Some(serde_json::json!({
-                        "coordinates": [x, y],
-                        "values": pt.values,
-                        "band_names": pt.band_names,
-                        "band_descriptions": pt.band_names,
-                    }))
+                    Some(crate::http::request_helpers::point_result_json([x, y], &pt.values, &pt.band_names, &pt.band_names))
                 })
                 .collect();
             let entry_opts = stac_entry_options(pq, &names);
