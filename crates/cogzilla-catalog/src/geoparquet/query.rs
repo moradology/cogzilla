@@ -105,17 +105,13 @@ pub(super) struct QueryCacheKey {
     min_y_bits: u64,
     max_x_bits: u64,
     max_y_bits: u64,
-    cols: u32,
-    rows: u32,
-    mercator: bool,
-    allow_coverage_pruning: bool,
+    coverage_grid: Option<SampleGrid>,
     assets: Vec<String>,
     datetime: Option<DatetimeRange>,
     collections: Vec<String>,
     filter_canonical: Option<String>,
     scan_limit: usize,
     sort_by_datetime: bool,
-    generation: u64,
 }
 
 struct SortedSceneCandidate {
@@ -467,35 +463,24 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             .map(|f| Cql2Filter::parse(f, q.filter_lang.as_deref()))
             .transpose()?;
 
-        let allow_coverage_pruning = q.allow_coverage_pruning;
-        let grid_spec = grid.unwrap_or(SampleGrid {
+        let coverage_grid = q.allow_coverage_pruning.then(|| grid.unwrap_or(SampleGrid {
             cols: 256,
             rows: 256,
             mercator_rows: true,
-        });
-        let (cache_cols, cache_rows, cache_mercator) = if allow_coverage_pruning {
-            (grid_spec.cols, grid_spec.rows, grid_spec.mercator_rows)
-        } else {
-            (0, 0, false)
-        };
+        }));
         let epoch = self.current_epoch();
-        let generation = epoch.generation;
         let cache_key = QueryCacheKey {
             min_x_bits: canonical_f64_bits(west),
             min_y_bits: canonical_f64_bits(south),
             max_x_bits: canonical_f64_bits(east),
             max_y_bits: canonical_f64_bits(north),
-            cols: cache_cols,
-            rows: cache_rows,
-            mercator: cache_mercator,
-            allow_coverage_pruning,
+            coverage_grid,
             assets: eff_assets.clone(),
             datetime: dt_range,
             collections: eff_collections.clone(),
             filter_canonical: cql_filter.as_ref().map(|f| f.canonical_json().to_string()),
             scan_limit: eff_scan_limit,
             sort_by_datetime: eff_sort_by_datetime,
-            generation,
         };
         if let Some(hit) = epoch
             .query_cache
@@ -524,17 +509,15 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             .collect();
 
         if surviving_parts.is_empty() {
-            if Arc::ptr_eq(&self.current_epoch(), &epoch) {
-                epoch
-                    .query_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(cache_key, Vec::new());
-            }
+            epoch
+                .query_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, Vec::new());
             return Ok(Vec::new());
         }
 
-        let cover = if allow_coverage_pruning {
+        let cover = coverage_grid.and_then(|grid| {
             let tile_poly: Polygon = vec![vec![
                 [west, south],
                 [east, south],
@@ -542,10 +525,8 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 [west, north],
                 [west, south],
             ]];
-            Coverage::new(&[tile_poly], grid_spec)
-        } else {
-            None
-        };
+            Coverage::new(&[tile_poly], grid)
+        });
         let extra_props: Vec<String> = cql_filter
             .as_ref()
             .map(|f| f.referenced_properties().to_vec())
@@ -609,13 +590,11 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         }
 
         let out = collector.scenes;
-        if Arc::ptr_eq(&self.current_epoch(), &epoch) {
-            epoch
-                .query_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(cache_key, out.clone());
-        }
+        epoch
+            .query_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, out.clone());
         Ok(out)
     }
 

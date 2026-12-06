@@ -21,17 +21,13 @@ fn cache_key_with_id(id: i64) -> QueryCacheKey {
         min_y_bits: 0.0f64.to_bits(),
         max_x_bits: ((id + 1) as f64).to_bits(),
         max_y_bits: 1.0f64.to_bits(),
-        cols: 0,
-        rows: 0,
-        mercator: false,
-        allow_coverage_pruning: false,
+        coverage_grid: None,
         assets: Vec::new(),
         datetime: None,
         collections: Vec::new(),
         filter_canonical: None,
         scan_limit: 200,
         sort_by_datetime: false,
-        generation: 0,
     }
 }
 
