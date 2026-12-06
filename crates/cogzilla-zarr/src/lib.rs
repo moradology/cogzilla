@@ -217,7 +217,7 @@ pub use cogzilla_raster::{Affine2D, SampleType};
 pub use dtype::{Endianness, StringDtype, parse_codec_dtype, parse_v2_dtype, parse_v3_dtype};
 pub use error::{ZarrError, ZarrErrorKind};
 pub use fill::StorageFillValue;
-pub use meta::{ArrayMeta, ChunkKeyEncoding, CodecSpec, UnreadableArray, ZarrVersion};
+pub use meta::{ArrayMeta, ChunkKeyEncoding, CodecSpec, UnreadableArray, UnreadableCause, ZarrVersion};
 
 use fill::{cf_scalar, decode_storage_fill_value, packed_f16, push_unique_f64};
 use meta::{object_map, parse_bytes_codec_endian};
