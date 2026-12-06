@@ -1,11 +1,8 @@
 //! Fixed-size XYZ tile and micro-batch GPU rendering entrypoints.
 
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 use cogzilla_gpu::{
-    BatchRenderOptions, DispatchRequest, GpuPixelOutput, MultiBandSlabKey, SlabKey,
-    TileCoordSlice, pack_rgb_lut,
+    BatchRenderOptions, GpuPixelOutput, MultiBandSlabKey, SlabKey, TileCoordSlice, pack_rgb_lut,
 };
 use cogzilla_kernel::{
     BandSource, ExprProgram, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle,

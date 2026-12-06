@@ -4,9 +4,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_gpu::{
-    CoalescedJob, CoalescedOutput, DispatchRequest, GpuBandStats, GpuColorFormula,
-    GpuColormapMode, GpuOp, GpuPixelOutput, GpuSpecklePost,
-    MultiBandSlabKey, OwnedCoordPlan, pack_rgb_lut,
+    CoalescedJob, CoalescedOutput, GpuBandStats, GpuColorFormula, GpuColormapMode, GpuOp,
+    GpuPixelOutput, GpuSpecklePost, MultiBandSlabKey, OwnedCoordPlan, pack_rgb_lut,
 };
 use cogzilla_kernel::{
     BandSource, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SpectralExpr,

@@ -1,11 +1,11 @@
 //! GPU mosaic compositing and temporal Zarr cube reduction.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_gpu::{
-    DispatchRequest, GpuOp, GpuPixelOutput, GpuPixelSelection, MosaicCompositeResult as GpuMosaicResult, MosaicOutput, MosaicUpload, pack_rgb_lut,
+    GpuOp, GpuPixelOutput, GpuPixelSelection, MosaicCompositeResult as GpuMosaicResult, MosaicOutput,
+    MosaicUpload, pack_rgb_lut,
 };
 use cogzilla_kernel::OutputFormat;
 
