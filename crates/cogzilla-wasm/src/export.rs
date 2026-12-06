@@ -19,7 +19,7 @@ use cogzilla_tiler::{
     Affine2D, AlignedF32Slab, BandMeta, BandSelection, CogReader, Compression, CrsModel,
     DatasetReader, GeoBox, MultiCogReader, OpenedCog, OutputFormat, Predictor, RasterBuffer,
     RasterMask, RasterPlanes, RasterStorage, ReadOpts, RenderPlan, RenderStyle, ResampleMode,
-    SampleType, TilerOutputFormat, encode_raster_buffer,
+    SampleType, Selection, TilerOutputFormat, encode_raster_buffer,
 };
 use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
@@ -790,10 +790,7 @@ impl WasmEngine {
             let primary_st = primary.index.full_res().sample_type;
             let uniform_int_dtype = !req.render.unscale
                 && opened_cogs.iter().all(|c| c.index.full_res().sample_type == primary_st)
-                && matches!(
-                    req.render.pixel_selection.as_deref().map(str::to_ascii_lowercase).as_deref(),
-                    Some("first" | "last" | "lowest" | "highest")
-                );
+                && matches!(method, Selection::First | Selection::Lowest | Selection::Highest);
             return finish_crop_export(buf, req, gt_opts, uniform_int_dtype.then_some(primary_st), &mut on_progress);
         }
 

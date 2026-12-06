@@ -475,24 +475,15 @@ impl TileTemporalAccumulator {
         is_last: bool,
         duration_days: f64,
     ) {
-        if let TemporalSample::Integer(raw) = sample {
-            let matches = match self.op {
-                TemporalOp::CountAbove => Some(raw > self.threshold.floor() as i128),
-                TemporalOp::CountBelow => Some(raw < self.threshold.ceil() as i128),
-                _ => None,
-            };
-            if let Some(matches) = matches {
-                self.mean_y[idx] += f64::from(matches);
-                self.n[idx] += 1;
-                return;
-            }
-        }
         let mut y = sample.as_f64();
         if !y.is_finite() {
             return;
         }
+        let previous_n = self.n[idx];
+        let n = previous_n + 1;
+        self.n[idx] = n;
         if !self.origin_y.is_empty() {
-            if self.n[idx] == 0 {
+            if previous_n == 0 {
                 self.origin_y[idx] = y;
             }
             y -= self.origin_y[idx];
@@ -505,20 +496,16 @@ impl TileTemporalAccumulator {
         }
         match self.op {
             TemporalOp::Min => {
-                if self.n[idx] == 0 || y < self.mean_y[idx] {
+                if previous_n == 0 || y < self.mean_y[idx] {
                     self.mean_y[idx] = y;
                 }
-                self.n[idx] += 1;
             }
             TemporalOp::Max => {
-                if self.n[idx] == 0 || y > self.mean_y[idx] {
+                if previous_n == 0 || y > self.mean_y[idx] {
                     self.mean_y[idx] = y;
                 }
-                self.n[idx] += 1;
             }
             TemporalOp::Mean | TemporalOp::Std | TemporalOp::Anomaly | TemporalOp::Zscore => {
-                let n = self.n[idx] + 1;
-                self.n[idx] = n;
                 let dy = y - self.mean_y[idx];
                 self.mean_y[idx] += dy / f64::from(n);
                 if !self.m2_y.is_empty() {
@@ -527,8 +514,6 @@ impl TileTemporalAccumulator {
                 }
             }
             TemporalOp::TrendSlope => {
-                let n = self.n[idx] + 1;
-                self.n[idx] = n;
                 let n_f = f64::from(n);
                 let dt = t_val - self.mean_t[idx];
                 let dy = y - self.mean_y[idx];
@@ -542,7 +527,6 @@ impl TileTemporalAccumulator {
             TemporalOp::HarmonicAmp
             | TemporalOp::HarmonicPhase
             | TemporalOp::DeseasonalizedAnomaly => {
-                self.n[idx] += 1;
                 self.sum_c[idx] += cos_wt;
                 self.sum_s[idx] += sin_wt;
                 self.sum_cc[idx] += cos_wt * cos_wt;
@@ -553,26 +537,26 @@ impl TileTemporalAccumulator {
                 self.sum_sy[idx] += sin_wt * y;
             }
             TemporalOp::TheilSen => {
-                self.n[idx] += 1;
                 self.theil_sen_pts[idx].push((t_val, y));
             }
             TemporalOp::CountAbove => {
-                if y > self.threshold {
-                    self.mean_y[idx] += 1.0;
-                }
-                self.n[idx] += 1;
+                let matches = match sample {
+                    TemporalSample::Integer(raw) => raw > self.threshold.floor() as i128,
+                    TemporalSample::Float(value) => value > self.threshold,
+                };
+                self.mean_y[idx] += f64::from(matches);
             }
             TemporalOp::CountBelow => {
-                if y < self.threshold {
-                    self.mean_y[idx] += 1.0;
-                }
-                self.n[idx] += 1;
+                let matches = match sample {
+                    TemporalSample::Integer(raw) => raw < self.threshold.ceil() as i128,
+                    TemporalSample::Float(value) => value < self.threshold,
+                };
+                self.mean_y[idx] += f64::from(matches);
             }
             TemporalOp::DegreeDays => {
                 if y > self.threshold {
                     self.mean_y[idx] += (y - self.threshold) * duration_days;
                 }
-                self.n[idx] += 1;
             }
         }
     }
