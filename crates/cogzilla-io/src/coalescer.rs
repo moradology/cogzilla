@@ -128,16 +128,19 @@ type RangeResultSender = oneshot::Sender<Result<Bytes, Arc<IoError>>>;
 /// receivers wake immediately, and prunes the idle dataset slot (#1660).
 struct BatchOwnerGuard {
     pending: Arc<PendingBatchMap>,
-    key: BatchKey,
+    key: Option<BatchKey>,
     notify: Arc<Notify>,
-    taken: bool,
 }
 
 impl BatchOwnerGuard {
-    fn take_batch(&mut self) -> Option<PendingBatch> {
-        self.taken = true;
+    fn take_batch(mut self) -> Option<PendingBatch> {
+        self.detach_batch()
+    }
+
+    fn detach_batch(&mut self) -> Option<PendingBatch> {
+        let key = self.key.take()?;
         self.pending
-            .remove_if(&self.key, |_, batch| {
+            .remove_if(&key, |_, batch| {
                 Arc::ptr_eq(&batch.flush_notify, &self.notify)
             })
             .map(|(_, batch)| batch)
@@ -146,9 +149,7 @@ impl BatchOwnerGuard {
 
 impl Drop for BatchOwnerGuard {
     fn drop(&mut self) {
-        if !self.taken {
-            drop(self.take_batch());
-        }
+        drop(self.detach_batch());
     }
 }
 
@@ -308,11 +309,10 @@ impl RemoteRangeCoalescer {
             let max_span = self.max_span_bytes;
             // Arm the owner guard *before* spawning so even a never-polled task dropped during
             // runtime teardown detaches its batch and wakes surviving receivers (#1660).
-            let mut owner_guard = BatchOwnerGuard {
+            let owner_guard = BatchOwnerGuard {
                 pending: self.pending.clone(),
-                key,
+                key: Some(key),
                 notify,
-                taken: false,
             };
             tokio::spawn(async move {
                 if !immediate && !window.is_zero() {
