@@ -235,6 +235,19 @@ impl<T> SharedCell<T> {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ReloadPolicy {
+    #[default]
+    Normal,
+    AlwaysReload,
+    IgnorePrefixReload,
+}
+
+enum ReloadTrigger {
+    Always,
+    PrefixOnce(ReloadTicket),
+}
+
 /// Browser/host byte store with `local://` overlay, per-prefix reload-once tracking,
 /// and telemetry counters (`cache_hits`, `cache_misses`, `remote_bytes_fetched`).
 ///
@@ -246,8 +259,7 @@ pub struct WasmByteStore {
     backend: imp::Backend,
     local: SharedCell<FxHashMap<String, Bytes>>,
     telemetry: SharedCell<StoreTelemetrySnapshot>,
-    cache_reload: bool,
-    ignore_prefix_reload: bool,
+    reload_policy: ReloadPolicy,
     reload_prefixes: SharedCell<PrefixReloadState>,
 }
 
@@ -264,8 +276,7 @@ impl WasmByteStore {
             backend: self.backend.with_cache_reload(),
             local: self.local.clone(),
             telemetry: self.telemetry.clone(),
-            cache_reload: true,
-            ignore_prefix_reload: false,
+            reload_policy: ReloadPolicy::AlwaysReload,
             reload_prefixes: self.reload_prefixes.clone(),
         }
     }
@@ -274,8 +285,7 @@ impl WasmByteStore {
     /// selectors never issue `cache: "reload"` fetches.
     pub fn without_prefix_reload(&self) -> Self {
         let mut cloned = self.clone();
-        cloned.cache_reload = false;
-        cloned.ignore_prefix_reload = true;
+        cloned.reload_policy = ReloadPolicy::IgnorePrefixReload;
         cloned
     }
 
@@ -291,19 +301,14 @@ impl WasmByteStore {
         self.reload_prefixes.write(PrefixReloadState::clear);
     }
 
-    fn check_needs_reload(&self, uri: &str, reval_key: &str) -> Option<ReloadTicket> {
-        if self.ignore_prefix_reload {
-            return None;
-        }
-        self.reload_prefixes
-            .read(|p| p.check_needs_reload(uri, reval_key))
-    }
-
-    fn reload_ticket(&self, uri: &str, reval_key: &str) -> Option<Option<ReloadTicket>> {
-        if self.cache_reload {
-            Some(None)
-        } else {
-            self.check_needs_reload(uri, reval_key).map(Some)
+    fn reload_trigger(&self, uri: &str, reval_key: &str) -> Option<ReloadTrigger> {
+        match self.reload_policy {
+            ReloadPolicy::AlwaysReload => Some(ReloadTrigger::Always),
+            ReloadPolicy::IgnorePrefixReload => None,
+            ReloadPolicy::Normal => self
+                .reload_prefixes
+                .read(|p| p.check_needs_reload(uri, reval_key))
+                .map(ReloadTrigger::PrefixOnce),
         }
     }
 
@@ -568,17 +573,16 @@ mod imp {
             &self,
             uri: &str,
             reval_key: &str,
-            ticket: Option<ReloadTicket>,
+            trigger: ReloadTrigger,
             fetch: impl FnOnce(FetchByteStore) -> Fut,
             bytes_and_reval: impl FnOnce(&T) -> (u64, bool),
         ) -> Result<T, IoError>
         where
             Fut: Future<Output = Result<T, IoError>>,
         {
-            let reload_inner = if self.cache_reload {
-                self.backend.inner.clone()
-            } else {
-                self.backend.inner.with_cache_reload()
+            let reload_inner = match trigger {
+                ReloadTrigger::Always => self.backend.inner.clone(),
+                ReloadTrigger::PrefixOnce(_) => self.backend.inner.with_cache_reload(),
             };
             self.invalidate_uri(uri);
             self.telemetry.write(|t| t.cache_misses += 1);
@@ -587,7 +591,7 @@ mod imp {
             if n > 0 {
                 self.telemetry.write(|t| t.remote_bytes_fetched += n);
             }
-            if should_reval && let Some(ref ticket) = ticket {
+            if should_reval && let ReloadTrigger::PrefixOnce(ref ticket) = trigger {
                 self.mark_revalidated(reval_key, ticket);
             }
             Ok(val)
@@ -758,12 +762,12 @@ mod imp {
                     });
                 }
                 let reval_key = format!("{uri_owned}\0r:{offset}:{len}");
-                if let Some(ticket) = store.reload_ticket(&uri_owned, &reval_key) {
+                if let Some(trigger) = store.reload_trigger(&uri_owned, &reval_key) {
                     return store
                         .run_reload(
                             &uri_owned,
                             &reval_key,
-                            ticket,
+                            trigger,
                             |inner| {
                                 let uri = uri_owned.clone();
                                 let val = validator_owned.clone();
@@ -980,12 +984,12 @@ mod imp {
                     }));
                 }
                 let reval_key = format!("{uri_owned}\0s:{suffix_len}");
-                if let Some(ticket) = store.reload_ticket(&uri_owned, &reval_key) {
+                if let Some(trigger) = store.reload_trigger(&uri_owned, &reval_key) {
                     return store
                         .run_reload(
                             &uri_owned,
                             &reval_key,
-                            ticket,
+                            trigger,
                             |inner| {
                                 let uri = uri_owned.clone();
                                 async move {
@@ -1033,12 +1037,12 @@ mod imp {
                     return Ok(Some(blob.size().max(0.0) as u64));
                 }
                 let reval_key = format!("{uri_owned}\0size");
-                if let Some(ticket) = store.reload_ticket(&uri_owned, &reval_key) {
+                if let Some(trigger) = store.reload_trigger(&uri_owned, &reval_key) {
                     return store
                         .run_reload(
                             &uri_owned,
                             &reval_key,
-                            ticket,
+                            trigger,
                             |inner| {
                                 let uri = uri_owned.clone();
                                 async move { inner.get_size_with_signal(&uri, None).await }
@@ -1084,12 +1088,12 @@ mod imp {
                     }
                     return read_blob_slice(&blob, 0, total).await;
                 }
-                if let Some(ticket) = store.reload_ticket(&uri_owned, &uri_owned) {
+                if let Some(trigger) = store.reload_trigger(&uri_owned, &uri_owned) {
                     return store
                         .run_reload(
                             &uri_owned,
                             &uri_owned,
-                            ticket,
+                            trigger,
                             |inner| {
                                 let uri = uri_owned.clone();
                                 async move {
@@ -1190,8 +1194,8 @@ mod imp {
         where
             Fut: Future<Output = Result<T, IoError>>,
         {
-            let reload_ticket = self.reload_ticket(uri, reval_key);
-            if reload_ticket.is_some() {
+            let trigger = self.reload_trigger(uri, reval_key);
+            if trigger.is_some() {
                 self.backend.reload_uris.write(|v| v.push(uri.to_string()));
             }
             self.telemetry.write(|t| t.cache_misses += 1);
@@ -1200,7 +1204,7 @@ mod imp {
             if n > 0 {
                 self.telemetry.write(|t| t.remote_bytes_fetched += n);
             }
-            if should_reval && let Some(Some(ref ticket)) = reload_ticket {
+            if should_reval && let Some(ReloadTrigger::PrefixOnce(ref ticket)) = trigger {
                 self.mark_revalidated(reval_key, ticket);
             }
             Ok(val)

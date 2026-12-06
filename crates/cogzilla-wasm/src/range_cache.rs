@@ -55,7 +55,7 @@ impl CachedSpan {
 /// stale overlapping bytes in either direction.
 struct UriEntry {
     version: (Option<String>, Option<String>),
-    /// Monotonic fetch epoch that established `version`; prevents an older in-flight
+    /// Latest fetch epoch that confirmed `version`; prevents an older in-flight
     /// request from clobbering a newer generation that finished first.
     version_epoch: u64,
     spans: Vec<CachedSpan>,
@@ -261,13 +261,14 @@ impl CompressedRangeCache {
             return;
         }
         let incoming = (resp.etag.clone(), resp.last_modified.clone());
-        if let Some(entry) = self.by_uri.get(uri)
-            && entry.version != incoming
-        {
-            if fetch_epoch < entry.version_epoch {
+        if let Some(entry) = self.by_uri.get_mut(uri) {
+            if entry.version == incoming {
+                entry.version_epoch = entry.version_epoch.max(fetch_epoch);
+            } else if fetch_epoch < entry.version_epoch {
                 return;
+            } else {
+                self.remove_uri_spans(uri);
             }
-            self.remove_uri_spans(uri);
         }
 
         let len = resp.bytes.len();
@@ -311,7 +312,6 @@ impl CompressedRangeCache {
             version_epoch: fetch_epoch,
             spans: Vec::new(),
         });
-        entry.version_epoch = entry.version_epoch.max(fetch_epoch);
         entry.spans.push(span);
         self.lru.push_back((id, uri.to_string()));
     }
@@ -781,6 +781,16 @@ mod tests {
             last_modified: None,
         };
         assert!(cache.get(uri, 0, 4, Some(&v1)).is_none());
+
+        // A duplicate, empty, or oversized response still confirms the resident generation (#2375).
+        for confirmation in [&[2][..], &[], &[2; 5]] {
+            let mut cache = CompressedRangeCache::new(4);
+            cache.insert(uri, 0, &mk_resp(&[2], Some("v2")));
+            let stale = cache.begin_fetch();
+            cache.insert(uri, 0, &mk_resp(confirmation, Some("v2")));
+            cache.insert_for_fetch(uri, 0, &mk_resp(&[1], Some("v1")), stale);
+            assert_eq!(cache.get(uri, 0, 1, None).unwrap().bytes.as_ref(), &[2]);
+        }
     }
 
     #[test]

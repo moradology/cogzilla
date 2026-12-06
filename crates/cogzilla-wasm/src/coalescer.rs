@@ -145,10 +145,12 @@ pub(crate) mod wasm_impl {
             }
             let next = prev - 1;
             self.live_waiters.set(next);
-            if next == 0 && cancelled && !self.aborted.replace(true) {
-                if let Some(ref ac) = self.abort_controller {
-                    abort_controller(ac);
-                }
+            if next == 0
+                && cancelled
+                && !self.aborted.replace(true)
+                && let Some(ref ac) = self.abort_controller
+            {
+                abort_controller(ac);
             }
         }
 
@@ -157,12 +159,41 @@ pub(crate) mod wasm_impl {
         }
     }
 
-    struct WaiterState {
-        result: Option<Result<RangeResponse, IoError>>,
-        waker: Option<Waker>,
-        cancelled: bool,
-        completed: bool,
-        flight: Option<Rc<SpanFlight>>,
+    enum WaiterState {
+        Pending {
+            waker: Option<Waker>,
+            flight: Option<Rc<SpanFlight>>,
+        },
+        Ready(Result<RangeResponse, IoError>),
+        Consumed,
+        Cancelled,
+    }
+
+    impl WaiterState {
+        fn new() -> Self {
+            Self::Pending { waker: None, flight: None }
+        }
+
+        fn is_cancelled(&self) -> bool {
+            matches!(self, Self::Cancelled)
+        }
+
+        fn attach_flight(&mut self, flight: Rc<SpanFlight>) {
+            if let Self::Pending { flight: slot, .. } = self {
+                *slot = Some(flight);
+            }
+        }
+
+        /// Transition out of `Pending` into `next`, returning any parked `(waker, flight)`.
+        /// No-op once completed, consumed, or cancelled, making double-release of `flight` unrepresentable.
+        fn finish_pending(&mut self, next: Self) -> Option<(Option<Waker>, Option<Rc<SpanFlight>>)> {
+            matches!(self, Self::Pending { .. }).then(|| {
+                let Self::Pending { waker, flight } = std::mem::replace(self, next) else {
+                    unreachable!()
+                };
+                (waker, flight)
+            })
+        }
     }
 
     struct WaiterFuture {
@@ -174,27 +205,31 @@ pub(crate) mod wasm_impl {
 
         fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
             let mut st = self.state.borrow_mut();
-            if let Some(res) = st.result.take() {
-                Poll::Ready(res)
-            } else {
-                st.waker = Some(cx.waker().clone());
-                Poll::Pending
+            match &mut *st {
+                WaiterState::Pending { waker, .. } => {
+                    *waker = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+                WaiterState::Ready(_) => {
+                    let WaiterState::Ready(res) =
+                        std::mem::replace(&mut *st, WaiterState::Consumed)
+                    else {
+                        unreachable!()
+                    };
+                    Poll::Ready(res)
+                }
+                WaiterState::Consumed | WaiterState::Cancelled => Poll::Pending,
             }
         }
     }
 
     impl Drop for WaiterFuture {
         fn drop(&mut self) {
-            let flight = {
-                let mut st = self.state.borrow_mut();
-                if st.completed || st.cancelled {
-                    None
-                } else {
-                    st.cancelled = true;
-                    st.waker = None;
-                    st.flight.take()
-                }
-            };
+            let flight = self
+                .state
+                .borrow_mut()
+                .finish_pending(WaiterState::Cancelled)
+                .and_then(|(_waker, flight)| flight);
             if let Some(f) = flight {
                 f.release_one(true);
             }
@@ -202,14 +237,9 @@ pub(crate) mod wasm_impl {
     }
 
     fn complete_waiter(waiter: &Rc<RefCell<WaiterState>>, res: Result<RangeResponse, IoError>) {
-        let (waker, flight) = {
-            let mut st = waiter.borrow_mut();
-            if st.completed || st.cancelled {
-                return;
-            }
-            st.completed = true;
-            st.result = Some(res);
-            (st.waker.take(), st.flight.take())
+        let Some((waker, flight)) = waiter.borrow_mut().finish_pending(WaiterState::Ready(res))
+        else {
+            return;
         };
         if let Some(f) = flight {
             f.release_one(false);
@@ -279,6 +309,7 @@ pub(crate) mod wasm_impl {
     /// Complete all waiters in a coalesced span from an already-buffered [`RangeResponse`],
     /// sharing the exact same EOF, truncation, and cache-publication rules between the streaming
     /// fallback and standard `FetchByteStore` paths.
+    #[allow(clippy::too_many_arguments)]
     fn finish_buffered_span<F>(
         uri: &str,
         span_start: u64,
@@ -580,7 +611,7 @@ pub(crate) mod wasm_impl {
 
         let mut slots: Vec<StreamSlot> = Vec::with_capacity(span_waiters.len());
         for (req, w) in span_waiters {
-            if w.borrow().cancelled {
+            if w.borrow().is_cancelled() {
                 continue;
             }
             let expected_len = total_size.map_or(u64::from(req.len), |t| {
@@ -667,7 +698,7 @@ pub(crate) mod wasm_impl {
                 if slot.done {
                     continue;
                 }
-                if slot.waiter.borrow().cancelled {
+                if slot.waiter.borrow().is_cancelled() {
                     slot.done = true;
                     slot.buf = None;
                     active = active.saturating_sub(1);
@@ -720,7 +751,7 @@ pub(crate) mod wasm_impl {
         // buffered path: a clean EOF with unknown total length satisfies range probes, whereas a
         // known-length truncation or aborted stream fails with Transport.
         for slot in slots {
-            if !slot.done && !slot.waiter.borrow().cancelled {
+            if !slot.done && !slot.waiter.borrow().is_cancelled() {
                 if clean_eof && total_size.is_none() {
                     let mut buf = slot.buf.unwrap_or_default();
                     buf.truncate(slot.written);
@@ -839,13 +870,7 @@ pub(crate) mod wasm_impl {
             };
             let cfg = self.config();
             let key = BatchKey::new(&uri, validator.as_ref());
-            let waiter = Rc::new(RefCell::new(WaiterState {
-                result: None,
-                waker: None,
-                cancelled: false,
-                completed: false,
-                flight: None,
-            }));
+            let waiter = Rc::new(RefCell::new(WaiterState::new()));
 
             let (batch_rc, is_new, should_early_flush) = {
                 let mut map = self.pending.borrow_mut();
@@ -921,7 +946,7 @@ pub(crate) mod wasm_impl {
             // Pre-dispatch pruning (#1393 / #1385): drop any caller that canceled before flush!
             let items: Vec<QueuedRange> = items
                 .into_iter()
-                .filter(|q| !q.waiter.borrow().cancelled)
+                .filter(|q| !q.waiter.borrow().is_cancelled())
                 .collect();
             if items.is_empty() {
                 return;
@@ -965,7 +990,7 @@ pub(crate) mod wasm_impl {
                 };
                 let flight = SpanFlight::new(span_waiters.len(), ac);
                 for (_, w) in &span_waiters {
-                    w.borrow_mut().flight = Some(Rc::clone(&flight));
+                    w.borrow_mut().attach_flight(Rc::clone(&flight));
                 }
                 let fetch_epoch = range_cache_c.borrow_mut().begin_fetch();
 
