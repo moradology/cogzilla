@@ -177,31 +177,6 @@ pub fn render_bandmath1<const N: usize>(
 }
 
 /// Fused Dual-Pol SAR False-Color RGB kernel (`[VV, VH]` linear power -> `[VV_dB, VH_dB, VV_dB - VH_dB]`).
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn sample_sar_band(
-    src: &BandSource<'_>,
-    u: f32,
-    v: f32,
-    resample: ResampleMode,
-    clean: bool,
-    wide: Option<&WidenedSampler>,
-    scale_x: f32,
-    scale_y: f32,
-) -> f32 {
-    if let Some(w) = wide {
-        return w.sample(src, u, v);
-    }
-    match (resample, clean) {
-        (ResampleMode::Cubic, _) => sample_cubic(src, u, v),
-        (ResampleMode::Bilinear, true) => sample_bilinear::<true>(src, u, v),
-        (ResampleMode::Bilinear, false) => sample_bilinear::<false>(src, u, v),
-        (ResampleMode::Nearest, true) => sample_nearest::<true>(src, u, v),
-        (ResampleMode::Nearest, false) => sample_nearest::<false>(src, u, v),
-        (other, _) => sample_general_unwidened(src, u, v, scale_x, scale_y, other),
-    }
-}
-
 pub fn render_sar_rgb<const N: usize>(
     plan: &CoordPlan<N>,
     srcs: &[BandSource<'_>; 2],
@@ -233,8 +208,8 @@ pub fn render_sar_rgb<const N: usize>(
             Some(w) => (Some(&w[0]), Some(&w[1])),
             None => (None, None),
         };
-        let vv = sample_sar_band(&srcs[0], u, v, style.resample, clean, w0, scale_x, scale_y);
-        let vh = sample_sar_band(&srcs[1], u, v, style.resample, clean, w1, scale_x, scale_y);
+        let vv = super::rgb::sample_band_with_widened(&srcs[0], u, v, style.resample, clean, w0, scale_x, scale_y);
+        let vh = super::rgb::sample_band_with_widened(&srcs[1], u, v, style.resample, clean, w1, scale_x, scale_y);
         let vv_db = fast_db_from_power(vv);
         let vh_db = fast_db_from_power(vh);
         (vv_db, vh_db, vv_db - vh_db)

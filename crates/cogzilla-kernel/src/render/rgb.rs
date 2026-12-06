@@ -1772,10 +1772,10 @@ pub fn lupton_rgb_u8(r: f32, g: f32, b: f32, params: &LuptonParams) -> [u8; 3] {
     [rf as u8, gf as u8, bf as u8]
 }
 
-/// Fused 3-band Lupton `asinh` RGB tile kernel operating directly on unclipped `f32` samples.
+/// Sample a single band with an optional precomputed [`super::WidenedSampler`].
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn sample_lupton_band(
+pub(super) fn sample_band_with_widened(
     src: &BandSource<'_>,
     u: f32,
     v: f32,
@@ -1834,9 +1834,9 @@ pub fn render_lupton_rgb<const N: usize>(
             None => (None, None, None),
         };
         (
-            sample_lupton_band(&srcs[0], u, v, resample, clean, w0, scale_x, scale_y),
-            sample_lupton_band(&srcs[1], u, v, resample, clean, w1, scale_x, scale_y),
-            sample_lupton_band(&srcs[2], u, v, resample, clean, w2, scale_x, scale_y),
+            sample_band_with_widened(&srcs[0], u, v, resample, clean, w0, scale_x, scale_y),
+            sample_band_with_widened(&srcs[1], u, v, resample, clean, w1, scale_x, scale_y),
+            sample_band_with_widened(&srcs[2], u, v, resample, clean, w2, scale_x, scale_y),
         )
     };
 

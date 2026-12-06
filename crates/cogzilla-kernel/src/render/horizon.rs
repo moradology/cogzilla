@@ -16,8 +16,8 @@ use cogzilla_raster::dem::{DemAlgorithm, OpennessKind};
 
 
 use super::dem::{
-    dem_gradient, fast_cbrt_nonneg_f32, hillshade_dot_from_grad, linear_to_srgb_ch,
-    oklab_modulate_rgb, srgb_to_linear_lut,
+    dem_gradient, hillshade_dot_from_grad, oklab_modulate_rgb, oklab_plan_to_srgb,
+    srgb_to_oklab_plan,
 };
 use super::rescale_u8;
 
@@ -1300,22 +1300,7 @@ pub fn oklab_modulate_rgb_horizon(rgb: [u8; 3], p: HorizonModulateParams) -> [u8
         dot
     };
 
-    let s2l = srgb_to_linear_lut();
-    let lr = s2l[usize::from(rgb[0])];
-    let lg = s2l[usize::from(rgb[1])];
-    let lb = s2l[usize::from(rgb[2])];
-
-    let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
-    let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
-    let s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
-
-    let l_ = fast_cbrt_nonneg_f32(l);
-    let m_ = fast_cbrt_nonneg_f32(m);
-    let s_ = fast_cbrt_nonneg_f32(s);
-
-    let l_ok = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
-    let a_ok = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
-    let b_ok = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
+    let [l_ok, dl, dm, ds] = srgb_to_oklab_plan(rgb);
 
     let mut l_new = if blend > 0.0 {
         let delta = eff_dot - flat_dot;
@@ -1339,36 +1324,7 @@ pub fn oklab_modulate_rgb_horizon(rgb: [u8; 3], p: HorizonModulateParams) -> [u8
     }
     l_new = l_new.clamp(0.0, 1.0);
 
-    let l_p = l_new + 0.3963377774 * a_ok + 0.2158037573 * b_ok;
-    let m_p = l_new - 0.1055613458 * a_ok - 0.0638541728 * b_ok;
-    let s_p = l_new - 0.0894841775 * a_ok - 1.2914855480 * b_ok;
-
-    let l3 = l_p * l_p * l_p;
-    let m3 = m_p * m_p * m_p;
-    let s3 = s_p * s_p * s_p;
-
-    let mut or = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
-    let mut og = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
-    let mut ob = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
-
-    let g_gray = (l_new * l_new * l_new).clamp(0.0, 1.0);
-    let mut t = 1.0f32;
-    let c_min = or.min(og).min(ob);
-    if c_min < 0.0 {
-        t = t.min(g_gray / (g_gray - c_min).max(1e-6));
-    }
-    let c_max = or.max(og).max(ob);
-    if c_max > 1.0 {
-        t = t.min((1.0 - g_gray) / (c_max - g_gray).max(1e-6));
-    }
-    if t < 1.0 {
-        let t = t.max(0.0);
-        or = g_gray + t * (or - g_gray);
-        og = g_gray + t * (og - g_gray);
-        ob = g_gray + t * (ob - g_gray);
-    }
-
-    [linear_to_srgb_ch(or), linear_to_srgb_ch(og), linear_to_srgb_ch(ob)]
+    oklab_plan_to_srgb(l_new, dl, dm, ds)
 }
 
 /// Evaluate fused hypsometric `ShadedRelief` with optional horizon cast shadows and Sky-View Factor

@@ -526,7 +526,7 @@ pub(super) fn fast_cbrt_nonneg_f32(x: f32) -> f32 {
 /// OKLab `(a, b)` offsets for inverse LMS reconstruction.
 #[inline(always)]
 #[allow(clippy::excessive_precision)]
-fn srgb_to_oklab_plan(rgb: [u8; 3]) -> [f32; 4] {
+pub(super) fn srgb_to_oklab_plan(rgb: [u8; 3]) -> [f32; 4] {
     let s2l = srgb_to_linear_lut();
     let lr = s2l[usize::from(rgb[0])];
     let lg = s2l[usize::from(rgb[1])];
@@ -551,7 +551,7 @@ fn srgb_to_oklab_plan(rgb: [u8; 3]) -> [f32; 4] {
 /// chroma offsets, with smooth radial linear-sRGB gamut preservation.
 #[inline(always)]
 #[allow(clippy::excessive_precision)]
-fn oklab_plan_to_srgb(l_new: f32, dl: f32, dm: f32, ds: f32) -> [u8; 3] {
+pub(super) fn oklab_plan_to_srgb(l_new: f32, dl: f32, dm: f32, ds: f32) -> [u8; 3] {
     let l_p = l_new + dl;
     let m_p = l_new + dm;
     let s_p = l_new + ds;

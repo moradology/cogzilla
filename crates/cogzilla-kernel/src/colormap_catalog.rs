@@ -71,31 +71,9 @@ impl ColormapLut {
             if idx >= 256 {
                 continue;
             }
-            if let Some(arr) = v.as_array() {
-                if arr.len() >= 3 {
-                    let r = arr[0].as_u64().unwrap_or(0).min(255) as u8;
-                    let g = arr[1].as_u64().unwrap_or(0).min(255) as u8;
-                    let b = arr[2].as_u64().unwrap_or(0).min(255) as u8;
-                    let a = arr.get(3).and_then(|x| x.as_u64()).unwrap_or(255).min(255) as u8;
-                    rgb[idx] = [r, g, b];
-                    rgba_u32[idx] = u32::from_le_bytes([r, g, b, a]);
-                }
-            } else if let Some(s) = v.as_str() {
-                let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
-                if (hex.len() == 6 || hex.len() == 8) && hex.is_ascii()
-                    && let (Ok(r), Ok(g), Ok(b)) = (
-                        u8::from_str_radix(&hex[0..2], 16),
-                        u8::from_str_radix(&hex[2..4], 16),
-                        u8::from_str_radix(&hex[4..6], 16),
-                    ) {
-                        let a = if hex.len() == 8 {
-                            u8::from_str_radix(&hex[6..8], 16).unwrap_or(255)
-                        } else {
-                            255
-                        };
-                        rgb[idx] = [r, g, b];
-                        rgba_u32[idx] = u32::from_le_bytes([r, g, b, a]);
-                    }
+            if let Some([r, g, b, a]) = crate::colormap::parse_json_rgba(v) {
+                rgb[idx] = [r, g, b];
+                rgba_u32[idx] = u32::from_le_bytes([r, g, b, a]);
             }
         }
         Ok(Self::new(rgba_u32, rgb))
