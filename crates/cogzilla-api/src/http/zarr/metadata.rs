@@ -181,7 +181,17 @@ pub(super) async fn handle_tileset(
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (tms, reader) = (require_tms(tms_id)?, open_zarr_reader(engine, q, false, false).await?);
-    Ok(json_ok(&crate::api::metadata::build_zarr_tileset_json(tms, &reader.asset.geo, host, raw_query), "application/json"))
+    Ok(json_ok(
+        &crate::api::metadata::build_zarr_tileset_json_with_zoom(
+            tms,
+            &reader.asset.geo,
+            host,
+            raw_query,
+            q.common.minzoom,
+            q.common.maxzoom,
+        ),
+        "application/json",
+    ))
 }
 
 pub(super) async fn handle_tilejson(
@@ -232,7 +242,7 @@ pub(super) async fn handle_wmts(
     let tile_format = q.common.tile_format.as_deref().unwrap_or("png");
     let tile_scale = q.common.tile_scale.unwrap_or(1);
     Ok(text_ok(
-        crate::api::metadata::build_zarr_wmts_xml(
+        crate::api::metadata::build_zarr_wmts_xml_with_zoom(
             tms,
             &reader.asset.geo,
             &reader.asset.variable,
@@ -243,6 +253,8 @@ pub(super) async fn handle_wmts(
                 tile_scale,
                 use_epsg: q.common.use_epsg,
             },
+            q.common.minzoom,
+            q.common.maxzoom,
         ),
         "application/xml",
     ))
