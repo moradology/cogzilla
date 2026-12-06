@@ -529,6 +529,14 @@ struct PanParams {
 @group(1) @binding(2) var<storage, read> pan_u_coords: array<f32>;
 @group(1) @binding(3) var<storage, read> pan_v_coords: array<f32>;
 
+// Only the masked layout appends the V grid after the 289 U coordinates.
+fn pan_grid_v(i: u32, packed_v: bool) -> f32 {
+    if (packed_v) {
+        return pan_u_coords[289u + i];
+    }
+    return pan_v_coords[i];
+}
+
 fn eval_pan_grid2d(px: u32, py: u32, packed_v: bool) -> vec2<f32> {
     let gx_f = f32(px) * 16.0 / f32(pan_params.dst_w);
     let gy_f = f32(py) * 16.0 / f32(pan_params.dst_h);
@@ -540,16 +548,12 @@ fn eval_pan_grid2d(px: u32, py: u32, packed_v: bool) -> vec2<f32> {
     let r1 = (gy + 1u) * 17u + gx;
     let u_l = pan_u_coords[r0] + (pan_u_coords[r1] - pan_u_coords[r0]) * ty;
     let u_r = pan_u_coords[r0 + 1u] + (pan_u_coords[r1 + 1u] - pan_u_coords[r0 + 1u]) * ty;
-    let v_l = select(
-        pan_v_coords[r0] + (pan_v_coords[r1] - pan_v_coords[r0]) * ty,
-        pan_u_coords[289u + r0] + (pan_u_coords[289u + r1] - pan_u_coords[289u + r0]) * ty,
-        packed_v,
-    );
-    let v_r = select(
-        pan_v_coords[r0 + 1u] + (pan_v_coords[r1 + 1u] - pan_v_coords[r0 + 1u]) * ty,
-        pan_u_coords[289u + r0 + 1u] + (pan_u_coords[289u + r1 + 1u] - pan_u_coords[289u + r0 + 1u]) * ty,
-        packed_v,
-    );
+    let v00 = pan_grid_v(r0, packed_v);
+    let v01 = pan_grid_v(r1, packed_v);
+    let v10 = pan_grid_v(r0 + 1u, packed_v);
+    let v11 = pan_grid_v(r1 + 1u, packed_v);
+    let v_l = v00 + (v01 - v00) * ty;
+    let v_r = v10 + (v11 - v10) * ty;
     return vec2<f32>(u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx);
 }
 
