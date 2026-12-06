@@ -15,11 +15,15 @@ use std::time::{Duration, Instant};
 
 type InitJob = Box<dyn FnOnce() + Send + 'static>;
 
+enum WorkerPhase {
+    Idle,
+    Spawned,
+    Busy(Instant),
+}
+
 struct QueueState {
     jobs: VecDeque<InitJob>,
-    running: bool,
-    /// When the job now on the worker started.
-    busy_since: Option<Instant>,
+    phase: WorkerPhase,
     /// Last time a job started or a slot resolved.
     progress_at: Option<Instant>,
 }
@@ -40,8 +44,7 @@ impl InitWorker {
         Self {
             state: Mutex::new(QueueState {
                 jobs: VecDeque::new(),
-                running: false,
-                busy_since: None,
+                phase: WorkerPhase::Idle,
                 progress_at: None,
             }),
             device_lifecycle: Mutex::new(()),
@@ -69,7 +72,7 @@ impl InitWorker {
 
     /// Whether the job now running has run for `timeout` already (the driver looks wedged).
     fn stalled(st: &QueueState, timeout: Duration) -> bool {
-        st.busy_since.is_some_and(|t| t.elapsed() >= timeout)
+        matches!(st.phase, WorkerPhase::Busy(start) if start.elapsed() >= timeout)
     }
 
     fn submit(&'static self, job: InitJob) {
@@ -82,15 +85,15 @@ impl InitWorker {
             return;
         }
         st.jobs.push_back(job);
-        if st.running {
+        if !matches!(st.phase, WorkerPhase::Idle) {
             return;
         }
-        st.running = true;
+        st.phase = WorkerPhase::Spawned;
         let spawned = std::thread::Builder::new()
             .name("cogzilla-gpu-init".into())
             .spawn(move || self.drain());
         if let Err(e) = spawned {
-            st.running = false;
+            st.phase = WorkerPhase::Idle;
             let dropped = std::mem::take(&mut st.jobs);
             drop(st);
             tracing::warn!("failed to spawn GPU init thread ({e}); falling back to CPU");
@@ -104,12 +107,12 @@ impl InitWorker {
             let job = {
                 let mut st = self.lock();
                 let Some(job) = st.jobs.pop_front() else {
-                    st.running = false;
-                    st.busy_since = None;
+                    st.phase = WorkerPhase::Idle;
                     return;
                 };
-                st.busy_since = Some(Instant::now());
-                st.progress_at = st.busy_since;
+                let start = Instant::now();
+                st.phase = WorkerPhase::Busy(start);
+                st.progress_at = Some(start);
                 job
             };
             if std::panic::catch_unwind(AssertUnwindSafe(job)).is_err() {

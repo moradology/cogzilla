@@ -788,7 +788,11 @@ where
     let method = opts.pixel_selection;
     let wide_f64 =
         method != Selection::Count && matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64);
-    let mut fold_state = MosaicFoldState::new();
+    let mut fold_state = if wide_f64 {
+        MosaicFoldState::new_f64()
+    } else {
+        MosaicFoldState::new_f32()
+    };
     let mut tracker = SceneErrorTracker::default();
 
     // Non-`First` pixel selections never early-exit, so pipeline up to `MOSAIC_SCENES_AHEAD`
@@ -923,7 +927,6 @@ where
             tracker.merge(local_tracker);
             if let Some(RenderedFoldScene { raw, score_raw, last_band_scores }) = rendered? {
                 fold_state.push_raw(
-                    wide_f64,
                     default_raw_band_count(&scene_bands, Selection::First),
                     &RawSceneFoldParams {
                         working_limit: MAX_MEDIAN_BUFFER_BYTES,
@@ -966,7 +969,7 @@ where
         )
     };
     if wide_f64 {
-        let offload_cpu = fold_state.has_f64()
+        let offload_cpu = widest_sample_type.is_some()
             && n_px >= 256 * 256
             && (method.holds_scenes() || n_px >= 512 * 512);
         return block_in_place_if_multithread(offload_cpu, || {
@@ -977,7 +980,7 @@ where
     let gpu_selected = fold_state.try_gpu_composite(tiler, out_dim, out_dim);
 
     let offload_cpu = gpu_selected.is_none()
-        && fold_state.has_f32()
+        && widest_sample_type.is_some()
         && n_px >= 256 * 256
         && (method.holds_scenes() || n_px >= 512 * 512);
     block_in_place_if_multithread(offload_cpu, || {

@@ -301,15 +301,26 @@ pub fn apply_point_filters(
     Ok(())
 }
 
-/// Pre-validated stacking & expression-rewriting plan shared by single-point (`/stac/point`) and
+/// Pre-validated stacking & expression-rewriting mode shared by single-point (`/stac/point`) and
 /// multi-point (`/stac/points`, `/stac/profile`) STAC samplers.
-pub(crate) struct StacPointStackPlan {
-    pub single_pick: Option<Vec<u16>>,
-    pub single_asset_expr: bool,
-    pub named: bool,
+pub(crate) enum PointStackMode {
+    SingleAsset { pick: Option<Vec<u16>> },
+    Named,
+    Positional,
 }
 
-impl StacPointStackPlan {
+impl PointStackMode {
+    pub(crate) fn is_single_asset(&self) -> bool {
+        matches!(self, Self::SingleAsset { .. })
+    }
+
+    pub(crate) fn pick(&self) -> Option<&[u16]> {
+        match self {
+            Self::SingleAsset { pick } => pick.as_deref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn prepare(
         names: &[String],
         entry_opts: &[(Option<String>, Option<Vec<u16>>)],
@@ -317,28 +328,27 @@ impl StacPointStackPlan {
         expr_raw: Option<&str>,
         has_rewritten_expr: bool,
     ) -> Result<Self, TilerError> {
-        let single_pick: Option<Vec<u16>> = match entry_opts {
-            [(None, Some(sel))] if has_rewritten_expr => Some(sel.clone()),
-            _ => None,
-        };
-        let single_asset_expr = names.len() == 1
-            && has_rewritten_expr
-            && (single_pick.is_some()
-                || entry_opts.iter().all(|(own, sel)| own.is_none() && sel.is_none()));
-        let named = stac_prefix == "stac"
-            && names.len() > 1
-            && expr_raw.is_some_and(|expr| names_in_expression(expr, names));
-        if named && entry_opts.iter().any(|(own, _)| own.is_some()) {
-            return Err(TilerError::BadRequest(
-                "an expression over the results of the assets' own band math takes b1..bn, not asset names"
-                    .into(),
-            ));
+        if names.len() == 1 && has_rewritten_expr {
+            match entry_opts {
+                [(None, Some(sel))] => return Ok(Self::SingleAsset { pick: Some(sel.clone()) }),
+                _ if entry_opts.iter().all(|(own, sel)| own.is_none() && sel.is_none()) => {
+                    return Ok(Self::SingleAsset { pick: None });
+                }
+                _ => {}
+            }
         }
-        Ok(Self {
-            single_pick,
-            single_asset_expr,
-            named,
-        })
+        if stac_prefix == "stac" && names.len() > 1
+            && expr_raw.is_some_and(|expr| names_in_expression(expr, names))
+        {
+            if entry_opts.iter().any(|(own, _)| own.is_some()) {
+                return Err(TilerError::BadRequest(
+                    "an expression over the results of the assets' own band math takes b1..bn, not asset names"
+                        .into(),
+                ));
+            }
+            return Ok(Self::Named);
+        }
+        Ok(Self::Positional)
     }
 }
 
@@ -407,18 +417,13 @@ pub fn assemble_single_epoch_stac_point(
 ) -> Result<Value, TilerError> {
     let mut all_vals = Vec::new();
     let mut all_names = Vec::new();
-    let plan = StacPointStackPlan::prepare(
+    let mode = PointStackMode::prepare(
         &names,
         &entry_opts,
         stac_prefix,
         expr_raw,
         rewritten_expr.is_some(),
     )?;
-    let StacPointStackPlan {
-        single_pick,
-        single_asset_expr,
-        named,
-    } = plan;
     let mut used_asset_bidx = false;
     let asset_names = names.clone();
     let mut stacked: Vec<Vec<u16>> = Vec::with_capacity(names.len());
@@ -428,7 +433,7 @@ pub fn assemble_single_epoch_stac_point(
             if asset_as_band {
                 validate_asset_as_band_single(&name, own.as_deref(), sel.as_deref(), vs.len())?;
             }
-            if !single_asset_expr
+            if !mode.is_single_asset()
                 && let Some(expr_str) = own.as_deref()
             {
                 for expr in expression_parts(expr_str) {
@@ -440,7 +445,7 @@ pub fn assemble_single_epoch_stac_point(
                     all_names.push(format!("{name}_{expr}"));
                     on_stack.push(0);
                 }
-            } else if !single_asset_expr
+            } else if !mode.is_single_asset()
                 && let Some(sel) = sel.as_deref()
             {
                 used_asset_bidx = true;
@@ -456,7 +461,7 @@ pub fn assemble_single_epoch_stac_point(
                     all_names.push(if asset_as_band { name.clone() } else { format!("{name}_b{b}") });
                     on_stack.push(b);
                 }
-            } else if asset_as_band && single_pick.is_none() {
+            } else if asset_as_band && mode.pick().is_none() {
                 if let Some(v) = vs.first() {
                     all_vals.push(v.clone());
                     all_names.push(name.clone());
@@ -473,10 +478,9 @@ pub fn assemble_single_epoch_stac_point(
         stacked.push(on_stack);
     }
     let stack_names = all_names.clone();
-    let rewritten_expr = match expr_raw {
-        Some(expr) if named => Some(rewrite_named_stac_point_expr(expr, &asset_names, &stacked)?),
-        Some(expr) if single_pick.is_some() => {
-            let sel = single_pick.as_deref().unwrap_or_default();
+    let rewritten_expr = match (expr_raw, &mode) {
+        (Some(expr), PointStackMode::Named) => Some(rewrite_named_stac_point_expr(expr, &asset_names, &stacked)?),
+        (Some(expr), PointStackMode::SingleAsset { pick: Some(sel) }) => {
             let read: &[String] = if stac_prefix == "stac" { &asset_names } else { &[] };
             Some(rewrite_stac_expr_with(
                 expr,
@@ -502,12 +506,12 @@ pub fn assemble_single_epoch_stac_point(
     });
     let point_bidx: &[u16] = if used_asset_bidx && rewritten_expr.is_none() { &[] } else { bidx };
     apply_point_filters(&mut pt_json, rewritten_expr.as_deref(), point_bidx)?;
-    if let Some(request) = if single_pick.is_some() { rewritten_expr.as_deref() } else { expr_raw } {
+    if let Some(request) = if mode.pick().is_some() { rewritten_expr.as_deref() } else { expr_raw } {
         let described: Vec<Value> = expression_parts(request)
             .map(|part| {
                 json!(substitute_band_tokens(part, |k| {
                     let token = format!("b{k}");
-                    if single_pick.is_none() && stac_prefix == "stac" && asset_names.contains(&token) {
+                    if mode.pick().is_none() && stac_prefix == "stac" && asset_names.contains(&token) {
                         return None;
                     }
                     stack_names.get(k.wrapping_sub(1)).cloned()

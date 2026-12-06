@@ -171,7 +171,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let mut first_acc: Option<FirstAccumulator> = None;
     let mut first_alpha_out: Option<Vec<f32>> = None;
     let mut first_used_continuous_alpha = false;
-    let mut fold_state = MosaicFoldState::new();
+    let mut fold_state = MosaicFoldState::new_f32();
     let mut tracker = SceneErrorTracker::default();
 
     let headers = if scenes.len() > 1
@@ -202,7 +202,17 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             .collect();
         let format_st = prescanned_widest_st.unwrap_or(sample_type);
         let mut bands = build_bands(data_bands, format_st)?;
-        let scene_fmt = *eff_fmt.get_or_insert_with(|| resolve_scene_fmt(&cogs[0], &bands, format_st));
+        let scene_fmt = match eff_fmt {
+            Some(f) => f,
+            None => {
+                let f = resolve_scene_fmt(&cogs[0], &bands, format_st);
+                if matches!(f, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+                    fold_state = MosaicFoldState::new_f64();
+                }
+                eff_fmt = Some(f);
+                f
+            }
+        };
         let is_float_out = matches!(
             scene_fmt,
             OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
@@ -427,7 +437,6 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 opts.nodata,
             );
             if !fold_state.push_raw(
-                use_f64,
                 bands.output_bands().max(1),
                 &RawSceneFoldParams {
                     working_limit: if configured {
@@ -704,7 +713,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     let mut headers = None;
     let mut use_f64 = false;
     let mut lease = tiler.working_mem.try_acquire(0)?;
-    let mut fold_state = MosaicFoldState::new();
+    let mut fold_state = MosaicFoldState::new_f32();
     // Scenes the exact fast path already failed to open stay recorded in `tracker` (so they still
     // reach `X-Failed-Assets` when `First` finishes early) and are not re-fetched here.
     let fast_path_failed = tracker.failed_assets.len();
@@ -820,6 +829,9 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             let hrefs = scenes[scene_i + 1..].iter().flatten().cloned().collect();
             let prepared = MosaicHeaders::scan(tiler, hrefs, &cogs, true).await;
             use_f64 = prepared.needs_f64();
+            if use_f64 {
+                fold_state = MosaicFoldState::new_f64();
+            }
             headers = Some(prepared);
         }
         let planned_nb = default_raw_band_count(&bands, method).max(1);
@@ -901,7 +913,6 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             opts.nodata,
         );
         if !fold_state.push_raw(
-            use_f64,
             bands.output_bands().max(1),
             &RawSceneFoldParams {
                 working_limit: stats_cap,
