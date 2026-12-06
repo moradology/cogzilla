@@ -1238,10 +1238,11 @@ impl ExprProgram {
         }
         let max_depth = compute_max_depth(&p.ops)?;
 
-        let mut out_halos = vec![0u16; p.stages.len()];
         let mut total_halo = 0u16;
         for i in (0..p.stages.len()).rev() {
-            let in_halo = out_halos[i] + u16::from(p.stages[i].radius);
+            let (dependencies, remaining) = p.stages.split_at_mut(i);
+            let stage = &remaining[0];
+            let in_halo = u16::from(stage.out_halo) + u16::from(stage.radius);
             if in_halo > Self::MAX_HALO_PX as u16 {
                 return Err(format!(
                     "total spatial halo ({in_halo} px) exceeds maximum allowed ({} px)",
@@ -1249,16 +1250,12 @@ impl ExprProgram {
                 ));
             }
             total_halo = total_halo.max(in_halo);
-            for &op in &p.stages[i].input_ops {
+            for &op in &stage.input_ops {
                 if let Op::LoadStage(dep) = op {
-                    let dep_idx = dep as usize;
-                    out_halos[dep_idx] = out_halos[dep_idx].max(in_halo);
+                    let dependency = &mut dependencies[dep as usize];
+                    dependency.out_halo = dependency.out_halo.max(in_halo as u8);
                 }
             }
-        }
-
-        for (stage, oh) in p.stages.iter_mut().zip(out_halos) {
-            stage.out_halo = oh as u8;
         }
 
         Ok(Self {
