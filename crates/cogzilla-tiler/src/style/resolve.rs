@@ -804,7 +804,8 @@ pub fn build_render_style(
                     || !rescale_vals.is_empty()
                     || pq.unscale
                     || !matches!(sample_type, SampleType::Uint8));
-            let trivial_rgb = if can_direct_rgb
+            let rescale = || dtype_rgb_rescale(rescale_vals, sample_type, "band count");
+            if can_direct_rgb
                 && let (Some(b0), Some(b1), Some(b2)) = (
                     parse_trivial_band_ref(parts[0]),
                     parse_trivial_band_ref(parts[1]),
@@ -814,29 +815,16 @@ pub fn build_render_style(
                 && b1 <= usize::from(default_bands)
                 && b2 <= usize::from(default_bands)
             {
-                Some([b0 as u16, b1 as u16, b2 as u16])
-            } else {
-                None
-            };
-            let progs = if trivial_rgb.is_none() {
-                let compile = |p: &str| compile_expr_cached(p, pq.expr_op_budget);
-                Some([compile(parts[0])?, compile(parts[1])?, compile(parts[2])?])
-            } else {
-                None
-            };
-            let (rmin, rmax) = dtype_rgb_rescale(rescale_vals, sample_type, "band count")?;
-            if let Some(bands_1based) = trivial_rgb {
+                let (rmin, rmax) = rescale()?;
                 return Ok(RenderStyle::Rgb {
-                    bands_1based,
+                    bands_1based: [b0 as u16, b1 as u16, b2 as u16],
                     rescale_min: rmin,
                     rescale_max: rmax,
                 });
             }
-            let Some(progs) = progs else {
-                return Err(TilerError::BadRequest(
-                    "internal error: expression programs missing for non-trivial RGB".into(),
-                ));
-            };
+            let compile = |p: &str| compile_expr_cached(p, pq.expr_op_budget);
+            let progs = [compile(parts[0])?, compile(parts[1])?, compile(parts[2])?];
+            let (rmin, rmax) = rescale()?;
             return Ok(RenderStyle::ExprRgb {
                 progs,
                 rescale_min: rmin,
