@@ -3,9 +3,8 @@ use std::sync::Arc;
 
 use cogzilla_io::{ByteStore, is_local_or_non_remote_uri};
 use cogzilla_parquet::{
-    GeoCrsState, PhysicalType, SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence,
-    aggregate_spatial_bounds, extract_rg_bbox_evidence_with_meta, find_bbox_cols,
-    is_geoparquet_path, parse_footer_with_fetch, parse_geo_metadata,
+    GeoCrsState, GeoParquetSpatialIndex, PhysicalType, SPECULATIVE_FOOTER_BYTES,
+    SpatialBoundEvidence, is_geoparquet_path, parse_footer_with_fetch,
 };
 use serde_json::Value;
 
@@ -133,15 +132,11 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
     )
     .await?;
 
-    let geo_meta = parse_geo_metadata(&meta)
+    let spatial = GeoParquetSpatialIndex::from_meta(&meta)
         .map_err(|e| CatalogError::BadRequest(e.to_string()))?;
-    let geom_col_name = geo_meta
-        .as_ref()
-        .map(|g| g.primary_column.clone())
-        .unwrap_or_else(|| "geometry".to_string());
-    let primary_geo = geo_meta.as_ref().and_then(|g| g.primary());
-    if let Some(col) = primary_geo {
-        match col.crs_state() {
+    let geom_col_name = &spatial.primary_col;
+    if let Some(ref crs_state) = spatial.crs_state {
+        match crs_state {
             GeoCrsState::DefaultCrs84 => {}
             GeoCrsState::Unknown => {
                 return Err(CatalogError::BadRequest(format!(
@@ -156,49 +151,29 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
             GeoCrsState::Declared(_) => {}
         }
     }
-    let bounds_from_geo = primary_geo.and_then(|c| c.bbox);
-    let covering_bbox = primary_geo.and_then(|c| c.covering_bbox.as_ref());
-    let bbox_cols = find_bbox_cols(&meta, covering_bbox);
+    let bbox_cols = spatial.bbox_cols;
     let geometry_leaf = meta
         .leaf_by_path(&[geom_col_name.as_str()])
         .filter(|l| l.physical_type == PhysicalType::ByteArray)
         .map(|l| l.leaf_index);
-    let datetime_leaf = meta
-        .leaf_by_path(&["datetime"])
-        .or_else(|| meta.leaf_by_path(&["properties", "datetime"]))
-        .map(|l| l.leaf_index);
-    let start_datetime_leaf = meta
-        .leaf_by_path(&["start_datetime"])
-        .or_else(|| meta.leaf_by_path(&["properties", "start_datetime"]))
-        .map(|l| l.leaf_index);
-    let end_datetime_leaf = meta
-        .leaf_by_path(&["end_datetime"])
-        .or_else(|| meta.leaf_by_path(&["properties", "end_datetime"]))
-        .map(|l| l.leaf_index);
-    let collection_leaf = meta
-        .leaf_by_path(&["collection"])
-        .or_else(|| meta.leaf_by_path(&["properties", "collection"]))
-        .map(|l| l.leaf_index);
-    let id_leaf = meta
-        .leaf_by_path(&["id"])
-        .or_else(|| meta.leaf_by_path(&["properties", "id"]))
-        .map(|l| l.leaf_index);
+    let top_or_prop = |name: &str| {
+        meta.leaf_by_path(&[name])
+            .or_else(|| meta.leaf_by_path(&["properties", name]))
+            .map(|l| l.leaf_index)
+    };
+    let datetime_leaf = top_or_prop("datetime");
+    let start_datetime_leaf = top_or_prop("start_datetime");
+    let end_datetime_leaf = top_or_prop("end_datetime");
+    let collection_leaf = top_or_prop("collection");
+    let id_leaf = top_or_prop("id");
     let asset_schema = if require_assets {
         detect_asset_schema(&meta)?
     } else {
         detect_asset_schema(&meta).unwrap_or(super::AssetSchema::None)
     };
-
-    let rg_bounds: Vec<SpatialBoundEvidence> = meta
-        .row_groups
-        .iter()
-        .map(|rg| extract_rg_bbox_evidence_with_meta(rg, bbox_cols, &meta))
-        .collect();
-
-    let bounds_wgs84 = match bounds_from_geo {
-        Some(b) => SpatialBoundEvidence::KnownOuterBound(b),
-        None => aggregate_spatial_bounds(&rg_bounds),
-    };
+    let spherical_edges = spatial.primary_meta().is_some_and(|c| c.spherical_edges);
+    let rg_bounds = spatial.rg_bounds;
+    let bounds_wgs84 = spatial.file_bounds;
     let mut prop_leaves = HashMap::new();
     for leaf in &meta.leaves {
         if leaf.path.len() == 1 {
@@ -216,7 +191,7 @@ pub(super) async fn open_parquet_partition_inner<S: ByteStore>(
         tail: tail_reader,
         meta: Arc::new(meta),
         bbox_cols,
-        spherical_edges: primary_geo.is_some_and(|c| c.spherical_edges),
+        spherical_edges,
         rg_bounds,
         geometry_leaf,
         datetime_leaf,

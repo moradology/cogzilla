@@ -12,10 +12,10 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use bytes::Bytes;
 use cogzilla_parquet::{
-    BboxCols, DecodedColumn, FileMetaData, GeoCrs, GeoCrsState, GeoParquetMeta, LeafColumn,
-    LogicalType, PARQUET_MAGIC, PhysicalType, SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence,
-    aggregate_spatial_bounds, decode_admitted_row_group, extract_rg_bbox_evidence_with_meta,
-    find_bbox_cols, parse_footer_with_fetch, parse_geo_metadata, plan_row_group_leaves,
+    BboxCols, DecodedColumn, FileMetaData, GeoCrs, GeoCrsState, GeoParquetMeta,
+    GeoParquetSpatialIndex, LeafColumn, LogicalType, PARQUET_MAGIC, PhysicalType,
+    SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence, decode_admitted_row_group,
+    parse_footer_with_fetch, plan_row_group_leaves,
 };
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -325,15 +325,10 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         )
         .await?;
 
-        let geo_meta = parse_geo_metadata(&meta)
+        let spatial = GeoParquetSpatialIndex::from_meta(&meta)
             .map_err(|e| IoError::InvalidZone(e.to_string()))?;
-        let primary_col = geo_meta
-            .as_ref()
-            .map(|g| g.primary_column.clone())
-            .unwrap_or_else(|| "geometry".to_string());
-
-        let primary_meta = geo_meta.as_ref().and_then(|g| g.columns.get(&primary_col));
-        if let Some(pm) = primary_meta
+        let primary_col = &spatial.primary_col;
+        if let Some(pm) = spatial.primary_meta()
             && !pm.encoding.eq_ignore_ascii_case("WKB")
         {
             return Err(IoError::Unsupported(format!(
@@ -373,30 +368,17 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             }
         };
 
-        let covering = primary_meta.and_then(|pm| pm.covering_bbox.as_ref());
-        let bbox_cols = find_bbox_cols(&meta, covering);
-        let rg_bounds: Vec<SpatialBoundEvidence> = meta
-            .row_groups
-            .iter()
-            .map(|rg| extract_rg_bbox_evidence_with_meta(rg, bbox_cols, &meta))
-            .collect();
-        let file_bounds = match primary_meta.and_then(|pm| pm.bbox) {
-            Some(b) => SpatialBoundEvidence::KnownOuterBound(b),
-            None => aggregate_spatial_bounds(&rg_bounds),
-        };
-        let geo_crs_state = primary_meta.map(|pm| pm.crs_state().clone());
-
         Ok(Self {
             store,
             tail,
             meta,
-            geo_meta,
-            primary_col,
+            geo_meta: spatial.geo_meta,
+            primary_col: spatial.primary_col,
             geometry_leaf: geom_leaf,
-            bbox_cols,
-            rg_bounds,
-            file_bounds,
-            geo_crs_state,
+            bbox_cols: spatial.bbox_cols,
+            rg_bounds: spatial.rg_bounds,
+            file_bounds: spatial.file_bounds,
+            geo_crs_state: spatial.crs_state,
             max_zones_bytes: budget.max_bytes,
             metrics: ZoneReadMetrics {
                 bytes_read: budget.bytes_read,
