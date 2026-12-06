@@ -682,31 +682,8 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
 
         let (bands, flat_values, metas): (usize, Vec<f32>, Vec<BandMeta>) = match selected {
             Some(Selected { bands, values }) => {
-                let metas = if method == Selection::Count {
-                    (0..bands)
-                        .map(|_| BandMeta {
-                            name: "count".to_string(),
-                            source_sample_type: sample_type,
-                            ..Default::default()
-                        })
-                        .collect()
-                } else if post_exprs.is_some() {
-                    (0..bands)
-                        .map(|ei| BandMeta {
-                            name: format!("expr{}", ei + 1),
-                            source_sample_type: SampleType::Float32,
-                            ..Default::default()
-                        })
-                        .collect()
-                } else {
-                    (0..bands)
-                        .map(|b| BandMeta {
-                            name: format!("b{}", b + 1),
-                            source_sample_type: sample_type,
-                            ..Default::default()
-                        })
-                        .collect()
-                };
+                let metas =
+                    build_composite_band_metas(method, post_exprs.is_some(), bands, sample_type);
                 (bands, values, metas)
             }
             None => {
@@ -722,43 +699,17 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 } else {
                     1
                 };
-                let metas = if method == Selection::Count {
-                    vec![BandMeta {
-                        name: "count".to_string(),
-                        source_sample_type: SampleType::Float32,
-                        ..Default::default()
-                    }]
-                } else if post_exprs.is_some() {
-                    (0..nb)
-                        .map(|ei| BandMeta {
-                            name: format!("expr{}", ei + 1),
-                            source_sample_type: SampleType::Float32,
-                            ..Default::default()
-                        })
-                        .collect()
-                } else {
-                    (0..nb)
-                        .map(|i| BandMeta {
-                            name: format!("b{}", i + 1),
-                            source_sample_type: SampleType::Float32,
-                            ..Default::default()
-                        })
-                        .collect()
-                };
+                let metas = build_composite_band_metas(
+                    method,
+                    post_exprs.is_some(),
+                    nb,
+                    SampleType::Float32,
+                );
                 (nb, vec![f32::NAN; nb * n_px], metas)
             }
         };
 
-        let mut alpha = vec![255u8; n_px];
-        let mut all_valid = true;
-        if bands > 0 {
-            for (i, a) in alpha.iter_mut().enumerate() {
-                if (0..bands).all(|b| !flat_values[b * n_px + i].is_finite()) {
-                    *a = 0;
-                    all_valid = false;
-                }
-            }
-        }
+        let mask = build_finite_alpha_mask(n_px, bands, |b, i| flat_values[b * n_px + i]);
         let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(flat_values.len());
         slab.as_mut_slice().copy_from_slice(&flat_values);
         Ok((
@@ -768,11 +719,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     bands,
                     data: RasterPlanes::F32(slab),
                 },
-                mask: if all_valid {
-                    RasterMask::AllValid
-                } else {
-                    RasterMask::AlphaU8(alpha)
-                },
+                mask,
                 band_meta: metas,
             },
             scenes_evaluated,
@@ -1531,43 +1478,16 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
     }
 
     fn info(&self) -> DatasetInfo {
-        DatasetInfo {
-            bounds_wgs84: self
-                .bounds_wgs84
-                .or_else(|| self.catalog.bounds_wgs84())
-                .unwrap_or([
-                    -180.0,
-                    -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
-                    180.0,
-                    cogzilla_proj::WEB_MERCATOR_MAX_LAT,
-                ]),
-            minzoom: self.minzoom,
-            maxzoom: self.maxzoom,
-            width: 0,
-            height: 0,
-            band_count: 1,
-            sample_type: SampleType::Float32,
-            nodata: None,
-            band_descriptions: Vec::new(),
-            crs: None,
-        }
+        mosaic_dataset_info(
+            self.bounds_wgs84.or_else(|| self.catalog.bounds_wgs84()),
+            self.minzoom,
+            self.maxzoom,
+            1,
+        )
     }
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
-        let Some(bounds_wgs84) = self.bounds_wgs84.or_else(|| self.catalog.bounds_wgs84()) else {
-            return Err(TilerError::BadRequest(
-                "mosaic catalog has no declared bounds; WGS84 bounds are unavailable".into(),
-            ));
-        };
-        if !bounds_wgs84.iter().all(|v| v.is_finite()) || bounds_wgs84[1] >= bounds_wgs84[3] {
-            return Err(TilerError::BadRequest(
-                "mosaic catalog has non-finite or empty WGS84 bounds".into(),
-            ));
-        }
-        Ok(DatasetInfo {
-            bounds_wgs84,
-            ..self.info()
-        })
+        mosaic_try_info(self.bounds_wgs84.or_else(|| self.catalog.bounds_wgs84()), self.info())
     }
 
     fn read(
@@ -1722,47 +1642,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
     {
         let opts = opts.clone();
         async move {
-            let eps = 1e-4;
-            let geobox = GeoBox::from_bbox(
-                [lon - eps, lat - eps, lon + eps, lat + eps],
-                CrsModel::Geographic,
-                1,
-                1,
-            )?;
-            let read_opts = ReadOpts {
-                bands: BandSelection::All,
-                resample: cogzilla_kernel::ResampleMode::Nearest,
-                unscale: opts.unscale,
-                nodata_override: opts.nodata_override,
-                return_mask: true,
-                ortho: opts.ortho.clone(),
-            };
+            let (geobox, read_opts) = point_query_geobox_and_opts(lon, lat, &opts)?;
             let (buf, _, _) = self.composite_geobox(&geobox, &read_opts).await?;
-            let alpha = buf.mask.to_alpha_vec(1);
-            let mut values = Vec::with_capacity(buf.bands());
-            let mut band_names = Vec::with_capacity(buf.bands());
-            for b in 0..buf.bands() {
-                let v = if alpha[0] != 0 {
-                    buf.band_to_f32(b)
-                        .and_then(|p| p.first().copied())
-                        .filter(|x| x.is_finite())
-                        .map(f64::from)
-                } else {
-                    None
-                };
-                values.push(v);
-                band_names.push(
-                    buf.band_meta
-                        .get(b)
-                        .map(|m| m.name.clone())
-                        .unwrap_or_else(|| format!("b{}", b + 1)),
-                );
-            }
-            Ok(PointResult {
-                coordinates: [lon, lat],
-                values,
-                band_names,
-            })
+            Ok(raster_buffer_to_point_result(&buf, lon, lat, true))
         }
     }
 
@@ -1774,15 +1656,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         let bounds = self.info().bounds_wgs84;
         let opts = opts.clone();
         async move {
-            let dim = opts.max_size.clamp(16, 1024);
-            let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, dim, dim)?;
-            let read_opts = ReadOpts {
-                bands: BandSelection::All,
-                unscale: opts.unscale,
-                nodata_override: opts.nodata_override,
-                ortho: opts.ortho.clone(),
-                ..Default::default()
-            };
+            let (geobox, read_opts) = stats_query_geobox_and_opts(bounds, &opts)?;
             let (buf, _, _) = self.composite_geobox(&geobox, &read_opts).await?;
             Ok(raster_buffer_to_statistics(&buf, &opts.stats))
         }
@@ -1897,48 +1771,22 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
     }
 
     fn info(&self) -> DatasetInfo {
-        DatasetInfo {
-            bounds_wgs84: self
-                .bounds_wgs84
-                .or_else(|| self.catalog.bounds_wgs84())
-                .unwrap_or([
-                    -180.0,
-                    -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
-                    180.0,
-                    cogzilla_proj::WEB_MERCATOR_MAX_LAT,
-                ]),
-            minzoom: self.catalog.minzoom(),
-            maxzoom: self.catalog.maxzoom(),
-            width: 0,
-            height: 0,
-            band_count: self
-                .expression
-                .split(';')
-                .filter(|s| !s.trim().is_empty())
-                .count()
-                .max(1) as u16,
-            sample_type: SampleType::Float32,
-            nodata: None,
-            band_descriptions: Vec::new(),
-            crs: None,
-        }
+        let band_count = self
+            .expression
+            .split(';')
+            .filter(|s| !s.trim().is_empty())
+            .count()
+            .max(1) as u16;
+        mosaic_dataset_info(
+            self.bounds_wgs84.or_else(|| self.catalog.bounds_wgs84()),
+            self.catalog.minzoom(),
+            self.catalog.maxzoom(),
+            band_count,
+        )
     }
 
     fn try_info(&self) -> Result<DatasetInfo, TilerError> {
-        let Some(bounds_wgs84) = self.bounds_wgs84.or_else(|| self.catalog.bounds_wgs84()) else {
-            return Err(TilerError::BadRequest(
-                "mosaic catalog has no declared bounds; WGS84 bounds are unavailable".into(),
-            ));
-        };
-        if !bounds_wgs84.iter().all(|v| v.is_finite()) || bounds_wgs84[1] >= bounds_wgs84[3] {
-            return Err(TilerError::BadRequest(
-                "mosaic catalog has non-finite or empty WGS84 bounds".into(),
-            ));
-        }
-        Ok(DatasetInfo {
-            bounds_wgs84,
-            ..self.info()
-        })
+        mosaic_try_info(self.bounds_wgs84.or_else(|| self.catalog.bounds_wgs84()), self.info())
     }
 
     fn read(
@@ -2021,14 +1869,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
                 });
             }
 
-            let mut alpha = vec![255u8; n_px];
-            let mut all_valid = true;
-            for (i, a) in alpha.iter_mut().enumerate() {
-                if !out_planes.is_empty() && out_planes.iter().all(|p| !p[i].is_finite()) {
-                    *a = 0;
-                    all_valid = false;
-                }
-            }
+            let mask = build_finite_alpha_mask(n_px, out_planes.len(), |b, i| out_planes[b][i]);
             let refs: Vec<&[f32]> = out_planes.iter().map(Vec::as_slice).collect();
             Ok(RasterBuffer {
                 geobox,
@@ -2036,11 +1877,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
                     bands: out_planes.len(),
                     data: RasterPlanes::from_f32_planes(&refs),
                 },
-                mask: if all_valid {
-                    RasterMask::AllValid
-                } else {
-                    RasterMask::AlphaU8(alpha)
-                },
+                mask,
                 band_meta: metas,
             })
         }
@@ -2069,42 +1906,9 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
     {
         let opts = opts.clone();
         async move {
-            let eps = 1e-4;
-            let geobox = GeoBox::from_bbox(
-                [lon - eps, lat - eps, lon + eps, lat + eps],
-                CrsModel::Geographic,
-                1,
-                1,
-            )?;
-            let read_opts = ReadOpts {
-                bands: BandSelection::All,
-                resample: cogzilla_kernel::ResampleMode::Nearest,
-                unscale: opts.unscale,
-                nodata_override: opts.nodata_override,
-                return_mask: true,
-                ortho: opts.ortho.clone(),
-            };
+            let (geobox, read_opts) = point_query_geobox_and_opts(lon, lat, &opts)?;
             let buf = self.read(&geobox, &read_opts).await?;
-            let alpha = buf.mask.to_alpha_vec(1);
-            let mut values = Vec::with_capacity(buf.bands());
-            let mut band_names = Vec::with_capacity(buf.bands());
-            for b in 0..buf.bands() {
-                let v = if alpha[0] != 0 {
-                    buf.band_to_f32(b)
-                        .and_then(|p| p.first().copied())
-                        .filter(|x| x.is_finite())
-                        .map(f64::from)
-                } else {
-                    None
-                };
-                values.push(v);
-                band_names.push(format!("b{}", b + 1));
-            }
-            Ok(PointResult {
-                coordinates: [lon, lat],
-                values,
-                band_names,
-            })
+            Ok(raster_buffer_to_point_result(&buf, lon, lat, false))
         }
     }
 
@@ -2116,19 +1920,161 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
         let bounds = self.info().bounds_wgs84;
         let opts = opts.clone();
         async move {
-            let dim = opts.max_size.clamp(16, 1024);
-            let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, dim, dim)?;
-            let read_opts = ReadOpts {
-                bands: BandSelection::All,
-                unscale: opts.unscale,
-                nodata_override: opts.nodata_override,
-                ortho: opts.ortho.clone(),
-                ..Default::default()
-            };
+            let (geobox, read_opts) = stats_query_geobox_and_opts(bounds, &opts)?;
             let buf = self.read(&geobox, &read_opts).await?;
             Ok(raster_buffer_to_statistics(&buf, &opts.stats))
         }
     }
+}
+
+fn build_composite_band_metas(
+    method: Selection,
+    has_post_exprs: bool,
+    bands: usize,
+    sample_type: SampleType,
+) -> Vec<BandMeta> {
+    (0..bands)
+        .map(|i| {
+            let (name, source_sample_type) = if method == Selection::Count {
+                ("count".to_string(), sample_type)
+            } else if has_post_exprs {
+                (format!("expr{}", i + 1), SampleType::Float32)
+            } else {
+                (format!("b{}", i + 1), sample_type)
+            };
+            BandMeta { name, source_sample_type, ..Default::default() }
+        })
+        .collect()
+}
+
+fn build_finite_alpha_mask(
+    n_px: usize,
+    bands: usize,
+    sample_at: impl Fn(usize, usize) -> f32,
+) -> RasterMask {
+    let mut alpha = vec![255u8; n_px];
+    let mut all_valid = true;
+    if bands > 0 {
+        for (i, a) in alpha.iter_mut().enumerate() {
+            if (0..bands).all(|b| !sample_at(b, i).is_finite()) {
+                *a = 0;
+                all_valid = false;
+            }
+        }
+    }
+    if all_valid { RasterMask::AllValid } else { RasterMask::AlphaU8(alpha) }
+}
+
+fn mosaic_dataset_info(
+    bounds_wgs84: Option<[f64; 4]>,
+    minzoom: u8,
+    maxzoom: u8,
+    band_count: u16,
+) -> DatasetInfo {
+    DatasetInfo {
+        bounds_wgs84: bounds_wgs84.unwrap_or([
+            -180.0,
+            -cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+            180.0,
+            cogzilla_proj::WEB_MERCATOR_MAX_LAT,
+        ]),
+        minzoom,
+        maxzoom,
+        width: 0,
+        height: 0,
+        band_count,
+        sample_type: SampleType::Float32,
+        nodata: None,
+        band_descriptions: Vec::new(),
+        crs: None,
+    }
+}
+
+fn mosaic_try_info(
+    bounds_wgs84: Option<[f64; 4]>,
+    info: DatasetInfo,
+) -> Result<DatasetInfo, TilerError> {
+    let Some(bounds_wgs84) = bounds_wgs84 else {
+        return Err(TilerError::BadRequest(
+            "mosaic catalog has no declared bounds; WGS84 bounds are unavailable".into(),
+        ));
+    };
+    if !bounds_wgs84.iter().all(|v| v.is_finite()) || bounds_wgs84[1] >= bounds_wgs84[3] {
+        return Err(TilerError::BadRequest(
+            "mosaic catalog has non-finite or empty WGS84 bounds".into(),
+        ));
+    }
+    Ok(DatasetInfo { bounds_wgs84, ..info })
+}
+
+fn point_query_geobox_and_opts(
+    lon: f64,
+    lat: f64,
+    opts: &PointOpts,
+) -> Result<(GeoBox, ReadOpts), TilerError> {
+    let eps = 1e-4;
+    let geobox = GeoBox::from_bbox(
+        [lon - eps, lat - eps, lon + eps, lat + eps],
+        CrsModel::Geographic,
+        1,
+        1,
+    )?;
+    let read_opts = ReadOpts {
+        bands: BandSelection::All,
+        resample: cogzilla_kernel::ResampleMode::Nearest,
+        unscale: opts.unscale,
+        nodata_override: opts.nodata_override,
+        return_mask: true,
+        ortho: opts.ortho.clone(),
+    };
+    Ok((geobox, read_opts))
+}
+
+fn raster_buffer_to_point_result(
+    buf: &RasterBuffer,
+    lon: f64,
+    lat: f64,
+    use_meta_names: bool,
+) -> PointResult {
+    let alpha = buf.mask.to_alpha_vec(1);
+    let mut values = Vec::with_capacity(buf.bands());
+    let mut band_names = Vec::with_capacity(buf.bands());
+    for b in 0..buf.bands() {
+        let v = if alpha[0] != 0 {
+            buf.band_to_f32(b)
+                .and_then(|p| p.first().copied())
+                .filter(|x| x.is_finite())
+                .map(f64::from)
+        } else {
+            None
+        };
+        values.push(v);
+        band_names.push(if use_meta_names {
+            buf.band_meta
+                .get(b)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| format!("b{}", b + 1))
+        } else {
+            format!("b{}", b + 1)
+        });
+    }
+    PointResult { coordinates: [lon, lat], values, band_names }
+}
+
+fn stats_query_geobox_and_opts(
+    bounds: [f64; 4],
+    opts: &DatasetStatsOpts,
+) -> Result<(GeoBox, ReadOpts), TilerError> {
+    let dim = opts.max_size.clamp(16, 1024);
+    let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, dim, dim)?;
+    let read_opts = ReadOpts {
+        bands: BandSelection::All,
+        unscale: opts.unscale,
+        nodata_override: opts.nodata_override,
+        ortho: opts.ortho.clone(),
+        ..Default::default()
+    };
+    Ok((geobox, read_opts))
 }
 
 /// Encode a composited [`RasterBuffer`] (from non-`First` pixel-selection folds) honoring
