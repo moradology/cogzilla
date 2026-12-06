@@ -893,31 +893,6 @@ impl IcechunkStore {
     }
 }
 
-fn decode_percent_once(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let (Some(h1), Some(h2)) = (
-                (b[i + 1] as char).to_digit(16),
-                (b[i + 2] as char).to_digit(16),
-            )
-        {
-            let byte = ((h1 << 4) | h2) as u8;
-            if byte.is_ascii() {
-                out.push(byte as char);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i] as char);
-        i += 1;
-    }
-    out
-}
-
 /// Boundary-aware virtual-chunk-container prefix match:
 /// - Rejects control characters, `..` path segments, backslashes, and percent-encoded
 ///   traversal sequences (`%2e`, `%2f`, `%5c`, including double-encoded variants).
@@ -934,23 +909,8 @@ fn vcc_prefix_matches(prefix: &str, uri: &str) -> bool {
     } else {
         uri
     };
-    let mut cur = inspect.to_string();
-    for _ in 0..3 {
-        if cur.bytes().any(|b| b <= 0x1f || b == 0x7f) || cur.contains('\\') {
-            return false;
-        }
-        let lower = cur.to_ascii_lowercase();
-        if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
-            return false;
-        }
-        if cur.split(['/', '\\']).any(|seg| seg == "..") {
-            return false;
-        }
-        let next = decode_percent_once(&cur);
-        if next == cur {
-            break;
-        }
-        cur = next;
+    if cogzilla_raster::text::has_encoded_traversal_or_control(inspect, true) {
+        return false;
     }
     match uri.strip_prefix(prefix) {
         Some(rest) => {

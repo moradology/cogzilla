@@ -65,6 +65,7 @@
 pub mod coord_scale;
 pub mod datetime;
 pub mod dem;
+pub mod env_parse;
 pub mod flatbuffers;
 pub mod fs_identity;
 #[cfg(feature = "geojson")]
