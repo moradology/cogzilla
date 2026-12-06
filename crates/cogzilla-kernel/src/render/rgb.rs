@@ -410,9 +410,9 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
                         && b2.height == b0.height
                     {
                         (
-                            b0.data.get_f32_unchecked(pidx),
-                            b1.data.get_f32_unchecked(pidx),
-                            b2.data.get_f32_unchecked(pidx),
+                            s0.scale_interpolated(b0.data.get_f32_unchecked(pidx)),
+                            s1.scale_interpolated(b1.data.get_f32_unchecked(pidx)),
+                            s2.scale_interpolated(b2.data.get_f32_unchecked(pidx)),
                         )
                     } else {
                         (
@@ -838,9 +838,9 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                         && b2.height == b0.height
                     {
                         (
-                            eval_band_at(b0, p00, p01, fx, fy),
-                            eval_band_at(b1, p00, p01, fx, fy),
-                            eval_band_at(b2, p00, p01, fx, fy),
+                            s0.scale_interpolated(eval_band_at(b0, p00, p01, fx, fy)),
+                            s1.scale_interpolated(eval_band_at(b1, p00, p01, fx, fy)),
+                            s2.scale_interpolated(eval_band_at(b2, p00, p01, fx, fy)),
                         )
                     } else {
                         (

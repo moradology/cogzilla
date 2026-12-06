@@ -152,7 +152,7 @@ impl WidenedFloat for f32 {
         let ny = wy.len();
         // Clean f32 block, kernel up to 4 or 8 columns wide: pad the columns with zero weights to a
         // fixed width so each source row is one vector multiply-add.
-        if src.no_nodata() && nx <= 8 {
+        if src.is_unscaled_no_nodata() && nx <= 8 {
             let k = if nx <= 4 { 4 } else { 8 };
             if let Some((band, base, stride)) = src.rect_in_block(x0, y0, k as u32, ny as u32)
                 && let Some(sl) = band.data.as_f32_slice()
@@ -191,7 +191,7 @@ impl WidenedFloat for f32 {
             return Some((sum, wsum, wtot, wtot));
         }
         if let Some((band, base, stride)) = block
-            && src.no_nodata()
+            && src.is_unscaled_no_nodata()
         {
             let mut acc = 0.0f32;
             if let Some(sl) = band.data.as_f32_slice() {
@@ -1257,7 +1257,7 @@ pub(super) fn widened_plane_separable_into_with_tables(
         out.fill(f32::NAN);
         return;
     };
-    let clean = src.no_nodata();
+    let clean = src.clean_interpolation();
     let (gc0, gc1) = if clean { (c_lo.max(0), c_hi.min(src.ifd_w() - 1)) } else { (c_lo, c_hi) };
     let known_complete = clean
         && gc0 <= gc1
