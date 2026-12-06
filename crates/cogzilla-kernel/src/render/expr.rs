@@ -321,17 +321,15 @@ pub fn render_expr_vm<const N: usize>(
     ifd_dims: (u32, u32),
 ) -> Bytes {
     if !srcs.is_empty()
-        && !prog.contains_where()
+        && !prog.observes_nan()
         && srcs.iter().any(|s| s.all_nodata())
     {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
     let nb = srcs.len().min(16);
-    let mask_oob =
-        !plan.all_in_bounds() && (nb == 0 || prog.contains_where());
     let halo = prog.halo_pixels();
     if halo > 0 {
-        return render_expr_vm_halo::<N>(plan, &srcs[..nb], prog, style, ifd_dims, halo, mask_oob);
+        return render_expr_vm_halo::<N>(plan, &srcs[..nb], prog, style, ifd_dims, halo);
     }
     let (c0, c1, r0, r1) = plan.src_pixel_bounds();
     let all_clean =
@@ -450,23 +448,16 @@ pub fn render_expr_vm<const N: usize>(
 
     let mut band_rows = vec![[0.0f32; N]; nb];
     let mut expr_scratch: Vec<[f32; N]> = Vec::new();
-    let eval_masked_row = |py: usize,
-                           band_rows: &[[f32; N]],
-                           expr_scratch: &mut Vec<[f32; N]>,
-                           out_row: &mut [f32; N]| {
-        prog.eval_row_with_scratch::<N>(band_rows, expr_scratch, out_row);
-        if mask_oob {
+    render_single_from_rows::<N, false>(style, |py, out_row| {
+        sample_row(py, &mut band_rows);
+        prog.eval_row_with_scratch::<N>(&band_rows, &mut expr_scratch, out_row);
+        if !plan.all_in_bounds() {
             for_each_pixel_in_row(plan, py, |px, u, v| {
                 if !BandSource::dims_contain_sample(ifd_dims.0 as i32, ifd_dims.1 as i32, u, v) {
                     out_row[px] = f32::NAN;
                 }
             });
         }
-    };
-
-    render_single_from_rows::<N, false>(style, |py, out_row| {
-        sample_row(py, &mut band_rows);
-        eval_masked_row(py, &band_rows, &mut expr_scratch, out_row);
     })
 }
 
@@ -477,7 +468,6 @@ fn render_expr_vm_halo<const N: usize>(
     style: &SingleBandStyle,
     ifd_dims: (u32, u32),
     halo: usize,
-    mask_oob: bool,
 ) -> Bytes {
     let nb = srcs.len();
     let pad = N + 2 * halo;
@@ -509,7 +499,7 @@ fn render_expr_vm_halo<const N: usize>(
         .collect();
     prog.eval_plane_with_halo(&plane_refs, pad, pad, &mut out_plane[..out_len]);
 
-    if mask_oob {
+    if !plan.all_in_bounds() {
         for py in 0..N {
             let row_off = py * N;
             for_each_pixel_in_row(plan, py, |px, u, v| {

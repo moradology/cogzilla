@@ -1228,6 +1228,12 @@ impl ExprProgram {
             || self.stages.iter().any(|s| s.input_ops.contains(&Op::Where))
     }
 
+    pub(crate) fn observes_nan(&self) -> bool {
+        let is_nan_op = |op: &Op| matches!(op, Op::Where | Op::IsNan | Op::IsFinite | Op::IsInf);
+        self.ops.iter().any(is_nan_op)
+            || self.stages.iter().any(|s| s.input_ops.iter().any(is_nan_op))
+    }
+
     /// Name of the first spatial operator in this program (used in `400` error diagnostics).
     pub fn first_spatial_op_name(&self) -> Option<&'static str> {
         self.stages.first().map(|s| s.op.name())

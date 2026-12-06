@@ -259,25 +259,10 @@ pub fn pansharpen_scanline(
         .min(pan.len())
         .min(out_r.len())
         .min(out_g.len())
-        .min(out_b.len())
-        .min(nir.map_or(usize::MAX, <[f32]>::len));
-    match nir {
-        Some(nir_row) if params.has_nir => {
-            for i in 0..n {
-                let [ro, go, bo] = pansharpen_pixel(r[i], g[i], b[i], Some(nir_row[i]), pan[i], params);
-                out_r[i] = ro;
-                out_g[i] = go;
-                out_b[i] = bo;
-            }
-        }
-        _ => {
-            for i in 0..n {
-                let [ro, go, bo] = pansharpen_pixel(r[i], g[i], b[i], None, pan[i], params);
-                out_r[i] = ro;
-                out_g[i] = go;
-                out_b[i] = bo;
-            }
-        }
+        .min(out_b.len());
+    for i in 0..n {
+        let nir_value = nir.and_then(|row| row.get(i)).copied();
+        [out_r[i], out_g[i], out_b[i]] = pansharpen_pixel(r[i], g[i], b[i], nir_value, pan[i], params);
     }
 }
 
