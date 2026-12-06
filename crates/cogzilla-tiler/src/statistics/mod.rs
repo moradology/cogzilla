@@ -319,13 +319,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     ..opts.clone()
                 }
             } else {
-                let alpha_idx = cogzilla_codec::alpha_channel_index(count as usize, &full.extra_samples);
-                let sel_bands: Vec<u16> = match &opts.bidx {
-                    Some(b) if !b.is_empty() => b.clone(),
-                    _ => (1..=count)
-                        .filter(|&b| Some((b - 1) as usize) != alpha_idx)
-                        .collect(),
-                };
+                let sel_bands = select_non_alpha_bands(&opts.bidx, count, &full.extra_samples);
                 for chunk in sel_bands.chunks(15) {
                     let bands_req = if chunk.len() == 1 {
                         RenderStyle::SingleBand {
@@ -362,25 +356,8 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                         Err(e) => return Err(e),
                     };
                     for (ci, &b1) in chunk.iter().enumerate() {
-                        let start = ci * n_px * 4;
-                        let end = (start + n_px * 4).min(raw.len());
-                        let slice = if start < end { &raw[start..end] } else { &[] };
-                        let mut pixels: Vec<f32> = slice
-                            .chunks_exact(4)
-                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                            .collect();
-                        if pixels.len() < n_px {
-                            pixels.resize(n_px, f32::NAN);
-                        }
-                        let desc = cog
-                            .index
-                            .band_descriptions
-                            .get((b1 - 1) as usize)
-                            .map(String::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(String::from)
-                            .unwrap_or_else(|| format!("b{b1}"));
-                        rendered.push((format!("b{b1}"), desc, pixels));
+                        let pixels = slice_raw_f32_band(&raw, ci, n_px, true);
+                        rendered.push((format!("b{b1}"), band_description(cog, b1), pixels));
                     }
                 }
                 StatsOptions {
@@ -479,13 +456,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             }
             return Ok(serde_json::Value::Object(out));
         }
-        let alpha_idx = cogzilla_codec::alpha_channel_index(count as usize, &full.extra_samples);
-        let sel_bands: Vec<u16> = match &opts.bidx {
-            Some(b) if !b.is_empty() => b.clone(),
-            _ => (1..=count)
-                .filter(|&b| Some((b - 1) as usize) != alpha_idx)
-                .collect(),
-        };
+        let sel_bands = select_non_alpha_bands(&opts.bidx, count, &full.extra_samples);
         // Plain bands: numpy builds the histogram's edges in the band's own type.
         let band_opts = StatsOptions {
             hist_dtype: opts
@@ -501,14 +472,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     rescale: (0.0, 1.0),
                     colormap: ColormapName::Grayscale,
                 };
-                let desc = cog
-                    .index
-                    .band_descriptions
-                    .get((b1 - 1) as usize)
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("b{b1}"));
+                let desc = band_description(cog, b1);
                 let stat = match render_wgs84_bbox_stats_with_ortho(
                     engine,
                     &cogs,
@@ -562,21 +526,8 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 Err(e) => return Err(e),
             };
             for (ci, &b1) in chunk.iter().enumerate() {
-                let start = ci * n_px * 4;
-                let end = (start + n_px * 4).min(raw.len());
-                let slice = if start < end { &raw[start..end] } else { &[] };
-                let pixels: Vec<f32> = slice
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
-                let desc = cog
-                    .index
-                    .band_descriptions
-                    .get((b1 - 1) as usize)
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("b{b1}"));
+                let pixels = slice_raw_f32_band(&raw, ci, n_px, false);
+                let desc = band_description(cog, b1);
                 out.insert(
                     format!("b{b1}"),
                     patch_valid_percent(compute_f32_band_stats_with_context(
@@ -691,21 +642,14 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         PlanarConfig::Chunky => {
             let mut indices = Vec::with_capacity(n_tiles.min(MAX_STATS_MASK_TILES));
             let mut active_blocks = 0usize;
-            for ty in 0..ifd.tiles_down {
-                for tx in 0..ifd.tiles_across {
-                    if !tile_has_sample(tx, ty) {
-                        indices.push(None);
-                        continue;
-                    }
-                    active_blocks += 1;
-                    if active_blocks > MAX_STATS_BLOCKS {
-                        return Err(TilerError::BadRequest(format!(
-                            "statistics request exceeds maximum block limit ({MAX_STATS_BLOCKS})"
-                        )));
-                    }
-                    indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
-                }
-            }
+            push_ifd_band_block_indices(
+                ifd,
+                0,
+                MAX_STATS_BLOCKS,
+                &mut indices,
+                &mut active_blocks,
+                &tile_has_sample,
+            )?;
             let stats_lease = acquire_lease_checked(
                 &engine.working_mem,
                 WorkingMemorySite::StatisticsChunkyBlocks,
@@ -759,21 +703,14 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     all_indices.resize(all_indices.len() + n_tiles, None);
                     continue;
                 }
-                for ty in 0..ifd.tiles_down {
-                    for tx in 0..ifd.tiles_across {
-                        if !tile_has_sample(tx, ty) {
-                            all_indices.push(None);
-                            continue;
-                        }
-                        active_blocks += 1;
-                        if active_blocks > MAX_STATS_BLOCKS {
-                            return Err(TilerError::BadRequest(format!(
-                                "statistics request exceeds maximum block limit ({MAX_STATS_BLOCKS})"
-                            )));
-                        }
-                        all_indices.push(Some(ifd.tile_index(tx, ty, b as u16) as u32));
-                    }
-                }
+                push_ifd_band_block_indices(
+                    ifd,
+                    b as u16,
+                    MAX_STATS_BLOCKS,
+                    &mut all_indices,
+                    &mut active_blocks,
+                    &tile_has_sample,
+                )?;
             }
             let stats_lease = acquire_lease_checked(
                 &engine.working_mem,
@@ -844,6 +781,60 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             &crate::work::current_cancel_probe(),
         )
     }
+}
+
+fn select_non_alpha_bands(bidx: &Option<Vec<u16>>, count: u16, extra_samples: &[u16]) -> Vec<u16> {
+    let alpha_idx = cogzilla_codec::alpha_channel_index(count as usize, extra_samples);
+    match bidx {
+        Some(b) if !b.is_empty() => b.clone(),
+        _ => (1..=count)
+            .filter(|&b| Some((b - 1) as usize) != alpha_idx)
+            .collect(),
+    }
+}
+
+fn band_description(cog: &OpenedCog, b1: u16) -> String {
+    cog.index
+        .band_descriptions
+        .get((b1 - 1) as usize)
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| format!("b{b1}"))
+}
+
+fn slice_raw_f32_band(raw: &[u8], band_idx: usize, n_px: usize, pad_nan: bool) -> Vec<f32> {
+    let start = band_idx * n_px * 4;
+    let end = (start + n_px * 4).min(raw.len());
+    let slice = if start < end { &raw[start..end] } else { &[] };
+    let expected = if pad_nan { n_px } else { slice.len() / 4 };
+    crate::bbox::mixed_grid::le_bytes_to_f32_vec(slice, expected)
+}
+
+fn push_ifd_band_block_indices(
+    ifd: &cogzilla_tiff::IfdMeta,
+    band: u16,
+    max_blocks: usize,
+    out: &mut Vec<Option<u32>>,
+    active_blocks: &mut usize,
+    tile_has_sample: &impl Fn(u32, u32) -> bool,
+) -> Result<(), TilerError> {
+    for ty in 0..ifd.tiles_down {
+        for tx in 0..ifd.tiles_across {
+            if !tile_has_sample(tx, ty) {
+                out.push(None);
+                continue;
+            }
+            *active_blocks += 1;
+            if *active_blocks > max_blocks {
+                return Err(TilerError::BadRequest(format!(
+                    "statistics request exceeds maximum block limit ({max_blocks})"
+                )));
+            }
+            out.push(Some(ifd.tile_index(tx, ty, band) as u32));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
