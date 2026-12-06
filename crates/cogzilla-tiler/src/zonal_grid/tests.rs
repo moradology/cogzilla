@@ -160,3 +160,12 @@ fn rejects_cover_scale_whose_square_overflows_u32() {
     let shape = GridShape::default();
     assert!(shape_cover_counts(&shape, 1, 1, 65_536).is_err());
 }
+
+fn cover_counts(
+    polygons: &[Vec<Ring>],
+    width: usize,
+    height: usize,
+    scale: usize,
+) -> Result<Vec<u32>, String> {
+    shape_cover_counts(&GridShape { polygons: polygons.to_vec(), ..Default::default() }, width, height, scale)
+}

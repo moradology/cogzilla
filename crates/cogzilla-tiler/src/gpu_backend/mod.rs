@@ -9,6 +9,8 @@ mod speckle_rgb;
 mod stats;
 mod tile;
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;
 
 pub use crate::gpu_types::*;
@@ -1208,25 +1210,6 @@ fn source_slab_key(
 }
 
 
-#[cfg(test)]
-struct TestGpuBackend {
-    gpu: Arc<GpuBackend>,
-    // Hold either a shared read guard (for normal parallel parity tests) or an exclusive
-    // write guard (for tests that clear/assert on process-global `slab_cache` /
-    // `multi_slab_cache` state) for the full lifetime of the test handle.
-    _read: Option<tokio::sync::RwLockReadGuard<'static, ()>>,
-    _write: Option<tokio::sync::RwLockWriteGuard<'static, ()>>,
-}
-
-#[cfg(test)]
-impl std::ops::Deref for TestGpuBackend {
-    type Target = GpuBackend;
-
-    fn deref(&self) -> &Self::Target {
-        &self.gpu
-    }
-}
-
 /// Longest a caller that needs a GPU answer now waits for initialization before using CPU.
 pub const DEFAULT_GPU_INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -1244,106 +1227,6 @@ fn gpu_init_worker() -> &'static init::InitWorker {
 pub type GpuSlot = InitSlot<Arc<GpuBackend>>;
 
 impl GpuBackend {
-    #[cfg(test)]
-    fn try_init_test_fresh(slab_cache_bytes: usize) -> Option<Arc<Self>> {
-        match Self::try_init(slab_cache_bytes) {
-            Some(gpu) => Some(gpu),
-            None => {
-                if cogzilla_gpu::gpu_required_by_env() {
-                    panic!(
-                        "COGZILLA_REQUIRE_GPU is set, but GpuBackend::try_init returned None (no GPU adapter)"
-                    );
-                }
-                None
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn shared_always_backend(slab_cache_bytes: usize) -> Option<Arc<Self>> {
-        // Reuse the single process-wide `PolicyOverride::Always` GPU backend across all
-        // non-destructive parity tests so software Vulkan drivers (Mesa Lavapipe) only
-        // create ONE Vulkan device for the entire test binary and never skip GPU parity
-        // due to slow-runner calibration heuristics.
-        static SHARED_ALWAYS: std::sync::OnceLock<Option<Arc<GpuBackend>>> =
-            std::sync::OnceLock::new();
-        SHARED_ALWAYS
-            .get_or_init(|| Self::try_init_always_fresh(slab_cache_bytes.max(64 * 1024 * 1024)))
-            .clone()
-    }
-
-    #[cfg(test)]
-    fn shared_cache_lock() -> &'static tokio::sync::RwLock<()> {
-        static GPU_SLAB_CACHE_TEST_LOCK: std::sync::OnceLock<tokio::sync::RwLock<()>> =
-            std::sync::OnceLock::new();
-        GPU_SLAB_CACHE_TEST_LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
-    }
-
-    #[cfg(test)]
-    fn try_init_test(slab_cache_bytes: usize) -> Option<TestGpuBackend> {
-        Self::try_init_always(slab_cache_bytes)
-    }
-
-    #[cfg(test)]
-    async fn try_init_test_async(slab_cache_bytes: usize) -> Option<TestGpuBackend> {
-        Self::try_init_always_async(slab_cache_bytes).await
-    }
-
-    #[cfg(test)]
-    fn try_init_always_fresh(slab_cache_bytes: usize) -> Option<Arc<Self>> {
-        let mut backend = Arc::try_unwrap(Self::try_init_test_fresh(slab_cache_bytes)?).ok()?;
-        backend.policy.override_mode = PolicyOverride::Always;
-        Some(Arc::new(backend))
-    }
-
-    #[cfg(test)]
-    fn try_init_always(slab_cache_bytes: usize) -> Option<TestGpuBackend> {
-        let gpu = Self::shared_always_backend(slab_cache_bytes)?;
-        let guard = Self::shared_cache_lock().blocking_read();
-        Some(TestGpuBackend {
-            gpu,
-            _read: Some(guard),
-            _write: None,
-        })
-    }
-
-    #[cfg(test)]
-    async fn try_init_always_async(slab_cache_bytes: usize) -> Option<TestGpuBackend> {
-        let gpu = Self::shared_always_backend(slab_cache_bytes)?;
-        let guard = Self::shared_cache_lock().read().await;
-        Some(TestGpuBackend {
-            gpu,
-            _read: Some(guard),
-            _write: None,
-        })
-    }
-
-    #[cfg(test)]
-    fn try_init_test_exclusive(slab_cache_bytes: usize) -> Option<TestGpuBackend> {
-        let gpu = Self::shared_always_backend(slab_cache_bytes)?;
-        let guard = Self::shared_cache_lock().blocking_write();
-        gpu.slab_cache.clear();
-        gpu.multi_slab_cache.clear();
-        Some(TestGpuBackend {
-            gpu,
-            _read: None,
-            _write: Some(guard),
-        })
-    }
-
-    #[cfg(test)]
-    async fn try_init_always_exclusive_async(slab_cache_bytes: usize) -> Option<TestGpuBackend> {
-        let gpu = Self::shared_always_backend(slab_cache_bytes)?;
-        let guard = Self::shared_cache_lock().write().await;
-        gpu.slab_cache.clear();
-        gpu.multi_slab_cache.clear();
-        Some(TestGpuBackend {
-            gpu,
-            _read: None,
-            _write: Some(guard),
-        })
-    }
-
     /// Initialize GPU context + calibrated `DispatchPolicy` if a hardware GPU is available and
     /// `COGZILLA_GPU_POLICY != never`, waiting for the answer.
     ///

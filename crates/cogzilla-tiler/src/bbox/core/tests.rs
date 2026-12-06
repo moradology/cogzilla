@@ -1725,3 +1725,22 @@ async fn render_bbox_core_multi_cog_homogeneous_fused_stats_and_rpc00b() {
     assert_eq!(rpc_vals.len(), 16);
     assert!(rpc_vals.iter().all(|v| (*v - 10.0).abs() < 1e-5));
 }
+
+/// Estimate peak transient working bytes for a bbox render (`None` on `u64` overflow).
+fn estimate_bbox_working_bytes(
+    width: u32,
+    height: u32,
+    style: &RenderStyle,
+    use_exact_f64: bool,
+    widen_to_f64: bool,
+    return_mask: bool,
+) -> Option<u64> {
+    estimate_bbox_working_bytes_with_mask_width(
+        width,
+        height,
+        style,
+        use_exact_f64,
+        widen_to_f64,
+        if return_mask { 1 } else { 0 },
+    )
+}

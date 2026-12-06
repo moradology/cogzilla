@@ -4800,7 +4800,7 @@ impl Drop for GpuCoalescer {
 }
 
 #[cfg(test)]
-crate::layout_reflection_tests::private_layout_tests!(coalesce);
+include!("coalesce/layout_tests.rs");
 
 #[cfg(test)]
 mod tests;

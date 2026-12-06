@@ -496,18 +496,6 @@ impl ShareableError for PgStacError {
     }
 }
 
-#[cfg(test)]
-impl ShareableError for () {
-    fn share_for_waiter(&self) -> Self {}
-}
-
-#[cfg(test)]
-impl ShareableError for String {
-    fn share_for_waiter(&self) -> Self {
-        self.clone()
-    }
-}
-
 struct TtlEntry<V> {
     inserted_at: Instant,
     last_used_seq: u64,

@@ -413,7 +413,7 @@ fn decode_with_helpers<T: Send, R: Send>(
 }
 
 #[cfg(test)]
-pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) use tests::TEST_LOCK;
 
 #[cfg(test)]
 mod tests;

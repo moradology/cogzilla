@@ -170,26 +170,6 @@ pub(crate) fn render_style_output_bands(style: &RenderStyle) -> usize {
     style.output_bands().max(1)
 }
 
-/// Estimate peak transient working bytes for a bbox render (`None` on `u64` overflow).
-#[cfg(test)]
-pub(crate) fn estimate_bbox_working_bytes(
-    width: u32,
-    height: u32,
-    style: &RenderStyle,
-    use_exact_f64: bool,
-    widen_to_f64: bool,
-    return_mask: bool,
-) -> Option<u64> {
-    estimate_bbox_working_bytes_with_mask_width(
-        width,
-        height,
-        style,
-        use_exact_f64,
-        widen_to_f64,
-        if return_mask { 1 } else { 0 },
-    )
-}
-
 /// Estimate peak transient working bytes with an explicit mask element width in bytes
 /// (`0` = no mask, `1` = 8-bit visual mask, `4` = `.npy` f32 mask plane, `8` = `.npy` f64 mask plane).
 pub(crate) fn estimate_bbox_working_bytes_with_mask_width(

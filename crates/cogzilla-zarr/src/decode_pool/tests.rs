@@ -10,7 +10,7 @@ use std::{
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use super::DecodeClass;
-use super::{DecodeWork, TEST_LOCK, decode_parallel, decode_threads_in_use};
+use super::{DecodeWork, decode_parallel, decode_threads_in_use};
 
 /// Work large enough for every helper the budget offers.
 const LARGE: DecodeWork = DecodeWork {
@@ -303,3 +303,5 @@ fn decode_parallel_releases_permits_on_panic() {
     );
     assert_eq!(decode_threads_in_use(), 0);
 }
+
+pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

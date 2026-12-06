@@ -291,3 +291,18 @@ fn concurrent_gpu_context_new_default_serializes_cleanly() {
         h.join().expect("concurrent GpuContext init thread must not panic");
     }
 }
+
+pub(crate) fn test_gpu_context(test_name: &str) -> Option<GpuContext> {
+    match GpuContext::new_default() {
+        Ok(ctx) => Some(ctx),
+        Err(e) => {
+            if gpu_required_by_env() {
+                panic!(
+                    "COGZILLA_REQUIRE_GPU is set, but GPU initialization failed in {test_name}: {e}"
+                );
+            }
+            eprintln!("skipping {test_name} (no GPU adapter): {e}");
+            None
+        }
+    }
+}

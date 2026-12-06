@@ -1408,17 +1408,6 @@ fn extract_ifd_georef(
     Ok((pixel_to_crs, crs_to_pixel, gcp_poly))
 }
 
-#[cfg(test)]
-fn parse_single_ifd(
-    r: &Reader<'_>,
-    current_ifd_offset: u64,
-    entries: &[TagEntry],
-    state: &mut CogParseState,
-) -> Result<(), TiffError> {
-    let raw = decode_ifd_tags(r, entries, state, state.ifds.is_empty(), None)?;
-    finalize_single_ifd(r.bo, current_ifd_offset, raw, state)
-}
-
 fn finalize_single_ifd(
     byte_order: ByteOrder,
     current_ifd_offset: u64,

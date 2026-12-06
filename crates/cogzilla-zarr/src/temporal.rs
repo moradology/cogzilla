@@ -417,15 +417,7 @@ pub(crate) struct TileTemporalAccumulator {
     theil_sen_pts: Vec<Vec<(f64, f64)>>,
 }
 
-#[cfg(test)]
-pub(crate) type TileWelford = TileTemporalAccumulator;
-
 impl TileTemporalAccumulator {
-    #[cfg(test)]
-    fn new(op: TemporalOp, tw: usize, th: usize, vw: usize, vh: usize) -> Self {
-        Self::new_with_params(op, &TemporalParams::default(), tw, th, vw, vh)
-    }
-
     pub(crate) fn new_with_params(
         op: TemporalOp,
         params: &TemporalParams,

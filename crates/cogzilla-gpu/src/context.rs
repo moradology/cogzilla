@@ -82,22 +82,6 @@ pub fn gpu_required_by_env() -> bool {
     env_truthy("COGZILLA_REQUIRE_GPU")
 }
 
-#[cfg(test)]
-pub(crate) fn test_gpu_context(test_name: &str) -> Option<GpuContext> {
-    match GpuContext::new_default() {
-        Ok(ctx) => Some(ctx),
-        Err(e) => {
-            if gpu_required_by_env() {
-                panic!(
-                    "COGZILLA_REQUIRE_GPU is set, but GPU initialization failed in {test_name}: {e}"
-                );
-            }
-            eprintln!("skipping {test_name} (no GPU adapter): {e}");
-            None
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct GpuOptions {
     /// Explicit 0-based hardware adapter index (overrides `COGZILLA_GPU_INDEX`).
@@ -329,3 +313,5 @@ impl GpuContext {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::test_gpu_context;

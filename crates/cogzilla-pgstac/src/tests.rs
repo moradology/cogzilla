@@ -1460,3 +1460,13 @@ async fn cancel_aware_manager_retires_abandoned_connection_and_reuses_clean_one(
         assert_eq!(pool.manager().inner.recycled.load(Ordering::Relaxed), 2);
     }
 }
+
+impl ShareableError for () {
+    fn share_for_waiter(&self) -> Self {}
+}
+
+impl ShareableError for String {
+    fn share_for_waiter(&self) -> Self {
+        self.clone()
+    }
+}
