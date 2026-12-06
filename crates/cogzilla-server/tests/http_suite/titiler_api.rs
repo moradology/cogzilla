@@ -3089,7 +3089,7 @@ async fn lupton_rgb_highlight_preservation_and_spectral_presets() {
         ("ndre", "bidx=1&bidx=2", "(b1-b2)/(b1+b2)"),
         ("rfdi", "bidx=1&bidx=2", "(b1-b2)/(b1+b2)"),
         ("EVI2", "bidx=3&bidx=2", "2.5*(b3-b2)/(b3+2.4*b2+1)"),
-        ("msavi", "bidx=3&bidx=2", "0.5*(2*b3+1-sqrt((2*b3+1)*(2*b3+1)-8*(b3-b2)))"),
+        ("msavi", "bidx=3&bidx=2", "4*(b3-b2)/(2*b3+1+sqrt((2*b3+1)*(2*b3+1)-8*(b3-b2)))"),
         ("rvi", "bidx=1&bidx=2", "4*b2/(b1+b2)"),
         ("BSI", "bidx=1&bidx=2&bidx=3&bidx=4", "((b1+b2)-(b3+b4))/((b1+b2)+(b3+b4))"),
     ];

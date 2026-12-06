@@ -144,6 +144,11 @@ fn sample_tap_scalar(elev: &[f32], pad: usize, cx: isize, cy: isize, tap: RayTap
 }
 
 #[inline(always)]
+fn shadow_altitude_tan(altitude_deg: f32) -> f32 {
+    if altitude_deg == 90.0 { f32::INFINITY } else { altitude_deg.to_radians().tan() }
+}
+
+#[inline(always)]
 fn shadow_lit_from_max_tan(max_tan: f32, altitude_deg: f32, penumbra_deg: f32, tan_alt: f32) -> f32 {
     if altitude_deg <= 0.0 && (penumbra_deg <= 1e-4 || altitude_deg <= -0.5 * penumbra_deg) {
         return 0.0;
@@ -540,7 +545,7 @@ fn eval_horizon_row_scalar(
                 {
                     0.0
                 } else {
-                    let tan_alt = altitude_deg.to_radians().tan();
+                    let tan_alt = shadow_altitude_tan(altitude_deg);
                     let mut max_tan = 0.0f32;
                     for &tap in ray {
                         let z_k = sample_tap_scalar(elev, pad, cx, cy, tap);
@@ -1175,7 +1180,7 @@ fn eval_horizon_op_plane(
                 penumbra_deg,
                 ..
             } => {
-                let tan_alt = altitude_deg.to_radians().tan();
+                let tan_alt = shadow_altitude_tan(altitude_deg);
                 let (lit_tan, sat_tan) = if penumbra_deg > 1e-4 {
                     penumbra_tan_bounds(altitude_deg, penumbra_deg, tan_alt)
                 } else {
@@ -1537,9 +1542,6 @@ pub fn eval_shaded_relief_horizon_plane(
     if nout == 0 {
         return Vec::new();
     }
-    if halo == 0 {
-        return vec![[0, 0, 0, 0]; nout];
-    }
     let Some((pad, _ph, needed)) = super::checked_halo_dims(w, h, halo) else {
         return vec![[0, 0, 0, 0]; nout];
     };
@@ -1562,6 +1564,19 @@ pub fn eval_shaded_relief_horizon_plane(
     };
 
     let radius = shadow_radius.clamp(8, 64);
+    if halo == 0 {
+        // Missing exterior taps stop the rays, while interior terrain can still cast shadows.
+        let halo = usize::from(radius);
+        let Some((stride, _, len)) = super::checked_halo_dims(w, h, halo) else {
+            return vec![[0, 0, 0, 0]; nout];
+        };
+        let mut padded = vec![f32::NAN; len];
+        for (y, row) in elev[..nout].chunks_exact(w).enumerate() {
+            let start = (y + halo) * stride + halo;
+            padded[start..start + w].copy_from_slice(row);
+        }
+        return eval_shaded_relief_horizon_plane(&padded, HorizonPlaneGrid { halo, ..grid }, style, false);
+    }
     let shadow_plane = if cast_shadows {
         Some(eval_horizon_plane_with_clean(
             elev,

@@ -140,18 +140,26 @@ impl SpectralExpr {
     pub fn eval2(self, a: f32, b: f32) -> f32 {
         use crate::expr_vm::tile_div;
         match self {
-            Self::NormalizedDiff => tile_div(a - b, a + b),
+            Self::NormalizedDiff => {
+                let (a, b) = if a.abs().max(b.abs()) > f32::MAX * 0.5 {
+                    (a * 0.5, b * 0.5)
+                } else {
+                    (a, b)
+                };
+                tile_div(a - b, a + b)
+            }
             Self::Savi => tile_div(1.5 * (a - b), a + b + 0.5),
             Self::Ratio => tile_div(a, b),
             Self::Diff => a - b,
             Self::Evi2 => tile_div(2.5 * (a - b), a + 2.4 * b + 1.0),
             Self::Msavi => {
-                let t = 2.0 * a + 1.0;
-                let disc = t * t - 8.0 * (a - b);
-                if disc < 0.0 || disc.is_nan() {
-                    f32::NAN
+                let (nir, red) = (f64::from(a), f64::from(b));
+                let h = nir + 0.5;
+                let root = ((nir - 0.5).powi(2) + 2.0 * red).sqrt();
+                if h > 0.0 {
+                    (2.0 * (nir - red) / (h + root)) as f32
                 } else {
-                    0.5 * (t - disc.sqrt())
+                    (h - root) as f32
                 }
             }
             Self::Rvi => tile_div(4.0 * b, a + b),
@@ -176,11 +184,16 @@ impl SpectralExpr {
     /// compilation (`compile_spectral_to_gpu`) cannot drift from the CPU definitions above.
     pub fn to_ops(self) -> Option<&'static [crate::expr_vm::Op]> {
         use crate::expr_vm::Op::*;
+        use std::sync::LazyLock;
         Some(match self {
             Self::Db => &[LoadBand(0), Db],
-            Self::NormalizedDiff => &[
-                LoadBand(0), LoadBand(1), Sub, LoadBand(0), LoadBand(1), Add, Div,
-            ],
+            Self::NormalizedDiff => {
+                static OPS: LazyLock<Option<Vec<crate::expr_vm::Op>>> = LazyLock::new(|| {
+                    preset_ops("where(max(abs(b1),abs(b2)) > 1.7014117e38, \
+                        (0.5*b1-0.5*b2)/(0.5*b1+0.5*b2), (b1-b2)/(b1+b2))")
+                });
+                OPS.as_deref()?
+            }
             Self::Savi => &[
                 PushConst(1.5), LoadBand(0), LoadBand(1), Sub, Mul,
                 LoadBand(0), LoadBand(1), Add, PushConst(0.5), Add, Div,
@@ -196,14 +209,19 @@ impl SpectralExpr {
                 PushConst(2.5), LoadBand(0), LoadBand(1), Sub, Mul,
                 LoadBand(0), PushConst(2.4), LoadBand(1), Mul, Add, PushConst(1.0), Add, Div,
             ],
-            Self::Msavi => &[
-                PushConst(0.5),
-                PushConst(2.0), LoadBand(0), Mul, PushConst(1.0), Add,
-                PushConst(2.0), LoadBand(0), Mul, PushConst(1.0), Add,
-                PushConst(2.0), LoadBand(0), Mul, PushConst(1.0), Add, Mul,
-                PushConst(8.0), LoadBand(0), LoadBand(1), Sub, Mul,
-                Sub, Sqrt, Sub, Mul,
-            ],
+            Self::Msavi => {
+                static OPS: LazyLock<Option<Vec<crate::expr_vm::Op>>> = LazyLock::new(|| {
+                    // Half the radical, scaled before squaring to fit the VM's f32 registers.
+                    let scale = "max(abs(b1-0.5),1)";
+                    let x = format!("(0.5*(b1-0.5)/{scale})");
+                    let root = format!("(sqrt({x}*{x}+0.5*b2/{scale}/{scale})*{scale})");
+                    let denom = format!("({root}+(0.5*b1+0.25))");
+                    let large = "abs(b1-b2) > 1.7014117e38";
+                    let diff = format!("where({large},0.5*b1-0.5*b2,b1-b2)");
+                    preset_ops(&format!("where(b1 > -0.5, {diff}/({denom}*where({large},0.5,1)), (b1+0.5)-{root}*2)"))
+                });
+                OPS.as_deref()?
+            }
             Self::Rvi => &[
                 PushConst(4.0), LoadBand(1), Mul, LoadBand(0), LoadBand(1), Add, Div,
             ],
@@ -216,9 +234,33 @@ impl SpectralExpr {
     }
 }
 
+fn preset_ops(expr: &str) -> Option<Vec<crate::expr_vm::Op>> {
+    crate::expr_vm::ExprProgram::compile(expr).ok().map(|program| program.ops)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_spectral_indices_in_presets_and_bytecode() {
+        let unit = 2.0_f32.powi(126);
+        for (expr, a, b, want) in [
+            (SpectralExpr::NormalizedDiff, 3.0 * unit, unit, 0.5),
+            (SpectralExpr::NormalizedDiff, 3.0 * unit, -unit, 2.0),
+            (SpectralExpr::Msavi, 10000.0, 9999.0, 0.00009999500075_f64 as f32),
+            (SpectralExpr::Msavi, -0.5, -0.5, 0.0),
+            (SpectralExpr::Msavi, -1.0, -1.0, -1.0),
+        ] {
+            let ops = expr.to_ops().unwrap();
+            let prog = crate::expr_vm::ExprProgram::from_pointwise_ops(ops.to_vec(), vec![1, 2], 8);
+            let mut row = [0.0; 4];
+            prog.eval_row_with_scratch(&[[a; 4], [b; 4]], &mut Vec::new(), &mut row);
+            for got in [expr.eval2(a, b), prog.eval(&[a, b]), row[0]] {
+                assert!((got - want).abs() <= f32::EPSILON * want.abs(), "{expr}: {got} vs {want}");
+            }
+        }
+    }
 
     #[test]
     fn fast_db_matches_exact_log10_within_0_01_db() {

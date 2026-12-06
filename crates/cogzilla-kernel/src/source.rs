@@ -57,6 +57,8 @@ pub enum BandSourceError {
 ///     `(blk.height - 1) * tile_w + blk.width` accessible samples (which is also `>= blk.width * blk.height`),
 ///     and `RgbU8Channel` has `channel < 3` with `rgb.len() / 3 >= required`.
 pub struct BandSource<'a> {
+    /// Stable identity of this immutable block grid, even after its address is reused.
+    pub(crate) grid_id: u64,
     ifd_w: i32,
     ifd_h: i32,
     tile_w: u32,
@@ -231,7 +233,9 @@ impl<'a> BandSource<'a> {
                 }
             }
         }
+        static NEXT_GRID_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Ok(Self {
+            grid_id: NEXT_GRID_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             ifd_w: ifd_w as i32,
             ifd_h: ifd_h as i32,
             tile_w,

@@ -1353,7 +1353,7 @@ mod npy_typed_tests {
             sr_style,
             true,
         );
-        assert_eq!(sr_zero_halo, vec![[0, 0, 0, 0]; 16]);
+        assert_eq!(sr_zero_halo, vec![[128, 128, 128, 255]; 16]);
 
         // speckle kernels
         let alg = SpeckleAlgorithm::Lee { window: 3, looks: 4.0, to_db: false };
@@ -1785,7 +1785,7 @@ fn resample_float_point_and_footprint_f32_f64_parity() {
     use cogzilla_raster::AlignedF32Slab;
     use crate::render::{sample_f64_general, sample_f64_scaled, sample_general_scaled, sample_general_unwidened};
 
-    // 1) Corner coverage near (-0.4, -0.4): CubicSpline & Gauss keep f32 NaN vs f64 in-raster normalization.
+    // 1) Corner coverage near (-0.4, -0.4): both precisions normalize over the in-raster taps.
     let c32 = DecodedBand {
         width: 8,
         height: 8,
@@ -1802,7 +1802,7 @@ fn resample_float_point_and_footprint_f32_f64_parity() {
     let s32 = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &b32);
     let s64 = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &b64);
     for mode in [ResampleMode::CubicSpline, ResampleMode::Gauss] {
-        assert!(sample_general_unwidened(&s32, -0.4, -0.4, 1.0, 1.0, mode).is_nan(), "{mode:?} f32");
+        assert!((sample_general_unwidened(&s32, -0.4, -0.4, 1.0, 1.0, mode) - 7.0).abs() < 1e-6);
         let v64 = sample_f64_general(&s64, -0.4, -0.4, mode);
         assert!((v64 - 7.0).abs() < 1e-12, "{mode:?} f64={v64}");
     }
@@ -1876,5 +1876,145 @@ fn resample_float_point_and_footprint_f32_f64_parity() {
         let v32 = sample_general_scaled(&fs32, 0.25, 0.25, 3.0, 3.0, mode);
         let v64 = sample_f64_scaled(&fs64, 0.25, 0.25, 3.0, 3.0, mode);
         assert!((v32 as f64 - v64).abs() < 1e-5, "{mode:?}: f32={v32} vs f64={v64}");
+    }
+}
+
+#[test]
+fn large_footprint_includes_both_phases_of_alternating_stripes() {
+    let band = f32_band(128, 1, 0.0, 100.0, |x, _| if x % 2 == 0 { 100.0 } else { 0.0 });
+    let blocks = [Some(&band)];
+    let src = single_src(&blocks);
+    for (mode, want) in [(ResampleMode::Average, 50.0), (ResampleMode::Max, 100.0), (ResampleMode::Sum, 6400.0)] {
+        assert_eq!(sample_general_scaled(&src, 63.5, 0.0, 128.0, 1.0, mode), want);
+    }
+}
+
+#[test]
+fn widened_planes_distinguish_sources_sharing_the_first_block() {
+    let shared = u8_band(4, 4, |_| 0);
+    let sampler = WidenedSampler::with_grid(ResampleMode::Bilinear, 2.0, 1.0, vec![6.0], vec![1.0]).unwrap();
+    for value in [10, 90] {
+        let right = u8_band(4, 4, |_| value);
+        let blocks = [Some(&shared), Some(&right)];
+        let src = BandSource::new(8, 4, 4, 4, 0, 0, 2, 1, &blocks);
+        let plane = sampler.grid_plane(&src).unwrap();
+        assert_eq!(&*plane, &[f32::from(value)]);
+        assert!(std::rc::Rc::ptr_eq(&plane, &sampler.grid_plane(&src).unwrap()));
+    }
+}
+
+#[test]
+fn lanczos_integer_roots_do_not_leak_adjacent_impulses() {
+    let band = f32_band(256, 8, 0.0, 1e8, |x, _| if x == 129 { 1e8 } else { 0.0 });
+    let blocks = [Some(&band)];
+    let src = single_src(&blocks);
+    for x in [127.0, 128.0, 130.0, 131.0] {
+        assert_eq!(sample_general_scaled(&src, x, 3.0, 1.0, 1.0, ResampleMode::Lanczos), 0.0);
+    }
+}
+
+#[test]
+fn nearest_half_pixel_boundary_in_scalar_and_rows() {
+    let band = u8_band(2, 2, |i| [10, 20, 30, 40][i]);
+    let blocks = [Some(&band)];
+    let src = single_src(&blocks);
+    let lo = 0.5_f32.next_down();
+    assert_eq!(sample_nearest::<false>(&src, lo, 0.0), 10.0);
+    assert_eq!(sample_f64_general(&src, 0.5_f64.next_down(), 0.0, ResampleMode::Nearest), 10.0);
+    let plan = sep_plan::<2>((lo, 0.5 - lo), (lo, 0.5 - lo), (0, 1), (0, 1));
+    let style = raw_f32_style(0.0, 255.0, ColormapName::Grayscale, ResampleMode::Nearest);
+    let raw = render_single_specialized::<2, false, true>(&plan, &src, &style);
+    let rgb = std::array::from_fn(|_| single_src(&blocks));
+    let fast = CleanRgbNearestPlan::build(&plan, &rgb, [1.0; 3], [0.0; 3]);
+    for py in 0..2 {
+        let mut row = [0; 6];
+        fast.sample_row(&plan, py, &rgb, [1.0; 3], [0.0; 3], &mut row);
+        for px in 0..2 {
+            let want = 10 * (1 + 2 * py + px) as u8;
+            assert_eq!(read_f32::<2>(&raw, 0, py, px), f32::from(want));
+            assert_eq!(&row[3 * px..3 * px + 3], &[want; 3]);
+        }
+    }
+}
+
+#[test]
+fn single_valid_pixel_supplies_all_in_raster_kernel_weight() {
+    let band = f32_band(1, 1, 7.0, 7.0, |_, _| 7.0);
+    let blocks = [Some(&band)];
+    for mode in [ResampleMode::Gauss, ResampleMode::CubicSpline] {
+        assert!((sample_general_scaled(&single_src(&blocks), 0.0, 0.0, 1.0, 1.0, mode) - 7.0).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn rms_preserves_large_and_small_f64_magnitudes() {
+    for v in [1e200, 1e-200] {
+        let band = DecodedBand { width: 2, height: 1, data: BandData::F64(Box::new([v, v])), stats: clean_stats(v as f32, v as f32) };
+        let blocks = [Some(&band)];
+        assert_eq!(sample_f64_scaled(&single_src(&blocks), 0.5, 0.0, 2.0, 1.0, ResampleMode::Rms), v);
+    }
+}
+
+#[test]
+fn flat_terrain_is_lit_at_zenith_in_scalar_and_simd() {
+    let alg = DemAlgorithm::Shadows { azimuth_deg: 0.0, altitude_deg: 90.0, radius: 1, z_factor: 1.0, penumbra_deg: 0.0 };
+    for clean in [false, true] {
+        assert_eq!(eval_horizon_plane_with_clean(&[0.0; 33], 9, 1, 1, 1.0, 1.0, alg, clean), [1.0; 9]);
+    }
+}
+
+#[test]
+fn normalized_tpi_uses_mean_pixel_size_for_radius_one() {
+    let grid = DemPlaneGrid { w: 1, h: 1, halo: 1, dx_m: 2.0, dy_m: 6.0 };
+    let alg = DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: true };
+    let mut elev = [0.0; 9];
+    elev[4] = 30.0;
+    assert_eq!(eval_dem_scalar_plane(&elev, grid, alg), [7.5]);
+}
+
+fn flat_relief() -> DemAlgorithm {
+    DemAlgorithm::ShadedRelief {
+        azimuth_deg: 90.0, altitude_deg: 45.0, z_factor: 1.0, blend_intensity: 0.0,
+        multidirectional: false, cast_shadows: true, ambient_svf: 0.0, shadow_radius: 8, penumbra_deg: 0.0,
+    }
+}
+
+#[test]
+fn zero_halo_relief_preserves_finite_centers() {
+    let grid = DemPlaneGrid { w: 3, h: 3, halo: 0, dx_m: 1.0, dy_m: 1.0 };
+    let style = ShadedReliefStyle { min_val: 0.0, inv_range: 1.0, lut_rgb: &[[10, 20, 30]; 256], custom: None, alg: flat_relief() };
+    assert_eq!(eval_shaded_relief_plane(&[0.0; 9], grid, style), [[10, 20, 30, 255]; 9]);
+}
+
+#[test]
+fn terrain_and_shaded_relief_encode_numeric_rgb_planes() {
+    let band = f32_band(2, 2, 0.0, 0.0, |_, _| 0.0);
+    let blocks = [Some(&band)];
+    let src = single_src(&blocks);
+    let empty = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &[None]);
+    let plan = sep_plan::<2>((0.0, 1.0), (0.0, 1.0), (0, 1), (0, 1));
+    for format in [OutputFormat::RawF32, OutputFormat::RawF64, OutputFormat::Npy, OutputFormat::NpyF64] {
+        let wide = matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64);
+        let header = if matches!(format, OutputFormat::Npy | OutputFormat::NpyF64) {
+            encode_npy_header(if wide { "<f8" } else { "<f4" }, &[3, 2, 2])
+        } else {
+            Vec::new()
+        };
+        let style = raw_f32_style(0.0, 255.0, ColormapName::Viridis, ResampleMode::Nearest).format(format);
+        for src in [&src, &empty] {
+            let terrain = render_terrain_tile(&plan, src, DemAlgorithm::TerrainRgb { nodata_height: None }, style.resample, format);
+            let relief = render_dem_algorithm(&plan, src, flat_relief(), 1.0, &style);
+            for (bytes, rgb) in [(terrain, [1, 134, 160]), (relief, style.colormap.lut().rgb[0])] {
+                let mut expected = header.clone();
+                for ch in rgb {
+                    let v = if src.all_nodata() { f32::NAN } else { f32::from(ch) };
+                    for _ in 0..4 {
+                        if wide { expected.extend(f64::from(v).to_le_bytes()); }
+                        else { expected.extend(v.to_le_bytes()); }
+                    }
+                }
+                assert_eq!(&bytes[..], expected, "{format:?}");
+            }
+        }
     }
 }

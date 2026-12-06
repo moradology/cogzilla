@@ -10,7 +10,7 @@ use crate::source::BandSource;
 
 use super::{
     AxisTapTable, OutputFormat, ResampleMode, RgbStyle, SCRATCH, SeparableTables, coord_plan_scale,
-    empty_tile_bytes, encode_rgba_or_rgb_tail, fast_floor_i32, fill_uv_row, for_each_pixel_in_row,
+    empty_tile_bytes, encode_rgba_or_rgb_tail, fast_floor_i32, nearest_block_index, nearest_index, fill_uv_row, for_each_pixel_in_row,
     plan_separable_conv_scale, rescale_u8, safe_rescale_denom, sample_bilinear, sample_cubic,
     sample_general_unwidened, sample_nearest, sample_val, widened_plane,
     widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
@@ -472,15 +472,13 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
             let mut u_row = [0.0f32; N];
             let mut v_row = [0.0f32; N];
             fill_uv_row(plan, py, &mut u_row, &mut v_row);
-            let bc_f = bc as f32;
-            let br_f = br as f32;
             let stride3 = st * 3;
             let max_x = (st as i32 - 1).max(0);
             let max_y = ((rgb0.len() / stride3) as i32 - 1).max(0);
             if identity {
                 for px in 0..N {
-                    let x = fast_floor_i32(u_row[px] + 0.5 - bc_f).0.clamp(0, max_x) as usize;
-                    let y = fast_floor_i32(v_row[px] + 0.5 - br_f).0.clamp(0, max_y) as usize;
+                    let x = nearest_block_index(u_row[px], bc, max_x);
+                    let y = nearest_block_index(v_row[px], br, max_y);
                     let o = y * stride3 + x * 3;
                     let d = px * 3;
                     row_rgb[d] = rgb0[o];
@@ -489,8 +487,8 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
                 }
             } else {
                 for px in 0..N {
-                    let x = fast_floor_i32(u_row[px] + 0.5 - bc_f).0.clamp(0, max_x) as usize;
-                    let y = fast_floor_i32(v_row[px] + 0.5 - br_f).0.clamp(0, max_y) as usize;
+                    let x = nearest_block_index(u_row[px], bc, max_x);
+                    let y = nearest_block_index(v_row[px], br, max_y);
                     let o = y * stride3 + x * 3;
                     let d = px * 3;
                     row_rgb[d] = rescale_u8(rgb0[o] as f32, inv[0], mins[0]);
@@ -511,15 +509,13 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
             let mut u_row = [0.0f32; N];
             let mut v_row = [0.0f32; N];
             fill_uv_row(plan, py, &mut u_row, &mut v_row);
-            let bc_f = bc as f32;
-            let br_f = br as f32;
             let min_len = r.len().min(g.len()).min(b.len());
             let max_x = (st as i32 - 1).max(0);
             let max_y = ((min_len / st) as i32 - 1).max(0);
             if identity {
                 for px in 0..N {
-                    let x = fast_floor_i32(u_row[px] + 0.5 - bc_f).0.clamp(0, max_x) as usize;
-                    let y = fast_floor_i32(v_row[px] + 0.5 - br_f).0.clamp(0, max_y) as usize;
+                    let x = nearest_block_index(u_row[px], bc, max_x);
+                    let y = nearest_block_index(v_row[px], br, max_y);
                     let o = y * st + x;
                     let d = px * 3;
                     row_rgb[d] = r[o];
@@ -528,8 +524,8 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
                 }
             } else {
                 for px in 0..N {
-                    let x = fast_floor_i32(u_row[px] + 0.5 - bc_f).0.clamp(0, max_x) as usize;
-                    let y = fast_floor_i32(v_row[px] + 0.5 - br_f).0.clamp(0, max_y) as usize;
+                    let x = nearest_block_index(u_row[px], bc, max_x);
+                    let y = nearest_block_index(v_row[px], br, max_y);
                     let o = y * st + x;
                     let d = px * 3;
                     row_rgb[d] = rescale_u8(r[o] as f32, inv[0], mins[0]);
@@ -550,14 +546,12 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
             let mut u_row = [0.0f32; N];
             let mut v_row = [0.0f32; N];
             fill_uv_row(plan, py, &mut u_row, &mut v_row);
-            let bc_f = bc as f32;
-            let br_f = br as f32;
             let min_len = r.len().min(g.len()).min(b.len());
             let max_x = (st as i32 - 1).max(0);
             let max_y = ((min_len / st) as i32 - 1).max(0);
             for px in 0..N {
-                let x = fast_floor_i32(u_row[px] + 0.5 - bc_f).0.clamp(0, max_x) as usize;
-                let y = fast_floor_i32(v_row[px] + 0.5 - br_f).0.clamp(0, max_y) as usize;
+                let x = nearest_block_index(u_row[px], bc, max_x);
+                let y = nearest_block_index(v_row[px], br, max_y);
                 let o = y * st + x;
                 let d = px * 3;
                 row_rgb[d] = rescale_u8(r[o] as f32, inv[0], mins[0]);
@@ -577,14 +571,12 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
             let mut u_row = [0.0f32; N];
             let mut v_row = [0.0f32; N];
             fill_uv_row(plan, py, &mut u_row, &mut v_row);
-            let bc_f = bc as f32;
-            let br_f = br as f32;
             let min_len = r.len().min(g.len()).min(b.len());
             let max_x = (st as i32 - 1).max(0);
             let max_y = ((min_len / st) as i32 - 1).max(0);
             for px in 0..N {
-                let x = fast_floor_i32(u_row[px] + 0.5 - bc_f).0.clamp(0, max_x) as usize;
-                let y = fast_floor_i32(v_row[px] + 0.5 - br_f).0.clamp(0, max_y) as usize;
+                let x = nearest_block_index(u_row[px], bc, max_x);
+                let y = nearest_block_index(v_row[px], br, max_y);
                 let o = y * st + x;
                 let d = px * 3;
                 row_rgb[d] = rescale_u8(r[o], inv[0], mins[0]);
@@ -600,8 +592,8 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
         let s1 = &srcs[1];
         let s2 = &srcs[2];
         for_each_pixel_in_row(plan, py, |px, u, v| {
-            let x = fast_floor_i32(u + 0.5).0 as u32;
-            let y = fast_floor_i32(v + 0.5).0 as u32;
+            let x = nearest_index(u) as u32;
+            let y = nearest_index(v) as u32;
             let (r, g, b) = if let Some((bidx, pidx)) = s0.pixel_loc(x, y) {
                 unsafe {
                     if let (Some(b0), Some(b1), Some(b2)) = (
@@ -1088,7 +1080,7 @@ pub(super) enum CleanRgbNearestPlan<'a, const N: usize> {
     InterleavedRgbU8 {
         rgb: &'a [u8],
         v: &'a [f32; N],
-        br_f: f32,
+        br: u32,
         stride3: usize,
         max_y: i32,
         x_off3: [usize; N],
@@ -1099,7 +1091,7 @@ pub(super) enum CleanRgbNearestPlan<'a, const N: usize> {
         g: &'a [u8],
         b: &'a [u8],
         v: &'a [f32; N],
-        br_f: f32,
+        br: u32,
         st: usize,
         max_y: i32,
         x_idx: [usize; N],
@@ -1110,7 +1102,7 @@ pub(super) enum CleanRgbNearestPlan<'a, const N: usize> {
         g: &'a [u16],
         b: &'a [u16],
         v: &'a [f32; N],
-        br_f: f32,
+        br: u32,
         st: usize,
         max_y: i32,
         x_idx: [usize; N],
@@ -1120,7 +1112,7 @@ pub(super) enum CleanRgbNearestPlan<'a, const N: usize> {
         g: &'a [f32],
         b: &'a [f32],
         v: &'a [f32; N],
-        br_f: f32,
+        br: u32,
         st: usize,
         max_y: i32,
         x_idx: [usize; N],
@@ -1153,19 +1145,18 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
                 && srcs[0].same_grid_as(&srcs[1])
                 && srcs[0].same_grid_as(&srcs[2])
             {
-                let bc_f = bc as f32;
                 let max_x = (st as i32 - 1).max(0);
                 let stride3 = st * 3;
                 let max_y = ((rgb0.len() / stride3) as i32 - 1).max(0);
                 let mut x_off3 = [0usize; N];
                 for px in 0..N {
                     x_off3[px] =
-                        (fast_floor_i32(u[px] + 0.5 - bc_f).0.clamp(0, max_x) as usize) * 3;
+                        nearest_block_index(u[px], bc, max_x) * 3;
                 }
                 return Self::InterleavedRgbU8 {
                     rgb: rgb0,
                     v,
-                    br_f: br as f32,
+                    br,
                     stride3,
                     max_y,
                     x_off3,
@@ -1178,20 +1169,19 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
             srcs[2].single_block_u8(),
         )
             && bc == bc1 && br == br1 && st == st1 && bc == bc2 && br == br2 && st == st2 {
-                let bc_f = bc as f32;
                 let max_x = (st as i32 - 1).max(0);
                 let min_len = r.len().min(g.len()).min(b.len());
                 let max_y = ((min_len / st) as i32 - 1).max(0);
                 let mut x_idx = [0usize; N];
                 for px in 0..N {
-                    x_idx[px] = fast_floor_i32(u[px] + 0.5 - bc_f).0.clamp(0, max_x) as usize;
+                    x_idx[px] = nearest_block_index(u[px], bc, max_x);
                 }
                 return Self::PlanarU8 {
                     r,
                     g,
                     b,
                     v,
-                    br_f: br as f32,
+                    br,
                     st,
                     max_y,
                     x_idx,
@@ -1204,20 +1194,19 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
             srcs[2].single_block_u16(),
         )
             && bc == bc1 && br == br1 && st == st1 && bc == bc2 && br == br2 && st == st2 {
-                let bc_f = bc as f32;
                 let max_x = (st as i32 - 1).max(0);
                 let min_len = r.len().min(g.len()).min(b.len());
                 let max_y = ((min_len / st) as i32 - 1).max(0);
                 let mut x_idx = [0usize; N];
                 for px in 0..N {
-                    x_idx[px] = fast_floor_i32(u[px] + 0.5 - bc_f).0.clamp(0, max_x) as usize;
+                    x_idx[px] = nearest_block_index(u[px], bc, max_x);
                 }
                 return Self::PlanarU16 {
                     r,
                     g,
                     b,
                     v,
-                    br_f: br as f32,
+                    br,
                     st,
                     max_y,
                     x_idx,
@@ -1229,20 +1218,19 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
             srcs[2].single_block_flat(),
         )
             && bc == bc1 && br == br1 && st == st1 && bc == bc2 && br == br2 && st == st2 {
-                let bc_f = bc as f32;
                 let max_x = (st as i32 - 1).max(0);
                 let min_len = r.len().min(g.len()).min(b.len());
                 let max_y = ((min_len / st) as i32 - 1).max(0);
                 let mut x_idx = [0usize; N];
                 for px in 0..N {
-                    x_idx[px] = fast_floor_i32(u[px] + 0.5 - bc_f).0.clamp(0, max_x) as usize;
+                    x_idx[px] = nearest_block_index(u[px], bc, max_x);
                 }
                 return Self::PlanarF32 {
                     r,
                     g,
                     b,
                     v,
-                    br_f: br as f32,
+                    br,
                     st,
                     max_y,
                     x_idx,
@@ -1265,13 +1253,13 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
             Self::InterleavedRgbU8 {
                 rgb,
                 v,
-                br_f,
+                br,
                 stride3,
                 max_y,
                 x_off3,
                 identity,
             } => {
-                let y = fast_floor_i32(v[py] + 0.5 - *br_f).0.clamp(0, *max_y) as usize;
+                let y = nearest_block_index(v[py], *br, *max_y);
                 let y_off = y * *stride3;
                 let row_src = &rgb[y_off..];
                 if *identity {
@@ -1297,13 +1285,13 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
                 g,
                 b,
                 v,
-                br_f,
+                br,
                 st,
                 max_y,
                 x_idx,
                 identity,
             } => {
-                let y = fast_floor_i32(v[py] + 0.5 - *br_f).0.clamp(0, *max_y) as usize;
+                let y = nearest_block_index(v[py], *br, *max_y);
                 let y_off = y * *st;
                 let rr = &r[y_off..];
                 let rg = &g[y_off..];
@@ -1331,12 +1319,12 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
                 g,
                 b,
                 v,
-                br_f,
+                br,
                 st,
                 max_y,
                 x_idx,
             } => {
-                let y = fast_floor_i32(v[py] + 0.5 - *br_f).0.clamp(0, *max_y) as usize;
+                let y = nearest_block_index(v[py], *br, *max_y);
                 let y_off = y * *st;
                 let rr = &r[y_off..];
                 let rg = &g[y_off..];
@@ -1354,12 +1342,12 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
                 g,
                 b,
                 v,
-                br_f,
+                br,
                 st,
                 max_y,
                 x_idx,
             } => {
-                let y = fast_floor_i32(v[py] + 0.5 - *br_f).0.clamp(0, *max_y) as usize;
+                let y = nearest_block_index(v[py], *br, *max_y);
                 let y_off = y * *st;
                 let rr = &r[y_off..];
                 let rg = &g[y_off..];
@@ -1457,8 +1445,8 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
                 row_rgba[off..off + 4].fill(0);
                 return;
             }
-            let x = fast_floor_i32(u + 0.5).0;
-            let y = fast_floor_i32(v + 0.5).0;
+            let x = nearest_index(u);
+            let y = nearest_index(v);
             if (x as u32) >= ifd_w || (y as u32) >= ifd_h {
                 row_rgba[off..off + 4].fill(0);
                 return;
@@ -1749,28 +1737,41 @@ pub(super) fn encode_packed_rgb_rows<const N: usize, const RGBA: bool>(
     })
 }
 
-/// Encode 3 planar CHW `f32` channels (`N * N * 3 * 4` headerless little-endian bytes) by driving
-/// `plan` pixel-by-pixel with `sample_rgb(u, v) -> [f32; 3]`.
-#[inline(always)]
-pub(super) fn encode_rgb_f32_planes<const N: usize>(
+/// Write three little-endian CHW planes directly into the requested numeric output.
+pub(super) fn encode_rgb_planes<const N: usize>(
     plan: &CoordPlan<N>,
-    mut sample_rgb: impl FnMut(f32, f32) -> [f32; 3],
+    format: OutputFormat,
+    mut sample: impl FnMut(usize, usize, f32, f32) -> [f32; 3],
 ) -> Bytes {
-    let plane_bytes = N * N * 4;
-    let mut out = vec![0u8; plane_bytes * 3];
-    let (r_plane, rest) = out.split_at_mut(plane_bytes);
-    let (g_plane, b_plane) = rest.split_at_mut(plane_bytes);
+    let wide = matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64);
+    let width = if wide { 8 } else { 4 };
+    let mut out = if matches!(format, OutputFormat::Npy | OutputFormat::NpyF64) {
+        super::encode_npy_header(if wide { "<f8" } else { "<f4" }, &[3, N, N])
+    } else {
+        Vec::new()
+    };
+    let start = out.len();
+    out.resize(start + 3 * N * N * width, 0);
     for py in 0..N {
-        let row_off = py * N;
         for_each_pixel_in_row(plan, py, |px, u, v| {
-            let [r, g, b] = sample_rgb(u, v);
-            let off = (row_off + px) * 4;
-            r_plane[off..off + 4].copy_from_slice(&r.to_le_bytes());
-            g_plane[off..off + 4].copy_from_slice(&g.to_le_bytes());
-            b_plane[off..off + 4].copy_from_slice(&b.to_le_bytes());
+            for (ch, value) in sample(px, py, u, v).into_iter().enumerate() {
+                let off = start + ((ch * N + py) * N + px) * width;
+                if wide {
+                    out[off..off + 8].copy_from_slice(&f64::from(value).to_le_bytes());
+                } else {
+                    out[off..off + 4].copy_from_slice(&value.to_le_bytes());
+                }
+            }
         });
     }
     Bytes::from(out)
+}
+
+pub(super) fn encode_rgb_f32_planes<const N: usize>(
+    plan: &CoordPlan<N>,
+    mut sample: impl FnMut(f32, f32) -> [f32; 3],
+) -> Bytes {
+    encode_rgb_planes(plan, OutputFormat::RawF32, |_, _, u, v| sample(u, v))
 }
 
 fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: bool>(
