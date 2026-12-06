@@ -36,11 +36,35 @@ macro_rules! with_pilot_expr_ops {
                     [2.25] => 2.25, 2.25;
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
+            Exp: "exp", [], Unary, AlwaysDouble, true,
+                UnaryFn(f64::exp), Scalar::exp,
+                Specialized(wasm_simd = eval_exp_row_wasm, fallback = f32::exp), 12, "select(exp(a), nan_f32(), is_nan_f32(a))", cases[
+                    [0.0] => 1.0, 1.0;
+                    [1.0] => core::f64::consts::E, core::f32::consts::E;
+                    [-1.0] => 0.367_879_441_171_442_33, 0.367_879_45;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
             Expm1: "expm1", [], Unary, AlwaysDouble, false,
                 UnaryFn(f64::exp_m1), Scalar::exp_m1, Elementwise(f32::exp_m1), 37, "eval_expm1_f32(a)", cases[
                     [0.0] => 0.0, 0.0;
                     [1e-5] => 1.000_005_000_016_666_7e-5, 1.000_005e-5;
                     [1.0] => 1.718_281_828_459_045, 1.718_281_9;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Ln: "log", ["ln"], Unary, AlwaysDouble, true,
+                UnaryFn(f64::ln), eval_ln_scalar,
+                Specialized(wasm_simd = eval_ln_row_wasm, fallback = eval_ln_f32), 9, "select(nan_f32(), log(a), a > 0.0)", cases[
+                    [1.0] => 0.0, 0.0;
+                    [core::f64::consts::E] => 1.0, 1.0;
+                    [-1.0] => 0.0, f32::NAN;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Log10: "log10", [], Unary, AlwaysDouble, true,
+                UnaryFn(f64::log10), eval_log10_scalar,
+                Specialized(wasm_simd = eval_log10_row_wasm, fallback = eval_log10_f32), 8, "select(nan_f32(), log(a) * INV_LN10, a > 0.0)", cases[
+                    [1.0] => 0.0, 0.0;
+                    [100.0] => 2.0, 2.0;
+                    [-1.0] => 0.0, f32::NAN;
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Log1p: "log1p", [], Unary, AlwaysDouble, false,
@@ -49,6 +73,21 @@ macro_rules! with_pilot_expr_ops {
                     [0.25] => 0.223_143_551_314_209_76, 0.223_143_55;
                     [1.0] => core::f64::consts::LN_2, core::f32::consts::LN_2;
                     [-2.0] => 0.0, f32::NAN;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Sin: "sin", [], Unary, AlwaysDouble, true,
+                UnaryFn(f64::sin), Scalar::sin,
+                Specialized(wasm_simd = eval_sin_row_wasm, fallback = f32::sin), 15, "select(nan_f32(), sin(a), is_finite_f32(a))", cases[
+                    [0.0] => 0.0, 0.0;
+                    [core::f64::consts::FRAC_PI_2] => 1.0, 1.0;
+                    [-core::f64::consts::FRAC_PI_2] => -1.0, -1.0;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Cos: "cos", [], Unary, AlwaysDouble, true,
+                UnaryFn(f64::cos), Scalar::cos,
+                Specialized(wasm_simd = eval_cos_row_wasm, fallback = f32::cos), 16, "select(nan_f32(), cos(a), is_finite_f32(a))", cases[
+                    [0.0] => 1.0, 1.0;
+                    [core::f64::consts::PI] => -1.0, -1.0;
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Tan: "tan", [], Unary, AlwaysDouble, true,
@@ -124,7 +163,7 @@ macro_rules! with_pilot_expr_ops {
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             BitAnd: "bitand", [], Binary, JoinOperands, false,
-                BitOp(And), eval_bitand_scalar, Elementwise(eval_bitand_f32), 33, "eval_bitand_f32(a, b)", cases[
+                BitOp(And), eval_bitand_scalar, Elementwise(eval_bitand_f32), 33, "eval_bit_binary_f32(a, b, 0u)", cases[
                     [12.0, 10.0] => 8.0, 8.0;
                     [-1.0, 6.0] => 6.0, 6.0;
                     [-8.0, -3.0] => -8.0, -8.0;
@@ -132,6 +171,49 @@ macro_rules! with_pilot_expr_ops {
                     [2.5, 3.0] => 0.0, 2.0;
                     [f64::INFINITY, 1.0] => 0.0, f32::NAN;
                     [f64::NAN, 1.0] => f64::NAN, f32::NAN;
+                ];
+            BitOr: "bitor", [], Binary, JoinOperands, false,
+                BitOp(Or), eval_bitor_scalar, Elementwise(eval_bitor_f32), 34, "eval_bit_binary_f32(a, b, 1u)", cases[
+                    [12.0, 10.0] => 14.0, 14.0;
+                    [-8.0, 3.0] => -5.0, -5.0;
+                    [f64::INFINITY, 1.0] => 0.0, f32::NAN;
+                    [f64::NAN, 1.0] => f64::NAN, f32::NAN;
+                ];
+            BitXor: "bitxor", [], Binary, JoinOperands, false,
+                BitOp(Xor), eval_bitxor_scalar, Elementwise(eval_bitxor_f32), 47, "eval_bit_binary_f32(a, b, 2u)", cases[
+                    [12.0, 10.0] => 6.0, 6.0;
+                    [-1.0, 5.0] => -6.0, -6.0;
+                    [f64::INFINITY, 1.0] => 0.0, f32::NAN;
+                    [f64::NAN, 1.0] => f64::NAN, f32::NAN;
+                ];
+            BitNotInt: "bitnot", [], Unary, JoinWhole1, false,
+                BitNotInt(), eval_bit_not_int, Elementwise(eval_bit_not_int), 48, "eval_bitnot_f32(a)", cases[
+                    [0.0] => -1.0, -1.0;
+                    [5.0] => -6.0, -6.0;
+                    [-1.0] => 0.0, 0.0;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Shl: "shl", [], Binary, JoinWhole, false,
+                Shift(true), eval_shl, Elementwise(eval_shl), 49, "eval_shift_f32(a, b, true)", cases[
+                    [1.0, 3.0] => 8.0, 8.0;
+                    [5.0, 2.0] => 20.0, 20.0;
+                    // `point_expr` uses 64-bit shifts; tiles use 32-bit shifts.
+                    [1.0, 32.0] => 4_294_967_296.0, 0.0;
+                    [f64::NAN, 1.0] => f64::NAN, f32::NAN;
+                ];
+            Shr: "shr", [], Binary, JoinWhole, false,
+                Shift(false), eval_shr, Elementwise(eval_shr), 50, "eval_shift_f32(a, b, false)", cases[
+                    [20.0, 2.0] => 5.0, 5.0;
+                    [-8.0, 1.0] => -4.0, -4.0;
+                    [8.0, 32.0] => 0.0, 0.0;
+                    [f64::NAN, 1.0] => f64::NAN, f32::NAN;
+                ];
+            Bit: "bit", [], Binary, AlwaysBool, false,
+                Bit(), eval_bit, Elementwise(eval_bit), 51, "eval_bit_f32(a, b)", cases[
+                    [10.0, 1.0] => 1.0, 1.0;
+                    [10.0, 2.0] => 0.0, 0.0;
+                    [10.0, 3.0] => 1.0, 1.0;
+                    [f64::NAN, 0.0] => f64::NAN, f32::NAN;
                 ];
             Arctan2: "arctan2", ["atan2"], Binary, AlwaysDouble, false,
                 BinaryFn(f64::atan2), eval_arctan2_scalar,

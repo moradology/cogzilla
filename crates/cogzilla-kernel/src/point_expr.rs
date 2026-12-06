@@ -422,22 +422,19 @@ impl Lowerer {
                 if let Some((sym, kind)) = plain {
                     return Ok((Node::Bin(sym, Box::new(l), Box::new(r)), kind));
                 }
-                if matches!(op, BinaryOp::BitAnd) {
-                    return Ok(lower_pilot_binary(
-                        ResolvedCall::BitAnd,
-                        l,
-                        lk,
-                        r,
-                        rk,
-                        &mut self.extended,
-                    ));
+                if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::Shl | BinaryOp::Shr) {
+                    let resolved = match op {
+                        BinaryOp::BitAnd => ResolvedCall::BitAnd,
+                        BinaryOp::BitOr => ResolvedCall::BitOr,
+                        BinaryOp::Shl => ResolvedCall::Shl,
+                        BinaryOp::Shr => ResolvedCall::Shr,
+                        _ => unreachable!(),
+                    };
+                    return Ok(lower_pilot_binary(resolved, l, lk, r, rk, &mut self.extended));
                 }
                 self.extended = true;
                 let (more, kind) = match op {
                     BinaryOp::FloorDiv => (More::FloorDiv(l, r), jk.max(Kind::Whole)),
-                    BinaryOp::BitOr => (More::Bits(BitOp::Or, l, r), jk),
-                    BinaryOp::Shl => (More::Shift(true, l, r), jk.max(Kind::Whole)),
-                    BinaryOp::Shr => (More::Shift(false, l, r), jk.max(Kind::Whole)),
                     _ => unreachable!(),
                 };
                 Ok((Node::More(Box::new(more)), kind))
@@ -478,12 +475,6 @@ impl Lowerer {
 
         type UnaryFn = fn(f64) -> f64;
         let unary: Option<(UnaryFn, bool)> = match resolved {
-            // Plain unary functions (remaining non-table ops).
-            ResolvedCall::Exp => Some((f64::exp, false)),
-            ResolvedCall::Ln => Some((f64::ln, false)),
-            ResolvedCall::Log10 => Some((f64::log10, false)),
-            ResolvedCall::Sin => Some((f64::sin, false)),
-            ResolvedCall::Cos => Some((f64::cos, false)),
             // PointF64-only extended unary math functions.
             ResolvedCall::Arcsinh => Some((f64::asinh, true)),
             ResolvedCall::Arccosh => Some((f64::acosh, true)),
@@ -531,26 +522,6 @@ impl Lowerer {
                     let x = args.remove(0);
                     (More::In(x, args.into_boxed_slice()), Kind::Bool)
                 }
-                ResolvedCall::BitOr
-                | ResolvedCall::BitXor
-                | ResolvedCall::Shl
-                | ResolvedCall::Shr
-                | ResolvedCall::Bit => {
-                    let jk = kinds[0].max(kinds[1]);
-                    let b = args.pop().unwrap_or(Node::Num(f64::NAN));
-                    let a = args.pop().unwrap_or(Node::Num(f64::NAN));
-                    match resolved {
-                        ResolvedCall::BitOr => (More::Bits(BitOp::Or, a, b), jk),
-                        ResolvedCall::BitXor => (More::Bits(BitOp::Xor, a, b), jk),
-                        ResolvedCall::Shl => (More::Shift(true, a, b), jk.max(Kind::Whole)),
-                        ResolvedCall::Shr => (More::Shift(false, a, b), jk.max(Kind::Whole)),
-                        _ => (More::Bit(a, b), Kind::Bool),
-                    }
-                }
-                ResolvedCall::BitNotInt => {
-                    let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
-                    (More::BitNotInt(arg), kinds[0].max(Kind::Whole))
-                }
                 _ => unreachable!("rejected by ExprDialect::PointF64::resolve_call"),
             };
             (Node::More(Box::new(more)), kind)
@@ -567,6 +538,15 @@ macro_rules! pilot_point_kind {
     (AlwaysDouble, $kinds:ident) => {
         Kind::Double
     };
+    (AlwaysBool, $kinds:ident) => {
+        Kind::Bool
+    };
+    (JoinWhole, $kinds:ident) => {
+        $kinds[0].max($kinds[1]).max(Kind::Whole)
+    };
+    (JoinWhole1, $kinds:ident) => {
+        $kinds[0].max(Kind::Whole)
+    };
     (JoinOperands, $kinds:ident) => {
         $kinds[0].max($kinds[1])
     };
@@ -576,6 +556,10 @@ macro_rules! pilot_point_node {
     (UnaryFn($func:path), $args:ident) => {{
         let a = $args.pop().unwrap_or(Node::Num(f64::NAN));
         Node::Call($func, Box::new(a))
+    }};
+    (BitNotInt(), $args:ident) => {{
+        let a = $args.pop().unwrap_or(Node::Num(f64::NAN));
+        Node::More(Box::new(More::BitNotInt(a)))
     }};
     (BinaryFn($func:path), $args:ident) => {{
         let b = $args.pop().unwrap_or(Node::Num(f64::NAN));
@@ -587,10 +571,23 @@ macro_rules! pilot_point_node {
         let a = $args.pop().unwrap_or(Node::Num(f64::NAN));
         Node::More(Box::new(More::Bits(BitOp::$bit_op, a, b)))
     }};
+    (Shift($is_left:literal), $args:ident) => {{
+        let b = $args.pop().unwrap_or(Node::Num(f64::NAN));
+        let a = $args.pop().unwrap_or(Node::Num(f64::NAN));
+        Node::More(Box::new(More::Shift($is_left, a, b)))
+    }};
+    (Bit(), $args:ident) => {{
+        let b = $args.pop().unwrap_or(Node::Num(f64::NAN));
+        let a = $args.pop().unwrap_or(Node::Num(f64::NAN));
+        Node::More(Box::new(More::Bit(a, b)))
+    }};
 }
 
 macro_rules! pilot_point_binary_arm {
     (UnaryFn($func:path), $point_plain:literal, $result_kind:ident, $a:ident, $b:ident, $kinds:ident, $extended:ident) => {
+        unreachable!("unary pilot op cannot be lowered as binary")
+    };
+    (BitNotInt(), $point_plain:literal, $result_kind:ident, $a:ident, $b:ident, $kinds:ident, $extended:ident) => {
         unreachable!("unary pilot op cannot be lowered as binary")
     };
     (BinaryFn($func:path), $point_plain:literal, $result_kind:ident, $a:ident, $b:ident, $kinds:ident, $extended:ident) => {{
@@ -604,6 +601,20 @@ macro_rules! pilot_point_binary_arm {
         *$extended |= !$point_plain;
         (
             Node::More(Box::new(More::Bits(BitOp::$bit_op, $a, $b))),
+            pilot_point_kind!($result_kind, $kinds),
+        )
+    }};
+    (Shift($is_left:literal), $point_plain:literal, $result_kind:ident, $a:ident, $b:ident, $kinds:ident, $extended:ident) => {{
+        *$extended |= !$point_plain;
+        (
+            Node::More(Box::new(More::Shift($is_left, $a, $b))),
+            pilot_point_kind!($result_kind, $kinds),
+        )
+    }};
+    (Bit(), $point_plain:literal, $result_kind:ident, $a:ident, $b:ident, $kinds:ident, $extended:ident) => {{
+        *$extended |= !$point_plain;
+        (
+            Node::More(Box::new(More::Bit($a, $b))),
             pilot_point_kind!($result_kind, $kinds),
         )
     }};
