@@ -2012,12 +2012,30 @@ pub fn decode_tile_rows_unmasked_with_nodata(
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TileDecodeMode {
+/// Controls alpha masking, LERC validity, and native component preservation during tile decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileDecodeMode {
+    /// Apply alpha masking and intrinsic LERC validity.
     Masked,
+    /// Skip alpha masking while honoring intrinsic LERC validity.
     IgnoreAlpha,
+    /// Preserve samples behind alpha and LERC validity masks.
     Unmasked,
+    /// Preserve native components and honor intrinsic LERC validity without applying alpha.
     Native,
+}
+
+/// Decode up to `actual_rows` of a tile using exact nodata sentinels and an explicit mode.
+pub fn decode_tile_rows_with_mode(
+    compressed: &[u8],
+    layout: &BlockLayout,
+    nodata: TileNodata,
+    actual_rows: usize,
+    mode: TileDecodeMode,
+) -> Result<DecodedTile, CodecError> {
+    // The decoder clamps to the layout's u32 tile height.
+    let rows = u32::try_from(actual_rows).unwrap_or(u32::MAX);
+    decode_tile_rows_exact_impl(compressed, layout, nodata, rows, mode)
 }
 
 fn decode_tile_rows_exact_impl(
