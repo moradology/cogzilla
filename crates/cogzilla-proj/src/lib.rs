@@ -49,6 +49,8 @@ pub mod gcp;
 pub mod geodesic;
 pub mod parse;
 pub mod plan;
+#[cfg(feature = "projjson")]
+pub mod projjson;
 mod projection_spec;
 pub mod rpc;
 mod wkt;

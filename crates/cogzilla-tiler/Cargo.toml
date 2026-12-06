@@ -47,7 +47,7 @@ c-codecs = [
 ]
 mozjpeg = ["cogzilla-kernel/mozjpeg"]
 gpu = ["dep:cogzilla-gpu", "dep:tokio", "dep:tracing", "dep:ahash"]
-parquet = ["dep:cogzilla-parquet", "cogzilla-zonal/parquet"]
+parquet = ["dep:cogzilla-parquet", "cogzilla-zonal/parquet", "cogzilla-proj/projjson"]
 zarr = ["dep:cogzilla-zarr", "parquet"]
 pmtiles = ["dep:cogzilla-pmtiles"]
 stac = []

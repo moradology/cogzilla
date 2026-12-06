@@ -62,3 +62,50 @@ fn resolve_zone_crs_distinguishes_default_unknown_crs84_and_projected() {
         resolve_zone_crs_and_bbox(None, Some(&utm_info), wgs84_bounds, None).unwrap();
     assert!(crs.is_some(), "Projected EPSG:32610 must resolve to projected CrsModel");
 }
+
+#[test]
+fn geoparquet_projjson_foot_unit_parameters_are_converted_to_metres() {
+    // EPSG:2230 (NAD83 / California zone 6, US survey feet): false easting and
+    // northing are declared in feet and must be converted before comparison.
+    let ftus = 1200.0 / 3937.0;
+    let unit = json!({"type": "LinearUnit", "name": "US survey foot", "conversion_factor": ftus});
+    let deg = json!("degree");
+    let param = |name: &str, value: f64, unit: &serde_json::Value| {
+        json!({"name": name, "value": value, "unit": unit})
+    };
+    let raw = json!({
+        "type": "ProjectedCRS",
+        "base_crs": {
+            "type": "GeographicCRS",
+            "datum": {"name": "North American Datum 1983",
+                      "ellipsoid": {"name": "GRS 1980", "semi_major_axis": 6378137.0,
+                                    "inverse_flattening": 298.257222101}}
+        },
+        "conversion": {
+            "method": {"name": "Lambert Conic Conformal (2SP)"},
+            "parameters": [
+                param("Latitude of false origin", 32.0 + 10.0 / 60.0, &deg),
+                param("Longitude of false origin", -116.25, &deg),
+                param("Latitude of 1st standard parallel", 33.0 + 53.0 / 60.0, &deg),
+                param("Latitude of 2nd standard parallel", 32.0 + 47.0 / 60.0, &deg),
+                param("Easting at false origin", 6_561_666.667, &unit),
+                param("Northing at false origin", 1_640_416.667, &unit),
+            ]
+        },
+        "coordinate_system": {"subtype": "Cartesian", "axis": [
+            {"name": "Easting", "abbreviation": "X", "direction": "east", "unit": unit},
+            {"name": "Northing", "abbreviation": "Y", "direction": "north", "unit": unit}
+        ]}
+    });
+    let model = CrsModel::from_epsg(2230).unwrap();
+    validate_geoparquet_projjson(&raw, 2230, &model)
+        .expect("foot-unit PROJJSON must match EPSG:2230 after unit conversion");
+
+    // Same raw values mislabelled as metres must still be rejected.
+    let mut bad = raw.clone();
+    bad["conversion"]["parameters"][4]["unit"] = json!("metre");
+    bad["conversion"]["parameters"][5]["unit"] = json!("metre");
+    bad["coordinate_system"]["axis"][0]["unit"] = json!("metre");
+    bad["coordinate_system"]["axis"][1]["unit"] = json!("metre");
+    assert!(validate_geoparquet_projjson(&bad, 2230, &model).is_err());
+}
