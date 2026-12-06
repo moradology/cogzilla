@@ -226,7 +226,7 @@ impl GpuProfile {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
-        let staging_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        let mut staging_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cogzilla-cal-staging"),
             size: probe_bytes as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -254,20 +254,15 @@ impl GpuProfile {
             });
         enc.copy_buffer_to_buffer(&gpu_buf, 0, &staging_buf, 0, probe_bytes as u64);
         ctx.queue.submit(Some(enc.finish()));
-        let slice = staging_buf.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        ctx.device.poll(wgpu::Maintain::Wait);
-        let readback_gb_s = if matches!(rx.recv(), Ok(Ok(()))) {
-            {
-                let _unmap = crate::wgpu_util::UnmapGuard(&staging_buf);
-                let mapped = slice.get_mapped_range();
+        let readback_gb_s = if ctx
+            .poller()
+            .readback_staging(&mut staging_buf, probe_bytes as u64, |mapped| {
                 // Touch first and last byte to ensure pages are faulted
                 std::hint::black_box(mapped[0]);
                 std::hint::black_box(mapped[mapped.len() - 1]);
-            }
+            })
+            .is_ok()
+        {
             let dn_s = t_dn0.elapsed().as_secs_f64().max(1e-6);
             ((probe_bytes as f64 / 1e9) / dn_s).clamp(0.5, 200.0)
         } else {
