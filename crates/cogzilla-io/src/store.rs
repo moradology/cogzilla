@@ -3052,7 +3052,8 @@ impl CogStore {
         );
     }
 
-    fn open_local_cog_for_path(&self, path: &Path) -> Result<Arc<OpenedCog>, IoError> {
+    /// Open a local COG without publishing it in the store.
+    pub fn open_local_cog_for_path(&self, path: &Path) -> Result<Arc<OpenedCog>, IoError> {
         let uri = path.to_string_lossy().to_string();
         let source = CogSource::open_local(path)?;
         let meta = source
@@ -3087,12 +3088,17 @@ impl CogStore {
         path: impl AsRef<Path>,
     ) -> Result<Arc<OpenedCog>, IoError> {
         let cog = self.open_local_cog_for_path(path.as_ref())?;
-        let uri = cog.uri.clone();
-        self.inner.datasets_by_name.insert(name.into(), cog.clone());
-        self.inner.uri_flights.replace(&uri, false, || {
+        self.register_opened_local(name.into(), &cog);
+        Ok(cog)
+    }
+
+    /// Publish a previously opened local COG by name and URI.
+    pub fn register_opened_local(&self, name: String, cog: &Arc<OpenedCog>) {
+        let uri = &cog.uri;
+        self.inner.datasets_by_name.insert(name, cog.clone());
+        self.inner.uri_flights.replace(uri, false, || {
             self.insert_ready_uri_locked(uri.clone(), cog.clone());
         });
-        Ok(cog)
     }
 
     /// The COG as read with `nodata` in place of its own `GDAL_NODATA` (GDAL's nodata override,
@@ -3270,13 +3276,7 @@ impl CogStore {
         // even if the new file fails TIFF header parsing (e.g. truncated in place).
         self.invalidate_registered_cog(&cog);
         let reopened = self.open_local_cog_for_path(path)?;
-        let uri = reopened.uri.clone();
-        self.inner
-            .datasets_by_name
-            .insert(name.to_string(), reopened.clone());
-        self.inner.uri_flights.replace(&uri, false, || {
-            self.insert_ready_uri_locked(uri.clone(), reopened.clone());
-        });
+        self.register_opened_local(name.to_owned(), &reopened);
         Ok(Some(reopened))
     }
 
@@ -4407,7 +4407,7 @@ impl CogStore {
                 let count = item.count;
                 let decoded_opt = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    let compressed = dc_c.read_verified_sync(key, &path)?;
+                    let (compressed, generation) = dc_c.read_verified_with_gen(key, &path)?;
                     if compressed.len() == count as usize
                         && let Ok(decoded) = decode_tile_rows_for_mode::<APPLY_MASK>(
                             &compressed,
@@ -4422,7 +4422,7 @@ impl CogStore {
                     }
                     // Stale length or undecodable payload: evict from disk cache
                     // so the remote refetch can persist the fresh block.
-                    dc_c.invalidate(key);
+                    dc_c.remove_entry_if_gen(key, generation);
                     None
                 })
                 .await
@@ -5276,12 +5276,12 @@ impl CogStore {
         let want = byte_len as usize;
         let dc_uri = cog.disk_cache_uri();
         if let (Some(dc), Some(dcu)) = (&self.disk_cache, &dc_uri)
-            && let Some(cached) = dc.get(dcu, ifd_idx as u16, tile_idx).await {
+            && let Some((cached, generation)) = dc.get_with_gen(dcu, ifd_idx as u16, tile_idx).await {
                 if cached.len() == want {
                     return Ok(cached);
                 }
                 let key = DiskBlockCache::key_bytes(dcu, ifd_idx as u16, tile_idx);
-                dc.invalidate(key);
+                dc.remove_entry_if_gen(key, generation);
             }
         let end = offset.checked_add(byte_len as u64).ok_or_else(|| {
             IoError::Tiff(TiffError::NeedMoreBytes {

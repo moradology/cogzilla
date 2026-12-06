@@ -402,7 +402,7 @@ pub async fn exchange_gcs_service_account_token(
         "malformed OAuth2 JSON response (missing access_token)",
     )?;
     let ttl = extract_json_u64(&text, "expires_in").unwrap_or(3600);
-    Ok((tok, ttl))
+    token_with_ttl("gcs-sa", tok, ttl)
 }
 
 /// Short per-store backoff after a failed cloud metadata/credential lookup so transient timeouts
@@ -512,6 +512,13 @@ impl<T: Clone> SingleflightExpiringCache<T> {
     }
 }
 
+fn token_with_ttl(provider: &'static str, token: String, ttl: u64) -> Result<(String, u64), CredentialError> {
+    if ttl == 0 {
+        return Err(CredentialError::new(provider, "expiration", "token has expired"));
+    }
+    Ok((token, ttl))
+}
+
 type SingleflightTokenCache = SingleflightExpiringCache<(String, Instant)>;
 
 impl SingleflightTokenCache {
@@ -555,7 +562,7 @@ async fn fetch_gcs_metadata_token(client: &reqwest::Client) -> Result<(String, u
         "malformed GCE metadata JSON response (missing access_token)",
     )?;
     let ttl = extract_json_u64(&text, "expires_in").unwrap_or(300);
-    Ok((tok, ttl))
+    token_with_ttl("gcs-metadata", tok, ttl)
 }
 
 /// Cached GCS OAuth2 bearer token (service-account JSON exchange or GCE/GKE/Cloud Run metadata)
@@ -728,7 +735,7 @@ async fn fetch_azure_token_with_params(
         })
         .or_else(|| extract_json_u64(&text, "expires_in"))
         .unwrap_or(300);
-    Ok((tok, ttl))
+    token_with_ttl(provider, tok, ttl)
 }
 
 impl AzureTokenCache {
