@@ -332,4 +332,22 @@ fn band_stats_acc_finalize_all_nan_single_pixel_extreme_and_categorical() {
     assert_eq!(collide_json["majority"], 7.0);
     assert_eq!(collide_json["minority"], 7.0);
     assert_eq!(collide_json["valid_pixels"], 2);
+
+    // 4. High-precision f64 scale/offset on HistU8 does not narrow to f32 (#1654).
+    let mut h_f64 = [0u64; 256];
+    h_f64[1] = 1;
+    h_f64[2] = 1;
+    let f64_json = BandStatsAcc::HistU8(h_f64).finalize(&BandStatsFinalize {
+        denom_pixels: 2,
+        unscale: true,
+        scale: 1e-6,
+        offset: 100_000_000.0,
+        nodata_override: None,
+        description: "f64_scale",
+        opts: &opts,
+        dtype: None,
+    });
+    assert_eq!(f64_json["unique"], 2);
+    assert_eq!(f64_json["min"], 100_000_000.000_001);
+    assert_eq!(f64_json["max"], 100_000_000.000_002);
 }
