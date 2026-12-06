@@ -36,41 +36,6 @@ use crate::plan::RenderStyle;
 use self::core::render_bbox_core_with_ortho;
 use self::render::BboxRenderOutput;
 
-/// Zero-overhead borrowed parameter bundle for bbox renders using [`RenderStyle`].
-#[derive(Debug, Clone, Copy)]
-pub struct BboxBandRenderRequest<'a> {
-    /// Target bounding box in `dst_crs` (or WGS84 when `native_preview` is `true`).
-    pub bbox: [f64; 4],
-    /// Destination coordinate reference system.
-    pub dst_crs: &'a cogzilla_proj::CrsModel,
-    /// When `true`, render directly in native pixel space without CRS reprojection.
-    pub native_preview: bool,
-    /// Output width in pixels.
-    pub width: u32,
-    /// Output height in pixels.
-    pub height: u32,
-    /// Optional polygon/line/point mask in `dst_crs`.
-    pub poly_mask: Option<&'a PolygonMask>,
-    /// Band/expression/algorithm request.
-    pub bands: &'a RenderStyle,
-    /// Resampling kernel.
-    pub resample: ResampleMode,
-    /// Encoded output format.
-    pub format: OutputFormat,
-    /// Optional nodata override.
-    pub nodata_override: Option<f64>,
-    /// Optional custom colormap lookup table.
-    pub custom_lut: Option<&'a CustomColormap>,
-    /// Optional color formula applied to RGBA output.
-    pub color_formula: Option<&'a ColorFormula>,
-    /// Whether to preserve an alpha channel in encoded raster output.
-    pub return_mask: bool,
-    /// Whether to apply band scale/offset unscaling.
-    pub unscale: bool,
-    /// Orthorectification options (RPC00B height / DEM).
-    pub ortho: &'a crate::ortho::OrthoOptions,
-}
-
 /// Zero-overhead borrowed parameter bundle for 1-pass fused bbox/preview statistics.
 #[derive(Debug, Clone, Copy)]
 pub struct BboxStatsRequest<'a> {
@@ -98,7 +63,9 @@ pub struct BboxStatsRequest<'a> {
     pub ortho: &'a crate::ortho::OrthoOptions,
 }
 
-/// Native pixel-space preview renderer taking [`RenderStyle`] directly.
+/// Native pixel-space preview renderer backing `/cog/preview*` and `/stac/preview*`,
+/// matching TiTiler / `rio-tiler`'s `Reader.preview()` (reads directly in source pixel space
+/// without reprojecting through an axis-aligned WGS84 bounding box).
 #[allow(clippy::too_many_arguments)]
 pub async fn render_native_preview_style<S: CogBlockStore>(
     engine: &TilerContext<S>,
@@ -140,43 +107,6 @@ pub async fn render_native_preview_style<S: CogBlockStore>(
     .await
 }
 
-/// Native pixel-space preview renderer backing `/cog/preview*` and `/stac/preview*`,
-/// matching TiTiler / `rio-tiler`'s `Reader.preview()` (reads directly in source pixel space
-/// without reprojecting through an axis-aligned WGS84 bounding box).
-#[allow(clippy::too_many_arguments)]
-pub async fn render_native_preview<S: CogBlockStore>(
-    engine: &TilerContext<S>,
-    cogs: &[Arc<OpenedCog>],
-    bbox_wgs84: [f64; 4],
-    width: u32,
-    height: u32,
-    bands: &RenderStyle,
-    resample: ResampleMode,
-    format: OutputFormat,
-    nodata_override: Option<f64>,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
-) -> Result<Bytes, TilerError> {
-    render_native_preview_style(
-        engine,
-        cogs,
-        bbox_wgs84,
-        width,
-        height,
-        bands,
-        resample,
-        format,
-        nodata_override,
-        custom_lut,
-        color_formula,
-        return_mask,
-        unscale,
-    )
-    .await
-}
-
 /// Arbitrary-dimensions WGS84 bounding-box renderer backing `/cog/bbox`,
 /// `POST /cog/feature`, and `WorldCRS84Quad` tiles, with explicit RPC00B height / DEM
 /// orthorectification options.
@@ -188,7 +118,7 @@ pub async fn render_wgs84_bbox_with_ortho<S: CogBlockStore>(
     width: u32,
     height: u32,
     poly_mask: Option<&PolygonMask>,
-    bands: &RenderStyle,
+    style: &RenderStyle,
     resample: ResampleMode,
     format: OutputFormat,
     nodata_override: Option<f64>,
@@ -198,17 +128,17 @@ pub async fn render_wgs84_bbox_with_ortho<S: CogBlockStore>(
     unscale: bool,
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<Bytes, TilerError> {
-    render_bbox_impl_with_ortho(
+    render_bbox_style_impl_with_ortho(
         engine,
         cogs,
-        &BboxBandRenderRequest {
+        &BboxRenderRequest {
             bbox,
             dst_crs: &cogzilla_proj::CrsModel::Geographic,
             native_preview: false,
             width,
             height,
             poly_mask,
-            bands,
+            style,
             resample,
             format,
             nodata_override,
@@ -272,31 +202,9 @@ pub async fn render_crs_bbox_style_with_ortho<S: CogBlockStore>(
 pub async fn render_crs_bbox_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
-    req: &BboxBandRenderRequest<'_>,
+    req: &BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
-    Ok(render_crs_bbox_style_with_ortho_and_path(
-        engine,
-        cogs,
-        &BboxRenderRequest {
-            bbox: req.bbox,
-            dst_crs: req.dst_crs,
-            native_preview: false,
-            width: req.width,
-            height: req.height,
-            poly_mask: req.poly_mask,
-            style: req.bands,
-            resample: req.resample,
-            format: req.format,
-            nodata_override: req.nodata_override,
-            custom_lut: req.custom_lut,
-            color_formula: req.color_formula,
-            return_mask: req.return_mask,
-            unscale: req.unscale,
-            ortho: req.ortho,
-        },
-    )
-    .await?
-    .0)
+    Ok(render_crs_bbox_style_with_ortho_and_path(engine, cogs, req).await?.0)
 }
 
 /// [`render_crs_bbox_style_with_ortho`] returning the exact [`crate::plan::RenderPath`] taken.
@@ -319,12 +227,12 @@ pub(crate) async fn render_crs_bbox_style_with_ortho_and_path<S: CogBlockStore>(
 pub async fn render_mercator_bbox_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
-    req: &BboxBandRenderRequest<'_>,
+    req: &BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
-    render_bbox_impl_with_ortho(
+    render_bbox_style_impl_with_ortho(
         engine,
         cogs,
-        &BboxBandRenderRequest {
+        &BboxRenderRequest {
             dst_crs: &cogzilla_proj::CrsModel::Epsg3857,
             native_preview: false,
             poly_mask: None,
@@ -476,35 +384,6 @@ pub async fn render_bbox_style_impl_with_ortho<S: CogBlockStore>(
     req: &BboxRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
     Ok(render_bbox_style_impl_with_ortho_and_path(engine, cogs, req).await?.0)
-}
-
-pub async fn render_bbox_impl_with_ortho<S: CogBlockStore>(
-    engine: &TilerContext<S>,
-    cogs: &[Arc<OpenedCog>],
-    req: &BboxBandRenderRequest<'_>,
-) -> Result<Bytes, TilerError> {
-    render_bbox_style_impl_with_ortho(
-        engine,
-        cogs,
-        &BboxRenderRequest {
-            bbox: req.bbox,
-            dst_crs: req.dst_crs,
-            native_preview: req.native_preview,
-            width: req.width,
-            height: req.height,
-            poly_mask: req.poly_mask,
-            style: req.bands,
-            resample: req.resample,
-            format: req.format,
-            nodata_override: req.nodata_override,
-            custom_lut: req.custom_lut,
-            color_formula: req.color_formula,
-            return_mask: req.return_mask,
-            unscale: req.unscale,
-            ortho: req.ortho,
-        },
-    )
-    .await
 }
 
 pub(crate) async fn render_bbox_style_with_ortho_and_affine<S: CogBlockStore>(

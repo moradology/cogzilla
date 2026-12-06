@@ -184,14 +184,14 @@ where
         };
         let resample = if same_crs { p.resampling } else { p.reproject };
         let default_ortho = OrthoOptions::default();
-        let make_req = |req_bands, format| crate::bbox::BboxBandRenderRequest {
+        let make_req = |req_bands, format| crate::bbox::BboxRenderRequest {
             bbox: p.bbox,
             dst_crs: p.dst_crs,
             native_preview: false,
             width: width as u32,
             height: height as u32,
             poly_mask: p.mask,
-            bands: req_bands,
+            style: req_bands,
             resample,
             format,
             nodata_override: None,

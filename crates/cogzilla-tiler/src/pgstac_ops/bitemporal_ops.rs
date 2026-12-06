@@ -141,14 +141,14 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                 let raw = match render_crs_bbox_with_ortho(
                     tiler,
                     &single,
-                    &crate::bbox::BboxBandRenderRequest {
+                    &crate::bbox::BboxRenderRequest {
                         bbox: p.bbox,
                         dst_crs: p.dst_crs,
                         native_preview: false,
                         width: out_w,
                         height: out_h,
                         poly_mask: p.poly_mask,
-                        bands: &band_req,
+                        style: &band_req,
                         resample,
                         format: OutputFormat::RawF64,
                         nodata_override: p.nodata,

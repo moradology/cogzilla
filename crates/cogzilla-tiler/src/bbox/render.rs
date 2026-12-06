@@ -359,6 +359,40 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         })
     }).flatten();
 
+    macro_rules! build_sampler {
+        ($planar:expr, $scale:expr, $unscale:expr, $coord:expr, $tiles:expr $(,)?) => {
+            BboxSampler::new(BboxSamplerParams {
+                w,
+                h,
+                ifd_width,
+                ifd_height,
+                ifd_tile_width,
+                ifd_tile_height,
+                tx0,
+                ty0,
+                grid_w,
+                grid_h,
+                num_cogs,
+                is_single_planar,
+                planar_bands: $planar,
+                band_scale_offsets: $scale,
+                apply_source_unscale: $unscale,
+                nodata_override,
+                resample,
+                footprint_sx,
+                footprint_sy,
+                oblique,
+                widen_kernel,
+                native_dem_dxy,
+                dlx,
+                dly,
+                ground_meters_scale,
+                is_geographic_crs,
+                coord_map: $coord,
+                cog_tiles: $tiles,
+            })
+        };
+    }
     let render_cpu = move |coord_map: BboxCoordMap,
                            cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
                            bands: &RenderStyle,
@@ -370,36 +404,13 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         let apply_source_unscale = unscale
             && (bands.needs_source_unscale(format)
                 || custom_lut.is_some_and(CustomColormap::uses_direct_lookup));
-        let sampler = BboxSampler::new(BboxSamplerParams {
-            w,
-            h,
-            ifd_width,
-            ifd_height,
-            ifd_tile_width,
-            ifd_tile_height,
-            tx0,
-            ty0,
-            grid_w,
-            grid_h,
-            num_cogs,
-            is_single_planar,
-            planar_bands: &planar_bands,
-            band_scale_offsets: &band_scale_offsets,
+        let sampler = build_sampler!(
+            &planar_bands,
+            &band_scale_offsets,
             apply_source_unscale,
-            nodata_override,
-            resample,
-            footprint_sx,
-            footprint_sy,
-            oblique,
-            widen_kernel,
-            native_dem_dxy,
-            dlx,
-            dly,
-            ground_meters_scale,
-            is_geographic_crs,
-            coord_map: &coord_map,
-            cog_tiles: &cog_tiles,
-        });
+            &coord_map,
+            &cog_tiles,
+        );
         let continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
         let mut gpu_decision = if prior_gpu_declined {
             GpuDecision::Declined
@@ -594,36 +605,13 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                             || lut_p1.as_ref().is_some_and(CustomColormap::uses_direct_lookup));
                     let continuous_alpha;
                     let (prepared_opt, prepare_declined) = {
-                        let sampler = BboxSampler::new(BboxSamplerParams {
-                            w,
-                            h,
-                            ifd_width,
-                            ifd_height,
-                            ifd_tile_width,
-                            ifd_tile_height,
-                            tx0,
-                            ty0,
-                            grid_w,
-                            grid_h,
-                            num_cogs,
-                            is_single_planar,
-                            planar_bands: &planar_bands_p1,
-                            band_scale_offsets: &band_scale_offsets_p1,
+                        let sampler = build_sampler!(
+                            &planar_bands_p1,
+                            &band_scale_offsets_p1,
                             apply_source_unscale,
-                            nodata_override,
-                            resample,
-                            footprint_sx,
-                            footprint_sy,
-                            oblique,
-                            widen_kernel,
-                            native_dem_dxy,
-                            dlx,
-                            dly,
-                            ground_meters_scale,
-                            is_geographic_crs,
-                            coord_map: &coord_map,
-                            cog_tiles: &cog_tiles,
-                        });
+                            &coord_map,
+                            &cog_tiles,
+                        );
                         continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
                         if is_float_format || (is_rgba_out && continuous_alpha.is_none()) {
                             let gpu_format = match format {
@@ -728,36 +716,13 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                     || lut_owned
                                         .as_ref()
                                         .is_some_and(CustomColormap::uses_direct_lookup));
-                            let sampler = BboxSampler::new(BboxSamplerParams {
-                                w,
-                                h,
-                                ifd_width,
-                                ifd_height,
-                                ifd_tile_width,
-                                ifd_tile_height,
-                                tx0,
-                                ty0,
-                                grid_w,
-                                grid_h,
-                                num_cogs,
-                                is_single_planar,
-                                planar_bands: &planar_bands_async,
-                                band_scale_offsets: &band_scale_offsets_async,
+                            let sampler = build_sampler!(
+                                &planar_bands_async,
+                                &band_scale_offsets_async,
                                 apply_source_unscale,
-                                nodata_override,
-                                resample,
-                                footprint_sx,
-                                footprint_sy,
-                                oblique,
-                                widen_kernel,
-                                native_dem_dxy,
-                                dlx,
-                                dly,
-                                ground_meters_scale,
-                                is_geographic_crs,
-                                coord_map: &coord_map,
-                                cog_tiles: &cog_tiles,
-                            });
+                                &coord_map,
+                                &cog_tiles,
+                            );
                             if is_float {
                                 let raw = render_cpu_raw_f32(
                                     &sampler,
