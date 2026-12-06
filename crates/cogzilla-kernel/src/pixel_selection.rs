@@ -181,6 +181,9 @@ pub trait Sample: Copy + PartialOrd {
     fn from_f64(v: f64) -> Self;
     fn total_order(a: &Self, b: &Self) -> std::cmp::Ordering;
     fn add(self, other: Self) -> Self;
+    fn distance_from_midpoint(self, lo: Self, hi: Self) -> f64 {
+        self.to_f64() - lo.to_f64().midpoint(hi.to_f64())
+    }
 }
 
 macro_rules! sample {
@@ -212,6 +215,43 @@ macro_rules! sample {
 }
 sample!(f32);
 sample!(f64);
+
+// Typed NPY selections use None for a missing sample. Values go through f64 only
+// for operations that compute a score or a statistic.
+macro_rules! integer_sample {
+    ($t:ty) => {
+        impl Sample for Option<$t> {
+            const NAN: Self = None;
+            const ZERO: Self = Some(0);
+            const ONE: Self = Some(1);
+            fn is_nan(self) -> bool {
+                self.is_none()
+            }
+            fn is_finite(self) -> bool {
+                self.is_some()
+            }
+            fn to_f64(self) -> f64 {
+                self.map_or(f64::NAN, |v| v as f64)
+            }
+            fn from_f64(v: f64) -> Self {
+                v.is_finite().then_some(v as $t)
+            }
+            fn total_order(a: &Self, b: &Self) -> std::cmp::Ordering {
+                a.cmp(b)
+            }
+            fn add(self, other: Self) -> Self {
+                Some(self?.saturating_add(other?))
+            }
+            fn distance_from_midpoint(self, lo: Self, hi: Self) -> f64 {
+                // Center exact integers before converting the distance for the medoid score.
+                let (Some(v), Some(lo), Some(hi)) = (self, lo, hi) else { return f64::NAN };
+                (2 * i128::from(v) - i128::from(lo) - i128::from(hi)) as f64 * 0.5
+            }
+        }
+    };
+}
+integer_sample!(i64);
+integer_sample!(u64);
 
 /// Band-major values, NaN where no scene had one.
 #[derive(Debug, Clone, PartialEq)]
@@ -506,7 +546,7 @@ impl<T: Sample> Fold<T> {
                         Selection::Lowest => v < *kept,
                         _ => false,
                     };
-                    if kept.is_nan() || beyond {
+                    if kept.is_nan() || (!v.is_nan() && beyond) {
                         *kept = v;
                     }
                 }
@@ -707,6 +747,34 @@ impl<T: Sample> Fold<T> {
                 }
             }
         }
+    }
+
+    /// Add a bbox scene, claiming whole pixels for First. Returns true if later scenes
+    /// can no longer contribute. The input is band-major with one sample per band and pixel.
+    pub fn add_pixels(&mut self, scene: &[T], integer: bool) -> bool {
+        if scene.len() != self.bands * self.pixels {
+            return false;
+        }
+        let (Selection::First, State::Kept(kept)) = (self.method, &mut self.state) else {
+            self.add(scene.iter().copied(), integer);
+            return false;
+        };
+        self.scenes += 1;
+        let mut complete = true;
+        for i in 0..self.pixels {
+            let indices = (i..kept.len()).step_by(self.pixels);
+            if indices.clone().any(|at| !kept[at].is_nan()) {
+                continue;
+            }
+            if indices.clone().any(|at| !scene[at].is_nan()) {
+                for at in indices {
+                    kept[at] = scene[at];
+                }
+            } else {
+                complete = false;
+            }
+        }
+        complete
     }
 
     /// Whether nothing a later scene holds could change the result: with `first`, once
@@ -942,9 +1010,14 @@ fn medoid_cpu<T: Sample>(all: &[Vec<T>], bands: usize, pixels: usize) -> Vec<T> 
                 let off = b * pixels + px;
                 col.clear();
                 col.extend(valid_scenes.iter().map(|&s| all[s][off]));
-                let med = quantile_linear(&mut col, 0.5);
+                let (_, &mut lo, right) = col.select_nth_unstable_by((k - 1) / 2, T::total_order);
+                let hi = if k.is_multiple_of(2) {
+                    right.iter().copied().min_by(T::total_order).unwrap_or(lo)
+                } else {
+                    lo
+                };
                 for (j, &s) in valid_scenes.iter().enumerate() {
-                    let d = all[s][off].to_f64() - med;
+                    let d = all[s][off].distance_from_midpoint(lo, hi);
                     dists[j] += d * d;
                 }
             }

@@ -910,6 +910,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         // Classify after the deferrals above: `LastBand*` folds drop the quality band, so a 2- or
         // 4-band selection is a legal image on the general path.
         crate::output::product::ValidatedProduct::classify(&plan.style, &plan.format)?;
+        if (scenes.len() > 1 || scenes.first().is_some_and(|s| s.len() > 1))
+            && let Some(report) = self
+                .try_render_integer_selection(Some(scenes), geobox, plan)
+                .await?
+        {
+            return Ok(Some(report));
+        }
         Ok(Some(
             self.render_fast_xyz_scenes(scenes, tile, geobox.width, fmt, plan, true)
                 .await?,
@@ -1041,6 +1048,192 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             return Err(TilerError::NoContent);
         }
         Ok(out)
+    }
+
+    async fn try_render_integer_selection(
+        &self,
+        scenes: Option<&[Vec<String>]>,
+        grid: &GeoBox,
+        plan: &RenderPlan,
+    ) -> Result<Option<MosaicRenderReport>, TilerError> {
+        use crate::exact_f64::{
+            ExactF64RenderRequest, exact_output_kind, sample_exact_array, sample_exact_stack,
+        };
+        use crate::mosaic::fold::IntegerFold;
+
+        let method = self.query.pixel_selection;
+        if !matches!(plan.format, TilerOutputFormat::Raster(OutputFormat::NpyF64))
+            || plan.unscale
+            || plan.color_formula.is_some()
+            || !matches!(
+                method,
+                Selection::First
+                    | Selection::Highest
+                    | Selection::Lowest
+                    | Selection::LastBandHigh
+                    | Selection::LastBandLow
+                    | Selection::Medoid
+                    | Selection::QualityHigh
+                    | Selection::QualityLow
+            )
+            || !crate::plan::grid::ValidatedGrid::try_new(grid)?.is_north_up()
+            || grid.width.max(grid.height) > 4096
+        {
+            return Ok(None);
+        }
+        let Some(bands) = plan.style.direct_band_indices() else {
+            return Ok(None);
+        };
+        if bands.is_empty() || (method.by_last_band() && bands.len() < 2) {
+            return Ok(None);
+        }
+        let mut req = ExactF64RenderRequest {
+            bbox: grid.bounds(),
+            dst_crs: &grid.crs,
+            native_preview: false,
+            width: grid.width,
+            height: grid.height,
+            poly_mask: None,
+            bands_1based: bands,
+            resample: plan.resample,
+            nodata_override: plan.nodata_override,
+            unscale: false,
+            out_kind: SampleType::Int64,
+            return_mask: plan.return_mask,
+            as_raw_f64: false,
+            allow_empty: false,
+            ortho: &plan.ortho,
+        };
+        if !req.integer_planes() {
+            return Ok(None);
+        }
+
+        let queried;
+        let scenes = match scenes {
+            Some(scenes) => scenes,
+            None => {
+                (queried, _) = self.catalog_scene_hrefs(grid, false).await?;
+                &queried
+            }
+        };
+        // Preserve per-scene transparency masks when compositing multiple scenes even if the
+        // final NPY output omits the mask band; restore `plan.return_mask` before encoding.
+        req.return_mask = plan.return_mask || scenes.len() > 1;
+        let pixels = grid.width as usize * grid.height as usize;
+        let mut fold = None;
+        let mut first_index = None;
+        let mut tracker = SceneErrorTracker::default();
+        let mut taken = 0;
+        let mut bulk = None;
+        let mut lease = self
+            .ctx
+            .working_mem
+            .try_acquire_at(cogzilla_raster::WorkingMemorySite::BboxRender, 0)?;
+        for hrefs in scenes {
+            let cogs = match try_join_all(hrefs.iter().map(|uri| async {
+                let cog = self.ctx.open_cog(uri).await?;
+                Ok(self.ctx.store.with_nodata(&cog, plan.nodata_override))
+            }))
+            .await
+            {
+                Ok(cogs) if cogs.is_empty() => continue,
+                Ok(cogs) => cogs,
+                Err(err) => {
+                    tracker.record_open_error(hrefs, err, self.query.tolerate_asset_failure, false)?;
+                    continue;
+                }
+            };
+            let kind = exact_output_kind(&cogs, bands);
+            if !matches!(kind, SampleType::Int64 | SampleType::Uint64)
+                || (fold.is_some() && kind != req.out_kind)
+            {
+                return Ok(None);
+            }
+            req.out_kind = kind;
+            let limit = self.query.max_fold_bytes;
+            type WideFold = Fold<Option<i64>>;
+            WideFold::check_working_limit(method, bands.len(), pixels, limit, "mosaic dimensions")?;
+            WideFold::check_held_limit(method, taken + 1, bands.len(), pixels, limit, "mosaic scenes")?;
+            // The coordinate maps, sampled planes and fold coexist while reading a scene.
+            let bytes = pixels
+                .saturating_mul(16 + bands.len() * size_of::<Option<i64>>())
+                .saturating_add(WideFold::working_bytes(method, bands.len(), pixels))
+                .saturating_add(WideFold::held_bytes(method, taken + 1, bands.len(), pixels))
+                as u64;
+            if bulk.is_none() && pixels > crate::context::BULK_EXPORT_PIXEL_THRESHOLD as usize {
+                bulk = Some(self.ctx.try_acquire_bulk_export_permit(bytes)?);
+            }
+            if bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+                lease.try_grow_to(bytes)?;
+            }
+            let res = if cogs.len() == 1 {
+                sample_exact_array(&self.ctx, &cogs[0], &req).await
+            } else {
+                let slots = bands
+                    .iter()
+                    .map(|&band| {
+                        crate::plan::stack::Band0::from_1based_slot(band, cogs.len() as u16)
+                            .map(|slot| (slot.as_usize(), 1))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                sample_exact_stack(&self.ctx, &cogs, &slots, req, false).await
+            };
+            let Some(scene) = tracker.observe_render(res, hrefs, self.query.tolerate_asset_failure)? else {
+                continue;
+            };
+            taken += 1;
+            let _ = first_index.get_or_insert_with(|| Arc::clone(&cogs[0].index));
+            let active = if let Some(ref mut active) = fold {
+                active
+            } else {
+                let last_index = if cogs.len() > 1 {
+                    bands
+                        .last()
+                        .and_then(|&b| cogs.get(usize::from(b.saturating_sub(1))))
+                        .map_or(&cogs[0].index, |c| &c.index)
+                } else {
+                    &cogs[0].index
+                };
+                let quality = self.query.quality_expr.as_deref();
+                fold.insert(match kind {
+                    SampleType::Int64 => IntegerFold::Signed(
+                        Fold::try_new(method, bands.len(), pixels, quality)?.absent_as(Some(
+                            last_index
+                                .nodata_i64
+                                .or_else(|| {
+                                    last_index.nodata_f64.and_then(cogzilla_raster::exact_i64_from_f64)
+                                })
+                                .unwrap_or(0),
+                        )),
+                    ),
+                    _ => IntegerFold::Unsigned(
+                        Fold::try_new(method, bands.len(), pixels, quality)?.absent_as(Some(
+                            last_index
+                                .nodata_u64
+                                .or_else(|| {
+                                    last_index.nodata_f64.and_then(cogzilla_raster::exact_u64_from_f64)
+                                })
+                                .unwrap_or(0),
+                        )),
+                    ),
+                })
+            };
+            if active.push(scene) {
+                break;
+            }
+        }
+        let Some((samples, nb)) = fold.and_then(IntegerFold::finish) else {
+            return Ok(None);
+        };
+        req.return_mask = plan.return_mask;
+        Ok(Some(MosaicRenderReport {
+            failed_assets: tracker.failed_assets,
+            output: EncodedOutput {
+                bytes: samples.encode(&req, first_index.as_deref(), nb),
+                content_type: raster_content_type(OutputFormat::NpyF64),
+                path: RenderPath::FusedCpu,
+            },
+        }))
     }
 
     async fn render_first_selection_bbox(
@@ -1430,6 +1623,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
                         &plan,
                     );
                 }
+            }
+
+            if let Some(out) = self
+                .try_render_integer_selection(None, &target_geobox, &plan)
+                .await?
+            {
+                return Ok(out.output);
             }
 
             // Fast front-to-back mosaic tile path (`Selection::First` on WebMercator XYZ tiles):
@@ -3770,6 +3970,89 @@ mod tests {
             buf.validate().expect("band_meta count must match output planes");
             assert_eq!(buf.band_meta.len(), 1);
             assert_eq!(buf.band_meta[0].name, expected_name);
+        }
+    }
+
+    #[tokio::test]
+    async fn integer_npy_mosaic_matches_cog_reader_2097() {
+        let bbox = [0.0, 0.0, 5.0, 1.0];
+        let grid = GeoBox::from_bbox(bbox, CrsModel::Epsg3857, 5, 1).unwrap();
+        let base = 1_u64 << 53;
+        for (sample, max, fourth) in [
+            (GeoTiffSample::I64, i64::MAX as u64, (i64::MIN + 1) as u64),
+            (GeoTiffSample::U64, u64::MAX, u64::MAX - 1),
+        ] {
+            let store = MemoryByteStore::new();
+            let full = [base + 1, base + 2, max, fourth, 0];
+            for (name, values) in [
+                ("full", full),
+                ("lower", [base, base + 1, max - 1, fourth, 0]),
+                ("front", [base + 1, 0, 0, fourth, 0]),
+                ("rear", [0, base + 2, max, 0, 0]),
+            ] {
+                let tif = GeoTiffBuilder::new(5, 1)
+                    .bounds(bbox)
+                    .epsg(3857)
+                    .nodata(Some(0.0))
+                    .build_raw(1, sample, GeoTiffLayout::Chunky, |buf| {
+                        for v in values {
+                            buf.extend_from_slice(&v.to_le_bytes());
+                        }
+                    });
+                store.insert(format!("mem://{name}.tif"), tif);
+            }
+            let ctx = Arc::new(TilerContext::new(store, 0));
+            let cog = CogReader::open(Arc::clone(&ctx), "mem://full.tif").await.unwrap();
+            for return_mask in [false, true] {
+                let mut plan = RenderPlan::new(
+                    RenderStyle::default(),
+                    TilerOutputFormat::Raster(OutputFormat::NpyF64),
+                );
+                plan.resample = cogzilla_kernel::ResampleMode::Nearest;
+                plan.return_mask = return_mask;
+                let want = cog.render(&grid, &plan).await.unwrap().bytes;
+                let body = 10 + usize::from(u16::from_le_bytes([want[8], want[9]]));
+                for (&value, word) in full.iter().zip(want[body..].chunks_exact(8)) {
+                    assert_eq!(word, value.to_le_bytes());
+                }
+                for (method, names) in [
+                    (Selection::First, &["full"][..]),
+                    (Selection::First, &["front", "rear"]),
+                    (Selection::Highest, &["lower", "full"]),
+                    (Selection::LastBandHigh, &["lower", "full"]),
+                    (Selection::LastBandLow, &["front", "rear"]),
+                    (Selection::Lowest, &["front", "rear"]),
+                    (Selection::Medoid, &["front", "rear"]),
+                    (Selection::QualityHigh, &["front", "rear"]),
+                ] {
+                    let scenes = names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| SceneEntry {
+                            uri: format!("mem://{name}.tif"),
+                            bbox_3857: bbox,
+                            priority: 2 - i as i64,
+                        })
+                        .collect();
+                    let mosaic = MosaicReader::new(
+                        Arc::clone(&ctx),
+                        Arc::new(InMemoryCatalog::new(scenes)),
+                        MosaicQuery {
+                            pixel_selection: method,
+                            quality_expr: method.accepts_quality_expr().then(|| "b1".to_string()),
+                            ..Default::default()
+                        },
+                    );
+                    let mut plan = plan.clone();
+                    if method.by_last_band() {
+                        plan.style = RenderStyle::MultiBand {
+                            bands_1based: vec![1, 1],
+                        };
+                    }
+                    let got = mosaic.render(&grid, &plan).await.unwrap().bytes;
+                    assert_eq!(got, want, "{sample:?} {method:?} {names:?} mask={return_mask}");
+                }
+            }
         }
     }
 

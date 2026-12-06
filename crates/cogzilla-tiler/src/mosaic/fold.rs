@@ -32,6 +32,37 @@ use crate::mosaic::render_ops::{
 };
 use crate::plan::RenderStyle;
 
+/// Keep selected samples in the same integer representation as the COG bbox sampler.
+pub(super) enum IntegerFold {
+    Signed(Fold<Option<i64>>),
+    Unsigned(Fold<Option<u64>>),
+}
+
+impl IntegerFold {
+    pub(super) fn push(&mut self, scene: crate::exact_f64::ExactSamples) -> bool {
+        use crate::exact_f64::ExactSamples;
+        match (self, scene) {
+            (Self::Signed(f), ExactSamples::Signed(v)) => f.add_pixels(&v, true),
+            (Self::Unsigned(f), ExactSamples::Unsigned(v)) => f.add_pixels(&v, true),
+            _ => unreachable!("scene and fold use the same dtype"),
+        }
+    }
+
+    pub(super) fn finish(self) -> Option<(crate::exact_f64::ExactSamples, usize)> {
+        use crate::exact_f64::ExactSamples;
+        match self {
+            Self::Signed(f) => {
+                let s = f.finish()?;
+                Some((ExactSamples::Signed(s.values), s.bands))
+            }
+            Self::Unsigned(f) => {
+                let s = f.finish()?;
+                Some((ExactSamples::Unsigned(s.values), s.bands))
+            }
+        }
+    }
+}
+
 /// Initial read-ahead concurrency window for a mosaic [`Selection`].
 ///
 /// - Large windows (`allow_eager == false`) always start at `1` to keep memory and I/O bounded.

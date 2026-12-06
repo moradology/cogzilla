@@ -185,15 +185,24 @@ pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     cog: &OpenedCog,
     req: &ExactF64RenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
+    let samples = sample_exact_array(engine, cog, req).await?;
+    Ok(samples.encode(req, Some(&cog.index), req.bands_1based.len()))
+}
+
+pub(crate) async fn sample_exact_array<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &OpenedCog,
+    req: &ExactF64RenderRequest<'_>,
+) -> Result<ExactSamples, TilerError> {
     let bands = req.bands_1based.len();
     validate_bands(req.bands_1based, cog.index.full_res().samples_per_pixel)?;
     let kind = cog.index.full_res().sample_type;
     let mut samples = ExactSamples::new(req, bands, kind == req.out_kind);
     sample_exact_into(engine, cog, req, &mut samples, 0).await?;
-    Ok(samples.encode(req, Some(&cog.index), bands))
+    Ok(samples)
 }
 
-enum ExactSamples {
+pub(crate) enum ExactSamples {
     Signed(Vec<Option<i64>>),
     Unsigned(Vec<Option<u64>>),
     Float(Vec<f64>),
@@ -209,7 +218,7 @@ impl ExactSamples {
         }
     }
 
-    fn encode(
+    pub(crate) fn encode(
         self,
         req: &ExactF64RenderRequest<'_>,
         fill: Option<&cogzilla_tiff::CogIndex>,
@@ -306,6 +315,18 @@ pub(crate) async fn render_exact_stack<S: CogBlockStore>(
     req: ExactF64RenderRequest<'_>,
     round_each_asset: bool,
 ) -> Result<Bytes, TilerError> {
+    let stack = sample_exact_stack(engine, cogs, slots, req, round_each_asset).await?;
+    let fill = (!round_each_asset).then_some(cogs[0].index.as_ref());
+    Ok(stack.encode(&req, fill, slots.len()))
+}
+
+pub(crate) async fn sample_exact_stack<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    slots: &[(usize, u16)],
+    req: ExactF64RenderRequest<'_>,
+    round_each_asset: bool,
+) -> Result<ExactSamples, TilerError> {
     for &(slot, band) in slots {
         validate_bands(&[band], cogs[slot].index.full_res().samples_per_pixel)?;
     }
@@ -325,8 +346,7 @@ pub(crate) async fn render_exact_stack<S: CogBlockStore>(
             round.apply_all(&mut vals[plane * pixels..(plane + 1) * pixels]);
         }
     }
-    let fill = (!round_each_asset).then_some(cogs[0].index.as_ref());
-    Ok(stack.encode(&req, fill, slots.len()))
+    Ok(stack)
 }
 
 async fn sample_exact_into<S: CogBlockStore>(
