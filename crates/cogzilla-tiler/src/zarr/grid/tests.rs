@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use cogzilla_raster::{Affine2D, AlignedF32Slab, BandData, BlockStats, DecodedBand};
+use cogzilla_raster::Affine2D;
 use cogzilla_zarr::{CurvilinearGrid2D, RectilinearAxis, RectilinearGrid, ZarrCrs};
 use serde_json::json;
 
@@ -93,33 +93,6 @@ fn curvilinear_geo_wgs84(width: u32, height: u32) -> ZarrGeo {
         y_dim: "lat".to_string(),
         lon_0_360: false,
         lon_wrap_shift: 0,
-    }
-}
-
-fn make_f32_band(width: u32, height: u32, vals: &[f32]) -> DecodedBand {
-    let mut slab = AlignedF32Slab::new_uninit(vals.len());
-    slab.as_mut_slice().copy_from_slice(vals);
-    let mut min = f32::INFINITY;
-    let mut max = f32::NEG_INFINITY;
-    let mut no_nodata = true;
-    for &v in vals {
-        if v.is_finite() {
-            min = min.min(v);
-            max = max.max(v);
-        } else {
-            no_nodata = false;
-        }
-    }
-    DecodedBand {
-        width,
-        height,
-        data: BandData::F32(slab),
-        stats: BlockStats {
-            all_nodata: !min.is_finite(),
-            no_nodata,
-            min,
-            max,
-        },
     }
 }
 
@@ -286,7 +259,7 @@ fn plan_zarr_rect_uv_returns_none_on_zero_dims_or_disjoint_bounds() {
 #[test]
 fn plan_zarr_rect_uv_native_preview_produces_full_window_separable_plan() {
     let geo = regular_geo_wgs84(16, 8, 0.0, 8.0, 1.0, -1.0);
-    let plan = plan_zarr_rect_uv(&ZarrRectUvParams {
+    let (coords, bounds) = plan_zarr_rect_uv(&ZarrRectUvParams {
         geo: &geo,
         dst_crs: &CrsModel::Geographic,
         dst_bounds: [0.0, 0.0, 16.0, 8.0],
@@ -299,22 +272,22 @@ fn plan_zarr_rect_uv_native_preview_produces_full_window_separable_plan() {
     })
     .expect("native preview plan");
 
-    assert_eq!(plan.window_bounds(), (0, 0, 16, 8));
-    match plan {
-        ZarrRectPlan::Separable { u_cols, v_rows, .. } => {
+    assert_eq!(bounds, (0, 0, 16, 8));
+    match coords {
+        ZarrRectCoords::Separable { u_cols, v_rows } => {
             // sx = 16/4 = 4 => (0.5*4 - 0.5) = 1.5, 5.5, 9.5, 13.5
             assert_eq!(u_cols, vec![1.5, 5.5, 9.5, 13.5]);
             // sy = 8/2 = 4 => 1.5, 5.5
             assert_eq!(v_rows, vec![1.5, 5.5]);
         }
-        ZarrRectPlan::Dense { .. } => panic!("expected Separable plan for native_preview"),
+        other => panic!("expected Separable plan for native_preview, got {other:?}"),
     }
 }
 
 #[test]
 fn plan_zarr_rect_uv_separable_fast_path_respects_halo_and_pad() {
     let geo = regular_geo_wgs84(10, 10, 0.0, 10.0, 1.0, -1.0);
-    let plan = plan_zarr_rect_uv(&ZarrRectUvParams {
+    let (coords, (wx0, wy0, wx1, wy1)) = plan_zarr_rect_uv(&ZarrRectUvParams {
         geo: &geo,
         dst_crs: &CrsModel::Geographic,
         dst_bounds: [3.0, 3.0, 7.0, 7.0],
@@ -327,15 +300,8 @@ fn plan_zarr_rect_uv_separable_fast_path_respects_halo_and_pad() {
     })
     .expect("separable plan");
 
-    match &plan {
-        ZarrRectPlan::Separable {
-            u_cols,
-            v_rows,
-            wx0,
-            wy0,
-            wx1,
-            wy1,
-        } => {
+    match &coords {
+        ZarrRectCoords::Separable { u_cols, v_rows } => {
             assert_eq!(u_cols.len(), 6);
             assert_eq!(v_rows.len(), 6);
             // Interior pixels map to u = 3,4,5,6; with halo=1 -> u = 2,3,4,5,6,7.
@@ -344,16 +310,16 @@ fn plan_zarr_rect_uv_separable_fast_path_respects_halo_and_pad() {
             assert!((v_rows[0] - 2.0).abs() < 1e-5);
             assert!((v_rows[5] - 7.0).abs() < 1e-5);
             // min_u = 2, max_u = 7, pad = 1 -> wx0 = 1, wx1 = min(7+1+1, 10) = 9.
-            assert_eq!((*wx0, *wy0, *wx1, *wy1), (1, 1, 9, 9));
+            assert_eq!((wx0, wy0, wx1, wy1), (1, 1, 9, 9));
         }
-        ZarrRectPlan::Dense { .. } => panic!("expected Separable plan"),
+        other => panic!("expected Separable plan, got {other:?}"),
     }
 }
 
 #[test]
 fn plan_zarr_rect_uv_curvilinear_uses_dense_adaptive_grid() {
     let curv = curvilinear_geo_wgs84(8, 8);
-    let plan = plan_zarr_rect_uv(&ZarrRectUvParams {
+    let (coords, (wx0, wy0, wx1, wy1)) = plan_zarr_rect_uv(&ZarrRectUvParams {
         geo: &curv,
         dst_crs: &CrsModel::Geographic,
         dst_bounds: [11.0, 21.0, 16.0, 26.0],
@@ -366,14 +332,10 @@ fn plan_zarr_rect_uv_curvilinear_uses_dense_adaptive_grid() {
     })
     .expect("curvilinear dense plan");
 
-    match plan {
-        ZarrRectPlan::Dense {
-            u_coords,
-            v_coords,
-            wx0,
-            wy0,
-            wx1,
-            wy1,
+    match coords {
+        ZarrRectCoords::Exact2D {
+            u_map: u_coords,
+            v_map: v_coords,
         } => {
             assert_eq!(u_coords.len(), 64);
             assert_eq!(v_coords.len(), 64);
@@ -382,7 +344,7 @@ fn plan_zarr_rect_uv_curvilinear_uses_dense_adaptive_grid() {
             assert!(wx0 < wx1 && wx1 <= 8);
             assert!(wy0 < wy1 && wy1 <= 8);
         }
-        ZarrRectPlan::Separable { .. } => panic!("expected Dense plan for Curvilinear2D"),
+        other => panic!("expected Exact2D plan for Curvilinear2D, got {other:?}"),
     }
 }
 
@@ -396,7 +358,7 @@ fn plan_zarr_rect_uv_with_polygon_mask_filters_outside_pixels() {
     });
     let (mask, _) = PolygonMask::from_geojson_in_crs(&poly_json, None).expect("polygon mask");
 
-    let plan = plan_zarr_rect_uv(&ZarrRectUvParams {
+    let (coords, (wx0, wy0, wx1, wy1)) = plan_zarr_rect_uv(&ZarrRectUvParams {
         geo: &geo,
         dst_crs: &CrsModel::Geographic,
         dst_bounds: [0.0, 0.0, 8.0, 8.0],
@@ -409,14 +371,10 @@ fn plan_zarr_rect_uv_with_polygon_mask_filters_outside_pixels() {
     })
     .expect("masked plan");
 
-    match plan {
-        ZarrRectPlan::Dense {
-            u_coords,
-            v_coords,
-            wx0,
-            wy0,
-            wx1,
-            wy1,
+    match coords {
+        ZarrRectCoords::Exact2D {
+            u_map: u_coords,
+            v_map: v_coords,
         } => {
             // Corner (0, 0) is at (0.5, 7.5), outside polygon -> NaN.
             assert!(u_coords[0].is_nan() && v_coords[0].is_nan());
@@ -427,7 +385,7 @@ fn plan_zarr_rect_uv_with_polygon_mask_filters_outside_pixels() {
             // Tightened window covers [2..6]
             assert_eq!((wx0, wy0, wx1, wy1), (2, 2, 6, 6));
         }
-        ZarrRectPlan::Separable { .. } => panic!("expected Dense plan when poly_mask is Some"),
+        other => panic!("expected Exact2D plan when poly_mask is Some, got {other:?}"),
     }
 
     // Disjoint polygon returns None.
@@ -451,57 +409,4 @@ fn plan_zarr_rect_uv_with_polygon_mask_filters_outside_pixels() {
         })
         .is_none()
     );
-}
-
-#[test]
-fn expand_window_for_resample_and_sample_plane_work_for_separable_and_dense() {
-    // 1. Separable: 4x downsampling with Average should expand window beyond base pad=2.
-    let mut sep = ZarrRectPlan::Separable {
-        u_cols: vec![10.0, 18.0, 26.0, 34.0],
-        v_rows: vec![10.0, 18.0, 26.0, 34.0],
-        wx0: 8,
-        wy0: 8,
-        wx1: 37,
-        wy1: 37,
-    };
-    sep.expand_window_for_resample(ResampleMode::Average, 4, 4, 64, 64);
-    // step=8 => pad = ceil(0.5*8)+1 = 5 => extra = 3 => [5..40]
-    assert_eq!(sep.window_bounds(), (5, 5, 40, 40));
-
-    // 2. Dense: 1:1 Bilinear has pad=2 (extra=0), leaving window unchanged.
-    let mut dense = ZarrRectPlan::Dense {
-        u_coords: vec![0.0, 1.0, 0.0, 1.0],
-        v_coords: vec![0.0, 0.0, 1.0, 1.0],
-        wx0: 0,
-        wy0: 0,
-        wx1: 2,
-        wy1: 2,
-    };
-    dense.expand_window_for_resample(ResampleMode::Bilinear, 2, 2, 4, 4);
-    assert_eq!(dense.window_bounds(), (0, 0, 2, 2));
-
-    // 3. sample_plane on a 2x2 synthetic BandSource.
-    let band = make_f32_band(2, 2, &[10.0, 20.0, 30.0, 40.0]);
-    let blocks = [Some(&band)];
-    let src = BandSource::try_new(2, 2, 2, 2, 0, 0, 1, 1, &blocks).expect("band source");
-
-    let sep_plan = ZarrRectPlan::Separable {
-        u_cols: vec![0.0, 1.0, f32::NAN],
-        v_rows: vec![0.0, 1.0],
-        wx0: 0,
-        wy0: 0,
-        wx1: 2,
-        wy1: 2,
-    };
-    let sep_out = sep_plan.sample_plane(&src, 3, 2, ResampleMode::Nearest);
-    assert_eq!(sep_out.len(), 6);
-    assert!((sep_out[0] - 10.0).abs() < 1e-5);
-    assert!((sep_out[1] - 20.0).abs() < 1e-5);
-    assert!(sep_out[2].is_nan());
-    assert!((sep_out[3] - 30.0).abs() < 1e-5);
-    assert!((sep_out[4] - 40.0).abs() < 1e-5);
-    assert!(sep_out[5].is_nan());
-
-    let dense_out = dense.sample_plane(&src, 2, 2, ResampleMode::Nearest);
-    assert_eq!(dense_out, vec![10.0, 20.0, 30.0, 40.0]);
 }

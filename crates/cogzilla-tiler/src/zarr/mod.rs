@@ -117,7 +117,7 @@ pub use self::timeseries::{
 
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
-pub use self::grid::{ZarrRectPlan, ZarrRectUvParams, plan_zarr_rect_uv};
+pub use self::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::grid_coords::{
