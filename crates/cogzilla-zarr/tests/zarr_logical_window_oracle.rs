@@ -2,182 +2,45 @@
 //! missing-chunk fill, and exact 64-bit integer CF `valid_min`/`valid_max`/`valid_range` oracle.
 
 use cogzilla_raster::PixelWindow;
-use cogzilla_zarr::{MemoryStore, ZarrArray, ZarrWindowData};
+use cogzilla_zarr::fixture::ZarrFixtureBuilder;
+use cogzilla_zarr::{ZarrArray, ZarrWindowData};
 use serde_json::json;
 
-fn put_v3_1d_u64(store: &mut MemoryStore, name: &str, vals: &[u64], attrs: serde_json::Value) {
-    let meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [1, vals.len()],
-        "data_type": "uint64",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, vals.len()] } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": 0,
-        "codecs": [
-            { "name": "bytes", "configuration": { "endian": "little" } }
-        ],
-        "dimension_names": ["y", "x"],
-        "attributes": attrs,
-    });
-    store.insert(
-        format!("{name}/zarr.json"),
-        serde_json::to_vec(&meta).unwrap(),
-    );
-    let mut raw = Vec::with_capacity(vals.len() * 8);
-    for &v in vals {
-        raw.extend_from_slice(&v.to_le_bytes());
-    }
-    store.insert(format!("{name}/c/0/0"), raw);
-}
-
-fn put_v3_1d_i64(store: &mut MemoryStore, name: &str, vals: &[i64], attrs: serde_json::Value) {
-    let meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [1, vals.len()],
-        "data_type": "int64",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, vals.len()] } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": 0,
-        "codecs": [
-            { "name": "bytes", "configuration": { "endian": "little" } }
-        ],
-        "dimension_names": ["y", "x"],
-        "attributes": attrs,
-    });
-    store.insert(
-        format!("{name}/zarr.json"),
-        serde_json::to_vec(&meta).unwrap(),
-    );
-    let mut raw = Vec::with_capacity(vals.len() * 8);
-    for &v in vals {
-        raw.extend_from_slice(&v.to_le_bytes());
-    }
-    store.insert(format!("{name}/c/0/0"), raw);
+fn add_v3_1d(b: ZarrFixtureBuilder, name: &str, dtype: &str, len: usize, raw: Vec<u8>, attrs: serde_json::Value) -> ZarrFixtureBuilder {
+    let sh = [1, len as u64];
+    b.array_meta(name, &sh, &sh, dtype, &["y", "x"], json!(0), attrs)
+        .chunk(name, &[0, 0], raw)
 }
 
 #[tokio::test]
 async fn zarr_u64_and_i64_cf_valid_bounds_exact_above_2_pow_53() {
-    let mut store = MemoryStore::new();
-    store.insert("zarr.json", br#"{"zarr_format":3,"node_type":"group"}"#.to_vec());
     let two_53: u64 = 1u64 << 53; // 9007199254740992
     let neg_two_53: i64 = -(1i64 << 53);
+    let u64_le = |vals: &[u64]| vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+    let i64_le = |vals: &[i64]| vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
 
-    // Case 1: u64 valid_max = 2^53 (exact in f64, but 2^53+1 rounds down to 2^53 in f64!)
-    put_v3_1d_u64(
-        &mut store,
-        "u64_vmax_exact",
-        &[two_53, two_53 + 1, two_53 + 2],
-        json!({ "valid_max": two_53 }),
-    );
-    // Case 2: u64 valid_max = 2^53 + 1 (not even representable in f64!)
-    put_v3_1d_u64(
-        &mut store,
-        "u64_vmax_odd",
-        &[two_53, two_53 + 1, two_53 + 2],
-        json!({ "valid_max": two_53 + 1 }),
-    );
-    // Case 3: u64 valid_range = [2^53 + 1, 2^53 + 3]
-    put_v3_1d_u64(
-        &mut store,
-        "u64_vrange",
-        &[two_53, two_53 + 1, two_53 + 2, two_53 + 3, two_53 + 4],
-        json!({ "valid_range": [two_53 + 1, two_53 + 3] }),
-    );
-    // Case 4: i64 valid_min = -(2^53 + 1)
-    put_v3_1d_i64(
-        &mut store,
-        "i64_vmin_odd",
-        &[neg_two_53 - 2, neg_two_53 - 1, neg_two_53],
-        json!({ "valid_min": neg_two_53 - 1 }),
-    );
-    // Case 5: u64::MAX - 1 vs u64::MAX (exercises `as_u64()` branch above `i64::MAX`!)
-    put_v3_1d_u64(
-        &mut store,
-        "u64_max_edge",
-        &[u64::MAX - 2, u64::MAX - 1, u64::MAX],
-        json!({ "valid_max": u64::MAX - 1 }),
-    );
-    // Case 6: Fractional float bounds on i64 (`valid_min = -1.5`, `valid_max = 1.5`)
-    put_v3_1d_i64(
-        &mut store,
-        "i64_frac_bounds",
-        &[-2, -1, 0, 1, 2],
-        json!({ "valid_min": -1.5, "valid_max": 1.5 }),
-    );
+    let mut b = ZarrFixtureBuilder::v3();
+    b = add_v3_1d(b, "u64_vmax_exact", "uint64", 3, u64_le(&[two_53, two_53 + 1, two_53 + 2]), json!({ "valid_max": two_53 }));
+    b = add_v3_1d(b, "u64_vmax_odd", "uint64", 3, u64_le(&[two_53, two_53 + 1, two_53 + 2]), json!({ "valid_max": two_53 + 1 }));
+    b = add_v3_1d(b, "u64_vrange", "uint64", 5, u64_le(&[two_53, two_53 + 1, two_53 + 2, two_53 + 3, two_53 + 4]), json!({ "valid_range": [two_53 + 1, two_53 + 3] }));
+    b = add_v3_1d(b, "i64_vmin_odd", "int64", 3, i64_le(&[neg_two_53 - 2, neg_two_53 - 1, neg_two_53]), json!({ "valid_min": neg_two_53 - 1 }));
+    b = add_v3_1d(b, "u64_max_edge", "uint64", 3, u64_le(&[u64::MAX - 2, u64::MAX - 1, u64::MAX]), json!({ "valid_max": u64::MAX - 1 }));
+    b = add_v3_1d(b, "i64_frac_bounds", "int64", 5, i64_le(&[-2, -1, 0, 1, 2]), json!({ "valid_min": -1.5, "valid_max": 1.5 }));
+    let store = b.build_memory();
 
-    let arr = ZarrArray::open(&store, "/u64_vmax_exact").await.unwrap();
-    let win = arr
-        .read_cf_window(PixelWindow::new(0..3, 0..1).unwrap())
-        .await
-        .unwrap();
-    let got: Vec<bool> = (0..3).map(|x| win.is_valid(x, 0).unwrap()).collect();
-    assert_eq!(
-        got,
-        vec![true, false, false],
-        "u64 valid_max=2^53 must reject 2^53+1 (not round it to f64)"
-    );
-
-    let arr = ZarrArray::open(&store, "/u64_vmax_odd").await.unwrap();
-    let win = arr
-        .read_cf_window(PixelWindow::new(0..3, 0..1).unwrap())
-        .await
-        .unwrap();
-    let got: Vec<bool> = (0..3).map(|x| win.is_valid(x, 0).unwrap()).collect();
-    assert_eq!(
-        got,
-        vec![true, true, false],
-        "u64 valid_max=2^53+1 must accept 2^53+1 and reject 2^53+2"
-    );
-
-    let arr = ZarrArray::open(&store, "/u64_vrange").await.unwrap();
-    let win = arr
-        .read_cf_window(PixelWindow::new(0..5, 0..1).unwrap())
-        .await
-        .unwrap();
-    let got: Vec<bool> = (0..5).map(|x| win.is_valid(x, 0).unwrap()).collect();
-    assert_eq!(
-        got,
-        vec![false, true, true, true, false],
-        "u64 valid_range=[2^53+1, 2^53+3] must be bit-exact"
-    );
-
-    let arr = ZarrArray::open(&store, "/i64_vmin_odd").await.unwrap();
-    let win = arr
-        .read_cf_window(PixelWindow::new(0..3, 0..1).unwrap())
-        .await
-        .unwrap();
-    let got: Vec<bool> = (0..3).map(|x| win.is_valid(x, 0).unwrap()).collect();
-    assert_eq!(
-        got,
-        vec![false, true, true],
-        "i64 valid_min=-(2^53+1) must reject -(2^53+2) and accept -(2^53+1)"
-    );
-
-    let arr = ZarrArray::open(&store, "/u64_max_edge").await.unwrap();
-    let win = arr
-        .read_cf_window(PixelWindow::new(0..3, 0..1).unwrap())
-        .await
-        .unwrap();
-    let got: Vec<bool> = (0..3).map(|x| win.is_valid(x, 0).unwrap()).collect();
-    assert_eq!(
-        got,
-        vec![true, true, false],
-        "u64 valid_max=u64::MAX-1 must accept u64::MAX-1 and reject u64::MAX"
-    );
-
-    let arr = ZarrArray::open(&store, "/i64_frac_bounds").await.unwrap();
-    let win = arr
-        .read_cf_window(PixelWindow::new(0..5, 0..1).unwrap())
-        .await
-        .unwrap();
-    let got: Vec<bool> = (0..5).map(|x| win.is_valid(x, 0).unwrap()).collect();
-    assert_eq!(
-        got,
-        vec![false, true, true, true, false],
-        "fractional valid_min=-1.5 / valid_max=1.5 on i64 must accept [-1,0,1] and reject -2 and 2"
-    );
+    for (path, expected, msg) in [
+        ("/u64_vmax_exact", &[true, false, false][..], "u64 valid_max=2^53 must reject 2^53+1 (not round it to f64)"),
+        ("/u64_vmax_odd", &[true, true, false][..], "u64 valid_max=2^53+1 must accept 2^53+1 and reject 2^53+2"),
+        ("/u64_vrange", &[false, true, true, true, false][..], "u64 valid_range=[2^53+1, 2^53+3] must be bit-exact"),
+        ("/i64_vmin_odd", &[false, true, true][..], "i64 valid_min=-(2^53+1) must reject -(2^53+2) and accept -(2^53+1)"),
+        ("/u64_max_edge", &[true, true, false][..], "u64 valid_max=u64::MAX-1 must accept u64::MAX-1 and reject u64::MAX"),
+        ("/i64_frac_bounds", &[false, true, true, true, false][..], "fractional valid_min=-1.5 / valid_max=1.5 on i64 must accept [-1,0,1] and reject -2 and 2"),
+    ] {
+        let arr = ZarrArray::open(&store, path).await.unwrap();
+        let win = arr.read_cf_window(PixelWindow::new(0..(expected.len() as u32), 0..1).unwrap()).await.unwrap();
+        let got: Vec<bool> = (0..expected.len() as u32).map(|x| win.is_valid(x, 0).unwrap()).collect();
+        assert_eq!(got, expected, "{msg}");
+    }
 }
 
 /// Encode a chunk's logical `(ct, cl, cy, cx)` array using Zarr v3 `transpose` order `[1, 2, 0, 3]`:
@@ -201,8 +64,6 @@ fn encode_transposed_chunk_1203(c_shape: [usize; 4], logical: &[i32]) -> Vec<u8>
 
 #[tokio::test]
 async fn zarr_v3_4d_non_self_inverse_transpose_1203_partial_chunks_and_missing_chunk() {
-    let mut store = MemoryStore::new();
-    store.insert("zarr.json", br#"{"zarr_format":3,"node_type":"group"}"#.to_vec());
     // Unequal axis lengths: (T=3, L=3, Y=7, X=9), chunk shape (2, 2, 3, 4) -> partial edge chunks on all 4 axes.
     const T: usize = 3;
     const L: usize = 3;
@@ -218,7 +79,7 @@ async fn zarr_v3_4d_non_self_inverse_transpose_1203_partial_chunks_and_missing_c
         (t * 10_000 + l * 1_000 + y * 100 + x) as i32
     };
 
-    let meta = json!({
+    let mut b = ZarrFixtureBuilder::v3().meta_file("cube_1203/zarr.json", json!({
         "zarr_format": 3,
         "node_type": "array",
         "shape": [T, L, Y, X],
@@ -231,11 +92,8 @@ async fn zarr_v3_4d_non_self_inverse_transpose_1203_partial_chunks_and_missing_c
             { "name": "bytes", "configuration": { "endian": "little" } }
         ],
         "dimension_names": ["time", "level", "y", "x"],
-        "attributes": {
-            "_FillValue": FILL
-        }
-    });
-    store.insert("cube_1203/zarr.json", serde_json::to_vec(&meta).unwrap());
+        "attributes": { "_FillValue": FILL }
+    }));
 
     // Populate all chunks EXCEPT missing inner chunk (t_c=0, l_c=1, y_c=1, x_c=1).
     let missing_chunk = (0usize, 1usize, 1usize, 1usize);
@@ -265,12 +123,12 @@ async fn zarr_v3_4d_non_self_inverse_transpose_1203_partial_chunks_and_missing_c
                             }
                         }
                     }
-                    let raw = encode_transposed_chunk_1203([CT, CL, CY, CX], &logical);
-                    store.insert(format!("cube_1203/c/{tc}/{lc}/{yc}/{xc}"), raw);
+                    b = b.chunk("cube_1203", &[tc, lc, yc, xc], encode_transposed_chunk_1203([CT, CL, CY, CX], &logical));
                 }
             }
         }
     }
+    let store = b.build_memory();
 
     let arr = ZarrArray::open(&store, "/cube_1203").await.unwrap();
 
@@ -335,81 +193,35 @@ async fn zarr_v3_4d_non_self_inverse_transpose_1203_partial_chunks_and_missing_c
 
 #[tokio::test]
 async fn zarr_v3_plain_fill_value_stays_valid_while_v2_fill_value_masks_missing_chunk() {
-    let mut store = MemoryStore::new();
-    store.insert("zarr.json", br#"{"zarr_format":3,"node_type":"group"}"#.to_vec());
+    let c00: Vec<u8> = [10i32, 11, 20, 21].into_iter().flat_map(i32::to_le_bytes).collect();
 
     // Zarr v3: plain storage fill_value WITHOUT CF _FillValue -> missing chunk cells are VALID.
-    let v3_meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [2, 4],
-        "data_type": "int32",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2, 2] } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": -999,
-        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-        "dimension_names": ["y", "x"],
-        "attributes": {}
-    });
-    store.insert("v3_plain/zarr.json", serde_json::to_vec(&v3_meta).unwrap());
-    // Present chunk (0,0), missing chunk (0,1):
-    let mut c00 = Vec::with_capacity(16);
-    for v in [10i32, 11, 20, 21] {
-        c00.extend_from_slice(&v.to_le_bytes());
-    }
-    store.insert("v3_plain/c/0/0", c00.clone());
-
+    let store = ZarrFixtureBuilder::v3()
+        .array_meta("v3_plain", &[2, 4], &[2, 2], "int32", &["y", "x"], json!(-999), json!({}))
+        .chunk("v3_plain", &[0, 0], c00.clone())
+        .build_memory();
     let arr_v3 = ZarrArray::open(&store, "/v3_plain").await.unwrap();
-    let cf_v3 = arr_v3
-        .read_cf_window(PixelWindow::new(0..4, 0..2).unwrap())
-        .await
-        .unwrap();
-    let ZarrWindowData::I32(vals_v3) = cf_v3.data() else {
-        panic!("expected I32");
-    };
+    let cf_v3 = arr_v3.read_cf_window(PixelWindow::new(0..4, 0..2).unwrap()).await.unwrap();
+    let ZarrWindowData::I32(vals_v3) = cf_v3.data() else { panic!("expected I32"); };
     assert_eq!(vals_v3, &[10, 11, -999, -999, 20, 21, -999, -999]);
     for row in 0..2u32 {
         for col in 0..4u32 {
-            assert_eq!(
-                cf_v3.is_valid(col, row),
-                Some(true),
-                "Zarr v3 plain storage fill_value without CF _FillValue must stay valid at ({col},{row})"
-            );
+            assert_eq!(cf_v3.is_valid(col, row), Some(true), "Zarr v3 plain storage fill_value without CF _FillValue must stay valid at ({col},{row})");
         }
     }
 
     // Zarr v2: fill_value IS CF nodata -> missing chunk cells are INVALID.
-    let mut v2_store = MemoryStore::new();
-    let v2_meta = json!({
-        "zarr_format": 2,
-        "shape": [2, 4],
-        "chunks": [2, 2],
-        "dtype": "<i4",
-        "compressor": null,
-        "fill_value": -999,
-        "order": "C",
-        "filters": null
-    });
-    v2_store.insert(".zarray", serde_json::to_vec(&v2_meta).unwrap());
-    v2_store.insert("0.0", c00);
-
+    let v2_store = ZarrFixtureBuilder::v2()
+        .array_meta("", &[2, 4], &[2, 2], "<i4", &["y", "x"], json!(-999), json!({}))
+        .chunk("", &[0, 0], c00)
+        .build_memory();
     let arr_v2 = ZarrArray::open(&v2_store, "/").await.unwrap();
-    let cf_v2 = arr_v2
-        .read_cf_window(PixelWindow::new(0..4, 0..2).unwrap())
-        .await
-        .unwrap();
-    let ZarrWindowData::I32(vals_v2) = cf_v2.data() else {
-        panic!("expected I32");
-    };
+    let cf_v2 = arr_v2.read_cf_window(PixelWindow::new(0..4, 0..2).unwrap()).await.unwrap();
+    let ZarrWindowData::I32(vals_v2) = cf_v2.data() else { panic!("expected I32"); };
     assert_eq!(vals_v2, &[10, 11, -999, -999, 20, 21, -999, -999]);
     for row in 0..2u32 {
         for col in 0..4u32 {
-            let expected_valid = col < 2;
-            assert_eq!(
-                cf_v2.is_valid(col, row),
-                Some(expected_valid),
-                "Zarr v2 fill_value must mask missing chunk at ({col},{row})"
-            );
+            assert_eq!(cf_v2.is_valid(col, row), Some(col < 2), "Zarr v2 fill_value must mask missing chunk at ({col},{row})");
         }
     }
 }
