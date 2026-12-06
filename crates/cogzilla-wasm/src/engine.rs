@@ -3,6 +3,7 @@
 //! Routes all COG, multi-COG, mosaic, and Zarr rendering through [`TilerContext`],
 //! [`CogReader`], [`MultiCogReader`], [`MosaicReader`], and [`ZarrReader`].
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -314,24 +315,36 @@ fn next_option_handle() -> u32 {
     }
 }
 
-struct CompiledRenderOptions {
-    opts: RenderOptions,
+struct Compiled<T> {
+    opts: T,
     custom_colormap: Option<CustomColormap>,
 }
 
-struct CompiledZarrOptions {
-    opts: ZarrRenderOptions,
-    custom_colormap: Option<CustomColormap>,
+enum Call<'a, T> {
+    Raw(&'a T),
+    Compiled(&'a Compiled<T>),
 }
 
-struct RenderCallOpts<'a> {
-    opts: &'a RenderOptions,
-    preparsed_custom_colormap: Option<&'a Option<CustomColormap>>,
-}
+impl<'a, T> Call<'a, T> {
+    fn opts(&self) -> &'a T {
+        match self {
+            Self::Raw(opts) => opts,
+            Self::Compiled(compiled) => &compiled.opts,
+        }
+    }
 
-struct ZarrCallOpts<'a> {
-    opts: &'a ZarrRenderOptions,
-    preparsed_custom_colormap: Option<&'a Option<CustomColormap>>,
+    fn resolve_custom_colormap(
+        &self,
+        raw: impl FnOnce(&'a T) -> (Option<&'a str>, bool),
+    ) -> Result<Option<Cow<'a, CustomColormap>>, WasmError> {
+        match self {
+            Self::Compiled(compiled) => Ok(compiled.custom_colormap.as_ref().map(Cow::Borrowed)),
+            Self::Raw(opts) => {
+                let (raw_cmap, rescale_explicit) = raw(opts);
+                Ok(parse_custom_colormap(raw_cmap, rescale_explicit)?.map(Cow::Owned))
+            }
+        }
+    }
 }
 
 /// Returns `true` when `style` produces a single scalar channel that can accept a custom colormap.
@@ -451,8 +464,8 @@ struct EngineTables {
     zarr_lru_seq: u64,
     zarr_clear_epoch: u64,
     zarr_latest_ttl: Duration,
-    compiled_render_opts: FxHashMap<u32, Arc<CompiledRenderOptions>>,
-    compiled_zarr_opts: FxHashMap<u32, Arc<CompiledZarrOptions>>,
+    compiled_render_opts: FxHashMap<u32, Arc<Compiled<RenderOptions>>>,
+    compiled_zarr_opts: FxHashMap<u32, Arc<Compiled<ZarrRenderOptions>>>,
 }
 
 impl EngineTables {
@@ -734,18 +747,8 @@ impl WasmEngine {
         opts: &RenderOptions,
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
-        self.render_tile_with_format(
-            url,
-            z,
-            x,
-            y,
-            RenderCallOpts {
-                opts,
-                preparsed_custom_colormap: None,
-            },
-            format,
-        )
-        .await
+        self.render_tile_with_format(url, z, x, y, Call::Raw(opts), format)
+            .await
     }
 
     /// Render a 256×256 PNG tile for a single COG, multi-COG expression (`ndvi`, `sar_rgb`,
@@ -803,10 +806,10 @@ impl WasmEngine {
         z: u8,
         x: u32,
         y: u32,
-        call: RenderCallOpts<'_>,
+        call: Call<'_, RenderOptions>,
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
-        let geobox = resolve_tile_geobox(call.opts.tms.as_deref(), z, x, y, 256)
+        let geobox = resolve_tile_geobox(call.opts().tms.as_deref(), z, x, y, 256)
             .map_err(WasmError::bad_request)?;
         self.render_geobox_with_format(url, geobox, call, format)
             .await
@@ -882,32 +885,22 @@ impl WasmEngine {
         &self,
         url: &str,
         geobox: cogzilla_tiler::GeoBox,
-        call: RenderCallOpts<'_>,
+        call: Call<'_, RenderOptions>,
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
-        let RenderCallOpts {
-            opts,
-            preparsed_custom_colormap,
-        } = call;
+        let opts = call.opts();
         // Validate options upfront so typos and invalid specs fail fast before any I/O.
         let pixel_selection = parse_pixel_selection(opts.pixel_selection.as_deref())
             .map_err(WasmError::bad_request)?;
         let _ = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
         let _ = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Grayscale)
             .map_err(WasmError::bad_request)?;
-        let parsed_cmap_owned;
-        let custom_colormap: Option<&CustomColormap> = match preparsed_custom_colormap {
-            Some(cached) => cached.as_ref(),
-            None => {
-                parsed_cmap_owned =
-                    parse_custom_colormap(opts.custom_colormap.as_deref(), opts.rescale.is_some())?;
-                parsed_cmap_owned.as_ref()
-            }
-        };
+        let custom_colormap = call
+            .resolve_custom_colormap(|o| (o.custom_colormap.as_deref(), o.rescale.is_some()))?;
         let make_plan = |band_count: u16, asset_count: usize| -> Result<RenderPlan, WasmError> {
             let mut plan =
                 build_render_plan(opts, band_count, asset_count).map_err(WasmError::bad_request)?;
-            attach_custom_colormap(&mut plan, custom_colormap)?;
+            attach_custom_colormap(&mut plan, custom_colormap.as_deref())?;
             plan.format = TilerOutputFormat::Raster(format);
             Ok(plan)
         };
@@ -1283,18 +1276,8 @@ impl WasmEngine {
         opts: &ZarrRenderOptions,
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
-        self.render_zarr_tile_with_format(
-            url,
-            z,
-            x,
-            y,
-            ZarrCallOpts {
-                opts,
-                preparsed_custom_colormap: None,
-            },
-            format,
-        )
-        .await
+        self.render_zarr_tile_with_format(url, z, x, y, Call::Raw(opts), format)
+            .await
     }
 
     /// Render a 256×256 PNG tile from a Zarr v2/v3 variable via [`ZarrReader::render`].
@@ -1313,27 +1296,17 @@ impl WasmEngine {
         z: u8,
         x: u32,
         y: u32,
-        call: ZarrCallOpts<'_>,
+        call: Call<'_, ZarrRenderOptions>,
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
-        let ZarrCallOpts {
-            opts,
-            preparsed_custom_colormap,
-        } = call;
+        let opts = call.opts();
         let geobox = resolve_tile_geobox(opts.tms.as_deref(), z, x, y, 256)
             .map_err(WasmError::bad_request)?;
         let colormap = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Viridis)
             .map_err(WasmError::bad_request)?;
         let resample = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
-        let parsed_cmap_owned;
-        let custom_colormap: Option<&CustomColormap> = match preparsed_custom_colormap {
-            Some(cached) => cached.as_ref(),
-            None => {
-                parsed_cmap_owned =
-                    parse_custom_colormap(opts.custom_colormap.as_deref(), opts.rescale.is_some())?;
-                parsed_cmap_owned.as_ref()
-            }
-        };
+        let custom_colormap = call
+            .resolve_custom_colormap(|o| (o.custom_colormap.as_deref(), o.rescale.is_some()))?;
 
         let opened = self.get_or_open_zarr(url, &opts.variable, &opts.sel).await?;
         let default_rescale = resolve_zarr_default_rescale(
@@ -1357,7 +1330,7 @@ impl WasmEngine {
         plan.resample = resample;
         plan.unscale = opts.unscale;
         plan.nodata_override = opts.nodata;
-        plan.custom_colormap = custom_colormap.cloned();
+        plan.custom_colormap = custom_colormap.map(Cow::into_owned);
 
         let out = opened
             .reader
@@ -1382,7 +1355,7 @@ impl WasmEngine {
             ));
         }
         let h = next_option_handle();
-        let compiled = Arc::new(CompiledRenderOptions {
+        let compiled = Arc::new(Compiled {
             opts,
             custom_colormap,
         });
@@ -1398,7 +1371,7 @@ impl WasmEngine {
         });
     }
 
-    fn lookup_render_handle(&self, handle: u32) -> Result<Arc<CompiledRenderOptions>, WasmError> {
+    fn lookup_render_handle(&self, handle: u32) -> Result<Arc<Compiled<RenderOptions>>, WasmError> {
         self.with_tables(|t| t.compiled_render_opts.get(&handle).cloned())
             .ok_or_else(|| WasmError::bad_request(format!("unknown render options handle {handle}")))
     }
@@ -1413,18 +1386,8 @@ impl WasmEngine {
         format: OutputFormat,
     ) -> Result<Bytes, WasmError> {
         let compiled = self.lookup_render_handle(handle)?;
-        self.render_tile_with_format(
-            url,
-            z,
-            x,
-            y,
-            RenderCallOpts {
-                opts: &compiled.opts,
-                preparsed_custom_colormap: Some(&compiled.custom_colormap),
-            },
-            format,
-        )
-        .await
+        self.render_tile_with_format(url, z, x, y, Call::Compiled(&compiled), format)
+            .await
     }
 
     pub async fn render_tile_with_handle(&self, url: &str, z: u8, x: u32, y: u32, handle: u32) -> Result<Bytes, WasmError> {
@@ -1459,10 +1422,7 @@ impl WasmEngine {
         self.render_geobox_with_format(
             url,
             geobox,
-            RenderCallOpts {
-                opts: &compiled.opts,
-                preparsed_custom_colormap: Some(&compiled.custom_colormap),
-            },
+            Call::Compiled(&compiled),
             OutputFormat::RawRgba,
         )
         .await
@@ -1481,7 +1441,7 @@ impl WasmEngine {
         let custom_colormap =
             parse_custom_colormap(opts.custom_colormap.as_deref(), opts.rescale.is_some())?;
         let h = next_option_handle();
-        let compiled = Arc::new(CompiledZarrOptions {
+        let compiled = Arc::new(Compiled {
             opts,
             custom_colormap,
         });
@@ -1509,18 +1469,8 @@ impl WasmEngine {
         let compiled = self
             .with_tables(|t| t.compiled_zarr_opts.get(&handle).cloned())
             .ok_or_else(|| WasmError::bad_request(format!("unknown zarr options handle {handle}")))?;
-        self.render_zarr_tile_with_format(
-            url,
-            z,
-            x,
-            y,
-            ZarrCallOpts {
-                opts: &compiled.opts,
-                preparsed_custom_colormap: Some(&compiled.custom_colormap),
-            },
-            format,
-        )
-        .await
+        self.render_zarr_tile_with_format(url, z, x, y, Call::Compiled(&compiled), format)
+            .await
     }
 
     pub async fn render_zarr_tile_with_handle(&self, url: &str, z: u8, x: u32, y: u32, handle: u32) -> Result<Bytes, WasmError> {
