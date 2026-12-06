@@ -32,7 +32,7 @@ pub(super) fn lanczos3_lut(ax: f32) -> f32 {
     if ax < 1e-6 {
         return 1.0;
     }
-    if ax >= 3.0 {
+    if ax == 1.0 || ax == 2.0 || ax >= 3.0 {
         return 0.0;
     }
     let lut = &*LANCZOS3_LUT;
@@ -531,9 +531,8 @@ const WIDE_GRID_MAX_PIXELS: usize = 4 << 20;
 /// Most source bands whose planes one [`WidenedSampler`] keeps.
 const WIDE_GRID_MAX_PLANES: usize = 16;
 
-/// Identity of a [`BandSource`]'s data: its first decoded block, the block grid and how values
-/// are read (nodata override, scale/offset). The blocks outlive the sampler's render.
-type PlaneKey = (usize, usize, u32, u32, u64, u64);
+/// Source instance and the mutable parts of its sampling configuration.
+type PlaneKey = (u64, Option<u64>, Option<(u64, u64)>);
 
 /// Separable source grid of a [`WidenedSampler`] with the planes computed on it so far.
 struct GridPlanes {
@@ -545,26 +544,6 @@ struct GridPlanes {
 struct GridPlane {
     key: PlaneKey,
     data: std::rc::Rc<[f32]>,
-}
-
-#[inline(always)]
-fn plane_key(src: &BandSource<'_>) -> Option<PlaneKey> {
-    let first: &cogzilla_codec::DecodedBand = match src.blocks().first() {
-        Some(Some(b)) => b,
-        _ => src.blocks().iter().flatten().next()?,
-    };
-    let nodata = src.nodata_override().map_or(u64::MAX, |nd| nd.to_bits());
-    let so = src
-        .scale_offset()
-        .map_or(u64::MAX, |(sc, off)| ((sc.to_bits() as u64) << 32) | off.to_bits() as u64);
-    Some((
-        first as *const cogzilla_codec::DecodedBand as usize,
-        src.blocks().len(),
-        src.tx0(),
-        src.ty0(),
-        nodata,
-        so,
-    ))
 }
 
 /// The column coordinates of row 0 and the row coordinates of column 0 when the `w x h`
@@ -622,11 +601,15 @@ impl WidenedSampler {
     pub fn grid_plane(&self, src: &BandSource<'_>) -> Option<std::rc::Rc<[f32]>> {
         // SAFETY: as in `sample`, the sampler is `!Sync` and never re-entered.
         let g = unsafe { &mut *self.grid.as_ref()?.get() };
-        let key = plane_key(src)?;
+        let key = (
+            src.grid_id,
+            src.nodata_override().map(f64::to_bits),
+            src.scale_offset_f64().map(|(s, o)| (s.to_bits(), o.to_bits())),
+        );
         if let Some(p) = g.planes.iter().find(|p| p.key == key) {
             return Some(p.data.clone());
         }
-        if g.planes.len() >= WIDE_GRID_MAX_PLANES {
+        if g.planes.len() >= WIDE_GRID_MAX_PLANES || (src.all_nodata() && src.blocks().iter().all(Option::is_none)) {
             return None;
         }
         let data: std::rc::Rc<[f32]> =

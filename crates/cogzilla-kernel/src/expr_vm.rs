@@ -363,11 +363,7 @@ fn eval_log_row_wasm(s: &mut [f32], scale: f32) {
 #[inline]
 fn eval_exp_row_wasm(s: &mut [f32]) {
     use core::arch::wasm32::*;
-    let v_zero = f32x4_splat(0.0);
     let v_one = f32x4_splat(1.0);
-    let v_inf = f32x4_splat(f32::INFINITY);
-    let v_max_x = f32x4_splat(88.722_84);
-    let v_min_x = f32x4_splat(-87.336_55);
     let v_log2_e = f32x4_splat(core::f32::consts::LOG2_E);
     // Cody-Waite split of ln(2): LN2_HI + LN2_LO = ln(2) to 40+ bits.
     let v_ln2_hi = f32x4_splat(0.693_145_75);
@@ -385,12 +381,16 @@ fn eval_exp_row_wasm(s: &mut [f32]) {
     while i + 4 <= len {
         unsafe {
             let x = v128_load(ptr.add(i) as *const v128);
-            let is_nan = f32x4_ne(x, x);
-            let is_ovf = f32x4_gt(x, v_max_x);
-            let is_udf = f32x4_lt(x, v_min_x);
-            let xc = f32x4_pmin(v_max_x, f32x4_pmax(v_min_x, x));
-            let kf = f32x4_nearest(f32x4_mul(xc, v_log2_e));
-            let r = f32x4_sub(f32x4_sub(xc, f32x4_mul(kf, v_ln2_hi)), f32x4_mul(kf, v_ln2_lo));
+            let kf = f32x4_nearest(f32x4_mul(x, v_log2_e));
+            // Constructing 2^k from exponent bits requires a normal finite power of two.
+            if v128_any_true(v128_or(f32x4_lt(kf, f32x4_splat(-126.0)), f32x4_gt(kf, f32x4_splat(127.0)))) {
+                for v in &mut s[i..i + 4] {
+                    *v = v.exp();
+                }
+                i += 4;
+                continue;
+            }
+            let r = f32x4_sub(f32x4_sub(x, f32x4_mul(kf, v_ln2_hi)), f32x4_mul(kf, v_ln2_lo));
             let p = f32x4_add(f32x4_mul(c6, r), c5);
             let p = f32x4_add(f32x4_mul(p, r), c4);
             let p = f32x4_add(f32x4_mul(p, r), c3);
@@ -400,10 +400,7 @@ fn eval_exp_row_wasm(s: &mut [f32]) {
             let ki = i32x4_trunc_sat_f32x4(kf);
             let pow2k = i32x4_shl(i32x4_add(ki, v_bias), 23);
             let val = f32x4_mul(p, pow2k);
-            let res = v128_bitselect(v_inf, val, is_ovf);
-            let res = v128_bitselect(v_zero, res, is_udf);
-            let res = v128_bitselect(x, res, is_nan);
-            v128_store(ptr.add(i) as *mut v128, res);
+            v128_store(ptr.add(i) as *mut v128, val);
         }
         i += 4;
     }
@@ -625,7 +622,6 @@ fn eval_atan2_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
 #[inline]
 fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
     use core::arch::wasm32::*;
-    let v_zero = f32x4_splat(0.0);
     let v_one = f32x4_splat(1.0);
     let v_inf = f32x4_splat(f32::INFINITY);
     let v_min_norm = f32x4_splat(f32::MIN_POSITIVE);
@@ -679,11 +675,15 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
             let log2_a = f32x4_add(exp_a, f32x4_mul(f32x4_mul(v_two_log2_e, u), lp));
 
             let t = f32x4_mul(b, log2_a);
-            let is_ovf = f32x4_gt(t, v_max_t);
-            let is_udf = f32x4_lt(t, v_min_t);
-            let tc = f32x4_pmin(v_max_t, f32x4_pmax(v_min_t, t));
-            let kf = f32x4_nearest(tc);
-            let r = f32x4_mul(f32x4_sub(tc, kf), v_ln2);
+            if v128_any_true(v128_or(f32x4_gt(t, v_max_t), f32x4_lt(t, v_min_t))) {
+                for j in i..i + 4 {
+                    lhs[j] = eval_pow_f32(lhs[j], rhs[j]);
+                }
+                i += 4;
+                continue;
+            }
+            let kf = f32x4_nearest(t);
+            let r = f32x4_mul(f32x4_sub(t, kf), v_ln2);
             let ep = f32x4_add(f32x4_mul(e6, r), e5);
             let ep = f32x4_add(f32x4_mul(ep, r), e4);
             let ep = f32x4_add(f32x4_mul(ep, r), e3);
@@ -693,9 +693,7 @@ fn eval_pow_row_wasm(lhs: &mut [f32], rhs: &[f32]) {
             let ki = i32x4_trunc_sat_f32x4(kf);
             let pow2k = i32x4_shl(i32x4_add(ki, v_bias), 23);
             let val = f32x4_mul(ep, pow2k);
-            let res = v128_bitselect(v_inf, val, is_ovf);
-            let res = v128_bitselect(v_zero, res, is_udf);
-            v128_store(lptr.add(i) as *mut v128, res);
+            v128_store(lptr.add(i) as *mut v128, val);
         }
         i += 4;
     }
@@ -872,14 +870,13 @@ fn eval_pow_f32(a: f32, b: f32) -> f32 {
     if b == 0.0 {
         return 1.0;
     }
-    if a == 0.0 {
-        return if b > 0.0 { 0.0 } else { f32::NAN };
+    if a == 0.0 && b < 0.0 {
+        return f32::NAN;
     }
-    // Exact exponentiation by squaring for small integer exponents matches
-    // `common_expr_vm.wgsl` bit-for-bit and avoids libm/Metal exp2(b*log2(a)) rounding (#1284).
+    // Invert first so a representable negative power survives intermediate squaring.
     if b.trunc() == b && b.abs() <= 16.0 {
         let mut n = b.abs() as u32;
-        let mut base = a;
+        let mut base = if b < 0.0 { a.recip() } else { a };
         let mut acc = 1.0f32;
         while n > 0 {
             if (n & 1) != 0 {
@@ -890,11 +887,7 @@ fn eval_pow_f32(a: f32, b: f32) -> f32 {
                 base *= base;
             }
         }
-        return if b < 0.0 {
-            if acc == 0.0 { f32::NAN } else { 1.0 / acc }
-        } else {
-            acc
-        };
+        return acc;
     }
     a.powf(b)
 }
@@ -1861,7 +1854,7 @@ fn eval_ops_scalar(
                         if k % 2 == 1 {
                             slice[k / 2]
                         } else {
-                            0.5 * (slice[k / 2 - 1] + slice[k / 2])
+                            slice[k / 2 - 1].midpoint(slice[k / 2])
                         }
                     };
                 }
@@ -2790,7 +2783,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                             if k % 2 == 1 {
                                 slice[k / 2]
                             } else {
-                                0.5 * (slice[k / 2 - 1] + slice[k / 2])
+                                slice[k / 2 - 1].midpoint(slice[k / 2])
                             }
                         };
                     }
@@ -3025,6 +3018,37 @@ impl VmCompiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn exp_and_pow_rows_preserve_finite_exponent_extremes() {
+        let mut out = [0.0; 4];
+        let x = [88.5_f32, -90.0, 0.0, 1.0];
+        ExprProgram::compile("exp(b1)").unwrap().eval_row(&[x], &mut out);
+        assert_eq!(out, x.map(f32::exp));
+        let y = [127.5_f32, -127.0, 0.0, 1.0];
+        ExprProgram::compile("b1^b2").unwrap().eval_row(&[[2.0; 4], y], &mut out);
+        assert_eq!(out, y.map(|v| 2.0_f32.powf(v)));
+    }
+
+    #[test]
+    fn integer_powers_preserve_subnormals_and_negative_zero() {
+        let large = 2.0_f32.powi(65);
+        let inv_square = ExprProgram::compile("b1^(-2)").unwrap();
+        assert_eq!(inv_square.eval(&[large]), f32::from_bits(1 << 19)); // 2^-130
+        let angle = ExprProgram::compile("atan2(b1^3,-1)").unwrap();
+        assert_eq!(eval_pow_f32(-0.0, 3.0).to_bits(), (-0.0_f32).to_bits());
+        assert!((angle.eval(&[-0.0]) + std::f32::consts::PI).abs() < 3e-7);
+    }
+
+    #[test]
+    fn median_midpoint_handles_large_bands_in_scalar_and_row() {
+        let median = ExprProgram::compile("median(b1,b2)").unwrap();
+        assert_eq!(median.eval(&[2e38; 2]), 2e38);
+        let mut out = [0.0; 4];
+        median.eval_row(&[[2e38; 4]; 2], &mut out);
+        assert_eq!(out, [2e38; 4]);
+    }
 
     #[test]
     fn compiles_and_evaluates_titiler_expressions() {

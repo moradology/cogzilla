@@ -269,19 +269,10 @@ pub fn render_terrain_tile<const N: usize>(
     format: OutputFormat,
 ) -> Bytes {
     let missing = terrain_missing_rgba(algorithm);
-    let missing_planes = terrain_missing_planes(algorithm);
     if src.all_nodata() {
-        if missing[3] == 0 {
-            return empty_tile_bytes(N as u32, format, 3);
-        }
-        if matches!(
-            format,
-            OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba
-        ) {
-            return missing_terrain_tile(N, missing, format);
-        }
-        // Raw planes with a `nodata_height` are filled by the pass below.
+        return empty_terrain_tile_bytes(N as u32, missing, format);
     }
+    let missing_planes = terrain_missing_planes(algorithm);
     let (c0, c1, r0, r1) = plan.src_pixel_bounds();
     let clean = plan.all_in_bounds() && src.is_clean_inbounds(c0, c1, r0, r1);
 
@@ -307,7 +298,7 @@ pub fn render_terrain_tile<const N: usize>(
 
     match format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            super::rgb::encode_rgb_f32_planes(plan, |u, v| {
+            super::rgb::encode_rgb_planes(plan, format, |_, _, u, v| {
                 terrain_sample_f32(algorithm, sample_px(u, v), 255, missing_planes)
             })
         }
@@ -1245,8 +1236,12 @@ pub fn eval_dem_stencil(
                 0.0
             } else {
                 let raw = (z_c as f64) - sum / (cnt as f64);
-                let scale = if normalize { 0.5 * (inv_dx + inv_dy) as f64 } else { 1.0 };
-                (raw * scale) as f32
+                if normalize {
+                    let mean_size = 0.5 * (f64::from(inv_dx).recip() + f64::from(inv_dy).recip());
+                    (raw / mean_size.max(1e-9)) as f32
+                } else {
+                    raw as f32
+                }
             }
         }
         DemAlgorithm::Contours {
@@ -2148,7 +2143,8 @@ pub fn render_dem_algorithm<const N: usize>(
     style: &SingleBandStyle,
 ) -> Bytes {
     if src.all_nodata() {
-        return empty_tile_bytes(N as u32, style.format, 1);
+        let bands = if matches!(alg, DemAlgorithm::ShadedRelief { .. }) { 3 } else { 1 };
+        return empty_tile_bytes(N as u32, style.format, bands);
     }
     let alg = alg.resolve_for_pixel_size(pixel_size as f64);
     let halo = alg.halo_pixels().max(1) as usize;
@@ -2194,37 +2190,18 @@ pub fn render_dem_algorithm<const N: usize>(
             };
             return match style.format {
                 OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-                    let plane_len = N * N * 4;
-                    let mut out = vec![0u8; plane_len * 3];
-                    let (r_buf, gb_buf) = out.split_at_mut(plane_len);
-                    let (g_buf, b_buf) = gb_buf.split_at_mut(plane_len);
-                    for py in 0..N {
-                        let r0 = (py + halo - 1) * pad;
-                        let r1 = (py + halo) * pad;
-                        let r2 = (py + halo + 1) * pad;
-                        for px in 0..N {
-                            let [r, g, b, a] = if let Some(ref h_rgba) = horizon_rgba {
-                                h_rgba[py * N + px]
-                            } else {
-                                let c = px + halo;
-                                eval_shaded_relief_pixel(
-                                    [elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c]],
-                                    sr_style,
-                                )
-                            };
-                            let off = (py * N + px) * 4;
-                            if a == 0 {
-                                r_buf[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-                                g_buf[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-                                b_buf[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-                            } else {
-                                r_buf[off..off + 4].copy_from_slice(&f32::from(r).to_le_bytes());
-                                g_buf[off..off + 4].copy_from_slice(&f32::from(g).to_le_bytes());
-                                b_buf[off..off + 4].copy_from_slice(&f32::from(b).to_le_bytes());
-                            }
-                        }
-                    }
-                    Bytes::from(out)
+                    super::rgb::encode_rgb_planes(plan, style.format, |px, py, _, _| {
+                        let [r, g, b, a] = if let Some(ref rgba) = horizon_rgba {
+                            rgba[py * N + px]
+                        } else {
+                            let c = (py + halo) * pad + px + halo;
+                            eval_shaded_relief_pixel(
+                                [elev[c - pad], elev[c - 1], elev[c], elev[c + 1], elev[c + pad]],
+                                sr_style,
+                            )
+                        };
+                        if a == 0 { [f32::NAN; 3] } else { [r, g, b].map(f32::from) }
+                    })
                 }
                 _ => {
                     let total = N * N * 4;

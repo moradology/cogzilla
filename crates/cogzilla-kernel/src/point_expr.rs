@@ -110,27 +110,36 @@ fn maximum(a: f64, b: f64) -> f64 {
 }
 
 impl Node {
-    fn eval(&self, bands: &[f64]) -> f64 {
-        match self {
+    fn eval(&self, bands: &[f64]) -> Option<f64> {
+        Some(match self {
             Node::Num(v) => *v,
             // A pixel with fewer bands than the expression was parsed for has no value there.
-            Node::Band(i) => bands.get(*i).copied().unwrap_or(f64::NAN),
-            Node::Neg(a) => -a.eval(bands),
+            Node::Band(i) => return bands.get(*i).copied().filter(|v| !v.is_nan()),
+            Node::Neg(a) => -a.eval(bands)?,
             Node::Bin(op, a, b) => {
-                let (a, b) = (a.eval(bands), b.eval(bands));
+                let (a, b) = (a.eval(bands)?, b.eval(bands)?);
                 match op {
                     b'+' => a + b,
                     b'-' => a - b,
                     b'*' => a * b,
                     b'/' => a / b,
                     // numexpr's modulo takes the sign of the divisor: (-2) % 3 is 1.
-                    b'%' => a - (a / b).floor() * b,
+                    b'%' => {
+                        let r = a % b;
+                        if r == 0.0 {
+                            0.0_f64.copysign(b)
+                        } else if r.is_sign_negative() != b.is_sign_negative() {
+                            r + b
+                        } else {
+                            r
+                        }
+                    }
                     _ => a.powf(b),
                 }
             }
-            Node::Call(f, a) => f(a.eval(bands)),
-            Node::More(more) => more.eval(bands),
-        }
+            Node::Call(f, a) => f(a.eval(bands)?),
+            Node::More(more) => return more.eval(bands),
+        })
     }
 }
 
@@ -138,19 +147,16 @@ impl More {
     /// [`Node::eval`] for what goes beyond arithmetic and the first functions: worked out
     /// apart, and never folded into that loop.
     #[inline(never)]
-    fn eval(&self, bands: &[f64]) -> f64 {
-        match self {
-            More::FloorDiv(a, b) => (a.eval(bands) / b.eval(bands)).floor(),
-            More::Call2(f, a, b) => f(a.eval(bands), b.eval(bands)),
+    fn eval(&self, bands: &[f64]) -> Option<f64> {
+        Some(match self {
+            More::FloorDiv(a, b) => (a.eval(bands)? / b.eval(bands)?).floor(),
+            More::Call2(f, a, b) => f(a.eval(bands)?, b.eval(bands)?),
             More::Cmp(op, a, b) => {
-                let (a, b) = (a.eval(bands), b.eval(bands));
-                if a.is_nan() || b.is_nan() {
-                    return f64::NAN;
-                }
+                let (a, b) = (a.eval(bands)?, b.eval(bands)?);
                 f64::from(u8::from(op.eval(a, b)))
             }
             More::Predicate(pred, a) => {
-                let v = a.eval(bands);
+                let v = a.eval(bands).unwrap_or(f64::NAN);
                 let holds = match pred {
                     Predicate::Finite => v.is_finite(),
                     Predicate::Nan => v.is_nan(),
@@ -158,7 +164,7 @@ impl More {
                 };
                 f64::from(u8::from(holds))
             }
-            More::Bits(op, a, b) => match (whole(a.eval(bands)), whole(b.eval(bands))) {
+            More::Bits(op, a, b) => match (whole(a.eval(bands)?), whole(b.eval(bands)?)) {
                 (Some(a), Some(b)) => (match op {
                     BitOp::And => a & b,
                     BitOp::Or => a | b,
@@ -166,7 +172,7 @@ impl More {
                 }) as f64,
                 _ => f64::NAN,
             },
-            More::Shift(left, a, b) => match (whole(a.eval(bands)), whole(b.eval(bands))) {
+            More::Shift(left, a, b) => match (whole(a.eval(bands)?), whole(b.eval(bands)?)) {
                 (Some(a), Some(b)) if b >= 0 => {
                     if b >= 64 {
                         if *left || a >= 0 { 0.0 } else { -1.0 }
@@ -179,37 +185,37 @@ impl More {
                 _ => f64::NAN,
             },
             More::LogicalNot(a) => {
-                let v = a.eval(bands);
+                let v = a.eval(bands)?;
                 if v.is_nan() { v } else { 1.0 - v }
             }
-            More::BitNotInt(a) => whole(a.eval(bands)).map_or(f64::NAN, |v| !v as f64),
-            More::Bit(x, k) => match (whole(x.eval(bands)), whole(k.eval(bands))) {
+            More::BitNotInt(a) => whole(a.eval(bands)?).map_or(f64::NAN, |v| !v as f64),
+            More::Bit(x, k) => match (whole(x.eval(bands)?), whole(k.eval(bands)?)) {
                 (Some(x), Some(k)) if (0..32).contains(&k) => {
                     f64::from(u8::from(((x >> k) & 1) != 0))
                 }
                 _ => f64::NAN,
             },
             More::In(x, vals) => {
-                let xv = x.eval(bands);
+                let xv = x.eval(bands)?;
                 if xv.is_nan() {
                     f64::NAN
-                } else if vals.iter().any(|v| v.eval(bands) == xv) {
+                } else if vals.iter().any(|v| v.eval(bands) == Some(xv)) {
                     1.0
                 } else {
                     0.0
                 }
             }
             More::Where(c, a, b) => {
-                let c = c.eval(bands);
+                let c = c.eval(bands)?;
                 if c.is_nan() {
                     f64::NAN
                 } else if c != 0.0 {
-                    a.eval(bands)
+                    a.eval(bands)?
                 } else {
-                    b.eval(bands)
+                    b.eval(bands)?
                 }
             }
-        }
+        })
     }
 }
 
@@ -280,7 +286,7 @@ impl Program {
     /// `|denom| < 1e-12` so divide-by-zero pixels render as transparent/nodata.
     pub fn eval(&self, part: usize, bands: &[f64]) -> f64 {
         let (tree, _, reads, _) = &self.parts[part];
-        let v = tree.eval(bands);
+        let Some(v) = tree.eval(bands) else { return f64::NAN };
         if v.is_finite() {
             return v;
         }
@@ -567,6 +573,15 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         apply(expr, values, &names[..values.len().min(3)])
+    }
+
+    #[test]
+    fn large_modulo_and_arithmetic_nan_comparisons() {
+        assert_eq!(run("b1%3", &[Some(1e16)]).unwrap().0, [Some(1.0)]);
+        let expr = "where(sqrt(b1)>0,7,9);sqrt(b1)!=0";
+        assert_eq!(run(expr, &[Some(-1.0)]).unwrap().0, [Some(9.0), Some(1.0)]);
+        assert_eq!(run(expr, &[None]).unwrap().0, [None, None]);
+        assert_eq!(run("where(b1>0,7,b2)", &[Some(1.0), None]).unwrap().0, [Some(7.0)]);
     }
 
     #[test]

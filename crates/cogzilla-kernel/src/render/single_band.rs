@@ -15,7 +15,7 @@ use crate::source::BandSource;
 use super::{
     AxisTapTable, OutputFormat, ResampleMode, SCRATCH, SeparableTables, SingleBandStyle,
     SingleBlockRef, build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes,
-    encode_rgba_or_rgb_tail_wh, fast_floor_i32, for_each_pixel_in_row, plan_separable_conv_scale,
+    encode_rgba_or_rgb_tail_wh, fast_floor_i32, nearest_block_index, nearest_index, for_each_pixel_in_row, plan_separable_conv_scale,
     render_eval_fn, render_plane_single, rescale_u8, safe_rescale_denom, sample_bilinear,
     sample_cubic, sample_general_unwidened, sample_val, widened_plane,
     widened_plane_separable_into_with_tables,
@@ -103,7 +103,7 @@ impl<const N: usize> SeparableNearestPlan<N> {
             let (gx, lx) = if !CLEAN && !u[px].is_finite() {
                 (u32::MAX, 0)
             } else {
-                let x = fast_floor_i32(u[px] + 0.5).0;
+                let x = nearest_index(u[px]);
                 if !CLEAN && (x < 0 || x >= ifd_w) {
                     (u32::MAX, 0)
                 } else {
@@ -142,7 +142,7 @@ impl<const N: usize> SeparableNearestPlan<N> {
             out.fill(f32::NAN);
             return;
         }
-        let y = fast_floor_i32(vy + 0.5).0;
+        let y = nearest_index(vy);
         if !CLEAN && (y < 0 || y >= src.ifd_h()) {
             out.fill(f32::NAN);
             return;
@@ -1003,7 +1003,7 @@ pub(super) fn render_single_specialized<const N: usize, const BILINEAR: bool, co
         {
             let x_idx = blk.precompute_nearest_x(u);
             let max_y = (blk.height() as i32 - 1).max(0);
-            let br_f = blk.base_row() as f32;
+            let br = blk.base_row();
             match style.format {
                 OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
                     return encode_single_band_raw_rows::<N>(|py, row_f32| {
@@ -1018,7 +1018,7 @@ pub(super) fn render_single_specialized<const N: usize, const BILINEAR: bool, co
                         let mut guard = cell.borrow_mut();
                         let sc = &mut *guard;
                         let y_row = |py: usize| -> usize {
-                            fast_floor_i32(v[py] + 0.5 - br_f).0.clamp(0, max_y) as usize
+                            nearest_block_index(v[py], br, max_y)
                         };
                         match blk {
                             SingleBlockRef::F32(flat, _, _, row_stride) => {
