@@ -2,11 +2,11 @@
 
 use bytes::Bytes;
 use cogzilla_tiler::zarr::{parse_dims_ext, split_bbox_ext};
-use cogzilla_tiler::deps::zarr::ZarrError;
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 
+use crate::engine::EngineError;
 use crate::http::parsing::percent_decode;
 use super::metadata::{
     handle_bounds, handle_dataset_coordinate, handle_dataset_dict, handle_dataset_dimensions,
@@ -17,17 +17,28 @@ use super::query::ZarrQuery;
 use super::render::{ZarrTileReq, handle_bbox, handle_get_contours, handle_point, handle_preview, handle_tile};
 use super::stats::{handle_post_feature, handle_post_points, handle_post_profile, handle_statistics};
 use super::timeseries::{handle_get_timeseries_point, handle_post_timeseries};
-use super::{record_zarr_cap_refusal, zarr_error_to_response_with_caches};
+use super::record_zarr_cap_refusal;
+
+fn record_engine_zarr_cap_refusal(
+    caches: &cogzilla_tiler::zarr::ZarrCaches,
+    err: &EngineError,
+) {
+    match err {
+        EngineError::Zarr(z) => record_zarr_cap_refusal(caches, z),
+        EngineError::Shared(inner) => record_engine_zarr_cap_refusal(caches, inner),
+        _ => {}
+    }
+}
 
 fn finish_engine_resp(
     caches: &cogzilla_tiler::zarr::ZarrCaches,
-    res: Result<super::super::Resp, crate::engine::EngineError>,
+    res: Result<super::super::Resp, EngineError>,
 ) -> super::super::Resp {
     res.unwrap_or_else(|e| {
-        if let crate::engine::EngineError::Zarr(ref z) = e {
-            record_zarr_cap_refusal(caches, z);
-        }
-        crate::http::responses::error_to_http_response(&e)
+        record_engine_zarr_cap_refusal(caches, &e);
+        let mut resp = crate::http::responses::error_to_http_response(&e);
+        super::super::html::append_vary_accept(resp.headers_mut());
+        resp
     })
 }
 
@@ -66,7 +77,7 @@ where
     let caches = &engine.tiler.zarr_caches;
     let q = ZarrQuery::from_parts(pq, zp);
     if let Err(err) = q.validate_resample() {
-        return zarr_error_to_response_with_caches(caches, &err).map(super::super::RespBody::Full);
+        return finish_engine_resp(caches, Err(err.into()));
     }
 
     if (method == Method::GET || method == Method::POST) && sub == ["statistics"] {
@@ -88,34 +99,34 @@ where
         return finish_engine_resp(caches, r);
     }
 
-    let result: Result<Response<Full<Bytes>>, ZarrError> = match (method, sub) {
-        (Method::GET, ["info"]) => handle_info(engine, &q, false).await,
-        (Method::GET, ["info.geojson"]) => handle_info(engine, &q, true).await,
-        (Method::GET, ["bounds"]) => handle_bounds(engine, &q).await,
-        (Method::GET, ["validate"]) => handle_validate(engine, &q).await,
+    let result: Result<Response<Full<Bytes>>, EngineError> = match (method, sub) {
+        (Method::GET, ["info"]) => handle_info(engine, &q, false).await.map_err(Into::into),
+        (Method::GET, ["info.geojson"]) => handle_info(engine, &q, true).await.map_err(Into::into),
+        (Method::GET, ["bounds"]) => handle_bounds(engine, &q).await.map_err(Into::into),
+        (Method::GET, ["validate"]) => handle_validate(engine, &q).await.map_err(Into::into),
         (Method::GET, ["dataset"]) | (Method::GET, ["dataset", "keys"]) => {
-            handle_dataset_keys(engine, &q).await
+            handle_dataset_keys(engine, &q).await.map_err(Into::into)
         }
-        (Method::GET, ["dataset", "dict"]) => handle_dataset_dict(engine, &q).await,
-        (Method::GET, ["dataset", "dimensions"]) => handle_dataset_dimensions(engine, &q).await,
+        (Method::GET, ["dataset", "dict"]) => handle_dataset_dict(engine, &q).await.map_err(Into::into),
+        (Method::GET, ["dataset", "dimensions"]) => handle_dataset_dimensions(engine, &q).await.map_err(Into::into),
         (Method::GET, ["dataset", "coordinates", name]) => {
-            handle_dataset_coordinate(engine, &q, &percent_decode(name)).await
+            handle_dataset_coordinate(engine, &q, &percent_decode(name)).await.map_err(Into::into)
         }
-        (Method::GET, ["tiles"]) => handle_tileset_list(engine, &q, host, raw_query).await,
-        (Method::GET, ["tiles", tms]) => handle_tileset(engine, &q, tms, host, raw_query).await,
+        (Method::GET, ["tiles"]) => handle_tileset_list(engine, &q, host, raw_query).await.map_err(Into::into),
+        (Method::GET, ["tiles", tms]) => handle_tileset(engine, &q, tms, host, raw_query).await.map_err(Into::into),
         (Method::GET, ["tilejson.json"]) => {
-            handle_tilejson(engine, &q, "WebMercatorQuad", host, raw_query).await
+            handle_tilejson(engine, &q, "WebMercatorQuad", host, raw_query).await.map_err(Into::into)
         }
         (Method::GET, [tms, "tilejson.json"]) => {
-            handle_tilejson(engine, &q, tms, host, raw_query).await
+            handle_tilejson(engine, &q, tms, host, raw_query).await.map_err(Into::into)
         }
-        (Method::GET, ["map.html"]) => handle_map_html("WebMercatorQuad", host, raw_query),
-        (Method::GET, [tms, "map.html"]) => handle_map_html(tms, host, raw_query),
+        (Method::GET, ["map.html"]) => handle_map_html("WebMercatorQuad", host, raw_query).map_err(Into::into),
+        (Method::GET, [tms, "map.html"]) => handle_map_html(tms, host, raw_query).map_err(Into::into),
         (Method::GET, ["WMTSCapabilities.xml"]) => {
-            handle_wmts(engine, &q, "WebMercatorQuad", host, raw_query).await
+            handle_wmts(engine, &q, "WebMercatorQuad", host, raw_query).await.map_err(Into::into)
         }
         (Method::GET, [tms, "WMTSCapabilities.xml"]) => {
-            handle_wmts(engine, &q, tms, host, raw_query).await
+            handle_wmts(engine, &q, tms, host, raw_query).await.map_err(Into::into)
         }
         (Method::GET, ["tiles", tms, zs, xs, ys]) => {
             handle_tile(engine, &q, &ZarrTileReq { path, tms_id: tms, zs, xs, ys, raw_query, if_none_match }).await
@@ -123,7 +134,7 @@ where
         (Method::GET, ["tiles", zs, xs, ys]) => {
             handle_tile(engine, &q, &ZarrTileReq { path, tms_id: "WebMercatorQuad", zs, xs, ys, raw_query, if_none_match }).await
         }
-        (Method::GET, ["point", coords]) => handle_point(engine, &q, &percent_decode(coords)).await,
+        (Method::GET, ["point", coords]) => handle_point(engine, &q, &percent_decode(coords)).await.map_err(Into::into),
         (Method::GET, ["preview"]) => {
             handle_preview(engine, &q, None, None, raw_query, if_none_match).await
         }
@@ -132,7 +143,7 @@ where
         }
         (Method::GET, ["preview", dims_seg]) => match parse_dims_ext(dims_seg) {
             Ok((dims, ext)) => handle_preview(engine, &q, Some(dims), ext, raw_query, if_none_match).await,
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         },
         (Method::GET, ["bbox", bbox_seg]) => {
             let (bbox_str, ext) = split_bbox_ext(&percent_decode(bbox_seg));
@@ -142,7 +153,7 @@ where
             Ok((dims, ext)) => {
                 handle_bbox(engine, &q, &percent_decode(bbox_seg), Some(dims), ext, raw_query, if_none_match).await
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         },
         (Method::GET, ["contours"]) => handle_get_contours(engine, &q, raw_query, if_none_match).await,
         (Method::POST, ["points"]) => {
@@ -163,7 +174,7 @@ where
             Ok((dims, ext)) => {
                 handle_post_feature(engine, &q, Some(dims), ext, post_body.unwrap_or_default()).await
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         },
         _ => {
             let mut resp = Response::new(super::super::RespBody::Full(Full::new(Bytes::from(
@@ -178,10 +189,7 @@ where
         }
     };
 
-    match result {
-        Ok(resp) => resp.map(super::super::RespBody::Full),
-        Err(err) => zarr_error_to_response_with_caches(caches, &err).map(super::super::RespBody::Full),
-    }
+    finish_engine_resp(caches, result.map(|resp| resp.map(super::super::RespBody::Full)))
     });
     fut.await
 }
@@ -190,6 +198,7 @@ where
 mod tests {
     use super::*;
     use crate::engine::{EngineError, TileEngine};
+    use cogzilla_tiler::deps::zarr::ZarrError;
     use crate::http::query::{FamilyParams, parse_zarr_request};
     use crate::http::{RequestCtx, RespBody, handle_request};
     use http_body_util::BodyExt;
@@ -276,6 +285,29 @@ mod tests {
         let err_r = finish_engine_resp(caches, Err(cap_err));
         assert_eq!(err_r.status(), StatusCode::BAD_REQUEST);
         assert_eq!(caches.metrics.cap_refusals.load(Ordering::Relaxed), before + 1);
+
+        let shared_cap = EngineError::Shared(Arc::new(EngineError::Zarr(ZarrError::CapExceeded {
+            kind: "chunks",
+            computed: 100,
+            cap: 10,
+        })));
+        assert_eq!(finish_engine_resp(caches, Err(shared_cap)).status(), StatusCode::BAD_REQUEST);
+        assert_eq!(caches.metrics.cap_refusals.load(Ordering::Relaxed), before + 2);
+
+        let busy = || cogzilla_tiler::deps::raster::WorkError::Busy {
+            needed: 128,
+            available: 64,
+            limit: 256,
+        };
+        for err in [
+            EngineError::Zarr(ZarrError::Work(busy())),
+            EngineError::Shared(Arc::new(EngineError::Zarr(ZarrError::Work(busy())))),
+            EngineError::Work(busy()),
+        ] {
+            let r = finish_engine_resp(caches, Err(err));
+            assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(r.headers().get(hyper::header::RETRY_AFTER).unwrap(), "1");
+        }
     }
 
     #[tokio::test]

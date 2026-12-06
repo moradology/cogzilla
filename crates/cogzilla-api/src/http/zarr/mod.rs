@@ -207,14 +207,6 @@ pub(super) fn record_zarr_cap_refusal(caches: &ZarrCaches, err: &ZarrError) {
     }
 }
 
-pub(super) fn zarr_error_to_response_with_caches(
-    caches: &ZarrCaches,
-    err: &ZarrError,
-) -> Response<Full<Bytes>> {
-    record_zarr_cap_refusal(caches, err);
-    zarr_error_to_response(err)
-}
-
 pub(super) fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
     let detail = redact_zarr_error_detail(err);
     let body = serde_json::to_vec(&json!({ "detail": detail })).unwrap_or_default();
@@ -312,14 +304,13 @@ mod tests_mod {
         );
         assert_eq!(zarr_stats_json(&caches)["cap_refusals"], json!(1));
 
-        let resp = zarr_error_to_response_with_caches(
-            &caches,
-            &ZarrError::ChunkTooLarge {
-                chunk_key: "https://user:secret@data.example/store.zarr/c/0/0?X-Amz-Signature=deadbeef#frag".into(),
-                bytes: 20_000_000,
-                cap: 8_000_000,
-            },
-        );
+        let chunk_err = ZarrError::ChunkTooLarge {
+            chunk_key: "https://user:secret@data.example/store.zarr/c/0/0?X-Amz-Signature=deadbeef#frag".into(),
+            bytes: 20_000_000,
+            cap: 8_000_000,
+        };
+        record_zarr_cap_refusal(&caches, &chunk_err);
+        let resp = zarr_error_to_response(&chunk_err);
         assert_eq!(zarr_stats_json(&caches)["cap_refusals"], json!(2));
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(

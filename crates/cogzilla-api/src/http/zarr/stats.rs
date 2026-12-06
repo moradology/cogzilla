@@ -8,7 +8,7 @@ use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::DatasetReader;
 use cogzilla_tiler::zarr::{
     ZarrBandSelection, compile_zarr_pointwise_expressions, resolve_zarr_feature_bounds,
-    resolve_zarr_profile_target, wrap_feature_statistics,
+    resolve_zarr_profile_target,
 };
 use cogzilla_tiler::deps::zarr::ZarrError;
 use http_body_util::Full;
@@ -107,13 +107,13 @@ pub(super) async fn handle_statistics(
 
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
 
+    let runner = ZarrMaskRunner {
+        reader: Arc::clone(&reader),
+        q: q.clone(),
+        bands: Arc::clone(&bands),
+    };
     if let Some(zones_url) = q.common.zones_url.as_deref() {
         let ds_bounds = reader.info().bounds_wgs84;
-        let runner = ZarrMaskRunner {
-            reader: Arc::clone(&reader),
-            q: q.clone(),
-            bands: Arc::clone(&bands),
-        };
         return super::super::statistics::execute_zones_statistics(
             engine, &q.common, zones_url, coord_crs_model.as_ref(), Some(ds_bounds), ndjson,
             move |mask, _| {
@@ -124,43 +124,19 @@ pub(super) async fn handle_statistics(
         .await;
     }
 
-    let mut geojson = crate::http::request_helpers::parse_bounded_geojson(&body_bytes)?;
-    if geojson.get("type").and_then(Value::as_str) == Some("FeatureCollection") {
-        let runner = ZarrMaskRunner {
-            reader: Arc::clone(&reader),
-            q: q.clone(),
-            bands: Arc::clone(&bands),
-        };
-        crate::http::request_helpers::run_feature_collection_stats(
-            &mut geojson,
-            coord_crs_model.as_ref(),
-            move |mask, _| {
-                let r = runner.clone();
-                async move { Ok((r.run(mask).await?, ())) }
-            },
-        )
-        .await?;
-        return Ok(super::super::statistics::format_statistics_response(
-            geojson, q.common.return_geometry, ndjson, None,
-        ));
-    }
-
-    let (mask, _) = crate::http::request_helpers::parse_feature_mask_or_null(&geojson, coord_crs_model.as_ref())?;
-    let stats = reader
-        .mask_statistics_bands_json(
-            &mask,
-            q.area_weighted,
-            q.common.unscale,
-            q.common.nodata,
-            opts,
-            true,
-            &bands,
-            q.common.expr_raw.as_deref(),
-        )
-        .await?;
-    Ok(super::super::statistics::format_statistics_response(
-        wrap_feature_statistics(geojson, stats), q.common.return_geometry, ndjson, None,
-    ))
+    let compute_for_mask = Arc::new(move |mask: Arc<PolygonMask>, _: [f64; 4]| {
+        let r = runner.clone();
+        async move { Ok((r.run(mask).await?, Vec::new())) }
+    });
+    super::super::statistics::dispatch_geojson_stats(
+        &body_bytes,
+        coord_crs_model.as_ref(),
+        q.common.return_geometry,
+        ndjson,
+        false,
+        compute_for_mask,
+    )
+    .await
 }
 
 pub(super) async fn handle_post_points(
@@ -278,12 +254,11 @@ pub(super) async fn handle_post_feature(
     dims: Option<(u32, u32)>,
     ext: Option<&str>,
     body: Bytes,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
+) -> Result<Response<Full<Bytes>>, EngineError> {
     q.validate_single_band_bidx()?;
-    let geojson: Value = serde_json::from_slice(&body)?;
+    let geojson: Value = serde_json::from_slice(&body).map_err(ZarrError::from)?;
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
-    let (mask, wgs_bbox) = PolygonMask::from_geojson_in_crs(&geojson, coord_crs_model.as_ref())
-        .map_err(|e| super::render::tiler_err_to_zarr_err(e.into()))?;
+    let (mask, wgs_bbox) = PolygonMask::from_geojson_in_crs(&geojson, coord_crs_model.as_ref())?;
     let _spec = zarr_render_spec_from_query(q)?;
     let (fmt, content_type) = parse_output_format(ext, q)?;
     let reader = open_zarr_reader(engine, q, true, false).await?;
@@ -369,7 +344,7 @@ mod tests {
         let err_multi = handle_post_feature(&engine, &q_multi, None, Some("png"), Bytes::from_static(b"{}"))
             .await
             .unwrap_err();
-        assert!(matches!(err_multi, ZarrError::InvalidSelection { .. }));
+        assert!(matches!(err_multi, EngineError::Zarr(ZarrError::InvalidSelection { .. })));
 
         let q_plain = parse_zarr_q("url=file:///nonexistent.zarr");
         assert!(handle_post_feature(&engine, &q_plain, None, Some("png"), Bytes::from_static(b"not-json")).await.is_err());
@@ -385,7 +360,7 @@ mod tests {
         let err_crs = handle_post_feature(&engine, &q_bad_crs, None, Some("png"), poly)
             .await
             .unwrap_err();
-        assert!(matches!(err_crs, ZarrError::UnsupportedCrs { .. }));
+        assert!(matches!(err_crs, EngineError::Zarr(ZarrError::UnsupportedCrs { .. })));
     }
 
     #[tokio::test]

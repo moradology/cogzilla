@@ -19,7 +19,7 @@ use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonla
 use crate::http::ogc::{FinalizeOutputSpec, OgcTilesetParams, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, effective_bbox_max_size, finalize_prepared_render_style, reads_type, resolve_geotiff_nodata, utc_now_rfc3339};
 use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_wxh_ext, parse_y_scale_ext, percent_decode, project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_query_urls, open_query_urls_exact, parse_feature_mask_or_null, plain_resp, read_limited_body, resolve_custom_lut, run_feature_collection_stats};
+use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_query_urls, open_query_urls_exact, plain_resp, read_limited_body, resolve_custom_lut};
 use crate::http::responses::{TileGeoOpts, attach_geo_headers, attach_tile_geo_headers_opts, error_to_http_response, to_http_response, to_http_response_cached};
 use crate::http::stac::helpers::resolve_bbox_dst_crs;
 use crate::http::wms::handle_cog_wms;
@@ -906,33 +906,18 @@ where
     }
 
     let stats_opts = build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?;
-    let mut geojson = super::request_helpers::parse_bounded_geojson(&body_bytes)?;
-    if geojson.get("type").and_then(|v| v.as_str()) == Some("FeatureCollection") {
-        let fc_crs = match pq.coord_crs.as_ref() { Some(c) => Some(c.clone()), None => crate::stats::extract_geojson_crs(&geojson)? };
-        let (eng_c, cog_c, opts_c, ortho_c) = (Arc::clone(engine), cogs[0].clone(), stats_opts.clone(), ortho.clone());
-        let (max_size, unscale, nodata) = (pq.max_size, pq.unscale, effective_nodata_override(&cogs, pq.nodata));
-        run_feature_collection_stats(&mut geojson, fc_crs.as_ref(), move |mask, _| {
-            let (eng_c, cog_c, opts_c, ortho_c) = (Arc::clone(&eng_c), cog_c.clone(), opts_c.clone(), ortho_c.clone());
-            async move {
-                Ok((compute_statistics_with_options_and_ortho(&eng_c.tiler, &cog_c, max_size, Some(&mask), unscale, nodata, &opts_c, &ortho_c).await?, ()))
-            }
-        }).await?;
-        Ok(super::statistics::format_statistics_response(geojson, pq.return_geometry, ndjson, None))
-    } else {
-        let (mask, _) = parse_feature_mask_or_null(&geojson, pq.coord_crs.as_ref())?;
-        let stats = compute_statistics_with_options_and_ortho(&engine.tiler, &cogs[0], pq.max_size, Some(&mask), pq.unscale, effective_nodata_override(&cogs, pq.nodata), &stats_opts, &ortho).await?;
-        let feat = if geojson.get("type").and_then(|v| v.as_str()) == Some("Feature") {
-            if let Some(props) = geojson.get_mut("properties").and_then(|v| v.as_object_mut()) {
-                props.insert("statistics".into(), stats);
-            } else if let Some(obj) = geojson.as_object_mut() {
-                obj.insert("properties".into(), serde_json::json!({ "statistics": stats }));
-            }
-            geojson
-        } else {
-            serde_json::json!({ "type": "Feature", "geometry": geojson, "properties": { "statistics": stats } })
-        };
-        Ok(super::statistics::format_statistics_response(feat, pq.return_geometry, ndjson, None))
-    }
+    let (eng_c, cog_c, opts_c, ortho_c) = (Arc::clone(engine), cogs[0].clone(), stats_opts, ortho);
+    let (max_size, unscale, nodata) = (pq.max_size, pq.unscale, effective_nodata_override(&cogs, pq.nodata));
+    let compute_for_mask = Arc::new(move |mask: Arc<crate::stats::PolygonMask>, _: [f64; 4]| {
+        let (eng_c, cog_c, opts_c, ortho_c) = (Arc::clone(&eng_c), cog_c.clone(), opts_c.clone(), ortho_c.clone());
+        async move {
+            Ok((compute_statistics_with_options_and_ortho(&eng_c.tiler, &cog_c, max_size, Some(&mask), unscale, nodata, &opts_c, &ortho_c).await?, Vec::new()))
+        }
+    });
+    super::statistics::dispatch_geojson_stats(
+        &body_bytes, pq.coord_crs.as_ref(), pq.return_geometry, ndjson, false, compute_for_mask,
+    )
+    .await
 }
 
 #[cfg(test)]

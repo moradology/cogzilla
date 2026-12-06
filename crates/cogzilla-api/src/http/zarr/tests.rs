@@ -664,10 +664,8 @@ fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
     for (mk, expected, label) in cases {
         let direct = classify_zarr_error(&mk()).status();
         let via_tiler = crate::http::responses::error_to_http_response(&zarr_err_to_tiler_err(mk())).status();
-        let roundtrip = classify_zarr_error(&super::render::tiler_err_to_zarr_err(zarr_err_to_tiler_err(mk()))).status();
         assert_eq!(direct, expected, "{label}: classify_zarr_error mismatch");
         assert_eq!(via_tiler, expected, "{label}: zarr_err_to_tiler_err -> error_to_http_response mismatch");
-        assert_eq!(roundtrip, expected, "{label}: tiler_err_to_zarr_err roundtrip mismatch");
     }
 
     // SourceChanged intentionally differs between direct Zarr (500 + Vary: Accept, no retry header)
@@ -693,13 +691,13 @@ fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
 }
 
 #[test]
-fn issue_937_tiler_err_to_zarr_err_preserves_upstream_and_not_implemented_statuses() {
+fn issue_937_tiler_err_preserves_upstream_and_not_implemented_statuses() {
     use cogzilla_tiler::deps::io::IoError;
     use cogzilla_tiler::TilerError;
 
     let cases: Vec<(TilerError, StatusCode, &str)> = vec![
         (TilerError::BadGateway("upstream 502".into()), StatusCode::BAD_GATEWAY, "BadGateway"),
-        (TilerError::RequestTimeout("upstream timed out".into()), StatusCode::GATEWAY_TIMEOUT, "RequestTimeout"),
+        (TilerError::RequestTimeout("upstream timed out".into()), StatusCode::REQUEST_TIMEOUT, "RequestTimeout"),
         (TilerError::NotImplemented("unsupported codec".into()), StatusCode::NOT_IMPLEMENTED, "NotImplemented"),
         (TilerError::NotFound("missing".into()), StatusCode::NOT_FOUND, "NotFound"),
         (TilerError::Io(IoError::Forbidden("ssrf".into())), StatusCode::FORBIDDEN, "Io(Forbidden)"),
@@ -719,12 +717,8 @@ fn issue_937_tiler_err_to_zarr_err_preserves_upstream_and_not_implemented_status
     ];
 
     for (err, expected, label) in cases {
-        let zarr_err = super::render::tiler_err_to_zarr_err(err);
-        assert_eq!(
-            classify_zarr_error(&zarr_err).status(),
-            expected,
-            "{label}: tiler_err_to_zarr_err collapsed status into {zarr_err:?}"
-        );
+        let resp = crate::http::responses::error_to_http_response(&err);
+        assert_eq!(resp.status(), expected, "{label}: unexpected HTTP status");
     }
 }
 
