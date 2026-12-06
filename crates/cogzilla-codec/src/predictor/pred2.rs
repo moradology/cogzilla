@@ -1552,53 +1552,57 @@ unsafe fn diff_u8_stride3_avx2(row: &mut [u8]) {
     }
 }
 
-#[inline(always)]
-fn diff_u8_backward_scalar(row: &mut [u8], stride: usize) {
-    for i in (stride..row.len()).rev() {
-        row[i] = row[i].wrapping_sub(row[i - stride]);
-    }
+trait DiffInt<const B: usize>: Copy {
+    fn from_le(bytes: [u8; B]) -> Self;
+    fn to_le(self) -> [u8; B];
+    fn wrapping_sub(self, rhs: Self) -> Self;
 }
 
-#[inline(always)]
-fn diff_u16_backward_scalar(row: &mut [u8], stride: usize) {
-    let samples = row.len() / 2;
-    for i in (stride..samples).rev() {
-        let off = i * 2;
-        let prev_off = (i - stride) * 2;
-        let a = u16::from_le_bytes([row[off], row[off + 1]]);
-        let b = u16::from_le_bytes([row[prev_off], row[prev_off + 1]]);
-        let d = a.wrapping_sub(b).to_le_bytes();
-        row[off] = d[0];
-        row[off + 1] = d[1];
-    }
+macro_rules! impl_diff_int {
+    ($($t:ty : $b:literal),+ $(,)?) => {
+        $(
+            impl DiffInt<$b> for $t {
+                #[inline(always)]
+                fn from_le(bytes: [u8; $b]) -> Self { <$t>::from_le_bytes(bytes) }
+                #[inline(always)]
+                fn to_le(self) -> [u8; $b] { self.to_le_bytes() }
+                #[inline(always)]
+                fn wrapping_sub(self, rhs: Self) -> Self { <$t>::wrapping_sub(self, rhs) }
+            }
+        )+
+    };
 }
 
-#[inline(always)]
-fn diff_u32_backward_scalar(row: &mut [u8], stride: usize) {
-    let samples = row.len() / 4;
-    for i in (stride..samples).rev() {
-        let off = i * 4;
-        let prev_off = (i - stride) * 4;
-        let a = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
-        let b = u32::from_le_bytes([
-            row[prev_off],
-            row[prev_off + 1],
-            row[prev_off + 2],
-            row[prev_off + 3],
-        ]);
-        let d = a.wrapping_sub(b).to_le_bytes();
-        row[off..off + 4].copy_from_slice(&d);
-    }
-}
+impl_diff_int!(u8: 1, u16: 2, u32: 4, u64: 8);
 
 #[inline(always)]
-fn diff_u64_backward_scalar(row: &mut [u8], stride: usize) {
-    let (chunks, _) = row.as_chunks_mut::<8>();
+fn diff_backward_scalar<T: DiffInt<B>, const B: usize>(row: &mut [u8], stride: usize) {
+    const { assert!(B == 1 || B == 2 || B == 4 || B == 8) };
+    let (chunks, _) = row.as_chunks_mut::<B>();
     for i in (stride..chunks.len()).rev() {
-        let a = u64::from_le_bytes(chunks[i]);
-        let b = u64::from_le_bytes(chunks[i - stride]);
-        chunks[i] = a.wrapping_sub(b).to_le_bytes();
+        let a = T::from_le(chunks[i]);
+        let b = T::from_le(chunks[i - stride]);
+        chunks[i] = a.wrapping_sub(b).to_le();
     }
+}
+
+#[inline(always)]
+fn dispatch_diff_stride1<T: DiffInt<B>, const B: usize>(row: &mut [u8], _has_avx2: bool) {
+    const { assert!(B == 1 || B == 2 || B == 4 || B == 8) };
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is mandatory on `aarch64`.
+    unsafe {
+        diff_stride1_simd::<B>(row);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if _has_avx2 {
+        // SAFETY: AVX2 availability verified by caller.
+        unsafe { diff_stride1_simd::<B>(row) };
+    } else {
+        diff_backward_scalar::<T, B>(row, 1);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    diff_backward_scalar::<T, B>(row, 1);
 }
 
 /// Apply TIFF Predictor 2 (horizontal sample-width wrapping differencing, little-endian)
@@ -1631,84 +1635,36 @@ pub fn encode_predictor2_le(
 
     #[cfg(target_arch = "x86_64")]
     let has_avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_avx2 = false;
 
     for y in 0..tile_h as usize {
         let row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
         match (bytes_per_sample, bands_in_tile) {
-            (1, 1) => {
-                #[cfg(target_arch = "aarch64")]
-                // SAFETY: NEON is mandatory on `aarch64`.
-                unsafe { diff_stride1_simd::<1>(row); }
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2 {
-                    // SAFETY: AVX2 availability verified above.
-                    unsafe { diff_stride1_simd::<1>(row) };
-                } else {
-                    diff_u8_backward_scalar(row, 1);
-                }
-                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                diff_u8_backward_scalar(row, 1);
-            }
+            (1, 1) => dispatch_diff_stride1::<u8, 1>(row, has_avx2),
             (1, 3) => {
                 #[cfg(target_arch = "aarch64")]
                 // SAFETY: NEON is mandatory on `aarch64`.
-                unsafe { diff_u8_stride3_neon(row); }
+                unsafe {
+                    diff_u8_stride3_neon(row);
+                }
                 #[cfg(target_arch = "x86_64")]
                 if has_avx2 {
                     // SAFETY: AVX2 availability verified above.
                     unsafe { diff_u8_stride3_avx2(row) };
                 } else {
-                    diff_u8_backward_scalar(row, 3);
+                    diff_backward_scalar::<u8, 1>(row, 3);
                 }
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                diff_u8_backward_scalar(row, 3);
+                diff_backward_scalar::<u8, 1>(row, 3);
             }
-            (1, s) => diff_u8_backward_scalar(row, s),
-            (2, 1) => {
-                #[cfg(target_arch = "aarch64")]
-                // SAFETY: NEON is mandatory on `aarch64`.
-                unsafe { diff_stride1_simd::<2>(row); }
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2 {
-                    // SAFETY: AVX2 availability verified above.
-                    unsafe { diff_stride1_simd::<2>(row) };
-                } else {
-                    diff_u16_backward_scalar(row, 1);
-                }
-                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                diff_u16_backward_scalar(row, 1);
-            }
-            (2, s) => diff_u16_backward_scalar(row, s),
-            (4, 1) => {
-                #[cfg(target_arch = "aarch64")]
-                // SAFETY: NEON is mandatory on `aarch64`.
-                unsafe { diff_stride1_simd::<4>(row); }
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2 {
-                    // SAFETY: AVX2 availability verified above.
-                    unsafe { diff_stride1_simd::<4>(row) };
-                } else {
-                    diff_u32_backward_scalar(row, 1);
-                }
-                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                diff_u32_backward_scalar(row, 1);
-            }
-            (4, s) => diff_u32_backward_scalar(row, s),
-            (8, 1) => {
-                #[cfg(target_arch = "aarch64")]
-                // SAFETY: NEON is mandatory on `aarch64`.
-                unsafe { diff_stride1_simd::<8>(row); }
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2 {
-                    // SAFETY: AVX2 availability verified above.
-                    unsafe { diff_stride1_simd::<8>(row) };
-                } else {
-                    diff_u64_backward_scalar(row, 1);
-                }
-                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                diff_u64_backward_scalar(row, 1);
-            }
-            (8, s) => diff_u64_backward_scalar(row, s),
+            (1, s) => diff_backward_scalar::<u8, 1>(row, s),
+            (2, 1) => dispatch_diff_stride1::<u16, 2>(row, has_avx2),
+            (2, s) => diff_backward_scalar::<u16, 2>(row, s),
+            (4, 1) => dispatch_diff_stride1::<u32, 4>(row, has_avx2),
+            (4, s) => diff_backward_scalar::<u32, 4>(row, s),
+            (8, 1) => dispatch_diff_stride1::<u64, 8>(row, has_avx2),
+            (8, s) => diff_backward_scalar::<u64, 8>(row, s),
             _ => unreachable!(),
         }
     }
@@ -1845,7 +1801,7 @@ mod tests {
                 .collect();
             let mut scalar = input.clone();
             let mut simd = input;
-            diff_u8_backward_scalar(&mut scalar, 1);
+            diff_backward_scalar::<u8, 1>(&mut scalar, 1);
             // SAFETY: NEON is mandatory on `aarch64`.
             unsafe { diff_stride1_simd::<1>(&mut simd) };
             assert_eq!(simd, scalar, "diff_stride1_simd::<1> neon len={len}");
@@ -1857,7 +1813,7 @@ mod tests {
                 .collect();
             let mut scalar = input.clone();
             let mut simd = input;
-            diff_u8_backward_scalar(&mut scalar, 3);
+            diff_backward_scalar::<u8, 1>(&mut scalar, 3);
             // SAFETY: NEON is mandatory on `aarch64`.
             unsafe { diff_u8_stride3_neon(&mut simd) };
             assert_eq!(simd, scalar, "diff_u8_stride3_neon w={w}");
@@ -1869,7 +1825,7 @@ mod tests {
                 .collect();
             let mut scalar = input.clone();
             let mut simd = input;
-            diff_u16_backward_scalar(&mut scalar, 1);
+            diff_backward_scalar::<u16, 2>(&mut scalar, 1);
             // SAFETY: NEON is mandatory on `aarch64`.
             unsafe { diff_stride1_simd::<2>(&mut simd) };
             assert_eq!(simd, scalar, "diff_stride1_simd::<2> neon samples={samples}");
@@ -1881,7 +1837,7 @@ mod tests {
                 .collect();
             let mut scalar = input.clone();
             let mut simd = input;
-            diff_u32_backward_scalar(&mut scalar, 1);
+            diff_backward_scalar::<u32, 4>(&mut scalar, 1);
             // SAFETY: NEON is mandatory on `aarch64`.
             unsafe { diff_stride1_simd::<4>(&mut simd) };
             assert_eq!(simd, scalar, "diff_stride1_simd::<4> neon samples={samples}");
@@ -1893,7 +1849,7 @@ mod tests {
                 .collect();
             let mut scalar = input.clone();
             let mut simd = input;
-            diff_u64_backward_scalar(&mut scalar, 1);
+            diff_backward_scalar::<u64, 8>(&mut scalar, 1);
             // SAFETY: NEON is mandatory on `aarch64`.
             unsafe { diff_stride1_simd::<8>(&mut simd) };
             assert_eq!(simd, scalar, "diff_stride1_simd::<8> neon samples={samples}");
@@ -1912,7 +1868,7 @@ mod tests {
                 .collect();
             let mut scalar = input.clone();
             let mut simd = input;
-            diff_u8_backward_scalar(&mut scalar, 1);
+            diff_backward_scalar::<u8, 1>(&mut scalar, 1);
             // SAFETY: AVX2 availability verified above.
             unsafe { diff_stride1_simd::<1>(&mut simd) };
             assert_eq!(simd, scalar, "diff_stride1_simd::<1> avx2 len={len}");
@@ -1924,7 +1880,7 @@ mod tests {
                 .collect();
             let mut scalar = input.clone();
             let mut simd = input;
-            diff_u8_backward_scalar(&mut scalar, 3);
+            diff_backward_scalar::<u8, 1>(&mut scalar, 3);
             // SAFETY: AVX2 availability verified above.
             unsafe { diff_u8_stride3_avx2(&mut simd) };
             assert_eq!(simd, scalar, "diff_u8_stride3_avx2 w={w}");
@@ -1936,7 +1892,7 @@ mod tests {
                 .collect();
             let mut scalar = input.clone();
             let mut simd = input;
-            diff_u16_backward_scalar(&mut scalar, 1);
+            diff_backward_scalar::<u16, 2>(&mut scalar, 1);
             // SAFETY: AVX2 availability verified above.
             unsafe { diff_stride1_simd::<2>(&mut simd) };
             assert_eq!(simd, scalar, "diff_stride1_simd::<2> avx2 samples={samples}");
@@ -1948,7 +1904,7 @@ mod tests {
                 .collect();
             let mut scalar = input.clone();
             let mut simd = input;
-            diff_u32_backward_scalar(&mut scalar, 1);
+            diff_backward_scalar::<u32, 4>(&mut scalar, 1);
             // SAFETY: AVX2 availability verified above.
             unsafe { diff_stride1_simd::<4>(&mut simd) };
             assert_eq!(simd, scalar, "diff_stride1_simd::<4> avx2 samples={samples}");
@@ -1960,7 +1916,7 @@ mod tests {
                 .collect();
             let mut scalar = input.clone();
             let mut simd = input;
-            diff_u64_backward_scalar(&mut scalar, 1);
+            diff_backward_scalar::<u64, 8>(&mut scalar, 1);
             // SAFETY: AVX2 availability verified above.
             unsafe { diff_stride1_simd::<8>(&mut simd) };
             assert_eq!(simd, scalar, "diff_stride1_simd::<8> avx2 samples={samples}");
