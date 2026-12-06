@@ -15,12 +15,31 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+#[derive(Clone, Copy, Debug, Default)]
+enum WaitPhase {
+    #[default]
+    Idle,
+    Waiting {
+        depth: usize,
+        since: Instant,
+    },
+}
+
+// Closing ends observer reporting, but surviving fetch tasks still contribute to elapsed().
 #[derive(Debug, Default)]
 struct WaitState {
-    active: usize,
-    started: Option<Instant>,
+    phase: WaitPhase,
     total: Duration,
-    finished: bool,
+    observer_closed: bool,
+}
+
+impl WaitState {
+    fn total(&self) -> Duration {
+        match self.phase {
+            WaitPhase::Idle => self.total,
+            WaitPhase::Waiting { since, .. } => self.total + since.elapsed(),
+        }
+    }
 }
 
 /// Told when a request starts and stops waiting on upstream I/O, so an admission controller can
@@ -60,31 +79,39 @@ impl UpstreamWaitTracker {
     #[inline]
     pub fn enter(&self) {
         let mut st = self.state.lock();
-        if st.active == 0 {
-            st.started = Some(Instant::now());
-            if !st.finished
-                && let Some(observer) = &self.observer
-            {
-                observer.wait_started();
+        match &mut st.phase {
+            WaitPhase::Idle => {
+                st.phase = WaitPhase::Waiting {
+                    depth: 1,
+                    since: Instant::now(),
+                };
+                if !st.observer_closed
+                    && let Some(observer) = &self.observer
+                {
+                    observer.wait_started();
+                }
             }
+            WaitPhase::Waiting { depth, .. } => *depth = depth.saturating_add(1),
         }
-        st.active = st.active.saturating_add(1);
     }
 
     /// Mark the end of an upstream I/O wait interval.
     #[inline]
     pub fn exit(&self) {
         let mut st = self.state.lock();
-        st.active = st.active.saturating_sub(1);
-        if st.active == 0
-            && let Some(started) = st.started.take()
-        {
-            st.total += started.elapsed();
-            if !st.finished
-                && let Some(observer) = &self.observer
-            {
-                observer.wait_ended();
+        match &mut st.phase {
+            WaitPhase::Idle => {}
+            WaitPhase::Waiting { depth: 1, since } => {
+                let elapsed = since.elapsed();
+                st.total += elapsed;
+                st.phase = WaitPhase::Idle;
+                if !st.observer_closed
+                    && let Some(observer) = &self.observer
+                {
+                    observer.wait_ended();
+                }
             }
+            WaitPhase::Waiting { depth, .. } => *depth -= 1,
         }
     }
 
@@ -94,28 +121,22 @@ impl UpstreamWaitTracker {
     /// is reported as ended here, and the observer hears nothing after this.
     pub fn finish(&self) -> Duration {
         let mut st = self.state.lock();
-        if !st.finished
-            && st.started.is_some()
-            && let Some(observer) = &self.observer
-        {
-            observer.wait_ended();
+        if !st.observer_closed {
+            if matches!(st.phase, WaitPhase::Waiting { .. })
+                && let Some(observer) = &self.observer
+            {
+                observer.wait_ended();
+            }
+            st.observer_closed = true;
         }
-        st.finished = true;
-        st.total + st.started.map_or(Duration::ZERO, |s| s.elapsed())
+        st.total()
     }
 
     /// Return total accumulated non-overlapping upstream wait duration so far (including any
     /// currently open wait interval).
     #[inline]
     pub fn elapsed(&self) -> Duration {
-        let st = self.state.lock();
-        let mut total = st.total;
-        if st.active > 0
-            && let Some(started) = st.started
-        {
-            total += started.elapsed();
-        }
-        total
+        self.state.lock().total()
     }
 }
 
