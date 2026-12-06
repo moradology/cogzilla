@@ -148,8 +148,8 @@ pub use self::reducers::{
     sort_f32_radix, weighted_valid_percent_and_masked,
 };
 pub use self::zones::{
-    ColumnType, DefaultZoneStore, FgbFeatureStream, FgbZoneSource, GeometryType, ZoneColumn,
-    ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneGeometry, ZoneHeader,
+    ColumnType, DefaultZoneStore, FgbFeatureStream, FgbZoneSource, GeometryType, SpatialFilter,
+    ZoneColumn, ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneGeometry, ZoneHeader,
     ZoneReadMetrics, ZoneSource, ZoneValue,
 };
 #[cfg(feature = "parquet")]

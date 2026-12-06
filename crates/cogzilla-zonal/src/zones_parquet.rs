@@ -480,7 +480,7 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
     /// Prepare a spatially pruned, column-projected streaming query over this GeoParquet source.
     pub async fn prepare_query(
         self,
-        query_bbox: Option<[f64; 4]>,
+        spatial_filter: impl Into<crate::zones::SpatialFilter>,
         id_field: Option<&str>,
         columns: Option<&[String]>,
         max_features: usize,
@@ -565,9 +565,14 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
             }
         }
 
-        if let Some(qb) = query_bbox
-            && self.file_bounds.can_prune_for_query(qb)
-        {
+        let (query_bbox, prune_all) = match spatial_filter.into() {
+            crate::zones::SpatialFilter::Empty => (None, true),
+            crate::zones::SpatialFilter::Unrestricted => (None, false),
+            crate::zones::SpatialFilter::Bounds(qb) => {
+                (Some(qb), self.file_bounds.can_prune_for_query(qb))
+            }
+        };
+        if prune_all {
             return Ok(GeoparquetFeatureStream {
                 reader: self,
                 query_bbox,
@@ -660,8 +665,10 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
     pub async fn next_batch(&mut self) -> Result<Option<Vec<ZoneFeature>>, IoError> {
         while self.buffered.is_empty() && self.rg_cursor < self.surviving_rgs.len() {
             let rg_idx = self.surviving_rgs[self.rg_cursor];
+            let rows = self.load_row_group(rg_idx).await?;
             self.rg_cursor += 1;
-            self.load_row_group(rg_idx).await?;
+            self.yielded += rows.len();
+            self.buffered = rows;
         }
         if self.buffered.is_empty() {
             return Ok(None);
@@ -700,10 +707,10 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
             .map_err(|e| IoError::InvalidZone(format!("GeoParquet decode error: {e}")))
     }
 
-    async fn load_row_group(&mut self, rg_idx: usize) -> Result<(), IoError> {
+    async fn load_row_group(&mut self, rg_idx: usize) -> Result<VecDeque<ZoneFeature>, IoError> {
         let n_rows = self.reader.meta.row_groups[rg_idx].num_rows.max(0) as usize;
         if n_rows == 0 {
-            return Ok(());
+            return Ok(VecDeque::new());
         }
 
         // Phase 1: when query_bbox and bbox columns exist, read only the 4 scalar bbox columns
@@ -759,7 +766,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
                     row_bboxes.push(rb);
                 }
                 if keep.is_empty() {
-                    return Ok(());
+                    return Ok(VecDeque::new());
                 }
                 bbox_checked_rows = Some(row_bboxes);
                 Some(keep)
@@ -803,6 +810,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
             None => Box::new(0..n_rows),
         };
 
+        let mut rows = VecDeque::new();
         for r in row_iter {
             let (geometry, srid) = match wkbs.get(r).and_then(|o| o.as_deref()) {
                 Some(raw_wkb) => wkb_to_zone_geometry(raw_wkb)?,
@@ -833,8 +841,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
                 }
             }
 
-            self.yielded += 1;
-            if self.max_features > 0 && self.yielded > self.max_features {
+            if self.max_features > 0 && self.yielded.saturating_add(rows.len()) >= self.max_features {
                 return Err(IoError::InvalidZone(format!(
                     "matching zones exceed max_features limit ({})",
                     self.max_features
@@ -855,7 +862,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
                 }
             }
 
-            self.buffered.push_back(ZoneFeature {
+            rows.push_back(ZoneFeature {
                 id: id_val,
                 properties,
                 geometry,
@@ -863,7 +870,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
             });
         }
 
-        Ok(())
+        Ok(rows)
     }
 }
 
@@ -2278,9 +2285,13 @@ mod pruning_evidence_tests {
             let store = Arc::new(MemoryByteStore::new());
             store.insert("mem://plain_ewkb.parquet", bytes);
 
-            let src = GeoparquetZoneSource::open_with_store(store, "mem://plain_ewkb.parquet", 0)
-                .await
-                .unwrap();
+            let src = GeoparquetZoneSource::open_with_store(
+                Arc::clone(&store),
+                "mem://plain_ewkb.parquet",
+                0,
+            )
+            .await
+            .unwrap();
             assert!(src.geo_crs_state().is_none());
 
             // Passing a WGS84 degree query_bbox must NOT discard the projected EWKB row.
@@ -2296,6 +2307,25 @@ mod pruning_evidence_tests {
             assert_eq!(batch.len(), 1);
             assert_eq!(batch[0].srid, Some(srid));
             assert_eq!(batch[0].properties.get("cls"), Some(&ZoneValue::Int(7)));
+
+            // A provably empty spatial filter must yield no rows (after column validation).
+            let src_empty = GeoparquetZoneSource::open_with_store(
+                store,
+                "mem://plain_ewkb.parquet",
+                0,
+            )
+            .await
+            .unwrap();
+            let mut empty_stream = src_empty
+                .prepare_query(
+                    crate::zones::SpatialFilter::Empty,
+                    None,
+                    Some(&["cls".into()]),
+                    100,
+                )
+                .await
+                .unwrap();
+            assert!(empty_stream.next_batch().await.unwrap().is_none());
         }
     }
 }
@@ -3452,6 +3482,10 @@ mod streaming_edge_case_tests {
             matches!(err, IoError::InvalidZone(ref m) if m.contains("max_features")),
             "unexpected error: {err:?}"
         );
+        assert!(matches!(
+            stream.next_batch().await,
+            Err(IoError::InvalidZone(m)) if m.contains("max_features")
+        ));
     }
 
     #[tokio::test]

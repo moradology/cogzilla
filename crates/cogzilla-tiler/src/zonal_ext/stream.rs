@@ -9,7 +9,9 @@ use std::sync::Arc;
 use cogzilla_io::{ByteStore, MaybeSend, MaybeSync};
 use cogzilla_proj::CrsModel;
 use cogzilla_tms::GeoBox;
-use cogzilla_zonal::zones::{ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneSource};
+use cogzilla_zonal::zones::{
+    SpatialFilter, ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneSource,
+};
 use cogzilla_zonal::{
     PolygonMask, StatsOptions, compute_exact_grid_polygon_stats, zone_geometry_to_geojson,
     zone_value_to_json,
@@ -69,7 +71,7 @@ pub struct ZoneStreamOptions {
     pub columns: Option<Vec<String>>,
     pub return_geometry: bool,
     pub explicit_coord_crs: Option<CrsModel>,
-    pub wgs84_bounds: Option<[f64; 4]>,
+    pub wgs84_bounds: SpatialFilter,
     pub max_zones_bytes: u64,
     pub max_features: usize,
     pub max_workers: usize,
@@ -82,7 +84,7 @@ impl Default for ZoneStreamOptions {
             columns: None,
             return_geometry: true,
             explicit_coord_crs: None,
-            wgs84_bounds: None,
+            wgs84_bounds: SpatialFilter::Unrestricted,
             max_zones_bytes: 256 * 1024 * 1024,
             max_features: 10_000,
             max_workers: 4,
@@ -116,29 +118,36 @@ fn non_wgs84_epsg(code: u16, label: &str) -> Result<Option<CrsModel>, TilerError
 pub fn intersect_wgs84_bounds(
     dataset_wgs84_bounds: Option<[f64; 4]>,
     query_wgs84_bounds: Option<[f64; 4]>,
-) -> Option<[f64; 4]> {
-    match (dataset_wgs84_bounds, query_wgs84_bounds) {
-        (Some(ds), Some(qb)) => Some([
+) -> SpatialFilter {
+    let bounds = match (dataset_wgs84_bounds, query_wgs84_bounds) {
+        (Some(ds), Some(qb)) => [
             ds[0].max(qb[0]),
             ds[1].max(qb[1]),
             ds[2].min(qb[2]),
             ds[3].min(qb[3]),
-        ]),
-        (Some(ds), None) => Some(ds),
-        (None, Some(qb)) => Some(qb),
-        (None, None) => None,
+        ],
+        (Some(ds), None) => ds,
+        (None, Some(qb)) => qb,
+        (None, None) => return SpatialFilter::Unrestricted,
+    };
+    if !bounds.iter().all(|v| v.is_finite()) {
+        SpatialFilter::Unrestricted
+    } else if bounds[2] < bounds[0] || bounds[3] < bounds[1] {
+        SpatialFilter::Empty
+    } else {
+        SpatialFilter::Bounds(bounds)
     }
 }
 
 /// Resolve the incoming zone coordinate CRS from optional explicit `coord_crs` (which takes
-/// precedence) or FlatGeobuf / GeoParquet header metadata, plus the query bounding box in that CRS
+/// precedence) or FlatGeobuf / GeoParquet header metadata, plus the spatial filter in that CRS
 /// for R-tree / GeoParquet RowGroup spatial pruning.
 pub fn resolve_zone_crs_and_bbox(
     explicit_coord_crs: Option<&CrsModel>,
     zone_crs: Option<&ZoneCrsInfo>,
-    wgs84_bounds: Option<[f64; 4]>,
+    wgs84_bounds: SpatialFilter,
     zone_file_bbox: Option<[f64; 4]>,
-) -> Result<(Option<CrsModel>, Option<[f64; 4]>), TilerError> {
+) -> Result<(Option<CrsModel>, SpatialFilter), TilerError> {
     let effective_crs: Option<CrsModel> = if let Some(crs) = explicit_coord_crs {
         if crs.is_wgs84_degrees() {
             None
@@ -155,60 +164,73 @@ pub fn resolve_zone_crs_and_bbox(
         None
     };
 
-    let query_bbox = wgs84_bounds.and_then(|wb| {
-        if !wb.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        if wb[2] < wb[0] || wb[3] < wb[1] {
-            return Some([
-                f64::INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::NEG_INFINITY,
-            ]);
-        }
-        if explicit_coord_crs.is_none()
-            && zone_crs.is_none()
-            && zone_file_bbox.is_none_or(|fb| {
-                fb[0] < -360.0 || fb[2] > 360.0 || fb[1] < -90.0 || fb[3] > 90.0
-            })
-        {
-            return None;
-        }
-        if (wb[2] - wb[0]) >= 359.0 {
-            return None;
-        }
-        match effective_crs.as_ref() {
-            None => Some([
-                (wb[0] - 1e-6).max(-360.0),
-                (wb[1] - 1e-6).max(-90.0),
-                (wb[2] + 1e-6).min(360.0),
-                (wb[3] + 1e-6).min(90.0),
-            ]),
-            Some(crs) => {
-                let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-                for iy in 0..=4 {
-                    let la = wb[1] + (wb[3] - wb[1]) * (iy as f64) / 4.0;
-                    for ix in 0..=4 {
-                        let lo = wb[0] + (wb[2] - wb[0]) * (ix as f64) / 4.0;
-                        let (x, y) = crs.from_lonlat_deg(lo, la);
-                        if !x.is_finite() || !y.is_finite() {
-                            return None;
+    let spatial_filter = match wgs84_bounds {
+        SpatialFilter::Unrestricted => SpatialFilter::Unrestricted,
+        SpatialFilter::Empty => SpatialFilter::Empty,
+        SpatialFilter::Bounds(wb) => {
+            if !wb.iter().all(|v| v.is_finite()) {
+                SpatialFilter::Unrestricted
+            } else if wb[2] < wb[0] || wb[3] < wb[1] {
+                SpatialFilter::Empty
+            } else if (explicit_coord_crs.is_none()
+                && zone_crs.is_none()
+                && zone_file_bbox.is_none_or(|fb| {
+                    fb[0] < -360.0 || fb[2] > 360.0 || fb[1] < -90.0 || fb[3] > 90.0
+                }))
+                || (wb[2] - wb[0]) >= 359.0
+            {
+                SpatialFilter::Unrestricted
+            } else {
+                match effective_crs.as_ref() {
+                    None => SpatialFilter::Bounds([
+                        (wb[0] - 1e-6).max(-360.0),
+                        (wb[1] - 1e-6).max(-90.0),
+                        (wb[2] + 1e-6).min(360.0),
+                        (wb[3] + 1e-6).min(90.0),
+                    ]),
+                    Some(crs) => {
+                        let mut b = [
+                            f64::INFINITY,
+                            f64::INFINITY,
+                            f64::NEG_INFINITY,
+                            f64::NEG_INFINITY,
+                        ];
+                        let mut finite = true;
+                        'grid: for iy in 0..=4 {
+                            let la = wb[1] + (wb[3] - wb[1]) * (iy as f64) / 4.0;
+                            for ix in 0..=4 {
+                                let lo = wb[0] + (wb[2] - wb[0]) * (ix as f64) / 4.0;
+                                let (x, y) = crs.from_lonlat_deg(lo, la);
+                                if !x.is_finite() || !y.is_finite() {
+                                    finite = false;
+                                    break 'grid;
+                                }
+                                b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+                            }
                         }
-                        b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+                        if !finite
+                            || !b[0].is_finite()
+                            || !b[1].is_finite()
+                            || b[2] <= b[0]
+                            || b[3] <= b[1]
+                        {
+                            SpatialFilter::Unrestricted
+                        } else {
+                            let (padx, pady) = ((b[2] - b[0]) * 0.01, (b[3] - b[1]) * 0.01);
+                            SpatialFilter::Bounds([
+                                b[0] - padx,
+                                b[1] - pady,
+                                b[2] + padx,
+                                b[3] + pady,
+                            ])
+                        }
                     }
-                }
-                if !b[0].is_finite() || !b[1].is_finite() || b[2] <= b[0] || b[3] <= b[1] {
-                    None
-                } else {
-                    let (padx, pady) = ((b[2] - b[0]) * 0.01, (b[3] - b[1]) * 0.01);
-                    Some([b[0] - padx, b[1] - pady, b[2] + padx, b[3] + pady])
                 }
             }
         }
-    });
+    };
 
-    Ok((effective_crs, query_bbox))
+    Ok((effective_crs, spatial_filter))
 }
 
 #[cfg(feature = "parquet")]
@@ -736,14 +758,17 @@ mod tests {
 
     #[test]
     fn resolve_zone_crs_distinguishes_default_unknown_crs84_and_projected() {
-        let wgs84_bounds = Some([-122.5, 37.7, -122.4, 37.8]);
+        let wgs84_bounds = SpatialFilter::Bounds([-122.5, 37.7, -122.4, 37.8]);
 
         // Omitted CRS -> DefaultCrs84 -> None (WGS84 lon/lat) + WGS84 query bbox
         let default_info = ZoneCrsInfo::GeoParquet(GeoCrsState::DefaultCrs84);
         let (crs, qbbox) =
             resolve_zone_crs_and_bbox(None, Some(&default_info), wgs84_bounds, None).unwrap();
         assert!(crs.is_none(), "DefaultCrs84 should resolve to WGS84 (None)");
-        assert!(qbbox.is_some(), "DefaultCrs84 should preserve WGS84 query bbox");
+        assert!(
+            matches!(qbbox, SpatialFilter::Bounds(_)),
+            "DefaultCrs84 should preserve WGS84 query bbox"
+        );
 
         // Explicit `"crs": null` -> Unknown -> BadRequest when no explicit coord_crs override
         let unknown_info = ZoneCrsInfo::GeoParquet(GeoCrsState::Unknown);
@@ -849,27 +874,34 @@ mod unit_tests {
         assert!(!parse_crs_identifier("3857").unwrap().is_wgs84_degrees());
         assert!(matches!(parse_crs_identifier("NOT_A_CRS"), Err(TilerError::BadRequest(_))));
 
-        assert_eq!(intersect_wgs84_bounds(None, None), None);
+        assert_eq!(intersect_wgs84_bounds(None, None), SpatialFilter::Unrestricted);
         assert_eq!(
             intersect_wgs84_bounds(Some([-10.0, 40.0, -9.0, 41.0]), None),
-            Some([-10.0, 40.0, -9.0, 41.0])
+            SpatialFilter::Bounds([-10.0, 40.0, -9.0, 41.0])
         );
         assert_eq!(
             intersect_wgs84_bounds(None, Some([-9.5, 40.2, -8.5, 40.8])),
-            Some([-9.5, 40.2, -8.5, 40.8])
+            SpatialFilter::Bounds([-9.5, 40.2, -8.5, 40.8])
         );
         assert_eq!(
             intersect_wgs84_bounds(
                 Some([-10.0, 40.0, -9.0, 41.0]),
                 Some([-9.5, 40.2, -8.5, 40.8])
             ),
-            Some([-9.5, 40.2, -9.0, 40.8])
+            SpatialFilter::Bounds([-9.5, 40.2, -9.0, 40.8])
+        );
+        assert_eq!(
+            intersect_wgs84_bounds(
+                Some([-10.0, 40.0, -9.0, 41.0]),
+                Some([5.0, 40.0, 6.0, 41.0])
+            ),
+            SpatialFilter::Empty
         );
     }
 
     #[test]
     fn resolve_zone_crs_and_bbox_covers_fgb_meta_and_edge_bboxes() {
-        let bounds = Some([-10.0, 40.0, -9.0, 41.0]);
+        let bounds = SpatialFilter::Bounds([-10.0, 40.0, -9.0, 41.0]);
 
         // OGC CRS84 FGB metadata -> None (WGS84)
         let crs84 = ZoneCrsInfo::Fgb(ZoneCrsMeta {
@@ -881,7 +913,7 @@ mod unit_tests {
         });
         let (c, qb) = resolve_zone_crs_and_bbox(None, Some(&crs84), bounds, None).unwrap();
         assert!(c.is_none());
-        assert!(qb.is_some());
+        assert!(matches!(qb, SpatialFilter::Bounds(_)));
 
         // Projected EPSG:3857 FGB metadata -> projected CrsModel + projected query bbox
         let epsg3857 = ZoneCrsInfo::Fgb(ZoneCrsMeta {
@@ -893,16 +925,33 @@ mod unit_tests {
         });
         let (c2, qb2) = resolve_zone_crs_and_bbox(None, Some(&epsg3857), bounds, None).unwrap();
         assert!(c2.is_some());
-        let qb2 = qb2.unwrap();
+        let SpatialFilter::Bounds(qb2) = qb2 else {
+            panic!("expected projected SpatialFilter::Bounds, got {qb2:?}");
+        };
         assert!(qb2[0] < -1_000_000.0 && qb2[2] > qb2[0]);
 
-        // Inverted bbox yields empty sentinel [inf, inf, -inf, -inf]
-        let (_, inv) = resolve_zone_crs_and_bbox(None, None, Some([10.0, 40.0, 5.0, 41.0]), None).unwrap();
-        assert!(inv.unwrap()[0].is_infinite());
+        // Inverted or already-empty filter yields SpatialFilter::Empty
+        let (_, inv) = resolve_zone_crs_and_bbox(
+            None,
+            None,
+            SpatialFilter::Bounds([10.0, 40.0, 5.0, 41.0]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(inv, SpatialFilter::Empty);
+        let (_, emp) =
+            resolve_zone_crs_and_bbox(None, None, SpatialFilter::Empty, None).unwrap();
+        assert_eq!(emp, SpatialFilter::Empty);
 
         // Global-width bbox (>= 359 deg) skips spatial pruning
-        let (_, wide) = resolve_zone_crs_and_bbox(None, None, Some([-180.0, -80.0, 180.0, 80.0]), None).unwrap();
-        assert!(wide.is_none());
+        let (_, wide) = resolve_zone_crs_and_bbox(
+            None,
+            None,
+            SpatialFilter::Bounds([-180.0, -80.0, 180.0, 80.0]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(wide, SpatialFilter::Unrestricted);
 
         // Projected file bbox with no CRS metadata skips pruning
         let (_, proj_fb) = resolve_zone_crs_and_bbox(
@@ -912,7 +961,7 @@ mod unit_tests {
             Some([-1_200_000.0, 4_800_000.0, -1_000_000.0, 5_000_000.0]),
         )
         .unwrap();
-        assert!(proj_fb.is_none());
+        assert_eq!(proj_fb, SpatialFilter::Unrestricted);
     }
 
     #[tokio::test]
