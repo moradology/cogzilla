@@ -567,6 +567,7 @@ pub struct TilerContext<S: CogBlockStore> {
     bulk_export_sem: Option<Arc<tokio::sync::Semaphore>>,
     /// Shared transient working-memory budget (#1746).
     pub working_mem: Arc<cogzilla_raster::WorkingMemoryBudget>,
+    pub(crate) working_mem_configured: bool,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -620,14 +621,12 @@ impl TilerContext<cogzilla_io::CogStore> {
         let block_cache = Arc::clone(&store.cache);
         let raw_block_cache = Arc::clone(&store.raw_cache);
         let shared_heavy_sem = Arc::clone(&store.heavy_cpu_sem);
+        let configured = cogzilla_io::ByteStore::decode_working_memory(&store).is_some();
         let shared_working_mem = Arc::clone(&store.working_mem);
         let mut ctx = Self::with_caches(store, block_cache, raw_block_cache);
         ctx.heavy_lane_sem = shared_heavy_sem;
-        ctx.working_mem = Arc::clone(&shared_working_mem);
-        #[cfg(feature = "zarr")]
-        if let Some(zc) = Arc::get_mut(&mut ctx.zarr_caches) {
-            zc.working_mem = shared_working_mem;
-        }
+        let mut ctx = ctx.with_working_mem(shared_working_mem);
+        ctx.working_mem_configured = configured;
         ctx
     }
 }
@@ -705,6 +704,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             bulk_export_sem: default_bulk_export_permits()
                 .map(|n| Arc::new(tokio::sync::Semaphore::new(n))),
             working_mem: Arc::new(cogzilla_raster::WorkingMemoryBudget::unlimited()),
+            working_mem_configured: false,
         }
     }
 
@@ -739,6 +739,15 @@ impl<S: CogBlockStore> TilerContext<S> {
         if let Some(zc) = Arc::get_mut(&mut self.zarr_caches) {
             zc.working_mem = Arc::clone(&budget);
         }
+        #[cfg(feature = "pmtiles")]
+        {
+            *self
+                .pmtiles
+                .working_mem
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = budget.clone();
+        }
+        self.working_mem_configured = true;
         self.working_mem = budget;
         self
     }

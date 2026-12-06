@@ -1648,3 +1648,86 @@ async fn composite_bbox_and_stats_parity_quality_expr_mixed_dtype_and_last_asset
     );
     assert!(avals.iter().all(|&v| (v - 42.0).abs() < 1e-4), "last-asset absent_as: {:?}", &avals[..4]);
 }
+
+#[tokio::test]
+async fn configured_first_mosaic_admits_scene_and_aborts_on_budget_denial() {
+    let store = MemoryByteStore::new();
+    let uri = "mem://mosaic-admission.tif";
+    let bbox = [0.0, 0.0, 2.0, 2.0];
+    store.insert(uri, make_f64_cog(&[vec![1.0; 4]], 2, 2, bbox, None));
+    let scenes = vec![vec![uri.to_owned()]; 2];
+    for (side, limit) in [(2, 84), (2048, 1024)] {
+        let budget = Arc::new(cogzilla_raster::WorkingMemoryBudget::new(limit));
+        let tiler = TilerContext::new(store.clone(), 1024).with_working_mem(budget.clone());
+        let result = render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            bbox,
+            &CrsModel::Geographic,
+            side,
+            side,
+            None,
+            &default_bbox_opts(Selection::First),
+            OutputFormat::NpyF64,
+            "application/x-npy",
+            |_, _| Ok(single_band_style()),
+            |_, _, _| OutputFormat::NpyF64,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        )
+        .await;
+        // One f64 accumulator, one raw scene, fill mask and carried f32 alpha.
+        let needed = u64::from(side).pow(2) * 21;
+        if limit >= needed {
+            result.unwrap();
+            assert_eq!(budget.peak_bytes(), needed);
+        } else {
+            assert!(
+                matches!(result, Err(TilerError::Work(cogzilla_raster::WorkError::TooLarge { needed: n, .. })) if n == needed)
+            );
+        }
+        assert_eq!(budget.live_bytes(), 0);
+    }
+}
+
+#[test]
+fn mosaic_scene_tracker_propagates_work_when_skipping_failed_assets() {
+    let err = TilerError::Work(cogzilla_raster::WorkError::Busy {
+        needed: 10,
+        available: 0,
+        limit: 10,
+    });
+    let mut tracker = SceneErrorTracker::default();
+    assert!(matches!(
+        tracker.observe_render::<()>(Err(err), &[], true),
+        Err(TilerError::Work(_))
+    ));
+}
+
+#[tokio::test]
+async fn npy_f64_first_2048_budget_reuses_bbox_credit() {
+    use cogzilla_raster::{WorkingMemoryBudget, WorkingMemorySite};
+    let px = 2048 * 2048;
+    let scratch = 3 * px * 8;
+    let peak = first_f64_accumulator_bytes(3, px, true) + scratch;
+    assert_eq!(peak, 212 * 1024 * 1024);
+    let budget = Arc::new(WorkingMemoryBudget::new(peak as u64));
+    let parent = budget.try_acquire(peak as u64).unwrap();
+    crate::bbox::core::with_scene_scratch(scratch as u64, async {
+        let child =
+            crate::bbox::core::reserve_multi_asset_planes_working_mem(&budget, 2048, 2048, 3)
+                .unwrap();
+        assert_eq!(child.bytes(), 0);
+        assert_eq!(
+            budget.denial_snapshot().sites[WorkingMemorySite::MultiAssetPlanes.index()].busy,
+            0
+        );
+    })
+    .await;
+    drop(parent);
+    assert_eq!(budget.live_bytes(), 0);
+    assert_eq!(budget.peak_bytes(), peak as u64);
+}

@@ -88,6 +88,8 @@ pub use cogzilla_raster::ErrorKind;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ParquetError {
+    #[error(transparent)]
+    Work(#[from] cogzilla_raster::WorkError),
     #[error("invalid Parquet format: {0}")]
     Format(String),
     #[error("Thrift CompactProtocol decode error: {0}")]
@@ -105,6 +107,7 @@ impl ParquetError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Format(_) | Self::Thrift(_) | Self::Codec(_) => ErrorKind::Corrupt,
+            Self::Work(_) => ErrorKind::LimitExceeded,
             Self::Unsupported(_) => ErrorKind::Unsupported,
             Self::UnknownColumn { .. } => ErrorKind::NotFound,
         }
@@ -192,6 +195,47 @@ pub fn plan_row_group_leaves(
     Ok(planned)
 }
 
+/// Reserve the projected row-group inputs, decoded values, levels and conversion
+/// buffers before range I/O. Hold the lease until the consumer drops the projection.
+pub fn reserve_row_group(
+    budget: Option<&std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>>,
+    rg: &RowGroupMetaData,
+    planned: &[PlannedColumnChunk],
+) -> Result<cogzilla_raster::WorkingMemoryLease, ParquetError> {
+    let Some(budget) = budget else {
+        return Ok(cogzilla_raster::WorkingMemoryLease::inert());
+    };
+    let rows = u64::try_from(rg.num_rows)
+        .map_err(|_| ParquetError::Format("negative row group size".into()))?;
+    // Row-aligned bboxes and the selected-row index coexist with the projection.
+    let mut retained =
+        rows.saturating_mul((size_of::<Option<[f64; 4]>>() + size_of::<usize>()) as u64);
+    let mut scratch = 0;
+    for chunk in planned {
+        let cm = rg
+            .columns
+            .get(chunk.leaf_index)
+            .and_then(|c| c.meta_data.as_ref())
+            .ok_or_else(|| ParquetError::Format("missing projected column metadata".into()))?;
+        let plain = u64::try_from(cm.total_uncompressed_size)
+            .map_err(|_| ParquetError::Format("negative uncompressed column size".into()))?;
+        let count = u64::try_from(cm.num_values)
+            .map_err(|_| ParquetError::Format("negative column value count".into()))?;
+        // Byte-array values and their row-aligned optional WKB/string representation
+        // can coexist. Include both sets of descriptors and both level vectors.
+        let values = plain.saturating_add(count.saturating_mul(32));
+        retained = retained
+            .saturating_add(chunk.length)
+            .saturating_add(values.saturating_mul(2));
+        scratch = scratch.max(
+            plain
+                .saturating_mul(2)
+                .saturating_add(count.saturating_mul(4)),
+        );
+    }
+    Ok(budget.try_acquire(retained.saturating_add(scratch))?)
+}
+
 /// Decode a batch of fetched column chunks produced by [`plan_row_group_leaves`].
 ///
 /// `raw_chunks` must align 1-to-1 with `planned`.
@@ -200,6 +244,28 @@ pub fn decode_row_group_leaves<B: AsRef<[u8]>>(
     rg_idx: usize,
     planned: &[PlannedColumnChunk],
     raw_chunks: &[B],
+) -> Result<HashMap<usize, DecodedColumn>, ParquetError> {
+    decode_row_group_leaves_inner(meta, rg_idx, planned, raw_chunks, None)
+}
+
+/// Decode a reserved projection, extending its lease for observed dictionary and
+/// delta-prefix expansion before materializing variable-length values.
+pub fn decode_admitted_row_group<B: AsRef<[u8]>>(
+    meta: &FileMetaData,
+    rg_idx: usize,
+    planned: &[PlannedColumnChunk],
+    raw_chunks: &[B],
+    lease: &mut cogzilla_raster::WorkingMemoryLease,
+) -> Result<HashMap<usize, DecodedColumn>, ParquetError> {
+    decode_row_group_leaves_inner(meta, rg_idx, planned, raw_chunks, Some(lease))
+}
+
+fn decode_row_group_leaves_inner<B: AsRef<[u8]>>(
+    meta: &FileMetaData,
+    rg_idx: usize,
+    planned: &[PlannedColumnChunk],
+    raw_chunks: &[B],
+    mut lease: Option<&mut cogzilla_raster::WorkingMemoryLease>,
 ) -> Result<HashMap<usize, DecodedColumn>, ParquetError> {
     if planned.len() != raw_chunks.len() {
         return Err(ParquetError::Format(format!(
@@ -243,7 +309,13 @@ pub fn decode_row_group_leaves<B: AsRef<[u8]>>(
                 rg.num_rows
             )));
         }
-        let dc = decode_column_chunk(leaf, cm, raw.as_ref())?;
+        let dc = encoding::decode_column_chunk_admitted(
+            leaf,
+            cm,
+            raw.as_ref(),
+            encoding::MAX_DECODED_COLUMN_BYTES,
+            lease.as_deref_mut(),
+        )?;
         encoding::validate_scalar_cardinality(leaf, &dc, rg.num_rows)?;
         decoded.insert(plan.leaf_index, dc);
     }

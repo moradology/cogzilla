@@ -140,6 +140,31 @@ pub(crate) fn check_general_affine_render(
     reason.map_or(Ok(()), |msg| Err(TilerError::NotImplemented(msg.into())))
 }
 
+#[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+tokio::task_local! {
+    static SCENE_SCRATCH: std::cell::Cell<u64>;
+}
+
+#[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) async fn with_scene_scratch<F: std::future::Future>(bytes: u64, render: F) -> F::Output {
+    SCENE_SCRATCH
+        .scope(std::cell::Cell::new(bytes), render)
+        .await
+}
+
+/// Discount only scratch prepaid by the enclosing sequential mosaic scene render.
+pub(crate) fn uncovered_scene_bytes(bytes: u64) -> u64 {
+    #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+    if let Ok(uncovered) = SCENE_SCRATCH.try_with(|credit| {
+        let available = credit.get();
+        credit.set(available.saturating_sub(bytes));
+        bytes.saturating_sub(available)
+    }) {
+        return uncovered;
+    }
+    bytes
+}
+
 /// Reserve aggregate working memory once at the request level for a multi-asset render
 /// holding `n_planes` `f32` planes of `(w, h)` pixels (`2×` covers sampled planes + output
 /// overlap). Returns `WorkError::TooLarge` immediately if summed demand exceeds the budget limit
@@ -159,7 +184,10 @@ pub(crate) fn reserve_multi_asset_planes_working_mem(
         },
     )?;
     if est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
-        Ok(budget.try_acquire_at(cogzilla_raster::WorkingMemorySite::MultiAssetPlanes, est)?)
+        Ok(budget.try_acquire_at(
+            cogzilla_raster::WorkingMemorySite::MultiAssetPlanes,
+            uncovered_scene_bytes(est),
+        )?)
     } else {
         Ok(cogzilla_raster::WorkingMemoryLease::inert())
     }
@@ -351,7 +379,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         let lease = if est_working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
             engine.working_mem.try_acquire_at(
                 cogzilla_raster::WorkingMemorySite::BboxRender,
-                est_working_bytes,
+                uncovered_scene_bytes(est_working_bytes),
             )?
         } else {
             cogzilla_raster::WorkingMemoryLease::inert()

@@ -23,7 +23,7 @@ use super::encoding::{
 };
 use super::planes::{Look, PlanesTile, Window};
 use super::warp_math::{
-    AssetSpec, engine_gathers_too_little, f32s, fold_within_limits,
+    AssetSpec, engine_gathers_too_little, f32s, create_fold, FoldMemory,
 };
 
 /// Parameters for [`render_web_mercator_mosaic_tile`].
@@ -369,10 +369,11 @@ where
                 return Err(TilerError::BadRequest("raw array formats are not supported with pixel_selection other than 'first' yet".into()));
             }
             let bands = value_bands(&treq.bands);
+            let mut fold_lease = tiler.working_mem.try_acquire(0)?;
             let mut opened_rule = crate::array_type::DtypeRule::default();
             opened_rule.insert(full.sample_type);
             if array && !p.has_rescale && !p.unscale {
-                let mut fold = fold_within_limits::<f64>(method, p.quality_expr, p.scenes.len(), bands, dim * dim, true)?;
+                let mut fold = create_fold::<f64>(method, p.quality_expr, p.scenes.len(), bands, bands, dim * dim, true, &mut FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease))?;
                 let pixels = bands * dim * dim * 8;
                 let mut rounded: Vec<f64> = Vec::new();
                 tiler
@@ -410,7 +411,7 @@ where
                 );
                 return Ok((npy, content_type));
             }
-            let mut fold = fold_within_limits::<f32>(method, p.quality_expr, p.scenes.len(), bands, dim * dim, true)?;
+            let mut fold = create_fold::<f32>(method, p.quality_expr, p.scenes.len(), bands, bands, dim * dim, true, &mut FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease))?;
             let pixels = bands * dim * dim * 4;
             // Rounded in a pass of its own, which vectorises: inside the fold's loop it cost
             // about 4% of a 512-pixel two-scene tile, this way under 1%.

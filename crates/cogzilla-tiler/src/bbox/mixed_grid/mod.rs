@@ -746,7 +746,7 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
         })?;
     let _mixed_lease = if mixed_est_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
         ctx.working_mem
-            .try_acquire_at(cogzilla_raster::WorkingMemorySite::MixedGridBbox, mixed_est_bytes)?
+            .try_acquire_at(cogzilla_raster::WorkingMemorySite::MixedGridBbox, crate::bbox::core::uncovered_scene_bytes(mixed_est_bytes))?
     } else {
         cogzilla_raster::WorkingMemoryLease::inert()
     };

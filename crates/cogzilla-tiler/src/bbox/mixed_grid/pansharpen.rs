@@ -335,7 +335,7 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     })?;
     let _pan_lease = if pan_est_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
         ctx.working_mem
-            .try_acquire_at(cogzilla_raster::WorkingMemorySite::Pansharpen, pan_est_bytes)?
+            .try_acquire_at(cogzilla_raster::WorkingMemorySite::Pansharpen, crate::bbox::core::uncovered_scene_bytes(pan_est_bytes))?
     } else {
         cogzilla_raster::WorkingMemoryLease::inert()
     };

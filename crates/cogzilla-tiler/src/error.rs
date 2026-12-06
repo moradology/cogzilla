@@ -13,7 +13,7 @@ use thiserror::Error;
 #[non_exhaustive]
 pub enum TilerError {
     #[error("I/O error: {0}")]
-    Io(#[from] IoError),
+    Io(IoError),
     #[error("projection error: {0}")]
     Proj(#[from] ProjError),
     #[error("TMS / GeoBox error: {0}")]
@@ -43,6 +43,15 @@ pub enum TilerError {
     Shared(Arc<TilerError>),
 }
 
+impl From<IoError> for TilerError {
+    fn from(err: IoError) -> Self {
+        match err.root() {
+            IoError::Work(w) => Self::Work(w.clone()),
+            _ => Self::Io(err),
+        }
+    }
+}
+
 #[cfg(feature = "zarr")]
 impl From<ZarrError> for TilerError {
     fn from(err: ZarrError) -> Self {
@@ -57,11 +66,14 @@ impl From<ZarrError> for TilerError {
 impl From<cogzilla_catalog::CatalogError> for TilerError {
     fn from(err: cogzilla_catalog::CatalogError) -> Self {
         match err {
-            cogzilla_catalog::CatalogError::Io(e) => Self::Io(e),
+            cogzilla_catalog::CatalogError::Io(e) => e.into(),
             cogzilla_catalog::CatalogError::NotFound(msg) => Self::NotFound(msg),
             cogzilla_catalog::CatalogError::BadRequest(msg)
             | cogzilla_catalog::CatalogError::InvalidJson(msg)
             | cogzilla_catalog::CatalogError::InvalidCql2(msg) => Self::BadRequest(msg),
+            cogzilla_catalog::CatalogError::Parquet(cogzilla_parquet::ParquetError::Work(e)) => {
+                Self::Work(e)
+            }
             cogzilla_catalog::CatalogError::Parquet(e) => Self::BadRequest(e.to_string()),
             cogzilla_catalog::CatalogError::Codec(e) => Self::BadRequest(e.to_string()),
             other => Self::BadRequest(other.to_string()),
@@ -72,7 +84,7 @@ impl From<cogzilla_catalog::CatalogError> for TilerError {
 impl From<cogzilla_zonal::ZonalError> for TilerError {
     fn from(err: cogzilla_zonal::ZonalError) -> Self {
         match err {
-            cogzilla_zonal::ZonalError::Io(e) => Self::Io(e),
+            cogzilla_zonal::ZonalError::Io(e) => e.into(),
             cogzilla_zonal::ZonalError::AllocationLimitExceeded { .. } => {
                 Self::PayloadTooLarge(err.to_string())
             }
@@ -176,7 +188,7 @@ impl TilerError {
 /// unsupported TIFF features, and invalid URIs / malformed TIFFs).
 pub fn asset_fetch_error(asset_uri: &str, err: IoError) -> TilerError {
     if err.is_fatal() {
-        return TilerError::Io(err);
+        return err.into();
     }
     match err.root() {
         IoError::InvalidUri(_)

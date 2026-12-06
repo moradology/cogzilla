@@ -473,6 +473,7 @@ fn push_raw_f64_scene_to_fold_preserves_wide_values_1281() {
                 &mut taken,
                 1,
                 &RawSceneFoldParams {
+                    working_limit: MAX_MEDIAN_BUFFER_BYTES,
                     raw,
                     score_raw: None,
                     last_band_scores: None,

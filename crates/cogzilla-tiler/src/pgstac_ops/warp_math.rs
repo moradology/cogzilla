@@ -237,6 +237,48 @@ pub fn fold_within_limits_with_score_bands<T: Sample>(
     pixels: usize,
     of_a_tile: bool,
 ) -> Result<Fold<T>, TilerError> {
+    create_fold(
+        method,
+        quality_expr,
+        scenes,
+        bands,
+        score_bands,
+        pixels,
+        of_a_tile,
+        &mut FoldMemory::Standalone,
+    )
+}
+
+pub(crate) enum FoldMemory<'a> {
+    Standalone,
+    Prepaid,
+    Reserve(&'a mut cogzilla_raster::WorkingMemoryLease),
+}
+
+impl<'a> FoldMemory<'a> {
+    pub(crate) fn for_context(
+        configured: bool,
+        lease: &'a mut cogzilla_raster::WorkingMemoryLease,
+    ) -> Self {
+        if configured {
+            Self::Reserve(lease)
+        } else {
+            Self::Standalone
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_fold<T: Sample>(
+    method: Selection,
+    quality_expr: Option<&str>,
+    scenes: usize,
+    bands: usize,
+    score_bands: usize,
+    pixels: usize,
+    of_a_tile: bool,
+    memory: &mut FoldMemory<'_>,
+) -> Result<Fold<T>, TilerError> {
     let name = method.name();
     if Fold::<T>::held_bytes(method, scenes, bands, pixels) > MAX_HELD_BYTES {
         return Err(TilerError::BadRequest(if of_a_tile {
@@ -245,7 +287,15 @@ pub fn fold_within_limits_with_score_bands<T: Sample>(
             format!("{scenes} items are too many for pixel_selection={name} at this size; narrow the search, lower items_limit or pass max_size")
         }));
     }
-    check_working_bytes(Fold::<T>::working_bytes(method, bands, pixels))?;
+    let working = Fold::<T>::working_bytes(method, bands, pixels);
+    match memory {
+        FoldMemory::Standalone => check_working_bytes(working)?,
+        FoldMemory::Prepaid => {}
+        FoldMemory::Reserve(lease) => {
+            let held = Fold::<T>::held_bytes(method, scenes, bands, pixels);
+            lease.try_grow_to(working.saturating_add(held) as u64)?;
+        }
+    }
     Fold::try_new_with_score_bands(method, bands, score_bands, pixels, quality_expr)
         .map_err(|e| TilerError::BadRequest(e.to_string()))
 }

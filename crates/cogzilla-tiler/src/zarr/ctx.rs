@@ -14,6 +14,19 @@ use crate::gpu::GpuBackend;
 use super::cache::{ZarrCaches, ZarrSourceRevision};
 use super::selection::{ZarrBandSelection, effective_zarr_nodata};
 
+#[derive(Debug)]
+pub(crate) struct AdmittedWindow {
+    blocks: ZarrWindowBlocks,
+    _lease: cogzilla_raster::WorkingMemoryLease,
+}
+
+impl std::ops::Deref for AdmittedWindow {
+    type Target = ZarrWindowBlocks;
+    fn deref(&self) -> &Self::Target {
+        &self.blocks
+    }
+}
+
 /// Borrowed variable-read context bundling the Zarr store, per-context caches, and selected
 /// variable metadata.
 ///
@@ -67,7 +80,41 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
         nodata: Option<f64>,
         unscale: bool,
         gpu: Option<&dyn TemporalCubeGpu>,
-    ) -> Result<ZarrWindowBlocks, ZarrError> {
+    ) -> Result<AdmittedWindow, ZarrError> {
+        let meta = self.sel_var.meta;
+        let window = cogzilla_zarr::ChunkWindow::from_pixel_window_dims(
+            meta,
+            &self.sel_var.dims,
+            x0,
+            y0,
+            x1,
+            y1,
+        )?;
+        window.check_caps(meta, caps)?;
+        let sample_bytes = match selection {
+            ZarrBandSelection::Temporal(_) => 8,
+            ZarrBandSelection::Single(_) if meta.dtype.is_complex() => {
+                if matches!(
+                    meta.dtype,
+                    cogzilla_raster::SampleType::CInt32 | cogzilla_raster::SampleType::CFloat64
+                ) {
+                    16
+                } else {
+                    8
+                }
+            }
+            ZarrBandSelection::Single(_) if meta.dtype.needs_f64() => 8,
+            ZarrBandSelection::Single(_) => 4,
+        };
+        let budget = &self.caches.working_mem;
+        let bytes = cogzilla_raster::checked_working_bytes(&[
+            window.chunk_count(),
+            window.tile_w as usize,
+            window.tile_h as usize,
+            sample_bytes,
+        ])
+        .ok_or_else(|| budget.reject_too_large(u64::MAX))?;
+        let mut lease = budget.try_acquire(bytes)?;
         let wb = match selection {
             ZarrBandSelection::Single(pinned) => {
                 cogzilla_zarr::ChunkWindowRequest::new(
@@ -106,8 +153,18 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
                 .await?
             }
         };
+        lease.shrink_to(
+            wb.blocks
+                .iter()
+                .flatten()
+                .map(|b| b.data.byte_len() as u64)
+                .sum(),
+        );
         self.caches.record_window_metrics(&wb);
-        Ok(wb)
+        Ok(AdmittedWindow {
+            blocks: wb,
+            _lease: lease,
+        })
     }
 }
 
@@ -181,7 +238,7 @@ impl<'a, Z: ZarrStore> ZarrExecCtx<'a, Z> {
         caps: &ZarrCaps,
         nodata: Option<f64>,
         unscale: bool,
-    ) -> Result<ZarrWindowBlocks, ZarrError> {
+    ) -> Result<AdmittedWindow, ZarrError> {
         self.var
             .read_window(
                 selection,

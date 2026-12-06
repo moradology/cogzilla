@@ -327,3 +327,56 @@ fn project_row_group_rejects_invalid_indices_unknown_columns_and_corrupt_ranges(
         ));
     }
 }
+
+#[test]
+fn large_projected_row_group_reserves_overlap_before_reading() {
+    use crate::writer::{GeoParquetV11Spec, write_geoparquet};
+    use cogzilla_raster::{WorkError, WorkingMemoryBudget};
+    use std::sync::Arc;
+
+    let rows = 65_536;
+    let mut point = vec![1, 1, 0, 0, 0];
+    point.extend_from_slice(&1_f64.to_le_bytes());
+    point.extend_from_slice(&2_f64.to_le_bytes());
+    let columns = [
+        WriteColumn::required(
+            "geometry",
+            WriteColumnData::Binary(vec![Some(point.clone()); rows]),
+        ),
+        WriteColumn::required(
+            "bbox",
+            WriteColumnData::BboxStruct(vec![[1., 2., 1., 2.]; rows]),
+        ),
+    ];
+    let bytes = write_geoparquet(
+        &columns,
+        &GeoParquetV11Spec::default(),
+        ParquetWriterOptions::default(),
+    )
+    .unwrap();
+    let meta = ParquetFile::from_slice(&bytes).unwrap().into_metadata();
+    assert_eq!(meta.row_groups.len(), 1);
+    let leaves: Vec<_> = (0..meta.leaves.len()).collect();
+    let planned = crate::plan_row_group_leaves(&meta, 0, bytes.len() as u64, &leaves).unwrap();
+    let raw: Vec<_> = planned
+        .iter()
+        .map(|p| &bytes[p.offset as usize..p.end() as usize])
+        .collect();
+    let budget = Arc::new(WorkingMemoryBudget::new(64 << 20));
+    let mut lease = crate::reserve_row_group(Some(&budget), &meta.row_groups[0], &planned).unwrap();
+    assert!(lease.bytes() > 16 << 20);
+    let blocked = Arc::new(WorkingMemoryBudget::new(lease.bytes() - 1));
+    assert!(matches!(
+        crate::reserve_row_group(Some(&blocked), &meta.row_groups[0], &planned),
+        Err(ParquetError::Work(WorkError::TooLarge { .. }))
+    ));
+    assert_eq!(blocked.live_bytes(), 0);
+    let mut decoded =
+        crate::decode_admitted_row_group(&meta, 0, &planned, &raw, &mut lease).unwrap();
+    let geom = meta.leaf_by_path(&["geometry"]).unwrap().leaf_index;
+    let geometry = decoded.remove(&geom).unwrap().take_flat_bytes().unwrap();
+    assert_eq!(geometry.len(), rows);
+    assert_eq!(geometry.last().unwrap().as_deref(), Some(point.as_slice()));
+    drop((geometry, decoded, lease));
+    assert_eq!(budget.live_bytes(), 0);
+}

@@ -1116,48 +1116,80 @@ pub async fn read_coord_1d_values_with_caps(
             if prefix.is_empty() { key } else { format!("{prefix}/{key}") }
         })
         .collect();
-    let inner_meta;
-    let (decode_meta, payloads) = if let Some(cfg) = sharding {
-        let indices = (0..n_chunks_u64).map(|i| vec![i]).collect::<Vec<_>>();
-        let raw = crate::sharding::fetch_sharded_raw_batch(
-            store,
-            prefix,
-            meta,
-            &cfg,
-            &crate::ShardIndexCache::new(),
-            &indices,
-            16,
-        )
-        .await?;
-        inner_meta = ArrayMeta { chunk_shape: cfg.inner_chunk_shape, codecs: cfg.inner_codecs, ..meta.clone() };
-        (&inner_meta, raw.into_iter().map(|r| r.map(|(bytes, _)| bytes)).collect())
-    } else {
-        (meta, crate::virtual_store::fetch_chunk_payloads(store, &keys, meta.has_fill_value(), 16).await?)
-    };
-    for (ci, (key, raw)) in keys.into_iter().zip(payloads).enumerate() {
-        let count = (len - ci * c).min(c);
-        if let CoordValues::String(strings) = &mut out {
-            let raw = raw.ok_or_else(|| ZarrError::MissingChunk { chunk_key: key.clone() })?;
-            strings.extend(decode_string_chunk(decode_meta, &raw, &key, count)?);
-            continue;
-        }
-        let bytes = match raw {
-            Some(raw) => decode_chunk_bytes(decode_meta, &raw, &key)?,
-            None => {
-                let (sample, width) = crate::reader::encode_storage_fill_sample_bytes(meta, meta.dtype)
-                    .ok_or(ZarrError::MissingChunk { chunk_key: key })?;
-                sample[..width].repeat(count)
-            }
+    let batch_size =
+        crate::virtual_store::chunk_batch_size(16, c.saturating_mul(meta.dtype.bytes_per_sample()));
+    let inner_meta = sharding.as_ref().map(|cfg| ArrayMeta {
+        chunk_shape: cfg.inner_chunk_shape.clone(),
+        codecs: cfg.inner_codecs.clone(),
+        ..meta.clone()
+    });
+    let decode_meta = inner_meta.as_ref().unwrap_or(meta);
+    let index_cache = crate::ShardIndexCache::new();
+    let mut revisions = std::collections::HashMap::new();
+    for (batch, keys) in keys.chunks(batch_size).enumerate() {
+        let start = batch * batch_size;
+        let payloads = if let Some(cfg) = &sharding {
+            let indices = (start..start + keys.len())
+                .map(|i| vec![i as u64])
+                .collect::<Vec<_>>();
+            let (raw, observed) = crate::sharding::fetch_sharded_raw_batch_with_meta(
+                store,
+                prefix,
+                meta,
+                cfg,
+                &index_cache,
+                &indices,
+                16,
+            )
+            .await?;
+            crate::sharding::check_batch_revisions(&mut revisions, &observed)?;
+            raw.into_iter().map(|r| r.map(|(bytes, _)| bytes)).collect()
+        } else {
+            crate::virtual_store::fetch_chunk_payloads(store, keys, meta.has_fill_value(), 16)
+                .await?
         };
-        match &mut out {
-            CoordValues::Int64(v) => {
-                v.extend(bytes.as_chunks::<8>().0.iter().take(count).map(|&b| i64::from_ne_bytes(b)))
+        for (i, (key, raw)) in keys.iter().zip(payloads).enumerate() {
+            let ci = start + i;
+            let count = (len - ci * c).min(c);
+            if let CoordValues::String(strings) = &mut out {
+                let raw = raw.ok_or_else(|| ZarrError::MissingChunk {
+                    chunk_key: key.clone(),
+                })?;
+                strings.extend(decode_string_chunk(decode_meta, &raw, key, count)?);
+                continue;
             }
-            CoordValues::Uint64(v) => {
-                v.extend(bytes.as_chunks::<8>().0.iter().take(count).map(|&b| u64::from_ne_bytes(b)))
+            let bytes = match raw {
+                Some(raw) => decode_chunk_bytes(decode_meta, &raw, key)?,
+                None => {
+                    let (sample, width) = crate::reader::encode_storage_fill_sample_bytes(
+                        meta, meta.dtype,
+                    )
+                    .ok_or(ZarrError::MissingChunk {
+                        chunk_key: key.clone(),
+                    })?;
+                    sample[..width].repeat(count)
+                }
+            };
+            match &mut out {
+                CoordValues::Int64(v) => v.extend(
+                    bytes
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .take(count)
+                        .map(|&b| i64::from_ne_bytes(b)),
+                ),
+                CoordValues::Uint64(v) => v.extend(
+                    bytes
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .take(count)
+                        .map(|&b| u64::from_ne_bytes(b)),
+                ),
+                CoordValues::Numeric(v) => append_native_as_f64(&bytes, meta.dtype, count, v),
+                _ => unreachable!(),
             }
-            CoordValues::Numeric(v) => append_native_as_f64(&bytes, meta.dtype, count, v),
-            _ => unreachable!(),
         }
     }
     decode_coord_cf(meta, out, caps)

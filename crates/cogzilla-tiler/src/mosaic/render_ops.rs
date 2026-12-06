@@ -181,6 +181,7 @@ pub(crate) async fn try_open_scene_cogs<S: CogBlockStore>(
 }
 
 pub(crate) struct RawSceneFoldParams<'a> {
+    pub working_limit: usize,
     pub(crate) raw: &'a [u8],
     pub(crate) score_raw: Option<&'a [u8]>,
     pub(crate) last_band_scores: Option<&'a SampledLastBand>,
@@ -208,6 +209,7 @@ where
     T: cogzilla_kernel::pixel_selection::Sample + super::engine::FloatPixel + crate::array_type::RoundSample,
 {
     let RawSceneFoldParams {
+        working_limit,
         raw,
         score_raw,
         last_band_scores,
@@ -250,7 +252,7 @@ where
         }
         None => {
             super::fold::validate_last_band_input(method, nb)?;
-            Fold::<T>::check_working_limit(method, fold_bands, n_px, MAX_MEDIAN_BUFFER_BYTES, limit_hint)
+            Fold::<T>::check_working_limit(method, fold_bands, n_px, working_limit, limit_hint)
                 .map_err(catalog_err_to_tiler)?;
             let fold = Fold::<T>::try_new_with_score_bands(method, fold_bands, score_nb, n_px, quality_expr)
                 .map_err(catalog_err_to_tiler)?;
@@ -470,13 +472,14 @@ pub(crate) struct RenderedFoldScene {
 /// Render one scene's output buffer together with optional raw pre-expression score planes
 /// as a single fallible operation so callers can pass the pair through
 /// [`SceneErrorTracker::observe_render`] once.
-pub(crate) async fn render_scene_with_optional_score_raw<S: CogBlockStore>(
+pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     has_expr: bool,
     method: Selection,
     data_bands: u16,
     base: &SceneCrsBboxParams<'_>,
     nodata_override: Option<f64>,
+    (data_credit, score_credit): (u64, u64),
 ) -> Result<RenderedFoldScene, TilerError> {
     let (raw, last_band_scores) = if method.by_last_band() {
         sample_wide_last_band_scene(tiler, base, nodata_override).await?
@@ -486,7 +489,7 @@ pub(crate) async fn render_scene_with_optional_score_raw<S: CogBlockStore>(
     };
     let raw = match raw {
         Some(raw) => raw,
-        None => render_scene_crs_bbox(tiler, base).await?,
+        None => crate::bbox::core::with_scene_scratch(data_credit, render_scene_crs_bbox(tiler, base)).await?,
     };
     let score_raw = if has_expr
         && method.accepts_quality_expr()
@@ -497,7 +500,7 @@ pub(crate) async fn render_scene_with_optional_score_raw<S: CogBlockStore>(
             bands_1based: (1..=data_bands).collect(),
         };
         Some(
-            render_scene_crs_bbox(tiler, &SceneCrsBboxParams { bands: &raw_style, ..*base })
+            crate::bbox::core::with_scene_scratch(score_credit, render_scene_crs_bbox(tiler, &SceneCrsBboxParams { bands: &raw_style, ..*base }))
                 .await?,
         )
     } else {
@@ -752,13 +755,14 @@ where
                 unscale: opts.unscale,
             };
             let rendered = local_tracker.observe_render(
-                render_scene_with_optional_score_raw(
+                render_scene_with_prepaid_score_raw(
                     tiler,
                     opts.has_expr,
                     method,
                     data_bands,
                     &base_params,
                     opts.nodata,
+                    (0, 0),
                 )
                 .await,
                 scene,
@@ -819,6 +823,7 @@ where
                     wide_f64,
                     default_raw_band_count(&scene_bands, Selection::First),
                     &RawSceneFoldParams {
+                        working_limit: MAX_MEDIAN_BUFFER_BYTES,
                         raw: &raw,
                         score_raw: score_raw.as_deref(),
                         last_band_scores: last_band_scores.as_ref(),

@@ -491,12 +491,25 @@ pub async fn fetch_passthrough_tile_with_retry<S: CogBlockStore>(
     }
 }
 
+pub(super) struct GridDecodeBudget<'a> {
+    budget: &'a Arc<cogzilla_raster::WorkingMemoryBudget>,
+    retained: std::sync::Mutex<Vec<cogzilla_raster::WorkingMemoryLease>>,
+}
+
+impl<'a> GridDecodeBudget<'a> {
+    pub(super) fn new(budget: &'a Arc<cogzilla_raster::WorkingMemoryBudget>) -> Self {
+        Self {
+            budget,
+            retained: Default::default(),
+        }
+    }
+}
+
 async fn fetch_and_decode_cached<F>(
     pmtiles: &PmTilesState,
     archive: &OpenedPmTiles,
-    z: u8,
-    x: u32,
-    y: u32,
+    (z, x, y): (u8, u32, u32),
+    grid: Option<&GridDecodeBudget<'_>>,
     key_tag: &str,
     decode: F,
 ) -> Result<Option<CachedDecodedTile>, TilerError>
@@ -512,13 +525,23 @@ where
         "s{}:{key_tag}:{}#{}:{z}/{x}/{y}",
         archive.store_id, archive.url, archive.validator
     );
-    pmtiles
+    let mut lease = None;
+    let cached = pmtiles
         .decoded_tile_cache
         .get_or_decode(&cache_key, || async {
             let Some((off, len)) = lookup_tile_byte_range(pmtiles, archive, z, x, y).await? else {
                 return Ok(None);
             };
             let bytes = fetch_uncompressed_tile_payload(pmtiles, archive, off, len).await?;
+            if let Some(grid) = grid {
+                let (w, h) =
+                    cogzilla_codec::raster_image_dimensions(&bytes, hint).map_err(map_codec_err)?;
+                // Filtered scanlines, interleaved image and alpha-expanded bands overlap.
+                lease = Some(
+                    grid.budget
+                        .try_acquire(u64::from(w).saturating_mul(h.into()).saturating_mul(24))?,
+                );
+            }
             let (entry, byte_len) = decode(&bytes, hint)?;
             pmtiles
                 .metrics
@@ -526,7 +549,23 @@ where
                 .fetch_add(byte_len as u64, Ordering::Relaxed);
             Ok(Some(entry))
         })
-        .await
+        .await?;
+    if let (Some(grid), Some(tile)) = (grid, &cached) {
+        let bytes = tile.byte_len() as u64;
+        let retained = match lease {
+            Some(mut lease) => {
+                lease.try_grow_to(bytes)?;
+                lease.shrink_to(bytes);
+                lease
+            }
+            None => grid.budget.try_acquire(bytes)?,
+        };
+        grid.retained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(retained);
+    }
+    Ok(cached)
 }
 
 pub async fn fetch_and_decode_elevation(
@@ -537,8 +576,20 @@ pub async fn fetch_and_decode_elevation(
     y: u32,
     encoding: TerrainEncoding,
 ) -> Result<Option<Arc<DecodedBand>>, TilerError> {
+    fetch_grid_elevation(pmtiles, archive, z, x, y, encoding, None).await
+}
+
+pub(super) async fn fetch_grid_elevation(
+    pmtiles: &PmTilesState,
+    archive: &OpenedPmTiles,
+    z: u8,
+    x: u32,
+    y: u32,
+    encoding: TerrainEncoding,
+    grid: Option<&GridDecodeBudget<'_>>,
+) -> Result<Option<Arc<DecodedBand>>, TilerError> {
     let tag = format!("elev:{}", encoding.as_str());
-    let cached = fetch_and_decode_cached(pmtiles, archive, z, x, y, &tag, |bytes, hint| {
+    let cached = fetch_and_decode_cached(pmtiles, archive, (z, x, y), grid, &tag, |bytes, hint| {
         let (_, _, band) = decode_terrain_tile(bytes, hint, encoding).map_err(map_codec_err)?;
         let len = band.data.byte_len();
         Ok((CachedDecodedTile::Elevation(Arc::new(band)), len))
@@ -558,8 +609,20 @@ pub async fn fetch_and_decode_raster(
     y: u32,
     apply_alpha_mask: bool,
 ) -> Result<Option<Arc<DecodedTile>>, TilerError> {
+    fetch_grid_raster(pmtiles, archive, z, x, y, apply_alpha_mask, None).await
+}
+
+pub(super) async fn fetch_grid_raster(
+    pmtiles: &PmTilesState,
+    archive: &OpenedPmTiles,
+    z: u8,
+    x: u32,
+    y: u32,
+    apply_alpha_mask: bool,
+    grid: Option<&GridDecodeBudget<'_>>,
+) -> Result<Option<Arc<DecodedTile>>, TilerError> {
     let tag = format!("rast:{}", u8::from(apply_alpha_mask));
-    let cached = fetch_and_decode_cached(pmtiles, archive, z, x, y, &tag, |bytes, hint| {
+    let cached = fetch_and_decode_cached(pmtiles, archive, (z, x, y), grid, &tag, |bytes, hint| {
         let tile = decode_raster_tile(bytes, hint, apply_alpha_mask).map_err(map_codec_err)?;
         let len: usize = tile.bands.iter().map(|b| b.data.byte_len()).sum();
         Ok((CachedDecodedTile::Raster(Arc::new(tile)), len))

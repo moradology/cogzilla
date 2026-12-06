@@ -994,7 +994,8 @@ mod async_tests {
         let h = ZarrHierarchy::open(&store).await.unwrap();
         let g = h.group(None).unwrap();
         let sv = select_variable(&h, None, Some("temp")).unwrap();
-        let caches = ZarrCaches::new();
+        let budget = std::sync::Arc::new(cogzilla_raster::WorkingMemoryBudget::new(48));
+        let caches = ZarrCaches::new().with_working_mem(budget.clone());
         let caps = ZarrCaps::default();
 
         let var_ctx = crate::zarr::ctx::ZarrVarCtx::new(&store, &caches, &sv);
@@ -1032,6 +1033,17 @@ mod async_tests {
             .read_window(&temporal, (0, 0, 2, 2), 4, &caps, None, false, None)
             .await
             .unwrap();
+        assert_eq!(budget.live_bytes(), 48);
+        let denied = var_ctx
+            .read_window(&single, (0, 0, 2, 2), 4, &caps, None, false, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            denied,
+            ZarrError::Work(cogzilla_raster::WorkError::Busy { .. })
+        ));
+        drop(wb_single);
+        assert_eq!(budget.live_bytes(), 32);
         assert_eq!(wb_temp.blocks.len(), 1);
         match &wb_temp.blocks[0].as_ref().expect("decoded temporal block").data {
             cogzilla_raster::BandData::F64(vals) => {
@@ -1040,6 +1052,8 @@ mod async_tests {
             other => panic!("expected BandData::F64, got {other:?}"),
         }
 
+        drop(wb_temp);
+        assert_eq!(budget.live_bytes(), 0);
         assert!(
             var_ctx
                 .read_window(&temporal, (1, 0, 1, 2), 4, &caps, None, false, None)
