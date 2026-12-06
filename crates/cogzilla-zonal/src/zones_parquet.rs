@@ -861,34 +861,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
 }
 
 fn encode_json_str_array(items: &[Option<String>]) -> String {
-    let mut out = String::from("[");
-    for (idx, item) in items.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        match item {
-            None => out.push_str("null"),
-            Some(s) => {
-                out.push('"');
-                for ch in s.chars() {
-                    match ch {
-                        '"' => out.push_str("\\\""),
-                        '\\' => out.push_str("\\\\"),
-                        '\n' => out.push_str("\\n"),
-                        '\r' => out.push_str("\\r"),
-                        '\t' => out.push_str("\\t"),
-                        c if (c as u32) < 0x20 => {
-                            out.push_str(&format!("\\u{:04x}", c as u32));
-                        }
-                        c => out.push(c),
-                    }
-                }
-                out.push('"');
-            }
-        }
-    }
-    out.push(']');
-    out
+    serde_json::to_string(items).unwrap_or_else(|_| "[]".into())
 }
 
 fn format_uuid_bytes(b: &[u8]) -> String {
@@ -932,25 +905,16 @@ fn decode_prop_values(
                 .map(|o| o.map_or(ZoneValue::Null, ZoneValue::Bool))
                 .collect())
         }
-        PhysicalType::Int32 => {
+        PhysicalType::Int32 | PhysicalType::Int64 => {
             let unsigned = leaf.is_unsigned_int();
+            let is_i32 = leaf.physical_type == PhysicalType::Int32;
             let vals = dc.into_flat_i64().map_err(map_err)?;
             Ok(vals
                 .into_iter()
                 .map(|o| match o {
-                    Some(v) if unsigned => ZoneValue::UInt(u64::from((v as i32) as u32)),
-                    Some(v) => ZoneValue::Int(v),
-                    None => ZoneValue::Null,
-                })
-                .collect())
-        }
-        PhysicalType::Int64 => {
-            let unsigned = leaf.is_unsigned_int();
-            let vals = dc.into_flat_i64().map_err(map_err)?;
-            Ok(vals
-                .into_iter()
-                .map(|o| match o {
-                    Some(v) if unsigned => ZoneValue::UInt(v as u64),
+                    Some(v) if unsigned => {
+                        ZoneValue::UInt(if is_i32 { u64::from((v as i32) as u32) } else { v as u64 })
+                    }
                     Some(v) => ZoneValue::Int(v),
                     None => ZoneValue::Null,
                 })
