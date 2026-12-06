@@ -1784,13 +1784,14 @@ where
             chunk_coords: Vec<u64>,
             shard_key: String,
         }
-        struct WarmShardedHit {
+        struct WarmShardedHit<T> {
             job: ShardedJob,
             validator: Option<String>,
+            band: T,
         }
 
         let mut misses: Vec<ShardedJob> = Vec::with_capacity(jobs.len());
-        let mut warm_by_shard: HashMap<String, Vec<WarmShardedHit>> = HashMap::new();
+        let mut warm_by_shard: HashMap<String, Vec<WarmShardedHit<T>>> = HashMap::new();
         for (slot, tx, ty) in jobs {
             let mut chunk_coords = base_chunk_coords.clone();
             chunk_coords[dims.y_axis] = ty as u64;
@@ -1818,69 +1819,51 @@ where
                 && let Some(entry) = store.get_decoded_chunk_at(&job.cache_key, cache_token)
                 && entry.payload.len() == decoded_chunk_bytes
             {
-                blocks[slot] = Some(extract_warm_plane(tx, ty, &entry.payload)?);
+                let band = extract_warm_plane(tx, ty, &entry.payload)?;
                 warm_by_shard
                     .entry(job.shard_key.clone())
                     .or_default()
                     .push(WarmShardedHit {
                         job,
                         validator: entry.validator.clone(),
+                        band,
                     });
-                continue;
+            } else {
+                misses.push(job);
             }
-            misses.push(job);
         }
 
-        let decode_and_store = |batch_jobs: &[ShardedJob],
-                                raw_slots: Vec<Option<(Vec<u8>, String)>>,
-                                shard_meta: &HashMap<String, crate::sharding::ShardFetchMeta>,
-                                blocks: &mut [Option<T>]|
-         -> Result<(), ZarrError> {
-            let fetched: Vec<FetchedChunkItem> = batch_jobs
-                .iter()
-                .zip(raw_slots)
-                .filter_map(|(job, raw_opt)| {
-                    raw_opt.map(|(raw, key)| {
-                        let validator = shard_meta
-                            .get(&job.shard_key)
-                            .and_then(|m| m.validator.clone());
-                        FetchedChunkItem {
-                            slot: job.slot,
-                            tx: job.tx,
-                            ty: job.ty,
-                            cache_key: Some(job.cache_key.clone()),
-                            key,
-                            raw,
-                            validator,
-                        }
-                    })
-                })
-                .collect();
-            decode_and_store_batch(fetched, blocks)
+        // Warm siblings from the same shard that disagree on revision must be refetched together.
+        warm_by_shard.retain(|_, hits| {
+            let consistent = hits
+                .first()
+                .is_none_or(|first| hits[1..].iter().all(|h| h.validator == first.validator));
+            if !consistent {
+                misses.extend(hits.drain(..).map(|h| h.job));
+            }
+            consistent
+        });
+
+        let to_fetched = |job: ShardedJob,
+                          raw_opt: Option<(Vec<u8>, String)>,
+                          shard_meta: &HashMap<String, crate::sharding::ShardFetchMeta>| {
+            raw_opt.map(|(raw, key)| {
+                let validator = shard_meta
+                    .get(&job.shard_key)
+                    .and_then(|m| m.validator.clone());
+                FetchedChunkItem {
+                    slot: job.slot,
+                    tx: job.tx,
+                    ty: job.ty,
+                    cache_key: Some(job.cache_key),
+                    key,
+                    raw,
+                    validator,
+                }
+            })
         };
 
-        // If multiple warm decoded hits from the same shard disagree on shard validator (e.g.
-        // chunk 0 warmed at rev-A, shard replaced, chunk 1 warmed at rev-B, then a window covers
-        // both), invalidate those warm hits and refetch the shard's blocks together consistently.
-        let disagreeing_shards: Vec<String> = warm_by_shard
-            .iter()
-            .filter_map(|(shard_key, hits)| {
-                let first = &hits.first()?.validator;
-                hits.iter()
-                    .skip(1)
-                    .any(|h| &h.validator != first)
-                    .then(|| shard_key.clone())
-            })
-            .collect();
-        for shard_key in disagreeing_shards {
-            if let Some(hits) = warm_by_shard.remove(&shard_key) {
-                for hit in hits {
-                    blocks[hit.job.slot] = None;
-                    misses.push(hit.job);
-                }
-            }
-        }
-
+        let mut refetch_all: Vec<ShardedJob> = Vec::new();
         if !misses.is_empty() {
             let inner_indices: Vec<Vec<u64>> =
                 misses.iter().map(|j| j.chunk_coords.clone()).collect();
@@ -1894,74 +1877,58 @@ where
                 concurrency,
             )
             .await?;
-            decode_and_store(&misses, raw_slots, &shard_meta, &mut blocks)?;
 
-            // Check whether any cold sibling read observed a shard replacement or a different
-            // shard revision than a warm decoded block from the same shard in this window (#1703).
-            let mut retry_warm: Vec<ShardedJob> = Vec::new();
+            // Any shard whose cold fetch observed a replacement or a different revision than its
+            // provisional warm siblings (#1703) falls straight through to one whole-group refetch.
+            let mut conflicted: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
             for (shard_key, smeta) in &shard_meta {
-                let Some(warm_hits) = warm_by_shard.get(shard_key) else {
-                    continue;
-                };
-                let inconsistent = smeta.replaced
-                    || warm_hits.iter().any(|w| w.validator != smeta.validator);
-                if inconsistent && let Some(hits) = warm_by_shard.remove(shard_key) {
-                    for hit in hits {
-                        blocks[hit.job.slot] = None;
-                        retry_warm.push(hit.job);
-                    }
+                let conflict = warm_by_shard.get(shard_key).is_some_and(|hits| {
+                    smeta.replaced || hits.iter().any(|w| w.validator != smeta.validator)
+                });
+                if conflict && let Some(hits) = warm_by_shard.remove(shard_key) {
+                    conflicted.insert(shard_key.as_str());
+                    refetch_all.extend(hits.into_iter().map(|h| h.job));
                 }
             }
 
-            if !retry_warm.is_empty() {
-                let retry_indices: Vec<Vec<u64>> =
-                    retry_warm.iter().map(|j| j.chunk_coords.clone()).collect();
-                let (retry_raw, retry_meta) = fetch_sharded_raw_batch_with_meta(
-                    store,
-                    prefix,
-                    meta,
-                    scfg,
-                    &index_cache,
-                    &retry_indices,
-                    concurrency,
-                )
-                .await?;
-                decode_and_store(&retry_warm, retry_raw, &retry_meta, &mut blocks)?;
-
-                // If the shard changed *again* while re-fetching the warm blocks, re-fetch every
-                // requested block (both originally-warm and originally-cold) of those shards
-                // together in one consistent batch.
-                let mut double_changed_shards: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                for (shard_key, rmeta) in &retry_meta {
-                    let prev_val = shard_meta.get(shard_key).and_then(|m| m.validator.as_ref());
-                    if rmeta.replaced || rmeta.validator.as_ref() != prev_val {
-                        double_changed_shards.insert(shard_key.clone());
-                    }
-                }
-                if !double_changed_shards.is_empty() {
-                    let mut all_affected: Vec<ShardedJob> = Vec::new();
-                    for job in misses.into_iter().chain(retry_warm) {
-                        if double_changed_shards.contains(&job.shard_key) {
-                            blocks[job.slot] = None;
-                            all_affected.push(job);
-                        }
-                    }
-                    let all_indices: Vec<Vec<u64>> =
-                        all_affected.iter().map(|j| j.chunk_coords.clone()).collect();
-                    let (final_raw, final_meta) = fetch_sharded_raw_batch_with_meta(
-                        store,
-                        prefix,
-                        meta,
-                        scfg,
-                        &index_cache,
-                        &all_indices,
-                        concurrency,
-                    )
-                    .await?;
-                    decode_and_store(&all_affected, final_raw, &final_meta, &mut blocks)?;
+            let mut consistent_fetched: Vec<FetchedChunkItem> = Vec::new();
+            for (job, raw_opt) in misses.into_iter().zip(raw_slots) {
+                if conflicted.contains(job.shard_key.as_str()) {
+                    refetch_all.push(job);
+                } else if let Some(item) = to_fetched(job, raw_opt, &shard_meta) {
+                    consistent_fetched.push(item);
                 }
             }
+            decode_and_store_batch(consistent_fetched, &mut blocks)?;
+        }
+
+        // Commit surviving provisional warm hits once all siblings in their shard agree.
+        for hits in warm_by_shard.into_values() {
+            for hit in hits {
+                blocks[hit.job.slot] = Some(hit.band);
+            }
+        }
+
+        if !refetch_all.is_empty() {
+            let all_indices: Vec<Vec<u64>> =
+                refetch_all.iter().map(|j| j.chunk_coords.clone()).collect();
+            let (final_raw, final_meta) = fetch_sharded_raw_batch_with_meta(
+                store,
+                prefix,
+                meta,
+                scfg,
+                &index_cache,
+                &all_indices,
+                concurrency,
+            )
+            .await?;
+            let fetched: Vec<FetchedChunkItem> = refetch_all
+                .into_iter()
+                .zip(final_raw)
+                .filter_map(|(job, raw_opt)| to_fetched(job, raw_opt, &final_meta))
+                .collect();
+            decode_and_store_batch(fetched, &mut blocks)?;
         }
     } else {
         let mut miss_jobs: Vec<(usize, u32, u32)> = Vec::with_capacity(jobs.len());
