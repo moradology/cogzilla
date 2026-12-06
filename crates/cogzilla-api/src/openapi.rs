@@ -846,7 +846,7 @@ pub fn build_openapi_spec() -> Value {
     get(&mut paths, "/zarr/dataset/coordinates/{name}", "Zarr", "Return 1-D coordinate array values (with optional CF time decoding)",
         concat(&[&[P::Path("name", "string", "Coordinate array name").to_json()], &zarr_ug, &[P::Bool("decode_times", "Decode CF time coordinates to ISO-8601 (default true)").to_json()]]), "application/json");
 
-    let ts_common = declared(ps(&[
+    let ts_base = ps(&[
         P::ReqStr("url", "Zarr store URL"), P::Str("variable", "Zarr array variable name"), P::Str("group", "Group subtree path"),
         P::Arr("sel", "string", "Repeatable xarray-style selector (including sel=time=start..end and non-time dimension pinning)"),
         P::Bool("decode_times", "Decode CF time coordinates to ISO-8601 (default true)"),
@@ -854,11 +854,11 @@ pub fn build_openapi_spec() -> Value {
         P::Str("resampling", ""),
         P::Str("nodata", "Override internal nodata value"), P::Bool("unscale", "Apply dataset internal scale/offset"),
         P::Str("f", "Response format (json or ndjson)"),
-    ]), ParamSurface::Point);
+    ]);
     get(&mut paths, "/zarr/timeseries/{lon},{lat}", "Zarr", "Chunk-amortized point time-series extraction (JSON or streaming ?f=ndjson)",
-        concat(&[&ps(&[P::Path("lon", "number", "Point X / longitude coordinate"), P::Path("lat", "number", "Point Y / latitude coordinate")]), &ts_common]), "application/json");
+        concat(&[&ps(&[P::Path("lon", "number", "Point X / longitude coordinate"), P::Path("lat", "number", "Point Y / latitude coordinate")]), &declared(ts_base.clone(), ParamSurface::Point)]), "application/json");
     post(&mut paths, "/zarr/timeseries", "Zarr", "Chunk-amortized batch point or analytical zonal time-series extraction (JSON or streaming ?f=ndjson)",
-        concat(&[&ts_common, &ps(&[
+        concat(&[&declared(ts_base, ParamSurface::ZarrTimeseriesPost), &ps(&[
             P::Bool("area_weighted", "Weight zonal statistics by WGS84 ellipsoidal pixel area (default true)"),
             P::Bool("return_geometry", "Include GeoJSON geometry in zonal JSON response (default true)"),
         ])]), GEOJSON_REF, "application/json");

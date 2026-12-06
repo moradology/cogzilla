@@ -1128,13 +1128,19 @@ async fn pgstac_routes_accept_exactly_what_openapi_advertises() {
                     continue;
                 }
                 let (got, detail) = status(format!("&{name}={value}")).await;
-                if (got == baseline) != accepted {
+                let ok = if accepted { got == baseline } else { (400..500).contains(&got) };
+                if !ok {
                     mismatches.push(format!("GET {path} {name}={value}: {got} {detail} (without it {baseline}), advertised {}", if accepted { "accepted" } else { "rejected" }));
                 }
                 checked += 1;
             }
         }
     }
+    // Format-dependent pgSTAC item route: `resampling=max` succeeds on PNG and fails with 4xx on GeoTIFF.
+    let item_tile_png = http.get(&format!("/collections/{cid}/items/{iid}/tiles/WebMercatorQuad/7/66/45.png?assets=visual&resampling=max")).await;
+    assert!(item_tile_png.status().is_success(), "pgSTAC item PNG must accept resampling=max, got {}", item_tile_png.status());
+    let item_tile_tif = http.get(&format!("/collections/{cid}/items/{iid}/tiles/WebMercatorQuad/7/66/45.tif?assets=visual&resampling=max")).await;
+    assert!(item_tile_tif.status().is_client_error(), "pgSTAC item TIF must reject resampling=max with 4xx, got {}", item_tile_tif.status());
     assert!(checked > 100, "only {checked} cases checked");
     assert!(mismatches.is_empty(), "{} of {checked} cases disagree with /openapi.json:\n{}", mismatches.len(), mismatches.join("\n"));
     let _ = std::fs::remove_file(&tif);

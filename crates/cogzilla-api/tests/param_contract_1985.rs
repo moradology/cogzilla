@@ -123,6 +123,12 @@ async fn raster_routes_accept_exactly_what_openapi_advertises() {
     assert!(omitted == as_default, "omitted return_mask must behave as the advertised default");
     assert!(omitted != flipped, "the fixture must show the mask");
     assert_eq!(png("&return_mask=maybe").await.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let ts_post_resampling = param(&spec, "/zarr/timeseries", "post", "resampling");
+    assert!(
+        ts_post_resampling["description"].as_str().unwrap().contains("Applies only to Point/MultiPoint inputs"),
+        "POST /zarr/timeseries must document that resampling applies only to point inputs"
+    );
 }
 
 

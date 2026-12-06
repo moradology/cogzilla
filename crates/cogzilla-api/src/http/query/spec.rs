@@ -68,8 +68,10 @@ pub(crate) enum ParamSurface {
     NumericRaster,
     /// `*/contours`, whose default depends on `algorithm`.
     Vector,
-    /// Batch points and Zarr timeseries.
+    /// Batch points and `GET /zarr/timeseries/{lon},{lat}`.
     Point,
+    /// `POST /zarr/timeseries`: point interpolation applies only to Point/MultiPoint inputs.
+    ZarrTimeseriesPost,
     /// `POST /*/profile`.
     Profile,
     /// pgSTAC mosaic tiles, points, parts, and statistics.
@@ -88,9 +90,11 @@ impl ParamSurface {
     fn accepts(self, r: &ResampleName) -> bool {
         match self {
             Self::Raster | Self::NumericRaster | Self::Vector => true,
-            Self::Point | Self::Profile => PointResample::from_mode(r.mode).is_ok(),
+            Self::Point | Self::ZarrTimeseriesPost | Self::Profile => PointResample::from_mode(r.mode).is_ok(),
             #[cfg(feature = "pgstac")]
-            Self::PgStac | Self::PgRenderCheck | Self::PgItem => r.strict_read,
+            Self::PgStac | Self::PgRenderCheck => r.strict_read,
+            #[cfg(feature = "pgstac")]
+            Self::PgItem => true,
         }
     }
 
@@ -104,12 +108,13 @@ impl ParamSurface {
             Self::Raster | Self::NumericRaster => format!("Resampling method (case-insensitive; alias 'resample' also accepted; default '{default}')"),
             Self::Vector => "Resampling method (case-insensitive; alias 'resample' also accepted; default 'bilinear', or 'nearest' with algorithm=polygonize)".to_string(),
             Self::Point | Self::Profile => format!("Point interpolation method (case-insensitive; default '{default}')"),
+            Self::ZarrTimeseriesPost => format!("Point interpolation method (case-insensitive; default '{default}'). Applies only to Point/MultiPoint inputs; ignored for Polygon/MultiPolygon zonal inputs"),
             #[cfg(feature = "pgstac")]
             Self::PgStac => format!("Resampling method (lowercase; alias 'resample' accepted on mosaic tiles when 'resampling' is omitted; default '{default}')"),
             #[cfg(feature = "pgstac")]
             Self::PgRenderCheck => format!("Resampling method (lowercase; default '{default}')"),
             #[cfg(feature = "pgstac")]
-            Self::PgItem => format!("Resampling method (lowercase; default '{default}'). PNG, JPEG, and WebP renders without per-asset options also accept cubicspline, min, max, med, q1, q3, sum, and any case"),
+            Self::PgItem => format!("Resampling method (default '{default}'). PNG, JPEG, and WebP renders without per-asset options accept all listed values (case-insensitive); .npy, .tif, and per-asset-option renders accept only lowercase nearest, bilinear, cubic, cubic_spline, lanczos, average, mode, gauss, and rms"),
         };
         let names: Vec<&str> = RESAMPLE_NAMES.iter().filter(|r| self.accepts(r)).map(|r| r.name).collect();
         let schema = if self == Self::Vector {
@@ -124,7 +129,7 @@ impl ParamSurface {
 
     pub(crate) fn rescale_param(self) -> Value {
         let (description, examples) = match self {
-            Self::Raster | Self::Vector | Self::Point | Self::Profile => (
+            Self::Raster | Self::Vector | Self::Point | Self::ZarrTimeseriesPost | Self::Profile => (
                 "Repeatable numeric min,max rescale range(s) (comma- or semicolon-separated, optional brackets), or overview-backed quantile stretch 'auto' / p<lo>,p<hi> (e.g. p2,p98) on /cog, /stac, and /zarr",
                 json!({
                     "single_range": { "summary": "Single numeric range", "value": ["0,10"] },
