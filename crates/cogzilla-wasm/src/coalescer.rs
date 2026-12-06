@@ -66,7 +66,8 @@ pub(crate) mod wasm_impl {
     use super::*;
     use bytes::Bytes;
     use cogzilla_tiler::{
-        FetchByteStore, IoError, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges,
+        FetchByteStore, IoError, RangeResponse, RemoteValidator, TileByteReq,
+        WebResponseStreamReader, coalesce_ranges,
     };
     use rustc_hash::FxHashMap;
     use wasm_bindgen::JsCast;
@@ -76,7 +77,7 @@ pub(crate) mod wasm_impl {
 
     use crate::range_cache::CompressedRangeCache;
 
-    fn clone_io_error(err: &IoError) -> IoError {
+    pub(crate) fn clone_io_error(err: &IoError) -> IoError {
         match err {
             IoError::HttpStatus { status, url } => IoError::HttpStatus {
                 status: *status,
@@ -495,24 +496,7 @@ pub(crate) mod wasm_impl {
         let etag = hdrs.etag;
         let last_modified = hdrs.last_modified;
 
-        let body = js_sys::Reflect::get(&resp_val, &JsValue::from_str("body"))
-            .unwrap_or(JsValue::NULL);
-        let reader_opt = if !body.is_null() && !body.is_undefined() {
-            js_sys::Reflect::get(&body, &JsValue::from_str("getReader"))
-                .ok()
-                .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
-                .and_then(|get_reader| get_reader.call0(&body).ok())
-                .and_then(|reader| {
-                    let read_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("read"))
-                        .ok()?
-                        .dyn_into::<js_sys::Function>()
-                        .ok()?;
-                    Some((reader, read_fn))
-                })
-        } else {
-            None
-        };
-        let Some((reader, read_fn)) = reader_opt else {
+        let Some(reader) = WebResponseStreamReader::try_open(&resp_val) else {
             // Reuse the already-fetched 206 `Response` via `arrayBuffer()` instead of issuing a
             // duplicate GET through `FetchByteStore`.
             if let Ok(ab_fn) = js_sys::Reflect::get(&resp_val, &JsValue::from_str("arrayBuffer"))
@@ -548,28 +532,6 @@ pub(crate) mod wasm_impl {
                 return Ok(true);
             }
             return Ok(false);
-        };
-        let cancel_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("cancel"))
-            .ok()
-            .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
-        let release_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("releaseLock"))
-            .ok()
-            .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
-
-        struct ReaderLockGuard {
-            reader: JsValue,
-            release_fn: Option<js_sys::Function>,
-        }
-        impl Drop for ReaderLockGuard {
-            fn drop(&mut self) {
-                if let Some(release) = self.release_fn.take() {
-                    let _ = release.call0(&self.reader);
-                }
-            }
-        }
-        let _lock_guard = ReaderLockGuard {
-            reader: reader.clone(),
-            release_fn,
         };
 
         struct StreamSlot {
@@ -620,40 +582,13 @@ pub(crate) mod wasm_impl {
 
         loop {
             if active == 0 || flight.is_aborted() {
-                // CSP-safe fire-and-forget reader.cancel(): never blocks on an idle cloned
-                // Response sibling and never invokes `new Function()` (#1665).
-                if let Some(ref cancel) = cancel_fn
-                    && let Ok(p) = cancel.call0(&reader)
-                    && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
-                {
-                    spawn_local(async move {
-                        let _ = JsFuture::from(promise).await;
-                    });
-                }
+                reader.cancel_detached();
                 break;
             }
-            let read_promise = read_fn
-                .call0(&reader)
-                .map_err(|e| IoError::Transport(format!("ReadableStream.read() failed: {e:?}")))?
-                .dyn_into::<js_sys::Promise>()
-                .map_err(|_| IoError::Transport("ReadableStream.read() returned non-Promise".into()))?;
-            let chunk_obj = JsFuture::from(read_promise)
-                .await
-                .map_err(|e| IoError::Transport(format!("ReadableStream.read() rejected: {e:?}")))?;
-            let done = js_sys::Reflect::get(&chunk_obj, &JsValue::from_str("done"))
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if done {
+            let Some(u8arr) = reader.next_chunk().await? else {
                 clean_eof = true;
                 break;
-            }
-            let val = js_sys::Reflect::get(&chunk_obj, &JsValue::from_str("value"))
-                .unwrap_or(JsValue::UNDEFINED);
-            if val.is_null() || val.is_undefined() {
-                continue;
-            }
-            let u8arr = js_sys::Uint8Array::new(&val);
+            };
             let chunk_len = u8arr.length() as usize;
             if chunk_len == 0 {
                 continue;
@@ -714,7 +649,7 @@ pub(crate) mod wasm_impl {
             }
         }
 
-        drop(_lock_guard);
+        drop(reader);
 
         // Handle remaining incomplete (non-cancelled) slots with the same EOF contract as the
         // buffered path: a clean EOF with unknown total length satisfies range probes, whereas a
@@ -1027,6 +962,9 @@ pub(crate) mod wasm_impl {
 /// Slice a single requested `[offset..offset+len]` sub-range out of a fetched coalesced span,
 /// enforcing `total_size` truncation checks when known and treating short reads as clean EOF when
 /// `total_size` is unknown.
+#[cfg(target_arch = "wasm32")]
+pub(crate) use wasm_impl::clone_io_error;
+
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn slice_coalesced_range(
     span_start: u64,
