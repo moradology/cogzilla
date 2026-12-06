@@ -276,13 +276,13 @@ macro_rules! private_layout_tests {
         $crate::layout_reflection_tests::layout_tests! {
             layout_colormap_params: ColormapParams {
                 src_w, src_h, src_stride, dst_w, dst_h, mode, rescale_min, inv_range_255,
-                _pad0, coord_mode, scale_x, scale_y,
+                nodata_merged, coord_mode, scale_x, scale_y,
             } => COLORMAP_WGSL(0, 0);
             layout_terrain_params: TerrainParams {
                 src_w, src_h, src_stride, dst_w, dst_h, resample_mode, alg_mode, coord_mode,
                 inv_dx, inv_dy, z_factor, sun_e, sun_n, sun_u, rescale_min, inv_range_255,
                 inv_range_254, _pad1, _pad2, _pad3, horizon_radius, horizon_dirs, penumbra_deg,
-                ambient_svf, formula_flags, saturation, alg_submode, _pad5,
+                ambient_svf, formula_flags, saturation, alg_submode, altitude_deg,
             } => TERRAIN_WGSL(0, 0);
             layout_expr_params: ExprParams {
                 src_w, src_h, src_stride, band_stride, dst_w, dst_h, num_bands, num_instrs,
@@ -303,8 +303,8 @@ macro_rules! private_layout_tests {
     (batch) => {
         $crate::layout_reflection_tests::layout_tests! {
             layout_batch_params: BatchParams {
-                src_w, src_h, src_stride, tile_w, tile_h, batch_size, mode, scale_x, rescale_min,
-                inv_range_255, _pad0, scale_y,
+                src_w, src_h, src_stride, tile_w, tile_h, batch_size, mode, nodata_merged, rescale_min,
+                inv_range_255, _pad0, _pad1,
             } => BATCH_TILE_WGSL(0, 0);
         }
     };
@@ -318,12 +318,12 @@ macro_rules! private_layout_tests {
                 cov_eps, pixel_set_eps, _pad0, _pad1,
             } => WEIGHTED_STATS_WGSL(0, 0);
             layout_weighted_partial: WeightedPartial {
-                min_val, max_val, w_total, w_sum, c_total, c_sum, area_valid, max_w, valid_px,
-                masked_px, _pad0, _pad1,
+                min_val, max_val, w_total, w_sum, c_total, c_sum, area_valid, _pad, valid_px,
+                masked_px,
             } => WEIGHTED_STATS_WGSL(0, 4);
             layout_weighted_resolved: WeightedResolved {
                 min_val, max_val, w_total, w_sum, mean, c_total, c_sum, area_valid, p_inv_span,
-                h_min, h_max, h_inv_span, inv_max_w, valid_px, masked_px, _pad0,
+                h_min, h_max, h_inv_span, set_eps, valid_px, masked_px, _pad0,
             } => WEIGHTED_STATS_WGSL(0, 5);
         }
     };
@@ -358,12 +358,12 @@ pub(crate) use private_layout_tests;
 
 layout_tests! {
     layout_stats_params: StatsParams {
-        len, num_wg, has_nodata, num_bins, has_hist_range, nodata_val, h_min, h_max,
+        len, num_wg, has_nodata, num_bins, width, stride, member_min, member_max, has_hist_range, nodata_val, h_min, h_max,
     } => STATS_WGSL(0, 0);
-    layout_partial_stats: PartialStats { min_val, max_val, sum, count } => STATS_WGSL(0, 2);
+    layout_partial_stats: PartialStats { min_val, max_val, sum, count, anchor } => STATS_WGSL(0, 2);
     layout_resolved_stats: ResolvedStats {
         min_val, max_val, sum, mean, p_inv_span, h_min, h_max, h_inv_span, valid_count,
-        _pad0, _pad1, _pad2,
+        anchor, _pad1, _pad2,
     } => STATS_WGSL(0, 3);
     layout_gpu_instr: GpuInstr { opcode, imm_u32, imm_f32, _pad }
         => EXPR_WGSL(0, 4), WEIGHTED_EXPR_WGSL(0, 3);

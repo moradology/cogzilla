@@ -1,3 +1,8 @@
+fn nearest_coord(x: f32) -> i32 {
+    let base = floor(x);
+    return i32(base) + i32(x - base >= 0.5);
+}
+
 fn sample_checked(band: u32, x: i32, y: i32) -> f32 {
     if (x < 0 || y < 0 || x >= i32(params.src_w) || y >= i32(params.src_h)) {
         return nan_f32();
@@ -123,7 +128,7 @@ fn sample_fixed_band(band: u32, mode: u32, u: f32, v: f32) -> f32 {
         if (!in_sample_extent(u, v)) {
             return nan_f32();
         }
-        return sample_checked(band, i32(floor(u + 0.5)), i32(floor(v + 0.5)));
+        return sample_checked(band, nearest_coord(u), nearest_coord(v));
     } else {
         return sample_lanczos3(band, u, v);
     }
@@ -207,7 +212,7 @@ fn sample_widened_band(band: u32, mode: u32, u: f32, v: f32, sx: f32, sy: f32) -
         return nan_f32();
     }
     if (mode == 3u) {
-        return sample_checked(band, i32(floor(u + 0.5)), i32(floor(v + 0.5)));
+        return sample_checked(band, nearest_coord(u), nearest_coord(v));
     }
     let res = sample_widened_band_pass(band, mode, u, v, sx, sy);
     if (res.y > 0.5) {

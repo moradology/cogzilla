@@ -44,7 +44,7 @@ struct ColormapParams {
     mode: u32,
     rescale_min: f32,
     inv_range_255: f32,
-    _pad0: u32,
+    nodata_merged: u32,
     coord_mode: u32,
     scale_x: f32,
     scale_y: f32,
@@ -81,7 +81,7 @@ struct TerrainParams {
     saturation: f32,
     /// Sub-mode for the algorithm in `alg_mode`; [`DemAlgorithm::gpu_submode`] is the only writer.
     alg_submode: u32,
-    _pad5: u32,
+    altitude_deg: f32,
 }
 
 #[repr(C)]
@@ -2019,6 +2019,7 @@ struct TerrainAlgUniforms {
     sun_e: f32,
     sun_n: f32,
     sun_u: f32,
+    altitude_deg: f32,
     z_factor: f32,
     pad1: f32,
     pad2: f32,
@@ -2035,6 +2036,7 @@ impl TerrainAlgUniforms {
             sun_e: 0.0,
             sun_n: 0.0,
             sun_u: 1.0,
+            altitude_deg: 0.0,
             z_factor: 1.0,
             pad1: 0.0,
             pad2: 0.0,
@@ -2087,6 +2089,7 @@ impl TerrainAlgUniforms {
                 }
                 u.sun_u = alt.sin();
                 u.z_factor = z_factor;
+                u.altitude_deg = altitude_deg;
                 u.pad1 = blend_intensity.clamp(0.0, 1.0);
                 u.pad2 = if multidirectional { 1.0 } else { 0.0 };
                 u.pad3 = azimuth_deg.to_radians();
@@ -2140,7 +2143,7 @@ impl TerrainAlgUniforms {
                 penumbra_deg,
             } => {
                 u.z_factor = z_factor;
-                u.pad2 = altitude_deg;
+                u.altitude_deg = altitude_deg;
                 u.pad3 = azimuth_deg.to_radians();
                 u.horizon_radius = u32::from(radius.clamp(8, 64));
                 u.horizon_dirs = 1;
@@ -2578,7 +2581,11 @@ impl WorkerGpu {
             mode: mode.as_u32(),
             rescale_min,
             inv_range_255,
-            _pad0: 0,
+            nodata_merged: if output == CoalescedOutput::IndexedU8 {
+                crate::colormap::nodata_merged(&lut_u32)
+            } else {
+                0
+            },
             coord_mode,
             scale_x,
             scale_y,
@@ -2850,7 +2857,11 @@ impl WorkerGpu {
             inv_range_254,
             _pad1: u.pad1,
             _pad2: u.pad2,
-            _pad3: if tpi_window_r.is_some() { tpi_inv_norm } else { u.pad3 },
+            _pad3: if matches!(alg, DemAlgorithm::Tpi { .. }) {
+                tpi_inv_norm
+            } else {
+                u.pad3
+            },
             horizon_radius: u.horizon_radius,
             horizon_dirs: u.horizon_dirs,
             penumbra_deg: u.penumbra_deg,
@@ -2858,7 +2869,7 @@ impl WorkerGpu {
             formula_flags,
             saturation,
             alg_submode: alg.gpu_submode(),
-            _pad5: 0,
+            altitude_deg: u.altitude_deg,
         };
         self.queue
             .write_buffer(&slot.tr_params_buf, 0, bytemuck::bytes_of(&params));
@@ -3598,6 +3609,11 @@ impl WorkerGpu {
                 "WithJpeg requires an inner Rgba8 job".into(),
             ));
         };
+        if !crate::jpeg::jpeg_dimensions_supported(dst_w, dst_h) {
+            return Err(GpuError::InvalidDimensions(
+                "invalid dimensions for GPU JPEG".into(),
+            ));
+        }
         let mcu_w = (dst_w as u32).div_ceil(16);
         let mcu_h = (dst_h as u32).div_ceil(16);
         let jpeg_words = (mcu_w as usize) * (mcu_h as usize) * 192;
@@ -3650,20 +3666,8 @@ impl WorkerGpu {
             ));
         };
         let len = dst_w * dst_h;
-        let len_u32 = len as u32;
-        let num_wg = len_u32.div_ceil(256 * 16).clamp(1, crate::stats::MAX_WG);
-        let n_bins = num_bins.clamp(1, crate::stats::CDF_BINS) as u32;
-        let (hr_min, hr_max) = hist_range.unwrap_or((0.0, 0.0));
-        let params = crate::stats::StatsParams {
-            len: len_u32,
-            num_wg,
-            has_nodata: u32::from(nodata.is_some()),
-            num_bins: n_bins,
-            has_hist_range: u32::from(hist_range.is_some()),
-            nodata_val: nodata.unwrap_or(0.0),
-            h_min: hr_min as f32,
-            h_max: hr_max as f32,
-        };
+        let params = crate::stats::StatsParams::new(len, (1, 1), nodata, num_bins, hist_range)?;
+        let num_wg = params.num_wg;
         slot.ensure_stats_slot(&self.device)?;
         let sb = slot
             .stats_slot

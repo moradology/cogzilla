@@ -31,7 +31,7 @@ struct TerrainParams {
     saturation: f32,
     /// Algorithm sub-mode from DemAlgorithm::gpu_submode(): curvature kind (0..=4), openness kind (0/1), or normalize flag (0/1 for tri/roughness/tpi).
     alg_submode: u32,
-    _pad5: u32,
+    altitude_deg: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: TerrainParams;
@@ -345,9 +345,7 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
             return 0.0;
         }
         let raw = z_c - sum / f32(cnt);
-        if (params.alg_submode == 1u) {
-            return raw * 0.5 * (params.inv_dx + params.inv_dy);
-        }
+        if (params.alg_submode == 1u) { return raw * params._pad3; }
         return raw;
     } else {
         return nan_f32();
@@ -401,7 +399,14 @@ fn eval_shaded_relief_rgba8(lx: u32, ly: u32, apply_formula: bool) -> u32 {
         dot = (nx * params.sun_e + ny * params.sun_n + params.sun_u) / sqrt(nx * nx + ny * ny + 1.0);
     }
     let modulated = oklab_modulate_rgba8(base_rgba, dot, params.sun_u, params._pad1);
-    if (!apply_formula || (params.formula_flags & 3u) == 0u) {
+    if (!apply_formula) {
+        return modulated;
+    }
+    return relief_color_formula(modulated);
+}
+
+fn relief_color_formula(modulated: u32) -> u32 {
+    if ((params.formula_flags & 3u) == 0u) {
         return modulated;
     }
     var r = modulated & 0xffu;
@@ -854,27 +859,26 @@ fn tpi_vert_indexed_u8(
 
 const TAU_F32: f32 = 6.283185307179586;
 
-fn eval_uv_extrap_f32(sx: f32, sy: f32) -> vec2<f32> {
-    let x0 = i32(floor(sx));
-    let y0 = i32(floor(sy));
-    let fx = sx - f32(x0);
-    let fy = sy - f32(y0);
-    if (fx < 1e-5 && fy < 1e-5) {
-        return eval_uv_extrap(x0, y0);
+// Interpolate destination DEM samples. Snap near-integral offsets like the CPU ray table.
+fn ray_elevation(pixel: vec2<i32>, offset: vec2<f32>) -> f32 {
+    let snapped = select(offset, round(offset), abs(offset - round(offset)) < vec2<f32>(1e-5));
+    let base = pixel + vec2<i32>(floor(snapped));
+    let frac = fract(snapped);
+    var rows: array<f32, 2>;
+    for (var y = 0; y <= i32(frac.y > 0.0); y++) {
+        var z0 = 0.0;
+        for (var x = 0; x <= i32(frac.x > 0.0); x++) {
+            let uv = eval_uv_extrap(base.x + x, base.y + y);
+            let z = sample_elev(uv.x, uv.y);
+            if (!is_finite_f32(z)) { return nan_f32(); }
+            if (x == 0) { z0 = z; } else { z0 += frac.x * (z - z0); }
+        }
+        rows[y] = z0;
     }
-    let uv00 = eval_uv_extrap(x0, y0);
-    let uv10 = eval_uv_extrap(x0 + 1, y0);
-    let uv01 = eval_uv_extrap(x0, y0 + 1);
-    let uv11 = eval_uv_extrap(x0 + 1, y0 + 1);
-    let top = mix(uv00, uv10, fx);
-    let bot = mix(uv01, uv11, fx);
-    return mix(top, bot, fy);
+    if (frac.y == 0.0) { return rows[0]; }
+    return rows[0] + frac.y * (rows[1] - rows[0]);
 }
 
-/// Unified horizon ray-marcher for `svf` (11), `openness` (12), and `shadows` (13).
-/// Keeping a single `eval_uv_extrap_f32` + `sample_elev` call site avoids 4x shader IR
-/// blowup in software Vulkan JITs (e.g. Mesa Lavapipe), where inlining `sample_mode_1band`
-/// four times inside nested loops pushed first-dispatch compilation past wgpu's 60s wait ceiling.
 fn eval_horizon_pixel(px: u32, py: u32) -> f32 {
     let uv_c = eval_uv(px, py);
     let z_c = sample_elev(uv_c.x, uv_c.y);
@@ -896,8 +900,9 @@ fn eval_horizon_pixel(px: u32, py: u32) -> f32 {
     if (!is_svf && !is_openness && !is_shadow) {
         return nan_f32();
     }
-    let altitude_deg = params._pad2;
+    let altitude_deg = params.altitude_deg;
     let penumbra_deg = params.penumbra_deg;
+    if (is_shadow && altitude_deg == 90.0 && penumbra_deg <= 1e-4) { return 1.0; }
     if (is_shadow && altitude_deg <= 0.0 && (penumbra_deg <= 1e-4 || altitude_deg <= -0.5 * penumbra_deg)) {
         return 0.0;
     }
@@ -922,8 +927,7 @@ fn eval_horizon_pixel(px: u32, py: u32) -> f32 {
         var has_valid: bool = false;
         for (var k: u32 = 1u; k <= radius; k += 1u) {
             let kf = f32(k);
-            let uv = eval_uv_extrap_f32(f32(px) + kf * step_x, f32(py) + kf * step_y);
-            let z_k = sample_elev(uv.x, uv.y);
+            let z_k = ray_elevation(vec2<i32>(i32(px), i32(py)), kf * vec2<f32>(step_x, step_y));
             if (!is_finite_f32(z_k)) {
                 if (is_openness) {
                     continue;
@@ -1100,11 +1104,11 @@ fn dem_shaded_relief_horizon_rgba8(@builtin(global_invocation_id) gid: vec3<u32>
     let cast_shadows = (params.horizon_dirs & 0x100u) != 0u;
     let svf_dirs = max(params.horizon_dirs & 0xffu, 1u);
     let do_svf = params.ambient_svf > 0.0;
-    let alt_deg = asin(clamp(params.sun_u, -1.0, 1.0)) * RAD_TO_DEG;
+    let alt_deg = params.altitude_deg;
     let penumbra_deg = params.penumbra_deg;
     let shadow_early_zero =
         cast_shadows && alt_deg <= 0.0 && (penumbra_deg <= 1e-4 || alt_deg <= -0.5 * penumbra_deg);
-    let do_shadow_ray = cast_shadows && !shadow_early_zero;
+    let do_shadow_ray = cast_shadows && !shadow_early_zero && !(alt_deg == 90.0 && penumbra_deg <= 1e-4);
     let shadow_count = select(0u, 1u, do_shadow_ray);
     let svf_count = select(0u, svf_dirs, do_svf);
     let total_rays = shadow_count + svf_count;
@@ -1134,8 +1138,7 @@ fn dem_shaded_relief_horizon_rgba8(@builtin(global_invocation_id) gid: vec3<u32>
             var max_tan: f32 = 0.0;
             for (var k: u32 = 1u; k <= radius; k += 1u) {
                 let kf = f32(k);
-                let uv = eval_uv_extrap_f32(f32(px) + kf * step_x, f32(py) + kf * step_y);
-                let z_k = sample_elev(uv.x, uv.y);
+                let z_k = ray_elevation(vec2<i32>(i32(px), i32(py)), kf * vec2<f32>(step_x, step_y));
                 if (!is_finite_f32(z_k)) {
                     break;
                 }
@@ -1165,7 +1168,7 @@ fn dem_shaded_relief_horizon_rgba8(@builtin(global_invocation_id) gid: vec3<u32>
         }
     }
 
-    dst_words[py * params.dst_w + px] = oklab_modulate_rgba8_horizon(
+    let modulated = oklab_modulate_rgba8_horizon(
         base_rgba,
         dot,
         params.sun_u,
@@ -1175,4 +1178,5 @@ fn dem_shaded_relief_horizon_rgba8(@builtin(global_invocation_id) gid: vec3<u32>
         svf,
         params.ambient_svf,
     );
+    dst_words[py * params.dst_w + px] = relief_color_formula(modulated);
 }

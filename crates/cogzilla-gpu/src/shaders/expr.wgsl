@@ -51,8 +51,8 @@ fn sample_widened_rgb(mode: u32, u: f32, v: f32, sx: f32, sy: f32) -> vec3<f32> 
         return vec3<f32>(nan_f32(), nan_f32(), nan_f32());
     }
     if (mode == 3u) {
-        let ix = i32(floor(u + 0.5));
-        let iy = i32(floor(v + 0.5));
+        let ix = nearest_coord(u);
+        let iy = nearest_coord(v);
         return vec3<f32>(
             sample_checked(0u, ix, iy),
             sample_checked(1u, ix, iy),
@@ -415,7 +415,7 @@ fn multiband_resample_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let uv = eval_uv(px, py);
-    let val = sample_band(band, uv.x, uv.y);
+    let val = sample_band_expr(band, uv.x, uv.y);
     let plane_pix = params.dst_w * params.dst_h;
     dst_words[band * plane_pix + py * params.dst_w + px] = bitcast<u32>(val);
 }
@@ -699,7 +699,7 @@ fn sample_pan(u: f32, v: f32) -> f32 {
         if (!dims_contain_sample(u, v, pan_params.pan_src_w, pan_params.pan_src_h)) {
             return nan_f32();
         }
-        return pan_sample_checked(i32(floor(u + 0.5)), i32(floor(v + 0.5)));
+        return pan_sample_checked(nearest_coord(u), nearest_coord(v));
     } else {
         return pan_sample_lanczos3(u, v);
     }

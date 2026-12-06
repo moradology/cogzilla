@@ -46,7 +46,7 @@ struct WelfordState {
 }
 
 @group(0) @binding(0) var<uniform> params: TemporalParams;
-@group(0) @binding(1) var<storage, read_write> cube_slices: array<f32>;
+@group(0) @binding(1) var<storage, read> cube_slices: array<f32>;
 @group(0) @binding(2) var<storage, read> slice_meta: array<SliceMeta>;
 @group(0) @binding(3) var<storage, read_write> states: array<WelfordState>;
 @group(0) @binding(4) var<storage, read_write> partials: array<WelfordState>;
@@ -227,17 +227,6 @@ fn temporal_welford_shift(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    if ((st.flags & 2u) != 0u) {
-        let anchor = st.y_anchor;
-        for (var k: u32 = 0u; k < params.num_slices; k = k + 1u) {
-            let idx = k * plane_stride + pix;
-            let y = cube_slices[idx];
-            if (is_finite_f32(y)) {
-                cube_slices[idx] = y - anchor;
-            }
-        }
-    }
-
     states[s_idx] = st;
 }
 
@@ -266,20 +255,21 @@ fn temporal_welford_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     var c_ty = vec2<f32>(0.0, 0.0);
 
     for (var k: u32 = k_start; k < k_end; k = k + 1u) {
-        let y_u = cube_slices[k * plane_stride + pix];
+        let sample = cube_slices[k * plane_stride + pix];
+        let y_u = sample - st.y_anchor;
         let sm = slice_meta[k];
         if (sm.is_last != 0u) {
             st.flags = st.flags | 1u;
             st.last_y = select(nan_f32(), y_u, is_finite_f32(y_u));
         }
-        if (!is_finite_f32(y_u)) {
+        if (!is_finite_f32(sample)) {
             continue;
         }
         let t_val = sm.t_val;
         if (st.n == 0u) {
             st.n = 1u;
-            st.min_val = y_u;
-            st.max_val = y_u;
+            st.min_val = sample;
+            st.max_val = sample;
             my_y = vec2<f32>(y_u, 0.0);
             m2_y = vec2<f32>(0.0, 0.0);
             my_t = vec2<f32>(t_val, 0.0);
@@ -298,8 +288,8 @@ fn temporal_welford_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
             let dt2 = df_sub(vec2<f32>(t_val, 0.0), my_t);
             m2_t = df_add(m2_t, df_mul(dt, dt2));
             c_ty = df_add(c_ty, df_mul(dt, dy2));
-            st.min_val = min(st.min_val, y_u);
-            st.max_val = max(st.max_val, y_u);
+            st.min_val = min(st.min_val, sample);
+            st.max_val = max(st.max_val, sample);
         }
     }
 
@@ -376,12 +366,12 @@ fn temporal_welford_finalize(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (params.op == 2u) {
         // Min
         if (n > 0u) {
-            res = st.y_anchor + st.min_val;
+            res = st.min_val;
         }
     } else if (params.op == 3u) {
         // Max
         if (n > 0u) {
-            res = st.y_anchor + st.max_val;
+            res = st.max_val;
         }
     } else if (params.op == 4u) {
         // TrendSlope

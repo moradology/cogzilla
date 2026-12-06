@@ -30,6 +30,16 @@ const SRC_BUF_SPEC: BufSpec = BufSpec {
     max_retained: MAX_RETAINED_SRC_ELEMS,
 };
 
+/// Membership is inclusive in the original f64 range. Keep the original rounded
+/// edges separately for bin spacing when the nearest f32 lies outside that range.
+fn membership_bounds(lo: f64, hi: f64) -> (f32, f32) {
+    let (a, b) = (lo as f32, hi as f32);
+    (
+        if f64::from(a) < lo { a.next_up() } else { a },
+        if f64::from(b) > hi { b.next_down() } else { b },
+    )
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub(crate) struct StatsParams {
@@ -37,10 +47,43 @@ pub(crate) struct StatsParams {
     pub(crate) num_wg: u32,
     pub(crate) has_nodata: u32,
     pub(crate) num_bins: u32,
+    pub(crate) width: u32,
+    pub(crate) stride: u32,
+    pub(crate) member_min: f32,
+    pub(crate) member_max: f32,
     pub(crate) has_hist_range: u32,
     pub(crate) nodata_val: f32,
     pub(crate) h_min: f32,
     pub(crate) h_max: f32,
+}
+
+impl StatsParams {
+    pub(crate) fn new(
+        len: usize,
+        (width, stride): (u32, u32),
+        nodata: Option<f32>,
+        num_bins: usize,
+        hist_range: Option<(f64, f64)>,
+    ) -> Result<Self, GpuError> {
+        let len = u32::try_from(len)
+            .map_err(|_| GpuError::InvalidDimensions("stats len exceeds u32::MAX".into()))?;
+        let (lo, hi) = hist_range.unwrap_or_default();
+        let (member_min, member_max) = membership_bounds(lo, hi);
+        Ok(Self {
+            len,
+            num_wg: len.div_ceil(256 * 16).clamp(1, MAX_WG),
+            has_nodata: u32::from(nodata.is_some()),
+            num_bins: num_bins.clamp(1, CDF_BINS) as u32,
+            width,
+            stride,
+            member_min,
+            member_max,
+            has_hist_range: u32::from(hist_range.is_some()),
+            nodata_val: nodata.unwrap_or_default(),
+            h_min: lo as f32,
+            h_max: hi as f32,
+        })
+    }
 }
 
 #[repr(C)]
@@ -50,6 +93,7 @@ pub(crate) struct PartialStats {
     pub(crate) max_val: f32,
     pub(crate) sum: f32,
     pub(crate) count: u32,
+    pub(crate) anchor: f32,
 }
 
 #[repr(C)]
@@ -64,7 +108,7 @@ pub(crate) struct ResolvedStats {
     pub(crate) h_max: f32,
     pub(crate) h_inv_span: f32,
     pub(crate) valid_count: u32,
-    pub(crate) _pad0: u32,
+    pub(crate) anchor: f32,
     pub(crate) _pad1: u32,
     pub(crate) _pad2: u32,
 }
@@ -286,18 +330,12 @@ impl GpuStatsReducer {
         percentiles: &[f64],
     ) -> Result<GpuBandStats, GpuError> {
         self.health.check()?;
-        let len = (slab.stride as usize).saturating_mul(slab.height as usize);
+        let len = (slab.width as usize).saturating_mul(slab.height as usize);
         if len == 0 {
             return Ok(empty_stats(0, percentiles));
         }
-        self.reduce_buffer(
-            &slab.buffer,
-            len,
-            nodata,
-            num_bins,
-            hist_range,
-            percentiles,
-        )
+        let params = StatsParams::new(len, (slab.width, slab.stride), nodata, num_bins, hist_range)?;
+        self.reduce_rows(&slab.buffer, params, hist_range, percentiles)
     }
 
     /// Compute full band statistics directly on an arbitrary GPU `STORAGE` buffer of `f32` pixels
@@ -312,22 +350,20 @@ impl GpuStatsReducer {
         percentiles: &[f64],
     ) -> Result<GpuBandStats, GpuError> {
         self.health.check()?;
-        let len_u32 = u32::try_from(len)
-            .map_err(|_| GpuError::InvalidDimensions("stats len exceeds u32::MAX".into()))?;
-        let num_wg = len_u32.div_ceil(256 * 16).clamp(1, MAX_WG);
-        let n_bins = num_bins.clamp(1, CDF_BINS) as u32;
-        let (hr_min, hr_max) = hist_range.unwrap_or((0.0, 0.0));
+        let params = StatsParams::new(len, (1, 1), nodata, num_bins, hist_range)?;
+        self.reduce_rows(src_buf, params, hist_range, percentiles)
+    }
 
-        let params = StatsParams {
-            len: len_u32,
-            num_wg,
-            has_nodata: u32::from(nodata.is_some()),
-            num_bins: n_bins,
-            has_hist_range: u32::from(hist_range.is_some()),
-            nodata_val: nodata.unwrap_or(0.0),
-            h_min: hr_min as f32,
-            h_max: hr_max as f32,
-        };
+    fn reduce_rows(
+        &mut self,
+        src_buf: &wgpu::Buffer,
+        params: StatsParams,
+        hist_range: Option<(f64, f64)>,
+        percentiles: &[f64],
+    ) -> Result<GpuBandStats, GpuError> {
+        let num_wg = params.num_wg;
+        let n_bins = params.num_bins;
+        let len = params.len as usize;
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
 
@@ -440,7 +476,7 @@ pub fn decode_stats_readback(
 
     let min_v = res.min_val as f64;
     let max_v = res.max_val as f64;
-    let sum = res.sum as f64;
+    let sum = f64::from(res.anchor) * valid_px as f64 + f64::from(res.sum);
     let mean = sum / valid_px as f64;
     let std_dev = (var_sum / valid_px as f64).sqrt();
     let median = Some(cdf_percentile(&cdf_counts, valid_px as u64, min_v, max_v, 50.0));
@@ -506,7 +542,7 @@ fn cdf_percentile(cdf: &[u64], total: u64, min_v: f64, max_v: f64, p: f64) -> f6
     if total == 0 || max_v <= min_v {
         return min_v;
     }
-    let rank = (p.clamp(0.0, 100.0) / 100.0) * (total - 1) as f64;
+    let rank = (((p.clamp(0.0, 100.0) / 100.0) * total as f64).ceil() as u64).saturating_sub(1);
     let mut acc = 0u64;
     let span = max_v - min_v;
     let bin_w = span / (cdf.len() as f64);
@@ -515,8 +551,14 @@ fn cdf_percentile(cdf: &[u64], total: u64, min_v: f64, max_v: f64, p: f64) -> f6
             continue;
         }
         let next = acc + c;
-        if (next as f64) > rank {
-            let frac = ((rank - acc as f64) / (c as f64)).clamp(0.0, 1.0);
+        if next > rank {
+            if rank == 0 && i == 0 {
+                return min_v;
+            }
+            if rank == total - 1 && i == cdf.len() - 1 {
+                return max_v;
+            }
+            let frac = (rank - acc) as f64 / c as f64;
             return min_v + (i as f64 + frac) * bin_w;
         }
         acc = next;
@@ -575,20 +617,19 @@ mod tests {
 
     #[test]
     fn stats_params_pod_layout() {
-        assert_eq!(std::mem::size_of::<StatsParams>(), 32);
+        assert_eq!(std::mem::size_of::<StatsParams>(), 48);
         assert_eq!(std::mem::align_of::<StatsParams>(), 4);
         assert_eq!(std::mem::size_of::<StatsParams>() % 16, 0);
         let zeroed: StatsParams = Zeroable::zeroed();
-        assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 32]);
+        assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 48]);
     }
 
     #[test]
     fn partial_stats_pod_layout() {
-        assert_eq!(std::mem::size_of::<PartialStats>(), 16);
+        assert_eq!(std::mem::size_of::<PartialStats>(), 20);
         assert_eq!(std::mem::align_of::<PartialStats>(), 4);
-        assert_eq!(std::mem::size_of::<PartialStats>() % 16, 0);
         let zeroed: PartialStats = Zeroable::zeroed();
-        assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 16]);
+        assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 20]);
     }
 
     #[test]
@@ -637,8 +678,8 @@ mod tests {
         // 4 bins over [0.0, 4.0] => bin_w = 1.0; all 4 samples in bin 1 ([1.0, 2.0)).
         let cdf = [0u64, 4, 0, 0];
         assert!((cdf_percentile(&cdf, 4, 0.0, 4.0, 0.0) - 1.0).abs() < 1e-12);
-        // p = 50% => rank = 0.5 * (4 - 1) = 1.5 => frac = 1.5 / 4 = 0.375 => 1.375
-        assert!((cdf_percentile(&cdf, 4, 0.0, 4.0, 50.0) - 1.375).abs() < 1e-12);
+        // p = 50% => rank = ceil(0.5 * 4) - 1 = 1, one quarter into the bin
+        assert!((cdf_percentile(&cdf, 4, 0.0, 4.0, 50.0) - 1.25).abs() < 1e-12);
         // p = 100% => rank = 3.0 => frac = 3.0 / 4 = 0.75 => 1.75
         assert!((cdf_percentile(&cdf, 4, 0.0, 4.0, 100.0) - 1.75).abs() < 1e-12);
     }
@@ -940,9 +981,8 @@ mod tests {
             .sum::<f64>()
             / valid.len() as f64)
             .sqrt();
-        let cpu_p2 = valid[((valid.len() - 1) as f64 * 0.02) as usize] as f64;
-        let cpu_p50 = valid[((valid.len() - 1) as f64 * 0.50) as usize] as f64;
-        let cpu_p98 = valid[((valid.len() - 1) as f64 * 0.98) as usize] as f64;
+        let percentile = |q: f64| valid[(valid.len() as f64 * q).ceil() as usize - 1] as f64;
+        let (cpu_p2, cpu_p50, cpu_p98) = (percentile(0.02), percentile(0.50), percentile(0.98));
 
         assert_eq!(stats.valid_pixels, valid.len());
         assert_eq!(stats.masked_pixels, n - valid.len());

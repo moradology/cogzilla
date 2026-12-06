@@ -674,6 +674,34 @@ async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
     let caps = cogzilla_zarr::ZarrCaps::default();
     let gpu_hook = gpu.temporal_cube_gpu().expect("temporal_cube_gpu");
 
+    // At x=0 slice 0 is NaN. The other two times coincide after an f32 cast.
+    let close_times: Vec<_> = [0.0, 1000.0, 1000.0 + 2f64.powi(-16)]
+        .into_iter()
+        .enumerate()
+        .map(|(slice_idx, t_val)| cogzilla_zarr::TemporalSlice {
+            slice_idx,
+            t_val,
+            is_last: slice_idx == 2,
+            duration_days: 1.0,
+        })
+        .collect();
+    let slope = cogzilla_zarr::TemporalWindowRequest::new(
+        "temp",
+        &meta,
+        &dims,
+        cogzilla_zarr::TemporalOp::TrendSlope,
+        &close_times,
+        cogzilla_zarr::PixelWindow::new(0..1, 0..1).unwrap(),
+    );
+    let window = slope
+        .read_temporal_window_with_gpu(&store, Some(gpu_hook))
+        .await
+        .unwrap();
+    let refs = window.block_refs();
+    let sample = crate::zarr::window_blocks_as_band_source(&window, &refs).sample_checked(0, 0);
+    let at = |k| 300.0f32 + 0.35 * ((t_len - 1 - k) as f32 / 12.0);
+    assert_eq!(sample, (at(2usize) - at(1usize)) * 65536.0);
+
     for op in [
         cogzilla_zarr::TemporalOp::Mean,
         cogzilla_zarr::TemporalOp::Std,

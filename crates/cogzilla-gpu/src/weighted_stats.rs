@@ -2,7 +2,8 @@
 //!
 //! Backs `zonal::compute_native_exact_polygon_stats` and `compute_native_exact_multi_cog_expr_stats`
 //! with exact analytical coverage-weighted & ellipsoidal area-weighted reductions in 1 GPU submit
-//! and 1 packed 12 KB readback.
+//! and one packed readback per submit. Both entry points return [`GpuError::Unsupported`]
+//! when the bounded table cannot group the observed values for exact categorical statistics.
 
 use std::sync::Arc;
 
@@ -67,21 +68,19 @@ struct WeightedStatsParams {
     _pad1: u32,
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct WeightedPartial {
-    min_val: f32,
-    max_val: f32,
+    min_val: [f32; 2],
+    max_val: [f32; 2],
     w_total: f32,
     w_sum: f32,
     c_total: f32,
     c_sum: f32,
     area_valid: f32,
-    max_w: f32,
-    valid_px: u32,
-    masked_px: u32,
-    _pad0: u32,
-    _pad1: u32,
+    _pad: f32,
+    valid_px: [u32; 2],
+    masked_px: [u32; 2],
 }
 
 #[repr(C)]
@@ -99,7 +98,7 @@ struct WeightedResolved {
     h_min: f32,
     h_max: f32,
     h_inv_span: f32,
-    inv_max_w: f32,
+    set_eps: f32,
     valid_px: u32,
     masked_px: u32,
     _pad0: u32,
@@ -109,7 +108,7 @@ struct WeightedResolved {
 pub use cogzilla_raster::GpuWeightedBandStats;
 
 const RESOLVED_BYTES: u64 = std::mem::size_of::<WeightedResolved>() as u64;
-const HIST_BYTES: u64 = (2048 * std::mem::size_of::<u32>()) as u64;
+const HIST_BYTES: u64 = ((4 * CDF_BINS + 1) * std::mem::size_of::<u32>()) as u64;
 const VAR_BYTES: u64 = (MAX_WG as u64) * (std::mem::size_of::<f32>() as u64);
 const READBACK_BYTES: u64 = RESOLVED_BYTES + HIST_BYTES + VAR_BYTES;
 
@@ -645,22 +644,29 @@ impl GpuWeightedStatsReducer {
                 let mut results = Vec::with_capacity(n_slots);
                 for bi in 0..n_slots {
                     let off = bi * stride_bytes;
+                    let raw = &mapped[off..off + stride_bytes];
+                    let flag = (RESOLVED_BYTES + HIST_BYTES) as usize - 4;
+                    if raw[flag..flag + 4] != [0; 4] {
+                        return Err(GpuError::Unsupported(
+                            "weighted sample grouping exceeded the GPU table probe limit".into(),
+                        ));
+                    }
                     results.push(decode_weighted_readback(
-                        &mapped[off..off + stride_bytes],
+                        raw,
                         num_wg as usize,
                         n_bins,
                         hist_range,
                         percentiles,
                     ));
                 }
-                results
+                Ok(results)
             },
         );
         let used_oversized = std::mem::take(&mut self.used_oversized_this_job);
         if res.is_ok() {
             self.maybe_shrink_oversized(used_oversized);
         }
-        res
+        res?
     }
 
     fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
@@ -722,7 +728,7 @@ impl GpuWeightedStatsReducer {
     /// 1-pass fused GPU expression VM + exact weighted zonal statistics across `E` expressions
     /// over `1..=8` shared raw input bands in **1 `CommandEncoder` → 1 `queue.submit()` →
     /// 1 `map_async()`** (uploads `raw_bands`, `covs`, and `row_areas` ONCE; zero CPU expression
-    /// evaluation, zero `E × N` CPU expression buffers, and only `E × 12 KB` readback).
+    /// evaluation, zero `E × N` CPU expression buffers, and only `E × 20 KiB` readback).
     ///
     /// Each entry in `exprs` is `(instructions, band_mask)` where `LoadBand(slot)` indexes
     /// `raw_bands[slot]` (`0..raw_bands.len()`) and `band_mask` has bit `slot` set for every
@@ -968,62 +974,52 @@ fn decode_weighted_readback(
     let var_sum: f64 = var_f32.iter().map(|&v| v as f64).sum();
     let std = (var_sum / w_total).max(0.0).sqrt();
 
-    let cdf_u32 = &hist_u32[1024..2048];
-    let total_cdf_w: u64 = cdf_u32.iter().map(|&c| c as u64).sum();
-    let span = max_v - min_v;
-    let bin_w = span / (CDF_BINS as f64);
-
-    let quantile = |pct: f64| -> f64 {
-        if span <= 1e-20 || total_cdf_w == 0 {
-            return min_v;
-        }
-        let target = (pct.clamp(0.0, 100.0) / 100.0) * (total_cdf_w as f64);
-        let mut cum = 0.0_f64;
-        for (i, &cw) in cdf_u32.iter().enumerate() {
-            let cwf = cw as f64;
-            if cwf == 0.0 {
-                continue;
+    let mut groups: Vec<_> = (0..CDF_BINS)
+        .filter_map(|i| {
+            let key = hist_u32[3 * CDF_BINS + i].checked_sub(1)?;
+            let mass = f32::from_bits(hist_u32[CDF_BINS + i]);
+            let coverage = f32::from_bits(hist_u32[2 * CDF_BINS + i]);
+            Some((
+                f64::from(f32::from_bits(key)),
+                f64::from(mass),
+                f64::from(coverage),
+            ))
+        })
+        .collect();
+    groups.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let total_mass: f64 = groups.iter().map(|(_, w, _)| w).sum();
+    let quantile = |pct: f64| {
+        let target = pct.clamp(0.0, 100.0) * 0.01 * total_mass;
+        let (mut cum, mut prev_mid, mut prev_v) = (0.0, 0.0, min_v);
+        for (v, w, _) in groups.iter().copied().filter(|&(_, w, _)| w > 0.0) {
+            let mid = cum + 0.5 * w;
+            if target <= mid {
+                if cum == 0.0 {
+                    return v;
+                }
+                return prev_v + (target - prev_mid) / (mid - prev_mid) * (v - prev_v);
             }
-            if cum + cwf >= target {
-                let frac = ((target - cum) / cwf).clamp(0.0, 1.0);
-                return (min_v + (i as f64 + frac) * bin_w).clamp(min_v, max_v);
-            }
-            cum += cwf;
+            cum += w;
+            prev_mid = mid;
+            prev_v = v;
         }
-        max_v
+        prev_v
     };
-
     let median = quantile(50.0);
-    let pct_out: Vec<(f64, f64)> = percentiles.iter().map(|&p| (p, quantile(p))).collect();
-
-    let mut unique_bins = 0usize;
-    let mut maj_bin = 0usize;
-    let mut maj_w = 0u32;
-    let mut min_bin = 0usize;
-    let mut min_w = u32::MAX;
-    for (i, &cw) in cdf_u32.iter().enumerate() {
-        if cw > 0 {
-            unique_bins += 1;
-            if cw > maj_w {
-                maj_w = cw;
-                maj_bin = i;
-            }
-            if cw < min_w {
-                min_w = cw;
-                min_bin = i;
-            }
+    let pct_out = percentiles.iter().map(|&p| (p, quantile(p))).collect();
+    let (mut majority, mut minority, mut unique_bins) = (min_v, min_v, 0);
+    let (mut most, mut least) = (0.0, f64::INFINITY);
+    for (v, _, coverage) in groups.into_iter().filter(|&(_, _, c)| c > 0.0) {
+        unique_bins += 1;
+        if coverage > most {
+            majority = v;
+            most = coverage;
+        }
+        if coverage < least {
+            minority = v;
+            least = coverage;
         }
     }
-    let majority = if span <= 1e-20 {
-        min_v
-    } else {
-        min_v + (maj_bin as f64 + 0.5) * bin_w
-    };
-    let minority = if span <= 1e-20 {
-        min_v
-    } else {
-        min_v + (min_bin as f64 + 0.5) * bin_w
-    };
 
     let (h_lo, h_hi) = match hist_range {
         Some((lo, hi)) => (lo, hi),
@@ -1033,21 +1029,9 @@ fn decode_weighted_readback(
     let hist_edges: Vec<f64> = (0..=n_bins)
         .map(|i| h_lo + h_span * (i as f64) / (n_bins as f64))
         .collect();
-    // Convert quantized coverage histogram counts (scaled by 64.0 in shader) back to coverage units
-    // matching zonal.rs's coverage-weighted histogram counts.
-    let raw_hist_sum: f64 = hist_u32[..n_bins].iter().map(|&c| c as f64).sum();
-    let hist_scale = if raw_hist_sum > 0.0 {
-        if hist_range.is_none() {
-            (resolved.c_total as f64) / raw_hist_sum
-        } else {
-            1.0 / 64.0
-        }
-    } else {
-        0.0
-    };
-    let hist_counts: Vec<f64> = hist_u32[..n_bins]
+    let hist_counts = hist_u32[..n_bins]
         .iter()
-        .map(|&c| (c as f64) * hist_scale)
+        .map(|&bits| f64::from(f32::from_bits(bits)))
         .collect();
 
     GpuWeightedBandStats {
@@ -1079,24 +1063,20 @@ mod tests {
     use super::*;
     use cogzilla_kernel::expr_vm::Op;
 
-    /// Pack `[WeightedResolved | hist_u32 (2048 u32) | var_partials (f32)]` into a 4-byte-aligned
-    /// `Vec<u32>` matching the layout copied from GPU staging buffers.
+    /// Mirror the packed staging buffer using observed values, quantile masses and coverage.
     fn pack_weighted_readback(
         resolved: WeightedResolved,
-        user_hist: &[u32],
-        cdf_hist: &[u32],
+        user_hist: &[f32],
+        groups: &[(f32, f32, f32)],
         var_partials: &[f32],
     ) -> Vec<u32> {
-        let mut words = Vec::with_capacity(
-            (RESOLVED_BYTES as usize) / 4 + 2 * CDF_BINS + var_partials.len(),
-        );
-        words.extend_from_slice(bytemuck::cast_slice(bytemuck::bytes_of(&resolved)));
-        let mut hist = vec![0u32; 2 * CDF_BINS];
-        for (i, &c) in user_hist.iter().enumerate() {
-            hist[i] = c;
-        }
-        for (i, &c) in cdf_hist.iter().enumerate() {
-            hist[CDF_BINS + i] = c;
+        let mut words: Vec<u32> = bytemuck::cast_slice(bytemuck::bytes_of(&resolved)).to_vec();
+        let mut hist = vec![0u32; HIST_BYTES as usize / 4];
+        hist[..user_hist.len()].copy_from_slice(bytemuck::cast_slice(user_hist));
+        for (i, &(value, mass, coverage)) in groups.iter().enumerate() {
+            hist[CDF_BINS + i] = mass.to_bits();
+            hist[2 * CDF_BINS + i] = coverage.to_bits();
+            hist[3 * CDF_BINS + i] = value.to_bits() + 1;
         }
         words.extend_from_slice(&hist);
         words.extend_from_slice(bytemuck::cast_slice(var_partials));
@@ -1123,11 +1103,10 @@ mod tests {
 
     #[test]
     fn weighted_partial_pod_layout() {
-        assert_eq!(std::mem::size_of::<WeightedPartial>(), 48);
-        assert_eq!(std::mem::align_of::<WeightedPartial>(), 4);
-        assert_eq!(std::mem::size_of::<WeightedPartial>() % 16, 0);
+        assert_eq!(std::mem::size_of::<WeightedPartial>(), 56);
+        assert_eq!(std::mem::align_of::<WeightedPartial>(), 8);
         let zeroed: WeightedPartial = Zeroable::zeroed();
-        assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 48]);
+        assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 56]);
     }
 
     #[test]
@@ -1136,9 +1115,9 @@ mod tests {
         assert_eq!(std::mem::align_of::<WeightedResolved>(), 4);
         assert_eq!(std::mem::size_of::<WeightedResolved>() % 16, 0);
         assert_eq!(RESOLVED_BYTES, 64);
-        assert_eq!(HIST_BYTES, 8192);
+        assert_eq!(HIST_BYTES, 16388);
         assert_eq!(VAR_BYTES, 4096);
-        assert_eq!(READBACK_BYTES, 12352);
+        assert_eq!(READBACK_BYTES, 20548);
         let zeroed: WeightedResolved = Zeroable::zeroed();
         assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 64]);
     }
@@ -1190,7 +1169,7 @@ mod tests {
                 mean: 5.0,
                 ..Zeroable::zeroed()
             };
-            let words = pack_weighted_readback(res, &[64], &[64], &[4.0]);
+            let words = pack_weighted_readback(res, &[1.0], &[], &[4.0]);
             let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 1, 2, None, &[50.0]);
             assert_eq!(stats.valid_pixels, 0);
             assert_eq!(stats.masked_pixels, 3);
@@ -1216,7 +1195,7 @@ mod tests {
             masked_px: 8,
             ..Zeroable::zeroed()
         };
-        let words = pack_weighted_readback(res, &[64, 64], &[64], &[0.0]);
+        let words = pack_weighted_readback(res, &[1.0, 1.0], &[], &[0.0]);
         let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 1, 2, None, &[]);
         assert_eq!(stats.valid_pixels, 22);
         assert_eq!(stats.masked_pixels, 8);
@@ -1241,7 +1220,7 @@ mod tests {
             valid_px: 4,
             ..Zeroable::zeroed()
         };
-        let words = pack_weighted_readback(res, &[64], &[64], &[3.0, 5.0, 8.0, 999.0]);
+        let words = pack_weighted_readback(res, &[1.0], &[], &[3.0, 5.0, 8.0, 999.0]);
         let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 3, 1, None, &[]);
         assert!((stats.std - 2.0).abs() < 1e-12);
     }
@@ -1256,7 +1235,7 @@ mod tests {
             valid_px: 2,
             ..Zeroable::zeroed()
         };
-        let words = pack_weighted_readback(res, &[64], &[64], &[-1e-5]);
+        let words = pack_weighted_readback(res, &[1.0], &[], &[-1e-5]);
         let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 1, 1, None, &[]);
         assert_eq!(stats.std, 0.0);
         assert!(!stats.std.is_nan());
@@ -1264,7 +1243,6 @@ mod tests {
 
     #[test]
     fn decode_weighted_readback_weighted_quantiles_match_analytical_cdf() {
-        // min=0, max=1024 => bin_w = 1.0; weight 100 in bin 0, weight 300 in bin 1023 (total=400).
         let res = WeightedResolved {
             min_val: 0.0,
             max_val: 1024.0,
@@ -1274,10 +1252,8 @@ mod tests {
             valid_px: 4,
             ..Zeroable::zeroed()
         };
-        let mut cdf = vec![0u32; CDF_BINS];
-        cdf[0] = 100;
-        cdf[1023] = 300;
-        let words = pack_weighted_readback(res, &[256], &cdf, &[0.0]);
+        let groups = [(0.0, 1.0, 1.0), (1024.0, 3.0, 3.0)];
+        let words = pack_weighted_readback(res, &[res.c_total], &groups, &[0.0]);
         let stats = decode_weighted_readback(
             bytemuck::cast_slice(&words),
             1,
@@ -1285,16 +1261,12 @@ mod tests {
             None,
             &[0.0, 25.0, 50.0, 100.0],
         );
-        // p=0 => target=0 => bin 0, frac=0 => 0.0
-        assert!((stats.percentiles[0].1 - 0.0).abs() < 1e-12);
-        // p=25 => target=100 => bin 0 (0+100 >= 100), frac=1.0 => 1.0
-        assert!((stats.percentiles[1].1 - 1.0).abs() < 1e-12);
-        // p=50 => target=200 => bin 1023 (cum=100, cwf=300), frac=100/300 => 1023 + 1/3
-        let expected_median = 1023.0 + 1.0 / 3.0;
-        assert!((stats.median - expected_median).abs() < 1e-12);
-        assert!((stats.percentiles[2].1 - expected_median).abs() < 1e-12);
-        // p=100 => target=400 => bin 1023, frac=1.0 => 1024.0
-        assert!((stats.percentiles[3].1 - 1024.0).abs() < 1e-12);
+        // Observed groups have midpoints at 0.5 and 2.5 units of mass.
+        assert_eq!(
+            stats.percentiles,
+            [(0.0, 0.0), (25.0, 256.0), (50.0, 768.0), (100.0, 1024.0)]
+        );
+        assert_eq!(stats.median, 768.0);
     }
 
     #[test]
@@ -1306,10 +1278,8 @@ mod tests {
             valid_px: 2,
             ..Zeroable::zeroed()
         };
-        let mut cdf = vec![0u32; CDF_BINS];
-        cdf[100] = 50;
-        cdf[900] = 50;
-        let words = pack_weighted_readback(res, &[100], &cdf, &[0.0]);
+        let groups = [(10.0, 1.0, 1.0), (1034.0, 1.0, 1.0)];
+        let words = pack_weighted_readback(res, &[res.c_total], &groups, &[0.0]);
         let stats = decode_weighted_readback(
             bytemuck::cast_slice(&words),
             1,
@@ -1332,7 +1302,7 @@ mod tests {
             valid_px: 3,
             ..Zeroable::zeroed()
         };
-        let words = pack_weighted_readback(res, &[192], &[192], &[0.0]);
+        let words = pack_weighted_readback(res, &[3.0], &[(12.5, 3.0, 3.0)], &[0.0]);
         let stats = decode_weighted_readback(
             bytemuck::cast_slice(&words),
             1,
@@ -1371,8 +1341,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_weighted_readback_majority_minority_bin_centers() {
-        // min=0, max=1024 => bin_w = 1.0, so bin i center is i + 0.5
+    fn decode_weighted_readback_majority_minority_observed_values() {
         let res = WeightedResolved {
             min_val: 0.0,
             max_val: 1024.0,
@@ -1380,19 +1349,16 @@ mod tests {
             valid_px: 10,
             ..Zeroable::zeroed()
         };
-        let mut cdf = vec![0u32; CDF_BINS];
-        cdf[50] = 128;
-        cdf[400] = 512;
-        cdf[800] = 64;
-        let words = pack_weighted_readback(res, &[704], &cdf, &[0.0]);
+        let groups = [(50.0, 5.0, 2.0), (400.0, 1.0, 7.0), (800.0, 4.0, 1.0)];
+        let words = pack_weighted_readback(res, &[res.c_total], &groups, &[0.0]);
         let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 1, 1, None, &[]);
         assert_eq!(stats.unique_bins, 3);
-        assert_eq!(stats.majority, 400.5);
-        assert_eq!(stats.minority, 800.5);
+        assert_eq!(stats.majority, 400.0);
+        assert_eq!(stats.minority, 800.0);
     }
 
     #[test]
-    fn decode_weighted_readback_auto_hist_renormalizes_to_count_cov() {
+    fn decode_weighted_readback_retains_fractional_coverage() {
         let res = WeightedResolved {
             min_val: 0.0,
             max_val: 20.0,
@@ -1402,8 +1368,8 @@ mod tests {
             valid_px: 4,
             ..Zeroable::zeroed()
         };
-        // raw_hist_sum = 64 + 128 + 0 + 64 = 256 => scale = 3.0 / 256.0
-        let words = pack_weighted_readback(res, &[64, 128, 0, 64], &[256], &[0.0]);
+        // Coverage masses sum to three pixels.
+        let words = pack_weighted_readback(res, &[0.75, 1.5, 0.0, 0.75], &[], &[0.0]);
         let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 1, 4, None, &[]);
         assert_eq!(stats.hist_edges, vec![0.0, 5.0, 10.0, 15.0, 20.0]);
         assert_eq!(stats.hist_counts, vec![0.75, 1.5, 0.0, 0.75]);
@@ -1412,7 +1378,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_weighted_readback_explicit_hist_range_uses_fixed_point_scale() {
+    fn decode_weighted_readback_explicit_hist_range_preserves_in_range_coverage() {
         let res = WeightedResolved {
             min_val: 10.0,
             max_val: 90.0,
@@ -1422,8 +1388,8 @@ mod tests {
             valid_px: 10,
             ..Zeroable::zeroed()
         };
-        // Explicit hist_range uses fixed-point 1/64 scaling without renormalizing to c_total.
-        let words = pack_weighted_readback(res, &[32, 64, 0, 96], &[192], &[0.0]);
+        // An explicit range can exclude some covered pixels.
+        let words = pack_weighted_readback(res, &[0.5, 1.0, 0.0, 1.5], &[], &[0.0]);
         let stats = decode_weighted_readback(
             bytemuck::cast_slice(&words),
             1,
@@ -1445,7 +1411,7 @@ mod tests {
             valid_px: 2,
             ..Zeroable::zeroed()
         };
-        let words = pack_weighted_readback(res, &[0, 0, 0, 0], &[128], &[0.0]);
+        let words = pack_weighted_readback(res, &[0.0; 4], &[], &[0.0]);
         let stats = decode_weighted_readback(bytemuck::cast_slice(&words), 1, 4, None, &[]);
         assert_eq!(stats.hist_counts, vec![0.0; 4]);
     }
@@ -1635,14 +1601,15 @@ mod tests {
                 } else {
                     0.0
                 };
+                let class = i % 4;
                 if i.is_multiple_of(37) {
                     b2[i] = f32::NAN;
                 } else {
-                    b2[i] = 500.0 + ((i * 13) % 1500) as f32;
+                    b2[i] = 500.0 + (class * 13) as f32;
                 }
-                b0[i] = 200.0 + ((i * 7) % 900) as f32;
-                b1[i] = 300.0 + ((i * 11) % 1200) as f32;
-                b3[i] = 1000.0 + ((i * 17) % 3000) as f32;
+                b0[i] = 200.0 + (class * 7) as f32;
+                b1[i] = 300.0 + (class * 11) as f32;
+                b3[i] = 1000.0 + (class * 17) as f32;
             }
         }
 

@@ -30,7 +30,7 @@ fn lanczos3_weight(x: f32) -> f32 {
     if (ax < 1e-6) {
         return 1.0;
     }
-    if (ax >= 3.0) {
+    if (ax == 1.0 || ax == 2.0 || ax >= 3.0) {
         return 0.0;
     }
     let px = PI * ax;

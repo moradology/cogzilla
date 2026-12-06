@@ -300,13 +300,18 @@ fn std_huff_tables() -> &'static StdHuffTables {
     })
 }
 
+// Match the libjpeg dimension limit used by cogzilla_kernel::jpeg_fast.
+pub(crate) fn jpeg_dimensions_supported(width: usize, height: usize) -> bool {
+    (1..=65_500).contains(&width) && (1..=65_500).contains(&height)
+}
+
 /// Huffman-encode quantized zigzagged `i16` MCU coefficients produced by `jpeg_dct.wgsl`
 /// (e.g. from `CoalescedJob::with_jpeg`) into a complete Baseline JFIF `.jpg` byte vector.
 ///
 /// Lock-free and uses SWAR 32-bit `BitWriter` + 128-bit zero-tail scan + multi-threaded
 /// `DRI`/`RST0..RST7` encoding for large images (`>= 8192` MCUs).
 pub fn huffman_encode_coeffs(coeffs_bytes: &[u8], width: u32, height: u32, quality: u8) -> Vec<u8> {
-    if width == 0 || height == 0 || width > 65535 || height > 65535 {
+    if !jpeg_dimensions_supported(width as usize, height as usize) {
         return Vec::new();
     }
     let mcu_w = width.div_ceil(16) as usize;
@@ -683,7 +688,7 @@ impl GpuJpegEncoder {
             .checked_mul(height as usize)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| GpuError::InvalidDimensions("JPEG dims overflow".into()))?;
-        if width == 0 || height == 0 || rgba.len() < expected || width > 65535 || height > 65535 {
+        if !jpeg_dimensions_supported(width as usize, height as usize) || rgba.len() < expected {
             return Err(GpuError::InvalidDimensions(
                 "invalid RGBA8 buffer for GPU JPEG".into(),
             ));
@@ -713,7 +718,7 @@ impl GpuJpegEncoder {
         quality: u8,
     ) -> Result<Vec<u8>, GpuError> {
         self.health.check()?;
-        if width == 0 || height == 0 || width > 65535 || height > 65535 {
+        if !jpeg_dimensions_supported(width as usize, height as usize) {
             return Err(GpuError::InvalidDimensions(
                 "invalid RGBA8 dimensions for GPU JPEG".into(),
             ));
@@ -734,7 +739,7 @@ impl GpuJpegEncoder {
         quality: u8,
     ) -> Result<JpegReadbackTicket, GpuError> {
         self.health.check()?;
-        if width == 0 || height == 0 || width > 65535 || height > 65535 {
+        if !jpeg_dimensions_supported(width as usize, height as usize) {
             return Err(GpuError::InvalidDimensions(
                 "invalid RGBA8 dimensions for GPU JPEG".into(),
             ));
@@ -1197,6 +1202,11 @@ mod tests {
 
     #[test]
     fn huffman_encode_coeffs_rejects_invalid_dimensions() {
+        for (w, h) in [(65_500, 1), (65_501, 1), (1, 65_500), (1, 65_501)] {
+            let pixels = vec![0; (w * h) as usize];
+            let cpu = cogzilla_kernel::jpeg_fast::try_encode_jpeg_gray(w, h, &pixels, 85);
+            assert_eq!(jpeg_dimensions_supported(w as usize, h as usize), cpu.is_ok());
+        }
         let dummy = vec![0u8; 384 * 2];
         assert!(huffman_encode_coeffs(&dummy, 0, 16, 85).is_empty());
         assert!(huffman_encode_coeffs(&dummy, 16, 0, 85).is_empty());
