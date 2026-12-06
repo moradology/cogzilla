@@ -1433,6 +1433,24 @@ impl BandStatsAcc {
                 (vf - anchor_f) * inv_var_scale
             }
         };
+        let mut flush_run = |val: T, cnt: usize| {
+            unique += 1;
+            if let Some(ref mut cats) = categories {
+                let rf: f64 = val.into();
+                cat_observed.push((rf, cnt as u64));
+                if matches_category_filter(rf, &opts.categories) {
+                    cats.insert(format_category_key(rf), serde_json::json!(cnt));
+                }
+            }
+            if cnt > maj_cnt {
+                maj_cnt = cnt;
+                maj_val = val;
+            }
+            if cnt < min_cnt {
+                min_cnt = cnt;
+                min_val = val;
+            }
+        };
         for block in vals.chunks(256) {
             let mut chunks = block.chunks_exact(4);
             for c in &mut chunks {
@@ -1470,22 +1488,7 @@ impl BandStatsAcc {
                 if first == run_val {
                     run_cnt += block.len();
                 } else {
-                    unique += 1;
-                    if let Some(ref mut cats) = categories {
-                        let rf: f64 = run_val.into();
-                        cat_observed.push((rf, run_cnt as u64));
-                        if matches_category_filter(rf, &opts.categories) {
-                            cats.insert(format_category_key(rf), serde_json::json!(run_cnt));
-                        }
-                    }
-                    if run_cnt > maj_cnt {
-                        maj_cnt = run_cnt;
-                        maj_val = run_val;
-                    }
-                    if run_cnt < min_cnt {
-                        min_cnt = run_cnt;
-                        min_val = run_val;
-                    }
+                    flush_run(run_val, run_cnt);
                     run_val = first;
                     run_cnt = block.len();
                 }
@@ -1494,22 +1497,7 @@ impl BandStatsAcc {
                     if v == run_val {
                         run_cnt += 1;
                     } else {
-                        unique += 1;
-                        if let Some(ref mut cats) = categories {
-                            let rf: f64 = run_val.into();
-                            cat_observed.push((rf, run_cnt as u64));
-                            if matches_category_filter(rf, &opts.categories) {
-                                cats.insert(format_category_key(rf), serde_json::json!(run_cnt));
-                            }
-                        }
-                        if run_cnt > maj_cnt {
-                            maj_cnt = run_cnt;
-                            maj_val = run_val;
-                        }
-                        if run_cnt < min_cnt {
-                            min_cnt = run_cnt;
-                            min_val = run_val;
-                        }
+                        flush_run(run_val, run_cnt);
                         run_val = v;
                         run_cnt = 1;
                     }
@@ -1519,20 +1507,7 @@ impl BandStatsAcc {
         let sum = (s0 + s1) + (s2 + s3);
         let sum_d = (d0 + d1) + (d2 + d3);
         let sum_d2 = (q0 + q1) + (q2 + q3);
-        unique += 1;
-        if let Some(ref mut cats) = categories {
-            let rf: f64 = run_val.into();
-            cat_observed.push((rf, run_cnt as u64));
-            if matches_category_filter(rf, &opts.categories) {
-                cats.insert(format_category_key(rf), serde_json::json!(run_cnt));
-            }
-        }
-        if run_cnt > maj_cnt {
-            maj_val = run_val;
-        }
-        if run_cnt < min_cnt {
-            min_val = run_val;
-        }
+        flush_run(run_val, run_cnt);
         let n_f = valid_px as f64;
         let mean = if sum.is_finite() {
             sum / n_f
