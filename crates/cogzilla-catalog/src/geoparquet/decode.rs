@@ -243,12 +243,6 @@ pub(super) fn extract_row_assets(
     n_rows: usize,
     wanted: &[String],
 ) -> Result<Vec<BTreeMap<String, String>>, CatalogError> {
-    let priority: Vec<&str> = if wanted.is_empty() {
-        DEFAULT_ASSET_PRIORITY.to_vec()
-    } else {
-        wanted.iter().map(String::as_str).collect()
-    };
-
     match schema {
         AssetSchema::Map { key_leaf, href_leaf } => {
             let Some(keys) = cols.remove(key_leaf) else {
@@ -309,23 +303,13 @@ pub(super) fn extract_row_assets(
                     continue;
                 };
                 if wanted.is_empty() {
-                    for &p in &priority {
-                        if let Some(h) = obj
-                            .get(p)
-                            .and_then(|v| v.get("href"))
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                        {
-                            out[row].insert(p.to_string(), h.to_string());
-                        }
-                    }
                     for (k, v) in &obj {
                         if let Some(h) = v
                             .get("href")
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty())
                         {
-                            out[row].entry(k.clone()).or_insert_with(|| h.to_string());
+                            out[row].insert(k.clone(), h.to_string());
                         }
                     }
                 } else {

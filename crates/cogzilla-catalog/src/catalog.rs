@@ -763,6 +763,10 @@ impl InMemoryCatalog {
     pub fn from_json_str(json: &str) -> Result<Self, crate::CatalogError> {
         let val: serde_json::Value = serde_json::from_str(json)
             .map_err(|e| crate::CatalogError::InvalidJson(format!("invalid catalog JSON: {e}")))?;
+        Self::from_json_value(&val)
+    }
+
+    fn from_json_value(val: &serde_json::Value) -> Result<Self, crate::CatalogError> {
         let mut entries = Vec::new();
 
         if let Some(arr) = val.as_array() {
@@ -1202,6 +1206,10 @@ impl MosaicJsonCatalog {
     pub fn from_json_str(json: &str) -> Result<Self, crate::CatalogError> {
         let val: serde_json::Value = serde_json::from_str(json)
             .map_err(|e| crate::CatalogError::InvalidJson(format!("invalid MosaicJSON: {e}")))?;
+        Self::from_json_value(val)
+    }
+
+    fn from_json_value(val: serde_json::Value) -> Result<Self, crate::CatalogError> {
         let version = val
             .get("mosaicjson")
             .and_then(|v| v.as_str())
@@ -1558,17 +1566,33 @@ fn quadkey_to_tile(qk: &str) -> Option<(u32, u32)> {
     Some((tx, ty))
 }
 
+fn load_catalog_json_inner(
+    json: &str,
+    parent_uri: Option<&str>,
+) -> Result<Arc<dyn SceneCatalog>, crate::CatalogError> {
+    let val: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| crate::CatalogError::InvalidJson(format!("invalid catalog JSON: {e}")))?;
+    if val.get("mosaicjson").is_some() && val.get("tiles").is_some() {
+        let cat = MosaicJsonCatalog::from_json_value(val)?;
+        if let Some(parent) = parent_uri {
+            cat.validate_for_parent_uri(parent)?;
+        }
+        return Ok(Arc::new(cat));
+    }
+    let mut cat = InMemoryCatalog::from_json_value(&val)?;
+    if let Some(parent) = parent_uri {
+        cat.validate_for_parent_uri(parent)?;
+        cat.retain_allowed_named_assets(parent);
+    }
+    Ok(Arc::new(cat))
+}
+
 /// Auto-detect and parse any supported catalog JSON format:
 /// 1. MosaicJSON (`{"mosaicjson": ..., "tiles": {...}}`)
 /// 2. STAC `FeatureCollection` (`{"features": [...]}`)
 /// 3. Simple JSON array (`[{"url": ..., "bbox": [...]}]`)
 pub fn load_catalog_json_str(json: &str) -> Result<Arc<dyn SceneCatalog>, crate::CatalogError> {
-    let val: serde_json::Value = serde_json::from_str(json)
-        .map_err(|e| crate::CatalogError::InvalidJson(format!("invalid catalog JSON: {e}")))?;
-    if val.get("mosaicjson").is_some() && val.get("tiles").is_some() {
-        return Ok(Arc::new(MosaicJsonCatalog::from_json_str(json)?));
-    }
-    Ok(Arc::new(InMemoryCatalog::from_json_str(json)?))
+    load_catalog_json_inner(json, None)
 }
 
 /// Like [`load_catalog_json_str`], additionally enforcing that a remote `parent_uri` never
@@ -1579,17 +1603,7 @@ pub fn load_catalog_json_str_for_uri(
     json: &str,
     parent_uri: &str,
 ) -> Result<Arc<dyn SceneCatalog>, crate::CatalogError> {
-    let val: serde_json::Value = serde_json::from_str(json)
-        .map_err(|e| crate::CatalogError::InvalidJson(format!("invalid catalog JSON: {e}")))?;
-    if val.get("mosaicjson").is_some() && val.get("tiles").is_some() {
-        let cat = MosaicJsonCatalog::from_json_str(json)?;
-        cat.validate_for_parent_uri(parent_uri)?;
-        return Ok(Arc::new(cat));
-    }
-    let mut cat = InMemoryCatalog::from_json_str(json)?;
-    cat.validate_for_parent_uri(parent_uri)?;
-    cat.retain_allowed_named_assets(parent_uri);
-    Ok(Arc::new(cat))
+    load_catalog_json_inner(json, Some(parent_uri))
 }
 
 pub fn load_catalog_json_file(
