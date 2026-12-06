@@ -102,8 +102,8 @@ impl LzwDecoder {
         let mut out_pos: usize = 0;
 
         let mut cursor = DictionaryCursor::reset();
-        let mut prev_code: u16 = CLEAR_CODE;
         let mut prev_out_pos: usize = 0;
+        // Every phrase has a positive packed length, so zero means awaiting a literal.
         let mut prev_entry: u64 = 0;
 
         let entries = &mut self.entries;
@@ -205,7 +205,7 @@ impl LzwDecoder {
             // Specialized 4-code 12-bit batch fast path: 4 * 12 + (<=7) = 55 <= 64 bits, so a
             // single `u64::from_be_bytes` load feeds 4 codes with zero refill branches, constant
             // shifts, and no `cursor.code_bits` growth checks.
-            if cursor.code_bits == 12 && prev_code != CLEAR_CODE {
+            if cursor.code_bits == 12 && prev_entry != 0 {
                 while (bit_pos >> 3) + 8 <= src_len && out_pos + 40 <= out_len {
                     let byte_pos = bit_pos >> 3;
                     let bit_off = (bit_pos & 7) as u32;
@@ -239,7 +239,6 @@ impl LzwDecoder {
                             emit_normal!(c2, insert: true, grow_width: false);
                             emit_normal!(c3, insert: true, grow_width: false);
                         }
-                        prev_code = c3;
                         bit_pos += 48;
                         continue;
                     }
@@ -260,14 +259,13 @@ impl LzwDecoder {
             bit_pos += cursor.code_bits as usize;
 
             if code < cursor.next_code && (code & !1) != CLEAR_CODE {
-                emit_normal!(code, insert: prev_code != CLEAR_CODE, grow_width: true);
-                prev_code = code;
+                emit_normal!(code, insert: prev_entry != 0, grow_width: true);
                 continue;
             }
 
             if code == CLEAR_CODE {
                 cursor = DictionaryCursor::reset();
-                prev_code = CLEAR_CODE;
+                prev_entry = 0;
                 continue;
             }
 
@@ -279,7 +277,7 @@ impl LzwDecoder {
                 return Ok(out_pos);
             }
 
-            if prev_code == CLEAR_CODE {
+            if prev_entry == 0 {
                 return Err(CodecError::Lzw("first code after CLEAR must be literal"));
             }
             if code == cursor.next_code {
@@ -325,7 +323,6 @@ impl LzwDecoder {
                 }
                 prev_out_pos = out_pos;
                 prev_entry = new_entry;
-                prev_code = code;
                 out_pos += new_len;
                 continue;
             }
@@ -345,10 +342,10 @@ impl LzwDecoder {
             }
             if code == CLEAR_CODE {
                 cursor = DictionaryCursor::reset();
-                prev_code = CLEAR_CODE;
+                prev_entry = 0;
                 continue;
             }
-            if prev_code == CLEAR_CODE && code >= 256 {
+            if prev_entry == 0 && code >= 256 {
                 return Err(CodecError::Lzw("first code after CLEAR must be literal"));
             }
             if code < 256 {
@@ -357,13 +354,12 @@ impl LzwDecoder {
                 }
                 // SAFETY: Checked above that `out_pos < out_len`.
                 unsafe { *out_ptr.add(out_pos) = code as u8 };
-                if prev_code != CLEAR_CODE && (cursor.next_code as usize) < MAX_TABLE {
+                if prev_entry != 0 && (cursor.next_code as usize) < MAX_TABLE {
                     let new_entry = extend_entry(prev_entry, code as u8, prev_out_pos);
                     cursor.insert::<true>(entries, new_entry);
                 }
                 prev_out_pos = out_pos;
                 prev_entry = (1u64 << 48) | (code as u64);
-                prev_code = code;
                 out_pos += 1;
             } else if code < cursor.next_code {
                 // SAFETY: `code < cursor.next_code <= MAX_TABLE == entries.len()`.
@@ -393,7 +389,6 @@ impl LzwDecoder {
                 }
                 prev_out_pos = out_pos;
                 prev_entry = entry;
-                prev_code = code;
                 out_pos += len;
             } else if code == cursor.next_code {
                 let first = prev_entry as u8;
@@ -421,7 +416,6 @@ impl LzwDecoder {
                 }
                 prev_out_pos = out_pos;
                 prev_entry = new_entry;
-                prev_code = code;
                 out_pos += new_len;
             } else {
                 return Err(CodecError::Lzw("out-of-range LZW code"));
