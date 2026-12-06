@@ -4,142 +4,17 @@
 //! renders, and `/stac/*` format-polymorphic Zarr assets so every consumer handles `Regular`,
 //! `Rectilinear1D`, and `Curvilinear2D` grids identically.
 
-use cogzilla_kernel::{BandSource, ResampleMode, exact_coord_scale, sample_general_scaled};
 use cogzilla_proj::{AdaptiveGridConfig, CrsModel, fill_adaptive_grid};
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
 use cogzilla_zonal::PolygonMask;
 
-use super::grid_coords::{axis_steps_1d, exact2d_pixel_scale, max_axis_step, zarr_resample_pad};
+use super::grid_coords::ZarrRectCoords;
 
 pub(super) fn unshifted_crs(mut crs: &CrsModel) -> &CrsModel {
     while let CrsModel::DatumShifted { inner, .. } = crs {
         crs = inner;
     }
     crs
-}
-
-/// Precomputed `(u, v)` source-pixel coordinate plan for a rectangular output grid
-/// `(out_w × out_h)` plus `halo` border pixels, along with the covering source window `[wx0..wx1, wy0..wy1]`.
-#[derive(Debug)]
-pub enum ZarrRectPlan {
-    Separable {
-        u_cols: Vec<f32>,
-        v_rows: Vec<f32>,
-        wx0: u32,
-        wy0: u32,
-        wx1: u32,
-        wy1: u32,
-    },
-    Dense {
-        u_coords: Vec<f32>,
-        v_coords: Vec<f32>,
-        wx0: u32,
-        wy0: u32,
-        wx1: u32,
-        wy1: u32,
-    },
-}
-
-impl ZarrRectPlan {
-    pub fn window_bounds(&self) -> (u32, u32, u32, u32) {
-        match *self {
-            Self::Separable { wx0, wy0, wx1, wy1, .. }
-            | Self::Dense { wx0, wy0, wx1, wy1, .. } => (wx0, wy0, wx1, wy1),
-        }
-    }
-
-    pub fn expand_window_for_resample(
-        &mut self,
-        mode: ResampleMode,
-        grid_w: usize,
-        grid_h: usize,
-        ifd_w: u32,
-        ifd_h: u32,
-    ) {
-        let (max_sx, max_sy) = match self {
-            Self::Separable { u_cols, v_rows, .. } => {
-                (
-                    max_axis_step(u_cols, grid_w, ifd_w, 1.0),
-                    max_axis_step(v_rows, grid_h, ifd_h, 1.0),
-                )
-            }
-            Self::Dense { u_coords, v_coords, .. } => {
-                if grid_w > 1 && grid_h > 1 {
-                    exact_coord_scale(u_coords, v_coords, grid_w, grid_h)
-                } else {
-                    (1.0, 1.0)
-                }
-            }
-        };
-        let (pad_x, pad_y) = zarr_resample_pad(mode, max_sx, max_sy);
-        let extra_x = pad_x.saturating_sub(2);
-        let extra_y = pad_y.saturating_sub(2);
-        match self {
-            Self::Separable { wx0, wy0, wx1, wy1, .. }
-            | Self::Dense { wx0, wy0, wx1, wy1, .. } => {
-                *wx0 = wx0.saturating_sub(extra_x);
-                *wy0 = wy0.saturating_sub(extra_y);
-                *wx1 = wx1.saturating_add(extra_x).min(ifd_w);
-                *wy1 = wy1.saturating_add(extra_y).min(ifd_h);
-            }
-        }
-    }
-
-    pub fn sample_plane(
-        &self,
-        src: &BandSource<'_>,
-        grid_w: usize,
-        grid_h: usize,
-        mode: ResampleMode,
-    ) -> Vec<f32> {
-        let n_px = grid_w * grid_h;
-        let mut plane = vec![f32::NAN; n_px];
-        let src_w = src.ifd_w().max(0) as u32;
-        let src_h = src.ifd_h().max(0) as u32;
-        match self {
-            Self::Separable { u_cols, v_rows, .. } => {
-                let sx_cols = axis_steps_1d(u_cols, grid_w, src_w, 1.0);
-                let sy_rows = axis_steps_1d(v_rows, grid_h, src_h, 1.0);
-                for py in 0..grid_h {
-                    let v = v_rows[py];
-                    if !v.is_finite() {
-                        continue;
-                    }
-                    let sy = sy_rows[py];
-                    let row_off = py * grid_w;
-                    for px in 0..grid_w {
-                        let u = u_cols[px];
-                        if u.is_finite() {
-                            plane[row_off + px] =
-                                sample_general_scaled(src, u, v, sx_cols[px], sy, mode);
-                        }
-                    }
-                }
-            }
-            Self::Dense { u_coords, v_coords, .. } => {
-                let fb = if grid_w > 1 && grid_h > 1 {
-                    exact_coord_scale(u_coords, v_coords, grid_w, grid_h)
-                } else {
-                    (1.0, 1.0)
-                };
-                for py in 0..grid_h {
-                    let row_off = py * grid_w;
-                    for px in 0..grid_w {
-                        let i = row_off + px;
-                        let u = u_coords[i];
-                        let v = v_coords[i];
-                        if u.is_finite() && v.is_finite() {
-                            let (sx, sy) = exact2d_pixel_scale(
-                                u_coords, v_coords, grid_w, grid_h, px, py, src_w, src_h, fb,
-                            );
-                            plane[i] = sample_general_scaled(src, u, v, sx, sy, mode);
-                        }
-                    }
-                }
-            }
-        }
-        plane
-    }
 }
 
 /// True iff `dst_crs` -> `src_crs` is strictly axis-separable (`x = f(dx)`, `y = g(dy)`).
@@ -260,7 +135,7 @@ pub struct ZarrRectUvParams<'a> {
 
 /// Plan `(u, v)` source pixel coordinates and covering chunk window `[wx0..wx1, wy0..wy1]`
 /// for any rectangular output grid `(out_w × out_h)` with `halo` border pixels.
-pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<ZarrRectPlan> {
+pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<(ZarrRectCoords, (u32, u32, u32, u32))> {
     let ZarrRectUvParams {
         geo,
         dst_crs,
@@ -291,14 +166,10 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<ZarrRectPlan> 
         for py in 0..grid_h {
             v_rows.push(((py as f64 + 0.5) * sy - 0.5) as f32);
         }
-        return Some(ZarrRectPlan::Separable {
-            u_cols,
-            v_rows,
-            wx0: 0,
-            wy0: 0,
-            wx1: ifd_w,
-            wy1: ifd_h,
-        });
+        return Some((
+            ZarrRectCoords::Separable { u_cols, v_rows },
+            (0, 0, ifd_w, ifd_h),
+        ));
     }
 
     let [min_x, min_y, max_x, max_y] = dst_bounds;
@@ -361,14 +232,10 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<ZarrRectPlan> 
         let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
         let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
         let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
-        return Some(ZarrRectPlan::Separable {
-            u_cols,
-            v_rows,
-            wx0,
-            wy0,
-            wx1,
-            wy1,
-        });
+        return Some((
+            ZarrRectCoords::Separable { u_cols, v_rows },
+            (wx0, wy0, wx1, wy1),
+        ));
     }
 
     // Adaptive error-bounded quadtree for Curvilinear2D and non-separable grids when unmasked.
@@ -382,14 +249,13 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<ZarrRectPlan> 
         let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
         let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
         let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
-        return Some(ZarrRectPlan::Dense {
-            u_coords,
-            v_coords,
-            wx0,
-            wy0,
-            wx1,
-            wy1,
-        });
+        return Some((
+            ZarrRectCoords::Exact2D {
+                u_map: u_coords,
+                v_map: v_coords,
+            },
+            (wx0, wy0, wx1, wy1),
+        ));
     }
 
     let same_3857 =
@@ -458,14 +324,13 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<ZarrRectPlan> 
     let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
     let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
 
-    Some(ZarrRectPlan::Dense {
-        u_coords,
-        v_coords,
-        wx0,
-        wy0,
-        wx1,
-        wy1,
-    })
+    Some((
+        ZarrRectCoords::Exact2D {
+            u_map: u_coords,
+            v_map: v_coords,
+        },
+        (wx0, wy0, wx1, wy1),
+    ))
 }
 
 pub(super) type AdaptiveUvGrid = (Vec<f32>, Vec<f32>, f32, f32, f32, f32, bool);

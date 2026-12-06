@@ -9,7 +9,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_zarr::{ZarrExactInt64Window, ZarrGeo};
 use cogzilla_zonal::PolygonMask;
 
-use super::grid::{ZarrRectPlan, ZarrRectUvParams, plan_zarr_rect_uv};
+use super::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
 
 /// Source-pixel fetch margin `(pad_x, pad_y)` required around `[min_u..max_u, min_v..max_v]`
 /// so footprint reductions and widened downsampling kernels see every contributing source pixel.
@@ -971,7 +971,7 @@ pub(super) fn build_rect_coords(
     {
         return Ok((built.wx0 < built.wx1 && built.wy0 < built.wy1).then_some(built));
     }
-    let Some(plan) = plan_zarr_rect_uv(&ZarrRectUvParams {
+    let Some((coords, (mut wx0, mut wy0, mut wx1, mut wy1))) = plan_zarr_rect_uv(&ZarrRectUvParams {
         geo,
         dst_crs,
         dst_bounds,
@@ -991,33 +991,6 @@ pub(super) fn build_rect_coords(
         estimate_fallback_scale(geo, dst_crs, dst_bounds, out_w, out_h)
     } else {
         (1.0, 1.0)
-    };
-    let (coords, mut wx0, mut wy0, mut wx1, mut wy1) = match plan {
-        ZarrRectPlan::Separable {
-            u_cols,
-            v_rows,
-            wx0,
-            wy0,
-            wx1,
-            wy1,
-        } => (ZarrRectCoords::Separable { u_cols, v_rows }, wx0, wy0, wx1, wy1),
-        ZarrRectPlan::Dense {
-            u_coords,
-            v_coords,
-            wx0,
-            wy0,
-            wx1,
-            wy1,
-        } => (
-            ZarrRectCoords::Exact2D {
-                u_map: u_coords,
-                v_map: v_coords,
-            },
-            wx0,
-            wy0,
-            wx1,
-            wy1,
-        ),
     };
     let (max_sx, max_sy) = coords.max_scale(grid_w, grid_h, geo.width, geo.height, fallback_scale);
     let (pad_x, pad_y) = zarr_resample_pad(resample, max_sx, max_sy);
