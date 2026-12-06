@@ -680,48 +680,21 @@ pub(crate) async fn ensure_sources_fresh_for_cache(
     dem_url: Option<&str>,
 ) -> Result<(), cogzilla_tiler::deps::io::IoError> {
     use cogzilla_tiler::deps::io::UriFreshness;
-    let mut first_err = None;
-    let mut need_evict = false;
-
-    if !uris.is_empty() {
-        match engine.store.ensure_uris_fresh(uris).await {
-            Ok(UriFreshness::Fresh) => {}
-            Ok(UriFreshness::Changed | UriFreshness::Unknown) => {
-                need_evict = true;
-            }
-            Err(e) => {
-                need_evict = true;
-                first_err = Some(e);
-            }
-        }
-    }
-    if let Some(dem) = dem_url
-        && !uris.iter().any(|u| u == dem)
-    {
-        match engine.store.ensure_uris_fresh(&[dem.to_string()]).await {
-            Ok(UriFreshness::Fresh) => {}
-            Ok(UriFreshness::Changed | UriFreshness::Unknown) => {
-                need_evict = true;
-            }
-            Err(e) => {
-                need_evict = true;
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
+    let distinct_dem = dem_url.filter(|dem| !uris.iter().any(|uri| uri == dem));
+    let dem = distinct_dem.map(str::to_owned);
+    let mut eviction = Ok(false);
+    for group in [uris, dem.as_slice()] {
+        if !group.is_empty() {
+            let freshness = engine.store.ensure_uris_fresh(group).await;
+            eviction = eviction.and_then(|evict| freshness.map(|state| evict || state != UriFreshness::Fresh));
         }
     }
     engine.sync_tile_cache_epoch();
-    if need_evict {
-        let mut all: Vec<&str> = uris.iter().map(String::as_str).collect();
-        if let Some(dem) = dem_url
-            && !all.contains(&dem)
-        {
-            all.push(dem);
-        }
+    if !matches!(eviction, Ok(false)) {
+        let all: Vec<&str> = uris.iter().map(String::as_str).chain(distinct_dem).collect();
         engine.tile_cache.evict_for_unverified_uris(&all);
     }
-    first_err.map_or(Ok(()), Err)
+    eviction.map(|_| ())
 }
 
 #[cfg(test)]

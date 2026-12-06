@@ -173,12 +173,12 @@ struct StacContourCogs {
 
 async fn resolve_stac_contour_cogs(
     engine: &TileEngine,
-    stac_source: &crate::stac::StacSource,
+    items: &[Arc<crate::stac::StacItem>],
     pq: &ParsedQuery,
 ) -> Result<StacContourCogs, EngineError> {
     let mut pq_stac = pq.clone();
     let expanded =
-        super::stac::helpers::resolve_stac_epochs_for_render(engine, stac_source, &mut pq_stac, "stac", true)
+        super::stac::helpers::resolve_stac_epochs_for_render_items(engine, items.to_vec(), &mut pq_stac, "stac", true)
             .await?;
     let cogs: Vec<Arc<OpenedCog>> = expanded
         .assets
@@ -307,7 +307,8 @@ pub(super) async fn handle_stac_contours(
     pq: &ParsedQuery,
 ) -> Result<(Bytes, &'static str), EngineError> {
     let (mode, fmt, spec) = parse_contours_request(pq)?;
-    let stac = resolve_stac_contour_cogs(engine, &stac_source, pq).await?;
+    let items = stac_source.load_epochs(engine).await?;
+    let stac = resolve_stac_contour_cogs(engine, &items, pq).await?;
     let (dst_bbox, dst_crs, out_w, out_h) = resolve_contour_bbox_dims(engine, &stac.cogs[0], &stac.pq)?;
     let ortho = stac.pq.ortho_options();
     let values = render_stac_scalar_grid(engine, &stac, &ScalarGridSpec { bbox: dst_bbox, crs: &dst_crs, w: out_w, h: out_h, resample: vector_resample(&stac.pq, mode), ortho: &ortho, label: "STAC scalar contour" }).await?;
@@ -345,14 +346,14 @@ pub(super) async fn handle_cog_vector_tile(
 pub(super) async fn handle_stac_vector_tile(
     engine: &Arc<TileEngine>,
     pq: &ParsedQuery,
-    stac_source: crate::stac::StacSource,
+    items: &[Arc<crate::stac::StacItem>],
     tms: &str,
     coord: TileCoord,
     scale_opt: Option<u32>,
     fmt: VectorTileFormat,
 ) -> Result<(Bytes, &'static str), EngineError> {
     let (plan, tms_crs, dst_crs) = plan_vector_tile_from_query(pq, tms, coord, scale_opt, fmt)?;
-    let stac = resolve_stac_contour_cogs(engine, &stac_source, pq).await?;
+    let stac = resolve_stac_contour_cogs(engine, items, pq).await?;
     let ortho = pq.ortho_options();
     let assets: Vec<crate::stac::StacRasterAsset> =
         stac.cogs.iter().cloned().map(crate::stac::StacRasterAsset::Cog).collect();

@@ -326,11 +326,10 @@ fn expand_raw_stac_for_render(
     }
 }
 
-pub(super) async fn resolve_stac_epochs_raw(
-    engine: &TileEngine, stac_source: &StacSource, pq: &ParsedQuery,
+async fn resolve_stac_epochs_raw_from_items(
+    engine: &TileEngine, items: Vec<Arc<crate::stac::StacItem>>, pq: &ParsedQuery,
     expr_raw: Option<&str>, nodata: Option<f64>, require_pinned: bool,
 ) -> Result<ResolvedStacRaw, EngineError> {
-    let items = stac_source.load_epochs(engine).await?;
     let items = match <[_; 1]>::try_from(items) {
         Ok([item]) => {
             let (names, resolved, rewritten_expr) = resolve_stac_poly(engine, &item, pq, expr_raw, nodata, require_pinned).await?;
@@ -340,6 +339,14 @@ pub(super) async fn resolve_stac_epochs_raw(
     };
     let plan = crate::stac::plan_multi_epoch_stac(&items, &pq.asset_entries, &pq.asset_bidx_by_name, expr_raw, &pq.bidx)?;
     Ok(ResolvedStacRaw::Multi(open_multi_epoch_raw(engine, items, plan, pq, nodata, require_pinned).await?))
+}
+
+pub(super) async fn resolve_stac_epochs_raw(
+    engine: &TileEngine, stac_source: &StacSource, pq: &ParsedQuery,
+    expr_raw: Option<&str>, nodata: Option<f64>, require_pinned: bool,
+) -> Result<ResolvedStacRaw, EngineError> {
+    let items = stac_source.load_epochs(engine).await?;
+    resolve_stac_epochs_raw_from_items(engine, items, pq, expr_raw, nodata, require_pinned).await
 }
 
 pub(super) async fn resolve_stac_multi_epoch_raw(
@@ -455,11 +462,18 @@ pub(super) async fn open_stac_tile_plan_for_render(
     expand_raw_stac_for_render(raw, pq, stac_prefix)
 }
 
+pub(in crate::http) async fn resolve_stac_epochs_for_render_items(
+    engine: &TileEngine, items: Vec<Arc<crate::stac::StacItem>>, pq: &mut ParsedQuery, stac_prefix: &str, require_pinned: bool,
+) -> Result<ResolvedStacExpanded, EngineError> {
+    let raw = resolve_stac_epochs_raw_from_items(engine, items, pq, pq.expr_raw.as_deref(), pq.nodata, require_pinned).await?;
+    expand_raw_stac_for_render(raw, pq, stac_prefix)
+}
+
 pub(in crate::http) async fn resolve_stac_epochs_for_render(
     engine: &TileEngine, stac_source: &StacSource, pq: &mut ParsedQuery, stac_prefix: &str, require_pinned: bool,
 ) -> Result<ResolvedStacExpanded, EngineError> {
-    let raw = resolve_stac_epochs_raw(engine, stac_source, pq, pq.expr_raw.as_deref(), pq.nodata, require_pinned).await?;
-    expand_raw_stac_for_render(raw, pq, stac_prefix)
+    let items = stac_source.load_epochs(engine).await?;
+    resolve_stac_epochs_for_render_items(engine, items, pq, stac_prefix, require_pinned).await
 }
 
 #[cfg(test)]
