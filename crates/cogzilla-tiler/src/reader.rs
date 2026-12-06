@@ -417,22 +417,14 @@ pub(crate) fn prepare_vector_read(
     target_geobox: &GeoBox,
     plan: &RenderPlan,
 ) -> Result<(GeoBox, ReadOpts), TilerError> {
-    let RenderStyle::Vector {
-        band_1based,
-        ref math,
-        mode,
-        corner_lattice,
-        ..
-    } = plan.style
-    else {
+    let Some(vector) = crate::vector::extract_vector_spec(plan) else {
         unreachable!("prepare_vector_read called with non-Vector RenderStyle");
     };
-    let bands = match math {
+    let bands = match vector.math {
         Some(prog) => BandSelection::Expr(prog.clone()),
-        None => BandSelection::Indices(vec![band_1based]),
+        None => BandSelection::Indices(vec![vector.band_1based]),
     };
-    let sample_geobox =
-        crate::cog_reader::vector_sample_geobox(target_geobox, mode, corner_lattice)?;
+    let sample_geobox = vector.sample_geobox(target_geobox)?;
     let read_opts = ReadOpts {
         bands,
         resample: plan.resample,
@@ -456,35 +448,14 @@ pub(crate) fn encode_vector_from_buffer(
     sample_geobox: &GeoBox,
     plan: &RenderPlan,
 ) -> Result<EncodedOutput, TilerError> {
-    let RenderStyle::Vector {
-        mode,
-        spec,
-        mvt_buffer,
-        corner_lattice,
-        ..
-    } = plan.style
-    else {
+    let Some(vector) = crate::vector::extract_vector_spec(plan) else {
         unreachable!("encode_vector_from_buffer called with non-Vector RenderStyle");
     };
     let plane = buf
         .band_to_f32(0)
         .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
     let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
-    crate::cog_reader::encode_vector_grid(
-        grid_vals,
-        &crate::cog_reader::EncodeVectorGridParams {
-            target_geobox,
-            clip_bbox,
-            grid_w: sample_geobox.width,
-            grid_h: sample_geobox.height,
-            mode,
-            spec: &spec,
-            mvt_buffer,
-            corner_lattice,
-            format: &plan.format,
-            geojson_crs: None,
-        },
-    )
+    vector.encode(grid_vals, target_geobox, clip_bbox, sample_geobox, None)
 }
 
 /// Reject render requests whose dimensions exceed [`MAX_GEOTIFF_RENDER_DIM`].

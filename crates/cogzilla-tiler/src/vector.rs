@@ -20,6 +20,10 @@ use cogzilla_raster::SampleType;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+use cogzilla_tms::GeoBox;
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+use crate::plan::{EncodedOutput, RenderPath, RenderPlan, TilerOutputFormat};
 use crate::plan::RenderStyle;
 use crate::error::TilerError;
 
@@ -117,6 +121,182 @@ impl VectorExtractMode {
 }
 
 pub use crate::plan::ContourExtractSpec;
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+pub(crate) struct VectorPlanSpec<'a> {
+    pub(crate) band_1based: u16,
+    pub(crate) math: Option<&'a cogzilla_kernel::ExprProgram>,
+    mode: VectorExtractMode,
+    spec: &'a ContourExtractSpec,
+    mvt_buffer: i32,
+    corner_lattice: bool,
+    format: &'a TilerOutputFormat,
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+pub(crate) fn extract_vector_spec(plan: &RenderPlan) -> Option<VectorPlanSpec<'_>> {
+    let RenderStyle::Vector {
+        band_1based,
+        math,
+        mode,
+        spec,
+        mvt_buffer,
+        corner_lattice,
+        ..
+    } = &plan.style
+    else {
+        return None;
+    };
+    Some(VectorPlanSpec {
+        band_1based: *band_1based,
+        math: math.as_ref(),
+        mode: *mode,
+        spec,
+        mvt_buffer: *mvt_buffer,
+        corner_lattice: *corner_lattice,
+        format: &plan.format,
+    })
+}
+
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+impl VectorPlanSpec<'_> {
+    pub(crate) fn sample_geobox(&self, target: &GeoBox) -> Result<GeoBox, TilerError> {
+        vector_sample_geobox(target, self.mode, self.corner_lattice)
+    }
+
+    pub(crate) fn encode(
+        &self,
+        values: Vec<f64>,
+        target_geobox: &GeoBox,
+        clip_bbox: [f64; 4],
+        sample_geobox: &GeoBox,
+        geojson_crs: Option<&CrsModel>,
+    ) -> Result<EncodedOutput, TilerError> {
+        encode_vector_grid(
+            values,
+            &EncodeVectorGridParams {
+                target_geobox,
+                clip_bbox,
+                grid_w: sample_geobox.width,
+                grid_h: sample_geobox.height,
+                mode: self.mode,
+                spec: self.spec,
+                mvt_buffer: self.mvt_buffer,
+                corner_lattice: self.corner_lattice,
+                format: self.format,
+                geojson_crs,
+            },
+        )
+    }
+}
+
+/// Compute the sampling [`GeoBox`] for vector extraction, expanding to `(W + 1) x (H + 1)`
+/// exact tile-corner vertices when `corner_lattice` is enabled for contours/isobands.
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+pub(crate) fn vector_sample_geobox(
+    target_geobox: &GeoBox,
+    mode: VectorExtractMode,
+    corner_lattice: bool,
+) -> Result<GeoBox, TilerError> {
+    let bbox = crate::plan::grid::ValidatedGrid::try_new(target_geobox)?
+        .require_axis_aligned("vector extraction")?;
+    let (w, h) = (target_geobox.width, target_geobox.height);
+    let (out_bbox, out_w, out_h) = if corner_lattice && mode != VectorExtractMode::Polygonize {
+        let w_verts = w
+            .checked_add(1)
+            .ok_or_else(|| TilerError::BadRequest("corner_lattice width overflow".into()))?;
+        let h_verts = h
+            .checked_add(1)
+            .ok_or_else(|| TilerError::BadRequest("corner_lattice height overflow".into()))?;
+        let (dx, dy) = (
+            (bbox[2] - bbox[0]) / f64::from(w),
+            (bbox[3] - bbox[1]) / f64::from(h),
+        );
+        (
+            [
+                bbox[0] - 0.5 * dx,
+                bbox[1] - 0.5 * dy,
+                bbox[2] + 0.5 * dx,
+                bbox[3] + 0.5 * dy,
+            ],
+            w_verts,
+            h_verts,
+        )
+    } else {
+        (bbox, w, h)
+    };
+    GeoBox::from_bbox(out_bbox, target_geobox.crs.clone(), out_w, out_h).map_err(TilerError::from)
+}
+
+/// Parameters for [`encode_vector_grid`].
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EncodeVectorGridParams<'a> {
+    pub(crate) target_geobox: &'a GeoBox,
+    pub(crate) clip_bbox: [f64; 4],
+    pub(crate) grid_w: u32,
+    pub(crate) grid_h: u32,
+    pub(crate) mode: VectorExtractMode,
+    pub(crate) spec: &'a ContourExtractSpec,
+    pub(crate) mvt_buffer: i32,
+    pub(crate) corner_lattice: bool,
+    pub(crate) format: &'a TilerOutputFormat,
+    pub(crate) geojson_crs: Option<&'a CrsModel>,
+}
+
+/// Build a [`ContourGrid`] from sampled scalar values and encode it as MVT or GeoJSON.
+#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
+pub(crate) fn encode_vector_grid(
+    grid_vals: Vec<f64>,
+    params: &EncodeVectorGridParams<'_>,
+) -> Result<EncodedOutput, TilerError> {
+    let EncodeVectorGridParams {
+        target_geobox,
+        clip_bbox,
+        grid_w,
+        grid_h,
+        mode,
+        spec,
+        mvt_buffer,
+        corner_lattice,
+        format,
+        geojson_crs,
+    } = *params;
+    let grid_bbox = target_geobox.bounds();
+    let (w, h) = (grid_w as usize, grid_h as usize);
+    let grid = if mode == VectorExtractMode::Polygonize {
+        ContourGrid::from_pixel_classes(grid_bbox, w, h, grid_vals)
+    } else if corner_lattice {
+        ContourGrid::from_vertex_corners(grid_bbox, w, h, grid_vals)
+    } else {
+        ContourGrid::from_pixel_centers(grid_bbox, w, h, grid_vals)
+    }
+    .map_err(TilerError::BadRequest)?;
+    let vfmt = match format {
+        TilerOutputFormat::Mvt => VectorTileFormat::Mvt,
+        TilerOutputFormat::GeoJson => VectorTileFormat::GeoJson,
+        _ => {
+            return Err(TilerError::BadRequest(
+                "vector style requires MVT or GeoJSON output format".into(),
+            ));
+        }
+    };
+    let bytes = encode_vector_grid_bytes(
+        &grid,
+        clip_bbox,
+        &target_geobox.crs,
+        geojson_crs.unwrap_or(&CrsModel::Geographic),
+        mode,
+        spec,
+        mvt_buffer,
+        vfmt,
+    )?;
+    Ok(EncodedOutput {
+        bytes: bytes.into(),
+        content_type: format.content_type(),
+        path: RenderPath::FusedCpu,
+    })
+}
 
 fn clamp_spec_range(data_min: f64, data_max: f64, spec: &ContourExtractSpec) -> Option<(f64, f64)> {
     if !data_min.is_finite() || !data_max.is_finite() {

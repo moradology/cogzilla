@@ -5,14 +5,10 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
-use bytes::Bytes;
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_io::{MaybeSend, OpenedCog};
 use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat};
 use cogzilla_proj::{CrsModel, TileCoord};
-#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
-use cogzilla_kernel::vector::ContourGrid;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
 
@@ -22,19 +18,17 @@ use crate::cog::{TileDispatch, TilerContext};
 use crate::encode::raster_content_type;
 use crate::error::TilerError;
 use crate::ortho::{OrthoOptions, cog_web_mercator_zoom_range_with_ortho};
-#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
-use crate::plan::VectorExtractMode;
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
+    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle,
 };
+#[cfg(test)]
+use crate::plan::TilerOutputFormat;
 use crate::point_batch::sample_single_cog_point;
 use crate::reader::{DatasetReader, json_to_band_stats};
 use crate::statistics::compute_statistics_with_options_and_ortho;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::vector::sample_cog_scalar_grid_with_ortho;
-#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
-use crate::vector::{VectorTileFormat, encode_vector_grid_bytes};
 
 /// Cheaply cloneable COG dataset reader backed by any [`CogBlockStore`] (`CogStore`,
 /// `MemoryByteStore`, `FetchByteStore`, `CogSource`).
@@ -330,44 +324,6 @@ pub(crate) fn raster_buffer_to_statistics(
     stats
 }
 
-/// Compute the sampling [`GeoBox`] for vector extraction, expanding to `(W + 1) x (H + 1)`
-/// exact tile-corner vertices when `corner_lattice` is enabled for contours/isobands.
-#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
-pub(crate) fn vector_sample_geobox(
-    target_geobox: &GeoBox,
-    mode: VectorExtractMode,
-    corner_lattice: bool,
-) -> Result<GeoBox, TilerError> {
-    let bbox = crate::plan::grid::ValidatedGrid::try_new(target_geobox)?
-        .require_axis_aligned("vector extraction")?;
-    let (w, h) = (target_geobox.width, target_geobox.height);
-    let (out_bbox, out_w, out_h) = if corner_lattice && mode != VectorExtractMode::Polygonize {
-        let w_verts = w
-            .checked_add(1)
-            .ok_or_else(|| TilerError::BadRequest("corner_lattice width overflow".into()))?;
-        let h_verts = h
-            .checked_add(1)
-            .ok_or_else(|| TilerError::BadRequest("corner_lattice height overflow".into()))?;
-        let (dx, dy) = (
-            (bbox[2] - bbox[0]) / f64::from(w),
-            (bbox[3] - bbox[1]) / f64::from(h),
-        );
-        (
-            [
-                bbox[0] - 0.5 * dx,
-                bbox[1] - 0.5 * dy,
-                bbox[2] + 0.5 * dx,
-                bbox[3] + 0.5 * dy,
-            ],
-            w_verts,
-            h_verts,
-        )
-    } else {
-        (bbox, w, h)
-    };
-    GeoBox::from_bbox(out_bbox, target_geobox.crs.clone(), out_w, out_h).map_err(TilerError::from)
-}
-
 /// Caller-selected execution mode for [`render_cog_slice_with_receipt`].
 ///
 /// Explicit mode selection (rather than `cogs.len() == 1`) ensures a 1-element `MultiCogReader`
@@ -591,22 +547,6 @@ pub(crate) async fn render_cog_slice_with_receipt<S: CogBlockStore>(
     ))
 }
 
-/// Parameters for [`encode_vector_grid`].
-#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct EncodeVectorGridParams<'a> {
-    pub(crate) target_geobox: &'a GeoBox,
-    pub(crate) clip_bbox: [f64; 4],
-    pub(crate) grid_w: u32,
-    pub(crate) grid_h: u32,
-    pub(crate) mode: VectorExtractMode,
-    pub(crate) spec: &'a crate::plan::ContourExtractSpec,
-    pub(crate) mvt_buffer: i32,
-    pub(crate) corner_lattice: bool,
-    pub(crate) format: &'a TilerOutputFormat,
-    pub(crate) geojson_crs: Option<&'a CrsModel>,
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn render_cog_vector<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -616,31 +556,22 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
     plan: &RenderPlan,
     nodata_override: Option<f64>,
 ) -> Result<EncodedOutput, TilerError> {
-    let RenderStyle::Vector {
-        band_1based,
-        math,
-        mode,
-        spec,
-        mvt_buffer,
-        corner_lattice,
-        ..
-    } = &plan.style
-    else {
+    let Some(vector) = crate::vector::extract_vector_spec(plan) else {
         unreachable!("ValidatedProduct::Vector* guarantees RenderStyle::Vector");
     };
-    let band_req = match math {
+    let band_req = match vector.math {
         Some(prog) => RenderStyle::ExprVm {
             prog: prog.clone(),
             rescale: (0.0, 1.0),
             colormap: ColormapName::Grayscale,
         },
         None => RenderStyle::SingleBand {
-            band_1based: *band_1based,
+            band_1based: vector.band_1based,
             rescale: (0.0, 1.0),
             colormap: ColormapName::Grayscale,
         },
     };
-    let sample_geobox = vector_sample_geobox(geobox, *mode, *corner_lattice)?;
+    let sample_geobox = vector.sample_geobox(geobox)?;
     let grid_vals = sample_cog_scalar_grid_with_ortho(
         ctx,
         cogs,
@@ -657,75 +588,7 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
         },
     )
     .await?;
-    encode_vector_grid(
-        grid_vals,
-        &EncodeVectorGridParams {
-            target_geobox: geobox,
-            clip_bbox: tile_bbox,
-            grid_w: sample_geobox.width,
-            grid_h: sample_geobox.height,
-            mode: *mode,
-            spec,
-            mvt_buffer: *mvt_buffer,
-            corner_lattice: *corner_lattice,
-            format: &plan.format,
-            geojson_crs: None,
-        },
-    )
-}
-
-/// Build a [`ContourGrid`] from sampled scalar values and encode it as MVT or GeoJSON.
-#[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
-pub(crate) fn encode_vector_grid(
-    grid_vals: Vec<f64>,
-    params: &EncodeVectorGridParams<'_>,
-) -> Result<EncodedOutput, TilerError> {
-    let EncodeVectorGridParams {
-        target_geobox,
-        clip_bbox,
-        grid_w,
-        grid_h,
-        mode,
-        spec,
-        mvt_buffer,
-        corner_lattice,
-        format,
-        geojson_crs,
-    } = *params;
-    let grid_bbox = target_geobox.bounds();
-    let (w, h) = (grid_w as usize, grid_h as usize);
-    let grid = if mode == VectorExtractMode::Polygonize {
-        ContourGrid::from_pixel_classes(grid_bbox, w, h, grid_vals)
-    } else if corner_lattice {
-        ContourGrid::from_vertex_corners(grid_bbox, w, h, grid_vals)
-    } else {
-        ContourGrid::from_pixel_centers(grid_bbox, w, h, grid_vals)
-    }
-    .map_err(TilerError::BadRequest)?;
-    let vfmt = match format {
-        TilerOutputFormat::Mvt => VectorTileFormat::Mvt,
-        TilerOutputFormat::GeoJson => VectorTileFormat::GeoJson,
-        _ => {
-            return Err(TilerError::BadRequest(
-                "vector style requires MVT or GeoJSON output format".into(),
-            ));
-        }
-    };
-    let bytes = encode_vector_grid_bytes(
-        &grid,
-        clip_bbox,
-        &target_geobox.crs,
-        geojson_crs.unwrap_or(&CrsModel::Geographic),
-        mode,
-        spec,
-        mvt_buffer,
-        vfmt,
-    )?;
-    Ok(EncodedOutput {
-        bytes: Bytes::from(bytes),
-        content_type: format.content_type(),
-        path: RenderPath::FusedCpu,
-    })
+    vector.encode(grid_vals, geobox, tile_bbox, &sample_geobox, None)
 }
 
 impl<S: CogBlockStore> DatasetReader for CogReader<S> {
