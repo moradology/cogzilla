@@ -240,6 +240,8 @@ pub struct CfTimeUnits {
     pub step_seconds: f64,
     pub ref_days: i64,
     pub ref_sec_of_day: i64,
+    /// Fractional part of the reference second, retained separately for precise differences.
+    pub ref_fraction: f64,
     pub calendar: CfCalendar,
 }
 
@@ -274,13 +276,14 @@ impl CfTimeUnits {
             step_seconds,
             ref_days,
             ref_sec_of_day,
+            ref_fraction: dt.frac_second,
             calendar,
         }))
     }
 
     /// Decode a numeric CF time value to an ISO-8601 string (`YYYY-MM-DDTHH:MM:SS`).
     pub fn decode_to_iso(&self, value: f64) -> String {
-        let total_secs = (value * self.step_seconds).round() as i64 + self.ref_sec_of_day;
+        let total_secs = (value * self.step_seconds + self.ref_fraction).round() as i64 + self.ref_sec_of_day;
         let delta_days = total_secs.div_euclid(86400);
         let sec_of_day = total_secs.rem_euclid(86400);
         let (y, m, d) = days_to_date(self.ref_days + delta_days, self.calendar);
@@ -296,7 +299,7 @@ impl CfTimeUnits {
         let (days, sec_of_day) = dt.to_utc_days_and_secs(self.calendar)?;
         let delta_secs = ((days - self.ref_days) * 86400 + (sec_of_day - self.ref_sec_of_day))
             as f64
-            + dt.frac_second;
+            + (dt.frac_second - self.ref_fraction);
         Ok(delta_secs / self.step_seconds)
     }
 }
@@ -1130,6 +1133,16 @@ mod tests {
             unreadable: None,
             cf_unsigned: false,
         }
+    }
+
+    #[test]
+    fn fractional_cf_epoch_selects_coordinate_zero() {
+        let cf = CfTimeUnits::from_meta(&time_meta("seconds since 2000-01-01T00:00:00.500", None))
+            .unwrap()
+            .unwrap();
+        let spec = parse_sel_params(&["time=2000-01-01T00:00:00.500".into()]).unwrap();
+        assert_eq!(resolve_sel_indices(&spec[0], &[0., 0.5], Some(&cf)).unwrap(), [0]);
+        assert_eq!(cf.encode_iso("2000-01-01T00:00:01").unwrap(), 0.5);
     }
 
     #[test]
