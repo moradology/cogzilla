@@ -744,13 +744,12 @@ fn build_dem_bands(pq: &ParsedQuery, cogs: &[Arc<cogzilla_tiler::deps::io::Opene
     Ok(style)
 }
 
-async fn compute_whole_cog_statistics_json(
+async fn prepare_cog_stats_inputs(
     engine: &Arc<TileEngine>,
     pq: &ParsedQuery,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Vec<Arc<cogzilla_tiler::OpenedCog>>, u16, bool), EngineError> {
     let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
-    let full = cogs[0].index.full_res();
-    let db = data_band_count(full);
+    let db = data_band_count(cogs[0].index.full_res());
     let dem_def = pq.algorithm.as_deref().and_then(cogzilla_tiler::algorithms::lookup_algorithm);
     if let Some(def) = dem_def && def.is_visual_only() {
         return Err(EngineError::BadRequest(format!(
@@ -762,6 +761,15 @@ async fn compute_whole_cog_statistics_json(
         matches!(d.kind, cogzilla_tiler::algorithms::AlgorithmKind::Dem | cogzilla_tiler::algorithms::AlgorithmKind::Windowed)
             || matches!(d.id, cogzilla_tiler::algorithms::AlgorithmId::LuptonRgb | cogzilla_tiler::algorithms::AlgorithmId::Pansharpen)
     });
+    Ok((cogs, db, is_dem_alg))
+}
+
+async fn compute_whole_cog_statistics_json(
+    engine: &Arc<TileEngine>,
+    pq: &ParsedQuery,
+) -> Result<(Bytes, &'static str), EngineError> {
+    let (cogs, db, is_dem_alg) = prepare_cog_stats_inputs(engine, pq).await?;
+    let full = cogs[0].index.full_res();
     let ortho = pq.ortho_options();
     let json = if is_dem_alg {
         let bbox = cog_bounds(engine, &cogs[0], &ortho)?;
@@ -814,10 +822,7 @@ where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
-    let accept_hdr = req.headers().get(hyper::header::ACCEPT).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let ndjson = super::statistics::wants_ndjson(accept_hdr.as_deref(), pq.format_param.as_deref());
-    let body_bytes = if *method == Method::POST { read_limited_body(req.into_body()).await? } else { Bytes::new() };
-    super::statistics::reject_zones_url_with_body(pq.zones_url.as_deref(), &body_bytes)?;
+    let (ndjson, body_bytes) = super::statistics::prepare_statistics_request(method, &pq, req).await?;
 
     // Whole-dataset GET /cog/statistics: route through singleflight + generation-keyed cache
     // with ETag opt-in, while keeping POST bodies, zones_url, streamed NDJSON, and errors uncached.
@@ -839,17 +844,7 @@ where
         return Ok(plain_resp(StatusCode::OK, bytes, ct));
     }
 
-    let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
-    let full = cogs[0].index.full_res();
-    let db = data_band_count(full);
-    let dem_def = pq.algorithm.as_deref().and_then(cogzilla_tiler::algorithms::lookup_algorithm);
-    if let Some(def) = dem_def && def.is_visual_only() {
-        return Err(EngineError::BadRequest(format!("algorithm '{}' produces visual colorized RGB and is not supported on /statistics", def.name)));
-    }
-    let is_dem_alg = dem_def.is_some_and(|d| {
-        matches!(d.kind, cogzilla_tiler::algorithms::AlgorithmKind::Dem | cogzilla_tiler::algorithms::AlgorithmKind::Windowed)
-            || matches!(d.id, cogzilla_tiler::algorithms::AlgorithmId::LuptonRgb | cogzilla_tiler::algorithms::AlgorithmId::Pansharpen)
-    });
+    let (cogs, db, is_dem_alg) = prepare_cog_stats_inputs(engine, &pq).await?;
     let ortho = pq.ortho_options();
 
     if let Some(zones_url) = pq.zones_url.as_deref() {
