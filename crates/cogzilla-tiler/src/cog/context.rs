@@ -538,63 +538,45 @@ impl<S: CogBlockStore> TilerContext<S> {
                     _ => 3i64,
                 };
                 type SeparableUvBounds = (Vec<f32>, Vec<f32>, f32, f32, f32, f32);
-                let uv_bounds: Option<SeparableUvBounds> =
-                    if req.tile_size == 256 {
-                        CoordPlan::<256>::build(
-                            &crs,
-                            &ifd.crs_to_pixel,
-                            ifd.gcp_poly.as_deref(),
-                            ifd.width,
-                            ifd.height,
-                            req.tile,
-                        )
-                        .and_then(|p| match p {
-                            CoordPlan::Separable1D { u, v, .. } => {
-                                let (mut u0, mut u1) = (f32::INFINITY, f32::NEG_INFINITY);
-                                let (mut v0, mut v1) = (f32::INFINITY, f32::NEG_INFINITY);
-                                for &x in u.iter() {
-                                    u0 = u0.min(x);
-                                    u1 = u1.max(x);
-                                }
-                                for &y in v.iter() {
-                                    v0 = v0.min(y);
-                                    v1 = v1.max(y);
-                                }
-                                Some((u.to_vec(), v.to_vec(), u0, u1, v0, v1))
+                fn separable_uv_bounds<const N: usize>(
+                    crs: &CrsModel,
+                    ifd: &cogzilla_tiff::IfdMeta,
+                    tile: cogzilla_proj::TileCoord,
+                ) -> Option<SeparableUvBounds> {
+                    match CoordPlan::<N>::build(
+                        crs,
+                        &ifd.crs_to_pixel,
+                        ifd.gcp_poly.as_deref(),
+                        ifd.width,
+                        ifd.height,
+                        tile,
+                    )? {
+                        CoordPlan::Separable1D { u, v, .. } => {
+                            let (mut u0, mut u1) = (f32::INFINITY, f32::NEG_INFINITY);
+                            let (mut v0, mut v1) = (f32::INFINITY, f32::NEG_INFINITY);
+                            for &x in u.iter() {
+                                u0 = u0.min(x);
+                                u1 = u1.max(x);
                             }
-                            _ => None,
-                        })
-                    } else {
-                        #[cfg(target_arch = "wasm32")]
-                        {
-                            None
+                            for &y in v.iter() {
+                                v0 = v0.min(y);
+                                v1 = v1.max(y);
+                            }
+                            Some((u.to_vec(), v.to_vec(), u0, u1, v0, v1))
                         }
-                        #[cfg(not(target_arch = "wasm32"))]
-                        CoordPlan::<512>::build(
-                            &crs,
-                            &ifd.crs_to_pixel,
-                            ifd.gcp_poly.as_deref(),
-                            ifd.width,
-                            ifd.height,
-                            req.tile,
-                        )
-                        .and_then(|p| match p {
-                            CoordPlan::Separable1D { u, v, .. } => {
-                                let (mut u0, mut u1) = (f32::INFINITY, f32::NEG_INFINITY);
-                                let (mut v0, mut v1) = (f32::INFINITY, f32::NEG_INFINITY);
-                                for &x in u.iter() {
-                                    u0 = u0.min(x);
-                                    u1 = u1.max(x);
-                                }
-                                for &y in v.iter() {
-                                    v0 = v0.min(y);
-                                    v1 = v1.max(y);
-                                }
-                                Some((u.to_vec(), v.to_vec(), u0, u1, v0, v1))
-                            }
-                            _ => None,
-                        })
-                    };
+                        _ => None,
+                    }
+                }
+                let uv_bounds: Option<SeparableUvBounds> = if req.tile_size == 256 {
+                    separable_uv_bounds::<256>(&crs, ifd, req.tile)
+                } else {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        None
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    separable_uv_bounds::<512>(&crs, ifd, req.tile)
+                };
                 let Some((u_vec, v_vec, min_u, max_u, min_v, max_v)) = uv_bounds else {
                     continue;
                 };
