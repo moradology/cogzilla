@@ -757,21 +757,6 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
     crate::exact_f64::render_exact_stack(ctx, cogs, &slots, exact, true).await.map(Some)
 }
 
-fn ground_step_x(bbox: [f64; 4], crs: &CrsModel, width: usize) -> f64 {
-    let step = (bbox[2] - bbox[0]).abs() / width.max(1) as f64;
-    let y = 0.5 * (bbox[1] + bbox[3]);
-    if crs.is_geographic() {
-        step * cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(y).0
-    } else if crs.is_web_mercator() {
-        step * cogzilla_proj::mercator_cos_lat(y)
-    } else {
-        let x = 0.5 * (bbox[0] + bbox[2]);
-        let (lon0, lat0) = crs.to_lonlat_deg(x - 0.5 * step, y);
-        let (lon1, lat1) = crs.to_lonlat_deg(x + 0.5 * step, y);
-        cogzilla_proj::geodesic_inverse(lon0, lat0, lon1, lat1).distance_m
-    }
-}
-
 /// Render a multi-COG bbox request when input COGs do not share the same native grid.
 #[cfg_attr(not(all(feature = "stac", feature = "server-compat")), allow(unreachable_pub))]
 #[cfg_attr(not(any(feature = "stac", feature = "mosaic")), allow(dead_code))]
@@ -951,12 +936,8 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
     let dem_halo = match bands {
         RenderStyle::Dem { algorithm, .. } => {
             let resolved =
-                if matches!(algorithm, cogzilla_kernel::DemAlgorithm::Tpi { radius_m: Some(_), .. }) {
-                    algorithm.resolve_for_pixel_size(ground_step_x(eff_bbox, eff_crs, w))
-                } else {
-                    *algorithm
-                };
-            Some((resolved, resolved.halo_pixels().max(1) as usize))
+                crate::algorithms::ResolvedDemGrid::from_bbox(*algorithm, eff_bbox, eff_crs, w, h);
+            Some((resolved.algorithm, resolved.halo))
         }
         _ => None,
     };

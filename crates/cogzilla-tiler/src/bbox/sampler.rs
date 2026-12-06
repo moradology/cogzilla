@@ -546,17 +546,24 @@ impl<'a> BboxSampler<'a> {
         Some(blocks.iter().map(Option::as_ref).collect())
     }
 
-    pub(super) fn dem_dxy(&self, alg: DemAlgorithm) -> (f32, f32) {
+    pub(super) fn resolve_dem(&self, alg: DemAlgorithm) -> crate::algorithms::ResolvedDemGrid {
         let (dx, dy) = match self.native_dem_dxy {
-            Some((nx, ny)) => (nx as f64, ny as f64),
-            None => (self.dlx.abs().max(1e-9), self.dly.abs().max(1e-9)),
+            Some((nx, ny)) => (f64::from(nx), f64::from(ny)),
+            None => (self.dlx, self.dly),
         };
-        if (self.is_geographic_crs || alg.uses_ground_meters())
-            && let Some((mx, my)) = self.ground_meters_scale
-        {
-            return ((dx * mx).max(1e-6) as f32, (dy * my).max(1e-6) as f32);
-        }
-        (dx as f32, dy as f32)
+        crate::algorithms::ResolvedDemGrid::from_scaled(
+            alg,
+            dx,
+            dy,
+            self.is_geographic_crs,
+            self.ground_meters_scale,
+            1e-6,
+        )
+    }
+
+    pub(super) fn dem_dxy(&self, alg: DemAlgorithm) -> (f32, f32) {
+        let g = self.resolve_dem(alg);
+        (g.dx_m, g.dy_m)
     }
 
     pub(super) fn sample_continuous_alpha(&self, alpha_band_info: Option<(u16, f32)>) -> Option<Vec<f32>> {
@@ -684,20 +691,18 @@ impl<'a> BboxSampler<'a> {
         src: &BandSource<'_>,
         algorithm: DemAlgorithm,
     ) -> Vec<f32> {
-        let (dx_m, dy_m) = self.dem_dxy(algorithm);
-        let resolved = algorithm.resolve_for_pixel_size(0.5 * (f64::from(dx_m) + f64::from(dy_m)));
-        let halo = resolved.halo_pixels().max(1) as usize;
-        let ring = self.sample_halo_ring(src, halo);
+        let dem = self.resolve_dem(algorithm);
+        let ring = self.sample_halo_ring(src, dem.halo);
         cogzilla_kernel::eval_dem_scalar_plane(
             &ring,
             cogzilla_kernel::DemPlaneGrid {
                 w: self.w,
                 h: self.h,
-                halo,
-                dx_m,
-                dy_m,
+                halo: dem.halo,
+                dx_m: dem.dx_m,
+                dy_m: dem.dy_m,
             },
-            resolved,
+            dem.algorithm,
         )
     }
 

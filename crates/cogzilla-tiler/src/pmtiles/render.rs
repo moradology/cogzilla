@@ -375,17 +375,20 @@ where
         };
         let src = layout.band_source(&block_refs, params.nodata);
 
-        let (bx0, by0, bx1, by1) = tile_bounds_3857(TileCoord { z, x, y });
+        let tile = TileCoord { z, x, y };
+        let (bx0, _by0, bx1, _by1) = tile_bounds_3857(tile);
         let raw_pixel_size_m = (bx1 - bx0) / (layout.tile_size as f64);
-        let uses_ground = matches!(
-            &bands,
-            BandRequest::Dem { algorithm, .. }
-                if algorithm.resolve_for_pixel_size(raw_pixel_size_m).uses_ground_meters()
-        );
-        let pixel_size_m = if uses_ground {
-            (raw_pixel_size_m * cogzilla_proj::mercator_cos_lat(0.5 * (by0 + by1))) as f32
-        } else {
-            raw_pixel_size_m as f32
+        let pixel_size_m = match &bands {
+            BandRequest::Dem { algorithm, .. } => {
+                crate::algorithms::ResolvedDemGrid::from_tile_3857(
+                    *algorithm,
+                    tile,
+                    layout.tile_size,
+                    raw_pixel_size_m,
+                )
+                .dx_m
+            }
+            _ => raw_pixel_size_m as f32,
         };
 
         let needs_post_rgba = params.color_formula.is_some()

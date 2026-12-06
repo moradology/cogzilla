@@ -393,7 +393,8 @@ impl DemAlgorithm {
             Self::Curvature { .. }
             | Self::Svf { .. }
             | Self::Openness { .. }
-            | Self::Shadows { .. } => true,
+            | Self::Shadows { .. }
+            | Self::Tpi { radius_m: Some(_), .. } => true,
             Self::ShadedRelief {
                 cast_shadows,
                 ambient_svf,

@@ -24,7 +24,7 @@ pub use self::dem::{
     DEFAULT_SHADOWS_ALTITUDE_DEG, DEFAULT_SPECKLE_LOOKS, DEFAULT_SPECKLE_TO_DB,
     DEFAULT_SPECKLE_WINDOW, DEFAULT_TERRAINRGB_BASEVAL, DEFAULT_TERRAINRGB_INTERVAL,
     DEFAULT_TITILER_AZIMUTH_DEG, DEFAULT_TPI_RADIUS, DEFAULT_Z_FACTOR, DemDefaults, DemParams,
-    dem_defaults, resolve_dem_algorithm, resolve_dem_spec,
+    ResolvedDemGrid, dem_defaults, resolve_dem_algorithm, resolve_dem_spec,
 };
 pub use self::registry::{ALGORITHMS, SUPPORTED_ALGORITHMS};
 

@@ -11,7 +11,6 @@ use cogzilla_kernel::{
     encode_npy_typed, encode_npy_typed_f64, encode_terrain_plane_rgba, eval_dem_scalar_plane,
     eval_shaded_relief_plane_rgba,
 };
-use cogzilla_proj::CrsModel;
 use cogzilla_raster::{ComplexMode, SampleType};
 use cogzilla_zarr::{ArrayMeta, ZarrWindowBlocks};
 
@@ -348,42 +347,6 @@ pub fn encode_zarr_raw_tif(
     }
 }
 
-/// Convert pixel `(dx, dy)` in `dst_epsg` units to physical ground meters when requested.
-///
-/// Geographic CRSs (e.g. EPSG:4326) always convert degree spacing into meters via
-/// WGS84 `meters_per_degree(mid_lat)` so elevation derivatives never divide meters by
-/// raw degrees. Web Mercator (`EPSG:3857`) only applies `cos(lat)` scaling when
-/// `scale_ground_meters` is `true`, preserving `gdaldem` projection-meter parity for
-/// `Slope`, `Hillshade`, etc.
-pub(super) fn zarr_ground_meters_dxy(
-    dst_bounds: [f64; 4],
-    dst_epsg: u16,
-    out_w: u32,
-    out_h: u32,
-    scale_ground_meters: bool,
-    min_clamp: f64,
-) -> (f64, f64) {
-    let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64))
-        .abs()
-        .max(1e-12);
-    let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64))
-        .abs()
-        .max(1e-12);
-    if let Ok(dst_model) = CrsModel::from_epsg(dst_epsg) {
-        let mid_y = 0.5 * (dst_bounds[1] + dst_bounds[3]);
-        if dst_model.is_geographic() {
-            let (mx, my) = cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(mid_y);
-            dx = (dx * mx).max(min_clamp);
-            dy = (dy * my).max(min_clamp);
-        } else if scale_ground_meters && matches!(dst_model, CrsModel::Epsg3857) {
-            let c = cogzilla_proj::mercator_cos_lat(mid_y);
-            dx = (dx * c).max(min_clamp);
-            dy = (dy * c).max(min_clamp);
-        }
-    }
-    (dx, dy)
-}
-
 fn rgba_to_f32_chw(rgba: &[u8], npix: usize) -> Vec<f32> {
     let mut planes = vec![f32::NAN; npix * 3];
     for i in 0..npix {
@@ -538,8 +501,15 @@ fn eval_zarr_plane_with_halo<'a>(
             ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
         };
         let lut_rgb = &cmap.lut().rgb;
-        let (dx, dy) = if alg.uses_horizon_lighting() {
-            zarr_ground_meters_dxy(dst_bounds, dst_epsg, out_w, out_h, true, 1e-6)
+        let (dx_m, dy_m) = if alg.uses_horizon_lighting() {
+            let g = crate::algorithms::ResolvedDemGrid::from_bbox_epsg(
+                alg,
+                dst_bounds,
+                dst_epsg,
+                out_w as usize,
+                out_h as usize,
+            );
+            (g.dx_m, g.dy_m)
         } else {
             (1.0, 1.0)
         };
@@ -556,8 +526,8 @@ fn eval_zarr_plane_with_halo<'a>(
                 w,
                 h,
                 halo,
-                dx_m: dx as f32,
-                dy_m: dy as f32,
+                dx_m,
+                dy_m,
             },
             sr_style,
         );
@@ -578,24 +548,23 @@ fn eval_zarr_plane_with_halo<'a>(
             default_rescale,
             default_cmap,
         }) => {
-            let (raw_dx, raw_dy) =
-                zarr_ground_meters_dxy(dst_bounds, dst_epsg, out_w, out_h, false, 1e-12);
-            let resolved = alg.resolve_for_pixel_size(0.5 * (raw_dx + raw_dy));
-            let (dx, dy) = if resolved.uses_ground_meters() {
-                zarr_ground_meters_dxy(dst_bounds, dst_epsg, out_w, out_h, true, 1e-9)
-            } else {
-                (raw_dx.max(1e-9), raw_dy.max(1e-9))
-            };
+            let g = crate::algorithms::ResolvedDemGrid::from_bbox_epsg(
+                alg,
+                dst_bounds,
+                dst_epsg,
+                out_w as usize,
+                out_h as usize,
+            );
             let out = eval_dem_scalar_plane(
                 &base_plane,
                 DemPlaneGrid {
                     w,
                     h,
                     halo,
-                    dx_m: dx as f32,
-                    dy_m: dy as f32,
+                    dx_m: g.dx_m,
+                    dy_m: g.dy_m,
                 },
-                resolved,
+                g.algorithm,
             );
             (Some(out), default_rescale, default_cmap)
         }
@@ -1276,41 +1245,59 @@ mod tests {
 
     #[test]
     fn zarr_ground_meters_dxy_scales_geographic_mercator_and_leaves_utm_in_meters() {
-        // Geographic EPSG:4326 always converts degrees to meters (even when scale_ground_meters = false)
-        let (dx_eq_false, dy_eq_false) =
-            zarr_ground_meters_dxy([0.0, -1.0, 2.0, 1.0], 4326, 2, 2, false, 1e-6);
-        let (dx_eq, dy_eq) = zarr_ground_meters_dxy([0.0, -1.0, 2.0, 1.0], 4326, 2, 2, true, 1e-6);
-        assert!((dx_eq_false - dx_eq).abs() < 1e-9);
-        assert!((dy_eq_false - dy_eq).abs() < 1e-9);
+        use crate::algorithms::ResolvedDemGrid;
+        use cogzilla_kernel::DemAlgorithm;
+        let slope = DemAlgorithm::Slope { z_factor: 1.0 };
+        let svf = DemAlgorithm::Svf { radius: 8, directions: 8, z_factor: 1.0 };
+
+        // Geographic EPSG:4326 always converts degrees to meters regardless of algorithm
+        let eq_slope = ResolvedDemGrid::from_bbox_epsg(slope, [0.0, -1.0, 2.0, 1.0], 4326, 2, 2);
+        let eq_svf = ResolvedDemGrid::from_bbox_epsg(svf, [0.0, -1.0, 2.0, 1.0], 4326, 2, 2);
+        assert!((eq_slope.dx_m - eq_svf.dx_m).abs() < 1e-3);
+        assert!((eq_slope.dy_m - eq_svf.dy_m).abs() < 1e-3);
 
         // Geographic EPSG:4326 at equator vs 60 deg N
-        let (dx_60, dy_60) = zarr_ground_meters_dxy([0.0, 59.0, 2.0, 61.0], 4326, 2, 2, false, 1e-6);
-        assert!(dx_eq > 100_000.0 && dy_eq > 100_000.0);
-        // At 60 deg N, east-west meters/deg is ~0.5 of equator while north-south stays ~equal
-        assert!((dx_60 / dx_eq - 0.5).abs() < 0.02);
-        assert!((dy_60 / dy_eq - 1.0).abs() < 0.02);
+        let g60 = ResolvedDemGrid::from_bbox_epsg(slope, [0.0, 59.0, 2.0, 61.0], 4326, 2, 2);
+        assert!(eq_svf.dx_m > 100_000.0 && eq_svf.dy_m > 100_000.0);
+        assert!((g60.dx_m / eq_svf.dx_m - 0.5).abs() < 0.02);
+        assert!((g60.dy_m / eq_svf.dy_m - 1.0).abs() < 0.02);
 
-        // EPSG:3857 preserves raw projection meters when scale_ground_meters = false (gdaldem parity),
-        // and scales by cos(lat) at mid_y when scale_ground_meters = true.
-        let (dx_mhi_raw, dy_mhi_raw) =
-            zarr_ground_meters_dxy([0.0, 6_000_000.0, 100.0, 6_000_100.0], 3857, 10, 10, false, 1e-6);
-        assert!((dx_mhi_raw - 10.0).abs() < 1e-9);
-        assert!((dy_mhi_raw - 10.0).abs() < 1e-9);
-        let (dx_m0, _) = zarr_ground_meters_dxy([0.0, 0.0, 100.0, 100.0], 3857, 10, 10, true, 1e-6);
-        let (dx_mhi, _) =
-            zarr_ground_meters_dxy([0.0, 6_000_000.0, 100.0, 6_000_100.0], 3857, 10, 10, true, 1e-6);
-        assert!((dx_m0 - 10.0).abs() < 1e-3);
-        assert!(dx_mhi < dx_m0 && dx_mhi > 4.0);
+        // EPSG:3857 preserves raw projection meters for Slope (gdaldem parity),
+        // and scales by cos(lat) at mid_y for ground-meter algorithms (SVF).
+        let mhi_raw = ResolvedDemGrid::from_bbox_epsg(
+            slope,
+            [0.0, 6_000_000.0, 100.0, 6_000_100.0],
+            3857,
+            10,
+            10,
+        );
+        assert!((mhi_raw.dx_m - 10.0).abs() < 1e-5);
+        assert!((mhi_raw.dy_m - 10.0).abs() < 1e-5);
+        let m0 = ResolvedDemGrid::from_bbox_epsg(svf, [0.0, 0.0, 100.0, 100.0], 3857, 10, 10);
+        let mhi = ResolvedDemGrid::from_bbox_epsg(
+            svf,
+            [0.0, 6_000_000.0, 100.0, 6_000_100.0],
+            3857,
+            10,
+            10,
+        );
+        assert!((m0.dx_m - 10.0).abs() < 1e-3);
+        assert!(mhi.dx_m < m0.dx_m && mhi.dx_m > 4.0);
 
         // Projected UTM (EPSG:32610) is already in meters -> unchanged
-        let (dx_utm, dy_utm) =
-            zarr_ground_meters_dxy([500_000.0, 4_000_000.0, 500_100.0, 4_000_200.0], 32610, 10, 20, true, 1e-6);
-        assert!((dx_utm - 10.0).abs() < 1e-9);
-        assert!((dy_utm - 10.0).abs() < 1e-9);
+        let utm = ResolvedDemGrid::from_bbox_epsg(
+            svf,
+            [500_000.0, 4_000_000.0, 500_100.0, 4_000_200.0],
+            32610,
+            10,
+            20,
+        );
+        assert!((utm.dx_m - 10.0).abs() < 1e-5);
+        assert!((utm.dy_m - 10.0).abs() < 1e-5);
 
-        // Degenerate zero-size bbox respects min_clamp
-        let (dx_zero, dy_zero) = zarr_ground_meters_dxy([1.0, 1.0, 1.0, 1.0], 4326, 0, 0, true, 1e-3);
-        assert!(dx_zero >= 1e-3 && dy_zero >= 1e-3);
+        // Degenerate zero-size bbox respects min_clamp (1e-6)
+        let zero = ResolvedDemGrid::from_bbox_epsg(svf, [1.0, 1.0, 1.0, 1.0], 4326, 0, 0);
+        assert!(zero.dx_m >= 1e-6 && zero.dy_m >= 1e-6);
     }
 
     #[test]

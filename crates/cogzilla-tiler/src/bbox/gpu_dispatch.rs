@@ -346,9 +346,8 @@ impl<'a> GpuBboxDispatcher<'a> {
                 math,
                 ..
             } => {
-                let (dx_m, dy_m) = self.sampler.dem_dxy(*algorithm);
-                let resolved = algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
-                self.dispatch_dem(*band_1based, resolved, dx_m, dy_m, math.as_ref(), stats_out)
+                let dem = self.sampler.resolve_dem(*algorithm);
+                self.dispatch_dem(*band_1based, dem.algorithm, dem.dx_m, dem.dy_m, math.as_ref(), stats_out)
             }
             RenderStyle::Spectral {
                 expr, bands_1based, ..
@@ -382,9 +381,8 @@ impl<'a> GpuBboxDispatcher<'a> {
                 colormap,
                 math,
             } => {
-                let (dx_m, dy_m) = self.sampler.dem_dxy(*algorithm);
-                let resolved = algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
-                if resolved.is_colorized_rgba() {
+                let dem = self.sampler.resolve_dem(*algorithm);
+                if dem.algorithm.is_colorized_rgba() {
                     GpuBackend::resolve_styled_rgb_lut(*colormap, self.custom_lut, None).and_then(
                         |rgb_lut| {
                             let style = self.single_style(*rescale, *colormap);
@@ -394,16 +392,16 @@ impl<'a> GpuBboxDispatcher<'a> {
                             };
                             self.dispatch_dem(
                                 *band_1based,
-                                resolved,
-                                dx_m,
-                                dy_m,
+                                dem.algorithm,
+                                dem.dx_m,
+                                dem.dy_m,
                                 math.as_ref(),
                                 &sr_out,
                             )
                         },
                     )
                 } else {
-                    self.dispatch_dem(*band_1based, resolved, dx_m, dy_m, math.as_ref(), &f32_out)
+                    self.dispatch_dem(*band_1based, dem.algorithm, dem.dx_m, dem.dy_m, math.as_ref(), &f32_out)
                 }
             }
             RenderStyle::Terrain {
@@ -517,8 +515,9 @@ impl<'a> GpuBboxDispatcher<'a> {
                 colormap,
                 math,
             } => {
-                let (dx_m, dy_m) = self.sampler.dem_dxy(*algorithm);
-                let resolved = algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
+                let dem = self.sampler.resolve_dem(*algorithm);
+                let resolved = dem.algorithm;
+                let (dx_m, dy_m) = (dem.dx_m, dem.dy_m);
                 let lut_cf = (!resolved.is_colorized_rgba()).then_some(self.color_formula).flatten();
                 GpuBackend::resolve_styled_rgb_lut(*colormap, self.custom_lut, lut_cf).and_then(
                     |rgb_lut| {

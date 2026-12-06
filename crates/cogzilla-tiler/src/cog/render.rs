@@ -37,13 +37,13 @@ pub(crate) fn resolve_dem_algorithm_and_pixel_size(
     tile_size: u32,
     tile_pixel_size_m: f64,
 ) -> (cogzilla_kernel::DemAlgorithm, f32) {
-    let resolved = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
-    let pixel_size_m = if resolved.uses_ground_meters() {
-        cogzilla_proj::tile_ground_dxy_3857(tile, tile_size).0 as f32
-    } else {
-        tile_pixel_size_m as f32
-    };
-    (resolved, pixel_size_m)
+    let dem = crate::algorithms::ResolvedDemGrid::from_tile_3857(
+        algorithm,
+        tile,
+        tile_size,
+        tile_pixel_size_m,
+    );
+    (dem.algorithm, dem.dx_m)
 }
 
 enum ElevationMode {
@@ -1118,16 +1118,20 @@ mod tests {
             );
         }
 
-        // World-space TPI radius_m is resolved into concrete pixel radius.
-        let (resolved_tpi, _) = resolve_dem_algorithm_and_pixel_size(
+        // World-space TPI radius_m uses ground metres at the tile latitude.
+        let (resolved_tpi, tpi_px) = resolve_dem_algorithm_and_pixel_size(
             DemAlgorithm::Tpi {
                 radius: 1,
-                radius_m: Some((tile_px_m * 5.0) as f32),
+                radius_m: Some((expected_ground * 5.0) as f32),
                 normalize: false,
             },
             tile,
             tile_size,
             tile_px_m,
+        );
+        assert!(
+            (tpi_px - expected_ground).abs() < 1e-3,
+            "expected ground meters {expected_ground} for TPI radius_m, got {tpi_px}"
         );
         assert_eq!(
             resolved_tpi,
