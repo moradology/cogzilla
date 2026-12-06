@@ -757,6 +757,25 @@ mod tests {
         assert!(fit_small.residual_px > 0.05);
     }
 
+    #[test]
+    fn fitted_cubic_inverts_off_center_uv2_term() {
+        let mut tiepoints = Vec::new();
+        for c in [0.0, 25.0, 50.0, 75.0, 100.0] {
+            for r in [0.0, 25.0, 50.0, 75.0, 100.0] {
+                let x = c + 1e-4 * c * r * r;
+                let y = r + 5e-5 * c * r * r;
+                tiepoints.extend_from_slice(&[c, r, 0.0, x, y, 0.0]);
+            }
+        }
+        let fit = fit_gcps(&tiepoints, false).unwrap();
+        let poly = fit.poly.expect("order-3 polynomial fit");
+        assert_eq!(poly.order, 3);
+        let (x, y) = poly.pixel_to_crs(80.0, 85.0);
+        let (col, row) = poly.crs_to_pixel(x, y);
+        assert!((col - 80.0).abs() < 1e-9, "got col={col}");
+        assert!((row - 85.0).abs() < 1e-9, "got row={row}");
+    }
+
     fn sample_linear_rpc(pixel_is_area: bool) -> RpcCoeffs {
         // Linear camera:
         // samp = 500 + 500 * ((lon - (-120.0)) / 0.5) => dlon/dsamp = 0.001

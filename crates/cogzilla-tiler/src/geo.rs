@@ -146,6 +146,9 @@ pub fn cog_standard_epsg(gk: &cogzilla_tiff::GeoKeys) -> Option<u16> {
     {
         return None;
     }
+    if gk.geographic_type == Some(4326) && gk.vertical_type == Some(4979) {
+        return Some(4979);
+    }
     Some(gk.geographic_type.filter(|&c| c > 0 && c != 32767).unwrap_or(4326))
 }
 
