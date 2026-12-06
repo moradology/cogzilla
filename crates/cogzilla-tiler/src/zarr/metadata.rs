@@ -127,6 +127,45 @@ pub async fn resolve_multiscale_target_for_tile<Z: ZarrStore>(
     (effective_group, effective_variable)
 }
 
+async fn resolve_sel_axis_len<S: ZarrStore>(
+    store: &S,
+    group: &GroupView<'_>,
+    dim: &str,
+    spec: &cogzilla_zarr::SelDimSpec,
+    coord_meta: &ArrayMeta,
+    decode_times: bool,
+) -> Result<usize, ZarrError> {
+    let vals = read_coord_1d_values(store, &group.child_prefix(dim), coord_meta).await?;
+    let cf = if decode_times && !coord_meta.is_string() {
+        CfTimeUnits::from_meta(coord_meta)?
+    } else {
+        None
+    };
+    Ok(resolve_sel_indices_values(spec, &vals, cf.as_ref())?.len())
+}
+
+fn coord_values_to_json(vals: CoordValues, cf: Option<&CfTimeUnits>) -> Value {
+    match (vals, cf) {
+        (CoordValues::Numeric(v), Some(cf)) => {
+            json!(v.iter().map(|&x| cf.decode_to_iso(x)).collect::<Vec<_>>())
+        }
+        (CoordValues::Numeric(v), None) => json!(v),
+        (CoordValues::Int64(v), Some(cf)) => {
+            json!(v.iter().map(|&x| cf.decode_i128_to_iso(i128::from(x))).collect::<Vec<_>>())
+        }
+        (CoordValues::Int64(v), None) => json!(v),
+        (CoordValues::Uint64(v), Some(cf)) => {
+            json!(v.iter().map(|&x| cf.decode_i128_to_iso(i128::from(x))).collect::<Vec<_>>())
+        }
+        (CoordValues::Uint64(v), None) => json!(v),
+        (CoordValues::MaskedInteger(v), Some(cf)) => {
+            json!(v.iter().map(|n| n.and_then(|n| cf.decode_i128_to_iso(n))).collect::<Vec<_>>())
+        }
+        (CoordValues::MaskedInteger(v), None) => json!(v),
+        (CoordValues::String(v), _) => json!(v),
+    }
+}
+
 /// Resolve the best GeoZarr / OME-Zarr multiscale pyramid group for a tile request when no
 /// explicit `group` is pinned (#375).
 pub async fn resolve_multiscale_group_for_tile<Z: ZarrStore>(
@@ -176,15 +215,8 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
             if sel_var.dims.extra_name() == Some(spec.dim.as_str())
                 && let Some(coord_meta) = group.array(&spec.dim)
             {
-                let vals =
-                    read_coord_1d_values(store, &group.child_prefix(&spec.dim), coord_meta).await?;
-                let cf = if decode_times && !coord_meta.is_string() {
-                    CfTimeUnits::from_meta(coord_meta)?
-                } else {
-                    None
-                };
-                let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
-                c = idxs.len() as u32;
+                c = resolve_sel_axis_len(store, group, &spec.dim, spec, coord_meta, decode_times)
+                    .await? as u32;
             }
         }
         c
@@ -199,15 +231,10 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
                 && let Some(spec) = specs.iter().find(|s| s.dim == dname)
                 && let Some(coord_meta) = group.array(dname)
             {
-                let vals =
-                    read_coord_1d_values(store, &group.child_prefix(dname), coord_meta).await?;
-                let cf = if decode_times && !coord_meta.is_string() {
-                    CfTimeUnits::from_meta(coord_meta)?
-                } else {
-                    None
-                };
-                let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
-                prod = prod.saturating_mul(idxs.len() as u64);
+                let len =
+                    resolve_sel_axis_len(store, group, dname, spec, coord_meta, decode_times)
+                        .await?;
+                prod = prod.saturating_mul(len as u64);
             } else if ns.len == 1 {
                 prod = prod.saturating_mul(1);
             } else {
@@ -298,50 +325,8 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
         }
         if let Some((t_dim, t_meta, cf)) = chosen_time {
             let vals = read_coord_1d_values(store, &group.child_prefix(&t_dim), t_meta).await?;
-            match vals {
-                CoordValues::Numeric(raw_vals) => {
-                    if decode_times {
-                        let iso: Vec<Option<String>> =
-                            raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
-                        info["times"] = json!(iso);
-                    } else {
-                        info["times"] = json!(raw_vals);
-                    }
-                }
-                CoordValues::Int64(raw_vals) => {
-                    if decode_times {
-                        let iso: Vec<Option<String>> = raw_vals
-                            .iter()
-                            .map(|&v| cf.decode_i128_to_iso(i128::from(v)))
-                            .collect();
-                        info["times"] = json!(iso);
-                    } else {
-                        info["times"] = json!(raw_vals);
-                    }
-                }
-                CoordValues::Uint64(raw_vals) => {
-                    if decode_times {
-                        let iso: Vec<Option<String>> = raw_vals
-                            .iter()
-                            .map(|&v| cf.decode_i128_to_iso(i128::from(v)))
-                            .collect();
-                        info["times"] = json!(iso);
-                    } else {
-                        info["times"] = json!(raw_vals);
-                    }
-                }
-                CoordValues::MaskedInteger(v) => {
-                    info["times"] = if decode_times {
-                        json!(
-                            v.iter()
-                                .map(|n| n.and_then(|n| cf.decode_i128_to_iso(n)))
-                                .collect::<Vec<_>>()
-                        )
-                    } else {
-                        json!(v)
-                    }
-                }
-                CoordValues::String(_) => {}
+            if !matches!(vals, CoordValues::String(_)) {
+                info["times"] = coord_values_to_json(vals, decode_times.then_some(&cf));
             }
         } else if let Some(extra_dim) = sel_var.dims.extra_name()
             && let Some(t_meta) = group.array(extra_dim)
@@ -522,57 +507,12 @@ pub async fn build_zarr_coordinate_json<Z: ZarrStore>(
     } else {
         let coord_vals =
             read_coord_1d_values(store, &group.child_prefix(coord_name), meta).await?;
-        match coord_vals {
-            CoordValues::MaskedInteger(v) => {
-                if decode_times && let Some(cf) = CfTimeUnits::from_meta(meta)? {
-                    json!(
-                        v.iter()
-                            .map(|n| n.and_then(|n| cf.decode_i128_to_iso(n)))
-                            .collect::<Vec<_>>()
-                    )
-                } else {
-                    json!(v)
-                }
-            }
-            CoordValues::String(strs) => json!(strs),
-            CoordValues::Numeric(raw_vals) => {
-                if decode_times
-                    && let Some(cf) = CfTimeUnits::from_meta(meta)?
-                {
-                    let iso: Vec<Option<String>> =
-                        raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
-                    json!(iso)
-                } else {
-                    json!(raw_vals)
-                }
-            }
-            CoordValues::Int64(raw_vals) => {
-                if decode_times
-                    && let Some(cf) = CfTimeUnits::from_meta(meta)?
-                {
-                    let iso: Vec<Option<String>> = raw_vals
-                        .iter()
-                        .map(|&v| cf.decode_i128_to_iso(i128::from(v)))
-                        .collect();
-                    json!(iso)
-                } else {
-                    json!(raw_vals)
-                }
-            }
-            CoordValues::Uint64(raw_vals) => {
-                if decode_times
-                    && let Some(cf) = CfTimeUnits::from_meta(meta)?
-                {
-                    let iso: Vec<Option<String>> = raw_vals
-                        .iter()
-                        .map(|&v| cf.decode_i128_to_iso(i128::from(v)))
-                        .collect();
-                    json!(iso)
-                } else {
-                    json!(raw_vals)
-                }
-            }
-        }
+        let cf = if decode_times && !matches!(coord_vals, CoordValues::String(_)) {
+            CfTimeUnits::from_meta(meta)?
+        } else {
+            None
+        };
+        coord_values_to_json(coord_vals, cf.as_ref())
     };
     Ok(json!({
         "name": coord_name,
