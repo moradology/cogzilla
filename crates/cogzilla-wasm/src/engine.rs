@@ -1130,6 +1130,16 @@ impl WasmEngine {
                         let idx = if is_latest { resolve_latest_ord_index(dim, nums)? } else { first_or_err(nums.len())? };
                         (idx, nums.len(), format!("u64:{}", nums[idx]))
                     }
+                    CoordValues::MaskedInteger(nums) => {
+                        let (indices, values): (Vec<_>, Vec<_>) =
+                            nums.iter().enumerate().filter_map(|(i, n)| n.map(|n| (i, n))).unzip();
+                        let pos = if is_latest {
+                            resolve_latest_ord_index(dim, &values)?
+                        } else {
+                            first_or_err(values.len())?
+                        };
+                        (indices[pos], nums.len(), format!("integer:{}", values[pos]))
+                    }
                     CoordValues::String(strs) => {
                         let idx = if is_latest { resolve_latest_string_index(dim, strs)? } else { first_or_err(strs.len())? };
                         (idx, strs.len(), format!("str:{}", strs[idx]))

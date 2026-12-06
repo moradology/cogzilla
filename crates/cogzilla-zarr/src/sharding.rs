@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 
-use crate::codec_primitives::{MAX_DECODED_CHUNK_BYTES, crc32c};
+use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
 use crate::codecs::decode_chunk_with_shape;
 use crate::store::ZarrStore;
 use crate::{ArrayMeta, CodecSpec, Endianness, ZarrError};
@@ -229,9 +229,6 @@ impl ShardingConfig {
             .unwrap_or(Endianness::Little)
     }
 
-    fn has_crc32c(&self) -> bool {
-        self.index_codecs.iter().any(|c| c.name == "crc32c")
-    }
 }
 
 /// Parsed shard index: `(offset, nbytes)` per inner chunk (`None` for empty sentinel holes),
@@ -266,29 +263,12 @@ impl ShardIndex {
             });
         }
 
-        let payload = if cfg.has_crc32c() {
-            let Some((body, crc_bytes)) = raw.split_last_chunk::<4>() else {
-                return Err(ZarrError::Codec {
-                    codec: "sharding_indexed".into(),
-                    chunk_key: shard_key.into(),
-                    detail: format!("truncated shard index crc32c ({} < 4 bytes)", raw.len()),
-                });
-            };
-            let expected_crc = u32::from_le_bytes(*crc_bytes);
-            let actual_crc = crc32c(body);
-            if actual_crc != expected_crc {
-                return Err(ZarrError::Codec {
-                    codec: "sharding_indexed".into(),
-                    chunk_key: shard_key.into(),
-                    detail: format!(
-                        "shard index crc32c mismatch (expected 0x{expected_crc:08x}, got 0x{actual_crc:08x})"
-                    ),
-                });
+        let mut payload = raw;
+        for codec in cfg.index_codecs.iter().rev() {
+            if codec.name == "crc32c" {
+                payload = (crate::codecs::Checksum::Crc32c { prefix: false }).verify(payload, shard_key)?;
             }
-            body
-        } else {
-            raw
-        };
+        }
 
         let endian = cfg.index_endian();
         let count = cfg.checked_inner_chunk_count().ok_or_else(|| ZarrError::Codec {
@@ -296,6 +276,13 @@ impl ShardIndex {
             chunk_key: shard_key.into(),
             detail: "shard inner chunk count overflow".into(),
         })?;
+        if count.checked_mul(16) != Some(payload.len()) {
+            return Err(ZarrError::Codec {
+                codec: "sharding_indexed".into(),
+                chunk_key: shard_key.into(),
+                detail: format!("decoded shard index has {} bytes for {count} entries", payload.len()),
+            });
+        }
         let mut entries = Vec::new();
         entries.try_reserve_exact(count).map_err(|_| ZarrError::CapExceeded {
             kind: "shard index entries",
@@ -622,9 +609,20 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
 
     for (slot, inner_idx) in inner_indices.iter().enumerate() {
         let ndim = inner_idx.len();
+        if ndim != meta.rank() || ndim != cfg.inner_chunk_shape.len() || ndim != cfg.chunks_per_shard.len() {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("invalid shard index rank {ndim} for shape {:?}", meta.shape),
+            });
+        }
         let mut shard_idx = Vec::with_capacity(ndim);
         let mut local_idx = Vec::with_capacity(ndim);
-        for (&idx_d, &cps) in inner_idx.iter().zip(&cfg.chunks_per_shard) {
+        for (axis, (&idx_d, &cps)) in inner_idx.iter().zip(&cfg.chunks_per_shard).enumerate() {
+            let inner = cfg.inner_chunk_shape[axis];
+            if inner == 0 || cps == 0 || idx_d >= meta.shape[axis].div_ceil(inner) {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!("inner chunk index {idx_d} out of bounds on axis {axis}"),
+                });
+            }
             shard_idx.push(idx_d / cps);
             local_idx.push(idx_d % cps);
         }
@@ -958,6 +956,7 @@ fn parse_codec_list(val: Option<&Value>, field: &'static str) -> Result<Vec<Code
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec_primitives::crc32c;
 
     fn minimal_sharding_cfg(chunks_per_shard: Vec<u64>) -> ShardingConfig {
         ShardingConfig {
@@ -973,6 +972,42 @@ mod tests {
             }],
             index_location: IndexLocation::End,
         }
+    }
+
+    #[tokio::test]
+    async fn five_index_checksums_and_inner_index_bounds() {
+        use serde_json::json;
+        let mut codecs = vec![json!({"name":"bytes","configuration":{"endian":"little"}})];
+        let mut index: Vec<_> = [0u64, 1].into_iter().flat_map(u64::to_le_bytes).collect();
+        for _ in 0..5 {
+            codecs.push(json!({"name":"crc32c"}));
+            index.extend_from_slice(&crc32c(&index).to_le_bytes());
+        }
+        let meta = ArrayMeta::from_v3_value(&json!({
+            "zarr_format":3, "node_type":"array", "data_type":"uint8", "shape":[1,1],
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1]}},
+            "codecs":[{"name":"sharding_indexed","configuration":{
+                "chunk_shape":[1,1], "codecs":["bytes"], "index_codecs":codecs
+            }}]
+        })).unwrap();
+        let cfg = ShardingConfig::from_meta(&meta).unwrap().unwrap();
+        assert_eq!(ShardIndex::parse(&cfg, &index, "s").unwrap().entries, [Some((0, 1))]);
+        let mut store = crate::MemoryStore::new();
+        store.insert("c/0/0", [vec![42], index.clone()].concat());
+        let cache = ShardIndexCache::new();
+        assert_eq!(read_sharded_inner_chunk(&store, "", &meta, &cfg, &cache, &[0, 0]).await.unwrap(), Some(vec![42]));
+        for idx in [&[0, 0, 7][..], &[0], &[1, 0], &[0, 1]] {
+            assert!(matches!(
+                read_sharded_inner_chunk(&store, "", &meta, &cfg, &cache, idx).await,
+                Err(ZarrError::InvalidSelection { .. })
+            ));
+        }
+        index[16] ^= 1;
+        for end in (20..36).step_by(4) {
+            let crc = crc32c(&index[..end]);
+            index[end..end + 4].copy_from_slice(&crc.to_le_bytes());
+        }
+        assert!(ShardIndex::parse(&cfg, &index, "s").is_err());
     }
 
     #[test]

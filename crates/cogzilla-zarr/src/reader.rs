@@ -1469,7 +1469,7 @@ fn shard_key_for_inner(
 }
 
 /// Encode `meta`'s storage `fill_value` into native-endian bytes for a single sample of `dtype`.
-fn encode_storage_fill_sample_bytes(
+pub(crate) fn encode_storage_fill_sample_bytes(
     meta: &ArrayMeta,
     dtype: SampleType,
 ) -> Option<([u8; 16], usize)> {
@@ -1521,7 +1521,7 @@ fn encode_storage_fill_sample_bytes(
             8
         }
         SampleType::Float16 => {
-            buf[..2].copy_from_slice(&half::f16::from_f64(fv).to_bits().to_ne_bytes());
+            buf[..2].copy_from_slice(&crate::packed_f16(fv).to_bits().to_ne_bytes());
             2
         }
         SampleType::Float32 => {
@@ -2525,7 +2525,7 @@ impl TemporalChunkPlan {
             nodata_values
                 .iter()
                 .filter(|v| !v.is_nan())
-                .map(|&v| half::f16::from_f64(v).to_f32())
+                .map(|&v| crate::packed_f16(v).to_f32())
                 .collect()
         } else {
             Vec::new()
@@ -3660,7 +3660,7 @@ impl ValidRangeFilter {
                 let f = b.as_f64();
                 if f.is_finite() {
                     crate::select::ExactValidBound::Float(f64::from(
-                        half::f16::from_f64(f).to_f32(),
+                        crate::packed_f16(f).to_f32(),
                     ))
                 } else {
                     b
@@ -3952,7 +3952,7 @@ fn bytes_to_decoded_band_with_exact_nodata(
                             let nd_f16s: Vec<f32> = nodata_values
                                 .iter()
                                 .filter(|v| !v.is_nan())
-                                .map(|&v| half::f16::from_f64(v).to_f32())
+                                .map(|&v| crate::packed_f16(v).to_f32())
                                 .collect();
                             fill_f32_masked(dst, bytes, &nd_f16s, valid_range, |c: [u8; 2]| {
                                 half::f16::from_bits(u16::from_ne_bytes(c)).to_f32()

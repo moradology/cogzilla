@@ -28,8 +28,8 @@ pub struct MultiscaleLevel {
     pub variable: String,
     /// Full store prefix for chunk keys (e.g. `"0/elevation"` or `"0"`).
     pub store_prefix: String,
-    pub width: u32,
-    pub height: u32,
+    pub width: u64,
+    pub height: u64,
     /// Relative downsampling factor compared to level 0 (`1.0` for finest level, `2.0` for 2x coarser).
     pub downsample_factor: f64,
     /// Optional declared `coordinateTransformations` (`scale` / `translation`) from the dataset entry.
@@ -51,8 +51,8 @@ struct RawLevel {
     group_path: String,
     variable: String,
     store_prefix: String,
-    width: u32,
-    height: u32,
+    width: u64,
+    height: u64,
     x_axis: usize,
     y_axis: usize,
     transform: Option<MultiscaleTransform>,
@@ -158,11 +158,7 @@ impl MultiscalePyramid {
         }
 
         // Sort finest (largest pixel count) first.
-        raw_levels.sort_by(|a, b| {
-            let area_a = (a.width as u64) * (a.height as u64);
-            let area_b = (b.width as u64) * (b.height as u64);
-            area_b.cmp(&area_a)
-        });
+        raw_levels.sort_by_key(|l| std::cmp::Reverse(u128::from(l.width) * u128::from(l.height)));
 
         let base_w = raw_levels[0].width.max(1) as f64;
         let base_h = raw_levels[0].height.max(1) as f64;
@@ -214,21 +210,17 @@ impl MultiscalePyramid {
         if !required_downsample.is_finite() || required_downsample <= 1.0 {
             return &self.levels[0];
         }
-        let mut chosen = &self.levels[0];
-        for lvl in &self.levels {
-            if lvl.downsample_factor <= required_downsample * 1.05 {
-                chosen = lvl;
-            }
-        }
-        chosen
+        self.levels
+            .iter()
+            .filter(|l| l.downsample_factor <= required_downsample * 1.05)
+            .max_by(|a, b| a.downsample_factor.total_cmp(&b.downsample_factor))
+            .unwrap_or(&self.levels[0])
     }
 
     /// Maximum downsampling factor across the pyramid (analogous to COG `ov_factor`).
     pub fn max_downsample_factor(&self) -> f64 {
         self.levels
-            .last()
-            .map(|l| l.downsample_factor)
-            .unwrap_or(1.0)
+            .iter().map(|l| l.downsample_factor).reduce(f64::max).unwrap_or(1.0)
     }
 }
 
@@ -242,11 +234,11 @@ fn find_multiscales_attr<'a>(group: &GroupView<'a>) -> Option<&'a Value> {
     })
 }
 
-fn spatial_dims(meta: &ArrayMeta) -> Option<(u32, u32, usize, usize)> {
+fn spatial_dims(meta: &ArrayMeta) -> Option<(u64, u64, usize, usize)> {
     let dims = crate::arrange_dims(meta).ok()?;
     Some((
-        meta.shape[dims.x_axis] as u32,
-        meta.shape[dims.y_axis] as u32,
+        meta.shape[dims.x_axis],
+        meta.shape[dims.y_axis],
         dims.x_axis,
         dims.y_axis,
     ))
@@ -472,6 +464,27 @@ mod tests {
         assert_eq!(pyr.max_downsample_factor(), 4.0);
     }
 
+    #[tokio::test]
+    async fn discovery_preserves_large_shapes_and_selects_anisotropic_factors() {
+        use serde_json::json;
+        async fn discover(shapes: &[[u64; 2]]) -> MultiscalePyramid {
+            let paths: Vec<_> = (0..shapes.len()).map(|i| json!({"path": i.to_string()})).collect();
+            let mut fixture =
+                ZarrFixtureBuilder::v3().consolidated(true).group_attrs(json!({"multiscales":[{"datasets":paths}]}));
+            for (i, shape) in shapes.iter().enumerate() {
+                fixture = fixture.array_meta(&i.to_string(), shape, &[1, 1], "uint8", &["y", "x"], json!(0), json!({}));
+            }
+            let store = fixture.build_memory();
+            let h = ZarrHierarchy::open(&store).await.unwrap();
+            MultiscalePyramid::discover(&h, &h.group(None).unwrap(), None).unwrap().unwrap()
+        }
+        let large = discover(&[[1, 1024], [2, 4_294_967_297]]).await;
+        assert_eq!(large.levels[0].width, 4_294_967_297);
+        let p = discover(&[[64, 64], [8, 64], [16, 16]]).await;
+        assert_eq!(p.select_for_downsample(8.0).downsample_factor, 8.0);
+        assert_eq!(p.max_downsample_factor(), 8.0);
+    }
+
     #[test]
     fn extract_dataset_paths_supports_ome_ngff_and_geozarr_forms() {
         // OME-Zarr / NGFF array of objects with datasets[].path
@@ -588,8 +601,8 @@ mod tests {
             group_path: path.into(),
             variable: "b".into(),
             store_prefix: format!("{path}/b"),
-            width: (512.0 / f) as u32,
-            height: (512.0 / f) as u32,
+            width: (512.0 / f) as u64,
+            height: (512.0 / f) as u64,
             downsample_factor: f,
             transform: None,
         };

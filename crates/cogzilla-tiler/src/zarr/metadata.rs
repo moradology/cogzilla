@@ -330,12 +330,20 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
                         info["times"] = json!(raw_vals);
                     }
                 }
+                CoordValues::MaskedInteger(v) => {
+                    info["times"] = if decode_times {
+                        json!(v.iter().map(|n| n.map(|n| cf.decode_to_iso(n as f64))).collect::<Vec<_>>())
+                    } else {
+                        json!(v)
+                    }
+                }
                 CoordValues::String(_) => {}
             }
         } else if let Some(extra_dim) = sel_var.dims.extra_name()
             && let Some(t_meta) = group.array(extra_dim)
         {
             match read_coord_1d_values(store, &group.child_prefix(extra_dim), t_meta).await? {
+                CoordValues::MaskedInteger(v) => info["times"] = json!(v),
                 CoordValues::Numeric(raw_vals) => info["times"] = json!(raw_vals),
                 CoordValues::Int64(raw_vals) => info["times"] = json!(raw_vals),
                 CoordValues::Uint64(raw_vals) => info["times"] = json!(raw_vals),
@@ -511,6 +519,13 @@ pub async fn build_zarr_coordinate_json<Z: ZarrStore>(
         let coord_vals =
             read_coord_1d_values(store, &group.child_prefix(coord_name), meta).await?;
         match coord_vals {
+            CoordValues::MaskedInteger(v) => {
+                if decode_times && let Some(cf) = CfTimeUnits::from_meta(meta)? {
+                    json!(v.iter().map(|n| n.map(|n| cf.decode_to_iso(n as f64))).collect::<Vec<_>>())
+                } else {
+                    json!(v)
+                }
+            }
             CoordValues::String(strs) => json!(strs),
             CoordValues::Numeric(raw_vals) => {
                 if decode_times

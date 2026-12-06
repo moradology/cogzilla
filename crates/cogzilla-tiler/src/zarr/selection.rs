@@ -682,7 +682,7 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
                     .collect();
                 (pairs, None)
             }
-            CoordValues::Numeric(_) | CoordValues::Int64(_) | CoordValues::Uint64(_) => {
+            _ => {
                 let cf = if decode_times {
                     CfTimeUnits::from_meta(cm)?
                 } else {
@@ -690,13 +690,7 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
                 };
                 let fnums: std::borrow::Cow<'_, [f64]> = match &vals {
                     CoordValues::Numeric(nums) => std::borrow::Cow::Borrowed(nums),
-                    CoordValues::Int64(nums) => {
-                        std::borrow::Cow::Owned(nums.iter().map(|&v| v as f64).collect())
-                    }
-                    CoordValues::Uint64(nums) => {
-                        std::borrow::Cow::Owned(nums.iter().map(|&v| v as f64).collect())
-                    }
-                    CoordValues::String(_) => unreachable!(),
+                    _ => std::borrow::Cow::Owned(vals.to_f64_vec().expect("numeric coordinates")),
                 };
                 let pairs: Vec<(usize, f64)> = if let Some(spec) = matching_spec {
                     if spec.values.iter().any(|v| v.contains("..")) {
@@ -707,12 +701,15 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
                             .map(|i| (i, fnums[i]))
                             .collect()
                     }
+                } else if let CoordValues::MaskedInteger(nums) = &vals {
+                    nums.iter().enumerate().filter_map(|(i, n)| n.map(|n| (i, n as f64))).collect()
                 } else {
                     fnums.iter().copied().enumerate().collect()
                 };
                 for &(idx, val) in &pairs {
                     let lbl = match (&cf, &vals) {
                         (Some(cft), _) => json!(cft.decode_to_iso(val)),
+                        (None, CoordValues::MaskedInteger(nums)) => json!(nums[idx]),
                         (None, CoordValues::Int64(nums)) => json!(nums[idx]),
                         (None, CoordValues::Uint64(nums)) => json!(nums[idx]),
                         (None, _) => json!(val),

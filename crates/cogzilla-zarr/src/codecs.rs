@@ -104,8 +104,7 @@ pub fn decode_chunk_bytes(
 
 #[derive(Debug, Clone)]
 enum StageOp {
-    Crc32c,
-    Fletcher32,
+    Checksum(Checksum),
     Gzip,
     Zlib,
     Zstd,
@@ -134,8 +133,7 @@ struct StageLayout {
     wire_dtype: SampleType,
     wire_endian: Endianness,
     wire_bytes: usize,
-    pending_checksum_bytes: usize,
-    after_pcodec: bool,
+    decoded_size: Option<usize>,
 }
 
 #[inline]
@@ -192,12 +190,12 @@ fn resolve_stage_plan(
     let mut cur_bytes = expected_chunk_bytes(chunk_shape, cur_dtype, chunk_key)?;
     let logical_bytes = cur_bytes;
     let mut pending_checksums = 0usize;
-    let mut seen_pcodec = false;
+    let mut variable_size = false;
     let mut stages = Vec::with_capacity(codecs.len());
 
     for codec in codecs {
         let pending_checksum_bytes = 4 * pending_checksums;
-        let after_pcodec = seen_pcodec;
+        let decoded_size = (!variable_size).then_some(cur_bytes + pending_checksum_bytes);
         let logical_dtype = cur_dtype;
         let logical_endian = cur_endian;
         let mut wire_dtype = cur_dtype;
@@ -207,11 +205,11 @@ fn resolve_stage_plan(
         let op = match canonical_codec_name(&codec.name) {
             "crc32c" => {
                 pending_checksums += 1;
-                StageOp::Crc32c
+                StageOp::Checksum(Checksum::crc32c(meta, codec, chunk_key)?)
             }
             "fletcher32" => {
                 pending_checksums += 1;
-                StageOp::Fletcher32
+                StageOp::Checksum(Checksum::Fletcher32)
             }
             "gzip" => StageOp::Gzip,
             "zlib" => StageOp::Zlib,
@@ -224,7 +222,7 @@ fn resolve_stage_plan(
                     .get("elementsize")
                     .and_then(Value::as_u64)
                     .map(|v| v as usize);
-                StageOp::Shuffle(elem_size)
+                StageOp::Shuffle(elem_size.or((meta.version == ZarrVersion::V2).then_some(4)))
             }
             "bitshuffle" => {
                 let elem_size = codec
@@ -248,7 +246,12 @@ fn resolve_stage_plan(
                 StageOp::Transpose { order, input_shape }
             }
             "bitround" => {
-                scientific::validate_bitround_config(&codec.configuration, cur_dtype, chunk_key)?;
+                wire_dtype = scientific::bitround_wire_dtype(
+                    &codec.configuration,
+                    cur_dtype,
+                    meta.version == ZarrVersion::V2,
+                    chunk_key,
+                )?;
                 StageOp::BitRound
             }
             "quantize" => {
@@ -303,7 +306,6 @@ fn resolve_stage_plan(
             }
             "pcodec" => {
                 scientific::validate_pcodec_dtype(cur_dtype, chunk_key)?;
-                seen_pcodec = true;
                 StageOp::Pcodec
             }
             _ => {
@@ -315,6 +317,10 @@ fn resolve_stage_plan(
             }
         };
 
+        variable_size |= matches!(
+            op,
+            StageOp::Gzip | StageOp::Zlib | StageOp::Zstd | StageOp::Lz4 | StageOp::Blosc | StageOp::Pcodec
+        );
         stages.push(StageLayout {
             op,
             logical_dtype,
@@ -322,8 +328,7 @@ fn resolve_stage_plan(
             wire_dtype,
             wire_endian,
             wire_bytes,
-            pending_checksum_bytes,
-            after_pcodec,
+            decoded_size,
         });
         cur_dtype = wire_dtype;
         cur_endian = wire_endian;
@@ -331,33 +336,6 @@ fn resolve_stage_plan(
     }
 
     Ok((logical_bytes, stages))
-}
-
-fn verify_trailing_checksum(
-    buf: &mut Vec<u8>,
-    codec: &str,
-    chunk_key: &str,
-    compute: fn(&[u8]) -> u32,
-) -> Result<(), ZarrError> {
-    let Some((body, tail)) = buf.split_last_chunk::<4>() else {
-        return Err(ZarrError::Codec {
-            codec: codec.into(),
-            chunk_key: chunk_key.to_string(),
-            detail: format!("truncated {codec} payload: {} bytes (need >= 4)", buf.len()),
-        });
-    };
-    let expected = u32::from_le_bytes(*tail);
-    let actual = compute(body);
-    let body_len = body.len();
-    if actual != expected {
-        return Err(ZarrError::Codec {
-            codec: codec.into(),
-            chunk_key: chunk_key.to_string(),
-            detail: format!("{codec} mismatch (expected 0x{expected:08x}, got 0x{actual:08x})"),
-        });
-    }
-    buf.truncate(body_len);
-    Ok(())
 }
 
 fn decompress_bytes_stage(
@@ -415,17 +393,9 @@ pub fn decode_chunk_with_shape(
     // array-to-bytes (`bytes`), then array-to-array (`transpose`, `fixedscaleoffset`, `delta`,
     // `astype`, `bitround`, `quantize`).
     for stage in stages.iter().rev() {
-        let stage_expected = stage
-            .wire_bytes
-            .saturating_add(stage.pending_checksum_bytes);
-        let exact_expected = (!stage.after_pcodec).then_some(stage_expected);
+        let exact_expected = stage.decoded_size;
         match &stage.op {
-            StageOp::Crc32c => {
-                verify_trailing_checksum(&mut buf, "crc32c", chunk_key, crate::codec_primitives::crc32c)?;
-            }
-            StageOp::Fletcher32 => {
-                verify_trailing_checksum(&mut buf, "fletcher32", chunk_key, hdf5_fletcher32)?;
-            }
+            StageOp::Checksum(checksum) => checksum.strip(&mut buf, chunk_key)?,
             StageOp::Gzip => buf = decompress_bytes_stage("gzip", &buf, exact_expected, chunk_key)?,
             StageOp::Zlib => buf = decompress_bytes_stage("zlib", &buf, exact_expected, chunk_key)?,
             StageOp::Zstd => buf = decompress_bytes_stage("zstd", &buf, exact_expected, chunk_key)?,
@@ -455,6 +425,7 @@ pub fn decode_chunk_with_shape(
                 )?;
             }
             StageOp::BitRound => {
+                // Numcodecs decodes by viewing the integer bits as the same-width float.
                 ensure_exact_len(&buf, stage.wire_bytes, "bitround", chunk_key)?;
             }
             StageOp::Quantize => {
@@ -609,14 +580,27 @@ pub fn decode_string_chunk(
 
     let mut buf = raw.to_vec();
     let mut endian_handled = false;
-    for codec in meta.codecs.iter().rev() {
+    let stages = meta
+        .codecs
+        .iter()
+        .scan(fixed_expected, |size, codec| {
+            let decoded = *size;
+            *size = match canonical_codec_name(&codec.name) {
+                "crc32c" => decoded.and_then(|n| n.checked_add(4)),
+                "bytes" => decoded,
+                _ => None,
+            };
+            Some((codec, decoded))
+        })
+        .collect::<Vec<_>>();
+    for (codec, decoded_size) in stages.into_iter().rev() {
         match canonical_codec_name(&codec.name) {
             "vlen-utf8" => {}
             "crc32c" => {
-                verify_trailing_checksum(&mut buf, "crc32c", chunk_key, crate::codec_primitives::crc32c)?;
+                Checksum::crc32c(meta, codec, chunk_key)?.strip(&mut buf, chunk_key)?;
             }
             c @ ("gzip" | "zlib" | "zstd" | "lz4" | "blosc") => {
-                buf = decompress_bytes_stage(c, &buf, fixed_expected, chunk_key)?;
+                buf = decompress_bytes_stage(c, &buf, decoded_size, chunk_key)?;
             }
             "bytes" => {
                 if let (Some((_, swap_unit, _)), Some(exp)) = (fixed_spec, fixed_expected) {
@@ -1159,9 +1143,56 @@ fn untranspose(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PlaneChecksum {
-    Crc32c,
+pub(crate) enum Checksum {
+    Crc32c { prefix: bool },
     Fletcher32,
+}
+
+impl Checksum {
+    fn crc32c(meta: &ArrayMeta, codec: &CodecSpec, key: &str) -> Result<Self, ZarrError> {
+        let prefix = match (meta.version, codec.configuration.get("location")) {
+            (ZarrVersion::V3, _) | (_, None) => false,
+            (_, Some(v)) if v == "start" => true,
+            (_, Some(v)) if v == "end" => false,
+            (_, Some(v)) => {
+                return Err(ZarrError::Codec {
+                    codec: "crc32c".into(),
+                    chunk_key: key.into(),
+                    detail: format!("invalid checksum location {v}"),
+                });
+            }
+        };
+        Ok(Self::Crc32c { prefix })
+    }
+
+    pub(crate) fn verify<'a>(self, raw: &'a [u8], key: &str) -> Result<&'a [u8], ZarrError> {
+        let (name, compute): (_, fn(&[u8]) -> u32) = match self {
+            Self::Crc32c { .. } => ("crc32c", crate::codec_primitives::crc32c),
+            Self::Fletcher32 => ("fletcher32", hdf5_fletcher32),
+        };
+        let parts = if matches!(self, Self::Crc32c { prefix: true }) {
+            raw.split_first_chunk::<4>().map(|(head, body)| (body, head))
+        } else {
+            raw.split_last_chunk::<4>()
+        };
+        let err = |detail| ZarrError::Codec { codec: name.into(), chunk_key: key.into(), detail };
+        let (body, checksum) = parts.ok_or_else(|| err(format!("truncated {name} payload")))?;
+        let expected = u32::from_le_bytes(*checksum);
+        let actual = compute(body);
+        if expected != actual {
+            return Err(err(format!("{name} mismatch (expected 0x{expected:08x}, got 0x{actual:08x})")));
+        }
+        Ok(body)
+    }
+
+    fn strip(self, buf: &mut Vec<u8>, key: &str) -> Result<(), ZarrError> {
+        let len = self.verify(buf, key)?.len();
+        if matches!(self, Self::Crc32c { prefix: true }) {
+            buf.copy_within(4.., 0);
+        }
+        buf.truncate(len);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1179,7 +1210,7 @@ pub(crate) enum PlaneCompressor {
 /// L2-resident block-streaming gather without materializing the full N-D untransposed volume.
 #[derive(Debug, Clone)]
 pub(crate) struct PlaneSlicePlan {
-    pub(crate) outer_checksums: Vec<PlaneChecksum>,
+    outer_checksums: Vec<Checksum>,
     pub(crate) compressor: Option<PlaneCompressor>,
     pub(crate) wire_total_bytes: usize,
     pub(crate) wire_endian: Endianness,
@@ -1247,20 +1278,14 @@ impl PlaneSlicePlan {
         // Inspect in decode order (reverse of encode order).
         for stage in stages.iter().rev() {
             match &stage.op {
-                StageOp::Crc32c => {
+                StageOp::Checksum(checksum) => {
                     if compressor.is_some() || seen_bytes_or_array {
                         return Ok(None);
                     }
-                    outer_checksums.push(PlaneChecksum::Crc32c);
-                }
-                StageOp::Fletcher32 => {
-                    if compressor.is_some() || seen_bytes_or_array {
-                        return Ok(None);
-                    }
-                    outer_checksums.push(PlaneChecksum::Fletcher32);
+                    outer_checksums.push(*checksum);
                 }
                 StageOp::Gzip | StageOp::Zlib | StageOp::Zstd | StageOp::Lz4 | StageOp::Blosc => {
-                    if compressor.is_some() || seen_bytes_or_array || stage.after_pcodec {
+                    if compressor.is_some() || seen_bytes_or_array || stage.decoded_size.is_none() {
                         return Ok(None);
                     }
                     compressor = Some(match stage.op {
@@ -1366,56 +1391,7 @@ impl PlaneSlicePlan {
         chunk_key: &str,
     ) -> Result<&'a [u8], ZarrError> {
         for &ck in &self.outer_checksums {
-            match ck {
-                PlaneChecksum::Crc32c => {
-                    let Some((body, tail)) = raw.split_last_chunk::<4>() else {
-                        return Err(ZarrError::Codec {
-                            codec: "crc32c".into(),
-                            chunk_key: chunk_key.to_string(),
-                            detail: format!(
-                                "truncated crc32c payload: {} bytes (need >= 4)",
-                                raw.len()
-                            ),
-                        });
-                    };
-                    let expected = u32::from_le_bytes(*tail);
-                    let actual = crate::codec_primitives::crc32c(body);
-                    if actual != expected {
-                        return Err(ZarrError::Codec {
-                            codec: "crc32c".into(),
-                            chunk_key: chunk_key.to_string(),
-                            detail: format!(
-                                "crc32c mismatch (expected 0x{expected:08x}, got 0x{actual:08x})"
-                            ),
-                        });
-                    }
-                    raw = body;
-                }
-                PlaneChecksum::Fletcher32 => {
-                    let Some((body, tail)) = raw.split_last_chunk::<4>() else {
-                        return Err(ZarrError::Codec {
-                            codec: "fletcher32".into(),
-                            chunk_key: chunk_key.to_string(),
-                            detail: format!(
-                                "truncated fletcher32 payload: {} bytes (need >= 4)",
-                                raw.len()
-                            ),
-                        });
-                    };
-                    let expected = u32::from_le_bytes(*tail);
-                    let actual = hdf5_fletcher32(body);
-                    if actual != expected {
-                        return Err(ZarrError::Codec {
-                            codec: "fletcher32".into(),
-                            chunk_key: chunk_key.to_string(),
-                            detail: format!(
-                                "fletcher32 checksum mismatch (expected 0x{expected:08x}, got 0x{actual:08x})"
-                            ),
-                        });
-                    }
-                    raw = body;
-                }
-            }
+            raw = ck.verify(raw, chunk_key)?;
         }
         Ok(raw)
     }
@@ -1673,6 +1649,69 @@ mod tests {
             unreadable: None,
             cf_unsigned: false,
         }
+    }
+
+    fn v2_filters(dtype: &str, shape: &[u64], filters: Value) -> ArrayMeta {
+        ArrayMeta::from_v2_value(
+            &serde_json::json!({
+                "zarr_format": 2, "dtype": dtype, "shape": shape, "chunks": shape, "filters": filters
+            }),
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn numcodecs_wire_dtypes_and_shuffle_default() {
+        use serde_json::json;
+        let shuffle = v2_filters("|u1", &[8], json!([{"id":"shuffle"}]));
+        assert_eq!(decode_chunk_bytes(&shuffle, &[1, 5, 2, 6, 3, 7, 4, 8], "0").unwrap(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        let delta = v2_filters("<f2", &[3], json!([{"id":"delta","dtype":"<f2","astype":"<f4"}]));
+        let raw: Vec<_> = [0.25f32, 2048.0, -2048.0].into_iter().flat_map(f32::to_le_bytes).collect();
+        let got = decode_chunk_bytes(&delta, &raw, "0").unwrap();
+        let vals: Vec<_> = got.as_chunks::<2>().0.iter().map(|&b| half::f16::from_ne_bytes(b).to_f32()).collect();
+        assert_eq!(vals, [0.25, 2048.0, 0.25]);
+        let fixed = v2_filters(
+            "|u1",
+            &[1],
+            json!([{"id":"fixedscaleoffset","dtype":"|u1","astype":"<i2","offset":10.0,"scale":0.09}]),
+        );
+        assert_eq!(decode_chunk_bytes(&fixed, &(-1i16).to_le_bytes(), "0").unwrap(), [255]);
+
+        let bits = v2_filters("<f4", &[1], json!([{"id":"bitround","keepbits":8},{"id":"delta","dtype":"<i4"}]));
+        assert_eq!(decode_chunk_bytes(&bits, &0x3fa00000i32.to_le_bytes(), "0").unwrap(), 1.25f32.to_ne_bytes());
+        let v3 = make_meta(
+            vec![1],
+            SampleType::Uint8,
+            Endianness::Little,
+            vec![CodecSpec { name: "bitround".into(), configuration: json!({"keepbits":3}) }],
+        );
+        assert_eq!(decode_chunk_bytes(&v3, &[0xc0], "c/0").unwrap(), [192]);
+    }
+
+    #[test]
+    fn crc32c_prefix_in_numeric_string_and_streamed_plane() {
+        let filters = serde_json::json!([{"id":"crc32c","location":"start"}]);
+        let numbers = v2_filters("|u1", &[3, 1, 3], filters.clone());
+        let strings = v2_filters("|S9", &[1], filters);
+        let raw = [0x83, 0x92, 0x06, 0xe3, b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9'];
+        assert_eq!(decode_chunk_bytes(&numbers, &raw, "0").unwrap(), b"123456789");
+        assert_eq!(decode_string_chunk(&strings, &raw, "0", 1).unwrap(), ["123456789"]);
+        let plan = PlaneSlicePlan::try_compile(&numbers, &numbers.shape, &numbers.codecs, 1, 2, &[(0, 1)], "0")
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.extract_plane_bytes(&raw, "0").unwrap().as_ref(), b"456");
+        let mut bad = raw;
+        bad[0] ^= 1;
+        assert!(plan.extract_plane_bytes(&bad, "0").is_err());
+    }
+
+    #[test]
+    fn blosc_wrapped_gzip_has_variable_intermediate_length() {
+        let meta = v2_filters("|u1", &[1], serde_json::json!([{"id":"gzip"},{"id":"blosc"}]));
+        // Numcodecs 0.17.1 Blosc wrapping a 21-byte gzip stream.
+        let raw = b64_decode("AgEzARUAAAAVAAAAJQAAAB+LCAAAAAAAAhPTAgBbJrkJAQAAAA==");
+        assert_eq!(decode_chunk_bytes(&meta, &raw, "0").unwrap(), [42]);
     }
 
     fn shuffle_bytes(src: &[u8], elem_size: usize) -> Vec<u8> {

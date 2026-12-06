@@ -1556,13 +1556,31 @@ impl ArrayMeta {
     }
 }
 
+/// Round directly to binary16 even on targets whose hardware conversion goes through f32.
+/// Round the intermediate to odd so an inexact value cannot become a false half-way tie.
+fn packed_f16(value: f64) -> half::f16 {
+    let mut x = value as f32;
+    if x.to_bits() & 1 == 0 {
+        if f64::from(x) < value {
+            x = x.next_up();
+        } else if f64::from(x) > value {
+            x = x.next_down();
+        }
+    }
+    half::f16::from_f32(x)
+}
+
 /// Extract a finite scalar `f64` from a CF attribute value (number or single-element numeric array).
-fn cf_scalar_f64(v: Option<&Value>) -> Option<f64> {
+fn cf_scalar(v: Option<&Value>) -> Option<&serde_json::Number> {
     match v? {
-        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
-        Value::Array(arr) if arr.len() == 1 => arr[0].as_f64().filter(|x| x.is_finite()),
+        Value::Number(n) => Some(n),
+        Value::Array(arr) if arr.len() == 1 => arr[0].as_number(),
         _ => None,
     }
+}
+
+fn cf_scalar_f64(v: Option<&Value>) -> Option<f64> {
+    cf_scalar(v)?.as_f64().filter(|x| x.is_finite())
 }
 
 #[derive(PartialEq, PartialOrd)]

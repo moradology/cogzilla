@@ -16,6 +16,8 @@ pub enum CoordValues {
     Int64(Vec<i64>),
     /// Exact native unsigned 64-bit integer coordinates (preserves precision beyond `2^53`).
     Uint64(Vec<u64>),
+    /// Native integer coordinates with CF-invalid entries excluded from selection.
+    MaskedInteger(Vec<Option<i128>>),
     /// String coordinate labels.
     String(Vec<String>),
 }
@@ -26,6 +28,7 @@ impl CoordValues {
             CoordValues::Numeric(v) => v.len(),
             CoordValues::Int64(v) => v.len(),
             CoordValues::Uint64(v) => v.len(),
+            Self::MaskedInteger(v) => v.len(),
             CoordValues::String(v) => v.len(),
         }
     }
@@ -41,6 +44,7 @@ impl CoordValues {
             CoordValues::Numeric(v) => Some(v.clone()),
             CoordValues::Int64(v) => Some(v.iter().map(|&x| x as f64).collect()),
             CoordValues::Uint64(v) => Some(v.iter().map(|&x| x as f64).collect()),
+            Self::MaskedInteger(v) => Some(v.iter().map(|n| n.map_or(f64::NAN, |n| n as f64)).collect()),
             CoordValues::String(_) => None,
         }
     }
@@ -60,6 +64,10 @@ impl CoordValues {
             CoordValues::Uint64(v) => v.get(index).map(|&x| match cf_time {
                 Some(cf) => cf.decode_to_iso(x as f64),
                 None => x.to_string(),
+            }),
+            Self::MaskedInteger(v) => v.get(index)?.map(|n| match cf_time {
+                Some(cf) => cf.decode_to_iso(n as f64),
+                None => n.to_string(),
             }),
             CoordValues::String(v) => v.get(index).cloned(),
         }
@@ -283,14 +291,22 @@ impl CfTimeUnits {
 
     /// Decode a numeric CF time value to an ISO-8601 string (`YYYY-MM-DDTHH:MM:SS`).
     pub fn decode_to_iso(&self, value: f64) -> String {
-        let total_secs = (value * self.step_seconds + self.ref_fraction).round() as i64 + self.ref_sec_of_day;
+        let seconds = value * self.step_seconds;
+        let fraction = (seconds - seconds.floor()) + self.ref_fraction;
+        let total_secs = seconds.floor() as i64 + self.ref_sec_of_day + fraction.floor() as i64;
+        let fraction = fraction.fract();
         let delta_days = total_secs.div_euclid(86400);
         let sec_of_day = total_secs.rem_euclid(86400);
         let (y, m, d) = days_to_date(self.ref_days + delta_days, self.calendar);
         let hh = sec_of_day / 3600;
         let mm = (sec_of_day % 3600) / 60;
         let ss = sec_of_day % 60;
-        format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}")
+        let sign = if y < 0 { "-" } else { "" };
+        let mut label = format!("{sign}{:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}", y.unsigned_abs());
+        if fraction > 0.0 {
+            label.push_str(fraction.to_string().trim_start_matches('0'));
+        }
+        label
     }
 
     /// Encode an ISO-8601 date/datetime string back into numeric CF time units.
@@ -319,6 +335,11 @@ pub fn resolve_sel_indices_values(
         CoordValues::Numeric(vals) => resolve_sel_indices(spec, vals, cf_time),
         CoordValues::Int64(vals) => resolve_sel_indices_int(spec, vals, cf_time),
         CoordValues::Uint64(vals) => resolve_sel_indices_int(spec, vals, cf_time),
+        CoordValues::MaskedInteger(vals) => {
+            let (indices, numbers): (Vec<_>, Vec<_>) =
+                vals.iter().enumerate().filter_map(|(i, v)| v.map(|n| (i, n))).unzip();
+            Ok(resolve_sel_indices_int(spec, &numbers, cf_time)?.into_iter().map(|i| indices[i]).collect())
+        }
         CoordValues::String(strs) => {
             if strs.is_empty() {
                 return Err(ZarrError::InvalidSel {
@@ -363,7 +384,7 @@ fn is_monotonic_descending<T: PartialOrd>(coords: &[T]) -> bool {
 
 trait IntCoord: Copy + Ord + std::str::FromStr + std::fmt::Display {
     const LABEL: &'static str;
-    fn abs_diff(self, other: Self) -> u64;
+    fn abs_diff(self, other: Self) -> u128;
     fn exact_from_f64(v: f64) -> Option<Self>;
     fn to_f64(self) -> f64;
 }
@@ -371,8 +392,8 @@ trait IntCoord: Copy + Ord + std::str::FromStr + std::fmt::Display {
 impl IntCoord for i64 {
     const LABEL: &'static str = "integer";
     #[inline]
-    fn abs_diff(self, other: Self) -> u64 {
-        i64::abs_diff(self, other)
+    fn abs_diff(self, other: Self) -> u128 {
+        i64::abs_diff(self, other).into()
     }
     #[inline]
     fn exact_from_f64(v: f64) -> Option<Self> {
@@ -389,8 +410,8 @@ impl IntCoord for i64 {
 impl IntCoord for u64 {
     const LABEL: &'static str = "unsigned integer";
     #[inline]
-    fn abs_diff(self, other: Self) -> u64 {
-        u64::abs_diff(self, other)
+    fn abs_diff(self, other: Self) -> u128 {
+        u64::abs_diff(self, other).into()
     }
     #[inline]
     fn exact_from_f64(v: f64) -> Option<Self> {
@@ -400,6 +421,19 @@ impl IntCoord for u64 {
             .flatten()
     }
     #[inline]
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+}
+
+impl IntCoord for i128 {
+    const LABEL: &'static str = "integer";
+    fn abs_diff(self, other: Self) -> u128 {
+        self.abs_diff(other)
+    }
+    fn exact_from_f64(v: f64) -> Option<Self> {
+        i64::exact_from_f64(v).map(i128::from).or_else(|| u64::exact_from_f64(v).map(i128::from))
+    }
     fn to_f64(self) -> f64 {
         self as f64
     }
@@ -754,9 +788,7 @@ pub fn resolve_sel_range_indices(
         None => format!("{v}"),
     };
 
-    let hi_below_min = hi.is_finite() && hi < c_min - coord_tol(c_min, hi);
-    let lo_above_max = lo.is_finite() && lo > c_max + coord_tol(c_max, lo);
-    if hi_below_min || lo_above_max {
+    if hi < c_min || lo > c_max {
         return Err(ZarrError::SelOutOfRange {
             dim: spec.dim.clone(),
             requested: raw.to_string(),
@@ -769,10 +801,7 @@ pub fn resolve_sel_range_indices(
         .iter()
         .copied()
         .enumerate()
-        .filter(|&(_, c)| {
-            (!lo.is_finite() || c >= lo - coord_tol(c, lo))
-                && (!hi.is_finite() || c <= hi + coord_tol(c, hi))
-        })
+        .filter(|&(_, c)| c >= lo && c <= hi)
         .collect();
     if matched.is_empty() {
         return Err(ZarrError::SelOutOfRange {
@@ -850,13 +879,14 @@ fn parse_tz_offset(tz: &str, full_input: &str) -> Result<i64, ZarrError> {
             });
         };
         (h, m)
-    } else if rest.len() == 4 {
-        let Some(h) = parse_u32_digits(&rest[..2], 2, 2) else {
+    } else if (3..=4).contains(&rest.len()) && rest.is_ascii() {
+        let (hours, minutes) = rest.split_at(rest.len() - 2);
+        let Some(h) = parse_u32_digits(hours, 1, 2) else {
             return Err(ZarrError::InvalidSel {
                 detail: format!("invalid timezone offset hours in {full_input:?}"),
             });
         };
-        let Some(m) = parse_u32_digits(&rest[2..], 2, 2) else {
+        let Some(m) = parse_u32_digits(minutes, 2, 2) else {
             return Err(ZarrError::InvalidSel {
                 detail: format!("invalid timezone offset minutes in {full_input:?}"),
             });
@@ -913,7 +943,8 @@ fn parse_iso_datetime(s: &str) -> Result<SimpleDateTime, ZarrError> {
         date_raw
     };
 
-    let d_parts: Vec<&str> = date_part.split('-').collect();
+    let negative_year = date_part.starts_with('-');
+    let d_parts: Vec<&str> = date_part.strip_prefix('-').unwrap_or(date_part).split('-').collect();
     if d_parts.len() != 3 {
         return Err(ZarrError::InvalidSel {
             detail: format!("invalid ISO date {s:?} (expected YYYY-MM-DD[THH:MM:SS])"),
@@ -922,9 +953,7 @@ fn parse_iso_datetime(s: &str) -> Result<SimpleDateTime, ZarrError> {
     let year_u = parse_u32_digits(d_parts[0], 1, 6).ok_or_else(|| ZarrError::InvalidSel {
         detail: format!("invalid year in {s:?}"),
     })?;
-    let year = i32::try_from(year_u).map_err(|_| ZarrError::InvalidSel {
-        detail: format!("invalid year in {s:?}"),
-    })?;
+    let year = if negative_year { -(year_u as i32) } else { year_u as i32 };
     let month = parse_u32_digits(d_parts[1], 1, 2).ok_or_else(|| ZarrError::InvalidSel {
         detail: format!("invalid month in {s:?}"),
     })?;
@@ -1022,6 +1051,8 @@ fn parse_iso_datetime(s: &str) -> Result<SimpleDateTime, ZarrError> {
 const NOLEAP_MONTH_STARTS: [i64; 13] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365];
 const ALLLEAP_MONTH_STARTS: [i64; 13] = [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366];
 
+const JULIAN_EPOCH: i64 = 719_530; // Days from Julian 0000-01-01 to Gregorian 1970-01-01.
+
 fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrError> {
     if !(1..=12).contains(&m) {
         return Err(ZarrError::InvalidSel {
@@ -1029,6 +1060,19 @@ fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrErro
         });
     }
     match cal {
+        CfCalendar::Standard if (y, m, d) < (1582, 10, 15) => {
+            let starts = if y % 4 == 0 { ALLLEAP_MONTH_STARTS } else { NOLEAP_MONTH_STARTS };
+            if y < 0
+                || (y, m, d) > (1582, 10, 4)
+                || d == 0
+                || i64::from(d) > starts[m as usize] - starts[m as usize - 1]
+            {
+                return Err(ZarrError::InvalidSel { detail: format!("invalid standard calendar date {y}-{m}-{d}") });
+            }
+            // Julian years in four-year cycles, with day zero aligned to the Unix epoch.
+            let y = i64::from(y);
+            Ok(365 * y + (y + 3).div_euclid(4) + starts[m as usize - 1] + i64::from(d) - 1 - JULIAN_EPOCH)
+        }
         CfCalendar::Standard | CfCalendar::ProlepticGregorian => {
             if cogzilla_raster::datetime::checked_civil_date(i64::from(y), m, d).is_none() {
                 return Err(ZarrError::InvalidSel {
@@ -1068,19 +1112,18 @@ fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrErro
 
 fn days_to_date(days: i64, cal: CfCalendar) -> (i32, u32, u32) {
     match cal {
+        CfCalendar::Standard if days < cogzilla_raster::datetime::days_from_civil(1582, 10, 15) => {
+            let z = days + JULIAN_EPOCH;
+            let cycle_day = z.rem_euclid(1461);
+            let year = 4 * z.div_euclid(1461) + (cycle_day - 1).max(0) / 365;
+            let doy = if cycle_day < 366 { cycle_day } else { (cycle_day - 366) % 365 };
+            let starts = if cycle_day < 366 { ALLLEAP_MONTH_STARTS } else { NOLEAP_MONTH_STARTS };
+            let m = starts.partition_point(|&s| s <= doy);
+            (year as i32, m as u32, (doy - starts[m - 1] + 1) as u32)
+        }
         CfCalendar::Standard | CfCalendar::ProlepticGregorian => {
-            // Howard Hinnant's exact days-to-civil algorithm.
-            let z = days + 719_468;
-            let era = z.div_euclid(146_097);
-            let doe = z.rem_euclid(146_097) as u64;
-            let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-            let y = (yoe as i64) + era * 400;
-            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-            let mp = (5 * doy + 2) / 153;
-            let d = doy - (153 * mp + 2) / 5 + 1;
-            let m = if mp < 10 { mp + 3 } else { mp - 9 };
-            let year = y + if m <= 2 { 1 } else { 0 };
-            (year as i32, m as u32, d as u32)
+            let (year, month, day) = cogzilla_raster::datetime::civil_from_days(days);
+            (year as i32, month, day)
         }
         CfCalendar::NoLeap => {
             let y = days.div_euclid(365);
@@ -1133,6 +1176,38 @@ mod tests {
             unreadable: None,
             cf_unsigned: false,
         }
+    }
+
+    #[test]
+    fn mixed_calendar_reform_and_signed_proleptic_year() {
+        let cf = |units, cal| CfTimeUnits::from_meta(&time_meta(units, Some(cal))).unwrap().unwrap();
+        let mixed = cf("days since 1582-10-04", "standard");
+        assert_eq!(mixed.encode_iso("1582-10-15").unwrap(), 1.0);
+        assert_eq!(mixed.decode_to_iso(1.0), "1582-10-15T00:00:00");
+        for day in 5..15 {
+            assert!(mixed.encode_iso(&format!("1582-10-{day:02}")).is_err());
+        }
+        let leap = mixed.encode_iso("1500-02-29").unwrap();
+        assert_eq!(mixed.decode_to_iso(leap), "1500-02-29T00:00:00");
+        let proleptic = cf("days since 0000-01-01", "proleptic_gregorian");
+        assert_eq!(proleptic.encode_iso("-0001-12-31").unwrap(), -1.0);
+        assert_eq!(proleptic.decode_to_iso(-1.0), "-0001-12-31T00:00:00");
+    }
+
+    #[test]
+    fn fractional_label_compact_offset_and_submillisecond_range() {
+        let cf = |units| CfTimeUnits::from_meta(&time_meta(units, None)).unwrap().unwrap();
+        let secs = cf("seconds since 2000-01-01");
+        let axis = CoordValues::Numeric(vec![0.75]);
+        let spec = parse_sel_params(&["time=2000-01-01T00:00:00.75".into()]).unwrap();
+        let idx = resolve_sel_indices_values(&spec[0], &axis, Some(&secs)).unwrap()[0];
+        let label = axis.format_label(idx, Some(&secs)).unwrap();
+        assert_eq!(label, "2000-01-01T00:00:00.75");
+        assert_eq!(secs.encode_iso(&label).unwrap(), 0.75);
+        assert_eq!(cf("hours since 2000-01-01 00:00:00 +530").encode_iso("2000-01-01T00:00:00Z").unwrap(), 5.5);
+        let t = 1_700_000_000.0;
+        let spec = parse_sel_params(&["time=1700000000..1700000000".into()]).unwrap();
+        assert_eq!(resolve_sel_range_indices(&spec[0], &[t, t + 1.0 / 1024.0], None).unwrap(), [(0, t)]);
     }
 
     #[test]
