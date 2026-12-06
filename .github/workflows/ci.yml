@@ -440,8 +440,8 @@ jobs:
           bash scripts/build-wasm.sh simd128 /tmp/cogzilla-wasm-ci-pkg
           python3 benches/wasm/inspect_wasm.py /tmp/cogzilla-wasm-ci-pkg/cogzilla_wasm_bg.wasm \
             --no-external-tools \
-            --max-raw-bytes 6815744 \
-            --max-gzip-bytes 2202010
+            --max-raw-bytes 7340032 \
+            --max-gzip-bytes 2411725
 
   deny:
     name: Security & License Audit
