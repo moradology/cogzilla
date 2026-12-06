@@ -185,10 +185,7 @@ impl DiskBlockCache {
                             let Some(c) = writer_cache.upgrade() else {
                                 break;
                             };
-                            if job.epoch != c.clear_epoch.load(Ordering::Acquire) {
-                                continue;
-                            }
-                            c.write_sync(job.key, &job.data, Some(job.epoch));
+                            c.write_sync(job.key, &job.data, job.epoch);
                         }
                         WriterMsg::Flush(ack) => {
                             let _ = ack.send(());
@@ -431,17 +428,18 @@ impl DiskBlockCache {
 
     /// Synchronous atomic write (also used directly in unit tests).
     pub fn put_sync(&self, uri: &str, ifd_idx: u16, tile_idx: u32, data: &[u8]) {
+        let epoch = self.clear_epoch.load(Ordering::Acquire);
         if (data.len() + HEADER_LEN) as u64 > self.budget.max_bytes()
             || data.len() + HEADER_LEN > u32::MAX as usize
         {
             return;
         }
         let key = Self::key_bytes(uri, ifd_idx, tile_idx);
-        self.write_sync(key, data, None);
+        self.write_sync(key, data, epoch);
     }
 
-    fn write_sync(&self, key: [u8; 16], data: &[u8], expected_epoch: Option<u64>) {
-        let stale = || expected_epoch.is_some_and(|e| e != self.clear_epoch.load(Ordering::Acquire));
+    fn write_sync(&self, key: [u8; 16], data: &[u8], expected_epoch: u64) {
+        let stale = || expected_epoch != self.clear_epoch.load(Ordering::Acquire);
         if stale() {
             return;
         }
