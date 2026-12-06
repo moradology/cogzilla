@@ -171,7 +171,7 @@ fn local_store_validator(root: &std::path::Path, hierarchy: &ZarrHierarchy) -> S
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 fn walk_local_zarr_meta(
     root: &std::path::Path,
     tag: &str,

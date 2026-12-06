@@ -574,6 +574,21 @@ where
     read_limited_body_with_timeout(body, body_timeout_secs()).await
 }
 
+/// Read a POSTed GeoJSON feature body and rasterize its [`PolygonMask`] + WGS84 bbox.
+pub(super) async fn read_feature_polygon_mask<B>(
+    body: B,
+    coord_crs: Option<&cogzilla_tiler::deps::proj::CrsModel>,
+) -> Result<(cogzilla_tiler::deps::zonal::PolygonMask, [f64; 4]), EngineError>
+where
+    B: hyper::body::Body,
+    B::Error: std::fmt::Display,
+{
+    let body_bytes = read_limited_body(body).await?;
+    let geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
+        .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
+    Ok(cogzilla_tiler::deps::zonal::PolygonMask::from_geojson_in_crs(&geojson, coord_crs)?)
+}
+
 #[cfg(feature = "pgstac")]
 pub(super) async fn read_limited_body_max<B>(body: B, max_bytes: usize) -> Result<Bytes, EngineError>
 where
