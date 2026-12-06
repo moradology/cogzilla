@@ -39,7 +39,12 @@ mod rgb;
 mod scalar_color;
 mod single_band;
 mod speckle;
+mod stencil;
+mod support;
 mod widened;
+
+pub use stencil::{checked_bilinear, checked_cubic};
+pub use support::footprint_cells;
 
 pub use self::array::{
     ArrayEncoding, encode_f32_array, render_f32_array, render_f32_array_to_size,
@@ -892,90 +897,50 @@ fn fast_floor_i32(x: f32) -> (i32, f32) {
 
 #[inline(always)]
 fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
-    if !CLEAN && !src.contains_sample(u, v) {
-        return f32::NAN;
-    }
-    let (x0, fx) = fast_floor_i32(u);
-    let (y0, fy) = fast_floor_i32(v);
-
     if CLEAN {
-        let (v00, v10, v01, v11) = src.sample_quad_inbounds(x0 as u32, y0 as u32);
-        let top = v00 + (v10 - v00) * fx;
-        let bot = v01 + (v11 - v01) * fx;
-        top + (bot - top) * fy
+        let (x, fx) = fast_floor_i32(u);
+        let (y, fy) = fast_floor_i32(v);
+        let (a, b, c, d) = src.sample_quad_inbounds(x as u32, y as u32);
+        return blend_clean_quad(a, b, c, d, fx, fy);
+    }
+    let Some(p) = stencil::PointStencil::for_band(src, u, v) else { return f32::NAN };
+    if p.x >= 0 && p.y >= 0 && p.x + 1 < i64::from(src.ifd_w()) && p.y + 1 < i64::from(src.ifd_h())
+        && src.nodata_override().is_none() && src.scale_offset().is_none()
+    {
+        let (a, b, c, d) = src.sample_quad_inbounds(p.x as u32, p.y as u32);
+        let quad = [[a, b], [c, d]];
+        p.bilinear(|x, y| quad[(y - p.y) as usize][(x - p.x) as usize])
     } else {
-        let (v00, v10, v01, v11) = if x0 >= 0
-            && y0 >= 0
-            && x0 + 1 < src.ifd_w()
-            && y0 + 1 < src.ifd_h()
-            && src.nodata_override().is_none()
-            && src.scale_offset().is_none()
-        {
-            src.sample_quad_inbounds(x0 as u32, y0 as u32)
-        } else {
-            (
-                src.sample_checked(x0, y0),
-                src.sample_checked(x0 + 1, y0),
-                src.sample_checked(x0, y0 + 1),
-                src.sample_checked(x0 + 1, y0 + 1),
-            )
-        };
-
-        let w00 = (1.0 - fx) * (1.0 - fy);
-        let w10 = fx * (1.0 - fy);
-        let w01 = (1.0 - fx) * fy;
-        let w11 = fx * fy;
-
-        let w_lim = src.ifd_w();
-        let h_lim = src.ifd_h();
-        let in0x = x0 >= 0 && x0 < w_lim;
-        let in1x = x0 + 1 >= 0 && x0 + 1 < w_lim;
-        let in0y = y0 >= 0 && y0 < h_lim;
-        let in1y = y0 + 1 >= 0 && y0 + 1 < h_lim;
-
-        let mut sum = 0.0f32;
-        let mut wsum = 0.0f32;
-        let mut wtot = 0.0f32;
-        if in0x && in0y {
-            wtot += w00;
-            if !v00.is_nan() {
-                sum += v00 * w00;
-                wsum += w00;
-            }
-        }
-        if in1x && in0y {
-            wtot += w10;
-            if !v10.is_nan() {
-                sum += v10 * w10;
-                wsum += w10;
-            }
-        }
-        if in0x && in1y {
-            wtot += w01;
-            if !v01.is_nan() {
-                sum += v01 * w01;
-                wsum += w01;
-            }
-        }
-        if in1x && in1y {
-            wtot += w11;
-            if !v11.is_nan() {
-                sum += v11 * w11;
-                wsum += w11;
-            }
-        }
-        if wsum >= 0.5 * wtot && wsum > 1e-6 {
-            sum / wsum
-        } else {
-            f32::NAN
-        }
+        p.bilinear(|x, y| src.sample_checked(x as i32, y as i32))
     }
 }
 
+/// Weight endpoints before adding. The wider intermediate avoids a second f32 rounding per axis.
 #[inline(always)]
-fn nearest_index<T: ResampleFloat>(x: T) -> i32 {
+fn blend_clean_quad(a: f32, b: f32, c: f32, d: f32, fx: f32, fy: f32) -> f32 {
+    let lerp = |lo: f32, hi: f32, f: f32| {
+        let f = f64::from(f);
+        (f64::from(lo) * (1.0 - f) + f64::from(hi) * f) as f32
+    };
+    lerp(lerp(a, b, fx), lerp(c, d, fx), fy)
+}
+
+#[inline(always)]
+fn nearest_index_impl<T: ResampleFloat>(x: T) -> i32 {
     let (i, frac) = x.floor_and_frac();
     i.saturating_add(i32::from(frac >= T::from_f64(0.5)))
+}
+
+/// Nearest source cell for a pixel-center coordinate, with ties going to the higher index.
+#[inline(always)]
+pub fn nearest_index(x: f32) -> i32 {
+    nearest_index_impl(x)
+}
+
+/// Full-precision counterpart of [`nearest_index`].
+#[inline(always)]
+pub fn nearest_index_f64(x: f64) -> i32 {
+    nearest_index_impl(x)
 }
 
 #[inline(always)]
@@ -1000,29 +965,24 @@ fn sample_nearest<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f3
 /// Branchless Keys/Catmull-Rom bicubic weights (`a = -0.5`, matching GDAL `GRA_Cubic`)
 /// for fractional offset `t in [0.0, 1.0]`.
 #[inline(always)]
-fn cubic_weights(t: f32) -> [f32; 4] {
+fn cubic_weights<T: ResampleFloat>(t: T) -> [T; 4] {
     let t2 = t * t;
     let t3 = t2 * t;
     [
-        (-0.5 * t3) + t2 - (0.5 * t),
-        (1.5 * t3) - (2.5 * t2) + 1.0,
-        (-1.5 * t3) + (2.0 * t2) + (0.5 * t),
-        (0.5 * t3) - (0.5 * t2),
+        (T::from_f64(-0.5) * t3) + t2 - (T::from_f64(0.5) * t),
+        (T::from_f64(1.5) * t3) - (T::from_f64(2.5) * t2) + T::from_f64(1.0),
+        (T::from_f64(-1.5) * t3) + (T::from_f64(2.0) * t2) + (T::from_f64(0.5) * t),
+        (T::from_f64(0.5) * t3) - (T::from_f64(0.5) * t2),
     ]
 }
 
 #[inline(always)]
 pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
-    if !src.contains_sample(u, v) {
-        return f32::NAN;
-    }
-    let (x0, fx) = fast_floor_i32(u);
-    let (y0, fy) = fast_floor_i32(v);
-    let wx = cubic_weights(fx);
-    let wy = cubic_weights(fy);
+    let Some(p) = stencil::PointStencil::for_band(src, u, v) else { return f32::NAN };
 
-    // Fast SIMD path: all 16 samples lie strictly inside one clean f32 block -> 4 contiguous 16B loads!
-    if let Some((base_ptr, stride)) = src.interior_4x4_f32(x0, y0) {
+    // Fast SIMD path: all 16 samples lie strictly inside one clean f32 block.
+    if let Some((base_ptr, stride)) = src.interior_4x4_f32(p.x as i32, p.y as i32) {
+        let (wx, wy) = p.cubic_weights();
         #[cfg(target_arch = "aarch64")]
         unsafe {
             use std::arch::aarch64::*;
@@ -1089,20 +1049,7 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
         }
     }
 
-    let mut acc = 0.0f32;
-    for j in 0..4 {
-        let mut row_acc = 0.0f32;
-        let ry = y0 + (j as i32) - 1;
-        for i in 0..4 {
-            let v_s = src.sample_checked(x0 + (i as i32) - 1, ry);
-            if v_s.is_nan() {
-                return sample_bilinear::<false>(src, u, v);
-            }
-            row_acc += v_s * wx[i];
-        }
-        acc += row_acc * wy[j];
-    }
-    acc
+    p.cubic(|x, y| src.sample_checked(x as i32, y as i32))
 }
 
 #[inline(always)]
@@ -1182,7 +1129,7 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
     if !u.to_f64().is_finite() || !v.to_f64().is_finite() {
         return T::NAN;
     }
-    if is_footprint_mode(mode) {
+    if mode.is_footprint() {
         return sample_footprint_exact_impl::<T>(src, u.to_f64(), v.to_f64(), scale_x, scale_y, mode);
     }
     if !T::contains_sample(src, u, v) {
@@ -1322,22 +1269,6 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
     }
 }
 
-#[inline(always)]
-fn is_footprint_mode(mode: ResampleMode) -> bool {
-    matches!(
-        mode,
-        ResampleMode::Average
-            | ResampleMode::Mode
-            | ResampleMode::Rms
-            | ResampleMode::Min
-            | ResampleMode::Max
-            | ResampleMode::Med
-            | ResampleMode::Q1
-            | ResampleMode::Q3
-            | ResampleMode::Sum
-    )
-}
-
 mod sealed {
     pub(super) trait Sealed {}
     impl Sealed for f32 {}
@@ -1475,58 +1406,14 @@ impl ResampleFloat for f64 {
     #[inline(always)] fn normalize_zero_bits(self) -> (u64, Self) { let n = if self == 0.0 { 0.0f64 } else { self }; (n.to_bits(), n) }
     #[inline(always)] fn total_cmp(&self, other: &Self) -> std::cmp::Ordering { f64::total_cmp(self, other) }
     #[inline(always)] fn lerp(lo: Self, hi: Self, frac: f64) -> Self { lo * (1.0 - frac) + hi * frac }
-    #[inline(always)] fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { src.sample_f64_checked(nearest_index(u), nearest_index(v)) }
+    #[inline(always)] fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { src.sample_f64_checked(nearest_index_f64(u), nearest_index_f64(v)) }
     #[inline(always)]
     fn sample_bilinear_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
-        let (x0, fx) = u.floor_and_frac();
-        let (y0, fy) = v.floor_and_frac();
-        let (w_lim, h_lim) = (src.ifd_w(), src.ifd_h());
-        let (mut sum, mut wsum, mut wtot) = (0.0f64, 0.0f64, 0.0f64);
-        for (sx, sy, w) in [
-            (x0, y0, (1.0 - fx) * (1.0 - fy)),
-            (x0 + 1, y0, fx * (1.0 - fy)),
-            (x0, y0 + 1, (1.0 - fx) * fy),
-            (x0 + 1, y0 + 1, fx * fy),
-        ] {
-            if sx >= 0 && sy >= 0 && sx < w_lim && sy < h_lim {
-                wtot += w;
-                let s = src.sample_f64_checked(sx, sy);
-                if !s.is_nan() {
-                    sum += s * w;
-                    wsum += w;
-                }
-            }
-        }
-        if wsum >= 0.5 * wtot && wsum > 1e-12 { sum / wsum } else { f64::NAN }
+        checked_bilinear(u, v, (src.ifd_w().into(), src.ifd_h().into()), |x, y| src.sample_f64_checked(x as i32, y as i32))
     }
     #[inline(always)]
     fn sample_cubic_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
-        let (x0, fx) = u.floor_and_frac();
-        let (y0, fy) = v.floor_and_frac();
-        let cubic_w = |t: f64| {
-            let (t2, t3) = (t * t, t * t * t);
-            [
-                (-0.5 * t3) + t2 - (0.5 * t),
-                (1.5 * t3) - (2.5 * t2) + 1.0,
-                (-1.5 * t3) + (2.0 * t2) + (0.5 * t),
-                (0.5 * t3) - (0.5 * t2),
-            ]
-        };
-        let (wx, wy) = (cubic_w(fx), cubic_w(fy));
-        let mut sum = 0.0f64;
-        for (j, &wyj) in wy.iter().enumerate() {
-            if wyj == 0.0 { continue; }
-            let ry = y0 + (j as i32) - 1;
-            for (i, &wxi) in wx.iter().enumerate() {
-                if wxi == 0.0 { continue; }
-                let s = src.sample_f64_checked(x0 + (i as i32) - 1, ry);
-                if s.is_nan() {
-                    return Self::sample_bilinear_point(src, u, v);
-                }
-                sum += s * (wxi * wyj);
-            }
-        }
-        sum
+        checked_cubic(u, v, (src.ifd_w().into(), src.ifd_h().into()), |x, y| src.sample_f64_checked(x as i32, y as i32))
     }
     #[inline(always)]
     fn cubic_spline_weights(t: Self) -> [Self; 4] {
@@ -1571,22 +1458,13 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
     scale_y: f64,
     mode: ResampleMode,
 ) -> T {
-    let sx = scale_x.abs().max(1e-6);
-    let sy = scale_y.abs().max(1e-6);
-    let cx = u + 0.5;
-    let cy = v + 0.5;
-    let x0 = (cx - 0.5 * sx).clamp(0.0, src.ifd_w() as f64);
-    let x1 = (cx + 0.5 * sx).clamp(0.0, src.ifd_w() as f64);
-    let y0 = (cy - 0.5 * sy).clamp(0.0, src.ifd_h() as f64);
-    let y1 = (cy + 0.5 * sy).clamp(0.0, src.ifd_h() as f64);
+    let (x0, x1, cols) = support::footprint_axis(u, scale_x, src.ifd_w());
+    let (y0, y1, rows) = support::footprint_axis(v, scale_y, src.ifd_h());
     if x1 <= x0 || y1 <= y0 {
         return T::NAN;
     }
-
-    let ix0 = x0.floor() as i32;
-    let ix1 = x1.next_down().floor() as i32;
-    let iy0 = y0.floor() as i32;
-    let iy1 = y1.next_down().floor() as i32;
+    let (ix0, ix1) = (cols.start, cols.end - 1);
+    let (iy0, iy1) = (rows.start, rows.end - 1);
 
     // Fast 1-pixel path: exact 1:1 overview read or upsampling strictly inside one source pixel.
     if ix0 == ix1 && iy0 == iy1 {

@@ -697,8 +697,8 @@ impl ZarrExactInt64Window {
         if !self.contains_sample_f64(u, v) {
             return None;
         }
-        let ix = (u + 0.5).floor() as i32;
-        let iy = (v + 0.5).floor() as i32;
+        let ix = cogzilla_kernel::nearest_index_f64(u);
+        let iy = cogzilla_kernel::nearest_index_f64(v);
         self.sample_i64_checked(ix, iy)
     }
 
@@ -708,8 +708,8 @@ impl ZarrExactInt64Window {
         if !self.contains_sample_f64(u, v) {
             return None;
         }
-        let ix = (u + 0.5).floor() as i32;
-        let iy = (v + 0.5).floor() as i32;
+        let ix = cogzilla_kernel::nearest_index_f64(u);
+        let iy = cogzilla_kernel::nearest_index_f64(v);
         self.sample_u64_checked(ix, iy)
     }
 }
@@ -5512,6 +5512,8 @@ mod tests {
         assert_eq!(win.sample_u64_checked(1, 0), Some(9_007_199_254_740_993));
         assert_eq!(win.sample_u64_checked(0, 1), Some(9_007_199_254_740_995));
         assert_eq!(win.sample_u64_checked(1, 1), Some(u64::MAX));
+        assert_eq!(win.sample_nearest_u64(0.5_f64.next_down(), 1.0), Some(9_007_199_254_740_995));
+        assert_eq!(win.sample_nearest_u64(0.5, 1.0), Some(u64::MAX));
 
         // 2. Standard BandData::F64 window must NOT falsely mask 9007199254740993 as nodata!
         let wb = read_chunk_window(&store, "u64var", &meta, 0, 0, 2, 2)
@@ -5614,6 +5616,8 @@ mod tests {
         assert_eq!(win.sample_i64_checked(1, 0), Some(-9_007_199_254_740_993));
         assert_eq!(win.sample_i64_checked(0, 1), Some(-9_007_199_254_740_995));
         assert_eq!(win.sample_i64_checked(1, 1), Some(i64::MAX));
+        assert_eq!(win.sample_nearest_i64(0.5_f64.next_down(), 1.0), Some(-9_007_199_254_740_995));
+        assert_eq!(win.sample_nearest_i64(0.5, 1.0), Some(i64::MAX));
 
         // Standard BandData::F64 window must NOT falsely mask -9007199254740993 as nodata!
         let wb = read_chunk_window(&store, "i64var", &meta, 0, 0, 2, 2)

@@ -58,12 +58,7 @@ const WIDE_MAX_TAPS: usize = 128;
 
 #[inline(always)]
 fn conv_kernel_radius(mode: ResampleMode) -> f32 {
-    match mode {
-        ResampleMode::Bilinear => 1.0,
-        ResampleMode::Cubic | ResampleMode::CubicSpline => 2.0,
-        ResampleMode::Lanczos => 3.0,
-        _ => 0.0,
-    }
+    f32::from(mode.convolution_radius())
 }
 
 pub use cogzilla_raster::coord_scale::gdal_kernel_scale;
@@ -79,10 +74,7 @@ fn widened_scale(mode: ResampleMode, s: f32) -> f32 {
 /// `(scale_x, scale_y)` shrinks the image on either axis, so the kernel must widen.
 #[inline]
 pub fn kernel_widens(mode: ResampleMode, scale_x: f32, scale_y: f32) -> bool {
-    matches!(
-        mode,
-        ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos
-    ) && (gdal_kernel_scale(scale_x) > 1.0 || gdal_kernel_scale(scale_y) > 1.0)
+    mode.convolution_radius() != 0 && (gdal_kernel_scale(scale_x) > 1.0 || gdal_kernel_scale(scale_y) > 1.0)
 }
 
 /// Support radius, in source pixels, of `mode` at the source-pixel footprint `scale` (for fetch
@@ -95,31 +87,27 @@ pub fn widened_kernel_radius(mode: ResampleMode, scale: f32) -> f32 {
 /// GDAL's kernel functions: `GWKBilinear` (tent), `GWKCubic` (Keys, `a = -0.5`), `GWKBSpline`
 /// (cubic B-spline) and `GWKLanczosSinc` (radius 3).
 #[inline(always)]
-fn conv_kernel_weight(mode: ResampleMode, x: f32) -> f32 {
+fn conv_kernel_weight<T: ResampleFloat>(mode: ResampleMode, x: T) -> T {
     let ax = x.abs();
+    let one = T::from_f64(1.0);
+    let two = T::from_f64(2.0);
     match mode {
-        ResampleMode::Bilinear => (1.0 - ax).max(0.0),
-        ResampleMode::Cubic => {
-            if ax < 1.0 {
-                (1.5 * ax - 2.5) * ax * ax + 1.0
-            } else if ax < 2.0 {
-                ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
-            } else {
-                0.0
-            }
+        ResampleMode::Bilinear if ax < one => one - ax,
+        ResampleMode::Cubic if ax < one => {
+            (T::from_f64(1.5) * ax - T::from_f64(2.5)) * ax * ax + one
         }
-        ResampleMode::CubicSpline => {
-            if ax < 1.0 {
-                (0.5 * ax - 1.0) * ax * ax + (2.0 / 3.0)
-            } else if ax < 2.0 {
-                let t = 2.0 - ax;
-                t * t * t * (1.0 / 6.0)
-            } else {
-                0.0
-            }
+        ResampleMode::Cubic if ax < two => {
+            ((T::from_f64(-0.5) * ax + T::from_f64(2.5)) * ax - T::from_f64(4.0)) * ax + two
         }
-        ResampleMode::Lanczos => lanczos3_lut(ax),
-        _ => 0.0,
+        ResampleMode::CubicSpline if ax < one => {
+            (T::from_f64(0.5) * ax - one) * ax * ax + T::from_f64(2.0 / 3.0)
+        }
+        ResampleMode::CubicSpline if ax < two => {
+            let t = two - ax;
+            t * t * t * T::from_f64(1.0 / 6.0)
+        }
+        ResampleMode::Lanczos => T::lanczos3_weight(ax),
+        _ => T::ZERO,
     }
 }
 
@@ -238,7 +226,7 @@ impl WidenedFloat for f64 {
     fn fill_axis_weights(mode: ResampleMode, c: Self, s: Self, start: i32, w: &mut [Self]) {
         for (i, wk) in w.iter_mut().enumerate() {
             let j = start + i as i32;
-            *wk = conv_kernel_weight(mode, ((j as f64 - c) / s) as f32) as f64;
+            *wk = conv_kernel_weight(mode, (j as f64 - c) / s);
         }
     }
 
@@ -1612,10 +1600,7 @@ pub(super) fn widened_rgb_separable_stream_clean<const N: usize, F>(
 /// `(scale_x, scale_y)` of `plan` when `mode` is a convolution kernel that widens on it.
 #[inline]
 pub fn plan_widened_scale<const N: usize>(plan: &CoordPlan<N>, mode: ResampleMode) -> Option<(f32, f32)> {
-    if !matches!(
-        mode,
-        ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos
-    ) {
+    if mode.convolution_radius() == 0 {
         return None;
     }
     let (sx, sy) = coord_plan_scale(plan);
@@ -2067,7 +2052,7 @@ mod widened_kernel_tests {
                 let start = (c - r).floor() as i32 + 1;
                 let stop = (c + r).ceil() as i32 - 1;
                 let ws = (start..=stop)
-                    .map(|j| conv_kernel_weight(mode, ((j as f64 - c) / s) as f32) as f64)
+                    .map(|j| conv_kernel_weight(mode, (j as f64 - c) / s))
                     .collect();
                 (start, ws)
             };

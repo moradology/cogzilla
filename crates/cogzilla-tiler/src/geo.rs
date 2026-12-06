@@ -1,5 +1,6 @@
 //! CRS parsing, bounding-box reprojection, and tile-footprint intersection helpers.
 
+use cogzilla_kernel::footprint_cells;
 use cogzilla_proj::crs::EdgeBoundsAcc;
 use cogzilla_proj::{Bounds, CrsModel, LonSpan, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
 
@@ -665,18 +666,6 @@ pub fn pad_degenerate_wgs84_bbox(wgs_b: &mut [f64; 4]) {
     }
 }
 
-/// Nearest cell for a centre-based coordinate, with ties going to the greater index.
-pub(crate) fn nearest_cell(c: f64) -> i32 {
-    let base = c.floor();
-    (base as i32).saturating_add(i32::from(c - base >= 0.5))
-}
-
-pub(crate) fn footprint_cells(c: f64, scale: f64, size: i32) -> std::ops::Range<i32> {
-    let center = c + 0.5;
-    let half = 0.5 * scale.abs().max(1e-6);
-    ((center - half).floor() as i32).clamp(0, size)..((center + half).ceil() as i32).clamp(0, size)
-}
-
 /// Destination pixel basis expressed in source pixel coordinates.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PixelFootprint {
@@ -817,22 +806,6 @@ impl PixelFootprint {
             _ => unreachable!("point kernel used with an area footprint"),
         }
     }
-}
-
-pub(crate) fn is_footprint_resample(resample: cogzilla_kernel::ResampleMode) -> bool {
-    use cogzilla_kernel::ResampleMode;
-    matches!(
-        resample,
-        ResampleMode::Average
-            | ResampleMode::Mode
-            | ResampleMode::Rms
-            | ResampleMode::Min
-            | ResampleMode::Max
-            | ResampleMode::Med
-            | ResampleMode::Q1
-            | ResampleMode::Q3
-            | ResampleMode::Sum
-    )
 }
 
 /// Transform a destination CRS coordinate `(x, y)` into `src_crs`, wrapping longitude into `lon_domain`.

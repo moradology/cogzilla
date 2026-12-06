@@ -164,19 +164,6 @@ impl std::str::FromStr for PointResample {
     }
 }
 
-/// Keys/Catmull-Rom cubic interpolation weights (`a = -0.5`, matching `cogzilla-kernel`).
-#[inline(always)]
-fn cubic_weights_f64(t: f64) -> [f64; 4] {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    [
-        (-0.5 * t3) + t2 - (0.5 * t),
-        (1.5 * t3) - (2.5 * t2) + 1.0,
-        (-1.5 * t3) + (2.0 * t2) + (0.5 * t),
-        (0.5 * t3) - (0.5 * t2),
-    ]
-}
-
 /// IFD dimensions and tile grid geometry for [`collect_stencil_tiles`].
 #[derive(Clone, Copy)]
 pub(crate) struct StencilTileGrid {
@@ -303,46 +290,21 @@ pub(crate) fn collect_stencil_tiles_with(
             emit(((col / tw) as u32, (row / th) as u32));
             true
         }
-        PointResample::Bilinear => {
+        PointResample::Bilinear | PointResample::Cubic => {
             let u = col_f - 0.5;
             let v = row_f - 0.5;
-            if u < -0.5 || u > (ifd_w as f64) - 0.5 || v < -0.5 || v > (ifd_h as f64) - 0.5 {
+            if u < -0.5 || u > ifd_w as f64 - 0.5 || v < -0.5 || v > ifd_h as f64 - 0.5 {
                 return false;
             }
-            let x0 = u.floor() as i64;
-            let y0 = v.floor() as i64;
-            for dy in 0..=1 {
-                let py = y0 + dy;
-                if py < 0 || py >= ifd_h {
-                    continue;
-                }
-                for dx in 0..=1 {
-                    let px = x0 + dx;
-                    if px >= 0 && px < ifd_w {
-                        emit(((px / tw) as u32, (py / th) as u32));
-                    }
-                }
-            }
-            true
-        }
-        PointResample::Cubic => {
-            let u = col_f - 0.5;
-            let v = row_f - 0.5;
-            if u < -0.5 || u > (ifd_w as f64) - 0.5 || v < -0.5 || v > (ifd_h as f64) - 0.5 {
-                return false;
-            }
-            let x0 = u.floor() as i64;
-            let y0 = v.floor() as i64;
-            for dy in -1..=2 {
-                let py = y0 + dy;
-                if py < 0 || py >= ifd_h {
-                    continue;
-                }
-                for dx in -1..=2 {
-                    let px = x0 + dx;
-                    if px >= 0 && px < ifd_w {
-                        emit(((px / tw) as u32, (py / th) as u32));
-                    }
+            let kernel = if mode == PointResample::Cubic { ResampleMode::Cubic } else { ResampleMode::Bilinear };
+            let (lo, hi) = kernel.fetch_margin(1.0, false, 0);
+            let indices = |c: f64, dim| {
+                let base = c.floor() as i64;
+                base.saturating_sub(lo.into()).max(0)..=base.saturating_add(hi.into()).min(dim - 1)
+            };
+            for y in indices(v, ifd_h) {
+                for x in indices(u, ifd_w) {
+                    emit(((x / tw) as u32, (y / th) as u32));
                 }
             }
             true
@@ -371,6 +333,11 @@ pub(crate) fn eval_stencil_f64(
     mode: PointResample,
     read_px: impl Fn(i64, i64) -> f64,
 ) -> f64 {
+    let (u, v) = (col_f - 0.5, row_f - 0.5);
+    let read = |x, y| {
+        let value = read_px(x, y);
+        if value.is_finite() { value } else { f64::NAN }
+    };
     match mode {
         PointResample::Nearest => {
             let col = col_f.floor() as i64;
@@ -380,77 +347,8 @@ pub(crate) fn eval_stencil_f64(
             }
             read_px(col, row)
         }
-        PointResample::Bilinear => {
-            let u = col_f - 0.5;
-            let v = row_f - 0.5;
-            if u < -0.5 || u > (ifd_w as f64) - 0.5 || v < -0.5 || v > (ifd_h as f64) - 0.5 {
-                return f64::NAN;
-            }
-            let x0 = u.floor() as i64;
-            let y0 = v.floor() as i64;
-            let fx = u - (x0 as f64);
-            let fy = v - (y0 as f64);
-            let weights = [
-                (x0, y0, (1.0 - fx) * (1.0 - fy)),
-                (x0 + 1, y0, fx * (1.0 - fy)),
-                (x0, y0 + 1, (1.0 - fx) * fy),
-                (x0 + 1, y0 + 1, fx * fy),
-            ];
-            let mut sum = 0.0f64;
-            let mut wsum = 0.0f64;
-            let mut wtot = 0.0f64;
-            for (px, py, w) in weights {
-                if px >= 0 && px < ifd_w && py >= 0 && py < ifd_h {
-                    wtot += w;
-                    let val = read_px(px, py);
-                    if val.is_finite() {
-                        sum += val * w;
-                        wsum += w;
-                    }
-                }
-            }
-            if wsum >= 0.5 * wtot && wsum > 1e-6 {
-                sum / wsum
-            } else {
-                f64::NAN
-            }
-        }
-        PointResample::Cubic => {
-            let u = col_f - 0.5;
-            let v = row_f - 0.5;
-            if u < -0.5 || u > (ifd_w as f64) - 0.5 || v < -0.5 || v > (ifd_h as f64) - 0.5 {
-                return f64::NAN;
-            }
-            let x0 = u.floor() as i64;
-            let y0 = v.floor() as i64;
-            let wx = cubic_weights_f64(u - (x0 as f64));
-            let wy = cubic_weights_f64(v - (y0 as f64));
-            let mut sum = 0.0f64;
-            let mut wsum = 0.0f64;
-            for (jy, &wyv) in wy.iter().enumerate() {
-                let py = y0 + (jy as i64) - 1;
-                if py < 0 || py >= ifd_h {
-                    continue;
-                }
-                for (ix, &wxv) in wx.iter().enumerate() {
-                    let px = x0 + (ix as i64) - 1;
-                    if px < 0 || px >= ifd_w {
-                        continue;
-                    }
-                    let val = read_px(px, py);
-                    if val.is_finite() {
-                        let w = wxv * wyv;
-                        sum += val * w;
-                        wsum += w;
-                    }
-                }
-            }
-            if wsum.abs() > 1e-6 {
-                sum / wsum
-            } else {
-                f64::NAN
-            }
-        }
+        PointResample::Bilinear => cogzilla_kernel::checked_bilinear(u, v, (ifd_w, ifd_h), read),
+        PointResample::Cubic => cogzilla_kernel::checked_cubic(u, v, (ifd_w, ifd_h), read),
     }
 }
 
@@ -1063,6 +961,15 @@ pub async fn sample_zarr_points_bands(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cubic_falls_back_only_for_missing_contributing_taps() {
+        let sample = |first| eval_stencil_f64(2.0, 0.5, 4, 1, PointResample::Cubic, |x, _| {
+            [first, 0.0, 16.0, 0.0][x as usize]
+        });
+        assert_eq!(sample(0.0), 9.0);
+        assert_eq!(sample(f64::NAN), 8.0);
+    }
 
     #[test]
     fn normalize_batch_coords_rejects_out_of_range_wgs84_with_explicit_epsg4326() {

@@ -297,44 +297,14 @@ impl ElevationSampler for PrefetchedDem {
         }
         let ifd = self.ifds.get(self.ifd_idx)?;
         let (col_f, row_f) = ifd.crs_to_pixel_pt(sx, sy);
-        if !col_f.is_finite() || !row_f.is_finite() {
-            return None;
-        }
-        let u = col_f - 0.5;
-        let v = row_f - 0.5;
-        let fw = ifd.width as f64;
-        let fh = ifd.height as f64;
-        if u < -0.5 || u > fw - 0.5 || v < -0.5 || v > fh - 0.5 {
-            return None;
-        }
-        let x0 = u.floor() as i64;
-        let y0 = v.floor() as i64;
-        let fx = u - (x0 as f64);
-        let fy = v - (y0 as f64);
-        let weights = [
-            (x0, y0, (1.0 - fx) * (1.0 - fy)),
-            (x0 + 1, y0, fx * (1.0 - fy)),
-            (x0, y0 + 1, (1.0 - fx) * fy),
-            (x0 + 1, y0 + 1, fx * fy),
-        ];
-        let mut sum = 0.0f64;
-        let mut wsum = 0.0f64;
-        let mut wtot = 0.0f64;
-        for (px, py, w) in weights {
-            if px >= 0 && px < ifd.width as i64 && py >= 0 && py < ifd.height as i64 {
-                wtot += w;
-                let val = self.read_px(ifd, px, py);
-                if val.is_finite() {
-                    sum += val * w;
-                    wsum += w;
-                }
-            }
-        }
-        if wsum >= 0.5 * wtot && wsum > 1e-6 {
-            Some((sum / wsum) + self.height_offset)
-        } else {
-            None
-        }
+        let value = cogzilla_kernel::checked_bilinear(
+            col_f - 0.5, row_f - 0.5, (ifd.width.into(), ifd.height.into()),
+            |x, y| {
+                let h = self.read_px(ifd, x, y);
+                if h.is_finite() { h } else { f64::NAN }
+            },
+        );
+        value.is_finite().then_some(value + self.height_offset)
     }
 
     #[inline(always)]
