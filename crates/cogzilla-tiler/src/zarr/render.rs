@@ -1206,11 +1206,13 @@ mod tests {
             TemporalSlice {
                 slice_idx: 0,
                 t_val: 0.0,
+                duration_days: 1.0,
                 is_last: false,
             },
             TemporalSlice {
                 slice_idx: 1,
                 t_val: 1.0,
+                duration_days: 1.0,
                 is_last: true,
             },
         ];

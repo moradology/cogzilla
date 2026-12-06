@@ -15,11 +15,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_server::TileEngine;
-use common::{
-    GeoTiffBuilder, TempDir, ZarrV3ArraySpec, fixture_str, get_hdrs, test_engine,
-    write_zarr_v3_array_raw,
-    write_zarr_v3_coord_f64, write_zarr_v3_group,
-};
+use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use common::{GeoTiffBuilder, TempDir, fixture_str, get_hdrs, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
@@ -222,26 +219,17 @@ fn cog_fixture() -> (TempDir, String) {
 fn stac_fixture() -> (TempDir, String) {
     let (temp, fixtures) = temp_fixtures();
     let zarr = fixtures.join("single.zarr");
-    write_zarr_v3_group(&zarr, json!({}));
     let lons: Vec<f64> = (0..8).map(|c| 10.125 + (c as f64) * 0.25).collect();
     let lats: Vec<f64> = (0..8).map(|r| 21.875 - (r as f64) * 0.25).collect();
-    write_zarr_v3_coord_f64(&zarr, "lon", "lon", &lons, None);
-    write_zarr_v3_coord_f64(&zarr, "lat", "lat", &lats, None);
     let raw: Vec<u8> = (0..8)
         .flat_map(|r| (0..8).flat_map(move |c| (r as f32 * 10.0 + c as f32 + 1.0).to_le_bytes()))
         .collect();
-    write_zarr_v3_array_raw(
-        &zarr,
-        &ZarrV3ArraySpec {
-            name: "temp",
-            shape: &[8, 8],
-            dtype: "float32",
-            dims: &["lat", "lon"],
-            fill: json!("NaN"),
-            extra_attrs: None,
-        },
-        &raw,
-    );
+    ZarrFixtureBuilder::v3()
+        .coord_f64("lon", &lons, json!({"_ARRAY_DIMENSIONS": ["lon"]}))
+        .coord_f64("lat", &lats, json!({"_ARRAY_DIMENSIONS": ["lat"]}))
+        .array_meta("temp", &[8, 8], &[8, 8], "float32", &["lat", "lon"], json!("NaN"), json!({"_ARRAY_DIMENSIONS": ["lat", "lon"]}))
+        .chunk("temp", &[0, 0], raw)
+        .write_to_dir(&zarr);
 
     let path = fixtures.join("item.json");
     let item = json!({
@@ -478,39 +466,17 @@ fn zarr_twin_fixture() -> (TempDir, String) {
             (0..w).flat_map(move |gx| (100.0 + (gx as f32) * 3.0 + (gy as f32) * 3.0).to_le_bytes())
         })
         .collect();
-    write_zarr_v3_group(&path, json!({"Conventions": "CF-1.8"}));
-    let spatial_ref = path.join("spatial_ref");
-    fs::create_dir(&spatial_ref).unwrap();
     let wkt = r#"PROJCS["WGS 84 / Pseudo-Mercator",AUTHORITY["EPSG","3857"]]"#;
-    fs::write(
-        spatial_ref.join("zarr.json"),
-        json!({
-            "zarr_format": 3, "node_type": "array", "shape": [], "data_type": "int64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
-            "chunk_key_encoding": {"name": "default"},
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "fill_value": 0,
-            "attributes": {"crs_wkt": wkt, "spatial_ref": wkt}
-        })
-        .to_string(),
-    )
-    .unwrap();
     let xs: Vec<f64> = (0..w).map(|i| mx0 + (i as f64 + 0.5) * dx).collect();
     let ys: Vec<f64> = (0..h).map(|i| my1 - (i as f64 + 0.5) * dy).collect();
-    write_zarr_v3_coord_f64(&path, "x", "x", &xs, Some("m"));
-    write_zarr_v3_coord_f64(&path, "y", "y", &ys, Some("m"));
-    write_zarr_v3_array_raw(
-        &path,
-        &ZarrV3ArraySpec {
-            name: "data",
-            shape: &[h, w],
-            dtype: "float32",
-            dims: &["y", "x"],
-            fill: json!("NaN"),
-            extra_attrs: Some(json!({"grid_mapping": "spatial_ref"})),
-        },
-        &raw,
-    );
+    ZarrFixtureBuilder::v3()
+        .group_attrs(json!({"Conventions": "CF-1.8"}))
+        .array_meta("spatial_ref", &[], &[], "int64", &[], json!(0), json!({"crs_wkt": wkt, "spatial_ref": wkt}))
+        .coord_f64("x", &xs, json!({"_ARRAY_DIMENSIONS": ["x"], "units": "m"}))
+        .coord_f64("y", &ys, json!({"_ARRAY_DIMENSIONS": ["y"], "units": "m"}))
+        .array_meta("data", &[h as u64, w as u64], &[h as u64, w as u64], "float32", &["y", "x"], json!("NaN"), json!({"_ARRAY_DIMENSIONS": ["y", "x"], "grid_mapping": "spatial_ref"}))
+        .chunk("data", &[0, 0], raw)
+        .write_to_dir(&path);
     (temp, path.to_string_lossy().into_owned())
 }
 

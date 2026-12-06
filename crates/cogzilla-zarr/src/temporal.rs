@@ -52,9 +52,6 @@ pub const MAX_THEIL_SEN_SLICES: usize = 256;
 /// Determinant / scaled-pivot conditioning threshold for the $3\times 3$ harmonic normal matrix.
 const HARMONIC_DET_EPS: f64 = 1e-12;
 
-/// Minimum timestamp separation for Theil-Sen pairwise slope evaluation.
-const THEIL_SEN_DT_EPS: f64 = 1e-12;
-
 /// Parse a `temporal_op` query parameter into [`TemporalOp`], returning a [`ZarrError`] on unknown ops.
 pub fn parse_temporal_op(raw: &str) -> Result<TemporalOp, ZarrError> {
     TemporalOp::from_str_opt(raw).ok_or_else(|| ZarrError::InvalidSelection {
@@ -170,6 +167,8 @@ impl TrendUnit {
 pub struct TemporalSlice {
     pub slice_idx: usize,
     pub t_val: f64,
+    /// Duration represented by this sample, in days.
+    pub duration_days: f64,
     pub is_last: bool,
 }
 
@@ -209,46 +208,41 @@ pub fn normalize_temporal_slices(
         }
     }
 
-    let Some(&(last_slice_idx, _)) = slices.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else {
-        return Err(ZarrError::InvalidSelection {
-            detail: "temporal reduction matched zero coordinate slices".into(),
-        });
+    let days_per_unit = cf_time.map_or(1.0, |cf| cf.step_seconds / 86400.0);
+    let scale = match (unit, cf_time) {
+        (TrendUnit::Step, _) => 1.0,
+        (TrendUnit::Day, Some(_)) => days_per_unit,
+        (TrendUnit::Year, Some(cf)) => days_per_unit / cf.calendar.days_per_year(),
+        (_, None) => {
+            return Err(ZarrError::InvalidSelection {
+                detail: "calendar trend unit ('year' or 'day') requires CF time metadata".into(),
+            });
+        }
     };
-
-    let mut out = if unit == TrendUnit::Step {
-        let mut sorted: Vec<(usize, f64)> = slices.to_vec();
-        sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
-        sorted
-            .into_iter()
-            .enumerate()
-            .map(|(rank, (slice_idx, _))| TemporalSlice {
-                slice_idx,
-                t_val: rank as f64,
-                is_last: slice_idx == last_slice_idx,
-            })
-            .collect::<Vec<_>>()
-    } else {
-        let cf = cf_time.ok_or_else(|| ZarrError::InvalidSelection {
-            detail: "calendar trend unit ('year' or 'day') requires CF time metadata".into(),
-        })?;
-        let t_anchor = slices
-            .iter()
-            .map(|&(_, t)| t)
-            .fold(f64::INFINITY, f64::min);
-        let scale = match unit {
-            TrendUnit::Day => cf.step_seconds / 86400.0,
-            TrendUnit::Year => (cf.step_seconds / 86400.0) / cf.calendar.days_per_year(),
-            TrendUnit::Step => 1.0,
+    let mut sorted = slices.to_vec();
+    sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut out = Vec::with_capacity(sorted.len());
+    let mut last_duration_days = 1.0;
+    for (i, &(slice_idx, t)) in sorted.iter().enumerate() {
+        // Interpret CF samples as interval starts. At the last timestamp repeat the
+        // previous nonzero interval. Without spacing, retain the one-day convention.
+        let duration_days = match (cf_time, sorted.get(i + 1)) {
+            (Some(_), Some(&(_, next))) => {
+                let days = (next - t) * days_per_unit;
+                if days > 0.0 {
+                    last_duration_days = days;
+                }
+                days
+            }
+            _ => last_duration_days,
         };
-        slices
-            .iter()
-            .map(|&(slice_idx, t_raw)| TemporalSlice {
-                slice_idx,
-                t_val: (t_raw - t_anchor) * scale,
-                is_last: slice_idx == last_slice_idx,
-            })
-            .collect()
-    };
+        out.push(TemporalSlice {
+            slice_idx,
+            t_val: if unit == TrendUnit::Step { i as f64 } else { (t - sorted[0].1) * scale },
+            duration_days,
+            is_last: i + 1 == sorted.len(),
+        });
+    }
 
     // Sort by physical slice index so chunk streaming visits each time chunk monotonically.
     out.sort_by_key(|s| s.slice_idx);
@@ -365,7 +359,7 @@ fn solve_theil_sen(pts: &[(f64, f64)], slopes: &mut Vec<f64>) -> f64 {
         let (ti, yi) = pts[i];
         for &(tj, yj) in &pts[(i + 1)..] {
             let dt = tj - ti;
-            if dt.abs() > THEIL_SEN_DT_EPS {
+            if ti != tj {
                 let s = (yj - yi) / dt;
                 if s.is_finite() {
                     slopes.push(s);
@@ -387,7 +381,7 @@ fn solve_theil_sen(pts: &[(f64, f64)], slopes: &mut Vec<f64>) -> f64 {
             .iter()
             .copied()
             .fold(f64::NEG_INFINITY, f64::max);
-        0.5 * (lo_val + hi_val)
+        lo_val.midpoint(hi_val)
     }
 }
 
@@ -402,6 +396,8 @@ pub(crate) struct TileTemporalAccumulator {
     threshold: f64,
     omega: f64,
     n: Vec<u32>,
+    // First finite response per pixel for centered moments and harmonic fits.
+    origin_y: Vec<f64>,
     mean_y: Vec<f64>,
     m2_y: Vec<f64>,
     mean_t: Vec<f64>,
@@ -469,6 +465,11 @@ impl TileTemporalAccumulator {
             threshold: params.threshold.unwrap_or(0.0),
             omega: params.harmonic_omega.unwrap_or(2.0 * std::f64::consts::PI),
             n: vec![0; len],
+            origin_y: if need_harmonic || need_trend || need_last_y || need_m2y || op == TemporalOp::Mean {
+                vec![0.0; len]
+            } else {
+                Vec::new()
+            },
             mean_y: if need_mean_y { vec![0.0; len] } else { Vec::new() },
             m2_y: if need_m2y { vec![0.0; len] } else { Vec::new() },
             mean_t: if need_trend { vec![0.0; len] } else { Vec::new() },
@@ -500,34 +501,48 @@ impl TileTemporalAccumulator {
         } else {
             (0.0, 0.0)
         };
-        self.update_pixel_with_trig(idx, y, t_val, cos_wt, sin_wt, is_last);
+        self.update_pixel_with_trig(idx, TemporalSample::Float(y), t_val, (sin_wt, cos_wt), is_last, 1.0);
     }
 
     #[inline(always)]
     pub(crate) fn update_pixel_with_trig(
         &mut self,
         idx: usize,
-        y: f64,
+        sample: TemporalSample,
         t_val: f64,
-        cos_wt: f64,
-        sin_wt: f64,
+        (sin_wt, cos_wt): (f64, f64),
         is_last: bool,
+        duration_days: f64,
     ) {
+        if let TemporalSample::Integer(raw) = sample {
+            let matches = match self.op {
+                TemporalOp::CountAbove => Some(raw > self.threshold.floor() as i128),
+                TemporalOp::CountBelow => Some(raw < self.threshold.ceil() as i128),
+                _ => None,
+            };
+            if let Some(matches) = matches {
+                self.mean_y[idx] += f64::from(matches);
+                self.n[idx] += 1;
+                return;
+            }
+        }
+        let mut y = sample.as_f64();
+        if !y.is_finite() {
+            return;
+        }
+        if !self.origin_y.is_empty() {
+            if self.n[idx] == 0 {
+                self.origin_y[idx] = y;
+            }
+            y -= self.origin_y[idx];
+        }
         if is_last && !self.last_y.is_empty() {
-            self.last_y[idx] = if y.is_finite() { y } else { f64::NAN };
+            self.last_y[idx] = y;
             if !self.last_t.is_empty() {
                 self.last_t[idx] = t_val;
             }
         }
-        if !y.is_finite() {
-            return;
-        }
         match self.op {
-            TemporalOp::Mean => {
-                let n = self.n[idx] + 1;
-                self.n[idx] = n;
-                self.mean_y[idx] += (y - self.mean_y[idx]) / f64::from(n);
-            }
             TemporalOp::Min => {
                 if self.n[idx] == 0 || y < self.mean_y[idx] {
                     self.mean_y[idx] = y;
@@ -540,7 +555,7 @@ impl TileTemporalAccumulator {
                 }
                 self.n[idx] += 1;
             }
-            TemporalOp::Std | TemporalOp::Anomaly | TemporalOp::Zscore => {
+            TemporalOp::Mean | TemporalOp::Std | TemporalOp::Anomaly | TemporalOp::Zscore => {
                 let n = self.n[idx] + 1;
                 self.n[idx] = n;
                 let dy = y - self.mean_y[idx];
@@ -594,7 +609,7 @@ impl TileTemporalAccumulator {
             }
             TemporalOp::DegreeDays => {
                 if y > self.threshold {
-                    self.mean_y[idx] += y - self.threshold;
+                    self.mean_y[idx] += (y - self.threshold) * duration_days;
                 }
                 self.n[idx] += 1;
             }
@@ -609,8 +624,14 @@ impl TileTemporalAccumulator {
                 let idx = r * self.tw + c;
                 let n = self.n[idx];
                 out[idx] = match self.op {
-                    TemporalOp::Mean
-                    | TemporalOp::Min
+                    TemporalOp::Mean => {
+                        if n == 0 {
+                            f64::NAN
+                        } else {
+                            self.origin_y[idx] + self.mean_y[idx]
+                        }
+                    }
+                    TemporalOp::Min
                     | TemporalOp::Max
                     | TemporalOp::CountAbove
                     | TemporalOp::CountBelow
@@ -732,10 +753,26 @@ impl TileTemporalAccumulator {
     }
 }
 
-/// Decode one sample from native-endian Zarr bytes as `f64`, turning any matching nodata into `NaN`.
+/// Keep unscaled 64-bit integers exact through masking and threshold comparisons.
+#[derive(Clone, Copy)]
+pub(crate) enum TemporalSample {
+    Integer(i128),
+    Float(f64),
+}
+
+impl TemporalSample {
+    pub(crate) fn as_f64(self) -> f64 {
+        match self {
+            Self::Integer(n) => n as f64,
+            Self::Float(y) => y,
+        }
+    }
+}
+
+/// Decode one sample from native-endian Zarr bytes, turning any matching nodata into `NaN`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_sample_f64(
+pub(crate) fn decode_temporal_sample(
     bytes: &[u8],
     elem_idx: usize,
     dtype: SampleType,
@@ -745,7 +782,7 @@ pub(crate) fn decode_sample_f64(
     complex_nodata: &[(f64, f64)],
     scale_offset: Option<(f64, f64)>,
     valid_range: crate::reader::ValidRangeFilter,
-) -> f64 {
+) -> TemporalSample {
     let check_f64 = |v: f64| -> f64 {
         if nodata.contains(&v) || valid_range.rejects_f64(v) {
             f64::NAN
@@ -799,7 +836,13 @@ pub(crate) fn decode_sample_f64(
                     .iter()
                     .any(|&nd| crate::reader::exact_i64_from_f64(nd) == Some(raw)),
             };
-            if is_nd || valid_range.rejects_i64(raw) { f64::NAN } else { raw as f64 }
+            if is_nd || valid_range.rejects_i64(raw) {
+                f64::NAN
+            } else if scale_offset.is_none() {
+                return TemporalSample::Integer(i128::from(raw));
+            } else {
+                raw as f64
+            }
         }
         SampleType::Uint64 => {
             let raw = u64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
@@ -809,7 +852,13 @@ pub(crate) fn decode_sample_f64(
                     .iter()
                     .any(|&nd| crate::reader::exact_u64_from_f64(nd) == Some(raw)),
             };
-            if is_nd || valid_range.rejects_u64(raw) { f64::NAN } else { raw as f64 }
+            if is_nd || valid_range.rejects_u64(raw) {
+                f64::NAN
+            } else if scale_offset.is_none() {
+                return TemporalSample::Integer(i128::from(raw));
+            } else {
+                raw as f64
+            }
         }
         SampleType::Float64 => check_f64(f64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx])),
         SampleType::CInt16 => {
@@ -831,18 +880,65 @@ pub(crate) fn decode_sample_f64(
         SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12 => f64::NAN,
     };
     if !raw.is_finite() {
-        return f64::NAN;
+        return TemporalSample::Float(f64::NAN);
     }
-    match scale_offset {
+    TemporalSample::Float(match scale_offset {
         Some((scale, offset)) => raw * scale + offset,
         None => raw,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sel::CfCalendar;
+
+    fn reduce_pixel(op: TemporalOp, samples: &[(f64, f64)]) -> f64 {
+        let mut acc = TileTemporalAccumulator::new(op, 1, 1, 1, 1);
+        for (i, &(t, y)) in samples.iter().enumerate() {
+            acc.update_pixel(0, y, t, i + 1 == samples.len());
+        }
+        let BandData::F64(vals) = acc.finalize().unwrap().data else { unreachable!() };
+        vals[0]
+    }
+
+    #[test]
+    fn large_offset_keeps_centered_moments_and_last_anomaly() {
+        for (op, expected) in [
+            (TemporalOp::TrendSlope, 2.),
+            (TemporalOp::Std, 1.),
+            (TemporalOp::Anomaly, 1.),
+            (TemporalOp::Zscore, 1.),
+        ] {
+            assert_eq!(reduce_pixel(op, &[(0., f64::NAN), (0., 1e16), (1., 1e16 + 2.)]), expected);
+        }
+    }
+
+    #[test]
+    fn constant_harmonic_has_exact_zero_amplitude_and_phase() {
+        let samples = [0., 90., 180., 270.].map(|day| (day / CfCalendar::Days360.days_per_year(), 10.));
+        for op in [TemporalOp::HarmonicAmp, TemporalOp::HarmonicPhase] {
+            assert_eq!(reduce_pixel(op, &samples), 0.);
+        }
+    }
+
+    #[test]
+    fn theil_sen_preserves_microsecond_pairs_and_large_even_medians() {
+        let cf = CfTimeUnits {
+            step_seconds: 1.,
+            ref_days: 0,
+            ref_sec_of_day: 0,
+            ref_fraction: 0.,
+            calendar: CfCalendar::NoLeap,
+        };
+        for (unit, expected) in [(TrendUnit::Day, 86_400_000_000.), (TrendUnit::Year, 31_536_000_000_000.)] {
+            let slices = normalize_temporal_slices(&[(0, 0.), (1, 1e-6)], unit, Some(&cf)).unwrap();
+            let slope = reduce_pixel(TemporalOp::TheilSen, &[(slices[0].t_val, 0.), (slices[1].t_val, 1.)]);
+            assert!((slope / expected - 1.).abs() < 1e-15);
+        }
+        let samples = [0., 1., 2., 3.].map(|i| (i / 8., i * 2f64.powi(1020)));
+        assert_eq!(reduce_pixel(TemporalOp::TheilSen, &samples), 2f64.powi(1023));
+    }
 
     #[test]
     fn welford_recovers_exact_slope_and_anomaly_with_gaps_and_descending_time() {
@@ -853,6 +949,7 @@ mod tests {
             step_seconds: 86400.0,
             ref_days: 0,
             ref_sec_of_day: 0,
+            ref_fraction: 0.0,
             calendar: CfCalendar::Days360,
         };
         // Exact 30-day months on 360_day calendar -> t = 0, 30, 60, ..., slope = +0.25/yr!
@@ -933,6 +1030,7 @@ mod tests {
                 step_seconds: 86400.0,
                 ref_days: 0,
                 ref_sec_of_day: 0,
+                ref_fraction: 0.0,
                 calendar: cal,
             };
             let n_steps = 36usize;
@@ -1056,6 +1154,7 @@ mod tests {
             step_seconds: 86400.0,
             ref_days: 0,
             ref_sec_of_day: 0,
+            ref_fraction: 0.0,
             calendar: CfCalendar::NoLeap,
         };
         assert!(harmonic_angular_freq(TrendUnit::Step, Some(&cf)).is_err());
@@ -1106,7 +1205,7 @@ mod tests {
             } else {
                 clean
             };
-            // Pixel 1: duplicate timestamps (all t = 3.0) -> |dt| <= 1e-12 -> NaN
+            // Pixel 1: duplicate timestamps (all t = 3.0) -> no distinct pairs -> NaN
             let t1 = 3.0;
             // Pixel 2: only 1 valid point -> NaN
             let y2 = if i == 5 { 42.0 } else { f64::NAN };

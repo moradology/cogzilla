@@ -25,10 +25,8 @@ use cogzilla_tiler::pgstac_ops::{
     AssetSpec, PartSize, StatsPlanesParams, WarpPath, burn_polygon_counts,
     compute_feature_stats_planes, nodata_fits, sample_mosaic_points,
 };
-use common::{
-    TempDir, get, get_ok_json, parse_npy, post_json, test_engine, write_stac_item_json,
-    write_zarr_v3_coord_f64, write_zarr_v3_group,
-};
+use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use common::{TempDir, get, get_ok_json, parse_npy, post_json, test_engine, write_stac_item_json};
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
@@ -66,30 +64,16 @@ fn write_u16_fixture_cog(path: &Path) {
 /// Write a Zarr v3 store with a 2x3 `uint32` array `v` covering `[0.0, 0.0, 3.0, 2.0]`,
 /// `fill_value: 7`, and pixel values `[16777217, 7, 0]` in each row.
 fn write_u32_fixture_zarr(root: &Path) {
-    write_zarr_v3_group(root, json!({}));
-    write_zarr_v3_coord_f64(root, "x", "X", &[0.5, 1.5, 2.5], Some("degrees_east"));
-    write_zarr_v3_coord_f64(root, "y", "Y", &[1.5, 0.5], Some("degrees_north"));
-
-    let arr_dir = root.join("v");
-    fs::create_dir_all(arr_dir.join("c/0")).unwrap();
-    let meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [2, 3],
-        "data_type": "uint32",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2, 3] } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": FILE_NODATA,
-        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-        "dimension_names": ["y", "x"],
-        "attributes": { "_FillValue": FILE_NODATA }
-    });
-    fs::write(arr_dir.join("zarr.json"), meta.to_string()).unwrap();
     let raw: Vec<u8> = [HIGH_VAL, FILE_NODATA, ZERO_VAL, HIGH_VAL, FILE_NODATA, ZERO_VAL]
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    fs::write(arr_dir.join("c/0/0"), raw).unwrap();
+    ZarrFixtureBuilder::v3()
+        .coord_f64("x", &[0.5, 1.5, 2.5], json!({ "units": "degrees_east" }))
+        .coord_f64("y", &[1.5, 0.5], json!({ "units": "degrees_north" }))
+        .array_meta("v", &[2, 3], &[2, 3], "uint32", &["y", "x"], json!(FILE_NODATA), json!({ "_FillValue": FILE_NODATA }))
+        .chunk("v", &[0, 0], raw)
+        .write_to_dir(root);
 }
 
 fn parse_point_value(resp: &Value, is_mosaic: bool) -> Option<f64> {
