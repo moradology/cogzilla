@@ -36,11 +36,35 @@ macro_rules! with_pilot_expr_ops {
                     [2.25] => 2.25, 2.25;
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
+            Exp: "exp", [], Unary, AlwaysDouble, true,
+                UnaryFn(f64::exp), Scalar::exp,
+                Specialized(wasm_simd = eval_exp_row_wasm, fallback = f32::exp), 12, "select(exp(a), nan_f32(), is_nan_f32(a))", cases[
+                    [0.0] => 1.0, 1.0;
+                    [1.0] => core::f64::consts::E, core::f32::consts::E;
+                    [-1.0] => 0.367_879_441_171_442_33, 0.367_879_45;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
             Expm1: "expm1", [], Unary, AlwaysDouble, false,
                 UnaryFn(f64::exp_m1), Scalar::exp_m1, Elementwise(f32::exp_m1), 37, "eval_expm1_f32(a)", cases[
                     [0.0] => 0.0, 0.0;
                     [1e-5] => 1.000_005_000_016_666_7e-5, 1.000_005e-5;
                     [1.0] => 1.718_281_828_459_045, 1.718_281_9;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Ln: "log", ["ln"], Unary, AlwaysDouble, true,
+                UnaryFn(f64::ln), eval_ln_scalar,
+                Specialized(wasm_simd = eval_ln_row_wasm, fallback = eval_ln_f32), 9, "select(nan_f32(), log(a), a > 0.0)", cases[
+                    [1.0] => 0.0, 0.0;
+                    [core::f64::consts::E] => 1.0, 1.0;
+                    [-1.0] => 0.0, f32::NAN;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Log10: "log10", [], Unary, AlwaysDouble, true,
+                UnaryFn(f64::log10), eval_log10_scalar,
+                Specialized(wasm_simd = eval_log10_row_wasm, fallback = eval_log10_f32), 8, "select(nan_f32(), log(a) * INV_LN10, a > 0.0)", cases[
+                    [1.0] => 0.0, 0.0;
+                    [100.0] => 2.0, 2.0;
+                    [-1.0] => 0.0, f32::NAN;
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Log1p: "log1p", [], Unary, AlwaysDouble, false,
@@ -49,6 +73,21 @@ macro_rules! with_pilot_expr_ops {
                     [0.25] => 0.223_143_551_314_209_76, 0.223_143_55;
                     [1.0] => core::f64::consts::LN_2, core::f32::consts::LN_2;
                     [-2.0] => 0.0, f32::NAN;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Sin: "sin", [], Unary, AlwaysDouble, true,
+                UnaryFn(f64::sin), Scalar::sin,
+                Specialized(wasm_simd = eval_sin_row_wasm, fallback = f32::sin), 15, "select(nan_f32(), sin(a), is_finite_f32(a))", cases[
+                    [0.0] => 0.0, 0.0;
+                    [core::f64::consts::FRAC_PI_2] => 1.0, 1.0;
+                    [-core::f64::consts::FRAC_PI_2] => -1.0, -1.0;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Cos: "cos", [], Unary, AlwaysDouble, true,
+                UnaryFn(f64::cos), Scalar::cos,
+                Specialized(wasm_simd = eval_cos_row_wasm, fallback = f32::cos), 16, "select(nan_f32(), cos(a), is_finite_f32(a))", cases[
+                    [0.0] => 1.0, 1.0;
+                    [core::f64::consts::PI] => -1.0, -1.0;
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Tan: "tan", [], Unary, AlwaysDouble, true,
@@ -124,7 +163,7 @@ macro_rules! with_pilot_expr_ops {
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             BitAnd: "bitand", [], Binary, JoinOperands, false,
-                BitOp(And), eval_bitand_scalar, Elementwise(eval_bitand_f32), 33, "eval_bitand_f32(a, b)", cases[
+                BitOp(And), eval_bitand_scalar, Elementwise(eval_bitand_f32), 33, "eval_bit_binary_f32(a, b, 0u)", cases[
                     [12.0, 10.0] => 8.0, 8.0;
                     [-1.0, 6.0] => 6.0, 6.0;
                     [-8.0, -3.0] => -8.0, -8.0;
@@ -132,6 +171,49 @@ macro_rules! with_pilot_expr_ops {
                     [2.5, 3.0] => 0.0, 2.0;
                     [f64::INFINITY, 1.0] => 0.0, f32::NAN;
                     [f64::NAN, 1.0] => f64::NAN, f32::NAN;
+                ];
+            BitOr: "bitor", [], Binary, JoinOperands, false,
+                BitOp(Or), eval_bitor_scalar, Elementwise(eval_bitor_f32), 34, "eval_bit_binary_f32(a, b, 1u)", cases[
+                    [12.0, 10.0] => 14.0, 14.0;
+                    [-8.0, 3.0] => -5.0, -5.0;
+                    [f64::INFINITY, 1.0] => 0.0, f32::NAN;
+                    [f64::NAN, 1.0] => f64::NAN, f32::NAN;
+                ];
+            BitXor: "bitxor", [], Binary, JoinOperands, false,
+                BitOp(Xor), eval_bitxor_scalar, Elementwise(eval_bitxor_f32), 47, "eval_bit_binary_f32(a, b, 2u)", cases[
+                    [12.0, 10.0] => 6.0, 6.0;
+                    [-1.0, 5.0] => -6.0, -6.0;
+                    [f64::INFINITY, 1.0] => 0.0, f32::NAN;
+                    [f64::NAN, 1.0] => f64::NAN, f32::NAN;
+                ];
+            BitNotInt: "bitnot", [], Unary, JoinWhole1, false,
+                BitNotInt(), eval_bit_not_int, Elementwise(eval_bit_not_int), 48, "eval_bitnot_f32(a)", cases[
+                    [0.0] => -1.0, -1.0;
+                    [5.0] => -6.0, -6.0;
+                    [-1.0] => 0.0, 0.0;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Shl: "shl", [], Binary, JoinWhole, false,
+                Shift(true), eval_shl, Elementwise(eval_shl), 49, "eval_shift_f32(a, b, true)", cases[
+                    [1.0, 3.0] => 8.0, 8.0;
+                    [5.0, 2.0] => 20.0, 20.0;
+                    // `point_expr` uses 64-bit shifts; tiles use 32-bit shifts.
+                    [1.0, 32.0] => 4_294_967_296.0, 0.0;
+                    [f64::NAN, 1.0] => f64::NAN, f32::NAN;
+                ];
+            Shr: "shr", [], Binary, JoinWhole, false,
+                Shift(false), eval_shr, Elementwise(eval_shr), 50, "eval_shift_f32(a, b, false)", cases[
+                    [20.0, 2.0] => 5.0, 5.0;
+                    [-8.0, 1.0] => -4.0, -4.0;
+                    [8.0, 32.0] => 0.0, 0.0;
+                    [f64::NAN, 1.0] => f64::NAN, f32::NAN;
+                ];
+            Bit: "bit", [], Binary, AlwaysBool, false,
+                Bit(), eval_bit, Elementwise(eval_bit), 51, "eval_bit_f32(a, b)", cases[
+                    [10.0, 1.0] => 1.0, 1.0;
+                    [10.0, 2.0] => 0.0, 0.0;
+                    [10.0, 3.0] => 1.0, 1.0;
+                    [f64::NAN, 0.0] => f64::NAN, f32::NAN;
                 ];
             Arctan2: "arctan2", ["atan2"], Binary, AlwaysDouble, false,
                 BinaryFn(f64::atan2), eval_arctan2_scalar,
@@ -290,72 +372,4 @@ macro_rules! emit_pilot_cases {
 with_pilot_expr_ops!(emit_pilot_cases);
 
 #[cfg(test)]
-mod tests {
-    use super::{PILOT_EXPR_CASES, PilotCase};
-    use crate::expr_vm::ExprProgram;
-    use crate::point_expr::Program;
-
-    /// Tile tolerance: the fast row `atan2` kernels are a few ulps from libm.
-    const TILE_REL: f64 = 4e-6;
-
-    #[test]
-    fn pilot_case_requires_exact_infinity() {
-        assert!(PilotCase::matches(f64::INFINITY, f64::INFINITY, TILE_REL));
-        assert!(!PilotCase::matches(f64::MAX, f64::INFINITY, TILE_REL));
-        assert!(!PilotCase::matches(-f64::MAX, f64::NEG_INFINITY, TILE_REL));
-    }
-
-    /// Every declared case through `point_expr`, the scalar VM, and the row VM under every tile
-    /// spelling. Rows run each case alone (4 SIMD lanes plus a scalar tail) and all cases
-    /// interleaved, so the `wasm32` `simd128` kernel, its exceptional-value fallback, and the
-    /// scalar tail all see every input. CI also runs this on `wasm32` with and without `simd128`.
-    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
-    #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn expr_pilot_declared_cases() {
-        const ALL: usize = 32;
-        for op in PILOT_EXPR_CASES {
-            assert!(!op.cases.is_empty() && op.cases.len() <= ALL, "{}: declare 1..={ALL} cases", op.name);
-            let expr = op.call(op.name);
-            let point = Program::parse(&expr, op.arity).unwrap();
-            for case in op.cases {
-                let got = point.eval(0, case.args);
-                assert!(PilotCase::matches(got, case.point, 1e-15), "point {expr} {:?}: {got} != {}", case.args, case.point);
-            }
-            for spelling in core::iter::once(op.name).chain(op.tile_aliases.iter().copied()) {
-                let expr = op.call(spelling);
-                let prog = ExprProgram::compile(&expr).unwrap();
-                let check = |got: f32, case: &PilotCase, path: &str| {
-                    assert!(
-                        PilotCase::matches(got.into(), case.tile.into(), TILE_REL),
-                        "{path} {expr} {:?}: {got} != {}",
-                        case.args,
-                        case.tile
-                    );
-                };
-                let slot_args = |case: &PilotCase| -> Vec<f32> {
-                    prog.used_bands.iter().map(|&b| case.args[usize::from(b) - 1] as f32).collect()
-                };
-                for case in op.cases {
-                    check(prog.eval(&slot_args(case)), case, "scalar");
-                    let rows: Vec<[f32; 5]> = slot_args(case).into_iter().map(|v| [v; 5]).collect();
-                    let mut out = [0.0f32; 5];
-                    prog.eval_row(&rows, &mut out);
-                    for got in out {
-                        check(got, case, "row");
-                    }
-                }
-                let mut rows = vec![[0.0f32; ALL]; prog.used_bands.len()];
-                for lane in 0..ALL {
-                    for (slot, v) in slot_args(&op.cases[lane % op.cases.len()]).into_iter().enumerate() {
-                        rows[slot][lane] = v;
-                    }
-                }
-                let mut out = [0.0f32; ALL];
-                prog.eval_row(&rows, &mut out);
-                for (lane, got) in out.into_iter().enumerate() {
-                    check(got, &op.cases[lane % op.cases.len()], "interleaved row");
-                }
-            }
-        }
-    }
-}
+mod tests;

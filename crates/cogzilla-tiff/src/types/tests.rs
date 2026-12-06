@@ -1,0 +1,215 @@
+use super::*;
+
+fn sample_ifd(
+    planar_config: PlanarConfig,
+    samples_per_pixel: u16,
+    tile_offsets: Vec<u64>,
+    tile_byte_counts: Vec<u32>,
+) -> IfdMeta {
+    crate::fixture::IfdMetaBuilder::new(512, 512)
+        .tile_size(256, 256)
+        .sample_type(SampleType::Float32)
+        .bands(samples_per_pixel)
+        .planar(planar_config)
+        .compression(Compression::Deflate)
+        .photometric(1)
+        .offsets_and_counts(tile_offsets, tile_byte_counts)
+        .build()
+}
+
+fn index_with_geo_keys(geo_keys: GeoKeys) -> CogIndex {
+    crate::fixture::CogIndexBuilder::from_ifds(Vec::new())
+        .geo_keys(geo_keys)
+        .build()
+}
+
+#[test]
+fn cog_index_epsg_standard_and_user_defined() {
+    let utm = index_with_geo_keys(GeoKeys {
+        model_type: Some(1),
+        projected_cs_type: Some(32610),
+        ..Default::default()
+    });
+    assert_eq!(utm.epsg(), Some(32610));
+
+    let wgs84 = index_with_geo_keys(GeoKeys {
+        model_type: Some(2),
+        geographic_type: Some(4326),
+        ..Default::default()
+    });
+    assert_eq!(wgs84.epsg(), Some(4326));
+
+    // User-defined projected CRS (32767) with base geographic datum (4326) must return None,
+    // NOT Some(32767) and NOT Some(4326).
+    let custom_proj = index_with_geo_keys(GeoKeys {
+        model_type: Some(1),
+        projected_cs_type: Some(32767),
+        geographic_type: Some(4326),
+        ..Default::default()
+    });
+    assert_eq!(custom_proj.epsg(), None);
+
+    // User-defined geographic CRS (32767) must return None.
+    let custom_geog = index_with_geo_keys(GeoKeys {
+        model_type: Some(2),
+        geographic_type: Some(32767),
+        ..Default::default()
+    });
+    assert_eq!(custom_geog.epsg(), None);
+
+    // Projected model with omitted projected_cs_type must not fall back to base geographic_type.
+    let omitted_pcs = index_with_geo_keys(GeoKeys {
+        model_type: Some(1),
+        projected_cs_type: None,
+        geographic_type: Some(4326),
+        ..Default::default()
+    });
+    assert_eq!(omitted_pcs.epsg(), None);
+
+    // Zero / empty GeoKeys return None.
+    let zero_pcs = index_with_geo_keys(GeoKeys {
+        projected_cs_type: Some(0),
+        ..Default::default()
+    });
+    assert_eq!(zero_pcs.epsg(), None);
+    assert_eq!(index_with_geo_keys(GeoKeys::default()).epsg(), None);
+}
+
+#[test]
+fn ifd_tile_distinguishes_data_sparse_and_out_of_range() {
+    // 2x2 tile grid, Chunky 3-band: tile (1, 0) is sparse (byte_count == 0).
+    let chunky = sample_ifd(
+        PlanarConfig::Chunky,
+        3,
+        vec![100, 0, 300, 500],
+        vec![128, 0, 200, 256],
+    );
+    assert_eq!(
+        chunky.tile(0, 0, 0).unwrap(),
+        TileLocation::Data { offset: 100, len: 128 }
+    );
+    assert_eq!(
+        chunky.tile(0, 0, 2).unwrap(),
+        TileLocation::Data { offset: 100, len: 128 }
+    );
+    assert_eq!(chunky.tile(1, 0, 0).unwrap(), TileLocation::Sparse);
+    assert!(matches!(
+        chunky.tile(2, 0, 0),
+        Err(TiffError::TileOutOfRange { tx: 2, ty: 0, band: 0, .. })
+    ));
+    assert!(matches!(
+        chunky.tile(0, 2, 0),
+        Err(TiffError::TileOutOfRange { tx: 0, ty: 2, band: 0, .. })
+    ));
+    assert!(matches!(
+        chunky.tile(0, 0, 3),
+        Err(TiffError::TileOutOfRange { tx: 0, ty: 0, band: 3, .. })
+    ));
+
+    // 2x2 tile grid, Planar 2-band: band 1 tile (0, 0) is sparse, band 1 tile (1, 1) has data.
+    let planar = sample_ifd(
+        PlanarConfig::Planar,
+        2,
+        vec![10, 20, 30, 40, 0, 60, 70, 80],
+        vec![11, 22, 33, 44, 0, 66, 77, 88],
+    );
+    assert_eq!(
+        planar.tile(1, 0, 0).unwrap(),
+        TileLocation::Data { offset: 20, len: 22 }
+    );
+    assert_eq!(planar.tile(0, 0, 1).unwrap(), TileLocation::Sparse);
+    assert_eq!(
+        planar.tile(1, 1, 1).unwrap(),
+        TileLocation::Data { offset: 80, len: 88 }
+    );
+    assert!(matches!(
+        planar.tile(0, 0, 2),
+        Err(TiffError::TileOutOfRange { band: 2, bands: 2, .. })
+    ));
+}
+
+#[test]
+fn tiff_error_kind_classifies_every_variant() {
+    let cases: &[(TiffError, ErrorKind)] = &[
+        (
+            TiffError::NeedMoreBytes {
+                required: 128,
+                available: 64,
+            },
+            ErrorKind::Corrupt,
+        ),
+        (
+            TiffError::NeedRange {
+                offset: 1024,
+                end: 2048,
+            },
+            ErrorKind::Corrupt,
+        ),
+        (TiffError::InvalidHeader, ErrorKind::Corrupt),
+        (
+            TiffError::UnsupportedSampleFormat { format: 9, bits: 32 },
+            ErrorKind::Unsupported,
+        ),
+        (
+            TiffError::UnsupportedCompression(999),
+            ErrorKind::Unsupported,
+        ),
+        (TiffError::UnsupportedPredictor(99), ErrorKind::Unsupported),
+        (
+            TiffError::UnsupportedPredictorForSampleType {
+                predictor: 3,
+                predictor_name: "FloatingPoint",
+                sample_type: "uint8",
+            },
+            ErrorKind::Unsupported,
+        ),
+        (
+            TiffError::UnsupportedPhotometric {
+                code: 8,
+                name: "CIELab",
+            },
+            ErrorKind::Unsupported,
+        ),
+        (TiffError::NotTiled, ErrorKind::Unsupported),
+        (TiffError::MissingGeoTransform, ErrorKind::Unsupported),
+        (
+            TiffError::UnsupportedGcpGeoreferencing(4),
+            ErrorKind::Unsupported,
+        ),
+        (TiffError::Corrupt("IFD cycle"), ErrorKind::Corrupt),
+        (
+            TiffError::TileOutOfRange {
+                tx: 4,
+                ty: 0,
+                band: 0,
+                tiles_across: 4,
+                tiles_down: 4,
+                bands: 1,
+            },
+            ErrorKind::OutOfBounds,
+        ),
+        (
+            TiffError::Codec(cogzilla_codec::CodecError::Unsupported(
+                "jxl disabled".into(),
+            )),
+            ErrorKind::Unsupported,
+        ),
+        (
+            TiffError::Codec(cogzilla_codec::CodecError::OutputLimitExceeded {
+                limit: 4096,
+            }),
+            ErrorKind::LimitExceeded,
+        ),
+        (
+            TiffError::Codec(cogzilla_codec::CodecError::Lzw("bad table")),
+            ErrorKind::Corrupt,
+        ),
+    ];
+
+    for (err, expected) in cases {
+        assert_eq!(err.kind(), *expected, "unexpected kind for {err:?}");
+    }
+    // Crate-root re-export matches types::ErrorKind.
+    let root_kind: crate::ErrorKind = ErrorKind::OutOfBounds;
+    assert_eq!(root_kind, ErrorKind::OutOfBounds);
+}

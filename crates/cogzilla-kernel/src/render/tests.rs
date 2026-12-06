@@ -2149,3 +2149,49 @@ fn numeric_rgb_encodes_chw_width_header_and_wide_samples() {
         }
     }
 }
+
+#[test]
+fn scaled_point_interpolation_matches_checked_taps() {
+    for dirty in [false, true] {
+        let mut band = f32_band(8, 8, 0.0, 96.0, |x, y| {
+            if dirty && x == 3 && y == 4 { f32::NAN } else { (x * x + y * 5) as f32 }
+        });
+        band.stats.no_nodata = !dirty;
+        let blocks = [Some(&band)];
+        for (scale, offset, safe) in [(-0.37, 9.25, true), (f32::MAX, 1.0, false), (f32::NAN, 0.0, false)] {
+            let src = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &blocks)
+                .with_scale_offset(scale, offset);
+            assert_eq!(src.is_clean_inbounds(2, 5, 2, 5), safe && !dirty);
+            assert_eq!(src.interior_4x4_f32(3, 4).is_some(), safe && !dirty);
+            for yi in -2..=30 {
+                for xi in -2..=30 {
+                    let (u, v) = (xi as f32 * 0.25, yi as f32 * 0.25);
+                    let p = stencil::PointStencil::for_band(&src, u, v).unwrap();
+                    let read = |x, y| src.sample_checked(x as i32, y as i32);
+                    for (got, expected) in [
+                        (sample_bilinear::<false>(&src, u, v), p.bilinear(read)),
+                        (sample_cubic(&src, u, v), p.cubic(read)),
+                    ] {
+                        assert!(got == expected || (got.is_nan() && expected.is_nan())
+                            || (got - expected).abs() <= 1e-5, "({u}, {v}): {got} vs {expected}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scaled_partial_grid_keeps_checked_weights_at_the_block_edge() {
+    let band = f32_band(4, 4, 2.0, 2.0, |_, _| 2.0);
+    let blocks = [Some(&band)];
+    let src = BandSource::new(8, 4, 4, 4, 1, 0, 1, 1, &blocks).with_scale_offset(-3.0, 20.0);
+    assert!(src.is_clean_inbounds(4, 7, 0, 3));
+    assert!(!src.is_clean_inbounds(3, 4, 0, 3));
+    for u in [3.25, 3.5, 3.75] {
+        let expected = if u < 3.5 { f32::NAN } else { 14.0 };
+        for value in [sample_bilinear::<false>(&src, u, 1.5), sample_cubic(&src, u, 1.5)] {
+            assert!(value == expected || (value.is_nan() && expected.is_nan()));
+        }
+    }
+}

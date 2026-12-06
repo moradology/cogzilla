@@ -80,8 +80,7 @@ pub(crate) enum ParamSurface {
     /// pgSTAC TileJSON, map, and WMTS documents, which check render parameters before answering.
     #[cfg(feature = "pgstac")]
     PgRenderCheck,
-    /// pgSTAC item routes other than the point and `POST /statistics`: strict like titiler-pgstac
-    /// for `.npy`, `.tif`, and per-asset options, lenient for other renders (#2300).
+    /// Item metadata routes served by the STAC handlers.
     #[cfg(feature = "pgstac")]
     PgItem,
 }
@@ -114,7 +113,7 @@ impl ParamSurface {
             #[cfg(feature = "pgstac")]
             Self::PgRenderCheck => format!("Resampling method (lowercase; default '{default}')"),
             #[cfg(feature = "pgstac")]
-            Self::PgItem => format!("Resampling method (default '{default}'). PNG, JPEG, and WebP renders without per-asset options accept all listed values (case-insensitive); .npy, .tif, and per-asset-option renders accept only lowercase nearest, bilinear, cubic, cubic_spline, lanczos, average, mode, gauss, and rms"),
+            Self::PgItem => format!("Resampling method (case-insensitive; default '{default}')"),
         };
         let names: Vec<&str> = RESAMPLE_NAMES.iter().filter(|r| self.accepts(r)).map(|r| r.name).collect();
         let schema = if self == Self::Vector {
@@ -149,7 +148,7 @@ impl ParamSurface {
             ),
             #[cfg(feature = "pgstac")]
             Self::PgItem => (
-                "Repeatable numeric min,max rescale range(s) (semicolon-separated groups also accepted). PNG, JPEG, and WebP renders without per-asset options also accept percentile stretches ('auto', p<lo>,p<hi>).",
+                "Repeatable numeric min,max rescale range(s) (semicolon-separated groups also accepted). Also accepts percentile stretches ('auto', p<lo>,p<hi>).",
                 json!({
                     "single_range": { "summary": "Single numeric range", "value": ["0,10"] },
                     "repeated_ranges": { "summary": "Repeated numeric ranges (one per RGB band)", "value": ["0,10", "20,30", "40,50"] },

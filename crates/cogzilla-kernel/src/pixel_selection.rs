@@ -181,6 +181,9 @@ pub trait Sample: Copy + PartialOrd {
     fn from_f64(v: f64) -> Self;
     fn total_order(a: &Self, b: &Self) -> std::cmp::Ordering;
     fn add(self, other: Self) -> Self;
+    fn distance_from_midpoint(self, lo: Self, hi: Self) -> f64 {
+        self.to_f64() - lo.to_f64().midpoint(hi.to_f64())
+    }
 }
 
 macro_rules! sample {
@@ -212,6 +215,43 @@ macro_rules! sample {
 }
 sample!(f32);
 sample!(f64);
+
+// Typed NPY selections use None for a missing sample. Values go through f64 only
+// for operations that compute a score or a statistic.
+macro_rules! integer_sample {
+    ($t:ty) => {
+        impl Sample for Option<$t> {
+            const NAN: Self = None;
+            const ZERO: Self = Some(0);
+            const ONE: Self = Some(1);
+            fn is_nan(self) -> bool {
+                self.is_none()
+            }
+            fn is_finite(self) -> bool {
+                self.is_some()
+            }
+            fn to_f64(self) -> f64 {
+                self.map_or(f64::NAN, |v| v as f64)
+            }
+            fn from_f64(v: f64) -> Self {
+                v.is_finite().then_some(v as $t)
+            }
+            fn total_order(a: &Self, b: &Self) -> std::cmp::Ordering {
+                a.cmp(b)
+            }
+            fn add(self, other: Self) -> Self {
+                Some(self?.saturating_add(other?))
+            }
+            fn distance_from_midpoint(self, lo: Self, hi: Self) -> f64 {
+                // Center exact integers before converting the distance for the medoid score.
+                let (Some(v), Some(lo), Some(hi)) = (self, lo, hi) else { return f64::NAN };
+                (2 * i128::from(v) - i128::from(lo) - i128::from(hi)) as f64 * 0.5
+            }
+        }
+    };
+}
+integer_sample!(i64);
+integer_sample!(u64);
 
 /// Band-major values, NaN where no scene had one.
 #[derive(Debug, Clone, PartialEq)]
@@ -506,7 +546,7 @@ impl<T: Sample> Fold<T> {
                         Selection::Lowest => v < *kept,
                         _ => false,
                     };
-                    if kept.is_nan() || beyond {
+                    if kept.is_nan() || (!v.is_nan() && beyond) {
                         *kept = v;
                     }
                 }
@@ -707,6 +747,34 @@ impl<T: Sample> Fold<T> {
                 }
             }
         }
+    }
+
+    /// Add a bbox scene, claiming whole pixels for First. Returns true if later scenes
+    /// can no longer contribute. The input is band-major with one sample per band and pixel.
+    pub fn add_pixels(&mut self, scene: &[T], integer: bool) -> bool {
+        if scene.len() != self.bands * self.pixels {
+            return false;
+        }
+        let (Selection::First, State::Kept(kept)) = (self.method, &mut self.state) else {
+            self.add(scene.iter().copied(), integer);
+            return false;
+        };
+        self.scenes += 1;
+        let mut complete = true;
+        for i in 0..self.pixels {
+            let indices = (i..kept.len()).step_by(self.pixels);
+            if indices.clone().any(|at| !kept[at].is_nan()) {
+                continue;
+            }
+            if indices.clone().any(|at| !scene[at].is_nan()) {
+                for at in indices {
+                    kept[at] = scene[at];
+                }
+            } else {
+                complete = false;
+            }
+        }
+        complete
     }
 
     /// Whether nothing a later scene holds could change the result: with `first`, once
@@ -942,9 +1010,14 @@ fn medoid_cpu<T: Sample>(all: &[Vec<T>], bands: usize, pixels: usize) -> Vec<T> 
                 let off = b * pixels + px;
                 col.clear();
                 col.extend(valid_scenes.iter().map(|&s| all[s][off]));
-                let med = quantile_linear(&mut col, 0.5);
+                let (_, &mut lo, right) = col.select_nth_unstable_by((k - 1) / 2, T::total_order);
+                let hi = if k.is_multiple_of(2) {
+                    right.iter().copied().min_by(T::total_order).unwrap_or(lo)
+                } else {
+                    lo
+                };
                 for (j, &s) in valid_scenes.iter().enumerate() {
-                    let d = all[s][off].to_f64() - med;
+                    let d = all[s][off].distance_from_midpoint(lo, hi);
                     dists[j] += d * d;
                 }
             }
@@ -966,564 +1039,4 @@ fn medoid_cpu<T: Sample>(all: &[Vec<T>], bands: usize, pixels: usize) -> Vec<T> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const N: f32 = f32::NAN;
-
-    /// `method` over `scenes`, taken in order.
-    fn select(method: Selection, scenes: &[Vec<u8>], bands: usize, pixels: usize, integer: bool) -> Option<Selected> {
-        let mut fold = Fold::try_new(method, bands, pixels, None).expect("valid fold");
-        scenes.iter().for_each(|s| fold.add_le_bytes(s, integer));
-        fold.finish()
-    }
-
-    fn scene(values: &[f32]) -> Vec<u8> {
-        values.iter().flat_map(|v| v.to_le_bytes()).collect()
-    }
-
-    /// Compare allowing for NaN, which is equal to nothing.
-    fn same(a: &[f32], b: &[f32]) -> bool {
-        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x.is_nan() && y.is_nan()) || x == y)
-    }
-
-    /// One band, four pixels, three scenes. The expected values are numpy's for
-    /// `numpy.ma.masked_invalid([[3, nan, 7, nan], [5, 2, nan, nan], [4, 9, 8, nan]])`.
-    fn three() -> Vec<Vec<u8>> {
-        vec![scene(&[3.0, N, 7.0, N]), scene(&[5.0, 2.0, N, N]), scene(&[4.0, 9.0, 8.0, N])]
-    }
-
-    #[test]
-    fn names_are_titilers() {
-        for (name, method) in [
-            ("highest", Selection::Highest),
-            ("lowest", Selection::Lowest),
-            ("mean", Selection::Mean),
-            ("median", Selection::Median),
-            ("p50", Selection::Median),
-            ("percentile_50", Selection::Median),
-            ("p10", Selection::Percentile(10)),
-            ("p20", Selection::Percentile(20)),
-            ("p25", Selection::Percentile(25)),
-            ("p75", Selection::Percentile(75)),
-            ("p90", Selection::Percentile(90)),
-            ("percentile_25", Selection::Percentile(25)),
-            ("iqr", Selection::Iqr),
-            ("medoid", Selection::Medoid),
-            ("quality_high", Selection::QualityHigh),
-            ("qualityhigh", Selection::QualityHigh),
-            ("quality_low", Selection::QualityLow),
-            ("qualitylow", Selection::QualityLow),
-            ("stdev", Selection::Stdev),
-            ("count", Selection::Count),
-        ] {
-            assert_eq!(Selection::parse(name), Some(method));
-        }
-        assert_eq!(Selection::parse("first"), Some(Selection::First));
-        assert_eq!(Selection::parse("lastbandlow"), Some(Selection::LastBandLow));
-        assert_eq!(Selection::parse("lastbandhigh"), Some(Selection::LastBandHigh));
-        for name in ["sum", "Highest", "", "p0", "p100", "percentile_0", "percentile_100"] {
-            assert_eq!(Selection::parse(name), None, "{name}");
-        }
-    }
-
-    #[test]
-    fn highest_and_lowest_ignore_missing_values() {
-        let got = select(Selection::Highest, &three(), 1, 4, true).unwrap();
-        assert!(same(&got.values, &[5.0, 9.0, 8.0, N]), "{got:?}");
-        let got = select(Selection::Lowest, &three(), 1, 4, true).unwrap();
-        assert!(same(&got.values, &[3.0, 2.0, 7.0, N]), "{got:?}");
-    }
-
-    #[test]
-    fn mean_and_median_are_cast_back_for_whole_numbers() {
-        // Means 4, 5.5, 7.5; medians 4, 5.5, 7.5.
-        let got = select(Selection::Mean, &three(), 1, 4, true).unwrap();
-        assert!(same(&got.values, &[4.0, 5.0, 7.0, N]), "{got:?}");
-        let got = select(Selection::Mean, &three(), 1, 4, false).unwrap();
-        assert!(same(&got.values, &[4.0, 5.5, 7.5, N]), "{got:?}");
-        let got = select(Selection::Median, &three(), 1, 4, true).unwrap();
-        assert!(same(&got.values, &[4.0, 5.0, 7.0, N]), "{got:?}");
-        let got = select(Selection::Median, &three(), 1, 4, false).unwrap();
-        assert!(same(&got.values, &[4.0, 5.5, 7.5, N]), "{got:?}");
-        // Toward zero, not down: the mean of -3 and -4 is -3.5 and casts to -3.
-        let got = select(Selection::Mean, &[scene(&[-3.0]), scene(&[-4.0])], 1, 1, true).unwrap();
-        assert_eq!(got.values, [-3.0]);
-    }
-
-    #[test]
-    fn stdev_is_the_population_figure_and_is_never_cast() {
-        let got = select(Selection::Stdev, &three(), 1, 4, true).unwrap();
-        // std([3, 5, 4]) = 0.8165, std([2, 9]) = 3.5, std([7, 8]) = 0.5.
-        assert!((got.values[0] - 0.816_496_6).abs() < 1e-6, "{got:?}");
-        assert_eq!(&got.values[1..3], [3.5, 0.5]);
-        assert!(got.values[3].is_nan());
-        // One value has no spread.
-        let got = select(Selection::Stdev, &[scene(&[41.0])], 1, 1, true).unwrap();
-        assert_eq!(got.values, [0.0]);
-        // A small spread around a large value is kept.
-        let mut fold = Fold::<f64>::try_new(Selection::Stdev, 1, 1, None).expect("valid fold");
-        let base = 2.0_f64.powi(52);
-        fold.add([base + 1.0].into_iter(), false);
-        fold.add([base + 2.0].into_iter(), false);
-        assert_eq!(fold.finish().unwrap().values, [0.5]);
-    }
-
-    #[test]
-    fn count_is_one_band_valid_everywhere() {
-        let got = select(Selection::Count, &three(), 1, 4, true).unwrap();
-        assert_eq!(got, Selected { bands: 1, values: vec![3.0, 2.0, 2.0, 0.0] });
-        // Of several bands, the first's counts.
-        let two_bands = [scene(&[1.0, N, N, N]), scene(&[1.0, 1.0, N, 1.0])];
-        let got = select(Selection::Count, &two_bands, 2, 2, true).unwrap();
-        assert_eq!(got, Selected { bands: 1, values: vec![2.0, 1.0] });
-    }
-
-    #[test]
-    fn each_band_is_decided_on_its_own() {
-        // Two bands of two pixels: band one is higher in the first scene, band two in the second.
-        let scenes = [scene(&[9.0, 9.0, 1.0, 1.0]), scene(&[2.0, N, 8.0, 8.0])];
-        let got = select(Selection::Highest, &scenes, 2, 2, true).unwrap();
-        assert_eq!(got, Selected { bands: 2, values: vec![9.0, 9.0, 8.0, 8.0] });
-    }
-
-    #[test]
-    fn no_scenes_is_no_picture() {
-        assert_eq!(select(Selection::Mean, &[], 1, 4, true), None);
-        assert_eq!(select(Selection::Count, &[], 1, 4, true), None);
-    }
-
-    #[test]
-    fn first_keeps_the_first_value_and_knows_when_it_is_done() {
-        let mut fold = Fold::<f32>::try_new(Selection::First, 1, 4, None).expect("valid fold");
-        assert!(!fold.is_done());
-        fold.add_le_bytes(&scene(&[3.0, N, 7.0, N]), true);
-        assert!(!fold.is_done());
-        fold.add_le_bytes(&scene(&[5.0, 2.0, N, N]), true);
-        assert!(!fold.is_done());
-        fold.add_le_bytes(&scene(&[4.0, 9.0, 8.0, 1.0]), true);
-        assert!(fold.is_done());
-        assert_eq!(fold.finish().unwrap(), Selected { bands: 1, values: vec![3.0, 2.0, 7.0, 1.0] });
-        // The other methods are never done before the scenes are.
-        let mut fold = Fold::<f32>::try_new(Selection::Highest, 1, 1, None).expect("valid fold");
-        fold.add_le_bytes(&scene(&[3.0]), true);
-        assert!(!fold.is_done());
-    }
-
-    #[test]
-    fn the_last_band_decides_and_is_left_out() {
-        // Two bands of three pixels: values, then the band that decides.
-        let scenes = [
-            scene(&[10.0, 20.0, N, /* decides */ 5.0, 5.0, N]),
-            scene(&[11.0, 21.0, 31.0, /* decides */ 9.0, 1.0, 4.0]),
-            scene(&[N, 22.0, 32.0, /* decides */ 99.0, 3.0, 2.0]),
-        ];
-        let got = select(Selection::LastBandHigh, &scenes, 2, 3, true).unwrap();
-        // Pixel one: 9 beats 5; 99 would beat 9, but that scene has no value there.
-        assert_eq!(got, Selected { bands: 1, values: vec![11.0, 20.0, 31.0] });
-        let got = select(Selection::LastBandLow, &scenes, 2, 3, true).unwrap();
-        // Pixel three: nothing kept, so the first value there; then 2 is below 4.
-        assert_eq!(got, Selected { bands: 1, values: vec![10.0, 21.0, 32.0] });
-    }
-
-    #[test]
-    fn statistics_are_worked_out_in_double_precision() {
-        let scenes = [vec![0.1f64, f64::NAN, 3.0], vec![0.2, 5.0, 4.0], vec![0.4, 7.0, f64::NAN]];
-        let run = |method, integer| {
-            let mut fold = Fold::<f64>::try_new(method, 1, 3, None).expect("valid fold");
-            scenes.iter().for_each(|s| fold.add(s.iter().copied(), integer));
-            fold.finish().unwrap().values
-        };
-        assert_eq!(run(Selection::Mean, false), [(0.1 + 0.2 + 0.4) / 3.0, 6.0, 3.5]);
-        assert_eq!(run(Selection::Median, false), [0.2, 6.0, 3.5]);
-        assert_eq!(run(Selection::Median, true), [0.0, 6.0, 3.0]);
-        assert_eq!(run(Selection::Highest, false), [0.4, 7.0, 4.0]);
-        assert_eq!(run(Selection::Count, false), [3.0, 2.0, 2.0]);
-    }
-
-    #[test]
-    fn what_a_method_works_in_is_known_beforehand() {
-        let px = 1000;
-        assert_eq!(Fold::<f32>::working_bytes(Selection::First, 3, px), 3 * px * 4);
-        assert_eq!(Fold::<f64>::working_bytes(Selection::Highest, 3, px), 3 * px * 8);
-        assert_eq!(Fold::<f32>::working_bytes(Selection::Mean, 3, px), 3 * px * 12);
-        assert_eq!(Fold::<f32>::working_bytes(Selection::Stdev, 3, px), 3 * px * 28);
-        assert_eq!(Fold::<f32>::working_bytes(Selection::Count, 3, px), px * 4);
-        assert_eq!(Fold::<f32>::working_bytes(Selection::Median, 3, px), 0);
-    }
-
-    #[test]
-    fn stdev_returns_nan_for_non_finite_inputs_regardless_of_scene_order() {
-        for scenes in [
-            vec![vec![2.0f32], vec![f32::INFINITY]],
-            vec![vec![f32::INFINITY], vec![2.0f32]],
-            vec![vec![f32::INFINITY]],
-            vec![vec![f32::NEG_INFINITY], vec![2.0f32]],
-        ] {
-            let mut fold = Fold::<f32>::try_new(Selection::Stdev, 1, 1, None).expect("valid fold");
-            for s in &scenes {
-                fold.add(s.iter().copied(), false);
-            }
-            let out = fold.finish().unwrap();
-            assert!(
-                out.values[0].is_nan(),
-                "expected NaN stdev for {scenes:?}, got {:?}",
-                out.values[0]
-            );
-        }
-    }
-
-    #[test]
-    fn only_median_percentile_and_iqr_hold_scenes() {
-        for method in [Selection::Median, Selection::Percentile(25), Selection::Iqr, Selection::Medoid] {
-            assert_eq!(Fold::<f32>::held_bytes(method, 10, 3, 256 * 256), 10 * 3 * 65536 * 4);
-            assert_eq!(Fold::<f64>::held_bytes(method, 10, 3, 256 * 256), 10 * 3 * 65536 * 8);
-            assert_eq!(Fold::<f32>::working_bytes(method, 3, 1000), 0);
-        }
-        for method in [
-            Selection::Highest,
-            Selection::Lowest,
-            Selection::Mean,
-            Selection::Stdev,
-            Selection::Count,
-            Selection::QualityHigh,
-            Selection::QualityLow,
-        ] {
-            assert_eq!(Fold::<f32>::held_bytes(method, 10_000, 3, 512 * 512), 0);
-        }
-        assert_eq!(
-            Fold::<f32>::working_bytes(Selection::QualityHigh, 3, 1000),
-            3 * 1000 * 4 + 1000 * 8
-        );
-        let err = Fold::<f32>::check_held_limit(
-            Selection::Percentile(25),
-            100,
-            3,
-            256 * 256,
-            64 * 1024 * 1024,
-            "tile_size",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("pixel_selection=p25 exceeds memory budget (64 MiB limit)"), "{err}");
-    }
-
-    #[test]
-    fn selection_gpu_mapping_covers_all_wire_codes_and_excludes_lastband() {
-        use cogzilla_raster::GpuPixelSelection;
-
-        let all_api = [
-            Selection::First,
-            Selection::Highest,
-            Selection::Lowest,
-            Selection::Mean,
-            Selection::Median,
-            Selection::Stdev,
-            Selection::Count,
-            Selection::Percentile(25),
-            Selection::Iqr,
-            Selection::Medoid,
-            Selection::LastBandLow,
-            Selection::LastBandHigh,
-            Selection::QualityHigh,
-            Selection::QualityLow,
-        ];
-        let gpu_mapped: Vec<GpuPixelSelection> = all_api.iter().filter_map(|m| m.gpu()).collect();
-        assert_eq!(
-            gpu_mapped.as_slice(),
-            &GpuPixelSelection::ALL,
-            "Selection::gpu() must map 1-to-1 onto GpuPixelSelection::ALL in wire-code order"
-        );
-        assert!(Selection::LastBandLow.gpu().is_none());
-        assert!(Selection::LastBandHigh.gpu().is_none());
-        assert!(Selection::QualityHigh.gpu().is_none());
-        assert!(Selection::QualityLow.gpu().is_none());
-        assert_eq!(Selection::Percentile(20).gpu(), Some(GpuPixelSelection::Percentile(20)));
-        assert_eq!(Selection::Iqr.gpu(), Some(GpuPixelSelection::Iqr));
-        assert_eq!(Selection::Medoid.gpu(), Some(GpuPixelSelection::Medoid));
-    }
-
-    #[test]
-    fn percentiles_and_iqr_resist_clouds_and_preserve_numpy_type7() {
-        // 10 scenes at pixel 0: 2 cloud shadows (120, 140), 4 clear vegetation (1400, 1450, 1500, 1550),
-        // 4 dense clouds (9200, 9400, 9600, 9800). Plus pixel 1 all-NaN, pixel 2 singleton [42.0].
-        let stack = [120.0f32, 9600.0, 1450.0, 9400.0, 140.0, 1550.0, 9800.0, 1500.0, 9200.0, 1400.0];
-        let scenes: Vec<Vec<u8>> = stack
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| scene(&[v, N, if i == 3 { 42.0 } else { N }]))
-            .collect();
-
-        // Sorted finite values at px 0: [120, 140, 1400, 1450, 1500, 1550, 9200, 9400, 9600, 9800] (n = 10)
-        // idx(0.25) = 2.25 -> 1400 + 0.25*(1450 - 1400) = 1412.5
-        // idx(0.50) = 4.5  -> (1500 + 1550)/2 = 1525.0
-        // idx(0.75) = 6.75 -> 9200 + 0.75*(9400 - 9200) = 9350.0
-        // mean = 4361.0 (heavily cloud-contaminated!), p25 rejects the 4 clouds cleanly.
-        let p25 = select(Selection::Percentile(25), &scenes, 1, 3, false).unwrap();
-        assert!((p25.values[0] - 1412.5).abs() < 1e-4, "{p25:?}");
-        assert!(p25.values[1].is_nan());
-        assert_eq!(p25.values[2], 42.0);
-
-        let p25_int = select(Selection::Percentile(25), &scenes, 1, 3, true).unwrap();
-        assert_eq!(p25_int.values[0], 1412.0);
-
-        let p50 = select(Selection::Percentile(50), &scenes, 1, 3, false).unwrap();
-        let med = select(Selection::Median, &scenes, 1, 3, false).unwrap();
-        assert!(same(&p50.values, &med.values));
-        assert!((med.values[0] - 1525.0).abs() < 1e-4);
-
-        let iqr = select(Selection::Iqr, &scenes, 1, 3, true).unwrap();
-        // IQR is never truncated on integer inputs and equals 0.0 when k=1 valid observation.
-        assert!((iqr.values[0] - (9350.0 - 1412.5)).abs() < 1e-3, "{iqr:?}");
-        assert!(iqr.values[1].is_nan());
-        assert_eq!(iqr.values[2], 0.0);
-    }
-
-    #[test]
-    fn iqr_on_integers_stays_float_and_ignores_non_finite() {
-        let scenes = [
-            scene(&[1.0]),
-            scene(&[2.0]),
-            scene(&[f32::INFINITY]),
-            scene(&[3.0]),
-            scene(&[f32::NEG_INFINITY]),
-            scene(&[4.0]),
-        ];
-        // Finite sorted [1, 2, 3, 4]: Q3=3.25, Q1=1.75 => IQR=1.5 (not integer truncated to 1.0).
-        let got = select(Selection::Iqr, &scenes, 1, 1, true).unwrap();
-        assert!((got.values[0] - 1.5).abs() < 1e-6, "{got:?}");
-
-        // GPU eligibility: integers block Median/Percentile (truncation), allow Iqr (always float).
-        let mut fold_med = Fold::<f32>::try_new(Selection::Median, 1, 1, None).expect("valid fold");
-        let mut fold_iqr = Fold::<f32>::try_new(Selection::Iqr, 1, 1, None).expect("valid fold");
-        for s in [&scene(&[1.0]), &scene(&[2.0]), &scene(&[3.0])] {
-            fold_med.add_le_bytes(s, true);
-            fold_iqr.add_le_bytes(s, true);
-        }
-        assert!(fold_med.held_scenes_for_gpu().is_none());
-        assert!(fold_iqr.held_scenes_for_gpu().is_some());
-    }
-
-    #[test]
-    fn big_stack_percentiles_and_iqr_match_full_sort() {
-        // Exercises both <= 64 and > 64 O(n) select_nth paths across varying lengths and ties.
-        for n in [2usize, 3, 4, 17, 64, 65, 83, 120] {
-            let mut fold_p10 = Fold::<f64>::try_new(Selection::Percentile(10), 1, 1, None).expect("valid fold");
-            let mut fold_p90 = Fold::<f64>::try_new(Selection::Percentile(90), 1, 1, None).expect("valid fold");
-            let mut fold_iqr = Fold::<f64>::try_new(Selection::Iqr, 1, 1, None).expect("valid fold");
-            let mut raw = Vec::with_capacity(n);
-            for i in 0..n {
-                // Deterministic non-monotone sequence with duplicates.
-                let v = (((i * 37 + 13) % 29) as f64) * 1.25 - 7.0;
-                raw.push(v);
-                fold_p10.add([v].into_iter(), false);
-                fold_p90.add([v].into_iter(), false);
-                fold_iqr.add([v].into_iter(), false);
-            }
-            raw.sort_by(f64::total_cmp);
-            let ref_q = |q: f64| -> f64 {
-                let pos = q * (n - 1) as f64;
-                let lo = pos.floor() as usize;
-                let hi = pos.ceil() as usize;
-                raw[lo] + (raw[hi] - raw[lo]) * (pos - lo as f64)
-            };
-            let got_p10 = fold_p10.finish().unwrap().values[0];
-            let got_p90 = fold_p90.finish().unwrap().values[0];
-            let got_iqr = fold_iqr.finish().unwrap().values[0];
-            assert!((got_p10 - ref_q(0.10)).abs() < 1e-12, "n={n}: {got_p10} vs {}", ref_q(0.10));
-            assert!((got_p90 - ref_q(0.90)).abs() < 1e-12, "n={n}: {got_p90} vs {}", ref_q(0.90));
-            assert!(
-                (got_iqr - (ref_q(0.75) - ref_q(0.25))).abs() < 1e-12,
-                "n={n}: {got_iqr} vs {}",
-                ref_q(0.75) - ref_q(0.25)
-            );
-        }
-    }
-
-    #[test]
-    fn medoid_preserves_scene_tuples_excludes_partial_nodata_and_breaks_ties_earliest() {
-        // 3 bands, 3 pixels, 6 scenes:
-        // Pixel 0 valid scenes (5 complete tuples; s5 has partial nodata on B3 -> excluded):
-        //   s0: (50, 900, 10)   [green outlier]
-        //   s1: (10, 150, 900)  [blue outlier]
-        //   s2: (52, 152, 15)   [authentic clear tuple -> medoid winner!]
-        //   s3: (900, 910, 920) [bright cloud]
-        //   s4: (15, 20, 12)    [dark shadow]
-        //   s5: (50, 152, NaN)  [partial-band nodata -> excluded!]
-        // Marginal median across s0..s4 is chimera (50, 152, 15) -> nearest real tuple is s2 (52, 152, 15).
-        // Pixel 1: distance tie between s0 (10,20,30) and s1 (20,10,40) -> earliest s0 wins.
-        // Pixel 2: only partial-band scenes -> NaN across all 3 bands.
-        let scenes = [
-            scene(&[50.0,  10.0, 1.0,   900.0, 20.0, 2.0,   10.0, 30.0, N]),
-            scene(&[10.0,  20.0, N,     150.0, 10.0, 5.0,  900.0, 40.0, 6.0]),
-            scene(&[52.0,  N,    7.0,   152.0, N,    8.0,   15.0, N,    N]),
-            scene(&[900.0, N,    N,     910.0, N,    N,    920.0, N,    N]),
-            scene(&[15.0,  N,    N,      20.0, N,    N,     12.0, N,    N]),
-            scene(&[50.0,  N,    N,     152.0, N,    N,      N,   N,    N]),
-        ];
-        // Note `integer = true` must NOT truncate or disturb medoid selection.
-        let got = select(Selection::Medoid, &scenes, 3, 3, true).unwrap();
-        assert_eq!(got.bands, 3);
-        // Pixel 0 -> exact tuple from s2 (52, 152, 15)
-        assert_eq!([got.values[0], got.values[3], got.values[6]], [52.0, 152.0, 15.0]);
-        // Pixel 1 -> exact tie broken toward earliest scene s0 (10, 20, 30)
-        assert_eq!([got.values[1], got.values[4], got.values[7]], [10.0, 20.0, 30.0]);
-        // Pixel 2 -> partial nodata -> all NaN
-        assert!(got.values[2].is_nan() && got.values[5].is_nan() && got.values[8].is_nan());
-    }
-
-    #[test]
-    fn quality_high_and_low_stream_in_o1_and_validate_expr() {
-        // 2 bands [Red, NIR], 2 pixels, 3 scenes:
-        // Pixel 0:
-        //   s0: (Red=100, NIR=110) -> NDVI = 10/210 = 0.0476
-        //   s1: (Red=50,  NIR=250) -> NDVI = 200/300 = 0.6667 (highest NDVI)
-        //   s2: (Red=900, NIR=900) -> NDVI = 0.0 (bright cloud, lowest NDVI)
-        // Pixel 1:
-        //   s0: (Red=NaN, NIR=200) -> quality score NaN
-        //   s1: (Red=40,  NIR=80)  -> NDVI = 40/120 = 0.3333
-        //   s2: (Red=40,  NIR=80)  -> tie -> s1 wins!
-        let scenes = [
-            scene(&[100.0, N,    110.0, 200.0]),
-            scene(&[50.0,  40.0, 250.0,  80.0]),
-            scene(&[900.0, 40.0, 900.0,  80.0]),
-        ];
-        let mut fold = Fold::<f32>::try_new(
-            Selection::QualityHigh,
-            2,
-            2,
-            Some("(b2-b1)/(b2+b1)"),
-        )
-        .unwrap();
-        for s in &scenes {
-            fold.add_le_bytes(s, true);
-        }
-        let got_high = fold.finish().unwrap();
-        assert_eq!([got_high.values[0], got_high.values[2]], [50.0, 250.0]);
-        assert_eq!([got_high.values[1], got_high.values[3]], [40.0, 80.0]);
-
-        // quality_low picks scene with min b1=50!
-        let mut qlow =
-            Fold::<f32>::try_new(Selection::QualityLow, 2, 2, Some("b1")).unwrap();
-        for s in &scenes {
-            qlow.add_le_bytes(s, true);
-        }
-        let got_low = qlow.finish().unwrap();
-        assert_eq!([got_low.values[0], got_low.values[2]], [50.0, 250.0]);
-
-        // Validation guards: missing quality_expr, mismatched selection, out-of-range band, multi-part expr.
-        assert!(Fold::<f32>::try_new(Selection::QualityHigh, 2, 1, None).is_err());
-        assert!(Fold::<f32>::try_new(Selection::Mean, 2, 1, Some("b1")).is_err());
-        assert!(Fold::<f32>::try_new(Selection::QualityHigh, 2, 1, Some("b3")).is_err());
-        assert!(Fold::<f32>::try_new(Selection::QualityHigh, 2, 1, Some("b1;b2")).is_err());
-
-        // f64 precision in quality_expr distinguishes scores that would collide in f32.
-        let mut fold_f64 =
-            Fold::<f64>::try_new(Selection::QualityHigh, 2, 1, Some("b1")).unwrap();
-        let base = 1_000_000_000.0_f64;
-        let slightly_higher = base + 1e-3;
-        fold_f64.add([base, 1.0].into_iter(), false);
-        fold_f64.add([slightly_higher, 2.0].into_iter(), false);
-        fold_f64.add([f64::NAN, 3.0].into_iter(), false);
-        let got_f64 = fold_f64.finish().unwrap();
-        assert_eq!(got_f64.values, vec![slightly_higher, 2.0]);
-    }
-
-    #[test]
-    fn fold_set_non_integer_prevents_order_dependent_truncation() {
-        // Scene 0 is integer (1.0), scene 1 is float (2.5); mean must be 1.75 in both orders.
-        let mut int_first = Fold::<f32>::try_new(Selection::Mean, 1, 1, None).expect("valid fold");
-        int_first.add([1.0f32].into_iter(), true);
-        int_first.add([2.5f32].into_iter(), false);
-        let got_int_first = int_first.finish().unwrap();
-
-        let mut float_first = Fold::<f32>::try_new(Selection::Mean, 1, 1, None).expect("valid fold");
-        float_first.add([2.5f32].into_iter(), false);
-        float_first.add([1.0f32].into_iter(), true);
-        let got_float_first = float_first.finish().unwrap();
-
-        assert_eq!(got_int_first.values, vec![1.75]);
-        assert_eq!(got_int_first.values, got_float_first.values);
-    }
-
-    #[test]
-    fn quality_raw_score_skips_all_nan_output_pixels() {
-        // Case 1: expression=(b1-b2)/(b1+b2), quality_expr=b1, quality_low.
-        // Scene 1: raw (0, 0) -> output NaN, raw score 0 (would beat 3 if not skipped).
-        // Scene 2: raw (3, 1) -> output 0.5, raw score 3 -> must win!
-        let mut fold_planes = Fold::<f32>::try_new_with_score_bands(
-            Selection::QualityLow,
-            1,
-            2,
-            1,
-            Some("b1"),
-        )
-        .unwrap();
-        fold_planes.add_with_score_planes([f32::NAN].into_iter(), &[0.0, 0.0], false);
-        fold_planes.add_with_score_planes([0.5].into_iter(), &[3.0, 1.0], false);
-        let got_planes = fold_planes.finish().unwrap();
-        assert!((got_planes.values[0] - 0.5).abs() < 1e-6, "got {:?}", got_planes.values);
-
-        let mut fold_slices = Fold::<f32>::try_new_with_score_bands(
-            Selection::QualityLow,
-            1,
-            2,
-            1,
-            Some("b1"),
-        )
-        .unwrap();
-        fold_slices.add_with_score_slices(
-            [f32::NAN].into_iter(),
-            &[&[0.0f32][..], &[0.0][..]],
-            false,
-        );
-        fold_slices.add_with_score_slices([0.5].into_iter(), &[&[3.0f32][..], &[1.0][..]], false);
-        let got_slices = fold_slices.finish().unwrap();
-        assert!((got_slices.values[0] - 0.5).abs() < 1e-6, "got {:?}", got_slices.values);
-
-        // Case 2: expression=b1, quality_expr=b2, quality_high where b1 is nodata (NaN).
-        // Scene 1: raw (NaN, 90) -> output NaN, raw score 90 (would beat 10 if not skipped).
-        // Scene 2: raw (80, 10)  -> output 80, raw score 10 -> must win!
-        let mut fold_nodata_planes = Fold::<f32>::try_new_with_score_bands(
-            Selection::QualityHigh,
-            1,
-            2,
-            1,
-            Some("b2"),
-        )
-        .unwrap();
-        fold_nodata_planes.add_with_score_planes([f32::NAN].into_iter(), &[f32::NAN, 90.0], false);
-        fold_nodata_planes.add_with_score_planes([80.0].into_iter(), &[80.0, 10.0], false);
-        let got_nd_planes = fold_nodata_planes.finish().unwrap();
-        assert!((got_nd_planes.values[0] - 80.0).abs() < 1e-6, "got {:?}", got_nd_planes.values);
-
-        let mut fold_nodata_slices = Fold::<f32>::try_new_with_score_bands(
-            Selection::QualityHigh,
-            1,
-            2,
-            1,
-            Some("b2"),
-        )
-        .unwrap();
-        fold_nodata_slices.add_with_score_slices(
-            [f32::NAN].into_iter(),
-            &[&[f32::NAN][..], &[90.0f32][..]],
-            false,
-        );
-        fold_nodata_slices.add_with_score_slices(
-            [80.0].into_iter(),
-            &[&[80.0f32][..], &[10.0][..]],
-            false,
-        );
-        let got_nd_slices = fold_nodata_slices.finish().unwrap();
-        assert!((got_nd_slices.values[0] - 80.0).abs() < 1e-6, "got {:?}", got_nd_slices.values);
-    }
-
-    #[test]
-    fn quantile_linear_does_not_overflow_extreme_midpoints() {
-        let l = 2.0f64.powi(1023);
-        assert_eq!(quantile_linear(&mut [l, l], 0.5), l);
-        assert_eq!(quantile_linear(&mut [-l, l], 0.5), 0.0);
-        assert_eq!(quantile_linear(&mut [-l, l], 0.25), -0.5 * l);
-    }
-}
+mod tests;

@@ -897,11 +897,16 @@ fn fast_floor_i32(x: f32) -> (i32, f32) {
 
 #[inline(always)]
 fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
-    if CLEAN {
+    if CLEAN || (src.scale_offset().is_some() && src.clean_interpolation() && u >= 0.0 && v >= 0.0) {
         let (x, fx) = fast_floor_i32(u);
         let (y, fy) = fast_floor_i32(v);
-        let (a, b, c, d) = src.sample_quad_inbounds(x as u32, y as u32);
-        return blend_clean_quad(a, b, c, d, fx, fy);
+        if CLEAN || (x < src.ifd_w().saturating_sub(1) && y < src.ifd_h().saturating_sub(1)) {
+            let (a, b, c, d) = src.raw_quad_inbounds(x as u32, y as u32);
+            let raw = blend_clean_quad(a, b, c, d, fx, fy);
+            if CLEAN || raw.is_finite() {
+                return src.scale_interpolated(raw);
+            }
+        }
     }
     let Some(p) = stencil::PointStencil::for_band(src, u, v) else { return f32::NAN };
     if p.x >= 0 && p.y >= 0 && p.x + 1 < i64::from(src.ifd_w()) && p.y + 1 < i64::from(src.ifd_h())
@@ -992,7 +997,7 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
             col = vfmaq_n_f32(col, r1, wy[1]);
             col = vfmaq_n_f32(col, r2, wy[2]);
             col = vfmaq_n_f32(col, r3, wy[3]);
-            return vaddvq_f32(vmulq_f32(col, vwx));
+            return src.scale_interpolated(vaddvq_f32(vmulq_f32(col, vwx)));
         }
         #[cfg(target_arch = "x86_64")]
         unsafe {
@@ -1010,7 +1015,7 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
             let shuf = _mm_movehl_ps(prod, prod);
             let sums = _mm_add_ps(prod, shuf);
             let shuf2 = _mm_shuffle_ps::<1>(sums, sums);
-            return _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+            return src.scale_interpolated(_mm_cvtss_f32(_mm_add_ss(sums, shuf2)));
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         unsafe {
@@ -1027,7 +1032,7 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
             let prod = f32x4_mul(col, vwx);
             let s1 = f32x4_add(prod, u32x4_shuffle::<2, 3, 0, 1>(prod, prod));
             let s2 = f32x4_add(s1, u32x4_shuffle::<1, 0, 3, 2>(s1, s1));
-            return f32x4_extract_lane::<0>(s2);
+            return src.scale_interpolated(f32x4_extract_lane::<0>(s2));
         }
         #[cfg(not(any(
             target_arch = "aarch64",
@@ -1041,7 +1046,7 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
                 let row = *rp * wx[0] + *rp.add(1) * wx[1] + *rp.add(2) * wx[2] + *rp.add(3) * wx[3];
                 acc += row * wy[j];
             }
-            return acc;
+            return src.scale_interpolated(acc);
         }
     }
 
@@ -1354,7 +1359,7 @@ impl ResampleFloat for f32 {
         wx: &[Self; 6],
         wy: &[Self; 6],
     ) -> Option<Self> {
-        if src.no_nodata()
+        if src.clean_interpolation()
             && let Some((band, base, stride)) = src.rect_in_block(x0 - 2, y0 - 2, 6, 6)
             && let Some(sl) = band.data.as_f32_slice()
         {
@@ -1374,7 +1379,7 @@ impl ResampleFloat for f32 {
                 wxs += wx[i];
             }
             let wys: f32 = wy[0] + wy[1] + wy[2] + wy[3] + wy[4] + wy[5];
-            return Some(sum / (wxs * wys));
+            return Some(src.scale_interpolated(sum / (wxs * wys)));
         }
         None
     }
