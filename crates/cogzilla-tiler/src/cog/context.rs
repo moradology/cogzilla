@@ -154,8 +154,31 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: TileDispatch<'_>,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<(Bytes, crate::dispatch::ExecutionReceipt), TilerError> {
-        use crate::dispatch::{ExecutionReceipt, GpuDecision};
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            type TileStyleOut = Result<(Bytes, crate::dispatch::ExecutionReceipt), TilerError>;
+            let fut: futures_util::future::BoxFuture<'_, TileStyleOut> = match req.tile_size {
+                256 => Box::pin(self.render_tile_style_sized::<256>(cog, req, ortho)),
+                512 => Box::pin(self.render_tile_style_sized::<512>(cog, req, ortho)),
+                other => return Err(unsupported_tile_size_err(other)),
+            };
+            fut.await
+        }
+        #[cfg(target_arch = "wasm32")]
+        match req.tile_size {
+            256 => Box::pin(self.render_tile_style_sized::<256>(cog, req, ortho)).await,
+            other => Err(unsupported_tile_size_err(other)),
+        }
+    }
+
+    async fn render_tile_style_sized<const N: usize>(
+        &self,
+        cog: &OpenedCog,
+        req: TileDispatch<'_>,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<(Bytes, crate::dispatch::ExecutionReceipt), TilerError> {
+        use crate::dispatch::{ExecutionReceipt, GpuDecision};
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
             && !req.unscale
             && crate::output::select::supports_exact_f64_resample(req.resample)
@@ -171,8 +194,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     bbox: [minx, miny, maxx, maxy],
                     dst_crs: &CrsModel::Epsg3857,
                     native_preview: false,
-                    width: req.tile_size,
-                    height: req.tile_size,
+                    width: N as u32,
+                    height: N as u32,
                     poly_mask: None,
                     bands_1based: b1,
                     resample: req.resample,
@@ -196,19 +219,15 @@ impl<S: CogBlockStore> TilerContext<S> {
         if req.format == OutputFormat::Npy {
             let mut raw_req = req;
             raw_req.format = OutputFormat::RawF32;
-            let (raw, receipt) = match raw_req.tile_size {
-                256 => Box::pin(self.render_tile_sized_with_ortho_receipt::<256>(cog, raw_req, ortho)).await?,
-                #[cfg(not(target_arch = "wasm32"))]
-                512 => Box::pin(self.render_tile_sized_with_ortho_receipt::<512>(cog, raw_req, ortho)).await?,
-                other => return Err(unsupported_tile_size_err(other)),
-            };
+            let (raw, receipt) = Box::pin(
+                self.render_tile_sized_with_ortho_receipt::<N>(cog, raw_req, ortho),
+            )
+            .await?;
             let continuous_alpha = if has_alpha_channel {
-                let sample = match req.tile_size {
-                    256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req.tile, req.resample, ortho)).await?,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req.tile, req.resample, ortho)).await?,
-                    _ => AlphaTileSample::NoIntermediateAlpha,
-                };
+                let sample = Box::pin(
+                    self.sample_continuous_alpha_tile_with_ortho::<N>(cog, req.tile, req.resample, ortho),
+                )
+                .await?;
                 match sample {
                     AlphaTileSample::Continuous(alpha) => Some(alpha),
                     AlphaTileSample::OutOfBounds | AlphaTileSample::NoIntermediateAlpha => None,
@@ -221,8 +240,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                 cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
                     raw,
                     nb,
-                    req.tile_size,
-                    req.tile_size,
+                    N as u32,
+                    N as u32,
                     continuous_alpha.as_deref(),
                     true,
                 ),
@@ -235,54 +254,39 @@ impl<S: CogBlockStore> TilerContext<S> {
                 OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::RawRgba
             )
         {
-            let alpha_sample = match req.tile_size {
-                256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req.tile, req.resample, ortho)).await?,
-                #[cfg(not(target_arch = "wasm32"))]
-                512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req.tile, req.resample, ortho)).await?,
-                other => return Err(unsupported_tile_size_err(other)),
-            };
+            let alpha_sample = Box::pin(
+                self.sample_continuous_alpha_tile_with_ortho::<N>(cog, req.tile, req.resample, ortho),
+            )
+            .await?;
             match alpha_sample {
                 AlphaTileSample::OutOfBounds => {
                     self.stats
                         .empty_short_circuits
                         .fetch_add(1, Ordering::Relaxed);
                     return Ok((
-                        crate::encode::empty_tile_for_style(req.tile_size, req.format, req.style),
+                        crate::encode::empty_tile_for_style(N as u32, req.format, req.style),
                         ExecutionReceipt::synthesized_empty(),
                     ));
                 }
                 AlphaTileSample::Continuous(alpha) => {
                     let mut rgba_req = req;
                     rgba_req.format = OutputFormat::RawRgba;
-                    let (raw, receipt) = match rgba_req.tile_size {
-                        256 => Box::pin(self.render_tile_sized_with_ortho_receipt::<256>(cog, rgba_req, ortho)).await?,
-                        #[cfg(not(target_arch = "wasm32"))]
-                        512 => Box::pin(self.render_tile_sized_with_ortho_receipt::<512>(cog, rgba_req, ortho)).await?,
-                        _ => unreachable!(),
-                    };
+                    let (raw, receipt) = Box::pin(
+                        self.render_tile_sized_with_ortho_receipt::<N>(cog, rgba_req, ortho),
+                    )
+                    .await?;
                     let mut rgba = raw.to_vec();
                     cogzilla_kernel::apply_continuous_alpha_to_rgba(&mut rgba, &alpha);
-                    let dim = req.tile_size as usize;
+
                     return Ok((
-                        crate::encode::encode_rgba_output(
-                            dim,
-                            dim,
-                            &rgba,
-                            req.format,
-                            true,
-                        ),
+                        crate::encode::encode_rgba_output(N, N, &rgba, req.format, true),
                         receipt,
                     ));
                 }
                 AlphaTileSample::NoIntermediateAlpha => {}
             }
         }
-        match req.tile_size {
-            256 => Box::pin(self.render_tile_sized_with_ortho_receipt::<256>(cog, req, ortho)).await,
-            #[cfg(not(target_arch = "wasm32"))]
-            512 => Box::pin(self.render_tile_sized_with_ortho_receipt::<512>(cog, req, ortho)).await,
-            other => Err(unsupported_tile_size_err(other)),
-        }
+        Box::pin(self.render_tile_sized_with_ortho_receipt::<N>(cog, req, ortho)).await
     }
 
     pub(crate) async fn build_tile_plan_with_ortho<const N: usize>(
@@ -481,14 +485,29 @@ impl<S: CogBlockStore> TilerContext<S> {
                 rmin_bits: u32,
                 rmax_bits: u32,
                 colormap: String,
-                format_tag: u8,
-                format_q: u32,
+                format: (u8, Option<u32>),
             }
             struct BatchItem {
                 req_idx: usize,
                 u: Vec<f32>,
                 v: Vec<f32>,
             }
+            type TileRange = (u32, u32, u32, u32);
+
+            fn batch_item<const N: usize>(
+                plan: CoordPlan<N>,
+                resample: ResampleMode,
+                ifd: &cogzilla_tiff::IfdMeta,
+                req_idx: usize,
+            ) -> Option<(TileRange, BatchItem)> {
+                if let CoordPlan::Separable1D { u, v, .. } = &plan {
+                    let range = tile_fetch_range_for_plan(&plan, resample, 0, ifd);
+                    Some((range, BatchItem { req_idx, u: u.to_vec(), v: v.to_vec() }))
+                } else {
+                    None
+                }
+            }
+
             let mut groups: std::collections::HashMap<BatchKey, (SingleBandStyle, Vec<BatchItem>)> =
                 std::collections::HashMap::new();
 
@@ -507,13 +526,11 @@ impl<S: CogBlockStore> TilerContext<S> {
                 if req.tile_size != 256 && req.tile_size != 512 {
                     continue;
                 }
-                let (format_tag, format_q) = match req.format {
-                    OutputFormat::Png => (0u8, 0u32),
-                    OutputFormat::RawRgba => (1u8, 0u32),
-                    OutputFormat::Webp { quality } => {
-                        (2u8, quality.map(f32::to_bits).unwrap_or(0))
-                    }
-                    OutputFormat::Jpeg { quality } => (3u8, quality as u32),
+                let format = match req.format {
+                    OutputFormat::Png => (0, None),
+                    OutputFormat::RawRgba => (1, None),
+                    OutputFormat::Webp { quality } => (2, quality.map(f32::to_bits)),
+                    OutputFormat::Jpeg { quality } => (3, Some(u32::from(quality))),
                     _ => continue,
                 };
                 let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, req.tile_size);
@@ -531,66 +548,31 @@ impl<S: CogBlockStore> TilerContext<S> {
                 if band0 >= ifd.samples_per_pixel {
                     continue;
                 }
-                let pad = match req.resample {
-                    ResampleMode::Nearest => 0i64,
-                    ResampleMode::Bilinear => 1i64,
-                    ResampleMode::Cubic => 2i64,
-                    _ => 3i64,
-                };
-                type SeparableUvBounds = (Vec<f32>, Vec<f32>, f32, f32, f32, f32);
-                fn separable_uv_bounds<const N: usize>(
-                    crs: &CrsModel,
-                    ifd: &cogzilla_tiff::IfdMeta,
-                    tile: cogzilla_proj::TileCoord,
-                ) -> Option<SeparableUvBounds> {
-                    match CoordPlan::<N>::build(
-                        crs,
+                let item = match req.tile_size {
+                    256 => CoordPlan::<256>::build(
+                        &crs,
                         &ifd.crs_to_pixel,
                         ifd.gcp_poly.as_deref(),
                         ifd.width,
                         ifd.height,
-                        tile,
-                    )? {
-                        CoordPlan::Separable1D { u, v, .. } => {
-                            let (mut u0, mut u1) = (f32::INFINITY, f32::NEG_INFINITY);
-                            let (mut v0, mut v1) = (f32::INFINITY, f32::NEG_INFINITY);
-                            for &x in u.iter() {
-                                u0 = u0.min(x);
-                                u1 = u1.max(x);
-                            }
-                            for &y in v.iter() {
-                                v0 = v0.min(y);
-                                v1 = v1.max(y);
-                            }
-                            Some((u.to_vec(), v.to_vec(), u0, u1, v0, v1))
-                        }
-                        _ => None,
-                    }
-                }
-                let uv_bounds: Option<SeparableUvBounds> = if req.tile_size == 256 {
-                    separable_uv_bounds::<256>(&crs, ifd, req.tile)
-                } else {
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        None
-                    }
+                        req.tile,
+                    )
+                    .and_then(|plan| batch_item(plan, req.resample, ifd, idx)),
                     #[cfg(not(target_arch = "wasm32"))]
-                    separable_uv_bounds::<512>(&crs, ifd, req.tile)
+                    512 => CoordPlan::<512>::build(
+                        &crs,
+                        &ifd.crs_to_pixel,
+                        ifd.gcp_poly.as_deref(),
+                        ifd.width,
+                        ifd.height,
+                        req.tile,
+                    )
+                    .and_then(|plan| batch_item(plan, req.resample, ifd, idx)),
+                    _ => None,
                 };
-                let Some((u_vec, v_vec, min_u, max_u, min_v, max_v)) = uv_bounds else {
+                let Some(((tx0, tx1, ty0, ty1), item)) = item else {
                     continue;
                 };
-                if !min_u.is_finite() || !min_v.is_finite() {
-                    continue;
-                }
-                let px0 = (min_u.floor() as i64 - pad).clamp(0, ifd.width.saturating_sub(1) as i64) as u32;
-                let py0 = (min_v.floor() as i64 - pad).clamp(0, ifd.height.saturating_sub(1) as i64) as u32;
-                let px1 = (max_u.ceil() as i64 + pad).clamp(0, ifd.width.saturating_sub(1) as i64) as u32;
-                let py1 = (max_v.ceil() as i64 + pad).clamp(0, ifd.height.saturating_sub(1) as i64) as u32;
-                let tx0 = px0 / ifd.tile_width;
-                let ty0 = py0 / ifd.tile_height;
-                let tx1 = (px1 / ifd.tile_width).min(ifd.tiles_across.saturating_sub(1));
-                let ty1 = (py1 / ifd.tile_height).min(ifd.tiles_down.saturating_sub(1));
                 let grid_w = tx1 - tx0 + 1;
                 let grid_h = ty1 - ty0 + 1;
 
@@ -613,8 +595,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     rmin_bits: eff_rescale.0.to_bits(),
                     rmax_bits: eff_rescale.1.to_bits(),
                     colormap: format!("{colormap:?}"),
-                    format_tag,
-                    format_q,
+                    format,
                 };
                 let style = SingleBandStyle {
                     rescale_min: eff_rescale.0,
@@ -627,11 +608,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     .entry(key)
                     .or_insert_with(|| (style, Vec::new()))
                     .1
-                    .push(BatchItem {
-                        req_idx: idx,
-                        u: u_vec,
-                        v: v_vec,
-                    });
+                    .push(item);
             }
 
             for (key, (style, items)) in groups {
