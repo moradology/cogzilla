@@ -479,6 +479,47 @@ pub(crate) fn bind_speckle_inputs(
     Ok((bands_1based, post))
 }
 
+/// Resolve scene input bands for a reducer whose result has a different layout.
+pub fn build_selection_read_style(
+    inputs: &StyleInputs<'_>,
+    default_bands: u16,
+    sample_type: SampleType,
+    method: cogzilla_kernel::pixel_selection::Selection,
+) -> Result<RenderStyle, TilerError> {
+    use cogzilla_kernel::pixel_selection::Selection;
+
+    if inputs.expr_raw.is_none()
+        && inputs.algorithm.is_none()
+        && !sample_type.is_complex()
+        && inputs.complex_mode.is_none()
+        && inputs.complex_mode_error.is_none()
+    {
+        let bands = if inputs.bidx.is_empty() {
+            (1..=default_bands).collect::<Vec<_>>()
+        } else {
+            inputs.bidx.to_vec()
+        };
+        if bands.iter().any(|&band| band == 0 || band > default_bands) {
+            return Err(TilerError::BadRequest(format!(
+                "bidx references a band outside this scene's {default_bands} data bands"
+            )));
+        }
+        if method == Selection::Count {
+            let band = bands.first().copied().unwrap_or(1);
+            return Ok(RenderStyle::MultiBand { bands_1based: vec![band] });
+        }
+        return Ok(RenderStyle::MultiBand { bands_1based: bands });
+    }
+
+    let mut read = inputs.clone();
+    read.colormap_explicit = false;
+    read.colormap_name_set = false;
+    read.has_custom_colormap = false;
+    read.rescale_vals = Ok(RescalePairs::new());
+    read.has_any_rescale = false;
+    build_render_style(&read, default_bands, sample_type)
+}
+
 pub fn build_render_style(
     pq: &StyleInputs<'_>,
     default_bands: u16,

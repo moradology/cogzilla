@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_kernel::pixel_selection::{Fold, LastBandScore, LastBandScores, Selected, Selection};
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
@@ -149,7 +149,7 @@ pub async fn open_first_mosaic_scene_cogs<S: CogBlockStore>(
     scenes: &[Vec<String>],
 ) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
     let mut last_err: Option<TilerError> = None;
-    for scene in scenes.iter().take(16) {
+    for scene in scenes {
         match open_scene_cogs(store, scene, None).await {
             Ok(cogs) => return Ok(cogs),
             Err(e) if is_skippable_scene_error(&e) => last_err = Some(e),
@@ -183,6 +183,7 @@ pub(crate) async fn try_open_scene_cogs<S: CogBlockStore>(
 pub(crate) struct RawSceneFoldParams<'a> {
     pub(crate) raw: &'a [u8],
     pub(crate) score_raw: Option<&'a [u8]>,
+    pub(crate) last_band_scores: Option<&'a SampledLastBand>,
     pub(crate) n_px: usize,
     pub(crate) method: Selection,
     pub(crate) dtype_rule: DtypeRule,
@@ -209,6 +210,7 @@ where
     let RawSceneFoldParams {
         raw,
         score_raw,
+        last_band_scores,
         n_px,
         method,
         dtype_rule,
@@ -236,7 +238,10 @@ where
         }
         _ => None,
     };
-    let score_nb = score_pair.map_or(nb, |(_, snb)| snb);
+    // Count follows the validity of the first selected band, whatever the scene's
+    // other bands are. A count fold therefore admits one plane from each scene.
+    let fold_bands = if method == Selection::Count { 1 } else { nb };
+    let score_nb = score_pair.map_or(fold_bands, |(_, snb)| snb);
     let open = match step.take() {
         Some(FoldStep::Continue(open)) => open,
         Some(done @ FoldStep::Done(_)) => {
@@ -244,25 +249,23 @@ where
             return Ok(false);
         }
         None => {
-            if method.by_last_band() && nb < 2 {
-                return Err(TilerError::BadRequest(
-                    "pixel_selection by the last band needs at least two bands".into(),
-                ));
-            }
-            Fold::<T>::check_working_limit(method, nb, n_px, MAX_MEDIAN_BUFFER_BYTES, limit_hint)
+            super::fold::validate_last_band_input(method, nb)?;
+            Fold::<T>::check_working_limit(method, fold_bands, n_px, MAX_MEDIAN_BUFFER_BYTES, limit_hint)
                 .map_err(catalog_err_to_tiler)?;
-            let fold = Fold::<T>::try_new_with_score_bands(method, nb, score_nb, n_px, quality_expr)
-                .map_err(catalog_err_to_tiler)?
-                .absent_as(T::from_f64(absent));
+            let fold = Fold::<T>::try_new_with_score_bands(method, fold_bands, score_nb, n_px, quality_expr)
+                .map_err(catalog_err_to_tiler)?;
             OpenFold::new(fold, dtype_rule.resolve().unwrap_or(SampleType::Float32), dtype_rule)
         }
     };
-    if open.bands() != nb || (method.accepts_quality_expr() && open.score_bands() != score_nb) {
+    if method.by_last_band() && open.bands() != fold_bands {
+        return Err(super::fold::inconsistent_last_band_layout(method, open.bands(), fold_bands));
+    }
+    if open.bands() != fold_bands || (method.accepts_quality_expr() && open.score_bands() != score_nb) {
         *step = Some(FoldStep::Continue(open));
         return Ok(false);
     }
     *taken += 1;
-    Fold::<T>::check_held_limit(method, *taken, nb, n_px, MAX_MEDIAN_BUFFER_BYTES, limit_hint)
+    Fold::<T>::check_held_limit(method, *taken, fold_bands, n_px, MAX_MEDIAN_BUFFER_BYTES, limit_hint)
         .map_err(catalog_err_to_tiler)?;
     let read = |bytes: &'a [u8]| (0..bytes.len() / T::BYTES).map(move |i| T::read_le(bytes, i));
     let score_vals: Option<Vec<T>> = score_pair.map(|(sr, _)| match score_round {
@@ -271,6 +274,9 @@ where
     });
     let vals = read(raw).map(move |v| round.map_or(v, |r| r.apply_to(v)));
     *step = Some(match score_vals.as_deref() {
+        _ if method.by_last_band() => open.push_last_band_scene(
+            vals, dtype_rule, integer, T::from_f64(absent), last_band_scores.map(SampledLastBand::borrowed),
+        ),
         Some(score) => open.push_scene_with_score_planes(vals, score, dtype_rule, integer),
         None => open.push_scene(vals, dtype_rule, integer),
     });
@@ -312,6 +318,155 @@ pub(crate) fn push_raw_f64_scene_to_fold(
     push_raw_scene_to_fold(step, taken, nb, p)
 }
 
+pub(crate) struct SampledLastBand {
+    values: Vec<Option<LastBandScore>>,
+    absent: LastBandScore,
+}
+
+impl SampledLastBand {
+    fn borrowed(&self) -> LastBandScores<'_> {
+        LastBandScores { values: &self.values, absent: self.absent }
+    }
+}
+
+/// Sample the comparison band in its source representation. For a single COG the same
+/// sampler also supplies the payload, so the score and its data use identical coordinates.
+async fn sample_wide_last_band_scene<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    base: &SceneCrsBboxParams<'_>,
+    absent: Option<f64>,
+) -> Result<Option<(Option<Bytes>, SampledLastBand)>, TilerError> {
+    use crate::exact_f64::{ExactF64RenderRequest, ExactSamples, sample_exact_array};
+
+    let Some(bands) = base.bands.direct_band_indices() else {
+        return Ok(None);
+    };
+    let Some(&score_band) = bands.last() else {
+        return Ok(None);
+    };
+    let score_only = [1];
+    let (cog, bands_to_sample) = if let [cog] = base.cogs {
+        (cog, bands)
+    } else {
+        let Some(cog) = base.cogs.get(usize::from(score_band.saturating_sub(1))) else {
+            return Ok(None);
+        };
+        (cog, score_only.as_slice())
+    };
+    let kind = cog.index.full_res().sample_type;
+    if !kind.needs_f64() && !base.unscale && base.resample == ResampleMode::Nearest {
+        return Ok(None);
+    }
+    let pixels = base.out_w as usize * base.out_h as usize;
+    if base.out_w > 4096 || base.out_h > 4096 {
+        return Err(TilerError::BadRequest("last-band score grid exceeds the sampler dimensions".into()));
+    }
+    // Native sampling holds coordinate maps, typed samples and encoded planes at once.
+    let working_bytes = pixels.saturating_mul(
+        2 * size_of::<f64>()
+            + bands_to_sample.len() * (size_of::<Option<u64>>() + size_of::<f64>())
+            + size_of::<Option<LastBandScore>>(),
+    ) as u64;
+    let _bulk = (pixels > crate::context::BULK_EXPORT_PIXEL_THRESHOLD as usize)
+        .then(|| tiler.try_acquire_bulk_export_permit(working_bytes))
+        .transpose()?;
+    let _lease = (working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD)
+        .then(|| tiler.working_mem.try_acquire_at(
+            cogzilla_raster::WorkingMemorySite::BboxRender,
+            working_bytes,
+        ))
+        .transpose()?;
+    let ortho = OrthoOptions::default();
+    let req = ExactF64RenderRequest {
+        bbox: base.bbox,
+        dst_crs: base.dst_crs,
+        native_preview: false,
+        width: base.out_w,
+        height: base.out_h,
+        poly_mask: base.poly_mask,
+        bands_1based: bands_to_sample,
+        resample: base.resample,
+        nodata_override: base.nodata,
+        unscale: base.unscale,
+        out_kind: kind,
+        return_mask: true,
+        as_raw_f64: false,
+        allow_empty: base.cogs.len() != 1,
+        ortho: &ortho,
+    };
+    let index = &cog.index;
+    let float_absent = scene_absent_f64(absent, cog);
+    fn raw_scene(base: &SceneCrsBboxParams<'_>, values: impl Iterator<Item = f64>) -> Option<Bytes> {
+        if base.cogs.len() != 1 {
+            return None;
+        }
+        Some(if matches!(base.fmt, OutputFormat::RawF64) {
+            values.flat_map(f64::to_le_bytes).collect::<Vec<_>>().into()
+        } else {
+            values.flat_map(|v| (v as f32).to_le_bytes()).collect::<Vec<_>>().into()
+        })
+    }
+    let (raw, values, absent) = match sample_exact_array(tiler, cog, &req).await? {
+        ExactSamples::Signed(values) => {
+            let raw = raw_scene(base, values.iter().map(|v| v.map_or(f64::NAN, |v| v as f64)));
+            let fill = absent
+                .and_then(cogzilla_raster::exact_i64_from_f64)
+                .or(index.nodata_i64)
+                .or_else(|| cogzilla_raster::exact_i64_from_f64(float_absent))
+                .unwrap_or(0);
+            (
+                raw,
+                values.into_iter().skip((bands_to_sample.len() - 1) * pixels)
+                    .map(|v| v.map(LastBandScore::Signed)).collect(),
+                LastBandScore::Signed(fill),
+            )
+        }
+        ExactSamples::Unsigned(values) => {
+            let raw = raw_scene(base, values.iter().map(|v| v.map_or(f64::NAN, |v| v as f64)));
+            let fill = absent
+                .and_then(cogzilla_raster::exact_u64_from_f64)
+                .or(index.nodata_u64)
+                .or_else(|| cogzilla_raster::exact_u64_from_f64(float_absent))
+                .unwrap_or(0);
+            (
+                raw,
+                values.into_iter().skip((bands_to_sample.len() - 1) * pixels)
+                    .map(|v| v.map(LastBandScore::Unsigned)).collect(),
+                LastBandScore::Unsigned(fill),
+            )
+        }
+        ExactSamples::Float(values) => {
+            let raw = raw_scene(base, values.iter().copied());
+            let round = SceneRounding::of(!base.unscale && DtypeRule::of(kind).is_all_integer(), kind, base.resample);
+            let scores = &values[(bands_to_sample.len() - 1) * pixels..];
+            let values = scores.iter().map(|&v| {
+                (!v.is_nan()).then(|| LastBandScore::Float(round.map_or(v, |r| r.apply_to(v))))
+            }).collect();
+            (raw, values, LastBandScore::Float(float_absent))
+        }
+    };
+    Ok(Some((raw, SampledLastBand { values, absent })))
+}
+
+/// Resolve the nodata sentinel from the source of the selected score band.
+pub(crate) fn last_band_absent(
+    style: &RenderStyle,
+    cogs: &[Arc<OpenedCog>],
+    nodata_override: Option<f64>,
+) -> f64 {
+    let cog = style.direct_band_indices()
+        .and_then(|bands| bands.last())
+        .and_then(|band| cogs.get(usize::from(band.saturating_sub(1))))
+        .or_else(|| cogs.last());
+    cog.map_or(nodata_override.unwrap_or(0.0), |cog| scene_absent_f64(nodata_override, cog))
+}
+
+pub(crate) struct RenderedFoldScene {
+    pub raw: Bytes,
+    pub score_raw: Option<Bytes>,
+    pub last_band_scores: Option<SampledLastBand>,
+}
+
 /// Render one scene's output buffer together with optional raw pre-expression score planes
 /// as a single fallible operation so callers can pass the pair through
 /// [`SceneErrorTracker::observe_render`] once.
@@ -321,8 +476,18 @@ pub(crate) async fn render_scene_with_optional_score_raw<S: CogBlockStore>(
     method: Selection,
     data_bands: u16,
     base: &SceneCrsBboxParams<'_>,
-) -> Result<(Bytes, Option<Bytes>), TilerError> {
-    let raw = render_scene_crs_bbox(tiler, base).await?;
+    nodata_override: Option<f64>,
+) -> Result<RenderedFoldScene, TilerError> {
+    let (raw, last_band_scores) = if method.by_last_band() {
+        sample_wide_last_band_scene(tiler, base, nodata_override).await?
+            .map_or((None, None), |(raw, scores)| (raw, Some(scores)))
+    } else {
+        (None, None)
+    };
+    let raw = match raw {
+        Some(raw) => raw,
+        None => render_scene_crs_bbox(tiler, base).await?,
+    };
     let score_raw = if has_expr
         && method.accepts_quality_expr()
         && data_bands >= 1
@@ -338,7 +503,7 @@ pub(crate) async fn render_scene_with_optional_score_raw<S: CogBlockStore>(
     } else {
         None
     };
-    Ok((raw, score_raw))
+    Ok(RenderedFoldScene { raw, score_raw, last_band_scores })
 }
 
 /// Parameters for [`render_scene_crs_bbox`].
@@ -518,8 +683,7 @@ where
     // for `first_lut`, `resolve_lut` error ordering, tie-breaking, `failed_out`, and `last_err`.
     struct OpenedSceneOutcome {
         lut_info: (Arc<OpenedCog>, RenderStyle),
-        rendered: Result<Option<Bytes>, TilerError>,
-        score_raw: Option<Bytes>,
+        rendered: Result<Option<RenderedFoldScene>, TilerError>,
         dtype_rule: DtypeRule,
         integer: bool,
         round: Option<SceneRounding>,
@@ -561,6 +725,7 @@ where
                 opts.has_algorithm,
                 &cogs,
             );
+            super::fold::validate_last_band_input(method, scene_bands.output_bands())?;
             if opts.unscale {
                 apply_unscale(&mut scene_bands, &cogs);
             }
@@ -593,31 +758,25 @@ where
                     method,
                     data_bands,
                     &base_params,
+                    opts.nodata,
                 )
                 .await,
                 scene,
                 true,
             );
-            let (rendered, score_raw) = match rendered {
-                Ok(Some((raw, score))) => (Ok(Some(raw)), score),
-                Ok(None) => (Ok(None), None),
-                Err(e) => (Err(e), None),
-            };
             let integer = reads_whole_numbers(opts.unscale, &scene_bands, sample_type)
                 && scene_dtype_rule.is_all_integer();
             let round = SceneRounding::of(integer, sample_type, resample);
             // `score_raw` holds the bands as read, which round whatever the style is.
             let score_round =
                 SceneRounding::of(!opts.unscale && scene_dtype_rule.is_all_integer(), sample_type, resample);
-            let absent_cog = cogs.last().unwrap_or(&cogs[0]);
-            let absent = scene_absent_f64(opts.nodata, absent_cog);
+            let absent = last_band_absent(&scene_bands, &cogs, opts.nodata);
             let lut_info = (Arc::clone(&cogs[0]), scene_bands);
             Ok(ScenePipelineOutcome {
                 local_tracker,
                 opened: Some(Box::new(OpenedSceneOutcome {
                     lut_info,
                     rendered,
-                    score_raw,
                     dtype_rule: scene_dtype_rule,
                     integer,
                     round,
@@ -645,7 +804,6 @@ where
             let OpenedSceneOutcome {
                 lut_info: (first_cog, scene_bands),
                 rendered,
-                score_raw,
                 dtype_rule: scene_dtype_rule,
                 integer,
                 round,
@@ -656,13 +814,14 @@ where
                 first_lut = resolve_lut(&first_cog, &scene_bands)?;
             }
             tracker.merge(local_tracker);
-            if let Some(raw) = rendered? {
+            if let Some(RenderedFoldScene { raw, score_raw, last_band_scores }) = rendered? {
                 fold_state.push_raw(
                     wide_f64,
                     default_raw_band_count(&scene_bands, Selection::First),
                     &RawSceneFoldParams {
                         raw: &raw,
                         score_raw: score_raw.as_deref(),
+                        last_band_scores: last_band_scores.as_ref(),
                         n_px,
                         method,
                         dtype_rule: scene_dtype_rule,
