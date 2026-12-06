@@ -810,17 +810,12 @@ impl CurvilinearGrid2D {
                 BvhKind::Leaf(leaf_idx) => {
                     let leaf = &self.patches[leaf_idx as usize];
                     if self.is_geographic && !leaf.use_tangent {
-                        // Unwrap bbox center longitude near leaf.ref_lon
-                        let box_lon_c = 0.5 * (min_x + max_x);
-                        let half_w = 0.5 * (max_x - min_x);
-                        let u_c = unwrap_lon_near(box_lon_c, leaf.ref_lon);
-                        if !aabb2_intersects(
-                            u_c - half_w,
-                            min_y,
-                            u_c + half_w,
-                            max_y,
-                            &leaf.aabb_2d,
-                        ) {
+                        // Any whole-turn copy of the literal longitude interval can hit this leaf.
+                        let [west, south, east, north] = leaf.aabb_2d;
+                        if max_y < south
+                            || min_y > north
+                            || ((west - max_x) / 360.0).ceil() > ((east - min_x) / 360.0).floor()
+                        {
                             continue;
                         }
                     }
@@ -1845,6 +1840,19 @@ fn sphere_aabb_for_lonlat_bbox(min_lon: f64, min_lat: f64, max_lon: f64, max_lat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_ring_overlaps_shifted_dateline_leaf() {
+        let xs = (0..22).map(|i| 179.5 + (i % 11) as f64).collect();
+        let ys = (0..22).map(|i| if i < 11 { -0.5 } else { 0.5 }).collect();
+        let grid = CurvilinearGrid2D::new("lon", "lat", 11, 2, xs, ys, true).unwrap();
+        // [-176, 176] shifted east by one turn contains cell 7, spanning [186, 187].
+        let [x0, y0, x1, y1] = grid
+            .covering_pixel_bounds_for_crs_bbox(-176.0, -2.0, 176.0, 2.0)
+            .unwrap();
+        assert!(x0 <= 7 && x1 > 7 && y0 == 0 && y1 == 2);
+        assert!(!grid.intersects_crs_bbox(-160.0, -2.0, 160.0, 2.0));
+    }
 
     fn make_rotated_swath(w: u32, h: u32, origin_lon: f64, origin_lat: f64, theta_deg: f64) -> CurvilinearGrid2D {
         let th = theta_deg.to_radians();
