@@ -946,6 +946,16 @@ where
     S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
 {
     let (rt, ordered) = ChipRuntime::prepare(store, patches, cfg).await?;
+    if !matches!(cfg.format, ChipFormat::WebDatasetTar)
+        && let Some(p) = ordered
+            .iter()
+            .find(|p| format!("{}.json", p.patch_id).eq_ignore_ascii_case(RESUME_FINGERPRINT_FILE))
+    {
+        return Err(MlError::InvalidArgument(format!(
+            "patch metadata {}.json conflicts with the resume sidecar",
+            p.patch_id
+        )));
+    }
     std::fs::create_dir_all(&cfg.out_dir)?;
     let fp_path = cfg.out_dir.join(RESUME_FINGERPRINT_FILE);
     let replacement = prepare_resume_state(&ordered, cfg, &fp_path)?;
@@ -1181,13 +1191,7 @@ where
             let mut todo = Vec::new();
             for p in &ordered {
                 let data_path = cfg.out_dir.join(format!("{}.{ext}", p.patch_id));
-                let json_name = format!("{}.json", p.patch_id);
-                if json_name.eq_ignore_ascii_case(RESUME_FINGERPRINT_FILE) {
-                    return Err(MlError::InvalidArgument(format!(
-                        "patch metadata {json_name} conflicts with the resume sidecar"
-                    )));
-                }
-                let json_path = cfg.out_dir.join(json_name);
+                let json_path = cfg.out_dir.join(format!("{}.json", p.patch_id));
                 if resume && data_path.exists() && json_path.exists() {
                     summary.patches_skipped_resume += 1;
                     continue;
