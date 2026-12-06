@@ -11,93 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-// Compact back-to-front FlatBuffer encoder for HTTP Icechunk v1 tests.
-struct TestFb {
-    buf: Vec<u8>,
-    head: usize,
-}
-
-impl TestFb {
-    fn new() -> Self { Self { buf: vec![0u8; 64 * 1024], head: 64 * 1024 } }
-    fn dist(&self) -> usize { self.buf.len() - self.head }
-    fn push_zeros(&mut self, n: usize) { self.head -= n; self.buf[self.head..self.head + n].fill(0); }
-    fn align(&mut self, a: usize) { let rem = self.dist() % a; if rem != 0 { self.push_zeros(a - rem); } }
-    fn push_raw(&mut self, b: &[u8]) -> usize {
-        self.head -= b.len();
-        self.buf[self.head..self.head + b.len()].copy_from_slice(b);
-        self.dist()
-    }
-    fn finish(mut self, root: usize) -> Vec<u8> {
-        self.align(4);
-        let rel = (self.dist() + 4 - root) as u32;
-        self.push_raw(&rel.to_le_bytes());
-        self.buf[self.head..].to_vec()
-    }
-    fn push_str(&mut self, s: &str) -> usize {
-        self.align(4);
-        self.push_zeros((4 - ((s.len() + 1) % 4)) % 4);
-        self.push_raw(&[0]);
-        self.push_raw(s.as_bytes());
-        self.push_raw(&(s.len() as u32).to_le_bytes())
-    }
-    fn push_bytes(&mut self, b: &[u8]) -> usize {
-        self.align(4);
-        self.push_zeros((4 - (b.len() % 4)) % 4);
-        self.push_raw(b);
-        self.push_raw(&(b.len() as u32).to_le_bytes())
-    }
-    fn push_u32_vec(&mut self, v: &[u32]) -> usize {
-        self.align(4);
-        for &x in v.iter().rev() { self.push_raw(&x.to_le_bytes()); }
-        self.push_raw(&(v.len() as u32).to_le_bytes())
-    }
-    fn push_struct_vec(&mut self, items: &[&[u8]]) -> usize {
-        self.align(4);
-        for it in items.iter().rev() { self.push_raw(it); }
-        self.push_raw(&(items.len() as u32).to_le_bytes())
-    }
-    fn push_table_vec(&mut self, targets: &[usize]) -> usize {
-        self.align(4);
-        for &t in targets.iter().rev() {
-            let rel = (self.dist() + 4 - t) as u32;
-            self.push_raw(&rel.to_le_bytes());
-        }
-        self.push_raw(&(targets.len() as u32).to_le_bytes())
-    }
-    fn push_table(&mut self, max_vt: usize, fields: &[(usize, Vec<u8>, Option<usize>)]) -> usize {
-        let mut foffs = HashMap::new();
-        let mut cur = 4usize;
-        for (vt, data, ind) in fields {
-            let align = if ind.is_some() || data.len() >= 4 { if ind.is_none() && data.len() >= 8 { 8 } else { 4 } } else { 1 };
-            cur = cur.div_ceil(align) * align;
-            foffs.insert(*vt, cur);
-            cur += if ind.is_some() { 4 } else { data.len() };
-        }
-        let tlen = cur.div_ceil(8) * 8;
-        self.align(8);
-        self.push_zeros(tlen);
-        let (tp, td) = (self.head, self.dist());
-        for (vt, data, ind) in fields {
-            let off = foffs[vt];
-            if let Some(t) = ind {
-                self.buf[tp + off..tp + off + 4].copy_from_slice(&((td - off - *t) as u32).to_le_bytes());
-            } else {
-                self.buf[tp + off..tp + off + data.len()].copy_from_slice(data);
-            }
-        }
-        let vtl = max_vt + 2;
-        self.align(4);
-        let mut vtb = Vec::with_capacity(vtl);
-        vtb.extend_from_slice(&(vtl as u16).to_le_bytes());
-        vtb.extend_from_slice(&(tlen as u16).to_le_bytes());
-        for vt in (4..vtl).step_by(2) {
-            vtb.extend_from_slice(&(foffs.get(&vt).copied().unwrap_or(0) as u16).to_le_bytes());
-        }
-        let vd = self.push_raw(&vtb);
-        self.buf[tp..tp + 4].copy_from_slice(&((vd as isize - td as isize) as i32).to_le_bytes());
-        td
-    }
-}
+use cogzilla_tiler::deps::raster::flatbuffers::{FbBuilder, FbField};
 
 fn wrap_ic_zstd(file_type: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(39 + payload.len());
@@ -117,7 +31,7 @@ enum IcChunkRef {
 type IcArrayChunks = ([u8; 8], Vec<(Vec<u32>, IcChunkRef)>);
 
 fn build_ic_manifest(mid: [u8; 12], arr_chunks: Vec<IcArrayChunks>) -> Vec<u8> {
-    let mut fb = TestFb::new();
+    let mut fb = FbBuilder::new();
     let am_tabs: Vec<usize> = arr_chunks
         .into_iter()
         .map(|(node_id, chunks)| {
@@ -128,28 +42,28 @@ fn build_ic_manifest(mid: [u8; 12], arr_chunks: Vec<IcArrayChunks>) -> Vec<u8> {
                     match cref {
                         IcChunkRef::Inline(b) => {
                             let dp = fb.push_bytes(&b);
-                            fb.push_table(6, &[(4, vec![], Some(ip)), (6, vec![], Some(dp))])
+                            fb.push_table(2, &[(0, FbField::Offset(ip)), (1, FbField::Offset(dp))])
                         }
                         IcChunkRef::Native(cid, off, len) => fb.push_table(
-                            12,
-                            &[(4, vec![], Some(ip)), (8, off.to_le_bytes().into(), None), (10, len.to_le_bytes().into(), None), (12, cid.into(), None)],
+                            5,
+                            &[(0, FbField::Offset(ip)), (2, FbField::U64(off)), (3, FbField::U64(len)), (4, FbField::Inline(&cid))],
                         ),
                         IcChunkRef::Virtual(loc, off, len) => {
                             let lp = fb.push_str(&loc);
                             fb.push_table(
-                                14,
-                                &[(4, vec![], Some(ip)), (8, off.to_le_bytes().into(), None), (10, len.to_le_bytes().into(), None), (14, vec![], Some(lp))],
+                                6,
+                                &[(0, FbField::Offset(ip)), (2, FbField::U64(off)), (3, FbField::U64(len)), (5, FbField::Offset(lp))],
                             )
                         }
                     }
                 })
                 .collect();
-            let cvec = fb.push_table_vec(&ctabs);
-            fb.push_table(6, &[(4, node_id.into(), None), (6, vec![], Some(cvec))])
+            let cvec = fb.push_offset_vec(&ctabs);
+            fb.push_table(2, &[(0, FbField::Inline(&node_id)), (1, FbField::Offset(cvec))])
         })
         .collect();
-    let avec = fb.push_table_vec(&am_tabs);
-    let root = fb.push_table(6, &[(4, mid.into(), None), (6, vec![], Some(avec))]);
+    let avec = fb.push_offset_vec(&am_tabs);
+    let root = fb.push_table(2, &[(0, FbField::Inline(&mid)), (1, FbField::Offset(avec))]);
     wrap_ic_zstd(2, &fb.finish(root))
 }
 
@@ -168,11 +82,11 @@ struct IcSnapshotSpec<'a> {
 
 fn build_ic_snapshot(spec: &IcSnapshotSpec<'_>) -> Vec<u8> {
     let IcSnapshotSpec { sid, lat_id, lon_id, elev_id, w, h, lat_json, lon_json, elev_json, mid } = *spec;
-    let mut fb = TestFb::new();
-    let (rp, rud, gt) = (fb.push_str("/"), fb.push_bytes(br#"{"attributes":{}}"#), fb.push_table(4, &[]));
+    let mut fb = FbBuilder::new();
+    let (rp, rud, gt) = (fb.push_str("/"), fb.push_bytes(br#"{"attributes":{}}"#), fb.push_table(1, &[]));
     let mut ntabs = vec![fb.push_table(
-        12,
-        &[(4, vec![0; 8], None), (6, vec![], Some(rp)), (8, vec![], Some(rud)), (10, vec![2], None), (12, vec![], Some(gt))],
+        5,
+        &[(0, FbField::Inline(&[0u8; 8])), (1, FbField::Offset(rp)), (2, FbField::Offset(rud)), (3, FbField::U8(2)), (4, FbField::Offset(gt))],
     )];
     let mut push_arr = |nid: [u8; 8], path: &str, shape: &[u64], dims: &[&str], ud_bytes: &[u8]| {
         let dim_bytes: Vec<[u8; 16]> = shape.iter().map(|&s| {
@@ -182,21 +96,21 @@ fn build_ic_snapshot(spec: &IcSnapshotSpec<'_>) -> Vec<u8> {
             d
         }).collect();
         let svec = fb.push_struct_vec(&dim_bytes.iter().map(|d| d.as_slice()).collect::<Vec<_>>());
-        let dn_tabs: Vec<usize> = dims.iter().map(|&nm| { let ns = fb.push_str(nm); fb.push_table(4, &[(4, vec![], Some(ns))]) }).collect();
-        let dvec = fb.push_table_vec(&dn_tabs);
+        let dn_tabs: Vec<usize> = dims.iter().map(|&nm| { let ns = fb.push_str(nm); fb.push_table(1, &[(0, FbField::Offset(ns))]) }).collect();
+        let dvec = fb.push_offset_vec(&dn_tabs);
         let e_bytes: Vec<[u8; 8]> = shape.iter().map(|_| [0, 0, 0, 0, 1, 0, 0, 0]).collect();
         let exv = fb.push_struct_vec(&e_bytes.iter().map(|e| e.as_slice()).collect::<Vec<_>>());
-        let mr = fb.push_table(6, &[(4, mid.into(), None), (6, vec![], Some(exv))]);
-        let mvec = fb.push_table_vec(&[mr]);
-        let ad = fb.push_table(8, &[(4, vec![], Some(svec)), (6, vec![], Some(dvec)), (8, vec![], Some(mvec))]);
+        let mr = fb.push_table(2, &[(0, FbField::Inline(&mid)), (1, FbField::Offset(exv))]);
+        let mvec = fb.push_offset_vec(&[mr]);
+        let ad = fb.push_table(3, &[(0, FbField::Offset(svec)), (1, FbField::Offset(dvec)), (2, FbField::Offset(mvec))]);
         let (ap, aud) = (fb.push_str(path), fb.push_bytes(ud_bytes));
-        fb.push_table(12, &[(4, nid.into(), None), (6, vec![], Some(ap)), (8, vec![], Some(aud)), (10, vec![1], None), (12, vec![], Some(ad))])
+        fb.push_table(5, &[(0, FbField::Inline(&nid)), (1, FbField::Offset(ap)), (2, FbField::Offset(aud)), (3, FbField::U8(1)), (4, FbField::Offset(ad))])
     };
     ntabs.push(push_arr(lat_id, "/lat", &[h], &["lat"], lat_json));
     ntabs.push(push_arr(lon_id, "/lon", &[w], &["lon"], lon_json));
     ntabs.push(push_arr(elev_id, "/elev", &[h, w], &["lat", "lon"], elev_json));
-    let nvec = fb.push_table_vec(&ntabs);
-    let root = fb.push_table(8, &[(4, sid.into(), None), (8, vec![], Some(nvec))]);
+    let nvec = fb.push_offset_vec(&ntabs);
+    let root = fb.push_table(3, &[(0, FbField::Inline(&sid)), (2, FbField::Offset(nvec))]);
     wrap_ic_zstd(1, &fb.finish(root))
 }
 
