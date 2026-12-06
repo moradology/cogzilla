@@ -17,7 +17,7 @@ use crate::error::TilerError;
 use super::coord_map::BboxCoordMap;
 use super::core::BboxRenderRequest;
 use super::cpu_render::{render_cpu_raw_f32, render_cpu_rgba};
-use crate::exact_f64::{decode_mask_for_ifd, fetch_blocks_for_mask_mode};
+use crate::exact_f64::decode_mask_for_ifd;
 use super::geom::BboxGridGeom;
 use super::gpu_dispatch::GpuBboxDispatcher;
 use super::sampler::{BboxSampler, BboxSamplerParams};
@@ -173,7 +173,6 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     let primary = &cogs[0];
     let ifd = &primary.index.ifds[ifd_idx];
 
-    let grid_len = (grid_w * grid_h) as usize;
     let is_single_planar =
         cogs.len() == 1 && ifd.planar_config == cogzilla_tiff::PlanarConfig::Planar;
     let max_bands = if cogs.len() == 1 {
@@ -216,48 +215,16 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
 
     let cog_tiles = if zero_band_expr {
         vec![Vec::new(); cogs.len()]
-    } else if cogs.len() == 1 {
-        let planned_blocks = grid_len
-            .saturating_mul(if is_single_planar { planar_bands.len().max(1) } else { 1 });
-        if planned_blocks > cogzilla_io::MAX_BLOCKS_PER_REQUEST {
-            return Err(TilerError::BadRequest(format!(
-                "bbox request spans {planned_blocks} source blocks, exceeding limit ({})",
-                cogzilla_io::MAX_BLOCKS_PER_REQUEST
-            )));
-        }
-        let mut indices = Vec::with_capacity(planned_blocks);
-        if is_single_planar {
-            for &band in &planar_bands {
-                for ty in ty0..=ty1 {
-                    for tx in tx0..=tx1 {
-                        indices.push(Some(ifd.tile_index(tx, ty, band) as u32));
-                    }
-                }
-            }
-        } else {
-            for ty in ty0..=ty1 {
-                for tx in tx0..=tx1 {
-                    indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
-                }
-            }
-        }
-        vec![fetch_blocks_for_mask_mode(engine, &cogs[0], ifd_idx, &indices, return_mask).await?]
     } else {
-        if grid_len > cogzilla_io::MAX_BLOCKS_PER_REQUEST {
-            return Err(TilerError::BadRequest(format!(
-                "bbox request spans {grid_len} source blocks per asset, exceeding limit ({})",
-                cogzilla_io::MAX_BLOCKS_PER_REQUEST
-            )));
-        }
-        let mut indices = Vec::with_capacity(grid_len);
-        for ty in ty0..=ty1 {
-            for tx in tx0..=tx1 {
-                indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
-            }
-        }
-        futures_util::future::try_join_all(
-            cogs.iter()
-                .map(|c| fetch_blocks_for_mask_mode(engine, c, ifd_idx, &indices, return_mask)),
+        super::resolved_grid::fetch_bbox_cog_tiles(
+            engine,
+            cogs,
+            ifd_idx,
+            (tx0, ty0, tx1, ty1),
+            is_single_planar,
+            &planar_bands,
+            None,
+            return_mask,
         )
         .await?
     };
@@ -280,26 +247,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     } else {
         Vec::new()
     };
-    let band_scale_offsets: Vec<(f32, f32)> = if num_cogs > 1 {
-        cogs.iter()
-            .map(|c| {
-                (
-                    c.index.scales.first().copied().unwrap_or(1.0),
-                    c.index.offsets.first().copied().unwrap_or(0.0),
-                )
-            })
-            .collect()
-    } else {
-        let n = primary.index.scales.len().max(primary.index.offsets.len());
-        (0..n)
-            .map(|i| {
-                (
-                    primary.index.scales.get(i).copied().unwrap_or(1.0),
-                    primary.index.offsets.get(i).copied().unwrap_or(0.0),
-                )
-            })
-            .collect()
-    };
+    let band_scale_offsets = super::resolved_grid::collect_band_scale_offsets(cogs, None);
 
     let native_dem_dxy: Option<(f32, f32)> = if native_preview {
         let full = primary.index.full_res();
@@ -419,9 +367,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                            fused_stats: Option<(&StatsOptions, &str)>,
                            prior_gpu_declined: bool|
           -> Result<BboxRenderOutput, TilerError> {
-        let apply_source_unscale = unscale
-            && (bands.needs_source_unscale(format)
-                || custom_lut.is_some_and(CustomColormap::uses_direct_lookup));
+        let apply_source_unscale = should_apply_source_unscale(unscale, bands, format, custom_lut);
         let sampler = build_sampler!(
             probe.clone(),
             &planar_bands,
@@ -437,25 +383,27 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             GpuDecision::NotAttempted
         };
 
+        let make_dispatcher = |gpu, primary_id, asset_ids, gpu_format| GpuBboxDispatcher {
+            gpu,
+            sampler: &sampler,
+            coords: coord_map.as_gpu_source(w, h),
+            primary_id,
+            asset_ids,
+            asset_decode_masks: &asset_decode_masks,
+            ifd_idx,
+            decode_mask,
+            format: gpu_format,
+            return_mask,
+            custom_lut,
+            color_formula,
+            attempted: std::cell::Cell::new(false),
+        };
+
         if let DispatchMode::Float(gpu_format) = dispatch_mode {
             if !prior_gpu_declined
                 && let Some((ref gpu, ref stats, primary_id, ref asset_ids)) = gpu_ctx
             {
-                let dispatcher = GpuBboxDispatcher {
-                    gpu,
-                    sampler: &sampler,
-                    coords: coord_map.as_gpu_source(w, h),
-                    primary_id,
-                    asset_ids,
-                    asset_decode_masks: &asset_decode_masks,
-                    ifd_idx,
-                    decode_mask,
-                    format: gpu_format,
-                    return_mask,
-                    custom_lut,
-                    color_formula,
-                    attempted: std::cell::Cell::new(false),
-                };
+                let dispatcher = make_dispatcher(gpu, primary_id, asset_ids, gpu_format);
                 if gpu_format == OutputFormat::RawF32
                     && let Some((sopts, desc)) = fused_stats
                     && !sopts.categorical
@@ -495,19 +443,20 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 }
                 gpu_decision = dispatcher.fallback_decision();
             }
-            let raw = render_cpu_raw_f32(&sampler, bands, custom_lut)?;
-            return Ok(BboxRenderOutput::Bytes(
-                encode_f32_float_sink(
-                    raw,
-                    bands.output_bands(),
-                    h,
-                    w,
-                    format,
-                    continuous_alpha.as_deref(),
-                    return_mask,
-                )?,
-                ExecutionReceipt::fused_cpu(gpu_decision),
-            ));
+            return render_cpu_fallback(
+                &sampler,
+                true,
+                bands,
+                bands,
+                w,
+                h,
+                format,
+                return_mask,
+                custom_lut,
+                color_formula,
+                continuous_alpha.as_deref(),
+                gpu_decision,
+            );
         }
 
         let visual_bands = adjusted_style.as_ref().unwrap_or(bands);
@@ -517,21 +466,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             && matches!(dispatch_mode, DispatchMode::Rgba)
             && let Some((ref gpu, ref stats, primary_id, ref asset_ids)) = gpu_ctx
         {
-            let dispatcher = GpuBboxDispatcher {
-                gpu,
-                sampler: &sampler,
-                coords: coord_map.as_gpu_source(w, h),
-                primary_id,
-                asset_ids,
-                asset_decode_masks: &asset_decode_masks,
-                ifd_idx,
-                decode_mask,
-                format,
-                return_mask,
-                custom_lut,
-                color_formula,
-                attempted: std::cell::Cell::new(false),
-            };
+            let dispatcher = make_dispatcher(gpu, primary_id, asset_ids, format);
             if let Some(bytes) = dispatcher.try_rgba(visual_bands) {
                 stats
                     .gpu_dispatches
@@ -541,18 +476,20 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             gpu_decision = dispatcher.fallback_decision();
         }
 
-        Ok(BboxRenderOutput::Bytes(
-            render_cpu_rgba(
-                &sampler,
-                visual_bands,
-                format,
-                return_mask,
-                custom_lut,
-                color_formula,
-                continuous_alpha.as_deref(),
-            )?,
-            ExecutionReceipt::fused_cpu(gpu_decision),
-        ))
+        render_cpu_fallback(
+            &sampler,
+            false,
+            bands,
+            visual_bands,
+            w,
+            h,
+            format,
+            return_mask,
+            custom_lut,
+            color_formula,
+            continuous_alpha.as_deref(),
+            gpu_decision,
+        )
     };
 
     if w * h > 512 * 512 {
@@ -590,9 +527,8 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
 
             let phase1 = admission
                 .run(engine, move |probe| {
-                    let apply_source_unscale = unscale
-                        && (bands_p1.needs_source_unscale(format)
-                            || lut_p1.as_ref().is_some_and(CustomColormap::uses_direct_lookup));
+                    let apply_source_unscale =
+                        should_apply_source_unscale(unscale, &bands_p1, format, lut_p1.as_ref());
                     let continuous_alpha;
                     let (prepared_opt, prepare_declined) = {
                         let sampler = build_sampler!(
@@ -701,11 +637,12 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                     ExecutionReceipt::gpu(),
                                 ));
                             }
-                            let apply_source_unscale = unscale
-                                && (bands_owned.needs_source_unscale(format)
-                                    || lut_owned
-                                        .as_ref()
-                                        .is_some_and(CustomColormap::uses_direct_lookup));
+                            let apply_source_unscale = should_apply_source_unscale(
+                                unscale,
+                                &bands_owned,
+                                format,
+                                lut_owned.as_ref(),
+                            );
                             let sampler = build_sampler!(
                                 probe.clone(),
                                 &planar_bands_async,
@@ -714,38 +651,20 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                 &coord_map,
                                 &cog_tiles,
                             );
-                            if matches!(dispatch_mode, DispatchMode::Float(_)) {
-                                let raw = render_cpu_raw_f32(
-                                    &sampler,
-                                    &bands_owned,
-                                    lut_owned.as_ref(),
-                                )?;
-                                Ok(BboxRenderOutput::Bytes(
-                                    encode_f32_float_sink(
-                                        raw,
-                                        bands_owned.output_bands(),
-                                        h,
-                                        w,
-                                        format,
-                                        continuous_alpha.as_deref(),
-                                        return_mask,
-                                    )?,
-                                    ExecutionReceipt::fused_cpu(GpuDecision::Declined),
-                                ))
-                            } else {
-                                Ok(BboxRenderOutput::Bytes(
-                                    render_cpu_rgba(
-                                        &sampler,
-                                        &visual_bands_owned,
-                                        format,
-                                        return_mask,
-                                        lut_owned.as_ref(),
-                                        cf_owned.as_ref(),
-                                        continuous_alpha.as_deref(),
-                                    )?,
-                                    ExecutionReceipt::fused_cpu(GpuDecision::Declined),
-                                ))
-                            }
+                            render_cpu_fallback(
+                                &sampler,
+                                matches!(dispatch_mode, DispatchMode::Float(_)),
+                                &bands_owned,
+                                &visual_bands_owned,
+                                w,
+                                h,
+                                format,
+                                return_mask,
+                                lut_owned.as_ref(),
+                                cf_owned.as_ref(),
+                                continuous_alpha.as_deref(),
+                                GpuDecision::Declined,
+                            )
                         })
                         .await;
                 }
@@ -778,6 +697,57 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             false,
         )
     }
+}
+
+fn should_apply_source_unscale(
+    unscale: bool,
+    bands: &RenderStyle,
+    format: OutputFormat,
+    custom_lut: Option<&CustomColormap>,
+) -> bool {
+    unscale
+        && (bands.needs_source_unscale(format)
+            || custom_lut.is_some_and(CustomColormap::uses_direct_lookup))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cpu_fallback(
+    sampler: &BboxSampler<'_>,
+    is_float: bool,
+    bands: &RenderStyle,
+    visual_bands: &RenderStyle,
+    w: usize,
+    h: usize,
+    format: OutputFormat,
+    return_mask: bool,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    continuous_alpha: Option<&[f32]>,
+    gpu_decision: GpuDecision,
+) -> Result<BboxRenderOutput, TilerError> {
+    let bytes = if is_float {
+        let raw = render_cpu_raw_f32(sampler, bands, custom_lut)?;
+        encode_f32_float_sink(
+            raw,
+            bands.output_bands(),
+            h,
+            w,
+            format,
+            continuous_alpha,
+            return_mask,
+        )?
+    } else {
+        render_cpu_rgba(
+            sampler,
+            visual_bands,
+            format,
+            return_mask,
+            custom_lut,
+            color_formula,
+            continuous_alpha,
+        )?
+    };
+    Ok(BboxRenderOutput::Bytes(bytes, ExecutionReceipt::fused_cpu(gpu_decision)))
 }
 
 #[cfg(test)]
