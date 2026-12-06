@@ -206,6 +206,115 @@ unsafe fn bilinear_rgb_single_block_row_simd<const N: usize, T: Copy, F: Fn(T) -
 /// - Fast path 1: single-block `U8`, `U16`, or `F32` (zero block-table lookups per pixel).
 /// - Fast path 2: multi-block aligned grid (computes `(x, y)` and block index once per pixel instead of 3×).
 /// - Fallback: per-band `sample_nearest::<true>` for heterogeneous grids.
+#[inline(always)]
+fn is_identity_rgb(inv: [f32; 3], mins: [f32; 3]) -> bool {
+    mins == [0.0, 0.0, 0.0]
+        && (inv[0] - 1.0).abs() < 1e-6
+        && (inv[1] - 1.0).abs() < 1e-6
+        && (inv[2] - 1.0).abs() < 1e-6
+}
+
+#[derive(Clone, Copy)]
+struct SingleBlockGeom {
+    bc: u32,
+    br: u32,
+    stride: usize,
+    max_x: i32,
+    max_y: i32,
+}
+
+#[inline(always)]
+fn match_single_block_rgb_interleaved<'a>(
+    srcs: &[BandSource<'a>; 3],
+) -> Option<(&'a [u8], SingleBlockGeom)> {
+    let (Some((rgb0, 0, bc, br, st)), Some((rgb1, 1, _, _, _)), Some((rgb2, 2, _, _, _))) = (
+        srcs[0].single_block_rgb_u8(),
+        srcs[1].single_block_rgb_u8(),
+        srcs[2].single_block_rgb_u8(),
+    ) else {
+        return None;
+    };
+    if std::ptr::eq(rgb0.as_ptr(), rgb1.as_ptr())
+        && std::ptr::eq(rgb0.as_ptr(), rgb2.as_ptr())
+        && srcs[0].same_grid_as(&srcs[1])
+        && srcs[0].same_grid_as(&srcs[2])
+    {
+        let stride = st * 3;
+        let max_x = (st as i32 - 1).max(0);
+        let max_y = ((rgb0.len() / stride) as i32 - 1).max(0);
+        Some((rgb0, SingleBlockGeom { bc, br, stride, max_x, max_y }))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn match_single_block_rgb_planar<'a, T>(
+    srcs: &[BandSource<'a>; 3],
+    get: impl Fn(&BandSource<'a>) -> Option<(&'a [T], u32, u32, usize)>,
+) -> Option<([&'a [T]; 3], SingleBlockGeom)> {
+    let (Some((r, bc, br, stride)), Some((g, bc1, br1, st1)), Some((b, bc2, br2, st2))) =
+        (get(&srcs[0]), get(&srcs[1]), get(&srcs[2]))
+    else {
+        return None;
+    };
+    if bc == bc1 && br == br1 && stride == st1 && bc == bc2 && br == br2 && stride == st2 {
+        let min_len = r.len().min(g.len()).min(b.len());
+        let max_x = (stride as i32 - 1).max(0);
+        let max_y = ((min_len / stride) as i32 - 1).max(0);
+        Some(([r, g, b], SingleBlockGeom { bc, br, stride, max_x, max_y }))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn sample_planar_nearest_2d_rescaled<const N: usize, T: Copy>(
+    plan: &CoordPlan<N>,
+    py: usize,
+    (planes, geom): ([&[T]; 3], SingleBlockGeom),
+    inv: [f32; 3],
+    mins: [f32; 3],
+    row_rgb: &mut [u8],
+    to_f32: impl Fn(T) -> f32,
+) {
+    let [r, g, b] = planes;
+    let mut u_row = [0.0f32; N];
+    let mut v_row = [0.0f32; N];
+    fill_uv_row(plan, py, &mut u_row, &mut v_row);
+    for px in 0..N {
+        let x = nearest_block_index(u_row[px], geom.bc, geom.max_x);
+        let y = nearest_block_index(v_row[px], geom.br, geom.max_y);
+        let o = y * geom.stride + x;
+        let d = px * 3;
+        row_rgb[d] = rescale_u8(to_f32(r[o]), inv[0], mins[0]);
+        row_rgb[d + 1] = rescale_u8(to_f32(g[o]), inv[1], mins[1]);
+        row_rgb[d + 2] = rescale_u8(to_f32(b[o]), inv[2], mins[2]);
+    }
+}
+
+#[inline(always)]
+fn sample_planar_nearest_1d_rescaled<const N: usize, T: Copy>(
+    planes: [&[T]; 3],
+    y_off: usize,
+    x_idx: &[usize; N],
+    inv: [f32; 3],
+    mins: [f32; 3],
+    row_rgb: &mut [u8],
+    to_f32: impl Fn(T) -> f32,
+) {
+    let rr = &planes[0][y_off..];
+    let rg = &planes[1][y_off..];
+    let rb = &planes[2][y_off..];
+    for px in 0..N {
+        let x = x_idx[px];
+        let d = px * 3;
+        row_rgb[d] = rescale_u8(to_f32(rr[x]), inv[0], mins[0]);
+        row_rgb[d + 1] = rescale_u8(to_f32(rg[x]), inv[1], mins[1]);
+        row_rgb[d + 2] = rescale_u8(to_f32(rb[x]), inv[2], mins[2]);
+    }
+}
+
 pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
     plan: &CoordPlan<N>,
     py: usize,
@@ -214,138 +323,72 @@ pub(super) fn sample_rgb_nearest_row_clean<const N: usize>(
     mins: [f32; 3],
     row_rgb: &mut [u8],
 ) {
-    let identity = mins == [0.0, 0.0, 0.0]
-        && (inv[0] - 1.0).abs() < 1e-6
-        && (inv[1] - 1.0).abs() < 1e-6
-        && (inv[2] - 1.0).abs() < 1e-6;
+    let identity = is_identity_rgb(inv, mins);
 
     // Fast path 0: all 3 bands share ONE interleaved RGB8 slab (Sentinel-2 TCI, NAIP, JPEG/WebP RGB).
-    if let (Some((rgb0, 0, bc, br, st)), Some((rgb1, 1, _, _, _)), Some((rgb2, 2, _, _, _))) = (
-        srcs[0].single_block_rgb_u8(),
-        srcs[1].single_block_rgb_u8(),
-        srcs[2].single_block_rgb_u8(),
-    )
-        && std::ptr::eq(rgb0.as_ptr(), rgb1.as_ptr())
-            && std::ptr::eq(rgb0.as_ptr(), rgb2.as_ptr())
-            && srcs[0].same_grid_as(&srcs[1])
-            && srcs[0].same_grid_as(&srcs[2])
-        {
-            let mut u_row = [0.0f32; N];
-            let mut v_row = [0.0f32; N];
-            fill_uv_row(plan, py, &mut u_row, &mut v_row);
-            let stride3 = st * 3;
-            let max_x = (st as i32 - 1).max(0);
-            let max_y = ((rgb0.len() / stride3) as i32 - 1).max(0);
-            if identity {
-                for px in 0..N {
-                    let x = nearest_block_index(u_row[px], bc, max_x);
-                    let y = nearest_block_index(v_row[px], br, max_y);
-                    let o = y * stride3 + x * 3;
-                    let d = px * 3;
-                    row_rgb[d] = rgb0[o];
-                    row_rgb[d + 1] = rgb0[o + 1];
-                    row_rgb[d + 2] = rgb0[o + 2];
-                }
-            } else {
-                for px in 0..N {
-                    let x = nearest_block_index(u_row[px], bc, max_x);
-                    let y = nearest_block_index(v_row[px], br, max_y);
-                    let o = y * stride3 + x * 3;
-                    let d = px * 3;
-                    row_rgb[d] = rescale_u8(rgb0[o] as f32, inv[0], mins[0]);
-                    row_rgb[d + 1] = rescale_u8(rgb0[o + 1] as f32, inv[1], mins[1]);
-                    row_rgb[d + 2] = rescale_u8(rgb0[o + 2] as f32, inv[2], mins[2]);
-                }
+    if let Some((rgb0, g)) = match_single_block_rgb_interleaved(srcs) {
+        let mut u_row = [0.0f32; N];
+        let mut v_row = [0.0f32; N];
+        fill_uv_row(plan, py, &mut u_row, &mut v_row);
+        if identity {
+            for px in 0..N {
+                let x = nearest_block_index(u_row[px], g.bc, g.max_x);
+                let y = nearest_block_index(v_row[px], g.br, g.max_y);
+                let o = y * g.stride + x * 3;
+                let d = px * 3;
+                row_rgb[d] = rgb0[o];
+                row_rgb[d + 1] = rgb0[o + 1];
+                row_rgb[d + 2] = rgb0[o + 2];
             }
-            return;
+        } else {
+            for px in 0..N {
+                let x = nearest_block_index(u_row[px], g.bc, g.max_x);
+                let y = nearest_block_index(v_row[px], g.br, g.max_y);
+                let o = y * g.stride + x * 3;
+                let d = px * 3;
+                row_rgb[d] = rescale_u8(rgb0[o] as f32, inv[0], mins[0]);
+                row_rgb[d + 1] = rescale_u8(rgb0[o + 1] as f32, inv[1], mins[1]);
+                row_rgb[d + 2] = rescale_u8(rgb0[o + 2] as f32, inv[2], mins[2]);
+            }
         }
+        return;
+    }
 
     // Fast path 1a: single-block planar U8 across all 3 bands.
-    if let (Some((r, bc, br, st)), Some((g, bc1, br1, st1)), Some((b, bc2, br2, st2))) = (
-        srcs[0].single_block_u8(),
-        srcs[1].single_block_u8(),
-        srcs[2].single_block_u8(),
-    )
-        && bc == bc1 && br == br1 && st == st1 && bc == bc2 && br == br2 && st == st2 {
+    if let Some((planes, geom)) =
+        match_single_block_rgb_planar(srcs, BandSource::single_block_u8)
+    {
+        if identity {
+            let [r, g, b] = planes;
             let mut u_row = [0.0f32; N];
             let mut v_row = [0.0f32; N];
             fill_uv_row(plan, py, &mut u_row, &mut v_row);
-            let min_len = r.len().min(g.len()).min(b.len());
-            let max_x = (st as i32 - 1).max(0);
-            let max_y = ((min_len / st) as i32 - 1).max(0);
-            if identity {
-                for px in 0..N {
-                    let x = nearest_block_index(u_row[px], bc, max_x);
-                    let y = nearest_block_index(v_row[px], br, max_y);
-                    let o = y * st + x;
-                    let d = px * 3;
-                    row_rgb[d] = r[o];
-                    row_rgb[d + 1] = g[o];
-                    row_rgb[d + 2] = b[o];
-                }
-            } else {
-                for px in 0..N {
-                    let x = nearest_block_index(u_row[px], bc, max_x);
-                    let y = nearest_block_index(v_row[px], br, max_y);
-                    let o = y * st + x;
-                    let d = px * 3;
-                    row_rgb[d] = rescale_u8(r[o] as f32, inv[0], mins[0]);
-                    row_rgb[d + 1] = rescale_u8(g[o] as f32, inv[1], mins[1]);
-                    row_rgb[d + 2] = rescale_u8(b[o] as f32, inv[2], mins[2]);
-                }
+            for px in 0..N {
+                let x = nearest_block_index(u_row[px], geom.bc, geom.max_x);
+                let y = nearest_block_index(v_row[px], geom.br, geom.max_y);
+                let o = y * geom.stride + x;
+                let d = px * 3;
+                row_rgb[d] = r[o];
+                row_rgb[d + 1] = g[o];
+                row_rgb[d + 2] = b[o];
             }
-            return;
+        } else {
+            sample_planar_nearest_2d_rescaled(plan, py, (planes, geom), inv, mins, row_rgb, f32::from);
         }
+        return;
+    }
 
     // Fast path 1b: single-block planar U16 across all 3 bands (Sentinel-2 / Landsat).
-    if let (Some((r, bc, br, st)), Some((g, bc1, br1, st1)), Some((b, bc2, br2, st2))) = (
-        srcs[0].single_block_u16(),
-        srcs[1].single_block_u16(),
-        srcs[2].single_block_u16(),
-    )
-        && bc == bc1 && br == br1 && st == st1 && bc == bc2 && br == br2 && st == st2 {
-            let mut u_row = [0.0f32; N];
-            let mut v_row = [0.0f32; N];
-            fill_uv_row(plan, py, &mut u_row, &mut v_row);
-            let min_len = r.len().min(g.len()).min(b.len());
-            let max_x = (st as i32 - 1).max(0);
-            let max_y = ((min_len / st) as i32 - 1).max(0);
-            for px in 0..N {
-                let x = nearest_block_index(u_row[px], bc, max_x);
-                let y = nearest_block_index(v_row[px], br, max_y);
-                let o = y * st + x;
-                let d = px * 3;
-                row_rgb[d] = rescale_u8(r[o] as f32, inv[0], mins[0]);
-                row_rgb[d + 1] = rescale_u8(g[o] as f32, inv[1], mins[1]);
-                row_rgb[d + 2] = rescale_u8(b[o] as f32, inv[2], mins[2]);
-            }
-            return;
-        }
+    if let Some(m) = match_single_block_rgb_planar(srcs, BandSource::single_block_u16) {
+        sample_planar_nearest_2d_rescaled(plan, py, m, inv, mins, row_rgb, f32::from);
+        return;
+    }
 
     // Fast path 1c: single-block planar F32 across all 3 bands.
-    if let (Some((r, bc, br, st)), Some((g, bc1, br1, st1)), Some((b, bc2, br2, st2))) = (
-        srcs[0].single_block_flat(),
-        srcs[1].single_block_flat(),
-        srcs[2].single_block_flat(),
-    )
-        && bc == bc1 && br == br1 && st == st1 && bc == bc2 && br == br2 && st == st2 {
-            let mut u_row = [0.0f32; N];
-            let mut v_row = [0.0f32; N];
-            fill_uv_row(plan, py, &mut u_row, &mut v_row);
-            let min_len = r.len().min(g.len()).min(b.len());
-            let max_x = (st as i32 - 1).max(0);
-            let max_y = ((min_len / st) as i32 - 1).max(0);
-            for px in 0..N {
-                let x = nearest_block_index(u_row[px], bc, max_x);
-                let y = nearest_block_index(v_row[px], br, max_y);
-                let o = y * st + x;
-                let d = px * 3;
-                row_rgb[d] = rescale_u8(r[o], inv[0], mins[0]);
-                row_rgb[d + 1] = rescale_u8(g[o], inv[1], mins[1]);
-                row_rgb[d + 2] = rescale_u8(b[o], inv[2], mins[2]);
-            }
-            return;
-        }
+    if let Some(m) = match_single_block_rgb_planar(srcs, BandSource::single_block_flat) {
+        sample_planar_nearest_2d_rescaled(plan, py, m, inv, mins, row_rgb, |v| v);
+        return;
+    }
 
     // Fast path 2: multi-block aligned grid across all 3 bands.
     if srcs[0].same_grid_as(&srcs[1]) && srcs[0].same_grid_as(&srcs[2]) {
@@ -847,31 +890,8 @@ pub(super) enum CleanRgbNearestPlan<'a, const N: usize> {
         x_off3: [usize; N],
         identity: bool,
     },
-    PlanarU8 {
-        r: &'a [u8],
-        g: &'a [u8],
-        b: &'a [u8],
-        v: &'a [f32; N],
-        br: u32,
-        st: usize,
-        max_y: i32,
-        x_idx: [usize; N],
-        identity: bool,
-    },
-    PlanarU16 {
-        r: &'a [u16],
-        g: &'a [u16],
-        b: &'a [u16],
-        v: &'a [f32; N],
-        br: u32,
-        st: usize,
-        max_y: i32,
-        x_idx: [usize; N],
-    },
-    PlanarF32 {
-        r: &'a [f32],
-        g: &'a [f32],
-        b: &'a [f32],
+    Planar {
+        planes: PlanarRgbSlices<'a>,
         v: &'a [f32; N],
         br: u32,
         st: usize,
@@ -881,7 +901,26 @@ pub(super) enum CleanRgbNearestPlan<'a, const N: usize> {
     Generic,
 }
 
+pub(super) enum PlanarRgbSlices<'a> {
+    U8 { planes: [&'a [u8]; 3], identity: bool },
+    U16([&'a [u16]; 3]),
+    F32([&'a [f32]; 3]),
+}
+
 impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
+    fn build_planar(
+        planes: PlanarRgbSlices<'a>,
+        u: &[f32; N],
+        v: &'a [f32; N],
+        geom: SingleBlockGeom,
+    ) -> Self {
+        let mut x_idx = [0usize; N];
+        for px in 0..N {
+            x_idx[px] = nearest_block_index(u[px], geom.bc, geom.max_x);
+        }
+        Self::Planar { planes, v, br: geom.br, st: geom.stride, max_y: geom.max_y, x_idx }
+    }
+
     pub(super) fn build(
         plan: &'a CoordPlan<N>,
         srcs: &[BandSource<'a>; 3],
@@ -891,112 +930,26 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
         let CoordPlan::Separable1D { u, v, .. } = plan else {
             return Self::Generic;
         };
-        let identity = mins == [0.0, 0.0, 0.0]
-            && (inv[0] - 1.0).abs() < 1e-6
-            && (inv[1] - 1.0).abs() < 1e-6
-            && (inv[2] - 1.0).abs() < 1e-6;
+        let identity = is_identity_rgb(inv, mins);
 
-        if let (Some((rgb0, 0, bc, br, st)), Some((rgb1, 1, _, _, _)), Some((rgb2, 2, _, _, _))) = (
-            srcs[0].single_block_rgb_u8(),
-            srcs[1].single_block_rgb_u8(),
-            srcs[2].single_block_rgb_u8(),
-        )
-            && std::ptr::eq(rgb0.as_ptr(), rgb1.as_ptr())
-                && std::ptr::eq(rgb0.as_ptr(), rgb2.as_ptr())
-                && srcs[0].same_grid_as(&srcs[1])
-                && srcs[0].same_grid_as(&srcs[2])
-            {
-                let max_x = (st as i32 - 1).max(0);
-                let stride3 = st * 3;
-                let max_y = ((rgb0.len() / stride3) as i32 - 1).max(0);
-                let mut x_off3 = [0usize; N];
-                for px in 0..N {
-                    x_off3[px] =
-                        nearest_block_index(u[px], bc, max_x) * 3;
-                }
-                return Self::InterleavedRgbU8 {
-                    rgb: rgb0,
-                    v,
-                    br,
-                    stride3,
-                    max_y,
-                    x_off3,
-                    identity,
-                };
+        if let Some((rgb, g)) = match_single_block_rgb_interleaved(srcs) {
+            let mut x_off3 = [0usize; N];
+            for px in 0..N {
+                x_off3[px] = nearest_block_index(u[px], g.bc, g.max_x) * 3;
             }
-        if let (Some((r, bc, br, st)), Some((g, bc1, br1, st1)), Some((b, bc2, br2, st2))) = (
-            srcs[0].single_block_u8(),
-            srcs[1].single_block_u8(),
-            srcs[2].single_block_u8(),
-        )
-            && bc == bc1 && br == br1 && st == st1 && bc == bc2 && br == br2 && st == st2 {
-                let max_x = (st as i32 - 1).max(0);
-                let min_len = r.len().min(g.len()).min(b.len());
-                let max_y = ((min_len / st) as i32 - 1).max(0);
-                let mut x_idx = [0usize; N];
-                for px in 0..N {
-                    x_idx[px] = nearest_block_index(u[px], bc, max_x);
-                }
-                return Self::PlanarU8 {
-                    r,
-                    g,
-                    b,
-                    v,
-                    br,
-                    st,
-                    max_y,
-                    x_idx,
-                    identity,
-                };
-            }
-        if let (Some((r, bc, br, st)), Some((g, bc1, br1, st1)), Some((b, bc2, br2, st2))) = (
-            srcs[0].single_block_u16(),
-            srcs[1].single_block_u16(),
-            srcs[2].single_block_u16(),
-        )
-            && bc == bc1 && br == br1 && st == st1 && bc == bc2 && br == br2 && st == st2 {
-                let max_x = (st as i32 - 1).max(0);
-                let min_len = r.len().min(g.len()).min(b.len());
-                let max_y = ((min_len / st) as i32 - 1).max(0);
-                let mut x_idx = [0usize; N];
-                for px in 0..N {
-                    x_idx[px] = nearest_block_index(u[px], bc, max_x);
-                }
-                return Self::PlanarU16 {
-                    r,
-                    g,
-                    b,
-                    v,
-                    br,
-                    st,
-                    max_y,
-                    x_idx,
-                };
-            }
-        if let (Some((r, bc, br, st)), Some((g, bc1, br1, st1)), Some((b, bc2, br2, st2))) = (
-            srcs[0].single_block_flat(),
-            srcs[1].single_block_flat(),
-            srcs[2].single_block_flat(),
-        )
-            && bc == bc1 && br == br1 && st == st1 && bc == bc2 && br == br2 && st == st2 {
-                let max_x = (st as i32 - 1).max(0);
-                let min_len = r.len().min(g.len()).min(b.len());
-                let max_y = ((min_len / st) as i32 - 1).max(0);
-                let mut x_idx = [0usize; N];
-                for px in 0..N {
-                    x_idx[px] = nearest_block_index(u[px], bc, max_x);
-                }
-                return Self::PlanarF32 {
-                    r,
-                    g,
-                    b,
-                    v,
-                    br,
-                    st,
-                    max_y,
-                    x_idx,
-                };
-            }
+            return Self::InterleavedRgbU8 {
+                rgb, v, br: g.br, stride3: g.stride, max_y: g.max_y, x_off3, identity,
+            };
+        }
+        if let Some((planes, geom)) = match_single_block_rgb_planar(srcs, BandSource::single_block_u8) {
+            return Self::build_planar(PlanarRgbSlices::U8 { planes, identity }, u, v, geom);
+        }
+        if let Some((planes, geom)) = match_single_block_rgb_planar(srcs, BandSource::single_block_u16) {
+            return Self::build_planar(PlanarRgbSlices::U16(planes), u, v, geom);
+        }
+        if let Some((planes, geom)) = match_single_block_rgb_planar(srcs, BandSource::single_block_flat) {
+            return Self::build_planar(PlanarRgbSlices::F32(planes), u, v, geom);
+        }
         Self::Generic
     }
 
@@ -1041,84 +994,31 @@ impl<'a, const N: usize> CleanRgbNearestPlan<'a, N> {
                     }
                 }
             }
-            Self::PlanarU8 {
-                r,
-                g,
-                b,
-                v,
-                br,
-                st,
-                max_y,
-                x_idx,
-                identity,
-            } => {
+            Self::Planar { planes, v, br, st, max_y, x_idx } => {
                 let y = nearest_block_index(v[py], *br, *max_y);
                 let y_off = y * *st;
-                let rr = &r[y_off..];
-                let rg = &g[y_off..];
-                let rb = &b[y_off..];
-                if *identity {
-                    for px in 0..N {
-                        let x = x_idx[px];
-                        let d = px * 3;
-                        row_rgb[d] = rr[x];
-                        row_rgb[d + 1] = rg[x];
-                        row_rgb[d + 2] = rb[x];
+                match planes {
+                    PlanarRgbSlices::U8 { planes, identity: true } => {
+                        let rr = &planes[0][y_off..];
+                        let rg = &planes[1][y_off..];
+                        let rb = &planes[2][y_off..];
+                        for px in 0..N {
+                            let x = x_idx[px];
+                            let d = px * 3;
+                            row_rgb[d] = rr[x];
+                            row_rgb[d + 1] = rg[x];
+                            row_rgb[d + 2] = rb[x];
+                        }
                     }
-                } else {
-                    for px in 0..N {
-                        let x = x_idx[px];
-                        let d = px * 3;
-                        row_rgb[d] = rescale_u8(rr[x] as f32, inv[0], mins[0]);
-                        row_rgb[d + 1] = rescale_u8(rg[x] as f32, inv[1], mins[1]);
-                        row_rgb[d + 2] = rescale_u8(rb[x] as f32, inv[2], mins[2]);
+                    PlanarRgbSlices::U8 { planes, identity: false } => {
+                        sample_planar_nearest_1d_rescaled(*planes, y_off, x_idx, inv, mins, row_rgb, f32::from);
                     }
-                }
-            }
-            Self::PlanarU16 {
-                r,
-                g,
-                b,
-                v,
-                br,
-                st,
-                max_y,
-                x_idx,
-            } => {
-                let y = nearest_block_index(v[py], *br, *max_y);
-                let y_off = y * *st;
-                let rr = &r[y_off..];
-                let rg = &g[y_off..];
-                let rb = &b[y_off..];
-                for px in 0..N {
-                    let x = x_idx[px];
-                    let d = px * 3;
-                    row_rgb[d] = rescale_u8(rr[x] as f32, inv[0], mins[0]);
-                    row_rgb[d + 1] = rescale_u8(rg[x] as f32, inv[1], mins[1]);
-                    row_rgb[d + 2] = rescale_u8(rb[x] as f32, inv[2], mins[2]);
-                }
-            }
-            Self::PlanarF32 {
-                r,
-                g,
-                b,
-                v,
-                br,
-                st,
-                max_y,
-                x_idx,
-            } => {
-                let y = nearest_block_index(v[py], *br, *max_y);
-                let y_off = y * *st;
-                let rr = &r[y_off..];
-                let rg = &g[y_off..];
-                let rb = &b[y_off..];
-                for px in 0..N {
-                    let x = x_idx[px];
-                    let d = px * 3;
-                    row_rgb[d] = rescale_u8(rr[x], inv[0], mins[0]);
-                    row_rgb[d + 1] = rescale_u8(rg[x], inv[1], mins[1]);
-                    row_rgb[d + 2] = rescale_u8(rb[x], inv[2], mins[2]);
+                    PlanarRgbSlices::U16(planes) => {
+                        sample_planar_nearest_1d_rescaled(*planes, y_off, x_idx, inv, mins, row_rgb, f32::from);
+                    }
+                    PlanarRgbSlices::F32(planes) => {
+                        sample_planar_nearest_1d_rescaled(*planes, y_off, x_idx, inv, mins, row_rgb, |x| x);
+                    }
                 }
             }
             Self::Generic => sample_rgb_nearest_row_clean(plan, py, srcs, inv, mins, row_rgb),
