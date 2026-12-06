@@ -65,7 +65,7 @@ impl NearestGrid {
         if !c.is_finite() {
             return -1;
         }
-        let i = crate::geo::nearest_cell(f64::from(c));
+        let i = cogzilla_kernel::nearest_index(c);
         if i >= 0 && i < dim { i } else { -1 }
     }
 
@@ -346,14 +346,10 @@ impl<'a> BboxSampler<'a> {
     }
 
     fn init_wide(&self, mode: ResampleMode) -> Option<WidenedSampler> {
+        // Fixed cubic falls back to bilinear on a missing tap, including on separable grids.
         let use_sep = matches!(self.coord_map, BboxCoordMap::Separable { .. })
-            && matches!(
-                mode,
-                ResampleMode::Bilinear
-                    | ResampleMode::Cubic
-                    | ResampleMode::CubicSpline
-                    | ResampleMode::Lanczos
-            );
+            && mode.convolution_radius() != 0
+            && mode != ResampleMode::Cubic;
         if !self.widen_kernel && !use_sep {
             return None;
         }
@@ -448,96 +444,14 @@ impl<'a> BboxSampler<'a> {
             );
         }
         if let Some(fp) = self.oblique
-            && crate::geo::is_footprint_resample(mode)
+            && mode.is_footprint()
         {
             return fp.sample(src, f64::from(u), f64::from(v), mode) as f32;
         }
-        let ifd_w_i = self.ifd_width as i32;
-        let ifd_h_i = self.ifd_height as i32;
-        match mode {
-            ResampleMode::Nearest => {
-                let xi = crate::geo::nearest_cell(f64::from(u));
-                let yi = crate::geo::nearest_cell(f64::from(v));
-                if xi >= 0
-                    && yi >= 0
-                    && xi < ifd_w_i
-                    && yi < ifd_h_i
-                    && src.nodata_override().is_none()
-                {
-                    src.sample_inbounds(xi as u32, yi as u32)
-                } else {
-                    src.sample_checked(xi, yi)
-                }
-            }
-            ResampleMode::Bilinear
-            | ResampleMode::Cubic
-            | ResampleMode::CubicSpline
-            | ResampleMode::Lanczos
-                if self.wide_for(mode).is_some() =>
-            {
-                self.wide_for(mode).map_or(f32::NAN, |w| w.sample(src, u, v))
-            }
-            ResampleMode::Cubic => cogzilla_kernel::sample_cubic(src, u, v),
-            ResampleMode::Bilinear => {
-                let x0_f = u.floor();
-                let y0_f = v.floor();
-                let fx = u - x0_f;
-                let fy = v - y0_f;
-                let x0 = x0_f as i32;
-                let y0 = y0_f as i32;
-                let (v00, v10, v01, v11) = if x0 >= 0
-                    && y0 >= 0
-                    && (x0 + 1) < ifd_w_i
-                    && (y0 + 1) < ifd_h_i
-                    && src.nodata_override().is_none()
-                {
-                    src.sample_quad_inbounds(x0 as u32, y0 as u32)
-                } else {
-                    (
-                        src.sample_checked(x0, y0),
-                        src.sample_checked(x0 + 1, y0),
-                        src.sample_checked(x0, y0 + 1),
-                        src.sample_checked(x0 + 1, y0 + 1),
-                    )
-                };
-                let omx = 1.0 - fx;
-                let omy = 1.0 - fy;
-                if !(v00.is_nan() || v10.is_nan() || v01.is_nan() || v11.is_nan()) {
-                    let top = v00 * omx + v10 * fx;
-                    let bot = v01 * omx + v11 * fx;
-                    return top * omy + bot * fy;
-                }
-                let (w_lim, h_lim) = (src.ifd_w(), src.ifd_h());
-                let (mut sum, mut wsum, mut wtot) = (0.0f32, 0.0f32, 0.0f32);
-                for (rx, ry, val, wt) in [
-                    (x0, y0, v00, omx * omy),
-                    (x0 + 1, y0, v10, fx * omy),
-                    (x0, y0 + 1, v01, omx * fy),
-                    (x0 + 1, y0 + 1, v11, fx * fy),
-                ] {
-                    if rx >= 0 && rx < w_lim && ry >= 0 && ry < h_lim {
-                        wtot += wt;
-                        if !val.is_nan() {
-                            sum += val * wt;
-                            wsum += wt;
-                        }
-                    }
-                }
-                if wsum >= 0.5 * wtot && wsum > 1e-6 {
-                    sum / wsum
-                } else {
-                    f32::NAN
-                }
-            }
-            other => cogzilla_kernel::sample_general_unwidened(
-                src,
-                u,
-                v,
-                self.footprint_sx,
-                self.footprint_sy,
-                other,
-            ),
+        if mode.convolution_radius() != 0 && let Some(wide) = self.wide_for(mode) {
+            return wide.sample(src, u, v);
         }
+        cogzilla_kernel::sample_general_unwidened(src, u, v, self.footprint_sx, self.footprint_sy, mode)
     }
 
     pub(super) fn sample(&self, src: &BandSource<'_>, u: f32, v: f32) -> f32 {
@@ -1308,6 +1222,33 @@ mod tests {
         let (m5, mso5) = sampler_multi.band_refs(5);
         assert_eq!(mso5, (0.5, -3.0));
         assert_eq!(m5[0].unwrap().data.get_f32(0), 200.0);
+    }
+
+    #[test]
+    fn fixed_point_sampling_at_cell_and_raster_edges() {
+        let map = BboxCoordMap::Exact2D { u_map: vec![0.0], v_map: vec![0.0] };
+        let tiles = vec![vec![Some(Arc::new(DecodedTile { bands: vec![make_f32_band(1, 1, &[7.0])] }))]];
+        let sampler = BboxSampler::new(default_params(1, 1, 1, 1, &map, &tiles));
+        let refs = sampler.band_refs(1);
+        let src = sampler.make_src(&refs);
+        assert_eq!(sampler.sample_mode(&src, -0.5, 0.0, ResampleMode::Bilinear), 7.0);
+        assert!(sampler.sample_mode(&src, -0.75, 0.0, ResampleMode::Bilinear).is_nan());
+        let lo = 0.5_f32.next_down();
+        assert_eq!(NearestGrid::nearest_index(lo, 1), 0);
+        assert_eq!(sampler.sample_mode(&src, lo, 0.0, ResampleMode::Nearest), 7.0);
+    }
+
+    #[test]
+    fn fixed_separable_cubic_falls_back_on_a_missing_tap() {
+        let map = BboxCoordMap::Separable { u_cols: vec![1.5], v_rows: vec![0.0] };
+        let band = make_f32_band(4, 1, &[f32::NAN, 0.0, 16.0, 0.0]);
+        let tiles = vec![vec![Some(Arc::new(DecodedTile { bands: vec![band] }))]];
+        let mut params = default_params(1, 1, 4, 1, &map, &tiles);
+        params.resample = ResampleMode::Cubic;
+        let sampler = BboxSampler::new(params);
+        let refs = sampler.band_refs(1);
+        let src = sampler.make_src(&refs);
+        assert_eq!(sampler.sample(&src, 1.5, 0.0), 8.0);
     }
 
     #[test]

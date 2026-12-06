@@ -69,7 +69,7 @@ pub(crate) async fn render_zarr_tile_with_ctx<Z: ZarrStore>(
             || spec.custom_cmap.is_some()
             || spec.color_formula.is_some());
     let needs_general = (matches!(geo.grid, cogzilla_zarr::ZarrGrid::Rectilinear1D(_))
-        && super::grid_coords::is_footprint(opts.resample))
+        && opts.resample.is_footprint())
         || spec.alg.is_some()
         || spec.expr.is_some()
         || spec.color_formula.is_some()

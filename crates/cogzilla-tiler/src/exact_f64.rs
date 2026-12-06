@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::ResampleMode;
+use cogzilla_kernel::{ResampleMode, footprint_cells, nearest_index_f64};
 use cogzilla_proj::LonDomain;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::PlanarConfig;
@@ -13,7 +13,6 @@ use cogzilla_zonal::PolygonMask;
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
-use crate::geo::{footprint_cells, nearest_cell};
 
 #[inline]
 pub(crate) fn decode_mask_for_ifd(
@@ -76,27 +75,6 @@ pub struct ExactF64RenderRequest<'a> {
     pub allow_empty: bool,
     /// Orthorectification / RPC options.
     pub ortho: &'a crate::ortho::OrthoOptions,
-}
-
-/// Full-precision `f64` data-array renderer for wide TIFF sample types (`Uint32`, `Int32`,
-/// `Uint64`, `Int64`, `Float64`) on unstyled `.npy` and `.tif` routes (`/cog/preview`,
-/// `/cog/bbox`, `/cog/feature`, `/cog/tiles`), bypassing `f32` quantization while leaving the
-/// hot 8-bit/f32 render path untouched.
-#[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
-fn clamped_window(
-    u: (f64, f64),
-    v: (f64, f64),
-    pad: (i32, i32),
-    dims: (u32, u32),
-) -> (u32, u32, u32, u32) {
-    let max_c = (dims.0 as i32 - 1).max(0);
-    let max_r = (dims.1 as i32 - 1).max(0);
-    (
-        (u.0.floor() as i32).saturating_sub(pad.0).clamp(0, max_c) as u32,
-        (u.1.ceil() as i32).saturating_add(pad.0).clamp(0, max_c) as u32,
-        (v.0.floor() as i32).saturating_sub(pad.1).clamp(0, max_r) as u32,
-        (v.1.ceil() as i32).saturating_add(pad.1).clamp(0, max_r) as u32,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -166,7 +144,7 @@ fn sample_integer_band<'a, T: Ord>(
             continue;
         }
         *slot = if mode == ResampleMode::Nearest {
-            sample(src, nearest_cell(u), nearest_cell(v))
+            sample(src, nearest_index_f64(u), nearest_index_f64(v))
         } else if let Some(fp) = oblique {
             fp.extrema(u, v, src, mode == ResampleMode::Min, |x, y| sample(src, x, y))
         } else {
@@ -201,6 +179,7 @@ fn validate_bands(bands_1based: &[u16], samples_per_pixel: u16) -> Result<(), Ti
     Ok(())
 }
 
+/// Render a wide numeric bbox, preview, feature, or tile without narrowing samples to f32.
 pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,
@@ -419,7 +398,7 @@ async fn sample_exact_into<S: CogBlockStore>(
     };
     let ifd = &cog.index.ifds[ifd_idx];
     // Source-pixel footprint of one output pixel, for widened kernels and footprint modes.
-    let footprint = (!native_preview && rpc_ctx.is_none() && crate::geo::is_footprint_resample(resample))
+    let footprint = (!native_preview && rpc_ctx.is_none() && resample.is_footprint())
         .then(|| crate::geo::PixelFootprint::for_rotated_ifd(ifd, &crs, dst_crs, bbox, dlx, dly))
         .flatten();
     let oblique = footprint.filter(|p| p.oblique());
@@ -438,9 +417,8 @@ async fn sample_exact_into<S: CogBlockStore>(
         (1.0, 1.0)
     };
     let (scale_x, scale_y) = (scale_x_f64 as f32, scale_y_f64 as f32);
-    let widen_kernel = resample != ResampleMode::Nearest
-        && cogzilla_kernel::kernel_widens(resample, scale_x, scale_y);
-    let is_footprint_mode = crate::geo::is_footprint_resample(resample);
+    let widen_kernel = cogzilla_kernel::kernel_widens(resample, scale_x, scale_y);
+    let is_footprint_mode = resample.is_footprint();
     validate_bands(bands_1based, ifd.samples_per_pixel)?;
 
     let mut us = vec![f64::NAN; w * h];
@@ -551,35 +529,16 @@ async fn sample_exact_into<S: CogBlockStore>(
             )));
         }
     }
-    let win = if widen_kernel {
-        let mx = cogzilla_kernel::widened_kernel_radius(resample, scale_x).ceil() as i32 + 1;
-        let my = cogzilla_kernel::widened_kernel_radius(resample, scale_y).ceil() as i32 + 1;
-        clamped_window((min_u, max_u), (min_v, max_v), (mx, my), (ifd.width, ifd.height))
-    } else if is_footprint_mode {
-        let cols = |u| footprint_cells(u, scale_x_f64, ifd.width as i32);
-        let rows = |v| footprint_cells(v, scale_y_f64, ifd.height as i32);
-        (
-            cols(min_u).start as u32,
-            cols(max_u).end.saturating_sub(1).max(0) as u32,
-            rows(min_v).start as u32,
-            rows(max_v).end.saturating_sub(1).max(0) as u32,
-        )
-    } else {
-        let pad: i32 = match resample {
-            ResampleMode::Lanczos => 3,
-            ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Gauss => 2,
-            _ => 1,
-        };
-        clamped_window((min_u, max_u), (min_v, max_v), (pad, pad), (ifd.width, ifd.height))
-    };
     if !min_u.is_finite() || !min_v.is_finite() {
         return Ok(());
     }
+    let (c0, c1) = resample.fetch_bounds(min_u, max_u, scale_x_f64, widen_kernel, 0, ifd.width);
+    let (r0, r1) = resample.fetch_bounds(min_v, max_v, scale_y_f64, widen_kernel, 0, ifd.height);
     for_each_band_source(
         engine,
         cog,
         ifd_idx,
-        win,
+        (c0, c1, r0, r1),
         bands_1based,
         return_mask,
         nodata_override,

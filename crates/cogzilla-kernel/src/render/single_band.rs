@@ -462,13 +462,11 @@ impl<const N: usize> SeparableBilinearPlan<N> {
     }
 }
 
-/// Bit-identical bilinear quad blend matching `sample_bilinear::<CLEAN>` for 4 in-bounds taps.
+/// Bilinear blend of four in-bounds taps.
 #[inline(always)]
 fn blend_quad<const CLEAN: bool>(v00: f32, v10: f32, v01: f32, v11: f32, fx: f32, fy: f32) -> f32 {
     if CLEAN {
-        let top = v00 + (v10 - v00) * fx;
-        let bot = v01 + (v11 - v01) * fx;
-        top + (bot - top) * fy
+        super::blend_clean_quad(v00, v10, v01, v11, fx, fy)
     } else {
         let w00 = (1.0 - fx) * (1.0 - fy);
         let w10 = fx * (1.0 - fy);
@@ -1590,6 +1588,8 @@ mod tests {
 
     #[test]
     fn blend_quad_clean_and_dirty_nodata_weight_threshold() {
+        let m = f32::MAX;
+        assert_eq!(blend_quad::<true>(m, -m, m, -m, 0.5, 0.5), 0.0);
         // Clean corners
         assert_eq!(blend_quad::<true>(10.0, 20.0, 30.0, 40.0, 0.0, 0.0), 10.0);
         assert_eq!(blend_quad::<true>(10.0, 20.0, 30.0, 40.0, 1.0, 0.0), 20.0);

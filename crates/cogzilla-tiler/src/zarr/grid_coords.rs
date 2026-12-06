@@ -2,7 +2,7 @@
 
 use cogzilla_kernel::{
     BandSource, ResampleMode, exact_coord_scale, kernel_widens, sample_complex_general_scaled,
-    sample_f64_scaled, sample_general_scaled, widened_kernel_radius,
+    sample_f64_scaled, sample_general_scaled,
 };
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
@@ -11,44 +11,15 @@ use cogzilla_zonal::PolygonMask;
 
 use super::grid::{ZarrRectPlan, ZarrRectUvParams, plan_zarr_rect_uv};
 
-pub(super) fn is_footprint(mode: ResampleMode) -> bool {
-    matches!(
-        mode,
-        ResampleMode::Average
-            | ResampleMode::Mode
-            | ResampleMode::Rms
-            | ResampleMode::Min
-            | ResampleMode::Max
-            | ResampleMode::Med
-            | ResampleMode::Q1
-            | ResampleMode::Q3
-            | ResampleMode::Sum
-    )
-}
-
 /// Source-pixel fetch margin `(pad_x, pad_y)` required around `[min_u..max_u, min_v..max_v]`
 /// so footprint reductions and widened downsampling kernels see every contributing source pixel.
 #[inline]
 pub(super) fn zarr_resample_pad(mode: ResampleMode, sx: f32, sy: f32) -> (u32, u32) {
     let sx = if sx.is_finite() { sx.abs() } else { 1.0 };
     let sy = if sy.is_finite() { sy.abs() } else { 1.0 };
-    if kernel_widens(mode, sx, sy) {
-        let px = (widened_kernel_radius(mode, sx).ceil() as u32)
-            .saturating_add(1)
-            .max(2);
-        let py = (widened_kernel_radius(mode, sy).ceil() as u32)
-            .saturating_add(1)
-            .max(2);
-        (px, py)
-    } else if is_footprint(mode) {
-        let px = ((0.5 * sx).ceil() as u32).saturating_add(1).max(2);
-        let py = ((0.5 * sy).ceil() as u32).saturating_add(1).max(2);
-        (px, py)
-    } else if mode == ResampleMode::Lanczos {
-        (3, 3)
-    } else {
-        (2, 2)
-    }
+    let widened = kernel_widens(mode, sx, sy);
+    let pad = |s: f32| mode.fetch_margin(s.into(), widened, 0).1.max(2) as u32;
+    (pad(sx), pad(sy))
 }
 
 #[inline]
@@ -995,7 +966,7 @@ pub(super) fn build_rect_coords(
             detail: e.to_string(),
         }
     })?;
-    if !native_preview && is_footprint(resample)
+    if !native_preview && resample.is_footprint()
         && let Some(built) = rectilinear_footprints(params, layout)
     {
         return Ok((built.wx0 < built.wx1 && built.wy0 < built.wy1).then_some(built));

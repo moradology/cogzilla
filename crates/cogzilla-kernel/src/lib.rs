@@ -162,6 +162,7 @@ pub use jpeg_fast::{
     try_encode_jpeg_gray, try_encode_jpeg_rgb, try_encode_jpeg_rgba, try_encode_jpeg_rgba_as,
 };
 pub use render::{
+    checked_bilinear, checked_cubic, footprint_cells, nearest_index, nearest_index_f64,
     ArrayEncoding, ComplexMode, CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams,
     OpennessKind, OutputFormat, PansharpenMethod, PansharpenParams, ResampleMode, RgbStyle,
     ScalarColorizer, SingleBandStyle, SpeckleAlgorithm, apply_speckle_post_planes,

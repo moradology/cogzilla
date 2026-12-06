@@ -332,31 +332,7 @@ pub(crate) async fn run_heavy_cpu_render_with_semaphore<R>(
 /// Resampling kernel support margin `(lo, hi)` in source pixels relative to
 /// `[floor(min), floor(max)]`.
 pub fn resample_fetch_margin(resample: ResampleMode, halo_out_px: usize) -> (i32, i32) {
-    let (lo, hi) = match resample {
-        ResampleMode::Nearest => (0, 0),
-        ResampleMode::Bilinear => (0, 1),
-        ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Gauss => (1, 2),
-        ResampleMode::Lanczos => (2, 3),
-        // Footprint modes (Average/Mode/Rms/Min/Max/Med/Q1/Q3/Sum) use exact footprint bounds in
-        // `render_bbox_impl` and `tile_fetch_range_for_plan`.
-        _ => (1, 2),
-    };
-    if halo_out_px > 0 {
-        let extra = (halo_out_px as i32) + 1;
-        (lo + extra, hi + extra)
-    } else {
-        (lo, hi)
-    }
-}
-
-/// Convert an output halo to fetch padding in source pixels along each axis.
-#[inline]
-pub(crate) fn source_halo_padding(halo_out_px: usize, sx: f32, sy: f32) -> (i32, i32) {
-    if halo_out_px == 0 {
-        return (0, 0);
-    }
-    let padding = |scale: f32| ((halo_out_px as f32) * scale.max(1.0)).ceil() as i32 + 1;
-    (padding(sx), padding(sy))
+    resample.fetch_margin(1.0, false, halo_out_px)
 }
 
 /// Compute the inclusive source tile range `(tx0, tx1, ty0, ty1)` required to sample `plan`
@@ -368,47 +344,14 @@ pub(crate) fn tile_fetch_range_for_plan<const N: usize>(
     halo_out_px: usize,
     ifd: &cogzilla_tiff::IfdMeta,
 ) -> (u32, u32, u32, u32) {
-    let is_footprint = matches!(
-        resample,
-        ResampleMode::Average
-            | ResampleMode::Mode
-            | ResampleMode::Rms
-            | ResampleMode::Min
-            | ResampleMode::Max
-            | ResampleMode::Med
-            | ResampleMode::Q1
-            | ResampleMode::Q3
-            | ResampleMode::Sum
-    );
-    let (sx, sy) = if is_footprint || resample != ResampleMode::Nearest || halo_out_px > 0 {
+    let (sx, sy) = if resample != ResampleMode::Nearest || halo_out_px > 0 {
         cogzilla_kernel::coord_plan_scale(plan)
     } else {
         (1.0, 1.0)
     };
-    let widened = if is_footprint || resample == ResampleMode::Nearest {
-        None
-    } else {
-        cogzilla_kernel::kernel_widens(resample, sx, sy).then_some((sx, sy))
-    };
-    let (pad_lo_x, pad_hi_x, pad_lo_y, pad_hi_y) = if is_footprint {
-        let hx = (0.5 * sx).ceil().max(1.0) as i32;
-        let hy = (0.5 * sy).ceil().max(1.0) as i32;
-        let (ex, ey) = source_halo_padding(halo_out_px, sx, sy);
-        (hx + ex, hx + ex + 1, hy + ey, hy + ey + 1)
-    } else if let Some((sx, sy)) = widened {
-        // GDAL-style widened kernel: the support grows to `radius * scale` source pixels.
-        let hx = cogzilla_kernel::widened_kernel_radius(resample, sx).ceil().max(1.0) as i32;
-        let hy = cogzilla_kernel::widened_kernel_radius(resample, sy).ceil().max(1.0) as i32;
-        let (ex, ey) = source_halo_padding(halo_out_px, sx, sy);
-        (hx + ex, hx + ex + 1, hy + ey, hy + ey + 1)
-    } else if halo_out_px > 1 {
-        let (lo, hi) = resample_fetch_margin(resample, 0);
-        let (ex, ey) = source_halo_padding(halo_out_px, sx, sy);
-        (lo + ex, hi + ex, lo + ey, hi + ey)
-    } else {
-        let (lo, hi) = resample_fetch_margin(resample, halo_out_px);
-        (lo, hi, lo, hi)
-    };
+    let widened = cogzilla_kernel::kernel_widens(resample, sx, sy);
+    let (pad_lo_x, pad_hi_x) = resample.fetch_margin(sx.into(), widened, halo_out_px);
+    let (pad_lo_y, pad_hi_y) = resample.fetch_margin(sy.into(), widened, halo_out_px);
     if pad_lo_x > 0 || pad_hi_x > 1 || pad_lo_y > 0 || pad_hi_y > 1 {
         // CoordPlan::src_pixel_bounds() is the exact bilinear footprint [floor(min), floor(max)+1].
         let extra_lo_x = pad_lo_x;

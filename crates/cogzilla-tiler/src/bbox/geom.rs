@@ -8,12 +8,12 @@ use cogzilla_proj::CrsModel;
 use cogzilla_zonal::PolygonMask;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::{TilerContext, source_halo_padding};
+use crate::cog::TilerContext;
 use crate::error::TilerError;
 use crate::ortho::{OrthoOptions, PrefetchedDem, ResolvedCogRpc};
 
 use super::coord_map::BboxCoordMap;
-use crate::geo::nearest_cell;
+use cogzilla_kernel::{nearest_index, nearest_index_f64};
 
 pub(super) struct BboxGridGeom {
     pub(super) coord_map: BboxCoordMap,
@@ -248,7 +248,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         None
     };
 
-    let footprint = (!native_preview && rpc_ctx.is_none() && crate::geo::is_footprint_resample(resample))
+    let footprint = (!native_preview && rpc_ctx.is_none() && resample.is_footprint())
         .then(|| {
             let (dx, dy) = dst_affine.map_or((dlx, dly), |aff| (aff.a, -aff.e));
             crate::geo::PixelFootprint::for_rotated_ifd(ifd, crs, dst_crs, bbox, dx, dy)
@@ -276,7 +276,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         (scale(target_rx, ifd_rx), scale(target_ry, ifd_ry))
     };
 
-    let is_footprint_mode = crate::geo::is_footprint_resample(resample);
+    let is_footprint_mode = resample.is_footprint();
     let (margin_x, margin_y) =
         if is_footprint_mode { (0.5 + 0.5 * footprint_sx, 0.5 + 0.5 * footprint_sy) } else { (1.0, 1.0) };
     let u_limit = (ifd.width as f64 + f64::from(margin_x) - 1.0) as f32;
@@ -284,8 +284,8 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     // Keep fractional coordinates when their f32 representation selects the same cell.
     let compact = move |c: f64| {
         let narrow = c as f32;
-        if resample == ResampleMode::Nearest && nearest_cell(f64::from(narrow)) != nearest_cell(c) {
-            nearest_cell(c) as f32
+        if resample == ResampleMode::Nearest && nearest_index(narrow) != nearest_index_f64(c) {
+            nearest_index_f64(c) as f32
         } else {
             narrow
         }
@@ -810,56 +810,17 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         false
     };
 
-    let max_c = (ifd.width as i32 - 1).max(0);
-    let max_r = (ifd.height as i32 - 1).max(0);
-    let widen_kernel = resample != ResampleMode::Nearest
-        && dst_affine.is_none_or(|a| a.is_axis_aligned())
+    let widen_kernel = dst_affine.is_none_or(|a| a.is_axis_aligned())
         && cogzilla_kernel::kernel_widens(resample, footprint_sx, footprint_sy);
-    let (c0, c1, r0, r1) = if empty_but_overlapping {
-        (0u32, 0u32, 0u32, 0u32)
-    } else if widen_kernel {
-        let (ex, ey) = source_halo_padding(halo_out_px, footprint_sx, footprint_sy);
-        let hx = cogzilla_kernel::widened_kernel_radius(resample, footprint_sx).ceil() as i32 + ex;
-        let hy = cogzilla_kernel::widened_kernel_radius(resample, footprint_sy).ceil() as i32 + ey;
-        (
-            (min_u.floor() as i32).saturating_sub(hx).clamp(0, max_c) as u32,
-            (max_u.ceil() as i32).saturating_add(hx).clamp(0, max_c) as u32,
-            (min_v.floor() as i32).saturating_sub(hy).clamp(0, max_r) as u32,
-            (max_v.ceil() as i32).saturating_add(hy).clamp(0, max_r) as u32,
-        )
-    } else if halo_out_px > 0 {
-        let (base_lo, base_hi) = crate::cog::resample_fetch_margin(resample, 0);
-        let (ex, ey) = source_halo_padding(halo_out_px, footprint_sx, footprint_sy);
-        (
-            (min_u.floor() as i32).saturating_sub(base_lo + ex).clamp(0, max_c) as u32,
-            (max_u.floor() as i32).saturating_add(base_hi + ex).clamp(0, max_c) as u32,
-            (min_v.floor() as i32).saturating_sub(base_lo + ey).clamp(0, max_r) as u32,
-            (max_v.floor() as i32).saturating_add(base_hi + ey).clamp(0, max_r) as u32,
-        )
-    } else if resample == ResampleMode::Nearest {
-        (
-            nearest_cell(f64::from(min_u)).clamp(0, max_c) as u32,
-            nearest_cell(f64::from(max_u)).clamp(0, max_c) as u32,
-            nearest_cell(f64::from(min_v)).clamp(0, max_r) as u32,
-            nearest_cell(f64::from(max_v)).clamp(0, max_r) as u32,
-        )
-    } else if is_footprint_mode {
-        let (hx, hy) = (0.5 * footprint_sx, 0.5 * footprint_sy);
-        (
-            ((min_u + 0.5 - hx).floor() as i32).clamp(0, max_c) as u32,
-            (((max_u + 0.5 + hx).ceil() as i32) - 1).clamp(0, max_c) as u32,
-            ((min_v + 0.5 - hy).floor() as i32).clamp(0, max_r) as u32,
-            (((max_v + 0.5 + hy).ceil() as i32) - 1).clamp(0, max_r) as u32,
-        )
-    } else {
-        let (lo, hi) = crate::cog::resample_fetch_margin(resample, 0);
-        (
-            (min_u.floor() as i32).saturating_sub(lo).clamp(0, max_c) as u32,
-            (max_u.floor() as i32).saturating_add(hi).clamp(0, max_c) as u32,
-            (min_v.floor() as i32).saturating_sub(lo).clamp(0, max_r) as u32,
-            (max_v.floor() as i32).saturating_add(hi).clamp(0, max_r) as u32,
-        )
+    let bounds = |lo: f32, hi: f32, scale: f32, dim| {
+        if empty_but_overlapping {
+            (0, 0)
+        } else {
+            resample.fetch_bounds(lo.into(), hi.into(), scale.into(), widen_kernel, halo_out_px, dim)
+        }
     };
+    let (c0, c1) = bounds(min_u, max_u, footprint_sx, ifd.width);
+    let (r0, r1) = bounds(min_v, max_v, footprint_sy, ifd.height);
     let tx1 = (c1 / ifd.tile_width).min(ifd.tiles_across.saturating_sub(1));
     let tx0 = (c0 / ifd.tile_width).min(tx1);
     let ty1 = (r1 / ifd.tile_height).min(ifd.tiles_down.saturating_sub(1));

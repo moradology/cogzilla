@@ -93,6 +93,14 @@ pub use mercator::{
     lonlat_deg_to_mercator_checked, mercator_cos_lat, mercator_to_lonlat_deg,
     mercator_to_lonlat_rad, tile_bounds_3857, tile_ground_dxy_3857,
 };
+
+/// Nearest source cell for a full-precision pixel-center coordinate, with ties going to the
+/// higher index (`0.5` -> `1`, `0.5_f64.next_down()` -> `0`).
+#[inline(always)]
+pub fn nearest_index_f64(x: f64) -> i32 {
+    let f = x.floor();
+    (f as i32).saturating_add(i32::from(x - f >= 0.5))
+}
 pub use pansharpen::{PansharpenMethod, PansharpenParams};
 pub use slab::{
     AlignedF32Slab, BandData, BandValidity, BlockStats, DecodedBand, DecodedTile, Sample,

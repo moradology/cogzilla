@@ -1807,7 +1807,7 @@ fn resample_float_point_and_footprint_f32_f64_parity() {
         assert!((v64 - 7.0).abs() < 1e-12, "{mode:?} f64={v64}");
     }
 
-    // 2) Cubic at fractional x, integer y with NaN in a zero-weight row: f32 falls back to bilinear, f64 stays cubic.
+    // 2) Cubic at fractional x, integer y with NaN in a zero-weight row: both precisions stay cubic.
     let mut g32_slab = AlignedF32Slab::filled(64, 0.0_f32);
     let mut g64 = vec![0.0_f64; 64];
     for x in 0..8 {
@@ -1834,7 +1834,7 @@ fn resample_float_point_and_footprint_f32_f64_parity() {
     let ns32 = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &nb32_arr);
     let ns64 = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &nb64_arr);
     // At (3.5, 3.0), row 3 has [4, 9, 16, 25] -> bilinear = 12.5, Keys cubic = 12.25.
-    assert!((sample_general_unwidened(&ns32, 3.5, 3.0, 1.0, 1.0, ResampleMode::Cubic) - 12.5).abs() < 1e-5);
+    assert!((sample_general_unwidened(&ns32, 3.5, 3.0, 1.0, 1.0, ResampleMode::Cubic) - 12.25).abs() < 1e-5);
     assert!((sample_f64_general(&ns64, 3.5, 3.0, ResampleMode::Cubic) - 12.25).abs() < 1e-12);
 
     // 3) All 9 footprint modes match between f32 and f64 with edge clamping and an in-footprint nodata pixel.
@@ -1919,6 +1919,10 @@ fn nearest_half_pixel_boundary_in_scalar_and_rows() {
     let blocks = [Some(&band)];
     let src = single_src(&blocks);
     let lo = 0.5_f32.next_down();
+    for u in [f64::from(lo), 0.5_f64.next_down(), 0.5] {
+        let index = u32::from(u >= 0.5);
+        assert_eq!(ResampleMode::Nearest.fetch_bounds(u, u, 1.0, false, 0, 2), (index, index));
+    }
     assert_eq!(sample_nearest::<false>(&src, lo, 0.0), 10.0);
     assert_eq!(sample_f64_general(&src, 0.5_f64.next_down(), 0.0, ResampleMode::Nearest), 10.0);
     let plan = sep_plan::<2>((lo, 0.5 - lo), (lo, 0.5 - lo), (0, 1), (0, 1));
@@ -1935,6 +1939,14 @@ fn nearest_half_pixel_boundary_in_scalar_and_rows() {
             assert_eq!(&row[3 * px..3 * px + 3], &[want; 3]);
         }
     }
+}
+
+#[test]
+fn widened_bilinear_keeps_sub_f32_distance() {
+    let band = u8_band(4, 1, |i| u8::from(i == 3));
+    let blocks = [Some(&band)];
+    let u = 1.0 + 2.0_f64.powi(-27);
+    assert_eq!(sample_f64_scaled(&single_src(&blocks), u, 0.0, 2.0, 1.0, ResampleMode::Bilinear), 2.0_f64.powi(-29));
 }
 
 #[test]
