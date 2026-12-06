@@ -1273,52 +1273,29 @@ mod tests {
     use cogzilla_io::MemoryByteStore;
     use serde_json::json;
 
-    fn f64_le_bytes(vals: &[f64]) -> Vec<u8> {
-        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-    }
-
     fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
         vals.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
 
+    fn insert_fixture(mem: &MemoryByteStore, base: &str, builder: cogzilla_zarr::fixture::ZarrFixtureBuilder) {
+        for (k, v) in builder.build_files() {
+            mem.insert(format!("{base}/{k}"), v);
+        }
+    }
+
     fn insert_3d_time_store(mem: &MemoryByteStore, base: &str) {
-        let zmeta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {},
-                "time/.zarray": {
-                    "zarr_format": 2, "shape": [3], "chunks": [3],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "time/.zattrs": { "_ARRAY_DIMENSIONS": ["time"] },
-                "x/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                "y/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                "temp/.zarray": {
-                    "zarr_format": 2, "shape": [3, 4, 4], "chunks": [3, 4, 4],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
-            }
-        });
-        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
-        mem.insert(format!("{base}/time/0"), f64_le_bytes(&[100.0, 200.0, 300.0]));
-        mem.insert(format!("{base}/x/0"), f64_le_bytes(&[0.5, 1.5, 2.5, 3.5]));
-        mem.insert(format!("{base}/y/0"), f64_le_bytes(&[3.5, 2.5, 1.5, 0.5]));
         // Slice t=0 -> 10.0, t=1 -> 20.0, t=2 -> 30.0
         let mut data = Vec::with_capacity(3 * 16);
         for t in 0..3 {
             data.extend(std::iter::repeat_n((t + 1) as f32 * 10.0, 16));
         }
-        mem.insert(format!("{base}/temp/0.0.0"), f32_le_bytes(&data));
+        let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .coord_f64("time", &[100.0, 200.0, 300.0], json!({}))
+            .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
+            .array_meta("temp", &[3, 4, 4], &[3, 4, 4], "<f4", &["time", "y", "x"], json!("NaN"), json!({}))
+            .chunk("temp", &[0, 0, 0], f32_le_bytes(&data));
+        insert_fixture(mem, base, b);
     }
 
     #[tokio::test]
@@ -1461,45 +1438,16 @@ mod tests {
 
         // 2. Zarr store with unsupported CRS (unmodellable CF grid_mapping) -> explicit error
         //    from ZarrReader::open and valid=false + geo_error from build_zarr_validate_json.
-        let unsupported_crs_meta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {},
-                "x/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "projection_x_coordinate" },
-                "y/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "projection_y_coordinate" },
-                "spatial_ref/.zarray": {
-                    "zarr_format": 2, "shape": [], "chunks": [],
-                    "dtype": "<i4", "compressor": null, "fill_value": 0, "order": "C", "filters": null
-                },
-                "spatial_ref/.zattrs": {
-                    "grid_mapping_name": "polyconic",
-                    "crs_wkt": "PROJCS[\"Unsupported_Polyconic\"]"
-                },
-                "var/.zarray": {
-                    "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "var/.zattrs": {
-                    "_ARRAY_DIMENSIONS": ["y", "x"],
-                    "grid_mapping": "spatial_ref"
-                }
-            }
-        });
-        mem.insert(
-            "mem://bad_crs.zarr/.zmetadata",
-            unsupported_crs_meta.to_string().into_bytes(),
-        );
-        mem.insert("mem://bad_crs.zarr/x/0", f64_le_bytes(&[1000.0, 2000.0, 3000.0, 4000.0]));
-        mem.insert("mem://bad_crs.zarr/y/0", f64_le_bytes(&[4000.0, 3000.0, 2000.0, 1000.0]));
+        let bad_crs = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .coord_f64("x", &[1000.0, 2000.0, 3000.0, 4000.0], json!({"standard_name": "projection_x_coordinate"}))
+            .coord_f64("y", &[4000.0, 3000.0, 2000.0, 1000.0], json!({"standard_name": "projection_y_coordinate"}))
+            .array_meta("spatial_ref", &[], &[], "<i4", &[], json!(0), json!({
+                "grid_mapping_name": "polyconic",
+                "crs_wkt": "PROJCS[\"Unsupported_Polyconic\"]"
+            }))
+            .array_meta("var", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), json!({"grid_mapping": "spatial_ref"}));
+        insert_fixture(&mem, "mem://bad_crs.zarr", bad_crs);
         let crs_err = ZarrReader::open(
             &mem,
             &caches,
@@ -1546,22 +1494,10 @@ mod tests {
 
         // 3. Zarr store with unavailable bounds (no spatial coordinate arrays) -> explicit error
         //    instead of fabricating [-180, -90, 180, 90].
-        let no_bounds_meta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {},
-                "var/.zarray": {
-                    "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "var/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
-            }
-        });
-        mem.insert(
-            "mem://no_bounds.zarr/.zmetadata",
-            no_bounds_meta.to_string().into_bytes(),
-        );
+        let no_bounds = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .array_meta("var", &[4, 4], &[4, 4], "<f4", &["y", "x"], json!("NaN"), json!({}));
+        insert_fixture(&mem, "mem://no_bounds.zarr", no_bounds);
         let bounds_err = ZarrReader::open(
             &mem,
             &caches,
@@ -1581,34 +1517,8 @@ mod tests {
     }
 
     fn insert_speckle_10x5_store(mem: &MemoryByteStore, base: &str) {
-        let zmeta = json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {},
-                "x/.zarray": {
-                    "zarr_format": 2, "shape": [10], "chunks": [10],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                "y/.zarray": {
-                    "zarr_format": 2, "shape": [5], "chunks": [5],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                "amp/.zarray": {
-                    "zarr_format": 2, "shape": [5, 10], "chunks": [5, 10],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "amp/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
-            }
-        });
-        mem.insert(format!("{base}/.zmetadata"), zmeta.to_string().into_bytes());
         let xs: Vec<f64> = (0..10).map(|x| x as f64 + 0.5).collect();
         let ys: Vec<f64> = (0..5).map(|y| 4.5 - y as f64).collect();
-        mem.insert(format!("{base}/x/0"), f64_le_bytes(&xs));
-        mem.insert(format!("{base}/y/0"), f64_le_bytes(&ys));
-
         let mut amp = Vec::with_capacity(5 * 10);
         for y in 0..5 {
             for x in 0..10 {
@@ -1619,7 +1529,12 @@ mod tests {
                 amp.push(v);
             }
         }
-        mem.insert(format!("{base}/amp/0.0"), f32_le_bytes(&amp));
+        let b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .lat_lon_f64(&ys, &xs)
+            .array_meta("amp", &[5, 10], &[5, 10], "<f4", &["y", "x"], json!("NaN"), json!({}))
+            .chunk("amp", &[0, 0], f32_le_bytes(&amp));
+        insert_fixture(mem, base, b);
     }
 
     fn decode_raw_f32_le(bytes: &[u8]) -> Vec<f32> {

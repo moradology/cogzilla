@@ -1055,111 +1055,21 @@ mod tests {
         //    cols 0..4 = -9999.0, cols 4..12 = 30.0, cols 12..16 = 9999.0.
         //    Plus a packed int16 array (`packed`) with valid_range=[100, 500], scale_factor=0.1, add_offset=20.0.
         //    Plus a 3D float32 array (`ts`) (time=3, y=4, x=4) with valid_range=[10.0, 50.0].
-        let root_json = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {},
-            "consolidated_metadata": {
-                "kind": "inline",
-                "must_understand": false,
-                "metadata": {
-                    "vr": {
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [16, 16],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16, 16]}},
-                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                        "fill_value": "NaN",
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "dimension_names": ["lat", "lon"],
-                        "attributes": {"valid_range": [10.0, 50.0]}
-                    },
-                    "packed": {
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [16, 16],
-                        "data_type": "int16",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16, 16]}},
-                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                        "fill_value": -32768,
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "dimension_names": ["lat", "lon"],
-                        "attributes": {
-                            "valid_range": [100, 500],
-                            "scale_factor": 0.1,
-                            "add_offset": 20.0
-                        }
-                    },
-                    "ts": {
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [3, 16, 16],
-                        "data_type": "float32",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3, 16, 16]}},
-                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                        "fill_value": "NaN",
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "dimension_names": ["time", "lat", "lon"],
-                        "attributes": {"valid_range": [10.0, 50.0]}
-                    },
-                    "lat": {
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [16],
-                        "data_type": "float64",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16]}},
-                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                        "fill_value": "NaN",
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "dimension_names": ["lat"],
-                        "attributes": {"standard_name": "latitude"}
-                    },
-                    "lon": {
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [16],
-                        "data_type": "float64",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [16]}},
-                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                        "fill_value": "NaN",
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "dimension_names": ["lon"],
-                        "attributes": {"standard_name": "longitude"}
-                    },
-                    "time": {
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [3],
-                        "data_type": "int64",
-                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3]}},
-                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                        "fill_value": 0,
-                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                        "dimension_names": ["time"],
-                        "attributes": {"units": "days since 2026-01-01"}
-                    }
-                }
-            }
-        });
-        mem.insert(format!("{base}/zarr.json"), serde_json::to_vec(&root_json).unwrap());
-
         // lat: 39.6875 down to 30.3125 (16 cells spanning 30..40)
         // lon: -119.6875 up to -110.3125 (16 cells spanning -120..-110)
-        let mut lat_b = Vec::new();
-        let mut lon_b = Vec::new();
-        for i in 0..16 {
-            lat_b.extend_from_slice(&(40.0 - (i as f64 + 0.5) * (10.0 / 16.0)).to_le_bytes());
-            lon_b.extend_from_slice(&(-120.0 + (i as f64 + 0.5) * (10.0 / 16.0)).to_le_bytes());
-        }
-        mem.insert(format!("{base}/lat/c/0"), lat_b);
-        mem.insert(format!("{base}/lon/c/0"), lon_b);
-
-        let mut time_b = Vec::new();
-        for t in 0i64..3 {
-            time_b.extend_from_slice(&t.to_le_bytes());
-        }
-        mem.insert(format!("{base}/time/c/0"), time_b);
+        let lats: Vec<f64> = (0..16).map(|i| 40.0 - (i as f64 + 0.5) * (10.0 / 16.0)).collect();
+        let lons: Vec<f64> = (0..16).map(|i| -120.0 + (i as f64 + 0.5) * (10.0 / 16.0)).collect();
+        let time_b: Vec<u8> = (0i64..3).flat_map(i64::to_le_bytes).collect();
+        let b = ZarrFixtureBuilder::v3()
+            .consolidated(true)
+            .array_meta("vr", &[16, 16], &[16, 16], "float32", &["lat", "lon"], json!("NaN"), json!({"valid_range": [10.0, 50.0]}))
+            .array_meta("packed", &[16, 16], &[16, 16], "int16", &["lat", "lon"], json!(-32768), json!({"valid_range": [100, 500], "scale_factor": 0.1, "add_offset": 20.0}))
+            .array_meta("ts", &[3, 16, 16], &[3, 16, 16], "float32", &["time", "lat", "lon"], json!("NaN"), json!({"valid_range": [10.0, 50.0]}))
+            .coord_f64("lat", &lats, json!({"standard_name": "latitude"}))
+            .coord_f64("lon", &lons, json!({"standard_name": "longitude"}))
+            .array_meta("time", &[3], &[3], "int64", &["time"], json!(0), json!({"units": "days since 2026-01-01"}))
+            .chunk("time", &[0], time_b);
+        insert_fixture(&mem, base, b);
 
         let mut vr_b = Vec::with_capacity(16 * 16 * 4);
         let mut packed_b = Vec::with_capacity(16 * 16 * 2);
@@ -1331,81 +1241,23 @@ mod tests {
                     serde_json::json!([{"name": "bytes", "configuration": {"endian": "little"}}]),
                 )
             };
-            let root = serde_json::json!({
-                "zarr_format": 3,
-                "node_type": "group",
-                "attributes": {},
-                "consolidated_metadata": {
-                    "kind": "inline",
-                    "must_understand": false,
-                    "metadata": {
-                        "elev": {
-                            "zarr_format": 3,
-                            "node_type": "array",
-                            "shape": [2, 4],
-                            "data_type": "uint16",
-                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": chunk_shape_2d}},
-                            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                            "fill_value": 7,
-                            "codecs": codecs_2d,
-                            "dimension_names": ["y", "x"],
-                            "attributes": attrs
-                        },
-                        "elev_t": {
-                            "zarr_format": 3,
-                            "node_type": "array",
-                            "shape": [2, 2, 4],
-                            "data_type": "uint16",
-                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2, 2]}},
-                            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                            "fill_value": 7,
-                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                            "dimension_names": ["time", "y", "x"],
-                            "attributes": attrs
-                        },
-                        "x": {
-                            "zarr_format": 3,
-                            "node_type": "array",
-                            "shape": [4],
-                            "data_type": "float64",
-                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
-                            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                            "fill_value": "NaN",
-                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                            "dimension_names": ["x"],
-                            "attributes": {"standard_name": "longitude"}
-                        },
-                        "y": {
-                            "zarr_format": 3,
-                            "node_type": "array",
-                            "shape": [2],
-                            "data_type": "float64",
-                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-                            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                            "fill_value": "NaN",
-                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                            "dimension_names": ["y"],
-                            "attributes": {"standard_name": "latitude"}
-                        },
-                        "time": {
-                            "zarr_format": 3,
-                            "node_type": "array",
-                            "shape": [2],
-                            "data_type": "int64",
-                            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-                            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-                            "fill_value": 0,
-                            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-                            "dimension_names": ["time"],
-                            "attributes": {"units": "days since 2026-01-01"}
-                        }
-                    }
-                }
+            let elev_meta = serde_json::json!({
+                "zarr_format": 3, "node_type": "array", "shape": [2, 4], "data_type": "uint16",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": chunk_shape_2d}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": 7, "codecs": codecs_2d, "dimension_names": ["y", "x"], "attributes": attrs
             });
-            mem.insert(format!("{base}/zarr.json"), serde_json::to_vec(&root).unwrap());
-            mem.insert(format!("{base}/x/c/0"), x_bytes.clone());
-            mem.insert(format!("{base}/y/c/0"), y_bytes.clone());
-            mem.insert(format!("{base}/time/c/0"), t_bytes.clone());
+            let b = ZarrFixtureBuilder::v3()
+                .consolidated(true)
+                .meta_file("elev/zarr.json", elev_meta)
+                .array_meta("elev_t", &[2, 2, 4], &[1, 2, 2], "uint16", &["time", "y", "x"], json!(7), attrs)
+                .array_meta("x", &[4], &[4], "float64", &["x"], json!("NaN"), json!({"standard_name": "longitude"}))
+                .array_meta("y", &[2], &[2], "float64", &["y"], json!("NaN"), json!({"standard_name": "latitude"}))
+                .array_meta("time", &[2], &[2], "int64", &["time"], json!(0), json!({"units": "days since 2026-01-01"}))
+                .chunk("x", &[0], x_bytes.clone())
+                .chunk("y", &[0], y_bytes.clone())
+                .chunk("time", &[0], t_bytes.clone());
+            insert_fixture(&mem, base, b);
 
             if sharded {
                 let shard = if write_fill {
