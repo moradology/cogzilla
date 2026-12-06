@@ -881,24 +881,6 @@ pub(crate) fn style_is_full_identity_bands(style: &RenderStyle, data_bands: u16)
     }
 }
 
-/// Whether a [`RenderStyle`] reads all `data_bands` in identity order `1..=data_bands`.
-#[inline]
-#[allow(dead_code)]
-pub(crate) fn band_request_is_full_identity(bands: &RenderStyle, data_bands: u16) -> bool {
-    match bands {
-        RenderStyle::SingleBand { band_1based, .. } => {
-            is_full_identity_band_list(&[*band_1based], data_bands)
-        }
-        RenderStyle::Rgb { bands_1based, .. } => {
-            is_full_identity_band_list(bands_1based, data_bands)
-        }
-        RenderStyle::MultiBand { bands_1based } => {
-            is_full_identity_band_list(bands_1based, data_bands)
-        }
-        _ => false,
-    }
-}
-
 /// Whether every pixel in an RGBA buffer is fully opaque (`alpha == 255`).
 #[inline]
 #[allow(dead_code)]
