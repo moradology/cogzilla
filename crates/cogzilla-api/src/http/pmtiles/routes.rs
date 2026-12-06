@@ -92,11 +92,13 @@ fn require_pmtiles_tms(tms_id: &str) -> Result<(), TilerError> {
     Ok(())
 }
 
-fn attach_optional_meta(obj: &mut Value, meta: &cogzilla_tiler::deps::pmtiles::PmTilesMetadata, include_name: bool) {
-    if include_name && let Some(ref name) = meta.name { obj["name"] = json!(name); }
-    if let Some(ref desc) = meta.description { obj["description"] = json!(desc); }
-    if let Some(ref attr) = meta.attribution { obj["attribution"] = json!(attr); }
-    if let Some(ref vl) = meta.vector_layers { obj["vector_layers"] = vl.clone(); }
+fn optional_meta(meta: &cogzilla_tiler::deps::pmtiles::PmTilesMetadata, include_name: bool) -> Vec<(&'static str, Value)> {
+    let mut fields = Vec::new();
+    if include_name && let Some(ref name) = meta.name { fields.push(("name", json!(name))); }
+    if let Some(ref desc) = meta.description { fields.push(("description", json!(desc))); }
+    if let Some(ref attr) = meta.attribution { fields.push(("attribution", json!(attr))); }
+    if let Some(ref layers) = meta.vector_layers { fields.push(("vector_layers", layers.clone())); }
+    fields
 }
 
 async fn open_archive_and_metadata(
@@ -160,7 +162,7 @@ async fn handle_info(
         "driver": "PMTiles",
         "metadata": meta.raw,
     });
-    attach_optional_meta(&mut info, &meta, true);
+    for (key, value) in optional_meta(&meta, true) { info[key] = value; }
     if as_geojson {
         let [w, s, e, n] = wgs84;
         let gj = json!({
@@ -202,18 +204,16 @@ async fn handle_tilejson(
 ) -> Result<super::super::Resp, TilerError> {
     require_pmtiles_tms(tms_id)?;
     let (archive, meta) = open_archive_and_metadata(io, pmtiles, url).await?;
-    let mut tj = json!({
-        "tilejson": "3.0.0",
-        "name": meta.name.as_deref().unwrap_or(url),
-        "version": "1.0.0",
-        "scheme": "xyz",
-        "tiles": [],
-        "minzoom": archive.header.min_zoom,
-        "maxzoom": archive.header.max_zoom,
-        "bounds": meta.bounds.unwrap_or_else(|| archive.header.wgs84_bounds()),
-        "center": meta.center.unwrap_or_else(|| archive.header.center()),
+    let mut tj = crate::api::ogc_docs::build_tilejson_3(crate::api::ogc_docs::TileJsonSpec {
+        name: Some(meta.name.as_deref().unwrap_or(url)),
+        version: "1.0.0",
+        tiles: Vec::new(),
+        minzoom: i64::from(archive.header.min_zoom),
+        maxzoom: i64::from(archive.header.max_zoom),
+        bounds: meta.bounds.unwrap_or_else(|| archive.header.wgs84_bounds()),
+        center: Some(meta.center.unwrap_or_else(|| archive.header.center())),
+        extras: optional_meta(&meta, false),
     });
-    attach_optional_meta(&mut tj, &meta, false);
     let mut pq_tj = pq.clone();
     if pq_tj.tile_format.is_none()
         && archive.header.tile_type == TileType::Mvt

@@ -44,13 +44,15 @@ fn wmts_builder_escapes_and_handles_antimeridian() {
 
 #[test]
 fn tilejson_3_builder_emits_spec_fields() {
-    let tj = build_tilejson_3(&TileJsonSpec {
+    let tj = build_tilejson_3(TileJsonSpec {
         name: Some("layer"),
         version: "1.0.0",
         tiles: vec!["http://host/tiles/{z}/{x}/{y}".into()],
         minzoom: 2,
         maxzoom: 10,
         bounds: [10.0, 20.0, 30.0, 40.0],
+        center: None,
+        extras: Vec::new(),
     });
     assert_eq!(tj["tilejson"], "3.0.0");
     assert_eq!(tj["name"], "layer");
@@ -67,14 +69,18 @@ fn media_type_all_variants_and_metadata_edge_cases() {
     assert_eq!(wmts_media_type("unknown"), "image/png");
 
     // TileJSON omits "name" when None
-    let tj_anon = build_tilejson_3(&TileJsonSpec {
+    let tj_anon = build_tilejson_3(TileJsonSpec {
         name: None,
         version: "2.0.0",
         tiles: vec!["http://host/{z}/{x}/{y}.png".into()],
         minzoom: 0,
         maxzoom: 5,
         bounds: [-180.0, -85.0, 180.0, 85.0],
+        center: Some([1.0, 2.0, 3.5]),
+        extras: vec![("vector_layers", json!([{"id": "roads"}]))],
     });
+    assert_eq!(tj_anon["center"], json!([1.0, 2.0, 3.5]));
+    assert_eq!(tj_anon["vector_layers"], json!([{"id": "roads"}]));
     assert!(tj_anon.get("name").is_none());
     assert_eq!(tj_anon["scheme"], "xyz");
 
