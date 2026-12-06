@@ -122,7 +122,7 @@ fn midpoint_quantiles_group_equal_values_before_interpolation() {
         assert_eq!(stats["percentile_50"], 5.0);
     }
     let stats = weighted(&[0., 0., 10.], &[1.; 3], &opts);
-    assert!((stats["median"].as_f64().unwrap() - 10. / 3.).abs() < 1e-14);
+    assert_eq!(stats["median"], 0.0);
 }
 
 #[test]

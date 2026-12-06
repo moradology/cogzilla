@@ -266,6 +266,21 @@ impl<'a, K: Copy + Eq + std::hash::Hash> TileLookup<'a, K> {
     }
 }
 
+#[inline]
+fn nearest_point_cell(coord: f64, dim: i64) -> Option<i64> {
+    if !coord.is_finite() {
+        return None;
+    }
+    let snapped = if coord > 0.0 && coord < (dim as f64) - 1e-9 {
+        let next = coord.ceil();
+        if next - coord < 1e-9 { next } else { coord }
+    } else {
+        coord
+    };
+    let idx = snapped.floor() as i64;
+    (idx >= 0 && idx < dim).then_some(idx)
+}
+
 pub(crate) fn collect_stencil_tiles_with(
     col_f: f64,
     row_f: f64,
@@ -282,11 +297,11 @@ pub(crate) fn collect_stencil_tiles_with(
     let th = grid.tile_h as i64;
     match mode {
         PointResample::Nearest => {
-            let col = col_f.floor() as i64;
-            let row = row_f.floor() as i64;
-            if col < 0 || row < 0 || col >= ifd_w || row >= ifd_h {
+            let (Some(col), Some(row)) =
+                (nearest_point_cell(col_f, ifd_w), nearest_point_cell(row_f, ifd_h))
+            else {
                 return false;
-            }
+            };
             emit(((col / tw) as u32, (row / th) as u32));
             true
         }
@@ -340,11 +355,11 @@ pub(crate) fn eval_stencil_f64(
     };
     match mode {
         PointResample::Nearest => {
-            let col = col_f.floor() as i64;
-            let row = row_f.floor() as i64;
-            if col < 0 || row < 0 || col >= ifd_w || row >= ifd_h {
+            let (Some(col), Some(row)) =
+                (nearest_point_cell(col_f, ifd_w), nearest_point_cell(row_f, ifd_h))
+            else {
                 return f64::NAN;
-            }
+            };
             read_px(col, row)
         }
         PointResample::Bilinear => cogzilla_kernel::checked_bilinear(u, v, (ifd_w, ifd_h), read),

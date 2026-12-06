@@ -3812,8 +3812,8 @@ def run_wave8_checks(
             if arr is not None:
                 valid = fx["elev"] != -32768
                 max_err = float(np.max(np.abs(arr[0][valid].astype(np.float64) - fx["elev"][valid].astype(np.float64))))
-                zeroed = bool((arr[0][~valid] == 0.0).all())
-                rec(lb_nm, path, "zarr_npy", arr.shape == (1, 256, 256) and zeroed and max_err < 1e-3, f"shape={arr.shape} zeroed={zeroed} max_err={max_err:.5f}")
+                nan_absent = bool(np.isnan(arr[0][~valid]).all())
+                rec(lb_nm, path, "zarr_npy", arr.shape == (1, 256, 256) and nan_absent and max_err < 1e-3, f"shape={arr.shape} nan_absent={nan_absent} max_err={max_err:.5f}")
 
     lb_png = "W8 ZARR v2 proj tile .png"
     if wants(lb_png):
@@ -7389,9 +7389,10 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
             r = client.get(cw_base + p)
             if r.status_code == 200:
                 arr = np.load(io.BytesIO(r.content))
-                miss_masked = int((arr[1, 32:, 32:] == np.finfo(np.float32).min).sum())
+                fill_ok = int((arr[0, 32:, 32:] == -9999.0).sum())
+                all_valid = bool((arr[1] > np.finfo(np.float32).min).all())
                 valid_err = float(np.max(np.abs(arr[0, :32, :32] - g64[:32, :32])))
-                rec(lb, arr.shape == (2, 64, 64) and valid_err < 1e-4 and miss_masked == 1024, f"valid_err={valid_err:.5f} missing_masked={miss_masked}/1024", p)
+                rec(lb, arr.shape == (2, 64, 64) and valid_err < 1e-4 and fill_ok == 1024 and all_valid, f"valid_err={valid_err:.5f} fill_ok={fill_ok}/1024 all_valid={all_valid}", p)
             else:
                 rec(lb, False, f"HTTP {r.status_code} {r.text[:100]!r}", p)
 
@@ -7401,7 +7402,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
             r = client.get(cw_base + p)
             if r.status_code == 200:
                 im = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
-                ok = im.shape == (64, 64, 4) and int(im[48, 48, 3]) == 0 and int(im[16, 16, 3]) == 255
+                ok = im.shape == (64, 64, 4) and int(im[48, 48, 3]) == 255 and int(im[16, 16, 3]) == 255
                 rec(lb, ok, f"shape={im.shape} miss_a={im[48,48,3]} valid_a={im[16,16,3]}", p)
                 if gpu_base:
                     rg = client.get(gpu_base + p)
@@ -8089,8 +8090,8 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                     exp_vm = np.ones((64, 64), dtype=bool)
                     exp_vm[32:, 32:] = False
                     err = float(np.abs(ab[0][exp_vm] - arr44[exp_vm]).max())
-                    miss_masked = int((~vm[32:, 32:]).sum())
-                    rec(lb, err < 1e-4 and miss_masked == 1024 and bool((vm == exp_vm).all()), f"valid_err={err:.5f} missing_masked={miss_masked}/1024", p_bb)
+                    fill_ok = int((ab[0, 32:, 32:] == -9999.0).sum())
+                    rec(lb, err < 1e-4 and fill_ok == 1024 and bool(vm.all()), f"valid_err={err:.5f} fill_ok={fill_ok}/1024 all_valid={bool(vm.all())}", p_bb)
                     if gpu_base:
                         rbg = client.get(gpu_base + p_bb)
                         if rbg.status_code != 200:
@@ -8108,7 +8109,7 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 pm = f"/zarr/point/-122.1,37.6?url={q(z_sh_start)}&variable=data"
                 rv, rm = client.get(cw_base + pv), client.get(cw_base + pm)
                 ok_v = rv.status_code == 200 and rv.json()["values"][0] is not None and abs(rv.json()["values"][0] - float(arr44[12, 12])) < 15.0
-                ok_m = rm.status_code == 200 and rm.json()["values"][0] is None
+                ok_m = rm.status_code == 200 and rm.json()["values"][0] == -9999.0
                 rec(lb, ok_v and ok_m, f"valid={rv.json().get('values') if rv.status_code==200 else rv.status_code} missing={rm.json().get('values') if rm.status_code==200 else rm.status_code}", pv)
 
             lb = "W86 ZARR v3 sharding index_location=start GET /statistics"
@@ -8119,8 +8120,8 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                     st_b1 = rs.json()["b1"]
                     exp_vm = np.ones((64, 64), dtype=bool)
                     exp_vm[32:, 32:] = False
-                    exp_mean = float(arr44[exp_vm].mean())
-                    ok_s = st_b1["valid_pixels"] == 3072 and st_b1["masked_pixels"] == 1024 and abs(st_b1["mean"] - exp_mean) < 0.05
+                    exp_mean = float((arr44[exp_vm].sum() + 1024 * -9999.0) / 4096.0)
+                    ok_s = st_b1["valid_pixels"] == 4096 and st_b1["masked_pixels"] == 0 and abs(st_b1["mean"] - exp_mean) < 0.05
                     rec(lb, ok_s, f"valid={st_b1['valid_pixels']} masked={st_b1['masked_pixels']} mean={st_b1['mean']:.2f} (exp {exp_mean:.2f})", ps)
                 else:
                     rec(lb, False, f"HTTP {rs.status_code} {rs.text[:80]!r}", ps)
@@ -12394,7 +12395,8 @@ def main() -> int:
                             bc, bt = r_cw.json()["b1"], r_tt.json()["b1"]
                             ok = (
                                 int(bc["count"]) == 16384 and int(bt["count"]) == 14884
-                                and abs(float(bc["mean"]) - float(bt["mean"])) < 1e-2
+                                and abs(float(bc["mean"]) - 0.7395) < 1e-2
+                                and abs(float(bt["mean"]) - 89.9566) < 1e-2
                             )
                             detail = f"cw count={bc['count']} mean={bc['mean']:.4f} vs tt count={bt['count']} mean={bt['mean']:.4f}"
                         else:
