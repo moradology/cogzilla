@@ -9,7 +9,7 @@ use cogzilla_tiler::cql2::{Cql2Filter, RowValue};
 use cogzilla_tiler::parquet::is_geoparquet_path;
 use cogzilla_tiler::{
     Affine2D, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CrsModel, DatasetReader,
-    GeoBox, SceneExtent, TilerContext, auto_utm_epsg, burn_zones_to_grid, query_geoparquet_extents,
+    GeoBox, LonSpan, SceneExtent, TilerContext, auto_utm_epsg, burn_zones_to_grid, query_geoparquet_extents,
 };
 
 use crate::MlError;
@@ -97,18 +97,17 @@ where
     };
 
     // 1. Load optional AOI polygons and derive AOI WGS84 bounds.
-    let explicit = cfg.bbox.map(canonical_bbox);
+    let explicit = cfg.bbox.map(canonical_bbox).transpose()?;
     let mut aoi_union = explicit;
     let aoi = if let Some(uri) = &cfg.aoi {
-        let (features, crs) = load_wgs84_zones(store.clone(), uri, catalog_envelope(explicit)).await?;
+        let (features, crs) = load_wgs84_zones(store.clone(), uri, explicit.map(catalog_envelope)).await?;
         let mut indexed = Vec::new();
         for feature in features {
             if let Some(bb) = feature.geometry.bbox() {
-                let wgs = canonical_bbox(bbox_to_wgs84(&crs, bb)?);
-                aoi_union = Some(aoi_union.map_or(wgs, |old| union_bbox(old, wgs)));
-                indexed.push((wgs, feature));
+                indexed.push((bbox_to_wgs84(&crs, bb)?, feature));
             }
         }
+        aoi_union = union_bbox(cfg.bbox.into_iter().chain(indexed.iter().map(|(bb, _)| *bb)))?;
         Some((indexed, crs))
     } else {
         None
@@ -116,7 +115,7 @@ where
 
     // 2. Discover scenes from GeoParquet catalog or single COG URI.
     let scenes = if is_geoparquet_path(&cfg.catalog) {
-        query_geoparquet_extents(&store, &cfg.catalog, catalog_envelope(aoi_union), parsed_cql2.as_ref())
+        query_geoparquet_extents(&store, &cfg.catalog, aoi_union.map(catalog_envelope), parsed_cql2.as_ref())
             .await?
     } else {
         let ctx = Arc::new(TilerContext::new(store.clone(), 16 * 1024 * 1024));
@@ -155,40 +154,26 @@ where
     }
 
     // Compute overall sampling WGS84 bbox = AOI union (if given) else union of scenes.
-    let sample_wgs84 = if let Some(bb) = aoi_union {
-        bb
-    } else {
-        scenes[1..]
-            .iter()
-            .fold(canonical_bbox(scenes[0].bbox), |bb, s| union_bbox(bb, canonical_bbox(s.bbox)))
+    let (span, south, north) = match aoi_union {
+        Some(extent) => extent,
+        None => union_bbox(scenes.iter().map(|s| s.bbox))?.expect("nonempty scene list"),
     };
 
     // 3. Resolve target metric CRS (`auto-utm` or explicit `EPSG:XXXX`).
-    let [west, south, east, north] = sample_wgs84;
-    let crossing = west > east;
-    let center_lon = 0.5 * (west + east) + if crossing { 180.0 } else { 0.0 };
-    let center_lat = 0.5 * (south + north);
-    let epsg = resolve_target_epsg(&cfg.crs, center_lon, center_lat)?;
+    let epsg = resolve_target_epsg(&cfg.crs, span.midpoint(), south.midpoint(north))?;
     let target_crs = CrsModel::from_epsg(epsg)?;
 
-    let regions = if crossing {
-        vec![[west, south, 180.0, north], [-180.0, south, east, north]]
-    } else {
-        vec![sample_wgs84]
-    };
     let label_data = if let Some(uri) = &cfg.labels {
-        Some(load_wgs84_zones(store.clone(), uri, catalog_envelope(Some(sample_wgs84))).await?)
+        Some(load_wgs84_zones(store.clone(), uri, Some(catalog_envelope((span, south, north)))).await?)
     } else {
         None
     };
     let mut candidates = Vec::new();
+    let crossing = span.parts().count() == 2;
     let mut seen = HashSet::new();
     let res = cfg.resolution;
-    for region in regions {
-        if crossing && region[0] == region[2] {
-            continue;
-        }
-        let native = wgs84_bbox_to_crs(&target_crs, region)?;
+    for (west, east) in span.parts() {
+        let native = wgs84_bbox_to_crs(&target_crs, [west, south, east, north])?;
         for (g_col, g_row_top) in snapped_origins(native, cfg) {
             let xmin = (g_col as f64) * res;
             let ymax = (g_row_top as f64) * res;
@@ -324,34 +309,30 @@ fn resolve_target_epsg(crs_spec: &str, lon: f64, lat: f64) -> Result<u16, MlErro
         .map_err(|_| MlError::InvalidArgument(format!("invalid --crs {crs_spec:?}")))
 }
 
-fn canonical_bbox([w, s, e, n]: [f64; 4]) -> [f64; 4] {
-    if e - w >= 360.0 {
-        return [-180.0, s, 180.0, n];
-    }
-    let wrap = |lon: f64| {
-        if (-180.0..=180.0).contains(&lon) { lon } else { (lon + 180.0).rem_euclid(360.0) - 180.0 }
-    };
-    [wrap(w), s, wrap(e), n]
+fn canonical_bbox(bb: [f64; 4]) -> Result<(LonSpan, f64, f64), MlError> {
+    LonSpan::from_west_east(bb[0], bb[2])
+        .filter(|_| bb[1].is_finite() && bb[3].is_finite())
+        .map(|span| (span, bb[1], bb[3]))
+        .ok_or_else(|| MlError::InvalidArgument(format!("non-finite WGS84 bounds {bb:?}")))
 }
 
-fn union_bbox(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
-    // Unwrap both east edges and choose the shorter enclosing interval.
-    let east = |bb: [f64; 4]| if bb[2] < bb[0] { bb[2] + 360.0 } else { bb[2] };
-    let interval = |shift| (a[0].min(b[0] + shift), east(a).max(east(b) + shift));
-    let (mut west, mut right) = interval(0.0);
-    for shift in [-360.0, 360.0] {
-        let (w, e) = interval(shift);
-        if e - w < right - west {
-            (west, right) = (w, e);
-        }
+fn union_bbox(boxes: impl Iterator<Item = [f64; 4]>) -> Result<Option<(LonSpan, f64, f64)>, MlError> {
+    let (mut south, mut north) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut spans = Vec::new();
+    for bb in boxes {
+        let (span, s, n) = canonical_bbox(bb)?;
+        spans.push(span);
+        south = south.min(s);
+        north = north.max(n);
     }
-    canonical_bbox([west, a[1].min(b[1]), right, a[3].max(b[3])])
+    Ok(LonSpan::enclosing(spans).map(|span| (span, south, north)))
 }
 
-// A linear spatial index needs an ordinary envelope. The grid and final scene
-// intersection retain the two narrow intervals on either side of the dateline.
-fn catalog_envelope(bbox: Option<[f64; 4]>) -> Option<[f64; 4]> {
-    bbox.map(|[w, s, e, n]| if w > e { [-180.0, s, 180.0, n] } else { [w, s, e, n] })
+// A linear index needs one ordinary envelope even when the sampling grid is split.
+fn catalog_envelope((span, s, n): (LonSpan, f64, f64)) -> [f64; 4] {
+    let mut parts = span.parts();
+    let (w, e) = parts.next().expect("a longitude span has at least one part");
+    [w, s, parts.next().map_or(e, |p| p.1), n]
 }
 
 fn snapped_origins(bb: [f64; 4], cfg: &SampleConfig) -> impl Iterator<Item = (i64, i64)> {
@@ -484,11 +465,21 @@ mod tests {
         let geo = GeoParquetV11Spec {
             primary_column: "geometry".into(),
             geometry_types: vec!["Polygon".into()],
-            bbox: Some(union_bbox(bb_clear, bb_cloudy)),
+            bbox: union_bbox([bb_clear, bb_cloudy].into_iter()).unwrap().map(catalog_envelope),
             bbox_column: Some("bbox".into()),
             crs: None,
         };
         write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn scene_enclosure_is_independent_of_order() {
+        for order in [[-160.0, -130.0, 50.0], [-130.0, 50.0, -160.0]] {
+            let boxes = order.into_iter().map(|lon| [lon, 0.0, lon, 1.0]);
+            let (span, _, _) = union_bbox(boxes).unwrap().unwrap();
+            assert_eq!(span, LonSpan::from_west_east(50.0, -130.0).unwrap());
+            assert_eq!(span.midpoint(), 140.0);
+        }
     }
 
     #[test]

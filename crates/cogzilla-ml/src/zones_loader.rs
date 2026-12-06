@@ -37,23 +37,9 @@ pub(crate) fn wgs84_bbox_to_crs(crs: &CrsModel, bb: [f64; 4]) -> Result<[f64; 4]
     if crs.is_wgs84_degrees() {
         return Ok(bb);
     }
-    let mut bounds = CrsModel::Geographic
+    CrsModel::Geographic
         .transform_bbox(crs, bb)
-        .ok_or_else(|| MlError::InvalidArgument(format!("cannot project WGS84 bounds {bb:?}")))?;
-    // A polar parallel reaches its extrema on the four cardinal meridians, which
-    // need not coincide with any of the regular perimeter samples.
-    if let CrsModel::PolarStereographic(ps) = crs.unshifted() {
-        for quadrant in 0..4 {
-            let lon = bb[0] + (ps.lon0.to_degrees() + f64::from(quadrant) * 90.0 - bb[0]).rem_euclid(360.0);
-            if lon <= bb[2] {
-                for lat in [bb[1], bb[3]] {
-                    let (x, y) = crs.from_lonlat_deg(lon, lat);
-                    bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
-                }
-            }
-        }
-    }
-    Ok(bounds)
+        .ok_or_else(|| MlError::InvalidArgument(format!("cannot project WGS84 bounds {bb:?}")))
 }
 
 async fn load_zones<S: ByteStore + Clone>(

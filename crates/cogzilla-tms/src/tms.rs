@@ -4,7 +4,7 @@
 
 use cogzilla_proj::CrsModel;
 use cogzilla_proj::crs::EdgeBoundsAcc;
-use cogzilla_raster::{Affine2D, TileCoord};
+use cogzilla_raster::{Affine2D, LonSpan, TileCoord};
 
 use crate::{GeoBox, TmsError};
 
@@ -623,32 +623,13 @@ pub fn tile_origin_span(m: &TileMatrixDef, x: u32, y: u32) -> Option<(f64, f64, 
 
 // West-to-east intervals, returned in ascending canonical longitude order.
 fn longitude_spans(w: f64, e: f64) -> [Option<(f64, f64)>; 2] {
-    if e - w >= 360.0 {
-        return [Some((-180.0, 180.0)), None];
+    let Some(span) = LonSpan::from_west_east(w, e) else { return [None, None] };
+    // A point supplied as +180 belongs to the last tile column.
+    if span.width() == 0.0 && w % 360.0 == 180.0 {
+        return [Some((180.0, 180.0)), None];
     }
-    let wrap = |lon: f64| {
-        let lon = lon % 360.0;
-        if lon > 180.0 {
-            lon - 360.0
-        } else if lon < -180.0 {
-            lon + 360.0
-        } else {
-            lon
-        }
-    };
-    let (mut west, mut east) = (wrap(w), wrap(e));
-    if west.abs() == 180.0 && east.abs() == 180.0 {
-        east = west;
-    } else if west == 180.0 {
-        west = -180.0;
-    } else if east == -180.0 {
-        east = 180.0;
-    }
-    if west > east {
-        [Some((-180.0, east)), Some((west, 180.0))]
-    } else {
-        [Some((west, east)), None]
-    }
+    let mut parts = span.parts();
+    [parts.next(), parts.next()]
 }
 
 fn latitude_limit(crs: &CrsModel) -> f64 {

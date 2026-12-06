@@ -1,6 +1,7 @@
 //! CRS parsing, bounding-box reprojection, and tile-footprint intersection helpers.
 
-use cogzilla_proj::{CrsModel, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
+use cogzilla_proj::crs::EdgeBoundsAcc;
+use cogzilla_proj::{Bounds, CrsModel, LonSpan, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
@@ -41,11 +42,6 @@ pub fn dataset_native_crs_and_bounds_with_ortho<S: CogBlockStore>(
 /// along the 4 edges plus an interior lattice so curved/limited-domain projections (e.g. UTM,
 /// NZTM, LAEA on global COGs) preserve their full projected envelope.
 pub fn reproject_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Result<[f64; 4], TilerError> {
-    if !wgs84.iter().all(|v| v.is_finite()) {
-        return Err(TilerError::BadRequest(
-            "bounds could not be projected to target CRS".into(),
-        ));
-    }
     project_wgs84_bounds(wgs84, dst).ok_or_else(|| {
         TilerError::BadRequest("bounds could not be projected to target CRS".into())
     })
@@ -53,6 +49,9 @@ pub fn reproject_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Result<[f64; 4
 
 /// Shared core of [`reproject_wgs84_bounds`]; `None` when the envelope cannot be projected.
 pub(crate) fn project_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Option<[f64; 4]> {
+    if !wgs84.iter().all(|v| v.is_finite()) {
+        return None;
+    }
     if dst.is_wgs84_degrees() {
         return Some(wgs84);
     }
@@ -65,73 +64,34 @@ pub(crate) fn project_wgs84_bounds(wgs84: [f64; 4], dst: &CrsModel) -> Option<[f
             return None;
         }
     }
-    let antimeridian = e < w;
-    let crosses_180 = antimeridian || e > 180.0;
-    let lon_span = if antimeridian { (e + 360.0) - w } else { e - w };
-    let wrap_lon = |lo: f64| if lo > 180.0 { lo - 360.0 } else { lo };
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    let mut accum = |lo: f64, la: f64| {
-        let (x, y) = dst.from_lonlat_deg(lo, la);
-        if x.is_finite() && y.is_finite() {
-            min_x = min_x.min(x);
-            max_x = max_x.max(x);
-            min_y = min_y.min(y);
-            max_y = max_y.max(y);
+    let span = LonSpan::from_west_east(w, e)?;
+    let mut acc = EdgeBoundsAcc::new(f64::INFINITY);
+    for (west, east) in span.parts() {
+        if matches!(dst.unshifted(), CrsModel::PolarStereographic(_)) {
+            let [x0, y0, x1, y1] = CrsModel::Geographic.transform_bbox(dst, [west, s, east, n])?;
+            acc.push_point(Some((x0, y0)));
+            acc.push_point(Some((x1, y1)));
+            continue;
         }
-    };
-    const SAMPLES: usize = 16;
-    for i in 0..=SAMPLES {
-        let t = i as f64 / SAMPLES as f64;
-        let lon = wrap_lon(w + lon_span * t);
-        let lat = s + (n - s) * t;
-        accum(lon, s);
-        accum(lon, n);
-        accum(wrap_lon(w), lat);
-        accum(wrap_lon(e), lat);
-        if crosses_180 {
-            accum(180.0, lat);
-            accum(-180.0, lat);
+        let project = |dx, dy| Some(dst.from_lonlat_deg(west + dx, s + dy));
+        let (width, height) = (east - west, n - s);
+        acc.walk_edges(width, height, 16, project);
+        for iy in 1..8 {
+            for ix in 1..8 {
+                acc.push_point(project(width * (f64::from(ix) / 8.0), height * (f64::from(iy) / 8.0)));
+            }
         }
     }
-    const INTERIOR: usize = 8;
-    for iy in 1..INTERIOR {
-        let lat = s + (n - s) * (iy as f64 / INTERIOR as f64);
-        for ix in 1..INTERIOR {
-            let lon = wrap_lon(w + lon_span * (ix as f64 / INTERIOR as f64));
-            accum(lon, lat);
-        }
-    }
-    if !min_x.is_finite() || min_x >= max_x || min_y >= max_y {
-        return None;
-    }
-    Some([min_x, min_y, max_x, max_y])
+    (acc.min_x < acc.max_x && acc.min_y < acc.max_y).then(|| acc.bounds())
 }
 
-/// Validate a target rendering bbox and unwrap antimeridian-crossing geographic bboxes (`w > e`)
-/// into `[w, s, e + 360, n]` so aspect ratio, `ModelPixelScale`, and pixel stepping are positive.
+/// Validate a render rectangle, unwrapping geographic longitudes from the requested west.
 pub fn normalize_render_bbox(
-    mut bbox: [f64; 4],
+    bbox: [f64; 4],
     dst_crs: &CrsModel,
 ) -> Result<[f64; 4], TilerError> {
-    if !bbox.iter().all(|v| v.is_finite()) || bbox[1] >= bbox[3] {
-        return Err(TilerError::invalid_bbox(format!(
-            "[{}, {}, {}, {}]",
-            bbox[0], bbox[1], bbox[2], bbox[3]
-        )));
-    }
-    if dst_crs.is_geographic() && bbox[0] > bbox[2] {
-        bbox[2] += 360.0;
-    }
-    if bbox[0] >= bbox[2] {
-        return Err(TilerError::invalid_bbox(format!(
-            "[{}, {}, {}, {}]",
-            bbox[0], bbox[1], bbox[2], bbox[3]
-        )));
-    }
-    Ok(bbox)
+    cogzilla_tms::geobox::normalize_bbox(bbox, dst_crs)
+        .map_err(|_| TilerError::invalid_bbox(format!("{bbox:?}")))
 }
 
 /// Return the standard EPSG code for a COG's GeoKeys, or `None` for user-defined projected CRSes
@@ -326,56 +286,8 @@ pub(crate) fn unproject_bbox_to_wgs84(bbox: [f64; 4], crs: &CrsModel) -> Option<
 /// bboxes where `w > e` or `e > 180`).
 #[inline]
 pub fn wgs84_bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
-    let [aw, as_, ae, an] = a;
-    let [bw, bs, be, bn] = b;
-    if !(aw.is_finite()
-        && as_.is_finite()
-        && ae.is_finite()
-        && an.is_finite()
-        && bw.is_finite()
-        && bs.is_finite()
-        && be.is_finite()
-        && bn.is_finite())
-    {
-        return false;
-    }
-    if an < bs || as_ > bn {
-        return false;
-    }
-    let split_lon = |w: f64, e: f64| -> [(f64, f64); 2] {
-        if e - w >= 360.0 {
-            return [(-180.0, 180.0), (f64::NAN, f64::NAN)];
-        }
-        if w > e {
-            [(w.clamp(-180.0, 180.0), 180.0), (-180.0, e.clamp(-180.0, 180.0))]
-        } else if w < -180.0 && e <= -180.0 {
-            [((w + 360.0).max(-180.0), (e + 360.0).min(180.0)), (f64::NAN, f64::NAN)]
-        } else if w < -180.0 {
-            [(-180.0, e.min(180.0)), ((w + 360.0).max(-180.0), 180.0)]
-        } else if e > 180.0 && w >= 180.0 {
-            [((w - 360.0).max(-180.0), (e - 360.0).min(180.0)), (f64::NAN, f64::NAN)]
-        } else if e > 180.0 {
-            [(w.max(-180.0), 180.0), (-180.0, (e - 360.0).min(180.0))]
-        } else {
-            [(w, e), (f64::NAN, f64::NAN)]
-        }
-    };
-    let segs_a = split_lon(aw, ae);
-    let segs_b = split_lon(bw, be);
-    for (w1, e1) in segs_a {
-        if !w1.is_finite() {
-            continue;
-        }
-        for (w2, e2) in segs_b {
-            if !w2.is_finite() {
-                continue;
-            }
-            if e1 >= w2 && w1 <= e2 {
-                return true;
-            }
-        }
-    }
-    false
+    // Keep the tiler's ordered-latitude check before raster normalizes inverted endpoints.
+    a[1] <= b[3] && b[1] <= a[3] && Bounds::from(a).intersects_wgs84(Bounds::from(b))
 }
 
 /// Exact geometric test: returns `true` iff at least one point of the tile box `tb` in `dst_crs`
@@ -1011,6 +923,33 @@ mod tests {
     use cogzilla_raster::Affine2D;
 
     use super::*;
+
+    #[test]
+    fn seam_contact_and_shifted_web_mercator_bounds() {
+        assert!(wgs84_bboxes_intersect([170.0, 0.0, 180.0, 1.0], [-180.0, 0.0, -170.0, 1.0]));
+        let merc = CrsModel::Epsg3857;
+        let bounds = reproject_wgs84_bounds([200.0, 0.0, 210.0, 1.0], &merc).unwrap();
+        assert_eq!(bounds[0], merc.from_lonlat_deg(-160.0, 0.0).0);
+        assert_eq!(bounds[2], merc.from_lonlat_deg(-150.0, 1.0).0);
+        let crossing = reproject_wgs84_bounds([170.0, 0.0, -170.0, 1.0], &merc).unwrap();
+        assert_eq!([crossing[0], crossing[2]], [-cogzilla_proj::ORIGIN_SHIFT, cogzilla_proj::ORIGIN_SHIFT]);
+    }
+
+    #[test]
+    fn multi_turn_render_bbox_keeps_the_requested_west() {
+        let geo = CrsModel::Geographic;
+        assert_eq!(normalize_render_bbox([530.0, 0.0, -170.0, 1.0], &geo).unwrap(), [530.0, 0.0, 550.0, 1.0]);
+        assert!(normalize_render_bbox([180.0, 0.0, -180.0, 1.0], &geo).is_err());
+    }
+
+    #[test]
+    fn polar_bounds_include_the_cardinal_meridian_between_edge_samples() {
+        let polar = CrsModel::from_epsg(3413).unwrap();
+        let bb = [-87.0, 70.0, 90.0, 75.0];
+        let projected = CrsModel::Geographic.transform_bbox(&polar, bb).unwrap();
+        assert!((projected[2] - 2_187_927.649).abs() < 0.001);
+        assert_eq!(reproject_wgs84_bounds(bb, &polar).unwrap(), projected);
+    }
 
     fn synthetic_utm_cog(id: u64) -> OpenedCog {
         let pixel_to_crs = Affine2D {

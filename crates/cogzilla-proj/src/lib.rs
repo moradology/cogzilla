@@ -55,7 +55,7 @@ mod wkt;
 mod zoom;
 
 pub use cogzilla_raster::mercator;
-pub use cogzilla_raster::{Affine2D, Bounds, Crs, GcpPoly, GeoKeys, RpcCoeffs, Size, ValueRange};
+pub use cogzilla_raster::{Affine2D, Bounds, Crs, GcpPoly, GeoKeys, LonSpan, RpcCoeffs, Size, ValueRange};
 pub use crs::{CrsModel, ErrorKind, LonDomain, ProjError, parse_linear_unit_metres};
 pub use projection_spec::{ProjectionMethod, ProjectionSpec};
 pub use gcp::{GcpFit, GcpPolyExt, fit_gcps, gcp_crs_to_pixel, gcp_pixel_to_crs, gcp_scaled_for_overview};

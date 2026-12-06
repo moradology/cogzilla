@@ -1472,6 +1472,17 @@ impl CrsModel {
             _ => {}
         }
 
+        // Polar parallels are circular arcs with extrema a quarter turn apart.
+        if self.is_geographic() && let Self::PolarStereographic(ps) = dst.unshifted() {
+            for quadrant in 0..4 {
+                let lon = ps.lon0.to_degrees() + f64::from(quadrant) * 90.0;
+                if (lon - x0).rem_euclid(360.0) <= w {
+                    acc.push_point(project(lon, y0));
+                    acc.push_point(project(lon, y1));
+                }
+            }
+        }
+
         if self.is_geographic()
             && let Self::Mollweide(m) = dst.unshifted()
         {
