@@ -1045,12 +1045,17 @@ pub(crate) fn feed_f64_or_widened_f32_to_fold(
     }
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+enum FoldLane {
+    F32(Option<FoldStep<f32>>),
+    F64(Option<FoldStep<f64>>),
+}
+
 /// Unified typed (`f32` or `f64`) pixel-selection fold state backed by [`FoldStep`], tracking
 /// associative [`DtypeRule`] promotion and scene count across `composite_ops` and `render_ops`.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) struct MosaicFoldState {
-    fold_f32: Option<FoldStep<f32>>,
-    fold_f64: Option<FoldStep<f64>>,
+    lane: FoldLane,
     taken: usize,
 }
 
@@ -1058,44 +1063,39 @@ pub(crate) struct MosaicFoldState {
 #[allow(dead_code)]
 impl MosaicFoldState {
     #[inline]
-    pub(crate) fn new() -> Self {
-        Self { fold_f32: None, fold_f64: None, taken: 0 }
+    pub(crate) fn new_f32() -> Self {
+        Self { lane: FoldLane::F32(None), taken: 0 }
+    }
+
+    #[inline]
+    pub(crate) fn new_f64() -> Self {
+        Self { lane: FoldLane::F64(None), taken: 0 }
     }
 
     #[inline]
     pub(crate) fn widest_sample_type(&self) -> Option<SampleType> {
-        self.fold_f64
-            .as_ref()
-            .map(FoldStep::widest_sample_type)
-            .or_else(|| self.fold_f32.as_ref().map(FoldStep::widest_sample_type))
-    }
-
-    #[inline]
-    pub(crate) fn has_f32(&self) -> bool {
-        self.fold_f32.is_some()
-    }
-
-    #[inline]
-    pub(crate) fn has_f64(&self) -> bool {
-        self.fold_f64.is_some()
+        match &self.lane {
+            FoldLane::F32(step) => step.as_ref().map(FoldStep::widest_sample_type),
+            FoldLane::F64(step) => step.as_ref().map(FoldStep::widest_sample_type),
+        }
     }
 
     #[inline]
     pub(crate) fn is_done(&self) -> bool {
-        self.fold_f32.as_ref().is_some_and(FoldStep::is_done)
-            || self.fold_f64.as_ref().is_some_and(FoldStep::is_done)
+        match &self.lane {
+            FoldLane::F32(step) => step.as_ref().is_some_and(FoldStep::is_done),
+            FoldLane::F64(step) => step.as_ref().is_some_and(FoldStep::is_done),
+        }
     }
 
     pub(crate) fn push_raw(
         &mut self,
-        use_f64: bool,
         expected_f64_nb: usize,
         p: &RawSceneFoldParams<'_>,
     ) -> Result<bool, TilerError> {
-        if use_f64 {
-            push_raw_f64_scene_to_fold(&mut self.fold_f64, &mut self.taken, expected_f64_nb, p)
-        } else {
-            push_raw_f32_scene_to_fold(&mut self.fold_f32, &mut self.taken, p)
+        match &mut self.lane {
+            FoldLane::F32(step) => push_raw_f32_scene_to_fold(step, &mut self.taken, p),
+            FoldLane::F64(step) => push_raw_f64_scene_to_fold(step, &mut self.taken, expected_f64_nb, p),
         }
     }
 
@@ -1105,9 +1105,8 @@ impl MosaicFoldState {
         out_w: u32,
         out_h: u32,
     ) -> Option<Selected<f32>> {
-        self.fold_f32
-            .as_ref()
-            .and_then(|s| s.fold_ref().try_gpu_composite(tiler, out_w, out_h))
+        let FoldLane::F32(Some(step)) = &self.lane else { return None };
+        step.fold_ref().try_gpu_composite(tiler, out_w, out_h)
     }
 
     pub(crate) fn finish_f32(
@@ -1117,8 +1116,15 @@ impl MosaicFoldState {
         n_px: usize,
         empty_fill: f32,
     ) -> Selected<f32> {
+        debug_assert!(
+            matches!(self.lane, FoldLane::F32(_)),
+            "finish_f32 called on F64 MosaicFoldState"
+        );
         gpu_selected
-            .or_else(|| self.fold_f32.and_then(|s| s.into_closed().into_parts().0.finish()))
+            .or_else(|| match self.lane {
+                FoldLane::F32(Some(s)) => s.into_closed().into_parts().0.finish(),
+                FoldLane::F32(None) | FoldLane::F64(_) => None,
+            })
             .unwrap_or_else(|| Selected {
                 bands: default_bands,
                 values: vec![empty_fill; default_bands * n_px],
@@ -1131,12 +1137,18 @@ impl MosaicFoldState {
         n_px: usize,
         empty_fill: f64,
     ) -> Selected<f64> {
-        self.fold_f64
-            .and_then(|s| s.into_closed().into_parts().0.finish())
-            .unwrap_or_else(|| Selected {
-                bands: default_bands,
-                values: vec![empty_fill; default_bands * n_px],
-            })
+        debug_assert!(
+            matches!(self.lane, FoldLane::F64(_)),
+            "finish_f64 called on F32 MosaicFoldState"
+        );
+        match self.lane {
+            FoldLane::F64(Some(s)) => s.into_closed().into_parts().0.finish(),
+            FoldLane::F64(None) | FoldLane::F32(_) => None,
+        }
+        .unwrap_or_else(|| Selected {
+            bands: default_bands,
+            values: vec![empty_fill; default_bands * n_px],
+        })
     }
 }
 

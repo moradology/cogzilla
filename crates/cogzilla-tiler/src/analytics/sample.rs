@@ -32,6 +32,8 @@ use crate::point_batch::{
 #[cfg(feature = "zarr")]
 use crate::profile::DiscretizedProfile;
 use crate::profile::select_cog_profile_ifd;
+#[cfg(feature = "stac")]
+use crate::stac::server_helpers::PointStackMode;
 
 #[cfg(feature = "zarr")]
 use super::parse::{build_points_response_json, build_profile_response_json};
@@ -167,11 +169,7 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
     ds_m: Option<f64>,
 ) -> Result<SampledPointMatrix, TilerError> {
     let entry_opts = opts.entry_opts;
-    let crate::stac::server_helpers::StacPointStackPlan {
-        single_pick,
-        single_asset_expr,
-        named,
-    } = crate::stac::server_helpers::StacPointStackPlan::prepare(
+    let mode = PointStackMode::prepare(
         &names,
         &entry_opts,
         opts.stac_prefix,
@@ -181,7 +179,7 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
 
     let n_assets = names.len();
     let futs = cogs.into_iter().enumerate().map(|(idx, cog)| {
-        let sel = if !single_asset_expr { entry_opts[idx].1.clone() } else { None };
+        let sel = if mode.is_single_asset() { None } else { entry_opts[idx].1.clone() };
         let ortho_ref = &opts.ortho;
         let unscale = opts.unscale;
         let nodata = opts.nodata;
@@ -233,7 +231,7 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
                 nb,
             )?;
         }
-        if !single_asset_expr && let Some(own_expr) = own.as_deref() {
+        if !mode.is_single_asset() && let Some(own_expr) = own.as_deref() {
             let prog = PointProgram::parse(own_expr, nb).map_err(TilerError::BadRequest)?;
             for (r_i, row) in mat.rows.iter().enumerate() {
                 for part in 0..prog.len() {
@@ -246,25 +244,17 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
             }
         } else {
             let keep_cols: usize =
-                if opts.asset_as_band && single_pick.is_none() { nb.min(1) } else { nb };
+                if opts.asset_as_band && mode.pick().is_none() { nb.min(1) } else { nb };
             for c in 0..keep_cols {
-                let desc = if opts.asset_as_band {
-                    name.clone()
-                } else if let Some(sel) = sel.as_deref()
-                    && !single_asset_expr
-                {
-                    format!("{name}_b{}", sel[c])
-                } else {
-                    format!("{name}_b{}", c + 1)
-                };
-                stack_descs.push(desc);
                 let orig_b = if let Some(sel) = sel.as_deref()
-                    && !single_asset_expr
+                    && !mode.is_single_asset()
                 {
                     sel[c]
                 } else {
                     (c + 1) as u16
                 };
+                let desc = if opts.asset_as_band { name.clone() } else { format!("{name}_b{orig_b}") };
+                stack_descs.push(desc);
                 on_stack.push(orig_b);
             }
             for (r_i, row) in mat.rows.iter().enumerate() {
@@ -275,7 +265,7 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
     }
 
     let effective_expr = match opts.expr_raw {
-        Some(expr) if named => Some(crate::stac::server_helpers::rewrite_named_stac_point_expr(
+        Some(expr) if matches!(mode, PointStackMode::Named) => Some(crate::stac::server_helpers::rewrite_named_stac_point_expr(
             expr,
             &names,
             &stacked_bands,
@@ -293,8 +283,8 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
     };
 
     if let Some(ref expr_str) = effective_expr {
-        if let Some(sel) = single_pick {
-            matrix = select_matrix_bands(matrix, &sel)?;
+        if let Some(sel) = mode.pick() {
+            matrix = select_matrix_bands(matrix, sel)?;
         }
         matrix = apply_batch_expression(matrix, Some(expr_str))?;
     } else if !opts.bidx.is_empty() && entry_opts.iter().all(|(o, s)| o.is_none() && s.is_none()) {
