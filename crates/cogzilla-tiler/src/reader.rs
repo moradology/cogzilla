@@ -628,33 +628,20 @@ fn encode_geotiff_from_buffer(
         .checked_add(u16::from(return_mask))
         .ok_or_else(|| TilerError::BadRequest(format!("too many bands for GeoTIFF: {bands}")))?;
 
-    let build_spec = |sample: GeoTiffSample| -> (GeoTiffPhotometric, Vec<u16>) {
-        let is_rgb = data_bands == 3 && sample == GeoTiffSample::U8;
-        let photometric = if is_rgb {
-            GeoTiffPhotometric::Rgb
-        } else {
-            GeoTiffPhotometric::MinIsBlack
-        };
-        let first_extra = if is_rgb { 3 } else { 1 };
-        let extra = (first_extra..total_bands)
-            .map(|b| if return_mask && b + 1 == total_bands { 2 } else { 0 })
-            .collect();
-        (photometric, extra)
-    };
-
-    let bytes = match &buf.storage {
-        RasterStorage::ContiguousChw { bands: c, data } => {
-            let expected = c
-                .checked_mul(n)
-                .ok_or_else(|| TilerError::BadRequest("raster sample count overflow".into()))?;
-            if data.len() < expected {
-                return Err(TilerError::BadRequest(format!(
-                    "contiguous raster buffer truncated: expected {expected} samples, got {}",
-                    data.len()
-                )));
-            }
-            let sample = raster_planes_geotiff_sample(data)?;
-            let (photometric, extra) = build_spec(sample);
+    let write_with_spec =
+        |sample: GeoTiffSample,
+         write_data: &mut dyn FnMut(&mut bytes::BytesMut)|
+         -> Result<bytes::Bytes, TilerError> {
+            let is_rgb = data_bands == 3 && sample == GeoTiffSample::U8;
+            let photometric = if is_rgb {
+                GeoTiffPhotometric::Rgb
+            } else {
+                GeoTiffPhotometric::MinIsBlack
+            };
+            let first_extra = if is_rgb { 3 } else { 1 };
+            let extra: Vec<u16> = (first_extra..total_bands)
+                .map(|b| if return_mask && b + 1 == total_bands { 2 } else { 0 })
+                .collect();
             let spec = GeoTiffSpec {
                 width: w as u32,
                 height: h as u32,
@@ -669,13 +656,28 @@ fn encode_geotiff_from_buffer(
                 epsg,
             };
             try_write_geotiff_affine_with_options(&spec, affine, opts, |out| {
-                write_raster_planes_le(out, data, expected);
+                write_data(out);
                 if return_mask {
                     let alpha = buf.mask.to_alpha_vec(n);
                     write_mask_plane_le(out, &alpha, sample);
                 }
             })
-            .map_err(|e| TilerError::BadRequest(e.to_string()))?
+            .map_err(|e| TilerError::BadRequest(e.to_string()))
+        };
+
+    let bytes = match &buf.storage {
+        RasterStorage::ContiguousChw { bands: c, data } => {
+            let expected = c
+                .checked_mul(n)
+                .ok_or_else(|| TilerError::BadRequest("raster sample count overflow".into()))?;
+            if data.len() < expected {
+                return Err(TilerError::BadRequest(format!(
+                    "contiguous raster buffer truncated: expected {expected} samples, got {}",
+                    data.len()
+                )));
+            }
+            let sample = raster_planes_geotiff_sample(data)?;
+            write_with_spec(sample, &mut |out| write_raster_planes_le(out, data, expected))?
         }
         RasterStorage::Heterogeneous(band_bufs) => {
             let uniform_sample: Option<GeoTiffSample> = band_bufs
@@ -695,35 +697,14 @@ fn encode_geotiff_from_buffer(
                 .flatten();
 
             if let Some(sample) = uniform_sample {
-                let (photometric, extra) = build_spec(sample);
-                let spec = GeoTiffSpec {
-                    width: w as u32,
-                    height: h as u32,
-                    bands: total_bands,
-                    sample,
-                    sample_format_tag: true,
-                    layout: GeoTiffLayout::Planar,
-                    photometric,
-                    extra_samples: &extra,
-                    nodata: nodata_str.as_deref(),
-                    bbox: buf.geobox.bounds(),
-                    epsg,
-                };
-                try_write_geotiff_affine_with_options(&spec, affine, opts, |out| {
+                write_with_spec(sample, &mut |out| {
                     for b in band_bufs {
                         if let BandBuffer::Scalar(p) = b {
                             write_raster_planes_le(out, p, n);
                         }
                     }
-                    if return_mask {
-                        let alpha = buf.mask.to_alpha_vec(n);
-                        write_mask_plane_le(out, &alpha, sample);
-                    }
-                })
-                .map_err(|e| TilerError::BadRequest(e.to_string()))?
+                })?
             } else {
-                let sample = GeoTiffSample::F32;
-                let (photometric, extra) = build_spec(sample);
                 let mut planes: Vec<Vec<f32>> = Vec::with_capacity(bands);
                 for b in 0..bands {
                     let p = buf
@@ -731,31 +712,13 @@ fn encode_geotiff_from_buffer(
                         .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
                     planes.push(p);
                 }
-                let spec = GeoTiffSpec {
-                    width: w as u32,
-                    height: h as u32,
-                    bands: total_bands,
-                    sample,
-                    sample_format_tag: true,
-                    layout: GeoTiffLayout::Planar,
-                    photometric,
-                    extra_samples: &extra,
-                    nodata: nodata_str.as_deref(),
-                    bbox: buf.geobox.bounds(),
-                    epsg,
-                };
-                try_write_geotiff_affine_with_options(&spec, affine, opts, |out| {
+                write_with_spec(GeoTiffSample::F32, &mut |out| {
                     for p in &planes {
                         for &v in p.iter().take(n) {
                             out.extend_from_slice(&v.to_le_bytes());
                         }
                     }
-                    if return_mask {
-                        let alpha = buf.mask.to_alpha_vec(n);
-                        write_mask_plane_le(out, &alpha, sample);
-                    }
-                })
-                .map_err(|e| TilerError::BadRequest(e.to_string()))?
+                })?
             }
         }
     };
