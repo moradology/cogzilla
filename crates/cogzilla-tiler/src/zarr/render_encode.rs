@@ -1,5 +1,7 @@
 //! Zarr scalar/RGBA plane encoding (GeoTIFF, NPY, PNG/WebP/JPEG, DEM/Terrain/Speckle).
 
+use std::borrow::Cow;
+
 use bytes::Bytes;
 use cogzilla_tiff::geotiff::{
     GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_from_npy_with_options,
@@ -460,7 +462,7 @@ pub fn encode_zarr_plane_typed(
 enum ZarrEvaluatedPlane<'a> {
     Rgba(Vec<u8>),
     Scalar {
-        plane: std::borrow::Cow<'a, [f32]>,
+        plane: Cow<'a, [f32]>,
         default_rescale: (f32, f32),
         default_cmap: Option<ColormapName>,
     },
@@ -480,47 +482,41 @@ fn eval_zarr_plane_with_halo<'a>(
     let w = out_w as usize;
     let h = out_h as usize;
 
-    let (speckle_pre, speckle_rescale): (Option<Vec<f32>>, Option<(f32, f32)>) =
-        if let Some(ZarrAlg::Speckle(alg)) = spec.alg {
-            let filter_alg = if spec.expr.is_some() && alg.to_db() {
-                alg.with_to_db(false)
-            } else {
-                alg
-            };
-            let def_r = if alg.to_db() || spec.expr.is_some() {
-                (-25.0, 0.0)
-            } else {
-                (0.0, 0.5)
-            };
-            let filtered = if let Ok(layout) = WindowLayout::new(w, h, halo)
-                && let Ok(padded) =
-                    PaddedPlane::with_halo(plane, layout, filter_alg.halo_pixels())
-            {
-                let mut core = CorePlane::new_nan(layout);
-                cogzilla_kernel::speckle_filter_plane_into(
-                    padded.as_slice(),
-                    layout.core_w(),
-                    layout.core_h(),
-                    filter_alg,
-                    core.as_mut_slice(),
-                );
-                core.into_vec()
-            } else if halo == 0 {
-                cogzilla_kernel::speckle_filter_unpadded(plane, w, h, filter_alg)
-            } else {
-                vec![f32::NAN; w * h]
-            };
-            (Some(filtered), Some(def_r))
+    let (linear_plane, default_rescale) = if let Some(ZarrAlg::Speckle(alg)) = spec.alg {
+        let filter_alg = if spec.expr.is_some() && alg.to_db() {
+            alg.with_to_db(false)
         } else {
-            (None, None)
+            alg
         };
-    let linear_plane: std::borrow::Cow<'a, [f32]> = match speckle_pre {
-        Some(v) => std::borrow::Cow::Owned(v),
-        None => std::borrow::Cow::Borrowed(plane),
+        let def_r = if alg.to_db() || spec.expr.is_some() {
+            (-25.0, 0.0)
+        } else {
+            (0.0, 0.5)
+        };
+        let filtered = if let Ok(layout) = WindowLayout::new(w, h, halo)
+            && let Ok(padded) =
+                PaddedPlane::with_halo(plane, layout, filter_alg.halo_pixels())
+        {
+            let mut core = CorePlane::new_nan(layout);
+            cogzilla_kernel::speckle_filter_plane_into(
+                padded.as_slice(),
+                layout.core_w(),
+                layout.core_h(),
+                filter_alg,
+                core.as_mut_slice(),
+            );
+            core.into_vec()
+        } else if halo == 0 {
+            cogzilla_kernel::speckle_filter_unpadded(plane, w, h, filter_alg)
+        } else {
+            vec![f32::NAN; w * h]
+        };
+        (Cow::Owned(filtered), def_r)
+    } else {
+        (Cow::Borrowed(plane), (0.0, 255.0))
     };
-
-    let base_plane: std::borrow::Cow<'a, [f32]> = if let Some(prog) = spec.expr.as_ref() {
-        std::borrow::Cow::Owned(
+    let base_plane = if let Some(prog) = spec.expr.as_ref() {
+        Cow::Owned(
             linear_plane
                 .iter()
                 .map(|&v| if v.is_finite() { prog.eval(&[v]) } else { f32::NAN })
@@ -530,61 +526,71 @@ fn eval_zarr_plane_with_halo<'a>(
         linear_plane
     };
 
-    if let Some(ZarrAlg::ShadedRelief {
-        alg,
-        default_rescale,
-    }) = spec.alg
-    {
-        let (rmin, rmax) = opts.rescale.unwrap_or(default_rescale);
-        let inv_range = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
-        let cmap = if opts.colormap_explicit {
-            opts.colormap
-        } else {
-            ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
-        };
-        let lut_rgb = &cmap.lut().rgb;
-        let (dx_m, dy_m) = if alg.uses_horizon_lighting() {
-            let g = crate::algorithms::ResolvedDemGrid::from_bbox_epsg(
-                alg,
-                dst_bounds,
-                dst_epsg,
-                out_w as usize,
-                out_h as usize,
-            );
-            (g.dx_m, g.dy_m)
-        } else {
-            (1.0, 1.0)
-        };
-        let sr_style = cogzilla_kernel::ShadedReliefStyle {
-            min_val: rmin,
-            inv_range,
-            lut_rgb,
-            custom: spec.custom_cmap.as_ref(),
-            alg,
-        };
-        let mut rgba = eval_shaded_relief_plane_rgba(
-            &base_plane,
-            DemPlaneGrid {
-                w,
-                h,
-                halo,
-                dx_m,
-                dy_m,
-            },
-            sr_style,
-        );
+    let rgba_plane = |mut rgba: Vec<u8>| {
         if let Some(ref cf) = spec.color_formula {
             cf.apply_buffer_in_place(&mut rgba, 4);
         }
-        return ZarrEvaluatedPlane::Rgba(rgba);
-    }
-
-    let (derived_plane, default_rescale, default_cmap): (
-        Option<Vec<f32>>,
-        (f32, f32),
-        Option<ColormapName>,
-    ) = match spec.alg {
-        Some(ZarrAlg::Speckle(_)) => (None, speckle_rescale.unwrap_or((0.0, 0.5)), None),
+        ZarrEvaluatedPlane::Rgba(rgba)
+    };
+    let map_finite = |op: &dyn Fn(f32) -> f32| {
+        let values = base_plane
+            .iter()
+            .map(|&v| if v.is_finite() { op(v) } else { f32::NAN })
+            .collect();
+        ZarrEvaluatedPlane::Scalar {
+            plane: Cow::Owned(values),
+            default_rescale: (0.0, 255.0),
+            default_cmap: None,
+        }
+    };
+    match spec.alg {
+        Some(ZarrAlg::Speckle(_)) => ZarrEvaluatedPlane::Scalar {
+            plane: base_plane,
+            default_rescale,
+            default_cmap: None,
+        },
+        Some(ZarrAlg::ShadedRelief { alg, default_rescale }) => {
+            let (rmin, rmax) = opts.rescale.unwrap_or(default_rescale);
+            let inv_range = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
+            let cmap = if opts.colormap_explicit {
+                opts.colormap
+            } else {
+                ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
+            };
+            let lut_rgb = &cmap.lut().rgb;
+            let (dx_m, dy_m) = if alg.uses_horizon_lighting() {
+                let g = crate::algorithms::ResolvedDemGrid::from_bbox_epsg(
+                    alg,
+                    dst_bounds,
+                    dst_epsg,
+                    out_w as usize,
+                    out_h as usize,
+                );
+                (g.dx_m, g.dy_m)
+            } else {
+                (1.0, 1.0)
+            };
+            let sr_style = cogzilla_kernel::ShadedReliefStyle {
+                min_val: rmin,
+                inv_range,
+                lut_rgb,
+                custom: spec.custom_cmap.as_ref(),
+                alg,
+            };
+            let rgba = eval_shaded_relief_plane_rgba(
+                &base_plane,
+                DemPlaneGrid {
+                    w,
+                    h,
+                    halo,
+                    dx_m,
+                    dy_m,
+                },
+                sr_style,
+            );
+            rgba_plane(rgba)
+        }
+        Some(ZarrAlg::TerrainRgb(alg)) => rgba_plane(encode_terrain_plane_rgba(&base_plane, alg)),
         Some(ZarrAlg::DemStencil {
             alg,
             default_rescale,
@@ -608,75 +614,24 @@ fn eval_zarr_plane_with_halo<'a>(
                 },
                 g.algorithm,
             );
-            (Some(out), default_rescale, default_cmap)
-        }
-        Some(ZarrAlg::Ceil) => (
-            Some(
-                base_plane
-                    .iter()
-                    .map(|&v| if v.is_finite() { v.ceil() } else { f32::NAN })
-                    .collect(),
-            ),
-            (0.0, 255.0),
-            None,
-        ),
-        Some(ZarrAlg::Floor) => (
-            Some(
-                base_plane
-                    .iter()
-                    .map(|&v| if v.is_finite() { v.floor() } else { f32::NAN })
-                    .collect(),
-            ),
-            (0.0, 255.0),
-            None,
-        ),
-        Some(ZarrAlg::Bitonal { threshold }) => (
-            Some(
-                base_plane
-                    .iter()
-                    .map(|&v| {
-                        if v.is_finite() {
-                            if v > threshold { 255.0 } else { 0.0 }
-                        } else {
-                            f32::NAN
-                        }
-                    })
-                    .collect(),
-            ),
-            (0.0, 255.0),
-            None,
-        ),
-        _ => {
-            if let Some(cm) = opts.complex_mode {
-                (
-                    None,
-                    cm.default_rescale(),
-                    (cm == ComplexMode::Phase).then(|| {
-                        ColormapName::from_str_opt("twilight").unwrap_or(ColormapName::Viridis)
-                    }),
-                )
-            } else {
-                (None, (0.0, 255.0), None)
+            ZarrEvaluatedPlane::Scalar {
+                plane: Cow::Owned(out),
+                default_rescale,
+                default_cmap,
             }
         }
-    };
-    let final_plane: std::borrow::Cow<'a, [f32]> = match derived_plane {
-        Some(v) => std::borrow::Cow::Owned(v),
-        None => base_plane,
-    };
-
-    if let Some(ZarrAlg::TerrainRgb(alg)) = spec.alg {
-        let mut rgba = encode_terrain_plane_rgba(&final_plane, alg);
-        if let Some(ref cf) = spec.color_formula {
-            cf.apply_buffer_in_place(&mut rgba, 4);
+        Some(ZarrAlg::Ceil) => map_finite(&f32::ceil),
+        Some(ZarrAlg::Floor) => map_finite(&f32::floor),
+        Some(ZarrAlg::Bitonal { threshold }) => {
+            map_finite(&|v| if v > threshold { 255.0 } else { 0.0 })
         }
-        return ZarrEvaluatedPlane::Rgba(rgba);
-    }
-
-    ZarrEvaluatedPlane::Scalar {
-        plane: final_plane,
-        default_rescale,
-        default_cmap,
+        Some(ZarrAlg::Vector(_)) | None => ZarrEvaluatedPlane::Scalar {
+            plane: base_plane,
+            default_rescale: opts.complex_mode.map_or(default_rescale, |cm| cm.default_rescale()),
+            default_cmap: (opts.complex_mode == Some(ComplexMode::Phase)).then(|| {
+                ColormapName::from_str_opt("twilight").unwrap_or(ColormapName::Viridis)
+            }),
+        },
     }
 }
 
