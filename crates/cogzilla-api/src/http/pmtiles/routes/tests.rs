@@ -93,11 +93,11 @@ fn attach_optional_meta_respects_include_name_and_skips_none() {
 fn has_explicit_tilesize_detects_all_size_and_scale_keys() {
     for qs in ["tile_size=512", "tilesize=256", "size=128", "scale=2"] {
         let pq = parse_query(Some(qs));
-        assert!(has_explicit_tilesize(&pq), "expected true for '{qs}'");
+        assert!(pq.has_explicit_tile_size(), "expected true for '{qs}'");
     }
     for qs in ["", "url=foo.pmtiles", "buffer=4&rescale=0,255"] {
         let pq = parse_query((!qs.is_empty()).then_some(qs));
-        assert!(!has_explicit_tilesize(&pq), "expected false for '{qs}'");
+        assert!(!pq.has_explicit_tile_size(), "expected false for '{qs}'");
     }
 }
 
@@ -121,6 +121,10 @@ async fn can_zero_decode_passthrough_checks_format_and_all_disqualifiers() {
 
     let empty_pq = parse_query(None);
     let default_pp = PmTilesParams::default();
+
+    let can_zero_decode_passthrough = |archive: &OpenedPmTiles, scale, ext: Option<&str>, pq: &ParsedQuery, pp: &PmTilesParams| {
+        passthrough_content_type(archive.header.tile_type, scale, ext.or(pq.format_param.as_deref()), pq, pp).is_some()
+    };
 
     // Allowed passthrough cases
     assert!(can_zero_decode_passthrough(&png_arch, None, None, &empty_pq, &default_pp));
@@ -449,6 +453,24 @@ async fn handle_tile_validation_passthrough_304_and_decoded_paths() {
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert!(body_304.is_empty());
     assert_eq!(engine.stats.http_304_not_modified.load(Ordering::Relaxed), 1);
+
+    let hits_after_304 = engine.stats.passthrough_hits.load(Ordering::Relaxed);
+    for (native, encoded, quality) in [
+        (TileType::Jpeg, OutputFormat::Jpeg { quality: 90 }, "40"),
+        (TileType::Webp, OutputFormat::Webp { quality: Some(75.0) }, "lossless"),
+    ] {
+        let pixels = [100, 150, 200, 255].repeat(16);
+        let source = cogzilla_tiler::encode_rgba_output(4, 4, &pixels, encoded, true);
+        let mut builder = PmTilesBuilder::new(native);
+        builder.add_tile(1, 0, 0, source.to_vec()).unwrap();
+        let file = TempPmTiles::write(native.as_str(), &builder.build().unwrap());
+        let uri = format!("/pmtiles/tiles/1/0/0?url={}&quality={quality}", file.url());
+        let (status, headers, body) = send_req(&engine, Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[CONTENT_TYPE], native.content_type().unwrap());
+        assert_ne!(body.as_ref(), source.as_ref());
+        assert_eq!(engine.stats.passthrough_hits.load(Ordering::Relaxed), hits_after_304);
+    }
 
     // Decoded path: DEM algorithm without terrain_encoding -> 400
     let (status, _, body) = send_req(
