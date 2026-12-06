@@ -455,7 +455,7 @@ pub(super) async fn open_stac_tile_plan_for_render(
     expand_raw_stac_for_render(raw, pq, stac_prefix)
 }
 
-pub(super) async fn resolve_stac_epochs_for_render(
+pub(in crate::http) async fn resolve_stac_epochs_for_render(
     engine: &TileEngine, stac_source: &StacSource, pq: &mut ParsedQuery, stac_prefix: &str, require_pinned: bool,
 ) -> Result<ResolvedStacExpanded, EngineError> {
     let raw = resolve_stac_epochs_raw(engine, stac_source, pq, pq.expr_raw.as_deref(), pq.nodata, require_pinned).await?;

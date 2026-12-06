@@ -53,7 +53,7 @@ impl<'a> StacZarrOpenOpts<'a> {
         }
     }
 }
-pub(crate) use cogzilla_tiler::stac::{finalize_multi_epoch_expr, multi_epoch_slot_epochs};
+pub(crate) use cogzilla_tiler::stac::finalize_multi_epoch_expr;
 pub use cogzilla_tiler::stac::native_assets::load_stac_item_cached as load_stac_item;
 pub use crate::api::list_colormaps_json;
 pub use cogzilla_tiler::stac::{
