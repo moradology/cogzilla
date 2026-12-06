@@ -1317,33 +1317,22 @@ async fn sweep16_u1_stac_post_expr_and_u2a_gcp_message() {
 
 #[tokio::test]
 async fn upstream_http_faults_and_uri_schemes_return_semantic_statuses() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 
-    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_addr = mock_listener.local_addr().unwrap();
-    let mock_task = tokio::spawn(async move {
-        while let Ok((mut sock, _)) = mock_listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 2048];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 { return; }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
-                let resp: Vec<u8> = match path.split('/').nth(1).unwrap_or("") {
-                    "e401" => b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-                    "e403" => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-                    "e500" => b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-                    "e503" => b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-                    "norange" => b"HTTP/1.1 200 OK\r\nContent-Length: 512000\r\nConnection: close\r\n\r\n".to_vec(),
-                    "trunc" => b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n0123456789abcdef".to_vec(),
-                    "redirloop" => format!("HTTP/1.1 302 Found\r\nLocation: http://{mock_addr}/redirloop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes(),
-                    _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
-                };
-                let _ = sock.write_all(&resp).await;
-                let _ = sock.shutdown().await;
-            });
+    let mock_srv = MockHttpServer::spawn_with_addr(|addr| {
+        move |req| match req.path.split('/').nth(1).unwrap_or("") {
+            "e401" => MockResponse::status(401, []),
+            "e403" => MockResponse::status(403, []),
+            "e500" => MockResponse::status(500, []),
+            "e503" => MockResponse::status(503, []),
+            "norange" => MockResponse::ok([]).header("Content-Length", "512000"),
+            "trunc" => MockResponse::status(206, b"0123456789abcdef").header("Content-Length", "4096"),
+            "redirloop" => MockResponse::status(302, []).header("Location", format!("http://{addr}/redirloop")),
+            _ => MockResponse::status(404, []),
         }
-    });
+    })
+    .await;
+    let mock_addr = mock_srv.addr();
 
     let closed_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
     let srv = TestServer::with_cache(16 * 1024 * 1024).await;
@@ -1377,7 +1366,7 @@ async fn upstream_http_faults_and_uri_schemes_return_semantic_statuses() {
             srv.get_status(&format!("{route}?url=http://{mock_addr}/{ep}/item.json"), code).await;
         }
     }
-    mock_task.abort();
+    mock_srv.abort();
 }
 
 #[tokio::test]
