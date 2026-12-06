@@ -244,6 +244,7 @@ pub fn compute_band_statistics_from_planes(
     let inside = shape_cover_counts(rings, width, height, 1).map_err(TilerError::BadRequest)?;
     let model = crate::CoverageModel::for_pgstac(cover_scale).map_err(TilerError::BadRequest)?;
     let coverage: Vec<f32> = if let crate::CoverageModel::SubCellGrid(scale) = model {
+        let scale = scale.max(1);
         let cells = (scale * scale) as f32;
         shape_cover_counts(rings, width, height, scale as usize)
             .map_err(TilerError::BadRequest)?

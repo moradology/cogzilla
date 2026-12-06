@@ -169,6 +169,21 @@ fn union_area_folds_on_a_coarsened_turn() {
 }
 
 #[test]
+fn one_column_turn_folds_a_tall_extent() {
+    let height = 2.0 * UNION_AREA_MAX_CELLS;
+    let polys = vec![sq(0.0, 0.0, 1.0, height), sq(1.0, 0.0, 2.0, height)];
+    let union = polygon_union_area_px(&polys, 2.0 * height, Some(1.0), None, 0, 0, 1, 1);
+    assert_eq!(union, height);
+}
+
+#[test]
+fn union_area_bounds_copies_for_a_multi_turn_part() {
+    let polys = vec![sq(0.0, 0.0, 1e12, 1.0), sq(0.0, 1.0, 1.0, 2.0)];
+    let union = polygon_union_area_px(&polys, 1e12 + 1.0, Some(1.0), None, 0, 0, 1, 1);
+    assert_eq!(union, 2.0);
+}
+
+#[test]
 fn lon_period_px_needs_a_geographic_unrotated_grid() {
     let aff = |a: f64, b: f64| Affine2D { a, b, c: 0.0, d: 0.0, e: -1.0, f: 0.0 };
     assert_eq!(lon_period_px(&aff(0.5, 0.0), true), Some(720.0));

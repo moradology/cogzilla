@@ -782,10 +782,9 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
     }
     let n_bands = planes.len();
     drop(buf);
-    drop(alpha);
     if !exact {
         let (w_us, h_us) = (w as usize, h as usize);
-        let mut center_inside = vec![false; n];
+        let mut center_inside = vec![false; w_us * h_us];
         for r in 0..h_us {
             let lat = bbox_wgs84[3] - (r as f64 + 0.5) * dy / (h as f64);
             for c in 0..w_us {

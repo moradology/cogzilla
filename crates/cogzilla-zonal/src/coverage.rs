@@ -1106,7 +1106,8 @@ fn sum_union_coverage(polys: &[Vec<Vec<(f64, f64)>>], width: usize, height: usiz
 /// `[c0, c0 + win_w) × [r0, r0 + win_h)`, every vertex lies in that window and the window is no
 /// wider than one turn (no extra work); otherwise by rasterizing the parts again over their own
 /// extent (folded into one turn when it is wider), on a grid of at most 2048²
-/// cells. Overlaps that only partly cover a pixel are measured at that clamped-coverage precision.
+/// cells. Parts spanning more than eight longitude turns are approximated using their first
+/// eight turns. Overlaps that only partly cover a pixel are measured at that clamped-coverage precision.
 #[allow(clippy::too_many_arguments)]
 pub fn polygon_union_area_px(
     planar_polys_px: &[Vec<Vec<(f64, f64)>>],
@@ -1193,22 +1194,22 @@ pub fn polygon_union_area_px(
                 }
             }
             let w = fold.unwrap_or_else(|| (x1 - ox).ceil().max(1.0));
-            // Coarsen by k until the rounded grid fits, also for extreme aspect ratios; a folded
-            // turn needs k to divide its width so the wrap lands on a cell edge.
-            let fits = |k: f64| (w / k).ceil() * (h / k).ceil() <= UNION_AREA_MAX_CELLS;
-            let mut k = ((w * h) / UNION_AREA_MAX_CELLS).sqrt().ceil().max(1.0);
-            match fold {
-                Some(p) => {
-                    while !(fits(k) && p % k == 0.0) {
-                        k += 1.0;
-                    }
-                }
-                None => {
-                    while !fits(k) {
-                        k *= 2.0;
-                    }
-                }
+            if !w.is_finite() || !h.is_finite() {
+                return parts_area_px;
             }
+            let mut k = ((w * h) / UNION_AREA_MAX_CELLS).sqrt().ceil().max(1.0);
+            let (gw, gh, sx, sy) = if fold.is_some() {
+                // Fit a whole number of columns into one turn. Size rows independently
+                // so even a one-column turn can accommodate a very tall extent.
+                let cols = (w / k).ceil().clamp(1.0, UNION_AREA_MAX_CELLS);
+                let rows = (h / k).ceil().clamp(1.0, (UNION_AREA_MAX_CELLS / cols).floor());
+                (cols as usize, rows as usize, w / cols, h / rows)
+            } else {
+                while (w / k).ceil() * (h / k).ceil() > UNION_AREA_MAX_CELLS {
+                    k *= 2.0;
+                }
+                ((w / k).ceil() as usize, (h / k).ceil() as usize, k, k)
+            };
             let mut scaled: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
             for poly in planar_polys_px {
                 // Each turn offset n at which the part reaches the window `[ox, ox + w)`.
@@ -1223,19 +1224,20 @@ pub fn polygon_union_area_px(
                     }
                     _ => 0..=0,
                 };
-                for n in turns {
+                // Limit full geometry copies for pathological multi-turn parts.
+                const MAX_TURNS_PER_PART: usize = 8;
+                for n in turns.take(MAX_TURNS_PER_PART) {
                     let dx = ox + n as f64 * fold.unwrap_or(0.0);
                     scaled.push(
                         poly.iter()
                             .map(|ring| {
-                                ring.iter().map(|&(x, y)| ((x - dx) / k, (y - oy) / k)).collect()
+                                ring.iter().map(|&(x, y)| ((x - dx) / sx, (y - oy) / sy)).collect()
                             })
                             .collect(),
                     );
                 }
             }
-            let (gw, gh) = ((w / k).ceil() as usize, (h / k).ceil() as usize);
-            sum_union_coverage(&scaled, gw, gh) * k * k
+            sum_union_coverage(&scaled, gw, gh) * sx * sy
         }
     };
     union.min(parts_area_px)
