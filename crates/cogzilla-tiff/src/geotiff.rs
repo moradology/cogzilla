@@ -2020,14 +2020,42 @@ pub fn uses_internal_mask_ifd(sample: GeoTiffSample) -> bool {
     !matches!(sample, GeoTiffSample::U8 | GeoTiffSample::U16)
 }
 
-/// Derive GDAL-matching photometric interpretation and `ExtraSamples` for `(data_bands, kind, mask)`.
+/// Where a `return_mask=true` validity mask is stored: nowhere, a 1-bit internal mask IFD
+/// (see [`uses_internal_mask_ifd`]), or a trailing `ExtraSamples = 2` alpha band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaskPlacement {
+    NoMask,
+    InternalIfd,
+    AlphaBand,
+}
+
+impl MaskPlacement {
+    fn new(mask: bool, sample: GeoTiffSample) -> Self {
+        match (mask, uses_internal_mask_ifd(sample)) {
+            (false, _) => Self::NoMask,
+            (true, true) => Self::InternalIfd,
+            (true, false) => Self::AlphaBand,
+        }
+    }
+
+    fn out_bands(self, data_bands: usize) -> usize {
+        data_bands + usize::from(self == Self::AlphaBand)
+    }
+
+    fn is_alpha_sample(self, band: usize, out_bands: usize) -> bool {
+        self == Self::AlphaBand && band + 1 == out_bands
+    }
+}
+
+/// Derive GDAL-matching photometric interpretation and `ExtraSamples` for
+/// `(data_bands, is_u8, placement)`.
 fn derive_photometric_and_extra(
     data_bands: u16,
-    total_bands: u16,
-    kind: cogzilla_raster::SampleType,
-    mask: bool,
+    is_u8: bool,
+    placement: MaskPlacement,
 ) -> (GeoTiffPhotometric, Vec<u16>) {
-    let is_rgb = data_bands == 3 && matches!(kind, cogzilla_raster::SampleType::Uint8);
+    let total_bands = placement.out_bands(usize::from(data_bands)) as u16;
+    let is_rgb = data_bands == 3 && is_u8;
     let photometric = if is_rgb {
         GeoTiffPhotometric::Rgb
     } else {
@@ -2035,9 +2063,26 @@ fn derive_photometric_and_extra(
     };
     let photo_bands = if is_rgb { 3u16 } else { 1u16 };
     let extra = (photo_bands..total_bands)
-        .map(|b| if mask && b + 1 == total_bands { 2 } else { 0 })
+        .map(|b| {
+            if placement.is_alpha_sample(usize::from(b), usize::from(total_bands)) {
+                2
+            } else {
+                0
+            }
+        })
         .collect();
     (photometric, extra)
+}
+
+/// Origin of the samples fed to [`write_typed_sample_stream`], fixing its NaN and mask
+/// conventions: `Gridded` maps integer NaN to 0 with binary mask samples; `Retyped` and
+/// `ChwAlphaMask` write continuous alpha mask samples; `ChwBinaryMask` writes binary ones.
+#[derive(Debug, Clone, Copy)]
+enum SampleSource {
+    Retyped,
+    Gridded,
+    ChwBinaryMask,
+    ChwAlphaMask,
 }
 
 /// Configuration for [`write_typed_sample_stream`].
@@ -2047,8 +2092,7 @@ struct TypedSampleStreamConfig {
     kind: cogzilla_raster::SampleType,
     mask: bool,
     nodata_fill: Option<f64>,
-    nan_to_zero_for_int: bool,
-    continuous_mask: bool,
+    source: SampleSource,
 }
 
 /// Unified typed sample writer: converts `cfg.total_samples` float values (accessed via
@@ -2067,9 +2111,10 @@ fn write_typed_sample_stream(
         kind,
         mask,
         nodata_fill,
-        nan_to_zero_for_int,
-        continuous_mask,
+        source,
     } = cfg;
+    let nan_to_zero_for_int = matches!(source, SampleSource::Gridded);
+    let continuous_mask = matches!(source, SampleSource::Retyped | SampleSource::ChwAlphaMask);
     let is_float = matches!(
         kind,
         cogzilla_raster::SampleType::Float16
@@ -2140,8 +2185,7 @@ fn write_typed_sample_stream(
 
 struct TypedGeoTiffSpecParts {
     sample: GeoTiffSample,
-    use_internal_mask: bool,
-    extra_alpha_band: bool,
+    placement: MaskPlacement,
     out_bands: u16,
     photometric: GeoTiffPhotometric,
     extra: Vec<u16>,
@@ -2153,15 +2197,13 @@ fn typed_geotiff_spec_parts(
     mask: bool,
 ) -> TypedGeoTiffSpecParts {
     let sample = geotiff_sample(kind);
-    let use_internal_mask = mask && uses_internal_mask_ifd(sample);
-    let extra_alpha_band = mask && !use_internal_mask;
-    let out_bands = (usize::from(data_bands) + usize::from(extra_alpha_band)) as u16;
-    let (photometric, extra) =
-        derive_photometric_and_extra(data_bands, out_bands, kind, extra_alpha_band);
+    let placement = MaskPlacement::new(mask, sample);
+    let out_bands = placement.out_bands(usize::from(data_bands)) as u16;
+    let is_u8 = matches!(kind, cogzilla_raster::SampleType::Uint8);
+    let (photometric, extra) = derive_photometric_and_extra(data_bands, is_u8, placement);
     TypedGeoTiffSpecParts {
         sample,
-        use_internal_mask,
-        extra_alpha_band,
+        placement,
         out_bands,
         photometric,
         extra,
@@ -2282,8 +2324,7 @@ pub fn retype_f32_geotiff_with_options(
     };
     let TypedGeoTiffSpecParts {
         sample,
-        use_internal_mask,
-        extra_alpha_band,
+        placement: mask_placement,
         out_bands,
         photometric,
         extra,
@@ -2305,7 +2346,7 @@ pub fn retype_f32_geotiff_with_options(
     if options.bigtiff == BigTiffMode::Auto
         && options.tile_size.is_none()
         && options.compression == Compression::None
-        && !use_internal_mask
+        && mask_placement != MaskPlacement::InternalIfd
         && out_bytes > (u32::MAX as usize) - 4096
     {
         return None;
@@ -2334,7 +2375,7 @@ pub fn retype_f32_geotiff_with_options(
 
     let band_of_out = |i: usize| if planar { i / pixels } else { i % out_bands_us };
     let px_of_out = |i: usize| if planar { i % pixels } else { i / out_bands_us };
-    let is_mask = |i: usize| extra_alpha_band && band_of_out(i) + 1 == out_bands_us;
+    let is_mask = |i: usize| mask_placement.is_alpha_sample(band_of_out(i), out_bands_us);
     let total_out_samples = out_bands_us * pixels;
     // A macro rather than a `&dyn Fn` closure so each source path keeps its sample readers
     // monomorphized and inlined into the per-sample loop.
@@ -2342,7 +2383,7 @@ pub fn retype_f32_geotiff_with_options(
         ($read_out_data:expr, $read_mask_px:expr) => {{
         let read_out_data = $read_out_data;
         let read_mask_px = $read_mask_px;
-        let internal_mask = use_internal_mask.then(|| {
+        let internal_mask = (mask_placement == MaskPlacement::InternalIfd).then(|| {
             if let Some(ref m) = decoded_src_mask_ifd {
                 m.clone()
             } else {
@@ -2371,8 +2412,7 @@ pub fn retype_f32_geotiff_with_options(
                         kind,
                         mask,
                         nodata_fill,
-                        nan_to_zero_for_int: false,
-                        continuous_mask: true,
+                        source: SampleSource::Retyped,
                     },
                     is_mask,
                     |i| read_mask_px(px_of_out(i)),
@@ -2583,8 +2623,7 @@ pub fn write_geotiff_typed_f64_affine_with_options(
     let pixels = (width as usize) * (height as usize);
     let TypedGeoTiffSpecParts {
         sample,
-        use_internal_mask,
-        extra_alpha_band,
+        placement: mask_placement,
         out_bands: total_bands,
         photometric,
         extra,
@@ -2608,7 +2647,7 @@ pub fn write_geotiff_typed_f64_affine_with_options(
     let px_valid = |px: usize| -> bool {
         (0..bands).any(|b| data.get(b * pixels + px).is_some_and(|v| !v.is_nan()))
     };
-    let internal_mask = use_internal_mask.then(|| {
+    let internal_mask = (mask_placement == MaskPlacement::InternalIfd).then(|| {
         (0..pixels)
             .map(|px| u8::from(px_valid(px)))
             .collect::<Vec<u8>>()
@@ -2623,6 +2662,7 @@ pub fn write_geotiff_typed_f64_affine_with_options(
         let (pixel_size, corner) = spec.pixel_size_and_corner();
         GeoTiffPlacement::ScaleTiepoint { pixel_size, corner }
     });
+    let is_mask = |i: usize| mask_placement == MaskPlacement::AlphaBand && i >= bands * pixels;
     write_geotiff_placed_with_options_and_mask(
         &spec,
         placement,
@@ -2637,13 +2677,12 @@ pub fn write_geotiff_typed_f64_affine_with_options(
                     kind,
                     mask: return_mask,
                     nodata_fill: nodata,
-                    nan_to_zero_for_int: true,
-                    continuous_mask: false,
+                    source: SampleSource::Gridded,
                 },
-                |i| extra_alpha_band && i >= bands * pixels,
+                is_mask,
                 |i| if px_valid(i % pixels) { 255.0 } else { 0.0 },
                 |i| {
-                    if extra_alpha_band && i >= bands * pixels {
+                    if is_mask(i) {
                         let px = i - bands * pixels;
                         if px_valid(px) { 255.0 } else { 0.0 }
                     } else {
@@ -2754,8 +2793,7 @@ fn try_write_geotiff_typed_f32_chw_placed_with_options(
     };
     let TypedGeoTiffSpecParts {
         sample,
-        use_internal_mask,
-        extra_alpha_band,
+        placement: mask_placement,
         out_bands: spp,
         photometric,
         extra,
@@ -2808,7 +2846,7 @@ fn try_write_geotiff_typed_f32_chw_placed_with_options(
             255.0
         }
     };
-    let internal_mask = use_internal_mask.then(|| {
+    let internal_mask = (mask_placement == MaskPlacement::InternalIfd).then(|| {
         (0..pixels)
             .map(|px| u8::from(cogzilla_raster::is_valid_mask_sample(read_px_mask(px))))
             .collect::<Vec<u8>>()
@@ -2832,6 +2870,7 @@ fn try_write_geotiff_typed_f32_chw_placed_with_options(
         GeoTiffPlacement::ScaleTiepoint { pixel_size, corner }
     });
     let effective = downgrade_unsupported_compression(options);
+    let is_mask = |i: usize| mask_placement.is_alpha_sample(i % spp_us, spp_us);
     try_write_geotiff_placed_with_options_and_mask_inner(
         &spec,
         placement,
@@ -2847,15 +2886,14 @@ fn try_write_geotiff_typed_f32_chw_placed_with_options(
                     kind,
                     mask: return_mask,
                     nodata_fill,
-                    nan_to_zero_for_int: false,
-                    continuous_mask: alpha_plane.is_some(),
+                    source: if alpha_plane.is_some() { SampleSource::ChwAlphaMask } else { SampleSource::ChwBinaryMask },
                 },
-                |i| extra_alpha_band && (i % spp_us) + 1 == spp_us,
+                is_mask,
                 |i| read_px_mask(i / spp_us),
                 |i| {
                     let px = i / spp_us;
                     let band = i % spp_us;
-                    if extra_alpha_band && band + 1 == spp_us {
+                    if mask_placement.is_alpha_sample(band, spp_us) {
                         read_px_mask(px)
                     } else {
                         read_chw_f32(band, px)
@@ -3183,14 +3221,12 @@ pub fn encode_geotiff_from_npy_with_nodata_and_options(
         return None;
     }
     let has_mask_plane = mask && bands > 1;
-    let use_internal_mask = has_mask_plane && uses_internal_mask_ifd(sample);
-    let extra_alpha_band = has_mask_plane && !use_internal_mask;
+    let mask_placement = MaskPlacement::new(has_mask_plane, sample);
     let data_bands = bands - usize::from(has_mask_plane);
-    let out_bands = data_bands + usize::from(extra_alpha_band);
-    let colour = data_bands == 3 && matches!(sample, GeoTiffSample::U8);
-    let extra: Vec<u16> = (if colour { 3 } else { 1 }..out_bands)
-        .map(|band| if extra_alpha_band && band + 1 == out_bands { 2 } else { 0 })
-        .collect();
+    let out_bands = mask_placement.out_bands(data_bands);
+    let is_u8 = matches!(sample, GeoTiffSample::U8);
+    let (photometric, extra) =
+        derive_photometric_and_extra(u16::try_from(data_bands).ok()?, is_u8, mask_placement);
     let spec = GeoTiffSpec {
         width: u32::try_from(width).ok()?,
         height: u32::try_from(height).ok()?,
@@ -3198,17 +3234,13 @@ pub fn encode_geotiff_from_npy_with_nodata_and_options(
         sample,
         sample_format_tag: true,
         layout: GeoTiffLayout::Planar,
-        photometric: if colour {
-            GeoTiffPhotometric::Rgb
-        } else {
-            GeoTiffPhotometric::MinIsBlack
-        },
+        photometric,
         extra_samples: &extra,
         nodata: (!mask).then_some(nodata).flatten(),
         bbox: bounds,
         epsg,
     };
-    let internal_mask = use_internal_mask.then(|| {
+    let internal_mask = (mask_placement == MaskPlacement::InternalIfd).then(|| {
         let mask_plane = &data[(bands - 1) * strip..bands * strip];
         let bw = sample.byte_width();
         mask_plane
