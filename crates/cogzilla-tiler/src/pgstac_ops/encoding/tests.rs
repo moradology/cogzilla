@@ -294,3 +294,26 @@ fn paint_bands_covers_one_two_three_and_invalid_band_counts() {
         Err(4)
     );
 }
+
+#[test]
+fn mosaic_colormap_linear_interpolates_direct_and_rescaled() {
+    let direct = MosaicColormap::parse_with_options(
+        r#"{"0.0": [0, 0, 0, 255], "10.0": [200, 100, 0, 255]}"#,
+        false,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let mid = direct.colour(5.0, None);
+    assert_eq!(mid, [100, 50, 0, 255]);
+
+    let rescaled = MosaicColormap::parse_with_options(
+        r#"{"0": [0, 0, 0, 255], "255": [255, 0, 0, 255]}"#,
+        true,
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    let half = rescaled.colour(50.0, Some((0.0, 100.0)));
+    assert!((i16::from(half[0]) - 128).abs() <= 1 && half[3] == 255);
+}

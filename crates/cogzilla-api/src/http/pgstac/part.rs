@@ -81,7 +81,13 @@ pub(super) async fn part_image_of(
         let query = check_mosaic_query(&pq, pairs)?;
         let nearest = query.resampling == ResampleMode::Nearest && query.reproject == ResampleMode::Nearest;
         let planes_can = planes_read_all(&pq, &query);
-        let custom = pq.custom_colormap_json.as_deref().map(MosaicColormap::parse).transpose().map_err(|e| engine_error(&e))?.flatten();
+        let custom = pq
+            .custom_colormap_json
+            .as_deref()
+            .map(|j| MosaicColormap::parse_with_options(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
+            .transpose()
+            .map_err(|e| engine_error(&e))?
+            .flatten();
         let array = matches!(ext.or(pq.format_param.as_deref()), Some("npy"));
         let planes_needed = wants_planes(&pq, &query) || custom.is_some() || pq.nodata.is_some() || (array && pq.algorithm.is_none());
         let planes_preferred = nearest && pq.algorithm.is_none() && planes_can;
@@ -89,9 +95,6 @@ pub(super) async fn part_image_of(
         let (given_crs, given_epsg) = resolve_coord_crs(&pq, pairs)?;
         let (drawn_crs, drawn_epsg) = resolve_dst_crs(pairs, (given_crs.clone(), given_epsg))?;
         let (mercator, arbitrary_crs) = (drawn_epsg == 3857, drawn_epsg != 4326 && drawn_epsg != 3857);
-        if arbitrary_crs && custom.is_some() {
-            return Err(detail(StatusCode::BAD_REQUEST, format!("custom JSON colormap is not supported with dst_crs 'epsg:{drawn_epsg}' on pgSTAC mosaic routes")));
-        }
         let expression = pq.expr_raw.clone();
         let names = if planes_needed && !arbitrary_crs { expression_names(&pq, &query)? } else { renderer_assets(&mut pq, &query)? };
         if given_epsg != 4326 && mask.is_some() {
@@ -157,7 +160,7 @@ pub(super) async fn part_image_of(
                 scenes: &scenes, bbox, dst_crs: &drawn_crs, dst_epsg: drawn_epsg, fixed_dims: None, size, mask,
                 asset_as_band: query.asset_as_band, resampling: query.resampling, reproject: query.reproject,
                 selection: query.selection, quality_expr: query.quality_expr.as_deref(), nodata: pq.nodata,
-                unscale: pq.unscale, colormap_explicit: pq.colormap_explicit, custom_lut: None,
+                unscale: pq.unscale, colormap_explicit: pq.colormap_explicit, custom_lut: custom.as_ref().map(|c| &c.map),
                 color_formula: pq.color_formula.as_deref(), has_rescale: !pq.rescale.is_empty(),
                 want_array: array, tiff, has_expr: expression.is_some(), has_algorithm: pq.algorithm.is_some(), format,
                 explicit_jpg: explicit.as_deref() == Some("jpg"), jpeg_quality: pq.jpeg_quality,
