@@ -476,10 +476,13 @@ pub fn lonlat_to_dataset_crs(
     }
 }
 
-fn visit_densified_lonlat(
+/// Visit vertices and optional intermediate samples of a WGS84 path with at least two points.
+/// Set `close_ring` for an open ring to sample its closing edge without repeating the first vertex.
+pub fn visit_densified_lonlat(
     ring: &[(f64, f64)],
     densify_lonlat: bool,
     total_vertices_hint: usize,
+    close_ring: bool,
     mut visit: impl FnMut(f64, f64),
 ) {
     if ring.len() < 2 {
@@ -495,8 +498,8 @@ fn visit_densified_lonlat(
     for i in 0..ring.len() {
         let (x0, y0) = ring[i];
         visit(x0, y0);
-        if i + 1 < ring.len() {
-            let (x1, y1) = ring[i + 1];
+        if i + 1 < ring.len() || close_ring {
+            let (x1, y1) = ring[(i + 1) % ring.len()];
             let dist = (x1 - x0).hypot(y1 - y0);
             if dist > max_step_deg {
                 let segs = ((dist / max_step_deg).ceil() as usize).clamp(1, 64);
@@ -526,7 +529,7 @@ pub fn densify_ring_lonlat_with(
         return Vec::new();
     }
     let mut out = Vec::with_capacity(ring.len());
-    visit_densified_lonlat(ring, densify_lonlat, total_vertices_hint, |lon, lat| {
+    visit_densified_lonlat(ring, densify_lonlat, total_vertices_hint, false, |lon, lat| {
         let (col, row) = project_lonlat(lon, lat).unwrap_or((f64::NAN, f64::NAN));
         // Snap vertices within 1e-6 px of an integer grid line onto it before clipping so
         // CRS round-trip noise (e.g. UTM -> WGS84 -> UTM ~1e-9 px) never bleeds into neighbors.
@@ -576,30 +579,30 @@ pub fn densify_ring_lonlat_to_pixel(
     })
 }
 
-/// Keep the ring closed across vertices outside the projection domain.
-#[inline]
-fn finite_ring(ring: &[(f64, f64)]) -> Option<std::borrow::Cow<'_, [(f64, f64)]>> {
-    if ring.len() < 3 {
-        return None;
+/// Bounding box of the finite points, in `[min_x, min_y, max_x, max_y]` order.
+pub fn finite_points_bounds<'a>(
+    points: impl IntoIterator<Item = &'a (f64, f64)>,
+) -> Option<[f64; 4]> {
+    let mut acc = cogzilla_proj::crs::EdgeBoundsAcc::new(f64::INFINITY);
+    for &point in points {
+        acc.push_point(Some(point));
     }
-    let finite = |&(x, y): &(f64, f64)| x.is_finite() && y.is_finite();
-    if ring.iter().all(finite) {
-        return Some(std::borrow::Cow::Borrowed(ring));
-    }
-    let vertices: Vec<_> = ring.iter().copied().filter(finite).collect();
-    (vertices.len() >= 3).then_some(std::borrow::Cow::Owned(vertices))
+    acc.is_valid().then(|| acc.bounds())
 }
 
-/// Twice the signed area of a ring, positive for counterclockwise vertices.
+/// Signed planar shoelace area, implicitly closing the ring. Counterclockwise rings are positive.
 #[inline]
-fn shoelace_sum(ring: &[(f64, f64)]) -> f64 {
+pub fn ring_signed_area(ring: &[(f64, f64)]) -> f64 {
+    if ring.len() < 3 {
+        return 0.0;
+    }
     let mut sum = 0.0_f64;
     for i in 0..ring.len() {
         let (x0, y0) = ring[i];
         let (x1, y1) = ring[(i + 1) % ring.len()];
         sum += x0 * y1 - x1 * y0;
     }
-    sum
+    0.5 * sum
 }
 
 #[derive(Clone, Copy)]
@@ -766,10 +769,28 @@ pub fn rasterize_exact_coverage(
             st.run_delta[..win_h * stride_delta].fill(0.0);
 
             for (ring_idx, ring) in poly.iter().enumerate() {
-                let Some(eff_ring) = finite_ring(ring) else {
+                if ring.len() < 3 {
                     continue;
-                };
-                let sa = 0.5 * shoelace_sum(&eff_ring);
+                }
+                // Filter out non-finite projected vertices (e.g. poles/far-antimeridian vertices
+                // outside a projected CRS domain) so the ring remains closed instead of leaking
+                // unmatched `run_delta` across scanlines. Zero-alloc on the all-finite hot path.
+                let finite_ring: Vec<(f64, f64)>;
+                let eff_ring: &[(f64, f64)] =
+                    if ring.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
+                        ring
+                    } else {
+                        finite_ring = ring
+                            .iter()
+                            .copied()
+                            .filter(|&(x, y)| x.is_finite() && y.is_finite())
+                            .collect();
+                        if finite_ring.len() < 3 {
+                            continue;
+                        }
+                        &finite_ring
+                    };
+                let sa = ring_signed_area(eff_ring);
                 if !sa.is_finite() || sa.abs() < 1e-18 {
                     continue;
                 }
@@ -1097,7 +1118,30 @@ pub fn rasterize_line_geodesic_lengths_m(
 
 /// Exact shoelace area (in squared native IFD pixels) of a single polygon ring.
 pub fn ring_area_px(ring: &[(f64, f64)]) -> f64 {
-    finite_ring(ring).map_or(0.0, |vertices| 0.5 * shoelace_sum(&vertices).abs())
+    if ring.len() < 3 {
+        return 0.0;
+    }
+    let finite: Vec<(f64, f64)>;
+    let eff: &[(f64, f64)] = if ring.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
+        ring
+    } else {
+        finite = ring
+            .iter()
+            .copied()
+            .filter(|&(x, y)| x.is_finite() && y.is_finite())
+            .collect();
+        if finite.len() < 3 {
+            return 0.0;
+        }
+        &finite
+    };
+    let mut sum = 0.0_f64;
+    for i in 0..eff.len() {
+        let (x0, y0) = eff[i];
+        let (x1, y1) = eff[(i + 1) % eff.len()];
+        sum += x0 * y1 - x1 * y0;
+    }
+    0.5 * sum.abs()
 }
 
 /// Largest grid [`polygon_union_area_px`] rasterizes a geometry's own extent on (2048²); larger
@@ -1135,19 +1179,10 @@ pub fn polygon_union_area_px(
     if planar_polys_px.len() <= 1 {
         return parts_area_px;
     }
-    let (mut x0, mut y0, mut x1, mut y1) =
-        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for &(x, y) in planar_polys_px.iter().filter_map(|poly| poly.first()).flatten() {
-        if x.is_finite() && y.is_finite() {
-            x0 = x0.min(x);
-            y0 = y0.min(y);
-            x1 = x1.max(x);
-            y1 = y1.max(y);
-        }
-    }
-    if !x0.is_finite() {
+    let exteriors = planar_polys_px.iter().filter_map(|poly| poly.first()).flatten();
+    let Some([x0, y0, x1, y1]) = finite_points_bounds(exteriors) else {
         return parts_area_px;
-    }
+    };
     // Fold only a whole number of columns per turn, so folded columns line up with each other.
     let period = lon_period_px
         .filter(|p| p.is_finite() && *p >= 1.0 && (p - p.round()).abs() < 1e-6)
@@ -1172,17 +1207,10 @@ pub fn polygon_union_area_px(
                 let Some(outer) = poly.first() else {
                     continue;
                 };
-                let (mut px0, mut py0, mut px1, mut py1) =
-                    (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                for &(x, y) in outer {
-                    if x.is_finite() && y.is_finite() {
-                        px0 = px0.min(x);
-                        py0 = py0.min(y);
-                        px1 = px1.max(x);
-                        py1 = py1.max(y);
-                    }
-                }
-                if !px0.is_finite() || px1 <= px0 || py1 <= py0 {
+                let Some([px0, py0, px1, py1]) = finite_points_bounds(outer) else {
+                    continue;
+                };
+                if px1 <= px0 || py1 <= py0 {
                     continue;
                 }
                 if let Some(p) = fold {
@@ -1623,7 +1651,7 @@ impl<'a> GridProjector<'a> {
         mut on_seg: impl FnMut((f64, f64), (f64, f64)),
     ) {
         let mut prev: Option<(f64, f64)> = None;
-        visit_densified_lonlat(line, self.densify_lonlat, total_vertices_hint, |lon, lat| {
+        visit_densified_lonlat(line, self.densify_lonlat, total_vertices_hint, false, |lon, lat| {
             let curr = self.lonlat_to_pixel_raw(lon, lat, lon_shift_deg);
             if let Some(p) = prev {
                 on_seg(p, curr);
