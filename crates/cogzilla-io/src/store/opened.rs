@@ -1,0 +1,374 @@
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use super::PhysicalBlockIndex;
+#[cfg(doc)]
+use super::fetch_cog_blocks_with_store;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use crate::backend::CogSource;
+use super::blocks::synthetic_tile_for_ifd;
+use crate::cache::{BlockKey, SingleflightBlockCache};
+use cogzilla_codec::DecodedTile;
+use cogzilla_tiff::CogIndex;
+use std::sync::Arc;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Source freshness metadata used to detect overwritten/deleted local files and replaced remote
+/// objects (`ETag` / `Last-Modified` / bounded TTL).
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[derive(Debug)]
+pub enum SourceFreshness {
+    Local {
+        path: std::path::PathBuf,
+        len: u64,
+        mtime: Option<std::time::SystemTime>,
+        inode: u64,
+    },
+    /// Remote HTTP or cloud (`s3://`, `gs://`, `az://`, `abfs(s)://`) object store:
+    /// carries the object's `ETag` / `Last-Modified` validator for `If-Match` range reads,
+    /// TTL-bounded conditional revalidation, and validator-scoped disk-cache keys.
+    Remote {
+        store_id: u64,
+        validator: crate::backend::RemoteValidator,
+        opened_at: std::time::Instant,
+        last_checked_ms: AtomicU64,
+        /// Serializes TTL-expired conditional revalidation so N concurrent requests don't fire N
+        /// simultaneous `Range: bytes=0-0` GETs when the TTL ticks over.
+        revalidate_lock: tokio::sync::Mutex<()>,
+    },
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl SourceFreshness {
+    /// Independent copy of these validators (fresh atomics and lock) for a derived view.
+    pub(super) fn snapshot(&self) -> Self {
+        match self {
+            SourceFreshness::Local { path, len, mtime, inode } => SourceFreshness::Local {
+                path: path.clone(),
+                len: *len,
+                mtime: *mtime,
+                inode: *inode,
+            },
+            SourceFreshness::Remote { store_id, validator, opened_at, last_checked_ms, .. } => SourceFreshness::Remote {
+                store_id: *store_id,
+                validator: validator.clone(),
+                opened_at: *opened_at,
+                last_checked_ms: AtomicU64::new(last_checked_ms.load(Ordering::Relaxed)),
+                revalidate_lock: tokio::sync::Mutex::new(()),
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CoarseBlockSample {
+    pub ifd_idx: usize,
+    pub tile_coords: Vec<(u32, u32)>,
+    pub planar: bool,
+    pub planes: Vec<u16>,
+    pub tiles: Vec<Option<Arc<DecodedTile>>>,
+}
+
+impl CoarseBlockSample {
+    /// Look up the decoded band for `(coord_pos, band_1based)`.
+    pub fn band_at(&self, coord_pos: usize, band_1based: u16) -> Option<&cogzilla_codec::DecodedBand> {
+        let per_plane = self.tile_coords.len();
+        if coord_pos >= per_plane || band_1based == 0 {
+            return None;
+        }
+        if self.planar {
+            let plane = band_1based - 1;
+            let p_idx = self.planes.iter().position(|&p| p == plane)?;
+            let tile = self.tiles.get(p_idx * per_plane + coord_pos)?.as_ref()?;
+            tile.bands.first()
+        } else {
+            let tile = self.tiles.get(coord_pos)?.as_ref()?;
+            tile.bands.get(usize::from(band_1based - 1))
+        }
+    }
+}
+
+/// Choose at most `max_tiles` evenly spaced `(tx, ty)` coordinates across a `(tiles_across x tiles_down)` grid.
+pub fn pick_strided_coords(tiles_across: u32, tiles_down: u32, max_tiles: usize) -> Vec<(u32, u32)> {
+    if tiles_across == 0 || tiles_down == 0 || max_tiles == 0 {
+        return Vec::new();
+    }
+    let total = (tiles_across as usize).saturating_mul(tiles_down as usize);
+    if total <= max_tiles {
+        let mut out = Vec::with_capacity(total);
+        for ty in 0..tiles_down {
+            for tx in 0..tiles_across {
+                out.push((tx, ty));
+            }
+        }
+        return out;
+    }
+    let pick_axis = |len: u32, count: usize| -> Vec<u32> {
+        if count <= 1 {
+            return vec![len / 2];
+        }
+        let max_idx = (len - 1) as usize;
+        (0..count).map(|i| ((i * max_idx) / (count - 1)) as u32).collect()
+    };
+    let ratio = (tiles_across as f64) / (tiles_down as f64);
+    let mut ny = ((max_tiles as f64 / ratio).sqrt().round() as usize)
+        .clamp(1, (tiles_down as usize).min(max_tiles));
+    let mut nx = (max_tiles / ny).clamp(1, tiles_across as usize);
+    if nx * ny < max_tiles && (nx as u32) < tiles_across {
+        nx = (max_tiles / ny).clamp(1, tiles_across as usize);
+    }
+    if nx * ny < max_tiles && (ny as u32) < tiles_down {
+        ny = (max_tiles / nx).clamp(1, tiles_down as usize);
+    }
+    let xs = pick_axis(tiles_across, nx);
+    let ys = pick_axis(tiles_down, ny);
+    let mut out = Vec::with_capacity(xs.len() * ys.len());
+    for &ty in &ys {
+        for &tx in &xs {
+            out.push((tx, ty));
+        }
+    }
+    out
+}
+
+static NEXT_DATASET_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Allocate an [`OpenedCog::id`] that is unique in this process.
+///
+/// Block caches and GPU slab caches key on the id alone and can be shared between stores and
+/// contexts (a GPU backend shared by several `TilerContext`s, for example), so every opener
+/// must draw from this one counter.
+#[inline]
+pub fn next_dataset_id() -> u64 {
+    NEXT_DATASET_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub struct OpenedCog {
+    /// Identity of these decoded blocks in the block and GPU caches. Unique in the process;
+    /// see [`next_dataset_id`].
+    pub id: u64,
+    /// `id` of the opened source the URI cache holds: `id` itself, but a `?nodata=` view's
+    /// parent's, so a source found changed through a view evicts the parent.
+    pub source_id: u64,
+    /// Value for tiles the file leaves unwritten (`byte_count == 0`), when GDAL treats them as
+    /// valid data rather than no data: `Some(0.0)` when the file declares no `GDAL_NODATA` and no
+    /// mask/alpha band, or `Some(file_nodata)` on a `?nodata=` view whose override differs from it.
+    pub sparse_fill: Option<f64>,
+    pub uri: String,
+    pub index: Arc<CogIndex>,
+    /// HTTP cache validators (`ETag` / `Last-Modified`) captured when opening a remote source.
+    pub validator: Option<crate::backend::RemoteValidator>,
+    /// Lazily-computed WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds cached per opened COG
+    /// so warm tile requests avoid repeating the 68-point inverse-projection edge walk (#955).
+    pub(super) wgs84_bounds: std::sync::OnceLock<[f64; 4]>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) physical_indices: Arc<[std::sync::OnceLock<Arc<PhysicalBlockIndex>>]>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) source: Option<CogSource>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) freshness: Option<SourceFreshness>,
+}
+
+impl std::fmt::Debug for OpenedCog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedCog")
+            .field("id", &self.id)
+            .field("source_id", &self.source_id)
+            .field("uri", &self.uri)
+            .field("ifds", &self.index.ifds.len())
+            .field("sparse_fill", &self.sparse_fill)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Per GDAL `SPARSE_OK` semantics, an unwritten sparse tile (`TileByteCounts == 0`) is filled
+/// with the file's `GDAL_NODATA` (masked -> `None`), or with `0.0` as valid data when the file
+/// declares no `GDAL_NODATA` and no mask/alpha band.
+pub(super) fn default_sparse_fill(index: &CogIndex) -> Option<f64> {
+    if index.nodata_f64.is_some() || index.nodata.is_some() {
+        return None;
+    }
+    let masked = index.ifds.iter().any(|ifd| {
+        ifd.mask_ifd.is_some()
+            || cogzilla_codec::alpha_channel_index(
+                ifd.samples_per_pixel as usize,
+                &ifd.extra_samples,
+            )
+            .is_some()
+    });
+    (!masked).then_some(0.0)
+}
+
+impl OpenedCog {
+    /// Construct a store-agnostic [`OpenedCog`] from an already-parsed [`CogIndex`].
+    pub fn from_index(id: u64, uri: impl Into<String>, index: CogIndex) -> Self {
+        let sparse_fill = default_sparse_fill(&index);
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        let n_ifds = index.ifds.len();
+        Self {
+            id,
+            source_id: id,
+            sparse_fill,
+            uri: uri.into(),
+            index: Arc::new(index),
+            validator: None,
+            wgs84_bounds: std::sync::OnceLock::new(),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            physical_indices: Arc::from_iter((0..n_ifds).map(|_| std::sync::OnceLock::new())),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            source: None,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            freshness: None,
+        }
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) fn physical_index_for_ifd(&self, ifd_idx: usize) -> Option<&Arc<PhysicalBlockIndex>> {
+        let ifd = self.index.ifds.get(ifd_idx)?;
+        let cell = self.physical_indices.get(ifd_idx)?;
+        Some(cell.get_or_init(|| {
+            Arc::new(PhysicalBlockIndex::build(
+                &ifd.tile_offsets,
+                &ifd.tile_byte_counts,
+            ))
+        }))
+    }
+
+    /// Return the cached WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds for this opened
+    /// COG, computing them once via `compute` on the first call (#955).
+    #[inline]
+    pub fn cached_wgs84_bounds(&self, compute: impl FnOnce() -> [f64; 4]) -> [f64; 4] {
+        *self.wgs84_bounds.get_or_init(compute)
+    }
+
+    /// Compute the TIFF tile or strip indices covering pixel window `[x0..x1, y0..y1]` in IFD
+    /// `ifd_idx`.
+    ///
+    /// Coordinates are half-open (`x0..x1`, `y0..y1`) and clamped to the IFD dimensions; an
+    /// out-of-range `ifd_idx` or empty/inverted window returns an empty `Vec`. For planar TIFFs
+    /// (`PlanarConfig::Planar`), indices for every band plane (`0..samples_per_pixel`) are
+    /// returned in plane-major, then row-major order. The returned indices can be passed directly
+    /// (wrapped in `Some`) to `CogStore::get_blocks` or [`fetch_cog_blocks_with_store`].
+    pub fn block_indices_for_window(
+        &self,
+        ifd_idx: usize,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    ) -> Vec<u32> {
+        let Some(ifd) = self.index.ifds.get(ifd_idx) else {
+            return Vec::new();
+        };
+        if ifd.width == 0
+            || ifd.height == 0
+            || ifd.tile_width == 0
+            || ifd.tile_height == 0
+            || ifd.tiles_across == 0
+            || ifd.tiles_down == 0
+        {
+            return Vec::new();
+        }
+        let x_start = x0.min(ifd.width);
+        let x_end = x1.min(ifd.width);
+        let y_start = y0.min(ifd.height);
+        let y_end = y1.min(ifd.height);
+        if x_start >= x_end || y_start >= y_end {
+            return Vec::new();
+        }
+        let tx0 = (x_start / ifd.tile_width).min(ifd.tiles_across - 1);
+        let tx1 = ((x_end - 1) / ifd.tile_width).min(ifd.tiles_across - 1);
+        let ty0 = (y_start / ifd.tile_height).min(ifd.tiles_down - 1);
+        let ty1 = ((y_end - 1) / ifd.tile_height).min(ifd.tiles_down - 1);
+
+        let planes: u16 = match ifd.planar_config {
+            cogzilla_tiff::PlanarConfig::Chunky => 1,
+            cogzilla_tiff::PlanarConfig::Planar => ifd.samples_per_pixel,
+        };
+        let count = (planes as usize)
+            .saturating_mul((ty1 - ty0 + 1) as usize)
+            .saturating_mul((tx1 - tx0 + 1) as usize);
+        let mut out = Vec::with_capacity(count);
+        for band in 0..planes {
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    if let Ok(idx) = u32::try_from(ifd.tile_index(tx, ty, band)) {
+                        out.push(idx);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn with_validator(mut self, validator: Option<crate::backend::RemoteValidator>) -> Self {
+        self.validator = validator;
+        self
+    }
+
+    pub fn remote_validator(&self) -> Option<&crate::backend::RemoteValidator> {
+        self.validator.as_ref()
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub fn source(&self) -> Option<&CogSource> {
+        self.source.as_ref()
+    }
+
+    /// Key for tier-2 `DiskBlockCache`: incorporates the remote `ETag`/`Last-Modified` validator
+    /// when present (for HTTP, S3, GCS, and Azure sources) so replaced remote objects never serve
+    /// stale disk-cached blocks; returns `None` for local files.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub fn disk_cache_uri(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self.freshness.as_ref()? {
+            SourceFreshness::Local { .. } => None,
+            SourceFreshness::Remote { store_id, validator, .. } => {
+                match validator
+                    .etag
+                    .as_deref()
+                    .or(validator.last_modified.as_deref())
+                {
+                    Some(tag) => Some(std::borrow::Cow::Owned(format!("{}#v={tag}", self.uri))),
+                    // Without an ETag or Last-Modified validator, scope the disk cache key to this
+                    // process instance, `CogStore::store_id`, and `OpenedCog::id` so distinct
+                    // stores sharing a disk cache never collide on identical first-open IDs.
+                    None => {
+                        static PROCESS_NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                        let nonce = *PROCESS_NONCE.get_or_init(|| {
+                            let nanos = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_nanos() as u64)
+                                .unwrap_or(0);
+                            nanos ^ ((std::process::id() as u64).rotate_left(32))
+                        });
+                        Some(std::borrow::Cow::Owned(format!(
+                            "{}#g={nonce:x}-{store_id}-{}",
+                            self.uri, self.id
+                        )))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Build or fetch from `cache` the shared fill tile for an unwritten (`byte_count == 0`) sparse
+/// tile of `cog`'s IFD `ifd_idx`.
+pub(crate) fn sparse_tile_for_cog(
+    cache: &SingleflightBlockCache,
+    cog: &OpenedCog,
+    ifd_idx: usize,
+) -> Option<Arc<DecodedTile>> {
+    let fill = cog.sparse_fill?;
+    let key = BlockKey {
+        dataset_id: cog.source_id,
+        ifd_idx: ifd_idx as u16,
+        tile_idx: u32::MAX,
+    };
+    if let Some(t) = cache.try_get_fast(&key) {
+        return Some(t);
+    }
+    let ifd = &cog.index.ifds[ifd_idx];
+    let tile = Arc::new(synthetic_tile_for_ifd(ifd, ifd.tile_height, Some(fill)));
+    cache.insert_ready(key, tile.clone());
+    Some(tile)
+}
