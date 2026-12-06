@@ -410,6 +410,11 @@ fn format_us_as_seconds(us: u64) -> String {
     format!("{whole}.{trimmed}")
 }
 
+fn write_prom_header(out: &mut String, name: &str, help: &str, ty: &str) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} {ty}");
+}
+
 fn write_prom_scalar_u64(
     out: &mut String,
     name: &str,
@@ -417,29 +422,34 @@ fn write_prom_scalar_u64(
     help: &str,
     value: u64,
 ) {
-    let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} {}", kind.as_str());
+    write_prom_header(out, name, help, kind.as_str());
     let _ = writeln!(out, "{name} {value}");
+}
+
+fn write_prom_scalars(out: &mut String, entries: &[(&str, MetricKind, &str, u64)]) {
+    for &(name, kind, help, value) in entries {
+        write_prom_scalar_u64(out, name, kind, help, value);
+    }
 }
 
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 fn write_prom_gauge_f64(out: &mut String, name: &str, help: &str, value: f64) {
-    let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} gauge");
+    write_prom_header(out, name, help, "gauge");
     let _ = writeln!(out, "{name} {value}");
 }
 
-fn write_prom_labeled_counter(
+fn write_prom_enum_counter<T: Copy>(
     out: &mut String,
     name: &str,
     help: &str,
     label_key: &str,
-    samples: &[(&str, u64)],
+    all: &[T],
+    mut sample: impl FnMut(T) -> (&'static str, u64),
 ) {
-    let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} counter");
-    for &(label_val, val) in samples {
-        let _ = writeln!(out, "{name}{{{label_key}=\"{label_val}\"}} {val}");
+    write_prom_header(out, name, help, "counter");
+    for &item in all {
+        let (label_val, count) = sample(item);
+        let _ = writeln!(out, "{name}{{{label_key}=\"{label_val}\"}} {count}");
     }
 }
 
@@ -517,11 +527,12 @@ fn append_http_budget_origin_zarr_metrics(
     use cogzilla_tiler::deps::raster::WorkingMemorySite;
 
     let http = engine.http_telemetry.snapshot();
-    let _ = writeln!(
+    write_prom_header(
         out,
-        "# HELP cogzilla_http_handler_duration_seconds HTTP request handler duration (through response headers for streamed bodies) by workload class and outcome."
+        "cogzilla_http_handler_duration_seconds",
+        "HTTP request handler duration (through response headers for streamed bodies) by workload class and outcome.",
+        "histogram",
     );
-    let _ = writeln!(out, "# TYPE cogzilla_http_handler_duration_seconds histogram");
     for class in WorkloadClass::ALL {
         for outcome in HttpOutcome::ALL {
             let labels = format!("class=\"{}\",outcome=\"{}\"", class.as_str(), outcome.as_str());
@@ -545,11 +556,12 @@ fn append_http_budget_origin_zarr_metrics(
 
     let aimd_lat: [(cogzilla_tiler::deps::raster::telemetry::HistogramSnapshot<20>, u64); 3] =
         std::array::from_fn(|i| engine.aimd.latency_snapshot_class(WorkloadClass::ALL[i]));
-    let _ = writeln!(
+    write_prom_header(
         out,
-        "# HELP cogzilla_aimd_local_work_duration_seconds Upstream-adjusted local server work duration observed by AIMD feedback."
+        "cogzilla_aimd_local_work_duration_seconds",
+        "Upstream-adjusted local server work duration observed by AIMD feedback.",
+        "histogram",
     );
-    let _ = writeln!(out, "# TYPE cogzilla_aimd_local_work_duration_seconds histogram");
     for (i, class) in WorkloadClass::ALL.iter().enumerate() {
         let labels = format!("class=\"{}\"", class.as_str());
         write_prom_histogram_us_series(
@@ -561,47 +573,40 @@ fn append_http_budget_origin_zarr_metrics(
         );
     }
 
-    let _ = writeln!(
+    write_prom_header(
         out,
-        "# HELP cogzilla_aimd_local_work_target_seconds Effective AIMD local-work latency target per workload class."
+        "cogzilla_aimd_local_work_target_seconds",
+        "Effective AIMD local-work latency target per workload class.",
+        "gauge",
     );
-    let _ = writeln!(out, "# TYPE cogzilla_aimd_local_work_target_seconds gauge");
     for (i, class) in WorkloadClass::ALL.iter().enumerate() {
-        let target_s = format_us_as_seconds(aimd_lat[i].1);
         let _ = writeln!(
             out,
-            "cogzilla_aimd_local_work_target_seconds{{class=\"{}\"}} {target_s}",
-            class.as_str()
+            "cogzilla_aimd_local_work_target_seconds{{class=\"{}\"}} {}",
+            class.as_str(),
+            format_us_as_seconds(aimd_lat[i].1),
         );
     }
 
     let wm_denials = engine.tiler.working_mem.denial_snapshot();
-    let _ = writeln!(
+    write_prom_header(
         out,
-        "# HELP cogzilla_working_memory_reservation_denials_total Working-memory reservation denials by call site and reason."
+        "cogzilla_working_memory_reservation_denials_total",
+        "Working-memory reservation denials by call site and reason.",
+        "counter",
     );
-    let _ = writeln!(out, "# TYPE cogzilla_working_memory_reservation_denials_total counter");
     for site in WorkingMemorySite::ALL {
         let d = wm_denials.sites[site.index()];
-        let _ = writeln!(
-            out,
-            "cogzilla_working_memory_reservation_denials_total{{site=\"{}\",reason=\"busy\"}} {}",
-            site.as_str(),
-            d.busy
-        );
-        let _ = writeln!(
-            out,
-            "cogzilla_working_memory_reservation_denials_total{{site=\"{}\",reason=\"too_large\"}} {}",
-            site.as_str(),
-            d.too_large
-        );
+        let _ = writeln!(out, "cogzilla_working_memory_reservation_denials_total{{site=\"{}\",reason=\"busy\"}} {}", site.as_str(), d.busy);
+        let _ = writeln!(out, "cogzilla_working_memory_reservation_denials_total{{site=\"{}\",reason=\"too_large\"}} {}", site.as_str(), d.too_large);
     }
 
-    let _ = writeln!(
+    write_prom_header(
         out,
-        "# HELP cogzilla_working_memory_optional_denials_total Optional working-memory reservation denials (graceful fallbacks)."
+        "cogzilla_working_memory_optional_denials_total",
+        "Optional working-memory reservation denials (graceful fallbacks).",
+        "counter",
     );
-    let _ = writeln!(out, "# TYPE cogzilla_working_memory_optional_denials_total counter");
     for reason in OptionalDenialReason::ALL {
         let _ = writeln!(
             out,
@@ -612,11 +617,12 @@ fn append_http_budget_origin_zarr_metrics(
     }
 
     let origin = engine.store.upstream_limiter.permit_wait_snapshot();
-    let _ = writeln!(
+    write_prom_header(
         out,
-        "# HELP cogzilla_upstream_permit_wait_seconds Time spent queued in the FIFO upstream origin concurrency limiter."
+        "cogzilla_upstream_permit_wait_seconds",
+        "Time spent queued in the FIFO upstream origin concurrency limiter.",
+        "histogram",
     );
-    let _ = writeln!(out, "# TYPE cogzilla_upstream_permit_wait_seconds histogram");
     for outcome in UpstreamPermitWaitOutcome::ALL {
         let labels = format!("outcome=\"{}\"", outcome.as_str());
         write_prom_histogram_us_series(
@@ -634,45 +640,22 @@ fn append_http_budget_origin_zarr_metrics(
         "Current futures waiting in the FIFO upstream origin concurrency limiter.",
         origin.waiters as u64,
     );
-    let timeout_samples: [(&str, u64); 3] = std::array::from_fn(|i| {
-        let p = UpstreamPermitTimeoutPhase::ALL[i];
-        (p.as_str(), origin.timeouts[p.index()])
-    });
-    write_prom_labeled_counter(
+    write_prom_enum_counter(
         out,
         "cogzilla_upstream_permit_timeouts_total",
         "Upstream origin concurrency permit timeouts by acquisition phase.",
         "phase",
-        &timeout_samples,
+        &UpstreamPermitTimeoutPhase::ALL,
+        |p| (p.as_str(), origin.timeouts[p.index()]),
     );
-
-    write_prom_scalar_u64(
+    write_prom_scalars(
         out,
-        "cogzilla_zarr_decoded_chunk_cache_bytes",
-        MetricKind::Gauge,
-        "Resident bytes in the Zarr decoded chunk cache.",
-        zarr_stats.decoded_chunk_cache_bytes,
-    );
-    write_prom_scalar_u64(
-        out,
-        "cogzilla_zarr_shard_index_cache_bytes",
-        MetricKind::Gauge,
-        "Resident bytes in the Zarr shard index cache.",
-        zarr_stats.shard_index_cache_bytes,
-    );
-    write_prom_scalar_u64(
-        out,
-        "cogzilla_zarr_decoded_chunk_cache_max_bytes",
-        MetricKind::Gauge,
-        "Configured byte budget for the Zarr decoded chunk cache.",
-        engine.tiler.zarr_caches.decoded_chunks.max_bytes(),
-    );
-    write_prom_scalar_u64(
-        out,
-        "cogzilla_zarr_shard_index_cache_max_bytes",
-        MetricKind::Gauge,
-        "Configured byte budget for the Zarr shard index cache.",
-        engine.tiler.zarr_caches.shard_indexes.max_bytes(),
+        &[
+            ("cogzilla_zarr_decoded_chunk_cache_bytes", MetricKind::Gauge, "Resident bytes in the Zarr decoded chunk cache.", zarr_stats.decoded_chunk_cache_bytes),
+            ("cogzilla_zarr_shard_index_cache_bytes", MetricKind::Gauge, "Resident bytes in the Zarr shard index cache.", zarr_stats.shard_index_cache_bytes),
+            ("cogzilla_zarr_decoded_chunk_cache_max_bytes", MetricKind::Gauge, "Configured byte budget for the Zarr decoded chunk cache.", engine.tiler.zarr_caches.decoded_chunks.max_bytes()),
+            ("cogzilla_zarr_shard_index_cache_max_bytes", MetricKind::Gauge, "Configured byte budget for the Zarr shard index cache.", engine.tiler.zarr_caches.shard_indexes.max_bytes()),
+        ],
     );
 }
 
@@ -713,101 +696,48 @@ fn append_gpu_extended_metrics(gpu: &GpuSnapshot, out: &mut String) {
         "Coalesced GPU jobs discarded by pre-encode cancellation checks.",
         c.cancelled_before_submit,
     );
-    let rejections: [(&str, u64); 4] = std::array::from_fn(|i| {
-        let r = CoalescerRejectionReason::ALL[i];
-        (r.as_str(), c.rejections[r.index()])
-    });
-    write_prom_labeled_counter(
+    write_prom_enum_counter(
         out,
         "cogzilla_gpu_coalescer_rejections_total",
         "Coalesced GPU jobs rejected at admission by reason.",
         "reason",
-        &rejections,
+        &CoalescerRejectionReason::ALL,
+        |r| (r.as_str(), c.rejections[r.index()]),
     );
-    write_prom_scalar_u64(
+    write_prom_scalars(
         out,
-        "cogzilla_gpu_coalescer_staging_splits_total",
-        MetricKind::Counter,
-        "Coalesced GPU jobs deferred to a subsequent batch due to batch staging byte cap.",
-        c.staging_splits,
+        &[
+            ("cogzilla_gpu_coalescer_staging_splits_total", MetricKind::Counter, "Coalesced GPU jobs deferred to a subsequent batch due to batch staging byte cap.", c.staging_splits),
+            ("cogzilla_gpu_coalescer_ring_full_waits_total", MetricKind::Counter, "Blocking ring drains triggered because no free or immediately ready ring frame was available.", c.ring_full_waits),
+        ],
     );
-    write_prom_scalar_u64(
-        out,
-        "cogzilla_gpu_coalescer_ring_full_waits_total",
-        MetricKind::Counter,
-        "Blocking ring drains triggered because no free or immediately ready ring frame was available.",
-        c.ring_full_waits,
-    );
-    let staging_events: [(&str, u64); 5] = std::array::from_fn(|i| {
-        let ev = StagingEvent::ALL[i];
-        (ev.as_str(), c.staging_events[ev.index()])
-    });
-    write_prom_labeled_counter(
+    write_prom_enum_counter(
         out,
         "cogzilla_gpu_coalescer_staging_events_total",
         "GPU coalescer staging buffer lifecycle transitions.",
         "event",
-        &staging_events,
+        &StagingEvent::ALL,
+        |ev| (ev.as_str(), c.staging_events[ev.index()]),
     );
-    let readback_failures: [(&str, u64); 4] = std::array::from_fn(|i| {
-        let r = ReadbackFailureReason::ALL[i];
-        (r.as_str(), c.readback_failures[r.index()])
-    });
-    write_prom_labeled_counter(
+    write_prom_enum_counter(
         out,
         "cogzilla_gpu_coalescer_readback_failures_total",
         "GPU coalescer staging readback failures by classified reason.",
         "reason",
-        &readback_failures,
+        &ReadbackFailureReason::ALL,
+        |r| (r.as_str(), c.readback_failures[r.index()]),
     );
-    write_prom_scalar_u64(
+    write_prom_scalars(
         out,
-        "cogzilla_gpu_coalescer_pending_jobs",
-        MetricKind::Gauge,
-        "Current reserved jobs in the GPU coalescer including in-flight work through reply.",
-        c.pending_jobs as u64,
-    );
-    write_prom_scalar_u64(
-        out,
-        "cogzilla_gpu_coalescer_pending_limit_jobs",
-        MetricKind::Gauge,
-        "Configured pending-job admission cap for the GPU coalescer.",
-        c.pending_limit_jobs as u64,
-    );
-    write_prom_scalar_u64(
-        out,
-        "cogzilla_gpu_coalescer_ring_depth",
-        MetricKind::Gauge,
-        "Effective GPU coalescer ring depth after clamping.",
-        c.ring_depth as u64,
-    );
-    write_prom_scalar_u64(
-        out,
-        "cogzilla_gpu_coalescer_ring_in_flight",
-        MetricKind::Gauge,
-        "Currently submitted GPU coalescer ring frames awaiting worker retirement.",
-        c.ring_in_flight as u64,
-    );
-    write_prom_scalar_u64(
-        out,
-        "cogzilla_gpu_coalescer_staging_bytes",
-        MetricKind::Gauge,
-        "Total allocated staging buffer capacity across GPU coalescer ring frames.",
-        c.staging_bytes,
-    );
-    write_prom_scalar_u64(
-        out,
-        "cogzilla_gpu_coalescer_staging_peak_bytes",
-        MetricKind::Gauge,
-        "High-water mark of total allocated GPU coalescer staging buffer capacity.",
-        c.staging_peak_bytes,
-    );
-    write_prom_scalar_u64(
-        out,
-        "cogzilla_gpu_coalescer_batch_staging_limit_bytes",
-        MetricKind::Gauge,
-        "Per-batch staging byte limit used for GPU coalescer admission and splitting.",
-        c.batch_staging_limit_bytes,
+        &[
+            ("cogzilla_gpu_coalescer_pending_jobs", MetricKind::Gauge, "Current reserved jobs in the GPU coalescer including in-flight work through reply.", c.pending_jobs as u64),
+            ("cogzilla_gpu_coalescer_pending_limit_jobs", MetricKind::Gauge, "Configured pending-job admission cap for the GPU coalescer.", c.pending_limit_jobs as u64),
+            ("cogzilla_gpu_coalescer_ring_depth", MetricKind::Gauge, "Effective GPU coalescer ring depth after clamping.", c.ring_depth as u64),
+            ("cogzilla_gpu_coalescer_ring_in_flight", MetricKind::Gauge, "Currently submitted GPU coalescer ring frames awaiting worker retirement.", c.ring_in_flight as u64),
+            ("cogzilla_gpu_coalescer_staging_bytes", MetricKind::Gauge, "Total allocated staging buffer capacity across GPU coalescer ring frames.", c.staging_bytes),
+            ("cogzilla_gpu_coalescer_staging_peak_bytes", MetricKind::Gauge, "High-water mark of total allocated GPU coalescer staging buffer capacity.", c.staging_peak_bytes),
+            ("cogzilla_gpu_coalescer_batch_staging_limit_bytes", MetricKind::Gauge, "Per-batch staging byte limit used for GPU coalescer admission and splitting.", c.batch_staging_limit_bytes),
+        ],
     );
     write_prom_gauge_f64(
         out,
@@ -822,55 +752,30 @@ fn append_gpu_extended_metrics(gpu: &GpuSnapshot, out: &mut String) {
         "Whether the initialized GPU context is healthy (1) or marked unhealthy (0).",
         u64::from(gpu.healthy),
     );
-    let policy_declines: [(&str, u64); 3] = std::array::from_fn(|i| {
-        let r = GpuPolicyDeclineReason::ALL[i];
-        (r.as_str(), gpu.fallback.policy_declines[r.index()])
-    });
-    write_prom_labeled_counter(
+    write_prom_enum_counter(
         out,
         "cogzilla_gpu_policy_declines_total",
         "GPU offload requests declined by the dispatch cost policy.",
         "reason",
-        &policy_declines,
+        &GpuPolicyDeclineReason::ALL,
+        |r| (r.as_str(), gpu.fallback.policy_declines[r.index()]),
     );
-    let fallbacks: [(&str, u64); 12] = std::array::from_fn(|i| {
-        let r = GpuFallbackReason::ALL[i];
-        (r.as_str(), gpu.fallback.fallbacks[r.index()])
-    });
-    write_prom_labeled_counter(
+    write_prom_enum_counter(
         out,
         "cogzilla_gpu_fallbacks_total",
         "GPU backend attempt exits that fell back to CPU by classified reason (one request may attempt multiple GPU paths).",
         "reason",
-        &fallbacks,
+        &GpuFallbackReason::ALL,
+        |r| (r.as_str(), gpu.fallback.fallbacks[r.index()]),
     );
-    write_prom_scalar_u64(
+    write_prom_scalars(
         out,
-        "cogzilla_gpu_slab_cache_evictions_total",
-        MetricKind::Counter,
-        "Total LRU evictions from the GPU single-band slab cache.",
-        gpu.slab_evictions,
-    );
-    write_prom_scalar_u64(
-        out,
-        "cogzilla_gpu_multi_slab_cache_evictions_total",
-        MetricKind::Counter,
-        "Total LRU evictions from the GPU multi-band slab cache.",
-        gpu.multi_slab_evictions,
-    );
-    write_prom_scalar_u64(
-        out,
-        "cogzilla_gpu_slab_cache_max_bytes",
-        MetricKind::Gauge,
-        "Configured VRAM byte budget for the GPU single-band slab cache.",
-        gpu.slab_max_bytes,
-    );
-    write_prom_scalar_u64(
-        out,
-        "cogzilla_gpu_multi_slab_cache_max_bytes",
-        MetricKind::Gauge,
-        "Configured VRAM byte budget for the GPU multi-band slab cache.",
-        gpu.multi_slab_max_bytes,
+        &[
+            ("cogzilla_gpu_slab_cache_evictions_total", MetricKind::Counter, "Total LRU evictions from the GPU single-band slab cache.", gpu.slab_evictions),
+            ("cogzilla_gpu_multi_slab_cache_evictions_total", MetricKind::Counter, "Total LRU evictions from the GPU multi-band slab cache.", gpu.multi_slab_evictions),
+            ("cogzilla_gpu_slab_cache_max_bytes", MetricKind::Gauge, "Configured VRAM byte budget for the GPU single-band slab cache.", gpu.slab_max_bytes),
+            ("cogzilla_gpu_multi_slab_cache_max_bytes", MetricKind::Gauge, "Configured VRAM byte budget for the GPU multi-band slab cache.", gpu.multi_slab_max_bytes),
+        ],
     );
 }
 
