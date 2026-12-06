@@ -16,7 +16,8 @@
       "cogzilla-server",
       "cogzilla-tiff",
       "cogzilla-tiler",
-      "cogzilla-tms"
+      "cogzilla-tms",
+      "cogzilla-zarr"
     ],
     "cogzilla-api": [
       "cogzilla-pgstac",
