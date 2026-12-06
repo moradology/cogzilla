@@ -936,7 +936,18 @@ fn linear_type7_interp(n: usize, p: f64, at: impl Fn(usize) -> f64) -> f64 {
     let hi = (lo + 1).min(n - 1);
     let frac = pos - (lo as f64);
     let a = at(lo);
-    a + frac * (at(hi) - a)
+    let b = at(hi);
+    if frac == 0.0 {
+        a
+    } else if frac == 1.0 {
+        b
+    } else if frac == 0.5 {
+        a.midpoint(b)
+    } else if (a < 0.0) != (b < 0.0) {
+        (1.0 - frac) * a + frac * b
+    } else {
+        a + frac * (b - a)
+    }
 }
 
 /// Linear-interpolated quantile (NumPy default / Hyndman-Fan type 7) on a sorted non-empty
@@ -977,7 +988,7 @@ pub fn compute_weighted_step_band_stats(
         .iter()
         .zip(coverage)
         .filter(|(v, _)| v.is_finite())
-        .map(|(&v, &w)| (v, w))
+        .map(|(&v, &w)| (if v == 0.0 { 0.0 } else { v }, w))
         .collect();
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let valid = pairs.len();
@@ -1007,7 +1018,10 @@ pub fn compute_weighted_step_band_stats(
         };
         let counts: Vec<u64> = wanted
             .iter()
-            .map(|c| keys.binary_search_by(|k| k.total_cmp(c)).map_or(0, |i| key_counts[i]))
+            .map(|c| {
+                let c = if *c == 0.0 { 0.0 } else { *c };
+                keys.binary_search_by(|k| k.total_cmp(&c)).map_or(0, |i| key_counts[i])
+            })
             .collect();
         let labels: Vec<serde_json::Value> = wanted
             .iter()
@@ -1080,6 +1094,12 @@ pub fn compute_weighted_step_band_stats(
     }
     let total = acc;
     let quantile = |q: f64| -> f64 {
+        if q >= 1.0 {
+            return pairs
+                .iter()
+                .rposition(|p| p.1 > 0.0)
+                .map_or(pairs[valid - 1].0, |i| pairs[i].0);
+        }
         let target = q * total;
         let at = running.partition_point(|c| *c < target).min(valid - 1);
         pairs[at].0
@@ -1356,18 +1376,27 @@ impl BandStatsAcc {
         let max = vals[valid_px - 1];
         let min_f: f64 = min.into();
         let max_f: f64 = max.into();
-        // Scale variance accumulation when values exceed ~1e150 so `(v - anchor)^2` never
-        // overflows `f64::MAX` to `+inf` (which JSON serializes as `null`).
-        let max_abs = min_f.abs().max(max_f.abs());
-        let var_scale = if max_abs > 1e150 { max_abs } else { 1.0 };
-        let inv_var_scale = 1.0 / var_scale;
         // Centering variance around the median removes DC offset in one pass (avoiding a
         // second full DRAM scan over `vals` while preserving numerical stability).
         let anchor_f: f64 = vals[valid_px / 2].into();
+        // Scale variance accumulation when values exceed ~1e150 (avoiding overflow to +inf)
+        // or when deviations are below ~1e-150 (avoiding squared-residual underflow to 0).
+        let max_abs = min_f.abs().max(max_f.abs());
+        let scale_overflow = max_abs > 1e150;
+        let max_diff = if scale_overflow {
+            0.0
+        } else {
+            (max_f - anchor_f).abs().max((min_f - anchor_f).abs())
+        };
+        let var_scale = if scale_overflow {
+            max_abs
+        } else if max_diff > 0.0 && max_diff < 1e-150 {
+            max_diff
+        } else {
+            1.0
+        };
+        let inv_var_scale = 1.0 / var_scale;
         let anchor_scaled = anchor_f * inv_var_scale;
-        let mut sum = 0.0f64;
-        let mut sum_d = 0.0f64;
-        let mut sum_d2 = 0.0f64;
         let mut unique = 0usize;
         let mut maj_val = min;
         let mut maj_cnt = 0usize;
@@ -1381,21 +1410,73 @@ impl BandStatsAcc {
             None
         };
         let mut cat_observed: Vec<(f64, u64)> = Vec::new();
-        if let Some(ref mut cats) = categories {
-            for &v in &vals {
+        // Process in L1-resident 256-element blocks (identical sum/variance arithmetic
+        // whether `categorical` is true or false):
+        // (1) 4-way unrolled sum/variance loop auto-vectorizes cleanly with AVX2/NEON FMAs,
+        // (2) run-length scan reuses the hot L1 block with zero extra DRAM traffic.
+        let mut s0 = 0.0f64;
+        let mut s1 = 0.0f64;
+        let mut s2 = 0.0f64;
+        let mut s3 = 0.0f64;
+        let mut d0 = 0.0f64;
+        let mut d1 = 0.0f64;
+        let mut d2 = 0.0f64;
+        let mut d3 = 0.0f64;
+        let mut q0 = 0.0f64;
+        let mut q1 = 0.0f64;
+        let mut q2 = 0.0f64;
+        let mut q3 = 0.0f64;
+        let diff_scaled = |vf: f64| -> f64 {
+            if scale_overflow {
+                vf * inv_var_scale - anchor_scaled
+            } else {
+                (vf - anchor_f) * inv_var_scale
+            }
+        };
+        for block in vals.chunks(256) {
+            let mut chunks = block.chunks_exact(4);
+            for c in &mut chunks {
+                let v0 = f64::from(c[0]);
+                let v1 = f64::from(c[1]);
+                let v2 = f64::from(c[2]);
+                let v3 = f64::from(c[3]);
+                s0 += v0;
+                s1 += v1;
+                s2 += v2;
+                s3 += v3;
+                let x0 = diff_scaled(v0);
+                let x1 = diff_scaled(v1);
+                let x2 = diff_scaled(v2);
+                let x3 = diff_scaled(v3);
+                d0 += x0;
+                d1 += x1;
+                d2 += x2;
+                d3 += x3;
+                q0 += x0 * x0;
+                q1 += x1 * x1;
+                q2 += x2 * x2;
+                q3 += x3 * x3;
+            }
+            for &v in chunks.remainder() {
                 let vf = f64::from(v);
-                sum += vf;
-                let d = vf * inv_var_scale - anchor_scaled;
-                sum_d += d;
-                sum_d2 += d * d;
-                if v == run_val {
-                    run_cnt += 1;
+                s0 += vf;
+                let x = diff_scaled(vf);
+                d0 += x;
+                q0 += x * x;
+            }
+            // Fast O(1) skip when the entire sorted block is a single constant run.
+            let first = block[0];
+            if first == block[block.len() - 1] {
+                if first == run_val {
+                    run_cnt += block.len();
                 } else {
                     unique += 1;
-                    let rf: f64 = run_val.into();
-                    cat_observed.push((rf, run_cnt as u64));
-                    if matches_category_filter(rf, &opts.categories) {
-                        cats.insert(format_category_key(rf), serde_json::json!(run_cnt));
+                    if let Some(ref mut cats) = categories {
+                        let rf: f64 = run_val.into();
+                        cat_observed.push((rf, run_cnt as u64));
+                        if matches_category_filter(rf, &opts.categories) {
+                            cats.insert(format_category_key(rf), serde_json::json!(run_cnt));
+                        }
                     }
                     if run_cnt > maj_cnt {
                         maj_cnt = run_cnt;
@@ -1405,64 +1486,22 @@ impl BandStatsAcc {
                         min_cnt = run_cnt;
                         min_val = run_val;
                     }
-                    run_val = v;
-                    run_cnt = 1;
+                    run_val = first;
+                    run_cnt = block.len();
                 }
-            }
-        } else {
-            // Process in L1-resident 256-element blocks:
-            // (1) 4-way unrolled sum/variance loop auto-vectorizes cleanly with AVX2/NEON FMAs,
-            // (2) run-length scan reuses the hot L1 block with zero extra DRAM traffic.
-            let mut s0 = 0.0f64;
-            let mut s1 = 0.0f64;
-            let mut s2 = 0.0f64;
-            let mut s3 = 0.0f64;
-            let mut d0 = 0.0f64;
-            let mut d1 = 0.0f64;
-            let mut d2 = 0.0f64;
-            let mut d3 = 0.0f64;
-            let mut q0 = 0.0f64;
-            let mut q1 = 0.0f64;
-            let mut q2 = 0.0f64;
-            let mut q3 = 0.0f64;
-            for block in vals.chunks(256) {
-                let mut chunks = block.chunks_exact(4);
-                for c in &mut chunks {
-                    let v0 = f64::from(c[0]);
-                    let v1 = f64::from(c[1]);
-                    let v2 = f64::from(c[2]);
-                    let v3 = f64::from(c[3]);
-                    s0 += v0;
-                    s1 += v1;
-                    s2 += v2;
-                    s3 += v3;
-                    let x0 = v0 * inv_var_scale - anchor_scaled;
-                    let x1 = v1 * inv_var_scale - anchor_scaled;
-                    let x2 = v2 * inv_var_scale - anchor_scaled;
-                    let x3 = v3 * inv_var_scale - anchor_scaled;
-                    d0 += x0;
-                    d1 += x1;
-                    d2 += x2;
-                    d3 += x3;
-                    q0 += x0 * x0;
-                    q1 += x1 * x1;
-                    q2 += x2 * x2;
-                    q3 += x3 * x3;
-                }
-                for &v in chunks.remainder() {
-                    let vf = f64::from(v);
-                    s0 += vf;
-                    let x = vf * inv_var_scale - anchor_scaled;
-                    d0 += x;
-                    q0 += x * x;
-                }
-                // Fast O(1) skip when the entire sorted block is a single constant run.
-                let first = block[0];
-                if first == block[block.len() - 1] {
-                    if first == run_val {
-                        run_cnt += block.len();
+            } else {
+                for &v in block {
+                    if v == run_val {
+                        run_cnt += 1;
                     } else {
                         unique += 1;
+                        if let Some(ref mut cats) = categories {
+                            let rf: f64 = run_val.into();
+                            cat_observed.push((rf, run_cnt as u64));
+                            if matches_category_filter(rf, &opts.categories) {
+                                cats.insert(format_category_key(rf), serde_json::json!(run_cnt));
+                            }
+                        }
                         if run_cnt > maj_cnt {
                             maj_cnt = run_cnt;
                             maj_val = run_val;
@@ -1471,33 +1510,15 @@ impl BandStatsAcc {
                             min_cnt = run_cnt;
                             min_val = run_val;
                         }
-                        run_val = first;
-                        run_cnt = block.len();
-                    }
-                } else {
-                    for &v in block {
-                        if v == run_val {
-                            run_cnt += 1;
-                        } else {
-                            unique += 1;
-                            if run_cnt > maj_cnt {
-                                maj_cnt = run_cnt;
-                                maj_val = run_val;
-                            }
-                            if run_cnt < min_cnt {
-                                min_cnt = run_cnt;
-                                min_val = run_val;
-                            }
-                            run_val = v;
-                            run_cnt = 1;
-                        }
+                        run_val = v;
+                        run_cnt = 1;
                     }
                 }
             }
-            sum = (s0 + s1) + (s2 + s3);
-            sum_d = (d0 + d1) + (d2 + d3);
-            sum_d2 = (q0 + q1) + (q2 + q3);
         }
+        let sum = (s0 + s1) + (s2 + s3);
+        let sum_d = (d0 + d1) + (d2 + d3);
+        let sum_d2 = (q0 + q1) + (q2 + q3);
         unique += 1;
         if let Some(ref mut cats) = categories {
             let rf: f64 = run_val.into();
@@ -3086,5 +3107,65 @@ mod band_stats_unit_tests {
         assert_eq!(stats["majority"].as_f64().unwrap(), 10.0);
         assert_eq!(stats["minority"].as_f64().unwrap(), 20.0);
         assert_eq!(stats["valid_pixels"], 300);
+    }
+
+    #[test]
+    fn dense_and_weighted_stats_handle_underflow_categorical_midpoint_and_p100() {
+        // 1. Tiny variance [0, 2^-600] must not underflow std to 0.
+        let tiny = 2.0f64.powi(-600);
+        let s = BandStatsAcc::finalize_sorted(
+            vec![0.0, tiny],
+            2,
+            "b1",
+            &StatsOptions::default(),
+            HistDtype::Float64,
+            |v| v.sort_unstable_by(f64::total_cmp),
+        );
+        assert_eq!(s["std"].as_f64(), Some(2.0f64.powi(-601)));
+
+        // 2. Toggling categorical must not change sum or mean.
+        let big = (1u64 << 54) as f64;
+        let data = vec![-big, -1.0, 2.0, big];
+        let s1 = BandStatsAcc::finalize_sorted(
+            data.clone(),
+            4,
+            "b1",
+            &StatsOptions::default(),
+            HistDtype::Float64,
+            |v| v.sort_unstable_by(f64::total_cmp),
+        );
+        let s2 = BandStatsAcc::finalize_sorted(
+            data,
+            4,
+            "b1",
+            &StatsOptions { categorical: true, ..Default::default() },
+            HistDtype::Float64,
+            |v| v.sort_unstable_by(f64::total_cmp),
+        );
+        assert_eq!(s1["sum"], s2["sum"]);
+        assert_eq!(s1["mean"], s2["mean"]);
+
+        // 3. Type-7 midpoint must not overflow on +/- 2^1023.
+        let l = 2.0f64.powi(1023);
+        assert_eq!(quantile_linear_type7(&[l, l], 0.5), l);
+        assert_eq!(quantile_linear_type7(&[-l, l], 0.5), 0.0);
+
+        // 4. Weighted-step p100 returns the positive-mass upper endpoint and canonicalizes -0.0.
+        let ws = compute_weighted_step_band_stats(
+            &[1.0, 2.0],
+            &[1.0, 2.0f32.powi(-60)],
+            "b1",
+            &StatsOptions { percentiles: vec![100.0], ..Default::default() },
+        );
+        assert_eq!(ws.to_json()["percentile_100"].as_f64(), Some(2.0));
+
+        let ws_zero = compute_weighted_step_band_stats(
+            &[-0.0, 0.0],
+            &[1.0, 1.0],
+            "b1",
+            &StatsOptions { categorical: true, categories: Some(vec![0.0]), ..Default::default() },
+        );
+        let BandHistogram::Categorical(v) = ws_zero.histogram else { panic!("expected categorical") };
+        assert_eq!(v[0][0], 2);
     }
 }

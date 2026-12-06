@@ -805,6 +805,7 @@ pub struct StreamingZonalAcc {
     area_valid_m2: f64,
     length_valid_m: f64,
     w_total: f64,
+    w_anchor: Option<f64>,
     w_mean: f64,
     w_m2: f64,
     min_v: f64,
@@ -831,6 +832,7 @@ impl StreamingZonalAcc {
             area_valid_m2: 0.0,
             length_valid_m: 0.0,
             w_total: 0.0,
+            w_anchor: None,
             w_mean: 0.0,
             w_m2: 0.0,
             min_v: f64::INFINITY,
@@ -851,6 +853,7 @@ impl StreamingZonalAcc {
         self.area_valid_m2 = 0.0;
         self.length_valid_m = 0.0;
         self.w_total = 0.0;
+        self.w_anchor = None;
         self.w_mean = 0.0;
         self.w_m2 = 0.0;
         self.min_v = f64::INFINITY;
@@ -915,10 +918,12 @@ impl StreamingZonalAcc {
             }
         }
         if weight > 0.0 {
+            let anchor = *self.w_anchor.get_or_insert(v);
+            let u = v - anchor;
             let new_w = self.w_total + weight;
-            let delta = v - self.w_mean;
+            let delta = u - self.w_mean;
             self.w_mean += (weight / new_w) * delta;
-            self.w_m2 += weight * delta * (v - self.w_mean);
+            self.w_m2 += weight * delta * (u - self.w_mean);
             self.w_total = new_w;
         }
     }
@@ -974,9 +979,10 @@ impl StreamingZonalAcc {
                 total_geom_area_px,
             );
             let count_out = snap_count(self.count_cov);
+            let mean = self.w_anchor.unwrap_or(0.0) + self.w_mean;
             obj.insert("min".into(), serde_json::json!(min_v));
             obj.insert("max".into(), serde_json::json!(max_v));
-            obj.insert("mean".into(), serde_json::json!(self.w_mean));
+            obj.insert("mean".into(), serde_json::json!(mean));
             obj.insert("count".into(), serde_json::json!(count_out));
             obj.insert("sum".into(), serde_json::json!(self.sum_cov));
             obj.insert("std".into(), serde_json::json!(std));
@@ -2126,5 +2132,19 @@ mod tests {
             matches!(err, crate::ZonalError::InvalidGeometry(_)),
             "expected InvalidGeometry error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn streaming_zonal_acc_is_order_independent_at_large_offset() {
+        let a = (1u64 << 53) as f64;
+        for order in [[a, a + 2.0], [a + 2.0, a]] {
+            let mut acc = StreamingZonalAcc::new();
+            for v in order {
+                acc.push(v, 1.0, 1.0, 1.0, true);
+            }
+            let json = acc.finalize_json(ZonalGeomKind::Polygon, None, "b1");
+            assert_eq!(json["mean"].as_f64(), Some(a + 1.0));
+            assert_eq!(json["std"].as_f64(), Some(1.0));
+        }
     }
 }

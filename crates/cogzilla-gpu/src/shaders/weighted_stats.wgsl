@@ -295,11 +295,11 @@ fn wstats_finalize_pass1(@builtin(local_invocation_id) lid: vec3<u32>) {
             let mx = sh_max[0][selected_set];
             let mean = sh_wsum[0] / wtot;
             let p_span = mx - mn;
-            let p_inv_span = select(0.0, 1.0 / p_span, p_span > 1e-20);
+            let p_inv_span = select(0.0, 1.0 / p_span, p_span > 0.0 && is_finite_f32(1.0 / p_span));
             let h_min = select(mn, params.h_min, params.has_hist_range != 0u);
             let h_max = select(mx, params.h_max, params.has_hist_range != 0u);
             let h_span = h_max - h_min;
-            let h_inv_span = select(0.0, 1.0 / h_span, h_span > 1e-20);
+            let h_inv_span = select(0.0, 1.0 / h_span, h_span > 0.0 && is_finite_f32(1.0 / h_span));
             resolved = WeightedResolved(
                 mn,
                 mx,
