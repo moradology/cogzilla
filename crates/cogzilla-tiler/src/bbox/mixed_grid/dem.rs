@@ -132,13 +132,21 @@ pub(super) struct DemPlaneParams<'a> {
     pub custom_lut: Option<&'a CustomColormap>,
 }
 
+/// Output of evaluating a DEM algorithm over halo-padded planes.
+#[derive(Debug, PartialEq)]
+pub(super) enum DemOutput {
+    None,
+    Scalar(Vec<f32>),
+    ShadedRgba(Vec<u8>),
+}
+
 /// Evaluate DEM algorithms directly over halo-padded sampled planes (used when Zarr assets
 /// participate in `RenderStyle::Dem`).
 pub(super) fn eval_dem_planes<'a>(
     bands: &RenderStyle,
     get_plane: &dyn Fn(u16) -> &'a [f32],
     params: &DemPlaneParams<'_>,
-) -> (Option<Vec<f32>>, Option<Vec<u8>>) {
+) -> DemOutput {
     let DemPlaneParams {
         dem_halo,
         dem_poly_keep,
@@ -156,7 +164,7 @@ pub(super) fn eval_dem_planes<'a>(
         math,
     } = bands
     else {
-        return (None, None);
+        return DemOutput::None;
     };
 
     let (resolved, halo) =
@@ -210,13 +218,13 @@ pub(super) fn eval_dem_planes<'a>(
                 }
             }
         }
-        (None, Some(rgba_out))
+        DemOutput::ShadedRgba(rgba_out)
     } else {
         let mut out = cogzilla_kernel::eval_dem_scalar_plane(&base, grid, resolved);
         if let Some(keep) = dem_poly_keep {
             apply_bool_mask_nan(&mut out, keep);
         }
-        (Some(out), None)
+        DemOutput::Scalar(out)
     }
 }
 
@@ -698,6 +706,22 @@ mod tests {
         );
     }
 
+    impl DemOutput {
+        fn into_scalar(self) -> Vec<f32> {
+            match self {
+                Self::Scalar(v) => v,
+                other => panic!("expected DemOutput::Scalar, got {other:?}"),
+            }
+        }
+
+        fn into_shaded_rgba(self) -> Vec<u8> {
+            match self {
+                Self::ShadedRgba(v) => v,
+                other => panic!("expected DemOutput::ShadedRgba, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn eval_dem_planes_non_dem_stencil_algorithms_band_math_nan_and_poly_mask() {
         let utm = CrsModel::from_epsg(32610).unwrap();
@@ -706,7 +730,7 @@ mod tests {
         // Projected 1m x 1m pixels: bbox [0, 0, 4, 4] -> dx = 1.0, dy = 1.0
         let bbox = [0.0, 0.0, 4.0, 4.0];
 
-        // 1. Non-DEM styles return (None, None)
+        // 1. Non-DEM styles return DemOutput::None
         let flat = vec![10.0f32; rw * rh];
         let get_flat = |_: u16| flat.as_slice();
         let base_params = DemPlaneParams {
@@ -723,7 +747,7 @@ mod tests {
             rescale: (0.0, 1.0),
             colormap: ColormapName::Grayscale,
         };
-        assert_eq!(eval_dem_planes(&non_dem, &get_flat, &base_params), (None, None));
+        assert_eq!(eval_dem_planes(&non_dem, &get_flat, &base_params), DemOutput::None);
 
         // 2. Slope on z = x (dz/dx = 1, dz/dy = 0): exact 45 degrees; z_factor=2 -> atan(2)
         let ramp_east = make_ramp_plane(rw, rh, 1.0, 0.0, 0.0);
@@ -735,9 +759,7 @@ mod tests {
             colormap: ColormapName::Grayscale,
             math: None,
         };
-        let (out_s1, rgba_s1) = eval_dem_planes(&slope1, &get_east, &base_params);
-        assert!(rgba_s1.is_none());
-        let s1 = out_s1.unwrap();
+        let s1 = eval_dem_planes(&slope1, &get_east, &base_params).into_scalar();
         assert_eq!(s1.len(), w * h);
         assert!(
             s1.iter().all(|&v| (v - 45.0).abs() < 1e-3),
@@ -752,7 +774,7 @@ mod tests {
             math: None,
         };
         let expected_s2 = 2.0f32.atan().to_degrees();
-        let s2 = eval_dem_planes(&slope2, &get_east, &base_params).0.unwrap();
+        let s2 = eval_dem_planes(&slope2, &get_east, &base_params).into_scalar();
         assert!(
             s2.iter().all(|&v| (v - expected_s2).abs() < 1e-3),
             "expected {expected_s2} deg, got {s2:?}"
@@ -768,8 +790,7 @@ mod tests {
             math: None,
         };
         let asp = eval_dem_planes(&aspect_style, &|_| down_east.as_slice(), &base_params)
-            .0
-            .unwrap();
+            .into_scalar();
         assert!(
             asp.iter().all(|&v| (v - 90.0).abs() < 1e-3),
             "expected 90 deg aspect, got {asp:?}"
@@ -794,7 +815,7 @@ mod tests {
                 colormap: ColormapName::Grayscale,
                 math: None,
             };
-            let hs = eval_dem_planes(&st, &get_east, &base_params).0.unwrap();
+            let hs = eval_dem_planes(&st, &get_east, &base_params).into_scalar();
             assert!(
                 hs.iter().all(|&v| v.is_finite() && (0.0..=255.0).contains(&v)),
                 "hillshade out of range for {alg:?}: {hs:?}"
@@ -827,14 +848,13 @@ mod tests {
                 colormap: ColormapName::Grayscale,
                 math: None,
             };
-            let flat_out = eval_dem_planes(&st, &get_flat, &base_params).0.unwrap();
+            let flat_out = eval_dem_planes(&st, &get_flat, &base_params).into_scalar();
             assert!(
                 flat_out.iter().all(|&v| v.abs() < 1e-5),
                 "flat plane should be 0 for {alg:?}, got {flat_out:?}"
             );
             let spike_out = eval_dem_planes(&st, &|_| spike.as_slice(), &base_params)
-                .0
-                .unwrap();
+                .into_scalar();
             assert!(
                 spike_out[5] > 0.0,
                 "spike center should be > 0 for {alg:?}, got {}",
@@ -854,9 +874,7 @@ mod tests {
             colormap: ColormapName::Grayscale,
             math: Some(ExprProgram::compile("b1 + b2").unwrap()),
         };
-        let math_out = eval_dem_planes(&slope_math, &get_pair, &base_params)
-            .0
-            .unwrap();
+        let math_out = eval_dem_planes(&slope_math, &get_pair, &base_params).into_scalar();
         assert!(math_out[0].is_nan(), "NaN in b1 must propagate to output pixel 0");
         // Far corner (row=3, col=3 -> idx 15) is unaffected by NaN at (0,0) and has slope 1.0 -> 45 deg
         assert!((math_out[15] - 45.0).abs() < 1e-3);
@@ -871,8 +889,7 @@ mod tests {
             math: Some(ExprProgram::compile("b1 / b1").unwrap()),
         };
         let div0_out = eval_dem_planes(&slope_div0, &|_| zeros.as_slice(), &base_params)
-            .0
-            .unwrap();
+            .into_scalar();
         assert!(div0_out.iter().all(|&v| v.is_finite() && v.abs() < 1e-5));
 
         // 7. dem_poly_keep masks out false pixels to NaN
@@ -883,7 +900,7 @@ mod tests {
             dem_poly_keep: Some(&keep),
             ..base_params
         };
-        let masked_out = eval_dem_planes(&slope1, &get_east, &masked_params).0.unwrap();
+        let masked_out = eval_dem_planes(&slope1, &get_east, &masked_params).into_scalar();
         assert!(masked_out[2].is_nan());
         assert!(masked_out[7].is_nan());
         assert!((masked_out[0] - 45.0).abs() < 1e-3);
@@ -893,7 +910,7 @@ mod tests {
             eff_bbox: [5.0, 5.0, 5.0, 5.0],
             ..base_params
         };
-        let deg_out = eval_dem_planes(&slope1, &get_flat, &deg_params).0.unwrap();
+        let deg_out = eval_dem_planes(&slope1, &get_flat, &deg_params).into_scalar();
         assert!(deg_out.iter().all(|v| v.is_finite()));
     }
 
@@ -937,8 +954,7 @@ mod tests {
                 custom_lut: None,
             },
         )
-        .0
-        .unwrap();
+        .into_scalar();
 
         let c_3857_eq = eval_dem_planes(
             &curv_style,
@@ -953,8 +969,7 @@ mod tests {
                 custom_lut: None,
             },
         )
-        .0
-        .unwrap();
+        .into_scalar();
         assert!(c_utm[5].is_finite() && c_utm[5].abs() > 0.0);
         assert!(
             (c_utm[5] - c_3857_eq[5]).abs() < 1e-4,
@@ -978,8 +993,7 @@ mod tests {
                 custom_lut: None,
             },
         )
-        .0
-        .unwrap();
+        .into_scalar();
         assert!(
             c_3857_hi[5].abs() > c_3857_eq[5].abs() * 1.2,
             "high-lat 3857 curvature ({}) must exceed equatorial ({})",
@@ -1001,8 +1015,7 @@ mod tests {
                 custom_lut: None,
             },
         )
-        .0
-        .unwrap();
+        .into_scalar();
         let c_geo_60 = eval_dem_planes(
             &curv_style,
             &get_bowl,
@@ -1016,8 +1029,7 @@ mod tests {
                 custom_lut: None,
             },
         )
-        .0
-        .unwrap();
+        .into_scalar();
         assert!(c_geo_eq[5].is_finite() && c_geo_60[5].is_finite());
         assert!(
             c_geo_60[5].abs() > c_geo_eq[5].abs(),
@@ -1068,7 +1080,7 @@ mod tests {
                 colormap: ColormapName::Terrain,
                 math: None,
             };
-            let (scalar, rgba_builtin) = eval_dem_planes(
+            let rgba_b = eval_dem_planes(
                 &sr,
                 &|_| ramp1.as_slice(),
                 &DemPlaneParams {
@@ -1080,9 +1092,8 @@ mod tests {
                     h,
                     custom_lut: None,
                 },
-            );
-            assert!(scalar.is_none());
-            let rgba_b = rgba_builtin.unwrap();
+            )
+            .into_shaded_rgba();
             assert_eq!(rgba_b.len(), w * h * 4);
             // Pixel 0 had NaN -> transparent; pixel 3 was masked by dem_poly_keep -> transparent
             assert_eq!(&rgba_b[0..4], &[0, 0, 0, 0]);
@@ -1091,7 +1102,7 @@ mod tests {
             assert_eq!(rgba_b[10 * 4 + 3], 255);
 
             // With custom LUT, RGB differs from builtin Terrain colormap
-            let (_, rgba_custom) = eval_dem_planes(
+            let rgba_c = eval_dem_planes(
                 &sr,
                 &|_| ramp1.as_slice(),
                 &DemPlaneParams {
@@ -1103,8 +1114,8 @@ mod tests {
                     h,
                     custom_lut: Some(&lut),
                 },
-            );
-            let rgba_c = rgba_custom.unwrap();
+            )
+            .into_shaded_rgba();
             assert_eq!(rgba_c[10 * 4 + 3], 255);
             assert_ne!(&rgba_b[10 * 4..10 * 4 + 3], &rgba_c[10 * 4..10 * 4 + 3]);
         }
@@ -1141,8 +1152,7 @@ mod tests {
                 custom_lut: None,
             },
         )
-        .1
-        .unwrap();
+        .into_shaded_rgba();
         assert!(rgba_deg.chunks_exact(4).all(|px| px[3] == 255));
 
         // 2. ShadedRelief WITH horizon lighting (cast_shadows=true, ambient_svf=0.3 -> halo=8):
@@ -1168,7 +1178,7 @@ mod tests {
         assert_eq!(halo_h, 8);
         let (rwh, rhh) = (w + 2 * halo_h, h + 2 * halo_h);
         let fin_plane = make_ramp_plane(rwh, rhh, 5.0, 2.0, 0.0);
-        let (sc_h, rgba_h_fin) = eval_dem_planes(
+        let rgba_hf = eval_dem_planes(
             &sr_horizon,
             &|_| fin_plane.as_slice(),
             &DemPlaneParams {
@@ -1180,9 +1190,8 @@ mod tests {
                 h,
                 custom_lut: None,
             },
-        );
-        assert!(sc_h.is_none());
-        let rgba_hf = rgba_h_fin.unwrap();
+        )
+        .into_shaded_rgba();
         assert_eq!(rgba_hf.len(), w * h * 4);
         assert_eq!(&rgba_hf[3 * 4..3 * 4 + 4], &[0, 0, 0, 0]);
         assert_eq!(rgba_hf[3], 255);
@@ -1202,8 +1211,7 @@ mod tests {
                 custom_lut: None,
             },
         )
-        .1
-        .unwrap();
+        .into_shaded_rgba();
         assert_eq!(&rgba_hn[0..4], &[0, 0, 0, 0], "NaN pixel in horizon shaded relief must be transparent");
         assert_eq!(rgba_hn[15 * 4 + 3], 255);
 
@@ -1222,7 +1230,7 @@ mod tests {
             math: None,
         };
         let ramp_clean = make_ramp_plane(rw1, rh1, 10.0, 0.0, 0.0);
-        let (sc_c, rgba_c) = eval_dem_planes(
+        let rc = eval_dem_planes(
             &contours,
             &|_| ramp_clean.as_slice(),
             &DemPlaneParams {
@@ -1234,9 +1242,8 @@ mod tests {
                 h,
                 custom_lut: None,
             },
-        );
-        assert!(sc_c.is_none());
-        let rc = rgba_c.unwrap();
+        )
+        .into_shaded_rgba();
         assert_eq!(rc.len(), w * h * 4);
         assert!(rc.iter().all(|&b| b == 0));
     }
@@ -1284,14 +1291,10 @@ mod tests {
             colormap: ColormapName::Grayscale,
             math: None,
         };
-        let svf_flat = eval_dem_planes(&svf, &|_| flat.as_slice(), &base_params)
-            .0
-            .unwrap();
+        let svf_flat = eval_dem_planes(&svf, &|_| flat.as_slice(), &base_params).into_scalar();
         assert!(svf_flat[0].is_nan());
         assert!((svf_flat[5] - 1.0).abs() < 1e-4, "flat SVF should be ~1.0, got {}", svf_flat[5]);
-        let svf_pit = eval_dem_planes(&svf, &|_| pit.as_slice(), &base_params)
-            .0
-            .unwrap();
+        let svf_pit = eval_dem_planes(&svf, &|_| pit.as_slice(), &base_params).into_scalar();
         assert!(svf_pit[5] < 0.8, "pit SVF should be < 0.8, got {}", svf_pit[5]);
 
         // 2. Openness (Positive & Negative): flat ≈ 90 deg, peak has pos > 90 and neg < 90
@@ -1319,16 +1322,10 @@ mod tests {
             colormap: ColormapName::Grayscale,
             math: None,
         };
-        let op_flat = eval_dem_planes(&open_pos, &|_| flat.as_slice(), &base_params)
-            .0
-            .unwrap();
+        let op_flat = eval_dem_planes(&open_pos, &|_| flat.as_slice(), &base_params).into_scalar();
         assert!((op_flat[5] - 90.0).abs() < 1e-3);
-        let op_peak = eval_dem_planes(&open_pos, &|_| peak.as_slice(), &base_params)
-            .0
-            .unwrap();
-        let on_peak = eval_dem_planes(&open_neg, &|_| peak.as_slice(), &base_params)
-            .0
-            .unwrap();
+        let op_peak = eval_dem_planes(&open_pos, &|_| peak.as_slice(), &base_params).into_scalar();
+        let on_peak = eval_dem_planes(&open_neg, &|_| peak.as_slice(), &base_params).into_scalar();
         assert!(op_peak[5] > 90.0, "peak positive openness > 90, got {}", op_peak[5]);
         assert!(on_peak[5] < 90.0, "peak negative openness < 90, got {}", on_peak[5]);
 
@@ -1346,13 +1343,10 @@ mod tests {
             colormap: ColormapName::Grayscale,
             math: None,
         };
-        let sh_flat = eval_dem_planes(&shadows, &|_| flat.as_slice(), &base_params)
-            .0
-            .unwrap();
+        let sh_flat = eval_dem_planes(&shadows, &|_| flat.as_slice(), &base_params).into_scalar();
         assert!((sh_flat[4] - 1.0).abs() < 1e-4);
         let sh_wall = eval_dem_planes(&shadows, &|_| west_wall.as_slice(), &base_params)
-            .0
-            .unwrap();
+            .into_scalar();
         // Pixel (row=1, col=1 -> idx 5) sits directly east of the 500m wall at col=0 -> cast in shadow
         assert!(sh_wall[5] < 0.5, "expected shadow behind west wall, got {}", sh_wall[5]);
 
@@ -1380,11 +1374,9 @@ mod tests {
             math: None,
         };
         let tpi_unnorm = eval_dem_planes(&tpi_raw_style, &|_| peak.as_slice(), &base_params)
-            .0
-            .unwrap();
+            .into_scalar();
         let tpi_norm = eval_dem_planes(&tpi_norm_style, &|_| peak.as_slice(), &base_params)
-            .0
-            .unwrap();
+            .into_scalar();
         assert!(tpi_unnorm[0].is_nan(), "dem_poly_keep must mask TPI pixel 0 to NaN");
         assert!(tpi_norm[0].is_nan());
         assert!(tpi_unnorm[5] > 90.0, "peak TPI should be ~100, got {}", tpi_unnorm[5]);
@@ -1421,8 +1413,7 @@ mod tests {
                 ..base_params
             },
         )
-        .0
-        .unwrap();
+        .into_scalar();
         assert!((tpi_via_override[5] - tpi_unnorm[5]).abs() < 1e-5);
     }
 
