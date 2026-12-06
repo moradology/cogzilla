@@ -128,27 +128,7 @@ impl<S: ByteStore> StacRasterAsset<S> {
                 let coarsest = cog.index.ifds.last().unwrap_or(full);
                 let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
                     .max(full.height as f64 / coarsest.height.max(1) as f64);
-                let (x0, y0) = full.pixel_to_crs.forward(0.0, 0.0);
-                let (x1, y1) = full.pixel_to_crs.forward(full.width as f64, full.height as f64);
-                let (x2, y2) = full.pixel_to_crs.forward(full.width as f64, 0.0);
-                let (x3, y3) = full.pixel_to_crs.forward(0.0, full.height as f64);
-                let nat_bbox = [
-                    x0.min(x1).min(x2).min(x3),
-                    y0.min(y1).min(y2).min(y3),
-                    x0.max(x1).max(x2).max(x3),
-                    y0.max(y1).max(y2).max(y3),
-                ];
-                let gk = &cog.index.geo_keys;
-                let nat_epsg = if let Some(epsg) = gk.projected_cs_type.filter(|&c| c > 0 && c != 32767) {
-                    Some(epsg)
-                } else if gk.model_type == Some(1)
-                    || gk.projected_cs_type == Some(32767)
-                    || gk.proj_coord_trans.is_some()
-                {
-                    None
-                } else {
-                    Some(gk.geographic_type.filter(|&c| c > 0 && c != 32767).unwrap_or(4326))
-                };
+                let (nat_epsg, nat_bbox) = crate::geo::cog_native_epsg_and_bounds(cog);
                 Ok((crs, full.width, full.height, wgs84, ov_factor, nat_epsg, Some(nat_bbox)))
             }
             #[cfg(feature = "zarr")]

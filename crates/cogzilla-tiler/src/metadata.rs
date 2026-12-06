@@ -138,36 +138,10 @@ fn describe_cog_dataset<S: CogBlockStore>(
                     ov_factor,
                 );
 
-                let gk = &cog.index.geo_keys;
-                let std_proj_epsg = gk.projected_cs_type.filter(|&c| c > 0 && c != 32767);
-                let is_user_defined_projected = std_proj_epsg.is_none()
-                    && (gk.model_type == Some(1)
-                        || gk.projected_cs_type == Some(32767)
-                        || gk.proj_coord_trans.is_some());
-                let epsg = if let Some(code) = std_proj_epsg {
-                    code
-                } else if !is_user_defined_projected
-                    && let Some(code) = gk.geographic_type.filter(|&c| c > 0 && c != 32767)
-                {
-                    code
-                } else {
-                    4326
-                };
-
-                let (x00, y00) = full.pixel_to_crs_pt(0.0, 0.0);
-                let (x10, y10) = full.pixel_to_crs_pt(full.width as f64, 0.0);
-                let (x01, y01) = full.pixel_to_crs_pt(0.0, full.height as f64);
-                let (x11, y11) = full.pixel_to_crs_pt(full.width as f64, full.height as f64);
-                let native_bounds = [
-                    x00.min(x10).min(x01).min(x11),
-                    y00.min(y10).min(y01).min(y11),
-                    x00.max(x10).max(x01).max(x11),
-                    y00.max(y10).max(y01).max(y11),
-                ];
-                let reported_bounds = if is_user_defined_projected {
-                    wgs84_bounds
-                } else {
-                    native_bounds
+                let (std_epsg, native_bounds) = crate::geo::cog_native_epsg_and_bounds(cog);
+                let (epsg, reported_bounds) = match std_epsg {
+                    Some(code) => (code, native_bounds),
+                    None => (4326, wgs84_bounds),
                 };
 
                 Some(CogGeoDesc {
