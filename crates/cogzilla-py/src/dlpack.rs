@@ -8,7 +8,7 @@ use std::ffi::{CStr, c_void};
 use std::sync::Arc;
 
 use cogzilla_tiler::{RasterBuffer, RasterPlanes, RasterStorage};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyBufferError, PyValueError};
 use pyo3::prelude::*;
 
 /// DLPack version constants (DLPack 1.0).
@@ -173,27 +173,10 @@ fn sample_type_dlpack_dtype(st: cogzilla_tiler::SampleType) -> DLDataType {
     DLDataType { code, bits, lanes: 1 }
 }
 
-fn planes_dlpack_info(planes: &RasterPlanes) -> (*const u8, DLDataType, usize) {
-    (
-        planes.as_raw_bytes().as_ptr(),
-        sample_type_dlpack_dtype(planes.sample_type()),
-        planes.len(),
-    )
-}
-
-/// Clone a [`RasterPlanes`] into a uniquely-owned [`DlPackOwner`], preserving native dtype.
-fn clone_planes_owned(planes: &RasterPlanes) -> (*mut u8, DLDataType, usize, DlPackOwner) {
-    let mut copy = planes.clone();
-    let ptr = copy.as_mut_raw_bytes().as_mut_ptr();
-    let dt = sample_type_dlpack_dtype(copy.sample_type());
-    let len = copy.len();
-    (ptr, dt, len, DlPackOwner::Owned(copy))
-}
-
 struct PreparedTensor {
     dl_tensor: DLTensor,
     manager_ctx: *mut c_void,
-    is_copied: bool,
+    flags: u64,
 }
 
 fn prepare_dl_tensor(buf: Arc<RasterBuffer>, force_copy: bool) -> Result<PreparedTensor, String> {
@@ -205,20 +188,26 @@ fn prepare_dl_tensor(buf: Arc<RasterBuffer>, force_copy: bool) -> Result<Prepare
         .and_then(|v| v.checked_mul(w))
         .ok_or_else(|| "raster dimensions overflow".to_string())?;
 
-    let (data_ptr, dtype, owner, is_copied) = match &buf.storage {
+    let (data_ptr, dtype, owner) = match &buf.storage {
         RasterStorage::ContiguousChw { data, .. } => {
+            let len = data.len();
+            if len < expected {
+                return Err(format!("contiguous buffer too small: {len} < {expected}"));
+            }
+            let dtype = sample_type_dlpack_dtype(data.sample_type());
             if force_copy {
-                let (ptr, dt, len, owned) = clone_planes_owned(data);
-                if len < expected {
-                    return Err(format!("contiguous buffer too small: {len} < {expected}"));
-                }
-                (ptr as *const u8, dt, owned, true)
+                let mut copy = data.clone();
+                (
+                    copy.as_mut_raw_bytes().as_mut_ptr().cast_const(),
+                    dtype,
+                    DlPackOwner::Owned(copy),
+                )
             } else {
-                let (ptr, dt, len) = planes_dlpack_info(data);
-                if len < expected {
-                    return Err(format!("contiguous buffer too small: {len} < {expected}"));
-                }
-                (ptr, dt, DlPackOwner::Raster(buf), false)
+                (
+                    data.as_raw_bytes().as_ptr(),
+                    dtype,
+                    DlPackOwner::Raster(buf),
+                )
             }
         }
         RasterStorage::Heterogeneous(_) => {
@@ -238,7 +227,6 @@ fn prepare_dl_tensor(buf: Arc<RasterBuffer>, force_copy: bool) -> Result<Prepare
                     lanes: 1,
                 },
                 DlPackOwner::OwnedF32(flat),
-                true,
             )
         }
     };
@@ -247,6 +235,10 @@ fn prepare_dl_tensor(buf: Arc<RasterBuffer>, force_copy: bool) -> Result<Prepare
     // DLPack strides are in elements (not bytes).
     let strides = [(h * w) as i64, w as i64, 1i64];
 
+    let flags = match owner {
+        DlPackOwner::Raster(_) => DLPACK_FLAG_BITMASK_READ_ONLY,
+        DlPackOwner::Owned(_) | DlPackOwner::OwnedF32(_) => DLPACK_FLAG_BITMASK_IS_COPIED,
+    };
     let mut manager = Box::new(DlPackManager {
         _owner: owner,
         shape,
@@ -272,7 +264,7 @@ fn prepare_dl_tensor(buf: Arc<RasterBuffer>, force_copy: bool) -> Result<Prepare
     Ok(PreparedTensor {
         dl_tensor,
         manager_ctx,
-        is_copied,
+        flags,
     })
 }
 
@@ -302,11 +294,6 @@ pub fn build_dl_managed_tensor_versioned(
     force_copy: bool,
 ) -> Result<*mut DLManagedTensorVersioned, String> {
     let prepared = prepare_dl_tensor(buf, force_copy)?;
-    let flags = if prepared.is_copied {
-        DLPACK_FLAG_BITMASK_IS_COPIED
-    } else {
-        DLPACK_FLAG_BITMASK_READ_ONLY
-    };
     let managed = Box::new(DLManagedTensorVersioned {
         version: DLPackVersion {
             major: DLPACK_MAJOR_VERSION,
@@ -314,7 +301,7 @@ pub fn build_dl_managed_tensor_versioned(
         },
         manager_ctx: prepared.manager_ctx,
         deleter: Some(dlpack_deleter::<DLManagedTensorVersioned>),
-        flags,
+        flags: prepared.flags,
         dl_tensor: prepared.dl_tensor,
     });
     Ok(Box::into_raw(managed))
@@ -340,7 +327,8 @@ unsafe extern "C" fn dlpack_capsule_destructor<T: DlPackManaged>(
     }
 }
 
-/// Export `buf` as a DLPack `PyCapsule`:
+/// Export `buf` as a DLPack `PyCapsule`. A request for `copy=False` requires a versioned,
+/// contiguous export. With `copy=None`, copy whenever borrowing is unavailable.
 /// - When `max_version` is `Some((major, _))` with `major >= 1`: exports
 ///   `PyCapsule("dltensor_versioned")` (`DLManagedTensorVersioned` v1.0) with
 ///   `DLPACK_FLAG_BITMASK_READ_ONLY` for zero-copy views (`copy != Some(true)`), or a writable
@@ -364,8 +352,17 @@ pub fn raster_buffer_to_dlpack(
     }
 
     let use_versioned = matches!(max_version, Some((major, _)) if major >= 1);
+    let can_borrow = use_versioned && matches!(buf.storage, RasterStorage::ContiguousChw { .. });
+    let force_copy = match copy {
+        Some(false) if !can_borrow => {
+            return Err(PyBufferError::new_err(
+                "copy=False requires a versioned DLPack export with contiguous storage",
+            ));
+        }
+        Some(required) => required,
+        None => !can_borrow,
+    };
     if use_versioned {
-        let force_copy = copy == Some(true);
         let managed =
             build_dl_managed_tensor_versioned(buf, force_copy).map_err(PyValueError::new_err)?;
         wrap_dlmanaged_in_capsule(py, managed)

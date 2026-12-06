@@ -235,7 +235,6 @@ fn parse_proj4(
     let mut ellps: Option<ProjEllps> = None;
     let mut has_zero_towgs84 = false;
     let mut nadgrids: Option<&str> = None;
-    let mut has_pm = false;
     let mut a: Option<f64> = None;
     let mut b: Option<f64> = None;
     let mut r: Option<f64> = None;
@@ -334,7 +333,6 @@ fn parse_proj4(
                         "unsupported prime meridian '+pm={val}' in PROJ string"
                     )));
                 }
-                has_pm = true;
             }
             "a" => set_finite(&mut a, "a", val)?,
             "b" => set_finite(&mut b, "b", val)?,
@@ -372,27 +370,10 @@ fn parse_proj4(
     }
 
     if let Some(digits) = init_epsg {
-        if proj_name.is_some()
-            || zone.is_some()
-            || is_south
-            || datum.is_some()
-            || ellps.is_some()
-            || has_zero_towgs84
-            || nadgrids.is_some()
-            || has_pm
-            || a.is_some()
-            || b.is_some()
-            || r.is_some()
-            || rf.is_some()
-            || lon_0.is_some()
-            || lat_ts.is_some()
-            || x_0.is_some()
-            || y_0.is_some()
-            || k.is_some()
-            || h.is_some()
-            || sweep.is_some()
-            || to_meter.is_some()
-        {
+        if !tokens.iter().all(|&token| {
+            matches!(token, "no_defs" | "wktext")
+                || matches!(token.split_once('='), Some(("init" | "units" | "type", _)))
+        }) {
             return Err(invalid(
                 "+init=epsg: with semantic parameter overrides is not supported".into(),
             ));
