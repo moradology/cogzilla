@@ -62,50 +62,16 @@ async fn nodata_view_shares_the_parent_and_keeps_its_source() {
 /// A tiled uint16 TIFF of two 16x16 tiles with optional `GDAL_NODATA=0`: the first left unwritten
 /// (`TileByteCounts` 0), the second all 7s.
 fn write_sparse_u16(path: &std::path::Path, with_nodata: bool) {
-    let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-        (256, 3, 1, 32),  // ImageWidth
-        (257, 3, 1, 16),  // ImageLength
-        (258, 3, 1, 16),  // BitsPerSample
-        (259, 3, 1, 1),   // Compression: none
-        (262, 3, 1, 1),   // MinIsBlack
-        (277, 3, 1, 1),   // SamplesPerPixel
-        (284, 3, 1, 1),   // PlanarConfiguration: chunky
-        (322, 3, 1, 16),  // TileWidth
-        (323, 3, 1, 16),  // TileLength
-        (324, 4, 2, 0),   // TileOffsets (filled below)
-        (325, 4, 2, 0),   // TileByteCounts (filled below)
-    ];
+    use cogzilla_tiff::fixture::RawTiffBuilder;
+    let tile1: Vec<u8> = (0..16 * 16).flat_map(|_| 7u16.to_le_bytes()).collect();
+    let mut b = RawTiffBuilder::new(32, 16)
+        .bps(16)
+        .tiled(16, 16)
+        .tiles_bytes(vec![Vec::new(), tile1]);
     if with_nodata {
-        entries.push((42113, 2, 2, u32::from_le_bytes([b'0', 0, 0, 0]))); // GDAL_NODATA "0"
+        b = b.nodata("0");
     }
-    let ifd_len = 2 + entries.len() * 12 + 4;
-    let offsets_at = 8 + ifd_len as u32;
-    let counts_at = offsets_at + 8;
-    let data_at = counts_at + 8;
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    buf.extend_from_slice(&8u32.to_le_bytes());
-    buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    for (tag, ty, count, val) in entries {
-        let val = match tag {
-            324 => offsets_at,
-            325 => counts_at,
-            _ => val,
-        };
-        buf.extend_from_slice(&tag.to_le_bytes());
-        buf.extend_from_slice(&ty.to_le_bytes());
-        buf.extend_from_slice(&count.to_le_bytes());
-        buf.extend_from_slice(&val.to_le_bytes());
-    }
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    for v in [0u32, data_at, 0, 16 * 16 * 2] {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    for _ in 0..16 * 16 {
-        buf.extend_from_slice(&7u16.to_le_bytes());
-    }
-    std::fs::write(path, buf).unwrap();
+    b.write(path);
 }
 
 /// GDAL reads an unwritten tile as the file's nodata; once `?nodata=` names another value that
