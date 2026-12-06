@@ -157,6 +157,11 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Blob", "Window", "WorkerGlobalScope", "Headers", "Request", "RequestCache", "RequestInit", "RequestMode", "Response"] }
 
+# Keep debug/test builds small: line tables still give file:line in panics and
+# backtraces, but full DWARF made each worktree's target/ cost 20-60 GB.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 3
 lto = "fat"
