@@ -14,8 +14,7 @@ use bytes::Bytes;
 use cogzilla_parquet::{
     BboxCols, DecodedColumn, FileMetaData, GeoCrs, GeoCrsState, GeoParquetMeta,
     GeoParquetSpatialIndex, LeafColumn, LogicalType, PARQUET_MAGIC, PhysicalType,
-    SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence, decode_admitted_row_group,
-    parse_footer_with_fetch, plan_row_group_leaves,
+    SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence,     parse_footer_with_fetch,
 };
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -447,18 +446,6 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         })
     }
 
-    async fn read_ranges(&mut self, ranges: &[(u64, u64)]) -> Result<Vec<Bytes>, IoError> {
-        let mut budget = cogzilla_io::ReadBudget {
-            max_bytes: self.max_zones_bytes,
-            bytes_read: self.metrics.bytes_read,
-            range_requests: self.metrics.range_requests,
-        };
-        let res = self.tail.read_ranges(&self.store, ranges, 4, Some(&mut budget)).await;
-        self.metrics.bytes_read = budget.bytes_read;
-        self.metrics.range_requests = budget.range_requests;
-        res
-    }
-
     /// Prepare a spatially pruned, column-projected streaming query over this GeoParquet source.
     pub async fn prepare_query(
         self,
@@ -674,33 +661,36 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         if leaf_indices.is_empty() {
             return Ok(HashMap::new());
         }
-        let planned = plan_row_group_leaves(
-            &self.reader.meta,
+        let reader = &mut self.reader;
+        let (meta, tail, store) = (&reader.meta, &reader.tail, &reader.store);
+        let (max_bytes, metrics) = (reader.max_zones_bytes, &mut reader.metrics);
+        let (cols, lease) = cogzilla_parquet::fetch_row_group_leaves(
+            meta,
             rg_idx,
-            self.reader.tail.file_size,
+            tail.file_size,
             leaf_indices,
+            store.decode_working_memory(),
+            |ranges| async move {
+                let mut budget = cogzilla_io::ReadBudget {
+                    max_bytes,
+                    bytes_read: metrics.bytes_read,
+                    range_requests: metrics.range_requests,
+                };
+                let res = tail.read_ranges(store, &ranges, 4, Some(&mut budget)).await;
+                metrics.bytes_read = budget.bytes_read;
+                metrics.range_requests = budget.range_requests;
+                res
+            },
+            |stage, e| match (stage, e) {
+                (_, cogzilla_parquet::ParquetError::Work(w)) => IoError::Work(w),
+                (cogzilla_parquet::RowGroupStage::Decode, other) => {
+                    IoError::InvalidZone(format!("GeoParquet decode error: {other}"))
+                }
+                (cogzilla_parquet::RowGroupStage::Plan, e) => IoError::InvalidZone(e.to_string()),
+                (_, other) => IoError::InvalidZone(other.to_string()),
+            },
         )
-        .map_err(|e| IoError::InvalidZone(e.to_string()))?;
-        if planned.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let mut lease = cogzilla_parquet::reserve_row_group(
-            self.reader.store.decode_working_memory(),
-            &self.reader.meta.row_groups[rg_idx],
-            &planned,
-        )
-        .map_err(|e| match e {
-            cogzilla_parquet::ParquetError::Work(w) => IoError::Work(w),
-            other => IoError::InvalidZone(other.to_string()),
-        })?;
-        let ranges: Vec<(u64, u64)> = planned.iter().map(|p| (p.offset, p.length)).collect();
-        let raw_chunks = self.reader.read_ranges(&ranges).await?;
-        let cols =
-            decode_admitted_row_group(&self.reader.meta, rg_idx, &planned, &raw_chunks, &mut lease)
-                .map_err(|e| match e {
-                    cogzilla_parquet::ParquetError::Work(w) => IoError::Work(w),
-                    other => IoError::InvalidZone(format!("GeoParquet decode error: {other}")),
-                })?;
+        .await?;
         leases.push(lease);
         Ok(cols)
     }
