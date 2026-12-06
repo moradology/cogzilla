@@ -345,43 +345,33 @@ fn extract_dataset_entries(ms_val: &Value) -> (Vec<DatasetEntry>, Option<Multisc
 }
 
 fn extract_entries_from_obj(obj: &Value) -> Vec<DatasetEntry> {
-    if let Some(datasets) = obj.get("datasets").and_then(Value::as_array) {
-        return datasets
-            .iter()
-            .filter_map(|d| {
-                let path = d
-                    .get("path")
-                    .or_else(|| d.get("asset"))
-                    .and_then(Value::as_str)?
-                    .trim_matches('/')
-                    .to_string();
-                if path.is_empty() {
-                    return None;
-                }
-                let transform = parse_coordinate_transformations(d.get("coordinateTransformations"));
-                Some(DatasetEntry { path, transform })
+    let Some((entries, primary, fallback)) = obj
+        .get("datasets")
+        .and_then(Value::as_array)
+        .map(|a| (a, "path", "asset"))
+        .or_else(|| {
+            obj.get("layout")
+                .and_then(Value::as_array)
+                .map(|a| (a, "asset", "path"))
+        })
+    else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|d| {
+            let path = d
+                .get(primary)
+                .or_else(|| d.get(fallback))
+                .and_then(Value::as_str)?
+                .trim_matches('/')
+                .to_string();
+            (!path.is_empty()).then(|| DatasetEntry {
+                path,
+                transform: parse_coordinate_transformations(d.get("coordinateTransformations")),
             })
-            .collect();
-    }
-    if let Some(layout) = obj.get("layout").and_then(Value::as_array) {
-        return layout
-            .iter()
-            .filter_map(|d| {
-                let path = d
-                    .get("asset")
-                    .or_else(|| d.get("path"))
-                    .and_then(Value::as_str)?
-                    .trim_matches('/')
-                    .to_string();
-                if path.is_empty() {
-                    return None;
-                }
-                let transform = parse_coordinate_transformations(d.get("coordinateTransformations"));
-                Some(DatasetEntry { path, transform })
-            })
-            .collect();
-    }
-    Vec::new()
+        })
+        .collect()
 }
 
 fn parse_coordinate_transformations(val: Option<&Value>) -> Option<MultiscaleTransform> {

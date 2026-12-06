@@ -3049,13 +3049,12 @@ fn write_float_block<F: BandFloat>(
     dst: &mut [F],
     samples: impl Iterator<Item = F>,
     dims: ChunkBlockDims,
-    edge_stats: impl Fn(&[F], usize, usize, usize) -> BlockStats,
 ) -> BlockStats {
     if dims.valid_w != dims.tile_w || dims.valid_h != dims.tile_h {
         for (slot, value) in dst.iter_mut().zip(samples) {
             *slot = value;
         }
-        return edge_stats(
+        return compute_stats_float::<F>(
             dst,
             dims.tile_w as usize,
             dims.valid_w as usize,
@@ -3081,8 +3080,8 @@ fn write_float_block<F: BandFloat>(
         BlockStats {
             all_nodata: false,
             no_nodata: missing == 0,
-            min: min.into() as f32,
-            max: max.into() as f32,
+            min: min.to_clamped_f32(),
+            max: max.to_clamped_f32(),
         }
     }
 }
@@ -3094,7 +3093,6 @@ fn decode_real_block<T: Copy + PartialOrd, F: BandFloat, const N: usize>(
     rule: &Scalar<T>,
     decode: impl Fn([u8; N]) -> T,
     project: impl Fn(T) -> F,
-    edge_stats: impl Fn(&[F], usize, usize, usize) -> BlockStats,
 ) -> BlockStats {
     let samples = bytes[..dst.len() * N]
         .as_chunks::<N>()
@@ -3103,18 +3101,14 @@ fn decode_real_block<T: Copy + PartialOrd, F: BandFloat, const N: usize>(
         .copied()
         .map(decode);
     match (&rule.range, rule.missing.as_slice()) {
-        (None, []) => write_float_block(dst, samples.map(project), dims, edge_stats),
-        (None, &[one]) => write_float_block(
-            dst,
-            samples.map(|v| if v == one { F::NAN } else { project(v) }),
-            dims,
-            edge_stats,
-        ),
+        (None, []) => write_float_block(dst, samples.map(project), dims),
+        (None, &[one]) => {
+            write_float_block(dst, samples.map(|v| if v == one { F::NAN } else { project(v) }), dims)
+        }
         _ => write_float_block(
             dst,
             samples.map(|v| if rule.accepts(v) { project(v) } else { F::NAN }),
             dims,
-            edge_stats,
         ),
     }
 }
@@ -3188,30 +3182,14 @@ fn bytes_to_decoded_band(bytes: &[u8], dims: ChunkBlockDims, validity: &PackedVa
     macro_rules! f32_band {
         ($rule:expr, $decode:expr) => {{
             let mut slab = AlignedF32Slab::new_uninit(total);
-            let stats = decode_real_block(
-                bytes,
-                dims,
-                slab.as_mut_slice(),
-                $rule,
-                $decode,
-                f32::from,
-                compute_stats_float::<f32>,
-            );
+            let stats = decode_real_block(bytes, dims, slab.as_mut_slice(), $rule, $decode, f32::from);
             (BandData::F32(slab), stats)
         }};
     }
     macro_rules! f64_band {
         ($rule:expr, $decode:expr, $project:expr) => {{
             let mut data = vec![0.0f64; total].into_boxed_slice();
-            let stats = decode_real_block(
-                bytes,
-                dims,
-                &mut data,
-                $rule,
-                $decode,
-                $project,
-                compute_stats_float::<f64>,
-            );
+            let stats = decode_real_block(bytes, dims, &mut data, $rule, $decode, $project);
             (BandData::F64(data), stats)
         }};
     }
