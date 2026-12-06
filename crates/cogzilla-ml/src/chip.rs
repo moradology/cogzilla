@@ -729,26 +729,11 @@ fn build_resume_fingerprint(
 
     let mut manifest_h = FNV_OFFSET;
     for p in ordered {
-        manifest_h = fnv1a_64_update(manifest_h, &(p.patch_id.len() as u64).to_le_bytes());
-        manifest_h = fnv1a_64_update(manifest_h, p.patch_id.as_bytes());
-        manifest_h = fnv1a_64_update(manifest_h, &p.epsg.to_le_bytes());
-        manifest_h = fnv1a_64_update(manifest_h, &p.width.to_le_bytes());
-        manifest_h = fnv1a_64_update(manifest_h, &p.height.to_le_bytes());
-        for a in p.affine {
-            manifest_h = fnv1a_64_update(manifest_h, &a.to_bits().to_le_bytes());
-        }
-        for s in &p.scene_ids {
-            manifest_h = fnv1a_64_update(manifest_h, &(s.len() as u64).to_le_bytes());
-            manifest_h = fnv1a_64_update(manifest_h, s.as_bytes());
-        }
-        if let Some(ref ts) = p.timestamp {
-            manifest_h = fnv1a_64_update(manifest_h, ts.as_bytes());
-        }
-        manifest_h = fnv1a_64_update(manifest_h, b"\n");
+        hash_canonical_json_value(&serde_json::to_value(p)?, &mut manifest_h);
     }
 
     Ok(ResumeFingerprint {
-        version: 1,
+        version: 2,
         format: cfg.format.as_str().to_string(),
         shard_size: cfg.shard_size.max(1),
         min_valid_bits: cfg.min_valid.to_bits(),
@@ -794,7 +779,16 @@ fn prepare_resume_state(
         let ResumeState::Resumable(existing) = state else {
             return Ok(Some(current));
         };
+        if existing == current {
+            return Ok(None);
+        }
         let mut diffs = Vec::new();
+        if existing.version != current.version {
+            diffs.push(format!(
+                "version changed ({} -> {})",
+                existing.version, current.version
+            ));
+        }
         if existing.format != current.format {
             diffs.push(format!(
                 "format changed ({} -> {})",
@@ -840,14 +834,12 @@ fn prepare_resume_state(
                 existing.manifest_patch_count, current.manifest_patch_count
             ));
         }
-        if !diffs.is_empty() {
-            return Err(MlError::InvalidArgument(format!(
-                "cannot --resume in {}: input configuration changed since existing outputs were written ({}); use a fresh --out directory or remove {} to override",
-                cfg.out_dir.display(),
-                diffs.join(", "),
-                RESUME_FINGERPRINT_FILE
-            )));
-        }
+        return Err(MlError::InvalidArgument(format!(
+            "cannot --resume in {}: input configuration changed since existing outputs were written ({}); use a fresh --out directory or remove {} to override",
+            cfg.out_dir.display(),
+            diffs.join(", "),
+            RESUME_FINGERPRINT_FILE
+        )));
     } else if !cfg.resume && std::fs::read_dir(&cfg.out_dir)?.next().transpose()?.is_some() {
         ResumeState::Replacing.write(fp_path)?;
         return Ok(Some(current));
@@ -1023,25 +1015,21 @@ where
                     for patch in chunk {
                         let pid = patch.patch_id.as_str();
                         if recorded_emitted.contains(pid) {
-                            let json_name = format!("{pid}.json");
-                            let has_all_modalities = modality_names.iter().all(|m| {
-                                existing_names.contains(format!("{pid}.{m}.safetensors").as_str())
-                            });
-                            let has_label = !expect_label
-                                || existing_names
-                                    .contains(format!("{pid}.mask.safetensors").as_str());
-                            if existing_names.contains(json_name.as_str())
-                                && has_all_modalities
-                                && has_label
+                            let mut expected_names = vec![format!("{pid}.json")];
+                            expected_names.extend(
+                                modality_names
+                                    .iter()
+                                    .map(|m| format!("{pid}.{m}.safetensors")),
+                            );
+                            if expect_label {
+                                expected_names.push(format!("{pid}.mask.safetensors"));
+                            }
+                            if expected_names
+                                .iter()
+                                .all(|name| existing_names.contains(name.as_str()))
                             {
                                 kept_emitted_ids.push(patch.patch_id.clone());
-                                allowed_entry_names.insert(json_name);
-                                for m in &modality_names {
-                                    allowed_entry_names.insert(format!("{pid}.{m}.safetensors"));
-                                }
-                                if expect_label {
-                                    allowed_entry_names.insert(format!("{pid}.mask.safetensors"));
-                                }
+                                allowed_entry_names.extend(expected_names);
                                 summary.patches_skipped_resume += 1;
                                 continue;
                             }
