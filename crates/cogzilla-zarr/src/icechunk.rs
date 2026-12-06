@@ -8,7 +8,7 @@
 //!   Zstd compression) and decodes `Snapshot`, `Manifest`, and v2 `Repo` FlatBuffer tables with
 //!   strictly bounds-checked safe Rust slice access.
 //! - Resolves mutable branch tips (`refs/branch.<name>/ref.json` or lexicographically first
-//!   sequence file via [`ZarrStore::list_prefix_objects`]), immutable tags (`refs/tag.<name>/ref.json`),
+//!   sequence file via [`ZarrStore::list_prefix_objects`]), tags (`refs/tag.<name>/ref.json`),
 //!   pinned snapshot IDs (`snapshots/<id>`), and v2 consolidated `repo` objects.
 //! - Lazily fetches and caches only the `manifests/<id>` objects whose `ManifestRef` coordinate
 //!   extents overlap requested chunk keys, routing inline payloads, native `chunks/<id>` byte
@@ -85,7 +85,7 @@ impl IcechunkRef {
     }
 
     pub fn is_immutable(&self) -> bool {
-        matches!(self, Self::Snapshot(_) | Self::Tag(_))
+        matches!(self, Self::Snapshot(_))
     }
 
     pub fn cache_key_suffix(&self) -> String {
@@ -783,6 +783,12 @@ impl IcechunkStore {
             .await?
             .ok_or(ZarrError::NotFound { key: snap_key })?;
         let snapshot = parse_snapshot_bytes(&snap_raw)?;
+        if snapshot.snapshot_id != snapshot_id {
+            return Err(fb_err(format!(
+                "expected snapshot {snapshot_id}, found {}",
+                snapshot.snapshot_id
+            )));
+        }
         let hierarchy = Arc::new(ZarrHierarchy::from_v3_nodes(snapshot.nodes.clone()));
         let config_fingerprint = Self::config_yaml_fingerprint(config_yaml);
         let allowed_vcc_prefixes = match config_yaml {

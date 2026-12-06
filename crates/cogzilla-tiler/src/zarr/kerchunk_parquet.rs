@@ -57,12 +57,6 @@ struct CachedFooter {
     rg_row_starts: Vec<u64>,
 }
 
-#[derive(Clone)]
-struct CachedFooterEntry {
-    validator: Option<String>,
-    footer: Option<Arc<CachedFooter>>,
-}
-
 struct BoundedCache<K, V> {
     cap: usize,
     order: VecDeque<K>,
@@ -121,7 +115,7 @@ pub struct ParquetRefStore<S> {
     hierarchy: ZarrHierarchy,
     /// Sorted descending by variable prefix length so nested paths match longest prefix first.
     vars: Vec<(String, VarGrid)>,
-    footers: Mutex<BoundedCache<String, CachedFooterEntry>>,
+    footers: Mutex<BoundedCache<String, Option<Arc<CachedFooter>>>>,
     row_groups: Mutex<RowGroupCache>,
     key_validator: Option<Arc<dyn ParquetKeyValidator>>,
     generation: AtomicU64,
@@ -236,24 +230,28 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entries_snapshot();
-        if snapshot.is_empty() {
-            return false;
-        }
-
         let mut stale: HashSet<String> = HashSet::new();
-        for (parq_key, entry) in snapshot {
-            let cur = kv.probe_key(&parq_key).await;
-            let unchanged = if entry.footer.is_some() {
-                entry.validator.is_some() && cur == entry.validator
-            } else {
-                cur.is_none()
-            };
-            if !unchanged {
-                stale.insert(parq_key);
+        let mut drop_negatives: HashSet<String> = HashSet::new();
+        for (parq_key, footer) in snapshot {
+            match footer.as_ref() {
+                Some(f) => {
+                    if f.validator.is_none() || kv.probe_key(&parq_key).await != f.validator {
+                        stale.insert(parq_key);
+                    }
+                }
+                None => {
+                    if kv.probe_key(&parq_key).await.is_some() {
+                        stale.insert(parq_key);
+                    } else {
+                        // Drop cached misses so validator-less backends re-check on next lookup
+                        // without spuriously bumping store generation when nothing changed.
+                        drop_negatives.insert(parq_key);
+                    }
+                }
             }
         }
 
-        if stale.is_empty() {
+        if stale.is_empty() && drop_negatives.is_empty() {
             return false;
         }
 
@@ -261,7 +259,10 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         self.footers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain_keys(|k| !stale.contains(k));
+            .retain_keys(|k| !stale.contains(k) && !drop_negatives.contains(k));
+        if stale.is_empty() {
+            return false;
+        }
         self.row_groups
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -308,44 +309,24 @@ impl<S: ZarrStore> ParquetRefStore<S> {
         candidates: &[String],
         pinned_gen: u64,
     ) -> Result<Option<Arc<CachedFooter>>, ZarrError> {
-        let mut misses = Vec::with_capacity(candidates.len());
-        {
-            let guard = self.footers.lock().unwrap_or_else(|e| e.into_inner());
-            for cand in candidates {
-                match guard.get(cand) {
-                    Some(CachedFooterEntry {
-                        footer: Some(cached),
-                        ..
-                    }) => return Ok(Some(cached)),
-                    Some(CachedFooterEntry { footer: None, .. }) => {}
-                    None => misses.push(cand.clone()),
+        for cand in candidates {
+            if let Some(entry) = self.footers.lock().unwrap_or_else(|e| e.into_inner()).get(cand) {
+                if entry.is_some() {
+                    return Ok(entry);
                 }
+                continue;
             }
-        }
-
-        for cand in misses {
             let Some((tail, file_size, suffix_validator)) = self
                 .inner
-                .get_suffix_with_size_and_validator(&cand, SPECULATIVE_FOOTER_BYTES)
+                .get_suffix_with_size_and_validator(cand, SPECULATIVE_FOOTER_BYTES)
                 .await?
             else {
-                let miss_validator = if let Some(kv) = &self.key_validator {
-                    kv.probe_key(&cand).await
-                } else {
-                    None
-                };
                 let _publish_guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
                 if self.refs_generation() == pinned_gen {
                     self.footers
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(
-                            cand,
-                            CachedFooterEntry {
-                                validator: miss_validator,
-                                footer: None,
-                            },
-                        );
+                        .insert(cand.clone(), None);
                 }
                 continue;
             };
@@ -356,31 +337,20 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             // suffix response omits a validator, store the entry as unversioned (`None`) so
             // follow-up range reads do not send an unverified `If-Match` and `revalidate_refs()`
             // conservatively evicts it on revalidation.
-            let range_validator = suffix_validator;
-            let entry_validator = range_validator.clone();
-            let range_validator_ref = range_validator.as_deref();
+            let range_validator_ref = suffix_validator.as_deref();
             let meta = parse_footer_with_fetch(
                 &tail,
                 file_size,
-                |offset, length| {
-                    let cand_ref = &cand;
-                    async move {
-                        self.inner
-                            .get_range_validated(
-                                cand_ref,
-                                offset,
-                                offset + length,
-                                range_validator_ref,
-                            )
-                            .await?
-                            .ok_or_else(|| ZarrError::Io {
-                                key: cand_ref.clone(),
-                                message: "Parquet file disappeared while reading extended footer"
-                                    .into(),
-                            })
-                    }
+                |offset, length| async move {
+                    self.inner
+                        .get_range_validated(cand, offset, offset + length, range_validator_ref)
+                        .await?
+                        .ok_or_else(|| ZarrError::Io {
+                            key: cand.clone(),
+                            message: "Parquet file disappeared while reading extended footer".into(),
+                        })
                 },
-                |e| parquet_err(&cand, e),
+                |e| parquet_err(cand, e),
             )
             .await?;
 
@@ -394,7 +364,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             let entry = Arc::new(CachedFooter {
                 parq_key: cand.clone(),
                 file_size,
-                validator: range_validator,
+                validator: suffix_validator,
                 meta: Arc::new(meta),
                 rg_row_starts,
             });
@@ -404,13 +374,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                     self.footers
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(
-                            cand,
-                            CachedFooterEntry {
-                                validator: entry_validator,
-                                footer: Some(Arc::clone(&entry)),
-                            },
-                        );
+                        .insert(cand.clone(), Some(Arc::clone(&entry)));
                 }
             }
             return Ok(Some(entry));
@@ -1644,8 +1608,7 @@ mod tests {
         // Simulates an HTTP origin/proxy that emits `ETag` on `HEAD` (`probe_key`) but omits
         // `ETag` on `206 Partial Content` responses. If `ParquetRefStore` copied the `HEAD`-only
         // validator into `CachedFooter.validator`, follow-up validated range reads would fail
-        // closed with `ZarrError::SourceChanged`. Meanwhile `revalidate_refs()` must still use
-        // the `HEAD` validator to detect partition replacement.
+        // closed with `ZarrError::SourceChanged`. Revalidation discards the unversioned footer.
         struct HeadOnlyEtagStore {
             state: Mutex<(String, Vec<u8>)>,
         }

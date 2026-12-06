@@ -207,6 +207,20 @@ impl AutoRescaleCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Vec<f64>, TilerError>>,
     {
+        self.get_or_sample_at_epoch(key, source_ids, self.flights.epoch(), sample_fn).await
+    }
+
+    async fn get_or_sample_at_epoch<F, Fut>(
+        &self,
+        key: String,
+        source_ids: &[u64],
+        start_epoch: u64,
+        sample_fn: F,
+    ) -> Result<Arc<Vec<f64>>, TilerError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Vec<f64>, TilerError>>,
+    {
         if let Some(hit) = self.get_cached(&key) {
             return Ok(hit);
         }
@@ -232,6 +246,11 @@ impl AutoRescaleCache {
                     BroadcastClaim::Owner(cell) => cell,
                 };
                 let guard = self.flights.guard(key.clone(), cell);
+                // A clear before this claim detached the sample from this flight.
+                if self.flights.epoch() != start_epoch {
+                    drop(guard);
+                    return sample_fn().await.map(sort_finite_sketch);
+                }
                 return match sample_fn().await {
                     Ok(vals) => {
                         let arc = sort_finite_sketch(vals);
@@ -256,7 +275,6 @@ impl AutoRescaleCache {
 
         #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
-            let start_epoch = self.flights.epoch();
             let arc = sort_finite_sketch(sample_fn().await?);
             let mut inserted = false;
             self.flights.if_epoch(start_epoch, || {

@@ -333,7 +333,9 @@ pub async fn resolve_cog_rescale_core<S: CogBlockStore>(
         keys[i] = Some(k);
     }
 
-    let preloaded: Option<Arc<Vec<CoarseBlockSample>>> = if any_miss {
+    let cache = &tiler.auto_rescale_cache;
+    let sample_epoch = cache.flights.epoch();
+    let preloaded = if any_miss {
         let mut loaded = Vec::with_capacity(cogs.len());
         for (slot, cog) in cogs.iter().enumerate() {
             if per_cog_bands[slot].is_empty() {
@@ -359,7 +361,7 @@ pub async fn resolve_cog_rescale_core<S: CogBlockStore>(
                 loaded.push(s);
             }
         }
-        Some(Arc::new(loaded))
+        Some(loaded)
     } else {
         None
     };
@@ -376,27 +378,15 @@ pub async fn resolve_cog_rescale_core<S: CogBlockStore>(
                 let sketch = if let Some(hit) = cached_sketches[i].take() {
                     hit
                 } else {
-                    let (Some(key), Some(pre_arc)) = (keys[i].take(), preloaded.as_ref()) else {
+                    let (Some(key), Some(pre)) = (keys[i].take(), preloaded.as_ref()) else {
                         return Err(TilerError::BadRequest(
                             "internal error: missing auto-rescale key or preloaded sample".into(),
                         ));
                     };
-                    let pre = Arc::clone(pre_arc);
-                    let ch_clone = ch.clone();
-                    let cogs_vec = cogs.to_vec();
-                    let slot_vec = slot_bands.map(|s| s.to_vec());
-                    let unscale = pq.unscale;
                     let source_ids: Vec<u64> = cogs.iter().map(|c| c.source_id).collect();
-                    tiler
-                        .auto_rescale_cache
-                        .get_or_sample_from(key, &source_ids, || async move {
-                            sample_channel_from_preloaded(
-                                &ch_clone,
-                                &cogs_vec,
-                                slot_vec.as_deref(),
-                                &pre,
-                                unscale,
-                            )
+                    cache
+                        .get_or_sample_at_epoch(key, &source_ids, sample_epoch, || async {
+                            sample_channel_from_preloaded(ch, cogs, slot_bands, pre, pq.unscale)
                         })
                         .await?
                 };

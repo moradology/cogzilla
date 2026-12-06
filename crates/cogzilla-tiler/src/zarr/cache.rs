@@ -464,8 +464,7 @@ struct ZarrRefEntry {
     last_used: AtomicU64,
 }
 
-/// Bounded LRU cache of resolved Icechunk snapshot IDs for immutable tags and TTL-bounded mutable
-/// branches.
+/// Bounded LRU cache of resolved Icechunk snapshot IDs for snapshot refs and TTL-bounded tag and branch refs.
 pub struct ZarrRefCache {
     map: SyncMap<String, ZarrRefEntry>,
     clear_epoch: AtomicU64,
