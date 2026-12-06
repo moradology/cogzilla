@@ -9,7 +9,7 @@ use cogzilla_proj::{AdaptiveGridConfig, CrsModel, fill_adaptive_grid};
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
 use cogzilla_zonal::PolygonMask;
 
-use super::grid_coords::{axis_steps_1d, exact2d_pixel_scale, zarr_resample_pad};
+use super::grid_coords::{axis_steps_1d, exact2d_pixel_scale, max_axis_step, zarr_resample_pad};
 
 pub(super) fn unshifted_crs(mut crs: &CrsModel) -> &CrsModel {
     while let CrsModel::DatumShifted { inner, .. } = crs {
@@ -58,15 +58,10 @@ impl ZarrRectPlan {
     ) {
         let (max_sx, max_sy) = match self {
             Self::Separable { u_cols, v_rows, .. } => {
-                let sx = axis_steps_1d(u_cols, grid_w, ifd_w, 1.0)
-                    .into_iter()
-                    .filter(|s| s.is_finite())
-                    .fold(1.0f32, f32::max);
-                let sy = axis_steps_1d(v_rows, grid_h, ifd_h, 1.0)
-                    .into_iter()
-                    .filter(|s| s.is_finite())
-                    .fold(1.0f32, f32::max);
-                (sx, sy)
+                (
+                    max_axis_step(u_cols, grid_w, ifd_w, 1.0),
+                    max_axis_step(v_rows, grid_h, ifd_h, 1.0),
+                )
             }
             Self::Dense { u_coords, v_coords, .. } => {
                 if grid_w > 1 && grid_h > 1 {
