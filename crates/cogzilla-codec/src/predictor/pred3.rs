@@ -235,10 +235,7 @@ pub fn reconstruct_predictor3(
 
     if bands_in_tile == 1 {
         let mut slab = AlignedF32Slab::new_uninit(pixels);
-        let mut any_valid = false;
-        let mut any_nodata = false;
-        let mut min_val = f32::INFINITY;
-        let mut max_val = f32::NEG_INFINITY;
+        let mut acc = BandStatAcc::<f32>::EMPTY;
 
         #[cfg(target_arch = "x86_64")]
         let use_simd = std::is_x86_feature_detected!("avx2");
@@ -288,10 +285,10 @@ pub fn reconstruct_predictor3(
                         dst_row,
                         finite_nodata,
                         BandF32Stats {
-                            any_valid: &mut any_valid,
-                            any_nodata: &mut any_nodata,
-                            min_val: &mut min_val,
-                            max_val: &mut max_val,
+                            any_valid: &mut acc.any_valid,
+                            any_nodata: &mut acc.any_nodata,
+                            min_val: &mut acc.min,
+                            max_val: &mut acc.max,
                         },
                     );
                 }
@@ -301,17 +298,7 @@ pub fn reconstruct_predictor3(
                 let v_raw = f32::from_le_bytes([p3[x], p2[x], p1[x], p0[x]]);
                 let (v, is_nd) = check_val(v_raw, finite_nodata);
                 dst_row[x] = v;
-                if is_nd {
-                    any_nodata = true;
-                } else {
-                    any_valid = true;
-                    if v < min_val {
-                        min_val = v;
-                    }
-                    if v > max_val {
-                        max_val = v;
-                    }
-                }
+                acc.record(v, is_nd);
             }
         }
 
@@ -319,7 +306,7 @@ pub fn reconstruct_predictor3(
             data: BandData::F32(slab),
             width: tile_w,
             height: tile_h,
-            stats: finalize_stats(any_valid, any_nodata, min_val, max_val),
+            stats: acc.finalize(),
         }])
     } else if bands_in_tile == 3 {
         // Dedicated 3-band chunky satellite RGB fast path!
@@ -436,10 +423,7 @@ pub fn reconstruct_predictor3(
         let mut slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
             .map(|_| AlignedF32Slab::new_uninit(pixels))
             .collect();
-        let mut any_valid = vec![false; bands_in_tile];
-        let mut any_nodata = vec![false; bands_in_tile];
-        let mut min_val = vec![f32::INFINITY; bands_in_tile];
-        let mut max_val = vec![f32::NEG_INFINITY; bands_in_tile];
+        let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
 
         for y in 0..h {
             let row = &mut raw[y * row_bytes..(y + 1) * row_bytes];
@@ -458,17 +442,7 @@ pub fn reconstruct_predictor3(
                     let v_raw = f32::from_le_bytes([p3[idx], p2[idx], p1[idx], p0[idx]]);
                     let (v, is_nd) = check_val(v_raw, finite_nodata);
                     slabs[b][row_off + x] = v;
-                    if is_nd {
-                        any_nodata[b] = true;
-                    } else {
-                        any_valid[b] = true;
-                        if v < min_val[b] {
-                            min_val[b] = v;
-                        }
-                        if v > max_val[b] {
-                            max_val[b] = v;
-                        }
-                    }
+                    stats[b].record(v, is_nd);
                 }
             }
         }
@@ -480,7 +454,7 @@ pub fn reconstruct_predictor3(
                 data: BandData::F32(data),
                 width: tile_w,
                 height: tile_h,
-                stats: finalize_stats(any_valid[b], any_nodata[b], min_val[b], max_val[b]),
+                stats: stats[b].finalize(),
             })
             .collect())
     }
