@@ -20,6 +20,7 @@ use crate::point_batch::ZarrPointProjection;
 use crate::vector::DEFAULT_CONTOUR_MAX_SIZE;
 use crate::zarr::ctx::{ZarrExecCtx, ZarrVarCtx};
 use crate::zarr::grid_plan::build_zarr_tile_plan;
+use crate::zarr::render_encode::{sample_window_f32, sample_window_f64, zarr_meta_needs_f64};
 use crate::zarr::render::{
     ZarrBandSelection, ZarrCoordsTarget, ZarrRenderOpts, ZarrRenderSpec, configure_band_source,
     encode_zarr_npy, encode_zarr_raw_tif, make_zarr_slab_key, render_zarr_coords_with_ctx,
@@ -493,13 +494,7 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
                 .await?;
             let refs = wb.block_refs();
             let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
-            let mut pixels = Vec::with_capacity(n_pix);
-            for r in 0..ifd_h as i32 {
-                for c in 0..ifd_w as i32 {
-                    pixels.push(src.sample_checked(c, r));
-                }
-            }
-            band_planes.push(pixels);
+            band_planes.push(sample_window_f32(&src, 0, 0, ifd_w as usize, ifd_h as usize));
         }
         let mut out = serde_json::Map::with_capacity(exprs.len());
         let mut expr_opts = opts.clone();
@@ -513,10 +508,7 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
     }
 
     let mut out = serde_json::Map::with_capacity(bands.len());
-    let is_wide_f64 = sel_var.meta.dtype.needs_f64()
-        || (unscale
-            && !sel_var.meta.dtype.is_complex()
-            && sel_var.meta.scale_offset_f64().is_some());
+    let is_wide_f64 = zarr_meta_needs_f64(sel_var.meta, unscale);
     for (label, selection) in bands {
         let wb = ctx
             .var
@@ -534,12 +526,7 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
         let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, unscale, nodata, selection);
 
         let band_stat = if is_wide_f64 {
-            let mut pixels = Vec::with_capacity(n_pix);
-            for r in 0..ifd_h as i32 {
-                for c in 0..ifd_w as i32 {
-                    pixels.push(src.sample_f64_checked(c, r));
-                }
-            }
+            let pixels = sample_window_f64(&src, 0, 0, ifd_w as usize, ifd_h as usize);
             let mut f64_opts = opts.clone();
             if f64_opts.hist_dtype.is_none() {
                 f64_opts.hist_dtype = Some(HistDtype::Float64);
@@ -601,12 +588,7 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
             if let Some(val) = gpu_b1 {
                 val
             } else {
-                let mut pixels = Vec::with_capacity(n_pix);
-                for r in 0..ifd_h as i32 {
-                    for c in 0..ifd_w as i32 {
-                        pixels.push(src.sample_checked(c, r));
-                    }
-                }
+                let pixels = sample_window_f32(&src, 0, 0, ifd_w as usize, ifd_h as usize);
                 compute_f32_band_stats_with_gpu(ctx.gpu, &pixels, &sel_var.name, opts)
             }
         };

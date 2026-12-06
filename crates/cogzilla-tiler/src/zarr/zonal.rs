@@ -28,6 +28,7 @@ use crate::work::{
 };
 use crate::zarr::ctx::ZarrVarCtx;
 use crate::zarr::render::{ZarrBandSelection, configure_band_source};
+use crate::zarr::render_encode::{sample_window_f32, sample_window_f64, zarr_meta_needs_f64};
 
 #[derive(Debug, Clone, Copy)]
 pub struct ZoneChunkPixel {
@@ -451,7 +452,7 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
     let caches = ctx.caches;
     let ZarrMaskStatsRequest {
         gpu_backend,
-        stats,
+        stats: _,
         geo,
         mask,
         area_weighted,
@@ -507,9 +508,7 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
         (zone.r0 + zone.win_h) as u32,
     );
 
-    let is_wide_f64 = compiled_exprs.is_none()
-        && (var_meta.dtype.needs_f64()
-            || (unscale && !var_meta.dtype.is_complex() && var_meta.scale_offset_f64().is_some()));
+    let is_wide_f64 = compiled_exprs.is_none() && zarr_meta_needs_f64(var_meta, unscale);
     let live_planes = if compiled_exprs.is_some() { bands.len().saturating_add(1) } else { 1 };
     let base_bytes = cogzilla_raster::checked_working_bytes(&[
         win_len,
@@ -537,60 +536,24 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
                 .await?;
             let refs = wb.block_refs();
             let src = configure_band_source(&wb, &refs, var_meta.dtype, unscale, nodata, selection);
-            let mut pixels = Vec::with_capacity(win_len);
-            for r in zone.r0..zone.r0 + zone.win_h {
-                for c in zone.c0..zone.c0 + zone.win_w {
-                    pixels.push(src.sample_checked(c as i32, r as i32));
-                }
-            }
-            band_planes.push(pixels);
+            band_planes.push(sample_window_f32(&src, zone.c0, zone.r0, zone.win_w, zone.win_h));
         }
         let mut expr_opts = opts.clone();
         expr_opts.hist_dtype = Some(HistDtype::Float32);
         let mut out = serde_json::Map::with_capacity(exprs.len());
         for (i, (expr_name, prog)) in exprs.iter().enumerate() {
             let eval_pixels = crate::zarr::ops::eval_zarr_expr_plane(prog, &band_planes, win_len);
-            let stat = if let PreparedZonalGeom::Polygon {
-                area_model,
-                total_area_px,
-            } = &zone.geom
-                && let Some(gpu) = gpu_backend
-            {
-                let mut opts_eff = expr_opts.clone();
-                opts_eff.area_weighted = area_weighted;
-                if let Some(mut vals) = try_gpu_weighted_polygon_bands(
-                    gpu,
-                    &[(expr_name.as_str(), &eval_pixels)],
-                    &zone.cov,
-                    zone.win_w,
-                    zone.win_h,
-                    area_model,
-                    *total_area_px,
-                    &opts_eff,
-                ) && vals.len() == 1
-                {
-                    if let Some(st) = stats {
-                        st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    }
-                    vals.remove(0)
-                } else {
-                    resize_lease_checked(
-                        &caches.working_mem,
-                        &mut zone_lease,
-                        WorkingMemorySite::NativeZonal,
-                        with_cpu_bytes,
-                    )?;
-                    compute_typed_weighted_band_stats(
-                        &eval_pixels,
-                        &zone.weighted_params(area_weighted, expr_name, &expr_opts),
-                    )
-                }
-            } else {
-                compute_typed_weighted_band_stats(
-                    &eval_pixels,
-                    &zone.weighted_params(area_weighted, expr_name, &expr_opts),
-                )
-            };
+            let stat = compute_zonal_f32_band_stat(
+                &zone,
+                &eval_pixels,
+                expr_name,
+                &expr_opts,
+                expr_opts.hist_dtype,
+                req,
+                &caches.working_mem,
+                &mut zone_lease,
+                with_cpu_bytes,
+            )?;
             out.insert(format!("b{}", i + 1), stat);
         }
         return Ok(Value::Object(out));
@@ -614,12 +577,7 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
         let src = configure_band_source(&wb, &refs, var_meta.dtype, unscale, nodata, selection);
 
         let band_stat = if is_wide_f64 {
-            let mut pixels = Vec::with_capacity(win_len);
-            for r in zone.r0..zone.r0 + zone.win_h {
-                for c in zone.c0..zone.c0 + zone.win_w {
-                    pixels.push(src.sample_f64_checked(c as i32, r as i32));
-                }
-            }
+            let pixels = sample_window_f64(&src, zone.c0, zone.r0, zone.win_w, zone.win_h);
             let mut f64_opts = opts.clone();
             if f64_opts.hist_dtype.is_none() {
                 f64_opts.hist_dtype = Some(HistDtype::Float64);
@@ -629,67 +587,82 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
                 &zone.weighted_params(area_weighted, var_name, &f64_opts),
             )
         } else {
-            let mut pixels = Vec::with_capacity(win_len);
-            for r in zone.r0..zone.r0 + zone.win_h {
-                for c in zone.c0..zone.c0 + zone.win_w {
-                    pixels.push(src.sample_checked(c as i32, r as i32));
-                }
-            }
-            if let PreparedZonalGeom::Polygon {
-                area_model,
-                total_area_px,
-            } = &zone.geom
-                && let Some(gpu) = gpu_backend
-            {
-                let mut opts_eff = opts.clone();
-                opts_eff.area_weighted = area_weighted;
-                opts_eff.hist_dtype = opts_eff.hist_dtype.or_else(|| {
-                    Some(if selection.is_temporal() {
-                        HistDtype::Float64
-                    } else {
-                        HistDtype::for_sample_type(
-                            var_meta.dtype,
-                            unscale && src.scale_offset().is_some(),
-                        )
-                    })
-                });
-                if let Some(mut vals) = try_gpu_weighted_polygon_bands(
-                    gpu,
-                    &[(var_name, &pixels)],
-                    &zone.cov,
-                    zone.win_w,
-                    zone.win_h,
-                    area_model,
-                    *total_area_px,
-                    &opts_eff,
-                ) && vals.len() == 1
-                {
-                    if let Some(st) = stats {
-                        st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    }
-                    vals.remove(0)
+            let pixels = sample_window_f32(&src, zone.c0, zone.r0, zone.win_w, zone.win_h);
+            let gpu_hist_dtype = opts.hist_dtype.or_else(|| {
+                Some(if selection.is_temporal() {
+                    HistDtype::Float64
                 } else {
-                    resize_lease_checked(
-                        &caches.working_mem,
-                        &mut zone_lease,
-                        WorkingMemorySite::NativeZonal,
-                        with_cpu_bytes,
-                    )?;
-                    compute_typed_weighted_band_stats(
-                        &pixels,
-                        &zone.weighted_params(area_weighted, var_name, opts),
+                    HistDtype::for_sample_type(
+                        var_meta.dtype,
+                        unscale && src.scale_offset().is_some(),
                     )
-                }
-            } else {
-                compute_typed_weighted_band_stats(
-                    &pixels,
-                    &zone.weighted_params(area_weighted, var_name, opts),
-                )
-            }
+                })
+            });
+            compute_zonal_f32_band_stat(
+                &zone,
+                &pixels,
+                var_name,
+                opts,
+                gpu_hist_dtype,
+                req,
+                &caches.working_mem,
+                &mut zone_lease,
+                with_cpu_bytes,
+            )?
         };
         out.insert(label.clone(), band_stat);
     }
     Ok(Value::Object(out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_zonal_f32_band_stat(
+    zone: &PreparedZarrZone,
+    pixels: &[f32],
+    band_name: &str,
+    cpu_opts: &StatsOptions,
+    gpu_hist_dtype: Option<HistDtype>,
+    req: &ZarrMaskStatsRequest<'_>,
+    working_mem: &std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>,
+    zone_lease: &mut cogzilla_raster::WorkingMemoryLease,
+    with_cpu_bytes: Option<u64>,
+) -> Result<Value, ZarrError> {
+    if let PreparedZonalGeom::Polygon {
+        area_model,
+        total_area_px,
+    } = &zone.geom
+        && let Some(gpu) = req.gpu_backend
+    {
+        let mut opts_eff = cpu_opts.clone();
+        opts_eff.area_weighted = req.area_weighted;
+        opts_eff.hist_dtype = gpu_hist_dtype;
+        if let Some(mut vals) = try_gpu_weighted_polygon_bands(
+            gpu,
+            &[(band_name, pixels)],
+            &zone.cov,
+            zone.win_w,
+            zone.win_h,
+            area_model,
+            *total_area_px,
+            &opts_eff,
+        ) && vals.len() == 1
+        {
+            if let Some(st) = req.stats {
+                st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(vals.remove(0));
+        }
+        resize_lease_checked(
+            working_mem,
+            zone_lease,
+            WorkingMemorySite::NativeZonal,
+            with_cpu_bytes,
+        )?;
+    }
+    Ok(compute_typed_weighted_band_stats(
+        pixels,
+        &zone.weighted_params(req.area_weighted, band_name, cpu_opts),
+    ))
 }
 
 #[inline]

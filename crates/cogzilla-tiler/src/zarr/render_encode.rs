@@ -247,6 +247,48 @@ pub fn configure_band_source<'a>(
     src
 }
 
+/// Whether a Zarr variable requires `f64` sampling to preserve precision (wide dtype or unscaled
+/// non-complex CF scale/offset).
+#[inline]
+pub(crate) fn zarr_meta_needs_f64(meta: &cogzilla_zarr::ArrayMeta, unscale: bool) -> bool {
+    meta.dtype.needs_f64()
+        || (unscale && !meta.dtype.is_complex() && meta.scale_offset_f64().is_some())
+}
+
+/// Sample a `[c0..c0+w, r0..r0+h]` pixel window from `src` in row-major `f32` order.
+pub(crate) fn sample_window_f32(
+    src: &BandSource<'_>,
+    c0: usize,
+    r0: usize,
+    w: usize,
+    h: usize,
+) -> Vec<f32> {
+    let mut pixels = Vec::with_capacity(w * h);
+    for r in r0..r0 + h {
+        for c in c0..c0 + w {
+            pixels.push(src.sample_checked(c as i32, r as i32));
+        }
+    }
+    pixels
+}
+
+/// Sample a `[c0..c0+w, r0..r0+h]` pixel window from `src` in row-major `f64` order.
+pub(crate) fn sample_window_f64(
+    src: &BandSource<'_>,
+    c0: usize,
+    r0: usize,
+    w: usize,
+    h: usize,
+) -> Vec<f64> {
+    let mut pixels = Vec::with_capacity(w * h);
+    for r in r0..r0 + h {
+        for c in c0..c0 + w {
+            pixels.push(src.sample_f64_checked(c as i32, r as i32));
+        }
+    }
+    pixels
+}
+
 pub fn f32_plane_to_le_bytes(plane: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(plane.len() * 4);
     for &v in plane {
