@@ -525,20 +525,21 @@ fn backpatch_u64s(
     Ok(())
 }
 
-/// Build the `GeoKeyDirectory` `[u16; 16]` for `epsg`.
-fn build_geokey_directory(epsg: u16) -> [u16; 16] {
-    let is_geographic = cogzilla_raster::is_geographic_epsg(epsg);
-    let (model_type, crs_key): (u16, u16) = if is_geographic {
-        (2, 2048) // ModelTypeGeographic, GeographicTypeGeoKey
-    } else {
-        (1, 3072) // ModelTypeProjected, ProjectedCSTypeGeoKey
-    };
-    [
-        1, 1, 0, 3, // version 1.1.0, 3 keys
-        1024, 0, 1, model_type, // GTModelTypeGeoKey
-        1025, 0, 1, 1, // GTRasterTypeGeoKey = PixelIsArea
-        crs_key, 0, 1, epsg, // EPSG code
-    ]
+/// Write the GeoKey directory for a PixelIsArea raster.
+fn push_geokey_directory(b: &mut IfdBuilder, epsg: u16) {
+    if epsg == 4979 {
+        b.push_shorts(TAG_GEO_KEY_DIRECTORY, &[
+            1, 1, 1, 4, // GeoTIFF 1.1
+            1024, 0, 1, 2, 1025, 0, 1, 1,
+            2048, 0, 1, 4326, // horizontal WGS 84
+            4096, 0, 1, 4979, // ellipsoidal height
+        ]);
+        return;
+    }
+    let (model, key) = if cogzilla_raster::is_geographic_epsg(epsg) { (2, 2048) } else { (1, 3072) };
+    b.push_shorts(TAG_GEO_KEY_DIRECTORY, &[
+        1, 1, 0, 3, 1024, 0, 1, model, 1025, 0, 1, 1, key, 0, 1, epsg,
+    ]);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -655,7 +656,7 @@ fn build_raster_ifd(p: RasterIfdParams<'_>) -> IfdBuilder {
                 );
             }
         }
-        b.push_shorts(TAG_GEO_KEY_DIRECTORY, &build_geokey_directory(spec.epsg));
+        push_geokey_directory(&mut b, spec.epsg);
         if let Some(nodata) = spec.nodata {
             b.push_ascii(TAG_GDAL_NODATA, nodata);
         }
@@ -718,25 +719,50 @@ fn pack_1bit_mask_rows(mask: &[u8], width: usize, height: usize) -> Vec<u8> {
     out
 }
 
-/// Downsample a `src_w × src_h` per-pixel validity mask (`0` = invalid, non-zero = valid) by 2×:
-/// an overview pixel is valid iff any of its contributing 2×2 source pixels is valid.
-fn downsample_2x_mask(src: &[u8], src_w: usize, src_h: usize) -> Vec<u8> {
-    let dst_w = src_w.div_ceil(2).max(1);
-    let dst_h = src_h.div_ceil(2).max(1);
-    let mut dst = vec![0u8; dst_w * dst_h];
-    for dy in 0..dst_h {
-        let sy0 = dy * 2;
-        let sy1 = (sy0 + 1).min(src_h - 1);
-        for dx in 0..dst_w {
-            let sx0 = dx * 2;
-            let sx1 = (sx0 + 1).min(src_w - 1);
-            let any_valid = src[sy0 * src_w + sx0] != 0
-                || src[sy0 * src_w + sx1] != 0
-                || src[sy1 * src_w + sx0] != 0
-                || src[sy1 * src_w + sx1] != 0;
-            dst[dy * dst_w + dx] = u8::from(any_valid);
+/// Visit each overview pixel and its source pixels with integer overlap areas.
+fn overview_footprints(w: usize, h: usize, mut visit: impl FnMut(usize, &[(usize, u64)])) {
+    let (dw, dh) = (w.div_ceil(2), h.div_ceil(2));
+    if w.is_multiple_of(2) && h.is_multiple_of(2) {
+        for y in 0..dh {
+            for x in 0..dw {
+                let i = 2 * (y * w + x);
+                visit(y * dw + x, &[(i, 1), (i + 1, 1), (i + w, 1), (i + w + 1, 1)]);
+            }
+        }
+        return;
+    }
+
+    // Express edges in units of 1/dst source pixels. The common denominator
+    // cancels in the weighted mean, including after excluding nodata.
+    let overlaps = |i: usize, src: usize, dst: usize| {
+        let dst = dst as u64;
+        let left = i as u64 * src as u64;
+        let right = left + src as u64;
+        (left / dst..right.div_ceil(dst)).map(move |j| {
+            (j as usize, right.min((j + 1) * dst) - left.max(j * dst))
+        })
+    };
+    for y in 0..dh {
+        for x in 0..dw {
+            let mut taps = [(0, 0); 9]; // each axis can touch up to three source pixels
+            let mut count = 0;
+            for (sy, wy) in overlaps(y, h, dh) {
+                for (sx, wx) in overlaps(x, w, dw) {
+                    taps[count] = (sy * w + sx, wx * wy);
+                    count += 1;
+                }
+            }
+            visit(y * dw + x, &taps[..count]);
         }
     }
+}
+
+/// An overview mask pixel is valid if any overlapping source pixel is valid.
+fn downsample_2x_mask(src: &[u8], src_w: usize, src_h: usize) -> Vec<u8> {
+    let mut dst = vec![0; src_w.div_ceil(2) * src_h.div_ceil(2)];
+    overview_footprints(src_w, src_h, |i, taps| {
+        dst[i] = u8::from(taps.iter().any(|&(j, _)| src[j] != 0));
+    });
     dst
 }
 
@@ -1229,8 +1255,6 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
                     Downsample2xParams {
                         src_w: prev_w as usize,
                         src_h: prev_h as usize,
-                        dst_w: next_w as usize,
-                        dst_h: next_h as usize,
                         bands,
                         sample: spec.sample,
                         planar,
@@ -1723,8 +1747,6 @@ fn parse_overview_nodata(sample: GeoTiffSample, nodata: Option<&str>) -> Overvie
 struct Downsample2xParams {
     src_w: usize,
     src_h: usize,
-    dst_w: usize,
-    dst_h: usize,
     bands: usize,
     sample: GeoTiffSample,
     planar: bool,
@@ -1732,85 +1754,33 @@ struct Downsample2xParams {
     nodata: OverviewNodata,
 }
 
-/// Exact `1..=4`-sample `u64` mean in `u128`, rounding halves away from zero (matching `f64::round`).
-#[inline]
-fn mean_u64_slice(vals: &[u64]) -> u64 {
-    let cnt = vals.len() as u128;
-    let sum: u128 = vals.iter().copied().map(u128::from).sum();
-    ((sum + cnt / 2) / cnt) as u64
-}
-
-/// Exact 4-sample `u64` mean in `u128`, rounding halves away from zero (matching `f64::round`).
-#[cfg(test)]
-#[inline]
-fn mean_u64_4(vals: [u64; 4]) -> u64 {
-    mean_u64_slice(&vals)
-}
-
-/// Exact `1..=4`-sample `i64` mean in `i128`, rounding halves away from zero (matching `f64::round`).
-#[inline]
-fn mean_i64_slice(vals: &[i64]) -> i64 {
-    let cnt = vals.len() as i128;
-    let half = cnt / 2;
-    let sum: i128 = vals.iter().copied().map(i128::from).sum();
-    let rounded = if sum >= 0 {
-        (sum + half) / cnt
-    } else {
-        (sum - half) / cnt
-    };
-    rounded as i64
-}
-
-/// Exact 4-sample `i64` mean in `i128`, rounding halves away from zero (matching `f64::round`).
-#[cfg(test)]
-#[inline]
-fn mean_i64_4(vals: [i64; 4]) -> i64 {
-    mean_i64_slice(&vals)
-}
-
-/// Overflow-safe mean of `1..=4` non-NaN `f64` samples.
-#[inline]
-fn mean_f64_slice(slice: &[f64]) -> f64 {
-    if slice.is_empty() {
-        return f64::NAN;
+/// Exact integer mean rounded to nearest, with ties away from zero.
+fn integer_mean(samples: impl Iterator<Item = (i128, u64)>) -> Option<i128> {
+    let (mut sum, mut total) = (0, 0);
+    for (value, weight) in samples {
+        sum += value * i128::from(weight);
+        total += i128::from(weight);
     }
-    if slice.len() == 1 {
-        return slice[0];
+    (total > 0).then(|| (sum + sum.signum() * (total / 2)) / total)
+}
+
+fn float_mean(samples: &[(f64, u64)]) -> f64 {
+    let &[(first, _), ..] = samples else { return f64::NAN };
+    if samples.len() == 1 {
+        return first;
     }
-    let cnt = slice.len();
-    // Fast path: direct sum when it stays finite (preserves subnormals and avoids extra scaling).
-    let mut sum = 0.0f64;
-    for &v in slice {
-        sum += v;
-    }
+    let total: u64 = samples.iter().map(|&(_, w)| w).sum();
+    let sum = samples.iter().fold(0.0, |acc, &(v, w)| acc + v * w as f64);
     if sum.is_finite() {
-        return sum / (cnt as f64);
+        return sum / total as f64;
     }
-    // Preserve any constant value (including large finite values like 1e308 or f64::MAX) exactly.
-    if slice.iter().all(|&v| v == slice[0]) {
-        return slice[0];
+    if samples.iter().all(|&(v, _)| v == first) {
+        return first;
     }
-    // Overflow-safe scaled fallback: 0.25 is an exact power-of-two shift and 4 * (f64::MAX * 0.25) == f64::MAX.
-    let mut scaled_sum = 0.0f64;
-    for &v in slice {
-        scaled_sum += v * 0.25;
-    }
-    scaled_sum / ((cnt as f64) * 0.25)
-}
-
-/// NaN-skipping 4-sample `f64` mean that avoids intermediate overflow when the mean is finite.
-#[cfg(test)]
-#[inline]
-fn mean_f64_4(vals: [f64; 4]) -> f64 {
-    let mut valid = [0.0f64; 4];
-    let mut cnt = 0usize;
-    for v in vals {
-        if !v.is_nan() {
-            valid[cnt] = v;
-            cnt += 1;
-        }
-    }
-    mean_f64_slice(&valid[..cnt])
+    // Scale each weight by the same power of two to avoid intermediate overflow.
+    let scale = total.next_power_of_two() as f64;
+    samples.iter().fold(0.0, |acc, &(v, w)| acc + v * (w as f64 / scale))
+        / (total as f64 / scale)
 }
 
 /// 2x box downsample of a raw pixel buffer (`src_w × src_h` -> `dst_w × dst_h`), honoring
@@ -1823,8 +1793,6 @@ fn downsample_2x_raw(
     let Downsample2xParams {
         src_w,
         src_h,
-        dst_w,
-        dst_h,
         bands,
         sample,
         planar,
@@ -1832,240 +1800,126 @@ fn downsample_2x_raw(
         nodata,
     } = p;
     let bw = sample.byte_width();
-    let dst_samples = dst_w * dst_h * bands;
+    let dst_plane_px = src_w.div_ceil(2) * src_h.div_ceil(2);
+    let dst_samples = dst_plane_px * bands;
     let mut dst = vec![0u8; dst_samples * bw];
     let mut dst_valid = src_valid.map(|_| vec![0u8; dst_samples]);
     let src_plane_px = src_w * src_h;
-    let dst_plane_px = dst_w * dst_h;
 
-    let (src_c4, _) = src.as_chunks::<4>();
-    let (src_c8, _) = src.as_chunks::<8>();
-    let read_f64 = |idx: usize| -> f64 {
-        let off = idx * bw;
-        match sample {
-            GeoTiffSample::U8 => f64::from(src[off]),
-            GeoTiffSample::I8 => f64::from(src[off] as i8),
-            GeoTiffSample::U16 => f64::from(u16::from_le_bytes([src[off], src[off + 1]])),
-            GeoTiffSample::I16 => f64::from(i16::from_le_bytes([src[off], src[off + 1]])),
-            GeoTiffSample::U32 => f64::from(u32::from_le_bytes(src_c4[idx])),
-            GeoTiffSample::I32 => f64::from(i32::from_le_bytes(src_c4[idx])),
-            GeoTiffSample::U64 => u64::from_le_bytes(src_c8[idx]) as f64,
-            GeoTiffSample::I64 => i64::from_le_bytes(src_c8[idx]) as f64,
-            GeoTiffSample::F32 => f64::from(f32::from_le_bytes(src_c4[idx])),
-            GeoTiffSample::F64 => f64::from_le_bytes(src_c8[idx]),
-        }
+    let src_c2 = src.as_chunks::<2>().0;
+    let src_c4 = src.as_chunks::<4>().0;
+    let src_c8 = src.as_chunks::<8>().0;
+    let read_float = |i| match sample {
+        GeoTiffSample::F32 => f64::from(f32::from_le_bytes(src_c4[i])),
+        GeoTiffSample::F64 => f64::from_le_bytes(src_c8[i]),
+        _ => unreachable!(),
     };
-    let write_f64 = |dst: &mut [u8], idx: usize, v: f64| {
-        let off = idx * bw;
-        match sample {
-            GeoTiffSample::U8 => dst[off] = v.round().clamp(0.0, 255.0) as u8,
-            GeoTiffSample::I8 => dst[off] = (v.round().clamp(-128.0, 127.0) as i8) as u8,
-            GeoTiffSample::U16 => dst[off..off + 2].copy_from_slice(&(v.round().clamp(0.0, 65535.0) as u16).to_le_bytes()),
-            GeoTiffSample::I16 => dst[off..off + 2].copy_from_slice(&(v.round().clamp(-32768.0, 32767.0) as i16).to_le_bytes()),
-            GeoTiffSample::U32 => dst[off..off + 4].copy_from_slice(&(v.round().clamp(0.0, u32::MAX as f64) as u32).to_le_bytes()),
-            GeoTiffSample::I32 => dst[off..off + 4].copy_from_slice(&(v.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32).to_le_bytes()),
-            GeoTiffSample::U64 => dst[off..off + 8].copy_from_slice(&(v.round().max(0.0) as u64).to_le_bytes()),
-            GeoTiffSample::I64 => dst[off..off + 8].copy_from_slice(&(v.round() as i64).to_le_bytes()),
-            GeoTiffSample::F32 => dst[off..off + 4].copy_from_slice(&(v as f32).to_le_bytes()),
-            GeoTiffSample::F64 => dst[off..off + 8].copy_from_slice(&v.to_le_bytes()),
-        }
+    let read_int = |i: usize| match sample {
+        GeoTiffSample::U8 => i128::from(src[i]),
+        GeoTiffSample::I8 => i128::from(src[i] as i8),
+        GeoTiffSample::U16 => i128::from(u16::from_le_bytes(src_c2[i])),
+        GeoTiffSample::I16 => i128::from(i16::from_le_bytes(src_c2[i])),
+        GeoTiffSample::U32 => i128::from(u32::from_le_bytes(src_c4[i])),
+        GeoTiffSample::I32 => i128::from(i32::from_le_bytes(src_c4[i])),
+        GeoTiffSample::U64 => i128::from(u64::from_le_bytes(src_c8[i])),
+        GeoTiffSample::I64 => i128::from(i64::from_le_bytes(src_c8[i])),
+        _ => unreachable!(),
     };
-    let is_alpha_valid = |idx: usize| -> bool {
-        match sample {
-            GeoTiffSample::U64 => u64::from_le_bytes(src_c8[idx]) > 0,
-            GeoTiffSample::I64 => i64::from_le_bytes(src_c8[idx]) > 0,
-            GeoTiffSample::F64 => {
-                let v = f64::from_le_bytes(src_c8[idx]);
-                v.is_finite() && v > 0.0
-            }
-            GeoTiffSample::F32 => {
-                let v = f32::from_le_bytes(src_c4[idx]);
-                v.is_finite() && v > 0.0
-            }
-            _ => read_f64(idx) > 0.0,
-        }
+    let int_nodata = match nodata {
+        OverviewNodata::U64(v) => Some(i128::from(v)),
+        OverviewNodata::I64(v) => Some(i128::from(v)),
+        _ => None,
     };
-    let put_le = |dst: &mut [u8], idx: usize, bytes: &[u8]| {
-        let off = idx * bytes.len();
-        dst[off..off + bytes.len()].copy_from_slice(bytes);
+    let float_nodata = match nodata {
+        OverviewNodata::F64(v) => Some(v),
+        OverviewNodata::F32(v) => Some(f64::from(v)),
+        OverviewNodata::Nan => Some(f64::NAN),
+        _ => None,
     };
-    let is_signed_int = matches!(
-        sample,
-        GeoTiffSample::I8 | GeoTiffSample::I16 | GeoTiffSample::I32 | GeoTiffSample::I64
-    );
-    let idx_of = |b: usize, x: usize, y: usize| -> usize {
-        if planar {
-            b * src_plane_px + y * src_w + x
-        } else {
-            (y * src_w + x) * bands + b
-        }
+    let idx_of = |pixel, band, plane| {
+        if planar { band * plane + pixel } else { pixel * bands + band }
     };
 
-    macro_rules! reduce_int64 {
-        ($ty:ty, $nd_pat:path, $mean_fn:ident, $idxs:expr, $base_valid:expr, $dst_idx:expr) => {{
-            let nd = match nodata {
-                $nd_pat(v) => Some(v),
-                _ => None,
-            };
-            let mut valid = [0 as $ty; 4];
-            let mut cnt = 0usize;
-            for (k, i) in $idxs.into_iter().enumerate() {
-                let v = <$ty>::from_le_bytes(src_c8[i]);
-                if $base_valid[k] && nd.is_none_or(|n| v != n) {
-                    valid[cnt] = v;
-                    cnt += 1;
-                }
-            }
-            let out_val = if cnt > 0 { $mean_fn(&valid[..cnt]) } else { nd.unwrap_or(0) };
-            put_le(&mut dst, $dst_idx, &out_val.to_le_bytes());
-            cnt > 0
-        }};
-    }
-
-    macro_rules! reduce_float {
-        ($ty:ty, $chunks:expr, $nd_pat:path, $idxs:expr, $base_valid:expr, $dst_idx:expr, |$valid:ident, $cnt:ident| $mean:expr) => {{
-            let nd = match nodata {
-                $nd_pat(v) => Some(v),
-                _ => None,
-            };
-            let mut $valid = [0.0 as $ty; 4];
-            let mut $cnt = 0usize;
-            let mut any_non_nan = false;
-            for (k, i) in $idxs.into_iter().enumerate() {
-                let v = <$ty>::from_le_bytes($chunks[i]);
-                if !v.is_nan() {
-                    any_non_nan = true;
-                }
-                if $base_valid[k] && !v.is_nan() && nd.is_none_or(|n| v != n) {
-                    $valid[$cnt] = v;
-                    $cnt += 1;
-                }
-            }
-            let out_val: $ty = if $cnt > 0 {
-                $mean
-            } else {
-                match nodata {
-                    $nd_pat(v) => v,
-                    OverviewNodata::Nan => <$ty>::NAN,
-                    _ if any_non_nan => 0.0,
-                    _ => <$ty>::NAN,
-                }
-            };
-            put_le(&mut dst, $dst_idx, &out_val.to_le_bytes());
-            $cnt > 0
-        }};
-    }
-
-    for dy in 0..dst_h {
-        let sy0 = dy * 2;
-        let sy1 = (sy0 + 1).min(src_h - 1);
-        for dx in 0..dst_w {
-            let sx0 = dx * 2;
-            let sx1 = (sx0 + 1).min(src_w - 1);
-            let pixel_alpha_valid = if let Some(ab) = alpha_band {
-                [
-                    is_alpha_valid(idx_of(ab, sx0, sy0)),
-                    is_alpha_valid(idx_of(ab, sx1, sy0)),
-                    is_alpha_valid(idx_of(ab, sx0, sy1)),
-                    is_alpha_valid(idx_of(ab, sx1, sy1)),
-                ]
-            } else {
-                [true; 4]
-            };
-
-            for b in 0..bands {
-                let dst_idx = if planar {
-                    b * dst_plane_px + dy * dst_w + dx
+    overview_footprints(src_w, src_h, |pixel, taps| {
+        let mut alpha_valid = [true; 9];
+        if let Some(ab) = alpha_band {
+            for (k, &(i, _)) in taps.iter().enumerate() {
+                let idx = idx_of(i, ab, src_plane_px);
+                alpha_valid[k] = if sample.is_float() {
+                    let v = read_float(idx);
+                    v.is_finite() && v > 0.0
                 } else {
-                    (dy * dst_w + dx) * bands + b
+                    read_int(idx) > 0
                 };
-                let idxs = [
-                    idx_of(b, sx0, sy0),
-                    idx_of(b, sx1, sy0),
-                    idx_of(b, sx0, sy1),
-                    idx_of(b, sx1, sy1),
-                ];
-
-                if alpha_band == Some(b) {
-                    // Reduce mask/alpha band as a validity mask: max valid value if any
-                    // contributing sample is valid, else 0 (or invalid signed sentinel).
-                    match sample {
-                        GeoTiffSample::U64 => {
-                            let out = idxs.into_iter().map(|i| u64::from_le_bytes(src_c8[i])).filter(|&v| v > 0).max().unwrap_or(0);
-                            put_le(&mut dst, dst_idx, &out.to_le_bytes());
-                        }
-                        GeoTiffSample::I64 => {
-                            let vals = idxs.map(|i| i64::from_le_bytes(src_c8[i]));
-                            let out = vals.into_iter().filter(|&v| v > 0).max().unwrap_or_else(|| vals.into_iter().min().unwrap_or(0));
-                            put_le(&mut dst, dst_idx, &out.to_le_bytes());
-                        }
-                        GeoTiffSample::F64 => {
-                            let out = idxs.into_iter().map(|i| f64::from_le_bytes(src_c8[i])).filter(|v| v.is_finite() && *v > 0.0).fold(0.0f64, f64::max);
-                            put_le(&mut dst, dst_idx, &out.to_le_bytes());
-                        }
-                        GeoTiffSample::F32 => {
-                            let out = idxs.into_iter().map(|i| f32::from_le_bytes(src_c4[i])).filter(|v| v.is_finite() && *v > 0.0).fold(0.0f32, f32::max);
-                            put_le(&mut dst, dst_idx, &out.to_le_bytes());
-                        }
-                        _ => {
-                            let vals = idxs.map(read_f64);
-                            let out = vals
-                                .into_iter()
-                                .filter(|&v| v.is_finite() && v > 0.0)
-                                .reduce(f64::max)
-                                .unwrap_or_else(|| if is_signed_int { vals.into_iter().fold(f64::INFINITY, f64::min) } else { 0.0 });
-                            write_f64(&mut dst, dst_idx, out);
-                        }
-                    }
-                    if let Some(ref mut dv) = dst_valid {
-                        dv[dst_idx] = u8::from(pixel_alpha_valid.iter().any(|&v| v));
-                    }
-                    continue;
-                }
-
-                let base_valid = [
-                    pixel_alpha_valid[0] && src_valid.is_none_or(|m| m[idxs[0]] != 0),
-                    pixel_alpha_valid[1] && src_valid.is_none_or(|m| m[idxs[1]] != 0),
-                    pixel_alpha_valid[2] && src_valid.is_none_or(|m| m[idxs[2]] != 0),
-                    pixel_alpha_valid[3] && src_valid.is_none_or(|m| m[idxs[3]] != 0),
-                ];
-
-                let had_valid = match sample {
-                    GeoTiffSample::U64 => reduce_int64!(u64, OverviewNodata::U64, mean_u64_slice, idxs, base_valid, dst_idx),
-                    GeoTiffSample::I64 => reduce_int64!(i64, OverviewNodata::I64, mean_i64_slice, idxs, base_valid, dst_idx),
-                    GeoTiffSample::F64 => reduce_float!(f64, src_c8, OverviewNodata::F64, idxs, base_valid, dst_idx, |valid, cnt| {
-                        mean_f64_slice(&valid[..cnt])
-                    }),
-                    GeoTiffSample::F32 => reduce_float!(f32, src_c4, OverviewNodata::F32, idxs, base_valid, dst_idx, |valid, cnt| {
-                        // Match the original positive-zero accumulator, including for all -0.0 samples.
-                        let sum = valid[..cnt].iter().fold(0.0, |acc, &v| acc + f64::from(v));
-                        (sum / cnt as f64) as f32
-                    }),
-                    _ => {
-                        let nd_f64 = match nodata {
-                            OverviewNodata::U64(v) => Some(v as f64),
-                            OverviewNodata::I64(v) => Some(v as f64),
-                            _ => None,
-                        };
-                        let mut sum = 0.0f64;
-                        let mut cnt = 0usize;
-                        for (k, i) in idxs.into_iter().enumerate() {
-                            let v = read_f64(i);
-                            if base_valid[k] && !v.is_nan() && nd_f64.is_none_or(|n| v != n) {
-                                sum += v;
-                                cnt += 1;
-                            }
-                        }
-                        write_f64(&mut dst, dst_idx, if cnt > 0 { sum / (cnt as f64) } else { nd_f64.unwrap_or(0.0) });
-                        cnt > 0
-                    }
-                };
-                if let Some(ref mut dv) = dst_valid {
-                    dv[dst_idx] = u8::from(had_valid);
-                }
             }
         }
-    }
+        for b in 0..bands {
+            let dst_idx = idx_of(pixel, b, dst_plane_px);
+            let mut indices = taps.iter().map(|&(i, w)| (idx_of(i, b, src_plane_px), w));
+            let valid = indices.clone().enumerate().filter_map(|(k, (i, w))| {
+                (alpha_valid[k] && src_valid.is_none_or(|m| m[i] != 0)).then_some((i, w))
+            });
+            let is_alpha = alpha_band == Some(b);
+            let any_valid;
+            let out = &mut dst[dst_idx * bw..][..bw];
+            if sample.is_float() {
+                let value = if is_alpha {
+                    let max = indices.map(|(i, _)| read_float(i))
+                        .filter(|v| v.is_finite())
+                        .fold(0.0, f64::max);
+                    any_valid = max > 0.0;
+                    max
+                } else {
+                    let mut values = [(0.0, 0); 9];
+                    let mut count = 0;
+                    for (i, w) in valid {
+                        let v = read_float(i);
+                        if !v.is_nan() && Some(v) != float_nodata {
+                            values[count] = (v, w);
+                            count += 1;
+                        }
+                    }
+                    any_valid = count != 0;
+                    if any_valid {
+                        let mean = float_mean(&values[..count]);
+                        // Float32 averages use a positive-zero accumulator.
+                        if sample == GeoTiffSample::F32 { mean + 0.0 } else { mean }
+                    } else {
+                        float_nodata.unwrap_or_else(|| {
+                            if indices.all(|(i, _)| read_float(i).is_nan()) { f64::NAN } else { 0.0 }
+                        })
+                    }
+                };
+                if sample == GeoTiffSample::F32 {
+                    out.copy_from_slice(&(value as f32).to_le_bytes());
+                } else {
+                    out.copy_from_slice(&value.to_le_bytes());
+                }
+            } else {
+                let value = if is_alpha {
+                    // Keep the largest positive alpha, or the lowest signed invalid sentinel.
+                    let mut max = 0;
+                    let mut min = 0;
+                    for (i, _) in indices {
+                        let v = read_int(i);
+                        max = max.max(v);
+                        min = min.min(v);
+                    }
+                    any_valid = max > 0;
+                    if any_valid { max } else { min }
+                } else {
+                    let values = valid.map(|(i, w)| (read_int(i), w));
+                    let mean = integer_mean(values.filter(|&(v, _)| Some(v) != int_nodata));
+                    any_valid = mean.is_some();
+                    mean.or(int_nodata).unwrap_or(0)
+                };
+                out.copy_from_slice(&value.to_le_bytes()[..bw]);
+            }
+            if let Some(dv) = &mut dst_valid {
+                dv[dst_idx] = u8::from(any_valid);
+            }
+        }
+    });
     (dst, dst_valid)
 }
 
@@ -2479,9 +2333,9 @@ pub fn retype_f32_geotiff_with_options(
     let out_bands_us = usize::from(out_bands);
     let planar = matches!(ifd.planar_config, crate::PlanarConfig::Planar);
     let layout = if planar { GeoTiffLayout::Planar } else { GeoTiffLayout::Chunky };
-    let epsg = index
-        .geo_keys
-        .projected_cs_type
+    // Preserve user-defined codes as well when retyping an existing TIFF.
+    let epsg = index.epsg()
+        .or(index.geo_keys.projected_cs_type)
         .or(index.geo_keys.geographic_type)
         .unwrap_or(4326);
     let t = ifd.pixel_to_crs;
@@ -3809,7 +3663,7 @@ mod writer_tests {
 
         let source = (-0.0f32).to_le_bytes().repeat(4);
         let (raw, _) = downsample_2x_raw(&source, None, Downsample2xParams {
-            src_w: 2, src_h: 2, dst_w: 1, dst_h: 1, bands: 1,
+            src_w: 2, src_h: 2, bands: 1,
             sample: GeoTiffSample::F32, planar: false, alpha_band: None,
             nodata: OverviewNodata::None,
         });
@@ -4308,6 +4162,24 @@ mod writer_tests {
         let projected = GeoTiffSpec { epsg: 3857, ..spec };
         let file = write_geotiff(&projected, |buf| buf.put_slice(&pixels(&projected)));
         assert_eq!(read_ifd(&file).doubles(33550), [340.0 / 5.0, 20.0 / 3.0, 0.0]);
+    }
+
+    #[test]
+    fn wgs84_3d_antimeridian_scale_and_geokeys() {
+        let spec = GeoTiffSpec {
+            width: 20, height: 10, epsg: 4979, bbox: [170.0, -5.0, -170.0, 5.0],
+            ..planar(GeoTiffSample::F32, 1, GeoTiffPhotometric::MinIsBlack, &[])
+        };
+        let file = write_geotiff(&spec, |buf| buf.put_slice(&pixels(&spec)));
+        let ifd = read_ifd(&file);
+        assert_eq!(ifd.doubles(33550), [1.0, 1.0, 0.0]);
+        assert_eq!(ifd.doubles(33922), [0.0, 0.0, 0.0, 170.0, 5.0, 0.0]);
+        assert_eq!(ifd.shorts(34735), [
+            1, 1, 1, 4, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326, 4096, 0, 1, 4979,
+        ]);
+        assert_eq!(parse_cog(&file).unwrap().epsg(), Some(4979));
+        let retyped = super::retype_f32_geotiff(&file, SampleType::Uint16, false).unwrap();
+        assert_eq!(read_ifd(&retyped).shorts(34735), ifd.shorts(34735));
     }
 
     #[test]
@@ -5501,6 +5373,58 @@ mod cog_compressed_tests {
     }
 
     #[test]
+    fn odd_width_overview_averages_by_pixel_overlap() {
+        let spec = GeoTiffSpec {
+            width: 17, height: 16, bands: 1, sample: GeoTiffSample::F64,
+            sample_format_tag: true, layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack, extra_samples: &[], nodata: None,
+            bbox: [0.0, 0.0, 17.0, 16.0], epsg: 3857,
+        };
+        let opts = GeoTiffWriteOptions { tile_size: Some(16), overviews: true, ..Default::default() };
+        let file = try_write_geotiff_with_options(&spec, opts, |buf| {
+            for i in 0..17 * 16 {
+                buf.put_f64_le(if i % 17 == 15 { 100.0 } else { 0.0 });
+            }
+        }).unwrap();
+        let index = parse_cog(&file).unwrap();
+        let overview = &index.ifds[1];
+        assert_eq!((overview.width, overview.height), (9, 8));
+        for row in read_uncompressed_ifd_8byte_pixels(&file, overview).chunks_exact(9) {
+            assert!((f64::from_le_bytes(row[7]) - 100.0 / 17.0).abs() < 1e-9);
+            assert!((f64::from_le_bytes(row[8]) - 800.0 / 17.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn odd_overview_preserves_integer_precision_and_mask_footprint() {
+        let base = u64::MAX - 17 * 17;
+        let mut values = [base; 17 * 17];
+        values[15 * 17 + 15] = u64::MAX;
+        let source: Vec<_> = values.into_iter().flat_map(u64::to_le_bytes).collect();
+        let p = Downsample2xParams {
+            src_w: 17, src_h: 17, bands: 1, sample: GeoTiffSample::U64,
+            planar: false, alpha_band: None, nodata: OverviewNodata::None,
+        };
+        let (raw, _) = downsample_2x_raw(&source, None, p);
+        let mut mask = [0; 17 * 17];
+        mask[15 * 17 + 15] = 1;
+        let (masked, valid) = downsample_2x_raw(&source, Some(&mask), p);
+        let overview_mask = downsample_2x_mask(&mask, 17, 17);
+        assert_eq!(valid.unwrap(), overview_mask);
+        for i in 0..81 {
+            let overlap = match (i % 9, i / 9) {
+                (7, 7) => 1,
+                (8, 7) | (7, 8) => 8,
+                (8, 8) => 64,
+                _ => 0,
+            };
+            assert_eq!(u64::from_le_bytes(raw.as_chunks::<8>().0[i]), base + overlap);
+            assert_eq!(overview_mask[i], u8::from(overlap > 0));
+            assert_eq!(u64::from_le_bytes(masked.as_chunks::<8>().0[i]), if overlap > 0 { u64::MAX } else { 0 });
+        }
+    }
+
+    #[test]
     fn overviews_preserve_constant_u64_i64_and_large_f64_across_all_ifds() {
         let affine = [1.0, 0.0, 0.0, 0.0, -1.0, 64.0];
         let opts = GeoTiffWriteOptions {
@@ -5724,6 +5648,9 @@ mod cog_compressed_tests {
 
     #[test]
     fn mean_helpers_edge_cases() {
+        let mean_u64_4 = |v: [u64; 4]| integer_mean(v.map(|x| (i128::from(x), 1)).into_iter()).unwrap() as u64;
+        let mean_i64_4 = |v: [i64; 4]| integer_mean(v.map(|x| (i128::from(x), 1)).into_iter()).unwrap() as i64;
+        let mean_f64_4 = |v: [f64; 4]| float_mean(&v.into_iter().filter(|x| !x.is_nan()).map(|x| (x, 1)).collect::<Vec<_>>());
         // u64 rounding half away from zero and u64::MAX without overflow
         assert_eq!(mean_u64_4([u64::MAX; 4]), u64::MAX);
         assert_eq!(mean_u64_4([u64::MAX, u64::MAX, u64::MAX - 1, u64::MAX - 1]), u64::MAX);
