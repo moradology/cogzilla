@@ -257,39 +257,10 @@ impl OwnedCoordPlan {
                 grid_u,
                 grid_v,
             } => {
-                // Exact sub-grid evaluation when the strip aligns to the 16-cell vertical grid
-                // (e.g. 256-row strips on 4096px = 1 cell/strip, 128-row on 2048px, etc.).
-                let strip_h = y1 - y0;
-                let y0_16 = y0.checked_mul(16)?;
-                let y1_16 = y1.checked_mul(16)?;
-                if *dst_h == 0
-                    || !y0_16.is_multiple_of(*dst_h)
-                    || !y1_16.is_multiple_of(*dst_h)
-                {
-                    return None;
-                }
-                let cell0 = y0_16 / *dst_h;
-                let cell1 = y1_16 / *dst_h;
-                if cell1 != cell0 + 1 {
-                    return None;
-                }
-                let mut sub_u = [0.0f32; 289];
-                let mut sub_v = [0.0f32; 289];
-                let r0 = cell0 * 17;
-                let r1 = (cell0 + 1) * 17;
-                for j in 0..17usize {
-                    let ty = (j as f32) / 16.0;
-                    let dst_row = j * 17;
-                    for i in 0..17usize {
-                        let u0 = grid_u[r0 + i];
-                        let v0 = grid_v[r0 + i];
-                        sub_u[dst_row + i] = u0 + (grid_u[r1 + i] - u0) * ty;
-                        sub_v[dst_row + i] = v0 + (grid_v[r1 + i] - v0) * ty;
-                    }
-                }
+                let (sub_u, sub_v) = slice_grid_2d_strip(grid_u, grid_v, *dst_h, y0, y1)?;
                 Some(Self::Grid2D {
                     dst_w: *dst_w,
-                    dst_h: strip_h,
+                    dst_h: y1 - y0,
                     grid_u: sub_u,
                     grid_v: sub_v,
                 })
@@ -383,34 +354,10 @@ impl OwnedCoordPlan {
                 let mut y0 = 0usize;
                 while y0 < *dst_h {
                     let y1 = (y0 + strip_rows).min(*dst_h);
-                    let Some(y0_16) = y0.checked_mul(16) else {
+                    let Some((sub_u, sub_v)) = slice_grid_2d_strip(grid_u, grid_v, *dst_h, y0, y1)
+                    else {
                         return false;
                     };
-                    let Some(y1_16) = y1.checked_mul(16) else {
-                        return false;
-                    };
-                    if !y0_16.is_multiple_of(*dst_h) || !y1_16.is_multiple_of(*dst_h) {
-                        return false;
-                    }
-                    let cell0 = y0_16 / *dst_h;
-                    let cell1 = y1_16 / *dst_h;
-                    if cell1 != cell0 + 1 {
-                        return false;
-                    }
-                    let mut sub_u = [0.0f32; 289];
-                    let mut sub_v = [0.0f32; 289];
-                    let r0 = cell0 * 17;
-                    let r1 = (cell0 + 1) * 17;
-                    for j in 0..17usize {
-                        let ty = (j as f32) / 16.0;
-                        let dst_row = j * 17;
-                        for i in 0..17usize {
-                            let u0 = grid_u[r0 + i];
-                            let v0 = grid_v[r0 + i];
-                            sub_u[dst_row + i] = u0 + (grid_u[r1 + i] - u0) * ty;
-                            sub_v[dst_row + i] = v0 + (grid_v[r1 + i] - v0) * ty;
-                        }
-                    }
                     if !is_unit(grid_coord_scale(&sub_u, &sub_v, *dst_w, y1 - y0)) {
                         return false;
                     }
@@ -421,6 +368,42 @@ impl OwnedCoordPlan {
             _ => false,
         }
     }
+}
+
+/// Evaluate the exact 17×17 bilinear sub-grid for a `[y0..y1]` strip aligned to one cell of the
+/// 16-cell vertical `Grid2D` mesh (e.g. 256-row strips on 4096px = 1 cell/strip).
+fn slice_grid_2d_strip(
+    grid_u: &[f32; 289],
+    grid_v: &[f32; 289],
+    dst_h: usize,
+    y0: usize,
+    y1: usize,
+) -> Option<([f32; 289], [f32; 289])> {
+    let y0_16 = y0.checked_mul(16)?;
+    let y1_16 = y1.checked_mul(16)?;
+    if dst_h == 0 || !y0_16.is_multiple_of(dst_h) || !y1_16.is_multiple_of(dst_h) {
+        return None;
+    }
+    let cell0 = y0_16 / dst_h;
+    let cell1 = y1_16 / dst_h;
+    if cell1 != cell0 + 1 {
+        return None;
+    }
+    let mut sub_u = [0.0f32; 289];
+    let mut sub_v = [0.0f32; 289];
+    let r0 = cell0 * 17;
+    let r1 = (cell0 + 1) * 17;
+    for j in 0..17usize {
+        let ty = (j as f32) / 16.0;
+        let dst_row = j * 17;
+        for i in 0..17usize {
+            let u0 = grid_u[r0 + i];
+            let v0 = grid_v[r0 + i];
+            sub_u[dst_row + i] = u0 + (grid_u[r1 + i] - u0) * ty;
+            sub_v[dst_row + i] = v0 + (grid_v[r1 + i] - v0) * ty;
+        }
+    }
+    Some((sub_u, sub_v))
 }
 
 type CoordPlanSlices<'a> = (usize, usize, u32, &'a [u8], &'a [u8]);
@@ -491,16 +474,6 @@ impl OwnedCoordPlan {
             return None;
         }
         Some((sx, sy))
-    }
-
-    fn dims(&self) -> (usize, usize) {
-        match self {
-            Self::Separable1D { u, v } => (u.len(), v.len()),
-            Self::Grid2D { dst_w, dst_h, .. }
-            | Self::Exact2D { dst_w, dst_h, .. }
-            | Self::SeparableMasked { dst_w, dst_h, .. }
-            | Self::Grid2DMasked { dst_w, dst_h, .. } => (*dst_w, *dst_h),
-        }
     }
 
     fn dims_mode_slices(&self) -> Result<CoordPlanSlices<'_>, GpuError> {
@@ -862,8 +835,8 @@ impl CoalescedJob {
             | Self::ExprRgb { plan, .. }
             | Self::MultiBandF32 { plan, .. }
             | Self::ExprRgbF32 { plan, .. }
-            | Self::Speckle { plan, .. } => plan.dims(),
-            Self::Pansharpen { pan_plan, .. } => pan_plan.dims(),
+            | Self::Speckle { plan, .. } => plan.dst_dims(),
+            Self::Pansharpen { pan_plan, .. } => pan_plan.dst_dims(),
         };
         (w as u64, h as u64)
     }
@@ -872,7 +845,7 @@ impl CoalescedJob {
     /// Used to guard `wgpu::Device::limits()` before submission and cap per-batch staging size.
     pub(crate) fn estimated_staging_and_slot_bytes(&self) -> (u64, u64) {
         let plan_dims = |plan: &OwnedCoordPlan| -> (u64, u64) {
-            let (w, h) = plan.dims();
+            let (w, h) = plan.dst_dims();
             (w as u64, h as u64)
         };
         let out_bytes_for = |w: u64, h: u64, out: CoalescedOutput| -> u64 {
