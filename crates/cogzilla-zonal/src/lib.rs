@@ -120,7 +120,8 @@ pub use self::burn::{
     burn_zones_to_grid,
 };
 pub use self::coverage::{
-    COV_EPS, PIXEL_SET_EPS, PixelAreaModel, ProjectedMaskWindow, RingToPixelOpts, ZonalGeomKind,
+    COV_EPS, PIXEL_SET_EPS, PixelAreaModel, ProjectedMaskWindow, RingToPixelOpts, SegmentBoundary,
+    ZonalGeomKind,
     densify_ring_lonlat_to_pixel, densify_ring_lonlat_with, geo_point_lon_shift,
     geo_ring_lon_shifts, geom_kind_for_mask, insert_empty_geom_fields, lonlat_to_dataset_crs,
     polygon_total_area_px, polygon_union_area_px, lon_period_px, PlanarParts, project_mask_to_ifd,
@@ -128,7 +129,7 @@ pub use self::coverage::{
     rasterize_line_geodesic_lengths_m, rasterize_line_geodesic_lengths_m_with, ring_area_px,
     finite_points_bounds, ring_lon_shifts, ring_signed_area, snap_near_int, visit_densified_lonlat,
     wgs84_authalic_q, wgs84_geographic_cell_area_m2, wgs84_lonlat_segment_length_m,
-    wgs84_radii_and_cos,
+    wgs84_radii_and_cos, visit_segment_cells,
 };
 pub use self::crs::parse_coord_crs_with_epsg;
 pub use self::error::{ErrorKind, ZonalError};

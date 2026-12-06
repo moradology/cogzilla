@@ -2,6 +2,7 @@
 //! ellipsoidal area models, and geodesic ring densification.
 
 use std::cell::RefCell;
+use std::ops::Range;
 
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
@@ -874,6 +875,9 @@ pub fn rasterize_exact_coverage(
         if st.run_delta.capacity() > MAX_RETAINED_ELEMS {
             st.run_delta = Vec::new();
         }
+        if st.t_breaks.capacity() > 4096 {
+            st.t_breaks = Vec::new();
+        }
     });
 
     rasterize_lines_and_points_into(
@@ -913,30 +917,13 @@ pub fn rasterize_lines_and_points_into(
     let c0_i = c0 as i64;
     let r0_i = r0 as i64;
 
-    if !lines_px.is_empty() {
-        ZONAL_SCRATCH.with(|cell| {
-            let mut st = cell.borrow_mut();
-            let lines_only = !has_polygons;
-            for_each_clipped_line_cell_segment(
-                lines_px,
-                c0_i,
-                r0_i,
-                win_w,
-                win_h,
-                &mut st.t_breaks,
-                |idx, _ax, _ay, _bx, _by, seg_len| {
-                    if lines_only {
-                        cov[idx] += seg_len;
-                    } else {
-                        cov[idx] = (cov[idx] + seg_len).min(1.0);
-                    }
-                },
-            );
-            if st.t_breaks.capacity() > 4096 {
-                st.t_breaks = Vec::new();
-            }
-        });
-    }
+    for_each_clipped_line_cell_segment(lines_px, c0, r0, win_w, win_h, |idx, a, b| {
+        let length = (b.0 - a.0).hypot(b.1 - a.1);
+        cov[idx] += length;
+        if has_polygons {
+            cov[idx] = cov[idx].min(1.0);
+        }
+    });
 
     // Point / MultiPoint: weight 1.0 per point at its containing pixel.
     // A point lying directly on the right (`px == c0 + win_w`) or bottom (`py == r0 + win_h`)
@@ -968,79 +955,24 @@ pub fn rasterize_lines_and_points_into(
     }
 }
 
-/// Split each polyline segment against integer grid lines inside `[c0..c0+win_w) × [r0..r0+win_h)`
-/// and invoke `visit(cell_idx, ax, ay, bx, by, seg_len_px)` for every sub-segment inside the window.
+/// Visit the positive-length spans of a polyline with their window-local cell indices.
 fn for_each_clipped_line_cell_segment(
     lines_px: &[Vec<(f64, f64)>],
-    c0_i: i64,
-    r0_i: i64,
+    c0: usize,
+    r0: usize,
     win_w: usize,
     win_h: usize,
-    t_breaks: &mut Vec<f64>,
-    mut visit: impl FnMut(usize, f64, f64, f64, f64, f64),
+    mut visit: impl FnMut(usize, (f64, f64), (f64, f64)),
 ) {
-    let c1_i = c0_i + win_w as i64;
-    let r1_i = r0_i + win_h as i64;
     for line in lines_px {
         for seg in line.windows(2) {
-            let (x0, y0) = seg[0];
-            let (x1, y1) = seg[1];
-            if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-                continue;
-            }
-            let dx = x1 - x0;
-            let dy = y1 - y0;
-            let len = dx.hypot(dy);
-            if len <= 1e-15 {
-                continue;
-            }
-            t_breaks.clear();
-            t_breaks.push(0.0);
-            t_breaks.push(1.0);
-            if dx != 0.0 {
-                let lo = x0.min(x1).ceil() as i64;
-                let hi = x0.max(x1).floor() as i64;
-                for cx in lo.max(c0_i)..=hi.min(c1_i) {
-                    let t = (cx as f64 - x0) / dx;
-                    if t > 0.0 && t < 1.0 {
-                        t_breaks.push(t);
-                    }
-                }
-            }
-            if dy != 0.0 {
-                let lo = y0.min(y1).ceil() as i64;
-                let hi = y0.max(y1).floor() as i64;
-                for ry in lo.max(r0_i)..=hi.min(r1_i) {
-                    let t = (ry as f64 - y0) / dy;
-                    if t > 0.0 && t < 1.0 {
-                        t_breaks.push(t);
-                    }
-                }
-            }
-            t_breaks.sort_unstable_by(|a, b| a.total_cmp(b));
-            for k in 0..t_breaks.len() - 1 {
-                let ta = t_breaks[k];
-                let tb = t_breaks[k + 1];
-                if tb - ta <= 1e-15 {
-                    continue;
-                }
-                let mid_t = 0.5 * (ta + tb);
-                let mx = x0 + mid_t * dx;
-                let my = y0 + mid_t * dy;
-                let c = mx.floor() as i64;
-                let r = my.floor() as i64;
-                if c >= c0_i && c < c1_i && r >= r0_i && r < r1_i {
-                    let idx = (r - r0_i) as usize * win_w + (c - c0_i) as usize;
-                    visit(
-                        idx,
-                        x0 + ta * dx,
-                        y0 + ta * dy,
-                        x0 + tb * dx,
-                        y0 + tb * dy,
-                        (tb - ta) * len,
-                    );
-                }
-            }
+            visit_segment_cells(
+                (c0..c0 + win_w, r0..r0 + win_h),
+                seg[0],
+                seg[1],
+                SegmentBoundary::PositiveLength,
+                |col, row, a, b| visit((row - r0) * win_w + (col - c0), a, b),
+            );
         }
     }
 }
@@ -1066,16 +998,14 @@ where
     if win_w == 0 || win_h == 0 || lines_px.is_empty() {
         return Ok(len_m);
     }
-    let mut t_breaks: Vec<f64> = Vec::with_capacity(64);
     let mut err: Option<ZonalError> = None;
     for_each_clipped_line_cell_segment(
         lines_px,
-        c0 as i64,
-        r0 as i64,
+        c0,
+        r0,
         win_w,
         win_h,
-        &mut t_breaks,
-        |idx, ax, ay, bx, by, _seg_len| {
+        |idx, (ax, ay), (bx, by)| {
             if err.is_some() {
                 return;
             }
@@ -1764,15 +1694,13 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
     }
 
     #[inline]
-    pub(crate) fn segment(&mut self, (x0, y0): (f64, f64), (x1, y1): (f64, f64)) {
-        traverse_segment_dda(
-            x0,
-            y0,
-            x1,
-            y1,
-            self.window.width,
-            self.window.height,
-            &mut self.emit,
+    pub(crate) fn segment(&mut self, from: (f64, f64), to: (f64, f64)) {
+        visit_segment_cells(
+            (0..self.window.width, 0..self.window.height),
+            from,
+            to,
+            SegmentBoundary::FloorEndpoints,
+            |col, row, _, _| (self.emit)(col, row),
         );
     }
 
@@ -2073,113 +2001,163 @@ impl PolygonMask {
     }
 }
 
-/// Liang-Barsky clip + Amanatides-Woo DDA supercover grid traversal over `[0..width, 0..height)`.
-pub(crate) fn traverse_segment_dda(
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-    width: usize,
-    height: usize,
-    emit: &mut impl FnMut(usize, usize),
+/// Which cells own contacts at grid boundaries during a segment traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentBoundary {
+    /// Emit only positive-length spans. Grid-aligned spans belong to their floor cell.
+    PositiveLength,
+    /// Also emit the floor cells of both clipped endpoints. The zonal burner assigns
+    /// contacts along the outer right and bottom boundaries to the last column and row.
+    FloorEndpoints,
+    /// Tiler all-touched burn. Within one row or column both endpoint floors count.
+    /// Otherwise the smaller-x endpoint and interior grid corners own their floor cell,
+    /// and a cell touched only at the larger-x endpoint is excluded.
+    AllTouched,
+}
+
+// Pin each cut to its window edge before walking the cells.
+fn clip_axis(
+    bounds: &Range<usize>,
+    (a, p): (&mut f64, &mut f64),
+    (b, q): (&mut f64, &mut f64),
+    intersect: impl Fn(f64) -> f64,
+) -> bool {
+    let (lo, hi) = (bounds.start as f64, bounds.end as f64);
+    if a.max(*b) < lo || a.min(*b) > hi {
+        return false;
+    }
+    let (min, max) = (p.min(*q), p.max(*q));
+    for (v, other) in [(a, p), (b, q)] {
+        if *v < lo || *v > hi {
+            *v = v.clamp(lo, hi);
+            *other = intersect(*v).clamp(min, max);
+        }
+    }
+    true
+}
+
+/// Walk a segment through the given column and row ranges in input order.
+/// The callback receives absolute pixel indices and entry and exit points in the
+/// input pixel coordinate system. A point-only contact has equal entry and exit.
+/// Empty windows, non-finite coordinates and segments outside the window emit nothing.
+pub fn visit_segment_cells(
+    (cols, rows): (Range<usize>, Range<usize>),
+    mut from: (f64, f64),
+    mut to: (f64, f64),
+    boundary: SegmentBoundary,
+    mut emit: impl FnMut(usize, usize, (f64, f64), (f64, f64)),
 ) {
-    if width == 0 || height == 0 || !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+    if cols.is_empty()
+        || rows.is_empty()
+        || ![from.0, from.1, to.0, to.1].into_iter().all(f64::is_finite)
+    {
         return;
     }
-    let wf = width as f64;
-    let hf = height as f64;
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let mut t0 = 0.0_f64;
-    let mut t1 = 1.0_f64;
-    for (p, q) in [(-dx, x0), (dx, wf - x0), (-dy, y0), (dy, hf - y0)] {
-        if p.abs() < 1e-15 {
-            if q < 0.0 {
-                return;
-            }
-        } else {
-            let r = q / p;
-            if p < 0.0 {
-                if r > t1 {
-                    return;
-                }
-                if r > t0 {
-                    t0 = r;
-                }
-            } else {
-                if r < t0 {
-                    return;
-                }
-                if r < t1 {
-                    t1 = r;
-                }
-            }
-        }
-    }
-    let sx = (x0 + t0 * dx).clamp(0.0, wf);
-    let sy = (y0 + t0 * dy).clamp(0.0, hf);
-    let ex = (if t1 == 1.0 { x1 } else { x0 + t1 * dx }).clamp(0.0, wf);
-    let ey = (if t1 == 1.0 { y1 } else { y0 + t1 * dy }).clamp(0.0, hf);
-    let mut ix = (sx.floor() as isize).clamp(0, width as isize - 1);
-    let mut iy = (sy.floor() as isize).clamp(0, height as isize - 1);
-    let end_x = (ex.floor() as isize).clamp(0, width as isize - 1);
-    let end_y = (ey.floor() as isize).clamp(0, height as isize - 1);
-    emit(ix as usize, iy as usize);
+    let single_strip = from.0.floor() == to.0.floor() || from.1.floor() == to.1.floor();
+    let increasing_x = from.0 <= to.0;
+    let descending = increasing_x != (from.1 <= to.1);
 
-    let sdx = ex - sx;
-    let sdy = ey - sy;
-    let step_x: isize = match end_x.cmp(&ix) {
-        std::cmp::Ordering::Greater => 1,
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
+    // Keep the same line equation for clipping and for grid crossings. Deriving a
+    // new slope from rounded clip points can move an exact corner into a side cell.
+    // Scale the axes independently by powers of two to keep the determinant finite.
+    let axis_scale = |a: f64, b: f64| {
+        let magnitude = a.abs().max(b.abs()).max(1.0);
+        f64::from_bits(magnitude.to_bits() & f64::INFINITY.to_bits())
     };
-    let step_y: isize = match end_y.cmp(&iy) {
-        std::cmp::Ordering::Greater => 1,
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-    };
-    let mut t_max_x = if step_x > 0 {
-        ((ix + 1) as f64 - sx) / sdx
-    } else if step_x < 0 {
-        (ix as f64 - sx) / sdx
+    let sx = axis_scale(from.0, to.0);
+    let sy = axis_scale(from.1, to.1);
+    let dx = to.0 / sx - from.0 / sx;
+    let dy = to.1 / sy - from.1 / sy;
+    let near = if from.0.abs().max(from.1.abs()) <= to.0.abs().max(to.1.abs()) {
+        from
     } else {
-        f64::INFINITY
+        to
     };
-    let mut t_max_y = if step_y > 0 {
-        ((iy + 1) as f64 - sy) / sdy
-    } else if step_y < 0 {
-        (iy as f64 - sy) / sdy
-    } else {
-        f64::INFINITY
+    // Anchor at a nearby endpoint coordinate where possible, so subpixel offsets
+    // survive translation on large grids. Otherwise evaluate from the grid origin.
+    let origin = |p: f64, bounds: &Range<usize>| {
+        if (bounds.start as f64..=bounds.end as f64).contains(&p) { p } else { 0.0 }
     };
-    let t_delta_x = if step_x != 0 {
-        (1.0 / sdx).abs()
-    } else {
-        f64::INFINITY
+    let x0 = origin(near.0, &cols) / sx;
+    let y0 = origin(near.1, &rows) / sy;
+    // Compensate the rounded product when testing which side of an exact corner we cross.
+    let cross = |x: f64, y: f64| {
+        let product = dy * x;
+        dx.mul_add(y, -product) - dy.mul_add(x, -product)
     };
-    let t_delta_y = if step_y != 0 {
-        (1.0 / sdy).abs()
-    } else {
-        f64::INFINITY
+    let offset = cross(near.0 / sx - x0, near.1 / sy - y0);
+    let y_at = |x| (y0 + dy.mul_add(x / sx - x0, offset) / dx) * sy;
+    let x_at = |y| (x0 + dx.mul_add(y / sy - y0, -offset) / dy) * sx;
+
+    if !clip_axis(&cols, (&mut from.0, &mut from.1), (&mut to.0, &mut to.1), y_at)
+        || !clip_axis(&rows, (&mut from.1, &mut from.0), (&mut to.1, &mut to.0), x_at)
+    {
+        return;
+    }
+
+    let cell = |(x, y): (f64, f64)| {
+        let (col, row) = (x as usize, y as usize);
+        if boundary == SegmentBoundary::FloorEndpoints {
+            (col.min(cols.end - 1), row.min(rows.end - 1))
+        } else {
+            (col, row)
+        }
     };
-    while ix != end_x || iy != end_y {
-        // A negative step at an integer endpoint would cross *out* of its floor cell.
-        // Disable each finished axis, including when roundoff puts its next crossing below 1.
-        let tx = if ix == end_x { f64::INFINITY } else { t_max_x };
-        let ty = if iy == end_y { f64::INFINITY } else { t_max_y };
-        if tx.min(ty) >= 1.0 {
-            emit(end_x as usize, end_y as usize);
+    let (mut col, mut row) = cell(from);
+    let (end_col, end_row) = cell(to);
+    let left = if increasing_x { from } else { to };
+    let mut entry = from;
+    loop {
+        // Compare the next vertical and horizontal grid crossings on the line.
+        // Each step advances at least one index toward the clipped endpoint.
+        let x = (col + usize::from(col < end_col)) as f64;
+        let y = (row + usize::from(row < end_row)) as f64;
+        let done = col == end_col && row == end_row;
+        let (step_x, step_y) = if col == end_col {
+            (false, !done)
+        } else if row == end_row {
+            (true, false)
+        } else {
+            let side = cross(x / sx - x0, y / sy - y0) - offset;
+            let side = if descending { -side } else { side };
+            (side >= 0.0, side <= 0.0)
+        };
+        let exit = if done || (step_x && x == to.0) || (step_y && y == to.1) {
+            to
+        } else if (step_x && x == from.0) || (step_y && y == from.1) {
+            from
+        } else if step_x && step_y {
+            (x, y)
+        } else if step_x {
+            (x, y_at(x))
+        } else {
+            (x_at(y), y)
+        };
+        let owns_contact = match boundary {
+            SegmentBoundary::PositiveLength => false,
+            SegmentBoundary::FloorEndpoints => true,
+            SegmentBoundary::AllTouched => single_strip || (from != to && entry == left),
+        };
+        if (entry != exit || owns_contact) && cols.contains(&col) && rows.contains(&row) {
+            emit(col, row, entry, exit);
+        }
+        if done {
             break;
         }
-        if tx <= ty {
-            ix += step_x;
-            t_max_x += t_delta_x;
+        if boundary == SegmentBoundary::AllTouched && step_x && step_y && descending {
+            // At a descending corner the floor cell is neither adjacent positive span.
+            let (cx, cy) = cell(exit);
+            if cols.contains(&cx) && rows.contains(&cy) {
+                emit(cx, cy, exit, exit);
+            }
         }
-        if ty <= tx {
-            iy += step_y;
-            t_max_y += t_delta_y;
+        if step_x {
+            col = if col < end_col { col + 1 } else { col - 1 };
         }
-        emit(ix as usize, iy as usize);
+        if step_y {
+            row = if row < end_row { row + 1 } else { row - 1 };
+        }
+        entry = exit;
     }
 }
 
@@ -2196,9 +2174,46 @@ mod tests {
     fn dda_stops_at_floor_cell_of_terminal_corner_in_both_directions() {
         for (a, b) in [((0.5, 3.5), (2.0, 2.0)), ((2.0, 2.0), (0.5, 3.5))] {
             let mut cells = Vec::new();
-            traverse_segment_dda(a.0, a.1, b.0, b.1, 5, 5, &mut |x, y| cells.push((x, y)));
+            TouchedRasterizer::new(RasterWindow::full(5, 5), TouchedPolicy::Burn, |x, y| {
+                cells.push((x, y));
+            })
+            .segment(a, b);
             cells.sort_unstable();
             assert_eq!(cells, [(0, 3), (1, 2), (2, 2)]);
+        }
+    }
+
+    #[test]
+    fn far_line_endpoints_preserve_whole_pixel_lengths() {
+        let a = (0.0, 0.5);
+        let b = (2.0_f64.powi(50), 0.5);
+        for line in [vec![a, b], vec![b, a]] {
+            assert_eq!(rasterize_exact_coverage(&[], &[line], &[], 0, 0, 4, 1), [1.0; 4]);
+        }
+    }
+
+    #[test]
+    fn clipping_keeps_exact_diagonal_on_grid_corners() {
+        let line = vec![(-2.0, -2.0), (2.5, 2.5)];
+        let cov = rasterize_exact_coverage(&[], &[line], &[], 0, 0, 2, 2);
+        assert_eq!(cov, [2.0_f64.sqrt(), 0.0, 0.0, 2.0_f64.sqrt()]);
+    }
+
+    #[test]
+    fn short_crossing_emits_ordered_spans_in_offset_window() {
+        let a = (10.0_f64.next_down(), 7.5);
+        let b = (10.0_f64.next_up(), 7.5);
+        let edge = (10.0, 7.5);
+        for (from, to, first, last) in [(a, b, 9, 10), (b, a, 10, 9)] {
+            let mut spans = Vec::new();
+            visit_segment_cells(
+                (9..11, 7..8),
+                from,
+                to,
+                SegmentBoundary::PositiveLength,
+                |col, row, entry, exit| spans.push((col, row, entry, exit)),
+            );
+            assert_eq!(spans, [(first, 7, from, edge), (last, 7, edge, to)]);
         }
     }
 
