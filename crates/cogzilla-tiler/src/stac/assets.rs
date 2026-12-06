@@ -12,9 +12,8 @@ use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::ortho::{OrthoOptions, cog_tms_zoom_range_with_ortho, cog_wgs84_bounds_with_ortho};
 use crate::stac::item::{
-    AssetFormat, EpochAssetSelection, EpochToken, MAX_STAC_EXPR_SLOTS, MultiEpochPlan,
-    StacAssetMeta, StacItem, StacZarrSlotOpts, rewrite_stac_expr,
-    scan_and_rewrite_multi_epoch_expr, select_stac_asset_names,
+    AssetFormat, EpochAssetSelection, MultiEpochPlan, StacAssetMeta, StacItem, StacZarrSlotOpts,
+    bind_multi_epoch_slots, rewrite_stac_expr, select_stac_asset_names,
 };
 use crate::stac::ZarrByteStore;
 #[cfg(feature = "zarr")]
@@ -602,231 +601,22 @@ pub fn finalize_multi_epoch_expr<S: ByteStore>(
     expr_raw: Option<&str>,
     asset_as_band: bool,
 ) -> Result<FinalizedMultiEpochExpr<S>, TilerError> {
-    if assets.len() != plan.selections.len() {
-        return Err(TilerError::BadRequest("multi-epoch asset count mismatch".into()));
+    let band_counts: Vec<u16> = assets.iter().map(StacRasterAsset::band_count).collect();
+    let bound = bind_multi_epoch_slots(items, plan, &band_counts, expr_raw, asset_as_band)?;
+    if bound.picked.iter().all(|b| b.as_slice() == [1]) {
+        return Ok((assets, None, bound.rewritten_expr, bound.slot_descriptions));
     }
-    let mut picked: Vec<Vec<u16>> = Vec::with_capacity(assets.len());
-    for (sel, asset) in plan.selections.iter().zip(&assets) {
-        let nb = asset.band_count();
-        let bands = match &sel.explicit_bidx {
-            Some(b) => {
-                if let Some(&bad_b) = b.iter().find(|&&v| v == 0 || v > nb) {
-                    return Err(TilerError::BadRequest(format!(
-                        "band {bad_b} out of range for 't{}:{}' (dataset has {nb} bands)",
-                        sel.epoch_1based, sel.asset_name
-                    )));
-                }
-                b.clone()
-            }
-            None if asset_as_band => {
-                if nb != 1 {
-                    return Err(TilerError::BadRequest(format!(
-                        "Can't use `asset_as_band` for multibands asset ('t{}:{}' gives {nb} bands)",
-                        sel.epoch_1based, sel.asset_name
-                    )));
-                }
-                vec![1]
-            }
-            None => (1..=nb).collect(),
-        };
-        picked.push(bands);
-    }
-
-    let total_slots: usize = picked.iter().map(Vec::len).sum();
-    if total_slots > MAX_STAC_EXPR_SLOTS {
-        return Err(TilerError::BadRequest(format!(
-            "{total_slots} bands across STAC epochs exceed maximum {MAX_STAC_EXPR_SLOTS} slots; select fewer assets or use |bidx="
-        )));
-    }
-    if expr_raw.is_none() && total_slots > 15 {
-        return Err(TilerError::BadRequest(format!(
-            "{total_slots} bands across STAC epochs exceed the 15 output bands allowed without 'expression'"
-        )));
-    }
-
-    let mut at = 0usize;
-    let offsets: Vec<usize> = picked
-        .iter()
-        .map(|b| {
-            let off = at;
-            at += b.len();
-            off
-        })
-        .collect();
-
-    let mut slot_descriptions = Vec::with_capacity(total_slots);
-    for (sel, bands) in plan.selections.iter().zip(&picked) {
-        for &b in bands {
-            if asset_as_band {
-                slot_descriptions.push(format!("t{}:{}", sel.epoch_1based, sel.asset_name));
-            } else {
-                slot_descriptions.push(format!("t{}:{}_b{b}", sel.epoch_1based, sel.asset_name));
-            }
-        }
-    }
-
-    let rewritten_expr = if let Some(expr) = expr_raw {
-        let (rw, _) = scan_and_rewrite_multi_epoch_expr(expr, items, |tok| match tok {
-            EpochToken::Asset { epoch, asset, band } => {
-                let idx = plan
-                    .selections
-                    .iter()
-                    .position(|s| s.epoch_1based == *epoch && s.asset_name == *asset)
-                    .ok_or_else(|| {
-                        TilerError::BadRequest(format!("asset 't{epoch}_{asset}' not in selections"))
-                    })?;
-                let k = band.unwrap_or(1);
-                let pos = picked[idx]
-                    .iter()
-                    .position(|&b| usize::from(b) == k)
-                    .ok_or_else(|| {
-                        TilerError::BadRequest(format!(
-                            "band {k} of 't{epoch}:{asset}' is out of range or not read"
-                        ))
-                    })?;
-                Ok(offsets[idx] + pos + 1)
-            }
-            EpochToken::Positional { epoch, band } => {
-                let mut epoch_slots = Vec::new();
-                for (idx, s) in plan.selections.iter().enumerate() {
-                    if s.epoch_1based == *epoch {
-                        for pos in 0..picked[idx].len() {
-                            epoch_slots.push(offsets[idx] + pos + 1);
-                        }
-                    }
-                }
-                epoch_slots.get(band - 1).copied().ok_or_else(|| {
-                    TilerError::BadRequest(format!(
-                        "band t{epoch}_b{band} out of range (epoch t{epoch} has {} bands)",
-                        epoch_slots.len()
-                    ))
-                })
-            }
-        })?;
-        Some(rw)
-    } else {
-        None
-    };
-
-    if picked.iter().all(|b| b.as_slice() == [1]) {
-        return Ok((assets, None, rewritten_expr, slot_descriptions));
-    }
+    let total_slots: usize = bound.picked.iter().map(Vec::len).sum();
     let mut expanded_assets = Vec::with_capacity(total_slots);
     let mut slot_bands = Vec::with_capacity(total_slots);
-    for (asset, bands) in assets.into_iter().zip(picked) {
+    for (asset, bands) in assets.into_iter().zip(bound.picked) {
         for b in bands {
             expanded_assets.push(asset.clone());
             slot_bands.push(b);
         }
     }
-    Ok((expanded_assets, Some(slot_bands), rewritten_expr, slot_descriptions))
+    Ok((expanded_assets, Some(slot_bands), bound.rewritten_expr, bound.slot_descriptions))
 }
 
 #[cfg(test)]
-mod rpb_cache_tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use bytes::Bytes;
-    use cogzilla_io::{ByteStore, IoError, MemoryByteStore, RangeResponse};
-
-    use super::*;
-
-    #[derive(Clone)]
-    struct CountingStore {
-        inner: MemoryByteStore,
-        get_bytes_calls: Arc<AtomicUsize>,
-    }
-
-    impl ByteStore for CountingStore {
-        async fn get_range(
-            &self,
-            uri: &str,
-            offset: u64,
-            length: u64,
-        ) -> Result<RangeResponse, IoError> {
-            self.inner.get_range(uri, offset, length).await
-        }
-
-        async fn get_suffix(
-            &self,
-            uri: &str,
-            suffix_len: u64,
-        ) -> Result<Option<RangeResponse>, IoError> {
-            self.inner.get_suffix(uri, suffix_len).await
-        }
-
-        async fn get_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
-            self.inner.get_size(uri).await
-        }
-
-        async fn get_bytes_capped(&self, uri: &str, max_bytes: usize) -> Result<Bytes, IoError> {
-            self.get_bytes_calls.fetch_add(1, Ordering::Relaxed);
-            self.inner.get_bytes_capped(uri, max_bytes).await
-        }
-    }
-
-    impl CogBlockStore for CountingStore {}
-
-    const SAMPLE_RPB: &str = r#"
-satId = "WV02";
-SpecId = "RPC00B";
-BEGIN_GROUP = IMAGE
-    errBias = 1.2;
-    errRand = 0.4;
-    lineOffset = 500.0;
-    sampOffset = 500.0;
-    latOffset = 37.75;
-    longOffset = -122.25;
-    heightOffset = 100.0;
-    lineScale = 500.0;
-    sampScale = 500.0;
-    latScale = 0.05;
-    longScale = 0.05;
-    heightScale = 500.0;
-    lineNumCoef = (0, 0, -1, 0.02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    lineDenCoef = (1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    sampNumCoef = (0, 1, 0, 0.05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    sampDenCoef = (1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-END_GROUP = IMAGE
-END;
-"#;
-
-    #[tokio::test]
-    async fn rpb_sidecar_cache_avoids_repeat_fetches_and_clears_cleanly() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let inner = MemoryByteStore::new();
-        let href = "mem://scene/item.RPB";
-        inner.insert(href, SAMPLE_RPB.as_bytes());
-        let store = CountingStore {
-            inner,
-            get_bytes_calls: Arc::clone(&calls),
-        };
-        let ctx = TilerContext::new(store, 1024 * 1024);
-
-        let first = load_rpb_sidecar_cached(&ctx, href)
-            .await
-            .expect("valid RPB sidecar");
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert_eq!(ctx.catalog_caches.rpb_cache.len(), 1);
-
-        // Repeat requests hit rpb_cache with zero additional store fetches.
-        for _ in 0..5 {
-            let hit = load_rpb_sidecar_cached(&ctx, href)
-                .await
-                .expect("cached RPB sidecar");
-            assert!(Arc::ptr_eq(&first, &hit));
-        }
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-
-        // Clearing catalog_caches evicts the cached RPB and forces a fresh fetch.
-        ctx.catalog_caches.clear();
-        assert!(ctx.catalog_caches.rpb_cache.is_empty());
-
-        let reloaded = load_rpb_sidecar_cached(&ctx, href)
-            .await
-            .expect("reloaded RPB sidecar");
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-        assert_eq!(*first, *reloaded);
-    }
-}
+mod rpb_cache_tests;

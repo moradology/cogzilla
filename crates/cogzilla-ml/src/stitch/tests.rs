@@ -1,0 +1,677 @@
+use super::*;
+
+#[test]
+fn hann_window_is_strictly_positive_and_partition_of_unity_at_half_stride() {
+    let n = 64usize;
+    for i in 0..n {
+        let w = hann_weight_1d(i, n);
+        assert!(w > 0.0 && w <= 1.0, "w({i})={w} must be strictly positive");
+    }
+    for i in 0..(n / 2) {
+        let sum = hann_weight_1d(i, n) + hann_weight_1d(i + n / 2, n);
+        assert!((sum - 1.0).abs() < 1e-12, "sum={sum} != 1.0 at i={i}");
+    }
+}
+
+#[test]
+fn hann_stitch_reconstructs_linear_ramp_across_borders_and_nodata() {
+    // 48x48 mosaic tiled with 32x32 patches at stride 16 (2x2 overlapping grid)
+    // plus partial nodata mask on one overlapping patch.
+    let mut patches = Vec::new();
+    for py in [0u32, 16u32] {
+        for px in [0u32, 16u32] {
+            let mut data = Vec::with_capacity(32 * 32);
+            let mut mask = vec![1u8; 32 * 32];
+            for y in 0..32u32 {
+                for x in 0..32u32 {
+                    let gx = (px + x) as f32;
+                    let gy = (py + y) as f32;
+                    let ramp = 2.0 * gx + 3.0 * gy + 10.0;
+                    // Inject NaN + nodata on one patch's overlap corner to verify no dilution.
+                    if px == 16 && py == 16 && x < 4 && y < 4 {
+                        data.push(f32::NAN);
+                        mask[(y * 32 + x) as usize] = 0;
+                    } else {
+                        data.push(ramp);
+                    }
+                }
+            }
+            patches.push(StitchPatch {
+                patch_id: format!("p_{px}_{py}"),
+                epsg: 32610,
+                affine: [10.0, 0.0, 500_000.0 + f64::from(px) * 10.0, 0.0, -10.0, 4_200_000.0 - f64::from(py) * 10.0],
+                width: 32,
+                height: 32,
+                channels: 1,
+                data,
+                exact_i64: None,
+                valid_mask: Some(mask),
+            });
+        }
+    }
+
+    let (grid, w, h, c, _, _) = stitch_to_f32_grid(&patches, BlendMode::Hann, f32::NAN).unwrap();
+    assert_eq!((w, h, c), (48, 48, 1));
+    let mut max_err = 0.0f32;
+    for y in 0..48u32 {
+        for x in 0..48u32 {
+            let expected = 2.0 * (x as f32) + 3.0 * (y as f32) + 10.0;
+            let got = grid[(y * 48 + x) as usize];
+            assert!(got.is_finite(), "pixel ({x},{y}) must be finite");
+            max_err = max_err.max((got - expected).abs());
+        }
+    }
+    assert!(max_err < 1e-6, "max_abs_err={max_err} >= 1e-6");
+}
+
+#[test]
+fn hann_strips_sharing_one_weight_buffer_match_the_full_grid_blend() {
+    // Overlapping patches 8 and 10 px wide alternate within every 2-row strip, and the
+    // lower pair lies outside the top strips, so the one weight buffer is refilled per
+    // width and carried from strip to strip.
+    let patch = |i: usize, (px, py): (u32, u32), (w, h): (u32, u32)| StitchPatch {
+        patch_id: format!("p{i}"),
+        epsg: 32610,
+        affine: [10.0, 0.0, f64::from(px) * 10.0, 0.0, -10.0, -f64::from(py) * 10.0],
+        width: w,
+        height: h,
+        channels: 1,
+        data: (0..w * h).map(|k| (i * 100) as f32 + (k % w) as f32 + 10.0 * (k / w) as f32).collect(),
+        exact_i64: None,
+        valid_mask: None,
+    };
+    let patches = [
+        patch(0, (0, 0), (8, 6)),
+        patch(1, (6, 0), (10, 6)),
+        patch(2, (0, 4), (8, 8)),
+        patch(3, (6, 4), (10, 8)),
+    ];
+    let layout = compute_mosaic_layout(&patches).unwrap();
+    let (w, h) = (layout.width as usize, layout.height as usize);
+    assert_eq!((w, h), (16, 12));
+    // Reference: each pixel's Hann-weighted mean, with every weight computed afresh.
+    let mut full = vec![f32::NAN; w * h];
+    for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+        let (mut num, mut den) = (0.0f64, 0.0f64);
+        for (p, &(ox, oy)) in patches.iter().zip(&layout.offsets) {
+            let (pw, ph) = (p.width as usize, p.height as usize);
+            if (ox..ox + pw).contains(&x) && (oy..oy + ph).contains(&y) {
+                let wt = hann_weight_1d(y - oy, ph) * hann_weight_1d(x - ox, pw);
+                num += wt * f64::from(p.data[(y - oy) * pw + (x - ox)]);
+                den += wt;
+            }
+        }
+        if den > 0.0 {
+            full[y * w + x] = (num / den) as f32;
+        }
+    }
+    let mut hann_wx = Vec::new();
+    let strips: Vec<f32> = (0..h)
+        .step_by(2)
+        .flat_map(|row| blend_strip(&patches, &layout, row, 2, BlendMode::Hann, f32::NAN, &mut hann_wx))
+        .collect();
+    assert_eq!(full.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), strips.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+}
+
+#[test]
+fn center_crop_preserves_exact_discrete_class_ids() {
+    let mut patches = Vec::new();
+    for px in [0u32, 16u32] {
+        let mut data = Vec::with_capacity(32 * 32);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let gx = px + x;
+                // Discrete classes: 1 on left half, 2 on right half, 3 on bottom stripe.
+                let cls = if y >= 20 { 3.0 } else if gx < 24 { 1.0 } else { 2.0 };
+                data.push(cls);
+            }
+        }
+        patches.push(StitchPatch {
+            patch_id: format!("c_{px}"),
+            epsg: 32610,
+            affine: [10.0, 0.0, 500_000.0 + f64::from(px) * 10.0, 0.0, -10.0, 4_200_000.0],
+            width: 32,
+            height: 32,
+            channels: 1,
+            data,
+            exact_i64: None,
+            valid_mask: None,
+        });
+    }
+    let (grid, w, h, _, _, _) = stitch_to_f32_grid(&patches, BlendMode::CenterCrop, 0.0).unwrap();
+    assert_eq!((w, h), (48, 32));
+    for &v in &grid {
+        assert!(v == 1.0 || v == 2.0 || v == 3.0, "unexpected fractional class {v}");
+    }
+}
+
+#[test]
+fn stitch_rejects_malformed_patch_shapes_and_orientations() {
+    let valid = StitchPatch {
+        patch_id: "ok".into(),
+        epsg: 32610,
+        affine: [10.0, 0.0, 500_000.0, 0.0, -10.0, 4_200_000.0],
+        width: 4,
+        height: 4,
+        channels: 1,
+        data: vec![1.0; 16],
+        exact_i64: None,
+        valid_mask: Some(vec![1; 16]),
+    };
+
+    // Truncated data buffer
+    let mut bad_data = valid.clone();
+    bad_data.data.pop();
+    assert!(stitch_to_f32_grid(&[bad_data], BlendMode::Hann, f32::NAN).is_err());
+
+    // Mismatched valid_mask length
+    let mut bad_mask = valid.clone();
+    bad_mask.valid_mask = Some(vec![1; 10]);
+    assert!(stitch_to_f32_grid(&[bad_mask], BlendMode::Hann, f32::NAN).is_err());
+
+    // Rotated / sheared affine
+    let mut rotated = valid.clone();
+    rotated.affine[1] = 0.5;
+    assert!(stitch_to_f32_grid(&[rotated], BlendMode::Hann, f32::NAN).is_err());
+
+    // South-up affine (positive e)
+    let mut south_up = valid.clone();
+    south_up.affine[4] = 10.0;
+    assert!(stitch_to_f32_grid(&[south_up], BlendMode::Hann, f32::NAN).is_err());
+
+    // Mixed pixel resolutions
+    let mut different_res = valid.clone();
+    different_res.patch_id = "res20".into();
+    different_res.affine = [20.0, 0.0, 500_040.0, 0.0, -20.0, 4_200_000.0];
+    assert!(stitch_to_f32_grid(&[valid, different_res], BlendMode::Hann, f32::NAN).is_err());
+}
+
+#[test]
+fn stitch_rejects_subpixel_grid_offsets_and_accepts_aligned_control() {
+    let base = StitchPatch {
+        patch_id: "p0".into(),
+        epsg: 3857,
+        affine: [1.0, 0.0, 0.0, 0.0, -1.0, 2.0],
+        width: 2,
+        height: 2,
+        channels: 1,
+        data: vec![10.0; 4],
+        exact_i64: None,
+        valid_mask: None,
+    };
+
+    let mut tiny = base.clone();
+    tiny.epsg = 4326;
+    tiny.affine = [1e-6, 0.0, 0.0, 0.0, -1e-6, 2e-6];
+    let mut adjacent = tiny.clone();
+    adjacent.affine[2] = 2e-6;
+    adjacent.affine[0] = 1.5e-6;
+    assert!(compute_mosaic_layout(&[tiny, adjacent]).is_err());
+
+    // Aligned control: second patch starts at exact integer pixel offset x = 2.0.
+    let aligned = StitchPatch {
+        patch_id: "p_aligned".into(),
+        epsg: 3857,
+        affine: [1.0, 0.0, 2.0, 0.0, -1.0, 2.0],
+        width: 2,
+        height: 2,
+        channels: 1,
+        data: vec![20.0; 4],
+        exact_i64: None,
+        valid_mask: None,
+    };
+    let (grid, w, h, c, _, _) =
+        stitch_to_f32_grid(&[base.clone(), aligned], BlendMode::CenterCrop, f32::NAN).unwrap();
+    assert_eq!((w, h, c), (4, 2, 1));
+    assert_eq!(grid, vec![10.0, 10.0, 20.0, 20.0, 10.0, 10.0, 20.0, 20.0]);
+
+    // Fractional X offset (2.49 px -> 0.49 px residual) must be rejected naming the patch ID.
+    let shifted_x = StitchPatch {
+        patch_id: "patch_shifted_x".into(),
+        epsg: 3857,
+        affine: [1.0, 0.0, 2.49, 0.0, -1.0, 2.0],
+        width: 2,
+        height: 2,
+        channels: 1,
+        data: vec![20.0; 4],
+        exact_i64: None,
+        valid_mask: None,
+    };
+    let err_x = stitch_to_f32_grid(&[base.clone(), shifted_x], BlendMode::CenterCrop, f32::NAN)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_x.contains("patch_shifted_x"),
+        "expected offending patch ID in error, got: {err_x}"
+    );
+
+    // Fractional Y offset (0.49 px residual) must also be rejected naming the patch ID.
+    let shifted_y = StitchPatch {
+        patch_id: "patch_shifted_y".into(),
+        epsg: 3857,
+        affine: [1.0, 0.0, 0.0, 0.0, -1.0, 2.49],
+        width: 2,
+        height: 2,
+        channels: 1,
+        data: vec![30.0; 4],
+        exact_i64: None,
+        valid_mask: None,
+    };
+    let err_y = stitch_to_f32_grid(&[base, shifted_y], BlendMode::CenterCrop, f32::NAN)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_y.contains("patch_shifted_y"),
+        "expected offending patch ID in error, got: {err_y}"
+    );
+}
+
+#[tokio::test]
+async fn center_crop_vector_and_cog_preserve_large_i32_class_ids_across_f32_boundary() {
+    use crate::tensor::{TensorEntry, encode_safetensors, i32_slice_to_le_bytes};
+
+    let dir = std::env::temp_dir().join(format!(
+        "cogzilla_ml_test_stitch_large_i32_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let raw_i32 = i32_slice_to_le_bytes(&[16_777_216, 16_777_217, 16_777_216, 16_777_217]);
+    let mut meta = BTreeMap::new();
+    meta.insert("crs".into(), "EPSG:3857".into());
+    meta.insert("affine".into(), "[1.0,0.0,0.0,0.0,-1.0,2.0]".into());
+    let st_bytes = encode_safetensors(
+        &[TensorEntry {
+            name: "pred",
+            dtype: SafeTensorDtype::I32,
+            shape: &[1, 2, 2],
+            data: &raw_i32,
+        }],
+        &meta,
+    )
+    .unwrap();
+    std::fs::write(dir.join("p0.safetensors"), st_bytes).unwrap();
+
+    let patches = load_stitch_patches(&dir, None, None).unwrap();
+    assert_eq!(patches.len(), 1);
+
+    let out_geojson = dir.join("classes.geojson");
+    let summary = stitch_patches(
+        &patches,
+        &StitchConfig {
+            blend: BlendMode::CenterCrop,
+            format: StitchOutputFormat::GeoJson,
+            out: out_geojson.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.features_emitted, 2);
+
+    let fc: Value = serde_json::from_slice(&std::fs::read(&out_geojson).unwrap()).unwrap();
+    let feats = fc["features"].as_array().unwrap();
+    assert_eq!(feats.len(), 2);
+    let mut class_ids: Vec<i64> = feats
+        .iter()
+        .map(|f| f["properties"]["class_id"].as_i64().unwrap())
+        .collect();
+    class_ids.sort();
+    assert_eq!(class_ids, vec![16_777_216, 16_777_217]);
+
+    use cogzilla_tiler::{CogReader, MemoryByteStore, TilerContext};
+    let cog = dir.join("classes.tif");
+    stitch_patches(
+        &patches,
+        &StitchConfig { blend: BlendMode::CenterCrop, out: cog.clone(), ..Default::default() },
+    )
+    .unwrap();
+    let store = MemoryByteStore::new();
+    store.insert("mem://classes.tif", std::fs::read(cog).unwrap());
+    let reader =
+        CogReader::open(std::sync::Arc::new(TilerContext::new(store, 1 << 20)), "mem://classes.tif")
+            .await
+            .unwrap();
+    assert_eq!(reader.cog.index.full_res().sample_type, cogzilla_tiler::SampleType::Int32);
+    let tiles = reader.ctx.get_blocks(&reader.cog, 0, &[Some(0)]).await.unwrap();
+    let band = &tiles[0].as_ref().unwrap().bands[0].data;
+    assert_eq!([band.get_f64(0), band.get_f64(1)], [16_777_216.0, 16_777_217.0]);
+
+    // Also verify out-of-precision I64 class ID (> 2^53) is rejected rather than silently merged.
+    let mut overflow_patch = patches[0].clone();
+    overflow_patch.patch_id = "p_i64_overflow".into();
+    overflow_patch.exact_i64 = Some(vec![(1i64 << 53) + 1; 4]);
+    let err = stitch_patches(
+        &[overflow_patch],
+        &StitchConfig {
+            blend: BlendMode::CenterCrop,
+            format: StitchOutputFormat::GeoJson,
+            out: dir.join("overflow.geojson"),
+            ..Default::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("p_i64_overflow"),
+        "expected overflow error naming patch ID, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hann_weight_1d_edge_cases_and_symmetry() {
+    assert_eq!(hann_weight_1d(0, 0), 1.0);
+    assert_eq!(hann_weight_1d(0, 1), 1.0);
+    assert!((hann_weight_1d(0, 2) - 0.5).abs() < 1e-12);
+    assert!((hann_weight_1d(1, 2) - 0.5).abs() < 1e-12);
+
+    for n in [3usize, 15, 32] {
+        for i in 0..n {
+            let w = hann_weight_1d(i, n);
+            let w_sym = hann_weight_1d(n - 1 - i, n);
+            assert!(w > 0.0 && w <= 1.0);
+            assert!((w - w_sym).abs() < 1e-12, "asymmetric at n={n}, i={i}");
+        }
+    }
+}
+
+#[test]
+fn stitch_fills_uncovered_gaps_and_all_nodata_pixels_with_nodata() {
+    // Two disjoint 2x2 patches separated by a 2-pixel horizontal gap.
+    let left = StitchPatch {
+        patch_id: "left".into(),
+        epsg: 3857,
+        affine: [1.0, 0.0, 0.0, 0.0, -1.0, 2.0],
+        width: 2,
+        height: 2,
+        channels: 1,
+        data: vec![5.0, 5.0, 5.0, 5.0],
+        exact_i64: None,
+        valid_mask: Some(vec![1, 0, 1, 1]), // pixel (1,0) masked out
+    };
+    let right = StitchPatch {
+        patch_id: "right".into(),
+        epsg: 3857,
+        affine: [1.0, 0.0, 4.0, 0.0, -1.0, 2.0],
+        width: 2,
+        height: 2,
+        channels: 1,
+        data: vec![9.0, 9.0, f32::NAN, 9.0], // pixel (4,1) is NaN
+        exact_i64: None,
+        valid_mask: None,
+    };
+
+    for mode in [BlendMode::Hann, BlendMode::CenterCrop] {
+        let (grid, w, h, c, _, _) =
+            stitch_to_f32_grid(&[left.clone(), right.clone()], mode, -999.0).unwrap();
+        assert_eq!((w, h, c), (6, 2, 1));
+        // Row 0: [5, nodata, gap, gap, 9, 9]
+        assert_eq!(grid[0], 5.0);
+        assert_eq!(grid[1], -999.0);
+        assert_eq!(grid[2], -999.0);
+        assert_eq!(grid[3], -999.0);
+        assert_eq!(grid[4], 9.0);
+        assert_eq!(grid[5], 9.0);
+        // Row 1: [5, 5, gap, gap, nodata, 9]
+        assert_eq!(grid[6], 5.0);
+        assert_eq!(grid[7], 5.0);
+        assert_eq!(grid[8], -999.0);
+        assert_eq!(grid[9], -999.0);
+        assert_eq!(grid[10], -999.0);
+        assert_eq!(grid[11], 9.0);
+    }
+}
+
+#[test]
+fn stitch_center_crop_prefers_closer_center_and_falls_back_on_nodata() {
+    // Two 4x2 patches overlapping on columns 2..4 (total mosaic 6x2).
+    // Left patch covers cols 0..4 (center x = 2.0), value = 10.
+    // Right patch covers cols 2..6 (center x = 4.0), value = 20.
+    // In overlap: col 2 has pixel center 2.5 (dist 0.5 from left, 1.5 from right -> left=10),
+    // col 3 has pixel center 3.5 (dist 1.5 from left, 0.5 from right -> right=20).
+    // Mask out (col 3, row 1) on right patch so it must fall back to left=10!
+    let left = StitchPatch {
+        patch_id: "left".into(),
+        epsg: 3857,
+        affine: [1.0, 0.0, 0.0, 0.0, -1.0, 2.0],
+        width: 4,
+        height: 2,
+        channels: 1,
+        data: vec![10.0; 8],
+        exact_i64: None,
+        valid_mask: None,
+    };
+    let mut right_mask = vec![1u8; 8];
+    // local (x=1, y=1) corresponds to global (col=3, row=1)
+    right_mask[4 + 1] = 0;
+    let right = StitchPatch {
+        patch_id: "right".into(),
+        epsg: 3857,
+        affine: [1.0, 0.0, 2.0, 0.0, -1.0, 2.0],
+        width: 4,
+        height: 2,
+        channels: 1,
+        data: vec![20.0; 8],
+        exact_i64: None,
+        valid_mask: Some(right_mask),
+    };
+
+    let (grid, w, h, _, _, _) =
+        stitch_to_f32_grid(&[left, right], BlendMode::CenterCrop, -1.0).unwrap();
+    assert_eq!((w, h), (6, 2));
+    // Row 0: cols 0,1,2 -> 10.0; cols 3,4,5 -> 20.0
+    assert_eq!(&grid[0..6], &[10.0, 10.0, 10.0, 20.0, 20.0, 20.0]);
+    // Row 1: col 3 falls back to left (10.0) because right is masked out
+    assert_eq!(&grid[6..12], &[10.0, 10.0, 10.0, 10.0, 20.0, 20.0]);
+}
+
+#[test]
+fn stitch_multi_channel_and_rejects_empty_crs_or_channel_mismatch() {
+    let p0 = StitchPatch {
+        patch_id: "p0".into(),
+        epsg: 3857,
+        affine: [1.0, 0.0, 0.0, 0.0, -1.0, 2.0],
+        width: 2,
+        height: 2,
+        channels: 3,
+        data: vec![1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0],
+        exact_i64: None,
+        valid_mask: None,
+    };
+    let p1 = StitchPatch {
+        patch_id: "p1".into(),
+        epsg: 3857,
+        affine: [1.0, 0.0, 1.0, 0.0, -1.0, 2.0],
+        width: 2,
+        height: 2,
+        channels: 3,
+        data: vec![1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0],
+        exact_i64: None,
+        valid_mask: None,
+    };
+    let (grid, w, h, c, _, _) =
+        stitch_to_f32_grid(&[p0.clone(), p1], BlendMode::Hann, f32::NAN).unwrap();
+    assert_eq!((w, h, c), (3, 2, 3));
+    assert!(grid[0..6].iter().all(|&v| (v - 1.0).abs() < 1e-6));
+    assert!(grid[6..12].iter().all(|&v| (v - 2.0).abs() < 1e-6));
+    assert!(grid[12..18].iter().all(|&v| (v - 3.0).abs() < 1e-6));
+
+    // Empty slice rejected
+    assert!(stitch_to_f32_grid(&[], BlendMode::Hann, f32::NAN).is_err());
+
+    // EPSG mismatch rejected
+    let mut bad_crs = p0.clone();
+    bad_crs.epsg = 32610;
+    assert!(stitch_to_f32_grid(&[p0.clone(), bad_crs], BlendMode::Hann, f32::NAN).is_err());
+
+    // Channel mismatch rejected
+    let mut bad_ch = p0.clone();
+    bad_ch.channels = 1;
+    bad_ch.data = vec![1.0; 4];
+    assert!(stitch_to_f32_grid(&[p0, bad_ch], BlendMode::Hann, f32::NAN).is_err());
+}
+
+#[test]
+fn load_stitch_patches_filters_modality_in_tar_and_rejects_unknown_ext() {
+    use crate::tensor::{TarWriter, TensorEntry, encode_safetensors, f32_slice_to_le_bytes};
+
+    let dir = std::env::temp_dir().join(format!(
+        "cogzilla_ml_test_stitch_load_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let make_st = |val: f32| {
+        let mut meta = BTreeMap::new();
+        meta.insert("crs".into(), "EPSG:3857".into());
+        meta.insert("affine".into(), "[1.0,0.0,0.0,0.0,-1.0,2.0]".into());
+        let raw = f32_slice_to_le_bytes(&[val; 4]);
+        encode_safetensors(
+            &[TensorEntry {
+                name: "data",
+                dtype: SafeTensorDtype::F32,
+                shape: &[1, 2, 2],
+                data: &raw,
+            }],
+            &meta,
+        )
+        .unwrap()
+    };
+
+    let tar_path = dir.join("shard.tar");
+    {
+        let f = std::fs::File::create(&tar_path).unwrap();
+        let mut tw = TarWriter::new(f);
+        tw.write_entry("p0.image.safetensors", &make_st(11.0)).unwrap();
+        tw.write_entry("p0.dem.safetensors", &make_st(55.0)).unwrap();
+        tw.write_entry("p0.mask.safetensors", &make_st(1.0)).unwrap();
+        tw.finish().unwrap();
+    }
+
+    let dem_only = load_stitch_patches(&tar_path, None, Some("dem")).unwrap();
+    assert_eq!(dem_only.len(), 1);
+    assert_eq!(dem_only[0].data, vec![55.0; 4]);
+
+    let all_non_mask = load_stitch_patches(&tar_path, None, None).unwrap();
+    assert_eq!(all_non_mask.len(), 2);
+
+    let bad_file = dir.join("notes.txt");
+    std::fs::write(&bad_file, "hello").unwrap();
+    assert!(load_stitch_patches(&bad_file, None, None).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vector_coordinates_apply_nad27_shift_and_isobands_report_limit() {
+    let nad27 = CrsModel::from_epsg(4267).unwrap();
+    let (polygons, _) = reproject_polygons(&[vec![vec![[-100.0, 40.0]]]], &nad27).unwrap();
+    let [lon, lat] = polygons[0][0][0];
+    assert!((lon + 100.00041762).abs() < 1e-8 && (lat - 40.00000948).abs() < 1e-8);
+
+    let grid = ContourGrid {
+        width: 2,
+        height: 2,
+        origin_x: 0.0,
+        origin_y: 1.0,
+        step_x: 1.0,
+        step_y: -1.0,
+        values: vec![0.0, 300.0, 0.0, 300.0],
+    };
+    let cfg = StitchConfig { isoband_increment: Some(1.0), ..Default::default() };
+    let err = extract_vector_features(&grid, &CrsModel::Geographic, &cfg).err().unwrap();
+    assert!(err.to_string().contains("302 thresholds, limit is 256"));
+}
+
+#[test]
+fn stitch_isobands_and_ignore_class_vector_outputs() {
+    let dir = std::env::temp_dir().join(format!(
+        "cogzilla_ml_test_stitch_vec_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 4x4 discrete class grid: background=0 on top half, class=2 on bottom half.
+    let mut cls_data = vec![0.0f32; 16];
+    for v in cls_data.iter_mut().skip(8) {
+        *v = 2.0;
+    }
+    let cls_patch = StitchPatch {
+        patch_id: "cls".into(),
+        epsg: 4326,
+        affine: [0.01, 0.0, -122.5, 0.0, -0.01, 37.8],
+        width: 4,
+        height: 4,
+        channels: 1,
+        data: cls_data,
+        exact_i64: None,
+        valid_mask: None,
+    };
+
+    let geojsonl = dir.join("out.geojsonl");
+    let summary = stitch_patches(
+        &[cls_patch],
+        &StitchConfig {
+            blend: BlendMode::CenterCrop,
+            format: StitchOutputFormat::GeoJsonSeq,
+            ignore_class: Some(0),
+            out: geojsonl.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.features_emitted, 1);
+    let text = std::fs::read_to_string(&geojsonl).unwrap();
+    let feat: Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(feat["properties"]["class_id"], 2);
+
+    // Smooth 4x4 ramp for isobands -> GeoParquet output.
+    let ramp: Vec<f32> = (0..16).map(|i| (i % 4) as f32).collect();
+    let ramp_patch = StitchPatch {
+        patch_id: "ramp".into(),
+        epsg: 4326,
+        affine: [0.01, 0.0, -122.5, 0.0, -0.01, 37.8],
+        width: 4,
+        height: 4,
+        channels: 1,
+        data: ramp,
+        exact_i64: None,
+        valid_mask: None,
+    };
+    let pq = dir.join("iso.parquet");
+    let iso_summary = stitch_patches(
+        &[ramp_patch],
+        &StitchConfig {
+            blend: BlendMode::Hann,
+            format: StitchOutputFormat::GeoParquet,
+            isoband_increment: Some(1.0),
+            out: pq.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(iso_summary.features_emitted >= 1);
+    let pq_bytes = std::fs::read(&pq).unwrap();
+    assert_eq!(&pq_bytes[..4], b"PAR1");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vectorize_isobands_rejects_f64_step_overflow() {
+    let grid = ContourGrid {
+        width: 2,
+        height: 2,
+        origin_x: -122.495,
+        origin_y: 37.795,
+        step_x: 0.01,
+        step_y: -0.01,
+        values: vec![1e308, 1e308, 1e308, 1e308],
+    };
+    let cfg = StitchConfig { isoband_increment: Some(0.5), ..Default::default() };
+    assert!(extract_vector_features(&grid, &CrsModel::Geographic, &cfg).is_err());
+}

@@ -1,0 +1,83 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use cogzilla_io::{MemoryByteStore, OpenedCog};
+use cogzilla_raster::Affine2D;
+
+use super::*;
+
+#[test]
+fn seam_contact_and_shifted_web_mercator_bounds() {
+    assert!(wgs84_bboxes_intersect([170.0, 0.0, 180.0, 1.0], [-180.0, 0.0, -170.0, 1.0]));
+    let merc = CrsModel::Epsg3857;
+    let bounds = reproject_wgs84_bounds([200.0, 0.0, 210.0, 1.0], &merc).unwrap();
+    assert_eq!(bounds[0], merc.from_lonlat_deg(-160.0, 0.0).0);
+    assert_eq!(bounds[2], merc.from_lonlat_deg(-150.0, 1.0).0);
+    let crossing = reproject_wgs84_bounds([170.0, 0.0, -170.0, 1.0], &merc).unwrap();
+    assert_eq!([crossing[0], crossing[2]], [-cogzilla_proj::ORIGIN_SHIFT, cogzilla_proj::ORIGIN_SHIFT]);
+}
+
+#[test]
+fn multi_turn_render_bbox_keeps_the_requested_west() {
+    let geo = CrsModel::Geographic;
+    assert_eq!(normalize_render_bbox([530.0, 0.0, -170.0, 1.0], &geo).unwrap(), [530.0, 0.0, 550.0, 1.0]);
+    assert!(normalize_render_bbox([180.0, 0.0, -180.0, 1.0], &geo).is_err());
+}
+
+#[test]
+fn polar_bounds_include_the_cardinal_meridian_between_edge_samples() {
+    let polar = CrsModel::from_epsg(3413).unwrap();
+    let bb = [-87.0, 70.0, 90.0, 75.0];
+    let projected = CrsModel::Geographic.transform_bbox(&polar, bb).unwrap();
+    assert!((projected[2] - 2_187_927.649).abs() < 0.001);
+    assert_eq!(reproject_wgs84_bounds(bb, &polar).unwrap(), projected);
+}
+
+fn synthetic_utm_cog(id: u64) -> OpenedCog {
+    let pixel_to_crs = Affine2D {
+        a: 10.0,
+        b: 0.0,
+        c: 500_000.0,
+        d: 0.0,
+        e: -10.0,
+        f: 4_500_000.0,
+    };
+    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(256, 256)
+        .bands(3)
+        .pixel_to_crs(pixel_to_crs)
+        .offsets_and_counts(vec![0u64], vec![256 * 256 * 3])
+        .build();
+    let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+        .epsg(32618)
+        .build();
+    OpenedCog::from_index(id, "mem://utm.tif", index)
+}
+
+#[test]
+fn cached_wgs84_bounds_computes_once_and_crs_arc_is_shared() {
+    let cog = synthetic_utm_cog(42);
+    let calls = AtomicUsize::new(0);
+    let b1 = cog.cached_wgs84_bounds(|| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        [-75.0, 40.0, -74.9, 40.1]
+    });
+    let b2 = cog.cached_wgs84_bounds(|| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        [0.0, 0.0, 0.0, 0.0]
+    });
+    assert_eq!(b1, [-75.0, 40.0, -74.9, 40.1]);
+    assert_eq!(b2, b1);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    let cog2 = synthetic_utm_cog(43);
+    let tiler = TilerContext::new(MemoryByteStore::new(), 1024 * 1024);
+    let crs1 = tiler.get_or_build_crs_arc(&cog2).unwrap();
+    let crs2 = tiler.get_or_build_crs_arc(&cog2).unwrap();
+    assert!(Arc::ptr_eq(&crs1, &crs2));
+
+    let full = cog2.index.full_res();
+    let expected = crs1.wgs84_bounds(&full.pixel_to_crs, None, full.width, full.height);
+    assert_eq!(tiler.cached_wgs84_bounds(&cog2).unwrap(), expected);
+    // Second call returns the exact cached bounds from OpenedCog's OnceLock.
+    assert_eq!(tiler.cached_wgs84_bounds(&cog2).unwrap(), expected);
+}

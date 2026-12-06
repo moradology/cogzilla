@@ -1,0 +1,1182 @@
+use super::*;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Mutex;
+
+use cogzilla_codec::DecodedTile;
+use cogzilla_io::{
+    ByteStore, IoError, MaybeSend, RangeResponse, RawBlockCache, RemoteValidator,
+    SingleflightBlockCache,
+};
+use cogzilla_raster::{BandData, BlockStats, DecodedBand};
+use cogzilla_tiff::{Affine2D, GeoKeys};
+
+fn default_query() -> AutoChannelQuery {
+    AutoChannelQuery {
+        algorithm: None,
+        expr_raw: None,
+        expr_op_budget: ExprProgram::MAX_OPS,
+        bidx: Vec::new(),
+        cast_dtype: None,
+        threshold: 0.0,
+        unscale: false,
+        nodata: None,
+        band_math_type: None,
+    }
+}
+
+fn synthetic_cog(
+    id: u64,
+    samples_per_pixel: u16,
+    sample_type: SampleType,
+    scales: Vec<f64>,
+    offsets: Vec<f64>,
+    validator: Option<RemoteValidator>,
+) -> Arc<OpenedCog> {
+    // The longest mocked sample row contains the ramp 0..=100.
+    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(101, 16)
+        .sample_type(sample_type)
+        .bands(samples_per_pixel)
+        .photometric(1)
+        .pixel_to_crs(Affine2D::from_gdal([0.0, 1.0, 0.0, 16.0, 0.0, -1.0]))
+        .offsets_and_counts(vec![256], vec![256])
+        .build();
+    let scales_f32: Vec<f32> = scales.iter().map(|&v| v as f32).collect();
+    let offsets_f32: Vec<f32> = offsets.iter().map(|&v| v as f32).collect();
+    let mut index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+        .geo_keys(GeoKeys::default())
+        .scales_offsets(scales_f32, offsets_f32)
+        .build();
+    index.scales_f64 = scales;
+    index.offsets_f64 = offsets;
+    let mut cog = OpenedCog::from_index(id, format!("mem://resolve_test_{id}.tif"), index);
+    cog.validator = validator;
+    Arc::new(cog)
+}
+
+fn simple_cog(id: u64, samples_per_pixel: u16, sample_type: SampleType) -> Arc<OpenedCog> {
+    let n = usize::from(samples_per_pixel);
+    synthetic_cog(
+        id,
+        samples_per_pixel,
+        sample_type,
+        vec![1.0; n],
+        vec![0.0; n],
+        None,
+    )
+}
+
+fn make_tile_f64(
+    bands_data: Vec<Vec<f64>>,
+    width: u32,
+    height: u32,
+    all_nodata: bool,
+) -> Arc<DecodedTile> {
+    let bands = bands_data
+        .into_iter()
+        .map(|vals| {
+            let stats = if all_nodata {
+                BlockStats::ALL_NODATA
+            } else {
+                let mut min = f32::INFINITY;
+                let mut max = f32::NEG_INFINITY;
+                let mut has_nodata = false;
+                for &v in &vals {
+                    if v.is_finite() {
+                        let vf = v as f32;
+                        min = min.min(vf);
+                        max = max.max(vf);
+                    } else {
+                        has_nodata = true;
+                    }
+                }
+                BlockStats {
+                    all_nodata: false,
+                    no_nodata: !has_nodata,
+                    min,
+                    max,
+                }
+            };
+            DecodedBand {
+                data: BandData::F64(vals.into_boxed_slice()),
+                width,
+                height,
+                stats,
+            }
+        })
+        .collect();
+    Arc::new(DecodedTile { bands })
+}
+
+fn make_coarse_sample(tiles: Vec<Option<Arc<DecodedTile>>>) -> CoarseBlockSample {
+    let tile_coords = (0..tiles.len()).map(|i| (i as u32, 0)).collect();
+    CoarseBlockSample {
+        ifd_idx: 0,
+        tile_coords,
+        planar: false,
+        planes: vec![0],
+        tiles,
+    }
+}
+
+#[derive(Default)]
+struct MockStoreState {
+    samples: HashMap<u64, Result<CoarseBlockSample, String>>,
+    calls: Vec<(u64, Vec<u16>)>,
+}
+
+#[derive(Clone, Default)]
+struct MockBlockStore {
+    state: Arc<Mutex<MockStoreState>>,
+}
+
+impl MockBlockStore {
+    fn with_sample(&self, source_id: u64, sample: CoarseBlockSample) {
+        self.state
+            .lock()
+            .unwrap()
+            .samples
+            .insert(source_id, Ok(sample));
+    }
+
+    fn with_error(&self, source_id: u64, msg: impl Into<String>) {
+        self.state
+            .lock()
+            .unwrap()
+            .samples
+            .insert(source_id, Err(msg.into()));
+    }
+
+    fn calls(&self) -> Vec<(u64, Vec<u16>)> {
+        self.state.lock().unwrap().calls.clone()
+    }
+
+    fn clear_calls(&self) {
+        self.state.lock().unwrap().calls.clear();
+    }
+}
+
+impl ByteStore for MockBlockStore {
+    fn get_range(
+        &self,
+        uri: &str,
+        _offset: u64,
+        _len: u64,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        let msg = format!("unexpected get_range({uri})");
+        async move { Err(IoError::Transport(msg)) }
+    }
+
+    fn get_suffix(
+        &self,
+        uri: &str,
+        _suffix_len: u64,
+    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
+        let msg = format!("unexpected get_suffix({uri})");
+        async move { Err(IoError::Transport(msg)) }
+    }
+
+    async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+        Ok(None)
+    }
+
+    fn get_bytes_capped(
+        &self,
+        uri: &str,
+        _max_bytes: usize,
+    ) -> impl Future<Output = Result<bytes::Bytes, IoError>> + MaybeSend {
+        let msg = format!("unexpected get_bytes_capped({uri})");
+        async move { Err(IoError::Transport(msg)) }
+    }
+}
+
+fn clone_coarse_sample(s: &CoarseBlockSample) -> CoarseBlockSample {
+    CoarseBlockSample {
+        ifd_idx: s.ifd_idx,
+        tile_coords: s.tile_coords.clone(),
+        planar: s.planar,
+        planes: s.planes.clone(),
+        tiles: s.tiles.clone(),
+    }
+}
+
+impl CogBlockStore for MockBlockStore {
+    fn sample_coarse_blocks(
+        &self,
+        _cache: &Arc<SingleflightBlockCache>,
+        _raw_cache: &Arc<RawBlockCache>,
+        cog: &OpenedCog,
+        bands_1based: &[u16],
+        _max_tiles: usize,
+        _apply_mask: bool,
+    ) -> impl Future<Output = Result<CoarseBlockSample, IoError>> + MaybeSend {
+        let state = Arc::clone(&self.state);
+        let source_id = cog.source_id;
+        let bands = bands_1based.to_vec();
+        async move {
+            let mut guard = state.lock().unwrap();
+            guard.calls.push((source_id, bands));
+            match guard.samples.get(&source_id) {
+                Some(Ok(sample)) => Ok(clone_coarse_sample(sample)),
+                Some(Err(msg)) => Err(IoError::Transport(msg.clone())),
+                None => Err(IoError::Transport(format!(
+                    "no mock sample registered for source_id={source_id}"
+                ))),
+            }
+        }
+    }
+}
+
+fn make_tiler(store: MockBlockStore) -> TilerContext<MockBlockStore> {
+    TilerContext::new_with_gpu(store, 1024 * 1024, crate::gpu::GpuSlot::none())
+}
+
+// -----------------------------------------------------------------------
+// RescaleInput & format_resolved_etag tests
+// -----------------------------------------------------------------------
+
+#[test]
+fn rescale_input_is_percentile_distinguishes_variants() {
+    assert!(!RescaleInput::Numeric(0.0, 255.0).is_percentile());
+    assert!(RescaleInput::Percentile(2.0, 98.0).is_percentile());
+}
+
+#[test]
+fn format_resolved_etag_encodes_single_multi_and_signed_zero_bits() {
+    assert_eq!(format_resolved_etag(&[], "tag0"), "ar:tag0:");
+
+    let single = format_resolved_etag(&[RescaleInput::Numeric(0.0, 1.0)], "s1");
+    assert_eq!(
+        single,
+        format!("ar:s1:{:08x},{:08x}", 0.0_f32.to_bits(), 1.0_f32.to_bits())
+    );
+
+    let neg_zero = format_resolved_etag(&[RescaleInput::Numeric(-0.0, 1.0)], "s1");
+    assert_ne!(single, neg_zero);
+
+    let multi = format_resolved_etag(
+        &[
+            RescaleInput::Numeric(-1.5, 2.5),
+            RescaleInput::Numeric(10.0, 20.0),
+        ],
+        "m2",
+    );
+    assert_eq!(
+        multi,
+        format!(
+            "ar:m2:{:08x},{:08x};{:08x},{:08x}",
+            (-1.5_f32).to_bits(),
+            2.5_f32.to_bits(),
+            10.0_f32.to_bits(),
+            20.0_f32.to_bits()
+        )
+    );
+}
+
+// -----------------------------------------------------------------------
+// build_auto_channels tests
+// -----------------------------------------------------------------------
+
+#[test]
+fn build_auto_channels_default_single_two_three_and_four_band_selection() {
+    // Default 1-band -> single channel, is_three = false
+    let (ch, is_three) = build_auto_channels(&default_query(), 1, SampleType::Uint16).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    assert_eq!(ch[0].needed_stack_bands(), vec![1]);
+    assert_eq!(ch[0].fallback(), default_rescale_for_dtype(SampleType::Uint16, true));
+
+    // Default 2-band -> single channel (band 1), is_three = false
+    let (ch, is_three) = build_auto_channels(&default_query(), 2, SampleType::Uint8).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    assert_eq!(ch[0].needed_stack_bands(), vec![1]);
+
+    // Default 3-band -> 3 channels [1, 2, 3], is_three = true
+    let (ch, is_three) = build_auto_channels(&default_query(), 4, SampleType::Uint16).unwrap();
+    assert!(is_three);
+    assert_eq!(ch.len(), 3);
+    assert_eq!(ch[0].needed_stack_bands(), vec![1]);
+    assert_eq!(ch[1].needed_stack_bands(), vec![2]);
+    assert_eq!(ch[2].needed_stack_bands(), vec![3]);
+    assert_eq!(ch[0].fallback(), default_rescale_for_dtype(SampleType::Uint16, false));
+
+    // Explicit single band bidx=[3]
+    let mut q = default_query();
+    q.bidx = vec![3];
+    let (ch, is_three) = build_auto_channels(&q, 4, SampleType::Float32).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    assert_eq!(ch[0].needed_stack_bands(), vec![3]);
+    assert_eq!(ch[0].fallback(), default_rescale_for_dtype(SampleType::Float32, true));
+
+    // Explicit 3 bands bidx=[4, 3, 2]
+    q.bidx = vec![4, 3, 2];
+    let (ch, is_three) = build_auto_channels(&q, 4, SampleType::Uint8).unwrap();
+    assert!(is_three);
+    assert_eq!(ch.len(), 3);
+    assert_eq!(ch[0].needed_stack_bands(), vec![4]);
+    assert_eq!(ch[1].needed_stack_bands(), vec![3]);
+    assert_eq!(ch[2].needed_stack_bands(), vec![2]);
+
+    // Explicit 2 bands bidx=[2, 5] -> 2 Band channels, is_three = false
+    q.bidx = vec![2, 5];
+    let (ch, is_three) = build_auto_channels(&q, 6, SampleType::Uint16).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 2);
+    assert_eq!(ch[0].needed_stack_bands(), vec![2]);
+    assert_eq!(ch[1].needed_stack_bands(), vec![5]);
+    assert_eq!(ch[0].fallback(), default_rescale_for_dtype(SampleType::Uint16, false));
+
+    // Explicit 4 bands bidx=[1, 2, 3, 4] -> 4 Band channels, is_three = false
+    q.bidx = vec![1, 2, 3, 4];
+    let (ch, is_three) = build_auto_channels(&q, 4, SampleType::Uint8).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 4);
+}
+
+#[test]
+fn build_auto_channels_spectral_presets() {
+    // db: default band 1 and custom bidx=[3]
+    let mut q = default_query();
+    q.expr_raw = Some("db".into());
+    let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Float32).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    assert_eq!(ch[0].needed_stack_bands(), vec![1]);
+    assert_eq!(ch[0].fallback(), (-25.0, 0.0));
+
+    q.bidx = vec![3];
+    let (ch, _) = build_auto_channels(&q, 4, SampleType::Float32).unwrap();
+    assert_eq!(ch[0].needed_stack_bands(), vec![3]);
+
+    // sar_rgb: 3 components with distinct fallbacks, default [1, 2] and custom [4, 2]
+    let mut q = default_query();
+    q.expr_raw = Some("sar_rgb".into());
+    let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Float32).unwrap();
+    assert!(is_three);
+    assert_eq!(ch.len(), 3);
+    assert_eq!(ch[0].needed_stack_bands(), vec![1, 2]);
+    assert_eq!(ch[0].fallback(), (-20.0, 0.0));
+    assert_eq!(ch[1].fallback(), (-25.0, -5.0));
+    assert_eq!(ch[2].fallback(), (0.0, 15.0));
+
+    q.bidx = vec![4, 2];
+    let (ch, _) = build_auto_channels(&q, 4, SampleType::Float32).unwrap();
+    assert_eq!(ch[0].needed_stack_bands(), vec![4, 2]);
+
+    // evi: 3 bands, fallback (-0.2, 0.8)
+    let mut q = default_query();
+    q.expr_raw = Some("evi".into());
+    let (ch, is_three) = build_auto_channels(&q, 3, SampleType::Uint16).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    assert_eq!(ch[0].needed_stack_bands(), vec![1, 2, 3]);
+    assert_eq!(ch[0].fallback(), (-0.2, 0.8));
+
+    q.bidx = vec![5, 4, 2];
+    let (ch, _) = build_auto_channels(&q, 6, SampleType::Uint16).unwrap();
+    assert_eq!(ch[0].needed_stack_bands(), vec![5, 4, 2]);
+
+    // ndvi: 2-band spectral preset, fallback (-1.0, 1.0)
+    let mut q = default_query();
+    q.expr_raw = Some("ndvi".into());
+    let (ch, is_three) = build_auto_channels(&q, 4, SampleType::Uint16).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    assert_eq!(ch[0].needed_stack_bands(), vec![1, 2]);
+    assert_eq!(ch[0].fallback(), (-1.0, 1.0));
+
+    q.bidx = vec![4, 3];
+    let (ch, _) = build_auto_channels(&q, 4, SampleType::Uint16).unwrap();
+    assert_eq!(ch[0].needed_stack_bands(), vec![4, 3]);
+}
+
+#[test]
+fn build_auto_channels_custom_expressions_and_error_paths() {
+    // Single custom expression -> fallback (-1.0, 1.0), is_three = false
+    let mut q = default_query();
+    q.expr_raw = Some("b1 * 2.0 + b2".into());
+    let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Uint16).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    assert_eq!(ch[0].fallback(), (-1.0, 1.0));
+    assert_eq!(ch[0].needed_stack_bands(), vec![1, 2]);
+
+    // 2-part expression -> fallback (-1.0, 1.0), is_three = false
+    q.expr_raw = Some("b1; b2".into());
+    let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Uint16).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 2);
+    assert_eq!(ch[0].fallback(), (-1.0, 1.0));
+
+    // 3-part expression -> dtype fallback (is_single_band = false), is_three = true
+    q.expr_raw = Some("b3; b2; b1".into());
+    let (ch, is_three) = build_auto_channels(&q, 3, SampleType::Uint16).unwrap();
+    assert!(is_three);
+    assert_eq!(ch.len(), 3);
+    assert_eq!(
+        ch[0].fallback(),
+        default_rescale_for_dtype(SampleType::Uint16, false)
+    );
+
+    // Empty / semicolon-only expression -> BadRequest
+    q.expr_raw = Some(" ;  ; ".into());
+    let err = build_auto_channels(&q, 1, SampleType::Uint8).unwrap_err();
+    assert!(matches!(err, TilerError::BadRequest(ref msg) if msg.contains("empty expression")));
+
+    // Syntax error -> BadRequest
+    q.expr_raw = Some("b1 + *".into());
+    assert!(matches!(
+        build_auto_channels(&q, 1, SampleType::Uint8),
+        Err(TilerError::BadRequest(_))
+    ));
+
+    // Exceeding default expr_op_budget (256) fails, raising expr_op_budget succeeds
+    let long_expr = vec!["b1"; 150].join(" + ");
+    q.expr_raw = Some(long_expr);
+    q.expr_op_budget = ExprProgram::MAX_OPS;
+    assert!(matches!(
+        build_auto_channels(&q, 1, SampleType::Uint8),
+        Err(TilerError::BadRequest(_))
+    ));
+    q.expr_op_budget = 512;
+    assert!(build_auto_channels(&q, 1, SampleType::Uint8).is_ok());
+}
+
+#[test]
+fn build_auto_channels_algorithms_and_dem_rejection() {
+    // DEM algorithms must be rejected
+    for dem_alg in ["hillshade", "slope", "contours", "terrarium", "terrainrgb"] {
+        let mut q = default_query();
+        q.algorithm = Some(dem_alg.into());
+        let err = build_auto_channels(&q, 1, SampleType::Float32).unwrap_err();
+        assert!(
+            matches!(err, TilerError::BadRequest(ref msg) if msg.contains("terrain/DEM")),
+            "expected DEM rejection for {dem_alg}, got {err:?}"
+        );
+    }
+
+    // normalizedIndex: requires >= 2 bands; fallback (-1.0, 1.0)
+    let mut q = default_query();
+    q.algorithm = Some("normalizedIndex".into());
+    assert!(matches!(
+        build_auto_channels(&q, 1, SampleType::Uint16),
+        Err(TilerError::BadRequest(_))
+    ));
+    let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Uint16).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    assert_eq!(ch[0].fallback(), (-1.0, 1.0));
+
+    // bitonal: fallback (0.0, 255.0)
+    let mut q = default_query();
+    q.algorithm = Some("bitonal".into());
+    q.threshold = 128.0;
+    let (ch, is_three) = build_auto_channels(&q, 1, SampleType::Uint8).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    assert_eq!(ch[0].fallback(), (0.0, 255.0));
+
+    // sum: fallback scales upper bound by band count
+    let mut q = default_query();
+    q.algorithm = Some("sum".into());
+    q.bidx = vec![1, 2, 3];
+    let src_range = default_rescale_for_dtype(SampleType::Uint8, true);
+    let (ch, is_three) = build_auto_channels(&q, 3, SampleType::Uint8).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    assert_eq!(ch[0].fallback(), (src_range.0, src_range.1 * 3.0));
+
+    // mean: fallback is source_range
+    let mut q = default_query();
+    q.algorithm = Some("mean".into());
+    q.bidx = vec![1, 2];
+    let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Uint16).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    assert_eq!(ch[0].fallback(), default_rescale_for_dtype(SampleType::Uint16, true));
+
+    // ceil/floor/cast with >= 3 bands -> 3 channels clamped to first 3, is_three = true
+    let mut q = default_query();
+    q.algorithm = Some("cast".into());
+    q.cast_dtype = Some("uint8".into());
+    q.bidx = vec![4, 3, 2, 1];
+    let (ch, is_three) = build_auto_channels(&q, 4, SampleType::Float32).unwrap();
+    assert!(is_three);
+    assert_eq!(ch.len(), 3);
+    assert_eq!(ch[0].fallback(), (0.0, 255.0));
+    assert_eq!(ch[0].needed_stack_bands(), vec![4]);
+    assert_eq!(ch[1].needed_stack_bands(), vec![3]);
+    assert_eq!(ch[2].needed_stack_bands(), vec![2]);
+
+    // ceil/floor/cast with < 3 bands -> single channel, is_three = false
+    let mut q = default_query();
+    q.algorithm = Some("ceil".into());
+    q.bidx = vec![2];
+    let (ch, is_three) = build_auto_channels(&q, 2, SampleType::Float32).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    assert_eq!(ch[0].fallback(), (0.0, 255.0));
+    assert_eq!(ch[0].needed_stack_bands(), vec![2]);
+
+    // Recognized non-expr algorithm -> BadRequest("is not band math")
+    let mut q = default_query();
+    q.algorithm = Some("lee".into());
+    let err = build_auto_channels(&q, 1, SampleType::Float32).unwrap_err();
+    assert!(matches!(err, TilerError::BadRequest(ref msg) if msg.contains("is not band math")));
+
+    // Unknown algorithm name falls through to band selection
+    let mut q = default_query();
+    q.algorithm = Some("nonexistent_alg_xyz".into());
+    let (ch, is_three) = build_auto_channels(&q, 1, SampleType::Uint8).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    assert!(matches!(ch[0], AutoChannel::Band { stack_band_1based: 1, .. }));
+}
+
+#[test]
+fn build_auto_channels_composes_algorithm_over_expression() {
+    let mut q = default_query();
+    q.algorithm = Some("ceil".into());
+    q.expr_raw = Some("b1 * 1.5".into());
+    let (ch, is_three) = build_auto_channels(&q, 1, SampleType::Float32).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    match &ch[0] {
+        AutoChannel::Expr { raw, .. } => {
+            assert!(
+                raw.contains("ceil"),
+                "expected composed ceil expression, got '{raw}'"
+            );
+        }
+        other => panic!("expected AutoChannel::Expr, got {other:?}"),
+    }
+
+    // DEM algorithm composed over expression must return Err(BadRequest)
+    let mut q = default_query();
+    q.algorithm = Some("hillshade".into());
+    q.expr_raw = Some("b1 * 2.0".into());
+    assert!(matches!(
+        build_auto_channels(&q, 1, SampleType::Float32),
+        Err(TilerError::BadRequest(_))
+    ));
+}
+
+// -----------------------------------------------------------------------
+// resolve_cog_rescale_core async offline tests
+// -----------------------------------------------------------------------
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+mod async_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolve_returns_none_when_no_percentiles_even_with_empty_cogs() {
+        let store = MockBlockStore::default();
+        let tiler = make_tiler(store.clone());
+        let q = default_query();
+
+        let r1 = resolve_cog_rescale_core(&tiler, &[], &q, &[], None, 1, SampleType::Uint8)
+            .await
+            .unwrap();
+        assert!(r1.is_none());
+
+        let r2 = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Numeric(0.0, 255.0)],
+            &q,
+            &[],
+            None,
+            1,
+            SampleType::Uint8,
+        )
+        .await
+        .unwrap();
+        assert!(r2.is_none());
+        assert!(store.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolve_errors_when_percentile_requested_with_empty_cogs() {
+        let store = MockBlockStore::default();
+        let tiler = make_tiler(store);
+        let q = default_query();
+
+        let err = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Percentile(2.0, 98.0)],
+            &q,
+            &[],
+            None,
+            1,
+            SampleType::Uint8,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(ref msg) if msg.contains("no dataset")));
+    }
+
+    #[tokio::test]
+    async fn resolve_single_band_percentile_and_etag_salt_with_validator() {
+        let store = MockBlockStore::default();
+        let vals: Vec<f64> = (0..=100).map(f64::from).collect();
+        let tile = make_tile_f64(vec![vals], 101, 1, false);
+        store.with_sample(7, make_coarse_sample(vec![Some(tile)]));
+
+        let validator = RemoteValidator {
+            etag: Some("\"etag-v1\"".into()),
+            last_modified: Some("Wed, 01 Jan 2025 00:00:00 GMT".into()),
+        };
+        let cog = synthetic_cog(
+            7,
+            1,
+            SampleType::Float32,
+            vec![1.0],
+            vec![0.0],
+            Some(validator),
+        );
+        let tiler = make_tiler(store.clone());
+        let q = default_query();
+
+        let (pairs, etag) = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Percentile(2.0, 98.0)],
+            &q,
+            &[cog],
+            None,
+            1,
+            SampleType::Float32,
+        )
+        .await
+        .unwrap()
+        .expect("expected resolved percentile bounds");
+
+        assert_eq!(pairs.len(), 1);
+        assert!((pairs[0].0 - 2.0).abs() < 1e-4, "got {:?}", pairs[0]);
+        assert!((pairs[0].1 - 98.0).abs() < 1e-4, "got {:?}", pairs[0]);
+        assert!(
+            etag.starts_with("ar:7:\"etag-v1\":Wed, 01 Jan 2025 00:00:00 GMT:"),
+            "unexpected etag salt: {etag}"
+        );
+        assert_eq!(store.calls(), vec![(7, vec![1])]);
+    }
+
+    #[tokio::test]
+    async fn resolve_broadcasts_single_percentile_across_three_bands() {
+        let store = MockBlockStore::default();
+        let b1: Vec<f64> = (0..=100).map(f64::from).collect();
+        let b2: Vec<f64> = (100..=200).map(f64::from).collect();
+        let b3: Vec<f64> = (200..=300).map(f64::from).collect();
+        let tile = make_tile_f64(vec![b1, b2, b3], 101, 1, false);
+        store.with_sample(11, make_coarse_sample(vec![Some(tile)]));
+
+        let cog = simple_cog(11, 3, SampleType::Uint16);
+        let tiler = make_tiler(store);
+        let q = default_query();
+
+        let (pairs, _) = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Percentile(10.0, 90.0)],
+            &q,
+            &[cog],
+            None,
+            3,
+            SampleType::Uint16,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(pairs.len(), 3);
+        assert!((pairs[0].0 - 10.0).abs() < 1e-3 && (pairs[0].1 - 90.0).abs() < 1e-3);
+        assert!((pairs[1].0 - 110.0).abs() < 1e-3 && (pairs[1].1 - 190.0).abs() < 1e-3);
+        assert!((pairs[2].0 - 210.0).abs() < 1e-3 && (pairs[2].1 - 290.0).abs() < 1e-3);
+    }
+
+    #[tokio::test]
+    async fn resolve_mixed_numeric_and_percentile_skips_unused_cog_slots() {
+        let store = MockBlockStore::default();
+        let vals: Vec<f64> = (0..=100).map(f64::from).collect();
+        store.with_sample(
+            22,
+            make_coarse_sample(vec![Some(make_tile_f64(vec![vals], 101, 1, false))]),
+        );
+        // Intentionally do NOT register samples for slots 0 (id=21) and 2 (id=23):
+        // if resolve tries to sample them, it would error.
+        let c1 = simple_cog(21, 1, SampleType::Float32);
+        let c2 = simple_cog(22, 1, SampleType::Float32);
+        let c3 = simple_cog(23, 1, SampleType::Float32);
+        let tiler = make_tiler(store.clone());
+        let q = default_query();
+
+        let (pairs, _) = resolve_cog_rescale_core(
+            &tiler,
+            &[
+                RescaleInput::Numeric(5.0, 50.0),
+                RescaleInput::Percentile(5.0, 95.0),
+                RescaleInput::Numeric(1.0, 2.0),
+            ],
+            &q,
+            &[c1, c2, c3],
+            None,
+            3,
+            SampleType::Float32,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(pairs[0], (5.0, 50.0));
+        assert!((pairs[1].0 - 5.0).abs() < 1e-3 && (pairs[1].1 - 95.0).abs() < 1e-3);
+        assert_eq!(pairs[2], (1.0, 2.0));
+        assert_eq!(store.calls(), vec![(22, vec![1])]);
+    }
+
+    #[tokio::test]
+    async fn resolve_clamping_and_mismatch_errors() {
+        let store = MockBlockStore::default();
+        let b: Vec<f64> = (0..=100).map(f64::from).collect();
+        let tile = make_tile_f64(vec![b.clone(), b.clone(), b.clone(), b], 101, 1, false);
+        store.with_sample(31, make_coarse_sample(vec![Some(tile)]));
+
+        let cog = simple_cog(31, 4, SampleType::Float32);
+        let tiler = make_tiler(store);
+
+        // 3-band output with 2 rescale specs -> BadRequest
+        let err = resolve_cog_rescale_core(
+            &tiler,
+            &[
+                RescaleInput::Percentile(0.0, 100.0),
+                RescaleInput::Numeric(0.0, 1.0),
+            ],
+            &default_query(),
+            &[Arc::clone(&cog)],
+            None,
+            3,
+            SampleType::Float32,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, TilerError::BadRequest(ref msg) if msg.contains("does not match band count (3)"))
+        );
+
+        // 1-band output with 2 rescale specs -> BadRequest
+        let err = resolve_cog_rescale_core(
+            &tiler,
+            &[
+                RescaleInput::Percentile(0.0, 100.0),
+                RescaleInput::Numeric(0.0, 1.0),
+            ],
+            &default_query(),
+            &[Arc::clone(&cog)],
+            None,
+            1,
+            SampleType::Float32,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, TilerError::BadRequest(ref msg) if msg.contains("expected 1 rescale pair"))
+        );
+
+        // 2-band output (bidx=[1,2]) with 3 rescale specs -> truncates to min(3, 2) = 2
+        let mut q2 = default_query();
+        q2.bidx = vec![1, 2];
+        let (pairs, _) = resolve_cog_rescale_core(
+            &tiler,
+            &[
+                RescaleInput::Percentile(0.0, 100.0),
+                RescaleInput::Numeric(10.0, 20.0),
+                RescaleInput::Numeric(30.0, 40.0),
+            ],
+            &q2,
+            &[Arc::clone(&cog)],
+            None,
+            4,
+            SampleType::Float32,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0], (0.0, 100.0));
+        assert_eq!(pairs[1], (10.0, 20.0));
+
+        // 4-band output (bidx=[1,2,3,4]) with 2 rescale specs -> truncates to min(2, 4) = 2
+        let mut q4 = default_query();
+        q4.bidx = vec![1, 2, 3, 4];
+        let (pairs, _) = resolve_cog_rescale_core(
+            &tiler,
+            &[
+                RescaleInput::Numeric(1.0, 2.0),
+                RescaleInput::Percentile(25.0, 75.0),
+            ],
+            &q4,
+            &[cog],
+            None,
+            4,
+            SampleType::Float32,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0], (1.0, 2.0));
+        assert!((pairs[1].0 - 25.0).abs() < 1e-3 && (pairs[1].1 - 75.0).abs() < 1e-3);
+    }
+
+    #[tokio::test]
+    async fn resolve_degenerate_fallbacks_empty_all_nodata_nonfinite_and_constant() {
+        let fallback_u16 = default_rescale_for_dtype(SampleType::Uint16, true);
+
+        // 1. Empty tile list -> fallback
+        let store = MockBlockStore::default();
+        store.with_sample(41, make_coarse_sample(vec![]));
+        let tiler = make_tiler(store);
+        let (pairs, _) = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Percentile(2.0, 98.0)],
+            &default_query(),
+            &[simple_cog(41, 1, SampleType::Uint16)],
+            None,
+            1,
+            SampleType::Uint16,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(pairs, vec![fallback_u16]);
+
+        // 2. All-nodata tile (BlockStats::ALL_NODATA) -> fallback
+        let store = MockBlockStore::default();
+        store.with_sample(
+            42,
+            make_coarse_sample(vec![Some(make_tile_f64(vec![vec![1.0; 16]], 4, 4, true))]),
+        );
+        let tiler = make_tiler(store);
+        let (pairs, _) = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Percentile(2.0, 98.0)],
+            &default_query(),
+            &[simple_cog(42, 1, SampleType::Uint16)],
+            None,
+            1,
+            SampleType::Uint16,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(pairs, vec![fallback_u16]);
+
+        // 3. All non-finite values (NaN / +Inf / -Inf) -> fallback
+        let store = MockBlockStore::default();
+        store.with_sample(
+            43,
+            make_coarse_sample(vec![Some(make_tile_f64(
+                vec![vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::NAN]],
+                2,
+                2,
+                false,
+            ))]),
+        );
+        let tiler = make_tiler(store);
+        let (pairs, _) = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Percentile(2.0, 98.0)],
+            &default_query(),
+            &[simple_cog(43, 1, SampleType::Uint16)],
+            None,
+            1,
+            SampleType::Uint16,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(pairs, vec![fallback_u16]);
+
+        // 4. Mixed finite and non-finite -> ignores non-finite
+        let store = MockBlockStore::default();
+        store.with_sample(
+            44,
+            make_coarse_sample(vec![Some(make_tile_f64(
+                vec![vec![f64::NAN, 10.0, f64::INFINITY, 20.0, 30.0, f64::NEG_INFINITY]],
+                6,
+                1,
+                false,
+            ))]),
+        );
+        let tiler = make_tiler(store);
+        let (pairs, _) = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Percentile(0.0, 100.0)],
+            &default_query(),
+            &[simple_cog(44, 1, SampleType::Float32)],
+            None,
+            1,
+            SampleType::Float32,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(pairs, vec![(10.0, 30.0)]);
+
+        // 5. Constant value (lo == hi) -> widens non-degenerately
+        let store = MockBlockStore::default();
+        store.with_sample(
+            45,
+            make_coarse_sample(vec![Some(make_tile_f64(vec![vec![42.0; 16]], 4, 4, false))]),
+        );
+        let tiler = make_tiler(store);
+        let (pairs, _) = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Percentile(2.0, 98.0)],
+            &default_query(),
+            &[simple_cog(45, 1, SampleType::Float32)],
+            None,
+            1,
+            SampleType::Float32,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(pairs[0].0.is_finite() && pairs[0].1.is_finite());
+        assert!(
+            pairs[0].1 > pairs[0].0,
+            "constant sketch must widen to non-degenerate range, got {:?}",
+            pairs[0]
+        );
+        assert!(pairs[0].0 < 42.0 && pairs[0].1 > 42.0);
+    }
+
+    #[tokio::test]
+    async fn resolve_unscale_applies_scale_offset_and_separates_cache_keys() {
+        let store = MockBlockStore::default();
+        let tile = make_tile_f64(vec![vec![10.0, 20.0, 30.0, 40.0]], 4, 1, false);
+        store.with_sample(51, make_coarse_sample(vec![Some(tile)]));
+
+        let cog = synthetic_cog(
+            51,
+            1,
+            SampleType::Uint16,
+            vec![0.5],
+            vec![100.0],
+            None,
+        );
+        let tiler = make_tiler(store.clone());
+
+        // unscale = false -> raw [10, 40]
+        let mut q_raw = default_query();
+        q_raw.unscale = false;
+        let (raw_pairs, _) = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Percentile(0.0, 100.0)],
+            &q_raw,
+            &[Arc::clone(&cog)],
+            None,
+            1,
+            SampleType::Uint16,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(raw_pairs, vec![(10.0, 40.0)]);
+        assert_eq!(store.calls().len(), 1);
+
+        // unscale = true -> 0.5 * raw + 100.0 = [105, 120]; distinct cache key -> triggers sample
+        let mut q_unscaled = default_query();
+        q_unscaled.unscale = true;
+        let (unscaled_pairs, _) = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Percentile(0.0, 100.0)],
+            &q_unscaled,
+            &[Arc::clone(&cog)],
+            None,
+            1,
+            SampleType::Uint16,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(unscaled_pairs, vec![(105.0, 120.0)]);
+        assert_eq!(store.calls().len(), 2);
+
+        // nodata = Some(0.0) vs None -> distinct cache key -> triggers sample
+        let mut q_nd = default_query();
+        q_nd.nodata = Some(0.0);
+        let _ = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Percentile(0.0, 100.0)],
+            &q_nd,
+            &[cog],
+            None,
+            1,
+            SampleType::Uint16,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(store.calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn resolve_cache_hit_skips_store_and_partial_hit_samples_only_missing_bands() {
+        let store = MockBlockStore::default();
+        let b1: Vec<f64> = (0..=100).map(f64::from).collect();
+        let b2: Vec<f64> = (100..=200).map(f64::from).collect();
+        let b3: Vec<f64> = (200..=300).map(f64::from).collect();
+        let tile = make_tile_f64(vec![b1, b2, b3], 101, 1, false);
+        store.with_sample(61, make_coarse_sample(vec![Some(tile)]));
+
+        let cog = simple_cog(61, 3, SampleType::Uint16);
+        let tiler = make_tiler(store.clone());
+
+        // Warm band 1 via 3-band request where only band 1 is Percentile
+        let (p1, _) = resolve_cog_rescale_core(
+            &tiler,
+            &[
+                RescaleInput::Percentile(0.0, 100.0),
+                RescaleInput::Numeric(0.0, 1.0),
+                RescaleInput::Numeric(0.0, 1.0),
+            ],
+            &default_query(),
+            &[Arc::clone(&cog)],
+            None,
+            3,
+            SampleType::Uint16,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(p1[0], (0.0, 100.0));
+        assert_eq!(store.calls(), vec![(61, vec![1])]);
+
+        // Repeat with different percentiles on already-cached band 1 -> 0 store calls!
+        store.clear_calls();
+        let (p2, _) = resolve_cog_rescale_core(
+            &tiler,
+            &[
+                RescaleInput::Percentile(10.0, 90.0),
+                RescaleInput::Numeric(0.0, 1.0),
+                RescaleInput::Numeric(0.0, 1.0),
+            ],
+            &default_query(),
+            &[Arc::clone(&cog)],
+            None,
+            3,
+            SampleType::Uint16,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!((p2[0].0 - 10.0).abs() < 1e-3 && (p2[0].1 - 90.0).abs() < 1e-3);
+        assert!(store.calls().is_empty(), "expected full cache hit");
+
+        // Partial cache hit: band 1 cached, band 2 Numeric, band 3 cold miss -> only band 3 requested
+        store.clear_calls();
+        let (p3, _) = resolve_cog_rescale_core(
+            &tiler,
+            &[
+                RescaleInput::Percentile(0.0, 100.0),
+                RescaleInput::Numeric(5.0, 6.0),
+                RescaleInput::Percentile(0.0, 100.0),
+            ],
+            &default_query(),
+            &[cog],
+            None,
+            3,
+            SampleType::Uint16,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(p3, vec![(0.0, 100.0), (5.0, 6.0), (200.0, 300.0)]);
+        assert_eq!(store.calls(), vec![(61, vec![3])]);
+    }
+
+    #[tokio::test]
+    async fn resolve_multi_cog_with_slot_bands_and_spectral_expr() {
+        let store = MockBlockStore::default();
+        // COG 71 has 2 bands; slot_bands selects band 2 (NIR = [30, 60, 90])
+        let tile1 = make_tile_f64(vec![vec![1.0, 1.0, 1.0], vec![30.0, 60.0, 90.0]], 3, 1, false);
+        // COG 72 has 2 bands; slot_bands selects band 1 (Red = [10, 20, 10])
+        let tile2 = make_tile_f64(vec![vec![10.0, 20.0, 10.0], vec![99.0, 99.0, 99.0]], 3, 1, false);
+        store.with_sample(71, make_coarse_sample(vec![Some(tile1)]));
+        store.with_sample(72, make_coarse_sample(vec![Some(tile2)]));
+
+        let c1 = simple_cog(71, 2, SampleType::Float32);
+        let c2 = simple_cog(72, 2, SampleType::Float32);
+        let tiler = make_tiler(store.clone());
+
+        let mut q = default_query();
+        q.expr_raw = Some("ndvi".into());
+        // NDVI = (b1 - b2) / (b1 + b2):
+        // px0: (30-10)/(30+10) = 0.5
+        // px1: (60-20)/(60+20) = 0.5
+        // px2: (90-10)/(90+10) = 0.8
+        let (pairs, etag) = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Percentile(0.0, 100.0)],
+            &q,
+            &[c1, c2],
+            Some(&[2, 1]),
+            2,
+            SampleType::Float32,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(pairs.len(), 1);
+        assert!((pairs[0].0 - 0.5).abs() < 1e-4, "got {:?}", pairs[0]);
+        assert!((pairs[0].1 - 0.8).abs() < 1e-4, "got {:?}", pairs[0]);
+        assert!(
+            etag.starts_with("ar:71.s2,72.s1:"),
+            "expected slot_bands in stack_sig, got {etag}"
+        );
+        assert_eq!(store.calls(), vec![(71, vec![2]), (72, vec![1])]);
+    }
+
+    #[tokio::test]
+    async fn resolve_error_paths_band_oob_and_store_io_error() {
+        let store = MockBlockStore::default();
+        store.with_error(81, "simulated object store failure");
+
+        let cog = simple_cog(81, 2, SampleType::Uint8);
+        let tiler = make_tiler(store.clone());
+
+        // Out-of-range band index fails before hitting store
+        let mut q_oob = default_query();
+        q_oob.bidx = vec![99];
+        let err = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Percentile(2.0, 98.0)],
+            &q_oob,
+            &[Arc::clone(&cog)],
+            None,
+            2,
+            SampleType::Uint8,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, TilerError::BadRequest(ref msg) if msg.contains("out of range")));
+        assert!(store.calls().is_empty());
+
+        // Valid band index hitting failing store propagates TilerError::Io
+        let err = resolve_cog_rescale_core(
+            &tiler,
+            &[RescaleInput::Percentile(2.0, 98.0)],
+            &default_query(),
+            &[cog],
+            None,
+            1,
+            SampleType::Uint8,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, TilerError::Io(IoError::Transport(_))));
+        assert_eq!(store.calls(), vec![(81, vec![1])]);
+    }
+}
