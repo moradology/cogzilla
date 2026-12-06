@@ -466,6 +466,7 @@ struct EngineTables {
     opened_zarr: FxHashMap<(String, String, String), Arc<CachedZarr>>,
     max_opened_zarr: usize,
     zarr_lru_seq: u64,
+    zarr_clear_epoch: u64,
     zarr_latest_ttl: Duration,
     compiled_render_opts: FxHashMap<u32, Arc<CompiledRenderOptions>>,
     compiled_zarr_opts: FxHashMap<u32, Arc<CompiledZarrOptions>>,
@@ -507,6 +508,7 @@ impl Default for EngineTables {
             opened_zarr: FxHashMap::default(),
             max_opened_zarr: MAX_WASM_OPENED_ZARR_ENTRIES,
             zarr_lru_seq: 0,
+            zarr_clear_epoch: 0,
             zarr_latest_ttl: DEFAULT_ZARR_LATEST_TTL,
             compiled_render_opts: FxHashMap::default(),
             compiled_zarr_opts: FxHashMap::default(),
@@ -994,16 +996,29 @@ impl WasmEngine {
     fn cache_opened_zarr(
         &self,
         cache_key: (String, String, String),
+        clear_epoch: u64,
         observed: Option<&Arc<CachedZarr>>,
         reader: Arc<ZarrReader<WasmByteStore>>,
         meta: ZarrMetadata,
         resolved_fingerprint: Vec<(String, usize, String)>,
     ) -> Arc<CachedZarr> {
         self.with_tables_mut(|t| {
-            let publish = match t.opened_zarr.get(&cache_key) {
-                Some(current) if observed.is_some_and(|prev| Arc::ptr_eq(prev, current)) => true,
-                Some(current) => return Arc::clone(current),
-                None => observed.is_none(), // An evicted snapshot stays evicted.
+            let publish = if t.zarr_clear_epoch != clear_epoch {
+                false
+            } else {
+                match t.opened_zarr.get(&cache_key) {
+                    Some(current) => match observed {
+                        Some(prev)
+                            if Arc::ptr_eq(prev, current)
+                                || (current.resolved_fingerprint == prev.resolved_fingerprint
+                                    && resolved_fingerprint != prev.resolved_fingerprint) =>
+                        {
+                            true
+                        }
+                        _ => return Arc::clone(current),
+                    },
+                    None => true,
+                }
             };
             let seq = t.next_zarr_seq();
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
@@ -1034,13 +1049,13 @@ impl WasmEngine {
         let parsed_sel = split_zarr_sel_shorthands(sel);
         let is_dynamic = !parsed_sel.latest_dims.is_empty();
 
-        let (existing, latest_ttl) = self.with_tables_mut(|t| {
+        let (existing, latest_ttl, clear_epoch) = self.with_tables_mut(|t| {
             let entry = t.opened_zarr.get(&cache_key).cloned();
             if let Some(ref e) = entry {
                 let seq = t.next_zarr_seq();
                 e.last_used.store(seq, Ordering::Relaxed);
             }
-            (entry, t.zarr_latest_ttl)
+            (entry, t.zarr_latest_ttl, t.zarr_clear_epoch)
         });
         if let Some(ref entry) = existing
             && (!is_dynamic || (latest_ttl > Duration::ZERO && entry.fetched_at.elapsed() < latest_ttl))
@@ -1186,6 +1201,7 @@ impl WasmEngine {
             {
                 return Ok(self.cache_opened_zarr(
                     cache_key,
+                    clear_epoch,
                     Some(prev),
                     Arc::clone(&prev.reader),
                     prev.meta.clone(),
@@ -1252,7 +1268,14 @@ impl WasmEngine {
             time_steps,
             selected_time_idx,
         };
-        Ok(self.cache_opened_zarr(cache_key, existing.as_ref(), reader, meta, resolved_fingerprint))
+        Ok(self.cache_opened_zarr(
+            cache_key,
+            clear_epoch,
+            existing.as_ref(),
+            reader,
+            meta,
+            resolved_fingerprint,
+        ))
     }
 
     /// Open a Zarr v2/v3 dataset and return its bounds, zoom range, dimensions, and time info.
@@ -1532,6 +1555,7 @@ impl WasmEngine {
         self.with_tables_mut(|t| {
             t.local_aliases.clear();
             t.opened_zarr.clear();
+            t.zarr_clear_epoch = t.zarr_clear_epoch.wrapping_add(1);
             t.compiled_render_opts.clear();
             t.compiled_zarr_opts.clear();
         });
