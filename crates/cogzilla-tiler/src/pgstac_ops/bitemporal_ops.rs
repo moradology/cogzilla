@@ -81,9 +81,12 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
     for (w_idx, win) in windows.iter().enumerate() {
         let mut acc = RasterWindowAcc::new(win.selection, p.quality_expr, total_px, limits);
 
-        for (scene_i, (item_label, hrefs)) in win.scenes.iter().take(p.max_scenes_per_tile).enumerate() {
+        'scene: for (scene_i, (item_label, hrefs)) in win.scenes.iter().take(p.max_scenes_per_tile).enumerate() {
             if scene_i > 0 {
                 tokio::task::consume_budget().await;
+            }
+            if p.assets.is_empty() || hrefs.len() != p.assets.len() {
+                continue;
             }
             let mut cogs = Vec::with_capacity(hrefs.len());
             for h in hrefs {
@@ -112,7 +115,6 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
             acc.check_planned_bands(planned_scene_nb)?;
 
             let mut scene_bytes: Vec<u8> = Vec::new();
-            let mut scene_nb = 0usize;
             let mut scene_integer = true;
             for (spec, cog) in p.assets.iter().zip(&cogs) {
                 let db = cog.index.full_res().samples_per_pixel;
@@ -162,22 +164,15 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                 .await
                 {
                     Ok(b) => b,
-                    Err(TilerError::NotFound(_)) => {
-                        scene_nb = 0;
-                        break;
-                    }
+                    Err(TilerError::NotFound(_)) => continue 'scene,
                     Err(e) => return Err(e),
                 };
-                if total_px > 0 && raw.len() == bands_sel.len() * total_px * 8 {
-                    scene_nb += bands_sel.len();
-                    scene_bytes.extend_from_slice(&raw);
+                if raw.len() != bands_sel.len() * total_px * 8 {
+                    continue 'scene;
                 }
+                scene_bytes.extend_from_slice(&raw);
             }
-            if scene_nb == 0 || scene_bytes.len() != scene_nb * total_px * 8 {
-                continue;
-            }
-            let Some(last) = cogs.last() else { continue };
-            let absent = crate::mosaic::fold::scene_absent_f64(p.nodata, last);
+            let absent = crate::mosaic::fold::scene_absent_f64(p.nodata, &cogs[cogs.len() - 1]);
             if acc.push(&scene_bytes, absent, scene_integer)?.record(&mut used_assets, w_idx, item_label) {
                 break;
             }
@@ -228,18 +223,16 @@ pub async fn composite_windows_point<S: CogBlockStore>(
 
     for (w_idx, win) in windows.iter().enumerate() {
         let mut acc = PointWindowAcc::new(win.selection, quality_expr);
-        for (item_label, hrefs) in win.scenes.iter().take(max_scenes_per_tile) {
+        'scene: for (item_label, hrefs) in win.scenes.iter().take(max_scenes_per_tile) {
+            if assets.is_empty() || hrefs.len() != assets.len() {
+                continue;
+            }
             let mut scene_vals = Vec::new();
             let mut integer = !unscale;
             let mut absent = 0.0;
-            let mut missed = false;
             for (spec, href) in assets.iter().zip(hrefs) {
-                let cog = match tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata)) {
-                    Ok(c) => c,
-                    Err(_) => {
-                        missed = true;
-                        break;
-                    }
+                let Ok(cog) = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata)) else {
+                    continue 'scene;
                 };
                 integer &= cog.index.full_res().sample_type.storable_range().is_some();
                 absent = crate::mosaic::fold::scene_absent_f64(nodata, &cog);
@@ -260,10 +253,7 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                 .await
                 {
                     Ok(s) if s.blocks_fetched > 0 => s,
-                    Ok(_) | Err(TilerError::NotFound(_)) => {
-                        missed = true;
-                        break;
-                    }
+                    Ok(_) | Err(TilerError::NotFound(_)) => continue 'scene,
                     Err(e) => return Err(e),
                 };
                 let bands: Vec<f64> = sampled
@@ -276,9 +266,6 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                     .collect();
                 let (aplan, _) = asset_bands(spec, bands.len(), asset_as_band)?;
                 aplan.pixel(&bands, &mut scene_vals);
-            }
-            if missed {
-                continue;
             }
             if acc.push(&scene_vals, integer, absent)?.record(&mut used_assets, w_idx, item_label) {
                 break;
