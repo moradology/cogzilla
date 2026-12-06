@@ -480,99 +480,19 @@ async fn remote_cog_multi_cog_and_mosaic_parity_over_memory_store() {
 async fn zarr_v3_open_shorthands_and_render_parity() {
     let store = WasmByteStore::new();
     let base = "https://example.test/gfs.zarr";
-
-    // Minimal Zarr v3 root group + 3D variable (time=2, y=4, x=4) + 1D lat/lon/time coords.
-    store.insert_remote(
-        format!("{base}/zarr.json"),
-        Bytes::from_static(
-            br#"{
-                "zarr_format": 3,
-                "node_type": "group",
-                "attributes": {},
-                "consolidated_metadata": {
-                    "kind": "inline",
-                    "must_understand": false,
-                    "metadata": {
-                        "temperature_2m": {
-                            "zarr_format": 3,
-                            "node_type": "array",
-                            "shape": [2, 4, 4],
-                            "data_type": "float32",
-                            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [1, 4, 4] } },
-                            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-                            "fill_value": "NaN",
-                            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                            "dimension_names": ["init_time", "latitude", "longitude"],
-                            "attributes": {}
-                        },
-                        "latitude": {
-                            "zarr_format": 3,
-                            "node_type": "array",
-                            "shape": [4],
-                            "data_type": "float64",
-                            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
-                            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-                            "fill_value": "NaN",
-                            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                            "dimension_names": ["latitude"],
-                            "attributes": { "standard_name": "latitude" }
-                        },
-                        "longitude": {
-                            "zarr_format": 3,
-                            "node_type": "array",
-                            "shape": [4],
-                            "data_type": "float64",
-                            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
-                            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-                            "fill_value": "NaN",
-                            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                            "dimension_names": ["longitude"],
-                            "attributes": { "standard_name": "longitude" }
-                        },
-                        "init_time": {
-                            "zarr_format": 3,
-                            "node_type": "array",
-                            "shape": [2],
-                            "data_type": "int64",
-                            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2] } },
-                            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-                            "fill_value": 0,
-                            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                            "dimension_names": ["init_time"],
-                            "attributes": { "units": "seconds since 1970-01-01T00:00:00Z" }
-                        }
-                    }
-                }
-            }"#,
-        ),
+    let chunk0: Vec<f32> = (0..16).map(|i| 5.0_f32 + i as f32).collect();
+    let chunk1: Vec<f32> = (0..16).map(|i| 20.0_f32 + i as f32).collect();
+    seed_zarr_v3_3d(
+        &store,
+        base,
+        2,
+        r#""data_type":"int64","fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{"units":"seconds since 1970-01-01T00:00:00Z"}"#,
+        [1_700_000_000_i64, 1_700_021_600_i64]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect(),
+        &[&chunk0, &chunk1],
     );
-
-    let lats: Vec<u8> = [60.0_f64, 20.0, -20.0, -60.0]
-        .into_iter()
-        .flat_map(f64::to_le_bytes)
-        .collect();
-    let lons: Vec<u8> = [-120.0_f64, -40.0, 40.0, 120.0]
-        .into_iter()
-        .flat_map(f64::to_le_bytes)
-        .collect();
-    let times: Vec<u8> = [1_700_000_000_i64, 1_700_021_600_i64]
-        .into_iter()
-        .flat_map(i64::to_le_bytes)
-        .collect();
-    let chunk0: Vec<u8> = (0..16)
-        .map(|i| 5.0_f32 + i as f32)
-        .flat_map(f32::to_le_bytes)
-        .collect();
-    let chunk1: Vec<u8> = (0..16)
-        .map(|i| 20.0_f32 + i as f32)
-        .flat_map(f32::to_le_bytes)
-        .collect();
-
-    store.insert_remote(format!("{base}/latitude/c/0"), Bytes::from(lats));
-    store.insert_remote(format!("{base}/longitude/c/0"), Bytes::from(lons));
-    store.insert_remote(format!("{base}/init_time/c/0"), Bytes::from(times));
-    store.insert_remote(format!("{base}/temperature_2m/c/0/0/0"), Bytes::from(chunk0));
-    store.insert_remote(format!("{base}/temperature_2m/c/1/0/0"), Bytes::from(chunk1));
 
     let engine = WasmEngine::new(store);
     let meta_latest = engine
@@ -755,100 +675,68 @@ fn encode_vlen_utf8(items: &[&str]) -> Bytes {
     Bytes::from(out)
 }
 
+fn zarr_v3_array_json(shape: &str, chunks: &str, dims: &str, body_fields: &str) -> String {
+    format!(
+        r#"{{"zarr_format":3,"node_type":"array","shape":{shape},"chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":{chunks}}}}},"chunk_key_encoding":{{"name":"default","configuration":{{"separator":"/"}}}},"dimension_names":{dims},{body_fields}}}"#
+    )
+}
+
+fn zarr_v3_lat_lon_jsons() -> (String, String) {
+    let f64_tail = r#""data_type":"float64","fill_value":"NaN","codecs":[{"name":"bytes","configuration":{"endian":"little"}}]"#;
+    (
+        zarr_v3_array_json("[4]", "[4]", r#"["latitude"]"#, &format!(r#"{f64_tail},"attributes":{{"standard_name":"latitude"}}"#)),
+        zarr_v3_array_json("[4]", "[4]", r#"["longitude"]"#, &format!(r#"{f64_tail},"attributes":{{"standard_name":"longitude"}}"#)),
+    )
+}
+
+fn seed_zarr_v3_3d(
+    store: &WasmByteStore,
+    base: &str,
+    n: usize,
+    time_fields: &str,
+    time_bytes: Bytes,
+    slices: &[&[f32]],
+) {
+    assert_eq!(n, slices.len());
+    let (lat_json, lon_json) = zarr_v3_lat_lon_jsons();
+    let var_json = zarr_v3_array_json(
+        &format!("[{n},4,4]"),
+        "[1,4,4]",
+        r#"["init_time","latitude","longitude"]"#,
+        r#""data_type":"float32","fill_value":"NaN","codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{}"#,
+    );
+    let time_json = zarr_v3_array_json(&format!("[{n}]"), &format!("[{n}]"), r#"["init_time"]"#, time_fields);
+    let root_json = format!(
+        r#"{{"zarr_format":3,"node_type":"group","attributes":{{}},"consolidated_metadata":{{"kind":"inline","must_understand":false,"metadata":{{"temperature_2m":{var_json},"latitude":{lat_json},"longitude":{lon_json},"init_time":{time_json}}}}}}}"#
+    );
+    store.insert_remote(format!("{base}/zarr.json"), Bytes::from(root_json));
+    let lats: Vec<u8> = [60.0_f64, 20.0, -20.0, -60.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    let lons: Vec<u8> = [-120.0_f64, -40.0, 40.0, 120.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    store.insert_remote(format!("{base}/latitude/c/0"), Bytes::from(lats));
+    store.insert_remote(format!("{base}/longitude/c/0"), Bytes::from(lons));
+    store.insert_remote(format!("{base}/init_time/c/0"), time_bytes);
+    for (idx, vals) in slices.iter().enumerate() {
+        let chunk: Vec<u8> = vals.iter().copied().flat_map(f32::to_le_bytes).collect();
+        store.insert_remote(format!("{base}/temperature_2m/c/{idx}/0/0"), Bytes::from(chunk));
+    }
+}
+
 fn seed_zarr_v3_numeric_time(
     store: &WasmByteStore,
     base: &str,
     times: &[i64],
     slice_values: &[f32],
 ) {
-    assert_eq!(times.len(), slice_values.len());
-    let n = times.len();
-    let root_json = format!(
-        r#"{{
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {{}},
-            "consolidated_metadata": {{
-                "kind": "inline",
-                "must_understand": false,
-                "metadata": {{
-                    "temperature_2m": {{
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [{n}, 4, 4],
-                        "data_type": "float32",
-                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [1, 4, 4] }} }},
-                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
-                        "fill_value": "NaN",
-                        "codecs": [{{ "name": "bytes", "configuration": {{ "endian": "little" }} }}],
-                        "dimension_names": ["init_time", "latitude", "longitude"],
-                        "attributes": {{}}
-                    }},
-                    "latitude": {{
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [4],
-                        "data_type": "float64",
-                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [4] }} }},
-                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
-                        "fill_value": "NaN",
-                        "codecs": [{{ "name": "bytes", "configuration": {{ "endian": "little" }} }}],
-                        "dimension_names": ["latitude"],
-                        "attributes": {{ "standard_name": "latitude" }}
-                    }},
-                    "longitude": {{
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [4],
-                        "data_type": "float64",
-                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [4] }} }},
-                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
-                        "fill_value": "NaN",
-                        "codecs": [{{ "name": "bytes", "configuration": {{ "endian": "little" }} }}],
-                        "dimension_names": ["longitude"],
-                        "attributes": {{ "standard_name": "longitude" }}
-                    }},
-                    "init_time": {{
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [{n}],
-                        "data_type": "int64",
-                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [{n}] }} }},
-                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
-                        "fill_value": 0,
-                        "codecs": [{{ "name": "bytes", "configuration": {{ "endian": "little" }} }}],
-                        "dimension_names": ["init_time"],
-                        "attributes": {{ "units": "seconds since 1970-01-01T00:00:00Z" }}
-                    }}
-                }}
-            }}
-        }}"#
+    let slices: Vec<[f32; 16]> = slice_values.iter().map(|&v| [v; 16]).collect();
+    let refs: Vec<&[f32]> = slices.iter().map(|s| s.as_slice()).collect();
+    seed_zarr_v3_3d(
+        store,
+        base,
+        times.len(),
+        r#""data_type":"int64","fill_value":0,"codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{"units":"seconds since 1970-01-01T00:00:00Z"}"#,
+        times.iter().copied().flat_map(i64::to_le_bytes).collect(),
+        &refs,
     );
-    store.insert_remote(format!("{base}/zarr.json"), Bytes::from(root_json));
-
-    let lats: Vec<u8> = [60.0_f64, 20.0, -20.0, -60.0]
-        .into_iter()
-        .flat_map(f64::to_le_bytes)
-        .collect();
-    let lons: Vec<u8> = [-120.0_f64, -40.0, 40.0, 120.0]
-        .into_iter()
-        .flat_map(f64::to_le_bytes)
-        .collect();
-    let time_bytes: Vec<u8> = times.iter().copied().flat_map(i64::to_le_bytes).collect();
-    store.insert_remote(format!("{base}/latitude/c/0"), Bytes::from(lats));
-    store.insert_remote(format!("{base}/longitude/c/0"), Bytes::from(lons));
-    store.insert_remote(format!("{base}/init_time/c/0"), Bytes::from(time_bytes));
-
-    for (idx, &val) in slice_values.iter().enumerate() {
-        let chunk: Vec<u8> = (0..16)
-            .map(|_| val)
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        store.insert_remote(
-            format!("{base}/temperature_2m/c/{idx}/0/0"),
-            Bytes::from(chunk),
-        );
-    }
 }
 
 fn seed_zarr_v3_string_time(
@@ -857,93 +745,16 @@ fn seed_zarr_v3_string_time(
     times: &[&str],
     slice_values: &[f32],
 ) {
-    assert_eq!(times.len(), slice_values.len());
-    let n = times.len();
-    let root_json = format!(
-        r#"{{
-            "zarr_format": 3,
-            "node_type": "group",
-            "attributes": {{}},
-            "consolidated_metadata": {{
-                "kind": "inline",
-                "must_understand": false,
-                "metadata": {{
-                    "temperature_2m": {{
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [{n}, 4, 4],
-                        "data_type": "float32",
-                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [1, 4, 4] }} }},
-                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
-                        "fill_value": "NaN",
-                        "codecs": [{{ "name": "bytes", "configuration": {{ "endian": "little" }} }}],
-                        "dimension_names": ["init_time", "latitude", "longitude"],
-                        "attributes": {{}}
-                    }},
-                    "latitude": {{
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [4],
-                        "data_type": "float64",
-                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [4] }} }},
-                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
-                        "fill_value": "NaN",
-                        "codecs": [{{ "name": "bytes", "configuration": {{ "endian": "little" }} }}],
-                        "dimension_names": ["latitude"],
-                        "attributes": {{ "standard_name": "latitude" }}
-                    }},
-                    "longitude": {{
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [4],
-                        "data_type": "float64",
-                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [4] }} }},
-                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
-                        "fill_value": "NaN",
-                        "codecs": [{{ "name": "bytes", "configuration": {{ "endian": "little" }} }}],
-                        "dimension_names": ["longitude"],
-                        "attributes": {{ "standard_name": "longitude" }}
-                    }},
-                    "init_time": {{
-                        "zarr_format": 3,
-                        "node_type": "array",
-                        "shape": [{n}],
-                        "data_type": "string",
-                        "chunk_grid": {{ "name": "regular", "configuration": {{ "chunk_shape": [{n}] }} }},
-                        "chunk_key_encoding": {{ "name": "default", "configuration": {{ "separator": "/" }} }},
-                        "fill_value": "",
-                        "codecs": [{{ "name": "vlen-utf8" }}],
-                        "dimension_names": ["init_time"],
-                        "attributes": {{}}
-                    }}
-                }}
-            }}
-        }}"#
+    let slices: Vec<[f32; 16]> = slice_values.iter().map(|&v| [v; 16]).collect();
+    let refs: Vec<&[f32]> = slices.iter().map(|s| s.as_slice()).collect();
+    seed_zarr_v3_3d(
+        store,
+        base,
+        times.len(),
+        r#""data_type":"string","fill_value":"","codecs":[{"name":"vlen-utf8"}],"attributes":{}"#,
+        encode_vlen_utf8(times),
+        &refs,
     );
-    store.insert_remote(format!("{base}/zarr.json"), Bytes::from(root_json));
-
-    let lats: Vec<u8> = [60.0_f64, 20.0, -20.0, -60.0]
-        .into_iter()
-        .flat_map(f64::to_le_bytes)
-        .collect();
-    let lons: Vec<u8> = [-120.0_f64, -40.0, 40.0, 120.0]
-        .into_iter()
-        .flat_map(f64::to_le_bytes)
-        .collect();
-    store.insert_remote(format!("{base}/latitude/c/0"), Bytes::from(lats));
-    store.insert_remote(format!("{base}/longitude/c/0"), Bytes::from(lons));
-    store.insert_remote(format!("{base}/init_time/c/0"), encode_vlen_utf8(times));
-
-    for (idx, &val) in slice_values.iter().enumerate() {
-        let chunk: Vec<u8> = (0..16)
-            .map(|_| val)
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        store.insert_remote(
-            format!("{base}/temperature_2m/c/{idx}/0/0"),
-            Bytes::from(chunk),
-        );
-    }
 }
 
 #[tokio::test]
@@ -1565,77 +1376,25 @@ async fn wasm_opens_and_renders_non_consolidated_zarr_v3_store_1830() {
     let base = "https://example.test/unconsolidated.zarr";
 
     // Unconsolidated Zarr v3 root group (NO `consolidated_metadata`!)
+    let (lat_json, lon_json) = zarr_v3_lat_lon_jsons();
+    let temp_json = zarr_v3_array_json(
+        "[4,4]",
+        "[4,4]",
+        r#"["latitude","longitude"]"#,
+        r#""data_type":"float32","fill_value":"NaN","codecs":[{"name":"bytes","configuration":{"endian":"little"}}],"attributes":{}"#,
+    );
     store.insert_remote(
         format!("{base}/zarr.json"),
         Bytes::from_static(br#"{"zarr_format":3,"node_type":"group","attributes":{}}"#),
     );
-    store.insert_remote(
-        format!("{base}/temp/zarr.json"),
-        Bytes::from_static(
-            br#"{
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [4, 4],
-                "data_type": "float32",
-                "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4, 4] } },
-                "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-                "fill_value": "NaN",
-                "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                "dimension_names": ["latitude", "longitude"],
-                "attributes": {}
-            }"#,
-        ),
-    );
-    store.insert_remote(
-        format!("{base}/latitude/zarr.json"),
-        Bytes::from_static(
-            br#"{
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [4],
-                "data_type": "float64",
-                "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
-                "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-                "fill_value": "NaN",
-                "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                "dimension_names": ["latitude"],
-                "attributes": { "standard_name": "latitude" }
-            }"#,
-        ),
-    );
-    store.insert_remote(
-        format!("{base}/longitude/zarr.json"),
-        Bytes::from_static(
-            br#"{
-                "zarr_format": 3,
-                "node_type": "array",
-                "shape": [4],
-                "data_type": "float64",
-                "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [4] } },
-                "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-                "fill_value": "NaN",
-                "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-                "dimension_names": ["longitude"],
-                "attributes": { "standard_name": "longitude" }
-            }"#,
-        ),
-    );
-    let mut lat_bytes = Vec::new();
-    for v in [60.0_f64, 20.0, -20.0, -60.0] {
-        lat_bytes.extend_from_slice(&v.to_le_bytes());
-    }
+    store.insert_remote(format!("{base}/temp/zarr.json"), Bytes::from(temp_json));
+    store.insert_remote(format!("{base}/latitude/zarr.json"), Bytes::from(lat_json));
+    store.insert_remote(format!("{base}/longitude/zarr.json"), Bytes::from(lon_json));
+    let lat_bytes: Vec<u8> = [60.0_f64, 20.0, -20.0, -60.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    let lon_bytes: Vec<u8> = [-135.0_f64, -45.0, 45.0, 135.0].into_iter().flat_map(f64::to_le_bytes).collect();
+    let data_bytes: Vec<u8> = std::iter::repeat_n(128.0_f32, 16).flat_map(f32::to_le_bytes).collect();
     store.insert_remote(format!("{base}/latitude/c/0"), lat_bytes);
-
-    let mut lon_bytes = Vec::new();
-    for v in [-135.0_f64, -45.0, 45.0, 135.0] {
-        lon_bytes.extend_from_slice(&v.to_le_bytes());
-    }
     store.insert_remote(format!("{base}/longitude/c/0"), lon_bytes);
-
-    let mut data_bytes = Vec::new();
-    for _ in 0..16 {
-        data_bytes.extend_from_slice(&128.0_f32.to_le_bytes());
-    }
     store.insert_remote(format!("{base}/temp/c/0/0"), data_bytes);
 
     let engine = WasmEngine::new(store);
