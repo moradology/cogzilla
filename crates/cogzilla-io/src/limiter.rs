@@ -316,10 +316,7 @@ impl AimdLimiter {
             let mut st = self.state.lock();
             if st.waiters.is_empty() && st.in_flight < self.effective_limit(st.limit) {
                 st.in_flight += 1;
-                return AimdPermit {
-                    limiter: self,
-                    finished: false,
-                };
+                return self.permit();
             }
             let (tx, rx) = oneshot::channel();
             st.waiters.push_back(tx);
@@ -338,7 +335,7 @@ impl AimdLimiter {
                     self.rx.close();
                     // If a permit was handed to us right as we were cancelled, release it.
                     if self.rx.try_recv().is_ok() {
-                        self.limiter.release_neutral();
+                        self.limiter.release(Outcome::Neutral);
                     } else {
                         // Prune closed waiters so repeated timeouts on a saturated origin cannot
                         // accumulate unbounded dead senders in `st.waiters`.
@@ -377,10 +374,7 @@ impl AimdLimiter {
             );
             metrics.waiters.fetch_sub(1, Ordering::Relaxed);
         }
-        AimdPermit {
-            limiter: self,
-            finished: false,
-        }
+        self.permit()
     }
 
     /// Acquire a concurrency permit, failing with [`IoError::UpstreamTimeout`] if no permit
@@ -390,10 +384,7 @@ impl AimdLimiter {
             let mut st = self.state.lock();
             if st.waiters.is_empty() && st.in_flight < self.effective_limit(st.limit) {
                 st.in_flight += 1;
-                return Ok(AimdPermit {
-                    limiter: self,
-                    finished: false,
-                });
+                return Ok(self.permit());
             }
             let limit = self.effective_limit(st.limit);
             let in_flight = st.in_flight;
@@ -464,40 +455,45 @@ impl AimdLimiter {
         self.state.lock().throttles
     }
 
-    fn release_success(&self) {
+    fn permit(&self) -> AimdPermit<'_> {
+        AimdPermit {
+            limiter: self,
+            outcome: Outcome::Neutral,
+        }
+    }
+
+    fn release(&self, outcome: Outcome) {
         let mut st = self.state.lock();
         st.in_flight = st.in_flight.saturating_sub(1);
-        if st.limit < self.max_limit as f64 {
-            st.limit = (st.limit + 0.25).min(self.max_limit as f64);
+        match outcome {
+            Outcome::Neutral => {}
+            Outcome::Success => st.limit = (st.limit + 0.25).min(self.max_limit as f64),
+            Outcome::Throttle => {
+                st.throttles += 1;
+                st.limit = (st.limit * 0.7).max(self.min_limit as f64);
+            }
         }
         self.wake_waiters_locked(&mut st);
     }
+}
 
-    fn release_throttle(&self) {
-        let mut st = self.state.lock();
-        st.in_flight = st.in_flight.saturating_sub(1);
-        st.throttles += 1;
-        st.limit = (st.limit * 0.7).max(self.min_limit as f64);
-        self.wake_waiters_locked(&mut st);
-    }
-
-    fn release_neutral(&self) {
-        let mut st = self.state.lock();
-        st.in_flight = st.in_flight.saturating_sub(1);
-        self.wake_waiters_locked(&mut st);
-    }
+#[derive(Clone, Copy, Debug)]
+enum Outcome {
+    Neutral,
+    Success,
+    Throttle,
 }
 
 /// RAII concurrency permit for a single upstream HTTP/S3 fetch attempt.
 pub struct AimdPermit<'a> {
     limiter: &'a AimdLimiter,
-    finished: bool,
+    outcome: Outcome,
 }
 
 impl std::fmt::Debug for AimdPermit<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AimdPermit")
-            .field("finished", &self.finished)
+            .field("outcome", &self.outcome)
             .finish_non_exhaustive()
     }
 }
@@ -505,23 +501,19 @@ impl std::fmt::Debug for AimdPermit<'_> {
 impl AimdPermit<'_> {
     /// Mark this attempt as clean (`200`/`206`/`304`), gently recovering the concurrency window.
     pub fn on_success(mut self) {
-        self.finished = true;
-        self.limiter.release_success();
+        self.outcome = Outcome::Success;
     }
 
     /// Mark this attempt as throttled/timed out (`429`, `503` with `Retry-After`, or timeout),
     /// backing off ×0.7 for this origin.
     pub fn on_throttle(mut self) {
-        self.finished = true;
-        self.limiter.release_throttle();
+        self.outcome = Outcome::Throttle;
     }
 }
 
 impl Drop for AimdPermit<'_> {
     fn drop(&mut self) {
-        if !self.finished {
-            self.limiter.release_neutral();
-        }
+        self.limiter.release(self.outcome);
     }
 }
 

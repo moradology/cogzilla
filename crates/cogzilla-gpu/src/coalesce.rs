@@ -1312,11 +1312,9 @@ struct JobSlot {
     pan_v_buf: ShrinkableBuffer<wgpu::Buffer>,
     out_buf: ShrinkableBuffer<wgpu::Buffer>,
     scratch_slab_buf: Option<wgpu::Buffer>,
-    scratch_slab_words_cap: usize,
     jpeg_params_buf: wgpu::Buffer,
     jpeg_inv_q_buf: wgpu::Buffer,
     jpeg_out_buf: Option<wgpu::Buffer>,
-    jpeg_out_cap_words: usize,
     stats_slot: Option<crate::stats::StatsBuffers>,
     shrink_tracker: IdleShrinkTracker,
     used_oversized_this_frame: bool,
@@ -1332,6 +1330,30 @@ const COAL_OUT_SPEC: BufSpec = BufSpec {
     usage: wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_SRC),
     max_retained: MAX_RETAINED_SLOT_OUT_WORDS,
 };
+
+const COAL_SCRATCH_SPEC: BufSpec = BufSpec {
+    label: "cogzilla-coal-scratch-slab",
+    usage: COAL_OUT_SPEC.usage.union(wgpu::BufferUsages::COPY_DST),
+    ..COAL_OUT_SPEC
+};
+
+fn word_capacity(buf: &Option<wgpu::Buffer>) -> u64 {
+    buf.as_ref().map_or(0, |buf| buf.size() / 4)
+}
+
+fn grow_lazy_words(
+    device: &wgpu::Device,
+    buf: &mut Option<wgpu::Buffer>,
+    words: usize,
+    spec: BufSpec,
+) -> Result<(), GpuError> {
+    if word_capacity(buf) < words.max(1) as u64 {
+        let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
+        let capacity = words.next_power_of_two().min(max_words.max(words));
+        *buf = Some(with_error_scopes(device, || spec.alloc(device, capacity))?);
+    }
+    Ok(())
+}
 
 impl JobSlot {
     fn new(device: &wgpu::Device) -> Result<Self, GpuError> {
@@ -1364,20 +1386,14 @@ impl JobSlot {
                 pan_v_buf: ShrinkableBuffer::new(COAL_COORD_SPEC.alloc(device, init_coord), init_coord),
                 out_buf: ShrinkableBuffer::new(COAL_OUT_SPEC.alloc(device, init_words), init_words),
                 scratch_slab_buf: None,
-                scratch_slab_words_cap: 0,
                 jpeg_params_buf: create_uniform_buf::<crate::jpeg::JpegParams>(device, "cogzilla-coal-jpeg-params"),
                 jpeg_inv_q_buf: create_buf(device, "cogzilla-coal-jpeg-inv-q", (128 * 4) as u64, storage_dst),
                 jpeg_out_buf: None,
-                jpeg_out_cap_words: 0,
                 stats_slot: None,
                 shrink_tracker: IdleShrinkTracker::new(),
                 used_oversized_this_frame: false,
             }
         })
-    }
-
-    fn alloc_out(device: &wgpu::Device, words: usize) -> Result<wgpu::Buffer, GpuError> {
-        with_error_scopes(device, || COAL_OUT_SPEC.alloc(device, words))
     }
 
     fn ensure_caps(
@@ -1415,23 +1431,11 @@ impl JobSlot {
         Ok(())
     }
 
-    fn ensure_jpeg_caps(
-        &mut self,
-        device: &wgpu::Device,
-        jpeg_words: usize,
-    ) -> Result<(), GpuError> {
+    fn ensure_jpeg_caps(&mut self, device: &wgpu::Device, jpeg_words: usize) -> Result<(), GpuError> {
         if jpeg_words > MAX_RETAINED_SLOT_JPEG_WORDS {
             self.used_oversized_this_frame = true;
         }
-        let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
-        if jpeg_words > self.jpeg_out_cap_words || self.jpeg_out_buf.is_none() {
-            let next_cap = jpeg_words
-                .next_power_of_two()
-                .min(max_words.max(jpeg_words));
-            self.jpeg_out_buf = Some(Self::alloc_out(device, next_cap)?);
-            self.jpeg_out_cap_words = next_cap;
-        }
-        Ok(())
+        grow_lazy_words(device, &mut self.jpeg_out_buf, jpeg_words, COAL_OUT_SPEC)
     }
 
     fn ensure_stats_slot(&mut self, device: &wgpu::Device) -> Result<(), GpuError> {
@@ -1445,12 +1449,12 @@ impl JobSlot {
 
     fn is_oversized(&self) -> bool {
         self.out_buf.capacity() > MAX_RETAINED_SLOT_OUT_WORDS
-            || self.jpeg_out_cap_words > MAX_RETAINED_SLOT_JPEG_WORDS
+            || word_capacity(&self.jpeg_out_buf) > MAX_RETAINED_SLOT_JPEG_WORDS as u64
             || self.u_buf.capacity() > MAX_RETAINED_SLOT_COORD_WORDS
             || self.v_buf.capacity() > MAX_RETAINED_SLOT_COORD_WORDS
             || self.pan_u_buf.capacity() > MAX_RETAINED_SLOT_COORD_WORDS
             || self.pan_v_buf.capacity() > MAX_RETAINED_SLOT_COORD_WORDS
-            || self.scratch_slab_words_cap > MAX_RETAINED_SLOT_OUT_WORDS
+            || word_capacity(&self.scratch_slab_buf) > MAX_RETAINED_SLOT_OUT_WORDS as u64
             || self.aux_buf.capacity() > MAX_RETAINED_SLOT_AUX_WORDS
     }
 
@@ -1464,17 +1468,15 @@ impl JobSlot {
             return;
         }
         COAL_OUT_SPEC.shrink(device, &mut self.out_buf);
-        if self.jpeg_out_cap_words > MAX_RETAINED_SLOT_JPEG_WORDS {
+        if word_capacity(&self.jpeg_out_buf) > MAX_RETAINED_SLOT_JPEG_WORDS as u64 {
             self.jpeg_out_buf = None;
-            self.jpeg_out_cap_words = 0;
         }
         COAL_COORD_SPEC.shrink(device, &mut self.u_buf);
         COAL_COORD_SPEC.shrink(device, &mut self.v_buf);
         COAL_COORD_SPEC.shrink(device, &mut self.pan_u_buf);
         COAL_COORD_SPEC.shrink(device, &mut self.pan_v_buf);
-        if self.scratch_slab_words_cap > MAX_RETAINED_SLOT_OUT_WORDS {
+        if word_capacity(&self.scratch_slab_buf) > MAX_RETAINED_SLOT_OUT_WORDS as u64 {
             self.scratch_slab_buf = None;
-            self.scratch_slab_words_cap = 0;
         }
         if self.aux_buf.capacity() > MAX_RETAINED_SLOT_AUX_WORDS {
             self.aux_buf.shrink_to(4, |_| {
@@ -1491,32 +1493,11 @@ impl JobSlot {
         }
     }
 
-    fn ensure_scratch_slab(
-        &mut self,
-        device: &wgpu::Device,
-        words: usize,
-    ) -> Result<(), GpuError> {
+    fn ensure_scratch_slab(&mut self, device: &wgpu::Device, words: usize) -> Result<(), GpuError> {
         if words > MAX_RETAINED_SLOT_OUT_WORDS {
             self.used_oversized_this_frame = true;
         }
-        let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
-        if words > self.scratch_slab_words_cap || self.scratch_slab_buf.is_none() {
-            let next_cap = words.next_power_of_two().min(max_words.max(words));
-            let buf = create_buffer_checked(
-                device,
-                &wgpu::BufferDescriptor {
-                    label: Some("cogzilla-coal-scratch-slab"),
-                    size: (next_cap.max(1) * std::mem::size_of::<u32>()) as u64,
-                    usage: wgpu::BufferUsages::STORAGE
-                        | wgpu::BufferUsages::COPY_SRC
-                        | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )?;
-            self.scratch_slab_buf = Some(buf);
-            self.scratch_slab_words_cap = next_cap;
-        }
-        Ok(())
+        grow_lazy_words(device, &mut self.scratch_slab_buf, words, COAL_SCRATCH_SPEC)
     }
 
     fn ensure_aux_caps(&mut self, device: &wgpu::Device, words: usize) -> Result<(), GpuError> {
