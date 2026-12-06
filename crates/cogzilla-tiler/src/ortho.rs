@@ -545,28 +545,9 @@ pub fn wgs84_bounds_for_dst_bbox(dst_crs: &CrsModel, bbox: [f64; 4]) -> [f64; 4]
     if dst_crs.is_geographic() {
         return bbox;
     }
-    let mut min_lon = f64::INFINITY;
-    let mut min_lat = f64::INFINITY;
-    let mut max_lon = f64::NEG_INFINITY;
-    let mut max_lat = f64::NEG_INFINITY;
-    for iy in 0..=4 {
-        let y = bbox[1] + (bbox[3] - bbox[1]) * (iy as f64 / 4.0);
-        for ix in 0..=4 {
-            let x = bbox[0] + (bbox[2] - bbox[0]) * (ix as f64 / 4.0);
-            let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
-            if lon.is_finite() && lat.is_finite() {
-                min_lon = min_lon.min(lon);
-                max_lon = max_lon.max(lon);
-                min_lat = min_lat.min(lat);
-                max_lat = max_lat.max(lat);
-            }
-        }
-    }
-    if min_lon.is_finite() && min_lat.is_finite() {
-        [min_lon, min_lat, max_lon, max_lat]
-    } else {
-        [-180.0, -90.0, 180.0, 90.0]
-    }
+    dst_crs
+        .wgs84_bounds_of_bbox(bbox)
+        .unwrap_or([-180.0, -90.0, 180.0, 90.0])
 }
 
 /// Convert a `(x, y)` coordinate in `dst_crs` to WGS84 `(lon_deg, lat_deg)`.

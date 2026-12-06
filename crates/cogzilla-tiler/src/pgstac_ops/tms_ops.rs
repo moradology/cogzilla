@@ -63,50 +63,13 @@ pub fn tms_tile_polygon_wgs84(
     x: u32,
     y: u32,
 ) -> Option<Value> {
-    let [min_x, min_y, max_x, max_y] = tms_def.tile_bounds_for_matrix(matrix, x, y, 0.0, 256)?;
-    if tms_def.epsg == 4326 {
-        return Some(wgs84_bbox_polygon(clamp_wgs84_bbox([min_x, min_y, max_x, max_y])));
-    }
-    let dst_crs = tms_def.crs_model().ok()?;
-    let (mut w, mut s, mut e, mut n) =
-        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-    const STEPS: usize = 8;
-    for i in 0..=STEPS {
-        let f = i as f64 / STEPS as f64;
-        let px_x = min_x + f * (max_x - min_x);
-        let px_y = min_y + f * (max_y - min_y);
-        for (px, py) in [(px_x, min_y), (px_x, max_y), (min_x, px_y), (max_x, px_y)] {
-            let (lon, lat) = dst_crs.to_lonlat_deg(px, py);
-            if lon.is_finite() && lat.is_finite() {
-                w = w.min(lon);
-                e = e.max(lon);
-                s = s.min(lat);
-                n = n.max(lat);
-            }
-        }
-    }
-    for &pole_lat in &[90.0_f64, -90.0_f64] {
-        let (px, py) = dst_crs.from_lonlat_deg(0.0, pole_lat);
-        if px.is_finite()
-            && py.is_finite()
-            && px >= min_x
-            && px <= max_x
-            && py >= min_y
-            && py <= max_y
-        {
-            w = -180.0;
-            e = 180.0;
-            if pole_lat > 0.0 {
-                n = 90.0;
-            } else {
-                s = -90.0;
-            }
-        }
-    }
-    if !w.is_finite() || !s.is_finite() || !e.is_finite() || !n.is_finite() {
-        return None;
-    }
-    Some(wgs84_bbox_polygon(clamp_wgs84_bbox([w, s, e, n])))
+    let bbox = tms_def.tile_bounds_for_matrix(matrix, x, y, 0.0, 256)?;
+    let wgs84 = if tms_def.epsg == 4326 {
+        bbox
+    } else {
+        tms_def.crs_model().ok()?.wgs84_bounds_of_bbox(bbox)?
+    };
+    Some(wgs84_bbox_polygon(clamp_wgs84_bbox(wgs84)))
 }
 
 /// Clamp `(minzoom, maxzoom)` and compute fallback WGS84 bounds for a non-WebMercator TMS TileJSON.
