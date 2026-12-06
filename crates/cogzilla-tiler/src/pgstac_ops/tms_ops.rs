@@ -134,8 +134,9 @@ pub fn tms_tilejson_extent(
         {
             let x0 = m0.origin_x;
             let y1 = m0.origin_y;
-            let x1 = x0 + m0.cell_size * (m0.tile_width as f64) * (m0.matrix_width as f64);
-            let y0 = y1 - m0.cell_size * (m0.tile_height as f64) * (m0.matrix_height as f64);
+            let [span_x, span_y] = m0.tile_span();
+            let x1 = x0 + span_x * (m0.matrix_width as f64);
+            let y0 = y1 - span_y * (m0.matrix_height as f64);
             if let Some(wgs) = bbox_to_wgs84([x0, y0, x1, y1], &crs) {
                 bounds = clamp_wgs84_bbox(wgs);
             }

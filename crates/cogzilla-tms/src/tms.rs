@@ -35,6 +35,20 @@ pub struct TileMatrixDef {
     pub matrix_height: u64,
 }
 
+impl TileMatrixDef {
+    /// Width and height of one tile in native CRS units.
+    #[inline]
+    pub fn tile_span(&self) -> [f64; 2] {
+        [self.cell_size * f64::from(self.tile_width), self.cell_size * f64::from(self.tile_height)]
+    }
+
+    #[inline]
+    fn checked_tile_span(&self) -> Option<[f64; 2]> {
+        let span = self.tile_span();
+        span.iter().all(|v| v.is_finite() && *v > 0.0).then_some(span)
+    }
+}
+
 /// Maximum integer zoom level pre-indexed for O(1) lookup in [`TmsDef::matrix`].
 const MAX_INDEXED_ZOOM: usize = 32;
 
@@ -562,8 +576,7 @@ pub fn tile_origin_span(m: &TileMatrixDef, x: u32, y: u32) -> Option<(f64, f64, 
     if (x as u64) >= m.matrix_width || (y as u64) >= m.matrix_height {
         return None;
     }
-    let span_x = m.cell_size * (m.tile_width as f64);
-    let span_y = m.cell_size * (m.tile_height as f64);
+    let [span_x, span_y] = m.tile_span();
     let origin_x = m.origin_x + (x as f64) * span_x;
     let origin_y = m.origin_y - (y as f64) * span_y;
     Some((origin_x, origin_y, span_x, span_y))
@@ -715,11 +728,7 @@ impl TmsDef {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        let span_x = m.cell_size * (m.tile_width as f64);
-        let span_y = m.cell_size * (m.tile_height as f64);
-        if !span_x.is_finite() || span_x <= 0.0 || !span_y.is_finite() || span_y <= 0.0 {
-            return None;
-        }
+        let [span_x, span_y] = m.checked_tile_span()?;
         let col_f = (x - m.origin_x) / span_x;
         let row_f = (m.origin_y - y) / span_y;
         if !col_f.is_finite() || !row_f.is_finite() {
@@ -785,11 +794,7 @@ impl TmsDef {
 
         let (w, e) = normalize_shifted_interval(w, e);
 
-        let span_x = m.cell_size * (m.tile_width as f64);
-        let span_y = m.cell_size * (m.tile_height as f64);
-        if !span_x.is_finite() || span_x <= 0.0 || !span_y.is_finite() || span_y <= 0.0 {
-            return None;
-        }
+        let [span_x, span_y] = m.checked_tile_span()?;
         let total_w = span_x * (m.matrix_width as f64);
         let total_h = span_y * (m.matrix_height as f64);
         let grid_min_x = m.origin_x;
@@ -941,8 +946,7 @@ impl TmsDef {
             return (0, max_c, 0, max_r);
         }
         let [min_x, min_y, max_x, max_y] = acc.bounds();
-        let span_x = (m.cell_size * (m.tile_width as f64)).max(1e-12);
-        let span_y = (m.cell_size * (m.tile_height as f64)).max(1e-12);
+        let [span_x, span_y] = m.tile_span().map(|span| span.max(1e-12));
         let (c0, c1) = if crosses_am
             && (dst_crs.is_geographic()
                 || dst_crs.is_web_mercator()
