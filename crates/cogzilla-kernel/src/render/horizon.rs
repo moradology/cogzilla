@@ -569,7 +569,8 @@ fn eval_horizon_row_scalar(
 ))]
 mod simd {
     use super::{
-        FlatOp, FlatTap, OpennessKind, RAD_TO_DEG, RayPattern, TapKind, shadow_lit_from_max_tan,
+        FlatOp, FlatRay, FlatTap, OpennessKind, RAD_TO_DEG, RayPattern, TapKind,
+        shadow_lit_from_max_tan,
     };
 
     use crate::simd_f32::ops;
@@ -664,66 +665,14 @@ mod simd {
     #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
     #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
     #[cfg_attr(target_arch = "x86_64", inline)]
-    unsafe fn march_slice<const IS_MIN: bool>(
+    unsafe fn march_slice_n<const IS_MIN: bool, const N: usize>(
         base_ptr: *const f32,
         pad: usize,
-        z_c: ops::V,
+        z_c: [ops::V; N],
         pattern: RayPattern,
         taps: &[FlatTap],
-        mut acc: ops::V,
-    ) -> ops::V {
-        unsafe {
-            match pattern {
-                RayPattern::ExactOnly => {
-                    for t in taps {
-                        let z_k = ops::load(base_ptr.offset(t.off));
-                        let slope = ops::mul(ops::sub(z_k, z_c), ops::splat(t.scale));
-                        acc = combine::<IS_MIN>(acc, slope);
-                    }
-                }
-                RayPattern::HorizOnly => {
-                    for t in taps {
-                        let p0 = base_ptr.offset(t.off);
-                        let z0 = ops::load(p0);
-                        let z1 = ops::load(p0.add(1));
-                        let z_k = ops::fma(ops::sub(z1, z0), ops::splat(t.wx), z0);
-                        let slope = ops::mul(ops::sub(z_k, z_c), ops::splat(t.scale));
-                        acc = combine::<IS_MIN>(acc, slope);
-                    }
-                }
-                RayPattern::VertOnly => {
-                    for t in taps {
-                        let p0 = base_ptr.offset(t.off);
-                        let z0 = ops::load(p0);
-                        let z1 = ops::load(p0.add(pad));
-                        let z_k = ops::fma(ops::sub(z1, z0), ops::splat(t.wy), z0);
-                        let slope = ops::mul(ops::sub(z_k, z_c), ops::splat(t.scale));
-                        acc = combine::<IS_MIN>(acc, slope);
-                    }
-                }
-                RayPattern::Generic => {
-                    for &t in taps {
-                        let z_k = sample_flat_tap_generic(base_ptr, pad, t);
-                        let slope = ops::mul(ops::sub(z_k, z_c), ops::splat(t.scale));
-                        acc = combine::<IS_MIN>(acc, slope);
-                    }
-                }
-            }
-            acc
-        }
-    }
-
-    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
-    #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
-    #[cfg_attr(target_arch = "x86_64", inline)]
-    unsafe fn march_slice_4x<const IS_MIN: bool>(
-        base_ptr: *const f32,
-        pad: usize,
-        z_c: [ops::V; 4],
-        pattern: RayPattern,
-        taps: &[FlatTap],
-        mut acc: [ops::V; 4],
-    ) -> [ops::V; 4] {
+        mut acc: [ops::V; N],
+    ) -> [ops::V; N] {
         const L: usize = ops::LANES;
         unsafe {
             match pattern {
@@ -731,20 +680,11 @@ mod simd {
                     for t in taps {
                         let p = base_ptr.offset(t.off);
                         let sc = ops::splat(t.scale);
-                        acc[0] =
-                            combine::<IS_MIN>(acc[0], ops::mul(ops::sub(ops::load(p), z_c[0]), sc));
-                        acc[1] = combine::<IS_MIN>(
-                            acc[1],
-                            ops::mul(ops::sub(ops::load(p.add(L)), z_c[1]), sc),
-                        );
-                        acc[2] = combine::<IS_MIN>(
-                            acc[2],
-                            ops::mul(ops::sub(ops::load(p.add(2 * L)), z_c[2]), sc),
-                        );
-                        acc[3] = combine::<IS_MIN>(
-                            acc[3],
-                            ops::mul(ops::sub(ops::load(p.add(3 * L)), z_c[3]), sc),
-                        );
+                        for k in 0..N {
+                            let z_k = ops::load(p.add(k * L));
+                            acc[k] =
+                                combine::<IS_MIN>(acc[k], ops::mul(ops::sub(z_k, z_c[k]), sc));
+                        }
                     }
                 }
                 RayPattern::HorizOnly => {
@@ -752,15 +692,23 @@ mod simd {
                         let p = base_ptr.offset(t.off);
                         let wx = ops::splat(t.wx);
                         let sc = ops::splat(t.scale);
-                        let (l, r) = ops::load_horiz_4x(p);
-                        let z0 = ops::fma(ops::sub(r[0], l[0]), wx, l[0]);
-                        let z1 = ops::fma(ops::sub(r[1], l[1]), wx, l[1]);
-                        let z2 = ops::fma(ops::sub(r[2], l[2]), wx, l[2]);
-                        let z3 = ops::fma(ops::sub(r[3], l[3]), wx, l[3]);
-                        acc[0] = combine::<IS_MIN>(acc[0], ops::mul(ops::sub(z0, z_c[0]), sc));
-                        acc[1] = combine::<IS_MIN>(acc[1], ops::mul(ops::sub(z1, z_c[1]), sc));
-                        acc[2] = combine::<IS_MIN>(acc[2], ops::mul(ops::sub(z2, z_c[2]), sc));
-                        acc[3] = combine::<IS_MIN>(acc[3], ops::mul(ops::sub(z3, z_c[3]), sc));
+                        if N == 4 {
+                            let (l, r) = ops::load_horiz_4x(p);
+                            for k in 0..N {
+                                let z = ops::fma(ops::sub(r[k], l[k]), wx, l[k]);
+                                acc[k] =
+                                    combine::<IS_MIN>(acc[k], ops::mul(ops::sub(z, z_c[k]), sc));
+                            }
+                        } else {
+                            for k in 0..N {
+                                let pk = p.add(k * L);
+                                let z0 = ops::load(pk);
+                                let z1 = ops::load(pk.add(1));
+                                let z = ops::fma(ops::sub(z1, z0), wx, z0);
+                                acc[k] =
+                                    combine::<IS_MIN>(acc[k], ops::mul(ops::sub(z, z_c[k]), sc));
+                            }
+                        }
                     }
                 }
                 RayPattern::VertOnly => {
@@ -769,7 +717,7 @@ mod simd {
                         let p1 = p.add(pad);
                         let wy = ops::splat(t.wy);
                         let sc = ops::splat(t.scale);
-                        for k in 0..4 {
+                        for k in 0..N {
                             let off = k * L;
                             let top = ops::load(p.add(off));
                             let bot = ops::load(p1.add(off));
@@ -781,18 +729,86 @@ mod simd {
                 RayPattern::Generic => {
                     for &t in taps {
                         let sc = ops::splat(t.scale);
-                        let z0 = sample_flat_tap_generic(base_ptr, pad, t);
-                        let z1 = sample_flat_tap_generic(base_ptr.add(L), pad, t);
-                        let z2 = sample_flat_tap_generic(base_ptr.add(2 * L), pad, t);
-                        let z3 = sample_flat_tap_generic(base_ptr.add(3 * L), pad, t);
-                        acc[0] = combine::<IS_MIN>(acc[0], ops::mul(ops::sub(z0, z_c[0]), sc));
-                        acc[1] = combine::<IS_MIN>(acc[1], ops::mul(ops::sub(z1, z_c[1]), sc));
-                        acc[2] = combine::<IS_MIN>(acc[2], ops::mul(ops::sub(z2, z_c[2]), sc));
-                        acc[3] = combine::<IS_MIN>(acc[3], ops::mul(ops::sub(z3, z_c[3]), sc));
+                        for k in 0..N {
+                            let z = sample_flat_tap_generic(base_ptr.add(k * L), pad, t);
+                            acc[k] = combine::<IS_MIN>(acc[k], ops::mul(ops::sub(z, z_c[k]), sc));
+                        }
                     }
                 }
             }
             acc
+        }
+    }
+
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
+    #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+    #[cfg_attr(target_arch = "x86_64", inline)]
+    unsafe fn eval_svf_chunk<const N: usize>(
+        base_ptr: *const f32,
+        out_ptr: *mut f32,
+        pad: usize,
+        rays: &[FlatRay],
+        inv_d: ops::V,
+    ) {
+        const L: usize = ops::LANES;
+        unsafe {
+            let v_zero = ops::splat(0.0);
+            let v_one = ops::splat(1.0);
+            let z_c = std::array::from_fn(|k| ops::load(base_ptr.add(k * L)));
+            let mut s = [v_zero; N];
+            for ray in rays {
+                let m = march_slice_n::<false, N>(base_ptr, pad, z_c, ray.pattern, &ray.taps, [v_zero; N]);
+                for k in 0..N {
+                    s[k] = ops::add(s[k], ops::sin_atan_nonneg(m[k]));
+                }
+            }
+            for k in 0..N {
+                let svf = ops::min(ops::max(ops::fnmadd(s[k], inv_d, v_one), v_zero), v_one);
+                ops::store(out_ptr.add(k * L), svf);
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2", enable = "fma"))]
+    #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
+    #[cfg_attr(target_arch = "x86_64", inline)]
+    unsafe fn eval_openness_chunk<const IS_NEG: bool, const N: usize>(
+        base_ptr: *const f32,
+        out_ptr: *mut f32,
+        pad: usize,
+        rays: &[FlatRay],
+        inv_d: ops::V,
+    ) {
+        const L: usize = ops::LANES;
+        unsafe {
+            let v_zero = ops::splat(0.0);
+            let v_90 = ops::splat(90.0);
+            let v_180 = ops::splat(180.0);
+            let v_rad_to_deg = ops::splat(RAD_TO_DEG);
+            let v_init = ops::splat(if IS_NEG { f32::INFINITY } else { f32::NEG_INFINITY });
+            let z_c = std::array::from_fn(|k| ops::load(base_ptr.add(k * L)));
+            let mut s = [v_zero; N];
+            for ray in rays {
+                if ray.taps.is_empty() {
+                    for sk in &mut s {
+                        *sk = ops::add(*sk, v_90);
+                    }
+                    continue;
+                }
+                let e = march_slice_n::<IS_NEG, N>(base_ptr, pad, z_c, ray.pattern, &ray.taps, [v_init; N]);
+                for k in 0..N {
+                    let deg = if IS_NEG {
+                        ops::fma(atan_ps(e[k]), v_rad_to_deg, v_90)
+                    } else {
+                        ops::fnmadd(atan_ps(e[k]), v_rad_to_deg, v_90)
+                    };
+                    s[k] = ops::add(s[k], deg);
+                }
+            }
+            for k in 0..N {
+                let res = ops::min(ops::max(ops::mul(s[k], inv_d), v_zero), v_180);
+                ops::store(out_ptr.add(k * L), res);
+            }
         }
     }
 
@@ -819,176 +835,32 @@ mod simd {
                 FlatOp::Svf { rays } => {
                     let inv_d = ops::splat(1.0 / (rays.len().max(1) as f32));
                     while px + L4 <= w {
-                        let base_ptr = elev.as_ptr().add(row_base + px);
-                        let z_c = [
-                            ops::load(base_ptr),
-                            ops::load(base_ptr.add(L)),
-                            ops::load(base_ptr.add(2 * L)),
-                            ops::load(base_ptr.add(3 * L)),
-                        ];
-                        let mut s = [v_zero; 4];
-                        for ray in rays {
-                            let m = march_slice_4x::<false>(
-                                base_ptr,
-                                pad,
-                                z_c,
-                                ray.pattern,
-                                &ray.taps,
-                                [v_zero; 4],
-                            );
-                            for k in 0..4 {
-                                s[k] = ops::add(s[k], ops::sin_atan_nonneg(m[k]));
-                            }
-                        }
-                        for k in 0..4 {
-                            let svf = ops::min(ops::max(ops::fnmadd(s[k], inv_d, v_one), v_zero), v_one);
-                            ops::store(out_ptr.add(px + k * L), svf);
-                        }
+                        eval_svf_chunk::<4>(elev.as_ptr().add(row_base + px), out_ptr.add(px), pad, rays, inv_d);
                         px += L4;
                     }
                     while px + L <= w {
-                        let base_ptr = elev.as_ptr().add(row_base + px);
-                        let z_c = ops::load(base_ptr);
-                        let mut sum_sin = v_zero;
-                        for ray in rays {
-                            let max_tan = march_slice::<false>(
-                                base_ptr,
-                                pad,
-                                z_c,
-                                ray.pattern,
-                                &ray.taps,
-                                v_zero,
-                            );
-                            sum_sin = ops::add(sum_sin, ops::sin_atan_nonneg(max_tan));
-                        }
-                        let svf =
-                            ops::min(ops::max(ops::fnmadd(sum_sin, inv_d, v_one), v_zero), v_one);
-                        ops::store(out_ptr.add(px), svf);
+                        eval_svf_chunk::<1>(elev.as_ptr().add(row_base + px), out_ptr.add(px), pad, rays, inv_d);
                         px += L;
                     }
                 }
                 FlatOp::Openness { kind, rays } => {
-                    let v_90 = ops::splat(90.0);
-                    let v_180 = ops::splat(180.0);
-                    let v_rad_to_deg = ops::splat(RAD_TO_DEG);
                     let inv_d = ops::splat(1.0 / (rays.len().max(1) as f32));
                     while px + L4 <= w {
-                        let base_ptr = elev.as_ptr().add(row_base + px);
-                        let z_c = [
-                            ops::load(base_ptr),
-                            ops::load(base_ptr.add(L)),
-                            ops::load(base_ptr.add(2 * L)),
-                            ops::load(base_ptr.add(3 * L)),
-                        ];
-                        let mut s = [v_zero; 4];
+                        let base = elev.as_ptr().add(row_base + px);
+                        let out = out_ptr.add(px);
                         match kind {
-                            OpennessKind::Positive => {
-                                let v_init = ops::splat(f32::NEG_INFINITY);
-                                for ray in rays {
-                                    if ray.taps.is_empty() {
-                                        for sk in &mut s {
-                                            *sk = ops::add(*sk, v_90);
-                                        }
-                                        continue;
-                                    }
-                                    let e = march_slice_4x::<false>(
-                                        base_ptr,
-                                        pad,
-                                        z_c,
-                                        ray.pattern,
-                                        &ray.taps,
-                                        [v_init; 4],
-                                    );
-                                    for k in 0..4 {
-                                        s[k] = ops::add(
-                                            s[k],
-                                            ops::fnmadd(atan_ps(e[k]), v_rad_to_deg, v_90),
-                                        );
-                                    }
-                                }
-                            }
-                            OpennessKind::Negative => {
-                                let v_init = ops::splat(f32::INFINITY);
-                                for ray in rays {
-                                    if ray.taps.is_empty() {
-                                        for sk in &mut s {
-                                            *sk = ops::add(*sk, v_90);
-                                        }
-                                        continue;
-                                    }
-                                    let e = march_slice_4x::<true>(
-                                        base_ptr,
-                                        pad,
-                                        z_c,
-                                        ray.pattern,
-                                        &ray.taps,
-                                        [v_init; 4],
-                                    );
-                                    for k in 0..4 {
-                                        s[k] = ops::add(
-                                            s[k],
-                                            ops::fma(atan_ps(e[k]), v_rad_to_deg, v_90),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        for k in 0..4 {
-                            let res = ops::min(ops::max(ops::mul(s[k], inv_d), v_zero), v_180);
-                            ops::store(out_ptr.add(px + k * L), res);
+                            OpennessKind::Positive => eval_openness_chunk::<false, 4>(base, out, pad, rays, inv_d),
+                            OpennessKind::Negative => eval_openness_chunk::<true, 4>(base, out, pad, rays, inv_d),
                         }
                         px += L4;
                     }
                     while px + L <= w {
-                        let base_ptr = elev.as_ptr().add(row_base + px);
-                        let z_c = ops::load(base_ptr);
-                        let mut sum_deg = v_zero;
+                        let base = elev.as_ptr().add(row_base + px);
+                        let out = out_ptr.add(px);
                         match kind {
-                            OpennessKind::Positive => {
-                                let v_init = ops::splat(f32::NEG_INFINITY);
-                                for ray in rays {
-                                    if ray.taps.is_empty() {
-                                        sum_deg = ops::add(sum_deg, v_90);
-                                        continue;
-                                    }
-                                    let extreme = march_slice::<false>(
-                                        base_ptr,
-                                        pad,
-                                        z_c,
-                                        ray.pattern,
-                                        &ray.taps,
-                                        v_init,
-                                    );
-                                    sum_deg = ops::add(
-                                        sum_deg,
-                                        ops::fnmadd(atan_ps(extreme), v_rad_to_deg, v_90),
-                                    );
-                                }
-                            }
-                            OpennessKind::Negative => {
-                                let v_init = ops::splat(f32::INFINITY);
-                                for ray in rays {
-                                    if ray.taps.is_empty() {
-                                        sum_deg = ops::add(sum_deg, v_90);
-                                        continue;
-                                    }
-                                    let extreme = march_slice::<true>(
-                                        base_ptr,
-                                        pad,
-                                        z_c,
-                                        ray.pattern,
-                                        &ray.taps,
-                                        v_init,
-                                    );
-                                    sum_deg = ops::add(
-                                        sum_deg,
-                                        ops::fma(atan_ps(extreme), v_rad_to_deg, v_90),
-                                    );
-                                }
-                            }
+                            OpennessKind::Positive => eval_openness_chunk::<false, 1>(base, out, pad, rays, inv_d),
+                            OpennessKind::Negative => eval_openness_chunk::<true, 1>(base, out, pad, rays, inv_d),
                         }
-                        let res = ops::min(ops::max(ops::mul(sum_deg, inv_d), v_zero), v_180);
-                        ops::store(out_ptr.add(px), res);
                         px += L;
                     }
                 }
@@ -1011,10 +883,10 @@ mod simd {
                         let v_tan_alt = ops::splat(tan_alt);
                         while px + L <= w {
                             let base_ptr = elev.as_ptr().add(row_base + px);
-                            let z_c = ops::load(base_ptr);
-                            let mut max_tan = v_zero;
+                            let z_c = [ops::load(base_ptr)];
+                            let mut max_tan = [v_zero];
                             for chunk in ray.taps.chunks(4) {
-                                max_tan = march_slice::<false>(
+                                max_tan = march_slice_n::<false, 1>(
                                     base_ptr,
                                     pad,
                                     z_c,
@@ -1022,11 +894,11 @@ mod simd {
                                     chunk,
                                     max_tan,
                                 );
-                                if ops::all_true(ops::gt(max_tan, v_tan_alt)) {
+                                if ops::all_true(ops::gt(max_tan[0], v_tan_alt)) {
                                     break;
                                 }
                             }
-                            let shadowed = ops::gt(max_tan, v_tan_alt);
+                            let shadowed = ops::gt(max_tan[0], v_tan_alt);
                             let lit = ops::select(shadowed, v_zero, v_one);
                             ops::store(out_ptr.add(px), lit);
                             px += L;
@@ -1038,10 +910,10 @@ mod simd {
                         let mut buf = [0.0f32; L];
                         while px + L <= w {
                             let base_ptr = elev.as_ptr().add(row_base + px);
-                            let z_c = ops::load(base_ptr);
-                            let mut max_tan = v_zero;
+                            let z_c = [ops::load(base_ptr)];
+                            let mut max_tan = [v_zero];
                             for chunk in ray.taps.chunks(4) {
-                                max_tan = march_slice::<false>(
+                                max_tan = march_slice_n::<false, 1>(
                                     base_ptr,
                                     pad,
                                     z_c,
@@ -1049,16 +921,16 @@ mod simd {
                                     chunk,
                                     max_tan,
                                 );
-                                if sat_enabled && ops::all_true(ops::ge(max_tan, v_sat)) {
+                                if sat_enabled && ops::all_true(ops::ge(max_tan[0], v_sat)) {
                                     break;
                                 }
                             }
-                            if sat_enabled && ops::all_true(ops::ge(max_tan, v_sat)) {
+                            if sat_enabled && ops::all_true(ops::ge(max_tan[0], v_sat)) {
                                 ops::store(out_ptr.add(px), v_zero);
-                            } else if ops::all_true(ops::le(max_tan, v_lit)) {
+                            } else if ops::all_true(ops::le(max_tan[0], v_lit)) {
                                 ops::store(out_ptr.add(px), v_one);
                             } else {
-                                ops::store(buf.as_mut_ptr(), max_tan);
+                                ops::store(buf.as_mut_ptr(), max_tan[0]);
                                 for (lane, &v) in buf.iter().enumerate() {
                                     out_row[px + lane] = if sat_enabled && v >= sat_tan {
                                         0.0
