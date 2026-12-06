@@ -289,6 +289,7 @@ pub(in crate::http) fn invalid_algorithm_params_422(input: &str) -> super::Resp 
 mod dialect;
 mod parse;
 mod parse_ext;
+pub(crate) mod spec;
 mod types;
 
 pub(crate) use self::dialect::QueryDialect;

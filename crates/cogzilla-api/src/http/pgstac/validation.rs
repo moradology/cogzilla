@@ -87,7 +87,7 @@ pub(super) struct MosaicQuery {
 
 pub(super) fn parse_resample(pairs: &[(String, String)], name: &str) -> Result<ResampleMode, Resp> {
     match query_value(pairs, name) {
-        None => Ok(ResampleMode::Nearest),
+        None => Ok(crate::http::query::spec::DEFAULT_RESAMPLE),
         Some(method) => QueryDialect::StrictTiTilerPgStac
             .parse_resample(name, method)
             .ok_or_else(|| invalid_param("query", name, "Input should be a resampling method")),

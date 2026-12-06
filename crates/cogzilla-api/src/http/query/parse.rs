@@ -1,5 +1,7 @@
 
-use cogzilla_tiler::deps::kernel::{ColormapName, ResampleMode};
+use cogzilla_tiler::deps::kernel::ColormapName;
+#[cfg(test)]
+use cogzilla_tiler::deps::kernel::ResampleMode;
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use crate::http::{algorithm_params, query_key};
 use crate::http::parsing::{parse_bbox4, parse_u16_like, percent_decode, percent_decode_opts};
@@ -64,13 +66,13 @@ fn new_parsed_query() -> ParsedQuery {
         asset_entries: vec![], asset_bidx_by_name: vec![], asset_math_stages: None,
         band_math_type: None, expr_op_budget: cogzilla_tiler::deps::kernel::ExprProgram::MAX_OPS,
         asset_as_band: false, bidx: vec![], rescale: vec![], colormap: ColormapName::Grayscale,
-        custom_colormap_json: None, color_formula: None, resample: ResampleMode::Nearest,
-        reproject: ResampleMode::Nearest, tile_size: 256, max_size: 1024, width: None,
+        custom_colormap_json: None, color_formula: None, resample: super::spec::DEFAULT_RESAMPLE,
+        reproject: super::spec::DEFAULT_RESAMPLE, tile_size: 256, max_size: 1024, width: None,
         height: None, orientation_vertical: false, pixel_selection: Selection::First,
         quality_expr: None, use_epsg: false, percentiles: vec![], histogram_bins: None,
         histogram_edges: None, histogram_range: None, categorical: false, categories: vec![],
         area_weighted: true, webp_quality: None, jpeg_quality: 85, expr_raw: None, nodata: None, nodata_i64: None, nodata_u64: None,
-        unscale: false, strict: false, return_mask: true, return_geometry: true, zones_url: None,
+        unscale: false, strict: false, return_mask: super::spec::DEFAULT_RETURN_MASK, return_geometry: true, zones_url: None,
         id_field: None, columns: None, shape_mask: true, buffer: 0.0, alg_buffer: None,
         coord_crs_3857: false, coord_crs: None, coord_crs_epsg: None, dst_crs: None,
         bounds_crs: None, bbox_crs: None, bbox_param: None, format_param: None, minzoom: None,

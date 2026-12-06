@@ -60,19 +60,10 @@ impl QueryDialect {
     }
 }
 
-/// Parameter-specific titiler-pgstac resampling allowlist:
-/// - `cubicspline` alias is rejected (`cubic_spline` only).
-/// - `gauss` is accepted for `resampling`/`resample` only (not `reproject`).
-/// - `max`, `min`, `med`, `q1`, `q3`, `sum` are accepted for `reproject` only.
+/// Parameter-specific titiler-pgstac resampling allowlist (declared in [`super::spec`]).
 #[cfg(any(feature = "pgstac", test))]
 pub(in crate::http) fn parse_resample_mode_strict(parameter: &str, method: &str) -> Option<ResampleMode> {
-    let of_the_warp = parameter == "reproject";
-    match method {
-        "gauss" if of_the_warp => None,
-        "max" | "min" | "med" | "q1" | "q3" | "sum" if !of_the_warp => None,
-        "cubicspline" => None,
-        _ => parse_resample_mode(method),
-    }
+    super::spec::parse_strict(parameter, method)
 }
 
 /// Scope for strict titiler-pgstac render query validation.

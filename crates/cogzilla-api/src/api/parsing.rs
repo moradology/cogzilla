@@ -748,7 +748,7 @@ pub fn parse_profile_params(
     let resample = if resample_explicit {
         parsed_resample
     } else {
-        ResampleMode::Bilinear
+        crate::http::query::spec::DEFAULT_PROFILE_RESAMPLE
     };
 
     Ok(ProfileParams { sampling, resample })
