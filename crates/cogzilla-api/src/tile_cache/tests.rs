@@ -201,7 +201,7 @@ async fn singleflight_and_warm_hit_preserve_leader_response_headers() {
         let n = calls.clone();
         let hdrs = expected_headers.clone();
         handles.push(tokio::spawn(async move {
-            c.get_or_render_with_headers("mosaic_tile_k".into(), || async move {
+            c.get_or_render("mosaic_tile_k".into(), || async move {
                 n.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 Ok((Bytes::from_static(b"PNG_TILE"), "image/png", hdrs))
@@ -224,7 +224,7 @@ async fn singleflight_and_warm_hit_preserve_leader_response_headers() {
 
     // Warm cache hit must return the exact same extra headers without re-running render_fn.
     let warm = cache
-        .get_or_render_with_headers("mosaic_tile_k".into(), || async move {
+        .get_or_render::<_, _, (Bytes, &'static str)>("mosaic_tile_k".into(), || async move {
             panic!("warm hit must not invoke render_fn");
         })
         .await
@@ -290,7 +290,7 @@ async fn failed_assets_tile_coalesces_singleflight_but_is_not_cached() {
         let n = calls.clone();
         let hdrs = partial_headers.clone();
         handles.push(tokio::spawn(async move {
-            c.get_or_render_with_headers("partial_tile_k".into(), || async move {
+            c.get_or_render("partial_tile_k".into(), || async move {
                 n.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 Ok((Bytes::from_static(b"HOLED_PNG"), "image/png", hdrs))
@@ -317,7 +317,7 @@ async fn failed_assets_tile_coalesces_singleflight_but_is_not_cached() {
     let mut complete_headers = TileHeaders::new();
     complete_headers.push_assets(&["scene_ok.tif".to_string(), "scene_bad.tif".to_string()]);
     let recovered = cache
-        .get_or_render_with_headers("partial_tile_k".into(), || {
+        .get_or_render("partial_tile_k".into(), || {
             let n = calls.clone();
             let hdrs = complete_headers.clone();
             async move {
@@ -334,7 +334,7 @@ async fn failed_assets_tile_coalesces_singleflight_but_is_not_cached() {
 
     // 4. Subsequent request hits the warm cache with the complete tile.
     let warm = cache
-        .get_or_render_with_headers("partial_tile_k".into(), || async move {
+        .get_or_render::<_, _, (Bytes, &'static str)>("partial_tile_k".into(), || async move {
             panic!("recovered complete tile must be served from warm cache");
         })
         .await
@@ -350,7 +350,7 @@ async fn has_failed_assets_flag_controls_cacheability_without_header_parsing_163
 
     // Explicit `has_failed_assets: true` skips caching and omits ETag even with no headers.
     let tile = cache
-        .get_or_render_with_headers("flag_only_failed".into(), || async {
+        .get_or_render("flag_only_failed".into(), || async {
             Ok((
                 Bytes::from_static(b"PARTIAL"),
                 "image/png",
@@ -393,7 +393,7 @@ async fn evict_uris_keeps_unrelated_cog_tiles_and_evicts_matching_1224() {
 
     let hits_before = cache.hits.load(Ordering::Relaxed);
     let b_tile = cache
-        .get_or_render(key_b.to_string(), || async {
+        .get_or_render::<_, _, (Bytes, &'static str)>(key_b.to_string(), || async {
             panic!("unrelated COG B tile must remain cached after A invalidation");
         })
         .await
@@ -596,7 +596,7 @@ async fn evict_uris_detaches_inflight_so_stale_completion_never_clobbers_fresh_t
 
     // Subsequent warm lookup must serve NEW_B (and its ETag), never OLD_A.
     let warm = cache
-        .get_or_render(key, || async {
+        .get_or_render::<_, _, (Bytes, &'static str)>(key, || async {
             panic!("expected warm hit for NEW_B, not a re-render");
         })
         .await
@@ -678,7 +678,7 @@ async fn maybe_cached_false_coalesces_concurrent_renders_without_retaining_ready
     let e1 = Arc::clone(&entered);
     let r1 = Arc::clone(&release);
     let t1 = tokio::spawn(async move {
-        c1.get_or_render_maybe_cached(k1, false, || async move {
+        c1.get_or_render_with_policy(k1, CachePolicy::CoalesceOnly, || async move {
             calls1.fetch_add(1, Ordering::SeqCst);
             e1.notify_one();
             r1.notified().await;
@@ -694,7 +694,7 @@ async fn maybe_cached_false_coalesces_concurrent_renders_without_retaining_ready
     let k2 = key.clone();
     let calls2 = Arc::clone(&render_calls);
     let t2 = tokio::spawn(async move {
-        c2.get_or_render_maybe_cached(k2, false, || async move {
+        c2.get_or_render_with_policy(k2, CachePolicy::CoalesceOnly, || async move {
             calls2.fetch_add(1, Ordering::SeqCst);
             Ok((Bytes::from_static(b"SHOULD_NOT_RUN"), "image/png"))
         })
@@ -726,7 +726,7 @@ async fn maybe_cached_false_coalesces_concurrent_renders_without_retaining_ready
     // Subsequent sequential call must re-render because ready map was not populated.
     let calls3 = Arc::clone(&render_calls);
     let res3 = cache
-        .get_or_render_maybe_cached(key, false, || async move {
+        .get_or_render_with_policy(key, CachePolicy::CoalesceOnly, || async move {
             calls3.fetch_add(1, Ordering::SeqCst);
             Ok((Bytes::from_static(b"FRESH_V2"), "image/png"))
         })
@@ -745,7 +745,7 @@ async fn cached_tile_render_releases_working_memory_budget_1759() {
     let cache = TileCache::new(4 * 1024 * 1024);
     let budget_c = Arc::clone(&budget);
     let tile = cache
-        .get_or_render_with_etag("/cog/tiles/0/0/0.npy?url=mem://test.tif".to_string(), || async move {
+        .get_or_render("/cog/tiles/0/0/0.npy?url=mem://test.tif".to_string(), || async move {
             let _lease = budget_c.try_acquire(16 * 1024 * 1024)?;
             Ok((Bytes::from(vec![42u8; 64 * 1024]), "application/x-npy", None))
         })

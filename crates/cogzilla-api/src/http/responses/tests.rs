@@ -80,7 +80,7 @@ async fn cached_tile_with_failed_assets_sets_no_store_and_omits_etag() {
     partial_headers.push_failed_assets(&["bad.tif".to_string()]);
     let partial_tile = engine
         .tile_cache
-        .get_or_render_with_headers("mosaic/partial".into(), || async move {
+        .get_or_render("mosaic/partial".into(), || async move {
             Ok((Bytes::from_static(b"PARTIAL_PNG"), "image/png", partial_headers))
         })
         .await
@@ -107,7 +107,7 @@ async fn cached_tile_with_failed_assets_sets_no_store_and_omits_etag() {
     ok_headers.push_assets(&["ok.tif".to_string()]);
     let normal_tile = engine
         .tile_cache
-        .get_or_render_with_headers("mosaic/complete".into(), || async move {
+        .get_or_render("mosaic/complete".into(), || async move {
             Ok((Bytes::from_static(b"COMPLETE_PNG"), "image/png", ok_headers))
         })
         .await

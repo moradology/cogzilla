@@ -413,7 +413,7 @@ async fn handle_cog_tile(
     }
     let geo_opts = TileGeoOpts::from_pq(&pq);
     let array_urls = if cog_array.is_some() { pq.urls.clone() } else { Vec::new() };
-    let cached = engine.tile_cache.get_or_render_with_etag(cache_key, || {
+    let cached = engine.tile_cache.get_or_render(cache_key, || {
         cog_tile_in_its_type(engine, cog_array, &array_urls, async {
             render_cog_raster_tile(engine, pq, tms, parsed_xyz, cog_has_typed_retype).await
         })

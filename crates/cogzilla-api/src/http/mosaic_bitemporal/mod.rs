@@ -194,7 +194,7 @@ pub(super) async fn render_temporal_mosaic_tile(
     let (pq_owned, windows_owned, urls_owned) = (pq.clone(), windows, plan.window_urls.clone());
     let (buf_bbox, dst_crs, dst_epsg, out_dim) = (plan.buf_bbox, plan.dst_crs, plan.dst_epsg, plan.out_dim);
 
-    let cached = engine.tile_cache.get_or_render_with_headers(cache_key, || async move {
+    let cached = engine.tile_cache.get_or_render(cache_key, || async move {
         let mut pq_fmt = pq_owned.clone();
         pq_fmt.expr_raw = None;
         let (treq, ct) = build_tile_request(

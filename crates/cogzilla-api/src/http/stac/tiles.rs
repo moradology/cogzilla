@@ -105,7 +105,7 @@ pub(super) async fn handle_tile(
         return to_http_response_cached(engine, cached, if_none_match);
     }
 
-    let cached = engine.tile_cache.get_or_render_with_etag_and_headers_policy(cache_key, cache_policy, || async move {
+    let cached = engine.tile_cache.get_or_render_with_policy(cache_key, cache_policy, || async move {
         let mut extra_headers = TileHeaders::new();
         extra_headers.push_assets(&plan.names);
         let (bytes, ct, auto_etag) = stac_tile_in_its_type(engine, stac_array.clone(), stac_tile_source, async {

@@ -301,7 +301,7 @@ async fn handle_registered_tile(
     };
     engine.sync_tile_cache_epoch();
     let cache_key = format!("{path}?{raw_query}");
-    let cached = engine.tile_cache.get_or_render_with_etag(cache_key, || async {
+    let cached = engine.tile_cache.get_or_render(cache_key, || async {
         let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
         let st = widest_sample_type(&cogs);
         let mut pq_tile = pq.clone();

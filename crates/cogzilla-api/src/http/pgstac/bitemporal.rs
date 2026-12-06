@@ -264,7 +264,7 @@ async fn handle_temporal_tile(
     let dim = (side as f32 + 2.0 * pq.buffer).round() as u32;
     let (pq_c, engine) = (pq.clone(), Arc::clone(ctx.engine));
 
-    let cached = engine.tile_cache.get_or_render_with_headers(cache_key, || async {
+    let cached = engine.tile_cache.get_or_render(cache_key, || async {
         let mut pq_fmt = pq_c.clone();
         pq_fmt.expr_raw = None;
         let (treq, ct) = build_tile_request(Some(&engine), &pq_fmt, &TileRequestParams { tile: TileCoord { z: tg.z, x: tg.x, y: tg.y }, scale_opt: scale, ext_opt: (!ext.is_empty()).then_some(ext), default_bands: 1, sample_type: SampleType::Float32 }, false, None)?;
