@@ -406,7 +406,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
-          tool: wasm-bindgen-cli@0.2.130
+          tool: wasm-bindgen-cli@0.2.130,wasm-opt
       - name: Check wasm32-clean crates and cogzilla-wasm (simd128)
         env:
           RUSTFLAGS: "-C target-feature=+simd128"
@@ -435,6 +435,13 @@ jobs:
         run: |
           python3 -m unittest discover -s benches/wasm -p 'test_*.py' -v
           node --test benches/wasm/test_*.mjs examples/wasm-demo/test_shared_fetch_pool.mjs examples/wasm-demo/test_stac_catalog.mjs
+      - name: Build and enforce WASM binary size budget (simd128)
+        run: |
+          bash scripts/build-wasm.sh simd128 /tmp/cogzilla-wasm-ci-pkg
+          python3 benches/wasm/inspect_wasm.py /tmp/cogzilla-wasm-ci-pkg/cogzilla_wasm_bg.wasm \
+            --no-external-tools \
+            --max-raw-bytes 7340032 \
+            --max-gzip-bytes 2411725
 
   deny:
     name: Security & License Audit

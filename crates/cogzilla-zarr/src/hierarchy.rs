@@ -86,7 +86,7 @@ impl ZarrHierarchy {
         if let Some(raw) = store.get(".zmetadata").await? {
             let cons_val: Value = serde_json::from_slice(&raw)?;
             let hierarchy = Self::parse_v2_consolidated(&cons_val)?;
-            tracing::debug!(
+            crate::trace_debug!(
                 nodes = hierarchy.nodes.len(),
                 "opened Zarr v2 hierarchy via consolidated .zmetadata"
             );
@@ -105,7 +105,7 @@ impl ZarrHierarchy {
             } else {
                 OpenMode::V2Unlistable
             };
-            tracing::debug!(
+            crate::trace_debug!(
                 nodes = nodes.len(),
                 unlistable = unlistable_groups.len(),
                 ?open_mode,
@@ -125,7 +125,7 @@ impl ZarrHierarchy {
             let meta = ArrayMeta::from_v2_listed(&raw, zattrs.as_deref())?;
             let mut nodes = BTreeMap::new();
             nodes.insert(String::new(), ZarrNode::Array(meta));
-            tracing::debug!("opened Zarr v2 root array");
+            crate::trace_debug!("opened Zarr v2 root array");
             return Ok(ZarrHierarchy {
                 version: ZarrVersion::V2,
                 open_mode: OpenMode::V2RootArray,
@@ -153,7 +153,7 @@ impl ZarrHierarchy {
             let meta = ArrayMeta::from_v3_value_listed(root_val)?;
             let mut nodes = BTreeMap::new();
             nodes.insert(String::new(), ZarrNode::Array(meta));
-            tracing::debug!("opened Zarr v3 root array");
+            crate::trace_debug!("opened Zarr v3 root array");
             return Ok(ZarrHierarchy {
                 version: ZarrVersion::V3,
                 open_mode: OpenMode::V3RootArray,
@@ -209,7 +209,7 @@ impl ZarrHierarchy {
                     }
                 }
             }
-            tracing::debug!(
+            crate::trace_debug!(
                 nodes = nodes.len(),
                 "opened Zarr v3 hierarchy via consolidated_metadata"
             );
@@ -228,7 +228,7 @@ impl ZarrHierarchy {
         } else {
             OpenMode::V3Unlistable
         };
-        tracing::debug!(
+        crate::trace_debug!(
             nodes = nodes.len(),
             unlistable = unlistable_groups.len(),
             ?open_mode,
@@ -557,7 +557,7 @@ impl ZarrHierarchy {
             self.nodes.insert(path, ZarrNode::Array(meta));
         }
 
-        tracing::debug!(
+        crate::trace_debug!(
             group = %group_norm,
             variable = %var_name,
             nodes = self.nodes.len(),
