@@ -1668,41 +1668,6 @@ async fn zarr_cf_unsigned_and_missing_value_beside_fill_value_issue_1282() {
     );
 }
 
-fn wrap_ic_zstd(file_type: u8, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(39 + payload.len());
-    out.extend_from_slice("ICE\u{1f9ca}CHUNK".as_bytes());
-    out.extend_from_slice(b"cogzilla-test           ");
-    out.extend_from_slice(&[1, file_type, 1]);
-    out.extend_from_slice(&cogzilla_tiler::deps::codec::compress_zstd(payload, 3).unwrap());
-    out
-}
-
-fn build_ic_repo_v2(snaps: &[[u8; 12]], branches: &[(&str, u32)]) -> Vec<u8> {
-    use cogzilla_tiler::deps::raster::flatbuffers::{FbBuilder, FbField};
-    let mut fb = FbBuilder::new();
-    let snap_tabs: Vec<usize> = snaps
-        .iter()
-        .map(|sid| fb.push_table(1, &[(0, FbField::Inline(sid))]))
-        .collect();
-    let snap_vec = fb.push_offset_vec(&snap_tabs);
-    let branch_tabs: Vec<usize> = branches
-        .iter()
-        .map(|(name, idx)| {
-            let np = fb.push_str(name);
-            fb.push_table(
-                2,
-                &[(0, FbField::Offset(np)), (1, FbField::Inline(&idx.to_le_bytes()))],
-            )
-        })
-        .collect();
-    let branch_vec = fb.push_offset_vec(&branch_tabs);
-    let root = fb.push_table(
-        5,
-        &[(2, FbField::Offset(branch_vec)), (4, FbField::Offset(snap_vec))],
-    );
-    wrap_ic_zstd(6, &fb.finish(root))
-}
-
 type IcTwoCommitFixtures = (
     String,
     String,
@@ -1712,7 +1677,10 @@ type IcTwoCommitFixtures = (
 );
 
 fn build_ic_two_commit_fixtures() -> IcTwoCommitFixtures {
-    use cogzilla_tiler::deps::raster::flatbuffers::{FbBuilder, FbField};
+    use cogzilla_tiler::deps::zarr::fixture::{
+        IcechunkArraySpec, IcechunkTestChunk, build_icechunk_manifest, build_icechunk_repo_v2,
+        build_icechunk_snapshot,
+    };
     use cogzilla_tiler::deps::zarr::icechunk::encode_crockford;
 
     let dim = 16u64;
@@ -1760,106 +1728,29 @@ fn build_ic_two_commit_fixtures() -> IcTwoCommitFixtures {
     let (snap1_id, snap2_id) = (encode_crockford(&snap1), encode_crockford(&snap2));
 
     let mk_manifest = |mid: [u8; 12], cid: [u8; 12], clen: u64| {
-        let mut fb = FbBuilder::new();
-        let make_inline_arr = |fb: &mut FbBuilder, nid: [u8; 8], bytes: &[u8]| {
-            let ip = fb.push_u32_vec(&[0]);
-            let dp = fb.push_bytes(bytes);
-            let ct = fb.push_table(2, &[(0, FbField::Offset(ip)), (1, FbField::Offset(dp))]);
-            let cv = fb.push_offset_vec(&[ct]);
-            fb.push_table(2, &[(0, FbField::Inline(&nid)), (1, FbField::Offset(cv))])
-        };
-        let a_lat = make_inline_arr(&mut fb, lat_id, &lat_raw);
-        let a_lon = make_inline_arr(&mut fb, lon_id, &lon_raw);
-        let ip = fb.push_u32_vec(&[0, 0]);
-        let ct = fb.push_table(
-            5,
-            &[
-                (0, FbField::Offset(ip)),
-                (2, FbField::U64(0)),
-                (3, FbField::U64(clen)),
-                (4, FbField::Inline(&cid)),
-            ],
-        );
-        let cv = fb.push_offset_vec(&[ct]);
-        let a_val = fb.push_table(2, &[(0, FbField::Inline(&val_id)), (1, FbField::Offset(cv))]);
-        let avec = fb.push_offset_vec(&[a_lat, a_lon, a_val]);
-        let root = fb.push_table(2, &[(0, FbField::Inline(&mid)), (1, FbField::Offset(avec))]);
-        wrap_ic_zstd(2, &fb.finish(root))
+        let lat_ch = [IcechunkTestChunk::Inline(vec![0], lat_raw.clone())];
+        let lon_ch = [IcechunkTestChunk::Inline(vec![0], lon_raw.clone())];
+        let val_ch = [IcechunkTestChunk::Native(vec![0, 0], cid, 0, clen)];
+        build_icechunk_manifest(mid, &[(lat_id, &lat_ch), (lon_id, &lon_ch), (val_id, &val_ch)])
     };
 
     let mk_snapshot = |sid: [u8; 12], mid: [u8; 12]| {
-        let mut fb = FbBuilder::new();
-        let (rp, rud, gt) = (
-            fb.push_str("/"),
-            fb.push_bytes(br#"{"attributes":{}}"#),
-            fb.push_table(1, &[]),
-        );
-        let mut ntabs = vec![fb.push_table(
-            5,
+        build_icechunk_snapshot(
+            sid,
+            br#"{"attributes":{}}"#,
             &[
-                (0, FbField::Inline(&[0u8; 8])),
-                (1, FbField::Offset(rp)),
-                (2, FbField::Offset(rud)),
-                (3, FbField::U8(2)),
-                (4, FbField::Offset(gt)),
+                IcechunkArraySpec::single_chunk(lat_id, "/lat", &[dim], &["lat"], &lat_json, mid),
+                IcechunkArraySpec::single_chunk(lon_id, "/lon", &[dim], &["lon"], &lon_json, mid),
+                IcechunkArraySpec::single_chunk(
+                    val_id,
+                    "/elev",
+                    &[dim, dim],
+                    &["lat", "lon"],
+                    &elev_json,
+                    mid,
+                ),
             ],
-        )];
-        let mut push_arr = |nid: [u8; 8], path: &str, shape: &[u64], dims: &[&str], ud: &[u8]| {
-            let dim_bytes: Vec<[u8; 16]> = shape
-                .iter()
-                .map(|&s| {
-                    let mut d = [0u8; 16];
-                    d[..8].copy_from_slice(&s.to_le_bytes());
-                    d[8..12].copy_from_slice(&1u32.to_le_bytes());
-                    d
-                })
-                .collect();
-            let svec =
-                fb.push_struct_vec(&dim_bytes.iter().map(|d| d.as_slice()).collect::<Vec<_>>());
-            let dn_tabs: Vec<usize> = dims
-                .iter()
-                .map(|&nm| {
-                    let ns = fb.push_str(nm);
-                    fb.push_table(1, &[(0, FbField::Offset(ns))])
-                })
-                .collect();
-            let dvec = fb.push_offset_vec(&dn_tabs);
-            let e_bytes: Vec<[u8; 8]> = shape.iter().map(|_| [0, 0, 0, 0, 1, 0, 0, 0]).collect();
-            let exv = fb.push_struct_vec(&e_bytes.iter().map(|e| e.as_slice()).collect::<Vec<_>>());
-            let mr = fb.push_table(2, &[(0, FbField::Inline(&mid)), (1, FbField::Offset(exv))]);
-            let mvec = fb.push_offset_vec(&[mr]);
-            let ad = fb.push_table(
-                3,
-                &[
-                    (0, FbField::Offset(svec)),
-                    (1, FbField::Offset(dvec)),
-                    (2, FbField::Offset(mvec)),
-                ],
-            );
-            let (ap, aud) = (fb.push_str(path), fb.push_bytes(ud));
-            fb.push_table(
-                5,
-                &[
-                    (0, FbField::Inline(&nid)),
-                    (1, FbField::Offset(ap)),
-                    (2, FbField::Offset(aud)),
-                    (3, FbField::U8(1)),
-                    (4, FbField::Offset(ad)),
-                ],
-            )
-        };
-        ntabs.push(push_arr(lat_id, "/lat", &[dim], &["lat"], &lat_json));
-        ntabs.push(push_arr(lon_id, "/lon", &[dim], &["lon"], &lon_json));
-        ntabs.push(push_arr(
-            val_id,
-            "/elev",
-            &[dim, dim],
-            &["lat", "lon"],
-            &elev_json,
-        ));
-        let nvec = fb.push_offset_vec(&ntabs);
-        let root = fb.push_table(3, &[(0, FbField::Inline(&sid)), (2, FbField::Offset(nvec))]);
-        wrap_ic_zstd(1, &fb.finish(root))
+        )
     };
 
     let objects = vec![
@@ -1876,8 +1767,8 @@ fn build_ic_two_commit_fixtures() -> IcTwoCommitFixtures {
         (format!("chunks/{}", encode_crockford(&chk1)), comp_v1),
         (format!("chunks/{}", encode_crockford(&chk2)), comp_v2),
     ];
-    let repo_v1 = build_ic_repo_v2(&[snap1], &[("main", 0)]);
-    let repo_v2 = build_ic_repo_v2(&[snap1, snap2], &[("main", 1)]);
+    let repo_v1 = build_icechunk_repo_v2(&[snap1], &[("main", 0)]);
+    let repo_v2 = build_icechunk_repo_v2(&[snap1, snap2], &[("main", 1)]);
     (snap1_id, snap2_id, repo_v1, repo_v2, objects)
 }
 

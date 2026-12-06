@@ -28,16 +28,16 @@ use crate::virtual_store::{
 };
 use crate::{ArrayMeta, GroupMeta};
 
-const ICECHUNK_MAGIC: &[u8] = "ICE\u{1f9ca}CHUNK".as_bytes(); // 12 bytes
-const IMPL_NAME_LEN: usize = 24;
-const HEADER_LEN: usize = ICECHUNK_MAGIC.len() + IMPL_NAME_LEN + 3; // 39 bytes
+pub(crate) const ICECHUNK_MAGIC: &[u8] = "ICE\u{1f9ca}CHUNK".as_bytes(); // 12 bytes
+pub(crate) const IMPL_NAME_LEN: usize = 24;
+pub(crate) const HEADER_LEN: usize = ICECHUNK_MAGIC.len() + IMPL_NAME_LEN + 3; // 39 bytes
 
-const FILE_TYPE_SNAPSHOT: u8 = 1;
-const FILE_TYPE_MANIFEST: u8 = 2;
-const FILE_TYPE_REPO: u8 = 6;
+pub(crate) const FILE_TYPE_SNAPSHOT: u8 = 1;
+pub(crate) const FILE_TYPE_MANIFEST: u8 = 2;
+pub(crate) const FILE_TYPE_REPO: u8 = 6;
 
-const COMP_NONE: u8 = 0;
-const COMP_ZSTD: u8 = 1;
+pub(crate) const COMP_NONE: u8 = 0;
+pub(crate) const COMP_ZSTD: u8 = 1;
 
 const DEFAULT_MAX_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CACHED_MANIFESTS: usize = 256;
@@ -1210,202 +1210,15 @@ fn node_to_v3_json(group: &GroupMeta) -> Value {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::fixture::{
+        IcechunkArraySpec as TestArraySpec, IcechunkTestChunk as TestChunk,
+        build_icechunk_manifest, build_icechunk_snapshot as build_test_snapshot,
+    };
     use crate::hierarchy::MemoryStore;
     use crate::store::RangeWithValidator;
 
-    use cogzilla_raster::flatbuffers::{FbBuilder, FbField};
-
-    fn push_vt_table(
-        fb: &mut FbBuilder,
-        max_vt: usize,
-        fields: &[(usize, Vec<u8>, Option<usize>)],
-    ) -> usize {
-        let num_slots = (max_vt.saturating_sub(2)) / 2;
-        let mapped: Vec<(usize, FbField<'_>)> = fields
-            .iter()
-            .map(|(vt, data, indirect)| {
-                let slot = (vt - 4) / 2;
-                let f = match *indirect {
-                    Some(t) => FbField::Offset(t),
-                    None => FbField::Inline(data.as_slice()),
-                };
-                (slot, f)
-            })
-            .collect();
-        fb.push_table(num_slots, &mapped)
-    }
-
-    pub fn wrap_icechunk_binary(file_type: u8, zstd: bool, fb_payload: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_LEN + fb_payload.len());
-        out.extend_from_slice(ICECHUNK_MAGIC);
-        let mut impl_name = [b' '; IMPL_NAME_LEN];
-        let tag = b"cogzilla-test-1.0";
-        impl_name[..tag.len()].copy_from_slice(tag);
-        out.extend_from_slice(&impl_name);
-        out.push(1); // spec_version = V1
-        out.push(file_type);
-        let use_zstd = zstd && cfg!(all(feature = "c-codecs", not(target_arch = "wasm32")));
-        out.push(if use_zstd { COMP_ZSTD } else { COMP_NONE });
-        if use_zstd {
-            let comp = cogzilla_codec::compress_zstd(fb_payload, 3).unwrap();
-            out.extend_from_slice(&comp);
-        } else {
-            out.extend_from_slice(fb_payload);
-        }
-        out
-    }
-
-    #[derive(Debug)]
-    pub enum TestChunk {
-        Inline(Vec<u32>, Vec<u8>),
-        Native(Vec<u32>, [u8; 12], u64, u64),
-        Virtual(Vec<u32>, String, u64, u64),
-    }
-
-    pub fn build_test_manifest(id: [u8; 12], node_id: [u8; 8], chunks: &[TestChunk]) -> Vec<u8> {
-        let mut fb = FbBuilder::new();
-        let mut cref_tabs = Vec::with_capacity(chunks.len());
-        for ch in chunks {
-            let tab = match ch {
-                TestChunk::Inline(idx, data) => {
-                    let ip = fb.push_u32_vec(idx);
-                    let dp = fb.push_bytes(data);
-                    push_vt_table(&mut fb, 6, &[(4, vec![], Some(ip)), (6, vec![], Some(dp))])
-                }
-                TestChunk::Native(idx, cid, off, len) => {
-                    let ip = fb.push_u32_vec(idx);
-                    push_vt_table(
-                        &mut fb,
-                        12,
-                        &[
-                            (4, vec![], Some(ip)),
-                            (8, off.to_le_bytes().to_vec(), None),
-                            (10, len.to_le_bytes().to_vec(), None),
-                            (12, cid.to_vec(), None),
-                        ],
-                    )
-                }
-                TestChunk::Virtual(idx, loc, off, len) => {
-                    let ip = fb.push_u32_vec(idx);
-                    let lp = fb.push_str(loc);
-                    push_vt_table(
-                        &mut fb,
-                        14,
-                        &[
-                            (4, vec![], Some(ip)),
-                            (8, off.to_le_bytes().to_vec(), None),
-                            (10, len.to_le_bytes().to_vec(), None),
-                            (14, vec![], Some(lp)),
-                        ],
-                    )
-                }
-            };
-            cref_tabs.push(tab);
-        }
-        let crefs_vec = fb.push_offset_vec(&cref_tabs);
-        let arr_man = push_vt_table(&mut fb, 6, &[(4, node_id.to_vec(), None), (6, vec![], Some(crefs_vec))]);
-        let arrs_vec = fb.push_offset_vec(&[arr_man]);
-        let root = push_vt_table(&mut fb, 6, &[(4, id.to_vec(), None), (6, vec![], Some(arrs_vec))]);
-        wrap_icechunk_binary(FILE_TYPE_MANIFEST, true, &fb.finish(root))
-    }
-
-    /// Manifest reference entry for [`TestArraySpec`]: `(manifest_id, chunk_index_ranges)`.
-    pub type TestManifestRef = ([u8; 12], Vec<(u32, u32)>);
-
-    #[derive(Debug)]
-    pub struct TestArraySpec {
-        pub node_id: [u8; 8],
-        pub path: String,
-        pub zarr_json: Vec<u8>,
-        pub shape: Vec<(u64, u32)>,
-        pub dim_names: Vec<String>,
-        pub manifests: Vec<TestManifestRef>,
-    }
-
-    pub fn build_test_snapshot(
-        snap_id: [u8; 12],
-        root_attrs_json: &[u8],
-        arrays: &[TestArraySpec],
-    ) -> Vec<u8> {
-        let mut fb = FbBuilder::new();
-        let mut node_tabs = Vec::new();
-
-        // Root group node
-        let root_path = fb.push_str("/");
-        let root_ud = fb.push_bytes(root_attrs_json);
-        let g_tab = push_vt_table(&mut fb, 4, &[]);
-        node_tabs.push(push_vt_table(
-            &mut fb,
-            12,
-            &[
-                (4, vec![0u8; 8], None),
-                (6, vec![], Some(root_path)),
-                (8, vec![], Some(root_ud)),
-                (10, vec![2u8], None), // Group = 2
-                (12, vec![], Some(g_tab)),
-            ],
-        ));
-
-        for arr in arrays {
-            let mut dim_bytes = Vec::new();
-            for &(len, nc) in &arr.shape {
-                let mut b = [0u8; 16];
-                b[0..8].copy_from_slice(&len.to_le_bytes());
-                b[8..12].copy_from_slice(&nc.to_le_bytes());
-                dim_bytes.push(b);
-            }
-            let dim_slices: Vec<&[u8]> = dim_bytes.iter().map(|b| b.as_slice()).collect();
-            let shape_vec = fb.push_struct_vec(&dim_slices);
-
-            let mut dn_tabs = Vec::with_capacity(arr.dim_names.len());
-            for name in &arr.dim_names {
-                let np = fb.push_str(name);
-                dn_tabs.push(push_vt_table(&mut fb, 4, &[(4, vec![], Some(np))]));
-            }
-            let dn_vec = fb.push_offset_vec(&dn_tabs);
-
-            let mut mr_tabs = Vec::with_capacity(arr.manifests.len());
-            for (mid, extents) in &arr.manifests {
-                let mut ex_bytes = Vec::new();
-                for &(from, to) in extents {
-                    let mut b = [0u8; 8];
-                    b[0..4].copy_from_slice(&from.to_le_bytes());
-                    b[4..8].copy_from_slice(&to.to_le_bytes());
-                    ex_bytes.push(b);
-                }
-                let ex_slices: Vec<&[u8]> = ex_bytes.iter().map(|b| b.as_slice()).collect();
-                let ex_vec = fb.push_struct_vec(&ex_slices);
-                mr_tabs.push(push_vt_table(&mut fb, 6, &[(4, mid.to_vec(), None), (6, vec![], Some(ex_vec))]));
-            }
-            let mr_vec = fb.push_offset_vec(&mr_tabs);
-
-            let arr_data = push_vt_table(
-                &mut fb,
-                8,
-                &[
-                    (4, vec![], Some(shape_vec)),
-                    (6, vec![], Some(dn_vec)),
-                    (8, vec![], Some(mr_vec)),
-                ],
-            );
-            let p_str = fb.push_str(&arr.path);
-            let ud = fb.push_bytes(&arr.zarr_json);
-            node_tabs.push(push_vt_table(
-                &mut fb,
-                12,
-                &[
-                    (4, arr.node_id.to_vec(), None),
-                    (6, vec![], Some(p_str)),
-                    (8, vec![], Some(ud)),
-                    (10, vec![1u8], None), // Array = 1
-                    (12, vec![], Some(arr_data)),
-                ],
-            ));
-        }
-
-        let nodes_vec = fb.push_offset_vec(&node_tabs);
-        let snap_tab = push_vt_table(&mut fb, 8, &[(4, snap_id.to_vec(), None), (8, vec![], Some(nodes_vec))]);
-        wrap_icechunk_binary(FILE_TYPE_SNAPSHOT, true, &fb.finish(snap_tab))
+    fn build_test_manifest(id: [u8; 12], node_id: [u8; 8], chunks: &[TestChunk]) -> Vec<u8> {
+        build_icechunk_manifest(id, &[(node_id, chunks)])
     }
 
     #[test]

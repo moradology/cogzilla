@@ -282,3 +282,253 @@ impl ZarrFixtureBuilder {
         }
     }
 }
+
+/// Chunk reference entry for [`build_icechunk_manifest`].
+#[derive(Debug, Clone)]
+pub enum IcechunkTestChunk {
+    /// Inline chunk payload stored directly in the manifest.
+    Inline(Vec<u32>, Vec<u8>),
+    /// Native chunk object stored under `chunks/<crockford-id>`.
+    Native(Vec<u32>, [u8; 12], u64, u64),
+    /// Virtual chunk reference pointing at an external URI + byte range.
+    Virtual(Vec<u32>, String, u64, u64),
+}
+
+/// Manifest reference entry for [`IcechunkArraySpec`]: `(manifest_id, chunk_index_ranges)`.
+pub type IcechunkManifestRef = ([u8; 12], Vec<(u32, u32)>);
+
+/// Array node specification for [`build_icechunk_snapshot`].
+#[derive(Debug, Clone)]
+pub struct IcechunkArraySpec {
+    /// 8-byte Icechunk node identifier.
+    pub node_id: [u8; 8],
+    /// Leading-slash path within the repository (e.g. `"/elev"`).
+    pub path: String,
+    /// Raw Zarr v3 `zarr.json` user-data payload.
+    pub zarr_json: Vec<u8>,
+    /// Per-axis `(array_len, num_chunks)` pairs.
+    pub shape: Vec<(u64, u32)>,
+    /// Per-axis dimension names.
+    pub dim_names: Vec<String>,
+    /// Manifest references covering this array's chunk grid.
+    pub manifests: Vec<IcechunkManifestRef>,
+}
+
+impl IcechunkArraySpec {
+    /// Convenience constructor for a single-chunk-per-axis array pointing at one manifest.
+    #[must_use]
+    pub fn single_chunk(
+        node_id: [u8; 8],
+        path: &str,
+        shape: &[u64],
+        dim_names: &[&str],
+        zarr_json: &[u8],
+        manifest_id: [u8; 12],
+    ) -> Self {
+        Self {
+            node_id,
+            path: path.to_string(),
+            zarr_json: zarr_json.to_vec(),
+            shape: shape.iter().map(|&s| (s, 1)).collect(),
+            dim_names: dim_names.iter().map(|s| (*s).to_string()).collect(),
+            manifests: vec![(manifest_id, shape.iter().map(|_| (0, 1)).collect())],
+        }
+    }
+}
+
+/// Wrap a FlatBuffers payload in an Icechunk v1 binary header (with optional zstd compression).
+#[must_use]
+pub fn wrap_icechunk_binary(file_type: u8, zstd: bool, fb_payload: &[u8]) -> Vec<u8> {
+    use crate::icechunk::{COMP_NONE, COMP_ZSTD, HEADER_LEN, ICECHUNK_MAGIC, IMPL_NAME_LEN};
+    let mut out = Vec::with_capacity(HEADER_LEN + fb_payload.len());
+    out.extend_from_slice(ICECHUNK_MAGIC);
+    let mut impl_name = [b' '; IMPL_NAME_LEN];
+    let tag = b"cogzilla-test-1.0";
+    impl_name[..tag.len()].copy_from_slice(tag);
+    out.extend_from_slice(&impl_name);
+    out.push(1); // spec_version = V1
+    out.push(file_type);
+    let use_zstd = zstd && cfg!(all(feature = "c-codecs", not(target_arch = "wasm32")));
+    out.push(if use_zstd { COMP_ZSTD } else { COMP_NONE });
+    if use_zstd {
+        let comp = cogzilla_codec::compress_zstd(fb_payload, 3).unwrap();
+        out.extend_from_slice(&comp);
+    } else {
+        out.extend_from_slice(fb_payload);
+    }
+    out
+}
+
+/// Build an Icechunk binary manifest containing one or more `(node_id, chunks)` entries.
+#[must_use]
+pub fn build_icechunk_manifest(
+    id: [u8; 12],
+    arrays: &[([u8; 8], &[IcechunkTestChunk])],
+) -> Vec<u8> {
+    use cogzilla_raster::flatbuffers::{FbBuilder, FbField};
+    let mut fb = FbBuilder::new();
+    let arr_tabs: Vec<usize> = arrays
+        .iter()
+        .map(|(node_id, chunks)| {
+            let cref_tabs: Vec<usize> = chunks
+                .iter()
+                .map(|ch| match ch {
+                    IcechunkTestChunk::Inline(idx, data) => {
+                        let ip = fb.push_u32_vec(idx);
+                        let dp = fb.push_bytes(data);
+                        fb.push_table(2, &[(0, FbField::Offset(ip)), (1, FbField::Offset(dp))])
+                    }
+                    IcechunkTestChunk::Native(idx, cid, off, len) => {
+                        let ip = fb.push_u32_vec(idx);
+                        fb.push_table(
+                            5,
+                            &[
+                                (0, FbField::Offset(ip)),
+                                (2, FbField::U64(*off)),
+                                (3, FbField::U64(*len)),
+                                (4, FbField::Inline(cid)),
+                            ],
+                        )
+                    }
+                    IcechunkTestChunk::Virtual(idx, loc, off, len) => {
+                        let ip = fb.push_u32_vec(idx);
+                        let lp = fb.push_str(loc);
+                        fb.push_table(
+                            6,
+                            &[
+                                (0, FbField::Offset(ip)),
+                                (2, FbField::U64(*off)),
+                                (3, FbField::U64(*len)),
+                                (5, FbField::Offset(lp)),
+                            ],
+                        )
+                    }
+                })
+                .collect();
+            let crefs_vec = fb.push_offset_vec(&cref_tabs);
+            fb.push_table(2, &[(0, FbField::Inline(node_id)), (1, FbField::Offset(crefs_vec))])
+        })
+        .collect();
+    let arrs_vec = fb.push_offset_vec(&arr_tabs);
+    let root = fb.push_table(2, &[(0, FbField::Inline(&id)), (1, FbField::Offset(arrs_vec))]);
+    wrap_icechunk_binary(crate::icechunk::FILE_TYPE_MANIFEST, true, &fb.finish(root))
+}
+
+/// Build an Icechunk binary snapshot containing a root group and the given arrays.
+#[must_use]
+pub fn build_icechunk_snapshot(
+    snap_id: [u8; 12],
+    root_attrs_json: &[u8],
+    arrays: &[IcechunkArraySpec],
+) -> Vec<u8> {
+    use cogzilla_raster::flatbuffers::{FbBuilder, FbField};
+    let mut fb = FbBuilder::new();
+    let (rp, rud, gt) = (fb.push_str("/"), fb.push_bytes(root_attrs_json), fb.push_table(1, &[]));
+    let mut node_tabs = vec![fb.push_table(
+        5,
+        &[
+            (0, FbField::Inline(&[0u8; 8])),
+            (1, FbField::Offset(rp)),
+            (2, FbField::Offset(rud)),
+            (3, FbField::U8(2)), // Group = 2
+            (4, FbField::Offset(gt)),
+        ],
+    )];
+
+    for arr in arrays {
+        let dim_bytes: Vec<[u8; 16]> = arr
+            .shape
+            .iter()
+            .map(|&(len, nc)| {
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&len.to_le_bytes());
+                b[8..12].copy_from_slice(&nc.to_le_bytes());
+                b
+            })
+            .collect();
+        let dim_slices: Vec<&[u8]> = dim_bytes.iter().map(|b| b.as_slice()).collect();
+        let shape_vec = fb.push_struct_vec(&dim_slices);
+
+        let dn_tabs: Vec<usize> = arr
+            .dim_names
+            .iter()
+            .map(|name| {
+                let np = fb.push_str(name);
+                fb.push_table(1, &[(0, FbField::Offset(np))])
+            })
+            .collect();
+        let dn_vec = fb.push_offset_vec(&dn_tabs);
+
+        let mr_tabs: Vec<usize> = arr
+            .manifests
+            .iter()
+            .map(|(mid, extents)| {
+                let ex_bytes: Vec<[u8; 8]> = extents
+                    .iter()
+                    .map(|&(from, to)| {
+                        let mut b = [0u8; 8];
+                        b[0..4].copy_from_slice(&from.to_le_bytes());
+                        b[4..8].copy_from_slice(&to.to_le_bytes());
+                        b
+                    })
+                    .collect();
+                let ex_slices: Vec<&[u8]> = ex_bytes.iter().map(|b| b.as_slice()).collect();
+                let ex_vec = fb.push_struct_vec(&ex_slices);
+                fb.push_table(2, &[(0, FbField::Inline(mid)), (1, FbField::Offset(ex_vec))])
+            })
+            .collect();
+        let mr_vec = fb.push_offset_vec(&mr_tabs);
+
+        let arr_data = fb.push_table(
+            3,
+            &[
+                (0, FbField::Offset(shape_vec)),
+                (1, FbField::Offset(dn_vec)),
+                (2, FbField::Offset(mr_vec)),
+            ],
+        );
+        let (p_str, ud) = (fb.push_str(&arr.path), fb.push_bytes(&arr.zarr_json));
+        node_tabs.push(fb.push_table(
+            5,
+            &[
+                (0, FbField::Inline(&arr.node_id)),
+                (1, FbField::Offset(p_str)),
+                (2, FbField::Offset(ud)),
+                (3, FbField::U8(1)), // Array = 1
+                (4, FbField::Offset(arr_data)),
+            ],
+        ));
+    }
+
+    let nodes_vec = fb.push_offset_vec(&node_tabs);
+    let snap_tab = fb.push_table(3, &[(0, FbField::Inline(&snap_id)), (2, FbField::Offset(nodes_vec))]);
+    wrap_icechunk_binary(crate::icechunk::FILE_TYPE_SNAPSHOT, true, &fb.finish(snap_tab))
+}
+
+/// Build an Icechunk v2 `repo` metadata file referencing `snaps` and `branches`.
+#[must_use]
+pub fn build_icechunk_repo_v2(snaps: &[[u8; 12]], branches: &[(&str, u32)]) -> Vec<u8> {
+    use cogzilla_raster::flatbuffers::{FbBuilder, FbField};
+    let mut fb = FbBuilder::new();
+    let snap_tabs: Vec<usize> = snaps
+        .iter()
+        .map(|sid| fb.push_table(1, &[(0, FbField::Inline(sid))]))
+        .collect();
+    let snap_vec = fb.push_offset_vec(&snap_tabs);
+    let branch_tabs: Vec<usize> = branches
+        .iter()
+        .map(|(name, idx)| {
+            let np = fb.push_str(name);
+            fb.push_table(
+                2,
+                &[(0, FbField::Offset(np)), (1, FbField::Inline(&idx.to_le_bytes()))],
+            )
+        })
+        .collect();
+    let branch_vec = fb.push_offset_vec(&branch_tabs);
+    let root = fb.push_table(
+        5,
+        &[(2, FbField::Offset(branch_vec)), (4, FbField::Offset(snap_vec))],
+    );
+    wrap_icechunk_binary(crate::icechunk::FILE_TYPE_REPO, true, &fb.finish(root))
+}
