@@ -94,6 +94,11 @@ pub(super) fn parse_resample(pairs: &[(String, String)], name: &str) -> Result<R
     }
 }
 
+pub(super) fn read_resampling(pairs: &[(String, String)]) -> Result<ResampleMode, Resp> {
+    let name = if query_value(pairs, "resampling").is_some() { "resampling" } else { "resample" };
+    parse_resample(pairs, name)
+}
+
 pub(super) fn tileset_format_error(pairs: &[(String, String)]) -> Option<Resp> {
     validate_tileset_format(pairs).map(param_error)
 }
@@ -167,11 +172,7 @@ fn check_mosaic_query_inner(
         assets: raw.assets.into_iter().map(|(name, indexes, expression)| AssetSpec { name, indexes, expression }).collect(),
         asset_as_band: raw.asset_as_band, limits: raw.limits, lookup: raw.lookup, selection,
         quality_expr: pq.quality_expr.clone(),
-        resampling: if query_value(pairs, "resampling").is_some() {
-            parse_resample(pairs, "resampling")?
-        } else {
-            parse_resample(pairs, "resample")?
-        },
+        resampling: read_resampling(pairs)?,
         reproject: parse_resample(pairs, "reproject")?,
     })
 }

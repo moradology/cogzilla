@@ -91,6 +91,11 @@ fn check_algorithm_params(rest: &[&str], pq: &ParsedQuery) -> Option<Resp> {
     pq.algorithm_error.as_ref().map(|msg| detail(StatusCode::BAD_REQUEST, msg.clone()))
 }
 
+fn wmts_query_error(pairs: &[(String, String)]) -> Option<Resp> {
+    let without_ts: Vec<_> = pairs.iter().filter(|(k, _)| k != "tilesize").cloned().collect();
+    render_query_error(&without_ts).map(|_| detail(StatusCode::BAD_REQUEST, "a parameter of the tiles this document describes is not valid"))
+}
+
 pub(super) fn item_path_error(method: &Method, rest: &[&str], pq: &ParsedQuery, pairs: &[(String, String)]) -> Option<Resp> {
     let (get, post) = item_route_methods(rest)?;
     if !(*method == Method::GET && get || *method == Method::POST && post) {
@@ -106,6 +111,23 @@ pub(super) fn item_path_error(method: &Method, rest: &[&str], pq: &ParsedQuery, 
         crate::http::parsing::percent_decode,
     ) {
         return Some(param_error(err));
+    }
+    if rest == ["WMTSCapabilities.xml"] && let Some(err) = wmts_query_error(pairs) {
+        return Some(err);
+    }
+    let picture = match rest {
+        ["tiles", _, _, _, _] | ["bbox" | "preview" | "feature", ..] => true,
+        [one] => one.starts_with("preview.") || one.starts_with("feature."),
+        _ => false,
+    };
+    if picture {
+        if let Err(err) = super::validation::read_resampling(pairs) { return Some(err); }
+        if let Some(err) = pq.errors.iter().find(|e| e.param_name() == Some("rescale")) {
+            return Some(param_error(crate::pgstac_http::query_params::classify_parse_error(err)));
+        }
+        if pq.has_percentile_rescale() {
+            return Some(detail(StatusCode::BAD_REQUEST, "pgSTAC item pictures require numeric min,max rescale ranges"));
+        }
     }
     item_applies_algorithm(rest).then(|| check_algorithm_params(rest, pq)).flatten()
 }
@@ -208,10 +230,7 @@ pub(super) async fn mosaic_route(
             resp
         }
         ["WMTSCapabilities.xml"] => {
-            let without_ts: Vec<(String, String)> = pairs.iter().filter(|(k, _)| k != "tilesize").cloned().collect();
-            if render_query_error(&without_ts).is_some() {
-                return detail(StatusCode::BAD_REQUEST, "a parameter of the tiles this document describes is not valid");
-            }
+            if let Some(err) = wmts_query_error(pairs) { return err; }
             match mosaic_extent(&rec.metadata, &[]) {
                 Ok((minzoom, maxzoom, bounds)) => wmts(ctx, base, WmtsSource { title: &rec.hash, bounds, minzoom, maxzoom, default_layers: layer_queries(&rec.metadata, true) }, pairs),
                 Err(r) => r,
@@ -328,6 +347,41 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&bytes).expect("response body should be valid JSON");
         (status, body)
+    }
+
+    #[test]
+    fn item_picture_validation_precedes_renderer_selection() {
+        for (method, rest) in [
+            (Method::GET, &["tiles", "WebMercatorQuad", "0", "0", "0.png"][..]),
+            (Method::GET, &["bbox", "0,0,1,1.jpeg"]),
+            (Method::POST, &["feature.webp"]),
+            (Method::GET, &["preview", "16x16.tif"]),
+            (Method::GET, &["preview.npy"]),
+        ] {
+            for (raw, expected) in [
+                ("resampling=max", Some(StatusCode::UNPROCESSABLE_ENTITY)),
+                ("resampling=Bilinear", Some(StatusCode::UNPROCESSABLE_ENTITY)),
+                ("rescale=p2,p98", Some(StatusCode::BAD_REQUEST)),
+                ("rescale=0,", Some(StatusCode::BAD_REQUEST)),
+                ("resampling=bilinear&rescale=0,10;20,30", None),
+            ] {
+                let q = crate::http::query::parse_searches_request(raw);
+                assert_eq!(item_path_error(&method, rest, &q.common, &q.pairs).map(|r| r.status()), expected, "{rest:?} {raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn item_wmts_validates_embedded_tile_parameters() {
+        for (raw, expected) in [
+            ("resampling=bogus", Some(StatusCode::BAD_REQUEST)),
+            ("rescale=0,", Some(StatusCode::BAD_REQUEST)),
+            ("return_mask=maybe", Some(StatusCode::BAD_REQUEST)),
+            ("resampling=bilinear&rescale=0,10&return_mask=false", None),
+        ] {
+            let q = crate::http::query::parse_searches_request(raw);
+            assert_eq!(item_path_error(&Method::GET, &["WMTSCapabilities.xml"], &q.common, &q.pairs).map(|r| r.status()), expected, "{raw}");
+        }
     }
 
     #[test]

@@ -188,10 +188,9 @@ pub(super) async fn tile(
         if items.is_empty() { return Ok(no_content()); }
         let scenes = collect_scenes(&items, &names)?;
 
-        let explicit = if ext.is_empty() { pq.format_param.clone().unwrap_or_default() } else { ext.to_string() };
-        let tiff = matches!(explicit.as_str(), "tif" | "tiff");
-        let explicit = if tiff { "npy".to_string() } else { explicit };
-        let auto_format = explicit.is_empty();
+        let explicit = (!ext.is_empty()).then_some(ext).or(pq.format_param.as_deref());
+        let tiff = matches!(explicit, Some("tif" | "tiff"));
+        let explicit = if tiff { Some("npy") } else { explicit };
         let engine = ctx.engine;
         let dim = side;
         let warm_cache = engine.tile_cache.max_bytes() > 0;
@@ -211,7 +210,7 @@ pub(super) async fn tile(
             let pq_ref: &ParsedQuery = &pq;
             let params = WebMercatorTileParams {
                 output_dtype,
-                scenes: &scenes, specs: &query.assets, tile, dim, explicit: &explicit, tiff, auto_format,
+                scenes: &scenes, specs: &query.assets, tile, dim, explicit: explicit.unwrap_or_default(), tiff, auto_format: explicit.is_none(),
                 resampling: query.resampling, reproject: query.reproject, asset_as_band: query.asset_as_band,
                 selection: query.selection, quality_expr: query.quality_expr.as_deref(), expression: expression.as_deref(),
                 has_algorithm: pq.algorithm.is_some(), nodata, unscale: pq.unscale, return_mask: pq.return_mask,
@@ -224,7 +223,7 @@ pub(super) async fn tile(
                 numeric_rescales: || pq.numeric_rescales(),
                 first_numeric_rescale: || pq_ref.first_numeric_rescale(),
                 build_tile_request: |default_bands, st, first: &Arc<cogzilla_tiler::deps::io::OpenedCog>| {
-                    let (treq, ct) = build_tile_request(Some(engine), pq_ref, &TileRequestParams { tile, scale_opt: scale, ext_opt: Some(explicit.as_str()), default_bands, sample_type: st }, false, Some(first))?;
+                    let (treq, ct) = build_tile_request(Some(engine), pq_ref, &TileRequestParams { tile, scale_opt: scale, ext_opt: explicit, default_bands, sample_type: st }, false, Some(first))?;
                     let bands = crate::http::band_request::build_band_request_from_style(&treq.style)?;
                     Ok((crate::engine::TileRequest { tile: treq.tile, tile_size: treq.tile_size, bands, resample: treq.resample, format: treq.format, unscale: treq.unscale }, ct))
                 },
@@ -254,6 +253,42 @@ pub(super) async fn tile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn extensionless_mosaic_tile_selects_format_from_coverage() {
+        use cogzilla_pgstac::{MosaicItem, PgStacConfig, SearchRecord};
+        use cogzilla_tiler::deps::tiff::fixture::GeoTiffBuilder;
+        use http_body_util::BodyExt;
+        use serde_json::json;
+
+        let pg = PgStac::new(PgStacConfig::from_connection_string("postgresql://localhost/test").unwrap()).unwrap();
+        let search = SearchRecord { hash: "auto".into(), search: json!({}), where_clause: None,
+            orderby: None, lastused: None, usecount: None, metadata: json!({}) };
+        let engine = Arc::new(TileEngine::new(1 << 20));
+        let coord = TileCoord { z: 2, x: 1, y: 1 };
+        let (w, s, e, n) = tile_bounds_3857(coord);
+        for (bands, east, mime, signature) in [
+            (1, e + (e - w), "image/jpeg", &[0xff, 0xd8][..]),
+            (3, (w + e) / 2.0, "image/png", &b"\x89PNG"[..]),
+        ] {
+            let file = std::env::temp_dir().join(format!("cogzilla-auto-tile-{}-{bands}.tif", std::process::id()));
+            let tif = GeoTiffBuilder::new(64, 64).epsg(3857).bounds([w - (e - w), s - (n - s), east, n + (n - s)])
+                .build_typed_f64_fn(SampleType::Uint8, bands, |_, _, _| 100.0);
+            std::fs::write(&file, tif).unwrap();
+            let items = Arc::new(vec![MosaicItem { id: "item".into(), collection: None, bbox: None, self_href: None,
+                assets: [("data".into(), json!({"href": file}))].into() }]);
+            let raw_query = "assets=data&resampling=bilinear";
+            let q = crate::http::query::parse_searches_request(raw_query);
+            let ctx = Ctx { engine: &engine, host: "localhost", forwarded_prefix: "", path: "/searches/auto/tiles/WebMercatorQuad/2/1/1",
+                raw_query, query_pairs: &q.pairs, if_none_match: None, only: Some(&items) };
+            let req = PgTileReq { source: MosaicSource::Registered(&search), scale: None, ext: "" };
+            let resp = tile(&ctx, &pg, coord, &req, q.common, &q.pairs).await;
+            std::fs::remove_file(file).unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()["content-type"], mime);
+            assert!(resp.into_body().collect().await.unwrap().to_bytes().starts_with(signature));
+        }
+    }
 
     #[tokio::test]
     async fn neighboring_first_tiles_use_declared_or_inferred_dtype_without_opening_the_tail() {

@@ -1072,10 +1072,7 @@ async fn pgstac_routes_accept_exactly_what_openapi_advertises() {
     let (mut checked, mut mismatches) = (0, Vec::new());
     for (path, ops) in spec["paths"].as_object().unwrap() {
         let Some(params) = ops["get"]["parameters"].as_array() else { continue };
-        // Known runtime bugs: extensionless mosaic tiles (#2296) and the item WMTS document (#2297).
-        let known_bug = path.ends_with("/tiles/{tileMatrixSetId}/{z}/{x}/{y}") && !path.contains("/items/")
-            || path == "/collections/{collection_id}/items/{item_id}/WMTSCapabilities.xml";
-        if !(path.starts_with("/searches/") || path.starts_with("/collections/")) || fill(path).contains('{') || known_bug {
+        if !(path.starts_with("/searches/") || path.starts_with("/collections/")) || fill(path).contains('{') {
             continue;
         }
         let base = format!("{}?assets=visual", fill(path));
@@ -1093,13 +1090,9 @@ async fn pgstac_routes_accept_exactly_what_openapi_advertises() {
             mismatches.push(format!("GET {path} fails without these parameters: {baseline} {detail}"));
             continue;
         }
-        // Item routes are strict only for some output formats (#2300): what the schema lists
-        // must work, and what no route accepts must fail.
-        let format_dependent = |p: &Value| p["description"].as_str().unwrap().contains("PNG, JPEG, and WebP renders");
         for p in params {
             let name = p["name"].as_str().unwrap();
             let schema = &p["schema"];
-            let lenient = format_dependent(p);
             let mut cases: Vec<(String, bool)> = match name {
                 "resampling" => {
                     let folds = p["description"].as_str().unwrap().contains("case-insensitive");
@@ -1130,10 +1123,6 @@ async fn pgstac_routes_accept_exactly_what_openapi_advertises() {
                 cases.push(("0,".to_string(), false));
             }
             for (value, accepted) in cases {
-                let anywhere = !matches!(value.as_str(), "bogus" | "0,");
-                if lenient && !accepted && anywhere {
-                    continue;
-                }
                 let (got, detail) = status(format!("&{name}={value}")).await;
                 let ok = if accepted { got == baseline } else { (400..500).contains(&got) };
                 if !ok {
@@ -1143,11 +1132,13 @@ async fn pgstac_routes_accept_exactly_what_openapi_advertises() {
             }
         }
     }
-    // Format-dependent pgSTAC item route: `resampling=max` succeeds on PNG and fails with 4xx on GeoTIFF.
-    let item_tile_png = http.get(&format!("/collections/{cid}/items/{iid}/tiles/WebMercatorQuad/7/66/45.png?assets=visual&resampling=max")).await;
-    assert!(item_tile_png.status().is_success(), "pgSTAC item PNG must accept resampling=max, got {}", item_tile_png.status());
-    let item_tile_tif = http.get(&format!("/collections/{cid}/items/{iid}/tiles/WebMercatorQuad/7/66/45.tif?assets=visual&resampling=max")).await;
-    assert!(item_tile_tif.status().is_client_error(), "pgSTAC item TIF must reject resampling=max with 4xx, got {}", item_tile_tif.status());
+    for base in [format!("/searches/{sid}"), format!("/collections/{cid}")] {
+        for (tile, expected) in [("7/66/45", "image/png"), ("10/531/368", "image/jpeg")] {
+            let response = http.get(&format!("{base}/tiles/WebMercatorQuad/{tile}?assets=visual&resampling=bilinear")).await;
+            assert_eq!(response.status().as_u16(), 200);
+            assert_eq!(response.headers()["content-type"], expected);
+        }
+    }
     assert!(checked > 100, "only {checked} cases checked");
     assert!(mismatches.is_empty(), "{} of {checked} cases disagree with /openapi.json:\n{}", mismatches.len(), mismatches.join("\n"));
     let _ = std::fs::remove_file(&tif);
