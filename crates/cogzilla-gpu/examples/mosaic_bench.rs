@@ -127,7 +127,6 @@ fn main() {
                 planes.push(p);
             }
             let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-            let stack = comp.upload_scenes(&refs, n, n).unwrap();
 
             for &(name, method) in &[
                 ("Mean", GpuPixelSelection::Mean),
@@ -140,7 +139,11 @@ fn main() {
                 // Warmup
                 let _ = comp
                     .composite(
-                        MosaicUpload::Staged(&stack),
+                        MosaicUpload::Direct {
+                            planes: &refs,
+                            width: n,
+                            height: n,
+                        },
                         method,
                         MosaicOutput::Styled {
                             lut: &lut_u32,
@@ -154,7 +157,11 @@ fn main() {
                     let t0 = Instant::now();
                     let MosaicCompositeResult::Bytes(out) = comp
                         .composite(
-                            MosaicUpload::Staged(&stack),
+                            MosaicUpload::Direct {
+                                planes: &refs,
+                                width: n,
+                                height: n,
+                            },
                             method,
                             MosaicOutput::Styled {
                                 lut: &lut_u32,

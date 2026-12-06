@@ -97,7 +97,6 @@ fn gpu_mosaic_all_seven_pixel_selection_methods_match_cpu() {
         planes.push(p);
     }
     let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-    let stack = comp.upload_scenes(&refs, w, h).unwrap();
 
     for &method in &[
         GpuPixelSelection::First,
@@ -115,12 +114,6 @@ fn gpu_mosaic_all_seven_pixel_selection_methods_match_cpu() {
         GpuPixelSelection::Iqr,
         GpuPixelSelection::Medoid,
     ] {
-        let MosaicCompositeResult::F32(staged_out) = comp
-            .composite(MosaicUpload::Staged(&stack), method, MosaicOutput::F32)
-            .unwrap()
-        else {
-            unreachable!();
-        };
         let MosaicCompositeResult::F32(direct_out) = comp
             .composite(
                 MosaicUpload::Direct {
@@ -135,19 +128,12 @@ fn gpu_mosaic_all_seven_pixel_selection_methods_match_cpu() {
         else {
             unreachable!();
         };
-        assert_eq!(staged_out.len(), direct_out.len());
-        for i in 0..n {
-            assert_eq!(
-                staged_out[i].to_bits(),
-                direct_out[i].to_bits(),
-                "{method:?} px {i}: Staged vs Direct bit mismatch"
-            );
-        }
+        assert_eq!(direct_out.len(), n);
         let mut max_err = 0.0f32;
         let mut mask_err = 0usize;
         for i in 0..n {
             let c = cpu_select(&planes, i, method);
-            let g = staged_out[i];
+            let g = direct_out[i];
             if c.is_nan() != g.is_nan() {
                 mask_err += 1;
             } else if !c.is_nan() {
@@ -164,10 +150,13 @@ fn gpu_mosaic_all_seven_pixel_selection_methods_match_cpu() {
     let p1 = [16_777_220.0f32];
     let p2 = [16_777_216.0f32];
     let p3 = [16_777_222.0f32];
-    let tie_stack = comp.upload_scenes(&[&p0, &p1, &p2, &p3], 1, 1).unwrap();
     let MosaicCompositeResult::F32(medoid_out) = comp
         .composite(
-            MosaicUpload::Staged(&tie_stack),
+            MosaicUpload::Direct {
+                planes: &[&p0, &p1, &p2, &p3],
+                width: 1,
+                height: 1,
+            },
             GpuPixelSelection::Medoid,
             MosaicOutput::F32,
         )
@@ -212,9 +201,6 @@ fn gpu_mosaic_batched_bands_and_fused_jpeg_match_reference() {
     let r0: Vec<&[f32]> = b0.iter().map(Vec::as_slice).collect();
     let r1: Vec<&[f32]> = b1.iter().map(Vec::as_slice).collect();
     let r2: Vec<&[f32]> = b2.iter().map(Vec::as_slice).collect();
-    let s0 = comp.upload_scenes(&r0, w, h).unwrap();
-    let s1 = comp.upload_scenes(&r1, w, h).unwrap();
-    let s2 = comp.upload_scenes(&r2, w, h).unwrap();
     let direct_bands: Vec<Vec<&[f32]>> = vec![r0.clone(), r1.clone(), r2.clone()];
 
     for &method in &[
@@ -222,16 +208,6 @@ fn gpu_mosaic_batched_bands_and_fused_jpeg_match_reference() {
         GpuPixelSelection::Mean,
         GpuPixelSelection::Stdev,
     ] {
-        let MosaicCompositeResult::F32Bands(staged_batched) = comp
-            .composite(
-                MosaicUpload::StagedBands(&[&s0, &s1, &s2]),
-                method,
-                MosaicOutput::F32Bands,
-            )
-            .unwrap()
-        else {
-            unreachable!();
-        };
         let MosaicCompositeResult::F32Bands(direct_batched) = comp
             .composite(
                 MosaicUpload::DirectBands {
@@ -246,28 +222,26 @@ fn gpu_mosaic_batched_bands_and_fused_jpeg_match_reference() {
         else {
             unreachable!();
         };
-        assert_eq!(staged_batched.len(), 3);
         assert_eq!(direct_batched.len(), 3);
-        for (b_idx, ((stack, got_staged), got_direct)) in [&s0, &s1, &s2]
-            .into_iter()
-            .zip(&staged_batched)
-            .zip(&direct_batched)
-            .enumerate()
+        for (b_idx, (band_refs, got_direct)) in
+            direct_bands.iter().zip(&direct_batched).enumerate()
         {
             let MosaicCompositeResult::F32(single) = comp
-                .composite(MosaicUpload::Staged(stack), method, MosaicOutput::F32)
+                .composite(
+                    MosaicUpload::Direct {
+                        planes: band_refs,
+                        width: w,
+                        height: h,
+                    },
+                    method,
+                    MosaicOutput::F32,
+                )
                 .unwrap()
             else {
                 unreachable!();
             };
-            assert_eq!(got_staged.len(), single.len());
             assert_eq!(got_direct.len(), single.len());
             for i in 0..n {
-                assert_eq!(
-                    got_staged[i].to_bits(),
-                    single[i].to_bits(),
-                    "{method:?} band {b_idx} px {i} staged mismatch"
-                );
                 assert_eq!(
                     got_direct[i].to_bits(),
                     single[i].to_bits(),
@@ -277,28 +251,12 @@ fn gpu_mosaic_batched_bands_and_fused_jpeg_match_reference() {
         }
     }
 
-    // 1-pass fused Mosaic -> GPU JPEG and Styled (Rgba8 + IndexedU8) must be bit-identical
-    // across Staged and Direct uploads, and fused JPEG must match 2-pass RGBA8 -> GPU JPEG.
+    // 1-pass fused Mosaic -> GPU JPEG must match 2-pass RGBA8 -> GPU JPEG.
     let mut lut = [0u32; 256];
     for (i, slot) in lut.iter_mut().enumerate() {
         let v = i as u32;
         *slot = v | ((255 - v) << 8) | (((v * 3) & 0xff) << 16) | (0xff << 24);
     }
-    let MosaicCompositeResult::Bytes(staged_jpg) = comp
-        .composite(
-            MosaicUpload::Staged(&s0),
-            GpuPixelSelection::Median,
-            MosaicOutput::StyledJpeg {
-                lut: &lut,
-                jpeg: &mut jpeg,
-                quality: 85,
-                rescale: (40.0, 240.0),
-            },
-        )
-        .unwrap()
-    else {
-        unreachable!();
-    };
     let MosaicCompositeResult::Bytes(direct_jpg) = comp
         .composite(
             MosaicUpload::Direct {
@@ -318,27 +276,9 @@ fn gpu_mosaic_batched_bands_and_fused_jpeg_match_reference() {
     else {
         unreachable!();
     };
-    assert!(staged_jpg.starts_with(&[0xff, 0xd8]) && staged_jpg.ends_with(&[0xff, 0xd9]));
-    assert_eq!(
-        staged_jpg, direct_jpg,
-        "StyledJpeg must be bit-exact between Staged and Direct"
-    );
+    assert!(direct_jpg.starts_with(&[0xff, 0xd8]) && direct_jpg.ends_with(&[0xff, 0xd9]));
 
     for out_kind in [GpuPixelOutput::Rgba8, GpuPixelOutput::IndexedU8] {
-        let MosaicCompositeResult::Bytes(staged_styled) = comp
-            .composite(
-                MosaicUpload::Staged(&s0),
-                GpuPixelSelection::Median,
-                MosaicOutput::Styled {
-                    lut: &lut,
-                    out: out_kind,
-                    rescale: (40.0, 240.0),
-                },
-            )
-            .unwrap()
-        else {
-            unreachable!();
-        };
         let MosaicCompositeResult::Bytes(direct_styled) = comp
             .composite(
                 MosaicUpload::Direct {
@@ -357,14 +297,10 @@ fn gpu_mosaic_batched_bands_and_fused_jpeg_match_reference() {
         else {
             unreachable!();
         };
-        assert_eq!(
-            staged_styled, direct_styled,
-            "Styled ({out_kind:?}) must be bit-exact between Staged and Direct"
-        );
         if out_kind == GpuPixelOutput::Rgba8 {
-            let ref_jpg = jpeg.encode_rgba8(&staged_styled, w, h, 85).unwrap();
+            let ref_jpg = jpeg.encode_rgba8(&direct_styled, w, h, 85).unwrap();
             assert_eq!(
-                staged_jpg, ref_jpg,
+                direct_jpg, ref_jpg,
                 "1-pass fused Mosaic->GPU JPEG must be bit-exact vs 2-pass RGBA8->GPU JPEG"
             );
         }
@@ -406,7 +342,6 @@ fn gpu_mosaic_rgb_rgba8_and_fused_jpeg_match_cpu() {
     let g_refs: Vec<&[f32]> = g_band.iter().map(Vec::as_slice).collect();
     let b_refs: Vec<&[f32]> = b_band.iter().map(Vec::as_slice).collect();
     let rgb_planes: [&[&[f32]]; 3] = [&r_refs, &g_refs, &b_refs];
-    let rgb_stack = comp.upload_rgb_scenes(&rgb_planes, w, h).unwrap();
 
     let rmin = [0.0f32, 10.0, 20.0];
     let rmax = [300.0f32, 310.0, 320.0];
@@ -427,20 +362,6 @@ fn gpu_mosaic_rgb_rgba8_and_fused_jpeg_match_cpu() {
     else {
         unreachable!();
     };
-    let MosaicCompositeResult::Bytes(staged_rgba) = comp
-        .composite(
-            MosaicUpload::StagedRgb(&rgb_stack),
-            GpuPixelSelection::Median,
-            MosaicOutput::RgbStyled {
-                rescale_min: rmin,
-                rescale_max: rmax,
-            },
-        )
-        .unwrap()
-    else {
-        unreachable!();
-    };
-    assert_eq!(rgba, staged_rgba, "RgbStyled must be bit-exact between DirectRgb and StagedRgb");
     assert_eq!(rgba.len(), n * 4);
 
     let inv = [
@@ -496,25 +417,6 @@ fn gpu_mosaic_rgb_rgba8_and_fused_jpeg_match_cpu() {
     else {
         unreachable!();
     };
-    let MosaicCompositeResult::Bytes(staged_jpg) = comp
-        .composite(
-            MosaicUpload::StagedRgb(&rgb_stack),
-            GpuPixelSelection::Median,
-            MosaicOutput::RgbStyledJpeg {
-                jpeg: &mut jpeg,
-                quality: 85,
-                rescale_min: rmin,
-                rescale_max: rmax,
-            },
-        )
-        .unwrap()
-    else {
-        unreachable!();
-    };
-    assert_eq!(
-        fused_jpg, staged_jpg,
-        "RgbStyledJpeg must be bit-exact between DirectRgb and StagedRgb"
-    );
     assert!(fused_jpg.starts_with(&[0xff, 0xd8]) && fused_jpg.ends_with(&[0xff, 0xd9]));
     let ref_jpg = jpeg.encode_rgba8(&rgba, w, h, 85).unwrap();
     assert_eq!(
@@ -651,13 +553,10 @@ fn gpu_mosaic_medoid_multiband_and_rgb_preserve_scene_tuples_and_match_cpu() {
         );
     }
 
-    // Verify DirectRgb + StagedRgb with Medoid match expected RGB tuple.
+    // Verify DirectRgb with Medoid matches expected RGB tuple.
     let r_refs: Vec<&[f32]> = data[0].iter().map(Vec::as_slice).collect();
     let g_refs: Vec<&[f32]> = data[1].iter().map(Vec::as_slice).collect();
     let b_refs: Vec<&[f32]> = data[2].iter().map(Vec::as_slice).collect();
-    let rgb_stack = comp
-        .upload_rgb_scenes(&[&r_refs, &g_refs, &b_refs], w, h)
-        .unwrap();
     let MosaicCompositeResult::Bytes(rgba_direct) = comp
         .composite(
             MosaicUpload::DirectRgb {
@@ -675,20 +574,6 @@ fn gpu_mosaic_medoid_multiband_and_rgb_preserve_scene_tuples_and_match_cpu() {
     else {
         unreachable!();
     };
-    let MosaicCompositeResult::Bytes(rgba_staged) = comp
-        .composite(
-            MosaicUpload::StagedRgb(&rgb_stack),
-            GpuPixelSelection::Medoid,
-            MosaicOutput::RgbStyled {
-                rescale_min: [0.0; 3],
-                rescale_max: [1000.0; 3],
-            },
-        )
-        .unwrap()
-    else {
-        unreachable!();
-    };
-    assert_eq!(rgba_direct, rgba_staged);
     assert_eq!(&rgba_direct[0..4], &[0, 0, 0, 0]);
     assert_ne!(rgba_direct[7], 0);
 }
@@ -855,99 +740,161 @@ fn mosaic_wgsl_validates_with_naga() {
 }
 
 #[test]
-fn upload_scenes_rejects_empty_scene_list() {
-    let Some(ctx) = crate::context::test_gpu_context("upload_scenes_rejects_empty_scene_list")
+fn composite_direct_rejects_empty_scene_list() {
+    let Some(ctx) = crate::context::test_gpu_context("composite_direct_rejects_empty_scene_list")
     else {
         return;
     };
-    let comp = GpuMosaicCompositor::new(&ctx);
+    let mut comp = GpuMosaicCompositor::new(&ctx);
     let err = comp
-        .upload_scenes(&[], 4, 4)
+        .composite(
+            MosaicUpload::Direct {
+                planes: &[],
+                width: 4,
+                height: 4,
+            },
+            GpuPixelSelection::First,
+            MosaicOutput::F32,
+        )
         .expect_err("empty scenes must fail");
     assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
 }
 
 #[test]
-fn upload_scenes_rejects_more_than_32_scenes() {
+fn composite_direct_rejects_more_than_32_scenes() {
     let Some(ctx) =
-        crate::context::test_gpu_context("upload_scenes_rejects_more_than_32_scenes")
+        crate::context::test_gpu_context("composite_direct_rejects_more_than_32_scenes")
     else {
         return;
     };
-    let comp = GpuMosaicCompositor::new(&ctx);
+    let mut comp = GpuMosaicCompositor::new(&ctx);
     let plane = [1.0f32; 4];
     let planes: Vec<&[f32]> = vec![plane.as_slice(); 33];
     let err = comp
-        .upload_scenes(&planes, 2, 2)
+        .composite(
+            MosaicUpload::Direct {
+                planes: &planes,
+                width: 2,
+                height: 2,
+            },
+            GpuPixelSelection::First,
+            MosaicOutput::F32,
+        )
         .expect_err(">32 scenes must fail");
     assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
 }
 
 #[test]
-fn upload_scenes_rejects_zero_dimensions() {
-    let Some(ctx) = crate::context::test_gpu_context("upload_scenes_rejects_zero_dimensions")
+fn composite_direct_rejects_zero_dimensions() {
+    let Some(ctx) = crate::context::test_gpu_context("composite_direct_rejects_zero_dimensions")
     else {
         return;
     };
-    let comp = GpuMosaicCompositor::new(&ctx);
+    let mut comp = GpuMosaicCompositor::new(&ctx);
     let plane = [1.0f32; 4];
     assert!(matches!(
-        comp.upload_scenes(&[&plane], 0, 2),
+        comp.composite(
+            MosaicUpload::Direct {
+                planes: &[&plane],
+                width: 0,
+                height: 2,
+            },
+            GpuPixelSelection::First,
+            MosaicOutput::F32,
+        ),
         Err(GpuError::InvalidDimensions(_))
     ));
     assert!(matches!(
-        comp.upload_scenes(&[&plane], 2, 0),
+        comp.composite(
+            MosaicUpload::Direct {
+                planes: &[&plane],
+                width: 2,
+                height: 0,
+            },
+            GpuPixelSelection::First,
+            MosaicOutput::F32,
+        ),
         Err(GpuError::InvalidDimensions(_))
     ));
 }
 
 #[test]
-fn upload_scenes_rejects_short_scene_plane() {
-    let Some(ctx) = crate::context::test_gpu_context("upload_scenes_rejects_short_scene_plane")
+fn composite_direct_rejects_short_scene_plane() {
+    let Some(ctx) = crate::context::test_gpu_context("composite_direct_rejects_short_scene_plane")
     else {
         return;
     };
-    let comp = GpuMosaicCompositor::new(&ctx);
+    let mut comp = GpuMosaicCompositor::new(&ctx);
     let good = [1.0f32; 4];
     let short = [1.0f32; 3];
     let err = comp
-        .upload_scenes(&[&good, &short], 2, 2)
+        .composite(
+            MosaicUpload::Direct {
+                planes: &[&good, &short],
+                width: 2,
+                height: 2,
+            },
+            GpuPixelSelection::First,
+            MosaicOutput::F32,
+        )
         .expect_err("short plane must fail");
     assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
 }
 
 #[test]
-fn upload_rgb_scenes_rejects_mismatched_band_scene_counts() {
+fn composite_direct_rgb_rejects_mismatched_band_scene_counts() {
     let Some(ctx) = crate::context::test_gpu_context(
-        "upload_rgb_scenes_rejects_mismatched_band_scene_counts",
+        "composite_direct_rgb_rejects_mismatched_band_scene_counts",
     ) else {
         return;
     };
-    let comp = GpuMosaicCompositor::new(&ctx);
+    let mut comp = GpuMosaicCompositor::new(&ctx);
     let p = [1.0f32; 4];
     let r = [p.as_slice(), p.as_slice()];
     let g = [p.as_slice()];
     let b = [p.as_slice(), p.as_slice()];
     let err = comp
-        .upload_rgb_scenes(&[&r, &g, &b], 2, 2)
+        .composite(
+            MosaicUpload::DirectRgb {
+                planes: &[&r, &g, &b],
+                width: 2,
+                height: 2,
+            },
+            GpuPixelSelection::First,
+            MosaicOutput::RgbStyled {
+                rescale_min: [0.0; 3],
+                rescale_max: [1.0; 3],
+            },
+        )
         .expect_err("mismatched RGB scene counts must fail");
     assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
 }
 
 #[test]
-fn upload_rgb_scenes_rejects_short_plane() {
-    let Some(ctx) = crate::context::test_gpu_context("upload_rgb_scenes_rejects_short_plane")
+fn composite_direct_rgb_rejects_short_plane() {
+    let Some(ctx) = crate::context::test_gpu_context("composite_direct_rgb_rejects_short_plane")
     else {
         return;
     };
-    let comp = GpuMosaicCompositor::new(&ctx);
+    let mut comp = GpuMosaicCompositor::new(&ctx);
     let good = [1.0f32; 4];
     let short = [1.0f32; 2];
     let r = [good.as_slice()];
     let g = [good.as_slice()];
     let b = [short.as_slice()];
     let err = comp
-        .upload_rgb_scenes(&[&r, &g, &b], 2, 2)
+        .composite(
+            MosaicUpload::DirectRgb {
+                planes: &[&r, &g, &b],
+                width: 2,
+                height: 2,
+            },
+            GpuPixelSelection::First,
+            MosaicOutput::RgbStyled {
+                rescale_min: [0.0; 3],
+                rescale_max: [1.0; 3],
+            },
+        )
         .expect_err("short RGB plane must fail");
     assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
 }
@@ -1005,72 +952,6 @@ fn composite_rejects_mismatched_upload_output_variants() {
         )
         .expect_err("Direct with F32Bands output must fail");
     assert!(matches!(err_bands, GpuError::Unsupported(_)));
-}
-
-#[test]
-fn composite_staged_rgb_rejects_single_band_stack() {
-    let Some(ctx) =
-        crate::context::test_gpu_context("composite_staged_rgb_rejects_single_band_stack")
-    else {
-        return;
-    };
-    let mut comp = GpuMosaicCompositor::new(&ctx);
-    let p = [1.0f32; 4];
-    let stack = comp.upload_scenes(&[&p], 2, 2).unwrap();
-    let err = comp
-        .composite(
-            MosaicUpload::StagedRgb(&stack),
-            GpuPixelSelection::First,
-            MosaicOutput::RgbStyled {
-                rescale_min: [0.0; 3],
-                rescale_max: [1.0; 3],
-            },
-        )
-        .expect_err("1-band stack in StagedRgb must fail");
-    assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
-}
-
-#[test]
-fn composite_staged_bands_rejects_medoid_selection() {
-    let Some(ctx) =
-        crate::context::test_gpu_context("composite_staged_bands_rejects_medoid_selection")
-    else {
-        return;
-    };
-    let mut comp = GpuMosaicCompositor::new(&ctx);
-    let p = [1.0f32; 4];
-    let s0 = comp.upload_scenes(&[&p], 2, 2).unwrap();
-    let s1 = comp.upload_scenes(&[&p], 2, 2).unwrap();
-    let err = comp
-        .composite(
-            MosaicUpload::StagedBands(&[&s0, &s1]),
-            GpuPixelSelection::Medoid,
-            MosaicOutput::F32Bands,
-        )
-        .expect_err("multi-band medoid on StagedBands must fail");
-    assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
-}
-
-#[test]
-fn composite_staged_bands_rejects_mismatched_stack_dimensions() {
-    let Some(ctx) = crate::context::test_gpu_context(
-        "composite_staged_bands_rejects_mismatched_stack_dimensions",
-    ) else {
-        return;
-    };
-    let mut comp = GpuMosaicCompositor::new(&ctx);
-    let p4 = [1.0f32; 4];
-    let p9 = [1.0f32; 9];
-    let s0 = comp.upload_scenes(&[&p4], 2, 2).unwrap();
-    let s1 = comp.upload_scenes(&[&p9], 3, 3).unwrap();
-    let err = comp
-        .composite(
-            MosaicUpload::StagedBands(&[&s0, &s1]),
-            GpuPixelSelection::Mean,
-            MosaicOutput::F32Bands,
-        )
-        .expect_err("mismatched stack dimensions must fail");
-    assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
 }
 
 #[test]

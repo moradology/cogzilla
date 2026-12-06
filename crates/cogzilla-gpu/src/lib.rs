@@ -44,7 +44,7 @@
 //! | Dispatch homogeneous 3D tile batches | [`GpuTileBatcher`], [`BatchRenderOptions`], [`TileCoordSlice`] |
 //! | Manage VRAM-resident single-band & multi-band slab caches | [`GpuSlab`], [`GpuMultiBandSlab`], [`GpuSlabCache`], [`GpuMultiBandCache`], [`SlabKey`], [`MultiBandSlabKey`], [`GpuCacheStats`] |
 //! | Configure colormaps, band-math bytecode, color formulas, & speckle | [`GpuColormapMode`], [`GpuPixelOutput`], [`pack_rgb_lut`], [`GpuInstr`], [`GpuColorFormula`], [`GpuSpecklePost`] |
-//! | Composite multi-scene mosaics on GPU | [`GpuMosaicCompositor`], [`GpuPixelSelection`], [`GpuSceneStack`], [`MosaicUpload`], [`MosaicCompositeResult`] |
+//! | Composite multi-scene mosaics on GPU | [`GpuMosaicCompositor`], [`GpuPixelSelection`], [`MosaicUpload`], [`MosaicCompositeResult`] |
 //! | Run GPU band statistics, weighted zonal stats, & temporal reductions | [`GpuStatsReducer`], [`GpuBandStats`], [`GpuWeightedStatsReducer`], [`GpuWeightedBandStats`], [`WeightedStatsRequest`], [`GpuTemporalReducer`], [`GpuTemporalGrid`] |
 //! | Encode VRAM tiles directly to JPEG DCT & Huffman streams | [`GpuJpegEncoder`], [`JpegDctPipeline`], [`JpegReadbackTicket`], [`huffman_encode_coeffs`] |
 //! | Classify GPU initialization and execution errors | [`GpuError`], [`ErrorKind`] |
@@ -118,7 +118,7 @@ pub use context::{GpuAdapterInfo, GpuContext, GpuError, GpuOptions, gpu_required
 pub use expr::{GpuColorFormula, GpuInstr, GpuMultiBandSlab};
 pub use jpeg::{GpuJpegEncoder, JpegDctPipeline, JpegReadbackTicket, huffman_encode_coeffs};
 pub use mosaic::{
-    GpuMosaicCompositor, GpuPixelSelection, GpuSceneStack, MosaicCompositeResult, MosaicOutput,
+    GpuMosaicCompositor, GpuPixelSelection, MosaicCompositeResult, MosaicOutput,
     MosaicUpload,
 };
 pub use policy::{
