@@ -108,7 +108,7 @@ struct WeightedResolved {
 pub use cogzilla_raster::GpuWeightedBandStats;
 
 const RESOLVED_BYTES: u64 = std::mem::size_of::<WeightedResolved>() as u64;
-const HIST_BYTES: u64 = ((4 * CDF_BINS + 1) * std::mem::size_of::<u32>()) as u64;
+const HIST_BYTES: u64 = ((4 * CDF_BINS + 2) * std::mem::size_of::<u32>()) as u64;
 const VAR_BYTES: u64 = (MAX_WG as u64) * (std::mem::size_of::<f32>() as u64);
 const READBACK_BYTES: u64 = RESOLVED_BYTES + HIST_BYTES + VAR_BYTES;
 
@@ -645,7 +645,7 @@ impl GpuWeightedStatsReducer {
                 for bi in 0..n_slots {
                     let off = bi * stride_bytes;
                     let raw = &mapped[off..off + stride_bytes];
-                    let flag = (RESOLVED_BYTES + HIST_BYTES) as usize - 4;
+                    let flag = RESOLVED_BYTES as usize + 4 * CDF_BINS * std::mem::size_of::<u32>();
                     if raw[flag..flag + 4] != [0; 4] {
                         return Err(GpuError::Unsupported(
                             "weighted sample grouping exceeded the GPU table probe limit".into(),
@@ -1115,9 +1115,9 @@ mod tests {
         assert_eq!(std::mem::align_of::<WeightedResolved>(), 4);
         assert_eq!(std::mem::size_of::<WeightedResolved>() % 16, 0);
         assert_eq!(RESOLVED_BYTES, 64);
-        assert_eq!(HIST_BYTES, 16388);
+        assert_eq!(HIST_BYTES, 16392);
         assert_eq!(VAR_BYTES, 4096);
-        assert_eq!(READBACK_BYTES, 20548);
+        assert_eq!(READBACK_BYTES, 20552);
         let zeroed: WeightedResolved = Zeroable::zeroed();
         assert_eq!(bytemuck::bytes_of(&zeroed), &[0u8; 64]);
     }

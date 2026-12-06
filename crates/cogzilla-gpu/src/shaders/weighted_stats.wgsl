@@ -100,12 +100,15 @@ fn value_slot(bin: u32, v: f32) -> u32 {
     let key = bitcast<u32>(select(v, 0.0, v == 0.0)) + 1u;
     var slot = bin;
     for (var probes = 0u; probes < 32u;) {
-        let r = atomicCompareExchangeWeak(&hist_out[3072u + slot], 0u, key);
-        if (r.exchanged || r.old_value == key) { return slot; }
-        if (r.old_value != 0u) {
-            slot = (slot + 1u) % 1024u;
-            probes++;
+        let cur = atomicLoad(&hist_out[3072u + slot]);
+        if (cur == key) { return slot; }
+        if (cur == 0u) {
+            let r = atomicCompareExchangeWeak(&hist_out[3072u + slot], 0u, key);
+            if (r.exchanged || r.old_value == key) { return slot; }
+            if (r.old_value == 0u) { continue; }
         }
+        slot = (slot + 1u) % 1024u;
+        probes++;
     }
     // The tiler retries the reduction on CPU for dense or high-cardinality data.
     atomicStore(&hist_out[4096u], 1u);
