@@ -738,11 +738,13 @@ async fn issue_1269_search_register_auth_size_limit_and_readonly_collections() {
     assert_eq!(search_count(&db, cid).await, before_auth);
 
     // Oversized body (> 1 MiB) even with valid token -> 413 and no row added.
+    // Under load, the server may reply 413 and close the connection before the client
+    // finishes streaming the 2 MiB body, surfacing a send/reset error in reqwest (#2298).
     let huge = json!({
         "collections": [cid],
         "metadata": { "blob": "x".repeat(2 * 1024 * 1024) }
     });
-    let resp = http
+    match http
         .client
         .post(http.url("/searches/register"))
         .header("content-type", "application/json")
@@ -750,8 +752,13 @@ async fn issue_1269_search_register_auth_size_limit_and_readonly_collections() {
         .body(huge.to_string())
         .send()
         .await
-        .unwrap();
-    assert_eq!(resp.status().as_u16(), 413);
+    {
+        Ok(resp) => assert_eq!(resp.status().as_u16(), 413),
+        Err(err) => assert!(
+            err.is_body() || err.is_request(),
+            "expected 413 or early server close while sending oversized body, got: {err}"
+        ),
+    }
     assert_eq!(search_count(&db, cid).await, before_auth);
 
     // Valid Bearer token -> 200 and search is registered.

@@ -397,8 +397,10 @@ fn bytes_to_raster_planes(raw: &[u8], sample_type: SampleType, expected_samples:
             "unsupported GeoTIFF encode dtype {sample_type:?}"
         )));
     }
-    RasterPlanes::from_le_bytes(raw, sample_type, expected_samples)
-        .map_err(|e| WasmError::bad_request(e.to_string()))
+    RasterPlanes::from_le_bytes(raw, sample_type, expected_samples).map_err(|e| match e {
+        cogzilla_tiler::TilerError::BadRequest(msg) => WasmError::bad_request(msg),
+        other => WasmError::bad_request(other.to_string()),
+    })
 }
 
 /// Encode an already-computed in-browser raster buffer (CHW little-endian bytes) into a lossless,
@@ -1088,6 +1090,26 @@ mod tests {
         assert_eq!(
             huge_tile.to_geotiff_options().unwrap_err().code,
             WasmError::OUTPUT_LIMIT_EXCEEDED
+        );
+
+        let short_u16 = EncodeCogSpec {
+            width: 1,
+            height: 1,
+            bands: 1,
+            dtype: "uint16".into(),
+            epsg: 4326,
+            bounds: Some([0.0, 0.0, 1.0, 1.0]),
+            affine: None,
+            nodata: None,
+            max_pixels: None,
+            write: CogWriteOptions::default(),
+        };
+        let short_err = encode_cog_buffer(&[0u8; 1], None, &short_u16)
+            .expect_err("short u16 buffer must fail");
+        assert_eq!(short_err.code, WasmError::BAD_REQUEST);
+        assert_eq!(
+            short_err.message,
+            "buffer byte length mismatch: expected 2 bytes for 1 Uint16 samples, got 1"
         );
 
         // Both scalar `"bands": 2` and array `"bidx": [4, 3, 2]` deserialize via flattened RenderOptions.
