@@ -16,9 +16,12 @@ enforced_by:
 
 ## Invariants
 
-1. **`pad`/`ffill` and `backfill`/`bfill` follow array index order, not numeric order:** "Previous" means the preceding *index* in the coordinate array, not the smaller numeric label. On `[30, 20, 10]`, `pad::25` selects index `0` (`30`), not index `1` (`20`).
-2. **Exact matches beat tolerance:** For `pad`/`ffill`/`backfill`, an exact coordinate hit wins even when `coord_tol` spans a full grid step.
-3. **`nearest` tie-breaking prefers the larger label:** When a query falls equidistant between two coordinate labels, `nearest` must choose the larger label (#1877) rather than the first index.
+1. **`pad`/`ffill` and `backfill`/`bfill` follow array index order, not numeric order:** "Previous" means the preceding *index* in the coordinate array, not the smaller numeric label. On `[30, 20, 10]`, `pad::25` selects index `0` (`30`), not index `1` (`20`), across `Int64`, `Uint64`, `f64`, and decoded CF time axes.
+2. **Exact hits beat tolerance:** On `f64` axes at large magnitude (e.g. `[1e12 - 1.0, 1e12, 1e12 + 1.0]`), `pad`/`ffill`/`backfill`/`bfill` must not skip an exact hit even when `coord_tol` spans a full grid step.
+3. **`nearest` tie-breaking prefers the larger label — except IEEE-754 false ties:**
+   - True equidistant ties pick the larger label regardless of storage order (#1877), including `Uint64` midpoints above `2^53` (`9_007_199_254_740_992` vs `...994` at `...993`, which must not round through `f64`).
+   - When `(v - target).abs()` rounds equally in `f64` for two *same-side* labels (e.g. `[-1e20, 0.0, 1.0]` at `-1e19`), `nearest` must pick the strictly closer label (`0.0`), not the larger label (`1.0`).
+4. **Out-of-range queries return `ZarrError::SelOutOfRange`:** Queries outside `[min, max]` must error for `pad`, `backfill`, and `nearest` on both ascending and descending axes rather than clamping to an endpoint.
 
 ## Verify
 
