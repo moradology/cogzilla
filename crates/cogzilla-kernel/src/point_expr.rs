@@ -478,30 +478,16 @@ impl Lowerer {
 
         type UnaryFn = fn(f64) -> f64;
         let unary: Option<(UnaryFn, bool)> = match resolved {
-            // Plain unary functions (every expression reader has always taken these).
-            ResolvedCall::Abs => Some((f64::abs, false)),
+            // Plain unary functions (remaining non-table ops).
             ResolvedCall::Exp => Some((f64::exp, false)),
             ResolvedCall::Ln => Some((f64::ln, false)),
             ResolvedCall::Log10 => Some((f64::log10, false)),
             ResolvedCall::Sin => Some((f64::sin, false)),
             ResolvedCall::Cos => Some((f64::cos, false)),
-            ResolvedCall::Tan => Some((f64::tan, false)),
-            ResolvedCall::Arcsin => Some((f64::asin, false)),
-            ResolvedCall::Arccos => Some((f64::acos, false)),
-            ResolvedCall::Arctan => Some((f64::atan, false)),
-            ResolvedCall::Floor => Some((f64::floor, false)),
-            ResolvedCall::Ceil => Some((f64::ceil, false)),
-            // Extended unary math functions.
-            ResolvedCall::Log1p => Some((f64::ln_1p, true)),
-            ResolvedCall::Expm1 => Some((f64::exp_m1, true)),
-            ResolvedCall::Sinh => Some((f64::sinh, true)),
-            ResolvedCall::Cosh => Some((f64::cosh, true)),
-            ResolvedCall::Tanh => Some((f64::tanh, true)),
+            // PointF64-only extended unary math functions.
             ResolvedCall::Arcsinh => Some((f64::asinh, true)),
             ResolvedCall::Arccosh => Some((f64::acosh, true)),
             ResolvedCall::Arctanh => Some((f64::atanh, true)),
-            // numpy rounds a half to the even neighbour.
-            ResolvedCall::Round => Some((f64::round_ties_even, true)),
             ResolvedCall::Real => Some((|x| x, true)),
             // One where the argument has a value; nowhere, as everything, where it has none.
             ResolvedCall::OnesLike => Some((|x| if x.is_nan() { x } else { 1.0 }, true)),
@@ -626,7 +612,7 @@ macro_rules! pilot_point_binary_arm {
 macro_rules! define_pilot_point_lowering {
     (
         $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
-            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
     ) => {
         fn lower_pilot_call(
             resolved: ResolvedCall,

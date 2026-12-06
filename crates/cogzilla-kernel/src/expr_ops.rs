@@ -20,7 +20,7 @@ macro_rules! with_pilot_expr_ops {
             // test cases `[args] => point_expr result, tile result` (literal oracles; `point_expr`
             // applies NumPy `nan_to_num` to non-finite results of non-NaN inputs, tiles keep NaN).
             Sqrt: "sqrt", [], Unary, AlwaysDouble, true,
-                UnaryFn(f64::sqrt), eval_sqrt_scalar, Elementwise(eval_sqrt_f32), 13, "eval_sqrt_f32", cases[
+                UnaryFn(f64::sqrt), eval_sqrt_scalar, Elementwise(eval_sqrt_f32), 13, "eval_sqrt_f32(a)", cases[
                     [4.0] => 2.0, 2.0;
                     [2.0] => core::f64::consts::SQRT_2, core::f32::consts::SQRT_2;
                     [0.0] => 0.0, 0.0;
@@ -29,8 +29,102 @@ macro_rules! with_pilot_expr_ops {
                     [f64::INFINITY] => f64::MAX, f32::INFINITY;
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
+            Abs: "abs", [], Unary, AlwaysDouble, true,
+                UnaryFn(f64::abs), Scalar::abs, Elementwise(f32::abs), 14, "select(abs(a), nan_f32(), is_nan_f32(a))", cases[
+                    [-3.5] => 3.5, 3.5;
+                    [0.0] => 0.0, 0.0;
+                    [2.25] => 2.25, 2.25;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Expm1: "expm1", [], Unary, AlwaysDouble, false,
+                UnaryFn(f64::exp_m1), Scalar::exp_m1, Elementwise(f32::exp_m1), 37, "eval_expm1_f32(a)", cases[
+                    [0.0] => 0.0, 0.0;
+                    [1e-5] => 1.000_005_000_016_666_7e-5, 1.000_005e-5;
+                    [1.0] => 1.718_281_828_459_045, 1.718_281_9;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Log1p: "log1p", [], Unary, AlwaysDouble, false,
+                UnaryFn(f64::ln_1p), eval_log1p_scalar, Elementwise(eval_log1p_f32), 36, "eval_log1p_f32(a)", cases[
+                    [0.0] => 0.0, 0.0;
+                    [0.25] => 0.223_143_551_314_209_76, 0.223_143_55;
+                    [1.0] => core::f64::consts::LN_2, core::f32::consts::LN_2;
+                    [-2.0] => 0.0, f32::NAN;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Tan: "tan", [], Unary, AlwaysDouble, true,
+                UnaryFn(f64::tan), Scalar::tan, Elementwise(f32::tan), 17, "select(nan_f32(), tan(a), is_finite_f32(a))", cases[
+                    [0.0] => 0.0, 0.0;
+                    [0.5] => 0.546_302_489_843_790_5, 0.546_302_5;
+                    [-0.5] => -0.546_302_489_843_790_5, -0.546_302_5;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Arcsin: "arcsin", ["asin"], Unary, AlwaysDouble, true,
+                UnaryFn(f64::asin), eval_arcsin_scalar, Elementwise(eval_arcsin_f32), 39, "select(nan_f32(), asin(a), !is_nan_f32(a) && a >= -1.0 && a <= 1.0)", cases[
+                    [0.0] => 0.0, 0.0;
+                    [0.5] => core::f64::consts::FRAC_PI_6, core::f32::consts::FRAC_PI_6;
+                    [-1.0] => -core::f64::consts::FRAC_PI_2, -core::f32::consts::FRAC_PI_2;
+                    [1.5] => 0.0, f32::NAN;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Arccos: "arccos", ["acos"], Unary, AlwaysDouble, true,
+                UnaryFn(f64::acos), eval_arccos_scalar, Elementwise(eval_arccos_f32), 40, "select(nan_f32(), acos(a), !is_nan_f32(a) && a >= -1.0 && a <= 1.0)", cases[
+                    [1.0] => 0.0, 0.0;
+                    [0.5] => core::f64::consts::FRAC_PI_3, core::f32::consts::FRAC_PI_3;
+                    [-1.0] => core::f64::consts::PI, core::f32::consts::PI;
+                    [-1.5] => 0.0, f32::NAN;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Arctan: "arctan", ["atan"], Unary, AlwaysDouble, true,
+                UnaryFn(f64::atan), Scalar::atan, Elementwise(fast_atan_f32), 41, "atan(a)", cases[
+                    [0.0] => 0.0, 0.0;
+                    [1.0] => core::f64::consts::FRAC_PI_4, core::f32::consts::FRAC_PI_4;
+                    [-1.0] => -core::f64::consts::FRAC_PI_4, -core::f32::consts::FRAC_PI_4;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Sinh: "sinh", [], Unary, AlwaysDouble, false,
+                UnaryFn(f64::sinh), Scalar::sinh, Elementwise(f32::sinh), 43, "sinh(a)", cases[
+                    [0.0] => 0.0, 0.0;
+                    [1.0] => 1.175_201_193_643_801_4, 1.175_201_2;
+                    [-1.0] => -1.175_201_193_643_801_4, -1.175_201_2;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Cosh: "cosh", [], Unary, AlwaysDouble, false,
+                UnaryFn(f64::cosh), Scalar::cosh, Elementwise(f32::cosh), 44, "cosh(a)", cases[
+                    [0.0] => 1.0, 1.0;
+                    [1.0] => 1.543_080_634_815_243_7, 1.543_080_6;
+                    [-1.0] => 1.543_080_634_815_243_7, 1.543_080_6;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Tanh: "tanh", [], Unary, AlwaysDouble, false,
+                UnaryFn(f64::tanh), Scalar::tanh, Elementwise(f32::tanh), 45, "tanh(a)", cases[
+                    [0.0] => 0.0, 0.0;
+                    [1.0] => 0.761_594_155_955_764_9, 0.761_594_2;
+                    [-1.0] => -0.761_594_155_955_764_9, -0.761_594_2;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Floor: "floor", [], Unary, AlwaysDouble, true,
+                UnaryFn(f64::floor), Scalar::floor, Elementwise(f32::floor), 29, "floor(a)", cases[
+                    [1.7] => 1.0, 1.0;
+                    [-1.2] => -2.0, -2.0;
+                    [0.0] => 0.0, 0.0;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Ceil: "ceil", [], Unary, AlwaysDouble, true,
+                UnaryFn(f64::ceil), Scalar::ceil, Elementwise(f32::ceil), 28, "ceil(a)", cases[
+                    [1.2] => 2.0, 2.0;
+                    [-1.7] => -1.0, -1.0;
+                    [0.0] => 0.0, 0.0;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Round: "round", [], Unary, AlwaysDouble, false,
+                UnaryFn(f64::round_ties_even), Scalar::round_ties_even, Elementwise(f32::round_ties_even), 30, "round(a)", cases[
+                    [2.5] => 2.0, 2.0;
+                    [3.5] => 4.0, 4.0;
+                    [-2.5] => -2.0, -2.0;
+                    [f64::NAN] => f64::NAN, f32::NAN;
+                ];
             BitAnd: "bitand", [], Binary, JoinOperands, false,
-                BitOp(And), eval_bitand_scalar, Elementwise(eval_bitand_f32), 33, "eval_bitand_f32", cases[
+                BitOp(And), eval_bitand_scalar, Elementwise(eval_bitand_f32), 33, "eval_bitand_f32(a, b)", cases[
                     [12.0, 10.0] => 8.0, 8.0;
                     [-1.0, 6.0] => 6.0, 6.0;
                     [-8.0, -3.0] => -8.0, -8.0;
@@ -41,7 +135,7 @@ macro_rules! with_pilot_expr_ops {
                 ];
             Arctan2: "arctan2", ["atan2"], Binary, AlwaysDouble, false,
                 BinaryFn(f64::atan2), eval_arctan2_scalar,
-                Specialized(wasm_simd = eval_atan2_row_wasm, fallback = eval_arctan2_row_scalar_f32), 42, "eval_arctan2_f32", cases[
+                Specialized(wasm_simd = eval_atan2_row_wasm, fallback = eval_arctan2_row_scalar_f32), 42, "eval_arctan2_f32(a, b)", cases[
                     [1.0, 1.0] => core::f64::consts::FRAC_PI_4, core::f32::consts::FRAC_PI_4;
                     [1.0, -1.0] => 2.356_194_490_192_345, 2.356_194_5;
                     [-1.0, -1.0] => -2.356_194_490_192_345, -2.356_194_5;
@@ -72,7 +166,7 @@ macro_rules! pilot_arity_count {
 pub(crate) use pilot_arity_count;
 
 macro_rules! pilot_wgsl_case_str {
-    ($variant:ident, Unary, $wire:literal, $wgsl_fn:literal) => {
+    ($variant:ident, Unary, $wire:literal, $wgsl_expr:literal) => {
         concat!(
             "            case ",
             stringify!($wire),
@@ -81,12 +175,12 @@ macro_rules! pilot_wgsl_case_str {
             "\n",
             "                let a = stack[sp - 1u];\n",
             "                stack[sp - 1u] = ",
-            $wgsl_fn,
-            "(a);\n",
+            $wgsl_expr,
+            ";\n",
             "            }\n",
         )
     };
-    ($variant:ident, Binary, $wire:literal, $wgsl_fn:literal) => {
+    ($variant:ident, Binary, $wire:literal, $wgsl_expr:literal) => {
         concat!(
             "            case ",
             stringify!($wire),
@@ -97,8 +191,8 @@ macro_rules! pilot_wgsl_case_str {
             "                let a = stack[sp - 1u];\n",
             "                let b = stack[sp];\n",
             "                stack[sp - 1u] = ",
-            $wgsl_fn,
-            "(a, b);\n",
+            $wgsl_expr,
+            ";\n",
             "            }\n",
         )
     };
@@ -107,12 +201,12 @@ macro_rules! pilot_wgsl_case_str {
 macro_rules! emit_pilot_wgsl {
     (
         $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
-            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_expr:literal, cases $cases:tt;)*
     ) => {
         /// Generated WGSL `switch` cases for the pilot expression operations, spliced into
         /// `crates/cogzilla-gpu/src/shaders/common_expr_vm.wgsl` at compile/init time.
         pub const PILOT_WGSL_SWITCH_CASES: &str = concat!(
-            $( pilot_wgsl_case_str!($variant, $arity, $wire, $wgsl_fn), )*
+            $( pilot_wgsl_case_str!($variant, $arity, $wire, $wgsl_expr), )*
         );
     };
 }
@@ -168,7 +262,7 @@ macro_rules! pilot_cases {
 macro_rules! emit_pilot_cases {
     (
         $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
-            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
     ) => {
         /// Declared cases for every pilot operation; the kernel and GPU parity tests iterate it.
         #[doc(hidden)]
