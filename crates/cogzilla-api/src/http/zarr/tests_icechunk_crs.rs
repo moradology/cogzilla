@@ -11,61 +11,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cogzilla_tiler::deps::raster::flatbuffers::{FbBuilder, FbField};
-
-fn wrap_ic_zstd(file_type: u8, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(39 + payload.len());
-    out.extend_from_slice("ICE\u{1f9ca}CHUNK".as_bytes());
-    out.extend_from_slice(b"cogzilla-test           ");
-    out.extend_from_slice(&[1, file_type, 1]);
-    out.extend_from_slice(&cogzilla_tiler::deps::codec::compress_zstd(payload, 3).unwrap());
-    out
-}
-
-enum IcChunkRef {
-    Inline(Vec<u8>),
-    Native([u8; 12], u64, u64),
-    Virtual(String, u64, u64),
-}
-
-type IcArrayChunks = ([u8; 8], Vec<(Vec<u32>, IcChunkRef)>);
-
-fn build_ic_manifest(mid: [u8; 12], arr_chunks: Vec<IcArrayChunks>) -> Vec<u8> {
-    let mut fb = FbBuilder::new();
-    let am_tabs: Vec<usize> = arr_chunks
-        .into_iter()
-        .map(|(node_id, chunks)| {
-            let ctabs: Vec<usize> = chunks
-                .into_iter()
-                .map(|(idx, cref)| {
-                    let ip = fb.push_u32_vec(&idx);
-                    match cref {
-                        IcChunkRef::Inline(b) => {
-                            let dp = fb.push_bytes(&b);
-                            fb.push_table(2, &[(0, FbField::Offset(ip)), (1, FbField::Offset(dp))])
-                        }
-                        IcChunkRef::Native(cid, off, len) => fb.push_table(
-                            5,
-                            &[(0, FbField::Offset(ip)), (2, FbField::U64(off)), (3, FbField::U64(len)), (4, FbField::Inline(&cid))],
-                        ),
-                        IcChunkRef::Virtual(loc, off, len) => {
-                            let lp = fb.push_str(&loc);
-                            fb.push_table(
-                                6,
-                                &[(0, FbField::Offset(ip)), (2, FbField::U64(off)), (3, FbField::U64(len)), (5, FbField::Offset(lp))],
-                            )
-                        }
-                    }
-                })
-                .collect();
-            let cvec = fb.push_offset_vec(&ctabs);
-            fb.push_table(2, &[(0, FbField::Inline(&node_id)), (1, FbField::Offset(cvec))])
-        })
-        .collect();
-    let avec = fb.push_offset_vec(&am_tabs);
-    let root = fb.push_table(2, &[(0, FbField::Inline(&mid)), (1, FbField::Offset(avec))]);
-    wrap_ic_zstd(2, &fb.finish(root))
-}
+use cogzilla_tiler::deps::zarr::fixture::{
+    IcechunkArraySpec, IcechunkTestChunk, build_icechunk_manifest, build_icechunk_snapshot,
+};
 
 struct IcSnapshotSpec<'a> {
     sid: [u8; 12],
@@ -80,38 +28,23 @@ struct IcSnapshotSpec<'a> {
     mid: [u8; 12],
 }
 
-fn build_ic_snapshot(spec: &IcSnapshotSpec<'_>) -> Vec<u8> {
-    let IcSnapshotSpec { sid, lat_id, lon_id, elev_id, w, h, lat_json, lon_json, elev_json, mid } = *spec;
-    let mut fb = FbBuilder::new();
-    let (rp, rud, gt) = (fb.push_str("/"), fb.push_bytes(br#"{"attributes":{}}"#), fb.push_table(1, &[]));
-    let mut ntabs = vec![fb.push_table(
-        5,
-        &[(0, FbField::Inline(&[0u8; 8])), (1, FbField::Offset(rp)), (2, FbField::Offset(rud)), (3, FbField::U8(2)), (4, FbField::Offset(gt))],
-    )];
-    let mut push_arr = |nid: [u8; 8], path: &str, shape: &[u64], dims: &[&str], ud_bytes: &[u8]| {
-        let dim_bytes: Vec<[u8; 16]> = shape.iter().map(|&s| {
-            let mut d = [0u8; 16];
-            d[..8].copy_from_slice(&s.to_le_bytes());
-            d[8..12].copy_from_slice(&1u32.to_le_bytes());
-            d
-        }).collect();
-        let svec = fb.push_struct_vec(&dim_bytes.iter().map(|d| d.as_slice()).collect::<Vec<_>>());
-        let dn_tabs: Vec<usize> = dims.iter().map(|&nm| { let ns = fb.push_str(nm); fb.push_table(1, &[(0, FbField::Offset(ns))]) }).collect();
-        let dvec = fb.push_offset_vec(&dn_tabs);
-        let e_bytes: Vec<[u8; 8]> = shape.iter().map(|_| [0, 0, 0, 0, 1, 0, 0, 0]).collect();
-        let exv = fb.push_struct_vec(&e_bytes.iter().map(|e| e.as_slice()).collect::<Vec<_>>());
-        let mr = fb.push_table(2, &[(0, FbField::Inline(&mid)), (1, FbField::Offset(exv))]);
-        let mvec = fb.push_offset_vec(&[mr]);
-        let ad = fb.push_table(3, &[(0, FbField::Offset(svec)), (1, FbField::Offset(dvec)), (2, FbField::Offset(mvec))]);
-        let (ap, aud) = (fb.push_str(path), fb.push_bytes(ud_bytes));
-        fb.push_table(5, &[(0, FbField::Inline(&nid)), (1, FbField::Offset(ap)), (2, FbField::Offset(aud)), (3, FbField::U8(1)), (4, FbField::Offset(ad))])
-    };
-    ntabs.push(push_arr(lat_id, "/lat", &[h], &["lat"], lat_json));
-    ntabs.push(push_arr(lon_id, "/lon", &[w], &["lon"], lon_json));
-    ntabs.push(push_arr(elev_id, "/elev", &[h, w], &["lat", "lon"], elev_json));
-    let nvec = fb.push_offset_vec(&ntabs);
-    let root = fb.push_table(3, &[(0, FbField::Inline(&sid)), (2, FbField::Offset(nvec))]);
-    wrap_ic_zstd(1, &fb.finish(root))
+fn build_ic_snapshot(s: &IcSnapshotSpec<'_>) -> Vec<u8> {
+    build_icechunk_snapshot(
+        s.sid,
+        br#"{"attributes":{}}"#,
+        &[
+            IcechunkArraySpec::single_chunk(s.lat_id, "/lat", &[s.h], &["lat"], s.lat_json, s.mid),
+            IcechunkArraySpec::single_chunk(s.lon_id, "/lon", &[s.w], &["lon"], s.lon_json, s.mid),
+            IcechunkArraySpec::single_chunk(
+                s.elev_id,
+                "/elev",
+                &[s.h, s.w],
+                &["lat", "lon"],
+                s.elev_json,
+                s.mid,
+            ),
+        ],
+    )
 }
 
 #[tokio::test]
@@ -176,19 +109,18 @@ async fn icechunk_http_versioning_caching_etag_and_security() {
     let (addr, routes, srv) = spawn_mock_http_server(
         |_| {
             let mut r = HashMap::new();
-            let mk_man = |mid: [u8; 12], elev_ref: IcChunkRef| {
-                build_ic_manifest(mid, vec![
-                    (lat_id, vec![(vec![0], IcChunkRef::Inline(lat_raw.clone()))]),
-                    (lon_id, vec![(vec![0], IcChunkRef::Inline(lon_raw.clone()))]),
-                    (node_id, vec![(vec![0, 0], elev_ref)]),
-                ])
+            let mk_man = |mid: [u8; 12], elev_ref: IcechunkTestChunk| {
+                let lat_ch = [IcechunkTestChunk::Inline(vec![0], lat_raw.clone())];
+                let lon_ch = [IcechunkTestChunk::Inline(vec![0], lon_raw.clone())];
+                let elev_ch = [elev_ref];
+                build_icechunk_manifest(mid, &[(lat_id, &lat_ch), (lon_id, &lon_ch), (node_id, &elev_ch)])
             };
             for (sid, sid_s, mid) in [(snap_t0, &snap_t0_id, man0), (snap_t1, &snap_t1_id, man1), (snap_ssrf, &snap_ssrf_id, man_ssrf)] {
                 r.insert(format!("/repo/snapshots/{sid_s}"), build_ic_snapshot(&IcSnapshotSpec { sid, lat_id, lon_id, elev_id: node_id, w: dim, h: dim, lat_json: &lat_json, lon_json: &lon_json, elev_json: &meta_json, mid }));
             }
-            r.insert(format!("/repo/manifests/{}", encode_crockford(&man0)), mk_man(man0, IcChunkRef::Native(chk0, 0, comp_t0.len() as u64)));
-            r.insert(format!("/repo/manifests/{}", encode_crockford(&man1)), mk_man(man1, IcChunkRef::Native(chk1, 0, comp_t1.len() as u64)));
-            r.insert(format!("/repo/manifests/{}", encode_crockford(&man_ssrf)), mk_man(man_ssrf, IcChunkRef::Virtual("file:///etc/passwd".into(), 0, 16)));
+            r.insert(format!("/repo/manifests/{}", encode_crockford(&man0)), mk_man(man0, IcechunkTestChunk::Native(vec![0, 0], chk0, 0, comp_t0.len() as u64)));
+            r.insert(format!("/repo/manifests/{}", encode_crockford(&man1)), mk_man(man1, IcechunkTestChunk::Native(vec![0, 0], chk1, 0, comp_t1.len() as u64)));
+            r.insert(format!("/repo/manifests/{}", encode_crockford(&man_ssrf)), mk_man(man_ssrf, IcechunkTestChunk::Virtual(vec![0, 0], "file:///etc/passwd".into(), 0, 16)));
             r.insert(format!("/repo/chunks/{}", encode_crockford(&chk0)), comp_t0);
             r.insert(format!("/repo/chunks/{}", encode_crockford(&chk1)), comp_t1);
             r.insert("/repo/refs/tag.v1.0/ref.json".into(), format!(r#"{{"snapshot":"{snap_t0_id}"}}"#).into_bytes());
@@ -413,13 +345,15 @@ async fn reopen_same_icechunk_snapshot_after_config_yaml_change_sees_updated_con
         elev_json: &elev_json,
         mid: man_bytes_id,
     });
-    let manifest_payload = build_ic_manifest(
+    let manifest_payload = build_icechunk_manifest(
         man_bytes_id,
-        vec![(
+        &[(
             elev_id,
-            vec![(
+            &[IcechunkTestChunk::Virtual(
                 vec![0, 0],
-                IcChunkRef::Virtual("https://v2.example/chunk.bin".into(), 0, 16),
+                "https://v2.example/chunk.bin".into(),
+                0,
+                16,
             )],
         )],
     );
@@ -564,13 +498,15 @@ async fn icechunk_revoked_config_does_not_hit_stale_decoded_chunk_cache_1703() {
         elev_json: &elev_json,
         mid: man_bytes_id,
     });
-    let man_bytes = build_ic_manifest(
+    let man_bytes = build_icechunk_manifest(
         man_bytes_id,
-        vec![(
+        &[(
             elev_id,
-            vec![(
+            &[IcechunkTestChunk::Virtual(
                 vec![0, 0],
-                IcChunkRef::Virtual(chunk_url.clone(), 0, chunk_bytes.len() as u64),
+                chunk_url.clone(),
+                0,
+                chunk_bytes.len() as u64,
             )],
         )],
     );
