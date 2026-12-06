@@ -23,13 +23,19 @@ fn expr_pilot_declared_cases() {
     for op in PILOT_EXPR_CASES {
         assert!(!op.cases.is_empty() && op.cases.len() <= ALL, "{}: declare 1..={ALL} cases", op.name);
         let expr = op.call(op.name);
-        let point = Program::parse(&expr, op.arity).unwrap();
-        for case in op.cases {
-            let got = point.eval(0, case.args);
-            assert!(PilotCase::matches(got, case.point, 1e-15), "point {expr} {:?}: {got} != {}", case.args, case.point);
+        let point = Program::parse(&expr, op.arity);
+        assert_eq!(point.is_ok(), op.supports_point, "point dialect: {expr}");
+        if let Ok(point) = point {
+            for case in op.cases {
+                let got = point.eval(0, case.args);
+                assert!(PilotCase::matches(got, case.point, 1e-15), "point {expr} {:?}: {got} != {}", case.args, case.point);
+            }
         }
         for spelling in core::iter::once(op.name).chain(op.tile_aliases.iter().copied()) {
             let expr = op.call(spelling);
+            if spelling != op.name {
+                assert!(Program::parse(&expr, op.arity).is_err(), "tile-only alias: {expr}");
+            }
             let prog = ExprProgram::compile(&expr).unwrap();
             let check = |got: f32, case: &PilotCase, path: &str| {
                 assert!(

@@ -1,5 +1,5 @@
-//! Single compile-time operation metadata declaration for pilot shared expression ops
-//! (`sqrt`, `bitand`, `arctan2`).
+//! Named expression operations shared by the scalar VM, row VM, and GPU.
+//! Point bindings are declared only for calls supported by the point dialect.
 //!
 //! All backend bindings — canonical name and dialect-specific aliases, arity, operand-dependent
 //! result kind / boolean propagation, `point_expr` (`f64`) lowering and evaluation, `expr_vm`
@@ -7,7 +7,7 @@
 //! kernels), GPU wire opcode IDs, WGSL switch-case generation, and the cross-backend test
 //! cases in [`PILOT_EXPR_CASES`] — derive from `with_pilot_expr_ops!`.
 
-/// Single compile-time declaration for the 3 pilot operations (`sqrt`, `bitand`, `arctan2`).
+/// Declare the shared operations for each backend and the differential tests.
 ///
 /// Invoke with a consumer macro `$callback` and optional context tokens `$ctx` that are passed
 /// through verbatim inside `[ ... ]` as the first argument to `$callback!`.
@@ -15,10 +15,10 @@ macro_rules! with_pilot_expr_ops {
     ($callback:ident $(, $($ctx:tt)*)?) => {
         $callback! {
             $( [ $($ctx)* ] )?
-            // name, tile-only aliases, arity, result kind, plain in `point_expr`,
-            // `point_expr` binding, scalar kernel, row kernel, GPU wire ID, WGSL function,
-            // test cases `[args] => point_expr result, tile result` (literal oracles; `point_expr`
-            // applies NumPy `nan_to_num` to non-finite results of non-NaN inputs, tiles keep NaN).
+            // VM variant (optionally `as ResolvedCallVariant`), name, tile-only aliases, arity,
+            // result kind, plain in point_expr, point binding, scalar kernel, row kernel, wire ID, WGSL.
+            // Cases give literal point and tile results, or just the tile result for TileOnly().
+            // Point evaluation applies nan_to_num to non-finite results from non-NaN inputs.
             Sqrt: "sqrt", [], Unary, AlwaysDouble, true,
                 UnaryFn(f64::sqrt), eval_sqrt_scalar, Elementwise(eval_sqrt_f32), 13, "eval_sqrt_f32(a)", cases[
                     [4.0] => 2.0, 2.0;
@@ -215,6 +215,60 @@ macro_rules! with_pilot_expr_ops {
                     [10.0, 3.0] => 1.0, 1.0;
                     [f64::NAN, 0.0] => f64::NAN, f32::NAN;
                 ];
+            Log2: "log2", [], Unary, AlwaysDouble, false,
+                TileOnly(), eval_log2, Specialized(wasm_simd = eval_log2_row_wasm, fallback = scalar32::eval_log2), 10, "select(nan_f32(), log2(a), a > 0.0)", cases[
+                    [8.0] => 3.0;
+                    [0.5] => -1.0;
+                    [0.0] => f32::NAN;
+                    [-0.0] => f32::NAN;
+                    [-1.0] => f32::NAN;
+                    [f64::INFINITY] => f32::INFINITY;
+                    [f64::NAN] => f32::NAN;
+                ];
+            Db: "db", [], Unary, AlwaysDouble, false,
+                TileOnly(), db_from_power, Specialized(wasm_simd = eval_db_row_wasm, fallback = fast_db_from_power), 11, "select(nan_f32(), 10.0 * log(a) * INV_LN10, a > 0.0)", cases[
+                    [2.0] => 3.010_3;
+                    [1.0] => 0.0;
+                    [0.0] => f32::NAN;
+                    [-0.0] => f32::NAN;
+                    [-1.0] => f32::NAN;
+                    [f64::INFINITY] => f32::INFINITY;
+                    [f64::NAN] => f32::NAN;
+                ];
+            Sign: "sign", [], Unary, AlwaysDouble, false,
+                TileOnly(), eval_sign, Elementwise(scalar32::eval_sign), 38, "select(select(select(0.0, -1.0, a < 0.0), 1.0, a > 0.0), nan_f32(), is_nan_f32(a))", cases[
+                    [-3.0] => -1.0;
+                    [2.0] => 1.0;
+                    [f64::NEG_INFINITY] => -1.0;
+                    [-0.0] => 0.0;
+                    [f64::NAN] => f32::NAN;
+                ];
+            Trunc: "trunc", [], Unary, AlwaysDouble, false,
+                TileOnly(), Scalar::trunc, Elementwise(f32::trunc), 46, "trunc(a)", cases[
+                    [1.9] => 1.0;
+                    [-0.5] => -0.0;
+                    [-0.0] => -0.0;
+                    [f64::INFINITY] => f32::INFINITY;
+                    [f64::NAN] => f32::NAN;
+                ];
+            Min as Minimum: "minimum", ["min"], Binary, AlwaysDouble, false,
+                BinaryFn(minimum), minimum, Elementwise(scalar32::minimum), 18, "select(min(a, b), nan_f32(), is_nan_f32(a) || is_nan_f32(b))", cases[
+                    [-2.0, 3.0] => -2.0, -2.0;
+                    [-0.0, 1.0] => -0.0, -0.0;
+                    [0.0, 0.0] => 0.0, 0.0;
+                    [f64::NEG_INFINITY, f64::INFINITY] => f64::MIN, f32::NEG_INFINITY;
+                    [f64::NAN, 1.0] => f64::NAN, f32::NAN;
+                    [1.0, f64::NAN] => f64::NAN, f32::NAN;
+                ];
+            Max as Maximum: "maximum", ["max"], Binary, AlwaysDouble, false,
+                BinaryFn(maximum), maximum, Elementwise(scalar32::maximum), 19, "select(max(a, b), nan_f32(), is_nan_f32(a) || is_nan_f32(b))", cases[
+                    [-2.0, 3.0] => 3.0, 3.0;
+                    [-1.0, -0.0] => -0.0, -0.0;
+                    [0.0, 0.0] => 0.0, 0.0;
+                    [f64::NEG_INFINITY, f64::INFINITY] => f64::MAX, f32::INFINITY;
+                    [f64::NAN, 1.0] => f64::NAN, f32::NAN;
+                    [1.0, f64::NAN] => f64::NAN, f32::NAN;
+                ];
             Arctan2: "arctan2", ["atan2"], Binary, AlwaysDouble, false,
                 BinaryFn(f64::atan2), eval_arctan2_scalar,
                 Specialized(wasm_simd = eval_atan2_row_wasm, fallback = eval_arctan2_row_scalar_f32), 42, "eval_arctan2_f32(a, b)", cases[
@@ -292,10 +346,10 @@ macro_rules! pilot_wgsl_case_str {
 
 macro_rules! emit_pilot_wgsl {
     (
-        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+        $($variant:ident $(as $call:ident)?: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
             $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_expr:literal, cases $cases:tt;)*
     ) => {
-        /// Generated WGSL `switch` cases for the pilot expression operations, spliced into
+        /// Generated WGSL `switch` cases for the declared expression operations, spliced into
         /// `crates/cogzilla-gpu/src/shaders/common_expr_vm.wgsl` at compile/init time.
         pub const PILOT_WGSL_SWITCH_CASES: &str = concat!(
             $( pilot_wgsl_case_str!($variant, $arity, $wire, $wgsl_expr), )*
@@ -310,7 +364,7 @@ with_pilot_expr_ops!(emit_pilot_wgsl);
 #[derive(Debug)]
 pub struct PilotCase {
     pub args: &'static [f64],
-    /// `point_expr` (`f64`, TiTiler point/statistics semantics).
+    /// Expected point result for operations that support the point dialect.
     pub point: f64,
     /// Tile rendering (`expr_vm` scalar and row, WGSL).
     pub tile: f32,
@@ -334,6 +388,8 @@ pub struct PilotOpCases {
     pub name: &'static str,
     pub tile_aliases: &'static [&'static str],
     pub arity: usize,
+    #[cfg(test)]
+    supports_point: bool,
     pub cases: &'static [PilotCase],
 }
 
@@ -345,7 +401,16 @@ impl PilotOpCases {
     }
 }
 
+macro_rules! supports_point {
+    (TileOnly) => { false };
+    ($binding:ident) => { true };
+}
+pub(crate) use supports_point;
+
 macro_rules! pilot_cases {
+    ([$( [$($arg:expr),+] => $tile:expr; )*]) => {
+        &[$( PilotCase { args: &[$($arg),+], point: f64::NAN, tile: $tile }, )*]
+    };
     ([$( [$($arg:expr),+] => $point:expr, $tile:expr; )*]) => {
         &[$( PilotCase { args: &[$($arg),+], point: $point, tile: $tile }, )*]
     };
@@ -353,15 +418,17 @@ macro_rules! pilot_cases {
 
 macro_rules! emit_pilot_cases {
     (
-        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+        $($variant:ident $(as $call:ident)?: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
             $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
     ) => {
-        /// Declared cases for every pilot operation; the kernel and GPU parity tests iterate it.
+        /// Declared cases for every shared operation; the kernel and GPU parity tests iterate it.
         #[doc(hidden)]
         pub const PILOT_EXPR_CASES: &[PilotOpCases] = &[$(
             PilotOpCases {
                 name: $name,
                 tile_aliases: &[$($alias),*],
+                #[cfg(test)]
+                supports_point: supports_point!($point_kind),
                 arity: pilot_arity_count!($arity),
                 cases: pilot_cases!($cases),
             },

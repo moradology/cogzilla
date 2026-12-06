@@ -295,26 +295,6 @@ fn eval_expr_vm_range(
             case 7u: { // Neg
                 stack[sp - 1u] = -stack[sp - 1u];
             }
-            case 10u: { // Log2
-                let x = stack[sp - 1u];
-                stack[sp - 1u] = select(nan_f32(), log2(x), x > 0.0);
-            }
-            case 11u: { // Db (10 * log10(x) for x > 0 else NaN)
-                let x = stack[sp - 1u];
-                stack[sp - 1u] = select(nan_f32(), 10.0 * log(x) * INV_LN10, x > 0.0);
-            }
-            case 18u: { // Min (NaN-propagating)
-                sp -= 1u;
-                let a = stack[sp - 1u];
-                let b = stack[sp];
-                stack[sp - 1u] = select(min(a, b), nan_f32(), is_nan_f32(a) || is_nan_f32(b));
-            }
-            case 19u: { // Max (NaN-propagating)
-                sp -= 1u;
-                let a = stack[sp - 1u];
-                let b = stack[sp];
-                stack[sp - 1u] = select(max(a, b), nan_f32(), is_nan_f32(a) || is_nan_f32(b));
-            }
             case 20u: { // Clip (val, lo, hi) — NaN-propagating, handles lo > hi
                 sp -= 2u;
                 let x = stack[sp - 1u];
@@ -407,21 +387,6 @@ fn eval_expr_vm_range(
             case 35u: { // BitNot
                 let x = stack[sp - 1u];
                 stack[sp - 1u] = select(select(0.0, 1.0, x == 0.0), nan_f32(), is_nan_f32(x));
-            }
-            case 38u: { // Sign
-                let x = stack[sp - 1u];
-                if (is_nan_f32(x)) {
-                    stack[sp - 1u] = nan_f32();
-                } else if (x > 0.0) {
-                    stack[sp - 1u] = 1.0;
-                } else if (x < 0.0) {
-                    stack[sp - 1u] = -1.0;
-                } else {
-                    stack[sp - 1u] = 0.0;
-                }
-            }
-            case 46u: { // Trunc
-                stack[sp - 1u] = trunc(stack[sp - 1u]);
             }
             case 52u: { // In
                 let k = ins.imm_u32;

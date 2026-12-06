@@ -1,3 +1,22 @@
+#[inline]
+pub(super) fn eval_log2(x: Scalar) -> Scalar {
+    if x > 0.0 { x.log2() } else { Scalar::NAN }
+}
+
+#[inline]
+pub(super) fn eval_sign(x: Scalar) -> Scalar {
+    if x.is_nan() { Scalar::NAN } else if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
+}
+
+/// numpy's `minimum` and `maximum`: a NaN on either side is the answer.
+pub(crate) fn minimum(a: Scalar, b: Scalar) -> Scalar {
+    if a.is_nan() || b.is_nan() { Scalar::NAN } else { a.min(b) }
+}
+
+pub(crate) fn maximum(a: Scalar, b: Scalar) -> Scalar {
+    if a.is_nan() || b.is_nan() { Scalar::NAN } else { a.max(b) }
+}
+
 /// Guarded tile-rendering division shared by scalar `Op::Div` and `bandmath` presets.
 #[inline(always)]
 pub(crate) fn tile_div(n: Scalar, d: Scalar) -> Scalar {
@@ -291,45 +310,6 @@ pub(super) fn eval_ops_scalar(
             Op::Neg => {
                 stack[sp - 1] = -stack[sp - 1];
             }
-            Op::Log2 => {
-                let x = stack[sp - 1];
-                stack[sp - 1] = if x > 0.0 { x.log2() } else { Scalar::NAN };
-            }
-            Op::Db => {
-                stack[sp - 1] = db_from_power(stack[sp - 1]);
-            }
-            Op::Sign => {
-                let x = stack[sp - 1];
-                stack[sp - 1] = if x.is_nan() {
-                    Scalar::NAN
-                } else if x > 0.0 {
-                    1.0
-                } else if x < 0.0 {
-                    -1.0
-                } else {
-                    0.0
-                };
-            }
-            Op::Min => {
-                sp -= 1;
-                let a = stack[sp - 1];
-                let b = stack[sp];
-                stack[sp - 1] = if a.is_nan() || b.is_nan() {
-                    Scalar::NAN
-                } else {
-                    a.min(b)
-                };
-            }
-            Op::Max => {
-                sp -= 1;
-                let a = stack[sp - 1];
-                let b = stack[sp];
-                stack[sp - 1] = if a.is_nan() || b.is_nan() {
-                    Scalar::NAN
-                } else {
-                    a.max(b)
-                };
-            }
             Op::Clip => {
                 let hi = stack[sp - 1];
                 let lo = stack[sp - 2];
@@ -373,9 +353,6 @@ pub(super) fn eval_ops_scalar(
                 } else {
                     b
                 };
-            }
-            Op::Trunc => {
-                stack[sp - 1] = stack[sp - 1].trunc();
             }
             Op::IsFinite => {
                 stack[sp - 1] = if stack[sp - 1].is_finite() { 1.0 } else { 0.0 };
