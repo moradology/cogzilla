@@ -344,7 +344,7 @@ impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession {
     }
 
     fn finish_grid(
-        self: Box<Self>,
+        mut self: Box<Self>,
         op: cogzilla_zarr::TemporalOp,
         tw: u32,
     ) -> Result<Vec<f32>, String> {
@@ -353,7 +353,7 @@ impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession {
             .lock()
             .map_err(|_| "temporal GPU mutex poisoned".to_string())?;
         guard
-            .finish_grid_buf(&self.grid, op, tw)
+            .finish_grid_buf(&mut self.grid, op, tw)
             .map_err(|e| e.to_string())
     }
 }
