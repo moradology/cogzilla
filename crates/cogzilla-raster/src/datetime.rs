@@ -83,107 +83,267 @@ pub const fn checked_civil_date(y: i64, m: u32, d: u32) -> Option<()> {
     }
 }
 
+/// Fields of a parsed civil date/time with **no calendar validation** beyond
+/// `month in 1..=12` and `day in 1..=31`, so `2000-02-30` is representable for 360-day,
+/// `noleap`, and `all_leap` CF calendars. See [`parse_civil_fields`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CivilDateTimeFields {
+    pub year: i64,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    /// Whole seconds (`0..=60` strict, `0..=59` lenient).
+    pub second: u32,
+    /// Fractional second as `f64` (`0.0..1.0`), parsed from the full digit string.
+    pub frac_second: f64,
+    /// Fractional second truncated to nanoseconds.
+    pub frac_nanos: u32,
+    /// UTC offset in seconds (`local - utc`), e.g. `+05:30` -> `19800`.
+    pub offset_seconds: i64,
+    /// `true` when a time component was present.
+    pub has_time: bool,
+    /// `true` when an explicit timezone designator was present.
+    pub has_tz: bool,
+}
+
+/// Why [`parse_civil_fields`] rejected its input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CivilParseError {
+    Empty,
+    MissingTime,
+    DateShape,
+    Year,
+    Month,
+    Day,
+    DateRange,
+    TimeShape,
+    Hour,
+    Minute,
+    Second,
+    Fraction,
+    TimeRange,
+    TzSuffix,
+    TzHours,
+    TzMinutes,
+    TzRange,
+}
+
+impl CivilParseError {
+    /// Short human description (without the offending input).
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Empty | Self::DateShape => "invalid ISO date (expected YYYY-MM-DD[THH:MM:SS])",
+            Self::MissingTime => "missing time component after separator",
+            Self::Year => "invalid year",
+            Self::Month => "invalid month",
+            Self::Day => "invalid day",
+            Self::DateRange => "date out of range",
+            Self::TimeShape => "invalid time component",
+            Self::Hour => "invalid hour",
+            Self::Minute => "invalid minute",
+            Self::Second => "invalid second",
+            Self::Fraction => "invalid fractional second",
+            Self::TimeRange => "time out of range",
+            Self::TzSuffix => "invalid timezone suffix",
+            Self::TzHours => "invalid timezone offset hours",
+            Self::TzMinutes => "invalid timezone offset minutes",
+            Self::TzRange => "timezone offset out of range",
+        }
+    }
+}
+
+/// Grammar selection for [`parse_civil_fields`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CivilParseOptions {
+    /// `true`: fixed-width RFC 3339 shape (`YYYY-MM-DD[(T| |_)HH:MM[:SS[.f+]][Z|±HH:MM|±HHMM]]`,
+    /// leap second `60` allowed). `false`: lenient CF/ISO shape (signed 1-6 digit years,
+    /// 1-2 digit fields, partial clocks, `UTC`/`±HH` zones, trailing `Z` on dates).
+    pub strict_rfc3339: bool,
+}
+
+impl CivilParseOptions {
+    pub const STRICT_RFC3339: Self = Self { strict_rfc3339: true };
+    pub const LENIENT: Self = Self { strict_rfc3339: false };
+}
+
+fn digits(s: &str, min_len: usize, max_len: usize) -> Option<u32> {
+    if !(min_len..=max_len).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_tz(tz: &str, strict: bool) -> Result<i64, CivilParseError> {
+    use CivilParseError as E;
+    if strict {
+        let b = tz.as_bytes();
+        let ok = matches!(tz, "" | "Z" | "z")
+            || (matches!(b.first(), Some(b'+' | b'-'))
+                && ((b.len() == 6 && b[3] == b':') || b.len() == 5));
+        if !ok {
+            return Err(E::TzSuffix);
+        }
+    }
+    let tz = tz.trim();
+    if tz.is_empty() || tz.eq_ignore_ascii_case("z") || tz.eq_ignore_ascii_case("utc") {
+        return Ok(0);
+    }
+    let (sign, rest) = match tz.as_bytes().first() {
+        Some(b'+') => (1_i64, &tz[1..]),
+        Some(b'-') => (-1_i64, &tz[1..]),
+        _ => return Err(E::TzSuffix),
+    };
+    let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
+        (digits(h, 1, 2).ok_or(E::TzHours)?, digits(m, 2, 2).ok_or(E::TzMinutes)?)
+    } else if (3..=4).contains(&rest.len()) && rest.is_ascii() {
+        let (h, m) = rest.split_at(rest.len() - 2);
+        (digits(h, 1, 2).ok_or(E::TzHours)?, digits(m, 2, 2).ok_or(E::TzMinutes)?)
+    } else if (1..=2).contains(&rest.len()) {
+        (digits(rest, 1, 2).ok_or(E::TzHours)?, 0)
+    } else {
+        return Err(E::TzSuffix);
+    };
+    if hh > 23 || mm > 59 {
+        return Err(E::TzRange);
+    }
+    Ok(sign * (i64::from(hh) * 3600 + i64::from(mm) * 60))
+}
+
+/// Parse an ISO-8601 civil date or date-time into [`CivilDateTimeFields`] without any
+/// calendar validation: `2000-02-30` parses (valid in `360_day`), and fractional seconds keep
+/// full `f64` precision. Callers apply their own calendar rules (Gregorian via
+/// [`checked_civil_date`], or CF calendars in `cogzilla-zarr`).
+pub fn parse_civil_fields(
+    text: &str,
+    opts: CivilParseOptions,
+) -> Result<CivilDateTimeFields, CivilParseError> {
+    use CivilParseError as E;
+    let strict = opts.strict_rfc3339;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(E::Empty);
+    }
+    let (date_raw, time_part) = if strict {
+        match trimmed.len() {
+            10 => (trimmed, None),
+            n if n > 11 && matches!(trimmed.as_bytes()[10], b'T' | b't' | b' ' | b'_') => {
+                (&trimmed[..10], trimmed.get(11..))
+            }
+            _ => return Err(E::DateShape),
+        }
+    } else {
+        match trimmed.split_once(['T', 't', ' ']) {
+            Some((_, t)) if t.trim().is_empty() => return Err(E::MissingTime),
+            Some((d, t)) => (d, Some(t.trim())),
+            None => (trimmed, None),
+        }
+    };
+    let mut has_tz = false;
+    let date_part = match time_part {
+        None if !strict => {
+            let stripped = date_raw.strip_suffix(['Z', 'z']);
+            has_tz = stripped.is_some();
+            stripped.unwrap_or(date_raw)
+        }
+        _ => date_raw,
+    };
+
+    let negative = !strict && date_part.starts_with('-');
+    let body = if negative { &date_part[1..] } else { date_part };
+    let d_parts: Vec<&str> = body.split('-').collect();
+    if d_parts.len() != 3 {
+        return Err(E::DateShape);
+    }
+    let (ylen, flen) = if strict { ((4, 4), (2, 2)) } else { ((1, 6), (1, 2)) };
+    let year = digits(d_parts[0], ylen.0, ylen.1).ok_or(E::Year)?;
+    let month = digits(d_parts[1], flen.0, flen.1).ok_or(E::Month)?;
+    let day = digits(d_parts[2], flen.0, flen.1).ok_or(E::Day)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(E::DateRange);
+    }
+    let mut out = CivilDateTimeFields {
+        year: if negative { -i64::from(year) } else { i64::from(year) },
+        month,
+        day,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        frac_second: 0.0,
+        frac_nanos: 0,
+        offset_seconds: 0,
+        has_time: false,
+        has_tz,
+    };
+    let Some(tp) = time_part else {
+        return Ok(out);
+    };
+
+    let tz_start = tp
+        .bytes()
+        .position(|b| !b.is_ascii_digit() && b != b':' && b != b'.')
+        .unwrap_or(tp.len());
+    let (clock, tz) = tp.split_at(tz_start);
+    if clock.is_empty() {
+        return Err(E::TimeShape);
+    }
+    out.offset_seconds = parse_tz(tz, strict)?;
+    out.has_tz = !tz.trim().is_empty();
+    out.has_time = true;
+
+    let parts: Vec<&str> = clock.split(':').collect();
+    let (min_parts, wlen) = if strict { (2, (2, 2)) } else { (1, (1, 2)) };
+    if !(min_parts..=3).contains(&parts.len()) {
+        return Err(E::TimeShape);
+    }
+    out.hour = digits(parts[0], wlen.0, wlen.1).ok_or(E::Hour)?;
+    if let Some(m) = parts.get(1) {
+        out.minute = digits(m, wlen.0, wlen.1).ok_or(E::Minute)?;
+    }
+    if let Some(sec) = parts.get(2) {
+        let (whole, frac) = match sec.split_once('.') {
+            Some((w, f)) => (w, Some(f)),
+            None => (*sec, None),
+        };
+        out.second = digits(whole, wlen.0, wlen.1).ok_or(E::Second)?;
+        if let Some(f) = frac {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(E::Fraction);
+            }
+            out.frac_second = format!("0.{f}").parse().map_err(|_| E::Fraction)?;
+            let mut nanos = 0u32;
+            for (i, b) in f.bytes().take(9).enumerate() {
+                nanos += u32::from(b - b'0') * 10u32.pow(8 - i as u32);
+            }
+            out.frac_nanos = nanos;
+        }
+    }
+    let max_sec = if strict { 60 } else { 59 };
+    if out.hour > 23 || out.minute > 59 || out.second > max_sec {
+        return Err(E::TimeRange);
+    }
+    Ok(out)
+}
+
 /// Parse an RFC 3339 / ISO-8601 date or date-time (`T`, `t`, space, or `_` separator)
 /// into [`ParsedRfc3339`].
 ///
-/// A seconds field of `60` is accepted with `is_leap_second = true` and treated as `59`
-/// plus one second, with fractional seconds and any timezone offset applied as usual.
+/// Delegates the grammar to [`parse_civil_fields`] (strict mode) and adds proleptic-Gregorian
+/// day-of-month validation. A seconds field of `60` is accepted with `is_leap_second = true`
+/// and treated as `59` plus one second, with fractional seconds and any timezone offset
+/// applied as usual.
 #[must_use]
 pub fn parse_rfc3339_parts(text: &str) -> Option<ParsedRfc3339> {
-    let t = text.trim();
-    let b = t.as_bytes();
-    let num = |from: usize, len: usize| -> Option<i64> {
-        let part = b.get(from..from + len)?;
-        part.iter()
-            .all(u8::is_ascii_digit)
-            .then(|| part.iter().fold(0i64, |acc, d| acc * 10 + i64::from(d - b'0')))
-    };
-    let year = num(0, 4)?;
-    if b.get(4) != Some(&b'-') {
-        return None;
-    }
-    let month = u32::try_from(num(5, 2)?).ok()?;
-    if b.get(7) != Some(&b'-') {
-        return None;
-    }
-    let day = u32::try_from(num(8, 2)?).ok()?;
-    checked_civil_date(year, month, day)?;
-    let days = days_from_civil(year, month, day) as i128;
-    if b.len() == 10 {
-        return Some(ParsedRfc3339 {
-            nanos_utc: days * NS_PER_DAY,
-            is_date_only: true,
-            has_tz: false,
-            is_leap_second: false,
-        });
-    }
-    if !matches!(b.get(10), Some(b'T' | b't' | b' ' | b'_')) {
-        return None;
-    }
-    let hour = num(11, 2)?;
-    if b.get(13) != Some(&b':') {
-        return None;
-    }
-    let minute = num(14, 2)?;
-    let mut at = 16;
-    let mut second = 0i64;
-    let mut nanos = 0i128;
-    if b.get(at) == Some(&b':') {
-        second = num(at + 1, 2)?;
-        at += 3;
-        if b.get(at) == Some(&b'.') {
-            at += 1;
-            let start = at;
-            let mut frac_ns = 0i128;
-            let mut scale = 100_000_000i128;
-            while let Some(&d) = b.get(at) {
-                if !d.is_ascii_digit() {
-                    break;
-                }
-                if scale > 0 {
-                    frac_ns += i128::from(d - b'0') * scale;
-                    scale /= 10;
-                }
-                at += 1;
-            }
-            if at == start {
-                return None;
-            }
-            nanos = frac_ns;
-        }
-    }
-    if hour >= 24 || minute >= 60 || second > 60 {
-        return None;
-    }
-    let (offset_secs, has_tz) = match &t[at..] {
-        "" => (0i64, false),
-        "Z" | "z" => (0i64, true),
-        zone => {
-            let zb = zone.as_bytes();
-            let sign = match zb.first()? {
-                b'+' => 1i64,
-                b'-' => -1i64,
-                _ => return None,
-            };
-            let (oh, om) = if zb.len() == 6 && zb[3] == b':' {
-                (num(at + 1, 2)?, num(at + 4, 2)?)
-            } else if zb.len() == 5 {
-                (num(at + 1, 2)?, num(at + 3, 2)?)
-            } else {
-                return None;
-            };
-            if oh > 23 || om > 59 {
-                return None;
-            }
-            (sign * (oh * 3600 + om * 60), true)
-        }
-    };
-    let total_secs = days * 86_400 + i128::from(hour * 3600 + minute * 60 + second - offset_secs);
+    let f = parse_civil_fields(text, CivilParseOptions::STRICT_RFC3339).ok()?;
+    checked_civil_date(f.year, f.month, f.day)?;
+    let days = i128::from(days_from_civil(f.year, f.month, f.day));
+    let secs = i128::from(f.hour * 3600 + f.minute * 60 + f.second) - i128::from(f.offset_seconds);
     Some(ParsedRfc3339 {
-        nanos_utc: total_secs * NS_PER_SEC + nanos,
-        is_date_only: false,
-        has_tz,
-        is_leap_second: second == 60,
+        nanos_utc: (days * 86_400 + secs) * NS_PER_SEC + i128::from(f.frac_nanos),
+        is_date_only: !f.has_time,
+        has_tz: f.has_tz,
+        is_leap_second: f.second == 60,
     })
 }
 
