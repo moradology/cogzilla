@@ -723,12 +723,10 @@ pub(crate) fn pgstac_paths() -> Value {
             Some(false) => params.extend(pick(&["assets"])),
             None => {}
         }
-        // The item point and `POST /statistics` check like titiler-pgstac, other item routes
-        // depend on the output format (#2300); mosaic TileJSON, map, and WMTS documents check
-        // render parameters strictly up front.
-        let surface = if item && (tail.starts_with("point/") || (tail == "statistics" && method == "post")) {
-            ParamSurface::PgStac
-        } else if item {
+        let item_picture = content_type == "image/png";
+        let surface = if item && !item_picture && tail != "WMTSCapabilities.xml"
+            && !tail.starts_with("point/") && !(tail == "statistics" && method == "post")
+        {
             ParamSurface::PgItem
         } else if matches!(tail, "WMTSCapabilities.xml" | "{tileMatrixSetId}/tilejson.json" | "{tileMatrixSetId}/map.html") {
             ParamSurface::PgRenderCheck
