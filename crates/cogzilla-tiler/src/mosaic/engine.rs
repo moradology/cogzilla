@@ -460,7 +460,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                 "mosaic requires at least one asset per scene".into(),
             ));
         }
-        let len = dispatch.style.output_bands() * (dispatch.tile_size as usize).pow(2) * 8;
+        let len_f64 = dispatch.style.output_bands() * (dispatch.tile_size as usize).pow(2) * 8;
+        let len_f32 = len_f64 / 2;
         let scene_req = TileDispatch {
             format: OutputFormat::RawF64,
             ..dispatch
@@ -468,18 +469,33 @@ impl<S: CogBlockStore> TilerContext<S> {
         let mut reading = OrderedLoads::new(
             (0..scenes.len()).map(|i| self.render_mosaic_scene(&scenes[i], scene_req, false)),
         );
-        let nothing = |scene: &[u8]| {
+        let nothing_f64 = |scene: &[u8]| {
             scene
                 .as_chunks::<8>()
                 .0
                 .iter()
                 .all(|&v| f64::from_le_bytes(v).is_nan())
         };
+        let nothing_f32 = |scene: &[u8]| {
+            scene
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&v| f32::from_le_bytes(v).is_nan())
+        };
+        let mut widened: Vec<u8> = Vec::new();
         while let Some(scene) = reading.next(MOSAIC_SCENES_AHEAD).await {
             let (scene, kind) = scene.map_err(SceneFailure::into_error)?;
             opened_rule.merge(kind);
-            if scene.len() == len && !nothing(&scene) {
+            if scene.len() == len_f64 && !nothing_f64(&scene) {
                 each(&scene, kind.resolve());
+            } else if scene.len() == len_f32 && !nothing_f32(&scene) {
+                widened.clear();
+                widened.reserve(len_f64);
+                for &c in scene.as_chunks::<4>().0 {
+                    widened.extend_from_slice(&f64::from(f32::from_le_bytes(c)).to_le_bytes());
+                }
+                each(&widened, kind.resolve());
             }
         }
         Ok(())
