@@ -13,7 +13,7 @@ use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
 use common::{
     GeoTiffBuilder, MockHttpRangeServer, TempDir, decode_npy_f32, decode_png_rgba, get, get_hdrs,
     Grid4326, get_json, get_ok_json, post_json, post_json_raw, send, test_engine,
-    write_zarr_v3_f32_4326, write_zarr_v3_group,
+    write_zarr_v3_f32_4326,
 };
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -878,7 +878,9 @@ async fn issue_805_zarr_vram_invalidation_on_mutation_and_admin_clear_cache() {
     assert!((get_ok_npy_f32(&gpu, &uri).await[0] - 10.0).abs() < 1e-5);
 
     std::fs::write(mut_dir.join("v/c/0/0"), f32_le(&vec![99.0f32; n * n])).unwrap();
-    write_zarr_v3_group(&mut_dir, json!({"Conventions": "CF-1.8", "revision_tag": "mutated_v2_longer_validator"}));
+    ZarrFixtureBuilder::v3()
+        .group_attrs(json!({"Conventions": "CF-1.8", "revision_tag": "mutated_v2_longer_validator"}))
+        .write_to_dir(&mut_dir);
     assert!((get_ok_npy_f32(&gpu, &uri).await[0] - 99.0).abs() < 1e-5);
 
     std::fs::write(mut_dir.join("v/c/0/0"), f32_le(&vec![123.0f32; n * n])).unwrap();
