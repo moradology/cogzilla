@@ -228,7 +228,7 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
     }))
 }
 
-pub(crate) trait PlaneFloat: Copy + Send + Sync + 'static {
+pub(crate) trait PlaneFloat: Copy + Into<f64> + Send + Sync + 'static {
     const NAN: Self;
     const RAW_FORMAT: OutputFormat;
     const USE_RASTER_PLANES_FAST_PATH: bool;

@@ -1,7 +1,9 @@
 //! Feature zonal statistics plane assembly and algorithm post-processing for pgSTAC mosaics.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
+use cogzilla_io::OpenedCog;
 use cogzilla_kernel::pixel_selection::{Fold, Selection};
 use cogzilla_kernel::point_expr::{Kind, Program};
 use cogzilla_kernel::ResampleMode;
@@ -19,12 +21,11 @@ use crate::work::resize_lease_checked;
 
 use super::algorithms::BandAlgorithm;
 use super::warp_io::{
-    ResampledPlanesParams, WarpNearestParams, resampled_planes, resampled_planes_f64, warp_nearest_typed,
+    PlaneFloat, ResampledPlanesParams, WarpNearestParams, resampled_planes_typed, warp_nearest_typed,
 };
 use super::warp_math::{
     AssetSpec, MAX_HELD_BYTES, PartSize, WarpPath, asset_bands, check_working_bytes,
-    create_fold, FoldMemory, in_raster_type, in_raster_type_f64,
-    part_dims, resize_nearest, warped_grid,
+    create_fold, FoldMemory, part_dims, resize_nearest, warped_grid,
 };
 
 /// The most pixels one feature's statistics may read.
@@ -136,6 +137,74 @@ fn eval_program_into(program: &Program, planes: &[Vec<f64>], dst: &mut [Vec<f64>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn read_stats_asset_planes<T: PlaneFloat, S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    work_lease_bytes: u64,
+    cog: &Arc<OpenedCog>,
+    crs: &CrsModel,
+    own_bounds: [f64; 4],
+    mercator: bool,
+    size: (usize, usize),
+    dst_size: (usize, usize),
+    native: (u64, u64),
+    path: WarpPath,
+    resample: ResampleMode,
+    asset: &AssetSpec,
+    params: &StatsPlanesParams<'_>,
+) -> Result<Option<(Vec<Vec<f64>>, Vec<String>)>, TilerError> {
+    let sample_type = cog.index.full_res().sample_type;
+    let read = if resample == ResampleMode::Nearest {
+        warp_nearest_typed::<T, S>(
+            tiler,
+            work_lease_bytes,
+            &WarpNearestParams {
+                cog,
+                crs,
+                bounds: own_bounds,
+                mercator,
+                size,
+                native,
+                path,
+                unscale: params.unscale,
+                pool: true,
+                only: &[],
+                every_pixel: false,
+                nodata: params.nodata,
+            },
+        )
+        .await
+    } else {
+        let every: Vec<u16> = (1..=cog.index.full_res().samples_per_pixel).collect();
+        resampled_planes_typed::<T, S>(
+            tiler,
+            &ResampledPlanesParams {
+                cog,
+                bounds: own_bounds,
+                mercator,
+                size,
+                bands: &every,
+                shape: None,
+                resample,
+                unscale: params.unscale,
+                nodata: params.nodata,
+            },
+        )
+        .await
+        .map(|planes| T::in_raster_type(planes, sample_type, params.unscale))
+    };
+    match read {
+        Ok(read) => {
+            let (plan, described) = asset_bands(asset, read.len(), params.asset_as_band)?;
+            let read: Vec<Vec<T>> =
+                read.into_iter().map(|p| resize_nearest(p, size, dst_size)).collect();
+            Ok(Some((plan.planes_typed(&read), described)))
+        }
+        Err(TilerError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Read, warp, composite, and post-process all scenes for a feature statistics query.
 pub async fn compute_feature_stats_planes<S: CogBlockStore>(
     tiler: &TilerContext<S>,
@@ -206,115 +275,28 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 Some(indexes) if asset.expression.is_none() && indexes.len() != all => WarpPath::Blocks,
                 _ => WarpPath::Direct,
             };
-            let sample_type = cog.index.full_res().sample_type;
-            if sample_type.needs_f64() && !params.unscale {
-                let read = if resample == ResampleMode::Nearest {
-                    warp_nearest_typed::<f64, S>(
-                        tiler,
-                        work_lease.bytes(),
-                        &WarpNearestParams {
-                            cog,
-                            crs: &crs,
-                            bounds: own_bounds,
-                            mercator,
-                            size,
-                            native,
-                            path,
-                            unscale: params.unscale,
-                            pool: true,
-                            only: &[],
-                            every_pixel: false,
-                            nodata: params.nodata,
-                        },
-                    )
-                    .await
-                } else {
-                    let every: Vec<u16> = (1..=cog.index.full_res().samples_per_pixel).collect();
-                    resampled_planes_f64(
-                        tiler,
-                        &ResampledPlanesParams {
-                            cog,
-                            bounds: own_bounds,
-                            mercator,
-                            size,
-                            bands: &every,
-                            shape: None,
-                            resample,
-                            unscale: params.unscale,
-                            nodata: params.nodata,
-                        },
-                    )
-                    .await
-                    .map(|planes| in_raster_type_f64(planes, sample_type, params.unscale))
-                };
-                match read {
-                    Ok(read) => {
-                        let (plan, described) = asset_bands(asset, read.len(), params.asset_as_band)?;
-                        let read: Vec<Vec<f64>> =
-                            read.into_iter().map(|p| resize_nearest(p, size, (width, height))).collect();
-                        planes.extend(plan.planes_f64(&read));
-                        names.extend(described);
-                    }
-                    Err(TilerError::NotFound(_)) => {
-                        missing = true;
-                        break 'assets;
-                    }
-                    Err(e) => return Err(e),
-                }
-                continue;
-            }
-            let read = if resample == ResampleMode::Nearest {
-                warp_nearest_typed::<f32, S>(
-                    tiler,
-                    work_lease.bytes(),
-                    &WarpNearestParams {
-                        cog,
-                        crs: &crs,
-                        bounds: own_bounds,
-                        mercator,
-                        size,
-                        native,
-                        path,
-                        unscale: params.unscale,
-                        pool: true,
-                        only: &[],
-                        every_pixel: false,
-                        nodata: params.nodata,
-                    },
+            let loaded = if cog.index.full_res().sample_type.needs_f64() && !params.unscale {
+                read_stats_asset_planes::<f64, S>(
+                    tiler, work_lease.bytes(), cog, &crs, own_bounds, mercator,
+                    size, (width, height), native, path, resample, asset, params,
                 )
-                .await
+                .await?
             } else {
-                let every: Vec<u16> = (1..=cog.index.full_res().samples_per_pixel).collect();
-                resampled_planes(
-                    tiler,
-                    &ResampledPlanesParams {
-                        cog,
-                        bounds: own_bounds,
-                        mercator,
-                        size,
-                        bands: &every,
-                        shape: None,
-                        resample,
-                        unscale: params.unscale,
-                        nodata: params.nodata,
-                    },
+                read_stats_asset_planes::<f32, S>(
+                    tiler, work_lease.bytes(), cog, &crs, own_bounds, mercator,
+                    size, (width, height), native, path, resample, asset, params,
                 )
-                .await
-                .map(|planes| in_raster_type(planes, cog.index.full_res().sample_type, params.unscale))
+                .await?
             };
-            match read {
-                Ok(read) => {
-                    let (plan, described) = asset_bands(asset, read.len(), params.asset_as_band)?;
-                    let read: Vec<Vec<f32>> =
-                        read.into_iter().map(|p| resize_nearest(p, size, (width, height))).collect();
-                    planes.extend(plan.planes(&read));
+            match loaded {
+                Some((asset_planes, described)) => {
+                    planes.extend(asset_planes);
                     names.extend(described);
                 }
-                Err(TilerError::NotFound(_)) => {
+                None => {
                     missing = true;
                     break 'assets;
                 }
-                Err(e) => return Err(e),
             }
         }
         if missing {

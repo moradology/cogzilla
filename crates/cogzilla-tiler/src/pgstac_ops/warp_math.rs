@@ -112,7 +112,7 @@ pub fn asset_bands(spec: &AssetSpec, bands: usize, as_band: bool) -> Result<(Ass
 }
 
 impl AssetBands {
-    fn planes_typed<T: Copy + Into<f64>>(&self, bands: &[Vec<T>]) -> Vec<Vec<f64>> {
+    pub(crate) fn planes_typed<T: Copy + Into<f64>>(&self, bands: &[Vec<T>]) -> Vec<Vec<f64>> {
         match self {
             AssetBands::Pick(picked) => {
                 picked.iter().map(|&i| bands[i].iter().map(|&v| v.into()).collect()).collect()
