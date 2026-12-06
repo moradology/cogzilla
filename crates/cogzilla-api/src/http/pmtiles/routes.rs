@@ -8,7 +8,7 @@ use crate::engine::{EngineError, TileEngine};
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, geotiff_render_format};
 use crate::http::geo::reproject_wgs84_bounds;
 use crate::http::ogc::apply_point_filters;
-use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_y_scale_ext, percent_decode, resolve_zoom_range};
+use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_point_coord, parse_tile_path, percent_decode, resolve_zoom_range};
 use crate::http::pmtiles::{finalize_pmtiles_output, pmtiles_error_to_response};
 use crate::http::query::{ParsedQuery, PmTilesParams};
 use crate::http::request_helpers::plain_resp;
@@ -419,9 +419,7 @@ async fn handle_tile(
 ) -> Result<super::super::Resp, TilerError> {
     let PmTileRoute { url, path, tms_id, zs, xs, ys, raw_query, if_none_match } = *route;
     require_pmtiles_tms(tms_id)?;
-    let (Some(z), Some(x), Some((y, scale_opt, ext_opt))) =
-        (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys))
-    else {
+    let Some((z, x, y, scale_opt, ext_opt)) = parse_tile_path(zs, xs, ys) else {
         return Err(TilerError::BadRequest(format!("invalid tile coordinate z={zs} x={xs} y={ys}")));
     };
     if let Some(sc) = scale_opt && !(1..=4).contains(&sc) {

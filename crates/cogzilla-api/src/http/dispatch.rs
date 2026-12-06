@@ -1,5 +1,3 @@
-
-use cogzilla_tiler::deps::proj::TileCoord;
 use crate::http::{RequestCtx, Resp, build_git_sha, cog, html, metrics, mosaicjson, pmtiles, query, stac, zarr};
 #[cfg(feature = "pgstac")]
 use crate::http::pgstac;
@@ -12,14 +10,14 @@ use cogzilla_tiler::deps::kernel::OutputFormat;
 #[cfg(feature = "pgstac")]
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use crate::engine::{EngineError, TileEngine};
-use crate::http::format::{data_band_count, geotiff_render_format, widest_sample_type};
-use crate::http::ogc::{TileRequestParams, build_tile_request, method_not_allowed_resp};
-use crate::http::parsing::{normalize_mosaic_segs, parse_ext_format, parse_u32_like, parse_u8_like, parse_y_scale_ext, route_applies_algorithm, route_supports_pixel_selection, validate_query};
+use crate::http::array_resolve::array_asked;
+use crate::http::ogc::method_not_allowed_resp;
+use crate::http::parsing::{normalize_mosaic_segs, parse_tile_path, route_applies_algorithm, route_supports_pixel_selection, validate_query};
 use crate::http::query::ParsedQuery;
 #[cfg(feature = "pgstac")]
 use crate::http::query::QueryErrorKind;
-use crate::http::request_helpers::plain_resp;
-use crate::http::responses::{attach_tile_geo_headers, json_error_resp, to_http_response, to_http_response_cached};
+use crate::http::request_helpers::{CogSource, plain_resp};
+use crate::http::responses::{json_error_resp, to_http_response};
 use crate::stac::{StacItem, get_colormap_image, get_colormap_json, get_tms_json, list_colormaps_json, list_tms_json};
 use crate::stats::{get_algorithm_json, list_algorithms_json};
 use hyper::{Method, Request, StatusCode};
@@ -268,7 +266,7 @@ fn render_landing_response(
 }
 
 async fn handle_registered_tile(
-    engine: &TileEngine,
+    engine: &Arc<TileEngine>,
     path: &str,
     raw_query: &str,
     segs: &[&str],
@@ -276,11 +274,18 @@ async fn handle_registered_tile(
     if_none_match: Option<&str>,
 ) -> Resp {
     let ds = segs[1];
-    let (Some(z), Some(x), Some((y, sc, ext))) = (parse_u8_like(segs[2]), parse_u32_like(segs[3]), parse_y_scale_ext(segs[4])) else {
+    let parsed_xyz = parse_tile_path(segs[2], segs[3], segs[4]);
+    let Some((z, ..)) = parsed_xyz else {
         return to_http_response(engine, Err(EngineError::BadRequest("expected /tiles/{dataset}/{z}/{x}/{y}.{png|webp|f32}".into())), if_none_match);
     };
     if z > 30 {
         return to_http_response(engine, Err(EngineError::BadRequest(format!("invalid zoom level z={z} (expected 0..=30)"))), if_none_match);
+    }
+    if engine.tile_cache.max_bytes() > 0
+        && let Some(dem_url) = pq.dem_url.as_deref()
+        && let Err(e) = crate::http::request_helpers::ensure_sources_fresh_for_cache(engine, &[], Some(dem_url)).await
+    {
+        return to_http_response(engine, Err(EngineError::Io(e)), if_none_match);
     }
     let cogs: Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>> = match engine.get_scene_fresh(ds) {
         Ok(Some(scene)) => scene,
@@ -300,32 +305,10 @@ async fn handle_registered_tile(
         }
     };
     engine.sync_tile_cache_epoch();
-    let cache_key = format!("{path}?{raw_query}");
-    let cached = engine.tile_cache.get_or_render(cache_key, || async {
-        let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
-        let st = widest_sample_type(&cogs);
-        let mut pq_tile = pq.clone();
-        let auto_etag = if pq_tile.has_percentile_rescale() {
-            let ext_eff = ext.or(pq_tile.format_param.as_deref()).unwrap_or("png");
-            let _ = parse_ext_format(ext_eff, pq_tile.webp_quality, pq_tile.jpeg_quality)?;
-            crate::stats::auto_rescale::resolve_cog_rescale(engine, &mut pq_tile, &cogs, None, db, st).await?
-        } else {
-            None
-        };
-        let pq = &pq_tile;
-        let (mut treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st }, false, Some(&cogs[0]))?;
-        if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
-            treq.format = geotiff_render_format(treq.format, ct, pq, Some(&cogs[0]), &treq.style, st, true);
-        }
-        super::cog::render_cog_raster_tile_tail(
-            engine, pq, &cogs, &mut treq, ct, "WebMercatorQuad", z, x, y, ext, st,
-            pq.ortho_options(), pq.geotiff_write_options(), auto_etag,
-        )
-        .await
-    }).await;
-    let mut resp = to_http_response_cached(engine, cached, if_none_match);
-    attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, pq);
-    resp
+    let req = cog::CogTileReq {
+        tms: "WebMercatorQuad", parsed_xyz, path, raw_query, if_none_match,
+    };
+    cog::handle_cog_tile(engine, pq, &req, array_asked(pq, segs.last()), CogSource::Registered(&cogs)).await
 }
 
 async fn handle_control_plane(
@@ -720,7 +703,7 @@ where
             Box::pin(mosaicjson::handle(req_ctx, method, segs, pq, req)).await
         }
         (Some("tiles"), _) if method == Method::GET && segs.len() == 5 => {
-            handle_registered_tile(req_ctx.engine, req_ctx.path, req_ctx.raw_query, segs, &pq, req_ctx.if_none_match).await
+            Box::pin(handle_registered_tile(req_ctx.engine, req_ctx.path, req_ctx.raw_query, segs, &pq, req_ctx.if_none_match)).await
         }
         (Some("colorMaps" | "tileMatrixSets" | "algorithms"), _) if method == Method::GET => {
             handle_catalog_route(req_ctx, segs, &pq, &req)

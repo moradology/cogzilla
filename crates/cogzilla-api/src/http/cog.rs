@@ -17,9 +17,9 @@ use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, aspect_preser
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, data_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type, wrap_geotiff_fmt_with_nodata};
 use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds, tile_intersects_cog_with_ortho};
 use crate::http::ogc::{FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, build_wmts_params, effective_bbox_max_size, finalize_prepared_render_style, lookup_tms_or_404, ogc_tileset_resp, ogc_tilesets_list_resp, reads_type, resolve_geotiff_nodata, utc_now_rfc3339};
-use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_wxh_ext, parse_y_scale_ext, percent_decode, project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
+use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_tile_path, ParsedTilePath, parse_wxh_ext, percent_decode, project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_query_urls, open_query_urls_exact, plain_resp, read_feature_polygon_mask, read_limited_body, resolve_custom_lut};
+use crate::http::request_helpers::{CogSource, TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_query_urls, open_query_urls_exact, plain_resp, read_feature_polygon_mask, read_limited_body, resolve_custom_lut};
 use crate::http::responses::{TileGeoOpts, attach_geo_headers, attach_tile_geo_headers_opts, error_to_http_response, to_http_response, to_http_response_cached};
 use crate::http::stac::helpers::resolve_bbox_dst_crs;
 use crate::http::wms::handle_cog_wms;
@@ -142,69 +142,6 @@ async fn prepare_cog_render(
     Ok(PreparedCogRender { cogs, render, ortho })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn render_cog_raster_tile_tail(
-    engine: &TileEngine,
-    pq: &ParsedQuery,
-    cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>],
-    treq: &mut cogzilla_tiler::plan::tile::ResolvedTileRequest,
-    ct: &'static str,
-    tms: &str,
-    z: u8,
-    x: u32,
-    y: u32,
-    ext: Option<&str>,
-    st: cogzilla_tiler::deps::raster::SampleType,
-    ortho: cogzilla_tiler::ortho::OrthoOptions,
-    geotiff_opts: cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions,
-    auto_etag: Option<String>,
-) -> Result<(Bytes, &'static str, Option<String>), EngineError> {
-    let auto_fmt = ext.is_none() && pq.format_param.is_none();
-    if auto_fmt {
-        treq.format = OutputFormat::RawRgba;
-    } else if wants_u16_png(treq.format, ct, pq, Some(&cogs[0]), &treq.style, st) {
-        treq.format = cogzilla_tiler::output::select::u16_png_render_format(Some(&cogs[0]), pq.return_mask);
-    }
-    let custom_lut = resolve_custom_lut(pq, &cogs[0], &treq.style)?;
-    let cf = pq.parse_color_formula()?;
-    let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
-        .ok_or_else(|| EngineError::BadRequest(format!("unsupported TMS '{tms}'")))?;
-
-    let TileGridPlan { geobox, buffer_px, out_dim, out_bbox } =
-        build_tile_geobox(tms_def, tms, z, x, y, treq.tile_size, pq.buffer)?;
-
-    let mut plan = RenderPlan {
-        style: treq.style.clone(),
-        format: if auto_fmt { TilerOutputFormat::Auto } else { TilerOutputFormat::Raster(treq.format) },
-        resample: treq.resample,
-        unscale: pq.unscale,
-        nodata_override: effective_nodata_override(cogs, pq.nodata),
-        return_mask: pq.return_mask,
-        buffer_px,
-        custom_colormap: custom_lut,
-        color_formula: cf,
-        ortho,
-    };
-    if auto_fmt
-        && cogs.len() == 1
-        && let Some(out) = cog_reader(engine, &cogs[0])
-            .try_auto_jpeg_passthrough(&geobox, &plan)
-            .await?
-    {
-        return Ok((out.bytes, out.content_type, auto_etag));
-    }
-    if auto_fmt {
-        plan.format = TilerOutputFormat::Raster(treq.format);
-    }
-    let data = render_cogs_with_plan(engine, cogs, &geobox, &plan).await?;
-    let geotiff_nodata = resolve_geotiff_nodata(pq, cogs.first().map(Arc::as_ref));
-    let (out_bytes, out_ct) = finalize_image_output_with_nodata(
-        data, ct, treq.format, auto_fmt, out_dim, out_dim, out_bbox, tms_def.epsg,
-        pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(), geotiff_opts,
-    );
-    Ok((out_bytes, out_ct, auto_etag))
-}
-
 pub(super) async fn handle<B>(
     ctx: RequestCtx<'_>,
     method: Method,
@@ -262,10 +199,10 @@ where
             let tms = if sub.len() == 5 { sub[1] } else { "WebMercatorQuad" };
             return handle_cog_tile(
                 &engine,
-                pq,
-                &CogTileReq { tms, zs, xs, ys, path, raw_query, if_none_match },
+                &pq,
+                &CogTileReq { tms, parsed_xyz: parse_tile_path(zs, xs, ys), path, raw_query, if_none_match },
                 cog_array,
-                cog_has_typed_retype,
+                CogSource::Urls(&pq.urls),
             ).await;
         }
         (Method::GET, [_, "tilejson.json"]) | (Method::GET, ["tilejson.json"]) => async {
@@ -325,7 +262,7 @@ where
         _ => Err(EngineError::NotFound(path.to_string())),
     };
     let res = match res {
-        Ok((data, ct)) => Ok((cog_array_in_its_type(&engine, cog_array, &pq.urls, data).await, ct)),
+        Ok((data, ct)) => Ok((cog_array_in_its_type(&engine, cog_array, CogSource::Urls(&pq.urls), data).await, ct)),
         Err(e) => Err(e),
     };
     let mut resp = to_http_response(&engine, res, if_none_match);
@@ -376,64 +313,61 @@ async fn handle_cog_tileset(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct CogTileReq<'a> {
-    tms: &'a str,
-    zs: &'a str,
-    xs: &'a str,
-    ys: &'a str,
-    path: &'a str,
-    raw_query: &'a str,
-    if_none_match: Option<&'a str>,
+pub(super) struct CogTileReq<'a> {
+    pub(super) tms: &'a str,
+    pub(super) parsed_xyz: Option<ParsedTilePath<'a>>,
+    pub(super) path: &'a str,
+    pub(super) raw_query: &'a str,
+    pub(super) if_none_match: Option<&'a str>,
 }
 
-async fn handle_cog_tile(
-    engine: &Arc<TileEngine>, pq: ParsedQuery, req: &CogTileReq<'_>,
-    cog_array: Option<ArrayAsked>, cog_has_typed_retype: bool,
+pub(super) async fn handle_cog_tile(
+    engine: &Arc<TileEngine>, pq: &ParsedQuery, req: &CogTileReq<'_>,
+    cog_array: Option<ArrayAsked>, source: CogSource<'_>,
 ) -> Resp {
-    let CogTileReq { tms, zs, xs, ys, path, raw_query, if_none_match } = *req;
+    let CogTileReq { tms, parsed_xyz, path, raw_query, if_none_match } = *req;
     let cache_key = format!("{path}?{raw_query}");
     // When the encoded tile cache is enabled, validate freshness before looking up a warm entry
     // so overwritten/deleted local files and TTL-expired remote sources invalidate cached tiles.
     // When tile caching is disabled (max_bytes == 0), every request renders via `open_query_urls`,
     // which already checks freshness on `open_uri` — skipping `ensure_uris_fresh` avoids a
     // duplicate stat/freshness check per tile request.
-    if engine.tile_cache.max_bytes() > 0
-        && let Err(e) = ensure_sources_fresh_for_cache(engine, &pq.urls, pq.dem_url.as_deref()).await
+    if let CogSource::Urls(urls) = source
+        && engine.tile_cache.max_bytes() > 0
+        && let Err(e) = ensure_sources_fresh_for_cache(engine, urls, pq.dem_url.as_deref()).await
     {
         return error_to_http_response(&EngineError::Io(e));
     }
-    let parsed_xyz = parse_u8_like(zs).zip(parse_u32_like(xs)).zip(parse_y_scale_ext(ys));
-    if let Some(((z, x), (y, sc, Some(ext)))) = parsed_xyz
+    if let Some((z, x, y, sc, Some(ext))) = parsed_xyz
         && let Some(vfmt) = cogzilla_tiler::vector::VectorTileFormat::from_ext(ext)
     {
         let cached = engine.tile_cache.get_or_render(cache_key, || {
-            contours::handle_cog_vector_tile(engine, &pq, tms, TileCoord { z, x, y }, sc, vfmt)
+            Box::pin(contours::handle_cog_vector_tile(engine, pq, tms, TileCoord { z, x, y }, sc, vfmt, source))
         }).await;
         return to_http_response_cached(engine, cached, if_none_match);
     }
-    let geo_opts = TileGeoOpts::from_pq(&pq);
-    let array_urls = if cog_array.is_some() { pq.urls.clone() } else { Vec::new() };
+    let geo_opts = TileGeoOpts::from_pq(pq);
+    let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     let cached = engine.tile_cache.get_or_render(cache_key, || {
-        cog_tile_in_its_type(engine, cog_array, &array_urls, async {
-            render_cog_raster_tile(engine, pq, tms, parsed_xyz, cog_has_typed_retype).await
-        })
+        Box::pin(cog_tile_in_its_type(engine, cog_array, source, Box::pin(render_cog_raster_tile(
+            engine, pq.clone(), tms, parsed_xyz, cog_has_typed_retype, source,
+        ))))
     }).await;
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
-    if let Some(((z, x), (y, sc, _))) = parsed_xyz {
+    if let Some((z, x, y, sc, _)) = parsed_xyz {
         attach_tile_geo_headers_opts(&mut resp, tms, z, x, y, sc, geo_opts);
     }
     resp
 }
 
-type ParsedTileXyz<'a> = ((u8, u32), (u32, Option<u32>, Option<&'a str>));
-
 async fn render_cog_raster_tile(
     engine: &Arc<TileEngine>, mut pq: ParsedQuery, tms: &str,
-    parsed_xyz: Option<ParsedTileXyz<'_>>,
+    parsed_xyz: Option<ParsedTilePath<'_>>,
     cog_has_typed_retype: bool,
+    source: CogSource<'_>,
 ) -> Result<(Bytes, &'static str, Option<String>), EngineError> {
-    let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
-    let Some(((z, x), (y, sc, ext))) = parsed_xyz else {
+    let cogs = source.open(engine, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
+    let Some((z, x, y, sc, ext)) = parsed_xyz else {
         return Err(EngineError::BadRequest("invalid z/x/y tile coord".into()));
     };
     let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
@@ -447,23 +381,66 @@ async fn render_cog_raster_tile(
         treq.format = geotiff_render_format(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st, true);
     }
     let ortho = pq.ortho_options();
-    let mut any_intersects = false;
-    for c in &cogs {
-        if tile_intersects_cog_with_ortho(engine, c, tms, TileCoord { z, x, y }, pq.buffer, treq.tile_size, &ortho)? {
-            any_intersects = true;
-            break;
+    // Registered tiles historically render empty coverage outside the scene.
+    if matches!(source, CogSource::Urls(_)) {
+        let mut any_intersects = false;
+        for c in &cogs {
+            if tile_intersects_cog_with_ortho(engine, c, tms, TileCoord { z, x, y }, pq.buffer, treq.tile_size, &ortho)? {
+                any_intersects = true;
+                break;
+            }
         }
-    }
-    if !any_intersects {
-        let b = cog_bounds(engine, &cogs[0], &ortho).unwrap_or([-180.0, -90.0, 180.0, 90.0]);
-        return Err(EngineError::NotFound(format!("Tile {tms}/{z}/{x}/{y} is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]", b[0], b[1], b[2], b[3])));
+        if !any_intersects {
+            let b = cog_bounds(engine, &cogs[0], &ortho).unwrap_or([-180.0, -90.0, 180.0, 90.0]);
+            return Err(EngineError::NotFound(format!("Tile {tms}/{z}/{x}/{y} is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]", b[0], b[1], b[2], b[3])));
+        }
     }
 
     let geotiff_opts = geotiff_stage_options(&pq, treq.format, ct, cog_has_typed_retype);
-    render_cog_raster_tile_tail(
-        engine, &pq, &cogs, &mut treq, ct, tms, z, x, y, ext, st, ortho, geotiff_opts, auto_etag,
-    )
-    .await
+    let auto_fmt = ext.is_none() && pq.format_param.is_none();
+    if auto_fmt {
+        treq.format = OutputFormat::RawRgba;
+    } else if wants_u16_png(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st) {
+        treq.format = cogzilla_tiler::output::select::u16_png_render_format(Some(&cogs[0]), pq.return_mask);
+    }
+    let custom_lut = resolve_custom_lut(&pq, &cogs[0], &treq.style)?;
+    let cf = pq.parse_color_formula()?;
+    let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
+        .ok_or_else(|| EngineError::BadRequest(format!("unsupported TMS '{tms}'")))?;
+
+    let TileGridPlan { geobox, buffer_px, out_dim, out_bbox } =
+        build_tile_geobox(tms_def, tms, z, x, y, treq.tile_size, pq.buffer)?;
+
+    let mut plan = RenderPlan {
+        style: treq.style.clone(),
+        format: if auto_fmt { TilerOutputFormat::Auto } else { TilerOutputFormat::Raster(treq.format) },
+        resample: treq.resample,
+        unscale: pq.unscale,
+        nodata_override: effective_nodata_override(&cogs, pq.nodata),
+        return_mask: pq.return_mask,
+        buffer_px,
+        custom_colormap: custom_lut,
+        color_formula: cf,
+        ortho,
+    };
+    if auto_fmt
+        && cogs.len() == 1
+        && let Some(out) = cog_reader(engine, &cogs[0])
+            .try_auto_jpeg_passthrough(&geobox, &plan)
+            .await?
+    {
+        return Ok((out.bytes, out.content_type, auto_etag));
+    }
+    if auto_fmt {
+        plan.format = TilerOutputFormat::Raster(treq.format);
+    }
+    let data = render_cogs_with_plan(engine, &cogs, &geobox, &plan).await?;
+    let geotiff_nodata = resolve_geotiff_nodata(&pq, cogs.first().map(Arc::as_ref));
+    let (out_bytes, out_ct) = finalize_image_output_with_nodata(
+        data, ct, treq.format, auto_fmt, out_dim, out_dim, out_bbox, tms_def.epsg,
+        pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(), geotiff_opts,
+    );
+    Ok((out_bytes, out_ct, auto_etag))
 }
 
 async fn handle_cog_stac(engine: &Arc<TileEngine>, pq: &ParsedQuery, raw_query: &str) -> Result<(Bytes, &'static str), EngineError> {

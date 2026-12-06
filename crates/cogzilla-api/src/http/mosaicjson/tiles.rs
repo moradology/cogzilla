@@ -21,7 +21,7 @@ use crate::http::mosaic_composite::{
 use cogzilla_tiler::mosaic::render_ops::MosaicHeaders;
 use crate::http::mosaic_render::{default_raw_band_count, open_first_mosaic_scene_cogs, prepare_mosaic_pq, prepare_mosaic_tile_format, render_mosaic_scenes_styled_with_coverage, scene_data_bands_and_dtype, validate_mosaic_tile_params};
 use crate::http::ogc::{TileRequestParams, build_stats_options, build_tile_request, build_tile_request_for_tms};
-use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
+use crate::http::parsing::parse_tile_path;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache};
 use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
@@ -140,7 +140,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
         Ok(m) => m,
         Err(e) => return to_http_response(engine, Err(e), if_none_match),
     };
-    let (Some(z), Some(x), Some((y, sc, ext))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)) else {
+    let Some((z, x, y, sc, ext)) = parse_tile_path(zs, xs, ys) else {
         return to_http_response(
             engine,
             Err(EngineError::BadRequest(format!("invalid /{}/tiles coordinate path", endpoint.prefix()))),

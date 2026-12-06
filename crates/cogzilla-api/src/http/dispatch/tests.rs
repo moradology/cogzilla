@@ -143,3 +143,48 @@ async fn registered_tile_geotiff_propagates_nodata_tag() {
     let idx = cogzilla_tiler::deps::tiff::parse_cog(&bytes).expect("parse registered tile geotiff");
     assert_eq!(idx.nodata_i64, Some(9_007_199_254_740_993));
 }
+
+#[tokio::test]
+async fn registered_and_url_tiles_share_nodata_ortho_and_vector_rendering() {
+    use crate::http::test_support::{TempTestFile, send_req};
+    use cogzilla_tiler::deps::raster::SampleType;
+
+    let scene = TempTestFile::write_geotiff("registered_parity", 4326, [-180., -85., 180., 85.],
+        1, SampleType::Uint8, &[10., 20., 30., 40.], 2, 2);
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    engine.store.register_local("scene", &scene.path).unwrap();
+
+    let mut baseline = Bytes::new();
+    for (ext, query, status) in [
+        ("png", "rescale=0,50", StatusCode::OK),
+        ("png", "rescale=0,50&nodata=nan", StatusCode::OK),
+        ("png", "rescale=0,50&nodata=10", StatusCode::OK),
+        ("tif", "nodata=10&return_mask=false", StatusCode::OK),
+        ("png", "rpc=true", StatusCode::BAD_REQUEST),
+        ("geojson", "algorithm=contours&algorithm_params=%7B", StatusCode::UNPROCESSABLE_ENTITY),
+        ("geojson", "algorithm=contours&increment=10&dst_crs=epsg:4326", StatusCode::OK),
+    ] {
+        let url = format!("/cog/tiles/0/0/0.{ext}?url={}&{query}", scene.path.display());
+        let registered = format!("/tiles/scene/0/0/0.{ext}?{query}");
+        let (url_status, url_headers, body) = Box::pin(send_req(&engine, Method::GET, &url, &[], Bytes::new())).await;
+        let (reg_status, reg_headers, registered_body) = Box::pin(send_req(&engine, Method::GET, &registered, &[], Bytes::new())).await;
+        assert_eq!((url_status, reg_status), (status, status), "{query}");
+        assert_eq!(url_headers.get("content-type"), reg_headers.get("content-type"));
+        assert_eq!(url_headers.contains_key("etag"), reg_headers.contains_key("etag"), "{query}");
+        if url_headers.contains_key("etag") {
+            for (uri, headers) in [(&url, url_headers), (&registered, reg_headers)] {
+                let etag = headers["etag"].to_str().unwrap();
+                let (status, _, _) = Box::pin(send_req(&engine, Method::GET, uri, &[("if-none-match", etag)], Bytes::new())).await;
+                assert_eq!(status, StatusCode::NOT_MODIFIED, "{uri}");
+            }
+        }
+        assert!(body == registered_body, "{query}");
+        match query {
+            "rescale=0,50" => baseline = body,
+            "rescale=0,50&nodata=nan" => assert!(body == baseline, "NaN on a COG without nodata is a no-op"),
+            "rescale=0,50&nodata=10" => assert!(body != baseline, "the override must mask the pixels with value 10"),
+            "rpc=true" => assert!(String::from_utf8_lossy(&body).contains("no valid RPC coefficients")),
+            _ => {}
+        }
+    }
+}

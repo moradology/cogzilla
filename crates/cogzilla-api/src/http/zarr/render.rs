@@ -26,7 +26,7 @@ use hyper::{Response, header::HeaderValue};
 
 use crate::engine::{EngineError, TileEngine};
 
-use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
+use crate::http::parsing::parse_tile_path;
 use super::metadata::require_tms;
 use super::query::{
     ZarrQuery, open_zarr_reader, open_zarr_reader_for_tile, parse_output_format,
@@ -220,9 +220,7 @@ pub(super) async fn handle_tile(
 ) -> Result<Response<Full<Bytes>>, EngineError> {
     let ZarrTileReq { path, tms_id, zs, xs, ys, raw_query, if_none_match } = *req;
     let tms = require_tms(tms_id)?;
-    let (Some(z), Some(x), Some((y, scale_opt, ext_opt))) =
-        (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys))
-    else {
+    let Some((z, x, y, scale_opt, ext_opt)) = parse_tile_path(zs, xs, ys) else {
         return Err(ZarrError::InvalidSelection {
             detail: format!("invalid tile coordinate z={zs} x={xs} y={ys}"),
         }

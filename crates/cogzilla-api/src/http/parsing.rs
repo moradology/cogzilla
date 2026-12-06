@@ -20,6 +20,13 @@ pub(super) use core_parsing::{
 };
 
 
+pub(super) type ParsedTilePath<'a> = (u8, u32, u32, Option<u32>, Option<&'a str>);
+
+pub(super) fn parse_tile_path<'a>(z: &str, x: &str, y: &'a str) -> Option<ParsedTilePath<'a>> {
+    let (y, scale, ext) = parse_y_scale_ext(y)?;
+    Some((parse_u8_like(z)?, parse_u32_like(x)?, y, scale, ext))
+}
+
 pub(super) fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), core_parsing::QueryParseError> {
     let view = core_parsing::ValidateQueryInput {
         errors: &pq.errors,
