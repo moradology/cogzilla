@@ -273,7 +273,7 @@ impl CompressedRangeCache {
 
         let len = resp.bytes.len();
         if self.max_bytes == 0 || len == 0 || len > self.max_bytes {
-            if self.max_bytes > 0 && len > self.max_bytes {
+            if self.max_bytes > 0 {
                 self.record_recent_epoch(uri, fetch_epoch);
             }
             return;
@@ -791,6 +791,13 @@ mod tests {
             cache.insert_for_fetch(uri, 0, &mk_resp(&[1], Some("v1")), stale);
             assert_eq!(cache.get(uri, 0, 1, None).unwrap().bytes.as_ref(), &[2]);
         }
+
+        // An empty response with a new ETag also fences out older in-flight v1 responses.
+        let mut cache = CompressedRangeCache::new(4);
+        let stale = cache.begin_fetch();
+        cache.insert(uri, 0, &mk_resp(&[], Some("v2")));
+        cache.insert_for_fetch(uri, 0, &mk_resp(&[1], Some("v1")), stale);
+        assert!(cache.get(uri, 0, 1, None).is_none());
     }
 
     #[test]
