@@ -17,7 +17,10 @@ use crate::engine::FreshnessClock;
 use bytes::Bytes;
 #[cfg(target_arch = "wasm32")]
 use cogzilla_tiler::RemoteValidator;
-use cogzilla_tiler::{ByteStore, CogBlockStore, IoError, MaybeSend, RangeResponse, ZarrByteStore};
+use cogzilla_tiler::{
+    ByteStore, CogBlockStore, IoError, MaybeSend, RangeResponse, ZarrByteStore, check_bytes_capped,
+    slice_bytes_range, slice_bytes_suffix,
+};
 
 use crate::coalescer::CoalescerConfig;
 
@@ -31,13 +34,8 @@ pub struct StoreTelemetrySnapshot {
 
 fn slice_local_range(local: &Bytes, offset: u64, len: u64) -> RangeResponse {
     let total = local.len() as u64;
-    let s = usize::try_from(offset).unwrap_or(usize::MAX).min(local.len());
-    let e = usize::try_from(offset.saturating_add(len))
-        .unwrap_or(usize::MAX)
-        .min(local.len());
-    let slice = if s < e { local.slice(s..e) } else { Bytes::new() };
     RangeResponse {
-        bytes: slice,
+        bytes: slice_bytes_range(local, offset, len),
         etag: None,
         last_modified: None,
         total_size: Some(total),
@@ -46,25 +44,12 @@ fn slice_local_range(local: &Bytes, offset: u64, len: u64) -> RangeResponse {
 
 fn slice_local_suffix(local: &Bytes, suffix_len: u64) -> RangeResponse {
     let total = local.len() as u64;
-    let n = usize::try_from(suffix_len)
-        .unwrap_or(usize::MAX)
-        .min(local.len());
     RangeResponse {
-        bytes: local.slice(local.len() - n..),
+        bytes: slice_bytes_suffix(local, suffix_len),
         etag: None,
         last_modified: None,
         total_size: Some(total),
     }
-}
-
-fn check_local_capped(local: Bytes, max_bytes: usize) -> Result<Bytes, IoError> {
-    if local.len() > max_bytes {
-        return Err(IoError::ResponseTooLarge {
-            limit: max_bytes,
-            actual: Some(local.len() as u64),
-        });
-    }
-    Ok(local)
 }
 
 const MAX_RELOAD_PREFIXES: usize = 64;
@@ -900,7 +885,7 @@ mod imp {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return Ok(indexed
                         .into_iter()
-                        .map(|r| slice_local_range(&local, r.offset, u64::from(r.len)).bytes)
+                        .map(|r| slice_bytes_range(&local, r.offset, u64::from(r.len)))
                         .collect());
                 }
                 let cfg = store.backend.coalescer.config();
@@ -1067,7 +1052,7 @@ mod imp {
             let uri_owned = uri.to_string();
             async move {
                 if let Some(local) = store.lookup_local(&uri_owned) {
-                    return check_local_capped(local, max_bytes);
+                    return check_bytes_capped(local, max_bytes);
                 }
                 if let Some(blob) = store.lookup_local_blob(&uri_owned) {
                     let total = blob.size().max(0.0) as u64;
@@ -1306,7 +1291,7 @@ mod imp {
             let uri_owned = uri.to_string();
             async move {
                 if let Some(local) = store.lookup_local(&uri_owned) {
-                    return check_local_capped(local, max_bytes);
+                    return check_bytes_capped(local, max_bytes);
                 }
                 let fut = store.backend.inner.get_bytes_capped(&uri_owned, max_bytes);
                 store
