@@ -151,7 +151,7 @@ async fn process_zone_batch_evaluates_multiple_features_and_rejects_bad_srid() {
             id: Some(ZoneValue::Int(1)),
             properties: props.clone(),
             geometry: square_poly(-9.8, 40.2, -9.2, 40.8),
-            srid: None,
+            srid: Some(3857),
         },
         ZoneFeature {
             id: Some(ZoneValue::Int(2)),
@@ -166,7 +166,13 @@ async fn process_zone_batch_evaluates_multiple_features_and_rejects_bad_srid() {
             vec!["mem://a.tif".to_string()],
         ))
     });
-    let (records, assets) = process_zone_batch(batch, None, true, 2, &compute).await.unwrap();
+    let wgs84 = CrsModel::from_epsg(4326).unwrap();
+    let (effective_crs, _) =
+        resolve_zone_crs_and_bbox(Some(&wgs84), None, SpatialFilter::Unrestricted, None).unwrap();
+    let (records, assets) = process_zone_batch(batch, effective_crs.as_ref(), true, 2, &compute)
+        .await
+        .unwrap();
+    assert!((records[0].statistics["width"].as_f64().unwrap() - 0.6).abs() < 1e-9);
     assert_eq!(records.len(), 2);
     assert_eq!(records[0].id, serde_json::json!(1));
     assert_eq!(records[1].id, serde_json::json!(2));

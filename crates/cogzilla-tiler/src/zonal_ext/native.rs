@@ -500,14 +500,13 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         .or(primary.index.nodata_f64)
         .or_else(|| primary.index.nodata.map(f64::from))
         .unwrap_or(0.0) as f32;
-    let mut fold_step: Option<FoldStep<f32>> = Some(FoldStep::Continue(OpenFold::new(
+    let mut fold_step = FoldStep::Continue(OpenFold::new(
         Fold::<f32>::try_new(method, nb, win.n_px, quality_expr)
             .map_err(catalog_err_to_tiler)?
             .absent_as(absent),
         ifd.sample_type,
         DtypeRule::of(ifd.sample_type),
-    )));
-    let mut taken = 0usize;
+    ));
     let mut used_assets: Vec<String> = Vec::new();
     let mut scene_buf = vec![f32::NAN; scene_samples];
 
@@ -524,17 +523,17 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         }
         let scene_rule = DtypeRule::of(asset_ifd.sample_type);
         let scene_integer = !unscale && scene_rule.is_all_integer();
-        taken += 1;
-        Fold::<f32>::check_held_limit(method, taken, nb, win.n_px, max_fold_bytes, "max_size or band count")
+        let scene_count = used_assets.len() + 1;
+        Fold::<f32>::check_held_limit(method, scene_count, nb, win.n_px, max_fold_bytes, "max_size or band count")
             .map_err(catalog_err_to_tiler)?;
-        if taken > 1 {
+        if scene_count > 1 {
             resize_lease_checked(
                 &ctx.working_mem,
                 &mut work_lease,
                 WorkingMemorySite::NativeZonal,
                 estimate_mosaic_fold_working_bytes(
                     method,
-                    taken,
+                    scene_count,
                     nb,
                     &win,
                     max_asset_tile_bytes,
@@ -567,20 +566,18 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
                 dst_plane,
             )?;
         }
-        let Some(FoldStep::Continue(open)) = fold_step.take() else {
+        let FoldStep::Continue(open) = fold_step else {
             break;
         };
-        let next_step = open.push_scene(scene_buf.iter().copied(), scene_rule, scene_integer);
-        let done = next_step.is_done();
-        fold_step = Some(next_step);
+        fold_step = open.push_scene(scene_buf.iter().copied(), scene_rule, scene_integer);
         used_assets.push(url.clone());
-        if done {
+        if fold_step.is_done() {
             break;
         }
     }
 
     let (out_nb, combined): (usize, Vec<f32>) =
-        match fold_step.and_then(|s| s.into_closed().into_parts().0.finish()) {
+        match fold_step.into_closed().into_parts().0.finish() {
             Some(Selected { bands, values }) => (bands, values),
             None => return Ok(Some((empty_result(), used_assets))),
         };
