@@ -17,7 +17,7 @@ use super::kerchunk_parquet::ParquetRefsRevalidator;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use super::store_adapter::local_path_stamp;
 use super::store_adapter::{
-    ByteStoreZarrAdapter, ParquetRefInnerAdapter, ZarrByteStore, map_io_err,
+    ByteStoreZarrAdapter, ZarrByteStore, map_io_err,
 };
 
 type OpenedHierarchy = (
@@ -299,7 +299,7 @@ async fn maybe_upgrade_kerchunk_parquet<S: ZarrByteStore>(
         && let Some(zmeta_bytes) = store.get(".zmetadata").await?
         && super::kerchunk_parquet::is_kerchunk_parquet_store(manifest_uri, &zmeta_bytes)
     {
-        let inner = ParquetRefInnerAdapter(store.clone());
+        let inner = store.uncached_ranges();
         let validator: Arc<dyn super::kerchunk_parquet::ParquetKeyValidator> =
             Arc::new(inner.clone());
         let pstore = Arc::new(

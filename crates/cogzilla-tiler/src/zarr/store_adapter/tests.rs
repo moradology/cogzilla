@@ -1576,7 +1576,7 @@ async fn parquet_inner_adapter_forwards_range_validator_and_virtual_preflight_de
         Err(ZarrError::Forbidden(_))
     ));
 
-    let parq_inner = ParquetRefInnerAdapter(virtual_adapter);
+    let parq_inner = virtual_adapter.uncached_ranges();
     let (bytes, validator) = parq_inner
         .get_range_with_validator("c/0/0", 2, 6)
         .await
