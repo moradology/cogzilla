@@ -1,113 +1,18 @@
-//! Thin `POST /stac/statistics` and `zones_url` zonal statistics handler delegating to [`cogzilla_tiler::stac`].
-
-use super::StacRouteMode;
-use crate::http::format::default_band_count;
-use crate::http::stac::helpers::{compute_epochs_wgs84_bounds, resolve_stac_epochs_for_render, resolve_stac_multi_epoch_raw, resolve_stac_poly};
-use crate::stac::{EpochFootprintMode, StacRasterAsset};
-use cogzilla_tiler::deps::kernel::ExprProgram;
+use super::{StacRouteMode, stats_input};
 use crate::engine::{EngineError, TileEngine};
-use crate::http::band_request::{apply_unscale_cogs, build_render_style};
-use crate::http::ogc::{build_stats_options, build_stats_options_with_bands, compile_stats_parts, reads_type};
 use crate::http::query::ParsedQuery;
-use cogzilla_tiler::stac::tile_helpers::expression_parts;
-use super::helpers::{expand_stac_asset_bidx, stac_entry_options, stac_stats_band_math};
-use crate::stac::{StacItem, StacSource};
-use crate::stats::PolygonMask;
+use crate::stac::StacSource;
+use cogzilla_tiler::stac::statistics::StatsRoute;
 use hyper::{Method, Request};
 use std::sync::Arc;
-use cogzilla_tiler::stac::route_ops::{
-    describe_multi_epoch_expr_parts, eval_stac_post_polygon_stats_native,
-};
-use cogzilla_tiler::stac::server_helpers::check_stats_algorithm;
-use cogzilla_tiler::stac::tile_helpers::union_assets_wgs84_bounds;
-
-
-struct PostStatsState {
-    pq: ParsedQuery, items: Vec<Arc<StacItem>>, names: Vec<String>, assets: Vec<StacRasterAsset>,
-    cogs_opt: Option<Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>>, slots: Option<Vec<u16>>,
-    slot_epochs: Vec<usize>, referenced_epochs: Vec<usize>, footprint_mode: EpochFootprintMode,
-    post_expr_progs: Option<Vec<(String, ExprProgram)>>, post_hist: Option<cogzilla_tiler::deps::zonal::HistDtype>,
-    is_dem_alg: bool, entry_opts: Vec<(Option<String>, Option<Vec<u16>>)>,
-}
-
-fn cogs_if_all_cog(assets: &[StacRasterAsset]) -> Option<Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>> {
-    assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)))
-        .then(|| assets.iter().filter_map(|a| a.as_cog().cloned()).collect())
-}
-
-fn alg_stats_progs(pq: &ParsedQuery, assets: &[StacRasterAsset]) -> Result<Option<Vec<(String, ExprProgram)>>, EngineError> {
-    let db = default_band_count(assets);
-    Ok(build_stats_options_with_bands(pq, true, db, Some(reads_type(assets)))?.expressions)
-}
-
-async fn prepare_post_stats(
-    engine: &TileEngine, stac_source: StacSource, route_mode: StacRouteMode<'_>, pq: ParsedQuery,
-) -> Result<PostStatsState, EngineError> {
-    let (_, is_dem_alg) = check_stats_algorithm(pq.algorithm.as_deref(), false)?;
-    if matches!(&stac_source, StacSource::Urls(urls) if urls.len() > 1) {
-        let mut pq_stac = pq;
-        if pq_stac.expr_raw.is_none() && pq_stac.algorithm.is_none() && pq_stac.asset_exprs.is_empty() {
-            let multi = resolve_stac_multi_epoch_raw(engine, &stac_source, &pq_stac, None, pq_stac.nodata, true).await?;
-            let entry_opts = multi.selection_opts();
-            let slot_epochs = multi.slot_epochs();
-            let assets = multi.resolved.as_polymorphic();
-            let cogs_opt = cogs_if_all_cog(&assets);
-            return Ok(PostStatsState {
-                pq: pq_stac, items: multi.items, names: multi.plan.qualified_names, assets, cogs_opt,
-                slots: None, slot_epochs, referenced_epochs: multi.plan.referenced_epochs,
-                footprint_mode: multi.plan.footprint_mode, post_expr_progs: None, post_hist: None,
-                is_dem_alg: false, entry_opts,
-            });
-        }
-        let r = resolve_stac_epochs_for_render(engine, &stac_source, &mut pq_stac, route_mode, true).await?;
-        let stack_names = r.slot_descriptions.as_deref().unwrap_or(&[]);
-        let mut post_hist = None;
-        let post_expr_progs = if let Some(ref rw) = r.rewritten_expr {
-            let (compiled, hist) = compile_stats_parts(&pq_stac, describe_multi_epoch_expr_parts(rw, stack_names), Some(reads_type(&r.assets)))?;
-            post_hist = hist;
-            Some(compiled)
-        } else if pq_stac.algorithm.is_some() && !is_dem_alg {
-            alg_stats_progs(&pq_stac, &r.assets)?
-        } else { None };
-        let cogs_opt = cogs_if_all_cog(&r.assets);
-        return Ok(PostStatsState {
-            pq: pq_stac, items: r.items, names: r.names, assets: r.assets, cogs_opt, slots: r.slot_bands,
-            slot_epochs: r.slot_epochs, referenced_epochs: r.referenced_epochs, footprint_mode: r.footprint_mode,
-            post_expr_progs, post_hist, is_dem_alg, entry_opts: r.selection_opts,
-        });
-    }
-
-    let item = stac_source.load(engine).await?;
-    let (names, resolved, rewritten_expr) = resolve_stac_poly(engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
-    let assets = resolved.as_polymorphic();
-    let mut post_hist = None;
-    let (assets, slots, math) = if is_dem_alg { (assets, None, None) } else {
-        stac_stats_band_math(&pq, &names, assets, rewritten_expr.clone(), !route_mode.is_pgstac_item())?
-    };
-    let post_expr_progs = if let Some((compiled, hist)) = math {
-        post_hist = hist; Some(compiled)
-    } else if rewritten_expr.is_some() && is_dem_alg {
-        let parts = expression_parts(rewritten_expr.as_deref().unwrap_or_default()).map(|p| (p.to_string(), p.to_string())).collect();
-        let (compiled, hist) = compile_stats_parts(&pq, parts, Some(reads_type(&assets)))?;
-        post_hist = hist; Some(compiled)
-    } else if pq.algorithm.is_some() && !is_dem_alg {
-        alg_stats_progs(&pq, &assets)?
-    } else { None };
-    let (assets, pq, slots) = if is_dem_alg && (pq.expr_raw.is_some() || !pq.asset_exprs.is_empty()) {
-        let mut pq_dem = pq.clone();
-        let (assets, slots) = expand_stac_asset_bidx(&mut pq_dem, &names, assets, rewritten_expr, !route_mode.is_pgstac_item())?;
-        (assets, pq_dem, slots)
-    } else { (assets, pq, slots) };
-    let (cogs_opt, entry_opts, slot_epochs) = (cogs_if_all_cog(&assets), stac_entry_options(&pq, &names), vec![1usize; assets.len()]);
-    Ok(PostStatsState {
-        pq, items: vec![item], names, assets, cogs_opt, slots, slot_epochs,
-        referenced_epochs: vec![1], footprint_mode: EpochFootprintMode::Union,
-        post_expr_progs, post_hist, is_dem_alg, entry_opts,
-    })
-}
 
 pub(super) async fn handle_post_statistics<B>(
-    engine: &Arc<TileEngine>, method: &Method, stac_source: StacSource, route_mode: StacRouteMode<'_>, pq: ParsedQuery, req: Request<B>,
+    engine: &Arc<TileEngine>,
+    method: &Method,
+    stac_source: StacSource,
+    route_mode: StacRouteMode<'_>,
+    pq: ParsedQuery,
+    req: Request<B>,
 ) -> Result<super::Resp, EngineError>
 where
     B: hyper::body::Body,
@@ -115,51 +20,24 @@ where
 {
     let (ndjson, body_bytes) = crate::http::statistics::prepare_statistics_request(method, &pq, req).await?;
 
-    let st = prepare_post_stats(engine, stac_source, route_mode, pq).await?;
-    let mut stats_opts_post = build_stats_options(&st.pq, false)?;
-    if st.post_hist.is_some() { stats_opts_post.hist_dtype = st.post_hist; }
-    let ds_bounds = if st.items.len() > 1 {
-        compute_epochs_wgs84_bounds(engine, &st.items, Some((&st.assets, &st.slot_epochs, &st.referenced_epochs, st.footprint_mode)), &st.pq).await.ok()
-    } else {
-        st.items[0].bbox.or_else(|| union_assets_wgs84_bounds(&engine.tiler, &st.assets))
-    };
-
-    let (eng_stac, pq_stac, ortho_outer) = (Arc::clone(engine), st.pq.clone(), st.pq.ortho_options());
-    let compute_stac_merged_stats = Arc::new(move |mask: Arc<PolygonMask>, poly_bbox: [f64; 4]| {
-        let (cogs_opt_c, assets_c, names_c) = (st.cogs_opt.clone(), st.assets.clone(), st.names.clone());
-        let (eng, pq_c, stats_opts) = (Arc::clone(&eng_stac), pq_stac.clone(), stats_opts_post.clone());
-        let (expr_progs_c, slots) = (st.post_expr_progs.clone(), st.slots.clone());
-        let (ortho_c, entry_opts_c, is_dem_alg) = (ortho_outer.clone(), st.entry_opts.clone(), st.is_dem_alg);
-        async move {
-            let (post_slots, dem_slots) = if is_dem_alg { (None, slots.as_deref()) } else { (slots.as_deref(), None) };
-            let dem_bands = if is_dem_alg {
-                let db = if assets_c.len() > 1 { assets_c.len() as u16 } else { assets_c[0].band_count() };
-                let mut bands = build_render_style(&pq_c, db, assets_c[0].sample_type())?;
-                if pq_c.unscale { apply_unscale_cogs(&mut bands, &assets_c, dem_slots); }
-                Some(bands)
-            } else { None };
-            let stats = eval_stac_post_polygon_stats_native(
-                &eng.tiler, &assets_c, cogs_opt_c.as_deref(), &names_c, &entry_opts_c, post_slots,
-                dem_slots, expr_progs_c, dem_bands.as_ref(), pq_c.algorithm.as_deref().unwrap_or("algorithm"),
-                mask, poly_bbox, pq_c.dst_crs.as_ref().map(|(c, _)| c), pq_c.coord_crs.as_ref(),
-                pq_c.max_size, pq_c.width, pq_c.height, pq_c.resample, pq_c.nodata, pq_c.unscale,
-                pq_c.area_weighted, pq_c.asset_as_band, &pq_c.bidx, &stats_opts, &ortho_c,
-                |b| apply_unscale_cogs(b, &assets_c, post_slots),
-            ).await?;
-            Ok((stats, Vec::new()))
-        }
-    });
-
+    let plan = Arc::new(stats_input::resolve(engine, stac_source, route_mode, pq, StatsRoute::Polygon).await?);
+    let compute_plan = Arc::clone(&plan);
+    let pq = plan.query();
+    let tiler = Arc::clone(&engine.tiler);
     crate::http::statistics::dispatch_zones_or_geojson_stats(
         engine,
-        &st.pq,
+        pq,
         &body_bytes,
-        st.pq.coord_crs.as_ref(),
-        ds_bounds,
+        pq.coord_crs.as_ref(),
+        plan.bounds,
         ndjson,
         false,
         None,
-        compute_stac_merged_stats,
+        Arc::new(move |mask, bbox| {
+            let plan = Arc::clone(&compute_plan);
+            let tiler = Arc::clone(&tiler);
+            async move { Ok((plan.evaluate(&tiler, mask, bbox).await?, Vec::new())) }
+        }),
     )
     .await
 }

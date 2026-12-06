@@ -411,6 +411,7 @@ fn stac_slots_consume_reordered_duplicates_and_apply_named_band_defaults() {
 
 #[test]
 fn expand_stac_asset_bidx_and_stats_band_math_work() {
+    use cogzilla_tiler::stac::statistics::StatsQuery;
     use crate::http::query::parse_query;
     use cogzilla_tiler::deps::raster::SampleType;
     let mut pq_single = parse_query(Some("asset_bidx=visual|1,2"));
@@ -443,14 +444,13 @@ fn expand_stac_asset_bidx_and_stats_band_math_work() {
         MockAsset { bands: 1, sample_type: SampleType::Uint16 },
     ];
     let (out_cogs, slots, compiled) =
-        stac_stats_band_math(&pq_plain, &names, cogs.clone(), None, true).unwrap();
+        pq_plain.band_math(&names, cogs.clone(), None, true).unwrap();
     assert_eq!(out_cogs.len(), 2);
     assert!(slots.is_none());
     assert!(compiled.is_none());
 
     let pq_expr = parse_query(Some("expression=(nir-red)/(nir+red)"));
-    let (out_cogs2, slots2, compiled2) = stac_stats_band_math(
-        &pq_expr,
+    let (out_cogs2, slots2, compiled2) = pq_expr.band_math(
         &names,
         cogs,
         Some("(b2-b1)/(b2+b1)".into()),

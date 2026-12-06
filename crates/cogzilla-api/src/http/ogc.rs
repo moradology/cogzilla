@@ -418,7 +418,7 @@ pub(super) fn build_tile_request_for_tms(
     Ok((treq, ct))
 }
 
-fn stats_inputs(pq: &ParsedQuery) -> core_stats_opts::StatsInputs<'_> {
+pub(super) fn stats_inputs(pq: &ParsedQuery) -> core_stats_opts::StatsInputs<'_> {
     use crate::http::query::HistogramBinsSpec;
     let (histogram_bins, histogram_edges) = match &pq.histogram_bins {
         Some(HistogramBinsSpec::Count(n)) => (Some(*n), None),
@@ -447,6 +447,7 @@ fn stats_inputs(pq: &ParsedQuery) -> core_stats_opts::StatsInputs<'_> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn compile_stats_parts(
     pq: &ParsedQuery,
     parts: Vec<(String, String)>,

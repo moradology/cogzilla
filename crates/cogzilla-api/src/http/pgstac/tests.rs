@@ -11,7 +11,7 @@ use crate::http::pgstac::stats::stats_options;
 use crate::http::pgstac::validation::{check_mosaic_query, normalized_index_as_band_math, parse_assets, parse_limits, parse_zxy, part_grid, part_size_from_query, planes_read_all, point_coords, renderer_assets, tileset_format_error, wants_planes};
 use crate::http::query::QueryDialect;
 use super::*;
-use crate::http::format::item_stack_names;
+use cogzilla_tiler::output::select::item_stack_names;
 use cogzilla_tiler::zonal_grid as zonal;
 use crate::pgstac_http::query_params::request_expression;
 use crate::pgstac_http::search_meta::{encoded_query, quote_plus};
