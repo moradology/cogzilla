@@ -299,11 +299,14 @@ mod browser_bindings {
             let cfg = cell.borrow().ctx.store.coalescer_config();
             let rc_bytes = cell.borrow().ctx.store.compressed_range_cache_bytes();
             let budget = cell.borrow().block_cache_bytes();
+            let latest_ttl = cell.borrow().zarr_latest_ttl();
             cell.borrow().clear_caches();
             let store = crate::WasmByteStore::new();
             store.set_coalescer_config(cfg);
             store.set_compressed_range_cache_bytes(rc_bytes);
-            *cell.borrow_mut() = Rc::new(WasmEngine::with_block_cache_bytes(store, budget));
+            *cell.borrow_mut() = Rc::new(
+                WasmEngine::with_block_cache_bytes(store, budget).with_zarr_latest_ttl(latest_ttl),
+            );
         });
     }
 
