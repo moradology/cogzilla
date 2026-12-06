@@ -390,7 +390,7 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
             ],
         },
     ];
-    let (selected, used, orig_parts) = composite_windows_raster(
+    let comp = composite_windows_raster(
         &tiler,
         &windows,
         &TemporalRasterParams {
@@ -417,13 +417,14 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
     .await
     .expect("multi-epoch composite");
 
-    assert_eq!(selected.bands, 2);
-    assert_eq!(selected.values.len(), 2 * 16);
-    assert!(selected.values[..16].iter().all(|&v| (v - 30.0).abs() < 1e-3));
-    assert!(selected.values[16..].iter().all(|&v| (v - 70.0).abs() < 1e-3));
+    assert_eq!(comp.selected.bands, 2);
+    assert_eq!(comp.selected.values.len(), 2 * 16);
+    assert!(comp.selected.values[..16].iter().all(|&v| (v - 30.0).abs() < 1e-3));
+    assert!(comp.selected.values[16..].iter().all(|&v| (v - 70.0).abs() < 1e-3));
     // Selection::First on window 2 stopped after "c"
-    assert_eq!(used, vec!["t1:a", "t1:b", "t2:c"]);
-    assert_eq!(orig_parts, vec!["t2_b1 - t1_b1", "t1_b1 + t2_b1"]);
+    assert_eq!(comp.used_assets, vec!["t1:a", "t1:b", "t2:c"]);
+    assert!(comp.failed_assets.is_empty());
+    assert_eq!(comp.expr_descs, vec!["t2_b1 - t1_b1", "t1_b1 + t2_b1"]);
 
     // Missing second window fills t2 with NaN while preserving t1
     let windows_partial = [
@@ -451,7 +452,7 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
         poly_mask: None,
         max_scenes_per_tile: 10,
     };
-    let (partial, used_partial, _) = composite_windows_raster(
+    let partial_comp = composite_windows_raster(
         &tiler,
         &windows_partial,
         &partial_params,
@@ -460,10 +461,10 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
     )
     .await
     .expect("partial window composite");
-    assert_eq!(partial.bands, 2);
-    assert!(partial.values[..4].iter().all(|&v| (v - 10.0).abs() < 1e-3));
-    assert!(partial.values[4..].iter().all(|v| v.is_nan()));
-    assert_eq!(used_partial, vec!["t1:a"]);
+    assert_eq!(partial_comp.selected.bands, 2);
+    assert!(partial_comp.selected.values[..4].iter().all(|&v| (v - 10.0).abs() < 1e-3));
+    assert!(partial_comp.selected.values[4..].iter().all(|v| v.is_nan()));
+    assert_eq!(partial_comp.used_assets, vec!["t1:a"]);
 
     // Mixed [Uint8(2), Float32(3.0)] Mean must downgrade integer mode to float in BOTH orders.
     let mixed_params = TemporalRasterParams { expr_raw: "t1_b1", ..partial_params };
@@ -472,12 +473,34 @@ async fn composite_windows_raster_multi_epoch_selection_and_missing_window() {
         vec![("flt".into(), vec![uri_flt.into()]), ("int".into(), vec![uri_int.into()])],
     ] {
         let win = [TemporalWindowScenes { selection: Selection::Mean, scenes }];
-        let (sel, _, _) =
+        let comp =
             composite_windows_raster(&tiler, &win, &mixed_params, noop_unscale, whole_integer)
                 .await
                 .unwrap();
-        assert!(sel.values.iter().all(|&v| (v - 2.5).abs() < 1e-5));
+        assert!(comp.selected.values.iter().all(|&v| (v - 2.5).abs() < 1e-5));
     }
+
+    // Unreadable scene is skipped and recorded in `failed_assets` when another scene succeeds.
+    let missing_uri = "mem://bitemp_missing.tif";
+    let resilient_win = [TemporalWindowScenes {
+        selection: Selection::First,
+        scenes: vec![
+            ("bad".into(), vec![missing_uri.into()]),
+            ("ok".into(), vec![uri_t1_a.into()]),
+        ],
+    }];
+    let resilient = composite_windows_raster(
+        &tiler,
+        &resilient_win,
+        &mixed_params,
+        noop_unscale,
+        whole_integer,
+    )
+    .await
+    .expect("skippable open error should not abort temporal window");
+    assert!(resilient.selected.values.iter().all(|&v| (v - 10.0).abs() < 1e-3));
+    assert_eq!(resilient.used_assets, vec!["t1:ok"]);
+    assert_eq!(resilient.failed_assets, vec![format!("t1:{missing_uri}")]);
 }
 
 #[tokio::test]
