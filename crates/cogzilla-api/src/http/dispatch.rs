@@ -799,7 +799,9 @@ where
     #[cfg(feature = "pgstac")]
     let item_preview_holder: Option<String>;
     #[cfg(feature = "pgstac")]
-    let (req, segs, pgstac_item, pgstac_item_extent, stac_prefix) =
+    let item_prefix: String;
+    #[cfg(feature = "pgstac")]
+    let (req, segs, pgstac_item, pgstac_item_extent, route_mode) =
         match resolve_pgstac_item_route(req_ctx, &method, &segs, &mut pq, req).await {
             PgStacItemOutcome::Done(mut resp) => {
                 if host_and_prefix.is_some() {
@@ -812,7 +814,7 @@ where
                 segs,
                 None,
                 None,
-                std::borrow::Cow::Borrowed("stac"),
+                stac::StacRouteMode::Stac,
             ),
             PgStacItemOutcome::RewriteToStac { req, item, extent, stac_prefix: prefix, item_preview } => {
                 item_preview_holder = item_preview;
@@ -821,19 +823,19 @@ where
                     Some(preview) => as_stac.push(preview.as_str()),
                     None => as_stac.extend_from_slice(&segs[4..]),
                 }
-                (req, as_stac, Some(item), extent, std::borrow::Cow::Owned(prefix))
+                item_prefix = prefix;
+                (req, as_stac, Some(item), extent, stac::StacRouteMode::PgstacItem(&item_prefix))
             }
         };
     #[cfg(not(feature = "pgstac"))]
-    let (pgstac_item, stac_prefix): (Option<Arc<StacItem>>, std::borrow::Cow<'_, str>) =
-        (None, std::borrow::Cow::Borrowed("stac"));
+    let (pgstac_item, route_mode) = (None::<Arc<StacItem>>, stac::StacRouteMode::Stac);
 
     if let Some(resp) = validate_request_query(&segs, &pq, req_dialect, pgstac_item.is_some()) {
         return Ok(resp);
     }
 
     let stac_ctx = stac::StacContext {
-        prefix: stac_prefix.as_ref(),
+        route_mode,
         pgstac_item,
         #[cfg(feature = "pgstac")]
         pgstac_item_extent,

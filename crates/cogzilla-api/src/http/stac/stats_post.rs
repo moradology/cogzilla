@@ -1,5 +1,7 @@
 //! Thin `POST /stac/statistics` and `zones_url` zonal statistics handler delegating to [`cogzilla_tiler::stac`].
 
+use super::StacRouteMode;
+use crate::http::format::default_band_count;
 use crate::http::stac::helpers::{compute_epochs_wgs84_bounds, resolve_stac_epochs_for_render, resolve_stac_multi_epoch_raw, resolve_stac_poly};
 use crate::stac::{EpochFootprintMode, StacRasterAsset};
 use cogzilla_tiler::deps::kernel::ExprProgram;
@@ -34,12 +36,12 @@ fn cogs_if_all_cog(assets: &[StacRasterAsset]) -> Option<Vec<Arc<cogzilla_tiler:
 }
 
 fn alg_stats_progs(pq: &ParsedQuery, assets: &[StacRasterAsset]) -> Result<Option<Vec<(String, ExprProgram)>>, EngineError> {
-    let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
+    let db = default_band_count(assets);
     Ok(build_stats_options_with_bands(pq, true, db, Some(reads_type(assets)))?.expressions)
 }
 
 async fn prepare_post_stats(
-    engine: &TileEngine, stac_source: StacSource, stac_prefix: &str, pq: ParsedQuery,
+    engine: &TileEngine, stac_source: StacSource, route_mode: StacRouteMode<'_>, pq: ParsedQuery,
 ) -> Result<PostStatsState, EngineError> {
     let (_, is_dem_alg) = check_stats_algorithm(pq.algorithm.as_deref(), false)?;
     if matches!(&stac_source, StacSource::Urls(urls) if urls.len() > 1) {
@@ -57,7 +59,7 @@ async fn prepare_post_stats(
                 is_dem_alg: false, entry_opts,
             });
         }
-        let r = resolve_stac_epochs_for_render(engine, &stac_source, &mut pq_stac, stac_prefix, true).await?;
+        let r = resolve_stac_epochs_for_render(engine, &stac_source, &mut pq_stac, route_mode, true).await?;
         let stack_names = r.slot_descriptions.as_deref().unwrap_or(&[]);
         let mut post_hist = None;
         let post_expr_progs = if let Some(ref rw) = r.rewritten_expr {
@@ -80,7 +82,7 @@ async fn prepare_post_stats(
     let assets = resolved.as_polymorphic();
     let mut post_hist = None;
     let (assets, slots, math) = if is_dem_alg { (assets, None, None) } else {
-        stac_stats_band_math(&pq, &names, assets, rewritten_expr.clone(), stac_prefix == "stac")?
+        stac_stats_band_math(&pq, &names, assets, rewritten_expr.clone(), !route_mode.is_pgstac_item())?
     };
     let post_expr_progs = if let Some((compiled, hist)) = math {
         post_hist = hist; Some(compiled)
@@ -93,7 +95,7 @@ async fn prepare_post_stats(
     } else { None };
     let (assets, pq, slots) = if is_dem_alg && (pq.expr_raw.is_some() || !pq.asset_exprs.is_empty()) {
         let mut pq_dem = pq.clone();
-        let (assets, slots) = expand_stac_asset_bidx(&mut pq_dem, &names, assets, rewritten_expr, stac_prefix == "stac")?;
+        let (assets, slots) = expand_stac_asset_bidx(&mut pq_dem, &names, assets, rewritten_expr, !route_mode.is_pgstac_item())?;
         (assets, pq_dem, slots)
     } else { (assets, pq, slots) };
     let (cogs_opt, entry_opts, slot_epochs) = (cogs_if_all_cog(&assets), stac_entry_options(&pq, &names), vec![1usize; assets.len()]);
@@ -105,7 +107,7 @@ async fn prepare_post_stats(
 }
 
 pub(super) async fn handle_post_statistics<B>(
-    engine: &Arc<TileEngine>, method: &Method, stac_source: StacSource, stac_prefix: &str, pq: ParsedQuery, req: Request<B>,
+    engine: &Arc<TileEngine>, method: &Method, stac_source: StacSource, route_mode: StacRouteMode<'_>, pq: ParsedQuery, req: Request<B>,
 ) -> Result<super::Resp, EngineError>
 where
     B: hyper::body::Body,
@@ -113,7 +115,7 @@ where
 {
     let (ndjson, body_bytes) = crate::http::statistics::prepare_statistics_request(method, &pq, req).await?;
 
-    let st = prepare_post_stats(engine, stac_source, stac_prefix, pq).await?;
+    let st = prepare_post_stats(engine, stac_source, route_mode, pq).await?;
     let mut stats_opts_post = build_stats_options(&st.pq, false)?;
     if st.post_hist.is_some() { stats_opts_post.hist_dtype = st.post_hist; }
     let ds_bounds = if st.items.len() > 1 {

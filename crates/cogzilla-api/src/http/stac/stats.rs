@@ -1,5 +1,6 @@
 //! Thin `/stac/asset_statistics` and `GET /stac/statistics` handlers delegating to [`cogzilla_tiler::stac`].
 
+use super::StacRouteMode;
 use crate::http::stac::helpers::{compute_epochs_wgs84_bounds, resolve_stac_epochs_for_render, resolve_stac_epochs_raw, resolve_stac_multi_epoch_raw, resolve_stac_poly, target_grid_asset};
 use crate::stac::ResolvedAssets;
 #[cfg(feature = "pgstac")]
@@ -8,7 +9,7 @@ use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::OutputFormat;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::band_request::{apply_unscale_cogs, build_render_style};
-use crate::http::format::widest_sample_type;
+use crate::http::format::{default_band_count, widest_sample_type};
 use crate::http::ogc::{build_stats_options, build_stats_options_with_bands, compile_stats_parts, reads_type};
 use crate::http::query::ParsedQuery;
 use super::helpers::{expand_stac_asset_bidx, stac_asset_selected_bands, stac_entry_options, stac_stats_band_math};
@@ -45,28 +46,28 @@ pub(super) async fn handle_asset_statistics(
 }
 
 pub(super) async fn handle_get_statistics(
-    engine: &Arc<TileEngine>, stac_source: StacSource, stac_prefix: &str, pq: ParsedQuery,
+    engine: &Arc<TileEngine>, stac_source: StacSource, route_mode: StacRouteMode<'_>, pq: ParsedQuery,
 ) -> Result<(Bytes, &'static str), EngineError> {
     if matches!(&stac_source, StacSource::Urls(urls) if urls.len() > 1) {
-        return handle_get_statistics_multi_epoch(engine, &stac_source, stac_prefix, pq).await;
+        return handle_get_statistics_multi_epoch(engine, &stac_source, route_mode, pq).await;
     }
     let (ortho_def, item) = (cogzilla_tiler::ortho::OrthoOptions::default(), stac_source.load(engine).await?);
     let (names, resolved, rewritten_expr) = resolve_stac_poly(engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
     let (all_cog, assets) = (matches!(resolved, ResolvedAssets::AllCog(_)), resolved.as_polymorphic());
-    let rewritten_expr = if stac_prefix != "stac" { pq.expr_raw.clone() } else { rewritten_expr };
+    let rewritten_expr = if route_mode.is_pgstac_item() { pq.expr_raw.clone() } else { rewritten_expr };
     #[cfg(feature = "pgstac")]
-    if stac_prefix != "stac" && let Some(expression) = pq.expr_raw.as_deref() { pgstac::check_item_band_math_names(expression)?; }
+    if route_mode.is_pgstac_item() && let Some(expression) = pq.expr_raw.as_deref() { pgstac::check_item_band_math_names(expression)?; }
 
     let (is_dem_alg, is_spatial_alg) = check_stats_algorithm(pq.algorithm.as_deref(), true)?;
     if if all_cog { is_spatial_alg } else { is_dem_alg } {
         let mut pq_dem = pq.clone();
         let (assets, dem_slots) = if !all_cog || (is_dem_alg && (pq.expr_raw.is_some() || !pq.asset_exprs.is_empty())) {
-            expand_stac_asset_bidx(&mut pq_dem, &names, assets, rewritten_expr, stac_prefix == "stac")?
+            expand_stac_asset_bidx(&mut pq_dem, &names, assets, rewritten_expr, !route_mode.is_pgstac_item())?
         } else {
             if let Some(ref rw) = rewritten_expr { pq_dem.expr_raw = Some(rw.clone()); }
             (assets, None)
         };
-        let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
+        let db = default_band_count(&assets);
         let mut bands = build_render_style(&pq_dem, db, widest_sample_type(&assets))?;
         if pq_dem.unscale { apply_unscale_cogs(&mut bands, &assets, dem_slots.as_deref()); }
         let (_, full_w, full_h, bbox, _, _, _) = target_grid_asset(&assets, &bands).crs_and_bounds_with_ortho(&engine.tiler, &ortho_def)?;
@@ -78,10 +79,10 @@ pub(super) async fn handle_get_statistics(
         return Ok((Bytes::from(val.to_string()), "application/json"));
     }
 
-    let (assets, slot_bands, math) = stac_stats_band_math(&pq, &names, assets, rewritten_expr, stac_prefix == "stac")?;
+    let (assets, slot_bands, math) = stac_stats_band_math(&pq, &names, assets, rewritten_expr, !route_mode.is_pgstac_item())?;
     let (mut expr_progs, expr_hist) = math.map_or((None, None), |(c, h)| (Some(c), h));
     if expr_progs.is_none() && pq.algorithm.is_some() {
-        let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
+        let db = default_band_count(&assets);
         expr_progs = build_stats_options_with_bands(&pq, true, db, Some(reads_type(&assets)))?.expressions;
     }
     if let Some(compiled) = expr_progs {
@@ -99,7 +100,7 @@ pub(super) async fn handle_get_statistics(
 }
 
 async fn handle_get_statistics_multi_epoch(
-    engine: &Arc<TileEngine>, stac_source: &StacSource, stac_prefix: &str, mut pq_stac: ParsedQuery,
+    engine: &Arc<TileEngine>, stac_source: &StacSource, route_mode: StacRouteMode<'_>, mut pq_stac: ParsedQuery,
 ) -> Result<(Bytes, &'static str), EngineError> {
     let (_, is_spatial_alg) = check_stats_algorithm(pq_stac.algorithm.as_deref(), true)?;
     if pq_stac.expr_raw.is_none() && pq_stac.algorithm.is_none() && pq_stac.asset_exprs.is_empty() {
@@ -111,13 +112,13 @@ async fn handle_get_statistics_multi_epoch(
     }
 
     let ortho_def = cogzilla_tiler::ortho::OrthoOptions::default();
-    let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq_stac, stac_prefix, true).await?;
+    let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq_stac, route_mode, true).await?;
     let eval_wgs = compute_epochs_wgs84_bounds(engine, &r.items, Some((&r.assets, &r.slot_epochs, &r.referenced_epochs, r.footprint_mode)), &pq_stac).await?;
     let (prim_crs, _, _, _, _, prim_epsg, _) = r.assets[0].crs_and_bounds_with_ortho(&engine.tiler, &ortho_def)?;
     let (eval_crs, eval_bbox, out_w, out_h) = select_multi_epoch_stats_grid(eval_wgs, pq_stac.dst_crs.as_ref().map(|(c, _)| c), prim_crs, prim_epsg, pq_stac.max_size, pq_stac.width, pq_stac.height)?;
 
     if is_spatial_alg {
-        let db = if r.assets.len() > 1 { r.assets.len() as u16 } else { r.assets[0].band_count() };
+        let db = default_band_count(&r.assets);
         let mut bands = build_render_style(&pq_stac, db, widest_sample_type(&r.assets))?;
         if pq_stac.unscale { apply_unscale_cogs(&mut bands, &r.assets, r.slot_bands.as_deref()); }
         let raw = render_stac_raster_bbox_opt_with_ortho(
@@ -151,7 +152,7 @@ async fn handle_get_statistics_multi_epoch(
     let (compiled, expr_hist) = if let Some(ref rw) = r.rewritten_expr {
         compile_stats_parts(&pq_stac, describe_multi_epoch_expr_parts(rw, stack_names), Some(reads_type(&r.assets)))?
     } else {
-        let db = if r.assets.len() > 1 { r.assets.len() as u16 } else { r.assets[0].band_count() };
+        let db = default_band_count(&r.assets);
         let opts = build_stats_options_with_bands(&pq_stac, true, db, Some(reads_type(&r.assets)))?;
         (opts.expressions.unwrap_or_default(), opts.hist_dtype)
     };
