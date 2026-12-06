@@ -1393,16 +1393,19 @@ where
     // Bounded ordered lookahead stream preserves deterministic patch order while overlapping fetches.
     let mut st = rt.eval_stream(ordered, prefetch);
 
-    while let Some((_patch_id, res)) = st.next().await {
+    while let Some((patch_id, res)) = st.next().await {
         summary.patches_processed += 1;
-        match res? {
-            Some(ep) => {
+        match res {
+            Ok(Some(ep)) => {
                 write_patch_to_tar(&mut tw, &ep)?;
                 tw.flush()?;
                 summary.patches_emitted += 1;
             }
-            None => {
+            Ok(None) => {
                 summary.patches_skipped_valid += 1;
+            }
+            Err(e) => {
+                handle_patch_error(&mut summary, cfg.continue_on_error, patch_id, e)?;
             }
         }
     }

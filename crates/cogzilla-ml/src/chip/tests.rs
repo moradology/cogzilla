@@ -664,3 +664,47 @@ fn write_dir_patch_atomic_write_overwrite_and_failure_cleanup() {
     assert!(blocked.is_dir());
     assert_no_stray_temp_or_part_files(tmp.path());
 }
+
+#[tokio::test]
+async fn run_pipe_with_store_honors_continue_on_error() {
+    use cogzilla_tiler::MemoryByteStore;
+
+    let good = dummy_patch("patch_good");
+    let mut bad = dummy_patch("patch_bad");
+    bad.epsg = 9999; // invalid EPSG fails patch evaluation
+    let cog_bytes = encode_modality_geotiff(&good, &dummy_modality("image", 1, 4, 4)).unwrap();
+
+    let store = MemoryByteStore::new();
+    store.insert("mem://tiny.tif", cog_bytes.to_vec());
+
+    // With continue_on_error = false, the failing patch aborts the stream.
+    let mut cfg = ChipConfig {
+        recipe: single_cog_recipe("mem://tiny.tif"),
+        format: ChipFormat::WebDatasetTar,
+        continue_on_error: false,
+        concurrency: 2,
+        ..ChipConfig::default()
+    };
+    let mut buf_fail = Vec::new();
+    assert!(
+        run_pipe_with_store(store.clone(), &[bad.clone(), good.clone()], &cfg, &mut buf_fail)
+            .await
+            .is_err()
+    );
+
+    // With continue_on_error = true, the missing patch is recorded and valid patches still emit.
+    cfg.continue_on_error = true;
+    let mut buf_ok = Vec::new();
+    let summary = run_pipe_with_store(store, &[bad, good], &cfg, &mut buf_ok)
+        .await
+        .unwrap();
+    assert_eq!(summary.patches_processed, 2);
+    assert_eq!(summary.patches_emitted, 1);
+    assert_eq!(summary.patches_failed, 1);
+    assert_eq!(summary.failed_patches.len(), 1);
+    assert_eq!(summary.failed_patches[0].patch_id, "patch_bad");
+
+    let entries = parse_tar_entries(&buf_ok).unwrap();
+    let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, vec!["patch_good.image.safetensors", "patch_good.json"]);
+}
