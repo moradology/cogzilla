@@ -7,10 +7,10 @@ use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_zonal::StatsOptions;
 
-use crate::band_stats::compute_f32_band_stats_with_context;
+use crate::band_stats::{is_single_band_fast_stats, raw_f32_planes_to_stats_map};
 use crate::bbox::{
-    BboxStatsRequest, render_native_preview_style, render_native_preview_stats_style,
-    render_wgs84_bbox_stats_with_ortho,
+    BboxStatsRequest, render_native_preview_stats_style, render_native_preview_style,
+    render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho,
 };
 use crate::block_store::CogBlockStore;
 use crate::plan::RenderStyle;
@@ -236,16 +236,7 @@ pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
     ortho: &OrthoOptions,
 ) -> Result<serde_json::Value, TilerError> {
     let use_rpc = resolve_cog_rpc(&cogs[0], ortho)?.is_some();
-    if bands.output_bands() == 1
-        && matches!(
-            bands,
-            RenderStyle::SingleBand { .. }
-                | RenderStyle::Dem { .. }
-                | RenderStyle::ExprVm { .. }
-                | RenderStyle::Spectral { .. }
-                | RenderStyle::Speckle { .. }
-        )
-    {
+    if is_single_band_fast_stats(bands) {
         let stat = if use_rpc {
             render_wgs84_bbox_stats_with_ortho(
                 tiler, cogs, bbox, out_w, out_h, None, bands, resample, nodata, unscale, alg_name,
@@ -277,43 +268,50 @@ pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
         map.insert("b1".into(), stat);
         return Ok(serde_json::Value::Object(map));
     }
-    let raw = render_native_preview_style(
-        tiler,
-        cogs,
-        bbox,
-        out_w,
-        out_h,
-        bands,
-        resample,
-        OutputFormat::RawF32,
-        nodata,
-        None,
-        None,
-        true,
-        unscale,
-    )
-    .await?;
-    let n_px = (out_w as usize) * (out_h as usize);
-    let nb = if n_px > 0 && raw.len() >= n_px * 4 {
-        (raw.len() / (n_px * 4)).clamp(1, 16)
+    let raw = if use_rpc {
+        render_wgs84_bbox_with_ortho(
+            tiler,
+            cogs,
+            bbox,
+            out_w,
+            out_h,
+            None,
+            bands,
+            resample,
+            OutputFormat::RawF32,
+            nodata,
+            None,
+            None,
+            true,
+            unscale,
+            ortho,
+        )
+        .await?
     } else {
-        1
+        render_native_preview_style(
+            tiler,
+            cogs,
+            bbox,
+            out_w,
+            out_h,
+            bands,
+            resample,
+            OutputFormat::RawF32,
+            nodata,
+            None,
+            None,
+            true,
+            unscale,
+        )
+        .await?
     };
-    let mut map = serde_json::Map::new();
-    for b in 0..nb {
-        let start = b * n_px * 4;
-        let end = (start + n_px * 4).min(raw.len());
-        let plane: Vec<f32> = raw[start..end]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        let desc = if nb == 1 { alg_name.to_string() } else { format!("{alg_name}_b{}", b + 1) };
-        map.insert(
-            format!("b{}", b + 1),
-            compute_f32_band_stats_with_context(tiler, &plane, &desc, stats_opts),
-        );
-    }
-    Ok(serde_json::Value::Object(map))
+    Ok(raw_f32_planes_to_stats_map(
+        tiler,
+        &raw,
+        (out_w as usize) * (out_h as usize),
+        alg_name,
+        stats_opts,
+    ))
 }
 
 /// Resolve CRS, WGS84 bbox, and output bbox for OGC API - Maps (`GET /cog/map`).

@@ -3,20 +3,15 @@
 
 use std::sync::Arc;
 
-use bytes::Bytes;
 use cogzilla_kernel::expr_vm::ExprProgram;
 use cogzilla_zonal::StatsOptions;
 use serde_json::{Map, Value, json};
 
 use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
-use crate::band_stats::compute_f32_band_stats_with_context;
-use crate::block_store::CogBlockStore;
-use crate::cog::TilerContext;
 use crate::error::TilerError;
 use crate::stac::item::{
     EpochFootprintMode, StacItem, rewrite_stac_expr_to, rewrite_stac_expr_with,
 };
-use crate::stac::multi_asset::le_bytes_to_f32_vec;
 
 
 pub use crate::geo::{
@@ -128,28 +123,7 @@ pub fn check_stats_algorithm(
     Ok((is_dem_alg, is_spatial_alg))
 }
 
-pub fn raw_f32_planes_to_stats_map<S: CogBlockStore>(
-    ctx: &TilerContext<S>,
-    raw: &Bytes,
-    n_px: usize,
-    alg_name: &str,
-    stats_opts: &StatsOptions,
-) -> Value {
-    let nb = if n_px > 0 && raw.len() >= n_px * 4 {
-        (raw.len() / (n_px * 4)).clamp(1, 16)
-    } else {
-        1
-    };
-    let mut map = Map::new();
-    for b in 0..nb {
-        let start = b * n_px * 4;
-        let end = (start + n_px * 4).min(raw.len());
-        let plane = le_bytes_to_f32_vec(&raw[start..end], (end - start) / 4);
-        let desc = if nb == 1 { alg_name.to_string() } else { format!("{alg_name}_b{}", b + 1) };
-        map.insert(format!("b{}", b + 1), compute_f32_band_stats_with_context(ctx, &plane, &desc, stats_opts));
-    }
-    Value::Object(map)
-}
+pub use crate::band_stats::raw_f32_planes_to_stats_map;
 
 fn empty_band_stats_entry(desc: &str, stats_opts: &StatsOptions) -> Value {
     crate::zonal_native::empty_band_stats_json(desc, None, stats_opts)

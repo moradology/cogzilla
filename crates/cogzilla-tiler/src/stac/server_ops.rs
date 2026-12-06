@@ -39,17 +39,7 @@ use crate::zarr::{
 };
 use crate::zonal_ext::native::compute_native_exact_multi_cog_expr_stats;
 
-pub(crate) fn is_single_band_fast_stats(bands: &RenderStyle) -> bool {
-    bands.output_bands() == 1
-        && matches!(
-            bands,
-            RenderStyle::SingleBand { .. }
-                | RenderStyle::Dem { .. }
-                | RenderStyle::ExprVm { .. }
-                | RenderStyle::Spectral { .. }
-                | RenderStyle::Speckle { .. }
-        )
-}
+pub(crate) use crate::band_stats::is_single_band_fast_stats;
 
 async fn render_expr_f32_plane<S: CogBlockStore + crate::stac::ZarrByteStore>(
     ctx: &TilerContext<S>,

@@ -170,5 +170,52 @@ pub(crate) fn gpu_band_stats_to_json(
     gpu_band_stats_to_json_impl(gs, denom_pixels, description, opts, dtype, values)
 }
 
+/// Return `true` when `style` produces a single scalar plane eligible for the fused
+/// single-band statistics fast path.
+pub(crate) fn is_single_band_fast_stats(style: &crate::plan::RenderStyle) -> bool {
+    use crate::plan::RenderStyle;
+    style.output_bands() == 1
+        && matches!(
+            style,
+            RenderStyle::SingleBand { .. }
+                | RenderStyle::Dem { .. }
+                | RenderStyle::ExprVm { .. }
+                | RenderStyle::Spectral { .. }
+                | RenderStyle::Speckle { .. }
+        )
+}
+
+/// Convert packed little-endian `RawF32` CHW planes into a TiTiler `{ "b1": ..., "b2": ... }`
+/// band-statistics JSON object.
+pub fn raw_f32_planes_to_stats_map<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    raw: &bytes::Bytes,
+    n_px: usize,
+    alg_name: &str,
+    stats_opts: &StatsOptions,
+) -> serde_json::Value {
+    let nb = if n_px > 0 && raw.len() >= n_px * 4 {
+        (raw.len() / (n_px * 4)).clamp(1, 16)
+    } else {
+        1
+    };
+    let mut map = serde_json::Map::new();
+    for b in 0..nb {
+        let start = b * n_px * 4;
+        let end = (start + n_px * 4).min(raw.len());
+        let plane = crate::bbox::mixed_grid::le_bytes_to_f32_vec(&raw[start..end], (end - start) / 4);
+        let desc = if nb == 1 {
+            alg_name.to_string()
+        } else {
+            format!("{alg_name}_b{}", b + 1)
+        };
+        map.insert(
+            format!("b{}", b + 1),
+            compute_f32_band_stats_with_context(ctx, &plane, &desc, stats_opts),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
 #[cfg(test)]
 mod tests;
