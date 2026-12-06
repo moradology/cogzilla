@@ -183,8 +183,7 @@ pub async fn query_scenes_wgs84(
         );
         let mut out = catalog
             .query_scenes_3857_async(&q1)
-            .await
-            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+            .await?;
 
         let (wx0, wy0) = lonlat_deg_to_mercator(-180.0, s_min);
         let (wx1, wy1) = lonlat_deg_to_mercator(e2, n_max);
@@ -195,8 +194,7 @@ pub async fn query_scenes_wgs84(
         );
         for sc in catalog
             .query_scenes_3857_async(&q2)
-            .await
-            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
+            .await?
         {
             if !out.contains(&sc) {
                 out.push(sc);
@@ -215,8 +213,7 @@ pub async fn query_scenes_wgs84(
         );
         catalog
             .query_scenes_3857_async(&q)
-            .await
-            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
+            .await?
     };
 
     let mut grouped = Vec::with_capacity(scenes.len());
@@ -244,8 +241,7 @@ pub async fn query_scenes_3857(
     let q = params.to_catalog_query(bbox_3857, grid);
     let mut scenes = catalog
         .query_scenes_3857_async(&q)
-        .await
-        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+        .await?;
     let mut grouped = Vec::with_capacity(scenes.len());
     scenes.retain(|sc| {
         if let Some(hrefs) = sc.resolve_hrefs(&params.assets, allow_flat_fallback)
@@ -353,7 +349,7 @@ pub async fn resolve_geoparquet_catalog_cached<S: ByteStore>(
     }
     open_and_cache_geoparquet_catalog(cache, store, url, opts)
         .await
-        .map_err(crate::mosaic::engine::catalog_err_to_tiler)
+        .map_err(TilerError::from)
 }
 
 /// Extract `(geoparquet_url, GeoparquetOptions)` from a `/mosaic/register` JSON spec when it
@@ -381,8 +377,7 @@ pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
     spec: &Value,
 ) -> Result<Arc<dyn SceneCatalog>, TilerError> {
     let catalog = if let Some(cat_val) = spec.get("catalog") {
-        load_catalog_json_str_for_uri(&cat_val.to_string(), "")
-            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
+        load_catalog_json_str_for_uri(&cat_val.to_string(), "")?
     } else if let Some(search_url) = spec.get("stac_api_url").and_then(|v| v.as_str()) {
         cogzilla_io::check_uri_allowed(search_url)?;
         let mut search_body = serde_json::Map::new();
@@ -405,8 +400,7 @@ pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
                 }
                 other => TilerError::BadRequest(format!("STAC API search failed: {other}")),
             })?;
-        load_catalog_json_str_for_uri(&String::from_utf8_lossy(&body_bytes), search_url)
-            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
+        load_catalog_json_str_for_uri(&String::from_utf8_lossy(&body_bytes), search_url)?
     } else if let Some(gp_url) = spec
         .get("geoparquet_url")
         .and_then(|v| v.as_str())
@@ -418,8 +412,7 @@ pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
     {
         let opts = geoparquet_opts_from_json(spec);
         let cat = GeoparquetCatalog::open(Arc::clone(store), gp_url, opts)
-            .await
-            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+            .await?;
         cat as Arc<dyn SceneCatalog>
     } else {
         return Err(TilerError::BadRequest(
@@ -455,7 +448,7 @@ pub async fn resolve_catalog_from_uri<S: ByteStore>(
         &bytes
     };
     load_catalog_json_str_for_uri(&String::from_utf8_lossy(json_bytes), uri)
-        .map_err(crate::mosaic::engine::catalog_err_to_tiler)
+        .map_err(TilerError::from)
 }
 
 /// Parameters for [`query_mosaic_point_native`].
@@ -512,8 +505,7 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
     );
     let scenes = catalog
         .query_scenes_3857_async(&q)
-        .await
-        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+        .await?;
     let scenes = scenes.into_iter().filter_map(|scene| {
         let hrefs = scene.resolve_hrefs(&point_params.assets, allow_flat_fallback)?;
         (!hrefs.is_empty()).then_some((scene, hrefs))
@@ -831,8 +823,7 @@ pub async fn query_mosaic_point_assets(
     );
     let scenes = catalog
         .query_scenes_3857_async(&q)
-        .await
-        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+        .await?;
     let grouped: Vec<Vec<String>> = scenes
         .into_iter()
         .filter_map(|sc| {

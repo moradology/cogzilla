@@ -29,10 +29,6 @@ pub const MAX_PLANES_PER_RASTER: usize = 32;
 /// Maximum scenes rendered by the WebMercator XYZ tile mosaic engine.
 pub const MAX_MOSAIC_SCENES_PER_TILE: usize = 64;
 
-pub(crate) fn catalog_err_to_tiler(err: impl Into<TilerError>) -> TilerError {
-    err.into()
-}
-
 enum SceneFailure {
     Unopened(TilerError),
     Unread(TilerError),

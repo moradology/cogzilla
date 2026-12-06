@@ -21,7 +21,7 @@ use crate::cog_reader::{CogReader, raster_buffer_to_statistics};
 use crate::encode::{encode_mosaic_rgba_format, raster_content_type};
 use crate::error::TilerError;
 use crate::mosaic::engine::{
-    MOSAIC_SCENES_AHEAD, catalog_err_to_tiler, is_skippable_scene_error, on_one_grid,
+    MOSAIC_SCENES_AHEAD, is_skippable_scene_error, on_one_grid,
 };
 use crate::mosaic::fold::{
     FirstAccumulator, FoldStep, OpenFold, SceneErrorTracker, initial_mosaic_ahead,

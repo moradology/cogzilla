@@ -103,7 +103,7 @@ pub(crate) async fn query_catalog_window_with_assets_wgs84(
                 win_grid,
             )
             .await
-            .map_err(crate::mosaic::engine::catalog_err_to_tiler)
+            .map_err(TilerError::from)
     } else {
         let q = cogzilla_catalog::CatalogQuery {
             bbox_3857,
@@ -116,8 +116,7 @@ pub(crate) async fn query_catalog_window_with_assets_wgs84(
         };
         let scenes = catalog
             .query_scenes_3857_async(&q)
-            .await
-            .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+            .await?;
         Ok(scenes
             .into_iter()
             .filter_map(|s| s.resolve_hrefs(assets, true)?.into_iter().next())
@@ -317,12 +316,10 @@ impl<'a> RasterWindowAcc<'a> {
                     self.pixels,
                     self.limits.working,
                     "temporal window tile_size, width, height, or band count",
-                )
-                .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+                )?;
                 let qe = self.method.accepts_quality_expr().then_some(self.quality_expr).flatten();
                 self.fold.insert(
-                    Fold::try_new(self.method, nb, self.pixels, qe)
-                        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
+                    Fold::try_new(self.method, nb, self.pixels, qe)?
                         .absent_as(f64::NAN),
                 )
             }
@@ -338,8 +335,7 @@ impl<'a> RasterWindowAcc<'a> {
             self.pixels,
             self.limits.held,
             "temporal window scene count, tile_size, or band count",
-        )
-        .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
+        )?;
         let samples = raw.as_chunks::<8>().0.iter().map(|&v| f64::from_le_bytes(v));
         add_temporal_scene(fold_ref, samples, integer, absent);
         Ok(if fold_ref.is_done() { SceneStep::Done } else { SceneStep::Added })
@@ -428,8 +424,7 @@ impl<'a> PointWindowAcc<'a> {
                     ));
                 }
                 let win_qe = self.quality_expr.filter(|_| self.method.accepts_quality_expr());
-                self.fold.insert(Fold::try_new(self.method, nb, 1, win_qe)
-                    .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
+                self.fold.insert(Fold::try_new(self.method, nb, 1, win_qe)?
                     .absent_as(f64::NAN))
             }
         };

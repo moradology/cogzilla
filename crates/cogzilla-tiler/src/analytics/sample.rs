@@ -412,7 +412,7 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                 .map(|c| with_nodata_ref(&c, nodata))
             {
                 Ok(c) => c,
-                Err(TilerError::Io(e)) if e.is_fatal() => return Err(TilerError::Io(e)),
+                Err(e) if e.is_fatal() => return Err(e),
                 Err(TilerError::Io(e)) => {
                     return Ok((asset_url.clone(), Err(asset_fetch_error(&asset_url, e))));
                 }

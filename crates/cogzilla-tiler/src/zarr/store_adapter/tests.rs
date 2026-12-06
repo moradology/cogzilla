@@ -836,6 +836,82 @@ async fn store_get_ranges_singleflight_deduplicates_and_recovers_on_cancel() {
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[tokio::test]
+async fn range_flight_owner_cancellation_is_not_published_to_live_followers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    #[derive(Clone)]
+    struct CancelFirstStore {
+        calls: Arc<AtomicUsize>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    impl ByteStore for CancelFirstStore {
+        async fn get_range(&self, _uri: &str, _offset: u64, _len: u64) -> Result<cogzilla_io::RangeResponse, IoError> {
+            unreachable!()
+        }
+        async fn get_suffix(&self, _uri: &str, _suffix_len: u64) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
+            unreachable!()
+        }
+        async fn get_size(&self, _uri: &str) -> Result<Option<u64>, IoError> {
+            unreachable!()
+        }
+        async fn get_ranges(
+            &self,
+            _uri: &str,
+            reqs: &[TileByteReq],
+            _max_concurrency: usize,
+        ) -> Result<Vec<Bytes>, IoError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            if n == 0 {
+                self.release.notified().await;
+                return Err(IoError::Work(cogzilla_raster::WorkError::Cancelled));
+            }
+            Ok(reqs.iter().map(|r| Bytes::from(vec![7u8; r.len as usize])).collect())
+        }
+        async fn get_bytes_capped(&self, _uri: &str, _max_bytes: usize) -> Result<Bytes, IoError> {
+            unreachable!()
+        }
+    }
+    impl ZarrByteStore for CancelFirstStore {}
+
+    let store = CancelFirstStore {
+        calls: Arc::new(AtomicUsize::new(0)),
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
+    let caches = Arc::new(ZarrCaches::new());
+    let uri = "https://example.com/shard/c/0/0";
+    let ranges = vec![(0u64, 16u64), (16, 16)];
+
+    let owner = {
+        let (s, c, r) = (store.clone(), Arc::clone(&caches), ranges.clone());
+        tokio::spawn(async move { store_get_ranges(&s, &c, uri, None, &r, true).await })
+    };
+    store.entered.notified().await;
+    let follower = {
+        let (s, c, r) = (store.clone(), Arc::clone(&caches), ranges.clone());
+        tokio::spawn(async move { store_get_ranges(&s, &c, uri, None, &r, true).await })
+    };
+    tokio::task::yield_now().await;
+    store.release.notify_waiters();
+
+    let owner_err = owner.await.unwrap().unwrap_err();
+    assert!(
+        matches!(owner_err, ZarrError::Work(cogzilla_raster::WorkError::Cancelled)),
+        "{owner_err:?}"
+    );
+    let res = follower
+        .await
+        .unwrap()
+        .expect("live follower must retry instead of inheriting the owner's cancellation");
+    assert_eq!(res.len(), 2);
+    assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[tokio::test]
 async fn speculative_tail_clear_epoch_does_not_pair_stale_tail_with_fresh_validator_1703() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;

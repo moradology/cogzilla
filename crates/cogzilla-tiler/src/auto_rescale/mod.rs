@@ -479,19 +479,7 @@ pub async fn resolve_zarr_rescale(
                 &cancel_probe,
             )
             .await
-            .map_err(|e| match e {
-                ZarrError::Work(work) => TilerError::Work(work),
-                ZarrError::NotFound { key } => TilerError::NotFound(key),
-                ZarrError::OutOfBounds { detail } => TilerError::NotFound(detail),
-                ZarrError::Forbidden(_) | ZarrError::UpstreamRefused { .. } => {
-                    TilerError::Io(cogzilla_io::IoError::Forbidden(e.to_string()))
-                }
-                ZarrError::UpstreamTimeout { .. } => TilerError::RequestTimeout(e.to_string()),
-                ZarrError::UpstreamError { .. } | ZarrError::MissingChunk { .. } => {
-                    TilerError::BadGateway(e.to_string())
-                }
-                other => TilerError::BadRequest(other.to_string()),
-            })?;
+            .map_err(crate::zarr::store_adapter::zarr_err_to_tiler_err)?;
 
             let tile_w = sampled.tile_w as usize;
             let (sc, off) = sampled.scale_offset.unwrap_or((1.0, 0.0));

@@ -21,6 +21,14 @@ pub(super) fn byte_range_overflow_err(uri: &str, start: u64, len: u64) -> ZarrEr
     }
 }
 
+/// True when `err` is a cooperative cancellation of the calling request.
+pub(super) fn is_cancelled_io_err(err: &IoError) -> bool {
+    matches!(
+        err.root(),
+        IoError::Work(cogzilla_raster::WorkError::Cancelled)
+    )
+}
+
 pub(super) fn map_range_fetch_err(
     uri: &str,
     allow_not_found: bool,
@@ -205,6 +213,11 @@ async fn store_get_ranges_validated<S: ZarrByteStore>(
                                 flight.finish_missing();
                             }
                             // Leave these slots as None so callers distinguish missing objects.
+                        } else if is_cancelled_io_err(&err) {
+                            // Cancellation is private to this caller: drop the guards
+                            // unpublished so healthy followers re-claim and retry.
+                            drop(owned);
+                            return map_range_fetch_err(uri, allow_not_found, ranges.len(), err);
                         } else {
                             let shared_err = Arc::new(err);
                             for (_, flight) in owned {

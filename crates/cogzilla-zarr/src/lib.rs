@@ -198,7 +198,8 @@ pub use reader::{
     read_sparse_chunks_for_band_with_caps, read_strided_chunk_sample_for_band_with_caps,
     read_strided_chunk_sample_with_nodata, read_strided_chunk_sample_with_nodata_and_probe,
     read_temporal_window_nd_with_caps_and_gpu, read_temporal_window_with_caps,
-    read_temporal_window_with_caps_and_gpu, read_timeseries_tz_slab, stream_timeseries_chunks,
+    read_temporal_window_with_caps_and_gpu, read_timeseries_tz_slab, read_timeseries_tz_slab_with_probe, stream_timeseries_chunks,
+    stream_timeseries_chunks_with_probe,
 };
 pub use sel::{
     CfCalendar, CfTimeUnits, CoordValues, SelDimSpec, SelMethod, parse_sel_params,

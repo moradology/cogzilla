@@ -315,14 +315,12 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             let mut out = self
                 .catalog
                 .query_scenes_3857_async(&q1)
-                .await
-                .map_err(catalog_err_to_tiler)?;
+                .await?;
             let q2 = make_query([-180.0, s_min, e2, n_max]);
             for sc in self
                 .catalog
                 .query_scenes_3857_async(&q2)
-                .await
-                .map_err(catalog_err_to_tiler)?
+                .await?
             {
                 if !out.contains(&sc) {
                     out.push(sc);
@@ -333,8 +331,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             let cq = make_query([w.min(e), s_min, w.max(e), n_max]);
             self.catalog
                 .query_scenes_3857_async(&cq)
-                .await
-                .map_err(catalog_err_to_tiler)?
+                .await?
         };
 
         let hrefs = scenes
@@ -537,8 +534,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                                     n_px,
                                     max_bytes,
                                     "mosaic width/height or band count",
-                                )
-                                .map_err(catalog_err_to_tiler)?;
+                                )?;
                                 let f = if expr_flat.is_some() && method.accepts_quality_expr() {
                                     Fold::<f32>::try_new_with_score_bands(
                                         method,
@@ -554,8 +550,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                                         n_px,
                                         self.query.quality_expr.as_deref(),
                                     )
-                                }
-                                .map_err(catalog_err_to_tiler)?;
+                                }?;
                                 OpenFold::new(f, st, scene_rule)
                             }
                         };
@@ -578,8 +573,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             n_px,
                             max_bytes,
                             "mosaic max_scenes or tile size",
-                        )
-                        .map_err(catalog_err_to_tiler)?;
+                        )?;
                         let step = if method.by_last_band() {
                             let absent = opts.nodata_override.or(source_nodata).unwrap_or(0.0) as f32;
                             open.push_last_band_scene(flat_slice.iter().copied(), scene_rule, integer, absent, None)

@@ -69,7 +69,6 @@ pub struct MosaicStatsOpts<'a> {
     pub quality_expr: Option<&'a str>,
 }
 
-use crate::mosaic::engine::catalog_err_to_tiler;
 use crate::plan::dims::resolve_query_dims_f64;
 
 /// Working-set cap for `Selection::First` `f64` mosaic outputs (`512 MiB`, matching pgSTAC's
@@ -107,11 +106,9 @@ fn preflight_mosaic_scene_working_budget(
         return Ok(());
     }
     if is_f64 {
-        Fold::<f64>::check_working_limit(method, nb, total_px, max_bytes, limit_hint)
-            .map_err(catalog_err_to_tiler)?;
+        Fold::<f64>::check_working_limit(method, nb, total_px, max_bytes, limit_hint)?;
     } else {
-        Fold::<f32>::check_working_limit(method, nb, total_px, max_bytes, limit_hint)
-            .map_err(catalog_err_to_tiler)?;
+        Fold::<f32>::check_working_limit(method, nb, total_px, max_bytes, limit_hint)?;
     }
     Ok(())
 }

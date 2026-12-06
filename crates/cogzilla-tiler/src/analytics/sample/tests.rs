@@ -279,3 +279,88 @@ async fn sample_mosaic_matrix_handles_empty_catalog_and_multi_scene_folding() {
     .unwrap_err();
     assert!(matches!(err, TilerError::BadRequest(msg) if msg.contains("at least 2 bands")));
 }
+
+#[cfg(feature = "mosaic")]
+#[tokio::test]
+async fn sample_mosaic_matrix_aborts_on_cancelled_asset_instead_of_partial_success() {
+    use bytes::Bytes;
+    use cogzilla_io::{ByteStore, IoError, RangeResponse};
+
+    #[derive(Clone)]
+    struct CancelOneStore(MemoryByteStore);
+    impl ByteStore for CancelOneStore {
+        async fn get_range(&self, uri: &str, offset: u64, len: u64) -> Result<RangeResponse, IoError> {
+            if uri.contains("cancelled") {
+                return Err(IoError::Work(cogzilla_raster::WorkError::Cancelled));
+            }
+            self.0.get_range(uri, offset, len).await
+        }
+        async fn get_suffix(&self, uri: &str, n: u64) -> Result<Option<RangeResponse>, IoError> {
+            if uri.contains("cancelled") {
+                return Err(IoError::Work(cogzilla_raster::WorkError::Cancelled));
+            }
+            self.0.get_suffix(uri, n).await
+        }
+        async fn get_size(&self, uri: &str) -> Result<Option<u64>, IoError> {
+            self.0.get_size(uri).await
+        }
+        async fn get_bytes_capped(&self, uri: &str, max: usize) -> Result<Bytes, IoError> {
+            self.0.get_bytes_capped(uri, max).await
+        }
+    }
+    impl CogBlockStore for CancelOneStore {}
+
+    struct VecCatalog(Vec<String>);
+    impl SceneCatalog for VecCatalog {
+        fn query_bbox_3857(&self, _: f64, _: f64, _: f64, _: f64) -> Vec<String> {
+            self.0.clone()
+        }
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+    }
+
+    let inner = MemoryByteStore::new();
+    inner.insert("mem://ok.tif", make_const_cog(&[10.0], 16, 16));
+    inner.insert("mem://cancelled.tif", make_const_cog(&[30.0], 16, 16));
+    let tiler = Arc::new(TilerContext::new(CancelOneStore(inner), 4 * 1024 * 1024));
+    let cat = VecCatalog(vec!["mem://ok.tif".into(), "mem://cancelled.tif".into()]);
+
+    let err = sample_mosaic_matrix(
+        &tiler,
+        MosaicSampleOpts {
+            assets: &[],
+            bidx: &[],
+            expr_raw: None,
+            pixel_selection: Selection::Mean,
+            quality_expr: None,
+            coord_crs_3857: false,
+            unscale: false,
+            nodata: None,
+            max_batch_blocks: 64,
+            ortho: OrthoOptions::default(),
+        },
+        &cat,
+        |bbox_3857| CatalogQuery {
+            bbox_3857,
+            wgs84_bbox: None,
+            grid: None,
+            assets: Vec::new(),
+            datetime: None,
+            collections: Vec::new(),
+            filter: None,
+            filter_lang: None,
+            scan_limit: Some(16),
+            sort_by_datetime: None,
+            allow_coverage_pruning: false,
+        },
+        |c, _| c.clone(),
+        &[(-9.5, 40.5)],
+        None,
+        ResampleMode::Nearest,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, TilerError::Work(cogzilla_raster::WorkError::Cancelled)), "{err:?}");
+}

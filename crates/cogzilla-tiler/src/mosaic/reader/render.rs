@@ -167,8 +167,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let scenes = self
             .catalog
             .query_scenes_3857_async(&cq)
-            .await
-            .map_err(catalog_err_to_tiler)?;
+            .await?;
 
         let mut out = Vec::new();
         let mut last_asset_err: Option<TilerError> = None;

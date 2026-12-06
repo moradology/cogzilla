@@ -1778,6 +1778,7 @@ where
         let mut misses: Vec<ShardedJob> = Vec::with_capacity(jobs.len());
         let mut warm_by_shard: HashMap<String, Vec<WarmShardedHit<T>>> = HashMap::new();
         for (slot, tx, ty) in jobs {
+            probe.check()?;
             let mut chunk_coords = base_chunk_coords.clone();
             chunk_coords[dims.y_axis] = ty as u64;
             chunk_coords[dims.x_axis] = tx as u64;
@@ -1934,6 +1935,7 @@ where
         let mut miss_jobs: Vec<(usize, u32, u32)> = Vec::with_capacity(jobs.len());
         let mut miss_keys: Vec<String> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
+            probe.check()?;
             let mut chunk_coords = base_chunk_coords.clone();
             chunk_coords[dims.y_axis] = ty as u64;
             chunk_coords[dims.x_axis] = tx as u64;
@@ -2341,6 +2343,17 @@ pub async fn read_timeseries_tz_slab(
     store: &dyn ZarrStore,
     req: &TimeseriesTzSlabRequest<'_>,
 ) -> Result<TimeseriesTzSlab, ZarrError> {
+    read_timeseries_tz_slab_with_probe(store, req, &CancelProbe::default()).await
+}
+
+/// [`read_timeseries_tz_slab`] that checks `probe` before each fetch batch and inside each
+/// parallel chunk decode.
+pub async fn read_timeseries_tz_slab_with_probe(
+    store: &dyn ZarrStore,
+    req: &TimeseriesTzSlabRequest<'_>,
+    probe: &CancelProbe,
+) -> Result<TimeseriesTzSlab, ZarrError> {
+    probe.check()?;
     let TimeseriesTzSlabRequest {
         array_prefix,
         meta,
@@ -2367,6 +2380,7 @@ pub async fn read_timeseries_tz_slab(
     let batch_size = crate::virtual_store::chunk_batch_size(concurrency, plan.chunk_bytes);
     let mut revisions = HashMap::new();
     for (batch, coords) in spatial_coords.chunks(batch_size).enumerate() {
+        probe.check()?;
         let indices: Vec<_> = coords
             .iter()
             .map(|&(tx, ty)| plan.chunk_coords_for(tz, tx, ty))
@@ -2411,6 +2425,7 @@ pub async fn read_timeseries_tz_slab(
         let codecs = sharding.map_or(&meta.codecs, |scfg| &scfg.inner_codecs);
         let work = DecodeWork::new(codecs, fetched.len(), plan.chunk_bytes);
         let results = decode_parallel(fetched, work, |(slot, raw, key)| {
+            probe.check()?;
             let bytes = decode_nd_chunk_raw(meta, sharding, &raw, &key)?;
             if bytes.len() < plan.expected_bytes {
                 return Err(ZarrError::Codec {
@@ -2477,6 +2492,30 @@ pub fn stream_timeseries_chunks(
     max_concurrency: usize,
     caps: &ZarrCaps,
 ) -> Result<TimeseriesSlabStream, ZarrError> {
+    stream_timeseries_chunks_with_probe(
+        store,
+        array_prefix,
+        meta,
+        plan,
+        spatial_coords,
+        max_concurrency,
+        caps,
+        CancelProbe::default(),
+    )
+}
+
+/// [`stream_timeseries_chunks`] that aborts with [`ZarrError::Work`] once `probe` trips.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_timeseries_chunks_with_probe(
+    store: Arc<dyn ZarrStore>,
+    array_prefix: String,
+    meta: Arc<ArrayMeta>,
+    plan: Arc<TemporalChunkPlan>,
+    spatial_coords: Vec<(u32, u32)>,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+    probe: CancelProbe,
+) -> Result<TimeseriesSlabStream, ZarrError> {
     plan.check_timeseries_caps(spatial_coords.len(), caps)?;
     let index_cache = Arc::new(ShardIndexCache::new());
     let total_tz = plan.tz_groups.len();
@@ -2488,11 +2527,12 @@ pub fn stream_timeseries_chunks(
         let plan = Arc::clone(&plan);
         let spatial_coords = spatial_coords.clone();
         let index_cache = Arc::clone(&index_cache);
+        let probe = probe.clone();
         async move {
             if tz_pos >= total_tz {
                 return None;
             }
-            let res = read_timeseries_tz_slab(
+            let res = read_timeseries_tz_slab_with_probe(
                 store.as_ref(),
                 &TimeseriesTzSlabRequest {
                     array_prefix: &array_prefix,
@@ -2503,6 +2543,7 @@ pub fn stream_timeseries_chunks(
                     spatial_coords: &spatial_coords,
                     max_concurrency,
                 },
+                &probe,
             )
             .await;
             Some((res, tz_pos + 1))

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use cogzilla_proj::{CrsModel, normalize_geographic_lon};
 use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, SelectedVariable, TemporalChunkPlan, TimeseriesTzSlab, ZarrCaps,
-    ZarrError, ZarrGeo, ZarrStore, stream_timeseries_chunks,
+    ZarrError, ZarrGeo, ZarrStore, stream_timeseries_chunks_with_probe,
 };
 use cogzilla_zonal::{PolygonMask, StatsOptions, StreamingZonalAcc, ZonalGeomKind};
 use futures_util::StreamExt;
@@ -336,7 +336,16 @@ pub(crate) fn open_timeseries_slab_stream(
     active_chunks: Vec<(u32, u32)>,
 ) -> Result<cogzilla_zarr::reader::TimeseriesSlabStream, TilerError> {
     let caps = ZarrCaps::from_env();
-    stream_timeseries_chunks(store, store_prefix, meta, plan, active_chunks, 16, &caps)
+    stream_timeseries_chunks_with_probe(
+        store,
+        store_prefix,
+        meta,
+        plan,
+        active_chunks,
+        16,
+        &caps,
+        crate::work::current_cancel_probe(),
+    )
         .map_err(zarr_err_to_tiler_err)
 }
 

@@ -407,6 +407,14 @@ pub(super) async fn resolve_or_claim_shard_tail_flight<S: ZarrByteStore>(
                     }
                 };
 
+                if let Err(shared) = &outcome
+                    && is_cancelled_io_err(shared)
+                {
+                    // Cancellation is private to this caller: drop the flight unpublished
+                    // so healthy followers restart the election.
+                    drop(flight);
+                    return map_io_err(key_owned, IoError::Shared(Arc::clone(shared)));
+                }
                 flight.finish(outcome.clone());
                 return match outcome {
                     Ok(val) => Ok(val),

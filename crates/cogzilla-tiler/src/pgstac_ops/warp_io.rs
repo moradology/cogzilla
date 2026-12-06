@@ -442,8 +442,9 @@ pub(crate) async fn resampled_planes_typed<T: PlaneFloat, S: CogBlockStore>(
     let mut planes = Vec::with_capacity(bands.len());
     let cogs = std::slice::from_ref(cog);
     let (w, h) = (width as u32, height as u32);
+    let probe = crate::work::current_cancel_probe();
     for band in bands {
-        crate::work::current_cancel_probe().check()?;
+        probe.check()?;
         let one = RenderStyle::SingleBand {
             band_1based: *band,
             rescale: (0.0, 1.0),
