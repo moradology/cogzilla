@@ -497,6 +497,7 @@ dependencies = [
  "cogzilla-tiff",
  "cogzilla-tiler",
  "cogzilla-tms",
+ "cogzilla-zarr",
  "http-body-util",
  "hyper",
  "hyper-util",

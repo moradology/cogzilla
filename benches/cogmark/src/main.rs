@@ -13,8 +13,8 @@ use cogzilla_proj::TileCoord;
 use cogzilla_server::{TileEngine, serve_listener};
 use cogzilla_tiff::parse_cog;
 use cogzilla_tiler::{
-    CogReader, DatasetReader, MultiCogReader, RenderPath, RenderPlan, RenderStyle, TilerContext,
-    TilerOutputFormat,
+    CogReader, DatasetReader, MosaicJsonCatalog, MosaicQuery, MosaicReader, MultiCogReader,
+    RenderPath, RenderPlan, RenderStyle, Selection, TilerContext, TilerOutputFormat, ZarrOpenOpts,
 };
 use cogzilla_tms::{GeoBox, lookup_tms};
 use http_body_util::Full;
@@ -270,6 +270,121 @@ async fn start_delayed_range_server(
     });
 
     (format!("http://{addr}/mercator.tif"), req_count, bytes_sent)
+}
+
+/// Cold (cache cleared before each render) and warm medians for any `DatasetReader`, pushing
+/// `{id}-cold` / `{id}-warm` results. Returns the encoded tile size.
+async fn bench_dataset_reader<R: DatasetReader>(
+    ctx: &TilerContext<CogStore>,
+    reader: &R,
+    req: &BenchTile,
+    id: &str,
+    name: &str,
+    emit_cold: bool,
+    results: &mut Vec<BenchResult>,
+) -> usize {
+    let geobox = req.geobox();
+    let bytes_len = reader.render(&geobox, &req.plan).await.unwrap().bytes.len();
+    let (mut med_cold, mut p99_cold) = (f64::NAN, f64::NAN);
+    if emit_cold {
+        // Cold = COG block cache flushed before every render.
+        for _ in 0..5 {
+            ctx.store.cache.clear();
+            let _ = reader.render(&geobox, &req.plan).await.unwrap();
+        }
+        let mut cold = Vec::with_capacity(50);
+        for _ in 0..50 {
+            ctx.store.cache.clear();
+            let t0 = Instant::now();
+            let out = reader.render(&geobox, &req.plan).await.unwrap();
+            std::hint::black_box(&out.bytes);
+            cold.push(t0.elapsed().as_secs_f64() * 1e6);
+        }
+        (med_cold, p99_cold) = summarize_us(cold);
+    }
+    for _ in 0..5 {
+        let _ = reader.render(&geobox, &req.plan).await.unwrap();
+    }
+    let mut warm = Vec::with_capacity(200);
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        let out = reader.render(&geobox, &req.plan).await.unwrap();
+        std::hint::black_box(&out.bytes);
+        warm.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+    let (med_warm, p99_warm) = summarize_us(warm);
+    if emit_cold {
+        println!("{id} {name}: cold={med_cold:7.1} us  warm={med_warm:6.1} us  (size={bytes_len} B)");
+    } else {
+        println!("{id} {name}: warm={med_warm:6.1} us  (size={bytes_len} B)");
+    }
+    for (suffix, label, med, p99) in [
+        ("cold", "cold", med_cold, p99_cold),
+        ("warm", "warm", med_warm, p99_warm),
+    ] {
+        if med.is_nan() {
+            continue;
+        }
+        results.push(BenchResult {
+            id: format!("{id}-{suffix}"),
+            name: format!("{name} ({label})"),
+            median_us: med,
+            p99_us: p99,
+            throughput_note: format!("{:.0} tiles/s/core", 1e6 / med),
+            extra: serde_json::json!({"bytes": bytes_len}),
+        });
+    }
+    bytes_len
+}
+
+/// Web Mercator XYZ tile to quadkey string (MosaicJSON tile index key).
+fn quadkey(t: TileCoord) -> String {
+    (1..=t.z)
+        .rev()
+        .map(|i| {
+            let mask = 1u32 << (i - 1);
+            let d = u8::from(t.x & mask != 0) + 2 * u8::from(t.y & mask != 0);
+            char::from(b'0' + d)
+        })
+        .collect()
+}
+
+/// Deterministic 512x512 float32 Zarr v3 store (128x128 chunks written as one file each,
+/// uncompressed) covering lon -123..-121.5, lat 37..38.5, written under a per-process temp dir.
+fn write_bench_zarr() -> PathBuf {
+    use cogzilla_zarr::fixture::ZarrFixtureBuilder;
+    const N: usize = 512;
+    const C: usize = 128;
+    let lats: Vec<f64> = (0..N).map(|i| 38.5 - (i as f64 + 0.5) * 1.5 / N as f64).collect();
+    let lons: Vec<f64> = (0..N).map(|i| -123.0 + (i as f64 + 0.5) * 1.5 / N as f64).collect();
+    let mut b = ZarrFixtureBuilder::v3()
+        .array_meta(
+            "elev",
+            &[N as u64, N as u64],
+            &[C as u64, C as u64],
+            "float32",
+            &["y", "x"],
+            serde_json::json!("NaN"),
+            serde_json::json!({}),
+        )
+        .lat_lon_f64(&lats, &lons);
+    for cy in 0..N / C {
+        for cx in 0..N / C {
+            let mut raw = Vec::with_capacity(C * C * 4);
+            for r in 0..C {
+                for c in 0..C {
+                    let (y, x) = ((cy * C + r) as f32, (cx * C + c) as f32);
+                    let v = 500.0 + 250.0 * (x * 0.03).sin() * (y * 0.02).cos() + 0.1 * x;
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            b = b.chunk("elev", &[cy, cx], raw);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("cogmark-zarr-{}.zarr", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    b.write_to_dir(&dir);
+    dir
 }
 
 #[tokio::main]
@@ -1536,6 +1651,138 @@ async fn main() {
                 extra: serde_json::json!({"bytes": bytes_len, "path": format!("{path:?}")}),
             });
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // BM-15: ZarrTile (synthetic local Zarr v3, 512x512 f32, `ZarrReader` via `DatasetReader`)
+    // ------------------------------------------------------------------------
+    if args.should_run("BM-15") {
+        let ctx = Arc::new(TilerContext::from_cog_store(CogStore::new(512 * 1024 * 1024)));
+        let dir = write_bench_zarr();
+        let uri = dir.to_string_lossy().into_owned();
+        let reader = ctx
+            .open_zarr(&uri, Some("elev"), None, &ZarrOpenOpts::default_pinned())
+            .await
+            .unwrap();
+        let req = BenchTile::new(
+            merc_tile,
+            256,
+            RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 1000.0),
+                colormap: ColormapName::Viridis,
+            },
+            ResampleMode::Bilinear,
+            OutputFormat::Png,
+        );
+        // Warm: same reader, all Zarr caches hot.
+        let bytes_len = bench_dataset_reader(
+            &ctx,
+            &*reader,
+            &req,
+            "BM-15-ZarrTile-PNG",
+            "ZarrTile Mercator PNG",
+            false,
+            &mut results,
+        )
+        .await;
+        // Cold: flush every cache (COG blocks plus Zarr refs / hierarchies / chunks), then
+        // time a fresh `open_zarr` + first render, so hierarchy parse, geo resolution and
+        // chunk reads are all included. `store.cache.clear()` alone leaves Zarr caches warm.
+        let geobox = req.geobox();
+        let cold_once = || async {
+            ctx.store.cache.clear();
+            ctx.zarr_caches.clear();
+            let t0 = Instant::now();
+            let r = ctx
+                .open_zarr(&uri, Some("elev"), None, &ZarrOpenOpts::default_pinned())
+                .await
+                .unwrap();
+            let out = r.render(&geobox, &req.plan).await.unwrap();
+            std::hint::black_box(&out.bytes);
+            t0.elapsed().as_secs_f64() * 1e6
+        };
+        for _ in 0..5 {
+            cold_once().await;
+        }
+        let mut cold = Vec::with_capacity(50);
+        for _ in 0..50 {
+            cold.push(cold_once().await);
+        }
+        let (med_cold, p99_cold) = summarize_us(cold);
+        println!("BM-15-ZarrTile-PNG ZarrTile Mercator PNG (open+render): cold={med_cold:7.1} us");
+        results.push(BenchResult {
+            id: "BM-15-ZarrTile-PNG-cold".into(),
+            name: "ZarrTile Mercator PNG (cold: open + render)".into(),
+            median_us: med_cold,
+            p99_us: p99_cold,
+            throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_cold),
+            extra: serde_json::json!({"bytes": bytes_len}),
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // BM-16: MosaicTile (local 2-asset MosaicJSON composite, `MosaicReader` via `DatasetReader`)
+    // ------------------------------------------------------------------------
+    if args.should_run("BM-16") {
+        let ctx = Arc::new(TilerContext::from_cog_store(CogStore::new(512 * 1024 * 1024)));
+        // MosaicJSON dedupes assets by URL, so the two assets must be distinct paths: symlink
+        // the same fixture TIFF under two names in a per-process temp dir.
+        let src = args.fixtures.join("mercator_4k_zstd_p3.tif");
+        let src = std::fs::canonicalize(&src).unwrap_or(src);
+        let link_dir = std::env::temp_dir().join(format!("cogmark-mosaic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&link_dir);
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let assets: Vec<String> = ["a.tif", "b.tif"]
+            .iter()
+            .map(|n| {
+                let link = link_dir.join(n);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&src, &link).unwrap();
+                #[cfg(not(unix))]
+                std::fs::copy(&src, &link).unwrap();
+                link.to_string_lossy().into_owned()
+            })
+            .collect();
+        let doc = serde_json::json!({
+            "mosaicjson": "0.0.3",
+            "minzoom": 8,
+            "maxzoom": 14,
+            "quadkey_zoom": merc_tile.z,
+            "bounds": [-123.0, 37.0, -121.5, 38.5],
+            "tiles": { quadkey(merc_tile): assets },
+        });
+        let catalog = Arc::new(MosaicJsonCatalog::from_json_str(&doc.to_string()).unwrap());
+        for (label, selection) in [("First", Selection::First), ("Mean", Selection::Mean)] {
+            let query = MosaicQuery {
+                pixel_selection: selection,
+                ..MosaicQuery::default()
+            };
+            let reader = MosaicReader::new(Arc::clone(&ctx), Arc::clone(&catalog), query);
+            let req = BenchTile::new(
+                merc_tile,
+                256,
+                RenderStyle::SingleBand {
+                    band_1based: 1,
+                    rescale: (0.0, 1000.0),
+                    colormap: ColormapName::Viridis,
+                },
+                ResampleMode::Bilinear,
+                OutputFormat::Png,
+            );
+            bench_dataset_reader(
+                &ctx,
+                &reader,
+                &req,
+                &format!("BM-16-MosaicTile-{label}"),
+                &format!("MosaicTile 2-asset {label}"),
+                true,
+                &mut results,
+            )
+            .await;
+        }
+        let _ = std::fs::remove_dir_all(&link_dir);
     }
 
     let out_json = args.results_dir.join("cogzilla_results.json");

@@ -1,13 +1,25 @@
 name: COGMark
 
-# Manually triggered: runs the COGMark suite and the GDAL / rio-tiler / TiTiler
+# Nightly (schedule) and manually triggered: runs the COGMark suite and the GDAL / rio-tiler / TiTiler
 # baseline on a hosted Linux x86-64 runner, then publishes a comparison table
 # in the run summary and the raw JSON as an artifact.
 #
 # Hosted runners are shared VMs, so absolute timings vary between runs. The
 # cogzilla-to-baseline ratios are the meaningful output: both sides run back to
 # back on the same machine.
+#
+# Regression gate: when `fail_regression_pct` is non-zero and a cogzilla baseline
+# JSON exists, `compare_results.py --baseline-cogzilla <file> --fail-regression-pct <pct>`
+# fails the run if any COGMark case is more than <pct>% slower than the baseline.
+# Only 0 (or empty) disables the gate; negative or non-numeric values fail the
+# step. With no baseline file the gate is skipped with a warning, so manual runs
+# never break before a baseline is committed. Hosted runners are noisy: run the
+# strict ratchet with `runner: self-hosted` (the dedicated `thales` box).
+# Scheduled runs use the repo variables COGMARK_RUNNER and
+# COGMARK_FAIL_REGRESSION_PCT (defaults: ubuntu-24.04, 0 = no gate).
 on:
+  schedule:
+    - cron: "0 7 * * *"
   workflow_dispatch:
     inputs:
       target_cpu:
@@ -18,19 +30,39 @@ on:
         type: choice
         options: [generic, native]
         default: generic
+      runner:
+        description: >-
+          Where to run. "self-hosted" targets the dedicated `thales` runner
+          for strict, low-noise regression ratchets.
+        type: choice
+        options: [ubuntu-24.04, self-hosted]
+        default: ubuntu-24.04
+      fail_regression_pct:
+        description: >-
+          Fail if any case is more than this percent slower than the baseline
+          (e.g. 15). 0 disables the gate. Skipped if no baseline file exists.
+        type: string
+        default: "0"
+      baseline_path:
+        description: >-
+          Prior cogzilla_results.json to compare against (repo-relative; for
+          example a committed file or a downloaded previous artifact).
+        type: string
+        default: benches/baseline/cogzilla_results.json
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # Empty on schedule (no inputs): `generic` build.
   RUSTFLAGS: ${{ inputs.target_cpu == 'native' && '-C target-cpu=native' || '' }}
   COGZILLA_GPU_POLICY: never
 
 jobs:
   cogmark:
-    name: COGMark (linux x86_64, ${{ inputs.target_cpu }})
-    runs-on: ubuntu-24.04
+    name: COGMark (linux x86_64, ${{ inputs.target_cpu || 'generic' }})
+    runs-on: ${{ (inputs.runner || vars.COGMARK_RUNNER) == 'self-hosted' && fromJSON('["self-hosted","thales"]') || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -55,9 +87,9 @@ jobs:
           mkdir -p benches/results
           {
             echo "commit:     $GITHUB_SHA"
-            echo "target_cpu: ${{ inputs.target_cpu }}"
+            echo "target_cpu: ${{ inputs.target_cpu || 'generic' }}"
             echo "gpu_policy: ${COGZILLA_GPU_POLICY}"
-            echo "runner:     $ImageOS $ImageVersion"
+            echo "runner:     ${RUNNER_NAME:-unknown} $ImageOS $ImageVersion"
             echo "kernel:     $(uname -sr)"
             echo "cores:      $(nproc)"
             echo "memory:     $(free -h | awk '/^Mem:/ {print $2}')"
@@ -82,7 +114,7 @@ jobs:
       - name: Summary
         run: |
           {
-            echo "## COGMark: linux x86_64 (${{ inputs.target_cpu }})"
+            echo "## COGMark: linux x86_64 (${{ inputs.target_cpu || 'generic' }})"
             echo
             benches/.venv/bin/python benches/compare_results.py benches/results
             echo
@@ -95,10 +127,34 @@ jobs:
             echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Regression gate
+        env:
+          FAIL_PCT: ${{ inputs.fail_regression_pct || vars.COGMARK_FAIL_REGRESSION_PCT || '0' }}
+          BASELINE: ${{ inputs.baseline_path || 'benches/baseline/cogzilla_results.json' }}
+        run: |
+          if [ -z "$FAIL_PCT" ]; then
+            echo "Regression gate disabled (fail_regression_pct empty)."
+            exit 0
+          fi
+          if ! printf '%s' "$FAIL_PCT" | grep -Eq '^[0-9]+(\.[0-9]+)?$'; then
+            echo "::error::fail_regression_pct must be a non-negative number, got '$FAIL_PCT'"
+            exit 1
+          fi
+          if awk -v p="$FAIL_PCT" 'BEGIN { exit !(p + 0 == 0) }'; then
+            echo "Regression gate disabled (fail_regression_pct=$FAIL_PCT)."
+            exit 0
+          fi
+          if [ ! -f "$BASELINE" ]; then
+            echo "::warning::No baseline at $BASELINE; regression gate skipped."
+            exit 0
+          fi
+          benches/.venv/bin/python benches/compare_results.py benches/results \
+            --baseline-cogzilla "$BASELINE" --fail-regression-pct "$FAIL_PCT"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: cogmark-linux-x86_64-${{ inputs.target_cpu }}
+          name: cogmark-linux-x86_64-${{ inputs.target_cpu || 'generic' }}
           path: |
             benches/results/*.json
             benches/results/environment.txt
