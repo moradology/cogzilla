@@ -83,14 +83,21 @@ fn default_limits_match_titiler_pgstac() {
 
 #[test]
 fn ttl_cache_clear_and_len() {
-    let cache = TtlCache::<String, _, ()>::new(Duration::from_secs(60), 8).unwrap();
-    assert_eq!(cache.len(), 0);
-    cache.put("k1".into(), 1usize);
-    cache.put("k2".into(), 2usize);
-    assert_eq!(cache.len(), 2);
-    cache.clear();
-    assert_eq!(cache.len(), 0);
-    assert!(cache.get("k1").is_none());
+    let cfg = PgStacConfig::from_lookup(&|k| match k {
+        "PGHOST" => Some("127.0.0.1".into()),
+        _ => None,
+    })
+    .unwrap()
+    .unwrap();
+    let pg = PgStac::new(cfg).unwrap();
+    let snap_a = pg.cache_snapshot().unwrap();
+    assert_eq!(snap_a.collections.len(), 0);
+    snap_a.collections.put("k1".into(), Arc::new(serde_json::json!(1)));
+    snap_a.collections.put("k2".into(), Arc::new(serde_json::json!(2)));
+    assert_eq!(pg.stats().cache_collections, 2);
+    pg.clear_caches();
+    assert_eq!(pg.stats().cache_collections, 0);
+    assert!(pg.cache_snapshot().unwrap().collections.get("k1").is_none());
 }
 
 #[test]
@@ -314,16 +321,12 @@ fn ttl_cache_from_config_honors_ttl_capacity_and_disable() {
 
     // PgStac::new wires cache settings from PgStacConfig directly.
     let pg_enabled = PgStac::new(cfg).unwrap();
-    assert!(pg_enabled.items.is_some());
-    assert_eq!(pg_enabled.items.as_ref().unwrap().ttl, Duration::from_secs(12));
-    assert_eq!(pg_enabled.items.as_ref().unwrap().max_entries, 3);
+    let enabled_caches = pg_enabled.cache_snapshot().expect("caches should be enabled");
+    assert_eq!(enabled_caches.items.ttl, Duration::from_secs(12));
+    assert_eq!(enabled_caches.items.max_entries, 3);
 
     let pg_disabled = PgStac::new(disabled).unwrap();
-    assert!(pg_disabled.items.is_none());
-    assert!(pg_disabled.searches.is_none());
-    assert!(pg_disabled.collections.is_none());
-    assert!(pg_disabled.item_docs.is_none());
-    assert!(pg_disabled.plans.is_none());
+    assert!(pg_disabled.cache_snapshot().is_none());
 }
 
 #[test]
@@ -667,63 +670,66 @@ fn search_types_stats_debug_and_server_message() {
 
 #[tokio::test]
 async fn issue_1704_ttl_cache_epoch_gates_singleflight_and_direct_fills_across_clear() {
-    // 1. Singleflight path: pause loader A, clear(), run B on same key, release A last.
-    //    Post-clear callers and cache must see B, never stale A.
-    let cache =
-        Arc::new(TtlCache::<String, &'static str, ()>::new(Duration::from_secs(60), 16).unwrap());
+    let cfg = PgStacConfig::from_lookup(&|k| match k {
+        "PGHOST" => Some("127.0.0.1".into()),
+        _ => None,
+    })
+    .unwrap()
+    .unwrap();
+    let pg = PgStac::new(cfg).unwrap();
+
+    // 1. Singleflight path: pause loader A on pre-clear snapshot, clear_caches(), run B on
+    //    post-clear snapshot, release A last. Fresh snapshot must see B, never stale A.
+    let snap_a = pg.cache_snapshot().unwrap();
     let a_started = Arc::new(tokio::sync::Notify::new());
     let release_a = Arc::new(tokio::sync::Notify::new());
 
-    let c_a = Arc::clone(&cache);
+    let c_a = Arc::clone(&snap_a);
     let s_a = Arc::clone(&a_started);
     let r_a = Arc::clone(&release_a);
     let task_a = tokio::spawn(async move {
-        c_a.get_or_try_init("k".into(), || {
-            let s = Arc::clone(&s_a);
-            let r = Arc::clone(&r_a);
-            async move {
-                s.notify_one();
-                r.notified().await;
-                Ok("A")
-            }
-        })
-        .await
-        .unwrap()
+        c_a.collections
+            .get_or_try_init("k".into(), || {
+                let s = Arc::clone(&s_a);
+                let r = Arc::clone(&r_a);
+                async move {
+                    s.notify_one();
+                    r.notified().await;
+                    Ok(Arc::new(serde_json::json!("A")))
+                }
+            })
+            .await
+            .unwrap()
     });
 
     a_started.notified().await;
-    // Clear detaches A's in-flight slot and advances the epoch.
-    cache.clear();
+    // Swapping CacheSet isolates A's in-flight slot and publishes an empty fresh set.
+    pg.clear_caches();
+    let snap_b = pg.cache_snapshot().unwrap();
 
-    // Post-clear loader B must NOT coalesce onto A and must publish B.
-    let b_res = cache
-        .get_or_try_init("k".into(), || async { Ok("B") })
+    // Post-clear loader B must NOT coalesce onto A and must publish B into snap_b.
+    let b_res = snap_b
+        .collections
+        .get_or_try_init("k".into(), || async { Ok(Arc::new(serde_json::json!("B"))) })
         .await
         .unwrap();
-    assert_eq!(b_res, "B");
-    assert_eq!(cache.get("k"), Some("B"));
+    assert_eq!(*b_res, serde_json::json!("B"));
+    assert_eq!(snap_b.collections.get("k").as_deref(), Some(&serde_json::json!("B")));
 
-    // Release pre-clear loader A last: A completes for its own caller, but must NOT overwrite B.
+    // Release pre-clear loader A last: A completes for its own caller, but cannot overwrite B.
     release_a.notify_one();
-    assert_eq!(task_a.await.unwrap(), "A");
-    assert_eq!(cache.get("k"), Some("B"));
+    assert_eq!(*task_a.await.unwrap(), serde_json::json!("A"));
+    assert_eq!(snap_b.collections.get("k").as_deref(), Some(&serde_json::json!("B")));
 
-    // 2. Direct get_with_epoch -> await -> put_if_epoch fill path:
-    //    capture epoch for A, clear(), run B and put_if_epoch, release A last.
-    let (hit_a, epoch_a) = cache.get_with_epoch("direct");
-    assert!(hit_a.is_none());
-
-    cache.clear();
-
-    let (hit_b, epoch_b) = cache.get_with_epoch("direct");
-    assert!(hit_b.is_none());
-    assert_ne!(epoch_a, epoch_b);
-    assert!(cache.put_if_epoch("direct".into(), "B", epoch_b));
-    assert_eq!(cache.get("direct"), Some("B"));
-
-    // Pre-clear A attempts to publish with stale epoch_a: must be rejected.
-    assert!(!cache.put_if_epoch("direct".into(), "A", epoch_a));
-    assert_eq!(cache.get("direct"), Some("B"));
+    // 2. Direct fill path: hold snapshot A, clear_caches(), publish through A, verify fresh
+    //    snapshot B does not observe A's write.
+    let direct_a = pg.cache_snapshot().unwrap();
+    pg.clear_caches();
+    let direct_b = pg.cache_snapshot().unwrap();
+    direct_a
+        .collections
+        .put("direct".into(), Arc::new(serde_json::json!("A")));
+    assert!(direct_b.collections.get("direct").is_none());
 }
 
 #[test]
@@ -735,8 +741,9 @@ fn issue_1704_typed_search_and_item_cache_namespaces_cannot_collide() {
     .unwrap()
     .unwrap();
     let pg = PgStac::new(cfg).unwrap();
-    let searches = pg.searches.as_ref().unwrap();
-    let items = pg.items.as_ref().unwrap();
+    let caches = pg.cache_snapshot().unwrap();
+    let searches = &caches.searches;
+    let items = &caches.items;
 
     let rec_a = Arc::new(SearchRecord {
         hash: "compiled-hash".into(),
@@ -861,7 +868,8 @@ fn issue_1704_w2_compiled_item_cache_keys_include_where_clause_and_orderby() {
     .unwrap()
     .unwrap();
     let pg = PgStac::new(cfg).unwrap();
-    let items = pg.items.as_ref().unwrap();
+    let caches = pg.cache_snapshot().unwrap();
+    let items = &caches.items;
 
     let geom = serde_json::json!({
         "type": "Polygon",
@@ -976,8 +984,8 @@ fn issue_1704_w2_compiled_item_cache_keys_include_where_clause_and_orderby() {
     assert_eq!(items.get(&pix_where).unwrap().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["p-col-b-1"]);
 }
 
-#[test]
-fn issue_1704_lean_checked_recovers_from_transient_sql_errors_and_latches_permanent() {
+#[tokio::test]
+async fn issue_1704_lean_checked_recovers_from_transient_sql_errors_and_latches_permanent() {
     use tokio_postgres::error::SqlState;
 
     let new_pg = || {
@@ -1003,14 +1011,14 @@ fn issue_1704_lean_checked_recovers_from_transient_sql_errors_and_latches_perman
         SqlState::CONNECTION_FAILURE,
     ] {
         assert!(!lean_version_sql_state_is_permanent(&transient), "{transient:?}");
-        assert!(!pg.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&transient))));
+        assert!(!pg.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&transient))).await);
         assert_eq!(pg.lean_checked.get(), None, "{transient:?} must not latch lean_checked");
     }
-    assert!(!pg.apply_lean_version_probe(Err(LeanProbeFailure::Transient)));
+    assert!(!pg.apply_lean_version_probe(Err(LeanProbeFailure::Transient)).await);
     assert_eq!(pg.lean_checked.get(), None);
 
     // Once the transient failure clears, a valid pgSTAC version enables and latches lean path.
-    assert!(pg.apply_lean_version_probe(Ok("0.10.0")));
+    assert!(pg.apply_lean_version_probe(Ok("0.10.0")).await);
     assert_eq!(pg.lean_checked.get(), Some(&true));
 
     // 2. Permanent server errors (missing function/object/schema, insufficient privilege, etc.)
@@ -1025,19 +1033,19 @@ fn issue_1704_lean_checked_recovers_from_transient_sql_errors_and_latches_perman
     ] {
         assert!(lean_version_sql_state_is_permanent(&permanent), "{permanent:?}");
         let pg_perm = new_pg();
-        assert!(!pg_perm.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&permanent))));
+        assert!(!pg_perm.apply_lean_version_probe(Err(LeanProbeFailure::SqlState(&permanent))).await);
         assert_eq!(
             pg_perm.lean_checked.get(),
             Some(&false),
             "{permanent:?} must permanently latch lean_checked = false"
         );
         // Subsequent probe stays latched false.
-        assert!(!pg_perm.apply_lean_version_probe(Ok("0.10.0")));
+        assert!(!pg_perm.apply_lean_version_probe(Ok("0.10.0")).await);
     }
 
     // Shape error also latches false.
     let pg_shape = new_pg();
-    assert!(!pg_shape.apply_lean_version_probe(Err(LeanProbeFailure::Shape)));
+    assert!(!pg_shape.apply_lean_version_probe(Err(LeanProbeFailure::Shape)).await);
     assert_eq!(pg_shape.lean_checked.get(), Some(&false));
 }
 
@@ -1291,60 +1299,74 @@ fn issue_1704_w2_uri_resolution_preserves_empty_segments_and_query_only_refs() {
 
 #[tokio::test]
 async fn ttl_cache_clear_detaches_inflight_and_blocks_stale_v1_publish_1663() {
-    let cache =
-        Arc::new(TtlCache::<String, String, PgStacError>::new(Duration::from_secs(60), 16).unwrap());
+    let cfg = PgStacConfig::from_lookup(&|k| match k {
+        "PGHOST" => Some("127.0.0.1".into()),
+        _ => None,
+    })
+    .unwrap()
+    .unwrap();
+    let pg = PgStac::new(cfg).unwrap();
+    let snap_v1 = pg.cache_snapshot().unwrap();
     let v1_started = Arc::new(tokio::sync::Notify::new());
     let v1_release = Arc::new(tokio::sync::Notify::new());
 
-    let c1 = Arc::clone(&cache);
+    let c1 = Arc::clone(&snap_v1);
     let s1 = Arc::clone(&v1_started);
     let r1 = Arc::clone(&v1_release);
     let h_v1 = tokio::spawn(async move {
-        c1.get_or_try_init_opt("k".into(), move || {
-            let s1 = Arc::clone(&s1);
-            let r1 = Arc::clone(&r1);
-            async move {
-                s1.notify_one();
-                r1.notified().await;
-                Ok(Some("v1".to_string()))
-            }
-        })
-        .await
-        .unwrap()
+        c1.collections
+            .get_or_try_init_opt("k".into(), move || {
+                let s1 = Arc::clone(&s1);
+                let r1 = Arc::clone(&r1);
+                async move {
+                    s1.notify_one();
+                    r1.notified().await;
+                    Ok(Some(Arc::new(serde_json::json!("v1"))))
+                }
+            })
+            .await
+            .unwrap()
     });
 
     v1_started.notified().await;
     // Pre-clear follower enrolls on v1's flight.
-    let c_wait = Arc::clone(&cache);
+    let c_wait = Arc::clone(&snap_v1);
     let h_wait = tokio::spawn(async move {
         c_wait
-            .get_or_try_init_opt("k".into(), || async { Ok(Some("unexpected".to_string())) })
+            .collections
+            .get_or_try_init_opt("k".into(), || async {
+                Ok(Some(Arc::new(serde_json::json!("unexpected"))))
+            })
             .await
             .unwrap()
     });
     tokio::task::yield_now().await;
 
-    // Clear detaches v1's flight; post-clear v2 must NOT join v1 and publishes v2.
-    cache.clear();
-    let v2 = cache
-        .get_or_try_init_opt("k".into(), || async { Ok(Some("v2".to_string())) })
+    // Swapping CacheSet isolates v1's flight; post-clear v2 must NOT join v1 and publishes v2.
+    pg.clear_caches();
+    let snap_v2 = pg.cache_snapshot().unwrap();
+    let v2 = snap_v2
+        .collections
+        .get_or_try_init_opt("k".into(), || async {
+            Ok(Some(Arc::new(serde_json::json!("v2"))))
+        })
         .await
         .unwrap();
-    assert_eq!(v2.as_deref(), Some("v2"));
+    assert_eq!(v2.as_deref(), Some(&serde_json::json!("v2")));
 
     // Release v1 last: both v1 and its pre-clear waiter receive v1 without hanging,
-    // and the cached value remains v2.
+    // and the post-clear CacheSet value remains v2.
     v1_release.notify_one();
-    assert_eq!(h_v1.await.unwrap().as_deref(), Some("v1"));
+    assert_eq!(h_v1.await.unwrap().as_deref(), Some(&serde_json::json!("v1")));
     assert_eq!(
         tokio::time::timeout(Duration::from_millis(200), h_wait)
             .await
             .expect("pre-clear waiter must wake")
             .unwrap()
             .as_deref(),
-        Some("v1")
+        Some(&serde_json::json!("v1"))
     );
-    assert_eq!(cache.get("k").as_deref(), Some("v2"));
+    assert_eq!(snap_v2.collections.get("k").as_deref(), Some(&serde_json::json!("v2")));
 }
 
 #[tokio::test]

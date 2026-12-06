@@ -221,6 +221,18 @@ impl OpenedPmTiles {
     }
 }
 
+pub(crate) struct ArchiveFlightGuard<'a> {
+    epoch: u64,
+    _guard: FlightLockGuard<'a, String>,
+}
+
+impl ArchiveFlightGuard<'_> {
+    #[inline(always)]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
 pub struct PmTilesArchiveCache {
     pub map: DashMap<String, Arc<OpenedPmTiles>, ahash::RandomState>,
     inflight: FlightLockRegistry<String>,
@@ -272,8 +284,15 @@ impl PmTilesArchiveCache {
     }
 
     #[inline(always)]
-    pub(crate) fn clear_epoch(&self) -> u64 {
+    fn clear_epoch(&self) -> u64 {
         self.clear_epoch.load(Ordering::Acquire)
+    }
+
+    fn enroll_with_epoch(&self, key: String) -> (u64, FlightLockGuard<'_, String>) {
+        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
+        let epoch = self.clear_epoch.load(Ordering::Acquire);
+        let guard = self.inflight.enroll(key);
+        (epoch, guard)
     }
 
     pub fn clear(&self) {
@@ -325,8 +344,18 @@ impl PmTilesArchiveCache {
         &self,
         store_id: u64,
         url: &str,
-    ) -> FlightLockGuard<'_, String> {
-        self.inflight.lock(archive_cache_key(store_id, url)).await
+    ) -> ArchiveFlightGuard<'_> {
+        let key = archive_cache_key(store_id, url);
+        loop {
+            let (epoch, mut guard) = self.enroll_with_epoch(key.clone());
+            guard.acquire().await;
+            if self.clear_epoch() == epoch {
+                return ArchiveFlightGuard {
+                    epoch,
+                    _guard: guard,
+                };
+            }
+        }
     }
 
     pub(crate) fn touch(&self, entry: &OpenedPmTiles) {
