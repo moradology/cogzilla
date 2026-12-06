@@ -57,10 +57,8 @@ impl GpuBackend {
         &self,
         req: &MosaicCompositeRequest<'_>,
     ) -> Option<MosaicCompositeResult> {
-        if !self.ctx.is_healthy() {
-            self.record_fallback(GpuFallbackReason::Unhealthy);
-            return None;
-        }
+        // Admission: health + `in_flight` accounting held for the whole composite.
+        let ticket = self.admit()?;
         let (width, height, method) = (req.width, req.height, req.method);
         if width == 0 || height == 0 {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
@@ -200,19 +198,16 @@ impl GpuBackend {
             return None;
         };
 
-        if !self.decide_gpu(&DispatchRequest {
+        if !self.decide_at_load(ticket.active(), GateRequest {
             op: Self::mosaic_policy_op(method, num_scenes),
             dst_pixels,
             upload_bytes,
             readback_bytes,
             batch_size,
-            in_flight: self.in_flight.load(Ordering::Relaxed) / 32,
         }) {
             return None;
         }
 
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        let _guard = InFlightGuard(&self.in_flight);
         let encode_rgba = |raw: Vec<u8>, format: OutputFormat, return_mask: bool| {
             if format == OutputFormat::RawRgba {
                 Bytes::from(raw)
@@ -368,6 +363,7 @@ impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
         tw: usize,
         th: usize,
     ) -> bool {
+        // Probe only: no ticket is held, so this op counts as the next arrival (`in_flight + 1`).
         if !self.ctx.is_healthy() {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return false;
@@ -398,15 +394,13 @@ impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
             return false;
         }
         drop(guard);
-        let req = DispatchRequest {
+        self.decide_for_next_arrival(GateRequest {
             op: GpuOp::TemporalWelford,
             dst_pixels: total_samples,
             upload_bytes: total_samples.saturating_mul(4),
             readback_bytes: total_pixels.saturating_mul(4),
             batch_size: 1,
-            in_flight: self.in_flight(),
-        };
-        self.decide_gpu(&req)
+        })
     }
 
     fn start_session(

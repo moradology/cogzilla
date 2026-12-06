@@ -59,6 +59,41 @@ pub(super) struct PolicyGate {
     pub active: usize,
 }
 
+/// Concurrent GPU operations that make up one unit of [`DispatchRequest::in_flight`]
+/// (policy backpressure compares `in_flight` units against `max_in_flight`).
+const IN_FLIGHT_UNIT: usize = 32;
+
+/// Policy-unit queue depth seen by an operation that is the `active`-th concurrent GPU op
+/// (`active` includes the operation itself, so it never counts itself as queued ahead).
+#[inline]
+const fn queue_depth(active: usize) -> usize {
+    active.saturating_sub(1) / IN_FLIGHT_UNIT
+}
+
+/// Policy inputs for [`GpuBackend::decide_at_load`]; `in_flight` is derived, never supplied.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct GateRequest {
+    pub op: GpuOp,
+    pub dst_pixels: usize,
+    pub upload_bytes: usize,
+    pub readback_bytes: usize,
+    pub batch_size: usize,
+}
+
+/// Admission ticket: the GPU is healthy and this operation is counted in `in_flight` until drop.
+pub(super) struct GpuTicket<'a> {
+    active: usize,
+    _guard: InFlightGuard<'a>,
+}
+
+impl GpuTicket<'_> {
+    /// Concurrent GPU operations including this one.
+    #[inline]
+    pub(super) fn active(&self) -> usize {
+        self.active
+    }
+}
+
 /// Styled single-band output configuration (style, resolved 256-entry RGB LUT, and alpha-mask flag).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct StyledOutput<'a> {
@@ -316,6 +351,39 @@ impl GpuBackend {
     #[inline]
     pub(super) fn record_fallback(&self, reason: GpuFallbackReason) {
         self.fallbacks[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Single admission gate: health check (recording `Unhealthy`) plus `in_flight` accounting.
+    /// Pair with [`Self::decide_at_load`] so policy units cannot drift between call sites.
+    #[inline]
+    pub(super) fn admit(&self) -> Option<GpuTicket<'_>> {
+        if !self.ctx.is_healthy() {
+            self.record_fallback(GpuFallbackReason::Unhealthy);
+            return None;
+        }
+        let (active, _guard) = self.enter_in_flight();
+        Some(GpuTicket { active, _guard })
+    }
+
+    /// [`Self::decide_gpu`] with `in_flight` derived from `active` (the operation's own
+    /// position among concurrent GPU ops, itself included) in policy units.
+    #[inline]
+    pub(super) fn decide_at_load(&self, active: usize, req: GateRequest) -> bool {
+        self.decide_gpu(&DispatchRequest {
+            op: req.op,
+            dst_pixels: req.dst_pixels,
+            upload_bytes: req.upload_bytes,
+            readback_bytes: req.readback_bytes,
+            batch_size: req.batch_size,
+            in_flight: queue_depth(active),
+        })
+    }
+
+    /// [`Self::decide_at_load`] for a probe that does not yet hold a [`GpuTicket`]: evaluates
+    /// the policy at the queue depth a newly arriving operation would see.
+    #[inline]
+    pub(super) fn decide_for_next_arrival(&self, req: GateRequest) -> bool {
+        self.decide_at_load(self.in_flight().saturating_add(1), req)
     }
 
     #[inline]
@@ -1459,13 +1527,12 @@ impl GpuBackend {
         }
         let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
         let upload_bytes = Self::estimate_upload_bytes(&warm_slab, src) + gate.coord_upload_bytes;
-        if !self.decide_gpu(&DispatchRequest {
+        if !self.decide_at_load(gate.active, GateRequest {
             op: gate.op,
             dst_pixels: gate.dst_pixels,
             upload_bytes,
             readback_bytes: gate.readback_bytes,
-            batch_size: gate.active.min(32),
-            in_flight: (gate.active - 1) / 32,
+            batch_size: gate.active.min(IN_FLIGHT_UNIT),
         }) {
             return None;
         }
@@ -1496,13 +1563,12 @@ impl GpuBackend {
                 .map(|s| Self::estimate_upload_bytes(&None, s))
                 .sum()
         };
-        if !self.decide_gpu(&DispatchRequest {
+        if !self.decide_at_load(gate.active, GateRequest {
             op: gate.op,
             dst_pixels: gate.dst_pixels,
             upload_bytes: band_upload_bytes + gate.coord_upload_bytes,
             readback_bytes: gate.readback_bytes,
-            batch_size: gate.active.min(32),
-            in_flight: (gate.active - 1) / 32,
+            batch_size: gate.active.min(IN_FLIGHT_UNIT),
         }) {
             return None;
         }
@@ -1875,11 +1941,11 @@ impl GpuBackend {
         return_mask: bool,
     ) -> Bytes {
         if let OutputFormat::Jpeg { quality } = format
-            && self.ctx.is_healthy()
             && dst_w > 0
             && dst_h > 0
             && dst_w <= 65535
             && dst_h <= 65535
+            && let Some(_ticket) = self.admit()
             && self.decide_deterministic_gpu(GpuOp::Jpeg, dst_w.saturating_mul(dst_h), 1)
             && let Ok(mut enc) = self.jpeg.lock()
             && let Ok(jpg) = enc.encode_rgba8(rgba, dst_w as u32, dst_h as u32, quality)
