@@ -125,24 +125,11 @@ pub const fn pointwise_op(call: ResolvedCall) -> Option<Op> {
         ResolvedCall::Log10 => Op::Log10,
         ResolvedCall::Ln => Op::Ln,
         ResolvedCall::Log2 => Op::Log2,
-        ResolvedCall::Log1p => Op::Log1p,
         ResolvedCall::Db => Op::Db,
         ResolvedCall::Exp => Op::Exp,
-        ResolvedCall::Expm1 => Op::Expm1,
-        ResolvedCall::Abs => Op::Abs,
         ResolvedCall::Sign => Op::Sign,
         ResolvedCall::Sin => Op::Sin,
         ResolvedCall::Cos => Op::Cos,
-        ResolvedCall::Tan => Op::Tan,
-        ResolvedCall::Arcsin => Op::Arcsin,
-        ResolvedCall::Arccos => Op::Arccos,
-        ResolvedCall::Arctan => Op::Arctan,
-        ResolvedCall::Sinh => Op::Sinh,
-        ResolvedCall::Cosh => Op::Cosh,
-        ResolvedCall::Tanh => Op::Tanh,
-        ResolvedCall::Ceil => Op::Ceil,
-        ResolvedCall::Floor => Op::Floor,
-        ResolvedCall::Round => Op::Round,
         ResolvedCall::Trunc => Op::Trunc,
         ResolvedCall::IsFinite => Op::IsFinite,
         ResolvedCall::IsNan => Op::IsNan,
@@ -161,7 +148,22 @@ pub const fn pointwise_op(call: ResolvedCall) -> Option<Op> {
         ResolvedCall::Median(n) => Op::Median(n),
         ResolvedCall::Std(n) => Op::Std(n),
         ResolvedCall::Var(n) => Op::Var(n),
-        ResolvedCall::Sqrt | ResolvedCall::BitAnd | ResolvedCall::Arctan2 => {
+        ResolvedCall::Sqrt
+        | ResolvedCall::Abs
+        | ResolvedCall::Expm1
+        | ResolvedCall::Log1p
+        | ResolvedCall::Tan
+        | ResolvedCall::Arcsin
+        | ResolvedCall::Arccos
+        | ResolvedCall::Arctan
+        | ResolvedCall::Sinh
+        | ResolvedCall::Cosh
+        | ResolvedCall::Tanh
+        | ResolvedCall::Floor
+        | ResolvedCall::Ceil
+        | ResolvedCall::Round
+        | ResolvedCall::BitAnd
+        | ResolvedCall::Arctan2 => {
             panic!("lowered from with_pilot_expr_ops! above")
         }
         ResolvedCall::FocalMax
@@ -193,10 +195,10 @@ pub const fn gpu_supports_call(call: ResolvedCall) -> bool {
 pub const DIV_EPSILON: f32 = 1e-12;
 
 macro_rules! pilot_scalar_arm_body {
-    (Unary, $vm_scalar:ident, $stack:ident, $sp:ident) => {{
+    (Unary, $vm_scalar:path, $stack:ident, $sp:ident) => {{
         $stack[$sp - 1] = $vm_scalar($stack[$sp - 1]);
     }};
-    (Binary, $vm_scalar:ident, $stack:ident, $sp:ident) => {{
+    (Binary, $vm_scalar:path, $stack:ident, $sp:ident) => {{
         $sp -= 1;
         let a = $stack[$sp - 1];
         let b = $stack[$sp];
@@ -208,7 +210,7 @@ macro_rules! dispatch_vm_scalar_inner {
     (
         [ $op:expr, $stack:ident, $sp:ident, { $($rest:tt)* } ]
         $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
-            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
     ) => {
         match $op {
             $(
@@ -246,8 +248,10 @@ mod scalar64 {
 }
 
 use scalar32::{
-    eval_bit, eval_bit_binary, eval_bit_not_int, eval_bitand_scalar as eval_bitand_f32, eval_ops_scalar,
-    eval_pow as eval_pow_f32, eval_shl, eval_shr, eval_sqrt_scalar as eval_sqrt_f32, mod_pow2_finish,
+    eval_arccos_scalar as eval_arccos_f32, eval_arcsin_scalar as eval_arcsin_f32, eval_bit,
+    eval_bit_binary, eval_bit_not_int, eval_bitand_scalar as eval_bitand_f32,
+    eval_log1p_scalar as eval_log1p_f32, eval_ops_scalar, eval_pow as eval_pow_f32, eval_shl,
+    eval_shr, eval_sqrt_scalar as eval_sqrt_f32, mod_pow2_finish,
 };
 pub(crate) use scalar32::tile_div;
 
@@ -820,7 +824,7 @@ macro_rules! gpu_wire_ops_with_pilots {
     (
         [ $( $variant:ident $( ( $($pat:tt)* ) )? => $id:expr ),* $(,)? ]
         $($p_variant:ident: $p_name:literal, [$($p_alias:literal),*], $p_arity:ident, $p_result_kind:ident, $p_point_plain:literal,
-            $p_point_kind:ident($($p_point_arg:tt)*), $p_vm_scalar:ident, $p_vm_row_kind:ident($($p_vm_row_arg:tt)*), $p_wire:literal, $p_wgsl_fn:literal, cases $p_cases:tt;)*
+            $p_point_kind:ident($($p_point_arg:tt)*), $p_vm_scalar:path, $p_vm_row_kind:ident($($p_vm_row_arg:tt)*), $p_wire:literal, $p_wgsl_fn:literal, cases $p_cases:tt;)*
     ) => {
         const GPU_WIRE_OPCODE_COUNT: usize =
             0usize $( + { let _ = $id; 1usize } )* $( + { let _ = $p_wire; 1usize } )*;
@@ -906,10 +910,8 @@ gpu_wire_ops! {
     Log2 => 10,
     Db => 11,
     Exp => 12,
-    Abs => 14,
     Sin => 15,
     Cos => 16,
-    Tan => 17,
     Min => 18,
     Max => 19,
     Clip => 20,
@@ -920,22 +922,11 @@ gpu_wire_ops! {
     Eq => 25,
     Ne => 26,
     Where => 27,
-    Ceil => 28,
-    Floor => 29,
-    Round => 30,
     Mod => 31,
     ModPow2(_) => 32,
     BitOr => 34,
     BitNot => 35,
-    Log1p => 36,
-    Expm1 => 37,
     Sign => 38,
-    Arcsin => 39,
-    Arccos => 40,
-    Arctan => 41,
-    Sinh => 43,
-    Cosh => 44,
-    Tanh => 45,
     Trunc => 46,
     BitXor => 47,
     BitNotInt => 48,
@@ -952,13 +943,13 @@ fn eval_arctan2_row_scalar_f32(a: f32, b: f32) -> f32 {
 }
 
 macro_rules! pilot_row_arm_body {
-    (Unary, Elementwise($func:ident), $stack:ident, $sp:ident, $n:ident) => {{
+    (Unary, Elementwise($func:path), $stack:ident, $sp:ident, $n:ident) => {{
         let s = &mut $stack[$sp - 1];
         for i in 0..$n {
             s[i] = $func(s[i]);
         }
     }};
-    (Binary, Elementwise($func:ident), $stack:ident, $sp:ident, $n:ident) => {{
+    (Binary, Elementwise($func:path), $stack:ident, $sp:ident, $n:ident) => {{
         $sp -= 1;
         let (lo, hi) = $stack.split_at_mut($sp);
         let lhs = &mut lo[$sp - 1];
@@ -991,7 +982,7 @@ macro_rules! dispatch_vm_row_inner {
     (
         [ $op:expr, $stack:ident, $sp:ident, $n:ident, { $($rest:tt)* } ]
         $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
-            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
     ) => {
         match $op {
             $(
@@ -1020,7 +1011,7 @@ macro_rules! dispatch_vm_row {
 macro_rules! define_pilot_vm_lowering {
     (
         $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
-            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
     ) => {
         const fn lower_pilot_vm_call(resolved: ResolvedCall) -> Option<Op> {
             match resolved {
@@ -2147,13 +2138,6 @@ fn eval_ops_row_with_slice<const N: usize>(
                         s[i] = if x > 0.0 { x.log2() } else { f32::NAN };
                     }
                 }
-                Op::Log1p => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        let x = s[i];
-                        s[i] = if x > -1.0 { x.ln_1p() } else { f32::NAN };
-                    }
-                }
                 Op::Db => {
                     let s = &mut stack[sp - 1];
                     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -2170,18 +2154,6 @@ fn eval_ops_row_with_slice<const N: usize>(
                     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                     for i in 0..N {
                         s[i] = s[i].exp();
-                    }
-                }
-                Op::Expm1 => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = s[i].exp_m1();
-                    }
-                }
-                Op::Abs => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = s[i].abs();
                     }
                 }
                 Op::Sign => {
@@ -2215,50 +2187,6 @@ fn eval_ops_row_with_slice<const N: usize>(
                     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
                     for i in 0..N {
                         s[i] = s[i].cos();
-                    }
-                }
-                Op::Tan => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = s[i].tan();
-                    }
-                }
-                Op::Arcsin => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        let x = s[i];
-                        s[i] = if (-1.0..=1.0).contains(&x) { x.asin() } else { f32::NAN };
-                    }
-                }
-                Op::Arccos => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        let x = s[i];
-                        s[i] = if (-1.0..=1.0).contains(&x) { x.acos() } else { f32::NAN };
-                    }
-                }
-                Op::Arctan => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = fast_atan_f32(s[i]);
-                    }
-                }
-                Op::Sinh => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = s[i].sinh();
-                    }
-                }
-                Op::Cosh => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = s[i].cosh();
-                    }
-                }
-                Op::Tanh => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = s[i].tanh();
                     }
                 }
                 Op::Min => {
@@ -2384,24 +2312,6 @@ fn eval_ops_row_with_slice<const N: usize>(
                         cond[i] = if c.is_nan() { f32::NAN } else { v };
                     }
                     sp -= 2;
-                }
-                Op::Ceil => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = s[i].ceil();
-                    }
-                }
-                Op::Floor => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = s[i].floor();
-                    }
-                }
-                Op::Round => {
-                    let s = &mut stack[sp - 1];
-                    for i in 0..N {
-                        s[i] = s[i].round_ties_even();
-                    }
                 }
                 Op::Trunc => {
                     let s = &mut stack[sp - 1];

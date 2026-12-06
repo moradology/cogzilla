@@ -79,6 +79,27 @@ fn eval_sqrt_f32(x: f32) -> f32 {
     return select(nan_f32(), sqrt(x), x >= 0.0);
 }
 
+fn eval_log1p_f32(x: f32) -> f32 {
+    if (is_nan_f32(x) || x <= -1.0) {
+        return nan_f32();
+    } else if (!is_finite_f32(x)) {
+        return x;
+    } else {
+        let u = 1.0 + x;
+        return select(log(u) * (x / (u - 1.0)), x, u == 1.0);
+    }
+}
+
+fn eval_expm1_f32(x: f32) -> f32 {
+    if (is_nan_f32(x)) {
+        return nan_f32();
+    } else if (abs(x) < 1e-4) {
+        return x + 0.5 * x * x;
+    } else {
+        return exp(x) - 1.0;
+    }
+}
+
 fn eval_bitand_f32(a: f32, b: f32) -> f32 {
     if (!is_finite_f32(a) || !is_finite_f32(b)) {
         return nan_f32();
@@ -220,10 +241,6 @@ fn eval_expr_vm_range(
                 let x = stack[sp - 1u];
                 stack[sp - 1u] = select(exp(x), nan_f32(), is_nan_f32(x));
             }
-            case 14u: { // Abs
-                let x = stack[sp - 1u];
-                stack[sp - 1u] = select(abs(x), nan_f32(), is_nan_f32(x));
-            }
             case 15u: { // Sin (explicit finite guard: Metal fast-math sin(NaN/Inf) can return finite)
                 let x = stack[sp - 1u];
                 stack[sp - 1u] = select(nan_f32(), sin(x), is_finite_f32(x));
@@ -231,10 +248,6 @@ fn eval_expr_vm_range(
             case 16u: { // Cos
                 let x = stack[sp - 1u];
                 stack[sp - 1u] = select(nan_f32(), cos(x), is_finite_f32(x));
-            }
-            case 17u: { // Tan
-                let x = stack[sp - 1u];
-                stack[sp - 1u] = select(nan_f32(), tan(x), is_finite_f32(x));
             }
             case 18u: { // Min (NaN-propagating)
                 sp -= 1u;
@@ -310,15 +323,6 @@ fn eval_expr_vm_range(
                     stack[sp - 1u] = b;
                 }
             }
-            case 28u: { // Ceil
-                stack[sp - 1u] = ceil(stack[sp - 1u]);
-            }
-            case 29u: { // Floor
-                stack[sp - 1u] = floor(stack[sp - 1u]);
-            }
-            case 30u: { // Round (WGSL round() is round-half-to-even per WGSL spec §17.4.37, matching CPU f32::round_ties_even, point_expr f64::round_ties_even, and NumPy)
-                stack[sp - 1u] = round(stack[sp - 1u]);
-            }
             case 31u: { // Mod (floored remainder matching Python/NumPy & CPU)
                 sp -= 1u;
                 let a = stack[sp - 1u];
@@ -364,27 +368,6 @@ fn eval_expr_vm_range(
                 let x = stack[sp - 1u];
                 stack[sp - 1u] = select(select(0.0, 1.0, x == 0.0), nan_f32(), is_nan_f32(x));
             }
-            case 36u: { // Log1p
-                let x = stack[sp - 1u];
-                if (is_nan_f32(x) || x <= -1.0) {
-                    stack[sp - 1u] = nan_f32();
-                } else if (!is_finite_f32(x)) {
-                    stack[sp - 1u] = x;
-                } else {
-                    let u = 1.0 + x;
-                    stack[sp - 1u] = select(log(u) * (x / (u - 1.0)), x, u == 1.0);
-                }
-            }
-            case 37u: { // Expm1
-                let x = stack[sp - 1u];
-                if (is_nan_f32(x)) {
-                    stack[sp - 1u] = nan_f32();
-                } else if (abs(x) < 1e-4) {
-                    stack[sp - 1u] = x + 0.5 * x * x;
-                } else {
-                    stack[sp - 1u] = exp(x) - 1.0;
-                }
-            }
             case 38u: { // Sign
                 let x = stack[sp - 1u];
                 if (is_nan_f32(x)) {
@@ -396,34 +379,6 @@ fn eval_expr_vm_range(
                 } else {
                     stack[sp - 1u] = 0.0;
                 }
-            }
-            case 39u: { // Arcsin
-                let x = stack[sp - 1u];
-                if (is_nan_f32(x) || x < -1.0 || x > 1.0) {
-                    stack[sp - 1u] = nan_f32();
-                } else {
-                    stack[sp - 1u] = asin(x);
-                }
-            }
-            case 40u: { // Arccos
-                let x = stack[sp - 1u];
-                if (is_nan_f32(x) || x < -1.0 || x > 1.0) {
-                    stack[sp - 1u] = nan_f32();
-                } else {
-                    stack[sp - 1u] = acos(x);
-                }
-            }
-            case 41u: { // Arctan
-                stack[sp - 1u] = atan(stack[sp - 1u]);
-            }
-            case 43u: { // Sinh
-                stack[sp - 1u] = sinh(stack[sp - 1u]);
-            }
-            case 44u: { // Cosh
-                stack[sp - 1u] = cosh(stack[sp - 1u]);
-            }
-            case 45u: { // Tanh
-                stack[sp - 1u] = tanh(stack[sp - 1u]);
             }
             case 46u: { // Trunc
                 stack[sp - 1u] = trunc(stack[sp - 1u]);

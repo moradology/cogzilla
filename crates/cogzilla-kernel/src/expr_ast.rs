@@ -133,24 +133,11 @@ impl ExprDialect {
         let fixed: Option<(ResolvedCall, usize)> = resolve_pilot_call(self, lower.as_str())
             .or_else(|| match lower.as_str() {
             // Shared unary
-            "abs" => Some((ResolvedCall::Abs, 1)),
             "exp" => Some((ResolvedCall::Exp, 1)),
-            "expm1" => Some((ResolvedCall::Expm1, 1)),
             "log" => Some((ResolvedCall::Ln, 1)),
             "log10" => Some((ResolvedCall::Log10, 1)),
-            "log1p" => Some((ResolvedCall::Log1p, 1)),
             "sin" => Some((ResolvedCall::Sin, 1)),
             "cos" => Some((ResolvedCall::Cos, 1)),
-            "tan" => Some((ResolvedCall::Tan, 1)),
-            "arcsin" => Some((ResolvedCall::Arcsin, 1)),
-            "arccos" => Some((ResolvedCall::Arccos, 1)),
-            "arctan" => Some((ResolvedCall::Arctan, 1)),
-            "sinh" => Some((ResolvedCall::Sinh, 1)),
-            "cosh" => Some((ResolvedCall::Cosh, 1)),
-            "tanh" => Some((ResolvedCall::Tanh, 1)),
-            "floor" => Some((ResolvedCall::Floor, 1)),
-            "ceil" => Some((ResolvedCall::Ceil, 1)),
-            "round" => Some((ResolvedCall::Round, 1)),
             "isfinite" => Some((ResolvedCall::IsFinite, 1)),
             "isnan" => Some((ResolvedCall::IsNan, 1)),
             "isinf" => Some((ResolvedCall::IsInf, 1)),
@@ -171,9 +158,6 @@ impl ExprDialect {
             "db" if self == Self::TileF32 => Some((ResolvedCall::Db, 1)),
             "sign" if self == Self::TileF32 => Some((ResolvedCall::Sign, 1)),
             "trunc" if self == Self::TileF32 => Some((ResolvedCall::Trunc, 1)),
-            "asin" if self == Self::TileF32 => Some((ResolvedCall::Arcsin, 1)),
-            "acos" if self == Self::TileF32 => Some((ResolvedCall::Arccos, 1)),
-            "atan" if self == Self::TileF32 => Some((ResolvedCall::Arctan, 1)),
             "min" if self == Self::TileF32 => Some((ResolvedCall::Minimum, 2)),
             "max" if self == Self::TileF32 => Some((ResolvedCall::Maximum, 2)),
             "clip" if self == Self::TileF32 => Some((ResolvedCall::Clip, 3)),
@@ -303,7 +287,7 @@ macro_rules! pilot_result_kind_returns_bool {
 macro_rules! define_pilot_ast_bindings {
     (
         $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
-            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:path, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
     ) => {
         fn resolve_pilot_call(dialect: ExprDialect, lower: &str) -> Option<(ResolvedCall, usize)> {
             match lower {

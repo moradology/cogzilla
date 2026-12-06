@@ -148,6 +148,21 @@ pub(super) fn eval_sqrt_scalar(x: Scalar) -> Scalar {
 }
 
 #[inline(always)]
+pub(super) fn eval_log1p_scalar(x: Scalar) -> Scalar {
+    if x > -1.0 { x.ln_1p() } else { Scalar::NAN }
+}
+
+#[inline(always)]
+pub(super) fn eval_arcsin_scalar(x: Scalar) -> Scalar {
+    if (-1.0..=1.0).contains(&x) { x.asin() } else { Scalar::NAN }
+}
+
+#[inline(always)]
+pub(super) fn eval_arccos_scalar(x: Scalar) -> Scalar {
+    if (-1.0..=1.0).contains(&x) { x.acos() } else { Scalar::NAN }
+}
+
+#[inline(always)]
 pub(super) fn eval_bitand_scalar(a: Scalar, b: Scalar) -> Scalar {
     eval_bit_binary(a, b, |x, y| x & y, |x, y| x & y)
 }
@@ -301,21 +316,11 @@ pub(super) fn eval_ops_scalar(
                 let x = stack[sp - 1];
                 stack[sp - 1] = if x > 0.0 { x.log2() } else { Scalar::NAN };
             }
-            Op::Log1p => {
-                let x = stack[sp - 1];
-                stack[sp - 1] = if x > -1.0 { x.ln_1p() } else { Scalar::NAN };
-            }
             Op::Db => {
                 stack[sp - 1] = db_from_power(stack[sp - 1]);
             }
             Op::Exp => {
                 stack[sp - 1] = stack[sp - 1].exp();
-            }
-            Op::Expm1 => {
-                stack[sp - 1] = stack[sp - 1].exp_m1();
-            }
-            Op::Abs => {
-                stack[sp - 1] = stack[sp - 1].abs();
             }
             Op::Sign => {
                 let x = stack[sp - 1];
@@ -334,29 +339,6 @@ pub(super) fn eval_ops_scalar(
             }
             Op::Cos => {
                 stack[sp - 1] = stack[sp - 1].cos();
-            }
-            Op::Tan => {
-                stack[sp - 1] = stack[sp - 1].tan();
-            }
-            Op::Arcsin => {
-                let x = stack[sp - 1];
-                stack[sp - 1] = if (-1.0..=1.0).contains(&x) { x.asin() } else { Scalar::NAN };
-            }
-            Op::Arccos => {
-                let x = stack[sp - 1];
-                stack[sp - 1] = if (-1.0..=1.0).contains(&x) { x.acos() } else { Scalar::NAN };
-            }
-            Op::Arctan => {
-                stack[sp - 1] = stack[sp - 1].atan();
-            }
-            Op::Sinh => {
-                stack[sp - 1] = stack[sp - 1].sinh();
-            }
-            Op::Cosh => {
-                stack[sp - 1] = stack[sp - 1].cosh();
-            }
-            Op::Tanh => {
-                stack[sp - 1] = stack[sp - 1].tanh();
             }
             Op::Min => {
                 sp -= 1;
@@ -421,17 +403,6 @@ pub(super) fn eval_ops_scalar(
                 } else {
                     b
                 };
-            }
-            Op::Ceil => {
-                stack[sp - 1] = stack[sp - 1].ceil();
-            }
-            Op::Floor => {
-                stack[sp - 1] = stack[sp - 1].floor();
-            }
-            // Round-half-to-even (banker's rounding), matching NumPy `np.round()`,
-            // WGSL `round()` (spec §17.4.37), and `point_expr` (`f64::round_ties_even`).
-            Op::Round => {
-                stack[sp - 1] = stack[sp - 1].round_ties_even();
             }
             Op::Trunc => {
                 stack[sp - 1] = stack[sp - 1].trunc();
