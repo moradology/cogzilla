@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 
 # A PR's new push cancels its older run. Every commit on main gets a run of its own that
 # finishes: merges land minutes apart, and cancelling left main untested for hours at a time.
@@ -505,3 +506,40 @@ jobs:
           export VIRTUAL_ENV="$PWD/.venv"
           .venv/bin/maturin develop --manifest-path crates/cogzilla-py/Cargo.toml --profile ci-release --locked
           .venv/bin/pytest -v crates/cogzilla-py/tests
+
+  # Single aggregate required status check for branch protection and GitHub's
+  # batched merge queue (#1810). Passes when every job succeeded or was skipped
+  # (e.g. docs-only PRs); fails if any job failed or was cancelled.
+  ci-gate:
+    name: CI Gate
+    if: always()
+    needs:
+      - changes
+      - test
+      - test-cpu-only
+      - pgstac-09
+      - gpu-parity
+      - feature-matrix
+      - arm64-neon
+      - clippy
+      - msrv
+      - wasm32
+      - deny
+      - docker
+      - python
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all CI jobs succeeded or were skipped
+        env:
+          RESULTS_JSON: ${{ toJSON(needs.*.result) }}
+        run: |
+          python3 -c '
+          import json, os, sys
+          results = json.loads(os.environ["RESULTS_JSON"])
+          bad = [r for r in results if r not in ("success", "skipped")]
+          if bad:
+              print(f"CI Gate failed: job results = {results}", file=sys.stderr)
+              sys.exit(1)
+          print(f"CI Gate passed: {len(results)} jobs OK ({results})")
+          '

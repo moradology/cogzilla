@@ -151,20 +151,7 @@ pub fn cog_web_mercator_zoom_range_with_ortho<S: CogBlockStore>(
     cog: &OpenedCog,
     opts: &OrthoOptions,
 ) -> Result<(u8, u8), TilerError> {
-    if let Some(resolved) = resolve_cog_rpc(cog, opts)? {
-        let full = cog.index.full_res();
-        return Ok(resolved.model.web_mercator_zoom_range(
-            full.width,
-            full.height,
-            resolved.base_height,
-        ));
-    }
-    let crs = engine.get_or_build_crs(cog)?;
-    let full = cog.index.full_res();
-    let coarsest = cog.index.ifds.last().unwrap_or(full);
-    let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
-        .max(full.height as f64 / coarsest.height.max(1) as f64);
-    Ok(crs.web_mercator_zoom_range(&full.pixel_to_crs, full.width, full.height, ov_factor))
+    cog_tms_zoom_range_with_ortho(engine, cog, "WebMercatorQuad", opts)
 }
 
 /// Compute TMS `(minzoom, maxzoom)` for `cog`, honouring active RPC orthorectification.
