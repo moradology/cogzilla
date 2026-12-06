@@ -15,7 +15,7 @@
 //!   ranges, and external virtual chunks through [`VirtualChunkResolver`] (`#710`) while enforcing
 //!   `virtual_chunk_containers`, `COGZILLA_ALLOWED_URL_PREFIXES`, and remote-to-local SSRF blocks.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
@@ -690,37 +690,6 @@ pub async fn resolve_snapshot_id(
     }
 }
 
-struct BoundedManifestCache {
-    order: VecDeque<String>,
-    map: HashMap<String, Arc<NodeChunkMap>>,
-}
-
-impl BoundedManifestCache {
-    fn new() -> Self {
-        Self {
-            order: VecDeque::new(),
-            map: HashMap::new(),
-        }
-    }
-
-    fn get(&self, id: &str) -> Option<Arc<NodeChunkMap>> {
-        self.map.get(id).cloned()
-    }
-
-    fn insert(&mut self, id: String, parsed: Arc<NodeChunkMap>) {
-        if self.map.contains_key(&id) {
-            return;
-        }
-        while self.map.len() >= MAX_CACHED_MANIFESTS
-            && let Some(old) = self.order.pop_front()
-        {
-            self.map.remove(&old);
-        }
-        self.order.push_back(id.clone());
-        self.map.insert(id, parsed);
-    }
-}
-
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -737,7 +706,7 @@ pub struct IcechunkStore {
     hierarchy: Arc<ZarrHierarchy>,
     allowed_vcc_prefixes: Vec<String>,
     config_fingerprint: String,
-    manifests: Mutex<BoundedManifestCache>,
+    manifests: Mutex<crate::sharding::BoundedFifoCache<Arc<NodeChunkMap>>>,
 }
 
 impl std::fmt::Debug for IcechunkStore {
@@ -805,7 +774,7 @@ impl IcechunkStore {
             hierarchy,
             allowed_vcc_prefixes,
             config_fingerprint,
-            manifests: Mutex::new(BoundedManifestCache::new()),
+            manifests: Mutex::new(crate::sharding::BoundedFifoCache::new(MAX_CACHED_MANIFESTS)),
         });
         Ok(store)
     }
@@ -868,6 +837,7 @@ impl IcechunkStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(manifest_id)
+            .cloned()
         {
             return Ok(hit);
         }
@@ -881,7 +851,7 @@ impl IcechunkStore {
         self.manifests
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(manifest_id.to_string(), Arc::clone(&parsed));
+            .insert_if_absent(manifest_id.to_string(), Arc::clone(&parsed));
         Ok(parsed)
     }
 

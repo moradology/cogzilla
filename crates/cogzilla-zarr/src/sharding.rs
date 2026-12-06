@@ -317,23 +317,31 @@ impl ShardIndex {
 const DEFAULT_MAX_SHARD_INDICES: usize = 256;
 
 #[derive(Debug)]
-struct BoundedShardIndices {
-    map: HashMap<String, Option<Arc<ShardIndex>>>,
+pub(crate) struct BoundedFifoCache<V> {
+    map: HashMap<String, V>,
     order: VecDeque<String>,
     cap: usize,
 }
 
-impl BoundedShardIndices {
-    fn get(&self, key: &str) -> Option<&Option<Arc<ShardIndex>>> {
+impl<V> BoundedFifoCache<V> {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&V> {
         self.map.get(key)
     }
 
-    fn insert(&mut self, key: String, value: Option<Arc<ShardIndex>>) {
+    pub(crate) fn insert(&mut self, key: String, value: V) {
         if let Some(slot) = self.map.get_mut(&key) {
             *slot = value;
             return;
         }
-        if self.map.len() == self.cap
+        while self.map.len() >= self.cap
             && let Some(oldest) = self.order.pop_front()
         {
             self.map.remove(&oldest);
@@ -342,7 +350,13 @@ impl BoundedShardIndices {
         self.map.insert(key, value);
     }
 
-    fn remove(&mut self, key: &str) {
+    pub(crate) fn insert_if_absent(&mut self, key: String, value: V) {
+        if !self.map.contains_key(&key) {
+            self.insert(key, value);
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) {
         if self.map.remove(key).is_some()
             && let Some(pos) = self.order.iter().position(|k| k == key)
         {
@@ -354,7 +368,7 @@ impl BoundedShardIndices {
 /// Bounded FIFO thread-safe cache of parsed shard indices keyed by shard store key.
 #[derive(Debug)]
 pub struct ShardIndexCache {
-    indices: RwLock<BoundedShardIndices>,
+    indices: RwLock<BoundedFifoCache<Option<Arc<ShardIndex>>>>,
 }
 
 impl Default for ShardIndexCache {
@@ -372,11 +386,7 @@ impl ShardIndexCache {
     /// Cache up to `cap` entries (minimum one), including missing shards.
     pub fn with_capacity(cap: usize) -> Self {
         Self {
-            indices: RwLock::new(BoundedShardIndices {
-                map: HashMap::new(),
-                order: VecDeque::new(),
-                cap: cap.max(1),
-            }),
+            indices: RwLock::new(BoundedFifoCache::new(cap)),
         }
     }
 
