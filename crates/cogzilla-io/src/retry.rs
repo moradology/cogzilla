@@ -246,90 +246,96 @@ pub(crate) struct FetchSpec<'a> {
     pub max_retries: u32,
 }
 
-/// Release an AIMD permit on a transport error and sleep for backoff if retryable.
-/// Returns `Ok(())` when the caller should retry, or `Err` when terminal.
-pub(crate) async fn handle_transport_error(
+pub(crate) enum AttemptError {
+    Fail(IoError),
+    Backoff(Duration, IoError),
+}
+
+impl From<IoError> for AttemptError {
+    fn from(error: IoError) -> Self {
+        Self::Fail(error)
+    }
+}
+
+impl AttemptError {
+    pub(crate) async fn retry(
+        self,
+        attempt: u32,
+        max_retries: u32,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), IoError> {
+        match self {
+            Self::Backoff(delay, _)
+                if attempt < max_retries && sleep_before_retry(delay, deadline).await =>
+            {
+                Ok(())
+            }
+            Self::Fail(error) | Self::Backoff(_, error) => Err(error),
+        }
+    }
+}
+
+fn transport_error(
     e: reqwest::Error,
     permit: Option<AimdPermit<'_>>,
     attempt: u32,
-    max_retries: u32,
-    overall_deadline: tokio::time::Instant,
-) -> Result<(), IoError> {
-    if let Some(p) = permit {
-        if e.is_timeout() {
-            p.on_throttle();
-        } else {
-            drop(p);
-        }
-    }
-    if attempt < max_retries
-        && is_retryable_transport_error(&e)
-        && sleep_before_retry(retry_backoff_duration(attempt, None), overall_deadline).await
+) -> AttemptError {
+    if let Some(p) = permit
+        && e.is_timeout()
     {
-        return Ok(());
+        p.on_throttle();
     }
-    Err(io_error_from_reqwest(e))
+    let retryable = is_retryable_transport_error(&e);
+    let error = io_error_from_reqwest(e);
+    if retryable {
+        AttemptError::Backoff(retry_backoff_duration(attempt, None), error)
+    } else {
+        AttemptError::Fail(error)
+    }
 }
 
-/// Send `req` under `overall_deadline`, handling timeout and retryable transport errors.
-/// Returns `Ok(Some((resp, permit)))` on response, `Ok(None)` to retry, or `Err` when terminal.
 pub(crate) async fn send_with_deadline<'a>(
     req: reqwest::RequestBuilder,
     permit: Option<AimdPermit<'a>>,
-    attempt: u32,
-    max_retries: u32,
-    fetch_deadline: Duration,
-    overall_deadline: tokio::time::Instant,
-    redacted_url: &str,
-) -> Result<Option<(reqwest::Response, Option<AimdPermit<'a>>)>, IoError> {
-    match tokio::time::timeout_at(overall_deadline, req.send()).await {
-        Ok(Ok(r)) => Ok(Some((r, permit))),
-        Ok(Err(e)) => {
-            handle_transport_error(e, permit, attempt, max_retries, overall_deadline).await?;
-            Ok(None)
-        }
+    ctx: &AttemptContext<'_>,
+) -> Result<(reqwest::Response, Option<AimdPermit<'a>>), AttemptError> {
+    match tokio::time::timeout_at(ctx.overall_deadline, req.send()).await {
+        Ok(Ok(resp)) => Ok((resp, permit)),
+        Ok(Err(e)) => Err(transport_error(e, permit, ctx.attempt)),
         Err(_) => {
             if let Some(p) = permit {
                 p.on_throttle();
             }
-            Err(deadline_exceeded_error(fetch_deadline, redacted_url))
+            Err(deadline_exceeded_error(ctx.fetch_deadline, &ctx.redacted_url).into())
         }
     }
 }
 
-/// Drop a retryable error response *before* releasing the origin permit (#1666), signal throttle
-/// on `429` or `503`+`Retry-After`, and sleep for backoff if retries remain.
-/// Returns `true` when the caller should retry.
-pub(crate) async fn handle_retryable_status_response(
+fn retryable_status_error(
     resp: reqwest::Response,
-    status: u16,
     permit: Option<AimdPermit<'_>>,
-    attempt: u32,
-    max_retries: u32,
-    overall_deadline: tokio::time::Instant,
-) -> bool {
-    let has_retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
-    let retry_after = resp
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
+    ctx: AttemptContext<'_>,
+) -> AttemptError {
+    let status = resp.status().as_u16();
+    let header = resp.headers().get(reqwest::header::RETRY_AFTER);
+    let throttle = is_throttle_response(status, header.is_some());
+    let retry_after = header
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok());
-    // Drop the unread error response *before* releasing the origin permit and sleeping
-    // so a stalled 429/503 body never holds a connection past permit release (#1666).
+        .and_then(|s| s.trim().parse().ok());
+    // Release the unread response before the origin permit (#1666).
     drop(resp);
-    if let Some(p) = permit {
-        if is_throttle_response(status, has_retry_after) {
-            p.on_throttle();
-        } else {
-            drop(p);
-        }
+    if let Some(p) = permit
+        && throttle
+    {
+        p.on_throttle();
     }
-    attempt < max_retries
-        && sleep_before_retry(
-            retry_backoff_duration(attempt, retry_after),
-            overall_deadline,
-        )
-        .await
+    AttemptError::Backoff(
+        retry_backoff_duration(ctx.attempt, retry_after),
+        IoError::HttpStatus {
+            status,
+            url: ctx.redacted_url,
+        },
+    )
 }
 
 /// Drain the tiny 1-byte body on `206 Partial Content` (for `Range: bytes=0-0`) while still
@@ -362,7 +368,6 @@ pub(crate) async fn drain_revalidation_206(
 /// Per-attempt retry, deadline, URL, and metrics context shared by response-completion helpers.
 pub(crate) struct AttemptContext<'a> {
     pub attempt: u32,
-    pub max_retries: u32,
     pub fetch_deadline: Duration,
     pub overall_deadline: tokio::time::Instant,
     pub redacted_url: String,
@@ -375,7 +380,7 @@ async fn read_body_with_deadline(
     body_cap: Option<usize>,
     treat_too_large_as_range_unsupported: bool,
     ctx: AttemptContext<'_>,
-) -> Result<Option<Bytes>, IoError> {
+) -> Result<Bytes, AttemptError> {
     let body_future = async {
         if let Some(cap) = body_cap {
             read_response_capped(resp, cap).await
@@ -392,39 +397,26 @@ async fn read_body_with_deadline(
                 m.remote_bytes_fetched
                     .fetch_add(data.len() as u64, Ordering::Relaxed);
             }
-            Ok(Some(data))
+            Ok(data)
         }
         Ok(Err(IoError::ResponseTooLarge { .. })) if treat_too_large_as_range_unsupported => {
             Err(IoError::RangeNotSupported {
                 url: ctx.redacted_url,
-            })
+            }
+            .into())
         }
-        Ok(Err(IoError::Http(e))) => {
-            handle_transport_error(
-                e,
-                permit,
-                ctx.attempt,
-                ctx.max_retries,
-                ctx.overall_deadline,
-            )
-            .await?;
-            Ok(None)
-        }
-        Ok(Err(e)) => Err(e),
+        Ok(Err(IoError::Http(e))) => Err(transport_error(e, permit, ctx.attempt)),
+        Ok(Err(e)) => Err(e.into()),
         Err(_) => {
             if let Some(p) = permit {
                 p.on_throttle();
             }
-            Err(deadline_exceeded_error(
-                ctx.fetch_deadline,
-                &ctx.redacted_url,
-            ))
+            Err(deadline_exceeded_error(ctx.fetch_deadline, &ctx.redacted_url).into())
         }
     }
 }
 
 /// Classify and read a single GET response (ranged, suffix, or whole-object).
-/// Returns `Ok(Some(RangeResponse))` on success, `Ok(None)` when the caller should retry, or `Err`.
 pub(crate) async fn finish_classified_get_response(
     resp: reqwest::Response,
     permit: Option<AimdPermit<'_>>,
@@ -433,8 +425,7 @@ pub(crate) async fn finish_classified_get_response(
     max_full_response_len: Option<u64>,
     body_cap: Option<usize>,
     ctx: AttemptContext<'_>,
-) -> Result<Option<RangeResponse>, IoError> {
-    let status = resp.status().as_u16();
+) -> Result<RangeResponse, AttemptError> {
     let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
     let read_spec = ReadSpec {
         url_redacted: &ctx.redacted_url,
@@ -447,71 +438,53 @@ pub(crate) async fn finish_classified_get_response(
 
     let content_range_total = match decision {
         ReadDecision::Retryable => {
-            if handle_retryable_status_response(
-                resp,
-                status,
-                permit,
-                ctx.attempt,
-                ctx.max_retries,
-                ctx.overall_deadline,
-            )
-            .await
-            {
-                return Ok(None);
-            }
-            return Err(IoError::HttpStatus {
-                status,
-                url: ctx.redacted_url,
-            });
+            return Err(retryable_status_error(resp, permit, ctx));
         }
         ReadDecision::Unsatisfiable => {
             return Err(IoError::HttpStatus {
                 status: 416,
                 url: ctx.redacted_url,
-            });
+            }
+            .into());
         }
         ReadDecision::Partial { total } => total,
         ReadDecision::Full => None,
     };
 
-    let Some(data) = read_body_with_deadline(
+    let data = read_body_with_deadline(
         resp,
         permit,
         body_cap,
         matches!(decision, ReadDecision::Full) && !matches!(shape, ReadShape::Whole),
         ctx,
     )
-    .await?
-    else {
-        return Ok(None);
-    };
+    .await?;
 
     let total_size = match decision {
         ReadDecision::Partial { .. } => content_range_total,
         _ => Some(data.len() as u64),
     };
-    Ok(Some(RangeResponse {
+    Ok(RangeResponse {
         bytes: data,
         etag: resp_etag,
         last_modified: resp_lm,
         total_size,
-    }))
+    })
 }
 
 /// Complete a single 1-byte conditional revalidation response (`304`, `200`/`206`, or retryable).
-/// Returns `Ok(Some(unchanged))`, `Ok(None)` to retry, or `Err` on terminal status.
 pub(crate) async fn finish_revalidation_response(
     resp: reqwest::Response,
     permit: Option<AimdPermit<'_>>,
     validator: &RemoteValidator,
     ctx: AttemptContext<'_>,
-) -> Result<Option<bool>, IoError> {
+) -> Result<bool, AttemptError> {
     let status = resp.status().as_u16();
     if status == 304 {
         if let Some(p) = permit {
             p.on_success();
         }
-        return Ok(Some(true));
+        return Ok(true);
     }
     if status == 200 || status == 206 {
         let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
@@ -523,69 +496,56 @@ pub(crate) async fn finish_revalidation_response(
             },
         );
         drain_revalidation_206(resp, status, ctx.overall_deadline, permit).await;
-        return Ok(Some(unchanged));
+        return Ok(unchanged);
     }
-    if is_retryable_status(status)
-        && handle_retryable_status_response(
-            resp,
-            status,
-            permit,
-            ctx.attempt,
-            ctx.max_retries,
-            ctx.overall_deadline,
-        )
-        .await
-    {
-        return Ok(None);
+    if is_retryable_status(status) {
+        return Err(retryable_status_error(resp, permit, ctx));
     }
     Err(IoError::HttpStatus {
         status,
         url: ctx.redacted_url,
-    })
+    }
+    .into())
 }
 
-async fn send_limiter_attempt<'a, F>(
-    build_req: &mut F,
-    attempt: u32,
+async fn run_attempts<'a, F, T, Fut>(
+    mut build_req: F,
     max_retries: u32,
-    fetch_deadline: Duration,
-    overall_deadline: tokio::time::Instant,
     limiter: &'a AimdLimiter,
     metrics: &'a IoMetrics,
-) -> Result<Option<(reqwest::Response, Option<AimdPermit<'a>>, AttemptContext<'a>)>, IoError>
+    finish: impl Fn(reqwest::Response, Option<AimdPermit<'a>>, AttemptContext<'a>) -> Fut,
+) -> Result<T, IoError>
 where
     F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
+    Fut: Future<Output = Result<T, AttemptError>>,
 {
-    // Acquire AIMD concurrency permit before building/signing the request so queued tasks
-    // do not hold stale SigV4 / SharedKey timestamps under congestion.
-    let permit = limiter.acquire_until(overall_deadline).await?;
-    let (req, redacted_url) = build_req()?;
-    metrics.remote_range_requests.fetch_add(1, Ordering::Relaxed);
-    let Some((resp, permit)) = send_with_deadline(
-        req,
-        Some(permit),
-        attempt,
-        max_retries,
-        fetch_deadline,
-        overall_deadline,
-        &redacted_url,
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    Ok(Some((
-        resp,
-        permit,
-        AttemptContext {
+    let fetch_deadline = limiter.fetch_deadline();
+    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
+    let mut attempt = 0;
+    loop {
+        // Acquire before signing so queued requests use fresh timestamps.
+        let permit = limiter.acquire_until(overall_deadline).await?;
+        let (req, redacted_url) = build_req()?;
+        metrics
+            .remote_range_requests
+            .fetch_add(1, Ordering::Relaxed);
+        let ctx = AttemptContext {
             attempt,
-            max_retries,
             fetch_deadline,
             overall_deadline,
             redacted_url,
             metrics: Some(metrics),
-        },
-    )))
+        };
+        let result = match send_with_deadline(req, Some(permit), &ctx).await {
+            Ok((resp, permit)) => finish(resp, permit, ctx).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(value) => return Ok(value),
+            Err(error) => error.retry(attempt, max_retries, overall_deadline).await?,
+        }
+        attempt += 1;
+    }
 }
 
 /// Execute an HTTP GET (ranged or whole-object) through the single shared retry, AIMD concurrency
@@ -605,7 +565,7 @@ where
 /// Like [`execute_get_with_retry`], allowing callers such as suffix reads (`Range: bytes=-N`)
 /// to supply an explicit [`ReadShape`] when `spec.range` is `None`.
 pub(crate) async fn execute_get_with_shape_and_retry<F>(
-    mut build_req: F,
+    build_req: F,
     spec: FetchSpec<'_>,
     shape_override: Option<ReadShape>,
     limiter: &AimdLimiter,
@@ -632,43 +592,24 @@ where
         ReadShape::Suffix | ReadShape::UnsupportedRange => spec.max_bytes.map(|m| m as u64),
     };
 
-    let fetch_deadline = limiter.fetch_deadline();
-    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
-
-    for attempt in 0..=spec.max_retries {
-        let Some((resp, permit, ctx)) = send_limiter_attempt(
-            &mut build_req,
-            attempt,
-            spec.max_retries,
-            fetch_deadline,
-            overall_deadline,
-            limiter,
-            metrics,
-        )
-        .await?
-        else {
-            continue;
-        };
-
-        if let Some(rr) = finish_classified_get_response(
-            resp,
-            permit,
-            eff_shape,
-            spec.validator,
-            max_full_response_len,
-            eff_cap,
-            ctx,
-        )
-        .await?
-        {
-            return Ok(rr);
-        }
-    }
-
-    Err(IoError::HttpStatus {
-        status: 503,
-        url: String::new(),
-    })
+    run_attempts(
+        build_req,
+        spec.max_retries,
+        limiter,
+        metrics,
+        |resp, permit, ctx| {
+            finish_classified_get_response(
+                resp,
+                permit,
+                eff_shape,
+                spec.validator,
+                max_full_response_len,
+                eff_cap,
+                ctx,
+            )
+        },
+    )
+    .await
 }
 
 /// Helper for callers that only need the raw `Bytes` from [`execute_get_with_retry`].
@@ -692,7 +633,7 @@ where
 /// Returns `Ok(None)` on `304 Not Modified`, or `Ok(Some(RangeResponse))` on `200 OK` carrying
 /// the object bytes and any `ETag` / `Last-Modified` validators returned by the origin.
 pub(crate) async fn execute_conditional_get_with_retry<F>(
-    mut build_req: F,
+    build_req: F,
     max_bytes: usize,
     max_retries: u32,
     limiter: &AimdLimiter,
@@ -702,77 +643,44 @@ where
     F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
 {
     let _upstream_wait = crate::upstream_wait::track_upstream_wait();
-    let fetch_deadline = limiter.fetch_deadline();
-    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
-
-    for attempt in 0..=max_retries {
-        let Some((resp, permit, ctx)) = send_limiter_attempt(
-            &mut build_req,
-            attempt,
-            max_retries,
-            fetch_deadline,
-            overall_deadline,
-            limiter,
-            metrics,
-        )
-        .await?
-        else {
-            continue;
-        };
-
-        let status = resp.status().as_u16();
-        if status == 304 {
-            if let Some(p) = permit {
-                p.on_success();
+    run_attempts(
+        build_req,
+        max_retries,
+        limiter,
+        metrics,
+        |resp, permit, ctx| async move {
+            let status = resp.status().as_u16();
+            if status == 304 {
+                if let Some(p) = permit {
+                    p.on_success();
+                }
+                return Ok(None);
             }
-            return Ok(None);
-        }
 
-        if is_retryable_status(status) {
-            if handle_retryable_status_response(
-                resp,
-                status,
-                permit,
-                attempt,
-                max_retries,
-                overall_deadline,
-            )
-            .await
-            {
-                continue;
+            if is_retryable_status(status) {
+                return Err(retryable_status_error(resp, permit, ctx));
             }
-            return Err(IoError::HttpStatus {
-                status,
-                url: ctx.redacted_url,
-            });
-        }
+            if status != 200 {
+                return Err(IoError::HttpStatus {
+                    status,
+                    url: ctx.redacted_url,
+                }
+                .into());
+            }
 
-        if status != 200 {
-            return Err(IoError::HttpStatus {
-                status,
-                url: ctx.redacted_url,
-            });
-        }
+            let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
+            let data = read_body_with_deadline(resp, permit, Some(max_bytes), false, ctx).await?;
 
-        let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
-        let Some(data) = read_body_with_deadline(resp, permit, Some(max_bytes), false, ctx).await?
-        else {
-            continue;
-        };
-
-        let total_size = Some(data.len() as u64);
-        return Ok(Some(RangeResponse {
-            bytes: data,
-            etag: resp_etag,
-            last_modified: resp_lm,
-            total_size,
-        }));
-    }
-
-    Err(IoError::HttpStatus {
-        status: 503,
-        url: String::new(),
-    })
+            let total_size = Some(data.len() as u64);
+            Ok(Some(RangeResponse {
+                bytes: data,
+                etag: resp_etag,
+                last_modified: resp_lm,
+                total_size,
+            }))
+        },
+    )
+    .await
 }
 
 /// Execute a 1-byte conditional revalidation GET (`Range: bytes=0-0` + `If-None-Match` or
@@ -782,7 +690,7 @@ where
 /// `ETag`/`Last-Modified`, `Ok(false)` when the validator changed, or `Err` on HTTP/transport
 /// failure (e.g. `404` when deleted).
 pub(crate) async fn execute_revalidate_with_retry<F>(
-    mut build_req: F,
+    build_req: F,
     validator: &RemoteValidator,
     max_retries: u32,
     limiter: &AimdLimiter,
@@ -795,35 +703,14 @@ where
         return Ok(false);
     }
     let _upstream_wait = crate::upstream_wait::track_upstream_wait();
-    let fetch_deadline = limiter.fetch_deadline();
-    let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
-
-    for attempt in 0..=max_retries {
-        let Some((resp, permit, ctx)) = send_limiter_attempt(
-            &mut build_req,
-            attempt,
-            max_retries,
-            fetch_deadline,
-            overall_deadline,
-            limiter,
-            metrics,
-        )
-        .await?
-        else {
-            continue;
-        };
-
-        if let Some(unchanged) =
-            finish_revalidation_response(resp, permit, validator, ctx).await?
-        {
-            return Ok(unchanged);
-        }
-    }
-
-    Err(IoError::HttpStatus {
-        status: 503,
-        url: String::new(),
-    })
+    run_attempts(
+        build_req,
+        max_retries,
+        limiter,
+        metrics,
+        |resp, permit, ctx| finish_revalidation_response(resp, permit, validator, ctx),
+    )
+    .await
 }
 
 #[cfg(test)]

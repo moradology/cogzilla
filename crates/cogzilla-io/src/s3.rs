@@ -1335,20 +1335,15 @@ impl S3AttemptState {
                 range_header,
                 sign_range,
             );
-            let Some((resp, permit)) = crate::retry::send_with_deadline(
-                req,
-                permit,
-                self.attempt,
-                ctx.cfg.max_retries,
-                self.fetch_deadline,
-                self.overall_deadline,
-                &redacted_url,
-            )
-            .await?
-            else {
-                self.attempt += 1;
-                continue;
-            };
+            let attempt_ctx = self.attempt_ctx(redacted_url, ctx.metrics);
+            let (resp, permit) =
+                match crate::retry::send_with_deadline(req, permit, &attempt_ctx).await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        self.retry(error, ctx.cfg.max_retries).await?;
+                        continue;
+                    }
+                };
             let status = resp.status().as_u16();
             if let Some(discovered) =
                 discover_s3_region_redirect(status, resp.headers(), &self.region, self.region_redirected)
@@ -1361,21 +1356,31 @@ impl S3AttemptState {
             return Ok(S3AttemptResponse {
                 resp,
                 permit,
-                redacted_url,
+                redacted_url: attempt_ctx.redacted_url,
                 fallback_error,
             });
         }
     }
 
+    async fn retry(
+        &mut self,
+        error: crate::retry::AttemptError,
+        max_retries: u32,
+    ) -> Result<(), IoError> {
+        error
+            .retry(self.attempt, max_retries, self.overall_deadline)
+            .await?;
+        self.attempt += 1;
+        Ok(())
+    }
+
     fn attempt_ctx<'a>(
         &self,
         redacted_url: String,
-        max_retries: u32,
         metrics: Option<&'a crate::error::IoMetrics>,
     ) -> crate::retry::AttemptContext<'a> {
         crate::retry::AttemptContext {
             attempt: self.attempt,
-            max_retries,
             fetch_deadline: self.fetch_deadline,
             overall_deadline: self.overall_deadline,
             redacted_url,
@@ -1417,16 +1422,18 @@ pub(crate) async fn revalidate_s3_object(
             })
             .await?;
 
-        let attempt_ctx = state.attempt_ctx(redacted_url, ctx.cfg.max_retries, None);
-        if let Some(unchanged) =
-            crate::retry::finish_revalidation_response(resp, permit, validator, attempt_ctx)
-                .await
-                .map_err(|e| attach_credential_diagnostic(e, fallback_error))?
+        let attempt_ctx = state.attempt_ctx(redacted_url, None);
+        match crate::retry::finish_revalidation_response(resp, permit, validator, attempt_ctx).await
         {
-            state.record_region_if_redirected();
-            return Ok(unchanged);
+            Ok(unchanged) => {
+                state.record_region_if_redirected();
+                return Ok(unchanged);
+            }
+            Err(error) => state
+                .retry(error, ctx.cfg.max_retries)
+                .await
+                .map_err(|e| attach_credential_diagnostic(e, fallback_error))?,
         }
-        state.attempt += 1;
     }
 }
 
@@ -1521,8 +1528,8 @@ async fn fetch_s3_query_inner(
             })
             .await?;
 
-        let attempt_ctx = state.attempt_ctx(redacted_url, ctx.cfg.max_retries, ctx.metrics);
-        if let Some(rr) = crate::retry::finish_classified_get_response(
+        let attempt_ctx = state.attempt_ctx(redacted_url, ctx.metrics);
+        match crate::retry::finish_classified_get_response(
             resp,
             permit,
             shape,
@@ -1532,12 +1539,16 @@ async fn fetch_s3_query_inner(
             attempt_ctx,
         )
         .await
-        .map_err(|e| attach_credential_diagnostic(e, fallback_error))?
         {
-            state.record_region_if_redirected();
-            return Ok(rr);
+            Ok(rr) => {
+                state.record_region_if_redirected();
+                return Ok(rr);
+            }
+            Err(error) => state
+                .retry(error, ctx.cfg.max_retries)
+                .await
+                .map_err(|e| attach_credential_diagnostic(e, fallback_error))?,
         }
-        state.attempt += 1;
     }
 }
 

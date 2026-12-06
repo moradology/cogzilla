@@ -527,6 +527,7 @@ pub(crate) struct JpegParams {
 pub struct JpegReadbackTicket {
     encoder_id: u64,
     generation: u64,
+    used_oversized: bool,
     out_bytes: u64,
     width: u32,
     height: u32,
@@ -607,7 +608,6 @@ pub struct GpuJpegEncoder {
     active_ticket_gen: Option<u64>,
     next_ticket_gen: u64,
     shrink_tracker: IdleShrinkTracker,
-    used_oversized_this_job: bool,
 }
 
 impl std::fmt::Debug for GpuJpegEncoder {
@@ -661,7 +661,6 @@ impl GpuJpegEncoder {
             active_ticket_gen: None,
             next_ticket_gen: 1,
             shrink_tracker: IdleShrinkTracker::new(),
-            used_oversized_this_job: false,
         }
     }
 
@@ -699,14 +698,17 @@ impl GpuJpegEncoder {
                 "JPEG RGBA8 input ({expected} bytes) exceeds adapter max_storage_buffer_binding_size ({max_binding} bytes)"
             )));
         }
-        if expected > MAX_RETAINED_SRC_BYTES {
-            self.used_oversized_this_job = true;
-        }
         SRC_BUF_SPEC.grow_pow2(&self.device, &mut self.src_buf, expected, Some(max_binding))?;
         self.queue
             .write_buffer(self.src_buf.get(), 0, &rgba[..expected]);
         let src_buf = self.src_buf.get().clone();
-        self.encode_rgba8_from_buffer_inner(&src_buf, width, height, quality)
+        self.encode_rgba8_from_buffer_inner(
+            &src_buf,
+            width,
+            height,
+            quality,
+            expected > MAX_RETAINED_SRC_BYTES,
+        )
     }
 
     /// Encode an RGBA8 image already resident in a GPU `STORAGE` buffer (zero CPU→GPU upload).
@@ -723,7 +725,7 @@ impl GpuJpegEncoder {
                 "invalid RGBA8 dimensions for GPU JPEG".into(),
             ));
         }
-        self.encode_rgba8_from_buffer_inner(src_buf, width, height, quality)
+        self.encode_rgba8_from_buffer_inner(src_buf, width, height, quality, false)
     }
 
     /// Record the GPU 4:2:0 YCbCr + 8×8 FDCT + Quantize + Zigzag compute pass and staging copy
@@ -758,9 +760,6 @@ impl GpuJpegEncoder {
                 "JPEG coeff output ({} bytes) exceeds adapter max_storage_buffer_binding_size",
                 total_words.saturating_mul(4)
             )));
-        }
-        if total_words > MAX_RETAINED_OUT_WORDS {
-            self.used_oversized_this_job = true;
         }
         if total_words > self.out.capacity() {
             let next_cap = total_words.next_power_of_two().min(max_words);
@@ -814,6 +813,7 @@ impl GpuJpegEncoder {
         Ok(JpegReadbackTicket {
             encoder_id: self.encoder_id,
             generation,
+            used_oversized: total_words > MAX_RETAINED_OUT_WORDS,
             out_bytes,
             width,
             height,
@@ -841,9 +841,8 @@ impl GpuJpegEncoder {
             ticket.out_bytes,
             |mapped| huffman_encode_coeffs(mapped, ticket.width, ticket.height, ticket.quality),
         );
-        let used_oversized = std::mem::take(&mut self.used_oversized_this_job);
         if res.is_ok() {
-            self.maybe_shrink_oversized(used_oversized);
+            self.maybe_shrink_oversized(ticket.used_oversized);
         }
         res
     }
@@ -870,14 +869,16 @@ impl GpuJpegEncoder {
         width: u32,
         height: u32,
         quality: u8,
+        oversized_upload: bool,
     ) -> Result<Vec<u8>, GpuError> {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("cogzilla-jpeg-enc"),
             });
-        let ticket =
+        let mut ticket =
             self.record_encode_rgba8_from_buffer(&mut encoder, src_buf, width, height, quality)?;
+        ticket.used_oversized |= oversized_upload;
         self.queue.submit(Some(encoder.finish()));
         self.readback_jpeg(ticket)
     }
@@ -1351,6 +1352,7 @@ mod tests {
         let ticket = JpegReadbackTicket {
             encoder_id: 7,
             generation: 3,
+            used_oversized: false,
             out_bytes: 12_288,
             width: 64,
             height: 64,
