@@ -29,7 +29,8 @@ use crate::mosaic::fold::{
 use crate::mosaic::render_ops::{
     MAX_MEDIAN_BUFFER_BYTES, MosaicHeaders, RawSceneFoldParams, RenderedFoldScene,
     SceneCrsBboxParams, SceneFoldMeta, default_raw_band_count, reads_whole_numbers,
-    render_scene_crs_bbox, render_scene_with_prepaid_score_raw, scene_data_bands_and_dtype,
+    render_first_scene_payload, render_scene_crs_bbox, render_scene_with_prepaid_score_raw,
+    scene_data_bands_and_dtype,
     try_open_scene_cogs,
 };
 use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
@@ -303,7 +304,6 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
         let scene_needs_f64 = cogs
             .iter()
             .any(|c| c.index.full_res().sample_type.needs_f64());
-        let scene_has_continuous_alpha = scene_has_alpha && !scene_needs_f64;
         let mut scratch = scene_bytes;
         if method.accepts_quality_expr() && opts.has_expr {
             scratch = scratch.saturating_add(
@@ -344,11 +344,14 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 },
                 "width, height, or band count",
             )?;
-            let fetch_fmt = if scene_has_continuous_alpha { OutputFormat::Npy } else { OutputFormat::RawF64 };
-            let Some(raw) = tracker.observe_render(
-                crate::bbox::core::with_scene_scratch(
+            let alpha_credit = if configured { (scratch - scene_bytes) as u64 } else { 0 };
+            let Some(payload) = tracker.observe_render(
+                render_first_scene_payload(
+                    tiler,
+                    &make_scene_params(OutputFormat::RawF64, false, true),
+                    carry_alpha,
                     credit,
-                    render_scene_crs_bbox(tiler, &make_scene_params(fetch_fmt, false, true)),
+                    alpha_credit,
                 )
                 .await,
                 scene,
@@ -357,41 +360,21 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 continue;
             };
             let acc = first_acc.get_or_insert_with(|| FirstAccumulator::f64(total_px, None));
-            let alpha_buf = if carry_alpha {
-                Some(first_alpha_out.get_or_insert_with(|| vec![0.0f32; total_px]).as_mut_slice())
-            } else {
-                None
-            };
-            let expected_nb = bands.output_bands().max(1);
+            let alpha_buf = carry_alpha
+                .then(|| first_alpha_out.get_or_insert_with(|| vec![0.0f32; total_px]).as_mut_slice());
             let integer =
                 reads_whole_numbers(opts.unscale, &bands, sample_type) && scene_rule.is_all_integer();
             let round = SceneRounding::of(integer, sample_type, resample);
-            if scene_has_continuous_alpha {
-                first_used_continuous_alpha = true;
-                if let Some(alpha_buf) = alpha_buf {
-                    acc.push_f32_npy_into_f64_with_alpha(&raw, expected_nb, out_h as usize, out_w as usize, round, alpha_buf)?;
-                }
-            } else if scene_has_alpha {
-                let alpha_npy = crate::bbox::core::with_scene_scratch(
-                    if configured {
-                        (scratch - scene_bytes) as u64
-                    } else {
-                        0
-                    },
-                    render_scene_crs_bbox(
-                        tiler,
-                        &make_scene_params(OutputFormat::Npy, false, true),
-                    ),
-                )
-                .await?;
-                first_used_continuous_alpha = true;
-                if let Some(alpha_buf) = alpha_buf {
-                    acc.push_f64_bytes_with_npy_alpha(&raw, &alpha_npy, expected_nb, out_h as usize, out_w as usize, round, alpha_buf)?;
-                }
-            } else {
-                acc.push_f64_bytes_exact_with_alpha(&raw, expected_nb, out_h as usize, out_w as usize, round, alpha_buf)?;
-            }
-            acc.merge_dtype(scene_rule);
+            payload.push_f64(
+                acc,
+                bands.output_bands().max(1),
+                out_h as usize,
+                out_w as usize,
+                round,
+                scene_rule,
+                alpha_buf,
+                &mut first_used_continuous_alpha,
+            )?;
             tracker.used_assets.extend(scene.iter().cloned());
             if acc.is_complete() {
                 break;
