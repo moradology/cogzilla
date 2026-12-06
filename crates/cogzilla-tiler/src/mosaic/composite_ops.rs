@@ -27,9 +27,10 @@ use crate::mosaic::fold::{
     resolve_f64_npy_sample_type,
 };
 use crate::mosaic::render_ops::{
-    MAX_MEDIAN_BUFFER_BYTES, RawSceneFoldParams, RenderedFoldScene, SceneCrsBboxParams, default_raw_band_count,
-    last_band_absent, reads_whole_numbers, render_scene_crs_bbox, render_scene_with_prepaid_score_raw,
-    MosaicHeaders, scene_data_bands_and_dtype, try_open_scene_cogs,
+    MAX_MEDIAN_BUFFER_BYTES, MosaicHeaders, RawSceneFoldParams, RenderedFoldScene,
+    SceneCrsBboxParams, SceneFoldMeta, default_raw_band_count, reads_whole_numbers,
+    render_scene_crs_bbox, render_scene_with_prepaid_score_raw, scene_data_bands_and_dtype,
+    try_open_scene_cogs,
 };
 use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
 
@@ -434,12 +435,14 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             )? else {
                 continue;
             };
-            let integer =
-                reads_whole_numbers(opts.unscale, &bands, sample_type) && scene_rule.is_all_integer();
-            let round = SceneRounding::of(integer, sample_type, resample);
-            let score_round =
-                SceneRounding::of(!opts.unscale && scene_rule.is_all_integer(), sample_type, resample);
-            let absent = last_band_absent(&bands, &cogs, opts.nodata);
+            let meta = SceneFoldMeta::for_scene(
+                &cogs,
+                &bands,
+                sample_type,
+                resample,
+                opts.unscale,
+                opts.nodata,
+            );
             if !fold_state.push_raw(
                 use_f64,
                 bands.output_bands().max(1),
@@ -454,13 +457,9 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     last_band_scores: last_band_scores.as_ref(),
                     n_px: total_px,
                     method,
-                    dtype_rule: scene_rule,
-                    integer,
-                    absent,
+                    meta,
                     quality_expr: opts.quality_expr,
                     limit_hint: "width, height, or band count",
-                    round,
-                    score_round,
                 },
             )? {
                 continue;
@@ -910,16 +909,14 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         )? else {
             continue;
         };
-        let scene_rule: DtypeRule = cogs
-            .iter()
-            .map(|c| c.index.full_res().sample_type)
-            .collect();
-        let integer =
-            reads_whole_numbers(opts.unscale, &bands, sample_type) && scene_rule.is_all_integer();
-        let round = SceneRounding::of(integer, sample_type, opts.resample);
-        let score_round =
-            SceneRounding::of(!opts.unscale && scene_rule.is_all_integer(), sample_type, opts.resample);
-        let absent = last_band_absent(&bands, &cogs, opts.nodata);
+        let meta = SceneFoldMeta::for_scene(
+            &cogs,
+            &bands,
+            sample_type,
+            opts.resample,
+            opts.unscale,
+            opts.nodata,
+        );
         if !fold_state.push_raw(
             use_f64,
             bands.output_bands().max(1),
@@ -930,13 +927,9 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
                 last_band_scores: last_band_scores.as_ref(),
                 n_px: total_px,
                 method,
-                dtype_rule: scene_rule,
-                integer,
-                absent,
+                meta,
                 quality_expr: opts.quality_expr,
                 limit_hint: "max_size, width, height, or band count",
-                round,
-                score_round,
             },
         )? {
             continue;

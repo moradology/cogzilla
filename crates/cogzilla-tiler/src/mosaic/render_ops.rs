@@ -180,6 +180,43 @@ pub(crate) async fn try_open_scene_cogs<S: CogBlockStore>(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SceneFoldMeta {
+    pub(crate) dtype_rule: DtypeRule,
+    pub(crate) integer: bool,
+    /// The scene's [`SceneRounding`], put on `raw` as it enters the fold.
+    pub(crate) round: Option<SceneRounding>,
+    /// The [`SceneRounding`] of the bands in `score_raw`, which may differ from `round` (an
+    /// expression's output is not rounded, the plain bands it scores on are).
+    pub(crate) score_round: Option<SceneRounding>,
+    pub(crate) absent: f64,
+}
+
+impl SceneFoldMeta {
+    pub(crate) fn for_scene(
+        cogs: &[Arc<OpenedCog>],
+        bands: &RenderStyle,
+        sample_type: SampleType,
+        resample: ResampleMode,
+        unscale: bool,
+        nodata: Option<f64>,
+    ) -> Self {
+        let dtype_rule: DtypeRule = cogs.iter().map(|c| c.index.full_res().sample_type).collect();
+        let integer = reads_whole_numbers(unscale, bands, sample_type) && dtype_rule.is_all_integer();
+        let round = SceneRounding::of(integer, sample_type, resample);
+        let score_round =
+            SceneRounding::of(!unscale && dtype_rule.is_all_integer(), sample_type, resample);
+        let absent = last_band_absent(bands, cogs, nodata);
+        Self {
+            dtype_rule,
+            integer,
+            round,
+            score_round,
+            absent,
+        }
+    }
+}
+
 pub(crate) struct RawSceneFoldParams<'a> {
     pub working_limit: usize,
     pub(crate) raw: &'a [u8],
@@ -187,16 +224,9 @@ pub(crate) struct RawSceneFoldParams<'a> {
     pub(crate) last_band_scores: Option<&'a SampledLastBand>,
     pub(crate) n_px: usize,
     pub(crate) method: Selection,
-    pub(crate) dtype_rule: DtypeRule,
-    pub(crate) integer: bool,
-    pub(crate) absent: f64,
+    pub(crate) meta: SceneFoldMeta,
     pub(crate) quality_expr: Option<&'a str>,
     pub(crate) limit_hint: &'a str,
-    /// The scene's [`SceneRounding`], put on `raw` as it enters the fold.
-    pub(crate) round: Option<SceneRounding>,
-    /// The [`SceneRounding`] of the bands in `score_raw`, which may differ from `round` (an
-    /// expression's output is not rounded, the plain bands it scores on are).
-    pub(crate) score_round: Option<SceneRounding>,
 }
 
 fn push_raw_scene_to_fold<'a, T>(
@@ -215,13 +245,16 @@ where
         last_band_scores,
         n_px,
         method,
-        dtype_rule,
-        integer,
-        absent,
+        meta:
+            SceneFoldMeta {
+                dtype_rule,
+                integer,
+                round,
+                score_round,
+                absent,
+            },
         quality_expr,
         limit_hint,
-        round,
-        score_round,
     } = *p;
     if step.as_ref().is_some_and(FoldStep::is_done) {
         return Ok(false);
@@ -687,11 +720,7 @@ where
     struct OpenedSceneOutcome {
         lut_info: (Arc<OpenedCog>, RenderStyle),
         rendered: Result<Option<RenderedFoldScene>, TilerError>,
-        dtype_rule: DtypeRule,
-        integer: bool,
-        round: Option<SceneRounding>,
-        score_round: Option<SceneRounding>,
-        absent: f64,
+        meta: SceneFoldMeta,
     }
     struct ScenePipelineOutcome {
         local_tracker: SceneErrorTracker,
@@ -714,10 +743,6 @@ where
                 });
             };
             let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
-            let scene_dtype_rule: DtypeRule = cogs
-                .iter()
-                .map(|c| c.index.full_res().sample_type)
-                .collect();
             let mut scene_bands = treq_style.clone();
             scene_bands.drop_terrain_nodata_height();
             promote_by_last_band_style(
@@ -768,24 +793,21 @@ where
                 scene,
                 true,
             );
-            let integer = reads_whole_numbers(opts.unscale, &scene_bands, sample_type)
-                && scene_dtype_rule.is_all_integer();
-            let round = SceneRounding::of(integer, sample_type, resample);
-            // `score_raw` holds the bands as read, which round whatever the style is.
-            let score_round =
-                SceneRounding::of(!opts.unscale && scene_dtype_rule.is_all_integer(), sample_type, resample);
-            let absent = last_band_absent(&scene_bands, &cogs, opts.nodata);
+            let meta = SceneFoldMeta::for_scene(
+                &cogs,
+                &scene_bands,
+                sample_type,
+                resample,
+                opts.unscale,
+                opts.nodata,
+            );
             let lut_info = (Arc::clone(&cogs[0]), scene_bands);
             Ok(ScenePipelineOutcome {
                 local_tracker,
                 opened: Some(Box::new(OpenedSceneOutcome {
                     lut_info,
                     rendered,
-                    dtype_rule: scene_dtype_rule,
-                    integer,
-                    round,
-                    score_round,
-                    absent,
+                    meta,
                 })),
             })
         }
@@ -808,11 +830,7 @@ where
             let OpenedSceneOutcome {
                 lut_info: (first_cog, scene_bands),
                 rendered,
-                dtype_rule: scene_dtype_rule,
-                integer,
-                round,
-                score_round,
-                absent,
+                meta,
             } = *opened;
             if first_lut.is_none() && (opts.has_custom_colormap || !method.skips_custom_lut()) {
                 first_lut = resolve_lut(&first_cog, &scene_bands)?;
@@ -829,13 +847,9 @@ where
                         last_band_scores: last_band_scores.as_ref(),
                         n_px,
                         method,
-                        dtype_rule: scene_dtype_rule,
-                        integer,
-                        absent,
+                        meta,
                         quality_expr: opts.quality_expr,
                         limit_hint: "tile_size, buffer, or band count",
-                        round,
-                        score_round,
                     },
                 )?;
             }

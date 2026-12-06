@@ -479,13 +479,15 @@ fn push_raw_f64_scene_to_fold_preserves_wide_values_1281() {
                     last_band_scores: None,
                     n_px: 4,
                     method: Selection::Highest,
-                    dtype_rule: DtypeRule::of(SampleType::Float64),
-                    integer: false,
-                    absent: 0.0,
+                    meta: SceneFoldMeta {
+                        dtype_rule: DtypeRule::of(SampleType::Float64),
+                        integer: false,
+                        round: None,
+                        score_round: None,
+                        absent: 0.0,
+                    },
                     quality_expr: None,
                     limit_hint: "test",
-                    round: None,
-                    score_round: None,
                 },
             )
             .unwrap()
