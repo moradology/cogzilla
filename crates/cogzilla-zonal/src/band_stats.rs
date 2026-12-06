@@ -1706,33 +1706,10 @@ pub(crate) fn radix_sort_by_u32<T: Copy + Default>(data: &mut [T], key: impl Fn(
             c2[((k >> 16) & 0xFF) as usize] += 1;
             c3[(k >> 24) as usize] += 1;
         }
-        let k0 = key(&data[0]);
-        let mut passes: [(u32, &mut [usize; 256]); 4] = [
-            (0, &mut c0),
-            (8, &mut c1),
-            (16, &mut c2),
-            (24, &mut c3),
-        ];
-        if !passes
-            .iter()
-            .any(|(sh, c)| c[((k0 >> sh) & 0xFF) as usize] != n)
-        {
-            return;
-        }
-        let mut tmp = vec![T::default(); n];
-        let mut in_tmp = false;
-        for (sh, counts) in &mut passes {
-            let sh = *sh;
-            if counts[((k0 >> sh) & 0xFF) as usize] != n {
-                scatter_pass(data, &mut tmp, &mut in_tmp, &mut counts[..], |item| {
-                    ((key(item) >> sh) & 0xFF) as usize
-                });
-            }
-        }
-        if in_tmp {
-            data.copy_from_slice(&tmp);
-        }
-        return;
+        return run_radix_passes(data, |v| u64::from(key(v)), [
+            (0, 0xFF, &mut c0), (8, 0xFF, &mut c1),
+            (16, 0xFF, &mut c2), (24, 0xFF, &mut c3),
+        ]);
     }
 
     let mut c0 = [0usize; 2048];
@@ -1745,36 +1722,9 @@ pub(crate) fn radix_sort_by_u32<T: Copy + Default>(data: &mut [T], key: impl Fn(
         c2[(k >> 22) as usize] += 1;
     }
 
-    let k0 = key(&data[0]);
-    let a0 = c0[(k0 & 0x7FF) as usize] != n;
-    let a1 = c1[((k0 >> 11) & 0x7FF) as usize] != n;
-    let a2 = c2[(k0 >> 22) as usize] != n;
-    if !a0 && !a1 && !a2 {
-        return;
-    }
-
-    let mut tmp = vec![T::default(); n];
-    let mut in_tmp = false;
-
-    if a0 {
-        scatter_pass(data, &mut tmp, &mut in_tmp, &mut c0, |item| {
-            (key(item) & 0x7FF) as usize
-        });
-    }
-    if a1 {
-        scatter_pass(data, &mut tmp, &mut in_tmp, &mut c1, |item| {
-            ((key(item) >> 11) & 0x7FF) as usize
-        });
-    }
-    if a2 {
-        scatter_pass(data, &mut tmp, &mut in_tmp, &mut c2, |item| {
-            (key(item) >> 22) as usize
-        });
-    }
-
-    if in_tmp {
-        data.copy_from_slice(&tmp);
-    }
+    run_radix_passes(data, |v| u64::from(key(v)), [
+        (0, 0x7FF, &mut c0), (11, 0x7FF, &mut c1), (22, 0x3FF, &mut c2),
+    ]);
 }
 
 /// Sort finite `f32` slices in ascending numerical order using fused-histogram 3-pass
@@ -1809,33 +1759,36 @@ pub fn sort_f64_radix(data: &mut [f64]) {
         c5[(k >> 54) as usize] += 1;
     }
 
-    let k0 = f64_to_sortable_u64(data[0]);
-    let passes: [(u32, u64, &mut [usize]); 6] = [
+    run_radix_passes(data, |&v| f64_to_sortable_u64(v), [
         (0, 0x7FF, &mut c0),
         (11, 0x7FF, &mut c1),
         (22, 0x7FF, &mut c2),
         (33, 0x7FF, &mut c3),
         (44, 0x3FF, &mut c4),
         (54, 0x3FF, &mut c5),
-    ];
-    if !passes
-        .iter()
-        .any(|(sh, mask, counts)| counts[((k0 >> sh) & mask) as usize] != n)
-    {
+    ]);
+}
+
+fn run_radix_passes<T: Copy + Default, const N: usize>(
+    data: &mut [T],
+    key: impl Fn(&T) -> u64,
+    passes: [(u32, u64, &mut [usize]); N],
+) {
+    let first = key(&data[0]);
+    let n = data.len();
+    let mut active = passes.into_iter().filter(|(shift, mask, counts)| {
+        counts[((first >> shift) & mask) as usize] != n
+    }).peekable();
+    if active.peek().is_none() {
         return;
     }
-
-    let mut tmp = vec![0.0f64; n];
+    let mut tmp = vec![T::default(); n];
     let mut in_tmp = false;
-
-    for (sh, mask, counts) in passes {
-        if counts[((k0 >> sh) & mask) as usize] != n {
-            scatter_pass(data, &mut tmp, &mut in_tmp, counts, |&v| {
-                ((f64_to_sortable_u64(v) >> sh) & mask) as usize
-            });
-        }
+    for (shift, mask, counts) in active {
+        scatter_pass(data, &mut tmp, &mut in_tmp, counts, |item| {
+            ((key(item) >> shift) & mask) as usize
+        });
     }
-
     if in_tmp {
         data.copy_from_slice(&tmp);
     }

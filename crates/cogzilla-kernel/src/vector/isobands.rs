@@ -4,7 +4,6 @@
 //! [`super::contours::march_contours`]. Threshold ties belong to the upper band.
 
 use std::collections::HashMap;
-use std::f64::consts::TAU;
 
 use super::contours::{CellEdge, ContourGrid, EdgeAxis, EdgeKey, interp_edge, level_segments};
 use super::mvt::shoelace_2x_f64;
@@ -384,33 +383,11 @@ fn trace_closed_rings(
             let Some(cands) = out_adj.get(&cur_v) else {
                 break;
             };
-            let bx = prev_g[0] - cur_g[0];
-            let by = prev_g[1] - cur_g[1];
-            let base_ang = by.atan2(bx);
-
-            let mut best_idx: Option<usize> = None;
-            let mut best_ang = f64::INFINITY;
-            for &ci in cands {
-                if visited[ci] {
-                    continue;
-                }
-                let s = &segs[ci];
-                let fx = s.gv[0] - cur_g[0];
-                let fy = s.gv[1] - cur_g[1];
-                // Smallest CCW angle in Y-down (decreasing atan2) from backward vector `b`.
-                let mut diff = base_ang - fy.atan2(fx);
-                if diff <= 0.0 {
-                    diff += TAU;
-                }
-                if diff < best_ang {
-                    best_ang = diff;
-                    best_idx = Some(ci);
-                }
-            }
-            let Some(next_idx) = best_idx else {
+            let Some(next_idx) = super::take_rightmost_unvisited(
+                prev_g, cur_g, cands, &mut visited, |i| segs[i].gv,
+            ) else {
                 break;
             };
-            visited[next_idx] = true;
             let ns = &segs[next_idx];
             cur_v = ns.v;
             prev_g = cur_g;

@@ -1170,18 +1170,16 @@ pub struct PageHeader {
 
 pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetError> {
     let mut r = CompactReader::new(bytes);
-    let mut page_type = PageType::DataPage;
+    let mut page_type = None;
     let mut uncompressed_page_size = 0i32;
     let mut compressed_page_size = 0i32;
-    let mut data_hdr = None;
-    let mut dict_hdr = None;
-    let mut v2_hdr = None;
+    let mut body = None;
 
     let mut last = 0i16;
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
             (1, CompactType::I32) => {
-                page_type = match r.read_i32()? {
+                page_type = Some(match r.read_i32()? {
                     0 => PageType::DataPage,
                     1 => PageType::IndexPage,
                     2 => PageType::DictionaryPage,
@@ -1191,13 +1189,23 @@ pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetErro
                             "Parquet page type {other}"
                         )));
                     }
-                };
+                });
             }
             (2, CompactType::I32) => uncompressed_page_size = r.read_i32()?,
             (3, CompactType::I32) => compressed_page_size = r.read_i32()?,
-            (5, CompactType::Struct) => data_hdr = Some(read_v1_or_dict_page_header(&mut r, false)?),
-            (7, CompactType::Struct) => dict_hdr = Some(read_v1_or_dict_page_header(&mut r, true)?),
-            (8, CompactType::Struct) => v2_hdr = Some(read_data_page_header_v2(&mut r)?),
+            (5..=8, CompactType::Struct) => {
+                if body.is_some() {
+                    return Err(ParquetError::Format("multiple Parquet page header bodies".into()));
+                }
+                body = Some(match fid {
+                    5 | 7 => read_v1_or_dict_page_header(&mut r, fid == 7)?,
+                    6 => {
+                        r.skip_value(wire)?;
+                        PageHeaderKind::Other
+                    }
+                    _ => read_data_page_header_v2(&mut r)?,
+                });
+            }
             (_, w) => r.skip_value(w)?,
         }
     }
@@ -1205,17 +1213,13 @@ pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetErro
     if uncompressed_page_size < 0 || compressed_page_size < 0 {
         return Err(ParquetError::Format("negative Parquet page size".into()));
     }
-    let kind = match page_type {
-        PageType::DataPage => data_hdr.ok_or_else(|| {
-            ParquetError::Format("missing data_page_header in DATA_PAGE".into())
-        })?,
-        PageType::DictionaryPage => dict_hdr.ok_or_else(|| {
-            ParquetError::Format("missing dictionary_page_header".into())
-        })?,
-        PageType::DataPageV2 => v2_hdr.ok_or_else(|| {
-            ParquetError::Format("missing data_page_header_v2 in DATA_PAGE_V2".into())
-        })?,
-        PageType::IndexPage => PageHeaderKind::Other,
+    let (page_type, kind) = match (page_type, body) {
+        (Some(tag @ PageType::DataPage), Some(kind @ PageHeaderKind::Data { .. }))
+        | (Some(tag @ PageType::DictionaryPage), Some(kind @ PageHeaderKind::Dictionary { .. }))
+        | (Some(tag @ PageType::DataPageV2), Some(kind @ PageHeaderKind::DataV2 { .. })) => (tag, kind),
+        (Some(PageType::IndexPage), None | Some(PageHeaderKind::Other)) => (PageType::IndexPage, PageHeaderKind::Other),
+        (None, _) => return Err(ParquetError::Format("missing Parquet page type".into())),
+        (Some(tag), _) => return Err(ParquetError::Format(format!("missing or mismatched header for {tag:?}"))),
     };
 
     Ok((
