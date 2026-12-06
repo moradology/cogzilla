@@ -3,6 +3,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[tokio::test]
+async fn cancelled_leader_releases_waiting_sampler() {
+    use futures_util::FutureExt;
+
+    let cache = AutoRescaleCache::new();
+    let release = tokio::sync::Notify::new();
+    let leader = cache.get_or_sample("shared".into(), || async {
+        release.notified().await;
+        Err(TilerError::Work(cogzilla_raster::WorkError::Cancelled))
+    });
+    let follower = cache.get_or_sample("shared".into(), || async { Ok(vec![42.0]) });
+    tokio::pin!(leader, follower);
+    assert!(leader.as_mut().now_or_never().is_none());
+    assert!(follower.as_mut().now_or_never().is_none());
+
+    release.notify_one();
+    assert!(matches!(leader.await, Err(TilerError::Work(cogzilla_raster::WorkError::Cancelled))));
+    assert_eq!(follower.await.unwrap().as_slice(), &[42.0]);
+}
+
+#[tokio::test]
 async fn singleflight_waiters_preserve_leader_error_class_not_bad_gateway() {
     let cache = Arc::new(AutoRescaleCache::new());
     let calls = Arc::new(AtomicUsize::new(0));

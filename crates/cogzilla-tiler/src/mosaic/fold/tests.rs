@@ -192,13 +192,13 @@ fn f64_or_widened_f32_preserves_whole_scene_tuple_and_precision() {
         .into_iter()
         .flat_map(f64::to_le_bytes)
         .collect();
-    acc.push_f64_or_widened_f32_bytes(&s1, None);
+    acc.push_f64_or_widened_f32_bytes(&s1, None).unwrap();
     assert!(!acc.is_complete());
     let s2: Vec<u8> = [50.0f32, 7.0, 60.0, 8.0]
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect();
-    acc.push_f64_or_widened_f32_bytes(&s2, None);
+    acc.push_f64_or_widened_f32_bytes(&s2, None).unwrap();
     assert!(acc.is_complete());
     let (nb, vals, _, filled, _) = acc.into_f64(2);
     assert_eq!((nb, filled), (2, 2));

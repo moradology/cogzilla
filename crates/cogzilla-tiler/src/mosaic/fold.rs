@@ -535,7 +535,7 @@ impl FirstAccumulator {
         if let Some(alpha_out) = alpha_out.filter(|a| a.len() == n_px) {
             self.push_f64_alpha_bytes::<8>(raw, expected_nb, round, None, alpha_out, f64::from_le_bytes)?;
         } else if let Self::F64 { buf, filled_mask, filled, .. } = self {
-            composite_f64_first::<f64>(buf, filled_mask, raw, expected_nb, n_px, filled, round);
+            composite_f64_first::<f64>(buf, filled_mask, raw, expected_nb, n_px, filled, round)?;
         }
         Ok(true)
     }
@@ -686,15 +686,15 @@ impl FirstAccumulator {
     /// Composite one scene's `f64` (or, from a renderer that fell back, `f32`) CHW bytes,
     /// putting its values through `round` first.
     #[inline]
-    pub(crate) fn push_f64_or_widened_f32_bytes(&mut self, raw: &[u8], round: Option<SceneRounding>) {
+    pub(crate) fn push_f64_or_widened_f32_bytes(&mut self, raw: &[u8], round: Option<SceneRounding>) -> Result<(), TilerError> {
         let Self::F64 { bands: Some(nb), buf, filled_mask, filled, n_px, .. } = self else {
             debug_assert!(false, "push_f64_or_widened_f32_bytes requires sized F64 FirstAccumulator");
-            return;
+            return Ok(());
         };
         if raw.len() == *nb * *n_px * 8 {
-            composite_f64_first::<f64>(buf, filled_mask, raw, *nb, *n_px, filled, round);
+            composite_f64_first::<f64>(buf, filled_mask, raw, *nb, *n_px, filled, round)
         } else {
-            composite_f64_first::<f32>(buf, filled_mask, raw, *nb, *n_px, filled, round);
+            composite_f64_first::<f32>(buf, filled_mask, raw, *nb, *n_px, filled, round)
         }
     }
 
@@ -739,13 +739,20 @@ fn composite_f64_first<Src: FloatPixel>(
     n_px: usize,
     filled: &mut usize,
     round: Option<SceneRounding>,
-) where
+) -> Result<(), TilerError>
+where
     f64: From<Src>,
 {
-    match round {
-        Some(r) => composite_float_first_with::<Src, f64>(buf, filled_mask, raw, nb, n_px, filled, |v| r.apply(v)),
-        None => composite_float_first::<Src, f64>(buf, filled_mask, raw, nb, n_px, filled),
+    let probe = crate::work::current_cancel_probe();
+    for start in (0..n_px).step_by(crate::work::CANCEL_BLOCK_PIXELS) {
+        probe.check()?;
+        let pixels = start..(start + crate::work::CANCEL_BLOCK_PIXELS).min(n_px);
+        *filled += match round {
+            Some(r) => composite_float_first_with::<Src, f64>(buf, filled_mask, raw, nb, n_px, pixels, |v| r.apply(v)),
+            None => composite_float_first_with::<Src, f64>(buf, filled_mask, raw, nb, n_px, pixels, |v| v),
+        };
     }
+    Ok(())
 }
 
 /// Per-scene status/error/asset tracker distinguishing open-time `NotFound` (failure) from

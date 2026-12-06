@@ -434,6 +434,7 @@ pub async fn fetch_uncompressed_tile_payload(
     length: u64,
 ) -> Result<Bytes, TilerError> {
     let raw = fetch_raw_tile_payload(pmtiles, archive, abs_offset, length).await?;
+    crate::work::current_cancel_probe().check()?;
     if archive.header.tile_compression == Compression::None {
         return Ok(raw);
     }

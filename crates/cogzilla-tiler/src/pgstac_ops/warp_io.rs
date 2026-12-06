@@ -340,6 +340,7 @@ pub(crate) async fn warp_nearest_typed<T: PlaneFloat, S: CogBlockStore>(
         let post_nodata = nodata.filter(|&named| {
             !own_f64.is_some_and(|o| o == named || (o.is_nan() && named.is_nan()))
         });
+        let block_size = crate::work::CANCEL_BLOCK_PIXELS;
         let mut planes = Vec::with_capacity(bands);
         for band in 0..bands {
             probe.check()?;
@@ -359,22 +360,35 @@ pub(crate) async fn warp_nearest_typed<T: PlaneFloat, S: CogBlockStore>(
             if unscale && post_nodata.is_none() {
                 source = source.with_scale_offset_f64(cog.index.band_scale_f64(band), cog.index.band_offset_f64(band));
             }
-            planes.push(cells.iter().map(|&(col, row)| T::sample_checked(&source, col, row)).collect());
+            let mut plane = Vec::with_capacity(cells.len());
+            for block in cells.chunks(block_size) {
+                probe.check()?;
+                plane.extend(block.iter().map(|&(col, row)| T::sample_checked(&source, col, row)));
+            }
+            planes.push(plane);
         }
         if let Some(named) = post_nodata {
             let own = T::own_nodata(&cog, own_f64);
             for plane in planes.iter_mut().filter(|p| !p.is_empty()) {
-                for (v, &(col, _)) in plane.iter_mut().zip(&cells) {
-                    if col < 0 { continue; }
-                    if let (true, Some(own)) = (v.is_nan(), own) { *v = own; }
-                    if v.to_f64() == named { *v = T::NAN; }
+                for (values, coords) in plane.chunks_mut(block_size).zip(cells.chunks(block_size)) {
+                    probe.check()?;
+                    for (v, &(col, _)) in values.iter_mut().zip(coords) {
+                        if col < 0 { continue; }
+                        if let (true, Some(own)) = (v.is_nan(), own) { *v = own; }
+                        if v.to_f64() == named { *v = T::NAN; }
+                    }
                 }
             }
             if unscale {
                 for (band, plane) in planes.iter_mut().enumerate() {
                     let (scale, offset) = (cog.index.band_scale_f64(band), cog.index.band_offset_f64(band));
                     if scale != 1.0 || offset != 0.0 {
-                        plane.iter_mut().for_each(|v| *v = T::from_f64(v.to_f64() * scale + offset));
+                        for block in plane.chunks_mut(block_size) {
+                            probe.check()?;
+                            for v in block {
+                                *v = T::from_f64(v.to_f64() * scale + offset);
+                            }
+                        }
                     }
                 }
             }

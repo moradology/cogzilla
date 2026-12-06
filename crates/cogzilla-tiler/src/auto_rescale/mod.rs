@@ -269,6 +269,8 @@ impl AutoRescaleCache {
                         }
                         Ok(arc)
                     }
+                    // Dropping the unpublished guard lets a live waiter take over.
+                    Err(e) if e.kind() == crate::ErrorKind::Cancelled => Err(e),
                     Err(e) => {
                         let shared = Arc::new(e);
                         guard.finish(Err(Arc::clone(&shared)), |_| {});

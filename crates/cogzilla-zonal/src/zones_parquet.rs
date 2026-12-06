@@ -635,6 +635,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
     /// Fetch and decode the next batch (`<= 64` features) of matching GeoParquet features.
     pub async fn next_batch(&mut self) -> Result<Option<Vec<ZoneFeature>>, IoError> {
         let probe = cogzilla_io::current_cancel_probe();
+        probe.check()?;
         while self.buffered.is_empty() && self.rg_cursor < self.surviving_rgs.len() {
             probe.check()?;
             let rg_idx = self.surviving_rgs[self.rg_cursor];
