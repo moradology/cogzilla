@@ -282,14 +282,18 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         if is_footprint_mode { (0.5 + 0.5 * footprint_sx, 0.5 + 0.5 * footprint_sy) } else { (1.0, 1.0) };
     let u_limit = (ifd.width as f64 + f64::from(margin_x) - 1.0) as f32;
     let v_limit = (ifd.height as f64 + f64::from(margin_y) - 1.0) as f32;
-    // Keep fractional coordinates when their f32 representation selects the same cell.
+    // Keep fractional coordinates when their f32 representation selects the same cell;
+    // bias f64 half-boundaries by 1e-11 so affine cancellation doesn't drop exact ties.
+    const NEAREST_BOUNDARY_EPS: f64 = 1e-11;
     let compact = move |c: f64| {
         let narrow = c as f32;
-        if resample == ResampleMode::Nearest && nearest_index(narrow) != nearest_index_f64(c) {
-            nearest_index_f64(c) as f32
-        } else {
-            narrow
+        if resample == ResampleMode::Nearest {
+            let idx = nearest_index_f64(c + NEAREST_BOUNDARY_EPS);
+            if nearest_index(narrow) != idx {
+                return idx as f32;
+            }
         }
+        narrow
     };
     let (coord_map, min_u, max_u, min_v, max_v) = if native_preview {
         let sx = (ifd.width as f64) / (w as f64);

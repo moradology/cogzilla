@@ -533,15 +533,16 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
         T::sort_weighted_vals(&mut weighted_vals);
     }
 
-    // Answer all midpoint-CDF queries on the same pass that counts distinct values.
-    // A run of equal values has one midpoint, regardless of how its mass was split.
+    // Answer all weighted empirical-CDF queries on the same pass that counts distinct values.
+    // A run of equal values keeps a flat plateau (exact jump boundaries take the midpoint),
+    // invariant to splitting a weight across identical samples.
     let pcts = if opts.percentiles.is_empty() { &[2.0, 98.0] } else { opts.percentiles.as_slice() };
     let mut targets: Vec<_> = std::iter::once(&50.0).chain(pcts).enumerate()
         .map(|(i, &p)| ((p / 100.0).clamp(0.0, 1.0) * w_total, i)).collect();
     targets.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut quantiles = vec![0.0; targets.len()];
     let mut queries = targets.into_iter().peekable();
-    let (mut cum, mut prev_mid, mut prev_v) = (0.0, 0.0, 0.0);
+    let (mut cum, mut prev_v) = (0.0_f64, 0.0_f64);
     let set_thresh = if use_set_eps { PIXEL_SET_EPS } else { COV_EPS };
     let mut unique_count = 0usize;
     let (mut maj_val, mut maj_w) = (min_v, -1.0);
@@ -558,21 +559,13 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
             }
         }
         if mass > 0.0 {
-            let mid = cum + 0.5 * mass;
-            while let Some((target, i)) = queries.next_if(|&(target, _)| target <= mid) {
-                quantiles[i] = if cum == 0.0 {
-                    v
-                } else {
-                    let t = ((target - prev_mid) / (mid - prev_mid)).clamp(0.0, 1.0);
-                    if prev_v < 0.0 && v > 0.0 {
-                        (1.0 - t) * prev_v + t * v
-                    } else {
-                        prev_v + t * (v - prev_v)
-                    }
-                };
+            while let Some((_, i)) = queries.next_if(|&(target, _)| target <= cum) {
+                quantiles[i] = if cum == 0.0 { v } else { prev_v.midpoint(v) };
             }
             cum += mass;
-            prev_mid = mid;
+            while let Some((_, i)) = queries.next_if(|&(target, _)| target < cum) {
+                quantiles[i] = v;
+            }
             prev_v = v;
         }
     };
