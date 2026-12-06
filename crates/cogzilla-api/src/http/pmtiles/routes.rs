@@ -36,9 +36,14 @@ where
     if let Some(err) = pq.errors.first() {
         return pmtiles_error_to_response(&TilerError::BadRequest(err.message.clone()));
     }
-    if let Some(err_msg) = pp.first_error() {
-        return pmtiles_error_to_response(&TilerError::BadRequest(err_msg.to_string()));
-    }
+    let terrain_encoding = match pp.terrain_encoding.transpose() {
+        Ok(value) => value,
+        Err(msg) => return pmtiles_error_to_response(&TilerError::BadRequest(msg)),
+    };
+    let z = match pp.z.transpose() {
+        Ok(value) => value,
+        Err(msg) => return pmtiles_error_to_response(&TilerError::BadRequest(msg)),
+    };
     if pq.unscale {
         return pmtiles_error_to_response(&TilerError::BadRequest(
             "unscale=true is not supported on /pmtiles (PMTiles tiles have no scale/offset metadata)".into(),
@@ -47,8 +52,8 @@ where
     let url = pq.urls.last().map(String::as_str).unwrap_or("");
     let pmtiles = &engine.tiler.pmtiles;
     let res = match sub {
-        ["info"] => handle_info(&engine.store, pmtiles, url, &pq, &pp, false).await,
-        ["info.geojson"] => handle_info(&engine.store, pmtiles, url, &pq, &pp, true).await,
+        ["info"] => handle_info(&engine.store, pmtiles, url, &pq, terrain_encoding, false).await,
+        ["info.geojson"] => handle_info(&engine.store, pmtiles, url, &pq, terrain_encoding, true).await,
         ["bounds"] => handle_bounds(&engine.store, pmtiles, url, &pq).await,
         ["tilejson.json"] => handle_tilejson(&engine.store, pmtiles, url, "WebMercatorQuad", host, raw_query, &pq).await,
         [tms, "tilejson.json"] => handle_tilejson(&engine.store, pmtiles, url, tms, host, raw_query, &pq).await,
@@ -57,12 +62,12 @@ where
         ["map.html"] => handle_map_html(&engine.store, pmtiles, url, "WebMercatorQuad", host, raw_query).await,
         [tms, "map.html"] => handle_map_html(&engine.store, pmtiles, url, tms, host, raw_query).await,
         ["tiles", zs, xs, ys] => {
-            Box::pin(handle_tile(engine, &PmTileRoute { url, path, tms_id: "WebMercatorQuad", zs, xs, ys, raw_query, if_none_match }, &pq, &pp)).await
+            Box::pin(handle_tile(engine, &PmTileRoute { url, path, tms_id: "WebMercatorQuad", zs, xs, ys, raw_query, if_none_match }, &pq, terrain_encoding)).await
         }
         ["tiles", tms, zs, xs, ys] => {
-            Box::pin(handle_tile(engine, &PmTileRoute { url, path, tms_id: tms, zs, xs, ys, raw_query, if_none_match }, &pq, &pp)).await
+            Box::pin(handle_tile(engine, &PmTileRoute { url, path, tms_id: tms, zs, xs, ys, raw_query, if_none_match }, &pq, terrain_encoding)).await
         }
-        ["point", coords] => handle_point(&engine.store, pmtiles, url, &percent_decode(coords), &pq, &pp).await,
+        ["point", coords] => handle_point(&engine.store, pmtiles, url, &percent_decode(coords), &pq, terrain_encoding, z).await,
         _ => Err(TilerError::NotFound(format!("unknown PMTiles route {path}"))),
     };
     match res {
@@ -124,7 +129,7 @@ async fn handle_info(
     pmtiles: &PmTilesState,
     url: &str,
     pq: &ParsedQuery,
-    pp: &PmTilesParams,
+    terrain_encoding: Option<TerrainEncoding>,
     as_geojson: bool,
 ) -> Result<super::super::Resp, TilerError> {
     let (archive, meta) = open_archive_and_metadata(io, pmtiles, url).await?;
@@ -146,7 +151,7 @@ async fn handle_info(
         "tile_type": archive.header.tile_type.as_str(),
         "tile_compression": archive.header.tile_compression.as_str(),
         "internal_compression": archive.header.internal_compression.as_str(),
-        "terrain_encoding": pp.terrain_encoding.or(meta.terrain_encoding).map(TerrainEncoding::as_str),
+        "terrain_encoding": terrain_encoding.or(meta.terrain_encoding).map(TerrainEncoding::as_str),
         "clustered": archive.header.clustered,
         "addressed_tiles_count": archive.header.addressed_tiles_count,
         "tile_entries_count": archive.header.tile_entries_count,
@@ -287,7 +292,8 @@ async fn handle_point(
     url: &str,
     coords: &str,
     pq: &ParsedQuery,
-    pp: &PmTilesParams,
+    terrain_encoding: Option<TerrainEncoding>,
+    z: Option<u8>,
 ) -> Result<super::super::Resp, TilerError> {
     let Some((px, py)) = parse_point_coord(coords) else {
         return Err(TilerError::BadRequest(format!(
@@ -301,7 +307,7 @@ async fn handle_point(
         return Err(TilerError::NotFound(format!("point ({px}, {py}) is outside WebMercator bounds")));
     };
     let sample = sample_pmtiles_point(
-        io, pmtiles, url, px, py, norm_lon, lat, pp.z, pp.terrain_encoding, pq.nodata,
+        io, pmtiles, url, px, py, norm_lon, lat, z, terrain_encoding, pq.nodata,
     )
     .await?;
     let (values_json, band_names, band_descriptions): (Vec<Value>, Vec<String>, Vec<String>) =
@@ -336,7 +342,7 @@ fn passthrough_content_type(
     scale_opt: Option<u32>,
     output_ext: Option<&str>,
     pq: &ParsedQuery,
-    pp: &PmTilesParams,
+    terrain_encoding: Option<TerrainEncoding>,
 ) -> Option<&'static str> {
     if scale_opt.is_some_and(|s| s != 1)
         || pq.has_explicit_tile_size()
@@ -351,7 +357,7 @@ fn passthrough_content_type(
         || pq.unscale
         || !pq.bidx.is_empty()
         || !pq.return_mask
-        || pp.terrain_encoding.is_some()
+        || terrain_encoding.is_some()
         || pq.resample != ResampleMode::Nearest
         || pq.reproject != ResampleMode::Nearest
     {
@@ -409,7 +415,7 @@ async fn handle_tile(
     engine: &Arc<TileEngine>,
     route: &PmTileRoute<'_>,
     pq: &ParsedQuery,
-    pp: &PmTilesParams,
+    terrain_encoding: Option<TerrainEncoding>,
 ) -> Result<super::super::Resp, TilerError> {
     let PmTileRoute { url, path, tms_id, zs, xs, ys, raw_query, if_none_match } = *route;
     require_pmtiles_tms(tms_id)?;
@@ -459,7 +465,7 @@ async fn handle_tile(
             _ => false,
         };
         let requested_ext = ext_opt.or(pq.format_param.as_deref());
-        let passthrough_ct = passthrough_content_type(native, scale_opt, requested_ext, pq, pp);
+        let passthrough_ct = passthrough_content_type(native, scale_opt, requested_ext, pq, terrain_encoding);
         let output_ext = requested_ext
             .or_else(|| native.default_ext().filter(|_| passthrough_ct.is_some() && native_quality));
         let rendered = if let Some(ct) = passthrough_ct.filter(|_| !native_quality) {
@@ -477,7 +483,7 @@ async fn handle_tile(
         } else {
             // 2. Decode -> BandSource -> cogzilla-kernel / cogzilla-gpu rendering path
             let _ = tile_type_image_hint(archive.header.tile_type)?;
-            let terrain_encoding = match pp.terrain_encoding {
+            let terrain_encoding = match terrain_encoding {
                 Some(enc) => Some(enc),
                 None => match archive.metadata(pmtiles).await {
                     Ok(m) => m.terrain_encoding,

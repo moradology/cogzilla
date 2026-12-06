@@ -4,7 +4,7 @@ use crate::pgstac_http::query_params::query_value;
 use cogzilla_tiler::deps::proj::TileCoord;
 use cogzilla_tiler::pgstac_ops::{tile_polygon_wgs84, tms_tile_polygon_wgs84};
 use crate::http::Resp;
-use crate::http::pgstac::{Ctx, MosaicSource, db_error, detail, engine_error, geometry_items, invalid_param, json_resp, param_error};
+use crate::http::pgstac::{Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, invalid_param, json_resp, param_error};
 use crate::http::pgstac::validation::{TmsTileAddr, parse_assets, parse_limits, parse_lookup};
 use crate::http::request_helpers::read_limited_body_max;
 use hyper::{Request, StatusCode};
@@ -97,20 +97,13 @@ async fn listed_items(
     pairs: &[(String, String)],
     grid: Option<SampleGrid>,
 ) -> Result<Arc<Vec<MosaicItem>>, Resp> {
-    let found = if parse_lookup(pairs)? == Lookup::Lean {
-        let names: Vec<String> = parse_assets(pairs)?.into_iter().map(|a| a.name).collect();
-        match source {
-            MosaicSource::Registered(rec) => {
-                pg.items_for_pixels(geometry, &rec.hash, limits, &names, grid, Lookup::Lean).await
-            }
-            MosaicSource::Ephemeral(rec) => {
-                pg.items_for_search_pixels(geometry, rec, limits, &names, grid, Lookup::Lean).await
-            }
-        }
+    let (lookup, names) = if parse_lookup(pairs)? == Lookup::Lean {
+        (Lookup::Lean, parse_assets(pairs)?.into_iter().map(|a| a.name).collect())
     } else {
-        geometry_items(pg, source, geometry, limits).await
+        (Lookup::Reference, Vec::new())
     };
-    found.map_err(|e| db_error(&e))
+    PixelItemsQuery { geometry, source, limits, names: &names, grid, lookup }
+        .fetch(pg).await.map_err(|e| db_error(&e))
 }
 
 pub(super) fn tms_tile_polygon(tms_def: &cogzilla_tiler::deps::tms::TmsDef, addr: TmsTileAddr) -> Option<Value> {

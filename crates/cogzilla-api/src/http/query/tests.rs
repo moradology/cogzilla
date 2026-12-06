@@ -406,18 +406,18 @@ fn query_dialect_enforces_standard_vs_strict_titiler_rules() {
 fn pmtiles_single_pass_parses_encoding_zoom_and_error_recovery() {
     let req = parse_pmtiles_request("encoding=bogus&terrain_encoding=terrarium&z=12&bidx=1");
     let FamilyParams::PmTiles(pp) = req.family else { unreachable!() };
-    assert_eq!(pp.terrain_encoding, Some(cogzilla_tiler::deps::pmtiles::TerrainEncoding::Terrarium));
-    assert_eq!(pp.z, Some(12));
-    assert!(pp.first_error().is_none());
+    assert_eq!(pp.terrain_encoding, Some(Ok(cogzilla_tiler::deps::pmtiles::TerrainEncoding::Terrarium)));
+    assert_eq!(pp.z, Some(Ok(12)));
     assert_eq!(req.common.bidx, vec![1]);
 
-    let bad = parse_pmtiles_request("z=notzoom&encoding=bogus");
+    let bad = parse_pmtiles_request("z=2&z=notzoom&terrain_encoding=terrarium&encoding=bogus");
     let FamilyParams::PmTiles(pp_bad) = bad.family else { unreachable!() };
-    assert!(pp_bad.first_error().unwrap().contains("unsupported encoding"));
+    assert!(matches!(&pp_bad.z, Some(Err(e)) if e.contains("invalid zoom parameter")));
+    assert!(matches!(&pp_bad.terrain_encoding, Some(Err(e)) if e.contains("unsupported encoding")));
 
     let bare = parse_pmtiles_request("z");
     let FamilyParams::PmTiles(pp_bare) = bare.family else { unreachable!() };
-    assert!(pp_bare.first_error().unwrap().contains("invalid zoom parameter"));
+    assert!(matches!(pp_bare.z, Some(Err(e)) if e.contains("invalid zoom parameter")));
 }
 
 #[cfg(feature = "pgstac")]

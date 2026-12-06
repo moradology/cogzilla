@@ -1,10 +1,10 @@
 use bytes::Bytes;
 use cogzilla_pgstac::PgStac;
 use crate::pgstac_http::item_meta::{applies_algorithm, item_applies_algorithm, item_route_methods};
-use crate::pgstac_http::query_params::{is_known_format, py_whole, query_value};
+use crate::pgstac_http::query_params::{is_known_format, parse_part_size_from_query, py_whole, query_value, sample_grid_for_part};
 use crate::pgstac_http::search_meta::{bbox_polygon, layer_queries};
 use cogzilla_tiler::deps::proj::mercator_to_lonlat_deg;
-use cogzilla_tiler::pgstac_ops::{PartSize, posted_geojson_3857_to_4326};
+use cogzilla_tiler::pgstac_ops::posted_geojson_3857_to_4326;
 use crate::http::Resp;
 use crate::http::parsing::{parse_bbox4, parse_y_scale_ext};
 use crate::http::pgstac::{Ctx, MosaicSource, bitemporal, detail, engine_error, invalid_param, json_resp, method_not_allowed, missing_query_param, no_content, param_error};
@@ -14,7 +14,7 @@ use crate::http::pgstac::point::point_values;
 use crate::http::pgstac::search::{find_search, geometry_assets, list, register, tile_assets_geom, tile_polygon, tms_tile_polygon};
 use crate::http::pgstac::stats::mosaic_statistics;
 use crate::http::pgstac::tile::{PgTileReq, render_non_mercator_tms_tile, tile};
-use crate::http::pgstac::validation::{check_tms, format_error, in_degrees, parse_limits, parse_tms_addr, parse_zxy, part_grid, part_size_from_query, path_size, point_coords, render_query_error, tile_bounds_error, tileset_format_error};
+use crate::http::pgstac::validation::{check_tms, format_error, in_degrees, parse_limits, parse_tms_addr, parse_zxy, part_size_from_query, path_size, point_coords, render_query_error, tile_bounds_error, tileset_format_error};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::read_limited_body;
 use crate::stats::build_map_html;
@@ -312,11 +312,12 @@ pub(super) async fn mosaic_route(
                 Ok([w, s, e, n])
             };
             let (box4, limits) = match (wgs84_box, parse_limits(pairs)) { (Err(r), _) | (_, Err(r)) => return r, (Ok(b), Ok(l)) => (b, l) };
-            let size = match part_size_from_query(pairs) {
-                Ok(PartSize::Query { max_size: None, width: None, height: None }) | Err(_) => PartSize::Query { max_size: Some(1024), width: None, height: None },
-                Ok(size) => size,
+            let (max_size, width, height) = match parse_part_size_from_query(pairs) {
+                Ok((None, None, None)) | Err(_) => (Some(1024), None, None),
+                Ok(dims) => dims,
             };
-            geometry_assets(pg, source, bbox_polygon(box4), limits, pairs, part_grid(size, box4)).await
+            let grid = sample_grid_for_part(None, width, height, max_size, box4);
+            geometry_assets(pg, source, bbox_polygon(box4), limits, pairs, grid).await
         }
         ["bbox", seg, dims] => {
             let Some((bbox, None)) = parse_bbox4(seg) else { return not_found(); };
