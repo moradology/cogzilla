@@ -395,42 +395,18 @@ fn stac_zarr_slot_opts_aligned_and_fallback_lookup() {
 }
 
 #[test]
-fn stac_asset_expr_nth_and_selected_bands_handle_duplicates_and_missing() {
-    use crate::http::query::parse_query;
-    let mut pq = parse_query(None);
-    pq.asset_exprs = vec![
-        ("visual".into(), "b1*2".into()),
-        ("visual".into(), "b2+1".into()),
-    ];
-    pq.asset_bidx = vec![("visual".into(), vec![1, 3])];
-
-    assert_eq!(stac_asset_expr_nth(&pq, "visual", 0), Some("b1*2"));
-    assert_eq!(stac_asset_expr_nth(&pq, "visual", 1), Some("b2+1"));
-    assert_eq!(stac_asset_expr_nth(&pq, "visual", 5), Some("b2+1"));
-    assert_eq!(stac_asset_expr_nth(&pq, "other", 0), None);
-    assert_eq!(stac_asset_selected_bands(&pq, "visual"), Some([1, 3].as_slice()));
-    assert_eq!(stac_asset_selected_bands(&pq, "other"), None);
-}
-
-#[test]
-fn stac_entry_options_aligned_uses_named_bidx_fallback_and_unaligned_uses_occurrences() {
-    use crate::http::query::{AssetEntry, parse_query};
-    let mut pq = parse_query(None);
-    pq.asset_entries = vec![
-        AssetEntry { name: "red".into(), expression: Some("b1/10000".into()), bands: None, ..Default::default() },
-        AssetEntry { name: "nir".into(), expression: None, bands: Some(vec![2]), ..Default::default() },
-    ];
-    pq.asset_bidx_by_name = vec![("red".into(), vec![1])];
-
-    let aligned = stac_entry_options(&pq, &["red".into(), "nir".into()]);
-    assert_eq!(aligned[0], (Some("b1/10000".into()), Some(vec![1])));
-    assert_eq!(aligned[1], (None, Some(vec![2])));
-
-    pq.asset_exprs = vec![("b".into(), "b1".into()), ("b".into(), "b2".into())];
-    pq.asset_bidx = vec![("b".into(), vec![1, 2])];
-    let unaligned = stac_entry_options(&pq, &["b".into(), "b".into()]);
-    assert_eq!(unaligned[0], (Some("b1".into()), Some(vec![1, 2])));
-    assert_eq!(unaligned[1], (Some("b2".into()), Some(vec![1, 2])));
+fn stac_slots_consume_reordered_duplicates_and_apply_named_band_defaults() {
+    let mut pq = crate::http::query::parse_query(Some("assets=A|sel=t=0|expression=b1&assets=A|sel=t=1|bidx=3&assets=B&asset_bidx=A|2"));
+    let names = ["B".into(), "A".into(), "A".into()];
+    let zarr = stac_zarr_slot_opts(&pq, &names);
+    assert_eq!((&zarr[1].sel[..], zarr[1].bidx_0based), (&["t=0".to_string()][..], Some(1)));
+    assert_eq!((&zarr[2].sel[..], zarr[2].bidx_0based), (&["t=1".to_string()][..], Some(2)));
+    assert_eq!(stac_entry_options(&pq, &names), [(None, None), (Some("b1".into()), Some(vec![2])), (None, Some(vec![3]))]);
+    assert_eq!(stac_asset_selected_bands(&pq, "A"), Some([3, 2].as_slice()));
+    assert_eq!(stac_asset_selected_bands(&pq, "B"), None);
+    pq.asset_entries.clear();
+    pq.asset_bidx_by_name.clear();
+    assert_eq!(stac_entry_options(&pq, &names)[2], (Some("b1".into()), Some(vec![3, 2])));
 }
 
 #[test]

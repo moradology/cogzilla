@@ -4,7 +4,7 @@ use cogzilla_tiler::deps::kernel::ResampleMode;
 use crate::http::parse_coord_crs_with_epsg;
 use crate::http::parsing::{parse_ext_format, parse_pixel_selection, parse_u32_like, parse_u8_like, percent_decode, percent_decode_opts};
 use crate::http::query::{QueryDialect, decode_non_empty, push_sel_spec};
-use crate::http::query::types::{HistogramBinsSpec, ParsedQuery, QueryErrorKind, QueryParseError, RescaleSpec, parse_bool_encoded, parse_histogram_bins_spec, parse_histogram_range_spec, parse_nodata_value, parse_resample_mode, validate_stac_datetime_range};
+use crate::http::query::types::{ParsedQuery, QueryErrorKind, QueryParseError, RescaleSpec, parse_bool_encoded, parse_histogram_bins_spec, parse_histogram_range_spec, parse_nodata_value, parse_resample_mode, validate_stac_datetime_range};
 use super::parse::{set_bool, set_opt_bool};
 
 const EXPR_PLUS_MARKERS: &[&str] = &[
@@ -45,10 +45,30 @@ fn set_crs(dst: &mut Option<(cogzilla_tiler::deps::proj::CrsModel, u16)>, v: &st
     }
 }
 
+#[derive(Default)]
+pub(super) enum ColormapChoice {
+    #[default]
+    Default,
+    Named(ColormapName),
+    Custom(String),
+}
+
+impl ColormapChoice {
+    pub(super) fn apply(self, pq: &mut ParsedQuery) {
+        if pq.colormap_name_set { return; }
+        match self {
+            Self::Default => {}
+            Self::Named(name) => { pq.colormap = name; pq.colormap_explicit = true; }
+            Self::Custom(json) => pq.custom_colormap_json = Some(json),
+        }
+    }
+}
+
 pub(super) fn parse_extended_param(
     k: &str,
     v: &str,
     dialect: QueryDialect,
+    colormap: &mut ColormapChoice,
     pq: &mut ParsedQuery,
     pq_errors: &mut Vec<QueryParseError>,
 ) {
@@ -100,20 +120,13 @@ pub(super) fn parse_extended_param(
             let dec = percent_decode(v);
             let trimmed = dec.trim();
             if trimmed.starts_with('{') || trimmed.starts_with('[') {
-                // Match TiTiler / rio-tiler: empty `{}` or `[]` means "no colormap".
-                let is_empty_cmap = matches!(
-                    serde_json::from_str::<serde_json::Value>(trimmed),
-                    Ok(serde_json::Value::Object(m)) if m.is_empty()
-                ) || matches!(
-                    serde_json::from_str::<serde_json::Value>(trimmed),
-                    Ok(serde_json::Value::Array(a)) if a.is_empty()
-                );
-                if !is_empty_cmap {
-                    pq.custom_colormap_json = Some(dec);
-                }
+                *colormap = match serde_json::from_str::<serde_json::Value>(trimmed) {
+                    Ok(serde_json::Value::Object(m)) if m.is_empty() => ColormapChoice::Default,
+                    Ok(serde_json::Value::Array(a)) if a.is_empty() => ColormapChoice::Default,
+                    _ => ColormapChoice::Custom(dec),
+                };
             } else if let Some(cm) = ColormapName::from_str_opt(trimmed) {
-                pq.colormap = cm;
-                pq.colormap_explicit = true;
+                *colormap = ColormapChoice::Named(cm);
             } else if dec.is_empty() {
                 pq_errors.push(QueryParseError::with_kind(
                     "colormap",
@@ -305,8 +318,7 @@ pub(super) fn parse_extended_param(
             }
         }
         "histogram_bins" => match parse_histogram_bins_spec(&percent_decode(v), 1000, 1001, true) {
-            Ok(HistogramBinsSpec::Count(n)) => pq.histogram_bins = Some(n),
-            Ok(HistogramBinsSpec::Edges(edges)) => pq.histogram_edges = Some(edges),
+            Ok(spec) => pq.histogram_bins = Some(spec),
             Err(msg) => bad(msg),
         },
         "histogram_range" => match parse_histogram_range_spec(&percent_decode(v), false) {

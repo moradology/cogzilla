@@ -6,7 +6,7 @@ use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use crate::http::{algorithm_params, query_key};
 use crate::http::parsing::{parse_bbox4, parse_u16_like, percent_decode, percent_decode_opts};
 use crate::http::query::{PmTilesParams, QueryDialect, ZarrParams, apply_pmtiles_param, apply_zarr_param, push_sel_spec};
-use crate::http::query::parse_ext::parse_extended_param;
+use crate::http::query::parse_ext::{ColormapChoice, parse_extended_param};
 use crate::http::query::types::{AssetEntry, ParsedQuery, QueryErrorKind, QueryParseError, parse_bool_encoded};
 pub(super) fn set_bool(dst: &mut bool, v: &str, bad: &mut impl FnMut(&str)) {
     match parse_bool_encoded(v) {
@@ -70,7 +70,7 @@ fn new_parsed_query() -> ParsedQuery {
         reproject: super::spec::DEFAULT_RESAMPLE, tile_size: 256, max_size: 1024, width: None,
         height: None, orientation_vertical: false, pixel_selection: Selection::First,
         quality_expr: None, use_epsg: false, percentiles: vec![], histogram_bins: None,
-        histogram_edges: None, histogram_range: None, categorical: false, categories: vec![],
+        histogram_range: None, categorical: false, categories: vec![],
         area_weighted: true, webp_quality: None, jpeg_quality: 85, expr_raw: None, nodata: None, nodata_i64: None, nodata_u64: None,
         unscale: false, strict: false, return_mask: super::spec::DEFAULT_RETURN_MASK, return_geometry: true, zones_url: None,
         id_field: None, columns: None, shape_mask: true, buffer: 0.0, alg_buffer: None,
@@ -181,6 +181,7 @@ fn apply_algorithm_params_obj(
 #[derive(Default)]
 pub(super) struct ParseOpts<'a> {
     pub(super) dialect: QueryDialect,
+    pub(super) colormap: ColormapChoice,
     pub(super) zarr: Option<&'a mut ZarrParams>,
     pub(super) pmtiles: Option<&'a mut PmTilesParams>,
     #[cfg(feature = "pgstac")]
@@ -258,6 +259,7 @@ fn parse_parts<'a>(
         let final_params = (Some(i) == last_algorithm_params).then_some(&mut outcome);
         parse_single_part(&key, value, pq, &mut errors, opts, final_params);
     }
+    std::mem::take(&mut opts.colormap).apply(pq);
     finalize_parsed_query(pq, errors, outcome);
 }
 
@@ -294,8 +296,8 @@ fn parse_single_part(
                 if dec.contains('|') {
                     let mut parts = dec.split('|');
                     let asset_name = parts.next().map(str::trim).unwrap_or("");
-                    let (mut parsed, mut entry_bands, mut entry_expr) = (Vec::new(), None, None);
-                    let (mut entry_variable, mut entry_group, mut entry_sel) = (None, None, Vec::new());
+                    let mut parsed = Vec::new();
+                    let mut entry = AssetEntry { name: asset_name.to_string(), listed: true, ..Default::default() };
                     for opt in parts {
                         if let Some(s) = opt.strip_prefix("bidx=").or_else(|| opt.strip_prefix("indexes=")) {
                             let mut bad_bidx = |what: &str| {
@@ -307,10 +309,10 @@ fn parse_single_part(
                             };
                             let these = parse_pos_u16s(s, "expected positive integer band indices in |bidx=", &mut bad_bidx);
                             parsed.extend_from_slice(&these);
-                            entry_bands = Some(these);
+                            entry.bands = (!these.is_empty()).then_some(these);
                         } else if let Some(s) = opt.strip_prefix("expression=") {
                             let s = s.trim();
-                            if !s.is_empty() { entry_expr = Some(s); }
+                            if !s.is_empty() { entry.expression = Some(s.to_string()); }
                         } else if let Some(s) = opt.strip_prefix("variable=") {
                             let s = s.trim();
                             if s.is_empty() {
@@ -319,10 +321,10 @@ fn parse_single_part(
                                     format!("invalid {k}={}: expected variable name in |variable=", percent_decode(v)),
                                 ));
                             } else {
-                                entry_variable = Some(s.to_string());
+                                entry.variable = Some(s.to_string());
                             }
                         } else if let Some(s) = opt.strip_prefix("group=") {
-                            entry_group = Some(s.trim().to_string());
+                            entry.group = Some(s.trim().to_string());
                         } else if let Some(s) = opt.strip_prefix("sel=") {
                             let s = s.trim();
                             if s.is_empty() {
@@ -331,24 +333,16 @@ fn parse_single_part(
                                     format!("invalid {k}={}: expected dim=value in |sel=", percent_decode(v)),
                                 ));
                             } else {
-                                push_sel_spec(&mut entry_sel, s);
+                                push_sel_spec(&mut entry.sel, s);
                             }
                         }
                     }
                     if !asset_name.is_empty() {
                         pq.assets.push(asset_name.to_string());
-                        pq.asset_entries.push(AssetEntry {
-                            name: asset_name.to_string(),
-                            expression: entry_expr.map(str::to_string),
-                            bands: entry_bands.filter(|b| !b.is_empty()),
-                            variable: entry_variable,
-                            group: entry_group,
-                            sel: entry_sel,
-                            listed: true,
-                        });
-                        if let Some(expr_str) = entry_expr {
-                            pq.asset_exprs.push((asset_name.to_string(), expr_str.to_string()));
+                        if let Some(expr) = &entry.expression {
+                            pq.asset_exprs.push((entry.name.clone(), expr.clone()));
                         }
+                        pq.asset_entries.push(entry);
                         if !parsed.is_empty() {
                             push_bidx_entry(&mut pq.asset_bidx, asset_name, &parsed);
                         }
@@ -499,7 +493,7 @@ fn parse_single_part(
                     }
                 }
             }
-            _ => parse_extended_param(k, v, dialect, pq, pq_errors),
+            _ => parse_extended_param(k, v, dialect, &mut opts.colormap, pq, pq_errors),
         }
 }
 
@@ -508,9 +502,6 @@ fn finalize_parsed_query(
     pq_errors: Vec<QueryParseError>,
     alg_params_outcome: Option<AlgorithmParamsOutcome>,
 ) {
-    if pq.colormap_name_set {
-        pq.custom_colormap_json = None;
-    }
     if pq.buffer > 0.0
         && let Some(default_crop) = pq
             .algorithm

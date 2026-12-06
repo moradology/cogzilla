@@ -12,6 +12,7 @@ use crate::http::query::ParsedQuery;
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, geotiff_render_format, wants_u16_png};
 use crate::http::request_helpers::resolve_custom_lut;
 use cogzilla_tiler::stac::tile_helpers::names_in_expression;
+use std::borrow::Cow;
 use std::sync::Arc;
 use cogzilla_tiler::mosaic::render_ops::{self, MosaicHeaders, MosaicTileRenderOpts, MosaicTileSpec};
 
@@ -99,12 +100,14 @@ pub(super) fn validate_mosaic_tile_params(_pq: &ParsedQuery, tile_size: u32) -> 
     Ok(())
 }
 
-pub(super) fn prepare_mosaic_pq(pq: &ParsedQuery) -> Result<ParsedQuery, EngineError> {
-    let Some(raw) = pq.expr_raw.as_deref().filter(|_| !pq.assets.is_empty()) else { return Ok(pq.clone()); };
-    if !names_in_expression(raw, &pq.assets) { return Ok(pq.clone()); }
-    let mut out = pq.clone();
-    out.expr_raw = Some(crate::stac::rewrite_stac_expr(raw, &pq.assets)?);
-    Ok(out)
+pub(super) fn prepare_mosaic_pq(pq: &ParsedQuery) -> Result<Cow<'_, ParsedQuery>, EngineError> {
+    if let Some(raw) = pq.expr_raw.as_deref()
+        && !pq.assets.is_empty() && names_in_expression(raw, &pq.assets)
+    {
+        let rewritten = crate::stac::rewrite_stac_expr(raw, &pq.assets)?;
+        return Ok(Cow::Owned(ParsedQuery { expr_raw: Some(rewritten), ..pq.clone() }));
+    }
+    Ok(Cow::Borrowed(pq))
 }
 
 pub(super) async fn open_first_mosaic_scene_cogs(engine: &TileEngine, scenes: &[Vec<String>]) -> Result<Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>, EngineError> {
@@ -184,8 +187,7 @@ pub(super) async fn render_mosaic_scenes_styled_with_coverage(
     headers: Option<&MosaicHeaders>,
     output_dtype: Option<SampleType>,
 ) -> Result<render_ops::MosaicStyledTile, EngineError> {
-    let eff_pq = prepare_mosaic_pq(pq)?;
-    let (pq, cf) = (&eff_pq, eff_pq.parse_color_formula()?);
+    let cf = pq.parse_color_formula()?;
     let spec = MosaicTileSpec {
         tile: treq.tile,
         tile_size: treq.tile_size,

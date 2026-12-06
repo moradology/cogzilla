@@ -300,10 +300,10 @@ pub(super) use self::dialect::{StrictRenderScope, strict_render_error};
 pub(crate) use self::types::{AssetEntry, ParsedQuery, RescaleSpec};
 #[cfg(any(feature = "pgstac", test))]
 pub(crate) use self::types::{QueryErrorKind, QueryParseError};
-pub(super) use self::types::{parse_bool_encoded, parse_resample_mode};
+pub(super) use self::types::{HistogramBinsSpec, parse_bool_encoded, parse_resample_mode};
 #[cfg(any(feature = "pgstac", test))]
 pub(super) use self::types::{
-    HistogramBinsSpec, looks_like_rfc3339_datetime, parse_bool, parse_histogram_bins_spec,
+    looks_like_rfc3339_datetime, parse_bool, parse_histogram_bins_spec,
     parse_histogram_range_strict,
 };
 pub(super) use self::parse::parse_query;

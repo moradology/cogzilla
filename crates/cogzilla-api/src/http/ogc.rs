@@ -386,11 +386,17 @@ pub(super) fn build_tile_request_for_tms(
 }
 
 fn stats_inputs(pq: &ParsedQuery) -> core_stats_opts::StatsInputs<'_> {
+    use crate::http::query::HistogramBinsSpec;
+    let (histogram_bins, histogram_edges) = match &pq.histogram_bins {
+        Some(HistogramBinsSpec::Count(n)) => (Some(*n), None),
+        Some(HistogramBinsSpec::Edges(edges)) => (None, Some(edges.as_slice())),
+        None => (None, None),
+    };
     core_stats_opts::StatsInputs {
         resample: pq.resample,
         percentiles: &pq.percentiles,
-        histogram_bins: pq.histogram_bins,
-        histogram_edges: pq.histogram_edges.as_deref(),
+        histogram_bins,
+        histogram_edges,
         histogram_range: pq.histogram_range,
         categorical: pq.categorical,
         categories: &pq.categories,

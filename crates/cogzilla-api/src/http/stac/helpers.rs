@@ -26,37 +26,41 @@ use cogzilla_tiler::{CogReader, DatasetReader, RenderPath, RenderPlan, StacReade
 use cogzilla_tiler::deps::tms::GeoBox;
 
 use crate::stac::resolve_stac_assets_poly;
-use cogzilla_tiler::stac::tile_helpers::occurrences;
+use crate::http::query::AssetEntry;
 
-pub(in crate::http) fn stac_zarr_slot_opts(pq: &ParsedQuery, names: &[String]) -> Vec<crate::stac::StacZarrSlotOpts> {
-    let to_opt = |e: &crate::http::query::AssetEntry| crate::stac::StacZarrSlotOpts {
-        variable: e.variable.clone(),
-        group: e.group.clone(),
-        sel: e.sel.clone(),
-        bidx_0based: e.bands.as_ref().and_then(|b| b.first()).map(|&v| u64::from(v.saturating_sub(1))),
-    };
-    if pq.asset_entries.len() == names.len() && pq.asset_entries.iter().zip(names).all(|(e, n)| &e.name == n) {
-        return pq.asset_entries.iter().map(to_opt).collect();
+fn stac_slots<'a>(pq: &'a ParsedQuery, names: &'a [String]) -> impl Iterator<Item = (Option<&'a AssetEntry>, Option<&'a Vec<u16>>)> {
+    use std::collections::{HashMap, VecDeque};
+    let mut entries = HashMap::<_, VecDeque<_>>::new();
+    for entry in &pq.asset_entries {
+        entries.entry(&entry.name).or_default().push_back(entry);
     }
-    names.iter().map(|name| pq.asset_entries.iter().find(|e| &e.name == name).map(to_opt).unwrap_or_default()).collect()
+    names.iter().map(move |name| {
+        let entry = entries.get_mut(name).and_then(VecDeque::pop_front);
+        let bands = entry.and_then(|e| e.bands.as_ref())
+            .or_else(|| pq.asset_bidx_by_name.iter().find(|(n, _)| n == name).map(|(_, b)| b));
+        (entry, bands)
+    })
 }
 
-fn stac_asset_expr_nth<'a>(pq: &'a ParsedQuery, asset_name: &str, nth: usize) -> Option<&'a str> {
-    let mut of_it = pq.asset_exprs.iter().filter(|(n, _)| n == asset_name).map(|(_, e)| e.as_str());
-    let last = of_it.clone().next_back();
-    of_it.nth(nth).or(last)
+pub(in crate::http) fn stac_zarr_slot_opts(pq: &ParsedQuery, names: &[String]) -> Vec<crate::stac::StacZarrSlotOpts> {
+    stac_slots(pq, names).map(|(entry, bands)| crate::stac::StacZarrSlotOpts {
+        variable: entry.and_then(|e| e.variable.clone()),
+        group: entry.and_then(|e| e.group.clone()),
+        sel: entry.map(|e| e.sel.clone()).unwrap_or_default(),
+        bidx_0based: bands.and_then(|b| b.first()).map(|v| u64::from(v.saturating_sub(1))),
+    }).collect()
 }
 
 pub(in crate::http) fn stac_entry_options(pq: &ParsedQuery, names: &[String]) -> Vec<(Option<String>, Option<Vec<u16>>)> {
-    if pq.asset_entries.len() == names.len() && pq.asset_entries.iter().zip(names).all(|(e, n)| &e.name == n) {
-        return pq.asset_entries.iter().map(|e| {
-            let named = || pq.asset_bidx_by_name.iter().find(|(n, _)| n == &e.name).map(|(_, b)| b.clone());
-            (e.expression.clone(), e.bands.clone().or_else(named))
+    // pgSTAC item routes can discard structured entries after resolving per-name selections.
+    if pq.asset_entries.is_empty() && !(pq.asset_exprs.is_empty() && pq.asset_bidx.is_empty()) {
+        return names.iter().zip(tile_helpers::occurrences(names)).map(|(name, nth)| {
+            let mut exprs = pq.asset_exprs.iter().filter(|(n, _)| n == name);
+            let expr = exprs.clone().nth(nth).or_else(|| exprs.next_back()).map(|(_, e)| e.clone());
+            (expr, stac_asset_selected_bands(pq, name).map(<[u16]>::to_vec))
         }).collect();
     }
-    names.iter().zip(occurrences(names))
-        .map(|(name, nth)| (stac_asset_expr_nth(pq, name, nth).map(str::to_string), stac_asset_selected_bands(pq, name).map(<[u16]>::to_vec)))
-        .collect()
+    stac_slots(pq, names).map(|(entry, bands)| (entry.and_then(|e| e.expression.clone()), bands.cloned())).collect()
 }
 
 pub(in crate::http) fn expand_stac_asset_bidx<A: StacAssetLike>(
