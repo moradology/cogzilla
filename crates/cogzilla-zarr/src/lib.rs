@@ -128,6 +128,7 @@ pub mod select;
 pub mod sharding;
 pub mod store;
 pub mod temporal;
+mod validity;
 pub mod virtual_store;
 
 #[cfg(test)]
@@ -1458,7 +1459,11 @@ impl ArrayMeta {
 
     /// When CF `_Unsigned = "true"` reinterpreted a signed integer dtype as unsigned, negative
     /// sentinel values are bit-reinterpreted to the unsigned type of the same width.
+    /// Complex sentinels are available through [`Self::complex_nodata_values`].
     pub fn effective_nodata(&self) -> Option<f64> {
+        if self.dtype.is_complex() {
+            return None;
+        }
         let storage_fallback = matches!(self.version, ZarrVersion::V2)
             .then_some(self.fill_value)
             .flatten();
@@ -1486,7 +1491,11 @@ impl ArrayMeta {
     ///   materialization (see [`Self::effective_nodata`]).
     ///
     /// Values are deduplicated and bit-reinterpreted under `_Unsigned = "true"` when applicable.
+    /// Complex arrays expose their sentinels through [`Self::complex_nodata_values`].
     pub fn nodata_values(&self) -> Vec<f64> {
+        if self.dtype.is_complex() {
+            return Vec::new();
+        }
         let storage_fallback = matches!(self.version, ZarrVersion::V2)
             .then_some(self.fill_value)
             .flatten();
@@ -1959,75 +1968,36 @@ fn decode_storage_fill_value(
             Ok(decode_complex_fill_value(v, dtype, endianness)?
                 .map(|(re, im)| StorageFillValue::Complex(re, im)))
         }
-        SampleType::Int64 => match v {
-            Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    return Ok(Some(StorageFillValue::Int64(i)));
-                }
-                if let Some(f) = n.as_f64()
-                    && let Some(i) = cogzilla_raster::exact_i64_from_f64(f)
-                {
-                    return Ok(Some(StorageFillValue::Int64(i)));
-                }
-                Err(format!("fill value {n} is not representable as int64"))
-            }
-            Value::String(s) => {
-                if let Ok(i) = s.trim().parse::<i64>() {
-                    return Ok(Some(StorageFillValue::Int64(i)));
-                }
-                let f = decode_fill_value_str(s, dtype, endianness)?;
+        SampleType::Int64 | SampleType::Uint64 => {
+            let from_float = |f| {
                 cogzilla_raster::exact_i64_from_f64(f)
-                    .map(|i| Some(StorageFillValue::Int64(i)))
-                    .ok_or_else(|| format!("fill value {s:?} is not representable as int64"))
-            }
-            Value::Bool(b) => Ok(Some(StorageFillValue::Int64(i64::from(*b)))),
-            other => Err(format!("cannot decode fill value {other}")),
-        },
-        SampleType::Uint64 => match v {
-            Value::Number(n) => {
-                if let Some(u) = n.as_u64() {
-                    return Ok(Some(StorageFillValue::Uint64(u)));
-                }
-                if cf_unsigned
-                    && let Some(i) = n.as_i64()
-                {
-                    return Ok(Some(StorageFillValue::Uint64(i as u64)));
-                }
-                if let Some(f) = n.as_f64() {
-                    let f = if cf_unsigned {
-                        reinterpret_unsigned_f64(f, SampleType::Uint64)
-                    } else {
-                        f
-                    };
-                    if let Some(u) = cogzilla_raster::exact_u64_from_f64(f) {
-                        return Ok(Some(StorageFillValue::Uint64(u)));
-                    }
-                }
-                Err(format!("fill value {n} is not representable as uint64"))
-            }
-            Value::String(s) => {
-                let trimmed = s.trim();
-                if let Ok(u) = trimmed.parse::<u64>() {
-                    return Ok(Some(StorageFillValue::Uint64(u)));
-                }
-                if cf_unsigned
-                    && let Ok(i) = trimmed.parse::<i64>()
-                {
-                    return Ok(Some(StorageFillValue::Uint64(i as u64)));
-                }
-                let f = decode_fill_value_str(s, dtype, endianness)?;
-                let f = if cf_unsigned {
-                    reinterpret_unsigned_f64(f, SampleType::Uint64)
+                    .map(i128::from)
+                    .or_else(|| cogzilla_raster::exact_u64_from_f64(f).map(i128::from))
+            };
+            let integer = match v {
+                Value::Number(n) => n
+                    .as_i64()
+                    .map(i128::from)
+                    .or_else(|| n.as_u64().map(i128::from))
+                    .or_else(|| n.as_f64().and_then(from_float)),
+                Value::String(s) => s
+                    .trim()
+                    .parse::<i128>()
+                    .ok()
+                    .or_else(|| s.trim().parse::<f64>().ok().and_then(from_float)),
+                Value::Bool(b) => Some(i128::from(*b)),
+                _ => None,
+            };
+            integer.and_then(|i| {
+                if dtype == SampleType::Int64 {
+                    i64::try_from(i).ok().map(StorageFillValue::Int64)
+                } else if cf_unsigned && i < 0 {
+                    i64::try_from(i).ok().map(|i| StorageFillValue::Uint64(i as u64))
                 } else {
-                    f
-                };
-                cogzilla_raster::exact_u64_from_f64(f)
-                    .map(|u| Some(StorageFillValue::Uint64(u)))
-                    .ok_or_else(|| format!("fill value {s:?} is not representable as uint64"))
-            }
-            Value::Bool(b) => Ok(Some(StorageFillValue::Uint64(u64::from(*b)))),
-            other => Err(format!("cannot decode fill value {other}")),
-        },
+                    u64::try_from(i).ok().map(StorageFillValue::Uint64)
+                }
+            }).map(Some).ok_or_else(|| format!("fill value {v} is not representable as {}", dtype.numpy_name()))
+        }
         _ => {
             let raw = decode_fill_value(v, dtype, endianness)?;
             let adjusted = match raw {

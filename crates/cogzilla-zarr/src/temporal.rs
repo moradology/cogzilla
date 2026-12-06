@@ -8,8 +8,9 @@
 
 use cogzilla_codec::{BandData, BlockStats, DecodedBand};
 
+use crate::ZarrError;
 use crate::sel::CfTimeUnits;
-use crate::{SampleType, ZarrError};
+use crate::validity::{Complex, PackedValidity, Scalar};
 
 pub(crate) fn compute_stats_f64(data: &[f64], stride: usize, vw: usize, vh: usize) -> BlockStats {
     let mut all_nodata = true;
@@ -769,123 +770,69 @@ impl TemporalSample {
     }
 }
 
-/// Decode one sample from native-endian Zarr bytes, turning any matching nodata into `NaN`.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
+/// Decode one native-endian sample, applying CF missingness before magnitude or scaling.
+#[inline]
 pub(crate) fn decode_temporal_sample(
     bytes: &[u8],
     elem_idx: usize,
-    dtype: SampleType,
-    nodata: &[f64],
-    nd_f16: &[f32],
-    exact_int64_nodata: Option<&crate::reader::ExactInt64NodataList>,
-    complex_nodata: &[(f64, f64)],
+    validity: &PackedValidity,
     scale_offset: Option<(f64, f64)>,
-    valid_range: crate::reader::ValidRangeFilter,
 ) -> TemporalSample {
-    let check_f64 = |v: f64| -> f64 {
-        if nodata.contains(&v) || valid_range.rejects_f64(v) {
-            f64::NAN
-        } else {
-            v
-        }
-    };
-    let check_complex = |re: f64, im: f64, f32_cmp: bool| -> f64 {
-        let is_nd = !re.is_finite()
-            || !im.is_finite()
-            || nodata.iter().any(|&nd| re == nd && (im == 0.0 || im == nd))
-            || complex_nodata.iter().any(|&(nr, ni)| {
-                !nr.is_nan()
-                    && !ni.is_nan()
-                    && if f32_cmp {
-                        (re as f32) == (nr as f32) && (im as f32) == (ni as f32)
-                    } else {
-                        re == nr && im == ni
-                    }
-            });
-        if is_nd { f64::NAN } else { re.hypot(im) }
-    };
-    let raw = match dtype {
-        SampleType::Uint8 | SampleType::Bool => check_f64(f64::from(bytes[elem_idx])),
-        SampleType::Int8 => check_f64(f64::from(bytes[elem_idx] as i8)),
-        SampleType::Uint16 => check_f64(f64::from(u16::from_ne_bytes(bytes.as_chunks::<2>().0[elem_idx]))),
-        SampleType::Int16 => check_f64(f64::from(i16::from_ne_bytes(bytes.as_chunks::<2>().0[elem_idx]))),
-        SampleType::Float16 => {
-            let v = half::f16::from_bits(u16::from_ne_bytes(bytes.as_chunks::<2>().0[elem_idx])).to_f32();
-            if nd_f16.contains(&v) || valid_range.rejects_f64(f64::from(v)) {
-                f64::NAN
-            } else {
-                f64::from(v)
-            }
-        }
-        SampleType::Float32 => {
-            let v = f32::from_ne_bytes(bytes.as_chunks::<4>().0[elem_idx]);
-            if nodata.iter().any(|&nd| (nd as f32) == v) || valid_range.rejects_f64(f64::from(v)) {
-                f64::NAN
-            } else {
-                f64::from(v)
-            }
-        }
-        SampleType::Int32 => check_f64(f64::from(i32::from_ne_bytes(bytes.as_chunks::<4>().0[elem_idx]))),
-        SampleType::Uint32 => check_f64(f64::from(u32::from_ne_bytes(bytes.as_chunks::<4>().0[elem_idx]))),
-        SampleType::Int64 => {
-            let raw = i64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
-            let is_nd = match exact_int64_nodata {
-                Some(crate::reader::ExactInt64NodataList::I64(list)) => list.contains(&raw),
-                _ => nodata
-                    .iter()
-                    .any(|&nd| crate::reader::exact_i64_from_f64(nd) == Some(raw)),
-            };
-            if is_nd || valid_range.rejects_i64(raw) {
-                f64::NAN
-            } else if scale_offset.is_none() {
-                return TemporalSample::Integer(i128::from(raw));
-            } else {
-                raw as f64
-            }
-        }
-        SampleType::Uint64 => {
-            let raw = u64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx]);
-            let is_nd = match exact_int64_nodata {
-                Some(crate::reader::ExactInt64NodataList::U64(list)) => list.contains(&raw),
-                _ => nodata
-                    .iter()
-                    .any(|&nd| crate::reader::exact_u64_from_f64(nd) == Some(raw)),
-            };
-            if is_nd || valid_range.rejects_u64(raw) {
-                f64::NAN
-            } else if scale_offset.is_none() {
-                return TemporalSample::Integer(i128::from(raw));
-            } else {
-                raw as f64
-            }
-        }
-        SampleType::Float64 => check_f64(f64::from_ne_bytes(bytes.as_chunks::<8>().0[elem_idx])),
-        SampleType::CInt16 => {
-            let [re_b, im_b] = bytes.as_chunks::<2>().0.as_chunks::<2>().0[elem_idx];
-            check_complex(f64::from(i16::from_ne_bytes(re_b)), f64::from(i16::from_ne_bytes(im_b)), true)
-        }
-        SampleType::CInt32 => {
-            let [re_b, im_b] = bytes.as_chunks::<4>().0.as_chunks::<2>().0[elem_idx];
-            check_complex(f64::from(i32::from_ne_bytes(re_b)), f64::from(i32::from_ne_bytes(im_b)), false)
-        }
-        SampleType::CFloat32 => {
-            let [re_b, im_b] = bytes.as_chunks::<4>().0.as_chunks::<2>().0[elem_idx];
-            check_complex(f64::from(f32::from_ne_bytes(re_b)), f64::from(f32::from_ne_bytes(im_b)), true)
-        }
-        SampleType::CFloat64 => {
-            let [re_b, im_b] = bytes.as_chunks::<8>().0.as_chunks::<2>().0[elem_idx];
-            check_complex(f64::from_ne_bytes(re_b), f64::from_ne_bytes(im_b), false)
-        }
-        SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12 => f64::NAN,
-    };
-    if !raw.is_finite() {
-        return TemporalSample::Float(f64::NAN);
+    fn real<T: Copy + PartialOrd + Into<f64>>(rule: &Scalar<T>, v: T) -> TemporalSample {
+        TemporalSample::Float(if rule.accepts(v) { v.into() } else { f64::NAN })
     }
-    TemporalSample::Float(match scale_offset {
-        Some((scale, offset)) => raw * scale + offset,
+    fn wide<T: Copy + PartialOrd + Into<i128>>(rule: &Scalar<T>, v: T) -> TemporalSample {
+        if rule.accepts(v) {
+            TemporalSample::Integer(v.into())
+        } else {
+            TemporalSample::Float(f64::NAN)
+        }
+    }
+    fn complex<T: Copy + PartialEq + Into<f64>>(rule: &Complex<T>, re: T, im: T) -> TemporalSample {
+        TemporalSample::Float(if rule.accepts((re, im)) {
+            re.into().hypot(im.into())
+        } else {
+            f64::NAN
+        })
+    }
+
+    macro_rules! sample {
+        ($ty:ty) => {
+            <$ty>::from_ne_bytes(bytes.as_chunks().0[elem_idx])
+        };
+    }
+    macro_rules! pair {
+        ($rule:expr, $ty:ty) => {{
+            let [re, im] = bytes.as_chunks().0.as_chunks::<2>().0[elem_idx];
+            complex(
+                $rule,
+                <$ty>::from_ne_bytes(re).into(),
+                <$ty>::from_ne_bytes(im).into(),
+            )
+        }};
+    }
+    use PackedValidity::*;
+    let raw = match validity {
+        U8(rule) => real(rule, bytes[elem_idx]),
+        I8(rule) => real(rule, sample!(i8)),
+        U16(rule) => real(rule, sample!(u16)),
+        I16(rule) => real(rule, sample!(i16)),
+        U32(rule) => real(rule, sample!(u32)),
+        I32(rule) => real(rule, sample!(i32)),
+        U64(rule) => wide(rule, sample!(u64)),
+        I64(rule) => wide(rule, sample!(i64)),
+        F16(rule) => real(rule, half::f16::from_bits(sample!(u16)).to_f32()),
+        F32(rule) => real(rule, sample!(f32)),
+        F64(rule) => real(rule, sample!(f64)),
+        CInt16(rule) => pair!(rule, i16),
+        CInt32(rule) => pair!(rule, i32),
+        CFloat32(rule) => pair!(rule, f32),
+        CFloat64(rule) => pair!(rule, f64),
+    };
+    match scale_offset {
+        Some((scale, offset)) => TemporalSample::Float(raw.as_f64() * scale + offset),
         None => raw,
-    })
+    }
 }
 
 #[cfg(test)]

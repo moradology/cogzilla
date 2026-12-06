@@ -265,63 +265,22 @@ impl ExactValidBound {
         }
     }
 
-    /// Exact `v < self` for any `i64`/`u64` promoted to `i128`.
-    #[inline]
-    pub(crate) fn int_is_below(self, v: i128) -> bool {
-        match self {
-            Self::Int(lo) => v < lo,
-            Self::Float(lo) => {
-                if lo.is_nan() {
-                    false
-                } else if !lo.is_finite() {
-                    lo.is_sign_positive()
-                } else if lo >= 18_446_744_073_709_551_616.0 {
-                    // lo >= 2^64 > u64::MAX
-                    true
-                } else if lo < (i64::MIN as f64) {
-                    false
-                } else {
-                    v < (lo.ceil() as i128)
-                }
-            }
-        }
-    }
-
-    /// Exact `v > self` for any `i64`/`u64` promoted to `i128`.
-    #[inline]
-    pub(crate) fn int_is_above(self, v: i128) -> bool {
-        match self {
-            Self::Int(hi) => v > hi,
-            Self::Float(hi) => {
-                if hi.is_nan() {
-                    false
-                } else if !hi.is_finite() {
-                    hi.is_sign_negative()
-                } else if hi < (i64::MIN as f64) {
-                    true
-                } else if hi >= 18_446_744_073_709_551_616.0 {
-                    false
-                } else {
-                    v > (hi.floor() as i128)
-                }
-            }
-        }
-    }
     /// Reinterpret a signed integer bound as unsigned at `effective_dtype`'s storage width
     /// for CF `_Unsigned = "true"` arrays (#1857).
     pub(crate) fn reinterpret_cf_unsigned(self, effective_dtype: cogzilla_raster::SampleType) -> Self {
         use cogzilla_raster::SampleType;
         match self {
             Self::Int(v) if v < 0 => match effective_dtype {
-                SampleType::Uint8 => Self::Int(i128::from((v as i8) as u8)),
-                SampleType::Uint16 => Self::Int(i128::from((v as i16) as u16)),
-                SampleType::Uint32 => Self::Int(i128::from((v as i32) as u32)),
-                SampleType::Uint64 => Self::Int(i128::from((v as i64) as u64)),
-                _ => self,
-            },
-            Self::Float(f) if f < 0.0 => {
-                Self::Float(crate::reinterpret_unsigned_f64(f, effective_dtype))
+                SampleType::Uint8 => i8::try_from(v).ok().map(|i| i128::from(i as u8)),
+                SampleType::Uint16 => i16::try_from(v).ok().map(|i| i128::from(i as u16)),
+                SampleType::Uint32 => i32::try_from(v).ok().map(|i| i128::from(i as u32)),
+                SampleType::Uint64 => i64::try_from(v).ok().map(|i| i128::from(i as u64)),
+                _ => None,
             }
+            .map_or(self, Self::Int),
+            Self::Float(f) if f < 0.0 => cogzilla_raster::exact_i64_from_f64(f).map_or(self, |i| {
+                Self::Int(i128::from(i)).reinterpret_cf_unsigned(effective_dtype)
+            }),
             other => other,
         }
     }

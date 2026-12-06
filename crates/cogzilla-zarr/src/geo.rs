@@ -1165,19 +1165,28 @@ fn coord_buffer<T>(len: usize, caps: &ZarrCaps) -> Result<Vec<T>, ZarrError> {
 
 fn decode_coord_cf(meta: &ArrayMeta, mut out: CoordValues, caps: &ZarrCaps) -> Result<CoordValues, ZarrError> {
     use crate::ZarrWindowData;
-    use crate::array::{CfPacking, cf_validity, is_f64_valid, packed_float_nodata};
+    use crate::array::{CfPacking, cf_validity};
+    use crate::validity::PackedValidity as P;
     let packing = CfPacking::from_meta(meta);
     let data = match out {
         CoordValues::Int64(v) => ZarrWindowData::I64(v),
         CoordValues::Uint64(v) => ZarrWindowData::U64(v),
         CoordValues::Numeric(ref mut values) => {
-            let mut nodata = meta.nodata_values();
-            if matches!(meta.dtype, SampleType::Float16 | SampleType::Float32) {
-                nodata = packed_float_nodata(meta.dtype, &nodata).into_iter().map(f64::from).collect();
-            }
-            let range = crate::reader::ValidRangeFilter::from_meta(meta);
+            let validity = P::from_meta(meta, None);
             for v in values {
-                if !is_f64_valid(*v, &nodata, range) {
+                // Numeric coordinates were widened losslessly. Wide integers have separate buffers.
+                let valid = match &validity {
+                    P::U8(r) => r.accepts(*v as u8),
+                    P::I8(r) => r.accepts(*v as i8),
+                    P::U16(r) => r.accepts(*v as u16),
+                    P::I16(r) => r.accepts(*v as i16),
+                    P::U32(r) => r.accepts(*v as u32),
+                    P::I32(r) => r.accepts(*v as i32),
+                    P::F16(r) | P::F32(r) => r.accepts(*v as f32),
+                    P::F64(r) => r.accepts(*v),
+                    _ => unreachable!("numeric coordinate buffer contains only narrow integers or reals"),
+                };
+                if !valid {
                     *v = f64::NAN;
                 } else if let Some(p) = packing {
                     *v = if matches!(meta.dtype, SampleType::Float16 | SampleType::Float32 | SampleType::Float64) {
