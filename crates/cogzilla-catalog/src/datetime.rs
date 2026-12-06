@@ -159,6 +159,12 @@ impl DatetimeRange {
     }
 }
 
+fn parse_endpoint_pair(lo: Option<&str>, hi: Option<&str>) -> Option<DatetimeRange> {
+    let start_ns = lo.and_then(|s| parse_iso_datetime_bounds_ns(s).ok()).map(|b| b.0);
+    let end_ns = hi.and_then(|s| parse_iso_datetime_bounds_ns(s).ok()).map(|b| b.1);
+    (start_ns.is_some() || end_ns.is_some()).then_some(DatetimeRange { start_ns, end_ns })
+}
+
 /// Extract an optional [`DatetimeRange`] from a JSON object containing STAC/partition
 /// datetime metadata (`datetime` string or `{min|start, max|end}` object, or
 /// `start_datetime`/`datetime_min` and `end_datetime`/`datetime_max` fields).
@@ -180,10 +186,8 @@ pub fn extract_json_datetime_range(
                 .get("max")
                 .or_else(|| dt_obj.get("end"))
                 .and_then(serde_json::Value::as_str);
-            if lo_s.is_some() || hi_s.is_some() {
-                let start_ns = lo_s.and_then(|s| parse_iso_datetime_bounds_ns(s).ok()).map(|b| b.0);
-                let end_ns = hi_s.and_then(|s| parse_iso_datetime_bounds_ns(s).ok()).map(|b| b.1);
-                return Some(DatetimeRange { start_ns, end_ns });
+            if let Some(range) = parse_endpoint_pair(lo_s, hi_s) {
+                return Some(range);
             }
         }
     }
@@ -195,14 +199,7 @@ pub fn extract_json_datetime_range(
         .get("end_datetime")
         .or_else(|| obj.get("datetime_max"))
         .and_then(serde_json::Value::as_str);
-    if lo_s.is_some() || hi_s.is_some() {
-        let start_ns = lo_s.and_then(|s| parse_iso_datetime_bounds_ns(s).ok()).map(|b| b.0);
-        let end_ns = hi_s.and_then(|s| parse_iso_datetime_bounds_ns(s).ok()).map(|b| b.1);
-        if start_ns.is_some() || end_ns.is_some() {
-            return Some(DatetimeRange { start_ns, end_ns });
-        }
-    }
-    None
+    parse_endpoint_pair(lo_s, hi_s)
 }
 
 /// Extract inclusive `(min_ns, max_ns)` bounds for partition/summary metadata pruning,

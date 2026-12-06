@@ -364,8 +364,8 @@ impl EntryBudget {
     #[inline(always)]
     pub fn touch_hit(&self, entry_stamp: &AtomicU64) {
         let cur = self.clock.load(Ordering::Relaxed);
-        if entry_stamp.load(Ordering::Relaxed) != cur {
-            entry_stamp.store(cur, Ordering::Relaxed);
+        if entry_stamp.load(Ordering::Relaxed) < cur {
+            entry_stamp.fetch_max(cur, Ordering::Relaxed);
         }
     }
 
