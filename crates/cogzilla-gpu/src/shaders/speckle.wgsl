@@ -22,7 +22,7 @@ struct SpeckleParams {
     looks: f32,
     rescale_min: f32,
     inv_range_255: f32,
-    _pad0: u32,
+    nodata_merged: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: SpeckleParams;
@@ -247,8 +247,12 @@ fn speckle_eval_indexed_u8(
     if (px < params.dst_w && py < params.dst_h) {
         let val = eval_speckle_from_shared(lid.x, lid.y, r);
         if (is_finite_f32(val)) {
-            let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-            q = max(1u, u32(scaled));
+            q = quantize_nodata_indexed_u8(
+                val,
+                params.rescale_min,
+                params.inv_range_255,
+                params.nodata_merged,
+            );
         }
     }
     sh_idx[lid.y * 16u + lid.x] = q;

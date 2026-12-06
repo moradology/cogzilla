@@ -729,7 +729,7 @@ fn mosaic_params_raw_populates_metadata_defaults() {
     assert_eq!(p.num_bands, 1);
     assert_eq!(p.rescale_min, 0.0);
     assert_eq!(p.inv_range_255, 1.0);
-    assert_eq!(p._pad2, 0);
+    assert_eq!(p.nodata_merged, 1);
     assert_eq!(p._pad3, 0.0);
     assert_eq!(p.rescale_min_g, 0.0);
     assert_eq!(p.inv_range_255_g, 1.0);
@@ -739,16 +739,17 @@ fn mosaic_params_raw_populates_metadata_defaults() {
 
 #[test]
 fn mosaic_params_styled_computes_inverse_rescale_ranges() {
-    let p = MosaicParams::styled(16, 16, 256, 3, GpuPixelSelection::Mean, 10.0, 110.0);
+    let p = MosaicParams::styled(16, 16, 256, 3, GpuPixelSelection::Mean, (10.0, 110.0), 142);
     assert_eq!(p.method, GpuPixelSelection::Mean.as_u32());
     assert_eq!(p.num_bands, 1);
     assert_eq!(p.rescale_min, 10.0);
     assert!((p.inv_range_255 - 2.55).abs() < 1e-6);
+    assert_eq!(p.nodata_merged, 142);
 }
 
 #[test]
 fn mosaic_params_styled_zero_span_stays_finite() {
-    let p = MosaicParams::styled(8, 8, 64, 2, GpuPixelSelection::First, 42.0, 42.0);
+    let p = MosaicParams::styled(8, 8, 64, 2, GpuPixelSelection::First, (42.0, 42.0), 1);
     assert!(p.inv_range_255.is_finite());
 }
 

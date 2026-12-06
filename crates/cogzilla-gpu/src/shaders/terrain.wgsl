@@ -32,6 +32,7 @@ struct TerrainParams {
     /// Algorithm sub-mode from DemAlgorithm::gpu_submode(): curvature kind (0..=4), openness kind (0/1), or normalize flag (0/1 for tri/roughness/tpi).
     alg_submode: u32,
     altitude_deg: f32,
+    nodata_merged: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: TerrainParams;
@@ -520,8 +521,12 @@ fn quantize_indexed_u8(val: f32) -> u32 {
     if (!is_finite_f32(val)) {
         return 0u;
     }
-    let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-    return max(1u, u32(scaled));
+    return quantize_nodata_indexed_u8(
+        val,
+        params.rescale_min,
+        params.inv_range_255,
+        params.nodata_merged,
+    );
 }
 
 fn flush_shared_indexed_u8(lid: vec3<u32>, px: u32, py: u32, q: u32) {
