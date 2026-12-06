@@ -1,6 +1,7 @@
 //! `cogzilla-ml sample` — stratified, deterministic, 64-bit Morton-ordered `GeoBox` patch
 //! manifest generator (`GeoParquet v1.1` or `JSONL`).
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,7 +15,9 @@ use cogzilla_tiler::{
 use crate::MlError;
 use crate::manifest::{ManifestPatch, write_manifest};
 use crate::morton::{SplitMix64, patch_morton_key};
-use crate::zones_loader::{bboxes_intersect, load_zone_features};
+use crate::zones_loader::{load_wgs84_zones, wgs84_bbox_to_crs};
+use cogzilla_tiler::geo::wgs84_bboxes_intersect;
+use cogzilla_tiler::zones::ZoneFeature;
 
 /// Configuration for [`sample_patches_with_store`].
 #[derive(Debug, Clone)]
@@ -94,30 +97,27 @@ where
     };
 
     // 1. Load optional AOI polygons and derive AOI WGS84 bounds.
-    let mut aoi_bboxes: Vec<[f64; 4]> = Vec::new();
-    let mut aoi_union: Option<[f64; 4]> = cfg.bbox;
-    if let Some(ref aoi_uri) = cfg.aoi {
-        let (feats, aoi_crs) = load_zone_features(store.clone(), aoi_uri, cfg.bbox, None).await?;
-        for feat in &feats {
-            if let Some(bb) = feat.geometry.bbox() {
-                let wgs = bbox_to_wgs84(&aoi_crs, bb)?;
-                aoi_bboxes.push(wgs);
-                aoi_union = Some(match aoi_union {
-                    Some(cur) => [
-                        cur[0].min(wgs[0]),
-                        cur[1].min(wgs[1]),
-                        cur[2].max(wgs[2]),
-                        cur[3].max(wgs[3]),
-                    ],
-                    None => wgs,
-                });
+    let explicit = cfg.bbox.map(canonical_bbox);
+    let mut aoi_union = explicit;
+    let aoi = if let Some(uri) = &cfg.aoi {
+        let (features, crs) = load_wgs84_zones(store.clone(), uri, catalog_envelope(explicit)).await?;
+        let mut indexed = Vec::new();
+        for feature in features {
+            if let Some(bb) = feature.geometry.bbox() {
+                let wgs = canonical_bbox(bbox_to_wgs84(&crs, bb)?);
+                aoi_union = Some(aoi_union.map_or(wgs, |old| union_bbox(old, wgs)));
+                indexed.push((wgs, feature));
             }
         }
-    }
+        Some((indexed, crs))
+    } else {
+        None
+    };
 
     // 2. Discover scenes from GeoParquet catalog or single COG URI.
     let scenes = if is_geoparquet_path(&cfg.catalog) {
-        query_geoparquet_extents(&store, &cfg.catalog, aoi_union, parsed_cql2.as_ref()).await?
+        query_geoparquet_extents(&store, &cfg.catalog, catalog_envelope(aoi_union), parsed_cql2.as_ref())
+            .await?
     } else {
         let ctx = Arc::new(TilerContext::new(store.clone(), 16 * 1024 * 1024));
         let reader = CogReader::open(ctx, &cfg.catalog).await?;
@@ -147,7 +147,7 @@ where
         }
     };
 
-    if scenes.is_empty() {
+    if scenes.is_empty() || aoi.as_ref().is_some_and(|(features, _)| features.is_empty()) {
         if let Some(ref out_path) = cfg.out {
             write_manifest(out_path, &[])?;
         }
@@ -158,51 +158,38 @@ where
     let sample_wgs84 = if let Some(bb) = aoi_union {
         bb
     } else {
-        let mut u = scenes[0].bbox;
-        for s in scenes.iter().skip(1) {
-            u[0] = u[0].min(s.bbox[0]);
-            u[1] = u[1].min(s.bbox[1]);
-            u[2] = u[2].max(s.bbox[2]);
-            u[3] = u[3].max(s.bbox[3]);
-        }
-        u
+        scenes[1..]
+            .iter()
+            .fold(canonical_bbox(scenes[0].bbox), |bb, s| union_bbox(bb, canonical_bbox(s.bbox)))
     };
 
     // 3. Resolve target metric CRS (`auto-utm` or explicit `EPSG:XXXX`).
-    let center_lon = 0.5 * (sample_wgs84[0] + sample_wgs84[2]);
-    let center_lat = 0.5 * (sample_wgs84[1] + sample_wgs84[3]);
+    let [west, south, east, north] = sample_wgs84;
+    let crossing = west > east;
+    let center_lon = 0.5 * (west + east) + if crossing { 180.0 } else { 0.0 };
+    let center_lat = 0.5 * (south + north);
     let epsg = resolve_target_epsg(&cfg.crs, center_lon, center_lat)?;
     let target_crs = CrsModel::from_epsg(epsg)?;
 
-    // Project sampling bounds into target CRS and snap origin to integer multiples of resolution.
-    let native_bbox = wgs84_bbox_to_crs(&target_crs, sample_wgs84)?;
-    let res = cfg.resolution;
-    let origin_col = (native_bbox[0] / res).floor() as i64;
-    let origin_row_top = (native_bbox[3] / res).ceil() as i64;
-    let max_col = (native_bbox[2] / res).ceil() as i64;
-    let min_row_bot = (native_bbox[1] / res).floor() as i64;
-
-    let total_cols = (max_col - origin_col).max(1);
-    let total_rows = (origin_row_top - min_row_bot).max(1);
-
-    // Optional labels loaded once over the sampling region for positive-fraction filtering.
-    let label_data = if let Some(ref lbl_uri) = cfg.labels {
-        Some(load_zone_features(store.clone(), lbl_uri, Some(sample_wgs84), None).await?)
+    let regions = if crossing {
+        vec![[west, south, 180.0, north], [-180.0, south, east, north]]
+    } else {
+        vec![sample_wgs84]
+    };
+    let label_data = if let Some(uri) = &cfg.labels {
+        Some(load_wgs84_zones(store.clone(), uri, catalog_envelope(Some(sample_wgs84))).await?)
     } else {
         None
     };
-
-    // 4. Generate snapped GeoBox patches.
-    let mut candidates: Vec<((u16, u64, u64), ManifestPatch)> = Vec::new();
-    let stride_i = i64::from(cfg.stride);
-    let patch_i = i64::from(cfg.patch_size);
-
-    let mut r_off = 0i64;
-    while r_off < total_rows {
-        let mut c_off = 0i64;
-        while c_off < total_cols {
-            let g_col = origin_col + c_off;
-            let g_row_top = origin_row_top - r_off;
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    let res = cfg.resolution;
+    for region in regions {
+        if crossing && region[0] == region[2] {
+            continue;
+        }
+        let native = wgs84_bbox_to_crs(&target_crs, region)?;
+        for (g_col, g_row_top) in snapped_origins(native, cfg) {
             let xmin = (g_col as f64) * res;
             let ymax = (g_row_top as f64) * res;
             let affine = Affine2D {
@@ -217,12 +204,9 @@ where
                 .try_with_epsg(epsg)?;
             let patch_wgs = gbox.bounds_wgs84();
 
-            // Filter by AOI polygon bboxes when AOI was supplied.
-            if !aoi_bboxes.is_empty() && !aoi_bboxes.iter().any(|&ab| bboxes_intersect(ab, patch_wgs)) {
-                c_off += stride_i;
-                if c_off + patch_i > total_cols && c_off < total_cols && total_cols <= patch_i {
-                    break;
-                }
+            if let Some((features, crs)) = &aoi
+                && !intersects_aoi(&gbox, patch_wgs, features, crs)?
+            {
                 continue;
             }
 
@@ -230,7 +214,7 @@ where
             let mut matching_scenes = Vec::new();
             let mut timestamp = None;
             for sc in &scenes {
-                if bboxes_intersect(sc.bbox, patch_wgs) {
+                if wgs84_bboxes_intersect(sc.bbox, patch_wgs) {
                     matching_scenes.push(sc.id.clone());
                     if timestamp.is_none() {
                         timestamp = sc.timestamp.clone();
@@ -238,7 +222,6 @@ where
                 }
             }
             if matching_scenes.is_empty() {
-                c_off += stride_i;
                 continue;
             }
 
@@ -265,9 +248,11 @@ where
                     _ => 0.0,
                 };
                 if pos_frac < min_pos {
-                    c_off += stride_i;
                     continue;
                 }
+            }
+            if crossing && !seen.insert((g_col, g_row_top)) {
+                continue;
             }
 
             let scene_cluster = stable_scene_hash(&matching_scenes[0]);
@@ -286,25 +271,13 @@ where
                     timestamp,
                 },
             ));
-
-            c_off += stride_i;
-            if total_cols <= patch_i {
-                break;
-            }
-        }
-        r_off += stride_i;
-        if total_rows <= patch_i {
-            break;
         }
     }
 
-    // 5. Optional deterministic subsampling via SplitMix64 when `--max-patches` is set.
-    if let Some(max_n) = cfg.max_patches
-        && candidates.len() > max_n
+    if let Some(cap) = cfg.max_patches
+        && candidates.len() > cap
     {
-        let mut rng = SplitMix64::new(cfg.seed);
-        rng.shuffle(&mut candidates);
-        candidates.truncate(max_n);
+        candidates = stratified_sample(candidates, cap, cfg.seed);
     }
 
     // 6. Sort along 64-bit Morton Z-order curve for downstream L1/L2 cache hit rates.
@@ -351,48 +324,110 @@ fn resolve_target_epsg(crs_spec: &str, lon: f64, lat: f64) -> Result<u16, MlErro
         .map_err(|_| MlError::InvalidArgument(format!("invalid --crs {crs_spec:?}")))
 }
 
-fn wgs84_bbox_to_crs(crs: &CrsModel, wgs: [f64; 4]) -> Result<[f64; 4], MlError> {
-    if crs.is_geographic() {
-        return Ok(wgs);
+fn canonical_bbox([w, s, e, n]: [f64; 4]) -> [f64; 4] {
+    if e - w >= 360.0 {
+        return [-180.0, s, 180.0, n];
     }
-    let pts = [
-        (wgs[0], wgs[1]),
-        (wgs[2], wgs[1]),
-        (wgs[2], wgs[3]),
-        (wgs[0], wgs[3]),
-        (0.5 * (wgs[0] + wgs[2]), wgs[1]),
-        (0.5 * (wgs[0] + wgs[2]), wgs[3]),
-    ];
-    let mut xmin = f64::INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut xmax = f64::NEG_INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
-    for (lon, lat) in pts {
-        let (x, y) = crs.from_lonlat_deg(lon, lat);
-        xmin = xmin.min(x);
-        ymin = ymin.min(y);
-        xmax = xmax.max(x);
-        ymax = ymax.max(y);
+    let wrap = |lon: f64| {
+        if (-180.0..=180.0).contains(&lon) { lon } else { (lon + 180.0).rem_euclid(360.0) - 180.0 }
+    };
+    [wrap(w), s, wrap(e), n]
+}
+
+fn union_bbox(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    // Unwrap both east edges and choose the shorter enclosing interval.
+    let east = |bb: [f64; 4]| if bb[2] < bb[0] { bb[2] + 360.0 } else { bb[2] };
+    let interval = |shift| (a[0].min(b[0] + shift), east(a).max(east(b) + shift));
+    let (mut west, mut right) = interval(0.0);
+    for shift in [-360.0, 360.0] {
+        let (w, e) = interval(shift);
+        if e - w < right - west {
+            (west, right) = (w, e);
+        }
     }
-    Ok([xmin, ymin, xmax, ymax])
+    canonical_bbox([west, a[1].min(b[1]), right, a[3].max(b[3])])
+}
+
+// A linear spatial index needs an ordinary envelope. The grid and final scene
+// intersection retain the two narrow intervals on either side of the dateline.
+fn catalog_envelope(bbox: Option<[f64; 4]>) -> Option<[f64; 4]> {
+    bbox.map(|[w, s, e, n]| if w > e { [-180.0, s, 180.0, n] } else { [w, s, e, n] })
+}
+
+fn snapped_origins(bb: [f64; 4], cfg: &SampleConfig) -> impl Iterator<Item = (i64, i64)> {
+    let res = cfg.resolution;
+    let left = (bb[0] / res).floor() as i64;
+    let top = (bb[3] / res).ceil() as i64;
+    let offsets = |span: i64| {
+        let end = if span <= i64::from(cfg.patch_size) { 1 } else { span };
+        (0..end).step_by(cfg.stride as usize)
+    };
+    let cols = offsets((bb[2] / res).ceil() as i64 - left);
+    offsets(top - (bb[1] / res).floor() as i64)
+        .flat_map(move |row| cols.clone().map(move |col| (left + col, top - row)))
+}
+
+fn intersects_aoi(
+    patch: &GeoBox,
+    wgs: [f64; 4],
+    features: &[([f64; 4], ZoneFeature)],
+    crs: &CrsModel,
+) -> Result<bool, MlError> {
+    // One all-touched cell covers the exact patch footprint, including subpixel AOIs.
+    let cell = GeoBox::from_bbox(patch.bounds(), patch.crs.clone(), 1, 1)?;
+    for (bb, feature) in features {
+        if wgs84_bboxes_intersect(*bb, wgs) {
+            let burned = burn_zones_to_grid(
+                &cell.crs,
+                cell.affine,
+                1,
+                1,
+                std::slice::from_ref(feature),
+                crs,
+                BurnMode::Constant { fill_value: 1, background: 0, all_touched: true },
+            )?;
+            if matches!(burned, BurnedLabels::I32 { data, .. } if data[0] == 1) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+type Candidate = ((u16, u64, u64), ManifestPatch);
+
+fn stratified_sample(candidates: Vec<Candidate>, cap: usize, seed: u64) -> Vec<Candidate> {
+    let total = candidates.len() as u128;
+    let mut strata = BTreeMap::<_, Vec<_>>::new();
+    for candidate in candidates {
+        strata.entry(candidate.1.scene_ids[0].clone()).or_default().push(candidate);
+    }
+    // Largest remainders apportion exactly cap slots, even for small strata.
+    let mut groups: Vec<_> = strata
+        .into_values()
+        .map(|group| {
+            let quota = group.len() as u128 * cap as u128;
+            ((quota / total) as usize, quota % total, group)
+        })
+        .collect();
+    let mut rng = SplitMix64::new(seed);
+    rng.shuffle(&mut groups); // Break equal remainders reproducibly.
+    groups.sort_by_key(|(_, remainder, _)| std::cmp::Reverse(*remainder));
+    let extra = cap - groups.iter().map(|(n, _, _)| n).sum::<usize>();
+    let mut sampled = Vec::with_capacity(cap);
+    for (i, (n, _, mut group)) in groups.into_iter().enumerate() {
+        rng.shuffle(&mut group);
+        sampled.extend(group.into_iter().take(n + usize::from(i < extra)));
+    }
+    sampled
 }
 
 fn bbox_to_wgs84(crs: &CrsModel, bb: [f64; 4]) -> Result<[f64; 4], MlError> {
-    if crs.is_geographic() {
+    if crs.is_wgs84_degrees() {
         return Ok(bb);
     }
-    if bb[2] > bb[0] && bb[3] > bb[1] {
-        return Ok(GeoBox::from_bbox(bb, crs.clone(), 16, 16)?.bounds_wgs84());
-    }
-    // Degenerate point or zero-area line segment: project endpoints directly.
-    let (lon0, lat0) = crs.to_lonlat_deg(bb[0], bb[1]);
-    let (lon1, lat1) = crs.to_lonlat_deg(bb[2], bb[3]);
-    Ok([
-        lon0.min(lon1),
-        lat0.min(lat1),
-        lon0.max(lon1),
-        lat0.max(lat1),
-    ])
+    crs.wgs84_bounds_of_bbox(bb)
+        .ok_or_else(|| MlError::InvalidArgument(format!("cannot project bounds {bb:?} to WGS84")))
 }
 
 #[cfg(test)]
@@ -414,8 +449,10 @@ mod tests {
     }
 
     fn build_test_catalog_geoparquet() -> Vec<u8> {
-        let bb_clear = [-122.50, 37.70, -122.49, 37.71];
-        let bb_cloudy = [-122.48, 37.70, -122.47, 37.71];
+        two_scene_catalog([-122.50, 37.70, -122.49, 37.71], [-122.48, 37.70, -122.47, 37.71])
+    }
+
+    fn two_scene_catalog(bb_clear: [f64; 4], bb_cloudy: [f64; 4]) -> Vec<u8> {
         let cols = vec![
             WriteColumn::required(
                 "id",
@@ -447,11 +484,91 @@ mod tests {
         let geo = GeoParquetV11Spec {
             primary_column: "geometry".into(),
             geometry_types: vec!["Polygon".into()],
-            bbox: Some([-122.50, 37.70, -122.47, 37.71]),
+            bbox: Some(union_bbox(bb_clear, bb_cloudy)),
             bbox_column: Some("bbox".into()),
             crs: None,
         };
         write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn sampling_bounds_preserve_datum_shifts_and_polar_extrema() {
+        let nad27 = CrsModel::from_epsg(4267).unwrap();
+        let point = [-100.0, 40.0, -100.0, 40.0];
+        let wgs = bbox_to_wgs84(&nad27, point).unwrap();
+        let native = wgs84_bbox_to_crs(&nad27, point).unwrap();
+        assert!((wgs[0] + 100.00041762).abs() < 1e-8 && (wgs[1] - 40.00000948).abs() < 1e-8);
+        assert!((native[0] + 99.99958239).abs() < 1e-8 && (native[1] - 39.99999052).abs() < 1e-8);
+        let polar = CrsModel::from_epsg(3413).unwrap();
+        for west in [-90.0, -87.0] {
+            let projected = wgs84_bbox_to_crs(&polar, [west, 70.0, 90.0, 75.0]).unwrap();
+            assert!((projected[2] - 2_187_927.65).abs() < 0.01);
+        }
+    }
+
+    fn pixel_config() -> SampleConfig {
+        SampleConfig {
+            catalog: "mem://catalog.parquet".into(),
+            patch_size: 1,
+            stride: 1,
+            resolution: 1.0,
+            crs: "EPSG:4326".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn dateline_cells_and_proportional_scene_cap() {
+        let store = MemoryByteStore::new();
+        let cfg = SampleConfig { bbox: Some([179.0, 0.0, -179.0, 1.0]), ..pixel_config() };
+        store.insert(
+            &cfg.catalog,
+            two_scene_catalog([-180.0, -90.0, 180.0, 90.0], [-179.8, 0.2, -179.2, 0.8]),
+        );
+        let patches = sample_patches_with_store(store.clone(), &cfg).await.unwrap();
+        assert_eq!(patches.len(), 2);
+        let east = patches.iter().find(|p| p.bbox == [179.0, 0.0, 180.0, 1.0]).unwrap();
+        let west = patches.iter().find(|p| p.bbox == [-180.0, 0.0, -179.0, 1.0]).unwrap();
+        assert_eq!(east.scene_ids.len(), 1);
+        assert_eq!(west.scene_ids.len(), 2);
+
+        let unwrapped = SampleConfig { bbox: Some([179.0, 0.0, 181.0, 1.0]), ..cfg.clone() };
+        assert_eq!(sample_patches_with_store(store.clone(), &unwrapped).await.unwrap(), patches);
+
+        store.insert(&cfg.catalog, two_scene_catalog([0.1, 0.1, 1.9, 0.9], [2.1, 0.1, 3.9, 0.9]));
+        let cfg = SampleConfig { max_patches: Some(2), seed: 2, ..pixel_config() };
+        let patches = sample_patches_with_store(store, &cfg).await.unwrap();
+        assert_eq!(patches.len(), 2);
+        assert_ne!(patches[0].scene_ids, patches[1].scene_ids);
+    }
+
+    #[tokio::test]
+    async fn one_pixel_sampling_respects_empty_holed_aois_and_projected_labels() {
+        let store = MemoryByteStore::new();
+        let mut cfg = SampleConfig { bbox: Some([1.0, 1.0, 2.0, 2.0]), ..pixel_config() };
+        store.insert(&cfg.catalog, two_scene_catalog([0.0, 0.0, 5.0, 5.0], [8.0, 8.0, 9.0, 9.0]));
+        let labels = "mem://labels.geojson";
+        store.insert(labels, br#"{"type":"Polygon","crs":{"type":"name","properties":{"name":"EPSG:3857"}},
+            "coordinates":[[[100000,100000],[230000,100000],[230000,230000],[100000,230000],[100000,100000]]]}"#.to_vec());
+        cfg.labels = Some(labels.into());
+        cfg.min_positive_fraction = Some(1.0);
+        assert_eq!(sample_patches_with_store(store.clone(), &cfg).await.unwrap().len(), 1);
+
+        let aoi = "mem://aoi.geojson";
+        cfg.aoi = Some(aoi.into());
+        store.insert(aoi, br#"{"type":"FeatureCollection","features":[]}"#.to_vec());
+        assert!(sample_patches_with_store(store.clone(), &cfg).await.unwrap().is_empty());
+        cfg.labels = None;
+        cfg.bbox = Some([2.0, 2.0, 3.0, 3.0]);
+        store.insert(
+            aoi,
+            br#"{"type":"Polygon","coordinates":[[[0,0],[5,0],[5,5],[0,5],[0,0]],
+            [[1,1],[1,4],[4,4],[4,1],[1,1]]]}"#
+                .to_vec(),
+        );
+        let patches = sample_patches_with_store(store, &cfg).await.unwrap();
+        assert!(patches.iter().all(|p| p.bbox != [2.0, 2.0, 3.0, 3.0]));
+        assert!(patches.iter().any(|p| p.bbox == [0.0, 0.0, 1.0, 1.0]));
     }
 
     #[tokio::test]

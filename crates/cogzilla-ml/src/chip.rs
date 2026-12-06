@@ -7,10 +7,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use bytes::BufMut;
 use cogzilla_tiler::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
-    GeoTiffWriteOptions, write_geotiff_tiled_with_options,
-    write_geotiff_typed_f32_chw_with_options,
+    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
+    retype_f32_geotiff_with_options, try_write_geotiff_affine_with_options,
 };
 use cogzilla_tiler::zones::ZoneFeature;
 use cogzilla_tiler::{
@@ -297,7 +297,7 @@ where
                 &zopts,
             )
             .await?;
-            reader.read(gbox, &build_modality_read_opts(spec, false, false)?).await?
+            reader.read(gbox, &build_modality_read_opts(spec, true, false)?).await?
         }
         ModalityKind::Stac => {
             if spec
@@ -1193,58 +1193,62 @@ fn encode_modality_geotiff(
     patch: &ManifestPatch,
     m: &EvaluatedModality,
 ) -> Result<bytes::Bytes, MlError> {
-    let width = u32::try_from(m.width).map_err(|_| {
-        MlError::InvalidArgument(format!("modality {:?} width {} exceeds u32::MAX", m.name, m.width))
-    })?;
-    let height = u32::try_from(m.height).map_err(|_| {
-        MlError::InvalidArgument(format!(
-            "modality {:?} height {} exceeds u32::MAX",
-            m.name, m.height
-        ))
-    })?;
-    let bounds = patch.native_bounds();
-    let opts = GeoTiffWriteOptions {
-        compression: cogzilla_tiler::Compression::Deflate,
-        tile_size: Some(256),
-        overviews: false,
-        ..Default::default()
-    };
-    let raw_bytes = f32_slice_to_le_bytes(&m.data_f32);
-    let alpha_f32: Vec<f32> = m
-        .valid_mask
-        .iter()
-        .map(|&v| if v != 0 { 1.0 } else { 0.0 })
-        .collect();
-    Ok(write_geotiff_typed_f32_chw_with_options(
-        &raw_bytes,
-        SampleType::Float32,
-        Some(&alpha_f32),
-        m.nodata,
-        |v| v,
-        cogzilla_tiler::geotiff::GeoTiffGridSpec {
-            width,
-            height,
-            bbox: bounds,
-            epsg: patch.epsg,
-            return_mask: false,
-            options: opts,
+    let pixels = m.valid_mask.len();
+    if (m.width, m.height) != (patch.width as usize, patch.height as usize)
+        || pixels == 0
+        || Some(pixels) != m.width.checked_mul(m.height)
+        || m.channels == 0
+        || pixels.checked_mul(m.channels) != Some(m.data_f32.len())
+    {
+        return Err(MlError::InvalidArgument(format!("invalid modality shape for {:?}", m.name)));
+    }
+    let mask = m.nodata.is_none() && m.valid_mask.contains(&0);
+    let nodata = m.nodata.map(|v| f64::from(v as f32).to_string());
+    // A chunky uncompressed TIFF lets the internal-mask encoder read directly
+    // from a single strip, with the final plane supplying pixel validity.
+    let options = if mask { Default::default() } else { chip_tiff_options() };
+    let encoded = encode_chip_geotiff(
+        patch,
+        GeoTiffSample::F32,
+        m.channels + usize::from(mask),
+        nodata.as_deref(),
+        GeoTiffLayout::Chunky,
+        options,
+        |dst| {
+            for (i, &valid) in m.valid_mask.iter().enumerate() {
+                for c in 0..m.channels {
+                    let value = m.data_f32[c * pixels + i];
+                    let value = match m.nodata {
+                        Some(nd) if valid == 0 || value.is_nan() => nd as f32,
+                        _ => value,
+                    };
+                    dst.put_f32_le(value);
+                }
+                if mask {
+                    dst.put_f32_le(f32::from(valid != 0));
+                }
+            }
         },
-    ))
+    )?;
+    if mask {
+        retype_f32_geotiff_with_options(
+            &encoded,
+            SampleType::Float32,
+            true,
+            Some(f64::NAN),
+            |v| v,
+            chip_tiff_options(),
+        )
+        .ok_or_else(|| MlError::Raster("failed to encode chip validity mask".into()))
+    } else {
+        Ok(encoded)
+    }
 }
 
 fn encode_label_geotiff(
     patch: &ManifestPatch,
     lbl: &BurnedLabels,
 ) -> Result<bytes::Bytes, MlError> {
-    let bounds = patch.native_bounds();
-    let ts: u32 = 256;
-    let opts = GeoTiffWriteOptions {
-        compression: cogzilla_tiler::Compression::Deflate,
-        tile_size: Some(ts),
-        overviews: false,
-        ..Default::default()
-    };
-
     let (sample, bands, width, height, raw_bytes) = match lbl {
         BurnedLabels::I32 { data, width, height } => {
             (GeoTiffSample::I32, 1, *width, *height, i32_slice_to_le_bytes(data))
@@ -1257,47 +1261,48 @@ fn encode_label_geotiff(
         }
     };
 
-    let bands_u16 = u16::try_from(bands).map_err(|_| {
-        MlError::InvalidArgument(format!("label band count {bands} exceeds GeoTIFF u16 limit"))
-    })?;
-    let extra_samples = vec![0u16; bands.saturating_sub(1)];
+    if (width, height) != (patch.width, patch.height) {
+        return Err(MlError::InvalidArgument("label dimensions differ from patch".into()));
+    }
+    encode_chip_geotiff(patch, sample, bands, None, GeoTiffLayout::Planar, chip_tiff_options(), |dst| {
+        dst.extend_from_slice(&raw_bytes)
+    })
+}
+
+fn chip_tiff_options() -> GeoTiffWriteOptions {
+    GeoTiffWriteOptions {
+        compression: cogzilla_tiler::Compression::Deflate,
+        tile_size: Some(256),
+        ..Default::default()
+    }
+}
+
+fn encode_chip_geotiff(
+    patch: &ManifestPatch,
+    sample: GeoTiffSample,
+    bands: usize,
+    nodata: Option<&str>,
+    layout: GeoTiffLayout,
+    options: GeoTiffWriteOptions,
+    write_pixels: impl FnOnce(&mut bytes::BytesMut),
+) -> Result<bytes::Bytes, MlError> {
+    let bands = u16::try_from(bands)
+        .map_err(|_| MlError::InvalidArgument(format!("band count {bands} exceeds GeoTIFF u16 limit")))?;
     let spec = GeoTiffSpec {
-        width,
-        height,
-        bands: bands_u16,
+        width: patch.width,
+        height: patch.height,
+        bands,
         sample,
         sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
+        layout,
         photometric: GeoTiffPhotometric::MinIsBlack,
-        extra_samples: &extra_samples,
-        nodata: None,
-        bbox: bounds,
+        extra_samples: &vec![0; usize::from(bands.saturating_sub(1))],
+        nodata,
+        bbox: patch.native_bounds(),
         epsg: patch.epsg,
     };
-
-    let elem_bytes = 4usize;
-    let w_usize = width as usize;
-    let h_usize = height as usize;
-    let plane_bytes = w_usize * h_usize * elem_bytes;
-    let tile_w = ts as usize;
-    let tile_h = ts as usize;
-
-    let bytes = write_geotiff_tiled_with_options(&spec, opts, |tx, ty, band, dst| {
-        dst.fill(0);
-        let col_start = (tx * ts) as usize;
-        let row_start = (ty * ts) as usize;
-        let valid_w = tile_w.min(w_usize.saturating_sub(col_start));
-        let valid_h = tile_h.min(h_usize.saturating_sub(row_start));
-        let band_base = (band as usize) * plane_bytes;
-        for ly in 0..valid_h {
-            let src_off = band_base + ((row_start + ly) * w_usize + col_start) * elem_bytes;
-            let dst_off = ly * tile_w * elem_bytes;
-            let copy_len = valid_w * elem_bytes;
-            dst[dst_off..dst_off + copy_len]
-                .copy_from_slice(&raw_bytes[src_off..src_off + copy_len]);
-        }
-    });
-    Ok(bytes)
+    try_write_geotiff_affine_with_options(&spec, patch.affine, options, write_pixels)
+        .map_err(|e| MlError::Raster(format!("failed to encode chip GeoTIFF: {e}")))
 }
 
 fn write_dir_patch(out_dir: &Path, ep: &EvaluatedPatch, format: ChipFormat) -> Result<(), MlError> {
@@ -1553,6 +1558,104 @@ mod tests {
         let mut sink = Vec::new();
         let mut tw = TarWriter::new(&mut sink);
         assert!(write_patch_to_tar(&mut tw, &bad_ep).is_err());
+    }
+
+    #[tokio::test]
+    async fn chip_geotiffs_keep_the_manifest_affine_for_modality_and_label() {
+        let store = cogzilla_tiler::MemoryByteStore::new();
+        let ctx = Arc::new(TilerContext::new(store.clone(), 1 << 20));
+        let label = BurnedLabels::I32 { data: vec![1, 2, 3, 4], width: 2, height: 2 };
+        let mut image = dummy_modality("image", 1, 2, 2);
+        image.nodata = None;
+        for (i, affine) in [[1., 0., 0., 0., 1., 0.], [0., 1., 0., -1., 0., 2.]].into_iter().enumerate() {
+            let patch = ManifestPatch { width: 2, height: 2, epsg: 4326, affine, ..dummy_patch("p") };
+            for (name, tif) in [
+                ("image", encode_modality_geotiff(&patch, &image)),
+                ("label", encode_label_geotiff(&patch, &label)),
+            ] {
+                let uri = format!("mem://{name}_{i}.tif");
+                store.insert(&uri, tif.unwrap().to_vec());
+                let reader = CogReader::open(ctx.clone(), &uri).await.unwrap();
+                assert_eq!(reader.cog.index.full_res().pixel_to_crs, patch.to_geobox().unwrap().affine);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exported_channels_and_dataset_mask_round_trip() {
+        let store = cogzilla_tiler::MemoryByteStore::new();
+        let ctx = Arc::new(TilerContext::new(store.clone(), 1 << 20));
+        for (width, channels) in [(1, 16), (2, 1), (2, 16)] {
+            let patch = ManifestPatch {
+                width,
+                height: 1,
+                epsg: 4326,
+                affine: [1., 0., 0., 0., -1., 1.],
+                ..dummy_patch("p")
+            };
+            let mut m = dummy_modality("image", channels, width as usize, 1);
+            m.nodata = None;
+            m.valid_mask = if width == 1 { vec![1] } else { vec![1, 0] };
+            m.data_f32 = if width == 1 {
+                (1..=16).map(|i| i as f32).collect()
+            } else {
+                (0..channels).flat_map(|c| [7.0 + c as f32, 9.0]).collect()
+            };
+            let uri = format!("mem://{width}_{channels}.tif");
+            store.insert(&uri, encode_modality_geotiff(&patch, &m).unwrap().to_vec());
+            let reader = CogReader::open(ctx.clone(), &uri).await.unwrap();
+            let ifd = reader.cog.index.full_res();
+            assert_eq!(usize::from(ifd.samples_per_pixel), channels);
+            let opts = ReadOpts { resample: cogzilla_tiler::ResampleMode::Nearest, ..Default::default() };
+            let buf = reader.read(&patch.to_geobox().unwrap(), &opts).await.unwrap();
+            if width == 1 {
+                for c in 0..channels {
+                    assert_eq!(buf.band_to_f32(c).unwrap(), [(c + 1) as f32]);
+                }
+            } else {
+                assert!(ifd.mask_ifd.is_some());
+                assert!(matches!(buf.mask, RasterMask::AlphaU8(ref v) if v[0] != 0 && v[1] == 0));
+                assert_eq!(buf.band_to_f32(channels - 1).unwrap()[0], 7.0 + (channels - 1) as f32);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn zarr_expression_reaches_chip_and_corpus_stats() {
+        let store = cogzilla_tiler::MemoryByteStore::new();
+        let base = "mem://cube.zarr";
+        let array = |shape: &[usize]| {
+            json!({"zarr_format":2,"shape":shape,"chunks":shape,
+            "dtype":"<f4","compressor":null,"fill_value":null,"order":"C","filters":null})
+        };
+        let meta = json!({"zarr_consolidated_format":1,"metadata":{
+            ".zgroup":{"zarr_format":2}, ".zattrs":{},
+            "lon/.zarray":array(&[2]), "lon/.zattrs":{"_ARRAY_DIMENSIONS":["lon"]},
+            "lat/.zarray":array(&[2]), "lat/.zattrs":{"_ARRAY_DIMENSIONS":["lat"]},
+            "v/.zarray":array(&[2,2]), "v/.zattrs":{"_ARRAY_DIMENSIONS":["lat","lon"]}
+        }});
+        store.insert(format!("{base}/.zmetadata"), meta.to_string().into_bytes());
+        for (key, values) in [("lon/0", &[0.5, 1.5][..]), ("lat/0", &[1.5, 0.5]), ("v/0.0", &[3.; 4])] {
+            store.insert(format!("{base}/{key}"), f32_slice_to_le_bytes(values));
+        }
+        let recipe: DatasetRecipe = serde_json::from_value(json!({"modalities":[{
+            "name":"image","kind":"zarr","uri":base,"variable":"v","expression":"b1*2","resample":"nearest"
+        }]}))
+        .unwrap();
+        let patch = ManifestPatch {
+            width: 1,
+            height: 1,
+            epsg: 4326,
+            affine: [1., 0., 0., 0., -1., 1.],
+            timestamp: None,
+            ..dummy_patch("p")
+        };
+        let ctx = Arc::new(TilerContext::new(store.clone(), 1 << 20));
+        let ep = evaluate_patch(ctx, Arc::default(), &patch, &recipe, None, 0.0).await.unwrap().unwrap();
+        assert_eq!(ep.modalities[0].data_f32, [6.0]);
+        let cfg = crate::stats::StatsConfig { recipe, ..Default::default() };
+        let stats = crate::stats::run_stats_with_store(store, &[patch], &cfg).await.unwrap();
+        assert_eq!(stats.modalities["image"][0].mean, 6.0);
     }
 
     #[tokio::test]
