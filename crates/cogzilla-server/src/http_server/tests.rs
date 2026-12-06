@@ -51,6 +51,19 @@ fn server_limits_parses_max_connections_env() {
 }
 
 #[test]
+fn response_write_timeout_accepts_positive_seconds() {
+    for (raw, expected) in [
+        (" 2 ", Duration::from_secs(2)),
+        ("0", DEFAULT_RESPONSE_WRITE_TIMEOUT),
+        ("invalid", DEFAULT_RESPONSE_WRITE_TIMEOUT),
+    ] {
+        let limits =
+            ServerLimits::from_lookup(&|k| (k == RESPONSE_WRITE_TIMEOUT_ENV).then(|| raw.into()));
+        assert_eq!(limits.response_write_timeout, expected);
+    }
+}
+
+#[test]
 fn server_limits_default_matches_constants() {
     let limits = ServerLimits::default();
     assert_eq!(limits.header_read_timeout, DEFAULT_HEADER_READ_TIMEOUT);
@@ -404,4 +417,46 @@ async fn serve_listener_reuses_http1_keep_alive_connection() {
         .await
         .expect("server should drain")
         .unwrap();
+}
+
+#[tokio::test]
+async fn stalled_response_drops_connection_and_releases_permit() {
+    use std::error::Error;
+
+    use bytes::Bytes;
+    use http_body_util::Full;
+
+    let (server, mut client) = tokio::io::duplex(256);
+    let slots = Arc::new(Semaphore::new(1));
+    let permit = slots.clone().try_acquire_owned().unwrap();
+    let task = tokio::spawn(async move {
+        let _permit = permit;
+        let io = WriteTimeout::new(server, Duration::from_millis(75));
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(io),
+                service_fn(|_| async {
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                        Bytes::from_static(&[42; 4096]),
+                    )))
+                }),
+            )
+            .await
+    });
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        err.source()
+            .and_then(|e| e.downcast_ref::<std::io::Error>())
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::TimedOut)
+    );
+    assert_eq!(slots.available_permits(), 1);
 }

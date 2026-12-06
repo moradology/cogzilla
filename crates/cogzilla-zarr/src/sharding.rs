@@ -333,7 +333,9 @@ impl BoundedShardIndices {
             *slot = value;
             return;
         }
-        while self.map.len() >= self.cap && let Some(oldest) = self.order.pop_front() {
+        if self.map.len() == self.cap
+            && let Some(oldest) = self.order.pop_front()
+        {
             self.map.remove(&oldest);
         }
         self.order.push_back(key.clone());
@@ -341,7 +343,9 @@ impl BoundedShardIndices {
     }
 
     fn remove(&mut self, key: &str) {
-        if self.map.remove(key).is_some() && let Some(pos) = self.order.iter().position(|k| k == key) {
+        if self.map.remove(key).is_some()
+            && let Some(pos) = self.order.iter().position(|k| k == key)
+        {
             self.order.remove(pos);
         }
     }
@@ -354,14 +358,26 @@ pub struct ShardIndexCache {
 }
 
 impl Default for ShardIndexCache {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ShardIndexCache {
-    pub fn new() -> Self { Self::with_capacity(DEFAULT_MAX_SHARD_INDICES) }
+    /// Cache up to 256 shard indices per window.
+    pub fn new() -> Self {
+        Self::with_capacity(DEFAULT_MAX_SHARD_INDICES)
+    }
 
+    /// Cache up to `cap` entries (minimum one), including missing shards.
     pub fn with_capacity(cap: usize) -> Self {
-        Self { indices: RwLock::new(BoundedShardIndices { map: HashMap::new(), order: VecDeque::new(), cap: cap.max(1) }) }
+        Self {
+            indices: RwLock::new(BoundedShardIndices {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+                cap: cap.max(1),
+            }),
+        }
     }
 
     /// Evict a cached shard index (e.g. after detecting a concurrent shard replacement).

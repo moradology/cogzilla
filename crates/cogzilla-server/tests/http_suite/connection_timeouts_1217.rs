@@ -94,8 +94,8 @@ async fn idle_tcp_and_h2_connections_are_closed_within_deadline() {
         header_read_timeout: Duration::from_millis(200),
         h2_keep_alive_interval: Duration::from_millis(150),
         h2_keep_alive_timeout: Duration::from_millis(150),
-        h2_max_concurrent_streams: 256,
         max_connections: 64,
+        ..ServerLimits::default()
     };
     let server = TestServer::start(limits).await;
     let max_wait = Duration::from_millis(1500);
@@ -152,8 +152,8 @@ async fn connection_cap_rejects_excess_and_recovers_for_healthz() {
         header_read_timeout: Duration::from_secs(5),
         h2_keep_alive_interval: Duration::from_secs(5),
         h2_keep_alive_timeout: Duration::from_secs(5),
-        h2_max_concurrent_streams: 256,
         max_connections: 2,
+        ..ServerLimits::default()
     };
     let server = TestServer::start(limits).await;
 
