@@ -52,7 +52,7 @@ async fn coalesces_concurrent_adjacent_ranges_and_prunes_pending_slot() {
 
     // #1997: URI reads clamp at EOF using RangeResponse.total_size; indexed TIFF blocks still require exact length.
     let eof_uri = coalescer
-        .fetch_uri_ranges(43, src.clone(), None, &[(65_500, 100)], None)
+        .fetch_uri_ranges(src.clone(), None, &[(65_500, 100)], None)
         .await;
     assert_eq!(eof_uri[0].as_ref().unwrap().as_ref(), &payload[65_500..]);
     let eof_tiff = coalescer
@@ -508,4 +508,34 @@ async fn local_file_atomic_replacement_never_coalesces_stale_fd_1660() {
     assert_eq!(got_multi.len(), 1);
     assert_eq!(got_multi[0].as_ref(), b"CCCCCCCC");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn concurrent_ranges_from_distinct_objects_keep_their_own_bytes() {
+    let dir = std::env::temp_dir();
+    let first = dir.join(format!("cogzilla-1692-a-{}", std::process::id()));
+    let second = dir.join(format!("cogzilla-1692-b-{}", std::process::id()));
+    std::fs::write(&first, b"aaaa").unwrap();
+    std::fs::write(&second, b"bbbb").unwrap();
+    let coalescer = RemoteRangeCoalescer::new(Duration::from_millis(2), 16, 64);
+    let (a, b) = tokio::join!(
+        coalescer.fetch_ranges(
+            1,
+            CogSource::open_local(&first).unwrap(),
+            None,
+            &[(0, 4)],
+            None
+        ),
+        coalescer.fetch_ranges(
+            1,
+            CogSource::open_local(&second).unwrap(),
+            None,
+            &[(0, 4)],
+            None
+        ),
+    );
+    std::fs::remove_file(first).unwrap();
+    std::fs::remove_file(second).unwrap();
+    assert_eq!(a[0].as_ref().unwrap().as_ref(), b"aaaa");
+    assert_eq!(b[0].as_ref().unwrap().as_ref(), b"bbbb");
 }

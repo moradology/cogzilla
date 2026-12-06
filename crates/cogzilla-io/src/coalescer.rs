@@ -5,7 +5,7 @@
 //! cross-request coalescing, each request issues its own separate Range GET even when the blocks
 //! sit back-to-back in the blobstore.
 //!
-//! `RemoteRangeCoalescer` micro-batches remote block misses per `dataset_id` over a tiny window
+//! `RemoteRangeCoalescer` micro-batches remote block misses per source and validator over a tiny window
 //! (`COGZILLA_RANGE_COALESCE_MS`, default `0` = off; set `1` or `2` ms for single-node or
 //! consistent-hashed / HTTP/2-sticky HA clusters), merges all concurrent requests' byte ranges
 //! through `coalesce_ranges`, executes the merged spans in parallel, and fans the exact sliced
@@ -72,7 +72,40 @@ struct PendingBatch {
     gap_stashes: Vec<GapStashTarget>,
 }
 
-type PendingBatchMap = DashMap<u64, PendingBatch, ahash::RandomState>;
+// Equality compares the complete locator. Hash collisions therefore cannot join batches.
+// Source handles in a pending batch keep the local file and its address alive.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ObjectKey {
+    Local(usize),
+    Http(String),
+    S3(Option<String>, String, String),
+    Gcs(String, String, String),
+    Azure(Option<String>, String, String, String),
+}
+
+impl From<&CogSource> for ObjectKey {
+    fn from(source: &CogSource) -> Self {
+        match source {
+            CogSource::LocalFile { file, .. } => Self::Local(Arc::as_ptr(file) as usize),
+            CogSource::RemoteHttp { url, .. } => Self::Http(url.clone()),
+            CogSource::RemoteS3 { bucket, key, s3_cfg, .. } => {
+                Self::S3(s3_cfg.endpoint_url.clone(), bucket.clone(), key.clone())
+            }
+            CogSource::RemoteGcs { bucket, key, cfg, .. } => {
+                Self::Gcs(cfg.endpoint.clone(), bucket.clone(), key.clone())
+            }
+            CogSource::RemoteAzure { target, cfg, .. } => Self::Azure(
+                cfg.endpoint_override.clone(),
+                target.account.clone(),
+                target.container.clone(),
+                target.blob.clone(),
+            ),
+        }
+    }
+}
+
+type BatchKey = (ObjectKey, Option<RemoteValidator>, Option<u64>);
+type PendingBatchMap = DashMap<BatchKey, PendingBatch, ahash::RandomState>;
 type RangeResultSender = oneshot::Sender<Result<Bytes, Arc<IoError>>>;
 
 /// Owns a newly installed [`PendingBatch`] from before `tokio::spawn` until `take_batch()`.
@@ -81,7 +114,7 @@ type RangeResultSender = oneshot::Sender<Result<Bytes, Arc<IoError>>>;
 /// receivers wake immediately, and prunes the idle dataset slot (#1660).
 struct BatchOwnerGuard {
     pending: Arc<PendingBatchMap>,
-    dataset_id: u64,
+    key: BatchKey,
     notify: Arc<Notify>,
     taken: bool,
 }
@@ -90,7 +123,7 @@ impl BatchOwnerGuard {
     fn take_batch(&mut self) -> Option<PendingBatch> {
         self.taken = true;
         self.pending
-            .remove_if(&self.dataset_id, |_, batch| {
+            .remove_if(&self.key, |_, batch| {
                 Arc::ptr_eq(&batch.flush_notify, &self.notify)
             })
             .map(|(_, batch)| batch)
@@ -162,20 +195,20 @@ impl RemoteRangeCoalescer {
         self.max_span_bytes
     }
 
-    /// Submit a set of `(offset, len)` remote byte ranges for `dataset_id`, coalescing with any
+    /// Submit a set of `(offset, len)` remote byte ranges for a source, coalescing with any
     /// concurrent requests arriving within `self.window`. Returns one `Result<Bytes, Arc<IoError>>`
     /// per input range in the exact input order, enforcing exact-length validation for indexed
     /// TIFF blocks.
     pub(crate) async fn fetch_ranges(
         &self,
-        dataset_id: u64,
+        source_id: u64,
         source: CogSource,
         validator: Option<RemoteValidator>,
         ranges: &[(u64, u32)],
         gap_stash: Option<GapStashTarget>,
     ) -> Vec<Result<Bytes, Arc<IoError>>> {
         self.fetch_ranges_with_mode(
-            dataset_id,
+            Some(source_id),
             source,
             validator,
             ranges,
@@ -189,14 +222,13 @@ impl RemoteRangeCoalescer {
     /// (`total_size`-clamped at EOF) instead of indexed-TIFF exact-length validation.
     pub(crate) async fn fetch_uri_ranges(
         &self,
-        dataset_id: u64,
         source: CogSource,
         validator: Option<RemoteValidator>,
         ranges: &[(u64, u32)],
         gap_stash: Option<GapStashTarget>,
     ) -> Vec<Result<Bytes, Arc<IoError>>> {
         self.fetch_ranges_with_mode(
-            dataset_id,
+            None,
             source,
             validator,
             ranges,
@@ -208,7 +240,7 @@ impl RemoteRangeCoalescer {
 
     async fn fetch_ranges_with_mode(
         &self,
-        dataset_id: u64,
+        source_id: Option<u64>,
         source: CogSource,
         validator: Option<RemoteValidator>,
         ranges: &[(u64, u32)],
@@ -234,7 +266,8 @@ impl RemoteRangeCoalescer {
             added_bytes = added_bytes.saturating_add(len as u64);
         }
 
-        let spawn_flusher = match self.pending.entry(dataset_id) {
+        let key = (ObjectKey::from(&source), validator.clone(), source_id);
+        let spawn_flusher = match self.pending.entry(key.clone()) {
             Entry::Occupied(mut entry) => {
                 let batch = entry.get_mut();
                 batch.items.extend(new_items);
@@ -277,7 +310,7 @@ impl RemoteRangeCoalescer {
             // runtime teardown detaches its batch and wakes surviving receivers (#1660).
             let mut owner_guard = BatchOwnerGuard {
                 pending: self.pending.clone(),
-                dataset_id,
+                key,
                 notify,
                 taken: false,
             };

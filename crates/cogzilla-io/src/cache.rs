@@ -515,7 +515,35 @@ impl<K: Eq + Hash, V, E> Drop for FlightGuard<K, V, E> {
 /// Shared singleflight slot for an in-flight block fetch/decode.
 pub type InFlightBlock = FlightCell<DecodedTile, IoError>;
 
+// The view id uniquely identifies decoded pixels. Keep the source as eviction
+// metadata even after the originating view leaves the metadata LRU.
+#[derive(Clone, Copy, Debug)]
+struct ViewBlock {
+    key: BlockKey,
+    source_id: u64,
+}
+
+impl Borrow<BlockKey> for ViewBlock {
+    fn borrow(&self) -> &BlockKey {
+        &self.key
+    }
+}
+
+impl Hash for ViewBlock {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key.hash(state);
+    }
+}
+
+impl PartialEq for ViewBlock {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+impl Eq for ViewBlock {}
+
 struct ReadyBlock {
+    source_id: u64,
     tile: Arc<DecodedTile>,
     last_used: AtomicU64,
 }
@@ -533,7 +561,7 @@ fn tile_bytes(tile: &DecodedTile) -> usize {
 /// Hits stay lock-free (one relaxed store into the entry).
 pub struct SingleflightBlockCache {
     ready: SyncMap<BlockKey, ReadyBlock>,
-    flights: Arc<BroadcastFlight<BlockKey, DecodedTile, IoError>>,
+    flights: Arc<BroadcastFlight<ViewBlock, DecodedTile, IoError>>,
     budget: ByteBudget,
     /// Optional peer L2 compressed-block cache sharing the same total RAM cache budget.
     peer_raw: Option<Arc<RawBlockCache>>,
@@ -571,6 +599,22 @@ pub enum LookupResult {
 impl SingleflightBlockCache {
     pub fn new(max_bytes: usize) -> Self {
         Self::new_with_peer(max_bytes, None)
+    }
+
+    /// Construct decoded and compressed caches sharing a total block-cache limit.
+    pub fn linked_pair(total: usize) -> (Arc<Self>, Arc<RawBlockCache>) {
+        Self::linked_pair_with_raw(total, total / 2)
+    }
+
+    pub(crate) fn linked_pair_with_raw(
+        total: usize,
+        raw_limit: usize,
+    ) -> (Arc<Self>, Arc<RawBlockCache>) {
+        let raw = Arc::new(RawBlockCache::new(raw_limit));
+        let decoded = Arc::new(Self::new_with_peer(total, Some(raw.clone())));
+        // Only this constructor owns the fresh pair.
+        assert!(raw.decoded.set(Arc::downgrade(&decoded)).is_ok());
+        (decoded, raw)
     }
 
     pub fn new_with_peer(max_bytes: usize, peer_raw: Option<Arc<RawBlockCache>>) -> Self {
@@ -613,26 +657,27 @@ impl SingleflightBlockCache {
             .evict_with_limit(self, || self.effective_limit());
     }
 
-    fn put_ready_locked(&self, key: BlockKey, tile: Arc<DecodedTile>) -> u64 {
+    fn put_ready_locked(&self, block: ViewBlock, tile: Arc<DecodedTile>) -> (u64, u64) {
         let new_bytes = tile_bytes(&tile) as u64;
-        let mut now_bytes = self.budget.add(new_bytes);
+        let reservation = self.budget.reserve(new_bytes);
+        let stamp = reservation.stamp();
         let entry = ReadyBlock {
+            source_id: block.source_id,
             tile,
-            last_used: AtomicU64::new(self.budget.touch()),
+            last_used: AtomicU64::new(stamp),
         };
-        if let Some(old) = self.ready.insert(key, entry) {
-            let old_bytes = tile_bytes(&old.tile) as u64;
-            if old_bytes > 0 {
-                now_bytes = self.budget.sub(old_bytes);
-            }
-        }
-        now_bytes
+        let old = self.ready.insert(block.key, entry);
+        (
+            reservation.commit(old.map_or(0, |entry| tile_bytes(&entry.tile) as u64)),
+            stamp,
+        )
     }
 
-    fn maybe_evict(&self, now_bytes: u64) {
+    fn maybe_evict(&self, (now_bytes, stamp): (u64, u64)) {
         let limit = self.effective_limit();
         if now_bytes > limit {
-            self.budget.evict_to_limit(self, limit);
+            self.budget
+                .evict_after_insert(self, || self.effective_limit(), stamp);
         }
     }
 
@@ -654,10 +699,17 @@ impl SingleflightBlockCache {
 
     /// Acquire either a cached tile, singleflight ownership to fetch it, or a waiter handle.
     pub fn acquire(&self, key: BlockKey) -> LookupResult {
+        self.acquire_for_source(key, key.dataset_id)
+    }
+
+    pub(crate) fn acquire_for_source(&self, key: BlockKey, source_id: u64) -> LookupResult {
         if let Some(tile) = self.try_get_fast(&key) {
             return LookupResult::Hit(tile);
         }
-        match self.flights.claim(key, || self.try_get_fast(&key)) {
+        match self
+            .flights
+            .claim(ViewBlock { key, source_id }, || self.try_get_fast(&key))
+        {
             BroadcastClaim::Hit(tile) => LookupResult::Hit(tile),
             BroadcastClaim::Owner(flight) => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
@@ -674,18 +726,33 @@ impl SingleflightBlockCache {
     /// blocks). Singleflight owners MUST use [`Self::guard`] so publication is flight-identity and
     /// `clear_epoch` checked.
     pub fn insert_ready(&self, key: BlockKey, tile: Arc<DecodedTile>) {
-        let now_bytes = self
-            .flights
-            .replace(&key, true, || self.put_ready_locked(key, tile));
+        let now_bytes = self.flights.replace(&key, true, || {
+            self.put_ready_locked(
+                ViewBlock {
+                    key,
+                    source_id: key.dataset_id,
+                },
+                tile,
+            )
+        });
         self.maybe_evict(now_bytes);
     }
 
     /// Create an RAII guard pinned to `flight` that automatically aborts on `Drop` (e.g. HTTP
     /// client disconnect or panic) unless `complete(tile)` or `fail(err)` is called.
     pub fn guard(self: &Arc<Self>, key: BlockKey, flight: Arc<InFlightBlock>) -> InFlightGuard {
+        self.guard_for_source(key, key.dataset_id, flight)
+    }
+
+    pub(crate) fn guard_for_source(
+        self: &Arc<Self>,
+        key: BlockKey,
+        source_id: u64,
+        flight: Arc<InFlightBlock>,
+    ) -> InFlightGuard {
         InFlightGuard {
             cache: Arc::clone(self),
-            inner: self.flights.guard(key, flight),
+            inner: self.flights.guard(ViewBlock { key, source_id }, flight),
         }
     }
 
@@ -713,12 +780,21 @@ impl SingleflightBlockCache {
     /// to `dataset_id`, waking parked waiters on detached flights while leaving all other
     /// datasets untouched.
     pub fn evict_dataset(&self, dataset_id: u64) {
+        self.evict_matching(|key, _| key.dataset_id == dataset_id);
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) fn evict_source(&self, source_id: u64) {
+        self.evict_matching(|_, source| source == source_id);
+    }
+
+    fn evict_matching(&self, matches: impl Fn(&BlockKey, u64) -> bool) {
         self.flights.detach_where(
             true,
-            |k| k.dataset_id == dataset_id,
+            |block| matches(&block.key, block.source_id),
             || {
-                self.budget.remove_where(&self.ready, |k, entry| {
-                    (k.dataset_id == dataset_id).then_some(tile_bytes(&entry.tile) as u64)
+                self.budget.remove_where(&self.ready, |key, entry| {
+                    matches(key, entry.source_id).then(|| tile_bytes(&entry.tile) as u64)
                 });
             },
         );
@@ -781,7 +857,7 @@ impl EvictTarget for SingleflightBlockCache {
 /// even if the owning HTTP request future is cancelled/dropped mid-S3 fetch.
 pub struct InFlightGuard {
     cache: Arc<SingleflightBlockCache>,
-    inner: FlightGuard<BlockKey, DecodedTile, IoError>,
+    inner: FlightGuard<ViewBlock, DecodedTile, IoError>,
 }
 
 impl std::fmt::Debug for InFlightGuard {
@@ -808,7 +884,7 @@ impl InFlightGuard {
     }
 
     pub fn key(&self) -> BlockKey {
-        *self.inner.key()
+        self.inner.key().key
     }
 }
 
@@ -826,6 +902,7 @@ struct RawEntry {
 /// A complete single strip obtained during header discovery can also be admitted to avoid a second read.
 pub struct RawBlockCache {
     map: SyncMap<BlockKey, RawEntry>,
+    decoded: std::sync::OnceLock<std::sync::Weak<SingleflightBlockCache>>,
     budget: ByteBudget,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
@@ -847,6 +924,7 @@ impl RawBlockCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
             map: SyncMap::new(),
+            decoded: std::sync::OnceLock::new(),
             budget: ByteBudget::new(max_bytes as u64),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -912,16 +990,25 @@ impl RawBlockCache {
         }
         let bytes = bytes();
         let new_bytes = len as u64;
-        let mut now_bytes = self.budget.add(new_bytes);
+        let reservation = self.budget.reserve(new_bytes);
+        let stamp = reservation.stamp();
         let entry = RawEntry {
             bytes,
-            last_used: AtomicU64::new(self.budget.touch()),
+            last_used: AtomicU64::new(stamp),
         };
-        if let Some(old) = self.map.insert(key, entry) {
-            now_bytes = self.budget.sub(old.bytes.len() as u64);
+        let old = self.map.insert(key, entry);
+        if reservation.commit(old.map_or(0, |entry| entry.bytes.len() as u64))
+            > self.budget.max_bytes()
+        {
+            self.budget
+                .evict_after_insert(self, || self.budget.max_bytes(), stamp);
         }
-        if now_bytes > max {
-            self.budget.evict_to_budget(self);
+        // A raw-only publication (e.g. a prefetched strip) also reduces decoded capacity.
+        if let Some(peer) = self.decoded.get().and_then(std::sync::Weak::upgrade)
+            && peer.budget.current_bytes_acquire() > peer.effective_limit()
+        {
+            peer.budget
+                .evict_with_limit(&*peer, || peer.effective_limit());
         }
     }
 

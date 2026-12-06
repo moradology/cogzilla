@@ -139,20 +139,19 @@ impl<V> BoundedDocCache<V> {
             self.remove(&key);
             return;
         }
-        let mut now = self.budget.add(bytes);
-        let stamp = self.budget.touch();
-        if let Some(old) = self.entries.insert(
+        let reservation = self.budget.reserve(bytes);
+        let stamp = reservation.stamp();
+        let replaced = self.entries.insert(
             key,
             DocCacheEntry {
                 value,
                 bytes,
                 last_used: AtomicU64::new(stamp),
             },
-        ) {
-            now = self.budget.sub(old.bytes);
-        }
-        if now > self.budget.max_bytes() {
-            self.budget.evict_to_budget(self);
+        );
+        if reservation.commit(replaced.map_or(0, |entry| entry.bytes)) > self.budget.max_bytes() {
+            self.budget
+                .evict_after_insert(self, || self.budget.max_bytes(), stamp);
         }
     }
 

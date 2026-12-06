@@ -80,7 +80,7 @@ pub trait ZarrByteStore: ByteStore {
 
     /// Maximum cached open Zarr hierarchies in [`ZarrCaches`].
     fn zarr_max_open_uris(&self) -> usize {
-        1024
+        crate::block_store::DEFAULT_MAX_OPEN_URIS
     }
 
     /// Whether non-remote URIs (`file://` or bare paths) should resolve against the local OS

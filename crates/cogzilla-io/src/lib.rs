@@ -184,7 +184,7 @@ pub use range_classify::{
     matches_revalidation,
 };
 pub use budget::{
-    ByteBudget, EvictTarget, FlightLockGuard, FlightLockRegistry, SampledCandidates,
+    ByteBudget, EntryBudget, EvictTarget, FlightLockGuard, FlightLockRegistry, SampledCandidates,
     SingleflightLruCache, StampedMapEvictTarget,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

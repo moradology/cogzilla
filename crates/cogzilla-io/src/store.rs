@@ -1768,12 +1768,17 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             ifd_idx: ifd_idx as u16,
             tile_idx,
         };
-        match cache.acquire(key) {
+        match cache.acquire_for_source(key, cog.source_id) {
             LookupResult::Hit(hit) => {
                 results[slot] = Some(hit);
             }
             LookupResult::Owner(flight) => {
-                owned.push((slot, Some(cache.guard(key, flight)), offset, count));
+                owned.push((
+                    slot,
+                    Some(cache.guard_for_source(key, cog.source_id, flight)),
+                    offset,
+                    count,
+                ));
             }
             LookupResult::Wait(flight) => {
                 waiting.push((slot, key, flight));
@@ -1799,7 +1804,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
                 continue;
             }
             let bkey = BlockKey {
-                dataset_id: cog.id,
+                dataset_id: cog.source_id,
                 ifd_idx: ifd_idx as u16,
                 tile_idx,
             };
@@ -1890,7 +1895,7 @@ pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
             };
             if let Some(rc) = raw_cache {
                 let bkey = BlockKey {
-                    dataset_id: cog.id,
+                    dataset_id: cog.source_id,
                     ifd_idx: ifd_idx as u16,
                     tile_idx,
                 };
@@ -2060,7 +2065,7 @@ struct ViewCacheEntry {
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 struct BoundedViewCache<K: Eq + std::hash::Hash + Clone> {
     map: crate::sync_map::SyncMap<K, ViewCacheEntry>,
-    budget: crate::budget::ByteBudget,
+    budget: crate::budget::EntryBudget,
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -2068,7 +2073,7 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedViewCache<K> {
     fn new(cap: usize) -> Self {
         Self {
             map: crate::sync_map::SyncMap::new(),
-            budget: crate::budget::ByteBudget::new(cap.max(1) as u64),
+            budget: crate::budget::EntryBudget::new(cap.max(1) as u64),
         }
     }
 
@@ -2093,9 +2098,11 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedViewCache<K> {
                 Arc::clone(&entry.view)
             },
         );
-        if (self.map.len() as u64) > self.budget.max_bytes() {
-            let target = crate::budget::StampedMapEvictTarget::count_bounded(&self.map, |e| &e.stamp);
-            self.budget.evict_to_budget(&target);
+        if (self.map.len() as u64) > self.budget.limit() {
+            let target =
+                crate::budget::StampedMapEvictTarget::count_bounded(&self.map, |e| &e.stamp);
+            self.budget
+                .evict_after_insert(&target, || self.map.len() as u64, ts);
         }
         winner
     }
@@ -2129,7 +2136,7 @@ struct CogStoreInner {
     nodata_views: BoundedViewCache<(u64, u64, Option<i64>, Option<u64>)>,
     /// External RPC views keyed by `(parent OpenedCog::id, canonical RpcCoeffs bits)`; see [`CogStore::with_rpc`].
     rpc_views: BoundedViewCache<RpcViewKey>,
-    uri_budget: crate::budget::ByteBudget,
+    uri_budget: crate::budget::EntryBudget,
     dynamic_creds: Arc<crate::s3::DynamicCredsCache>,
     gcs_token_cache: Arc<crate::cloud::GcsTokenCache>,
     azure_token_cache: Arc<crate::cloud::AzureTokenCache>,
@@ -2650,12 +2657,8 @@ impl CogStoreBuilder {
             CogStore::new(self.cache_bytes)
         };
         if let Some(raw_bytes) = self.raw_cache_bytes {
-            let raw_cache = Arc::new(crate::cache::RawBlockCache::new(raw_bytes));
-            store.cache = Arc::new(SingleflightBlockCache::new_with_peer(
-                self.cache_bytes,
-                Some(raw_cache.clone()),
-            ));
-            store.raw_cache = raw_cache;
+            (store.cache, store.raw_cache) =
+                SingleflightBlockCache::linked_pair_with_raw(self.cache_bytes, raw_bytes);
         }
         if let Some(disk_cache) = self.disk_cache {
             store = store.with_disk_cache(disk_cache);
@@ -2782,7 +2785,7 @@ impl CogStore {
 
     /// Configured maximum number of cached open URIs (`COGZILLA_MAX_OPEN_URIS`, default 4096).
     pub fn max_open_uris(&self) -> usize {
-        self.inner.uri_budget.max_bytes() as usize
+        self.inner.uri_budget.limit() as usize
     }
 
     /// Configured remote cache revalidation TTL (`COGZILLA_CACHE_TTL_SECS`, default 5s).
@@ -2835,7 +2838,7 @@ impl CogStore {
             },
             _ => Duration::from_secs(DEFAULT_REMOTE_CACHE_TTL_SECS),
         };
-        let raw_cache = Arc::new(crate::cache::RawBlockCache::new(cache_max_bytes / 2));
+        let (cache, raw_cache) = SingleflightBlockCache::linked_pair(cache_max_bytes);
         Self {
             inner: Arc::new(CogStoreInner {
                 store_id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
@@ -2844,15 +2847,12 @@ impl CogStore {
                 uri_flights: Arc::new(crate::cache::BroadcastFlight::new()),
                 nodata_views: BoundedViewCache::new(MAX_NODATA_VIEWS),
                 rpc_views: BoundedViewCache::new(MAX_RPC_VIEWS),
-                uri_budget: crate::budget::ByteBudget::new(max_open_uris.max(1) as u64),
+                uri_budget: crate::budget::EntryBudget::new(max_open_uris.max(1) as u64),
                 dynamic_creds: Arc::new(crate::s3::DynamicCredsCache::default()),
                 gcs_token_cache: Arc::new(crate::cloud::GcsTokenCache::default()),
                 azure_token_cache: Arc::new(crate::cloud::AzureTokenCache::default()),
             }),
-            cache: Arc::new(SingleflightBlockCache::new_with_peer(
-                cache_max_bytes,
-                Some(raw_cache.clone()),
-            )),
+            cache,
             raw_cache,
             disk_cache: None,
             range_coalescer: Arc::new(crate::coalescer::RemoteRangeCoalescer::from_env(
@@ -3057,14 +3057,16 @@ impl CogStore {
     }
 
     #[inline]
-    fn insert_ready_uri_locked(&self, uri: String, cog: Arc<OpenedCog>) {
+    fn insert_ready_uri_locked(&self, uri: String, cog: Arc<OpenedCog>) -> u64 {
+        let stamp = self.uri_tick();
         self.inner.datasets_by_uri.insert(
             uri,
             ViewCacheEntry {
                 view: cog,
-                stamp: AtomicU64::new(self.uri_tick()),
+                stamp: AtomicU64::new(stamp),
             },
         );
+        stamp
     }
 
     /// Open a local COG without publishing it in the store.
@@ -3303,12 +3305,18 @@ impl CogStore {
                 .remove_if(&cog.uri, |_, e| e.view.id == cog.id);
             self.record_invalidation(None);
         });
+        self.evict_source_blocks(cog);
+    }
+
+    fn evict_source_blocks(&self, cog: &OpenedCog) {
         self.inner
             .nodata_views
-            .retain(|_, v| v.source_id != cog.source_id);
+            .retain(|_, view| view.source_id != cog.source_id);
         self.inner
             .rpc_views
-            .retain(|_, v| v.source_id != cog.source_id);
+            .retain(|_, view| view.source_id != cog.source_id);
+        self.cache.evict_source(cog.source_id);
+        self.raw_cache.evict_dataset(cog.source_id);
     }
 
     fn record_invalidation(&self, source: Option<InvalidatedSource>) {
@@ -3359,6 +3367,19 @@ impl CogStore {
         }
     }
 
+    fn uri_invalidated_since(&self, epoch: u64, uri: &str) -> bool {
+        if self.invalidation_epoch.load(Ordering::Acquire) == epoch {
+            return false;
+        }
+        match self.drain_invalidations_since(epoch) {
+            InvalidationDelta::None => false,
+            InvalidationDelta::FullFlush { .. } => true,
+            InvalidationDelta::Scoped { sources, .. } => {
+                sources.iter().any(|source| source.uri == uri)
+            }
+        }
+    }
+
     /// Evict a cached URI (optionally only if its `OpenedCog::id` matches `expected_id`) and
     /// advance `invalidation_epoch` so downstream caches flush stale rendered tiles.
     ///
@@ -3394,15 +3415,7 @@ impl CogStore {
             }),
         };
         if let Some(cog) = removed {
-            self.inner
-                .nodata_views
-                .retain(|_, v| v.source_id != cog.source_id);
-            self.inner
-                .rpc_views
-                .retain(|_, v| v.source_id != cog.source_id);
-            // Drop orphaned decoded & raw blocks for this old dataset id (#1224).
-            self.cache.evict_dataset(cog.id);
-            self.raw_cache.evict_dataset(cog.id);
+            self.evict_source_blocks(&cog);
         }
     }
 
@@ -3777,20 +3790,27 @@ impl CogStore {
                 Ok((cog, prefetched_strip)) => {
                     let published = guard
                         .finish(Ok(Arc::clone(&cog)), |c| {
-                            if self.invalidation_epoch.load(Ordering::Acquire) == start_epoch {
+                            if !self.uri_invalidated_since(start_epoch, uri) {
                                 if let Some(strip) = &prefetched_strip {
-                                    let key = BlockKey { dataset_id: c.id, ifd_idx: 0, tile_idx: 0 };
+                                    let key = BlockKey {
+                                        dataset_id: c.source_id,
+                                        ifd_idx: 0,
+                                        tile_idx: 0,
+                                    };
                                     self.raw_cache.put_prefetched_strip(key, strip);
                                 }
-                                self.insert_ready_uri_locked(uri.to_string(), Arc::clone(c));
-                                true
+                                Some(self.insert_ready_uri_locked(uri.to_string(), Arc::clone(c)))
                             } else {
-                                false
+                                None
                             }
                         })
-                        .unwrap_or(false);
-                    if published && self.open_uri_count() > self.max_open_uris() {
-                        self.inner.uri_budget.evict_to_budget(self);
+                        .flatten();
+                    if let Some(stamp) = published {
+                        self.inner.uri_budget.evict_after_insert(
+                            self,
+                            || self.open_uri_count() as u64,
+                            stamp,
+                        );
                     }
                     return Ok(cog);
                 }
@@ -3864,10 +3884,10 @@ impl CogStore {
             let Some(cog_src) = cog.source.as_ref() else {
                 return Ok(None);
             };
-            match self.cache.acquire(key) {
+            match self.cache.acquire_for_source(key, cog.source_id) {
                 LookupResult::Hit(hit) => out[slot] = Some(hit),
                 LookupResult::Owner(flight) => {
-                    let guard = self.cache.guard(key, flight);
+                    let guard = self.cache.guard_for_source(key, cog.source_id, flight);
                     let rows = ifd.block_height(tile_idx);
                     let decode_res: Result<DecodedTile, IoError> = (|| {
                         let bytes = read_local_block_bytes(cog_src, offset, count)?;
@@ -4087,14 +4107,14 @@ impl CogStore {
                 },
                 tile_idx,
             };
-            match self.cache.acquire(key) {
+            match self.cache.acquire_for_source(key, cog.source_id) {
                 LookupResult::Hit(tile) => {
                     results[slot] = Some(tile);
                 }
                 LookupResult::Owner(flight) => {
                     // Arm the RAII guard immediately before any fallible lookup so warm hits
                     // stay untouched while an out-of-bounds offset still aborts the slot (#1662).
-                    let guard = self.cache.guard(key, flight);
+                    let guard = self.cache.guard_for_source(key, cog.source_id, flight);
                     let offset = ifd
                         .tile_offsets
                         .get(tile_idx as usize)
@@ -4324,7 +4344,7 @@ impl CogStore {
         for item in prev_owned {
             if let Some(Some(tidx)) = ctx.tile_indices.get(item.slot) {
                 let bkey = BlockKey {
-                    dataset_id: ctx.cog.id,
+                    dataset_id: ctx.cog.source_id,
                     ifd_idx: ctx.ifd_idx as u16,
                     tile_idx: *tidx,
                 };
@@ -4492,7 +4512,7 @@ impl CogStore {
         let decoded_bytes: usize = decoded.bands.iter().map(|b| b.data.byte_len()).sum();
         self.raw_cache.put(
             BlockKey {
-                dataset_id: cog.id,
+                dataset_id: cog.source_id,
                 ifd_idx: ifd_idx as u16,
                 tile_idx,
             },
@@ -4522,7 +4542,7 @@ impl CogStore {
             ctx.cog.physical_index_for_ifd(ctx.ifd_idx).map(|phys_idx| {
                 crate::coalescer::GapStashTarget {
                     raw_cache: self.raw_cache.clone(),
-                    dataset_id: ctx.cog.id,
+                    dataset_id: ctx.cog.source_id,
                     ifd_idx: ctx.ifd_idx,
                     decoded_block_bytes: (ctx.ifd.tile_width as usize)
                         .saturating_mul(ctx.ifd.tile_height as usize)
@@ -4539,7 +4559,7 @@ impl CogStore {
             let _upstream_wait = crate::upstream_wait::track_upstream_wait();
             self.range_coalescer
                 .fetch_ranges(
-                    ctx.cog.id,
+                    ctx.cog.source_id,
                     ctx.cog_source.clone(),
                     remote_val,
                     &ranges,
@@ -4907,7 +4927,7 @@ impl CogStore {
                             .saturating_mul(ctx.ifd.sample_type.bytes_per_sample().max(1));
                         let stash_ctx = GapStashContext {
                             raw_cache: &self.raw_cache,
-                            dataset_id: ctx.cog.id,
+                            dataset_id: ctx.cog.source_id,
                             ifd_idx: ctx.ifd_idx as u16,
                             decoded_block_bytes,
                             tile_offsets: &ctx.ifd.tile_offsets,
@@ -5020,7 +5040,7 @@ impl CogStore {
                         (
                             self.raw_cache.clone(),
                             BlockKey {
-                                dataset_id: ctx.cog.id,
+                                dataset_id: ctx.cog.source_id,
                                 ifd_idx: ctx.ifd_idx as u16,
                                 tile_idx: tidx,
                             },
@@ -5396,19 +5416,9 @@ impl CogStore {
             && len > 0
             && len <= u32::MAX as u64
         {
-            // High bit separates URI-hashed keys (e.g. Zarr v3 shard objects) from sequential
-            // `OpenedCog::id` values (`1, 2, 3...`).
-            let key = ahash::RandomState::with_seeds(
-                0x9e37_79b9_7f4a_7c15,
-                0xbf58_476d_1ce4_e5b9,
-                0x94d0_49bb_1331_11eb,
-                0x517c_c1b7_2722_0a95,
-            )
-            .hash_one(uri)
-                | (1u64 << 63);
             let mut results = self
                 .range_coalescer
-                .fetch_uri_ranges(key, source, None, &[(start, len as u32)], None)
+                .fetch_uri_ranges(source, None, &[(start, len as u32)], None)
                 .await;
             return results
                 .pop()
@@ -5502,17 +5512,9 @@ impl CogStore {
                 return Ok(vec![bytes::Bytes::new()]);
             }
             if len <= u32::MAX as u64 && offset.checked_add(len).is_some() {
-                let key = ahash::RandomState::with_seeds(
-                    0x9e37_79b9_7f4a_7c15,
-                    0xbf58_476d_1ce4_e5b9,
-                    0x94d0_49bb_1331_11eb,
-                    0x517c_c1b7_2722_0a95,
-                )
-                .hash_one((uri, validator))
-                    | (1u64 << 63);
                 let mut results = self
                     .range_coalescer
-                    .fetch_uri_ranges(key, source, validator.cloned(), &[(offset, len as u32)], None)
+                    .fetch_uri_ranges(source, validator.cloned(), &[(offset, len as u32)], None)
                     .await;
                 let res = results
                     .pop()

@@ -354,6 +354,9 @@ async fn with_nodata_and_with_rpc_reuse_or_clone_views_correctly() {
 fn cog_store_trait_metadata_overrides() {
     let store = cogzilla_io::CogStore::new(1024 * 1024);
     assert!(CogBlockStore::caches_opened_cogs(&store));
+    let (decoded, raw) = store.block_caches(128);
+    assert!(Arc::ptr_eq(&decoded, &store.cache));
+    assert!(Arc::ptr_eq(&raw, &store.raw_cache));
     assert_eq!(
         CogBlockStore::max_open_uris(&store),
         cogzilla_io::CogStore::max_open_uris(&store)

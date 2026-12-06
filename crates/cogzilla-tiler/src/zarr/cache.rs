@@ -9,7 +9,7 @@ use bytes::Bytes;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::{FlightClaim, StripedFlightOwner, StripedFlights, UnprobedFlightClaim};
 use cogzilla_io::{
-    ByteBudget, ConditionalBytes, FlightLockGuard, FlightLockRegistry, RemoteValidator,
+    ConditionalBytes, EntryBudget, FlightLockGuard, FlightLockRegistry, RemoteValidator,
     SingleflightLruCache, StampedMapEvictTarget, SyncMap,
 };
 use cogzilla_zarr::{
@@ -122,7 +122,7 @@ pub struct ZarrGeoCache {
     /// Per-store-validator cache of discovered [`MultiscalePyramid`] keyed by `variable.unwrap_or("")` (#956).
     multiscales: SyncMap<String, Option<Arc<MultiscalePyramid>>>,
     clear_epoch: std::sync::RwLock<u64>,
-    budget: ByteBudget,
+    budget: EntryBudget,
 }
 
 impl Default for ZarrGeoCache {
@@ -150,7 +150,7 @@ impl ZarrGeoCache {
             inflight: FlightLockRegistry::new(),
             multiscales: SyncMap::new(),
             clear_epoch: std::sync::RwLock::new(0),
-            budget: ByteBudget::new(max_entries.max(1) as u64),
+            budget: EntryBudget::new(max_entries.max(1) as u64),
         }
     }
 
@@ -192,18 +192,18 @@ impl ZarrGeoCache {
     }
 
     pub(crate) fn insert_if_epoch(&self, expected_epoch: u64, key: (String, String), value: Arc<ZarrGeo>) -> bool {
-        {
+        let stamp = {
             let epoch = self.clear_epoch.read().unwrap_or_else(|e| e.into_inner());
             if *epoch != expected_epoch {
                 return false;
             }
             let stamp = self.budget.touch();
             self.map.insert(key, ZarrGeoEntry { value, last_used: AtomicU64::new(stamp) });
-        }
-        if (self.map.len() as u64) > self.budget.max_bytes() {
-            let target = StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used);
-            self.budget.evict_to_budget(&target);
-        }
+            stamp
+        };
+        let target = StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used);
+        self.budget
+            .evict_after_insert(&target, || self.map.len() as u64, stamp);
         true
     }
 
@@ -576,7 +576,7 @@ impl HierarchyFlightGuard<'_> {
     }
 }
 
-/// `ByteBudget`/`EvictTarget`-bounded + singleflight-deduplicated Zarr hierarchy cache.
+/// `EntryBudget`/`EvictTarget`-bounded + singleflight-deduplicated Zarr hierarchy cache.
 pub struct ZarrHierarchyCache {
     map: SyncMap<String, CachedZarrStore>,
     inflight: FlightLockRegistry<String>,
@@ -584,7 +584,7 @@ pub struct ZarrHierarchyCache {
     /// Serializes miss-path epoch-checked publication (read lock) against `clear()` (write lock)
     /// without touching the warm hit path (#1663).
     publish_lock: std::sync::RwLock<()>,
-    budget: ByteBudget,
+    budget: EntryBudget,
 }
 
 impl std::fmt::Debug for ZarrHierarchyCache {
@@ -608,7 +608,7 @@ impl ZarrHierarchyCache {
             inflight: FlightLockRegistry::new(),
             clear_epoch: AtomicU64::new(0),
             publish_lock: std::sync::RwLock::new(()),
-            budget: ByteBudget::new(1024),
+            budget: EntryBudget::new(crate::block_store::DEFAULT_MAX_OPEN_URIS as u64),
         }
     }
 
@@ -720,9 +720,7 @@ impl ZarrHierarchyCache {
 
     #[inline(always)]
     pub(crate) fn touch(&self, entry: &CachedZarrStore) {
-        entry
-            .last_used
-            .store(self.budget.touch(), Ordering::Relaxed);
+        self.budget.touch_hit(&entry.last_used);
     }
 
     #[inline(always)]
@@ -743,12 +741,12 @@ impl ZarrHierarchyCache {
     }
 
     pub(crate) fn insert_and_evict(&self, key: String, entry: CachedZarrStore, max_entries: usize) {
+        let stamp = entry.last_used.load(Ordering::Relaxed);
+        self.budget.set_limit(max_entries as u64);
         self.map.insert(key, entry);
-        let limit = max_entries.max(1) as u64;
-        if self.map.len() as u64 > limit {
-            let target = StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used);
-            self.budget.evict_to_limit(&target, limit);
-        }
+        let target = StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used);
+        self.budget
+            .evict_after_insert(&target, || self.map.len() as u64, stamp);
     }
 
     pub fn geo_cache_for(

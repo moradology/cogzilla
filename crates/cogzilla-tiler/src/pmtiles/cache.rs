@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use cogzilla_codec::{DecodedBand, DecodedTile};
 use cogzilla_io::{
-    ByteBudget, CogSource, EvictTarget, FlightLockGuard, FlightLockRegistry, IoError,
+    CogSource, EntryBudget, EvictTarget, FlightLockGuard, FlightLockRegistry, IoError,
     RangeResponse, RemoteValidator, SingleflightLruCache,
 };
 use cogzilla_pmtiles::{DirEntry, MAX_METADATA_BYTES, PmTilesHeader, PmTilesMetadata};
@@ -238,7 +238,7 @@ pub struct PmTilesArchiveCache {
     inflight: FlightLockRegistry<String>,
     clear_epoch: AtomicU64,
     publish_lock: std::sync::RwLock<()>,
-    pub(crate) budget: ByteBudget,
+    pub(crate) budget: EntryBudget,
 }
 
 impl std::fmt::Debug for PmTilesArchiveCache {
@@ -266,7 +266,7 @@ impl PmTilesArchiveCache {
             inflight: FlightLockRegistry::new(),
             clear_epoch: AtomicU64::new(0),
             publish_lock: std::sync::RwLock::new(()),
-            budget: ByteBudget::new(1024),
+            budget: EntryBudget::new(crate::block_store::DEFAULT_MAX_OPEN_URIS as u64),
         }
     }
 
@@ -359,7 +359,7 @@ impl PmTilesArchiveCache {
     }
 
     pub(crate) fn touch(&self, entry: &OpenedPmTiles) {
-        entry.last_used.store(self.budget.touch(), Ordering::Relaxed);
+        self.budget.touch_hit(&entry.last_used);
     }
 
     pub(crate) fn insert_and_evict(
@@ -368,11 +368,11 @@ impl PmTilesArchiveCache {
         entry: Arc<OpenedPmTiles>,
         max_entries: usize,
     ) {
+        let stamp = entry.last_used.load(Ordering::Relaxed);
+        self.budget.set_limit(max_entries as u64);
         self.map.insert(key, entry);
-        let limit = max_entries.max(1) as u64;
-        if (self.map.len() as u64) > limit {
-            self.budget.evict_to_limit(self, limit);
-        }
+        self.budget
+            .evict_after_insert(self, || self.map.len() as u64, stamp);
     }
 }
 

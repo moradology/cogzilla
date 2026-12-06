@@ -65,6 +65,9 @@ fn hierarchy_cache_evicts_coldest_entry_instead_of_clearing_all() {
     assert!(cache.get_if("store_c", |_| Some(())).is_some());
     assert!(cache.get_if("store_d", |_| Some(())).is_some());
 
+    cache.insert_and_evict("store_e".into(), mk(cache.next_stamp()), 0);
+    assert!(cache.is_empty(), "a zero store limit drains all retained entries");
+
     cache.clear();
     assert_eq!(cache.len(), 0);
     assert!(cache.is_empty());
