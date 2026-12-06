@@ -10,10 +10,10 @@ use cogzilla_tiler::bbox::render_wgs84_bbox_stats_with_ortho;
 use crate::api::metadata::build_tilejson_with_ortho;
 use cogzilla_tiler::metadata::{build_cog_info_geojson_with_ortho, build_cog_info_with_ortho, build_cog_validate};
 use cogzilla_tiler::statistics::compute_statistics_with_options_and_ortho;
-use crate::engine::{BandRequest, EngineError, TileEngine};
+use crate::engine::{RenderStyle, EngineError, TileEngine};
 use crate::http::{RequestCtx, Resp};
 use crate::http::array_resolve::{ArrayAsked, array_asked, cog_array_in_its_type, cog_tile_in_its_type, finalize_image_output_with_nodata, geotiff_stage_options};
-use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, aspect_preserving_dims, build_band_request_from_style, build_render_style, resolve_bbox_query_dims_with_ortho, resolve_resample};
+use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, aspect_preserving_dims, build_render_style, resolve_bbox_query_dims_with_ortho, resolve_resample};
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, data_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type, wrap_geotiff_fmt_with_nodata};
 use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds, tile_intersects_cog_with_ortho};
 use crate::http::ogc::{FinalizeOutputSpec, OgcTilesetParams, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, effective_bbox_max_size, finalize_prepared_render_style, reads_type, resolve_geotiff_nodata, utc_now_rfc3339};
@@ -761,13 +761,14 @@ where
     Ok(r.render.finalize_output(pq, data, FinalizeOutputSpec { out_w, out_h, out_bbox, out_epsg, has_typed_retype: cog_has_typed_retype, set_geo_meta: true }, geo_meta))
 }
 
-fn build_dem_bands(pq: &ParsedQuery, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>]) -> Result<BandRequest, EngineError> {
+fn build_dem_bands(pq: &ParsedQuery, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>]) -> Result<RenderStyle, EngineError> {
     let full = cogs[0].index.full_res();
     let mut style = build_render_style(pq, data_band_count(full), full.sample_type)?;
     if pq.unscale {
         apply_unscale_cogs(&mut style, cogs, None);
     }
-    build_band_request_from_style(&style)
+    style.ensure_raster()?;
+    Ok(style)
 }
 
 async fn compute_whole_cog_statistics_json(

@@ -572,8 +572,8 @@ async fn handle_tile(
                                         _ => {}
                                     }
                                 }
-                                let bands = crate::http::band_request::build_band_request_from_style(&style)?;
-                                Ok((bands, eff_fmt))
+                                style.ensure_raster()?;
+                                Ok((style, eff_fmt))
                             },
                         )
                         .await?;

@@ -80,7 +80,7 @@ fn terrain_single_band_raw_f32_and_npy_and_buffer_sampling() {
         ox: 4,
         oy: 4,
     };
-    let bands = BandRequest::Single {
+    let bands = RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 50.0),
         colormap: ColormapName::Grayscale,
@@ -150,7 +150,7 @@ fn terrain_single_band_rgba_lut_custom_cmap_and_color_formula() {
         ox: 0,
         oy: 0,
     };
-    let bands = BandRequest::Single {
+    let bands = RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 100.0),
         colormap: ColormapName::Grayscale,
@@ -252,7 +252,7 @@ fn terrain_rgb_encoding_handles_finite_and_nodata_fill() {
     };
     let out_clear = render_pmtiles_general_terrain(
         &src,
-        &BandRequest::Terrain {
+        &RenderStyle::Terrain {
             band_1based: 1,
             algorithm: alg_clear,
             math: None,
@@ -279,7 +279,7 @@ fn terrain_rgb_encoding_handles_finite_and_nodata_fill() {
     };
     let out_fill = render_pmtiles_general_terrain(
         &src,
-        &BandRequest::Terrain {
+        &RenderStyle::Terrain {
             band_1based: 1,
             algorithm: alg_fill,
             math: None,
@@ -327,7 +327,7 @@ fn terrain_dem_algorithms_cover_stencil_tpi_horizon_and_shaded_relief() {
     // 1. 3x3 stencil: Slope should be ~45 deg for dz/dx = 10/10 = 1.
     let slope_bytes = render_pmtiles_general_terrain(
         &src,
-        &BandRequest::Dem {
+        &RenderStyle::Dem {
             band_1based: 1,
             algorithm: DemAlgorithm::Slope { z_factor: 1.0 },
             rescale: (0.0, 90.0),
@@ -353,7 +353,7 @@ fn terrain_dem_algorithms_cover_stencil_tpi_horizon_and_shaded_relief() {
     // 2. Windowed TPI (radius > 1, normalize = true): linear ramp has TPI == 0.
     let tpi_bytes = render_pmtiles_general_terrain(
         &src,
-        &BandRequest::Dem {
+        &RenderStyle::Dem {
             band_1based: 1,
             algorithm: DemAlgorithm::Tpi {
                 radius: 2,
@@ -383,7 +383,7 @@ fn terrain_dem_algorithms_cover_stencil_tpi_horizon_and_shaded_relief() {
     // 3. Horizon DEM (SVF): all values in [0, 1].
     let svf_bytes = render_pmtiles_general_terrain(
         &src,
-        &BandRequest::Dem {
+        &RenderStyle::Dem {
             band_1based: 1,
             algorithm: DemAlgorithm::Svf {
                 radius: 2,
@@ -409,7 +409,7 @@ fn terrain_dem_algorithms_cover_stencil_tpi_horizon_and_shaded_relief() {
     assert!(svf_vals.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
 
     // 4. Colorized RGBA DEM (ShadedRelief): both non-horizon & horizon lighting, RGBA + NPY.
-    let sr_plain = BandRequest::Dem {
+    let sr_plain = RenderStyle::Dem {
         band_1based: 1,
         algorithm: DemAlgorithm::ShadedRelief {
             azimuth_deg: 315.0,
@@ -458,7 +458,7 @@ fn terrain_dem_algorithms_cover_stencil_tpi_horizon_and_shaded_relief() {
     .expect("shaded relief npy");
     assert!(sr_npy.starts_with(b"\x93NUMPY"));
 
-    let sr_horizon = BandRequest::Dem {
+    let sr_horizon = RenderStyle::Dem {
         band_1based: 1,
         algorithm: DemAlgorithm::ShadedRelief {
             azimuth_deg: 315.0,
@@ -520,7 +520,7 @@ fn terrain_custom_expr_evaluates_and_rejects_invalid_bands_and_multiband_request
     let prog = ExprProgram::compile("b1 * 2.0 + 10.0").expect("compile expr");
     let bytes = render_pmtiles_general_terrain(
         &src,
-        &BandRequest::CustomExpr {
+        &RenderStyle::ExprVm {
             prog,
             rescale: (0.0, 100.0),
             colormap: ColormapName::Grayscale,
@@ -540,7 +540,7 @@ fn terrain_custom_expr_evaluates_and_rejects_invalid_bands_and_multiband_request
     let bad_prog = ExprProgram::compile("b1 + b2").expect("compile b2 expr");
     let err = render_pmtiles_general_terrain(
         &src,
-        &BandRequest::CustomExpr {
+        &RenderStyle::ExprVm {
             prog: bad_prog,
             rescale: (0.0, 100.0),
             colormap: ColormapName::Grayscale,
@@ -555,7 +555,7 @@ fn terrain_custom_expr_evaluates_and_rejects_invalid_bands_and_multiband_request
     // Multi-band request on terrain must fail with BadRequest
     let err_rgb = render_pmtiles_general_terrain(
         &src,
-        &BandRequest::Rgb {
+        &RenderStyle::Rgb {
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],
@@ -605,7 +605,7 @@ fn raster_rgb_single_multiband_alpha_and_error_paths() {
     };
 
     // 1. RGB -> RawRgba with continuous alpha
-    let rgb_req = BandRequest::Rgb {
+    let rgb_req = RenderStyle::Rgb {
         bands_1based: [1, 2, 3],
         rescale_min: [0.0, 0.0, 0.0],
         rescale_max: [255.0, 255.0, 255.0],
@@ -664,7 +664,7 @@ fn raster_rgb_single_multiband_alpha_and_error_paths() {
         direct_lookup: true,
     };
     let cf = ColorFormula::parse("Gamma RGB 2.0").expect("formula");
-    let single_req = BandRequest::Single {
+    let single_req = RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 255.0),
         colormap: ColormapName::Grayscale,
@@ -714,7 +714,7 @@ fn raster_rgb_single_multiband_alpha_and_error_paths() {
     assert!(single_npy.starts_with(b"\x93NUMPY"));
 
     // 4. MultiBand -> RawF32 & NPY
-    let mb_req = BandRequest::MultiBand {
+    let mb_req = RenderStyle::MultiBand {
         bands_1based: vec![1, 3],
     };
     let mb_f32 = render_pmtiles_general_raster(
@@ -770,7 +770,7 @@ fn raster_rgb_single_multiband_alpha_and_error_paths() {
     // 6. Out-of-range band index -> BadRequest
     let oob = render_pmtiles_general_raster(
         &grid,
-        &BandRequest::Single {
+        &RenderStyle::SingleBand {
             band_1based: 5,
             rescale: (0.0, 255.0),
             colormap: ColormapName::Grayscale,
@@ -786,11 +786,11 @@ fn raster_rgb_single_multiband_alpha_and_error_paths() {
     .unwrap_err();
     assert!(matches!(oob, TilerError::BadRequest(ref m) if m.contains("out of range")));
 
-    // 7. Unsupported BandRequest variant -> BadRequest
+    // 7. Unsupported RenderStyle variant -> BadRequest
     let prog = ExprProgram::compile("b1 + 1.0").expect("compile");
     let unsupported = render_pmtiles_general_raster(
         &grid,
-        &BandRequest::CustomExpr {
+        &RenderStyle::ExprVm {
             prog,
             rescale: (0.0, 255.0),
             colormap: ColormapName::Grayscale,

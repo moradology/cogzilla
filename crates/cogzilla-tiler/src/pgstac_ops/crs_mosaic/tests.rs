@@ -57,9 +57,9 @@ fn base_params<'a>(scenes: &'a [Vec<String>], bbox: [f64; 4], dst_crs: &'a CrsMo
 
 #[allow(clippy::type_complexity)]
 fn default_single_band_callbacks() -> CrsMosaicCallbacks<
-    impl FnMut(&OpenedCog, usize) -> Result<(BandRequest, bool, bool), TilerError>,
-    impl FnMut(&mut BandRequest, &[Arc<OpenedCog>]),
-    impl Fn(&BandRequest, &Selected, usize) -> Option<Vec<u8>>,
+    impl FnMut(&OpenedCog, usize) -> Result<(RenderStyle, bool, bool), TilerError>,
+    impl FnMut(&mut RenderStyle, &[Arc<OpenedCog>]),
+    impl Fn(&RenderStyle, &Selected, usize) -> Option<Vec<u8>>,
     impl FnOnce(&[SampleType]) -> SampleType,
 > {
     CrsMosaicCallbacks {
@@ -67,13 +67,13 @@ fn default_single_band_callbacks() -> CrsMosaicCallbacks<
             let st = cog.index.full_res().sample_type;
             let whole = !matches!(st, SampleType::Float16 | SampleType::Float32 | SampleType::Float64);
             let req = if cog.index.full_res().samples_per_pixel >= 3 {
-                BandRequest::Rgb {
+                RenderStyle::Rgb {
                     bands_1based: [1, 2, 3],
                     rescale_min: [0.0; 3],
                     rescale_max: [255.0; 3],
                 }
             } else {
-                BandRequest::Single {
+                RenderStyle::SingleBand {
                     band_1based: 1,
                     rescale: (0.0, 255.0),
                     colormap: ColormapName::Grayscale,
@@ -81,8 +81,8 @@ fn default_single_band_callbacks() -> CrsMosaicCallbacks<
             };
             Ok((req, false, whole))
         },
-        apply_unscale: |_req: &mut BandRequest, _cogs: &[Arc<OpenedCog>]| {},
-        paint_selected: |_req: &BandRequest, sel: &Selected, pixels: usize| {
+        apply_unscale: |_req: &mut RenderStyle, _cogs: &[Arc<OpenedCog>]| {},
+        paint_selected: |_req: &RenderStyle, sel: &Selected, pixels: usize| {
             let mut rgba = vec![0u8; pixels * 4];
             if sel.bands >= 1 && sel.values.len() >= pixels {
                 for i in 0..pixels {
@@ -232,7 +232,7 @@ async fn render_crs_bbox_mosaic_validation_errors() {
     let cb_none_paint = CrsMosaicCallbacks {
         build_bands: cb.build_bands,
         apply_unscale: cb.apply_unscale,
-        paint_selected: |_req: &BandRequest, _sel: &Selected, _px: usize| None,
+        paint_selected: |_req: &RenderStyle, _sel: &Selected, _px: usize| None,
         resolve_raw_st: cb.resolve_raw_st,
     };
     let err = render_crs_bbox_mosaic(&tiler, &p, cb_none_paint)
@@ -503,7 +503,7 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
         let cb = CrsMosaicCallbacks {
             build_bands: move |_: &OpenedCog, _: usize| {
                 Ok((
-                    BandRequest::CustomExpr {
+                    RenderStyle::ExprVm {
                         prog: prog_c.clone(),
                         rescale: (0.0, 100.0),
                         colormap: ColormapName::Grayscale,
@@ -512,8 +512,8 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
                     false,
                 ))
             },
-            apply_unscale: |_: &mut BandRequest, _: &[Arc<OpenedCog>]| {},
-            paint_selected: |_: &BandRequest, _: &Selected, _: usize| None,
+            apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
+            paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
             resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
         };
         let (npy, _) = render_crs_bbox_mosaic(&tiler, &p, cb).await.unwrap();
@@ -537,8 +537,8 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
         p.return_mask = false;
         let cb = CrsMosaicCallbacks {
             build_bands: default_single_band_callbacks().build_bands,
-            apply_unscale: |_: &mut BandRequest, _: &[Arc<OpenedCog>]| {},
-            paint_selected: |_: &BandRequest, _: &Selected, _: usize| None,
+            apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
+            paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
             resolve_raw_st: |reads: &[SampleType]| {
                 reads
                     .iter()
@@ -569,10 +569,10 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     p_lb32.return_mask = false;
     let cb_lb = CrsMosaicCallbacks {
         build_bands: |_: &OpenedCog, _: usize| {
-            Ok((BandRequest::MultiBand { bands_1based: vec![1, 2] }, false, false))
+            Ok((RenderStyle::MultiBand { bands_1based: vec![1, 2] }, false, false))
         },
-        apply_unscale: |_: &mut BandRequest, _: &[Arc<OpenedCog>]| {},
-        paint_selected: |_: &BandRequest, _: &Selected, _: usize| None,
+        apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
+        paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
         resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
     };
     let (npy32, _) = render_crs_bbox_mosaic(&tiler, &p_lb32, cb_lb).await.unwrap();
@@ -595,10 +595,10 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     p_lb64.return_mask = false;
     let cb_lb64 = CrsMosaicCallbacks {
         build_bands: |_: &OpenedCog, _: usize| {
-            Ok((BandRequest::MultiBand { bands_1based: vec![1, 2] }, false, false))
+            Ok((RenderStyle::MultiBand { bands_1based: vec![1, 2] }, false, false))
         },
-        apply_unscale: |_: &mut BandRequest, _: &[Arc<OpenedCog>]| {},
-        paint_selected: |_: &BandRequest, _: &Selected, _: usize| None,
+        apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
+        paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
         resolve_raw_st: |_: &[SampleType]| SampleType::Float64,
     };
     let (npy64, _) = render_crs_bbox_mosaic(&tiler, &p_lb64, cb_lb64).await.unwrap();
@@ -620,7 +620,7 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     let cb_sb = CrsMosaicCallbacks {
         build_bands: |_: &OpenedCog, _: usize| {
             Ok((
-                BandRequest::Single {
+                RenderStyle::SingleBand {
                     band_1based: 1,
                     rescale: (0.0, 100.0),
                     colormap: ColormapName::Grayscale,
@@ -629,8 +629,8 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
                 false,
             ))
         },
-        apply_unscale: |_: &mut BandRequest, _: &[Arc<OpenedCog>]| {},
-        paint_selected: |_: &BandRequest, _: &Selected, _: usize| None,
+        apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
+        paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
         resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
     };
     let (npy_sb, _) = render_crs_bbox_mosaic(&tiler, &p_sb, cb_sb).await.unwrap();
@@ -692,10 +692,10 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
             // Intentionally compute `whole` from `cogs[0]` (Uint16 -> true) to prove
             // `render_crs_bbox_mosaic` gates it with the full scene `DtypeRule`!
             let whole = cog.index.full_res().sample_type.storable_range().is_some();
-            Ok((BandRequest::MultiBand { bands_1based: vec![1, 2] }, false, whole))
+            Ok((RenderStyle::MultiBand { bands_1based: vec![1, 2] }, false, whole))
         },
-        apply_unscale: |_: &mut BandRequest, _: &[Arc<OpenedCog>]| {},
-        paint_selected: |_: &BandRequest, _: &Selected, _: usize| None,
+        apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
+        paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
         resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
     };
     let (npy_ma, _) = render_crs_bbox_mosaic(&tiler2, &p_ma, cb_ma).await.unwrap();
@@ -723,10 +723,10 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     p_malb.return_mask = false;
     let cb_malb = CrsMosaicCallbacks {
         build_bands: |_: &OpenedCog, _: usize| {
-            Ok((BandRequest::MultiBand { bands_1based: vec![1, 2] }, false, false))
+            Ok((RenderStyle::MultiBand { bands_1based: vec![1, 2] }, false, false))
         },
-        apply_unscale: |_: &mut BandRequest, _: &[Arc<OpenedCog>]| {},
-        paint_selected: |_: &BandRequest, _: &Selected, _: usize| None,
+        apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
+        paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
         resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
     };
     let (npy_malb, _) = render_crs_bbox_mosaic(&tiler2, &p_malb, cb_malb).await.unwrap();
@@ -772,7 +772,7 @@ async fn crs_mosaic_bidx_without_expression_scores_selected_band() {
     let cb = CrsMosaicCallbacks {
         build_bands: |_: &OpenedCog, _: usize| {
             Ok((
-                BandRequest::Single {
+                RenderStyle::SingleBand {
                     band_1based: 2,
                     rescale: (0.0, 255.0),
                     colormap: ColormapName::Grayscale,
@@ -781,8 +781,8 @@ async fn crs_mosaic_bidx_without_expression_scores_selected_band() {
                 false,
             ))
         },
-        apply_unscale: |_: &mut BandRequest, _: &[Arc<OpenedCog>]| {},
-        paint_selected: |_: &BandRequest, _: &Selected, _: usize| None,
+        apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
+        paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
         resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
     };
     let (npy, _) = render_crs_bbox_mosaic(&tiler, &p, cb).await.unwrap();

@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use cogzilla_io::{IoError, OpenedCog};
+use cogzilla_kernel::ColormapName;
 use cogzilla_proj::{CrsModel, tile_bounds_3857};
 use cogzilla_raster::{Affine2D, SampleType};
 use cogzilla_tiff::{Compression, IfdMeta};

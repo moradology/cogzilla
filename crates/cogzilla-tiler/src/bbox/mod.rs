@@ -29,7 +29,6 @@ use cogzilla_zonal::{PolygonMask, StatsOptions};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::block_store::CogBlockStore;
-use crate::cog::BandRequest;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::plan::RenderStyle;
@@ -37,7 +36,7 @@ use crate::plan::RenderStyle;
 use self::core::render_bbox_core_with_ortho;
 use self::render::BboxRenderOutput;
 
-/// Zero-overhead borrowed parameter bundle for bbox renders using [`BandRequest`].
+/// Zero-overhead borrowed parameter bundle for bbox renders using [`RenderStyle`].
 #[derive(Debug, Clone, Copy)]
 pub struct BboxBandRenderRequest<'a> {
     /// Target bounding box in `dst_crs` (or WGS84 when `native_preview` is `true`).
@@ -53,7 +52,7 @@ pub struct BboxBandRenderRequest<'a> {
     /// Optional polygon/line/point mask in `dst_crs`.
     pub poly_mask: Option<&'a PolygonMask>,
     /// Band/expression/algorithm request.
-    pub bands: &'a BandRequest,
+    pub bands: &'a RenderStyle,
     /// Resampling kernel.
     pub resample: ResampleMode,
     /// Encoded output format.
@@ -151,7 +150,7 @@ pub async fn render_native_preview<S: CogBlockStore>(
     bbox_wgs84: [f64; 4],
     width: u32,
     height: u32,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     format: OutputFormat,
     nodata_override: Option<f64>,
@@ -160,14 +159,13 @@ pub async fn render_native_preview<S: CogBlockStore>(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, TilerError> {
-    let style = RenderStyle::from(bands);
     render_native_preview_style(
         engine,
         cogs,
         bbox_wgs84,
         width,
         height,
-        &style,
+        bands,
         resample,
         format,
         nodata_override,
@@ -190,7 +188,7 @@ pub async fn render_wgs84_bbox_with_ortho<S: CogBlockStore>(
     width: u32,
     height: u32,
     poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     format: OutputFormat,
     nodata_override: Option<f64>,
@@ -276,7 +274,6 @@ pub async fn render_crs_bbox_with_ortho<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     req: &BboxBandRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
-    let style = RenderStyle::from(req.bands);
     Ok(render_crs_bbox_style_with_ortho_and_path(
         engine,
         cogs,
@@ -287,7 +284,7 @@ pub async fn render_crs_bbox_with_ortho<S: CogBlockStore>(
             width: req.width,
             height: req.height,
             poly_mask: req.poly_mask,
-            style: &style,
+            style: req.bands,
             resample: req.resample,
             format: req.format,
             nodata_override: req.nodata_override,
@@ -445,7 +442,7 @@ pub async fn render_wgs84_bbox_stats_with_ortho<S: CogBlockStore>(
     width: u32,
     height: u32,
     poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     nodata_override: Option<f64>,
     unscale: bool,
@@ -453,7 +450,6 @@ pub async fn render_wgs84_bbox_stats_with_ortho<S: CogBlockStore>(
     stats_opts: &StatsOptions,
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, TilerError> {
-    let style = RenderStyle::from(bands);
     render_wgs84_bbox_stats_style_with_ortho(
         engine,
         cogs,
@@ -462,7 +458,7 @@ pub async fn render_wgs84_bbox_stats_with_ortho<S: CogBlockStore>(
             width,
             height,
             poly_mask,
-            style: &style,
+            style: bands,
             resample,
             nodata_override,
             unscale,
@@ -487,7 +483,6 @@ pub async fn render_bbox_impl_with_ortho<S: CogBlockStore>(
     cogs: &[Arc<OpenedCog>],
     req: &BboxBandRenderRequest<'_>,
 ) -> Result<Bytes, TilerError> {
-    let style = RenderStyle::from(req.bands);
     render_bbox_style_impl_with_ortho(
         engine,
         cogs,
@@ -498,7 +493,7 @@ pub async fn render_bbox_impl_with_ortho<S: CogBlockStore>(
             width: req.width,
             height: req.height,
             poly_mask: req.poly_mask,
-            style: &style,
+            style: req.bands,
             resample: req.resample,
             format: req.format,
             nodata_override: req.nodata_override,

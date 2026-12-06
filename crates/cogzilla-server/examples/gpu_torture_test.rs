@@ -18,7 +18,7 @@ use cogzilla_tiler::deps::gpu::GpuPixelSelection;
 use cogzilla_io::CogStore;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::TileCoord;
-use cogzilla_server::engine::{BandRequest, TileEngine, TileRequest};
+use cogzilla_server::engine::{RenderStyle, TileEngine, TileRequest};
 use cogzilla_server::stats::{PolygonMask, StatsOptions};
 use cogzilla_tiler::bbox::{render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho};
 use cogzilla_tiler::ortho::OrthoOptions;
@@ -152,7 +152,7 @@ async fn main() {
                 ew,
                 eh,
                 None,
-                &BandRequest::Rgb {
+                &RenderStyle::Rgb {
                     bands_1based: [1, 2, 3],
                     rescale_min: [0.0, 0.0, 0.0],
                     rescale_max: [0.0, 0.0, 0.0], // degenerate zero range!
@@ -176,7 +176,7 @@ async fn main() {
                 ew,
                 eh,
                 None,
-                &BandRequest::Single {
+                &RenderStyle::SingleBand {
                     band_1based: 1,
                     rescale: (0.0, 1.0),
                     colormap: ColormapName::Viridis,
@@ -239,7 +239,7 @@ async fn main() {
                     let req = TileRequest {
                         tile,
                         tile_size: 512,
-                        bands: BandRequest::Rgb {
+                        bands: RenderStyle::Rgb {
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0; 3],
                             rescale_max: [2000.0; 3],
@@ -314,7 +314,7 @@ async fn main() {
                     let req = TileRequest {
                         tile,
                         tile_size: 512,
-                        bands: BandRequest::Rgb {
+                        bands: RenderStyle::Rgb {
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0; 3],
                             rescale_max: [2000.0; 3],
@@ -367,7 +367,7 @@ async fn main() {
                         0 => TileRequest {
                             tile,
                             tile_size: 512,
-                            bands: BandRequest::Rgb {
+                            bands: RenderStyle::Rgb {
                                 bands_1based: [1, 2, 3],
                                 rescale_min: [0.0; 3],
                                 rescale_max: [2000.0; 3],
@@ -379,7 +379,7 @@ async fn main() {
                         1 => TileRequest {
                             tile,
                             tile_size: 256,
-                            bands: BandRequest::Dem {
+                            bands: RenderStyle::Dem {
                                 band_1based: 1,
                                 algorithm: DemAlgorithm::Hillshade {
                                     azimuth_deg: 315.0,
@@ -397,7 +397,7 @@ async fn main() {
                         _ => TileRequest {
                             tile,
                             tile_size: 512,
-                            bands: BandRequest::CustomExpr {
+                            bands: RenderStyle::ExprVm {
                                 prog: prog.clone(),
                                 rescale: (-1.0, 1.0),
                                 colormap: ColormapName::Viridis,
@@ -460,7 +460,7 @@ async fn main() {
                     let req = TileRequest {
                         tile: pool[i % pool.len()],
                         tile_size: 512,
-                        bands: BandRequest::Rgb {
+                        bands: RenderStyle::Rgb {
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0; 3],
                             rescale_max: [2000.0; 3],
@@ -493,7 +493,7 @@ async fn main() {
                         4096,
                         4096,
                         None,
-                        &BandRequest::Rgb {
+                        &RenderStyle::Rgb {
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0; 3],
                             rescale_max: [2000.0; 3],
@@ -642,7 +642,7 @@ async fn main() {
                     let req = TileRequest {
                         tile: pool[(i * 17) % pool.len()],
                         tile_size: 256,
-                        bands: BandRequest::Rgb {
+                        bands: RenderStyle::Rgb {
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0; 3],
                             rescale_max: [2000.0; 3],
@@ -676,7 +676,7 @@ async fn main() {
                         4096,
                         4096,
                         None,
-                        &BandRequest::Rgb {
+                        &RenderStyle::Rgb {
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0; 3],
                             rescale_max: [2000.0; 3],

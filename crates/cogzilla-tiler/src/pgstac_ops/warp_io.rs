@@ -10,7 +10,8 @@ use cogzilla_zonal::PolygonMask;
 use crate::bbox::{render_mercator_bbox_with_ortho, render_wgs84_bbox_with_ortho};
 use crate::block_store::CogBlockStore;
 use crate::ortho::OrthoOptions;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
 use crate::error::TilerError;
 
 use super::warp_math::{
@@ -368,7 +369,7 @@ pub(crate) async fn resampled_planes_typed<T: PlaneFloat, S: CogBlockStore>(
     let cogs = std::slice::from_ref(cog);
     let (w, h) = (width as u32, height as u32);
     for band in bands {
-        let one = BandRequest::Single {
+        let one = RenderStyle::SingleBand {
             band_1based: *band,
             rescale: (0.0, 1.0),
             colormap: ColormapName::Grayscale,

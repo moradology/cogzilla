@@ -2,7 +2,7 @@
 
 use cogzilla_tiler::deps::kernel::ResampleMode;
 use cogzilla_tiler::RenderStyle;
-use crate::engine::{BandRequest, EngineError, TileEngine};
+use crate::engine::{EngineError, TileEngine};
 use crate::http::query::ParsedQuery;
 #[cfg(test)]
 use crate::http::query::RescaleSpec;
@@ -136,11 +136,6 @@ pub(super) fn build_render_style(
     core_style::build_render_style(&inputs, default_bands, sample_type)
 }
 
-pub(super) fn build_band_request_from_style(
-    style: &RenderStyle,
-) -> Result<BandRequest, EngineError> {
-    core_style::render_style_to_band_request(style)
-}
 
 pub(super) fn resolve_resample(
     engine: Option<&TileEngine>,

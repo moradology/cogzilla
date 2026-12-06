@@ -177,7 +177,7 @@ fn band_permutation_is_not_mistaken_for_identity() {
     let perm_style = crate::plan::RenderStyle::MultiBand {
         bands_1based: vec![1, 3, 2],
     };
-    let perm_req = crate::cog::BandRequest::MultiBand {
+    let perm_req = crate::plan::RenderStyle::MultiBand {
         bands_1based: vec![1, 3, 2],
     };
     assert!(!super::style_is_full_identity_bands(&perm_style, 3));

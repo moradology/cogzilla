@@ -15,7 +15,7 @@ use common::{GeoTiffBuilder, decode_png_rgba};
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_server::engine::MOSAIC_SCENES_AHEAD;
-use cogzilla_server::{BandRequest, TileEngine, TileRequest};
+use cogzilla_server::{RenderStyle, TileEngine, TileRequest};
 use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 
 const DELAY: Duration = Duration::from_millis(60);
@@ -100,7 +100,7 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
     let request = |x, y| TileRequest {
         tile: TileCoord { z: 12, x, y },
         tile_size: 256,
-        bands: BandRequest::Single { band_1based: 1, rescale: (0.0, 2500.0), colormap: ColormapName::Viridis },
+        bands: RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 2500.0), colormap: ColormapName::Viridis },
         resample: ResampleMode::Nearest,
         format: OutputFormat::Png,
         unscale: false,

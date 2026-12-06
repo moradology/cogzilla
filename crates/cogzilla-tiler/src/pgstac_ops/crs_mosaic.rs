@@ -14,7 +14,8 @@ use cogzilla_zonal::PolygonMask;
 use crate::array_type::{DtypeRule, SceneRounding};
 use crate::bbox::render_crs_bbox_with_ortho;
 use crate::ortho::OrthoOptions;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output_colour;
 use crate::error::TilerError;
 use crate::mosaic::loader::headers::MosaicHeaders;
@@ -69,7 +70,7 @@ pub struct CrsMosaicParams<'a> {
     pub tiff_raw_values: bool,
 }
 
-/// Callbacks bridging server-side `BandRequest` / `Paint` / `ArrayRule` construction.
+/// Callbacks bridging server-side `RenderStyle` / `Paint` / `ArrayRule` construction.
 pub struct CrsMosaicCallbacks<FBands, FUnscale, FPaint, FRawSt> {
     /// Given `(first_cog, num_cogs)`, return `(bands, has_embedded_palette, reads_whole_numbers)`.
     pub build_bands: FBands,
@@ -96,9 +97,9 @@ pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore, FBands
     mut cb: CrsMosaicCallbacks<FBands, FUnscale, FPaint, FRawSt>,
 ) -> Result<(Bytes, &'static str), TilerError>
 where
-    FBands: FnMut(&OpenedCog, usize) -> Result<(BandRequest, bool, bool), TilerError>,
-    FUnscale: FnMut(&mut BandRequest, &[Arc<OpenedCog>]),
-    FPaint: Fn(&BandRequest, &Selected, usize) -> Option<Vec<u8>>,
+    FBands: FnMut(&OpenedCog, usize) -> Result<(RenderStyle, bool, bool), TilerError>,
+    FUnscale: FnMut(&mut RenderStyle, &[Arc<OpenedCog>]),
+    FPaint: Fn(&RenderStyle, &Selected, usize) -> Option<Vec<u8>>,
     FRawSt: FnOnce(&[SampleType]) -> SampleType,
 {
     let formula = p
@@ -108,7 +109,7 @@ where
         .map_err(TilerError::BadRequest)?;
     let (mut width, mut height) = p.fixed_dims.unwrap_or((0, 0));
     let mut first_acc: Option<FirstAccumulator> = None;
-    let mut selecting: Option<(Fold, Option<BandRequest>, usize)> = None;
+    let mut selecting: Option<(Fold, Option<RenderStyle>, usize)> = None;
     let mut selecting_f64: Option<(Fold<f64>, usize)> = None;
     let mut exact_first = false;
     let visual_array = p.colormap_explicit || formula.is_some() || p.has_rescale;
@@ -202,12 +203,12 @@ where
         };
         let raw_values = if p.tiff_raw_values {
             ((p.want_array && !visual_array) || (p.tiff && !p.has_algorithm))
-                && !matches!(bands, BandRequest::Terrain { .. })
+                && !matches!(bands, RenderStyle::Terrain { .. })
         } else {
             p.want_array
                 && !visual_array
-                && !matches!(bands, BandRequest::Terrain { .. })
-                && !matches!(bands, BandRequest::Dem { algorithm, .. } if algorithm.is_colorized_rgba())
+                && !matches!(bands, RenderStyle::Terrain { .. })
+                && !matches!(bands, RenderStyle::Dem { algorithm, .. } if algorithm.is_colorized_rgba())
         };
         if let Some(method) = p.selection.or((exact || raw_values).then_some(Selection::First)) {
             let count = value_bands(&bands);
@@ -229,7 +230,7 @@ where
                     && crate::output::select::supports_exact_f64_resample(resample)
                     && matches!(
                         bands,
-                        BandRequest::Single { .. } | BandRequest::Rgb { .. } | BandRequest::MultiBand { .. }
+                        RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. }
                     );
                 // First can switch precision on demand, using only scenes that
                 // can still contribute a value.
@@ -309,7 +310,7 @@ where
                     if score_count != fold.score_bands() {
                         continue;
                     }
-                    let raw_bands = BandRequest::MultiBand {
+                    let raw_bands = RenderStyle::MultiBand {
                         bands_1based: (1..=data_bands).collect(),
                     };
                     let score_bytes =
@@ -341,7 +342,7 @@ where
                     if score_count != fold.score_bands() {
                         continue;
                     }
-                    let raw_bands = BandRequest::MultiBand {
+                    let raw_bands = RenderStyle::MultiBand {
                         bands_1based: (1..=data_bands).collect(),
                     };
                     let score_bytes =

@@ -16,7 +16,6 @@ use crate::block_store::CogBlockStore;
 use crate::cog::{TileDispatch, TileRequest, format_float_tile, tile_fetch_range_for_plan};
 use crate::context::TilerContext;
 use crate::error::TilerError;
-use crate::plan::RenderStyle;
 
 /// Multi-COG reader handle over co-registered single-band assets (`[B4, B3, B2]`, `[VV, VH]`, etc.).
 #[derive(Clone)]
@@ -65,8 +64,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Bytes, TilerError> {
-        let style = RenderStyle::from(&req.bands);
-        let dispatch = req.dispatch(&style);
+        let dispatch = req.dispatch(&req.bands);
         Ok(self.render_multi_cog_tile_style_with_ortho_and_path(cogs, dispatch, ortho).await?.0)
     }
 

@@ -308,7 +308,7 @@ async fn render_tile_rejects_unsupported_sizes_and_handles_rgba_alpha_and_batch(
         TileRequest {
             tile,
             tile_size: 256,
-            bands: BandRequest::Rgb {
+            bands: RenderStyle::Rgb {
                 bands_1based: [1, 2, 3],
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],
@@ -320,7 +320,7 @@ async fn render_tile_rejects_unsupported_sizes_and_handles_rgba_alpha_and_batch(
         TileRequest {
             tile: oob_tile,
             tile_size: 256,
-            bands: BandRequest::Rgb {
+            bands: RenderStyle::Rgb {
                 bands_1based: [1, 2, 3],
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],

@@ -314,7 +314,7 @@ async fn render_decoded_terrain_fast_256_and_general_fallback_paths() {
             assert_eq!(bands, 1);
             assert_eq!(dtype, SampleType::Float32);
             Ok((
-                BandRequest::Single {
+                RenderStyle::SingleBand {
                     band_1based: 1,
                     rescale: (0.0, 1000.0),
                     colormap: ColormapName::Grayscale,
@@ -349,7 +349,7 @@ async fn render_decoded_terrain_fast_256_and_general_fallback_paths() {
         &p_gen,
         |_, _| {
             Ok((
-                BandRequest::Dem {
+                RenderStyle::Dem {
                     band_1based: 1,
                     algorithm: DemAlgorithm::Slope { z_factor: 1.0 },
                     rescale: (0.0, 90.0),
@@ -403,7 +403,7 @@ async fn render_decoded_raster_fast_256_post_rgba_and_general_fallback() {
             assert_eq!(data_bands, 3);
             assert_eq!(dtype, SampleType::Uint8);
             Ok((
-                BandRequest::Rgb {
+                RenderStyle::Rgb {
                     bands_1based: [1, 2, 3],
                     rescale_min: [0.0; 3],
                     rescale_max: [255.0; 3],
@@ -436,7 +436,7 @@ async fn render_decoded_raster_fast_256_post_rgba_and_general_fallback() {
         &p_gen,
         |_, _| {
             Ok((
-                BandRequest::MultiBand {
+                RenderStyle::MultiBand {
                     bands_1based: vec![1, 3],
                 },
                 OutputFormat::RawF32,
@@ -501,7 +501,7 @@ async fn render_decoded_alpha_ignores_data_nodata_override_and_missing_neighbor_
     .await;
     let stats = EngineStats::default();
     let sem = tokio::sync::Semaphore::new(4);
-    let rgb_req = || BandRequest::Rgb {
+    let rgb_req = || RenderStyle::Rgb {
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -567,8 +567,8 @@ async fn render_decoded_alpha_ignores_data_nodata_override_and_missing_neighbor_
 
     // 4. Band 0 rejected consistently on both fixed-256 and general-17 paths (Single + Rgb).
     let bad_reqs = [
-        BandRequest::Single { band_1based: 0, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale },
-        BandRequest::Rgb { bands_1based: [1, 0, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] },
+        RenderStyle::SingleBand { band_1based: 0, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale },
+        RenderStyle::Rgb { bands_1based: [1, 0, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] },
     ];
     for (explicit_ts, req_ts) in [(false, 256u32), (true, 17u32)] {
         let mut p0 = base_params();

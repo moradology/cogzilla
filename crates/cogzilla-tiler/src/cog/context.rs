@@ -18,7 +18,7 @@ use crate::error::TilerError;
 use crate::plan::RenderStyle;
 
 use super::{
-    BandRequest, TileDispatch, TileRequest, TilerContext, block_in_place_if_multithread,
+    TileDispatch, TileRequest, TilerContext, block_in_place_if_multithread,
     tile_fetch_range_for_plan,
 };
 
@@ -129,8 +129,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Bytes, TilerError> {
-        let style = RenderStyle::from(&req.bands);
-        let dispatch = req.dispatch(&style);
+        let dispatch = req.dispatch(&req.bands);
         Ok(self.render_tile_style_with_ortho_and_path(cog, dispatch, ortho).await?.0)
     }
 
@@ -497,7 +496,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 if req.unscale {
                     continue;
                 }
-                let BandRequest::Single {
+                let RenderStyle::SingleBand {
                     band_1based,
                     rescale,
                     colormap,

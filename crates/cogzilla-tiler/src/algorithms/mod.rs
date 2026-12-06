@@ -2,7 +2,7 @@
 //!
 //! Every downstream site — `/algorithms` and `/algorithms/{id}` metadata, query validation,
 //! pydantic-compatible `algorithm_params` validation, output dtype inference (`array_type`),
-//! DEM margin / output band count queries, `http.rs` `BandRequest` dispatch, and `pgstac.rs`
+//! DEM margin / output band count queries, `http.rs` `RenderStyle` dispatch, and `pgstac.rs`
 //! `BandAlgorithm` dispatch — derives its behaviour from [`ALGORITHMS`] and [`AlgorithmId`].
 
 mod dem;

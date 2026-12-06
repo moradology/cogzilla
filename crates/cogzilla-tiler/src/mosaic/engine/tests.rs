@@ -107,7 +107,7 @@ async fn mosaic_f64_matches_f32_with_partial_band_coverage_and_no_early_exit() {
     let base_req = TileRequest {
         tile,
         tile_size: dim,
-        bands: BandRequest::Rgb {
+        bands: RenderStyle::Rgb {
             bands_1based: [1, 2, 3],
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],
@@ -378,7 +378,7 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
         let req = TileRequest {
             tile,
             tile_size: dim,
-            bands: BandRequest::Rgb {
+            bands: RenderStyle::Rgb {
                 bands_1based: [1, 2, 3],
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],
@@ -403,7 +403,7 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
         // 2. Mosaic styled .npy path (used by /mosaicjson/tiles/...npy and /mosaic/{name}/tiles/...npy)
         let scenes = vec![vec![uri.to_string()]];
         let mut failed = Vec::new();
-        let style = RenderStyle::from(&req.bands);
+        let style = req.bands.clone();
         let opts = MosaicTileRenderOpts {
             headers: None,
             output_dtype: None,

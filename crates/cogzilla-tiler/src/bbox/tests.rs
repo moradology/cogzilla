@@ -4,7 +4,7 @@ use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 
-use crate::cog::BandRequest;
+use crate::plan::RenderStyle;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
@@ -32,8 +32,8 @@ async fn setup_ramp_cog(
     (ctx, cog)
 }
 
-fn single_band_req() -> BandRequest {
-    BandRequest::Single {
+fn single_band_req() -> RenderStyle {
+    RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 255.0),
         colormap: ColormapName::Grayscale,
@@ -125,7 +125,7 @@ async fn bbox_rejects_empty_and_over_limit_assets_and_invalid_bboxes() {
     }
 
     // Unsupported MultiBand count (2 bands) for visual PNG output
-    let two_bands = BandRequest::MultiBand {
+    let two_bands = RenderStyle::MultiBand {
         bands_1based: vec![1, 1],
     };
     let err = render_wgs84_bbox_with_ortho(

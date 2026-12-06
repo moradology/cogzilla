@@ -10,7 +10,8 @@ use cogzilla_zonal::{HistDtype, StatsOptions};
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize};
 use crate::bbox::render_native_preview;
 use crate::block_store::CogBlockStore;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::work::{Admitted, acquire_lease_checked};
 
@@ -57,7 +58,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         return Ok(serde_json::Value::Object(serde_json::Map::new()));
     }
     let bbox = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
-    let request = BandRequest::MultiBand { bands_1based: read_bands.clone() };
+    let request = RenderStyle::MultiBand { bands_1based: read_bands.clone() };
     let wide_source = full.sample_type.needs_f64();
     let sample_bytes = if wide_source { 8 } else { 4 };
     let raw = render_native_preview(

@@ -69,7 +69,7 @@ async fn compute_cog_whole_dem_stats_covers_single_dem_and_multiband_paths() {
     let bbox = [-10.0, 40.0, -9.0, 41.0];
 
     // Single-band DEM slope path
-    let dem_band = BandRequest::Dem {
+    let dem_band = RenderStyle::Dem {
         band_1based: 1,
         math: None,
         algorithm: DemAlgorithm::Slope { z_factor: 1.0 },
@@ -95,7 +95,7 @@ async fn compute_cog_whole_dem_stats_covers_single_dem_and_multiband_paths() {
     assert!(slope_stats["b1"]["valid_pixels"].as_u64().unwrap() > 0);
 
     // Multi-band RawF32 fallback path
-    let multi = BandRequest::MultiBand { bands_1based: vec![1, 2] };
+    let multi = RenderStyle::MultiBand { bands_1based: vec![1, 2] };
     let multi_stats = compute_cog_whole_dem_stats(
         &tiler,
         &[cog],

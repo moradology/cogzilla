@@ -10,7 +10,8 @@ use cogzilla_kernel::vector::{ContourGrid, DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTEN
 use cogzilla_tms::TmsDef;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::geo::{
     bbox_to_wgs84, normalize_render_bbox, reproject_wgs84_bounds, tile_intersects_cog_with_ortho,
@@ -309,7 +310,7 @@ pub async fn extract_cog_contours<S: CogBlockStore>(
     dst_crs: &CrsModel,
     out_w: u32,
     out_h: u32,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     nodata: Option<f64>,
     unscale: bool,
@@ -356,7 +357,7 @@ pub async fn extract_cog_vector_tile<S: CogBlockStore>(
     plan: &VectorTilePlan,
     tms_crs: &CrsModel,
     dst_crs: &CrsModel,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     nodata: Option<f64>,
     unscale: bool,
     ortho: &OrthoOptions,

@@ -102,7 +102,7 @@ async fn terrain_dem_slope_and_hillshade_raw_f32_and_png() {
     let stats = EngineStats::default();
     let sem = tokio::sync::Semaphore::new(4);
 
-    let slope_req = BandRequest::Dem {
+    let slope_req = RenderStyle::Dem {
         band_1based: 1,
         algorithm: DemAlgorithm::Slope { z_factor: 1.0 },
         rescale: (0.0, 90.0),
@@ -130,7 +130,7 @@ async fn terrain_dem_slope_and_hillshade_raw_f32_and_png() {
         "expected ~45 deg slope on dz/dx=1 ramp, got {center}"
     );
 
-    let hillshade_req = BandRequest::Dem {
+    let hillshade_req = RenderStyle::Dem {
         band_1based: 1,
         algorithm: DemAlgorithm::Hillshade {
             azimuth_deg: 315.0,
@@ -185,7 +185,7 @@ async fn terrain_dem_with_3x3_neighbor_halo_layout() {
     );
     let stats = EngineStats::default();
     let sem = tokio::sync::Semaphore::new(4);
-    let req = BandRequest::Dem {
+    let req = RenderStyle::Dem {
         band_1based: 1,
         algorithm: DemAlgorithm::Slope { z_factor: 1.0 },
         rescale: (0.0, 90.0),
@@ -234,7 +234,7 @@ async fn terrain_encoding_terrarium_and_terrain_rgb() {
     let sem = tokio::sync::Semaphore::new(4);
 
     // Terrarium: elev = (R * 256 + G + B / 256) - 32768
-    let terrarium_req = BandRequest::Terrain {
+    let terrarium_req = RenderStyle::Terrain {
         band_1based: 1,
         algorithm: DemAlgorithm::Terrarium {
             nodata_height: None,
@@ -263,7 +263,7 @@ async fn terrain_encoding_terrarium_and_terrain_rgb() {
     );
 
     // Mapbox Terrain-RGB: elev = -10000 + ((R * 65536 + G * 256 + B) * 0.1)
-    let trgb_req = BandRequest::Terrain {
+    let trgb_req = RenderStyle::Terrain {
         band_1based: 1,
         algorithm: DemAlgorithm::TerrainRgb {
             nodata_height: None,
@@ -296,7 +296,7 @@ async fn terrain_single_band_raw_f32_and_colormapped_rgba() {
     let stats = EngineStats::default();
     let sem = tokio::sync::Semaphore::new(4);
 
-    let req = BandRequest::Single {
+    let req = RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 1000.0),
         colormap: ColormapName::Grayscale,
@@ -339,7 +339,7 @@ async fn terrain_custom_expr_valid_b1_and_constant() {
     let stats = EngineStats::default();
     let sem = tokio::sync::Semaphore::new(4);
 
-    let req = BandRequest::CustomExpr {
+    let req = RenderStyle::ExprVm {
         prog: ExprProgram::compile("b1 * 2.0 + 10.0").expect("valid expr"),
         rescale: (0.0, 200.0),
         colormap: ColormapName::Grayscale,
@@ -358,7 +358,7 @@ async fn terrain_custom_expr_valid_b1_and_constant() {
     let plane = decode_f32_plane(&out);
     assert!(plane.iter().all(|&v| (v - 110.0).abs() < 1e-4));
 
-    let const_req = BandRequest::CustomExpr {
+    let const_req = RenderStyle::ExprVm {
         prog: ExprProgram::compile("42.0").expect("valid const expr"),
         rescale: (0.0, 100.0),
         colormap: ColormapName::Grayscale,
@@ -383,7 +383,7 @@ async fn terrain_custom_expr_rejects_band_gt_1() {
     let stats = EngineStats::default();
     let sem = tokio::sync::Semaphore::new(4);
 
-    let req = BandRequest::CustomExpr {
+    let req = RenderStyle::ExprVm {
         prog: ExprProgram::compile("b1 + b2").expect("valid expr"),
         rescale: (0.0, 200.0),
         colormap: ColormapName::Grayscale,
@@ -412,23 +412,23 @@ async fn terrain_rejects_multiband_requests() {
     let sem = tokio::sync::Semaphore::new(4);
 
     let unsupported = [
-        BandRequest::Rgb {
+        RenderStyle::Rgb {
             bands_1based: [1, 1, 1],
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],
         },
-        BandRequest::Spectral {
+        RenderStyle::Spectral {
             expr: SpectralExpr::NormalizedDiff,
             bands_1based: [1, 1, 1, 1],
             rescale: (-1.0, 1.0),
             colormap: ColormapName::Grayscale,
         },
-        BandRequest::SarRgb {
+        RenderStyle::SarRgb {
             bands_1based: [1, 1],
             rescale_min: [-25.0; 3],
             rescale_max: [0.0; 3],
         },
-        BandRequest::CustomExprRgb {
+        RenderStyle::ExprRgb {
             progs: [
                 ExprProgram::compile("b1").unwrap(),
                 ExprProgram::compile("b1").unwrap(),
@@ -437,7 +437,7 @@ async fn terrain_rejects_multiband_requests() {
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],
         },
-        BandRequest::MultiBand {
+        RenderStyle::MultiBand {
             bands_1based: vec![1],
         },
     ];
@@ -462,7 +462,7 @@ async fn terrain_rejects_multiband_requests() {
 async fn terrain_dispatch_256_and_512_sizes() {
     let stats = EngineStats::default();
     let sem = tokio::sync::Semaphore::new(4);
-    let req = BandRequest::Single {
+    let req = RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 100.0),
         colormap: ColormapName::Grayscale,
@@ -517,7 +517,7 @@ async fn raster_single_band_selection_and_nodata_override() {
     let sem = tokio::sync::Semaphore::new(4);
 
     for (band_1based, expected) in [(1u16, 10.0f32), (2, 20.0), (3, 30.0)] {
-        let req = BandRequest::Single {
+        let req = RenderStyle::SingleBand {
             band_1based,
             rescale: (0.0, 100.0),
             colormap: ColormapName::Grayscale,
@@ -543,7 +543,7 @@ async fn raster_single_band_selection_and_nodata_override() {
     }
 
     // nodata_override matching band 2's value (20.0) should turn all pixels to NaN
-    let req_b2 = BandRequest::Single {
+    let req_b2 = RenderStyle::SingleBand {
         band_1based: 2,
         rescale: (0.0, 100.0),
         colormap: ColormapName::Grayscale,
@@ -578,7 +578,7 @@ async fn raster_single_band_out_of_range_error() {
     let grid = [Some(tile)];
     let sem = tokio::sync::Semaphore::new(4);
 
-    let req = BandRequest::Single {
+    let req = RenderStyle::SingleBand {
         band_1based: 4,
         rescale: (0.0, 255.0),
         colormap: ColormapName::Grayscale,
@@ -609,7 +609,7 @@ async fn raster_rgb_bands_channel_order_and_bounds_check() {
     let grid = [Some(tile)];
     let sem = tokio::sync::Semaphore::new(4);
 
-    let req = BandRequest::Rgb {
+    let req = RenderStyle::Rgb {
         bands_1based: [3, 1, 2],
         rescale_min: [0.0, 0.0, 0.0],
         rescale_max: [255.0, 255.0, 255.0],
@@ -631,7 +631,7 @@ async fn raster_rgb_bands_channel_order_and_bounds_check() {
 
     // Verify out-of-range check on each of R, G, B slots
     for bad_bands in [[4, 1, 1], [1, 4, 1], [1, 1, 4]] {
-        let bad_req = BandRequest::Rgb {
+        let bad_req = RenderStyle::Rgb {
             bands_1based: bad_bands,
             rescale_min: [0.0; 3],
             rescale_max: [255.0; 3],
@@ -654,7 +654,7 @@ async fn raster_spectral_1band_db() {
     let grid = [Some(tile)];
     let sem = tokio::sync::Semaphore::new(4);
 
-    let req = BandRequest::Spectral {
+    let req = RenderStyle::Spectral {
         expr: SpectralExpr::Db,
         bands_1based: [1, 1, 1, 1],
         rescale: (-25.0, 25.0),
@@ -680,7 +680,7 @@ async fn raster_spectral_1band_db() {
         plane[0]
     );
 
-    let bad_req = BandRequest::Spectral {
+    let bad_req = RenderStyle::Spectral {
         expr: SpectralExpr::Db,
         bands_1based: [2, 1, 1, 1],
         rescale: (-25.0, 25.0),
@@ -713,7 +713,7 @@ async fn raster_spectral_2band_ndvi_ratio_diff() {
         (SpectralExpr::Ratio, 4.0f32),          // 0.8 / 0.2
         (SpectralExpr::Diff, 0.6f32),           // 0.8 - 0.2
     ] {
-        let req = BandRequest::Spectral {
+        let req = RenderStyle::Spectral {
             expr,
             bands_1based: [1, 2, 1, 1],
             rescale: (-1.0, 5.0),
@@ -739,7 +739,7 @@ async fn raster_spectral_2band_ndvi_ratio_diff() {
         );
     }
 
-    let bad_req = BandRequest::Spectral {
+    let bad_req = RenderStyle::Spectral {
         expr: SpectralExpr::NormalizedDiff,
         bands_1based: [1, 3, 1, 1],
         rescale: (-1.0, 1.0),
@@ -774,7 +774,7 @@ async fn raster_spectral_3band_evi() {
     let grid = [Some(tile)];
     let sem = tokio::sync::Semaphore::new(4);
 
-    let req = BandRequest::Spectral {
+    let req = RenderStyle::Spectral {
         expr: SpectralExpr::Evi,
         bands_1based: [1, 2, 3, 1],
         rescale: (-0.2, 0.8),
@@ -814,7 +814,7 @@ async fn raster_spectral_4band_bsi_and_bounds_check() {
     let grid4 = [Some(tile4)];
     let sem = tokio::sync::Semaphore::new(4);
 
-    let req = BandRequest::Spectral {
+    let req = RenderStyle::Spectral {
         expr: SpectralExpr::Bsi,
         bands_1based: [1, 2, 3, 4],
         rescale: (-1.0, 1.0),
@@ -870,7 +870,7 @@ async fn raster_sar_rgb_dual_pol_and_png_encoding() {
     let grid = [Some(tile)];
     let sem = tokio::sync::Semaphore::new(4);
 
-    let req = BandRequest::SarRgb {
+    let req = RenderStyle::SarRgb {
         bands_1based: [1, 2],
         rescale_min: [-20.0, -20.0, 0.0],
         rescale_max: [0.0, 0.0, 20.0],
@@ -905,7 +905,7 @@ async fn raster_sar_rgb_dual_pol_and_png_encoding() {
     .expect("SAR RGB PNG should succeed");
     assert!(png.starts_with(PNG_MAGIC));
 
-    let bad_req = BandRequest::SarRgb {
+    let bad_req = RenderStyle::SarRgb {
         bands_1based: [1, 3],
         rescale_min: [-20.0; 3],
         rescale_max: [0.0; 3],
@@ -934,7 +934,7 @@ async fn raster_custom_expr_multiband_nonsequential_order() {
     let sem = tokio::sync::Semaphore::new(4);
 
     // used_bands = [3, 1]: b3 - b1 = 100 - 10 = 90
-    let req = BandRequest::CustomExpr {
+    let req = RenderStyle::ExprVm {
         prog: ExprProgram::compile("b3 - b1").expect("valid expr"),
         rescale: (0.0, 100.0),
         colormap: ColormapName::Grayscale,
@@ -958,7 +958,7 @@ async fn raster_custom_expr_multiband_nonsequential_order() {
         plane[0]
     );
 
-    let bad_req = BandRequest::CustomExpr {
+    let bad_req = RenderStyle::ExprVm {
         prog: ExprProgram::compile("b4 + 1.0").expect("valid expr"),
         rescale: (0.0, 100.0),
         colormap: ColormapName::Grayscale,
@@ -987,7 +987,7 @@ async fn raster_custom_expr_rgb_channel_mapping_nan_alpha_and_png() {
     let sem = tokio::sync::Semaphore::new(4);
 
     // R = b3 (200), G = b2 - b1 (70), B = b1 (50)
-    let req = BandRequest::CustomExprRgb {
+    let req = RenderStyle::ExprRgb {
         progs: [
             ExprProgram::compile("b3").expect("valid"),
             ExprProgram::compile("b2 - b1").expect("valid"),
@@ -1045,7 +1045,7 @@ async fn raster_custom_expr_rgb_channel_mapping_nan_alpha_and_png() {
     assert_eq!(&rgba_nan[4..8], &[200, 70, 50, 255]);
 
     // Out-of-range band in any channel program must fail
-    let bad_req = BandRequest::CustomExprRgb {
+    let bad_req = RenderStyle::ExprRgb {
         progs: [
             ExprProgram::compile("b1").unwrap(),
             ExprProgram::compile("b2").unwrap(),
@@ -1070,7 +1070,7 @@ async fn raster_custom_expr_rgb_channel_mapping_nan_alpha_and_png() {
 async fn raster_custom_expr_rgb_constant_preserves_all_nodata_transparency() {
     const N: usize = 16;
     let sem = tokio::sync::Semaphore::new(4);
-    let const_req = BandRequest::CustomExprRgb {
+    let const_req = RenderStyle::ExprRgb {
         progs: [
             ExprProgram::compile("10.0").expect("valid const"),
             ExprProgram::compile("20.0").expect("valid const"),
@@ -1133,7 +1133,7 @@ async fn raster_spectral_rejects_zero_band_index() {
     let grid = [Some(tile)];
     let sem = tokio::sync::Semaphore::new(4);
 
-    let zero_req = BandRequest::Spectral {
+    let zero_req = RenderStyle::Spectral {
         expr: SpectralExpr::NormalizedDiff,
         bands_1based: [0, 2, 1, 1],
         rescale: (-1.0, 1.0),
@@ -1164,21 +1164,21 @@ async fn raster_unsupported_band_request_returns_bad_request() {
     let sem = tokio::sync::Semaphore::new(4);
 
     let unsupported = [
-        BandRequest::Dem {
+        RenderStyle::Dem {
             band_1based: 1,
             algorithm: DemAlgorithm::Slope { z_factor: 1.0 },
             rescale: (0.0, 90.0),
             colormap: ColormapName::Grayscale,
             math: None,
         },
-        BandRequest::Terrain {
+        RenderStyle::Terrain {
             band_1based: 1,
             algorithm: DemAlgorithm::Terrarium {
                 nodata_height: None,
             },
             math: None,
         },
-        BandRequest::MultiBand {
+        RenderStyle::MultiBand {
             bands_1based: vec![1],
         },
     ];
@@ -1209,7 +1209,7 @@ async fn raster_sparse_grid_with_missing_neighbor_tiles() {
     let grid = [Some(top_left), None, None, None];
     let sem = tokio::sync::Semaphore::new(4);
 
-    let req = BandRequest::Single {
+    let req = RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 100.0),
         colormap: ColormapName::Grayscale,
@@ -1248,7 +1248,7 @@ async fn raster_sparse_grid_with_missing_neighbor_tiles() {
 #[tokio::test]
 async fn raster_dispatch_256_and_512_sizes() {
     let sem = tokio::sync::Semaphore::new(4);
-    let req = BandRequest::Single {
+    let req = RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 255.0),
         colormap: ColormapName::Grayscale,

@@ -11,7 +11,7 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::TileCoord;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiler::{
-    BandRequest, BandSelection, DatasetReader, DatasetStatsOpts, MultiCogReader, PointOpts,
+    BandSelection, DatasetReader, DatasetStatsOpts, MultiCogReader, PointOpts,
     ReadOpts, RenderPlan, RenderStyle, TileRequest, TilerContext, TilerError, TilerOutputFormat,
     cogs_share_base_grid, validate_multi_cog_grid,
 };
@@ -165,7 +165,7 @@ async fn multi_cog_expression_compilation_and_spectral_render_round_trip() {
     let req = TileRequest {
         tile,
         tile_size: 256,
-        bands: BandRequest::Spectral {
+        bands: RenderStyle::Spectral {
             expr: SpectralExpr::NormalizedDiff,
             bands_1based: [1, 2, 0, 0],
             rescale: (-1.0, 1.0),
@@ -206,7 +206,7 @@ async fn multi_cog_tile_render_formats_png_raw_f32_raw_f64_and_npy() {
         .render_tile(&TileRequest {
             tile,
             tile_size: 256,
-            bands: BandRequest::Rgb {
+            bands: RenderStyle::Rgb {
                 bands_1based: [1, 2, 3],
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],
@@ -224,7 +224,7 @@ async fn multi_cog_tile_render_formats_png_raw_f32_raw_f64_and_npy() {
         .render_tile(&TileRequest {
             tile,
             tile_size: 256,
-            bands: BandRequest::MultiBand {
+            bands: RenderStyle::MultiBand {
                 bands_1based: vec![1, 2, 3],
             },
             resample: ResampleMode::Nearest,
@@ -247,7 +247,7 @@ async fn multi_cog_tile_render_formats_png_raw_f32_raw_f64_and_npy() {
         .render_tile(&TileRequest {
             tile,
             tile_size: 256,
-            bands: BandRequest::Rgb {
+            bands: RenderStyle::Rgb {
                 bands_1based: [1, 2, 3],
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],

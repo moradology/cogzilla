@@ -12,7 +12,7 @@ use cogzilla_kernel::{
     wrap_raw_f32_as_npy_with_mask,
 };
 
-use crate::cog::BandRequest;
+use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 
@@ -145,7 +145,7 @@ pub(super) fn finalize_pmtiles_rgba(
 
 pub fn render_pmtiles_general_terrain(
     src: &cogzilla_kernel::BandSource<'_>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     layout: PmTilesGeneralLayout,
     pixel_size_m: f32,
     out: PmTilesGeneralOutput<'_>,
@@ -156,7 +156,7 @@ pub fn render_pmtiles_general_terrain(
     let h = out_dim as usize;
 
     let (out_plane, default_rescale, default_cmap, is_terrain_rgb_alg) = match bands {
-        BandRequest::Dem {
+        RenderStyle::Dem {
             algorithm,
             rescale,
             colormap,
@@ -216,13 +216,13 @@ pub fn render_pmtiles_general_terrain(
                 None,
             )
         }
-        BandRequest::Terrain { algorithm, .. } => (
+        RenderStyle::Terrain { algorithm, .. } => (
             sample_general_plane(src, layout, opts.resample, 0),
             (0.0, 255.0),
             ColormapName::Grayscale,
             Some(*algorithm),
         ),
-        BandRequest::Single {
+        RenderStyle::SingleBand {
             rescale, colormap, ..
         } => (
             sample_general_plane(src, layout, opts.resample, 0),
@@ -230,7 +230,7 @@ pub fn render_pmtiles_general_terrain(
             *colormap,
             None,
         ),
-        BandRequest::CustomExpr {
+        RenderStyle::ExprVm {
             prog,
             rescale,
             colormap,
@@ -290,7 +290,7 @@ pub fn render_pmtiles_general_terrain(
 
 pub fn render_pmtiles_general_raster(
     grid: &PmTilesRasterGrid<'_>,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     layout: PmTilesGeneralLayout,
     out: PmTilesGeneralOutput<'_>,
 ) -> Result<Bytes, TilerError> {
@@ -327,7 +327,7 @@ pub fn render_pmtiles_general_raster(
     };
 
     match bands {
-        BandRequest::Rgb {
+        RenderStyle::Rgb {
             bands_1based,
             rescale_min,
             rescale_max,
@@ -359,7 +359,7 @@ pub fn render_pmtiles_general_raster(
                 opts.return_mask,
             ))
         }
-        BandRequest::Single {
+        RenderStyle::SingleBand {
             band_1based,
             rescale,
             colormap,
@@ -390,7 +390,7 @@ pub fn render_pmtiles_general_raster(
                 opts.return_mask,
             ))
         }
-        BandRequest::MultiBand { bands_1based } => {
+        RenderStyle::MultiBand { bands_1based } => {
             let planes: Vec<Vec<f32>> = bands_1based
                 .iter()
                 .map(|&b| sample_band(b))

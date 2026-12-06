@@ -22,7 +22,6 @@ use hyper::StatusCode;
 use hyper::header::{CONTENT_TYPE, HeaderValue};
 use serde_json::{Value, json};
 
-use cogzilla_tiler::RenderStyle;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_resolve::attach_x_assets;
@@ -170,13 +169,9 @@ async fn composite_pg_windows_raster(
     composite_windows_raster(
         &engine.tiler, &windows, &params,
         |req, cogs| {
-            let mut style = RenderStyle::from(&*req);
-            apply_unscale_cogs(&mut style, cogs, None);
-            if let Ok(b) = crate::http::band_request::build_band_request_from_style(&style) {
-                *req = b;
-            }
+            apply_unscale_cogs(req, cogs, None);
         },
-        |req, st| reads_whole_numbers(pq.unscale, &RenderStyle::from(req), st),
+        |req, st| reads_whole_numbers(pq.unscale, req, st),
     )
     .await
 }
