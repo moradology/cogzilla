@@ -272,13 +272,11 @@ impl WrittenIfdPatches {
     fn backpatch(
         &self,
         buf: &mut [u8],
-        offsets: &[u64],
-        counts: &[u64],
+        chunks: &[(u64, u64)],
     ) -> Result<(), cogzilla_codec::CodecError> {
-        debug_assert_eq!(offsets.len(), self.count);
-        debug_assert_eq!(counts.len(), self.count);
-        backpatch_u64s(buf, self.offsets_at, self.elem_bytes, offsets)?;
-        backpatch_u64s(buf, self.counts_at, self.elem_bytes, counts)
+        debug_assert_eq!(chunks.len(), self.count);
+        backpatch_u64s(buf, self.offsets_at, self.elem_bytes, chunks.iter().map(|&(offset, _)| offset))?;
+        backpatch_u64s(buf, self.counts_at, self.elem_bytes, chunks.iter().map(|&(_, count)| count))
     }
 }
 
@@ -506,10 +504,10 @@ fn backpatch_u64s(
     buf: &mut [u8],
     at: u64,
     elem_bytes: usize,
-    values: &[u64],
+    values: impl Iterator<Item = u64>,
 ) -> Result<(), cogzilla_codec::CodecError> {
     let start = at as usize;
-    for (idx, &v) in values.iter().enumerate() {
+    for (idx, v) in values.enumerate() {
         let pos = start + idx * elem_bytes;
         if elem_bytes == 8 {
             buf[pos..pos + 8].copy_from_slice(&v.to_le_bytes());
@@ -1341,8 +1339,7 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
     let mask_patches = mask_ifd.as_ref().map(|m| m.write_into(&mut out, 0));
 
     let bands_in_strip = if planar { 1 } else { bands };
-    let mut offsets = Vec::with_capacity(n_strips);
-    let mut counts = Vec::with_capacity(n_strips);
+    let mut chunks = Vec::with_capacity(n_strips);
     let mut mask_loc: Option<(u64, u64)> = None;
 
     with_tile_scratch(|stage, comp| -> Result<(), cogzilla_codec::CodecError> {
@@ -1350,7 +1347,7 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
             let src = &raw_pixels[s * strip_bytes..(s + 1) * strip_bytes];
             stage.clear();
             stage.extend_from_slice(src);
-            let (off, cnt) = encode_and_append_chunk(
+            let chunk = encode_and_append_chunk(
                 stage,
                 ChunkLayout {
                     width: spec.width,
@@ -1362,8 +1359,7 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
                 comp,
                 &mut out,
             )?;
-            offsets.push(off);
-            counts.push(cnt);
+            chunks.push(chunk);
         }
         if let Some(ref mask_px) = internal_mask {
             let packed = pack_1bit_mask_rows(mask_px, spec.width as usize, spec.height as usize);
@@ -1372,9 +1368,9 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
         Ok(())
     })?;
 
-    patches.backpatch(&mut out, &offsets, &counts)?;
-    if let (Some(mp), Some((moff, mcnt))) = (mask_patches, mask_loc) {
-        mp.backpatch(&mut out, &[moff], &[mcnt])?;
+    patches.backpatch(&mut out, &chunks)?;
+    if let (Some(mp), Some(chunk)) = (mask_patches, mask_loc) {
+        mp.backpatch(&mut out, &[chunk])?;
     }
     Ok(out.freeze())
 }
@@ -1531,8 +1527,7 @@ where
             let tiles_across = lw.div_ceil(tile_size);
             let tiles_down = lh.div_ceil(tile_size);
             let total_tiles = (tiles_across as usize) * (tiles_down as usize) * planes;
-            let mut offsets = Vec::with_capacity(total_tiles);
-            let mut counts = Vec::with_capacity(total_tiles);
+            let mut chunks = Vec::with_capacity(total_tiles);
 
             for band in 0..planes {
                 for ty in 0..tiles_down {
@@ -1544,7 +1539,7 @@ where
                             fill_pad_buffer(tile_buf, &pad_sample, bw);
                         }
                         fill_tile(level, tx, ty, band as u16, tile_buf);
-                        let (off, cnt) = encode_and_append_chunk(
+                        let chunk = encode_and_append_chunk(
                             tile_buf,
                             ChunkLayout {
                                 width: tile_size,
@@ -1556,18 +1551,16 @@ where
                             comp_buf,
                             &mut out,
                         )?;
-                        offsets.push(off);
-                        counts.push(cnt);
+                        chunks.push(chunk);
                     }
                 }
             }
 
-            data_patch.backpatch(&mut out, &offsets, &counts)?;
+            data_patch.backpatch(&mut out, &chunks)?;
 
             if let Some((level_mask, mask_patch)) = mask {
                 let mask_tile_count = (tiles_across as usize) * (tiles_down as usize);
-                let mut m_offsets = Vec::with_capacity(mask_tile_count);
-                let mut m_counts = Vec::with_capacity(mask_tile_count);
+                let mut mask_chunks = Vec::with_capacity(mask_tile_count);
                 let mut tile_mask_px = vec![0u8; ts_us * ts_us];
                 for ty in 0..tiles_down {
                     for tx in 0..tiles_across {
@@ -1583,13 +1576,12 @@ where
                                 .copy_from_slice(&level_mask[src_off..src_off + valid_w]);
                         }
                         let packed = pack_1bit_mask_rows(&tile_mask_px, ts_us, ts_us);
-                        let (off, cnt) =
+                        let chunk =
                             compress_and_append_chunk(&packed, options, comp_buf, &mut out)?;
-                        m_offsets.push(off);
-                        m_counts.push(cnt);
+                        mask_chunks.push(chunk);
                     }
                 }
-                mask_patch.backpatch(&mut out, &m_offsets, &m_counts)?;
+                mask_patch.backpatch(&mut out, &mask_chunks)?;
             }
         }
         Ok(())
@@ -1971,13 +1963,11 @@ fn try_write_geotiff_placed(
     let patches = ifd.write_into(&mut buf, 0);
     debug_assert_eq!(buf.len(), pixel_off);
 
-    let offsets: Vec<u64> = (0..n_strips)
-        .map(|band| (pixel_off + band * strip_bytes) as u64)
+    let chunks: Vec<_> = (0..n_strips)
+        .map(|band| ((pixel_off + band * strip_bytes) as u64, strip_bytes as u64))
         .collect();
-    let counts = vec![strip_bytes as u64; n_strips];
     #[allow(clippy::expect_used)] // invariant: Classic TIFF fast path fits strip offsets/bytecounts in u32::MAX
-    backpatch_u64s(&mut buf, patches.offsets_at, patches.elem_bytes, &offsets)
-        .and_then(|()| backpatch_u64s(&mut buf, patches.counts_at, patches.elem_bytes, &counts))
+    patches.backpatch(&mut buf, &chunks)
         .expect("invariant: Classic TIFF strip offsets/bytecounts fit in u32");
 
     let before_pixels = buf.len();

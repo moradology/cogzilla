@@ -1509,6 +1509,36 @@ fn collect_coord_attr_names(meta: &ArrayMeta) -> Vec<String> {
     Vec::new()
 }
 
+#[derive(Default)]
+struct CoordPair {
+    x: Option<String>,
+    y: Option<String>,
+}
+
+impl CoordPair {
+    fn record(&mut self, role: SpatialAxisRole, name: &str) {
+        let slot = match role {
+            SpatialAxisRole::X => &mut self.x,
+            SpatialAxisRole::Y => &mut self.y,
+        };
+        slot.get_or_insert_with(|| name.to_owned());
+    }
+
+    fn into_yx(self) -> Option<(String, String)> {
+        self.y.zip(self.x)
+    }
+}
+
+fn fallback_coord_pair(
+    group: &GroupView<'_>,
+    matches: impl Fn(&ArrayMeta) -> bool,
+) -> Option<(String, String)> {
+    let find = |names: &[&str]| {
+        names.iter().find(|&&n| group.array(n).is_some_and(&matches)).map(|&n| n.to_owned())
+    };
+    Some((find(Y_NAMES)?, find(X_NAMES)?))
+}
+
 fn discover_xy_coord_names(
     group: &GroupView<'_>,
     dims: &ArrangedDims,
@@ -1519,10 +1549,8 @@ fn discover_xy_coord_names(
 ) -> Result<(String, String), ZarrError> {
     // 1. Inspect explicit CF `attributes["coordinates"]` first for 2D curvilinear or invalid >=3D coords.
     let coord_refs = collect_coord_attr_names(meta);
-    let mut attr_2d_x: Option<String> = None;
-    let mut attr_2d_y: Option<String> = None;
-    let mut attr_1d_x: Option<String> = None;
-    let mut attr_1d_y: Option<String> = None;
+    let mut attr_2d = CoordPair::default();
+    let mut attr_1d = CoordPair::default();
 
     for name in &coord_refs {
         let Some(arr) = group.array(name) else {
@@ -1547,13 +1575,7 @@ fn discover_xy_coord_names(
         }
         if arr.rank() == 2 {
             match role {
-                Some(SpatialAxisRole::X) if attr_2d_x.is_none() => {
-                    attr_2d_x = Some(name.clone());
-                }
-                Some(SpatialAxisRole::Y) if attr_2d_y.is_none() => {
-                    attr_2d_y = Some(name.clone());
-                }
-                Some(SpatialAxisRole::X | SpatialAxisRole::Y) => {}
+                Some(role) => attr_2d.record(role, name),
                 None if spans_spatial_dims || arr.dimension_names.is_none() => {
                     return Err(ZarrError::IrregularGrid {
                         dim: name.clone(),
@@ -1565,12 +1587,8 @@ fn discover_xy_coord_names(
                 }
                 None => {}
             }
-        } else if arr.rank() == 1 {
-            match role {
-                Some(SpatialAxisRole::X) if attr_1d_x.is_none() => attr_1d_x = Some(name.clone()),
-                Some(SpatialAxisRole::Y) if attr_1d_y.is_none() => attr_1d_y = Some(name.clone()),
-                _ => {}
-            }
+        } else if arr.rank() == 1 && let Some(role) = role {
+            attr_1d.record(role, name);
         }
     }
 
@@ -1585,7 +1603,7 @@ fn discover_xy_coord_names(
         _ => None,
     };
 
-    match (attr_2d_y, attr_2d_x) {
+    match (attr_2d.y, attr_2d.x) {
         (Some(y), Some(x)) => {
             // For projected datasets with native 1-D projected axes AND auxiliary 2-D geographic
             // lat/lon in `coordinates`, prefer the native 1-D projected axes.
@@ -1608,8 +1626,8 @@ fn discover_xy_coord_names(
         (None, None) => {}
     }
 
-    if let (Some(y), Some(x)) = (attr_1d_y, attr_1d_x) {
-        return Ok((y, x));
+    if let Some(pair) = attr_1d.into_yx() {
+        return Ok(pair);
     }
 
     // 2. Spatial dimension names on the array itself (supports canonical and non-canonical axis orders).
@@ -1618,10 +1636,8 @@ fn discover_xy_coord_names(
     }
 
     // 3. CF `axis` ("X"/"Y") or `standard_name` attributes on 1-D arrays in the group.
-    let mut found_1d_x = None;
-    let mut found_1d_y = None;
-    let mut found_2d_x = None;
-    let mut found_2d_y = None;
+    let mut found_1d = CoordPair::default();
+    let mut found_2d = CoordPair::default();
     for (name, arr) in group.arrays() {
         let axis = arr.attributes.get("axis").and_then(Value::as_str);
         let std_name = arr.attributes.get("standard_name").and_then(Value::as_str);
@@ -1638,52 +1654,29 @@ fn discover_xy_coord_names(
                 let ul = u.to_ascii_lowercase();
                 ul.contains("degree") && ul.contains("north")
             });
-        if arr.rank() == 1 {
-            if found_1d_x.is_none() && is_x {
-                found_1d_x = Some(name.clone());
-            }
-            if found_1d_y.is_none() && is_y {
-                found_1d_y = Some(name);
-            }
+        let pair = if arr.rank() == 1 {
+            &mut found_1d
         } else if coord_matches_spatial_shape(arr, h, w) {
-            if found_2d_x.is_none() && is_x {
-                found_2d_x = Some(name.clone());
-            }
-            if found_2d_y.is_none() && is_y {
-                found_2d_y = Some(name);
-            }
+            &mut found_2d
+        } else {
+            continue;
+        };
+        if is_x {
+            pair.record(SpatialAxisRole::X, &name);
+        }
+        if is_y {
+            pair.record(SpatialAxisRole::Y, &name);
         }
     }
-    if let (Some(y), Some(x)) = (found_1d_y, found_1d_x) {
-        return Ok((y, x));
-    }
-    if let (Some(y), Some(x)) = (found_2d_y, found_2d_x) {
-        return Ok((y, x));
+    if let Some(pair) = found_1d.into_yx().or_else(|| found_2d.into_yx()) {
+        return Ok(pair);
     }
 
     // 4. Fallback to TiTiler's standard coordinate name lists (1-D first, then 2-D matching shape).
-    let y_1d_fb = Y_NAMES
-        .iter()
-        .find(|&&n| group.array(n).is_some_and(|a| a.rank() == 1))
-        .map(|&s| s.to_string());
-    let x_1d_fb = X_NAMES
-        .iter()
-        .find(|&&n| group.array(n).is_some_and(|a| a.rank() == 1))
-        .map(|&s| s.to_string());
-    if let (Some(y), Some(x)) = (y_1d_fb, x_1d_fb) {
-        return Ok((y, x));
-    }
-
-    let y_2d_fb = Y_NAMES
-        .iter()
-        .find(|&&n| group.array(n).is_some_and(|a| coord_matches_spatial_shape(a, h, w)))
-        .map(|&s| s.to_string());
-    let x_2d_fb = X_NAMES
-        .iter()
-        .find(|&&n| group.array(n).is_some_and(|a| coord_matches_spatial_shape(a, h, w)))
-        .map(|&s| s.to_string());
-    if let (Some(y), Some(x)) = (y_2d_fb, x_2d_fb) {
-        return Ok((y, x));
+    if let Some(pair) = fallback_coord_pair(group, |a| a.rank() == 1)
+        .or_else(|| fallback_coord_pair(group, |a| coord_matches_spatial_shape(a, h, w)))
+    {
+        return Ok(pair);
     }
 
     // Preserve explicit error if dimension names point to non-1D arrays.

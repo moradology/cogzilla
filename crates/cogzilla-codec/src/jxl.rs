@@ -7,7 +7,7 @@ use jxl_oxide::image::{BitDepth, ExtraChannelType};
 use jxl_oxide::{AllocTracker, InitializeResult, JxlImage, JxlThreadPool};
 use jxl_render::ImageBuffer;
 
-use crate::predictor::{finalize_stats, f16_to_f32, quantize_f16_nodata};
+use crate::predictor::{BandStatAcc, f16_to_f32, quantize_f16_nodata};
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
 use crate::{BlockLayout, CodecError, MAX_DECODED_TILE_BYTES};
 
@@ -360,10 +360,7 @@ fn extract_band(
                     .then_some(nd as u8)
             });
             let mut data = vec![0u8; pixels];
-            let mut any_valid = false;
-            let mut any_nodata = false;
-            let mut mn = 255u8;
-            let mut mx = 0u8;
+            let mut stats = BandStatAcc::<f32>::EMPTY;
 
             for y in 0..copy_h {
                 let row_off = y * dst_w;
@@ -392,24 +389,12 @@ fn extract_band(
                         }
                     };
                     data[row_off + x] = v;
-                    if nd_u8 == Some(v) {
-                        any_nodata = true;
-                    } else {
-                        any_valid = true;
-                        mn = mn.min(v);
-                        mx = mx.max(v);
-                    }
+                    stats.record(f32::from(v), nd_u8 == Some(v));
                 }
             }
             if copy_w < dst_w || copy_h < dst_h {
-                if nd_u8 == Some(0) {
-                    any_nodata = true;
-                } else {
-                    any_valid = true;
-                    mn = 0;
-                }
+                stats.record(0.0, nd_u8 == Some(0));
             }
-            let stats = finalize_stats(any_valid, any_nodata, mn as f32, mx as f32);
             Ok(DecodedBand {
                 data: BandData::U8 {
                     data: data.into_boxed_slice(),
@@ -417,7 +402,7 @@ fn extract_band(
                 },
                 width: tile_w,
                 height: tile_h,
-                stats,
+                stats: stats.finalize(),
             })
         }
         SampleType::Uint12 | SampleType::Uint16 => {
@@ -434,10 +419,7 @@ fn extract_band(
                     .then_some(nd as u16)
             });
             let mut data = vec![0u16; pixels];
-            let mut any_valid = false;
-            let mut any_nodata = false;
-            let mut mn = u16::MAX;
-            let mut mx = 0u16;
+            let mut stats = BandStatAcc::<f32>::EMPTY;
             let scale_f = max_u16 as f32;
 
             for y in 0..copy_h {
@@ -467,24 +449,12 @@ fn extract_band(
                         }
                     };
                     data[row_off + x] = v;
-                    if nd_u16 == Some(v) {
-                        any_nodata = true;
-                    } else {
-                        any_valid = true;
-                        mn = mn.min(v);
-                        mx = mx.max(v);
-                    }
+                    stats.record(f32::from(v), nd_u16 == Some(v));
                 }
             }
             if copy_w < dst_w || copy_h < dst_h {
-                if nd_u16 == Some(0) {
-                    any_nodata = true;
-                } else {
-                    any_valid = true;
-                    mn = 0;
-                }
+                stats.record(0.0, nd_u16 == Some(0));
             }
-            let stats = finalize_stats(any_valid, any_nodata, mn as f32, mx as f32);
             Ok(DecodedBand {
                 data: BandData::U16 {
                     data: data.into_boxed_slice(),
@@ -492,7 +462,7 @@ fn extract_band(
                 },
                 width: tile_w,
                 height: tile_h,
-                stats,
+                stats: stats.finalize(),
             })
         }
         SampleType::Float16 | SampleType::Float32 => {
@@ -503,10 +473,7 @@ fn extract_band(
             };
             let mut slab = AlignedF32Slab::filled(pixels, f32::NAN);
             let dst = slab.as_mut_slice();
-            let mut any_valid = false;
-            let mut any_nodata = copy_w < dst_w || copy_h < dst_h;
-            let mut mn = f32::INFINITY;
-            let mut mx = f32::NEG_INFINITY;
+            let mut stats = BandStatAcc::<f32>::EMPTY;
 
             for y in 0..copy_h {
                 let row_off = y * dst_w;
@@ -514,27 +481,18 @@ fn extract_band(
                     let raw_v = grid_sample_f32(buf, x, y, bd);
                     let is_nd = raw_v.is_nan()
                         || finite_nodata.is_some_and(|nd| raw_v == nd);
-                    if is_nd {
-                        dst[row_off + x] = f32::NAN;
-                        any_nodata = true;
-                    } else {
-                        dst[row_off + x] = raw_v;
-                        any_valid = true;
-                        if raw_v < mn {
-                            mn = raw_v;
-                        }
-                        if raw_v > mx {
-                            mx = raw_v;
-                        }
-                    }
+                    dst[row_off + x] = if is_nd { f32::NAN } else { raw_v };
+                    stats.record(raw_v, is_nd);
                 }
             }
-            let stats = finalize_stats(any_valid, any_nodata, mn, mx);
+            if copy_w < dst_w || copy_h < dst_h {
+                stats.record(f32::NAN, true);
+            }
             Ok(DecodedBand {
                 data: BandData::F32(slab),
                 width: tile_w,
                 height: tile_h,
-                stats,
+                stats: stats.finalize(),
             })
         }
         other => Err(CodecError::Unsupported(format!(
