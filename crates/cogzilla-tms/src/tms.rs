@@ -49,6 +49,12 @@ pub struct VariableMatrixWidth {
 }
 
 impl TileMatrixDef {
+    /// Width and height of one nominal tile in native CRS units, before column coalescence.
+    #[inline]
+    pub fn tile_span(&self) -> [f64; 2] {
+        [self.cell_size * f64::from(self.tile_width), self.cell_size * f64::from(self.tile_height)]
+    }
+
     fn band_at(&self, row: u64) -> (u64, u32) {
         for b in self.variable_matrix_widths {
             if row < u64::from(b.min_tile_row) {
@@ -430,35 +436,8 @@ const MATRICES_NZTM2000QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef { id: "21", scale_denominator: 66.64779949530553_f64, cell_size: 0.018661383858685546_f64, origin_x: -3260586.7284_f64, origin_y: 10438190.1652_f64, tile_width: 256, tile_height: 256, matrix_width: 2097152, matrix_height: 2097152 },
 ];
 
-const MATRICES_UPSANTARCTICWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
-    TileMatrixDef { id: "0", scale_denominator: 458726544.4_f64, cell_size: 128443.4324_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 1, matrix_height: 1 },
-    TileMatrixDef { id: "1", scale_denominator: 229363272.2_f64, cell_size: 64221.71621_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 2 },
-    TileMatrixDef { id: "2", scale_denominator: 114681636.1_f64, cell_size: 32110.85811_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 4 },
-    TileMatrixDef { id: "3", scale_denominator: 57340818.05_f64, cell_size: 16055.42905_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 8, matrix_height: 8 },
-    TileMatrixDef { id: "4", scale_denominator: 28670409.02_f64, cell_size: 8027.714526_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 16, matrix_height: 16 },
-    TileMatrixDef { id: "5", scale_denominator: 14335204.51_f64, cell_size: 4013.857263_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 32, matrix_height: 32 },
-    TileMatrixDef { id: "6", scale_denominator: 7167602.256_f64, cell_size: 2006.928632_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 64, matrix_height: 64 },
-    TileMatrixDef { id: "7", scale_denominator: 3583801.128_f64, cell_size: 1003.464316_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 128, matrix_height: 128 },
-    TileMatrixDef { id: "8", scale_denominator: 1791900.564_f64, cell_size: 501.7321579_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 256, matrix_height: 256 },
-    TileMatrixDef { id: "9", scale_denominator: 895950.282_f64, cell_size: 250.866079_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 512, matrix_height: 512 },
-    TileMatrixDef { id: "10", scale_denominator: 447975.141_f64, cell_size: 125.4330395_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 1024, matrix_height: 1024 },
-    TileMatrixDef { id: "11", scale_denominator: 223987.5705_f64, cell_size: 62.71651974_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 2048, matrix_height: 2048 },
-    TileMatrixDef { id: "12", scale_denominator: 111993.7852_f64, cell_size: 31.35825987_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 4096, matrix_height: 4096 },
-    TileMatrixDef { id: "13", scale_denominator: 55996.89262_f64, cell_size: 15.67912993_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 8192, matrix_height: 8192 },
-    TileMatrixDef { id: "14", scale_denominator: 27998.44631_f64, cell_size: 7.839564967_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 16384, matrix_height: 16384 },
-    TileMatrixDef { id: "15", scale_denominator: 13999.22316_f64, cell_size: 3.919782484_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 32768, matrix_height: 32768 },
-    TileMatrixDef { id: "16", scale_denominator: 6999.611578_f64, cell_size: 1.959891242_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 65536, matrix_height: 65536 },
-    TileMatrixDef { id: "17", scale_denominator: 3499.805789_f64, cell_size: 0.979945621_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 131072, matrix_height: 131072 },
-    TileMatrixDef { id: "18", scale_denominator: 1749.902894_f64, cell_size: 0.48997281_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 262144, matrix_height: 262144 },
-    TileMatrixDef { id: "19", scale_denominator: 874.9514472_f64, cell_size: 0.244986405_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 524288, matrix_height: 524288 },
-    TileMatrixDef { id: "20", scale_denominator: 437.4757236_f64, cell_size: 0.122493203_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 1048576, matrix_height: 1048576 },
-    TileMatrixDef { id: "21", scale_denominator: 218.7378618_f64, cell_size: 0.061246601_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 2097152, matrix_height: 2097152 },
-    TileMatrixDef { id: "22", scale_denominator: 109.3689309_f64, cell_size: 0.030623301_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 4194304, matrix_height: 4194304 },
-    TileMatrixDef { id: "23", scale_denominator: 54.68446545_f64, cell_size: 0.01531165_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 8388608, matrix_height: 8388608 },
-    TileMatrixDef { id: "24", scale_denominator: 27.34223273_f64, cell_size: 0.007655825_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 16777216, matrix_height: 16777216 },
-];
-
-const MATRICES_UPSARCTICWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
+// The Arctic and Antarctic UPS grids use identical matrix coordinates in their respective CRSes.
+const MATRICES_UPS_WGS84_QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef { id: "0", scale_denominator: 458726544.4_f64, cell_size: 128443.4324_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 1, matrix_height: 1 },
     TileMatrixDef { id: "1", scale_denominator: 229363272.2_f64, cell_size: 64221.71621_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 2 },
     TileMatrixDef { id: "2", scale_denominator: 114681636.1_f64, cell_size: 32110.85811_f64, origin_x: -14440759.350252_f64, origin_y: 18440759.350252_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 4 },
@@ -513,7 +492,8 @@ const MATRICES_UTM31WGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef { id: "24", scale_denominator: 33.2680588365691_f64, cell_size: 0.00931505647423934_f64, origin_x: -9501965.72931276_f64, origin_y: 20003931.4586255_f64, tile_width: 256, tile_height: 256, matrix_width: 8388608, matrix_height: 16777216 },
 ];
 
-const MATRICES_WGS1984QUAD: &[TileMatrixDef] = fixed_width_matrices![
+// WGS1984Quad and WorldCRS84Quad share these lon/lat matrices. Each TMS declares its own axis order.
+const MATRICES_GEOGRAPHIC_WGS84_QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef { id: "0", scale_denominator: 279541132.014358_f64, cell_size: 0.703125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 1 },
     TileMatrixDef { id: "1", scale_denominator: 139770566.007179_f64, cell_size: 0.3515625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 2 },
     TileMatrixDef { id: "2", scale_denominator: 69885283.0035897_f64, cell_size: 0.17578125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8, matrix_height: 4 },
@@ -568,33 +548,6 @@ const MATRICES_WEBMERCATORQUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef { id: "24", scale_denominator: 33.323899747652874_f64, cell_size: 0.009330691929342804_f64, origin_x: -20037508.342789244_f64, origin_y: 20037508.342789244_f64, tile_width: 256, tile_height: 256, matrix_width: 16777216, matrix_height: 16777216 },
 ];
 
-const MATRICES_WORLDCRS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
-    TileMatrixDef { id: "0", scale_denominator: 279541132.014358_f64, cell_size: 0.703125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 1 },
-    TileMatrixDef { id: "1", scale_denominator: 139770566.007179_f64, cell_size: 0.3515625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4, matrix_height: 2 },
-    TileMatrixDef { id: "2", scale_denominator: 69885283.0035897_f64, cell_size: 0.17578125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8, matrix_height: 4 },
-    TileMatrixDef { id: "3", scale_denominator: 34942641.5017948_f64, cell_size: 0.087890625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 16, matrix_height: 8 },
-    TileMatrixDef { id: "4", scale_denominator: 17471320.7508974_f64, cell_size: 0.0439453125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 32, matrix_height: 16 },
-    TileMatrixDef { id: "5", scale_denominator: 8735660.37544871_f64, cell_size: 0.02197265625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 64, matrix_height: 32 },
-    TileMatrixDef { id: "6", scale_denominator: 4367830.18772435_f64, cell_size: 0.010986328125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 128, matrix_height: 64 },
-    TileMatrixDef { id: "7", scale_denominator: 2183915.09386217_f64, cell_size: 0.0054931640625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 256, matrix_height: 128 },
-    TileMatrixDef { id: "8", scale_denominator: 1091957.54693108_f64, cell_size: 0.00274658203125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 512, matrix_height: 256 },
-    TileMatrixDef { id: "9", scale_denominator: 545978.773465544_f64, cell_size: 0.001373291015625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 1024, matrix_height: 512 },
-    TileMatrixDef { id: "10", scale_denominator: 272989.386732772_f64, cell_size: 0.0006866455078125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2048, matrix_height: 1024 },
-    TileMatrixDef { id: "11", scale_denominator: 136494.693366386_f64, cell_size: 0.00034332275390625_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4096, matrix_height: 2048 },
-    TileMatrixDef { id: "12", scale_denominator: 68247.346683193_f64, cell_size: 0.000171661376953125_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8192, matrix_height: 4096 },
-    TileMatrixDef { id: "13", scale_denominator: 34123.6733415964_f64, cell_size: 8.58306884765625e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 16384, matrix_height: 8192 },
-    TileMatrixDef { id: "14", scale_denominator: 17061.8366707982_f64, cell_size: 4.29153442382812e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 32768, matrix_height: 16384 },
-    TileMatrixDef { id: "15", scale_denominator: 8530.91833539913_f64, cell_size: 2.14576721191406e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 65536, matrix_height: 32768 },
-    TileMatrixDef { id: "16", scale_denominator: 4265.45916769956_f64, cell_size: 1.07288360595703e-05_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 131072, matrix_height: 65536 },
-    TileMatrixDef { id: "17", scale_denominator: 2132.72958384978_f64, cell_size: 5.36441802978515e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 262144, matrix_height: 131072 },
-    TileMatrixDef { id: "18", scale_denominator: 1066.36479192489_f64, cell_size: 2.68220901489258e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 524288, matrix_height: 262144 },
-    TileMatrixDef { id: "19", scale_denominator: 533.182395962445_f64, cell_size: 1.34110450744629e-06_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 1048576, matrix_height: 524288 },
-    TileMatrixDef { id: "20", scale_denominator: 266.591197981222_f64, cell_size: 6.7055225372314e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 2097152, matrix_height: 1048576 },
-    TileMatrixDef { id: "21", scale_denominator: 133.295598990611_f64, cell_size: 3.3527612686157e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 4194304, matrix_height: 2097152 },
-    TileMatrixDef { id: "22", scale_denominator: 66.6477994953056_f64, cell_size: 1.6763806343079e-07_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 8388608, matrix_height: 4194304 },
-    TileMatrixDef { id: "23", scale_denominator: 33.3238997476528_f64, cell_size: 8.381903171539e-08_f64, origin_x: -180.0_f64, origin_y: 90.0_f64, tile_width: 256, tile_height: 256, matrix_width: 16777216, matrix_height: 8388608 },
-];
-
 const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = fixed_width_matrices![
     TileMatrixDef { id: "0", scale_denominator: 559082264.028717_f64, cell_size: 156543.033928041_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 1, matrix_height: 1 },
     TileMatrixDef { id: "1", scale_denominator: 279541132.014358_f64, cell_size: 78271.5169640204_f64, origin_x: -20037508.3427892_f64, origin_y: 20037508.3427892_f64, tile_width: 256, tile_height: 256, matrix_width: 2, matrix_height: 2 },
@@ -631,12 +584,12 @@ pub const ALL_TMS: &[TmsDef] = &[
     TmsDef::new("GNOSISGlobalGrid", "GNOSIS Global Grid", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_GNOSISGLOBALGRID),
     TmsDef::new("LINZAntarticaMapTilegrid", "LINZ Antarctic Map Tile Grid (Ross Sea Region)", "urn:ogc:def:crs:EPSG::5482", 5482, ["Y", "X"], true, MATRICES_LINZANTARTICAMAPTILEGRID),
     TmsDef::new("NZTM2000Quad", "LINZ NZTM2000Quad Map Tile Grid", "urn:ogc:def:crs:EPSG::2193", 2193, ["Y", "X"], true, MATRICES_NZTM2000QUAD),
-    TmsDef::new("UPSAntarcticWGS84Quad", "Universal Polar Stereographic WGS 84 Quad for Antarctic", "http://www.opengis.net/def/crs/EPSG/0/5042", 5042, ["E", "N"], false, MATRICES_UPSANTARCTICWGS84QUAD),
-    TmsDef::new("UPSArcticWGS84Quad", "Universal Polar Stereographic WGS 84 Quad for Arctic", "http://www.opengis.net/def/crs/EPSG/0/5041", 5041, ["E", "N"], false, MATRICES_UPSARCTICWGS84QUAD),
+    TmsDef::new("UPSAntarcticWGS84Quad", "Universal Polar Stereographic WGS 84 Quad for Antarctic", "http://www.opengis.net/def/crs/EPSG/0/5042", 5042, ["E", "N"], false, MATRICES_UPS_WGS84_QUAD),
+    TmsDef::new("UPSArcticWGS84Quad", "Universal Polar Stereographic WGS 84 Quad for Arctic", "http://www.opengis.net/def/crs/EPSG/0/5041", 5041, ["E", "N"], false, MATRICES_UPS_WGS84_QUAD),
     TmsDef::new("UTM31WGS84Quad", "Universal Transverse Mercator Zone 31 WGS84 Quad", "http://www.opengis.net/def/crs/EPSG/0/32631", 32631, ["E", "N"], false, MATRICES_UTM31WGS84QUAD),
-    TmsDef::new("WGS1984Quad", "EPSG:4326 for the World", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_WGS1984QUAD),
+    TmsDef::new("WGS1984Quad", "EPSG:4326 for the World", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_GEOGRAPHIC_WGS84_QUAD),
     TmsDef::new("WebMercatorQuad", "Google Maps Compatible for the World", "http://www.opengis.net/def/crs/EPSG/0/3857", 3857, ["X", "Y"], false, MATRICES_WEBMERCATORQUAD),
-    TmsDef::new("WorldCRS84Quad", "CRS84 for the World", "http://www.opengis.net/def/crs/OGC/1.3/CRS84", 4326, ["Lon", "Lat"], false, MATRICES_WORLDCRS84QUAD),
+    TmsDef::new("WorldCRS84Quad", "CRS84 for the World", "http://www.opengis.net/def/crs/OGC/1.3/CRS84", 4326, ["Lon", "Lat"], false, MATRICES_GEOGRAPHIC_WGS84_QUAD),
     TmsDef::new("WorldMercatorWGS84Quad", "World Mercator WGS84 (ellipsoid)", "http://www.opengis.net/def/crs/EPSG/0/3395", 3395, ["E", "N"], false, MATRICES_WORLDMERCATORWGS84QUAD),
 ];
 
@@ -661,8 +614,7 @@ pub fn tile_origin_span(m: &TileMatrixDef, x: u32, y: u32) -> Option<(f64, f64, 
     if (x as u64) >= m.matrix_width || (y as u64) >= m.matrix_height {
         return None;
     }
-    let span_x = m.cell_size * (m.tile_width as f64);
-    let span_y = m.cell_size * (m.tile_height as f64);
+    let [span_x, span_y] = m.tile_span();
     let (_, stride) = m.band_at(y.into());
     let origin_x = m.origin_x + f64::from(x - x % stride) * span_x;
     let origin_y = m.origin_y - (y as f64) * span_y;
@@ -818,8 +770,7 @@ impl TmsDef {
         [w, s, e, n]: [f64; 4],
         clamp_to_grid: bool,
     ) -> [Option<TileLimits>; 2] {
-        let sx = m.cell_size * f64::from(m.tile_width);
-        let sy = m.cell_size * f64::from(m.tile_height);
+        let [sx, sy] = m.tile_span();
         let limit = latitude_limit(crs);
         if !sx.is_finite()
             || !sy.is_finite()

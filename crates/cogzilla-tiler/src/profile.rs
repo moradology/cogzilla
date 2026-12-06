@@ -765,24 +765,11 @@ pub fn discretize_native_profile_zarr(
 pub fn estimate_ground_m_per_px(crs: &CrsModel, p2c: &Affine2D, width: u32, height: u32) -> f64 {
     let cx = (width as f64) * 0.5;
     let cy = (height as f64) * 0.5;
-    let (sx0, sy0) = p2c.forward(cx, cy);
-    let (sxx, syx) = p2c.forward(cx + 1.0, cy);
-    let (sxy, syy) = p2c.forward(cx, cy + 1.0);
-    let (lo0, la0) = crs.to_lonlat_deg(sx0, sy0);
-    let (lox, lax) = crs.to_lonlat_deg(sxx, syx);
-    let (loy, lay) = crs.to_lonlat_deg(sxy, syy);
-    if !(lo0.is_finite()
-        && la0.is_finite()
-        && lox.is_finite()
-        && lax.is_finite()
-        && loy.is_finite()
-        && lay.is_finite())
-    {
-        return 0.0;
-    }
-    let dx_m = geodesic_inverse(lo0, la0, lox, lax).distance_m;
-    let dy_m = geodesic_inverse(lo0, la0, loy, lay).distance_m;
-    dx_m.min(dy_m).max(0.0)
+    crs.ground_resolution_m(
+        p2c.forward(cx, cy),
+        p2c.forward(cx + 1.0, cy),
+        p2c.forward(cx, cy + 1.0),
+    )
 }
 
 /// Choose the coarsest COG overview IFD whose ground resolution stays `<= ds_m` (without aliasing).

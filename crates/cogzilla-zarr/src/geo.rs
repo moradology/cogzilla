@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use cogzilla_proj::{CrsModel, LonDomain, geodesic_inverse, normalize_geographic_lon};
+use cogzilla_proj::{CrsModel, LonDomain, normalize_geographic_lon};
 use cogzilla_raster::Affine2D;
 use serde_json::Value;
 
@@ -436,24 +436,11 @@ impl ZarrGeo {
         }
         let cx = (self.width as f64) * 0.5;
         let cy = (self.height as f64) * 0.5;
-        let (sx0, sy0) = self.pixel_to_crs(cx, cy);
-        let (sxx, syx) = self.pixel_to_crs(cx + 1.0, cy);
-        let (sxy, syy) = self.pixel_to_crs(cx, cy + 1.0);
-        let (lo0, la0) = self.crs.model.to_lonlat_deg(sx0, sy0);
-        let (lox, lax) = self.crs.model.to_lonlat_deg(sxx, syx);
-        let (loy, lay) = self.crs.model.to_lonlat_deg(sxy, syy);
-        if !(lo0.is_finite()
-            && la0.is_finite()
-            && lox.is_finite()
-            && lax.is_finite()
-            && loy.is_finite()
-            && lay.is_finite())
-        {
-            return 0.0;
-        }
-        let dx_m = geodesic_inverse(lo0, la0, lox, lax).distance_m;
-        let dy_m = geodesic_inverse(lo0, la0, loy, lay).distance_m;
-        dx_m.min(dy_m).max(0.0)
+        self.crs.model.ground_resolution_m(
+            self.pixel_to_crs(cx, cy),
+            self.pixel_to_crs(cx + 1.0, cy),
+            self.pixel_to_crs(cx, cy + 1.0),
+        )
     }
 
     /// Outer WGS84 geographic bounding box `[min_lon, min_lat, max_lon, max_lat]`.

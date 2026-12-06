@@ -30,7 +30,8 @@ use super::{TileDispatch, TilerContext, tile_fetch_range_for_plan};
 /// `shadows`, and shadow/SVF-enabled `shaded_relief`) use the tile-center ground spacing from
 /// [`cogzilla_proj::tile_ground_dxy_3857`], while Web Mercator-native algorithms use the raw
 /// EPSG:3857 pixel spacing.
-pub(super) fn resolve_dem_algorithm_and_pixel_size(
+#[inline]
+pub(crate) fn resolve_dem_algorithm_and_pixel_size(
     algorithm: cogzilla_kernel::DemAlgorithm,
     tile: cogzilla_proj::TileCoord,
     tile_size: u32,

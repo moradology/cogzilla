@@ -692,6 +692,14 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
     Ok(Value::Object(out))
 }
 
+#[inline]
+pub(super) fn unwrap_quad_longitudes(pts: &mut [(f64, f64); 4]) {
+    let ref_lon = pts[0].0;
+    for pt in &mut pts[1..] {
+        pt.0 = cogzilla_proj::unwrap_lon_near(pt.0, ref_lon);
+    }
+}
+
 /// Compute exact analytical coverage-weighted zonal statistics JSON `{ "b1": ... }` for a Zarr
 /// selection over `mask`, dispatching through `cogzilla_tiler::gpu::try_gpu_weighted_polygon_bands`
 /// Exact WGS84 ellipsoidal ground area (m²) of pixel `[col..col+1, row..row+1]` on any [`ZarrGeo`]
@@ -711,17 +719,9 @@ fn wgs84_zarr_quad_area_m2(geo: &ZarrGeo, col: f64, row: f64) -> f64 {
         }
         pts[i] = (lon, lat);
     }
-    let ref_lon = pts[0].0;
-    for pt in &mut pts[1..] {
-        pt.0 = cogzilla_proj::unwrap_lon_near(pt.0, ref_lon);
-    }
+    unwrap_quad_longitudes(&mut pts);
     let mean_lat = 0.25 * (pts[0].1 + pts[1].1 + pts[2].1 + pts[3].1);
-    let mut twice_area_deg2 = 0.0_f64;
-    for i in 0..4 {
-        let j = (i + 1) & 3;
-        twice_area_deg2 += pts[i].0 * pts[j].1 - pts[j].0 * pts[i].1;
-    }
-    let area_rad2 = 0.5 * twice_area_deg2.abs() * (std::f64::consts::PI / 180.0).powi(2);
+    let area_rad2 = cogzilla_zonal::ring_signed_area(&pts).abs() * (std::f64::consts::PI / 180.0).powi(2);
     let (rm, rn, cos_phi) = wgs84_radii_and_cos(mean_lat);
     area_rad2 * rm * rn * cos_phi
 }

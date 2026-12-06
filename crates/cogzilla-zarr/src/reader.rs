@@ -277,6 +277,26 @@ impl ChunkWindow {
         usize::try_from(self.chunk_count_u64()).unwrap_or(usize::MAX)
     }
 
+    fn chunk_coords(&self) -> Vec<(u32, u32)> {
+        let mut coords = Vec::with_capacity(self.chunk_count());
+        for gy in 0..self.grid_h {
+            let ty = self.ty0 + gy;
+            for gx in 0..self.grid_w {
+                coords.push((self.tx0 + gx, ty));
+            }
+        }
+        coords
+    }
+
+    fn grid_dims(&self) -> ChunkGridDims {
+        ChunkGridDims {
+            ifd_w: self.ifd_w,
+            ifd_h: self.ifd_h,
+            tile_w: self.tile_w,
+            tile_h: self.tile_h,
+        }
+    }
+
     /// Enforce fan-out and total decoded-byte caps from metadata BEFORE issuing any upstream GET (#386).
     pub fn check_caps(&self, meta: &ArrayMeta, caps: &ZarrCaps) -> Result<(), ZarrError> {
         self.check_caps_for_time_chunks(meta, caps, 1)
@@ -459,7 +479,10 @@ impl ExactInt64NodataList {
     }
 }
 
-pub(crate) fn resolve_exact_int64_nodata(meta: &ArrayMeta) -> Option<ExactInt64NodataList> {
+pub(crate) fn resolve_exact_int64_nodata(
+    meta: &ArrayMeta,
+    nodata_override: Option<f64>,
+) -> Option<ExactInt64NodataList> {
     let mut out = match meta.dtype {
         SampleType::Int64 => ExactInt64NodataList::I64(Vec::new()),
         SampleType::Uint64 => ExactInt64NodataList::U64(Vec::new()),
@@ -492,6 +515,16 @@ pub(crate) fn resolve_exact_int64_nodata(meta: &ArrayMeta) -> Option<ExactInt64N
     }
     if let Some(v) = meta.attributes.get("missing_value").filter(|v| !v.is_null()) {
         for exact in exact_int64_list_from_json(v, meta.dtype, meta.cf_unsigned) {
+            out.push(exact);
+        }
+    }
+    if let Some(value) = nodata_override {
+        let exact = match meta.dtype {
+            SampleType::Int64 => exact_i64_from_f64(value).map(ExactInt64Nodata::I64),
+            SampleType::Uint64 => exact_u64_from_f64(value).map(ExactInt64Nodata::U64),
+            _ => None,
+        };
+        if let Some(exact) = exact {
             out.push(exact);
         }
     }
@@ -577,10 +610,8 @@ impl ZarrExactInt64Window {
             && v <= self.window.ifd_h as f64 - 0.5
     }
 
-    /// Sample exact `i64` pixel `(col, row)`, returning `None` for out-of-bounds, missing chunk,
-    /// or nodata pixels.
     #[inline]
-    pub fn sample_i64_checked(&self, col: i32, row: i32) -> Option<i64> {
+    fn block_sample(&self, col: i32, row: i32) -> Option<(&ExactInt64BlockData, usize)> {
         if col < 0
             || row < 0
             || col >= self.window.ifd_w as i32
@@ -607,7 +638,15 @@ impl ZarrExactInt64Window {
             return None;
         }
         let pidx = (ly as usize) * (self.window.tile_w as usize) + (lx as usize);
-        match &blk.data {
+        Some((&blk.data, pidx))
+    }
+
+    /// Sample exact `i64` pixel `(col, row)`, returning `None` for out-of-bounds, missing chunk,
+    /// or nodata pixels.
+    #[inline]
+    pub fn sample_i64_checked(&self, col: i32, row: i32) -> Option<i64> {
+        let (data, pidx) = self.block_sample(col, row)?;
+        match data {
             ExactInt64BlockData::I64 {
                 data,
                 nodata,
@@ -631,33 +670,8 @@ impl ZarrExactInt64Window {
     /// or nodata pixels.
     #[inline]
     pub fn sample_u64_checked(&self, col: i32, row: i32) -> Option<u64> {
-        if col < 0
-            || row < 0
-            || col >= self.window.ifd_w as i32
-            || row >= self.window.ifd_h as i32
-            || self.window.tile_w == 0
-            || self.window.tile_h == 0
-        {
-            return None;
-        }
-        let col = col as u32;
-        let row = row as u32;
-        let tx = col / self.window.tile_w;
-        let lx = col % self.window.tile_w;
-        let ty = row / self.window.tile_h;
-        let ly = row % self.window.tile_h;
-        let gx = tx.wrapping_sub(self.window.tx0);
-        let gy = ty.wrapping_sub(self.window.ty0);
-        if gx >= self.window.grid_w || gy >= self.window.grid_h {
-            return None;
-        }
-        let bidx = (gy as usize) * (self.window.grid_w as usize) + (gx as usize);
-        let blk = self.blocks.get(bidx)?.as_ref()?;
-        if ly >= blk.height || lx >= blk.width {
-            return None;
-        }
-        let pidx = (ly as usize) * (self.window.tile_w as usize) + (lx as usize);
-        match &blk.data {
+        let (data, pidx) = self.block_sample(col, row)?;
+        match data {
             ExactInt64BlockData::U64 {
                 data,
                 nodata,
@@ -892,24 +906,13 @@ impl<'a> ChunkWindowRequest<'a> {
                 scale_offset,
             });
         }
-        let mut coords = Vec::with_capacity(window.chunk_count());
-        for gy in 0..window.grid_h {
-            let ty = window.ty0 + gy;
-            for gx in 0..window.grid_w {
-                coords.push((window.tx0 + gx, ty));
-            }
-        }
+        let coords = window.chunk_coords();
         let blocks = read_chunk_coords_with_slices_and_caps(
             store,
             &ChunkCoordsReadRequest {
                 array_prefix: self.array_prefix,
                 meta: self.meta,
-                grid: ChunkGridDims {
-                    ifd_w: window.ifd_w,
-                    ifd_h: window.ifd_h,
-                    tile_w: window.tile_w,
-                    tile_h: window.tile_h,
-                },
+                grid: window.grid_dims(),
                 coords: &coords,
                 max_concurrency: self.max_concurrency,
                 caps: &self.caps,
@@ -968,17 +971,11 @@ impl<'a> ChunkWindowRequest<'a> {
                 valid_range,
             });
         }
-        let mut coords = Vec::with_capacity(window.chunk_count());
-        for gy in 0..window.grid_h {
-            let ty = window.ty0 + gy;
-            for gx in 0..window.grid_w {
-                coords.push((window.tx0 + gx, ty));
-            }
-        }
+        let coords = window.chunk_coords();
         let effective_override = nodata_override.or(self.nodata_override);
         // The override is masked in addition to the declared sentinels (see
         // `nodata_values_with_override`).
-        let exact_nodata = resolve_exact_int64_nodata(self.meta);
+        let exact_nodata = resolve_exact_int64_nodata(self.meta, None);
         let tile_w = window.tile_w;
         let mut cached_fill_probe: Option<Option<ExactInt64Block>> = None;
         let blocks = read_chunk_coords_with_slices_and_caps_map(
@@ -986,12 +983,7 @@ impl<'a> ChunkWindowRequest<'a> {
             &ChunkCoordsReadRequest {
                 array_prefix: self.array_prefix,
                 meta: self.meta,
-                grid: ChunkGridDims {
-                    ifd_w: window.ifd_w,
-                    ifd_h: window.ifd_h,
-                    tile_w: window.tile_w,
-                    tile_h: window.tile_h,
-                },
+                grid: window.grid_dims(),
                 coords: &coords,
                 max_concurrency: self.max_concurrency,
                 caps: &self.caps,
@@ -1196,12 +1188,7 @@ pub async fn read_strided_chunk_sample_with_nodata(
             &ChunkCoordsReadRequest {
                 array_prefix,
                 meta,
-                grid: ChunkGridDims {
-                    ifd_w: probe.ifd_w,
-                    ifd_h: probe.ifd_h,
-                    tile_w: probe.tile_w,
-                    tile_h: probe.tile_h,
-                },
+                grid: probe.grid_dims(),
                 coords: &coords,
                 max_concurrency,
                 caps,
@@ -1296,43 +1283,32 @@ impl<'a> SparseChunksRequest<'a> {
     ) -> Result<ZarrSparseChunks, ZarrError> {
         let probe = ChunkWindow::from_pixel_window(self.meta, 0, 0, 1, 1)?;
         let scale_offset = self.meta.scale_offset_f64();
-        if self.chunks.is_empty() {
-            return Ok(ZarrSparseChunks {
-                ifd_w: probe.ifd_w,
-                ifd_h: probe.ifd_h,
-                tile_w: probe.tile_w,
-                tile_h: probe.tile_h,
-                scale_offset,
-                chunks: HashMap::new(),
-            });
-        }
-        let blocks = read_chunk_coords_for_band_with_caps(
-            store,
-            &ChunkCoordsReadRequest {
-                array_prefix: self.array_prefix,
-                meta: self.meta,
-                grid: ChunkGridDims {
-                    ifd_w: probe.ifd_w,
-                    ifd_h: probe.ifd_h,
-                    tile_w: probe.tile_w,
-                    tile_h: probe.tile_h,
+        let chunks = if self.chunks.is_empty() {
+            HashMap::new()
+        } else {
+            let blocks = read_chunk_coords_for_band_with_caps(
+                store,
+                &ChunkCoordsReadRequest {
+                    array_prefix: self.array_prefix,
+                    meta: self.meta,
+                    grid: probe.grid_dims(),
+                    coords: self.chunks,
+                    max_concurrency: self.max_concurrency,
+                    caps: &self.caps,
+                    nodata_override: self.nodata_override,
                 },
-                coords: self.chunks,
-                max_concurrency: self.max_concurrency,
-                caps: &self.caps,
-                nodata_override: self.nodata_override,
-            },
-            self.band_idx,
-        )
-        .await?;
-        let map = self.chunks.iter().copied().zip(blocks).collect();
+                self.band_idx,
+            )
+            .await?;
+            self.chunks.iter().copied().zip(blocks).collect()
+        };
         Ok(ZarrSparseChunks {
             ifd_w: probe.ifd_w,
             ifd_h: probe.ifd_h,
             tile_w: probe.tile_w,
             tile_h: probe.tile_h,
             scale_offset,
-            chunks: map,
+            chunks,
         })
     }
 }
@@ -1407,26 +1383,7 @@ async fn read_chunk_coords_with_slices_and_caps(
     // value as data. Absent/unwritten chunks remain `None`.
     let nodata_values = nodata_values_with_override(req.meta, req.nodata_override);
     let valid_range = ValidRangeFilter::from_meta(req.meta);
-    let mut exact_int64_nodata = resolve_exact_int64_nodata(req.meta);
-    if let Some(nd) = req.nodata_override {
-        match dtype {
-            SampleType::Int64 => {
-                if let Some(v) = exact_i64_from_f64(nd) {
-                    exact_int64_nodata
-                        .get_or_insert_with(|| ExactInt64NodataList::I64(Vec::new()))
-                        .push(ExactInt64Nodata::I64(v));
-                }
-            }
-            SampleType::Uint64 => {
-                if let Some(v) = exact_u64_from_f64(nd) {
-                    exact_int64_nodata
-                        .get_or_insert_with(|| ExactInt64NodataList::U64(Vec::new()))
-                        .push(ExactInt64Nodata::U64(v));
-                }
-            }
-            _ => {}
-        }
-    }
+    let exact_int64_nodata = resolve_exact_int64_nodata(req.meta, req.nodata_override);
     let tile_w = req.grid.tile_w;
     let tile_h = req.grid.tile_h;
     let complex_nodata = if dtype.is_complex() {
@@ -2574,26 +2531,7 @@ impl TemporalChunkPlan {
             Vec::new()
         };
         let nd_f16 = nd_f16_values.first().copied();
-        let mut exact_int64_nodata = resolve_exact_int64_nodata(meta);
-        if let Some(nd) = nodata_override {
-            match dtype {
-                SampleType::Int64 => {
-                    if let Some(v) = exact_i64_from_f64(nd) {
-                        exact_int64_nodata
-                            .get_or_insert_with(|| ExactInt64NodataList::I64(Vec::new()))
-                            .push(ExactInt64Nodata::I64(v));
-                    }
-                }
-                SampleType::Uint64 => {
-                    if let Some(v) = exact_u64_from_f64(nd) {
-                        exact_int64_nodata
-                            .get_or_insert_with(|| ExactInt64NodataList::U64(Vec::new()))
-                            .push(ExactInt64Nodata::U64(v));
-                    }
-                }
-                _ => {}
-            }
-        }
+        let exact_int64_nodata = resolve_exact_int64_nodata(meta, nodata_override);
         let complex_nodata = if dtype.is_complex() {
             meta.complex_nodata_values()
         } else {
@@ -6765,7 +6703,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(u64_meta.storage_fill_u64(), Some(u64::MAX));
-        let u64_nodata = resolve_exact_int64_nodata(&u64_meta).unwrap();
+        let u64_nodata = resolve_exact_int64_nodata(&u64_meta, None).unwrap();
         assert!(matches!(u64_nodata, ExactInt64NodataList::U64(ref v) if v == &[u64::MAX]));
 
         // Zarr v3 storage fill_value = 2^53+1 without CF `_FillValue`: unwritten chunk materializes
@@ -6776,7 +6714,7 @@ mod tests {
         .unwrap();
         assert_eq!(v3_meta.storage_fill_i64(), Some(fill_i64));
         assert!(
-            resolve_exact_int64_nodata(&v3_meta).is_none(),
+            resolve_exact_int64_nodata(&v3_meta, None).is_none(),
             "v3 storage fill_value alone must not mark written samples as nodata"
         );
     }

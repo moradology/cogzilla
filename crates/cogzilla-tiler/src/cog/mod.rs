@@ -13,6 +13,7 @@ use cogzilla_kernel::{
 };
 use cogzilla_proj::{CoordPlan, TileCoord};
 
+pub(crate) use render::resolve_dem_algorithm_and_pixel_size;
 pub(crate) use crate::context::TilerContext;
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
@@ -348,6 +349,16 @@ pub fn resample_fetch_margin(resample: ResampleMode, halo_out_px: usize) -> (i32
     }
 }
 
+/// Convert an output halo to fetch padding in source pixels along each axis.
+#[inline]
+pub(crate) fn source_halo_padding(halo_out_px: usize, sx: f32, sy: f32) -> (i32, i32) {
+    if halo_out_px == 0 {
+        return (0, 0);
+    }
+    let padding = |scale: f32| ((halo_out_px as f32) * scale.max(1.0)).ceil() as i32 + 1;
+    (padding(sx), padding(sy))
+}
+
 /// Compute the inclusive source tile range `(tx0, tx1, ty0, ty1)` required to sample `plan`
 /// under `resample` (using `coord_plan_scale` for footprint modes, widened kernels, and
 /// multi-pixel `halo_out_px` extrapolation across internal COG block boundaries).
@@ -382,29 +393,17 @@ pub(crate) fn tile_fetch_range_for_plan<const N: usize>(
     let (pad_lo_x, pad_hi_x, pad_lo_y, pad_hi_y) = if is_footprint {
         let hx = (0.5 * sx).ceil().max(1.0) as i32;
         let hy = (0.5 * sy).ceil().max(1.0) as i32;
-        if halo_out_px > 0 {
-            let ex = ((halo_out_px as f32) * sx.max(1.0)).ceil() as i32 + 1;
-            let ey = ((halo_out_px as f32) * sy.max(1.0)).ceil() as i32 + 1;
-            (hx + ex, hx + ex + 1, hy + ey, hy + ey + 1)
-        } else {
-            (hx, hx + 1, hy, hy + 1)
-        }
+        let (ex, ey) = source_halo_padding(halo_out_px, sx, sy);
+        (hx + ex, hx + ex + 1, hy + ey, hy + ey + 1)
     } else if let Some((sx, sy)) = widened {
         // GDAL-style widened kernel: the support grows to `radius * scale` source pixels.
         let hx = cogzilla_kernel::widened_kernel_radius(resample, sx).ceil().max(1.0) as i32;
         let hy = cogzilla_kernel::widened_kernel_radius(resample, sy).ceil().max(1.0) as i32;
-        if halo_out_px > 0 {
-            let ex = ((halo_out_px as f32) * sx.max(1.0)).ceil() as i32 + 1;
-            let ey = ((halo_out_px as f32) * sy.max(1.0)).ceil() as i32 + 1;
-            (hx + ex, hx + ex + 1, hy + ey, hy + ey + 1)
-        } else {
-            (hx, hx + 1, hy, hy + 1)
-        }
+        let (ex, ey) = source_halo_padding(halo_out_px, sx, sy);
+        (hx + ex, hx + ex + 1, hy + ey, hy + ey + 1)
     } else if halo_out_px > 1 {
         let (lo, hi) = resample_fetch_margin(resample, 0);
-        let (sx, sy) = cogzilla_kernel::coord_plan_scale(plan);
-        let ex = ((halo_out_px as f32) * sx.max(1.0)).ceil() as i32 + 1;
-        let ey = ((halo_out_px as f32) * sy.max(1.0)).ceil() as i32 + 1;
+        let (ex, ey) = source_halo_padding(halo_out_px, sx, sy);
         (lo + ex, hi + ex, lo + ey, hi + ey)
     } else {
         let (lo, hi) = resample_fetch_margin(resample, halo_out_px);

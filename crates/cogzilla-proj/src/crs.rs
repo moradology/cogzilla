@@ -1200,6 +1200,32 @@ impl CrsModel {
         }
     }
 
+    /// Estimate metres per pixel as the shorter WGS84 geodesic from a sample to its
+    /// one-pixel neighbours along each grid axis. All three input points are in this CRS.
+    /// Returns zero if any projected longitude or latitude is non-finite.
+    pub fn ground_resolution_m(
+        &self,
+        (sx0, sy0): (f64, f64),
+        (sxx, syx): (f64, f64),
+        (sxy, syy): (f64, f64),
+    ) -> f64 {
+        let (lo0, la0) = self.to_lonlat_deg(sx0, sy0);
+        let (lox, lax) = self.to_lonlat_deg(sxx, syx);
+        let (loy, lay) = self.to_lonlat_deg(sxy, syy);
+        if !(lo0.is_finite()
+            && la0.is_finite()
+            && lox.is_finite()
+            && lax.is_finite()
+            && loy.is_finite()
+            && lay.is_finite())
+        {
+            return 0.0;
+        }
+        let dx_m = crate::geodesic_inverse(lo0, la0, lox, lax).distance_m;
+        let dy_m = crate::geodesic_inverse(lo0, la0, loy, lay).distance_m;
+        dx_m.min(dy_m).max(0.0)
+    }
+
     /// Inverse map a point `(x, y)` in this CRS (linear units, or degrees for geographic /
     /// rotated-pole CRSes) back to WGS84 `(lon_deg, lat_deg)` in **degrees**, normalizing
     /// longitude into `[-180, 180]`.

@@ -8,7 +8,7 @@ use cogzilla_proj::{CrsModel, ElevationSampler};
 use cogzilla_zonal::PolygonMask;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::TilerContext;
+use crate::cog::{TilerContext, source_halo_padding};
 use crate::error::TilerError;
 use crate::ortho::{OrthoOptions, PrefetchedDem, ResolvedCogRpc};
 
@@ -837,16 +837,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
     let (c0, c1, r0, r1) = if empty_but_overlapping {
         (0u32, 0u32, 0u32, 0u32)
     } else if widen_kernel {
-        let ex = if halo_out_px > 0 {
-            ((halo_out_px as f32) * footprint_sx.max(1.0)).ceil() as i32 + 1
-        } else {
-            0
-        };
-        let ey = if halo_out_px > 0 {
-            ((halo_out_px as f32) * footprint_sy.max(1.0)).ceil() as i32 + 1
-        } else {
-            0
-        };
+        let (ex, ey) = source_halo_padding(halo_out_px, footprint_sx, footprint_sy);
         let hx = cogzilla_kernel::widened_kernel_radius(resample, footprint_sx).ceil() as i32 + ex;
         let hy = cogzilla_kernel::widened_kernel_radius(resample, footprint_sy).ceil() as i32 + ey;
         (
@@ -857,8 +848,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         )
     } else if halo_out_px > 0 {
         let (base_lo, base_hi) = crate::cog::resample_fetch_margin(resample, 0);
-        let ex = ((halo_out_px as f32) * footprint_sx.max(1.0)).ceil() as i32 + 1;
-        let ey = ((halo_out_px as f32) * footprint_sy.max(1.0)).ceil() as i32 + 1;
+        let (ex, ey) = source_halo_padding(halo_out_px, footprint_sx, footprint_sy);
         (
             (min_u.floor() as i32).saturating_sub(base_lo + ex).clamp(0, max_c) as u32,
             (max_u.floor() as i32).saturating_add(base_hi + ex).clamp(0, max_c) as u32,

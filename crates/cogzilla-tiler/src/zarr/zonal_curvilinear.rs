@@ -15,7 +15,6 @@
 //!    using Sutherland-Hodgman clipping against convex cell pieces plus exact x-slab trapezoidal
 //!    integration when holes or multiple overlapping parts touch the same cell.
 
-use cogzilla_proj::unwrap_lon_near;
 use cogzilla_raster::{
     WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes,
 };
@@ -27,6 +26,7 @@ use cogzilla_zonal::{
 
 use crate::work::resize_lease_checked;
 use crate::zarr::zonal::{
+    unwrap_quad_longitudes,
     PreparedZarrZone, build_zarr_pixel_area_model, outside_result, project_lines_and_points,
     rasterize_zarr_line_lengths_m,
 };
@@ -544,10 +544,7 @@ fn cell_quad_coverage(
     scratch: &mut ClipScratch<'_>,
 ) -> Result<f64, ZarrError> {
     if is_geographic {
-        let ref_lon = corners[0].0;
-        for pt in &mut corners[1..] {
-            pt.0 = unwrap_lon_near(pt.0, ref_lon);
-        }
+        unwrap_quad_longitudes(&mut corners);
     }
 
     let origin = corners[0];

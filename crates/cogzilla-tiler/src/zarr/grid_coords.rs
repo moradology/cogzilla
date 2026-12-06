@@ -117,6 +117,14 @@ pub(crate) fn axis_steps_1d(coords: &[f32], len: usize, src_dim: u32, fallback: 
 }
 
 #[inline]
+pub(super) fn max_axis_step(coords: &[f32], len: usize, src_dim: u32, fallback: f32) -> f32 {
+    axis_steps_1d(coords, len, src_dim, fallback)
+        .into_iter()
+        .filter(|s| s.is_finite())
+        .fold(1.0, f32::max)
+}
+
+#[inline]
 fn diff_2d_axis(
     u: f32,
     v: f32,
@@ -357,17 +365,10 @@ impl ZarrRectCoords {
     ) -> (f32, f32) {
         match self {
             Self::Separable { u_cols, v_rows } | Self::SeparableMasked { u_cols, v_rows, .. } => {
-                let sx_cols = axis_steps_1d(u_cols, grid_w, src_w, fallback_scale.0);
-                let sy_rows = axis_steps_1d(v_rows, grid_h, src_h, fallback_scale.1);
-                let max_sx = sx_cols
-                    .into_iter()
-                    .filter(|s| s.is_finite())
-                    .fold(1.0f32, f32::max);
-                let max_sy = sy_rows
-                    .into_iter()
-                    .filter(|s| s.is_finite())
-                    .fold(1.0f32, f32::max);
-                (max_sx, max_sy)
+                (
+                    max_axis_step(u_cols, grid_w, src_w, fallback_scale.0),
+                    max_axis_step(v_rows, grid_h, src_h, fallback_scale.1),
+                )
             }
             Self::Exact2D { u_map, v_map } => {
                 let mut max_sx = usable_or(fallback_scale.0, 1.0);

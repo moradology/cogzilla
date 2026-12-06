@@ -12,7 +12,7 @@
 //! - Multi-hit / bowtie overlaps evaluate all intersecting leaf candidates deterministically.
 
 use cogzilla_proj::crs::walk_edge_bounds;
-use cogzilla_proj::{CrsModel, geodesic_inverse, normalize_geographic_lon, unwrap_lon_near};
+use cogzilla_proj::{CrsModel, normalize_geographic_lon, unwrap_lon_near};
 
 use crate::ZarrError;
 
@@ -766,21 +766,7 @@ impl CurvilinearGrid2D {
             }
         };
         let [p00, p10, p01, _] = self.view().corners(ix, iy);
-        let (lo0, la0) = crs.to_lonlat_deg(p00[0], p00[1]);
-        let (lox, lax) = crs.to_lonlat_deg(p10[0], p10[1]);
-        let (loy, lay) = crs.to_lonlat_deg(p01[0], p01[1]);
-        if !(lo0.is_finite()
-            && la0.is_finite()
-            && lox.is_finite()
-            && lax.is_finite()
-            && loy.is_finite()
-            && lay.is_finite())
-        {
-            return 0.0;
-        }
-        let dx_m = geodesic_inverse(lo0, la0, lox, lax).distance_m;
-        let dy_m = geodesic_inverse(lo0, la0, loy, lay).distance_m;
-        dx_m.min(dy_m).max(0.0)
+        crs.ground_resolution_m(p00.into(), p10.into(), p01.into())
     }
 }
 

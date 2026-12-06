@@ -368,17 +368,20 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
                 continue;
             }
             let key_k = vs.to_sort_key();
-            match geom {
+            let cell_area_m2 = match geom {
                 WeightedGeom::Polygon { area_model, .. } if const_poly_area.is_none() => {
                     let dy = i / win_w;
                     let dx = i - dy * win_w;
-                    area_valid_m2 += area_model.covered_area_at(dx, dy, c);
+                    let covered_area = area_model.covered_area_at(dx, dy, c);
+                    area_valid_m2 += covered_area;
+                    covered_area
                 }
                 WeightedGeom::Line { line_len_m } => {
                     length_valid_m += line_len_m[i];
+                    0.0
                 }
-                _ => {}
-            }
+                _ => 0.0,
+            };
             valid_pixels_all += 1;
             count_cov += c;
             sum_cov += c * vf;
@@ -414,15 +417,7 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
                 cov_vals.push((key_k, c));
             }
             if is_categorical {
-                let cell_area_m2 = if let Some(a_px) = const_poly_area {
-                    c * a_px
-                } else if let WeightedGeom::Polygon { area_model, .. } = geom {
-                    let dy = i / win_w;
-                    let dx = i - dy * win_w;
-                    area_model.covered_area_at(dx, dy, c)
-                } else {
-                    0.0
-                };
+                let cell_area_m2 = const_poly_area.map_or(cell_area_m2, |area| c * area);
                 let key = OrderedF64::new(vf);
                 if in_pixel_set {
                     let entry = cat_map.entry(key).or_insert((0.0, 0.0));
