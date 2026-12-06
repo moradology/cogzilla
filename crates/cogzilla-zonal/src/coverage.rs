@@ -1069,6 +1069,27 @@ pub fn ring_area_px(ring: &[(f64, f64)]) -> f64 {
 /// extents are measured on a proportionally coarser grid.
 const UNION_AREA_MAX_CELLS: f64 = 4_194_304.0;
 
+// The extent of a multipart union can dwarf the admitted statistics window.
+// Keep each secondary burn at or below 32K cells (at most 1 MiB of raster planes),
+// visiting pixels in the same row-major order as a single full-extent burn.
+fn sum_union_coverage(polys: &[Vec<Vec<(f64, f64)>>], width: usize, height: usize) -> f64 {
+    const MAX_CELLS: usize = 32 * 1024;
+    let cols = width.clamp(1, MAX_CELLS);
+    let rows = MAX_CELLS / cols;
+    let mut sum = 0.0;
+    for y in (0..height).step_by(rows) {
+        for x in (0..width).step_by(cols) {
+            let coverage = rasterize_exact_coverage(
+                polys, &[], &[], x, y, cols.min(width - x), rows.min(height - y),
+            );
+            for fraction in coverage {
+                sum += fraction;
+            }
+        }
+    }
+    sum
+}
+
 /// Area (in squared native pixels) of the union of a geometry's polygon parts, including any part
 /// outside the raster, with overlapping parts counted once.
 ///
@@ -1214,11 +1235,7 @@ pub fn polygon_union_area_px(
                 }
             }
             let (gw, gh) = ((w / k).ceil() as usize, (h / k).ceil() as usize);
-            rasterize_exact_coverage(&scaled, &[], &[], 0, 0, gw, gh)
-                .iter()
-                .sum::<f64>()
-                * k
-                * k
+            sum_union_coverage(&scaled, gw, gh) * k * k
         }
     };
     union.min(parts_area_px)

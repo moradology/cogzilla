@@ -1,5 +1,7 @@
 //! Native-grid exact zonal statistics for multi-COG expressions and mosaic folds,
 //! plus `GeoBox`-aligned zone label burning.
+//!
+//! Polygon statistics use [`crate::CoverageModel::ExactAreaFraction`].
 
 use std::sync::Arc;
 
@@ -576,12 +578,12 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         }
     }
 
+    drop(scene_buf);
     let (out_nb, combined): (usize, Vec<f32>) =
         match fold_step.into_closed().into_parts().0.finish() {
             Some(Selected { bands, values }) => (bands, values),
             None => return Ok(Some((empty_result(), used_assets))),
         };
-    drop(scene_buf);
     let post_fold_bytes = cogzilla_raster::checked_working_bytes(&[out_nb, win.n_px, 4])
         .and_then(|b| {
             b.checked_add(exact_zonal_eval_bytes(

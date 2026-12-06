@@ -1,5 +1,7 @@
 //! Zarr zonal statistics, analytical coverage rasterization, and GPU-accelerated
 //! weighted polygon statistics (`PreparedZarrZone`, `compute_zarr_mask_stats_bands_with_ctx`).
+//!
+//! Polygon statistics use [`crate::CoverageModel::ExactAreaFraction`].
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;

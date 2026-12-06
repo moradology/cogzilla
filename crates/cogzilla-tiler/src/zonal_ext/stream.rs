@@ -1,6 +1,8 @@
 //! Generic streaming `ZoneSource` evaluation (`GeoJSON`, FlatGeobuf `.fgb`, and GeoParquet
 //! `zones_url` #812) returning structured [`ZoneStatsRecord`]s, plus a [`DatasetReader`]-generic
 //! zonal statistics helper.
+//!
+//! Polygon statistics use [`crate::CoverageModel::ExactAreaFraction`].
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -681,7 +683,7 @@ pub(crate) fn estimate_dataset_zonal_working_bytes(
     let n = cogzilla_raster::checked_working_bytes(&[w, h])?;
     let bands = bands.max(1);
     let planes_bytes = cogzilla_raster::checked_working_bytes(&[w, h, bands, 4])?;
-    let stats_peak = planes_bytes.checked_add(crate::work::exact_zonal_eval_bytes(w, h, area_weighted)?)?;
+    let stats_peak = crate::work::exact_grid_stats_bytes(w, h, bands, area_weighted)?;
     let typed_bytes =
         cogzilla_raster::checked_working_bytes(&[w, h, bands, typed_sample_bytes.max(1)])?;
     let convert_peak = typed_bytes.checked_add(n)?.checked_add(planes_bytes)?;
@@ -728,7 +730,6 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
     // Let `reader.read` admit its own I/O & decode buffers without holding a nested reservation
     // for downstream conversion/coverage buffers that do not exist yet (#1904).
     let buf = reader.read(&geobox, read_opts).await?;
-    let n = buf.pixels();
     let sample_bytes = match &buf.storage {
         crate::buffer::RasterStorage::ContiguousChw { data, .. } => {
             data.sample_type().bytes_per_sample().max(1)
@@ -759,16 +760,18 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
             ),
         )?;
     }
-    let alpha = buf.mask.to_alpha_vec(n);
+    let alpha = buf.mask.as_alpha_slice();
     let (mut planes, mut keys, mut names) =
         (Vec::with_capacity(buf.bands()), Vec::with_capacity(buf.bands()), Vec::with_capacity(buf.bands()));
     for b in 0..buf.bands() {
         let mut p = buf
             .band_to_f32(b)
             .ok_or_else(|| TilerError::BadRequest(format!("missing band {b}")))?;
-        for (v, &a) in p.iter_mut().zip(alpha.iter()) {
-            if a == 0 {
-                *v = f32::NAN;
+        if let Some(alpha) = alpha {
+            for (v, &a) in p.iter_mut().zip(alpha) {
+                if a == 0 {
+                    *v = f32::NAN;
+                }
             }
         }
         let key = format!("b{}", b + 1);
@@ -803,9 +806,9 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
         }
         return Ok(serde_json::Value::Object(out));
     }
-    let stats_peak = cogzilla_raster::checked_working_bytes(&[w as usize, h as usize, n_bands.max(1), 4])
-        .and_then(|p| p.checked_add(crate::work::exact_zonal_eval_bytes(w as usize, h as usize, stats_opts.area_weighted)?))
-        .unwrap_or(u64::MAX);
+    let stats_peak = crate::work::exact_grid_stats_bytes(
+        w as usize, h as usize, n_bands.max(1), stats_opts.area_weighted,
+    ).unwrap_or(u64::MAX);
     work_lease.shrink_to(stats_peak);
     let band_slices: Vec<(&str, &str, &[f32])> = planes
         .iter()

@@ -156,6 +156,17 @@ pub(crate) fn exact_zonal_eval_bytes(
     Some(burn.max(geometry_retained.checked_add(reducer)?))
 }
 
+/// Exact grid evaluation with all rendered f32 band planes retained.
+pub(crate) fn exact_grid_stats_bytes(
+    width: usize,
+    height: usize,
+    bands: usize,
+    area_weighted: bool,
+) -> Option<u64> {
+    checked_working_bytes(&[width, height, bands, 4])?
+        .checked_add(exact_zonal_eval_bytes(width, height, area_weighted)?)
+}
+
 /// Decoded source-block working bytes for `n_blocks` tiles/strips of `ifd` at native sample width.
 pub(crate) fn ifd_decoded_blocks_bytes(ifd: &IfdMeta, n_blocks: usize) -> Option<u64> {
     let tile_px = (ifd.tile_width as usize).checked_mul(ifd.tile_height as usize)?;

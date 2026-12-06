@@ -96,6 +96,19 @@ fn union_area_counts_overlap_once_outside_the_window() {
 }
 
 #[test]
+fn bounded_union_burn_matches_full_grid_at_fractional_edges() {
+    for (w, h) in [(311, 257), (35001, 2)] {
+        let polys = vec![
+            vec![vec![(0.25, 0.5), (w as f64 - 0.75, 1.25), (3.75, h as f64)]],
+            sq(1.25, 0.25, w as f64 - 1.5, 1.75),
+        ];
+        let full = rasterize_exact_coverage(&polys, &[], &[], 0, 0, w, h);
+        let expected: f64 = full.iter().sum();
+        assert!((sum_union_coverage(&polys, w, h) - expected).abs() < 1e-9);
+    }
+}
+
+#[test]
 fn union_area_on_a_coarsened_extent() {
     // 6000x3000 extent exceeds the 2048² grid, so it is measured on 3x3-pixel cells; edges
     // on multiples of 3 keep the cells whole and the result exact.

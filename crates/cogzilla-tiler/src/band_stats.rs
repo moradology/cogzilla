@@ -11,6 +11,37 @@ use cogzilla_zonal::histogram::HistDtype;
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 
+/// How a polygon contributes weight to each raster pixel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageModel {
+    /// Analytical polygon-pixel area fraction from [`cogzilla_zonal::rasterize_exact_coverage`].
+    ExactAreaFraction,
+    /// A touched pixel contributes one, as in `PolygonMask::rasterize_all_touched_bits`.
+    AllTouchedBinary,
+    /// GDAL all-touched fraction on a square sub-grid with this many cells per side.
+    SubCellGrid(u32),
+}
+
+impl CoverageModel {
+    /// pgSTAC uses a binary burn at scale zero or one. Larger scales count
+    /// touched sub-cells in a u32 accumulator.
+    pub fn for_pgstac(cover_scale: usize) -> Result<Self, String> {
+        if cover_scale <= 1 {
+            return Ok(Self::AllTouchedBinary);
+        }
+        crate::zonal_grid::checked_cover_scale(cover_scale).map(Self::SubCellGrid)
+    }
+
+    /// Polygon coverage selected by the TiTiler-compatible statistics route.
+    pub fn for_statistics(opts: &StatsOptions) -> Self {
+        if opts.width.is_some() || opts.height.is_some() {
+            Self::AllTouchedBinary
+        } else {
+            Self::ExactAreaFraction
+        }
+    }
+}
+
 /// Compute band statistics on an f32 raster slice, using the context's GPU reducer when available
 /// and beneficial, and formats the identical TiTiler JSON object.
 pub fn compute_f32_band_stats_with_context<S: CogBlockStore>(

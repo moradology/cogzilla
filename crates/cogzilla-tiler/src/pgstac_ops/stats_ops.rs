@@ -1,4 +1,6 @@
 //! Feature zonal statistics plane assembly and algorithm post-processing for pgSTAC mosaics.
+//!
+//! Polygon statistics select binary or sub-cell coverage via [`crate::CoverageModel::for_pgstac`].
 
 use std::borrow::Cow;
 use std::sync::Arc;

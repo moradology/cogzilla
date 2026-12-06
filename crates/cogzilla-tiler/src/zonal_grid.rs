@@ -4,6 +4,8 @@
 //! Coverage counts produced by [`shape_cover_counts`] can be normalized by `scale * scale`
 //! and passed to [`cogzilla_zonal::compute_weighted_step_band_stats`] for rio-tiler-style
 //! coverage-weighted zonal statistics.
+//!
+//! Polygon statistics use [`crate::CoverageModel::SubCellGrid`].
 
 /// A ring in pixel coordinates: `x` to the right, `y` down, one unit per pixel.
 pub type Ring = Vec<(f64, f64)>;
@@ -20,6 +22,14 @@ pub struct GridShape {
     pub points: Vec<(f64, f64)>,
 }
 
+/// Normalize the public scale and ensure a fully covered pixel fits in a u32 count.
+pub(crate) fn checked_cover_scale(scale: usize) -> Result<u32, String> {
+    u32::try_from(scale.max(1))
+        .ok()
+        .filter(|s| s.checked_mul(*s).is_some())
+        .ok_or_else(|| "cover_scale squared exceeds u32::MAX".to_string())
+}
+
 /// For every pixel of a `width` x `height` grid, how many of its `scale` x `scale`
 /// sub-cells the shape touches.
 pub fn shape_cover_counts(
@@ -29,11 +39,7 @@ pub fn shape_cover_counts(
     scale: usize,
 ) -> Result<Vec<u32>, String> {
     let polygons = &shape.polygons;
-    let scale = scale.max(1);
-    match (scale as u64).checked_mul(scale as u64) {
-        Some(sq) if sq <= u32::MAX as u64 => {}
-        _ => return Err("cover_scale squared exceeds u32::MAX".to_string()),
-    }
+    let scale = checked_cover_scale(scale)? as usize;
     let fw = width
         .checked_mul(scale)
         .ok_or_else(|| "grid width * cover_scale overflows usize".to_string())?;

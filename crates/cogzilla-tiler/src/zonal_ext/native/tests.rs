@@ -444,6 +444,23 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
     let (pm, _) = PolygonMask::from_zone_geometry_in_crs(&poly, None).unwrap();
 
     let store = MemoryByteStore::new();
+    // A second TIFF has the same 16x16 values in a real overview. Replicate
+    // each source cell 2x2 so overview averaging preserves the nodata pattern.
+    let mut fine = Vec::with_capacity(4 * w * h);
+    for y in 0..2 * h {
+        for x in 0..2 * w {
+            fine.push(pixels[(y / 2) * w + x / 2]);
+        }
+    }
+    let pyramid = GeoTiffBuilder::new((2 * w) as u32, (2 * h) as u32)
+        .bounds(bbox)
+        .options(cogzilla_tiff::geotiff::GeoTiffWriteOptions {
+            tile_size: Some(16),
+            overviews: true,
+            ..Default::default()
+        })
+        .build_f32_planes(&[fine]);
+    store.insert("mem://pyramid.tif", pyramid);
     store.insert("mem://parity.tif", make_cog(&pixels, w as u32, h as u32, bbox));
     store.insert("mem://dummy.tif", make_cog(&vec![1.0f32; w * h], w as u32, h as u32, bbox));
     let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
@@ -512,15 +529,15 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
     .await
     .unwrap();
 
-    let extract = |v: &serde_json::Value| -> (f64, f64, f64) {
-        let b = &v["b1"];
-        (
-            b["count"].as_f64().unwrap(),
-            b["sum"].as_f64().unwrap(),
-            b["mean"].as_f64().unwrap(),
-        )
+    let assert_same_stats = |name: &str, actual: &serde_json::Value, expected: &serde_json::Value| {
+        for metric in ["count", "min", "max", "mean", "std", "sum", "percentile_2", "percentile_98"] {
+            let expected = expected["b1"][metric].as_f64().unwrap();
+            assert_eq!(actual["b1"][metric].as_f64(), Some(expected), "{name}: {metric}");
+        }
     };
-    let (ref_count, ref_sum, ref_mean) = extract(&r_native);
+    let reference = &r_native["b1"];
+    let ref_count = reference["count"].as_f64().unwrap();
+    let ref_sum = reference["sum"].as_f64().unwrap();
     // Fractional polygon (9.0 x 10.0 = 90.0 cells minus 1.0 interior NaN and 0.5 edge NaN = 88.5)
     // with exact coverage-weighted sum 7599.0.
     assert!(
@@ -537,6 +554,31 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
         ("multi_cog_expr", r_multi),
         ("dataset_stream", r_dataset),
     ];
+
+    let pyramid = ctx.open_cog("mem://pyramid.tif").await.unwrap();
+    assert_eq!((pyramid.index.ifds[1].width, pyramid.index.ifds[1].height), (16, 16));
+    let overview_opts = StatsOptions { max_size_explicit: true, ..stats_opts.clone() };
+    // The native single-COG path declines downsampling. Give the polygon a
+    // full-extent shell so its fallback grid aligns with the reader grid.
+    let ZoneGeometry::Polygon(mut shell) = square_poly(bbox[0], bbox[1], bbox[2], bbox[3]) else {
+        unreachable!();
+    };
+    let ZoneGeometry::Polygon(hole) = poly.clone() else { unreachable!() };
+    shell.extend(hole);
+    let (cutout, _) = PolygonMask::from_zone_geometry_in_crs(&ZoneGeometry::Polygon(shell), None).unwrap();
+    let overview_stats = compute_statistics_with_options(
+        &ctx, &pyramid, 16, Some(&cutout), false, None, &overview_opts,
+    ).await.unwrap();
+    let overview_native = compute_native_exact_polygon_stats(
+        &ctx, &cog, &crs, &cutout, 16, false, None, &overview_opts,
+    ).await.unwrap().unwrap();
+    let pyramid_reader = CogReader::open(Arc::clone(&ctx), "mem://pyramid.tif").await.unwrap();
+    let overview_stream = compute_dataset_polygon_stats(
+        &pyramid_reader, &cutout, bbox, 16, &ReadOpts::default(), &overview_opts,
+    ).await.unwrap();
+    assert_eq!(overview_native["b1"]["count"].as_f64(), Some(165.5));
+    assert_same_stats("overview", &overview_stats, &overview_native);
+    assert_same_stats("stream pyramid", &overview_stream, &overview_native);
 
     #[cfg(feature = "mosaic")]
     {
@@ -660,19 +702,7 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
     }
 
     for (name, val) in &routes {
-        let (c, s, m) = extract(val);
-        assert!(
-            (c - ref_count).abs() < 1e-4,
-            "route `{name}` count {c} != native exact {ref_count}"
-        );
-        assert!(
-            (s - ref_sum).abs() < 1e-3,
-            "route `{name}` sum {s} != native exact {ref_sum}"
-        );
-        assert!(
-            (m - ref_mean).abs() < 1e-4,
-            "route `{name}` mean {m} != native exact {ref_mean}"
-        );
+        assert_same_stats(name, val, &r_native);
     }
 
     // Contrast with CoverageModel::AllTouchedBinary (explicit width/height):
@@ -693,11 +723,29 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
     )
     .await
     .unwrap();
+    assert_eq!(crate::CoverageModel::for_statistics(&stats_opts), crate::CoverageModel::ExactAreaFraction);
+    assert_eq!(crate::CoverageModel::for_statistics(&explicit_opts), crate::CoverageModel::AllTouchedBinary);
     let binary_count = r_binary["b1"]["count"].as_f64().unwrap();
     assert!(
         binary_count > ref_count + 5.0,
         "AllTouchedBinary count ({binary_count}) must exceed ExactAreaFraction count ({ref_count}) on fractional edges"
     );
+
+    // On the source grid the polygon spans 9 x 10 pixels. At scale three, each
+    // half-pixel edge hits two sub-cells, giving 28 x 31 touched sub-cells.
+    #[cfg(feature = "mosaic")]
+    {
+        assert_eq!(crate::CoverageModel::for_pgstac(3), Ok(crate::CoverageModel::SubCellGrid(3)));
+        let shape = crate::pgstac_ops::rings_on_grid(&pm, bbox, (w, h), false);
+        let subcell = crate::pgstac_ops::compute_band_statistics_from_planes(
+            vec![pixels.iter().copied().map(f64::from).collect()],
+            &["b1".into()], &shape, w, h, &crate::zonal_grid::StatsOptions::default(), 3, false,
+        ).unwrap();
+        // Exclude the interior nodata pixel (9 cells) and the edge nodata pixel (6).
+        let count = subcell["b1"]["count"].as_f64().unwrap();
+        assert!(ref_count < count && count < binary_count);
+        assert!((count - (28.0 * 31.0 - 15.0) / 9.0).abs() < 1e-4, "{count}");
+    }
 }
 
 #[cfg(feature = "mosaic")]
