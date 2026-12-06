@@ -379,14 +379,14 @@ pub(crate) async fn resampled_planes_typed<T: PlaneFloat, S: CogBlockStore>(
             render_mercator_bbox_with_ortho(
                 tiler,
                 cogs,
-                &crate::bbox::BboxBandRenderRequest {
+                &crate::bbox::BboxRenderRequest {
                     bbox: bounds,
                     dst_crs: &cogzilla_proj::CrsModel::Epsg3857,
                     native_preview: false,
                     width: w,
                     height: h,
                     poly_mask: None,
-                    bands: &one,
+                    style: &one,
                     resample,
                     format: T::RAW_FORMAT,
                     nodata_override: nodata,

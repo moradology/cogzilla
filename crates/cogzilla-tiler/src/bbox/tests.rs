@@ -10,7 +10,7 @@ use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
 
 use super::{
-    ResolveCogGridRequest, render_native_preview, render_wgs84_bbox_with_ortho,
+    ResolveCogGridRequest, render_native_preview_style, render_wgs84_bbox_with_ortho,
     resolve_cog_grid_for_bbox, select_ifd_for_bbox,
 };
 
@@ -262,7 +262,7 @@ async fn bbox_render_round_trip_clamping_and_out_of_bounds() {
     assert!((sub_vals[15] - 505.0).abs() < 1e-5, "got {}", sub_vals[15]);
 
     // Zero dimensions are clamped to 1x1
-    let clamped = render_native_preview(
+    let clamped = render_native_preview_style(
         &ctx,
         std::slice::from_ref(&cog),
         [0.0, 0.0, 8.0, 8.0],

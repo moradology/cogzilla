@@ -8,7 +8,7 @@ use cogzilla_raster::{WorkingMemorySite, checked_working_bytes};
 use cogzilla_zonal::{HistDtype, StatsOptions};
 
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize};
-use crate::bbox::render_native_preview;
+use crate::bbox::render_native_preview_style;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
@@ -61,7 +61,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     let request = RenderStyle::MultiBand { bands_1based: read_bands.clone() };
     let wide_source = full.sample_type.needs_f64();
     let sample_bytes = if wide_source { 8 } else { 4 };
-    let raw = render_native_preview(
+    let raw = render_native_preview_style(
         engine,
         std::slice::from_ref(cog),
         bbox,

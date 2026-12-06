@@ -739,14 +739,14 @@ pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
     let raw = render_crs_bbox_with_ortho(
         engine,
         cogs,
-        &crate::bbox::BboxBandRenderRequest {
+        &crate::bbox::BboxRenderRequest {
             bbox: render_bbox,
             dst_crs: grid_crs,
             native_preview: false,
             width,
             height,
             poly_mask: None,
-            bands,
+            style: bands,
             resample,
             format: OutputFormat::RawF32,
             nodata_override,

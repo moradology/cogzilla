@@ -9,7 +9,7 @@ use cogzilla_zonal::StatsOptions;
 
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::{
-    BboxStatsRequest, render_native_preview, render_native_preview_stats_style,
+    BboxStatsRequest, render_native_preview_style, render_native_preview_stats_style,
     render_wgs84_bbox_stats_with_ortho,
 };
 use crate::block_store::CogBlockStore;
@@ -277,7 +277,7 @@ pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
         map.insert("b1".into(), stat);
         return Ok(serde_json::Value::Object(map));
     }
-    let raw = render_native_preview(
+    let raw = render_native_preview_style(
         tiler,
         cogs,
         bbox,
