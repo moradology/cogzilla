@@ -2,22 +2,21 @@
 
 use std::sync::Arc;
 
-use cogzilla_kernel::pixel_selection::{Selected, Selection};
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{OutputFormat, ResampleMode};
+use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 use serde_json::Value;
 
-use crate::bbox::render_crs_bbox_with_ortho;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::mosaic::bitemporal::{
-    PointWindowAcc, RasterWindowAcc, WindowByteLimits, eval_temporal_window_planes,
-    eval_temporal_window_point,
+    PointWindowAcc, TemporalComposite, TemporalRasterSpec, TemporalRasterWindow, WindowByteLimits,
+    composite_temporal_raster_core, eval_temporal_window_point,
 };
 use crate::ortho::OrthoOptions;
 use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
@@ -61,14 +60,7 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
     p: &TemporalRasterParams<'_>,
     apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
     reads_whole: impl Fn(&RenderStyle, SampleType) -> bool,
-) -> Result<(Selected, Vec<String>, Vec<String>), TilerError> {
-    crate::mosaic::bitemporal::validate_window_quality_expr(
-        windows.iter().map(|w| w.selection),
-        p.quality_expr,
-    )?;
-    let out_w = p.out_w.clamp(1, 4096);
-    let out_h = p.out_h.clamp(1, 4096);
-    let total_px = (out_w as usize).saturating_mul(out_h as usize);
+) -> Result<TemporalComposite, TilerError> {
     let n_epochs = windows.len().max(1);
     let limits = WindowByteLimits {
         working: if !tiler.working_mem_configured {
@@ -78,149 +70,47 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
         },
         held: MAX_HELD_BYTES / n_epochs,
     };
-
-    let mut per_window: Vec<Option<Selected<f64>>> = Vec::with_capacity(n_epochs);
-    let mut used_assets = Vec::new();
-
-    let mut lease = tiler.working_mem.try_acquire(0)?;
-    let mut retained = 0u64;
-    for (w_idx, win) in windows.iter().enumerate() {
-        let mut acc = RasterWindowAcc::new(win.selection, p.quality_expr, total_px, limits);
-
-        'scene: for (scene_i, (item_label, hrefs)) in win.scenes.iter().take(p.max_scenes_per_tile).enumerate() {
-            if scene_i > 0 {
-                tokio::task::consume_budget().await;
-            }
-            if p.assets.is_empty() || hrefs.len() != p.assets.len() {
-                continue;
-            }
-            let mut cogs = Vec::with_capacity(hrefs.len());
-            for h in hrefs {
-                cogs.push(tiler.open_cog(h).await.map(|c| tiler.store.with_nodata(&c, p.nodata))?);
-            }
-            let same_crs = cogs[0].index.geo_keys.projected_cs_type == Some(p.dst_epsg)
-                || (p.dst_epsg == 4326 && cogs[0].index.geo_keys.projected_cs_type.is_none());
-            let resample = if same_crs { p.resampling } else { p.reproject };
-
-            // Preflight planned scene band count against per-window working budget BEFORE
-            // rendering any asset into `scene_bytes` (#1689).
-            let planned_scene_nb: usize = p
-                .assets
+    let core_windows: Vec<TemporalRasterWindow<'_>> = windows
+        .iter()
+        .map(|win| TemporalRasterWindow {
+            selection: win.selection,
+            scenes: win
+                .scenes
                 .iter()
-                .zip(&cogs)
-                .map(|(spec, cog)| {
-                    if let Some(ref idx) = spec.indexes {
-                        idx.len()
-                    } else if !p.bidx.is_empty() {
-                        p.bidx.len()
-                    } else {
-                        (cog.index.full_res().samples_per_pixel as usize).max(1)
-                    }
-                })
-                .sum();
-            acc.check_planned_bands(planned_scene_nb)?;
-            let fold = cogzilla_kernel::pixel_selection::Fold::<f64>::working_bytes(
-                win.selection,
-                planned_scene_nb,
-                total_px,
-            );
-            let held = cogzilla_kernel::pixel_selection::Fold::<f64>::held_bytes(
-                win.selection,
-                scene_i + 1,
-                planned_scene_nb,
-                total_px,
-            );
-            let scene = planned_scene_nb.saturating_mul(total_px).saturating_mul(8);
-            lease.try_grow_to(
-                retained.saturating_add(fold.saturating_add(held).saturating_add(scene) as u64),
-            )?;
-
-            let mut scene_bytes: Vec<u8> = Vec::new();
-            let mut scene_integer = true;
-            for (spec, cog) in p.assets.iter().zip(&cogs) {
-                let db = cog.index.full_res().samples_per_pixel;
-                let st = cog.index.full_res().sample_type;
-                let bands_sel: Vec<u16> = if let Some(ref idx) = spec.indexes {
-                    idx.clone()
-                } else if !p.bidx.is_empty() {
-                    p.bidx.to_vec()
-                } else {
-                    (1..=db.max(1)).collect()
-                };
-                for &b in &bands_sel {
-                    if b == 0 || b > db {
-                        return Err(TilerError::BadRequest(format!(
-                            "band index b{b} out of range (dataset has {db} bands)"
-                        )));
-                    }
-                }
-                let mut band_req = RenderStyle::MultiBand { bands_1based: bands_sel.clone() };
-                let single = [cog.clone()];
-                if p.unscale {
-                    apply_unscale(&mut band_req, &single);
-                }
-                scene_integer &= reads_whole(&band_req, st);
-                let default_ortho = OrthoOptions::default();
-                let raw = match render_crs_bbox_with_ortho(
-                    tiler,
-                    &single,
-                    &crate::bbox::BboxRenderRequest {
-                        bbox: p.bbox,
-                        dst_crs: p.dst_crs,
-                        native_preview: false,
-                        width: out_w,
-                        height: out_h,
-                        poly_mask: p.poly_mask,
-                        style: &band_req,
-                        resample,
-                        format: OutputFormat::RawF64,
-                        nodata_override: p.nodata,
-                        custom_lut: None,
-                        color_formula: None,
-                        return_mask: true,
-                        unscale: p.unscale,
-                        ortho: &default_ortho,
-                    },
-                )
-                .await
-                {
-                    Ok(b) => b,
-                    Err(TilerError::NotFound(_)) => continue 'scene,
-                    Err(e) => return Err(e),
-                };
-                if raw.len() != bands_sel.len() * total_px * 8 {
-                    continue 'scene;
-                }
-                scene_bytes.extend_from_slice(&raw);
-            }
-            let absent = crate::mosaic::fold::scene_absent_f64(p.nodata, &cogs[cogs.len() - 1]);
-            if acc.push(&scene_bytes, absent, scene_integer)?.record(&mut used_assets, w_idx, item_label) {
-                break;
-            }
-        }
-        let selected = acc.finish();
-        retained += selected.as_ref().map_or(0, |s| s.values.len() as u64 * 8);
-        lease.shrink_to(retained);
-        per_window.push(selected);
-    }
-
-    if per_window.iter().any(Option::is_some) {
-        let outputs = crate::stac::server_helpers::expression_parts(p.expr_raw)
-            .count()
-            .max(1);
-        let output_bytes = cogzilla_raster::checked_working_bytes(&[outputs, total_px, 4])
-            .and_then(|bytes| retained.checked_add(bytes))
-            .ok_or_else(|| tiler.working_mem.reject_too_large(u64::MAX))?;
-        lease.try_grow_to(output_bytes)?;
-    }
-    let (selected, orig_parts) = eval_temporal_window_planes(
-        per_window,
-        total_px,
-        p.expr_raw,
-        Some(p.asset_names),
-        || TilerError::NoContent,
-    )?;
-    Ok((selected, used_assets, orig_parts))
+                .take(p.max_scenes_per_tile)
+                .map(|(label, hrefs)| (label.as_str(), hrefs.as_slice()))
+                .collect(),
+        })
+        .collect();
+    let spec = TemporalRasterSpec {
+        expr_raw: p.expr_raw,
+        quality_expr: p.quality_expr,
+        bidx: p.bidx,
+        assets: Some(p.assets),
+        asset_names: Some(p.asset_names),
+        nodata: p.nodata,
+        unscale: p.unscale,
+        bbox: p.bbox,
+        dst_crs: p.dst_crs,
+        out_w: p.out_w,
+        out_h: p.out_h,
+        poly_mask: p.poly_mask,
+        limits,
+        empty_err: || TilerError::NoContent,
+    };
+    composite_temporal_raster_core(
+        tiler,
+        &core_windows,
+        &spec,
+        |cog| {
+            let same_crs = cog.index.geo_keys.projected_cs_type == Some(p.dst_epsg)
+                || (p.dst_epsg == 4326 && cog.index.geo_keys.projected_cs_type.is_none());
+            if same_crs { p.resampling } else { p.reproject }
+        },
+        apply_unscale,
+        reads_whole,
+    )
+    .await
 }
 
 /// Point-composited temporal window result: `(values, band_names, orig_parts, used_assets)`.

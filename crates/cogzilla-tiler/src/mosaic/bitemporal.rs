@@ -14,7 +14,7 @@ use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::{Map, Value};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
-use crate::bbox::render_crs_bbox_style_with_ortho;
+use crate::bbox::{BboxRenderRequest, render_crs_bbox_with_ortho};
 use crate::block_store::CogBlockStore;
 use crate::ortho::OrthoOptions;
 use crate::cog::TilerContext;
@@ -486,6 +486,208 @@ pub(crate) fn eval_temporal_window_point(
     Ok((out_vals, band_names, orig_parts))
 }
 
+pub(crate) struct TemporalRasterWindow<'a> {
+    pub(crate) selection: Selection,
+    /// `(label, hrefs)` pairs for each candidate scene in this window.
+    pub(crate) scenes: Vec<(&'a str, &'a [String])>,
+}
+
+pub(crate) struct TemporalRasterSpec<'a> {
+    pub(crate) expr_raw: &'a str,
+    pub(crate) quality_expr: Option<&'a str>,
+    pub(crate) bidx: &'a [u16],
+    /// Multi-asset specs (pgSTAC); `None` means single-asset catalog scenes.
+    pub(crate) assets: Option<&'a [crate::pgstac_ops::AssetSpec]>,
+    pub(crate) asset_names: Option<&'a [String]>,
+    pub(crate) nodata: Option<f64>,
+    pub(crate) unscale: bool,
+    pub(crate) bbox: [f64; 4],
+    pub(crate) dst_crs: &'a CrsModel,
+    pub(crate) out_w: u32,
+    pub(crate) out_h: u32,
+    pub(crate) poly_mask: Option<&'a PolygonMask>,
+    pub(crate) limits: WindowByteLimits,
+    pub(crate) empty_err: fn() -> TilerError,
+}
+
+pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    windows: &[TemporalRasterWindow<'_>],
+    spec: &TemporalRasterSpec<'_>,
+    resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
+    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
+    reads_whole: impl Fn(&RenderStyle, cogzilla_raster::SampleType) -> bool,
+) -> Result<TemporalComposite, TilerError> {
+    validate_window_quality_expr(windows.iter().map(|w| w.selection), spec.quality_expr)?;
+
+    let out_w = spec.out_w.clamp(1, 4096);
+    let out_h = spec.out_h.clamp(1, 4096);
+    let total_px = (out_w as usize).saturating_mul(out_h as usize);
+    let n_epochs = windows.len().max(1);
+
+    let mut per_window: Vec<Option<Selected<f64>>> = Vec::with_capacity(n_epochs);
+    let mut used_assets = Vec::new();
+    let mut failed_assets = Vec::new();
+
+    let mut lease = ctx.working_mem.try_acquire(0)?;
+    let mut retained = 0u64;
+    let default_ortho = OrthoOptions::default();
+
+    for (w_idx, win) in windows.iter().enumerate() {
+        let mut acc = RasterWindowAcc::new(win.selection, spec.quality_expr, total_px, spec.limits);
+        let mut tracker = SceneErrorTracker::default();
+
+        'scene: for (scene_i, &(label, hrefs)) in win.scenes.iter().enumerate() {
+            if scene_i > 0 {
+                tokio::task::consume_budget().await;
+            }
+            if let Some(assets) = spec.assets
+                && (assets.is_empty() || hrefs.len() != assets.len())
+            {
+                continue;
+            }
+            let mut cogs = Vec::with_capacity(hrefs.len());
+            for h in hrefs {
+                match ctx
+                    .open_cog(h)
+                    .await
+                    .map(|c| ctx.store.with_nodata(&c, spec.nodata))
+                {
+                    Ok(c) => cogs.push(c),
+                    Err(e) => {
+                        tracker.record_open_error(std::slice::from_ref(h), e, true, false)?;
+                        continue 'scene;
+                    }
+                }
+            }
+            let resample = resolve_resample(&cogs[0]);
+
+            // Resolve and validate per-asset bands before allocating working memory (#1689).
+            let mut band_lists: Vec<Vec<u16>> = Vec::with_capacity(cogs.len());
+            let mut planned_scene_nb = 0usize;
+            for (idx, cog) in cogs.iter().enumerate() {
+                let full = cog.index.full_res();
+                let asset_idx = spec.assets.and_then(|a| a[idx].indexes.as_deref());
+                let bands_sel: Vec<u16> = if let Some(bi) = asset_idx {
+                    bi.to_vec()
+                } else if !spec.bidx.is_empty() {
+                    spec.bidx.to_vec()
+                } else if spec.assets.is_some() {
+                    (1..=full.samples_per_pixel.max(1)).collect()
+                } else {
+                    crate::zonal_native::select_default_bands(full, None)
+                };
+                for &b in &bands_sel {
+                    if b == 0 || b > full.samples_per_pixel {
+                        return Err(TilerError::band_out_of_range(
+                            usize::from(b),
+                            usize::from(full.samples_per_pixel),
+                        ));
+                    }
+                }
+                planned_scene_nb += bands_sel.len();
+                band_lists.push(bands_sel);
+            }
+
+            acc.check_planned_bands(planned_scene_nb)?;
+            let fold = Fold::<f64>::working_bytes(win.selection, planned_scene_nb, total_px);
+            let held =
+                Fold::<f64>::held_bytes(win.selection, scene_i + 1, planned_scene_nb, total_px);
+            let scene_buf = planned_scene_nb.saturating_mul(total_px).saturating_mul(8);
+            lease.try_grow_to(
+                retained
+                    .saturating_add(fold.saturating_add(held).saturating_add(scene_buf) as u64),
+            )?;
+
+            let mut single_bytes: Option<bytes::Bytes> = None;
+            let mut scene_bytes: Vec<u8> = Vec::new();
+            let mut scene_integer = true;
+            let prev_rendered = tracker.rendered_any;
+            for ((cog, bands_sel), href) in cogs.iter().zip(band_lists).zip(hrefs) {
+                let full = cog.index.full_res();
+                let nb_expected = bands_sel.len();
+                let mut band_req = RenderStyle::MultiBand { bands_1based: bands_sel };
+                let single = [Arc::clone(cog)];
+                if spec.unscale {
+                    apply_unscale(&mut band_req, &single);
+                }
+                scene_integer &= reads_whole(&band_req, full.sample_type);
+                let rendered = render_crs_bbox_with_ortho(
+                    ctx,
+                    &single,
+                    &BboxRenderRequest {
+                        bbox: spec.bbox,
+                        dst_crs: spec.dst_crs,
+                        native_preview: false,
+                        width: out_w,
+                        height: out_h,
+                        poly_mask: spec.poly_mask,
+                        style: &band_req,
+                        resample,
+                        format: OutputFormat::RawF64,
+                        nodata_override: spec.nodata,
+                        custom_lut: None,
+                        color_formula: None,
+                        return_mask: true,
+                        unscale: spec.unscale,
+                        ortho: &default_ortho,
+                    },
+                )
+                .await;
+                let Some(raw) =
+                    tracker.observe_render(rendered, std::slice::from_ref(href), true)?
+                else {
+                    tracker.rendered_any = prev_rendered;
+                    continue 'scene;
+                };
+                if raw.len() != nb_expected * total_px * 8 {
+                    tracker.rendered_any = prev_rendered;
+                    continue 'scene;
+                }
+                if cogs.len() == 1 {
+                    single_bytes = Some(raw);
+                } else {
+                    scene_bytes.extend_from_slice(&raw);
+                }
+            }
+            let absent = crate::mosaic::fold::scene_absent_f64(spec.nodata, &cogs[cogs.len() - 1]);
+            let payload = single_bytes.as_deref().unwrap_or(&scene_bytes);
+            if acc.push(payload, absent, scene_integer)?.record(&mut used_assets, w_idx, label) {
+                break;
+            }
+        }
+
+        tracker.finish_temporal_window(w_idx, &mut failed_assets)?;
+        let selected = acc.finish();
+        retained += selected.as_ref().map_or(0, |s| s.values.len() as u64 * 8);
+        lease.shrink_to(retained);
+        per_window.push(selected);
+    }
+
+    if per_window.iter().any(Option::is_some) {
+        let outputs = expression_parts(spec.expr_raw).count().max(1);
+        let output_bytes = cogzilla_raster::checked_working_bytes(&[outputs, total_px, 4])
+            .and_then(|bytes| retained.checked_add(bytes))
+            .ok_or_else(|| ctx.working_mem.reject_too_large(u64::MAX))?;
+        lease.try_grow_to(output_bytes)?;
+    }
+
+    let (selected, expr_descs) = eval_temporal_window_planes(
+        per_window,
+        total_px,
+        spec.expr_raw,
+        spec.asset_names,
+        spec.empty_err,
+    )?;
+
+    Ok(TemporalComposite {
+        selected,
+        used_assets,
+        failed_assets,
+        expr_descs,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -505,104 +707,48 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
     validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
     check_windows_availability(window_urls, &referenced_epochs, mode, empty_err)?;
 
-    let out_w = out_w.clamp(1, 4096);
-    let out_h = out_h.clamp(1, 4096);
-    let total_px = (out_w as usize).saturating_mul(out_h as usize);
-    let n_epochs = windows.len().max(1);
-    let per_window_budget = opts.max_median_buffer_bytes / n_epochs;
-    let limits = WindowByteLimits { working: per_window_budget, held: per_window_budget };
-
-    let mut per_window: Vec<Option<Selected<f64>>> = Vec::with_capacity(n_epochs);
-    let mut used_assets = Vec::new();
-    let mut failed_assets = Vec::new();
-
-    for (w_idx, win) in windows.iter().enumerate() {
-        let urls = &window_urls[w_idx][..window_urls[w_idx].len().min(64)];
-        let mut acc = RasterWindowAcc::new(win.selection, opts.quality_expr, total_px, limits);
-        let mut tracker = SceneErrorTracker::default();
-
-        for (scene_i, u) in urls.iter().enumerate() {
-            if scene_i > 0 {
-                tokio::task::consume_budget().await;
-            }
-            let scene = std::slice::from_ref(u);
-            let cog = match ctx
-                .open_cog(u)
-                .await
-                .map(|c| ctx.store.with_nodata(&c, opts.nodata))
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    tracker.record_open_error(scene, e, true, false)?;
-                    continue;
-                }
-            };
-            let cogs = [cog];
-            let full = cogs[0].index.full_res();
-            let mut scene_bands = if opts.bidx.is_empty() {
-                RenderStyle::MultiBand {
-                    bands_1based: crate::zonal_native::select_default_bands(full, None),
-                }
-            } else {
-                for &b in opts.bidx {
-                    if b == 0 || b > full.samples_per_pixel {
-                        return Err(TilerError::band_out_of_range(
-                            usize::from(b),
-                            usize::from(full.samples_per_pixel),
-                        ));
-                    }
-                }
-                RenderStyle::MultiBand {
-                    bands_1based: opts.bidx.to_vec(),
-                }
-            };
-            if opts.unscale {
-                apply_unscale_for_cog(&mut scene_bands, &cogs);
-            }
-            let resample = resolve_resample_for_cog(&cogs[0]);
-            let rendered = render_crs_bbox_style_with_ortho(
-                ctx,
-                &cogs,
-                bbox,
-                dst_crs,
-                out_w,
-                out_h,
-                poly_mask,
-                &scene_bands,
-                resample,
-                OutputFormat::RawF64,
-                opts.nodata,
-                None,
-                None,
-                true,
-                opts.unscale,
-                &OrthoOptions::default(),
-            )
-            .await;
-            let Some(raw) = tracker.observe_render(rendered, scene, true)? else {
-                continue;
-            };
-            let integer =
-                crate::plan::dims::reads_whole_numbers(opts.unscale, &scene_bands, full.sample_type);
-            let absent = crate::mosaic::fold::scene_absent_f64(opts.nodata, &cogs[0]);
-            if acc.push(&raw, absent, integer)?.record(&mut used_assets, w_idx, u) {
-                break;
-            }
-        }
-
-        tracker.finish_temporal_window(w_idx, &mut failed_assets)?;
-        per_window.push(acc.finish());
-    }
-
-    let (selected, expr_descs) =
-        eval_temporal_window_planes(per_window, total_px, opts.expr_raw, None, empty_err)?;
-
-    Ok(TemporalComposite {
-        selected,
-        used_assets,
-        failed_assets,
-        expr_descs,
-    })
+    let per_window_budget = opts.max_median_buffer_bytes / windows.len().max(1);
+    let limits = WindowByteLimits {
+        working: if !ctx.working_mem_configured { per_window_budget } else { usize::MAX },
+        held: per_window_budget,
+    };
+    let core_windows: Vec<TemporalRasterWindow<'_>> = windows
+        .iter()
+        .zip(window_urls)
+        .map(|(win, urls)| TemporalRasterWindow {
+            selection: win.selection,
+            scenes: urls
+                .iter()
+                .take(64)
+                .map(|u| (u.as_str(), std::slice::from_ref(u)))
+                .collect(),
+        })
+        .collect();
+    let spec = TemporalRasterSpec {
+        expr_raw: opts.expr_raw,
+        quality_expr: opts.quality_expr,
+        bidx: opts.bidx,
+        assets: None,
+        asset_names: None,
+        nodata: opts.nodata,
+        unscale: opts.unscale,
+        bbox,
+        dst_crs,
+        out_w,
+        out_h,
+        poly_mask,
+        limits,
+        empty_err,
+    };
+    composite_temporal_raster_core(
+        ctx,
+        &core_windows,
+        &spec,
+        resolve_resample_for_cog,
+        apply_unscale_for_cog,
+        |style, st| crate::plan::dims::reads_whole_numbers(opts.unscale, style, st),
+    )
+    .await
 }
 
 /// Compute polygon zonal statistics for a multi-window temporal mosaic, returning

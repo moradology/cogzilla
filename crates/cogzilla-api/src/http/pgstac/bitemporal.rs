@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_tiler::deps::catalog::catalog::DatetimeRange;
-use cogzilla_tiler::deps::kernel::pixel_selection::{Selected, Selection};
+use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_tiler::deps::kernel::OutputFormat;
 use crate::pgstac_http::mosaic_meta::{
     build_statistics_feature, collect_window_hrefs,
@@ -155,7 +155,7 @@ async fn composite_pg_windows_raster(
     rw: &ResolvedWindows,
     per_win_items: &[Arc<Vec<MosaicItem>>],
     grid: &PgWindowRasterGrid<'_>,
-) -> Result<(Selected, Vec<String>, Vec<String>), EngineError> {
+) -> Result<cogzilla_tiler::mosaic::bitemporal::TemporalComposite, EngineError> {
     let PgWindowRasterGrid { bbox, dst_crs, dst_epsg, out_w, out_h, poly_mask } = *grid;
     let per_win_cap = per_window_scene_cap(MAX_SCENES_PER_TILE, rw.plans.len());
     let windows = build_window_scenes(&rw.plans, per_win_items, &rw.asset_names, per_win_cap, true)?;
@@ -267,11 +267,12 @@ async fn handle_temporal_tile(
         let mut pq_fmt = pq_c.clone();
         pq_fmt.expr_raw = None;
         let (treq, ct) = build_tile_request(Some(&engine), &pq_fmt, &TileRequestParams { tile: TileCoord { z: tg.z, x: tg.x, y: tg.y }, scale_opt: scale, ext_opt: (!ext.is_empty()).then_some(ext), default_bands: 1, sample_type: SampleType::Float32 }, false, None)?;
-        let (selected, used, _) = composite_pg_windows_raster(&engine, &pq_c, &rw, &per_win, &PgWindowRasterGrid { bbox: tg.buf_bbox, dst_crs: &tg.dst_crs, dst_epsg: tms_def.epsg, out_w: dim, out_h: dim, poly_mask: None }).await?;
+        let comp = composite_pg_windows_raster(&engine, &pq_c, &rw, &per_win, &PgWindowRasterGrid { bbox: tg.buf_bbox, dst_crs: &tg.dst_crs, dst_epsg: tms_def.epsg, out_w: dim, out_h: dim, poly_mask: None }).await?;
         let mut extra_headers = TileHeaders::new();
-        extra_headers.push_assets(&used);
+        extra_headers.push_assets(&comp.used_assets);
+        extra_headers.push_failed_assets(&comp.failed_assets);
         let fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { treq.format };
-        let (bytes, out_ct) = encode_temporal_selected_output(selected, &TemporalOutputSpec { out_w: dim, out_h: dim, bbox: tg.buf_bbox, epsg: tms_def.epsg, fmt, ct, auto_fmt }, &pq_c)?;
+        let (bytes, out_ct) = encode_temporal_selected_output(comp.selected, &TemporalOutputSpec { out_w: dim, out_h: dim, bbox: tg.buf_bbox, epsg: tms_def.epsg, fmt, ct, auto_fmt }, &pq_c)?;
         Ok((bytes, out_ct, extra_headers))
     }).await;
 
@@ -336,16 +337,19 @@ async fn handle_temporal_part(
         let (dw, dh) = aspect_preserving_dims(out_bbox, pq.max_size);
         resolve_query_dims(dw, dh, pq.width, pq.height)
     }).await;
-    let (selected, used, _) = composite_pg_windows_raster(ctx.engine, &pq, &rw, &per_win, &PgWindowRasterGrid { bbox: out_bbox, dst_crs: &dst_crs, dst_epsg, out_w, out_h, poly_mask: mask_opt.as_ref() }).await.map_err(|e| engine_error(&e))?;
+    let comp = composite_pg_windows_raster(ctx.engine, &pq, &rw, &per_win, &PgWindowRasterGrid { bbox: out_bbox, dst_crs: &dst_crs, dst_epsg, out_w, out_h, poly_mask: mask_opt.as_ref() }).await.map_err(|e| engine_error(&e))?;
     let eff_fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { fmt };
-    let (bytes, ct) = encode_temporal_selected_output(selected, &TemporalOutputSpec { out_w, out_h, bbox: out_bbox, epsg: dst_epsg, fmt: eff_fmt, ct, auto_fmt: false }, &pq).map_err(|e| engine_error(&e))?;
+    let (bytes, ct) = encode_temporal_selected_output(comp.selected, &TemporalOutputSpec { out_w, out_h, bbox: out_bbox, epsg: dst_epsg, fmt: eff_fmt, ct, auto_fmt: false }, &pq).map_err(|e| engine_error(&e))?;
     let mut resp = placed_as(
         crate::http::request_helpers::plain_resp(StatusCode::OK, bytes, ct),
         out_bbox,
         dst_epsg,
         query_value(pairs, "dst_crs").or_else(|| query_value(pairs, "coord_crs")),
     );
-    attach_x_assets(&mut resp, &used);
+    attach_x_assets(&mut resp, &comp.used_assets);
+    if !comp.failed_assets.is_empty() {
+        crate::tile_cache::attach_failed_assets(&mut resp, &comp.failed_assets);
+    }
     Ok(resp)
 }
 
@@ -370,13 +374,13 @@ async fn handle_temporal_stats(
         let per_win = query_window_items(pg, &rw, &feature["geometry"], rw.query.limits, part_grid(size, wgs_b), rw.query.lookup).await?;
         let (dw, dh) = aspect_preserving_dims(wgs_b, pq.max_size);
         let (out_w, out_h) = resolve_query_dims(dw, dh, pq.width, pq.height);
-        let (selected, used, expr_descs) = composite_pg_windows_raster(
+        let comp = composite_pg_windows_raster(
             ctx.engine, &pq, &rw, &per_win,
             &PgWindowRasterGrid { bbox: wgs_b, dst_crs: &CrsModel::Geographic, dst_epsg: 4326, out_w, out_h, poly_mask: None },
         ).await.map_err(|e| engine_error(&e))?;
-        let stats = compute_temporal_feature_stats(&selected, &expr_descs, out_w, out_h, wgs_b, &mask, &stats_opts)
+        let stats = compute_temporal_feature_stats(&comp.selected, &comp.expr_descs, out_w, out_h, wgs_b, &mask, &stats_opts)
             .map_err(|e| engine_error(&e))?;
-        out.push(build_statistics_feature(feature, posted.get(nth), stats, Some(used), false));
+        out.push(build_statistics_feature(feature, posted.get(nth), stats, Some(comp.used_assets), false));
     }
     Ok(super::stats::geojson_stats_resp(out, single))
 }
