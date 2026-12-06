@@ -905,44 +905,23 @@ fn parse_cf_geostationary_sweep(
     attrs: &BTreeMap<String, Value>,
     crs_label: &str,
 ) -> Result<Option<SweepAxis>, ZarrError> {
-    let from_sweep = match attrs.get("sweep_angle_axis") {
-        None | Some(Value::Null) => None,
+    let parse_axis = |attr: &str, x_means: SweepAxis, y_means: SweepAxis| match attrs.get(attr) {
+        None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-            "x" => Some(SweepAxis::X),
-            "y" => Some(SweepAxis::Y),
-            other => {
-                return Err(ZarrError::UnsupportedCrs {
-                    crs: crs_label.to_string(),
-                    detail: format!("unsupported geostationary sweep_angle_axis {other:?}"),
-                });
-            }
-        },
-        Some(other) => {
-            return Err(ZarrError::UnsupportedCrs {
+            "x" => Ok(Some(x_means)),
+            "y" => Ok(Some(y_means)),
+            other => Err(ZarrError::UnsupportedCrs {
                 crs: crs_label.to_string(),
-                detail: format!("invalid geostationary sweep_angle_axis {other}"),
-            });
-        }
-    };
-    let from_fixed = match attrs.get("fixed_angle_axis") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(f)) => match f.trim().to_ascii_lowercase().as_str() {
-            "y" => Some(SweepAxis::X),
-            "x" => Some(SweepAxis::Y),
-            other => {
-                return Err(ZarrError::UnsupportedCrs {
-                    crs: crs_label.to_string(),
-                    detail: format!("unsupported geostationary fixed_angle_axis {other:?}"),
-                });
-            }
+                detail: format!("unsupported geostationary {attr} {other:?}"),
+            }),
         },
-        Some(other) => {
-            return Err(ZarrError::UnsupportedCrs {
-                crs: crs_label.to_string(),
-                detail: format!("invalid geostationary fixed_angle_axis {other}"),
-            });
-        }
+        Some(other) => Err(ZarrError::UnsupportedCrs {
+            crs: crs_label.to_string(),
+            detail: format!("invalid geostationary {attr} {other}"),
+        }),
     };
+    let from_sweep = parse_axis("sweep_angle_axis", SweepAxis::X, SweepAxis::Y)?;
+    let from_fixed = parse_axis("fixed_angle_axis", SweepAxis::Y, SweepAxis::X)?;
     if let (Some(s), Some(f)) = (from_sweep, from_fixed)
         && s != f
     {
