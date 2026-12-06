@@ -732,42 +732,21 @@ impl GpuCompletionPoller {
         health: &GpuHealth,
     ) -> Result<(), MapWaitError> {
         let deadline = Instant::now() + timeout;
+        health.check().map_err(MapWaitError::DeviceLost)?;
         loop {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(WAIT_HEALTH_SLICE);
+            let outcome = rx.recv_timeout(wait);
+            // Teardown racing with completion must win before accessing the mapped range.
             health.check().map_err(MapWaitError::DeviceLost)?;
-            match rx.try_recv() {
-                Ok(Ok(())) => {
-                    health.check().map_err(MapWaitError::DeviceLost)?;
-                    return Ok(());
-                }
-                Ok(Err(e)) => {
-                    health.check().map_err(MapWaitError::DeviceLost)?;
-                    return Err(MapWaitError::Map(e));
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    health.check().map_err(MapWaitError::DeviceLost)?;
-                    return Err(MapWaitError::CallbackDropped);
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(MapWaitError::Timeout(timeout));
-            }
-            let wait = (deadline - now).min(WAIT_HEALTH_SLICE);
-            match rx.recv_timeout(wait) {
-                Ok(Ok(())) => {
-                    // Recheck health after wake so explicit device teardown racing with
-                    // map completion cannot reach `get_mapped_range()` on a destroyed buffer.
-                    health.check().map_err(MapWaitError::DeviceLost)?;
-                    return Ok(());
-                }
-                Ok(Err(e)) => {
-                    health.check().map_err(MapWaitError::DeviceLost)?;
-                    return Err(MapWaitError::Map(e));
-                }
+            match outcome {
+                Ok(result) => return result.map_err(MapWaitError::Map),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    health.check().map_err(MapWaitError::DeviceLost)?;
                     return Err(MapWaitError::CallbackDropped);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if wait == Duration::ZERO => {
+                    return Err(MapWaitError::Timeout(timeout));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
             }
