@@ -703,6 +703,7 @@ mod tests {
             resample: ResampleMode::Nearest,
             footprint_sx: 1.0,
             footprint_sy: 1.0,
+            oblique: None,
             widen_kernel: false,
             native_dem_dxy: None,
             dlx: 1.0,

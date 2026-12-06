@@ -294,12 +294,22 @@ pub fn engine_gathers_too_little(crs: &CrsModel, cog: &OpenedCog, resample: Resa
 pub fn warped_resolution_crs(crs: &CrsModel, cog: &OpenedCog, dst_crs: &CrsModel) -> Option<f64> {
     let full = cog.index.full_res();
     let (w, h) = (f64::from(full.width), f64::from(full.height));
-    let corner = |col: f64, row: f64| {
-        let (x, y) = full.pixel_to_crs.forward(col, row);
-        let (lon, lat) = crs.to_lonlat_deg(x, y);
-        dst_crs.from_lonlat_deg(lon, lat)
+    let lonlat = |fraction: f64| {
+        let (x, y) = full.pixel_to_crs_pt(fraction * w, fraction * h);
+        crs.to_lonlat_deg(x, y)
     };
-    let (ul, lr) = (corner(0.0, 0.0), corner(w, h));
+    let (lon0, lat0) = lonlat(0.0);
+    let (mut lon1, lat1) = lonlat(1.0);
+    if dst_crs.is_wgs84_degrees() || dst_crs.is_web_mercator() {
+        // Intermediate points distinguish a full revolution from zero displacement.
+        let mut prev = lon0;
+        for fraction in [0.25, 0.5, 0.75] {
+            prev = cogzilla_proj::unwrap_lon_near(lonlat(fraction).0, prev);
+        }
+        lon1 = cogzilla_proj::unwrap_lon_near(lon1, prev);
+    }
+    let ul = dst_crs.from_lonlat_deg(lon0, lat0);
+    let lr = dst_crs.from_lonlat_deg(lon1, lat1);
     let res = (lr.0 - ul.0).hypot(lr.1 - ul.1) / w.hypot(h);
     (res.is_finite() && res > 0.0).then_some(res)
 }
@@ -600,6 +610,21 @@ pub fn posted_geojson_3857_to_4326(body: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagonal_resolution_keeps_dateline_and_full_world_spans() {
+        use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+        for (width, west) in [(2, 179.), (360, -180.)] {
+            let bbox = [west, -1., west + f64::from(width), 1.];
+            let ifd = IfdMetaBuilder::new(width, 2).bbox(bbox).build();
+            let cog =
+                OpenedCog::from_index(1, "mem://dateline", CogIndexBuilder::from_ifd(ifd).epsg(4326).build());
+            let res = warped_resolution(&CrsModel::Geographic, &cog, false).unwrap();
+            assert!((res - 1.).abs() < 1e-12);
+            let size = PartSize::Query { width: None, height: None, max_size: None };
+            assert_eq!(part_dims(size, bbox, res), (u64::from(width), 2));
+        }
+    }
 
     #[test]
     fn f64_warp_math_preserves_uint32_int32_float64_precision_1281() {

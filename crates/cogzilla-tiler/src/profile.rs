@@ -305,119 +305,12 @@ pub fn discretize_geodesic_profile(
     })
 }
 
-struct NativeCellSubSegment {
-    ax: f64,
-    ay: f64,
-    bx: f64,
-    by: f64,
-    len_m: f64,
-}
-
 struct ActiveNativeCellRun {
+    interior_m: f64,
     col: i64,
     row: i64,
     start_m: f64,
-    total_len_m: f64,
-    sub_segs: Vec<NativeCellSubSegment>,
-}
-
-impl ActiveNativeCellRun {
-    fn midpoint(&self) -> (f64, f64, f64) {
-        let d_mid = self.start_m + 0.5 * self.total_len_m;
-        let fallback_pt = self
-            .sub_segs
-            .last()
-            .map_or((self.col as f64 + 0.5, self.row as f64 + 0.5), |s| {
-                (s.bx, s.by)
-            });
-        let (mut mx, mut my) = if self.sub_segs.len() == 1 {
-            let s = &self.sub_segs[0];
-            (0.5 * (s.ax + s.bx), 0.5 * (s.ay + s.by))
-        } else if self.total_len_m > 0.0 {
-            let half_m = 0.5 * self.total_len_m;
-            let mut acc = 0.0;
-            let mut chosen = fallback_pt;
-            for s in &self.sub_segs {
-                if acc + s.len_m >= half_m {
-                    let u = if s.len_m > 0.0 {
-                        ((half_m - acc) / s.len_m).clamp(0.0, 1.0)
-                    } else {
-                        0.5
-                    };
-                    chosen = (s.ax + u * (s.bx - s.ax), s.ay + u * (s.by - s.ay));
-                    break;
-                }
-                acc += s.len_m;
-            }
-            chosen
-        } else {
-            let total_px: f64 = self
-                .sub_segs
-                .iter()
-                .map(|s| (s.bx - s.ax).hypot(s.by - s.ay))
-                .sum();
-            let half_px = 0.5 * total_px;
-            let mut acc_px = 0.0;
-            let mut chosen = fallback_pt;
-            for s in &self.sub_segs {
-                let px_len = (s.bx - s.ax).hypot(s.by - s.ay);
-                if acc_px + px_len >= half_px {
-                    let u = if px_len > 0.0 {
-                        ((half_px - acc_px) / px_len).clamp(0.0, 1.0)
-                    } else {
-                        0.5
-                    };
-                    chosen = (s.ax + u * (s.bx - s.ax), s.ay + u * (s.by - s.ay));
-                    break;
-                }
-                acc_px += px_len;
-            }
-            chosen
-        };
-
-        // Keep representative pixel coordinates inside [col, col + 1) x [row, row + 1)
-        // even if a path bounces off a cell boundary at its midpoint.
-        let c_lo = self.col as f64;
-        let c_hi = (self.col + 1) as f64;
-        if mx < c_lo {
-            mx = c_lo + 1e-9;
-        } else if mx >= c_hi {
-            mx = c_hi - 1e-9;
-        }
-        let r_lo = self.row as f64;
-        let r_hi = (self.row + 1) as f64;
-        if my < r_lo {
-            my = r_lo + 1e-9;
-        } else if my >= r_hi {
-            my = r_hi - 1e-9;
-        }
-
-        (mx, my, d_mid)
-    }
-    fn flush_into(
-        self,
-        crs: &CrsModel,
-        p2c: &Affine2D,
-        max_output_samples: usize,
-        distances_m: &mut Vec<f64>,
-        lonlat_pts: &mut Vec<(f64, f64)>,
-    ) -> Result<(), TilerError> {
-        if lonlat_pts.len() >= max_output_samples {
-            return Err(TilerError::BadRequest(format!(
-                "mode=native transect intersects > {max_output_samples} native cells; shorten transect or specify samples=/step_m="
-            )));
-        }
-        let (mx, my, d_mid) = self.midpoint();
-        let (sx, sy) = p2c.forward(mx, my);
-        let (plon, plat) = crs.to_lonlat_deg(sx, sy);
-        if let Some(nlon) = normalize_geographic_lon(plon)
-            && plat.is_finite()
-        {
-            distances_m.push(d_mid);
-            lonlat_pts.push((nlon, plat));
-        }
-        Ok(())
-    }
+    end_m: f64,
 }
 
 /// Discretize polyline parts strictly along intersected native pixel cells (`mode=native`).
@@ -441,6 +334,8 @@ pub fn discretize_native_profile(
         0.0
     };
     let is_geo_wrapped = crs.is_wgs84_degrees();
+    let periodic_cols =
+        is_geo_wrapped && p2c.d == 0.0 && (p2c.a.abs() * f64::from(img_w) - 360.0).abs() < 1e-8;
 
     let mut total_length_m = 0.0;
     let mut distances_m = Vec::new();
@@ -452,174 +347,163 @@ pub fn discretize_native_profile(
     let w_i = img_w as i64;
     let h_i = img_h as i64;
 
+    let to_pixel = |lon, lat, ref_lon| {
+        let lon = if is_geo_wrapped { unwrap_lon_near(lon, ref_lon) } else { lon };
+        let (sx, sy) = crs.from_lonlat_deg(lon, lat);
+        let (x, y) = p2c_inv.forward(sx, sy);
+        [x, y]
+    };
+    let cell_of = |[x, y]: [f64; 2]| {
+        let col = x.floor() as i64;
+        (if periodic_cols { col.rem_euclid(w_i) } else { col }, y.floor() as i64)
+    };
+    let cell_at = |lon, lat| cell_of(to_pixel(lon, lat, ref_lon));
+
     for part in parts_lonlat {
         if is_multi {
             part_breaks.push(lonlat_pts.len());
         }
         let mut active_run: Option<ActiveNativeCellRun> = None;
-        for seg in part.windows(2) {
-            let (lon0, lat0) = seg[0];
-            let (lon1, lat1) = seg[1];
-            let inv = geodesic_inverse(lon0, lat0, lon1, lat1);
-            let seg_len = if inv.distance_m.is_finite() {
-                inv.distance_m.max(0.0)
-            } else {
-                0.0
+        let geom = build_part_geom(part);
+        let part_offset = total_length_m;
+        let mut flush = |run: ActiveNativeCellRun| -> Result<(), TilerError> {
+            if lonlat_pts.len() >= max_output_samples {
+                return Err(TilerError::BadRequest(format!(
+                    "mode=native transect intersects > {max_output_samples} native cells; shorten transect or specify samples=/step_m="
+                )));
+            }
+            let mut mid = 0.5 * (run.start_m + run.end_m);
+            let (mut lon, mut lat) = sample_part_at_dist(&geom, mid);
+            // A transect can touch the next cell at its midpoint and immediately double back.
+            if cell_at(lon, lat) != (run.col, run.row) {
+                mid = run.interior_m;
+                (lon, lat) = sample_part_at_dist(&geom, mid);
+            }
+            if let Some(lon) = normalize_geographic_lon(lon) {
+                distances_m.push(part_offset + mid);
+                lonlat_pts.push((lon, lat));
+            }
+            Ok(())
+        };
+        for (seg, info) in part.windows(2).zip(&geom.segs) {
+            let ref_lon = unwrap_lon_near(seg[0].0, ref_lon);
+            let at = |t: f64| {
+                let pt = geodesic_direct(info.lon1, info.lat1, info.azi1_deg, t * info.len_m);
+                to_pixel(pt.lon_deg, pt.lat_deg, ref_lon)
             };
-
-            let u_lon0 = if is_geo_wrapped {
-                unwrap_lon_near(lon0, ref_lon)
-            } else {
-                lon0
+            let cap_error = || {
+                TilerError::BadRequest(format!(
+                    "mode=native transect exceeds candidate-cell cap ({max_candidate_cells} for limit {max_output_samples}); shorten transect or specify samples=/step_m="
+                ))
             };
-            let u_lon1 = if is_geo_wrapped {
-                unwrap_lon_near(lon1, u_lon0)
-            } else {
-                lon1
-            };
-
-            let (sx0, sy0) = crs.from_lonlat_deg(u_lon0, lat0);
-            let (sx1, sy1) = crs.from_lonlat_deg(u_lon1, lat1);
-            let (x0, y0) = p2c_inv.forward(sx0, sy0);
-            let (x1, y1) = p2c_inv.forward(sx1, sy1);
-
-            if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
-                let dx = x1 - x0;
-                let dy = y1 - y0;
-                if dx.hypot(dy) > 1e-12 {
-                    t_breaks.clear();
-                    t_breaks.push(0.0);
-                    t_breaks.push(1.0);
-                    let remaining = max_candidate_cells.saturating_sub(candidate_cells) as u128;
-                    if dx != 0.0 {
-                        let lo = (x0.min(x1).floor() as i64).max(0);
-                        let hi = (x0.max(x1).ceil() as i64).min(w_i);
-                        if lo <= hi {
-                            if ((hi - lo) as u128) > remaining.saturating_add(2) {
-                                return Err(TilerError::BadRequest(format!(
-                                    "mode=native transect exceeds candidate-cell cap ({max_candidate_cells} for limit {max_output_samples}); shorten transect or specify samples=/step_m="
-                                )));
-                            }
-                            for col in lo..=hi {
-                                let t = (col as f64 - x0) / dx;
-                                if t > 0.0 && t < 1.0 {
-                                    t_breaks.push(t);
-                                }
-                            }
-                        }
+            let mut pieces = vec![(
+                0.0,
+                to_pixel(seg[0].0, seg[0].1, ref_lon),
+                1.0,
+                to_pixel(seg[1].0, seg[1].1, ref_lon),
+            )];
+            while let Some((ta, a, tb, b)) = pieces.pop() {
+                let tm = 0.5 * (ta + tb);
+                let m = at(tm);
+                if a.iter().chain(&b).chain(&m).any(|v| !v.is_finite()) || info.len_m == 0.0 {
+                    candidate_cells += 1;
+                    if candidate_cells > max_candidate_cells {
+                        return Err(cap_error());
                     }
-                    if dy != 0.0 {
-                        let lo = (y0.min(y1).floor() as i64).max(0);
-                        let hi = (y0.max(y1).ceil() as i64).min(h_i);
-                        if lo <= hi {
-                            if ((hi - lo) as u128) > remaining.saturating_add(2) {
-                                return Err(TilerError::BadRequest(format!(
-                                    "mode=native transect exceeds candidate-cell cap ({max_candidate_cells} for limit {max_output_samples}); shorten transect or specify samples=/step_m="
-                                )));
-                            }
-                            for row in lo..=hi {
-                                let t = (row as f64 - y0) / dy;
-                                if t > 0.0 && t < 1.0 {
-                                    t_breaks.push(t);
-                                }
-                            }
-                        }
+                    if info.len_m > 0.0
+                        && let Some(run) = active_run.take()
+                    {
+                        flush(run)?;
                     }
-                    t_breaks.sort_unstable_by(|a, b| a.total_cmp(b));
-                    for k in 0..t_breaks.len().saturating_sub(1) {
-                        let ta = t_breaks[k];
-                        let tb = t_breaks[k + 1];
-                        if tb - ta <= 1e-12 {
+                    continue;
+                }
+                // A projected geodesic can turn back across a grid line between its endpoints.
+                if tb - ta > 1e-10
+                    && (0..2).any(|axis| {
+                        m[axis].floor() < a[axis].min(b[axis]).floor()
+                            || m[axis].floor() > a[axis].max(b[axis]).floor()
+                    })
+                {
+                    pieces.push((tm, m, tb, b));
+                    pieces.push((ta, a, tm, m));
+                    continue;
+                }
+                t_breaks.clear();
+                t_breaks.extend([ta, tb]);
+                for (axis, size) in [(0, w_i), (1, h_i)] {
+                    let mut lo = a[axis].min(b[axis]).floor() as i64;
+                    let mut hi = a[axis].max(b[axis]).ceil() as i64;
+                    if axis != 0 || !periodic_cols {
+                        lo = lo.max(0);
+                        hi = hi.min(size);
+                    }
+                    if i128::from(hi) - i128::from(lo)
+                        > max_candidate_cells.saturating_sub(candidate_cells) as i128 + 2
+                    {
+                        return Err(cap_error());
+                    }
+                    for edge in lo..=hi {
+                        let edge = edge as f64;
+                        if edge <= a[axis].min(b[axis]) || edge >= a[axis].max(b[axis]) {
                             continue;
                         }
-                        candidate_cells = candidate_cells.saturating_add(1);
-                        if candidate_cells > max_candidate_cells {
-                            return Err(TilerError::BadRequest(format!(
-                                "mode=native transect exceeds candidate-cell cap ({max_candidate_cells} for limit {max_output_samples}); shorten transect or specify samples=/step_m="
-                            )));
-                        }
-                        let t_mid = 0.5 * (ta + tb);
-                        let mx = x0 + t_mid * dx;
-                        let my = y0 + t_mid * dy;
-                        let c = mx.floor() as i64;
-                        let r = my.floor() as i64;
-                        if c >= 0 && c < w_i && r >= 0 && r < h_i {
-                            let sub_seg = NativeCellSubSegment {
-                                ax: x0 + ta * dx,
-                                ay: y0 + ta * dy,
-                                bx: x0 + tb * dx,
-                                by: y0 + tb * dy,
-                                len_m: (tb - ta) * seg_len,
-                            };
-                            if let Some(run) = active_run.as_mut()
-                                && run.col == c
-                                && run.row == r
-                            {
-                                run.total_len_m += sub_seg.len_m;
-                                run.sub_segs.push(sub_seg);
-                            } else {
-                                if let Some(run) = active_run.take() {
-                                    run.flush_into(
-                                        crs,
-                                        p2c,
-                                        max_output_samples,
-                                        &mut distances_m,
-                                        &mut lonlat_pts,
-                                    )?;
-                                }
-                                active_run = Some(ActiveNativeCellRun {
-                                    col: c,
-                                    row: r,
-                                    start_m: total_length_m + ta * seg_len,
-                                    total_len_m: sub_seg.len_m,
-                                    sub_segs: vec![sub_seg],
-                                });
+                        let mut low = ta;
+                        let mut high = tb;
+                        let mut t = ta + (tb - ta) * ((edge - a[axis]) / (b[axis] - a[axis]));
+                        // Refine the chord estimate in geodesic distance. It is already exact on a linear axis.
+                        for _ in 0..42 {
+                            let delta = at(t)[axis] - edge;
+                            if delta.abs() < 1e-9 {
+                                break;
                             }
-                        } else if let Some(run) = active_run.take() {
-                            run.flush_into(
-                                crs,
-                                p2c,
-                                max_output_samples,
-                                &mut distances_m,
-                                &mut lonlat_pts,
-                            )?;
+                            if (delta < 0.0) == (b[axis] > a[axis]) {
+                                low = t;
+                            } else {
+                                high = t;
+                            }
+                            t = 0.5 * (low + high);
                         }
+                        t_breaks.push(t);
                     }
-                } else {
-                    candidate_cells = candidate_cells.saturating_add(1);
+                }
+                t_breaks.sort_unstable_by(f64::total_cmp);
+                for pair in t_breaks.windows(2) {
+                    let (start, end) = (pair[0], pair[1]);
+                    if end - start <= 1e-12 {
+                        continue;
+                    }
+                    candidate_cells += 1;
                     if candidate_cells > max_candidate_cells {
-                        return Err(TilerError::BadRequest(format!(
-                            "mode=native transect exceeds candidate-cell cap ({max_candidate_cells} for limit {max_output_samples}); shorten transect or specify samples=/step_m="
-                        )));
+                        return Err(cap_error());
                     }
-                }
-            } else {
-                if let Some(run) = active_run.take() {
-                    run.flush_into(
-                        crs,
-                        p2c,
-                        max_output_samples,
-                        &mut distances_m,
-                        &mut lonlat_pts,
-                    )?;
-                }
-                candidate_cells = candidate_cells.saturating_add(1);
-                if candidate_cells > max_candidate_cells {
-                    return Err(TilerError::BadRequest(format!(
-                        "mode=native transect exceeds candidate-cell cap ({max_candidate_cells} for limit {max_output_samples}); shorten transect or specify samples=/step_m="
-                    )));
+                    let mid = 0.5 * (start + end);
+                    let (col, row) = cell_of(at(mid));
+                    let end_m = info.cum_start + end * info.len_m;
+                    if let Some(run) = &mut active_run
+                        && run.col == col
+                        && run.row == row
+                    {
+                        run.end_m = end_m;
+                        continue;
+                    }
+                    if let Some(run) = active_run.take() {
+                        flush(run)?;
+                    }
+                    if (0..w_i).contains(&col) && (0..h_i).contains(&row) {
+                        active_run = Some(ActiveNativeCellRun {
+                            col,
+                            row,
+                            start_m: info.cum_start + start * info.len_m,
+                            end_m,
+                            interior_m: info.cum_start + mid * info.len_m,
+                        });
+                    }
                 }
             }
-            total_length_m += seg_len;
+            total_length_m += info.len_m;
         }
         if let Some(run) = active_run.take() {
-            run.flush_into(
-                crs,
-                p2c,
-                max_output_samples,
-                &mut distances_m,
-                &mut lonlat_pts,
-            )?;
+            flush(run)?;
         }
     }
 
@@ -1013,11 +897,71 @@ mod tests {
     }
 
     #[test]
+    fn native_midpoint_tracks_ellipsoidal_distance_in_projected_cell() {
+        let grid = Affine2D { a: 20e6, b: 0., c: -1e6, d: 0., e: -20e6, f: 18e6 };
+        let p = discretize_native_profile(
+            &[vec![(0., 0.), (0., 80.)]],
+            false,
+            &CrsModel::Epsg3857,
+            &grid,
+            1,
+            1,
+            4,
+        )
+        .unwrap();
+        assert_eq!(p.lonlat_pts.len(), 1);
+        let (lon, lat) = p.lonlat_pts[0];
+        assert!((lat - 40.117448).abs() < 1e-6);
+        assert!((geodesic_inverse(0., 0., lon, lat).distance_m - p.distances_m[0]).abs() < 1e-5);
+        let grid = Affine2D { e: -4e6, f: 16e6, ..grid };
+        let p = discretize_native_profile(
+            &[vec![(0., 0.), (0., 80.)]],
+            false,
+            &CrsModel::Epsg3857,
+            &grid,
+            1,
+            4,
+            8,
+        )
+        .unwrap();
+        let rows: Vec<_> = p
+            .lonlat_pts
+            .iter()
+            .map(|&(lon, lat)| {
+                let (_, y) = CrsModel::Epsg3857.from_lonlat_deg(lon, lat);
+                ((grid.f - y) / -grid.e).floor() as i32
+            })
+            .collect();
+        assert_eq!(rows, [3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn native_periodic_grid_visits_both_sides_of_seam() {
+        let grid = Affine2D { a: 1., b: 0., c: -180., d: 0., e: -1., f: 0.5 };
+        for (start, end, columns) in [(179.5, -179.5, [359, 0]), (-179.5, 179.5, [0, 359])] {
+            let p = discretize_native_profile(
+                &[vec![(start, 0.), (end, 0.)]],
+                false,
+                &CrsModel::Geographic,
+                &grid,
+                360,
+                1,
+                4,
+            )
+            .unwrap();
+            assert_eq!(p.lonlat_pts.iter().map(|p| (p.0 + 180.).floor() as i32).collect::<Vec<_>>(), columns);
+            assert_eq!(p.distances_m.len(), 2);
+            assert!(p.distances_m[0] < p.distances_m[1]);
+        }
+    }
+
+    #[test]
     fn native_profile_merges_collinear_vertices_inside_cell_1242() {
-        let (crs, p2c, raster) = four_by_one_grid();
+        let (crs, mut p2c, raster) = four_by_one_grid();
+        p2c.f = 0.5; // Collinear geodesic segments on the equator.
 
         let base = discretize_native_profile(
-            &[vec![(0.2, 0.5), (2.8, 0.5)]],
+            &[vec![(0.2, 0.0), (2.8, 0.0)]],
             false,
             &crs,
             &p2c,
@@ -1033,7 +977,7 @@ mod tests {
 
         // Single intermediate collinear vertex inside cell 0.
         let with_one = discretize_native_profile(
-            &[vec![(0.2, 0.5), (0.6, 0.5), (2.8, 0.5)]],
+            &[vec![(0.2, 0.0), (0.6, 0.0), (2.8, 0.0)]],
             false,
             &crs,
             &p2c,
@@ -1066,11 +1010,11 @@ mod tests {
         // Multiple intermediate collinear vertices inside cell 0.
         let with_many = discretize_native_profile(
             &[vec![
-                (0.2, 0.5),
-                (0.4, 0.5),
-                (0.6, 0.5),
-                (0.8, 0.5),
-                (2.8, 0.5),
+                (0.2, 0.0),
+                (0.4, 0.0),
+                (0.6, 0.0),
+                (0.8, 0.0),
+                (2.8, 0.0),
             ]],
             false,
             &crs,
@@ -1094,7 +1038,7 @@ mod tests {
 
         // Vertex landing exactly on the cell 0 / cell 1 boundary.
         let on_boundary = discretize_native_profile(
-            &[vec![(0.2, 0.5), (1.0, 0.5), (2.8, 0.5)]],
+            &[vec![(0.2, 0.0), (1.0, 0.0), (2.8, 0.0)]],
             false,
             &crs,
             &p2c,
@@ -1135,6 +1079,18 @@ mod tests {
         assert!(uturn.distances_m[0] < uturn.distances_m[1]);
         assert!(uturn.distances_m[1] < uturn.distances_m[2]);
         assert!(uturn.distances_m[2] < uturn.length_m);
+
+        let touch = discretize_native_profile(
+            &[vec![(0.2, 0.5), (1.0, 0.5), (0.2, 0.5)]],
+            false,
+            &crs,
+            &p2c,
+            4,
+            1,
+            MAX_PROFILE_OUTPUT_SAMPLES,
+        )
+        .unwrap();
+        assert_eq!(sample_nearest_4x1(&p2c, &raster, &touch.lonlat_pts), vec![10]);
 
         // 2. Disconnected MultiLineString parts both touching cell 0: must NOT merge across parts.
         let multi = discretize_native_profile(

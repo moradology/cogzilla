@@ -291,9 +291,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     }
     let exact_f64_bands: Option<&[u16]> = if dst_affine.is_none()
         && !cogs.is_empty()
-        && (!unscale || (format == OutputFormat::RawF64 && cogs.len() == 1
-            && cogs[0].index.full_res().sample_type.needs_f64()
-            && matches!(bands, RenderStyle::MultiBand { .. })))
+        && (!unscale || format == OutputFormat::RawF64)
         && color_formula.is_none()
         && crate::output::select::supports_exact_f64_resample(resample)
         && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64)
@@ -303,6 +301,23 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         None
     };
 
+    let exact = exact_f64_bands.map(|b1| ExactF64RenderRequest {
+        bbox: *bbox,
+        dst_crs,
+        native_preview,
+        width,
+        height,
+        poly_mask,
+        bands_1based: b1,
+        resample,
+        nodata_override,
+        unscale,
+        out_kind: crate::exact_f64::exact_output_kind(cogs, b1),
+        return_mask,
+        as_raw_f64: format == OutputFormat::RawF64,
+        allow_empty: false,
+        ortho,
+    });
     // Early bounded bulk-export admission + working-memory reservation upfront before bulk tile
     // I/O and allocation (#1755, #1759).
     let (_bulk_export_permit, _work_lease) = if reserve_working_mem {
@@ -326,6 +341,21 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             widen_to_f64,
             mask_elem_bytes,
         )
+        .and_then(|bytes| {
+            if let Some(req) = &exact
+                && req.integer_planes()
+            {
+                let slots = cogzilla_raster::checked_working_bytes(&[
+                    width.clamp(1, 4096) as usize,
+                    height.clamp(1, 4096) as usize,
+                    req.bands_1based.len(),
+                    size_of::<Option<i64>>() - 8,
+                ])?;
+                bytes.checked_add(slots)
+            } else {
+                Some(bytes)
+            }
+        })
         .ok_or_else(|| {
             TilerError::Work(engine.working_mem.reject_too_large_at(
                 cogzilla_raster::WorkingMemorySite::BboxRender,
@@ -351,108 +381,21 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         (None, cogzilla_raster::WorkingMemoryLease::inert())
     };
 
-    if let Some(b1) = exact_f64_bands {
-        {
-            if cogs.len() == 1 {
-                let kind = cogs[0].index.full_res().sample_type;
-                return render_exact_f64_array_with_ortho(
-                    engine,
-                    &cogs[0],
-                    &ExactF64RenderRequest {
-                        bbox: *bbox,
-                        dst_crs,
-                        native_preview,
-                        width,
-                        height,
-                        poly_mask,
-                        bands_1based: b1,
-                        resample,
-                        nodata_override,
-                        unscale,
-                        out_kind: kind,
-                        return_mask,
-                        as_raw_f64: matches!(format, OutputFormat::RawF64),
-                        allow_empty: false,
-                        ortho,
-                    },
-                )
-                .await
-                .map(|b| {
-                    BboxRenderOutput::Bytes(b, ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted))
-                });
-            }
-            let w_us = width.clamp(1, 4096) as usize;
-            let h_us = height.clamp(1, 4096) as usize;
-            let n_px = w_us * h_us;
-            let mut vals = Vec::with_capacity(b1.len() * n_px);
-            let mut dtype_rule = crate::array_type::DtypeRule::empty();
-            for &band_1 in b1 {
-                let slot = crate::plan::stack::Band0::from_1based_slot(band_1, cogs.len() as u16)?
-                    .as_usize();
-                let cog = &cogs[slot];
-                let st = cog.index.full_res().sample_type;
-                dtype_rule.insert(st);
-                let plane_bytes = render_exact_f64_array_with_ortho(
-                    engine,
-                    cog,
-                    &ExactF64RenderRequest {
-                        bbox: *bbox,
-                        dst_crs,
-                        native_preview,
-                        width,
-                        height,
-                        poly_mask,
-                        bands_1based: &[1],
-                        resample,
-                        nodata_override,
-                        unscale,
-                        out_kind: st,
-                        return_mask,
-                        as_raw_f64: true,
-                        allow_empty: false,
-                        ortho,
-                    },
-                )
-                .await?;
-                crate::buffer::ChwShape::new(1, h_us, w_us)
-                    .validate_byte_len(8, plane_bytes.len())?;
-                for &chunk in plane_bytes.as_chunks::<8>().0 {
-                    vals.push(f64::from_le_bytes(chunk));
-                }
-            }
-            if format == OutputFormat::RawF64 {
-                return Ok(BboxRenderOutput::Bytes(
-                    crate::encode::f64_slice_to_le_bytes(&vals),
-                    ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
-                ));
-            }
-            let kind = dtype_rule.resolve().unwrap_or(cogzilla_raster::SampleType::Float64);
-            let absent = crate::output::select::npy_absent_fill(
-                unscale,
-                return_mask,
-                nodata_override
-                    .or(cogs[0].index.nodata_f64)
-                    .or_else(|| cogs[0].index.nodata.map(f64::from)),
-            );
-            let round = crate::array_type::ArrayRule::Data {
-                unscale,
-                resampled: resample != ResampleMode::Nearest,
-            }
-            .rounding(kind);
-            return Ok(BboxRenderOutput::Bytes(
-                cogzilla_kernel::encode_npy_typed_f64_with(
-                    &vals,
-                    b1.len(),
-                    h_us,
-                    w_us,
-                    kind,
-                    absent,
-                    return_mask,
-                    |v| round.map_or(v, |f| f(v)),
-                ),
-                ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted),
-            ));
-        }
+    if let Some(exact) = exact {
+        let b1 = exact.bands_1based;
+        let bytes = if cogs.len() == 1 {
+            render_exact_f64_array_with_ortho(engine, &cogs[0], &exact).await?
+        } else {
+            let slots = b1
+                .iter()
+                .map(|&band| {
+                    crate::plan::stack::Band0::from_1based_slot(band, cogs.len() as u16)
+                        .map(|slot| (slot.as_usize(), 1))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            crate::exact_f64::render_exact_stack(engine, cogs, &slots, exact, false).await?
+        };
+        return Ok(BboxRenderOutput::Bytes(bytes, ExecutionReceipt::fused_cpu(GpuDecision::NotAttempted)));
     }
     let bbox = *bbox;
     let w = width.clamp(1, 4096) as usize;
@@ -470,25 +413,17 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         None
     };
 
-    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) = if let Some(ref resolved) = rpc_ctx {
-        let crs = engine.get_or_build_crs(primary)?;
-        let dlx = (bbox[2] - bbox[0]) / (w as f64);
-        let dly = (bbox[3] - bbox[1]) / (h as f64);
-        let (target_rx, target_ry) = crate::ortho::target_deg_res_for_bbox(dst_crs, bbox, w, h);
-        let idx = crate::ortho::select_rpc_ifd(&primary.index, &resolved.model, target_rx, target_ry);
-        (crs, idx, dlx, dly, target_rx, target_ry)
-    } else {
-        super::geom::select_ifd_for_bbox_with_affine(
-            engine,
-            primary,
-            bbox,
-            dst_affine,
-            dst_crs,
-            native_preview,
-            w,
-            h,
-        )?
-    };
+    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) = super::geom::select_ifd_for_bbox_with_affine(
+        engine,
+        primary,
+        bbox,
+        dst_affine,
+        dst_crs,
+        native_preview,
+        w,
+        h,
+        rpc_ctx.as_ref(),
+    )?;
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))?;
     }
@@ -1279,6 +1214,221 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn uint64_value_selecting_reads_and_stacks_preserve_low_bit() {
+        use cogzilla_tiff::{
+            fixture::GeoTiffBuilder,
+            geotiff::{GeoTiffLayout, GeoTiffSample},
+        };
+        let exact = (1_u64 << 53) + 1;
+        let store = MemoryByteStore::new();
+        for (uri, value) in [("mem://wide", exact), ("mem://seven", 7)] {
+            store.insert(
+                uri,
+                GeoTiffBuilder::new(1, 1).build_raw(1, GeoTiffSample::U64, GeoTiffLayout::Chunky, |b| {
+                    b.extend(value.to_le_bytes())
+                }),
+            );
+        }
+        let ctx = TilerContext::new(store, 1024 * 1024);
+        let cogs = [ctx.open_cog("mem://wide").await.unwrap(), ctx.open_cog("mem://seven").await.unwrap()];
+        let multi = RenderStyle::MultiBand { bands_1based: vec![1, 2] };
+        let ortho = OrthoOptions::default();
+        let req =
+            default_req([0., 0., 1., 1.], &CrsModel::Geographic, 1, 1, &multi, OutputFormat::NpyF64, &ortho);
+        let payload = |npy: Bytes| {
+            assert!(npy_header_str(&npy).contains("<u8"));
+            let start = 10 + u16::from_le_bytes([npy[8], npy[9]]) as usize;
+            npy[start..].as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes).collect::<Vec<_>>()
+        };
+        for mode in [ResampleMode::Nearest, ResampleMode::Min, ResampleMode::Max] {
+            let req = BboxRenderRequest { resample: mode, ..req };
+            let single = single_style(1);
+            assert_eq!(
+                payload(
+                    render_same_grid_bbox_with_ortho(
+                        &ctx,
+                        &cogs[..1],
+                        &BboxRenderRequest { style: &single, ..req }
+                    )
+                    .await
+                    .unwrap()
+                ),
+                [exact]
+            );
+            let same = render_same_grid_bbox_with_ortho(&ctx, &cogs, &req).await.unwrap();
+            let mixed = crate::bbox::mixed_grid::render_mixed_grid_bbox_with_ortho(&ctx, &cogs, &req, None)
+                .await
+                .unwrap();
+            assert_eq!(payload(same), [exact, 7]);
+            assert_eq!(payload(mixed), [exact, 7]);
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_unscale_preserves_uint32_in_raw_f64() {
+        let store = MemoryByteStore::new();
+        store.insert(
+            "mem://u32",
+            cogzilla_tiff::fixture::GeoTiffBuilder::new(1, 1).build_typed_f64(
+                SampleType::Uint32,
+                1,
+                &[16777217.],
+            ),
+        );
+        let ctx = TilerContext::new(store, 1024 * 1024);
+        let cogs = [ctx.open_cog("mem://u32").await.unwrap()];
+        let style = single_style(1);
+        let ortho = OrthoOptions::default();
+        let mut req =
+            default_req([0., 0., 1., 1.], &CrsModel::Geographic, 1, 1, &style, OutputFormat::RawF64, &ortho);
+        for unscale in [false, true] {
+            req.unscale = unscale;
+            let bytes = render_same_grid_bbox_with_ortho(&ctx, &cogs, &req).await.unwrap();
+            assert_eq!(decode_f64s(&bytes), [16777217.]);
+        }
+    }
+
+    #[tokio::test]
+    async fn averages_use_clipped_and_rotated_pixel_edges() {
+        use cogzilla_tiff::fixture::GeoTiffBuilder;
+        let store = MemoryByteStore::new();
+        store.insert("mem://five", GeoTiffBuilder::new(16, 1).build_f32_const(&[5.]));
+        store.insert(
+            "mem://rows",
+            GeoTiffBuilder::new(6, 6).build_f32_fn(1, |_, _, y| [0., 30., 0., 30., 0., 0.][y as usize]),
+        );
+        let ctx = TilerContext::new(store, 1024 * 1024);
+        let five = ctx.open_cog("mem://five").await.unwrap();
+        let rows = ctx.open_cog("mem://rows").await.unwrap();
+        let rotated = |aff: cogzilla_raster::Affine2D| {
+            let mut index = (*rows.index).clone();
+            let ifd = &mut Arc::make_mut(&mut index.ifds)[0];
+            ifd.pixel_to_crs = aff;
+            ifd.crs_to_pixel = aff.invert().unwrap();
+            Arc::new(OpenedCog::from_index(7101, rows.uri.clone(), index))
+        };
+        let swap = cogzilla_raster::Affine2D { a: 0., b: 1., c: 0., d: 1., e: 0., f: 0. };
+        let swapped = rotated(swap);
+        // x=col+row, y=row. Only the triangle in row 0 overlaps the raster.
+        let shear = rotated(cogzilla_raster::Affine2D { a: 1., b: 1., c: 0., d: 0., e: 1., f: 0. });
+        let style = single_style(1);
+        let ortho = OrthoOptions::default();
+        for (cog, bbox, width, value) in [
+            (&five, [-4., 0., 1., 1.], 1, 5.),
+            (&five, [-4., 0., 6., 1.], 2, 5.),
+            (&swapped, [1., 2., 4., 3.], 1, 20.),
+            (&shear, [0., 0., 1., 2.], 1, 0.),
+        ] {
+            for format in [OutputFormat::RawF32, OutputFormat::RawF64] {
+                let req = BboxRenderRequest {
+                    resample: ResampleMode::Average,
+                    ..default_req(bbox, &CrsModel::Geographic, width, 1, &style, format, &ortho)
+                };
+                let bytes =
+                    render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(cog), &req).await.unwrap();
+                let first = if format == OutputFormat::RawF32 {
+                    f64::from(decode_f32s(&bytes)[0])
+                } else {
+                    decode_f64s(&bytes)[0]
+                };
+                assert_eq!(first, value, "{bbox:?} {format:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nearest_rounds_before_compacting_large_source_column() {
+        let store = MemoryByteStore::new();
+        store.insert(
+            "mem://long",
+            cogzilla_tiff::fixture::GeoTiffBuilder::new(65538, 1)
+                .epsg(3857)
+                .build_f32_fn(1, |_, col, _| if col == 65536 { 11. } else { 22. }),
+        );
+        let ctx = TilerContext::new(store, 1024 * 1024);
+        let cogs = [ctx.open_cog("mem://long").await.unwrap()];
+        let style = single_style(1);
+        let ortho = OrthoOptions::default();
+        let req = default_req(
+            [65536.499, 0., 65537.499, 1.],
+            &CrsModel::Epsg3857,
+            1,
+            1,
+            &style,
+            OutputFormat::RawF32,
+            &ortho,
+        );
+        assert_eq!(decode_f32s(&render_same_grid_bbox_with_ortho(&ctx, &cogs, &req).await.unwrap()), [11.]);
+    }
+
+    #[tokio::test]
+    async fn rpc_samples_isolated_relief_and_pansharpen_uses_requested_height() {
+        use cogzilla_tiff::fixture::GeoTiffBuilder;
+        let store = MemoryByteStore::new();
+        let bbox = [0., 0., 1., 1.];
+        let scene = GeoTiffBuilder::new(256, 256).bounds(bbox);
+        store.insert(
+            "mem://dem",
+            scene.clone().build_f32_fn(1, |_, x, y| if (x, y) == (2, 2) { 100. } else { 0. }),
+        );
+        store.insert(
+            "mem://pan",
+            scene.build_f32_fn(1, |_, x, _| match x {
+                0 => 20.,
+                1 => 80.,
+                _ => x as f32,
+            }),
+        );
+        store.insert("mem://rgb", GeoTiffBuilder::new(1, 1).build_f32_const(&[10.]));
+        let ctx = TilerContext::new(store, 4 * 1024 * 1024);
+        let rgb = ctx.open_cog("mem://rgb").await.unwrap();
+        let pan = ctx.open_cog("mem://pan").await.unwrap();
+        let mut index = (*pan.index).clone();
+        let mut rpc = sample_linear_rpc();
+        (rpc.long_off, rpc.lat_off, rpc.height_off) = (0., 1., 0.);
+        (rpc.line_off, rpc.samp_off) = (0., 0.);
+        (rpc.long_scale, rpc.lat_scale, rpc.height_scale) = (1., 1., 100.);
+        (rpc.line_scale, rpc.samp_scale) = (256., 256.);
+        rpc.line_num_coeff[..3].copy_from_slice(&[0., 0., -1.]);
+        rpc.samp_num_coeff[..4].copy_from_slice(&[0., 1., 0., 1. / 256.]);
+        index.rpc = Some(Box::new(rpc));
+        let pan = Arc::new(OpenedCog::from_index(7102, pan.uri.clone(), index));
+        let style = single_style(1);
+        let ortho = OrthoOptions { dem_url: Some("mem://dem".into()), ..Default::default() };
+        let req = default_req(bbox, &CrsModel::Geographic, 256, 256, &style, OutputFormat::RawF32, &ortho);
+        let heights = render_same_grid_bbox_with_ortho(&ctx, std::slice::from_ref(&pan), &req).await.unwrap();
+        assert_eq!(decode_f32s(&heights)[2 * 256 + 2], 3.);
+        let sharpen = RenderStyle::Pansharpen {
+            bands_1based: [1, 2, 3, 4, 0],
+            band_count: 4,
+            params: PansharpenParams::default(),
+            ms_resample: ResampleMode::Nearest,
+            rescale_min: [0.; 3],
+            rescale_max: [255.; 3],
+        };
+        for (height, expected) in [(0., 20.), (100., 80.)] {
+            let ortho = OrthoOptions { rpc_height: Some(height), ..Default::default() };
+            let req = BboxRenderRequest {
+                bbox: [0., 0., 1. / 256., 1. / 256.],
+                width: 1,
+                height: 1,
+                style: &sharpen,
+                ortho: &ortho,
+                ..req
+            };
+            let raw = crate::bbox::mixed_grid::render_mixed_grid_bbox_with_ortho(
+                &ctx,
+                &[rgb.clone(), rgb.clone(), rgb.clone(), pan.clone()],
+                &req,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(decode_f32s(&raw), [expected; 3]);
+        }
+    }
+
+    #[tokio::test]
     async fn exact_f64_multi_cog_promotes_sample_types_and_encodes_raw_and_npy() {
         let store = MemoryByteStore::new();
         let u16_vals = vec![0.0, 1000.0, 50_000.0, 65_000.0];
@@ -1371,7 +1521,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exact_f64_falls_back_to_f32_when_unscale_color_formula_or_expr_style() {
+    async fn raw_f64_unscale_and_styled_f32_fallbacks() {
         let store = MemoryByteStore::new();
         store.insert(
             "mem://fb.tif",
@@ -1402,7 +1552,7 @@ mod tests {
                 .collect()
         };
 
-        // unscale=true bypasses exact_f64, computes in f32, and widens to true RawF64 (4*4*8 = 128 bytes)
+        // Direct unscaled RawF64 preserves the source values with the default scale/offset.
         let unscale_req = BboxRenderRequest {
             unscale: true,
             ..default_req(

@@ -6,7 +6,6 @@ use std::sync::Arc;
 use cogzilla_codec::DecodedTile;
 use cogzilla_io::OpenedCog;
 use cogzilla_proj::{CrsModel, ElevationSampler, LonDomain, RpcModel};
-use cogzilla_raster::Affine2D;
 use cogzilla_tiff::CogIndex;
 
 use crate::block_store::CogBlockStore;
@@ -207,11 +206,8 @@ pub fn cog_tms_zoom_range_with_ortho<S: CogBlockStore>(
 /// Single-pass prefetched DEM block patch in memory for zero-I/O per-pixel `h(lon, lat)` evaluation.
 pub struct PrefetchedDem {
     crs: CrsModel,
-    crs_to_pixel: Affine2D,
-    ifd_width: u32,
-    ifd_height: u32,
-    tile_width: u32,
-    tile_height: u32,
+    ifds: Arc<[cogzilla_tiff::IfdMeta]>,
+    ifd_idx: usize,
     tx0: u32,
     ty0: u32,
     grid_w: u32,
@@ -228,8 +224,7 @@ impl std::fmt::Debug for PrefetchedDem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PrefetchedDem")
             .field("crs", &self.crs)
-            .field("ifd_width", &self.ifd_width)
-            .field("ifd_height", &self.ifd_height)
+            .field("ifd_idx", &self.ifd_idx)
             .field("grid_w", &self.grid_w)
             .field("grid_h", &self.grid_h)
             .field("tile_count", &self.tiles.len())
@@ -241,18 +236,8 @@ impl PrefetchedDem {
     fn empty() -> Self {
         Self {
             crs: CrsModel::Geographic,
-            crs_to_pixel: Affine2D {
-                a: 1.0,
-                b: 0.0,
-                c: 0.0,
-                d: 0.0,
-                e: 1.0,
-                f: 0.0,
-            },
-            ifd_width: 0,
-            ifd_height: 0,
-            tile_width: 1,
-            tile_height: 1,
+            ifds: Arc::default(),
+            ifd_idx: 0,
             tx0: 0,
             ty0: 0,
             grid_w: 0,
@@ -267,12 +252,12 @@ impl PrefetchedDem {
     }
 
     #[inline(always)]
-    fn read_px(&self, px: i64, py: i64) -> f64 {
-        if px < 0 || py < 0 || px >= self.ifd_width as i64 || py >= self.ifd_height as i64 {
+    fn read_px(&self, ifd: &cogzilla_tiff::IfdMeta, px: i64, py: i64) -> f64 {
+        if px < 0 || py < 0 || px >= ifd.width as i64 || py >= ifd.height as i64 {
             return f64::NAN;
         }
-        let tx = (px as u32) / self.tile_width;
-        let ty = (py as u32) / self.tile_height;
+        let tx = (px as u32) / ifd.tile_width;
+        let ty = (py as u32) / ifd.tile_height;
         if tx < self.tx0
             || ty < self.ty0
             || tx >= self.tx0 + self.grid_w
@@ -287,9 +272,9 @@ impl PrefetchedDem {
         let Some(band) = tile.bands.first() else {
             return f64::NAN;
         };
-        let lx = ((px as u32) % self.tile_width) as usize;
-        let ly = ((py as u32) % self.tile_height) as usize;
-        let pidx = ly * (self.tile_width as usize) + lx;
+        let lx = ((px as u32) % ifd.tile_width) as usize;
+        let ly = ((py as u32) % ifd.tile_height) as usize;
+        let pidx = ly * (ifd.tile_width as usize) + lx;
         let raw = band.data.get_f64(pidx);
         if raw.is_finite() {
             raw * self.scale + self.offset
@@ -310,14 +295,15 @@ impl ElevationSampler for PrefetchedDem {
         if !sx.is_finite() || !sy.is_finite() {
             return None;
         }
-        let (col_f, row_f) = self.crs_to_pixel.forward(sx, sy);
+        let ifd = self.ifds.get(self.ifd_idx)?;
+        let (col_f, row_f) = ifd.crs_to_pixel_pt(sx, sy);
         if !col_f.is_finite() || !row_f.is_finite() {
             return None;
         }
         let u = col_f - 0.5;
         let v = row_f - 0.5;
-        let fw = self.ifd_width as f64;
-        let fh = self.ifd_height as f64;
+        let fw = ifd.width as f64;
+        let fh = ifd.height as f64;
         if u < -0.5 || u > fw - 0.5 || v < -0.5 || v > fh - 0.5 {
             return None;
         }
@@ -335,9 +321,9 @@ impl ElevationSampler for PrefetchedDem {
         let mut wsum = 0.0f64;
         let mut wtot = 0.0f64;
         for (px, py, w) in weights {
-            if px >= 0 && px < self.ifd_width as i64 && py >= 0 && py < self.ifd_height as i64 {
+            if px >= 0 && px < ifd.width as i64 && py >= 0 && py < ifd.height as i64 {
                 wtot += w;
-                let val = self.read_px(px, py);
+                let val = self.read_px(ifd, px, py);
                 if val.is_finite() {
                     sum += val * w;
                     wsum += w;
@@ -512,11 +498,8 @@ pub async fn prefetch_dem_for_wgs84_bounds<S: CogBlockStore>(
 
     Ok(PrefetchedDem {
         crs: dem_crs,
-        crs_to_pixel: dem_ifd.crs_to_pixel,
-        ifd_width: dem_ifd.width,
-        ifd_height: dem_ifd.height,
-        tile_width: dem_ifd.tile_width,
-        tile_height: dem_ifd.tile_height,
+        ifds: Arc::clone(&dem_cog.index.ifds),
+        ifd_idx: dem_ifd_idx,
         tx0,
         ty0,
         grid_w,
@@ -645,10 +628,12 @@ pub fn tile_box_intersects_rpc(
     model: &RpcModel,
     full_w: u32,
     full_h: u32,
-    base_height: f64,
+    base_height: impl Into<Option<f64>>,
     dst_crs: &CrsModel,
     tb: [f64; 4],
 ) -> bool {
+    // Terrain can shift the footprint beyond its fixed-height bounds.
+    let Some(base_height) = base_height.into() else { return true };
     let rb = model.wgs84_bounds(full_w, full_h, base_height);
     let wb = wgs84_bounds_for_dst_bbox(dst_crs, tb);
     if !wgs84_boxes_intersect(rb, wb) {
@@ -884,6 +869,51 @@ mod tests {
             &CrsModel::Epsg3857,
             [mx0, my0, mx1, my1],
         ));
+    }
+
+    #[test]
+    fn unknown_terrain_defers_base_height_rejection() {
+        let mut rpc = sample_rpc();
+        (rpc.long_off, rpc.lat_off, rpc.height_off) = (0., 0., 0.);
+        (rpc.samp_off, rpc.line_off) = (0., 0.);
+        (rpc.long_scale, rpc.lat_scale, rpc.height_scale) = (1., 1., 100.);
+        (rpc.samp_scale, rpc.line_scale) = (100., 100.);
+        rpc.samp_num_coeff[3] = -1.;
+        rpc.line_num_coeff[2] = 1.;
+        let model = RpcModel::new(rpc).unwrap();
+        let bbox = [1.4, 0.4, 1.6, 0.6];
+        assert_eq!(model.forward_lonlat_h(1.5, 0.5, 100.), (50., 50.));
+        assert!(!tile_box_intersects_rpc(&model, 100, 100, 0., &CrsModel::Geographic, bbox));
+        assert!(tile_box_intersects_rpc(&model, 100, 100, None, &CrsModel::Geographic, bbox));
+    }
+
+    #[tokio::test]
+    async fn gcp_dem_lookup_and_grid_registration_use_polynomial() {
+        let gcps: Vec<_> = [0., 2., 4.]
+            .into_iter()
+            .flat_map(|row: f64| {
+                [0., 4., 8.].map(move |col| [col, row, 0., col + 0.75 * (row - 2.).powi(2) - 2., row, 0.])
+            })
+            .collect();
+        let store = MemoryByteStore::new();
+        let samples: Vec<_> = (0..45).map(|i| 100. * (i % 9) as f32).collect();
+        store.insert(
+            "mem://gcp",
+            cogzilla_tiff::fixture::RawTiffBuilder::new(9, 5).gcps_4326(&gcps).pixels_f32(&samples).build(),
+        );
+        let ctx = TilerContext::new(store, 1024 * 1024);
+        let dem = prefetch_dem_for_wgs84_bounds(&ctx, "mem://gcp", [2.6, 2.4, 2.8, 2.6], (0.1, 0.1), 0.)
+            .await
+            .unwrap();
+        assert!((dem.sample_lonlat(2.6875, 2.5).unwrap() - 400.).abs() < 1e-7);
+        let poly = ctx.open_cog("mem://gcp").await.unwrap();
+        let mut affine = (*poly.index).clone();
+        Arc::make_mut(&mut affine.ifds)[0].gcp_poly = None;
+        assert_eq!(affine.ifds[0].crs_to_pixel_pt(2.6875, 2.5).0.floor(), 2.);
+        assert_eq!(poly.index.ifds[0].crs_to_pixel_pt(2.6875, 2.5).0.floor(), 4.);
+        let cogs = [Arc::new(OpenedCog::from_index(7103, poly.uri.clone(), affine)), poly];
+        assert!(!crate::bbox::cogs_share_base_grid(&cogs));
+        assert!(crate::bbox::validate_multi_cog_grid(&cogs, 0).is_err());
     }
 
     #[test]

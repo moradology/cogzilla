@@ -65,7 +65,7 @@ impl NearestGrid {
         if !c.is_finite() {
             return -1;
         }
-        let i = (c + 0.5_f32).floor() as i32;
+        let i = crate::geo::nearest_cell(f64::from(c));
         if i >= 0 && i < dim { i } else { -1 }
     }
 
@@ -260,6 +260,7 @@ pub(super) struct BboxSampler<'a> {
     pub resample: ResampleMode,
     pub footprint_sx: f32,
     pub footprint_sy: f32,
+    pub oblique: Option<crate::geo::PixelFootprint>,
     pub widen_kernel: bool,
     pub native_dem_dxy: Option<(f32, f32)>,
     pub dlx: f64,
@@ -294,6 +295,7 @@ pub(super) struct BboxSamplerParams<'a> {
     pub resample: ResampleMode,
     pub footprint_sx: f32,
     pub footprint_sy: f32,
+    pub oblique: Option<crate::geo::PixelFootprint>,
     pub widen_kernel: bool,
     pub native_dem_dxy: Option<(f32, f32)>,
     pub dlx: f64,
@@ -327,6 +329,7 @@ impl<'a> BboxSampler<'a> {
             resample: p.resample,
             footprint_sx: p.footprint_sx,
             footprint_sy: p.footprint_sy,
+            oblique: p.oblique,
             widen_kernel: p.widen_kernel,
             native_dem_dxy: p.native_dem_dxy,
             dlx: p.dlx,
@@ -444,12 +447,17 @@ impl<'a> BboxSampler<'a> {
                 cogzilla_raster::ComplexMode::Amplitude,
             );
         }
+        if let Some(fp) = self.oblique
+            && crate::geo::is_footprint_resample(mode)
+        {
+            return fp.sample(src, f64::from(u), f64::from(v), mode) as f32;
+        }
         let ifd_w_i = self.ifd_width as i32;
         let ifd_h_i = self.ifd_height as i32;
         match mode {
             ResampleMode::Nearest => {
-                let xi = (u + 0.5).floor() as i32;
-                let yi = (v + 0.5).floor() as i32;
+                let xi = crate::geo::nearest_cell(f64::from(u));
+                let yi = crate::geo::nearest_cell(f64::from(v));
                 if xi >= 0
                     && yi >= 0
                     && xi < ifd_w_i
@@ -1139,6 +1147,7 @@ mod tests {
             resample: ResampleMode::Nearest,
             footprint_sx: 1.0,
             footprint_sy: 1.0,
+            oblique: None,
             widen_kernel: false,
             native_dem_dxy: None,
             dlx: 1.0,

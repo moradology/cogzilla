@@ -682,7 +682,7 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
     asset_bands: Option<&[u16]>,
 ) -> Result<Option<Bytes>, TilerError> {
     if cogs.is_empty()
-        || req.unscale
+        || (req.unscale && req.format != OutputFormat::RawF64)
         || req.color_formula.is_some()
         || !crate::output::select::supports_exact_f64_resample(req.resample)
         || !matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
@@ -718,8 +718,26 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
     let use_native = req.native_preview
         && (cogs.len() == 1 || crate::bbox::grid::cogs_share_base_grid(cogs));
 
-    // Reserve peak working memory (stacked f64 bands + exact coordinate maps) before allocating (#1755).
-    let mixed_est_bytes = cogzilla_raster::checked_working_bytes(&[bands_1based.len(), n_px, 8])
+    let exact = crate::exact_f64::ExactF64RenderRequest {
+        bbox: eff_bbox,
+        dst_crs: eff_crs,
+        native_preview: use_native,
+        width: w_u32,
+        height: h_u32,
+        poly_mask: req.poly_mask,
+        bands_1based,
+        resample: req.resample,
+        nodata_override: req.nodata_override,
+        unscale: req.unscale,
+        out_kind: crate::exact_f64::exact_output_kind(cogs, bands_1based),
+        return_mask: req.return_mask,
+        as_raw_f64: req.format == OutputFormat::RawF64,
+        allow_empty: cogs.len() > 1,
+        ortho: req.ortho,
+    };
+    // Include the validity slot for exact integer planes and the two f64 coordinate maps.
+    let sample_bytes = if exact.integer_planes() { size_of::<Option<i64>>() } else { 8 };
+    let mixed_est_bytes = cogzilla_raster::checked_working_bytes(&[bands_1based.len(), n_px, sample_bytes])
         .and_then(|b| b.checked_add((n_px as u64).saturating_mul(16)))
         .ok_or_else(|| {
             TilerError::Work(ctx.working_mem.reject_too_large_at(
@@ -734,66 +752,24 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
         cogzilla_raster::WorkingMemoryLease::inert()
     };
 
-    let mut vals = Vec::with_capacity(bands_1based.len() * n_px);
-    let mut dtype_rule = crate::array_type::DtypeRule::empty();
-    for &band_1 in bands_1based {
-        let slot = (band_1 - 1) as usize;
-        let cog = &cogs[slot];
-        let src_band = slot_band_at(asset_bands, band_1);
-        let st = cog.index.full_res().sample_type;
-        dtype_rule.insert(st);
-        let plane_bytes = Box::pin(crate::exact_f64::render_exact_f64_array_with_ortho(
-            ctx,
-            cog,
-            &crate::exact_f64::ExactF64RenderRequest {
-                bbox: eff_bbox,
-                dst_crs: eff_crs,
-                native_preview: use_native,
-                width: w_u32,
-                height: h_u32,
-                poly_mask: req.poly_mask,
-                bands_1based: &[src_band],
-                resample: req.resample,
-                nodata_override: req.nodata_override,
-                unscale: false,
-                out_kind: st,
-                return_mask: req.return_mask,
-                as_raw_f64: true,
-                allow_empty: cogs.len() > 1,
-                ortho: req.ortho,
-            },
-        ))
-        .await?;
-        crate::buffer::ChwShape::new(1, h_us, w_us)
-            .validate_byte_len(8, plane_bytes.len())?;
-        let start = vals.len();
-        for &chunk in plane_bytes.as_chunks::<8>().0 {
-            vals.push(f64::from_le_bytes(chunk));
-        }
-        // Each asset is read into its own type, as TiTiler stacks them.
-        let npy = req.format == OutputFormat::NpyF64;
-        if let Some(round) = crate::array_type::SceneRounding::of(npy, st, req.resample) {
-            round.apply_all(&mut vals[start..]);
-        }
-    }
+    let slots: Vec<_> =
+        bands_1based.iter().map(|&b| ((b - 1) as usize, slot_band_at(asset_bands, b))).collect();
+    crate::exact_f64::render_exact_stack(ctx, cogs, &slots, exact, true).await.map(Some)
+}
 
-    if req.format == OutputFormat::RawF64 {
-        let mut out = bytes::BytesMut::with_capacity(vals.len() * 8);
-        for v in vals {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        return Ok(Some(out.freeze()));
+fn ground_step_x(bbox: [f64; 4], crs: &CrsModel, width: usize) -> f64 {
+    let step = (bbox[2] - bbox[0]).abs() / width.max(1) as f64;
+    let y = 0.5 * (bbox[1] + bbox[3]);
+    if crs.is_geographic() {
+        step * cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(y).0
+    } else if crs.is_web_mercator() {
+        step * cogzilla_proj::mercator_cos_lat(y)
+    } else {
+        let x = 0.5 * (bbox[0] + bbox[2]);
+        let (lon0, lat0) = crs.to_lonlat_deg(x - 0.5 * step, y);
+        let (lon1, lat1) = crs.to_lonlat_deg(x + 0.5 * step, y);
+        cogzilla_proj::geodesic_inverse(lon0, lat0, lon1, lat1).distance_m
     }
-    let kind = dtype_rule.resolve().unwrap_or(cogzilla_raster::SampleType::Float64);
-    Ok(Some(cogzilla_kernel::encode_npy_typed_f64(
-        &vals,
-        bands_1based.len(),
-        h_us,
-        w_us,
-        kind,
-        None,
-        req.return_mask,
-    )))
 }
 
 /// Render a multi-COG bbox request when input COGs do not share the same native grid.
@@ -890,7 +866,8 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
     }
 
     if slot_affine.is_none()
-        && matches!(bands, RenderStyle::Dem { .. })
+        && matches!(bands, RenderStyle::Dem { algorithm, .. }
+            if !matches!(algorithm, cogzilla_kernel::DemAlgorithm::Tpi { radius_m: Some(_), .. }))
         && let Some(cogs) = collect_all_cogs(slots)
         && let Some(bytes) = try_render_all_cog_dem(ctx, &cogs, req, asset_bands).await?
     {
@@ -928,6 +905,7 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
             ctx,
             &cogs,
             &PansharpenStripParams {
+                ortho,
                 asset_bands,
                 eff_bbox,
                 eff_crs,
@@ -972,13 +950,12 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
     };
     let dem_halo = match bands {
         RenderStyle::Dem { algorithm, .. } => {
-            let mut step_x = ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64)).abs().max(1e-12);
-            if eff_crs.is_geographic() {
-                let (mx, _) = cogzilla_proj::Ellipsoid::WGS84
-                    .meters_per_degree(0.5 * (eff_bbox[1] + eff_bbox[3]));
-                step_x = (step_x * mx).max(1e-6);
-            }
-            let resolved = algorithm.resolve_for_pixel_size(step_x);
+            let resolved =
+                if matches!(algorithm, cogzilla_kernel::DemAlgorithm::Tpi { radius_m: Some(_), .. }) {
+                    algorithm.resolve_for_pixel_size(ground_step_x(eff_bbox, eff_crs, w))
+                } else {
+                    *algorithm
+                };
             Some((resolved, resolved.halo_pixels().max(1) as usize))
         }
         _ => None,
@@ -1246,6 +1223,52 @@ mod tests {
         let c3 = ctx.open_cog("mem://mg_b3.tif").await.unwrap();
         let c4 = ctx.open_cog("mem://mg_pan.tif").await.unwrap();
         (ctx, c1, c2, c3, c4)
+    }
+
+    #[tokio::test]
+    async fn tpi_radius_uses_ground_metres_in_web_mercator() {
+        let crs = CrsModel::Epsg3857;
+        let (_, y) = crs.from_lonlat_deg(0., 60.);
+        let store = MemoryByteStore::new();
+        store.insert(
+            "mem://tpi",
+            cogzilla_tiff::fixture::GeoTiffBuilder::new(5, 5)
+                .bounds([-250., y - 250., 250., y + 250.])
+                .epsg(3857)
+                .build_f32_fn(1, |_, x, y| if x == 0 || y == 0 || x == 4 || y == 4 { 9. } else { 0. }),
+        );
+        let ctx = TilerContext::new(store, 1024 * 1024);
+        let cogs = [ctx.open_cog("mem://tpi").await.unwrap()];
+        let style = RenderStyle::Dem {
+            band_1based: 1,
+            rescale: (-10., 10.),
+            colormap: cogzilla_kernel::ColormapName::Grayscale,
+            algorithm: cogzilla_kernel::DemAlgorithm::Tpi {
+                radius: 1,
+                radius_m: Some(100.),
+                normalize: false,
+            },
+            math: None,
+        };
+        let req = BboxRenderRequest {
+            bbox: [-50., y - 50., 50., y + 50.],
+            dst_crs: &crs,
+            native_preview: false,
+            width: 1,
+            height: 1,
+            poly_mask: None,
+            style: &style,
+            resample: ResampleMode::Nearest,
+            format: OutputFormat::RawF32,
+            nodata_override: None,
+            custom_lut: None,
+            color_formula: None,
+            return_mask: false,
+            unscale: false,
+            ortho: &Default::default(),
+        };
+        let raw = render_mixed_grid_bbox_with_ortho(&ctx, &cogs, &req, None).await.unwrap();
+        assert_eq!(le_bytes_to_f32_vec(&raw, 1), [-6.]);
     }
 
     #[test]

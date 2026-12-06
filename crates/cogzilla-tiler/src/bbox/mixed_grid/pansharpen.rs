@@ -16,7 +16,7 @@ use crate::bbox::core::{BboxRenderRequest, render_same_grid_bbox_preleased};
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use crate::bbox::grid::cogs_share_base_grid;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-use crate::bbox::resolved_grid::{ResolvedCogGrid, resolve_cog_grid_for_bbox};
+use crate::bbox::resolved_grid::{ResolvedCogGrid, resolve_grid_with_ortho};
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
@@ -63,6 +63,7 @@ pub(crate) struct PansharpenStripParams<'a> {
     pub color_formula: Option<&'a ColorFormula>,
     pub return_mask: bool,
     pub unscale: bool,
+    pub ortho: &'a OrthoOptions,
 }
 
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
@@ -90,6 +91,7 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
         color_formula,
         return_mask,
         unscale,
+        ortho,
     } = *p;
     let Some(gpu) = ctx.gpu.as_deref() else {
         return Ok(None);
@@ -130,8 +132,9 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
     let pan_cogs = [cogs[(pan_b1 - 1) as usize].clone()];
     let pan_src_band = [slot_band_at(asset_bands, pan_b1)];
 
+    let affine = OrthoOptions::default();
     let (ms_grid_opt, pan_grid_opt) = try_join(
-        resolve_cog_grid_for_bbox(
+        resolve_grid_with_ortho(
             ctx,
             &ms_cogs,
             &ms_src_bands,
@@ -144,8 +147,9 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
                 resample: ms_resample,
                 return_mask,
             },
+            if ms_cogs[0].index.rpc.is_some() { ortho } else { &affine },
         ),
-        resolve_cog_grid_for_bbox(
+        resolve_grid_with_ortho(
             ctx,
             &pan_cogs,
             &pan_src_band,
@@ -158,6 +162,7 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
                 resample: pan_resample,
                 return_mask,
             },
+            if pan_cogs[0].index.rpc.is_some() { ortho } else { &affine },
         ),
     )
     .await?;
@@ -274,6 +279,7 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
         color_formula,
         return_mask,
         unscale,
+        ortho,
     } = *p;
 
     let count = usize::from(band_count);
@@ -370,7 +376,7 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
             } else {
                 (sub_bbox, w, sh, poly_mask)
             };
-            let ortho = OrthoOptions::default();
+            let affine = OrthoOptions::default();
             let raw = Box::pin(render_same_grid_bbox_preleased(
                 ctx,
                 &single_cog,
@@ -389,7 +395,7 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
                     color_formula: None,
                     return_mask,
                     unscale,
-                    ortho: &ortho,
+                    ortho: if single_cog[0].index.rpc.is_some() { ortho } else { &affine },
                 },
                 None,
             ))
@@ -510,6 +516,8 @@ mod tests {
         ]
     }
 
+    static DEFAULT_ORTHO: std::sync::LazyLock<OrthoOptions> = std::sync::LazyLock::new(OrthoOptions::default);
+
     fn base_strip_params<'a>(
         eff_crs: &'a CrsModel,
         params: &'a PansharpenParams,
@@ -536,6 +544,7 @@ mod tests {
             color_formula: None,
             return_mask: false,
             unscale: false,
+            ortho: &DEFAULT_ORTHO,
         }
     }
 
