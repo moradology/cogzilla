@@ -343,55 +343,20 @@ pub(crate) mod wasm_impl {
             }
         }
         for (req, w) in span_waiters {
-            let rel_start =
-                usize::try_from(req.offset.saturating_sub(span_start)).unwrap_or(usize::MAX);
-            let expected_len = rr.total_size.map_or(u64::from(req.len), |t| {
-                u64::from(req.len).min(t.saturating_sub(req.offset))
-            }) as usize;
-            let rel_end = rel_start.saturating_add(expected_len);
-            if expected_len == 0 {
-                complete_waiter(
-                    w,
-                    Ok(RangeResponse {
-                        bytes: Bytes::new(),
-                        etag: rr.etag.clone(),
-                        last_modified: rr.last_modified.clone(),
-                        total_size: rr.total_size,
-                    }),
-                );
-            } else if rel_start <= rr.bytes.len() && rel_end <= rr.bytes.len() {
-                let slice = rr.bytes.slice(rel_start..rel_end);
-                complete_waiter(
-                    w,
-                    Ok(RangeResponse {
-                        bytes: slice,
-                        etag: rr.etag.clone(),
-                        last_modified: rr.last_modified.clone(),
-                        total_size: rr.total_size,
-                    }),
-                );
-            } else if rr.total_size.is_none() {
-                // Unknown total length (no Content-Range or /*): treat clean short read as EOF.
-                let s = rel_start.min(rr.bytes.len());
-                complete_waiter(
-                    w,
-                    Ok(RangeResponse {
-                        bytes: rr.bytes.slice(s..rr.bytes.len()),
-                        etag: rr.etag.clone(),
-                        last_modified: rr.last_modified.clone(),
-                        total_size: rr.total_size,
-                    }),
-                );
-            } else {
-                let received = rr.bytes.len().saturating_sub(rel_start);
-                complete_waiter(
-                    w,
-                    Err(IoError::Transport(format!(
-                        "truncated coalesced range at offset {}: expected {}, received {}",
-                        req.offset, expected_len, received
-                    ))),
-                );
-            }
+            let res = slice_coalesced_range(
+                span_start,
+                &rr.bytes,
+                rr.total_size,
+                req.offset,
+                req.len,
+            )
+            .map(|bytes| RangeResponse {
+                bytes,
+                etag: rr.etag.clone(),
+                last_modified: rr.last_modified.clone(),
+                total_size: rr.total_size,
+            });
+            complete_waiter(w, res);
         }
     }
 
@@ -1056,6 +1021,38 @@ pub(crate) mod wasm_impl {
                 });
             }
         }
+    }
+}
+
+/// Slice a single requested `[offset..offset+len]` sub-range out of a fetched coalesced span,
+/// enforcing `total_size` truncation checks when known and treating short reads as clean EOF when
+/// `total_size` is unknown.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn slice_coalesced_range(
+    span_start: u64,
+    bytes: &bytes::Bytes,
+    total_size: Option<u64>,
+    offset: u64,
+    len: u32,
+) -> Result<bytes::Bytes, cogzilla_tiler::IoError> {
+    let rel_start = usize::try_from(offset.saturating_sub(span_start)).unwrap_or(usize::MAX);
+    let expected_len = total_size
+        .map_or(u64::from(len), |t| u64::from(len).min(t.saturating_sub(offset)))
+        as usize;
+    let rel_end = rel_start.saturating_add(expected_len);
+    if expected_len == 0 {
+        Ok(bytes::Bytes::new())
+    } else if rel_start <= bytes.len() && rel_end <= bytes.len() {
+        Ok(bytes.slice(rel_start..rel_end))
+    } else if total_size.is_none() {
+        // Unknown total length (no Content-Range or /*): treat clean short read as EOF.
+        let s = rel_start.min(bytes.len());
+        Ok(bytes.slice(s..bytes.len()))
+    } else {
+        let received = bytes.len().saturating_sub(rel_start);
+        Err(cogzilla_tiler::IoError::Transport(format!(
+            "truncated coalesced range at offset {offset}: expected {expected_len}, received {received}"
+        )))
     }
 }
 
