@@ -646,6 +646,12 @@ impl CogIndexBuilder {
     }
 }
 
+#[derive(Debug, Clone)]
+enum TilePayloads {
+    Explicit(Vec<Vec<u8>>),
+    Repeated(Vec<u8>, usize),
+}
+
 /// Declarative classic little-endian raw-IFD TIFF / GeoTIFF builder for synthetic test fixtures
 /// (multi-IFD overviews/masks, sparse tiles, trailing IFDs, RPCs, GCPs, colormaps, planar layouts).
 #[derive(Debug, Clone)]
@@ -672,8 +678,7 @@ pub struct RawTiffBuilder {
     new_subfile_type: Option<u32>,
     overviews: Vec<Self>,
     ifd_at_tail: Option<usize>,
-    blocks: Vec<Vec<u8>>,
-    repeat_block_count: Option<usize>,
+    blocks: TilePayloads,
     extra_tags: Vec<(u16, u16, u32, Vec<u8>)>,
 }
 
@@ -703,8 +708,7 @@ impl RawTiffBuilder {
             new_subfile_type: None,
             overviews: Vec::new(),
             ifd_at_tail: None,
-            blocks: Vec::new(),
-            repeat_block_count: None,
+            blocks: TilePayloads::Explicit(Vec::new()),
             extra_tags: Vec::new(),
         }
     }
@@ -797,7 +801,7 @@ impl RawTiffBuilder {
         self
     }
 
-    #[must_use] pub fn pixels_bytes(mut self, bytes: Vec<u8>) -> Self { self.blocks = vec![bytes]; self }
+    #[must_use] pub fn pixels_bytes(self, bytes: Vec<u8>) -> Self { self.tiles_bytes(vec![bytes]) }
     #[must_use] pub fn pixels_u8(self, px: &[u8]) -> Self { self.pixels_bytes(px.to_vec()) }
     #[must_use] pub fn pixels_u16(self, px: &[u16]) -> Self {
         self.bps(16).pixels_bytes(px.iter().flat_map(|v| v.to_le_bytes()).collect())
@@ -811,10 +815,9 @@ impl RawTiffBuilder {
     #[must_use] pub fn pixels_f64(self, px: &[f64]) -> Self {
         self.bps(64).sample_format(3).pixels_bytes(px.iter().flat_map(|v| v.to_le_bytes()).collect())
     }
-    #[must_use] pub fn tiles_bytes(mut self, tiles: Vec<Vec<u8>>) -> Self { self.blocks = tiles; self }
+    #[must_use] pub fn tiles_bytes(mut self, tiles: Vec<Vec<u8>>) -> Self { self.blocks = TilePayloads::Explicit(tiles); self }
     #[must_use] pub fn repeated_tile(mut self, tile: Vec<u8>, count: usize) -> Self {
-        self.blocks = vec![tile];
-        self.repeat_block_count = Some(count);
+        self.blocks = TilePayloads::Repeated(tile, count);
         self
     }
 
@@ -889,8 +892,11 @@ impl RawTiffBuilder {
         }
         tags.extend(self.extra_tags);
 
-        assert!(!self.blocks.is_empty(), "RawTiffBuilder requires at least one pixel block");
-        let nblocks = self.repeat_block_count.unwrap_or(self.blocks.len()) as u32;
+        let (blocks, repeats) = match &self.blocks {
+            TilePayloads::Explicit(tiles) => (tiles.as_slice(), 1),
+            TilePayloads::Repeated(tile, count) => (std::slice::from_ref(tile), *count),
+        };
+        let nblocks = (blocks.len() * repeats) as u32;
         assert!(nblocks >= 1, "RawTiffBuilder requires at least one pixel block");
         let (off_tag, cnt_tag) = if let Some((tw, th)) = self.tiled {
             tags.push((322, 4, 1, u32_tag(tw)));
@@ -900,85 +906,60 @@ impl RawTiffBuilder {
             tags.push((278, 4, 1, u32_tag(self.rows_per_strip.unwrap_or(self.height))));
             (273u16, 279u16)
         };
-        let counts_bytes: Vec<u8> = if let Some(n) = self.repeat_block_count {
-            let c = (self.blocks[0].len() as u32).to_le_bytes();
-            (0..n).flat_map(|_| c).collect()
-        } else {
-            self.blocks.iter().flat_map(|b| (b.len() as u32).to_le_bytes()).collect()
-        };
-        tags.push((off_tag, 4, nblocks, vec![0u8; (nblocks as usize) * 4]));
-        tags.push((cnt_tag, 4, nblocks, counts_bytes));
+        let table_size = nblocks as usize * 4;
+        // Each LONG table occupies an out-of-line field when it has multiple entries.
+        let ifd_size = 2 + (tags.len() + 2) * 12 + 4;
+        let metadata_end = buf.len() + ifd_size
+            + tags.iter().map(|t| t.3.len()).filter(|&n| n > 4).sum::<usize>()
+            + if nblocks > 1 { 2 * table_size } else { 0 };
+        let mut offset = if self.ifd_at_tail.is_some() { buf.len() } else { metadata_end };
+        let mut offsets = Vec::with_capacity(table_size);
+        let mut counts = Vec::with_capacity(table_size);
+        for block in blocks {
+            let start = if block.is_empty() { 0 } else { offset as u32 };
+            for _ in 0..repeats {
+                offsets.extend_from_slice(&start.to_le_bytes());
+                counts.extend_from_slice(&(block.len() as u32).to_le_bytes());
+            }
+            offset += block.len();
+        }
+        tags.push((off_tag, 4, nblocks, offsets));
+        tags.push((cnt_tag, 4, nblocks, counts));
         tags.sort_by_key(|t| t.0);
 
-        let ifd_size = 2 + tags.len() * 12 + 4;
-        let write_ifd_and_ool = |buf: &mut Vec<u8>, ifd_pos: usize, tags: &[(u16, u16, u32, Vec<u8>)]| {
-            let mut ifd = Vec::with_capacity(ifd_size);
-            ifd.extend_from_slice(&(tags.len() as u16).to_le_bytes());
-            for (tag, ty, count, raw) in tags {
-                ifd.extend_from_slice(&tag.to_le_bytes());
-                ifd.extend_from_slice(&ty.to_le_bytes());
-                ifd.extend_from_slice(&count.to_le_bytes());
-                if raw.len() <= 4 {
-                    let mut val = [0u8; 4];
-                    val[..raw.len()].copy_from_slice(raw);
-                    ifd.extend_from_slice(&val);
-                } else {
-                    let off = buf.len() as u32;
-                    buf.extend_from_slice(raw);
-                    ifd.extend_from_slice(&off.to_le_bytes());
-                }
+        let write_blocks = |buf: &mut Vec<u8>| {
+            for block in blocks {
+                buf.extend_from_slice(block);
             }
-            ifd.extend_from_slice(&0u32.to_le_bytes());
-            buf[ifd_pos..ifd_pos + ifd_size].copy_from_slice(&ifd);
         };
-
-        let ifd_pos = if let Some(min_pad) = self.ifd_at_tail {
-            let mut block_offs = Vec::with_capacity(self.blocks.len());
-            for blk in &self.blocks {
-                block_offs.push(buf.len() as u32);
-                buf.extend_from_slice(blk);
-            }
-            if buf.len() < min_pad {
-                buf.resize(min_pad, 0);
-            }
-            let offs_bytes: Vec<u8> = block_offs.iter().flat_map(|o| o.to_le_bytes()).collect();
-            if let Some(t) = tags.iter_mut().find(|t| t.0 == off_tag) {
-                t.3 = offs_bytes;
-            }
-            let ifd_pos = buf.len();
-            buf[prev_ifd_ptr_pos..prev_ifd_ptr_pos + 4]
-                .copy_from_slice(&(ifd_pos as u32).to_le_bytes());
-            buf.resize(ifd_pos + ifd_size, 0);
-            write_ifd_and_ool(buf, ifd_pos, &tags);
-            ifd_pos
-        } else {
-            let ifd_pos = buf.len();
-            buf[prev_ifd_ptr_pos..prev_ifd_ptr_pos + 4]
-                .copy_from_slice(&(ifd_pos as u32).to_le_bytes());
-            buf.resize(ifd_pos + ifd_size, 0);
-            let ool_size: usize = tags.iter().map(|(_, _, _, r)| if r.len() > 4 { r.len() } else { 0 }).sum();
-            let mut cur_block_off = (ifd_pos + ifd_size + ool_size) as u32;
-            let mut offs_bytes = Vec::with_capacity((nblocks as usize) * 4);
-            if let Some(n) = self.repeat_block_count {
-                for _ in 0..n {
-                    offs_bytes.extend_from_slice(&cur_block_off.to_le_bytes());
-                }
+        if let Some(min_pad) = self.ifd_at_tail {
+            write_blocks(buf);
+            buf.resize(buf.len().max(min_pad), 0);
+        }
+        let ifd_pos = buf.len();
+        buf[prev_ifd_ptr_pos..prev_ifd_ptr_pos + 4].copy_from_slice(&(ifd_pos as u32).to_le_bytes());
+        buf.resize(ifd_pos + ifd_size, 0);
+        let mut ifd = Vec::with_capacity(ifd_size);
+        ifd.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+        for (tag, ty, count, raw) in &tags {
+            ifd.extend_from_slice(&tag.to_le_bytes());
+            ifd.extend_from_slice(&ty.to_le_bytes());
+            ifd.extend_from_slice(&count.to_le_bytes());
+            if raw.len() <= 4 {
+                let mut val = [0u8; 4];
+                val[..raw.len()].copy_from_slice(raw);
+                ifd.extend_from_slice(&val);
             } else {
-                for blk in &self.blocks {
-                    let off = if blk.is_empty() { 0u32 } else { cur_block_off };
-                    offs_bytes.extend_from_slice(&off.to_le_bytes());
-                    cur_block_off += blk.len() as u32;
-                }
+                let off = buf.len() as u32;
+                buf.extend_from_slice(raw);
+                ifd.extend_from_slice(&off.to_le_bytes());
             }
-            if let Some(t) = tags.iter_mut().find(|t| t.0 == off_tag) {
-                t.3 = offs_bytes;
-            }
-            write_ifd_and_ool(buf, ifd_pos, &tags);
-            for blk in &self.blocks {
-                buf.extend_from_slice(blk);
-            }
-            ifd_pos
-        };
+        }
+        ifd.extend_from_slice(&0u32.to_le_bytes());
+        buf[ifd_pos..ifd_pos + ifd_size].copy_from_slice(&ifd);
+        if self.ifd_at_tail.is_none() {
+            write_blocks(buf);
+        }
         ifd_pos + ifd_size - 4
     }
 

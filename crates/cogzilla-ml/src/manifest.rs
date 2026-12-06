@@ -412,65 +412,58 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
     Ok(out)
 }
 
-/// Atomically write `bytes` to `path` via an exclusively created unique sibling `.tmp` file +
-/// `rename`, unlinking the temp file on any write/rename failure (#1667).
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), MlError> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
+pub(crate) struct TempFileGuard<'a> {
+    path: std::path::PathBuf,
+    target: &'a Path,
+    committed: bool,
+}
 
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    struct TmpGuard {
-        path: std::path::PathBuf,
-        committed: bool,
-    }
-    impl Drop for TmpGuard {
-        fn drop(&mut self) {
-            if !self.committed {
-                let _ = std::fs::remove_file(&self.path);
+impl<'a> TempFileGuard<'a> {
+    // Bind the guard before the file so the file closes before cleanup on error.
+    pub(crate) fn sibling(target: &'a Path, suffix: &str) -> std::io::Result<(Self, std::fs::File)> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let mut retries = 8;
+        loop {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("part");
+            let path = target.with_extension(format!("{ext}.{suffix}.{}.{seq}", std::process::id()));
+            match std::fs::File::create_new(&path) {
+                Ok(file) => return Ok((Self { path, target, committed: false }, file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && retries > 0 => retries -= 1,
+                Err(e) => return Err(e),
             }
         }
     }
 
+    pub(crate) fn commit(mut self) -> std::io::Result<()> {
+        std::fs::rename(&self.path, self.target)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for TempFileGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Atomically publish bytes via an exclusively created sibling temp file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), MlError> {
+    use std::io::Write;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let (mut f, tmp) = {
-        let mut attempts = 0u32;
-        loop {
-            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let cand = path.with_extension(format!(
-                "{}.tmp.{}.{seq}",
-                path.extension().and_then(|e| e.to_str()).unwrap_or("part"),
-                std::process::id(),
-            ));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&cand)
-            {
-                Ok(file) => break (file, cand),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 8 => {
-                    attempts += 1;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-    };
-    let mut guard = TmpGuard {
-        path: tmp.clone(),
-        committed: false,
-    };
-    {
-        f.write_all(bytes)?;
-        f.flush()?;
-    }
-    drop(f);
-    std::fs::rename(&tmp, path)?;
-    guard.committed = true;
-    Ok(())
+    let (guard, mut file) = TempFileGuard::sibling(path, "tmp")?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    drop(file);
+    Ok(guard.commit()?)
 }
 
 #[cfg(test)]
@@ -734,7 +727,7 @@ mod tests {
         let tmp = TestTempDir::new("atomic_fail");
 
         // Case 1: rename fails because target path is an existing directory;
-        // TmpGuard must unlink the sibling temp file created before rename.
+        // TempFileGuard must unlink the sibling temp file created before rename.
         let dir_target = tmp.path().join("blocked.jsonl");
         std::fs::create_dir(&dir_target).unwrap();
         let sentinel = dir_target.join("sentinel.txt");
