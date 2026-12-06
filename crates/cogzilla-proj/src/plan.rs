@@ -166,17 +166,6 @@ pub fn grid2d_uv_minmax<const N: usize>(
 }
 
 #[inline(always)]
-fn cell_minmax(grid: &[f32; GRID_DIM * GRID_DIM], i00: usize) -> (f32, f32) {
-    let (a, b, c, d) = (
-        grid[i00],
-        grid[i00 + 1],
-        grid[i00 + GRID_DIM],
-        grid[i00 + GRID_DIM + 1],
-    );
-    (a.min(b).min(c).min(d), a.max(b).max(c).max(d))
-}
-
-#[inline(always)]
 fn fill_axis<const N: usize>(
     mut eval: impl FnMut(usize) -> f64,
     scale: f64,
@@ -828,40 +817,13 @@ impl<const N: usize> CoordPlan<N> {
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
         let step_x = (max_x - min_x) / (N as f64);
         let step_y = (max_y - min_y) / (N as f64);
-        let mut u = vec![f32::NAN; N * N].into_boxed_slice();
-        let mut v = vec![f32::NAN; N * N].into_boxed_slice();
-        let mut bounds = AdaptiveGridBounds::default();
-        let fw = ifd_w as f32;
-        let fh = ifd_h as f32;
-        for py in 0..N {
+        let domain = crs.lon_domain_from_crs_to_pixel(crs_to_pixel, ifd_w);
+        Self::build_exact_2d(ifd_w, ifd_h, |px, py| {
             let my = max_y - (py as f64 + 0.5) * step_y;
-            let row_off = py * N;
-            for px in 0..N {
-                let mx = min_x + (px as f64 + 0.5) * step_x;
-                let (sx, sy) = crs.from_3857(mx, my);
-                if sx.is_finite() && sy.is_finite() {
-                    let (col, row) = crate::gcp::gcp_crs_to_pixel(poly, sx, sy);
-                    let uu = (col - 0.5) as f32;
-                    let vv = (row - 0.5) as f32;
-                    u[row_off + px] = uu;
-                    v[row_off + px] = vv;
-                    bounds.record(uu, vv, fw, fh, true);
-                }
-            }
-        }
-        if !bounds.any_in {
-            return None;
-        }
-        let (src_min_col, src_max_col, src_min_row, src_max_row) =
-            checked_src_bounds(bounds.min_u, bounds.max_u, bounds.min_v, bounds.max_v, ifd_w, ifd_h)?;
-        Some(Self::Exact2D {
-            u,
-            v,
-            src_min_col,
-            src_max_col,
-            src_min_row,
-            src_max_row,
-            all_in_bounds: false,
+            let mx = min_x + (px as f64 + 0.5) * step_x;
+            let (sx, sy) = crs.from_3857(mx, my);
+            let (col, row) = poly.crs_to_pixel(domain.wrap_lon_into_domain(sx), sy);
+            ((col - 0.5) as f32, (row - 0.5) as f32)
         })
     }
 
@@ -1178,15 +1140,15 @@ impl<const N: usize> CoordPlan<N> {
                 };
                 abs_lat_min.cos() * min_abs_dlon.cos() < min_cos
             };
-            Self::build_adaptive_exact_2d(ifd_w, ifd_h, false, project_px, cell_outside_geos)
+            Self::build_adaptive_exact_2d(ifd_w, ifd_h, project_px, cell_outside_geos)
         }
     }
 
     /// Build a coordinate plan for an RPC00B sensor model with either constant ellipsoidal height
     /// (`dem == None`) or live DEM-sampled elevations (`dem == Some(...)`).
     ///
-    /// Uses the `17×17` `Grid2D` fast path (`< 5 µs`) whenever bilinear cell residual is `<= 0.05 px`,
-    /// and automatically subdivides to adaptive `Exact2D` over low-zoom tiles or steep DEM relief.
+    /// Evaluate each output pixel because samples within a cell cannot bound rational
+    /// polynomial curvature or the elevation between those samples.
     pub fn build_rpc(
         rpc: &RpcModel,
         dem: Option<&dyn ElevationSampler>,
@@ -1204,95 +1166,41 @@ impl<const N: usize> CoordPlan<N> {
         let step_x = (max_x - min_x) / (N as f64);
         let step_y = (max_y - min_y) / (N as f64);
 
-        let eval_px_uv = |px_f: f64, py_f: f64| -> (f32, f32) {
-            let mx = min_x + (px_f + 0.5) * step_x;
-            let my = max_y - (py_f + 0.5) * step_y;
-            let (lon, lat) = mercator_to_lonlat_deg(mx, my);
-            let h = match dem {
-                Some(sampler) => sampler.sample_lonlat(lon, lat).unwrap_or(rpc_height),
-                None => rpc_height,
-            };
-            let (u, v) = rpc.forward_to_ifd_uv(lon, lat, h, scale_x, scale_y);
+        let lat: [f64; N] = std::array::from_fn(|py| {
+            mercator_to_lonlat_deg(0.0, max_y - (py as f64 + 0.5) * step_y).1
+        });
+        Self::build_exact_2d(ifd_w, ifd_h, |px, py| {
+            let lon = mercator_to_lonlat_deg(min_x + (px as f64 + 0.5) * step_x, 0.0).0;
+            let h = dem
+                .and_then(|d| d.sample_lonlat(lon, lat[py]))
+                .unwrap_or(rpc_height);
+            let (u, v) = rpc.forward_to_ifd_uv(lon, lat[py], h, scale_x, scale_y);
             (u as f32, v as f32)
-        };
+        })
+    }
 
-        let try_grid_2d =
-            tile.z > 8 && ((tile.x as u64) + 1 < (1u64 << tile.z.min(30)));
-        if try_grid_2d {
-            let cell_px = (N as f64) / ((GRID_DIM - 1) as f64);
-            let (grid_u, grid_v, all_finite) = sample_grid_2d(cell_px, eval_px_uv);
-
-            if all_finite {
-                let fw = ifd_w as f32;
-                let fh = ifd_h as f32;
-                let mut accurate = !grid2d_has_seam_or_curvature(&grid_u, &grid_v, fw, fh);
-                let cell_within_tol = |gx_i: usize, gy_i: usize, fx: f64, fy: f64| -> bool {
-                    let i00 = gy_i * GRID_DIM + gx_i;
-                    let u00 = grid_u[i00];
-                    let u10 = grid_u[i00 + 1];
-                    let u01 = grid_u[i00 + GRID_DIM];
-                    let u11 = grid_u[i00 + GRID_DIM + 1];
-                    let v00 = grid_v[i00];
-                    let v10 = grid_v[i00 + 1];
-                    let v01 = grid_v[i00 + GRID_DIM];
-                    let v11 = grid_v[i00 + GRID_DIM + 1];
-                    let fxf = fx as f32;
-                    let fyf = fy as f32;
-                    let bi_u = (u00 + (u10 - u00) * fxf) * (1.0 - fyf)
-                        + (u01 + (u11 - u01) * fxf) * fyf;
-                    let bi_v = (v00 + (v10 - v00) * fxf) * (1.0 - fyf)
-                        + (v01 + (v11 - v01) * fxf) * fyf;
-                    let (ex_u, ex_v) =
-                        eval_px_uv((gx_i as f64 + fx) * cell_px, (gy_i as f64 + fy) * cell_px);
-                    ex_u.is_finite()
-                        && ex_v.is_finite()
-                        && (ex_u - bi_u).abs() <= 0.05
-                        && (ex_v - bi_v).abs() <= 0.05
-                };
-
-                if dem.is_some() {
-                    let check_subcell = dem.is_some_and(|d| d.may_have_subcell_relief());
-                    'cells: for gy_i in 0..(GRID_DIM - 1) {
-                        for gx_i in 0..(GRID_DIM - 1) {
-                            let i00 = gy_i * GRID_DIM + gx_i;
-                            let (cu_min, cu_max) = cell_minmax(&grid_u, i00);
-                            let (cv_min, cv_max) = cell_minmax(&grid_v, i00);
-                            if cu_max < -4.0 || cu_min > fw + 4.0 || cv_max < -4.0 || cv_min > fh + 4.0
-                            {
-                                continue;
-                            }
-                            if !cell_within_tol(gx_i, gy_i, 0.5, 0.5)
-                                || (check_subcell
-                                    && (!cell_within_tol(gx_i, gy_i, 0.25, 0.75)
-                                        || !cell_within_tol(gx_i, gy_i, 0.75, 0.25)))
-                            {
-                                accurate = false;
-                                break 'cells;
-                            }
-                        }
-                    }
-                } else {
-                    for (gx_i, gy_i) in [(3usize, 3usize), (11, 3), (3, 11), (11, 11), (8, 8)] {
-                        if !cell_within_tol(gx_i, gy_i, 0.5, 0.5) {
-                            accurate = false;
-                            break;
-                        }
-                    }
-                }
-
-                if accurate {
-                    return Self::finish_grid_2d(grid_u, grid_v, ifd_w, ifd_h);
-                }
+    fn build_exact_2d(
+        ifd_w: u32,
+        ifd_h: u32,
+        project: impl Fn(usize, usize) -> (f32, f32),
+    ) -> Option<Self> {
+        let mut u = Vec::with_capacity(N * N);
+        let mut v = Vec::with_capacity(N * N);
+        let mut bounds = AdaptiveGridBounds::default();
+        for py in 0..N {
+            for px in 0..N {
+                let (uu, vv) = project(px, py);
+                u.push(uu);
+                v.push(vv);
+                bounds.record(uu, vv, ifd_w as f32, ifd_h as f32, true);
             }
         }
-
-        let check_subcell = dem.is_some();
-        Self::build_adaptive_exact_2d(
+        Self::finish_exact_2d(
+            bounds,
+            u.into_boxed_slice(),
+            v.into_boxed_slice(),
             ifd_w,
             ifd_h,
-            check_subcell,
-            |px, py| eval_px_uv(px as f64, py as f64),
-            |_, _, _, _| false,
         )
     }
 
@@ -1346,7 +1254,6 @@ impl<const N: usize> CoordPlan<N> {
     >(
         ifd_w: u32,
         ifd_h: u32,
-        check_subcell: bool,
         project_px: F,
         cell_outside_geos: G,
     ) -> Option<Self> {
@@ -1360,10 +1267,20 @@ impl<const N: usize> CoordPlan<N> {
             out_h: N,
             src_w: ifd_w as f32,
             src_h: ifd_h as f32,
-            check_subcell,
+            check_subcell: false,
             jump_guard: true,
         };
         let bounds = fill_adaptive_grid(&cfg, project_px, cell_outside_geos, &mut u, &mut v);
+        Self::finish_exact_2d(bounds, u, v, ifd_w, ifd_h)
+    }
+
+    fn finish_exact_2d(
+        bounds: AdaptiveGridBounds,
+        u: Box<[f32]>,
+        v: Box<[f32]>,
+        ifd_w: u32,
+        ifd_h: u32,
+    ) -> Option<Self> {
         if !bounds.any_in {
             return None;
         }
@@ -1489,7 +1406,7 @@ mod rpc_plan_tests {
     }
 
     #[test]
-    fn constant_height_rpc_uses_grid2d_and_steep_dem_subdivides_to_exact2d() {
+    fn constant_height_and_steep_dem_rpc_plans_use_exact_pixels() {
         let rpc = make_off_nadir_rpc();
         // Tile at z=14 covering (-122.25, 37.75)
         let n = 1u32 << 14;
@@ -1514,8 +1431,8 @@ mod rpc_plan_tests {
         )
         .expect("constant height tile intersects");
         assert!(
-            matches!(const_plan, CoordPlan::Grid2D { .. }),
-            "constant-height z14 RPC tile must use 17x17 Grid2D fast path"
+            matches!(const_plan, CoordPlan::Exact2D { .. }),
+            "nonlinear RPC needs per-pixel evaluation"
         );
 
         let dem = RidgeDem;
@@ -1853,7 +1770,7 @@ mod rpc_plan_tests {
             .is_none()
         );
 
-        // Low zoom (z <= 8) bypasses Grid2D and builds Exact2D
+        // A low-zoom overview tile still returns the source window for its exact samples.
         let n8 = 1u32 << 8;
         let tx8 = (((-122.25 + 180.0) / 360.0) * (n8 as f64)).floor() as u32;
         let lat_r = 37.75_f64.to_radians();
@@ -1901,9 +1818,9 @@ mod rpc_plan_tests {
         assert_eq!(plan_none.src_pixel_bounds(), plan_nodata.src_pixel_bounds());
         assert_eq!(plan_none.all_in_bounds(), plan_nodata.all_in_bounds());
 
-        // Verify Grid2D knots match exact forward_to_ifd_uv at overview scale (2.0, 2.0)
-        let CoordPlan::Grid2D { ref grid_u, ref grid_v, .. } = plan_none else {
-            panic!("expected Grid2D for z=14 constant-height overview RPC");
+        // Verify the center sample matches exact forward_to_ifd_uv at overview scale (2.0, 2.0)
+        let CoordPlan::Exact2D { ref u, ref v, .. } = plan_none else {
+            panic!("expected per-pixel RPC overview coordinates");
         };
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile14);
         let step_x = (max_x - min_x) / 256.0;
@@ -1913,9 +1830,9 @@ mod rpc_plan_tests {
             max_y - (128.0 + 0.5) * step_y,
         );
         let (eu, ev) = rpc.forward_to_ifd_uv(lon_c, lat_c, 125.0, 2.0, 2.0);
-        let mid_idx = 8 * GRID_DIM + 8;
-        assert!((grid_u[mid_idx] as f64 - eu).abs() < 1e-3);
-        assert!((grid_v[mid_idx] as f64 - ev).abs() < 1e-3);
+        let mid_idx = 128 * 256 + 128;
+        assert!((u[mid_idx] as f64 - eu).abs() < 1e-3);
+        assert!((v[mid_idx] as f64 - ev).abs() < 1e-3);
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 use std::f64::consts::PI;
 
-use crate::normalize_geographic_lon;
+use crate::wrap_degrees;
 
 /// WGS84 semi-major axis in metres.
 pub const WGS84_A: f64 = 6_378_137.0;
@@ -642,13 +642,6 @@ pub fn geodesic_inverse(
                     if nsa1 > 0.0 {
                         let (nsa1, nca1) = norm2(nsa1, nca1);
                         tripn = v.abs() <= 16.0 * TOL0;
-                        if dalp1.abs() < TOL1 {
-                            sa1 = nsa1;
-                            ca1 = nca1;
-                            last_eval =
-                                eval_lambda12(p1, p2, (sa1, ca1), (slam12, clam12), false);
-                            break;
-                        }
                         sa1 = nsa1;
                         ca1 = nca1;
                         continue;
@@ -708,12 +701,12 @@ pub fn geodesic_direct(
     azi1_deg: f64,
     distance_m: f64,
 ) -> GeodesicDirect {
+    let lon = wrap_degrees(lon1_deg);
     if !distance_m.is_finite() || distance_m.abs() <= 1e-12 {
-        let lon = normalize_geographic_lon(lon1_deg).unwrap_or(lon1_deg);
         return GeodesicDirect {
             lon_deg: lon,
             lat_deg: lat1_deg.clamp(-90.0, 90.0),
-            azi2_deg: azi1_deg,
+            azi2_deg: wrap_degrees(azi1_deg),
         };
     }
 
@@ -769,8 +762,7 @@ pub fn geodesic_direct(
     let b312 = sin_cos_series(ssig2, csig2, &c3) - sin_cos_series(ssig1, csig1, &c3);
     let lam12 = omg12 - WGS84_F * salp0 * a3f(eps) * (sig12 + b312);
 
-    let raw_lon2 = lon1_deg + lam12.to_degrees();
-    let lon_deg = normalize_geographic_lon(raw_lon2).unwrap_or(raw_lon2);
+    let lon_deg = wrap_degrees(lon + lam12.to_degrees());
     let azi2_deg = atan2d(salp0, calp0 * csig2);
 
     GeodesicDirect {

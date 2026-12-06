@@ -145,7 +145,6 @@ pub(crate) fn warped_diagonal_res(
     lr: Option<(f64, f64)>,
     wf: f64,
     hf: f64,
-    half_world: f64,
     min_diag: f64,
 ) -> Option<(f64, f64, f64)> {
     if !acc.all_ok || acc.crosses_seam {
@@ -153,7 +152,7 @@ pub(crate) fn warped_diagonal_res(
     }
     let ((ux, uy), (lx, ly)) = (ul?, lr?);
     let diag = (lx - ux).hypot(ly - uy);
-    if (lx - ux).abs() >= half_world || diag <= min_diag {
+    if diag <= min_diag {
         return None;
     }
     let res = diag / wf.hypot(hf);
@@ -478,7 +477,6 @@ mod tests {
             Some((110_000.0, 495_000.0)),
             wf,
             hf,
-            20_037_508.342_789_244,
             1e-9,
         )
         .expect("valid mercator diagonal");
@@ -496,7 +494,6 @@ mod tests {
             Some((-116.4, 38.2)),
             360.0,
             180.0,
-            180.0,
             1e-9,
         )
         .expect("valid WGS84 diagonal");
@@ -512,8 +509,8 @@ mod tests {
         ok_acc.push_point(Some((10.0, 10.0)));
 
         // Missing corners -> None.
-        assert!(warped_diagonal_res(&ok_acc, None, Some((10.0, 10.0)), 10.0, 10.0, 180.0, 1e-9).is_none());
-        assert!(warped_diagonal_res(&ok_acc, Some((0.0, 0.0)), None, 10.0, 10.0, 180.0, 1e-9).is_none());
+        assert!(warped_diagonal_res(&ok_acc, None, Some((10.0, 10.0)), 10.0, 10.0, 1e-9).is_none());
+        assert!(warped_diagonal_res(&ok_acc, Some((0.0, 0.0)), None, 10.0, 10.0, 1e-9).is_none());
 
         // !acc.all_ok -> None.
         let mut bad_acc = ok_acc;
@@ -524,7 +521,6 @@ mod tests {
             Some((10.0, 10.0)),
             10.0,
             10.0,
-            180.0,
             1e-9
         )
         .is_none());
@@ -538,29 +534,6 @@ mod tests {
             Some((10.0, 10.0)),
             10.0,
             10.0,
-            180.0,
-            1e-9
-        )
-        .is_none());
-
-        // (lx - ux).abs() >= half_world -> None (exact and strictly greater).
-        assert!(warped_diagonal_res(
-            &ok_acc,
-            Some((-90.0, 0.0)),
-            Some((90.0, 10.0)),
-            10.0,
-            10.0,
-            180.0,
-            1e-9
-        )
-        .is_none());
-        assert!(warped_diagonal_res(
-            &ok_acc,
-            Some((-100.0, 0.0)),
-            Some((100.0, 10.0)),
-            10.0,
-            10.0,
-            180.0,
             1e-9
         )
         .is_none());
@@ -572,7 +545,6 @@ mod tests {
             Some((5.0, 5.0)),
             10.0,
             10.0,
-            180.0,
             1e-9
         )
         .is_none());
@@ -582,7 +554,6 @@ mod tests {
             Some((3.0, 4.0)),
             10.0,
             10.0,
-            180.0,
             5.0
         )
         .is_none());
@@ -599,7 +570,6 @@ mod tests {
             Some((3.0, 4.0)),
             3.0,
             4.0,
-            180.0,
             1e-9,
         )
         .expect("valid diagonal with degenerate zero-extent acc");
