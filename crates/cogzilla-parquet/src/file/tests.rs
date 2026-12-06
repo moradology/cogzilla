@@ -391,7 +391,9 @@ fn cancelled_page_decode_releases_row_group_projection() {
     struct CancelOnAccess(Cell<Option<CancelTrigger>>);
     impl AsRef<[u8]> for CancelOnAccess {
         fn as_ref(&self) -> &[u8] {
-            drop(self.0.take().unwrap());
+            if let Some(trigger) = self.0.take() {
+                drop(trigger);
+            }
             &[0xff]
         }
     }

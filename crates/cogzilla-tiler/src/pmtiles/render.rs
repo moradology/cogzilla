@@ -10,7 +10,7 @@ use cogzilla_kernel::{
 };
 use cogzilla_proj::{TileCoord, tile_bounds_3857};
 use cogzilla_raster::SampleType;
-use futures_util::future::join_all;
+use futures_util::future::try_join_all;
 
 use super::cache::OpenedPmTiles;
 use super::dispatch::{
@@ -224,13 +224,13 @@ where
                 items[slot] = Some(Arc::clone(&center));
             } else {
                 let fut = fetch_neighbor(nx, ny);
-                futs.push(async move { (slot, fut.await) });
+                futs.push(async move { Ok::<_, TilerError>((slot, fut.await?)) });
             }
         }
     }
     let mut actual_grid_bytes = center_bytes;
-    for (slot, res) in join_all(futs).await {
-        if let Some(item) = res?
+    for (slot, maybe_item) in try_join_all(futs).await? {
+        if let Some(item) = maybe_item
             && is_valid_neighbor(&item, tile_px)
         {
             actual_grid_bytes = actual_grid_bytes.saturating_add(tile_bytes(&item));

@@ -191,3 +191,24 @@ fn byte_budget_evicts_cold_sketches_and_preserves_hot_sketches() {
     assert!(cache.get_cached("s_a").is_some());
     assert!(cache.get_cached("s_e").is_some());
 }
+
+#[cfg(all(feature = "zarr", feature = "server-compat"))]
+#[test]
+fn tiler_err_to_zarr_preserves_work_error() {
+    use cogzilla_raster::work::WorkError;
+    use cogzilla_zarr::ZarrError;
+
+    let cancelled = tiler_err_to_zarr(&TilerError::Work(WorkError::Cancelled));
+    assert!(
+        matches!(cancelled, ZarrError::Work(WorkError::Cancelled)),
+        "expected ZarrError::Work(Cancelled), got {cancelled:?}"
+    );
+
+    let shared = tiler_err_to_zarr(&TilerError::Shared(Arc::new(TilerError::Work(
+        WorkError::Cancelled,
+    ))));
+    assert!(
+        matches!(shared, ZarrError::Work(WorkError::Cancelled)),
+        "expected shared ZarrError::Work(Cancelled), got {shared:?}"
+    );
+}

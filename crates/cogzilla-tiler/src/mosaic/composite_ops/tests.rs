@@ -1732,6 +1732,7 @@ async fn npy_f64_first_2048_budget_reuses_bbox_credit() {
     assert_eq!(budget.peak_bytes(), peak as u64);
 }
 
+#[cfg(feature = "native-io")]
 #[tokio::test]
 async fn cancelled_mosaic_fold_releases_admitted_scene() {
     use cogzilla_raster::work::{CancelTrigger, WorkError, WorkingMemoryBudget};

@@ -124,15 +124,17 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
     probe.check()?;
     check_request_peak(coordinate_peak)?;
     let coordinate_lease = tiler.working_mem.try_acquire(coordinate_peak)?;
-    let (cog_for_cells, crs_for_cells) = (cog.clone(), crs.clone());
-    let work = move || {
-        let (cog, crs) = (cog_for_cells, crs_for_cells);
+    let (cog_for_cells, crs_for_cells, probe_for_cells) = (cog.clone(), crs.clone(), probe.clone());
+    let work = move || -> Result<_, TilerError> {
+        let (cog, crs, probe) = (cog_for_cells, crs_for_cells, probe_for_cells);
+        probe.check()?;
         let ifd = &cog.index.ifds[level];
         let mut cells: Vec<(i32, i32)> = Vec::with_capacity(width * height);
         let mut row_positions = vec![(0f64, 0f64); grid_w];
         let (mut c0, mut c1, mut r0, mut r1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
         let mut worked_row = usize::MAX;
         for j in 0..height {
+            probe.check()?;
             let grid_row = if grid_h == height { j } else { ((2 * j + 1) * grid_h / (2 * height)).min(grid_h - 1) };
             let lat = bounds[3] - (grid_row as f64 + 0.5) * dy;
             let exact = |i: usize| {
@@ -159,12 +161,12 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
                 }
             }
         }
-        (coordinate_lease, cells, c0, c1, r0, r1)
+        Ok((coordinate_lease, cells, c0, c1, r0, r1))
     };
     let (mut tile_lease, cells, c0, c1, r0, r1) = if pool {
-        tiler.store.run_heavy_cpu(work).await?
+        tiler.store.run_heavy_cpu(work).await??
     } else {
-        work()
+        work()?
     };
     let read = |band: usize| only.is_empty() || only.contains(&(band as u16 + 1));
     if c0 > c1 {

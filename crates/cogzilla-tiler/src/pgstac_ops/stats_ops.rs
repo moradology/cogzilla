@@ -595,13 +595,17 @@ pub async fn resolve_empty_stats_descriptions<S: CogBlockStore>(
         let mut names: Vec<String> = Vec::new();
         let mut opened_all = true;
         for (asset, href) in assets.iter().zip(hrefs) {
-            let Ok(cog) = tiler
+            let cog = match tiler
                 .open_cog(href)
                 .await
                 .map(|c| tiler.store.with_nodata(&c, nodata))
-            else {
-                opened_all = false;
-                break;
+            {
+                Ok(cog) => cog,
+                Err(err) if err.is_fatal() => return Err(err),
+                Err(_) => {
+                    opened_all = false;
+                    break;
+                }
             };
             let bands = usize::from(cog.index.full_res().samples_per_pixel);
             let (_, described) = asset_bands(asset, bands, asset_as_band)?;
