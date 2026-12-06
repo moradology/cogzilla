@@ -767,13 +767,13 @@ fn is_not_found_io_err(err: &IoError) -> bool {
         || matches!(err.root(), IoError::Fs(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// Await a shard-tail singleflight publication. Inspects the current watch value before awaiting;
+/// Await a singleflight publication. Inspects the current watch value before awaiting;
 /// published `Ok(None)` and `Err` both complete the call, and only channel closure without
 /// publication returns `None` so the caller restarts election.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-async fn wait_for_publication(
-    mut rx: tokio::sync::watch::Receiver<Option<super::cache::TailFlightOutcome>>,
-) -> Option<super::cache::TailFlightOutcome> {
+async fn wait_for_publication<T: Clone>(
+    mut rx: tokio::sync::watch::Receiver<Option<T>>,
+) -> Option<T> {
     loop {
         if let Some(res) = rx.borrow().clone() {
             return Some(res);
@@ -1394,16 +1394,8 @@ async fn store_get_ranges_validated<S: ZarrByteStore>(
             // Await any joined follower flights; if an owner was cancelled before publishing,
             // re-queue those ranges for another claim pass.
             let mut retry = Vec::new();
-            for (u_idx, mut rx) in followers {
-                let outcome = loop {
-                    if let Some(res) = rx.borrow().clone() {
-                        break Some(res);
-                    }
-                    if rx.changed().await.is_err() {
-                        break None;
-                    }
-                };
-                match outcome {
+            for (u_idx, rx) in followers {
+                match wait_for_publication(rx).await {
                     Some(Ok(Some(bytes))) => {
                         fill_range_slots(&mut out, &unique_ranges[u_idx].3, bytes.to_vec());
                     }
