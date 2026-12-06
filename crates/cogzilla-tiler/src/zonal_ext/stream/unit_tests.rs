@@ -393,6 +393,8 @@ async fn compute_dataset_polygon_stats_enforces_working_mem_too_large_and_busy_1
         "expected WorkError::Busy, got {err_busy:?}"
     );
 
+    assert_eq!(shared.snapshot().live_bytes, held.bytes());
+
     // 3. Idle 80 MiB budget succeeds on a 1024x1024 1-band COG read (no nested Busy with reader.read).
     drop(held);
     let ok = compute_dataset_polygon_stats(

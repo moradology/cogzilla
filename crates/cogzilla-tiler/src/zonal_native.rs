@@ -1,5 +1,7 @@
 //! Exact analytical coverage-weighted & area-weighted polygon zonal statistics
 //! directly on a COG native pixel grid (zero resampling).
+//!
+//! Polygon statistics use [`crate::CoverageModel::ExactAreaFraction`].
 
 use std::sync::Arc;
 

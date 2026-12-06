@@ -28,7 +28,7 @@ use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::geo::native_bbox_dims_in_crs;
 use crate::work::{
-    acquire_lease_checked, exact_coverage_burn_bytes, exact_zonal_eval_bytes,
+    acquire_lease_checked, exact_coverage_burn_bytes, exact_grid_stats_bytes,
     ifd_decoded_blocks_bytes,
 };
 
@@ -147,9 +147,9 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         None
     };
     if let Some(pm) = poly_mask {
-        let explicit_dims = opts.width.is_some() || opts.height.is_some();
+        let coverage = crate::CoverageModel::for_statistics(opts);
         if rpc_ctx.is_none()
-            && (pm.is_empty() || !explicit_dims)
+            && (pm.is_empty() || coverage == crate::CoverageModel::ExactAreaFraction)
             && let Some(exact) = crate::zonal_native::compute_native_exact_polygon_stats(
                 engine,
                 cog,
@@ -251,7 +251,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         // When we fell back from native exact stats because explicit `max_size > 0` required
         // downsampling, run exact analytical coverage on the `max_size`-capped WGS84 grid so
         // `area`, `length`, `category_areas`, and FeatureCollection schemas stay 100% consistent.
-        if !explicit_dims {
+        if coverage == crate::CoverageModel::ExactAreaFraction {
             // Reserve retained rendered band planes + exact-grid coverage (24 B/px) upfront (#1755).
             let est_bands = opts
                 .expressions
@@ -260,8 +260,9 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 .or_else(|| opts.bidx.as_ref().map(|b| b.len()))
                 .unwrap_or(count as usize)
                 .max(1);
-            let poly_est = cogzilla_raster::checked_working_bytes(&[n_px, est_bands, 4])
-                .and_then(|b| b.checked_add(exact_zonal_eval_bytes(out_w as usize, out_h as usize, opts.area_weighted)?));
+            let poly_est = exact_grid_stats_bytes(
+                out_w as usize, out_h as usize, est_bands, opts.area_weighted,
+            );
             let _poly_lease = acquire_lease_checked(
                 &engine.working_mem,
                 WorkingMemorySite::StatisticsPolygonPlanes,

@@ -171,6 +171,7 @@ pub mod analytics;
 pub mod array_type;
 pub mod auto_rescale;
 pub mod band_stats;
+pub use band_stats::CoverageModel;
 pub mod bbox;
 pub mod cog;
 pub mod contours;

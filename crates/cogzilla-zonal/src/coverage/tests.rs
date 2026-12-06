@@ -96,6 +96,19 @@ fn union_area_counts_overlap_once_outside_the_window() {
 }
 
 #[test]
+fn bounded_union_burn_matches_full_grid_at_fractional_edges() {
+    for (w, h) in [(311, 257), (35001, 2)] {
+        let polys = vec![
+            vec![vec![(0.25, 0.5), (w as f64 - 0.75, 1.25), (3.75, h as f64)]],
+            sq(1.25, 0.25, w as f64 - 1.5, 1.75),
+        ];
+        let full = rasterize_exact_coverage(&polys, &[], &[], 0, 0, w, h);
+        let expected: f64 = full.iter().sum();
+        assert!((sum_union_coverage(&polys, w, h) - expected).abs() < 1e-9);
+    }
+}
+
+#[test]
 fn union_area_on_a_coarsened_extent() {
     // 6000x3000 extent exceeds the 2048² grid, so it is measured on 3x3-pixel cells; edges
     // on multiples of 3 keep the cells whole and the result exact.
@@ -153,6 +166,21 @@ fn union_area_folds_on_a_coarsened_turn() {
     let same = vec![sq(-2000.0, 0.0, -1000.0, 200.0), sq(34_000.0, 0.0, 35_000.0, 200.0)];
     let union = polygon_union_area_px(&same, 400_000.0, p, None, 0, 0, 36_000, 200);
     assert!((union - 200_000.0).abs() < 1e-3, "{union}");
+}
+
+#[test]
+fn one_column_turn_folds_a_tall_extent() {
+    let height = 2.0 * UNION_AREA_MAX_CELLS;
+    let polys = vec![sq(0.0, 0.0, 1.0, height), sq(1.0, 0.0, 2.0, height)];
+    let union = polygon_union_area_px(&polys, 2.0 * height, Some(1.0), None, 0, 0, 1, 1);
+    assert_eq!(union, height);
+}
+
+#[test]
+fn union_area_bounds_copies_for_a_multi_turn_part() {
+    let polys = vec![sq(0.0, 0.0, 1e12, 1.0), sq(0.0, 1.0, 1.0, 2.0)];
+    let union = polygon_union_area_px(&polys, 1e12 + 1.0, Some(1.0), None, 0, 0, 1, 1);
+    assert_eq!(union, 2.0);
 }
 
 #[test]

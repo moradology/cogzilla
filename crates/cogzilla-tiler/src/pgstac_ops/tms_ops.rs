@@ -1,5 +1,7 @@
 //! Portable (WASM-safe) TMS, CRS extent, polygon-mask, zonal statistics, and mosaic planning
 //! helpers shared by pgSTAC routes.
+//!
+//! Polygon statistics select binary or sub-cell coverage via [`crate::CoverageModel::for_pgstac`].
 
 use std::collections::BTreeMap;
 
@@ -240,16 +242,17 @@ pub fn compute_band_statistics_from_planes(
     single: bool,
 ) -> Result<Value, TilerError> {
     let inside = shape_cover_counts(rings, width, height, 1).map_err(TilerError::BadRequest)?;
-    let scale = cover_scale.max(1);
-    let coverage: Vec<f32> = if scale == 1 {
-        inside.iter().map(|&c| if c > 0 { 1.0 } else { 0.0 }).collect()
-    } else {
+    let model = crate::CoverageModel::for_pgstac(cover_scale).map_err(TilerError::BadRequest)?;
+    let coverage: Vec<f32> = if let crate::CoverageModel::SubCellGrid(scale) = model {
+        let scale = scale.max(1);
         let cells = (scale * scale) as f32;
-        shape_cover_counts(rings, width, height, scale)
+        shape_cover_counts(rings, width, height, scale as usize)
             .map_err(TilerError::BadRequest)?
             .into_iter()
             .map(|c| c as f32 / cells)
             .collect()
+    } else {
+        inside.iter().map(|&c| if c > 0 { 1.0 } else { 0.0 }).collect()
     };
     let mut out = serde_json::Map::new();
     for (n, (band, description)) in canvas.iter_mut().zip(descriptions).enumerate() {
