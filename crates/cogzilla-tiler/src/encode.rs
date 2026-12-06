@@ -557,5 +557,19 @@ mod compat {
     }
 }
 
+/// Unpack interleaved RGBA8 bytes into 3 CHW `f32` planes (0.0..=255.0 where alpha > 0, else NaN).
+#[cfg(any(feature = "zarr", feature = "pmtiles"))]
+pub(crate) fn rgba_to_f32_chw(rgba: &[u8], npix: usize) -> Vec<f32> {
+    let mut planes = vec![f32::NAN; npix * 3];
+    for i in 0..npix {
+        if rgba[i * 4 + 3] > 0 {
+            planes[i] = f32::from(rgba[i * 4]);
+            planes[npix + i] = f32::from(rgba[i * 4 + 1]);
+            planes[2 * npix + i] = f32::from(rgba[i * 4 + 2]);
+        }
+    }
+    planes
+}
+
 #[cfg(test)]
 mod tests;
