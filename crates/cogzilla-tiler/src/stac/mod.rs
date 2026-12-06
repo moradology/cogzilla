@@ -10,6 +10,10 @@ pub trait ZarrByteStore: cogzilla_io::ByteStore {}
 #[cfg(not(feature = "zarr"))]
 impl<T: cogzilla_io::ByteStore + ?Sized> ZarrByteStore for T {}
 
+#[cfg(all(feature = "server-compat", feature = "native-io", not(target_arch = "wasm32")))]
+#[doc(hidden)]
+pub mod statistics;
+
 pub mod assets;
 pub mod item;
 pub mod multi_asset;

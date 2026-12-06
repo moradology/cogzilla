@@ -9,7 +9,7 @@ use cogzilla_tiler::output::select as core_format;
 
 pub(super) use core_format::target_grid_cog;
 pub(super) use core_format::{
-    GEOTIFF_CONTENT_TYPE, StacAssetLike, data_band_count, item_stack_names, may_be_f32_array,
+    GEOTIFF_CONTENT_TYPE, StacAssetLike, data_band_count, may_be_f32_array,
     default_band_count, widest_sample_type, wrap_geotiff_fmt, wrap_geotiff_fmt_with_nodata,
 };
 

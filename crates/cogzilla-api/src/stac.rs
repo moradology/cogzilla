@@ -36,7 +36,7 @@ impl Default for StacZarrOpenOpts<'_> {
 }
 
 impl<'a> StacZarrOpenOpts<'a> {
-    fn to_tiler_opts(
+    pub(crate) fn to_tiler_opts(
         self,
         slot_zarr_opts: &'a [StacZarrSlotOpts],
         expr_raw: Option<&'a str>,
@@ -132,14 +132,18 @@ pub async fn resolve_stac_assets(
     }
 }
 
+pub(crate) fn asset_specs(asset_entries: &[crate::http::query::AssetEntry]) -> Vec<AssetSpec> {
+    asset_entries.iter().map(|e| AssetSpec {
+        name: e.name.clone(), bands: e.bands.clone(), expression: e.expression.clone(),
+        variable: e.variable.clone(), group: e.group.clone(), sel: e.sel.clone(),
+    }).collect()
+}
+
 pub(crate) fn plan_multi_epoch_stac(
     items: &[Arc<StacItem>], asset_entries: &[crate::http::query::AssetEntry],
     asset_bidx_by_name: &[(String, Vec<u16>)], expr_raw: Option<&str>, top_bidx: &[u16],
 ) -> Result<MultiEpochPlan, EngineError> {
-    let specs: Vec<AssetSpec> = asset_entries.iter().map(|e| AssetSpec {
-        name: e.name.clone(), bands: e.bands.clone(), expression: e.expression.clone(),
-        variable: e.variable.clone(), group: e.group.clone(), sel: e.sel.clone(),
-    }).collect();
+    let specs = asset_specs(asset_entries);
     cogzilla_tiler::stac::plan_multi_epoch_stac(items, &specs, asset_bidx_by_name, expr_raw, top_bidx)
 }
 

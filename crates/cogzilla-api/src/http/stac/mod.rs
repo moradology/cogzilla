@@ -25,6 +25,7 @@ mod point;
 mod render;
 mod stats;
 mod stats_post;
+mod stats_input;
 mod tiles;
 
 use cogzilla_tiler::stac::route_ops::resolve_stac_header_assets;

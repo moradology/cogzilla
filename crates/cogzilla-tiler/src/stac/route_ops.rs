@@ -380,6 +380,34 @@ pub enum ResolvedStacRaw<S: ByteStore = cogzilla_io::CogStore> {
     Multi(ResolvedMultiEpoch<S>),
 }
 
+/// Open selected assets for one item or a planned stack of epochs.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_epoch_assets<S: CogBlockStore + crate::stac::ZarrByteStore>(
+    ctx: &TilerContext<S>, store: &Arc<S>,
+    items: Vec<Arc<crate::stac::StacItem>>, names: &[String],
+    open: crate::stac::OpenStacAssetsOpts<'_>,
+    slot_options: impl FnOnce(&[String]) -> Vec<crate::stac::StacZarrSlotOpts>,
+    specs: impl FnOnce() -> Vec<crate::stac::AssetSpec>,
+    named_bands: &[(String, Vec<u16>)], bands: &[u16],
+) -> Result<ResolvedStacRaw<S>, TilerError> {
+    match <[_; 1]>::try_from(items) {
+        Ok([item]) => {
+            let selected = crate::stac::select_stac_asset_names(&item, names, open.expr_raw)?;
+            let slots = slot_options(&selected);
+            let opts = crate::stac::OpenStacAssetsOpts { slot_zarr_opts: &slots, ..open };
+            let (names, resolved, rewritten_expr) =
+                crate::stac::open_stac_assets_with_store(ctx, store, &item, names, &opts).await?;
+            Ok(ResolvedStacRaw::Single { item, names, resolved, rewritten_expr })
+        }
+        Err(items) => {
+            let plan = crate::stac::plan_multi_epoch_stac(&items, &specs(), named_bands, open.expr_raw, bands)?;
+            let opts = crate::stac::OpenStacAssetsOpts { expr_raw: None, ..open };
+            let resolved = crate::stac::open_multi_epoch_assets_with_store(ctx, store, &items, &plan, &opts).await?;
+            Ok(ResolvedStacRaw::Multi(ResolvedMultiEpoch { items, resolved, plan }))
+        }
+    }
+}
+
 impl<S: ByteStore> ResolvedStacRaw<S> {
     pub fn items(&self) -> &[Arc<crate::stac::StacItem>] {
         match self {
