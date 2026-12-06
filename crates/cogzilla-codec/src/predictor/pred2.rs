@@ -69,10 +69,7 @@ unsafe fn reconstruct_predictor2_le_simd(
 
     // SAFETY: Caller guarantees target SIMD availability.
     let mut st = unsafe { decode::f32_stats_init(finite_nodata) };
-    let mut any_valid = false;
-    let mut any_nodata = false;
-    let mut min_val = f32::INFINITY;
-    let mut max_val = f32::NEG_INFINITY;
+    let mut stat = BandStatAcc::<f32>::EMPTY;
 
     for y in 0..h {
         let row_src = &raw[y * row_bytes..(y + 1) * row_bytes];
@@ -109,17 +106,7 @@ unsafe fn reconstruct_predictor2_le_simd(
                 acc = acc.wrapping_add(delta);
                 let (v, is_nd) = check_val(f32::from_bits(acc), finite_nodata);
                 row_dst[i] = v;
-                if is_nd {
-                    any_nodata = true;
-                } else {
-                    any_valid = true;
-                    if v < min_val {
-                        min_val = v;
-                    }
-                    if v > max_val {
-                        max_val = v;
-                    }
-                }
+                stat.record(v, is_nd);
                 i += 1;
             }
         }
@@ -127,9 +114,15 @@ unsafe fn reconstruct_predictor2_le_simd(
 
     // SAFETY: Caller guarantees target SIMD availability.
     unsafe {
-        decode::f32_stats_reduce(&st, &mut any_valid, &mut any_nodata, &mut min_val, &mut max_val);
+        decode::f32_stats_reduce(
+            &st,
+            &mut stat.any_valid,
+            &mut stat.any_nodata,
+            &mut stat.min,
+            &mut stat.max,
+        );
     }
-    finalize_stats(any_valid, any_nodata, min_val, max_val)
+    stat.finalize()
 }
 
 /// Portable SIMD 8-lane `u16` horizontal prefix-sum directly into compact `u16` + nodata/stats
@@ -341,10 +334,7 @@ pub fn reconstruct_predictor2(
     let mut slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
         .map(|_| AlignedF32Slab::new_uninit(pixels))
         .collect();
-    let mut any_valid = vec![false; bands_in_tile];
-    let mut any_nodata = vec![false; bands_in_tile];
-    let mut min_val = vec![f32::INFINITY; bands_in_tile];
-    let mut max_val = vec![f32::NEG_INFINITY; bands_in_tile];
+    let mut stats = vec![BandStatAcc::<f32>::EMPTY; bands_in_tile];
 
     let mut acc = vec![0u32; bands_in_tile];
 
@@ -363,17 +353,7 @@ pub fn reconstruct_predictor2(
                 let v_raw = f32::from_bits(acc[b]);
                 let (v, is_nd) = check_val(v_raw, finite_nodata);
                 slabs[b][row_off + x] = v;
-                if is_nd {
-                    any_nodata[b] = true;
-                } else {
-                    any_valid[b] = true;
-                    if v < min_val[b] {
-                        min_val[b] = v;
-                    }
-                    if v > max_val[b] {
-                        max_val[b] = v;
-                    }
-                }
+                stats[b].record(v, is_nd);
             }
         }
     }
@@ -385,7 +365,7 @@ pub fn reconstruct_predictor2(
             data: BandData::F32(data),
             width: tile_w,
             height: tile_h,
-            stats: finalize_stats(any_valid[b], any_nodata[b], min_val[b], max_val[b]),
+            stats: stats[b].finalize(),
         })
         .collect())
 }
@@ -426,10 +406,7 @@ pub fn reconstruct_u16(
         let use_simd = true;
         if use_simd {
             let mut data = vec![0u16; pixels].into_boxed_slice();
-            let mut any_valid = false;
-            let mut any_nodata = false;
-            let mut min_val = f32::INFINITY;
-            let mut max_val = f32::NEG_INFINITY;
+            let mut acc = BandStatAcc::<f32>::EMPTY;
             for y in 0..h {
                 // SAFETY: Target SIMD (+AVX2 on x86_64) verified above; `row_bytes == w * 2`,
                 // matching `dst_u16.len() == w`.
@@ -438,10 +415,10 @@ pub fn reconstruct_u16(
                         &raw[y * row_bytes..(y + 1) * row_bytes],
                         &mut data[y * w..(y + 1) * w],
                         nd_u16,
-                        &mut any_valid,
-                        &mut any_nodata,
-                        &mut min_val,
-                        &mut max_val,
+                        &mut acc.any_valid,
+                        &mut acc.any_nodata,
+                        &mut acc.min,
+                        &mut acc.max,
                     );
                 }
             }
@@ -452,7 +429,7 @@ pub fn reconstruct_u16(
                 },
                 width: tile_w,
                 height: tile_h,
-                stats: finalize_stats(any_valid, any_nodata, min_val, max_val),
+                stats: acc.finalize(),
             }]);
         }
     }
