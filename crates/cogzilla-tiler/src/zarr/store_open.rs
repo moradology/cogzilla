@@ -127,111 +127,97 @@ fn local_store_validator(root: &std::path::Path, hierarchy: &ZarrHierarchy) -> S
             let Some(root_stamp) = local_path_stamp(&root.join(".zgroup")) else {
                 return "fs:none".to_string();
             };
-            let mut entries = Vec::new();
-            entries.push((".zgroup".to_string(), root_stamp));
+            let mut entries = vec![(".zgroup".to_string(), root_stamp)];
             if let Some(attrs) = local_path_stamp(&root.join(".zattrs")) {
                 entries.push((".zattrs".to_string(), attrs));
             }
-            let mut stack: Vec<(std::path::PathBuf, String, usize)> =
-                vec![(root.to_path_buf(), String::new(), 0)];
-            let mut visited_dirs: usize = 0;
-
-            while let Some((dir, rel, depth)) = stack.pop() {
-                visited_dirs += 1;
-                if visited_dirs > MAX_LOCAL_ZARR_META_DIRS {
-                    return local_zarr_stale_validator();
+            walk_local_zarr_meta(root, "v2walk", entries, |path, child_rel, entries| {
+                if let Some(za) = local_path_stamp(&path.join(".zarray")) {
+                    entries.push((format!("{child_rel}/.zarray"), za));
+                    if let Some(attrs) = local_path_stamp(&path.join(".zattrs")) {
+                        entries.push((format!("{child_rel}/.zattrs"), attrs));
+                    }
+                    false
+                } else if let Some(zg) = local_path_stamp(&path.join(".zgroup")) {
+                    entries.push((format!("{child_rel}/.zgroup"), zg));
+                    if let Some(attrs) = local_path_stamp(&path.join(".zattrs")) {
+                        entries.push((format!("{child_rel}/.zattrs"), attrs));
+                    }
+                    true
+                } else {
+                    false
                 }
-                let Ok(rd) = std::fs::read_dir(&dir) else {
-                    return local_zarr_stale_validator();
-                };
-                for entry in rd.flatten() {
-                    if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        continue;
-                    }
-                    let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                        continue;
-                    };
-                    let path = entry.path();
-                    let child_rel = if rel.is_empty() {
-                        name
-                    } else {
-                        format!("{rel}/{name}")
-                    };
-                    if let Some(za) = local_path_stamp(&path.join(".zarray")) {
-                        entries.push((format!("{child_rel}/.zarray"), za));
-                        if let Some(attrs) = local_path_stamp(&path.join(".zattrs")) {
-                            entries.push((format!("{child_rel}/.zattrs"), attrs));
-                        }
-                    } else if let Some(zg) = local_path_stamp(&path.join(".zgroup")) {
-                        entries.push((format!("{child_rel}/.zgroup"), zg));
-                        if let Some(attrs) = local_path_stamp(&path.join(".zattrs")) {
-                            entries.push((format!("{child_rel}/.zattrs"), attrs));
-                        }
-                        if depth >= MAX_LOCAL_ZARR_META_DEPTH {
-                            return local_zarr_stale_validator();
-                        }
-                        stack.push((path, child_rel, depth + 1));
-                    }
-                    if entries.len() > MAX_LOCAL_ZARR_META_ENTRIES {
-                        return local_zarr_stale_validator();
-                    }
-                }
-            }
-            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            let hash = local_zarr_meta_hash(&entries);
-            format!("fs:v2walk:{hash:016x}:{}", entries.len())
+            })
         }
         OpenMode::V2Unlistable | OpenMode::V3Unlistable => local_zarr_stale_validator(),
         OpenMode::V3Walked => {
             let Some(root_stamp) = local_path_stamp(&root.join("zarr.json")) else {
                 return "fs:none".to_string();
             };
-            let mut entries = Vec::new();
-            entries.push(("zarr.json".to_string(), root_stamp));
-            let mut stack: Vec<(std::path::PathBuf, String, usize)> =
-                vec![(root.to_path_buf(), String::new(), 0)];
-            let mut visited_dirs: usize = 0;
-
-            while let Some((dir, rel, depth)) = stack.pop() {
-                visited_dirs += 1;
-                if visited_dirs > MAX_LOCAL_ZARR_META_DIRS {
-                    return local_zarr_stale_validator();
-                }
-                let Ok(rd) = std::fs::read_dir(&dir) else {
-                    return local_zarr_stale_validator();
-                };
-                for entry in rd.flatten() {
-                    if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                        continue;
-                    }
-                    let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                        continue;
-                    };
-                    let path = entry.path();
-                    let child_rel = if rel.is_empty() {
-                        name
-                    } else {
-                        format!("{rel}/{name}")
-                    };
+            walk_local_zarr_meta(
+                root,
+                "v3walk",
+                vec![("zarr.json".to_string(), root_stamp)],
+                |path, child_rel, entries| {
                     if let Some(zj) = local_path_stamp(&path.join("zarr.json")) {
                         entries.push((format!("{child_rel}/zarr.json"), zj));
-                        if entries.len() > MAX_LOCAL_ZARR_META_ENTRIES {
-                            return local_zarr_stale_validator();
-                        }
-                        if matches!(hierarchy.nodes.get(&child_rel), Some(ZarrNode::Group(_))) {
-                            if depth >= MAX_LOCAL_ZARR_META_DEPTH {
-                                return local_zarr_stale_validator();
-                            }
-                            stack.push((path, child_rel, depth + 1));
-                        }
+                        matches!(hierarchy.nodes.get(child_rel), Some(ZarrNode::Group(_)))
+                    } else {
+                        false
                     }
-                }
-            }
-            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            let hash = local_zarr_meta_hash(&entries);
-            format!("fs:v3walk:{hash:016x}:{}", entries.len())
+                },
+            )
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn walk_local_zarr_meta(
+    root: &std::path::Path,
+    tag: &str,
+    mut entries: Vec<(String, String)>,
+    mut visit_dir: impl FnMut(&std::path::Path, &str, &mut Vec<(String, String)>) -> bool,
+) -> String {
+    let mut stack: Vec<(std::path::PathBuf, String, usize)> =
+        vec![(root.to_path_buf(), String::new(), 0)];
+    let mut visited_dirs: usize = 0;
+
+    while let Some((dir, rel, depth)) = stack.pop() {
+        visited_dirs += 1;
+        if visited_dirs > MAX_LOCAL_ZARR_META_DIRS {
+            return local_zarr_stale_validator();
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            return local_zarr_stale_validator();
+        };
+        for entry in rd.flatten() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let path = entry.path();
+            let child_rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            let recurse = visit_dir(&path, &child_rel, &mut entries);
+            if entries.len() > MAX_LOCAL_ZARR_META_ENTRIES {
+                return local_zarr_stale_validator();
+            }
+            if recurse {
+                if depth >= MAX_LOCAL_ZARR_META_DEPTH {
+                    return local_zarr_stale_validator();
+                }
+                stack.push((path, child_rel, depth + 1));
+            }
+        }
+    }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let hash = local_zarr_meta_hash(&entries);
+    format!("fs:{tag}:{hash:016x}:{}", entries.len())
 }
 
 /// Read at most `cap` bytes from `reader`, returning [`ZarrError::CapExceeded`] if more than
