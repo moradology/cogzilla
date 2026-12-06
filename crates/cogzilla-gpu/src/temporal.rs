@@ -553,23 +553,19 @@ impl GpuTemporalReducer {
     /// Finalize a per-request [`GpuTemporalGrid`] inside ONE `queue.submit()` and ONE readback.
     pub fn finish_grid_buf(
         &mut self,
-        grid: &GpuTemporalGrid,
+        grid: &mut GpuTemporalGrid,
         op: TemporalOp,
         tw: u32,
     ) -> Result<Vec<f32>, GpuError> {
         self.health.check()?;
-        let mut staging_buf = grid.staging_buf.clone();
         let res = self.finish_grid_into(
             &grid.state_buf,
             &grid.out_buf,
-            &mut staging_buf,
+            &mut grid.staging_buf,
             op,
             tw,
             grid.total_state_elems,
         );
-        if matches!(res, Err(GpuError::BufferMap(_) | GpuError::DeviceLost(_))) {
-            grid.staging_buf.destroy();
-        }
         let used_oversized = std::mem::take(&mut self.used_oversized_this_job);
         if res.is_ok() {
             self.maybe_shrink_oversized(used_oversized);
@@ -652,14 +648,15 @@ impl GpuTemporalReducer {
         width: u32,
         height: u32,
     ) -> Result<Vec<f32>, GpuError> {
+        if self.grid_active {
+            return Err(GpuError::Unsupported("reduce_cube called with an active grid".into()));
+        }
         self.health.check()?;
         let op_mode = op.gpu_mode().ok_or_else(|| {
             GpuError::Unsupported(format!("unsupported GPU temporal op '{}'", op.as_str()))
         })?;
-        let w = width as usize;
-        let h = height as usize;
-        let npix = w
-            .checked_mul(h)
+        let npix = (width as usize)
+            .checked_mul(height as usize)
             .ok_or_else(|| GpuError::InvalidDimensions("temporal cube dims overflow".into()))?;
         let t_total = slices.len();
         if npix == 0 || t_total == 0 || t_total != t_vals.len() || t_total != is_last.len() {
@@ -1439,8 +1436,8 @@ mod tests {
             return;
         };
         let mut reducer = GpuTemporalReducer::new(&ctx);
-        let grid_a = reducer.create_grid(4).unwrap();
-        let grid_b = reducer.create_grid(4).unwrap();
+        let mut grid_a = reducer.create_grid(4).unwrap();
+        let mut grid_b = reducer.create_grid(4).unwrap();
         assert!(format!("{grid_a:?}").contains("GpuTemporalGrid"));
 
         // Interleave pushes across two isolated grids to verify no cross-request clobbering.
@@ -1477,8 +1474,8 @@ mod tests {
             )
             .unwrap();
 
-        let out_a = reducer.finish_grid_buf(&grid_a, TemporalOp::Mean, 2).unwrap();
-        let out_b = reducer.finish_grid_buf(&grid_b, TemporalOp::Mean, 2).unwrap();
+        let out_a = reducer.finish_grid_buf(&mut grid_a, TemporalOp::Mean, 2).unwrap();
+        let out_b = reducer.finish_grid_buf(&mut grid_b, TemporalOp::Mean, 2).unwrap();
         assert_eq!(out_a, vec![20.0, 30.0, 40.0, 50.0]);
         assert_eq!(out_b, vec![100.0, 200.0, 300.0, 400.0]);
     }
@@ -1515,7 +1512,7 @@ mod tests {
         // Complete 65 small per-request create_grid/finish_grid_buf cycles while begin_grid is open.
         let small_slices = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         for _ in 0..65 {
-            let grid = reducer.create_grid(4).unwrap();
+            let mut grid = reducer.create_grid(4).unwrap();
             reducer
                 .push_grid_batch(
                     &grid,
@@ -1531,7 +1528,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-            let out = reducer.finish_grid_buf(&grid, TemporalOp::Mean, 2).unwrap();
+            let out = reducer.finish_grid_buf(&mut grid, TemporalOp::Mean, 2).unwrap();
             assert_eq!(out, vec![3.0, 4.0, 5.0, 6.0]);
         }
 
