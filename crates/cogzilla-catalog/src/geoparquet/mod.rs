@@ -167,6 +167,12 @@ impl CurrentCatalogMetadata {
     }
 }
 
+struct CatalogState {
+    current_epoch: Arc<CatalogEpochState>,
+    /// Single-file metadata retained across epoch rotations until the current epoch reopens.
+    last_known_metadata: Option<CurrentCatalogMetadata>,
+}
+
 pub struct GeoparquetCatalog<S: ByteStore = CogStore> {
     io: Arc<S>,
     uri: String,
@@ -176,12 +182,8 @@ pub struct GeoparquetCatalog<S: ByteStore = CogStore> {
     bounds_wgs84: SpatialBoundEvidence,
     total_rows: Option<usize>,
     known_assets: Vec<String>,
-    /// Last-known metadata snapshot for single-file catalogs so `len()`, `bounds_wgs84()`,
-    /// `asset_names()`, and `info_json()` never report an empty catalog between epoch rotation
-    /// (`invalidate()` / `rotate_epoch_if_current()`) and the next partition reopen.
-    last_known_single_file_meta: RwLock<Option<CurrentCatalogMetadata>>,
     opts: GeoparquetOptions,
-    epoch: RwLock<Arc<CatalogEpochState>>,
+    state: RwLock<CatalogState>,
 }
 
 impl<S: ByteStore> std::fmt::Debug for GeoparquetCatalog<S> {
@@ -237,9 +239,11 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 bounds_wgs84,
                 total_rows,
                 known_assets,
-                last_known_single_file_meta: RwLock::new(Some(last_known)),
                 opts,
-                epoch: RwLock::new(Arc::new(CatalogEpochState::with_single_opened(opened))),
+                state: RwLock::new(CatalogState {
+                    current_epoch: Arc::new(CatalogEpochState::with_single_opened(opened)),
+                    last_known_metadata: Some(last_known),
+                }),
             }));
         }
 
@@ -287,9 +291,11 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 bounds_wgs84,
                 total_rows: None,
                 known_assets: Vec::new(),
-                last_known_single_file_meta: RwLock::new(None),
                 opts,
-                epoch: RwLock::new(Arc::new(CatalogEpochState::new(partition_count))),
+                state: RwLock::new(CatalogState {
+                    current_epoch: Arc::new(CatalogEpochState::new(partition_count)),
+                    last_known_metadata: None,
+                }),
             }));
         }
 
@@ -326,9 +332,11 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             bounds_wgs84,
             total_rows,
             known_assets,
-            last_known_single_file_meta: RwLock::new(None),
             opts,
-            epoch: RwLock::new(Arc::new(CatalogEpochState::new(partition_count))),
+            state: RwLock::new(CatalogState {
+                current_epoch: Arc::new(CatalogEpochState::new(partition_count)),
+                last_known_metadata: None,
+            }),
         }))
     }
 
@@ -341,12 +349,14 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
     }
 
     fn current_epoch(&self) -> Arc<CatalogEpochState> {
-        Arc::clone(&self.epoch.read().unwrap_or_else(|e| e.into_inner()))
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&state.current_epoch)
     }
 
     pub fn invalidate(&self) {
         let next = Arc::new(CatalogEpochState::new(self.partitions.len()));
-        *self.epoch.write().unwrap_or_else(|e| e.into_inner()) = next;
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.current_epoch = next;
     }
 
     /// Number of RowGroups whose footer statistics intersect `wgs84_bbox` (across opened partitions).
@@ -364,17 +374,18 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         part_idx: usize,
         stale: &Arc<OpenedPartition>,
     ) {
-        let mut epoch_guard = self.epoch.write().unwrap_or_else(|e| e.into_inner());
-        if !Arc::ptr_eq(&*epoch_guard, observed_epoch) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if !Arc::ptr_eq(&state.current_epoch, observed_epoch) {
             return;
         }
-        let is_still_current = epoch_guard
+        let is_still_current = state
+            .current_epoch
             .opened_partitions
             .get(part_idx)
             .and_then(|slot| slot.get())
             .is_some_and(|cur| Arc::ptr_eq(cur, stale));
         if is_still_current {
-            *epoch_guard = Arc::new(CatalogEpochState::new(self.partitions.len()));
+            state.current_epoch = Arc::new(CatalogEpochState::new(self.partitions.len()));
         }
     }
 
@@ -390,11 +401,11 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 check_child_uri_allowed(self.is_remote, &part.uri)?;
                 let opened = open_parquet_partition(self.io.as_ref(), &part.uri).await?;
                 if self.kind == CatalogSourceKind::SingleFile && part_idx == 0 {
-                    *self
-                        .last_known_single_file_meta
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner()) =
-                        Some(CurrentCatalogMetadata::from_opened(&opened));
+                    let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+                    if Arc::ptr_eq(&state.current_epoch, epoch) {
+                        state.last_known_metadata =
+                            Some(CurrentCatalogMetadata::from_opened(&opened));
+                    }
                 }
                 Ok::<_, CatalogError>(opened)
             })
@@ -404,17 +415,9 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
 
     fn current_metadata(&self) -> CurrentCatalogMetadata {
         if self.kind == CatalogSourceKind::SingleFile {
-            let epoch = self.current_epoch();
-            if let Some(part) = epoch.opened_partitions.first().and_then(|slot| slot.get()) {
-                return CurrentCatalogMetadata::from_opened(part);
-            }
-            if let Some(last) = self
-                .last_known_single_file_meta
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-            {
-                return last;
+            let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(last) = &state.last_known_metadata {
+                return last.clone();
             }
         }
         CurrentCatalogMetadata {

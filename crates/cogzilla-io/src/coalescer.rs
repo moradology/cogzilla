@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use parking_lot::Mutex;
+use dashmap::mapref::entry::Entry;
 use tokio::sync::{Notify, oneshot};
 
 use crate::backend::{
@@ -72,8 +72,7 @@ struct PendingBatch {
     gap_stashes: Vec<GapStashTarget>,
 }
 
-type PendingBatchSlot = Arc<Mutex<Option<PendingBatch>>>;
-type PendingBatchMap = DashMap<u64, PendingBatchSlot, ahash::RandomState>;
+type PendingBatchMap = DashMap<u64, PendingBatch, ahash::RandomState>;
 type RangeResultSender = oneshot::Sender<Result<Bytes, Arc<IoError>>>;
 
 /// Owns a newly installed [`PendingBatch`] from before `tokio::spawn` until `take_batch()`.
@@ -83,7 +82,6 @@ type RangeResultSender = oneshot::Sender<Result<Bytes, Arc<IoError>>>;
 struct BatchOwnerGuard {
     pending: Arc<PendingBatchMap>,
     dataset_id: u64,
-    slot: PendingBatchSlot,
     notify: Arc<Notify>,
     taken: bool,
 }
@@ -91,22 +89,11 @@ struct BatchOwnerGuard {
 impl BatchOwnerGuard {
     fn take_batch(&mut self) -> Option<PendingBatch> {
         self.taken = true;
-        let batch_opt = {
-            let mut guard = self.slot.lock();
-            if guard
-                .as_ref()
-                .is_some_and(|b| Arc::ptr_eq(&b.flush_notify, &self.notify))
-            {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        // Prune idle dataset slot so long-running multi-tenant servers never leak map entries.
-        self.pending.remove_if(&self.dataset_id, |_, v| {
-            Arc::ptr_eq(v, &self.slot) && v.lock().is_none()
-        });
-        batch_opt
+        self.pending
+            .remove_if(&self.dataset_id, |_, batch| {
+                Arc::ptr_eq(&batch.flush_notify, &self.notify)
+            })
+            .map(|(_, batch)| batch)
     }
 }
 
@@ -247,15 +234,9 @@ impl RemoteRangeCoalescer {
             added_bytes = added_bytes.saturating_add(len as u64);
         }
 
-        let slot = self
-            .pending
-            .entry(dataset_id)
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
-            .clone();
-
-        let spawn_flusher = {
-            let mut guard = slot.lock();
-            if let Some(batch) = guard.as_mut() {
+        let spawn_flusher = match self.pending.entry(dataset_id) {
+            Entry::Occupied(mut entry) => {
+                let batch = entry.get_mut();
                 batch.items.extend(new_items);
                 batch.total_bytes = batch.total_bytes.saturating_add(added_bytes);
                 if let Some(gs) = gap_stash
@@ -271,21 +252,18 @@ impl RemoteRangeCoalescer {
                     batch.flush_notify.notify_one();
                 }
                 None
-            } else {
+            }
+            Entry::Vacant(entry) => {
                 let notify = Arc::new(Notify::new());
                 let immediate =
                     new_items.len() >= FLUSH_ITEM_THRESHOLD || added_bytes >= FLUSH_BYTE_THRESHOLD;
-                let mut gap_stashes = Vec::new();
-                if let Some(gs) = gap_stash {
-                    gap_stashes.push(gs);
-                }
-                *guard = Some(PendingBatch {
+                entry.insert(PendingBatch {
                     source,
                     validator,
                     items: new_items,
                     total_bytes: added_bytes,
                     flush_notify: notify.clone(),
-                    gap_stashes,
+                    gap_stashes: gap_stash.into_iter().collect(),
                 });
                 Some((notify, immediate))
             }
@@ -300,19 +278,17 @@ impl RemoteRangeCoalescer {
             let mut owner_guard = BatchOwnerGuard {
                 pending: self.pending.clone(),
                 dataset_id,
-                slot,
-                notify: notify.clone(),
+                notify,
                 taken: false,
             };
             tokio::spawn(async move {
                 if !immediate && !window.is_zero() {
                     tokio::select! {
                         _ = tokio::time::sleep(window) => {}
-                        _ = notify.notified() => {}
+                        _ = owner_guard.notify.notified() => {}
                     }
                 }
-                let batch_opt = owner_guard.take_batch();
-                if let Some(batch) = batch_opt {
+                if let Some(batch) = owner_guard.take_batch() {
                     execute_batch(batch, gap, max_span).await;
                 }
             });
