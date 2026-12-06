@@ -16,6 +16,32 @@ use crate::plan::RenderStyle;
 use super::{TileDispatch, TilerContext};
 
 impl<S: CogBlockStore> TilerContext<S> {
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_passthrough_block(
+        &self,
+        cog: &OpenedCog,
+        ifd_idx: usize,
+        ifd: &IfdMeta,
+        tx: u32,
+        ty: u32,
+        offset: u64,
+        byte_len: u32,
+    ) -> Result<Bytes, TilerError> {
+        let tile_idx = ifd.tile_index(tx, ty, 0) as u32;
+        let raw = self
+            .get_raw_block(cog, ifd_idx, tile_idx, offset, byte_len)
+            .await?;
+        let out = if ifd.compression == Compression::Jpeg
+            && let Some(tables) = ifd.jpeg_tables.as_deref()
+        {
+            splice_jpeg_tables(tables, &raw)
+        } else {
+            raw
+        };
+        self.stats.passthrough_hits.fetch_add(1, Ordering::Relaxed);
+        Ok(out)
+    }
+
     pub(super) async fn try_zero_decode_passthrough<const N: usize>(
         &self,
         cog: &OpenedCog,
@@ -46,22 +72,9 @@ impl<S: CogBlockStore> TilerContext<S> {
             )));
         };
 
-        let tile_idx = ifd.tile_index(tx, ty, 0) as u32;
-        let raw = self
-            .get_raw_block(cog, ifd_idx, tile_idx, offset, byte_len)
+        let out = self
+            .fetch_passthrough_block(cog, ifd_idx, ifd, tx, ty, offset, byte_len)
             .await?;
-
-        let out = if ifd.compression == Compression::Jpeg {
-            if let Some(tables) = ifd.jpeg_tables.as_deref() {
-                splice_jpeg_tables(tables, &raw)
-            } else {
-                raw
-            }
-        } else {
-            raw
-        };
-
-        self.stats.passthrough_hits.fetch_add(1, Ordering::Relaxed);
         Ok(Some((out, crate::dispatch::ExecutionReceipt::passthrough())))
     }
 
@@ -120,17 +133,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         let Some((offset, byte_len)) = ifd.tile_byte_range(tx, ty, 0) else {
             return Ok(None);
         };
-        let tile_idx = ifd.tile_index(tx, ty, 0) as u32;
-        let raw = self
-            .get_raw_block(cog, ifd_idx, tile_idx, offset, byte_len)
+        let out = self
+            .fetch_passthrough_block(cog, ifd_idx, ifd, tx, ty, offset, byte_len)
             .await?;
-        let out = if let Some(tables) = ifd.jpeg_tables.as_deref() {
-            splice_jpeg_tables(tables, &raw)
-        } else {
-            raw
-        };
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
-        self.stats.passthrough_hits.fetch_add(1, Ordering::Relaxed);
         Ok(Some(out))
     }
 }
