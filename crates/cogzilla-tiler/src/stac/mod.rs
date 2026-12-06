@@ -66,7 +66,8 @@ pub(crate) mod tile_helpers;
 
 pub use assets::{
     OpenStacAssetsOpts, ResolvedAssets, StacRasterAsset, finalize_multi_epoch_expr,
-    multi_epoch_slot_epochs, open_multi_epoch_assets, open_stac_assets,
+    multi_epoch_slot_epochs, open_multi_epoch_assets, open_multi_epoch_assets_with_store,
+    open_stac_assets, open_stac_assets_with_store,
 };
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]

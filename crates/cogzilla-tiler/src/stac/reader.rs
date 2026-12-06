@@ -328,11 +328,9 @@ impl<S: CogBlockStore + ZarrByteStore> StacReader<S, S> {
             requested_assets,
             None,
             &crate::stac::assets::OpenStacAssetsOpts {
-                slot_zarr_opts: &[],
-                top_variable: None,
-                top_group: None,
                 expr_raw,
                 nodata,
+                ..Default::default()
             },
         )
         .await
@@ -1282,13 +1280,7 @@ mod tests {
                 parsed,
                 &["multi".into(), "ramp".into()],
                 Some(vec![2, 1]),
-                &crate::stac::assets::OpenStacAssetsOpts {
-                    slot_zarr_opts: &[],
-                    top_variable: None,
-                    top_group: None,
-                    expr_raw: None,
-                    nodata: None,
-                },
+                &crate::stac::assets::OpenStacAssetsOpts::default(),
             )
             .await
             .unwrap();
@@ -1493,13 +1485,7 @@ mod tests {
                 parsed,
                 &["wide".into()],
                 Some(vec![1]),
-                &crate::stac::assets::OpenStacAssetsOpts {
-                    slot_zarr_opts: &[],
-                    top_variable: None,
-                    top_group: None,
-                    expr_raw: None,
-                    nodata: None,
-                },
+                &crate::stac::assets::OpenStacAssetsOpts::default(),
             )
             .await
             .unwrap();
@@ -1848,13 +1834,7 @@ mod tests {
                 parsed,
                 &["multi".into(), "ramp".into()],
                 Some(vec![2, 1]),
-                &crate::stac::assets::OpenStacAssetsOpts {
-                    slot_zarr_opts: &[],
-                    top_variable: None,
-                    top_group: None,
-                    expr_raw: None,
-                    nodata: None,
-                },
+                &crate::stac::assets::OpenStacAssetsOpts::default(),
             )
             .await
             .unwrap();

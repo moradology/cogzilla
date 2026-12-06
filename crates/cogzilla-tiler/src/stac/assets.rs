@@ -298,21 +298,28 @@ struct OpenOneAssetOpts<'a> {
     slot_opt: &'a StacZarrSlotOpts,
     top_variable: Option<&'a str>,
     top_group: Option<&'a str>,
+    top_sel: &'a [String],
+    decode_times: bool,
+    require_pinned: bool,
     cube_hint: Option<&'a [String]>,
     item_rpc: Option<cogzilla_tiff::RpcCoeffs>,
     sidecar_href: Option<&'a str>,
     nodata: Option<f64>,
 }
 
-async fn open_one_asset<S: CogBlockStore + ZarrByteStore>(
+async fn open_one_asset_for<S: CogBlockStore, B: ZarrByteStore>(
     ctx: &TilerContext<S>,
+    zarr_store: &B,
     meta: &StacAssetMeta,
     opts: OpenOneAssetOpts<'_>,
-) -> Result<StacRasterAsset<S>, TilerError> {
+) -> Result<StacRasterAsset<B>, TilerError> {
     let OpenOneAssetOpts {
         slot_opt,
         top_variable,
         top_group,
+        top_sel,
+        decode_times,
+        require_pinned,
         cube_hint,
         item_rpc,
         sidecar_href,
@@ -342,23 +349,24 @@ async fn open_one_asset<S: CogBlockStore + ZarrByteStore>(
                     slot_opt.variable.as_deref().or_else(|| kw_str("variable")).or(top_variable);
                 let grp_hint =
                     slot_opt.group.as_deref().or_else(|| kw_str("group")).or(top_group);
+                let sel = if slot_opt.sel.is_empty() { top_sel } else { slot_opt.sel.as_slice() };
                 let effective_cube_hint = if !meta.cube_data_variables.is_empty() {
                     Some(meta.cube_data_variables.as_slice())
                 } else {
                     cube_hint
                 };
                 let opened = open_zarr_asset(
-                    &ctx.store,
+                    zarr_store,
                     &ctx.zarr_caches,
                     &meta.href,
                     &ZarrAssetOpenOpts {
                         variable_hint: var_hint,
                         group_hint: grp_hint,
-                        sel: &slot_opt.sel,
+                        sel,
                         bidx_0based: slot_opt.bidx_0based,
-                        decode_times: true,
+                        decode_times,
                         cube_vars_hint: effective_cube_hint,
-                        require_pinned: true,
+                        require_pinned,
                     },
                 )
                 .await?;
@@ -366,7 +374,7 @@ async fn open_one_asset<S: CogBlockStore + ZarrByteStore>(
             }
             #[cfg(not(feature = "zarr"))]
             {
-                let _ = (slot_opt, top_variable, top_group, cube_hint);
+                let _ = (zarr_store, slot_opt, top_variable, top_group, top_sel, decode_times, require_pinned, cube_hint);
                 Err(TilerError::NotImplemented(
                     "Zarr STAC assets require the `zarr` feature".into(),
                 ))
@@ -375,8 +383,8 @@ async fn open_one_asset<S: CogBlockStore + ZarrByteStore>(
     }
 }
 
-/// Options for `open_stac_assets`.
-#[derive(Debug, Clone, Copy, Default)]
+/// Options for [`open_stac_assets`] and [`open_multi_epoch_assets_with_store`].
+#[derive(Debug, Clone, Copy)]
 pub struct OpenStacAssetsOpts<'a> {
     /// Per-slot Zarr variable/group/selection options.
     pub slot_zarr_opts: &'a [StacZarrSlotOpts],
@@ -384,10 +392,31 @@ pub struct OpenStacAssetsOpts<'a> {
     pub top_variable: Option<&'a str>,
     /// Top-level Zarr group hint.
     pub top_group: Option<&'a str>,
+    /// Top-level Zarr `sel` fallback when a slot has no explicit `sel`.
+    pub top_sel: &'a [String],
+    /// Whether to decode CF time coordinates when opening Zarr assets.
+    pub decode_times: bool,
+    /// Require Zarr selectors to pin extra dimensions on open.
+    pub require_pinned: bool,
     /// Optional raw expression string (used for asset selection and rewriting).
     pub expr_raw: Option<&'a str>,
     /// Optional nodata override.
     pub nodata: Option<f64>,
+}
+
+impl Default for OpenStacAssetsOpts<'_> {
+    fn default() -> Self {
+        Self {
+            slot_zarr_opts: &[],
+            top_variable: None,
+            top_group: None,
+            top_sel: &[],
+            decode_times: true,
+            require_pinned: true,
+            expr_raw: None,
+            nodata: None,
+        }
+    }
 }
 
 /// Resolve requested STAC asset names and open all referenced COG and Zarr assets concurrently
@@ -398,10 +427,24 @@ pub async fn open_stac_assets<S: CogBlockStore + ZarrByteStore>(
     requested_assets: &[String],
     opts: &OpenStacAssetsOpts<'_>,
 ) -> Result<(Vec<String>, ResolvedAssets<S>, Option<String>), TilerError> {
+    open_stac_assets_with_store(ctx, &ctx.store, item, requested_assets, opts).await
+}
+
+/// Like [`open_stac_assets`], binding opened Zarr assets to an explicit `zarr_store` (e.g. `Arc<S>`).
+pub async fn open_stac_assets_with_store<S: CogBlockStore, B: ZarrByteStore>(
+    ctx: &TilerContext<S>,
+    zarr_store: &B,
+    item: &StacItem,
+    requested_assets: &[String],
+    opts: &OpenStacAssetsOpts<'_>,
+) -> Result<(Vec<String>, ResolvedAssets<B>, Option<String>), TilerError> {
     let OpenStacAssetsOpts {
         slot_zarr_opts,
         top_variable,
         top_group,
+        top_sel,
+        decode_times,
+        require_pinned,
         expr_raw,
         nodata,
     } = *opts;
@@ -419,13 +462,17 @@ pub async fn open_stac_assets<S: CogBlockStore + ZarrByteStore>(
         metas.push((meta, slot_zarr_opts.get(idx).unwrap_or(&default_slot)));
     }
     let resolved_vec = try_join_all(metas.into_iter().map(|(meta, slot_opt)| {
-        open_one_asset(
+        open_one_asset_for(
             ctx,
+            zarr_store,
             meta,
             OpenOneAssetOpts {
                 slot_opt,
                 top_variable,
                 top_group,
+                top_sel,
+                decode_times,
+                require_pinned,
                 cube_hint,
                 item_rpc: item.item_rpc.clone(),
                 sidecar_href: item.rpc_sidecar_href.as_deref(),
@@ -447,6 +494,30 @@ pub async fn open_multi_epoch_assets<S: CogBlockStore + ZarrByteStore>(
     top_group: Option<&str>,
     nodata: Option<f64>,
 ) -> Result<ResolvedAssets<S>, TilerError> {
+    open_multi_epoch_assets_with_store(
+        ctx,
+        &ctx.store,
+        items,
+        plan,
+        &OpenStacAssetsOpts {
+            top_variable,
+            top_group,
+            nodata,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Concurrently open all selected COG/Zarr assets across `1..=4` epochs using full [`OpenStacAssetsOpts`]
+/// and an explicit `zarr_store` (e.g. `Arc<S>`).
+pub async fn open_multi_epoch_assets_with_store<S: CogBlockStore, B: ZarrByteStore>(
+    ctx: &TilerContext<S>,
+    zarr_store: &B,
+    items: &[Arc<StacItem>],
+    plan: &MultiEpochPlan,
+    opts: &OpenStacAssetsOpts<'_>,
+) -> Result<ResolvedAssets<B>, TilerError> {
     let mut metas = Vec::with_capacity(plan.selections.len());
     for sel in &plan.selections {
         let item = &items[sel.epoch_1based - 1];
@@ -467,17 +538,21 @@ pub async fn open_multi_epoch_assets<S: CogBlockStore + ZarrByteStore>(
     }
     let resolved_vec = try_join_all(metas.into_iter().map(
         |(meta, slot_opt, cube_hint, item_rpc, sidecar_href)| {
-            open_one_asset(
+            open_one_asset_for(
                 ctx,
+                zarr_store,
                 meta,
                 OpenOneAssetOpts {
                     slot_opt,
-                    top_variable,
-                    top_group,
+                    top_variable: opts.top_variable,
+                    top_group: opts.top_group,
+                    top_sel: opts.top_sel,
+                    decode_times: opts.decode_times,
+                    require_pinned: opts.require_pinned,
                     cube_hint,
                     item_rpc,
                     sidecar_href,
-                    nodata,
+                    nodata: opts.nodata,
                 },
             )
         },
