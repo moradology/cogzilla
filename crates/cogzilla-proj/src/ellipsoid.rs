@@ -56,6 +56,36 @@ impl Ellipsoid {
         Self { a: r, f: 0.0, e: 0.0, e2: 0.0 }
     }
 
+    /// Returns `true` if `r` is a plausible Earth sphere radius in metres (`6.35e6..=6.40e6`).
+    #[inline]
+    pub(crate) fn is_earth_sphere_radius(r: f64) -> bool {
+        (6.35e6..=6.40e6).contains(&r)
+    }
+
+    /// Resolve a `(a, inv_f)` pair as either an Earth-radius sphere (`inv_f == 0.0`) or a
+    /// WGS84/GRS80-compatible ellipsoid (`|a - WGS84.a| <= 1.0`, `|inv_f - 298.257223563| <= 0.01`).
+    pub(crate) fn resolve_wgs84_or_sphere(
+        a: f64,
+        inv_f: f64,
+        proj_label: &str,
+    ) -> Result<Self, String> {
+        if !a.is_finite() || a <= 0.0 || !inv_f.is_finite() || inv_f < 0.0 {
+            return Err(format!("invalid ellipsoid (a={a}, 1/f={inv_f})"));
+        }
+        if inv_f == 0.0 {
+            if !Self::is_earth_sphere_radius(a) {
+                return Err(format!("sphere radius {a} m is outside Earth range"));
+            }
+            Ok(Self::sphere(a))
+        } else if (a - Self::WGS84.a).abs() <= 1.0 && (inv_f - 298.257_223_563).abs() <= 0.01 {
+            Ok(Self::new(a, inv_f))
+        } else {
+            Err(format!(
+                "unsupported ellipsoid (a={a}, 1/f={inv_f}) for {proj_label}"
+            ))
+        }
+    }
+
     pub fn new(a: f64, inv_f: f64) -> Self {
         if inv_f == 0.0 {
             return Self::sphere(a);

@@ -2364,23 +2364,8 @@ pub(crate) fn build_geostationary_from_metres(
 
 impl EpsgDef {
     pub fn to_model(&self) -> CrsModel {
-        use crate::epsg_extended::ExtMethod as M;
-        let method = match self.method {
-            Method::Tm => M::Tm,
-            Method::Lcc2sp => M::Lcc2sp,
-            Method::Lcc1sp => M::Lcc1sp,
-            Method::Albers => M::Albers,
-            Method::PolarTs => M::PolarTs,
-            Method::PolarK => M::PolarK,
-            Method::Laea => M::Laea,
-            Method::Sinusoidal => M::Sinusoidal,
-            Method::Cea => M::Cea,
-            Method::EqualEarth => M::EqualEarth,
-            Method::OmercA => M::OmercA,
-            Method::OmercB => M::OmercB,
-        };
         build_projected_model_in_crs_units(
-            method,
+            self.method,
             Ellipsoid::new(self.a, self.rf),
             unit_metres(self.unit),
             &self.p,

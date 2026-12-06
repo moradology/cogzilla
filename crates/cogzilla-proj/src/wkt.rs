@@ -280,7 +280,7 @@ fn validate_crs_params_against_expected(
             && (wkt_a - exp_a).abs() <= 1.0)
             || (expected.allow_earth_sphere
                 && wkt_rf == 0.0
-                && (6.35e6..6.40e6).contains(&wkt_a));
+                && Ellipsoid::is_earth_sphere_radius(wkt_a));
         if !sphere_ok {
             let a_mismatch = (wkt_a - exp_a).abs() > 1.0;
             let rf_mismatch = if exp_rf == 0.0 {
@@ -297,33 +297,15 @@ fn validate_crs_params_against_expected(
         }
     }
 
-    // 5. WKT1 TOWGS84 large datum shift on an unshifted WGS84-like CRS
-    if let Some((dx, dy, dz)) = params.towgs84_xyz
-        && expected.datum == ExpectedDatum::Wgs84Like
-        && (dx.abs() > 10.0 || dy.abs() > 10.0 || dz.abs() > 10.0)
-    {
-        return Err(format!(
-            "non-zero TOWGS84[{dx}, {dy}, {dz}] datum shift contradicts WGS84-like {target}"
-        ));
-    }
-    if let Some((rx, ry, rz, ds)) = params.towgs84_rot_scale
-        && expected.datum == ExpectedDatum::Wgs84Like
-        && (rx.abs() > 1e-6 || ry.abs() > 1e-6 || rz.abs() > 1e-6 || ds.abs() > 1e-6)
-    {
-        return Err(format!(
-            "non-zero TOWGS84 rotation/scale [{rx}, {ry}, {rz}, {ds}] contradicts WGS84-like {target}"
-        ));
-    }
-
-    // 6. Prime meridian
-    if let Some(pm_deg) = params.prime_meridian_deg
-        && !expected.non_greenwich_pm_allowed
-        && pm_deg.abs() > 1e-6
-    {
-        return Err(format!(
-            "non-Greenwich prime meridian ({pm_deg}°) contradicts {target}"
-        ));
-    }
+    // 5. WKT1 TOWGS84 large datum shift on an unshifted WGS84-like CRS & 6. Prime meridian
+    check_wgs84_towgs84_and_pm(
+        params,
+        expected.datum == ExpectedDatum::Wgs84Like,
+        !expected.non_greenwich_pm_allowed,
+        1e-6,
+        &format!("contradicts {target}"),
+        &format!("contradicts WGS84-like {target}"),
+    )?;
 
     // 7. Projection method (projected CRSes)
     if let Some(ref method_name) = params.projection_method
@@ -620,31 +602,14 @@ impl ExpectedEpsgParams {
 
         // Fast path: table-driven projected EPSG codes (core or extended) carry exact ellipsoid
         // and projection parameters.
-        use crate::epsg_extended::ExtMethod;
         let table_params = crate::epsg::lookup(code)
-            .map(|def| {
-                let ext_method = match def.method {
-                    Method::Tm => ExtMethod::Tm,
-                    Method::Lcc2sp => ExtMethod::Lcc2sp,
-                    Method::Lcc1sp => ExtMethod::Lcc1sp,
-                    Method::Albers => ExtMethod::Albers,
-                    Method::PolarTs => ExtMethod::PolarTs,
-                    Method::PolarK => ExtMethod::PolarK,
-                    Method::Laea => ExtMethod::Laea,
-                    Method::Sinusoidal => ExtMethod::Sinusoidal,
-                    Method::EqualEarth => ExtMethod::EqualEarth,
-                    Method::Cea => ExtMethod::Cea,
-                    Method::OmercA => ExtMethod::OmercA,
-                    Method::OmercB => ExtMethod::OmercB,
-                };
-                (ext_method, def.a, def.rf, def.p, def.unit)
-            })
+            .map(|def| (def.method, def.a, def.rf, def.p, def.unit))
             .or_else(|| crate::epsg_extended::lookup_proj_params(code));
 
         if let Some((ext_method, a, rf, p, unit)) = table_params {
             let u = unit_metres(unit);
             let (lon0_deg, lat0_deg, k0, standard_parallels, fe, fn_) = match ext_method {
-                ExtMethod::Tm | ExtMethod::Lcc1sp | ExtMethod::ObliqueStere => (
+                Method::Tm | Method::Lcc1sp | Method::ObliqueStere => (
                     Some(p[1]),
                     Some(p[0]),
                     Some(p[2]),
@@ -652,7 +617,7 @@ impl ExpectedEpsgParams {
                     Some(p[3] * u),
                     Some(p[4] * u),
                 ),
-                ExtMethod::Lcc2sp | ExtMethod::Albers => (
+                Method::Lcc2sp | Method::Albers => (
                     Some(p[3]),
                     Some(p[2]),
                     None,
@@ -660,7 +625,7 @@ impl ExpectedEpsgParams {
                     Some(p[4] * u),
                     Some(p[5] * u),
                 ),
-                ExtMethod::PolarTs => (
+                Method::PolarTs => (
                     Some(p[1]),
                     Some(if p[0] >= 0.0 { 90.0 } else { -90.0 }),
                     None,
@@ -668,7 +633,7 @@ impl ExpectedEpsgParams {
                     Some(p[2] * u),
                     Some(p[3] * u),
                 ),
-                ExtMethod::PolarK => (
+                Method::PolarK => (
                     Some(p[2]),
                     Some(if p[0] >= 0.0 { 90.0 } else { -90.0 }),
                     Some(p[1]),
@@ -676,22 +641,22 @@ impl ExpectedEpsgParams {
                     Some(p[3] * u),
                     Some(p[4] * u),
                 ),
-                ExtMethod::Laea | ExtMethod::Somerc => {
+                Method::Laea | Method::Somerc => {
                     (Some(p[1]), Some(p[0]), None, None, Some(p[2] * u), Some(p[3] * u))
                 }
-                ExtMethod::Sinusoidal | ExtMethod::EqualEarth => {
+                Method::Sinusoidal | Method::EqualEarth => {
                     (Some(p[0]), None, None, None, Some(p[1] * u), Some(p[2] * u))
                 }
-                ExtMethod::Cea | ExtMethod::Merc2sp => {
+                Method::Cea | Method::Merc2sp => {
                     (Some(p[1]), None, None, None, Some(p[2] * u), Some(p[3] * u))
                 }
-                ExtMethod::Merc1sp => {
+                Method::Merc1sp => {
                     (Some(p[0]), None, Some(p[1]), None, Some(p[2] * u), Some(p[3] * u))
                 }
-                ExtMethod::Eqc => {
+                Method::Eqc => {
                     (Some(p[2]), Some(p[0]), None, None, Some(p[3] * u), Some(p[4] * u))
                 }
-                ExtMethod::OmercA | ExtMethod::OmercB => (
+                Method::OmercA | Method::OmercB => (
                     Some(p[1]),
                     Some(p[0]),
                     Some(p[4]),
@@ -1094,6 +1059,41 @@ fn parse_esri_geostationary_option(root: &WktNode<'_>) -> Result<Option<SweepAxi
     Ok(opt_sweep)
 }
 
+fn check_wgs84_towgs84_and_pm(
+    params: &DeclaredCrsParams,
+    check_towgs84: bool,
+    check_pm: bool,
+    pm_tol: f64,
+    pm_reason: &str,
+    towgs_reason: &str,
+) -> Result<(), String> {
+    if check_towgs84 {
+        if let Some((dx, dy, dz)) = params.towgs84_xyz
+            && (dx.abs() > 10.0 || dy.abs() > 10.0 || dz.abs() > 10.0)
+        {
+            return Err(format!(
+                "non-zero TOWGS84[{dx}, {dy}, {dz}] datum shift {towgs_reason}"
+            ));
+        }
+        if let Some((rx, ry, rz, ds)) = params.towgs84_rot_scale
+            && (rx.abs() > 1e-6 || ry.abs() > 1e-6 || rz.abs() > 1e-6 || ds.abs() > 1e-6)
+        {
+            return Err(format!(
+                "non-zero TOWGS84 rotation/scale [{rx}, {ry}, {rz}, {ds}] {towgs_reason}"
+            ));
+        }
+    }
+    if check_pm
+        && let Some(pm_deg) = params.prime_meridian_deg
+        && pm_deg.abs() > pm_tol
+    {
+        return Err(format!(
+            "non-Greenwich prime meridian ({pm_deg}°) {pm_reason}"
+        ));
+    }
+    Ok(())
+}
+
 /// Validate that an authority-free WKT projected CRS (such as Mollweide or Geostationary)
 /// uses a WGS84-compatible ellipsoid/datum with no non-zero 7-parameter `TOWGS84` shift
 /// and a Greenwich prime meridian.
@@ -1103,24 +1103,11 @@ fn validate_wgs84_compatible_wkt_params(
 ) -> Result<Ellipsoid, String> {
     // Resolve ellipsoid (WGS84/GRS80 or Earth-radius sphere).
     let is_sphere = matches!(params.ellipsoid, Some((_, rf)) if rf == 0.0);
-    let ellip = if let Some((a, rf)) = params.ellipsoid {
-        if !a.is_finite() || a <= 0.0 || !rf.is_finite() || rf < 0.0 {
-            return Err(format!("invalid ellipsoid (a={a}, 1/f={rf})"));
+    let ellip = match params.ellipsoid {
+        Some((a, rf)) => {
+            Ellipsoid::resolve_wgs84_or_sphere(a, rf, &format!("{proj_label} projection"))?
         }
-        if rf == 0.0 {
-            if !(6.35e6..=6.40e6).contains(&a) {
-                return Err(format!("sphere radius {a} m is outside Earth range"));
-            }
-            Ellipsoid::sphere(a)
-        } else if (a - Ellipsoid::WGS84.a).abs() <= 1.0 && (rf - 298.257_223_563).abs() <= 0.01 {
-            Ellipsoid::new(a, rf)
-        } else {
-            return Err(format!(
-                "unsupported ellipsoid (a={a}, 1/f={rf}) for {proj_label} projection"
-            ));
-        }
-    } else {
-        Ellipsoid::WGS84
+        None => Ellipsoid::WGS84,
     };
 
     // Validate positive datum compatibility with WGS84: any named datum must be recognized as
@@ -1177,27 +1164,8 @@ fn validate_wgs84_compatible_wkt_params(
             "unsupported base geographic CRS EPSG:{base_geog} for {proj_label} projection"
         ));
     }
-    if let Some((dx, dy, dz)) = params.towgs84_xyz
-        && (dx.abs() > 10.0 || dy.abs() > 10.0 || dz.abs() > 10.0)
-    {
-        return Err(format!(
-            "unsupported non-zero TOWGS84[{dx}, {dy}, {dz}] datum shift for {proj_label} projection"
-        ));
-    }
-    if let Some((rx, ry, rz, ds)) = params.towgs84_rot_scale
-        && (rx.abs() > 1e-6 || ry.abs() > 1e-6 || rz.abs() > 1e-6 || ds.abs() > 1e-6)
-    {
-        return Err(format!(
-            "unsupported non-zero TOWGS84 rotation/scale [{rx}, {ry}, {rz}, {ds}] for {proj_label} projection"
-        ));
-    }
-    if let Some(pm_deg) = params.prime_meridian_deg
-        && pm_deg.abs() > 1e-4
-    {
-        return Err(format!(
-            "unsupported non-Greenwich prime meridian ({pm_deg}°) for {proj_label} projection"
-        ));
-    }
+    let reason = format!("for {proj_label} projection");
+    check_wgs84_towgs84_and_pm(params, true, true, 1e-4, &reason, &reason)?;
 
     Ok(ellip)
 }
