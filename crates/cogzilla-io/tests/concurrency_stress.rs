@@ -627,30 +627,11 @@ async fn invalidate_uri_never_deadlocks_inflight_open_waiters_and_revalidate_ret
     use std::sync::atomic::AtomicUsize;
 
     // Minimal self-contained 16x16 uint8 uncompressed classic TIFF (no external fixture needed).
-    let mut tiff = Vec::<u8>::new();
-    tiff.extend_from_slice(b"II");
-    tiff.extend_from_slice(&42u16.to_le_bytes());
-    tiff.extend_from_slice(&8u32.to_le_bytes());
-    let num_entries: u16 = 8;
-    let data_offset = (8 + 2 + (num_entries as usize) * 12 + 4) as u32;
-    tiff.extend_from_slice(&num_entries.to_le_bytes());
-    let mut entry = |tag: u16, ty: u16, cnt: u32, val: u32| {
-        tiff.extend_from_slice(&tag.to_le_bytes());
-        tiff.extend_from_slice(&ty.to_le_bytes());
-        tiff.extend_from_slice(&cnt.to_le_bytes());
-        tiff.extend_from_slice(&val.to_le_bytes());
-    };
-    entry(256, 4, 1, 16); // ImageWidth
-    entry(257, 4, 1, 16); // ImageLength
-    entry(258, 3, 1, 8); // BitsPerSample
-    entry(259, 3, 1, 1); // Compression = None
-    entry(262, 3, 1, 1); // Photometric = MinIsBlack
-    entry(273, 4, 1, data_offset); // StripOffsets
-    entry(278, 4, 1, 16); // RowsPerStrip
-    entry(279, 4, 1, 256); // StripByteCounts
-    tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
-    tiff.extend(std::iter::repeat_n(42u8, 256));
-    let fixture = Arc::new(tiff);
+    let fixture = Arc::new(
+        cogzilla_tiff::fixture::RawTiffBuilder::new(16, 16)
+            .pixels_u8(&[42u8; 256])
+            .build(),
+    );
 
     let reval_hits = Arc::new(AtomicUsize::new(0));
     let reval_hits_srv = reval_hits.clone();

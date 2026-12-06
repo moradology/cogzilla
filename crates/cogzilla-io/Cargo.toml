@@ -74,6 +74,7 @@ web-sys.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cogzilla-codec = { workspace = true, default-features = true, features = ["c-codecs"] }
 cogzilla-io = { path = ".", features = ["test-util"] }
+cogzilla-tiff = { workspace = true, features = ["test-util"] }
 
 [[test]]
 name = "s3_robustness"
