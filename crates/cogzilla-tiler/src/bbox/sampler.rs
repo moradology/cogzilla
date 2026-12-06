@@ -240,40 +240,20 @@ impl NearestGrid {
 }
 
 pub(super) struct BboxSampler<'a> {
-    pub probe: cogzilla_raster::work::CancelProbe,
-    pub w: usize,
-    pub h: usize,
-    pub ifd_width: u32,
-    pub ifd_height: u32,
-    pub ifd_tile_width: u32,
-    pub ifd_tile_height: u32,
-    pub tx0: u32,
-    pub ty0: u32,
-    pub grid_w: u32,
-    pub grid_h: u32,
+    params: BboxSamplerParams<'a>,
     pub grid_len: usize,
-    pub num_cogs: usize,
-    pub is_single_planar: bool,
-    pub planar_bands: &'a [u16],
-    pub band_scale_offsets: &'a [(f32, f32)],
-    pub apply_source_unscale: bool,
-    pub nodata_override: Option<f64>,
-    pub resample: ResampleMode,
-    pub footprint_sx: f32,
-    pub footprint_sy: f32,
-    pub oblique: Option<crate::geo::PixelFootprint>,
-    pub widen_kernel: bool,
-    pub native_dem_dxy: Option<(f32, f32)>,
-    pub dlx: f64,
-    pub dly: f64,
-    pub ground_meters_scale: Option<(f64, f64)>,
-    pub is_geographic_crs: bool,
-    pub coord_map: &'a BboxCoordMap,
-    pub cog_tiles: &'a [Vec<Option<Arc<DecodedTile>>>],
     wide_cell: OnceCell<Option<WidenedSampler>>,
     ms_wide_cell: OnceCell<Option<WidenedSampler>>,
     nearest_grid: OnceCell<Option<NearestGrid>>,
     dem_math_cell: OnceCell<Vec<Option<DecodedBand>>>,
+}
+
+impl<'a> std::ops::Deref for BboxSampler<'a> {
+    type Target = BboxSamplerParams<'a>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.params
+    }
 }
 
 pub(super) struct BboxSamplerParams<'a> {
@@ -309,38 +289,11 @@ pub(super) struct BboxSamplerParams<'a> {
 }
 
 impl<'a> BboxSampler<'a> {
-    pub(super) fn new(p: BboxSamplerParams<'a>) -> Self {
+    pub(super) fn new(params: BboxSamplerParams<'a>) -> Self {
+        let grid_len = (params.grid_w * params.grid_h) as usize;
         Self {
-            probe: p.probe,
-            w: p.w,
-            h: p.h,
-            ifd_width: p.ifd_width,
-            ifd_height: p.ifd_height,
-            ifd_tile_width: p.ifd_tile_width,
-            ifd_tile_height: p.ifd_tile_height,
-            tx0: p.tx0,
-            ty0: p.ty0,
-            grid_w: p.grid_w,
-            grid_h: p.grid_h,
-            grid_len: (p.grid_w * p.grid_h) as usize,
-            num_cogs: p.num_cogs,
-            is_single_planar: p.is_single_planar,
-            planar_bands: p.planar_bands,
-            band_scale_offsets: p.band_scale_offsets,
-            apply_source_unscale: p.apply_source_unscale,
-            nodata_override: p.nodata_override,
-            resample: p.resample,
-            footprint_sx: p.footprint_sx,
-            footprint_sy: p.footprint_sy,
-            oblique: p.oblique,
-            widen_kernel: p.widen_kernel,
-            native_dem_dxy: p.native_dem_dxy,
-            dlx: p.dlx,
-            dly: p.dly,
-            ground_meters_scale: p.ground_meters_scale,
-            is_geographic_crs: p.is_geographic_crs,
-            coord_map: p.coord_map,
-            cog_tiles: p.cog_tiles,
+            params,
+            grid_len,
             wide_cell: OnceCell::new(),
             ms_wide_cell: OnceCell::new(),
             nearest_grid: OnceCell::new(),
