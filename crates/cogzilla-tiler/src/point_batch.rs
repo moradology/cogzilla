@@ -267,7 +267,7 @@ impl<'a, K: Copy + Eq + std::hash::Hash> TileLookup<'a, K> {
 }
 
 #[inline]
-fn nearest_point_cell(coord: f64, dim: i64) -> Option<i64> {
+pub(crate) fn nearest_point_cell(coord: f64, dim: i64) -> Option<i64> {
     if !coord.is_finite() {
         return None;
     }
