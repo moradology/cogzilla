@@ -1,5 +1,8 @@
 //! HTTP/1.1 + HTTP/2 TCP listener lifecycle and graceful connection draining.
 
+mod write_timeout;
+use write_timeout::WriteTimeout;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +20,12 @@ use cogzilla_api::handle_request;
 
 /// Environment variable overriding the maximum number of concurrent TCP connections.
 pub const MAX_CONNECTIONS_ENV: &str = "COGZILLA_MAX_CONNECTIONS";
+
+/// Environment variable overriding the maximum time a socket write may stall.
+pub const RESPONSE_WRITE_TIMEOUT_ENV: &str = "COGZILLA_RESPONSE_WRITE_TIMEOUT_SECS";
+
+/// Default idle timeout for writes on an accepted connection.
+pub const DEFAULT_RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default deadline for receiving a complete request head (or initial protocol bytes).
 pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -39,6 +48,8 @@ pub struct ServerLimits {
     /// Maximum time a newly accepted connection may spend before sending a complete
     /// HTTP/1.1 or HTTP/2 request head (also applied as the HTTP/1.1 `header_read_timeout`).
     pub header_read_timeout: Duration,
+    /// Maximum time a pending transport write may stall.
+    pub response_write_timeout: Duration,
     /// Interval between HTTP/2 `PING` keep-alive frames on idle connections.
     pub h2_keep_alive_interval: Duration,
     /// Timeout waiting for an HTTP/2 `PING` acknowledgement before closing the connection.
@@ -53,6 +64,7 @@ impl Default for ServerLimits {
     fn default() -> Self {
         Self {
             header_read_timeout: DEFAULT_HEADER_READ_TIMEOUT,
+            response_write_timeout: DEFAULT_RESPONSE_WRITE_TIMEOUT,
             h2_keep_alive_interval: DEFAULT_H2_KEEP_ALIVE_INTERVAL,
             h2_keep_alive_timeout: DEFAULT_H2_KEEP_ALIVE_TIMEOUT,
             h2_max_concurrent_streams: DEFAULT_H2_MAX_CONCURRENT_STREAMS,
@@ -62,7 +74,7 @@ impl Default for ServerLimits {
 }
 
 impl ServerLimits {
-    /// Load listener limits from defaults, applying `COGZILLA_MAX_CONNECTIONS` if set.
+    /// Apply `COGZILLA_MAX_CONNECTIONS` and `COGZILLA_RESPONSE_WRITE_TIMEOUT_SECS` to the defaults.
     pub fn from_env() -> Self {
         Self::from_lookup(&|k| std::env::var(k).ok())
     }
@@ -81,6 +93,16 @@ impl ServerLimits {
                         "invalid max connections value; using default"
                     );
                 }
+            }
+        }
+        if let Some(raw) = lookup(RESPONSE_WRITE_TIMEOUT_ENV) {
+            match raw.trim().parse::<u64>() {
+                Ok(secs) if secs > 0 => limits.response_write_timeout = Duration::from_secs(secs),
+                _ => tracing::warn!(
+                    env = RESPONSE_WRITE_TIMEOUT_ENV,
+                    value = %raw,
+                    "invalid write timeout; using default"
+                ),
             }
         }
         limits
@@ -226,7 +248,7 @@ where
                 .keep_alive_timeout(limits.h2_keep_alive_timeout)
                 .max_concurrent_streams(limits.h2_max_concurrent_streams);
 
-            let io = TokioIo::new(stream);
+            let io = TokioIo::new(WriteTimeout::new(stream, limits.response_write_timeout));
             let conn = builder.serve_connection(io, svc).into_owned();
             let fut = watcher.watch(conn);
             tokio::pin!(fut);

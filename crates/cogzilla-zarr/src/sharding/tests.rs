@@ -736,3 +736,36 @@ fn shard_index_cache_fifo_bounds_and_remove_cleans_queue() {
         assert!(g.get("c").is_some());
     }
 }
+
+#[tokio::test]
+async fn evicted_shard_index_can_be_read_again() {
+    let cfg = minimal_sharding_cfg(vec![1]);
+    let cache = ShardIndexCache::with_capacity(1);
+    let mut store = crate::MemoryStore::new();
+    let index = [0u64, 1].into_iter().flat_map(u64::to_le_bytes);
+    store.insert(
+        "shard",
+        std::iter::once(42).chain(index).collect::<Vec<_>>(),
+    );
+
+    let first = cache
+        .get_or_fetch(&store, "shard", &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        cache
+            .get_or_fetch(&store, "missing", &cfg)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let again = cache
+        .get_or_fetch(&store, "shard", &cfg)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!Arc::ptr_eq(&first, &again));
+    assert_eq!(again.entries, [Some((0, 1))]);
+    assert_eq!(cache.indices.read().unwrap().map.len(), 1);
+}
