@@ -422,26 +422,18 @@ impl<S: CogBlockStore> TilerContext<S> {
         // Read the GPU slot once: it may fill mid-request, and the branches below must agree.
         let gpu = self.gpu.get();
 
-        let mut single_math_read = None;
-        let mut multi_math_blocks = None;
-
-        if let Some(prog) = elev.math {
-            match *source {
+        let math_blocks = if let Some(prog) = elev.math {
+            Some(match *source {
                 TileSourceKind::Single { cog, .. } => {
-                    let mut read = Box::pin(self.read_terrain_blocks(
+                    let fetched = Box::pin(self.read_terrain_blocks(
                         cog,
                         ifd_idx,
-                        super::context::TerrainBlockRead {
-                            tile_range,
-                            band_1based: elev.band_1based,
-                            math: Some(prog),
-                            unscale: req.unscale,
-                            defer_math: gpu.is_some(),
-                        },
+                        tile_range,
+                        &prog.used_bands,
                     ))
                     .await?;
                     if let Some(gpu) = gpu {
-                        let ref_vecs: Vec<_> = prog.used_bands.iter().map(|&b| read.band(b)).collect();
+                        let ref_vecs: Vec<_> = prog.used_bands.iter().map(|&b| fetched.band(b)).collect();
                         let srcs: Vec<BandSource<'_>> = prog
                             .used_bands
                             .iter()
@@ -463,8 +455,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                             return Ok((bytes, ExecutionReceipt::gpu()));
                         }
                     }
-                    read.compute_math(cog, prog, req.unscale);
-                    single_math_read = Some(read);
+                    fetched.eval_math(cog, prog, req.unscale)
                 }
                 TileSourceKind::Multi { cogs, all_refs, .. } => {
                     let apply_unscale = req.unscale && req.style.needs_source_unscale(req.format);
@@ -490,12 +481,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                         });
                         inputs.push((&all_refs[idx][..], None, scale_offset));
                     }
-                    multi_math_blocks = Some(super::block_in_place_if_multithread(true, || {
+                    super::block_in_place_if_multithread(true, || {
                         cogzilla_kernel::band_math_blocks(prog, &inputs)
-                    }));
+                    })
                 }
-            }
-        }
+            })
+        } else {
+            None
+        };
 
         let mut gpu_decision = if elev.math.is_some() && gpu.is_some() {
             GpuDecision::Declined
@@ -506,18 +499,11 @@ impl<S: CogBlockStore> TilerContext<S> {
         let batch;
         let batch_refs;
         let math_refs;
-        let multi_refs;
-        let src = if let Some(read) = &single_math_read {
-            math_refs = read.refs(elev.band_1based);
+        let src = if let Some(blocks) = &math_blocks {
+            math_refs = blocks.iter().map(Option::as_ref).collect::<Vec<_>>();
             BandSource::new(
                 ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
                 tx0, ty0, grid_w, grid_h, &math_refs,
-            )
-        } else if let Some(blocks) = &multi_math_blocks {
-            multi_refs = blocks.iter().map(Option::as_ref).collect::<Vec<_>>();
-            BandSource::new(
-                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
-                tx0, ty0, grid_w, grid_h, &multi_refs,
             )
         } else {
             let apply_unscale = match source {

@@ -32,14 +32,12 @@ enum AlphaTileSample {
     Continuous(Vec<f32>),
 }
 
-/// The blocks a terrain algorithm reads over a tile's window: one band's, or band math's
-/// over the bands it reads, block by block ([`cogzilla_kernel::band_math_blocks`]).
+/// Fetched COG blocks for a tile range before band-math evaluation.
 pub(super) struct TerrainBlocks {
     tiles: Vec<Option<Arc<cogzilla_codec::DecodedTile>>>,
     planar: bool,
     planes: Vec<u16>,
     per_plane: usize,
-    math: Option<Vec<Option<cogzilla_codec::DecodedBand>>>,
 }
 
 impl TerrainBlocks {
@@ -53,18 +51,13 @@ impl TerrainBlocks {
         blocks.iter().map(|opt| opt.as_ref().and_then(|t| t.bands.get(in_decoded))).collect()
     }
 
-    /// The blocks read as the algorithm's one band.
-    pub(super) fn refs(&self, band_1based: u16) -> Vec<Option<&cogzilla_codec::DecodedBand>> {
-        match &self.math {
-            Some(blocks) => blocks.iter().map(Option::as_ref).collect(),
-            None => self.band(band_1based),
-        }
-    }
-
-    pub(super) fn compute_math(&mut self, cog: &OpenedCog, prog: &ExprProgram, unscale: bool) {
-        if self.math.is_some() {
-            return;
-        }
+    /// Consume the fetched input blocks and evaluate `prog` block-by-block on the CPU.
+    pub(super) fn eval_math(
+        self,
+        cog: &OpenedCog,
+        prog: &ExprProgram,
+        unscale: bool,
+    ) -> Vec<Option<cogzilla_codec::DecodedBand>> {
         let refs: Vec<_> = prog.used_bands.iter().map(|&b| self.band(b)).collect();
         let inputs: Vec<_> = prog
             .used_bands
@@ -72,8 +65,7 @@ impl TerrainBlocks {
             .zip(&refs)
             .map(|(&b, r)| (&r[..], None, unscale.then(|| band_scale_offset(cog, b))))
             .collect();
-        let blocks = block_in_place_if_multithread(true, || cogzilla_kernel::band_math_blocks(prog, &inputs));
-        self.math = Some(blocks);
+        block_in_place_if_multithread(true, || cogzilla_kernel::band_math_blocks(prog, &inputs))
     }
 }
 
@@ -82,29 +74,17 @@ pub(super) fn band_scale_offset(cog: &OpenedCog, b_1based: u16) -> (f32, f32) {
     (cog.index.scales.get(b).copied().unwrap_or(1.0), cog.index.offsets.get(b).copied().unwrap_or(0.0))
 }
 
-/// Parameters for reading terrain or band-math blocks for a tile range.
-pub(super) struct TerrainBlockRead<'a> {
-    pub(super) tile_range: (u32, u32, u32, u32),
-    pub(super) band_1based: u16,
-    pub(super) math: Option<&'a ExprProgram>,
-    pub(super) unscale: bool,
-    pub(super) defer_math: bool,
-}
-
 impl<S: CogBlockStore> TilerContext<S> {
     pub(super) async fn read_terrain_blocks(
         &self,
         cog: &OpenedCog,
         ifd_idx: usize,
-        req: TerrainBlockRead<'_>,
+        tile_range: (u32, u32, u32, u32),
+        bands: &[u16],
     ) -> Result<TerrainBlocks, TilerError> {
-        let (tx0, tx1, ty0, ty1) = req.tile_range;
+        let (tx0, tx1, ty0, ty1) = tile_range;
         let ifd = &cog.index.ifds[ifd_idx];
-        // The bands read: the one asked for, or those of the band math over them.
-        let wanted: Vec<u16> = req
-            .math
-            .map_or_else(|| vec![req.band_1based], |prog| prog.used_bands.clone());
-        for &b in &wanted {
+        for &b in bands {
             if b == 0 || b > ifd.samples_per_pixel {
                 return Err(TilerError::band_out_of_range(
                     usize::from(b),
@@ -114,7 +94,11 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
         // A chunky raster's blocks hold every band; a planar one's, one band each.
         let planar = matches!(ifd.planar_config, PlanarConfig::Planar);
-        let planes: Vec<u16> = if planar { wanted.iter().map(|b| b - 1).collect() } else { vec![wanted[0] - 1] };
+        let planes: Vec<u16> = if planar {
+            bands.iter().map(|b| b - 1).collect()
+        } else {
+            bands.first().map(|&b| b - 1).into_iter().collect()
+        };
         let per_plane = ((tx1 - tx0 + 1) * (ty1 - ty0 + 1)) as usize;
         let mut indices = Vec::with_capacity(per_plane * planes.len());
         for &plane in &planes {
@@ -125,13 +109,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             }
         }
         let tiles = self.get_blocks(cog, ifd_idx, &indices).await?;
-        let mut read = TerrainBlocks { tiles, planar, planes, per_plane, math: None };
-        if let Some(prog) = req.math
-            && !req.defer_math
-        {
-            read.compute_math(cog, prog, req.unscale);
-        }
-        Ok(read)
+        Ok(TerrainBlocks { tiles, planar, planes, per_plane })
     }
 }
 
@@ -840,31 +818,24 @@ mod tests {
         let t0 = Arc::new(DecodedTile {
             bands: vec![make_const_band(2, 2, 3.0), make_const_band(2, 2, 4.0)],
         });
-        let mut chunky = TerrainBlocks {
+        let chunky = TerrainBlocks {
             tiles: vec![Some(t0), None],
             planar: false,
             planes: vec![0],
             per_plane: 2,
-            math: None,
         };
         let b1 = chunky.band(1);
         assert_eq!(b1.len(), 2);
         assert_eq!(b1[0].unwrap().data.get_f32(0), 3.0);
         assert!(b1[1].is_none());
-        assert_eq!(chunky.refs(2)[0].unwrap().data.get_f32(0), 4.0);
+        assert_eq!(chunky.band(2)[0].unwrap().data.get_f32(0), 4.0);
 
-        // Compute math without unscale: b1 + b2 * 2 = 3 + 4 * 2 = 11
+        // Evaluate math without unscale: b1 + b2 * 2 = 3 + 4 * 2 = 11
         let prog = ExprProgram::compile("b1 + b2 * 2").expect("valid expr");
-        chunky.compute_math(&cog, &prog, false);
-        let refs = chunky.refs(1);
-        assert_eq!(refs.len(), 2);
-        assert!((refs[0].unwrap().data.get_f32(0) - 11.0).abs() < 1e-5);
-        assert!(refs[1].is_none());
-
-        // Calling compute_math a second time is a no-op (keeps first computed result)
-        let other_prog = ExprProgram::compile("b1 * 100").expect("valid expr");
-        chunky.compute_math(&cog, &other_prog, false);
-        assert!((chunky.refs(1)[0].unwrap().data.get_f32(0) - 11.0).abs() < 1e-5);
+        let evaluated = chunky.eval_math(&cog, &prog, false);
+        assert_eq!(evaluated.len(), 2);
+        assert!((evaluated[0].as_ref().unwrap().data.get_f32(0) - 11.0).abs() < 1e-5);
+        assert!(evaluated[1].is_none());
 
         // Planar layout with unscale = true:
         // b1_phys = 3*2 + 1 = 7, b2_phys = 4*0.5 + 10 = 12 => b1 + b2 * 2 = 31
@@ -874,17 +845,16 @@ mod tests {
         let p1 = Arc::new(DecodedTile {
             bands: vec![make_const_band(2, 2, 4.0)],
         });
-        let mut planar = TerrainBlocks {
+        let planar = TerrainBlocks {
             tiles: vec![Some(p0), Some(p1)],
             planar: true,
             planes: vec![0, 1],
             per_plane: 1,
-            math: None,
         };
         assert_eq!(planar.band(1)[0].unwrap().data.get_f32(0), 3.0);
         assert_eq!(planar.band(2)[0].unwrap().data.get_f32(0), 4.0);
-        planar.compute_math(&cog, &prog, true);
-        assert!((planar.refs(1)[0].unwrap().data.get_f32(0) - 31.0).abs() < 1e-5);
+        let evaluated = planar.eval_math(&cog, &prog, true);
+        assert!((evaluated[0].as_ref().unwrap().data.get_f32(0) - 31.0).abs() < 1e-5);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -915,76 +885,31 @@ mod tests {
         let ctx = TilerContext::new(store.clone(), 4 * 1024 * 1024);
 
         // Band 0 rejected
-        let err_zero = ctx
-            .read_terrain_blocks(
-                &cog,
-                0,
-                TerrainBlockRead {
-                    tile_range: (0, 0, 0, 0),
-                    band_1based: 0,
-                    math: None,
-                    unscale: false,
-                    defer_math: false,
-                },
-            )
-            .await;
+        let err_zero = ctx.read_terrain_blocks(&cog, 0, (0, 0, 0, 0), &[0]).await;
         assert!(matches!(err_zero, Err(TilerError::BadRequest(_))));
 
         // Band > samples_per_pixel rejected
-        let err_oob = ctx
-            .read_terrain_blocks(
-                &cog,
-                0,
-                TerrainBlockRead {
-                    tile_range: (0, 0, 0, 0),
-                    band_1based: 3,
-                    math: None,
-                    unscale: false,
-                    defer_math: false,
-                },
-            )
-            .await;
+        let err_oob = ctx.read_terrain_blocks(&cog, 0, (0, 0, 0, 0), &[3]).await;
         assert!(matches!(err_oob, Err(TilerError::BadRequest(_))));
 
         // Expression referencing out-of-range band rejected
         let bad_prog = ExprProgram::compile("b1 + b4").expect("valid expr");
         let err_expr = ctx
-            .read_terrain_blocks(
-                &cog,
-                0,
-                TerrainBlockRead {
-                    tile_range: (0, 0, 0, 0),
-                    band_1based: 1,
-                    math: Some(&bad_prog),
-                    unscale: false,
-                    defer_math: false,
-                },
-            )
+            .read_terrain_blocks(&cog, 0, (0, 0, 0, 0), &bad_prog.used_bands)
             .await;
         assert!(matches!(err_expr, Err(TilerError::BadRequest(_))));
 
-        // Valid chunky read with defer_math = true leaves math=None until compute_math is called
+        // Valid chunky read fetches raw bands and eval_math consumes them
         let prog = ExprProgram::compile("b1 + b2").expect("valid expr");
-        let mut deferred = ctx
-            .read_terrain_blocks(
-                &cog,
-                0,
-                TerrainBlockRead {
-                    tile_range: (0, 0, 0, 0),
-                    band_1based: 1,
-                    math: Some(&prog),
-                    unscale: false,
-                    defer_math: true,
-                },
-            )
+        let fetched = ctx
+            .read_terrain_blocks(&cog, 0, (0, 0, 0, 0), &prog.used_bands)
             .await
-            .expect("deferred read ok");
-        assert!(deferred.math.is_none());
-        assert_eq!(deferred.refs(1)[0].unwrap().data.get_f32(0), 10.0);
-        deferred.compute_math(&cog, &prog, false);
-        assert_eq!(deferred.refs(1)[0].unwrap().data.get_f32(0), 30.0);
+            .expect("chunky read ok");
+        assert_eq!(fetched.band(1)[0].unwrap().data.get_f32(0), 10.0);
+        let evaluated = fetched.eval_math(&cog, &prog, false);
+        assert_eq!(evaluated[0].as_ref().unwrap().data.get_f32(0), 30.0);
 
-        // Valid planar read with defer_math = false evaluates immediately
+        // Valid planar read fetches separate planes and eval_math combines them
         let mut planar_bytes = vec![7u8; px_count];
         planar_bytes.extend(vec![13u8; px_count]);
         store.insert("mem://planar.tif", planar_bytes);
@@ -1000,22 +925,12 @@ mod tests {
             vec![0.0, 0.0],
         );
         planar_cog.id = 102;
-        let eager = ctx
-            .read_terrain_blocks(
-                &planar_cog,
-                0,
-                TerrainBlockRead {
-                    tile_range: (0, 0, 0, 0),
-                    band_1based: 1,
-                    math: Some(&prog),
-                    unscale: false,
-                    defer_math: false,
-                },
-            )
+        let fetched = ctx
+            .read_terrain_blocks(&planar_cog, 0, (0, 0, 0, 0), &prog.used_bands)
             .await
-            .expect("planar eager read ok");
-        assert!(eager.math.is_some());
-        assert_eq!(eager.refs(1)[0].unwrap().data.get_f32(0), 20.0);
+            .expect("planar read ok");
+        let evaluated = fetched.eval_math(&planar_cog, &prog, false);
+        assert_eq!(evaluated[0].as_ref().unwrap().data.get_f32(0), 20.0);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

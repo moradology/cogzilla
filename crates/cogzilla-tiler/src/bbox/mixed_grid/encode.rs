@@ -13,13 +13,13 @@ use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 
+use super::dem::DemOutput;
 use super::{inv3, wrap_raw_or_npy};
 
 /// Shared derived planes and masks passed to the raw/npy and visual encoders.
 pub(super) struct EvaluatedPlanes<'a> {
     pub planes: &'a [(u16, Vec<f32>)],
-    pub dem_derived: Option<&'a [f32]>,
-    pub dem_shaded_rgba: Option<&'a [u8]>,
+    pub dem: &'a DemOutput,
     pub terrain_math: Option<&'a [f32]>,
     pub speckle_outputs: Option<&'a [Vec<f32>]>,
     pub custom_expr_halo_outs: Option<&'a [Vec<f32>]>,
@@ -104,8 +104,8 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
             put_f32_slice(&mut out, ev.get_plane(*band_1based));
             1
         }
-        RenderStyle::Dem { band_1based, .. } => {
-            if let Some(srgba) = ev.dem_shaded_rgba {
+        RenderStyle::Dem { band_1based, .. } => match ev.dem {
+            DemOutput::ShadedRgba(srgba) => {
                 put_rgb_f32_iter(&mut out, npix, |i| {
                     if srgba[i * 4 + 3] == 0 {
                         [f32::NAN; 3]
@@ -114,11 +114,16 @@ pub(super) fn encode_raw_or_npy<S: CogBlockStore>(
                     }
                 });
                 3
-            } else {
-                put_f32_slice(&mut out, ev.dem_derived.unwrap_or_else(|| ev.get_plane(*band_1based)));
+            }
+            DemOutput::Scalar(_) | DemOutput::None => {
+                let p = match ev.dem {
+                    DemOutput::Scalar(derived) => derived.as_slice(),
+                    _ => ev.get_plane(*band_1based),
+                };
+                put_f32_slice(&mut out, p);
                 1
             }
-        }
+        },
         RenderStyle::Terrain { band_1based, algorithm, .. } => {
             let p = ev.terrain_plane(*band_1based);
             let missing = cogzilla_kernel::terrain_missing_planes(*algorithm);
@@ -322,15 +327,17 @@ pub(super) fn encode_visual_rgba<S: CogBlockStore>(
             colorizer_for(*rescale, *colormap).colorize_into(&mut rgba, p);
             formula_applied = true;
         }
-        RenderStyle::Dem { band_1based, rescale, colormap, .. } => {
-            if let Some(srgba) = ev.dem_shaded_rgba {
-                rgba.copy_from_slice(srgba);
-            } else {
-                let p = ev.dem_derived.unwrap_or_else(|| ev.get_plane(*band_1based));
+        RenderStyle::Dem { band_1based, rescale, colormap, .. } => match ev.dem {
+            DemOutput::ShadedRgba(srgba) => rgba.copy_from_slice(srgba),
+            DemOutput::Scalar(_) | DemOutput::None => {
+                let p = match ev.dem {
+                    DemOutput::Scalar(derived) => derived.as_slice(),
+                    _ => ev.get_plane(*band_1based),
+                };
                 colorizer_for(*rescale, *colormap).colorize_into(&mut rgba, p);
                 formula_applied = true;
             }
-        }
+        },
         RenderStyle::Rgb { bands_1based, rescale_min, rescale_max } => {
             let planes = [
                 ev.get_plane(bands_1based[0]),
@@ -538,8 +545,7 @@ mod tests {
     ) -> EvaluatedPlanes<'a> {
         EvaluatedPlanes {
             planes,
-            dem_derived: None,
-            dem_shaded_rgba: None,
+            dem: &DemOutput::None,
             terrain_math: None,
             speckle_outputs: None,
             custom_expr_halo_outs: None,
@@ -648,21 +654,22 @@ mod tests {
         );
         assert_eq!(dem_fallback, vec![10.0, 20.0, 30.0, 40.0]);
 
-        let derived = vec![5.0, 6.0, 7.0, 8.0];
+        let derived_vals = vec![5.0, 6.0, 7.0, 8.0];
+        let derived = DemOutput::Scalar(derived_vals.clone());
         let mut ev_dem = base_ev(&planes, &rgb_masks);
-        ev_dem.dem_derived = Some(&derived);
+        ev_dem.dem = &derived;
         let dem_der = bytes_to_f32s(
             &encode_raw_or_npy(&ctx, &dem, &ev_dem, 2, 2, OutputFormat::RawF32, false).unwrap(),
         );
-        assert_eq!(dem_der, derived);
+        assert_eq!(dem_der, derived_vals);
 
-        let shaded = vec![
+        let shaded = DemOutput::ShadedRgba(vec![
             10, 20, 30, 255, // valid
             40, 50, 60, 0, // transparent -> NaN
             70, 80, 90, 255, // valid
             1, 2, 3, 0, // transparent -> NaN
-        ];
-        ev_dem.dem_shaded_rgba = Some(&shaded);
+        ]);
+        ev_dem.dem = &shaded;
         let dem_sh = bytes_to_f32s(
             &encode_raw_or_npy(&ctx, &dem, &ev_dem, 2, 2, OutputFormat::RawF32, false).unwrap(),
         );
@@ -921,17 +928,18 @@ mod tests {
             colormap: ColormapName::Grayscale,
             math: None,
         };
-        let derived = vec![100.0, 0.0, 100.0, f32::NAN];
-        ev.dem_derived = Some(&derived);
+        let derived = DemOutput::Scalar(vec![100.0, 0.0, 100.0, f32::NAN]);
+        ev.dem = &derived;
         let d_raw = encode_visual_rgba(&ctx, &dem, &ev, &base_params).unwrap();
         assert_eq!(&d_raw[0..4], &[255, 255, 255, 255]);
         assert_eq!(&d_raw[4..8], &[0, 0, 0, 255]);
         assert_eq!(&d_raw[12..16], &[0, 0, 0, 0]);
 
-        let shaded = vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 0, 0, 0, 0];
-        ev.dem_shaded_rgba = Some(&shaded);
+        let shaded_bytes = vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 0, 0, 0, 0];
+        let shaded = DemOutput::ShadedRgba(shaded_bytes.clone());
+        ev.dem = &shaded;
         let sh_raw = encode_visual_rgba(&ctx, &dem, &ev, &base_params).unwrap();
-        assert_eq!(&sh_raw[..], &shaded[..]);
+        assert_eq!(&sh_raw[..], &shaded_bytes[..]);
 
         // Terrain with nodata_height fill
         let terrain = RenderStyle::Terrain {

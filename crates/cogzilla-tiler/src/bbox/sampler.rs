@@ -95,52 +95,52 @@ impl NearestGrid {
                 .enumerate()
                 .all(|(px, &x)| x == col_min + px as i32);
 
+        enum RowSeen {
+            Empty,
+            Ascending { last_y: i32, first_out_row: usize },
+            Indexed(HashMap<i32, usize>),
+        }
         let mut row_ops = Vec::with_capacity(h);
-        let mut seen_monotonic_max = -1i32;
-        let mut last_yi = -1i32;
-        let mut last_first_py = 0usize;
-        let mut seen_map: Option<HashMap<i32, usize>> = None;
+        let mut seen = RowSeen::Empty;
         for (py, &v) in vs.iter().enumerate() {
             let yi = Self::nearest_index(v, ifd_h);
             if yi < 0 {
                 row_ops.push(NearestRowOp::Invalid);
                 continue;
             }
-            if let Some(map) = seen_map.as_mut() {
-                match map.entry(yi) {
-                    std::collections::hash_map::Entry::Occupied(e) => {
-                        row_ops.push(NearestRowOp::Copy(*e.get()));
-                    }
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(py);
-                        row_ops.push(NearestRowOp::Gather(yi));
-                    }
-                }
-            } else if yi == last_yi {
-                row_ops.push(NearestRowOp::Copy(last_first_py));
-            } else if yi > seen_monotonic_max {
-                seen_monotonic_max = yi;
-                last_yi = yi;
-                last_first_py = py;
-                row_ops.push(NearestRowOp::Gather(yi));
-            } else {
-                // Non-monotonic valid rows (e.g. south-up or scrambled): backfill map once.
+            if let RowSeen::Ascending { last_y, .. } = seen
+                && yi < last_y
+            {
                 let mut map = HashMap::with_capacity(h);
-                for (prev_py, op) in row_ops.iter().enumerate() {
-                    if let NearestRowOp::Gather(prev_yi) = *op {
+                for (prev_py, &op) in row_ops.iter().enumerate() {
+                    if let NearestRowOp::Gather(prev_yi) = op {
                         map.insert(prev_yi, prev_py);
                     }
                 }
-                let op = match map.entry(yi) {
+                seen = RowSeen::Indexed(map);
+            }
+            let op = match &mut seen {
+                RowSeen::Empty => {
+                    seen = RowSeen::Ascending { last_y: yi, first_out_row: py };
+                    NearestRowOp::Gather(yi)
+                }
+                RowSeen::Ascending { last_y, first_out_row } if yi == *last_y => {
+                    NearestRowOp::Copy(*first_out_row)
+                }
+                RowSeen::Ascending { last_y, first_out_row } => {
+                    *last_y = yi;
+                    *first_out_row = py;
+                    NearestRowOp::Gather(yi)
+                }
+                RowSeen::Indexed(map) => match map.entry(yi) {
                     std::collections::hash_map::Entry::Occupied(e) => NearestRowOp::Copy(*e.get()),
                     std::collections::hash_map::Entry::Vacant(e) => {
                         e.insert(py);
                         NearestRowOp::Gather(yi)
                     }
-                };
-                row_ops.push(op);
-                seen_map = Some(map);
-            }
+                },
+            };
+            row_ops.push(op);
         }
 
         Some(Self {

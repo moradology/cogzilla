@@ -543,7 +543,7 @@ pub(crate) fn evaluate_and_encode_mixed_planes<S: CogBlockStore>(
             .unwrap_or(&[])
     };
 
-    let (dem_derived, dem_shaded_rgba) = eval_dem_planes(
+    let dem = eval_dem_planes(
         bands,
         &get_plane,
         &DemPlaneParams {
@@ -640,8 +640,7 @@ pub(crate) fn evaluate_and_encode_mixed_planes<S: CogBlockStore>(
 
     let ev = EvaluatedPlanes {
         planes,
-        dem_derived: dem_derived.as_deref(),
-        dem_shaded_rgba: dem_shaded_rgba.as_deref(),
+        dem: &dem,
         terrain_math: terrain_math.as_deref(),
         speckle_outputs: speckle_outputs.as_deref(),
         custom_expr_halo_outs: custom_expr_halo_outs.as_deref(),
