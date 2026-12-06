@@ -580,7 +580,7 @@ fn filter_sat_into<T: Copy>(
                     if n > 1
                         && z.is_finite()
                         && sq_prefix > 0.0
-                        && q - s * (s / f64::from(n)) <= 8.0 * f64::EPSILON * sq_prefix
+                        && q - s * (s / f64::from(n)) <= 1e-8 * sq_prefix
                     {
                         anchor = z;
                         s = 0.0;
