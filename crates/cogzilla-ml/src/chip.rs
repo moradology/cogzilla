@@ -2,6 +2,7 @@
 //! on-the-fly vector label burning, atomic `--resume`, DDP `--shard` partitioning, and
 //! zero-disk WebDataset `.tar` streaming to `stdout`.
 
+use cogzilla_tiler::hash::{FNV1A64_OFFSET_BASIS, fnv1a64_update};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -709,47 +710,39 @@ struct ResumeFingerprint {
     manifest_hash: String,
 }
 
-fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
 fn hash_canonical_json_value(val: &serde_json::Value, hash: &mut u64) {
     match val {
-        serde_json::Value::Null => *hash = fnv1a_64_update(*hash, b"null;"),
+        serde_json::Value::Null => *hash = fnv1a64_update(*hash, b"null;"),
         serde_json::Value::Bool(b) => {
-            *hash = fnv1a_64_update(*hash, if *b { b"true;" } else { b"false;" });
+            *hash = fnv1a64_update(*hash, if *b { b"true;" } else { b"false;" });
         }
         serde_json::Value::Number(n) => {
-            *hash = fnv1a_64_update(*hash, n.to_string().as_bytes());
-            *hash = fnv1a_64_update(*hash, b";");
+            *hash = fnv1a64_update(*hash, n.to_string().as_bytes());
+            *hash = fnv1a64_update(*hash, b";");
         }
         serde_json::Value::String(s) => {
-            *hash = fnv1a_64_update(*hash, &(s.len() as u64).to_le_bytes());
-            *hash = fnv1a_64_update(*hash, s.as_bytes());
-            *hash = fnv1a_64_update(*hash, b";");
+            *hash = fnv1a64_update(*hash, &(s.len() as u64).to_le_bytes());
+            *hash = fnv1a64_update(*hash, s.as_bytes());
+            *hash = fnv1a64_update(*hash, b";");
         }
         serde_json::Value::Array(arr) => {
-            *hash = fnv1a_64_update(*hash, b"[");
+            *hash = fnv1a64_update(*hash, b"[");
             for item in arr {
                 hash_canonical_json_value(item, hash);
             }
-            *hash = fnv1a_64_update(*hash, b"]");
+            *hash = fnv1a64_update(*hash, b"]");
         }
         serde_json::Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
-            *hash = fnv1a_64_update(*hash, b"{");
+            *hash = fnv1a64_update(*hash, b"{");
             for k in keys {
-                *hash = fnv1a_64_update(*hash, &(k.len() as u64).to_le_bytes());
-                *hash = fnv1a_64_update(*hash, k.as_bytes());
-                *hash = fnv1a_64_update(*hash, b":");
+                *hash = fnv1a64_update(*hash, &(k.len() as u64).to_le_bytes());
+                *hash = fnv1a64_update(*hash, k.as_bytes());
+                *hash = fnv1a64_update(*hash, b":");
                 hash_canonical_json_value(&map[k], hash);
             }
-            *hash = fnv1a_64_update(*hash, b"}");
+            *hash = fnv1a64_update(*hash, b"}");
         }
     }
 }
@@ -758,12 +751,11 @@ fn build_resume_fingerprint(
     ordered: &[ManifestPatch],
     cfg: &ChipConfig,
 ) -> Result<ResumeFingerprint, MlError> {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     let recipe_val = serde_json::to_value(&cfg.recipe)?;
-    let mut recipe_h = FNV_OFFSET;
+    let mut recipe_h = FNV1A64_OFFSET_BASIS;
     hash_canonical_json_value(&recipe_val, &mut recipe_h);
 
-    let mut manifest_h = FNV_OFFSET;
+    let mut manifest_h = FNV1A64_OFFSET_BASIS;
     for p in ordered {
         hash_canonical_json_value(&serde_json::to_value(p)?, &mut manifest_h);
     }

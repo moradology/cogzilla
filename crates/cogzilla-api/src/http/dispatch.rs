@@ -17,7 +17,7 @@ use crate::http::query::ParsedQuery;
 #[cfg(feature = "pgstac")]
 use crate::http::query::QueryErrorKind;
 use crate::http::request_helpers::{CogSource, plain_resp};
-use crate::http::responses::{json_error_resp, to_http_response};
+use crate::http::responses::{fastapi_detail_resp, json_error_resp, to_http_response};
 use crate::stac::{StacItem, get_colormap_image, get_colormap_json, get_tms_json, list_colormaps_json, list_tms_json};
 use crate::stats::{get_algorithm_json, list_algorithms_json};
 use hyper::{Method, Request, StatusCode};
@@ -564,12 +564,11 @@ fn validate_request_query(
 ) -> Option<Resp> {
     if let Err(err) = validate_query(segs, pq) {
         if !is_pgstac_item {
-            let loc = match err.param_name() {
-                Some(name) => serde_json::json!(["query", name]),
-                None => serde_json::json!(["query"]),
+            let loc: &[&str] = match err.param_name() {
+                Some(name) => &["query", name],
+                None => &["query"],
             };
-            let body = serde_json::json!({ "detail": [{ "type": "value_error", "loc": loc, "msg": err.message }] }).to_string();
-            return Some(plain_resp(StatusCode::UNPROCESSABLE_ENTITY, Bytes::from(body), "application/json"));
+            return Some(fastapi_detail_resp("value_error", loc, &err.message, None, None));
         }
         if !(segs.get(1) == Some(&"point") && err.param_name() == Some("expression")) {
             #[cfg(feature = "pgstac")]

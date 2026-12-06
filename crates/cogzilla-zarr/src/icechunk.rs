@@ -15,6 +15,7 @@
 //!   ranges, and external virtual chunks through [`VirtualChunkResolver`] (`#710`) while enforcing
 //!   `virtual_chunk_containers`, `COGZILLA_ALLOWED_URL_PREFIXES`, and remote-to-local SSRF blocks.
 
+use cogzilla_raster::hash::fnv1a64;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
@@ -688,15 +689,6 @@ pub async fn resolve_snapshot_id(
             })
         }
     }
-}
-
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
 }
 
 /// [`ZarrStore`] + [`VirtualChunkResolver`] backed by a pinned snapshot of an Icechunk repo.

@@ -1,5 +1,6 @@
 //! Sized tile rendering implementation across all `RenderStyle` modes.
 
+use cogzilla_raster::hash::{FNV1A64_OFFSET_BASIS, fnv1a64_update};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -216,13 +217,10 @@ impl<'a> TileSourceKind<'a> {
             Self::Multi { cogs, .. } => {
                 // Deterministic FNV-1a hash with high-bit tag so multi-COG scene keys never collide
                 // with single-COG `OpenedCog::id` values in `GpuMultiBandCache`.
-                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                let mut h = FNV1A64_OFFSET_BASIS;
                 for &b in bands_1based {
                     let cid = cogs.get(b.saturating_sub(1) as usize).map_or(0, |c| c.id);
-                    for byte in cid.to_le_bytes() {
-                        h ^= byte as u64;
-                        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-                    }
+                    h = fnv1a64_update(h, &cid.to_le_bytes());
                 }
                 h | (1u64 << 63)
             }
