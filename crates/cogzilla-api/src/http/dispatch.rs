@@ -281,6 +281,12 @@ async fn handle_registered_tile(
     if z > 30 {
         return to_http_response(engine, Err(EngineError::BadRequest(format!("invalid zoom level z={z} (expected 0..=30)"))), if_none_match);
     }
+    if engine.tile_cache.max_bytes() > 0
+        && let Some(dem_url) = pq.dem_url.as_deref()
+        && let Err(e) = crate::http::request_helpers::ensure_sources_fresh_for_cache(engine, &[], Some(dem_url)).await
+    {
+        return to_http_response(engine, Err(EngineError::Io(e)), if_none_match);
+    }
     let cogs: Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>> = match engine.get_scene_fresh(ds) {
         Ok(Some(scene)) => scene,
         Ok(None) => match engine.store.get_registered_fresh(ds) {

@@ -161,6 +161,7 @@ async fn registered_and_url_tiles_share_nodata_ortho_and_vector_rendering() {
         ("png", "rescale=0,50&nodata=10", StatusCode::OK),
         ("tif", "nodata=10&return_mask=false", StatusCode::OK),
         ("png", "rpc=true", StatusCode::BAD_REQUEST),
+        ("geojson", "algorithm=contours&algorithm_params=%7B", StatusCode::UNPROCESSABLE_ENTITY),
         ("geojson", "algorithm=contours&increment=10&dst_crs=epsg:4326", StatusCode::OK),
     ] {
         let url = format!("/cog/tiles/0/0/0.{ext}?url={}&{query}", scene.path.display());

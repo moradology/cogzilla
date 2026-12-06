@@ -204,6 +204,9 @@ pub fn route_supports_pixel_selection(segs: &[&str]) -> bool {
 pub fn route_applies_algorithm(segs: &[&str]) -> bool {
     let norm = normalize_mosaic_segs(segs);
     let segs = norm.as_ref();
+    if segs.first() == Some(&"tiles") && segs.len() == 5 {
+        return true;
+    }
     if !matches!(segs.first(), Some(&("cog" | "stac" | "mosaicjson" | "mosaic" | "pmtiles"))) {
         return false;
     }

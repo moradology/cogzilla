@@ -335,7 +335,7 @@ pub(super) async fn handle_cog_vector_tile(
     source: super::request_helpers::CogSource<'_>,
 ) -> Result<(Bytes, &'static str), EngineError> {
     let (plan, tms_crs, dst_crs) = plan_vector_tile_from_query(pq, tms, coord, scale_opt, fmt)?;
-    let cogs = source.open(engine, pq.nodata, None, None).await?;
+    let cogs = source.open(engine, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let bands = scalar_band_request_for_contours(pq, &cogs, None)?;
     extract_cog_vector_tile(
         &engine.tiler, &cogs, tms, coord, &plan, &tms_crs, &dst_crs, &bands,

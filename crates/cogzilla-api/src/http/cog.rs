@@ -332,16 +332,11 @@ pub(super) async fn handle_cog_tile(
     // When tile caching is disabled (max_bytes == 0), every request renders via `open_query_urls`,
     // which already checks freshness on `open_uri` — skipping `ensure_uris_fresh` avoids a
     // duplicate stat/freshness check per tile request.
-    if engine.tile_cache.max_bytes() > 0 {
-        let urls: &[String] = match source {
-            CogSource::Urls(urls) => urls,
-            CogSource::Registered(_) => &[],
-        };
-        if (!urls.is_empty() || pq.dem_url.is_some())
-            && let Err(e) = ensure_sources_fresh_for_cache(engine, urls, pq.dem_url.as_deref()).await
-        {
-            return error_to_http_response(&EngineError::Io(e));
-        }
+    if let CogSource::Urls(urls) = source
+        && engine.tile_cache.max_bytes() > 0
+        && let Err(e) = ensure_sources_fresh_for_cache(engine, urls, pq.dem_url.as_deref()).await
+    {
+        return error_to_http_response(&EngineError::Io(e));
     }
     if let Some((z, x, y, sc, Some(ext))) = parsed_xyz
         && let Some(vfmt) = cogzilla_tiler::vector::VectorTileFormat::from_ext(ext)
