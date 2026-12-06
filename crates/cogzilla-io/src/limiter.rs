@@ -327,11 +327,13 @@ impl AimdLimiter {
             limiter: &'a AimdLimiter,
             rx: oneshot::Receiver<()>,
             acquired: bool,
-            started_at: Option<Instant>,
+            wait_metrics: Option<(&'a OriginPermitMetrics, Instant)>,
         }
         impl Drop for WaiterGuard<'_> {
             fn drop(&mut self) {
-                if !self.acquired {
+                let outcome = if self.acquired {
+                    UpstreamPermitWaitOutcome::Acquired
+                } else {
                     self.rx.close();
                     // If a permit was handed to us right as we were cancelled, release it.
                     if self.rx.try_recv().is_ok() {
@@ -342,38 +344,31 @@ impl AimdLimiter {
                         let mut st = self.limiter.state.lock();
                         st.waiters.retain(|tx| !tx.is_closed());
                     }
-                    if let (Some(metrics), Some(started_at)) =
-                        (&self.limiter.metrics, self.started_at)
-                    {
-                        metrics.wait[UpstreamPermitWaitOutcome::Abandoned.index()].observe(
-                            &UPSTREAM_PERMIT_WAIT_US_BOUNDS,
-                            duration_to_us(started_at.elapsed()),
-                        );
-                        metrics.waiters.fetch_sub(1, Ordering::Relaxed);
-                    }
+                    UpstreamPermitWaitOutcome::Abandoned
+                };
+                if let Some((metrics, started_at)) = self.wait_metrics {
+                    metrics.wait[outcome.index()].observe(
+                        &UPSTREAM_PERMIT_WAIT_US_BOUNDS,
+                        duration_to_us(started_at.elapsed()),
+                    );
+                    metrics.waiters.fetch_sub(1, Ordering::Relaxed);
                 }
             }
         }
 
-        let started_at = self.metrics.as_ref().map(|metrics| {
+        let wait_metrics = self.metrics.as_deref().map(|metrics| {
             metrics.waiters.fetch_add(1, Ordering::Relaxed);
-            Instant::now()
+            (metrics, Instant::now())
         });
         let mut guard = WaiterGuard {
             limiter: self,
             rx,
             acquired: false,
-            started_at,
+            wait_metrics,
         };
         let _ = (&mut guard.rx).await;
         guard.acquired = true;
-        if let (Some(metrics), Some(started_at)) = (&self.metrics, guard.started_at) {
-            metrics.wait[UpstreamPermitWaitOutcome::Acquired.index()].observe(
-                &UPSTREAM_PERMIT_WAIT_US_BOUNDS,
-                duration_to_us(started_at.elapsed()),
-            );
-            metrics.waiters.fetch_sub(1, Ordering::Relaxed);
-        }
+        drop(guard);
         self.permit()
     }
 

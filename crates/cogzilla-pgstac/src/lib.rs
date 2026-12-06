@@ -502,17 +502,11 @@ struct TtlEntry<V> {
     value: V,
 }
 
-struct InFlightSlot<V, E> {
-    notify: Arc<tokio::sync::Notify>,
-    /// Populated by the leader before removing the slot and waking waiters.
-    /// `None` means the leader was cancelled/dropped without completing, so a
-    /// waiting follower should promote to leader and retry.
-    outcome: Mutex<Option<Result<Option<V>, E>>>,
-}
+type FlightOutcome<V, E> = Option<Result<Option<V>, E>>;
 
 struct TtlCacheState<K, V, E> {
     entries: std::collections::HashMap<K, TtlEntry<V>>,
-    in_flight: std::collections::HashMap<K, Arc<InFlightSlot<V, E>>>,
+    in_flight: std::collections::HashMap<K, tokio::sync::watch::Receiver<FlightOutcome<V, E>>>,
     access_seq: u64,
 }
 
@@ -526,22 +520,31 @@ impl<K, V, E> Default for TtlCacheState<K, V, E> {
     }
 }
 
-/// Drop guard that removes a singleflight key and wakes waiting followers even if the
-/// leader future is cancelled or returns an error.
+/// Drop guard that removes a singleflight key before closing its `watch` channel so waiting
+/// followers wake on closure and can elect a new leader if the leader future is cancelled.
 struct InFlightGuard<'a, K: Eq + std::hash::Hash, V, E> {
     state: &'a Mutex<TtlCacheState<K, V, E>>,
     key: K,
-    slot: Arc<InFlightSlot<V, E>>,
+    tx: Option<tokio::sync::watch::Sender<FlightOutcome<V, E>>>,
+}
+
+impl<K: Eq + std::hash::Hash, V, E> InFlightGuard<'_, K, V, E> {
+    fn finish(mut self, outcome: Result<Option<V>, E>) {
+        self.state.lock().in_flight.remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(outcome));
+        }
+    }
 }
 
 impl<K: Eq + std::hash::Hash, V, E> Drop for InFlightGuard<'_, K, V, E> {
     fn drop(&mut self) {
-        let mut st = self.state.lock();
-        if st.in_flight.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
-            st.in_flight.remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            // Remove the in-flight entry BEFORE dropping `tx` so followers waking on channel
+            // closure see an empty slot and can elect a new leader.
+            self.state.lock().in_flight.remove(&self.key);
+            drop(tx);
         }
-        drop(st);
-        self.slot.notify.notify_waiters();
     }
 }
 
@@ -670,46 +673,43 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone, E: ShareableError> TtlCache<K, V
                     return Ok(Some(value));
                 }
                 if let Some(existing) = st.in_flight.get(&key) {
-                    let slot = Arc::clone(existing);
-                    let notified = Arc::clone(&slot.notify).notified_owned();
-                    Err((slot, notified))
+                    Err(existing.clone())
                 } else {
-                    let slot = Arc::new(InFlightSlot {
-                        notify: Arc::new(tokio::sync::Notify::new()),
-                        outcome: Mutex::new(None),
-                    });
-                    st.in_flight.insert(key.clone(), Arc::clone(&slot));
-                    Ok(slot)
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    st.in_flight.insert(key.clone(), rx);
+                    Ok(tx)
                 }
             };
             match wait_or_lead {
-                Ok(slot) => {
-                    let _guard = InFlightGuard {
+                Ok(tx) => {
+                    let guard = InFlightGuard {
                         state: &self.state,
                         key: key.clone(),
-                        slot: Arc::clone(&slot),
+                        tx: Some(tx),
                     };
                     match load().await {
                         Ok(Some(value)) => {
-                            let mut st = self.state.lock();
-                            self.put_locked(&mut st, key, value.clone());
-                            *slot.outcome.lock() = Some(Ok(Some(value.clone())));
+                            {
+                                let mut st = self.state.lock();
+                                self.put_locked(&mut st, key, value.clone());
+                            }
+                            guard.finish(Ok(Some(value.clone())));
                             return Ok(Some(value));
                         }
                         Ok(None) => {
-                            *slot.outcome.lock() = Some(Ok(None));
+                            guard.finish(Ok(None));
                             return Ok(None);
                         }
                         Err(err) => {
-                            *slot.outcome.lock() = Some(Err(err.share_for_waiter()));
+                            guard.finish(Err(err.share_for_waiter()));
                             return Err(err);
                         }
                     }
                 }
-                Err((slot, notified)) => {
-                    notified.await;
-                    let shared = slot.outcome.lock();
-                    if let Some(res) = shared.as_ref() {
+                Err(mut rx) => {
+                    if let Ok(shared) = rx.wait_for(Option::is_some).await
+                        && let Some(res) = shared.as_ref()
+                    {
                         return match res {
                             Ok(opt) => Ok(opt.clone()),
                             Err(err) => Err(err.share_for_waiter()),
