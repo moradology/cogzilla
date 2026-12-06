@@ -7,7 +7,7 @@ use cogzilla_kernel::{ExprProgram, SpectralExpr};
 
 use super::{MAX_SKETCH_SAMPLES, apply_unscale_val};
 use crate::error::TilerError;
-use crate::bbox::grid::{affines_match, geo_keys_match};
+use crate::bbox::grid::{geo_keys_match, same_source_grid};
 
 pub fn cog_validator_tag(cog: &OpenedCog) -> String {
     if let Some(v) = cog.remote_validator() {
@@ -417,16 +417,8 @@ pub fn sample_channel_from_preloaded(
 
     let same_grid_all = band_map.iter().all(|&(_, s, _)| {
         let s_ifd = &cogs[s].index.ifds[preloaded[s].ifd_idx];
-        s_ifd.width == ref_ifd.width
-            && s_ifd.height == ref_ifd.height
-            && s_ifd.tile_width == ref_ifd.tile_width
-            && s_ifd.tile_height == ref_ifd.tile_height
-            && preloaded[s].tile_coords == ref_sample.tile_coords
-            && geo_keys_match(
-                &cogs[s].index.geo_keys,
-                &ref_cog.index.geo_keys,
-            )
-            && affines_match(&s_ifd.pixel_to_crs, &ref_ifd.pixel_to_crs)
+        preloaded[s].tile_coords == ref_sample.tile_coords
+            && same_source_grid(&cogs[s].index, s_ifd, &ref_cog.index, ref_ifd)
     });
 
     // For heterogeneous grids/CRSes, build CrsModel projections for exact geographic pairing
@@ -510,7 +502,7 @@ pub fn sample_channel_from_preloaded(
                 } else {
                     let g_col = (tx * ref_ifd.tile_width) as f64 + (lx as f64) + 0.5;
                     let g_row = (ty * ref_ifd.tile_height) as f64 + (ly as f64) + 0.5;
-                    let (rx, ry) = ref_ifd.pixel_to_crs.forward(g_col, g_row);
+                    let (rx, ry) = ref_ifd.pixel_to_crs_pt(g_col, g_row);
                     let Some((ref_crs, _)) = slot_crs_models[ref_slot].as_ref() else {
                         continue;
                     };
@@ -544,7 +536,11 @@ pub fn sample_channel_from_preloaded(
                             slot_crs.from_lonlat_deg(lon, lat)
                         };
                         let slot_ifd = &cogs[slot].index.ifds[preloaded[slot].ifd_idx];
-                        let (scol, srow) = slot_ifd.crs_to_pixel.forward(sx, sy);
+                        let (scol, srow) = if slot == ref_slot {
+                            (g_col, g_row)
+                        } else {
+                            slot_ifd.crs_to_pixel_pt(sx, sy)
+                        };
                         let Some(val) = sample_at_cog_px(
                             &cogs[slot],
                             &preloaded[slot],

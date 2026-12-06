@@ -295,6 +295,9 @@ async fn resolve_cog_rpc_and_select_rpc_ifd_cover_all_modes() {
 
     // 2. Dual GeoTransform + RPC COG.
     let dual = store.with_rpc(&geo_only, sample_rpc());
+    let pair = [Arc::clone(&geo_only), Arc::clone(&dual)];
+    assert!(!crate::bbox::cogs_share_base_grid(&pair));
+    assert!(crate::bbox::validate_multi_cog_grid(&pair, 0).is_err());
     assert!(resolve_cog_rpc(&dual, &OrthoOptions::default()).unwrap().is_none());
     let forced = resolve_cog_rpc(
         &dual,

@@ -299,3 +299,55 @@ async fn singleflight_16_way_coalesces_to_one_sample_call() {
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn expression_pairs_gcps_by_world_position_in_both_directions() {
+    use crate::block_store::CogBlockStore;
+    use cogzilla_tiff::fixture::RawTiffBuilder;
+
+    let store = cogzilla_io::MemoryByteStore::new();
+    let pixels: Vec<_> = (0..91).map(|i| i as f32).collect();
+    for (uri, warp) in [("mem://affine", 0.), ("mem://poly", 1.)] {
+        let controls: Vec<_> = [0.5_f64, 3.5, 6.5]
+            .into_iter()
+            .flat_map(|r| {
+                [2.5, 6.5, 10.5].map(move |c| [c, r, 0., c + warp * ((r - 3.5).powi(2) - 6.) / 3., r, 0.])
+            })
+            .collect();
+        store.insert(
+            uri,
+            RawTiffBuilder::new(13, 7)
+                .gcps_4326(&controls)
+                .pixels_f32(&pixels)
+                .build(),
+        );
+    }
+    let ctx = crate::cog::TilerContext::new(store, 1 << 20);
+    let expr = "100*b1+b2";
+    let channel = AutoChannel::Expr {
+        raw: expr.into(),
+        prog: ExprProgram::compile(expr).unwrap(),
+        fallback: (0., 1.),
+    };
+    for (first, second, expected) in [
+        ("mem://affine", "mem://poly", 4345.),
+        ("mem://poly", "mem://affine", 4543.),
+    ] {
+        let cogs = [
+            ctx.open_cog(first).await.unwrap(),
+            ctx.open_cog(second).await.unwrap(),
+        ];
+        let mut samples = Vec::new();
+        for cog in &cogs {
+            samples.push(
+                ctx.store
+                    .sample_coarse_blocks(&ctx.block_cache, &ctx.raw_block_cache, cog, &[1], 1, true)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let values = sample_channel_from_preloaded(&channel, &cogs, None, &samples, false).unwrap();
+        // World (4.5, 3.5) selects row 3, column 4 on the affine and column 6 on the GCP grid.
+        assert!(values.contains(&expected));
+    }
+}
