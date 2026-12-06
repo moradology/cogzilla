@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use cogzilla_codec::{DecodedBand, DecodedTile};
 use cogzilla_io::{
-    CogSource, EntryBudget, EvictTarget, FlightLockGuard, FlightLockRegistry, IoError,
+    CogSource, EntryBudget, EvictTarget, IoError,
     RangeResponse, RemoteValidator, SingleflightLruCache,
 };
 use cogzilla_pmtiles::{DirEntry, MAX_METADATA_BYTES, PmTilesHeader, PmTilesMetadata};
@@ -221,23 +221,11 @@ impl OpenedPmTiles {
     }
 }
 
-pub(crate) struct ArchiveFlightGuard<'a> {
-    epoch: u64,
-    _guard: FlightLockGuard<'a, String>,
-}
-
-impl ArchiveFlightGuard<'_> {
-    #[inline(always)]
-    pub(crate) fn epoch(&self) -> u64 {
-        self.epoch
-    }
-}
+pub(crate) type ArchiveFlightGuard<'a> = crate::epoch_guard::EpochFlight<'a, String>;
 
 pub struct PmTilesArchiveCache {
     pub map: DashMap<String, Arc<OpenedPmTiles>, ahash::RandomState>,
-    inflight: FlightLockRegistry<String>,
-    clear_epoch: AtomicU64,
-    publish_lock: std::sync::RwLock<()>,
+    epoch_guard: crate::epoch_guard::EpochGuard<String>,
     pub(crate) budget: EntryBudget,
 }
 
@@ -263,9 +251,7 @@ impl PmTilesArchiveCache {
     pub fn new() -> Self {
         Self {
             map: DashMap::with_hasher(ahash::RandomState::new()),
-            inflight: FlightLockRegistry::new(),
-            clear_epoch: AtomicU64::new(0),
-            publish_lock: std::sync::RwLock::new(()),
+            epoch_guard: crate::epoch_guard::EpochGuard::new(),
             budget: EntryBudget::new(crate::block_store::DEFAULT_MAX_OPEN_URIS as u64),
         }
     }
@@ -280,26 +266,11 @@ impl PmTilesArchiveCache {
 
     #[inline(always)]
     pub fn inflight_len(&self) -> usize {
-        self.inflight.len()
-    }
-
-    #[inline(always)]
-    fn clear_epoch(&self) -> u64 {
-        self.clear_epoch.load(Ordering::Acquire)
-    }
-
-    fn enroll_with_epoch(&self, key: String) -> (u64, FlightLockGuard<'_, String>) {
-        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-        let epoch = self.clear_epoch.load(Ordering::Acquire);
-        let guard = self.inflight.enroll(key);
-        (epoch, guard)
+        self.epoch_guard.inflight_len()
     }
 
     pub fn clear(&self) {
-        let _guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
-        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
-        self.map.clear();
-        self.inflight.clear();
+        self.epoch_guard.clear_with(|| self.map.clear());
     }
 
     pub(crate) fn insert_if_epoch(
@@ -309,12 +280,9 @@ impl PmTilesArchiveCache {
         entry: Arc<OpenedPmTiles>,
         max_entries: usize,
     ) -> bool {
-        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-        if self.clear_epoch.load(Ordering::Acquire) != expected_epoch {
-            return false;
-        }
-        self.insert_and_evict(key, entry, max_entries);
-        true
+        self.epoch_guard
+            .publish_if_epoch(expected_epoch, || self.insert_and_evict(key, entry, max_entries))
+            .is_some()
     }
 
     pub(crate) fn get_entry(&self, store_id: u64, url: &str) -> Option<Arc<OpenedPmTiles>> {
@@ -345,17 +313,9 @@ impl PmTilesArchiveCache {
         store_id: u64,
         url: &str,
     ) -> ArchiveFlightGuard<'_> {
-        let key = archive_cache_key(store_id, url);
-        loop {
-            let (epoch, mut guard) = self.enroll_with_epoch(key.clone());
-            guard.acquire().await;
-            if self.clear_epoch() == epoch {
-                return ArchiveFlightGuard {
-                    epoch,
-                    _guard: guard,
-                };
-            }
-        }
+        self.epoch_guard
+            .lock_inflight(&archive_cache_key(store_id, url))
+            .await
     }
 
     pub(crate) fn touch(&self, entry: &OpenedPmTiles) {
