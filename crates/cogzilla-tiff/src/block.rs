@@ -578,12 +578,17 @@ impl<'a> TiffBlock<'a> {
                     _ => (None, true),
                 }
             }
-            BlockSidecarPlan::Transparent { .. } => (None, true),
-            BlockSidecarPlan::MaskRange { .. } | BlockSidecarPlan::None(ValiditySidecar::Mask(_)) => {
+            BlockSidecarPlan::Transparent {
+                sidecar: ValiditySidecar::Mask(_),
+                mismatched: false,
+            }
+            | BlockSidecarPlan::MaskRange { .. }
+            | BlockSidecarPlan::None(ValiditySidecar::Mask(_)) => {
                 return Err(CodecError::Unsupported(
                     "same-grid internal mask block; use decode() with single mask_bytes".into(),
                 ));
             }
+            BlockSidecarPlan::Transparent { .. } => (None, true),
             BlockSidecarPlan::AlphaRange { .. } => {
                 return Err(CodecError::Unsupported(
                     "block has a planar alpha validity sidecar; use decode() with sidecar bytes from sidecar_range()"
