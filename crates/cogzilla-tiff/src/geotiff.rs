@@ -1227,34 +1227,29 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
         let sample_bytes = if planar { bw } else { bands * bw };
 
         // Optional 2x downsampled overviews when `options.overviews` is enabled.
-        let mut overview_buffers: Vec<(u32, u32, Vec<u8>)> = Vec::new();
-        let mut mask_levels: Option<Vec<Vec<u8>>> = internal_mask.map(|m| vec![m]);
+        let mut levels = vec![PyramidLevel {
+            width: spec.width,
+            height: spec.height,
+            mask: internal_mask,
+        }];
+        let mut pixels = vec![raw_pixels.freeze()];
         if options.overviews && (spec.width > ts || spec.height > ts) {
             let alpha_band = alpha_band_index(spec);
             let nodata = parse_overview_nodata(spec.sample, spec.nodata);
-            let mut prev_w = spec.width;
-            let mut prev_h = spec.height;
             let mut prev_valid = overview_validity
                 .filter(|v| v.len() == w * h * bands)
                 .or_else(|| {
-                    mask_levels
-                        .as_deref()
-                        .and_then(|lvls| lvls.first())
-                        .map(|m| expand_pixel_mask_to_samples(m, bands, planar))
+                    levels[0].mask.as_deref().map(|m| expand_pixel_mask_to_samples(m, bands, planar))
                 });
-            while prev_w > ts || prev_h > ts {
-                let prev_data: &[u8] = match overview_buffers.last() {
-                    Some((_, _, buf)) => buf.as_slice(),
-                    None => &raw_pixels,
-                };
-                let next_w = prev_w.div_ceil(2).max(1);
-                let next_h = prev_h.div_ceil(2).max(1);
+            let mut i = 0;
+            while levels[i].width > ts || levels[i].height > ts {
+                let PyramidLevel { width, height, mask } = &levels[i];
                 let (next_buf, next_valid) = downsample_2x_raw(
-                    prev_data,
+                    &pixels[i],
                     prev_valid.as_deref(),
                     Downsample2xParams {
-                        src_w: prev_w as usize,
-                        src_h: prev_h as usize,
+                        src_w: *width as usize,
+                        src_h: *height as usize,
                         bands,
                         sample: spec.sample,
                         planar,
@@ -1262,30 +1257,21 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
                         nodata,
                     },
                 );
-                overview_buffers.push((next_w, next_h, next_buf));
-                if let Some(ref mut lvls) = mask_levels
-                    && let Some(prev_mask) = lvls.last()
-                {
-                    let next_mask = downsample_2x_mask(prev_mask, prev_w as usize, prev_h as usize);
-                    lvls.push(next_mask);
-                }
+                levels.push(PyramidLevel {
+                    width: width.div_ceil(2).max(1),
+                    height: height.div_ceil(2).max(1),
+                    mask: mask.as_deref().map(|m| downsample_2x_mask(m, *width as usize, *height as usize)),
+                });
+                pixels.push(Bytes::from(next_buf));
                 prev_valid = next_valid;
-                prev_w = next_w;
-                prev_h = next_h;
+                i += 1;
             }
         }
 
-        let level_dims: Vec<(u32, u32)> = std::iter::once((spec.width, spec.height))
-            .chain(overview_buffers.iter().map(|(w, h, _)| (*w, *h)))
-            .collect();
-
         let fill_level_tile = |level: usize, tx: u32, ty: u32, band: u16, dst: &mut [u8]| {
-            let (lw, lh, src): (usize, usize, &[u8]) = if level == 0 {
-                (w, h, &raw_pixels)
-            } else {
-                let (ow, oh, ref obuf) = overview_buffers[level - 1];
-                (ow as usize, oh as usize, obuf.as_slice())
-            };
+            let lw = levels[level].width as usize;
+            let lh = levels[level].height as usize;
+            let src = &pixels[level];
             let x0 = (tx as usize) * (ts as usize);
             let y0 = (ty as usize) * (ts as usize);
             let valid_w = lw.saturating_sub(x0).min(ts as usize);
@@ -1306,9 +1292,8 @@ fn try_write_geotiff_placed_with_options_and_mask_inner(
             spec,
             placement,
             options,
-            &level_dims,
+            &levels,
             ts,
-            mask_levels.as_deref(),
             fill_level_tile,
         );
     }
@@ -1416,9 +1401,8 @@ where
         spec,
         GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
         options,
-        &[(spec.width, spec.height)],
+        &[PyramidLevel { width: spec.width, height: spec.height, mask: None }],
         ts,
-        None,
         |level, tx, ty, band, dst| {
             debug_assert_eq!(level, 0);
             fill(tx, ty, band, dst);
@@ -1426,7 +1410,7 @@ where
     )
 }
 
-/// Write a tiled COG (optionally with multiple `level_dims` overview IFDs and BigTIFF) where
+/// Write a tiled COG (optionally BigTIFF) where
 /// `fill_tile(tx, ty, band, tile_buf)` populates the valid pixels of each tile directly
 /// into the reusable `tile_buf` (pre-padded with nodata/zero).
 ///
@@ -1451,13 +1435,18 @@ where
         .expect("geotiff tiled compression")
 }
 
+struct PyramidLevel {
+    width: u32,
+    height: u32,
+    mask: Option<Vec<u8>>,
+}
+
 fn try_write_geotiff_tiled_levels<F>(
     spec: &GeoTiffSpec<'_>,
     placement: GeoTiffPlacement,
     options: GeoTiffWriteOptions,
-    level_dims: &[(u32, u32)],
+    levels: &[PyramidLevel],
     tile_size: u32,
-    mask_levels: Option<&[Vec<u8>]>,
     mut fill_tile: F,
 ) -> Result<Bytes, cogzilla_codec::CodecError>
 where
@@ -1478,56 +1467,20 @@ where
                 "geotiff tile byte size overflows usize (tile_size={tile_size}, bands={bands_in_tile}, bw={bw})"
             ))
         })?;
-    let mask_levels = mask_levels.filter(|lvls| lvls.len() == level_dims.len());
-
-    // Estimate total IFD metadata bytes to decide Classic vs BigTIFF cleanly upfront.
-    let total_tiles_all: u64 = level_dims
-        .iter()
-        .map(|&(w, h)| {
-            u64::from(w.div_ceil(tile_size))
-                * u64::from(h.div_ceil(tile_size))
-                * (planes as u64)
-        })
-        .sum();
-    let total_mask_tiles: u64 = if mask_levels.is_some() {
-        level_dims
-            .iter()
-            .map(|&(w, h)| u64::from(w.div_ceil(tile_size)) * u64::from(h.div_ceil(tile_size)))
-            .sum()
-    } else {
-        0
-    };
-    let ifd_count = level_dims.len() * if mask_levels.is_some() { 2 } else { 1 };
+    let mut total_tiles_all = 0;
+    let mut total_mask_tiles = 0;
+    let mut ifd_count = levels.len();
+    for level in levels {
+        let tiles = u64::from(level.width.div_ceil(tile_size)) * u64::from(level.height.div_ceil(tile_size));
+        total_tiles_all += tiles * planes as u64;
+        if level.mask.is_some() {
+            total_mask_tiles += tiles;
+            ifd_count += 1;
+        }
+    }
     let est_ifd_bytes = (ifd_count as u64) * 512 + (total_tiles_all + total_mask_tiles) * 16;
     let is_bigtiff = should_use_bigtiff(spec, options, est_ifd_bytes);
 
-    // Build all IFDs in COG order: [IFD0_data, (IFD0_mask), OVR1_data, (OVR1_mask), ...].
-    let mut ifds: Vec<IfdBuilder> = Vec::with_capacity(ifd_count);
-    for (level, &(w, h)) in level_dims.iter().enumerate() {
-        ifds.push(build_raster_ifd(RasterIfdParams {
-            is_bigtiff,
-            is_overview: level > 0,
-            width: w,
-            height: h,
-            spec,
-            options,
-            placement,
-            tile_dims: Some((tile_size, tile_size)),
-        }));
-        if mask_levels.is_some() {
-            ifds.push(build_mask_ifd(
-                is_bigtiff,
-                level > 0,
-                w,
-                h,
-                options.compression,
-                Some((tile_size, tile_size)),
-            ));
-        }
-    }
-
-    let header_len = if is_bigtiff { 16 } else { 8 };
-    let all_ifd_bytes: usize = ifds.iter().map(IfdBuilder::serialized_bytes).sum();
     let est_data_cap = if options.is_compressed() {
         (spec.pixel_bytes() / 2).clamp(64 * 1024, 32 * 1024 * 1024)
     } else {
@@ -1535,20 +1488,37 @@ where
             .saturating_mul(tile_bytes)
             .min(64 * 1024 * 1024)
     };
-    let mut out = BytesMut::with_capacity(header_len + all_ifd_bytes + est_data_cap);
+    let mut out = BytesMut::new();
     write_tiff_header(&mut out, is_bigtiff);
 
     // Emit all IFDs and their out-of-line tables upfront at the head of the file (COG order).
-    let mut patches_all: Vec<WrittenIfdPatches> = Vec::with_capacity(ifds.len());
-    for (idx, ifd) in ifds.iter().enumerate() {
-        let next_ifd = if idx + 1 < ifds.len() {
-            (out.len() + ifd.serialized_bytes()) as u64
-        } else {
-            0
-        };
-        let p = ifd.write_into(&mut out, next_ifd);
-        patches_all.push(p);
+    let mut emit = |ifd: IfdBuilder, last: bool| {
+        let next = if last { 0 } else { (out.len() + ifd.serialized_bytes()) as u64 };
+        ifd.write_into(&mut out, next)
+    };
+    let mut patches = Vec::with_capacity(levels.len());
+    for (i, level) in levels.iter().enumerate() {
+        let last = i + 1 == levels.len();
+        let data_ifd = build_raster_ifd(RasterIfdParams {
+            is_bigtiff,
+            is_overview: i > 0,
+            width: level.width,
+            height: level.height,
+            spec,
+            options,
+            placement,
+            tile_dims: Some((tile_size, tile_size)),
+        });
+        let data = emit(data_ifd, last && level.mask.is_none());
+        let mask = level.mask.as_deref().map(|pixels| {
+            let ifd = build_mask_ifd(
+                is_bigtiff, i > 0, level.width, level.height, options.compression, Some((tile_size, tile_size)),
+            );
+            (pixels, emit(ifd, last))
+        });
+        patches.push((level, data, mask));
     }
+    out.reserve(est_data_cap);
 
     let pad_sample = nodata_pad_sample(spec);
     let ts_us = tile_size as usize;
@@ -1556,8 +1526,8 @@ where
     with_tile_scratch(|tile_buf, comp_buf| -> Result<(), cogzilla_codec::CodecError> {
         tile_buf.resize(tile_bytes, 0);
         // Write tile payloads coarsest-overview-first -> full-res-last (COG standard).
-        for level in (0..level_dims.len()).rev() {
-            let (lw, lh) = level_dims[level];
+        for (level, (dims, data_patch, mask)) in patches.into_iter().enumerate().rev() {
+            let (lw, lh) = (dims.width, dims.height);
             let tiles_across = lw.div_ceil(tile_size);
             let tiles_down = lh.div_ceil(tile_size);
             let total_tiles = (tiles_across as usize) * (tiles_down as usize) * planes;
@@ -1592,11 +1562,9 @@ where
                 }
             }
 
-            let data_patch_idx = if mask_levels.is_some() { level * 2 } else { level };
-            patches_all[data_patch_idx].backpatch(&mut out, &offsets, &counts)?;
+            data_patch.backpatch(&mut out, &offsets, &counts)?;
 
-            if let Some(masks) = mask_levels {
-                let level_mask = &masks[level];
+            if let Some((level_mask, mask_patch)) = mask {
                 let mask_tile_count = (tiles_across as usize) * (tiles_down as usize);
                 let mut m_offsets = Vec::with_capacity(mask_tile_count);
                 let mut m_counts = Vec::with_capacity(mask_tile_count);
@@ -1621,7 +1589,7 @@ where
                         m_counts.push(cnt);
                     }
                 }
-                patches_all[data_patch_idx + 1].backpatch(&mut out, &m_offsets, &m_counts)?;
+                mask_patch.backpatch(&mut out, &m_offsets, &m_counts)?;
             }
         }
         Ok(())

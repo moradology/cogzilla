@@ -1373,16 +1373,8 @@ impl ExprProgram {
             if sc.stage_planes.len() < n_stages {
                 sc.stage_planes.resize_with(n_stages, Vec::new);
             }
-            for (i, stage) in self.stages.iter().enumerate() {
-                let sw = out_w + 2 * (stage.out_halo as usize);
-                let sh = out_h + 2 * (stage.out_halo as usize);
-                let need = sw * sh;
-                if sc.stage_planes[i].len() < need {
-                    sc.stage_planes[i].resize(need, 0.0);
-                }
-            }
-
-            let direct_root = self.ops.as_slice() == [Op::LoadStage((n_stages - 1) as u8)];
+            let direct_root = self.ops.as_slice() == [Op::LoadStage((n_stages - 1) as u8)]
+                && self.stages[n_stages - 1].out_halo == 0;
             for (i, stage) in self.stages.iter().enumerate() {
                 let out_halo = stage.out_halo as usize;
                 let radius = stage.radius as usize;
@@ -1392,80 +1384,57 @@ impl ExprProgram {
                 let iw = out_w + 2 * in_halo;
                 let ih = out_h + 2 * in_halo;
 
-                let is_last_direct = direct_root && i + 1 == n_stages && out_halo == 0;
-
-                // Fast zero-copy paths when stage input is directly a full-plane band or prior stage.
-                if let [Op::LoadBand(slot)] = stage.input_ops.as_slice()
-                    && in_halo == total_halo
-                    && let Some(&bp) = band_planes.get(*slot as usize)
-                {
-                    if is_last_direct {
-                        eval_spatial_op(stage.op, bp, sw, sh, radius, out);
-                    } else {
-                        eval_spatial_op(
-                            stage.op,
-                            bp,
-                            sw,
-                            sh,
-                            radius,
-                            &mut sc.stage_planes[i][..sw * sh],
-                        );
+                let (prior, remaining) = sc.stage_planes.split_at_mut(i);
+                let dest = if direct_root && i + 1 == n_stages {
+                    &mut *out
+                } else {
+                    let plane = &mut remaining[0];
+                    let len = sw * sh;
+                    if plane.len() < len {
+                        plane.resize(len, 0.0);
                     }
-                    continue;
-                }
-                if let [Op::LoadStage(dep)] = stage.input_ops.as_slice()
+                    &mut plane[..len]
+                };
+                let input = if let [Op::LoadBand(slot)] = stage.input_ops.as_slice()
+                    && in_halo == total_halo
+                    && let Some(&band) = band_planes.get(*slot as usize)
+                {
+                    band
+                } else if let [Op::LoadStage(dep)] = stage.input_ops.as_slice()
                     && (*dep as usize) < i
                     && self.stages[*dep as usize].out_halo as usize == in_halo
                 {
-                    let (prev, rest) = sc.stage_planes.split_at_mut(i);
-                    let src_slice = &prev[*dep as usize][..iw * ih];
-                    if is_last_direct {
-                        eval_spatial_op(stage.op, src_slice, sw, sh, radius, out);
-                    } else {
-                        eval_spatial_op(stage.op, src_slice, sw, sh, radius, &mut rest[0][..sw * sh]);
-                    }
-                    continue;
-                }
-
-                // General stage input: evaluate `stage.input_ops` into `sc.in_buf` at `req_halo = in_halo`.
-                let in_len = iw * ih;
-                if sc.in_buf.len() < in_len {
-                    sc.in_buf.resize(in_len, 0.0);
-                }
-                eval_ops_rect(
-                    &stage.input_ops,
-                    stage.input_max_depth,
-                    &EvalRectCtx {
-                        band_planes,
-                        full_w,
-                        _full_h: full_h,
-                        total_halo,
-                        stage_planes: &sc.stage_planes[..i],
-                        stages: &self.stages[..i],
-                    },
-                    EvalRectRegion {
-                        rw: iw,
-                        rh: ih,
-                        req_halo: in_halo,
-                    },
-                    EvalRectScratch {
-                        row_stack: &mut sc.row_stack,
-                        row_out: &mut sc.row_out,
-                    },
-                    &mut sc.in_buf[..in_len],
-                );
-                if is_last_direct {
-                    eval_spatial_op(stage.op, &sc.in_buf[..in_len], sw, sh, radius, out);
+                    &prior[*dep as usize][..iw * ih]
                 } else {
-                    eval_spatial_op(
-                        stage.op,
-                        &sc.in_buf[..in_len],
-                        sw,
-                        sh,
-                        radius,
-                        &mut sc.stage_planes[i][..sw * sh],
+                    let in_len = iw * ih;
+                    if sc.in_buf.len() < in_len {
+                        sc.in_buf.resize(in_len, 0.0);
+                    }
+                    eval_ops_rect(
+                        &stage.input_ops,
+                        stage.input_max_depth,
+                        &EvalRectCtx {
+                            band_planes,
+                            full_w,
+                            _full_h: full_h,
+                            total_halo,
+                            stage_planes: prior,
+                            stages: &self.stages[..i],
+                        },
+                        EvalRectRegion {
+                            rw: iw,
+                            rh: ih,
+                            req_halo: in_halo,
+                        },
+                        EvalRectScratch {
+                            row_stack: &mut sc.row_stack,
+                            row_out: &mut sc.row_out,
+                        },
+                        &mut sc.in_buf[..in_len],
                     );
-                }
+                    &sc.in_buf[..in_len]
+                };
+                eval_spatial_op(stage.op, input, sw, sh, radius, dest);
             }
 
             if !direct_root {

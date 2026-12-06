@@ -240,7 +240,6 @@ fn parse_proj4(
     let mut b: Option<f64> = None;
     let mut r: Option<f64> = None;
     let mut rf: Option<f64> = None;
-    let mut has_custom_ellps_param = false;
     let mut units: Option<&str> = None;
     let mut to_meter: Option<f64> = None;
     let mut lon_0: Option<f64> = None;
@@ -340,13 +339,7 @@ fn parse_proj4(
             "a" => set_finite(&mut a, "a", val)?,
             "b" => set_finite(&mut b, "b", val)?,
             "r" => set_finite(&mut r, "R", val)?,
-            "rf" => {
-                set_finite(&mut rf, "rf", val)?;
-                has_custom_ellps_param = true;
-            }
-            "f" | "es" | "e" => {
-                has_custom_ellps_param = true;
-            }
+            "rf" => set_finite(&mut rf, "rf", val)?,
             "units" => set_unique(&mut units, canonical_proj_unit(val), "units", invalid)?,
             "to_meter" => {
                 let v = val
@@ -390,7 +383,7 @@ fn parse_proj4(
             || a.is_some()
             || b.is_some()
             || r.is_some()
-            || has_custom_ellps_param
+            || rf.is_some()
             || lon_0.is_some()
             || lat_ts.is_some()
             || x_0.is_some()
@@ -445,9 +438,9 @@ fn parse_proj4(
         if nadgrids.is_some() {
             return Err(invalid("unsupported '+nadgrids' in PROJ string".into()));
         }
-        if a.is_some() || b.is_some() || r.is_some() || has_custom_ellps_param {
+        if a.is_some() || b.is_some() || r.is_some() || rf.is_some() {
             return Err(invalid(
-                "custom ellipsoid/sphere parameters (+a/+b/+rf/+f/+R) are not supported in PROJ string"
+                "custom ellipsoid/sphere parameters (+a/+b/+rf/+R) are not supported in PROJ string"
                     .into(),
             ));
         }
@@ -496,7 +489,7 @@ fn parse_proj4(
     let resolve_wgs84_or_sphere_ellipsoid =
         |proj_label: &str, allow_explicit_ab_rf: bool| -> Result<Ellipsoid, ProjError> {
             if let Some(radius) = r {
-                if a.is_some() || b.is_some() || has_custom_ellps_param {
+                if a.is_some() || b.is_some() || rf.is_some() {
                     return Err(invalid(format!(
                         "conflicting ellipsoid parameters with '+R=' for '{proj_label}'"
                     )));
@@ -515,11 +508,6 @@ fn parse_proj4(
                 }
                 Ok(Ellipsoid::sphere(radius))
             } else if allow_explicit_ab_rf && (a.is_some() || b.is_some() || rf.is_some()) {
-                if has_custom_ellps_param && rf.is_none() {
-                    return Err(invalid(format!(
-                        "unsupported custom ellipsoid parameter (+f/+es/+e) for '{proj_label}'"
-                    )));
-                }
                 if datum.is_some_and(|d| !matches!(d, ProjDatum::Wgs84 | ProjDatum::Nad83))
                     || ellps.is_some_and(|e| e != ProjEllps::Wgs84Like)
                 {
@@ -675,7 +663,7 @@ fn parse_proj4(
                 ));
             }
             const WEB_MERC_R: f64 = 6_378_137.0;
-            let is_web_merc_sphere = !has_custom_ellps_param
+            let is_web_merc_sphere = rf.is_none()
                 && ((a.is_some_and(|v| (v - WEB_MERC_R).abs() <= 1e-6)
                     && b.is_some_and(|v| (v - WEB_MERC_R).abs() <= 1e-6)
                     && r.is_none())
