@@ -1052,6 +1052,53 @@ fn write_rgb_nonclean_px(
     }
 }
 
+#[derive(Clone, Copy)]
+enum RgbBlockCache<'a> {
+    Empty,
+    Fallback(usize),
+    Matched {
+        key: usize,
+        bands: [&'a cogzilla_codec::BandData; 3],
+    },
+    F32 {
+        key: usize,
+        slices: [&'a [f32]; 3],
+        clean: bool,
+    },
+}
+
+impl<'a> RgbBlockCache<'a> {
+    fn probe(&mut self, srcs: &[BandSource<'a>; 3], key: usize) -> Self {
+        if matches!(
+            *self,
+            Self::Fallback(k) | Self::Matched { key: k, .. } | Self::F32 { key: k, .. } if k == key
+        ) {
+            return *self;
+        }
+        use cogzilla_codec::BandData::F32;
+        *self = if let [Some(r), Some(g), Some(b)] = srcs.each_ref().map(|src| src.blocks()[key])
+            && (r.width, r.height) == (g.width, g.height)
+            && (r.width, r.height) == (b.width, b.height)
+        {
+            if let [F32(rs), F32(gs), F32(bs)] = [&r.data, &g.data, &b.data] {
+                Self::F32 {
+                    key,
+                    slices: [rs, gs, bs],
+                    clean: r.stats.no_nodata && g.stats.no_nodata && b.stats.no_nodata,
+                }
+            } else {
+                Self::Matched {
+                    key,
+                    bands: [&r.data, &g.data, &b.data],
+                }
+            }
+        } else {
+            Self::Fallback(key)
+        };
+        *self
+    }
+}
+
 /// Fused 3-band non-clean RGBA row sampler for nearest-neighbor and bilinear resampling.
 ///
 /// When all 3 bands share the same IFD dimensions and tile grid (and have no per-band
@@ -1096,8 +1143,7 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
 
     let ifd_w = s0.ifd_w() as u32;
     let ifd_h = s0.ifd_h() as u32;
-    let mut cached_bidx = usize::MAX;
-    let mut cached_f32: Option<(&[f32], &[f32], &[f32])> = None;
+    let mut cache = RgbBlockCache::Empty;
 
     if !BILINEAR {
         for_each_pixel_in_row(plan, py, |px, u, v| {
@@ -1114,81 +1160,25 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
             }
             let ux = x as u32;
             let uy = y as u32;
-            let (r, g, b) = if let Some((bidx, pidx)) = s0.pixel_loc(ux, uy) {
-                if bidx == cached_bidx
-                    && let Some((rs, gs, bs)) = cached_f32
-                {
-                    // SAFETY: `pixel_loc` verified `pidx` is in-bounds for `b0` and `cached_f32`
-                    // verified `b0`, `b1`, `b2` have identical dimensions and `BandData::F32`.
-                    unsafe {
-                        (
-                            *rs.get_unchecked(pidx),
-                            *gs.get_unchecked(pidx),
-                            *bs.get_unchecked(pidx),
-                        )
+            let rgb = if let Some((key, pidx)) = s0.pixel_loc(ux, uy) {
+                match cache.probe(srcs, key) {
+                    // SAFETY: pixel_loc checked pidx and the probe matched all block dimensions.
+                    RgbBlockCache::F32 { slices, .. } => {
+                        slices.map(|band| unsafe { *band.get_unchecked(pidx) })
                     }
-                } else {
-                    // SAFETY: `pixel_loc` guarantees `bidx < s0.blocks().len()`, and `same_grid_as`
-                    // guarantees identical block grid dimensions for `s1` and `s2`.
-                    let (b0, b1, b2) = unsafe {
-                        (
-                            *s0.blocks().get_unchecked(bidx),
-                            *s1.blocks().get_unchecked(bidx),
-                            *s2.blocks().get_unchecked(bidx),
-                        )
-                    };
-                    if let (Some(b0), Some(b1), Some(b2)) = (b0, b1, b2)
-                        && b1.width == b0.width
-                        && b1.height == b0.height
-                        && b2.width == b0.width
-                        && b2.height == b0.height
-                    {
-                        if let (
-                            cogzilla_codec::BandData::F32(rs),
-                            cogzilla_codec::BandData::F32(gs),
-                            cogzilla_codec::BandData::F32(bs),
-                        ) = (&b0.data, &b1.data, &b2.data)
-                        {
-                            let rs = rs.as_slice();
-                            let gs = gs.as_slice();
-                            let bs = bs.as_slice();
-                            cached_bidx = bidx;
-                            cached_f32 = Some((rs, gs, bs));
-                            unsafe {
-                                (
-                                    *rs.get_unchecked(pidx),
-                                    *gs.get_unchecked(pidx),
-                                    *bs.get_unchecked(pidx),
-                                )
-                            }
-                        } else {
-                            unsafe {
-                                (
-                                    b0.data.get_f32_unchecked(pidx),
-                                    b1.data.get_f32_unchecked(pidx),
-                                    b2.data.get_f32_unchecked(pidx),
-                                )
-                            }
-                        }
-                    } else {
-                        (
-                            s0.sample_inbounds(ux, uy),
-                            s1.sample_inbounds(ux, uy),
-                            s2.sample_inbounds(ux, uy),
-                        )
+                    RgbBlockCache::Matched { bands, .. } => {
+                        bands.map(|band| unsafe { band.get_f32_unchecked(pidx) })
+                    }
+                    RgbBlockCache::Empty | RgbBlockCache::Fallback(_) => {
+                        srcs.each_ref().map(|src| src.sample_inbounds(ux, uy))
                     }
                 }
             } else {
-                (
-                    s0.sample_inbounds(ux, uy),
-                    s1.sample_inbounds(ux, uy),
-                    s2.sample_inbounds(ux, uy),
-                )
+                srcs.each_ref().map(|src| src.sample_inbounds(ux, uy))
             };
-            write_rgb_nonclean_px(row_rgba, off, [r, g, b], inv, mins, fill);
+            write_rgb_nonclean_px(row_rgba, off, rgb, inv, mins, fill);
         });
     } else {
-        let mut cached_clean = false;
         for_each_pixel_in_row(plan, py, |px, u, v| {
             let off = px * 4;
             if !s0.contains_sample(u, v) {
@@ -1202,80 +1192,55 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
                 && (x0 as u32) + 1 < ifd_w
                 && (y0 as u32) + 1 < ifd_h
                 && let Some((bidx, p00, p01)) = s0.interior_quad_loc(x0 as u32, y0 as u32)
+                && let RgbBlockCache::F32 {
+                    slices: [rs, gs, bs],
+                    clean,
+                    ..
+                } = cache.probe(srcs, bidx)
             {
-                if bidx != cached_bidx {
-                    cached_bidx = bidx;
-                    cached_f32 = None;
-                    cached_clean = false;
-                    // SAFETY: `interior_quad_loc` guarantees `bidx < s0.blocks().len()` and
-                    // `same_grid_as` guarantees matching block grid lengths across `s0..s2`.
-                    let (b0, b1, b2) = unsafe {
-                        (
-                            *s0.blocks().get_unchecked(bidx),
-                            *s1.blocks().get_unchecked(bidx),
-                            *s2.blocks().get_unchecked(bidx),
-                        )
-                    };
-                    if let (Some(b0), Some(b1), Some(b2)) = (b0, b1, b2)
-                        && b1.width == b0.width
-                        && b1.height == b0.height
-                        && b2.width == b0.width
-                        && b2.height == b0.height
-                        && let (
-                            cogzilla_codec::BandData::F32(rs),
-                            cogzilla_codec::BandData::F32(gs),
-                            cogzilla_codec::BandData::F32(bs),
-                        ) = (&b0.data, &b1.data, &b2.data)
-                    {
-                        cached_f32 = Some((rs.as_slice(), gs.as_slice(), bs.as_slice()));
-                        cached_clean = b0.stats.no_nodata && b1.stats.no_nodata && b2.stats.no_nodata;
-                    }
-                }
-                if let Some((rs, gs, bs)) = cached_f32 {
-                    // SAFETY: `interior_quad_loc` verified `p00 + 1` and `p01 + 1` are in-bounds.
-                    let (r00, r10, r01, r11, g00, g10, g01, g11, b00, b10, b01, b11) = unsafe {
-                        (
-                            *rs.get_unchecked(p00),
-                            *rs.get_unchecked(p00 + 1),
-                            *rs.get_unchecked(p01),
-                            *rs.get_unchecked(p01 + 1),
-                            *gs.get_unchecked(p00),
-                            *gs.get_unchecked(p00 + 1),
-                            *gs.get_unchecked(p01),
-                            *gs.get_unchecked(p01 + 1),
-                            *bs.get_unchecked(p00),
-                            *bs.get_unchecked(p00 + 1),
-                            *bs.get_unchecked(p01),
-                            *bs.get_unchecked(p01 + 1),
-                        )
-                    };
-                    if cached_clean
-                        || (!r00.is_nan()
-                            && !r10.is_nan()
-                            && !r01.is_nan()
-                            && !r11.is_nan()
-                            && !g00.is_nan()
-                            && !g10.is_nan()
-                            && !g01.is_nan()
-                            && !g11.is_nan()
-                            && !b00.is_nan()
-                            && !b10.is_nan()
-                            && !b01.is_nan()
-                            && !b11.is_nan())
-                    {
-                        let w00 = (1.0 - fx) * (1.0 - fy);
-                        let w10 = fx * (1.0 - fy);
-                        let w01 = (1.0 - fx) * fy;
-                        let w11 = fx * fy;
-                        let r = r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11;
-                        let g = g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11;
-                        let b = b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11;
-                        row_rgba[off] = rescale_u8(r, inv[0], mins[0]);
-                        row_rgba[off + 1] = rescale_u8(g, inv[1], mins[1]);
-                        row_rgba[off + 2] = rescale_u8(b, inv[2], mins[2]);
-                        row_rgba[off + 3] = 255;
-                        return;
-                    }
+                // SAFETY: `interior_quad_loc` verified `p00 + 1` and `p01 + 1` are in-bounds.
+                let (r00, r10, r01, r11, g00, g10, g01, g11, b00, b10, b01, b11) = unsafe {
+                    (
+                        *rs.get_unchecked(p00),
+                        *rs.get_unchecked(p00 + 1),
+                        *rs.get_unchecked(p01),
+                        *rs.get_unchecked(p01 + 1),
+                        *gs.get_unchecked(p00),
+                        *gs.get_unchecked(p00 + 1),
+                        *gs.get_unchecked(p01),
+                        *gs.get_unchecked(p01 + 1),
+                        *bs.get_unchecked(p00),
+                        *bs.get_unchecked(p00 + 1),
+                        *bs.get_unchecked(p01),
+                        *bs.get_unchecked(p01 + 1),
+                    )
+                };
+                if clean
+                    || (!r00.is_nan()
+                        && !r10.is_nan()
+                        && !r01.is_nan()
+                        && !r11.is_nan()
+                        && !g00.is_nan()
+                        && !g10.is_nan()
+                        && !g01.is_nan()
+                        && !g11.is_nan()
+                        && !b00.is_nan()
+                        && !b10.is_nan()
+                        && !b01.is_nan()
+                        && !b11.is_nan())
+                {
+                    let w00 = (1.0 - fx) * (1.0 - fy);
+                    let w10 = fx * (1.0 - fy);
+                    let w01 = (1.0 - fx) * fy;
+                    let w11 = fx * fy;
+                    let r = r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11;
+                    let g = g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11;
+                    let b = b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11;
+                    row_rgba[off] = rescale_u8(r, inv[0], mins[0]);
+                    row_rgba[off + 1] = rescale_u8(g, inv[1], mins[1]);
+                    row_rgba[off + 2] = rescale_u8(b, inv[2], mins[2]);
+                    row_rgba[off + 3] = 255;
+                    return;
                 }
             }
             let r = sample_bilinear::<false>(s0, u, v);

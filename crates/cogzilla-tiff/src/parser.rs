@@ -613,17 +613,21 @@ fn parse_tiff_header(backing: Backing<'_>) -> Result<TiffHeader<'_>, TiffError> 
     })
 }
 
+enum ParsedNodata {
+    Absent,
+    Integer(i128),
+    NegativeZero,
+    Float(f64),
+    Raw(String),
+}
+
 /// Cross-IFD state accumulated while walking the TIFF IFD chain.
 struct CogParseState {
     ifds: Vec<IfdMeta>,
     ifd_offsets: Vec<u64>,
     mask_ifds: Vec<MaskIfdMeta>,
     geo_keys: GeoKeys,
-    nodata: Option<f32>,
-    nodata_f64: Option<f64>,
-    nodata_i64: Option<i64>,
-    nodata_u64: Option<u64>,
-    nodata_raw: Option<String>,
+    nodata: ParsedNodata,
     gdal_metadata_xml: Option<String>,
     color_map: Option<Vec<[u8; 4]>>,
     base_affine: Option<Affine2D>,
@@ -646,11 +650,7 @@ impl CogParseState {
             ifd_offsets: Vec::with_capacity(8),
             mask_ifds: Vec::new(),
             geo_keys: GeoKeys::default(),
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
+            nodata: ParsedNodata::Absent,
             gdal_metadata_xml: None,
             color_map: None,
             base_affine: None,
@@ -732,11 +732,7 @@ struct RawIfdTags {
     georef: RawIfdGeoref,
     color_map: Option<Vec<[u8; 4]>>,
     gdal_metadata_xml: Option<String>,
-    nodata: Option<f32>,
-    nodata_f64: Option<f64>,
-    nodata_i64: Option<i64>,
-    nodata_u64: Option<u64>,
-    nodata_raw: Option<String>,
+    nodata: ParsedNodata,
 }
 
 impl Default for RawIfdTags {
@@ -769,11 +765,7 @@ impl Default for RawIfdTags {
             georef: RawIfdGeoref::default(),
             color_map: None,
             gdal_metadata_xml: None,
-            nodata: None,
-            nodata_f64: None,
-            nodata_i64: None,
-            nodata_u64: None,
-            nodata_raw: None,
+            nodata: ParsedNodata::Absent,
         }
     }
 }
@@ -1106,18 +1098,22 @@ fn decode_ifd_tags(
                 state.charge_tag(entry.count, 1)?;
                 let s = try_read!(entry.read_ascii(r));
                 let clean = s.split('\0').next().unwrap_or("").trim();
-                if let Ok(v) = clean.parse::<i64>() {
-                    raw.nodata_i64 = Some(v);
-                }
-                if let Ok(v) = clean.parse::<u64>() {
-                    raw.nodata_u64 = Some(v);
-                }
-                if let Some(v) = parse_gdal_nodata(&s) {
-                    raw.nodata = Some(v as f32);
-                    raw.nodata_f64 = Some(v);
-                } else if !s.is_empty() {
-                    raw.nodata_raw = Some(s);
-                }
+                raw.nodata = if let Ok(v) = clean.parse::<i128>()
+                    && (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&v)
+                {
+                    // Integer zero loses the sign and would acquire an unsigned view.
+                    if v == 0 && clean.starts_with('-') {
+                        ParsedNodata::NegativeZero
+                    } else {
+                        ParsedNodata::Integer(v)
+                    }
+                } else if let Some(v) = parse_gdal_nodata(&s) {
+                    ParsedNodata::Float(v)
+                } else if s.is_empty() {
+                    ParsedNodata::Absent
+                } else {
+                    ParsedNodata::Raw(s)
+                };
             }
             _ => {}
         }
@@ -1465,21 +1461,7 @@ fn finalize_single_ifd(
         if state.gdal_metadata_xml.is_none() {
             state.gdal_metadata_xml = raw.gdal_metadata_xml;
         }
-        if state.nodata.is_none() {
-            state.nodata = raw.nodata;
-        }
-        if state.nodata_f64.is_none() {
-            state.nodata_f64 = raw.nodata_f64;
-        }
-        if state.nodata_i64.is_none() {
-            state.nodata_i64 = raw.nodata_i64;
-        }
-        if state.nodata_u64.is_none() {
-            state.nodata_u64 = raw.nodata_u64;
-        }
-        if state.nodata_raw.is_none() {
-            state.nodata_raw = raw.nodata_raw;
-        }
+        state.nodata = raw.nodata;
         if state.rpc.is_none() {
             let (xml_items, pixel_is_area) = state
                 .gdal_metadata_xml
@@ -1797,6 +1779,14 @@ fn finalize_cog_index(
     let scales: Vec<f32> = scales_f64.iter().map(|&v| v as f32).collect();
     let offsets: Vec<f32> = offsets_f64.iter().map(|&v| v as f32).collect();
 
+    let (nodata_f64, nodata_i64, nodata_u64, nodata_raw) = match state.nodata {
+        ParsedNodata::Absent => (None, None, None, None),
+        ParsedNodata::Integer(v) => (Some(v as f64), i64::try_from(v).ok(), u64::try_from(v).ok(), None),
+        ParsedNodata::Float(v) => (Some(v), None, None, None),
+        ParsedNodata::NegativeZero => (Some(-0.0), Some(0), None, None),
+        ParsedNodata::Raw(s) => (None, None, None, Some(s)),
+    };
+
     Ok(CogIndex {
         byte_order,
         is_bigtiff,
@@ -1807,11 +1797,11 @@ fn finalize_cog_index(
         main_ifd_offset,
         ifd_offsets,
         gcp_residual_px: state.gcp_residual_px,
-        nodata: state.nodata,
-        nodata_f64: state.nodata_f64,
-        nodata_i64: state.nodata_i64,
-        nodata_u64: state.nodata_u64,
-        nodata_raw: state.nodata_raw,
+        nodata: nodata_f64.map(|v| v as f32),
+        nodata_f64,
+        nodata_i64,
+        nodata_u64,
+        nodata_raw,
         scales,
         offsets,
         scales_f64,
