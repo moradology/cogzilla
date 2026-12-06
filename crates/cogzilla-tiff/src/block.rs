@@ -780,75 +780,41 @@ impl CogIndex {
     /// Resolve the `GDAL_NODATA` sentinel as an exact typed [`SampleValue`] for `sample_type`,
     /// preserving full integer precision without lossy `f32` rounding.
     pub fn typed_nodata(&self, sample_type: SampleType) -> Option<SampleValue> {
+        let exact_u64 = || {
+            self.nodata_u64
+                .or_else(|| self.nodata_f64.and_then(cogzilla_raster::exact_u64_from_f64))
+        };
+        let exact_i64 = || {
+            self.nodata_i64
+                .or_else(|| self.nodata_f64.and_then(cogzilla_raster::exact_i64_from_f64))
+        };
+        let as_f32 = || self.nodata.or_else(|| self.nodata_f64.map(|v| v as f32));
+        let as_f64 = || self.nodata_f64.or_else(|| self.nodata.map(f64::from));
+
         match sample_type {
             SampleType::Bool | SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint8 => {
-                let v = self
-                    .nodata_u64
-                    .or_else(|| self.nodata_f64.and_then(cogzilla_raster::exact_u64_from_f64))?;
-                u8::try_from(v).ok().map(SampleValue::U8)
+                u8::try_from(exact_u64()?).ok().map(SampleValue::U8)
             }
-            SampleType::Int8 => {
-                let v = self
-                    .nodata_i64
-                    .or_else(|| self.nodata_f64.and_then(cogzilla_raster::exact_i64_from_f64))?;
-                i8::try_from(v).ok().map(SampleValue::I8)
-            }
+            SampleType::Int8 => i8::try_from(exact_i64()?).ok().map(SampleValue::I8),
             SampleType::Uint12 | SampleType::Uint16 => {
-                let v = self
-                    .nodata_u64
-                    .or_else(|| self.nodata_f64.and_then(cogzilla_raster::exact_u64_from_f64))?;
-                u16::try_from(v).ok().map(SampleValue::U16)
+                u16::try_from(exact_u64()?).ok().map(SampleValue::U16)
             }
-            SampleType::Int16 => {
-                let v = self
-                    .nodata_i64
-                    .or_else(|| self.nodata_f64.and_then(cogzilla_raster::exact_i64_from_f64))?;
-                i16::try_from(v).ok().map(SampleValue::I16)
+            SampleType::Int16 => i16::try_from(exact_i64()?).ok().map(SampleValue::I16),
+            SampleType::Uint32 => u32::try_from(exact_u64()?).ok().map(SampleValue::U32),
+            SampleType::Int32 => i32::try_from(exact_i64()?).ok().map(SampleValue::I32),
+            SampleType::Uint64 => exact_u64().map(SampleValue::U64),
+            SampleType::Int64 => exact_i64().map(SampleValue::I64),
+            SampleType::Float16 => {
+                as_f32().map(|v| SampleValue::F32(cogzilla_codec::quantize_f16_nodata(v)))
             }
-            SampleType::Uint32 => {
-                let v = self
-                    .nodata_u64
-                    .or_else(|| self.nodata_f64.and_then(cogzilla_raster::exact_u64_from_f64))?;
-                u32::try_from(v).ok().map(SampleValue::U32)
+            SampleType::Float32 => as_f32().map(SampleValue::F32),
+            SampleType::Float64 => as_f64().map(SampleValue::F64),
+            SampleType::CInt16 | SampleType::CFloat32 => {
+                as_f32().map(|v| SampleValue::ComplexF32(v, 0.0))
             }
-            SampleType::Int32 => {
-                let v = self
-                    .nodata_i64
-                    .or_else(|| self.nodata_f64.and_then(cogzilla_raster::exact_i64_from_f64))?;
-                i32::try_from(v).ok().map(SampleValue::I32)
+            SampleType::CInt32 | SampleType::CFloat64 => {
+                as_f64().map(|v| SampleValue::ComplexF64(v, 0.0))
             }
-            SampleType::Uint64 => {
-                let v = self
-                    .nodata_u64
-                    .or_else(|| self.nodata_f64.and_then(cogzilla_raster::exact_u64_from_f64))?;
-                Some(SampleValue::U64(v))
-            }
-            SampleType::Int64 => {
-                let v = self
-                    .nodata_i64
-                    .or_else(|| self.nodata_f64.and_then(cogzilla_raster::exact_i64_from_f64))?;
-                Some(SampleValue::I64(v))
-            }
-            SampleType::Float16 => self
-                .nodata
-                .or_else(|| self.nodata_f64.map(|v| v as f32))
-                .map(|v| SampleValue::F32(cogzilla_codec::quantize_f16_nodata(v))),
-            SampleType::Float32 => self
-                .nodata
-                .or_else(|| self.nodata_f64.map(|v| v as f32))
-                .map(SampleValue::F32),
-            SampleType::Float64 => self
-                .nodata_f64
-                .or_else(|| self.nodata.map(f64::from))
-                .map(SampleValue::F64),
-            SampleType::CInt16 | SampleType::CFloat32 => self
-                .nodata
-                .or_else(|| self.nodata_f64.map(|v| v as f32))
-                .map(|v| SampleValue::ComplexF32(v, 0.0)),
-            SampleType::CInt32 | SampleType::CFloat64 => self
-                .nodata_f64
-                .or_else(|| self.nodata.map(f64::from))
-                .map(|v| SampleValue::ComplexF64(v, 0.0)),
         }
     }
 
