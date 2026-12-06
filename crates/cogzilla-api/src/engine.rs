@@ -262,6 +262,24 @@ struct JsonCatalogCacheEntry {
     cache_epoch: u64,
 }
 
+impl JsonCatalogCacheEntry {
+    fn new(
+        catalog: Arc<dyn SceneCatalog>,
+        pre_stamp: Option<LocalFileStamp>,
+        remote_validator: Option<cogzilla_tiler::deps::io::RemoteValidator>,
+        cache_epoch: u64,
+    ) -> Self {
+        let validator = match pre_stamp {
+            Some(stamp) => JsonCatalogValidator::Local(stamp),
+            None => JsonCatalogValidator::Remote {
+                fetched_at: Instant::now(),
+                validator: remote_validator,
+            },
+        };
+        Self { catalog, validator, cache_epoch }
+    }
+}
+
 #[derive(Clone)]
 enum NamedCatalogSource {
     Geoparquet {
@@ -945,18 +963,7 @@ impl TileEngine {
             }
         };
         let cat = parse_json_catalog_bytes(&bytes, &uri)?;
-        let validator = match pre_stamp {
-            Some(stamp) => JsonCatalogValidator::Local(stamp),
-            None => JsonCatalogValidator::Remote {
-                fetched_at: Instant::now(),
-                validator: remote_validator,
-            },
-        };
-        let entry = JsonCatalogCacheEntry {
-            catalog: Arc::clone(&cat),
-            validator,
-            cache_epoch,
-        };
+        let entry = JsonCatalogCacheEntry::new(Arc::clone(&cat), pre_stamp, remote_validator, cache_epoch);
         self.register_startup_catalog_inner(
             name.into(),
             Arc::clone(&cat),
@@ -1246,15 +1253,7 @@ impl TileEngine {
             }
             cogzilla_tiler::deps::io::ConditionalBytes::Modified { bytes, validator } => {
                 let new_cat = parse_json_catalog_bytes(&bytes, uri).map_err(catalog_err_to_engine)?;
-                guard.validator = match pre_stamp {
-                    Some(stamp) => JsonCatalogValidator::Local(stamp),
-                    None => JsonCatalogValidator::Remote {
-                        fetched_at: Instant::now(),
-                        validator,
-                    },
-                };
-                guard.cache_epoch = cur_epoch;
-                guard.catalog = Arc::clone(&new_cat);
+                *guard = JsonCatalogCacheEntry::new(Arc::clone(&new_cat), pre_stamp, validator, cur_epoch);
                 self.publish_refreshed_catalog(name, expected_generation, &new_cat);
                 Ok(new_cat)
             }

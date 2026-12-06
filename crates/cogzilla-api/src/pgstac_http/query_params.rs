@@ -129,11 +129,7 @@ pub fn parse_lookup(pairs: &[(String, String)]) -> Result<Lookup, ParamError> {
 /// Parsed raw asset specification: `(name, optional_bidx, optional_expression)`.
 pub type RawAssetSpec = (String, Option<Vec<u16>>, Option<String>);
 
-/// Parse only `assets=name|bidx=1,2|expression=...` entries into `(name, indexes, expression)`.
-pub fn parse_assets_only_raw(
-    pairs: &[(String, String)],
-) -> Result<Vec<RawAssetSpec>, ParamError> {
-    let bad = |msg: &str| ParamError::invalid("query", "assets", format!("Value error, {msg}"));
+pub(super) fn asset_entries(pairs: &[(String, String)]) -> impl Iterator<Item = &str> {
     pairs
         .iter()
         .filter(|(k, _)| k == "assets")
@@ -141,6 +137,28 @@ pub fn parse_assets_only_raw(
             let whole = v.contains('|');
             v.split(move |c| c == ',' && !whole).filter(|part| !part.is_empty())
         })
+}
+
+pub(super) fn validate_explicit_asset_bidx<'a>(
+    by_name: &[(String, Vec<u16>)],
+    explicit_names: impl Iterator<Item = &'a str> + Clone,
+) -> Result<(), ParamError> {
+    for (name, _) in by_name {
+        if !explicit_names.clone().any(|asset| asset == name) {
+            return Err(ParamError::BadRequest(format!(
+                "asset_bidx references unknown asset '{name}' (not in requested assets)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Parse only `assets=name|bidx=1,2|expression=...` entries into `(name, indexes, expression)`.
+pub fn parse_assets_only_raw(
+    pairs: &[(String, String)],
+) -> Result<Vec<RawAssetSpec>, ParamError> {
+    let bad = |msg: &str| ParamError::invalid("query", "assets", format!("Value error, {msg}"));
+    asset_entries(pairs)
         .map(|entry| {
             let (name, options) = entry.split_once('|').map_or((entry, None), |(n, o)| (n, Some(o)));
             if name.is_empty() {
@@ -243,13 +261,7 @@ pub fn parse_assets_raw(
     if specs.is_empty() {
         return Ok(specs);
     }
-    for (name, _) in &by_name {
-        if !specs.iter().any(|(a, _, _)| a == name) {
-            return Err(ParamError::BadRequest(format!(
-                "asset_bidx references unknown asset '{name}' (not in requested assets)"
-            )));
-        }
-    }
+    validate_explicit_asset_bidx(&by_name, specs.iter().map(|(name, _, _)| name.as_str()))?;
     for (name, indexes, _) in &mut specs {
         if indexes.is_none() {
             if let Some((_, bands)) = by_name.iter().find(|(n, _)| n == name) {
@@ -278,13 +290,7 @@ pub fn entry_selections(pairs: &[(String, String)]) -> Vec<Option<Vec<u16>>> {
         .flat_map(|(_, v)| v.split(','))
         .filter_map(|b| b.trim().parse::<u16>().ok().filter(|n| *n > 0))
         .collect();
-    pairs
-        .iter()
-        .filter(|(k, _)| k == "assets")
-        .flat_map(|(_, v)| {
-            let whole = v.contains('|');
-            v.split(move |c| c == ',' && !whole).filter(|part| !part.is_empty())
-        })
+    asset_entries(pairs)
         .map(|entry| {
             let mut options = entry.split('|');
             let name = options.next().unwrap_or_default();
