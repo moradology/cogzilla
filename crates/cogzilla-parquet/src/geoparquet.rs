@@ -674,5 +674,64 @@ pub fn aggregate_rg_bounds(stats: &[Option<RowGroupBboxStat>]) -> Option<[f64; 4
     acc.known_outer_bound()
 }
 
+/// Resolved GeoParquet spatial metadata, bbox column layout, per-row-group spatial bounds,
+/// and file-level bounds extracted from a Parquet [`FileMetaData`].
+#[derive(Debug, Clone)]
+pub struct GeoParquetSpatialIndex {
+    /// Parsed `geo` key-value metadata, if present.
+    pub geo_meta: Option<GeoParquetMeta>,
+    /// Primary geometry column name (`"geometry"` when `geo` metadata is absent).
+    pub primary_col: String,
+    /// Discovered covering/native `bbox` struct leaf indices, if present.
+    pub bbox_cols: Option<BboxCols>,
+    /// Per-row-group spatial bound evidence derived from bbox column statistics.
+    pub rg_bounds: Vec<SpatialBoundEvidence>,
+    /// File-level spatial bound evidence (from `geo` header `bbox` or aggregated row groups).
+    pub file_bounds: SpatialBoundEvidence,
+    /// Primary geometry column CRS state, if declared in `geo` metadata.
+    pub crs_state: Option<GeoCrsState>,
+}
+
+impl GeoParquetSpatialIndex {
+    /// Parse `geo` metadata and resolve bbox columns, per-row-group bounds, and file bounds
+    /// from `meta`.
+    pub fn from_meta(meta: &FileMetaData) -> Result<Self, ParquetError> {
+        let geo_meta = parse_geo_metadata(meta)?;
+        let primary_col = geo_meta
+            .as_ref()
+            .map(|g| g.primary_column.clone())
+            .unwrap_or_else(|| "geometry".to_string());
+        let primary_meta = geo_meta.as_ref().and_then(|g| g.columns.get(&primary_col));
+        let covering = primary_meta.and_then(|pm| pm.covering_bbox.as_ref());
+        let bbox_cols = find_bbox_cols(meta, covering);
+        let rg_bounds: Vec<SpatialBoundEvidence> = meta
+            .row_groups
+            .iter()
+            .map(|rg| extract_rg_bbox_evidence_with_meta(rg, bbox_cols, meta))
+            .collect();
+        let file_bounds = match primary_meta.and_then(|pm| pm.bbox) {
+            Some(b) => SpatialBoundEvidence::KnownOuterBound(b),
+            None => aggregate_spatial_bounds(&rg_bounds),
+        };
+        let crs_state = primary_meta.map(|pm| pm.crs_state().clone());
+        Ok(Self {
+            geo_meta,
+            primary_col,
+            bbox_cols,
+            rg_bounds,
+            file_bounds,
+            crs_state,
+        })
+    }
+
+    /// Borrow the primary geometry column's metadata, if `geo` metadata was present.
+    #[inline]
+    pub fn primary_meta(&self) -> Option<&GeoColumnMeta> {
+        self.geo_meta
+            .as_ref()
+            .and_then(|g| g.columns.get(&self.primary_col))
+    }
+}
+
 #[cfg(test)]
 mod tests;
