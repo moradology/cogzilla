@@ -1588,6 +1588,86 @@ pub fn render_rgb_bands<const N: usize>(
     }
 }
 
+trait RgbRowSource<const N: usize> {
+    fn sample_pixel(&self, px: usize, py: usize, u: f32, v: f32) -> [f32; 3];
+    fn for_each_row_pixel(&self, plan: &CoordPlan<N>, py: usize, f: impl FnMut(usize, [f32; 3]));
+}
+
+struct PlanesRgbSource<'a>([&'a [f32]; 3]);
+
+impl<const N: usize> RgbRowSource<N> for PlanesRgbSource<'_> {
+    #[inline(always)]
+    fn sample_pixel(&self, px: usize, py: usize, _u: f32, _v: f32) -> [f32; 3] {
+        self.0.map(|plane| plane[py * N + px])
+    }
+
+    #[inline(always)]
+    fn for_each_row_pixel(&self, _plan: &CoordPlan<N>, py: usize, mut f: impl FnMut(usize, [f32; 3])) {
+        let base = py * N;
+        let [pr, pg, pb] = self.0;
+        let (rr, rg, rb) = (&pr[base..base + N], &pg[base..base + N], &pb[base..base + N]);
+        for px in 0..N {
+            f(px, [rr[px], rg[px], rb[px]]);
+        }
+    }
+}
+
+struct SamplerRgbSource<F>(F);
+
+impl<const N: usize, F: Fn(usize, f32, f32) -> f32> RgbRowSource<N> for SamplerRgbSource<F> {
+    #[inline(always)]
+    fn sample_pixel(&self, _px: usize, _py: usize, u: f32, v: f32) -> [f32; 3] {
+        std::array::from_fn(|b| (self.0)(b, u, v))
+    }
+
+    #[inline(always)]
+    fn for_each_row_pixel(&self, plan: &CoordPlan<N>, py: usize, mut f: impl FnMut(usize, [f32; 3])) {
+        for_each_pixel_in_row(plan, py, |px, u, v| {
+            f(px, [(self.0)(0, u, v), (self.0)(1, u, v), (self.0)(2, u, v)]);
+        });
+    }
+}
+
+fn render_rgb_from_source<const N: usize>(
+    plan: &CoordPlan<N>,
+    source: impl RgbRowSource<N>,
+    style: &RgbStyle,
+    clean: bool,
+    fill: [f32; 3],
+) -> Bytes {
+    let inv = [
+        255.0 / safe_rescale_denom(style.rescale_min[0], style.rescale_max[0]),
+        255.0 / safe_rescale_denom(style.rescale_min[1], style.rescale_max[1]),
+        255.0 / safe_rescale_denom(style.rescale_min[2], style.rescale_max[2]),
+    ];
+    let mins = style.rescale_min;
+    match style.format {
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
+            encode_sampled_planes(plan, style.format, |px, py, u, v| {
+                source.sample_pixel(px, py, u, v)
+            })
+        }
+        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+            if clean && !matches!(style.format, OutputFormat::RawRgba) {
+                encode_packed_rgb_rows::<N, false>(style.format, |py, row| {
+                    source.for_each_row_pixel(plan, py, |px, [r, g, b]| {
+                        let off = px * 3;
+                        row[off] = rescale_u8(r, inv[0], mins[0]);
+                        row[off + 1] = rescale_u8(g, inv[1], mins[1]);
+                        row[off + 2] = rescale_u8(b, inv[2], mins[2]);
+                    });
+                })
+            } else {
+                encode_packed_rgb_rows::<N, true>(style.format, |py, row| {
+                    source.for_each_row_pixel(plan, py, |px, rgb| {
+                        write_rgb_nonclean_px(row, px * 4, rgb, inv, mins, fill);
+                    });
+                })
+            }
+        }
+    }
+}
+
 /// Direct encoder for 3 precomputed `N x N` f32 planes (zero `index_plan` allocation, direct flat
 /// indexing, and 3-byte RGB fast path for clean JPEG/WebP without RGBA alpha stripping).
 fn render_rgb_planes<const N: usize>(
@@ -1597,56 +1677,7 @@ fn render_rgb_planes<const N: usize>(
     clean: bool,
     fill: [f32; 3],
 ) -> Bytes {
-    let inv = [
-        255.0 / safe_rescale_denom(style.rescale_min[0], style.rescale_max[0]),
-        255.0 / safe_rescale_denom(style.rescale_min[1], style.rescale_max[1]),
-        255.0 / safe_rescale_denom(style.rescale_min[2], style.rescale_max[2]),
-    ];
-    let mins = style.rescale_min;
-    let [pr, pg, pb] = planes;
-    match style.format {
-        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            encode_sampled_planes(plan, style.format, |px, py, _, _| planes.map(|plane| plane[py * N + px]))
-        }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
-            if clean && !matches!(style.format, OutputFormat::RawRgba) {
-                encode_packed_rgb_rows::<N, false>(style.format, |py, row| {
-                    let base = py * N;
-                    let rr = &pr[base..base + N];
-                    let rg = &pg[base..base + N];
-                    let rb = &pb[base..base + N];
-                    for px in 0..N {
-                        let off = px * 3;
-                        row[off] = rescale_u8(rr[px], inv[0], mins[0]);
-                        row[off + 1] = rescale_u8(rg[px], inv[1], mins[1]);
-                        row[off + 2] = rescale_u8(rb[px], inv[2], mins[2]);
-                    }
-                })
-            } else {
-                encode_packed_rgb_rows::<N, true>(style.format, |py, row| {
-                    let base = py * N;
-                    let rr = &pr[base..base + N];
-                    let rg = &pg[base..base + N];
-                    let rb = &pb[base..base + N];
-                    for px in 0..N {
-                        let (r, g, b) = (rr[px], rg[px], rb[px]);
-                        let off = px * 4;
-                        if r.is_nan() && g.is_nan() && b.is_nan() {
-                            row[off..off + 4].fill(0);
-                        } else {
-                            let r = if r.is_nan() { fill[0] } else { r };
-                            let g = if g.is_nan() { fill[1] } else { g };
-                            let b = if b.is_nan() { fill[2] } else { b };
-                            row[off] = rescale_u8(r, inv[0], mins[0]);
-                            row[off + 1] = rescale_u8(g, inv[1], mins[1]);
-                            row[off + 2] = rescale_u8(b, inv[2], mins[2]);
-                            row[off + 3] = 255;
-                        }
-                    }
-                })
-            }
-        }
-    }
+    render_rgb_from_source(plan, PlanesRgbSource(planes), style, clean, fill)
 }
 
 fn render_rgb_cubic<const N: usize>(
@@ -1656,54 +1687,7 @@ fn render_rgb_cubic<const N: usize>(
     fill: [f32; 3],
     sample_band: impl Fn(usize, f32, f32) -> f32,
 ) -> Bytes {
-    let inv = [
-        255.0 / safe_rescale_denom(style.rescale_min[0], style.rescale_max[0]),
-        255.0 / safe_rescale_denom(style.rescale_min[1], style.rescale_max[1]),
-        255.0 / safe_rescale_denom(style.rescale_min[2], style.rescale_max[2]),
-    ];
-    let mins = style.rescale_min;
-    match style.format {
-        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            encode_sampled_planes(plan, style.format, |_, _, u, v| {
-                std::array::from_fn::<_, 3, _>(|b| sample_band(b, u, v))
-            })
-        }
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
-            if clean && matches!(style.format, OutputFormat::Png) {
-                encode_packed_rgb_rows::<N, false>(style.format, |py, row| {
-                    for_each_pixel_in_row(plan, py, |px, u, v| {
-                        let r = sample_band(0, u, v);
-                        let g = sample_band(1, u, v);
-                        let b = sample_band(2, u, v);
-                        let off = px * 3;
-                        row[off] = rescale_u8(r, inv[0], mins[0]);
-                        row[off + 1] = rescale_u8(g, inv[1], mins[1]);
-                        row[off + 2] = rescale_u8(b, inv[2], mins[2]);
-                    });
-                })
-            } else {
-                encode_packed_rgb_rows::<N, true>(style.format, |py, row| {
-                    for_each_pixel_in_row(plan, py, |px, u, v| {
-                        let r = sample_band(0, u, v);
-                        let g = sample_band(1, u, v);
-                        let b = sample_band(2, u, v);
-                        let off = px * 4;
-                        if r.is_nan() && g.is_nan() && b.is_nan() {
-                            row[off..off + 4].fill(0);
-                        } else {
-                            let r = if r.is_nan() { fill[0] } else { r };
-                            let g = if g.is_nan() { fill[1] } else { g };
-                            let b = if b.is_nan() { fill[2] } else { b };
-                            row[off] = rescale_u8(r, inv[0], mins[0]);
-                            row[off + 1] = rescale_u8(g, inv[1], mins[1]);
-                            row[off + 2] = rescale_u8(b, inv[2], mins[2]);
-                            row[off + 3] = 255;
-                        }
-                    });
-                })
-            }
-        }
-    }
+    render_rgb_from_source(plan, SamplerRgbSource(sample_band), style, clean, fill)
 }
 
 /// Parameters for Lupton (2004) intensity-coupled `asinh` highlight-preserving RGB stretch.
