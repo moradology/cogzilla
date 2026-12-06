@@ -216,6 +216,13 @@ impl<S: ByteStore> OpenedZarrAsset<S> {
         }
     }
 
+    /// Return `true` when sampling this asset requires `f64` precision (native 64-bit / int32
+    /// dtypes, or non-complex arrays with `scale_factor`/`add_offset` when `unscale` is active).
+    pub(super) fn needs_f64_sampling(&self, unscale: bool) -> bool {
+        self.dtype.needs_f64()
+            || (unscale && !self.dtype.is_complex() && self.meta.scale_offset_f64().is_some())
+    }
+
     /// Borrow a [`SelectedVariable`] view over this asset's metadata and dimension layout.
     pub fn selected_variable(&self) -> SelectedVariable<'_> {
         SelectedVariable {
@@ -446,28 +453,9 @@ pub async fn sample_zarr_plane<S: ZarrByteStore>(
     };
     let (wx0, wy0, wx1, wy1) = (built.wx0, built.wy0, built.wx1, built.wy1);
 
-    let eff_nodata = effective_zarr_nodata(z.dtype, nodata_override);
-    let wb = cogzilla_zarr::ChunkWindowRequest::new(
-        &z.store_prefix,
-        &z.meta,
-        wx0,
-        wy0,
-        wx1,
-        wy1,
-    )
-    .with_slices(&z.dims, &z.pinned)
-    .with_concurrency(16)
-    .with_caps(z.caps)
-    .with_nodata_override(eff_nodata)
-    .read_chunk_window(&z.store)
-    .await
-    .map_err(zarr_err_to_tiler_err)?;
-    z.caches.record_window_metrics(&wb);
+    let wb = read_asset_window(z, wx0, wy0, wx1, wy1, 16, nodata_override).await?;
     let refs = wb.block_refs();
-    let mut src = super::render_encode::window_blocks_as_band_source(&wb, &refs);
-    if !unscale {
-        src = src.without_scale_offset();
-    }
+    let src = asset_band_source(&wb, &refs, unscale);
 
     Ok(built.sample_plane_cpu(&src, resample, None))
 }
@@ -517,32 +505,20 @@ pub async fn query_zarr_point_value<S: ZarrByteStore>(
         )));
     }
 
-    let eff_nodata = effective_zarr_nodata(z.dtype, nodata_override);
-    let wb = cogzilla_zarr::ChunkWindowRequest::new(
-        &z.store_prefix,
-        &z.meta,
+    let wb = read_asset_window(
+        z,
         col as u32,
         row as u32,
         (col as u32) + 1,
         (row as u32) + 1,
+        1,
+        nodata_override,
     )
-    .with_slices(&z.dims, &z.pinned)
-    .with_concurrency(1)
-    .with_caps(z.caps)
-    .with_nodata_override(eff_nodata)
-    .read_chunk_window(&z.store)
-    .await
-    .map_err(zarr_err_to_tiler_err)?;
-    z.caches.record_window_metrics(&wb);
+    .await?;
     let refs = wb.block_refs();
-    let mut src = super::render_encode::window_blocks_as_band_source(&wb, &refs);
-    if !unscale {
-        src = src.without_scale_offset();
-    }
+    let src = asset_band_source(&wb, &refs, unscale);
 
-    let val = if z.meta.dtype.needs_f64()
-        || (unscale && !z.meta.dtype.is_complex() && z.meta.scale_offset_f64().is_some())
-    {
+    let val = if z.needs_f64_sampling(unscale) {
         let v = src.sample_f64_checked(col, row);
         v.is_finite().then_some(v)
     } else {
@@ -563,12 +539,13 @@ async fn read_asset_window<S: ZarrByteStore>(
     y0: u32,
     x1: u32,
     y1: u32,
+    concurrency: usize,
     nodata_override: Option<f64>,
 ) -> Result<cogzilla_zarr::ZarrWindowBlocks, TilerError> {
     let eff_nodata = effective_zarr_nodata(z.dtype, nodata_override);
     let wb = cogzilla_zarr::ChunkWindowRequest::new(&z.store_prefix, &z.meta, x0, y0, x1, y1)
         .with_slices(&z.dims, &z.pinned)
-        .with_concurrency(16)
+        .with_concurrency(concurrency)
         .with_caps(z.caps)
         .with_nodata_override(eff_nodata)
         .read_chunk_window(&z.store)
@@ -576,6 +553,18 @@ async fn read_asset_window<S: ZarrByteStore>(
         .map_err(zarr_err_to_tiler_err)?;
     z.caches.record_window_metrics(&wb);
     Ok(wb)
+}
+
+fn asset_band_source<'a>(
+    wb: &'a cogzilla_zarr::ZarrWindowBlocks,
+    refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
+    unscale: bool,
+) -> cogzilla_kernel::BandSource<'a> {
+    let mut src = super::render_encode::window_blocks_as_band_source(wb, refs);
+    if !unscale {
+        src = src.without_scale_offset();
+    }
+    src
 }
 
 /// Compute single-asset statistics JSON `{ "b1": ... }` for an [`OpenedZarrAsset`].
@@ -590,26 +579,14 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
 ) -> Result<Value, TilerError> {
     let ifd_w = z.meta.shape[z.dims.x_axis] as u32;
     let ifd_h = z.meta.shape[z.dims.y_axis] as u32;
-    let eff_nodata_f32 = effective_zarr_nodata(z.dtype, nodata_override);
-    let downsample = max_size > 0 && (ifd_w > max_size || ifd_h > max_size);
-    fn asset_band_source<'a>(
-        wb: &'a cogzilla_zarr::ZarrWindowBlocks,
-        refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
-        unscale: bool,
-    ) -> cogzilla_kernel::BandSource<'a> {
-        let mut src = super::render_encode::window_blocks_as_band_source(wb, refs);
-        if !unscale {
-            src = src.without_scale_offset();
-        }
-        src
-    }
-    if z.dtype.needs_f64()
-        || (unscale && !z.dtype.is_complex() && z.meta.scale_offset_f64().is_some())
-    {
-        let pixels = if downsample {
-            let scale = (max_size as f64) / (ifd_w.max(ifd_h) as f64);
-            let ow = ((ifd_w as f64 * scale).round() as u32).clamp(1, 4096);
-            let oh = ((ifd_h as f64 * scale).round() as u32).clamp(1, 4096);
+    let downsample_dims = (max_size > 0 && (ifd_w > max_size || ifd_h > max_size)).then(|| {
+        let scale = (max_size as f64) / (ifd_w.max(ifd_h) as f64);
+        let ow = ((ifd_w as f64 * scale).round() as u32).clamp(1, 4096);
+        let oh = ((ifd_h as f64 * scale).round() as u32).clamp(1, 4096);
+        (ow, oh)
+    });
+    if z.needs_f64_sampling(unscale) {
+        let pixels = if let Some((ow, oh)) = downsample_dims {
             let Some(built) = build_zarr_rect_coords(&ZarrRectCoordsParams {
                 dst_crs: &z.geo.crs.model,
                 dst_bounds: z.geo.bounds,
@@ -625,7 +602,7 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
                 let st = compute_f64_band_stats(&[], &z.variable, opts);
                 return Ok(json!({ "b1": st }));
             };
-            let wb = read_asset_window(z, built.wx0, built.wy0, built.wx1, built.wy1, nodata_override).await?;
+            let wb = read_asset_window(z, built.wx0, built.wy0, built.wx1, built.wy1, 16, nodata_override).await?;
             let refs = wb.block_refs();
             let src = asset_band_source(&wb, &refs, unscale);
             built.coords.sample_plane_cpu_f64(
@@ -635,7 +612,7 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
                 cogzilla_kernel::ResampleMode::Nearest,
             )
         } else {
-            let wb = read_asset_window(z, 0, 0, ifd_w, ifd_h, nodata_override).await?;
+            let wb = read_asset_window(z, 0, 0, ifd_w, ifd_h, 16, nodata_override).await?;
             let refs = wb.block_refs();
             let src = asset_band_source(&wb, &refs, unscale);
             let mut px = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
@@ -649,10 +626,7 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
         let st = compute_f64_band_stats(&pixels, &z.variable, opts);
         return Ok(json!({ "b1": st }));
     }
-    let plane: Vec<f32> = if downsample {
-        let scale = (max_size as f64) / (ifd_w.max(ifd_h) as f64);
-        let ow = ((ifd_w as f64 * scale).round() as u32).clamp(1, 4096);
-        let oh = ((ifd_h as f64 * scale).round() as u32).clamp(1, 4096);
+    let plane: Vec<f32> = if let Some((ow, oh)) = downsample_dims {
         sample_zarr_plane(
             z,
             z.geo.bounds,
@@ -661,13 +635,13 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
             oh,
             None,
             cogzilla_kernel::ResampleMode::Nearest,
-            eff_nodata_f32,
+            effective_zarr_nodata(z.dtype, nodata_override),
             unscale,
             true,
         )
         .await?
     } else {
-        let wb = read_asset_window(z, 0, 0, ifd_w, ifd_h, nodata_override).await?;
+        let wb = read_asset_window(z, 0, 0, ifd_w, ifd_h, 16, nodata_override).await?;
         let refs = wb.block_refs();
         let src = asset_band_source(&wb, &refs, unscale);
         let mut px = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
