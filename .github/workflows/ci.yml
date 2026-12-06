@@ -49,6 +49,7 @@ jobs:
             code:
               - '**'
               - '!docs/**'
+              - '!AGENTS.md'
               - '!README.md'
               - '!SECURITY.md'
               - '!assets/**'
@@ -84,6 +85,17 @@ jobs:
             docker:
               - 'Dockerfile*'
               - '.dockerignore'
+
+  wiki:
+    name: Engineering docs & AGENTS.md
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run wiki validator unit tests
+        run: python3 -m unittest scripts/test_check_wiki.py -v
+      - name: Validate AGENTS.md and docs/engineering
+        run: python3 scripts/check_wiki.py
 
   test:
     name: Test
