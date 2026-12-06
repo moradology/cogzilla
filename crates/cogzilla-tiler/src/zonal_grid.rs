@@ -108,7 +108,13 @@ pub fn shape_cover_counts(
     let mut edge_cells: Vec<(u32, u32)> = Vec::new();
     for ring in fine.iter().flatten().chain(&fine_lines) {
         for pair in ring.windows(2) {
-            burn_line(pair[0], pair[1], fw as i64, fh as i64, &mut edge_cells);
+            cogzilla_zonal::visit_segment_cells(
+                (0..fw, 0..fh),
+                pair[0],
+                pair[1],
+                cogzilla_zonal::SegmentBoundary::AllTouched,
+                |col, row, _, _| edge_cells.push((row as u32, col as u32)),
+            );
         }
     }
     for &(x, y) in &shape.points {
@@ -192,90 +198,6 @@ pub fn shape_cover_counts(
 
 const MAX_EDGE_CELLS: u64 = 16_000_000;
 const MAX_ROW_CHECKS: u64 = 1_000_000_000;
-
-fn burn_line(from: (f64, f64), to: (f64, f64), width: i64, height: i64, out: &mut Vec<(u32, u32)>) {
-    let ((mut x, mut y), (mut x_end, mut y_end)) = (from, to);
-    let (w, h) = (width as f64, height as f64);
-    if (y < 0.0 && y_end < 0.0)
-        || (y > h && y_end > h)
-        || (x < 0.0 && x_end < 0.0)
-        || (x > w && x_end > w)
-    {
-        return;
-    }
-    if x > x_end {
-        std::mem::swap(&mut x, &mut x_end);
-        std::mem::swap(&mut y, &mut y_end);
-    }
-    if x.floor() == x_end.floor() {
-        if y_end < y {
-            std::mem::swap(&mut y, &mut y_end);
-        }
-        let col = x_end.floor() as i64;
-        if col < 0 || col >= width {
-            return;
-        }
-        let (first, last) = ((y.floor() as i64).max(0), (y_end.floor() as i64).min(height - 1));
-        out.extend((first..=last).map(|row| (row as u32, col as u32)));
-        return;
-    }
-    if y.floor() == y_end.floor() {
-        let row = y.floor() as i64;
-        if row < 0 || row >= height {
-            return;
-        }
-        let (first, last) = ((x.floor() as i64).max(0), (x_end.floor() as i64).min(width - 1));
-        out.extend((first..=last).map(|col| (row as u32, col as u32)));
-        return;
-    }
-    let slope = (y_end - y) / (x_end - x);
-    if x_end > w {
-        y_end -= (x_end - w) * slope;
-        x_end = w;
-    }
-    if x < 0.0 {
-        y += (0.0 - x) * slope;
-        x = 0.0;
-    }
-    if y_end > y {
-        if y < 0.0 {
-            x += (0.0 - y) / slope;
-            y = 0.0;
-        }
-        if y_end >= h {
-            x_end += (y_end - h) / slope;
-        }
-    } else {
-        if y >= h {
-            x += (h - y) / slope;
-            y = h;
-        }
-        if y_end < 0.0 {
-            x_end -= y_end / slope;
-        }
-    }
-    let mut budget = 4 * (width + height) + 64;
-    while x >= 0.0 && x < x_end && budget > 0 {
-        budget -= 1;
-        let (col, row) = (x.floor() as i64, y.floor() as i64);
-        if row >= 0 && row < height && col < width {
-            out.push((row as u32, col as u32));
-        }
-        let mut step_x = (x + 1.0).floor() - x;
-        let mut step_y = step_x * slope;
-        if (y + step_y).floor() as i64 == row {
-            // The next column, same row.
-        } else if slope < 0.0 {
-            step_y = (row as f64 - y).min(-0.000_000_001);
-            step_x = step_y / slope;
-        } else {
-            step_y = ((row + 1) as f64 - y).max(0.000_000_001);
-            step_x = step_y / slope;
-        }
-        x += step_x;
-        y += step_y;
-    }
-}
 
 #[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 mod compat {
@@ -461,6 +383,20 @@ mod tests {
         assert_eq!(s["min"], Value::Null);
         assert_eq!(s["valid_pixels"], 0.0);
         assert_eq!(s["histogram"][0], json!([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn diagonal_burn_owns_interior_corners_and_excludes_terminal_corner() {
+        for (a, expected) in [
+            ((0.5, 0.5), ["#....", ".#...", ".....", ".....", "....."]),
+            ((0.5, 3.5), [".....", ".....", ".#...", "##...", "....."]),
+        ] {
+            let b = (2.0, 2.0);
+            for line in [vec![a, b], vec![b, a]] {
+                let shape = GridShape { lines: vec![line], ..Default::default() };
+                assert_eq!(grid(&shape_cover_counts(&shape, 5, 5, 1).unwrap(), 5), expected);
+            }
+        }
     }
 
     #[test]
