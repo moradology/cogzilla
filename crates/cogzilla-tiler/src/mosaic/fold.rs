@@ -33,6 +33,17 @@ use crate::mosaic::render_ops::{
 };
 use crate::plan::RenderStyle;
 
+pub(super) fn inconsistent_last_band_layout(
+    method: Selection,
+    expected: usize,
+    actual: usize,
+) -> TilerError {
+    TilerError::BadRequest(format!(
+        "pixel_selection={} requires the same band layout in each scene (found {expected} and {actual} input bands); use bidx to select the same number of bands, with the score band last",
+        method.name(),
+    ))
+}
+
 /// Keep selected samples in the same integer representation as the COG bbox sampler.
 pub(super) enum IntegerFold {
     Signed(Fold<Option<i64>>),
@@ -40,11 +51,38 @@ pub(super) enum IntegerFold {
 }
 
 impl IntegerFold {
-    pub(super) fn push(&mut self, scene: crate::exact_f64::ExactSamples) -> bool {
+    pub(super) fn push(
+        &mut self,
+        scene: crate::exact_f64::ExactSamples,
+        nodata: &cogzilla_tiff::CogIndex,
+        nodata_override: Option<f64>,
+    ) -> bool {
         use crate::exact_f64::ExactSamples;
         match (self, scene) {
-            (Self::Signed(f), ExactSamples::Signed(v)) => f.add_pixels(&v, true),
-            (Self::Unsigned(f), ExactSamples::Unsigned(v)) => f.add_pixels(&v, true),
+            (Self::Signed(f), ExactSamples::Signed(v)) => {
+                if f.method().by_last_band() {
+                    let absent = nodata_override
+                        .and_then(cogzilla_raster::exact_i64_from_f64)
+                        .or(nodata.nodata_i64)
+                        .or_else(|| nodata.nodata_f64.and_then(cogzilla_raster::exact_i64_from_f64));
+                    f.add_last_band(v.into_iter(), true, Some(absent.unwrap_or(0)), None);
+                    false
+                } else {
+                    f.add_pixels(&v, true)
+                }
+            }
+            (Self::Unsigned(f), ExactSamples::Unsigned(v)) => {
+                if f.method().by_last_band() {
+                    let absent = nodata_override
+                        .and_then(cogzilla_raster::exact_u64_from_f64)
+                        .or(nodata.nodata_u64)
+                        .or_else(|| nodata.nodata_f64.and_then(cogzilla_raster::exact_u64_from_f64));
+                    f.add_last_band(v.into_iter(), true, Some(absent.unwrap_or(0)), None);
+                    false
+                } else {
+                    f.add_pixels(&v, true)
+                }
+            }
             _ => unreachable!("scene and fold use the same dtype"),
         }
     }
@@ -195,6 +233,19 @@ impl<T: Sample> OpenFold<T> {
         } else {
             FoldStep::Continue(self)
         }
+    }
+
+    pub(crate) fn push_last_band_scene(
+        mut self,
+        samples: impl Iterator<Item = T>,
+        scene_rule: DtypeRule,
+        integer: bool,
+        absent: T,
+        exact_scores: Option<cogzilla_kernel::pixel_selection::LastBandScores<'_>>,
+    ) -> FoldStep<T> {
+        self.dtype_rule = self.dtype_rule.merge(scene_rule);
+        self.fold.add_last_band(samples, integer, absent, exact_scores);
+        FoldStep::Continue(self)
     }
 
     /// Push one scene's post-expression samples together with its pre-expression `score_planes`

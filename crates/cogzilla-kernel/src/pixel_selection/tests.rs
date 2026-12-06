@@ -557,3 +557,17 @@ fn quantile_linear_does_not_overflow_extreme_midpoints() {
     assert_eq!(quantile_linear(&mut [-l, l], 0.5), 0.0);
     assert_eq!(quantile_linear(&mut [-l, l], 0.25), -0.5 * l);
 }
+
+#[test]
+fn last_band_scores_compare_signed_unsigned_and_float_without_rounding() {
+    use super::LastBandScore::{Float, Signed, Unsigned};
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    let score = 1_u64 << 53;
+    assert_eq!(Unsigned(score + 1).compare(Float(score as f64)), Some(Greater));
+    assert_eq!(Float(score as f64).compare(Unsigned(score + 1)), Some(Less));
+    assert_eq!(Signed(-2).compare(Float(-1.5)), Some(Less));
+    assert_eq!(Signed(-1).compare(Float(-1.5)), Some(Greater));
+    assert_eq!(Signed(-1).compare(Unsigned(0)), Some(Less));
+    assert_eq!(Signed(0).compare(Float(-0.0)), Some(Equal));
+}

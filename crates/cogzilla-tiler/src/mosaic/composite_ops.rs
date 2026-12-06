@@ -24,11 +24,11 @@ use crate::error::TilerError;
 use crate::mosaic::fold::{
     FirstAccumulator, MosaicFoldState, SceneErrorTracker,
     encode_f64_raw_or_npy_with_alpha, encode_rgba_with_gpu_fallback, promote_by_last_band_style,
-    resolve_f64_npy_sample_type, scene_absent_f64,
+    resolve_f64_npy_sample_type,
 };
 use crate::mosaic::render_ops::{
-    MAX_MEDIAN_BUFFER_BYTES, RawSceneFoldParams, SceneCrsBboxParams, default_raw_band_count,
-    reads_whole_numbers, render_scene_crs_bbox, render_scene_with_optional_score_raw,
+    MAX_MEDIAN_BUFFER_BYTES, RawSceneFoldParams, RenderedFoldScene, SceneCrsBboxParams, default_raw_band_count,
+    last_band_absent, reads_whole_numbers, render_scene_crs_bbox, render_scene_with_optional_score_raw,
     MosaicHeaders, scene_data_bands_and_dtype, try_open_scene_cogs,
 };
 use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
@@ -188,18 +188,16 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             scene_fmt,
             OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
         );
-        if !is_float_out {
+        if !is_float_out && !method.by_last_band() && method != Selection::Count {
             match bands {
-                RenderStyle::MultiBand { ref bands_1based }
-                    if !(method.by_last_band() && matches!(bands_1based.len(), 2 | 4)) =>
+                RenderStyle::MultiBand { .. } =>
                 {
                     return Err(TilerError::BadRequest(
                         "multi-band bidx (2 or 4..=15 bands) is only supported for .tif, .npy, or .f32 output"
                             .into(),
                     ));
                 }
-                RenderStyle::ExprMulti { ref progs }
-                    if !(method.by_last_band() && matches!(progs.len(), 2 | 4)) =>
+                RenderStyle::ExprMulti { ref progs } =>
                 {
                     return Err(TilerError::BadRequest(format!(
                         "unsupported expression count {} for visual image output (expected 1 or 3; use .tif, .npy, or .f32)",
@@ -335,13 +333,14 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             )?;
             let raw_fmt = if use_f64 { OutputFormat::RawF64 } else { OutputFormat::RawF32 };
             let raw_params = make_scene_params(raw_fmt, false, true);
-            let Some((raw, score_raw)) = tracker.observe_render(
+            let Some(RenderedFoldScene { raw, score_raw, last_band_scores }) = tracker.observe_render(
                 render_scene_with_optional_score_raw(
                     tiler,
                     opts.has_expr,
                     method,
                     data_bands,
                     &raw_params,
+                    opts.nodata,
                 )
                 .await,
                 scene,
@@ -354,13 +353,14 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             let round = SceneRounding::of(integer, sample_type, resample);
             let score_round =
                 SceneRounding::of(!opts.unscale && scene_rule.is_all_integer(), sample_type, resample);
-            let absent = scene_absent_f64(opts.nodata, cogs.last().unwrap_or(&cogs[0]));
+            let absent = last_band_absent(&bands, &cogs, opts.nodata);
             if !fold_state.push_raw(
                 use_f64,
                 bands.output_bands().max(1),
                 &RawSceneFoldParams {
                     raw: &raw,
                     score_raw: score_raw.as_deref(),
+                    last_band_scores: last_band_scores.as_ref(),
                     n_px: total_px,
                     method,
                     dtype_rule: scene_rule,
@@ -775,13 +775,14 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             return_mask: true,
             unscale: opts.unscale,
         };
-        let Some((raw, score_raw)) = tracker.observe_render(
+        let Some(RenderedFoldScene { raw, score_raw, last_band_scores }) = tracker.observe_render(
             render_scene_with_optional_score_raw(
                 tiler,
                 opts.expr_raw.is_some(),
                 method,
                 data_bands,
                 &stats_params,
+                opts.nodata,
             )
             .await,
             scene,
@@ -798,13 +799,14 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         let round = SceneRounding::of(integer, sample_type, opts.resample);
         let score_round =
             SceneRounding::of(!opts.unscale && scene_rule.is_all_integer(), sample_type, opts.resample);
-        let absent = scene_absent_f64(opts.nodata, cogs.last().unwrap_or(&cogs[0]));
+        let absent = last_band_absent(&bands, &cogs, opts.nodata);
         if !fold_state.push_raw(
             use_f64,
             bands.output_bands().max(1),
             &RawSceneFoldParams {
                 raw: &raw,
                 score_raw: score_raw.as_deref(),
+                last_band_scores: last_band_scores.as_ref(),
                 n_px: total_px,
                 method,
                 dtype_rule: scene_rule,

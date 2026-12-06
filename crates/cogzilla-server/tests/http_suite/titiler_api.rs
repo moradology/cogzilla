@@ -3647,3 +3647,5 @@ async fn geographic_dem_slope_bbox_and_tms_1823() {
         "geographic hillshade at 60N should be intermediate, got {mid_hs:.2}"
     );
 }
+
+mod mosaic_selection;

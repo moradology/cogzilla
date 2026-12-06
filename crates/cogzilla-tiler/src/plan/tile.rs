@@ -187,7 +187,12 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     let (format, content_type) = parse_ext_format(eff_ext, q.webp_quality, q.jpeg_quality)?;
     let eff_default_bands = default_bands;
     let bq = &q.style;
-    let style = build_render_style(bq, eff_default_bands, sample_type)?;
+    let changes_layout = q.pixel_selection.by_last_band() || q.pixel_selection == Selection::Count;
+    let style = if changes_layout {
+        crate::style::resolve::build_selection_read_style(bq, eff_default_bands, sample_type, q.pixel_selection)?
+    } else {
+        build_render_style(bq, eff_default_bands, sample_type)?
+    };
     let style = maybe_upgrade_multiband_default(
         style,
         format,
@@ -203,7 +208,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         },
         eff_default_bands,
     );
-    let style = if typed_arrays {
+    let style = if typed_arrays && !changes_layout {
         keep_algorithm_bands(
             style,
             format,
@@ -244,22 +249,19 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         sample_type,
         false,
     );
-    if !matches!(
+    if !changes_layout && !matches!(
         format,
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
     ) {
         match style {
-            RenderStyle::MultiBand { ref bands_1based }
-                if !(q.pixel_selection.by_last_band()
-                    && matches!(bands_1based.len(), 2 | 4)) =>
+            RenderStyle::MultiBand { .. } =>
             {
                 return Err(TilerError::BadRequest(
                     "multi-band bidx (2 or 4..=15 bands) is only supported for .tif, .npy, or .f32 output"
                         .into(),
                 ));
             }
-            RenderStyle::ExprMulti { ref progs }
-                if !(q.pixel_selection.by_last_band() && matches!(progs.len(), 2 | 4)) =>
+            RenderStyle::ExprMulti { ref progs } =>
             {
                 return Err(TilerError::BadRequest(format!(
                     "unsupported expression count {} for visual image output (expected 1 or 3; use .tif, .npy, or .f32)",

@@ -129,6 +129,42 @@ pub(super) fn paint_rescales_from_pq(
     }
 }
 
+pub(super) fn paint_mosaic_selection(
+    pq: &ParsedQuery,
+    selected: cogzilla_tiler::deps::kernel::pixel_selection::Selected,
+    pixels: usize,
+    style: &RenderStyle,
+    lut: Option<&cogzilla_tiler::deps::kernel::CustomColormap>,
+    formula: Option<&cogzilla_tiler::deps::kernel::ColorFormula>,
+) -> Result<Vec<u8>, EngineError> {
+    let result_style;
+    let style = if pq.pixel_selection.by_last_band() || pq.pixel_selection == Selection::Count {
+        let bands = selected.bands;
+        if !matches!(bands, 1 | 3) {
+            return Err(EngineError::BadRequest(format!(
+                "pixel_selection={} produced {bands} data bands; images require one or three bands (use .npy or .tif)",
+                pq.pixel_selection.name(),
+            )));
+        }
+        if bands != 1 && (pq.colormap_explicit || pq.custom_colormap_json.is_some()) {
+            return Err(EngineError::BadRequest(
+                "a mosaic colormap requires a single data band after pixel selection".into(),
+            ));
+        }
+        if !pq.rescale.is_empty() && pq.rescale.len() != 1 && pq.rescale.len() != bands {
+            return Err(EngineError::BadRequest(format!(
+                "expected one rescale pair or one pair per mosaic output band ({bands})",
+            )));
+        }
+        result_style = RenderStyle::MultiBand { bands_1based: (1..=bands as u16).collect() };
+        &result_style
+    } else {
+        style
+    };
+    let rescales = paint_rescales_from_pq(pq, style, selected.bands)?;
+    Ok(render_ops::paint_selected(selected, pixels, style, &rescales, pq.colormap, lut, formula))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_mosaic_tile_format(
     engine: &TileEngine,
@@ -207,10 +243,7 @@ pub(super) async fn render_mosaic_scenes_styled_with_coverage(
         |b, cogs| apply_unscale_cogs(b, cogs, None),
         |cog, b| resolve_custom_lut(pq, cog, b),
         |cog| resolve_resample(Some(engine), pq, Some(cog), 3857),
-        |sel, px, b, lut| {
-            let rescales = paint_rescales_from_pq(pq, b, sel.bands)?;
-            Ok(render_ops::paint_selected(sel, px, b, &rescales, pq.colormap, lut, cf.as_ref()))
-        },
+        |sel, px, b, lut| paint_mosaic_selection(pq, sel, px, b, lut, cf.as_ref()),
     ).await
 }
 

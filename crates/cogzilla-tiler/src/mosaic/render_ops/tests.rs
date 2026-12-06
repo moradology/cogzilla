@@ -475,6 +475,7 @@ fn push_raw_f64_scene_to_fold_preserves_wide_values_1281() {
                 &RawSceneFoldParams {
                     raw,
                     score_raw: None,
+                    last_band_scores: None,
                     n_px: 4,
                     method: Selection::Highest,
                     dtype_rule: DtypeRule::of(SampleType::Float64),

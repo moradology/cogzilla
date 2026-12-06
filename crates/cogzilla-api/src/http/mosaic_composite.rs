@@ -4,9 +4,9 @@ use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::OutputFormat;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options};
-use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, resolve_resample};
+use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, resolve_resample, to_style_inputs};
 use crate::http::format::{render_output_format, wrap_geotiff_fmt_with_nodata};
-use crate::http::mosaic_render::{paint_rescales_from_pq, prepare_mosaic_pq};
+use crate::http::mosaic_render::{paint_mosaic_selection, prepare_mosaic_pq};
 use crate::http::ogc::{build_style_for_output, resolve_geotiff_nodata};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::resolve_custom_lut;
@@ -45,7 +45,13 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     let primary_nodata: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     composite_ops::render_mosaic_scenes_bbox_composite(
         &engine.tiler, scenes, bbox, dst_crs, out_w, out_h, poly_mask, &opts, fmt, ct,
-        |db, st| build_style_for_output(pq, db, st, fmt, ct),
+        |db, st| {
+            if pq.pixel_selection.by_last_band() || pq.pixel_selection == cogzilla_tiler::deps::kernel::pixel_selection::Selection::Count {
+                cogzilla_tiler::style::resolve::build_selection_read_style(&to_style_inputs(pq), db, st, pq.pixel_selection)
+            } else {
+                build_style_for_output(pq, db, st, fmt, ct)
+            }
+        },
         |cog, bands, st| {
             let _ = primary_nodata.set(resolve_geotiff_nodata(pq, Some(cog)));
             if fmt == OutputFormat::NpyF64 { fmt } else { render_output_format(fmt, ct, pq, Some(cog), bands, st, true) }
@@ -53,12 +59,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
         |bands, cogs| apply_unscale_cogs(bands, cogs, None),
         |cog, bands| resolve_custom_lut(pq, cog, bands),
         |cog| resolve_resample(Some(engine), pq, Some(cog), epsg),
-        |sel, px, bands, lut| {
-            let rescales = paint_rescales_from_pq(pq, bands, sel.bands)?;
-            Ok(cogzilla_tiler::mosaic::render_ops::paint_selected(
-                sel, px, bands, &rescales, pq.colormap, lut, cf.as_ref(),
-            ))
-        },
+        |sel, px, bands, lut| paint_mosaic_selection(pq, sel, px, bands, lut, cf.as_ref()),
         |data, f, staged| {
             let gt_opts = if staged { geotiff_stage_options(pq, f, ct, typed) } else { pq.geotiff_write_options() };
             let fallback_nodata;

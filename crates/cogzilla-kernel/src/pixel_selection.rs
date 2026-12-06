@@ -170,6 +170,55 @@ impl Selection {
     }
 }
 
+/// A last-band comparison value, independent of the output sample representation.
+#[derive(Clone, Copy, Debug)]
+pub enum LastBandScore {
+    /// An untransformed signed integer score.
+    Signed(i64),
+    /// An untransformed unsigned integer score.
+    Unsigned(u64),
+    /// A floating-point or transformed score.
+    Float(f64),
+}
+
+impl LastBandScore {
+    fn compare(self, other: Self) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering;
+        fn compare_int_float(integer: i128, float: f64) -> Option<Ordering> {
+            if float.is_nan() {
+                return None;
+            }
+            if float >= i128::MAX as f64 {
+                return Some(Ordering::Less);
+            }
+            if float < i128::MIN as f64 {
+                return Some(Ordering::Greater);
+            }
+            Some(integer.cmp(&(float as i128)).then_with(|| {
+                0.0f64.partial_cmp(&float.fract()).unwrap_or(Ordering::Equal)
+            }))
+        }
+        let integer = |score| match score {
+            Self::Signed(v) => i128::from(v),
+            Self::Unsigned(v) => i128::from(v),
+            Self::Float(_) => unreachable!(),
+        };
+        match (self, other) {
+            (Self::Float(a), Self::Float(b)) => a.partial_cmp(&b),
+            (a, Self::Float(b)) => compare_int_float(integer(a), b),
+            (Self::Float(a), b) => compare_int_float(integer(b), a).map(Ordering::reverse),
+            (a, b) => Some(integer(a).cmp(&integer(b))),
+        }
+    }
+}
+
+/// The independently sampled score plane and the source scene's comparison value for nodata.
+#[derive(Clone, Copy, Debug)]
+pub struct LastBandScores<'a> {
+    pub values: &'a [Option<LastBandScore>],
+    pub absent: LastBandScore,
+}
+
 /// A value a selection is worked out over: `f32` for pictures, `f64` for statistics.
 pub trait Sample: Copy + PartialOrd {
     const NAN: Self;
@@ -179,6 +228,9 @@ pub trait Sample: Copy + PartialOrd {
     fn is_finite(self) -> bool;
     fn to_f64(self) -> f64;
     fn from_f64(v: f64) -> Self;
+    fn last_band_score(self) -> LastBandScore {
+        LastBandScore::Float(self.to_f64())
+    }
     fn total_order(a: &Self, b: &Self) -> std::cmp::Ordering;
     fn add(self, other: Self) -> Self;
     fn distance_from_midpoint(self, lo: Self, hi: Self) -> f64 {
@@ -219,7 +271,7 @@ sample!(f64);
 // Typed NPY selections use None for a missing sample. Values go through f64 only
 // for operations that compute a score or a statistic.
 macro_rules! integer_sample {
-    ($t:ty) => {
+    ($t:ty, $score:ident) => {
         impl Sample for Option<$t> {
             const NAN: Self = None;
             const ZERO: Self = Some(0);
@@ -242,6 +294,9 @@ macro_rules! integer_sample {
             fn add(self, other: Self) -> Self {
                 Some(self?.saturating_add(other?))
             }
+            fn last_band_score(self) -> LastBandScore {
+                self.map_or(LastBandScore::Float(f64::NAN), LastBandScore::$score)
+            }
             fn distance_from_midpoint(self, lo: Self, hi: Self) -> f64 {
                 // Center exact integers before converting the distance for the medoid score.
                 let (Some(v), Some(lo), Some(hi)) = (self, lo, hi) else { return f64::NAN };
@@ -250,8 +305,8 @@ macro_rules! integer_sample {
         }
     };
 }
-integer_sample!(i64);
-integer_sample!(u64);
+integer_sample!(i64, Signed);
+integer_sample!(u64, Unsigned);
 
 /// Band-major values, NaN where no scene had one.
 #[derive(Debug, Clone, PartialEq)]
@@ -285,8 +340,10 @@ impl<T> std::fmt::Debug for Fold<T> {
 }
 
 enum State<T> {
-    /// `first`, `highest`, `lowest` and the last-band methods: the value kept so far.
+    /// `first`, `highest`, and `lowest`: the value kept so far.
     Kept(Vec<T>),
+    /// The retained planes and the original comparison score for the retained last band.
+    LastBand { kept: Vec<T>, scores: Vec<LastBandScore> },
     /// `quality_high` and `quality_low`: full scene tuple for the highest/lowest
     /// quality score seen so far at each pixel (`scores` initialized to `f64::NAN`),
     /// together with the validated scalar quality-score program and the number of
@@ -376,9 +433,11 @@ impl<T: Sample> Fold<T> {
                 match method {
                     Selection::First
                     | Selection::Highest
-                    | Selection::Lowest
-                    | Selection::LastBandLow
-                    | Selection::LastBandHigh => State::Kept(vec![T::NAN; len]),
+                    | Selection::Lowest => State::Kept(vec![T::NAN; len]),
+                    Selection::LastBandLow | Selection::LastBandHigh => State::LastBand {
+                        kept: vec![T::NAN; len],
+                        scores: vec![LastBandScore::Float(f64::NAN); pixels],
+                    },
                     Selection::Mean => State::Moments {
                         anchor: Vec::new(),
                         sum: vec![0.0; len],
@@ -464,6 +523,10 @@ impl<T: Sample> Fold<T> {
                     .saturating_mul(std::mem::size_of::<T>())
                     .saturating_add(pixels.saturating_mul(std::mem::size_of::<f64>()));
             }
+            Selection::LastBandHigh | Selection::LastBandLow => {
+                return bands.saturating_mul(pixels).saturating_mul(std::mem::size_of::<T>())
+                    .saturating_add(pixels.saturating_mul(std::mem::size_of::<LastBandScore>()));
+            }
             Selection::Count => return pixels.saturating_mul(std::mem::size_of::<T>()),
             _ => std::mem::size_of::<T>(),
         };
@@ -504,38 +567,70 @@ impl<T: Sample> Fold<T> {
         Ok(())
     }
 
+    /// Add a last-band scene with its own nodata score and optional independently sampled scores.
+    /// A score is retained alongside the mask of the corresponding last-band sample.
+    pub fn add_last_band(
+        &mut self,
+        scene: impl Iterator<Item = T>,
+        integer: bool,
+        absent: T,
+        exact_scores: Option<LastBandScores<'_>>,
+    ) {
+        let State::LastBand { kept, scores } = &mut self.state else {
+            return;
+        };
+        let scene: Vec<T> = scene.take(kept.len()).collect();
+        if scene.len() != kept.len() || exact_scores.is_some_and(|v| v.values.len() != self.pixels) {
+            return;
+        }
+        self.scenes += 1;
+        self.integer &= integer;
+        let last = (self.bands - 1) * self.pixels;
+        let order = if self.method == Selection::LastBandHigh {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Less
+        };
+        for (pixel, kept_score) in scores.iter_mut().enumerate() {
+            let score_sample = scene[last + pixel];
+            let (score, valid) = exact_scores.map_or_else(
+                || {
+                    let valid = !score_sample.is_nan();
+                    let score = if valid { score_sample } else { absent };
+                    (score.last_band_score(), valid)
+                },
+                |exact| {
+                    let sample = exact.values[pixel];
+                    (sample.unwrap_or(exact.absent), sample.is_some())
+                },
+            );
+            let wins = score.compare(*kept_score) == Some(order);
+            if (wins && valid) || kept[last + pixel].is_nan() {
+                *kept_score = score;
+                // This plane is dropped at finish. Keep only its validity here.
+                kept[last + pixel] = if valid { T::ZERO } else { T::NAN };
+            }
+            for index in (pixel..last).step_by(self.pixels) {
+                if (wins && !scene[index].is_nan()) || kept[index].is_nan() {
+                    kept[index] = scene[index];
+                }
+            }
+        }
+    }
+
     /// Take one scene: `bands * pixels` values, band after band, NaN where it has no data.
     ///
     /// `integer` says whether this scene's samples are whole numbers; once any non-integer scene
     /// is added, the fold preserves fractional results for the remainder of the reduction.
     pub fn add(&mut self, scene: impl Iterator<Item = T>, integer: bool) {
+        if self.method.by_last_band() {
+            self.add_last_band(scene, integer, self.absent, None);
+            return;
+        }
         self.scenes += 1;
         self.integer &= integer;
         match &mut self.state {
-            State::Kept(kept) if self.method.by_last_band() => {
-                // rio-tiler compares the last bands as stored, masked or not; a value that
-                // is not there is taken as the number that stands for it in the raster.
-                let absent = self.absent;
-                let stored = |v: T| if v.is_nan() { absent } else { v };
-                let high = self.method == Selection::LastBandHigh;
-                let (pixels, last) = (self.pixels, (self.bands - 1) * self.pixels);
-                let scene: Vec<T> = scene.take(kept.len()).collect();
-                if scene.len() != kept.len() {
-                    return;
-                }
-                // Each pixel is decided once, by the last bands as they were, for all its bands.
-                let bands = self.bands;
-                for i in 0..pixels {
-                    let (new, old) = (stored(scene[last + i]), stored(kept[last + i]));
-                    let beyond = if high { new > old } else { new < old };
-                    for band in 0..bands {
-                        let at = band * pixels + i;
-                        if (beyond && !scene[at].is_nan()) || kept[at].is_nan() {
-                            kept[at] = scene[at];
-                        }
-                    }
-                }
-            }
+            State::LastBand { .. } => unreachable!("last-band scenes use add_last_band"),
             State::Kept(kept) => {
                 let method = self.method;
                 for (kept, v) in kept.iter_mut().zip(scene) {
@@ -811,12 +906,10 @@ impl<T: Sample> Fold<T> {
         // As `astype` does for an integer type: toward zero.
         let cast = |v: f64| T::from_f64(if integer { v.trunc() } else { v });
         let values = match self.state {
-            State::Kept(mut kept) => {
-                if self.method.by_last_band() {
-                    kept.truncate(len - self.pixels);
-                    return Some(Selected { bands: self.bands - 1, values: kept });
-                }
-                kept
+            State::Kept(kept) => kept,
+            State::LastBand { mut kept, .. } => {
+                kept.truncate(len - self.pixels);
+                return Some(Selected { bands: self.bands - 1, values: kept });
             }
             State::Scored { kept, .. } => kept,
             State::Moments { sum, squares, count, .. } => {

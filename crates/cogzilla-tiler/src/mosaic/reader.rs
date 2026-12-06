@@ -555,6 +555,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             }
                         }
                         let flat_slice: &[f32] = expr_flat.as_deref().unwrap_or(flat_raw.as_slice());
+                        let (nb, flat_slice) = if method == Selection::Count && flat_slice.len() >= n_px {
+                            (1, &flat_slice[..n_px])
+                        } else {
+                            (nb, flat_slice)
+                        };
                         let integer =
                             expr_flat.is_none() && !opts.unscale && scene_rule.is_all_integer();
                         let open = match fold_step.take() {
@@ -589,13 +594,12 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                                     )
                                 }
                                 .map_err(catalog_err_to_tiler)?;
-                                let absent = opts
-                                    .nodata_override
-                                    .or(source_nodata)
-                                    .unwrap_or(0.0) as f32;
-                                OpenFold::new(f.absent_as(absent), st, scene_rule)
+                                OpenFold::new(f, st, scene_rule)
                             }
                         };
+                        if method.by_last_band() && nb != open.bands() {
+                            return Err(super::fold::inconsistent_last_band_layout(method, open.bands(), nb));
+                        }
                         if flat_slice.len() != open.bands() * n_px
                             || (expr_flat.is_some()
                                 && method.accepts_quality_expr()
@@ -614,7 +618,10 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             "mosaic max_scenes or tile size",
                         )
                         .map_err(catalog_err_to_tiler)?;
-                        let step = if expr_flat.is_some() && method.accepts_quality_expr() {
+                        let step = if method.by_last_band() {
+                            let absent = opts.nodata_override.or(source_nodata).unwrap_or(0.0) as f32;
+                            open.push_last_band_scene(flat_slice.iter().copied(), scene_rule, integer, absent, None)
+                        } else if expr_flat.is_some() && method.accepts_quality_expr() {
                             open.push_scene_with_score_planes(
                                 flat_slice.iter().copied(),
                                 flat_raw.as_slice(),
@@ -1186,39 +1193,20 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             let active = if let Some(ref mut active) = fold {
                 active
             } else {
-                let last_index = if cogs.len() > 1 {
-                    bands
-                        .last()
-                        .and_then(|&b| cogs.get(usize::from(b.saturating_sub(1))))
-                        .map_or(&cogs[0].index, |c| &c.index)
-                } else {
-                    &cogs[0].index
-                };
                 let quality = self.query.quality_expr.as_deref();
                 fold.insert(match kind {
-                    SampleType::Int64 => IntegerFold::Signed(
-                        Fold::try_new(method, bands.len(), pixels, quality)?.absent_as(Some(
-                            last_index
-                                .nodata_i64
-                                .or_else(|| {
-                                    last_index.nodata_f64.and_then(cogzilla_raster::exact_i64_from_f64)
-                                })
-                                .unwrap_or(0),
-                        )),
-                    ),
-                    _ => IntegerFold::Unsigned(
-                        Fold::try_new(method, bands.len(), pixels, quality)?.absent_as(Some(
-                            last_index
-                                .nodata_u64
-                                .or_else(|| {
-                                    last_index.nodata_f64.and_then(cogzilla_raster::exact_u64_from_f64)
-                                })
-                                .unwrap_or(0),
-                        )),
-                    ),
+                    SampleType::Int64 => IntegerFold::Signed(Fold::try_new(method, bands.len(), pixels, quality)?),
+                    _ => IntegerFold::Unsigned(Fold::try_new(method, bands.len(), pixels, quality)?),
                 })
             };
-            if active.push(scene) {
+            let last_index = if cogs.len() > 1 {
+                bands.last()
+                    .and_then(|&b| cogs.get(usize::from(b.saturating_sub(1))))
+                    .map_or(&cogs[0].index, |c| &c.index)
+            } else {
+                &cogs[0].index
+            };
+            if active.push(scene, last_index, plan.nodata_override) {
                 break;
             }
         }
