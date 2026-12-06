@@ -359,6 +359,235 @@ pub(crate) async fn drain_revalidation_206(
     }
 }
 
+/// Per-attempt retry, deadline, URL, and metrics context shared by response-completion helpers.
+pub(crate) struct AttemptContext<'a> {
+    pub attempt: u32,
+    pub max_retries: u32,
+    pub fetch_deadline: Duration,
+    pub overall_deadline: tokio::time::Instant,
+    pub redacted_url: String,
+    pub metrics: Option<&'a IoMetrics>,
+}
+
+async fn read_body_with_deadline(
+    resp: reqwest::Response,
+    permit: Option<AimdPermit<'_>>,
+    body_cap: Option<usize>,
+    treat_too_large_as_range_unsupported: bool,
+    ctx: AttemptContext<'_>,
+) -> Result<Option<Bytes>, IoError> {
+    let body_future = async {
+        if let Some(cap) = body_cap {
+            read_response_capped(resp, cap).await
+        } else {
+            resp.bytes().await.map_err(IoError::Http)
+        }
+    };
+    match tokio::time::timeout_at(ctx.overall_deadline, body_future).await {
+        Ok(Ok(data)) => {
+            if let Some(p) = permit {
+                p.on_success();
+            }
+            if let Some(m) = ctx.metrics {
+                m.remote_bytes_fetched
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+            }
+            Ok(Some(data))
+        }
+        Ok(Err(IoError::ResponseTooLarge { .. })) if treat_too_large_as_range_unsupported => {
+            Err(IoError::RangeNotSupported {
+                url: ctx.redacted_url,
+            })
+        }
+        Ok(Err(IoError::Http(e))) => {
+            handle_transport_error(
+                e,
+                permit,
+                ctx.attempt,
+                ctx.max_retries,
+                ctx.overall_deadline,
+            )
+            .await?;
+            Ok(None)
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_) => {
+            if let Some(p) = permit {
+                p.on_throttle();
+            }
+            Err(deadline_exceeded_error(
+                ctx.fetch_deadline,
+                &ctx.redacted_url,
+            ))
+        }
+    }
+}
+
+/// Classify and read a single GET response (ranged, suffix, or whole-object).
+/// Returns `Ok(Some(RangeResponse))` on success, `Ok(None)` when the caller should retry, or `Err`.
+pub(crate) async fn finish_classified_get_response(
+    resp: reqwest::Response,
+    permit: Option<AimdPermit<'_>>,
+    shape: ReadShape,
+    validator: Option<&RemoteValidator>,
+    max_full_response_len: Option<u64>,
+    body_cap: Option<usize>,
+    ctx: AttemptContext<'_>,
+) -> Result<Option<RangeResponse>, IoError> {
+    let status = resp.status().as_u16();
+    let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
+    let read_spec = ReadSpec {
+        url_redacted: &ctx.redacted_url,
+        shape,
+        pin: PinPolicy::IfMatchWhenStrong(validator),
+        max_full_response_len,
+    };
+    let head = reqwest_response_head(&resp, resp_etag.as_deref(), resp_lm.as_deref());
+    let decision = classify_read(&read_spec, &head)?;
+
+    let content_range_total = match decision {
+        ReadDecision::Retryable => {
+            if handle_retryable_status_response(
+                resp,
+                status,
+                permit,
+                ctx.attempt,
+                ctx.max_retries,
+                ctx.overall_deadline,
+            )
+            .await
+            {
+                return Ok(None);
+            }
+            return Err(IoError::HttpStatus {
+                status,
+                url: ctx.redacted_url,
+            });
+        }
+        ReadDecision::Unsatisfiable => {
+            return Err(IoError::HttpStatus {
+                status: 416,
+                url: ctx.redacted_url,
+            });
+        }
+        ReadDecision::Partial { total } => total,
+        ReadDecision::Full => None,
+    };
+
+    let Some(data) = read_body_with_deadline(
+        resp,
+        permit,
+        body_cap,
+        matches!(decision, ReadDecision::Full) && !matches!(shape, ReadShape::Whole),
+        ctx,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    let total_size = match decision {
+        ReadDecision::Partial { .. } => content_range_total,
+        _ => Some(data.len() as u64),
+    };
+    Ok(Some(RangeResponse {
+        bytes: data,
+        etag: resp_etag,
+        last_modified: resp_lm,
+        total_size,
+    }))
+}
+
+/// Complete a single 1-byte conditional revalidation response (`304`, `200`/`206`, or retryable).
+/// Returns `Ok(Some(unchanged))`, `Ok(None)` to retry, or `Err` on terminal status.
+pub(crate) async fn finish_revalidation_response(
+    resp: reqwest::Response,
+    permit: Option<AimdPermit<'_>>,
+    validator: &RemoteValidator,
+    ctx: AttemptContext<'_>,
+) -> Result<Option<bool>, IoError> {
+    let status = resp.status().as_u16();
+    if status == 304 {
+        if let Some(p) = permit {
+            p.on_success();
+        }
+        return Ok(Some(true));
+    }
+    if status == 200 || status == 206 {
+        let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
+        let unchanged = matches_revalidation(
+            validator,
+            ValidatorHeaders {
+                etag: resp_etag.as_deref(),
+                last_modified: resp_lm.as_deref(),
+            },
+        );
+        drain_revalidation_206(resp, status, ctx.overall_deadline, permit).await;
+        return Ok(Some(unchanged));
+    }
+    if is_retryable_status(status)
+        && handle_retryable_status_response(
+            resp,
+            status,
+            permit,
+            ctx.attempt,
+            ctx.max_retries,
+            ctx.overall_deadline,
+        )
+        .await
+    {
+        return Ok(None);
+    }
+    Err(IoError::HttpStatus {
+        status,
+        url: ctx.redacted_url,
+    })
+}
+
+async fn send_limiter_attempt<'a, F>(
+    build_req: &mut F,
+    attempt: u32,
+    max_retries: u32,
+    fetch_deadline: Duration,
+    overall_deadline: tokio::time::Instant,
+    limiter: &'a AimdLimiter,
+    metrics: &'a IoMetrics,
+) -> Result<Option<(reqwest::Response, Option<AimdPermit<'a>>, AttemptContext<'a>)>, IoError>
+where
+    F: FnMut() -> Result<(reqwest::RequestBuilder, String), IoError>,
+{
+    // Acquire AIMD concurrency permit before building/signing the request so queued tasks
+    // do not hold stale SigV4 / SharedKey timestamps under congestion.
+    let permit = limiter.acquire_until(overall_deadline).await?;
+    let (req, redacted_url) = build_req()?;
+    metrics.remote_range_requests.fetch_add(1, Ordering::Relaxed);
+    let Some((resp, permit)) = send_with_deadline(
+        req,
+        Some(permit),
+        attempt,
+        max_retries,
+        fetch_deadline,
+        overall_deadline,
+        &redacted_url,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        resp,
+        permit,
+        AttemptContext {
+            attempt,
+            max_retries,
+            fetch_deadline,
+            overall_deadline,
+            redacted_url,
+            metrics: Some(metrics),
+        },
+    )))
+}
+
 /// Execute an HTTP GET (ranged or whole-object) through the single shared retry, AIMD concurrency
 /// limiter, `IoMetrics`, range-validation, and byte-cap pipeline.
 pub(crate) async fn execute_get_with_retry<F>(
@@ -407,111 +636,32 @@ where
     let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
 
     for attempt in 0..=spec.max_retries {
-        // Acquire AIMD concurrency permit before building/signing the request so queued tasks
-        // do not hold stale SigV4 / SharedKey timestamps under congestion.
-        let permit = limiter.acquire_until(overall_deadline).await?;
-        let (req, redacted_url) = build_req()?;
-        metrics.remote_range_requests.fetch_add(1, Ordering::Relaxed);
-
-        let Some((resp, permit)) = send_with_deadline(
-            req,
-            Some(permit),
+        let Some((resp, permit, ctx)) = send_limiter_attempt(
+            &mut build_req,
             attempt,
             spec.max_retries,
             fetch_deadline,
             overall_deadline,
-            &redacted_url,
+            limiter,
+            metrics,
         )
         .await?
         else {
             continue;
         };
 
-        let status = resp.status().as_u16();
-        let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
-        let read_spec = ReadSpec {
-            url_redacted: &redacted_url,
-            shape: eff_shape,
-            pin: PinPolicy::IfMatchWhenStrong(spec.validator),
+        if let Some(rr) = finish_classified_get_response(
+            resp,
+            permit,
+            eff_shape,
+            spec.validator,
             max_full_response_len,
-        };
-        let head = reqwest_response_head(&resp, resp_etag.as_deref(), resp_lm.as_deref());
-        let decision = classify_read(&read_spec, &head)?;
-
-        let content_range_total = match decision {
-            ReadDecision::Retryable => {
-                if handle_retryable_status_response(
-                    resp,
-                    status,
-                    permit,
-                    attempt,
-                    spec.max_retries,
-                    overall_deadline,
-                )
-                .await
-                {
-                    continue;
-                }
-                return Err(IoError::HttpStatus {
-                    status,
-                    url: redacted_url,
-                });
-            }
-            ReadDecision::Unsatisfiable => {
-                return Err(IoError::HttpStatus {
-                    status: 416,
-                    url: redacted_url,
-                });
-            }
-            ReadDecision::Partial { total } => total,
-            ReadDecision::Full => None,
-        };
-
-        let body_future = async {
-            if let Some(cap) = eff_cap {
-                read_response_capped(resp, cap).await
-            } else {
-                resp.bytes().await.map_err(IoError::Http)
-            }
-        };
-
-        match tokio::time::timeout_at(overall_deadline, body_future).await {
-            Ok(Ok(data)) => {
-                if let Some(p) = permit {
-                    p.on_success();
-                }
-                metrics
-                    .remote_bytes_fetched
-                    .fetch_add(data.len() as u64, Ordering::Relaxed);
-                let total_size = match decision {
-                    ReadDecision::Partial { .. } => content_range_total,
-                    _ => Some(data.len() as u64),
-                };
-                return Ok(RangeResponse {
-                    bytes: data,
-                    etag: resp_etag,
-                    last_modified: resp_lm,
-                    total_size,
-                });
-            }
-            Ok(Err(IoError::ResponseTooLarge { .. }))
-                if matches!(decision, ReadDecision::Full)
-                    && !matches!(eff_shape, ReadShape::Whole) =>
-            {
-                return Err(IoError::RangeNotSupported { url: redacted_url });
-            }
-            Ok(Err(IoError::Http(e))) => {
-                handle_transport_error(e, permit, attempt, spec.max_retries, overall_deadline)
-                    .await?;
-                continue;
-            }
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                if let Some(p) = permit {
-                    p.on_throttle();
-                }
-                return Err(deadline_exceeded_error(fetch_deadline, &redacted_url));
-            }
+            eff_cap,
+            ctx,
+        )
+        .await?
+        {
+            return Ok(rr);
         }
     }
 
@@ -556,18 +706,14 @@ where
     let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
 
     for attempt in 0..=max_retries {
-        let permit = limiter.acquire_until(overall_deadline).await?;
-        let (req, redacted_url) = build_req()?;
-        metrics.remote_range_requests.fetch_add(1, Ordering::Relaxed);
-
-        let Some((resp, permit)) = send_with_deadline(
-            req,
-            Some(permit),
+        let Some((resp, permit, ctx)) = send_limiter_attempt(
+            &mut build_req,
             attempt,
             max_retries,
             fetch_deadline,
             overall_deadline,
-            &redacted_url,
+            limiter,
+            metrics,
         )
         .await?
         else {
@@ -597,48 +743,30 @@ where
             }
             return Err(IoError::HttpStatus {
                 status,
-                url: redacted_url,
+                url: ctx.redacted_url,
             });
         }
 
         if status != 200 {
             return Err(IoError::HttpStatus {
                 status,
-                url: redacted_url,
+                url: ctx.redacted_url,
             });
         }
 
         let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
+        let Some(data) = read_body_with_deadline(resp, permit, Some(max_bytes), false, ctx).await?
+        else {
+            continue;
+        };
 
-        match tokio::time::timeout_at(overall_deadline, read_response_capped(resp, max_bytes)).await
-        {
-            Ok(Ok(data)) => {
-                if let Some(p) = permit {
-                    p.on_success();
-                }
-                metrics
-                    .remote_bytes_fetched
-                    .fetch_add(data.len() as u64, Ordering::Relaxed);
-                let total_size = Some(data.len() as u64);
-                return Ok(Some(RangeResponse {
-                    bytes: data,
-                    etag: resp_etag,
-                    last_modified: resp_lm,
-                    total_size,
-                }));
-            }
-            Ok(Err(IoError::Http(e))) => {
-                handle_transport_error(e, permit, attempt, max_retries, overall_deadline).await?;
-                continue;
-            }
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                if let Some(p) = permit {
-                    p.on_throttle();
-                }
-                return Err(deadline_exceeded_error(fetch_deadline, &redacted_url));
-            }
-        }
+        let total_size = Some(data.len() as u64);
+        return Ok(Some(RangeResponse {
+            bytes: data,
+            etag: resp_etag,
+            last_modified: resp_lm,
+            total_size,
+        }));
     }
 
     Err(IoError::HttpStatus {
@@ -671,60 +799,25 @@ where
     let overall_deadline = tokio::time::Instant::now() + fetch_deadline;
 
     for attempt in 0..=max_retries {
-        let permit = limiter.acquire_until(overall_deadline).await?;
-        let (req, redacted_url) = build_req()?;
-        metrics.remote_range_requests.fetch_add(1, Ordering::Relaxed);
-
-        let Some((resp, permit)) = send_with_deadline(
-            req,
-            Some(permit),
+        let Some((resp, permit, ctx)) = send_limiter_attempt(
+            &mut build_req,
             attempt,
             max_retries,
             fetch_deadline,
             overall_deadline,
-            &redacted_url,
+            limiter,
+            metrics,
         )
         .await?
         else {
             continue;
         };
 
-        let status = resp.status().as_u16();
-        if status == 304 {
-            if let Some(p) = permit {
-                p.on_success();
-            }
-            return Ok(true);
-        }
-        if status == 200 || status == 206 {
-            let (resp_etag, resp_lm) = extract_reqwest_validators(&resp);
-            let unchanged = matches_revalidation(
-                validator,
-                ValidatorHeaders {
-                    etag: resp_etag.as_deref(),
-                    last_modified: resp_lm.as_deref(),
-                },
-            );
-            drain_revalidation_206(resp, status, overall_deadline, permit).await;
+        if let Some(unchanged) =
+            finish_revalidation_response(resp, permit, validator, ctx).await?
+        {
             return Ok(unchanged);
         }
-        if is_retryable_status(status)
-            && handle_retryable_status_response(
-                resp,
-                status,
-                permit,
-                attempt,
-                max_retries,
-                overall_deadline,
-            )
-            .await
-        {
-            continue;
-        }
-        return Err(IoError::HttpStatus {
-            status,
-            url: redacted_url,
-        });
     }
 
     Err(IoError::HttpStatus {
