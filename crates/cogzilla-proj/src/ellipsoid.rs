@@ -35,13 +35,20 @@ impl Ellipsoid {
     pub const fn from_a_inv_f(a: f64, inv_f: f64) -> Self {
         let f = 1.0 / inv_f;
         let e2 = f * (2.0 - f);
-        // const sqrt isn't stable in all contexts, compute via Newton iterations at compile time
-        let mut x = 0.0818191908426215_f64;
-        x = 0.5 * (x + e2 / x);
-        x = 0.5 * (x + e2 / x);
-        x = 0.5 * (x + e2 / x);
-        x = 0.5 * (x + e2 / x);
-        Self { a, f, e: x, e2 }
+        // Const sqrt on the minimum supported Rust version. Start above the root and
+        // stop when Newton's iteration can no longer decrease the estimate.
+        let mut e = if e2 == 0.0 { 0.0 } else { f64::NAN };
+        if e2 > 0.0 {
+            e = 1.0;
+            loop {
+                let next = 0.5 * (e + e2 / e);
+                if next >= e {
+                    break;
+                }
+                e = next;
+            }
+        }
+        Self { a, f, e, e2 }
     }
 
     /// A sphere of radius `r`.
@@ -501,6 +508,9 @@ impl LambertConformalConic {
         let dy = self.rho0 - (northing - self.false_northing) * self.unit;
         let sign = if self.n >= 0.0 { 1.0 } else { -1.0 };
         let rho = sign * (dx * dx + dy * dy).sqrt();
+        if rho == 0.0 {
+            return (self.lon0, sign * std::f64::consts::FRAC_PI_2);
+        }
         let theta = (sign * dx).atan2(sign * dy);
         let dlon = theta / self.n;
         if !dlon.is_finite() || dlon.abs() > std::f64::consts::PI + 1e-9 {
@@ -535,6 +545,9 @@ impl PolarStereographic {
         false_northing: f64,
     ) -> Self {
         let south = lat_ts_deg < 0.0;
+        if lat_ts_deg.abs() == 90.0 {
+            return Self::new_pole_scale(ellip, south, 1.0, lon0_deg, false_easting, false_northing);
+        }
         let lat_ts = lat_ts_deg.abs().to_radians();
         let scale_factor = ellip.a * conformal_m(ellip.e2, lat_ts) / isometric_t(ellip.e, lat_ts);
 
@@ -719,6 +732,8 @@ impl LambertAzimuthalEqualArea {
         let (sin_l, cos_l) = dlon.sin_cos();
         let q = authalic_q(self.e, self.e2, lat.sin());
         let (x, y) = match self.pole {
+            1 if lat == -std::f64::consts::FRAC_PI_2 => return (f64::NAN, f64::NAN),
+            -1 if lat == std::f64::consts::FRAC_PI_2 => return (f64::NAN, f64::NAN),
             1 => {
                 let rho = self.a * (self.qp - q).max(0.0).sqrt();
                 (rho * sin_l, -rho * cos_l)
@@ -886,7 +901,7 @@ impl Sinusoidal {
         if dlon.abs() > std::f64::consts::PI + 1e-9 {
             return (f64::NAN, f64::NAN);
         }
-        (self.lon0 + dlon, lat)
+        (self.lon0 + dlon.clamp(-std::f64::consts::PI, std::f64::consts::PI), lat)
     }
 }
 
@@ -1769,6 +1784,23 @@ impl Geostationary {
         (self.b / self.big_h).min(1.0).asin()
     }
 
+    // On the tangent cone, u = tan(scan_x), v = tan(scan_y) satisfy
+    // u² + (a/b)² v² + c u²v² = a²/(H²-a²), with c set by the sweep order.
+    pub(crate) fn limb_half_span(&self, offset: f64, fixed_weight: f64, free_weight: f64) -> f64 {
+        let angle = offset * self.unit / self.h;
+        if angle.abs() >= std::f64::consts::FRAC_PI_2 {
+            return f64::NAN;
+        }
+        let t2 = angle.tan().powi(2);
+        let limit = self.a.powi(2) / ((self.big_h - self.a) * (self.big_h + self.a));
+        let cross = match self.sweep {
+            SweepAxis::X => 1.0,
+            SweepAxis::Y => self.ab2,
+        };
+        let free_t2 = (limit - fixed_weight * t2) / (free_weight + cross * t2);
+        free_t2.sqrt().atan() * self.h / self.unit
+    }
+
     /// Forward Geostationary satellite projection: geodetic `(lon, lat)` in **radians** ->
     /// `(x, y)` in CRS linear units (scanning angle × orbital height `h`).
     ///
@@ -1784,12 +1816,13 @@ impl Geostationary {
         let (sin_pc, cos_pc) = phi_c.sin_cos();
         let r_c = self.b / (1.0 - self.e2 * cos_pc * cos_pc).sqrt();
         let (sin_dl, cos_dl) = dlon.sin_cos();
-        let sx = self.big_h - r_c * cos_pc * cos_dl;
-        let sy = -r_c * cos_pc * sin_dl;
-        let sz = r_c * sin_pc;
-        if self.big_h * (self.big_h - sx) < sy * sy + self.ab2 * sz * sz {
+        let earth_x = r_c * cos_pc * cos_dl;
+        if self.big_h * earth_x < self.a * self.a {
             return (f64::NAN, f64::NAN);
         }
+        let sx = self.big_h - earth_x;
+        let sy = -r_c * cos_pc * sin_dl;
+        let sz = r_c * sin_pc;
         let rn = (sx * sx + sy * sy + sz * sz).sqrt();
         if rn <= 0.0 || !rn.is_finite() {
             return (f64::NAN, f64::NAN);
@@ -1826,13 +1859,17 @@ impl Geostationary {
             return (f64::NAN, f64::NAN);
         }
         let big_a = vx * vx + vy * vy + self.ab2 * vz * vz;
-        let big_b = -2.0 * self.big_h * vx;
-        let big_c = self.big_h * self.big_h - self.a * self.a;
-        let disc = big_b * big_b - 4.0 * big_a * big_c;
-        if disc < 0.0 {
+        let axial = (self.a * vx).powi(2);
+        let transverse =
+            (self.big_h - self.a) * (self.big_h + self.a) * (vy * vy + self.ab2 * vz * vz);
+        let disc = axial - transverse;
+        // At a tangent the two terms agree to roundoff in the scan angles.
+        let tolerance = 8.0 * f64::EPSILON * axial;
+        if disc < -tolerance {
             return (f64::NAN, f64::NAN);
         }
-        let s = (-big_b - disc.sqrt()) / (2.0 * big_a);
+        let root = if disc <= tolerance { 0.0 } else { disc.sqrt() };
+        let s = (self.big_h * vx - root) / big_a;
         let (sx, sy, sz) = (s * vx, -s * vy, s * vz);
         let lon = self.lon0 + (-sy).atan2(self.big_h - sx);
         let lat = (self.ab2 * sz / (self.big_h - sx).hypot(sy)).atan();
@@ -1912,7 +1949,7 @@ impl HotineObliqueMercator {
             let u_c = if no_uoff {
                 0.0
             } else {
-                ((big_a / big_b) * sqrt_d2_m1.atan2(alpha_c.cos())).copysign(phi0)
+                ((big_a / big_b) * sqrt_d2_m1.atan2(alpha_c.cos().abs())).copysign(phi0)
             };
             (big_e, big_d, g, u_c)
         };
@@ -2450,6 +2487,58 @@ impl HelmertTransform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn const_eccentricity_matches_spherical_and_flattened_mercator() {
+        const SPHERE: Ellipsoid = Ellipsoid::from_a_inv_f(6_378_137.0, f64::INFINITY);
+        assert_eq!(SPHERE.e, 0.0);
+        let y = Mercator::new_1sp(SPHERE, 0.0, 1.0, 0.0, 0.0).forward_y(45.0_f64.to_radians());
+        assert!((y - 5_621_521.486).abs() < 0.001);
+        let flat = Ellipsoid::from_a_inv_f(6_378_137.0, 2.0);
+        assert!((flat.e - flat.e2.sqrt()).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn hotine_b_obtuse_azimuth_maps_centre_to_origin() {
+        for lat0_deg in [40.0, -40.0] {
+            let hom = HotineObliqueMercator::new(HotineObliqueMercatorParams {
+                ellip: Ellipsoid::WGS84, lat0_deg, lonc_deg: 10.0, alpha_deg: 120.0,
+                gamma_deg: 120.0, k0: 1.0, false_easting: 0.0, false_northing: 0.0, no_uoff: false,
+            });
+            let (x, y) = hom.forward(10.0_f64.to_radians(), lat0_deg.to_radians());
+            assert!(x.hypot(y) < 1e-7, "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn polar_stereographic_true_scale_at_pole() {
+        for sign in [-1.0, 1.0] {
+            let ps = PolarStereographic::new(Ellipsoid::WGS84, sign * 90.0, 0.0, 0.0, 0.0);
+            let (x, y) = ps.forward(0.0, sign * 80.0_f64.to_radians());
+            assert_eq!(x, 0.0);
+            assert!((y + sign * 1_119_669.152).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn southern_lambert_conic_apex_inverts_to_pole() {
+        let lcc = LambertConformalConic::new_2sp(Ellipsoid::WGS84, -18.0, -36.0, 0.0, 134.0, 0.0, 0.0);
+        let pole = -std::f64::consts::FRAC_PI_2;
+        let (x, y) = lcc.forward(134.0_f64.to_radians(), pole);
+        assert!((y + 15_381_412.627).abs() < 0.001);
+        assert_eq!(lcc.inverse(x, y), (lcc.lon0, pole));
+    }
+
+    #[test]
+    fn polar_laea_rejects_antipode_at_every_longitude() {
+        for (code, lat) in [(6931, -90.0), (6932, 90.0)] {
+            let dst = crate::CrsModel::from_epsg(code).unwrap();
+            for lon in [0.0, 90.0] {
+                assert!(crate::CrsModel::Geographic.transform_point(&dst, lon, lat).is_none());
+                assert!(crate::CrsModel::Geographic.transform_point(&dst, lon, lat * 0.999).is_some());
+            }
+        }
+    }
 
     #[test]
     fn albers_inverse_returns_nan_inside_polar_hole() {
