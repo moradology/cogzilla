@@ -19,7 +19,9 @@ use crate::ZarrError;
 const PATCH_DIM: usize = 16;
 const MAX_NEWTON_ITERS: usize = 16;
 
-type QuadCorners = ((f64, f64), (f64, f64), (f64, f64), (f64, f64));
+type Domain = [f64; 4];
+const UNIT: Domain = [0.0, 0.0, 1.0, 1.0];
+type Basis = ([f64; 3], [f64; 3]);
 
 /// Coherent warm-start cursor for raster-scan queries (`CurvilinearGrid2D::crs_to_pixel_with_cursor`).
 ///
@@ -72,6 +74,7 @@ struct PatchLeaf {
     px1: u32,
     py1: u32,
     ref_lon: f64,
+    // Wide or spherical patch: use the 3D BVH for geographic rejection.
     use_tangent: bool,
     /// `true` if this patch has a local fold/Jacobian sign flip, invalid/NaN quads, or its AABB
     /// overlaps another patch (e.g. MODIS/VIIRS bowtie overlap or NaN-torn seam). When `false`,
@@ -81,7 +84,7 @@ struct PatchLeaf {
     aabb_2d: [f64; 4],
     /// `[min_sx, min_sy, min_sz, max_sx, max_sy, max_sz]` on unit sphere (when `is_geographic`).
     aabb_3d: [f64; 6],
-    /// Unpadded tight AABB in 2D / 3D for exact inter-patch overlap certification.
+    /// Bounds of the center quads, excluding boundary half-cells, for overlap checks.
     tight_2d: [f64; 4],
     tight_3d: [f64; 6],
     centroid_3d: [f64; 3],
@@ -257,8 +260,9 @@ impl CurvilinearGrid2D {
 
         // Certify per-patch injectivity (`may_overlap = false`) by checking:
         // (1) all quads in the patch are valid with uniform nonzero Jacobian orientation,
-        // (2) 8-connected neighbor patches are present and share the same orientation, and
-        // (3) zero BVH tight-AABB overlap with any non-adjacent patch or any patch containing
+        // (2) non-neighbor quads within the patch have disjoint bounds,
+        // (3) 8-connected neighbor patches are present and share the same orientation, and
+        // (4) zero BVH tight-AABB overlap with any non-adjacent patch or any patch containing
         //     invalid/NaN quads.
         mark_overlapping_patches(
             &grid,
@@ -270,7 +274,7 @@ impl CurvilinearGrid2D {
         );
 
         // Compute outer bounds with 0.5-cell extrapolation around valid boundary centers.
-        let (bounds, crosses_antimeridian) = compute_outer_bounds(&grid, lon_0_360);
+        let (bounds, crosses_antimeridian) = compute_outer_bounds(&patches, is_geographic, lon_0_360);
 
         Ok(Self {
             width,
@@ -293,23 +297,25 @@ impl CurvilinearGrid2D {
 
     #[inline]
     fn quad_is_valid(&self, ix: isize, iy: isize) -> bool {
-        if ix < 0 || iy < 0 {
-            return false;
+        self.view().valid(ix, iy)
+    }
+
+    fn view(&self) -> CurvilinearGridView<'_> {
+        CurvilinearGridView {
+            w: self.width as usize,
+            qw: self.width as usize - 1,
+            qh: self.height as usize - 1,
+            xs: &self.xs,
+            ys: &self.ys,
+            valid_quads: &self.valid_quads,
+            is_geographic: self.is_geographic,
         }
-        let ix = ix as usize;
-        let iy = iy as usize;
-        let qw = (self.width - 1) as usize;
-        let qh = (self.height - 1) as usize;
-        if ix >= qw || iy >= qh {
-            return false;
-        }
-        self.valid_quads[iy * qw + ix] != 0
     }
 
     /// Evaluate forward bilinear coordinate `(x, y)` at fractional pixel `(col, row)` where
-    /// `(0.5, 0.5)` is the center of pixel `(0, 0)`.
+    /// `(0.5, 0.5)` is the center of pixel `(0, 0)`. Returns NaNs outside the grid footprint.
     pub fn pixel_to_crs(&self, col: f64, row: f64) -> (f64, f64) {
-        if !col.is_finite() || !row.is_finite() {
+        if !(0.0..=f64::from(self.width)).contains(&col) || !(0.0..=f64::from(self.height)).contains(&row) {
             return (f64::NAN, f64::NAN);
         }
         let w = self.width as usize;
@@ -331,7 +337,7 @@ impl CurvilinearGrid2D {
             // Single isolated corner vertex check
             let cx = (u.round() as isize).clamp(0, (w - 1) as isize) as usize;
             let cy = (v.round() as isize).clamp(0, (h - 1) as isize) as usize;
-            if (u - cx as f64).abs() <= 0.55 && (v - cy as f64).abs() <= 0.55 {
+            if (u - cx as f64).abs() <= 0.5 && (v - cy as f64).abs() <= 0.5 {
                 let idx = cy * w + cx;
                 return (self.xs[idx], self.ys[idx]);
             }
@@ -340,8 +346,7 @@ impl CurvilinearGrid2D {
 
         let s = u - (ix as f64);
         let t = v - (iy as f64);
-        let (p00, p10, p01, p11) = self.quad_corners(ix, iy);
-        eval_quad_forward(p00, p10, p01, p11, s, t, self.is_geographic)
+        self.view().quad(ix, iy).forward(s, t)
     }
 
     /// Outer cell footprint corners `[(col, row), (col+1, row), (col+1, row+1), (col, row+1)]`
@@ -393,7 +398,7 @@ impl CurvilinearGrid2D {
                 if self.quad_is_valid(nx, ny) {
                     let s = u - (nx as f64);
                     let t = v - (ny as f64);
-                    if (-0.6..=1.6).contains(&s) && (-0.6..=1.6).contains(&t) {
+                    if (-0.5..=1.5).contains(&s) && (-0.5..=1.5).contains(&t) {
                         let dist = (s - s.clamp(0.0, 1.0)).hypot(t - t.clamp(0.0, 1.0));
                         if best.is_none_or(|b| dist < b.0) {
                             best = Some((dist, nx as usize, ny as usize));
@@ -403,21 +408,6 @@ impl CurvilinearGrid2D {
             }
         }
         best.map(|(_, x, y)| (x, y))
-    }
-
-    #[inline]
-    fn quad_corners(&self, ix: usize, iy: usize) -> QuadCorners {
-        let w = self.width as usize;
-        let i00 = iy * w + ix;
-        let i10 = i00 + 1;
-        let i01 = i00 + w;
-        let i11 = i01 + 1;
-        (
-            (self.xs[i00], self.ys[i00]),
-            (self.xs[i10], self.ys[i10]),
-            (self.xs[i01], self.ys[i01]),
-            (self.xs[i11], self.ys[i11]),
-        )
     }
 
     /// Invert native CRS `(sx, sy)` -> fractional pixel `(col, row)` via BVH traversal +
@@ -449,8 +439,7 @@ impl CurvilinearGrid2D {
         let qh = (self.height - 1) as usize;
 
         if let Some((mut ix, mut iy)) = cursor.last_quad {
-            let mut q_sph_opt: Option<[f64; 3]> = None;
-            let mut q_basis_opt: Option<([f64; 3], [f64; 3])> = None;
+            let mut spherical_query = None;
 
             for _step in 0..4 {
                 let ix_u = ix as usize;
@@ -468,41 +457,16 @@ impl CurvilinearGrid2D {
                     break;
                 }
 
-                let (c00, c10, c01, c11, qx, qy) = if leaf.use_tangent {
-                    let q_sph = *q_sph_opt.get_or_insert_with(|| lonlat_to_unit(sx, sy));
-                    let (e1, e2) =
-                        *q_basis_opt.get_or_insert_with(|| tangent_basis_at_point(&q_sph));
-                    let (p00, p10, p01, p11) = self.quad_corners(ix_u, iy_u);
-                    let u00 = lonlat_to_unit(p00.0, p00.1);
-                    let u10 = lonlat_to_unit(p10.0, p10.1);
-                    let u01 = lonlat_to_unit(p01.0, p01.1);
-                    let u11 = lonlat_to_unit(p11.0, p11.1);
-                    if dot3(&u00, &q_sph)
-                        + dot3(&u10, &q_sph)
-                        + dot3(&u01, &q_sph)
-                        + dot3(&u11, &q_sph)
-                        <= 0.0
-                    {
-                        break;
-                    }
-                    let proj = |u: [f64; 3]| (dot3(&u, &e1), dot3(&u, &e2));
-                    (proj(u00), proj(u10), proj(u01), proj(u11), 0.0, 0.0)
-                } else {
-                    let (p00, p10, p01, p11) = self.quad_corners(ix_u, iy_u);
-                    let (x00, y00) = p00;
-                    if self.is_geographic {
-                        let x10 = unwrap_lon_near(p10.0, x00);
-                        let x01 = unwrap_lon_near(p01.0, x00);
-                        let x11 = unwrap_lon_near(p11.0, x00);
-                        let qx = unwrap_lon_near(sx, x00);
-                        ((x00, y00), (x10, p10.1), (x01, p01.1), (x11, p11.1), qx, sy)
-                    } else {
-                        (p00, p10, p01, p11, sx, sy)
-                    }
-                };
-
-                let Some((s, t, res_sq, scale)) = solve_bilinear_quad(c00, c10, c01, c11, qx, qy)
-                else {
+                let view = self.view();
+                let quad = view.quad(ix_u, iy_u);
+                let Some((s, t, res_sq, scale)) = quad.inverse(
+                    sx,
+                    sy,
+                    self.is_geographic,
+                    &mut spherical_query,
+                    view.domain(ix_u, iy_u),
+                    false,
+                ) else {
                     break;
                 };
                 let tol_sq = (1e-4_f64 * 1e-4_f64) * scale;
@@ -587,7 +551,7 @@ impl CurvilinearGrid2D {
                             continue;
                         }
                     }
-                    self.search_patch_leaf(leaf, sx, sy, &q_sph, &mut best);
+                    self.search_patch_leaf(leaf, sx, sy, &mut best);
                     if !leaf.may_overlap
                         && best.as_ref().is_some_and(|b| {
                             b.in_unit
@@ -611,105 +575,20 @@ impl CurvilinearGrid2D {
         leaf: &PatchLeaf,
         sx: f64,
         sy: f64,
-        q_sph: &[f64; 3],
         best: &mut Option<QuadHit>,
     ) {
         let qw = (self.width - 1) as usize;
-        let q_basis = if leaf.use_tangent {
-            Some(tangent_basis_at_point(q_sph))
-        } else {
-            None
-        };
+        let view = self.view();
+        let mut spherical_query = None;
 
         for iy in leaf.py0 as usize..leaf.py1 as usize {
             for ix in leaf.px0 as usize..leaf.px1 as usize {
                 if self.valid_quads[iy * qw + ix] == 0 {
                     continue;
                 }
-                let (p00, p10, p01, p11) = self.quad_corners(ix, iy);
-                let boundary_left = !self.quad_is_valid(ix as isize - 1, iy as isize);
-                let boundary_right = !self.quad_is_valid(ix as isize + 1, iy as isize);
-                let boundary_top = !self.quad_is_valid(ix as isize, iy as isize - 1);
-                let boundary_bottom = !self.quad_is_valid(ix as isize, iy as isize + 1);
-                let is_boundary = boundary_left || boundary_right || boundary_top || boundary_bottom;
-
-                let (c00, c10, c01, c11, qx, qy) = if let Some((e1, e2)) = q_basis {
-                    let u00 = lonlat_to_unit(p00.0, p00.1);
-                    let u10 = lonlat_to_unit(p10.0, p10.1);
-                    let u01 = lonlat_to_unit(p01.0, p01.1);
-                    let u11 = lonlat_to_unit(p11.0, p11.1);
-                    // Reject back-hemisphere quads
-                    let avg_dot = dot3(&u00, q_sph)
-                        + dot3(&u10, q_sph)
-                        + dot3(&u01, q_sph)
-                        + dot3(&u11, q_sph);
-                    if avg_dot <= 0.0 {
-                        continue;
-                    }
-                    // Quick 3D sphere AABB check on quad
-                    let pad3 = if is_boundary { 0.65 } else { 0.15 };
-                    let (mut mn3, mut mx3) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-                    for u in [&u00, &u10, &u01, &u11] {
-                        for k in 0..3 {
-                            mn3[k] = mn3[k].min(u[k]);
-                            mx3[k] = mx3[k].max(u[k]);
-                        }
-                    }
-                    let span3 = (mx3[0] - mn3[0])
-                        .max(mx3[1] - mn3[1])
-                        .max(mx3[2] - mn3[2])
-                        .max(1e-6);
-                    let m3 = span3 * pad3 + 1e-4;
-                    if q_sph[0] < mn3[0] - m3
-                        || q_sph[0] > mx3[0] + m3
-                        || q_sph[1] < mn3[1] - m3
-                        || q_sph[1] > mx3[1] + m3
-                        || q_sph[2] < mn3[2] - m3
-                        || q_sph[2] > mx3[2] + m3
-                    {
-                        continue;
-                    }
-                    let proj = |u: [f64; 3]| (dot3(&u, &e1), dot3(&u, &e2));
-                    (proj(u00), proj(u10), proj(u01), proj(u11), 0.0, 0.0)
-                } else {
-                    let (x00, y00) = p00;
-                    let (x10, y10) = if self.is_geographic {
-                        (unwrap_lon_near(p10.0, x00), p10.1)
-                    } else {
-                        p10
-                    };
-                    let (x01, y01) = if self.is_geographic {
-                        (unwrap_lon_near(p01.0, x00), p01.1)
-                    } else {
-                        p01
-                    };
-                    let (x11, y11) = if self.is_geographic {
-                        (unwrap_lon_near(p11.0, x00), p11.1)
-                    } else {
-                        p11
-                    };
-                    let qx = if self.is_geographic {
-                        unwrap_lon_near(sx, x00)
-                    } else {
-                        sx
-                    };
-                    let qy = sy;
-
-                    // Quick quad AABB check
-                    let q_min_x = x00.min(x10).min(x01).min(x11);
-                    let q_max_x = x00.max(x10).max(x01).max(x11);
-                    let q_min_y = y00.min(y10).min(y01).min(y11);
-                    let q_max_y = y00.max(y10).max(y01).max(y11);
-                    let pad_frac = if is_boundary { 1.15 } else { 0.15 };
-                    let mx = (q_max_x - q_min_x).max(1e-9) * pad_frac;
-                    let my = (q_max_y - q_min_y).max(1e-9) * pad_frac;
-                    if qx < q_min_x - mx || qx > q_max_x + mx || qy < q_min_y - my || qy > q_max_y + my {
-                        continue;
-                    }
-                    ((x00, y00), (x10, y10), (x01, y01), (x11, y11), qx, qy)
-                };
-
-                let Some((s, t, res_sq, scale)) = solve_bilinear_quad(c00, c10, c01, c11, qx, qy)
+                let domain = view.domain(ix, iy);
+                let Some((s, t, res_sq, scale)) =
+                    view.quad(ix, iy).inverse(sx, sy, self.is_geographic, &mut spherical_query, domain, true)
                 else {
                     continue;
                 };
@@ -722,16 +601,15 @@ impl CurvilinearGrid2D {
 
                 // Enforce [0, 1]^2 for interior quads, and outer boundary extrapolation only on
                 // genuinely boundary sides.
-                let eps = 1e-4;
-                let s_min = if boundary_left { -1.05 } else { -eps };
-                let s_max = if boundary_right { 2.05 } else { 1.0 + eps };
-                let t_min = if boundary_top { -1.05 } else { -eps };
-                let t_max = if boundary_bottom { 2.05 } else { 1.0 + eps };
-                if s < s_min || s > s_max || t < t_min || t > t_max {
+                let bounded_s = s.clamp(domain[0], domain[2]);
+                let bounded_t = t.clamp(domain[1], domain[3]);
+                // A root on a half-cell edge may round just outside the domain.
+                if (bounded_s - s).abs().max((bounded_t - t).abs()) > 1e-10 {
                     continue;
                 }
 
-                let in_unit = s >= -eps && s <= 1.0 + eps && t >= -eps && t <= 1.0 + eps;
+                let (s, t) = (bounded_s, bounded_t);
+                let in_unit = point_in_aabb2(s, t, &UNIT);
                 let out_dist = (s - s.clamp(0.0, 1.0)).hypot(t - t.clamp(0.0, 1.0));
                 let hit = QuadHit {
                     ix: ix as u32,
@@ -887,10 +765,10 @@ impl CurvilinearGrid2D {
                 None => return 0.0,
             }
         };
-        let (p00, p10, p01, _) = self.quad_corners(ix, iy);
-        let (lo0, la0) = crs.to_lonlat_deg(p00.0, p00.1);
-        let (lox, lax) = crs.to_lonlat_deg(p10.0, p10.1);
-        let (loy, lay) = crs.to_lonlat_deg(p01.0, p01.1);
+        let [p00, p10, p01, _] = self.view().corners(ix, iy);
+        let (lo0, la0) = crs.to_lonlat_deg(p00[0], p00[1]);
+        let (lox, lax) = crs.to_lonlat_deg(p10[0], p10[1]);
+        let (loy, lay) = crs.to_lonlat_deg(p01[0], p01[1]);
         if !(lo0.is_finite()
             && la0.is_finite()
             && lox.is_finite()
@@ -942,84 +820,148 @@ impl QuadHit {
     }
 }
 
-/// Evaluate forward bilinear interpolation over one quad in local unwrapped or tangent coords.
-#[inline]
-fn eval_quad_forward(
-    p00: (f64, f64),
-    p10: (f64, f64),
-    p01: (f64, f64),
-    p11: (f64, f64),
-    s: f64,
-    t: f64,
-    is_geographic: bool,
-) -> (f64, f64) {
-    if !is_geographic {
-        let w00 = (1.0 - s) * (1.0 - t);
-        let w10 = s * (1.0 - t);
-        let w01 = (1.0 - s) * t;
-        let w11 = s * t;
-        return (
-            w00 * p00.0 + w10 * p10.0 + w01 * p01.0 + w11 * p11.0,
-            w00 * p00.1 + w10 * p10.1 + w01 * p01.1 + w11 * p11.1,
-        );
-    }
-    let x00 = p00.0;
-    let x10 = unwrap_lon_near(p10.0, x00);
-    let x01 = unwrap_lon_near(p01.0, x00);
-    let x11 = unwrap_lon_near(p11.0, x00);
-    let min_lon = x00.min(x10).min(x01).min(x11);
-    let max_lon = x00.max(x10).max(x01).max(x11);
-    let max_lat_abs = p00.1.abs().max(p10.1.abs()).max(p01.1.abs()).max(p11.1.abs());
+/// A quad chooses its interpolation space once from its own unwrapped vertices.
+enum Quad {
+    Planar([[f64; 2]; 4]),
+    Spherical([[f64; 3]; 4], f64),
+}
 
-    if max_lat_abs > 80.0 || (max_lon - min_lon) > 90.0 {
-        let u00 = lonlat_to_unit(p00.0, p00.1);
-        let u10 = lonlat_to_unit(p10.0, p10.1);
-        let u01 = lonlat_to_unit(p01.0, p01.1);
-        let u11 = lonlat_to_unit(p11.0, p11.1);
-        let w00 = (1.0 - s) * (1.0 - t);
-        let w10 = s * (1.0 - t);
-        let w01 = (1.0 - s) * t;
-        let w11 = s * t;
-        let bx = w00 * u00[0] + w10 * u10[0] + w01 * u01[0] + w11 * u11[0];
-        let by = w00 * u00[1] + w10 * u10[1] + w01 * u01[1] + w11 * u11[1];
-        let bz = w00 * u00[2] + w10 * u10[2] + w01 * u01[2] + w11 * u11[2];
-        return unit_to_lonlat([bx, by, bz], x00);
+fn bilinear<const N: usize>(p: &[[f64; N]; 4], s: f64, t: f64) -> [f64; N] {
+    std::array::from_fn(|k| {
+        (1.0 - t) * ((1.0 - s) * p[0][k] + s * p[1][k]) + t * ((1.0 - s) * p[2][k] + s * p[3][k])
+    })
+}
+
+fn domain_corners<const N: usize>(p: &[[f64; N]; 4], d: Domain) -> [[f64; N]; 4] {
+    if d == UNIT {
+        return *p;
+    }
+    [[d[0], d[1]], [d[2], d[1]], [d[0], d[3]], [d[2], d[3]]].map(|[s, t]| bilinear(p, s, t))
+}
+
+fn limits<const N: usize>(p: &[[f64; N]; 4], k: usize) -> (f64, f64) {
+    p.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v[k]), hi.max(v[k])))
+}
+
+fn planar_bounds(p: &[[f64; 2]; 4]) -> [f64; 4] {
+    let (x0, x1) = limits(p, 0);
+    let (y0, y1) = limits(p, 1);
+    [x0, y0, x1, y1]
+}
+
+impl Quad {
+    fn forward(&self, s: f64, t: f64) -> (f64, f64) {
+        match self {
+            Self::Planar(p) => bilinear(p, s, t).into(),
+            Self::Spherical(p, lon) => unit_to_lonlat(bilinear(p, s, t), *lon),
+        }
     }
 
-    let w00 = (1.0 - s) * (1.0 - t);
-    let w10 = s * (1.0 - t);
-    let w01 = (1.0 - s) * t;
-    let w11 = s * t;
-    let lon = w00 * x00 + w10 * x10 + w01 * x01 + w11 * x11;
-    let lat = w00 * p00.1 + w10 * p10.1 + w01 * p01.1 + w11 * p11.1;
-    (lon, lat)
+    fn inverse(
+        &self,
+        sx: f64,
+        sy: f64,
+        geo: bool,
+        query: &mut Option<([f64; 3], Basis)>,
+        domain: Domain,
+        reject_outside: bool,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let (p, x, y) = match self {
+            Self::Planar(p) => (*p, unwrap_lon_near_if(sx, p[0][0], geo), sy),
+            Self::Spherical(p, _) => {
+                let (_, (east, north)) = query.get_or_insert_with(|| {
+                    let u = lonlat_to_unit(sx, sy);
+                    (u, tangent_basis_at_point(&u))
+                });
+                (p.map(|u| [dot3(&u, east), dot3(&u, north)]), 0.0, 0.0)
+            }
+        };
+        if reject_outside {
+            let b = planar_bounds(&domain_corners(&p, domain));
+            // Allow roundoff from interpolation, unwrapping and tangent projection.
+            let eps = 32.0 * f64::EPSILON * b.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+            if x < b[0] - eps || y < b[1] - eps || x > b[2] + eps || y > b[3] + eps {
+                return None;
+            }
+        }
+        let hit = solve_bilinear_quad(p, x, y, domain)?;
+        if let Self::Spherical(u, _) = self
+            && dot3(&bilinear(u, hit.0, hit.1), &query.as_ref()?.0) <= 0.0
+        {
+            return None; // Tangent projection also has a zero at the antipode.
+        }
+        Some(hit)
+    }
+
+    /// Bound the full parameter rectangle, including its half-cell extrapolation.
+    fn bounds(&self, d: Domain, geo: bool) -> ([f64; 4], [f64; 6]) {
+        match self {
+            Self::Planar(p) => {
+                let b = planar_bounds(&domain_corners(p, d));
+                let xyz = if geo {
+                    sphere_aabb_for_lonlat_bbox(b[0], b[1], b[2], b[3])
+                } else {
+                    [b[0], b[1], 0.0, b[2], b[3], 0.0]
+                };
+                (b, xyz)
+            }
+            Self::Spherical(p, lon) => {
+                // Before normalization every vector component is bilinear and hence
+                // bounded by its four corners. Latitude is atan2(z, hypot(x, y)).
+                let v = domain_corners(p, d);
+                let ranges = [limits(&v, 0), limits(&v, 1), limits(&v, 2)];
+                let near = ranges.map(|(lo, hi)| 0.0_f64.clamp(lo, hi));
+                let far = ranges.map(|(lo, hi)| lo.abs().max(hi.abs()));
+                let r_min = near[0].hypot(near[1]);
+                let r_max = far[0].hypot(far[1]);
+                let (z0, z1) = ranges[2];
+                let south = z0.atan2(if z0 < 0.0 { r_min } else { r_max }).to_degrees();
+                let north = z1.atan2(if z1 > 0.0 { r_min } else { r_max }).to_degrees();
+                // A sector narrower than a half-plane contains all convex combinations
+                // of the four horizontal vectors. Otherwise the domain may contain a pole.
+                let angles = v.map(|[x, y, _]| [unwrap_lon_near(y.atan2(x).to_degrees(), *lon)]);
+                let (mut west, mut east) = limits(&angles, 0);
+                if east - west >= 180.0 || v.iter().any(|u| u[0] == 0.0 && u[1] == 0.0) {
+                    (west, east) = (*lon - 180.0, *lon + 180.0);
+                }
+                let n_min = r_min.hypot(near[2]);
+                let n_max = r_max.hypot(far[2]);
+                let mut xyz = [-1., -1., -1., 1., 1., 1.];
+                if n_min > 0.0 {
+                    for (k, (lo, hi)) in ranges.into_iter().enumerate() {
+                        xyz[k] = (lo / if lo < 0.0 { n_min } else { n_max } - 1e-14).max(-1.0);
+                        xyz[k + 3] = (hi / if hi > 0.0 { n_min } else { n_max } + 1e-14).min(1.0);
+                    }
+                }
+                ([west, south, east, north], xyz)
+            }
+        }
+    }
 }
 
 /// Damped Newton-Raphson / Levenberg-Marquardt solver for bilinear quad inversion:
 /// `F(s, t) = P00 + A*s + B*t + C*s*t == (qx, qy)`.
 /// Returns `Some((s, t, residual_sq, scale))`.
 fn solve_bilinear_quad(
-    p00: (f64, f64),
-    p10: (f64, f64),
-    p01: (f64, f64),
-    p11: (f64, f64),
+    [p00, p10, p01, p11]: [[f64; 2]; 4],
     qx: f64,
     qy: f64,
+    domain: Domain,
 ) -> Option<(f64, f64, f64, f64)> {
-    let ax = p10.0 - p00.0;
-    let ay = p10.1 - p00.1;
-    let bx = p01.0 - p00.0;
-    let by = p01.1 - p00.1;
-    let cx = p11.0 - p10.0 - p01.0 + p00.0;
-    let cy = p11.1 - p10.1 - p01.1 + p00.1;
+    let ax = p10[0] - p00[0];
+    let ay = p10[1] - p00[1];
+    let bx = p01[0] - p00[0];
+    let by = p01[1] - p00[1];
+    let cx = p11[0] - p10[0] - p01[0] + p00[0];
+    let cy = p11[1] - p10[1] - p01[1] + p00[1];
 
     let scale = (ax * ax + ay * ay).max(bx * bx + by * by).max(1e-24);
     let conv_sq = 1e-22 * scale;
     let det_guard = 1e-18 * scale;
 
     let eval_res = |s: f64, t: f64| -> (f64, f64, f64) {
-        let rx = p00.0 + ax * s + bx * t + cx * s * t - qx;
-        let ry = p00.1 + ay * s + by * t + cy * s * t - qy;
+        let rx = p00[0] + ax * s + bx * t + cx * s * t - qx;
+        let ry = p00[1] + ay * s + by * t + cy * s * t - qy;
         (rx, ry, rx * rx + ry * ry)
     };
 
@@ -1108,6 +1050,46 @@ fn solve_bilinear_quad(
     }
 
     let (_, _, final_res_sq) = eval_res(s, t);
+    if final_res_sq > conv_sq {
+        // Eliminate t with cross(Q - A*s, B + C*s) = 0, Q = query - P00.
+        let (dx, dy) = (qx - p00[0], qy - p00[1]);
+        let a = ay * cx - ax * cy;
+        let b = dx * cy - dy * cx - ax * by + ay * bx;
+        let c = dx * by - dy * bx;
+        let disc = b.mul_add(b, -4.0 * a * c);
+        if disc >= 0.0 {
+            let q = -0.5 * (b + disc.sqrt().copysign(b));
+            let roots = if a == 0.0 {
+                [-c / b; 2]
+            } else if q == 0.0 {
+                [-b / (2.0 * a); 2]
+            } else {
+                [q / a, c / q]
+            };
+            // Prefer a center-quad root over a boundary extrapolation.
+            let mut best = None;
+            for s in roots {
+                let (ux, uy) = (bx + cx * s, by + cy * s);
+                let t = if ux.abs() > uy.abs() {
+                    (dx - ax * s) / ux
+                } else if uy != 0.0 {
+                    (dy - ay * s) / uy
+                } else {
+                    0.5
+                };
+                let (_, _, res) = eval_res(s, t);
+                if point_in_aabb2(s, t, &domain) && res <= conv_sq {
+                    best = Some((s, t, res, scale));
+                    if point_in_aabb2(s, t, &UNIT) {
+                        break;
+                    }
+                }
+            }
+            if best.is_some() {
+                return best;
+            }
+        }
+    }
     final_res_sq.is_finite().then_some((s, t, final_res_sq, scale))
 }
 
@@ -1122,6 +1104,50 @@ struct CurvilinearGridView<'a> {
     is_geographic: bool,
 }
 
+impl CurvilinearGridView<'_> {
+    fn valid(&self, ix: isize, iy: isize) -> bool {
+        let (x, y) = (ix as usize, iy as usize);
+        x < self.qw && y < self.qh && self.valid_quads[y * self.qw + x] != 0
+    }
+
+    fn domain(&self, ix: usize, iy: usize) -> Domain {
+        let (x, y) = (ix as isize, iy as isize);
+        [
+            if self.valid(x - 1, y) { 0.0 } else { -0.5 },
+            if self.valid(x, y - 1) { 0.0 } else { -0.5 },
+            if self.valid(x + 1, y) { 1.0 } else { 1.5 },
+            if self.valid(x, y + 1) { 1.0 } else { 1.5 },
+        ]
+    }
+
+    fn corners(&self, ix: usize, iy: usize) -> [[f64; 2]; 4] {
+        let i = iy * self.w + ix;
+        [i, i + 1, i + self.w, i + self.w + 1].map(|j| [self.xs[j], self.ys[j]])
+    }
+
+    fn quad(&self, ix: usize, iy: usize) -> Quad {
+        let mut p = self.corners(ix, iy);
+        if self.is_geographic {
+            let lon = p[0][0];
+            for v in &mut p[1..] {
+                v[0] = unwrap_lon_near(v[0], lon);
+            }
+            let (lo, hi) = limits(&p, 0);
+            if hi - lo > 90.0 || p.iter().any(|v| v[1].abs() > 80.0) {
+                return Quad::Spherical(p.map(|[x, y]| lonlat_to_unit(x, y)), lon);
+            }
+        }
+        Quad::Planar(p)
+    }
+}
+
+fn union_bounds<const N: usize>(a: &mut [f64; N], b: [f64; N]) {
+    for k in 0..N / 2 {
+        a[k] = a[k].min(b[k]);
+        a[k + N / 2] = a[k + N / 2].max(b[k + N / 2]);
+    }
+}
+
 fn build_patch_leaf(
     grid: &CurvilinearGridView<'_>,
     px0: usize,
@@ -1129,164 +1155,66 @@ fn build_patch_leaf(
     px1: usize,
     py1: usize,
 ) -> Option<PatchLeaf> {
-    let CurvilinearGridView {
-        w,
-        qw,
-        xs,
-        ys,
-        valid_quads,
-        is_geographic,
-        ..
-    } = *grid;
-    let mut ref_lon = f64::NAN;
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    let mut max_dx = 0.0_f64;
-    let mut max_dy = 0.0_f64;
-    let mut max_lat_abs = 0.0_f64;
-
-    let mut min_s = [f64::INFINITY; 3];
-    let mut max_s = [f64::NEG_INFINITY; 3];
-    let mut sum_s = [0.0_f64; 3];
-    let mut count = 0usize;
-    let mut max_chord = 0.0_f64;
-
+    let mut ref_lon = None;
+    let mut tight_2d = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut tight_3d = [f64::INFINITY; 6];
+    tight_3d[3..].fill(f64::NEG_INFINITY);
+    let (mut aabb_2d, mut aabb_3d) = (tight_2d, tight_3d);
+    let mut use_tangent = false;
+    let mut boxes = Vec::with_capacity((px1 - px0) * (py1 - py0));
     for iy in py0..py1 {
         for ix in px0..px1 {
-            if valid_quads[iy * qw + ix] == 0 {
+            if !grid.valid(ix as isize, iy as isize) {
                 continue;
             }
-            let i00 = iy * w + ix;
-            let i10 = i00 + 1;
-            let i01 = i00 + w;
-            let i11 = i01 + 1;
-            if ref_lon.is_nan() {
-                ref_lon = xs[i00];
-            }
-            let x00 = if is_geographic {
-                unwrap_lon_near(xs[i00], ref_lon)
-            } else {
-                xs[i00]
+            let quad = grid.quad(ix, iy);
+            use_tangent |= matches!(quad, Quad::Spherical(..));
+            let lon = grid.xs[iy * grid.w + ix];
+            let shift = unwrap_lon_near_if(lon, *ref_lon.get_or_insert(lon), grid.is_geographic) - lon;
+            let bounds = |domain| {
+                let (mut b, xyz) = quad.bounds(domain, grid.is_geographic);
+                b[0] += shift;
+                b[2] += shift;
+                (b, xyz)
             };
-            let x10 = if is_geographic {
-                unwrap_lon_near(xs[i10], x00)
-            } else {
-                xs[i10]
-            };
-            let x01 = if is_geographic {
-                unwrap_lon_near(xs[i01], x00)
-            } else {
-                xs[i01]
-            };
-            let x11 = if is_geographic {
-                unwrap_lon_near(xs[i11], x00)
-            } else {
-                xs[i11]
-            };
-            let (y00, y10, y01, y11) = (ys[i00], ys[i10], ys[i01], ys[i11]);
-
-            let qx_min = x00.min(x10).min(x01).min(x11);
-            let qx_max = x00.max(x10).max(x01).max(x11);
-            let qy_min = y00.min(y10).min(y01).min(y11);
-            let qy_max = y00.max(y10).max(y01).max(y11);
-            min_x = min_x.min(qx_min);
-            max_x = max_x.max(qx_max);
-            min_y = min_y.min(qy_min);
-            max_y = max_y.max(qy_max);
-            max_dx = max_dx.max(qx_max - qx_min);
-            max_dy = max_dy.max(qy_max - qy_min);
-            max_lat_abs = max_lat_abs
-                .max(y00.abs())
-                .max(y10.abs())
-                .max(y01.abs())
-                .max(y11.abs());
-
-            if is_geographic {
-                let u00 = lonlat_to_unit(xs[i00], y00);
-                let u10 = lonlat_to_unit(xs[i10], y10);
-                let u01 = lonlat_to_unit(xs[i01], y01);
-                let u11 = lonlat_to_unit(xs[i11], y11);
-                let mut q3_min = [f64::INFINITY; 3];
-                let mut q3_max = [f64::NEG_INFINITY; 3];
-                for u in [&u00, &u10, &u01, &u11] {
-                    for k in 0..3 {
-                        q3_min[k] = q3_min[k].min(u[k]);
-                        q3_max[k] = q3_max[k].max(u[k]);
-                        min_s[k] = min_s[k].min(u[k]);
-                        max_s[k] = max_s[k].max(u[k]);
-                        sum_s[k] += u[k];
-                    }
-                }
-                let chord = (q3_max[0] - q3_min[0])
-                    .max(q3_max[1] - q3_min[1])
-                    .max(q3_max[2] - q3_min[2]);
-                max_chord = max_chord.max(chord);
-            }
-            count += 1;
+            let (b, xyz) = bounds(UNIT);
+            boxes.push((ix, iy, xyz, b));
+            union_bounds(&mut tight_2d, b);
+            union_bounds(&mut tight_3d, xyz);
+            let domain = grid.domain(ix, iy);
+            let (b, xyz) = if domain == UNIT { (b, xyz) } else { bounds(domain) };
+            union_bounds(&mut aabb_2d, b);
+            union_bounds(&mut aabb_3d, xyz);
         }
     }
-
-    if count == 0 {
-        return None;
-    }
-
-    let lon_span = max_x - min_x;
-    let use_tangent = is_geographic && (max_lat_abs > 80.0 || lon_span > 90.0);
-
-    // Pad by >0.5 cell span so boundary half-cell extrapolation hits the leaf AABB.
-    let pad_x = max_dx.max(1e-9) * 1.15;
-    let pad_y = max_dy.max(1e-9) * 1.15;
-    let aabb_2d = [min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y];
-
-    let aabb_3d = if is_geographic {
-        let patch_chord = (max_s[0] - min_s[0])
-            .max(max_s[1] - min_s[1])
-            .max(max_s[2] - min_s[2]);
-        // Account for spherical chord sagitta (1 - cos(theta/2) ~ chord^2 / 8) + boundary half-cell pad.
-        let pad_3d = max_chord * 1.15 + 0.15 * patch_chord * patch_chord + 1e-4;
-        [
-            min_s[0] - pad_3d,
-            min_s[1] - pad_3d,
-            min_s[2] - pad_3d,
-            max_s[0] + pad_3d,
-            max_s[1] + pad_3d,
-            max_s[2] + pad_3d,
-        ]
-    } else {
-        [0.0; 6]
-    };
-
-    let centroid_2d = [0.5 * (min_x + max_x), 0.5 * (min_y + max_y)];
-    let centroid_3d = if is_geographic {
-        let n = (count * 4) as f64;
-        [sum_s[0] / n, sum_s[1] / n, sum_s[2] / n]
-    } else {
-        [0.0; 3]
-    };
-
-    let tight_2d = [min_x, min_y, max_x, max_y];
-    let tight_3d = if is_geographic {
-        [min_s[0], min_s[1], min_s[2], max_s[0], max_s[1], max_s[2]]
-    } else {
-        [0.0; 6]
-    };
-
+    let ref_lon = ref_lon?;
+    // Sweep unextrapolated quad boxes. Neighbors share vertices by construction.
+    boxes.sort_unstable_by(|a, b| a.2[0].total_cmp(&b.2[0]));
+    let may_overlap = boxes.iter().enumerate().any(|(i, (x, y, a, a2))| {
+        boxes[i + 1..].iter().take_while(|(_, _, b, _)| b[0] <= a[3]).any(|(xx, yy, b, b2)| {
+            (x.abs_diff(*xx) > 1 || y.abs_diff(*yy) > 1)
+                && aabb3_intersects(a, b)
+                && (!grid.is_geographic || {
+                    let center = b2[0].midpoint(b2[2]);
+                    let shift = unwrap_lon_near(center, a2[0].midpoint(a2[2])) - center;
+                    aabb2_intersects(b2[0] + shift, b2[1], b2[2] + shift, b2[3], a2)
+                })
+        })
+    });
     Some(PatchLeaf {
         px0: px0 as u32,
         py0: py0 as u32,
         px1: px1 as u32,
         py1: py1 as u32,
         ref_lon,
-        use_tangent,
-        may_overlap: false,
+        use_tangent: use_tangent || (grid.is_geographic && tight_2d[2] - tight_2d[0] > 90.0),
+        may_overlap,
         aabb_2d,
         aabb_3d,
         tight_2d,
         tight_3d,
-        centroid_3d,
-        centroid_2d,
+        centroid_2d: std::array::from_fn(|k| tight_2d[k].midpoint(tight_2d[k + 2])),
+        centroid_3d: std::array::from_fn(|k| tight_3d[k].midpoint(tight_3d[k + 3])),
     })
 }
 
@@ -1304,15 +1232,7 @@ fn mark_overlapping_patches(
     if bvh.is_empty() || patches.is_empty() {
         return;
     }
-    let CurvilinearGridView {
-        w,
-        qw,
-        xs,
-        ys,
-        valid_quads,
-        is_geographic,
-        ..
-    } = *grid;
+    let CurvilinearGridView { qw, valid_quads, is_geographic, .. } = *grid;
 
     // 1. Compute per-patch Jacobian orientation sign (`1` = all positive, `-1` = all negative,
     //    `0` = mixed/degenerate/folded) and detect any invalid/NaN quads inside the patch.
@@ -1331,62 +1251,41 @@ fn mark_overlapping_patches(
                     any_invalid = true;
                     continue;
                 }
-                let i00 = iy * w + ix;
-                let i10 = i00 + 1;
-                let i01 = i00 + w;
-                let i11 = i01 + 1;
-                let dets = if leaf.use_tangent {
-                    let u00 = lonlat_to_unit(xs[i00], ys[i00]);
-                    let u10 = lonlat_to_unit(xs[i10], ys[i10]);
-                    let u01 = lonlat_to_unit(xs[i01], ys[i01]);
-                    let u11 = lonlat_to_unit(xs[i11], ys[i11]);
-                    let sub3 = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-                    let cross3 = |a: &[f64; 3], b: &[f64; 3]| [
-                        a[1] * b[2] - a[2] * b[1],
-                        a[2] * b[0] - a[0] * b[2],
-                        a[0] * b[1] - a[1] * b[0],
-                    ];
-                    let e01 = sub3(u10, u00);
-                    let e02 = sub3(u01, u00);
-                    let e13 = sub3(u11, u10);
-                    let e23 = sub3(u11, u01);
-                    [
-                        dot3(&cross3(&e01, &e02), &u00),
-                        dot3(&cross3(&e01, &e13), &u10),
-                        dot3(&cross3(&e23, &e02), &u01),
-                        dot3(&cross3(&e23, &e13), &u11),
-                    ]
-                } else {
-                    let (c00, c10, c01, c11) = if is_geographic {
-                        let x00 = xs[i00];
-                        (
-                            (x00, ys[i00]),
-                            (unwrap_lon_near(xs[i10], x00), ys[i10]),
-                            (unwrap_lon_near(xs[i01], x00), ys[i01]),
-                            (unwrap_lon_near(xs[i11], x00), ys[i11]),
-                        )
-                    } else {
-                        (
-                            (xs[i00], ys[i00]),
-                            (xs[i10], ys[i10]),
-                            (xs[i01], ys[i01]),
-                            (xs[i11], ys[i11]),
-                        )
-                    };
-                    let e01x = c10.0 - c00.0;
-                    let e01y = c10.1 - c00.1;
-                    let e02x = c01.0 - c00.0;
-                    let e02y = c01.1 - c00.1;
-                    let e13x = c11.0 - c10.0;
-                    let e13y = c11.1 - c10.1;
-                    let e23x = c11.0 - c01.0;
-                    let e23y = c11.1 - c01.1;
-                    [
-                        e01x * e02y - e01y * e02x,
-                        e01x * e13y - e01y * e13x,
-                        e23x * e02y - e23y * e02x,
-                        e23x * e13y - e23y * e13x,
-                    ]
+                let dets = match grid.quad(ix, iy) {
+                    Quad::Spherical([u00, u10, u01, u11], _) => {
+                        let sub3 = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+                        let cross3 = |a: &[f64; 3], b: &[f64; 3]| [
+                            a[1] * b[2] - a[2] * b[1],
+                            a[2] * b[0] - a[0] * b[2],
+                            a[0] * b[1] - a[1] * b[0],
+                        ];
+                        let e01 = sub3(u10, u00);
+                        let e02 = sub3(u01, u00);
+                        let e13 = sub3(u11, u10);
+                        let e23 = sub3(u11, u01);
+                        [
+                            dot3(&cross3(&e01, &e02), &u00),
+                            dot3(&cross3(&e01, &e13), &u10),
+                            dot3(&cross3(&e23, &e02), &u01),
+                            dot3(&cross3(&e23, &e13), &u11),
+                        ]
+                    }
+                    Quad::Planar([c00, c10, c01, c11]) => {
+                        let e01x = c10[0] - c00[0];
+                        let e01y = c10[1] - c00[1];
+                        let e02x = c01[0] - c00[0];
+                        let e02y = c01[1] - c00[1];
+                        let e13x = c11[0] - c10[0];
+                        let e13y = c11[1] - c10[1];
+                        let e23x = c11[0] - c01[0];
+                        let e23y = c11[1] - c01[1];
+                        [
+                            e01x * e02y - e01y * e02x,
+                            e01x * e13y - e01y * e13x,
+                            e23x * e02y - e23y * e02x,
+                            e23x * e13y - e23y * e13x,
+                        ]
+                    }
                 };
                 for d in dets {
                     if !d.is_finite() || d == 0.0 {
@@ -1602,76 +1501,17 @@ fn build_bvh_recursive(
     id
 }
 
-fn compute_outer_bounds(
-    grid: &CurvilinearGridView<'_>,
-    lon_0_360: bool,
-) -> ([f64; 4], bool) {
-    let CurvilinearGridView {
-        w,
-        qw,
-        qh,
-        xs,
-        ys,
-        valid_quads,
-        is_geographic,
-    } = *grid;
-    let mut ref_lon = f64::NAN;
-    let mut min_x = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-
-    for iy in 0..qh {
-        for ix in 0..qw {
-            if valid_quads[iy * qw + ix] == 0 {
-                continue;
-            }
-            let i00 = iy * w + ix;
-            let i10 = i00 + 1;
-            let i01 = i00 + w;
-            let i11 = i01 + 1;
-            if ref_lon.is_nan() {
-                ref_lon = xs[i00];
-            }
-            let unwrap_pt = |lon: f64| -> f64 {
-                if is_geographic {
-                    unwrap_lon_near(lon, ref_lon)
-                } else {
-                    lon
-                }
-            };
-            let (x00, y00) = (unwrap_pt(xs[i00]), ys[i00]);
-            let (x10, y10) = (unwrap_lon_near_if(xs[i10], x00, is_geographic), ys[i10]);
-            let (x01, y01) = (unwrap_lon_near_if(xs[i01], x00, is_geographic), ys[i01]);
-            let (x11, y11) = (unwrap_lon_near_if(xs[i11], x00, is_geographic), ys[i11]);
-
-            let b_left = ix == 0 || valid_quads[iy * qw + ix - 1] == 0;
-            let b_right = ix + 1 == qw || valid_quads[iy * qw + ix + 1] == 0;
-            let b_top = iy == 0 || valid_quads[(iy - 1) * qw + ix] == 0;
-            let b_bottom = iy + 1 == qh || valid_quads[(iy + 1) * qw + ix] == 0;
-
-            let s_min = if b_left { -0.5 } else { 0.0 };
-            let s_max = if b_right { 1.5 } else { 1.0 };
-            let t_min = if b_top { -0.5 } else { 0.0 };
-            let t_max = if b_bottom { 1.5 } else { 1.0 };
-
-            for &s in &[s_min, s_max] {
-                for &t in &[t_min, t_max] {
-                    let w00 = (1.0 - s) * (1.0 - t);
-                    let w10 = s * (1.0 - t);
-                    let w01 = (1.0 - s) * t;
-                    let w11 = s * t;
-                    let px = w00 * x00 + w10 * x10 + w01 * x01 + w11 * x11;
-                    let py = w00 * y00 + w10 * y10 + w01 * y01 + w11 * y11;
-                    min_x = min_x.min(px);
-                    max_x = max_x.max(px);
-                    min_y = min_y.min(py);
-                    max_y = max_y.max(py);
-                }
-            }
-        }
+fn compute_outer_bounds(patches: &[PatchLeaf], is_geographic: bool, lon_0_360: bool) -> ([f64; 4], bool) {
+    let first = &patches[0];
+    let mut bounds = first.aabb_2d;
+    for patch in &patches[1..] {
+        let mut b = patch.aabb_2d;
+        let shift = unwrap_lon_near_if(patch.ref_lon, first.ref_lon, is_geographic) - patch.ref_lon;
+        b[0] += shift;
+        b[2] += shift;
+        union_bounds(&mut bounds, b);
     }
-
+    let [min_x, mut min_y, max_x, mut max_y] = bounds;
     if is_geographic {
         min_y = min_y.clamp(-90.0, 90.0);
         max_y = max_y.clamp(-90.0, 90.0);
@@ -1714,11 +1554,8 @@ fn unit_to_lonlat(u: [f64; 3], ref_lon: f64) -> (f64, f64) {
     if norm <= 1e-18 || !norm.is_finite() {
         return (f64::NAN, f64::NAN);
     }
-    let x = u[0] / norm;
-    let y = u[1] / norm;
-    let z = (u[2] / norm).clamp(-1.0, 1.0);
-    let lat = z.asin().to_degrees();
-    let lon = y.atan2(x).to_degrees();
+    let lat = u[2].atan2(u[0].hypot(u[1])).to_degrees();
+    let lon = u[1].atan2(u[0]).to_degrees();
     (unwrap_lon_near(lon, ref_lon), lat)
 }
 
@@ -1877,6 +1714,124 @@ mod tests {
             }
         }
         CurvilinearGrid2D::new("lon", "lat", w, h, xs, ys, true).unwrap()
+    }
+
+    #[test]
+    fn planar_quads_in_wide_geographic_patch_round_trip() {
+        let g = CurvilinearGrid2D::new(
+            "lon",
+            "lat",
+            3,
+            2,
+            vec![0., 60., 120., 0., 60., 120.],
+            vec![60., 60., 60., 70., 70., 70.],
+            true,
+        )
+        .unwrap();
+        assert_eq!(g.pixel_to_crs(1., 1.), (30., 65.));
+        let mut cursor = CurvilinearCursor::new();
+        for _ in 0..2 {
+            assert_eq!(g.crs_to_pixel_with_cursor(30., 65., &mut cursor), Some((1., 1.)));
+        }
+        assert_eq!(g.crs_to_pixel(30., 65.), Some((1., 1.)));
+    }
+
+    #[test]
+    fn overlapping_quads_in_one_patch_ignore_cursor_history() {
+        let g = CurvilinearGrid2D::new(
+            "x",
+            "y",
+            6,
+            2,
+            vec![1., 0., -1., 0., 1.5, 0., 2., 0., -2., 0., 2.5, 0.],
+            vec![0., 1., 0., -1., 0., 1.5, 0., 2., 0., -2., 0., 2.5],
+            false,
+        )
+        .unwrap();
+        let mut cursor = CurvilinearCursor::new();
+        assert_eq!(g.crs_to_pixel_with_cursor(1.125, 1.125, &mut cursor), Some((5., 1.25)));
+        assert_eq!(g.crs_to_pixel(0.875, 0.875), Some((1., 1.25)));
+        assert_eq!(g.crs_to_pixel_with_cursor(0.875, 0.875, &mut cursor), Some((1., 1.25)));
+    }
+
+    #[test]
+    fn spherical_bounds_include_edge_and_interior_latitude_extrema() {
+        let g = CurvilinearGrid2D::new(
+            "lon",
+            "lat",
+            2,
+            2,
+            vec![-60., 60., -60., 60.],
+            vec![85., 85., 86., 86.],
+            true,
+        )
+        .unwrap();
+        let (_, lat) = g.pixel_to_crs(1., 1.);
+        assert!((lat - 87.746525).abs() < 1e-6);
+        for row in [0., 1., 2.] {
+            let (x, y) = g.pixel_to_crs(1., row);
+            assert!(point_in_aabb2(x, y, &g.bounds), "{x}, {y} outside {:?}", g.bounds);
+            assert!(g.intersects_crs_bbox(x, y, x, y));
+            let (c, r) = g.crs_to_pixel(x, y).unwrap();
+            assert!((c - 1.).hypot(r - row) < 1e-8);
+        }
+        // The pole lies strictly inside this quad and none of its edges reaches it.
+        let polar =
+            CurvilinearGrid2D::new("lon", "lat", 2, 2, vec![-135., -45., 135., 45.], vec![85.; 4], true)
+                .unwrap();
+        assert_eq!(polar.bounds, [-180., polar.bounds[1], 180., 90.]);
+    }
+
+    #[test]
+    fn boundary_bounds_follow_bilinear_half_cell_extrapolation() {
+        let g = CurvilinearGrid2D::new("x", "y", 2, 2, vec![0., 0.01, 0., 1.], vec![0., 0., 1., 1.], false)
+            .unwrap();
+        let (x, y) = g.pixel_to_crs(1.99, 1.99);
+        assert!((x - 2.212799).abs() < 1e-12 && (y - 1.49).abs() < 1e-12);
+        assert!(g.intersects_crs_bbox(x, y, x, y));
+        let (c, r) = g.crs_to_pixel(x, y).unwrap();
+        assert!((c - 1.99).hypot(r - 1.99) < 1e-8);
+    }
+
+    #[test]
+    fn stalled_singular_inverse_recovers_a_verified_root() {
+        let g = CurvilinearGrid2D::new(
+            "x",
+            "y",
+            2,
+            2,
+            vec![0., 1., 2., 3.],
+            vec![0.25, -0.25, -0.25, 0.25],
+            false,
+        )
+        .unwrap();
+        let target = (1.5, -0.03125);
+        let roots = [(0.75, 1.125), (1.25, 0.875)];
+        for (c, r) in roots {
+            assert_eq!(g.pixel_to_crs(c, r), target);
+        }
+        let (c, r) = g.crs_to_pixel(target.0, target.1).unwrap();
+        assert!(roots.iter().any(|&(a, b)| (c - a).hypot(r - b) < 1e-10));
+        assert_eq!(g.pixel_to_crs(c, r), target);
+        assert!(g.crs_to_pixel(1.5, 0.03125).is_none());
+    }
+
+    #[test]
+    fn missing_column_limits_extrapolation_to_half_a_cell() {
+        let g = CurvilinearGrid2D::new(
+            "x",
+            "y",
+            3,
+            2,
+            vec![0., 1., f64::NAN, 0., 1., f64::NAN],
+            vec![0., 0., 0., 1., 1., 1.],
+            false,
+        )
+        .unwrap();
+        assert_eq!(g.crs_to_pixel(1.5, 0.5), Some((2., 1.)));
+        assert_eq!(g.crs_to_pixel(1.75, 0.5), None);
+        assert!(g.pixel_to_crs(2.25, 1.).0.is_nan());
+        assert!(g.pixel_to_crs(-0.25, 1.).0.is_nan());
     }
 
     #[test]
@@ -2312,18 +2267,12 @@ mod tests {
                 let ref_err = (ref_px.0 - col).hypot(ref_px.1 - row);
                 let cur_err = (cur_px.0 - col).hypot(cur_px.1 - row);
                 let diff = (ref_px.0 - cur_px.0).hypot(ref_px.1 - cur_px.1);
-                // Above 80.5°N both `pixel_to_crs` and tangent-plane `crs_to_pixel` use spherical
-                // interpolation (round-trip < 1e-4 px; observed ~1.2e-12 px). In the 75°N..80°N
-                // fringe, `eval_quad_forward` uses planar lon/lat while the patch uses tangent
-                // plane, giving < 2.5e-3 px (observed ~1.9e-3 px). Warm-start matches cold BVH
-                // to < 1e-6 px everywhere (observed 0.0 px).
-                let tol = if lat > 80.5 { 1e-4 } else { 2.5e-3 };
                 assert!(
-                    ref_err < tol,
+                    ref_err < 1e-4,
                     "polar ref error {ref_err:.2e} px at ({col}, {row}) lat={lat:.2} -> {ref_px:?}"
                 );
                 assert!(
-                    cur_err < tol,
+                    cur_err < 1e-4,
                     "polar cursor error {cur_err:.2e} px at ({col}, {row}) lat={lat:.2} -> {cur_px:?}"
                 );
                 assert!(

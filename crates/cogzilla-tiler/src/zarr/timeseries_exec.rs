@@ -471,6 +471,7 @@ mod tests {
             .map(|i| TemporalSlice {
                 slice_idx: i,
                 t_val: i as f64,
+                duration_days: 1.0,
                 is_last: i == 3,
             })
             .collect();
@@ -1005,8 +1006,8 @@ mod tests {
             valid_max: None,
         };
         let big_slices = vec![
-            TemporalSlice { slice_idx: 0, t_val: 0.0, is_last: false },
-            TemporalSlice { slice_idx: 1, t_val: 1.0, is_last: true },
+            TemporalSlice { slice_idx: 0, t_val: 0.0, duration_days: 1.0, is_last: false },
+            TemporalSlice { slice_idx: 1, t_val: 1.0, duration_days: 1.0, is_last: true },
         ];
         let big_plan = Arc::new(
             TemporalChunkPlan::new(&big_meta, &big_dims, 0, &[], &big_slices, None, false).unwrap(),

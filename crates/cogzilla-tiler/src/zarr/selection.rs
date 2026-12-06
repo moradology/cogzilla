@@ -1063,6 +1063,7 @@ mod tests {
             slices: vec![TemporalSlice {
                 slice_idx: 0,
                 t_val: 0.0,
+                duration_days: 1.0,
                 is_last: true,
             }],
         });

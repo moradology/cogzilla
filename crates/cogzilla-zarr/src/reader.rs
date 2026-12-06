@@ -21,8 +21,8 @@ use crate::sharding::{
     fetch_sharded_raw_batch, fetch_sharded_raw_batch_with_meta,
 };
 use crate::temporal::{
-    TemporalOp, TemporalParams, TemporalSlice, TileTemporalAccumulator, compute_stats_f64,
-    decode_sample_f64,
+    TemporalOp, TemporalParams, TemporalSample, TemporalSlice, TileTemporalAccumulator, compute_stats_f64,
+    decode_temporal_sample,
 };
 use crate::{
     ArrangedDims, ArrayMeta, SampleType, ZarrError, ZarrStore, ZarrVersion, arrange_dims,
@@ -2359,6 +2359,7 @@ pub struct TemporalSlabSlice {
     pub slice_idx: usize,
     pub lz: usize,
     pub t_val: f64,
+    pub duration_days: f64,
     pub is_last: bool,
 }
 
@@ -2519,6 +2520,7 @@ impl TemporalChunkPlan {
                 slice_idx: s.slice_idx,
                 lz,
                 t_val: s.t_val,
+                duration_days: s.duration_days,
                 is_last: s.is_last,
             });
         }
@@ -2655,8 +2657,17 @@ impl TemporalChunkPlan {
     /// Decode a single `(lz, local_y, local_x)` sample from a decoded chunk buffer in `f64`.
     #[inline(always)]
     pub fn decode_sample(&self, bytes: &[u8], lz: usize, local_y: usize, local_x: usize) -> f64 {
-        let elem_idx = self.base_elem + lz * self.st + local_y * self.sy + local_x * self.sx;
-        decode_sample_f64(
+        self.sample_at(bytes, self.elem_index(lz, local_y, local_x)).as_f64()
+    }
+
+    #[inline(always)]
+    fn elem_index(&self, lz: usize, local_y: usize, local_x: usize) -> usize {
+        self.base_elem + lz * self.st + local_y * self.sy + local_x * self.sx
+    }
+
+    #[inline(always)]
+    fn sample_at(&self, bytes: &[u8], elem_idx: usize) -> TemporalSample {
+        decode_temporal_sample(
             bytes,
             elem_idx,
             self.dtype,
@@ -2783,17 +2794,7 @@ pub async fn read_timeseries_tz_slab(
         && let Some((buf, len)) = encode_storage_fill_sample_bytes(meta, plan.dtype)
     {
         let sample = &buf[..len];
-        let y = decode_sample_f64(
-            sample,
-            0,
-            plan.dtype,
-            &plan.nodata_values,
-            &plan.nd_f16_values,
-            plan.exact_int64_nodata.as_ref(),
-            &plan.complex_nodata,
-            plan.scale_offset_f64,
-            plan.valid_range,
-        );
+        let y = plan.sample_at(sample, 0).as_f64();
         if y.is_finite() {
             let elem_count = plan.expected_bytes / len;
             for slot in &mut chunks {
@@ -3175,7 +3176,7 @@ impl<'a> TemporalWindowRequest<'a> {
         // declared storage `fill_value` unless masked by CF nodata, `valid_range`, override, or
         // `NaN` (#1878). Probe lazily on the first absent chunk so present-only reads do zero
         // extra work, and stream the constant value directly without allocating an N-D buffer.
-        let mut v3_unwritten_fill_y: Option<Option<f64>> = None;
+        let mut v3_unwritten_fill_y: Option<Option<TemporalSample>> = None;
 
         while let Some(res) = chunk_stream.next().await {
             let (tz_pos, slot, decoded) = res?;
@@ -3186,18 +3187,8 @@ impl<'a> TemporalWindowRequest<'a> {
                         .then(|| encode_storage_fill_sample_bytes(meta, plan.dtype))
                         .flatten()
                         .and_then(|(buf, len)| {
-                            let y = decode_sample_f64(
-                                &buf[..len],
-                                0,
-                                plan.dtype,
-                                &plan.nodata_values,
-                                &plan.nd_f16_values,
-                                plan.exact_int64_nodata.as_ref(),
-                                &plan.complex_nodata,
-                                plan.scale_offset_f64,
-                                plan.valid_range,
-                            );
-                            y.is_finite().then_some(y)
+                            let y = plan.sample_at(&buf[..len], 0);
+                            y.as_f64().is_finite().then_some(y)
                         })
                 });
                 let Some(y) = y_opt else {
@@ -3209,7 +3200,7 @@ impl<'a> TemporalWindowRequest<'a> {
                     // Keep each host staging buffer <= 64 MiB (16M f32s) per GPU push.
                     let max_batch_t = (16 * 1024 * 1024 / slice_elems.max(1)).max(1);
                     for sub in tz_slices.chunks(max_batch_t) {
-                        let batch_f32 = vec![y as f32; sub.len() * slice_elems];
+                        let batch_f32 = vec![y.as_f64() as f32; sub.len() * slice_elems];
                         let t_vals_f32: Vec<f32> = sub.iter().map(|s| s.t_val as f32).collect();
                         let last_flags: Vec<bool> = sub.iter().map(|s| s.is_last).collect();
                         session
@@ -3245,9 +3236,9 @@ impl<'a> TemporalWindowRequest<'a> {
                                     px_row + c,
                                     y,
                                     s.t_val,
-                                    cos_wt,
-                                    sin_wt,
+                                    (sin_wt, cos_wt),
                                     s.is_last,
+                                    s.duration_days,
                                 );
                             }
                         }
@@ -3309,14 +3300,14 @@ impl<'a> TemporalWindowRequest<'a> {
                     for r in 0..vh {
                         let px_row = r * tw;
                         for c in 0..vw {
-                            let y = plan.decode_sample(&bytes, s.lz, r, c);
+                            let y = plan.sample_at(&bytes, plan.elem_index(s.lz, r, c));
                             acc.update_pixel_with_trig(
                                 px_row + c,
                                 y,
                                 s.t_val,
-                                cos_wt,
-                                sin_wt,
+                                (sin_wt, cos_wt),
                                 s.is_last,
+                                s.duration_days,
                             );
                         }
                     }
@@ -4467,6 +4458,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn temporal_thresholds_use_exact_packed_values_and_interval_days() {
+        use crate::sel::{CfCalendar, CfTimeUnits};
+        use crate::temporal::{TrendUnit, normalize_temporal_slices};
+
+        async fn reduce(
+            op: TemporalOp,
+            threshold: f64,
+            first: i64,
+            fill: i64,
+            times: &[f64],
+            step_seconds: f64,
+        ) -> f64 {
+            let meta = ArrayMeta::from_v3_value(&serde_json::json!({
+                "zarr_format": 3, "node_type": "array", "shape": [times.len(), 1, 1],
+                "data_type": "int64", "fill_value": fill, "dimension_names": ["time", "y", "x"],
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1, 1]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
+            }))
+            .unwrap();
+            let cf = CfTimeUnits {
+                step_seconds,
+                ref_days: 0,
+                ref_sec_of_day: 0,
+                ref_fraction: 0.,
+                calendar: CfCalendar::NoLeap,
+            };
+            let times: Vec<_> = times.iter().copied().enumerate().collect();
+            let slices = normalize_temporal_slices(&times, TrendUnit::Year, Some(&cf)).unwrap();
+            let mut store = MemoryStore::new();
+            store.insert("v/c/0/0/0", first.to_le_bytes().to_vec());
+            let dims = crate::select::arrange_dims(&meta).unwrap();
+            TemporalWindowRequest::new("v", &meta, &dims, op, &slices, PixelWindow::new(0..1, 0..1).unwrap())
+                .with_params(TemporalParams { threshold: Some(threshold), ..Default::default() })
+                .read_temporal_window(&store)
+                .await
+                .unwrap()
+                .sample_f64_checked(0, 0)
+        }
+
+        let exact = 9_007_199_254_740_993;
+        assert_eq!(reduce(TemporalOp::CountAbove, 9_007_199_254_740_992., exact, exact, &[0.], 1.).await, 1.);
+        assert_eq!(
+            reduce(TemporalOp::CountBelow, -9_007_199_254_740_992., -exact, -exact, &[0., 1.], 1.).await,
+            2.
+        );
+        // Descending interval starts [5, 2, 0] cover [3, 3, 2] days.
+        assert_eq!(reduce(TemporalOp::DegreeDays, 10., 14, 11, &[5., 2., 0.], 86400.).await, 17.);
+        let hourly: Vec<_> = (0..24).rev().map(f64::from).collect();
+        let daily = reduce(TemporalOp::DegreeDays, 10., 11, 11, &[0.], 86400.).await;
+        assert_eq!(daily, 1.);
+        assert_eq!(reduce(TemporalOp::DegreeDays, 10., 11, 11, &[0.], 1.).await, daily);
+        assert!((reduce(TemporalOp::DegreeDays, 10., 11, 11, &hourly, 3600.).await - daily).abs() < 1e-14);
+    }
+
+    #[tokio::test]
     async fn window_read_matches_serial_reference() {
         use serde_json::json;
 
@@ -4781,6 +4828,7 @@ mod tests {
             step_seconds: 86400.0,
             ref_days: 0,
             ref_sec_of_day: 0,
+            ref_fraction: 0.0,
             calendar: CfCalendar::Days360,
         };
         let raw_slices: Vec<(usize, f64)> = (0..36).map(|m| (m, (m as f64) * 30.0)).collect();
@@ -5128,6 +5176,7 @@ mod tests {
             step_seconds: 86400.0,
             ref_days: 0,
             ref_sec_of_day: 0,
+            ref_fraction: 0.0,
             calendar: CfCalendar::Days360,
         };
         let raw_slices: Vec<(usize, f64)> = (0..6).map(|i| (i, (i as f64) * 30.0)).collect();
@@ -5191,6 +5240,7 @@ mod tests {
             .map(|i| TemporalSlice {
                 slice_idx: i % 6,
                 t_val: i as f64,
+                duration_days: 1.0,
                 is_last: i == 256,
             })
             .collect();
@@ -5419,11 +5469,13 @@ mod tests {
             TemporalSlice {
                 slice_idx: 0,
                 t_val: 0.0,
+                duration_days: 1.0,
                 is_last: false,
             },
             TemporalSlice {
                 slice_idx: 1,
                 t_val: 1.0,
+                duration_days: 1.0,
                 is_last: true,
             },
         ];
@@ -5793,9 +5845,9 @@ mod tests {
             .collect();
         store.insert("t3d/c/0/0/0", t_raw);
         let slices = vec![
-            TemporalSlice { slice_idx: 0, t_val: 0.0, is_last: false },
-            TemporalSlice { slice_idx: 1, t_val: 1.0, is_last: false },
-            TemporalSlice { slice_idx: 2, t_val: 2.0, is_last: true },
+            TemporalSlice { slice_idx: 0, t_val: 0.0, duration_days: 1.0, is_last: false },
+            TemporalSlice { slice_idx: 1, t_val: 1.0, duration_days: 1.0, is_last: false },
+            TemporalSlice { slice_idx: 2, t_val: 2.0, duration_days: 1.0, is_last: true },
         ];
         let wb_t = read_temporal_window_with_caps(
             &store,
@@ -7442,8 +7494,8 @@ mod tests {
         explicit_3d.insert("t3/c/1/0/0", fill_chunk.clone());
 
         let slices = [
-            TemporalSlice { slice_idx: 0, t_val: 0.0, is_last: false },
-            TemporalSlice { slice_idx: 1, t_val: 1.0, is_last: true },
+            TemporalSlice { slice_idx: 0, t_val: 0.0, duration_days: 1.0, is_last: false },
+            TemporalSlice { slice_idx: 1, t_val: 1.0, duration_days: 1.0, is_last: true },
         ];
         let tr_sparse = TemporalWindowRequest::new(
             "t3",

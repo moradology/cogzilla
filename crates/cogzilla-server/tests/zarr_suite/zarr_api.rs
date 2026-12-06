@@ -1296,7 +1296,7 @@ async fn issue_797_zarr_harmonics_theil_sen_and_thresholds() {
         ("5.5,4.5", "temporal_op=theil_sen", 0.5, 1e-6),
         ("7.5,4.5", "temporal_op=count_above&threshold=30", 14.0, 1e-12),
         ("7.5,4.5", "temporal_op=count_below&threshold=30", 15.0, 1e-12),
-        ("7.5,4.5", "temporal_op=degree_days&threshold=30", 105.0, 1e-12),
+        ("7.5,4.5", "temporal_op=degree_days&threshold=30", 3150.0, 1e-12),
     ] {
         let v = get_ok_point(&engine, &format!("/zarr/point/{pt}?url={url}&variable=tas&{sel}&{qs}")).await;
         assert!((v - want).abs() < tol, "{pt} {qs}: {v} vs {want}");
