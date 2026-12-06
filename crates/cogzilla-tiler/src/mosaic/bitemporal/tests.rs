@@ -534,6 +534,48 @@ async fn composite_temporal_windows_raster_two_window_diff_and_multipart_expr() 
 }
 
 #[tokio::test]
+async fn bitemporal_evaluation_peak_and_retry() {
+    use cogzilla_raster::{WorkError, WorkingMemoryBudget};
+
+    let bbox = [-10.0, 40.0, -9.0, 41.0];
+    let store = MemoryByteStore::new();
+    let urls = [vec!["mem://a".to_string()], vec!["mem://b".to_string()]];
+    for (window, value) in urls.iter().zip([30.0, 105.0]) {
+        store.insert(&window[0], make_const_wgs84_cog(4, 4, bbox, &[value], None));
+    }
+    let windows = [make_window("2024-01", Selection::First), make_window("2024-07", Selection::First)];
+    let opts = make_default_opts("t1_b1;t2_b1;t2_b1-t1_b1");
+    let run = async |ctx: &TilerContext<_>| {
+        composite_temporal_windows_raster(
+            ctx, &opts, &windows, &urls, bbox, &CrsModel::Geographic, 4, 4, None,
+            || TilerError::NoContent, |_| ResampleMode::Nearest, |_, _| {},
+        ).await
+    };
+    // Both f64 windows coexist with three f32 outputs during evaluation.
+    let peak = 16 * (2 * 8 + 3 * 4);
+    let context = |limit| TilerContext::new(store.clone(), 1024 * 1024)
+        .with_working_mem(Arc::new(WorkingMemoryBudget::new(limit)));
+    let tight = context(peak - 1);
+    let err = run(&tight).await.unwrap_err();
+    assert!(matches!(err, TilerError::Work(WorkError::TooLarge { needed, .. }) if needed == peak));
+    assert_eq!(tight.working_mem.snapshot().live_bytes, 0);
+
+    let ctx = context(peak);
+    let control = run(&ctx).await.unwrap();
+    assert_eq!(ctx.working_mem.snapshot().live_bytes, 0);
+    let held = ctx.working_mem.try_acquire(1).unwrap();
+    let err = run(&ctx).await.unwrap_err();
+    assert!(matches!(err, TilerError::Work(WorkError::Busy { needed, .. }) if needed == peak));
+    assert_eq!(ctx.working_mem.snapshot().live_bytes, 1);
+    drop(held);
+
+    let retry = run(&ctx).await.unwrap();
+    assert_eq!(ctx.working_mem.snapshot().live_bytes, 0);
+    assert!(retry.selected.values.iter().map(|v| v.to_bits())
+        .eq(control.selected.values.iter().map(|v| v.to_bits())));
+}
+
+#[tokio::test]
 async fn composite_temporal_windows_raster_mean_and_quality_high_selection() {
     let bbox = [-10.0, 40.0, -9.0, 41.0];
     let store = MemoryByteStore::new();
