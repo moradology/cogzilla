@@ -305,6 +305,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
     };
     let out = render_bbox_with_geom(
         &ctx,
+        &Default::default(),
         &cogs,
         &req_f32,
         identity_resolved(4, 4, CrsModel::Geographic),
@@ -326,6 +327,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
     };
     let BboxRenderOutput::Bytes(npy0, _) = render_bbox_with_geom(
         &ctx,
+        &Default::default(),
         &cogs,
         &req_npy_no_mask,
         identity_resolved(4, 4, CrsModel::Geographic),
@@ -345,6 +347,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
     };
     let BboxRenderOutput::Bytes(npy1, _) = render_bbox_with_geom(
         &ctx,
+        &Default::default(),
         &cogs,
         &req_npy_mask,
         identity_resolved(4, 4, CrsModel::Geographic),
@@ -366,6 +369,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
     };
     let BboxRenderOutput::Bytes(rgba, receipt_rgba) = render_bbox_with_geom(
         &ctx,
+        &Default::default(),
         &cogs,
         &req_rgba,
         identity_resolved(4, 4, CrsModel::Geographic),
@@ -393,6 +397,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
     };
     let err = render_bbox_with_geom(
         &ctx,
+        &Default::default(),
         &cogs,
         &bad_req,
         identity_resolved(4, 4, CrsModel::Geographic),
@@ -438,6 +443,7 @@ async fn render_bbox_with_geom_zero_band_expr_skips_tile_fetch() {
     };
     let BboxRenderOutput::Bytes(bytes, _) = render_bbox_with_geom(
         &ctx,
+        &Default::default(),
         &[cog],
         &req,
         identity_resolved(4, 4, CrsModel::Geographic),
@@ -501,6 +507,7 @@ async fn render_bbox_with_geom_multi_cog_rgb_raw_and_rgba() {
     };
     let BboxRenderOutput::Bytes(raw, _) = render_bbox_with_geom(
         &ctx,
+        &Default::default(),
         &cogs,
         &req_f32,
         identity_resolved(4, 4, CrsModel::Geographic),
@@ -524,6 +531,7 @@ async fn render_bbox_with_geom_multi_cog_rgb_raw_and_rgba() {
     };
     let BboxRenderOutput::Bytes(rgba, _) = render_bbox_with_geom(
         &ctx,
+        &Default::default(),
         &cogs,
         &req_rgba,
         identity_resolved(4, 4, CrsModel::Geographic),
@@ -584,6 +592,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
     };
     let BboxRenderOutput::Bytes(b1, _) = render_bbox_with_geom(
         &ctx,
+        &Default::default(),
         &[cog_4326],
         &req_np_4326,
         identity_resolved(4, 4, CrsModel::Geographic),
@@ -605,6 +614,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
     };
     let BboxRenderOutput::Bytes(b2, _) = render_bbox_with_geom(
         &ctx,
+        &Default::default(),
         &[Arc::clone(&cog_3857)],
         &req_np_3857,
         identity_resolved(4, 4, CrsModel::Epsg3857),
@@ -624,6 +634,7 @@ async fn render_bbox_with_geom_native_preview_and_3857_ground_meters_scale() {
     };
     let BboxRenderOutput::Bytes(b3, _) = render_bbox_with_geom(
         &ctx,
+        &Default::default(),
         &[cog_3857],
         &req_3857,
         identity_resolved(4, 4, CrsModel::Epsg3857),

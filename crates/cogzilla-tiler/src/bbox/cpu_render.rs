@@ -1,5 +1,6 @@
 //! CPU rendering for RawF32/Npy and styled RGBA bbox outputs.
 
+use cogzilla_raster::work::{CancelProbe, WorkError};
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_kernel::{
     BandSource, ColorFormula, CustomColormap, OutputFormat, fast_db_from_power,
@@ -73,17 +74,19 @@ fn write_f32_plane(out: &mut BytesMut, plane: &[f32]) {
     }
 }
 
-fn write_band_f32(sampler: &BboxSampler<'_>, out: &mut BytesMut, b1: u16) {
+fn write_band_f32(probe: &CancelProbe, sampler: &BboxSampler<'_>, out: &mut BytesMut, b1: u16) -> Result<(), WorkError> {
+    probe.check()?;
     let refs = sampler.band_refs(b1);
     let src = sampler.make_src(&refs);
     if let Some(p) = sampler.plane_of(&src) {
         write_f32_plane(out, &p[..sampler.w * sampler.h]);
     } else {
         out.reserve(sampler.w * sampler.h * 4);
-        sampler.coord_map.for_each_uv(sampler.w, sampler.h, |_, u, v| {
+        sampler.coord_map.for_each_uv_checked(probe, sampler.w, sampler.h, |_, u, v| {
             out.put_slice(&sampler.sample(&src, u, v).to_le_bytes());
-        });
+        })?;
     }
+    Ok(())
 }
 
 fn inv_rgb(rescale_min: [f32; 3], rescale_max: [f32; 3]) -> [f32; 3] {
@@ -165,7 +168,8 @@ pub(super) fn render_cpu_raw_f32(
     sampler: &BboxSampler<'_>,
     bands: &RenderStyle,
     custom_lut: Option<&CustomColormap>,
-) -> Bytes {
+) -> Result<Bytes, WorkError> {
+    let probe = &sampler.probe;
     let npix = sampler.w * sampler.h;
     let mut out = BytesMut::with_capacity(npix * 4);
     match bands {
@@ -189,7 +193,7 @@ pub(super) fn render_cpu_raw_f32(
                 write_f32_plane(&mut out, &sampler.eval_dem_scalar_plane(src, *algorithm));
             }
         }),
-        RenderStyle::SingleBand { band_1based, .. } => write_band_f32(sampler, &mut out, *band_1based),
+        RenderStyle::SingleBand { band_1based, .. } => write_band_f32(probe, sampler, &mut out, *band_1based)?,
         RenderStyle::Terrain {
             band_1based,
             algorithm,
@@ -207,11 +211,13 @@ pub(super) fn render_cpu_raw_f32(
         }
         RenderStyle::ExprRgb { progs, .. } => {
             for prog in progs {
+                probe.check()?;
                 write_f32_plane(&mut out, &sampler.eval_expr_plane(prog));
             }
         }
         RenderStyle::ExprMulti { progs } => {
             for prog in progs {
+                probe.check()?;
                 write_f32_plane(&mut out, &sampler.eval_expr_plane(prog));
             }
         }
@@ -229,7 +235,7 @@ pub(super) fn render_cpu_raw_f32(
             let r2 = sampler.band_refs(bands_1based[2]);
             let (s0, s1, s2) = (sampler.make_src(&r0), sampler.make_src(&r1), sampler.make_src(&r2));
             let mut w3 = ThreePlaneWriter::new(&mut out, npix);
-            sampler.coord_map.for_each_uv(sampler.w, sampler.h, |_, u, v| {
+            sampler.coord_map.for_each_uv_checked(probe, sampler.w, sampler.h, |_, u, v| {
                 let (r, g, b) = (
                     sampler.sample(&s0, u, v),
                     sampler.sample(&s1, u, v),
@@ -245,17 +251,17 @@ pub(super) fn render_cpu_raw_f32(
                         params,
                     )
                 });
-            });
+            })?;
             w3.finish();
         }
         RenderStyle::Rgb { bands_1based, .. } => {
             for &b1 in bands_1based {
-                write_band_f32(sampler, &mut out, b1);
+                write_band_f32(probe, sampler, &mut out, b1)?;
             }
         }
         RenderStyle::MultiBand { bands_1based } => {
             for &b1 in bands_1based {
-                write_band_f32(sampler, &mut out, b1);
+                write_band_f32(probe, sampler, &mut out, b1)?;
             }
         }
         RenderStyle::SarRgb { bands_1based, .. } => {
@@ -263,11 +269,11 @@ pub(super) fn render_cpu_raw_f32(
             let r1 = sampler.band_refs(bands_1based[1]);
             let (s0, s1) = (sampler.make_src(&r0), sampler.make_src(&r1));
             let mut w3 = ThreePlaneWriter::new(&mut out, npix);
-            sampler.coord_map.for_each_uv(sampler.w, sampler.h, |_, u, v| {
+            sampler.coord_map.for_each_uv_checked(probe, sampler.w, sampler.h, |_, u, v| {
                 let vv = fast_db_from_power(sampler.sample(&s0, u, v));
                 let vh = fast_db_from_power(sampler.sample(&s1, u, v));
                 w3.push([vv, vh, vv - vh]);
-            });
+            })?;
             w3.finish();
         }
         RenderStyle::Speckle {
@@ -310,7 +316,7 @@ pub(super) fn render_cpu_raw_f32(
         }
         RenderStyle::Vector { .. } => {}
     }
-    out.freeze()
+    Ok(out.freeze())
 }
 
 pub(super) fn render_cpu_rgba(
@@ -321,7 +327,8 @@ pub(super) fn render_cpu_rgba(
     custom_lut: Option<&CustomColormap>,
     color_formula: Option<&ColorFormula>,
     continuous_alpha: Option<&[f32]>,
-) -> Bytes {
+) -> Result<Bytes, WorkError> {
+    let probe = &sampler.probe;
     let w = sampler.w;
     let h = sampler.h;
     let npix = w * h;
@@ -343,9 +350,9 @@ pub(super) fn render_cpu_rgba(
             if let Some(p) = sampler.plane_of(&src) {
                 colorizer.colorize_into(&mut rgba, &p[..npix]);
             } else {
-                sampler.coord_map.for_each_uv(w, h, |i, u, v| {
+                sampler.coord_map.for_each_uv_checked(probe, w, h, |i, u, v| {
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&colorizer.rgba(sampler.sample(&src, u, v)));
-                });
+                })?;
             }
             formula_applied = true;
         }
@@ -424,14 +431,14 @@ pub(super) fn render_cpu_rgba(
                     paint_px(o, r, g, b);
                 }
             } else {
-                sampler.coord_map.for_each_uv(w, h, |i, u, v| {
+                sampler.coord_map.for_each_uv_checked(probe, w, h, |i, u, v| {
                     paint_px(
                         &mut rgba[i * 4..i * 4 + 4],
                         sampler.sample(&s0, u, v),
                         sampler.sample(&s1, u, v),
                         sampler.sample(&s2, u, v),
                     );
-                });
+                })?;
             }
         }
         RenderStyle::SarRgb {
@@ -443,13 +450,13 @@ pub(super) fn render_cpu_rgba(
             let r1 = sampler.band_refs(bands_1based[1]);
             let (s0, s1) = (sampler.make_src(&r0), sampler.make_src(&r1));
             let inv = inv_rgb(*rescale_min, *rescale_max);
-            sampler.coord_map.for_each_uv(w, h, |i, u, v| {
+            sampler.coord_map.for_each_uv_checked(probe, w, h, |i, u, v| {
                 let vv = fast_db_from_power(sampler.sample(&s0, u, v));
                 let vh = fast_db_from_power(sampler.sample(&s1, u, v));
                 if !vv.is_nan() && !vh.is_nan() {
                     write_rgb_px(&mut rgba[i * 4..i * 4 + 4], [vv, vh, vv - vh], *rescale_min, inv);
                 }
-            });
+            })?;
         }
         RenderStyle::ExprVm { prog, rescale, colormap } => {
             let plane = sampler.eval_expr_plane(prog);
@@ -491,7 +498,7 @@ pub(super) fn render_cpu_rgba(
             let r2 = sampler.band_refs(bands_1based[2]);
             let (s0, s1, s2) = (sampler.make_src(&r0), sampler.make_src(&r1), sampler.make_src(&r2));
             let fill = [s0.nodata_fill(), s1.nodata_fill(), s2.nodata_fill()];
-            sampler.coord_map.for_each_uv(w, h, |i, u, v| {
+            sampler.coord_map.for_each_uv_checked(probe, w, h, |i, u, v| {
                 let (r, g, b) = (
                     sampler.sample(&s0, u, v),
                     sampler.sample(&s1, u, v),
@@ -506,7 +513,7 @@ pub(super) fn render_cpu_rgba(
                     );
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&[ru, gu, bu, 255]);
                 }
-            });
+            })?;
         }
         RenderStyle::Pansharpen {
             bands_1based,
@@ -584,7 +591,8 @@ pub(super) fn render_cpu_rgba(
         cogzilla_kernel::apply_continuous_alpha_to_rgba(&mut rgba, alpha);
     }
 
-    encode_rgba_output(w, h, &rgba, format, return_mask)
+    probe.check()?;
+    Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
 }
 
 #[cfg(test)]

@@ -128,6 +128,7 @@ pub(super) struct BboxResolvedRender {
 
 pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     engine: &TilerContext<S>,
+    admission: &super::core::BboxAdmission,
     cogs: &[Arc<OpenedCog>],
     req: &BboxRenderRequest<'_>,
     resolved: BboxResolvedRender,
@@ -360,8 +361,9 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     }).flatten();
 
     macro_rules! build_sampler {
-        ($planar:expr, $scale:expr, $unscale:expr, $coord:expr, $tiles:expr $(,)?) => {
+        ($probe:expr, $planar:expr, $scale:expr, $unscale:expr, $coord:expr, $tiles:expr $(,)?) => {
             BboxSampler::new(BboxSamplerParams {
+                probe: $probe,
                 w,
                 h,
                 ifd_width,
@@ -393,7 +395,12 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             })
         };
     }
-    let render_cpu = move |coord_map: BboxCoordMap,
+    let adjusted_style = match visual_style(bands, cogs, format, custom_lut.is_some()) {
+        std::borrow::Cow::Owned(style) => Some(style),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    let render_cpu = move |probe: &cogzilla_raster::work::CancelProbe,
+                           coord_map: BboxCoordMap,
                            cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
                            bands: &RenderStyle,
                            custom_lut: Option<&CustomColormap>,
@@ -405,6 +412,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             && (bands.needs_source_unscale(format)
                 || custom_lut.is_some_and(CustomColormap::uses_direct_lookup));
         let sampler = build_sampler!(
+            probe.clone(),
             &planar_bands,
             &band_scale_offsets,
             apply_source_unscale,
@@ -484,7 +492,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 }
                 gpu_decision = dispatcher.fallback_decision();
             }
-            let raw = render_cpu_raw_f32(&sampler, bands, custom_lut);
+            let raw = render_cpu_raw_f32(&sampler, bands, custom_lut)?;
             return Ok(BboxRenderOutput::Bytes(
                 encode_f32_float_sink(
                     raw,
@@ -499,7 +507,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             ));
         }
 
-        let visual_bands = visual_style(bands, cogs, format, custom_lut.is_some());
+        let visual_bands = adjusted_style.as_ref().unwrap_or(bands);
 
         if !prior_gpu_declined
             && continuous_alpha.is_none()
@@ -527,7 +535,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 color_formula,
                 attempted: std::cell::Cell::new(false),
             };
-            if let Some(bytes) = dispatcher.try_rgba(&visual_bands) {
+            if let Some(bytes) = dispatcher.try_rgba(visual_bands) {
                 stats
                     .gpu_dispatches
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -539,13 +547,13 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         Ok(BboxRenderOutput::Bytes(
             render_cpu_rgba(
                 &sampler,
-                &visual_bands,
+                visual_bands,
                 format,
                 return_mask,
                 custom_lut,
                 color_formula,
                 continuous_alpha.as_deref(),
-            ),
+            )?,
             ExecutionReceipt::fused_cpu(gpu_decision),
         ))
     };
@@ -598,14 +606,15 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 Done(Result<BboxRenderOutput, TilerError>),
             }
 
-            let phase1 = engine
-                .run_heavy_cpu(move || {
+            let phase1 = admission
+                .run(engine, move |probe| {
                     let apply_source_unscale = unscale
                         && (bands_p1.needs_source_unscale(format)
                             || lut_p1.as_ref().is_some_and(CustomColormap::uses_direct_lookup));
                     let continuous_alpha;
                     let (prepared_opt, prepare_declined) = {
                         let sampler = build_sampler!(
+                            probe.clone(),
                             &planar_bands_p1,
                             &band_scale_offsets_p1,
                             apply_source_unscale,
@@ -646,15 +655,16 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                         }
                     };
                     if let Some(prepared) = prepared_opt {
-                        BulkGpuPhase1::AwaitGpu(Box::new(BulkGpuAwaitState {
+                        Ok(BulkGpuPhase1::AwaitGpu(Box::new(BulkGpuAwaitState {
                             prepared,
                             is_float: is_float_format,
                             coord_map,
                             cog_tiles,
                             continuous_alpha,
-                        }))
+                        })))
                     } else {
-                        BulkGpuPhase1::Done(render_cpu(
+                        Ok(BulkGpuPhase1::Done(render_cpu(
+                            probe,
                             coord_map,
                             cog_tiles,
                             &bands_p1,
@@ -662,10 +672,10 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                             cf_p1.as_ref(),
                             None,
                             prepare_declined,
-                        ))
+                        )))
                     }
                 })
-                .await;
+                .await?;
 
             match phase1 {
                 BulkGpuPhase1::Done(res) => return res,
@@ -685,8 +695,8 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     let completed = gpu.await_prepared_bbox_job(prepared, direct_npy_mask).await;
                     // Phase 3: reacquire heavy_lane + cpu_render permits for encoding or CPU fallback.
                     let working_mem_p3 = Arc::clone(&engine.working_mem);
-                    return engine
-                        .run_heavy_cpu(move || {
+                    return admission
+                        .run(engine, move |probe| {
                             if let Some(completed) = completed {
                                 stats
                                     .gpu_dispatches
@@ -717,6 +727,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                         .as_ref()
                                         .is_some_and(CustomColormap::uses_direct_lookup));
                             let sampler = build_sampler!(
+                                probe.clone(),
                                 &planar_bands_async,
                                 &band_scale_offsets_async,
                                 apply_source_unscale,
@@ -728,7 +739,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                     &sampler,
                                     &bands_owned,
                                     lut_owned.as_ref(),
-                                );
+                                )?;
                                 Ok(BboxRenderOutput::Bytes(
                                     encode_f32_float_sink(
                                         raw,
@@ -751,7 +762,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                         lut_owned.as_ref(),
                                         cf_owned.as_ref(),
                                         continuous_alpha.as_deref(),
-                                    ),
+                                    )?,
                                     ExecutionReceipt::fused_cpu(GpuDecision::Declined),
                                 ))
                             }
@@ -761,9 +772,10 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             }
         }
 
-        engine
-            .run_heavy_cpu(move || {
+        admission
+            .run(engine, move |probe| {
                 render_cpu(
+                    probe,
                     coord_map,
                     cog_tiles,
                     &bands_owned,
@@ -776,6 +788,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             .await
     } else {
         render_cpu(
+            &crate::work::current_cancel_probe(),
             coord_map,
             cog_tiles,
             bands,

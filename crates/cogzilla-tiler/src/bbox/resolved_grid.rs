@@ -128,6 +128,7 @@ pub(super) async fn resolve_grid_with_ortho<S: CogBlockStore>(
     }
     let geom = build_bbox_grid_geom(
         engine,
+        &Default::default(),
         primary,
         BboxGridGeomParams {
             crs: &crs,

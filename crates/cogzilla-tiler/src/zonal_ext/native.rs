@@ -252,6 +252,7 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
     });
     let fetched = try_join_all(fetch_futs).await?;
 
+    let probe = crate::work::current_cancel_probe();
     let band_bufs: Vec<(u16, Vec<f32>)> = stitch_parallel(&fetched, win.n_px, &|_, (b1, slot, tiles)| {
         let asset_cog = &cogs[*slot];
         let asset_ifd = &asset_cog.index.ifds[ifd_idx];
@@ -259,11 +260,16 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
         let in_block =
             if slot_bands.is_none() || matches!(asset_ifd.planar_config, PlanarConfig::Planar) { 0 } else { b0 };
         let px = win.stitch_tiles(
-            tiles, in_block, asset_ifd.tile_width as usize, asset_ifd.tile_height as usize,
-            nodata_override.or_else(|| asset_cog.index.nodata_f64.or_else(|| asset_cog.index.nodata.map(f64::from))), scale_offset(asset_cog, b0, unscale),
-        );
-        (*b1, px)
-    });
+            &probe, tiles, crate::zonal_native::StitchTileSpec {
+                band_in_tile: in_block,
+                tile_w: asset_ifd.tile_width as usize,
+                tile_h: asset_ifd.tile_height as usize,
+                eff_nodata: nodata_override.or_else(|| asset_cog.index.nodata_f64.or_else(|| asset_cog.index.nodata.map(f64::from))),
+                scale_off: scale_offset(asset_cog, b0, unscale),
+            },
+        )?;
+        Ok::<_, cogzilla_raster::WorkError>((*b1, px))
+    }).into_iter().collect::<Result<_, _>>()?;
     drop(fetched);
     // Shrink lease now that decoded source tiles are dropped; keep planes + eval + reducer
     // bound to the CPU worker job via `Admitted<J>` until evaluation completes (#1904).
@@ -549,6 +555,7 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
             };
             let dst_plane = &mut scene_buf[plane_i * win.n_px..(plane_i + 1) * win.n_px];
             win.stitch_tiles_into(
+                &crate::work::current_cancel_probe(),
                 slice,
                 crate::zonal_native::StitchTileSpec {
                     band_in_tile,
@@ -558,7 +565,7 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
                     scale_off: scale_offset(asset_cog, b0, unscale),
                 },
                 dst_plane,
-            );
+            )?;
         }
         let Some(FoldStep::Continue(open)) = fold_step.take() else {
             break;

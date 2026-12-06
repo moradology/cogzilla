@@ -349,7 +349,9 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     let (mut row_r, mut row_g, mut row_b) = (vec![0.0f32; w], vec![0.0f32; w], vec![0.0f32; w]);
     let (mut hpm_r, mut hpm_g, mut hpm_b) = (Vec::new(), Vec::new(), Vec::new());
 
+    let probe = crate::work::current_cancel_probe();
     for row0 in (0..h).step_by(strip_h) {
+        probe.check()?;
         let sh = (h - row0).min(strip_h);
         let strip_px = w * sh;
         let sub_ymax = eff_bbox[3] - (row0 as f64) * dly;

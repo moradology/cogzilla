@@ -13,6 +13,54 @@ use cogzilla_raster::{
 };
 use cogzilla_tiff::{IfdMeta, PlanarConfig};
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+/// Task-local request cancellation shared by native HTTP handlers and their workers.
+pub mod cancellation {
+    use super::Future;
+    use cogzilla_raster::work::{CancelProbe, CancelTrigger};
+
+    enum Scope {
+        Owner(CancelTrigger),
+        Worker(CancelProbe),
+    }
+
+    tokio::task_local! { static SCOPE: Scope; }
+
+    /// The enclosing request or worker probe, or an inert probe for standalone callers.
+    pub fn current_probe() -> CancelProbe {
+        SCOPE.try_with(|scope| match scope {
+            Scope::Owner(owner) => owner.probe(),
+            Scope::Worker(probe) => probe.clone(),
+        }).unwrap_or_default()
+    }
+
+    /// Cancel on future drop, returning the armed trigger on normal completion.
+    pub async fn request<F: Future>(f: F) -> (F::Output, CancelTrigger) {
+        let mut future = std::pin::pin!(SCOPE.scope(Scope::Owner(CancelTrigger::default()), f));
+        let value = future.as_mut().await;
+        let Some(Scope::Owner(owner)) = future.take_value() else {
+            unreachable!("request scope owns the trigger")
+        };
+        (value, owner)
+    }
+
+    /// Poll a streaming response under the same scope as its original handler.
+    pub fn with_probe<R>(probe: CancelProbe, f: impl FnOnce() -> R) -> R {
+        SCOPE.sync_scope(Scope::Worker(probe), f)
+    }
+
+    pub(super) async fn worker<F: Future>(probe: CancelProbe, f: F) -> F::Output {
+        SCOPE.scope(Scope::Worker(probe), f).await
+    }
+}
+
+pub(crate) fn current_cancel_probe() -> cogzilla_raster::work::CancelProbe {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    { cancellation::current_probe() }
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    { Default::default() }
+}
+
 /// A job payload `J` paired with the [`WorkingMemoryLease`] that admitted it.
 #[derive(Debug)]
 pub(crate) struct Admitted<J> {
@@ -145,6 +193,7 @@ where
     if n > 1 && concurrency > 1 {
         const MAX_BUSY_RETRIES: u8 = 2;
         let run = Arc::new(run);
+        let probe = cancellation::current_probe();
         let mut slots: Vec<Option<T>> = std::iter::repeat_with(|| None).take(n).collect();
         let mut pending: std::collections::VecDeque<(usize, u8)> = (0..n).map(|i| (i, 0)).collect();
         let mut cap = concurrency.min(n);
@@ -155,7 +204,7 @@ where
                 && let Some((i, retries)) = pending.pop_front()
             {
                 let run = Arc::clone(&run);
-                set.spawn(async move { (i, retries, run(i).await) });
+                set.spawn(cancellation::worker(probe.clone(), async move { (i, retries, run(i).await) }));
             }
             let Some(joined) = set.join_next().await else {
                 break;
@@ -177,7 +226,7 @@ where
         deferred.sort_unstable();
         for i in deferred {
             let run = Arc::clone(&run);
-            set.spawn(async move { (i, 0, run(i).await) });
+            set.spawn(cancellation::worker(probe.clone(), async move { (i, 0, run(i).await) }));
             if let Some(joined) = set.join_next().await {
                 slots[i] = Some(joined.map_err(|e| on_join_err(e.to_string()))?.2?);
             }

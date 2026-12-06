@@ -21,9 +21,23 @@ pub async fn handle_bytes_request(
         Box<dyn std::future::Future<Output = Result<Resp, Infallible>> + Send>,
     > = Box::pin(handle_request(engine, Request::from_parts(parts, Full::new(body))));
     let Ok(resp) = fut.await;
+    collect_response(resp).await
+}
+
+async fn collect_response(resp: Resp) -> Response<Bytes> {
     let (rparts, rbody) = resp.into_parts();
-    let bytes = rbody.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
-    Response::from_parts(rparts, bytes)
+    match rbody.collect().await {
+        Ok(body) => Response::from_parts(rparts, body.to_bytes()),
+        Err(err) => {
+            tracing::warn!(%err, "response stream failed");
+            let mut response = Response::new(Bytes::from_static(b"response stream failed"));
+            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            if let Some(id) = rparts.headers.get(&X_REQUEST_ID) {
+                response.headers_mut().insert(X_REQUEST_ID, id.clone());
+            }
+            response
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,11 +155,14 @@ async fn compress_body(
         // Gate large-body compression through `heavy_cpu_sem` (moving the owned AIMD permit,
         // bulk-compression slot, and working-memory lease into `spawn_blocking`) so cancelled
         // HTTP requests cannot release permits or memory credit while compression is still running.
+        let probe = cogzilla_tiler::cancellation::current_probe();
         store
             .run_heavy_cpu(move || {
                 let _permit = permit;
                 let _large_comp_permit = large_comp_permit;
+                probe.check().ok()?;
                 let res = compress_body_sync(&raw, enc);
+                probe.check().ok()?;
                 res.map(|(buf, name)| {
                     let b = match lease {
                         Some(l) => cogzilla_tiler::attach_lease_to_bytes(Bytes::from(buf), l),
@@ -240,6 +257,27 @@ fn log_request(req_id: &HeaderValue, method: &Method, path: &str, status: Status
 }
 
 pub async fn handle_request<B>(
+    engine: Arc<TileEngine>,
+    req: Request<B>,
+) -> Result<Resp, Infallible>
+where
+    B: hyper::body::Body,
+    B::Error: std::fmt::Display,
+{
+    let (result, guard) = cogzilla_tiler::cancellation::request(
+        handle_admitted_request(engine, req)
+    ).await;
+    let mut resp = result?;
+    let failed = resp.status().is_client_error() || resp.status().is_server_error();
+    match resp.body_mut() {
+        RespBody::Stream(body) => body.cancel = Some(guard),
+        RespBody::Full(_) if failed => drop(guard),
+        RespBody::Full(_) => guard.disarm(),
+    }
+    Ok(resp)
+}
+
+async fn handle_admitted_request<B>(
     engine: Arc<TileEngine>,
     mut req: Request<B>,
 ) -> Result<Resp, Infallible>
@@ -367,7 +405,9 @@ where
         && resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|ct| ct.starts_with("application/json"))
     {
         let (mut parts, body) = resp.into_parts();
-        let raw = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+        let RespBody::Full(body) = body else { unreachable!("checked full body") };
+        let Ok(collected) = body.collect().await;
+        let raw = collected.to_bytes();
         resp = match serde_json::from_slice::<serde_json::Value>(&raw) {
             Ok(doc) => {
                 parts.headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
@@ -450,7 +490,9 @@ where
             && !resp.headers().contains_key(hyper::header::CONTENT_ENCODING)
         {
             let (mut parts, body) = resp.into_parts();
-            let raw = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+            let RespBody::Full(body) = body else { unreachable!("checked full body") };
+            let Ok(collected) = body.collect().await;
+            let raw = collected.to_bytes();
             let already_compressed_tiff = is_tiff && cogzilla_tiler::deps::tiff::geotiff::is_geotiff_compressed(&raw);
             let max_comp = max_compress_body_bytes();
             let within_comp_cap = is_text_like || max_comp == 0 || raw.len() <= max_comp;

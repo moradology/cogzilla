@@ -329,6 +329,8 @@ pub use crate::cog::TileRequest;
 pub use crate::cog_reader::CogReader;
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 pub use crate::context::{BoundedValidatedCache, CatalogCaches};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use crate::work::cancellation;
 pub use crate::context::{TilerContext, WORKING_MEM_RESERVE_THRESHOLD, attach_lease_to_bytes};
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]

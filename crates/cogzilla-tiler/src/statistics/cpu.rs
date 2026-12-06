@@ -196,10 +196,16 @@ impl StatsTileSampler<'_> {
     }
 }
 
-pub(super) fn compute_statistics_cpu(
+#[cfg(test)]
+fn compute_statistics_cpu(p: &CpuStatsParams<'_>, fetched: StatsTiles) -> serde_json::Value {
+    compute_statistics_checked(p, fetched, &Default::default()).unwrap()
+}
+
+pub(super) fn compute_statistics_checked(
     p: &CpuStatsParams<'_>,
     fetched: StatsTiles,
-) -> serde_json::Value {
+    probe: &cogzilla_raster::work::CancelProbe,
+) -> Result<serde_json::Value, crate::TilerError> {
     let CpuStatsParams {
         cog,
         ifd_idx,
@@ -263,7 +269,7 @@ pub(super) fn compute_statistics_cpu(
     if let Some(ref exprs) = opts.expressions
         && !exprs.is_empty()
     {
-        return compute_expression_statistics_cpu(
+        return Ok(compute_expression_statistics_cpu(
             &ExprStatsParams {
                 cog,
                 ifd_idx,
@@ -281,7 +287,7 @@ pub(super) fn compute_statistics_cpu(
                 gpu,
             },
             fetched,
-        );
+        ));
     }
 
     let alpha_idx = cogzilla_codec::alpha_channel_index(count, &ifd.extra_samples);
@@ -364,7 +370,7 @@ pub(super) fn compute_statistics_cpu(
                     let dtype = HistDtype::for_sample_type(ifd.sample_type, unscale);
                     Some((bname.clone(), gpu_band_stats_to_json(&gs, total_pixels, &bname, opts, dtype, None)?))
                 }) {
-                    return gpu_val;
+                    return Ok(gpu_val);
                 }
             }
         }
@@ -398,6 +404,7 @@ pub(super) fn compute_statistics_cpu(
                 tile_masks: tile_masks.as_deref(),
             };
             for (ti, tile_opt) in tiles.iter().enumerate() {
+                probe.check()?;
                 let Some(tile) = tile_opt else { continue };
                 for b in 0..count.min(tile.bands.len()) {
                     sampler.push_band_tile(&mut per_band[b], &tile.bands[b], ti, band_transform(b));
@@ -419,6 +426,7 @@ pub(super) fn compute_statistics_cpu(
             for (b, tiles) in band_tiles.iter().enumerate() {
                 let transform = band_transform(b);
                 for (ti, tile_opt) in tiles.iter().enumerate() {
+                    probe.check()?;
                     if let Some(tile) = tile_opt {
                         sampler.push_band_tile(&mut per_band[b], &tile.bands[0], ti, transform);
                     }
@@ -435,6 +443,7 @@ pub(super) fn compute_statistics_cpu(
 
     let mut out = serde_json::Map::new();
     for (b, acc) in per_band.into_iter().enumerate() {
+        probe.check()?;
         if !is_selected_band(b) {
             continue;
         }
@@ -461,7 +470,7 @@ pub(super) fn compute_statistics_cpu(
         out.insert(bname, val);
     }
 
-    serde_json::Value::Object(out)
+    Ok(serde_json::Value::Object(out))
 }
 
 #[cfg(test)]

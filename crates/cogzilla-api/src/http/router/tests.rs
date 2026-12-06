@@ -697,3 +697,37 @@ async fn handle_request_control_plane_routes_omit_default_cache_control_and_norm
     assert_eq!(with_slash.status(), StatusCode::OK);
     assert_eq!(no_slash.body(), with_slash.body());
 }
+
+#[tokio::test]
+async fn stream_guard_distinguishes_eof_error_and_drop() {
+    use crate::http::StreamBody;
+    use cogzilla_tiler::deps::raster::work::CancelTrigger;
+    let stream = |items| {
+        let guard = CancelTrigger::default();
+        let probe = guard.probe();
+        let mut body = StreamBody::new(futures_util::stream::iter(items));
+        body.cancel = Some(guard);
+        (RespBody::Stream(body), probe)
+    };
+    let chunk = || Ok(Bytes::from_static(b"first"));
+    let (body, probe) = stream(vec![chunk()]);
+    assert_eq!(body.collect().await.unwrap().to_bytes(), "first");
+    probe.check().unwrap();
+
+    let (mut body, probe) = stream(vec![chunk(), chunk()]);
+    body.frame().await.unwrap().unwrap();
+    drop(body);
+    assert_eq!(probe.check(), Err(cogzilla_tiler::WorkError::Cancelled));
+
+    let failed = || stream(vec![chunk(), Err(std::io::Error::other("producer failed"))]);
+    let (mut body, probe) = failed();
+    body.frame().await.unwrap().unwrap();
+    assert!(body.frame().await.unwrap().is_err());
+    assert_eq!(probe.check(), Err(cogzilla_tiler::WorkError::Cancelled));
+    assert!(body.frame().await.is_none());
+
+    let (body, probe) = failed();
+    let response = collect_response(Response::new(body)).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(probe.check(), Err(cogzilla_tiler::WorkError::Cancelled));
+}

@@ -32,7 +32,7 @@ use crate::work::{
     ifd_decoded_blocks_bytes,
 };
 
-use self::cpu::{CpuStatsParams, compute_statistics_cpu};
+use self::cpu::{CpuStatsParams, compute_statistics_checked};
 use self::resampled::{ResampledStatsParams, compute_resampled_statistics};
 use self::tiles::StatsTiles;
 
@@ -806,10 +806,10 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         let pm_owned = poly_mask.cloned();
         let opts_owned = opts.clone();
         let gpu_owned = engine.gpu.clone();
-        let val = engine
-            .run_heavy_cpu(move || {
+        engine
+            .run_heavy_cpu_owned(move |probe| {
                 let (tiles, _stats_lease) = fetched.into_parts();
-                compute_statistics_cpu(
+                compute_statistics_checked(
                     &CpuStatsParams {
                         cog: &cog_owned,
                         ifd_idx,
@@ -822,13 +822,13 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                         gpu: gpu_owned.as_deref(),
                     },
                     tiles,
+                    probe,
                 )
             })
-            .await;
-        Ok(val)
+            .await
     } else {
         let (tiles, _stats_lease) = fetched.into_parts();
-        Ok(compute_statistics_cpu(
+        compute_statistics_checked(
             &CpuStatsParams {
                 cog,
                 ifd_idx,
@@ -841,7 +841,8 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 gpu: engine.gpu.as_deref(),
             },
             tiles,
-        ))
+            &crate::work::current_cancel_probe(),
+        )
     }
 }
 

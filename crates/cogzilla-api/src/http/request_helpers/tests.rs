@@ -445,3 +445,32 @@ async fn feature_collection_adapts_parallelism_on_working_mem_busy_and_sheds_whe
     .unwrap_err();
     assert!(matches!(err, EngineError::Work(WorkError::Busy { .. })));
 }
+
+#[tokio::test]
+async fn dropping_feature_collection_request_aborts_workers_and_signals_their_probes() {
+    let (entered, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let request = tokio::spawn(cogzilla_tiler::cancellation::request(async move {
+        let mut fc = serde_json::json!({
+            "features": [
+                unit_square_feature(serde_json::json!(1), 1.0),
+                unit_square_feature(serde_json::json!(2), 2.0)
+            ]
+        });
+        run_feature_collection_stats(&mut fc, None, move |_, _| {
+            let entered = entered.clone();
+            async move {
+                let (exited, exit) = tokio::sync::oneshot::channel::<()>();
+                entered.send((cogzilla_tiler::cancellation::current_probe(), exit)).unwrap();
+                let _on_drop = exited;
+                std::future::pending::<Result<(serde_json::Value, ()), EngineError>>().await
+            }
+        }).await
+    }));
+    let workers = [started.recv().await.unwrap(), started.recv().await.unwrap()];
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    for (probe, exit) in workers {
+        assert!(exit.await.is_err());
+        assert_eq!(probe.check(), Err(cogzilla_tiler::WorkError::Cancelled));
+    }
+}

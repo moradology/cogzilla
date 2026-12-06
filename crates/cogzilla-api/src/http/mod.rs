@@ -57,9 +57,8 @@ fn build_git_sha() -> Option<String> {
 
 /// Streaming response body wrapper holding an optional AIMD admission permit until completion.
 pub struct StreamBody {
-    stream: std::pin::Pin<
-        Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>,
-    >,
+    cancel: Option<cogzilla_tiler::deps::raster::work::CancelTrigger>,
+    stream: Option<futures_util::stream::BoxStream<'static, Result<Bytes, std::io::Error>>>,
     permit: Option<crate::aimd::OwnedAimdPermit>,
     ignore_rtt: bool,
 }
@@ -79,7 +78,8 @@ impl StreamBody {
         S: futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     {
         Self {
-            stream: Box::pin(stream),
+            cancel: None,
+            stream: Some(Box::pin(stream)),
             permit: None,
             ignore_rtt: false,
         }
@@ -142,29 +142,40 @@ impl hyper::body::Body for RespBody {
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             },
-            Self::Stream(sb) => match sb.stream.as_mut().poll_next(cx) {
-                Poll::Ready(Some(Ok(chunk))) => {
-                    Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
-                }
-                Poll::Ready(Some(Err(err))) => {
-                    drop(sb.permit.take());
-                    Poll::Ready(Some(Err(err)))
-                }
-                Poll::Ready(None) => {
-                    if let Some(permit) = sb.permit.take() {
-                        permit.finish_stream();
+            Self::Stream(sb) => {
+                let Some(stream) = sb.stream.as_mut() else { return Poll::Ready(None) };
+                let frame = match &sb.cancel {
+                    Some(guard) => cogzilla_tiler::cancellation::with_probe(guard.probe(), || stream.as_mut().poll_next(cx)),
+                    None => stream.as_mut().poll_next(cx),
+                };
+                match frame {
+                    Poll::Ready(Some(Ok(chunk))) => {
+                        Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
                     }
-                    Poll::Ready(None)
+                    Poll::Ready(Some(Err(err))) => {
+                        drop(sb.cancel.take());
+                        sb.stream = None;
+                        drop(sb.permit.take());
+                        Poll::Ready(Some(Err(err)))
+                    }
+                    Poll::Ready(None) => {
+                        if let Some(guard) = sb.cancel.take() { guard.disarm(); }
+                        sb.stream = None;
+                        if let Some(permit) = sb.permit.take() {
+                            permit.finish_stream();
+                        }
+                        Poll::Ready(None)
+                    }
+                    Poll::Pending => Poll::Pending,
                 }
-                Poll::Pending => Poll::Pending,
-            },
+            }
         }
     }
 
     fn is_end_stream(&self) -> bool {
         match self {
             Self::Full(full) => full.is_end_stream(),
-            Self::Stream(_) => false,
+            Self::Stream(sb) => sb.stream.is_none(),
         }
     }
 

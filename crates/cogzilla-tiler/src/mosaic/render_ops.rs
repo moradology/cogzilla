@@ -791,10 +791,18 @@ where
         }
     };
 
+    let _mosaic_bulk_permit = if n_px > crate::context::BULK_EXPORT_PIXEL_THRESHOLD as usize {
+        Some(tiler.try_acquire_bulk_export_permit(0)?)
+    } else {
+        None
+    };
+
     {
         let mut in_flight = OrderedLoads::new((0..scenes.len()).map(make_scene_fut));
 
-        while let Some(res) = in_flight.next(super::MOSAIC_SCENES_AHEAD).await {
+        while let Some(res) =
+            TilerContext::<S>::scope_bulk_export(in_flight.next(super::MOSAIC_SCENES_AHEAD)).await
+        {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             tokio::task::consume_budget().await;
             let ScenePipelineOutcome {

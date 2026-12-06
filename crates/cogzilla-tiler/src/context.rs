@@ -1036,6 +1036,40 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
     }
 
+    /// Run owned heavy work with admission permits held by the worker until it exits.
+    pub async fn run_heavy_cpu_owned<R: cogzilla_io::MaybeSend + 'static>(
+        &self,
+        f: impl FnOnce(&cogzilla_raster::work::CancelProbe) -> Result<R, TilerError> + cogzilla_io::MaybeSend + 'static,
+    ) -> Result<R, TilerError> {
+        let probe = crate::work::current_cancel_probe();
+        probe.check()?;
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            let heavy = self.heavy_lane_sem.clone().acquire_owned().await
+                .map_err(|err| IoError::Fs(std::io::Error::other(err)))?;
+            let cpu = self.cpu_render_sem.clone().acquire_owned().await
+                .map_err(|err| IoError::Fs(std::io::Error::other(err)))?;
+            let job = move || {
+                let _permits = (heavy, cpu);
+                probe.check()?;
+                let result = f(&probe)?;
+                probe.check()?;
+                Ok(result)
+            };
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return job();
+            };
+            runtime.spawn_blocking(job).await.map_err(|err| {
+                if err.is_panic() {
+                    std::panic::resume_unwind(err.into_panic());
+                }
+                IoError::Fs(std::io::Error::other(err))
+            })?
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        { f(&probe) }
+    }
+
     /// Returns the active GPU backend when the `gpu` feature is enabled and hardware initialized,
     /// or `None` on CPU-only builds / hosts without a usable GPU.
     #[inline]

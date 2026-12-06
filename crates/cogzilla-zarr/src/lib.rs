@@ -333,6 +333,7 @@ impl ZarrError {
             Self::OutOfBounds { .. } | Self::SelOutOfRange { .. } => ZarrErrorKind::OutOfBounds,
             Self::Forbidden(_) | Self::UpstreamRefused { .. } => ZarrErrorKind::Forbidden,
             Self::UpstreamTimeout { .. } => ZarrErrorKind::Timeout,
+            Self::Work(cogzilla_raster::WorkError::Cancelled) => ZarrErrorKind::Cancelled,
             Self::CapExceeded { .. } | Self::ChunkTooLarge { .. } | Self::Work(_) => {
                 ZarrErrorKind::LimitExceeded
             }

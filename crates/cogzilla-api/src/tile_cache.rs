@@ -844,6 +844,8 @@ impl TileCache {
                 }
                 Ok(tile)
             }
+            // Dropping the unpublished guard lets a live subscriber become the owner.
+            Err(e) if e.kind() == cogzilla_tiler::ErrorKind::Cancelled => Err(e),
             Err(e) => {
                 if let Some((guard, _)) = singleflight {
                     let shared = Arc::new(e);

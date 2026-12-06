@@ -304,6 +304,7 @@ pub(super) fn json_error_resp(status: StatusCode, msg: &str) -> Resp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HttpErrorClass {
+    ClientClosed,
     ClientFault,
     PayloadTooLarge,
     Forbidden,
@@ -318,6 +319,7 @@ impl HttpErrorClass {
     pub(crate) fn from_kind(kind: cogzilla_tiler::ErrorKind) -> Self {
         use cogzilla_tiler::ErrorKind;
         match kind {
+            ErrorKind::Cancelled => Self::ClientClosed,
             ErrorKind::InvalidInput | ErrorKind::Corrupt => Self::ClientFault,
             ErrorKind::NotFound | ErrorKind::OutOfBounds => Self::NotFound,
             ErrorKind::Forbidden => Self::Forbidden,
@@ -331,6 +333,10 @@ impl HttpErrorClass {
 
     pub(crate) const fn status(self) -> StatusCode {
         match self {
+            Self::ClientClosed => match StatusCode::from_u16(499) {
+                Ok(status) => status,
+                Err(_) => unreachable!(),
+            },
             Self::ClientFault => StatusCode::BAD_REQUEST,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::Forbidden => StatusCode::FORBIDDEN,
@@ -388,6 +394,9 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
         }
         EngineError::RequestTimeout(msg) => json_error_full_resp(StatusCode::REQUEST_TIMEOUT, msg),
         EngineError::Work(work_err) => match work_err {
+            cogzilla_tiler::WorkError::Cancelled => {
+                json_error_full_resp(HttpErrorClass::ClientClosed.status(), &work_err.to_string())
+            }
             cogzilla_tiler::deps::raster::WorkError::TooLarge { .. } => {
                 json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, &work_err.to_string())
             }

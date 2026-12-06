@@ -64,6 +64,7 @@ fn default_params<'a>(
     cog_tiles: &'a [Vec<Option<Arc<DecodedTile>>>],
 ) -> BboxSamplerParams<'a> {
     BboxSamplerParams {
+        probe: Default::default(),
         w,
         h,
         ifd_width: ifd_w,

@@ -18,6 +18,31 @@ use super::geom::{BboxGridGeomParams, build_bbox_grid_geom};
 use super::grid::validate_multi_cog_grid;
 use super::render::{BboxRenderOutput, BboxResolvedRender, render_bbox_with_geom};
 
+type BboxReservation = (Option<crate::context::BulkExportPermit>, cogzilla_raster::WorkingMemoryLease);
+
+/// Shared only across large CPU stages. A preleased child must finish before
+/// returning control to the caller that owns its reservation.
+#[derive(Default)]
+pub(super) struct BboxAdmission(Option<Arc<BboxReservation>>);
+
+impl BboxAdmission {
+    pub(super) async fn run<S: CogBlockStore, R: cogzilla_io::MaybeSend + 'static>(
+        &self,
+        engine: &TilerContext<S>,
+        job: impl FnOnce(&cogzilla_raster::work::CancelProbe) -> Result<R, TilerError> + cogzilla_io::MaybeSend + 'static,
+    ) -> Result<R, TilerError> {
+        if let Some(admission) = self.0.clone() {
+            engine.run_heavy_cpu_owned(move |probe| {
+                let _admission = admission;
+                job(probe)
+            }).await
+        } else {
+            let probe = crate::work::current_cancel_probe();
+            engine.run_heavy_cpu(|| job(&probe)).await
+        }
+    }
+}
+
 /// Zero-overhead borrowed parameter bundle for bbox/preview renders.
 #[derive(Debug, Copy, Clone)]
 pub struct BboxRenderRequest<'a> {
@@ -328,7 +353,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     });
     // Early bounded bulk-export admission + working-memory reservation upfront before bulk tile
     // I/O and allocation (#1755, #1759).
-    let (_bulk_export_permit, _work_lease) = if reserve_working_mem {
+    let reservation = if reserve_working_mem {
         let use_exact_f64 = exact_f64_bands.is_some();
         let widen_to_f64 =
             !use_exact_f64 && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64);
@@ -440,8 +465,14 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             "multi-COG assets have heterogeneous grids; mixed-grid compositing requires multi-asset rendering".into(),
         ));
     }
+    let admission = if reserve_working_mem && (w * h >= 65_536 || poly_mask.is_some()) {
+        BboxAdmission(Some(Arc::new(reservation)))
+    } else {
+        BboxAdmission::default()
+    };
     let geom = build_bbox_grid_geom(
         engine,
+        &admission,
         primary,
         BboxGridGeomParams {
             crs: &crs,
@@ -466,6 +497,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     .await?;
     render_bbox_with_geom(
         engine,
+        &admission,
         cogs,
         &req,
         BboxResolvedRender {

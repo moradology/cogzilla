@@ -471,11 +471,13 @@ where
         .and_then(|v| v.as_array_mut())
         .ok_or_else(|| EngineError::BadRequest("FeatureCollection missing 'features' array".into()))?;
     check_feature_collection_len(features.len())?;
+    let probe = cogzilla_tiler::cancellation::current_probe();
     let n_feats = features.len();
     let parsed: Vec<_> = features
         .iter()
         .enumerate()
         .map(|(idx, feat)| {
+            probe.check()?;
             parse_feature_mask_or_null(feat, fc_crs)
                 .map(|(m, b)| (Arc::new(m), b))
                 .map_err(|e| wrap_feature_error(idx, feat, e))
@@ -489,6 +491,7 @@ where
             let (mask, bbox) = parsed[idx].clone();
             let (fut, tracker) = (compute(mask, bbox), tracker.clone());
             async move {
+                cogzilla_tiler::cancellation::current_probe().check().map_err(|e| (Some(idx), EngineError::Work(e)))?;
                 cogzilla_tiler::deps::io::maybe_scope_upstream_wait(tracker, fut)
                     .await
                     .map_err(|e| (Some(idx), e))
