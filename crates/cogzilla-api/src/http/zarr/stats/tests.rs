@@ -52,7 +52,7 @@ async fn handlers_reject_unsupported_algorithms_and_invalid_inputs_early() {
     assert!(matches!(err_pts, EngineError::BadRequest(ref msg) if msg.contains("POST /zarr/points")));
 
     // handle_post_profile rejects algorithm=...
-    let err_prof = handle_post_profile(&engine, &q_alg, "", Bytes::new()).await.unwrap_err();
+    let err_prof = handle_post_profile(&engine, &q_alg, Bytes::new()).await.unwrap_err();
     assert!(matches!(err_prof, EngineError::BadRequest(ref msg) if msg.contains("POST /zarr/profile")));
 
     // handle_post_feature rejects multiple bidx, invalid JSON, and unsupported coord_crs.
@@ -211,12 +211,12 @@ async fn handle_post_points_profile_and_feature_work_and_reject_temporal_reducer
         .to_string(),
     );
     let raw_q = format!("url={url}&variable=band&samples=4");
-    let resp_prof = handle_post_profile(&engine, &q, &raw_q, line_body).await.unwrap();
+    let resp_prof = handle_post_profile(&engine, &parse_zarr_q(&raw_q), line_body).await.unwrap();
     assert_eq!(resp_prof.status(), StatusCode::OK);
     let prof_doc: Value =
         serde_json::from_slice(&resp_prof.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
-    assert!(prof_doc.is_object());
+    assert_eq!(prof_doc["distances_m"].as_array().unwrap().len(), 4);
 
     // 3. POST /zarr/feature returns PNG with CORS + geo headers.
     let poly_body = Bytes::from(
@@ -245,7 +245,7 @@ async fn handle_post_points_profile_and_feature_work_and_reject_temporal_reducer
         .await
         .unwrap_err();
     assert!(err_pts_t.to_string().contains("temporal reducers are not supported"));
-    let err_prof_t = handle_post_profile(&engine, &q_temp, "", Bytes::from_static(b"{}"))
+    let err_prof_t = handle_post_profile(&engine, &q_temp, Bytes::from_static(b"{}"))
         .await
         .unwrap_err();
     assert!(err_prof_t.to_string().contains("temporal reducers are not supported"));

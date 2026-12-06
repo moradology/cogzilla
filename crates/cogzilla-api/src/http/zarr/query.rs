@@ -193,7 +193,14 @@ pub(super) fn resolve_zarr_band_selections(
     Ok(vec![("b1".to_string(), reader.selection.clone())])
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static RENDER_SPEC_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpec, ZarrError> {
+    #[cfg(test)]
+    RENDER_SPEC_BUILDS.set(RENDER_SPEC_BUILDS.get() + 1);
     q.validate_resample()?;
     let c = &q.common;
     if !c.buffer.is_finite() || c.buffer < 0.0 || c.buffer > 256.0 {

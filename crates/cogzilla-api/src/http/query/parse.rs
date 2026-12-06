@@ -206,84 +206,77 @@ enum AlgorithmParamsOutcome {
     Unreadable(String),
 }
 
-struct AlgParamsState {
-    remaining: usize,
-    outcome: Option<AlgorithmParamsOutcome>,
-}
-
 pub(super) fn parse_query_with_opts(q: Option<&str>, mut opts: ParseOpts<'_>) -> ParsedQuery {
     let mut pq = new_parsed_query();
     let Some(q) = q else { return pq };
-    let mut pq_errors: Vec<QueryParseError> = Vec::new();
-    let mut alg_params = AlgParamsState {
-        remaining: q
-            .split('&')
-            .filter(|s| !s.is_empty())
-            .filter(|pair| {
-                pair.split_once('=')
-                    .is_some_and(|(raw_k, _)| query_key(raw_k) == "algorithm_params")
-            })
-            .count(),
-        outcome: None,
-    };
+    let parts = q.split('&');
     #[cfg(feature = "pgstac")]
     if opts.normalize_numbers {
         let mut changed = false;
-        let mut kept: Vec<std::borrow::Cow<'_, str>> = Vec::new();
-        for raw_part in q.split('&') {
-            match super::dialect::normalize_pgstac_part(raw_part) {
-                None => {
-                    changed = true;
-                }
-                Some(effective) => {
-                    if matches!(effective, std::borrow::Cow::Owned(_)) {
-                        changed = true;
-                    }
-                    if !effective.is_empty() {
-                        parse_single_part(effective.as_ref(), &mut pq, &mut pq_errors, &mut opts, &mut alg_params);
-                    }
-                    kept.push(effective);
-                }
-            }
-        }
-        if changed && let Some(out) = opts.normalized_query_out.as_deref_mut() {
+        let kept: Vec<_> = parts.filter_map(|part| {
+            let effective = super::dialect::normalize_pgstac_part(part);
+            changed |= !matches!(effective, Some(std::borrow::Cow::Borrowed(_)));
+            effective
+        }).collect();
+        parse_parts(kept.iter().map(|part| part.as_ref()), &mut pq, &mut opts);
+        if changed && let Some(out) = opts.normalized_query_out {
             *out = Some(kept.join("&"));
         }
-    } else {
-        for pair in q.split('&').filter(|s| !s.is_empty()) {
-            parse_single_part(pair, &mut pq, &mut pq_errors, &mut opts, &mut alg_params);
-        }
+        return pq;
     }
-    #[cfg(not(feature = "pgstac"))]
-    for pair in q.split('&').filter(|s| !s.is_empty()) {
-        parse_single_part(pair, &mut pq, &mut pq_errors, &mut opts, &mut alg_params);
-    }
-    finalize_parsed_query(&mut pq, pq_errors, alg_params.outcome);
+    parse_parts(parts, &mut pq, &mut opts);
     pq
 }
 
+fn parse_parts<'a>(
+    parts: impl Iterator<Item = &'a str>,
+    pq: &mut ParsedQuery,
+    opts: &mut ParseOpts<'_>,
+) {
+    let mut errors = Vec::new();
+    let mut outcome = None;
+    let mut pending = Vec::new();
+    let mut last_algorithm_params = None;
+    for pair in parts.filter(|p| !p.is_empty()) {
+        let (raw_key, value) = pair.split_once('=').map_or((pair, None), |(k, v)| (k, Some(v)));
+        #[cfg(feature = "pgstac")]
+        if let Some(pairs) = opts.pairs_out.as_deref_mut() {
+            pairs.push((percent_decode(raw_key), percent_decode(value.unwrap_or_default())));
+        }
+        let key = query_key(raw_key);
+        // Only the final algorithm_params object applies, at its position among scalar overrides.
+        if key == "algorithm_params" && value.is_some() {
+            last_algorithm_params = Some(pending.len());
+        }
+        if last_algorithm_params.is_some() {
+            pending.push((key, value));
+        } else {
+            parse_single_part(&key, value, pq, &mut errors, opts, None);
+        }
+    }
+    for (i, (key, value)) in pending.into_iter().enumerate() {
+        let final_params = (Some(i) == last_algorithm_params).then_some(&mut outcome);
+        parse_single_part(&key, value, pq, &mut errors, opts, final_params);
+    }
+    finalize_parsed_query(pq, errors, outcome);
+}
+
 fn parse_single_part(
-    pair: &str,
+    k: &str,
+    value: Option<&str>,
     pq: &mut ParsedQuery,
     pq_errors: &mut Vec<QueryParseError>,
     opts: &mut ParseOpts<'_>,
-    alg_params: &mut AlgParamsState,
+    alg_params_outcome: Option<&mut Option<AlgorithmParamsOutcome>>,
 ) {
-        let kv = pair.split_once('=');
-        let (raw_k, v) = kv.unwrap_or((pair, ""));
-        #[cfg(feature = "pgstac")]
-        if let Some(pairs) = opts.pairs_out.as_deref_mut() {
-            pairs.push((percent_decode(raw_k), percent_decode(v)));
-        }
-        let k = query_key(raw_k);
-        let k = k.as_ref();
+        let v = value.unwrap_or_default();
         if let Some(zp) = opts.zarr.as_deref_mut() {
             apply_zarr_param(zp, k, v);
         }
         if let Some(pp) = opts.pmtiles.as_deref_mut() {
             apply_pmtiles_param(pp, k, v);
         }
-        if kv.is_none() {
+        if value.is_none() {
             return;
         }
         let dialect = opts.dialect;
@@ -398,10 +391,9 @@ fn parse_single_part(
             },
             "algorithm" => pq.algorithm = Some(percent_decode(v).to_ascii_lowercase()),
             "algorithm_params" => {
-                alg_params.remaining = alg_params.remaining.saturating_sub(1);
-                if alg_params.remaining == 0 {
+                if let Some(outcome) = alg_params_outcome {
                     let dec = percent_decode(v);
-                    alg_params.outcome = Some(match serde_json::from_str::<serde_json::Value>(&dec) {
+                    *outcome = Some(match serde_json::from_str::<serde_json::Value>(&dec) {
                         Ok(serde_json::Value::Object(obj)) => {
                             apply_algorithm_params_obj(pq, obj, &mut bad);
                             AlgorithmParamsOutcome::Object

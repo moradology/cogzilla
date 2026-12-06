@@ -182,7 +182,6 @@ pub(super) async fn handle_post_points(
 pub(super) async fn handle_post_profile(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
-    raw_query: &str,
     body: Bytes,
 ) -> Result<super::super::Resp, EngineError> {
     if let Some(ref alg) = q.common.algorithm {
@@ -203,8 +202,8 @@ pub(super) async fn handle_post_profile(
     let selections = resolve_zarr_band_selections(&reader, q)?;
     let sel_var = reader.asset.selected_variable();
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
-    let params = crate::api::parsing::parse_profile_params(
-        raw_query,
+    let params = crate::api::parsing::profile_params_from_pairs(
+        q.zp.profile_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
         q.zp.resample,
         q.resample_explicit(),
     )?;
@@ -259,18 +258,18 @@ pub(super) async fn handle_post_feature(
     let geojson: Value = serde_json::from_slice(&body).map_err(ZarrError::from)?;
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
     let (mask, wgs_bbox) = PolygonMask::from_geojson_in_crs(&geojson, coord_crs_model.as_ref())?;
-    let _spec = zarr_render_spec_from_query(q)?;
+    let spec = zarr_render_spec_from_query(q)?;
     let (fmt, content_type) = parse_output_format(ext, q)?;
     let reader = open_zarr_reader(engine, q, true, false).await?;
-    let (q_res, _) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
+    let (opts, _) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
     let (out_w, out_h) = dims.unwrap_or((256, 256));
     let (dst_crs, dst_epsg, dst_bounds) =
-        resolve_zarr_feature_bounds(&mask, wgs_bbox, q_res.coord_crs, q_res.dst_crs)?;
+        resolve_zarr_feature_bounds(&mask, wgs_bbox, q.coord_crs, q.dst_crs)?;
     let encoded = render_zarr_via_reader(
         &reader,
         &ZarrRenderGrid { dst_crs: &dst_crs, dst_bounds, dst_epsg, out_w, out_h },
-        q_res.shape_mask.then_some(&mask),
-        &q_res, fmt, content_type,
+        q.shape_mask.then_some(&mask),
+        &opts, spec, fmt, content_type,
     )
     .await?;
     let mut resp = Response::new(Full::new(encoded));
