@@ -4,51 +4,47 @@ use crate::common;
 use std::fs;
 use std::path::Path;
 
+use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
 use common::{
     TempDir, decode_npy_f32, get, get_json, get_ok_json, post_json, test_engine,
-    ZarrV3ArraySpec, write_stripped_f32_geotiff, write_zarr_v3_array_raw, write_zarr_v3_coord_f64,
-    write_zarr_v3_group,
+    write_stripped_f32_geotiff,
 };
 
 use hyper::StatusCode;
 use serde_json::json;
 
-fn write_v3_array_f32(dir: &Path, name: &str, shape: &[usize], dim_names: &[&str], values: &[f32], fill: &str) {
-    assert_eq!(values.len(), shape.iter().product::<usize>());
-    let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    write_zarr_v3_array_raw(dir, &ZarrV3ArraySpec { name, shape, dtype: "float32", dims: dim_names, fill: json!(fill), extra_attrs: None }, &raw);
+fn f32_le(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
 /// Write a tiny root+group Zarr v3 store covering EPSG:4326 `[10.0..12.0, 20.0..22.0]`.
 fn build_2d_zarr_v3(root: &Path, vars: &[(&str, f32)], subgroup: Option<&str>) {
-    write_zarr_v3_group(root, json!({}));
-    let target_dir = match subgroup {
-        Some(g) => {
-            let sub = root.join(g);
-            write_zarr_v3_group(&sub, json!({}));
-            sub
-        }
-        None => root.to_path_buf(),
-    };
     let lons: Vec<f64> = (0..8).map(|c| 10.125 + (c as f64) * 0.25).collect();
     let lats: Vec<f64> = (0..8).map(|r| 21.875 - (r as f64) * 0.25).collect();
-    write_zarr_v3_coord_f64(&target_dir, "lon", "lon", &lons, None);
-    write_zarr_v3_coord_f64(&target_dir, "lat", "lat", &lats, None);
+    let prefix = subgroup.map(|g| format!("{g}/")).unwrap_or_default();
+    let mut b = ZarrFixtureBuilder::v3();
+    if let Some(g) = subgroup {
+        b = b.group(g, json!({}));
+    }
+    b = b
+        .array_meta(&format!("{prefix}lon"), &[8], &[8], "float64", &["lon"], json!("NaN"), json!({}))
+        .chunk(&format!("{prefix}lon"), &[0], lons.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .array_meta(&format!("{prefix}lat"), &[8], &[8], "float64", &["lat"], json!("NaN"), json!({}))
+        .chunk(&format!("{prefix}lat"), &[0], lats.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
     for &(var_name, base_offset) in vars {
         let px: Vec<f32> = (0..8).flat_map(|r| (0..8).map(move |c| base_offset + (r as f32) * 10.0 + (c as f32) + 1.0)).collect();
-        write_v3_array_f32(&target_dir, var_name, &[8, 8], &["lat", "lon"], &px, "NaN");
+        let path = format!("{prefix}{var_name}");
+        b = b
+            .array_meta(&path, &[8, 8], &[8, 8], "float32", &["lat", "lon"], json!("NaN"), json!({}))
+            .chunk(&path, &[0, 0], f32_le(&px));
     }
+    b.write_to_dir(root);
 }
 
 /// Write a tiny 4-D Zarr v3 store `[time=2, level=2, lat=8, lon=8]` covering `[10..12, 20..22]`.
 fn build_4d_zarr_v3(root: &Path) {
-    write_zarr_v3_group(root, json!({}));
     let lons: Vec<f64> = (0..8).map(|c| 10.125 + (c as f64) * 0.25).collect();
     let lats: Vec<f64> = (0..8).map(|r| 21.875 - (r as f64) * 0.25).collect();
-    write_zarr_v3_coord_f64(root, "lon", "lon", &lons, None);
-    write_zarr_v3_coord_f64(root, "lat", "lat", &lats, None);
-    write_zarr_v3_coord_f64(root, "time", "time", &[0.0, 1.0], None);
-    write_zarr_v3_coord_f64(root, "level", "level", &[500.0, 850.0], None);
     let mut px = Vec::with_capacity(2 * 2 * 64);
     for t in 0..2 {
         for l in 0..2 {
@@ -59,7 +55,14 @@ fn build_4d_zarr_v3(root: &Path) {
             }
         }
     }
-    write_v3_array_f32(root, "temp", &[2, 2, 8, 8], &["time", "level", "lat", "lon"], &px, "NaN");
+    ZarrFixtureBuilder::v3()
+        .coord_f64("lon", &lons, json!({}))
+        .coord_f64("lat", &lats, json!({}))
+        .coord_f64("time", &[0.0, 1.0], json!({}))
+        .coord_f64("level", &[500.0, 850.0], json!({}))
+        .array_meta("temp", &[2, 2, 8, 8], &[2, 2, 8, 8], "float32", &["time", "level", "lat", "lon"], json!("NaN"), json!({}))
+        .chunk("temp", &[0, 0, 0, 0], f32_le(&px))
+        .write_to_dir(root);
 }
 
 #[tokio::test]
@@ -195,12 +198,14 @@ async fn stac_mixed_cog_and_zarr_compositing_and_band_math() {
     write_stripped_f32_geotiff(&tif_path, 8, 8, bbox, 4326, &vec![10.0; 64]);
 
     let zarr_dir = dir.join("nir.zarr");
-    write_zarr_v3_group(&zarr_dir, json!({}));
     let lons: Vec<f64> = (0..8).map(|c| 10.125 + (c as f64) * 0.25).collect();
     let lats: Vec<f64> = (0..8).map(|r| 21.875 - (r as f64) * 0.25).collect();
-    write_zarr_v3_coord_f64(&zarr_dir, "lon", "lon", &lons, None);
-    write_zarr_v3_coord_f64(&zarr_dir, "lat", "lat", &lats, None);
-    write_v3_array_f32(&zarr_dir, "nir", &[8, 8], &["lat", "lon"], &vec![30.0; 64], "NaN");
+    ZarrFixtureBuilder::v3()
+        .coord_f64("lon", &lons, json!({}))
+        .coord_f64("lat", &lats, json!({}))
+        .array_meta("nir", &[8, 8], &[8, 8], "float32", &["lat", "lon"], json!("NaN"), json!({}))
+        .chunk("nir", &[0, 0], f32_le(&[30.0; 64]))
+        .write_to_dir(&zarr_dir);
 
     let item_path = dir.join("mixed.json");
     fs::write(&item_path, serde_json::to_vec(&json!({
@@ -254,8 +259,6 @@ async fn stac_mixed_cog_and_zarr_compositing_and_band_math() {
 async fn stac_curvilinear_and_rectilinear_zarr_assets_end_to_end() {
     let tmp = TempDir::new("curvilinear_stac");
     let zdir = tmp.join("swath.zarr");
-    write_zarr_v3_group(&zdir, json!({ "Conventions": "CF-1.8" }));
-
     let (w, h) = (20usize, 16usize);
     let (st_a, ct_a) = 22.0f64.to_radians().sin_cos();
     let (mut lon2d, mut lat2d, mut chla) = (Vec::with_capacity(w * h), Vec::with_capacity(w * h), Vec::with_capacity(w * h));
@@ -267,13 +270,16 @@ async fn stac_curvilinear_and_rectilinear_zarr_assets_end_to_end() {
             chla.push((c * 5 + r * 3) as f32);
         }
     }
-
-    let lon_raw: Vec<u8> = lon2d.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let lat_raw: Vec<u8> = lat2d.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let chla_raw: Vec<u8> = chla.iter().flat_map(|v| v.to_le_bytes()).collect();
-    write_zarr_v3_array_raw(&zdir, &ZarrV3ArraySpec { name: "nav_lon", shape: &[h, w], dtype: "float64", dims: &["y", "x"], fill: json!("NaN"), extra_attrs: Some(json!({ "standard_name": "longitude" })) }, &lon_raw);
-    write_zarr_v3_array_raw(&zdir, &ZarrV3ArraySpec { name: "nav_lat", shape: &[h, w], dtype: "float64", dims: &["y", "x"], fill: json!("NaN"), extra_attrs: Some(json!({ "standard_name": "latitude" })) }, &lat_raw);
-    write_zarr_v3_array_raw(&zdir, &ZarrV3ArraySpec { name: "chla", shape: &[h, w], dtype: "float32", dims: &["y", "x"], fill: json!("NaN"), extra_attrs: Some(json!({ "coordinates": "nav_lat nav_lon" })) }, &chla_raw);
+    let sh = [h as u64, w as u64];
+    ZarrFixtureBuilder::v3()
+        .group_attrs(json!({ "Conventions": "CF-1.8" }))
+        .array_meta("nav_lon", &sh, &sh, "float64", &["y", "x"], json!("NaN"), json!({ "standard_name": "longitude" }))
+        .chunk("nav_lon", &[0, 0], lon2d.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .array_meta("nav_lat", &sh, &sh, "float64", &["y", "x"], json!("NaN"), json!({ "standard_name": "latitude" }))
+        .chunk("nav_lat", &[0, 0], lat2d.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+        .array_meta("chla", &sh, &sh, "float32", &["y", "x"], json!("NaN"), json!({ "coordinates": "nav_lat nav_lon" }))
+        .chunk("chla", &[0, 0], f32_le(&chla))
+        .write_to_dir(&zdir);
 
     let item_path = tmp.join("item.json");
     fs::write(&item_path, serde_json::to_vec(&json!({

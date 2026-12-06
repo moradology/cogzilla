@@ -268,26 +268,19 @@ async fn rescale_auto_landsat_stac_and_zarr_end_to_end() {
 
     // Zarr multiscale-less v2 store with 64 chunks (> 16) -> strided sample + 400 DEM guard.
     let zarr_dir = tmp.join("flat.zarr");
-    for sub in ["temp", "y", "x"] {
-        std::fs::create_dir_all(zarr_dir.join(sub)).unwrap();
-    }
-    std::fs::write(zarr_dir.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
-    std::fs::write(zarr_dir.join("temp/.zarray"), r#"{"chunks":[8,8],"compressor":null,"dtype":"<f4","fill_value":"NaN","filters":null,"order":"C","shape":[64,64],"zarr_format":2}"#).unwrap();
-    std::fs::write(zarr_dir.join("temp/.zattrs"), r#"{"_ARRAY_DIMENSIONS":["y","x"]}"#).unwrap();
-    for (ax, bytes) in [
-        ("y", (0..64).flat_map(|i| (1.0 - (i as f64 + 0.5) / 64.0).to_le_bytes()).collect::<Vec<u8>>()),
-        ("x", (0..64).flat_map(|i| ((i as f64 + 0.5) / 64.0).to_le_bytes()).collect::<Vec<u8>>()),
-    ] {
-        std::fs::write(zarr_dir.join(format!("{ax}/.zarray")), r#"{"chunks":[64],"compressor":null,"dtype":"<f8","fill_value":0.0,"filters":null,"order":"C","shape":[64],"zarr_format":2}"#).unwrap();
-        std::fs::write(zarr_dir.join(format!("{ax}/.zattrs")), format!(r#"{{"_ARRAY_DIMENSIONS":["{ax}"]}}"#)).unwrap();
-        std::fs::write(zarr_dir.join(format!("{ax}/0")), &bytes).unwrap();
-    }
+    let ys: Vec<f64> = (0..64).map(|i| 1.0 - (i as f64 + 0.5) / 64.0).collect();
+    let xs: Vec<f64> = (0..64).map(|i| (i as f64 + 0.5) / 64.0).collect();
+    let mut zb = cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+        .coord_f64("y", &ys, serde_json::json!({}))
+        .coord_f64("x", &xs, serde_json::json!({}))
+        .array_meta("temp", &[64, 64], &[8, 8], "<f4", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}));
     for cy in 0..8 {
         for cx in 0..8 {
             let chunk: Vec<u8> = (0..64).flat_map(|idx| (250.0f32 + ((cy * 8 + cx) as f32) + (idx as f32) * 0.25).to_le_bytes()).collect();
-            std::fs::write(zarr_dir.join(format!("temp/{cy}.{cx}")), &chunk).unwrap();
+            zb = zb.chunk("temp", &[cy, cx], chunk);
         }
     }
+    zb.write_to_dir(&zarr_dir);
     let zu = zarr_dir.to_string_lossy();
     let r_z = get(&engine, &format!("/zarr/preview/32x32.png?url={zu}&variable=temp&rescale=auto&colormap_name=viridis")).await;
     assert!(r_z.etag().is_some());

@@ -8,44 +8,37 @@ use crate::common;
 use std::path::Path;
 
 use common::{
-    Grid4326, TempDir, ZarrV3ArraySpec, get, get_ok_json, post_json, test_engine,
-    write_stac_item_json, write_tiled_f32_cog,
-    write_zarr_v3_array_raw, write_zarr_v3_coord_f64, write_zarr_v3_group,
+    Grid4326, TempDir, get, get_ok_json, post_json, test_engine, write_stac_item_json,
+    write_tiled_f32_cog,
 };
 
 use cogzilla_catalog::catalog::tile_to_quadkey;
 use cogzilla_proj::{CrsModel, geodesic_inverse};
+use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
 use cogzilla_tiler::profile::select_cog_profile_ifd;
 use hyper::StatusCode;
 use serde_json::json;
 
 /// Write a 2-level OME-Zarr v3 multiscale store (`0/temp` 64x64 -> 100.0, `1/temp` 16x16 -> 200.0).
 fn write_multiscale_zarr_v3(dir: &Path, origin_lon: f64, origin_lat: f64, px_deg: f64) {
-    write_zarr_v3_group(
-        dir,
+    let mut b = ZarrFixtureBuilder::v3().group_attrs(
         json!({ "multiscales": [{ "name": "temp", "datasets": [{ "path": "0" }, { "path": "1" }] }] }),
     );
     for (lvl, dim, scale, fill) in [("0", 64u32, px_deg, 100.0_f32), ("1", 16u32, px_deg * 4.0, 200.0_f32)] {
-        let grp_dir = dir.join(lvl);
-        write_zarr_v3_group(&grp_dir, json!({}));
+        let d = u64::from(dim);
         let raw: Vec<u8> = (0..(dim * dim)).flat_map(|_| fill.to_le_bytes()).collect();
-        write_zarr_v3_array_raw(
-            &grp_dir,
-            &ZarrV3ArraySpec {
-                name: "temp",
-                shape: &[dim as usize, dim as usize],
-                dtype: "float32",
-                dims: &["y", "x"],
-                fill: json!("NaN"),
-                extra_attrs: Some(json!({ "crs": "EPSG:4326", "transform": [scale, 0.0, origin_lon, 0.0, -scale, origin_lat] })),
-            },
-            &raw,
-        );
-        let xs: Vec<f64> = (0..dim).map(|i| origin_lon + (i as f64 + 0.5) * scale).collect();
-        let ys: Vec<f64> = (0..dim).map(|i| origin_lat - (i as f64 + 0.5) * scale).collect();
-        write_zarr_v3_coord_f64(&grp_dir, "x", "x", &xs, Some("degrees_east"));
-        write_zarr_v3_coord_f64(&grp_dir, "y", "y", &ys, Some("degrees_north"));
+        let xs: Vec<u8> = (0..dim).flat_map(|i| (origin_lon + (i as f64 + 0.5) * scale).to_le_bytes()).collect();
+        let ys: Vec<u8> = (0..dim).flat_map(|i| (origin_lat - (i as f64 + 0.5) * scale).to_le_bytes()).collect();
+        b = b
+            .group(lvl, json!({}))
+            .array_meta(&format!("{lvl}/temp"), &[d, d], &[d, d], "float32", &["y", "x"], json!("NaN"), json!({ "crs": "EPSG:4326", "transform": [scale, 0.0, origin_lon, 0.0, -scale, origin_lat] }))
+            .chunk(&format!("{lvl}/temp"), &[0, 0], raw)
+            .array_meta(&format!("{lvl}/x"), &[d], &[d], "float64", &["x"], json!("NaN"), json!({ "units": "degrees_east" }))
+            .chunk(&format!("{lvl}/x"), &[0], xs)
+            .array_meta(&format!("{lvl}/y"), &[d], &[d], "float64", &["y"], json!("NaN"), json!({ "units": "degrees_north" }))
+            .chunk(&format!("{lvl}/y"), &[0], ys);
     }
+    b.write_to_dir(dir);
 }
 
 #[tokio::test]
