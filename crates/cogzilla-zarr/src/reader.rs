@@ -481,79 +481,64 @@ impl ZarrExactInt64Window {
         Some((&blk.data, pidx))
     }
 
+    #[inline]
+    fn check_valid_sample<T: Copy + PartialEq + Into<i128>>(
+        &self,
+        data: &[T],
+        pidx: usize,
+        nodata: &[T],
+        nodata_override: Option<T>,
+    ) -> Option<T> {
+        let v = *data.get(pidx)?;
+        let masked = nodata.contains(&v)
+            || nodata_override == Some(v)
+            || self.valid_range.is_some_and(|(lo, hi)| !(lo..=hi).contains(&v.into()));
+        (!masked).then_some(v)
+    }
+
+    #[inline]
+    fn nearest_coords(&self, u: f64, v: f64) -> Option<(i32, i32)> {
+        if !self.contains_sample_f64(u, v) {
+            return None;
+        }
+        Some((cogzilla_raster::nearest_index_f64(u), cogzilla_raster::nearest_index_f64(v)))
+    }
+
     /// Sample exact `i64` pixel `(col, row)`, returning `None` for out-of-bounds, missing chunk,
     /// or nodata pixels.
     #[inline]
     pub fn sample_i64_checked(&self, col: i32, row: i32) -> Option<i64> {
-        let (data, pidx) = self.block_sample(col, row)?;
-        match data {
-            ExactInt64BlockData::I64 {
-                data,
-                nodata,
-                nodata_override,
-            } => {
-                let v = *data.get(pidx)?;
-                if nodata.contains(&v)
-                    || *nodata_override == Some(v)
-                    || self
-                        .valid_range
-                        .is_some_and(|(lo, hi)| !(lo..=hi).contains(&i128::from(v)))
-                {
-                    None
-                } else {
-                    Some(v)
-                }
-            }
-            ExactInt64BlockData::U64 { .. } => None,
-        }
+        let (ExactInt64BlockData::I64 { data, nodata, nodata_override }, pidx) =
+            self.block_sample(col, row)?
+        else {
+            return None;
+        };
+        self.check_valid_sample(data, pidx, nodata, *nodata_override)
     }
 
     /// Sample exact `u64` pixel `(col, row)`, returning `None` for out-of-bounds, missing chunk,
     /// or nodata pixels.
     #[inline]
     pub fn sample_u64_checked(&self, col: i32, row: i32) -> Option<u64> {
-        let (data, pidx) = self.block_sample(col, row)?;
-        match data {
-            ExactInt64BlockData::U64 {
-                data,
-                nodata,
-                nodata_override,
-            } => {
-                let v = *data.get(pidx)?;
-                if nodata.contains(&v)
-                    || *nodata_override == Some(v)
-                    || self
-                        .valid_range
-                        .is_some_and(|(lo, hi)| !(lo..=hi).contains(&i128::from(v)))
-                {
-                    None
-                } else {
-                    Some(v)
-                }
-            }
-            ExactInt64BlockData::I64 { .. } => None,
-        }
+        let (ExactInt64BlockData::U64 { data, nodata, nodata_override }, pidx) =
+            self.block_sample(col, row)?
+        else {
+            return None;
+        };
+        self.check_valid_sample(data, pidx, nodata, *nodata_override)
     }
 
     /// Nearest-neighbor sample at floating-point pixel coordinates `(u, v)` for `Int64`.
     #[inline]
     pub fn sample_nearest_i64(&self, u: f64, v: f64) -> Option<i64> {
-        if !self.contains_sample_f64(u, v) {
-            return None;
-        }
-        let ix = cogzilla_raster::nearest_index_f64(u);
-        let iy = cogzilla_raster::nearest_index_f64(v);
+        let (ix, iy) = self.nearest_coords(u, v)?;
         self.sample_i64_checked(ix, iy)
     }
 
     /// Nearest-neighbor sample at floating-point pixel coordinates `(u, v)` for `Uint64`.
     #[inline]
     pub fn sample_nearest_u64(&self, u: f64, v: f64) -> Option<u64> {
-        if !self.contains_sample_f64(u, v) {
-            return None;
-        }
-        let ix = cogzilla_raster::nearest_index_f64(u);
-        let iy = cogzilla_raster::nearest_index_f64(v);
+        let (ix, iy) = self.nearest_coords(u, v)?;
         self.sample_u64_checked(ix, iy)
     }
 }
@@ -726,51 +711,53 @@ impl<'a> ChunkWindowRequest<'a> {
         self
     }
 
-    /// Fetch and decode all covering chunks for this request from `store`.
-    pub async fn read_chunk_window(&self, store: &dyn ZarrStore) -> Result<ZarrWindowBlocks, ZarrError> {
-        let _ = self.meta.numeric_dtype()?;
-        let (owned_dims, owned_pinned);
+    fn resolve_dims_and_window<'s>(
+        &'s self,
+        owned: &'s mut Option<(ArrangedDims, Vec<(usize, u64)>)>,
+    ) -> Result<ResolvedWindow<'s>, ZarrError> {
         let (dims, pinned): (&ArrangedDims, &[(usize, u64)]) = match self.dims {
             Some(d) => (d, self.pinned),
             None => {
-                let (d, p) = pin_band_dims(self.meta, self.band_idx)?;
-                owned_dims = d;
-                owned_pinned = p;
-                (&owned_dims, &owned_pinned)
+                let (d, p) = owned.insert(pin_band_dims(self.meta, self.band_idx)?);
+                (d, p.as_slice())
             }
         };
         let window =
             ChunkWindow::from_pixel_window_dims(self.meta, dims, self.x0, self.y0, self.x1, self.y1)?;
         window.check_caps(self.meta, &self.caps)?;
+        Ok((dims, pinned, window))
+    }
+
+    fn coords_read_request<'s>(
+        &'s self,
+        window: &ChunkWindow,
+        coords: &'s [(u32, u32)],
+        nodata_override: Option<f64>,
+    ) -> ChunkCoordsReadRequest<'s> {
+        ChunkCoordsReadRequest {
+            array_prefix: self.array_prefix,
+            meta: self.meta,
+            grid: window.grid_dims(),
+            coords,
+            max_concurrency: self.max_concurrency,
+            caps: &self.caps,
+            nodata_override,
+        }
+    }
+
+    /// Fetch and decode all covering chunks for this request from `store`.
+    pub async fn read_chunk_window(&self, store: &dyn ZarrStore) -> Result<ZarrWindowBlocks, ZarrError> {
+        let _ = self.meta.numeric_dtype()?;
+        let mut owned = None;
+        let (dims, pinned, window) = self.resolve_dims_and_window(&mut owned)?;
         let scale_offset = self.meta.scale_offset_f64();
         if window.chunk_count() == 0 {
-            return Ok(ZarrWindowBlocks {
-                window,
-                blocks: Vec::new(),
-                scale_offset,
-            });
+            return Ok(ZarrWindowBlocks { window, blocks: Vec::new(), scale_offset });
         }
         let coords = window.chunk_coords();
-        let blocks = read_chunk_coords_with_slices_and_caps(
-            store,
-            &ChunkCoordsReadRequest {
-                array_prefix: self.array_prefix,
-                meta: self.meta,
-                grid: window.grid_dims(),
-                coords: &coords,
-                max_concurrency: self.max_concurrency,
-                caps: &self.caps,
-                nodata_override: self.nodata_override,
-            },
-            dims,
-            pinned,
-        )
-        .await?;
-        Ok(ZarrWindowBlocks {
-            window,
-            blocks,
-            scale_offset,
-        })
+        let req = self.coords_read_request(&window, &coords, self.nodata_override);
+        let blocks = read_chunk_coords_with_slices_and_caps(store, &req, dims, pinned).await?;
+        Ok(ZarrWindowBlocks { window, blocks, scale_offset })
     }
 
     /// Fetch and decode all covering chunks for an `Int64` or `Uint64` array without converting
@@ -793,19 +780,8 @@ impl<'a> ChunkWindowRequest<'a> {
                 ),
             });
         }
-        let (owned_dims, owned_pinned);
-        let (dims, pinned): (&ArrangedDims, &[(usize, u64)]) = match self.dims {
-            Some(d) => (d, self.pinned),
-            None => {
-                let (d, p) = pin_band_dims(self.meta, self.band_idx)?;
-                owned_dims = d;
-                owned_pinned = p;
-                (&owned_dims, &owned_pinned)
-            }
-        };
-        let window =
-            ChunkWindow::from_pixel_window_dims(self.meta, dims, self.x0, self.y0, self.x1, self.y1)?;
-        window.check_caps(self.meta, &self.caps)?;
+        let mut owned = None;
+        let (dims, pinned, window) = self.resolve_dims_and_window(&mut owned)?;
         let validity = PackedValidity::from_meta(self.meta, None);
         let valid_range = match &validity {
             PackedValidity::I64(rule) => rule.range.map(|(lo, hi)| (i128::from(lo), i128::from(hi))),
@@ -813,94 +789,88 @@ impl<'a> ChunkWindowRequest<'a> {
             _ => unreachable!("checked 64-bit integer dtype"),
         };
         if window.chunk_count() == 0 {
-            return Ok(ZarrExactInt64Window {
-                window,
-                dtype,
-                blocks: Vec::new(),
-                valid_range,
-            });
+            return Ok(ZarrExactInt64Window { window, dtype, blocks: Vec::new(), valid_range });
         }
         let coords = window.chunk_coords();
         let effective_override = nodata_override.or(self.nodata_override);
         // The override is masked in addition to the declared sentinels.
-        let tile_w = window.tile_w;
-        let mut cached_fill_probe: Option<Option<ExactInt64Block>> = None;
+        let req = self.coords_read_request(&window, &coords, effective_override);
+        let mut fill_probe = LazyV3FillProbe::new(self.meta, dtype, window.tile_w);
         let blocks = read_chunk_coords_with_slices_and_caps_map(
             store,
-            &ChunkCoordsReadRequest {
-                array_prefix: self.array_prefix,
-                meta: self.meta,
-                grid: window.grid_dims(),
-                coords: &coords,
-                max_concurrency: self.max_concurrency,
-                caps: &self.caps,
-                nodata_override: effective_override,
-            },
+            &req,
             dims,
             pinned,
             |valid_w, valid_h| {
-                let probe = cached_fill_probe.get_or_insert_with(|| {
-                    if self.meta.version != ZarrVersion::V3 {
-                        return None;
-                    }
-                    let (buf, len) = encode_storage_fill_sample_bytes(self.meta, dtype)?;
-                    let p = bytes_to_exact_int64_block(
-                        &buf[..len],
-                        ChunkBlockDims {
-                            tile_w: 1,
-                            tile_h: 1,
-                            valid_w: 1,
-                            valid_h: 1,
-                        },
-                        &validity,
-                        effective_override,
-                    );
-                    let valid = match (&validity, &p.data) {
-                        (
-                            PackedValidity::I64(rule),
-                            ExactInt64BlockData::I64 {
-                                data,
-                                nodata_override,
-                                ..
-                            },
-                        ) => rule.accepts(data[0]) && *nodata_override != Some(data[0]),
-                        (
-                            PackedValidity::U64(rule),
-                            ExactInt64BlockData::U64 {
-                                data,
-                                nodata_override,
-                                ..
-                            },
-                        ) => rule.accepts(data[0]) && *nodata_override != Some(data[0]),
-                        _ => unreachable!("checked 64-bit integer dtype"),
-                    };
-                    valid.then_some(p)
-                });
-                let probe = probe.as_ref()?;
-                let required = required_strided_block_len(tile_w, valid_w, valid_h);
-                Some(repeat_constant_exact_int64_block(probe, required, valid_w, valid_h))
+                fill_probe.synthesize(
+                    valid_w,
+                    valid_h,
+                    |bytes, dims1x1| {
+                        let p = bytes_to_exact_int64_block(bytes, dims1x1, &validity, effective_override);
+                        let valid = match (&validity, &p.data) {
+                            (
+                                PackedValidity::I64(rule),
+                                ExactInt64BlockData::I64 { data, nodata_override, .. },
+                            ) => rule.accepts(data[0]) && *nodata_override != Some(data[0]),
+                            (
+                                PackedValidity::U64(rule),
+                                ExactInt64BlockData::U64 { data, nodata_override, .. },
+                            ) => rule.accepts(data[0]) && *nodata_override != Some(data[0]),
+                            _ => unreachable!("checked 64-bit integer dtype"),
+                        };
+                        valid.then_some(p)
+                    },
+                    repeat_constant_exact_int64_block,
+                )
             },
             |plane_bytes, valid_w, valid_h| {
                 bytes_to_exact_int64_block(
                     plane_bytes,
-                    ChunkBlockDims {
-                        tile_w: window.tile_w,
-                        tile_h: window.tile_h,
-                        valid_w,
-                        valid_h,
-                    },
+                    ChunkBlockDims { tile_w: window.tile_w, tile_h: window.tile_h, valid_w, valid_h },
                     &validity,
                     effective_override,
                 )
             },
         )
         .await?;
-        Ok(ZarrExactInt64Window {
-            window,
-            dtype,
-            blocks,
-            valid_range,
-        })
+        Ok(ZarrExactInt64Window { window, dtype, blocks, valid_range })
+    }
+}
+
+type ResolvedWindow<'a> = (&'a ArrangedDims, &'a [(usize, u64)], ChunkWindow);
+
+struct LazyV3FillProbe<'a, T> {
+    meta: &'a ArrayMeta,
+    dtype: SampleType,
+    tile_w: u32,
+    cached: Option<Option<T>>,
+}
+
+impl<'a, T> LazyV3FillProbe<'a, T> {
+    fn new(meta: &'a ArrayMeta, dtype: SampleType, tile_w: u32) -> Self {
+        Self { meta, dtype, tile_w, cached: None }
+    }
+
+    fn synthesize(
+        &mut self,
+        valid_w: u32,
+        valid_h: u32,
+        decode_1x1: impl FnOnce(&[u8], ChunkBlockDims) -> Option<T>,
+        repeat: impl FnOnce(&T, usize, u32, u32) -> T,
+    ) -> Option<T> {
+        let probe = self.cached.get_or_insert_with(|| {
+            if self.meta.version != ZarrVersion::V3 {
+                return None;
+            }
+            let (buf, len) = encode_storage_fill_sample_bytes(self.meta, self.dtype)?;
+            decode_1x1(
+                &buf[..len],
+                ChunkBlockDims { tile_w: 1, tile_h: 1, valid_w: 1, valid_h: 1 },
+            )
+        });
+        let probe = probe.as_ref()?;
+        let required = required_strided_block_len(self.tile_w, valid_w, valid_h);
+        Some(repeat(probe, required, valid_w, valid_h))
     }
 }
 
@@ -1218,43 +1188,27 @@ async fn read_chunk_coords_with_slices_and_caps(
     // absent chunk is actually encountered) and repeat the single decoded sample to the minimum
     // strided buffer length `(valid_h - 1) * tile_w + valid_w` (avoiding padded `tile_w * tile_h`
     // allocations on partial/edge chunks).
-    let mut cached_fill_probe: Option<Option<DecodedBand>> = None;
+    let mut fill_probe = LazyV3FillProbe::new(req.meta, dtype, tile_w);
     read_chunk_coords_with_slices_and_caps_map(
         store,
         req,
         dims,
         pinned,
         |valid_w, valid_h| {
-            let probe = cached_fill_probe.get_or_insert_with(|| {
-                if req.meta.version != ZarrVersion::V3 {
-                    return None;
-                }
-                let (buf, len) = encode_storage_fill_sample_bytes(req.meta, dtype)?;
-                let p = bytes_to_decoded_band(
-                    &buf[..len],
-                    ChunkBlockDims {
-                        tile_w: 1,
-                        tile_h: 1,
-                        valid_w: 1,
-                        valid_h: 1,
-                    },
-                    &validity,
-                );
-                (!p.stats.all_nodata).then_some(p)
-            });
-            let probe = probe.as_ref()?;
-            let required = required_strided_block_len(tile_w, valid_w, valid_h);
-            Some(repeat_constant_decoded_band(probe, required, valid_w, valid_h))
+            fill_probe.synthesize(
+                valid_w,
+                valid_h,
+                |bytes, dims1x1| {
+                    let p = bytes_to_decoded_band(bytes, dims1x1, &validity);
+                    (!p.stats.all_nodata).then_some(p)
+                },
+                repeat_constant_decoded_band,
+            )
         },
         |plane_bytes, valid_w, valid_h| {
             bytes_to_decoded_band(
                 plane_bytes,
-                ChunkBlockDims {
-                    tile_w,
-                    tile_h,
-                    valid_w,
-                    valid_h,
-                },
+                ChunkBlockDims { tile_w, tile_h, valid_w, valid_h },
                 &validity,
             )
         },
