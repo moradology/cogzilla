@@ -100,6 +100,26 @@ async fn feature_statistics(
     computed.map_err(|e| engine_error(&e))
 }
 
+pub(super) fn parse_stats_features(
+    body: Option<&Bytes>,
+    as_posted: Option<&Bytes>,
+) -> Result<(Vec<Value>, bool, Vec<Value>), Resp> {
+    let (features, single) = parse_feature_or_fc_capped(
+        body.map(Bytes::as_ref),
+        crate::http::request_helpers::max_statistics_features(),
+    )
+    .map_err(param_error)?;
+    let posted = extract_posted_geometries(as_posted.map(Bytes::as_ref));
+    Ok((features, single, posted))
+}
+
+pub(super) fn geojson_stats_resp(out: Vec<Value>, single: bool) -> Resp {
+    let mut resp = json_resp(StatusCode::OK, &build_statistics_response(out, single));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/geo+json"));
+    resp
+}
+
 pub(super) async fn mosaic_statistics(
     ctx: &Ctx<'_>, pg: &PgStac, source: MosaicSource<'_>, body: Option<&Bytes>,
     as_posted: Option<&Bytes>, mut pq: ParsedQuery, pairs: &[(String, String)],
@@ -122,20 +142,13 @@ pub(super) async fn mosaic_statistics(
         };
         let size = part_size_from_query(pairs)?;
         let (opts, cover_scale) = stats_options(pairs)?;
-        let (features, single) = parse_feature_or_fc_capped(
-            body.map(Bytes::as_ref),
-            crate::http::request_helpers::max_statistics_features(),
-        )
-        .map_err(param_error)?;
-        crate::http::request_helpers::check_feature_collection_len(features.len())
-            .map_err(|e| engine_error(&e))?;
+        let (features, single, posted) = parse_stats_features(body, as_posted)?;
         let req = StatsRequest {
             query, size, opts, cover_scale,
             expression: index_math.or_else(|| crate::pgstac_http::query_params::request_expression(pairs)),
             single: index_math.is_some() || algorithm.as_ref().is_some_and(BandAlgorithm::float32),
             algorithm, unscale: pq.unscale, nodata: pq.nodata, mercator,
         };
-        let posted = extract_posted_geometries(as_posted.map(Bytes::as_ref));
         let mut results: Vec<Option<(Value, Vec<String>)>> = Vec::with_capacity(features.len());
         for feature in &features {
             results.push(feature_statistics(ctx, pg, source, feature, &req).await?);
@@ -219,9 +232,7 @@ pub(super) async fn mosaic_statistics(
             };
             out.push(build_statistics_feature(feature, posted.get(nth), stats, ctx.only.is_none().then_some(used), true));
         }
-        let mut resp = json_resp(StatusCode::OK, &build_statistics_response(out, single));
-        resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/geo+json"));
-        Ok(resp)
+        Ok(geojson_stats_resp(out, single))
     }.await;
     match res { Ok(r) | Err(r) => r }
 }

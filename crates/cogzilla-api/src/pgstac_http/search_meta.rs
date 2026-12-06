@@ -77,13 +77,42 @@ pub fn search_json(rec: &SearchRecord) -> Value {
 }
 
 /// The layers a mosaic's `metadata.defaults` describe, as `(name, query_string)`.
+pub(crate) fn value_as_list(v: &Value) -> Vec<Value> {
+    match v {
+        Value::Array(a) => a.clone(),
+        other => vec![other.clone()],
+    }
+}
+
+/// Merge `asset_bidx` and `asset_expression` pipe options into an `assets` JSON array.
+pub(crate) fn merge_asset_pipe_options(
+    assets: &[String],
+    mut take_key: impl FnMut(&str) -> Option<Value>,
+) -> Value {
+    let mut options: Vec<Vec<String>> = vec![Vec::new(); assets.len()];
+    for (key, label) in [("asset_bidx", "bidx"), ("asset_expression", "expression")] {
+        let Some(value) = take_key(key) else { continue };
+        for entry in value_as_list(&value) {
+            let entry = py_str(&entry);
+            if let Some((asset, opt)) = entry.split_once('|')
+                && let Some(i) = assets.iter().position(|a| a == asset)
+            {
+                options[i].push(format!("{label}={opt}"));
+            }
+        }
+    }
+    Value::Array(
+        assets
+            .iter()
+            .zip(&options)
+            .map(|(a, o)| if o.is_empty() { json!(a) } else { json!(format!("{a}|{}", o.join("|"))) })
+            .collect(),
+    )
+}
+
 pub fn layer_queries(metadata: &Value, adapt: bool) -> Vec<(String, String)> {
     let Some(defaults) = metadata.get("defaults").and_then(Value::as_object) else {
         return Vec::new();
-    };
-    let as_list = |v: &Value| match v {
-        Value::Array(a) => a.clone(),
-        other => vec![other.clone()],
     };
     let mut names: Vec<String> = defaults.keys().cloned().collect();
     jsonb_key_order(&mut names);
@@ -106,7 +135,7 @@ pub fn layer_queries(metadata: &Value, adapt: bool) -> Vec<(String, String)> {
             }
             let value = match key {
                 "rescale" => Value::Array(
-                    as_list(&value)
+                    value_as_list(&value)
                         .iter()
                         .map(|r| match r {
                             Value::Array(pair) => {
@@ -125,34 +154,20 @@ pub fn layer_queries(metadata: &Value, adapt: bool) -> Vec<(String, String)> {
         let assets: Vec<String> = params
             .iter()
             .find(|(k, _)| k == "assets")
-            .map(|(_, v)| as_list(v).iter().map(py_str).collect())
+            .map(|(_, v)| value_as_list(v).iter().map(py_str).collect())
             .unwrap_or_default();
         if assets.is_empty() {
             continue;
         }
         if adapt {
-            let mut options: Vec<Vec<String>> = vec![Vec::new(); assets.len()];
-            for (key, label) in [("asset_bidx", "bidx"), ("asset_expression", "expression")] {
-                let Some(pos) = params.iter().position(|(k, _)| k == key) else {
-                    continue;
-                };
-                let (_, value) = params.remove(pos);
-                for entry in as_list(&value) {
-                    let entry = py_str(&entry);
-                    if let Some((asset, opt)) = entry.split_once('|')
-                        && let Some(i) = assets.iter().position(|a| a == asset)
-                    {
-                        options[i].push(format!("{label}={opt}"));
-                    }
-                }
-            }
-            let merged: Vec<Value> = assets
-                .iter()
-                .zip(&options)
-                .map(|(a, o)| if o.is_empty() { json!(a) } else { json!(format!("{a}|{}", o.join("|"))) })
-                .collect();
+            let merged = merge_asset_pipe_options(&assets, |key| {
+                params
+                    .iter()
+                    .position(|(k, _)| k == key)
+                    .map(|pos| params.remove(pos).1)
+            });
             if let Some(slot) = params.iter_mut().find(|(k, _)| k == "assets") {
-                slot.1 = Value::Array(merged);
+                slot.1 = merged;
             }
         }
         let mut qs = Vec::new();

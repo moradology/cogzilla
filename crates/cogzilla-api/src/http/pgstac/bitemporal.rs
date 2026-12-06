@@ -7,7 +7,7 @@ use cogzilla_tiler::deps::catalog::catalog::DatetimeRange;
 use cogzilla_tiler::deps::kernel::pixel_selection::{Selected, Selection};
 use cogzilla_tiler::deps::kernel::OutputFormat;
 use crate::pgstac_http::mosaic_meta::{
-    build_statistics_feature, build_statistics_response, collect_window_hrefs,
+    build_statistics_feature, collect_window_hrefs,
     extract_window_scenes, query_temporal_window_items, register_temporal_windows,
 };
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, SampleGrid, SearchLimits, SearchRecord};
@@ -19,7 +19,6 @@ use cogzilla_tiler::pgstac_ops::{
     resolve_temporal_part_dims, resolve_temporal_tile_geom, temporal_window_cache_sig,
 };
 use hyper::StatusCode;
-use hyper::header::{CONTENT_TYPE, HeaderValue};
 use serde_json::{Value, json};
 
 use crate::engine::{EngineError, TileEngine};
@@ -34,7 +33,7 @@ use crate::http::responses::to_http_response_cached;
 use crate::stats::{PolygonMask, extract_geojson_crs};
 use crate::tile_cache::TileHeaders;
 
-use crate::pgstac_http::query_params::{error_parameter, extract_posted_geometries, own_size_error, parse_feature_or_fc_capped};
+use crate::pgstac_http::query_params::{error_parameter, own_size_error};
 use super::search::asset_hrefs;
 use super::stats::stats_options;
 use super::tile::checked_tile_side;
@@ -362,14 +361,7 @@ async fn handle_temporal_stats(
     let mut stats_opts = pg_stats_opts.to_zonal_options();
     stats_opts.area_weighted = pq.area_weighted;
     let rw = resolve_pg_windows(pg, rec, &pq, &uncoloured).await?;
-    let (features, single) = parse_feature_or_fc_capped(
-        body.map(Bytes::as_ref),
-        crate::http::request_helpers::max_statistics_features(),
-    )
-    .map_err(super::param_error)?;
-    crate::http::request_helpers::check_feature_collection_len(features.len())
-        .map_err(|e| engine_error(&e))?;
-    let posted = extract_posted_geometries(as_posted.map(Bytes::as_ref));
+    let (features, single, posted) = super::stats::parse_stats_features(body, as_posted)?;
     let mut out = Vec::with_capacity(features.len());
     for (nth, feature) in features.iter().enumerate() {
         let body_crs = extract_geojson_crs(feature).map_err(|e| engine_error(&e.into()))?;
@@ -386,9 +378,7 @@ async fn handle_temporal_stats(
             .map_err(|e| engine_error(&e))?;
         out.push(build_statistics_feature(feature, posted.get(nth), stats, Some(used), false));
     }
-    let mut resp = json_resp(StatusCode::OK, &build_statistics_response(out, single));
-    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/geo+json"));
-    Ok(resp)
+    Ok(super::stats::geojson_stats_resp(out, single))
 }
 
 #[cfg(test)]
