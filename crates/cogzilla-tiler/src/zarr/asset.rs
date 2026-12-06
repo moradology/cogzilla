@@ -615,13 +615,7 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
             let wb = read_asset_window(z, 0, 0, ifd_w, ifd_h, 16, nodata_override).await?;
             let refs = wb.block_refs();
             let src = asset_band_source(&wb, &refs, unscale);
-            let mut px = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
-            for r in 0..ifd_h as i32 {
-                for c in 0..ifd_w as i32 {
-                    px.push(src.sample_f64_checked(c, r));
-                }
-            }
-            px
+            crate::zarr::render_encode::sample_window_f64(&src, 0, 0, ifd_w as usize, ifd_h as usize)
         };
         let st = compute_f64_band_stats(&pixels, &z.variable, opts);
         return Ok(json!({ "b1": st }));
@@ -644,13 +638,7 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
         let wb = read_asset_window(z, 0, 0, ifd_w, ifd_h, 16, nodata_override).await?;
         let refs = wb.block_refs();
         let src = asset_band_source(&wb, &refs, unscale);
-        let mut px = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
-        for r in 0..ifd_h as i32 {
-            for c in 0..ifd_w as i32 {
-                px.push(src.sample_checked(c, r));
-            }
-        }
-        px
+        crate::zarr::render_encode::sample_window_f32(&src, 0, 0, ifd_w as usize, ifd_h as usize)
     };
     let _ = stats;
     let st = compute_f32_band_stats_with_gpu(gpu, &plane, &z.variable, opts);
