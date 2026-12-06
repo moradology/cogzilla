@@ -514,50 +514,69 @@ pub struct AimdLimiter {
     heavy: Arc<ClassWindow>,
 }
 
+#[derive(Debug)]
+enum Feedback {
+    None,
+    Rtt,
+    RttIfEof(bool),
+    Transferred,
+}
+
+#[derive(Debug)]
+struct PermitCore {
+    class: WorkloadClass,
+    started: Instant,
+    tracker: Option<Arc<UpstreamWaitTracker>>,
+    extra: Duration,
+    feedback: Feedback,
+}
+
+impl PermitCore {
+    fn new(class: WorkloadClass, feedback: Feedback) -> Self {
+        Self {
+            class,
+            started: Instant::now(),
+            tracker: None,
+            extra: Duration::ZERO,
+            feedback,
+        }
+    }
+
+    fn settle(&self, limiter: &AimdLimiter) {
+        let rtt = self.started.elapsed();
+        let tracked = self.tracker.as_ref().map_or(Duration::ZERO, |t| t.finish());
+        let local_work = rtt.saturating_sub(self.extra).saturating_sub(tracked);
+        let record_rtt = matches!(self.feedback, Feedback::Rtt | Feedback::RttIfEof(true));
+        limiter.release(self.class, local_work, record_rtt);
+    }
+}
+
 /// RAII permit acquired from [`AimdLimiter::try_acquire`] or [`AimdLimiter::try_acquire_class`].
 /// Releases the in-flight slot and updates that class's AIMD window on drop using the observed
 /// local server work time (wall-clock RTT minus recorded upstream origin I/O waits).
 #[derive(Debug)]
 pub struct AimdPermit<'a> {
     limiter: &'a AimdLimiter,
-    class: WorkloadClass,
-    started: Instant,
-    record_rtt: bool,
-    released: bool,
-    upstream_wait_tracker: Option<Arc<UpstreamWaitTracker>>,
-    upstream_wait_extra: Duration,
+    core: PermitCore,
 }
 
 /// `'static` RAII AIMD permit held by a streaming HTTP response body until completion or drop.
 pub(crate) struct OwnedAimdPermit {
     engine: Arc<crate::engine::TileEngine>,
-    class: WorkloadClass,
-    started: Instant,
-    record_rtt: bool,
-    reached_eof: bool,
-    upstream_wait_tracker: Option<Arc<UpstreamWaitTracker>>,
-    upstream_wait_extra: Duration,
+    core: PermitCore,
 }
 
 impl OwnedAimdPermit {
     pub(crate) fn finish_stream(mut self) {
-        self.reached_eof = true;
+        if let Feedback::RttIfEof(reached_eof) = &mut self.core.feedback {
+            *reached_eof = true;
+        }
     }
 }
 
 impl Drop for OwnedAimdPermit {
     fn drop(&mut self) {
-        let rtt = self.started.elapsed();
-        let tracked = self
-            .upstream_wait_tracker
-            .as_ref()
-            .map_or(Duration::ZERO, |t| t.finish());
-        let local_work = rtt
-            .saturating_sub(self.upstream_wait_extra)
-            .saturating_sub(tracked);
-        self.engine
-            .aimd
-            .release(self.class, local_work, self.record_rtt && self.reached_eof);
+        self.core.settle(&self.engine.aimd);
     }
 }
 
@@ -565,74 +584,69 @@ impl<'a> AimdPermit<'a> {
     /// Skip RTT-based AIMD feedback on drop (e.g. for `/healthz`, `/metrics`, or `4xx` bad
     /// requests whose sub-millisecond RTT does not reflect rendering capacity).
     pub fn ignore_rtt(&mut self) {
-        self.record_rtt = false;
+        self.core.feedback = Feedback::None;
     }
 
     #[inline]
     pub fn class(&self) -> WorkloadClass {
-        self.class
+        self.core.class
     }
 
     /// Create and attach the [`UpstreamWaitTracker`] of this request. While the tracker has a wait
     /// open, the request does not count against its class's concurrency limit.
     pub fn track_upstream_waits(&mut self) -> Arc<UpstreamWaitTracker> {
-        if let Some(existing) = &self.upstream_wait_tracker {
+        if let Some(existing) = &self.core.tracker {
             return Arc::clone(existing);
         }
         let tracker = Arc::new(if self.limiter.enabled {
-            let window: Arc<ClassWindow> = Arc::clone(self.limiter.window(self.class));
+            let window: Arc<ClassWindow> = Arc::clone(self.limiter.window(self.core.class));
             UpstreamWaitTracker::with_observer(window)
         } else {
             UpstreamWaitTracker::new()
         });
-        self.upstream_wait_tracker = Some(Arc::clone(&tracker));
+        self.core.tracker = Some(Arc::clone(&tracker));
         tracker
     }
 
     /// Attach a task-local [`UpstreamWaitTracker`] whose accumulated remote I/O wait time is
     /// subtracted from wall-clock RTT when this permit is dropped.
     pub fn set_upstream_wait_tracker(&mut self, tracker: Arc<UpstreamWaitTracker>) {
-        if let Some(existing) = &self.upstream_wait_tracker {
+        if let Some(existing) = &self.core.tracker {
             if Arc::ptr_eq(existing, &tracker) {
                 return;
             }
-            self.upstream_wait_extra = self.upstream_wait_extra.saturating_add(existing.finish());
+            self.core.extra = self.core.extra.saturating_add(existing.finish());
         }
-        self.upstream_wait_tracker = Some(tracker);
+        self.core.tracker = Some(tracker);
     }
 
     /// Record an explicit upstream origin wait duration to exclude from local server work time.
     pub fn record_upstream_wait(&mut self, wait: Duration) {
-        self.upstream_wait_extra = self.upstream_wait_extra.saturating_add(wait);
+        self.core.extra = self.core.extra.saturating_add(wait);
     }
 
     pub(crate) fn into_owned(mut self, engine: Arc<crate::engine::TileEngine>) -> OwnedAimdPermit {
-        self.released = true;
-        OwnedAimdPermit {
-            engine,
-            class: self.class,
-            started: self.started,
-            record_rtt: self.record_rtt,
-            reached_eof: false,
-            upstream_wait_tracker: self.upstream_wait_tracker.take(),
-            upstream_wait_extra: self.upstream_wait_extra,
-        }
+        let feedback = match self.core.feedback {
+            Feedback::Rtt => Feedback::RttIfEof(false),
+            Feedback::RttIfEof(eof) => Feedback::RttIfEof(eof),
+            Feedback::None | Feedback::Transferred => Feedback::None,
+        };
+        let core = PermitCore {
+            class: self.core.class,
+            started: self.core.started,
+            tracker: self.core.tracker.take(),
+            extra: self.core.extra,
+            feedback,
+        };
+        self.core.feedback = Feedback::Transferred;
+        OwnedAimdPermit { engine, core }
     }
 }
 
 impl Drop for AimdPermit<'_> {
     fn drop(&mut self) {
-        if !self.released {
-            let rtt = self.started.elapsed();
-            let tracked = self
-                .upstream_wait_tracker
-                .as_ref()
-                .map_or(Duration::ZERO, |t| t.finish());
-            let local_work = rtt
-                .saturating_sub(self.upstream_wait_extra)
-                .saturating_sub(tracked);
-            self.limiter
-                .release(self.class, local_work, self.record_rtt);
+        if !matches!(self.core.feedback, Feedback::Transferred) {
+            self.core.settle(self.limiter);
         }
     }
 }
@@ -751,12 +765,7 @@ impl AimdLimiter {
         if !self.enabled {
             return Some(AimdPermit {
                 limiter: self,
-                class,
-                started: Instant::now(),
-                record_rtt: false,
-                released: false,
-                upstream_wait_tracker: None,
-                upstream_wait_extra: Duration::ZERO,
+                core: PermitCore::new(class, Feedback::None),
             });
         }
         // Reserve the per-class window first via bounded CAS so a rejected Heavy request never
@@ -796,12 +805,7 @@ impl AimdLimiter {
         win.commit_admitted(self.epoch);
         Some(AimdPermit {
             limiter: self,
-            class,
-            started: Instant::now(),
-            record_rtt: true,
-            released: false,
-            upstream_wait_tracker: None,
-            upstream_wait_extra: Duration::ZERO,
+            core: PermitCore::new(class, Feedback::Rtt),
         })
     }
 
