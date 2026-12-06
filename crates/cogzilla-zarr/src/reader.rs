@@ -2816,6 +2816,14 @@ impl<'a> TemporalWindowRequest<'a> {
 
         let slot_plane = tw.checked_mul(th).unwrap_or(0);
         let total_state_elems = slot_dims.len().checked_mul(slot_plane).unwrap_or(0);
+        const MAX_BATCH_ELEMS: usize = 16 * 1024 * 1024;
+        enum Backend {
+            Cpu(Vec<TileTemporalAccumulator>),
+            Gpu {
+                session: Box<dyn TemporalGpuSession>,
+                started: Vec<bool>,
+            },
+        }
         let can_gpu = gpu
             .filter(|_| {
                 op.supports_gpu()
@@ -2826,22 +2834,24 @@ impl<'a> TemporalWindowRequest<'a> {
                         SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12
                     )
                     && tw <= 65_535
+                    && slot_plane <= MAX_BATCH_ELEMS
                     && total_state_elems > 0
             })
             .filter(|g| g.should_use_gpu(op, slices.len(), slot_dims.len(), tw, th));
-        let mut gpu_session = can_gpu.and_then(|g| g.start_session(total_state_elems).ok());
-
-        let mut accumulators = if gpu_session.is_none() {
-            slot_dims
-                .iter()
-                .map(|&(_, _, vw, vh)| {
-                    TileTemporalAccumulator::new_with_params(op, params, tw, th, vw, vh)
-                })
-                .collect()
-        } else {
-            Vec::new()
+        let mut backend = match can_gpu.and_then(|g| g.start_session(total_state_elems).ok()) {
+            Some(session) => Backend::Gpu {
+                session,
+                started: vec![false; slot_dims.len()],
+            },
+            None => Backend::Cpu(
+                slot_dims
+                    .iter()
+                    .map(|&(_, _, vw, vh)| {
+                        TileTemporalAccumulator::new_with_params(op, params, tw, th, vw, vh)
+                    })
+                    .collect(),
+            ),
         };
-        let mut slot_started = vec![false; slot_dims.len()];
         let prefix = array_prefix.trim_matches('/');
         let concurrency = max_concurrency.max(1);
         let index_cache = Arc::new(ShardIndexCache::new());
@@ -2889,26 +2899,57 @@ impl<'a> TemporalWindowRequest<'a> {
         while let Some(res) = chunk_stream.next().await {
             let (tz_pos, slot, decoded) = res?;
             let (_, _, vw, vh) = slot_dims[slot];
-            let Some(bytes) = decoded else {
-                let y_opt = *v3_unwritten_fill_y.get_or_insert_with(|| {
-                    (meta.version == ZarrVersion::V3)
-                        .then(|| encode_storage_fill_sample_bytes(meta, plan.dtype))
-                        .flatten()
-                        .and_then(|(buf, len)| {
-                            let y = plan.sample_at(&buf[..len], 0);
-                            y.as_f64().is_finite().then_some(y)
-                        })
-                });
-                let Some(y) = y_opt else {
-                    continue;
-                };
-                if let Some(session) = gpu_session.as_mut() {
-                    let tz_slices = &plan.tz_groups[tz_pos].1;
-                    let slice_elems = vw.saturating_mul(vh);
-                    // Keep each host staging buffer <= 64 MiB (16M f32s) per GPU push.
-                    let max_batch_t = (16 * 1024 * 1024 / slice_elems.max(1)).max(1);
-                    for sub in tz_slices.chunks(max_batch_t) {
-                        let batch_f32 = vec![y.as_f64() as f32; sub.len() * slice_elems];
+            enum Samples<'a> {
+                Decoded(&'a [u8]),
+                Fill(TemporalSample),
+            }
+            let source = match decoded.as_deref() {
+                Some(bytes) if bytes.len() < plan.expected_bytes => {
+                    return Err(ZarrError::Codec {
+                        codec: "chunk".into(),
+                        chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
+                        detail: format!(
+                            "decoded N-D chunk len {} < expected {}",
+                            bytes.len(),
+                            plan.expected_bytes
+                        ),
+                    });
+                }
+                Some(bytes) => Samples::Decoded(bytes),
+                None => {
+                    let Some(fill) = *v3_unwritten_fill_y.get_or_insert_with(|| {
+                        (meta.version == ZarrVersion::V3)
+                            .then(|| encode_storage_fill_sample_bytes(meta, plan.dtype))
+                            .flatten()
+                            .and_then(|(buf, len)| {
+                                let y = plan.sample_at(&buf[..len], 0);
+                                y.as_f64().is_finite().then_some(y)
+                            })
+                    }) else {
+                        continue;
+                    };
+                    Samples::Fill(fill)
+                }
+            };
+            let sample = |lz, r, c| match source {
+                Samples::Decoded(bytes) => plan.sample_at(bytes, plan.elem_index(lz, r, c)),
+                Samples::Fill(fill) => fill,
+            };
+            let slices = &plan.tz_groups[tz_pos].1;
+            match &mut backend {
+                Backend::Gpu { session, started } => {
+                    let slice_elems = vw * vh;
+                    let max_batch_t = MAX_BATCH_ELEMS / slice_elems.max(1);
+                    for sub in slices.chunks(max_batch_t) {
+                        let mut batch_f32 = Vec::with_capacity(sub.len() * slice_elems);
+                        for s in sub {
+                            for r in 0..vh {
+                                for c in 0..vw {
+                                    let y = sample(s.lz, r, c).as_f64();
+                                    batch_f32.push(if y.is_finite() { y as f32 } else { f32::NAN });
+                                }
+                            }
+                        }
                         let t_vals_f32: Vec<f32> = sub.iter().map(|s| s.t_val as f32).collect();
                         let last_flags: Vec<bool> = sub.iter().map(|s| s.is_last).collect();
                         session
@@ -2920,31 +2961,32 @@ impl<'a> TemporalWindowRequest<'a> {
                                 slices_f32: &batch_f32,
                                 t_vals: &t_vals_f32,
                                 is_last: &last_flags,
-                                merge: slot_started[slot],
+                                merge: started[slot],
                             })
                             .map_err(|detail| ZarrError::Codec {
                                 codec: "gpu-temporal".into(),
                                 chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
                                 detail,
                             })?;
-                        slot_started[slot] = true;
+                        started[slot] = true;
                     }
-                } else {
+                }
+                Backend::Cpu(accumulators) => {
                     let acc = &mut accumulators[slot];
-                    for s in &plan.tz_groups[tz_pos].1 {
-                        let (sin_wt, cos_wt) = if is_harmonic {
+                    for s in slices {
+                        let trig = if is_harmonic {
                             (omega * s.t_val).sin_cos()
                         } else {
                             (0.0, 0.0)
                         };
                         for r in 0..vh {
-                            let px_row = r * tw;
                             for c in 0..vw {
+                                let y = sample(s.lz, r, c);
                                 acc.update_pixel_with_trig(
-                                    px_row + c,
+                                    r * tw + c,
                                     y,
                                     s.t_val,
-                                    (sin_wt, cos_wt),
+                                    trig,
                                     s.is_last,
                                     s.duration_days,
                                 );
@@ -2952,111 +2994,41 @@ impl<'a> TemporalWindowRequest<'a> {
                         }
                     }
                 }
-                continue;
-            };
-            if bytes.len() < plan.expected_bytes {
-                return Err(ZarrError::Codec {
-                    codec: "chunk".into(),
-                    chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
-                    detail: format!(
-                        "decoded N-D chunk len {} < expected {}",
-                        bytes.len(),
-                        plan.expected_bytes
-                    ),
-                });
-            }
-            if let Some(session) = gpu_session.as_mut() {
-                let tz_slices = &plan.tz_groups[tz_pos].1;
-                let mut batch_f32 = Vec::with_capacity(tz_slices.len() * vw * vh);
-                let mut t_vals_f32 = Vec::with_capacity(tz_slices.len());
-                let mut last_flags = Vec::with_capacity(tz_slices.len());
-                for s in tz_slices {
-                    t_vals_f32.push(s.t_val as f32);
-                    last_flags.push(s.is_last);
-                    for r in 0..vh {
-                        for c in 0..vw {
-                            let y = plan.decode_sample(&bytes, s.lz, r, c);
-                            batch_f32.push(if y.is_finite() { y as f32 } else { f32::NAN });
-                        }
-                    }
-                }
-                session
-                    .push_slot_batch(TemporalGpuSlotBatch {
-                        state_base: (slot * slot_plane) as u32,
-                        state_row_stride: tw as u32,
-                        vw: vw as u32,
-                        vh: vh as u32,
-                        slices_f32: &batch_f32,
-                        t_vals: &t_vals_f32,
-                        is_last: &last_flags,
-                        merge: slot_started[slot],
-                    })
-                    .map_err(|detail| ZarrError::Codec {
-                        codec: "gpu-temporal".into(),
-                        chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
-                        detail,
-                    })?;
-                slot_started[slot] = true;
-            } else {
-                let acc = &mut accumulators[slot];
-                for s in &plan.tz_groups[tz_pos].1 {
-                    let (sin_wt, cos_wt) = if is_harmonic {
-                        (omega * s.t_val).sin_cos()
-                    } else {
-                        (0.0, 0.0)
-                    };
-                    for r in 0..vh {
-                        let px_row = r * tw;
-                        for c in 0..vw {
-                            let y = plan.sample_at(&bytes, plan.elem_index(s.lz, r, c));
-                            acc.update_pixel_with_trig(
-                                px_row + c,
-                                y,
-                                s.t_val,
-                                (sin_wt, cos_wt),
-                                s.is_last,
-                                s.duration_days,
-                            );
-                        }
-                    }
-                }
             }
         }
 
-        let blocks = if let Some(session) = gpu_session {
-            let gpu_out = session
-                .finish_grid(op, tw as u32)
-                .map_err(|detail| ZarrError::Codec {
-                    codec: "gpu-temporal".into(),
-                    chunk_key: prefix.into(),
-                    detail,
-                })?;
-            slot_dims
-                .iter()
-                .enumerate()
-                .map(|(slot, &(_, _, vw, vh))| {
-                    let start = slot * slot_plane;
-                    let mut slab = AlignedF32Slab::new_uninit(slot_plane);
-                    slab.as_mut_slice()
-                        .copy_from_slice(&gpu_out[start..start + slot_plane]);
-                    let stats = compute_stats_f32(slab.as_slice(), tw, vw, vh);
-                    if stats.all_nodata {
-                        None
-                    } else {
-                        Some(DecodedBand {
+        let blocks = match backend {
+            Backend::Gpu { session, .. } => {
+                let gpu_out =
+                    session
+                        .finish_grid(op, tw as u32)
+                        .map_err(|detail| ZarrError::Codec {
+                            codec: "gpu-temporal".into(),
+                            chunk_key: prefix.into(),
+                            detail,
+                        })?;
+                slot_dims
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &(_, _, vw, vh))| {
+                        let start = slot * slot_plane;
+                        let mut slab = AlignedF32Slab::new_uninit(slot_plane);
+                        slab.as_mut_slice()
+                            .copy_from_slice(&gpu_out[start..start + slot_plane]);
+                        let stats = compute_stats_f32(slab.as_slice(), tw, vw, vh);
+                        (!stats.all_nodata).then_some(DecodedBand {
                             data: BandData::F32(slab),
                             width: vw as u32,
                             height: vh as u32,
                             stats,
                         })
-                    }
-                })
-                .collect()
-        } else {
-            accumulators
+                    })
+                    .collect()
+            }
+            Backend::Cpu(accumulators) => accumulators
                 .into_iter()
                 .map(TileTemporalAccumulator::finalize)
-                .collect()
+                .collect(),
         };
         Ok(ZarrWindowBlocks {
             window,

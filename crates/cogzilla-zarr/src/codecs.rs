@@ -387,13 +387,21 @@ pub fn decode_chunk_with_shape(
     meta.require_readable()?;
     let (logical_bytes, stages) = resolve_stage_plan(meta, chunk_shape, codecs, chunk_key)?;
     let mut buf = raw.to_vec();
-    let mut endian_handled = false;
+    enum BufferOrder {
+        Wire,
+        Native,
+    }
+    let mut order = BufferOrder::Wire;
 
     // Decode runs in reverse of declared (encode) order: outermost bytes-to-bytes first, then
     // array-to-bytes (`bytes`), then array-to-array (`transpose`, `fixedscaleoffset`, `delta`,
     // `astype`, `bitround`, `quantize`).
     for stage in stages.iter().rev() {
         let exact_expected = stage.decoded_size;
+        let in_endian = match order {
+            BufferOrder::Wire => stage.wire_endian,
+            BufferOrder::Native => native_endian(),
+        };
         match &stage.op {
             StageOp::Checksum(checksum) => checksum.strip(&mut buf, chunk_key)?,
             StageOp::Gzip => buf = decompress_bytes_stage("gzip", &buf, exact_expected, chunk_key)?,
@@ -412,7 +420,7 @@ pub fn decode_chunk_with_shape(
             StageOp::Bytes(endian) => {
                 ensure_exact_len(&buf, stage.wire_bytes, "bytes", chunk_key)?;
                 convert_endian_to_native(&mut buf, stage.wire_dtype.component_bytes(), *endian);
-                endian_handled = true;
+                order = BufferOrder::Native;
             }
             StageOp::Transpose { order, input_shape } => {
                 ensure_exact_len(&buf, stage.wire_bytes, "transpose", chunk_key)?;
@@ -428,33 +436,8 @@ pub fn decode_chunk_with_shape(
                 // Numcodecs decodes by viewing the integer bits as the same-width float.
                 ensure_exact_len(&buf, stage.wire_bytes, "bitround", chunk_key)?;
             }
-            StageOp::Quantize => {
-                ensure_exact_len(&buf, stage.wire_bytes, "quantize", chunk_key)?;
-                if stage.wire_dtype != stage.logical_dtype
-                    || (!endian_handled && stage.wire_endian != stage.logical_endian)
-                {
-                    let in_endian = if endian_handled {
-                        native_endian()
-                    } else {
-                        stage.wire_endian
-                    };
-                    buf = scientific::decode_astype(
-                        &buf,
-                        stage.wire_dtype,
-                        in_endian,
-                        stage.logical_dtype,
-                        chunk_key,
-                    )?;
-                    endian_handled = true;
-                }
-            }
             StageOp::FixedScaleOffset { scale, offset } => {
                 ensure_exact_len(&buf, stage.wire_bytes, "fixedscaleoffset", chunk_key)?;
-                let in_endian = if endian_handled {
-                    native_endian()
-                } else {
-                    stage.wire_endian
-                };
                 buf = scientific::decode_fixedscaleoffset(
                     &buf,
                     stage.wire_dtype,
@@ -464,15 +447,10 @@ pub fn decode_chunk_with_shape(
                     *offset,
                     chunk_key,
                 )?;
-                endian_handled = true;
+                order = BufferOrder::Native;
             }
             StageOp::Delta => {
                 ensure_exact_len(&buf, stage.wire_bytes, "delta", chunk_key)?;
-                let in_endian = if endian_handled {
-                    native_endian()
-                } else {
-                    stage.wire_endian
-                };
                 buf = scientific::decode_delta(
                     &buf,
                     stage.wire_dtype,
@@ -480,15 +458,18 @@ pub fn decode_chunk_with_shape(
                     stage.logical_dtype,
                     chunk_key,
                 )?;
-                endian_handled = true;
+                order = BufferOrder::Native;
             }
-            StageOp::AsType => {
-                ensure_exact_len(&buf, stage.wire_bytes, "astype", chunk_key)?;
-                let in_endian = if endian_handled {
-                    native_endian()
-                } else {
-                    stage.wire_endian
-                };
+            StageOp::AsType | StageOp::Quantize => {
+                let quantize = matches!(&stage.op, StageOp::Quantize);
+                let codec = if quantize { "quantize" } else { "astype" };
+                ensure_exact_len(&buf, stage.wire_bytes, codec, chunk_key)?;
+                if quantize
+                    && stage.wire_dtype == stage.logical_dtype
+                    && (matches!(order, BufferOrder::Native) || in_endian == stage.logical_endian)
+                {
+                    continue;
+                }
                 buf = scientific::decode_astype(
                     &buf,
                     stage.wire_dtype,
@@ -496,12 +477,12 @@ pub fn decode_chunk_with_shape(
                     stage.logical_dtype,
                     chunk_key,
                 )?;
-                endian_handled = true;
+                order = BufferOrder::Native;
             }
             StageOp::Pcodec => {
                 let expected_elems = stage.wire_bytes / stage.wire_dtype.bytes_per_sample();
                 buf = scientific::decode_pcodec(&buf, stage.wire_dtype, expected_elems, chunk_key)?;
-                endian_handled = true;
+                order = BufferOrder::Native;
             }
         }
     }
@@ -579,7 +560,11 @@ pub fn decode_string_chunk(
     };
 
     let mut buf = raw.to_vec();
-    let mut endian_handled = false;
+    enum BufferOrder {
+        Wire,
+        Native,
+    }
+    let mut order = BufferOrder::Wire;
     let stages = meta
         .codecs
         .iter()
@@ -607,7 +592,7 @@ pub fn decode_string_chunk(
                     let endian = parse_bytes_endian(&codec.configuration, swap_unit > 1)?;
                     ensure_exact_len(&buf, exp, "bytes", chunk_key)?;
                     convert_endian_to_native(&mut buf, swap_unit, endian);
-                    endian_handled = true;
+                    order = BufferOrder::Native;
                 }
             }
             other => {
@@ -646,7 +631,7 @@ pub fn decode_string_chunk(
             if *len == 0 {
                 return Ok(vec![String::new(); valid_elems]);
             }
-            if meta.version == ZarrVersion::V2 && !endian_handled {
+            if meta.version == ZarrVersion::V2 && matches!(order, BufferOrder::Wire) {
                 convert_endian_to_native(&mut buf, 4, *endianness);
             }
             let elem_bytes = len * 4;
