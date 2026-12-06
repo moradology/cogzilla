@@ -112,6 +112,58 @@ pub(crate) fn bitround_wire_dtype(
     Ok(if v2 && keepbits < max_bits { rounded_dtype } else { logical_dtype })
 }
 
+fn validate_stage_dtype_field(
+    cfg: &Value,
+    field: &str,
+    codec: &str,
+    logical_dtype: SampleType,
+    chunk_key: &str,
+    require_float: bool,
+) -> Result<(), ZarrError> {
+    if let Some((dt, _)) = parse_optional_dtype_field(cfg, field, codec, chunk_key)? {
+        if require_float && !is_float_dtype(dt) {
+            return Err(codec_err(
+                codec,
+                chunk_key,
+                format!("{codec} {field} must be floating-point, got {}", dt.numpy_name()),
+            ));
+        }
+        if dt != logical_dtype {
+            return Err(codec_err(
+                codec,
+                chunk_key,
+                format!(
+                    "{codec} {field} {} does not match stage dtype {}",
+                    dt.numpy_name(),
+                    logical_dtype.numpy_name()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_optional_wire_dtype(
+    cfg: &Value,
+    codec: &str,
+    logical_dtype: SampleType,
+    logical_endian: Endianness,
+    chunk_key: &str,
+    require_float: bool,
+) -> Result<(SampleType, Endianness), ZarrError> {
+    if let Some((ast, ast_end)) = parse_optional_dtype_field(cfg, "astype", codec, chunk_key)? {
+        if require_float && !is_float_dtype(ast) {
+            return Err(codec_err(
+                codec,
+                chunk_key,
+                format!("{codec} astype must be floating-point, got {}", ast.numpy_name()),
+            ));
+        }
+        return Ok((ast, ast_end.unwrap_or_else(native_endian)));
+    }
+    Ok((logical_dtype, logical_endian))
+}
+
 /// Validated configuration for `quantize` (returns wire `(dtype, endian)`).
 pub(crate) fn parse_quantize_config(
     cfg: &Value,
@@ -136,37 +188,8 @@ pub(crate) fn parse_quantize_config(
             format!("digits must be an integer, got {digits_val}"),
         ));
     }
-    if let Some((dt, _)) = parse_optional_dtype_field(cfg, "dtype", "quantize", chunk_key)? {
-        if !is_float_dtype(dt) {
-            return Err(codec_err(
-                "quantize",
-                chunk_key,
-                format!("quantize dtype must be floating-point, got {}", dt.numpy_name()),
-            ));
-        }
-        if dt != logical_dtype {
-            return Err(codec_err(
-                "quantize",
-                chunk_key,
-                format!(
-                    "quantize dtype {} does not match stage dtype {}",
-                    dt.numpy_name(),
-                    logical_dtype.numpy_name()
-                ),
-            ));
-        }
-    }
-    if let Some((ast, ast_end)) = parse_optional_dtype_field(cfg, "astype", "quantize", chunk_key)? {
-        if !is_float_dtype(ast) {
-            return Err(codec_err(
-                "quantize",
-                chunk_key,
-                format!("quantize astype must be floating-point, got {}", ast.numpy_name()),
-            ));
-        }
-        return Ok((ast, ast_end.unwrap_or_else(native_endian)));
-    }
-    Ok((logical_dtype, logical_endian))
+    validate_stage_dtype_field(cfg, "dtype", "quantize", logical_dtype, chunk_key, true)?;
+    resolve_optional_wire_dtype(cfg, "quantize", logical_dtype, logical_endian, chunk_key, true)
 }
 
 /// Validated `fixedscaleoffset` parameters and resolved wire `(dtype, endian)`.
@@ -206,33 +229,17 @@ pub(crate) fn parse_fixedscaleoffset_config(
             format!("offset must be finite, got {offset}"),
         ));
     }
+    validate_stage_dtype_field(cfg, "dtype", "fixedscaleoffset", logical_dtype, chunk_key, false)?;
+    let (wire_dtype, wire_endian) = resolve_optional_wire_dtype(
+        cfg,
+        "fixedscaleoffset",
+        logical_dtype,
+        logical_endian,
+        chunk_key,
+        false,
+    )?;
 
-    if let Some((dt, _)) = parse_optional_dtype_field(cfg, "dtype", "fixedscaleoffset", chunk_key)?
-        && dt != logical_dtype
-    {
-        return Err(codec_err(
-            "fixedscaleoffset",
-            chunk_key,
-            format!(
-                "fixedscaleoffset dtype {} does not match stage dtype {}",
-                dt.numpy_name(),
-                logical_dtype.numpy_name()
-            ),
-        ));
-    }
-
-    let (wire_dtype, wire_endian) =
-        match parse_optional_dtype_field(cfg, "astype", "fixedscaleoffset", chunk_key)? {
-            Some((ast, ast_end)) => (ast, ast_end.unwrap_or_else(native_endian)),
-            None => (logical_dtype, logical_endian),
-        };
-
-    Ok(FixedScaleOffsetConfig {
-        scale,
-        offset,
-        wire_dtype,
-        wire_endian,
-    })
+    Ok(FixedScaleOffsetConfig { scale, offset, wire_dtype, wire_endian })
 }
 
 /// Validated `delta` wire `(dtype, endian)`.
@@ -246,23 +253,8 @@ pub(crate) fn parse_delta_config(
     if logical_dtype == SampleType::Bool {
         return Err(codec_err("delta", chunk_key, "delta does not support bool dtype"));
     }
-    if let Some((dt, _)) = parse_optional_dtype_field(cfg, "dtype", "delta", chunk_key)?
-        && dt != logical_dtype
-    {
-        return Err(codec_err(
-            "delta",
-            chunk_key,
-            format!(
-                "delta dtype {} does not match stage dtype {}",
-                dt.numpy_name(),
-                logical_dtype.numpy_name()
-            ),
-        ));
-    }
-    match parse_optional_dtype_field(cfg, "astype", "delta", chunk_key)? {
-        Some((ast, ast_end)) => Ok((ast, ast_end.unwrap_or_else(native_endian))),
-        None => Ok((logical_dtype, logical_endian)),
-    }
+    validate_stage_dtype_field(cfg, "dtype", "delta", logical_dtype, chunk_key, false)?;
+    resolve_optional_wire_dtype(cfg, "delta", logical_dtype, logical_endian, chunk_key, false)
 }
 
 /// Validated `astype` wire `(dtype, endian)`.
@@ -272,19 +264,7 @@ pub(crate) fn parse_astype_config(
     chunk_key: &str,
 ) -> Result<(SampleType, Endianness), ZarrError> {
     ensure_numeric_zarr_dtype(logical_dtype, "astype", chunk_key)?;
-    if let Some((dt, _)) = parse_optional_dtype_field(cfg, "decode_dtype", "astype", chunk_key)?
-        && dt != logical_dtype
-    {
-        return Err(codec_err(
-            "astype",
-            chunk_key,
-            format!(
-                "astype decode_dtype {} does not match stage dtype {}",
-                dt.numpy_name(),
-                logical_dtype.numpy_name()
-            ),
-        ));
-    }
+    validate_stage_dtype_field(cfg, "decode_dtype", "astype", logical_dtype, chunk_key, false)?;
     let Some((enc, enc_end)) =
         parse_optional_dtype_field(cfg, "encode_dtype", "astype", chunk_key)?
     else {
