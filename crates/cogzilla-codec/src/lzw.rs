@@ -348,48 +348,8 @@ impl LzwDecoder {
             if prev_entry == 0 && code >= 256 {
                 return Err(CodecError::Lzw("first code after CLEAR must be literal"));
             }
-            if code < 256 {
-                if out_pos == out_len {
-                    return excess(out_len + 1);
-                }
-                // SAFETY: Checked above that `out_pos < out_len`.
-                unsafe { *out_ptr.add(out_pos) = code as u8 };
-                if prev_entry != 0 && (cursor.next_code as usize) < MAX_TABLE {
-                    let new_entry = extend_entry(prev_entry, code as u8, prev_out_pos);
-                    cursor.insert::<true>(entries, new_entry);
-                }
-                prev_out_pos = out_pos;
-                prev_entry = (1u64 << 48) | (code as u64);
-                out_pos += 1;
-            } else if code < cursor.next_code {
-                // SAFETY: `code < cursor.next_code <= MAX_TABLE == entries.len()`.
-                let entry = unsafe { *entries.get_unchecked(code as usize) };
-                let len = (entry >> 48) as usize;
-                let first = entry as u8;
-                let avail = (out_len - out_pos).min(len);
-                if len <= 6 {
-                    let bytes = entry.to_le_bytes();
-                    // SAFETY: `avail <= len <= 6 <= 8` and `out_pos + avail <= out_len`; `bytes` is on the stack.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr.add(out_pos), avail);
-                    }
-                } else {
-                    let off = ((entry >> 16) & 0xFFFF_FFFF) as usize;
-                    // SAFETY: Dictionary entry `off..off+avail` precedes `out_pos` (non-overlapping) and `out_pos + avail <= out_len`.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(out_ptr.add(off), out_ptr.add(out_pos), avail);
-                    }
-                }
-                if avail < len {
-                    return excess(out_pos + len);
-                }
-                if (cursor.next_code as usize) < MAX_TABLE {
-                    let new_entry = extend_entry(prev_entry, first, prev_out_pos);
-                    cursor.insert::<true>(entries, new_entry);
-                }
-                prev_out_pos = out_pos;
-                prev_entry = entry;
-                out_pos += len;
+            if code < cursor.next_code {
+                emit_normal!(code, insert: prev_entry != 0, grow_width: true);
             } else if code == cursor.next_code {
                 let first = prev_entry as u8;
                 let prev_len = prev_entry >> 48;

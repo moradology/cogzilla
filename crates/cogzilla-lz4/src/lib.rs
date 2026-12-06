@@ -61,14 +61,9 @@ const RUN_MASK: usize = (1 << (8 - ML_BITS)) - 1;
 
 /// Read a variable-length extension starting at `src[*ip..]`.
 #[inline(always)]
-fn read_var_len(
-    src: &[u8],
-    ip: &mut usize,
-    ilimit: usize,
-    initial_check: bool,
-) -> Result<usize, DecodeError> {
+fn read_var_len(src: &[u8], ip: &mut usize, ilimit: usize) -> Result<usize, DecodeError> {
     let mut pos = *ip;
-    if initial_check && pos >= ilimit {
+    if pos >= ilimit {
         return Err(DecodeError);
     }
     let Some(&first) = src.get(pos) else {
@@ -76,9 +71,6 @@ fn read_var_len(
     };
     pos += 1;
     let mut length = first as usize;
-    if pos > ilimit {
-        return Err(DecodeError);
-    }
     if first != 255 {
         *ip = pos;
         return Ok(length);
@@ -522,7 +514,7 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError>
             } else {
                 ip += 1;
                 length = RUN_MASK;
-                let addl = read_var_len(src, &mut ip, iend_minus_15, true)?;
+                let addl = read_var_len(src, &mut ip, iend_minus_15)?;
                 length = length.wrapping_add(addl);
                 if op.checked_add(length).is_none() || ip.checked_add(length).is_none() {
                     return Err(DecodeError);
@@ -551,7 +543,7 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError>
                     continue 'fast;
                 }
             } else {
-                let addl = read_var_len(src, &mut ip, iend_minus_4, false)?;
+                let addl = read_var_len(src, &mut ip, iend_minus_4)?;
                 length = length.wrapping_add(addl).wrapping_add(MINMATCH);
                 if op.checked_add(length).is_none() {
                     return Err(DecodeError);
@@ -612,7 +604,7 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError>
                     }
 
                     if length == RUN_MASK {
-                        let addl = read_var_len(src, &mut ip, iend_minus_15, true)?;
+                        let addl = read_var_len(src, &mut ip, iend_minus_15)?;
                         length = length.wrapping_add(addl);
                         if op.checked_add(length).is_none() || ip.checked_add(length).is_none() {
                             return Err(DecodeError);
@@ -642,7 +634,7 @@ pub fn decompress_into(src: &[u8], dst: &mut [u8]) -> Result<usize, DecodeError>
                 length = token & ML_MASK;
             }
             if length == ML_MASK {
-                let addl = read_var_len(src, &mut ip, iend_minus_4, false)?;
+                let addl = read_var_len(src, &mut ip, iend_minus_4)?;
                 length = length.wrapping_add(addl);
                 if op.checked_add(length).is_none() {
                     return Err(DecodeError);

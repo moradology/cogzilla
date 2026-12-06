@@ -562,7 +562,7 @@ impl PmTilesHeader {
         let mut dir_range =
             checked_dir_range(self.root_dir_offset, self.root_dir_bytes, "root directory")?;
 
-        for depth in 0..=MAX_LEAF_DEPTH {
+        for depth in 0.. {
             let expected_len = usize::try_from(dir_range.len()).map_err(|_| {
                 PmTilesError::InvalidDirectory(format!(
                     "PMTiles directory range {dir_range} length exceeds usize"
@@ -582,9 +582,7 @@ impl PmTilesHeader {
             }
         }
 
-        Err(PmTilesError::InvalidDirectory(format!(
-            "PMTiles leaf directory depth exceeded maximum allowed nesting ({MAX_LEAF_DEPTH})"
-        )))
+        unreachable!("unbounded depth iterator exhausted")
     }
 
     /// Resolve an XYZ [`TileCoord`] against this archive header using a caller-supplied async
@@ -618,7 +616,7 @@ impl PmTilesHeader {
         let mut dir_range =
             checked_dir_range(self.root_dir_offset, self.root_dir_bytes, "root directory")?;
 
-        for depth in 0..=MAX_LEAF_DEPTH {
+        for depth in 0.. {
             let expected_len = usize::try_from(dir_range.len()).map_err(|_| {
                 PmTilesError::InvalidDirectory(format!(
                     "PMTiles directory range {dir_range} length exceeds usize"
@@ -643,11 +641,7 @@ impl PmTilesHeader {
             }
         }
 
-        Err(LookupError::PmTiles(PmTilesError::InvalidDirectory(
-            format!(
-                "PMTiles leaf directory depth exceeded maximum allowed nesting ({MAX_LEAF_DEPTH})"
-            ),
-        )))
+        unreachable!("unbounded depth iterator exhausted")
     }
 }
 
