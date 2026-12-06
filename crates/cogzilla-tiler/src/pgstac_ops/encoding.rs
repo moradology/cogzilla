@@ -30,6 +30,16 @@ pub struct MosaicColormap {
 impl MosaicColormap {
     /// `None` for a map with nothing in it, which TiTiler takes as no map at all.
     pub fn parse(json: &str) -> Result<Option<Self>, TilerError> {
+        Self::parse_with_options(json, false, false)
+    }
+
+    /// Like [`Self::parse`], forwarding `has_rescale` and `linear` (`colormap_type=linear`)
+    /// to [`CustomColormap::parse_opt`].
+    pub fn parse_with_options(
+        json: &str,
+        has_rescale: bool,
+        linear: bool,
+    ) -> Result<Option<Self>, TilerError> {
         let given: Value = serde_json::from_str(json)
             .map_err(|e| TilerError::BadRequest(format!("invalid colormap JSON: {e}")))?;
         let every_byte = match &given {
@@ -40,10 +50,14 @@ impl MosaicColormap {
                     "a colormap takes at most {MAX_COLORMAP_INTERVALS} intervals"
                 )));
             }
-            Value::Object(classes) => classes.len() == 256 && (0..256).all(|k| classes.contains_key(&k.to_string())),
+            Value::Object(classes) if !linear => {
+                classes.len() == 256 && (0..256).all(|k| classes.contains_key(&k.to_string()))
+            }
             _ => false,
         };
-        let Some(map) = CustomColormap::parse_opt(json, false, false).map_err(TilerError::BadRequest)? else {
+        let Some(map) =
+            CustomColormap::parse_opt(json, has_rescale, linear).map_err(TilerError::BadRequest)?
+        else {
             return Ok(None);
         };
         Ok(Some(Self { map, every_byte }))
@@ -69,7 +83,10 @@ impl MosaicColormap {
                 let x = scaled.map_or(v, |(min, max)| f32::from(rescale_byte(v, min, max)));
                 spans.iter().rev().find(|(low, high, _)| x >= *low && x < *high).map_or(NOTHING, |span| span.2)
             }
-            CustomColormap::Linear { .. } => NOTHING,
+            CustomColormap::Linear { .. } => {
+                let (min, max) = scaled.unwrap_or((0.0, 255.0));
+                self.map.lookup_range(v, min, max)
+            }
         }
     }
 }
