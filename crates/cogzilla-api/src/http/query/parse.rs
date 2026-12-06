@@ -200,10 +200,32 @@ pub(super) fn parse_query_with_dialect(q: Option<&str>, dialect: QueryDialect) -
     parse_query_with_opts(q, ParseOpts { dialect, ..ParseOpts::default() })
 }
 
+enum AlgorithmParamsOutcome {
+    Object,
+    NonObject,
+    Unreadable(String),
+}
+
+struct AlgParamsState {
+    remaining: usize,
+    outcome: Option<AlgorithmParamsOutcome>,
+}
+
 pub(super) fn parse_query_with_opts(q: Option<&str>, mut opts: ParseOpts<'_>) -> ParsedQuery {
     let mut pq = new_parsed_query();
     let Some(q) = q else { return pq };
     let mut pq_errors: Vec<QueryParseError> = Vec::new();
+    let mut alg_params = AlgParamsState {
+        remaining: q
+            .split('&')
+            .filter(|s| !s.is_empty())
+            .filter(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(raw_k, _)| query_key(raw_k) == "algorithm_params")
+            })
+            .count(),
+        outcome: None,
+    };
     #[cfg(feature = "pgstac")]
     if opts.normalize_numbers {
         let mut changed = false;
@@ -218,7 +240,7 @@ pub(super) fn parse_query_with_opts(q: Option<&str>, mut opts: ParseOpts<'_>) ->
                         changed = true;
                     }
                     if !effective.is_empty() {
-                        parse_single_part(effective.as_ref(), &mut pq, &mut pq_errors, &mut opts);
+                        parse_single_part(effective.as_ref(), &mut pq, &mut pq_errors, &mut opts, &mut alg_params);
                     }
                     kept.push(effective);
                 }
@@ -229,14 +251,14 @@ pub(super) fn parse_query_with_opts(q: Option<&str>, mut opts: ParseOpts<'_>) ->
         }
     } else {
         for pair in q.split('&').filter(|s| !s.is_empty()) {
-            parse_single_part(pair, &mut pq, &mut pq_errors, &mut opts);
+            parse_single_part(pair, &mut pq, &mut pq_errors, &mut opts, &mut alg_params);
         }
     }
     #[cfg(not(feature = "pgstac"))]
     for pair in q.split('&').filter(|s| !s.is_empty()) {
-        parse_single_part(pair, &mut pq, &mut pq_errors, &mut opts);
+        parse_single_part(pair, &mut pq, &mut pq_errors, &mut opts, &mut alg_params);
     }
-    finalize_parsed_query(&mut pq, pq_errors);
+    finalize_parsed_query(&mut pq, pq_errors, alg_params.outcome);
     pq
 }
 
@@ -245,6 +267,7 @@ fn parse_single_part(
     pq: &mut ParsedQuery,
     pq_errors: &mut Vec<QueryParseError>,
     opts: &mut ParseOpts<'_>,
+    alg_params: &mut AlgParamsState,
 ) {
         let kv = pair.split_once('=');
         let (raw_k, v) = kv.unwrap_or((pair, ""));
@@ -374,11 +397,17 @@ fn parse_single_part(
             },
             "algorithm" => pq.algorithm = Some(percent_decode(v).to_ascii_lowercase()),
             "algorithm_params" => {
-                let dec = percent_decode(v);
-                match serde_json::from_str::<serde_json::Value>(&dec) {
-                    Ok(serde_json::Value::Object(obj)) => apply_algorithm_params_obj(pq, obj, &mut bad),
-                    Ok(_) => pq.algorithm_error = Some("algorithm_params should be a JSON object".into()),
-                    Err(_) => pq.algorithm_params_unread = Some(dec),
+                alg_params.remaining = alg_params.remaining.saturating_sub(1);
+                if alg_params.remaining == 0 {
+                    let dec = percent_decode(v);
+                    alg_params.outcome = Some(match serde_json::from_str::<serde_json::Value>(&dec) {
+                        Ok(serde_json::Value::Object(obj)) => {
+                            apply_algorithm_params_obj(pq, obj, &mut bad);
+                            AlgorithmParamsOutcome::Object
+                        }
+                        Ok(_) => AlgorithmParamsOutcome::NonObject,
+                        Err(_) => AlgorithmParamsOutcome::Unreadable(dec),
+                    });
                 }
             }
             "azimuth" => match parse_f32_fin(v) {
@@ -481,7 +510,11 @@ fn parse_single_part(
         }
 }
 
-fn finalize_parsed_query(pq: &mut ParsedQuery, pq_errors: Vec<QueryParseError>) {
+fn finalize_parsed_query(
+    pq: &mut ParsedQuery,
+    pq_errors: Vec<QueryParseError>,
+    alg_params_outcome: Option<AlgorithmParamsOutcome>,
+) {
     if pq.colormap_name_set {
         pq.custom_colormap_json = None;
     }
@@ -495,12 +528,24 @@ fn finalize_parsed_query(pq: &mut ParsedQuery, pq_errors: Vec<QueryParseError>) 
         let crop = pq.alg_buffer.unwrap_or(default_crop).min(pq.buffer);
         pq.buffer = (pq.buffer - crop).max(0.0);
     }
-    match (pq.algorithm.as_deref(), pq.algorithm_params.as_ref()) {
-        (Some(alg), Some(params)) => pq.algorithm_error = algorithm_params::check(alg, params).err(),
-        (None, _) => pq.algorithm_error = None,
-        _ => {}
+    match alg_params_outcome {
+        Some(AlgorithmParamsOutcome::Object) => {
+            if let (Some(alg), Some(params)) = (pq.algorithm.as_deref(), pq.algorithm_params.as_ref()) {
+                pq.algorithm_error = algorithm_params::check(alg, params).err();
+            }
+        }
+        Some(AlgorithmParamsOutcome::NonObject) => {
+            if pq.algorithm.is_some() {
+                pq.algorithm_error = Some("algorithm_params should be a JSON object".into());
+            }
+        }
+        Some(AlgorithmParamsOutcome::Unreadable(raw)) => {
+            pq.algorithm_params_unread = Some(raw);
+        }
+        None => {}
     }
     if pq.algorithm_error.is_none()
+        && pq.algorithm_params_unread.is_none()
         && let (Some(alg), Some(r)) = (pq.algorithm.as_deref(), pq.radius)
         && let Some(def) = cogzilla_tiler::algorithms::lookup_algorithm(alg)
         && let Some(pdef) = def.params.iter().find(|p| p.name == "radius")
@@ -770,6 +815,24 @@ mod tests {
         // Unparseable JSON is captured in algorithm_params_unread.
         let unread = parse_query(Some("algorithm_params=%7Bnot-json"));
         assert_eq!(unread.algorithm_params_unread.as_deref(), Some("{not-json"));
+
+        // Repeated algorithm_params uses only the effective (last) occurrence at its position.
+        let dup_non_obj = parse_query(Some("algorithm=hillshade&algorithm_params={}&algorithm_params=[]"));
+        assert_eq!(
+            dup_non_obj.algorithm_error.as_deref(),
+            Some("algorithm_params should be a JSON object")
+        );
+        assert!(dup_non_obj.algorithm_params.is_none());
+        assert!(dup_non_obj.algorithm_params_unread.is_none());
+
+        let dup_reset = parse_query(Some("algorithm_params=%7B%22azimuth%22%3A180%7D&algorithm_params={}"));
+        assert_eq!(dup_reset.azimuth, cogzilla_tiler::algorithms::DemParams::default().azimuth);
+        assert_eq!(dup_reset.azimuth_param, None);
+        assert_eq!(dup_reset.algorithm_params, Some(serde_json::Map::new()));
+
+        let ordered = parse_query(Some("azimuth=120&algorithm_params=%7B%22azimuth%22%3A180%7D&algorithm_params={}"));
+        assert_eq!(ordered.azimuth, 120.0);
+        assert_eq!(ordered.azimuth_param, None);
     }
 
     #[test]

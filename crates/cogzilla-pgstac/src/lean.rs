@@ -9,6 +9,7 @@
 //!
 //! It is never the only path: whatever it cannot answer, `geojsonsearch` answers.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -373,7 +374,7 @@ impl Plan {
             time_limit: Duration::from_secs(limits.time_limit_secs.max(0) as u64),
             started: Instant::now(),
             kept: Vec::new(),
-            owed: Vec::new(),
+            pending: HashMap::new(),
             counter: 1,
             scanned: 1,
             queries: 0,
@@ -443,10 +444,10 @@ impl Plan {
             }
             if !matches!(step, Step::Aside(_))
                 && !(opens_empty && walk.scanned >= first_limit)
-                && !walk.owed.is_empty()
+                && !walk.pending.is_empty()
             {
                 let asked = Instant::now();
-                let found = owed_hrefs(&tx, &mut walk.kept, &walk.owed, assets).await?;
+                let found = owed_hrefs(&tx, &mut walk.kept, &mut walk.pending, assets).await?;
                 walk.in_queries += asked.elapsed();
                 walk.queries += 1;
                 if !found {
@@ -574,6 +575,9 @@ enum Step {
     Aside(Aside),
 }
 
+/// (table, collection, id) of each item awaiting hrefs, mapped to its position in `kept`.
+type PendingHrefs = HashMap<(String, String, String), usize>;
+
 /// The state of `geometrysearch`'s loop.
 struct Walk<'a> {
     assets: &'a [String],
@@ -584,8 +588,7 @@ struct Walk<'a> {
     time_limit: Duration,
     started: Instant,
     kept: Vec<MosaicItem>,
-    /// Items kept without their hrefs: where they are in `kept`, and the table they came from.
-    owed: Vec<(usize, String)>,
+    pending: PendingHrefs,
     /// pgSTAC's counters, which start at one.
     counter: i64,
     scanned: i64,
@@ -623,7 +626,16 @@ impl Walk<'_> {
                     }
                 }
                 None if self.assets.is_empty() => {}
-                None => self.owed.push((self.kept.len(), row.try_get(4).map_err(shape)?)),
+                None => {
+                    let key = (
+                        row.try_get(4).map_err(shape)?,
+                        row.try_get(1).map_err(shape)?,
+                        item.id.clone(),
+                    );
+                    if self.pending.insert(key, self.kept.len()).is_some() {
+                        return Ok(Step::Aside(Aside::Asset));
+                    }
+                }
             }
             self.kept.push(item);
             if self.counter >= self.items_limit
@@ -677,24 +689,20 @@ fn set_hrefs(
     true
 }
 
-/// Read the hrefs of the items in `owed`, each from the table its row came from: one
+/// Read the hrefs of the items in `pending`, each from the table its row came from: one
 /// statement, a primary-key lookup per table. `false` when an item is gone or lacks an asset.
 async fn owed_hrefs(
     tx: &tokio_postgres::Transaction<'_>,
     kept: &mut [MosaicItem],
-    owed: &[(usize, String)],
+    pending: &mut PendingHrefs,
     assets: &[String],
 ) -> Result<bool, PgStacError> {
     let asset_keys: Vec<&str> = assets.iter().map(String::as_str).collect();
     // Table name to the ids wanted from it. The names are Postgres's own rendering of a
     // table (`tableoid::regclass`), quoted where they need to be.
-    let mut tables: Vec<(&str, Vec<String>)> = Vec::new();
-    for (at, table) in owed {
-        let id = kept[*at].id.clone();
-        match tables.iter_mut().find(|(name, _)| name == table) {
-            Some((_, ids)) => ids.push(id),
-            None => tables.push((table.as_str(), vec![id])),
-        }
+    let mut tables: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (table, _, id) in pending.keys() {
+        tables.entry(table).or_default().push(id);
     }
     let mut sql = String::new();
     let mut params: Vec<(&(dyn ToSql + Sync), Type)> = vec![(&asset_keys, Type::TEXT_ARRAY)];
@@ -706,31 +714,29 @@ async fn owed_hrefs(
         let hrefs = HREFS.replace("$3", "$1");
         let self_href = SELF_HREF_WHEN_RELATIVE.replace("$3", "$1");
         sql.push_str(&format!(
-            "SELECT {n}::int4, id, {hrefs}, {self_href} FROM {table} WHERE id = ANY(${})",
+            "SELECT tableoid::regclass::text, collection, id, {hrefs}, {self_href} FROM {table} WHERE id = ANY(${})",
             n + 2
         ));
         params.push((ids, Type::TEXT_ARRAY));
     }
     let rows = tx.query_typed(&sql, &params).await?;
     let shape = |e: tokio_postgres::Error| PgStacError::Shape(e.to_string());
-    let mut filled = 0;
     for row in &rows {
-        let table: i32 = row.try_get(0).map_err(shape)?;
-        let id: &str = row.try_get(1).map_err(shape)?;
-        let hrefs: Vec<Option<String>> = row.try_get(2).map_err(shape)?;
-        let self_href: Option<String> = row.try_get(3).map_err(shape)?;
-        let Some((name, _)) = tables.get(table as usize) else {
+        let key = (
+            row.try_get(0).map_err(shape)?,
+            row.try_get(1).map_err(shape)?,
+            row.try_get(2).map_err(shape)?,
+        );
+        let Some(at) = pending.remove(&key) else {
             continue;
         };
-        let Some((at, _)) = owed.iter().find(|(at, from)| from == name && kept[*at].id == id) else {
-            continue;
-        };
-        if !set_hrefs(&mut kept[*at], assets, hrefs, self_href) {
+        let hrefs = row.try_get(3).map_err(shape)?;
+        let self_href = row.try_get(4).map_err(shape)?;
+        if !set_hrefs(&mut kept[at], assets, hrefs, self_href) {
             return Ok(false);
         }
-        filled += 1;
     }
-    Ok(filled == owed.len())
+    Ok(pending.is_empty())
 }
 
 #[cfg(test)]
