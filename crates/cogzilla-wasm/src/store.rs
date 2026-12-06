@@ -421,12 +421,18 @@ mod imp {
         WasmRangeCoalescer, abort_controller, create_abort_controller,
     };
 
-    #[derive(Clone)]
+    /// Abort handle exists only while pending, so aborting a settled flight is unrepresentable.
+    enum FlightState<T> {
+        Pending {
+            subscribers: usize,
+            abort: Option<JsValue>,
+        },
+        Settled(Result<T, IoError>),
+    }
+
     struct FlightEntry<T> {
         promise: js_sys::Promise,
-        outcome: Rc<RefCell<Option<Result<T, IoError>>>>,
-        subscribers: std::cell::Cell<usize>,
-        abort_controller: Option<JsValue>,
+        state: RefCell<FlightState<T>>,
     }
 
     type FlightSlot<T> = Rc<FlightEntry<T>>;
@@ -615,26 +621,28 @@ mod imp {
             }
             impl<K: Eq + std::hash::Hash + Clone + 'static, T: 'static> Drop for SubscriberGuard<K, T> {
                 fn drop(&mut self) {
-                    let prev = self.entry.subscribers.get();
-                    if prev > 0 {
-                        self.entry.subscribers.set(prev - 1);
-                    }
+                    let abort = match &mut *self.entry.state.borrow_mut() {
+                        FlightState::Pending { subscribers, abort } => {
+                            *subscribers = subscribers.saturating_sub(1);
+                            if *subscribers != 0 {
+                                return;
+                            }
+                            abort.take()
+                        }
+                        FlightState::Settled(_) => return,
+                    };
                     // When the last subscriber drops while the flight is still in progress,
                     // detach it by identity and abort its underlying `fetch()` transfer so a
                     // fresh same-key request does not join a stalled zero-subscriber promise
                     // and cancelled requests do not continue downloading (#1665).
-                    if self.entry.subscribers.get() == 0 {
-                        let mut guard = self.in_flight.borrow_mut();
-                        let map = (self.map_of)(&mut guard);
-                        if map.get(&self.key).is_some_and(|cur| Rc::ptr_eq(cur, &self.entry)) {
-                            map.remove(&self.key);
-                        }
-                        drop(guard);
-                        if self.entry.outcome.borrow().is_none()
-                            && let Some(ref ac) = self.entry.abort_controller
-                        {
-                            abort_controller(ac);
-                        }
+                    let mut guard = self.in_flight.borrow_mut();
+                    let map = (self.map_of)(&mut guard);
+                    if map.get(&self.key).is_some_and(|cur| Rc::ptr_eq(cur, &self.entry)) {
+                        map.remove(&self.key);
+                    }
+                    drop(guard);
+                    if let Some(ac) = abort {
+                        abort_controller(&ac);
                     }
                 }
             }
@@ -644,7 +652,9 @@ mod imp {
                 .cloned();
             let entry = if let Some(hit) = existing {
                 self.telemetry.write(|t| t.cache_hits += 1);
-                hit.subscribers.set(hit.subscribers.get().saturating_add(1));
+                if let FlightState::Pending { subscribers, .. } = &mut *hit.state.borrow_mut() {
+                    *subscribers = subscribers.saturating_add(1);
+                }
                 hit
             } else {
                 self.telemetry.write(|t| t.cache_misses += 1);
@@ -652,8 +662,6 @@ mod imp {
                     Some((a, s)) => (Some(a), Some(s)),
                     None => (None, None),
                 };
-                let outcome: Rc<RefCell<Option<Result<T, IoError>>>> = Rc::new(RefCell::new(None));
-                let outcome_w = Rc::clone(&outcome);
                 let telemetry = self.telemetry.clone();
                 let in_flight = Rc::clone(&self.backend.in_flight);
                 let key_w = key.clone();
@@ -666,8 +674,9 @@ mod imp {
                             telemetry.write(|t| t.remote_bytes_fetched += n);
                         }
                     });
-                    *outcome_w.borrow_mut() = Some(stored);
-                    if let Some(me) = entry_ref_w.borrow_mut().take() {
+                    let me = entry_ref_w.borrow_mut().take();
+                    if let Some(me) = me {
+                        *me.state.borrow_mut() = FlightState::Settled(stored);
                         let mut guard = in_flight.borrow_mut();
                         let map = map_of(&mut guard);
                         if map.get(&key_w).is_some_and(|cur| Rc::ptr_eq(cur, &me)) {
@@ -678,9 +687,10 @@ mod imp {
                 });
                 let created = Rc::new(FlightEntry {
                     promise: p,
-                    outcome,
-                    subscribers: std::cell::Cell::new(1),
-                    abort_controller: ac,
+                    state: RefCell::new(FlightState::Pending {
+                        subscribers: 1,
+                        abort: ac,
+                    }),
                 });
                 *entry_ref.borrow_mut() = Some(Rc::clone(&created));
                 map_of(&mut self.backend.in_flight.borrow_mut())
@@ -695,10 +705,10 @@ mod imp {
                 entry: Rc::clone(&entry),
             };
             let _ = JsFuture::from(entry.promise.clone()).await;
-            match entry.outcome.borrow().as_ref() {
-                Some(Ok(v)) => Ok(v.clone()),
-                Some(Err(e)) => Err(crate::coalescer::clone_io_error(e)),
-                None => Err(IoError::Transport(format!(
+            match &*entry.state.borrow() {
+                FlightState::Settled(Ok(v)) => Ok(v.clone()),
+                FlightState::Settled(Err(e)) => Err(crate::coalescer::clone_io_error(e)),
+                FlightState::Pending { .. } => Err(IoError::Transport(format!(
                     "in-flight {label} promise resolved without outcome"
                 ))),
             }
