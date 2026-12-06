@@ -97,7 +97,7 @@ fn parse_positive_usize(
     match trimmed.parse::<usize>() {
         Ok(v) if v > 0 => v,
         _ => {
-            tracing::warn!(
+            crate::trace_warn!(
                 var,
                 raw = %raw,
                 default,

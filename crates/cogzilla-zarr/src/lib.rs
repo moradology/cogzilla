@@ -107,6 +107,32 @@
 //! assert!(caps.max_chunks_per_request > 0);
 //! ```
 
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! trace_debug {
+    ($($arg:tt)*) => {
+        tracing::debug!($($arg)*)
+    };
+}
+
+#[cfg(target_arch = "wasm32")]
+macro_rules! trace_debug {
+    ($($arg:tt)*) => {};
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+macro_rules! trace_warn {
+    ($($arg:tt)*) => {
+        tracing::warn!($($arg)*)
+    };
+}
+
+#[cfg(target_arch = "wasm32")]
+macro_rules! trace_warn {
+    ($($arg:tt)*) => {};
+}
+
+pub(crate) use {trace_debug, trace_warn};
+
 pub mod array;
 pub mod blosc;
 mod codec_primitives;

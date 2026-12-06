@@ -131,7 +131,7 @@ fn max_manifest_bytes_from_lookup(get: &dyn Fn(&str) -> Option<String>) -> usize
     match trimmed.parse::<usize>() {
         Ok(n) if (1024..=512 * 1024 * 1024).contains(&n) => n,
         _ => {
-            tracing::warn!(
+            crate::trace_warn!(
                 var = VAR,
                 raw = %raw,
                 default = DEFAULT_MAX_MANIFEST_BYTES,
