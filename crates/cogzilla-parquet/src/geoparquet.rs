@@ -466,6 +466,14 @@ pub fn find_bbox_cols(
     meta: &FileMetaData,
     covering: Option<&BboxCovering>,
 ) -> Option<BboxCols> {
+    find_bbox_cols_with_geo(meta, covering, None)
+}
+
+fn find_bbox_cols_with_geo(
+    meta: &FileMetaData,
+    covering: Option<&BboxCovering>,
+    parsed_geo: Option<Option<&GeoParquetMeta>>,
+) -> Option<BboxCols> {
     let is_numeric = |li: usize| {
         meta.leaves.get(li).is_some_and(|l| {
             matches!(
@@ -502,7 +510,14 @@ pub fn find_bbox_cols(
     }
 
     // A conventional name may belong to a different geometry column.
-    let geo = parse_geo_metadata(meta).ok()?;
+    let owned_geo;
+    let geo = match parsed_geo {
+        Some(g) => g,
+        None => {
+            owned_geo = parse_geo_metadata(meta).ok()?;
+            owned_geo.as_ref()
+        }
+    };
     let fallback_leaf = |path: &[&str]| {
         let leaf = meta.leaf_by_path(path)?;
         let claimed = geo
@@ -703,7 +718,7 @@ impl GeoParquetSpatialIndex {
             .unwrap_or_else(|| "geometry".to_string());
         let primary_meta = geo_meta.as_ref().and_then(|g| g.columns.get(&primary_col));
         let covering = primary_meta.and_then(|pm| pm.covering_bbox.as_ref());
-        let bbox_cols = find_bbox_cols(meta, covering);
+        let bbox_cols = find_bbox_cols_with_geo(meta, covering, Some(geo_meta.as_ref()));
         let rg_bounds: Vec<SpatialBoundEvidence> = meta
             .row_groups
             .iter()

@@ -235,67 +235,36 @@ pub fn write_parquet(
     // Flatten logical columns into Parquet leaf descriptors.
     let mut leaves: Vec<LeafSpec> = Vec::new();
     for col in columns {
-        match &col.data {
-            WriteColumnData::Bool(_) => leaves.push(LeafSpec {
-                path: vec![col.name.clone()],
-                physical_type: PhysicalType::Boolean,
-                repetition: rep_of(col.nullable),
-                logical_type: None,
-                converted_type: None,
-            }),
-            WriteColumnData::Int32(_) => leaves.push(LeafSpec {
-                path: vec![col.name.clone()],
-                physical_type: PhysicalType::Int32,
-                repetition: rep_of(col.nullable),
-                logical_type: None,
-                converted_type: None,
-            }),
-            WriteColumnData::Int64(_) => leaves.push(LeafSpec {
-                path: vec![col.name.clone()],
-                physical_type: PhysicalType::Int64,
-                repetition: rep_of(col.nullable),
-                logical_type: None,
-                converted_type: None,
-            }),
-            WriteColumnData::Float32(_) => leaves.push(LeafSpec {
-                path: vec![col.name.clone()],
-                physical_type: PhysicalType::Float,
-                repetition: rep_of(col.nullable),
-                logical_type: None,
-                converted_type: None,
-            }),
-            WriteColumnData::Float64(_) => leaves.push(LeafSpec {
-                path: vec![col.name.clone()],
-                physical_type: PhysicalType::Double,
-                repetition: rep_of(col.nullable),
-                logical_type: None,
-                converted_type: None,
-            }),
-            WriteColumnData::Utf8(_) => leaves.push(LeafSpec {
-                path: vec![col.name.clone()],
-                physical_type: PhysicalType::ByteArray,
-                repetition: rep_of(col.nullable),
-                logical_type: Some(LogicalType::String),
-                converted_type: Some(0), // UTF8
-            }),
-            WriteColumnData::Binary(_) => leaves.push(LeafSpec {
-                path: vec![col.name.clone()],
-                physical_type: PhysicalType::ByteArray,
-                repetition: rep_of(col.nullable),
-                logical_type: None,
-                converted_type: None,
-            }),
-            WriteColumnData::BboxStruct(_) => {
-                for field in ["xmin", "ymin", "xmax", "ymax"] {
-                    leaves.push(LeafSpec {
-                        path: vec![col.name.clone(), field.to_string()],
-                        physical_type: PhysicalType::Double,
-                        repetition: Repetition::Required,
-                        logical_type: None,
-                        converted_type: None,
-                    });
-                }
+        if matches!(&col.data, WriteColumnData::BboxStruct(_)) {
+            for field in ["xmin", "ymin", "xmax", "ymax"] {
+                leaves.push(LeafSpec {
+                    path: vec![col.name.clone(), field.to_string()],
+                    physical_type: PhysicalType::Double,
+                    repetition: Repetition::Required,
+                    logical_type: None,
+                    converted_type: None,
+                });
             }
+        } else {
+            let (physical_type, logical_type, converted_type) = match &col.data {
+                WriteColumnData::Bool(_) => (PhysicalType::Boolean, None, None),
+                WriteColumnData::Int32(_) => (PhysicalType::Int32, None, None),
+                WriteColumnData::Int64(_) => (PhysicalType::Int64, None, None),
+                WriteColumnData::Float32(_) => (PhysicalType::Float, None, None),
+                WriteColumnData::Float64(_) => (PhysicalType::Double, None, None),
+                WriteColumnData::Utf8(_) => {
+                    (PhysicalType::ByteArray, Some(LogicalType::String), Some(0))
+                }
+                WriteColumnData::Binary(_) => (PhysicalType::ByteArray, None, None),
+                WriteColumnData::BboxStruct(_) => unreachable!(),
+            };
+            leaves.push(LeafSpec {
+                path: vec![col.name.clone()],
+                physical_type,
+                repetition: rep_of(col.nullable),
+                logical_type,
+                converted_type,
+            });
         }
     }
 

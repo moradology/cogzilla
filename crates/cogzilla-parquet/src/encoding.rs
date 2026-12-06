@@ -1008,19 +1008,24 @@ fn decode_rle_levels_u16(
     let mut out = Vec::with_capacity(num_values.min(65536));
     let mut non_null = 0usize;
     decode_rle_runs(src, bit_width, num_values, |v, take| {
-        let v16 = v as u16;
-        if let Some((max_def, max_nn)) = non_null_check
-            && v16 == max_def
-        {
-            non_null += take;
-            if let Some(cap) = max_nn
-                && non_null > cap
-            {
+        if let Some((max_level, max_nn)) = non_null_check {
+            if v > u32::from(max_level) {
                 return Err(ParquetError::Format(format!(
-                    "Parquet page non-null count {non_null} exceeds payload capacity {cap}"
+                    "RLE level {v} exceeds schema maximum {max_level}"
                 )));
             }
+            if v as u16 == max_level {
+                non_null += take;
+                if let Some(cap) = max_nn
+                    && non_null > cap
+                {
+                    return Err(ParquetError::Format(format!(
+                        "Parquet page non-null count {non_null} exceeds payload capacity {cap}"
+                    )));
+                }
+            }
         }
+        let v16 = v as u16;
         if take == 1 {
             out.push(v16);
         } else {
