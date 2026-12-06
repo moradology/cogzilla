@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Validate and query Cogzilla's agent-facing engineering docs.
+"""Validate and query Cogzilla's engineering docs.
 
 Usage:
-  python3 scripts/check_wiki.py                  # validate AGENTS.md and docs/engineering/
+  python3 scripts/check_wiki.py                  # validate docs/engineering/ (and AGENTS.md if present)
   python3 scripts/check_wiki.py check            # same as above
   python3 scripts/check_wiki.py for <path> ...   # list invariants/runbooks covering <path>
   python3 scripts/check_wiki.py list             # print a generated index of all pages
@@ -339,9 +339,7 @@ def load_and_validate_repo(
     pages: list[WikiPage] = []
 
     agents_md = repo_root / "AGENTS.md"
-    if not agents_md.is_file():
-        errors.append("AGENTS.md: missing root entrypoint")
-    else:
+    if agents_md.is_file():
         errors.extend(validate_links_in_file(repo_root, agents_md))
 
     eng_dir = repo_root / "docs" / "engineering"
@@ -520,7 +518,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
-        print(f"check_wiki: OK ({len(pages)} engineering page(s) + AGENTS.md validated)")
+        print(f"check_wiki: OK ({len(pages)} engineering page(s) validated)")
         return 0
 
     if cmd == "list":

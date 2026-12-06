@@ -75,6 +75,16 @@ class TestCheckWiki(unittest.TestCase):
             self.assertEqual(warnings, [])
             self.assertEqual(len(pages), 2)
 
+    def test_valid_repo_passes_without_agents_md(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _scaffold_repo(root)
+            (root / "AGENTS.md").unlink()
+            pages, errors, warnings = check_wiki.load_and_validate_repo(root)
+            self.assertEqual(errors, [])
+            self.assertEqual(warnings, [])
+            self.assertEqual(len(pages), 2)
+
     def test_ignores_links_in_fences_and_inline_code(self) -> None:
         md = (
             "Normal [real](a.md) and `[fake](nope.md)` and ``[fake2](nope2.md)``.\n"
