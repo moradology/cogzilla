@@ -49,8 +49,7 @@ struct WelfordState {
 @group(0) @binding(1) var<storage, read> cube_slices: array<f32>;
 @group(0) @binding(2) var<storage, read> slice_meta: array<SliceMeta>;
 @group(0) @binding(3) var<storage, read_write> states: array<WelfordState>;
-@group(0) @binding(4) var<storage, read_write> partials: array<WelfordState>;
-@group(0) @binding(5) var<storage, read_write> out_f32: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out_f32: array<f32>;
 
 fn df_two_sum(a: f32, b: f32) -> vec2<f32> {
     let s = a + b;
@@ -304,39 +303,11 @@ fn temporal_welford_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
     st.c_ty_hi = c_ty.x;
     st.c_ty_lo = c_ty.y;
 
-    if (params.num_groups > 1u) {
-        partials[g * params.group_state_stride + pix] = st;
-    } else {
-        if (params.merge_mode != 0u) {
-            states[s_idx] = chan_merge(base_st, st);
-        } else {
-            states[s_idx] = st;
-        }
-    }
-}
-
-@compute @workgroup_size(16, 16, 1)
-fn temporal_welford_merge(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let px = gid.x;
-    let py = gid.y;
-    if (px >= params.width || py >= params.height) {
-        return;
-    }
-    let pix = py * params.width + px;
-    let s_idx = params.state_base + py * params.state_row_stride + px;
-    var acc: WelfordState = zero_state();
     if (params.merge_mode != 0u) {
-        acc = states[s_idx];
+        states[s_idx] = chan_merge(base_st, st);
     } else {
-        let base_st = states[s_idx];
-        acc.y_anchor = base_st.y_anchor;
-        acc.flags = base_st.flags & 2u;
+        states[s_idx] = st;
     }
-    for (var g: u32 = 0u; g < params.num_groups; g = g + 1u) {
-        let part = partials[g * params.group_state_stride + pix];
-        acc = chan_merge(acc, part);
-    }
-    states[s_idx] = acc;
 }
 
 @compute @workgroup_size(16, 16, 1)
