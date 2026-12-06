@@ -91,9 +91,14 @@ fn strided_statistics_preserve_rank_range_and_mean_correction() {
 fn temporal_extrema_survive_anchor_subtraction() {
     let Some(ctx) = context::test_gpu_context("temporal_extrema") else { return };
     let mut reducer = GpuTemporalReducer::new(&ctx);
-    let slices: &[&[f32]] = &[&[33_554_432., -33_554_432.], &[1., -1.]];
+    let slices = [33_554_432., -33_554_432., 1., -1.];
     for (op, expected) in [(TemporalOp::Min, [1., -33_554_432.]), (TemporalOp::Max, [33_554_432., -1.])] {
-        assert_eq!(reducer.reduce_cube(op, slices, &[0., 1.], &[false, true], 2, 1).unwrap(), expected);
+        let mut grid = reducer.create_grid(2).unwrap();
+        reducer.push_grid_batch(&grid, TemporalSlotBatch {
+            state_base: 0, state_row_stride: 2, width: 2, height: 1,
+            slices_f32: &slices, t_vals: &[0., 1.], is_last: &[false, true], merge: false,
+        }).unwrap();
+        assert_eq!(reducer.finish_grid_buf(&mut grid, op, 2).unwrap(), expected);
     }
 }
 
