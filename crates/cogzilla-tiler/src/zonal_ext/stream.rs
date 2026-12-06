@@ -130,9 +130,21 @@ pub fn intersect_wgs84_bounds(
         (None, Some(qb)) => qb,
         (None, None) => return SpatialFilter::Unrestricted,
     };
+    let is_wrapped = |b: [f64; 4]| b[0] < -180.0 || b[2] > 180.0 || b[2] < b[0];
+    let wrapped = dataset_wgs84_bounds.is_some_and(is_wrapped)
+        || query_wgs84_bounds.is_some_and(is_wrapped);
     if !bounds.iter().all(|v| v.is_finite()) {
         SpatialFilter::Unrestricted
-    } else if bounds[2] < bounds[0] || bounds[3] < bounds[1] {
+    } else if bounds[3] < bounds[1] {
+        SpatialFilter::Empty
+    } else if wrapped {
+        match (dataset_wgs84_bounds, query_wgs84_bounds) {
+            (Some(ds), Some(qb)) if !crate::geo::wgs84_bboxes_intersect(ds, qb) => {
+                SpatialFilter::Empty
+            }
+            _ => SpatialFilter::Unrestricted,
+        }
+    } else if bounds[2] < bounds[0] {
         SpatialFilter::Empty
     } else {
         SpatialFilter::Bounds(bounds)
