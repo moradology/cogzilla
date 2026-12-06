@@ -22,6 +22,7 @@ pub use native::{
 pub use cogzilla_zonal::zones::SpatialFilter;
 pub use stream::{
     ZoneStatsRecord, ZoneStreamOptions, collect_zone_stats, compute_dataset_polygon_stats,
-    compute_dataset_zone_stats, intersect_wgs84_bounds, open_zone_stream, parse_crs_identifier,
-    process_zone_batch, resolve_zone_crs_and_bbox,
+    compute_dataset_polygon_stats_with_mode, compute_dataset_zone_stats,
+    compute_dataset_zone_stats_with_mode, intersect_wgs84_bounds, open_zone_stream,
+    parse_crs_identifier, process_zone_batch, resolve_zone_crs_and_bbox,
 };

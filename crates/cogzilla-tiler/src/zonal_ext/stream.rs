@@ -698,6 +698,24 @@ pub async fn compute_dataset_polygon_stats<R: DatasetReader>(
     read_opts: &ReadOpts,
     stats_opts: &StatsOptions,
 ) -> Result<serde_json::Value, TilerError> {
+    compute_dataset_polygon_stats_with_mode(
+        reader, pm, bbox_wgs84, max_size, read_opts, stats_opts, true,
+    )
+    .await
+}
+
+/// Like [`compute_dataset_polygon_stats`], selecting between exact sub-pixel coverage weighting
+/// (`exact = true`) and pixel-center binary containment (`exact = false`) while sharing `GeoBox`
+/// sizing, `reader.read`, working-memory reservation, and alpha masking.
+pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
+    reader: &R,
+    pm: &PolygonMask,
+    bbox_wgs84: [f64; 4],
+    max_size: u32,
+    read_opts: &ReadOpts,
+    stats_opts: &StatsOptions,
+    exact: bool,
+) -> Result<serde_json::Value, TilerError> {
     let dim = max_size.clamp(16, 4096);
     let dx = (bbox_wgs84[2] - bbox_wgs84[0]).abs().max(1e-9);
     let dy = (bbox_wgs84[3] - bbox_wgs84[1]).abs().max(1e-9);
@@ -762,6 +780,29 @@ pub async fn compute_dataset_polygon_stats<R: DatasetReader>(
     let n_bands = planes.len();
     drop(buf);
     drop(alpha);
+    if !exact {
+        let (w_us, h_us) = (w as usize, h as usize);
+        let mut center_inside = vec![false; n];
+        for r in 0..h_us {
+            let lat = bbox_wgs84[3] - (r as f64 + 0.5) * dy / (h as f64);
+            for c in 0..w_us {
+                let lon = bbox_wgs84[0] + (c as f64 + 0.5) * dx / (w as f64);
+                if pm.contains(lon, lat) {
+                    center_inside[r * w_us + c] = true;
+                }
+            }
+        }
+        let mut out = serde_json::Map::new();
+        for ((mut p, key), name) in planes.into_iter().zip(keys).zip(names) {
+            for (v, &inside) in p.iter_mut().zip(&center_inside) {
+                if !inside {
+                    *v = f32::NAN;
+                }
+            }
+            out.insert(key, cogzilla_zonal::compute_f32_band_stats(&p, &name, stats_opts));
+        }
+        return Ok(serde_json::Value::Object(out));
+    }
     let stats_peak = cogzilla_raster::checked_working_bytes(&[w as usize, h as usize, n_bands.max(1), 4])
         .and_then(|p| p.checked_add(crate::work::exact_zonal_eval_bytes(w as usize, h as usize, stats_opts.area_weighted)?))
         .unwrap_or(u64::MAX);
@@ -785,12 +826,34 @@ pub async fn compute_dataset_zone_stats<S: ByteStore, R: DatasetReader + 'static
     stats_opts: StatsOptions,
     stream_opts: &ZoneStreamOptions,
 ) -> Result<Vec<ZoneStatsRecord>, TilerError> {
+    compute_dataset_zone_stats_with_mode(
+        store, reader, zones_url, max_size, read_opts, stats_opts, stream_opts, true,
+    )
+    .await
+}
+
+/// Like [`compute_dataset_zone_stats`], selecting between exact sub-pixel coverage weighting
+/// (`exact = true`) and pixel-center binary containment (`exact = false`).
+#[allow(clippy::too_many_arguments)]
+pub async fn compute_dataset_zone_stats_with_mode<S: ByteStore, R: DatasetReader + 'static>(
+    store: S,
+    reader: Arc<R>,
+    zones_url: &str,
+    max_size: u32,
+    read_opts: ReadOpts,
+    stats_opts: StatsOptions,
+    stream_opts: &ZoneStreamOptions,
+    exact: bool,
+) -> Result<Vec<ZoneStatsRecord>, TilerError> {
     let (read_opts, stats_opts) = (Arc::new(read_opts), Arc::new(stats_opts));
     let (records, _) = collect_zone_stats(store, zones_url, stream_opts, move |pm, bbox| {
         let (reader, read_opts, stats_opts) =
             (Arc::clone(&reader), Arc::clone(&read_opts), Arc::clone(&stats_opts));
         async move {
-            let stats = compute_dataset_polygon_stats(reader.as_ref(), &pm, bbox, max_size, &read_opts, &stats_opts).await?;
+            let stats = compute_dataset_polygon_stats_with_mode(
+                reader.as_ref(), &pm, bbox, max_size, &read_opts, &stats_opts, exact,
+            )
+            .await?;
             Ok((stats, Vec::new()))
         }
     })
