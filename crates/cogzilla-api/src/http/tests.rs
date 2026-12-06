@@ -669,21 +669,11 @@ fn audit88_attach_x_failed_assets_redacts_credentials_and_presigned_queries() {
 fn audit91_native_bbox_dims_aspect_antimeridian_and_0_360() {
     let make_ifd = |w: u32, h: u32, a: f64, e: f64, c: f64, f: f64| {
         let p2c = cogzilla_tiler::deps::raster::Affine2D { a, b: 0.0, c, d: 0.0, e, f };
-        cogzilla_tiler::deps::tiff::IfdMeta {
-            width: w, height: h, tile_width: 256, tile_height: 256, tiles_across: w.div_ceil(256), tiles_down: h.div_ceil(256),
-            sample_type: cogzilla_tiler::deps::raster::SampleType::Uint8, samples_per_pixel: 1, planar_config: cogzilla_tiler::deps::tiff::PlanarConfig::Chunky,
-            compression: cogzilla_tiler::deps::tiff::Compression::None, predictor: cogzilla_tiler::deps::tiff::Predictor::None, photometric: 1,
-            extra_samples: Vec::new(), jpeg_tables: None, mask_ifd: None, is_stripped: false,
-            layout: cogzilla_tiler::deps::tiff::BlockLayout {
-                tile_width: 256, tile_height: 256, sample_type: cogzilla_tiler::deps::raster::SampleType::Uint8,
-                samples_per_pixel: 1, planar_config: cogzilla_tiler::deps::tiff::PlanarConfig::Chunky,
-                compression: cogzilla_tiler::deps::tiff::Compression::None, predictor: cogzilla_tiler::deps::tiff::Predictor::None,
-                byte_order: cogzilla_tiler::deps::tiff::ByteOrder::Little, photometric: 1,
-                extra_samples: Vec::new(), jpeg_tables: None, is_stripped: false, ycbcr: None,
-            },
-            pixel_to_crs: p2c, crs_to_pixel: p2c.invert().unwrap(), gcp_poly: None,
-            tile_offsets: Box::default(), tile_byte_counts: Box::default(),
-        }
+        cogzilla_tiler::deps::tiff::fixture::IfdMetaBuilder::new(w, h)
+            .tile_size(256, 256)
+            .pixel_to_crs(p2c)
+            .offsets_and_counts(Vec::new(), Vec::new())
+            .build()
     };
     let (geo, merc) = (cogzilla_tiler::deps::proj::CrsModel::Geographic, cogzilla_tiler::deps::proj::CrsModel::Epsg3857);
     let m = 20_037_508.342_789_244;
