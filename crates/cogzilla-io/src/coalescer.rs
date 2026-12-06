@@ -36,7 +36,7 @@ const FLUSH_ITEM_THRESHOLD: usize = 32;
 const FLUSH_BYTE_THRESHOLD: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RangeSliceMode {
+enum RangeSliceMode {
     /// Indexed TIFF blocks: every requested byte must be present or return `NeedMoreBytes`.
     Exact,
     /// Generic URI reads: EOF-aware slicing via `byte_store::slice_coalesced_span_item`.
@@ -46,7 +46,6 @@ pub(crate) enum RangeSliceMode {
 struct PendingItem {
     offset: u64,
     len: u32,
-    mode: RangeSliceMode,
     tx: oneshot::Sender<Result<Bytes, Arc<IoError>>>,
 }
 
@@ -104,7 +103,22 @@ impl From<&CogSource> for ObjectKey {
     }
 }
 
-type BatchKey = (ObjectKey, Option<RemoteValidator>, Option<u64>);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BatchKind {
+    Indexed(u64),
+    Uri,
+}
+
+impl BatchKind {
+    fn slice_mode(self) -> RangeSliceMode {
+        match self {
+            Self::Indexed(_) => RangeSliceMode::Exact,
+            Self::Uri => RangeSliceMode::EofAware,
+        }
+    }
+}
+
+type BatchKey = (ObjectKey, Option<RemoteValidator>, BatchKind);
 type PendingBatchMap = DashMap<BatchKey, PendingBatch, ahash::RandomState>;
 type RangeResultSender = oneshot::Sender<Result<Bytes, Arc<IoError>>>;
 
@@ -207,13 +221,12 @@ impl RemoteRangeCoalescer {
         ranges: &[(u64, u32)],
         gap_stash: Option<GapStashTarget>,
     ) -> Vec<Result<Bytes, Arc<IoError>>> {
-        self.fetch_ranges_with_mode(
-            Some(source_id),
+        self.enqueue_ranges(
+            BatchKind::Indexed(source_id),
             source,
             validator,
             ranges,
             gap_stash,
-            RangeSliceMode::Exact,
         )
         .await
     }
@@ -227,25 +240,17 @@ impl RemoteRangeCoalescer {
         ranges: &[(u64, u32)],
         gap_stash: Option<GapStashTarget>,
     ) -> Vec<Result<Bytes, Arc<IoError>>> {
-        self.fetch_ranges_with_mode(
-            None,
-            source,
-            validator,
-            ranges,
-            gap_stash,
-            RangeSliceMode::EofAware,
-        )
-        .await
+        self.enqueue_ranges(BatchKind::Uri, source, validator, ranges, gap_stash)
+            .await
     }
 
-    async fn fetch_ranges_with_mode(
+    async fn enqueue_ranges(
         &self,
-        source_id: Option<u64>,
+        kind: BatchKind,
         source: CogSource,
         validator: Option<RemoteValidator>,
         ranges: &[(u64, u32)],
         gap_stash: Option<GapStashTarget>,
-        mode: RangeSliceMode,
     ) -> Vec<Result<Bytes, Arc<IoError>>> {
         if ranges.is_empty() {
             return Vec::new();
@@ -257,16 +262,11 @@ impl RemoteRangeCoalescer {
         for &(offset, len) in ranges {
             let (tx, rx) = oneshot::channel();
             receivers.push(rx);
-            new_items.push(PendingItem {
-                offset,
-                len,
-                mode,
-                tx,
-            });
+            new_items.push(PendingItem { offset, len, tx });
             added_bytes = added_bytes.saturating_add(len as u64);
         }
 
-        let key = (ObjectKey::from(&source), validator.clone(), source_id);
+        let key = (ObjectKey::from(&source), validator.clone(), kind);
         let spawn_flusher = match self.pending.entry(key.clone()) {
             Entry::Occupied(mut entry) => {
                 let batch = entry.get_mut();
@@ -322,7 +322,7 @@ impl RemoteRangeCoalescer {
                     }
                 }
                 if let Some(batch) = owner_guard.take_batch() {
-                    execute_batch(batch, gap, max_span).await;
+                    execute_batch(batch, kind.slice_mode(), gap, max_span).await;
                 }
             });
         }
@@ -340,7 +340,12 @@ impl RemoteRangeCoalescer {
     }
 }
 
-async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: u64) {
+async fn execute_batch(
+    batch: PendingBatch,
+    mode: RangeSliceMode,
+    gap_threshold: u64,
+    max_span_bytes: u64,
+) {
     let PendingBatch {
         source,
         validator,
@@ -368,14 +373,14 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
             len: item.len,
         })
         .collect();
-    let mut senders: Vec<Option<(RangeSliceMode, RangeResultSender)>> =
-        items.into_iter().map(|it| Some((it.mode, it.tx))).collect();
+    let mut senders: Vec<Option<RangeResultSender>> =
+        items.into_iter().map(|it| Some(it.tx)).collect();
 
     let spans = coalesce_ranges(reqs, gap_threshold, max_span_bytes);
 
     let deliver_span = |span: crate::backend::CoalescedSpan,
                         res: Result<RangeResponse, IoError>,
-                        mut span_senders: Vec<(TileByteReq, RangeSliceMode, RangeResultSender)>,
+                        mut span_senders: Vec<(TileByteReq, RangeResultSender)>,
                         gap_stashes: &[GapStashTarget]| {
         match res {
             Ok(resp) => {
@@ -385,7 +390,7 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
                         stash_gap_blocks(gs, &span, data);
                     }
                 }
-                for (item, mode, tx) in span_senders.drain(..) {
+                for (item, tx) in span_senders.drain(..) {
                     if tx.is_closed() {
                         continue;
                     }
@@ -436,7 +441,7 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
             }
             Err(e) => {
                 let shared = Arc::new(e);
-                for (_, _, tx) in span_senders.drain(..) {
+                for (_, tx) in span_senders.drain(..) {
                     let _ = tx.send(Err(shared.clone()));
                 }
             }
@@ -445,12 +450,12 @@ async fn execute_batch(batch: PendingBatch, gap_threshold: u64, max_span_bytes: 
 
     let take_span_senders =
         |span: &crate::backend::CoalescedSpan,
-         senders: &mut [Option<(RangeSliceMode, RangeResultSender)>]|
-         -> Vec<(TileByteReq, RangeSliceMode, RangeResultSender)> {
+         senders: &mut [Option<RangeResultSender>]|
+         -> Vec<(TileByteReq, RangeResultSender)> {
             let mut out = Vec::with_capacity(span.items.len());
             for item in &span.items {
-                if let Some((mode, tx)) = senders[item.slot].take() {
-                    out.push((*item, mode, tx));
+                if let Some(tx) = senders[item.slot].take() {
+                    out.push((*item, tx));
                 }
             }
             out
@@ -519,13 +524,13 @@ async fn fetch_span_cancellable(
     start: u64,
     end: u64,
     validator: Option<&RemoteValidator>,
-    span_senders: &mut [(TileByteReq, RangeSliceMode, RangeResultSender)],
+    span_senders: &mut [(TileByteReq, RangeResultSender)],
 ) -> Option<Result<RangeResponse, IoError>> {
-    if span_senders.iter().all(|(_, _, tx)| tx.is_closed()) {
+    if span_senders.iter().all(|(_, tx)| tx.is_closed()) {
         return None;
     }
     let all_closed = async {
-        for (_, _, tx) in span_senders.iter_mut() {
+        for (_, tx) in span_senders.iter_mut() {
             tx.closed().await;
         }
     };

@@ -219,7 +219,9 @@ pub(super) fn parse_hive_partition_metadata(rel_path: &str) -> HivePartitionMeta
     let mut collections: Option<Vec<String>> = None;
     let mut props: HashMap<String, ColumnStatSummary> = HashMap::new();
 
-    for seg in rel_path.split('/') {
+    let mut segments = rel_path.split('/');
+    segments.next_back(); // The basename cannot supply partition evidence.
+    for seg in segments {
         let Some((k_raw, v_raw)) = seg.split_once('=') else {
             continue;
         };
