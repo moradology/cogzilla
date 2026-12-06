@@ -120,6 +120,8 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
         }
         Ok(())
     };
+    let probe = crate::work::current_cancel_probe();
+    probe.check()?;
     check_request_peak(coordinate_peak)?;
     let coordinate_lease = tiler.working_mem.try_acquire(coordinate_peak)?;
     let (cog_for_cells, crs_for_cells) = (cog.clone(), crs.clone());
@@ -200,6 +202,7 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
     check_request_peak(tile_peak)?;
     tile_lease.try_grow_to(tile_peak)?;
     for plane in 0..fetches {
+        probe.check()?;
         if planar && !read(plane) {
             tiles.push(Vec::new());
             continue;
@@ -315,6 +318,7 @@ pub(crate) async fn warp_nearest_typed<T: PlaneFloat, S: CogBlockStore>(
         let read = |band: usize| p.only.is_empty() || p.only.contains(&(band as u16 + 1));
         return Ok((0..bands).map(|b| if read(b) { vec![T::NAN; width * height] } else { Vec::new() }).collect());
     };
+    let probe = crate::work::current_cancel_probe();
     let (cog_for_planes, unscale, nodata, pool) = (p.cog.clone(), p.unscale, p.nodata, p.pool);
     let work = move || {
         let WarpNearestPrepared {
@@ -338,6 +342,7 @@ pub(crate) async fn warp_nearest_typed<T: PlaneFloat, S: CogBlockStore>(
         });
         let mut planes = Vec::with_capacity(bands);
         for band in 0..bands {
+            probe.check()?;
             if !skip.is_empty() && skip[band] {
                 planes.push(Vec::new());
                 continue;
@@ -374,9 +379,9 @@ pub(crate) async fn warp_nearest_typed<T: PlaneFloat, S: CogBlockStore>(
                 }
             }
         }
-        planes
+        Ok(planes)
     };
-    Ok(if pool { tiler.store.run_heavy_cpu(work).await? } else { work() })
+    if pool { tiler.store.run_heavy_cpu(work).await? } else { work() }
 }
 
 /// Every band of one raster on a WGS84 grid, or with `mercator` on a Web Mercator one,
@@ -422,6 +427,7 @@ pub(crate) async fn resampled_planes_typed<T: PlaneFloat, S: CogBlockStore>(
     let cogs = std::slice::from_ref(cog);
     let (w, h) = (width as u32, height as u32);
     for band in bands {
+        crate::work::current_cancel_probe().check()?;
         let one = RenderStyle::SingleBand {
             band_1based: *band,
             rescale: (0.0, 1.0),

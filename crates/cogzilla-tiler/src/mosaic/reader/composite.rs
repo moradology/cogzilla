@@ -368,6 +368,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         geobox: &GeoBox,
         opts: &ReadOpts,
     ) -> Result<(RasterBuffer, usize, bool), TilerError> {
+        let probe = crate::work::current_cancel_probe();
         let w = geobox.width as usize;
         let h = geobox.height as usize;
         let n_px = w * h;
@@ -450,11 +451,13 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                 });
                 let mut reading = OrderedLoads::new(batches);
                 while !fold_step.as_ref().is_some_and(FoldStep::is_done) {
+                    probe.check()?;
                     let Some(batch) = reading.next(1).await else {
                         break;
                     };
                     let (slice, batch_results) = batch?;
                     for (hrefs, res) in slice.iter().zip(batch_results) {
+                        probe.check()?;
                         let Some(item) = tracker.observe_render(res, hrefs, tolerate)? else {
                             continue;
                         };

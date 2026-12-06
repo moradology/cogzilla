@@ -520,6 +520,8 @@ where
     if !archive.header.tile_within_bounds(z, x, y) {
         return Ok(None);
     }
+    let probe = crate::work::current_cancel_probe();
+    probe.check()?;
     let hint = tile_type_image_hint(archive.header.tile_type)?;
     let cache_key = format!(
         "s{}:{key_tag}:{}#{}:{z}/{x}/{y}",
@@ -542,6 +544,7 @@ where
                         .try_acquire(u64::from(w).saturating_mul(h.into()).saturating_mul(24))?,
                 );
             }
+            probe.check()?;
             let (entry, byte_len) = decode(&bytes, hint)?;
             pmtiles
                 .metrics

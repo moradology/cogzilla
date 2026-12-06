@@ -16,6 +16,7 @@ use cogzilla_raster::{exact_i64_from_f64, exact_u64_from_f64};
 use futures_util::stream::{self, StreamExt};
 
 use crate::codecs::{PlaneSlicePlan, max_decoded_bytes_per_sample};
+use cogzilla_raster::work::CancelProbe;
 use crate::decode_pool::{DecodeWork, decode_parallel};
 use crate::sharding::{
     ShardIndexCache, ShardingConfig, decode_sharded_inner_chunk, fetch_sharded_inner_chunk_raw,
@@ -747,6 +748,16 @@ impl<'a> ChunkWindowRequest<'a> {
 
     /// Fetch and decode all covering chunks for this request from `store`.
     pub async fn read_chunk_window(&self, store: &dyn ZarrStore) -> Result<ZarrWindowBlocks, ZarrError> {
+        self.read_chunk_window_with_probe(store, &CancelProbe::default()).await
+    }
+
+    /// Read a chunk window with cooperative cancellation between fetch and decode stages.
+    pub async fn read_chunk_window_with_probe(
+        &self,
+        store: &dyn ZarrStore,
+        probe: &CancelProbe,
+    ) -> Result<ZarrWindowBlocks, ZarrError> {
+        probe.check()?;
         let _ = self.meta.numeric_dtype()?;
         let mut owned = None;
         let (dims, pinned, window) = self.resolve_dims_and_window(&mut owned)?;
@@ -756,7 +767,7 @@ impl<'a> ChunkWindowRequest<'a> {
         }
         let coords = window.chunk_coords();
         let req = self.coords_read_request(&window, &coords, self.nodata_override);
-        let blocks = read_chunk_coords_with_slices_and_caps(store, &req, dims, pinned).await?;
+        let blocks = read_chunk_coords_with_slices_and_caps(store, &req, dims, pinned, probe).await?;
         Ok(ZarrWindowBlocks { window, blocks, scale_offset })
     }
 
@@ -772,6 +783,17 @@ impl<'a> ChunkWindowRequest<'a> {
         store: &dyn ZarrStore,
         nodata_override: Option<f64>,
     ) -> Result<ZarrExactInt64Window, ZarrError> {
+        self.read_chunk_window_exact_int64_with_probe(store, nodata_override, &CancelProbe::default()).await
+    }
+
+    /// Read an exact integer window with cooperative chunk cancellation.
+    pub async fn read_chunk_window_exact_int64_with_probe(
+        &self,
+        store: &dyn ZarrStore,
+        nodata_override: Option<f64>,
+        probe: &CancelProbe,
+    ) -> Result<ZarrExactInt64Window, ZarrError> {
+        probe.check()?;
         let dtype = self.meta.numeric_dtype()?;
         if !matches!(dtype, SampleType::Int64 | SampleType::Uint64) {
             return Err(ZarrError::InvalidSelection {
@@ -801,6 +823,7 @@ impl<'a> ChunkWindowRequest<'a> {
             &req,
             dims,
             pinned,
+            probe,
             |valid_w, valid_h| {
                 fill_probe.synthesize(
                     valid_w,
@@ -1169,7 +1192,7 @@ async fn read_chunk_coords_for_band_with_caps(
     band_idx: Option<u64>,
 ) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
     let (dims, pinned) = pin_band_dims(req.meta, band_idx)?;
-    read_chunk_coords_with_slices_and_caps(store, req, &dims, &pinned).await
+    read_chunk_coords_with_slices_and_caps(store, req, &dims, &pinned, &CancelProbe::default()).await
 }
 
 async fn read_chunk_coords_with_slices_and_caps(
@@ -1177,6 +1200,7 @@ async fn read_chunk_coords_with_slices_and_caps(
     req: &ChunkCoordsReadRequest<'_>,
     dims: &ArrangedDims,
     pinned: &[(usize, u64)],
+    probe: &CancelProbe,
 ) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
     let dtype = req.meta.numeric_dtype()?;
     let validity = PackedValidity::from_meta(req.meta, req.nodata_override);
@@ -1194,6 +1218,7 @@ async fn read_chunk_coords_with_slices_and_caps(
         req,
         dims,
         pinned,
+        probe,
         |valid_w, valid_h| {
             fill_probe.synthesize(
                 valid_w,
@@ -1529,6 +1554,7 @@ async fn read_chunk_coords_with_slices_and_caps_map<T, F, U>(
     req: &ChunkCoordsReadRequest<'_>,
     dims: &ArrangedDims,
     pinned: &[(usize, u64)],
+    probe: &CancelProbe,
     mut fill_unwritten: U,
     decode_plane: F,
 ) -> Result<Vec<Option<T>>, ZarrError>
@@ -1608,6 +1634,7 @@ where
         .map_or(meta.codecs.as_slice(), |scfg| scfg.inner_codecs.as_slice());
 
     let extract_warm_plane = |tx: u32, ty: u32, payload: &[u8]| -> Result<T, ZarrError> {
+        probe.check()?;
         let plane_bytes = extract_2d_plane_nd(
             effective_chunk_shape,
             dtype,
@@ -1632,6 +1659,7 @@ where
     }
     let decode_and_store_batch =
         |fetched: Vec<FetchedChunkItem>, blocks: &mut [Option<T>]| -> Result<(), ZarrError> {
+            probe.check()?;
             if fetched.is_empty() {
                 return Ok(());
             }
@@ -1653,6 +1681,7 @@ where
             let plan_ref = plane_plan.as_ref();
             let sharding_ref = sharding.as_deref();
             let results = decode_parallel(fetched, work, |item| {
+                probe.check()?;
                 let FetchedChunkItem {
                     slot,
                     tx,
@@ -1782,6 +1811,7 @@ where
         let mut revisions = HashMap::new();
         let mut misses = misses.into_iter();
         loop {
+            probe.check()?;
             let misses: Vec<_> = misses.by_ref().take(batch_size).collect();
             if misses.is_empty() {
                 break;
@@ -1834,6 +1864,7 @@ where
 
         let mut retries = refetch_all.into_iter();
         loop {
+            probe.check()?;
             let refetch_all: Vec<_> = retries.by_ref().take(batch_size).collect();
             if refetch_all.is_empty() {
                 break;
@@ -1882,6 +1913,7 @@ where
             }
         }
         for (jobs, keys) in miss_jobs.chunks(batch_size).zip(miss_keys.chunks(batch_size)) {
+            probe.check()?;
             let payloads = crate::virtual_store::fetch_chunk_payloads(
                 store,
                 keys,
@@ -1971,25 +2003,11 @@ pub(crate) async fn read_raw_chunk_planes_with_slices_and_caps(
         &coords_req,
         req.dims,
         req.pinned,
+        &CancelProbe::default(),
         |_, _| None,
         |plane_bytes, _, _| plane_bytes.to_vec(),
     )
     .await
-}
-
-async fn fetch_and_decode_nd_chunk(
-    store: &dyn ZarrStore,
-    prefix: &str,
-    meta: &ArrayMeta,
-    sharding: Option<&ShardingConfig>,
-    index_cache: &ShardIndexCache,
-    idx: &[u64],
-    has_fill: bool,
-) -> Result<Option<Vec<u8>>, ZarrError> {
-    fetch_nd_chunk_raw(store, prefix, meta, sharding, index_cache, idx, has_fill)
-        .await?
-        .map(|(raw, key)| decode_nd_chunk_raw(meta, sharding, &raw, &key))
-        .transpose()
 }
 
 async fn fetch_nd_chunk_raw(
@@ -2618,6 +2636,17 @@ impl<'a> TemporalWindowRequest<'a> {
         store: &dyn ZarrStore,
         gpu: Option<&dyn TemporalCubeGpu>,
     ) -> Result<ZarrWindowBlocks, ZarrError> {
+        self.read_temporal_window_with_gpu_and_probe(store, gpu, &CancelProbe::default()).await
+    }
+
+    /// Reduce a temporal window with cooperative cancellation between chunks.
+    pub async fn read_temporal_window_with_gpu_and_probe(
+        &self,
+        store: &dyn ZarrStore,
+        gpu: Option<&dyn TemporalCubeGpu>,
+        probe: &CancelProbe,
+    ) -> Result<ZarrWindowBlocks, ZarrError> {
+        probe.check()?;
         let time_axis = match self.time_axis {
             Some(ax) => ax,
             None => {
@@ -2747,7 +2776,8 @@ impl<'a> TemporalWindowRequest<'a> {
                 let index_cache = Arc::clone(&index_cache);
                 let has_fill = plan.has_fill;
                 async move {
-                    let decoded = fetch_and_decode_nd_chunk(
+                    probe.check()?;
+                    let raw = fetch_nd_chunk_raw(
                         store,
                         prefix,
                         meta,
@@ -2757,6 +2787,8 @@ impl<'a> TemporalWindowRequest<'a> {
                         has_fill,
                     )
                     .await?;
+                    probe.check()?;
+                    let decoded = raw.map(|(raw, key)| decode_nd_chunk_raw(meta, sharding.as_deref(), &raw, &key)).transpose()?;
                     Ok::<_, ZarrError>((tz_pos, slot, decoded))
                 }
             })
@@ -2772,6 +2804,7 @@ impl<'a> TemporalWindowRequest<'a> {
         let mut v3_unwritten_fill_y: Option<Option<TemporalSample>> = None;
 
         while let Some(res) = chunk_stream.next().await {
+            probe.check()?;
             let (tz_pos, slot, decoded) = res?;
             let (_, _, vw, vh) = slot_dims[slot];
             enum Samples<'a> {

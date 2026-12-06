@@ -108,6 +108,7 @@ impl ParquetError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Format(_) | Self::Thrift(_) | Self::Codec(_) => ErrorKind::Corrupt,
+            Self::Work(cogzilla_raster::WorkError::Cancelled) => ErrorKind::Cancelled,
             Self::Work(_) => ErrorKind::LimitExceeded,
             Self::Unsupported(_) => ErrorKind::Unsupported,
             Self::UnknownColumn { .. } => ErrorKind::NotFound,
@@ -246,7 +247,7 @@ pub fn decode_row_group_leaves<B: AsRef<[u8]>>(
     planned: &[PlannedColumnChunk],
     raw_chunks: &[B],
 ) -> Result<HashMap<usize, DecodedColumn>, ParquetError> {
-    decode_row_group_leaves_inner(meta, rg_idx, planned, raw_chunks, None)
+    decode_row_group_leaves_inner(meta, rg_idx, planned, raw_chunks, None, &Default::default())
 }
 
 /// Decode a reserved projection, extending its lease for observed dictionary and
@@ -258,7 +259,19 @@ pub fn decode_admitted_row_group<B: AsRef<[u8]>>(
     raw_chunks: &[B],
     lease: &mut cogzilla_raster::WorkingMemoryLease,
 ) -> Result<HashMap<usize, DecodedColumn>, ParquetError> {
-    decode_row_group_leaves_inner(meta, rg_idx, planned, raw_chunks, Some(lease))
+    decode_admitted_row_group_with_probe(meta, rg_idx, planned, raw_chunks, lease, &Default::default())
+}
+
+/// Decode an admitted projection with cooperative page checkpoints.
+pub fn decode_admitted_row_group_with_probe<B: AsRef<[u8]>>(
+    meta: &FileMetaData,
+    rg_idx: usize,
+    planned: &[PlannedColumnChunk],
+    raw_chunks: &[B],
+    lease: &mut cogzilla_raster::WorkingMemoryLease,
+    probe: &cogzilla_raster::work::CancelProbe,
+) -> Result<HashMap<usize, DecodedColumn>, ParquetError> {
+    decode_row_group_leaves_inner(meta, rg_idx, planned, raw_chunks, Some(lease), probe)
 }
 
 /// Pipeline stage that produced a [`ParquetError`] inside [`fetch_row_group_leaves`], so callers
@@ -293,6 +306,40 @@ where
     F: FnOnce(Vec<(u64, u64)>) -> Fut,
     Fut: Future<Output = Result<Vec<B>, E>>,
 {
+    fetch_row_group_leaves_with_probe(
+        meta,
+        rg_idx,
+        file_size,
+        leaf_indices,
+        budget,
+        &cogzilla_raster::work::CancelProbe::default(),
+        fetch,
+        map_err,
+    )
+    .await
+}
+
+/// Like [`fetch_row_group_leaves`], checking `probe` cooperatively before planning and between
+/// column pages during decode.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_row_group_leaves_with_probe<B, E, F, Fut>(
+    meta: &FileMetaData,
+    rg_idx: usize,
+    file_size: u64,
+    leaf_indices: &[usize],
+    budget: Option<&std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>>,
+    probe: &cogzilla_raster::work::CancelProbe,
+    fetch: F,
+    map_err: impl Fn(RowGroupStage, ParquetError) -> E,
+) -> Result<(HashMap<usize, DecodedColumn>, cogzilla_raster::WorkingMemoryLease), E>
+where
+    B: AsRef<[u8]>,
+    F: FnOnce(Vec<(u64, u64)>) -> Fut,
+    Fut: Future<Output = Result<Vec<B>, E>>,
+{
+    probe
+        .check()
+        .map_err(|w| map_err(RowGroupStage::Plan, ParquetError::from(w)))?;
     let planned = plan_row_group_leaves(meta, rg_idx, file_size, leaf_indices)
         .map_err(|e| map_err(RowGroupStage::Plan, e))?;
     if planned.is_empty() {
@@ -302,7 +349,7 @@ where
         .map_err(|e| map_err(RowGroupStage::Reserve, e))?;
     let ranges = planned.iter().map(|p| (p.offset, p.length)).collect();
     let raw_chunks = fetch(ranges).await?;
-    let cols = decode_admitted_row_group(meta, rg_idx, &planned, &raw_chunks, &mut lease)
+    let cols = decode_admitted_row_group_with_probe(meta, rg_idx, &planned, &raw_chunks, &mut lease, probe)
         .map_err(|e| map_err(RowGroupStage::Decode, e))?;
     Ok((cols, lease))
 }
@@ -313,7 +360,9 @@ fn decode_row_group_leaves_inner<B: AsRef<[u8]>>(
     planned: &[PlannedColumnChunk],
     raw_chunks: &[B],
     mut lease: Option<&mut cogzilla_raster::WorkingMemoryLease>,
+    probe: &cogzilla_raster::work::CancelProbe,
 ) -> Result<HashMap<usize, DecodedColumn>, ParquetError> {
+    probe.check()?;
     if planned.len() != raw_chunks.len() {
         return Err(ParquetError::Format(format!(
             "row group chunk count mismatch: planned {} vs fetched {}",
@@ -362,6 +411,7 @@ fn decode_row_group_leaves_inner<B: AsRef<[u8]>>(
             raw.as_ref(),
             encoding::MAX_DECODED_COLUMN_BYTES,
             lease.as_deref_mut(),
+            probe,
         )?;
         encoding::validate_scalar_cardinality(leaf, &dc, rg.num_rows)?;
         decoded.insert(plan.leaf_index, dc);

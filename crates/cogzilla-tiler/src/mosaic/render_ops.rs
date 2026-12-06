@@ -76,6 +76,7 @@ async fn open_scene_cogs_with_headers<S: CogBlockStore>(
     nodata: Option<f64>,
     headers: Option<&MosaicHeaders>,
 ) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
+    crate::work::current_cancel_probe().check()?;
     if scene.is_empty() {
         return Err(TilerError::BadRequest(
             "missing required 'url' parameter".to_string(),
@@ -140,6 +141,7 @@ pub async fn open_first_mosaic_scene_cogs<S: CogBlockStore>(
 ) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
     let mut last_err: Option<TilerError> = None;
     for scene in scenes {
+        crate::work::current_cancel_probe().check()?;
         match open_scene_cogs(store, scene, None).await {
             Ok(cogs) => return Ok(cogs),
             Err(e) if is_skippable_scene_error(&e) => last_err = Some(e),
@@ -265,6 +267,7 @@ where
     };
     // Count follows the validity of the first selected band, whatever the scene's
     // other bands are. A count fold therefore admits one plane from each scene.
+    crate::work::current_cancel_probe().check()?;
     let fold_bands = if method == Selection::Count { 1 } else { nb };
     let score_nb = score_pair.map_or(fold_bands, |(_, snb)| snb);
     let open = match step.take() {
@@ -553,6 +556,7 @@ impl FirstScenePayload {
         alpha_out: Option<&mut [f32]>,
         used_continuous_alpha: &mut bool,
     ) -> Result<bool, TilerError> {
+        crate::work::current_cancel_probe().check()?;
         let (pushed, continuous_alpha) = match self {
             Self::PackedNpy(raw) => (
                 alpha_out.map_or(Ok(false), |a| {
@@ -898,6 +902,7 @@ where
         {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             tokio::task::consume_budget().await;
+            crate::work::current_cancel_probe().check()?;
             let ScenePipelineOutcome {
                 local_tracker,
                 opened,
@@ -1292,6 +1297,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 }
             }));
             while !acc.is_complete() {
+                crate::work::current_cancel_probe().check()?;
                 let Some(res) = opens.next(1).await else {
                     break;
                 };

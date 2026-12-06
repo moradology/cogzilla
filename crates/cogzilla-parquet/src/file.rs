@@ -4,7 +4,7 @@ use std::future::Future;
 
 use cogzilla_raster::ByteRange;
 
-use crate::encoding::{DecodedColumn, decode_column_chunk};
+use crate::encoding::DecodedColumn;
 use crate::metadata::{
     ColumnMetaData, FileMetaData, FooterParse, LeafColumn, PARQUET_MAGIC, parse_file_metadata,
     parse_footer_from_tail,
@@ -287,7 +287,20 @@ impl ProjectedColumn {
 
     /// Decode the fetched byte slice for this column chunk into a [`DecodedColumn`].
     pub fn decode(&self, chunk_bytes: &[u8]) -> Result<DecodedColumn, ParquetError> {
-        let decoded = decode_column_chunk(&self.leaf, &self.column_meta, chunk_bytes)?;
+        self.decode_with_probe(chunk_bytes, &Default::default())
+    }
+
+    /// Decode this column, checking cancellation before each page.
+    pub fn decode_with_probe(
+        &self,
+        chunk_bytes: &[u8],
+        probe: &cogzilla_raster::work::CancelProbe,
+    ) -> Result<DecodedColumn, ParquetError> {
+        probe.check()?;
+        let decoded = crate::encoding::decode_column_chunk_admitted(
+            &self.leaf, &self.column_meta, chunk_bytes,
+            crate::encoding::MAX_DECODED_COLUMN_BYTES, None, probe,
+        )?;
         crate::encoding::validate_scalar_cardinality(&self.leaf, &decoded, self.row_group_num_rows)?;
         Ok(decoded)
     }

@@ -89,6 +89,7 @@ impl CatalogError {
             }
             Self::NotFound(_) => ErrorKind::NotFound,
             Self::Parquet(err) => match err {
+                cogzilla_parquet::ParquetError::Work(cogzilla_raster::WorkError::Cancelled) => ErrorKind::Cancelled,
                 cogzilla_parquet::ParquetError::Work(_) => ErrorKind::LimitExceeded,
                 cogzilla_parquet::ParquetError::Unsupported(_) => ErrorKind::Unsupported,
                 cogzilla_parquet::ParquetError::UnknownColumn { .. } => ErrorKind::InvalidInput,

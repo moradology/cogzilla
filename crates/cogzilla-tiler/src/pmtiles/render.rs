@@ -321,6 +321,7 @@ where
         return_mask: params.return_mask,
     };
 
+    crate::work::current_cancel_probe().check()?;
     if params.use_terrain_decode {
         let Some(encoding) = params.terrain_encoding else {
             return Err(TilerError::BadRequest(

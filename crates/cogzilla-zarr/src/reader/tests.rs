@@ -2649,7 +2649,7 @@ async fn window_read_does_not_mix_warm_and_cold_siblings_across_shard_replacemen
         nodata_override: None,
     };
     let warm_blocks =
-        read_chunk_coords_with_slices_and_caps(&store, &req_warm, &dims, &[])
+        read_chunk_coords_with_slices_and_caps(&store, &req_warm, &dims, &[], &CancelProbe::default())
             .await
             .unwrap();
     assert_eq!(
@@ -2672,7 +2672,7 @@ async fn window_read_does_not_mix_warm_and_cold_siblings_across_shard_replacemen
         nodata_override: None,
     };
     let both_blocks =
-        read_chunk_coords_with_slices_and_caps(&store, &req_both, &dims, &[])
+        read_chunk_coords_with_slices_and_caps(&store, &req_both, &dims, &[], &CancelProbe::default())
             .await
             .unwrap();
     assert_eq!(
@@ -2858,7 +2858,7 @@ async fn window_read_does_not_mix_two_warm_siblings_from_different_shard_revisio
         caps: &caps,
         nodata_override: None,
     };
-    let b_a0 = read_chunk_coords_with_slices_and_caps(&store, &req0, &dims, &[])
+    let b_a0 = read_chunk_coords_with_slices_and_caps(&store, &req0, &dims, &[], &CancelProbe::default())
         .await
         .unwrap();
     assert_eq!(b_a0[0].as_ref().unwrap().data.as_f32_slice(), Some(&[1.0f32; 4][..]));
@@ -2874,7 +2874,7 @@ async fn window_read_does_not_mix_two_warm_siblings_from_different_shard_revisio
         caps: &caps,
         nodata_override: None,
     };
-    let b_b1 = read_chunk_coords_with_slices_and_caps(&store, &req1, &dims, &[])
+    let b_b1 = read_chunk_coords_with_slices_and_caps(&store, &req1, &dims, &[], &CancelProbe::default())
         .await
         .unwrap();
     assert_eq!(b_b1[0].as_ref().unwrap().data.as_f32_slice(), Some(&[20.0f32; 4][..]));
@@ -2891,7 +2891,7 @@ async fn window_read_does_not_mix_two_warm_siblings_from_different_shard_revisio
         nodata_override: None,
     };
     let both_blocks =
-        read_chunk_coords_with_slices_and_caps(&store, &req_both, &dims, &[])
+        read_chunk_coords_with_slices_and_caps(&store, &req_both, &dims, &[], &CancelProbe::default())
             .await
             .unwrap();
     assert_eq!(

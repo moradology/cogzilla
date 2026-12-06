@@ -150,6 +150,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         my: f64,
         opts: &PointOpts,
     ) -> Result<Vec<MosaicAssetPoint>, TilerError> {
+        let probe = crate::work::current_cancel_probe();
         let cq = CatalogQuery {
             bbox_3857: [mx, my, mx, my],
             wgs84_bbox: Some([lon, lat, lon, lat]),
@@ -174,6 +175,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let tolerate = self.query.tolerate_asset_failure;
 
         for scene_meta in scenes.into_iter().take(self.query.max_scenes.clamp(1, 16)) {
+            probe.check()?;
             let Some(hrefs) = scene_meta.resolve_hrefs(&self.query.assets, true) else {
                 continue;
             };
@@ -273,6 +275,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         grid: &GeoBox,
         plan: &RenderPlan,
     ) -> Result<Option<MosaicRenderReport>, TilerError> {
+        let probe = crate::work::current_cancel_probe();
         use crate::exact_f64::{
             ExactF64RenderRequest, exact_output_kind, sample_exact_array, sample_exact_stack,
         };
@@ -347,6 +350,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             .working_mem
             .try_acquire_at(cogzilla_raster::WorkingMemorySite::BboxRender, 0)?;
         for hrefs in scenes {
+            probe.check()?;
             let cogs = match try_join_all(hrefs.iter().map(|uri| async {
                 let cog = self.ctx.open_cog(uri).await?;
                 Ok(self.ctx.store.with_nodata(&cog, plan.nodata_override))
@@ -439,6 +443,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         target_geobox: &GeoBox,
         plan: &RenderPlan,
     ) -> Result<EncodedOutput, TilerError> {
+        let probe = crate::work::current_cancel_probe();
         crate::plan::grid::ValidatedGrid::try_new(target_geobox)?
             .require_north_up("MosaicReader First render")?;
         let w = target_geobox.width as usize;
@@ -492,6 +497,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     }
                 }));
                 while !acc.is_complete() {
+                    probe.check()?;
                     let Some((hrefs, open_res)) = opens.next(1).await else {
                         break;
                     };

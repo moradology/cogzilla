@@ -741,7 +741,7 @@ pub(crate) async fn render_zarr_coords_with_ctx<Z: ZarrStore>(
         .with_slices(&sel_var.dims, pinned)
         .with_concurrency(16)
         .with_caps(*caps)
-        .read_chunk_window_exact_int64(ctx.var.store, opts.nodata)
+        .read_chunk_window_exact_int64_with_probe(ctx.var.store, opts.nodata, &crate::work::current_cancel_probe())
         .await?;
         ctx.var.caches.record_exact_int64_window_metrics(&exact_win);
         let plane = built

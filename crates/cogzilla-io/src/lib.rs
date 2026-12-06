@@ -229,3 +229,15 @@ pub use upstream_wait::{
     lock_tracking_upstream_wait, maybe_scope_upstream_wait, scope_upstream_wait,
     track_upstream_wait,
 };
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+/// Task-local request cancellation shared by native HTTP handlers and their workers.
+pub mod cancellation;
+
+/// Return the active request probe or the inert standalone default.
+pub fn current_cancel_probe() -> cogzilla_raster::work::CancelProbe {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    { cancellation::current_probe() }
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    { Default::default() }
+}

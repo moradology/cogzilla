@@ -533,11 +533,13 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
     let mut retained = 0u64;
     let default_ortho = OrthoOptions::default();
 
+    let probe = crate::work::current_cancel_probe();
     for (w_idx, win) in windows.iter().enumerate() {
         let mut acc = RasterWindowAcc::new(win.selection, spec.quality_expr, total_px, spec.limits);
         let mut tracker = SceneErrorTracker::default();
 
         'scene: for (scene_i, &(label, hrefs)) in win.scenes.iter().enumerate() {
+            probe.check()?;
             if scene_i > 0 {
                 tokio::task::consume_budget().await;
             }
@@ -652,6 +654,7 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
             }
             let absent = crate::mosaic::fold::scene_absent_f64(spec.nodata, &cogs[cogs.len() - 1]);
             let payload = single_bytes.as_deref().unwrap_or(&scene_bytes);
+            probe.check()?;
             if acc.push(payload, absent, scene_integer)?.record(&mut used_assets, w_idx, label) {
                 break;
             }

@@ -380,3 +380,45 @@ fn large_projected_row_group_reserves_overlap_before_reading() {
     drop((geometry, decoded, lease));
     assert_eq!(budget.live_bytes(), 0);
 }
+
+#[test]
+fn cancelled_page_decode_releases_row_group_projection() {
+    use cogzilla_raster::work::{CancelTrigger, WorkError, WorkingMemoryBudget};
+    use std::{cell::Cell, sync::Arc};
+
+    // Hand the decoder a truncated page just as the request ends. Cancellation
+    // must win before the decoder attempts to parse the page header.
+    struct CancelOnAccess(Cell<Option<CancelTrigger>>);
+    impl AsRef<[u8]> for CancelOnAccess {
+        fn as_ref(&self) -> &[u8] {
+            drop(self.0.take().unwrap());
+            &[0xff]
+        }
+    }
+
+    let bytes = sample_parquet_bytes();
+    let file = ParquetFile::from_slice(&bytes).unwrap();
+    let meta = file.metadata();
+    let planned = crate::plan_row_group_leaves(meta, 0, file.file_len(), &[0]).unwrap();
+    let budget = Arc::new(WorkingMemoryBudget::unlimited());
+    let trigger = CancelTrigger::default();
+    let probe = trigger.probe();
+    let result = {
+        let mut lease =
+            crate::reserve_row_group(Some(&budget), &meta.row_groups[0], &planned).unwrap();
+        assert!(lease.bytes() > 0);
+        crate::decode_admitted_row_group_with_probe(
+            meta,
+            0,
+            &planned,
+            &[CancelOnAccess(Cell::new(Some(trigger)))],
+            &mut lease,
+            &probe,
+        )
+    };
+    assert!(matches!(
+        result,
+        Err(ParquetError::Work(WorkError::Cancelled))
+    ));
+    assert_eq!(budget.live_bytes(), 0);
+}
