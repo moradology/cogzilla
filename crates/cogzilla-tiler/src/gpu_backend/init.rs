@@ -10,7 +10,6 @@
 
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -129,10 +128,9 @@ impl InitWorker {
     {
         let cell = Arc::new(SlotCell {
             value: OnceLock::new(),
-            resolved: AtomicBool::new(false),
             worker: Some(self),
         });
-        let mut fill = Fill { cell: Some(Arc::clone(&cell)), ran: false };
+        let mut fill = Fill { cell: Some(Arc::clone(&cell)), value: None, ran: false };
         self.submit(Box::new(move || {
             if !fill.abandoned() {
                 fill.ran = true;
@@ -169,8 +167,7 @@ impl InitWorker {
 }
 
 struct SlotCell<T> {
-    value: OnceLock<T>,
-    resolved: AtomicBool,
+    value: OnceLock<Option<T>>,
     worker: Option<&'static InitWorker>,
 }
 
@@ -179,6 +176,7 @@ struct SlotCell<T> {
 /// take the slot back.
 pub(crate) struct Fill<T> {
     cell: Option<Arc<SlotCell<T>>>,
+    value: Option<T>,
     /// The init ran. Only then does resolving count as progress: a job refused or skipped
     /// unrun says nothing about a stalled worker.
     ran: bool,
@@ -190,10 +188,8 @@ impl<T> Fill<T> {
         self.cell.as_ref().is_none_or(|c| Arc::strong_count(c) == 1)
     }
 
-    pub(crate) fn set(self, value: Option<T>) {
-        if let (Some(value), Some(cell)) = (value, self.cell.as_ref()) {
-            let _ = cell.value.set(value);
-        }
+    pub(crate) fn set(mut self, value: Option<T>) {
+        self.value = value;
     }
 }
 
@@ -203,7 +199,6 @@ impl<T> Drop for Fill<T> {
             return;
         };
         let Some(worker) = cell.worker else {
-            cell.resolved.store(true, Ordering::Release);
             return;
         };
         // Release the fill's reference under the queue lock so a waiter can take the slot
@@ -213,8 +208,8 @@ impl<T> Drop for Fill<T> {
         if self.ran {
             guard.progress_at = Some(Instant::now());
         }
-        cell.resolved.store(true, Ordering::Release);
-        let abandoned = Arc::into_inner(cell).and_then(|cell| cell.value.into_inner());
+        let _ = cell.value.set(self.value.take());
+        let abandoned = Arc::into_inner(cell).and_then(|cell| cell.value.into_inner().flatten());
         drop(guard);
         worker.resolved.notify_all();
 
@@ -232,15 +227,7 @@ pub struct InitSlot<T>(Arc<SlotCell<T>>);
 
 impl<T> InitSlot<T> {
     fn resolved(value: Option<T>) -> Self {
-        let cell = OnceLock::new();
-        if let Some(v) = value {
-            let _ = cell.set(v);
-        }
-        Self(Arc::new(SlotCell {
-            value: cell,
-            resolved: AtomicBool::new(true),
-            worker: None,
-        }))
+        Self(Arc::new(SlotCell { value: OnceLock::from(value), worker: None }))
     }
 
     /// A slot that will never be filled.
@@ -256,7 +243,7 @@ impl<T> InitSlot<T> {
     /// The value, if the init has finished and produced one.
     #[inline]
     pub fn get(&self) -> Option<&T> {
-        self.0.value.get()
+        self.0.value.get()?.as_ref()
     }
 
     #[inline]
@@ -271,7 +258,7 @@ impl<T> InitSlot<T> {
 
     /// Whether the init is still queued or running.
     pub fn is_pending(&self) -> bool {
-        !self.0.resolved.load(Ordering::Acquire)
+        self.0.value.get().is_none()
     }
 
     /// Wait up to `timeout` for a pending init to finish, then return the value. Returns at
@@ -312,12 +299,12 @@ impl<T> InitSlot<T> {
 
     /// Mutable access when this handle is the slot's only owner.
     pub fn get_mut(&mut self) -> Option<&mut T> {
-        Arc::get_mut(&mut self.0)?.value.get_mut()
+        Arc::get_mut(&mut self.0)?.value.get_mut()?.as_mut()
     }
 
     /// Move the value out when this handle is the slot's only owner.
     pub fn take(&mut self) -> Option<T> {
-        Arc::get_mut(&mut self.0)?.value.take()
+        Arc::get_mut(&mut self.0)?.value.get_mut()?.take()
     }
 }
 
