@@ -108,7 +108,7 @@ fn main() {
     let lut = ColormapName::Viridis.lut();
     let lut_u32 = pack_rgb_lut(&lut.rgb);
 
-    println!("| Method | Scenes | Output | CPU (us) | GPU Warm IdxU8 (us) | Speedup |");
+    println!("| Method | Scenes | Output | CPU (us) | GPU Direct IdxU8 (us) | Speedup |");
     println!("| :--- | ---: | :--- | ---: | ---: | ---: |");
 
     for &n in &[512u32, 1024, 2048] {
@@ -127,7 +127,7 @@ fn main() {
                 planes.push(p);
             }
             let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-            let stack = comp.upload_scenes(&refs, n, n).unwrap();
+            let upload = || MosaicUpload::Direct { planes: &refs, width: n, height: n };
 
             for &(name, method) in &[
                 ("Mean", GpuPixelSelection::Mean),
@@ -140,7 +140,7 @@ fn main() {
                 // Warmup
                 let _ = comp
                     .composite(
-                        MosaicUpload::Staged(&stack),
+                        upload(),
                         method,
                         MosaicOutput::Styled {
                             lut: &lut_u32,
@@ -154,7 +154,7 @@ fn main() {
                     let t0 = Instant::now();
                     let MosaicCompositeResult::Bytes(out) = comp
                         .composite(
-                            MosaicUpload::Staged(&stack),
+                            upload(),
                             method,
                             MosaicOutput::Styled {
                                 lut: &lut_u32,

@@ -5,8 +5,8 @@ use bytemuck::{Pod, Zeroable};
 use crate::colormap::GpuPixelOutput;
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::wgpu_util::{
-    BufSpec, IdleShrinkTracker, OutputPair, ShrinkableBuffer, UnmapGuard, create_buf,
-    create_buffer_checked, create_compute_pipeline, create_uniform_buf, encode_compute_pass,
+    BufSpec, IdleShrinkTracker, OutputPair, ShrinkableBuffer, create_buf,
+    create_compute_pipeline, create_uniform_buf, encode_compute_pass,
 };
 
 const MAX_RETAINED_SCENE_BYTES: usize = 512 * 512 * 4 * 4;
@@ -30,43 +30,15 @@ struct SceneStackLayout {
     num_scenes: usize,
 }
 
-/// GPU-resident stack of `1..=32` aligned scene planes (`width * height` `f32` each).
-/// For 3-band RGB stacks created by [`GpuMosaicCompositor::upload_rgb_scenes`], the buffer holds
-/// `3 * num_scenes` planes laid out band-major (`R`, then `G`, then `B`).
-pub struct GpuSceneStack {
-    pub(crate) buffer: wgpu::Buffer,
-    pub width: u32,
-    pub height: u32,
-    pub plane_stride: u32,
-    pub num_scenes: u32,
-    pub num_bands: u32,
-}
-
-impl std::fmt::Debug for GpuSceneStack {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GpuSceneStack")
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .field("plane_stride", &self.plane_stride)
-            .field("num_scenes", &self.num_scenes)
-            .field("num_bands", &self.num_bands)
-            .finish_non_exhaustive()
-    }
-}
-
 /// Scene upload mode for [`GpuMosaicCompositor::composite`].
 #[derive(Debug)]
 pub enum MosaicUpload<'a> {
-    /// Already-resident single-band scene stack.
-    Staged(&'a GpuSceneStack),
     /// Single-band scene planes uploaded directly into the persistent `scene_buf`.
     Direct {
         planes: &'a [&'a [f32]],
         width: u32,
         height: u32,
     },
-    /// Already-resident per-band scene stacks (for [`MosaicOutput::F32Bands`]).
-    StagedBands(&'a [&'a GpuSceneStack]),
     /// Multi-band scene planes uploaded directly into the persistent `scene_buf`
     /// (for [`MosaicOutput::F32Bands`]).
     DirectBands {
@@ -74,8 +46,6 @@ pub enum MosaicUpload<'a> {
         width: u32,
         height: u32,
     },
-    /// Already-resident 3-band RGB scene stack from [`GpuMosaicCompositor::upload_rgb_scenes`].
-    StagedRgb(&'a GpuSceneStack),
     /// 3-band RGB scene planes uploaded directly into the persistent `scene_buf`.
     DirectRgb {
         planes: &'a [&'a [&'a [f32]]; 3],
@@ -435,122 +405,7 @@ impl GpuMosaicCompositor {
         Ok(layout)
     }
 
-    /// Upload `1..=32` scene planes (`width * height` `f32` each) into a contiguous GPU stack
-    /// using zero-copy `mapped_at_creation` (parallelized across scenes for large stacks).
-    pub fn upload_scenes(
-        &self,
-        planes: &[&[f32]],
-        width: u32,
-        height: u32,
-    ) -> Result<GpuSceneStack, GpuError> {
-        self.health.check()?;
-        let SceneStackLayout {
-            plane_stride,
-            plane_bytes,
-            total_bytes,
-            ..
-        } = self.validate_band_planes(&[planes], width, height, 1, "scene stack")?;
-        let buffer = create_buffer_checked(
-            &self.device,
-            &wgpu::BufferDescriptor {
-                label: Some("cogzilla-scene-stack"),
-                size: total_bytes as u64,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: true,
-            },
-        )?;
-        {
-            let _unmap = UnmapGuard(&buffer);
-            let mut mapped = buffer.slice(..).get_mapped_range_mut();
-            if planes.len() >= 2 && total_bytes >= 2 * 1024 * 1024 {
-                let n_threads = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .min(planes.len());
-                let scenes_per_chunk = planes.len().div_ceil(n_threads);
-                let chunk_bytes = scenes_per_chunk * plane_bytes;
-                std::thread::scope(|scope| {
-                    for (chunk_idx, dst_chunk) in mapped.chunks_mut(chunk_bytes).enumerate() {
-                        let start_scene = chunk_idx * scenes_per_chunk;
-                        let end_scene = (start_scene + scenes_per_chunk).min(planes.len());
-                        let src_planes = &planes[start_scene..end_scene];
-                        scope.spawn(move || {
-                            for (local_i, p) in src_planes.iter().enumerate() {
-                                let dst =
-                                    &mut dst_chunk[local_i * plane_bytes..(local_i + 1) * plane_bytes];
-                                dst.copy_from_slice(bytemuck::cast_slice(&p[..plane_stride]));
-                            }
-                        });
-                    }
-                });
-            } else {
-                for (i, p) in planes.iter().enumerate() {
-                    let dst = &mut mapped[i * plane_bytes..(i + 1) * plane_bytes];
-                    dst.copy_from_slice(bytemuck::cast_slice(&p[..plane_stride]));
-                }
-            }
-        }
-        Ok(GpuSceneStack {
-            buffer,
-            width,
-            height,
-            plane_stride: plane_stride as u32,
-            num_scenes: planes.len() as u32,
-            num_bands: 1,
-        })
-    }
-
-    /// Upload 3 bands × `1..=32` scene planes (`width * height` `f32` each) into a contiguous
-    /// GPU stack laid out band-major (`R`, `G`, `B`) for [`MosaicUpload::StagedRgb`].
-    pub fn upload_rgb_scenes(
-        &self,
-        rgb_planes: &[&[&[f32]]; 3],
-        width: u32,
-        height: u32,
-    ) -> Result<GpuSceneStack, GpuError> {
-        self.health.check()?;
-        let SceneStackLayout {
-            plane_stride,
-            plane_bytes,
-            band_stride,
-            total_bytes,
-            num_scenes,
-            ..
-        } = self.validate_band_planes(rgb_planes.as_slice(), width, height, 1, "RGB scene stack")?;
-        let band_bytes = band_stride as usize;
-        let buffer = create_buffer_checked(
-            &self.device,
-            &wgpu::BufferDescriptor {
-                label: Some("cogzilla-rgb-scene-stack"),
-                size: total_bytes as u64,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: true,
-            },
-        )?;
-        {
-            let _unmap = UnmapGuard(&buffer);
-            let mut mapped = buffer.slice(..).get_mapped_range_mut();
-            for (c, planes) in rgb_planes.iter().enumerate() {
-                let band_base = c * band_bytes;
-                for (s, p) in planes.iter().enumerate() {
-                    let off = band_base + s * plane_bytes;
-                    mapped[off..off + plane_bytes]
-                        .copy_from_slice(bytemuck::cast_slice(&p[..plane_stride]));
-                }
-            }
-        }
-        Ok(GpuSceneStack {
-            buffer,
-            width,
-            height,
-            plane_stride: plane_stride as u32,
-            num_scenes: num_scenes as u32,
-            num_bands: 3,
-        })
-    }
-
-    /// Unified mosaic composite entry point over all upload modes (`Staged` / `Direct`) and
-    /// output shapes (`F32`, `F32Bands`, `Styled`, `StyledJpeg`, `RgbStyled`, `RgbStyledJpeg`).
+    /// Composite scene planes into the requested output.
     pub fn composite(
         &mut self,
         upload: MosaicUpload<'_>,
@@ -598,7 +453,7 @@ impl GpuMosaicCompositor {
                 let params = MosaicParams::raw(width, height, plane_stride, num_scenes, selection);
                 self.queue
                     .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-                let binding = self.upload_binding(&upload, direct_bytes);
+                let binding = self.upload_binding(direct_bytes);
                 let raw = self.run_pipeline_binding(
                     binding,
                     &self.f32_pipeline,
@@ -612,7 +467,7 @@ impl GpuMosaicCompositor {
             MosaicOutput::Styled { lut, out, rescale } => {
                 let (width, height, direct_bytes) =
                     self.prepare_styled(&upload, selection, lut, out, rescale)?;
-                let binding = self.upload_binding(&upload, direct_bytes);
+                let binding = self.upload_binding(direct_bytes);
                 Ok(MosaicCompositeResult::Bytes(
                     self.run_styled_binding(binding, width, height, out)?,
                 ))
@@ -630,7 +485,7 @@ impl GpuMosaicCompositor {
                     GpuPixelOutput::Rgba8,
                     rescale,
                 )?;
-                let binding = self.upload_binding(&upload, direct_bytes);
+                let binding = self.upload_binding(direct_bytes);
                 Ok(MosaicCompositeResult::Bytes(self.run_jpeg_binding(
                     binding,
                     &self.rgba8_pipeline,
@@ -646,7 +501,7 @@ impl GpuMosaicCompositor {
             } => {
                 let (width, height, pixels, direct_bytes) =
                     self.prepare_rgb(&upload, selection, rescale_min, rescale_max)?;
-                let binding = self.upload_binding(&upload, direct_bytes);
+                let binding = self.upload_binding(direct_bytes);
                 Ok(MosaicCompositeResult::Bytes(self.run_pipeline_binding(
                     binding,
                     &self.rgb_rgba8_pipeline,
@@ -663,7 +518,7 @@ impl GpuMosaicCompositor {
             } => {
                 let (width, height, _, direct_bytes) =
                     self.prepare_rgb(&upload, selection, rescale_min, rescale_max)?;
-                let binding = self.upload_binding(&upload, direct_bytes);
+                let binding = self.upload_binding(direct_bytes);
                 Ok(MosaicCompositeResult::Bytes(self.run_jpeg_binding(
                     binding,
                     &self.rgb_rgba8_pipeline,
@@ -680,15 +535,8 @@ impl GpuMosaicCompositor {
         &mut self,
         upload: &MosaicUpload<'_>,
         rgb: bool,
-    ) -> Result<(u32, u32, u32, u32, Option<u64>), GpuError> {
+    ) -> Result<(u32, u32, u32, u32, u64), GpuError> {
         match (upload, rgb) {
-            (MosaicUpload::Staged(stack), false) => Ok((
-                stack.width,
-                stack.height,
-                stack.plane_stride,
-                stack.num_scenes,
-                None,
-            )),
             (MosaicUpload::Direct { planes, width, height }, false) => {
                 let layout =
                     self.write_band_planes(&[*planes], *width, *height, 1, "scene stack")?;
@@ -697,21 +545,7 @@ impl GpuMosaicCompositor {
                     *height,
                     layout.plane_stride as u32,
                     layout.num_scenes as u32,
-                    Some(layout.total_bytes as u64),
-                ))
-            }
-            (MosaicUpload::StagedRgb(stack), true) => {
-                if stack.num_bands != 3 {
-                    return Err(GpuError::InvalidDimensions(
-                        "staged RGB mosaic upload requires a 3-band GPU scene stack".into(),
-                    ));
-                }
-                Ok((
-                    stack.width,
-                    stack.height,
-                    stack.plane_stride,
-                    stack.num_scenes,
-                    None,
+                    layout.total_bytes as u64,
                 ))
             }
             (MosaicUpload::DirectRgb { planes, width, height }, true) => {
@@ -727,7 +561,7 @@ impl GpuMosaicCompositor {
                     *height,
                     layout.plane_stride as u32,
                     layout.num_scenes as u32,
-                    Some(layout.total_bytes as u64),
+                    layout.total_bytes as u64,
                 ))
             }
             (_, false) => Err(GpuError::Unsupported(
@@ -739,21 +573,11 @@ impl GpuMosaicCompositor {
         }
     }
 
-    fn upload_binding<'a>(
-        &'a self,
-        upload: &'a MosaicUpload<'a>,
-        direct_bytes: Option<u64>,
-    ) -> wgpu::BufferBinding<'a> {
-        match upload {
-            MosaicUpload::Staged(stack) | MosaicUpload::StagedRgb(stack) => {
-                stack.buffer.as_entire_buffer_binding()
-            }
-            MosaicUpload::Direct { .. } | MosaicUpload::DirectRgb { .. } => wgpu::BufferBinding {
-                buffer: self.scene_buf.get(),
-                offset: 0,
-                size: direct_bytes.and_then(std::num::NonZeroU64::new),
-            },
-            _ => unreachable!("resolve_upload rejected non-matching upload"),
+    fn upload_binding(&self, bytes: u64) -> wgpu::BufferBinding<'_> {
+        wgpu::BufferBinding {
+            buffer: self.scene_buf.get(),
+            offset: 0,
+            size: std::num::NonZeroU64::new(bytes),
         }
     }
 
@@ -764,7 +588,7 @@ impl GpuMosaicCompositor {
         lut: &[u32; 256],
         output: GpuPixelOutput,
         rescale: (f32, f32),
-    ) -> Result<(u32, u32, Option<u64>), GpuError> {
+    ) -> Result<(u32, u32, u64), GpuError> {
         let (width, height, plane_stride, num_scenes, direct_bytes) =
             self.resolve_upload(upload, false)?;
         let words_per_row = match output {
@@ -796,7 +620,7 @@ impl GpuMosaicCompositor {
         selection: GpuPixelSelection,
         rescale_min: [f32; 3],
         rescale_max: [f32; 3],
-    ) -> Result<(u32, u32, usize, Option<u64>), GpuError> {
+    ) -> Result<(u32, u32, usize, u64), GpuError> {
         let (width, height, plane_stride, num_scenes, direct_bytes) =
             self.resolve_upload(upload, true)?;
         let pixels = plane_stride as usize;
@@ -821,66 +645,6 @@ impl GpuMosaicCompositor {
         selection: GpuPixelSelection,
     ) -> Result<MosaicCompositeResult, GpuError> {
         match upload {
-            MosaicUpload::StagedBands(stacks) => {
-                if stacks.is_empty() {
-                    return Ok(MosaicCompositeResult::F32Bands(Vec::new()));
-                }
-                if stacks.len() == 1 {
-                    let MosaicCompositeResult::F32(single) = self.composite_inner(
-                        MosaicUpload::Staged(stacks[0]),
-                        selection,
-                        MosaicOutput::F32,
-                    )?
-                    else {
-                        unreachable!();
-                    };
-                    return Ok(MosaicCompositeResult::F32Bands(vec![single]));
-                }
-                if selection == GpuPixelSelection::Medoid {
-                    return Err(GpuError::InvalidDimensions(
-                        "multi-band medoid requires a direct multi-band scene upload".into(),
-                    ));
-                }
-                let first = stacks[0];
-                for (idx, s) in stacks.iter().enumerate().skip(1) {
-                    if s.width != first.width
-                        || s.height != first.height
-                        || s.plane_stride != first.plane_stride
-                        || s.num_scenes != first.num_scenes
-                    {
-                        return Err(GpuError::InvalidDimensions(format!(
-                            "band {idx} stack mismatch: {}x{}x{} vs {}x{}x{}",
-                            s.width,
-                            s.height,
-                            s.num_scenes,
-                            first.width,
-                            first.height,
-                            first.num_scenes
-                        )));
-                    }
-                }
-                let pixels = (first.width as usize) * (first.height as usize);
-                let total_words = pixels.checked_mul(stacks.len()).ok_or_else(|| {
-                    GpuError::InvalidDimensions("batched mosaic words overflow".into())
-                })?;
-                self.ensure_out_cap(total_words)?;
-                let params = MosaicParams::raw(
-                    first.width,
-                    first.height,
-                    first.plane_stride,
-                    first.num_scenes,
-                    selection,
-                );
-                self.queue
-                    .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
-                let bindings: Vec<wgpu::BufferBinding<'_>> = stacks
-                    .iter()
-                    .map(|s| s.buffer.as_entire_buffer_binding())
-                    .collect();
-                let bands =
-                    self.run_f32_bands_bindings(&bindings, first.width, first.height, pixels)?;
-                Ok(MosaicCompositeResult::F32Bands(bands))
-            }
             MosaicUpload::DirectBands {
                 bands: band_planes,
                 width,
