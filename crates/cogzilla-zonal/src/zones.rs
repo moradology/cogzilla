@@ -1422,26 +1422,24 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                 let mut next_yielded = *yielded;
                 let mut batch = Vec::new();
                 while batch.len() < LEAF_BATCH_TARGET_FEATURES {
-                    let end = match self.reader.header.total_size {
-                        Some(tot) => {
-                            if next_offset >= tot {
-                                break;
-                            }
-                            tot.min(next_offset + 1024 * 1024)
-                        }
-                        None => next_offset + 1024 * 1024,
-                    };
                     let window_start = next_offset;
+                    let end = window_start
+                        .saturating_add(1024 * 1024)
+                        .min(self.reader.header.total_size.unwrap_or(u64::MAX));
                     let buf = self.reader.read_range(window_start, end).await?;
                     if buf.is_empty() {
                         break;
                     }
-                    let mut pos = 0usize;
-                    let mut advanced_any = false;
-                    while pos + 4 <= buf.len() {
+                    let short_read = (buf.len() as u64) < end - window_start;
+                    let mut remaining = &buf[..];
+                    while !remaining.is_empty() && batch.len() < LEAF_BATCH_TARGET_FEATURES {
+                        // Retry a split prefix from the record boundary in the next window.
+                        if !short_read && remaining.len() < 4 && next_offset != window_start {
+                            break;
+                        }
                         let flen = u32::from_le_bytes(read_array_at::<4>(
-                            &buf,
-                            pos,
+                            remaining,
+                            0,
                             "truncated FlatGeobuf sequential feature length",
                         )?) as usize;
                         if flen < 4 {
@@ -1449,59 +1447,39 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                                 "invalid FlatGeobuf sequential feature length".into(),
                             ));
                         }
-                        let mut push_matching = |feat: ZoneFeature| -> Result<(), IoError> {
-                            let keep = match (*query_bbox, feat.geometry.bbox()) {
-                                (Some(qb), Some(fb)) => bboxes_intersect(qb, fb),
-                                (Some(_), None) => false,
-                                (None, _) => true,
-                            };
-                            if keep {
-                                next_yielded += 1;
-                                if *max_features > 0 && next_yielded > *max_features {
-                                    return Err(IoError::InvalidZone(format!(
-                                        "matching zones exceed max_features limit ({max_features})"
-                                    )));
-                                }
-                                batch.push(feat);
-                            }
-                            Ok(())
+                        let record_end = next_offset + 4 + flen as u64;
+                        let full;
+                        let payload = if let Some((payload, tail)) = remaining[4..].split_at_checked(flen)
+                        {
+                            remaining = tail;
+                            payload
+                        } else {
+                            full = self.reader.read_range(next_offset, record_end).await?;
+                            remaining = &[];
+                            full.get(4..).and_then(|bytes| bytes.get(..flen)).ok_or_else(|| {
+                                IoError::InvalidZone("truncated FlatGeobuf sequential feature".into())
+                            })?
                         };
-                        if pos + 4 + flen > buf.len() {
-                            if !advanced_any {
-                                let abs_end = next_offset + 4 + (flen as u64);
-                                let full = self.reader.read_range(next_offset, abs_end).await?;
-                                if full.len() < 4 + flen {
-                                    return Err(IoError::InvalidZone(
-                                        "truncated FlatGeobuf sequential feature".into(),
-                                    ));
-                                }
-                                let feat = parse_feature_bytes(
-                                    &full[4..4 + flen],
-                                    &self.reader.header,
-                                    self.id_field.as_deref(),
-                                )?;
-                                next_offset = abs_end;
-                                push_matching(feat)?;
-                                advanced_any = true;
-                            }
-                            break;
-                        }
                         let feat = parse_feature_bytes(
-                            &buf[pos + 4..pos + 4 + flen],
+                            payload,
                             &self.reader.header,
                             self.id_field.as_deref(),
                         )?;
-                        pos += 4 + flen;
-                        next_offset += 4 + (flen as u64);
-                        advanced_any = true;
-                        push_matching(feat)?;
-                        if batch.len() >= LEAF_BATCH_TARGET_FEATURES {
-                            break;
+                        next_offset = record_end;
+                        if let Some(qb) = *query_bbox
+                            && !feat.geometry.bbox().is_some_and(|fb| bboxes_intersect(qb, fb))
+                        {
+                            continue;
                         }
+                        next_yielded += 1;
+                        if *max_features > 0 && next_yielded > *max_features {
+                            return Err(IoError::InvalidZone(format!(
+                                "matching zones exceed max_features limit ({max_features})"
+                            )));
+                        }
+                        batch.push(feat);
                     }
-                    // A short read means EOF. Compare against the window start: an oversized
-                    // feature read past `end` moves `next_offset` beyond it.
-                    if !advanced_any || (buf.len() as u64) < end - window_start {
+                    if short_read {
                         break;
                     }
                 }
