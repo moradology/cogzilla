@@ -193,7 +193,7 @@ pub use budget::{FlightClaim, StripedFlightOwner, StripedFlights, UnprobedFlight
 pub use byte_store::{FetchByteStore, WebResponseStreamReader};
 pub use byte_store::{
     ByteStore, MAX_BLOCKS_PER_REQUEST, MaybeSend, MaybeSync, MemoryByteStore, PinnedTailReader,
-    ReadBudget,
+    ReadBudget, check_bytes_capped, slice_bytes_range, slice_bytes_suffix,
 };
 pub use cache::{
     BlockKey, BroadcastClaim, BroadcastFlight, FlightCell, FlightGuard, InFlightBlock,

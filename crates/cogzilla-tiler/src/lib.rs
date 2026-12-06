@@ -273,9 +273,10 @@ pub use cogzilla_io::byte_store::{BrowserResponseHeaders, ignored_range_200_cap}
 pub use cogzilla_io::{
     ByteStore, CoarseBlockSample, CoalescedSpan, IoError, MaybeSend, MemoryByteStore, OpenedCog,
     PinPolicy, RangeResponse, RawBlockCache, ReadDecision, ReadShape, ReadSpec, RemoteValidator,
-    SingleflightBlockCache, TileByteReq, classify_read, coalesce_ranges, INITIAL_HEADER_FETCH_BYTES,
-    open_cog_from_header, open_cog_with_store,
-    parse_content_range_total_str, redact_http_url, validate_content_range_headers,
+    SingleflightBlockCache, TileByteReq, check_bytes_capped, classify_read, coalesce_ranges,
+    INITIAL_HEADER_FETCH_BYTES, open_cog_from_header, open_cog_with_store,
+    parse_content_range_total_str, redact_http_url, slice_bytes_range, slice_bytes_suffix,
+    validate_content_range_headers,
 };
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 pub use cogzilla_kernel::pixel_selection::{

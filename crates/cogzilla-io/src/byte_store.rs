@@ -16,6 +16,31 @@ use crate::backend::{
     CoalescedSpan, IoError, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges,
 };
 
+/// Return the requested byte range, clamped to the end of the buffer.
+pub fn slice_bytes_range(bytes: &Bytes, offset: u64, len: u64) -> Bytes {
+    let total = bytes.len() as u64;
+    let start = offset.min(total) as usize;
+    let end = offset.saturating_add(len).min(total) as usize;
+    bytes.slice(start..end)
+}
+
+/// Return up to the last `suffix_len` bytes of the buffer.
+pub fn slice_bytes_suffix(bytes: &Bytes, suffix_len: u64) -> Bytes {
+    let len = suffix_len.min(bytes.len() as u64) as usize;
+    bytes.slice(bytes.len() - len..)
+}
+
+/// Return the buffer if its length is at most `max_bytes`.
+pub fn check_bytes_capped(bytes: Bytes, max_bytes: usize) -> Result<Bytes, IoError> {
+    if bytes.len() > max_bytes {
+        return Err(IoError::ResponseTooLarge {
+            limit: max_bytes,
+            actual: Some(bytes.len() as u64),
+        });
+    }
+    Ok(bytes)
+}
+
 /// Slice one requested item out of a fetched coalesced span response using EOF-aware clamping.
 ///
 /// When `resp.total_size` is known, the item's expected length is clamped to
@@ -561,11 +586,7 @@ impl ByteStore for MemoryByteStore {
             let obj = store.lookup_or_404(&uri_owned)?;
             let data = obj.bytes;
             let total = data.len() as u64;
-            let s = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
-            let e = usize::try_from(offset.saturating_add(len))
-                .unwrap_or(usize::MAX)
-                .min(data.len());
-            let slice = if s < e { data.slice(s..e) } else { Bytes::new() };
+            let slice = slice_bytes_range(&data, offset, len);
             store
                 .bytes_read
                 .fetch_add(slice.len() as u64, Ordering::Relaxed);
@@ -590,16 +611,10 @@ impl ByteStore for MemoryByteStore {
             let obj = store.lookup_or_404(&uri_owned)?;
             let data = obj.bytes;
             let total = data.len() as u64;
-            let slice = if suffix_len == 0 {
-                Bytes::new()
-            } else {
-                let n = usize::try_from(suffix_len).unwrap_or(usize::MAX).min(data.len());
-                let slice = data.slice(data.len() - n..);
-                store
-                    .bytes_read
-                    .fetch_add(slice.len() as u64, Ordering::Relaxed);
-                slice
-            };
+            let slice = slice_bytes_suffix(&data, suffix_len);
+            store
+                .bytes_read
+                .fetch_add(slice.len() as u64, Ordering::Relaxed);
             Ok(Some(RangeResponse {
                 bytes: slice,
                 etag: Some(obj.etag),
@@ -631,13 +646,7 @@ impl ByteStore for MemoryByteStore {
         async move {
             store.requests.fetch_add(1, Ordering::Relaxed);
             let obj = store.lookup_or_404(&uri_owned)?;
-            let data = obj.bytes;
-            if data.len() > max_bytes {
-                return Err(IoError::ResponseTooLarge {
-                    limit: max_bytes,
-                    actual: Some(data.len() as u64),
-                });
-            }
+            let data = check_bytes_capped(obj.bytes, max_bytes)?;
             store
                 .bytes_read
                 .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -1244,11 +1253,7 @@ impl FetchByteStore {
         if let Some(local) = store.local.borrow().get(&uri_owned).cloned() {
             store.telemetry.borrow_mut().requests += 1;
             let total = local.len() as u64;
-            let s = usize::try_from(offset).unwrap_or(usize::MAX).min(local.len());
-            let e = usize::try_from(offset.saturating_add(len))
-                .unwrap_or(usize::MAX)
-                .min(local.len());
-            let slice = if s < e { local.slice(s..e) } else { Bytes::new() };
+            let slice = slice_bytes_range(&local, offset, len);
             store.telemetry.borrow_mut().bytes_read += slice.len() as u64;
             return Ok(RangeResponse {
                 bytes: slice,
@@ -1304,10 +1309,7 @@ impl FetchByteStore {
         if let Some(local) = store.local.borrow().get(&uri_owned).cloned() {
             store.telemetry.borrow_mut().requests += 1;
             let total = local.len() as u64;
-            let n = usize::try_from(suffix_len)
-                .unwrap_or(usize::MAX)
-                .min(local.len());
-            let slice = local.slice(local.len() - n..);
+            let slice = slice_bytes_suffix(&local, suffix_len);
             store.telemetry.borrow_mut().bytes_read += slice.len() as u64;
             return Ok(Some(RangeResponse {
                 bytes: slice,
@@ -1332,10 +1334,7 @@ impl FetchByteStore {
         };
         let redacted_url = crate::backend::redact_http_url(&uri_owned);
         let cap = ignored_range_200_cap(suffix_len);
-        let slice_suffix = |b: Bytes| {
-            let n = usize::try_from(suffix_len).unwrap_or(usize::MAX).min(b.len());
-            b.slice(b.len() - n..)
-        };
+        let slice_suffix = |b: Bytes| slice_bytes_suffix(&b, suffix_len);
         if let Some(known) = known_opt
             && let Some((start, end_incl)) = explicit_suffix_range(known.size, suffix_len)
         {
@@ -1529,12 +1528,7 @@ impl FetchByteStore {
         let uri_owned = uri.to_string();
         if let Some(local) = store.local.borrow().get(&uri_owned).cloned() {
             store.telemetry.borrow_mut().requests += 1;
-            if local.len() > max_bytes {
-                return Err(IoError::ResponseTooLarge {
-                    limit: max_bytes,
-                    actual: Some(local.len() as u64),
-                });
-            }
+            let local = check_bytes_capped(local, max_bytes)?;
             store.telemetry.borrow_mut().bytes_read += local.len() as u64;
             return Ok(local);
         }
