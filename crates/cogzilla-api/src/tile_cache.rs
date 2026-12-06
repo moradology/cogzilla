@@ -195,12 +195,11 @@ struct InFlightGuard<'a> {
     inflight: &'a DashMap<Arc<str>, Arc<InFlightSlot>, ahash::RandomState>,
     key: Arc<str>,
     slot: Arc<InFlightSlot>,
-    completed: bool,
 }
 
 impl<'a> InFlightGuard<'a> {
     /// Publish the result to all currently enrolled singleflight waiters immediately while
-    /// keeping the slot in `self.inflight` until [`Self::detach`] runs (so waiters never block
+    /// keeping the slot in `self.inflight` until the guard drops (so waiters never block
     /// behind ready-cache LRU eviction while `evict_uris` still observes the flight).
     fn deliver_and_notify(&self, res: Result<CachedTile, Arc<EngineError>>) {
         {
@@ -213,29 +212,13 @@ impl<'a> InFlightGuard<'a> {
         }
         self.slot.notify.notify_waiters();
     }
-
-    fn detach(mut self) {
-        self.completed = true;
-        self.inflight
-            .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.slot));
-        // Wake any waiter that enrolled between `deliver_and_notify` and `remove_if`.
-        self.slot.notify.notify_waiters();
-    }
-
-    fn complete(self, res: Result<CachedTile, Arc<EngineError>>) {
-        self.deliver_and_notify(res);
-        self.detach();
-    }
 }
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
-        if !self.completed {
-            // Owner task was cancelled/dropped: remove slot and wake waiters so they can retry.
-            self.inflight
-                .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.slot));
-            self.slot.notify.notify_waiters();
-        }
+        self.inflight
+            .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.slot));
+        self.slot.notify.notify_waiters();
     }
 }
 
@@ -823,7 +806,6 @@ impl TileCache {
                             inflight: &self.inflight,
                             key: key.clone(),
                             slot,
-                            completed: false,
                         };
                         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
                         break Some((guard, slot_ref, start_epoch));
@@ -870,14 +852,14 @@ impl TileCache {
                     {
                         self.insert_ready(key, tile.clone(), sources);
                     }
-                    guard.detach();
+                    drop(guard);
                 }
                 Ok(tile)
             }
             Err(e) => {
                 if let Some((guard, _, _)) = singleflight {
                     let shared = Arc::new(e);
-                    guard.complete(Err(shared.clone()));
+                    guard.deliver_and_notify(Err(shared.clone()));
                     Err(EngineError::Shared(shared))
                 } else {
                     Err(e)

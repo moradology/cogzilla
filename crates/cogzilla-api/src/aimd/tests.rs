@@ -135,7 +135,7 @@ fn aimd_recovers_to_initial_limit_after_overload_subsides() {
 }
 
 #[test]
-fn aimd_concurrent_increase_and_decrease_cas_safety() {
+fn aimd_concurrent_increase_and_decrease_stay_in_bounds() {
     use std::sync::{Arc, Barrier};
 
     let lim = Arc::new(AimdLimiter::new(true, 64, 8, 256, 50));
@@ -150,10 +150,11 @@ fn aimd_concurrent_increase_and_decrease_cas_safety() {
                 barrier.wait();
                 for i in 0..200 {
                     // Reset cooldown timestamps on alternating iterations to force heavy
-                    // concurrent CAS contention between `increase_limit` and `decrease_limit`.
+                    // contention between `increase_limit` and `decrease_limit`.
                     if i % 4 == 0 {
-                        lim.tile.last_inc_ms.store(-1000, Ordering::Relaxed);
-                        lim.tile.last_dec_ms.store(-1000, Ordering::Relaxed);
+                        let mut adjustments = lim.tile.adjustments();
+                        adjustments.last_inc_ms = -1000;
+                        adjustments.last_dec_ms = -1000;
                     }
                     if (tid + i) % 2 == 0 {
                         lim.tile.increase_limit(lim.epoch, lim.current_limit());
@@ -163,7 +164,7 @@ fn aimd_concurrent_increase_and_decrease_cas_safety() {
                     let cur = lim.current_limit();
                     assert!(
                         (8..=256).contains(&cur),
-                        "limit {cur} escaped bounds [8, 256] under concurrent CAS updates"
+                        "limit {cur} escaped bounds [8, 256] under concurrent updates"
                     );
                 }
             })
@@ -222,8 +223,8 @@ fn aimd_recovers_smoothly_over_idle_time() {
     // Drive Tile and Heavy limits down toward floor via repeated overloads.
     for _ in 0..5 {
         lim.record_overload();
-        lim.tile.last_dec_ms.store(-1000, Ordering::Relaxed);
-        lim.heavy.last_dec_ms.store(-1000, Ordering::Relaxed);
+        lim.tile.adjustments().last_dec_ms = -1000;
+        lim.heavy.adjustments().last_dec_ms = -1000;
     }
     let shrunk_tile = lim.current_limit();
     assert!(

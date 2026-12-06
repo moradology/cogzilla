@@ -355,9 +355,8 @@ where
         permit.ignore_rtt();
     }
     if !is_head
-        && !resp.body().is_full()
-        && let Some(mut permit) = aimd_permit.take()
         && let RespBody::Stream(sb) = resp.body_mut()
+        && let Some(mut permit) = aimd_permit.take()
     {
         if sb.ignore_rtt { permit.ignore_rtt(); }
         sb.attach_permit(permit.into_owned(Arc::clone(&engine)));

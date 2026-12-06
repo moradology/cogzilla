@@ -147,13 +147,13 @@ impl hyper::body::Body for RespBody {
                     Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
                 }
                 Poll::Ready(Some(Err(err))) => {
-                    if let Some(mut p) = sb.permit.take() {
-                        p.ignore_rtt();
-                    }
+                    drop(sb.permit.take());
                     Poll::Ready(Some(Err(err)))
                 }
                 Poll::Ready(None) => {
-                    let _ = sb.permit.take();
+                    if let Some(permit) = sb.permit.take() {
+                        permit.finish_stream();
+                    }
                     Poll::Ready(None)
                 }
                 Poll::Pending => Poll::Pending,
