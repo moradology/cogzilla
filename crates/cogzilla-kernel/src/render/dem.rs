@@ -2313,8 +2313,8 @@ pub fn render_dem_algorithm<const N: usize>(
                         sc.img_buf.resize(total, 0);
                     }
                     let rgba = &mut sc.img_buf[..total];
-                    let all_opaque = clean
-                        && eval_shaded_relief_into(elev, grid, sr_style, halo_clean, rgba);
+                    let sr_opaque = eval_shaded_relief_into(elev, grid, sr_style, halo_clean, rgba);
+                    let all_opaque = clean && sr_opaque;
                     encode_rgba_tile(rgba, N as u32, all_opaque, style.format)
                 }
             };
