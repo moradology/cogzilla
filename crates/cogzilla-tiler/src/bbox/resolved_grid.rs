@@ -152,91 +152,24 @@ pub(super) async fn resolve_grid_with_ortho<S: CogBlockStore>(
     )
     .await?;
     let ifd = &primary.index.ifds[ifd_idx];
-    let grid_len = (geom.grid_w * geom.grid_h) as usize;
     let bound_planes = BoundPlanes::bind(cogs, ifd_idx, src_bands_1based)?;
     let is_single_planar = bound_planes.is_single_planar;
     let planar_bands: Vec<u16> = bound_planes.planar_bands.iter().map(|b| b.as_u16()).collect();
-    let cog_tiles = if bound_planes.single_cog {
-        let planned_blocks = if is_single_planar {
-            grid_len.saturating_mul(planar_bands.len().max(1))
-        } else {
-            grid_len
-        };
-        if planned_blocks > cogzilla_io::MAX_BLOCKS_PER_REQUEST {
-            return Err(TilerError::BadRequest(format!(
-                "bbox request spans {planned_blocks} source blocks, exceeding limit ({})",
-                cogzilla_io::MAX_BLOCKS_PER_REQUEST
-            )));
-        }
-        let mut indices = Vec::with_capacity(planned_blocks);
-        if is_single_planar {
-            for &band in &planar_bands {
-                for ty in geom.ty0..=geom.ty1 {
-                    for tx in geom.tx0..=geom.tx1 {
-                        indices.push(Some(ifd.tile_index(tx, ty, band) as u32));
-                    }
-                }
-            }
-        } else {
-            for ty in geom.ty0..=geom.ty1 {
-                for tx in geom.tx0..=geom.tx1 {
-                    indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
-                }
-            }
-        }
-        vec![fetch_blocks_for_mask_mode(engine, &cogs[0], ifd_idx, &indices, return_mask).await?]
-    } else {
-        if grid_len > cogzilla_io::MAX_BLOCKS_PER_REQUEST {
-            return Err(TilerError::BadRequest(format!(
-                "bbox request spans {grid_len} source blocks per asset, exceeding limit ({})",
-                cogzilla_io::MAX_BLOCKS_PER_REQUEST
-            )));
-        }
-        let mut per_cog_indices: Vec<Vec<Option<u32>>> = Vec::with_capacity(cogs.len());
-        for (slot, c) in cogs.iter().enumerate() {
-            let c_ifd = &c.index.ifds[ifd_idx];
-            let b0 = bound_planes.slots[slot].source_band.as_u16();
-            let plane = if c_ifd.planar_config == PlanarConfig::Planar {
-                b0
-            } else {
-                0
-            };
-            let mut indices = Vec::with_capacity(grid_len);
-            for ty in geom.ty0..=geom.ty1 {
-                for tx in geom.tx0..=geom.tx1 {
-                    indices.push(Some(c_ifd.tile_index(tx, ty, plane) as u32));
-                }
-            }
-            per_cog_indices.push(indices);
-        }
-        futures_util::future::try_join_all(cogs.iter().zip(per_cog_indices.iter()).map(
-            |(c, indices)| fetch_blocks_for_mask_mode(engine, c, ifd_idx, indices, return_mask),
-        ))
-        .await?
-    };
+    let multi_slot_bands: Vec<u16> =
+        bound_planes.slots.iter().map(|s| s.source_band.as_u16()).collect();
+    let cog_tiles = fetch_bbox_cog_tiles(
+        engine,
+        cogs,
+        ifd_idx,
+        (geom.tx0, geom.ty0, geom.tx1, geom.ty1),
+        is_single_planar,
+        &planar_bands,
+        Some(&multi_slot_bands),
+        return_mask,
+    )
+    .await?;
     let decode_mask = decode_mask_for_ifd(ifd, return_mask);
-    let band_scale_offsets: Vec<(f32, f32)> = if cogs.len() > 1 {
-        cogs.iter()
-            .enumerate()
-            .map(|(slot, c)| {
-                let idx = src_bands_1based[slot].saturating_sub(1) as usize;
-                (
-                    c.index.scales.get(idx).copied().unwrap_or(1.0),
-                    c.index.offsets.get(idx).copied().unwrap_or(0.0),
-                )
-            })
-            .collect()
-    } else {
-        let n = primary.index.scales.len().max(primary.index.offsets.len());
-        (0..n)
-            .map(|i| {
-                (
-                    primary.index.scales.get(i).copied().unwrap_or(1.0),
-                    primary.index.offsets.get(i).copied().unwrap_or(0.0),
-                )
-            })
-            .collect()
-    };
+    let band_scale_offsets = collect_band_scale_offsets(cogs, Some(src_bands_1based));
     Ok(Some(ResolvedCogGrid {
         primary_id: primary.id,
         ifd_idx,
@@ -259,6 +192,99 @@ pub(super) async fn resolve_grid_with_ortho<S: CogBlockStore>(
         src_bands_1based: src_bands_1based.to_vec(),
         bound_planes,
     }))
+}
+
+/// Fetch decoded source blocks for a bbox tile window across single-COG (chunky or planar)
+/// or co-registered multi-COG inputs.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn fetch_bbox_cog_tiles<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    ifd_idx: usize,
+    (tx0, ty0, tx1, ty1): (u32, u32, u32, u32),
+    is_single_planar: bool,
+    planar_bands: &[u16],
+    multi_slot_bands: Option<&[u16]>,
+    return_mask: bool,
+) -> Result<Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>, TilerError> {
+    let grid_len = ((tx1 - tx0 + 1) * (ty1 - ty0 + 1)) as usize;
+    let ifd = &cogs[0].index.ifds[ifd_idx];
+    if cogs.len() == 1 {
+        let planned_blocks = grid_len
+            .saturating_mul(if is_single_planar { planar_bands.len().max(1) } else { 1 });
+        if planned_blocks > cogzilla_io::MAX_BLOCKS_PER_REQUEST {
+            return Err(TilerError::BadRequest(format!(
+                "bbox request spans {planned_blocks} source blocks, exceeding limit ({})",
+                cogzilla_io::MAX_BLOCKS_PER_REQUEST
+            )));
+        }
+        let mut indices = Vec::with_capacity(planned_blocks);
+        let bands: &[u16] = if is_single_planar { planar_bands } else { &[0] };
+        for &band in bands {
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    indices.push(Some(ifd.tile_index(tx, ty, band) as u32));
+                }
+            }
+        }
+        return Ok(vec![
+            fetch_blocks_for_mask_mode(engine, &cogs[0], ifd_idx, &indices, return_mask).await?,
+        ]);
+    }
+    if grid_len > cogzilla_io::MAX_BLOCKS_PER_REQUEST {
+        return Err(TilerError::BadRequest(format!(
+            "bbox request spans {grid_len} source blocks per asset, exceeding limit ({})",
+            cogzilla_io::MAX_BLOCKS_PER_REQUEST
+        )));
+    }
+    let mut per_cog_indices: Vec<Vec<Option<u32>>> = Vec::with_capacity(cogs.len());
+    for (slot, c) in cogs.iter().enumerate() {
+        let c_ifd = &c.index.ifds[ifd_idx];
+        let plane = multi_slot_bands
+            .filter(|_| c_ifd.planar_config == PlanarConfig::Planar)
+            .map_or(0, |slots| slots[slot]);
+        let mut indices = Vec::with_capacity(grid_len);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                indices.push(Some(c_ifd.tile_index(tx, ty, plane) as u32));
+            }
+        }
+        per_cog_indices.push(indices);
+    }
+    Ok(futures_util::future::try_join_all(cogs.iter().zip(per_cog_indices.iter()).map(
+        |(c, indices)| fetch_blocks_for_mask_mode(engine, c, ifd_idx, indices, return_mask),
+    ))
+    .await?)
+}
+
+/// Collect per-band `(scale, offset)` metadata for single-COG or multi-COG bbox reads.
+pub(super) fn collect_band_scale_offsets(
+    cogs: &[Arc<OpenedCog>],
+    src_bands_1based: Option<&[u16]>,
+) -> Vec<(f32, f32)> {
+    if cogs.len() > 1 {
+        cogs.iter()
+            .enumerate()
+            .map(|(slot, c)| {
+                let idx = src_bands_1based.map_or(0, |b| b[slot].saturating_sub(1) as usize);
+                (
+                    c.index.scales.get(idx).copied().unwrap_or(1.0),
+                    c.index.offsets.get(idx).copied().unwrap_or(0.0),
+                )
+            })
+            .collect()
+    } else {
+        let primary = &cogs[0];
+        let n = primary.index.scales.len().max(primary.index.offsets.len());
+        (0..n)
+            .map(|i| {
+                (
+                    primary.index.scales.get(i).copied().unwrap_or(1.0),
+                    primary.index.offsets.get(i).copied().unwrap_or(0.0),
+                )
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
