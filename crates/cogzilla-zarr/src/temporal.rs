@@ -6,44 +6,12 @@
 //! `deseasonalized_anomaly`), threshold climate indices (`count_above`, `count_below`,
 //! `degree_days`), and bounded non-parametric median pairwise slope (`theil_sen`, $T \le 256$).
 
-use cogzilla_codec::{BandData, BlockStats, DecodedBand};
+use cogzilla_codec::{BandData, DecodedBand};
 
 use crate::ZarrError;
+use crate::reader::compute_stats_float;
 use crate::sel::CfTimeUnits;
 use crate::validity::{Complex, PackedValidity, Scalar};
-
-pub(crate) fn compute_stats_f64(data: &[f64], stride: usize, vw: usize, vh: usize) -> BlockStats {
-    let mut all_nodata = true;
-    let mut no_nodata = true;
-    let mut min = f64::INFINITY;
-    let mut max = f64::NEG_INFINITY;
-    for r in 0..vh {
-        let row = &data[r * stride..r * stride + vw];
-        for &v in row {
-            if v.is_nan() {
-                no_nodata = false;
-            } else {
-                all_nodata = false;
-                if v < min {
-                    min = v;
-                }
-                if v > max {
-                    max = v;
-                }
-            }
-        }
-    }
-    if all_nodata {
-        BlockStats::ALL_NODATA
-    } else {
-        BlockStats {
-            all_nodata,
-            no_nodata,
-            min: min as f32,
-            max: max as f32,
-        }
-    }
-}
 
 pub use cogzilla_raster::TemporalOp;
 
@@ -733,7 +701,7 @@ impl TileTemporalAccumulator {
                 };
             }
         }
-        let stats = compute_stats_f64(&out, self.tw, self.vw, self.vh);
+        let stats = compute_stats_float(&out, self.tw, self.vw, self.vh);
         if stats.all_nodata {
             return None;
         }
