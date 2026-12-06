@@ -1904,6 +1904,161 @@ pub fn eval_dem_scalar_plane(
     out
 }
 
+/// Evaluate [`DemAlgorithm::ShadedRelief`] (both horizon-lit and 5-neighbor cross stencil) into
+/// a packed `grid.w * grid.h * 4` RGBA byte slice, returning `true` when every written pixel is
+/// fully opaque (`alpha == 255`).
+fn eval_shaded_relief_into(
+    padded: &[f32],
+    grid: DemPlaneGrid,
+    style: ShadedReliefStyle<'_>,
+    halo_clean: bool,
+    rgba: &mut [u8],
+) -> bool {
+    let DemPlaneGrid { w, h, halo, dx_m, dy_m } = grid;
+    let rw = w + 2 * halo;
+    let rh = h + 2 * halo;
+    let mut all_opaque = true;
+
+    if style.alg.uses_horizon_lighting() {
+        let all_fin = halo_clean || padded.iter().all(|v| v.is_finite());
+        let h_rgba = super::horizon::eval_shaded_relief_horizon_plane(
+            padded,
+            super::horizon::HorizonPlaneGrid { w, h, halo, dx_m, dy_m },
+            style,
+            all_fin,
+        );
+        for (dst, px_rgba) in rgba.chunks_exact_mut(4).zip(&h_rgba) {
+            if px_rgba[3] < 255 {
+                all_opaque = false;
+            }
+            dst.copy_from_slice(px_rgba);
+        }
+        return all_opaque;
+    }
+
+    if halo >= 1
+        && style.custom.is_none()
+        && let DemAlgorithm::ShadedRelief {
+            azimuth_deg,
+            altitude_deg,
+            z_factor,
+            blend_intensity,
+            multidirectional,
+            ..
+        } = style.alg
+    {
+        let blend = blend_intensity.clamp(0.0, 1.0);
+        if blend <= 0.0 {
+            let lut_rgb = style.lut_rgb;
+            let min_val = style.min_val;
+            let inv_range = style.inv_range;
+            for py in 0..h {
+                let r1 = (py + halo) * rw;
+                let row_off = py * w * 4;
+                for px in 0..w {
+                    let z_c = padded[r1 + px + halo];
+                    let dst = &mut rgba[row_off + px * 4..row_off + px * 4 + 4];
+                    if halo_clean || z_c.is_finite() {
+                        let [r, g, b] = lut_rgb[rescale_u8(z_c, inv_range, min_val) as usize];
+                        dst.copy_from_slice(&[r, g, b, 255]);
+                    } else {
+                        all_opaque = false;
+                        dst.copy_from_slice(&[0, 0, 0, 0]);
+                    }
+                }
+            }
+            return all_opaque;
+        }
+        let fast = ShadedReliefFastPlan::build(
+            style.lut_rgb,
+            azimuth_deg,
+            altitude_deg,
+            z_factor,
+            blend,
+            multidirectional,
+        );
+        let min_val = style.min_val;
+        let inv_range = style.inv_range;
+        for py in 0..h {
+            let r0 = (py + halo - 1) * rw;
+            let r1 = (py + halo) * rw;
+            let r2 = (py + halo + 1) * rw;
+            let row_off = py * w * 4;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                // SAFETY: `simd128` enabled; `padded` rows have length `rw = w + 2*halo`,
+                // `halo >= 1`, and `rgba[row_off..row_off + w * 4]` has length `w * 4`.
+                let row_has_transparent = unsafe {
+                    fast.eval_row_wasm(
+                        &padded[r0..r0 + rw],
+                        &padded[r1..r1 + rw],
+                        &padded[r2..r2 + rw],
+                        halo,
+                        0,
+                        w,
+                        min_val,
+                        inv_range,
+                        &mut rgba[row_off..row_off + w * 4],
+                    )
+                };
+                if row_has_transparent {
+                    all_opaque = false;
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            for px in 0..w {
+                let c = px + halo;
+                let z_c = padded[r1 + c];
+                let dst = &mut rgba[row_off + px * 4..row_off + px * 4 + 4];
+                if halo_clean {
+                    let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+                    let gx = 0.5 * (padded[r1 + c + 1] - padded[r1 + c - 1]);
+                    let gy = 0.5 * (padded[r2 + c] - padded[r0 + c]);
+                    dst.copy_from_slice(&fast.eval_pixel(idx, gx, gy));
+                } else if z_c.is_finite() {
+                    let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+                    let gx = dem_gradient(padded[r1 + c - 1], z_c, padded[r1 + c + 1]);
+                    let gy = dem_gradient(padded[r0 + c], z_c, padded[r2 + c]);
+                    dst.copy_from_slice(&fast.eval_pixel(idx, gx, gy));
+                } else {
+                    all_opaque = false;
+                    dst.copy_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        return all_opaque;
+    }
+
+    for row in 0..h {
+        let row_off = row * w * 4;
+        for col in 0..w {
+            let stencil = if halo >= 1 {
+                let r0 = (row + halo - 1) * rw;
+                let r1 = (row + halo) * rw;
+                let r2 = (row + halo + 1) * rw;
+                let c = col + halo;
+                [padded[r0 + c], padded[r1 + c - 1], padded[r1 + c], padded[r1 + c + 1], padded[r2 + c]]
+            } else {
+                let rm = row.saturating_sub(1);
+                let rp = (row + 1).min(rh.saturating_sub(1));
+                let cm = col.saturating_sub(1);
+                let cp = (col + 1).min(rw.saturating_sub(1));
+                let n = if row > 0 { padded[rm * rw + col] } else { f32::NAN };
+                let s = if row + 1 < rh { padded[rp * rw + col] } else { f32::NAN };
+                let west = if col > 0 { padded[row * rw + cm] } else { f32::NAN };
+                let east = if col + 1 < rw { padded[row * rw + cp] } else { f32::NAN };
+                [n, west, padded[row * rw + col], east, s]
+            };
+            let px_rgba = eval_shaded_relief_pixel(stencil, style);
+            if px_rgba[3] < 255 {
+                all_opaque = false;
+            }
+            rgba[row_off + col * 4..row_off + col * 4 + 4].copy_from_slice(&px_rgba);
+        }
+    }
+    all_opaque
+}
+
 /// Evaluate [`DemAlgorithm::ShadedRelief`] (both horizon-lit and 5-neighbor cross stencil) over a
 /// padded `(w + 2*halo) x (h + 2*halo)` elevation plane into `w * h` RGBA pixels.
 pub fn eval_shaded_relief_plane(
@@ -1911,66 +2066,8 @@ pub fn eval_shaded_relief_plane(
     grid: DemPlaneGrid,
     style: ShadedReliefStyle<'_>,
 ) -> Vec<[u8; 4]> {
-    let DemPlaneGrid {
-        w,
-        h,
-        halo,
-        dx_m,
-        dy_m,
-    } = grid;
-    if style.alg.uses_horizon_lighting() {
-        let all_fin = padded.iter().all(|v| v.is_finite());
-        return super::horizon::eval_shaded_relief_horizon_plane(
-            padded,
-            super::horizon::HorizonPlaneGrid {
-                w,
-                h,
-                halo,
-                dx_m,
-                dy_m,
-            },
-            style,
-            all_fin,
-        );
-    }
-    let rw = w + 2 * halo;
-    let rh = h + 2 * halo;
-    let mut out = vec![[0u8; 4]; w * h];
-    if halo >= 1 {
-        for row in 0..h {
-            let r0 = (row + halo - 1) * rw;
-            let r1 = (row + halo) * rw;
-            let r2 = (row + halo + 1) * rw;
-            for col in 0..w {
-                let c = col + halo;
-                out[row * w + col] = eval_shaded_relief_pixel(
-                    [
-                        padded[r0 + c],
-                        padded[r1 + c - 1],
-                        padded[r1 + c],
-                        padded[r1 + c + 1],
-                        padded[r2 + c],
-                    ],
-                    style,
-                );
-            }
-        }
-    } else {
-        for row in 0..h {
-            let rm = row.saturating_sub(1);
-            let rp = (row + 1).min(rh.saturating_sub(1));
-            for col in 0..w {
-                let cm = col.saturating_sub(1);
-                let cp = (col + 1).min(rw.saturating_sub(1));
-                let n = if row > 0 { padded[rm * rw + col] } else { f32::NAN };
-                let s = if row + 1 < rh { padded[rp * rw + col] } else { f32::NAN };
-                let west = if col > 0 { padded[row * rw + cm] } else { f32::NAN };
-                let east = if col + 1 < rw { padded[row * rw + cp] } else { f32::NAN };
-                out[row * w + col] =
-                    eval_shaded_relief_pixel([n, west, padded[row * rw + col], east, s], style);
-            }
-        }
-    }
+    let mut out = vec![[0u8; 4]; grid.w * grid.h];
+    eval_shaded_relief_into(padded, grid, style, false, out.as_flattened_mut());
     out
 }
 
@@ -1980,7 +2077,9 @@ pub fn eval_shaded_relief_plane_rgba(
     grid: DemPlaneGrid,
     style: ShadedReliefStyle<'_>,
 ) -> Vec<u8> {
-    eval_shaded_relief_plane(padded, grid, style).into_flattened()
+    let mut out = vec![0u8; grid.w * grid.h * 4];
+    eval_shaded_relief_into(padded, grid, style, false, &mut out);
+    out
 }
 
 /// Encode one elevation sample as `[r, g, b, a]` for Terrain-RGB / Terrarium / Contours,
@@ -2172,24 +2271,29 @@ pub fn render_dem_algorithm<const N: usize>(
                 custom: None,
                 alg,
             };
-            let horizon_rgba = if alg.uses_horizon_lighting() {
-                Some(super::horizon::eval_shaded_relief_horizon_plane(
-                    elev,
-                    super::horizon::HorizonPlaneGrid {
-                        w: N,
-                        h: N,
-                        halo,
-                        dx_m: pixel_size,
-                        dy_m: pixel_size,
-                    },
-                    sr_style,
-                    halo_clean,
-                ))
-            } else {
-                None
+            let grid = DemPlaneGrid {
+                w: N,
+                h: N,
+                halo,
+                dx_m: pixel_size,
+                dy_m: pixel_size,
             };
             return match style.format {
                 OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
+                    let horizon_rgba = alg.uses_horizon_lighting().then(|| {
+                        super::horizon::eval_shaded_relief_horizon_plane(
+                            elev,
+                            super::horizon::HorizonPlaneGrid {
+                                w: N,
+                                h: N,
+                                halo,
+                                dx_m: pixel_size,
+                                dy_m: pixel_size,
+                            },
+                            sr_style,
+                            halo_clean,
+                        )
+                    });
                     super::rgb::encode_sampled_planes(plan, style.format, |px, py, _, _| {
                         let [r, g, b, a] = if let Some(ref rgba) = horizon_rgba {
                             rgba[py * N + px]
@@ -2209,122 +2313,8 @@ pub fn render_dem_algorithm<const N: usize>(
                         sc.img_buf.resize(total, 0);
                     }
                     let rgba = &mut sc.img_buf[..total];
-                    let mut all_opaque = clean;
-                    if let Some(ref h_rgba) = horizon_rgba {
-                        for (i, px_rgba) in h_rgba.iter().enumerate() {
-                            if px_rgba[3] < 255 {
-                                all_opaque = false;
-                            }
-                            rgba[i * 4..i * 4 + 4].copy_from_slice(px_rgba);
-                        }
-                    } else if sr_style.custom.is_none()
-                        && let DemAlgorithm::ShadedRelief {
-                            azimuth_deg,
-                            altitude_deg,
-                            z_factor,
-                            blend_intensity,
-                            multidirectional,
-                            ..
-                        } = sr_style.alg
-                    {
-                        let blend = blend_intensity.clamp(0.0, 1.0);
-                        if blend <= 0.0 {
-                            let lut_rgb = sr_style.lut_rgb;
-                            let min_val = sr_style.min_val;
-                            let inv_range = sr_style.inv_range;
-                            for py in 0..N {
-                                let r1 = (py + halo) * pad;
-                                let row_off = py * N * 4;
-                                for px in 0..N {
-                                    let z_c = elev[r1 + px + halo];
-                                    let dst = &mut rgba[row_off + px * 4..row_off + px * 4 + 4];
-                                    if halo_clean || z_c.is_finite() {
-                                        let [r, g, b] = lut_rgb[rescale_u8(z_c, inv_range, min_val) as usize];
-                                        dst.copy_from_slice(&[r, g, b, 255]);
-                                    } else {
-                                        all_opaque = false;
-                                        dst.copy_from_slice(&[0, 0, 0, 0]);
-                                    }
-                                }
-                            }
-                        } else {
-                            let fast = ShadedReliefFastPlan::build(
-                                sr_style.lut_rgb,
-                                azimuth_deg,
-                                altitude_deg,
-                                z_factor,
-                                blend,
-                                multidirectional,
-                            );
-                            let min_val = sr_style.min_val;
-                            let inv_range = sr_style.inv_range;
-                            for py in 0..N {
-                                let r0 = (py + halo - 1) * pad;
-                                let r1 = (py + halo) * pad;
-                                let r2 = (py + halo + 1) * pad;
-                                let row_off = py * N * 4;
-                                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-                                {
-                                    // SAFETY: `simd128` enabled; `elev` rows have length `pad = N + 2*halo`,
-                                    // `halo >= 1`, and `rgba[row_off..row_off + N * 4]` has length `N * 4`.
-                                    let row_has_transparent = unsafe {
-                                        fast.eval_row_wasm(
-                                            &elev[r0..r0 + pad],
-                                            &elev[r1..r1 + pad],
-                                            &elev[r2..r2 + pad],
-                                            halo,
-                                            0,
-                                            N,
-                                            min_val,
-                                            inv_range,
-                                            &mut rgba[row_off..row_off + N * 4],
-                                        )
-                                    };
-                                    if row_has_transparent {
-                                        all_opaque = false;
-                                    }
-                                }
-                                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-                                for px in 0..N {
-                                    let c = px + halo;
-                                    let z_c = elev[r1 + c];
-                                    let dst = &mut rgba[row_off + px * 4..row_off + px * 4 + 4];
-                                    if halo_clean {
-                                        let idx = rescale_u8(z_c, inv_range, min_val) as usize;
-                                        let gx = 0.5 * (elev[r1 + c + 1] - elev[r1 + c - 1]);
-                                        let gy = 0.5 * (elev[r2 + c] - elev[r0 + c]);
-                                        dst.copy_from_slice(&fast.eval_pixel(idx, gx, gy));
-                                    } else if z_c.is_finite() {
-                                        let idx = rescale_u8(z_c, inv_range, min_val) as usize;
-                                        let gx = dem_gradient(elev[r1 + c - 1], z_c, elev[r1 + c + 1]);
-                                        let gy = dem_gradient(elev[r0 + c], z_c, elev[r2 + c]);
-                                        dst.copy_from_slice(&fast.eval_pixel(idx, gx, gy));
-                                    } else {
-                                        all_opaque = false;
-                                        dst.copy_from_slice(&[0, 0, 0, 0]);
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        for py in 0..N {
-                            let r0 = (py + halo - 1) * pad;
-                            let r1 = (py + halo) * pad;
-                            let r2 = (py + halo + 1) * pad;
-                            let row_off = py * N * 4;
-                            for px in 0..N {
-                                let c = px + halo;
-                                let px_rgba = eval_shaded_relief_pixel(
-                                    [elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c]],
-                                    sr_style,
-                                );
-                                if px_rgba[3] < 255 {
-                                    all_opaque = false;
-                                }
-                                rgba[row_off + px * 4..row_off + px * 4 + 4].copy_from_slice(&px_rgba);
-                            }
-                        }
-                    }
+                    let sr_opaque = eval_shaded_relief_into(elev, grid, sr_style, halo_clean, rgba);
+                    let all_opaque = clean && sr_opaque;
                     encode_rgba_tile(rgba, N as u32, all_opaque, style.format)
                 }
             };
