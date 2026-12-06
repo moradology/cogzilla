@@ -1,5 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use thiserror::Error;
 
@@ -28,56 +27,37 @@ pub enum GpuError {
 /// handlers so subsequent GPU operations fail fast and fall back to CPU cleanly.
 #[derive(Debug)]
 pub(crate) struct GpuHealth {
-    healthy: AtomicBool,
-    last_error: Mutex<Option<String>>,
+    first_error: OnceLock<String>,
 }
 
 impl GpuHealth {
     pub(crate) fn new() -> Self {
         Self {
-            healthy: AtomicBool::new(true),
-            last_error: Mutex::new(None),
+            first_error: OnceLock::new(),
         }
     }
 
     #[inline]
     pub(crate) fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::Acquire)
+        self.first_error.get().is_none()
     }
 
     pub(crate) fn last_error(&self) -> Option<String> {
-        self.last_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.first_error.get().cloned()
     }
 
     pub(crate) fn mark_unhealthy(&self, reason: impl Into<String>) {
         let msg = reason.into();
-        let first = {
-            let mut guard = self.last_error.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() {
-                *guard = Some(msg.clone());
-                true
-            } else {
-                false
-            }
-        };
-        if first {
+        if self.first_error.set(msg.clone()).is_ok() {
             eprintln!("[cogzilla-gpu] mark_unhealthy: {msg}");
         }
-        self.healthy.store(false, Ordering::Release);
     }
 
     #[inline]
     pub(crate) fn check(&self) -> Result<(), GpuError> {
-        if self.is_healthy() {
-            Ok(())
-        } else {
-            Err(GpuError::DeviceLost(
-                self.last_error()
-                    .unwrap_or_else(|| "GPU device marked unhealthy".into()),
-            ))
+        match self.first_error.get() {
+            Some(msg) => Err(GpuError::DeviceLost(msg.clone())),
+            None => Ok(()),
         }
     }
 }
@@ -504,28 +484,6 @@ mod tests {
     }
 
     #[test]
-    fn gpu_health_recovers_from_poisoned_mutex() {
-        let health = Arc::new(GpuHealth::new());
-        let h_clone = Arc::clone(&health);
-        let handle = std::thread::spawn(move || {
-            let _guard = h_clone.last_error.lock().unwrap();
-            panic!("intentional panic to poison last_error mutex");
-        });
-        assert!(handle.join().is_err());
-
-        // All GpuHealth operations must recover cleanly from the poisoned mutex.
-        assert!(health.is_healthy());
-        assert!(health.last_error().is_none());
-        assert!(health.check().is_ok());
-
-        health.mark_unhealthy("after poison");
-        assert!(!health.is_healthy());
-        assert_eq!(health.last_error().as_deref(), Some("after poison"));
-        let err = health.check().unwrap_err();
-        assert!(matches!(err, GpuError::DeviceLost(ref msg) if msg == "after poison"));
-    }
-
-    #[test]
     fn gpu_options_default_and_custom_fields() {
         let defaults = GpuOptions::default();
         assert_eq!(defaults.adapter_index, None);
@@ -604,7 +562,7 @@ mod tests {
     #[test]
     fn gpu_init_lock_serializes_concurrent_init_calls() {
         use std::sync::Barrier;
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         const THREADS: usize = 4;
         let barrier = Arc::new(Barrier::new(THREADS));

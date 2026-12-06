@@ -4310,26 +4310,36 @@ impl GpuCoalescer {
                 let mut interactive_q: VecDeque<PendingRequest> = VecDeque::new();
                 let mut bulk_q: VecDeque<PendingRequest> = VecDeque::new();
                 let mut interactive_streak: usize = 0;
-                let mut last_interactive_at: Option<Instant> = None;
+                let mut interactive_until = Instant::now();
                 let mut in_burst = false;
                 let mut disconnected = false;
 
+                let take_interactive =
+                    |bulk_q: &mut VecDeque<PendingRequest>,
+                     interactive_until: &mut Instant,
+                     req: PendingRequest| {
+                        if req.is_cancelled() {
+                            w_telemetry
+                                .cancelled_before_submit
+                                .fetch_add(1, Ordering::Relaxed);
+                            (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
+                            return None;
+                        }
+                        let (req_bytes, _) = req.job.estimated_staging_and_slot_bytes();
+                        if req_bytes >= WorkerState::BULK_STAGING_THRESHOLD_BYTES {
+                            bulk_q.push_back(req);
+                            None
+                        } else {
+                            *interactive_until = Instant::now() + Duration::from_millis(5);
+                            Some((req, req_bytes))
+                        }
+                    };
+
                 let enqueue_live = |interactive_q: &mut VecDeque<PendingRequest>,
                                     bulk_q: &mut VecDeque<PendingRequest>,
-                                    last_interactive_at: &mut Option<Instant>,
-                                    req: PendingRequest| {
-                    if req.is_cancelled() {
-                        w_telemetry
-                            .cancelled_before_submit
-                            .fetch_add(1, Ordering::Relaxed);
-                        (req.reply)(Err(GpuError::BufferMap("cancelled".into())));
-                        return;
-                    }
-                    let (req_bytes, _) = req.job.estimated_staging_and_slot_bytes();
-                    if req_bytes >= WorkerState::BULK_STAGING_THRESHOLD_BYTES {
-                        bulk_q.push_back(req);
-                    } else {
-                        *last_interactive_at = Some(Instant::now());
+                                    interactive_until: &mut Instant,
+                                    req| {
+                    if let Some((req, _)) = take_interactive(bulk_q, interactive_until, req) {
                         interactive_q.push_back(req);
                     }
                 };
@@ -4346,7 +4356,7 @@ impl GpuCoalescer {
                                 enqueue_live(
                                     &mut interactive_q,
                                     &mut bulk_q,
-                                    &mut last_interactive_at,
+                                    &mut interactive_until,
                                     *req,
                                 );
                             }
@@ -4366,9 +4376,8 @@ impl GpuCoalescer {
                     //    1 dedicated ring frame with 1 job/frame so interactive tiles keep low p99.
                     //    Under pure bulk traffic (no interactive jobs in the last 5 ms), bulk can
                     //    use all free ring frames and batch up to `max_frame_staging_bytes`.
-                    let interactive_active = !interactive_q.is_empty()
-                        || last_interactive_at
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(5));
+                    let interactive_active =
+                        !interactive_q.is_empty() || Instant::now() < interactive_until;
                     let can_interactive = !interactive_q.is_empty()
                         && state.has_free_interactive_frame(bulk_q.is_empty());
                     let can_bulk = !bulk_q.is_empty()
@@ -4389,7 +4398,7 @@ impl GpuCoalescer {
                                     enqueue_live(
                                         &mut interactive_q,
                                         &mut bulk_q,
-                                        &mut last_interactive_at,
+                                        &mut interactive_until,
                                         *req,
                                     );
                                 }
@@ -4408,12 +4417,21 @@ impl GpuCoalescer {
                             {
                                 w_telemetry.ring_full_waits.fetch_add(1, Ordering::Relaxed);
                             }
-                            match rx.recv_timeout(state.next_deadline_wait()) {
+                            let mut wait = state.next_deadline_wait();
+                            if interactive_q.is_empty()
+                                && !bulk_q.is_empty()
+                                && state.has_free_frame()
+                            {
+                                wait = wait.min(
+                                    interactive_until.saturating_duration_since(Instant::now()),
+                                );
+                            }
+                            match rx.recv_timeout(wait) {
                                 Ok(CoalescerMsg::Job(req)) => {
                                     enqueue_live(
                                         &mut interactive_q,
                                         &mut bulk_q,
-                                        &mut last_interactive_at,
+                                        &mut interactive_until,
                                         *req,
                                     );
                                 }
@@ -4487,21 +4505,14 @@ impl GpuCoalescer {
                                 let slice_wait = (deadline - now).min(Duration::from_micros(100));
                                 match rx.recv_timeout(slice_wait) {
                                     Ok(CoalescerMsg::Job(next)) => {
-                                        let req = *next;
-                                        if req.is_cancelled() {
-                                            w_telemetry
-                                                .cancelled_before_submit
-                                                .fetch_add(1, Ordering::Relaxed);
-                                            (req.reply)(Err(GpuError::BufferMap(
-                                                "cancelled".into(),
-                                            )));
+                                        let Some((req, req_bytes)) = take_interactive(
+                                            &mut bulk_q,
+                                            &mut interactive_until,
+                                            *next,
+                                        ) else {
                                             continue;
-                                        }
-                                        let (req_bytes, _) =
-                                            req.job.estimated_staging_and_slot_bytes();
-                                        if req_bytes >= WorkerState::BULK_STAGING_THRESHOLD_BYTES {
-                                            bulk_q.push_back(req);
-                                        } else if batch_staging_bytes.saturating_add(req_bytes)
+                                        };
+                                        if batch_staging_bytes.saturating_add(req_bytes)
                                             > max_frame_staging_bytes
                                         {
                                             w_telemetry
