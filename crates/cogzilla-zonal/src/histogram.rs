@@ -238,8 +238,7 @@ impl<'a> AscendingBins<'a> {
     }
 }
 
-/// [`bin_of`] for values in any order, as numpy finds it: a first guess from the edges' even
-/// spacing, then moved to the edges that hold the value (exact for any increasing edges).
+/// [`bin_of`] with a constant-time guess for evenly spaced edges and binary search on a miss.
 #[derive(Debug)]
 pub struct Binner<'a> {
     edges: &'a [f64],
@@ -261,14 +260,12 @@ impl<'a> Binner<'a> {
         if n == 0 || !(v >= e[0] && v <= e[n]) {
             return None;
         }
-        let mut i = (((v - e[0]) * self.scale) as usize).min(n - 1);
-        while i > 0 && v < e[i] {
-            i -= 1;
+        let i = (((v - e[0]) * self.scale) as usize).min(n - 1);
+        if e[i] <= v && (i + 1 == n || v < e[i + 1]) {
+            Some(i)
+        } else {
+            bin_of(e, v)
         }
-        while i + 1 < n && v >= e[i + 1] {
-            i += 1;
-        }
-        Some(i)
     }
 }
 

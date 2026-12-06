@@ -12,7 +12,8 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as ServerBuilder;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use cogzilla_api::config::Config;
 use cogzilla_api::engine::TileEngine;
@@ -170,7 +171,7 @@ where
 {
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
     let max_connections = limits.max_connections.max(1);
-    let conn_sem = Arc::new(Semaphore::new(max_connections));
+    let mut connections = JoinSet::new();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut last_cap_warn: Option<tokio::time::Instant> = None;
     let mut dropped_since_warn: u64 = 0;
@@ -178,10 +179,12 @@ where
     tokio::pin!(shutdown);
     loop {
         let (stream, _) = tokio::select! {
+            biased;
             _ = &mut shutdown => {
                 tracing::info!("shutdown signal received; draining in-flight connections");
                 break;
             }
+            _ = connections.join_next(), if !connections.is_empty() => continue,
             accept_res = listener.accept() => match accept_res {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -193,7 +196,7 @@ where
             }
         };
 
-        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+        if connections.len() >= max_connections {
             drop(stream);
             dropped_since_warn += 1;
             let now = tokio::time::Instant::now();
@@ -207,15 +210,14 @@ where
                 dropped_since_warn = 0;
             }
             continue;
-        };
+        }
 
         let _ = stream.set_nodelay(true);
         let eng = engine.clone();
         let watcher = graceful.watcher();
         let mut conn_shutdown = shutdown_rx.clone();
 
-        tokio::spawn(async move {
-            let _permit = permit;
+        connections.spawn(async move {
             let first_req_deadline = tokio::time::Instant::now() + limits.header_read_timeout;
 
             // Reject completely silent TCP connections before allocating HTTP state.
@@ -274,16 +276,15 @@ where
     // queueing new handshakes in the kernel backlog while in-flight connections drain.
     drop(listener);
     let drain_secs = Config::global().shutdown_timeout_secs;
-    match tokio::time::timeout(
-        Duration::from_secs(drain_secs),
-        graceful.shutdown(),
-    )
-    .await
-    {
-        Ok(()) => tracing::info!("all in-flight connections drained"),
-        Err(_) => {
-            tracing::warn!(timeout_secs = drain_secs, "graceful shutdown timed out; forcing exit");
-        }
+    let drain = async {
+        graceful.shutdown().await;
+        while connections.join_next().await.is_some() {}
+    };
+    if tokio::time::timeout(Duration::from_secs(drain_secs), drain).await.is_err() {
+        tracing::warn!(timeout_secs = drain_secs, "graceful shutdown timed out; aborting connections");
+        connections.shutdown().await;
+    } else {
+        tracing::info!("all in-flight connections drained");
     }
     Ok(())
 }

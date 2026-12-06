@@ -1,6 +1,7 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 
 #[tokio::test]
 async fn serve_listener_with_shutdown_serves_readyz_and_drains() {
