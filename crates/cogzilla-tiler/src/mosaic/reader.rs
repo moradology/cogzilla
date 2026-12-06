@@ -1304,14 +1304,15 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                             .nodata_f64
                             .or_else(|| cogs[0].index.nodata.map(f64::from));
                     }
+                    let mut scene_rule = None;
                     let mut scene_round = None;
                     if is_f64_out {
-                        let scene_rule: DtypeRule = cogs
+                        let rule: DtypeRule = cogs
                             .iter()
                             .map(|c| c.index.full_res().sample_type)
                             .collect();
-                        acc.merge_dtype(scene_rule);
-                        scene_round = scene_rule.resolve().and_then(|kind| {
+                        scene_rule = Some(rule);
+                        scene_round = rule.resolve().and_then(|kind| {
                             let whole = crate::plan::dims::reads_whole_numbers(plan.unscale, &scene_style, kind);
                             SceneRounding::of(whole, kind, plan.resample)
                         });
@@ -1394,7 +1395,11 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
 
                     if is_f64_out {
                         let expected_nb = scene_style.output_bands().max(1);
-                        acc.push_f64_bytes_exact(&scene_bytes, expected_nb, h, w, scene_round)?;
+                        if acc.push_f64_bytes_exact(&scene_bytes, expected_nb, h, w, scene_round)?
+                            && let Some(rule) = scene_rule
+                        {
+                            acc.merge_dtype(rule);
+                        }
                     } else if is_f32_out {
                         acc.push_f32_bytes(&scene_bytes, true);
                     } else {

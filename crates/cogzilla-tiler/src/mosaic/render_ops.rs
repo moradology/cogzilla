@@ -542,6 +542,83 @@ pub(crate) async fn render_scene_with_prepaid_score_raw<S: CogBlockStore>(
     Ok(RenderedFoldScene { raw, score_raw, last_band_scores })
 }
 
+/// Complete single-scene payload for `Selection::First` compositing, fetched atomically so
+/// [`SceneErrorTracker::observe_render`] can skip a failed companion alpha read cleanly.
+pub(crate) enum FirstScenePayload {
+    Raw(Bytes),
+    PackedNpy(Bytes),
+    RawWithAlpha { raw: Bytes, alpha_npy: Bytes },
+}
+
+impl FirstScenePayload {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_f64(
+        &self,
+        acc: &mut FirstAccumulator,
+        expected_nb: usize,
+        h: usize,
+        w: usize,
+        round: Option<SceneRounding>,
+        scene_rule: DtypeRule,
+        alpha_out: Option<&mut [f32]>,
+        used_continuous_alpha: &mut bool,
+    ) -> Result<bool, TilerError> {
+        let (pushed, continuous_alpha) = match self {
+            Self::PackedNpy(raw) => (
+                alpha_out.map_or(Ok(false), |a| {
+                    acc.push_f32_npy_into_f64_with_alpha(raw, expected_nb, h, w, round, a)
+                })?,
+                true,
+            ),
+            Self::RawWithAlpha { raw, alpha_npy } => (
+                alpha_out.map_or(Ok(false), |a| {
+                    acc.push_f64_bytes_with_npy_alpha(raw, alpha_npy, expected_nb, h, w, round, a)
+                })?,
+                true,
+            ),
+            Self::Raw(raw) => (
+                acc.push_f64_bytes_exact_with_alpha(raw, expected_nb, h, w, round, alpha_out)?,
+                false,
+            ),
+        };
+        if pushed {
+            *used_continuous_alpha |= continuous_alpha;
+            acc.merge_dtype(scene_rule);
+        }
+        Ok(pushed)
+    }
+}
+
+pub(crate) async fn render_first_scene_payload<S: CogBlockStore>(
+    tiler: &TilerContext<S>,
+    params: &SceneCrsBboxParams<'_>,
+    carry_alpha: bool,
+    credit: u64,
+    alpha_credit: u64,
+) -> Result<FirstScenePayload, TilerError> {
+    let has_alpha = matches!(params.fmt, OutputFormat::RawF64)
+        && carry_alpha
+        && params.cogs.iter().any(|c| {
+            let full = c.index.full_res();
+            cogzilla_codec::alpha_channel_index(full.samples_per_pixel as usize, &full.extra_samples).is_some()
+        });
+    if !has_alpha {
+        return Ok(FirstScenePayload::Raw(
+            crate::bbox::core::with_scene_scratch(credit, render_scene_crs_bbox(tiler, params)).await?,
+        ));
+    }
+    let alpha_params = SceneCrsBboxParams { fmt: OutputFormat::Npy, custom_lut: None, cf: None, ..*params };
+    if !params.cogs.iter().any(|c| c.index.full_res().sample_type.needs_f64()) {
+        return Ok(FirstScenePayload::PackedNpy(
+            crate::bbox::core::with_scene_scratch(credit, render_scene_crs_bbox(tiler, &alpha_params)).await?,
+        ));
+    }
+    let raw = crate::bbox::core::with_scene_scratch(credit, render_scene_crs_bbox(tiler, params)).await?;
+    let alpha_npy =
+        crate::bbox::core::with_scene_scratch(alpha_credit, render_scene_crs_bbox(tiler, &alpha_params)).await?;
+    Ok(FirstScenePayload::RawWithAlpha { raw, alpha_npy })
+}
+
 /// Parameters for [`render_scene_crs_bbox`].
 #[derive(Debug, Clone, Copy)]
 pub struct SceneCrsBboxParams<'a> {
@@ -1252,11 +1329,8 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 let Some(cogs) = cogs else {
                     continue;
                 };
-                let scene_rule = matches!(scene_fmt, OutputFormat::RawF64).then(|| {
-                    let rule: DtypeRule = cogs.iter().map(|c| c.index.full_res().sample_type).collect();
-                    acc.merge_dtype(rule);
-                    rule
-                });
+                let scene_rule = matches!(scene_fmt, OutputFormat::RawF64)
+                    .then(|| cogs.iter().map(|c| c.index.full_res().sample_type).collect::<DtypeRule>());
                 let mut scene_bands = treq.style.clone();
                 scene_bands.drop_terrain_nodata_height();
                 if opts.unscale {
@@ -1265,21 +1339,8 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 let is_rgba = matches!(scene_fmt, OutputFormat::RawRgba);
                 let scene_lut = if is_rgba { resolve_lut(&cogs[0], &scene_bands)? } else { None };
                 let resample = resolve_resample(&cogs[0]);
-                let scene_has_alpha = matches!(scene_fmt, OutputFormat::RawF64)
-                    && carry_npy_alpha
-                    && cogs.iter().any(|c| {
-                        let full = c.index.full_res();
-                        cogzilla_codec::alpha_channel_index(full.samples_per_pixel as usize, &full.extra_samples).is_some()
-                    });
-                let scene_needs_f64 = cogs.iter().any(|c| c.index.full_res().sample_type.needs_f64());
-                let scene_has_continuous_alpha = scene_has_alpha && !scene_needs_f64;
-                let effective_scene_fmt = if scene_has_continuous_alpha {
-                    OutputFormat::Npy
-                } else {
-                    scene_fmt
-                };
-                let Some(raw) = tracker.observe_render(
-                    render_scene_crs_bbox(
+                let Some(payload) = tracker.observe_render(
+                    render_first_scene_payload(
                         tiler,
                         &SceneCrsBboxParams {
                             cogs: &cogs,
@@ -1290,13 +1351,16 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                             poly_mask: None,
                             bands: &scene_bands,
                             resample,
-                            fmt: effective_scene_fmt,
+                            fmt: scene_fmt,
                             nodata: None,
                             custom_lut: scene_lut.as_ref(),
                             cf: is_rgba.then_some(opts.color_formula).flatten(),
                             return_mask: per_scene_mask,
                             unscale: opts.unscale,
                         },
+                        carry_npy_alpha,
+                        0,
+                        0,
                     )
                     .await,
                     scene,
@@ -1304,79 +1368,35 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 )? else {
                     continue;
                 };
-                match scene_fmt {
-                    OutputFormat::RawF64 => {
-                        let expected_nb = scene_bands.output_bands().max(1);
-                        let round = scene_rule.and_then(|r| r.resolve()).and_then(|kind| {
+                match (scene_fmt, payload) {
+                    (OutputFormat::RawF64, payload) => {
+                        let rule = scene_rule.unwrap_or_else(DtypeRule::empty);
+                        let round = rule.resolve().and_then(|kind| {
                             SceneRounding::of(reads_whole_numbers(opts.unscale, &scene_bands, kind), kind, resample)
                         });
-                        if scene_has_continuous_alpha {
-                            used_continuous_alpha = true;
-                            if let Some(alpha_buf) = alpha_out.as_mut() {
-                                acc.push_f32_npy_into_f64_with_alpha(
-                                    &raw,
-                                    expected_nb,
-                                    out_dim as usize,
-                                    out_dim as usize,
-                                    round,
-                                    alpha_buf,
-                                )?;
-                            }
-                        } else if scene_has_alpha {
-                            let alpha_npy = render_scene_crs_bbox(
-                                tiler,
-                                &SceneCrsBboxParams {
-                                    cogs: &cogs,
-                                    bbox: bbox_3857,
-                                    dst_crs: &CrsModel::Epsg3857,
-                                    out_w: out_dim,
-                                    out_h: out_dim,
-                                    poly_mask: None,
-                                    bands: &scene_bands,
-                                    resample,
-                                    fmt: OutputFormat::Npy,
-                                    nodata: None,
-                                    custom_lut: None,
-                                    cf: None,
-                                    return_mask: per_scene_mask,
-                                    unscale: opts.unscale,
-                                },
-                            )
-                            .await?;
-                            used_continuous_alpha = true;
-                            if let Some(alpha_buf) = alpha_out.as_mut() {
-                                acc.push_f64_bytes_with_npy_alpha(
-                                    &raw,
-                                    &alpha_npy,
-                                    expected_nb,
-                                    out_dim as usize,
-                                    out_dim as usize,
-                                    round,
-                                    alpha_buf,
-                                )?;
-                            }
-                        } else {
-                            acc.push_f64_bytes_exact_with_alpha(
-                                &raw,
-                                expected_nb,
-                                out_dim as usize,
-                                out_dim as usize,
-                                round,
-                                alpha_out.as_deref_mut(),
-                            )?;
-                        }
+                        payload.push_f64(
+                            &mut acc,
+                            scene_bands.output_bands().max(1),
+                            out_dim as usize,
+                            out_dim as usize,
+                            round,
+                            rule,
+                            alpha_out.as_deref_mut(),
+                            &mut used_continuous_alpha,
+                        )?;
                     }
-                    OutputFormat::Npy => {
+                    (OutputFormat::Npy, FirstScenePayload::Raw(raw)) => {
                         if let Some(alpha_buf) = alpha_out.as_mut() {
                             acc.push_f32_npy_with_alpha(&raw, out_dim as usize, out_dim as usize, alpha_buf);
                         }
                     }
-                    OutputFormat::RawF32 => {
+                    (OutputFormat::RawF32, FirstScenePayload::Raw(raw)) => {
                         acc.push_f32_bytes(&raw, false);
                     }
-                    _ => {
+                    (_, FirstScenePayload::Raw(raw)) => {
                         acc.push_rgba(&raw);
                     }
+                    _ => unreachable!("non-RawF64 render_first_scene_payload always returns Raw"),
                 }
             }
         }

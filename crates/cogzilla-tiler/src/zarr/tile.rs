@@ -193,61 +193,38 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
         }
     };
 
-    let mut path = RenderPath::FusedCpu;
-    let bytes = match fmt {
-        OutputFormat::RawF32 => {
-            let raw = if !src.is_complex()
+    match fmt {
+        OutputFormat::RawF32 | OutputFormat::Npy => {
+            let (raw, path) = if !src.is_complex()
                 && let Some(gpu) = ctx.gpu
                 && let Some(gpu_raw) = gpu
                     .try_render_single_band_f32_with_key(cache_key, &plan, &src, style.resample)
                     .await
             {
                 ctx.record_gpu_dispatch();
-                path = RenderPath::Gpu;
-                gpu_raw
+                (gpu_raw, RenderPath::Gpu)
             } else {
-                render_256(
-                    &plan,
-                    &src,
-                    &SingleBandStyle {
-                        format: OutputFormat::RawF32,
-                        ..style
-                    },
+                (
+                    render_256(&plan, &src, &SingleBandStyle { format: OutputFormat::RawF32, ..style }),
+                    RenderPath::FusedCpu,
                 )
             };
-            let kind = resolve_zarr_tif_dtype(
-                sel_var.meta.dtype,
-                opts,
-                None,
-                matches!(selection, ZarrBandSelection::Temporal(_)),
-            );
-            encode_zarr_raw_tif(&raw, 256, 256, tile_bounds, tms_epsg, opts, kind)
-        }
-        OutputFormat::Npy => {
-            let raw = if !src.is_complex()
-                && let Some(gpu) = ctx.gpu
-                && let Some(gpu_raw) = gpu
-                    .try_render_single_band_f32_with_key(cache_key, &plan, &src, style.resample)
-                    .await
-            {
-                ctx.record_gpu_dispatch();
-                path = RenderPath::Gpu;
-                gpu_raw
+            let bytes = if matches!(fmt, OutputFormat::RawF32) {
+                let kind = resolve_zarr_tif_dtype(
+                    sel_var.meta.dtype,
+                    opts,
+                    None,
+                    matches!(selection, ZarrBandSelection::Temporal(_)),
+                );
+                encode_zarr_raw_tif(&raw, 256, 256, tile_bounds, tms_epsg, opts, kind)
             } else {
-                render_256(
-                    &plan,
-                    &src,
-                    &SingleBandStyle {
-                        format: OutputFormat::RawF32,
-                        ..style
-                    },
-                )
+                let plane: Vec<f32> = raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                encode_zarr_npy(&plane, 256, 256, opts.return_mask)
             };
-            let plane: Vec<f32> = raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            encode_zarr_npy(&plane, 256, 256, opts.return_mask)
+            Ok((bytes, path))
         }
         _ => {
             if !src.is_complex()
@@ -257,14 +234,12 @@ async fn render_zarr_tile_fast_256_with_ctx<Z: ZarrStore>(
                     .await
             {
                 ctx.record_gpu_dispatch();
-                path = RenderPath::Gpu;
-                gpu_bytes
+                Ok((gpu_bytes, RenderPath::Gpu))
             } else {
-                render_256(&plan, &src, &style)
+                Ok((render_256(&plan, &src, &style), RenderPath::FusedCpu))
             }
         }
-    };
-    Ok((bytes, path))
+    }
 }
 
 pub(crate) struct ZarrPointTarget {
