@@ -1,0 +1,234 @@
+use super::*;
+    use cogzilla_raster::SampleType as T;
+
+fn f32s(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// The file `write_geotiff` makes of these samples in this type, as the retyped one must be.
+fn made(sample: GeoTiffSample, bands: u16, extra: &[u16], bbox: [f64; 4], epsg: u16, pixels: &[u8]) -> Bytes {
+    let photometric = if bands - extra.len() as u16 == 3 { GeoTiffPhotometric::Rgb } else { GeoTiffPhotometric::MinIsBlack };
+    let spec = GeoTiffSpec {
+        width: 2,
+        height: 1,
+        bands,
+        sample,
+        sample_format_tag: true,
+        layout: GeoTiffLayout::Chunky,
+        photometric,
+        extra_samples: extra,
+        nodata: None,
+        bbox,
+        epsg,
+    };
+    write_geotiff(&spec, |buf| buf.put_slice(pixels))
+}
+
+#[test]
+fn a_float32_geotiff_is_rewritten_in_another_type() {
+    let bbox = [-13_580_000.123_456_7, 4_540_000.987_654_3, -13_579_961.9, 4_540_019.1];
+    // One band and its mask: a value, then a pixel that is not there.
+    let f32_tif = encode_geotiff_f32(2, 1, &f32s(&[1.9, f32::NAN]), bbox, 3857, true);
+    let u16_tif = retype_f32_geotiff(&f32_tif, T::Uint16, true).unwrap();
+    let pixels: Vec<u8> = [1u16, u16::MAX, 0, u16::MIN].iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(u16_tif, made(GeoTiffSample::U16, 2, &[2], bbox, 3857, &pixels));
+    // Signed, and degrees: emits 1 data band + 1-bit internal transparency mask IFD (#1158).
+    let f32_tif = encode_geotiff_f32(2, 1, &f32s(&[-2.5, f32::NAN]), [10.0, 40.0, 10.5, 40.25], 4326, true);
+    let i16_tif = retype_f32_geotiff(&f32_tif, T::Int16, true).unwrap();
+    let i16_idx = crate::parse_cog(&i16_tif).unwrap();
+    let i16_ifd = i16_idx.full_res();
+    assert_eq!(i16_ifd.sample_type, T::Int16);
+    assert_eq!(i16_ifd.samples_per_pixel, 1);
+    assert!(i16_ifd.extra_samples.is_empty());
+    let i16_off = i16_ifd.tile_offsets[0] as usize;
+    let i16_cnt = i16_ifd.tile_byte_counts[0] as usize;
+    assert_eq!(
+        &i16_tif[i16_off..i16_off + i16_cnt],
+        [-2i16, 0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>().as_slice()
+    );
+    let i16_mask_ifd = i16_ifd.mask_ifd.as_ref().expect("Int16 internal mask IFD");
+    assert_eq!(i16_mask_ifd.bits_per_sample, 1);
+    let moff = i16_mask_ifd.tile_offsets[0] as usize;
+    let mcnt = i16_mask_ifd.tile_byte_counts[0] as usize;
+    let i16_mask = cogzilla_codec::decode_mask_tile_rows(
+        &i16_tif[moff..moff + mcnt],
+        &i16_mask_ifd.layout,
+        1,
+    )
+    .unwrap();
+    assert_eq!(i16_mask, vec![255, 0]);
+    // Three bands and no mask: every band is data.
+    let f32_tif = encode_geotiff_f32(2, 1, &f32s(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), bbox, 32610, false);
+    let u8_tif = retype_f32_geotiff(&f32_tif, T::Uint8, false).unwrap();
+    assert_eq!(u8_tif, made(GeoTiffSample::U8, 3, &[], bbox, 32610, &[1, 3, 5, 2, 4, 6]));
+    // float32 stays float32 and loses its `nan` no-data; validity lives in internal mask IFD (#1158).
+    let f32_tif = encode_geotiff_f32(2, 1, &f32s(&[0.5, 7.0]), bbox, 3857, true);
+    let again = retype_f32_geotiff(&f32_tif, T::Float32, true).unwrap();
+    let again_idx = crate::parse_cog(&again).unwrap();
+    let again_ifd = again_idx.full_res();
+    assert_eq!(again_ifd.sample_type, T::Float32);
+    assert_eq!(again_ifd.samples_per_pixel, 1);
+    assert!(again_ifd.extra_samples.is_empty());
+    assert!(again_idx.nodata.is_none());
+    let aoff = again_ifd.tile_offsets[0] as usize;
+    let acnt = again_ifd.tile_byte_counts[0] as usize;
+    assert_eq!(&again[aoff..aoff + acnt], f32s(&[0.5, 7.0]).as_slice());
+    let again_mask_ifd = again_ifd.mask_ifd.as_ref().expect("Float32 internal mask IFD");
+    let amoff = again_mask_ifd.tile_offsets[0] as usize;
+    let amcnt = again_mask_ifd.tile_byte_counts[0] as usize;
+    let again_mask = cogzilla_codec::decode_mask_tile_rows(
+        &again[amoff..amoff + amcnt],
+        &again_mask_ifd.layout,
+        1,
+    )
+    .unwrap();
+    assert_eq!(again_mask, vec![255, 255]);
+    // NaN in the mask band maps to `<T>::MIN` (invalid), not `<T>::MAX`.
+    let nan_mask_tif = made(GeoTiffSample::F32, 2, &[2], bbox, 3857, &f32s(&[5.0, f32::NAN, 6.0, 255.0]));
+    let u16_nan = retype_f32_geotiff(&nan_mask_tif, T::Uint16, true).unwrap();
+    let px_u16: Vec<u8> = [5u16, u16::MIN, 6, u16::MAX].iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(u16_nan, made(GeoTiffSample::U16, 2, &[2], bbox, 3857, &px_u16));
+}
+
+#[test]
+fn what_is_not_a_float32_geotiff_is_left_alone() {
+    let rgba = encode_geotiff_rgba(2, 1, &[1, 2, 3, 255, 4, 5, 6, 255], [0.0, 0.0, 2.0, 1.0], 3857, true);
+    assert!(retype_f32_geotiff(&rgba, T::Uint16, true).is_none());
+    let f32_tif = encode_geotiff_f32(2, 1, &f32s(&[1.0, 2.0]), [0.0, 0.0, 2.0, 1.0], 3857, false);
+    assert!(retype_f32_geotiff(&f32_tif, T::Uint16, true).is_none());
+    assert!(retype_f32_geotiff(&f32_tif[..f32_tif.len() - 1], T::Uint16, false).is_none());
+    assert!(retype_f32_geotiff(b"II*\0 not a tiff at all", T::Uint16, false).is_none());
+    assert!(retype_f32_geotiff(b"\x93NUMPY", T::Uint16, false).is_none());
+}
+
+#[test]
+fn retype_f32_geotiff_replaces_nan_with_zero_on_valid_masked_pixels() {
+    let bbox = [0.0, 0.0, 2.0, 1.0];
+    // 2-band CHW + mask (2x1): pixel 0 has band0=NaN, band1=100.0 (valid); pixel 1 has both NaN (masked).
+    let f32_tif = encode_geotiff_f32(2, 1, &f32s(&[f32::NAN, f32::NAN, 100.0, f32::NAN]), bbox, 3857, true);
+    let retyped = retype_f32_geotiff(&f32_tif, T::Float32, true).expect("retype f32 geotiff");
+    let idx = crate::parse_cog(&retyped).unwrap();
+    let ifd = idx.full_res();
+    assert_eq!(ifd.samples_per_pixel, 2);
+    assert_eq!(ifd.extra_samples, vec![0]);
+    let off = ifd.tile_offsets[0] as usize;
+    let cnt = ifd.tile_byte_counts[0] as usize;
+    // Chunky data layout: [px0_b0, px0_b1, px1_b0, px1_b1]
+    let got: Vec<f32> = retyped[off..off + cnt]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert_eq!(got.len(), 4);
+    assert_eq!(got[0], 0.0, "valid pixel band0 NaN must become 0.0");
+    assert_eq!(got[1], 100.0);
+    assert!(got[2].is_nan(), "masked pixel band0 stays NaN");
+    assert!(got[3].is_nan(), "masked pixel band1 stays NaN");
+    let mask_ifd = ifd.mask_ifd.as_ref().expect("Float32 internal mask IFD");
+    let moff = mask_ifd.tile_offsets[0] as usize;
+    let mcnt = mask_ifd.tile_byte_counts[0] as usize;
+    let mask = cogzilla_codec::decode_mask_tile_rows(
+        &retyped[moff..moff + mcnt],
+        &mask_ifd.layout,
+        1,
+    )
+    .unwrap();
+    assert_eq!(mask, vec![255, 0]);
+}
+
+#[test]
+fn retype_npy_and_geotiff_agree_across_both_mask_conventions() {
+    let bbox = [0.0, 0.0, 2.0, 1.0];
+    // Both mask conventions: (255.0 / 0.0) and (f32::MAX / f32::MIN).
+    for (valid_m, masked_m) in [(255.0f32, 0.0f32), (f32::MAX, f32::MIN)] {
+        // 2-band 2x1 CHW + explicit mask plane:
+        // px0: b0=NaN, b1=100.0, mask=valid_m -> b0 must become 0, b1=100, mask=valid
+        // px1: b0=NaN, b1=NaN,   mask=masked_m -> b0/b1 stay absent (NaN for f32, 0 for int), mask=invalid
+        // Chunky GeoTIFF with the exact same 2 pixels: [px0_b0, px0_b1, px0_m, px1_b0, px1_b1, px1_m].
+        let chunky = [f32::NAN, 100.0, valid_m, f32::NAN, f32::NAN, masked_m];
+        let tif_in = made(GeoTiffSample::F32, 3, &[0, 2], bbox, 3857, &f32s(&chunky));
+
+        for kind in [T::Float32, T::Int16, T::Uint16] {
+            let tif_out = retype_f32_geotiff(&tif_in, kind, true).expect("retype tif");
+            let idx = crate::parse_cog(&tif_out).unwrap();
+            let ifd = idx.full_res();
+            let off = ifd.tile_offsets[0] as usize;
+            let cnt = ifd.tile_byte_counts[0] as usize;
+            let tif_body = &tif_out[off..off + cnt];
+
+            match kind {
+                T::Float32 => {
+                    assert_eq!(ifd.samples_per_pixel, 2);
+                    let tf_chunky: Vec<f32> = tif_body.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+                    assert_eq!(tf_chunky[0], 0.0);
+                    assert_eq!(tf_chunky[1], 100.0);
+                    assert!(tf_chunky[2].is_nan(), "masked px1 b0 must stay NaN under ({valid_m}, {masked_m})");
+                    assert!(tf_chunky[3].is_nan(), "masked px1 b1 must stay NaN under ({valid_m}, {masked_m})");
+                    let mask_ifd = ifd.mask_ifd.as_ref().expect("Float32 internal mask IFD");
+                    let moff = mask_ifd.tile_offsets[0] as usize;
+                    let mcnt = mask_ifd.tile_byte_counts[0] as usize;
+                    let mask = cogzilla_codec::decode_mask_tile_rows(&tif_out[moff..moff + mcnt], &mask_ifd.layout, 1).unwrap();
+                    assert_eq!(mask, vec![255, 0]);
+                }
+                T::Int16 => {
+                    assert_eq!(ifd.samples_per_pixel, 2);
+                    let tc: Vec<i16> = tif_body.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+                    assert_eq!(tc, vec![0, 100, 0, 0], "Int16 values must match under ({valid_m}, {masked_m})");
+                    let mask_ifd = ifd.mask_ifd.as_ref().expect("Int16 internal mask IFD");
+                    let moff = mask_ifd.tile_offsets[0] as usize;
+                    let mcnt = mask_ifd.tile_byte_counts[0] as usize;
+                    let mask = cogzilla_codec::decode_mask_tile_rows(&tif_out[moff..moff + mcnt], &mask_ifd.layout, 1).unwrap();
+                    assert_eq!(mask, vec![255, 0]);
+                }
+                T::Uint16 => {
+                    assert_eq!(ifd.samples_per_pixel, 3);
+                    assert!(ifd.mask_ifd.is_none());
+                    let tc: Vec<u16> = tif_body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    let tv = vec![tc[0], tc[3], tc[1], tc[4], tc[2], tc[5]];
+                    assert_eq!(tv, vec![0, 0, 100, 0, u16::MAX, u16::MIN], "Uint16 values must match under ({valid_m}, {masked_m})");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+#[test]
+fn retype_f32_geotiff_preserves_continuous_u8_and_u16_alpha() {
+    let bbox = [0.0, 0.0, 6.0, 1.0];
+    let u16_alphas: [u16; 6] = [0, 1, 16384, 32768, 65534, 65535];
+    let f32_alpha: Vec<f32> = u16_alphas
+        .iter()
+        .map(|&a| f32::from(a) * (255.0 / 65535.0))
+        .collect();
+    let data_band: [f32; 6] = [f32::NAN, 1000.0, 2000.0, 3000.0, 4000.0, 5000.0];
+    let hdr = super::writer_tests::test_encode_npy_f32_header(2, 1, 6);
+    let mut npy_in = Vec::with_capacity(hdr.len() + 12 * 4);
+    npy_in.extend_from_slice(&hdr);
+    for v in data_band.iter().chain(f32_alpha.iter()) {
+        npy_in.extend_from_slice(&v.to_le_bytes());
+    }
+    let f32_tif =
+        encode_geotiff_from_f32_npy(&npy_in, bbox, 4326, true).expect("encode from f32 npy");
+    let u16_tif = retype_f32_geotiff(&f32_tif, T::Uint16, true).expect("retype u16");
+    let u16_body = &u16_tif[u16_tif.len() - 6 * 2 * 2..];
+    let u16_samples: Vec<u16> = u16_body
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let got_u16_alpha: Vec<u16> = u16_samples.iter().skip(1).step_by(2).copied().collect();
+    assert_eq!(got_u16_alpha, u16_alphas, "uint16 GeoTIFF must preserve continuous 0..=65535 alpha");
+
+    let u8_alphas: [u8; 6] = [0, 1, 64, 128, 254, 255];
+    let f32_alpha_u8: Vec<f32> = u8_alphas.iter().map(|&a| f32::from(a)).collect();
+    let mut npy_u8 = Vec::with_capacity(hdr.len() + 12 * 4);
+    npy_u8.extend_from_slice(&hdr);
+    for v in [f32::NAN, 10.0, 20.0, 30.0, 40.0, 50.0].iter().chain(f32_alpha_u8.iter()) {
+        npy_u8.extend_from_slice(&v.to_le_bytes());
+    }
+    let f32_tif_u8 =
+        encode_geotiff_from_f32_npy(&npy_u8, bbox, 4326, true).expect("encode u8 from f32 npy");
+    let u8_tif = retype_f32_geotiff(&f32_tif_u8, T::Uint8, true).expect("retype u8");
+    let u8_body = &u8_tif[u8_tif.len() - 6 * 2..];
+    let got_u8_alpha: Vec<u8> = u8_body.iter().skip(1).step_by(2).copied().collect();
+    assert_eq!(got_u8_alpha, u8_alphas, "uint8 GeoTIFF must preserve continuous 0..=255 alpha");
+}
