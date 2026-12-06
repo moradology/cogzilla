@@ -161,11 +161,7 @@ pub fn resolve_zone_crs_and_bbox(
     zone_file_bbox: Option<[f64; 4]>,
 ) -> Result<(Option<CrsModel>, SpatialFilter), TilerError> {
     let effective_crs: Option<CrsModel> = if let Some(crs) = explicit_coord_crs {
-        if crs.is_wgs84_degrees() {
-            None
-        } else {
-            Some(crs.clone())
-        }
+        Some(crs.clone())
     } else if let Some(info) = zone_crs {
         match info {
             ZoneCrsInfo::Fgb(meta) => resolve_fgb_meta_crs(meta)?,
@@ -193,7 +189,7 @@ pub fn resolve_zone_crs_and_bbox(
             {
                 SpatialFilter::Unrestricted
             } else {
-                match effective_crs.as_ref() {
+                match effective_crs.as_ref().filter(|crs| !crs.is_wgs84_degrees()) {
                     None => SpatialFilter::Bounds([
                         (wb[0] - 1e-6).max(-360.0),
                         (wb[1] - 1e-6).max(-90.0),
@@ -512,7 +508,8 @@ where
         } else {
             None
         };
-        let (mask, bbox) = PolygonMask::from_zone_geometry_in_crs(&zf.geometry, srid_crs)
+        let geom_crs = srid_crs.filter(|crs| !crs.is_wgs84_degrees());
+        let (mask, bbox) = PolygonMask::from_zone_geometry_in_crs(&zf.geometry, geom_crs)
             .map_err(|e| match TilerError::from(e) {
                 TilerError::BadRequest(msg) => {
                     TilerError::BadRequest(format!("zone feature[{idx}]: {msg}"))
@@ -520,7 +517,7 @@ where
                 other => other,
             })?;
         let geom_json = if return_geometry {
-            Some(zone_geometry_to_geojson(&zf.geometry, srid_crs))
+            Some(zone_geometry_to_geojson(&zf.geometry, geom_crs))
         } else {
             None
         };
@@ -593,6 +590,30 @@ pub async fn open_zone_stream<S: ByteStore>(
     Ok((stream, effective_crs))
 }
 
+pub(super) async fn next_processed_batch<S, F, Fut>(
+    stream: &mut ZoneFeatureStream<S>,
+    effective_crs: Option<&CrsModel>,
+    return_geometry: bool,
+    max_workers: usize,
+    compute: &Arc<F>,
+) -> Result<Option<(Vec<ZoneStatsRecord>, Vec<String>)>, TilerError>
+where
+    S: ByteStore,
+    F: Fn(Arc<PolygonMask>, [f64; 4]) -> Fut + MaybeSend + MaybeSync + 'static,
+    Fut: Future<Output = Result<(serde_json::Value, Vec<String>), TilerError>>
+        + MaybeSend
+        + 'static,
+{
+    while let Some(batch) = stream.next_batch().await? {
+        if !batch.is_empty() {
+            return process_zone_batch(batch, effective_crs, return_geometry, max_workers, compute)
+                .await
+                .map(Some);
+        }
+    }
+    Ok(None)
+}
+
 pub(super) async fn collect_zone_stats_from_stream<S, F, Fut>(
     stream: &mut ZoneFeatureStream<S>,
     effective_crs: Option<&CrsModel>,
@@ -609,12 +630,9 @@ where
 {
     let mut records = Vec::new();
     let mut x_assets = Vec::new();
-    while let Some(batch) = stream.next_batch().await? {
-        if batch.is_empty() {
-            continue;
-        }
-        let (processed, used) =
-            process_zone_batch(batch, effective_crs, return_geometry, max_workers, compute).await?;
+    while let Some((processed, used)) =
+        next_processed_batch(stream, effective_crs, return_geometry, max_workers, compute).await?
+    {
         if x_assets.is_empty() && !used.is_empty() {
             x_assets = used;
         }

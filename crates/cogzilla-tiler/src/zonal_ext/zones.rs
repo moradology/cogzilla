@@ -8,11 +8,10 @@ use cogzilla_zonal::polygon::PolygonMask;
 use cogzilla_zonal::zones::{SpatialFilter, ZoneFeatureStream};
 use futures_util::stream::{self, Stream, StreamExt};
 
+use super::stream::next_processed_batch;
 use crate::error::TilerError;
 use crate::plan::dims::resolve_input_bbox;
-use crate::zonal_ext::{
-    ZoneStreamOptions, intersect_wgs84_bounds, open_zone_stream, process_zone_batch,
-};
+use crate::zonal_ext::{ZoneStreamOptions, intersect_wgs84_bounds, open_zone_stream};
 
 /// Intersect an optional dataset WGS84 footprint with an optional `?bbox=` (in `?bbox_crs=`,
 /// defaulting to WGS84) query filter.
@@ -85,18 +84,15 @@ where
 {
     async fn next_nonempty_chunk(&mut self) -> Result<Option<(Bytes, Vec<String>)>, TilerError> {
         let mut x_assets = Vec::new();
-        while let Some(batch) = self.stream.next_batch().await? {
-            if batch.is_empty() {
-                continue;
-            }
-            let (processed, used) = process_zone_batch(
-                batch,
-                self.effective_crs.as_ref(),
-                self.return_geometry,
-                self.max_workers,
-                &self.compute,
-            )
-            .await?;
+        while let Some((processed, used)) = next_processed_batch(
+            &mut self.stream,
+            self.effective_crs.as_ref(),
+            self.return_geometry,
+            self.max_workers,
+            &self.compute,
+        )
+        .await?
+        {
             if x_assets.is_empty() && !used.is_empty() {
                 x_assets = used;
             }
