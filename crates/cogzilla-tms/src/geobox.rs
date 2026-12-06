@@ -278,21 +278,37 @@ impl GeoBox {
             )));
         }
         let [min_x, min_y, max_x, max_y] = normalize_bbox(bbox, &crs)?;
-        let (origin_x, origin_y) = if snap_origin {
-            (
-                (min_x / res_x).floor() * res_x,
-                (max_y / res_y).ceil() * res_y,
-            )
+        let (origin_x, origin_y, w_f, h_f) = if snap_origin {
+            // A grid point multiplied by its resolution can divide back one ULP off.
+            let grid_index = |coordinate: f64, resolution: f64| {
+                let i = coordinate / resolution;
+                let nearest = i.round();
+                if nearest * resolution == coordinate
+                    || (i - nearest).abs() <= (f64::EPSILON * i.abs()).min(SUBPIXEL_TOLERANCE)
+                {
+                    nearest
+                } else {
+                    i
+                }
+            };
+            let left = grid_index(min_x, res_x).floor();
+            let top = grid_index(max_y, res_y).ceil();
+            let right = grid_index(max_x, res_x).ceil();
+            let bottom = grid_index(min_y, res_y).floor();
+            (left * res_x, top * res_y, right - left, top - bottom)
         } else {
-            (min_x, max_y)
+            (
+                min_x,
+                max_y,
+                ((max_x - min_x) / res_x).ceil(),
+                ((max_y - min_y) / res_y).ceil(),
+            )
         };
         if !origin_x.is_finite() || !origin_y.is_finite() {
             return Err(TmsError::InvalidGeoBox(format!(
                 "snapped origin is non-finite ({origin_x}, {origin_y})"
             )));
         }
-        let w_f = ((max_x - origin_x) / res_x).ceil().max(1.0);
-        let h_f = ((origin_y - min_y) / res_y).ceil().max(1.0);
         if !w_f.is_finite()
             || !h_f.is_finite()
             || w_f > (max_dim as f64)
@@ -302,8 +318,8 @@ impl GeoBox {
                 "computed dimensions exceed max_dim {max_dim} ({w_f}x{h_f})"
             )));
         }
-        let width = w_f as u32;
-        let height = h_f as u32;
+        let width = (w_f as u32).max(1);
+        let height = (h_f as u32).max(1);
         let affine = Affine2D {
             a: res_x,
             b: 0.0,
@@ -500,7 +516,7 @@ impl GeoBox {
     ///
     /// Evaluates placement in `self`'s pixel coordinates via `self.affine.invert()` (supporting
     /// north-up, south-up, and rotated/sheared grids). Both linear pixel basis compatibility
-    /// (`M_parent⁻¹ * M_child ≈ I`) and integer pixel origin / far-corner alignment are checked
+    /// (`M_parent⁻¹ * M_child ≈ I`) and integer alignment of all four corners are checked
     /// against [`SUBPIXEL_TOLERANCE`] (`1e-6` pixels), independent of absolute CRS origin
     /// coordinates.
     ///
@@ -550,23 +566,18 @@ impl GeoBox {
                 "child GeoBox has fractional pixel offset ({col_f}, {row_f}) relative to parent grid (tolerance {SUBPIXEL_TOLERANCE} px)"
             )));
         }
-        // Verify far corner alignment so slight basis drift over large extents cannot silently
-        // misregister pixels.
         let cw = f64::from(child.width);
         let ch = f64::from(child.height);
-        let dx_far = (child.affine.c - self.affine.c) + child.affine.a * cw + child.affine.b * ch;
-        let dy_far = (child.affine.f - self.affine.f) + child.affine.d * cw + child.affine.e * ch;
-        let far_col = inv.a * dx_far + inv.b * dy_far;
-        let far_row = inv.d * dx_far + inv.e * dy_far;
-        if !far_col.is_finite()
-            || !far_row.is_finite()
-            || (far_col - (col_rounded + cw)).abs() > SUBPIXEL_TOLERANCE
-            || (far_row - (row_rounded + ch)).abs() > SUBPIXEL_TOLERANCE
-        {
-            return Err(TmsError::InvalidGeoBox(format!(
-                "child GeoBox pixel basis drifts beyond {SUBPIXEL_TOLERANCE} px across {}x{} extent",
-                child.width, child.height
-            )));
+        for (col, row) in [(cw, 0.0), (0.0, ch), (cw, ch)] {
+            let dx = (child.affine.c - self.affine.c) + child.affine.a * col + child.affine.b * row;
+            let dy = (child.affine.f - self.affine.f) + child.affine.d * col + child.affine.e * row;
+            let col_err = inv.a * dx + inv.b * dy - (col_rounded + col);
+            let row_err = inv.d * dx + inv.e * dy - (row_rounded + row);
+            if !(col_err.abs() <= SUBPIXEL_TOLERANCE && row_err.abs() <= SUBPIXEL_TOLERANCE) {
+                return Err(TmsError::InvalidGeoBox(format!(
+                    "child GeoBox pixel basis drifts beyond {SUBPIXEL_TOLERANCE} px at ({col}, {row})"
+                )));
+            }
         }
         if col_rounded < 0.0
             || row_rounded < 0.0

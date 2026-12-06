@@ -23,8 +23,8 @@ thread_local! {
 }
 
 /// Fused 3-band bilinear + rescale for a single-block raw typed slice (`u8`, `u16`, or `f32`).
-/// Computes floor/frac and `(p00, p01)` once per pixel across all 3 bands, with NEON 4-wide /
-/// AVX2 8-wide FMA bilinear + rescale.
+/// Computes floor/frac and `(p00, p01)` once per pixel across all 3 bands, with portable SIMD
+/// (NEON 4-wide / AVX2+FMA 8-wide / WASM `simd128` 4-wide) bilinear + rescale.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
@@ -48,220 +48,34 @@ pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
     let r_ptr = r_slice.as_ptr();
     let g_ptr = g_slice.as_ptr();
     let b_ptr = b_slice.as_ptr();
+    let max_x = (stride as i32 - 2).max(0);
+    let max_y = ((r_slice.len().min(g_slice.len()).min(b_slice.len()) / stride) as i32 - 2).max(0);
+
     let start_px = {
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-        use std::arch::aarch64::*;
-        let v_bc = vdupq_n_f32(bc);
-        let v_br = vdupq_n_f32(br);
-        let v_zero = vdupq_n_f32(0.0);
-        let v_255 = vdupq_n_f32(255.0);
-        let v_inv0 = vdupq_n_f32(inv[0]);
-        let v_inv1 = vdupq_n_f32(inv[1]);
-        let v_inv2 = vdupq_n_f32(inv[2]);
-        let v_min0 = vdupq_n_f32(mins[0]);
-        let v_min1 = vdupq_n_f32(mins[1]);
-        let v_min2 = vdupq_n_f32(mins[2]);
-
-        let mut xs = [0i32; 4];
-        let mut ys = [0i32; 4];
-        let mut out_r = [0u32; 4];
-        let mut out_g = [0u32; 4];
-        let max_x = (stride as i32 - 2).max(0);
-        let max_y = ((r_slice.len().min(g_slice.len()).min(b_slice.len()) / stride) as i32 - 2).max(0);
-        let v_zero_i = vdupq_n_s32(0);
-        let v_max_x = vdupq_n_s32(max_x);
-        let v_max_y = vdupq_n_s32(max_y);
-        let mut out_b = [0u32; 4];
-
-        let mut px = 0usize;
-        while px + 4 <= N {
-            let u = vsubq_f32(vld1q_f32(u_row.as_ptr().add(px)), v_bc);
-            let v = vsubq_f32(vld1q_f32(v_row.as_ptr().add(px)), v_br);
-            let x0_f = vrndmq_f32(u);
-            let y0_f = vrndmq_f32(v);
-            let fx = vsubq_f32(u, x0_f);
-            let fy = vsubq_f32(v, y0_f);
-            let vx = vminq_s32(vmaxq_s32(vcvtq_s32_f32(x0_f), v_zero_i), v_max_x);
-            let vy = vminq_s32(vmaxq_s32(vcvtq_s32_f32(y0_f), v_zero_i), v_max_y);
-            vst1q_s32(xs.as_mut_ptr(), vx);
-            vst1q_s32(ys.as_mut_ptr(), vy);
-
-            let p0 = (ys[0] as usize) * stride + (xs[0] as usize);
-            let p1 = (ys[1] as usize) * stride + (xs[1] as usize);
-            let p2 = (ys[2] as usize) * stride + (xs[2] as usize);
-            let p3 = (ys[3] as usize) * stride + (xs[3] as usize);
-
-            macro_rules! eval_band_neon {
-                ($ptr:expr, $v_inv:expr, $v_min:expr, $out:expr) => {{
-                    let a00 = [
-                        to_f32(*$ptr.add(p0)),
-                        to_f32(*$ptr.add(p1)),
-                        to_f32(*$ptr.add(p2)),
-                        to_f32(*$ptr.add(p3)),
-                    ];
-                    let a10 = [
-                        to_f32(*$ptr.add(p0 + 1)),
-                        to_f32(*$ptr.add(p1 + 1)),
-                        to_f32(*$ptr.add(p2 + 1)),
-                        to_f32(*$ptr.add(p3 + 1)),
-                    ];
-                    let a01 = [
-                        to_f32(*$ptr.add(p0 + stride)),
-                        to_f32(*$ptr.add(p1 + stride)),
-                        to_f32(*$ptr.add(p2 + stride)),
-                        to_f32(*$ptr.add(p3 + stride)),
-                    ];
-                    let a11 = [
-                        to_f32(*$ptr.add(p0 + stride + 1)),
-                        to_f32(*$ptr.add(p1 + stride + 1)),
-                        to_f32(*$ptr.add(p2 + stride + 1)),
-                        to_f32(*$ptr.add(p3 + stride + 1)),
-                    ];
-                    let v00 = vld1q_f32(a00.as_ptr());
-                    let v10 = vld1q_f32(a10.as_ptr());
-                    let v01 = vld1q_f32(a01.as_ptr());
-                    let v11 = vld1q_f32(a11.as_ptr());
-                    let top = vfmaq_f32(v00, vsubq_f32(v10, v00), fx);
-                    let bot = vfmaq_f32(v01, vsubq_f32(v11, v01), fx);
-                    let val = vfmaq_f32(top, vsubq_f32(bot, top), fy);
-                    let scaled = vmulq_f32(vsubq_f32(val, $v_min), $v_inv);
-                    let clamped = vminq_f32(vmaxq_f32(scaled, v_zero), v_255);
-                    vst1q_u32($out.as_mut_ptr(), vcvtq_u32_f32(clamped));
-                }};
-            }
-
-            eval_band_neon!(r_ptr, v_inv0, v_min0, out_r);
-            eval_band_neon!(g_ptr, v_inv1, v_min1, out_g);
-            eval_band_neon!(b_ptr, v_inv2, v_min2, out_b);
-
-            let base = px * 3;
-            for k in 0..4 {
-                *row_rgb.get_unchecked_mut(base + k * 3) = out_r[k] as u8;
-                *row_rgb.get_unchecked_mut(base + k * 3 + 1) = out_g[k] as u8;
-                *row_rgb.get_unchecked_mut(base + k * 3 + 2) = out_b[k] as u8;
-            }
-            px += 4;
-        }
-        px
-        }
-
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        ))]
         {
-            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-                let max_y =
-                    ((r_slice.len().min(g_slice.len()).min(b_slice.len()) / stride) as i32 - 2)
-                        .max(0);
+            #[cfg(target_arch = "x86_64")]
+            let use_simd =
+                std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+            #[cfg(not(target_arch = "x86_64"))]
+            let use_simd = true;
+            if use_simd {
+                // SAFETY: `max_x`/`max_y` clamp the 2×2 neighborhood within all 3 slices,
+                // `row_rgb.len() >= N * 3`, and AVX2+FMA was checked on x86_64.
                 unsafe {
-                    bilinear_rgb_single_block_row_avx2::<N, T, F>(
-                        u_row, v_row, r_ptr, g_ptr, b_ptr, bc, br, stride, max_y, inv, mins,
-                        row_rgb, &to_f32,
-                    );
+                    bilinear_rgb_single_block_row_simd::<N, T, F>(
+                        u_row, v_row, r_ptr, g_ptr, b_ptr, bc, br, stride, max_x, max_y, inv,
+                        mins, row_rgb, &to_f32,
+                    )
                 }
-                (N / 8) * 8
             } else {
                 0
             }
         }
-
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        unsafe {
-            use core::arch::wasm32::*;
-            let v_bc = f32x4_splat(bc);
-            let v_br = f32x4_splat(br);
-            let v_zero = f32x4_splat(0.0);
-            let v_255 = f32x4_splat(255.0);
-            let v_inv0 = f32x4_splat(inv[0]);
-            let v_inv1 = f32x4_splat(inv[1]);
-            let v_inv2 = f32x4_splat(inv[2]);
-            let v_min0 = f32x4_splat(mins[0]);
-            let v_min1 = f32x4_splat(mins[1]);
-            let v_min2 = f32x4_splat(mins[2]);
-
-            let max_x = (stride as i32 - 2).max(0);
-            let max_y =
-                ((r_slice.len().min(g_slice.len()).min(b_slice.len()) / stride) as i32 - 2).max(0);
-            let v_zero_i = i32x4_splat(0);
-            let v_max_x = i32x4_splat(max_x);
-            let v_max_y = i32x4_splat(max_y);
-
-            let mut px = 0usize;
-            while px + 4 <= N {
-                let u = f32x4_sub(v128_load(u_row.as_ptr().add(px) as *const v128), v_bc);
-                let v = f32x4_sub(v128_load(v_row.as_ptr().add(px) as *const v128), v_br);
-                let x0_f = f32x4_floor(u);
-                let y0_f = f32x4_floor(v);
-                let fx = f32x4_sub(u, x0_f);
-                let fy = f32x4_sub(v, y0_f);
-                let vx = i32x4_min(i32x4_max(i32x4_trunc_sat_f32x4(x0_f), v_zero_i), v_max_x);
-                let vy = i32x4_min(i32x4_max(i32x4_trunc_sat_f32x4(y0_f), v_zero_i), v_max_y);
-
-                let p0 = (i32x4_extract_lane::<0>(vy) as usize) * stride
-                    + (i32x4_extract_lane::<0>(vx) as usize);
-                let p1 = (i32x4_extract_lane::<1>(vy) as usize) * stride
-                    + (i32x4_extract_lane::<1>(vx) as usize);
-                let p2 = (i32x4_extract_lane::<2>(vy) as usize) * stride
-                    + (i32x4_extract_lane::<2>(vx) as usize);
-                let p3 = (i32x4_extract_lane::<3>(vy) as usize) * stride
-                    + (i32x4_extract_lane::<3>(vx) as usize);
-
-                macro_rules! eval_band_wasm {
-                    ($ptr:expr, $v_inv:expr, $v_min:expr) => {{
-                        let v00 = f32x4(
-                            to_f32(*$ptr.add(p0)),
-                            to_f32(*$ptr.add(p1)),
-                            to_f32(*$ptr.add(p2)),
-                            to_f32(*$ptr.add(p3)),
-                        );
-                        let v10 = f32x4(
-                            to_f32(*$ptr.add(p0 + 1)),
-                            to_f32(*$ptr.add(p1 + 1)),
-                            to_f32(*$ptr.add(p2 + 1)),
-                            to_f32(*$ptr.add(p3 + 1)),
-                        );
-                        let v01 = f32x4(
-                            to_f32(*$ptr.add(p0 + stride)),
-                            to_f32(*$ptr.add(p1 + stride)),
-                            to_f32(*$ptr.add(p2 + stride)),
-                            to_f32(*$ptr.add(p3 + stride)),
-                        );
-                        let v11 = f32x4(
-                            to_f32(*$ptr.add(p0 + stride + 1)),
-                            to_f32(*$ptr.add(p1 + stride + 1)),
-                            to_f32(*$ptr.add(p2 + stride + 1)),
-                            to_f32(*$ptr.add(p3 + stride + 1)),
-                        );
-                        let top = f32x4_add(v00, f32x4_mul(f32x4_sub(v10, v00), fx));
-                        let bot = f32x4_add(v01, f32x4_mul(f32x4_sub(v11, v01), fx));
-                        let val = f32x4_add(top, f32x4_mul(f32x4_sub(bot, top), fy));
-                        let scaled = f32x4_mul(f32x4_sub(val, $v_min), $v_inv);
-                        let clamped = f32x4_pmin(v_255, f32x4_pmax(v_zero, scaled));
-                        u32x4_trunc_sat_f32x4(clamped)
-                    }};
-                }
-
-                let vr = eval_band_wasm!(r_ptr, v_inv0, v_min0);
-                let vg = eval_band_wasm!(g_ptr, v_inv1, v_min1);
-                let vb = eval_band_wasm!(b_ptr, v_inv2, v_min2);
-
-                let base = px * 3;
-                *row_rgb.get_unchecked_mut(base) = u32x4_extract_lane::<0>(vr) as u8;
-                *row_rgb.get_unchecked_mut(base + 1) = u32x4_extract_lane::<0>(vg) as u8;
-                *row_rgb.get_unchecked_mut(base + 2) = u32x4_extract_lane::<0>(vb) as u8;
-                *row_rgb.get_unchecked_mut(base + 3) = u32x4_extract_lane::<1>(vr) as u8;
-                *row_rgb.get_unchecked_mut(base + 4) = u32x4_extract_lane::<1>(vg) as u8;
-                *row_rgb.get_unchecked_mut(base + 5) = u32x4_extract_lane::<1>(vb) as u8;
-                *row_rgb.get_unchecked_mut(base + 6) = u32x4_extract_lane::<2>(vr) as u8;
-                *row_rgb.get_unchecked_mut(base + 7) = u32x4_extract_lane::<2>(vg) as u8;
-                *row_rgb.get_unchecked_mut(base + 8) = u32x4_extract_lane::<2>(vb) as u8;
-                *row_rgb.get_unchecked_mut(base + 9) = u32x4_extract_lane::<3>(vr) as u8;
-                *row_rgb.get_unchecked_mut(base + 10) = u32x4_extract_lane::<3>(vg) as u8;
-                *row_rgb.get_unchecked_mut(base + 11) = u32x4_extract_lane::<3>(vb) as u8;
-                px += 4;
-            }
-            px
-        }
-
         #[cfg(not(any(
             target_arch = "aarch64",
             target_arch = "x86_64",
@@ -272,55 +86,40 @@ pub(super) fn bilinear_rgb_single_block_row<const N: usize, T: Copy, F>(
         }
     };
 
-    if start_px < N {
-        let max_x = (stride as i32 - 2).max(0);
-        let max_y = ((r_slice.len().min(g_slice.len()).min(b_slice.len()) / stride) as i32 - 2).max(0);
-        for px in start_px..N {
+    for px in start_px..N {
         let (x0_raw, fx) = fast_floor_i32(u_row[px] - bc);
         let (y0_raw, fy) = fast_floor_i32(v_row[px] - br);
         let x0 = x0_raw.clamp(0, max_x) as usize;
         let y0 = y0_raw.clamp(0, max_y) as usize;
         let p00 = y0 * stride + x0;
         let p01 = p00 + stride;
-        unsafe {
-            let r00 = to_f32(*r_ptr.add(p00));
-            let r10 = to_f32(*r_ptr.add(p00 + 1));
-            let r01 = to_f32(*r_ptr.add(p01));
-            let r11 = to_f32(*r_ptr.add(p01 + 1));
-            let rt = r00 + (r10 - r00) * fx;
-            let rb = r01 + (r11 - r01) * fx;
-            let r = rt + (rb - rt) * fy;
-
-            let g00 = to_f32(*g_ptr.add(p00));
-            let g10 = to_f32(*g_ptr.add(p00 + 1));
-            let g01 = to_f32(*g_ptr.add(p01));
-            let g11 = to_f32(*g_ptr.add(p01 + 1));
-            let gt = g00 + (g10 - g00) * fx;
-            let gb = g01 + (g11 - g01) * fx;
-            let g = gt + (gb - gt) * fy;
-
-            let b00 = to_f32(*b_ptr.add(p00));
-            let b10 = to_f32(*b_ptr.add(p00 + 1));
-            let b01 = to_f32(*b_ptr.add(p01));
-            let b11 = to_f32(*b_ptr.add(p01 + 1));
-            let bt = b00 + (b10 - b00) * fx;
-            let bb = b01 + (b11 - b01) * fx;
-            let b = bt + (bb - bt) * fy;
-
-            let off = px * 3;
-            *row_rgb.get_unchecked_mut(off) = rescale_u8(r, inv[0], mins[0]);
-            *row_rgb.get_unchecked_mut(off + 1) = rescale_u8(g, inv[1], mins[1]);
-            *row_rgb.get_unchecked_mut(off + 2) = rescale_u8(b, inv[2], mins[2]);
-        }
+        let off = px * 3;
+        for (ch, ptr) in [r_ptr, g_ptr, b_ptr].into_iter().enumerate() {
+            unsafe {
+                let v00 = to_f32(*ptr.add(p00));
+                let v10 = to_f32(*ptr.add(p00 + 1));
+                let v01 = to_f32(*ptr.add(p01));
+                let v11 = to_f32(*ptr.add(p01 + 1));
+                let top = v00 + (v10 - v00) * fx;
+                let bot = v01 + (v11 - v01) * fx;
+                let val = top + (bot - top) * fy;
+                *row_rgb.get_unchecked_mut(off + ch) = rescale_u8(val, inv[ch], mins[ch]);
+            }
         }
     }
 }
 
-// SAFETY: Caller checks AVX2+FMA and guarantees `stride >= 2`, `max_y >= 0`, `r_ptr`/`g_ptr`/`b_ptr` cover `(max_y + 2) * stride` elements, and `row_rgb.len() >= N * 3`.
-#[cfg(target_arch = "x86_64")]
+// SAFETY: Caller checks target SIMD (+AVX2/FMA on x86_64) and guarantees `r_ptr`/`g_ptr`/`b_ptr`
+// cover `(max_y + 2) * stride` elements with `stride >= 2` and `row_rgb.len() >= N * 3`.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 #[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "avx2", enable = "fma")]
-unsafe fn bilinear_rgb_single_block_row_avx2<const N: usize, T: Copy, F: Fn(T) -> f32>(
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
+unsafe fn bilinear_rgb_single_block_row_simd<const N: usize, T: Copy, F: Fn(T) -> f32>(
     u_row: &[f32; N],
     v_row: &[f32; N],
     r_ptr: *const T,
@@ -329,114 +128,76 @@ unsafe fn bilinear_rgb_single_block_row_avx2<const N: usize, T: Copy, F: Fn(T) -
     bc: f32,
     br: f32,
     stride: usize,
+    max_x: i32,
     max_y: i32,
     inv: [f32; 3],
     mins: [f32; 3],
     row_rgb: &mut [u8],
     to_f32: &F,
-) {
-    use std::arch::x86_64::*;
-    let v_bc = _mm256_set1_ps(bc);
-    let v_br = _mm256_set1_ps(br);
-    let v_zero = _mm256_setzero_ps();
-    let v_255 = _mm256_set1_ps(255.0);
-    let v_inv0 = _mm256_set1_ps(inv[0]);
-    let v_inv1 = _mm256_set1_ps(inv[1]);
-    let v_inv2 = _mm256_set1_ps(inv[2]);
-    let v_min0 = _mm256_set1_ps(mins[0]);
-    let v_min1 = _mm256_set1_ps(mins[1]);
-    let v_min2 = _mm256_set1_ps(mins[2]);
+) -> usize {
+    use crate::simd_f32::ops;
+    unsafe {
+        let v_bc = ops::splat(bc);
+        let v_br = ops::splat(br);
+        let v_zero = ops::splat(0.0);
+        let v_255 = ops::splat(255.0);
+        let v_inv = [ops::splat(inv[0]), ops::splat(inv[1]), ops::splat(inv[2])];
+        let v_min = [ops::splat(mins[0]), ops::splat(mins[1]), ops::splat(mins[2])];
 
-    let mut xs = [0i32; 8];
-    let mut ys = [0i32; 8];
-    let mut out_r = [0i32; 8];
-    let mut out_g = [0i32; 8];
-    let max_x = (stride as i32 - 2).max(0);
-    let v_zero_i = _mm256_setzero_si256();
-    let v_max_x = _mm256_set1_epi32(max_x);
-    let v_max_y = _mm256_set1_epi32(max_y);
-    let mut out_b = [0i32; 8];
+        let mut out_r = [0i32; ops::LANES];
+        let mut out_g = [0i32; ops::LANES];
+        let mut out_b = [0i32; ops::LANES];
+        let mut px = 0usize;
+        while px + ops::LANES <= N {
+            let u = ops::sub(ops::load(u_row.as_ptr().add(px)), v_bc);
+            let v = ops::sub(ops::load(v_row.as_ptr().add(px)), v_br);
+            let (xs, fx) = ops::floor_clamp_indices(u, max_x);
+            let (ys, fy) = ops::floor_clamp_indices(v, max_y);
 
-    let mut px = 0usize;
-    while px + 8 <= N {
-        // SAFETY: `px + 8 <= N` guarantees 8 readable `f32`s in `u_row`/`v_row`.
-        let (u, v) = unsafe {
-            (
-                _mm256_sub_ps(_mm256_loadu_ps(u_row.as_ptr().add(px)), v_bc),
-                _mm256_sub_ps(_mm256_loadu_ps(v_row.as_ptr().add(px)), v_br),
-            )
-        };
-        let x0_f = _mm256_floor_ps(u);
-        let y0_f = _mm256_floor_ps(v);
-        let fx = _mm256_sub_ps(u, x0_f);
-        let fy = _mm256_sub_ps(v, y0_f);
-        let vx = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(x0_f), v_zero_i), v_max_x);
-        let vy = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(y0_f), v_zero_i), v_max_y);
-        // SAFETY: `xs` and `ys` are 8-element `i32` stack arrays (32 bytes each).
-        unsafe {
-            _mm256_storeu_si256(xs.as_mut_ptr() as *mut __m256i, vx);
-            _mm256_storeu_si256(ys.as_mut_ptr() as *mut __m256i, vy);
-        }
+            let mut p = [0usize; ops::LANES];
+            for k in 0..ops::LANES {
+                p[k] = (ys[k] as usize) * stride + (xs[k] as usize);
+            }
 
-        let mut p = [0usize; 8];
-        for k in 0..8 {
-            p[k] = (ys[k] as usize) * stride + (xs[k] as usize);
-        }
-
-        macro_rules! eval_band_avx2 {
-            ($ptr:expr, $v_inv:expr, $v_min:expr, $out:expr) => {{
-                let mut a00 = [0.0f32; 8];
-                let mut a10 = [0.0f32; 8];
-                let mut a01 = [0.0f32; 8];
-                let mut a11 = [0.0f32; 8];
-                for k in 0..8 {
-                    let pk = p[k];
-                    // SAFETY: `xs[k] <= max_x` and `ys[k] <= max_y` keep the 2x2 neighborhood in-bounds.
-                    unsafe {
+            macro_rules! eval_band {
+                ($ptr:expr, $ch:expr, $out:expr) => {{
+                    let mut a00 = [0.0f32; ops::LANES];
+                    let mut a10 = [0.0f32; ops::LANES];
+                    let mut a01 = [0.0f32; ops::LANES];
+                    let mut a11 = [0.0f32; ops::LANES];
+                    for k in 0..ops::LANES {
+                        let pk = p[k];
                         a00[k] = to_f32(*$ptr.add(pk));
                         a10[k] = to_f32(*$ptr.add(pk + 1));
                         a01[k] = to_f32(*$ptr.add(pk + stride));
                         a11[k] = to_f32(*$ptr.add(pk + stride + 1));
                     }
-                }
-                // SAFETY: `a00..a11` are 8-element `f32` stack arrays (32 bytes each).
-                let (v00, v10, v01, v11) = unsafe {
-                    (
-                        _mm256_loadu_ps(a00.as_ptr()),
-                        _mm256_loadu_ps(a10.as_ptr()),
-                        _mm256_loadu_ps(a01.as_ptr()),
-                        _mm256_loadu_ps(a11.as_ptr()),
-                    )
-                };
-                let top = _mm256_fmadd_ps(_mm256_sub_ps(v10, v00), fx, v00);
-                let bot = _mm256_fmadd_ps(_mm256_sub_ps(v11, v01), fx, v01);
-                let val = _mm256_fmadd_ps(_mm256_sub_ps(bot, top), fy, top);
-                let scaled = _mm256_mul_ps(_mm256_sub_ps(val, $v_min), $v_inv);
-                let clamped = _mm256_min_ps(_mm256_max_ps(scaled, v_zero), v_255);
-                // SAFETY: `$out` is an 8-element `i32` stack array (32 bytes).
-                unsafe {
-                    _mm256_storeu_si256(
-                        $out.as_mut_ptr() as *mut __m256i,
-                        _mm256_cvttps_epi32(clamped),
-                    );
-                }
-            }};
-        }
+                    let v00 = ops::load(a00.as_ptr());
+                    let v10 = ops::load(a10.as_ptr());
+                    let v01 = ops::load(a01.as_ptr());
+                    let v11 = ops::load(a11.as_ptr());
+                    let top = ops::fma(ops::sub(v10, v00), fx, v00);
+                    let bot = ops::fma(ops::sub(v11, v01), fx, v01);
+                    let val = ops::fma(ops::sub(bot, top), fy, top);
+                    let scaled = ops::mul(ops::sub(val, v_min[$ch]), v_inv[$ch]);
+                    let clamped = ops::min(ops::max(scaled, v_zero), v_255);
+                    ops::store_i32_trunc(&mut $out, clamped);
+                }};
+            }
 
-        eval_band_avx2!(r_ptr, v_inv0, v_min0, out_r);
-        eval_band_avx2!(g_ptr, v_inv1, v_min1, out_g);
-        eval_band_avx2!(b_ptr, v_inv2, v_min2, out_b);
+            eval_band!(r_ptr, 0, out_r);
+            eval_band!(g_ptr, 1, out_g);
+            eval_band!(b_ptr, 2, out_b);
 
-        let base = px * 3;
-        // SAFETY: `px + 8 <= N` guarantees `base + 24 <= N * 3 <= row_rgb.len()`.
-        unsafe {
-            for k in 0..8 {
+            let base = px * 3;
+            for k in 0..ops::LANES {
                 *row_rgb.get_unchecked_mut(base + k * 3) = out_r[k] as u8;
                 *row_rgb.get_unchecked_mut(base + k * 3 + 1) = out_g[k] as u8;
                 *row_rgb.get_unchecked_mut(base + k * 3 + 2) = out_b[k] as u8;
             }
+            px += ops::LANES;
         }
-        px += 8;
+        px
     }
 }
 

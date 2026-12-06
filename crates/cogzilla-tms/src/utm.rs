@@ -7,9 +7,9 @@ use crate::TmsError;
 /// Implements the MGRS / NATO standard:
 /// - Rejects non-finite coordinates, `|lat| > 90°`, or `|lon| > 720°`.
 /// - Wraps longitudes within `[-720°, 720°]` into `[-180°, 180°]` via [`normalize_geographic_lon`].
-/// - Polar UPS fallbacks: `lat > 84°` -> `EPSG:32661` (UPS North), `lat < -80°` -> `EPSG:32761` (UPS South).
+/// - Polar UPS fallbacks: `lat >= 84°` -> `EPSG:32661` (UPS North), `lat < -80°` -> `EPSG:32761` (UPS South).
 /// - Southern Norway (`56° <= lat < 64°`, `3° <= lon < 12°`) -> `EPSG:32632` (zone 32N).
-/// - Svalbard (`72° <= lat <= 84°`): `[0°, 9°) -> 32631`, `[9°, 21°) -> 32633`,
+/// - Svalbard (`72° <= lat < 84°`): `[0°, 9°) -> 32631`, `[9°, 21°) -> 32633`,
 ///   `[21°, 33°) -> 32635`, `[33°, 42°) -> 32637`.
 /// - Standard WGS84 UTM zones `1..=60` (`lon = +180°` clamped to zone `60`):
 ///   `32600 + zone` for `lat >= 0°` and `32700 + zone` for `lat < 0°`.
@@ -21,7 +21,7 @@ pub fn auto_utm_epsg(lon: f64, lat: f64) -> Result<u16, TmsError> {
         return Err(TmsError::InvalidCoord { lon, lat });
     };
 
-    if lat > 84.0 {
+    if lat >= 84.0 {
         return Ok(32661);
     }
     if lat < -80.0 {
@@ -34,7 +34,7 @@ pub fn auto_utm_epsg(lon: f64, lat: f64) -> Result<u16, TmsError> {
     }
 
     // Svalbard exceptions (band X): zones 31X, 33X, 35X, 37X widened; 32X/34X/36X omitted.
-    if (72.0..=84.0).contains(&lat) {
+    if (72.0..84.0).contains(&lat) {
         if (0.0..9.0).contains(&lon_norm) {
             return Ok(32631);
         }
@@ -49,7 +49,7 @@ pub fn auto_utm_epsg(lon: f64, lat: f64) -> Result<u16, TmsError> {
         }
     }
 
-    let zone = (((lon_norm + 180.0) / 6.0).floor() as i32 + 1).clamp(1, 60) as u16;
+    let zone = ((lon_norm.floor() as i32 + 180) / 6 + 1).min(60) as u16;
     if lat >= 0.0 {
         Ok(32600 + zone)
     } else {
@@ -64,6 +64,7 @@ mod tests {
     #[test]
     fn equator_and_standard_zones() {
         assert_eq!(auto_utm_epsg(0.0, 0.0).unwrap(), 32631);
+        assert_eq!(auto_utm_epsg(-1e-15, 0.0).unwrap(), 32630);
         assert_eq!(auto_utm_epsg(0.0, -0.001).unwrap(), 32731);
         assert_eq!(auto_utm_epsg(-122.4194, 37.7749).unwrap(), 32610); // San Francisco
         assert_eq!(auto_utm_epsg(151.2093, -33.8688).unwrap(), 32756); // Sydney
@@ -91,8 +92,7 @@ mod tests {
         assert_eq!(auto_utm_epsg(8.5, 78.0).unwrap(), 32631);
         assert_eq!(auto_utm_epsg(25.0, 78.0).unwrap(), 32635);
         assert_eq!(auto_utm_epsg(36.0, 78.0).unwrap(), 32637);
-        // Exact upper boundary lat = 84.0 is still UTM (Svalbard)
-        assert_eq!(auto_utm_epsg(15.63, 84.0).unwrap(), 32633);
+        assert_eq!(auto_utm_epsg(15.0, 84.0).unwrap(), 32661);
     }
 
     #[test]
@@ -156,7 +156,7 @@ mod tests {
         assert_eq!(auto_utm_epsg(3.0, 64.0).unwrap(), 32631); // north of Norway band (exclusive)
         assert_eq!(auto_utm_epsg(12.0, 60.0).unwrap(), 32633); // east of Norway band (exclusive)
 
-        // Exact Svalbard boundaries: lat in [72, 84], widened zones 31X, 33X, 35X, 37X
+        // Exact Svalbard boundaries: lat in [72, 84), widened zones 31X, 33X, 35X, 37X
         assert_eq!(auto_utm_epsg(7.0, 71.999).unwrap(), 32632); // south of Svalbard band
         assert_eq!(auto_utm_epsg(0.0, 72.0).unwrap(), 32631);
         assert_eq!(auto_utm_epsg(8.999, 72.0).unwrap(), 32631);
@@ -165,7 +165,7 @@ mod tests {
         assert_eq!(auto_utm_epsg(21.0, 80.0).unwrap(), 32635);
         assert_eq!(auto_utm_epsg(32.999, 80.0).unwrap(), 32635);
         assert_eq!(auto_utm_epsg(33.0, 80.0).unwrap(), 32637);
-        assert_eq!(auto_utm_epsg(41.999, 84.0).unwrap(), 32637);
+        assert_eq!(auto_utm_epsg(41.999, 83.999).unwrap(), 32637);
         assert_eq!(auto_utm_epsg(42.0, 78.0).unwrap(), 32638); // east of Svalbard exceptions
         assert_eq!(auto_utm_epsg(-0.001, 78.0).unwrap(), 32630); // west of Svalbard exceptions
 
