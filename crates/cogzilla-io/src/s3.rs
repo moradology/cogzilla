@@ -1367,38 +1367,20 @@ impl S3AttemptState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn retry_status_or_err(
-        &mut self,
-        resp: reqwest::Response,
-        status: u16,
-        permit: Option<crate::limiter::AimdPermit<'_>>,
+    fn attempt_ctx<'a>(
+        &self,
         redacted_url: String,
-        fallback_error: Option<CredentialError>,
         max_retries: u32,
-        check_retryable: bool,
-    ) -> Result<(), IoError> {
-        if (!check_retryable || is_retryable_status(status))
-            && crate::retry::handle_retryable_status_response(
-                resp,
-                status,
-                permit,
-                self.attempt,
-                max_retries,
-                self.overall_deadline,
-            )
-            .await
-        {
-            self.attempt += 1;
-            return Ok(());
+        metrics: Option<&'a crate::error::IoMetrics>,
+    ) -> crate::retry::AttemptContext<'a> {
+        crate::retry::AttemptContext {
+            attempt: self.attempt,
+            max_retries,
+            fetch_deadline: self.fetch_deadline,
+            overall_deadline: self.overall_deadline,
+            redacted_url,
+            metrics,
         }
-        Err(attach_credential_diagnostic(
-            IoError::HttpStatus {
-                status,
-                url: redacted_url,
-            },
-            fallback_error,
-        ))
     }
 }
 
@@ -1435,30 +1417,16 @@ pub(crate) async fn revalidate_s3_object(
             })
             .await?;
 
-        let status = resp.status().as_u16();
-        if status == 304 {
-            if let Some(p) = permit {
-                p.on_success();
-            }
+        let attempt_ctx = state.attempt_ctx(redacted_url, ctx.cfg.max_retries, None);
+        if let Some(unchanged) =
+            crate::retry::finish_revalidation_response(resp, permit, validator, attempt_ctx)
+                .await
+                .map_err(|e| attach_credential_diagnostic(e, fallback_error))?
+        {
             state.record_region_if_redirected();
-            return Ok(true);
-        }
-        if status == 200 || status == 206 {
-            let (resp_etag, resp_lm) = crate::retry::extract_reqwest_validators(&resp);
-            state.record_region_if_redirected();
-            let unchanged = crate::range_classify::matches_revalidation(
-                validator,
-                crate::range_classify::ValidatorHeaders {
-                    etag: resp_etag.as_deref(),
-                    last_modified: resp_lm.as_deref(),
-                },
-            );
-            crate::retry::drain_revalidation_206(resp, status, state.overall_deadline, permit).await;
             return Ok(unchanged);
         }
-        state
-            .retry_status_or_err(resp, status, permit, redacted_url, fallback_error, ctx.cfg.max_retries, true)
-            .await?;
+        state.attempt += 1;
     }
 }
 
@@ -1484,7 +1452,6 @@ async fn list_s3_page(
     continuation_token: Option<&str>,
     page_keys: usize,
 ) -> Result<crate::xml::ListingPage, IoError> {
-    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
     // Parameters stay in SigV4 canonical (byte) order.
     let continuation = continuation_token
         .map(|token| format!("continuation-token={}&", percent_encode_component(token)))
@@ -1493,48 +1460,19 @@ async fn list_s3_page(
         "{continuation}encoding-type=url&list-type=2&max-keys={page_keys}&prefix={}",
         percent_encode_component(prefix)
     );
-    let mut state = S3AttemptState::new(ctx, bucket);
-    loop {
-        let S3AttemptResponse {
-            resp,
-            permit,
-            redacted_url,
-            fallback_error,
-        } = state
-            .send_once(ctx, bucket, "", &canonical_query, None, false, |req| req)
-            .await?;
-        let status = resp.status().as_u16();
-        if !resp.status().is_success() {
-            state
-                .retry_status_or_err(resp, status, permit, redacted_url, fallback_error, ctx.cfg.max_retries, true)
-                .await?;
-            continue;
-        }
-        let body = match tokio::time::timeout_at(
-            state.overall_deadline,
-            crate::read_response_capped(resp, crate::xml::RESPONSE_CAP),
-        )
-        .await
-        {
-            Ok(Ok(b)) => b,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                if let Some(p) = permit {
-                    p.on_throttle();
-                }
-                return Err(crate::retry::deadline_exceeded_error(
-                    state.fetch_deadline,
-                    &redacted_url,
-                ));
-            }
-        };
-        if let Some(p) = permit {
-            p.on_success();
-        }
-        let page = crate::xml::bucket_listing_page(&body, crate::xml::BucketListApi::V2, Some(prefix))?;
-        state.record_region_if_redirected();
-        return Ok(page);
-    }
+    let body = fetch_s3_query_inner(
+        ctx,
+        bucket,
+        "",
+        &canonical_query,
+        None,
+        false,
+        Some(crate::xml::RESPONSE_CAP),
+        None,
+    )
+    .await?
+    .bytes;
+    crate::xml::bucket_listing_page(&body, crate::xml::BucketListApi::V2, Some(prefix))
 }
 
 async fn fetch_s3_inner(
@@ -1545,10 +1483,25 @@ async fn fetch_s3_inner(
     max_bytes: Option<usize>,
     validator: Option<&crate::error::RemoteValidator>,
 ) -> Result<crate::error::RangeResponse, IoError> {
+    fetch_s3_query_inner(ctx, bucket, key, "", range_header, true, max_bytes, validator).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_s3_query_inner(
+    ctx: &S3RequestContext<'_>,
+    bucket: &str,
+    key: &str,
+    canonical_query: &str,
+    range_header: Option<&str>,
+    sign_range: bool,
+    max_bytes: Option<usize>,
+    validator: Option<&crate::error::RemoteValidator>,
+) -> Result<crate::error::RangeResponse, IoError> {
     let _upstream_wait = crate::upstream_wait::track_upstream_wait();
     let strong_etag = validator
         .and_then(|v| v.etag.as_deref())
         .filter(|e| !e.trim_start().starts_with("W/"));
+    let shape = crate::range_classify::parse_range_header_shape(range_header);
     let mut state = S3AttemptState::new(ctx, bucket);
     loop {
         let S3AttemptResponse {
@@ -1557,7 +1510,7 @@ async fn fetch_s3_inner(
             redacted_url,
             fallback_error,
         } = state
-            .send_once(ctx, bucket, key, "", range_header, true, |mut req| {
+            .send_once(ctx, bucket, key, canonical_query, range_header, sign_range, |mut req| {
                 if let Some(rng) = range_header {
                     req = req.header("Range", rng);
                 }
@@ -1568,99 +1521,23 @@ async fn fetch_s3_inner(
             })
             .await?;
 
-        let status = resp.status().as_u16();
-        let (resp_etag, resp_lm) = crate::retry::extract_reqwest_validators(&resp);
-        let shape = crate::range_classify::parse_range_header_shape(range_header);
-        let read_spec = crate::range_classify::ReadSpec {
-            url_redacted: &redacted_url,
+        let attempt_ctx = state.attempt_ctx(redacted_url, ctx.cfg.max_retries, ctx.metrics);
+        if let Some(rr) = crate::retry::finish_classified_get_response(
+            resp,
+            permit,
             shape,
-            pin: crate::range_classify::PinPolicy::IfMatchWhenStrong(validator),
-            max_full_response_len: max_bytes.map(|cap| cap as u64),
-        };
-        let head =
-            crate::retry::reqwest_response_head(&resp, resp_etag.as_deref(), resp_lm.as_deref());
-        let decision = match crate::range_classify::classify_read(&read_spec, &head) {
-            Ok(d) => d,
-            Err(err) => return Err(attach_credential_diagnostic(err, fallback_error)),
-        };
-
-        let (is_partial, content_range_total) = match decision {
-            crate::range_classify::ReadDecision::Partial { total } => (true, total),
-            crate::range_classify::ReadDecision::Full => (false, None),
-            crate::range_classify::ReadDecision::Retryable => {
-                state
-                    .retry_status_or_err(resp, status, permit, redacted_url, fallback_error, ctx.cfg.max_retries, false)
-                    .await?;
-                continue;
-            }
-            crate::range_classify::ReadDecision::Unsatisfiable => {
-                return Err(attach_credential_diagnostic(
-                    IoError::HttpStatus {
-                        status: 416,
-                        url: redacted_url,
-                    },
-                    fallback_error,
-                ));
-            }
-        };
-
-        let body_future = async {
-            if let Some(cap) = max_bytes {
-                crate::retry::read_response_capped(resp, cap).await
-            } else {
-                resp.bytes().await.map_err(IoError::Http)
-            }
-        };
-        match tokio::time::timeout_at(state.overall_deadline, body_future).await {
-            Ok(Ok(body)) => {
-                if let Some(p) = permit {
-                    p.on_success();
-                }
-                state.record_region_if_redirected();
-                if let Some(m) = ctx.metrics {
-                    m.remote_bytes_fetched
-                        .fetch_add(body.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                }
-                let total_size = if is_partial {
-                    content_range_total
-                } else {
-                    Some(body.len() as u64)
-                };
-                return Ok(crate::error::RangeResponse {
-                    bytes: body,
-                    etag: resp_etag,
-                    last_modified: resp_lm,
-                    total_size,
-                });
-            }
-            Ok(Err(IoError::ResponseTooLarge { .. }))
-                if !is_partial && range_header.is_some() =>
-            {
-                return Err(IoError::RangeNotSupported { url: redacted_url });
-            }
-            Ok(Err(IoError::Http(e))) => {
-                crate::retry::handle_transport_error(
-                    e,
-                    permit,
-                    state.attempt,
-                    ctx.cfg.max_retries,
-                    state.overall_deadline,
-                )
-                .await?;
-                state.attempt += 1;
-                continue;
-            }
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                if let Some(p) = permit {
-                    p.on_throttle();
-                }
-                return Err(crate::retry::deadline_exceeded_error(
-                    state.fetch_deadline,
-                    &redacted_url,
-                ));
-            }
+            validator,
+            max_bytes.map(|cap| cap as u64),
+            max_bytes,
+            attempt_ctx,
+        )
+        .await
+        .map_err(|e| attach_credential_diagnostic(e, fallback_error))?
+        {
+            state.record_region_if_redirected();
+            return Ok(rr);
         }
+        state.attempt += 1;
     }
 }
 
