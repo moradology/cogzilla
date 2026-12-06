@@ -302,6 +302,7 @@ mod browser_bindings {
             let latest_ttl = cell.borrow().zarr_latest_ttl();
             cell.borrow().clear_caches();
             let store = crate::WasmByteStore::new();
+            store.set_cog_latest_ttl(cell.borrow().ctx.store.cog_latest_ttl());
             store.set_coalescer_config(cfg);
             store.set_compressed_range_cache_bytes(rc_bytes);
             *cell.borrow_mut() = Rc::new(
@@ -598,6 +599,15 @@ mod browser_bindings {
         render_zarr_tile_rgba_with_handle, render_zarr_tile_rgba_with_handle_cancelable, render_zarr_tile_rgba_with_handle
     );
 
+    /// Configure how long a cacheable HTTP COG can serve warm tiles between probes.
+    #[wasm_bindgen]
+    pub fn set_cog_latest_ttl_ms(ms: u32) {
+        engine()
+            .ctx
+            .store
+            .set_cog_latest_ttl(std::time::Duration::from_millis(ms.into()));
+    }
+
     /// Configure the freshness TTL (in milliseconds) for cached dynamic Zarr selectors
     /// such as `init_time=latest` (defaults to 60,000 ms; `0` revalidates on every call).
     #[wasm_bindgen]
@@ -726,8 +736,8 @@ pub use browser_bindings::{
     render_tile_with_handle_cancelable, render_zarr_tile, render_zarr_tile_rgba,
     render_zarr_tile_rgba_with_handle, render_zarr_tile_rgba_with_handle_cancelable,
     render_zarr_tile_with_handle, render_zarr_tile_with_handle_cancelable, set_block_cache_bytes,
-    set_compressed_range_cache_bytes, set_range_coalescer_config, set_range_coalescer_streaming,
-    set_zarr_latest_ttl_ms,
+    set_cog_latest_ttl_ms, set_compressed_range_cache_bytes, set_range_coalescer_config,
+    set_range_coalescer_streaming, set_zarr_latest_ttl_ms,
 };
 
 #[cfg(test)]

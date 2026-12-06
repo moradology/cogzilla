@@ -810,11 +810,29 @@ impl<S: CogBlockStore> TilerContext<S> {
             let id = cogzilla_io::next_dataset_id();
             return self.store.open_cog(uri, id).await;
         }
-        if let Some(hit) = self.cog_cache.get(uri) {
-            return Ok(hit);
+        let mut stale = false;
+        while let Some(hit) = self.cog_cache.get(uri) {
+            if self.store.cached_cog_is_current(&hit).await? {
+                return Ok(hit);
+            }
+            // Another open may have replaced this handle while its probe was pending.
+            if self
+                .cog_cache
+                .map
+                .remove_if(uri, |_, e| e.value.id == hit.id)
+                .is_some()
+            {
+                self.evict_cog_data(hit.id);
+                stale = true;
+                break;
+            }
         }
         let id = cogzilla_io::next_dataset_id();
-        let opened = self.store.open_cog(uri, id).await?;
+        let opened = if stale {
+            self.store.reopen_stale_cog(uri, id).await?
+        } else {
+            self.store.open_cog(uri, id).await?
+        };
         self.cog_cache.insert(uri.to_string(), Arc::clone(&opened));
         Ok(opened)
     }
@@ -841,18 +859,24 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
     }
 
-    /// Evict the cached [`OpenedCog`], its CRS model, and GPU slabs for `uri` if currently cached.
+    /// Evict the cached [`OpenedCog`], its decoded and raw blocks, CRS model, and GPU slabs for `uri`.
     /// Returns `true` when an entry was removed.
     pub fn evict_cog_by_uri(&self, uri: &str) -> bool {
         let Some(cog) = self.cog_cache.remove(uri) else {
             return false;
         };
-        self.crs_cache.remove(&cog.id);
-        if let Some(gpu) = self.gpu.get() {
-            gpu.slab_cache.evict_dataset(cog.id);
-            gpu.multi_slab_cache.evict_dataset(cog.id);
-        }
+        self.evict_cog_data(cog.id);
         true
+    }
+
+    fn evict_cog_data(&self, id: u64) {
+        self.block_cache.evict_dataset(id);
+        self.raw_block_cache.evict_dataset(id);
+        self.crs_cache.remove(&id);
+        if let Some(gpu) = self.gpu.get() {
+            gpu.slab_cache.evict_dataset(id);
+            gpu.multi_slab_cache.evict_dataset(id);
+        }
     }
 
     /// Open a [`crate::cog_reader::CogReader`] handle for `uri`.

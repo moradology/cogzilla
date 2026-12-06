@@ -204,7 +204,7 @@ use crate::limiter::{AimdLimiter, OriginLimiterPool, upstream_origin_key};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::s3::S3Config;
 
-const INITIAL_HEADER_FETCH_BYTES: u64 = 128 * 1024;
+pub const INITIAL_HEADER_FETCH_BYTES: u64 = 128 * 1024;
 
 /// Reuse the strip when the first remote read already contains the whole object.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -1689,6 +1689,16 @@ pub async fn open_cog_with_store<S: ByteStore>(
     id: u64,
 ) -> Result<OpenedCog, IoError> {
     let first_resp = store.get_range(uri, 0, INITIAL_HEADER_FETCH_BYTES).await?;
+    open_cog_from_header(store, uri, id, first_resp).await
+}
+
+/// Finish opening a COG after the caller has inspected the initial HTTP response.
+pub async fn open_cog_from_header<S: ByteStore>(
+    store: &S,
+    uri: &str,
+    id: u64,
+    first_resp: crate::RangeResponse,
+) -> Result<OpenedCog, IoError> {
     let validator = if first_resp.etag.is_some() || first_resp.last_modified.is_some() {
         Some(crate::backend::RemoteValidator {
             etag: first_resp.etag,
