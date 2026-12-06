@@ -950,32 +950,28 @@ where
         return Err(err);
     }
     let default_nb = default_raw_band_count(&treq.style, method);
+    let encode_f64_tile = |vals: &[f64], bands: usize| {
+        let kind = opts.output_dtype.unwrap_or_else(|| {
+            resolve_f64_npy_sample_type(method, scenes.len(), opts.unscale, widest_sample_type)
+        });
+        encode_f64_raw_or_npy(
+            vals,
+            bands,
+            out_dim as usize,
+            out_dim as usize,
+            treq.format,
+            kind,
+            crate::output::select::npy_absent_fill(opts.unscale, opts.return_mask, opts.nodata),
+            opts.return_mask,
+        )
+    };
     if wide_f64 {
         let offload_cpu = fold_state.has_f64()
             && n_px >= 256 * 256
             && (method.holds_scenes() || n_px >= 512 * 512);
         return block_in_place_if_multithread(offload_cpu, || {
             let selected = fold_state.finish_f64(default_nb, n_px, f64::NAN);
-            let kind = opts.output_dtype.unwrap_or_else(|| resolve_f64_npy_sample_type(
-                method,
-                scenes.len(),
-                opts.unscale,
-                widest_sample_type,
-            ));
-            Ok(encode_f64_raw_or_npy(
-                &selected.values,
-                selected.bands,
-                out_dim as usize,
-                out_dim as usize,
-                treq.format,
-                kind,
-                crate::output::select::npy_absent_fill(
-                    opts.unscale,
-                    opts.return_mask,
-                    opts.nodata,
-                ),
-                opts.return_mask,
-            ))
+            Ok(encode_f64_tile(&selected.values, selected.bands))
         });
     }
     let gpu_selected = fold_state.try_gpu_composite(tiler, out_dim, out_dim);
@@ -985,7 +981,8 @@ where
         && n_px >= 256 * 256
         && (method.holds_scenes() || n_px >= 512 * 512);
     block_in_place_if_multithread(offload_cpu, || {
-        let selected = fold_state.finish_f32(gpu_selected, default_nb, n_px, f32::NAN);
+        let empty_fill = if method == Selection::Count { 0.0 } else { f32::NAN };
+        let selected = fold_state.finish_f32(gpu_selected, default_nb, n_px, empty_fill);
 
         if matches!(
             treq.format,
@@ -993,26 +990,7 @@ where
         ) {
             if matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
                 let vals_f64: Vec<f64> = selected.values.iter().map(|&v| f64::from(v)).collect();
-                let kind = resolve_f64_npy_sample_type(
-                    method,
-                    scenes.len(),
-                    opts.unscale,
-                    widest_sample_type,
-                );
-                return Ok(encode_f64_raw_or_npy(
-                    &vals_f64,
-                    selected.bands,
-                    out_dim as usize,
-                    out_dim as usize,
-                    treq.format,
-                    kind,
-                    crate::output::select::npy_absent_fill(
-                        opts.unscale,
-                        opts.return_mask,
-                        opts.nodata,
-                    ),
-                    opts.return_mask,
-                ));
+                return Ok(encode_f64_tile(&vals_f64, selected.bands));
             }
             return Ok(encode_f32_raw_or_npy(
                 &selected.values,
