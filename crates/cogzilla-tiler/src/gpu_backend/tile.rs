@@ -1,11 +1,8 @@
 //! Fixed-size XYZ tile and micro-batch GPU rendering entrypoints.
 
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 use cogzilla_gpu::{
-    BatchRenderOptions, DispatchRequest, GpuPixelOutput, MultiBandSlabKey, SlabKey,
-    TileCoordSlice, pack_rgb_lut,
+    BatchRenderOptions, GpuPixelOutput, MultiBandSlabKey, SlabKey, TileCoordSlice, pack_rgb_lut,
 };
 use cogzilla_kernel::{
     BandSource, ExprProgram, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle,
@@ -426,19 +423,16 @@ impl GpuBackend {
             GpuPixelOutput::IndexedU8 => tile_size * tile_size,
             GpuPixelOutput::Rgba8 => tile_size * tile_size * 4,
         };
-        if !self.decide_gpu(&DispatchRequest {
+        if !self.decide_for_next_arrival(GateRequest {
             op: gpu_mode.to_policy_op(),
             dst_pixels: tile_size * tile_size,
             upload_bytes,
             readback_bytes: per_tile_bytes.saturating_mul(batch_size),
             batch_size,
-            in_flight: self.in_flight.load(Ordering::Relaxed) / 32,
         }) {
             return None;
         }
-
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-        let _guard = InFlightGuard(&self.in_flight);
+        let _ticket = self.admit()?;
 
         let (slab, base_col, base_row) = self.resolve_source_slab(key, warm_slab, src)?;
         let bc = base_col as f32;

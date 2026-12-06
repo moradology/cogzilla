@@ -4,9 +4,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_gpu::{
-    CoalescedJob, CoalescedOutput, DispatchRequest, GpuBandStats, GpuColorFormula,
-    GpuColormapMode, GpuOp, GpuPixelOutput, GpuSpecklePost,
-    MultiBandSlabKey, OwnedCoordPlan, pack_rgb_lut,
+    CoalescedJob, CoalescedOutput, GpuBandStats, GpuColorFormula, GpuColormapMode, GpuOp,
+    GpuPixelOutput, GpuSpecklePost, MultiBandSlabKey, OwnedCoordPlan, pack_rgb_lut,
 };
 use cogzilla_kernel::{
     BandSource, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SpectralExpr,
@@ -460,13 +459,12 @@ impl GpuBackend {
         } else {
             dst_w * dst_h * 4
         };
-        if !self.decide_gpu(&DispatchRequest {
+        if !self.decide_at_load(active, GateRequest {
             op: GpuOp::Pansharpen,
             dst_pixels: dst_w * dst_h,
             upload_bytes: ms_upload + pan_upload + ms_coord_bytes + pan_coord_bytes,
             readback_bytes,
-            batch_size: active.min(32),
-            in_flight: (active - 1) / 32,
+            batch_size: active.min(IN_FLIGHT_UNIT),
         }) {
             return None;
         }
@@ -520,13 +518,12 @@ impl GpuBackend {
         };
         let (active, _guard) = self.enter_in_flight();
         let readback_bytes = if is_float { npix * 12 } else { npix * 4 };
-        if !self.decide_gpu(&DispatchRequest {
+        if !self.decide_at_load(active, GateRequest {
             op: GpuOp::Rgb(GpuColormapMode::Bilinear),
             dst_pixels: npix,
             upload_bytes: npix * 12 + (req.w + req.h) * 4,
             readback_bytes,
-            batch_size: active.min(32),
-            in_flight: (active - 1) / 32,
+            batch_size: active.min(IN_FLIGHT_UNIT),
         }) {
             return None;
         }
