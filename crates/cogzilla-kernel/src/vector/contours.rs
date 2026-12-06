@@ -182,21 +182,18 @@ pub(crate) struct EdgeKey {
 }
 
 #[inline(always)]
-pub(crate) fn perturb_exact(v: f64, z: f64, eps: f64) -> f64 {
-    if (v - z).abs() <= eps {
-        z - eps
-    } else {
-        v
-    }
-}
-
-#[inline(always)]
 pub(crate) fn interp_edge(p0: [f64; 2], v0: f64, p1: [f64; 2], v1: f64, z: f64) -> [f64; 2] {
+    if z == v0 {
+        return p0;
+    }
+    if z == v1 {
+        return p1;
+    }
     let denom = v1 - v0;
-    let t = if denom.abs() <= 1e-30 {
-        0.5
+    let t = if denom.is_finite() {
+        (z - v0) / denom
     } else {
-        ((z - v0) / denom).clamp(0.0, 1.0)
+        (0.5 * z - 0.5 * v0) / (0.5 * v1 - 0.5 * v0)
     };
     [p0[0] + t * (p1[0] - p0[0]), p0[1] + t * (p1[1] - p0[1])]
 }
@@ -207,6 +204,62 @@ pub(crate) enum CellEdge {
     Right,
     Bottom,
     Left,
+}
+
+/// Directed isoline segments with the high side on the right in grid coordinates.
+pub(super) fn level_segments(
+    mask: u8,
+    [tl, tr, br, bl]: [f64; 4],
+    z: f64,
+    mut emit: impl FnMut(CellEdge, CellEdge),
+) {
+    // Bilinear asymptotic decider. An exact tie connects TL to BR.
+    let tl_br_connected = || {
+        let [a, b, c, d] = [tl, tr, br, bl].map(|v| (v - z).abs());
+        let (ac, bd) = (a * c, b * d);
+        if ac == bd && (ac == 0.0 || ac.is_infinite()) {
+            // Compare the products as ratios if they both underflowed or overflowed.
+            if a == 0.0 || c == 0.0 {
+                return b == 0.0 || d == 0.0;
+            }
+            a / b >= d / c
+        } else {
+            ac >= bd
+        }
+    };
+    match mask {
+        1 => emit(CellEdge::Left, CellEdge::Bottom),
+        14 => emit(CellEdge::Bottom, CellEdge::Left),
+        2 => emit(CellEdge::Bottom, CellEdge::Right),
+        13 => emit(CellEdge::Right, CellEdge::Bottom),
+        3 => emit(CellEdge::Left, CellEdge::Right),
+        12 => emit(CellEdge::Right, CellEdge::Left),
+        4 => emit(CellEdge::Right, CellEdge::Top),
+        11 => emit(CellEdge::Top, CellEdge::Right),
+        6 => emit(CellEdge::Bottom, CellEdge::Top),
+        9 => emit(CellEdge::Top, CellEdge::Bottom),
+        7 => emit(CellEdge::Left, CellEdge::Top),
+        8 => emit(CellEdge::Top, CellEdge::Left),
+        5 => {
+            if tl_br_connected() {
+                emit(CellEdge::Right, CellEdge::Top);
+                emit(CellEdge::Left, CellEdge::Bottom);
+            } else {
+                emit(CellEdge::Left, CellEdge::Top);
+                emit(CellEdge::Right, CellEdge::Bottom);
+            }
+        }
+        10 => {
+            if tl_br_connected() {
+                emit(CellEdge::Top, CellEdge::Right);
+                emit(CellEdge::Bottom, CellEdge::Left);
+            } else {
+                emit(CellEdge::Top, CellEdge::Left);
+                emit(CellEdge::Bottom, CellEdge::Right);
+            }
+        }
+        _ => {}
+    }
 }
 
 struct Segment {
@@ -241,7 +294,6 @@ pub fn march_contours(
         if !z.is_finite() {
             continue;
         }
-        let eps = 1e-9 * z.abs().max(1.0);
         let mut segs: Vec<Segment> = Vec::new();
         let mut adj: HashMap<EdgeKey, Vec<usize>> = HashMap::new();
 
@@ -305,27 +357,22 @@ pub fn march_contours(
             let row0 = &grid.values[r * w..(r + 1) * w];
             let row1 = &grid.values[(r + 1) * w..(r + 2) * w];
             for c in 0..w - 1 {
-                let raw_tl = row0[c];
-                let raw_tr = row0[c + 1];
-                let raw_br = row1[c + 1];
-                let raw_bl = row1[c];
+                let tl = row0[c];
+                let tr = row0[c + 1];
+                let br = row1[c + 1];
+                let bl = row1[c];
                 // Skip quads touching nodata / non-finite cells so lines terminate cleanly at voids.
-                if !(raw_tl.is_finite()
-                    && raw_tr.is_finite()
-                    && raw_br.is_finite()
-                    && raw_bl.is_finite())
+                if !(tl.is_finite()
+                    && tr.is_finite()
+                    && br.is_finite()
+                    && bl.is_finite())
                 {
                     continue;
                 }
-                let tl = perturb_exact(raw_tl, z, eps);
-                let tr = perturb_exact(raw_tr, z, eps);
-                let br = perturb_exact(raw_br, z, eps);
-                let bl = perturb_exact(raw_bl, z, eps);
-
-                let mask = ((tl > z) as u8) << 3
-                    | ((tr > z) as u8) << 2
-                    | ((br > z) as u8) << 1
-                    | ((bl > z) as u8);
+                let mask = ((tl >= z) as u8) << 3
+                    | ((tr >= z) as u8) << 2
+                    | ((br >= z) as u8) << 1
+                    | ((bl >= z) as u8);
                 if mask == 0 || mask == 15 {
                     continue;
                 }
@@ -344,36 +391,7 @@ pub fn march_contours(
                     adj.entry(k1).or_default().push(idx);
                 };
 
-                match mask {
-                    1 | 14 => push_pair(CellEdge::Left, CellEdge::Bottom),
-                    2 | 13 => push_pair(CellEdge::Bottom, CellEdge::Right),
-                    3 | 12 => push_pair(CellEdge::Left, CellEdge::Right),
-                    4 | 11 => push_pair(CellEdge::Top, CellEdge::Right),
-                    6 | 9 => push_pair(CellEdge::Top, CellEdge::Bottom),
-                    7 | 8 => push_pair(CellEdge::Top, CellEdge::Left),
-                    // Saddle-point asymptotic decider using exact bilinear center value.
-                    5 => {
-                        let center = 0.25 * (tl + tr + br + bl);
-                        if center >= z {
-                            push_pair(CellEdge::Top, CellEdge::Left);
-                            push_pair(CellEdge::Bottom, CellEdge::Right);
-                        } else {
-                            push_pair(CellEdge::Top, CellEdge::Right);
-                            push_pair(CellEdge::Bottom, CellEdge::Left);
-                        }
-                    }
-                    10 => {
-                        let center = 0.25 * (tl + tr + br + bl);
-                        if center >= z {
-                            push_pair(CellEdge::Top, CellEdge::Right);
-                            push_pair(CellEdge::Bottom, CellEdge::Left);
-                        } else {
-                            push_pair(CellEdge::Top, CellEdge::Left);
-                            push_pair(CellEdge::Bottom, CellEdge::Right);
-                        }
-                    }
-                    _ => {}
-                }
+                level_segments(mask, [tl, tr, br, bl], z, &mut push_pair);
             }
         }
 
@@ -458,6 +476,7 @@ fn walk_chain(
             ));
         }
     }
+    pts.dedup();
     Ok(pts)
 }
 
@@ -511,6 +530,7 @@ fn chain_segments(
         }
     }
 
+    chains.retain(|line| line.len() >= 2);
     Ok(chains)
 }
 
@@ -531,6 +551,32 @@ mod tests {
         let v01 = grid.values[(r0 + 1) * w + c0];
         let v11 = grid.values[(r0 + 1) * w + c0 + 1];
         (1.0 - ty) * ((1.0 - tx) * v00 + tx * v10) + ty * ((1.0 - tx) * v01 + tx * v11)
+    }
+
+    #[test]
+    fn offset_ramp_and_asymmetric_saddle_cross_the_expected_edges() {
+        let cell = |values| ContourGrid::from_vertex_corners([0.0, 0.0, 1.0, 1.0], 2, 2, values).unwrap();
+        let z = 1e9;
+        let ramp = cell(vec![z - 0.5, z + 0.5, z - 0.5, z + 0.5]);
+        let lines = &march_contours(&ramp, &[z], 0).unwrap()[0].lines;
+        assert_eq!(lines, &[vec![[0.5, 1.0], [0.5, 0.0]]]);
+
+        for scale in [1.0, 1e-200, 1e200] {
+            let saddle = cell(vec![10.0 * scale, -4.0 * scale, -4.0 * scale, scale]);
+            let levels = march_contours(&saddle, &[0.0], 0).unwrap();
+            assert_eq!(levels[0].lines.len(), 2);
+            for line in &levels[0].lines {
+                assert_eq!(line.len(), 2);
+                assert!(
+                    line.iter().any(|p| p[1] == 1.0) && line.iter().any(|p| p[0] == 0.0)
+                        || line.iter().any(|p| p[1] == 0.0) && line.iter().any(|p| p[0] == 1.0)
+                );
+            }
+            assert_eq!(
+                crate::vector::march_isobands(&saddle, &[0.0, 11.0 * scale], 0).unwrap()[0].polygons.len(),
+                2
+            );
+        }
     }
 
     #[test]

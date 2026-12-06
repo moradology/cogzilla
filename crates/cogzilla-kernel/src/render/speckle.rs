@@ -35,25 +35,20 @@ fn eval_speckle_pixel(z: f64, s: f64, q: f64, n: u32, mu0: f64, alg: SpeckleAlgo
     let mu = mu0 + mean_shift;
     let var = ((q - s * mean_shift) / nf).max(0.0);
 
-    let filtered = if mu <= 1e-12 || var <= 1e-24 {
+    let filtered = if mu <= 0.0 || var == 0.0 {
         // Homogeneous calm-water / zero-backscatter / negative thermal-noise region:
         // preserve local mean when positive, leaving noise-floor subtraction valid without NaNs.
         if mu > 0.0 || z <= 0.0 { mu } else { z }
     } else {
         let looks = f64::from(alg.looks());
         let cu2 = 1.0 / looks;
+        let ci2 = var / (mu * mu);
         match alg {
             SpeckleAlgorithm::Lee { .. } | SpeckleAlgorithm::RefinedLee { .. } => {
-                let sig_noise2 = mu * mu * cu2;
-                let w = if var <= sig_noise2 {
-                    0.0
-                } else {
-                    ((var - sig_noise2) / (var * (1.0 + cu2))).clamp(0.0, 1.0)
-                };
+                let w = ((1.0 - cu2 / ci2) / (1.0 + cu2)).clamp(0.0, 1.0);
                 mu + w * (z - mu)
             }
             SpeckleAlgorithm::GammaMap { .. } => {
-                let ci2 = var / (mu * mu);
                 let cmax2 = 2.0 * cu2;
                 if ci2 <= cu2 {
                     mu
@@ -576,10 +571,32 @@ fn filter_sat_into<T: Copy>(
                     let sx = (offset_x + px).min(max_sx);
                     let x0 = sx.saturating_sub(h);
                     let x1 = (sx + h).min(max_sx);
-                    let (s, q, n) =
+                    let (mut s, mut q, n) =
                         rect_stats(sat_sum, sat_sq, sat_cnt, stride, x0, y0, x1, y1);
                     let z = to_f64(padded[src_row + sx]);
-                    write_out(out_row + px, eval_speckle_pixel(z, s, q, n, mu0, alg));
+                    let mut anchor = mu0;
+                    // Bound cancellation in both SAT differencing and the centered second moment.
+                    let sq_prefix = sat_sq[(y1 + 1) * stride + x1 + 1];
+                    if n > 1
+                        && z.is_finite()
+                        && sq_prefix > 0.0
+                        && q - s * (s / f64::from(n)) <= 8.0 * f64::EPSILON * sq_prefix
+                    {
+                        anchor = z;
+                        s = 0.0;
+                        q = 0.0;
+                        for row in y0..=y1 {
+                            for &sample in &padded[row * pad_w + x0..=row * pad_w + x1] {
+                                let v = to_f64(sample);
+                                if v.is_finite() {
+                                    let delta = v - anchor;
+                                    s += delta;
+                                    q += delta * delta;
+                                }
+                            }
+                        }
+                    }
+                    write_out(out_row + px, eval_speckle_pixel(z, s, q, n, anchor, alg));
                 }
             }
         }
@@ -917,6 +934,18 @@ mod tests {
     }
 
     #[test]
+    fn lee_uses_local_moments_and_is_invariant_to_power_units() {
+        let alg = SpeckleAlgorithm::Lee { window: 3, looks: 1.0, to_db: false };
+        let row = [2.0_f32.powi(30), 0.0, 9.0, 0.0];
+        assert_eq!(speckle_filter_unpadded(&row, 4, 1, alg)[2], 4.5);
+        for s in [1.0, 2.0_f32.powi(-42)] {
+            let mut patch = [0.0; 9];
+            patch[4] = 9.0 * s;
+            assert_eq!(speckle_filter_plane(&patch, 1, 1, alg), [4.5 * s]);
+        }
+    }
+
+    #[test]
     fn lee_and_gamma_map_reduce_speckle_variance_and_preserve_step_edge() {
         let w = 64usize;
         let h = 64usize;
@@ -1032,7 +1061,7 @@ mod tests {
                 // Compute directly against local variance around mu.
                 let var = sq / cnt as f64;
                 let cu2 = 1.0 / 2.0;
-                let want = if mu <= 1e-12 || var <= 1e-24 {
+                let want = if mu <= 0.0 || var == 0.0 {
                     if mu > 0.0 || z <= 0.0 { mu } else { z }
                 } else {
                     let k = ((var - mu * mu * cu2) / (var * (1.0 + cu2))).clamp(0.0, 1.0);
@@ -1163,7 +1192,7 @@ mod tests {
         let mu = vals.iter().sum::<f64>() / vals.len() as f64;
         let var = vals.iter().map(|v| (v - mu) * (v - mu)).sum::<f64>() / vals.len() as f64;
         let cu2 = 1.0 / f64::from(looks);
-        if mu <= 1e-12 || var <= 1e-24 {
+        if mu <= 0.0 || var == 0.0 {
             (if mu > 0.0 || z <= 0.0 { mu } else { z }) as f32
         } else {
             let k = ((var - mu * mu * cu2) / (var * (1.0 + cu2))).clamp(0.0, 1.0);

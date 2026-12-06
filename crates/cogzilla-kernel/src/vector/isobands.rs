@@ -1,14 +1,12 @@
 //! Pure-Rust saddle-consistent filled marching-squares isobands (`march_isobands`, #788).
 //!
-//! Uses the exact same `perturb_exact`, `interp_edge`, and bilinear center saddle decider
-//! (`0.25 * (tl + tr + br + bl) >= z`) as [`super::contours::march_contours`] so filled bands
-//! `[z_k, z_{k+1})` tile the valid domain with zero gaps and zero overlaps, and align
-//! identically with overlaid contour isolines.
+//! Shares contour interpolation and the bilinear asymptotic decider with
+//! [`super::contours::march_contours`]. Threshold ties belong to the upper band.
 
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 
-use super::contours::{CellEdge, ContourGrid, EdgeAxis, EdgeKey, interp_edge, perturb_exact};
+use super::contours::{CellEdge, ContourGrid, EdgeAxis, EdgeKey, interp_edge, level_segments};
 use super::mvt::shoelace_2x_f64;
 
 /// Extracted filled polygon bands for interval `[min_elevation, max_elevation)`.
@@ -95,9 +93,6 @@ pub fn march_isobands(
         if !lo.is_finite() || !hi.is_finite() || lo >= hi {
             continue;
         }
-        let eps_lo = 1e-9 * lo.abs().max(1.0);
-        let eps_hi = 1e-9 * hi.abs().max(1.0);
-
         let mut segs: Vec<DirSeg> = Vec::new();
         let mut out_adj: HashMap<TopoVertex, Vec<usize>> = HashMap::new();
 
@@ -176,6 +171,11 @@ pub fn march_isobands(
                     [c as f64, (r + 1) as f64],
                 ),
             };
+            for (value, point, g) in [(v0, p0, g0), (v1, p1, g1)] {
+                if value == z {
+                    return (TopoVertex::Corner { row: g[1] as u32, col: g[0] as u32 }, point, g);
+                }
+            }
             let p = interp_edge(p0, v0, p1, v1, z);
             let g = interp_edge(g0, v0, g1, v1, z);
             (
@@ -197,79 +197,44 @@ pub fn march_isobands(
                 if !cell_valid[r * cell_cols + c] {
                     continue;
                 }
-                let raw_tl = row0[c];
-                let raw_tr = row0[c + 1];
-                let raw_br = row1[c + 1];
-                let raw_bl = row1[c];
+                let tl = row0[c];
+                let tr = row0[c + 1];
+                let br = row1[c + 1];
+                let bl = row1[c];
 
-                // Exact same perturb_exact + > z classification as march_contours.
-                let tl_lo = perturb_exact(raw_tl, lo, eps_lo);
-                let tr_lo = perturb_exact(raw_tr, lo, eps_lo);
-                let br_lo = perturb_exact(raw_br, lo, eps_lo);
-                let bl_lo = perturb_exact(raw_bl, lo, eps_lo);
+                let corners = [tl, tr, br, bl];
+                let above_lo = corners.map(|v| v >= lo);
+                let above_hi = corners.map(|v| v >= hi);
 
-                let tl_hi = perturb_exact(raw_tl, hi, eps_hi);
-                let tr_hi = perturb_exact(raw_tr, hi, eps_hi);
-                let br_hi = perturb_exact(raw_br, hi, eps_hi);
-                let bl_hi = perturb_exact(raw_bl, hi, eps_hi);
-
-                let a_tl = tl_lo > lo;
-                let a_tr = tr_lo > lo;
-                let a_br = br_lo > lo;
-                let a_bl = bl_lo > lo;
-
-                let b_tl = a_tl && tl_hi > hi;
-                let b_tr = a_tr && tr_hi > hi;
-                let b_br = a_br && br_hi > hi;
-                let b_bl = a_bl && bl_hi > hi;
-
-                let s_tl = u8::from(a_tl) + u8::from(b_tl);
-                let s_tr = u8::from(a_tr) + u8::from(b_tr);
-                let s_br = u8::from(a_br) + u8::from(b_br);
-                let s_bl = u8::from(a_bl) + u8::from(b_bl);
-
-                // All 4 corners strictly below lo or all 4 strictly above hi -> empty in this cell.
-                if (s_tl == 0 && s_tr == 0 && s_br == 0 && s_bl == 0)
-                    || (s_tl == 2 && s_tr == 2 && s_br == 2 && s_bl == 2)
-                {
+                let states = std::array::from_fn(|i| u8::from(above_lo[i]) + u8::from(above_hi[i]));
+                let [s_tl, s_tr, s_br, s_bl] = states;
+                // All 4 corners strictly below lo or all 4 at or above hi -> empty in this cell.
+                if states == [0; 4] || states == [2; 4] {
                     continue;
                 }
 
-                // 1. Emit internal `lo` isoline segments keeping `> lo` on RIGHT (CW in Y-down).
-                let mask_lo =
-                    (u8::from(a_tl) << 3) | (u8::from(a_tr) << 2) | (u8::from(a_br) << 1) | u8::from(a_bl);
-                emit_level_segs(
-                    mask_lo,
-                    [tl_lo, tr_lo, br_lo, bl_lo],
-                    lo,
-                    false,
-                    |side| match side {
-                        CellEdge::Top => edge_pt(side, c, r, lo, ThresholdKind::Lo, tl_lo, tr_lo),
-                        CellEdge::Right => edge_pt(side, c, r, lo, ThresholdKind::Lo, tr_lo, br_lo),
-                        CellEdge::Bottom => edge_pt(side, c, r, lo, ThresholdKind::Lo, bl_lo, br_lo),
-                        CellEdge::Left => edge_pt(side, c, r, lo, ThresholdKind::Lo, tl_lo, bl_lo),
-                    },
-                    &mut push_seg,
-                );
+                // Orient the lower and upper isolines in opposite directions to bound [lo, hi).
+                for (z, kind, above) in [(lo, ThresholdKind::Lo, above_lo), (hi, ThresholdKind::Hi, above_hi)] {
+                    let [tl_bit, tr_bit, br_bit, bl_bit] = above.map(u8::from);
+                    let mask = (tl_bit << 3) | (tr_bit << 2) | (br_bit << 1) | bl_bit;
+                    let point = |side| {
+                        let (v0, v1) = match side {
+                            CellEdge::Top => (tl, tr),
+                            CellEdge::Right => (tr, br),
+                            CellEdge::Bottom => (bl, br),
+                            CellEdge::Left => (tl, bl),
+                        };
+                        edge_pt(side, c, r, z, kind, v0, v1)
+                    };
+                    level_segments(mask, corners, z, |a, b| {
+                        let (from, to) = if kind == ThresholdKind::Lo { (a, b) } else { (b, a) };
+                        let (u, pu, gu) = point(from);
+                        let (v, pv, gv) = point(to);
+                        push_seg(u, v, pu, pv, gu, gv);
+                    });
+                }
 
-                // 2. Emit internal `hi` isoline segments keeping `<= hi` on RIGHT (reversed `> hi`).
-                let mask_hi =
-                    (u8::from(b_tl) << 3) | (u8::from(b_tr) << 2) | (u8::from(b_br) << 1) | u8::from(b_bl);
-                emit_level_segs(
-                    mask_hi,
-                    [tl_hi, tr_hi, br_hi, bl_hi],
-                    hi,
-                    true,
-                    |side| match side {
-                        CellEdge::Top => edge_pt(side, c, r, hi, ThresholdKind::Hi, tl_hi, tr_hi),
-                        CellEdge::Right => edge_pt(side, c, r, hi, ThresholdKind::Hi, tr_hi, br_hi),
-                        CellEdge::Bottom => edge_pt(side, c, r, hi, ThresholdKind::Hi, bl_hi, br_hi),
-                        CellEdge::Left => edge_pt(side, c, r, hi, ThresholdKind::Hi, tl_hi, bl_hi),
-                    },
-                    &mut push_seg,
-                );
-
-                // 3. Emit cell-perimeter segments ONLY on domain or nodata boundaries
+                // Emit cell-perimeter segments ONLY on domain or nodata boundaries
                 // (shared interior edges between valid cells cancel identically!).
                 let boundary_sides = [
                     (
@@ -279,8 +244,7 @@ pub fn march_isobands(
                         (c + 1, r),
                         s_tl,
                         s_tr,
-                        (tl_lo, tr_lo),
-                        (tl_hi, tr_hi),
+                        (tl, tr),
                     ),
                     (
                         CellEdge::Right,
@@ -289,8 +253,7 @@ pub fn march_isobands(
                         (c + 1, r + 1),
                         s_tr,
                         s_br,
-                        (tr_lo, br_lo),
-                        (tr_hi, br_hi),
+                        (tr, br),
                     ),
                     (
                         CellEdge::Bottom,
@@ -299,8 +262,7 @@ pub fn march_isobands(
                         (c, r + 1),
                         s_br,
                         s_bl,
-                        (bl_lo, br_lo),
-                        (bl_hi, br_hi),
+                        (bl, br),
                     ),
                     (
                         CellEdge::Left,
@@ -309,12 +271,11 @@ pub fn march_isobands(
                         (c, r),
                         s_bl,
                         s_tl,
-                        (tl_lo, bl_lo),
-                        (tl_hi, bl_hi),
+                        (tl, bl),
                     ),
                 ];
 
-                for (side, is_border, (c0, r0), (c1, r1), s0, s1, (lo0, lo1), (hi0, hi1)) in
+                for (side, is_border, (c0, r0), (c1, r1), s0, s1, (v0, v1)) in
                     boundary_sides
                 {
                     if !is_border || (s0 == 0 && s1 == 0) || (s0 == 2 && s1 == 2) {
@@ -337,29 +298,29 @@ pub fn march_isobands(
                     match (s0, s1) {
                         (1, 1) => push_seg(k0, k1, p0, p1, g0, g1),
                         (0, 1) => {
-                            let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, lo0, lo1);
+                            let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, v0, v1);
                             push_seg(el, k1, pl, p1, gl, g1);
                         }
                         (1, 0) => {
-                            let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, lo0, lo1);
+                            let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, v0, v1);
                             push_seg(k0, el, p0, pl, g0, gl);
                         }
                         (1, 2) => {
-                            let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, hi0, hi1);
+                            let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, v0, v1);
                             push_seg(k0, eh, p0, ph, g0, gh);
                         }
                         (2, 1) => {
-                            let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, hi0, hi1);
+                            let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, v0, v1);
                             push_seg(eh, k1, ph, p1, gh, g1);
                         }
                         (0, 2) => {
-                            let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, lo0, lo1);
-                            let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, hi0, hi1);
+                            let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, v0, v1);
+                            let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, v0, v1);
                             push_seg(el, eh, pl, ph, gl, gh);
                         }
                         (2, 0) => {
-                            let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, hi0, hi1);
-                            let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, lo0, lo1);
+                            let (eh, ph, gh) = edge_pt(side, c, r, hi, ThresholdKind::Hi, v0, v1);
+                            let (el, pl, gl) = edge_pt(side, c, r, lo, ThresholdKind::Lo, v0, v1);
                             push_seg(eh, el, ph, pl, gh, gl);
                         }
                         _ => {}
@@ -384,64 +345,6 @@ pub fn march_isobands(
     }
 
     Ok(out)
-}
-
-fn emit_level_segs(
-    mask: u8,
-    corners: [f64; 4],
-    z: f64,
-    reverse: bool,
-    edge_pt: impl Fn(CellEdge) -> (TopoVertex, [f64; 2], [f64; 2]),
-    push_seg: &mut impl FnMut(TopoVertex, TopoVertex, [f64; 2], [f64; 2], [f64; 2], [f64; 2]),
-) {
-    let [tl, tr, br, bl] = corners;
-    if mask == 0 || mask == 15 {
-        return;
-    }
-    let mut emit = |ea: CellEdge, eb: CellEdge| {
-        let (ka, pa, ga) = edge_pt(ea);
-        let (kb, pb, gb) = edge_pt(eb);
-        if reverse {
-            push_seg(kb, ka, pb, pa, gb, ga);
-        } else {
-            push_seg(ka, kb, pa, pb, ga, gb);
-        }
-    };
-    match mask {
-        1 => emit(CellEdge::Left, CellEdge::Bottom),
-        14 => emit(CellEdge::Bottom, CellEdge::Left),
-        2 => emit(CellEdge::Bottom, CellEdge::Right),
-        13 => emit(CellEdge::Right, CellEdge::Bottom),
-        3 => emit(CellEdge::Left, CellEdge::Right),
-        12 => emit(CellEdge::Right, CellEdge::Left),
-        4 => emit(CellEdge::Right, CellEdge::Top),
-        11 => emit(CellEdge::Top, CellEdge::Right),
-        6 => emit(CellEdge::Bottom, CellEdge::Top),
-        9 => emit(CellEdge::Top, CellEdge::Bottom),
-        7 => emit(CellEdge::Left, CellEdge::Top),
-        8 => emit(CellEdge::Top, CellEdge::Left),
-        5 => {
-            let center = 0.25 * (tl + tr + br + bl);
-            if center >= z {
-                emit(CellEdge::Left, CellEdge::Top);
-                emit(CellEdge::Right, CellEdge::Bottom);
-            } else {
-                emit(CellEdge::Right, CellEdge::Top);
-                emit(CellEdge::Left, CellEdge::Bottom);
-            }
-        }
-        10 => {
-            let center = 0.25 * (tl + tr + br + bl);
-            if center >= z {
-                emit(CellEdge::Top, CellEdge::Right);
-                emit(CellEdge::Bottom, CellEdge::Left);
-            } else {
-                emit(CellEdge::Top, CellEdge::Left);
-                emit(CellEdge::Bottom, CellEdge::Right);
-            }
-        }
-        _ => {}
-    }
 }
 
 type ClosedRingWithArea = (Vec<[f64; 2]>, f64);
@@ -625,6 +528,15 @@ pub(crate) fn nest_rings(rings: Vec<(Vec<[f64; 2]>, f64)>) -> Vec<Vec<Vec<[f64; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plateau_belongs_to_the_band_starting_at_its_value() {
+        let cell = ContourGrid::from_vertex_corners([0.0, 0.0, 1.0, 1.0], 2, 2, vec![1.0; 4]).unwrap();
+        let bands = march_isobands(&cell, &[0.0, 1.0, 2.0], 0).unwrap();
+        assert_eq!(bands.len(), 1);
+        assert_eq!((bands[0].min_elevation, bands[0].max_elevation), (1.0, 2.0));
+        assert_eq!(shoelace_2x_f64(&bands[0].polygons[0][0]).abs(), 2.0);
+    }
 
     #[test]
     fn analytical_gaussian_hill_isobands_conserve_domain_area_and_nest_donuts() {
