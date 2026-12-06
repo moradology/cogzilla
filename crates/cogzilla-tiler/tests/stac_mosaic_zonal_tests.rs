@@ -17,10 +17,9 @@ use cogzilla_catalog::{
 };
 use cogzilla_io::MemoryByteStore;
 use cogzilla_tiler::zones::{ZoneFeature, ZoneGeometry};
-use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::SampleType;
 use cogzilla_tiler::{
     AssetSpec, ContourExtractSpec, DatasetReader, DatasetStatsOpts, EpochFootprintMode,
     MosaicDiffReader, MosaicQuery, MosaicReader, MosaicWindowSpec, PointOpts, ReadOpts, RenderPlan,
@@ -33,29 +32,7 @@ use cogzilla_zonal::{BurnMode, PolygonMask, StatsOptions};
 
 /// Synthesize a constant-value N-band `w x h` Float32 GeoTIFF in WGS84.
 fn make_const_cog_bytes(w: u32, h: u32, bounds: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
-    let pixels = (w * h) as usize;
-    let mut raw = Vec::with_capacity(band_vals.len() * pixels * 4);
-    for &v in band_vals {
-        for _ in 0..pixels {
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        cogzilla_tiff::geotiff::GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox: bounds,
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    GeoTiffBuilder::new(w, h).bounds(bounds).build_f32_const(band_vals)
 }
 
 /// Synthesize a 1-band `w x h` Float32 GeoTIFF with left half = `left_val` and right half = `right_val`.
@@ -66,29 +43,9 @@ fn make_split_cog_bytes(
     left_val: f32,
     right_val: f32,
 ) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((w * h) as usize * 4);
-    for _y in 0..h {
-        for x in 0..w {
-            let v = if x < w / 2 { left_val } else { right_val };
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        cogzilla_tiff::geotiff::GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox: bounds,
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    GeoTiffBuilder::new(w, h)
+        .bounds(bounds)
+        .build_f32_fn(1, |_, x, _| if x < w / 2 { left_val } else { right_val })
 }
 
 /// Insert a real consolidated 2D Zarr v2 store filled with `value` over `bounds` in WGS84.

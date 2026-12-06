@@ -12,10 +12,10 @@ use cogzilla_catalog::{
     CatalogError, CatalogQuery, CatalogScene, InMemoryCatalog, SceneCatalog, SceneEntry,
 };
 use cogzilla_io::{MemoryByteStore, OpenedCog};
-use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat};
 use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
-use cogzilla_raster::{Affine2D, SampleType};
+use cogzilla_raster::Affine2D;
 use cogzilla_tiff::Compression;
 use cogzilla_tiler::{
     AssetSpec, CogReader, DatasetReader, MosaicDiffReader, MosaicQuery, MosaicReader,
@@ -53,89 +53,22 @@ fn make_aligned_jpeg_cog(tile: TileCoord, uri: &str, payload: &[u8]) -> (MemoryB
 
 fn make_3band_3857_cog(tile: TileCoord) -> Vec<u8> {
     let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-    let w = 64u32;
-    let h = 64u32;
-    let pixels = (w * h) as usize;
-    let mut raw = Vec::with_capacity(3 * pixels * 4);
-    for b in 0..3usize {
-        for y in 0..h as usize {
-            for x in 0..w as usize {
-                let v = (b as f32) * 50.0 + (x as f32) * 2.0 + (y as f32) * 1.5 + 10.0;
-                raw.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        cogzilla_tiff::geotiff::GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox: [min_x, min_y, max_x, max_y],
-            epsg: 3857,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    GeoTiffBuilder::new(64, 64)
+        .bounds([min_x, min_y, max_x, max_y])
+        .epsg(3857)
+        .build_f32_fn(3, |b, x, y| (b as f32) * 50.0 + (x as f32) * 2.0 + (y as f32) * 1.5 + 10.0)
 }
 
 fn make_1band_3857_cog(tile: TileCoord, offset: f32) -> Vec<u8> {
     let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
-    let w = 64u32;
-    let h = 64u32;
-    let pixels = (w * h) as usize;
-    let mut raw = Vec::with_capacity(pixels * 4);
-    for y in 0..h as usize {
-        for x in 0..w as usize {
-            let v = offset + (x as f32) * 1.5 + (y as f32) * 2.0;
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        cogzilla_tiff::geotiff::GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox: [min_x, min_y, max_x, max_y],
-            epsg: 3857,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    GeoTiffBuilder::new(64, 64)
+        .bounds([min_x, min_y, max_x, max_y])
+        .epsg(3857)
+        .build_f32_fn(1, |_, x, y| offset + (x as f32) * 1.5 + (y as f32) * 2.0)
 }
 
 fn make_const_wgs84_cog(bounds: [f64; 4], val: f32) -> Vec<u8> {
-    let w = 16u32;
-    let h = 16u32;
-    let mut raw = Vec::with_capacity((w * h) as usize * 4);
-    for _ in 0..(w * h) {
-        raw.extend_from_slice(&val.to_le_bytes());
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        cogzilla_tiff::geotiff::GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox: bounds,
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    GeoTiffBuilder::new(16, 16).bounds(bounds).build_f32_const(&[val])
 }
 
 fn insert_minimal_zarr_v2(store: &MemoryByteStore, prefix: &str) {

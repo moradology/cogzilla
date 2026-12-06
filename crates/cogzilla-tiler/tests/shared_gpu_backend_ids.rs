@@ -6,10 +6,8 @@ use std::sync::Arc;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::{SampleType, TileCoord};
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-};
+use cogzilla_raster::TileCoord;
+use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiler::{
     CogReader, DatasetReader, RenderPlan, RenderStyle, TilerContext, TilerOutputFormat,
 };
@@ -18,26 +16,9 @@ use cogzilla_tms::GeoBox;
 const URI: &str = "memory://buffer.tif";
 
 fn cog(val: f32) -> Vec<u8> {
-    let (w, h) = (512u32, 512u32);
-    let raw: Vec<u8> = std::iter::repeat_n(val, (w * h) as usize)
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox: [-10.0, 40.0, -9.0, 41.0],
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    GeoTiffBuilder::new(512, 512)
+        .bounds([-10.0, 40.0, -9.0, 41.0])
+        .build_f32_const(&[val])
 }
 
 fn ctx_with(bytes: Vec<u8>) -> TilerContext<MemoryByteStore> {

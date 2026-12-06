@@ -19,10 +19,6 @@ use std::sync::Arc;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat};
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-};
 use cogzilla_tiler::{
     CogReader, DatasetReader, DatasetStatsOpts, MultiCogReader, PointOpts, ReadOpts, RenderPlan,
     RenderStyle, TilerContext, TilerError, TilerOutputFormat,
@@ -54,59 +50,20 @@ fn stat_count_to_f64(c: StatCount) -> f64 {
 /// Synthesize a multi-band `w x h` Float32 GeoTIFF in WGS84 (`EPSG:4326`) with
 /// smooth finite gradient values so `min <= mean <= max` is non-trivial.
 fn make_gradient_wgs84_cog(w: u32, h: u32, bounds: [f64; 4], band_offsets: &[f32]) -> Vec<u8> {
-    let pixels = (w * h) as usize;
-    let mut raw = Vec::with_capacity(band_offsets.len() * pixels * 4);
-    for &base in band_offsets {
-        for y in 0..h {
-            for x in 0..w {
-                let v = base + (x as f32) * 1.5 + (y as f32) * 2.0 + 1.0;
-                raw.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox: bounds,
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+        .bounds(bounds)
+        .build_f32_fn(band_offsets.len(), |b, x, y| {
+            band_offsets[b] + (x as f32) * 1.5 + (y as f32) * 2.0 + 1.0
+        })
 }
 
 /// Build an in-memory single-band Float32 GeoTIFF filled with a constant value for exact
 /// cross-reader numerical agreement checks.
 #[cfg(all(feature = "zarr", feature = "stac", feature = "mosaic"))]
 fn make_constant_wgs84_cog(w: u32, h: u32, bounds: [f64; 4], value: f32) -> Vec<u8> {
-    let pixels = (w * h) as usize;
-    let mut raw = Vec::with_capacity(pixels * 4);
-    for _ in 0..pixels {
-        raw.extend_from_slice(&value.to_le_bytes());
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox: bounds,
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    cogzilla_tiff::fixture::GeoTiffBuilder::new(w, h)
+        .bounds(bounds)
+        .build_f32_const(&[value])
 }
 
 /// Populate a tiny consolidated Zarr v2 Float32 grid in `MemoryByteStore`.
