@@ -630,8 +630,7 @@ struct CogParseState {
     nodata: ParsedNodata,
     gdal_metadata_xml: Option<String>,
     color_map: Option<Vec<[u8; 4]>>,
-    base_affine: Option<Affine2D>,
-    base_dims: Option<(u32, u32)>,
+    base_grid: Option<(Affine2D, (u32, u32))>,
     base_gcp_poly: Option<crate::gcp::GcpPoly>,
     is_georeferenced: bool,
     has_geo_transform: bool,
@@ -653,8 +652,7 @@ impl CogParseState {
             nodata: ParsedNodata::Absent,
             gdal_metadata_xml: None,
             color_map: None,
-            base_affine: None,
-            base_dims: None,
+            base_grid: None,
             base_gcp_poly: None,
             is_georeferenced: true,
             has_geo_transform: true,
@@ -1378,13 +1376,11 @@ fn extract_ifd_georef(
                 None,
             )
         };
-        state.base_affine = Some(aff);
-        state.base_dims = Some((width, height));
+        state.base_grid = Some((aff, (width, height)));
         state.base_gcp_poly = poly.clone();
         (aff, poly.map(Box::new))
     } else {
-        let base = state.base_affine.ok_or(TiffError::MissingGeoTransform)?;
-        let (bw, bh) = state.base_dims.ok_or(TiffError::MissingGeoTransform)?;
+        let (base, (bw, bh)) = state.base_grid.ok_or(TiffError::MissingGeoTransform)?;
         let scale_x = (bw as f64) / (width as f64);
         let scale_y = (bh as f64) / (height as f64);
         let aff = Affine2D {

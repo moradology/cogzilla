@@ -90,11 +90,10 @@ impl PmTilesBuilder {
         let mut max_lon = f64::NEG_INFINITY;
         let mut max_lat = f64::NEG_INFINITY;
 
+        let addressed_tiles = self.tiles.len();
         let mut tile_data = Vec::new();
-        let mut entries: Vec<DirEntry> = Vec::with_capacity(self.tiles.len());
+        let mut entries: Vec<DirEntry> = Vec::with_capacity(addressed_tiles);
         let mut content_map: HashMap<Vec<u8>, (u64, u64)> = HashMap::new();
-        let mut addressed_tiles_count = 0u64;
-        let mut tile_contents_count = 0u64;
 
         let mut previous_id = None;
         for (tile_id, raw_payload, z, x, y) in self.tiles {
@@ -120,18 +119,15 @@ impl PmTilesBuilder {
                     let len = stored.len() as u64;
                     tile_data.extend_from_slice(&stored);
                     content_map.insert(stored, (off, len));
-                    tile_contents_count += 1;
                     (off, len)
                 }
             } else {
                 let off = tile_data.len() as u64;
                 let len = stored.len() as u64;
                 tile_data.extend_from_slice(&stored);
-                tile_contents_count += 1;
                 (off, len)
             };
 
-            addressed_tiles_count += 1;
             if let Some(last) = entries.last_mut()
                 && last.offset == offset
                 && last.length == length
@@ -191,6 +187,11 @@ impl PmTilesBuilder {
         let tile_data_offset = leaf_dirs_offset + leaf_dirs_len;
         let tile_data_len = tile_data.len() as u64;
 
+        let tile_contents = if self.deduplicate {
+            content_map.len()
+        } else {
+            addressed_tiles
+        };
         let header = PmTilesHeader {
             root_dir_offset,
             root_dir_bytes,
@@ -200,9 +201,9 @@ impl PmTilesBuilder {
             leaf_dirs_bytes: leaf_dirs_len,
             tile_data_offset,
             tile_data_bytes: tile_data_len,
-            addressed_tiles_count,
+            addressed_tiles_count: addressed_tiles as u64,
             tile_entries_count,
-            tile_contents_count,
+            tile_contents_count: tile_contents as u64,
             clustered: true,
             internal_compression: self.internal_compression,
             tile_compression: self.tile_compression,
