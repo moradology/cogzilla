@@ -9,7 +9,7 @@ use bytes::Bytes;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::{FlightClaim, StripedFlightOwner, StripedFlights, UnprobedFlightClaim};
 use cogzilla_io::{
-    ConditionalBytes, EntryBudget, FlightLockGuard, FlightLockRegistry, RemoteValidator,
+    ConditionalBytes, EntryBudget, RemoteValidator,
     SingleflightLruCache, StampedMapEvictTarget, SyncMap,
 };
 use cogzilla_zarr::{
@@ -118,10 +118,9 @@ struct ZarrGeoEntry {
 /// and 2D curvilinear 16x16-patch BVH spatial indexes, #820) keyed by `(group_path, variable)`.
 pub struct ZarrGeoCache {
     map: SyncMap<(String, String), ZarrGeoEntry>,
-    inflight: FlightLockRegistry<(String, String)>,
+    epoch_guard: crate::epoch_guard::EpochGuard<(String, String)>,
     /// Per-store-validator cache of discovered [`MultiscalePyramid`] keyed by `variable.unwrap_or("")` (#956).
     multiscales: SyncMap<String, Option<Arc<MultiscalePyramid>>>,
-    clear_epoch: std::sync::RwLock<u64>,
     budget: EntryBudget,
 }
 
@@ -147,16 +146,15 @@ impl ZarrGeoCache {
     pub(crate) fn with_capacity(max_entries: usize) -> Self {
         Self {
             map: SyncMap::new(),
-            inflight: FlightLockRegistry::new(),
+            epoch_guard: crate::epoch_guard::EpochGuard::new(),
             multiscales: SyncMap::new(),
-            clear_epoch: std::sync::RwLock::new(0),
             budget: EntryBudget::new(max_entries.max(1) as u64),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn inflight_len(&self) -> usize {
-        self.inflight.len()
+        self.epoch_guard.inflight_len()
     }
 
     pub fn len(&self) -> usize {
@@ -168,20 +166,18 @@ impl ZarrGeoCache {
     }
 
     pub(crate) fn clear_epoch(&self) -> u64 {
-        *self.clear_epoch.read().unwrap_or_else(|e| e.into_inner())
+        self.epoch_guard.epoch()
     }
 
     pub fn clear(&self) {
-        let mut epoch = self.clear_epoch.write().unwrap_or_else(|e| e.into_inner());
-        *epoch = epoch.wrapping_add(1);
-        self.map.clear();
-        self.inflight.clear();
-        self.multiscales.clear();
+        self.epoch_guard.clear_with(|| {
+            self.map.clear();
+            self.multiscales.clear();
+        });
     }
 
-    fn enroll_with_epoch(&self, key: (String, String)) -> (u64, FlightLockGuard<'_, (String, String)>) {
-        let epoch = self.clear_epoch.read().unwrap_or_else(|e| e.into_inner());
-        (*epoch, self.inflight.enroll(key))
+    fn enroll_with_epoch(&self, key: (String, String)) -> (u64, cogzilla_io::FlightLockGuard<'_, (String, String)>) {
+        self.epoch_guard.enroll(key)
     }
 
     pub(crate) fn get(&self, key: &(String, String)) -> Option<Arc<ZarrGeo>> {
@@ -192,14 +188,12 @@ impl ZarrGeoCache {
     }
 
     pub(crate) fn insert_if_epoch(&self, expected_epoch: u64, key: (String, String), value: Arc<ZarrGeo>) -> bool {
-        let stamp = {
-            let epoch = self.clear_epoch.read().unwrap_or_else(|e| e.into_inner());
-            if *epoch != expected_epoch {
-                return false;
-            }
+        let Some(stamp) = self.epoch_guard.publish_if_epoch(expected_epoch, || {
             let stamp = self.budget.touch();
             self.map.insert(key, ZarrGeoEntry { value, last_used: AtomicU64::new(stamp) });
             stamp
+        }) else {
+            return false;
         };
         let target = StampedMapEvictTarget::count_bounded(&self.map, |e| &e.last_used);
         self.budget
@@ -208,10 +202,11 @@ impl ZarrGeoCache {
     }
 
     pub(crate) fn insert_multiscale_if_epoch(&self, expected_epoch: u64, var_key: String, value: Option<Arc<MultiscalePyramid>>) {
-        let epoch = self.clear_epoch.write().unwrap_or_else(|e| e.into_inner());
-        if *epoch == expected_epoch && self.multiscales.len() < MAX_ZARR_GEO_CACHE_ENTRIES {
-            self.multiscales.insert(var_key, value);
-        }
+        self.epoch_guard.publish_exclusive_if_epoch(expected_epoch, || {
+            if self.multiscales.len() < MAX_ZARR_GEO_CACHE_ENTRIES {
+                self.multiscales.insert(var_key, value);
+            }
+        });
     }
 
     #[cfg(test)]
@@ -564,26 +559,14 @@ impl ZarrRefCache {
     }
 }
 
-pub(crate) struct HierarchyFlightGuard<'a> {
-    epoch: u64,
-    _guard: FlightLockGuard<'a, String>,
-}
-
-impl HierarchyFlightGuard<'_> {
-    #[inline(always)]
-    pub(crate) fn epoch(&self) -> u64 {
-        self.epoch
-    }
-}
+pub(crate) type HierarchyFlightGuard<'a> = crate::epoch_guard::EpochFlight<'a, String>;
 
 /// `EntryBudget`/`EvictTarget`-bounded + singleflight-deduplicated Zarr hierarchy cache.
 pub struct ZarrHierarchyCache {
     map: SyncMap<String, CachedZarrStore>,
-    inflight: FlightLockRegistry<String>,
-    clear_epoch: AtomicU64,
-    /// Serializes miss-path epoch-checked publication (read lock) against `clear()` (write lock)
-    /// without touching the warm hit path (#1663).
-    publish_lock: std::sync::RwLock<()>,
+    /// Serializes miss-path epoch-checked publication against `clear()` without touching the
+    /// warm hit path (#1663).
+    epoch_guard: crate::epoch_guard::EpochGuard<String>,
     budget: EntryBudget,
 }
 
@@ -605,9 +588,7 @@ impl ZarrHierarchyCache {
     pub fn new() -> Self {
         Self {
             map: SyncMap::new(),
-            inflight: FlightLockRegistry::new(),
-            clear_epoch: AtomicU64::new(0),
-            publish_lock: std::sync::RwLock::new(()),
+            epoch_guard: crate::epoch_guard::EpochGuard::new(),
             budget: EntryBudget::new(crate::block_store::DEFAULT_MAX_OPEN_URIS as u64),
         }
     }
@@ -624,19 +605,16 @@ impl ZarrHierarchyCache {
 
     #[inline(always)]
     pub fn inflight_len(&self) -> usize {
-        self.inflight.len()
+        self.epoch_guard.inflight_len()
     }
 
     #[inline(always)]
     pub(crate) fn clear_epoch(&self) -> u64 {
-        self.clear_epoch.load(Ordering::Acquire)
+        self.epoch_guard.epoch()
     }
 
     pub fn clear(&self) {
-        let _guard = self.publish_lock.write().unwrap_or_else(|e| e.into_inner());
-        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
-        self.map.clear();
-        self.inflight.clear();
+        self.epoch_guard.clear_with(|| self.map.clear());
     }
 
     /// Remove a single cached hierarchy entry by store URL without flushing unrelated stores (#1686).
@@ -658,32 +636,13 @@ impl ZarrHierarchyCache {
         entry: CachedZarrStore,
         max_entries: usize,
     ) -> bool {
-        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-        if self.clear_epoch.load(Ordering::Acquire) != expected_epoch {
-            return false;
-        }
-        self.insert_and_evict(key, entry, max_entries);
-        true
-    }
-
-    fn enroll_with_epoch(&self, key: String) -> (u64, FlightLockGuard<'_, String>) {
-        let _guard = self.publish_lock.read().unwrap_or_else(|e| e.into_inner());
-        let epoch = self.clear_epoch.load(Ordering::Acquire);
-        let guard = self.inflight.enroll(key);
-        (epoch, guard)
+        self.epoch_guard
+            .publish_if_epoch(expected_epoch, || self.insert_and_evict(key, entry, max_entries))
+            .is_some()
     }
 
     pub(crate) async fn lock_inflight(&self, url: &str) -> HierarchyFlightGuard<'_> {
-        loop {
-            let (epoch, mut guard) = self.enroll_with_epoch(url.to_string());
-            guard.acquire().await;
-            if self.clear_epoch() == epoch {
-                return HierarchyFlightGuard {
-                    epoch,
-                    _guard: guard,
-                };
-            }
-        }
+        self.epoch_guard.lock_inflight(&url.to_string()).await
     }
 
     pub(crate) fn commit_revalidated_refs<R>(

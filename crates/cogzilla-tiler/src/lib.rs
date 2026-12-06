@@ -145,6 +145,8 @@ pub(crate) mod buffer;
 pub(crate) mod cog_reader;
 pub(crate) mod context;
 pub(crate) mod engine_stats;
+#[cfg(any(feature = "zarr", feature = "pmtiles"))]
+pub(crate) mod epoch_guard;
 pub(crate) mod error;
 pub(crate) mod exact_f64;
 #[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]

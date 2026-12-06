@@ -177,7 +177,6 @@ struct CachedValidatedEntry<V> {
     validator: Option<CacheValidator>,
     #[cfg(not(target_arch = "wasm32"))]
     insert_id: u64,
-    stamp: AtomicU64,
 }
 
 /// Bounded concurrent LRU cache of parsed catalog/STAC documents and their freshness validators.
@@ -187,17 +186,15 @@ struct CachedValidatedEntry<V> {
 /// capacity evict only the least-recently-used entry.
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 pub struct BoundedValidatedCache<V, const DEFAULT_CAP: usize> {
-    map: SyncMap<String, CachedValidatedEntry<V>>,
-    clock: AtomicU64,
-    cap: usize,
+    lru: BoundedLruMap<String, CachedValidatedEntry<V>>,
 }
 
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 impl<V, const DEFAULT_CAP: usize> std::fmt::Debug for BoundedValidatedCache<V, DEFAULT_CAP> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BoundedValidatedCache")
-            .field("len", &self.map.len())
-            .field("cap", &self.cap)
+            .field("len", &self.lru.len())
+            .field("cap", &self.lru.cap)
             .finish()
     }
 }
@@ -213,19 +210,13 @@ impl<V, const DEFAULT_CAP: usize> Default for BoundedValidatedCache<V, DEFAULT_C
 impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
     pub fn new(cap: usize) -> Self {
         Self {
-            map: SyncMap::new(),
-            clock: AtomicU64::new(0),
-            cap: cap.max(1),
+            lru: BoundedLruMap::new(cap),
         }
     }
 
     #[inline]
     pub fn get(&self, key: &str) -> Option<Arc<V>> {
-        self.map.with_value(key, |entry| {
-            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.stamp.fetch_max(ts, Ordering::Relaxed);
-            Arc::clone(&entry.value)
-        })
+        self.lru.get_with(key, |entry| Arc::clone(&entry.value))
     }
 
     #[inline]
@@ -245,31 +236,17 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
         mut is_fresh: impl FnMut(&CacheValidator) -> bool,
     ) -> Option<Arc<V>> {
         for _ in 0..4 {
-            let (value, validator, insert_id) = self.map.with_value(key, |e| {
-                let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-                e.stamp.fetch_max(ts, Ordering::Relaxed);
+            let (value, validator, insert_id) = self.lru.get_with(key, |e| {
                 (Arc::clone(&e.value), e.validator.clone(), e.insert_id)
             })?;
             if validator.as_ref().is_some_and(&mut is_fresh) {
                 return Some(value);
             }
-            if self.map.remove_if(key, |_, e| e.insert_id == insert_id).is_some() {
+            if self.lru.remove_if(key, |e| e.insert_id == insert_id) {
                 return None;
             }
         }
         None
-    }
-
-    fn evict_if_full(&self, incoming_key: &str) {
-        while self.map.len() >= self.cap && !self.map.contains_key(incoming_key) {
-            let Some(oldest) = self
-                .map
-                .find_min_by_key(|v| v.stamp.load(Ordering::Relaxed))
-            else {
-                break;
-            };
-            self.map.remove(&oldest);
-        }
     }
 
     fn insert_entry(
@@ -278,19 +255,13 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
         value: Arc<V>,
         #[cfg(not(target_arch = "wasm32"))] validator: Option<CacheValidator>,
     ) {
-        self.evict_if_full(&key);
-        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        self.map.insert(
-            key,
-            CachedValidatedEntry {
-                value,
-                #[cfg(not(target_arch = "wasm32"))]
-                validator,
-                #[cfg(not(target_arch = "wasm32"))]
-                insert_id: ts,
-                stamp: AtomicU64::new(ts),
-            },
-        );
+        self.lru.insert_with(key, |_ts| CachedValidatedEntry {
+            value,
+            #[cfg(not(target_arch = "wasm32"))]
+            validator,
+            #[cfg(not(target_arch = "wasm32"))]
+            insert_id: _ts,
+        });
     }
 
     pub fn insert(&self, key: String, value: Arc<V>) {
@@ -311,32 +282,32 @@ impl<V, const DEFAULT_CAP: usize> BoundedValidatedCache<V, DEFAULT_CAP> {
     }
 
     pub fn remove(&self, key: &str) -> Option<Arc<V>> {
-        self.map.remove(key).map(|(_, entry)| entry.value)
+        self.lru.remove(key).map(|entry| entry.value)
     }
 
     pub fn clear(&self) {
-        self.map.clear();
+        self.lru.clear();
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.lru.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.lru.len() == 0
     }
 
     #[inline]
     pub fn contains_key(&self, key: &str) -> bool {
-        self.map.contains_key(key)
+        self.lru.contains_key(key)
     }
 
     #[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) fn has_validator(&self, key: &str) -> bool {
-        self.map
-            .with_value(key, |entry| entry.validator.is_some())
+        self.lru
+            .get_with(key, |entry| entry.validator.is_some())
             .unwrap_or(false)
     }
 }
@@ -348,16 +319,17 @@ struct BoundedLruEntry<V> {
 
 /// Bounded concurrent LRU map backed by [`SyncMap`].
 ///
-/// Hot-path lookups update per-entry recency via an atomic relaxed store (no write lock on
+/// Hot-path lookups update per-entry recency via an atomic relaxed `fetch_max` (no write lock on
 /// `DashMap`), and inserts at capacity evict only the least-recently-used entry. `get` returns
-/// a clone of the stored value, so store `Arc<T>` for shared heavyweight values.
+/// a clone of the stored value, so store `Arc<T>` for shared heavyweight values. This is the
+/// single LRU core also used by [`BoundedValidatedCache`].
 pub(crate) struct BoundedLruMap<K: Eq + Hash, V> {
     map: SyncMap<K, BoundedLruEntry<V>>,
     clock: AtomicU64,
     cap: usize,
 }
 
-impl<K: Eq + Hash + Clone, V: Clone> BoundedLruMap<K, V> {
+impl<K: Eq + Hash + Clone, V> BoundedLruMap<K, V> {
     pub(crate) fn new(cap: usize) -> Self {
         Self {
             map: SyncMap::new(),
@@ -367,19 +339,40 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedLruMap<K, V> {
     }
 
     #[inline]
-    pub(crate) fn get<Q>(&self, key: &Q) -> Option<V>
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Looks up `key`, bumps its recency, and maps the entry value through `f`.
+    #[inline]
+    pub(crate) fn get_with<Q, R>(&self, key: &Q, f: impl FnOnce(&V) -> R) -> Option<R>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
         self.map.with_value(key, |entry| {
-            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.stamp.store(ts, Ordering::Relaxed);
-            entry.value.clone()
+            entry.stamp.fetch_max(self.tick(), Ordering::Relaxed);
+            f(&entry.value)
         })
     }
 
+    #[inline]
+    pub(crate) fn get<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+        V: Clone,
+    {
+        self.get_with(key, V::clone)
+    }
+
     pub(crate) fn insert(&self, key: K, value: V) {
+        self.insert_with(key, |_| value);
+    }
+
+    /// Inserts the value built from the entry's insertion timestamp (unique per insert),
+    /// evicting least-recently-used entries first while at capacity and `key` is absent.
+    pub(crate) fn insert_with(&self, key: K, make: impl FnOnce(u64) -> V) {
         while self.map.len() >= self.cap && !self.map.contains_key(&key) {
             let Some(oldest) = self
                 .map
@@ -389,14 +382,27 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedLruMap<K, V> {
             };
             self.map.remove(&oldest);
         }
-        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
+        let ts = self.tick();
         self.map.insert(
             key,
             BoundedLruEntry {
-                value,
+                value: make(ts),
                 stamp: AtomicU64::new(ts),
             },
         );
+    }
+
+    /// Removes `key` only if `pred` holds for the current entry value; returns whether removed.
+    #[cfg(all(
+        any(feature = "stac", feature = "mosaic"),
+        not(target_arch = "wasm32")
+    ))]
+    fn remove_if<Q>(&self, key: &Q, pred: impl FnOnce(&V) -> bool) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.remove_if(key, |_, e| pred(&e.value)).is_some()
     }
 
     fn remove<Q>(&self, key: &Q) -> Option<V>
@@ -416,7 +422,7 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedLruMap<K, V> {
         self.map.len()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "stac", feature = "mosaic"))]
     pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
