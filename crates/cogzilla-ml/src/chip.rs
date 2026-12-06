@@ -14,7 +14,7 @@ use cogzilla_tiler::geotiff::{
 };
 use cogzilla_tiler::zones::ZoneFeature;
 use cogzilla_tiler::{
-    BurnMerge, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CogStore, CrsModel,
+    BurnMerge, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CrsModel,
     DatasetReader, GeoBox, GeoparquetCatalog, GeoparquetOptions, InMemoryCatalog, MosaicQuery,
     MosaicReader, RasterBuffer, RasterMask, ReadOpts, RenderOptions, SampleType, SceneCatalog,
     SceneEntry, SpeckleAlgorithm, StacReader, TilerContext, ZarrByteStore, ZarrCaches,
@@ -195,11 +195,28 @@ pub async fn preload_labels<S: ByteStore + Clone>(
     Ok(Some(Arc::new((feats, crs, spec.clone()))))
 }
 
+type MosaicCatalogCache = std::sync::Mutex<std::collections::HashMap<String, Arc<dyn SceneCatalog>>>;
+
 /// Evaluate all modalities (concurrently) + optional burned labels for a single [`ManifestPatch`].
 /// Returns `Ok(None)` when valid-pixel fraction falls below `min_valid`.
 pub async fn evaluate_patch<S>(
     ctx: Arc<TilerContext<S>>,
     zarr_caches: Arc<ZarrCaches>,
+    patch: &ManifestPatch,
+    recipe: &DatasetRecipe,
+    loaded_labels: Option<&LoadedLabels>,
+    min_valid: f64,
+) -> Result<Option<EvaluatedPatch>, MlError>
+where
+    S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
+{
+    evaluate_patch_inner(ctx, zarr_caches, None, patch, recipe, loaded_labels, min_valid).await
+}
+
+async fn evaluate_patch_inner<S>(
+    ctx: Arc<TilerContext<S>>,
+    zarr_caches: Arc<ZarrCaches>,
+    mosaic_catalogs: Option<Arc<MosaicCatalogCache>>,
     patch: &ManifestPatch,
     recipe: &DatasetRecipe,
     loaded_labels: Option<&LoadedLabels>,
@@ -219,20 +236,29 @@ where
     let futs = recipe.modalities.iter().map(|m| {
         let ctx_c = ctx.clone();
         let zc = zarr_caches.clone();
+        let mc = mosaic_catalogs.clone();
         let gb = gbox.clone();
         let patch_scenes = patch.scene_ids.clone();
         let patch_ts = patch.timestamp.clone();
         let pid = patch.patch_id.clone();
         let m_cloned = m.clone();
         async move {
-            fetch_modality(ctx_c, zc, &m_cloned, &gb, &patch_scenes, patch_ts.as_deref())
-                .await
-                .map_err(|e| MlError::ModalityFailed {
-                    patch_id: pid,
-                    modality: m_cloned.name.clone(),
-                    uri: m_cloned.uri.clone(),
-                    source: Box::new(e),
-                })
+            fetch_modality(
+                ctx_c,
+                zc,
+                mc.as_deref(),
+                &m_cloned,
+                &gb,
+                &patch_scenes,
+                patch_ts.as_deref(),
+            )
+            .await
+            .map_err(|e| MlError::ModalityFailed {
+                patch_id: pid,
+                modality: m_cloned.name.clone(),
+                uri: m_cloned.uri.clone(),
+                source: Box::new(e),
+            })
         }
     });
     let modalities = try_join_all(futs).await?;
@@ -272,6 +298,7 @@ where
 async fn fetch_modality<S>(
     ctx: Arc<TilerContext<S>>,
     zarr_caches: Arc<ZarrCaches>,
+    mosaic_catalogs: Option<&MosaicCatalogCache>,
     spec: &ModalitySpec,
     gbox: &GeoBox,
     patch_scenes: &[String],
@@ -330,7 +357,8 @@ where
             reader.read(gbox, &build_modality_read_opts(spec, false, false)?).await?
         }
         ModalityKind::Mosaic => {
-            let catalog = open_mosaic_catalog(&ctx.store, spec, gbox, patch_scenes).await?;
+            let catalog =
+                open_mosaic_catalog(&ctx.store, mosaic_catalogs, spec, gbox, patch_scenes).await?;
             let query = MosaicQuery {
                 assets: spec.assets.clone(),
                 ..MosaicQuery::default()
@@ -364,8 +392,9 @@ fn build_modality_read_opts(
     .map_err(|e| MlError::InvalidArgument(e.to_string()))
 }
 
-async fn open_mosaic_catalog<S: ByteStore>(
+async fn open_mosaic_catalog<S: ByteStore + Clone + 'static>(
     store: &S,
+    cache: Option<&MosaicCatalogCache>,
     spec: &ModalitySpec,
     gbox: &GeoBox,
     patch_scenes: &[String],
@@ -389,23 +418,30 @@ async fn open_mosaic_catalog<S: ByteStore>(
         return Ok(Arc::new(InMemoryCatalog::new(entries)));
     }
 
-    if is_geoparquet_catalog_uri(uri) {
-        let catalog = GeoparquetCatalog::open(
-            Arc::new(CogStore::new(16 * 1024 * 1024)),
-            uri,
-            GeoparquetOptions::default(),
-        )
-        .await?;
-        return Ok(catalog);
+    if let Some(cache) = cache
+        && let Ok(guard) = cache.lock()
+        && let Some(cat) = guard.get(uri)
+    {
+        return Ok(Arc::clone(cat));
     }
 
-    let rr = store.get_range(uri, 0, 64 * 1024 * 1024).await?;
-    let raw = String::from_utf8(rr.bytes.to_vec()).map_err(|e| {
-        MlError::InvalidArgument(format!("mosaic catalog {uri:?} is not valid UTF-8: {e}"))
-    })?;
-    let catalog = load_catalog_json_str(&raw).map_err(|e| {
-        MlError::InvalidArgument(format!("failed to parse mosaic catalog {uri:?}: {e}"))
-    })?;
+    let catalog: Arc<dyn SceneCatalog> = if is_geoparquet_catalog_uri(uri) {
+        GeoparquetCatalog::open(Arc::new(store.clone()), uri, GeoparquetOptions::default()).await?
+    } else {
+        let rr = store.get_range(uri, 0, 64 * 1024 * 1024).await?;
+        let raw = String::from_utf8(rr.bytes.to_vec()).map_err(|e| {
+            MlError::InvalidArgument(format!("mosaic catalog {uri:?} is not valid UTF-8: {e}"))
+        })?;
+        load_catalog_json_str(&raw).map_err(|e| {
+            MlError::InvalidArgument(format!("failed to parse mosaic catalog {uri:?}: {e}"))
+        })?
+    };
+
+    if let Some(cache) = cache
+        && let Ok(mut guard) = cache.lock()
+    {
+        return Ok(Arc::clone(guard.entry(uri.to_string()).or_insert(catalog)));
+    }
     Ok(catalog)
 }
 
@@ -853,6 +889,7 @@ fn prepare_resume_state(
 struct ChipRuntime<S: CogBlockStore> {
     ctx: Arc<TilerContext<S>>,
     zarr_caches: Arc<ZarrCaches>,
+    mosaic_catalogs: Arc<MosaicCatalogCache>,
     loaded_labels: Option<LoadedLabels>,
     recipe: Arc<DatasetRecipe>,
     min_valid: f64,
@@ -875,6 +912,7 @@ impl<S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static> ChipRuntime
         let rt = Self {
             ctx: Arc::new(TilerContext::new(store.clone(), 64 * 1024 * 1024)),
             zarr_caches: Arc::new(ZarrCaches::default()),
+            mosaic_catalogs: Arc::default(),
             loaded_labels: preload_labels(store, &cfg.recipe).await?,
             recipe: Arc::new(cfg.recipe.clone()),
             min_valid: cfg.min_valid,
@@ -889,18 +927,28 @@ impl<S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static> ChipRuntime
     ) -> impl futures_util::Stream<Item = (String, Result<Option<EvaluatedPatch>, MlError>)> {
         let ctx_s = self.ctx.clone();
         let zc_s = self.zarr_caches.clone();
+        let mc_s = self.mosaic_catalogs.clone();
         let rec_s = self.recipe.clone();
         let lbl_s = self.loaded_labels.clone();
         let min_valid = self.min_valid;
         stream::iter(patches.into_iter().map(move |patch| {
             let ctx_c = ctx_s.clone();
             let zc = zc_s.clone();
+            let mc = mc_s.clone();
             let rec_c = rec_s.clone();
             let lbl_c = lbl_s.clone();
             let pid = patch.patch_id.clone();
             async move {
-                let res =
-                    evaluate_patch(ctx_c, zc, &patch, &rec_c, lbl_c.as_ref(), min_valid).await;
+                let res = evaluate_patch_inner(
+                    ctx_c,
+                    zc,
+                    Some(mc),
+                    &patch,
+                    &rec_c,
+                    lbl_c.as_ref(),
+                    min_valid,
+                )
+                .await;
                 (pid, res)
             }
         }))
