@@ -8021,7 +8021,7 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
         assert!(!store.revalidate_cog_sources(&sources).await);
         let reopened = store.open_uri(&a).await.unwrap();
         assert_ne!(reopened.source_id, old_id);
-        assert_eq!(store.ensure_uris_fresh(&[a.clone()]).await.unwrap(), crate::UriFreshness::Fresh);
+        assert_eq!(store.ensure_uris_fresh(std::slice::from_ref(&a)).await.unwrap(), crate::UriFreshness::Fresh);
         assert!(!store.revalidate_cog_sources(&sources).await);
 
         let (_, mixed) = store.capture_cog_reads(async {
