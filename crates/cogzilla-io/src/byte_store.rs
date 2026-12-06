@@ -858,6 +858,103 @@ impl std::fmt::Debug for FetchByteStore {
 }
 
 #[cfg(target_arch = "wasm32")]
+use wasm_bindgen::{JsCast, JsValue};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen_futures::JsFuture;
+
+/// RAII wrapper around a browser `ReadableStreamDefaultReader` acquired from `Response.body`.
+///
+/// Automatically releases the stream lock on drop and supports CSP-safe fire-and-forget
+/// cancellation (`cancel_detached`) without blocking on an idle cloned `Response` sibling (#1665).
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug)]
+pub struct WebResponseStreamReader {
+    reader: JsValue,
+    read_fn: js_sys::Function,
+    cancel_fn: Option<js_sys::Function>,
+    release_fn: Option<js_sys::Function>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WebResponseStreamReader {
+    /// Acquire a `ReadableStreamDefaultReader` from a JS `Response` value's `.body`, if available.
+    pub fn try_open(resp: &JsValue) -> Option<Self> {
+        let body = js_sys::Reflect::get(resp, &JsValue::from_str("body")).ok()?;
+        if body.is_null() || body.is_undefined() {
+            return None;
+        }
+        let get_reader = js_sys::Reflect::get(&body, &JsValue::from_str("getReader"))
+            .ok()?
+            .dyn_into::<js_sys::Function>()
+            .ok()?;
+        let reader = get_reader.call0(&body).ok()?;
+        let read_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("read"))
+            .ok()?
+            .dyn_into::<js_sys::Function>()
+            .ok()?;
+        let cancel_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("cancel"))
+            .ok()
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+        let release_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("releaseLock"))
+            .ok()
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+        Some(Self { reader, read_fn, cancel_fn, release_fn })
+    }
+
+    /// Read the next non-null `Uint8Array` chunk, or `Ok(None)` on clean EOF.
+    pub async fn next_chunk(&self) -> Result<Option<js_sys::Uint8Array>, IoError> {
+        loop {
+            let read_promise = self
+                .read_fn
+                .call0(&self.reader)
+                .map_err(|e| IoError::Transport(format!("ReadableStream.read() failed: {e:?}")))?
+                .dyn_into::<js_sys::Promise>()
+                .map_err(|_| {
+                    IoError::Transport("ReadableStream.read() did not return Promise".into())
+                })?;
+            let chunk_obj = JsFuture::from(read_promise)
+                .await
+                .map_err(|e| IoError::Transport(format!("ReadableStream.read() rejected: {e:?}")))?;
+            let done = js_sys::Reflect::get(&chunk_obj, &JsValue::from_str("done"))
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if done {
+                return Ok(None);
+            }
+            let val = js_sys::Reflect::get(&chunk_obj, &JsValue::from_str("value"))
+                .unwrap_or(JsValue::UNDEFINED);
+            if val.is_null() || val.is_undefined() {
+                continue;
+            }
+            return Ok(Some(js_sys::Uint8Array::new(&val)));
+        }
+    }
+
+    /// CSP-safe fire-and-forget `reader.cancel()`: never blocks on an idle cloned `Response`
+    /// sibling and never invokes `new Function()` (#1665).
+    pub fn cancel_detached(&self) {
+        if let Some(ref cancel) = self.cancel_fn
+            && let Ok(p) = cancel.call0(&self.reader)
+            && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
+        {
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = JsFuture::from(promise).await;
+            });
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for WebResponseStreamReader {
+    fn drop(&mut self) {
+        if let Some(release) = self.release_fn.take() {
+            let _ = release.call0(&self.reader);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 impl FetchByteStore {
     pub fn new() -> Self {
         Self::default()
@@ -1039,9 +1136,6 @@ impl FetchByteStore {
         resp: &web_sys::Response,
         max_bytes: usize,
     ) -> Result<Result<Bytes, (u64, Option<u64>)>, IoError> {
-        use wasm_bindgen::{JsCast, JsValue};
-        use wasm_bindgen_futures::JsFuture;
-
         if let Some(cl) = resp
             .headers()
             .get("content-length")
@@ -1054,79 +1148,15 @@ impl FetchByteStore {
             return Ok(Err((0, Some(cl))));
         }
 
-        let body = js_sys::Reflect::get(resp.as_ref(), &JsValue::from_str("body"))
-            .unwrap_or(JsValue::NULL);
-        if !body.is_null() && !body.is_undefined()
-            && let Ok(get_reader_val) =
-                js_sys::Reflect::get(&body, &JsValue::from_str("getReader"))
-            && let Ok(get_reader) = get_reader_val.dyn_into::<js_sys::Function>()
-            && let Ok(reader) = get_reader.call0(&body)
-            && let Ok(read_fn_val) = js_sys::Reflect::get(&reader, &JsValue::from_str("read"))
-            && let Ok(read_fn) = read_fn_val.dyn_into::<js_sys::Function>()
-        {
-            let cancel_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("cancel"))
-                .ok()
-                .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
-            let release_fn = js_sys::Reflect::get(&reader, &JsValue::from_str("releaseLock"))
-                .ok()
-                .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
-
-            struct ReaderLockGuard {
-                reader: JsValue,
-                release_fn: Option<js_sys::Function>,
-            }
-            impl Drop for ReaderLockGuard {
-                fn drop(&mut self) {
-                    if let Some(release) = self.release_fn.take() {
-                        let _ = release.call0(&self.reader);
-                    }
-                }
-            }
-            let _lock_guard = ReaderLockGuard {
-                reader: reader.clone(),
-                release_fn,
-            };
-
+        if let Some(reader) = WebResponseStreamReader::try_open(resp.as_ref()) {
             let mut out = Vec::new();
             let mut total_read: u64 = 0;
 
-            loop {
-                let read_promise = read_fn
-                    .call0(&reader)
-                    .map_err(|e| IoError::Transport(format!("ReadableStream.read() failed: {e:?}")))?
-                    .dyn_into::<js_sys::Promise>()
-                    .map_err(|_| {
-                        IoError::Transport("ReadableStream.read() did not return Promise".into())
-                    })?;
-                let chunk_obj = JsFuture::from(read_promise)
-                    .await
-                    .map_err(|e| IoError::Transport(format!("ReadableStream.read() rejected: {e:?}")))?;
-                let done = js_sys::Reflect::get(&chunk_obj, &JsValue::from_str("done"))
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                if done {
-                    break;
-                }
-                let val = js_sys::Reflect::get(&chunk_obj, &JsValue::from_str("value"))
-                    .unwrap_or(JsValue::UNDEFINED);
-                if val.is_null() || val.is_undefined() {
-                    continue;
-                }
-                let u8arr = js_sys::Uint8Array::new(&val);
+            while let Some(u8arr) = reader.next_chunk().await? {
                 let chunk_len = u8arr.length() as usize;
                 total_read = total_read.saturating_add(chunk_len as u64);
                 if out.len().saturating_add(chunk_len) > max_bytes {
-                    // CSP-safe fire-and-forget reader.cancel(): never blocks on an idle cloned
-                    // Response sibling and never invokes `new Function()` (#1665).
-                    if let Some(cancel) = cancel_fn
-                        && let Ok(p) = cancel.call0(&reader)
-                        && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
-                    {
-                        wasm_bindgen_futures::spawn_local(async move {
-                            let _ = JsFuture::from(promise).await;
-                        });
-                    }
+                    reader.cancel_detached();
                     return Ok(Err((total_read, None)));
                 }
                 let prev_len = out.len();
