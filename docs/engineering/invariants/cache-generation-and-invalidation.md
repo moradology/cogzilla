@@ -2,27 +2,34 @@
 title: Cache generation linearizability and scoped invalidation
 kind: invariant
 crates:
+  - cogzilla-api
   - cogzilla-io
   - cogzilla-tiler
   - cogzilla-server
 paths:
   - docs/cache-tiers.md
+  - crates/cogzilla-api/src/tile_cache.rs
+  - crates/cogzilla-io/src/cache.rs
+  - crates/cogzilla-io/src/store.rs
   - crates/cogzilla-server/tests/http_suite/cache_generation_linearizability_oracle.rs
   - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs
 enforced_by:
-  - crates/cogzilla-server/tests/http_suite/cache_generation_linearizability_oracle.rs
-  - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs
+  - crates/cogzilla-server/tests/http_suite/cache_generation_linearizability_oracle.rs::cache_generation_linearizability_412_range_and_inflight_invalidation
+  - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs::validatorless_uri_invalidation_preserves_unrelated_tiles_and_bounds_block_cache_1224
+  - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs::scoped_invalidation_drops_auto_rescale_sketches_of_the_source
+  - crates/cogzilla-server/tests/http_suite/scoped_invalidation_1224.rs::overwritten_source_evicts_tile_requested_with_escaped_key
 ---
 
 # Cache generation linearizability and scoped invalidation
 
-For the full cache tier inventory, lookup order, and observability metrics, see [docs/cache-tiers.md](../../cache-tiers.md). This note covers the concurrency invariants that are easiest to break when modifying cache keys, singleflight, or invalidation endpoints.
+For the full cache tier inventory, lookup order, and observability metrics, see [docs/cache-tiers.md](../../cache-tiers.md). This note covers the concurrency and eviction invariants across `CogStore`, `BlockCache`, and `TileCache`.
 
 ## Invariants
 
-1. **Generation linearizability:** An in-flight fill that started *before* a cache invalidation must never populate the cache under a post-invalidation generation and resurrect stale bytes/metadata.
-2. **Scoped invalidation completeness:** Invalidating a dataset URI must clear all derived layers for that URI (metadata/IFD, decoded/compressed blocks, encoded tiles) without evicting unrelated URIs.
-3. **Key completeness:** Any request parameter that changes rendered output (band math, colormap, rescaling, nodata, resampling, algorithm params, format) must participate in the encoded-tile cache key.
+1. **Zero cross-block tear on `412 Precondition Failed`:** When a tile spans both a cached block from Generation A and uncached blocks whose origin Range GET returns `412` after mutation to Generation B, the server must re-read cleanly so every pixel in the response belongs to Generation B (never a Gen A + Gen B mix).
+2. **Late Gen A completion must never clobber Gen B or break `If-None-Match`:** If an in-flight Gen A read already captured valid `206` bytes before a scoped invalidation and Gen B renders first, releasing Gen A to finish (`200 OK`) must never overwrite Gen B in `TileCache`. Subsequent `If-None-Match: A` must serve `200 OK` (Gen B, warm hit) and `If-None-Match: B` must serve `304 Not Modified` (warm hit).
+3. **Validator-less TTL expiry stays scoped and leak-free (#1224):** Repeated TTL expirations on a validator-less HTTP source (no `ETag`/`Last-Modified`) must never evict unrelated URIs from `TileCache` and must not leak orphaned old-`dataset_id` blocks in `BlockCache`.
+4. **Scoped invalidation clears every derived artifact and URL-escaped key:** Invalidating a URI must evict its cached tiles (including requests made with URL-escaped query keys), handle, CRS model, auto-rescale sketches, GPU slabs, and raw/decoded blocks without flushing unrelated URIs.
 
 ## Verify
 
