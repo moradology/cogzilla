@@ -1591,228 +1591,169 @@ impl GpuBackend {
                     },
                 })
             }
-            PreparedGpuBboxPost::RawF32 => {
-                const BULK_STRIP_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
-                const DEFAULT_BULK_STRIP_ROWS: usize = 256;
-                match prepared.job {
-                    CoalescedJob::MultiBandF32 { slab, plan, mode } => {
-                        let (dst_w, dst_h) = plan.dst_dims();
-                        let nb = slab.num_bands as usize;
-                        let plane_bytes = dst_w.saturating_mul(dst_h).saturating_mul(4);
-                        let total_bytes = plane_bytes.saturating_mul(nb);
-                        let strip_rows = match &plan {
-                            OwnedCoordPlan::Grid2D { .. }
-                                if dst_h >= 256 && dst_h.is_multiple_of(16) =>
-                            {
-                                dst_h / 16
-                            }
-                            _ => DEFAULT_BULK_STRIP_ROWS,
+            PreparedGpuBboxPost::RawF32 => match prepared.job {
+                CoalescedJob::MultiBandF32 { slab, plan, mode } => {
+                    let (dst_w, dst_h) = plan.dst_dims();
+                    let nb = slab.num_bands as usize;
+                    let plane_bytes = dst_w.saturating_mul(dst_h).saturating_mul(4);
+                    let total_bytes = plane_bytes.saturating_mul(nb);
+                    if let Some(strip_rows) = bulk_strip_rows(&plan, mode, total_bytes) {
+                        let row_bytes = dst_w * 4;
+                        let (mut out, hdr_len) = if let Some(return_mask) = direct_npy_mask {
+                            let out_bands = if return_mask { nb + 1 } else { nb };
+                            let hdr = cogzilla_kernel::encode_npy_f32_header(
+                                out_bands,
+                                dst_h as u32,
+                                dst_w as u32,
+                            );
+                            let hdr_len = hdr.len();
+                            let out_len = hdr_len + out_bands * plane_bytes;
+                            // Checkout a pre-faulted buffer from the bulk pool (or allocate on
+                            // a blocking thread) so 65k page faults never stall Tokio workers.
+                            let buf = tokio::task::spawn_blocking(move || {
+                                let mut buf = checkout_bulk_npy_buf(out_len);
+                                buf[..hdr_len].copy_from_slice(&hdr);
+                                buf
+                            })
+                            .await
+                            .ok()?;
+                            (buf, hdr_len)
+                        } else {
+                            (vec![0u8; total_bytes], 0)
                         };
-                        if total_bytes > BULK_STRIP_THRESHOLD_BYTES
-                            && dst_h > strip_rows
-                            && plan.all_strips_unwidened(mode, strip_rows)
-                        {
-                            let row_bytes = dst_w * 4;
+                        let mut y0 = 0usize;
+                        while y0 < dst_h {
+                            let y1 = (y0 + strip_rows).min(dst_h);
+                            let strip_h = y1 - y0;
+                            let strip_plan = plan.slice_rows(y0, y1)?;
+                            let strip_raw = self
+                                .submit_coalesced_async(CoalescedJob::MultiBandF32 {
+                                    slab: Arc::clone(&slab),
+                                    plan: strip_plan,
+                                    mode,
+                                })
+                                .await?;
+                            let strip_plane_bytes = strip_h * row_bytes;
+                            if strip_raw.len() != strip_plane_bytes * nb {
+                                return None;
+                            }
+                            let row_off = y0 * row_bytes;
                             if let Some(return_mask) = direct_npy_mask {
-                                let out_bands = if return_mask { nb + 1 } else { nb };
-                                let hdr = cogzilla_kernel::encode_npy_f32_header(
-                                    out_bands,
-                                    dst_h as u32,
-                                    dst_w as u32,
-                                );
-                                let hdr_len = hdr.len();
-                                let out_len = hdr_len + out_bands * plane_bytes;
-                                // Checkout a pre-faulted buffer from the bulk pool (or allocate on
-                                // a blocking thread) so 65k page faults never stall Tokio workers.
-                                let mut out = tokio::task::spawn_blocking(move || {
-                                    let mut buf = checkout_bulk_npy_buf(out_len);
-                                    buf[..hdr_len].copy_from_slice(&hdr);
-                                    buf
+                                // Scatter bands + compute cache-hot mask on a blocking thread
+                                // so Tokio async workers stay 100% non-blocking for tiles.
+                                out = tokio::task::spawn_blocking(move || {
+                                    scatter_f32_strip_bands(
+                                        &mut out,
+                                        hdr_len,
+                                        &strip_raw,
+                                        nb,
+                                        plane_bytes,
+                                        strip_plane_bytes,
+                                        row_off,
+                                    );
+                                    if return_mask {
+                                        write_f32_strip_mask(
+                                            &mut out,
+                                            hdr_len + nb * plane_bytes + row_off,
+                                            &strip_raw,
+                                            nb,
+                                            strip_plane_bytes,
+                                        );
+                                    }
+                                    out
                                 })
                                 .await
                                 .ok()?;
-                                let mut y0 = 0usize;
-                                while y0 < dst_h {
-                                    let y1 = (y0 + strip_rows).min(dst_h);
-                                    let strip_h = y1 - y0;
-                                    let strip_plan = plan.slice_rows(y0, y1)?;
-                                    let strip_raw = self
-                                        .submit_coalesced_async(CoalescedJob::MultiBandF32 {
-                                            slab: Arc::clone(&slab),
-                                            plan: strip_plan,
-                                            mode,
-                                        })
-                                        .await?;
-                                    let strip_plane_bytes = strip_h * row_bytes;
-                                    if strip_raw.len() != strip_plane_bytes * nb {
-                                        return None;
-                                    }
-                                    // Scatter bands + compute cache-hot mask on a blocking thread
-                                    // so Tokio async workers stay 100% non-blocking for tiles.
-                                    out = tokio::task::spawn_blocking(move || {
-                                        let valid_le = 255.0f32.to_le_bytes();
-                                        let zero_le = 0.0f32.to_le_bytes();
-                                        for b in 0..nb {
-                                            let src_off = b * strip_plane_bytes;
-                                            let dst_off =
-                                                hdr_len + b * plane_bytes + y0 * row_bytes;
-                                            out[dst_off..dst_off + strip_plane_bytes]
-                                                .copy_from_slice(
-                                                    &strip_raw[src_off..src_off + strip_plane_bytes],
-                                                );
-                                        }
-                                        if return_mask {
-                                            let mask_dst_off =
-                                                hdr_len + nb * plane_bytes + y0 * row_bytes;
-                                            let mask_slice = &mut out
-                                                [mask_dst_off..mask_dst_off + strip_plane_bytes];
-                                            for (px, dst_slot) in
-                                                mask_slice.chunks_exact_mut(4).enumerate()
-                                            {
-                                                let px_off = px * 4;
-                                                let mut any_valid = false;
-                                                for b in 0..nb {
-                                                    let off = b * strip_plane_bytes + px_off;
-                                                    let bits = u32::from_le_bytes([
-                                                        strip_raw[off],
-                                                        strip_raw[off + 1],
-                                                        strip_raw[off + 2],
-                                                        strip_raw[off + 3],
-                                                    ]);
-                                                    if (bits & 0x7f80_0000) != 0x7f80_0000 {
-                                                        any_valid = true;
-                                                        break;
-                                                    }
-                                                }
-                                                dst_slot.copy_from_slice(if any_valid {
-                                                    &valid_le
-                                                } else {
-                                                    &zero_le
-                                                });
-                                            }
-                                        }
-                                        out
-                                    })
-                                    .await
-                                    .ok()?;
-                                    y0 = y1;
-                                }
-                                return Some(CompletedGpuBboxJob {
-                                    raw: out,
-                                    post: CompletedGpuBboxPost::PreEncodedNpy,
-                                });
+                            } else {
+                                scatter_f32_strip_bands(
+                                    &mut out,
+                                    0,
+                                    &strip_raw,
+                                    nb,
+                                    plane_bytes,
+                                    strip_plane_bytes,
+                                    row_off,
+                                );
                             }
-                            let mut full_raw = vec![0u8; total_bytes];
-                            let mut y0 = 0usize;
-                            while y0 < dst_h {
-                                let y1 = (y0 + strip_rows).min(dst_h);
-                                let strip_h = y1 - y0;
-                                let strip_plan = plan.slice_rows(y0, y1)?;
-                                let strip_raw = self
-                                    .submit_coalesced_async(CoalescedJob::MultiBandF32 {
-                                        slab: Arc::clone(&slab),
-                                        plan: strip_plan,
-                                        mode,
-                                    })
-                                    .await?;
-                                let strip_plane_bytes = strip_h * row_bytes;
-                                if strip_raw.len() != strip_plane_bytes * nb {
-                                    return None;
-                                }
-                                for b in 0..nb {
-                                    let src_off = b * strip_plane_bytes;
-                                    let dst_off = b * plane_bytes + y0 * row_bytes;
-                                    full_raw[dst_off..dst_off + strip_plane_bytes].copy_from_slice(
-                                        &strip_raw[src_off..src_off + strip_plane_bytes],
-                                    );
-                                }
-                                y0 = y1;
-                            }
-                            return Some(CompletedGpuBboxJob {
-                                raw: full_raw,
-                                post: CompletedGpuBboxPost::RawF32,
-                            });
+                            y0 = y1;
                         }
-                        let raw = self
-                            .submit_coalesced_async(CoalescedJob::MultiBandF32 { slab, plan, mode })
-                            .await?;
-                        Some(CompletedGpuBboxJob {
-                            raw,
-                            post: CompletedGpuBboxPost::RawF32,
-                        })
+                        return Some(CompletedGpuBboxJob {
+                            raw: out,
+                            post: if direct_npy_mask.is_some() {
+                                CompletedGpuBboxPost::PreEncodedNpy
+                            } else {
+                                CompletedGpuBboxPost::RawF32
+                            },
+                        });
                     }
-                    CoalescedJob::Colormap {
-                        slab,
-                        plan,
-                        mode,
-                        rescale_min,
-                        rescale_max,
-                        lut_u32,
-                        output: cogzilla_gpu::CoalescedOutput::RawF32,
-                    } => {
-                        let (dst_w, dst_h) = plan.dst_dims();
-                        let total_bytes = dst_w.saturating_mul(dst_h).saturating_mul(4);
-                        let strip_rows = match &plan {
-                            OwnedCoordPlan::Grid2D { .. }
-                                if dst_h >= 256 && dst_h.is_multiple_of(16) =>
-                            {
-                                dst_h / 16
-                            }
-                            _ => DEFAULT_BULK_STRIP_ROWS,
-                        };
-                        if total_bytes > BULK_STRIP_THRESHOLD_BYTES
-                            && dst_h > strip_rows
-                            && plan.all_strips_unwidened(mode, strip_rows)
-                        {
-                            let mut full_raw = Vec::with_capacity(total_bytes);
-                            let mut y0 = 0usize;
-                            while y0 < dst_h {
-                                let y1 = (y0 + strip_rows).min(dst_h);
-                                let strip_plan = plan.slice_rows(y0, y1)?;
-                                let strip_raw = self
-                                    .submit_coalesced_async(CoalescedJob::Colormap {
-                                        slab: Arc::clone(&slab),
-                                        plan: strip_plan,
-                                        mode,
-                                        rescale_min,
-                                        rescale_max,
-                                        lut_u32,
-                                        output: cogzilla_gpu::CoalescedOutput::RawF32,
-                                    })
-                                    .await?;
-                                full_raw.extend_from_slice(&strip_raw);
-                                y0 = y1;
-                            }
-                            return Some(CompletedGpuBboxJob {
-                                raw: full_raw,
-                                post: CompletedGpuBboxPost::RawF32,
-                            });
-                        }
-                        let raw = self
-                            .submit_coalesced_async(CoalescedJob::Colormap {
-                                slab,
-                                plan,
-                                mode,
-                                rescale_min,
-                                rescale_max,
-                                lut_u32,
-                                output: cogzilla_gpu::CoalescedOutput::RawF32,
-                            })
-                            .await?;
-                        Some(CompletedGpuBboxJob {
-                            raw,
-                            post: CompletedGpuBboxPost::RawF32,
-                        })
-                    }
-                    other => {
-                        let raw = self.submit_coalesced_async(other).await?;
-                        Some(CompletedGpuBboxJob {
-                            raw,
-                            post: CompletedGpuBboxPost::RawF32,
-                        })
-                    }
+                    let raw = self
+                        .submit_coalesced_async(CoalescedJob::MultiBandF32 { slab, plan, mode })
+                        .await?;
+                    Some(CompletedGpuBboxJob {
+                        raw,
+                        post: CompletedGpuBboxPost::RawF32,
+                    })
                 }
-            }
+                CoalescedJob::Colormap {
+                    slab,
+                    plan,
+                    mode,
+                    rescale_min,
+                    rescale_max,
+                    lut_u32,
+                    output: cogzilla_gpu::CoalescedOutput::RawF32,
+                } => {
+                    let (dst_w, dst_h) = plan.dst_dims();
+                    let total_bytes = dst_w.saturating_mul(dst_h).saturating_mul(4);
+                    if let Some(strip_rows) = bulk_strip_rows(&plan, mode, total_bytes) {
+                        let mut full_raw = Vec::with_capacity(total_bytes);
+                        let mut y0 = 0usize;
+                        while y0 < dst_h {
+                            let y1 = (y0 + strip_rows).min(dst_h);
+                            let strip_plan = plan.slice_rows(y0, y1)?;
+                            let strip_raw = self
+                                .submit_coalesced_async(CoalescedJob::Colormap {
+                                    slab: Arc::clone(&slab),
+                                    plan: strip_plan,
+                                    mode,
+                                    rescale_min,
+                                    rescale_max,
+                                    lut_u32,
+                                    output: cogzilla_gpu::CoalescedOutput::RawF32,
+                                })
+                                .await?;
+                            full_raw.extend_from_slice(&strip_raw);
+                            y0 = y1;
+                        }
+                        return Some(CompletedGpuBboxJob {
+                            raw: full_raw,
+                            post: CompletedGpuBboxPost::RawF32,
+                        });
+                    }
+                    let raw = self
+                        .submit_coalesced_async(CoalescedJob::Colormap {
+                            slab,
+                            plan,
+                            mode,
+                            rescale_min,
+                            rescale_max,
+                            lut_u32,
+                            output: cogzilla_gpu::CoalescedOutput::RawF32,
+                        })
+                        .await?;
+                    Some(CompletedGpuBboxJob {
+                        raw,
+                        post: CompletedGpuBboxPost::RawF32,
+                    })
+                }
+                other => {
+                    let raw = self.submit_coalesced_async(other).await?;
+                    Some(CompletedGpuBboxJob {
+                        raw,
+                        post: CompletedGpuBboxPost::RawF32,
+                    })
+                }
+            },
         }
     }
 
@@ -2115,44 +2056,15 @@ impl GpuBackend {
         bands_1based: &[u16],
         srcs: &[BandSource<'_>],
     ) -> Option<MultiBandSlabKey> {
-        if GpuEligibility::bands(srcs.len()).is_err()
-            || bands_1based.len() != srcs.len()
-            || ifd_idx > u16::MAX as usize
-        {
-            return None;
-        }
-        let s0 = &srcs[0];
-        if s0.grid_w() == 0 || s0.grid_h() == 0 {
-            return None;
-        }
-        for s in srcs {
-            if s.tx0() != s0.tx0()
-                || s.ty0() != s0.ty0()
-                || s.grid_w() != s0.grid_w()
-                || s.grid_h() != s0.grid_h()
-                || s.tile_w() != s0.tile_w()
-                || s.tile_h() != s0.tile_h()
-            {
-                return None;
-            }
-        }
-        let mut bands = [0u16; 8];
-        for (i, &b) in bands_1based.iter().enumerate() {
-            bands[i] = b;
-        }
-        let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
-        Some(MultiBandSlabKey {
-            domain: SlabKey::DOMAIN_COG,
-            dataset_id: fold_cog_overrides(cog_id, &src_refs),
-            ifd_idx: ifd_idx as u16,
+        let ifd_idx = u16::try_from(ifd_idx).ok()?;
+        build_multiband_key_common(
+            SlabKey::DOMAIN_COG,
+            ifd_idx,
             decode_mask,
-            num_bands: srcs.len() as u8,
-            bands,
-            tx: s0.tx0(),
-            ty: s0.ty0(),
-            grid_w: s0.grid_w(),
-            grid_h: s0.grid_h(),
-        })
+            bands_1based,
+            srcs,
+            |src_refs| fold_cog_overrides(cog_id, src_refs),
+        )
     }
 
     /// Build a collision-free cache key for a Zarr multi-band `GpuMultiBandSlab`.
@@ -2162,41 +2074,14 @@ impl GpuBackend {
         bands_1based: &[u16],
         srcs: &[BandSource<'_>],
     ) -> Option<MultiBandSlabKey> {
-        if GpuEligibility::bands(srcs.len()).is_err() || bands_1based.len() != srcs.len() {
-            return None;
-        }
-        let s0 = &srcs[0];
-        if s0.grid_w() == 0 || s0.grid_h() == 0 {
-            return None;
-        }
-        for s in srcs {
-            if s.tx0() != s0.tx0()
-                || s.ty0() != s0.ty0()
-                || s.grid_w() != s0.grid_w()
-                || s.grid_h() != s0.grid_h()
-                || s.tile_w() != s0.tile_w()
-                || s.tile_h() != s0.tile_h()
-            {
-                return None;
-            }
-        }
-        let mut bands = [0u16; 8];
-        for (i, &b) in bands_1based.iter().enumerate() {
-            bands[i] = b;
-        }
-        let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
-        Some(MultiBandSlabKey {
-            domain: SlabKey::DOMAIN_ZARR,
-            dataset_id: zarr_dataset_id(zarr, &src_refs),
-            ifd_idx: 0,
-            decode_mask: DecodeMask::Apply,
-            num_bands: srcs.len() as u8,
-            bands,
-            tx: s0.tx0(),
-            ty: s0.ty0(),
-            grid_w: s0.grid_w(),
-            grid_h: s0.grid_h(),
-        })
+        build_multiband_key_common(
+            SlabKey::DOMAIN_ZARR,
+            0,
+            DecodeMask::Apply,
+            bands_1based,
+            srcs,
+            |src_refs| zarr_dataset_id(zarr, src_refs),
+        )
     }
 
     /// Attempt GPU-accelerated built-in `SpectralExpr` tile rendering across all `CoordPlan`
@@ -2255,4 +2140,119 @@ impl GpuBackend {
         Some((slab, base_col, base_row))
     }
 
+}
+
+/// Compute the strip height for bulk RawF32 GPU bbox reads when the output exceeds the
+/// bulk-strip threshold and every strip remains unwidened under `mode`.
+fn bulk_strip_rows(
+    plan: &OwnedCoordPlan,
+    mode: GpuColormapMode,
+    total_bytes: usize,
+) -> Option<usize> {
+    const BULK_STRIP_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+    const DEFAULT_BULK_STRIP_ROWS: usize = 256;
+    let (_, dst_h) = plan.dst_dims();
+    let strip_rows = match plan {
+        OwnedCoordPlan::Grid2D { .. } if dst_h >= 256 && dst_h.is_multiple_of(16) => dst_h / 16,
+        _ => DEFAULT_BULK_STRIP_ROWS,
+    };
+    (total_bytes > BULK_STRIP_THRESHOLD_BYTES
+        && dst_h > strip_rows
+        && plan.all_strips_unwidened(mode, strip_rows))
+    .then_some(strip_rows)
+}
+
+/// Scatter band-planar raw `f32` strip bytes into the destination buffer at `hdr_len + b * plane_bytes + row_off`.
+fn scatter_f32_strip_bands(
+    out: &mut [u8],
+    hdr_len: usize,
+    strip_raw: &[u8],
+    nb: usize,
+    plane_bytes: usize,
+    strip_plane_bytes: usize,
+    row_off: usize,
+) {
+    for b in 0..nb {
+        let src_off = b * strip_plane_bytes;
+        let dst_off = hdr_len + b * plane_bytes + row_off;
+        out[dst_off..dst_off + strip_plane_bytes]
+            .copy_from_slice(&strip_raw[src_off..src_off + strip_plane_bytes]);
+    }
+}
+
+/// Write a cache-hot `f32` validity mask (`255.0` if any band is finite, else `0.0`) for one strip.
+fn write_f32_strip_mask(
+    out: &mut [u8],
+    mask_dst_off: usize,
+    strip_raw: &[u8],
+    nb: usize,
+    strip_plane_bytes: usize,
+) {
+    let valid_le = 255.0f32.to_le_bytes();
+    let zero_le = 0.0f32.to_le_bytes();
+    let mask_slice = &mut out[mask_dst_off..mask_dst_off + strip_plane_bytes];
+    for (px, dst_slot) in mask_slice.chunks_exact_mut(4).enumerate() {
+        let px_off = px * 4;
+        let mut any_valid = false;
+        for b in 0..nb {
+            let off = b * strip_plane_bytes + px_off;
+            let bits = u32::from_le_bytes([
+                strip_raw[off],
+                strip_raw[off + 1],
+                strip_raw[off + 2],
+                strip_raw[off + 3],
+            ]);
+            if (bits & 0x7f80_0000) != 0x7f80_0000 {
+                any_valid = true;
+                break;
+            }
+        }
+        dst_slot.copy_from_slice(if any_valid { &valid_le } else { &zero_le });
+    }
+}
+
+/// Shared multi-band slab cache-key builder for COG and Zarr datasets.
+fn build_multiband_key_common(
+    domain: u8,
+    ifd_idx: u16,
+    decode_mask: DecodeMask,
+    bands_1based: &[u16],
+    srcs: &[BandSource<'_>],
+    dataset_id: impl FnOnce(&[&BandSource<'_>]) -> u64,
+) -> Option<MultiBandSlabKey> {
+    if GpuEligibility::bands(srcs.len()).is_err() || bands_1based.len() != srcs.len() {
+        return None;
+    }
+    let s0 = &srcs[0];
+    if s0.grid_w() == 0 || s0.grid_h() == 0 {
+        return None;
+    }
+    for s in srcs {
+        if s.tx0() != s0.tx0()
+            || s.ty0() != s0.ty0()
+            || s.grid_w() != s0.grid_w()
+            || s.grid_h() != s0.grid_h()
+            || s.tile_w() != s0.tile_w()
+            || s.tile_h() != s0.tile_h()
+        {
+            return None;
+        }
+    }
+    let mut bands = [0u16; 8];
+    for (dst, &b) in bands.iter_mut().zip(bands_1based) {
+        *dst = b;
+    }
+    let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
+    Some(MultiBandSlabKey {
+        domain,
+        dataset_id: dataset_id(&src_refs),
+        ifd_idx,
+        decode_mask,
+        num_bands: srcs.len() as u8,
+        bands,
+        tx: s0.tx0(),
+        ty: s0.ty0(),
+        grid_w: s0.grid_w(),
+        grid_h: s0.grid_h(),
+    })
 }
