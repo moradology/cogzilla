@@ -196,8 +196,7 @@ where
     let recipe = Arc::new(cfg.recipe.clone());
 
     let mut mod_accs: BTreeMap<String, Vec<WelfordChannel>> = BTreeMap::new();
-    let mut class_counts: BTreeMap<i64, u64> = BTreeMap::new();
-    let mut total_label_px = 0u64;
+    let mut labels = LabelCounts::default();
     let mut patches_sampled = 0usize;
 
     let mut st = stream::iter(selected.into_iter().map(move |patch| {
@@ -214,7 +213,7 @@ where
             continue;
         };
         patches_sampled += 1;
-        accumulate_patch(&ep, &mut mod_accs, &mut class_counts, &mut total_label_px, &mut rng);
+        accumulate_patch(&ep, &mut mod_accs, &mut labels, &mut rng)?;
     }
 
     let modalities: BTreeMap<String, Vec<ChannelStatsReport>> = mod_accs
@@ -222,11 +221,7 @@ where
         .map(|(k, chs)| (k, chs.into_iter().map(WelfordChannel::finalize).collect()))
         .collect();
 
-    let labels = if total_label_px > 0 {
-        Some(finalize_label_weights(class_counts, total_label_px))
-    } else {
-        None
-    };
+    let labels = (!labels.counts.is_empty()).then(|| labels.finalize());
 
     let report = CorpusStatsReport {
         patches_sampled,
@@ -245,86 +240,87 @@ where
 fn accumulate_patch(
     ep: &EvaluatedPatch,
     mod_accs: &mut BTreeMap<String, Vec<WelfordChannel>>,
-    class_counts: &mut BTreeMap<i64, u64>,
-    total_label_px: &mut u64,
+    labels: &mut LabelCounts,
     rng: &mut SplitMix64,
-) {
+) -> Result<(), MlError> {
     for m in &ep.modalities {
         let pixels = m.width * m.height;
-        let entry = mod_accs.entry(m.name.clone()).or_insert_with(|| {
-            (0..m.channels)
-                .map(|c| {
-                    let bname = m
-                        .band_names
-                        .get(c)
-                        .cloned()
-                        .unwrap_or_else(|| format!("b{}", c + 1));
-                    WelfordChannel::new(bname)
-                })
-                .collect()
-        });
-        for c in 0..m.channels.min(entry.len()) {
+        let band_name = |c: usize| m.band_names.get(c).cloned().unwrap_or_else(|| format!("b{}", c + 1));
+        let entry = mod_accs
+            .entry(m.name.clone())
+            .or_insert_with(|| (0..m.channels).map(|c| WelfordChannel::new(band_name(c))).collect());
+        if entry.len() != m.channels || entry.iter().enumerate().any(|(c, ch)| ch.band != band_name(c)) {
+            return Err(MlError::InvalidArgument(format!(
+                "patch {:?}, modality {:?}: band count or names differ from earlier patches",
+                ep.patch.patch_id, m.name
+            )));
+        }
+        for (c, channel) in entry.iter_mut().enumerate() {
             let slice = &m.data_f32[c * pixels..(c + 1) * pixels];
-            entry[c].update_slice(slice, &m.valid_mask, rng);
+            channel.update_slice(slice, &m.valid_mask, rng);
         }
     }
 
     if let Some(ref lbl) = ep.label {
         match lbl {
-            BurnedLabels::I32 { data, .. } => {
-                for &v in data {
-                    *class_counts.entry(i64::from(v)).or_insert(0) += 1;
-                    *total_label_px += 1;
-                }
-            }
-            BurnedLabels::U32 { data, .. } => {
-                for &v in data {
-                    *class_counts.entry(i64::from(v)).or_insert(0) += 1;
-                    *total_label_px += 1;
-                }
-            }
+            BurnedLabels::I32 { data, .. } => labels.add_patch(data),
+            BurnedLabels::U32 { data, .. } => labels.add_patch(data),
             BurnedLabels::FractionalF32 { .. } => {}
         }
     }
+    Ok(())
 }
 
-fn finalize_label_weights(
-    class_counts: BTreeMap<i64, u64>,
-    total_pixels: u64,
-) -> LabelStatsReport {
-    let n_classes = class_counts.len().max(1) as f64;
-    let mut freqs: Vec<f64> = class_counts
-        .values()
-        .map(|&c| (c as f64) / (total_pixels.max(1) as f64))
-        .collect();
-    freqs.sort_by(|a, b| a.total_cmp(b));
-    let median_freq = if freqs.is_empty() {
-        1.0
-    } else if freqs.len() % 2 == 1 {
-        freqs[freqs.len() / 2]
-    } else {
-        0.5 * (freqs[freqs.len() / 2 - 1] + freqs[freqs.len() / 2])
-    };
+#[derive(Default)]
+struct LabelCounts {
+    counts: BTreeMap<i64, u64>,
+    pixels_in_containing_patches: BTreeMap<i64, u64>,
+}
 
-    let mut inv = BTreeMap::new();
-    let mut med = BTreeMap::new();
-    for (&cls, &cnt) in &class_counts {
-        let freq = (cnt as f64) / (total_pixels.max(1) as f64);
-        let inv_w = if cnt > 0 {
-            (total_pixels as f64) / (n_classes * (cnt as f64))
-        } else {
-            0.0
-        };
-        let med_w = if freq > 0.0 { median_freq / freq } else { 0.0 };
-        inv.insert(cls, inv_w);
-        med.insert(cls, med_w);
+impl LabelCounts {
+    fn add_patch<T: Copy + Into<i64>>(&mut self, data: &[T]) {
+        let mut patch_counts = BTreeMap::<_, u64>::new();
+        for &value in data {
+            *patch_counts.entry(value.into()).or_default() += 1;
+        }
+        for (class, count) in patch_counts {
+            *self.counts.entry(class).or_default() += count;
+            *self.pixels_in_containing_patches.entry(class).or_default() += data.len() as u64;
+        }
     }
 
-    LabelStatsReport {
-        total_pixels,
-        class_counts,
-        inverse_frequency_weights: inv,
-        median_frequency_weights: med,
+    fn finalize(self) -> LabelStatsReport {
+        let class_counts = self.counts;
+        let total_pixels = class_counts.values().sum::<u64>();
+        let n_classes = class_counts.len().max(1) as f64;
+        let frequency =
+            |cls: &i64, count: u64| count as f64 / self.pixels_in_containing_patches[cls].max(1) as f64;
+        let mut freqs: Vec<_> = class_counts.iter().map(|(cls, &cnt)| frequency(cls, cnt)).collect();
+        freqs.sort_by(|a, b| a.total_cmp(b));
+        let median_freq = if freqs.is_empty() {
+            1.0
+        } else if freqs.len() % 2 == 1 {
+            freqs[freqs.len() / 2]
+        } else {
+            0.5 * (freqs[freqs.len() / 2 - 1] + freqs[freqs.len() / 2])
+        };
+
+        let mut inv = BTreeMap::new();
+        let mut med = BTreeMap::new();
+        for (&cls, &cnt) in &class_counts {
+            let freq = frequency(&cls, cnt);
+            let inv_w = if cnt > 0 { (total_pixels as f64) / (n_classes * (cnt as f64)) } else { 0.0 };
+            let med_w = if freq > 0.0 { median_freq / freq } else { 0.0 };
+            inv.insert(cls, inv_w);
+            med.insert(cls, med_w);
+        }
+
+        LabelStatsReport {
+            total_pixels,
+            class_counts,
+            inverse_frequency_weights: inv,
+            median_frequency_weights: med,
+        }
     }
 }
 
@@ -427,7 +423,11 @@ mod tests {
         counts.insert(0, 60);
         counts.insert(1, 30);
         counts.insert(2, 10);
-        let rep = finalize_label_weights(counts, 100);
+        let rep = LabelCounts {
+            pixels_in_containing_patches: counts.keys().map(|&c| (c, 100)).collect(),
+            counts,
+        }
+        .finalize();
         assert_eq!(rep.total_pixels, 100);
         assert!((rep.inverse_frequency_weights[&0] - (100.0 / 180.0)).abs() < 1e-12);
         assert!((rep.inverse_frequency_weights[&1] - (100.0 / 90.0)).abs() < 1e-12);
@@ -443,11 +443,26 @@ mod tests {
         even_counts.insert(1, 20);
         even_counts.insert(2, 30);
         even_counts.insert(3, 50);
-        let rep_even = finalize_label_weights(even_counts, 100);
+        let rep_even = LabelCounts {
+            pixels_in_containing_patches: even_counts.keys().map(|&c| (c, 100)).collect(),
+            counts: even_counts,
+        }
+        .finalize();
         assert_eq!(rep_even.inverse_frequency_weights[&0], 0.0);
         assert_eq!(rep_even.median_frequency_weights[&0], 0.0);
         assert!((rep_even.median_frequency_weights[&1] - (0.25 / 0.2)).abs() < 1e-12);
         assert!((rep_even.median_frequency_weights[&3] - (0.25 / 0.5)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn median_frequency_uses_only_patches_containing_the_class() {
+        let mut labels = LabelCounts::default();
+        for patch in [[0, 0], [0, 0], [1, 1]] {
+            labels.add_patch(&patch);
+        }
+        let report = labels.finalize();
+        assert_eq!(report.median_frequency_weights, BTreeMap::from([(0, 1.0), (1, 1.0)]));
+        assert_eq!(report.inverse_frequency_weights, BTreeMap::from([(0, 0.75), (1, 1.5)]));
     }
 
     #[test]
@@ -503,13 +518,29 @@ mod tests {
         };
 
         let mut mod_accs = BTreeMap::new();
-        let mut class_counts = BTreeMap::new();
-        let mut total_label_px = 0u64;
+        let mut labels = LabelCounts::default();
         let mut rng = SplitMix64::new(5);
 
-        accumulate_patch(&ep_i32, &mut mod_accs, &mut class_counts, &mut total_label_px, &mut rng);
-        accumulate_patch(&ep_u32, &mut mod_accs, &mut class_counts, &mut total_label_px, &mut rng);
-        accumulate_patch(&ep_frac, &mut mod_accs, &mut class_counts, &mut total_label_px, &mut rng);
+        accumulate_patch(&ep_i32, &mut mod_accs, &mut labels, &mut rng).unwrap();
+        accumulate_patch(&ep_u32, &mut mod_accs, &mut labels, &mut rng).unwrap();
+        accumulate_patch(&ep_frac, &mut mod_accs, &mut labels, &mut rng).unwrap();
+
+        let mut single = ep_i32.clone();
+        let m = &mut single.modalities[0];
+        (m.width, m.height, m.channels) = (1, 1, 1);
+        m.data_f32 = vec![2.0];
+        m.valid_mask = vec![1];
+        let mut schema = BTreeMap::new();
+        let mut unused = LabelCounts::default();
+        accumulate_patch(&single, &mut schema, &mut unused, &mut rng).unwrap();
+        let m = &mut single.modalities[0];
+        m.channels = 2;
+        m.data_f32 = vec![4.0, 10.0];
+        m.band_names.push("nir".into());
+        assert!(accumulate_patch(&single, &mut schema, &mut unused, &mut rng).is_err());
+        single.modalities[0].channels = 1;
+        single.modalities[0].band_names = vec!["nir".into()];
+        assert!(accumulate_patch(&single, &mut schema, &mut unused, &mut rng).is_err());
 
         let rgb = mod_accs.remove("rgb").unwrap();
         assert_eq!(rgb.len(), 2);
@@ -518,7 +549,9 @@ mod tests {
         let r0 = rgb[0].clone().finalize();
         assert_eq!(r0.count, 3);
         assert!((r0.mean - 2.0).abs() < 1e-12);
-        assert_eq!(total_label_px, 8);
+        let report = labels.finalize();
+        let class_counts = report.class_counts;
+        assert_eq!(report.total_pixels, 8);
         assert_eq!(class_counts[&0], 1);
         assert_eq!(class_counts[&1], 3);
         assert_eq!(class_counts[&2], 4);

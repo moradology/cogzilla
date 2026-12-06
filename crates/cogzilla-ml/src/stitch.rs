@@ -98,7 +98,7 @@ pub struct StitchPatch {
     /// Planar `(C, H, W)` `f32` values.
     pub data: Vec<f32>,
     /// Optional planar `(C, H, W)` exact `i64` values preserved when decoded from integer
-    /// SafeTensors dtypes so `center-crop` vectorization avoids `f32` rounding of large
+    /// SafeTensors dtypes so `center-crop` exports avoid `f32` rounding of large
     /// discrete class IDs.
     pub exact_i64: Option<Vec<i64>>,
     /// Optional `(H, W)` validity mask (`0` = nodata, non-zero = valid).
@@ -546,27 +546,20 @@ fn compute_mosaic_layout(patches: &[StitchPatch]) -> Result<MosaicLayout, MlErro
                 p.channels
             )));
         }
-        let p_res_x = p.affine[0];
-        let p_res_y = -p.affine[4];
-        if (p_res_x - res_x).abs() > 1e-6 * res_x.max(1.0)
-            || (p_res_y - res_y).abs() > 1e-6 * res_y.max(1.0)
-        {
-            return Err(MlError::InvalidArgument(format!(
-                "mixed pixel resolution in stitch inputs: patch {:?} has ({p_res_x}, {p_res_y}) vs ({res_x}, {res_y})",
-                p.patch_id
-            )));
-        }
         let dx_px = (p.affine[2] - ref_x) / res_x;
         let dy_px = (ref_y - p.affine[5]) / res_y;
-        let dx_residual = (dx_px - dx_px.round()).abs();
-        let dy_residual = (dy_px - dy_px.round()).abs();
-        if !dx_px.is_finite()
-            || !dy_px.is_finite()
-            || dx_residual > GRID_SUBPIXEL_TOLERANCE
-            || dy_residual > GRID_SUBPIXEL_TOLERANCE
+        let dx = dx_px - dx_px.round();
+        let dy = dy_px - dy_px.round();
+        let far_x = dx + f64::from(p.width) * ((p.affine[0] - res_x) / res_x);
+        let far_y = dy + f64::from(p.height) * ((-p.affine[4] - res_y) / res_y);
+        let skew_x = f64::from(p.height) * p.affine[1] / res_x;
+        let skew_y = -f64::from(p.width) * p.affine[3] / res_y;
+        if [dx, dy, far_x, far_y, dx + skew_x, dy + skew_y, far_x + skew_x, far_y + skew_y]
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > GRID_SUBPIXEL_TOLERANCE)
         {
             return Err(MlError::InvalidArgument(format!(
-                "patch {:?} has subpixel grid offset ({dx_px:.6}, {dy_px:.6}) px relative to reference patch {:?} (residual ({dx_residual:.6}, {dy_residual:.6}) px > tolerance {GRID_SUBPIXEL_TOLERANCE}); all stitch patches must share an aligned pixel grid",
+                "patch {:?} has subpixel grid offset relative to {:?}: near ({dx}, {dy}), far ({far_x}, {far_y}) reference pixels",
                 p.patch_id, patches[0].patch_id
             )));
         }
@@ -682,92 +675,101 @@ fn blend_strip(
     let channels = layout.channels;
     let strip_pixels = strip_h * out_w;
 
+    if blend == BlendMode::CenterCrop {
+        return center_crop_strip(
+            patches,
+            layout,
+            row_start..row_start + strip_h,
+            channels,
+            nodata_fill,
+            |patch, i| patch.data[i].is_finite().then_some(patch.data[i]),
+        );
+    }
     let mut out = vec![nodata_fill; channels * strip_pixels];
+    let mut num = vec![0.0f64; channels * strip_pixels];
+    let mut den = vec![0.0f64; channels * strip_pixels];
 
-    match blend {
-        BlendMode::Hann => {
-            let mut num = vec![0.0f64; channels * strip_pixels];
-            let mut den = vec![0.0f64; channels * strip_pixels];
-
-            for (p_idx, patch) in patches.iter().enumerate() {
-                let (pw, ph) = (patch.width as usize, patch.height as usize);
-                let oy = layout.offsets[p_idx].1;
-                if oy >= row_start + strip_h || oy + ph <= row_start {
-                    continue;
-                }
-                if hann_wx.len() != pw {
-                    hann_wx.clear();
-                    hann_wx.extend((0..pw).map(|x| hann_weight_1d(x, pw)));
-                }
-                let wx = &hann_wx[..];
-                let patch_pixels = pw * ph;
-                visit_patch_strip(
-                    patch,
-                    layout.offsets[p_idx],
-                    out_w,
-                    row_start,
-                    strip_h,
-                    |py| hann_weight_1d(py, ph),
-                    |&wy, px, dst_pix, src_pix| {
-                        let w = wy * wx[px];
-                        for c in 0..channels {
-                            let val = patch.data[c * patch_pixels + src_pix];
-                            if val.is_finite() {
-                                let idx = c * strip_pixels + dst_pix;
-                                num[idx] += w * f64::from(val);
-                                den[idx] += w;
-                            }
-                        }
-                    },
-                );
-            }
-
-            for i in 0..out.len() {
-                if den[i] > 0.0 {
-                    out[i] = (num[i] / den[i]) as f32;
-                }
-            }
+    for (p_idx, patch) in patches.iter().enumerate() {
+        let (pw, ph) = (patch.width as usize, patch.height as usize);
+        let oy = layout.offsets[p_idx].1;
+        if oy >= row_start + strip_h || oy + ph <= row_start {
+            continue;
         }
-        BlendMode::CenterCrop => {
-            let mut best_dist = vec![f64::INFINITY; channels * strip_pixels];
-
-            for (p_idx, patch) in patches.iter().enumerate() {
-                let (pw, ph) = (patch.width as usize, patch.height as usize);
-                let patch_pixels = pw * ph;
-                let cx = 0.5 * ((pw as f64) - 1.0);
-                let cy = 0.5 * ((ph as f64) - 1.0);
-                visit_patch_strip(
-                    patch,
-                    layout.offsets[p_idx],
-                    out_w,
-                    row_start,
-                    strip_h,
-                    |py| ((py as f64) - cy).abs(),
-                    |&dy, px, dst_pix, src_pix| {
-                        let dist = dy.max(((px as f64) - cx).abs());
-                        for c in 0..channels {
-                            let val = patch.data[c * patch_pixels + src_pix];
-                            if val.is_finite() {
-                                let idx = c * strip_pixels + dst_pix;
-                                if dist < best_dist[idx] {
-                                    best_dist[idx] = dist;
-                                    out[idx] = val;
-                                }
-                            }
-                        }
-                    },
-                );
-            }
+        if hann_wx.len() != pw {
+            hann_wx.clear();
+            hann_wx.extend((0..pw).map(|x| hann_weight_1d(x, pw)));
         }
+        let wx = &hann_wx[..];
+        let patch_pixels = pw * ph;
+        visit_patch_strip(
+            patch,
+            layout.offsets[p_idx],
+            out_w,
+            row_start,
+            strip_h,
+            |py| hann_weight_1d(py, ph),
+            |&wy, px, dst_pix, src_pix| {
+                let w = wy * wx[px];
+                for c in 0..channels {
+                    let val = patch.data[c * patch_pixels + src_pix];
+                    if val.is_finite() {
+                        let idx = c * strip_pixels + dst_pix;
+                        num[idx] += w * f64::from(val);
+                        den[idx] += w;
+                    }
+                }
+            },
+        );
     }
 
+    for i in 0..out.len() {
+        if den[i] > 0.0 {
+            out[i] = (num[i] / den[i]) as f32;
+        }
+    }
     out
 }
 
-#[derive(Clone, Copy)]
-enum SelectedBand0 {
-    Int(i64),
-    Float(f64),
+/// Select per-band values directly from their native planes. Equal distances keep
+/// the first valid patch, just like the floating-point blend.
+fn center_crop_strip<'a, T: Copy>(
+    patches: &'a [StitchPatch],
+    layout: &MosaicLayout,
+    rows: std::ops::Range<usize>,
+    channels: usize,
+    fill: T,
+    value: impl Fn(&'a StitchPatch, usize) -> Option<T>,
+) -> Vec<T> {
+    let width = layout.width as usize;
+    let pixels = width * rows.len();
+    let mut out = vec![fill; channels * pixels];
+    let mut best = vec![f64::INFINITY; out.len()];
+    for (patch, &offset) in patches.iter().zip(&layout.offsets) {
+        let patch_pixels = patch.width as usize * patch.height as usize;
+        let cx = 0.5 * (f64::from(patch.width) - 1.0);
+        let cy = 0.5 * (f64::from(patch.height) - 1.0);
+        visit_patch_strip(
+            patch,
+            offset,
+            width,
+            rows.start,
+            rows.len(),
+            |y| (y as f64 - cy).abs(),
+            |&dy, x, dst, src| {
+                let dist = dy.max((x as f64 - cx).abs());
+                for c in 0..channels {
+                    let idx = c * pixels + dst;
+                    if dist < best[idx]
+                        && let Some(v) = value(patch, c * patch_pixels + src)
+                    {
+                        best[idx] = dist;
+                        out[idx] = v;
+                    }
+                }
+            },
+        );
+    }
+    out
 }
 
 /// Center-crop band 0 directly into `f64` for discrete vector polygonization, preserving exact
@@ -776,57 +778,24 @@ fn blend_center_crop_band0_f64(
     patches: &[StitchPatch],
     layout: &MosaicLayout,
 ) -> Result<Vec<f64>, MlError> {
-    let out_w = layout.width as usize;
-    let out_h = layout.height as usize;
-    let pixels = out_w * out_h;
-    let mut best_dist = vec![f64::INFINITY; pixels];
-    let mut selected: Vec<Option<(usize, SelectedBand0)>> = vec![None; pixels];
-
-    for (p_idx, patch) in patches.iter().enumerate() {
-        let cx = 0.5 * ((patch.width as f64) - 1.0);
-        let cy = 0.5 * ((patch.height as f64) - 1.0);
-        visit_patch_strip(
-            patch,
-            layout.offsets[p_idx],
-            out_w,
-            0,
-            out_h,
-            |py| ((py as f64) - cy).abs(),
-            |&dy, px, dst_pix, src_pix| {
-                let dist = dy.max(((px as f64) - cx).abs());
-                if let Some(ref ints) = patch.exact_i64 {
-                    if dist < best_dist[dst_pix] {
-                        best_dist[dst_pix] = dist;
-                        selected[dst_pix] = Some((p_idx, SelectedBand0::Int(ints[src_pix])));
-                    }
-                } else {
-                    let val = patch.data[src_pix];
-                    if val.is_finite() && dist < best_dist[dst_pix] {
-                        best_dist[dst_pix] = dist;
-                        selected[dst_pix] = Some((p_idx, SelectedBand0::Float(f64::from(val))));
-                    }
-                }
-            },
-        );
-    }
-
-    let mut out = Vec::with_capacity(pixels);
-    for entry in selected {
-        match entry {
-            None => out.push(f64::NAN),
-            Some((_, SelectedBand0::Float(v))) => out.push(v),
-            Some((p_idx, SelectedBand0::Int(id))) => {
-                if !(-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&id) {
-                    return Err(MlError::InvalidArgument(format!(
-                        "patch {:?} class ID {id} exceeds exact 53-bit integer range (+/-{MAX_EXACT_F64_INT}) supported for vector polygonization",
-                        patches[p_idx].patch_id
-                    )));
-                }
-                out.push(id as f64);
-            }
+    let selected = center_crop_strip(patches, layout, 0..layout.height as usize, 1, Ok(f64::NAN), |patch, i| {
+        if let Some(ids) = &patch.exact_i64 {
+            let id = ids[i];
+            Some(if (-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&id) {
+                Ok(id as f64)
+            } else {
+                Err((patch.patch_id.as_str(), id))
+            })
+        } else {
+            let v = patch.data[i];
+            v.is_finite().then_some(Ok(f64::from(v)))
         }
-    }
-    Ok(out)
+    });
+    selected.into_iter().collect::<Result<_, _>>().map_err(|(patch_id, id)| {
+        MlError::InvalidArgument(format!(
+            "patch {patch_id:?} class ID {id} exceeds the exact integer range of f64 for polygonization"
+        ))
+    })
 }
 
 /// Flat `(C, H, W)` stitched `f32` grid with spatial metadata: `(data, width, height, channels, epsg, bbox)`.
@@ -859,6 +828,41 @@ pub fn stitch_to_f32_grid(
     ))
 }
 
+/// Choose an exact signed output type. Reserve an unused fill when none is supplied.
+fn integer_cog_type(patches: &[StitchPatch], nodata: Option<f32>) -> Result<(GeoTiffSample, i64), MlError> {
+    let mut min = i64::MAX;
+    let mut max = i64::MIN;
+    for &id in patches.iter().filter_map(|p| p.exact_i64.as_ref()).flatten() {
+        min = min.min(id);
+        max = max.max(id);
+    }
+    let fits_i32 = i32::try_from(min).is_ok() && i32::try_from(max).is_ok();
+    let fill = match nodata {
+        Some(v)
+            if v.is_finite()
+                && v.fract() == 0.0
+                && (-2.0_f64.powi(63)..2.0_f64.powi(63)).contains(&f64::from(v)) =>
+        {
+            v as i64
+        }
+        Some(_) => {
+            return Err(MlError::InvalidArgument("integer COG requires integer nodata in i64 range".into()));
+        }
+        None if fits_i32 && min > i64::from(i32::MIN) => i64::from(i32::MIN),
+        None if fits_i32 && max < i64::from(i32::MAX) => i64::from(i32::MAX),
+        None if min > i64::MIN => i64::MIN,
+        None if max < i64::MAX => i64::MAX,
+        None => {
+            return Err(MlError::InvalidArgument(
+                "supply integer nodata for full-range I64 predictions".into(),
+            ));
+        }
+    };
+    let sample =
+        if fits_i32 && i32::try_from(fill).is_ok() { GeoTiffSample::I32 } else { GeoTiffSample::I64 };
+    Ok((sample, fill))
+}
+
 /// Stitch `patches` and write output as a bounded-RAM tiled COG or vectorized GeoParquet /
 /// GeoJSONSeq / GeoJSON file.
 pub fn stitch_patches(
@@ -871,7 +875,19 @@ pub fn stitch_patches(
     let features_emitted = match cfg.format {
         StitchOutputFormat::Cog => {
             let ts = cfg.tile_size.max(16);
-            let nodata_str = cfg.nodata.map(|v| v.to_string()).unwrap_or_else(|| "nan".to_string());
+            let integer = (cfg.blend == BlendMode::CenterCrop
+                && patches.iter().all(|p| p.exact_i64.is_some()))
+            .then(|| integer_cog_type(patches, cfg.nodata))
+            .transpose()?;
+            let (sample, nodata_str, pad) = if let Some((sample, fill)) = integer {
+                (sample, fill.to_string(), fill.to_le_bytes().to_vec())
+            } else {
+                (
+                    GeoTiffSample::F32,
+                    cfg.nodata.map_or_else(|| "nan".into(), |v| v.to_string()),
+                    nodata_fill.to_le_bytes().to_vec(),
+                )
+            };
             let extra_samples = vec![0u16; layout.channels.saturating_sub(1)];
             let bands = u16::try_from(layout.channels).map_err(|_| {
                 MlError::InvalidArgument(format!(
@@ -883,7 +899,7 @@ pub fn stitch_patches(
                 width: layout.width,
                 height: layout.height,
                 bands,
-                sample: GeoTiffSample::F32,
+                sample,
                 sample_format_tag: true,
                 layout: GeoTiffLayout::Planar,
                 photometric: GeoTiffPhotometric::MinIsBlack,
@@ -903,7 +919,7 @@ pub fn stitch_patches(
 
             // Bounded-RAM tile-strip cache: only one `ts`-row strip is materialized at a time!
             let mut cached_ty: Option<u32> = None;
-            let mut cached_strip: Vec<f32> = Vec::new();
+            let mut cached_strip: Vec<u8> = Vec::new();
             let mut cached_strip_h: usize = 0;
             let mut hann_wx: Vec<f64> = Vec::new();
 
@@ -911,15 +927,34 @@ pub fn stitch_patches(
                 if cached_ty != Some(ty) {
                     let row_start = (ty * ts) as usize;
                     let strip_h = (ts as usize).min((layout.height as usize).saturating_sub(row_start));
-                    cached_strip = blend_strip(
-                        patches,
-                        &layout,
-                        row_start,
-                        strip_h,
-                        cfg.blend,
-                        nodata_fill,
-                        &mut hann_wx,
-                    );
+                    cached_strip = if let Some((_, fill)) = integer {
+                        let ids = center_crop_strip(
+                            patches,
+                            &layout,
+                            row_start..row_start + strip_h,
+                            layout.channels,
+                            fill,
+                            |patch, i| patch.exact_i64.as_ref().map(|ids| ids[i]),
+                        );
+                        if sample == GeoTiffSample::I32 {
+                            ids.into_iter().flat_map(|v| (v as i32).to_le_bytes()).collect()
+                        } else {
+                            ids.into_iter().flat_map(i64::to_le_bytes).collect()
+                        }
+                    } else {
+                        blend_strip(
+                            patches,
+                            &layout,
+                            row_start,
+                            strip_h,
+                            cfg.blend,
+                            nodata_fill,
+                            &mut hann_wx,
+                        )
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes)
+                        .collect()
+                    };
                     cached_strip_h = strip_h;
                     cached_ty = Some(ty);
                 }
@@ -931,18 +966,15 @@ pub fn stitch_patches(
                 let band_base = (band as usize) * strip_pixels;
 
                 // Pre-fill padded tile area with nodata_fill
-                let nd_bytes = nodata_fill.to_le_bytes();
-                for chunk in dst.chunks_exact_mut(4) {
-                    chunk.copy_from_slice(&nd_bytes);
+                let size = sample.byte_width();
+                for chunk in dst.chunks_exact_mut(size) {
+                    chunk.copy_from_slice(&pad[..size]);
                 }
                 for ly in 0..valid_h {
-                    let src_row = band_base + ly * (layout.width as usize) + col_start;
-                    let dst_row = ly * tile_w;
-                    for lx in 0..valid_w {
-                        let v = cached_strip[src_row + lx].to_le_bytes();
-                        let off = (dst_row + lx) * 4;
-                        dst[off..off + 4].copy_from_slice(&v);
-                    }
+                    let src = (band_base + ly * layout.width as usize + col_start) * size;
+                    let dst_row = ly * tile_w * size;
+                    dst[dst_row..dst_row + valid_w * size]
+                        .copy_from_slice(&cached_strip[src..src + valid_w * size]);
                 }
             })
             .map_err(|e| MlError::Raster(format!("failed to encode stitched COG: {e}")))?;
@@ -1019,15 +1051,28 @@ fn extract_vector_features(
                 vmax = vmax.max(v);
             }
         }
-        if !vmin.is_finite() || !vmax.is_finite() || inc <= 0.0 {
+        if !inc.is_finite() || inc <= 0.0 {
+            return Err(MlError::InvalidArgument("isoband increment must be finite and positive".into()));
+        }
+        if !vmin.is_finite() {
             return Ok(out);
         }
+        const MAX_LEVELS: usize = 256;
         let step = f64::from(inc);
-        let mut levels = Vec::new();
-        let mut lv = (vmin / step).floor() * step;
-        while lv <= vmax + step && levels.len() < 256 {
-            levels.push(lv);
-            lv += step;
+        let first = (vmin / step).floor();
+        let last = (vmax / step).floor();
+        if !first.is_finite() || !last.is_finite() {
+            return Err(MlError::InvalidArgument("isoband increment is below grid value precision".into()));
+        }
+        let count = last - first + 2.0;
+        if !count.is_finite() || count > MAX_LEVELS as f64 {
+            return Err(MlError::InvalidArgument(format!(
+                "isobands require {count} thresholds, limit is {MAX_LEVELS}"
+            )));
+        }
+        let levels: Vec<_> = (0..count as usize).map(|i| (first + i as f64) * step).collect();
+        if levels.iter().any(|v| !v.is_finite()) || levels.windows(2).any(|p| p[0] >= p[1]) {
+            return Err(MlError::InvalidArgument("isoband increment is below grid value precision".into()));
         }
         let bands = march_isobands(grid, &levels, 0).map_err(MlError::Raster)?;
         for (idx, band) in bands.into_iter().enumerate() {
@@ -1082,11 +1127,8 @@ fn reproject_polygons(
         for ring in poly {
             let mut out_ring = Vec::with_capacity(ring.len());
             for &[x, y] in ring {
-                let (lon, lat) = if src_crs.is_geographic() {
-                    (x, y)
-                } else {
-                    src_crs.to_lonlat_deg(x, y)
-                };
+                let (lon, lat) =
+                    if src_crs.is_wgs84_degrees() { (x, y) } else { src_crs.to_lonlat_deg(x, y) };
                 xmin = xmin.min(lon);
                 ymin = ymin.min(lat);
                 xmax = xmax.max(lon);
@@ -1396,6 +1438,14 @@ mod tests {
             valid_mask: None,
         };
 
+        let mut tiny = base.clone();
+        tiny.epsg = 4326;
+        tiny.affine = [1e-6, 0.0, 0.0, 0.0, -1e-6, 2e-6];
+        let mut adjacent = tiny.clone();
+        adjacent.affine[2] = 2e-6;
+        adjacent.affine[0] = 1.5e-6;
+        assert!(compute_mosaic_layout(&[tiny, adjacent]).is_err());
+
         // Aligned control: second patch starts at exact integer pixel offset x = 2.0.
         let aligned = StitchPatch {
             patch_id: "p_aligned".into(),
@@ -1454,8 +1504,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn center_crop_vector_preserves_large_i32_class_ids_across_f32_boundary() {
+    #[tokio::test]
+    async fn center_crop_vector_and_cog_preserve_large_i32_class_ids_across_f32_boundary() {
         use crate::tensor::{TensorEntry, encode_safetensors, i32_slice_to_le_bytes};
 
         let dir = std::env::temp_dir().join(format!(
@@ -1506,6 +1556,24 @@ mod tests {
             .collect();
         class_ids.sort();
         assert_eq!(class_ids, vec![16_777_216, 16_777_217]);
+
+        use cogzilla_tiler::{CogReader, MemoryByteStore, TilerContext};
+        let cog = dir.join("classes.tif");
+        stitch_patches(
+            &patches,
+            &StitchConfig { blend: BlendMode::CenterCrop, out: cog.clone(), ..Default::default() },
+        )
+        .unwrap();
+        let store = MemoryByteStore::new();
+        store.insert("mem://classes.tif", std::fs::read(cog).unwrap());
+        let reader =
+            CogReader::open(std::sync::Arc::new(TilerContext::new(store, 1 << 20)), "mem://classes.tif")
+                .await
+                .unwrap();
+        assert_eq!(reader.cog.index.full_res().sample_type, cogzilla_tiler::SampleType::Int32);
+        let tiles = reader.ctx.get_blocks(&reader.cog, 0, &[Some(0)]).await.unwrap();
+        let band = &tiles[0].as_ref().unwrap().bands[0].data;
+        assert_eq!([band.get_f64(0), band.get_f64(1)], [16_777_216.0, 16_777_217.0]);
 
         // Also verify out-of-precision I64 class ID (> 2^53) is rejected rather than silently merged.
         let mut overflow_patch = patches[0].clone();
@@ -1736,6 +1804,27 @@ mod tests {
     }
 
     #[test]
+    fn vector_coordinates_apply_nad27_shift_and_isobands_report_limit() {
+        let nad27 = CrsModel::from_epsg(4267).unwrap();
+        let (polygons, _) = reproject_polygons(&[vec![vec![[-100.0, 40.0]]]], &nad27).unwrap();
+        let [lon, lat] = polygons[0][0][0];
+        assert!((lon + 100.00041762).abs() < 1e-8 && (lat - 40.00000948).abs() < 1e-8);
+
+        let grid = ContourGrid {
+            width: 2,
+            height: 2,
+            origin_x: 0.0,
+            origin_y: 1.0,
+            step_x: 1.0,
+            step_y: -1.0,
+            values: vec![0.0, 300.0, 0.0, 300.0],
+        };
+        let cfg = StitchConfig { isoband_increment: Some(1.0), ..Default::default() };
+        let err = extract_vector_features(&grid, &CrsModel::Geographic, &cfg).err().unwrap();
+        assert!(err.to_string().contains("302 thresholds, limit is 256"));
+    }
+
+    #[test]
     fn stitch_isobands_and_ignore_class_vector_outputs() {
         let dir = std::env::temp_dir().join(format!(
             "cogzilla_ml_test_stitch_vec_{}",
@@ -1808,5 +1897,20 @@ mod tests {
         assert_eq!(&pq_bytes[..4], b"PAR1");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vectorize_isobands_rejects_f64_step_overflow() {
+        let grid = ContourGrid {
+            width: 2,
+            height: 2,
+            origin_x: -122.495,
+            origin_y: 37.795,
+            step_x: 0.01,
+            step_y: -0.01,
+            values: vec![1e308, 1e308, 1e308, 1e308],
+        };
+        let cfg = StitchConfig { isoband_increment: Some(0.5), ..Default::default() };
+        assert!(extract_vector_features(&grid, &CrsModel::Geographic, &cfg).is_err());
     }
 }

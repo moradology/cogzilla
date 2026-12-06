@@ -21,6 +21,47 @@ pub async fn load_zone_features<S: ByteStore + Clone>(
     query_bbox: Option<[f64; 4]>,
     attribute: Option<&str>,
 ) -> Result<(Vec<ZoneFeature>, CrsModel), MlError> {
+    load_zones(store, uri, |_| Ok(query_bbox), attribute).await
+}
+
+/// Sample queries use WGS84, while both the spatial index and geometry use the layer CRS.
+pub(crate) async fn load_wgs84_zones<S: ByteStore + Clone>(
+    store: S,
+    uri: &str,
+    bbox: Option<[f64; 4]>,
+) -> Result<(Vec<ZoneFeature>, CrsModel), MlError> {
+    load_zones(store, uri, |crs| bbox.map(|bb| wgs84_bbox_to_crs(crs, bb)).transpose(), None).await
+}
+
+pub(crate) fn wgs84_bbox_to_crs(crs: &CrsModel, bb: [f64; 4]) -> Result<[f64; 4], MlError> {
+    if crs.is_wgs84_degrees() {
+        return Ok(bb);
+    }
+    let mut bounds = CrsModel::Geographic
+        .transform_bbox(crs, bb)
+        .ok_or_else(|| MlError::InvalidArgument(format!("cannot project WGS84 bounds {bb:?}")))?;
+    // A polar parallel reaches its extrema on the four cardinal meridians, which
+    // need not coincide with any of the regular perimeter samples.
+    if let CrsModel::PolarStereographic(ps) = crs.unshifted() {
+        for quadrant in 0..4 {
+            let lon = bb[0] + (ps.lon0.to_degrees() + f64::from(quadrant) * 90.0 - bb[0]).rem_euclid(360.0);
+            if lon <= bb[2] {
+                for lat in [bb[1], bb[3]] {
+                    let (x, y) = crs.from_lonlat_deg(lon, lat);
+                    bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
+                }
+            }
+        }
+    }
+    Ok(bounds)
+}
+
+async fn load_zones<S: ByteStore + Clone>(
+    store: S,
+    uri: &str,
+    query: impl FnOnce(&CrsModel) -> Result<Option<[f64; 4]>, MlError>,
+    attribute: Option<&str>,
+) -> Result<(Vec<ZoneFeature>, CrsModel), MlError> {
     let lower = uri
         .split(['?', '#'])
         .next()
@@ -31,11 +72,12 @@ pub async fn load_zone_features<S: ByteStore + Clone>(
         let text = std::str::from_utf8(&rr.bytes).map_err(|e| {
             MlError::InvalidArgument(format!("GeoJSON {uri:?} is not valid UTF-8: {e}"))
         })?;
-        return parse_geojson_features(text, query_bbox);
+        return parse_geojson_with_query(text, query);
     }
 
     let source = ZoneSource::open_with_store(store, uri, DEFAULT_MAX_ZONES_BYTES).await?;
     let crs = resolve_zone_crs(source.crs_info().as_ref())?;
+    let query_bbox = query(&crs)?;
     let cols: Option<Vec<String>> = attribute.map(|a| vec![a.to_string()]);
     let mut stream = source
         .prepare_query(query_bbox, None, cols.as_deref(), DEFAULT_MAX_FEATURES)
@@ -89,6 +131,13 @@ pub fn parse_geojson_features(
     text: &str,
     query_bbox: Option<[f64; 4]>,
 ) -> Result<(Vec<ZoneFeature>, CrsModel), MlError> {
+    parse_geojson_with_query(text, |_| Ok(query_bbox))
+}
+
+fn parse_geojson_with_query(
+    text: &str,
+    query: impl FnOnce(&CrsModel) -> Result<Option<[f64; 4]>, MlError>,
+) -> Result<(Vec<ZoneFeature>, CrsModel), MlError> {
     let default_crs = CrsModel::from_epsg(4326).expect("EPSG:4326");
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -103,6 +152,7 @@ pub fn parse_geojson_features(
     } else {
         (geojson_str_to_zone_features(trimmed, None)?, default_crs)
     };
+    let query_bbox = query(&crs)?;
     out.retain(|f| {
         !matches!(f.geometry, ZoneGeometry::Null)
             && match (query_bbox, f.geometry.bbox()) {

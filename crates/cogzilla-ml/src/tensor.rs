@@ -292,6 +292,8 @@ pub fn decode_safetensors(bytes: &[u8]) -> Result<DecodedSafeTensors<'_>, Tensor
     let mut metadata = BTreeMap::new();
     let mut tensors = BTreeMap::new();
 
+    let mut spans = Vec::with_capacity(obj.len());
+    let index = |v: &Value| usize::try_from(v.as_u64()?).ok();
     for (key, val) in obj {
         if key == "__metadata__" {
             if let Some(m) = val.as_object() {
@@ -320,9 +322,9 @@ pub fn decode_safetensors(bytes: &[u8]) -> Result<DecodedSafeTensors<'_>, Tensor
         let mut shape = Vec::with_capacity(shape_arr.len());
         let mut elems = 1usize;
         for d in shape_arr {
-            let dim = d.as_u64().ok_or_else(|| {
+            let dim = index(d).ok_or_else(|| {
                 TensorError::InvalidSafeTensors(format!("invalid shape dim in tensor {key:?}"))
-            })? as usize;
+            })?;
             elems = elems.checked_mul(dim).ok_or_else(|| {
                 TensorError::InvalidSafeTensors(format!("shape overflow in tensor {key:?}"))
             })?;
@@ -335,12 +337,12 @@ pub fn decode_safetensors(bytes: &[u8]) -> Result<DecodedSafeTensors<'_>, Tensor
             .ok_or_else(|| {
                 TensorError::InvalidSafeTensors(format!("tensor {key:?} missing data_offsets"))
             })?;
-        let start = offsets[0].as_u64().ok_or_else(|| {
+        let start = index(&offsets[0]).ok_or_else(|| {
             TensorError::InvalidSafeTensors(format!("invalid start offset for {key:?}"))
-        })? as usize;
-        let end = offsets[1].as_u64().ok_or_else(|| {
+        })?;
+        let end = index(&offsets[1]).ok_or_else(|| {
             TensorError::InvalidSafeTensors(format!("invalid end offset for {key:?}"))
-        })? as usize;
+        })?;
         if start > end || end > payload.len() {
             return Err(TensorError::InvalidSafeTensors(format!(
                 "tensor {key:?} data_offsets [{start}, {end}] out of payload bounds {}",
@@ -357,7 +359,22 @@ pub fn decode_safetensors(bytes: &[u8]) -> Result<DecodedSafeTensors<'_>, Tensor
                 expected_bytes
             )));
         }
+        spans.push((start, end));
         tensors.insert(key.clone(), (dtype, shape, &payload[start..end]));
+    }
+
+    spans.sort_unstable();
+    let mut cursor = 0;
+    for (start, end) in spans {
+        if start != cursor {
+            return Err(TensorError::InvalidSafeTensors(format!(
+                "expected contiguous payload at {cursor}, found tensor at {start}"
+            )));
+        }
+        cursor = end;
+    }
+    if cursor != payload.len() {
+        return Err(TensorError::InvalidSafeTensors("unclaimed trailing payload".into()));
     }
 
     Ok(DecodedSafeTensors {
@@ -798,6 +815,28 @@ mod tests {
         assert_eq!(entries[0].1, br#"{"ok":true}"#);
         assert_eq!(entries[1].0, long_path);
         assert_eq!(entries[1].1, b"payload-bytes-12345");
+    }
+
+    #[test]
+    fn safetensors_spans_must_partition_the_payload_in_offset_order() {
+        let decode = |spans: &[(usize, usize)]| {
+            let header: BTreeMap<_, _> = spans
+                .iter()
+                .enumerate()
+                .map(|(i, &(a, b))| {
+                    (i.to_string(), serde_json::json!({"dtype":"U8","shape":[b-a],"data_offsets":[a,b]}))
+                })
+                .collect();
+            let header = serde_json::to_vec(&header).unwrap();
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(header);
+            bytes.extend([7, 9]);
+            decode_safetensors(&bytes).is_ok()
+        };
+        assert!(!decode(&[(1, 2)])); // leading hole
+        assert!(!decode(&[(0, 1)])); // trailing byte
+        assert!(!decode(&[(0, 2), (1, 2)])); // overlap
+        assert!(decode(&[(1, 2), (0, 1), (1, 1)]));
     }
 
     #[test]
