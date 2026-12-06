@@ -1938,157 +1938,41 @@ mod tests {
         planar_rgba: bool,
         with_mask_ifd: bool,
     ) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-
-        let tw = 16u32;
-        let th = 16u32;
-        let px = (tw * th) as usize;
-
+        use cogzilla_tiff::fixture::RawTiffBuilder;
+        let (tw, th, px) = (16u32, 16u32, 256usize);
         if planar_rgba {
-            // 4 planes (R, G, B, A), 1 tile per plane = 4 tiles of 256 bytes each.
-            let tile_r = vec![100u8; px];
-            let tile_g = vec![150u8; px];
-            let tile_b = vec![200u8; px];
             let mut tile_a = vec![255u8; px];
-            // Top half transparent (alpha=0), bottom half opaque (alpha=255)
-            for p in &mut tile_a[..px / 2] {
-                *p = 0;
+            tile_a[..px / 2].fill(0);
+            let mut b = RawTiffBuilder::new(tw, th)
+                .bands(4)
+                .photometric(2)
+                .planar(2)
+                .extra_samples(2)
+                .sample_format(1)
+                .tiled(tw, th)
+                .tiles_bytes(vec![vec![100u8; px], vec![150u8; px], vec![200u8; px], tile_a]);
+            if let Some(off) = ifd_offset_override {
+                b = b.ifd_at_tail(off);
             }
-
-            let ifd_off = ifd_offset_override.unwrap_or(8);
-            buf.extend_from_slice(&(ifd_off as u32).to_le_bytes());
-            if buf.len() < ifd_off {
-                buf.resize(ifd_off, 0);
-            }
-
-            let num_entries = 13u16;
-            let extra_start = ifd_off + 2 + (num_entries as usize) * 12 + 4;
-            let bps_off = extra_start;
-            let offs_off = bps_off + 8; // 4 * u16
-            let cnts_off = offs_off + 16; // 4 * u32
-            let data_off = cnts_off + 16; // 4 * u32
-
-            let t0 = data_off as u32;
-            let t1 = t0 + px as u32;
-            let t2 = t1 + px as u32;
-            let t3 = t2 + px as u32;
-
-            let entries: [(u16, u16, u32, u32); 13] = [
-                (256, 4, 1, tw),              // ImageWidth
-                (257, 4, 1, th),              // ImageLength
-                (258, 3, 4, bps_off as u32),  // BitsPerSample = [8,8,8,8]
-                (259, 3, 1, 1),               // Compression = None
-                (262, 3, 1, 2),               // Photometric = RGB
-                (277, 3, 1, 4),               // SamplesPerPixel = 4
-                (284, 3, 1, 2),               // PlanarConfiguration = Planar
-                (322, 4, 1, tw),              // TileWidth
-                (323, 4, 1, th),              // TileLength
-                (324, 4, 4, offs_off as u32), // TileOffsets
-                (325, 4, 4, cnts_off as u32), // TileByteCounts
-                (338, 3, 1, 2),               // ExtraSamples = Unassociated Alpha
-                (339, 3, 1, 1),               // SampleFormat = UnsignedInt
-            ];
-            buf.extend_from_slice(&num_entries.to_le_bytes());
-            for (tag, ty, cnt, val) in entries {
-                buf.extend_from_slice(&tag.to_le_bytes());
-                buf.extend_from_slice(&ty.to_le_bytes());
-                buf.extend_from_slice(&cnt.to_le_bytes());
-                buf.extend_from_slice(&val.to_le_bytes());
-            }
-            buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD
-            for _ in 0..4 {
-                buf.extend_from_slice(&8u16.to_le_bytes());
-            }
-            for o in [t0, t1, t2, t3] {
-                buf.extend_from_slice(&o.to_le_bytes());
-            }
-            for _ in 0..4 {
-                buf.extend_from_slice(&(px as u32).to_le_bytes());
-            }
-            buf.extend_from_slice(&tile_r);
-            buf.extend_from_slice(&tile_g);
-            buf.extend_from_slice(&tile_b);
-            buf.extend_from_slice(&tile_a);
-            return buf;
+            return b.build();
         }
-
-        // Single-band uint8 tiled TIFF, optionally with internal 1-bit mask IFD.
-        let tile_data = vec![77u8; px];
-        // 1-bit mask: 16x16 = 256 bits = 32 bytes. Top 8 rows = 0x00 (masked), bottom 8 rows = 0xFF (valid).
-        let mut mask_data = vec![0xFFu8; px / 8];
-        for b in &mut mask_data[..px / 16] {
-            *b = 0x00;
+        let mut b = RawTiffBuilder::new(tw, th).tiled(tw, th).pixels_bytes(vec![77u8; px]);
+        if let Some(off) = ifd_offset_override {
+            b = b.ifd_at_tail(off);
         }
-
-        let ifd0_off = ifd_offset_override.unwrap_or(8);
-        buf.extend_from_slice(&(ifd0_off as u32).to_le_bytes());
-        if buf.len() < ifd0_off {
-            buf.resize(ifd0_off, 0);
-        }
-
-        let n0 = 11u16;
-        let ifd0_end = ifd0_off + 2 + (n0 as usize) * 12 + 4;
-        let data0_off = ifd0_end;
-        let ifd1_off = if with_mask_ifd {
-            data0_off + tile_data.len()
-        } else {
-            0
-        };
-        let n1 = 12u16;
-        let mask_data_off = ifd1_off + 2 + (n1 as usize) * 12 + 4;
-
-        let entries0: [(u16, u16, u32, u32); 11] = [
-            (256, 4, 1, tw),
-            (257, 4, 1, th),
-            (258, 3, 1, 8),
-            (259, 3, 1, 1),
-            (262, 3, 1, 1),
-            (277, 3, 1, 1),
-            (284, 3, 1, 1),
-            (322, 4, 1, tw),
-            (323, 4, 1, th),
-            (324, 4, 1, data0_off as u32),
-            (325, 4, 1, tile_data.len() as u32),
-        ];
-        buf.extend_from_slice(&n0.to_le_bytes());
-        for (tag, ty, cnt, val) in entries0 {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&ty.to_le_bytes());
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&(ifd1_off as u32).to_le_bytes());
-        buf.extend_from_slice(&tile_data);
-
         if with_mask_ifd {
-            let entries1: [(u16, u16, u32, u32); 12] = [
-                (254, 4, 1, 4), // NewSubfileType = 4 (transparency mask)
-                (256, 4, 1, tw),
-                (257, 4, 1, th),
-                (258, 3, 1, 1), // 1-bit mask
-                (259, 3, 1, 1),
-                (262, 3, 1, 4), // Photometric = TransparencyMask
-                (277, 3, 1, 1),
-                (284, 3, 1, 1),
-                (322, 4, 1, tw),
-                (323, 4, 1, th),
-                (324, 4, 1, mask_data_off as u32),
-                (325, 4, 1, mask_data.len() as u32),
-            ];
-            buf.extend_from_slice(&n1.to_le_bytes());
-            for (tag, ty, cnt, val) in entries1 {
-                buf.extend_from_slice(&tag.to_le_bytes());
-                buf.extend_from_slice(&ty.to_le_bytes());
-                buf.extend_from_slice(&cnt.to_le_bytes());
-                buf.extend_from_slice(&val.to_le_bytes());
-            }
-            buf.extend_from_slice(&0u32.to_le_bytes());
-            buf.extend_from_slice(&mask_data);
+            let mut mask_data = vec![0xFFu8; px / 8];
+            mask_data[..px / 16].fill(0x00);
+            b = b.page(
+                RawTiffBuilder::new(tw, th)
+                    .new_subfile_type(4)
+                    .bps(1)
+                    .photometric(4)
+                    .tiled(tw, th)
+                    .pixels_bytes(mask_data),
+            );
         }
-
-        buf
+        b.build()
     }
 
     #[tokio::test]

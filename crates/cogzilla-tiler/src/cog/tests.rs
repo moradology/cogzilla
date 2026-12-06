@@ -835,83 +835,21 @@ fn build_two_page_geotiff_u8(
     page1_val: u8,
     page1_subfile_type: Option<u32>,
 ) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-
-    let pages = [
-        (page0_dim, page0_val, None, true),
-        (page1_dim, page1_val, page1_subfile_type, false),
-    ];
-    let mut prev_next_pos: Option<usize> = None;
-
-    for (idx, (dim, val, subfile_type, write_geo)) in pages.into_iter().enumerate() {
-        if buf.len() % 2 == 1 {
-            buf.push(0);
-        }
-        let n_bytes = (dim as usize) * (dim as usize);
-        let data_off = buf.len() as u32;
-        buf.extend(std::iter::repeat_n(val, n_bytes));
-
-        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-            (256, 4, 1, dim),
-            (257, 4, 1, dim),
-            (258, 3, 1, 8),
-            (259, 3, 1, 1),
-            (262, 3, 1, 1),
-            (277, 3, 1, 1),
-            (284, 3, 1, 1),
-            (322, 4, 1, dim),
-            (323, 4, 1, dim),
-            (324, 4, 1, data_off),
-            (325, 4, 1, n_bytes as u32),
-            (339, 3, 1, 1),
-        ];
-        if let Some(st) = subfile_type {
-            entries.push((254, 4, 1, st));
-        }
-        if write_geo {
-            let scale_off = buf.len() as u32;
-            let sx = 1.0 / (dim as f64);
-            for v in [sx, sx, 0.0_f64] {
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-            let tie_off = buf.len() as u32;
-            for v in [0.0_f64, 0.0, 0.0, 0.0, 1.0, 0.0] {
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-            let gk_off = buf.len() as u32;
-            let gk: [u16; 16] = [1, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326];
-            for v in gk {
-                buf.extend_from_slice(&v.to_le_bytes());
-            }
-            entries.push((33550, 12, 3, scale_off));
-            entries.push((33922, 12, 6, tie_off));
-            entries.push((34735, 3, gk.len() as u32, gk_off));
-        }
-        entries.sort_by_key(|e| e.0);
-
-        if buf.len() % 2 == 1 {
-            buf.push(0);
-        }
-        let ifd_off = buf.len() as u32;
-        if idx == 0 {
-            buf[4..8].copy_from_slice(&ifd_off.to_le_bytes());
-        } else if let Some(pos) = prev_next_pos {
-            buf[pos..pos + 4].copy_from_slice(&ifd_off.to_le_bytes());
-        }
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, ty, count, v) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&ty.to_le_bytes());
-            buf.extend_from_slice(&count.to_le_bytes());
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        prev_next_pos = Some(buf.len());
-        buf.extend_from_slice(&0u32.to_le_bytes());
+    use cogzilla_tiff::fixture::RawTiffBuilder;
+    let mut page1 = RawTiffBuilder::new(page1_dim, page1_dim)
+        .sample_format(1)
+        .tiled(page1_dim, page1_dim)
+        .pixels_bytes(vec![page1_val; (page1_dim as usize) * (page1_dim as usize)]);
+    if let Some(st) = page1_subfile_type {
+        page1 = page1.new_subfile_type(st);
     }
-    buf
+    RawTiffBuilder::new(page0_dim, page0_dim)
+        .sample_format(1)
+        .tiled(page0_dim, page0_dim)
+        .geo_4326(0.0, 1.0, 1.0 / f64::from(page0_dim))
+        .pixels_bytes(vec![page0_val; (page0_dim as usize) * (page0_dim as usize)])
+        .page(page1)
+        .build()
 }
 
 #[tokio::test]
