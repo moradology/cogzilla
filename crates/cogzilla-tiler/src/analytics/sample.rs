@@ -33,8 +33,6 @@ use crate::point_batch::{
 use crate::profile::DiscretizedProfile;
 use crate::profile::select_cog_profile_ifd;
 
-#[cfg(feature = "stac")]
-use super::parse::names_in_expression;
 #[cfg(feature = "zarr")]
 use super::parse::{build_points_response_json, build_profile_response_json};
 #[cfg(any(feature = "stac", feature = "mosaic"))]
@@ -169,23 +167,17 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
     ds_m: Option<f64>,
 ) -> Result<SampledPointMatrix, TilerError> {
     let entry_opts = opts.entry_opts;
-    let named = opts.stac_prefix == "stac"
-        && names.len() > 1
-        && opts.expr_raw.is_some_and(|expr| names_in_expression(expr, &names));
-    if named && entry_opts.iter().any(|(own, _)| own.is_some()) {
-        return Err(TilerError::BadRequest(
-            "an expression over the results of the assets' own band math takes b1..bn, not asset names".into(),
-        ));
-    }
-
-    let single_pick: Option<Vec<u16>> = match entry_opts.as_slice() {
-        [(None, Some(sel))] if rewritten_expr.is_some() => Some(sel.clone()),
-        _ => None,
-    };
-    let single_asset_expr = names.len() == 1
-        && rewritten_expr.is_some()
-        && (single_pick.is_some()
-            || entry_opts.iter().all(|(own, sel)| own.is_none() && sel.is_none()));
+    let crate::stac::server_helpers::StacPointStackPlan {
+        single_pick,
+        single_asset_expr,
+        named,
+    } = crate::stac::server_helpers::StacPointStackPlan::prepare(
+        &names,
+        &entry_opts,
+        opts.stac_prefix,
+        opts.expr_raw,
+        rewritten_expr.is_some(),
+    )?;
 
     let n_assets = names.len();
     let futs = cogs.into_iter().enumerate().map(|(idx, cog)| {
@@ -234,16 +226,12 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
         let mut on_stack = Vec::new();
         let nb = mat.band_names.len();
         if opts.asset_as_band {
-            let gives = match (own.as_deref(), sel.as_deref()) {
-                (Some(own), _) => expression_parts(own).count(),
-                (None, Some(sel)) => sel.len(),
-                (None, None) => nb,
-            };
-            if gives > 1 {
-                return Err(TilerError::BadRequest(format!(
-                    "Can't use `asset_as_band` for multibands asset ('{name}' gives {gives} bands)"
-                )));
-            }
+            crate::stac::server_helpers::validate_asset_as_band_single(
+                name,
+                own.as_deref(),
+                sel.as_deref(),
+                nb,
+            )?;
         }
         if !single_asset_expr && let Some(own_expr) = own.as_deref() {
             let prog = PointProgram::parse(own_expr, nb).map_err(TilerError::BadRequest)?;
@@ -287,31 +275,11 @@ pub async fn sample_stac_matrix<S: CogBlockStore>(
     }
 
     let effective_expr = match opts.expr_raw {
-        Some(expr) if named => {
-            let mut at = 0usize;
-            let offsets: Vec<usize> = stacked_bands
-                .iter()
-                .map(|b| {
-                    let first = at;
-                    at += b.len();
-                    first
-                })
-                .collect();
-            Some(crate::stac::item::rewrite_stac_expr_to(expr, &names, |asset, name, band| {
-                let place = match band {
-                    None => Some(0),
-                    Some(k) => {
-                        stacked_bands[asset - 1].iter().position(|&b| usize::from(b) == k)
-                    }
-                };
-                place.map(|p| offsets[asset - 1] + p + 1).ok_or_else(|| {
-                    TilerError::BadRequest(format!(
-                        "band {} of asset '{name}' is not read",
-                        band.unwrap_or(0)
-                    ))
-                })
-            })?)
-        }
+        Some(expr) if named => Some(crate::stac::server_helpers::rewrite_named_stac_point_expr(
+            expr,
+            &names,
+            &stacked_bands,
+        )?),
         _ => rewritten_expr,
     };
 
@@ -580,63 +548,54 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
         if let Some(nd) = opts.nodata {
             fold = fold.absent_as(nd);
         }
+        let mut stacked = Vec::with_capacity(raw_nb);
         for scene_hrefs in scenes {
-            if scene_hrefs.len() == 1 {
+            let row: &[f64] = if scene_hrefs.len() == 1 {
                 let url = &scene_hrefs[0];
-                if let Some(mat) = asset_samples.get(url)
-                    && let Some(&local_i) = scene_local_pos.get(url).and_then(|m| m.get(&pt_i))
-                {
-                    let row = &mat.rows[local_i];
-                    if row.len() == raw_nb {
-                        if let Some(prog) = &expr_prog {
-                            if row.iter().all(|v| v.is_nan()) {
-                                continue;
-                            }
-                            expr_row.clear();
-                            for part in 0..prog.len() {
-                                expr_row.push(prog.eval(part, row));
-                            }
-                            fold.add(expr_row.iter().copied(), false);
-                        } else {
-                            fold.add(row.iter().copied(), false);
-                        }
-                        if fold.is_done() {
-                            break;
-                        }
-                    }
+                let Some(mat) = asset_samples.get(url) else {
+                    continue;
+                };
+                let Some(&local_i) = scene_local_pos.get(url).and_then(|m| m.get(&pt_i)) else {
+                    continue;
+                };
+                let r = &mat.rows[local_i];
+                if r.len() != raw_nb {
+                    continue;
                 }
+                r
             } else if scene_hrefs.len() == raw_nb {
-                let mut stacked = Vec::with_capacity(raw_nb);
-                let mut ok = true;
+                stacked.clear();
                 for url in scene_hrefs {
                     if let Some(mat) = asset_samples.get(url)
-                        && let Some(&local_i) =
-                            scene_local_pos.get(url).and_then(|m| m.get(&pt_i))
+                        && let Some(&local_i) = scene_local_pos.get(url).and_then(|m| m.get(&pt_i))
                         && let Some(&v) = mat.rows[local_i].first()
                     {
                         stacked.push(v);
                     } else {
-                        ok = false;
                         break;
                     }
                 }
-                if ok && stacked.len() == raw_nb {
-                    if let Some(prog) = &expr_prog {
-                        if stacked.iter().all(|v| v.is_nan()) {
-                            continue;
-                        }
-                        expr_row.clear();
-                        for part in 0..prog.len() {
-                            expr_row.push(prog.eval(part, &stacked));
-                        }
-                        fold.add(expr_row.iter().copied(), false);
-                    } else {
-                        fold.add(stacked.into_iter(), false);
-                    }
-                    if fold.is_done() {
-                        break;
-                    }
+                if stacked.len() != raw_nb {
+                    continue;
                 }
+                &stacked
+            } else {
+                continue;
+            };
+            if let Some(prog) = &expr_prog {
+                if row.iter().all(|v| v.is_nan()) {
+                    continue;
+                }
+                expr_row.clear();
+                for part in 0..prog.len() {
+                    expr_row.push(prog.eval(part, row));
+                }
+                fold.add(expr_row.iter().copied(), false);
+            } else {
+                fold.add(row.iter().copied(), false);
+            }
+            if fold.is_done() {
+                break;
             }
         }
         let folded = match fold.finish() {

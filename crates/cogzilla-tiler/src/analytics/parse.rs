@@ -15,8 +15,6 @@ use crate::profile::{
 };
 
 pub(crate) use crate::algorithm_math::expression_parts;
-#[cfg(feature = "stac")]
-pub(crate) use crate::stac::server_helpers::names_in_expression;
 
 pub(super) fn expand_batch_spectral_presets(expr: &str, n_bands: usize) -> Result<String, TilerError> {
     let mut out = Vec::new();
