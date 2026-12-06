@@ -1513,74 +1513,37 @@ impl ZarrCaches {
         }
     }
 
-    /// Record chunk/hole/decoded-byte metrics for a completed Zarr window read.
-    pub(crate) fn record_window_metrics(&self, wb: &ZarrWindowBlocks) {
-        let mut present = 0u64;
-        let mut holes = 0u64;
-        let mut decoded_bytes = 0u64;
-        for blk in &wb.blocks {
-            match blk {
-                Some(b) => {
+    fn record_chunk_metrics(&self, chunks: impl IntoIterator<Item = Option<u64>>) {
+        let (mut present, mut holes, mut decoded_bytes) = (0u64, 0u64, 0u64);
+        for bytes in chunks {
+            match bytes {
+                Some(n) => {
                     present += 1;
-                    decoded_bytes = decoded_bytes.saturating_add(b.data.len() as u64);
+                    decoded_bytes = decoded_bytes.saturating_add(n);
                 }
                 None => holes += 1,
             }
         }
-        self.metrics
-            .chunks_fetched
-            .fetch_add(present, Ordering::Relaxed);
+        self.metrics.chunks_fetched.fetch_add(present, Ordering::Relaxed);
         self.metrics.chunk_holes.fetch_add(holes, Ordering::Relaxed);
-        self.metrics
-            .bytes_decoded
-            .fetch_add(decoded_bytes, Ordering::Relaxed);
+        self.metrics.bytes_decoded.fetch_add(decoded_bytes, Ordering::Relaxed);
+    }
+
+    /// Record chunk/hole/decoded-byte metrics for a completed Zarr window read.
+    pub(crate) fn record_window_metrics(&self, wb: &ZarrWindowBlocks) {
+        self.record_chunk_metrics(wb.blocks.iter().map(|b| b.as_ref().map(|b| b.data.byte_len() as u64)));
     }
 
     /// Record chunk/hole/decoded-byte metrics for an exact 64-bit integer Zarr window read.
     pub(crate) fn record_exact_int64_window_metrics(&self, wb: &cogzilla_zarr::ZarrExactInt64Window) {
-        let mut present = 0u64;
-        let mut holes = 0u64;
-        let mut decoded_bytes = 0u64;
-        for blk in &wb.blocks {
-            match blk {
-                Some(b) => {
-                    present += 1;
-                    decoded_bytes =
-                        decoded_bytes.saturating_add((b.data.len() as u64).saturating_mul(8));
-                }
-                None => holes += 1,
-            }
-        }
-        self.metrics
-            .chunks_fetched
-            .fetch_add(present, Ordering::Relaxed);
-        self.metrics.chunk_holes.fetch_add(holes, Ordering::Relaxed);
-        self.metrics
-            .bytes_decoded
-            .fetch_add(decoded_bytes, Ordering::Relaxed);
+        self.record_chunk_metrics(
+            wb.blocks.iter().map(|b| b.as_ref().map(|b| (b.data.len() as u64).saturating_mul(8))),
+        );
     }
 
     /// Record chunk/hole/decoded-byte metrics for a streamed timeseries `tz` slab.
     pub(crate) fn record_timeseries_slab_metrics(&self, slab: &TimeseriesTzSlab) {
-        let mut present = 0u64;
-        let mut holes = 0u64;
-        let mut decoded_bytes = 0u64;
-        for blk in &slab.chunks {
-            match blk {
-                Some(b) => {
-                    present += 1;
-                    decoded_bytes = decoded_bytes.saturating_add(b.len() as u64);
-                }
-                None => holes += 1,
-            }
-        }
-        self.metrics
-            .chunks_fetched
-            .fetch_add(present, Ordering::Relaxed);
-        self.metrics.chunk_holes.fetch_add(holes, Ordering::Relaxed);
-        self.metrics
-            .bytes_decoded
-            .fetch_add(decoded_bytes, Ordering::Relaxed);
+        self.record_chunk_metrics(slab.chunks.iter().map(|b| b.as_ref().map(|b| b.len() as u64)));
     }
 
     /// Record a Zarr cap refusal (called when `ZarrError::CapExceeded` / `ChunkTooLarge` is hit).

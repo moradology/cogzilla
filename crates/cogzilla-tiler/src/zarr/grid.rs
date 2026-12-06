@@ -258,9 +258,7 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<(ZarrRectCoord
         ));
     }
 
-    let same_3857 =
-        matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
+    let proj = ZarrDstProjector::new(geo, dst_crs);
 
     let fw = ifd_w as f32;
     let fh = ifd_h as f32;
@@ -283,20 +281,8 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<(ZarrRectCoord
         for px_g in 0..grid_w {
             let px_s = px_g as isize - halo as isize;
             let dx = min_x + (px_s as f64 + 0.5) * step_x;
-            if let Some(pm) = poly_mask {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() || !pm.contains(lon, lat) {
-                    continue;
-                }
-            }
-            let (sx, sy) = if same_3857 || same_geo {
-                (dx, dy)
-            } else {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() {
-                    continue;
-                }
-                geo.crs.model.from_lonlat_deg(lon, lat)
+            let Some((sx, sy)) = proj.project_to_src(dx, dy, poly_mask) else {
+                continue;
             };
             if let Some((col, row)) = geo.crs_to_pixel_with_cursor(sx, sy, &mut cursor) {
                 let uu = (col - 0.5) as f32;
@@ -333,6 +319,59 @@ pub fn plan_zarr_rect_uv(params: &ZarrRectUvParams<'_>) -> Option<(ZarrRectCoord
     ))
 }
 
+pub(super) struct ZarrDstProjector<'a> {
+    geo: &'a ZarrGeo,
+    dst_crs: &'a CrsModel,
+    identity: bool,
+}
+
+impl<'a> ZarrDstProjector<'a> {
+    #[inline(always)]
+    pub(super) fn new(geo: &'a ZarrGeo, dst_crs: &'a CrsModel) -> Self {
+        let same_3857 =
+            matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
+        let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
+        Self { geo, dst_crs, identity: same_3857 || same_geo }
+    }
+
+    #[inline(always)]
+    pub(super) fn project_to_src(
+        &self,
+        dx: f64,
+        dy: f64,
+        poly_mask: Option<&PolygonMask>,
+    ) -> Option<(f64, f64)> {
+        if let Some(pm) = poly_mask {
+            let (lon, lat) = self.dst_crs.to_lonlat_deg(dx, dy);
+            if !lon.is_finite() || !lat.is_finite() || !pm.contains(lon, lat) {
+                return None;
+            }
+            return Some(if self.identity {
+                (dx, dy)
+            } else {
+                self.geo.crs.model.from_lonlat_deg(lon, lat)
+            });
+        }
+        if self.identity {
+            Some((dx, dy))
+        } else {
+            let (lon, lat) = self.dst_crs.to_lonlat_deg(dx, dy);
+            (lon.is_finite() && lat.is_finite()).then(|| self.geo.crs.model.from_lonlat_deg(lon, lat))
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn project_to_uv(&self, dx: f64, dy: f64) -> (f32, f32) {
+        let Some((sx, sy)) = self.project_to_src(dx, dy, None) else {
+            return (f32::NAN, f32::NAN);
+        };
+        let Some((col, row)) = self.geo.crs_to_pixel(sx, sy) else {
+            return (f32::NAN, f32::NAN);
+        };
+        ((col - 0.5) as f32, (row - 0.5) as f32)
+    }
+}
+
 pub(super) type AdaptiveUvGrid = (Vec<f32>, Vec<f32>, f32, f32, f32, f32, bool);
 
 /// Adaptive error-bounded quadtree filling `(u, v)` coordinates across `(out_w + 2*halo) x (out_h + 2*halo)`.
@@ -349,9 +388,7 @@ pub(super) fn fill_adaptive_uv_grid(
     let [min_x, min_y, max_x, max_y] = dst_bounds;
     let step_x = (max_x - min_x) / (out_w.max(1) as f64);
     let step_y = (max_y - min_y) / (out_h.max(1) as f64);
-    let same_3857 =
-        matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
+    let proj = ZarrDstProjector::new(geo, dst_crs);
 
     let n_px = grid_w * grid_h;
     let mut u = vec![f32::NAN; n_px];
@@ -362,19 +399,7 @@ pub(super) fn fill_adaptive_uv_grid(
         let py_s = py_g as isize - halo as isize;
         let dx = min_x + (px_s as f64 + 0.5) * step_x;
         let dy = max_y - (py_s as f64 + 0.5) * step_y;
-        let (sx, sy) = if same_3857 || same_geo {
-            (dx, dy)
-        } else {
-            let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-            if !lon.is_finite() || !lat.is_finite() {
-                return (f32::NAN, f32::NAN);
-            }
-            geo.crs.model.from_lonlat_deg(lon, lat)
-        };
-        let Some((col, row)) = geo.crs_to_pixel(sx, sy) else {
-            return (f32::NAN, f32::NAN);
-        };
-        ((col - 0.5) as f32, (row - 0.5) as f32)
+        proj.project_to_uv(dx, dy)
     };
 
     let skip_all_nan_cell = |x0: usize, y0: usize, x1: usize, y1: usize| -> bool {
@@ -385,7 +410,7 @@ pub(super) fn fill_adaptive_uv_grid(
         let bx1 = min_x + ((x1 as isize - halo as isize + 1) as f64) * step_x;
         let by1 = max_y - ((y0 as isize - halo as isize) as f64) * step_y;
         let by0 = max_y - ((y1 as isize - halo as isize + 1) as f64) * step_y;
-        if same_3857 || same_geo {
+        if proj.identity {
             geo.covering_pixel_bounds_for_crs_bbox(
                 bx0.min(bx1),
                 by0.min(by1),

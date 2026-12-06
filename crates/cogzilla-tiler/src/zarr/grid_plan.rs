@@ -64,26 +64,12 @@ fn try_build_grid2d_plan<const N: usize>(
     let [min_x, min_y, max_x, max_y] = dst_bounds;
     let step_x = (max_x - min_x) / (N as f64);
     let step_y = (max_y - min_y) / (N as f64);
-    let same_3857 =
-        matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
+    let proj = super::grid::ZarrDstProjector::new(geo, dst_crs);
 
     let eval_px = |px_f: f64, py_f: f64| -> (f32, f32) {
         let dx = min_x + (px_f + 0.5) * step_x;
         let dy = max_y - (py_f + 0.5) * step_y;
-        let (sx, sy) = if same_3857 || same_geo {
-            (dx, dy)
-        } else {
-            let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-            if !lon.is_finite() || !lat.is_finite() {
-                return (f32::NAN, f32::NAN);
-            }
-            geo.crs.model.from_lonlat_deg(lon, lat)
-        };
-        let Some((col, row)) = geo.crs_to_pixel(sx, sy) else {
-            return (f32::NAN, f32::NAN);
-        };
-        ((col - 0.5) as f32, (row - 0.5) as f32)
+        proj.project_to_uv(dx, dy)
     };
 
     let mut grid_u = [0.0f32; GRID_DIM * GRID_DIM];
@@ -448,9 +434,7 @@ pub fn sample_zarr_footprint_grid(
     let step_x = (max_x - min_x) / (out_w.max(1) as f64);
     let step_y = (max_y - min_y) / (out_h.max(1) as f64);
 
-    let same_3857 =
-        matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
+    let proj = super::grid::ZarrDstProjector::new(geo, dst_crs);
 
     let mut cursor = cogzilla_zarr::CurvilinearCursor::new();
     for py in 0..out_h as usize {
@@ -458,20 +442,8 @@ pub fn sample_zarr_footprint_grid(
         let row_off = py * (out_w as usize);
         for px in 0..out_w as usize {
             let dx = min_x + (px as f64 + 0.5) * step_x;
-            if let Some(pm) = poly_mask {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() || !pm.contains(lon, lat) {
-                    continue;
-                }
-            }
-            let (sx, sy) = if same_3857 || same_geo {
-                (dx, dy)
-            } else {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() {
-                    continue;
-                }
-                geo.crs.model.from_lonlat_deg(lon, lat)
+            let Some((sx, sy)) = proj.project_to_src(dx, dy, poly_mask) else {
+                continue;
             };
             if let Some((col, row)) = geo.crs_to_pixel_with_cursor(sx, sy, &mut cursor)
                 && col >= 0.0
