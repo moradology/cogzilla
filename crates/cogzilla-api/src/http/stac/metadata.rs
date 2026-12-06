@@ -3,7 +3,7 @@
 use crate::http::stac::helpers::{asset_info_json, compute_epochs_wgs84_bounds, resolve_stac_epochs_raw};
 use crate::stac::StacRasterAsset;
 use bytes::Bytes;
-use crate::api::metadata::{StacZarrTileJsonParams, build_stac_zarr_tilejson, build_tilejson_with_ortho};
+use crate::api::metadata::{StacZarrTileJsonParams, build_tilejson_3, cog_tilejson_spec, stac_zarr_tilejson_spec};
 use crate::api::ogc::build_renders_collection_json;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::geo::reproject_wgs84_bounds;
@@ -73,12 +73,12 @@ pub(super) async fn handle_tilejson(engine: &TileEngine, stac_source: &StacSourc
     let raw = resolve_stac_epochs_raw(engine, stac_source, pq, pq.expr_raw.as_deref(), None, false).await?;
     let assets = raw.resolved().as_polymorphic();
     let items = raw.items();
-    let mut tj = match &assets[0] {
-        StacRasterAsset::Cog(cog) => build_tilejson_with_ortho(&engine.tiler, cog, host, tms, raw_query, &ortho)?,
+    let mut spec = match &assets[0] {
+        StacRasterAsset::Cog(cog) => cog_tilejson_spec(&engine.tiler, cog, host, tms, raw_query, &ortho)?,
         StacRasterAsset::Zarr(z) => {
             let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
             let (minz, maxz) = crate::http::zarr::zarr_zoom_range(tms_def, z);
-            build_stac_zarr_tilejson(&StacZarrTileJsonParams {
+            stac_zarr_tilejson_spec(&StacZarrTileJsonParams {
                 item_id: &items[0].id,
                 host,
                 stac_prefix,
@@ -93,13 +93,15 @@ pub(super) async fn handle_tilejson(engine: &TileEngine, stac_source: &StacSourc
     if let ResolvedStacRaw::Multi(m) = &raw {
         let slot_epochs = m.slot_epochs();
         let bounds = compute_epochs_wgs84_bounds(engine, &m.items, Some((&assets, &slot_epochs, &m.plan.referenced_epochs, m.plan.footprint_mode)), pq).await?;
-        let minz = tj["minzoom"].as_u64().unwrap_or(0);
-        tj["bounds"] = serde_json::json!(bounds);
-        tj["center"] = serde_json::json!([0.5 * (bounds[0] + bounds[2]), 0.5 * (bounds[1] + bounds[3]), minz]);
+        spec.bounds = bounds;
     }
+    let name = combined_item_id(items);
+    spec.name = Some(&name);
+    if let ResolvedStacRaw::Single { item, .. } = &raw && !item.renders.is_empty() {
+        spec.extras.push(("raster_layers", serde_json::json!(&item.renders)));
+    }
+    let mut tj = build_tilejson_3(spec);
     apply_tilejson_overrides(&mut tj, pq, host, stac_prefix, tms, raw_query);
-    tj["name"] = serde_json::json!(combined_item_id(items));
-    if let ResolvedStacRaw::Single { item, .. } = &raw && !item.renders.is_empty() { tj["raster_layers"] = serde_json::json!(&item.renders); }
     Ok((Bytes::from(tj.to_string()), "application/json"))
 }
 

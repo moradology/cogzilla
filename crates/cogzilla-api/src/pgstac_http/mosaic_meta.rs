@@ -239,18 +239,16 @@ pub fn build_tilejson_doc(
     };
     let origin = crate::api::normalize_http_origin(host);
     let tiles = format!("{origin}{base}/tiles/{tms}/{{z}}/{{x}}/{{y}}{ext}?{}", qs.join("&"));
-    let mut out = crate::api::ogc_docs::build_tilejson_3(&crate::api::ogc_docs::TileJsonSpec {
+    crate::api::ogc_docs::build_tilejson_3(crate::api::ogc_docs::TileJsonSpec {
         name: None,
         version: "1.0.0",
         tiles: vec![tiles],
         minzoom,
         maxzoom,
         bounds,
-    });
-    if let Some(obj) = out.as_object_mut() {
-        obj.insert("raster_layers".into(), json!({}));
-    }
-    out
+        center: None,
+        extras: vec![("raster_layers", json!({}))],
+    })
 }
 
 /// Build the JSON body for `GET {base}/info`.

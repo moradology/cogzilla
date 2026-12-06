@@ -70,14 +70,14 @@ fn attach_optional_meta_respects_include_name_and_skips_none() {
     };
 
     let mut with_name = json!({"driver": "PMTiles"});
-    attach_optional_meta(&mut with_name, &meta, true);
+    for (key, value) in optional_meta(&meta, true) { with_name[key] = value; }
     assert_eq!(with_name["name"], json!("My Archive"));
     assert_eq!(with_name["description"], json!("Synthetic description"));
     assert_eq!(with_name["attribution"], json!("Test Attribution"));
     assert_eq!(with_name["vector_layers"], json!([{"id": "roads"}]));
 
     let mut without_name = json!({"name": "fallback"});
-    attach_optional_meta(&mut without_name, &meta, false);
+    for (key, value) in optional_meta(&meta, false) { without_name[key] = value; }
     assert_eq!(without_name["name"], json!("fallback"));
     assert_eq!(without_name["description"], json!("Synthetic description"));
     assert_eq!(without_name["attribution"], json!("Test Attribution"));
@@ -85,7 +85,7 @@ fn attach_optional_meta_respects_include_name_and_skips_none() {
 
     let empty_meta = PmTilesMetadata::default();
     let mut untouched = json!({"driver": "PMTiles"});
-    attach_optional_meta(&mut untouched, &empty_meta, true);
+    for (key, value) in optional_meta(&empty_meta, true) { untouched[key] = value; }
     assert_eq!(untouched, json!({"driver": "PMTiles"}));
 }
 

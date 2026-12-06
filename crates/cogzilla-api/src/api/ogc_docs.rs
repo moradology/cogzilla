@@ -111,11 +111,15 @@ pub struct TileJsonSpec<'a> {
     pub minzoom: i64,
     pub maxzoom: i64,
     pub bounds: [f64; 4],
+    /// Explicit center, including zoom. Defaults to the bounds midpoint at minzoom.
+    pub center: Option<[f64; 3]>,
+    /// Additional source-specific metadata fields.
+    pub extras: Vec<(&'a str, Value)>,
 }
 
 /// Build a canonical TileJSON 3.0.0 JSON object.
-pub fn build_tilejson_3(spec: &TileJsonSpec<'_>) -> Value {
-    let mut out = Map::new();
+pub fn build_tilejson_3(spec: TileJsonSpec<'_>) -> Value {
+    let mut out: Map<_, _> = spec.extras.into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
     out.insert("tilejson".into(), json!("3.0.0"));
     if let Some(name) = spec.name {
         out.insert("name".into(), json!(name));
@@ -126,14 +130,15 @@ pub fn build_tilejson_3(spec: &TileJsonSpec<'_>) -> Value {
     out.insert("minzoom".into(), json!(spec.minzoom));
     out.insert("maxzoom".into(), json!(spec.maxzoom));
     out.insert("bounds".into(), json!(spec.bounds));
-    out.insert(
-        "center".into(),
-        json!([
+    let center = match spec.center {
+        Some(center) => json!(center),
+        None => json!([
             0.5 * (spec.bounds[0] + spec.bounds[2]),
             0.5 * (spec.bounds[1] + spec.bounds[3]),
             spec.minzoom,
         ]),
-    );
+    };
+    out.insert("center".into(), center);
     Value::Object(out)
 }
 

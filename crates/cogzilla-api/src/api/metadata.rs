@@ -144,6 +144,17 @@ pub fn build_tilejson_with_ortho<S: CogBlockStore>(
     raw_query: &str,
     ortho: &OrthoOptions,
 ) -> Result<Value, TilerError> {
+    Ok(build_tilejson_3(cog_tilejson_spec(engine, cog, host, tms, raw_query, ortho)?))
+}
+
+pub(crate) fn cog_tilejson_spec<'a, S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &'a OpenedCog,
+    host: &str,
+    tms: &str,
+    raw_query: &str,
+    ortho: &OrthoOptions,
+) -> Result<TileJsonSpec<'a>, TilerError> {
     let _ = engine.get_or_build_crs_arc(cog)?;
     let full = cog.index.full_res();
     let bounds = if let Some(resolved) = resolve_cog_rpc(cog, ortho)? {
@@ -171,20 +182,20 @@ pub fn build_tilejson_with_ortho<S: CogBlockStore>(
             json!([bname, desc])
         })
         .collect();
-    let mut tj = build_tilejson_3(&TileJsonSpec {
+    Ok(TileJsonSpec {
         name: Some(&cog.uri),
         version: "1.0.0",
         tiles: vec![tile_url],
         minzoom: i64::from(minzoom),
         maxzoom: i64::from(maxzoom),
         bounds,
-    });
-    if let Some(obj) = tj.as_object_mut() {
-        obj.insert("raster_layers".into(), json!({}));
-        obj.insert("band_descriptions".into(), json!(band_descriptions));
-        obj.insert("data_type".into(), json!(full.sample_type.numpy_name()));
-    }
-    Ok(tj)
+        center: None,
+        extras: vec![
+            ("raster_layers", json!({})),
+            ("band_descriptions", Value::Array(band_descriptions)),
+            ("data_type", json!(full.sample_type.numpy_name())),
+        ],
+    })
 }
 
 /// Parameters for [`build_stac_zarr_tilejson`].
@@ -202,6 +213,10 @@ pub struct StacZarrTileJsonParams<'a> {
 
 /// Build a TileJSON 3.0.0 document for a Zarr asset served under a STAC route prefix.
 pub fn build_stac_zarr_tilejson(params: &StacZarrTileJsonParams<'_>) -> Value {
+    build_tilejson_3(stac_zarr_tilejson_spec(params))
+}
+
+pub(crate) fn stac_zarr_tilejson_spec<'a>(params: &StacZarrTileJsonParams<'a>) -> TileJsonSpec<'a> {
     let StacZarrTileJsonParams {
         item_id,
         host,
@@ -214,14 +229,16 @@ pub fn build_stac_zarr_tilejson(params: &StacZarrTileJsonParams<'_>) -> Value {
     } = *params;
     let origin = normalize_http_origin(host);
     let qs = query_suffix(raw_query);
-    build_tilejson_3(&TileJsonSpec {
+    TileJsonSpec {
         name: Some(item_id),
         version: "1.0.0",
         tiles: vec![format!("{origin}/{stac_prefix}/tiles/{tms}/{{z}}/{{x}}/{{y}}{qs}")],
         minzoom: i64::from(minz),
         maxzoom: i64::from(maxz),
         bounds: wgs,
-    })
+        center: None,
+        extras: Vec::new(),
+    }
 }
 
 fn build_zarr_tileset_entry(
@@ -306,13 +323,15 @@ pub fn build_zarr_tilejson(
     let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);
     let qs = query_suffix(raw_query);
     let tile_url = format!("{origin}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id);
-    build_tilejson_3(&TileJsonSpec {
+    build_tilejson_3(TileJsonSpec {
         name: Some(var_name),
         version: "1.0.0",
         tiles: vec![tile_url],
         minzoom: i64::from(minz),
         maxzoom: i64::from(maxz),
         bounds: wgs84,
+        center: None,
+        extras: Vec::new(),
     })
 }
 
