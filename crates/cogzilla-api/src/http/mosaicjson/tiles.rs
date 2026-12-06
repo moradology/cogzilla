@@ -58,7 +58,19 @@ enum MosaicTilePlan {
 
 
 fn empty_default_bands(pq: &ParsedQuery) -> u16 {
-    if !pq.assets.is_empty() { pq.assets.len().min(16) as u16 } else if pq.bidx.is_empty() && (pq.colormap_explicit || pq.custom_colormap_json.is_some()) { 1 } else { 3 }
+    let assumed = if !pq.assets.is_empty() {
+        pq.assets.len().min(16) as u16
+    } else if pq.bidx.is_empty() && (pq.colormap_explicit || pq.custom_colormap_json.is_some()) {
+        1
+    } else {
+        3
+    };
+    // With no scene metadata, explicit band numbers describe an assumed source layout.
+    if pq.pixel_selection.by_last_band() || pq.pixel_selection == Selection::Count {
+        assumed.max(pq.bidx.iter().copied().max().unwrap_or(0))
+    } else {
+        assumed
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -204,7 +216,17 @@ pub(super) async fn render_mosaic_endpoint_tile(
         let TileGridPlan { geobox, out_dim, out_bbox, .. } = grid;
         match plan {
             MosaicTilePlan::OtherTms { epsg, dst_crs, wgs, scenes } => {
-                let (mut treq, ct) = build_tile_request_for_tms(Some(engine), pq, &TileRequestParams { tile, scale_opt: sc, ext_opt: ext, default_bands: empty_default_bands(pq), sample_type: cogzilla_tiler::deps::raster::SampleType::Uint8 }, tms, None, true)?;
+                let changes_layout = pq.pixel_selection.by_last_band() || pq.pixel_selection == Selection::Count;
+                let (default_bands, sample_type) = if changes_layout && !scenes.is_empty() {
+                    let first = open_first_mosaic_scene_cogs(engine, &scenes).await?;
+                    scene_data_bands_and_dtype(&first)
+                } else {
+                    (empty_default_bands(pq), cogzilla_tiler::deps::raster::SampleType::Uint8)
+                };
+                let (mut treq, ct) = build_tile_request_for_tms(
+                    Some(engine), pq, &TileRequestParams { tile, scale_opt: sc, ext_opt: ext, default_bands, sample_type },
+                    tms, None, true,
+                )?;
                 validate_mosaic_tile_params(pq, treq.tile_size)?;
                 if auto_fmt { treq.format = OutputFormat::RawRgba; }
                 if scenes.is_empty() {

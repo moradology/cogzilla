@@ -220,3 +220,85 @@ async fn mosaic_selection_validates_images_against_folded_bands() {
             .await;
     }
 }
+
+#[tokio::test]
+async fn mosaic_selection_uses_geographic_scene_metadata_for_explicit_bands() {
+    let tmp = TempDir::new("mosaic_geographic_bands");
+    let srv = TestServer::start().await;
+    let four = scene(&tmp, "four.tif", &[40, 100, 160, 2], 16, 0);
+    let path = mosaic(&tmp, "rgb.json", &[four]);
+    let m = path.display();
+    let png = srv.get_png(&format!(
+        "{GEOGRAPHIC_TILE}.png?url={m}&pixel_selection=lastbandhigh&rescale=0,255&bidx=1&bidx=2&bidx=3&bidx=4"
+    )).await;
+    assert_eq!(&centre_rgba(&png)[..3], &[40, 100, 160]);
+
+    let count = srv
+        .get_npy(&format!(
+            "{GEOGRAPHIC_TILE}.npy?url={m}&pixel_selection=count&return_mask=false&bidx=4"
+        ))
+        .await;
+    let values = count.as_f64();
+    assert_eq!(values[values.len() / 2], 1.0);
+    srv.get_status(
+        &format!("{GEOGRAPHIC_TILE}.npy?url={m}&pixel_selection=count&bidx=5"),
+        400,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mosaic_selection_keeps_complex_mode_validation() {
+    let tmp = TempDir::new("mosaic_complex_validation");
+    let srv = TestServer::start().await;
+    let two = scene(&tmp, "real.tif", &[40, 2], 16, 0);
+    let path = mosaic(&tmp, "real.json", &[two]);
+    for route in [TILE, GEOGRAPHIC_TILE, BBOX] {
+        let response = srv
+            .get_json_status(
+                &format!(
+                    "{route}.png?url={}&pixel_selection=count&complex_mode=phase",
+                    path.display()
+                ),
+                400,
+            )
+            .await;
+        assert!(
+            response["detail"]
+                .as_str()
+                .unwrap()
+                .contains("complex-valued rasters")
+        );
+    }
+}
+
+#[tokio::test]
+async fn mosaic_selection_rejects_a_scoreless_scene_in_either_order() {
+    let tmp = TempDir::new("mosaic_scoreless_scene");
+    let srv = TestServer::start().await;
+    let two = scene(&tmp, "two.tif", &[40, 2], 16, 0);
+    let one = scene(&tmp, "one.tif", &[120], 16, 0);
+    for (i, scenes) in [[two.clone(), one.clone()], [one, two]]
+        .into_iter()
+        .enumerate()
+    {
+        let path = mosaic(&tmp, &format!("scoreless_{i}.json"), &scenes);
+        for route in [TILE, GEOGRAPHIC_TILE, BBOX] {
+            let response = srv
+                .get_json_status(
+                    &format!(
+                        "{route}.png?url={}&pixel_selection=lastbandhigh&rescale=0,255",
+                        path.display()
+                    ),
+                    400,
+                )
+                .await;
+            assert!(
+                response["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("at least two bands")
+            );
+        }
+    }
+}

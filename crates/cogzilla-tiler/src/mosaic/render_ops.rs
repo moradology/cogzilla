@@ -249,11 +249,7 @@ where
             return Ok(false);
         }
         None => {
-            if method.by_last_band() && nb < 2 {
-                return Err(TilerError::BadRequest(
-                    "pixel_selection by the last band needs at least two bands".into(),
-                ));
-            }
+            super::fold::validate_last_band_input(method, nb)?;
             Fold::<T>::check_working_limit(method, fold_bands, n_px, MAX_MEDIAN_BUFFER_BYTES, limit_hint)
                 .map_err(catalog_err_to_tiler)?;
             let fold = Fold::<T>::try_new_with_score_bands(method, fold_bands, score_nb, n_px, quality_expr)
@@ -461,8 +457,8 @@ pub(crate) fn last_band_absent(
     let cog = style.direct_band_indices()
         .and_then(|bands| bands.last())
         .and_then(|band| cogs.get(usize::from(band.saturating_sub(1))))
-        .unwrap_or_else(|| cogs.last().expect("a scene has at least one source"));
-    scene_absent_f64(nodata_override, cog)
+        .or_else(|| cogs.last());
+    cog.map_or(nodata_override.unwrap_or(0.0), |cog| scene_absent_f64(nodata_override, cog))
 }
 
 pub(crate) struct RenderedFoldScene {
@@ -729,6 +725,7 @@ where
                 opts.has_algorithm,
                 &cogs,
             );
+            super::fold::validate_last_band_input(method, scene_bands.output_bands())?;
             if opts.unscale {
                 apply_unscale(&mut scene_bands, &cogs);
             }

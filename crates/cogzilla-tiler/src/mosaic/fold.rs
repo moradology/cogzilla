@@ -33,6 +33,15 @@ use crate::mosaic::render_ops::{
 };
 use crate::plan::RenderStyle;
 
+pub(super) fn validate_last_band_input(method: Selection, bands: usize) -> Result<(), TilerError> {
+    if method.by_last_band() && bands < 2 {
+        return Err(TilerError::BadRequest(
+            "pixel_selection by the last band needs at least two bands in every scene".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn inconsistent_last_band_layout(
     method: Selection,
     expected: usize,
@@ -1185,9 +1194,7 @@ pub(crate) fn promote_by_last_band_style(
             [cog] => crate::zonal_native::select_default_bands(cog.index.full_res(), None),
             _ => (1..=cogs.len().min(u16::MAX as usize) as u16).collect(),
         };
-        if bands_1based.len() >= 2 {
-            *style = RenderStyle::MultiBand { bands_1based };
-        }
+        *style = RenderStyle::MultiBand { bands_1based };
     }
 }
 

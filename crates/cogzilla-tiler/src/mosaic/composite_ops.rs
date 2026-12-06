@@ -219,6 +219,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             opts.has_algorithm,
             &cogs,
         );
+        super::fold::validate_last_band_input(method, bands.output_bands())?;
         if opts.unscale {
             apply_unscale(&mut bands, &cogs);
         }

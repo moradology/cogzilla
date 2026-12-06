@@ -488,7 +488,12 @@ pub fn build_selection_read_style(
 ) -> Result<RenderStyle, TilerError> {
     use cogzilla_kernel::pixel_selection::Selection;
 
-    if inputs.expr_raw.is_none() && inputs.algorithm.is_none() {
+    if inputs.expr_raw.is_none()
+        && inputs.algorithm.is_none()
+        && !sample_type.is_complex()
+        && inputs.complex_mode.is_none()
+        && inputs.complex_mode_error.is_none()
+    {
         let bands = if inputs.bidx.is_empty() {
             (1..=default_bands).collect::<Vec<_>>()
         } else {
