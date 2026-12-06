@@ -24,8 +24,8 @@ use crate::jpeg::JpegDctPipeline;
 use crate::resample::GpuSlab;
 use crate::stats::StatsPipeline;
 use crate::wgpu_util::{
-    IdleShrinkTracker, MapWaitError, ShrinkableBuffer, UnmapGuard, create_buffer_checked,
-    safe_unmap, with_error_scopes,
+    BufSpec, IdleShrinkTracker, MapWaitError, ShrinkableBuffer, UnmapGuard, create_buf,
+    create_buffer_checked, create_uniform_buf, safe_unmap, with_error_scopes,
 };
 pub(crate) use cogzilla_raster::coord_scale::{
     exact_coord_scale, gdal_kernel_scale, grid_coord_scale, separable_coord_scale,
@@ -1296,47 +1296,27 @@ struct StatsSlotBuffers {
 
 impl StatsSlotBuffers {
     fn new(device: &wgpu::Device) -> Result<Self, GpuError> {
-        with_error_scopes(device, || {
-            let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-stats-params"),
-                size: std::mem::size_of::<crate::stats::StatsParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let partials_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-stats-partials"),
-                size: (crate::stats::MAX_WG as usize
-                    * std::mem::size_of::<crate::stats::PartialStats>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            let resolved_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-stats-resolved"),
-                size: std::mem::size_of::<crate::stats::ResolvedStats>() as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            let hist_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-stats-hist"),
-                size: (2 * crate::stats::CDF_BINS * std::mem::size_of::<u32>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let var_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-stats-var"),
-                size: (crate::stats::MAX_WG as usize * std::mem::size_of::<f32>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            Self {
-                params_buf,
-                partials_buf,
-                resolved_buf,
-                hist_buf,
-                var_buf,
-            }
+        let storage_src = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        with_error_scopes(device, || Self {
+            params_buf: create_uniform_buf::<crate::stats::StatsParams>(device, "cogzilla-coal-stats-params"),
+            partials_buf: create_buf(
+                device, "cogzilla-coal-stats-partials",
+                (crate::stats::MAX_WG as usize * std::mem::size_of::<crate::stats::PartialStats>()) as u64,
+                wgpu::BufferUsages::STORAGE,
+            ),
+            resolved_buf: create_buf(
+                device, "cogzilla-coal-stats-resolved",
+                std::mem::size_of::<crate::stats::ResolvedStats>() as u64, storage_src,
+            ),
+            hist_buf: create_buf(
+                device, "cogzilla-coal-stats-hist",
+                (2 * crate::stats::CDF_BINS * std::mem::size_of::<u32>()) as u64,
+                storage_src | wgpu::BufferUsages::COPY_DST,
+            ),
+            var_buf: create_buf(
+                device, "cogzilla-coal-stats-var",
+                (crate::stats::MAX_WG as usize * std::mem::size_of::<f32>()) as u64, storage_src,
+            ),
         })
     }
 }
@@ -1377,103 +1357,51 @@ struct JobSlot {
     used_oversized_this_frame: bool,
 }
 
+const COAL_COORD_SPEC: BufSpec = BufSpec {
+    label: "cogzilla-coal-coord", elem_bytes: 4, min_bytes: 4,
+    usage: wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST),
+    max_retained: MAX_RETAINED_SLOT_COORD_WORDS,
+};
+const COAL_OUT_SPEC: BufSpec = BufSpec {
+    label: "cogzilla-coal-out", elem_bytes: 4, min_bytes: 4,
+    usage: wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_SRC),
+    max_retained: MAX_RETAINED_SLOT_OUT_WORDS,
+};
+
 impl JobSlot {
     fn new(device: &wgpu::Device) -> Result<Self, GpuError> {
+        let storage_dst = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let uniform_dst = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
         with_error_scopes(device, || {
-            let cm_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-cm-params"),
-                size: std::mem::size_of::<TerrainParams>()
-                    .max(std::mem::size_of::<ColormapParams>()) as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let tr_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-tr-params"),
-                size: std::mem::size_of::<TerrainParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let expr_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-expr-params"),
-                size: std::mem::size_of::<ExprParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let speckle_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-speckle-params"),
-                size: std::mem::size_of::<SpeckleParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let instr_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-instrs"),
-                size: (crate::expr::GPU_MAX_OPS * std::mem::size_of::<GpuInstr>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-lut"),
-                // 512 entries: [0..256] colormap LUT, [256..512] optional ColorFormula RGB LUT.
-                size: (512 * std::mem::size_of::<u32>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let dummy_ro_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-dummy-ro"),
-                size: 16,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            let aux_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-aux"),
-                size: 16,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
             let init_coord = 512usize;
-            let u_buf = Self::alloc_coord_raw(device, init_coord);
-            let v_buf = Self::alloc_coord_raw(device, init_coord);
-            let pan_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-pan-params"),
-                size: std::mem::size_of::<PanParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let pan_u_buf = Self::alloc_coord_raw(device, init_coord);
-            let pan_v_buf = Self::alloc_coord_raw(device, init_coord);
             let init_words = 256 * 256;
-            let out_buf = Self::alloc_out_raw(device, init_words);
-            let jpeg_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-jpeg-params"),
-                size: std::mem::size_of::<crate::jpeg::JpegParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let jpeg_inv_q_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("cogzilla-coal-jpeg-inv-q"),
-                size: (128 * std::mem::size_of::<f32>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
             Self {
-                cm_params_buf,
-                tr_params_buf,
-                expr_params_buf,
-                speckle_params_buf,
-                instr_buf,
-                lut_buf,
-                dummy_ro_buf,
-                aux_buf: ShrinkableBuffer::new(aux_buf, 4),
-                u_buf: ShrinkableBuffer::new(u_buf, init_coord),
-                v_buf: ShrinkableBuffer::new(v_buf, init_coord),
-                pan_params_buf,
-                pan_u_buf: ShrinkableBuffer::new(pan_u_buf, init_coord),
-                pan_v_buf: ShrinkableBuffer::new(pan_v_buf, init_coord),
-                out_buf: ShrinkableBuffer::new(out_buf, init_words),
+                cm_params_buf: create_buf(
+                    device, "cogzilla-coal-cm-params",
+                    std::mem::size_of::<TerrainParams>().max(std::mem::size_of::<ColormapParams>()) as u64,
+                    uniform_dst,
+                ),
+                tr_params_buf: create_uniform_buf::<TerrainParams>(device, "cogzilla-coal-tr-params"),
+                expr_params_buf: create_uniform_buf::<ExprParams>(device, "cogzilla-coal-expr-params"),
+                speckle_params_buf: create_uniform_buf::<SpeckleParams>(device, "cogzilla-coal-speckle-params"),
+                instr_buf: create_buf(
+                    device, "cogzilla-coal-instrs",
+                    (crate::expr::GPU_MAX_OPS * std::mem::size_of::<GpuInstr>()) as u64, storage_dst,
+                ),
+                // 512 entries: [0..256] colormap LUT, [256..512] optional ColorFormula RGB LUT.
+                lut_buf: create_buf(device, "cogzilla-coal-lut", (512 * 4) as u64, storage_dst),
+                dummy_ro_buf: create_buf(device, "cogzilla-coal-dummy-ro", 16, wgpu::BufferUsages::STORAGE),
+                aux_buf: ShrinkableBuffer::new(create_buf(device, "cogzilla-coal-aux", 16, wgpu::BufferUsages::STORAGE), 4),
+                u_buf: ShrinkableBuffer::new(COAL_COORD_SPEC.alloc(device, init_coord), init_coord),
+                v_buf: ShrinkableBuffer::new(COAL_COORD_SPEC.alloc(device, init_coord), init_coord),
+                pan_params_buf: create_uniform_buf::<PanParams>(device, "cogzilla-coal-pan-params"),
+                pan_u_buf: ShrinkableBuffer::new(COAL_COORD_SPEC.alloc(device, init_coord), init_coord),
+                pan_v_buf: ShrinkableBuffer::new(COAL_COORD_SPEC.alloc(device, init_coord), init_coord),
+                out_buf: ShrinkableBuffer::new(COAL_OUT_SPEC.alloc(device, init_words), init_words),
                 scratch_slab_buf: None,
                 scratch_slab_words_cap: 0,
-                jpeg_params_buf,
-                jpeg_inv_q_buf,
+                jpeg_params_buf: create_uniform_buf::<crate::jpeg::JpegParams>(device, "cogzilla-coal-jpeg-params"),
+                jpeg_inv_q_buf: create_buf(device, "cogzilla-coal-jpeg-inv-q", (128 * 4) as u64, storage_dst),
                 jpeg_out_buf: None,
                 jpeg_out_cap_words: 0,
                 stats_slot: None,
@@ -1483,30 +1411,8 @@ impl JobSlot {
         })
     }
 
-    fn alloc_coord_raw(device: &wgpu::Device, elems: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-coord"),
-            size: (elems.max(1) * std::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
-    fn alloc_coord(device: &wgpu::Device, elems: usize) -> Result<wgpu::Buffer, GpuError> {
-        crate::wgpu_util::with_error_scopes(device, || Self::alloc_coord_raw(device, elems))
-    }
-
-    fn alloc_out_raw(device: &wgpu::Device, words: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-coal-out"),
-            size: (words.max(1) * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        })
-    }
-
     fn alloc_out(device: &wgpu::Device, words: usize) -> Result<wgpu::Buffer, GpuError> {
-        crate::wgpu_util::with_error_scopes(device, || Self::alloc_out_raw(device, words))
+        with_error_scopes(device, || COAL_OUT_SPEC.alloc(device, words))
     }
 
     fn ensure_caps(
@@ -1522,19 +1428,10 @@ impl JobSlot {
         {
             self.used_oversized_this_frame = true;
         }
-        let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
-        if u_len > self.u_buf.capacity() {
-            let next_cap = u_len.next_power_of_two().min(max_words.max(u_len));
-            self.u_buf.grow_to(next_cap, |cap| Self::alloc_coord(device, cap))?;
-        }
-        if v_len > self.v_buf.capacity() {
-            let next_cap = v_len.next_power_of_two().min(max_words.max(v_len));
-            self.v_buf.grow_to(next_cap, |cap| Self::alloc_coord(device, cap))?;
-        }
-        if out_words > self.out_buf.capacity() {
-            let next_cap = out_words.next_power_of_two().min(max_words.max(out_words));
-            self.out_buf.grow_to(next_cap, |cap| Self::alloc_out(device, cap))?;
-        }
+        let max_words = Some((device.limits().max_storage_buffer_binding_size / 4) as usize);
+        COAL_COORD_SPEC.grow_pow2(device, &mut self.u_buf, u_len, max_words)?;
+        COAL_COORD_SPEC.grow_pow2(device, &mut self.v_buf, v_len, max_words)?;
+        COAL_OUT_SPEC.grow_pow2(device, &mut self.out_buf, out_words, max_words)?;
         Ok(())
     }
 
@@ -1547,15 +1444,9 @@ impl JobSlot {
         if pan_u_len > MAX_RETAINED_SLOT_COORD_WORDS || pan_v_len > MAX_RETAINED_SLOT_COORD_WORDS {
             self.used_oversized_this_frame = true;
         }
-        let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
-        if pan_u_len > self.pan_u_buf.capacity() {
-            let next_cap = pan_u_len.next_power_of_two().min(max_words.max(pan_u_len));
-            self.pan_u_buf.grow_to(next_cap, |cap| Self::alloc_coord(device, cap))?;
-        }
-        if pan_v_len > self.pan_v_buf.capacity() {
-            let next_cap = pan_v_len.next_power_of_two().min(max_words.max(pan_v_len));
-            self.pan_v_buf.grow_to(next_cap, |cap| Self::alloc_coord(device, cap))?;
-        }
+        let max_words = Some((device.limits().max_storage_buffer_binding_size / 4) as usize);
+        COAL_COORD_SPEC.grow_pow2(device, &mut self.pan_u_buf, pan_u_len, max_words)?;
+        COAL_COORD_SPEC.grow_pow2(device, &mut self.pan_v_buf, pan_v_len, max_words)?;
         Ok(())
     }
 
@@ -1610,20 +1501,15 @@ impl JobSlot {
         if !self.shrink_tracker.record_completion(is_oversized, used_oversized) {
             return;
         }
-        self.out_buf
-            .shrink_to(MAX_RETAINED_SLOT_OUT_WORDS, |cap| Self::alloc_out(device, cap));
+        COAL_OUT_SPEC.shrink(device, &mut self.out_buf);
         if self.jpeg_out_cap_words > MAX_RETAINED_SLOT_JPEG_WORDS {
             self.jpeg_out_buf = None;
             self.jpeg_out_cap_words = 0;
         }
-        self.u_buf
-            .shrink_to(MAX_RETAINED_SLOT_COORD_WORDS, |cap| Self::alloc_coord(device, cap));
-        self.v_buf
-            .shrink_to(MAX_RETAINED_SLOT_COORD_WORDS, |cap| Self::alloc_coord(device, cap));
-        self.pan_u_buf
-            .shrink_to(MAX_RETAINED_SLOT_COORD_WORDS, |cap| Self::alloc_coord(device, cap));
-        self.pan_v_buf
-            .shrink_to(MAX_RETAINED_SLOT_COORD_WORDS, |cap| Self::alloc_coord(device, cap));
+        COAL_COORD_SPEC.shrink(device, &mut self.u_buf);
+        COAL_COORD_SPEC.shrink(device, &mut self.v_buf);
+        COAL_COORD_SPEC.shrink(device, &mut self.pan_u_buf);
+        COAL_COORD_SPEC.shrink(device, &mut self.pan_v_buf);
         if self.scratch_slab_words_cap > MAX_RETAINED_SLOT_OUT_WORDS {
             self.scratch_slab_buf = None;
             self.scratch_slab_words_cap = 0;
@@ -3758,42 +3644,20 @@ impl WorkerGpu {
                     encoder.clear_buffer(&sb.hist_buf, 0, None);
                 }
             }
-            {
+            for (label, pipeline, single_wg) in [
+                ("cogzilla-coal-stats-pass1", &self.stats_pipeline.pipe_pass1, false),
+                ("cogzilla-coal-stats-finalize1", &self.stats_pipeline.pipe_finalize1, true),
+                ("cogzilla-coal-stats-pass2", &self.stats_pipeline.pipe_pass2, false),
+            ] {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("cogzilla-coal-stats-pass1"),
+                    label: Some(label),
                     timestamp_writes: None,
                 });
-                pass.set_pipeline(&self.stats_pipeline.pipe_pass1);
+                pass.set_pipeline(pipeline);
                 for job in prepared {
                     if let PreparedOutput::Stats { num_wg, bind_group } = &job.output {
                         pass.set_bind_group(0, bind_group, &[]);
-                        pass.dispatch_workgroups(*num_wg, 1, 1);
-                    }
-                }
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("cogzilla-coal-stats-finalize1"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.stats_pipeline.pipe_finalize1);
-                for job in prepared {
-                    if let PreparedOutput::Stats { bind_group, .. } = &job.output {
-                        pass.set_bind_group(0, bind_group, &[]);
-                        pass.dispatch_workgroups(1, 1, 1);
-                    }
-                }
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("cogzilla-coal-stats-pass2"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.stats_pipeline.pipe_pass2);
-                for job in prepared {
-                    if let PreparedOutput::Stats { num_wg, bind_group } = &job.output {
-                        pass.set_bind_group(0, bind_group, &[]);
-                        pass.dispatch_workgroups(*num_wg, 1, 1);
+                        pass.dispatch_workgroups(if single_wg { 1 } else { *num_wg }, 1, 1);
                     }
                 }
             }
