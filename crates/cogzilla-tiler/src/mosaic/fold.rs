@@ -16,7 +16,6 @@ use cogzilla_raster::SampleType;
 use crate::array_type::{DtypeRule, SceneRounding};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::block_store::CogBlockStore;
-use crate::cog::BandRequest;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
@@ -820,18 +819,18 @@ pub(crate) fn style_is_full_identity_bands(style: &RenderStyle, data_bands: u16)
     }
 }
 
-/// Whether a [`BandRequest`] reads all `data_bands` in identity order `1..=data_bands`.
+/// Whether a [`RenderStyle`] reads all `data_bands` in identity order `1..=data_bands`.
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn band_request_is_full_identity(bands: &BandRequest, data_bands: u16) -> bool {
+pub(crate) fn band_request_is_full_identity(bands: &RenderStyle, data_bands: u16) -> bool {
     match bands {
-        BandRequest::Single { band_1based, .. } => {
+        RenderStyle::SingleBand { band_1based, .. } => {
             is_full_identity_band_list(&[*band_1based], data_bands)
         }
-        BandRequest::Rgb { bands_1based, .. } => {
+        RenderStyle::Rgb { bands_1based, .. } => {
             is_full_identity_band_list(bands_1based, data_bands)
         }
-        BandRequest::MultiBand { bands_1based } => {
+        RenderStyle::MultiBand { bands_1based } => {
             is_full_identity_band_list(bands_1based, data_bands)
         }
         _ => false,

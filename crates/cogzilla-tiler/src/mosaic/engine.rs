@@ -10,9 +10,7 @@ use cogzilla_proj::CrsModel;
 use futures_util::future::try_join_all;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::{
-    BandRequest, TileDispatch, TileRequest, TilerContext, format_float_tile,
-};
+use crate::cog::{TileDispatch, TileRequest, TilerContext, format_float_tile};
 use crate::plan::RenderStyle;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::bbox::grid::validate_multi_cog_grid;
@@ -279,8 +277,8 @@ pub fn wanted_bands(
     Ok(wanted)
 }
 
-/// Output band count for a [`BandRequest`].
-pub fn value_bands(bands: &BandRequest) -> usize {
+/// Output band count for a [`RenderStyle`].
+pub fn value_bands(bands: &RenderStyle) -> usize {
     bands.output_bands()
 }
 
@@ -312,8 +310,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         scenes: &[Vec<String>],
         req: &TileRequest,
     ) -> Result<(Bytes, Vec<String>), TilerError> {
-        let style = RenderStyle::from(&req.bands);
-        let dispatch = req.dispatch(&style);
+        let dispatch = req.dispatch(&req.bands);
         self.render_mosaic_scenes_style_with_report(scenes, dispatch).await
     }
 
@@ -421,7 +418,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         let pixels = (req.tile_size as usize).pow(2);
         let mut planes = Vec::with_capacity(wanted.len());
         for band in &wanted {
-            one.bands = BandRequest::Single {
+            one.bands = RenderStyle::SingleBand {
                 band_1based: *band,
                 rescale: (0.0, 255.0),
                 colormap: ColormapName::Grayscale,
@@ -453,8 +450,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         opened_rule: &mut crate::array_type::DtypeRule,
         mut each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
     ) -> Result<(), TilerError> {
-        let style = RenderStyle::from(&req.bands);
-        let dispatch = req.dispatch(&style);
+        let dispatch = req.dispatch(&req.bands);
         if scenes.is_empty() || scenes.iter().any(|s| s.is_empty()) {
             return Err(TilerError::BadRequest(
                 "mosaic requires at least one asset per scene".into(),
@@ -521,8 +517,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         opened_rule: &mut crate::array_type::DtypeRule,
         each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
     ) -> Result<(), TilerError> {
-        let style = RenderStyle::from(&req.bands);
-        let dispatch = req.dispatch(&style);
+        let dispatch = req.dispatch(&req.bands);
         self.mosaic_scene_values_style(scenes, dispatch, opened_rule, each).await
     }
 
@@ -567,8 +562,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         scenes: &[Vec<String>],
         req: &TileRequest,
     ) -> Result<Bytes, TilerError> {
-        let style = RenderStyle::from(&req.bands);
-        let dispatch = req.dispatch(&style);
+        let dispatch = req.dispatch(&req.bands);
         Ok(self.render_mosaic_impl(scenes, dispatch, 1, MOSAIC_SCENES_AHEAD, true).await?.0)
     }
 
@@ -591,8 +585,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
         ahead: usize,
     ) -> Result<Bytes, TilerError> {
-        let style = RenderStyle::from(&req.bands);
-        let dispatch = req.dispatch(&style);
+        let dispatch = req.dispatch(&req.bands);
         Ok(self.render_mosaic_impl(scenes, dispatch, ahead, MOSAIC_SCENES_AHEAD, false).await?.0)
     }
 
@@ -602,8 +595,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         scenes: &[Vec<String>],
         req: &TileRequest,
     ) -> Result<Bytes, TilerError> {
-        let style = RenderStyle::from(&req.bands);
-        let dispatch = req.dispatch(&style);
+        let dispatch = req.dispatch(&req.bands);
         Ok(self.render_mosaic_impl(scenes, dispatch, 1, 1, false).await?.0)
     }
 
@@ -614,12 +606,11 @@ impl<S: CogBlockStore> TilerContext<S> {
         scenes: &[Vec<String>],
         req: &TileRequest,
     ) -> Result<(Vec<f64>, Option<cogzilla_raster::SampleType>), TilerError> {
-        let style = RenderStyle::from(&req.bands);
-        let bands = style.output_bands();
+        let bands = req.bands.output_bands();
         let (acc, _) = self.fold_mosaic_numeric(
             &MosaicSceneFoldParams {
                 scenes,
-                scene_req: req.dispatch(&style),
+                scene_req: req.dispatch(&req.bands),
                 unscale: false,
                 ahead: 1,
                 max_ahead: 1,

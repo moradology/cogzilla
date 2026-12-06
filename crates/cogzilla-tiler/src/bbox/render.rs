@@ -106,7 +106,7 @@ fn validate_and_collect_planar_bands(
         )));
     }
     let mut planar_bands = Vec::new();
-    bands.op_view().try_visit_source_bands(|b_1based| {
+    bands.try_visit_source_bands(|b_1based| {
         let b0 = crate::plan::stack::Band0::from_1based(b_1based, max_bands)?.as_u16();
         if is_single_planar && !planar_bands.contains(&b0) {
             planar_bands.push(b0);

@@ -71,7 +71,7 @@ fn parse_fmt(ext: &str) -> Result<(OutputFormat, &'static str), TilerError> {
     }
 }
 
-fn paint_grey(_req: &BandRequest, sel: &Selected, pixels: usize) -> Option<Vec<u8>> {
+fn paint_grey(_req: &RenderStyle, sel: &Selected, pixels: usize) -> Option<Vec<u8>> {
     let mut rgba = vec![0u8; pixels * 4];
     if sel.bands >= 1 && sel.values.len() >= pixels {
         for i in 0..pixels {
@@ -100,9 +100,9 @@ fn make_callbacks(
     impl FnOnce() -> Result<Vec<(f32, f32)>, TilerError>,
     impl FnOnce() -> Result<Option<(f32, f32)>, TilerError>,
     impl FnOnce(u16, SampleType, &Arc<OpenedCog>) -> Result<(TileRequest, &'static str), TilerError>,
-    impl Fn(&OpenedCog, &BandRequest) -> bool,
-    impl Fn(&BandRequest, SampleType) -> bool,
-    impl Fn(&BandRequest, &Selected, usize) -> Option<Vec<u8>>,
+    impl Fn(&OpenedCog, &RenderStyle) -> bool,
+    impl Fn(&RenderStyle, SampleType) -> bool,
+    impl Fn(&RenderStyle, &Selected, usize) -> Option<Vec<u8>>,
     impl FnOnce(Bytes, &'static str, OutputFormat, u32, [f64; 4]) -> Bytes,
     impl FnOnce(&[SampleType], bool) -> Option<SampleType>,
     impl Fn(&PlanesTile, SampleType, bool) -> SampleType,
@@ -113,13 +113,13 @@ fn make_callbacks(
         first_numeric_rescale: || Ok(Some((0.0, 255.0))),
         build_tile_request: move |default_bands: u16, _st: SampleType, _cog: &Arc<OpenedCog>| {
             let bands = if default_bands >= 3 {
-                BandRequest::Rgb {
+                RenderStyle::Rgb {
                     bands_1based: [1, 2, 3],
                     rescale_min: [0.0; 3],
                     rescale_max: [255.0; 3],
                 }
             } else {
-                BandRequest::Single {
+                RenderStyle::SingleBand {
                     band_1based: 1,
                     rescale: (0.0, 255.0),
                     colormap: ColormapName::Grayscale,
@@ -137,11 +137,11 @@ fn make_callbacks(
                 ct,
             ))
         },
-        has_embedded_palette: |_cog: &OpenedCog, _bands: &BandRequest| false,
-        reads_whole_numbers: |_bands: &BandRequest, st: SampleType| {
+        has_embedded_palette: |_cog: &OpenedCog, _bands: &RenderStyle| false,
+        reads_whole_numbers: |_bands: &RenderStyle, st: SampleType| {
             !matches!(st, SampleType::Float16 | SampleType::Float32 | SampleType::Float64)
         },
-        paint_selected: move |req: &BandRequest, sel: &Selected, px: usize| {
+        paint_selected: move |req: &RenderStyle, sel: &Selected, px: usize| {
             if allow_paint {
                 paint_grey(req, sel, px)
             } else {

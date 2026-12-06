@@ -14,7 +14,7 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions};
-use cogzilla_tiler::cog::BandRequest;
+use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::pgstac_ops::{
     AssetSpec, CrsMosaicCallbacks, CrsMosaicParams, Look, PartSize, PlanesTile, StatsPlanesParams,
     Window, as_geotiff, burn_polygon_counts, burn_polygon_mask, compute_band_statistics_from_planes,
@@ -474,7 +474,7 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
         let cb = CrsMosaicCallbacks {
             build_bands: |_cog: &cogzilla_io::OpenedCog, _n: usize| {
                 Ok((
-                    BandRequest::Single {
+                    RenderStyle::SingleBand {
                         band_1based: 1,
                         rescale: (0.0, 255.0),
                         colormap: ColormapName::Grayscale,
@@ -483,8 +483,8 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
                     expected_st == SampleType::Uint32,
                 ))
             },
-            apply_unscale: |_b: &mut BandRequest, _c: &[std::sync::Arc<cogzilla_io::OpenedCog>]| {},
-            paint_selected: |_b: &BandRequest, _s: &cogzilla_kernel::pixel_selection::Selected, _px: usize| None,
+            apply_unscale: |_b: &mut RenderStyle, _c: &[std::sync::Arc<cogzilla_io::OpenedCog>]| {},
+            paint_selected: |_b: &RenderStyle, _s: &cogzilla_kernel::pixel_selection::Selected, _px: usize| None,
             resolve_raw_st: |_reads: &[SampleType]| expected_st,
         };
         let (npy, _) = render_crs_bbox_mosaic(&engine.tiler, &params, cb)

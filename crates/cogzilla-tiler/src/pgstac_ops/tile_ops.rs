@@ -10,7 +10,8 @@ use cogzilla_kernel::{ColorFormula, ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
 use cogzilla_raster::SampleType;
 
-use crate::cog::{BandRequest, TileRequest, TilerContext};
+use crate::cog::{TileRequest, TilerContext};
+use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::array_type::SceneRounding;
 use crate::mosaic::fold::{add_f32_le_bytes_to_fold, add_f64_le_bytes_to_fold, rgba_is_grey};
@@ -59,7 +60,7 @@ pub struct WebMercatorTileParams<'a> {
     pub geotiff_opts: GeoTiffWriteOptions,
 }
 
-/// Callbacks bridging server-side `ParsedQuery` / `BandRequest` / `Paint` / `ArrayRule`.
+/// Callbacks bridging server-side `ParsedQuery` / `RenderStyle` / `Paint` / `ArrayRule`.
 pub struct WebMercatorTileCallbacks<FParseFmt, FNumRescale, FFirstRescale, FBuildReq, FPalette, FWhole, FPaint, FWrapTiff, FArrKind, FPlanesKind> {
     pub parse_format: FParseFmt,
     pub numeric_rescales: FNumRescale,
@@ -112,16 +113,16 @@ fn encode_tile_npy(
     kind: SampleType,
     return_mask: bool,
     has_rescale: bool,
-    req_bands: &BandRequest,
+    req_bands: &RenderStyle,
     first_numeric_rescale: impl FnOnce() -> Result<Option<(f32, f32)>, TilerError>,
 ) -> Result<Bytes, TilerError> {
     if has_rescale {
         let fallback = first_numeric_rescale()?.unwrap_or((0.0, 255.0));
         let range = |band: usize| match req_bands {
-            BandRequest::Rgb { rescale_min, rescale_max, .. } => {
+            RenderStyle::Rgb { rescale_min, rescale_max, .. } => {
                 (rescale_min[band.min(2)], rescale_max[band.min(2)])
             }
-            BandRequest::Single { rescale, .. } => *rescale,
+            RenderStyle::SingleBand { rescale, .. } => *rescale,
             _ => fallback,
         };
         let n_px = dim * dim;
@@ -170,9 +171,9 @@ where
     FNumRescale: FnOnce() -> Result<Vec<(f32, f32)>, TilerError>,
     FFirstRescale: FnOnce() -> Result<Option<(f32, f32)>, TilerError>,
     FBuildReq: FnOnce(u16, SampleType, &Arc<OpenedCog>) -> Result<(TileRequest, &'static str), TilerError>,
-    FPalette: Fn(&OpenedCog, &BandRequest) -> bool,
-    FWhole: Fn(&BandRequest, SampleType) -> bool,
-    FPaint: Fn(&BandRequest, &Selected, usize) -> Option<Vec<u8>>,
+    FPalette: Fn(&OpenedCog, &RenderStyle) -> bool,
+    FWhole: Fn(&RenderStyle, SampleType) -> bool,
+    FPaint: Fn(&RenderStyle, &Selected, usize) -> Option<Vec<u8>>,
     FWrapTiff: FnOnce(Bytes, &'static str, OutputFormat, u32, [f64; 4]) -> Bytes,
     FArrKind: FnOnce(&[SampleType], bool) -> Option<SampleType>,
     FPlanesKind: Fn(&PlanesTile, SampleType, bool) -> SampleType,
@@ -249,7 +250,7 @@ where
                 window: Window::Tile(TileRequest {
                     tile: p.tile,
                     tile_size: p.dim,
-                    bands: BandRequest::Single { band_1based: 1, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale },
+                    bands: RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 255.0), colormap: ColormapName::Grayscale },
                     resample: p.reproject,
                     format: OutputFormat::RawF32,
                     unscale: p.unscale,
@@ -303,9 +304,9 @@ where
             Some(formula) if p.colormap_explicit && !raw_array => MapAfterFormula::take(formula, &mut treq.bands),
             _ => None,
         };
-        let own_bands = matches!(treq.bands, BandRequest::Single { .. } | BandRequest::Rgb { .. } | BandRequest::MultiBand { .. });
+        let own_bands = matches!(treq.bands, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. });
         let is_band_math = p.expression.is_some()
-            && matches!(treq.bands, BandRequest::Spectral { .. } | BandRequest::CustomExpr { .. });
+            && matches!(treq.bands, RenderStyle::Spectral { .. } | RenderStyle::ExprVm { .. });
         if matches!(treq.format, OutputFormat::Npy)
             && (own_bands && p.expression.is_none() || is_band_math)
             && first_selection

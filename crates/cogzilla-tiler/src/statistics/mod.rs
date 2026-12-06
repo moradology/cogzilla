@@ -23,7 +23,7 @@ use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::{render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho};
 use crate::block_store::CogBlockStore;
-use crate::cog::BandRequest;
+use crate::plan::RenderStyle;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::geo::native_bbox_dims_in_crs;
@@ -276,7 +276,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     )
                 });
                 for (i, (desc, prog)) in exprs.iter().enumerate() {
-                    let bands = BandRequest::CustomExpr {
+                    let bands = RenderStyle::ExprVm {
                         prog: prog.clone(),
                         rescale: (0.0, 1.0),
                         colormap: ColormapName::Grayscale,
@@ -328,13 +328,13 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 };
                 for chunk in sel_bands.chunks(15) {
                     let bands_req = if chunk.len() == 1 {
-                        BandRequest::Single {
+                        RenderStyle::SingleBand {
                             band_1based: chunk[0],
                             rescale: (0.0, 1.0),
                             colormap: ColormapName::Grayscale,
                         }
                     } else {
-                        BandRequest::MultiBand {
+                        RenderStyle::MultiBand {
                             bands_1based: chunk.to_vec(),
                         }
                     };
@@ -440,7 +440,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         let mut out = serde_json::Map::new();
         if let Some(ref exprs) = opts.expressions {
             for (i, (desc, prog)) in exprs.iter().enumerate() {
-                let bands = BandRequest::CustomExpr {
+                let bands = RenderStyle::ExprVm {
                     prog: prog.clone(),
                     rescale: (0.0, 1.0),
                     colormap: ColormapName::Grayscale,
@@ -496,7 +496,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
         for chunk in sel_bands.chunks(15) {
             if chunk.len() == 1 {
                 let b1 = chunk[0];
-                let bands_req = BandRequest::Single {
+                let bands_req = RenderStyle::SingleBand {
                     band_1based: b1,
                     rescale: (0.0, 1.0),
                     colormap: ColormapName::Grayscale,
@@ -535,7 +535,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                 out.insert(format!("b{b1}"), patch_valid_percent(stat));
                 continue;
             }
-            let bands_req = BandRequest::MultiBand {
+            let bands_req = RenderStyle::MultiBand {
                 bands_1based: chunk.to_vec(),
             };
             let raw = match render_wgs84_bbox_with_ortho(

@@ -26,7 +26,7 @@
 pub mod http_server;
 
 pub use cogzilla_api::{
-    AimdLimiter, AimdPermit, AimdSnapshot, BandRequest, CachedTile, CatalogQuery, CatalogScene,
+    AimdLimiter, AimdPermit, AimdSnapshot, RenderStyle, CachedTile, CatalogQuery, CatalogScene,
     CliOverrides, Config, ConfigSource, ConfigWarning, EngineBootConfig, EngineError, EngineStats,
     InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry, TileCache, TileEngine,
     TileRequest, aimd, api, boot_engine, config, engine, handle_bytes_request, handle_request,

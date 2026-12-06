@@ -1,5 +1,6 @@
 use super::*;
-use crate::cog::{BandRequest, TileRequest};
+use crate::cog::TileRequest;
+use crate::plan::RenderStyle;
 use crate::mosaic::composite_ops::{
     MosaicBboxCompositeOpts, render_mosaic_scenes_bbox_composite,
 };
@@ -48,7 +49,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     let band3_req = TileRequest {
         tile,
         tile_size: 256,
-        bands: BandRequest::Single {
+        bands: RenderStyle::SingleBand {
             band_1based: 3,
             rescale: (0.0, 255.0),
             colormap: ColormapName::Grayscale,
@@ -224,7 +225,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
     let band1_req = TileRequest {
         tile,
         tile_size: 256,
-        bands: BandRequest::Single {
+        bands: RenderStyle::SingleBand {
             band_1based: 1,
             rescale: (0.0, 255.0),
             colormap: ColormapName::Grayscale,

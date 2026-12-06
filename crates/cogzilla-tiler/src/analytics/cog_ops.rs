@@ -13,7 +13,7 @@ use crate::bbox::{
     render_wgs84_bbox_stats_with_ortho,
 };
 use crate::block_store::CogBlockStore;
-use crate::cog::BandRequest;
+use crate::plan::RenderStyle;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::geo::{
@@ -227,7 +227,7 @@ pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
     bbox: [f64; 4],
     out_w: u32,
     out_h: u32,
-    bands: &BandRequest,
+    bands: &RenderStyle,
     resample: ResampleMode,
     nodata: Option<f64>,
     unscale: bool,
@@ -239,11 +239,11 @@ pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
     if bands.output_bands() == 1
         && matches!(
             bands,
-            BandRequest::Single { .. }
-                | BandRequest::Dem { .. }
-                | BandRequest::CustomExpr { .. }
-                | BandRequest::Spectral { .. }
-                | BandRequest::Speckle { .. }
+            RenderStyle::SingleBand { .. }
+                | RenderStyle::Dem { .. }
+                | RenderStyle::ExprVm { .. }
+                | RenderStyle::Spectral { .. }
+                | RenderStyle::Speckle { .. }
         )
     {
         let stat = if use_rpc {
@@ -253,7 +253,6 @@ pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
             )
             .await?
         } else {
-            let style = crate::RenderStyle::from(bands);
             let default_ortho = OrthoOptions::default();
             render_native_preview_stats_style(
                 tiler,
@@ -263,7 +262,7 @@ pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
                     width: out_w,
                     height: out_h,
                     poly_mask: None,
-                    style: &style,
+                    style: bands,
                     resample,
                     nodata_override: nodata,
                     unscale,

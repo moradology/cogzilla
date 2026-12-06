@@ -12,7 +12,8 @@ use serde_json::Value;
 
 use crate::bbox::render_crs_bbox_with_ortho;
 use crate::block_store::CogBlockStore;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::mosaic::bitemporal::{
     PointWindowAcc, RasterWindowAcc, WindowByteLimits, eval_temporal_window_planes,
@@ -58,8 +59,8 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     windows: &[TemporalWindowScenes],
     p: &TemporalRasterParams<'_>,
-    apply_unscale: impl Fn(&mut BandRequest, &[Arc<OpenedCog>]),
-    reads_whole: impl Fn(&BandRequest, SampleType) -> bool,
+    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
+    reads_whole: impl Fn(&RenderStyle, SampleType) -> bool,
 ) -> Result<(Selected, Vec<String>, Vec<String>), TilerError> {
     crate::mosaic::bitemporal::validate_window_quality_expr(
         windows.iter().map(|w| w.selection),
@@ -130,7 +131,7 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                         )));
                     }
                 }
-                let mut band_req = BandRequest::MultiBand { bands_1based: bands_sel.clone() };
+                let mut band_req = RenderStyle::MultiBand { bands_1based: bands_sel.clone() };
                 let single = [cog.clone()];
                 if p.unscale {
                     apply_unscale(&mut band_req, &single);

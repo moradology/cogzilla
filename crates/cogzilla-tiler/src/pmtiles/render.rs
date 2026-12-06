@@ -26,7 +26,7 @@ use super::{
     PmTilesState, apply_expr_to_band, pmtiles_needs_dem_halo, pmtiles_needs_expr_halo,
     resolve_pmtiles_tile_size, web_mercator_buffered_3857_bbox,
 };
-use crate::cog::BandRequest;
+use crate::plan::RenderStyle;
 use crate::engine_stats::EngineStats;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
@@ -77,7 +77,7 @@ struct PreparedPmTilesGrid<T> {
     layout: PmTilesGridLayout,
     out_dim: u32,
     bbox_3857: [f64; 4],
-    bands: BandRequest,
+    bands: RenderStyle,
     eff_fmt: OutputFormat,
 }
 
@@ -108,7 +108,7 @@ where
     Fut: std::future::Future<Output = Result<Option<Arc<T>>, TilerError>>,
     Valid: Fn(&T, u32) -> bool,
     SizeOf: Fn(&T) -> usize,
-    Resolve: FnOnce(u16, SampleType) -> Result<(BandRequest, OutputFormat), TilerError>,
+    Resolve: FnOnce(u16, SampleType) -> Result<(RenderStyle, OutputFormat), TilerError>,
 {
     let grid = assemble_pmtiles_grid(
         center,
@@ -296,7 +296,7 @@ pub async fn render_pmtiles_decoded<F>(
     resolve_plan: F,
 ) -> Result<PmTilesRenderedTile, TilerError>
 where
-    F: FnOnce(u16, SampleType) -> Result<(BandRequest, OutputFormat), TilerError>,
+    F: FnOnce(u16, SampleType) -> Result<(RenderStyle, OutputFormat), TilerError>,
 {
     let z = params.z;
     let x = params.x;
@@ -355,10 +355,10 @@ where
         .await?;
 
         let transformed_bands: Option<Vec<Option<DecodedBand>>> = match &bands {
-            BandRequest::Dem {
+            RenderStyle::Dem {
                 math: Some(prog), ..
             }
-            | BandRequest::Terrain {
+            | RenderStyle::Terrain {
                 math: Some(prog), ..
             } => Some(
                 grid_bands
@@ -379,7 +379,7 @@ where
         let (bx0, _by0, bx1, _by1) = tile_bounds_3857(tile);
         let raw_pixel_size_m = (bx1 - bx0) / (layout.tile_size as f64);
         let pixel_size_m = match &bands {
-            BandRequest::Dem { algorithm, .. } => {
+            RenderStyle::Dem { algorithm, .. } => {
                 crate::algorithms::ResolvedDemGrid::from_tile_3857(
                     *algorithm,
                     tile,
@@ -493,7 +493,7 @@ where
         && pmtiles_supports_fixed_n_dim(out_dim)
         && !matches!(
             bands,
-            BandRequest::MultiBand { .. } | BandRequest::CustomExprMulti { .. }
+            RenderStyle::MultiBand { .. } | RenderStyle::ExprMulti { .. }
         );
 
     let raw_bytes = if can_fast_n {

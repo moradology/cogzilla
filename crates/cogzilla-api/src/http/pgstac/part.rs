@@ -8,7 +8,7 @@ use crate::pgstac_http::search_meta::bbox_polygon;
 use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::pgstac_ops::{CrsMosaicCallbacks, CrsMosaicParams, Look, MosaicColormap, PartSize, PlanesTile, Window, as_geotiff, burn_polygon_mask, compute_part_planes_dims, open_first_scene_cogs, polygons_of_collection, render_crs_bbox_mosaic};
-use crate::engine::{BandRequest, EngineError, TileEngine};
+use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_type::ArrayRule;
 use crate::http::band_request::{apply_unscale_cogs, build_render_style};
@@ -33,17 +33,15 @@ pub(super) async fn run_crs_mosaic(
             let full = cog.index.full_res();
             let default_bands = if n_cogs > 1 { n_cogs as u16 } else { crate::http::format::data_band_count(full) };
             let style = build_render_style(pq, default_bands, full.sample_type)?;
-            let bands = crate::http::band_request::build_band_request_from_style(&style)?;
-            Ok((bands, crate::http::request_helpers::has_embedded_palette(pq, cog, &style), crate::http::parsing::reads_whole_numbers(pq.unscale, &style, full.sample_type)))
+            style.ensure_raster()?;
+            let palette = crate::http::request_helpers::has_embedded_palette(pq, cog, &style);
+            let whole = crate::http::parsing::reads_whole_numbers(pq.unscale, &style, full.sample_type);
+            Ok((style, palette, whole))
         },
-        apply_unscale: |bands: &mut BandRequest, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>]| {
-            let mut style = RenderStyle::from(&*bands);
-            apply_unscale_cogs(&mut style, cogs, None);
-            if let Ok(b) = crate::http::band_request::build_band_request_from_style(&style) {
-                *bands = b;
-            }
+        apply_unscale: |bands: &mut RenderStyle, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>]| {
+            apply_unscale_cogs(bands, cogs, None);
         },
-        paint_selected: |bands: &BandRequest, sel: &Selected, pixels: usize| Paint::of(&RenderStyle::from(bands)).map(|p| p.rgba(sel, pixels)),
+        paint_selected: |bands: &RenderStyle, sel: &Selected, pixels: usize| Paint::of(bands).map(|p| p.rgba(sel, pixels)),
         resolve_raw_st: |raw_reads: &[SampleType]| output_dtype.unwrap_or_else(|| match selection {
             Some(Selection::Count) => SampleType::Uint8,
             Some(s) if s.is_dispersion() => SampleType::Float64,

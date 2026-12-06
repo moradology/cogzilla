@@ -76,7 +76,7 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
     let formula = ColorFormula::parse("gamma rgb 2").unwrap();
 
     // Single Grayscale -> None; one_grey_band -> true.
-    let mut single_grey = BandRequest::Single {
+    let mut single_grey = RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 255.0),
         colormap: ColormapName::Grayscale,
@@ -85,7 +85,7 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
     assert!(MapAfterFormula::take(&formula, &mut single_grey).is_none());
 
     // Single Viridis -> Some, mutates colormap to Grayscale.
-    let mut single_viridis = BandRequest::Single {
+    let mut single_viridis = RenderStyle::SingleBand {
         band_1based: 1,
         rescale: (0.0, 255.0),
         colormap: ColormapName::Viridis,
@@ -104,7 +104,7 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
     assert_eq!(&rgba[4..8], &[99, 88, 77, 0]);
 
     // RGB -> None and not one_grey_band.
-    let mut rgb = BandRequest::Rgb {
+    let mut rgb = RenderStyle::Rgb {
         bands_1based: [1, 2, 3],
         rescale_min: [0.0; 3],
         rescale_max: [255.0; 3],
@@ -113,7 +113,7 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
     assert!(MapAfterFormula::take(&formula, &mut rgb).is_none());
 
     // DEM: non-colorized (Slope) vs colorized RGBA (Terrarium).
-    let mut dem_slope = BandRequest::Dem {
+    let mut dem_slope = RenderStyle::Dem {
         band_1based: 1,
         algorithm: DemAlgorithm::Slope { z_factor: 1.0 },
         rescale: (0.0, 90.0),
@@ -123,7 +123,7 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
     assert!(MapAfterFormula::take(&formula, &mut dem_slope).is_some());
     assert!(one_grey_band(&dem_slope));
 
-    let mut dem_terrarium = BandRequest::Dem {
+    let mut dem_terrarium = RenderStyle::Dem {
         band_1based: 1,
         algorithm: DemAlgorithm::Terrarium { nodata_height: None },
         rescale: (0.0, 1.0),
@@ -131,7 +131,7 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
         math: None,
     };
     assert!(MapAfterFormula::take(&formula, &mut dem_terrarium).is_none());
-    assert!(!one_grey_band(&BandRequest::Dem {
+    assert!(!one_grey_band(&RenderStyle::Dem {
         band_1based: 1,
         algorithm: DemAlgorithm::Terrarium { nodata_height: None },
         rescale: (0.0, 1.0),
@@ -141,7 +141,7 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
 
     // Speckle: SarRgb -> None; 3 bands post=None -> None; 1 band post=Db -> Some.
     let lee = SpeckleAlgorithm::Lee { window: 3, looks: 1.0, to_db: false };
-    let mut speckle_sar = BandRequest::Speckle {
+    let mut speckle_sar = RenderStyle::Speckle {
         bands_1based: vec![1, 2],
         algorithm: lee,
         post: Some(SpectralExpr::SarRgb),
@@ -151,7 +151,7 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
     };
     assert!(MapAfterFormula::take(&formula, &mut speckle_sar).is_none());
 
-    let mut speckle_3 = BandRequest::Speckle {
+    let mut speckle_3 = RenderStyle::Speckle {
         bands_1based: vec![1, 2, 3],
         algorithm: lee,
         post: None,
@@ -161,7 +161,7 @@ fn map_after_formula_take_and_colour_and_one_grey_band() {
     };
     assert!(MapAfterFormula::take(&formula, &mut speckle_3).is_none());
 
-    let mut speckle_1 = BandRequest::Speckle {
+    let mut speckle_1 = RenderStyle::Speckle {
         bands_1based: vec![1],
         algorithm: lee,
         post: Some(SpectralExpr::Db),

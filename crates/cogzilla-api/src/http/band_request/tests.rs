@@ -34,14 +34,10 @@ fn build_render_style_and_band_request_cover_single_rgb_expr_and_errors() {
     let pq_empty = parse_query(None);
     let style1 = build_render_style(&pq_empty, 1, SampleType::Uint8).unwrap();
     assert!(matches!(style1, RenderStyle::SingleBand { band_1based: 1, .. }));
-    let req1 = build_band_request_from_style(&style1).unwrap();
-    assert!(matches!(req1, BandRequest::Single { band_1based: 1, .. }));
 
     // Default 3-band -> Rgb.
     let style3 = build_render_style(&pq_empty, 3, SampleType::Uint8).unwrap();
     assert!(matches!(style3, RenderStyle::Rgb { bands_1based: [1, 2, 3], .. }));
-    let req3 = build_band_request_from_style(&style3).unwrap();
-    assert!(matches!(req3, BandRequest::Rgb { bands_1based: [1, 2, 3], .. }));
 
     // Explicit reversed RGB bidx.
     let pq_rgb = parse_query(Some("bidx=3,2,1"));
@@ -51,14 +47,12 @@ fn build_render_style_and_band_request_cover_single_rgb_expr_and_errors() {
     // Band math expression.
     let pq_expr = parse_query(Some("expression=(b4-b3)/(b4+b3)&rescale=-1,1&colormap_name=rdylgn"));
     let style_expr = build_render_style(&pq_expr, 4, SampleType::Uint16).unwrap();
-    let req_expr = build_band_request_from_style(&style_expr).unwrap();
-    assert!(matches!(req_expr, BandRequest::CustomExpr { .. }));
+    assert!(matches!(style_expr, RenderStyle::ExprVm { .. }));
 
     // Hillshade DEM algorithm.
     let pq_hillshade = parse_query(Some("algorithm=hillshade"));
     let style_hs = build_render_style(&pq_hillshade, 1, SampleType::Float32).unwrap();
-    let req_hs = build_band_request_from_style(&style_hs).unwrap();
-    assert!(matches!(req_hs, BandRequest::Dem { .. }));
+    assert!(matches!(style_hs, RenderStyle::Dem { .. }));
 
     // Invalid expression (unbalanced parenthesis) -> BadRequest.
     let pq_bad_expr = parse_query(Some("expression=(b1*b2"));
@@ -152,12 +146,10 @@ fn to_style_inputs_forwards_resample_alias_custom_colormap_dem_and_speckle_field
 
 #[test]
 fn build_render_style_and_band_request_cover_multiband_multiexpr_and_defaults() {
-    // Explicit 2-band and 4-band bidx -> MultiBand -> BandRequest::Multi.
+    // Explicit 2-band and 4-band bidx -> MultiBand -> RenderStyle::Multi.
     let pq_2 = parse_query(Some("bidx=1,2"));
     let style_2 = build_render_style(&pq_2, 4, SampleType::Uint16).unwrap();
     assert!(matches!(style_2, RenderStyle::MultiBand { ref bands_1based, .. } if bands_1based == &[1, 2]));
-    let req_2 = build_band_request_from_style(&style_2).unwrap();
-    assert!(matches!(req_2, BandRequest::MultiBand { ref bands_1based } if bands_1based == &[1, 2]));
 
     let pq_4 = parse_query(Some("bidx=4,3,2,1"));
     let style_4 = build_render_style(&pq_4, 4, SampleType::Float32).unwrap();
@@ -167,8 +159,6 @@ fn build_render_style_and_band_request_cover_multiband_multiexpr_and_defaults() 
     let pq_mexpr = parse_query(Some("expression=b1+b2;b1-b2"));
     let style_mexpr = build_render_style(&pq_mexpr, 2, SampleType::Float32).unwrap();
     assert!(matches!(style_mexpr, RenderStyle::ExprMulti { .. }));
-    let req_mexpr = build_band_request_from_style(&style_mexpr).unwrap();
-    assert!(matches!(req_mexpr, BandRequest::CustomExprMulti { .. }));
 
     // Explicit single band on a multi-band dataset -> SingleBand { band_1based: 2 }.
     let pq_b2 = parse_query(Some("bidx=2"));

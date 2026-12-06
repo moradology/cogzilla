@@ -19,7 +19,8 @@ use cogzilla_proj::{CrsModel, normalize_geographic_lon};
 use cogzilla_raster::SampleType;
 
 use crate::block_store::CogBlockStore;
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
+use crate::plan::RenderStyle;
 use crate::error::TilerError;
 
 use super::bbox::{
@@ -653,7 +654,7 @@ pub struct CogScalarGridRequest<'a> {
     /// Output grid height in pixels.
     pub height: u32,
     /// Single-band or scalar expression specification.
-    pub bands: &'a BandRequest,
+    pub bands: &'a RenderStyle,
     /// Resampling kernel.
     pub resample: ResampleMode,
     /// Optional nodata override.
@@ -691,7 +692,7 @@ pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
     let expected_len = w.saturating_mul(h);
 
     if cogs.len() == 1
-        && let BandRequest::Single { band_1based, .. } = bands
+        && let RenderStyle::SingleBand { band_1based, .. } = bands
         && cogs[0].index.full_res().sample_type.needs_f64()
     {
         let raw = render_exact_f64_array_with_ortho(
@@ -723,11 +724,11 @@ pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
         return Ok(out);
     }
 
-    // Ensure single-band output from BandRequest for contour marching.
+    // Ensure single-band output from RenderStyle for contour marching.
     match bands {
-        BandRequest::Single { .. }
-        | BandRequest::Spectral { .. }
-        | BandRequest::CustomExpr { .. } => {}
+        RenderStyle::SingleBand { .. }
+        | RenderStyle::Spectral { .. }
+        | RenderStyle::ExprVm { .. } => {}
         other => {
             return Err(TilerError::BadRequest(format!(
                 "contour extraction requires a single elevation band or scalar expression (got {other:?}; specify a single band or 'expression')"

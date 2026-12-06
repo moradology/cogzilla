@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use cogzilla_io::CogStore;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::TileCoord;
-use cogzilla_server::engine::{BandRequest, TileEngine, TileRequest};
+use cogzilla_server::engine::{RenderStyle, TileEngine, TileRequest};
 use cogzilla_server::stats::{PolygonMask, StatsOptions};
 use cogzilla_tiler::bbox::{render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho};
 use cogzilla_tiler::ortho::OrthoOptions;
@@ -126,7 +126,7 @@ fn make_mixed_request(tile: TileCoord, seed: u64, ndvi_prog: &ExprProgram) -> Ti
         0..=7 => TileRequest {
             tile,
             tile_size: 512,
-            bands: BandRequest::Rgb {
+            bands: RenderStyle::Rgb {
                 bands_1based: [1, 2, 3],
                 rescale_min: [0.0, 0.0, 0.0],
                 rescale_max: [2500.0, 1500.0, 1000.0],
@@ -139,7 +139,7 @@ fn make_mixed_request(tile: TileCoord, seed: u64, ndvi_prog: &ExprProgram) -> Ti
         8..=12 => TileRequest {
             tile,
             tile_size: 256,
-            bands: BandRequest::Dem {
+            bands: RenderStyle::Dem {
                 band_1based: 1,
                 algorithm: DemAlgorithm::Hillshade {
                     azimuth_deg: 315.0,
@@ -158,7 +158,7 @@ fn make_mixed_request(tile: TileCoord, seed: u64, ndvi_prog: &ExprProgram) -> Ti
         13..=16 => TileRequest {
             tile,
             tile_size: 512,
-            bands: BandRequest::CustomExpr {
+            bands: RenderStyle::ExprVm {
                 prog: ndvi_prog.clone(),
                 rescale: (-1.0, 1.0),
                 colormap: ColormapName::Viridis,
@@ -171,7 +171,7 @@ fn make_mixed_request(tile: TileCoord, seed: u64, ndvi_prog: &ExprProgram) -> Ti
         _ => TileRequest {
             tile,
             tile_size: 256,
-            bands: BandRequest::Single {
+            bands: RenderStyle::SingleBand {
                 band_1based: 1,
                 rescale: (0.0, 2500.0),
                 colormap: ColormapName::Viridis,
@@ -233,7 +233,7 @@ async fn run_tile_soak(
                     TileRequest {
                         tile,
                         tile_size: 512,
-                        bands: BandRequest::Rgb {
+                        bands: RenderStyle::Rgb {
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0, 0.0, 0.0],
                             rescale_max: [2500.0, 1500.0, 1000.0],
@@ -357,7 +357,7 @@ async fn run_mixed_contention_soak(
                             2048,
                             2048,
                             None,
-                            &BandRequest::Rgb {
+                            &RenderStyle::Rgb {
                                 bands_1based: [1, 2, 3],
                                 rescale_min: [0.0, 0.0, 0.0],
                                 rescale_max: [2500.0, 1500.0, 1000.0],
@@ -382,7 +382,7 @@ async fn run_mixed_contention_soak(
                             2048,
                             2048,
                             None,
-                            &BandRequest::CustomExpr {
+                            &RenderStyle::ExprVm {
                                 prog: prog.clone(),
                                 rescale: (-1.0, 1.0),
                                 colormap: ColormapName::Viridis,

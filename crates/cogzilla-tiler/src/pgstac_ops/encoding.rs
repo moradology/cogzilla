@@ -4,7 +4,7 @@ use cogzilla_kernel::pixel_selection::Selected;
 use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap};
 use serde_json::Value;
 
-use crate::cog::BandRequest;
+use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::style::paint::Paint;
 
@@ -83,15 +83,15 @@ pub struct MapAfterFormula {
 
 impl MapAfterFormula {
     /// Takes the colour map out of `bands`, when they are one band under a map that is not grey.
-    pub fn take(formula: &ColorFormula, bands: &mut BandRequest) -> Option<Self> {
+    pub fn take(formula: &ColorFormula, bands: &mut RenderStyle) -> Option<Self> {
         let colormap = match bands {
-            BandRequest::Single { colormap, .. }
-            | BandRequest::Complex { colormap, .. }
-            | BandRequest::ComplexCoherence { colormap, .. }
-            | BandRequest::Spectral { colormap, .. }
-            | BandRequest::CustomExpr { colormap, .. } => colormap,
-            BandRequest::Dem { algorithm, colormap, .. } if !algorithm.is_colorized_rgba() => colormap,
-            BandRequest::Speckle { post, bands_1based, colormap, .. }
+            RenderStyle::SingleBand { colormap, .. }
+            | RenderStyle::Complex { colormap, .. }
+            | RenderStyle::ComplexCoherence { colormap, .. }
+            | RenderStyle::Spectral { colormap, .. }
+            | RenderStyle::ExprVm { colormap, .. } => colormap,
+            RenderStyle::Dem { algorithm, colormap, .. } if !algorithm.is_colorized_rgba() => colormap,
+            RenderStyle::Speckle { post, bands_1based, colormap, .. }
                 if !matches!(post, Some(cogzilla_kernel::SpectralExpr::SarRgb))
                     && (post.is_some() || bands_1based.len() < 3) =>
             {
@@ -119,19 +119,19 @@ impl MapAfterFormula {
 }
 
 /// Whether the bands are one band's values shown in grey.
-pub fn one_grey_band(bands: &BandRequest) -> bool {
+pub fn one_grey_band(bands: &RenderStyle) -> bool {
     matches!(
         bands,
-        BandRequest::Single { colormap: ColormapName::Grayscale, .. }
-            | BandRequest::Complex { colormap: ColormapName::Grayscale, .. }
-            | BandRequest::ComplexCoherence { colormap: ColormapName::Grayscale, .. }
-            | BandRequest::Spectral { colormap: ColormapName::Grayscale, .. }
-            | BandRequest::CustomExpr { colormap: ColormapName::Grayscale, .. }
-            | BandRequest::Speckle { post: None, colormap: ColormapName::Grayscale, .. }
-            | BandRequest::Speckle { post: Some(cogzilla_kernel::SpectralExpr::Db), colormap: ColormapName::Grayscale, .. }
+        RenderStyle::SingleBand { colormap: ColormapName::Grayscale, .. }
+            | RenderStyle::Complex { colormap: ColormapName::Grayscale, .. }
+            | RenderStyle::ComplexCoherence { colormap: ColormapName::Grayscale, .. }
+            | RenderStyle::Spectral { colormap: ColormapName::Grayscale, .. }
+            | RenderStyle::ExprVm { colormap: ColormapName::Grayscale, .. }
+            | RenderStyle::Speckle { post: None, colormap: ColormapName::Grayscale, .. }
+            | RenderStyle::Speckle { post: Some(cogzilla_kernel::SpectralExpr::Db), colormap: ColormapName::Grayscale, .. }
     ) || matches!(
         bands,
-        BandRequest::Dem { algorithm, colormap: ColormapName::Grayscale, .. } if !algorithm.is_colorized_rgba()
+        RenderStyle::Dem { algorithm, colormap: ColormapName::Grayscale, .. } if !algorithm.is_colorized_rgba()
     )
 }
 

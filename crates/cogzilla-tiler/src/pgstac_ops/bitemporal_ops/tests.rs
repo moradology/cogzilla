@@ -25,9 +25,9 @@ fn make_cog(
         .build_typed_f64_fn(kind, bands, pixel_fn)
 }
 
-fn noop_unscale(_req: &mut BandRequest, _cogs: &[Arc<OpenedCog>]) {}
+fn noop_unscale(_req: &mut RenderStyle, _cogs: &[Arc<OpenedCog>]) {}
 
-fn whole_integer(_req: &BandRequest, st: SampleType) -> bool {
+fn whole_integer(_req: &RenderStyle, st: SampleType) -> bool {
     !matches!(st, SampleType::Float16 | SampleType::Float32 | SampleType::Float64)
 }
 

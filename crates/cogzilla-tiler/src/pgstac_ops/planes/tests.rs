@@ -5,7 +5,7 @@ use cogzilla_io::MemoryByteStore;
 use cogzilla_proj::TileCoord;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 
-use crate::cog::BandRequest;
+use crate::plan::RenderStyle;
 use crate::pgstac_ops::tms_ops::burn_polygon_mask;
 
 #[allow(clippy::too_many_arguments)]
@@ -77,7 +77,7 @@ fn make_tile_request(z: u8, x: u32, y: u32, tile_size: u32, unscale: bool) -> Ti
     TileRequest {
         tile: TileCoord { z, x, y },
         tile_size,
-        bands: BandRequest::Single {
+        bands: RenderStyle::SingleBand {
             band_1based: 1,
             rescale: (0.0, 255.0),
             colormap: ColormapName::Grayscale,

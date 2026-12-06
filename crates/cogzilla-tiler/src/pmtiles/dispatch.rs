@@ -12,7 +12,8 @@ use cogzilla_kernel::{
 };
 
 use super::build_pmtiles_coord_plan;
-use crate::cog::{BandRequest, run_cpu_render_with_semaphore, run_heavy_cpu_render_with_semaphore};
+use crate::cog::{run_cpu_render_with_semaphore, run_heavy_cpu_render_with_semaphore};
+use crate::plan::RenderStyle;
 use crate::engine_stats::EngineStats;
 use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
@@ -135,7 +136,7 @@ pub struct TerrainDispatchParams<'a> {
     /// Assembled elevation band source.
     pub src: &'a cogzilla_kernel::BandSource<'a>,
     /// Band/DEM/terrain rendering request.
-    pub bands: &'a BandRequest,
+    pub bands: &'a RenderStyle,
     /// Tile-grid layout.
     pub layout: PmTilesGridLayout,
     /// Ground or Mercator pixel size in meters.
@@ -169,7 +170,7 @@ pub async fn dispatch_terrain_n<const N: usize>(
     };
     let plan = build_pmtiles_coord_plan::<N>(tile_px, tile_size, buffer, ox, oy, grid_w, grid_h);
     match bands {
-        BandRequest::Dem {
+        RenderStyle::Dem {
             algorithm,
             rescale,
             colormap,
@@ -195,7 +196,7 @@ pub async fn dispatch_terrain_n<const N: usize>(
             })
             .await)
         }
-        BandRequest::Terrain { algorithm, .. } => {
+        RenderStyle::Terrain { algorithm, .. } => {
             if let Some(gpu) = gpu
                 && let Some(bytes) = gpu
                     .try_render_terrain::<N>(
@@ -218,7 +219,7 @@ pub async fn dispatch_terrain_n<const N: usize>(
             })
             .await)
         }
-        BandRequest::Single {
+        RenderStyle::SingleBand {
             rescale, colormap, ..
         } => {
             let style = make_style(*rescale, *colormap);
@@ -227,7 +228,7 @@ pub async fn dispatch_terrain_n<const N: usize>(
             })
             .await)
         }
-        BandRequest::CustomExpr {
+        RenderStyle::ExprVm {
             prog,
             rescale,
             colormap,
@@ -260,7 +261,7 @@ pub struct RasterDispatchParams<'a> {
     /// Number of channels per decoded tile.
     pub n_channels: usize,
     /// Band/expression rendering request.
-    pub bands: &'a BandRequest,
+    pub bands: &'a RenderStyle,
     /// Tile-grid layout.
     pub layout: PmTilesGridLayout,
     /// Resampling kernel.
@@ -362,7 +363,7 @@ pub async fn dispatch_raster_n<const N: usize>(
     };
 
     match bands {
-        BandRequest::Single {
+        RenderStyle::SingleBand {
             band_1based,
             rescale,
             colormap,
@@ -373,7 +374,7 @@ pub async fn dispatch_raster_n<const N: usize>(
             })
             .await
         }
-        BandRequest::Rgb {
+        RenderStyle::Rgb {
             bands_1based,
             rescale_min,
             rescale_max,
@@ -384,7 +385,7 @@ pub async fn dispatch_raster_n<const N: usize>(
             })
             .await
         }
-        BandRequest::Spectral {
+        RenderStyle::Spectral {
             expr,
             bands_1based,
             rescale,
@@ -422,7 +423,7 @@ pub async fn dispatch_raster_n<const N: usize>(
                 ))),
             }
         }
-        BandRequest::SarRgb {
+        RenderStyle::SarRgb {
             bands_1based,
             rescale_min,
             rescale_max,
@@ -433,7 +434,7 @@ pub async fn dispatch_raster_n<const N: usize>(
             })
             .await
         }
-        BandRequest::CustomExpr {
+        RenderStyle::ExprVm {
             prog,
             rescale,
             colormap,
@@ -445,7 +446,7 @@ pub async fn dispatch_raster_n<const N: usize>(
             })
             .await
         }
-        BandRequest::CustomExprRgb {
+        RenderStyle::ExprRgb {
             progs,
             rescale_min,
             rescale_max,

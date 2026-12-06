@@ -1,5 +1,4 @@
 use super::*;
-use crate::cog::BandRequest;
 use crate::plan::{
     BandSelection, DatasetStatsOpts, PointOpts, ReadOpts, RenderPlan, RenderStyle,
     TilerOutputFormat,
@@ -404,7 +403,7 @@ async fn render_multi_cog_tile_rejects_empty_and_over_16_assets() {
     let req = TileRequest {
         tile: test_tile(),
         tile_size: 256,
-        bands: BandRequest::Single {
+        bands: RenderStyle::SingleBand {
             band_1based: 1,
             rescale: (0.0, 10.0),
             colormap: cogzilla_kernel::ColormapName::Grayscale,
@@ -485,7 +484,7 @@ async fn render_multi_cog_tile_rejects_mismatched_grids_and_reexports_work() {
     let req = TileRequest {
         tile: test_tile(),
         tile_size: 256,
-        bands: BandRequest::Rgb {
+        bands: RenderStyle::Rgb {
             bands_1based: [1, 2, 1],
             rescale_min: [0.0; 3],
             rescale_max: [100.0; 3],
@@ -504,7 +503,7 @@ async fn render_multi_cog_tile_single_cog_delegates_and_outside_tile_short_circu
     let req = TileRequest {
         tile: test_tile(),
         tile_size: 256,
-        bands: BandRequest::Single {
+        bands: RenderStyle::SingleBand {
             band_1based: 1,
             rescale: (0.0, 100.0),
             colormap: cogzilla_kernel::ColormapName::Grayscale,

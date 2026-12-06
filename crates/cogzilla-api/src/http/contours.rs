@@ -16,9 +16,9 @@ use cogzilla_tiler::vector::{
     ContourExtractSpec, DEFAULT_CONTOUR_MAX_SIZE, VectorExtractMode, VectorTileFormat,
 };
 
-use crate::engine::{BandRequest, EngineError, TileEngine};
+use crate::engine::{RenderStyle, EngineError, TileEngine};
 
-use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, build_band_request_from_style, resolve_bbox_query_dims_with_ortho};
+use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho};
 use crate::http::format::{data_band_count, widest_sample_type};
 use crate::http::geo::tile_intersects_cog_with_ortho;
 use crate::http::ogc::build_style_for_output;
@@ -87,7 +87,7 @@ fn scalar_band_request_for_contours(
     pq: &ParsedQuery,
     cogs: &[Arc<OpenedCog>],
     slot_bands: Option<&[u16]>,
-) -> Result<BandRequest, EngineError> {
+) -> Result<RenderStyle, EngineError> {
     let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
     let mut pq_scalar = pq.clone();
     pq_scalar.algorithm = None;
@@ -95,11 +95,11 @@ fn scalar_band_request_for_contours(
     if pq.unscale {
         apply_unscale_cogs(&mut style, cogs, slot_bands);
     }
-    let bands = build_band_request_from_style(&style)?;
-    match &bands {
-        BandRequest::Single { .. }
-        | BandRequest::Spectral { .. }
-        | BandRequest::CustomExpr { .. } => Ok(bands),
+    style.ensure_raster()?;
+    match &style {
+        RenderStyle::SingleBand { .. }
+        | RenderStyle::Spectral { .. }
+        | RenderStyle::ExprVm { .. } => Ok(style),
         other => Err(EngineError::BadRequest(format!(
             "vector extraction requires a single elevation/class band or scalar expression (got {other:?}; pass ?bidx=1 or ?expression=)"
         ))),
@@ -228,7 +228,7 @@ async fn render_stac_scalar_grid(
     let ScalarGridSpec { bbox, crs, w, h, resample, ortho, label } = *spec;
     let bands = scalar_band_request_for_contours(&stac.pq, &stac.cogs, stac.slot_bands.as_deref())?;
     if stac.cogs.len() == 1
-        && let BandRequest::Single { band_1based, .. } = &bands
+        && let RenderStyle::SingleBand { band_1based, .. } = &bands
         && stac.cogs[0].index.full_res().sample_type.needs_f64()
     {
         let phys_band = stac
@@ -272,7 +272,6 @@ async fn render_stac_scalar_grid(
         }
         return Ok(out);
     }
-    let style = cogzilla_tiler::RenderStyle::from(&bands);
     let raw = cogzilla_tiler::stac::tile_helpers::render_stac_bbox_opt_with_ortho(
         &engine.tiler,
         &stac.cogs,
@@ -284,7 +283,7 @@ async fn render_stac_scalar_grid(
             width: w,
             height: h,
             poly_mask: None,
-            style: &style,
+            style: &bands,
             resample,
             format: OutputFormat::RawF32,
             nodata_override: stac.pq.nodata,

@@ -126,7 +126,7 @@ mod io_tests {
         lookup_tile_byte_range, open_pmtiles, pmtiles_stats_json, render_pmtiles_decoded,
         sample_pmtiles_point_elevation,
     };
-    use cogzilla_tiler::{BandRequest, EngineStats, TilerError, encode_rgba_output};
+    use cogzilla_tiler::{RenderStyle, EngineStats, TilerError, encode_rgba_output};
     use serde_json::json;
 
     use super::base_valid_header;
@@ -455,7 +455,7 @@ mod io_tests {
             &params,
             |_bands, _dtype| {
                 Ok((
-                    BandRequest::Single {
+                    RenderStyle::SingleBand {
                         band_1based: 1,
                         rescale: (0.0, 1000.0),
                         colormap: ColormapName::Viridis,

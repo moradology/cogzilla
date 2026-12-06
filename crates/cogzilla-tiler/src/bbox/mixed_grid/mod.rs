@@ -209,7 +209,7 @@ pub(crate) fn collect_needed_bands(bands: &RenderStyle, max_b: u16) -> Result<Ve
         )));
     }
     let mut needed: Vec<u16> = Vec::new();
-    bands.op_view().try_visit_source_bands(|b| {
+    bands.try_visit_source_bands(|b| {
         if b == 0 || b > max_b {
             return Err(TilerError::BadRequest(format!(
                 "band {b} out of range (dataset has {max_b} assets)"

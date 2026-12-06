@@ -484,52 +484,6 @@ impl RenderStyle {
         }
     }
 
-    /// Zero-allocation borrowed operation view shared with [`crate::cog::BandRequest`].
-    #[inline]
-    pub(crate) fn op_view(&self) -> op::StyleOpView<'_> {
-        op::StyleOpView::from_style(self)
-    }
-
-    /// Internal algorithmic halo in pixels required for stencil/focal/horizon/speckle/pansharpen
-    /// stages before cropping back to the exact `GeoBox` dimensions.
-    #[inline]
-    pub fn halo_pixels(&self, pixel_size_m: f64) -> usize {
-        self.op_view().halo_pixels(pixel_size_m)
-    }
-
-    /// Output band count of this style (`3` for RGB/Terrain/SarRgb, `N` for multi-band, `1` otherwise).
-    #[inline]
-    pub fn output_bands(&self) -> usize {
-        self.op_view().output_bands()
-    }
-
-    /// Extra destination pixels around each side needed for spatial neighbourhood stencils
-    /// (`Dem`, `Speckle`, `ComplexCoherence`, or `Expr*` with focal/gradient operators).
-    #[inline]
-    pub fn halo_out_px(&self) -> usize {
-        self.op_view().halo_out_px(None)
-    }
-
-    /// Extra destination pixels around each side after resolving world-space DEM parameters
-    /// (such as `Tpi { radius_m: Some(_) }`) against `pixel_size_m`.
-    #[inline]
-    pub fn halo_out_px_for_pixel_size(&self, pixel_size_m: f64) -> usize {
-        self.op_view().halo_out_px(Some(pixel_size_m))
-    }
-
-    /// Returns `true` when `unscale` must be applied per-sample in `BandSource` (rather than
-    /// being zero-cost folded into `SingleBand`/`Rgb` rescale bounds): raw float output (`.npy`),
-    /// DEM algorithms, terrain encodings, spectral indices, SAR dB, and custom band-math expressions.
-    #[inline]
-    pub fn needs_source_unscale(&self, format: OutputFormat) -> bool {
-        self.op_view().needs_source_unscale(format)
-    }
-
-    /// Whether this style draws one value per pixel under the grayscale map: a grey picture.
-    #[inline]
-    pub fn draws_one_grey_band(&self) -> bool {
-        self.op_view().draws_one_grey_band()
-    }
 }
 
 /// Inputs to [`XyzFastPathCheck::can_use_fast_path`], the single shared eligibility

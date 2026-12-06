@@ -7,10 +7,7 @@ mod render;
 mod tests;
 
 use bytes::Bytes;
-use cogzilla_kernel::{
-    ColormapName, ComplexMode, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
-    PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
-};
+use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::{CoordPlan, TileCoord};
 
 pub(crate) use render::TileSourceKind;
@@ -27,130 +24,6 @@ pub use compat::block_in_place_if_multithread;
 #[cfg(not(feature = "server-compat"))]
 pub(crate) use compat::block_in_place_if_multithread;
 
-/// Band selection and styling specification for COG tile rendering.
-#[derive(Debug, Clone)]
-pub enum BandRequest {
-    Single {
-        band_1based: u16,
-        rescale: (f32, f32),
-        colormap: ColormapName,
-    },
-    Rgb {
-        bands_1based: [u16; 3],
-        rescale_min: [f32; 3],
-        rescale_max: [f32; 3],
-    },
-    Spectral {
-        expr: SpectralExpr,
-        bands_1based: [u16; 4],
-        rescale: (f32, f32),
-        colormap: ColormapName,
-    },
-    SarRgb {
-        bands_1based: [u16; 2],
-        rescale_min: [f32; 3],
-        rescale_max: [f32; 3],
-    },
-    LuptonRgb {
-        bands_1based: [u16; 3],
-        params: LuptonParams,
-    },
-    CustomExpr {
-        prog: ExprProgram,
-        rescale: (f32, f32),
-        colormap: ColormapName,
-    },
-    CustomExprRgb {
-        progs: [ExprProgram; 3],
-        rescale_min: [f32; 3],
-        rescale_max: [f32; 3],
-    },
-    Terrain {
-        band_1based: u16,
-        algorithm: DemAlgorithm,
-        /// Band math in place of `band_1based`, as for [`BandRequest::Dem`].
-        math: Option<ExprProgram>,
-    },
-    Dem {
-        band_1based: u16,
-        algorithm: DemAlgorithm,
-        rescale: (f32, f32),
-        colormap: ColormapName,
-        /// Band math the algorithm reads in place of `band_1based`: an expression's first
-        /// output, as rio-tiler gives a terrain algorithm the expression's results.
-        math: Option<ExprProgram>,
-    },
-    /// Arbitrary N-band custom expression stack (one [`ExprProgram`] per output band,
-    /// laid out in band-major `(C, H, W)` order).
-    CustomExprMulti {
-        progs: Vec<ExprProgram>,
-    },
-    /// Multi-resolution pansharpening over `[R, G, B, PAN]` (`4` bands) or `[R, G, B, NIR, PAN]` (`5` bands).
-    Pansharpen {
-        bands_1based: [u16; 5],
-        band_count: u8,
-        params: PansharpenParams,
-        ms_resample: ResampleMode,
-        rescale_min: [f32; 3],
-        rescale_max: [f32; 3],
-    },
-    /// Arbitrary N-band 1-based band selection laid out in band-major `(C, H, W)` order.
-    MultiBand {
-        bands_1based: Vec<u16>,
-    },
-    /// Spatial window SAR speckle filter (`lee`, `refined_lee`, `gamma_map`) optionally composed with `SpectralExpr`.
-    Speckle {
-        bands_1based: Vec<u16>,
-        algorithm: SpeckleAlgorithm,
-        post: Option<SpectralExpr>,
-        rescale_min: [f32; 3],
-        rescale_max: [f32; 3],
-        colormap: ColormapName,
-    },
-    /// Native complex SAR (`CInt16`/`CInt32`/`CFloat32`/`CFloat64`) projection with Cartesian `(re, im)` interpolation.
-    Complex {
-        band_1based: u16,
-        mode: ComplexMode,
-        rescale: (f32, f32),
-        colormap: ColormapName,
-    },
-    /// Two-band interferometric complex SAR coherence `|∑ z1·conj(z2)| / √(∑|z1|²·∑|z2|²)`.
-    ComplexCoherence {
-        bands_1based: [u16; 2],
-        window: u8,
-        rescale: (f32, f32),
-        colormap: ColormapName,
-    },
-}
-
-impl BandRequest {
-    /// Zero-allocation borrowed operation view shared with [`crate::plan::RenderStyle`].
-    #[inline]
-    pub(crate) fn op_view(&self) -> crate::plan::op::StyleOpView<'_> {
-        crate::plan::op::StyleOpView::from_band_request(self)
-    }
-
-    /// Output band count of this request (`3` for RGB/Terrain/SarRgb, `N` for multi-band, `1` otherwise).
-    #[inline]
-    pub fn output_bands(&self) -> usize {
-        self.op_view().output_bands()
-    }
-
-    /// Extra destination pixels around each side needed for spatial neighbourhood stencils
-    /// (`Dem`, `Speckle`, `ComplexCoherence`, or `CustomExpr*` with focal/gradient operators).
-    #[inline]
-    pub fn halo_out_px(&self) -> usize {
-        self.op_view().halo_out_px(None)
-    }
-
-    /// Extra destination pixels around each side after resolving world-space DEM parameters
-    /// (such as `Tpi { radius_m: Some(_) }`) against `pixel_size_m`.
-    #[inline]
-    pub fn halo_out_px_for_pixel_size(&self, pixel_size_m: f64) -> usize {
-        self.op_view().halo_out_px(Some(pixel_size_m))
-    }
-}
-
 /// Parameters for rendering a single Web Mercator XYZ tile from an opened COG.
 #[derive(Debug, Clone)]
 pub struct TileRequest {
@@ -158,7 +31,7 @@ pub struct TileRequest {
     /// Output tile edge length in pixels. `256` is supported on all targets; `512` is supported
     /// on native targets only (compiled out on `wasm32`).
     pub tile_size: u32,
-    pub bands: BandRequest,
+    pub bands: crate::plan::RenderStyle,
     pub resample: ResampleMode,
     pub format: OutputFormat,
     pub unscale: bool,
@@ -191,17 +64,17 @@ pub(crate) struct TileDispatch<'a> {
 }
 
 /// Returns `true` when band unscaling (applying TIFF scale and offset) must be applied per-sample
-/// rather than folded into `Single`/`Rgb` rescale bounds: raw float output (`.npy`/`.f32`/`.f64`),
+/// rather than folded into `SingleBand`/`Rgb` rescale bounds: raw float output (`.npy`/`.f32`/`.f64`),
 /// DEM algorithms, terrain encodings, spectral indices, SAR dB, and custom band-math expressions.
 #[inline]
-pub fn needs_source_unscale(bands: &BandRequest, format: OutputFormat) -> bool {
-    bands.op_view().needs_source_unscale(format)
+pub fn needs_source_unscale(bands: &crate::plan::RenderStyle, format: OutputFormat) -> bool {
+    bands.needs_source_unscale(format)
 }
 
 /// Whether `bands` draws one value per pixel under the grayscale map: a grey picture.
 #[inline]
-pub fn draws_one_grey_band(bands: &BandRequest) -> bool {
-    bands.op_view().draws_one_grey_band()
+pub fn draws_one_grey_band(bands: &crate::plan::RenderStyle) -> bool {
+    bands.draws_one_grey_band()
 }
 
 /// Wrap raw band-major little-endian `f32` tile bytes into the requested float output format.
