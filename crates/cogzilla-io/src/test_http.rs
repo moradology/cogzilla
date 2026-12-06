@@ -54,6 +54,9 @@ impl MockRequest {
         let val = self.header("range")?.strip_prefix("bytes=")?;
         if let Some(suffix) = val.strip_prefix('-') {
             let n = suffix.parse::<usize>().ok()?;
+            if n == 0 {
+                return None;
+            }
             let start = total.saturating_sub(n);
             return Some((start, total - 1));
         }
@@ -128,9 +131,11 @@ impl MockResponse {
             200 => "OK",
             206 => "Partial Content",
             301 => "Moved Permanently",
+            302 => "Found",
             304 => "Not Modified",
             307 => "Temporary Redirect",
             400 => "Bad Request",
+            401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
             412 => "Precondition Failed",
@@ -249,12 +254,19 @@ impl MockHttpServer {
                     let req = parse_request(&buf);
                     let is_head = req.method == "HEAD";
                     let resp = handler_c(req).await;
+                    let has_cl = resp
+                        .headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
                     let mut out = format!(
-                        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        "HTTP/1.1 {} {}\r\nConnection: close\r\n",
                         resp.status,
                         MockResponse::reason_phrase(resp.status),
-                        resp.body.len(),
                     );
+                    if !has_cl {
+                        use std::fmt::Write as _;
+                        let _ = write!(out, "Content-Length: {}\r\n", resp.body.len());
+                    }
                     for (k, v) in &resp.headers {
                         out.push_str(k);
                         out.push_str(": ");
