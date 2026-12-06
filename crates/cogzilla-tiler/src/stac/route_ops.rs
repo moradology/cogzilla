@@ -448,15 +448,6 @@ impl<S: ByteStore> ResolvedStacExpanded<S> {
     }
 }
 
-fn collect_cached_items(
-    stac_cache: &crate::stac::BoundedStacCache,
-    urls: &[String],
-) -> Vec<Arc<crate::stac::StacItem>> {
-    urls.iter()
-        .filter_map(|u| stac_cache.get(u))
-        .collect()
-}
-
 /// Resolve `X-Assets` header names for a `/stac/*` response from cached STAC items.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_stac_header_assets(
@@ -472,15 +463,11 @@ pub fn resolve_stac_header_assets(
     if let Some(item) = pgstac_item {
         return crate::stac::select_stac_asset_names(item, req_assets, req_expr).ok();
     }
-    let items = collect_cached_items(stac_cache, urls);
+    let items = urls.iter().map(|u| stac_cache.get(u)).collect::<Option<Vec<_>>>()?;
     if urls.len() > 1 {
-        return (items.len() == urls.len())
-            .then(|| {
-                crate::stac::plan_multi_epoch_stac(&items, req_specs, req_bidx_by_name, req_expr, req_bidx)
-                    .ok()
-                    .map(|p| p.qualified_names)
-            })
-            .flatten();
+        return crate::stac::plan_multi_epoch_stac(&items, req_specs, req_bidx_by_name, req_expr, req_bidx)
+            .ok()
+            .map(|p| p.qualified_names);
     }
     items
         .first()

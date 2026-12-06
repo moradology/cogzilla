@@ -143,9 +143,6 @@ fn band_source_refs_single_chunky_selects_band_and_unscale() {
         widen_kernel: false,
         cog_tiles: vec![vec![Some(t0), None]],
         band_scale_offsets: vec![(2.0, 10.0)], // only band 0 has explicit scale/offset
-        is_single_planar: false,
-        planar_bands: vec![],
-        single_cog: true,
         src_bands_1based: vec![1, 2, 3],
         bound_planes: BoundPlanes {
             slots: [1u16, 2, 3]
@@ -216,9 +213,6 @@ fn band_source_refs_single_planar_slices_planes_handles_missing_and_truncation()
         widen_kernel: false,
         cog_tiles: vec![vec![Some(p2_t0), Some(p2_t1), Some(p0_t0)]],
         band_scale_offsets: vec![(1.5, 1.0), (2.5, 2.0), (3.5, 3.0)],
-        is_single_planar: true,
-        planar_bands: vec![2, 0], // band 3 at pos 0, band 1 at pos 1; band 2 absent
-        single_cog: true,
         src_bands_1based: vec![3, 1, 2, 3],
         bound_planes: BoundPlanes {
             slots: vec![
@@ -311,9 +305,6 @@ fn band_source_refs_multi_cog_extracts_chunky_and_single_plane_and_slot_scale() 
         widen_kernel: false,
         cog_tiles: vec![vec![Some(chunky_t0), None], vec![None, Some(planar_t0)]],
         band_scale_offsets: vec![(0.5, -5.0)], // only slot 0 present; slot 1 falls back
-        is_single_planar: false,
-        planar_bands: vec![],
-        single_cog: false,
         src_bands_1based: vec![2, 2],
         bound_planes: BoundPlanes {
             slots: vec![
@@ -390,9 +381,9 @@ async fn resolve_single_tiled_cog_overview_subbbox_aspect_and_resample() {
     assert_eq!((grid.ifd_width, grid.ifd_height), (64, 64));
     assert_eq!((grid.ifd_tile_width, grid.ifd_tile_height), (16, 16));
     assert_eq!((grid.tx0, grid.ty0, grid.grid_w, grid.grid_h), (0, 0, 4, 4));
-    assert!(grid.single_cog);
-    assert!(!grid.is_single_planar);
-    assert!(grid.planar_bands.is_empty());
+    assert!(grid.bound_planes.single_cog);
+    assert!(!grid.bound_planes.is_single_planar);
+    assert!(grid.bound_planes.planar_bands.is_empty());
     assert_eq!(grid.src_bands_1based, vec![1]);
     assert_eq!(grid.cog_tiles.len(), 1);
     assert_eq!(grid.cog_tiles[0].len(), 16);
@@ -564,10 +555,10 @@ async fn resolve_single_planar_cog_deduplicates_bands_and_fetches_planes() {
             .expect("planar resolve")
             .expect("Some(grid)");
 
-    assert!(grid.single_cog);
-    assert!(grid.is_single_planar);
+    assert!(grid.bound_planes.single_cog);
+    assert!(grid.bound_planes.is_single_planar);
     // Deduplicated in first-seen order: band 3 -> b0=2, band 1 -> b0=0
-    assert_eq!(grid.planar_bands, vec![2, 0]);
+    assert_eq!(grid.bound_planes.planar_bands.iter().map(|b| b.as_u16()).collect::<Vec<_>>(), [2, 0]);
     assert_eq!(grid.src_bands_1based, vec![3, 1, 3]);
     assert_eq!(grid.band_scale_offsets, vec![(2.0, 100.0), (4.0, 0.0)]);
     let grid_len = (grid.grid_w * grid.grid_h) as usize;
@@ -632,9 +623,9 @@ async fn resolve_multi_cog_aligned_chunky_and_planar_with_scales() {
         .expect("Some(grid)");
 
     assert_eq!(grid.primary_id, cog_a.id);
-    assert!(!grid.single_cog);
-    assert!(!grid.is_single_planar);
-    assert!(grid.planar_bands.is_empty());
+    assert!(!grid.bound_planes.single_cog);
+    assert!(!grid.bound_planes.is_single_planar);
+    assert!(grid.bound_planes.planar_bands.is_empty());
     assert_eq!(grid.cog_tiles.len(), 2);
     assert_eq!(grid.band_scale_offsets, vec![(2.5, -10.0), (1.0, 7.0)]);
 

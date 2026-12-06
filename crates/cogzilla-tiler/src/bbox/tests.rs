@@ -326,7 +326,7 @@ async fn resolve_cog_grid_for_bbox_fetches_tiles_and_rejects_bad_bands() {
         .expect("grid resolved");
     assert_eq!(resolved.ifd_width, 8);
     assert_eq!(resolved.ifd_height, 8);
-    assert!(resolved.single_cog);
+    assert!(resolved.bound_planes.single_cog);
     let (refs, scale, offset) = resolved.band_source_refs(0, None, false);
     assert!(!refs.is_empty());
     assert!(refs.iter().any(Option::is_some));
