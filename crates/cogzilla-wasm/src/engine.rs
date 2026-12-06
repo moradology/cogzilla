@@ -994,11 +994,17 @@ impl WasmEngine {
     fn cache_opened_zarr(
         &self,
         cache_key: (String, String, String),
+        observed: Option<&Arc<CachedZarr>>,
         reader: Arc<ZarrReader<WasmByteStore>>,
         meta: ZarrMetadata,
         resolved_fingerprint: Vec<(String, usize, String)>,
     ) -> Arc<CachedZarr> {
         self.with_tables_mut(|t| {
+            let publish = match t.opened_zarr.get(&cache_key) {
+                Some(current) if observed.is_some_and(|prev| Arc::ptr_eq(prev, current)) => true,
+                Some(current) => return Arc::clone(current),
+                None => observed.is_none(), // An evicted snapshot stays evicted.
+            };
             let seq = t.next_zarr_seq();
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
             let cached = Arc::new(CachedZarr {
@@ -1008,7 +1014,9 @@ impl WasmEngine {
                 fetched_at: FreshnessClock::now(),
                 last_used: AtomicU64::new(seq),
             });
-            t.insert_opened_zarr(cache_key, Arc::clone(&cached));
+            if publish {
+                t.insert_opened_zarr(cache_key, Arc::clone(&cached));
+            }
             cached
         })
     }
@@ -1178,6 +1186,7 @@ impl WasmEngine {
             {
                 return Ok(self.cache_opened_zarr(
                     cache_key,
+                    Some(prev),
                     Arc::clone(&prev.reader),
                     prev.meta.clone(),
                     resolved_fingerprint,
@@ -1243,7 +1252,7 @@ impl WasmEngine {
             time_steps,
             selected_time_idx,
         };
-        Ok(self.cache_opened_zarr(cache_key, reader, meta, resolved_fingerprint))
+        Ok(self.cache_opened_zarr(cache_key, existing.as_ref(), reader, meta, resolved_fingerprint))
     }
 
     /// Open a Zarr v2/v3 dataset and return its bounds, zoom range, dimensions, and time info.
