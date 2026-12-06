@@ -94,21 +94,21 @@ pub(super) async fn handle_tile(
         None => format!("{path}?{raw_query}#{source_id:x}"),
     };
     let _ = ensure_sources_fresh_for_cache(engine, &plan.cog_urls, pq.dem_url.as_deref()).await;
-    let (stac_tile_geo, stac_tile_source) = (TileGeoOpts::from_pq(&pq), stac_source.clone());
 
     if let (Some(z), Some(x), Some((y, sc, Some(ext)))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys))
         && let Some(vfmt) = cogzilla_tiler::vector::VectorTileFormat::from_ext(ext)
     {
         let cached = engine.tile_cache.get_or_render_with_policy(cache_key, cache_policy, || {
-            contours::handle_stac_vector_tile(engine, &pq, stac_tile_source, tms, TileCoord { z, x, y }, sc, vfmt)
+            contours::handle_stac_vector_tile(engine, &pq, &plan.items, tms, TileCoord { z, x, y }, sc, vfmt)
         }).await;
         return to_http_response_cached(engine, cached, if_none_match);
     }
 
+    let stac_tile_geo = TileGeoOpts::from_pq(&pq);
     let cached = engine.tile_cache.get_or_render_with_policy(cache_key, cache_policy, || async move {
         let mut extra_headers = TileHeaders::new();
         extra_headers.push_assets(&plan.names);
-        let (bytes, ct, auto_etag) = stac_tile_in_its_type(engine, stac_array.clone(), stac_tile_source, async {
+        let (bytes, ct, auto_etag) = stac_tile_in_its_type(engine, stac_array.clone(), stac_source, async {
             let mut pq_stac = pq;
             let r = open_stac_tile_plan_for_render(engine, plan, &mut pq_stac, stac_prefix, true).await?;
             let (Some(z), Some(x), Some((y, sc, ext))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)) else {
