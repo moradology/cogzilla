@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
+use tokio::sync::Notify;
 
 #[test]
 fn binary_content_type_includes_npy_mvt_and_images() {

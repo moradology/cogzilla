@@ -1,13 +1,13 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use cogzilla_tiler::deps::io::{ByteBudget, CogSourceVersion, EvictTarget, SampledCandidates, SyncMap};
 use dashmap::DashMap;
 use hyper::header::{HeaderName, HeaderValue};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 use crate::engine::EngineError;
 
@@ -205,40 +205,34 @@ struct ReadyEntry {
     last_used: AtomicU64,
 }
 
+type InFlightResult = Result<CachedTile, Arc<EngineError>>;
+
 struct InFlightSlot {
-    notify: Notify,
-    result: std::sync::Mutex<Option<Result<CachedTile, Arc<EngineError>>>>,
-    stale: std::sync::atomic::AtomicBool,
+    rx: watch::Receiver<Option<InFlightResult>>,
+    stale: AtomicBool,
 }
 
 struct InFlightGuard<'a> {
     inflight: &'a DashMap<Arc<str>, Arc<InFlightSlot>, ahash::RandomState>,
     key: Arc<str>,
     slot: Arc<InFlightSlot>,
+    tx: watch::Sender<Option<InFlightResult>>,
 }
 
 impl<'a> InFlightGuard<'a> {
     /// Publish the result to all currently enrolled singleflight waiters immediately while
     /// keeping the slot in `self.inflight` until the guard drops (so waiters never block
     /// behind ready-cache LRU eviction while `evict_uris` still observes the flight).
-    fn deliver_and_notify(&self, res: Result<CachedTile, Arc<EngineError>>) {
-        {
-            let mut lock = self
-                .slot
-                .result
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *lock = Some(res);
-        }
-        self.slot.notify.notify_waiters();
+    fn deliver(&self, res: InFlightResult) {
+        self.tx.send_replace(Some(res));
     }
 }
 
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
+        // Remove the slot from `inflight` before `self.tx` drops and wakes cancelled waiters.
         self.inflight
             .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.slot));
-        self.slot.notify.notify_waiters();
     }
 }
 
@@ -609,41 +603,25 @@ impl TileCache {
                 use dashmap::mapref::entry::Entry;
                 match self.inflight.entry(key.clone()) {
                     Entry::Occupied(occ) => {
-                        let slot = occ.get().clone();
+                        let mut rx = occ.get().rx.clone();
                         drop(occ);
                         self.coalesced.fetch_add(1, Ordering::Relaxed);
-                        let notified = slot.notify.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-
-                        if let Some(res) = slot
-                            .result
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clone()
-                        {
+                        if let Some(res) = rx.borrow().clone() {
                             return res.map_err(EngineError::Shared);
                         }
-                        let still_present = self
-                            .inflight
-                            .get(&key)
-                            .map(|v| Arc::ptr_eq(v.value(), &slot))
-                            .unwrap_or(false);
-                        if still_present {
-                            // Idle until the render that owns this tile finishes; that render
-                            // reports its own local work to admission control.
+                        // Idle until the render that owns this tile finishes; that render
+                        // reports its own local work to admission control.
+                        let res = {
                             let _wait = cogzilla_tiler::deps::io::track_upstream_wait();
-                            notified.await;
-                        }
-                        if let Some(res) = slot
-                            .result
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clone()
-                        {
+                            rx.wait_for(Option::is_some)
+                                .await
+                                .ok()
+                                .and_then(|v| v.clone())
+                        };
+                        if let Some(res) = res {
                             return res.map_err(EngineError::Shared);
                         }
-                        // Owner cancelled without a result: loop to retry and become the new owner.
+                        // Owner dropped/cancelled without publishing a result: loop to retry and become the new owner.
                         continue;
                     }
                     Entry::Vacant(vac) => {
@@ -655,13 +633,12 @@ impl TileCache {
                         {
                             continue;
                         }
+                        let (tx, rx) = watch::channel(None);
                         let slot = Arc::new(InFlightSlot {
-                            notify: Notify::new(),
-                            result: std::sync::Mutex::new(None),
-                            stale: std::sync::atomic::AtomicBool::new(false),
+                            rx,
+                            stale: AtomicBool::new(false),
                         });
-                        let slot_ref = Arc::clone(&slot);
-                        let _ = vac.insert(slot.clone());
+                        let _ = vac.insert(Arc::clone(&slot));
 
                         // We own this render!
                         self.misses.fetch_add(1, Ordering::Relaxed);
@@ -669,8 +646,9 @@ impl TileCache {
                             inflight: &self.inflight,
                             key: key.clone(),
                             slot,
+                            tx,
                         };
-                        break Some((guard, slot_ref));
+                        break Some(guard);
                     }
                 }
             }
@@ -696,11 +674,11 @@ impl TileCache {
                     has_failed_assets: has_failed,
                     extra_headers: Arc::from(extra_headers.headers),
                 };
-                if let Some((guard, slot_ref)) = singleflight {
+                if let Some(guard) = singleflight {
                     // Wake all singleflight waiters immediately BEFORE any ready-cache LRU
                     // eviction scan, while keeping the slot in `inflight` until ready-cache
                     // publication finishes so concurrent `clear()`/`evict_uris()` cannot miss both.
-                    guard.deliver_and_notify(Ok(tile.clone()));
+                    guard.deliver(Ok(tile.clone()));
                     // Publish into `ready` under `publish_lock.read()` BEFORE detaching `inflight`
                     // so a concurrent `clear()` or scoped `evict_uris()` (write lock) cannot slip
                     // between the staleness check and `ready` insertion (#1626).
@@ -709,7 +687,7 @@ impl TileCache {
                         self.publish_lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
                     });
                     if retain
-                        && !slot_ref.stale.load(Ordering::Acquire)
+                        && !guard.slot.stale.load(Ordering::Acquire)
                     {
                         self.insert_ready(key, tile.clone(), sources);
                     }
@@ -720,9 +698,9 @@ impl TileCache {
             // Dropping the unpublished guard lets a live subscriber become the owner.
             Err(e) if e.kind() == cogzilla_tiler::ErrorKind::Cancelled => Err(e),
             Err(e) => {
-                if let Some((guard, _)) = singleflight {
+                if let Some(guard) = singleflight {
                     let shared = Arc::new(e);
-                    guard.deliver_and_notify(Err(shared.clone()));
+                    guard.deliver(Err(shared.clone()));
                     Err(EngineError::Shared(shared))
                 } else {
                     Err(e)

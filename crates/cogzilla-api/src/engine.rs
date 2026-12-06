@@ -872,13 +872,10 @@ impl TileEngine {
     /// GPU VRAM slabs, STAC/MosaicJSON/GeoParquet document caches, Zarr caches, PMTiles caches,
     /// and pgSTAC TTL caches when enabled).
     pub fn clear_caches(&self) {
-        self.store.clear_open_uris();
         self.store.cache.clear();
         self.store.raw_cache.clear();
-        self.tile_cache.clear();
-        self.auto_rescale_cache.clear();
-        self.tiler.clear_cog_cache();
-        self.clear_gpu_caches();
+        self.store.clear_open_uris();
+        self.sync_tile_cache_epoch();
         self.stac_cache.clear();
         self.mosaicjson_cache.clear();
         self.geoparquet_cache.clear();
@@ -1329,12 +1326,12 @@ impl TileEngine {
     /// freshness. If any band changed on disk, reopens it, rebuilds its CRS model, and updates the
     /// scene entry in place so stale or mixed blocks are never served.
     pub fn get_scene_fresh(&self, name: &str) -> Result<Option<Vec<Arc<OpenedCog>>>, EngineError> {
-        let Some(existing) = self.scenes.get(name).map(|v| v.clone()) else {
+        let Some(mut cur) = self.scenes.get_mut(name) else {
             return Ok(None);
         };
-        let mut updated = Vec::with_capacity(existing.len());
+        let mut updated = Vec::with_capacity(cur.len());
         let mut changed = false;
-        for (i, prev) in existing.iter().enumerate() {
+        for (i, prev) in cur.iter().enumerate() {
             let key = format!("{name}__band{i}");
             let fresh = match self.store.get_registered_fresh(&key)? {
                 Some(cog) => cog,
@@ -1346,10 +1343,7 @@ impl TileEngine {
             }
             updated.push(fresh);
         }
-        if changed && let Some(mut cur) = self.scenes.get_mut(name)
-            && cur.len() == existing.len()
-            && cur.iter().zip(&existing).all(|(a, b)| a.id == b.id)
-        {
+        if changed {
             *cur = updated.clone();
         }
         Ok(Some(updated))
