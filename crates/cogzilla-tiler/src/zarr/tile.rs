@@ -300,13 +300,15 @@ pub(crate) async fn query_zarr_point_bands_with_ctx<Z: ZarrStore>(
             key: format!("point ({px}, {py}) outside Zarr dataset bounds"),
         });
     };
-    let col = col_f.floor() as i32;
-    let row = row_f.floor() as i32;
-    if col < 0 || row < 0 || (col as i64) >= proj.ifd_w || (row as i64) >= proj.ifd_h {
+    let (Some(col), Some(row)) = (
+        crate::point_batch::nearest_point_cell(col_f, proj.ifd_w),
+        crate::point_batch::nearest_point_cell(row_f, proj.ifd_h),
+    ) else {
         return Err(ZarrError::NotFound {
             key: format!("point ({px}, {py}) outside Zarr dataset bounds"),
         });
-    }
+    };
+    let (col, row) = (col as i32, row as i32);
 
     let mut values = Vec::with_capacity(bands.len());
     let mut band_names = Vec::with_capacity(bands.len());
