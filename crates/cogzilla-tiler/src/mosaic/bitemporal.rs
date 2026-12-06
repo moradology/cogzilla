@@ -751,33 +751,20 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
     .await
 }
 
-/// Compute polygon zonal statistics for a multi-window temporal mosaic, returning
-/// `(stats_json, used_assets, failed_assets)`.
 #[allow(clippy::too_many_arguments)]
-pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
+async fn composite_temporal_for_bbox<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     catalog: &dyn SceneCatalog,
     windows: &[TemporalWindow],
     opts: &TemporalRasterOpts<'_>,
-    mask: &PolygonMask,
-    mut bbox: [f64; 4],
+    bbox: [f64; 4],
     max_size: u32,
     width: Option<u32>,
     height: Option<u32>,
-    stats_opts: &StatsOptions,
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
     apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
-) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
-    validate_temporal_assets(opts.assets)?;
+) -> Result<(TemporalComposite, u32, u32), TilerError> {
     validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
-    if mask.is_empty() {
-        return Ok((
-            crate::zonal_native::empty_single_band_stats_json("b1", stats_opts),
-            Vec::new(),
-            Vec::new(),
-        ));
-    }
-    crate::geo::pad_degenerate_wgs84_bbox(&mut bbox);
     let bbox_3857 = wgs84_bbox_to_3857(bbox);
     let window_urls = query_catalog_windows_with_assets_wgs84(
         catalog,
@@ -801,6 +788,49 @@ pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
         out_h,
         None,
         || TilerError::NotFound("no matching scenes in temporal windows".into()),
+        resolve_resample_for_cog,
+        apply_unscale_for_cog,
+    )
+    .await?;
+    Ok((comp, out_w, out_h))
+}
+
+/// Compute polygon zonal statistics for a multi-window temporal mosaic, returning
+/// `(stats_json, used_assets, failed_assets)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn compute_temporal_mask_stats_native<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    catalog: &dyn SceneCatalog,
+    windows: &[TemporalWindow],
+    opts: &TemporalRasterOpts<'_>,
+    mask: &PolygonMask,
+    mut bbox: [f64; 4],
+    max_size: u32,
+    width: Option<u32>,
+    height: Option<u32>,
+    stats_opts: &StatsOptions,
+    resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
+    apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
+) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
+    validate_temporal_assets(opts.assets)?;
+    if mask.is_empty() {
+        validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
+        return Ok((
+            crate::zonal_native::empty_single_band_stats_json("b1", stats_opts),
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+    crate::geo::pad_degenerate_wgs84_bbox(&mut bbox);
+    let (comp, out_w, out_h) = composite_temporal_for_bbox(
+        ctx,
+        catalog,
+        windows,
+        opts,
+        bbox,
+        max_size,
+        width,
+        height,
         resolve_resample_for_cog,
         apply_unscale_for_cog,
     )
@@ -833,30 +863,16 @@ pub async fn compute_temporal_global_stats_native<S: CogBlockStore>(
     resolve_resample_for_cog: impl Fn(&OpenedCog) -> ResampleMode,
     apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
-    validate_window_quality_expr(windows.iter().map(|w| w.selection), opts.quality_expr)?;
-    let bbox_3857 = wgs84_bbox_to_3857(wgs_bbox);
-    let window_urls = query_catalog_windows_with_assets_wgs84(
+    // Global statistics use the caller's exact extent, including degenerate bboxes.
+    let (comp, out_w, out_h) = composite_temporal_for_bbox(
+        ctx,
         catalog,
         windows,
-        bbox_3857,
-        Some(wgs_bbox),
-        None,
-        opts.assets,
-    )
-    .await?;
-    let (def_w, def_h) = aspect_preserving_dims(wgs_bbox, max_size);
-    let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
-    let comp = composite_temporal_windows_raster(
-        ctx,
         opts,
-        windows,
-        &window_urls,
         wgs_bbox,
-        &CrsModel::Geographic,
-        out_w,
-        out_h,
-        None,
-        || TilerError::NotFound("no matching scenes in temporal windows".into()),
+        max_size,
+        width,
+        height,
         resolve_resample_for_cog,
         apply_unscale_for_cog,
     )
