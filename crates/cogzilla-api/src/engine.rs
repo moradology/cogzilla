@@ -1330,7 +1330,7 @@ impl TileEngine {
     /// freshness. If any band changed on disk, reopens it, rebuilds its CRS model, and updates the
     /// scene entry in place so stale or mixed blocks are never served.
     pub fn get_scene_fresh(&self, name: &str) -> Result<Option<Vec<Arc<OpenedCog>>>, EngineError> {
-        let Some(mut existing) = self.scenes.get_mut(name) else {
+        let Some(existing) = self.scenes.get(name).map(|v| v.clone()) else {
             return Ok(None);
         };
         let mut updated = Vec::with_capacity(existing.len());
@@ -1347,8 +1347,11 @@ impl TileEngine {
             }
             updated.push(fresh);
         }
-        if changed {
-            *existing = updated.clone();
+        if changed && let Some(mut cur) = self.scenes.get_mut(name)
+            && cur.len() == existing.len()
+            && cur.iter().zip(&existing).all(|(a, b)| a.id == b.id)
+        {
+            *cur = updated.clone();
         }
         Ok(Some(updated))
     }
