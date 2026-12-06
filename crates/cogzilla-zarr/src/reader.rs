@@ -697,8 +697,8 @@ impl ZarrExactInt64Window {
         if !self.contains_sample_f64(u, v) {
             return None;
         }
-        let ix = cogzilla_kernel::nearest_index_f64(u);
-        let iy = cogzilla_kernel::nearest_index_f64(v);
+        let ix = cogzilla_raster::nearest_index_f64(u);
+        let iy = cogzilla_raster::nearest_index_f64(v);
         self.sample_i64_checked(ix, iy)
     }
 
@@ -708,8 +708,8 @@ impl ZarrExactInt64Window {
         if !self.contains_sample_f64(u, v) {
             return None;
         }
-        let ix = cogzilla_kernel::nearest_index_f64(u);
-        let iy = cogzilla_kernel::nearest_index_f64(v);
+        let ix = cogzilla_raster::nearest_index_f64(u);
+        let iy = cogzilla_raster::nearest_index_f64(v);
         self.sample_u64_checked(ix, iy)
     }
 }

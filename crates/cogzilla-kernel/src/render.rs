@@ -937,11 +937,7 @@ pub fn nearest_index(x: f32) -> i32 {
     nearest_index_impl(x)
 }
 
-/// Full-precision counterpart of [`nearest_index`].
-#[inline(always)]
-pub fn nearest_index_f64(x: f64) -> i32 {
-    nearest_index_impl(x)
-}
+pub use cogzilla_raster::nearest_index_f64;
 
 #[inline(always)]
 fn nearest_block_index(x: f32, origin: u32, max: i32) -> usize {
