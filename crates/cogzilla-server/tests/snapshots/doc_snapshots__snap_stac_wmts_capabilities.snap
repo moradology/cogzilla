@@ -90,13 +90,6 @@ expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url
                         <MinTileCol>4</MinTileCol>
                         <MaxTileCol>4</MaxTileCol>
                     </TileMatrixLimits>
-                    <TileMatrixLimits>
-                        <TileMatrix>1</TileMatrix>
-                        <MinTileRow>5</MinTileRow>
-                        <MaxTileRow>5</MaxTileRow>
-                        <MinTileCol>7</MinTileCol>
-                        <MaxTileCol>7</MaxTileCol>
-                    </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
             <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/CanadianNAD83_LCC/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
@@ -147,13 +140,6 @@ expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url
                         <MinTileCol>2</MinTileCol>
                         <MaxTileCol>2</MaxTileCol>
                     </TileMatrixLimits>
-                    <TileMatrixLimits>
-                        <TileMatrix>1</TileMatrix>
-                        <MinTileRow>1</MinTileRow>
-                        <MaxTileRow>1</MaxTileRow>
-                        <MinTileCol>4</MinTileCol>
-                        <MaxTileCol>4</MaxTileCol>
-                    </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
             <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/GNOSISGlobalGrid/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
@@ -174,13 +160,6 @@ expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url
                 <TileMatrixSetLimits>
                     <TileMatrixLimits>
                         <TileMatrix>0</TileMatrix>
-                        <MinTileRow>0</MinTileRow>
-                        <MaxTileRow>0</MaxTileRow>
-                        <MinTileCol>0</MinTileCol>
-                        <MaxTileCol>0</MaxTileCol>
-                    </TileMatrixLimits>
-                    <TileMatrixLimits>
-                        <TileMatrix>1</TileMatrix>
                         <MinTileRow>0</MinTileRow>
                         <MaxTileRow>0</MaxTileRow>
                         <MinTileCol>0</MinTileCol>
@@ -314,13 +293,6 @@ expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url
                 <TileMatrixSet>UPSAntarcticWGS84Quad</TileMatrixSet>
                 <TileMatrixSetLimits>
                     <TileMatrixLimits>
-                        <TileMatrix>0</TileMatrix>
-                        <MinTileRow>0</MinTileRow>
-                        <MaxTileRow>0</MaxTileRow>
-                        <MinTileCol>0</MinTileCol>
-                        <MaxTileCol>0</MaxTileCol>
-                    </TileMatrixLimits>
-                    <TileMatrixLimits>
                         <TileMatrix>1</TileMatrix>
                         <MinTileRow>0</MinTileRow>
                         <MaxTileRow>0</MaxTileRow>
@@ -346,13 +318,6 @@ expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url
                 <TileMatrixSet>UPSArcticWGS84Quad</TileMatrixSet>
                 <TileMatrixSetLimits>
                     <TileMatrixLimits>
-                        <TileMatrix>1</TileMatrix>
-                        <MinTileRow>1</MinTileRow>
-                        <MaxTileRow>1</MaxTileRow>
-                        <MinTileCol>1</MinTileCol>
-                        <MaxTileCol>1</MaxTileCol>
-                    </TileMatrixLimits>
-                    <TileMatrixLimits>
                         <TileMatrix>2</TileMatrix>
                         <MinTileRow>3</MinTileRow>
                         <MaxTileRow>3</MaxTileRow>
@@ -377,13 +342,6 @@ expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url
             <TileMatrixSetLink>
                 <TileMatrixSet>UTM31WGS84Quad</TileMatrixSet>
                 <TileMatrixSetLimits>
-                    <TileMatrixLimits>
-                        <TileMatrix>2</TileMatrix>
-                        <MinTileRow>1</MinTileRow>
-                        <MaxTileRow>1</MaxTileRow>
-                        <MinTileCol>1</MinTileCol>
-                        <MaxTileCol>1</MaxTileCol>
-                    </TileMatrixLimits>
                     <TileMatrixLimits>
                         <TileMatrix>3</TileMatrix>
                         <MinTileRow>3</MinTileRow>
@@ -491,13 +449,6 @@ expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url
                         <MinTileCol>2</MinTileCol>
                         <MaxTileCol>2</MaxTileCol>
                     </TileMatrixLimits>
-                    <TileMatrixLimits>
-                        <TileMatrix>3</TileMatrix>
-                        <MinTileRow>3</MinTileRow>
-                        <MaxTileRow>3</MaxTileRow>
-                        <MinTileCol>4</MinTileCol>
-                        <MaxTileCol>4</MaxTileCol>
-                    </TileMatrixLimits>
                 </TileMatrixSetLimits>
             </TileMatrixSetLink>
             <ResourceURL format="image/png" resourceType="tile" template="http://SERVER/stac/tiles/WorldMercatorWGS84Quad/{TileMatrix}/{TileCol}/{TileRow}.png?url=FIXTURES/item.json&amp;assets=temp_zarr"/>
@@ -529,15 +480,6 @@ expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url
                 <MatrixWidth>5</MatrixWidth>
                 <MatrixHeight>5</MatrixHeight>
             </TileMatrix>
-            <TileMatrix>
-                <ows:Identifier>1</ows:Identifier>
-                <ScaleDenominator>85000000.000000</ScaleDenominator>
-                <TopLeftCorner>-34655800 39310000</TopLeftCorner>
-                <TileWidth>256</TileWidth>
-                <TileHeight>256</TileHeight>
-                <MatrixWidth>8</MatrixWidth>
-                <MatrixHeight>8</MatrixHeight>
-            </TileMatrix>
         </TileMatrixSet>
         <TileMatrixSet>
             <ows:Title>EuropeanETRS89_LAEAQuad</ows:Title>
@@ -566,15 +508,6 @@ expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url
                 <MatrixWidth>4</MatrixWidth>
                 <MatrixHeight>2</MatrixHeight>
             </TileMatrix>
-            <TileMatrix>
-                <ows:Identifier>1</ows:Identifier>
-                <ScaleDenominator>69885283</ScaleDenominator>
-                <TopLeftCorner>90 -180</TopLeftCorner>
-                <TileWidth>256</TileWidth>
-                <TileHeight>256</TileHeight>
-                <MatrixWidth>8</MatrixWidth>
-                <MatrixHeight>4</MatrixHeight>
-            </TileMatrix>
         </TileMatrixSet>
         <TileMatrixSet>
             <ows:Title>LINZAntarticaMapTilegrid</ows:Title>
@@ -583,15 +516,6 @@ expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url
             <TileMatrix>
                 <ows:Identifier>0</ows:Identifier>
                 <ScaleDenominator>409600000.000000</ScaleDenominator>
-                <TopLeftCorner>6918457.73 -918457.73</TopLeftCorner>
-                <TileWidth>256</TileWidth>
-                <TileHeight>256</TileHeight>
-                <MatrixWidth>1</MatrixWidth>
-                <MatrixHeight>1</MatrixHeight>
-            </TileMatrix>
-            <TileMatrix>
-                <ows:Identifier>1</ows:Identifier>
-                <ScaleDenominator>204800000.000000</ScaleDenominator>
                 <TopLeftCorner>6918457.73 -918457.73</TopLeftCorner>
                 <TileWidth>256</TileWidth>
                 <TileHeight>256</TileHeight>
@@ -726,15 +650,6 @@ expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url
             <ows:Identifier>UPSAntarcticWGS84Quad</ows:Identifier>
             <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/5042</ows:SupportedCRS>
             <TileMatrix>
-                <ows:Identifier>0</ows:Identifier>
-                <ScaleDenominator>458726544.4</ScaleDenominator>
-                <TopLeftCorner>-14440759.35 18440759.35</TopLeftCorner>
-                <TileWidth>256</TileWidth>
-                <TileHeight>256</TileHeight>
-                <MatrixWidth>1</MatrixWidth>
-                <MatrixHeight>1</MatrixHeight>
-            </TileMatrix>
-            <TileMatrix>
                 <ows:Identifier>1</ows:Identifier>
                 <ScaleDenominator>229363272.2</ScaleDenominator>
                 <TopLeftCorner>-14440759.35 18440759.35</TopLeftCorner>
@@ -749,15 +664,6 @@ expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url
             <ows:Identifier>UPSArcticWGS84Quad</ows:Identifier>
             <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/5041</ows:SupportedCRS>
             <TileMatrix>
-                <ows:Identifier>1</ows:Identifier>
-                <ScaleDenominator>229363272.2</ScaleDenominator>
-                <TopLeftCorner>-14440759.35 18440759.35</TopLeftCorner>
-                <TileWidth>256</TileWidth>
-                <TileHeight>256</TileHeight>
-                <MatrixWidth>2</MatrixWidth>
-                <MatrixHeight>2</MatrixHeight>
-            </TileMatrix>
-            <TileMatrix>
                 <ows:Identifier>2</ows:Identifier>
                 <ScaleDenominator>114681636.1</ScaleDenominator>
                 <TopLeftCorner>-14440759.35 18440759.35</TopLeftCorner>
@@ -771,15 +677,6 @@ expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url
             <ows:Title>UTM31WGS84Quad</ows:Title>
             <ows:Identifier>UTM31WGS84Quad</ows:Identifier>
             <ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/32631</ows:SupportedCRS>
-            <TileMatrix>
-                <ows:Identifier>2</ows:Identifier>
-                <ScaleDenominator>139536352.3</ScaleDenominator>
-                <TopLeftCorner>-9501965.729 20003931.46</TopLeftCorner>
-                <TileWidth>256</TileWidth>
-                <TileHeight>256</TileHeight>
-                <MatrixWidth>2</MatrixWidth>
-                <MatrixHeight>4</MatrixHeight>
-            </TileMatrix>
             <TileMatrix>
                 <ows:Identifier>3</ows:Identifier>
                 <ScaleDenominator>69768176.13</ScaleDenominator>
@@ -844,15 +741,6 @@ expression: "xml_document(&temp,\n&format!(\"/stac/WMTSCapabilities.xml?url={url
                 <TileHeight>256</TileHeight>
                 <MatrixWidth>4</MatrixWidth>
                 <MatrixHeight>4</MatrixHeight>
-            </TileMatrix>
-            <TileMatrix>
-                <ows:Identifier>3</ows:Identifier>
-                <ScaleDenominator>69885283</ScaleDenominator>
-                <TopLeftCorner>-20037508.34 20037508.34</TopLeftCorner>
-                <TileWidth>256</TileWidth>
-                <TileHeight>256</TileHeight>
-                <MatrixWidth>8</MatrixWidth>
-                <MatrixHeight>8</MatrixHeight>
             </TileMatrix>
         </TileMatrixSet>
     </Contents>
