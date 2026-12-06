@@ -44,7 +44,7 @@ pub fn wgs84_authalic_q(phi_rad: f64) -> f64 {
     let e = WGS84_E2.sqrt();
     let s = phi_rad.sin();
     let es = e * s;
-    s / (1.0 - es * es) + ((1.0 + es) / (1.0 - es)).ln() / (2.0 * e)
+    s / (1.0 - es * es) + es.atanh() / e
 }
 
 /// Exact WGS84 ellipsoidal area (m²) of a geographic cell `[lon0, lon1] × [lat0, lat1]` in degrees.
@@ -84,8 +84,7 @@ pub fn wgs84_radii_and_cos(lat_deg: f64) -> (f64, f64, f64) {
     (rm, rn, phi.cos().abs())
 }
 
-/// WGS84 ellipsoidal arc length (metres) of a short segment between two `(lon, lat)` degree
-/// coordinates using WGS84 meridional and prime-vertical radii of curvature.
+/// WGS84 inverse-geodesic distance in metres between two `(lon, lat)` degree coordinates.
 ///
 /// Returns [`ZonalError::InvalidGeometry`] when any endpoint coordinate or resulting length is
 /// non-finite.
@@ -101,17 +100,10 @@ pub fn wgs84_lonlat_segment_length_m(
             "non-finite cell-edge coordinate while measuring physical line length".into(),
         ));
     }
-    let mut dlo = lo1 - lo0;
-    if dlo > 180.0 {
-        dlo -= 360.0;
-    } else if dlo < -180.0 {
-        dlo += 360.0;
+    if la0.abs() > 90.0 || la1.abs() > 90.0 {
+        return Err(ZonalError::InvalidGeometry("latitude outside [-90, 90]".into()));
     }
-    let dla = la1 - la0;
-    let (rm, rn, cos_phi) = wgs84_radii_and_cos(0.5 * (la0 + la1));
-    let dx = dlo.to_radians() * rn * cos_phi;
-    let dy = dla.to_radians() * rm;
-    let len = dx.hypot(dy);
+    let len = cogzilla_proj::geodesic_inverse(lo0, la0, lo1, la1).distance_m;
     if !len.is_finite() {
         return Err(ZonalError::InvalidGeometry(
             "non-finite physical line segment length".into(),
@@ -192,6 +184,8 @@ pub enum PixelAreaModel {
         vals: Vec<f64>,
         win_w: usize,
     },
+    /// Ground area of the clipped polygon in each cell, already integrated over its coverage.
+    Covered { vals: Vec<f64>, win_w: usize },
     /// Coarse `N × N` bilinearly interpolated lattice for large projected polygons.
     Lattice {
         nx: usize,
@@ -325,13 +319,21 @@ impl PixelAreaModel {
         matches!(self, Self::Constant(_))
     }
 
+    /// Physical polygon area, using the prepared boundary integral when available.
+    #[inline]
+    pub fn covered_area_at(&self, dx: usize, dy: usize, coverage: f64) -> f64 {
+        let area = self.area_at(dx, dy);
+        if matches!(self, Self::Covered { .. }) { area } else { coverage * area }
+    }
+
+    /// Area represented at this cell (m²). For a prepared polygon this is its covered area.
     #[inline(always)]
     pub fn area_at(&self, dx: usize, dy: usize) -> f64 {
         match self {
             Self::Constant(a) => *a,
             Self::PerRow(rows) => rows[dy],
             Self::Separable { col_widths, row_factors } => col_widths[dx] * row_factors[dy],
-            Self::PerCell { vals, win_w } => vals[dy * win_w + dx],
+            Self::PerCell { vals, win_w } | Self::Covered { vals, win_w } => vals[dy * win_w + dx],
             Self::Lattice {
                 nx,
                 ny,
@@ -420,9 +422,7 @@ pub fn geo_ring_lon_shifts(
     if !is_geo_dataset {
         return vec![0.0];
     }
-    let a = ifd.pixel_to_crs.forward(0.0, 0.0).0;
-    let b = ifd.pixel_to_crs.forward(ifd.width as f64, 0.0).0;
-    ring_lon_shifts(ring, (a, b))
+    ring_lon_shifts(ring, affine_lon_span(&ifd.pixel_to_crs, ifd.width as usize, ifd.height as usize))
 }
 
 /// Shift a single point's longitude by `±360°` if needed to land inside `[x_lo, x_hi]`.
@@ -450,9 +450,7 @@ pub fn geo_point_lon_shift(lon: f64, ifd: &cogzilla_tiff::IfdMeta, is_geo_datase
     if !is_geo_dataset {
         return lon;
     }
-    let a = ifd.pixel_to_crs.forward(0.0, 0.0).0;
-    let b = ifd.pixel_to_crs.forward(ifd.width as f64, 0.0).0;
-    point_lon_shift(lon, (a, b))
+    point_lon_shift(lon, affine_lon_span(&ifd.pixel_to_crs, ifd.width as usize, ifd.height as usize))
 }
 
 /// Transform a WGS84 `(lon, lat)` degree coordinate into the dataset CRS while preserving
@@ -596,13 +594,12 @@ pub fn ring_signed_area(ring: &[(f64, f64)]) -> f64 {
     if ring.len() < 3 {
         return 0.0;
     }
-    let mut sum = 0.0_f64;
-    for i in 0..ring.len() {
-        let (x0, y0) = ring[i];
-        let (x1, y1) = ring[(i + 1) % ring.len()];
-        sum += x0 * y1 - x1 * y0;
-    }
-    0.5 * sum
+    let (ox, oy) = ring[0];
+    0.5 * ring[1..].windows(2).map(|edge| {
+        let (ax, ay) = edge[0];
+        let (bx, by) = edge[1];
+        (ax - ox) * (by - oy) - (bx - ox) * (ay - oy)
+    }).sum::<f64>()
 }
 
 #[derive(Clone, Copy)]
@@ -1135,13 +1132,7 @@ pub fn ring_area_px(ring: &[(f64, f64)]) -> f64 {
         }
         &finite
     };
-    let mut sum = 0.0_f64;
-    for i in 0..eff.len() {
-        let (x0, y0) = eff[i];
-        let (x1, y1) = eff[(i + 1) % eff.len()];
-        sum += x0 * y1 - x1 * y0;
-    }
-    0.5 * sum.abs()
+    ring_signed_area(eff).abs()
 }
 
 /// Largest grid [`polygon_union_area_px`] rasterizes a geometry's own extent on (2048²); larger
@@ -1448,6 +1439,13 @@ pub(crate) struct GridProjector<'a> {
     pub(crate) height: usize,
 }
 
+fn affine_lon_span(affine: &Affine2D, width: usize, height: usize) -> (f64, f64) {
+    let (w, h) = (width as f64, height as f64);
+    [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].into_iter()
+        .map(|(c, r)| affine.forward(c, r).0)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)))
+}
+
 impl<'a> GridProjector<'a> {
     pub(crate) fn from_ifd(
         ifd: &'a cogzilla_tiff::IfdMeta,
@@ -1459,11 +1457,7 @@ impl<'a> GridProjector<'a> {
             .pixel_to_crs
             .invert()
             .ok_or(ZonalError::SingularTransform)?;
-        let lon_span = is_geo.then(|| {
-            let a = ifd.pixel_to_crs.forward(0.0, 0.0).0;
-            let b = ifd.pixel_to_crs.forward(ifd.width as f64, 0.0).0;
-            (a, b)
-        });
+        let lon_span = is_geo.then(|| affine_lon_span(&ifd.pixel_to_crs, ifd.width as usize, ifd.height as usize));
         Ok(Self {
             target_crs: crs,
             crs_to_pixel,
@@ -1525,25 +1519,7 @@ impl<'a> GridProjector<'a> {
             .invert()
             .ok_or(ZonalError::SingularTransform)?;
         let is_geo = target_crs.is_geographic();
-        let lon_span = if is_geo {
-            let corners = [
-                target_affine.forward(0.0, 0.0),
-                target_affine.forward(width as f64, 0.0),
-                target_affine.forward(0.0, height as f64),
-                target_affine.forward(width as f64, height as f64),
-            ];
-            let mut min_x = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            for (x, _) in corners {
-                if x.is_finite() {
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
-                }
-            }
-            (min_x.is_finite() && max_x.is_finite()).then_some((min_x, max_x))
-        } else {
-            None
-        };
+        let lon_span = is_geo.then(|| affine_lon_span(&target_affine, width, height));
         Ok(Self {
             target_crs,
             crs_to_pixel,
@@ -1627,6 +1603,55 @@ impl<'a> GridProjector<'a> {
                 total_vertices_hint,
             },
         )
+    }
+
+    /// Project straight source edges for exact-grid statistics, measuring midpoint
+    /// chord error in target pixels. Probe both halves to catch inflections.
+    pub(crate) fn project_grid_path(
+        &self, path: &[(f64, f64)], shift: f64, closed: bool,
+    ) -> Vec<(f64, f64)> {
+        type Pt = (f64, f64);
+        fn edge(
+            a: Pt, b: Pt, pa: Pt, pb: Pt, depth: u32,
+            project: &impl Fn(Pt) -> Pt, out: &mut Vec<Pt>,
+        ) {
+            let m = (a.0.midpoint(b.0), a.1.midpoint(b.1));
+            let pm = project(m);
+            let (dx, dy) = (pb.0 - pa.0, pb.1 - pa.1);
+            let length = dx.hypot(dy);
+            let (x, y) = (pm.0 - pa.0, pm.1 - pa.1);
+            let error = if length > 0.0 {
+                let (ux, uy) = (dx / length, dy / length);
+                let along = (x * ux + y * uy).clamp(0.0, length);
+                (x - along * ux).hypot(y - along * uy)
+            } else {
+                x.hypot(y)
+            };
+            let tolerance = (length * 1e-6).clamp(1e-6, 0.01);
+            if depth < 16 && error.is_finite() && (depth == 0 || error > tolerance) {
+                edge(a, m, pa, pm, depth + 1, project, out);
+                edge(m, b, pm, pb, depth + 1, project, out);
+            } else {
+                out.push((snap_near_int(pb.0), snap_near_int(pb.1)));
+            }
+        }
+        let Some(&first) = path.first() else { return Vec::new() };
+        let project = |(x, y)| self.lonlat_to_pixel_raw(x, y, shift);
+        let mut a = first;
+        let mut pa = project(a);
+        let mut out = vec![(snap_near_int(pa.0), snap_near_int(pa.1))];
+        let closing = (closed && path.last() != Some(&first)).then_some(&first);
+        for &b in path[1..].iter().chain(closing) {
+            let pb = project(b);
+            if self.is_wgs84_geo {
+                out.push((snap_near_int(pb.0), snap_near_int(pb.1)));
+            } else {
+                edge(a, b, pa, pb, 0, &project, &mut out);
+            }
+            a = b;
+            pa = pb;
+        }
+        out
     }
 
     pub(crate) fn project_ring_finite(
@@ -2058,7 +2083,7 @@ pub(crate) fn traverse_segment_dda(
     height: usize,
     emit: &mut impl FnMut(usize, usize),
 ) {
-    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+    if width == 0 || height == 0 || !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
         return;
     }
     let wf = width as f64;
@@ -2093,8 +2118,8 @@ pub(crate) fn traverse_segment_dda(
     }
     let sx = (x0 + t0 * dx).clamp(0.0, wf);
     let sy = (y0 + t0 * dy).clamp(0.0, hf);
-    let ex = (x0 + t1 * dx).clamp(0.0, wf);
-    let ey = (y0 + t1 * dy).clamp(0.0, hf);
+    let ex = (if t1 == 1.0 { x1 } else { x0 + t1 * dx }).clamp(0.0, wf);
+    let ey = (if t1 == 1.0 { y1 } else { y0 + t1 * dy }).clamp(0.0, hf);
     let mut ix = (sx.floor() as isize).clamp(0, width as isize - 1);
     let mut iy = (sy.floor() as isize).clamp(0, height as isize - 1);
     let end_x = (ex.floor() as isize).clamp(0, width as isize - 1);
@@ -2137,25 +2162,22 @@ pub(crate) fn traverse_segment_dda(
     } else {
         f64::INFINITY
     };
-    let max_steps = (width + height) * 2 + 4;
-    for _ in 0..max_steps {
-        if ix == end_x && iy == end_y {
+    while ix != end_x || iy != end_y {
+        // A negative step at an integer endpoint would cross *out* of its floor cell.
+        // Disable each finished axis, including when roundoff puts its next crossing below 1.
+        let tx = if ix == end_x { f64::INFINITY } else { t_max_x };
+        let ty = if iy == end_y { f64::INFINITY } else { t_max_y };
+        if tx.min(ty) >= 1.0 {
+            emit(end_x as usize, end_y as usize);
             break;
         }
-        if t_max_x < t_max_y {
+        if tx <= ty {
             ix += step_x;
             t_max_x += t_delta_x;
-        } else if t_max_y < t_max_x {
-            iy += step_y;
-            t_max_y += t_delta_y;
-        } else {
-            ix += step_x;
-            iy += step_y;
-            t_max_x += t_delta_x;
-            t_max_y += t_delta_y;
         }
-        if ix < 0 || ix >= width as isize || iy < 0 || iy >= height as isize {
-            break;
+        if ty <= tx {
+            iy += step_y;
+            t_max_y += t_delta_y;
         }
         emit(ix as usize, iy as usize);
     }
@@ -2168,6 +2190,36 @@ mod tests {
 
     fn sq(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Vec<(f64, f64)>> {
         vec![vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]]
+    }
+
+    #[test]
+    fn dda_stops_at_floor_cell_of_terminal_corner_in_both_directions() {
+        for (a, b) in [((0.5, 3.5), (2.0, 2.0)), ((2.0, 2.0), (0.5, 3.5))] {
+            let mut cells = Vec::new();
+            traverse_segment_dda(a.0, a.1, b.0, b.1, 5, 5, &mut |x, y| cells.push((x, y)));
+            cells.sort_unstable();
+            assert_eq!(cells, [(0, 3), (1, 2), (2, 2)]);
+        }
+    }
+
+    #[test]
+    fn translated_unit_cell_keeps_its_orientation_and_coverage() {
+        for origin in [0, 100_000_000] {
+            let a = origin as f64;
+            let poly = sq(a, a, a + 1.0, a + 1.0);
+            assert_eq!(ring_area_px(&poly[0]), 1.0);
+            assert_eq!(rasterize_exact_coverage(&[poly], &[], &[], origin, origin, 1, 1), [1.0]);
+        }
+    }
+
+    #[test]
+    fn rotated_ifd_longitude_wrap_reaches_bottom_row() {
+        let ifd = test_ifd(2, 2, Affine2D::from_gdal([178.0, 0.1, 2.0, 2.0, 0.0, -1.0]));
+        let pm = mask_from_geom("Point", serde_json::json!([-178.95, 0.5]));
+        let window = project_mask_to_ifd(&pm, &CrsModel::Geographic, &ifd, true, false, 1).unwrap();
+        let (x, y) = window.pts_px[0];
+        assert!((x - 0.5).abs() < 1e-10 && (y - 1.5).abs() < 1e-10);
+        assert_eq!((window.c0, window.c1, window.r0, window.r1), (0, 2, 1, 2));
     }
 
     #[test]

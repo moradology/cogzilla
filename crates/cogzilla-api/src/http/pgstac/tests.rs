@@ -940,14 +940,14 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     }
 }
 #[test] fn a_float32_band_s_bins_are_numpy_s() {
-    let edges = |opts: &StatsOptions, band: &[f64]| match float32_bins(opts, band).bins { zonal::Bins::Edges(e) => e, zonal::Bins::Count(_) => vec![] };
+    let edges = |opts: &StatsOptions, band: &[f64]| match float32_bins(opts, band).unwrap().bins { zonal::Bins::Edges(e) => e, zonal::Bins::Count(_) => vec![] };
     let (lo, hi) = (-0.759_312_33_f32, 0.759_312_33_f32);
     let band = [f64::from(lo), 0.1, f64::NAN, f64::from(hi)];
     let from_values = edges(&StatsOptions { bins: zonal::Bins::Count(10), ..Default::default() }, &band);
     assert_eq!((from_values.len(), from_values[3], from_values[10]), (11, f64::from(3.0 * ((hi - lo) / 10.0) + lo), f64::from(hi)));
     assert_eq!(edges(&StatsOptions { bins: zonal::Bins::Count(7), range: Some((-1.0, 1.0)), ..Default::default() }, &band)[1], f64::from((-1.0 + 2.0 / 7.0) as f32));
-    assert!(matches!(float32_bins(&StatsOptions { bins: zonal::Bins::Edges(vec![0.0, 1.0]), ..Default::default() }, &band).bins, zonal::Bins::Edges(ref e) if e == &[0.0, 1.0]));
-    assert!(matches!(float32_bins(&StatsOptions { bins: zonal::Bins::Count(10), ..Default::default() }, &[2.0, 2.0]).bins, zonal::Bins::Count(10)));
+    assert!(matches!(float32_bins(&StatsOptions { bins: zonal::Bins::Edges(vec![0.0, 1.0]), ..Default::default() }, &band).unwrap().bins, zonal::Bins::Edges(ref e) if e == &[0.0, 1.0]));
+    assert!(matches!(float32_bins(&StatsOptions { bins: zonal::Bins::Count(10), ..Default::default() }, &[2.0, 2.0]).unwrap().bins, zonal::Bins::Count(10)));
 }
 #[test] fn band_math_on_an_item_s_statistics() {
     assert!(check_item_band_math_names("(b1-b2)/(b1+b2)").is_ok() && check_item_band_math_names("b1-b3;b4*2").is_ok());

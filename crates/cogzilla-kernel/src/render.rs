@@ -805,10 +805,10 @@ impl<'a> SingleBlockRef<'a> {
     #[inline(always)]
     fn precompute_nearest_x<const N: usize>(&self, u: &[f32; N]) -> [usize; N] {
         let max_x = (self.row_stride() as i32 - 1).max(0);
-        let bc_f = self.base_col() as f32;
+        let bc = self.base_col();
         let mut x_idx = [0usize; N];
         for px in 0..N {
-            x_idx[px] = fast_floor_i32(u[px] + 0.5 - bc_f).0.clamp(0, max_x) as usize;
+            x_idx[px] = nearest_block_index(u[px], bc, max_x);
         }
         x_idx
     }
@@ -821,9 +821,7 @@ impl<'a> SingleBlockRef<'a> {
         out: &mut [f32],
     ) {
         let max_y = (self.height() as i32 - 1).max(0);
-        let y0 = fast_floor_i32(vy + 0.5 - self.base_row() as f32)
-            .0
-            .clamp(0, max_y) as usize;
+        let y0 = nearest_block_index(vy, self.base_row(), max_y);
         match *self {
             Self::F32(s, _, _, st) => {
                 let row = &s[y0 * st..];
@@ -975,12 +973,23 @@ fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f
 }
 
 #[inline(always)]
+fn nearest_index<T: ResampleFloat>(x: T) -> i32 {
+    let (i, frac) = x.floor_and_frac();
+    i.saturating_add(i32::from(frac >= T::from_f64(0.5)))
+}
+
+#[inline(always)]
+fn nearest_block_index(x: f32, origin: u32, max: i32) -> usize {
+    (nearest_index(x) as i64 - i64::from(origin)).clamp(0, i64::from(max)) as usize
+}
+
+#[inline(always)]
 fn sample_nearest<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
     if !CLEAN && (!u.is_finite() || !v.is_finite()) {
         return f32::NAN;
     }
-    let (x, _) = fast_floor_i32(u + 0.5);
-    let (y, _) = fast_floor_i32(v + 0.5);
+    let x = nearest_index(u);
+    let y = nearest_index(v);
     if CLEAN {
         src.sample_inbounds(x as u32, y as u32)
     } else {
@@ -1197,18 +1206,16 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
             for j in 0..4 {
                 let ry = y0 + (j as i32) - 1;
                 let wyj = wy[j];
-                if T::IN_RASTER_WTOT && (ry < 0 || ry >= h_lim) {
+                if ry < 0 || ry >= h_lim {
                     continue;
                 }
                 for i in 0..4 {
                     let rx = x0 + (i as i32) - 1;
-                    if T::IN_RASTER_WTOT && (rx < 0 || rx >= w_lim) {
+                    if rx < 0 || rx >= w_lim {
                         continue;
                     }
                     let w = wx[i] * wyj;
-                    if T::IN_RASTER_WTOT {
-                        wtot += w;
-                    }
+                    wtot += w;
                     let s = T::sample_checked(src, rx, ry);
                     if !s.is_nan() {
                         sum += s * w;
@@ -1216,13 +1223,7 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
                     }
                 }
             }
-            if T::IN_RASTER_WTOT {
-                if wsum >= half * wtot && wsum > T::POINT_WEIGHT_EPS {
-                    sum / wsum
-                } else {
-                    T::NAN
-                }
-            } else if wsum >= half {
+            if wsum >= half * wtot && wsum > T::POINT_WEIGHT_EPS {
                 sum / wsum
             } else {
                 T::NAN
@@ -1284,13 +1285,13 @@ fn sample_general_unwidened_impl<T: ResampleFloat>(
             let mut wtot = T::ZERO;
             for dy in -1..=1 {
                 let ry = cy + dy;
-                if T::IN_RASTER_WTOT && (ry < 0 || ry >= h_lim) {
+                if ry < 0 || ry >= h_lim {
                     continue;
                 }
                 let ydiff = T::from_f64(ry as f64) - v;
                 for dx in -1..=1 {
                     let rx = cx + dx;
-                    if T::IN_RASTER_WTOT && (rx < 0 || rx >= w_lim) {
+                    if rx < 0 || rx >= w_lim {
                         continue;
                     }
                     let xdiff = T::from_f64(rx as f64) - u;
@@ -1363,7 +1364,6 @@ trait ResampleFloat:
     const NEG_INFINITY: Self;
     const GAUSS_NEG_COEFF: Self;
     const POINT_WEIGHT_EPS: Self;
-    const IN_RASTER_WTOT: bool;
     const SKIP_ZERO_LANCZOS_WEIGHT: bool;
 
     fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self;
@@ -1401,7 +1401,6 @@ impl ResampleFloat for f32 {
     const NEG_INFINITY: Self = f32::NEG_INFINITY;
     const GAUSS_NEG_COEFF: Self = -0.888_888_9;
     const POINT_WEIGHT_EPS: Self = 1e-6;
-    const IN_RASTER_WTOT: bool = false;
     const SKIP_ZERO_LANCZOS_WEIGHT: bool = false;
 
     #[inline(always)] fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self { src.sample_checked(ix, iy) }
@@ -1463,7 +1462,6 @@ impl ResampleFloat for f64 {
     const NEG_INFINITY: Self = f64::NEG_INFINITY;
     const GAUSS_NEG_COEFF: Self = -(8.0 / 9.0);
     const POINT_WEIGHT_EPS: Self = 1e-12;
-    const IN_RASTER_WTOT: bool = true;
     const SKIP_ZERO_LANCZOS_WEIGHT: bool = true;
 
     #[inline(always)] fn sample_checked(src: &BandSource<'_>, ix: i32, iy: i32) -> Self { src.sample_f64_checked(ix, iy) }
@@ -1477,7 +1475,7 @@ impl ResampleFloat for f64 {
     #[inline(always)] fn normalize_zero_bits(self) -> (u64, Self) { let n = if self == 0.0 { 0.0f64 } else { self }; (n.to_bits(), n) }
     #[inline(always)] fn total_cmp(&self, other: &Self) -> std::cmp::Ordering { f64::total_cmp(self, other) }
     #[inline(always)] fn lerp(lo: Self, hi: Self, frac: f64) -> Self { lo * (1.0 - frac) + hi * frac }
-    #[inline(always)] fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { src.sample_f64_checked((u + 0.5).floor() as i32, (v + 0.5).floor() as i32) }
+    #[inline(always)] fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { src.sample_f64_checked(nearest_index(u), nearest_index(v)) }
     #[inline(always)]
     fn sample_bilinear_point(src: &BandSource<'_>, u: Self, v: Self) -> Self {
         let (x0, fx) = u.floor_and_frac();
@@ -1581,7 +1579,7 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
     let x1 = (cx + 0.5 * sx).clamp(0.0, src.ifd_w() as f64);
     let y0 = (cy - 0.5 * sy).clamp(0.0, src.ifd_h() as f64);
     let y1 = (cy + 0.5 * sy).clamp(0.0, src.ifd_h() as f64);
-    if x1 <= x0 + 1e-12 || y1 <= y0 + 1e-12 {
+    if x1 <= x0 || y1 <= y0 {
         return T::NAN;
     }
 
@@ -1602,83 +1600,15 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
         };
     }
 
-    #[derive(Debug, Clone, Copy)]
-    struct FootprintBounds {
-        x0: f64,
-        x1: f64,
-        y0: f64,
-        y1: f64,
-        ix0: i32,
-        ix1: i32,
-        iy0: i32,
-        iy1: i32,
-    }
-
-    #[inline(always)]
-    fn visit_footprint<T: ResampleFloat, F: FnMut(T, f64)>(
-        src: &BandSource<'_>,
-        fp: FootprintBounds,
-        mut cb: F,
-    ) {
-        let FootprintBounds {
-            x0,
-            x1,
-            y0,
-            y1,
-            ix0,
-            ix1,
-            iy0,
-            iy1,
-        } = fp;
-        const MAX_EXACT_SPAN: i32 = 64;
-        let nx = ix1 - ix0 + 1;
-        let ny = iy1 - iy0 + 1;
-        if nx <= MAX_EXACT_SPAN && ny <= MAX_EXACT_SPAN {
-            for iy in iy0..=iy1 {
-                let wy = ((iy + 1) as f64).min(y1) - (iy as f64).max(y0);
-                if wy <= 1e-9 {
-                    continue;
-                }
-                for ix in ix0..=ix1 {
-                    let wx = ((ix + 1) as f64).min(x1) - (ix as f64).max(x0);
-                    if wx <= 1e-9 {
-                        continue;
-                    }
-                    let s = T::sample_checked(src, ix, iy);
-                    if !s.is_nan() {
-                        cb(s, wx * wy);
-                    }
-                }
-            }
-        } else {
-            let steps_x = nx.min(MAX_EXACT_SPAN) as usize;
-            let steps_y = ny.min(MAX_EXACT_SPAN) as usize;
-            let dx = (x1 - x0) / (steps_x as f64);
-            let dy = (y1 - y0) / (steps_y as f64);
-            let cell_w = dx * dy;
-            for gy in 0..steps_y {
-                let iy = (y0 + (gy as f64 + 0.5) * dy).floor() as i32;
-                for gx in 0..steps_x {
-                    let ix = (x0 + (gx as f64 + 0.5) * dx).floor() as i32;
-                    let s = T::sample_checked(src, ix, iy);
-                    if !s.is_nan() {
-                        cb(s, cell_w);
-                    }
-                }
-            }
-        }
-    }
-
-    let fp = FootprintBounds {
-        x0,
-        x1,
-        y0,
-        y1,
-        ix0,
-        ix1,
-        iy0,
-        iy1,
-    };
+    // The inclusive integer bounds above contain exactly the cells with positive overlap.
+    let samples = (iy0..=iy1).flat_map(|iy| {
+        let wy = y1.min(f64::from(iy + 1)) - y0.max(f64::from(iy));
+        (ix0..=ix1).filter_map(move |ix| {
+            let value = T::sample_checked(src, ix, iy);
+            let wx = x1.min(f64::from(ix + 1)) - x0.max(f64::from(ix));
+            (!value.is_nan()).then_some((value, wx * wy))
+        })
+    });
 
     match mode {
         ResampleMode::Average => {
@@ -1686,7 +1616,7 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
             let mut wsum = 0.0f64;
             let mut count = 0usize;
             let mut first = T::NAN;
-            visit_footprint::<T, _>(src, fp, |s, w| {
+            samples.for_each(|(s, w)| {
                 if count == 0 {
                     first = s;
                 }
@@ -1705,22 +1635,30 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
         ResampleMode::Sum => {
             let mut sum = 0.0f64;
             let mut any = false;
-            visit_footprint::<T, _>(src, fp, |s, w| {
+            samples.for_each(|(s, w)| {
                 sum += s.to_f64() * w;
                 any = true;
             });
             if any { T::from_f64(sum) } else { T::NAN }
         }
         ResampleMode::Rms => {
+            let mut scale = 0.0f64;
             let mut sq = 0.0f64;
             let mut wsum = 0.0f64;
-            visit_footprint::<T, _>(src, fp, |s, w| {
-                let sf = s.to_f64();
-                sq += sf * sf * w;
+            samples.for_each(|(s, w)| {
+                let magnitude = s.to_f64().abs();
+                if magnitude > scale {
+                    sq = sq * (scale / magnitude).powi(2) + w;
+                    scale = magnitude;
+                } else if magnitude == scale {
+                    sq += w;
+                } else {
+                    sq += (magnitude / scale).powi(2) * w;
+                }
                 wsum += w;
             });
             if wsum > 0.0 {
-                T::from_f64((sq / wsum).sqrt())
+                T::from_f64(scale * (sq / wsum).sqrt())
             } else {
                 T::NAN
             }
@@ -1728,7 +1666,7 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
         ResampleMode::Min => {
             let mut best = T::INFINITY;
             let mut any = false;
-            visit_footprint::<T, _>(src, fp, |s, _| {
+            samples.for_each(|(s, _)| {
                 if s < best {
                     best = s;
                 }
@@ -1739,7 +1677,7 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
         ResampleMode::Max => {
             let mut best = T::NEG_INFINITY;
             let mut any = false;
-            visit_footprint::<T, _>(src, fp, |s, _| {
+            samples.for_each(|(s, _)| {
                 if s > best {
                     best = s;
                 }
@@ -1753,7 +1691,7 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
             let mut stack_bins = [(T::ZERO_BITS, T::ZERO, 0.0f64); 64];
             let mut stack_len = 0usize;
             let mut heap_bins: Option<Vec<(T::Bits, T, f64)>> = None;
-            visit_footprint::<T, _>(src, fp, |s, w| {
+            samples.for_each(|(s, w)| {
                 let (bits, norm) = s.normalize_zero_bits();
                 if let Some(ref mut bins) = heap_bins {
                     for b in bins.iter_mut() {
@@ -1802,7 +1740,7 @@ fn sample_footprint_exact_impl<T: ResampleFloat>(
             let mut stack_vals = [T::ZERO; 64];
             let mut stack_len = 0usize;
             let mut heap_vals: Option<Vec<T>> = None;
-            visit_footprint::<T, _>(src, fp, |s, _| {
+            samples.for_each(|(s, _)| {
                 if let Some(ref mut v) = heap_vals {
                     v.push(s);
                 } else if stack_len < stack_vals.len() {
@@ -1987,15 +1925,19 @@ pub fn empty_tile_bytes(tile_size: u32, format: OutputFormat, num_bands: usize) 
             }
         }
         OutputFormat::Npy | OutputFormat::NpyF64 => {
-            let hdr = encode_npy_f32_header(num_bands, tile_size, tile_size);
-            let count = (tile_size as usize) * (tile_size as usize) * num_bands;
-            let mut buf = BytesMut::with_capacity(hdr.len() + count * 4);
-            buf.put_slice(&hdr);
-            let nan_bytes = f32::NAN.to_le_bytes();
+            let (descr, nan): (_, &[u8]) = if matches!(format, OutputFormat::NpyF64) {
+                ("<f8", &f64::NAN.to_le_bytes())
+            } else {
+                ("<f4", &f32::NAN.to_le_bytes())
+            };
+            let n = tile_size as usize;
+            let mut out = encode_npy_header(descr, &[num_bands, n, n]);
+            let count = num_bands * n * n;
+            out.reserve_exact(count * nan.len());
             for _ in 0..count {
-                buf.put_slice(&nan_bytes);
+                out.extend_from_slice(nan);
             }
-            buf.freeze()
+            Bytes::from(out)
         }
         OutputFormat::RawRgba => {
             static RGBA_256: OnceLock<Bytes> = OnceLock::new();

@@ -14,7 +14,7 @@ use crate::source::BandSource;
 
 use super::{
     ResampleMode, SingleBandStyle, coord_plan_scale, cubic_spline_weights, cubic_weights,
-    empty_tile_bytes, fast_floor_i32, for_each_pixel_in_row, kernel_widens, lanczos3_weight,
+    empty_tile_bytes, fast_floor_i32, nearest_index, for_each_pixel_in_row, kernel_widens, lanczos3_weight,
     render_plane_single,
 };
 
@@ -125,8 +125,8 @@ fn eval_nearest_pair(src: &BandSource<'_>, u: f32, v: f32) -> (f32, f32) {
     if !src.contains_sample(u, v) {
         return (f32::NAN, f32::NAN);
     }
-    let col = fast_floor_i32(u + 0.5).0;
-    let row = fast_floor_i32(v + 0.5).0;
+    let col = nearest_index(u);
+    let row = nearest_index(v);
     src.sample_complex_checked(col, row)
 }
 
@@ -451,7 +451,7 @@ pub fn sample_complex_f64_general_scaled(
         if !u.is_finite() || !v.is_finite() || !src.contains_sample(u, v) {
             return f64::NAN;
         }
-        let (re, im) = src.sample_complex_f64_checked(fast_floor_i32(u + 0.5).0, fast_floor_i32(v + 0.5).0);
+        let (re, im) = src.sample_complex_f64_checked(nearest_index(u), nearest_index(v));
         return project_complex_f64(re, im, complex_mode);
     }
     f64::from(sample_complex_general_scaled(

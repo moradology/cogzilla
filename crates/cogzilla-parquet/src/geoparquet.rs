@@ -676,7 +676,7 @@ pub fn aggregate_rg_bounds(stats: &[Option<RowGroupBboxStat>]) -> Option<[f64; 4
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compact::{CompactType, CompactWriter};
+    use crate::fixture::{FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder};
     use crate::metadata::{LogicalType, Repetition, parse_file_metadata};
 
     #[test]
@@ -730,61 +730,15 @@ mod tests {
 
     #[test]
     fn parses_schema_logical_types_and_guards_nan_null_rg_stats() {
-        let mut fmd = CompactWriter::new();
-        let mut fl = 0;
-        fmd.write_i32_field(&mut fl, 1, 2);
-        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 4);
-        // root
-        let mut sl = 0;
-        fmd.write_str_field(&mut sl, 4, "schema");
-        fmd.write_i32_field(&mut sl, 5, 3);
-        fmd.write_stop();
-        // id: INT64 unsigned LogicalType::INTEGER(64, false)
-        let mut sl = 0;
-        fmd.write_i32_field(&mut sl, 1, PhysicalType::Int64 as i32);
-        fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
-        fmd.write_str_field(&mut sl, 4, "uid");
-        fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
-        let mut ltl = 0;
-        fmd.write_field_hdr(&mut ltl, 10, CompactType::Struct);
-        let mut itl = 0;
-        fmd.write_field_hdr(&mut itl, 1, CompactType::Byte);
-        fmd.buf.push(64);
-        fmd.write_bool_field(&mut itl, 2, false);
-        fmd.write_stop();
-        fmd.write_stop();
-        fmd.write_stop();
-        // uuid: FIXED_LEN_BYTE_ARRAY(16) LogicalType::UUID
-        let mut sl = 0;
-        fmd.write_i32_field(&mut sl, 1, PhysicalType::FixedLenByteArray as i32);
-        fmd.write_i32_field(&mut sl, 2, 16);
-        fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
-        fmd.write_str_field(&mut sl, 4, "uuid_col");
-        fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
-        let mut ltl = 0;
-        fmd.write_field_hdr(&mut ltl, 14, CompactType::Struct);
-        fmd.write_stop();
-        fmd.write_stop();
-        fmd.write_stop();
-        // payload: BYTE_ARRAY LogicalType::JSON
-        let mut sl = 0;
-        fmd.write_i32_field(&mut sl, 1, PhysicalType::ByteArray as i32);
-        fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
-        fmd.write_str_field(&mut sl, 4, "meta");
-        fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
-        let mut ltl = 0;
-        fmd.write_field_hdr(&mut ltl, 12, CompactType::Struct);
-        fmd.write_stop();
-        fmd.write_stop();
-        fmd.write_stop();
-
-        fmd.write_i64_field(&mut fl, 3, 0);
-        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
-        fmd.write_list_header(CompactType::Struct, 0);
-        fmd.write_stop();
-
-        let parsed = parse_file_metadata(&fmd.buf).unwrap();
+        let mut b = ParquetFixtureBuilder::new();
+        b.set_schema(vec![
+            FixtureSchema::group("schema", Repetition::Required, 3),
+            FixtureSchema::typed_leaf("uid", PhysicalType::Int64, Repetition::Required, None, None, FixtureLogicalType::Integer { bit_width: 64, is_signed: false }),
+            FixtureSchema::typed_leaf("uuid_col", PhysicalType::FixedLenByteArray, Repetition::Optional, Some(16), None, FixtureLogicalType::Uuid),
+            FixtureSchema::typed_leaf("meta", PhysicalType::ByteArray, Repetition::Optional, None, None, FixtureLogicalType::Json),
+        ]);
+        let (bytes, _) = b.finish();
+        let parsed = parse_file_metadata(&bytes[4..bytes.len() - 8]).unwrap();
         assert_eq!(
             parsed.leaf_by_path(&["uid"]).unwrap().logical_type,
             Some(LogicalType::Integer {

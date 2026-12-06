@@ -13,7 +13,7 @@ use cogzilla_zonal::{
     StatsOptions, WeightedStatsParams, ZonalError, ZonalGeomKind, compute_f32_band_stats,
     compute_typed_weighted_band_stats, compute_typed_weighted_f64_band_stats, geom_kind_for_mask,
     insert_empty_geom_fields, polygon_union_area_px, project_mask_to_ifd, rasterize_exact_coverage,
-    rasterize_line_geodesic_lengths_m, rasterize_line_geodesic_lengths_m_with,
+    rasterize_lines_and_points_into, rasterize_line_geodesic_lengths_m_with,
 };
 
 use crate::block_store::CogBlockStore;
@@ -393,59 +393,43 @@ impl ExactGeomContext {
         gcp_poly: Option<&GcpPoly>,
     ) -> Result<Self, ZonalError> {
         let (win_w, win_h) = (proj.c1 - proj.c0, proj.r1 - proj.r0);
-        let cov = rasterize_exact_coverage(
-            &proj.polys_px, &proj.lines_px, &proj.pts_px, proj.c0, proj.r0, win_w, win_h,
+        let mut cov = rasterize_exact_coverage(
+            &proj.polys_px, &[], &[], proj.c0, proj.r0, win_w, win_h,
         );
+        let to_lonlat = |x, y| {
+            let (sx, sy) = gcp_poly.map_or_else(|| p2c.forward(x, y), |p| p.pixel_to_crs(x, y));
+            crs.to_lonlat_deg(sx, sy)
+        };
         let geom = if !proj.polys_px.is_empty() {
-            let polygons_only = proj.lines_px.is_empty()
-                && proj.pts_px.is_empty()
-                && proj.planar.coverage_matches();
             let total_area_px = Some(polygon_union_area_px(
                 &proj.planar.polys_px,
                 proj.poly_area_px,
                 proj.planar.lon_period_px,
-                polygons_only.then_some(&cov[..]),
+                proj.planar.coverage_matches().then_some(&cov[..]),
                 proj.c0,
                 proj.r0,
                 win_w,
                 win_h,
             ));
-            let area_model = PixelAreaModel::build(crs, p2c, proj.c0, proj.r0, win_w, win_h);
+            let area_model = PixelAreaModel::build(crs, p2c, proj.c0, proj.r0, win_w, win_h)
+                .for_polygon(&proj.polys_px, &cov, [proj.c0, proj.r0], win_w,
+                    !proj.lines_px.is_empty() || !proj.pts_px.is_empty(), to_lonlat)?;
             PreparedZonalGeom::Polygon {
                 area_model,
                 total_area_px,
             }
         } else if !proj.lines_px.is_empty() {
-            let line_len_m = if let Some(poly) = gcp_poly {
-                rasterize_line_geodesic_lengths_m_with(
-                    &proj.lines_px,
-                    proj.c0,
-                    proj.r0,
-                    win_w,
-                    win_h,
-                    |px, py| {
-                        let (sx, sy) = poly.pixel_to_crs(px, py);
-                        if !(sx.is_finite() && sy.is_finite()) {
-                            return (f64::NAN, f64::NAN);
-                        }
-                        crs.to_lonlat_deg(sx, sy)
-                    },
-                )?
-            } else {
-                rasterize_line_geodesic_lengths_m(
-                    &proj.lines_px,
-                    crs,
-                    p2c,
-                    proj.c0,
-                    proj.r0,
-                    win_w,
-                    win_h,
-                )?
-            };
+            let line_len_m = rasterize_line_geodesic_lengths_m_with(
+                &proj.lines_px, proj.c0, proj.r0, win_w, win_h, to_lonlat,
+            )?;
             PreparedZonalGeom::Line { line_len_m }
         } else {
             PreparedZonalGeom::Point
         };
+        rasterize_lines_and_points_into(
+            &proj.lines_px, &proj.pts_px, !proj.polys_px.is_empty(),
+            proj.c0, proj.r0, win_w, win_h, &mut cov,
+        );
         Ok(Self {
             geom,
             cov,
@@ -1207,11 +1191,11 @@ mod tests {
         )
         .unwrap();
         // 4 tiles × 512² × 3 bands: u8 = 3 MiB, u16 = 6 MiB, f32 = 12 MiB
-        // + 1 stitched f32 plane (4 MiB) + eval peak (40 MiB unweighted / 56 MiB area-weighted).
+        // + 1 stitched f32 plane (4 MiB) + eval peak (48 MiB unweighted / 64 MiB area-weighted).
         let mib = 1024 * 1024;
-        assert_eq!(est_u8, 47 * mib);
-        assert_eq!(est_u16, 50 * mib);
-        assert_eq!(est_f32, 56 * mib);
-        assert_eq!(est_weighted, 63 * mib);
+        assert_eq!(est_u8, 55 * mib);
+        assert_eq!(est_u16, 58 * mib);
+        assert_eq!(est_f32, 64 * mib);
+        assert_eq!(est_weighted, 71 * mib);
     }
 }

@@ -126,6 +126,7 @@ impl ZarrFixtureBuilder {
             Value::Object(m) => m,
             _ => Map::new(),
         };
+        let prefix = if path.is_empty() { String::new() } else { format!("{path}/") };
         match self.format {
             ZarrFormat::V3 => {
                 let meta = json!({
@@ -140,7 +141,7 @@ impl ZarrFixtureBuilder {
                     "dimension_names": dims,
                     "attributes": Value::Object(merged_attrs),
                 });
-                self.meta_files.insert(format!("{path}/zarr.json"), meta);
+                self.meta_files.insert(format!("{prefix}zarr.json"), meta);
             }
             ZarrFormat::V2 => {
                 merged_attrs
@@ -156,9 +157,9 @@ impl ZarrFixtureBuilder {
                     "order": "C",
                     "filters": Value::Null,
                 });
-                self.meta_files.insert(format!("{path}/.zarray"), zarray);
+                self.meta_files.insert(format!("{prefix}.zarray"), zarray);
                 self.meta_files
-                    .insert(format!("{path}/.zattrs"), Value::Object(merged_attrs));
+                    .insert(format!("{prefix}.zattrs"), Value::Object(merged_attrs));
             }
         }
         self
@@ -167,6 +168,7 @@ impl ZarrFixtureBuilder {
     /// Add a raw chunk at `coords` under `array_path` (`c/i/j` for v3, `i.j` for v2).
     #[must_use]
     pub fn chunk(mut self, array_path: &str, coords: &[usize], bytes: impl Into<Vec<u8>>) -> Self {
+        let prefix = if array_path.is_empty() { String::new() } else { format!("{array_path}/") };
         let key = match self.format {
             ZarrFormat::V3 => {
                 let suffix = coords
@@ -174,7 +176,7 @@ impl ZarrFixtureBuilder {
                     .map(usize::to_string)
                     .collect::<Vec<_>>()
                     .join("/");
-                format!("{array_path}/c/{suffix}")
+                format!("{prefix}c/{suffix}")
             }
             ZarrFormat::V2 => {
                 let suffix = coords
@@ -182,7 +184,7 @@ impl ZarrFixtureBuilder {
                     .map(usize::to_string)
                     .collect::<Vec<_>>()
                     .join(".");
-                format!("{array_path}/{suffix}")
+                format!("{prefix}{suffix}")
             }
         };
         self.raw_files.insert(key, bytes.into());
@@ -209,34 +211,39 @@ impl ZarrFixtureBuilder {
         let mut out = BTreeMap::new();
         match self.format {
             ZarrFormat::V3 => {
-                let mut root = json!({
-                    "zarr_format": 3,
-                    "node_type": "group",
-                    "attributes": self.group_attrs,
-                });
-                if self.consolidated {
-                    let mut meta_map = Map::new();
-                    for (k, v) in &self.meta_files {
-                        if let Some(node) = k.strip_suffix("/zarr.json") {
-                            meta_map.insert(node.to_string(), v.clone());
-                        }
-                    }
-                    root["consolidated_metadata"] = json!({
-                        "kind": "inline",
-                        "must_understand": false,
-                        "metadata": Value::Object(meta_map),
+                if !self.meta_files.contains_key("zarr.json") {
+                    let mut root = json!({
+                        "zarr_format": 3,
+                        "node_type": "group",
+                        "attributes": self.group_attrs,
                     });
+                    if self.consolidated {
+                        let mut meta_map = Map::new();
+                        for (k, v) in &self.meta_files {
+                            if let Some(node) = k.strip_suffix("/zarr.json") {
+                                meta_map.insert(node.to_string(), v.clone());
+                            }
+                        }
+                        root["consolidated_metadata"] = json!({
+                            "kind": "inline",
+                            "must_understand": false,
+                            "metadata": Value::Object(meta_map),
+                        });
+                    }
+                    out.insert("zarr.json".to_string(), serde_json::to_vec(&root).unwrap());
                 }
-                out.insert("zarr.json".to_string(), serde_json::to_vec(&root).unwrap());
                 for (k, v) in self.meta_files {
                     out.insert(k, serde_json::to_vec(&v).unwrap());
                 }
             }
             ZarrFormat::V2 => {
-                self.meta_files
-                    .insert(".zgroup".to_string(), json!({ "zarr_format": 2 }));
-                self.meta_files
-                    .insert(".zattrs".to_string(), self.group_attrs);
+                if !self.meta_files.contains_key(".zarray") {
+                    self.meta_files
+                        .insert(".zgroup".to_string(), json!({ "zarr_format": 2 }));
+                    self.meta_files
+                        .entry(".zattrs".to_string())
+                        .or_insert(self.group_attrs);
+                }
                 if self.consolidated {
                     let zmeta = json!({
                         "zarr_consolidated_format": 1,
