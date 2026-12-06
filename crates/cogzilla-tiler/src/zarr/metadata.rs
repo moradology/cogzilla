@@ -301,7 +301,7 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
             match vals {
                 CoordValues::Numeric(raw_vals) => {
                     if decode_times {
-                        let iso: Vec<String> =
+                        let iso: Vec<Option<String>> =
                             raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
                         info["times"] = json!(iso);
                     } else {
@@ -310,9 +310,9 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
                 }
                 CoordValues::Int64(raw_vals) => {
                     if decode_times {
-                        let iso: Vec<String> = raw_vals
+                        let iso: Vec<Option<String>> = raw_vals
                             .iter()
-                            .map(|&v| cf.decode_to_iso(v as f64))
+                            .map(|&v| cf.decode_i128_to_iso(i128::from(v)))
                             .collect();
                         info["times"] = json!(iso);
                     } else {
@@ -321,9 +321,9 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
                 }
                 CoordValues::Uint64(raw_vals) => {
                     if decode_times {
-                        let iso: Vec<String> = raw_vals
+                        let iso: Vec<Option<String>> = raw_vals
                             .iter()
-                            .map(|&v| cf.decode_to_iso(v as f64))
+                            .map(|&v| cf.decode_i128_to_iso(i128::from(v)))
                             .collect();
                         info["times"] = json!(iso);
                     } else {
@@ -332,7 +332,11 @@ pub async fn build_zarr_info_json<Z: ZarrStore>(
                 }
                 CoordValues::MaskedInteger(v) => {
                     info["times"] = if decode_times {
-                        json!(v.iter().map(|n| n.map(|n| cf.decode_to_iso(n as f64))).collect::<Vec<_>>())
+                        json!(
+                            v.iter()
+                                .map(|n| n.and_then(|n| cf.decode_i128_to_iso(n)))
+                                .collect::<Vec<_>>()
+                        )
                     } else {
                         json!(v)
                     }
@@ -521,7 +525,11 @@ pub async fn build_zarr_coordinate_json<Z: ZarrStore>(
         match coord_vals {
             CoordValues::MaskedInteger(v) => {
                 if decode_times && let Some(cf) = CfTimeUnits::from_meta(meta)? {
-                    json!(v.iter().map(|n| n.map(|n| cf.decode_to_iso(n as f64))).collect::<Vec<_>>())
+                    json!(
+                        v.iter()
+                            .map(|n| n.and_then(|n| cf.decode_i128_to_iso(n)))
+                            .collect::<Vec<_>>()
+                    )
                 } else {
                     json!(v)
                 }
@@ -531,7 +539,8 @@ pub async fn build_zarr_coordinate_json<Z: ZarrStore>(
                 if decode_times
                     && let Some(cf) = CfTimeUnits::from_meta(meta)?
                 {
-                    let iso: Vec<String> = raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
+                    let iso: Vec<Option<String>> =
+                        raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
                     json!(iso)
                 } else {
                     json!(raw_vals)
@@ -541,9 +550,9 @@ pub async fn build_zarr_coordinate_json<Z: ZarrStore>(
                 if decode_times
                     && let Some(cf) = CfTimeUnits::from_meta(meta)?
                 {
-                    let iso: Vec<String> = raw_vals
+                    let iso: Vec<Option<String>> = raw_vals
                         .iter()
-                        .map(|&v| cf.decode_to_iso(v as f64))
+                        .map(|&v| cf.decode_i128_to_iso(i128::from(v)))
                         .collect();
                     json!(iso)
                 } else {
@@ -554,9 +563,9 @@ pub async fn build_zarr_coordinate_json<Z: ZarrStore>(
                 if decode_times
                     && let Some(cf) = CfTimeUnits::from_meta(meta)?
                 {
-                    let iso: Vec<String> = raw_vals
+                    let iso: Vec<Option<String>> = raw_vals
                         .iter()
-                        .map(|&v| cf.decode_to_iso(v as f64))
+                        .map(|&v| cf.decode_i128_to_iso(i128::from(v)))
                         .collect();
                     json!(iso)
                 } else {
@@ -982,6 +991,60 @@ mod tests {
                 .await
                 .expect("2d lon");
             assert_eq!(lon_2d["data"], json!([[10.0, 11.0], [10.1, 11.1]]));
+        }
+
+        #[tokio::test]
+        async fn masked_nan_and_out_of_range_time_coordinates_serialize_as_null() {
+            let store = ZarrFixtureBuilder::v2()
+                .array_meta("x", &[2], &[2], "<f8", &["x"], json!(null), json!({"standard_name": "longitude"}))
+                .chunk("x", &[0], f64_le(&[0.5, 1.5]))
+                .array_meta("y", &[2], &[2], "<f8", &["y"], json!(null), json!({"standard_name": "latitude"}))
+                .chunk("y", &[0], f64_le(&[1.5, 0.5]))
+                .array_meta(
+                    "time",
+                    &[4],
+                    &[4],
+                    "<f8",
+                    &["time"],
+                    json!(-999.0),
+                    json!({"units": "seconds since 2000-01-01T00:00:01", "calendar": "standard"}),
+                )
+                .chunk("time", &[0], f64_le(&[0.0, -999.0, f64::NAN, 2.0_f64.powi(63)]))
+                .array_meta(
+                    "temp",
+                    &[4, 2, 2],
+                    &[4, 2, 2],
+                    "<f4",
+                    &["time", "y", "x"],
+                    json!("NaN"),
+                    json!({}),
+                )
+                .build_memory();
+
+            let hierarchy = ZarrHierarchy::open(&store).await.expect("open v2");
+            let group = hierarchy.group(None).expect("root");
+            let sel = select_variable(&hierarchy, None, Some("temp")).expect("temp");
+            let geo = cogzilla_zarr::resolve_geo(&store, &group, sel.meta)
+                .await
+                .expect("geo");
+
+            let (info, _) = build_zarr_info_json(
+                &store, None, &sel, &group, &geo, &[], None, true, true,
+            )
+            .await
+            .expect("info json");
+            assert_eq!(
+                info["times"],
+                json!(["2000-01-01T00:00:01", null, null, null])
+            );
+
+            let coord = build_zarr_coordinate_json(&store, &group, "time", true)
+                .await
+                .expect("coord json");
+            assert_eq!(
+                coord["data"],
+                json!(["2000-01-01T00:00:01", null, null, null])
+            );
         }
     }
 }

@@ -53,21 +53,21 @@ impl CoordValues {
     /// `cf_time` is provided for numeric coordinates).
     pub fn format_label(&self, index: usize, cf_time: Option<&CfTimeUnits>) -> Option<String> {
         match self {
-            CoordValues::Numeric(v) => v.get(index).map(|&x| match cf_time {
+            CoordValues::Numeric(v) => v.get(index).and_then(|&x| match cf_time {
                 Some(cf) => cf.decode_to_iso(x),
-                None => format!("{x}"),
+                None => Some(format!("{x}")),
             }),
-            CoordValues::Int64(v) => v.get(index).map(|&x| match cf_time {
-                Some(cf) => cf.decode_to_iso(x as f64),
-                None => x.to_string(),
+            CoordValues::Int64(v) => v.get(index).and_then(|&x| match cf_time {
+                Some(cf) => cf.decode_i128_to_iso(i128::from(x)),
+                None => Some(x.to_string()),
             }),
-            CoordValues::Uint64(v) => v.get(index).map(|&x| match cf_time {
-                Some(cf) => cf.decode_to_iso(x as f64),
-                None => x.to_string(),
+            CoordValues::Uint64(v) => v.get(index).and_then(|&x| match cf_time {
+                Some(cf) => cf.decode_i128_to_iso(i128::from(x)),
+                None => Some(x.to_string()),
             }),
-            Self::MaskedInteger(v) => v.get(index)?.map(|n| match cf_time {
-                Some(cf) => cf.decode_to_iso(n as f64),
-                None => n.to_string(),
+            Self::MaskedInteger(v) => v.get(index)?.and_then(|n| match cf_time {
+                Some(cf) => cf.decode_i128_to_iso(n),
+                None => Some(n.to_string()),
             }),
             CoordValues::String(v) => v.get(index).cloned(),
         }
@@ -289,15 +289,11 @@ impl CfTimeUnits {
         }))
     }
 
-    /// Decode a numeric CF time value to an ISO-8601 string (`YYYY-MM-DDTHH:MM:SS`).
-    pub fn decode_to_iso(&self, value: f64) -> String {
-        let seconds = value * self.step_seconds;
-        let fraction = (seconds - seconds.floor()) + self.ref_fraction;
-        let total_secs = seconds.floor() as i64 + self.ref_sec_of_day + fraction.floor() as i64;
-        let fraction = fraction.fract();
-        let delta_days = total_secs.div_euclid(86400);
-        let sec_of_day = total_secs.rem_euclid(86400);
-        let (y, m, d) = days_to_date(self.ref_days + delta_days, self.calendar);
+    fn format_decoded_secs(&self, total_secs: i128, fraction: f64) -> Option<String> {
+        let delta_days = i64::try_from(total_secs.div_euclid(86400)).ok()?;
+        let sec_of_day = total_secs.rem_euclid(86400) as i64;
+        let total_days = self.ref_days.checked_add(delta_days)?;
+        let (y, m, d) = days_to_date(total_days, self.calendar)?;
         let hh = sec_of_day / 3600;
         let mm = (sec_of_day % 3600) / 60;
         let ss = sec_of_day % 60;
@@ -306,7 +302,40 @@ impl CfTimeUnits {
         if fraction > 0.0 {
             label.push_str(fraction.to_string().trim_start_matches('0'));
         }
-        label
+        Some(label)
+    }
+
+    /// Decode an exact integer CF time value to an ISO-8601 string without `f64` rounding,
+    /// returning `None` if outside the representable calendar range.
+    pub fn decode_i128_to_iso(&self, value: i128) -> Option<String> {
+        let step = self.step_seconds as i128;
+        let total_secs = value
+            .checked_mul(step)?
+            .checked_add(i128::from(self.ref_sec_of_day))?;
+        self.format_decoded_secs(total_secs, self.ref_fraction)
+    }
+
+    /// Decode a numeric CF time value to an ISO-8601 string (`YYYY-MM-DDTHH:MM:SS`),
+    /// returning `None` if `value` is non-finite or outside the representable calendar range.
+    pub fn decode_to_iso(&self, value: f64) -> Option<String> {
+        if !value.is_finite() {
+            return None;
+        }
+        let seconds = value * self.step_seconds;
+        if !seconds.is_finite() {
+            return None;
+        }
+        let sec_floor_f = seconds.floor();
+        // `i64::MAX as f64` rounds up to `2^63`, which saturates on float-to-`i64` cast.
+        if !(i64::MIN as f64..9_223_372_036_854_775_808.0_f64).contains(&sec_floor_f) {
+            return None;
+        }
+        let sec_floor = sec_floor_f as i64;
+        let fraction = (seconds - sec_floor_f) + self.ref_fraction;
+        let frac_carry = fraction.floor() as i64;
+        let fraction = fraction.fract();
+        let total_secs = i128::from(sec_floor) + i128::from(self.ref_sec_of_day) + i128::from(frac_carry);
+        self.format_decoded_secs(total_secs, fraction)
     }
 
     /// Encode an ISO-8601 date/datetime string back into numeric CF time units.
@@ -581,7 +610,7 @@ pub fn resolve_sel_indices(
     let c_max = coords.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let descending = is_monotonic_descending(coords);
     let fmt_bound = |v: f64| match cf_time {
-        Some(cf) => cf.decode_to_iso(v),
+        Some(cf) => cf.decode_to_iso(v).unwrap_or_else(|| format!("{v}")),
         None => format!("{v}"),
     };
 
@@ -784,7 +813,7 @@ pub fn resolve_sel_range_indices(
     let c_min = coords.iter().copied().fold(f64::INFINITY, f64::min);
     let c_max = coords.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let fmt_bound = |v: f64| match cf_time {
-        Some(cf) => cf.decode_to_iso(v),
+        Some(cf) => cf.decode_to_iso(v).unwrap_or_else(|| format!("{v}")),
         None => format!("{v}"),
     };
 
@@ -1110,41 +1139,47 @@ fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrErro
     }
 }
 
-fn days_to_date(days: i64, cal: CfCalendar) -> (i32, u32, u32) {
+fn days_to_date(days: i64, cal: CfCalendar) -> Option<(i32, u32, u32)> {
     match cal {
         CfCalendar::Standard if days < cogzilla_raster::datetime::days_from_civil(1582, 10, 15) => {
-            let z = days + JULIAN_EPOCH;
+            let z = days.checked_add(JULIAN_EPOCH)?;
             let cycle_day = z.rem_euclid(1461);
-            let year = 4 * z.div_euclid(1461) + (cycle_day - 1).max(0) / 365;
+            let year = z
+                .div_euclid(1461)
+                .checked_mul(4)?
+                .checked_add((cycle_day - 1).max(0) / 365)?;
+            let year = i32::try_from(year).ok()?;
             let doy = if cycle_day < 366 { cycle_day } else { (cycle_day - 366) % 365 };
             let starts = if cycle_day < 366 { ALLLEAP_MONTH_STARTS } else { NOLEAP_MONTH_STARTS };
             let m = starts.partition_point(|&s| s <= doy);
-            (year as i32, m as u32, (doy - starts[m - 1] + 1) as u32)
+            Some((year, m as u32, (doy - starts[m - 1] + 1) as u32))
         }
         CfCalendar::Standard | CfCalendar::ProlepticGregorian => {
+            days.checked_add(719_468)?;
             let (year, month, day) = cogzilla_raster::datetime::civil_from_days(days);
-            (year as i32, month, day)
+            let year = i32::try_from(year).ok()?;
+            Some((year, month, day))
         }
         CfCalendar::NoLeap => {
-            let y = days.div_euclid(365);
+            let y = i32::try_from(days.div_euclid(365)).ok()?;
             let doy = days.rem_euclid(365);
             let m = NOLEAP_MONTH_STARTS.partition_point(|&s| s <= doy);
             let d = doy - NOLEAP_MONTH_STARTS[m - 1] + 1;
-            (y as i32, m as u32, d as u32)
+            Some((y, m as u32, d as u32))
         }
         CfCalendar::AllLeap => {
-            let y = days.div_euclid(366);
+            let y = i32::try_from(days.div_euclid(366)).ok()?;
             let doy = days.rem_euclid(366);
             let m = ALLLEAP_MONTH_STARTS.partition_point(|&s| s <= doy);
             let d = doy - ALLLEAP_MONTH_STARTS[m - 1] + 1;
-            (y as i32, m as u32, d as u32)
+            Some((y, m as u32, d as u32))
         }
         CfCalendar::Days360 => {
-            let y = days.div_euclid(360);
+            let y = i32::try_from(days.div_euclid(360)).ok()?;
             let doy = days.rem_euclid(360);
             let m = (doy / 30) + 1;
             let d = (doy % 30) + 1;
-            (y as i32, m as u32, d as u32)
+            Some((y, m as u32, d as u32))
         }
     }
 }
@@ -1183,15 +1218,73 @@ mod tests {
         let cf = |units, cal| CfTimeUnits::from_meta(&time_meta(units, Some(cal))).unwrap().unwrap();
         let mixed = cf("days since 1582-10-04", "standard");
         assert_eq!(mixed.encode_iso("1582-10-15").unwrap(), 1.0);
-        assert_eq!(mixed.decode_to_iso(1.0), "1582-10-15T00:00:00");
+        assert_eq!(mixed.decode_to_iso(1.0).as_deref(), Some("1582-10-15T00:00:00"));
         for day in 5..15 {
             assert!(mixed.encode_iso(&format!("1582-10-{day:02}")).is_err());
         }
         let leap = mixed.encode_iso("1500-02-29").unwrap();
-        assert_eq!(mixed.decode_to_iso(leap), "1500-02-29T00:00:00");
+        assert_eq!(mixed.decode_to_iso(leap).as_deref(), Some("1500-02-29T00:00:00"));
         let proleptic = cf("days since 0000-01-01", "proleptic_gregorian");
         assert_eq!(proleptic.encode_iso("-0001-12-31").unwrap(), -1.0);
-        assert_eq!(proleptic.decode_to_iso(-1.0), "-0001-12-31T00:00:00");
+        assert_eq!(proleptic.decode_to_iso(-1.0).as_deref(), Some("-0001-12-31T00:00:00"));
+    }
+
+    #[test]
+    fn decode_to_iso_returns_none_for_non_finite_and_out_of_range_values() {
+        let cf_sec = CfTimeUnits::from_meta(&time_meta("seconds since 2000-01-01T00:00:01", None))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cf_sec.decode_to_iso(f64::NAN), None);
+        assert_eq!(cf_sec.decode_to_iso(f64::INFINITY), None);
+        assert_eq!(cf_sec.decode_to_iso(f64::NEG_INFINITY), None);
+        // 2^63 saturates float-to-i64 to i64::MAX, which previously panicked/wrapped when adding ref_sec_of_day.
+        assert_eq!(cf_sec.decode_to_iso(2.0_f64.powi(63)), None);
+        assert_eq!(cf_sec.decode_to_iso(-2.0_f64.powi(63)), None);
+        assert_eq!(cf_sec.decode_to_iso(f64::MAX), None);
+        assert_eq!(cf_sec.decode_to_iso(f64::MIN), None);
+        // Finite value below 2^63 seconds whose resulting year still exceeds i32::MAX.
+        assert_eq!(cf_sec.decode_to_iso(1e18), None);
+        assert_eq!(cf_sec.decode_to_iso(-1e18), None);
+
+        // Also check other calendars when year overflows i32.
+        for cal in ["standard", "proleptic_gregorian", "noleap", "all_leap", "360_day"] {
+            let cf_days = CfTimeUnits::from_meta(&time_meta("days since 2000-01-01", Some(cal)))
+                .unwrap()
+                .unwrap();
+            assert_eq!(cf_days.decode_to_iso(1e13), None, "calendar {cal} +1e13 days");
+            assert_eq!(cf_days.decode_to_iso(-1e13), None, "calendar {cal} -1e13 days");
+        }
+
+        // CoordValues::format_label returns None for masked NaN / out-of-range numeric time coordinates.
+        let coords = CoordValues::Numeric(vec![0.0, f64::NAN, 2.0_f64.powi(63)]);
+        assert_eq!(coords.format_label(0, Some(&cf_sec)).as_deref(), Some("2000-01-01T00:00:01"));
+        assert_eq!(coords.format_label(1, Some(&cf_sec)), None);
+        assert_eq!(coords.format_label(2, Some(&cf_sec)), None);
+
+        // Exact Int64/Uint64 timestamps above 2^53 do not lose precision through f64 rounding.
+        let cf_360 = CfTimeUnits::from_meta(&time_meta("seconds since 2000-01-01", Some("360_day")))
+            .unwrap()
+            .unwrap();
+        let max_360_sec: i64 = 66_795_269_179_391_999;
+        assert_eq!(
+            cf_360.decode_i128_to_iso(i128::from(max_360_sec)).as_deref(),
+            Some("2147483647-12-30T23:59:59")
+        );
+        assert_eq!(cf_360.decode_i128_to_iso(i128::from(max_360_sec) + 1), None);
+        assert_eq!(
+            CoordValues::Int64(vec![max_360_sec]).format_label(0, Some(&cf_360)).as_deref(),
+            Some("2147483647-12-30T23:59:59")
+        );
+        assert_eq!(
+            CoordValues::Uint64(vec![max_360_sec as u64]).format_label(0, Some(&cf_360)).as_deref(),
+            Some("2147483647-12-30T23:59:59")
+        );
+        assert_eq!(
+            CoordValues::MaskedInteger(vec![Some(i128::from(max_360_sec)), None])
+                .format_label(0, Some(&cf_360))
+                .as_deref(),
+            Some("2147483647-12-30T23:59:59")
+        );
     }
 
     #[test]
@@ -1249,14 +1342,14 @@ mod tests {
         let cf_std = CfTimeUnits::from_meta(&time_meta("days since 2000-01-01", Some("standard")))
             .unwrap()
             .unwrap();
-        assert_eq!(cf_std.decode_to_iso(59.0), "2000-02-29T00:00:00");
-        assert_eq!(cf_std.decode_to_iso(60.0), "2000-03-01T00:00:00");
+        assert_eq!(cf_std.decode_to_iso(59.0).as_deref(), Some("2000-02-29T00:00:00"));
+        assert_eq!(cf_std.decode_to_iso(60.0).as_deref(), Some("2000-03-01T00:00:00"));
 
         let cf_noleap = CfTimeUnits::from_meta(&time_meta("days since 2000-01-01", Some("noleap")))
             .unwrap()
             .unwrap();
         // In noleap, day 59 is March 1 (Feb only has 28 days!)
-        assert_eq!(cf_noleap.decode_to_iso(59.0), "2000-03-01T00:00:00");
+        assert_eq!(cf_noleap.decode_to_iso(59.0).as_deref(), Some("2000-03-01T00:00:00"));
         assert_eq!(cf_noleap.encode_iso("2000-03-01T00:00:00").unwrap(), 59.0);
 
         // Monthly noleap cube: [0, 31, 59, 90, 120, 151]
@@ -1460,10 +1553,10 @@ mod tests {
         ))
         .unwrap()
         .unwrap();
-        assert_eq!(cf_minus6.decode_to_iso(0.0), "2000-01-01T06:00:00");
-        assert_eq!(cf_minus6.decode_to_iso(6.0), "2000-01-01T12:00:00");
-        assert_eq!(cf_minus6.decode_to_iso(12.0), "2000-01-01T18:00:00");
-        assert_eq!(cf_minus6.decode_to_iso(18.0), "2000-01-02T00:00:00");
+        assert_eq!(cf_minus6.decode_to_iso(0.0).as_deref(), Some("2000-01-01T06:00:00"));
+        assert_eq!(cf_minus6.decode_to_iso(6.0).as_deref(), Some("2000-01-01T12:00:00"));
+        assert_eq!(cf_minus6.decode_to_iso(12.0).as_deref(), Some("2000-01-01T18:00:00"));
+        assert_eq!(cf_minus6.decode_to_iso(18.0).as_deref(), Some("2000-01-02T00:00:00"));
 
         // 2. ISO-T positive half-hour offset: +05:30 -> previous day 18:30 UTC
         let cf_plus530 = CfTimeUnits::from_meta(&time_meta(
@@ -1472,8 +1565,8 @@ mod tests {
         ))
         .unwrap()
         .unwrap();
-        assert_eq!(cf_plus530.decode_to_iso(0.0), "1999-12-31T18:30:00");
-        assert_eq!(cf_plus530.decode_to_iso(6.0), "2000-01-01T00:30:00");
+        assert_eq!(cf_plus530.decode_to_iso(0.0).as_deref(), Some("1999-12-31T18:30:00"));
+        assert_eq!(cf_plus530.decode_to_iso(6.0).as_deref(), Some("2000-01-01T00:30:00"));
 
         // 3. Trailing "UTC" after HH:MM must preserve minutes (not turn "30 UTC" into 0!)
         let cf_utc_hm = CfTimeUnits::from_meta(&time_meta(
@@ -1482,8 +1575,8 @@ mod tests {
         ))
         .unwrap()
         .unwrap();
-        assert_eq!(cf_utc_hm.decode_to_iso(0.0), "2000-01-01T12:30:00");
-        assert_eq!(cf_utc_hm.decode_to_iso(60.0), "2000-01-01T13:30:00");
+        assert_eq!(cf_utc_hm.decode_to_iso(0.0).as_deref(), Some("2000-01-01T12:30:00"));
+        assert_eq!(cf_utc_hm.decode_to_iso(60.0).as_deref(), Some("2000-01-01T13:30:00"));
 
         // 4. Bare HH:MM without timezone
         let cf_hm = CfTimeUnits::from_meta(&time_meta(
@@ -1492,7 +1585,7 @@ mod tests {
         ))
         .unwrap()
         .unwrap();
-        assert_eq!(cf_hm.decode_to_iso(0.0), "2000-01-01T12:30:00");
+        assert_eq!(cf_hm.decode_to_iso(0.0).as_deref(), Some("2000-01-01T12:30:00"));
 
         // 5. 360_day calendar with positive offset rolling back across year boundary
         let cf_360 = CfTimeUnits::from_meta(&time_meta(
@@ -1501,7 +1594,7 @@ mod tests {
         ))
         .unwrap()
         .unwrap();
-        assert_eq!(cf_360.decode_to_iso(0.0), "1999-12-30T22:00:00");
+        assert_eq!(cf_360.decode_to_iso(0.0).as_deref(), Some("1999-12-30T22:00:00"));
 
         // Compact offsets (+HHMM, -HHMM, +HH, -HH)
         let cf_compact = CfTimeUnits::from_meta(&time_meta(
@@ -1510,14 +1603,14 @@ mod tests {
         ))
         .unwrap()
         .unwrap();
-        assert_eq!(cf_compact.decode_to_iso(0.0), "1999-12-31T18:30:00");
+        assert_eq!(cf_compact.decode_to_iso(0.0).as_deref(), Some("1999-12-31T18:30:00"));
         let cf_short_off = CfTimeUnits::from_meta(&time_meta(
             "hours since 2000-01-01T00:00:00-06",
             Some("standard"),
         ))
         .unwrap()
         .unwrap();
-        assert_eq!(cf_short_off.decode_to_iso(0.0), "2000-01-01T06:00:00");
+        assert_eq!(cf_short_off.decode_to_iso(0.0).as_deref(), Some("2000-01-01T06:00:00"));
 
         // sel=time= with UTC offsets against UTC axis [0, 6, 12, 18]
         let cf_utc = CfTimeUnits::from_meta(&time_meta(

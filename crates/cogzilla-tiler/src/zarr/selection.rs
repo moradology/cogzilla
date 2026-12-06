@@ -254,38 +254,64 @@ pub async fn coord_range_hint<Z: ZarrStore>(
         && len <= 1_048_576
         && let Ok(vals) = read_coord_1d_values(store, &group.child_prefix(dim), meta).await
     {
-        let numeric = match &vals {
+        let cf = if decode_times && !meta.is_string() {
+            CfTimeUnits::from_meta(meta).ok().flatten()
+        } else {
+            None
+        };
+        match &vals {
             CoordValues::String(strs) => {
                 if let (Some(first), Some(last)) = (strs.first(), strs.last()) {
                     return format!("[{first:?}..{last:?}] (len={len})");
                 }
-                None
             }
             CoordValues::Numeric(nums) if !nums.is_empty() => {
                 let min = nums.iter().copied().fold(f64::INFINITY, f64::min);
                 let max = nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                Some((min, max, format!("[{min}..{max}] (len={len})")))
+                if let Some(ref cf) = cf
+                    && let (Some(lo), Some(hi)) = (cf.decode_to_iso(min), cf.decode_to_iso(max))
+                {
+                    return format!("[{lo}..{hi}] (len={len})");
+                }
+                return format!("[{min}..{max}] (len={len})");
             }
             CoordValues::Int64(nums) if !nums.is_empty() => {
                 let min = nums.iter().copied().min().unwrap_or(0);
                 let max = nums.iter().copied().max().unwrap_or(0);
-                Some((min as f64, max as f64, format!("[{min}..{max}] (len={len})")))
+                if let Some(ref cf) = cf
+                    && let (Some(lo), Some(hi)) =
+                        (cf.decode_i128_to_iso(i128::from(min)), cf.decode_i128_to_iso(i128::from(max)))
+                {
+                    return format!("[{lo}..{hi}] (len={len})");
+                }
+                return format!("[{min}..{max}] (len={len})");
             }
             CoordValues::Uint64(nums) if !nums.is_empty() => {
                 let min = nums.iter().copied().min().unwrap_or(0);
                 let max = nums.iter().copied().max().unwrap_or(0);
-                Some((min as f64, max as f64, format!("[{min}..{max}] (len={len})")))
+                if let Some(ref cf) = cf
+                    && let (Some(lo), Some(hi)) =
+                        (cf.decode_i128_to_iso(i128::from(min)), cf.decode_i128_to_iso(i128::from(max)))
+                {
+                    return format!("[{lo}..{hi}] (len={len})");
+                }
+                return format!("[{min}..{max}] (len={len})");
             }
-            _ => None,
-        };
-        if let Some((min_f, max_f, raw_range)) = numeric {
-            if decode_times
-                && !meta.is_string()
-                && let Ok(Some(cf)) = CfTimeUnits::from_meta(meta)
-            {
-                return format!("[{}..{}] (len={len})", cf.decode_to_iso(min_f), cf.decode_to_iso(max_f));
+            CoordValues::MaskedInteger(nums) => {
+                if let (Some(min), Some(max)) = (
+                    nums.iter().copied().flatten().min(),
+                    nums.iter().copied().flatten().max(),
+                ) {
+                    if let Some(ref cf) = cf
+                        && let (Some(lo), Some(hi)) =
+                            (cf.decode_i128_to_iso(min), cf.decode_i128_to_iso(max))
+                    {
+                        return format!("[{lo}..{hi}] (len={len})");
+                    }
+                    return format!("[{min}..{max}] (len={len})");
+                }
             }
-            return raw_range;
+            _ => {}
         }
     }
     format!("indices [0..{}] (len={len})", len.saturating_sub(1))
@@ -708,6 +734,15 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
                 };
                 for &(idx, val) in &pairs {
                     let lbl = match (&cf, &vals) {
+                        (Some(cft), CoordValues::Int64(nums)) => {
+                            json!(cft.decode_i128_to_iso(i128::from(nums[idx])))
+                        }
+                        (Some(cft), CoordValues::Uint64(nums)) => {
+                            json!(cft.decode_i128_to_iso(i128::from(nums[idx])))
+                        }
+                        (Some(cft), CoordValues::MaskedInteger(nums)) => {
+                            json!(nums[idx].and_then(|n| cft.decode_i128_to_iso(n)))
+                        }
                         (Some(cft), _) => json!(cft.decode_to_iso(val)),
                         (None, CoordValues::MaskedInteger(nums)) => json!(nums[idx]),
                         (None, CoordValues::Int64(nums)) => json!(nums[idx]),
