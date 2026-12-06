@@ -1,0 +1,33 @@
+---
+title: HTTP AIMD admission measures local work, not origin latency
+kind: invariant
+crates:
+  - cogzilla-api
+  - cogzilla-server
+  - cogzilla-io
+paths:
+  - crates/cogzilla-api/src/aimd.rs
+  - crates/cogzilla-io/src/limiter.rs
+  - crates/cogzilla-server/tests/aimd_origin_latency_1212.rs
+enforced_by:
+  - crates/cogzilla-server/tests/aimd_origin_latency_1212.rs::cold_4vcpu_defaults_serve_16_tile_viewport_from_250ms_origin_with_zero_429s
+  - crates/cogzilla-server/tests/aimd_origin_latency_1212.rs::tight_16_limit_does_not_shrink_across_multiple_cold_viewports_from_250ms_origin
+  - crates/cogzilla-server/tests/aimd_origin_latency_1212.rs::six_cold_viewports_at_once_are_not_shed_on_6_cores
+---
+
+# HTTP AIMD admission measures local work, not origin latency
+
+Cogzilla's AIMD overload protection sheds excess load with HTTP `429` when local CPU/GPU work saturates—never merely because S3/GCS/HTTP origins are slow (#1212).
+
+## Invariants
+
+1. **Feedback signal is wall-clock minus upstream wait:** `local_work = rtt - upstream_wait_extra - tracker.finish()`. Any route performing remote origin I/O must wire into `UpstreamWaitTracker` (`track_upstream_waits` / `record_upstream_wait`); otherwise slow origins look like local saturation, shrink the limit, and shed `429`s while CPUs sit idle.
+2. **Origin-waiting requests yield active slots up to a bounded room:** Tile and Metadata requests waiting solely on remote I/O may exceed the active class limit up to `EXTRA_WAITING_PER_IDLE_SLOT` per idle slot, shrinking as active local work fills the window. Keep this bounded—never turn it into an unbounded queue.
+3. **Three isolated `WorkloadClass` windows (`Metadata`, `Tile`, `Heavy`):** Every new route must be classified explicitly in `classify_path`. Misclassifying a heavy analytics route into `Tile` lets analytics bursts collapse tile concurrency.
+4. **Core-count defaults and test serialization:** Concurrency defaults scale with CPU cores (and GPU presence); changing them requires re-checking the cold 16-tile viewport tests. Keep `VIEWPORT_TEST_LOCK` in [aimd_origin_latency_1212.rs](../../../crates/cogzilla-server/tests/aimd_origin_latency_1212.rs) so concurrent tests do not create real CPU saturation on 2-vCPU CI runners.
+
+## Verify
+
+```bash
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-server --locked --test aimd_origin_latency_1212
+```

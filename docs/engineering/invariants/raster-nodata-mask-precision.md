@@ -1,0 +1,39 @@
+---
+title: Nodata and validity mask precision across raster, kernel, and GeoTIFF
+kind: invariant
+crates:
+  - cogzilla-kernel
+  - cogzilla-tiff
+  - cogzilla-raster
+paths:
+  - crates/cogzilla-kernel/src/source.rs
+  - crates/cogzilla-kernel/src/source/tests.rs
+  - crates/cogzilla-raster/src/lib.rs
+  - crates/cogzilla-raster/src/tests.rs
+  - crates/cogzilla-tiff/src/geotiff.rs
+  - crates/cogzilla-tiff/src/geotiff/retype_tests.rs
+enforced_by:
+  - crates/cogzilla-kernel/src/source/tests.rs::copy_band_data_rect_to_f64_preserves_wide_values_and_exact_nodata
+  - crates/cogzilla-raster/src/tests.rs::mask_validity_retype_and_exact_int_conversions
+  - crates/cogzilla-tiff/src/geotiff/retype_tests.rs::a_float32_geotiff_is_rewritten_in_another_type
+  - crates/cogzilla-tiff/src/geotiff/retype_tests.rs::retype_f32_geotiff_replaces_nan_with_zero_on_valid_masked_pixels
+---
+
+# Nodata and validity mask precision across raster, kernel, and GeoTIFF
+
+Narrowing sample values through `f32` or treating non-zero mask sentinels as valid causes silent data corruption on wide integer rasters, float32 GeoTIFFs, and masked outputs.
+
+## Invariants
+
+1. **Compare nodata in `f64` from the source type, never via `f32`:** In `Int32` or `Float64` rasters, `16_777_217` is valid when nodata is `16_777_216`. Routing through `f32` rounds `16_777_217` to `16_777_216` and masks valid pixels (#1157).
+2. **Mask validity is `is_finite() && m > 0.0`:** Both `255`/`0` masks (`.npy`) and `MAX`/`MIN` masks (retyped GeoTIFFs) rely on negative sentinels like `f32::MIN` being masked; `m != 0.0` misclassifies them as valid (#574).
+3. **`NaN` on mask-valid pixels is replaced, not passed through:** Retyping replaces `NaN` on valid pixels with `nodata_fill.unwrap_or(0.0)` while preserving the raster's own sentinel such as `-9999.0` (#636). `NaN` on already-masked pixels is left untouched.
+4. **Float32 GeoTIFF `NaN` nodata moves into an internal 1-bit mask IFD on retype:** Retyped outputs carry validity in the internal mask IFD with `nodata: None` rather than leaking `NaN` into integer or non-NaN-nodata types (#1158).
+
+## Verify
+
+```bash
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-kernel --locked --lib source::tests::copy_band_data_rect_to_f64
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-tiff --locked --lib retype_tests
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-raster --locked --lib mask_validity
+```
