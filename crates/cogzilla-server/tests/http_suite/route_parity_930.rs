@@ -37,42 +37,25 @@ struct MultibandGeoTiffSpec {
 /// Write a multi-band uncompressed single-strip Classic GeoTIFF (uint8, EPSG:3857)
 /// with optional `ExtraSamples` tag (`extra_samples = Some(2)` for unassociated alpha).
 fn write_multiband_u8_geotiff(path: &Path, spec: &MultibandGeoTiffSpec, pixels: &[u8]) {
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-    };
-    let MultibandGeoTiffSpec {
-        width,
-        height,
-        bbox,
-        samples_per_pixel,
-        photometric,
-        extra_samples,
-    } = *spec;
-    assert_eq!(pixels.len(), (width as usize) * (height as usize) * (samples_per_pixel as usize));
-    let extra = extra_samples.map(|v| [v]);
-    let tif_spec = GeoTiffSpec {
-        width,
-        height,
-        bands: samples_per_pixel,
-        sample: GeoTiffSample::U8,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Chunky,
-        photometric: if photometric == 2 {
-            GeoTiffPhotometric::Rgb
-        } else {
-            GeoTiffPhotometric::MinIsBlack
-        },
-        extra_samples: extra.as_ref().map_or(&[][..], |a| &a[..]),
-        nodata: None,
-        bbox,
-        epsg: 3857,
-    };
-    fs::write(path, write_geotiff(&tif_spec, |buf| buf.extend_from_slice(pixels))).unwrap();
+    let mut b = cogzilla_tiff::fixture::GeoTiffBuilder::new(spec.width, spec.height)
+        .bounds(spec.bbox)
+        .epsg(3857)
+        .raw_photometric(spec.photometric);
+    if let Some(es) = spec.extra_samples {
+        b = b.extra_samples(&[es]);
+    }
+    let bytes = b.build_raw(
+        spec.samples_per_pixel,
+        cogzilla_tiff::geotiff::GeoTiffSample::U8,
+        cogzilla_tiff::geotiff::GeoTiffLayout::Chunky,
+        |buf| buf.extend_from_slice(pixels),
+    );
+    fs::write(path, bytes).unwrap();
 }
 
 /// Write a single-scene MosaicJSON covering `tile` pointing to `cog_path`.
 fn write_single_scene_mosaicjson(path: &Path, tile: TileCoord, cog_path: &Path) {
-    let qk = quadkey(tile);
+    let qk = cogzilla_tiler::deps::catalog::tile_to_quadkey(tile.z, tile.x, tile.y);
     let mj = json!({
         "mosaicjson": "0.0.3",
         "minzoom": tile.z,
@@ -84,22 +67,6 @@ fn write_single_scene_mosaicjson(path: &Path, tile: TileCoord, cog_path: &Path) 
         }
     });
     fs::write(path, mj.to_string()).unwrap();
-}
-
-fn quadkey(t: TileCoord) -> String {
-    let mut s = String::with_capacity(t.z as usize);
-    for i in (0..t.z).rev() {
-        let mut digit = b'0';
-        let mask = 1u32 << i;
-        if (t.x & mask) != 0 {
-            digit += 1;
-        }
-        if (t.y & mask) != 0 {
-            digit += 2;
-        }
-        s.push(digit as char);
-    }
-    s
 }
 
 #[tokio::test]

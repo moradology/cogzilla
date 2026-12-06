@@ -577,10 +577,7 @@ mod tests {
 
     #[tokio::test]
     async fn zarr_and_geotiff_line_length_is_physical_metres_and_resolution_invariant() {
-        use cogzilla_raster::SampleType;
-        use cogzilla_tiff::geotiff::{
-            GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-        };
+        use cogzilla_tiff::fixture::GeoTiffBuilder;
         use crate::zonal_native::compute_native_exact_polygon_stats;
 
         let bbox = [500_000.0, 4_200_000.0, 500_600.0, 4_200_600.0];
@@ -598,24 +595,10 @@ mod tests {
         insert_v2_utm_store(&mem, "mem://utm60.zarr", 10, 10, bbox);
 
         let make_utm_cog = |w: u32, h: u32| -> Vec<u8> {
-            let vals = vec![42.0_f32; (w * h) as usize];
-            let raw = f32_le_bytes(&vals);
-            write_geotiff_typed_f32_chw_with_options(
-                &raw,
-                SampleType::Float32,
-                None,
-                None,
-                |v| v,
-                GeoTiffGridSpec {
-                    width: w,
-                    height: h,
-                    bbox,
-                    epsg: 32610,
-                    return_mask: false,
-                    options: GeoTiffWriteOptions::default(),
-                },
-            )
-            .to_vec()
+            GeoTiffBuilder::new(w, h)
+                .bounds(bbox)
+                .epsg(32610)
+                .build_f32_const(&[42.0])
         };
         mem.insert("mem://utm30.tif", make_utm_cog(20, 20));
         mem.insert("mem://utm60.tif", make_utm_cog(10, 10));
