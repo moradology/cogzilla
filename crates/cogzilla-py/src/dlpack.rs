@@ -102,38 +102,47 @@ enum DlPackOwner {
 
 /// Pure-C-ABI deleter for legacy [`DLManagedTensor`].
 ///
-/// # Safety
-/// `self_ptr` must be a valid pointer previously allocated by [`build_dl_managed_tensor`] and
-/// must only be freed once.
-unsafe extern "C" fn dlpack_deleter(self_ptr: *mut DLManagedTensor) {
-    if self_ptr.is_null() {
-        return;
+trait DlPackManaged: Sized {
+    const CAPSULE_NAME: &'static CStr;
+    fn manager_ctx(&self) -> *mut c_void;
+    fn deleter_fn(&self) -> Option<unsafe extern "C" fn(*mut Self)>;
+}
+
+impl DlPackManaged for DLManagedTensor {
+    const CAPSULE_NAME: &'static CStr = c"dltensor";
+    fn manager_ctx(&self) -> *mut c_void {
+        self.manager_ctx
     }
-    // SAFETY: `self_ptr` was created with `Box::into_raw(Box::new(DLManagedTensor { .. }))` and
-    // `manager_ctx` was created with `Box::into_raw(Box::new(DlPackManager { .. }))`.
-    unsafe {
-        let managed = Box::from_raw(self_ptr);
-        if !managed.manager_ctx.is_null() {
-            let _ = Box::from_raw(managed.manager_ctx.cast::<DlPackManager>());
-        }
+    fn deleter_fn(&self) -> Option<unsafe extern "C" fn(*mut Self)> {
+        self.deleter
     }
 }
 
-/// Pure-C-ABI deleter for versioned [`DLManagedTensorVersioned`].
+impl DlPackManaged for DLManagedTensorVersioned {
+    const CAPSULE_NAME: &'static CStr = c"dltensor_versioned";
+    fn manager_ctx(&self) -> *mut c_void {
+        self.manager_ctx
+    }
+    fn deleter_fn(&self) -> Option<unsafe extern "C" fn(*mut Self)> {
+        self.deleter
+    }
+}
+
+/// Pure-C-ABI deleter for [`DLManagedTensor`] and [`DLManagedTensorVersioned`].
 ///
 /// # Safety
-/// `self_ptr` must be a valid pointer previously allocated by
-/// [`build_dl_managed_tensor_versioned`] and must only be freed once.
-unsafe extern "C" fn dlpack_versioned_deleter(self_ptr: *mut DLManagedTensorVersioned) {
+/// `self_ptr` must be a valid pointer previously allocated via `Box::into_raw` with a
+/// `Box::into_raw(Box::new(DlPackManager { .. }))` context and must only be freed once.
+unsafe extern "C" fn dlpack_deleter<T: DlPackManaged>(self_ptr: *mut T) {
     if self_ptr.is_null() {
         return;
     }
-    // SAFETY: `self_ptr` was created with `Box::into_raw(Box::new(DLManagedTensorVersioned { .. }))`
-    // and `manager_ctx` was created with `Box::into_raw(Box::new(DlPackManager { .. }))`.
+    // SAFETY: `self_ptr` and `manager_ctx` were created with `Box::into_raw`.
     unsafe {
         let managed = Box::from_raw(self_ptr);
-        if !managed.manager_ctx.is_null() {
-            let _ = Box::from_raw(managed.manager_ctx.cast::<DlPackManager>());
+        let ctx = managed.manager_ctx();
+        if !ctx.is_null() {
+            let _ = Box::from_raw(ctx.cast::<DlPackManager>());
         }
     }
 }
@@ -277,7 +286,7 @@ pub fn build_dl_managed_tensor(buf: Arc<RasterBuffer>) -> Result<*mut DLManagedT
     let managed = Box::new(DLManagedTensor {
         dl_tensor: prepared.dl_tensor,
         manager_ctx: prepared.manager_ctx,
-        deleter: Some(dlpack_deleter),
+        deleter: Some(dlpack_deleter::<DLManagedTensor>),
     });
     Ok(Box::into_raw(managed))
 }
@@ -304,7 +313,7 @@ pub fn build_dl_managed_tensor_versioned(
             minor: DLPACK_MINOR_VERSION,
         },
         manager_ctx: prepared.manager_ctx,
-        deleter: Some(dlpack_versioned_deleter),
+        deleter: Some(dlpack_deleter::<DLManagedTensorVersioned>),
         flags,
         dl_tensor: prepared.dl_tensor,
     });
@@ -312,42 +321,19 @@ pub fn build_dl_managed_tensor_versioned(
 }
 
 /// PyCapsule destructor for legacy `"dltensor"`: invokes `DLManagedTensor::deleter` ONLY if the
-/// capsule has NOT been consumed (i.e. its name is still `c"dltensor"`, not `c"used_dltensor"`).
-unsafe extern "C" fn dlpack_capsule_destructor(capsule: *mut pyo3::ffi::PyObject) {
+/// capsule has NOT been consumed (i.e. its name is still `T::CAPSULE_NAME`, not `used_*`).
+unsafe extern "C" fn dlpack_capsule_destructor<T: DlPackManaged>(
+    capsule: *mut pyo3::ffi::PyObject,
+) {
     // SAFETY: Called by CPython when refcount of our `PyCapsule` reaches zero.
     unsafe {
         let name = pyo3::ffi::PyCapsule_GetName(capsule);
-        if name.is_null() {
+        if name.is_null() || CStr::from_ptr(name) != T::CAPSULE_NAME {
             return;
         }
-        if CStr::from_ptr(name) != c"dltensor" {
-            return;
-        }
-        let ptr = pyo3::ffi::PyCapsule_GetPointer(capsule, name).cast::<DLManagedTensor>();
+        let ptr = pyo3::ffi::PyCapsule_GetPointer(capsule, name).cast::<T>();
         if !ptr.is_null()
-            && let Some(deleter) = (*ptr).deleter
-        {
-            deleter(ptr);
-        }
-    }
-}
-
-/// PyCapsule destructor for versioned `"dltensor_versioned"`: invokes
-/// `DLManagedTensorVersioned::deleter` ONLY if the capsule has NOT been consumed (i.e. its name is
-/// still `c"dltensor_versioned"`, not renamed to `c"used_dltensor_versioned"`).
-unsafe extern "C" fn dlpack_versioned_capsule_destructor(capsule: *mut pyo3::ffi::PyObject) {
-    // SAFETY: Called by CPython when refcount of our `PyCapsule` reaches zero.
-    unsafe {
-        let name = pyo3::ffi::PyCapsule_GetName(capsule);
-        if name.is_null() {
-            return;
-        }
-        if CStr::from_ptr(name) != c"dltensor_versioned" {
-            return;
-        }
-        let ptr = pyo3::ffi::PyCapsule_GetPointer(capsule, name).cast::<DLManagedTensorVersioned>();
-        if !ptr.is_null()
-            && let Some(deleter) = (*ptr).deleter
+            && let Some(deleter) = (*ptr).deleter_fn()
         {
             deleter(ptr);
         }
@@ -382,57 +368,31 @@ pub fn raster_buffer_to_dlpack(
         let force_copy = copy == Some(true);
         let managed =
             build_dl_managed_tensor_versioned(buf, force_copy).map_err(PyValueError::new_err)?;
-        wrap_dlmanaged_versioned_in_capsule(py, managed)
+        wrap_dlmanaged_in_capsule(py, managed)
     } else {
         let managed = build_dl_managed_tensor(buf).map_err(PyValueError::new_err)?;
         wrap_dlmanaged_in_capsule(py, managed)
     }
 }
 
-fn wrap_dlmanaged_in_capsule(
+fn wrap_dlmanaged_in_capsule<T: DlPackManaged>(
     py: Python<'_>,
-    managed: *mut DLManagedTensor,
+    managed: *mut T,
 ) -> PyResult<Py<PyAny>> {
-    // SAFETY: `managed` is a valid heap pointer allocated via `Box::into_raw`, `c"dltensor"` has
-    // `'static` lifetime as required by `PyCapsule_New` (which stores the raw pointer without
-    // copying), and `dlpack_capsule_destructor` frees `managed` iff dropped unconsumed.
+    // SAFETY: `managed` is a valid heap pointer allocated via `Box::into_raw`, `T::CAPSULE_NAME`
+    // has `'static` lifetime as required by `PyCapsule_New` (which stores the raw pointer without
+    // copying), and `dlpack_capsule_destructor::<T>` frees `managed` iff dropped unconsumed.
     let capsule_ptr = unsafe {
         pyo3::ffi::PyCapsule_New(
             managed.cast::<c_void>(),
-            c"dltensor".as_ptr(),
-            Some(dlpack_capsule_destructor),
+            T::CAPSULE_NAME.as_ptr(),
+            Some(dlpack_capsule_destructor::<T>),
         )
     };
     if capsule_ptr.is_null() {
         // SAFETY: Capsule creation failed; clean up `managed` immediately to avoid leaking.
         unsafe {
             dlpack_deleter(managed);
-        }
-        return Err(PyErr::fetch(py));
-    }
-    // SAFETY: `capsule_ptr` is a freshly created owned `PyCapsule` reference.
-    let bound = unsafe { Bound::from_owned_ptr(py, capsule_ptr) };
-    Ok(bound.unbind())
-}
-
-fn wrap_dlmanaged_versioned_in_capsule(
-    py: Python<'_>,
-    managed: *mut DLManagedTensorVersioned,
-) -> PyResult<Py<PyAny>> {
-    // SAFETY: `managed` is a valid heap pointer allocated via `Box::into_raw`,
-    // `c"dltensor_versioned"` has `'static` lifetime as required by `PyCapsule_New`, and
-    // `dlpack_versioned_capsule_destructor` frees `managed` iff dropped unconsumed.
-    let capsule_ptr = unsafe {
-        pyo3::ffi::PyCapsule_New(
-            managed.cast::<c_void>(),
-            c"dltensor_versioned".as_ptr(),
-            Some(dlpack_versioned_capsule_destructor),
-        )
-    };
-    if capsule_ptr.is_null() {
-        // SAFETY: Capsule creation failed; clean up `managed` immediately to avoid leaking.
-        unsafe {
-            dlpack_versioned_deleter(managed);
         }
         return Err(PyErr::fetch(py));
     }

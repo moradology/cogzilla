@@ -181,22 +181,21 @@ fn info_to_pydict<'py>(py: Python<'py>, info: &DatasetInfo) -> PyResult<Bound<'p
     Ok(d)
 }
 
-async fn read_batch_async<R: DatasetReader + 'static>(
-    reader: Arc<R>,
-    geoboxes: Vec<GeoBox>,
+async fn read_concurrent_async<T, Fut>(
+    items: Vec<T>,
     opts: ReadOpts,
     max_concurrency: usize,
-) -> Result<Vec<PyRasterArray>, TilerError> {
+    read_one: impl Fn(T, Arc<ReadOpts>) -> Fut,
+) -> Result<Vec<PyRasterArray>, TilerError>
+where
+    Fut: std::future::Future<Output = Result<cogzilla_tiler::RasterBuffer, TilerError>>,
+{
     let conc = max_concurrency.max(1);
     let opts = Arc::new(opts);
-    let mut results: Vec<Option<PyRasterArray>> = vec![None; geoboxes.len()];
-    let mut futs = stream::iter(geoboxes.into_iter().enumerate().map(|(idx, gbox)| {
-        let r = Arc::clone(&reader);
-        let o = Arc::clone(&opts);
-        async move {
-            let buf = r.read(&gbox, &o).await?;
-            Ok::<_, TilerError>((idx, PyRasterArray::from_buffer(buf)))
-        }
+    let mut results: Vec<Option<PyRasterArray>> = vec![None; items.len()];
+    let mut futs = stream::iter(items.into_iter().enumerate().map(|(idx, item)| {
+        let fut = read_one(item, Arc::clone(&opts));
+        async move { Ok::<_, TilerError>((idx, PyRasterArray::from_buffer(fut.await?))) }
     }))
     .buffer_unordered(conc);
 
@@ -207,28 +206,28 @@ async fn read_batch_async<R: DatasetReader + 'static>(
     Ok(results.into_iter().flatten().collect())
 }
 
+async fn read_batch_async<R: DatasetReader + 'static>(
+    reader: Arc<R>,
+    geoboxes: Vec<GeoBox>,
+    opts: ReadOpts,
+    max_concurrency: usize,
+) -> Result<Vec<PyRasterArray>, TilerError> {
+    read_concurrent_async(geoboxes, opts, max_concurrency, move |gbox, o| {
+        let r = Arc::clone(&reader);
+        async move { r.read(&gbox, &o).await }
+    })
+    .await
+}
+
 async fn read_pairs_async(
     pairs: Vec<(AnyReader, GeoBox)>,
     opts: ReadOpts,
     max_concurrency: usize,
 ) -> Result<Vec<PyRasterArray>, TilerError> {
-    let conc = max_concurrency.max(1);
-    let opts = Arc::new(opts);
-    let mut results: Vec<Option<PyRasterArray>> = vec![None; pairs.len()];
-    let mut futs = stream::iter(pairs.into_iter().enumerate().map(|(idx, (r, gbox))| {
-        let o = Arc::clone(&opts);
-        async move {
-            let buf = r.read(&gbox, &o).await?;
-            Ok::<_, TilerError>((idx, PyRasterArray::from_buffer(buf)))
-        }
-    }))
-    .buffer_unordered(conc);
-
-    while let Some(res) = futs.next().await {
-        let (idx, arr) = res?;
-        results[idx] = Some(arr);
-    }
-    Ok(results.into_iter().flatten().collect())
+    read_concurrent_async(pairs, opts, max_concurrency, |(r, gbox), o| async move {
+        r.read(&gbox, &o).await
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
