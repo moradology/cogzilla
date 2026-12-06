@@ -133,14 +133,10 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore + crate::stac::ZarrByteS
         });
     }
     let mut ordered: Vec<Option<Value>> = vec![None; n];
-    let mut any_hit = false;
     while let Some(res) = set.join_next().await {
         let (idx, pt_res) = res.map_err(|e| TilerError::BadRequest(format!("join error: {e}")))?;
         match pt_res {
-            Ok(pt) => {
-                ordered[idx] = Some(pt);
-                any_hit = true;
-            }
+            Ok(pt) => ordered[idx] = Some(pt),
             Err(e @ TilerError::NotFound(_)) => match tolerate_not_found {
                 Some(EpochFootprintMode::Union) => {}
                 Some(EpochFootprintMode::Intersection) | None => return Err(e),
@@ -148,7 +144,7 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore + crate::stac::ZarrByteS
             Err(e) => return Err(e),
         }
     }
-    if tolerate_not_found.is_some() && !any_hit {
+    if tolerate_not_found.is_some() && ordered.iter().all(Option::is_none) {
         return Err(TilerError::NotFound("Point is outside all STAC epoch bounds".into()));
     }
     Ok(ordered)
@@ -291,22 +287,20 @@ pub fn check_epochs_intersect_tile_native<S: CogBlockStore>(
     check: &StacTileCheck<'_>,
 ) -> Result<bool, TilerError> {
     let mut epoch_hit = vec![false; referenced_epochs.len()];
-    let mut any_intersects = false;
     for (idx, asset) in assets.iter().enumerate() {
         if asset_intersects_tile_native(ctx, asset, check)? {
-            any_intersects = true;
+            if footprint_mode == EpochFootprintMode::Union {
+                return Ok(true);
+            }
             let ep = slot_epochs.get(idx).copied().unwrap_or(1);
             if let Some(pos) = referenced_epochs.iter().position(|&e| e == ep) {
                 epoch_hit[pos] = true;
-            }
-            if footprint_mode == EpochFootprintMode::Union {
-                return Ok(true);
             }
         }
     }
     Ok(match footprint_mode {
         EpochFootprintMode::Intersection => !epoch_hit.is_empty() && epoch_hit.iter().all(|&h| h),
-        EpochFootprintMode::Union => any_intersects,
+        EpochFootprintMode::Union => false,
     })
 }
 

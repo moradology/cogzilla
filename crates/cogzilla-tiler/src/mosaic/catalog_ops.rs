@@ -510,35 +510,29 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
         [lon, lat, lon, lat],
         None,
     );
-    let mut scenes = catalog
+    let scenes = catalog
         .query_scenes_3857_async(&q)
         .await
         .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-    let mut grouped = Vec::with_capacity(scenes.len());
-    scenes.retain(|sc| {
-        if let Some(hrefs) = sc.resolve_hrefs(&point_params.assets, allow_flat_fallback)
-            && !hrefs.is_empty()
-        {
-            grouped.push(hrefs);
-            true
-        } else {
-            false
-        }
+    let scenes = scenes.into_iter().filter_map(|scene| {
+        let hrefs = scene.resolve_hrefs(&point_params.assets, allow_flat_fallback)?;
+        (!hrefs.is_empty()).then_some((scene, hrefs))
     });
     let mut assets_out = Vec::new();
-    let mut opened_any = false;
-    let mut last_open_err: Option<TilerError> = None;
+    let mut open_result = Err(TilerError::NoContent);
     let default_ortho = OrthoOptions::default();
 
-    for (scene_meta, scene_hrefs) in scenes.into_iter().zip(grouped).take(16) {
+    'scene: for (scene_meta, scene_hrefs) in scenes.take(16) {
         let cogs = match open_scene_cogs(&ctx.store, &scene_hrefs, nodata).await {
             Ok(c) => {
-                opened_any = true;
+                open_result = Ok(());
                 c
             }
             Err(e) if e.is_fatal() => return Err(e),
             Err(e) => {
-                last_open_err = Some(e);
+                if open_result.is_err() {
+                    open_result = Err(e);
+                }
                 continue;
             }
         };
@@ -552,7 +546,6 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
             let mut combined_vals = Vec::with_capacity(cogs.len());
             let mut combined_names = Vec::with_capacity(cogs.len());
             let mut combined_descs = Vec::with_capacity(cogs.len());
-            let mut out_of_bounds = false;
             for (bi, cog) in cogs.iter().enumerate() {
                 match query_cog_point_json(ctx, cog, lon, lat, unscale, None, &default_ortho).await {
                     Ok(p) => {
@@ -570,15 +563,9 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
                             .unwrap_or_else(|| format!("b{}", bi + 1));
                         combined_descs.push(Value::String(desc));
                     }
-                    Err(TilerError::NotFound(_)) => {
-                        out_of_bounds = true;
-                        break;
-                    }
+                    Err(TilerError::NotFound(_)) => continue 'scene,
                     Err(e) => return Err(e),
                 }
-            }
-            if out_of_bounds {
-                continue;
             }
             json!({
                 "values": combined_vals,
@@ -603,11 +590,7 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
         }));
     }
     if assets_out.is_empty() {
-        if !opened_any
-            && let Some(err) = last_open_err
-        {
-            return Err(err);
-        }
+        open_result?;
         return Err(TilerError::NoContent);
     }
     Ok(json!({ "coordinates": [x, y], "assets": assets_out }))
