@@ -70,15 +70,16 @@ pub struct BandSource<'a> {
     /// `grid_w * grid_h` entries; `None` represents a sparse unwritten all-nodata block.
     blocks: &'a [Option<&'a DecodedBand>],
     all_nodata: bool,
-    /// Intrinsic block-level validity (`true` iff every block is present and has no nodata).
-    /// Effective fast-path eligibility (`self.no_nodata()`) is derived from this plus
-    /// `nodata_override.is_none()` and `scale_offset.is_none()`.
-    blocks_no_nodata: bool,
+    /// Every block is present and nodata-free, with no runtime nodata override.
+    no_nodata: bool,
+    /// Clean taps with enough f32 headroom to interpolate before applying the affine.
+    clean_interpolation: bool,
+    scale_offset_f32: Option<(f32, f32)>,
     is_complex: bool,
     /// Optional runtime nodata override; when `Some(nd)`, values equal to `nd` become `NaN`.
     nodata_override: Option<f64>,
     /// Single authoritative GDAL/CF `scale`/`offset` (`v * scale + offset`) stored in `f64`
-    /// so scalar and complex `f64` paths preserve full double precision while `f32` paths cast.
+    /// so scalar and complex `f64` paths preserve full double precision.
     scale_offset: Option<(f64, f64)>,
     /// Fast path when tile_w/tile_h are powers of two (e.g. 256 or 512).
     shift_x: Option<u32>,
@@ -246,7 +247,9 @@ impl<'a> BandSource<'a> {
             grid_h,
             blocks,
             all_nodata,
-            blocks_no_nodata: no_nodata,
+            no_nodata,
+            clean_interpolation: no_nodata,
+            scale_offset_f32: None,
             is_complex,
             nodata_override: None,
             scale_offset: None,
@@ -285,16 +288,15 @@ impl<'a> BandSource<'a> {
             && !nd.is_nan()
         {
             self.nodata_override = Some(nd);
+            self.no_nodata = false;
+            self.clean_interpolation = false;
         }
         self
     }
 
     #[inline(always)]
-    pub fn with_scale_offset(mut self, scale: f32, offset: f32) -> Self {
-        if scale != 1.0 || offset != 0.0 {
-            self.scale_offset = Some((f64::from(scale), f64::from(offset)));
-        }
-        self
+    pub fn with_scale_offset(self, scale: f32, offset: f32) -> Self {
+        self.with_scale_offset_f64(scale.into(), offset.into())
     }
 
     /// Set double-precision `scale`/`offset` coefficients (`v * scale + offset`), preserving
@@ -304,6 +306,22 @@ impl<'a> BandSource<'a> {
     pub fn with_scale_offset_f64(mut self, scale: f64, offset: f64) -> Self {
         if scale != 1.0 || offset != 0.0 {
             self.scale_offset = Some((scale, offset));
+            let (sc, off) = (scale as f32, offset as f32);
+            self.scale_offset_f32 = Some((sc, off));
+            // Negative kernel lobes can overshoot. Bound both raw and transformed
+            // absolute sums (including intermediate products) before deferring scale.
+            let limit = f64::from(f32::MAX) / 16.0;
+            self.clean_interpolation = self.no_nodata() && self.blocks.iter().flatten().all(|b| {
+                let (lo, hi) = (f64::from(b.stats.min), f64::from(b.stats.max));
+                let (sc, off) = (f64::from(sc), f64::from(off));
+                let peak = lo.abs().max(hi.abs());
+                let scaled_peak = peak * sc.abs();
+                // If the offset cancels nearly the entire signal, interpolation
+                // in raw units would discard significant bits of the result.
+                let output_peak = (lo * sc + off).abs().max((hi * sc + off).abs());
+                lo.is_finite() && hi.is_finite() && peak <= limit
+                    && scaled_peak + off.abs() <= limit && scaled_peak <= 16.0 * output_peak
+            });
         }
         self
     }
@@ -311,6 +329,8 @@ impl<'a> BandSource<'a> {
     #[inline(always)]
     pub fn without_scale_offset(mut self) -> Self {
         self.scale_offset = None;
+        self.scale_offset_f32 = None;
+        self.clean_interpolation = self.no_nodata();
         self
     }
 
@@ -364,9 +384,26 @@ impl<'a> BandSource<'a> {
         self.all_nodata
     }
 
+    /// Every loaded block is present and reports no nodata, and there is no override.
+    /// Independent of scale and offset.
     #[inline(always)]
     pub fn no_nodata(&self) -> bool {
-        self.blocks_no_nodata && self.nodata_override.is_none() && self.scale_offset.is_none()
+        self.no_nodata
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_unscaled_no_nodata(&self) -> bool {
+        self.no_nodata() && self.scale_offset_f32.is_none()
+    }
+
+    #[inline(always)]
+    pub(crate) fn clean_interpolation(&self) -> bool {
+        self.clean_interpolation
+    }
+
+    #[inline(always)]
+    pub(crate) fn scale_interpolated(&self, value: f32) -> f32 {
+        self.scale_offset_f32.map_or(value, |(sc, off)| value * sc + off)
     }
 
     #[inline(always)]
@@ -376,7 +413,7 @@ impl<'a> BandSource<'a> {
 
     #[inline(always)]
     pub fn scale_offset(&self) -> Option<(f32, f32)> {
-        self.scale_offset.map(|(sc, off)| (sc as f32, off as f32))
+        self.scale_offset_f32
     }
 
     #[inline(always)]
@@ -554,12 +591,7 @@ impl<'a> BandSource<'a> {
     /// Sample source pixel `(col, row)` guaranteed in `[0..ifd_w, 0..ifd_h]`.
     #[inline(always)]
     pub fn sample_inbounds(&self, col: u32, row: u32) -> f32 {
-        let Some((_, blk, pidx)) = self.resolve_inbounds(col, row) else {
-            return f32::NAN;
-        };
-        // SAFETY: `resolve_inbounds` checks `ly < blk.height && lx < blk.width`, and
-        // `BandSource::try_new` guarantees `pidx < blk.data.len()`.
-        let v = unsafe { blk.data.get_f32_unchecked(pidx) };
+        let v = self.raw_inbounds(col, row);
         if let Some(nd) = self.nodata_override
             && f64::from(v) == nd
         {
@@ -571,6 +603,16 @@ impl<'a> BandSource<'a> {
             return v * sc + off;
         }
         v
+    }
+
+    #[inline(always)]
+    fn raw_inbounds(&self, col: u32, row: u32) -> f32 {
+        let Some((_, blk, pidx)) = self.resolve_inbounds(col, row) else {
+            return f32::NAN;
+        };
+        // SAFETY: `resolve_inbounds` checks `ly < blk.height && lx < blk.width`, and
+        // `BandSource::try_new` guarantees `pidx < blk.data.len()`.
+        unsafe { blk.data.get_f32_unchecked(pidx) }
     }
 
     /// Exact `f64` bounds-checked pixel read (for wide dtypes `Uint32`/`Int32`/`Uint64`/`Int64`/`Float64`).
@@ -639,6 +681,11 @@ impl<'a> BandSource<'a> {
                 self.sample_inbounds(ux0 + 1, uy0 + 1),
             );
         }
+        self.raw_quad_inbounds(ux0, uy0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn raw_quad_inbounds(&self, ux0: u32, uy0: u32) -> (f32, f32, f32, f32) {
         let (tx, lx) = match self.shift_x {
             Some(s) => (ux0 >> s, ux0 & self.mask_x),
             None => (ux0 / self.tile_w, ux0 % self.tile_w),
@@ -764,20 +811,20 @@ impl<'a> BandSource<'a> {
                     }
                     None => (f32::NAN, f32::NAN, f32::NAN, f32::NAN),
                     Some(_) => (
-                        self.sample_inbounds(ux0, uy0),
-                        self.sample_inbounds(ux0 + 1, uy0),
-                        self.sample_inbounds(ux0, uy0 + 1),
-                        self.sample_inbounds(ux0 + 1, uy0 + 1),
+                        self.raw_inbounds(ux0, uy0),
+                        self.raw_inbounds(ux0 + 1, uy0),
+                        self.raw_inbounds(ux0, uy0 + 1),
+                        self.raw_inbounds(ux0 + 1, uy0 + 1),
                     ),
                 };
             }
             return (f32::NAN, f32::NAN, f32::NAN, f32::NAN);
         }
         (
-            self.sample_inbounds(ux0, uy0),
-            self.sample_inbounds(ux0 + 1, uy0),
-            self.sample_inbounds(ux0, uy0 + 1),
-            self.sample_inbounds(ux0 + 1, uy0 + 1),
+            self.raw_inbounds(ux0, uy0),
+            self.raw_inbounds(ux0 + 1, uy0),
+            self.raw_inbounds(ux0, uy0 + 1),
+            self.raw_inbounds(ux0 + 1, uy0 + 1),
         )
     }
 
@@ -785,7 +832,24 @@ impl<'a> BandSource<'a> {
     /// and every intersecting block has `no_nodata == true`.
     #[inline(always)]
     pub fn is_clean_inbounds(&self, c0: i32, c1: i32, r0: i32, r1: i32) -> bool {
-        self.no_nodata() && c0 >= 0 && r0 >= 0 && c1 < self.ifd_w && r1 < self.ifd_h
+        if !self.clean_interpolation || c0 < 0 || r0 < 0 || c1 >= self.ifd_w || r1 >= self.ifd_h
+            || c1 < c0 || r1 < r0
+        {
+            return false;
+        }
+        // A loaded grid can cover only part of the raster, and a block can be
+        // shorter than its tile. Check the last required pixel of each block.
+        let (x1, y1) = (c1 as u32, r1 as u32);
+        for ty in r0 as u32 / self.tile_h..=y1 / self.tile_h {
+            let y = y1.min((ty + 1).saturating_mul(self.tile_h) - 1);
+            for tx in c0 as u32 / self.tile_w..=x1 / self.tile_w {
+                let x = x1.min((tx + 1).saturating_mul(self.tile_w) - 1);
+                if self.resolve_inbounds(x, y).is_none() {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -905,7 +969,7 @@ impl<'a> BandSource<'a> {
     /// Single-block raw typed slice view for clean (`no_nodata`) `U8`/`U16`/`F32` bands.
     #[inline(always)]
     pub fn single_block_u16(&self) -> Option<(&'a [u16], u32, u32, usize)> {
-        if self.grid_w == 1 && self.grid_h == 1 && self.no_nodata() {
+        if self.grid_w == 1 && self.grid_h == 1 && self.is_unscaled_no_nodata() {
             let (base_col, base_row) = self.single_block_base_exact()?;
             let blk = self.blocks[0]?;
             if blk.width < 2 || blk.height < 2 {
@@ -921,7 +985,7 @@ impl<'a> BandSource<'a> {
     /// Single-block raw `u8` slice view for clean (`no_nodata`) `U8` bands.
     #[inline(always)]
     pub fn single_block_u8(&self) -> Option<(&'a [u8], u32, u32, usize)> {
-        if self.grid_w == 1 && self.grid_h == 1 && self.no_nodata() {
+        if self.grid_w == 1 && self.grid_h == 1 && self.is_unscaled_no_nodata() {
             let (base_col, base_row) = self.single_block_base_exact()?;
             let blk = self.blocks[0]?;
             if blk.width < 2 || blk.height < 2 {
@@ -938,7 +1002,7 @@ impl<'a> BandSource<'a> {
     /// for clean chunky 3-band `uint8` COGs.
     #[inline(always)]
     pub fn single_block_rgb_u8(&self) -> Option<(&'a [u8], u8, u32, u32, usize)> {
-        if self.grid_w == 1 && self.grid_h == 1 && self.no_nodata() {
+        if self.grid_w == 1 && self.grid_h == 1 && self.is_unscaled_no_nodata() {
             let (base_col, base_row) = self.single_block_base_exact()?;
             let blk = self.blocks[0]?;
             if blk.width < 2 || blk.height < 2 {
@@ -1009,7 +1073,7 @@ impl<'a> BandSource<'a> {
 
     /// The block holding the whole `w x h` pixel rectangle at `(x0, y0)` when it is in bounds and
     /// inside one decoded block: `(band, index_of_(x0, y0), row_stride)`. Raw block values: the
-    /// caller applies `nodata_override` / `scale_offset` (or checks `no_nodata`).
+    /// caller applies `nodata_override` and `scale_offset` when present.
     #[inline(always)]
     pub fn rect_in_block(&self, x0: i32, y0: i32, w: u32, h: u32) -> Option<(&'a DecodedBand, usize, usize)> {
         if w == 0
@@ -1162,10 +1226,13 @@ impl<'a> BandSource<'a> {
     }
 
     /// Fast pointer to the top-left `(x0 - 1, y0 - 1)` of a 4×4 Catmull-Rom cubic neighborhood
-    /// when all 16 pixels live strictly inside a single clean (`no_nodata`) `f32` block.
+    /// when all 16 pixels live inside a clean `f32` block. Values are raw; apply
+    /// the scale and offset once to the interpolated result.
     #[inline(always)]
     pub fn interior_4x4_f32(&self, x0: i32, y0: i32) -> Option<(*const f32, usize)> {
-        if !self.no_nodata() || x0 < 1 || y0 < 1 || x0 + 2 >= self.ifd_w || y0 + 2 >= self.ifd_h {
+        if !self.clean_interpolation || x0 < 1 || y0 < 1
+            || x0 >= self.ifd_w.saturating_sub(2) || y0 >= self.ifd_h.saturating_sub(2)
+        {
             return None;
         }
         let ux = x0 as u32;
@@ -2222,11 +2289,12 @@ mod tests {
         let blocks = [Some(&complex_block)];
         let src = BandSource::new(2, 2, 2, 2, 0, 0, 1, 1, &blocks)
             .with_scale_offset_f64(scale, offset);
-        assert!(!src.no_nodata(), "active scale_offset disables no_nodata fast path");
+        assert!(src.no_nodata());
+        assert!(!src.is_unscaled_no_nodata());
         let (got_re, got_im) = src.sample_complex_f64_checked(0, 0);
         assert_eq!(got_re, 10.0 * scale + offset);
         assert_eq!(got_im, -4.0 * scale);
-        // Removing scale_offset restores no_nodata because blocks had no nodata and no override.
+        // Removing scale restores eligibility for consumers of unscaled taps.
         let unscaled = src.without_scale_offset();
         assert!(unscaled.no_nodata());
 

@@ -447,10 +447,15 @@ impl<const N: usize> SeparableBilinearPlan<N> {
                             fx: &self.fx[run.start..run.end],
                             fy,
                             nd_ov,
-                            sc_off,
+                            sc_off: if CLEAN { None } else { sc_off },
                         },
                         &mut out[run.start..run.end],
                     );
+                    if CLEAN && let Some((sc, off)) = sc_off {
+                        for value in &mut out[run.start..run.end] {
+                            *value = *value * sc + off;
+                        }
+                    }
                 }
                 Some(_) => {
                     for px in run.start..run.end {
