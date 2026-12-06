@@ -35,6 +35,7 @@ jobs:
       python: ${{ steps.filter.outputs.python || (github.event_name != 'pull_request' && 'true' || 'false') }}
       deps: ${{ steps.filter.outputs.deps || (github.event_name != 'pull_request' && 'true' || 'false') }}
       docker: ${{ steps.filter.outputs.docker || (github.event_name != 'pull_request' && 'true' || 'false') }}
+      wiki: ${{ steps.filter.outputs.wiki || (github.event_name != 'pull_request' && 'true' || 'false') }}
     steps:
       # On pull requests, dorny/paths-filter queries the GitHub API directly
       # without checking out the repository. PRs run core Test + Clippy plus
@@ -85,9 +86,16 @@ jobs:
             docker:
               - 'Dockerfile*'
               - '.dockerignore'
+            wiki:
+              - 'AGENTS.md'
+              - 'docs/engineering/**'
+              - 'scripts/check_wiki.py'
+              - 'scripts/test_check_wiki.py'
 
   wiki:
     name: Engineering docs & AGENTS.md
+    needs: changes
+    if: needs.changes.outputs.wiki == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
