@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use cogzilla_catalog::catalog::SceneCatalog;
-use cogzilla_kernel::pixel_selection::{Fold, Selection};
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 use serde_json::{Value, json};
@@ -28,6 +28,11 @@ use crate::stac::item::{
     EpochFootprintMode, inspect_temporal_window_expr, rewrite_temporal_window_expr,
 };
 use crate::stac::server_ops::query_cog_point_json;
+
+fn point_fold_metadata(cog: &cogzilla_io::OpenedCog, unscale: bool, nodata: Option<f64>) -> (bool, f64) {
+    let integer = !unscale && cog.index.full_res().sample_type.storable_range().is_some();
+    (integer, crate::mosaic::fold::scene_absent_f64(nodata, cog))
+}
 
 /// Evaluate a single point across 2..=4 temporal windows and evaluate `expr_raw`, returning
 /// `(point_json, used_assets, failed_assets)`.
@@ -68,7 +73,7 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
 
     for (w_idx, win) in windows.iter().enumerate() {
         let urls = &window_urls[w_idx][..window_urls[w_idx].len().min(64)];
-        let mut acc = PointWindowAcc::new(win.selection, quality_expr, nodata);
+        let mut acc = PointWindowAcc::new(win.selection, quality_expr);
         let mut tracker = SceneErrorTracker::default();
 
         for u in urls {
@@ -108,7 +113,8 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
                 }
                 out
             };
-            if acc.push(sel_vals)?.record(&mut used_assets, w_idx, u) {
+            let (integer, absent) = point_fold_metadata(&cog, unscale, nodata);
+            if acc.push(&sel_vals, integer, absent)?.record(&mut used_assets, w_idx, u) {
                 break;
             }
         }
@@ -194,7 +200,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
             continue;
         }
 
-        let mut asset_samples: HashMap<String, SampledPointMatrix> =
+        let mut asset_samples: HashMap<String, (SampledPointMatrix, bool, f64)> =
             HashMap::with_capacity(ordered_assets.len());
         let mut ref_names: Option<Vec<String>> = None;
         let mut tracker = SceneErrorTracker::default();
@@ -240,7 +246,8 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
                 ref_names = Some(mat.band_names.clone());
             }
             used_assets.push(format!("t{}:{asset_url}", w_idx + 1));
-            asset_samples.insert(asset_url, mat);
+            let (integer, absent) = point_fold_metadata(&cog, unscale, nodata);
+            asset_samples.insert(asset_url, (mat, integer, absent));
         }
         tracker.finish_temporal_window(w_idx, &mut failed_assets)?;
 
@@ -264,24 +271,16 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
             scene_local_pos.insert(url.clone(), m);
         }
 
-        let win_qe = quality_expr.filter(|_| method.accepts_quality_expr());
         let mut out_rows = Vec::with_capacity(n_pts);
         for (pt_i, scene_urls) in point_scene_order.iter().enumerate() {
-            let mut fold = Fold::<f64>::try_new(method, raw_nb, 1, win_qe)
-                .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-            if let Some(nd) = nodata {
-                fold = fold.absent_as(nd);
-            }
+            let mut acc = PointWindowAcc::new(method, quality_expr);
             for url in scene_urls {
-                if let Some(mat) = asset_samples.get(url)
+                if let Some((mat, integer, absent)) = asset_samples.get(url)
                     && let Some(&local_i) = scene_local_pos.get(url).and_then(|m| m.get(&pt_i))
                 {
                     let row = &mat.rows[local_i];
-                    if row.len() == raw_nb {
-                        fold.add(row.iter().copied(), false);
-                        if fold.is_done() {
-                            break;
-                        }
+                    if row.len() == raw_nb && acc.push(row, *integer, *absent)? == super::bitemporal::SceneStep::Done {
+                        break;
                     }
                 }
             }
@@ -292,10 +291,7 @@ pub async fn sample_temporal_mosaic_matrix_native<S: CogBlockStore>(
             } else {
                 raw_nb
             };
-            let folded = match fold.finish() {
-                Some(sel) => sel.values,
-                None => vec![f64::NAN; out_nb],
-            };
+            let folded = acc.finish().unwrap_or_else(|| vec![f64::NAN; out_nb]);
             out_rows.push(folded);
         }
         let eff_nb = out_rows.first().map_or(raw_nb, Vec::len);
@@ -541,6 +537,34 @@ mod tests {
             .bounds(bbox)
             .nodata(nodata.map(f64::from))
             .build_f32_const(band_vals)
+    }
+
+    #[tokio::test]
+    async fn temporal_point_and_batch_share_integer_mean_and_header_score_nodata() {
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let store = MemoryByteStore::new();
+        let mut scenes = Vec::new();
+        for (i, (month, values)) in [(1, vec![1]), (1, vec![2]), (2, vec![2]), (3, vec![10, -2]), (3, vec![20, -9999])].into_iter().enumerate() {
+            let uri = format!("mem://points/{i}.tif");
+            let kind = if month == 3 { cogzilla_raster::SampleType::Int16 } else { cogzilla_raster::SampleType::Uint8 };
+            let bytes = cogzilla_tiff::fixture::GeoTiffBuilder::new(1, 1).bounds(bbox)
+                .nodata((month == 3).then_some(-9999.0))
+                .build_typed_f64(kind, values.len(), &values.into_iter().map(f64::from).collect::<Vec<_>>());
+            store.insert(&uri, bytes);
+            scenes.push(TimedScene { uri, bbox_3857: wgs84_bbox_to_3857(bbox), ts_ns: ts_ns(&format!("2024-0{month}-15T00:00:00Z")) });
+        }
+        let ctx = TilerContext::new(store, 1 << 20);
+        let catalog = TemporalPointCatalog::new(scenes);
+        let windows = [make_window("2024-01", Selection::Mean), make_window("2024-02", Selection::First),
+            make_window("2024-03", Selection::LastBandHigh)];
+        let pt = (0.5, 0.5);
+        let expr = "t2_b1-t1_b1;t3_b1";
+        let (one, _, _) = query_temporal_mosaic_point_native(&ctx, &catalog, &windows, &[], expr,
+            pt, pt, lonlat_deg_to_mercator(pt.0, pt.1), &[], false, None, None).await.unwrap();
+        assert_eq!(one["values"], json!([1.0, 10.0]));
+        let (mat, _, _, _) = sample_temporal_mosaic_matrix_native(&ctx, &catalog, &windows, &[], expr,
+            &[pt], &[], ResampleMode::Nearest, false, None, None, 0, None).await.unwrap();
+        assert_eq!(mat.rows[0], [1.0, 2.0, 10.0]);
     }
 
     #[tokio::test]

@@ -55,6 +55,11 @@ fn ground_area(ring: &[Pt], to_lonlat: &impl Fn(f64, f64) -> (f64, f64)) -> f64 
 }
 
 impl PixelAreaModel {
+    /// Integrate a full pixel through the same nonlinear mapping as a clipped polygon cell.
+    pub fn mapped_cell_area(x: f64, y: f64, to_lonlat: &impl Fn(f64, f64) -> (f64, f64)) -> f64 {
+        ground_area(&[[x, y], [x + 1.0, y], [x + 1.0, y + 1.0], [x, y + 1.0]], to_lonlat)
+    }
+
     /// Prepare physical weights from polygon-only coverage before adding lines and points.
     /// Full cells reuse their cached ground area. Only boundary cells require clipping.
     /// `origin` is the pixel-space upper left of the row-major coverage window. Set

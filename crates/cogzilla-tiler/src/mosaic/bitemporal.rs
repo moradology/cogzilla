@@ -24,7 +24,6 @@ use crate::mosaic::fold::SceneErrorTracker;
 use crate::stac::item::{
     EpochFootprintMode, inspect_temporal_window_expr, rewrite_temporal_window_expr,
 };
-use crate::stac::multi_asset::eval_expr_on_planes;
 use crate::stac::server_helpers::{aspect_preserving_dims, expression_parts, resolve_query_dims};
 
 pub use crate::plan::TemporalWindow;
@@ -185,16 +184,6 @@ pub fn check_windows_availability(
     Ok(())
 }
 
-fn data_band_count(full: &cogzilla_tiff::IfdMeta) -> u16 {
-    if cogzilla_codec::alpha_channel_index(full.samples_per_pixel as usize, &full.extra_samples)
-        .is_some()
-    {
-        full.samples_per_pixel.saturating_sub(1).max(1)
-    } else {
-        full.samples_per_pixel.max(1)
-    }
-}
-
 /// Validate `pixel_selection` and `quality_expr` pairing across temporal windows before any
 /// scene lookup or empty-window/empty-mask short-circuit.
 pub(crate) fn validate_window_quality_expr(
@@ -252,12 +241,33 @@ impl SceneStep {
     }
 }
 
+/// Compare missing scores using each scene's own sentinel, including when its
+/// score becomes the incumbent for a later scene with a different nodata tag.
+fn add_temporal_scene(fold: &mut Fold<f64>, samples: impl Iterator<Item = f64>, integer: bool, absent: f64) {
+    if fold.method().by_last_band() {
+        let pixels = fold.pixels();
+        let data_bands = fold.bands() - 1;
+        let mut buf: Vec<f64> = samples.collect();
+        let score_start = data_bands * pixels;
+        let split = score_start.min(buf.len());
+        let (data, scores) = buf.split_at_mut(split);
+        for (px, score) in scores.iter_mut().take(pixels).enumerate() {
+            if score.is_nan() && (0..data_bands).any(|b| !data[b * pixels + px].is_nan()) {
+                *score = absent;
+            }
+        }
+        fold.add(buf.into_iter(), integer);
+    } else {
+        fold.add(samples, integer);
+    }
+}
+
 pub(crate) struct RasterWindowAcc<'a> {
     method: Selection,
     quality_expr: Option<&'a str>,
     pixels: usize,
     limits: WindowByteLimits,
-    fold: Option<Fold<f32>>,
+    fold: Option<Fold<f64>>,
     taken: usize,
 }
 
@@ -274,7 +284,7 @@ impl<'a> RasterWindowAcc<'a> {
     pub(crate) fn check_planned_bands(&self, nb: usize) -> Result<(), TilerError> {
         if nb > 0
             && self.fold.is_none()
-            && Fold::<f32>::working_bytes(self.method, nb, self.pixels) > self.limits.working
+            && Fold::<f64>::working_bytes(self.method, nb, self.pixels) > self.limits.working
         {
             return Err(TilerError::BadRequest(
                 "temporal window image exceeds pixel_selection working memory limit".into(),
@@ -286,13 +296,13 @@ impl<'a> RasterWindowAcc<'a> {
     pub(crate) fn push(
         &mut self,
         raw: &[u8],
-        absent: f32,
+        absent: f64,
         integer: bool,
     ) -> Result<SceneStep, TilerError> {
-        if self.pixels == 0 || raw.is_empty() || !raw.len().is_multiple_of(self.pixels * 4) {
+        if self.pixels == 0 || raw.is_empty() || !raw.len().is_multiple_of(self.pixels * 8) {
             return Ok(SceneStep::Skipped);
         }
-        let nb = raw.len() / (self.pixels * 4);
+        let nb = raw.len() / (self.pixels * 8);
         let fold_ref = match &mut self.fold {
             Some(f) => f,
             None => {
@@ -301,7 +311,7 @@ impl<'a> RasterWindowAcc<'a> {
                         "pixel_selection by the last band needs at least two bands".into(),
                     ));
                 }
-                Fold::<f32>::check_working_limit(
+                Fold::<f64>::check_working_limit(
                     self.method,
                     nb,
                     self.pixels,
@@ -313,7 +323,7 @@ impl<'a> RasterWindowAcc<'a> {
                 self.fold.insert(
                     Fold::try_new(self.method, nb, self.pixels, qe)
                         .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
-                        .absent_as(absent),
+                        .absent_as(f64::NAN),
                 )
             }
         };
@@ -321,7 +331,7 @@ impl<'a> RasterWindowAcc<'a> {
             return Ok(SceneStep::Skipped);
         }
         self.taken += 1;
-        Fold::<f32>::check_held_limit(
+        Fold::<f64>::check_held_limit(
             self.method,
             self.taken,
             nb,
@@ -330,17 +340,18 @@ impl<'a> RasterWindowAcc<'a> {
             "temporal window scene count, tile_size, or band count",
         )
         .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-        fold_ref.add_le_bytes(raw, integer);
+        let samples = raw.as_chunks::<8>().0.iter().map(|&v| f64::from_le_bytes(v));
+        add_temporal_scene(fold_ref, samples, integer, absent);
         Ok(if fold_ref.is_done() { SceneStep::Done } else { SceneStep::Added })
     }
 
-    pub(crate) fn finish(self) -> Option<Selected> {
+    pub(crate) fn finish(self) -> Option<Selected<f64>> {
         self.fold.and_then(Fold::finish)
     }
 }
 
 pub(crate) fn eval_temporal_window_planes(
-    per_window: Vec<Option<Selected>>,
+    per_window: Vec<Option<Selected<f64>>>,
     total_px: usize,
     expr_raw: &str,
     asset_names: Option<&[String]>,
@@ -351,31 +362,40 @@ pub(crate) fn eval_temporal_window_planes(
     };
     let fallback_nb = first_bands.max(1);
     let mut window_bands = Vec::with_capacity(per_window.len());
-    let mut all_planes: Vec<Vec<f32>> = Vec::new();
-    for sel_opt in per_window {
-        match sel_opt {
-            Some(sel) => {
-                window_bands.push(sel.bands);
-                for b in 0..sel.bands {
-                    all_planes.push(sel.values[b * total_px..(b + 1) * total_px].to_vec());
-                }
-            }
-            None => {
-                window_bands.push(fallback_nb);
-                all_planes.extend((0..fallback_nb).map(|_| vec![f32::NAN; total_px]));
-            }
+    let mut planes = Vec::new();
+    for window in &per_window {
+        let bands = window.as_ref().map_or(fallback_nb, |s| s.bands);
+        window_bands.push(bands);
+        for b in 0..bands {
+            planes.push(window.as_ref().map(|s| &s.values[b * total_px..(b + 1) * total_px]));
         }
     }
     let (rewritten, _, _) = rewrite_temporal_window_expr(expr_raw, &window_bands, asset_names)?;
     let orig_parts: Vec<String> = expression_parts(expr_raw).map(str::to_string).collect();
     let rw_parts: Vec<&str> = expression_parts(&rewritten).collect();
     let mut out_vals = Vec::with_capacity(rw_parts.len().max(1) * total_px);
-    let all_slices: Vec<&[f32]> = all_planes.iter().map(Vec::as_slice).collect();
     for part in &rw_parts {
         let prog = ExprProgram::compile_with_limit(part, 1024).map_err(|e| {
             TilerError::BadRequest(format!("invalid temporal window expression '{part}': {e}"))
         })?;
-        out_vals.extend_from_slice(&eval_expr_on_planes(&prog, &all_slices, total_px)?);
+        let inputs = prog.used_bands.iter().map(|&b| {
+            planes.get(usize::from(b) - 1).copied().ok_or_else(|| {
+                TilerError::BadRequest(format!("temporal expression band b{b} out of range"))
+            })
+        }).collect::<Result<Vec<_>, _>>()?;
+        let mut values = vec![0.0; inputs.len()];
+        let allow_nan = prog.contains_where();
+        for i in 0..total_px {
+            for (value, plane) in values.iter_mut().zip(&inputs) {
+                *value = plane.map(|p| p[i]).filter(|v| v.is_finite()).unwrap_or(f64::NAN);
+            }
+            let result = if allow_nan || values.iter().all(|v| v.is_finite()) {
+                prog.eval_f64(&values) as f32
+            } else {
+                f32::NAN
+            };
+            out_vals.push(if result.is_finite() { result } else { f32::NAN });
+        }
     }
     Ok((Selected { bands: rw_parts.len().max(1), values: out_vals }, orig_parts))
 }
@@ -383,7 +403,6 @@ pub(crate) fn eval_temporal_window_planes(
 pub(crate) struct PointWindowAcc<'a> {
     method: Selection,
     quality_expr: Option<&'a str>,
-    nodata: Option<f64>,
     fold: Option<Fold<f64>>,
 }
 
@@ -391,12 +410,11 @@ impl<'a> PointWindowAcc<'a> {
     pub(crate) fn new(
         method: Selection,
         quality_expr: Option<&'a str>,
-        nodata: Option<f64>,
     ) -> Self {
-        Self { method, quality_expr, nodata, fold: None }
+        Self { method, quality_expr, fold: None }
     }
 
-    pub(crate) fn push(&mut self, values: Vec<f64>) -> Result<SceneStep, TilerError> {
+    pub(crate) fn push(&mut self, values: &[f64], integer: bool, absent: f64) -> Result<SceneStep, TilerError> {
         let nb = values.len();
         if nb == 0 {
             return Ok(SceneStep::Skipped);
@@ -410,18 +428,15 @@ impl<'a> PointWindowAcc<'a> {
                     ));
                 }
                 let win_qe = self.quality_expr.filter(|_| self.method.accepts_quality_expr());
-                let mut nf = Fold::<f64>::try_new(self.method, nb, 1, win_qe)
-                    .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
-                if let Some(nd) = self.nodata {
-                    nf = nf.absent_as(nd);
-                }
-                self.fold.insert(nf)
+                self.fold.insert(Fold::try_new(self.method, nb, 1, win_qe)
+                    .map_err(crate::mosaic::engine::catalog_err_to_tiler)?
+                    .absent_as(f64::NAN))
             }
         };
         if f.bands() != nb {
             return Ok(SceneStep::Skipped);
         }
-        f.add(values.into_iter(), false);
+        add_temporal_scene(f, values.iter().copied(), integer, absent);
         Ok(if f.is_done() { SceneStep::Done } else { SceneStep::Added })
     }
 
@@ -497,7 +512,7 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
     let per_window_budget = opts.max_median_buffer_bytes / n_epochs;
     let limits = WindowByteLimits { working: per_window_budget, held: per_window_budget };
 
-    let mut per_window: Vec<Option<Selected>> = Vec::with_capacity(n_epochs);
+    let mut per_window: Vec<Option<Selected<f64>>> = Vec::with_capacity(n_epochs);
     let mut used_assets = Vec::new();
     let mut failed_assets = Vec::new();
 
@@ -524,10 +539,9 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
             };
             let cogs = [cog];
             let full = cogs[0].index.full_res();
-            let db = data_band_count(full).max(1);
             let mut scene_bands = if opts.bidx.is_empty() {
                 RenderStyle::MultiBand {
-                    bands_1based: (1..=db).collect(),
+                    bands_1based: crate::zonal_native::select_default_bands(full, None),
                 }
             } else {
                 for &b in opts.bidx {
@@ -556,7 +570,7 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
                 poly_mask,
                 &scene_bands,
                 resample,
-                OutputFormat::RawF32,
+                OutputFormat::RawF64,
                 opts.nodata,
                 None,
                 None,
@@ -570,7 +584,7 @@ pub async fn composite_temporal_windows_raster<S: CogBlockStore>(
             };
             let integer =
                 crate::plan::dims::reads_whole_numbers(opts.unscale, &scene_bands, full.sample_type);
-            let absent = opts.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
+            let absent = crate::mosaic::fold::scene_absent_f64(opts.nodata, &cogs[0]);
             if acc.push(&raw, absent, integer)?.record(&mut used_assets, w_idx, u) {
                 break;
             }
@@ -1087,29 +1101,6 @@ mod tests {
     }
 
     #[test]
-    fn data_band_count_helper() {
-        let bytes = make_const_wgs84_cog(2, 2, [-1.0, -1.0, 1.0, 1.0], &[1.0], None);
-        let idx = cogzilla_tiff::parse_cog(&bytes).expect("parse synthetic cog");
-        let mut ifd = idx.full_res().clone();
-        ifd.samples_per_pixel = 0;
-        assert_eq!(data_band_count(&ifd), 1);
-
-        ifd.samples_per_pixel = 3;
-        ifd.extra_samples = vec![];
-        assert_eq!(data_band_count(&ifd), 3);
-
-        // RGBA with unassociated alpha (ExtraSamples = 2) -> 3 data bands.
-        ifd.samples_per_pixel = 4;
-        ifd.extra_samples = vec![2];
-        assert_eq!(data_band_count(&ifd), 3);
-
-        // Gray + associated alpha (ExtraSamples = 1) -> 1 data band.
-        ifd.samples_per_pixel = 2;
-        ifd.extra_samples = vec![1];
-        assert_eq!(data_band_count(&ifd), 1);
-    }
-
-    #[test]
     fn format_window_asset_labels_preserves_epoch_indices() {
         let labels = format_window_asset_labels(&[
             vec!["mem://a.tif".into(), "mem://b.tif".into()],
@@ -1336,6 +1327,35 @@ mod tests {
         assert_eq!(plan_4326.dst_epsg, 4326);
         assert_eq!(plan_4326.out_dim, 256);
         assert_eq!(plan_4326.all_urls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn temporal_change_retains_uint32_low_bit_and_ignores_physical_alpha() {
+        use cogzilla_tiff::fixture::GeoTiffBuilder;
+        use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample};
+        let bbox = [0.0, 0.0, 1.0, 1.0];
+        let store = MemoryByteStore::new();
+        let builder = || GeoTiffBuilder::new(1, 1).bounds(bbox);
+        for (uri, value) in [("mem://t1", 16_777_216.0), ("mem://t2", 16_777_217.0)] {
+            store.insert(uri, builder().build_typed_f64(cogzilla_raster::SampleType::Uint32, 1, &[value]));
+        }
+        for (uri, pixel) in [("mem://gray1", [10, 255, 1]), ("mem://gray2", [20, 255, 9])] {
+            store.insert(uri, builder().photometric(GeoTiffPhotometric::MinIsBlack).extra_samples(&[2, 0])
+                .build_raw(3, GeoTiffSample::U8, GeoTiffLayout::Chunky, |buf| buf.extend_from_slice(&pixel)));
+        }
+        let ctx = TilerContext::new(store, 1 << 20);
+        let windows = [make_window("2024-01", Selection::First), make_window("2024-02", Selection::First),
+            make_window("2024-03", Selection::LastBandHigh)];
+        let urls = [vec!["mem://t1".into()], vec!["mem://t2".into()], vec!["mem://gray1".into(), "mem://gray2".into()]];
+        let comp = composite_temporal_windows_raster(&ctx, &make_default_opts("t2_b1-t1_b1;t3_b1"), &windows,
+            &urls, bbox, &CrsModel::Geographic, 1, 1, None, || TilerError::NoContent,
+            |_| ResampleMode::Nearest, |_, _| {}).await.unwrap();
+        assert_eq!(comp.selected.values, [1.0, 20.0]);
+
+        let cog = ctx.open_cog("mem://gray1").await.unwrap();
+        let mut style = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
+        super::super::fold::promote_by_last_band_style(&mut style, Selection::LastBandHigh, true, false, false, &[cog]);
+        assert_eq!(style.direct_band_indices(), Some([1, 3].as_slice()));
     }
 
     #[tokio::test]
@@ -1723,20 +1743,20 @@ mod tests {
         assert!((global_stats["b2"]["mean"].as_f64().unwrap() - 100.0).abs() < 1e-4);
     }
 
-    fn f32_le_bytes(vals: &[f32]) -> Vec<u8> {
+    fn f64_le_bytes(vals: &[f64]) -> Vec<u8> {
         vals.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
 
     #[test]
     fn raster_window_acc_admission_and_independent_limits() {
         let pixels = 2;
-        let two_scene_held = Fold::<f32>::held_bytes(Selection::Median, 2, 2, pixels);
+        let two_scene_held = Fold::<f64>::held_bytes(Selection::Median, 2, 2, pixels);
         let limits = WindowByteLimits { working: 1024 * 1024, held: two_scene_held };
         let mut acc = RasterWindowAcc::new(Selection::Median, None, pixels, limits);
         let mut used = Vec::new();
 
-        let s1 = f32_le_bytes(&[1.0, 2.0, 3.0, 4.0]); // 2 bands x 2 px
-        let wrong_w = f32_le_bytes(&[9.0, 9.0]); // 1 band x 2 px
+        let s1 = f64_le_bytes(&[1.0, 2.0, 3.0, 4.0]); // 2 bands x 2 px
+        let wrong_w = f64_le_bytes(&[9.0, 9.0]); // 1 band x 2 px
         assert!(!acc.push(&s1, 0.0, false).unwrap().record(&mut used, 0, "s1"));
         assert!(!acc.push(&wrong_w, 0.0, false).unwrap().record(&mut used, 0, "s_bad"));
         assert!(!acc.push(&s1, 0.0, false).unwrap().record(&mut used, 0, "s2"));
@@ -1753,8 +1773,8 @@ mod tests {
         // Raster: t1 empty, t2 LastBandHigh on 3 raw bands -> 2 output bands.
         let limits = WindowByteLimits { working: 1024 * 1024, held: 1024 * 1024 };
         let mut r_acc = RasterWindowAcc::new(Selection::LastBandHigh, None, 1, limits);
-        r_acc.push(&f32_le_bytes(&[10.0, 20.0, 5.0]), 0.0, false).unwrap();
-        r_acc.push(&f32_le_bytes(&[30.0, 40.0, 9.0]), 0.0, false).unwrap();
+        r_acc.push(&f64_le_bytes(&[10.0, 20.0, 5.0]), 0.0, false).unwrap();
+        r_acc.push(&f64_le_bytes(&[30.0, 40.0, 9.0]), 0.0, false).unwrap();
         let t2_sel = r_acc.finish().expect("t2 finished");
         assert_eq!(t2_sel.bands, 2);
 
@@ -1779,9 +1799,9 @@ mod tests {
         ));
 
         // Point: same width-changing selection + Intersection all-null -> NoContent.
-        let mut p_acc = PointWindowAcc::new(Selection::LastBandHigh, None, None);
-        p_acc.push(vec![10.0, 20.0, 5.0]).unwrap();
-        p_acc.push(vec![30.0, 40.0, 9.0]).unwrap();
+        let mut p_acc = PointWindowAcc::new(Selection::LastBandHigh, None);
+        p_acc.push(&[10.0, 20.0, 5.0], false, 0.0).unwrap();
+        p_acc.push(&[30.0, 40.0, 9.0], false, 0.0).unwrap();
         let t2_pt = p_acc.finish().expect("t2 point finished");
         assert_eq!(t2_pt, vec![30.0, 40.0]);
 
@@ -1833,5 +1853,19 @@ mod tests {
         assert!(t2.observe_render(Ok(()), &ok, true).unwrap().is_some());
         t2.finish_temporal_window(1, &mut failed).unwrap();
         assert_eq!(failed, vec!["t2:bad.tif"]);
+    }
+
+    #[test]
+    fn all_nodata_scene_does_not_poison_last_band_score_incumbent() {
+        for (method, worse, better) in [
+            (Selection::LastBandLow, 5.0, 2.0),
+            (Selection::LastBandHigh, -5.0, -2.0),
+        ] {
+            let mut acc = PointWindowAcc::new(method, None);
+            acc.push(&[f64::NAN, f64::NAN], false, 0.0).unwrap();
+            acc.push(&[10.0, worse], false, 0.0).unwrap();
+            acc.push(&[20.0, better], false, 0.0).unwrap();
+            assert_eq!(acc.finish(), Some(vec![20.0]), "method={method:?}");
+        }
     }
 }

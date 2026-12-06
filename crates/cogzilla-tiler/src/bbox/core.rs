@@ -291,7 +291,9 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
     }
     let exact_f64_bands: Option<&[u16]> = if dst_affine.is_none()
         && !cogs.is_empty()
-        && !unscale
+        && (!unscale || (format == OutputFormat::RawF64 && cogs.len() == 1
+            && cogs[0].index.full_res().sample_type.needs_f64()
+            && matches!(bands, RenderStyle::MultiBand { .. })))
         && color_formula.is_none()
         && crate::output::select::supports_exact_f64_resample(resample)
         && matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64)

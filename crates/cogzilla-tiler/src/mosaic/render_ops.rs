@@ -566,7 +566,7 @@ where
                 opts.bidx_empty,
                 opts.has_expr,
                 opts.has_algorithm,
-                data_bands,
+                &cogs,
             );
             if opts.unscale {
                 apply_unscale(&mut scene_bands, &cogs);

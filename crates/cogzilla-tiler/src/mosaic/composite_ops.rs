@@ -216,7 +216,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             opts.bidx_empty,
             opts.has_expr,
             opts.has_algorithm,
-            data_bands,
+            &cogs,
         );
         if opts.unscale {
             apply_unscale(&mut bands, &cogs);

@@ -22,6 +22,12 @@ pub fn compute_f32_band_stats_with_context<S: CogBlockStore>(
     compute_f32_band_stats_with_gpu(ctx.gpu.as_deref(), pixels, description, opts)
 }
 
+/// A binned GPU reduction alone can recover exact frequencies only for a constant band.
+pub(crate) fn constant_finite_samples(pixels: &[f32]) -> bool {
+    let mut values = pixels.iter().copied().filter(|v| v.is_finite());
+    values.next().is_none_or(|first| values.all(|v| v == first))
+}
+
 fn compute_f32_band_stats_with_gpu_impl(
     gpu: Option<&crate::gpu::GpuBackend>,
     pixels: &[f32],
@@ -31,6 +37,7 @@ fn compute_f32_band_stats_with_gpu_impl(
     if !opts.categorical
         && opts.histogram_edges.is_none()
         && let Some(gpu) = gpu
+        && constant_finite_samples(pixels)
         && let Some(gs) = gpu.try_reduce_f32_stats(
             pixels,
             None,
@@ -42,7 +49,9 @@ fn compute_f32_band_stats_with_gpu_impl(
         let dtype = opts
             .hist_dtype
             .unwrap_or_else(|| HistDtype::infer(pixels.iter().copied()));
-        return gpu_band_stats_to_json(&gs, pixels.len(), description, opts, dtype, Some(pixels));
+        if let Some(stats) = gpu_band_stats_to_json(&gs, pixels.len(), description, opts, dtype, None) {
+            return stats;
+        }
     }
     compute_f32_band_stats(pixels, description, opts)
 }
@@ -77,26 +86,28 @@ fn gpu_band_stats_to_json_impl(
     opts: &StatsOptions,
     dtype: HistDtype,
     values: Option<&[f32]>,
-) -> serde_json::Value {
+) -> Option<serde_json::Value> {
     let masked_pixels = denom_pixels.saturating_sub(gs.valid_pixels);
     if gs.valid_pixels == 0 {
-        return empty_band_stats_json(masked_pixels, description, opts, dtype);
+        return Some(empty_band_stats_json(masked_pixels, description, opts, dtype));
     }
-    let edges = opts.histogram_bin_edges(gs.min.zip(gs.max), dtype);
+    // A binned CDF cannot distinguish samples in the same bin. Only a constant
+    // band has exact order and frequency statistics without the original values.
+    if gs.min != gs.max {
+        let values = values?;
+        let acc = BandStatsAcc::Floats(values.iter().copied().filter(|v| v.is_finite()).collect());
+        return Some(acc.finalize(&BandStatsFinalize {
+            denom_pixels, description, opts, dtype: Some(dtype),
+            unscale: false, scale: 1.0, offset: 0.0, nodata_override: None,
+        }));
+    }
+    let value = gs.min?;
+    let edges = opts.histogram_bin_edges(Some((value, value)), dtype);
     let histogram = BandHistogram::from_edges(edges, |edges| {
-        let counts = match values {
-            Some(v) => cogzilla_zonal::unsorted_counts(v, &edges),
-            None if gs.min.is_some() && gs.min == gs.max => {
-                let mut c = vec![0u64; edges.len().saturating_sub(1)];
-                if let Some(v) = gs.min
-                    && let Some(b) = cogzilla_zonal::bin_of(&edges, v)
-                {
-                    c[b] = gs.valid_pixels as u64;
-                }
-                c
-            }
-            None => gs.hist_counts.clone(),
-        };
+        let mut counts = vec![0; edges.len().saturating_sub(1)];
+        if let Some(bin) = cogzilla_zonal::bin_of(&edges, value) {
+            counts[bin] = gs.valid_pixels as u64;
+        }
         BandHistogram::NumericInt(counts, edges)
     });
     let valid_percent = if denom_pixels > 0 {
@@ -104,17 +115,17 @@ fn gpu_band_stats_to_json_impl(
     } else {
         0.0
     };
-    BandStats {
+    Some(BandStats {
         min: gs.min.map(StatScalar::from),
         max: gs.max.map(StatScalar::from),
         mean: gs.mean,
         count: StatCount::Int(gs.valid_pixels),
         sum: gs.sum,
         std: gs.std,
-        median: gs.median.map(StatScalar::from),
-        majority: gs.majority.map(StatScalar::from),
-        minority: gs.minority.map(StatScalar::from),
-        unique: StatCount::Int(gs.unique_bins),
+        median: Some(value.into()),
+        majority: Some(value.into()),
+        minority: Some(value.into()),
+        unique: StatCount::Int(1),
         valid_percent,
         masked_pixels: StatCount::Int(masked_pixels),
         valid_pixels: StatCount::Int(gs.valid_pixels),
@@ -130,10 +141,10 @@ fn gpu_band_stats_to_json_impl(
         length: None,
         description: Some(description.to_string()),
     }
-    .to_json()
+    .to_json())
 }
 
-/// Format GPU band statistics into the identical TiTiler JSON object.
+/// Format exact GPU statistics, returning `None` when the sample values are required.
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub fn gpu_band_stats_to_json(
@@ -143,7 +154,7 @@ pub fn gpu_band_stats_to_json(
     opts: &StatsOptions,
     dtype: HistDtype,
     values: Option<&[f32]>,
-) -> serde_json::Value {
+) -> Option<serde_json::Value> {
     gpu_band_stats_to_json_impl(gs, denom_pixels, description, opts, dtype, values)
 }
 
@@ -155,7 +166,7 @@ pub(crate) fn gpu_band_stats_to_json(
     opts: &StatsOptions,
     dtype: HistDtype,
     values: Option<&[f32]>,
-) -> serde_json::Value {
+) -> Option<serde_json::Value> {
     gpu_band_stats_to_json_impl(gs, denom_pixels, description, opts, dtype, values)
 }
 
@@ -276,7 +287,7 @@ mod tests {
             hist_counts: vec![0, 0, 0, 0],
             hist_edges: vec![0.0, 0.25, 0.5, 0.75, 1.0],
         };
-        let empty_json = gpu_band_stats_to_json(&empty_gs, 10, "zero", &opts, HistDtype::Float32, None);
+        let empty_json = gpu_band_stats_to_json(&empty_gs, 10, "zero", &opts, HistDtype::Float32, None).unwrap();
         assert_eq!(empty_json["valid_pixels"], 0);
         assert_eq!(empty_json["masked_pixels"], 10);
         assert!(empty_json["min"].is_null());
@@ -302,12 +313,12 @@ mod tests {
             hist_edges: vec![10.0, 15.0, 20.0, 25.0, 30.0],
         };
         let raw_vals = [10.0f32, 30.0, f32::NAN];
-        let with_vals = gpu_band_stats_to_json(&gs, 3, "vals", &opts, HistDtype::Float32, Some(&raw_vals));
+        let with_vals = gpu_band_stats_to_json(&gs, 3, "vals", &opts, HistDtype::Float32, Some(&raw_vals)).unwrap();
         assert_eq!(with_vals["valid_pixels"], 2);
         assert_eq!(with_vals["masked_pixels"], 1);
         assert_eq!(with_vals["valid_percent"], 66.67);
-        assert_eq!(with_vals["percentile_25"], 15.0);
-        assert_eq!(with_vals["percentile_75"], 25.0);
+        assert_eq!(with_vals["percentile_25"], compute_f32_band_stats(&raw_vals, "vals", &opts)["percentile_25"]);
+
         assert_eq!(with_vals["histogram"][0], serde_json::json!([1, 0, 0, 1]));
 
         // 3. values = None with constant min == max puts all valid_pixels in one bin.
@@ -329,7 +340,7 @@ mod tests {
             hist_counts: vec![0, 0, 0, 0],
             hist_edges: vec![41.5, 41.75, 42.0, 42.25, 42.5],
         };
-        let const_json = gpu_band_stats_to_json(&const_gs, 5, "const", &opts, HistDtype::Float64, None);
+        let const_json = gpu_band_stats_to_json(&const_gs, 5, "const", &opts, HistDtype::Float64, None).unwrap();
         let counts: Vec<u64> = const_json["histogram"][0]
             .as_array()
             .unwrap()
@@ -339,11 +350,14 @@ mod tests {
         assert_eq!(counts.iter().sum::<u64>(), 5);
         assert_eq!(const_json["valid_percent"], 100.0);
 
-        // 4. values = None with min != max uses gs.hist_counts directly, and denom_pixels == 0 -> 0.0%.
-        let prebinned = gpu_band_stats_to_json(&gs, 0, "prebinned", &opts, HistDtype::Float32, None);
-        assert_eq!(prebinned["histogram"][0], serde_json::json!([99, 99, 99, 99]));
-        assert_eq!(prebinned["masked_pixels"], 0);
-        assert_eq!(prebinned["valid_percent"], 0.0);
+        // A fused readback cannot recover exact ranks without the sample plane.
+        assert!(gpu_band_stats_to_json(&gs, 3, "vals", &opts, HistDtype::Float32, None).is_none());
+        let values = [0.0, 0.25, 1024.0, 1024.0];
+        let binned = GpuBandStats { min: Some(0.0), max: Some(1024.0), valid_pixels: 4,
+            median: Some(0.75), majority: Some(0.5), unique_bins: 2, ..gs };
+        let exact = gpu_band_stats_to_json(&binned, 4, "b1", &opts, HistDtype::Float32, Some(&values)).unwrap();
+        assert_eq!((&exact["median"], &exact["majority"], &exact["unique"]), (&serde_json::json!(0.25), &serde_json::json!(1024.0), &serde_json::json!(3)));
+
     }
 
     #[test]

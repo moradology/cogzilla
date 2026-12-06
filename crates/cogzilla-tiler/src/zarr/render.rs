@@ -321,7 +321,7 @@ pub fn try_render_zarr_gpu(params: &ZarrGpuRenderParams<'_>) -> Option<Bytes> {
             || opts.colormap_explicit
             || spec.custom_cmap.is_some()
             || spec.color_formula.is_some());
-    if styled_tif {
+    if styled_tif || built.footprint_sizes.is_some() {
         return None;
     }
     let coords = built

@@ -189,23 +189,26 @@ pub const fn gpu_supports_call(call: ResolvedCall) -> bool {
 /// Tile rendering maps `|denom| < DIV_EPSILON` to `NaN` (transparent/nodata pixel).
 pub const DIV_EPSILON: f32 = 1e-12;
 
-/// Guarded tile-rendering division shared by scalar `Op::Div` and `bandmath` presets.
-#[inline(always)]
-pub(crate) fn tile_div(n: f32, d: f32) -> f32 {
-    if d.abs() < DIV_EPSILON { f32::NAN } else { n / d }
+// Keep scalar raster expressions on the same opcodes and nodata rules at both precisions.
+mod scalar32 {
+    use super::{CmpOp, DIV_EPSILON, MAX_EXPR_BANDS, MAX_VM_STACK, Op, fast_db_from_power as db_from_power};
+    type Scalar = f32;
+    include!("expr_vm/scalar.rs");
 }
 
-/// Shared post-quotient `ModPow2` remainder for scalar (`q = a / c`) and row (`q = a * c.recip()`).
-#[inline(always)]
-fn mod_pow2_finish(a: f32, c: f32, q: f32) -> f32 {
-    if a.is_finite() && !q.is_finite() {
-        0.0
-    } else if a < 0.0 && q == 0.0 {
-        a + c
-    } else {
-        a - c * q.floor()
+#[allow(clippy::useless_conversion, reason = "shared scalar VM widens f32 or retains f64 for variance")]
+mod scalar64 {
+    use super::{CmpOp, DIV_EPSILON, MAX_EXPR_BANDS, MAX_VM_STACK, Op};
+    type Scalar = f64;
+    fn db_from_power(x: f64) -> f64 {
+        if x > 0.0 { 10.0 * x.log10() } else { f64::NAN }
     }
+    include!("expr_vm/scalar.rs");
 }
+
+use scalar32::{eval_bit, eval_bit_binary, eval_bit_not_int, eval_ops_scalar, eval_pow as eval_pow_f32,
+    eval_shl, eval_shr, mod_pow2_finish};
+pub(crate) use scalar32::tile_div;
 
 /// Fast IEEE-754 `10 * log10(power)` for SAR gamma-naught linear power -> decibels (dB).
 /// Accurate to `< 0.004 dB` across the entire positive `f32` range (far tighter than 8-bit PNG quantization)
@@ -862,132 +865,6 @@ gpu_wire_ops! {
     In(_) => 52,
 }
 
-#[inline(always)]
-fn eval_pow_f32(a: f32, b: f32) -> f32 {
-    if a.is_nan() || b.is_nan() {
-        return f32::NAN;
-    }
-    if b == 0.0 {
-        return 1.0;
-    }
-    if a == 0.0 && b < 0.0 {
-        return f32::NAN;
-    }
-    // Invert first so a representable negative power survives intermediate squaring.
-    if b.trunc() == b && b.abs() <= 16.0 {
-        let mut n = b.abs() as u32;
-        let mut base = if b < 0.0 { a.recip() } else { a };
-        let mut acc = 1.0f32;
-        while n > 0 {
-            if (n & 1) != 0 {
-                acc *= base;
-            }
-            n >>= 1;
-            if n > 0 {
-                base *= base;
-            }
-        }
-        return acc;
-    }
-    a.powf(b)
-}
-
-#[inline(always)]
-fn eval_bit_binary(
-    a: f32,
-    b: f32,
-    op_u: impl FnOnce(u32, u32) -> u32,
-    op_i: impl FnOnce(i32, i32) -> i32,
-) -> f32 {
-    if !a.is_finite() || !b.is_finite() {
-        return f32::NAN;
-    }
-    if a >= 0.0 && b >= 0.0 && a <= 4_294_967_040.0 && b <= 4_294_967_040.0 {
-        op_u(a as u32, b as u32) as f32
-    } else if (-2_147_483_648.0..=2_147_483_520.0).contains(&a)
-        && (-2_147_483_648.0..=2_147_483_520.0).contains(&b)
-    {
-        op_i(a as i32, b as i32) as f32
-    } else {
-        f32::NAN
-    }
-}
-
-#[inline(always)]
-fn eval_bit_not_int(x: f32) -> f32 {
-    if !x.is_finite() {
-        return f32::NAN;
-    }
-    if (-2_147_483_648.0..=2_147_483_520.0).contains(&x) {
-        !(x as i32) as f32
-    } else if (0.0..=4_294_967_040.0).contains(&x) {
-        (!(x as u32) as i32) as f32
-    } else {
-        f32::NAN
-    }
-}
-
-#[inline(always)]
-fn eval_shl(a: f32, b: f32) -> f32 {
-    if !a.is_finite() || !b.is_finite() || b < 0.0 || b.fract() != 0.0 {
-        return f32::NAN;
-    }
-    if b >= 32.0 {
-        return if (-2_147_483_648.0..=4_294_967_040.0).contains(&a) {
-            0.0
-        } else {
-            f32::NAN
-        };
-    }
-    let k = b as u32;
-    if (0.0..=4_294_967_040.0).contains(&a) {
-        (a as u32).wrapping_shl(k) as f32
-    } else if (-2_147_483_648.0..0.0).contains(&a) {
-        (a as i32).wrapping_shl(k) as f32
-    } else {
-        f32::NAN
-    }
-}
-
-#[inline(always)]
-fn eval_shr(a: f32, b: f32) -> f32 {
-    if !a.is_finite() || !b.is_finite() || b < 0.0 || b.fract() != 0.0 {
-        return f32::NAN;
-    }
-    if b >= 32.0 {
-        return if (0.0..=4_294_967_040.0).contains(&a) {
-            0.0
-        } else if (-2_147_483_648.0..0.0).contains(&a) {
-            -1.0
-        } else {
-            f32::NAN
-        };
-    }
-    let k = b as u32;
-    if (0.0..=4_294_967_040.0).contains(&a) {
-        (a as u32).wrapping_shr(k) as f32
-    } else if (-2_147_483_648.0..0.0).contains(&a) {
-        (a as i32).wrapping_shr(k) as f32
-    } else {
-        f32::NAN
-    }
-}
-
-#[inline(always)]
-fn eval_bit(x: f32, k: f32) -> f32 {
-    if !x.is_finite() || !k.is_finite() || !(0.0..32.0).contains(&k) || k.fract() != 0.0 {
-        return f32::NAN;
-    }
-    let bit = k as u32;
-    if (0.0..=4_294_967_040.0).contains(&x) {
-        if (((x as u32) >> bit) & 1) != 0 { 1.0 } else { 0.0 }
-    } else if (-2_147_483_648.0..0.0).contains(&x) {
-        if (((x as i32) >> bit) & 1) != 0 { 1.0 } else { 0.0 }
-    } else {
-        f32::NAN
-    }
-}
-
 /// One spatial neighborhood stage in a compiled [`ExprProgram`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExprStage {
@@ -1437,6 +1314,15 @@ impl ExprProgram {
         )
     }
 
+    /// Evaluate a wide raster pixel with operands in `used_bands` order.
+    pub fn eval_f64(&self, bands: &[f64]) -> f64 {
+        scalar64::eval_ops_scalar(
+            &self.ops,
+            |slot| bands.get(slot as usize).copied().unwrap_or(f64::NAN),
+            |_| f64::NAN,
+        )
+    }
+
     /// Zero-alloc in-register stack VM evaluation for a single pixel, indexing
     /// `bands_1based` by **1-based band number** (`b1 -> bands_1based[0]`,
     /// `b2 -> bands_1based[1]`, …) rather than [`Self::used_bands`] first-appearance
@@ -1527,373 +1413,6 @@ impl ExprProgram {
     ) {
         eval_ops_row_with_slice(&self.ops, RowSource::Array(band_rows), stack, out);
     }
-}
-
-#[inline(always)]
-fn eval_ops_scalar(
-    ops: &[Op],
-    get_band: impl Fn(u8) -> f32,
-    get_stage: impl Fn(u8) -> f32,
-) -> f32 {
-    let mut stack = [0.0f32; MAX_VM_STACK];
-    let mut sp = 0usize;
-    for &op in ops {
-        match op {
-            Op::PushConst(c) => {
-                stack[sp] = c;
-                sp += 1;
-            }
-            Op::LoadBand(slot) => {
-                stack[sp] = get_band(slot);
-                sp += 1;
-            }
-            Op::LoadStage(stage_idx) => {
-                stack[sp] = get_stage(stage_idx);
-                sp += 1;
-            }
-                Op::Add => {
-                    sp -= 1;
-                    stack[sp - 1] += stack[sp];
-                }
-                Op::Sub => {
-                    sp -= 1;
-                    stack[sp - 1] -= stack[sp];
-                }
-                Op::Mul => {
-                    sp -= 1;
-                    stack[sp - 1] *= stack[sp];
-                }
-                // Tile-rendering division-by-zero policy: near-zero denominators (`|d| < 1e-12`)
-                // yield `NaN` (transparent/nodata pixel) matching `common_expr_vm.wgsl`.
-                // Note: `point_expr::Program` intentionally uses IEEE-754 `f64` division +
-                // NumPy `nan_to_num` (`1/0 -> f64::MAX`, `0/0 -> 0.0`) for TiTiler parity.
-                Op::Div => {
-                    sp -= 1;
-                    stack[sp - 1] = tile_div(stack[sp - 1], stack[sp]);
-                }
-                Op::ModPow2(c) => {
-                    let a = stack[sp - 1];
-                    stack[sp - 1] = mod_pow2_finish(a, c, a / c);
-                }
-                Op::Mod => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() || b.abs() < DIV_EPSILON {
-                        f32::NAN
-                    } else {
-                        let r = a % b;
-                        if r == 0.0 {
-                            0.0_f32.copysign(b)
-                        } else if (r < 0.0) != (b < 0.0) {
-                            r + b
-                        } else {
-                            r
-                        }
-                    };
-                }
-                Op::Pow => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = eval_pow_f32(a, b);
-                }
-                Op::BitAnd => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = eval_bit_binary(a, b, |x, y| x & y, |x, y| x & y);
-                }
-                Op::BitOr => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = eval_bit_binary(a, b, |x, y| x | y, |x, y| x | y);
-                }
-                Op::BitNot => {
-                    let x = stack[sp - 1];
-                    stack[sp - 1] = if x.is_nan() {
-                        f32::NAN
-                    } else if x == 0.0 {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                }
-                Op::BitXor => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = eval_bit_binary(a, b, |x, y| x ^ y, |x, y| x ^ y);
-                }
-                Op::BitNotInt => {
-                    stack[sp - 1] = eval_bit_not_int(stack[sp - 1]);
-                }
-                Op::Shl => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = eval_shl(a, b);
-                }
-                Op::Shr => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = eval_shr(a, b);
-                }
-                Op::Bit => {
-                    sp -= 1;
-                    let x = stack[sp - 1];
-                    let k = stack[sp];
-                    stack[sp - 1] = eval_bit(x, k);
-                }
-                Op::In(n) => {
-                    let k = n as usize;
-                    let base = sp - (k + 1);
-                    let x = stack[base];
-                    let mut res = if x.is_nan() { f32::NAN } else { 0.0 };
-                    if !x.is_nan() {
-                        for i in 1..=k {
-                            if x == stack[base + i] {
-                                res = 1.0;
-                                break;
-                            }
-                        }
-                    }
-                    sp = base + 1;
-                    stack[base] = res;
-                }
-                Op::Neg => {
-                    stack[sp - 1] = -stack[sp - 1];
-                }
-                Op::Log10 => {
-                    let x = stack[sp - 1];
-                    stack[sp - 1] = if x > 0.0 { x.log10() } else { f32::NAN };
-                }
-                Op::Ln => {
-                    let x = stack[sp - 1];
-                    stack[sp - 1] = if x > 0.0 { x.ln() } else { f32::NAN };
-                }
-                Op::Log2 => {
-                    let x = stack[sp - 1];
-                    stack[sp - 1] = if x > 0.0 { x.log2() } else { f32::NAN };
-                }
-                Op::Log1p => {
-                    let x = stack[sp - 1];
-                    stack[sp - 1] = if x > -1.0 { x.ln_1p() } else { f32::NAN };
-                }
-                Op::Db => {
-                    stack[sp - 1] = fast_db_from_power(stack[sp - 1]);
-                }
-                Op::Exp => {
-                    stack[sp - 1] = stack[sp - 1].exp();
-                }
-                Op::Expm1 => {
-                    stack[sp - 1] = stack[sp - 1].exp_m1();
-                }
-                Op::Sqrt => {
-                    let x = stack[sp - 1];
-                    stack[sp - 1] = if x >= 0.0 { x.sqrt() } else { f32::NAN };
-                }
-                Op::Abs => {
-                    stack[sp - 1] = stack[sp - 1].abs();
-                }
-                Op::Sign => {
-                    let x = stack[sp - 1];
-                    stack[sp - 1] = if x.is_nan() {
-                        f32::NAN
-                    } else if x > 0.0 {
-                        1.0
-                    } else if x < 0.0 {
-                        -1.0
-                    } else {
-                        0.0
-                    };
-                }
-                Op::Sin => {
-                    stack[sp - 1] = stack[sp - 1].sin();
-                }
-                Op::Cos => {
-                    stack[sp - 1] = stack[sp - 1].cos();
-                }
-                Op::Tan => {
-                    stack[sp - 1] = stack[sp - 1].tan();
-                }
-                Op::Arcsin => {
-                    let x = stack[sp - 1];
-                    stack[sp - 1] = if (-1.0..=1.0).contains(&x) { x.asin() } else { f32::NAN };
-                }
-                Op::Arccos => {
-                    let x = stack[sp - 1];
-                    stack[sp - 1] = if (-1.0..=1.0).contains(&x) { x.acos() } else { f32::NAN };
-                }
-                Op::Arctan => {
-                    stack[sp - 1] = stack[sp - 1].atan();
-                }
-                Op::Arctan2 => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() { f32::NAN } else { a.atan2(b) };
-                }
-                Op::Sinh => {
-                    stack[sp - 1] = stack[sp - 1].sinh();
-                }
-                Op::Cosh => {
-                    stack[sp - 1] = stack[sp - 1].cosh();
-                }
-                Op::Tanh => {
-                    stack[sp - 1] = stack[sp - 1].tanh();
-                }
-                Op::Min => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() {
-                        f32::NAN
-                    } else {
-                        a.min(b)
-                    };
-                }
-                Op::Max => {
-                    sp -= 1;
-                    let a = stack[sp - 1];
-                    let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() {
-                        f32::NAN
-                    } else {
-                        a.max(b)
-                    };
-                }
-                Op::Clip => {
-                    let hi = stack[sp - 1];
-                    let lo = stack[sp - 2];
-                    sp -= 2;
-                    let x = stack[sp - 1];
-                    stack[sp - 1] = if x.is_nan() || lo.is_nan() || hi.is_nan() {
-                        f32::NAN
-                    } else {
-                        let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-                        x.clamp(a, b)
-                    };
-                }
-                Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::Ne => {
-                    let cmp = match op {
-                        Op::Lt => CmpOp::Lt,
-                        Op::Le => CmpOp::Le,
-                        Op::Gt => CmpOp::Gt,
-                        Op::Ge => CmpOp::Ge,
-                        Op::Eq => CmpOp::Eq,
-                        _ => CmpOp::Ne,
-                    };
-                    sp -= 1;
-                    let (a, b) = (stack[sp - 1], stack[sp]);
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() {
-                        f32::NAN
-                    } else if cmp.eval(a, b) {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                }
-                Op::Where => {
-                    let b = stack[sp - 1];
-                    let a = stack[sp - 2];
-                    sp -= 2;
-                    let cond = stack[sp - 1];
-                    stack[sp - 1] = if cond.is_nan() {
-                        f32::NAN
-                    } else if cond != 0.0 {
-                        a
-                    } else {
-                        b
-                    };
-                }
-                Op::Ceil => {
-                    stack[sp - 1] = stack[sp - 1].ceil();
-                }
-                Op::Floor => {
-                    stack[sp - 1] = stack[sp - 1].floor();
-                }
-                // Round-half-to-even (banker's rounding), matching NumPy `np.round()`,
-                // WGSL `round()` (spec §17.4.37), and `point_expr` (`f64::round_ties_even`).
-                Op::Round => {
-                    stack[sp - 1] = stack[sp - 1].round_ties_even();
-                }
-                Op::Trunc => {
-                    stack[sp - 1] = stack[sp - 1].trunc();
-                }
-                Op::IsFinite => {
-                    stack[sp - 1] = if stack[sp - 1].is_finite() { 1.0 } else { 0.0 };
-                }
-                Op::IsNan => {
-                    stack[sp - 1] = if stack[sp - 1].is_nan() { 1.0 } else { 0.0 };
-                }
-                Op::IsInf => {
-                    stack[sp - 1] = if stack[sp - 1].is_infinite() { 1.0 } else { 0.0 };
-                }
-                Op::Median(n) => {
-                    let k = n as usize;
-                    let base = sp - k;
-                    let mut tmp = [0.0f32; MAX_EXPR_BANDS];
-                    let mut has_nan = false;
-                    for i in 0..k {
-                        let v = stack[base + i];
-                        if v.is_nan() {
-                            has_nan = true;
-                            break;
-                        }
-                        tmp[i] = v;
-                    }
-                    sp = base + 1;
-                    stack[base] = if has_nan || k == 0 {
-                        f32::NAN
-                    } else {
-                        let slice = &mut tmp[..k];
-                        slice.sort_unstable_by(f32::total_cmp);
-                        if k % 2 == 1 {
-                            slice[k / 2]
-                        } else {
-                            slice[k / 2 - 1].midpoint(slice[k / 2])
-                        }
-                    };
-                }
-                Op::Var(n) | Op::Std(n) => {
-                    let k = n as usize;
-                    let base = sp - k;
-                    let mut sum = 0.0f64;
-                    let mut has_nan = false;
-                    for i in 0..k {
-                        let v = stack[base + i];
-                        if v.is_nan() {
-                            has_nan = true;
-                            break;
-                        }
-                        sum += v as f64;
-                    }
-                    sp = base + 1;
-                    stack[base] = if has_nan || k == 0 {
-                        f32::NAN
-                    } else if k == 1 {
-                        0.0
-                    } else {
-                        let mean = sum / (k as f64);
-                        let mut sq = 0.0f64;
-                        for i in 0..k {
-                            let d = stack[base + i] as f64 - mean;
-                            sq += d * d;
-                        }
-                        let var = sq / (k as f64);
-                        if matches!(op, Op::Std(_)) {
-                            var.sqrt() as f32
-                        } else {
-                            var as f32
-                        }
-                    };
-                }
-            }
-        }
-        if sp > 0 { stack[sp - 1] } else { f32::NAN }
 }
 
 enum RowSource<'a, const N: usize> {
@@ -3029,6 +2548,13 @@ mod tests {
         let y = [127.5_f32, -127.0, 0.0, 1.0];
         ExprProgram::compile("b1^b2").unwrap().eval_row(&[[2.0; 4], y], &mut out);
         assert_eq!(out, y.map(|v| 2.0_f32.powf(v)));
+    }
+
+    #[test]
+    fn wide_scalar_preserves_all_uint32_bits() {
+        let low_bit = ExprProgram::compile("bit(b1,0)").unwrap();
+        assert_eq!(low_bit.eval_f64(&[f64::from(u32::MAX)]), 1.0);
+        assert!(low_bit.eval_f64(&[f64::from(u32::MAX) + 1.0]).is_nan());
     }
 
     #[test]

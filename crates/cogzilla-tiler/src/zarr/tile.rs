@@ -68,7 +68,9 @@ pub(crate) async fn render_zarr_tile_with_ctx<Z: ZarrStore>(
             || opts.colormap_explicit
             || spec.custom_cmap.is_some()
             || spec.color_formula.is_some());
-    let needs_general = spec.alg.is_some()
+    let needs_general = (matches!(geo.grid, cogzilla_zarr::ZarrGrid::Rectilinear1D(_))
+        && super::grid_coords::is_footprint(opts.resample))
+        || spec.alg.is_some()
         || spec.expr.is_some()
         || spec.color_formula.is_some()
         || spec.custom_cmap.is_some()
@@ -606,7 +608,7 @@ pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
                     },
                 )
                 .and_then(GpuBboxResult::into_stats)
-                .map(|gs| {
+                .and_then(|gs| {
                     ctx.record_gpu_dispatch();
                     let dtype = if selection.is_temporal() {
                         HistDtype::Float64

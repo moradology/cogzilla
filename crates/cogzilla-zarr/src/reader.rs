@@ -1138,6 +1138,21 @@ pub async fn read_strided_chunk_sample_for_band_with_caps(
     max_concurrency: usize,
     caps: &ZarrCaps,
 ) -> Result<ZarrSampledBlocks, ZarrError> {
+    read_strided_chunk_sample_with_nodata(store, array_prefix, meta, band_idx, None, max_chunks, max_concurrency, caps).await
+}
+
+/// Sample strided chunks, applying the request nodata in the stored dtype during decode.
+#[allow(clippy::too_many_arguments)]
+pub async fn read_strided_chunk_sample_with_nodata(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    band_idx: Option<u64>,
+    nodata_override: Option<f64>,
+    max_chunks: usize,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+) -> Result<ZarrSampledBlocks, ZarrError> {
     let probe = ChunkWindow::from_pixel_window(meta, 0, 0, 1, 1)?;
     let chunks_across = probe.ifd_w.div_ceil(probe.tile_w);
     let chunks_down = probe.ifd_h.div_ceil(probe.tile_h);
@@ -1190,7 +1205,7 @@ pub async fn read_strided_chunk_sample_for_band_with_caps(
                 coords: &coords,
                 max_concurrency,
                 caps,
-                nodata_override: None,
+                nodata_override,
             },
             band_idx,
         )

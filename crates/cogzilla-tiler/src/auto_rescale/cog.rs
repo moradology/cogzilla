@@ -165,6 +165,28 @@ pub fn resolve_stack_slot(
 }
 
 
+/// Valid image extent in this block; decoded rows retain their storage stride.
+fn sample_extent(ifd: &cogzilla_tiff::IfdMeta, (tx, ty): (u32, u32), band: &cogzilla_codec::DecodedBand) -> (usize, usize) {
+    let w = ifd.width.saturating_sub(tx.saturating_mul(ifd.tile_width));
+    let h = ifd.height.saturating_sub(ty.saturating_mul(ifd.tile_height));
+    (w.min(band.width) as usize, h.min(band.height) as usize)
+}
+
+fn sample_pixel_count(ifd: &cogzilla_tiff::IfdMeta, sample: &CoarseBlockSample, b: u16) -> usize {
+    sample.tile_coords.iter().enumerate().filter_map(|(i, &coord)| {
+        let (w, h) = sample_extent(ifd, coord, sample.band_at(i, b)?);
+        Some(w * h)
+    }).sum()
+}
+
+fn row_stride(band: &cogzilla_codec::DecodedBand, tile_w: usize) -> usize {
+    if tile_w > 0 && band.height as usize * tile_w <= band.data.len() {
+        tile_w
+    } else {
+        band.width as usize
+    }
+}
+
 fn sample_single_cog_band_values(
     cog: &OpenedCog,
     sample: &CoarseBlockSample,
@@ -173,16 +195,11 @@ fn sample_single_cog_band_values(
 ) -> Vec<f64> {
     let ifd = &cog.index.ifds[sample.ifd_idx];
     let tile_w = ifd.tile_width as usize;
-    let mut total_px = 0usize;
-    for pos in 0..sample.tile_coords.len() {
-        if let Some(band) = sample.band_at(pos, actual_band) {
-            total_px += (band.width as usize) * (band.height as usize);
-        }
-    }
+    let total_px = sample_pixel_count(ifd, sample, actual_band);
     if total_px == 0 {
         return Vec::new();
     }
-    let stride = (total_px / MAX_SKETCH_SAMPLES).max(1);
+    let stride = total_px.div_ceil(MAX_SKETCH_SAMPLES);
     let (sc, off) = band_scale_offset(cog, actual_band);
     let mut out = Vec::with_capacity(total_px.min(MAX_SKETCH_SAMPLES));
     let mut counter = 0usize;
@@ -191,17 +208,12 @@ fn sample_single_cog_band_values(
         let Some(band) = sample.band_at(pos, actual_band) else {
             continue;
         };
+        let (vw, vh) = sample_extent(ifd, sample.tile_coords[pos], band);
         if band.stats.all_nodata {
-            counter += (band.width as usize) * (band.height as usize);
+            counter += vw * vh;
             continue;
         }
-        let vw = band.width as usize;
-        let vh = band.height as usize;
-        let row_stride = if tile_w > 0 && vh * tile_w <= band.data.len() {
-            tile_w
-        } else {
-            vw
-        };
+        let row_stride = row_stride(band, tile_w);
         for ly in 0..vh {
             let row_base = ly * row_stride;
             for lx in 0..vw {
@@ -214,9 +226,6 @@ fn sample_single_cog_band_values(
                 let val = apply_unscale_val(raw, unscale, sc, off);
                 if val.is_finite() {
                     out.push(val);
-                    if out.len() >= MAX_SKETCH_SAMPLES {
-                        return out;
-                    }
                 }
             }
         }
@@ -252,12 +261,7 @@ fn sample_at_cog_px(
         return None;
     }
     let tile_w = ifd.tile_width as usize;
-    let vh = band.height as usize;
-    let row_stride = if tile_w > 0 && vh * tile_w <= band.data.len() {
-        tile_w
-    } else {
-        band.width as usize
-    };
+    let row_stride = row_stride(band, tile_w);
     let raw = band.data.get_f64(ly * row_stride + lx);
     let (sc, off) = band_scale_offset(cog, actual_band);
     let val = apply_unscale_val(raw, unscale, sc, off);
@@ -316,7 +320,7 @@ fn eval_channel_from_band_vals(ch: &AutoChannel, stack_vals: &[Option<f64>]) -> 
             if !any_valid && !prog.used_bands.is_empty() {
                 return None;
             }
-            f64::from(prog.eval(&args))
+            f64::from(prog.eval_by_band(&args))
         }
     };
     out.is_finite().then_some(out)
@@ -404,17 +408,12 @@ pub fn sample_channel_from_preloaded(
     };
     let ref_tile_w = ref_ifd.tile_width as usize;
 
-    let mut total_px = 0usize;
     let first_actual = band_map.first().map_or(1, |&(_, _, ab)| ab);
-    for pos in 0..ref_sample.tile_coords.len() {
-        if let Some(band) = ref_sample.band_at(pos, first_actual) {
-            total_px += (band.width as usize) * (band.height as usize);
-        }
-    }
+    let total_px = sample_pixel_count(ref_ifd, ref_sample, first_actual);
     if total_px == 0 {
         return Ok(Vec::new());
     }
-    let stride = (total_px / MAX_SKETCH_SAMPLES).max(1);
+    let stride = total_px.div_ceil(MAX_SKETCH_SAMPLES);
 
     let same_grid_all = band_map.iter().all(|&(_, s, _)| {
         let s_ifd = &cogs[s].index.ifds[preloaded[s].ifd_idx];
@@ -471,17 +470,12 @@ pub fn sample_channel_from_preloaded(
         let Some(ref_band) = ref_sample.band_at(pos, first_actual) else {
             continue;
         };
-        let vw = ref_band.width as usize;
-        let vh = ref_band.height as usize;
+        let (vw, vh) = sample_extent(ref_ifd, (tx, ty), ref_band);
         if ref_band.stats.all_nodata {
             counter += vw * vh;
             continue;
         }
-        let row_stride = if ref_tile_w > 0 && vh * ref_tile_w <= ref_band.data.len() {
-            ref_tile_w
-        } else {
-            vw
-        };
+        let row_stride = row_stride(ref_band, ref_tile_w);
         for ly in 0..vh {
             let row_base = ly * row_stride;
             for lx in 0..vw {
@@ -570,9 +564,6 @@ pub fn sample_channel_from_preloaded(
                 }
                 if ok && let Some(v) = eval_channel_from_band_vals(ch, &stack_vals) {
                     out.push(v);
-                    if out.len() >= MAX_SKETCH_SAMPLES {
-                        return Ok(out);
-                    }
                 }
             }
         }
@@ -594,6 +585,41 @@ mod tests {
         assert!((quantile_from_sorted(&vals, 50.0) - 20.0).abs() < 1e-12);
         assert!((quantile_from_sorted(&vals, 100.0) - 40.0).abs() < 1e-12);
         assert!((quantile_from_sorted(&vals, 12.5) - 5.0).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn sketches_respect_tile_edges_expression_order_and_late_blocks() {
+        use crate::block_store::CogBlockStore;
+        use cogzilla_tiff::fixture::GeoTiffBuilder;
+        use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+        let store = cogzilla_io::MemoryByteStore::new();
+        let tiled = |w, h, size| GeoTiffBuilder::new(w, h)
+            .options(GeoTiffWriteOptions { tile_size: Some(size), ..Default::default() });
+        store.insert("mem://edges", tiled(2, 16, 16).build_f32_fn(3, |band, x, _| {
+            let v = (x + 1) as f32;
+            [v, 11.0 * v, 10.0 * v][band]
+        }));
+        store.insert("mem://six", tiled(768, 128, 128).build_f32_fn(1, |_, x, _| if x < 512 { 0.0 } else { 100.0 }));
+        let ctx = crate::cog::TilerContext::new(store, 4 << 20);
+        let band = |stack_band_1based| AutoChannel::Band { stack_band_1based, fallback: (0.0, 1.0), cache_tag: String::new() };
+        let expr = |s: &str| AutoChannel::Expr { raw: s.into(), prog: ExprProgram::compile(s).unwrap(), fallback: (0.0, 1.0) };
+        for (uri, channels, bands) in [("mem://edges", vec![band(3), expr("b2-b1")], vec![1, 2, 3]),
+                                       ("mem://six", vec![band(1), expr("b1")], vec![1])] {
+            let cog = ctx.open_cog(uri).await.unwrap();
+            let sample = ctx.store.sample_coarse_blocks(&ctx.block_cache, &ctx.raw_block_cache, &cog, &bands, 16, true).await.unwrap();
+            for ch in channels {
+                let mut vals = sample_channel_from_preloaded(&ch, std::slice::from_ref(&cog), None, std::slice::from_ref(&sample), false).unwrap();
+                vals.sort_by(f64::total_cmp);
+                if uri == "mem://six" {
+                    assert!(vals.len() <= MAX_SKETCH_SAMPLES);
+                    assert_eq!(quantile_from_sorted(&vals, 98.0), 100.0);
+                } else {
+                    assert_eq!(vals.len(), 32);
+                    assert_eq!(range_from_sketch(&vals, 0.0, 100.0, ch.fallback()), (10.0, 20.0));
+                    assert_eq!(quantile_from_sorted(&vals, 50.0), 15.0);
+                }
+            }
+        }
     }
 
     #[test]

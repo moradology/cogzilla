@@ -411,8 +411,20 @@ impl ExactGeomContext {
                 win_w,
                 win_h,
             ));
-            let area_model = PixelAreaModel::build(crs, p2c, proj.c0, proj.r0, win_w, win_h)
-                .for_polygon(&proj.polys_px, &cov, [proj.c0, proj.r0], win_w,
+            let area_model = if gcp_poly.is_some() {
+                let vals = cov.iter().enumerate().map(|(i, &coverage)| {
+                    if coverage == 1.0 {
+                        let x = (proj.c0 + i % win_w) as f64;
+                        let y = (proj.r0 + i / win_w) as f64;
+                        PixelAreaModel::mapped_cell_area(x, y, &to_lonlat)
+                    } else {
+                        0.0
+                    }
+                }).collect();
+                PixelAreaModel::PerCell { vals, win_w }
+            } else {
+                PixelAreaModel::build(crs, p2c, proj.c0, proj.r0, win_w, win_h)
+            }.for_polygon(&proj.polys_px, &cov, [proj.c0, proj.r0], win_w,
                     !proj.lines_px.is_empty() || !proj.pts_px.is_empty(), to_lonlat)?;
             PreparedZonalGeom::Polygon {
                 area_model,
@@ -1062,6 +1074,26 @@ mod tests {
         assert_eq!(stats_f64["min"].as_f64(), Some(1_000_000.000_1));
         assert_eq!(stats_f64["max"].as_f64(), Some(1_000_000.000_6));
         assert!((stats_f64["sum"].as_f64().unwrap() - 6_000_000.002_1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gcp_full_cell_area_weights_follow_quadratic_longitude() {
+        let mut ties = Vec::new();
+        for r in [0.0, 1.0, 2.0] {
+            for c in [0.0, 1.0, 2.0] {
+                ties.extend([c, r, 0.0, c + c*c, r, 0.0]);
+            }
+        }
+        let fit = cogzilla_raster::fit_gcps(&ties, false).unwrap();
+        let grid = ProjectedMaskWindow {
+            polys_px: vec![vec![vec![(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (0.0, 1.0), (0.0, 0.0)]]],
+            planar: cogzilla_zonal::PlanarParts::new(1, None), poly_area_px: 2.0,
+            lines_px: vec![], pts_px: vec![], c0: 0, c1: 2, r0: 0, r1: 1, clipped_outside: false,
+        };
+        let ctx = ExactGeomContext::build(&grid, &CrsModel::Geographic, &fit.affine, Some(&fit.poly.unwrap())).unwrap();
+        assert_eq!(ctx.cov, [1.0, 1.0]);
+        let stats = ctx.stats_for_plane(&[0.0, 30.0], "b1", &StatsOptions::default());
+        assert!((stats["mean"].as_f64().unwrap() - 20.0).abs() < 1e-10);
     }
 
     #[test]

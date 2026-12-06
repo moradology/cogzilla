@@ -444,17 +444,12 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                         percentiles: &sopts.percentiles,
                     };
                     if let Some(gs) = dispatcher.try_stats(bands, &stats_out) {
-                        stats
-                            .gpu_dispatches
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return Ok(BboxRenderOutput::Stats(gpu_band_stats_to_json(
-                            &gs,
-                            w * h,
-                            desc,
-                            sopts,
-                            sopts.hist_dtype.unwrap_or(HistDtype::Float32),
-                            None,
-                        )));
+                        stats.gpu_dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(json) = gpu_band_stats_to_json(
+                            &gs, w * h, desc, sopts, sopts.hist_dtype.unwrap_or(HistDtype::Float32), None,
+                        ) {
+                            return Ok(BboxRenderOutput::Stats(json));
+                        }
                     }
                 }
                 if let Some(raw) = dispatcher.try_f32(bands) {

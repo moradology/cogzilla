@@ -207,7 +207,7 @@ fn burn_line(from: (f64, f64), to: (f64, f64), width: i64, height: i64, out: &mu
         std::mem::swap(&mut x, &mut x_end);
         std::mem::swap(&mut y, &mut y_end);
     }
-    if x.floor() == x_end.floor() || (x - x_end).abs() < 0.01 {
+    if x.floor() == x_end.floor() {
         if y_end < y {
             std::mem::swap(&mut y, &mut y_end);
         }
@@ -219,7 +219,7 @@ fn burn_line(from: (f64, f64), to: (f64, f64), width: i64, height: i64, out: &mu
         out.extend((first..=last).map(|row| (row as u32, col as u32)));
         return;
     }
-    if y.floor() == y_end.floor() || (y - y_end).abs() < 0.01 {
+    if y.floor() == y_end.floor() {
         let row = y.floor() as i64;
         if row < 0 || row >= height {
             return;
@@ -461,6 +461,14 @@ mod tests {
         assert_eq!(s["min"], Value::Null);
         assert_eq!(s["valid_pixels"], 0.0);
         assert_eq!(s["histogram"][0], json!([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn short_lines_crossing_a_grid_edge_burn_both_cells() {
+        for (a, b, w, h) in [((0.998, 0.5), (1.002, 0.5), 2, 1), ((0.5, 0.998), (0.5, 1.002), 1, 2)] {
+            let shape = GridShape { lines: vec![vec![a, b]], ..Default::default() };
+            assert_eq!(shape_cover_counts(&shape, w, h, 1).unwrap(), [1, 1]);
+        }
     }
 
     #[test]
