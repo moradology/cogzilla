@@ -181,7 +181,7 @@ fn band_permutation_is_not_mistaken_for_identity() {
         bands_1based: vec![1, 3, 2],
     };
     assert!(!super::style_is_full_identity_bands(&perm_style, 3));
-    assert!(!super::band_request_is_full_identity(&perm_req, 3));
+    assert!(!super::style_is_full_identity_bands(&perm_req, 3));
 }
 
 #[test]

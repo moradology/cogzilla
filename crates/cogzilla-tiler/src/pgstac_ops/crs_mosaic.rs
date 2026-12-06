@@ -21,7 +21,7 @@ use crate::error::TilerError;
 use crate::mosaic::loader::headers::MosaicHeaders;
 use crate::mosaic::fold::{
     FirstAccumulator, add_f32_le_bytes_to_fold,
-    band_request_is_full_identity, decode_f64_or_f32_samples, feed_f64_or_widened_f32_to_fold,
+    style_is_full_identity_bands, decode_f64_or_f32_samples, feed_f64_or_widened_f32_to_fold,
     rgba_is_all_opaque, rgba_is_grey, scene_absent_f64,
 };
 use crate::mosaic::render_ops::scene_data_bands_and_dtype;
@@ -224,7 +224,7 @@ where
         };
         let (data_bands, _) = scene_data_bands_and_dtype(&cogs);
         let needs_raw_score = |m: Selection| {
-            p.has_expr && m.accepts_quality_expr() && data_bands >= 1 && !band_request_is_full_identity(&bands, data_bands)
+            p.has_expr && m.accepts_quality_expr() && data_bands >= 1 && !style_is_full_identity_bands(&bands, data_bands)
         };
         if matches!(acc, MosaicAcc::Unstarted) {
             let exact = formula.is_some() && one_grey_band(&bands) && (map_after.is_some() || one_grey);
