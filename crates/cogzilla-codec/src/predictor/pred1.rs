@@ -1,6 +1,8 @@
 //! Predictor 1 (None / raw) integer, sub-byte, and floating-point reconstruction.
 
 use crate::ByteOrder;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use super::simd_ops::decode;
 
 use super::{BandStatAcc, check_val, check_val_f64, finalize_stats, validate_tile_buf};
 use crate::CodecError;
@@ -28,19 +30,13 @@ unsafe fn reconstruct_predictor1_le_avx2(
     let mut min_val = f32::INFINITY;
     let mut max_val = f32::NEG_INFINITY;
 
-    let mut v_min = _mm256_set1_ps(f32::INFINITY);
-    let mut v_max = _mm256_set1_ps(f32::NEG_INFINITY);
-    let mut v_any_valid = _mm256_setzero_ps();
-    let mut v_any_nodata = _mm256_setzero_ps();
-    let v_nan = _mm256_set1_ps(f32::NAN);
-    let has_finite_nd = finite_nodata.is_some();
-    let v_nd = _mm256_set1_ps(finite_nodata.unwrap_or(0.0));
-    let all_ones = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+    // SAFETY: The caller verified AVX2 availability.
+    let mut stats = unsafe { decode::f32_stats_init(finite_nodata) };
 
     while i + 32 <= pixels {
         // SAFETY: `i + 32 <= pixels` and caller guarantees `raw.len() >= pixels * 4`,
         // so 128 readable bytes exist at `raw.as_ptr().add(i * 4)`; `_mm256_loadu_ps` allows unaligned loads.
-        let (mut f0, mut f1, mut f2, mut f3) = unsafe {
+        let (f0, f1, f2, f3) = unsafe {
             let src_ptr = raw.as_ptr().add(i * 4) as *const f32;
             (
                 _mm256_loadu_ps(src_ptr),
@@ -50,62 +46,28 @@ unsafe fn reconstruct_predictor1_le_avx2(
             )
         };
 
-        macro_rules! proc_avx1 {
-            ($fv:expr) => {{
-                let not_nan = _mm256_cmp_ps::<_CMP_ORD_Q>($fv, $fv);
-                let valid = if has_finite_nd {
-                    _mm256_andnot_ps(_mm256_cmp_ps::<_CMP_EQ_OQ>($fv, v_nd), not_nan)
-                } else {
-                    not_nan
-                };
-                v_any_valid = _mm256_or_ps(v_any_valid, valid);
-                v_any_nodata = _mm256_or_ps(v_any_nodata, _mm256_andnot_ps(valid, all_ones));
-                if has_finite_nd {
-                    $fv = _mm256_blendv_ps(v_nan, $fv, valid);
-                }
-                v_min = _mm256_min_ps(v_min, _mm256_blendv_ps(v_min, $fv, valid));
-                v_max = _mm256_max_ps(v_max, _mm256_blendv_ps(v_max, $fv, valid));
-            }};
-        }
-
-        proc_avx1!(f0);
-        proc_avx1!(f1);
-        proc_avx1!(f2);
-        proc_avx1!(f3);
-
         // SAFETY: `i + 32 <= dst.len()` guarantees 32 writable `f32`s at `dst.as_mut_ptr().add(i)`;
         // `_mm256_storeu_ps` allows unaligned stores.
         unsafe {
             let dst_ptr = dst.as_mut_ptr().add(i);
-            _mm256_storeu_ps(dst_ptr, f0);
-            _mm256_storeu_ps(dst_ptr.add(8), f1);
-            _mm256_storeu_ps(dst_ptr.add(16), f2);
-            _mm256_storeu_ps(dst_ptr.add(24), f3);
+            _mm256_storeu_ps(dst_ptr, decode::f32_stats_update(f0, &mut stats));
+            _mm256_storeu_ps(dst_ptr.add(8), decode::f32_stats_update(f1, &mut stats));
+            _mm256_storeu_ps(dst_ptr.add(16), decode::f32_stats_update(f2, &mut stats));
+            _mm256_storeu_ps(dst_ptr.add(24), decode::f32_stats_update(f3, &mut stats));
         }
         i += 32;
     }
 
-    if _mm256_movemask_ps(v_any_valid) != 0 {
-        any_valid = true;
-        let mut mn_arr = [0.0f32; 8];
-        let mut mx_arr = [0.0f32; 8];
-        // SAFETY: `mn_arr` and `mx_arr` are 8-element `f32` stack arrays (32 bytes each).
-        unsafe {
-            _mm256_storeu_ps(mn_arr.as_mut_ptr(), v_min);
-            _mm256_storeu_ps(mx_arr.as_mut_ptr(), v_max);
-        }
-        for k in 0..8 {
-            if mn_arr[k] < min_val {
-                min_val = mn_arr[k];
-            }
-            if mx_arr[k] > max_val {
-                max_val = mx_arr[k];
-            }
-        }
-    }
-    if _mm256_movemask_ps(v_any_nodata) != 0 {
-        any_nodata = true;
-    }
+    // SAFETY: The caller verified AVX2 availability.
+    unsafe {
+        decode::f32_stats_reduce(
+            &stats,
+            &mut any_valid,
+            &mut any_nodata,
+            &mut min_val,
+            &mut max_val,
+        )
+    };
 
     while i < pixels {
         let off = i * 4;
@@ -152,19 +114,8 @@ pub fn reconstruct_predictor1(
             let mut any_nodata = false;
             let mut min_val = f32::INFINITY;
             let mut max_val = f32::NEG_INFINITY;
-            // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsics.
-            let mut v_min = unsafe { vdupq_n_f32(f32::INFINITY) };
-            // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-            let mut v_max = unsafe { vdupq_n_f32(f32::NEG_INFINITY) };
-            // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-            let mut v_any_valid = unsafe { vdupq_n_u32(0) };
-            // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-            let mut v_any_nodata = unsafe { vdupq_n_u32(0) };
-            // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-            let v_nan = unsafe { vdupq_n_f32(f32::NAN) };
-            let has_finite_nd = finite_nodata.is_some();
-            // SAFETY: NEON is mandatory on `aarch64`; pure register splat intrinsic.
-            let v_nd = unsafe { vdupq_n_f32(finite_nodata.unwrap_or(0.0)) };
+            // SAFETY: NEON is mandatory on aarch64.
+            let mut stats = unsafe { decode::f32_stats_init(finite_nodata) };
 
             while i + 16 <= pixels {
                 // SAFETY: `validate_tile_buf` verified `raw.len() >= pixels * 4` and `dst.len() == pixels`.
@@ -172,52 +123,28 @@ pub fn reconstruct_predictor1(
                 // `vld1q_f32`/`vst1q_f32` handle unaligned loads/stores on AArch64.
                 unsafe {
                     let src_ptr = raw.as_ptr().add(i * 4) as *const f32;
-                    let mut f0 = vld1q_f32(src_ptr);
-                    let mut f1 = vld1q_f32(src_ptr.add(4));
-                    let mut f2 = vld1q_f32(src_ptr.add(8));
-                    let mut f3 = vld1q_f32(src_ptr.add(12));
-
-                    macro_rules! proc1 {
-                        ($fv:expr) => {{
-                            let not_nan = vceqq_f32($fv, $fv);
-                            let valid = if has_finite_nd {
-                                vbicq_u32(not_nan, vceqq_f32($fv, v_nd))
-                            } else {
-                                not_nan
-                            };
-                            v_any_valid = vorrq_u32(v_any_valid, valid);
-                            v_any_nodata = vorrq_u32(v_any_nodata, vmvnq_u32(valid));
-                            if has_finite_nd {
-                                $fv = vbslq_f32(valid, $fv, v_nan);
-                            }
-                            v_min = vminnmq_f32(v_min, $fv);
-                            v_max = vmaxnmq_f32(v_max, $fv);
-                        }};
-                    }
-
-                    proc1!(f0);
-                    proc1!(f1);
-                    proc1!(f2);
-                    proc1!(f3);
+                    let f0 = vld1q_f32(src_ptr);
+                    let f1 = vld1q_f32(src_ptr.add(4));
+                    let f2 = vld1q_f32(src_ptr.add(8));
+                    let f3 = vld1q_f32(src_ptr.add(12));
 
                     let dst_ptr = dst.as_mut_ptr().add(i);
-                    vst1q_f32(dst_ptr, f0);
-                    vst1q_f32(dst_ptr.add(4), f1);
-                    vst1q_f32(dst_ptr.add(8), f2);
-                    vst1q_f32(dst_ptr.add(12), f3);
+                    vst1q_f32(dst_ptr, decode::f32_stats_update(f0, &mut stats));
+                    vst1q_f32(dst_ptr.add(4), decode::f32_stats_update(f1, &mut stats));
+                    vst1q_f32(dst_ptr.add(8), decode::f32_stats_update(f2, &mut stats));
+                    vst1q_f32(dst_ptr.add(12), decode::f32_stats_update(f3, &mut stats));
                 }
                 i += 16;
             }
             // SAFETY: NEON is mandatory on `aarch64`; pure horizontal reduction intrinsics.
             unsafe {
-                if vmaxvq_u32(v_any_valid) != 0 {
-                    any_valid = true;
-                    min_val = vminnmvq_f32(v_min);
-                    max_val = vmaxnmvq_f32(v_max);
-                }
-                if vmaxvq_u32(v_any_nodata) != 0 {
-                    any_nodata = true;
-                }
+                decode::f32_stats_reduce(
+                    &stats,
+                    &mut any_valid,
+                    &mut any_nodata,
+                    &mut min_val,
+                    &mut max_val,
+                );
             }
             while i < pixels {
                 let off = i * 4;

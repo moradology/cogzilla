@@ -34,9 +34,18 @@ impl LzwDecoder {
     }
 
     /// Decode a TIFF MSB-first (early-change) LZW stream directly into `out`.
-    /// Returns the number of decoded bytes written.
-    #[inline(never)]
+    /// Returns the number of decoded bytes written, stopping when the destination is full.
     pub fn decode(&mut self, src: &[u8], out: &mut [u8]) -> Result<usize, CodecError> {
+        self.decode_into(src, out, true)
+    }
+
+    #[inline(never)]
+    pub(super) fn decode_into(
+        &mut self,
+        src: &[u8],
+        out: &mut [u8],
+        allow_prefix: bool,
+    ) -> Result<usize, CodecError> {
         let src_len = src.len();
         let src_ptr = src.as_ptr();
         let src_bits = src_len * 8;
@@ -45,6 +54,16 @@ impl LzwDecoder {
         if out_len > u32::MAX as usize {
             return Err(CodecError::Lzw("LZW output buffer exceeds 4 GiB limit"));
         }
+        let excess = |got| {
+            if allow_prefix {
+                Ok(out_len)
+            } else {
+                Err(CodecError::SizeMismatch {
+                    expected: out_len,
+                    got,
+                })
+            }
+        };
         let out_ptr = out.as_mut_ptr();
 
         let mut bit_pos: usize = 0;
@@ -97,7 +116,7 @@ impl LzwDecoder {
                     if out_pos + 8 <= out_len {
                         // SAFETY: `out_pos + 8 <= out_len` guarantees 8 writable bytes at `out_ptr.add(out_pos)`.
                         unsafe {
-                            (out_ptr.add(out_pos) as *mut u64).write_unaligned(entry);
+                            (out_ptr.add(out_pos) as *mut u64).write_unaligned(entry.to_le());
                         }
                     } else {
                         let avail = (out_len - out_pos).min(len);
@@ -111,7 +130,7 @@ impl LzwDecoder {
                             );
                         }
                         if avail < len {
-                            return Ok(out_len);
+                            return excess(out_pos + len);
                         }
                     }
                 } else if out_pos + len <= out_len {
@@ -135,7 +154,7 @@ impl LzwDecoder {
                             avail,
                         );
                     }
-                    return Ok(out_len);
+                    return excess(out_pos + len);
                 }
                 if $insert_table && (next_code as usize) < MAX_TABLE {
                     let prev_len = prev_entry >> 48;
@@ -258,7 +277,7 @@ impl LzwDecoder {
                 if new_len <= 6 {
                     // SAFETY: Main loop guard guarantees `out_pos + 16 <= out_len`, so 8 writable bytes exist at `out_ptr.add(out_pos)`.
                     unsafe {
-                        (out_ptr.add(out_pos) as *mut u64).write_unaligned(new_entry);
+                        (out_ptr.add(out_pos) as *mut u64).write_unaligned(new_entry.to_le());
                     }
                 } else if out_pos + new_len <= out_len {
                     // SAFETY: `prev_out_pos + prev_len <= out_pos` (non-overlapping) and `out_pos + prev_len + 1 <= out_len`.
@@ -284,7 +303,7 @@ impl LzwDecoder {
                             *out_ptr.add(out_pos + prev_len as usize) = first;
                         }
                     }
-                    return Ok(out_len);
+                    return excess(out_pos + new_len);
                 }
 
                 if (next_code as usize) < MAX_TABLE {
@@ -307,7 +326,7 @@ impl LzwDecoder {
         }
 
         // Tail loop (last <= 8 input bytes or last <= 16 output bytes)
-        while bit_pos + (code_bits as usize) <= src_bits && out_pos < out_len {
+        while bit_pos + (code_bits as usize) <= src_bits && (!allow_prefix || out_pos < out_len) {
             // SAFETY: `src_ptr` is valid for `src_len` bytes and `code_bits` is in `9..=12`.
             let Some(code) = (unsafe { read_code_slow(src_ptr, src_len, &mut bit_pos, code_bits) })
             else {
@@ -323,22 +342,16 @@ impl LzwDecoder {
                 prev_code = CLEAR_CODE;
                 continue;
             }
-            if prev_code == CLEAR_CODE {
-                if code >= 256 {
-                    return Err(CodecError::Lzw("first code after CLEAR must be literal"));
-                }
-                // SAFETY: Tail loop guard guarantees `out_pos < out_len`.
-                unsafe { *out_ptr.add(out_pos) = code as u8 };
-                prev_out_pos = out_pos;
-                prev_entry = (1u64 << 48) | (code as u64);
-                prev_code = code;
-                out_pos += 1;
-                continue;
+            if prev_code == CLEAR_CODE && code >= 256 {
+                return Err(CodecError::Lzw("first code after CLEAR must be literal"));
             }
             if code < 256 {
-                // SAFETY: Tail loop guard guarantees `out_pos < out_len`.
+                if out_pos == out_len {
+                    return excess(out_len + 1);
+                }
+                // SAFETY: Checked above that `out_pos < out_len`.
                 unsafe { *out_ptr.add(out_pos) = code as u8 };
-                if (next_code as usize) < MAX_TABLE {
+                if prev_code != CLEAR_CODE && (next_code as usize) < MAX_TABLE {
                     let prev_len = prev_entry >> 48;
                     let new_entry = if prev_len < 6 {
                         (prev_entry + (1u64 << 48)) | ((code as u64) << (prev_len * 8))
@@ -379,8 +392,7 @@ impl LzwDecoder {
                     }
                 }
                 if avail < len {
-                    out_pos += avail;
-                    break;
+                    return excess(out_pos + len);
                 }
                 if (next_code as usize) < MAX_TABLE {
                     let prev_len = prev_entry >> 48;
@@ -421,8 +433,7 @@ impl LzwDecoder {
                     }
                 }
                 if avail < new_len {
-                    out_pos += avail;
-                    break;
+                    return excess(out_pos + new_len);
                 }
                 let new_entry = if prev_len < 6 {
                     (prev_entry + (1u64 << 48)) | ((first as u64) << (prev_len * 8))
@@ -482,6 +493,44 @@ mod tests {
         // Pad with 16 trailing bytes so `(bit_pos >> 3) + 8 <= src_len` holds in the 12-bit batch loop.
         out.extend_from_slice(&[0u8; 16]);
         out
+    }
+
+    #[test]
+    fn full_output_allows_control_codes_and_counts_a_dictionary_phrase() {
+        let stream =
+            |codes: &[u16]| pack_lzw_codes(&codes.iter().map(|&c| (c, 9)).collect::<Vec<_>>());
+        let mut dec = LzwDecoder::new();
+        let mut out = [0; 1];
+        assert_eq!(
+            dec.decode_into(&stream(&[65, CLEAR_CODE, EOI_CODE]), &mut out, false)
+                .unwrap(),
+            1
+        );
+        assert!(matches!(
+            dec.decode_into(&stream(&[65, FIRST_CODE, EOI_CODE]), &mut out, false),
+            Err(CodecError::SizeMismatch {
+                expected: 1,
+                got: 3
+            })
+        ));
+    }
+
+    #[test]
+    fn packed_literal_store_has_stream_byte_order() {
+        let codes: Vec<_> = [CLEAR_CODE]
+            .into_iter()
+            .chain(65..=80)
+            .chain([EOI_CODE])
+            .map(|code| (code, 9))
+            .collect();
+        let mut dst = [0; 16];
+        assert_eq!(
+            LzwDecoder::new()
+                .decode(&pack_lzw_codes(&codes), &mut dst)
+                .unwrap(),
+            16
+        );
+        assert_eq!(&dst, b"ABCDEFGHIJKLMNOP");
     }
 
     #[test]
@@ -553,6 +602,8 @@ mod tests {
             let mut out = vec![0xCDu8; prefix_len + extra];
             let got = dec.decode(&stream, &mut out).unwrap();
             assert_eq!(got, prefix_len + extra);
+            assert!(matches!(dec.decode_into(&stream, &mut out, false),
+                Err(CodecError::SizeMismatch { expected, got }) if expected == out.len() && got > expected));
         }
     }
 
@@ -857,7 +908,7 @@ mod tests {
         let mut dec = LzwDecoder::new();
         // Exact buffer size
         let mut out_exact = vec![0xABu8; expected.len()];
-        let got_exact = dec.decode(&stream, &mut out_exact).unwrap();
+        let got_exact = dec.decode_into(&stream, &mut out_exact, false).unwrap();
         assert_eq!(got_exact, expected.len());
         assert_eq!(out_exact, expected);
 

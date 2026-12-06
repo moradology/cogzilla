@@ -990,9 +990,9 @@ fn reconstruct_complex_int_impl<
     horizontal_diff: bool,
     new_slab: impl Fn(usize) -> S,
     empty_stat: BandStatAcc<F>,
-    read_comp: impl Fn(usize) -> T,
+    read_word: impl Fn(usize) -> T,
     wrapping_add: impl Fn(T, T) -> T,
-    check: impl Fn(T, T, &mut BandStatAcc<F>) -> (F, F),
+    check: impl Fn(T, &mut BandStatAcc<F>) -> (F, F),
     into_band: impl Fn(S, S) -> BandData,
     finalize: impl Fn(BandStatAcc<F>) -> crate::slab::BlockStats,
 ) -> Result<Vec<DecodedBand>, CodecError> {
@@ -1002,21 +1002,20 @@ fn reconstruct_complex_int_impl<
         bands_in_tile,
         ..
     } = tile;
-    let (pixels, _, _) =
-        validate_tile_buf(raw_len, tile_w, tile_h, bands_in_tile, bytes_per_complex)?;
+    let pixel_bytes =
+        bands_in_tile
+            .checked_mul(bytes_per_complex)
+            .ok_or(CodecError::SizeMismatch {
+                expected: usize::MAX,
+                got: raw_len,
+            })?;
+    let (pixels, _, _) = validate_tile_buf(raw_len, tile_w, tile_h, 1, pixel_bytes)?;
     let w = tile_w as usize;
     let h = tile_h as usize;
-    let comp_stride = 2usize
-        .checked_mul(bands_in_tile)
-        .ok_or(CodecError::SizeMismatch {
-            expected: usize::MAX,
-            got: raw_len,
-        })?;
-
     let mut re_slabs: Vec<S> = (0..bands_in_tile).map(|_| new_slab(pixels)).collect();
     let mut im_slabs: Vec<S> = (0..bands_in_tile).map(|_| new_slab(pixels)).collect();
     let mut stats = vec![empty_stat; bands_in_tile];
-    let mut acc = vec![T::default(); comp_stride];
+    let mut acc = vec![T::default(); bands_in_tile];
 
     for y in 0..h {
         if horizontal_diff {
@@ -1025,19 +1024,12 @@ fn reconstruct_complex_int_impl<
         let row_off = y * w;
         for x in 0..w {
             for b in 0..bands_in_tile {
-                let c_re = b * 2;
-                let c_im = c_re + 1;
-                let idx_re = (row_off + x) * comp_stride + c_re;
-                let d_re = read_comp(idx_re);
-                let d_im = read_comp(idx_re + 1);
-                let (re_i, im_i) = if horizontal_diff {
-                    acc[c_re] = wrapping_add(acc[c_re], d_re);
-                    acc[c_im] = wrapping_add(acc[c_im], d_im);
-                    (acc[c_re], acc[c_im])
-                } else {
-                    (d_re, d_im)
-                };
-                let (re_v, im_v) = check(re_i, im_i, &mut stats[b]);
+                let mut word = read_word((row_off + x) * bands_in_tile + b);
+                if horizontal_diff {
+                    word = wrapping_add(acc[b], word);
+                    acc[b] = word;
+                }
+                let (re_v, im_v) = check(word, &mut stats[b]);
                 re_slabs[b][row_off + x] = re_v;
                 im_slabs[b][row_off + x] = im_v;
             }
@@ -1058,8 +1050,8 @@ fn reconstruct_complex_int_impl<
 }
 
 /// Reconstruct complex signed integer tiles (`CInt16` when `!is_i32` -> `ComplexF32`,
-/// `CInt32` when `is_i32` -> `ComplexF64`) across Predictor 1 (`None`) and component-strided
-/// Predictor 2 (`HorizontalInt`, stride `2 * bands_in_tile`).
+/// `CInt32` when `is_i32` -> `ComplexF64`) across Predictor 1 (`None`) and packed-word
+/// Predictor 2 (`HorizontalInt`, stride `bands_in_tile`).
 pub fn reconstruct_complex_int(
     raw: &[u8],
     tile: super::ReconstructTileSpec,
@@ -1070,7 +1062,7 @@ pub fn reconstruct_complex_int(
     let bo = tile.byte_order;
     if !is_i32 {
         let nd = nodata_f64.filter(|v| !v.is_nan()).map(|v| v as f32);
-        let (chunks, _) = raw.as_chunks::<2>();
+        let (chunks, _) = raw.as_chunks::<4>();
         reconstruct_complex_int_impl(
             raw.len(),
             tile,
@@ -1078,15 +1070,12 @@ pub fn reconstruct_complex_int(
             horizontal_diff,
             AlignedF32Slab::new_uninit,
             BandStatAcc::<f32>::EMPTY,
-            |idx| match bo {
-                ByteOrder::Little => i16::from_le_bytes(chunks[idx]),
-                ByteOrder::Big => i16::from_be_bytes(chunks[idx]),
-            },
-            i16::wrapping_add,
-            |re, im, s| {
+            |idx| u32::from_le_bytes(super::complex_le_bytes(chunks[idx], bo, horizontal_diff)),
+            u32::wrapping_add,
+            |word, s| {
                 check_complex_f32(
-                    re as f32,
-                    im as f32,
+                    f32::from(word as i16),
+                    f32::from((word >> 16) as i16),
                     nd,
                     &mut s.any_valid,
                     &mut s.any_nodata,
@@ -1099,7 +1088,7 @@ pub fn reconstruct_complex_int(
         )
     } else {
         let nd = nodata_f64.filter(|v| !v.is_nan());
-        let (chunks, _) = raw.as_chunks::<4>();
+        let (chunks, _) = raw.as_chunks::<8>();
         reconstruct_complex_int_impl(
             raw.len(),
             tile,
@@ -1107,15 +1096,12 @@ pub fn reconstruct_complex_int(
             horizontal_diff,
             |n| vec![0.0f64; n],
             BandStatAcc::<f64>::EMPTY,
-            |idx| match bo {
-                ByteOrder::Little => i32::from_le_bytes(chunks[idx]),
-                ByteOrder::Big => i32::from_be_bytes(chunks[idx]),
-            },
-            i32::wrapping_add,
-            |re, im, s| {
+            |idx| u64::from_le_bytes(super::complex_le_bytes(chunks[idx], bo, horizontal_diff)),
+            u64::wrapping_add,
+            |word, s| {
                 check_complex_f64(
-                    f64::from(re),
-                    f64::from(im),
+                    f64::from(word as i32),
+                    f64::from((word >> 32) as i32),
                     nd,
                     &mut s.any_valid,
                     &mut s.any_nodata,
@@ -2322,26 +2308,18 @@ mod tests {
         for bo in [ByteOrder::Little, ByteOrder::Big] {
             for horiz in [false, true] {
                 let mut raw = Vec::new();
-                for y in 0..2 {
-                    let mut prev = (0i16, 0i16);
-                    for x in 0..2 {
-                        let (r, i) = pairs_16[y * 2 + x];
-                        let (dr, di) = if horiz {
-                            (r.wrapping_sub(prev.0), i.wrapping_sub(prev.1))
-                        } else {
-                            (r, i)
-                        };
-                        prev = (r, i);
-                        match bo {
-                            ByteOrder::Little => {
-                                raw.extend_from_slice(&dr.to_le_bytes());
-                                raw.extend_from_slice(&di.to_le_bytes());
-                            }
-                            ByteOrder::Big => {
-                                raw.extend_from_slice(&dr.to_be_bytes());
-                                raw.extend_from_slice(&di.to_be_bytes());
-                            }
-                        }
+                for row in pairs_16.chunks_exact(2) {
+                    let mut prev = 0;
+                    for &(r, i) in row {
+                        let word = (u32::from(i as u16) << 16) | u32::from(r as u16);
+                        let diff = word.wrapping_sub(prev);
+                        prev = word;
+                        raw.extend(match (bo, horiz) {
+                            (ByteOrder::Little, true) => diff.to_le_bytes(),
+                            (ByteOrder::Big, true) => diff.to_be_bytes(),
+                            (ByteOrder::Little, false) => word.to_le_bytes(),
+                            (ByteOrder::Big, false) => word.rotate_left(16).to_be_bytes(),
+                        });
                     }
                 }
                 let spec = ReconstructTileSpec {
@@ -2371,24 +2349,16 @@ mod tests {
         ];
         for bo in [ByteOrder::Little, ByteOrder::Big] {
             let mut raw = Vec::new();
-            let mut prev = [(0i32, 0i32); 2];
-            for x in 0..2 {
-                for b in 0..2 {
-                    let (r, i) = pairs_32[x * 2 + b];
-                    let dr = r.wrapping_sub(prev[b].0);
-                    let di = i.wrapping_sub(prev[b].1);
-                    prev[b] = (r, i);
-                    match bo {
-                        ByteOrder::Little => {
-                            raw.extend_from_slice(&dr.to_le_bytes());
-                            raw.extend_from_slice(&di.to_le_bytes());
-                        }
-                        ByteOrder::Big => {
-                            raw.extend_from_slice(&dr.to_be_bytes());
-                            raw.extend_from_slice(&di.to_be_bytes());
-                        }
-                    }
-                }
+            let mut prev = [0; 2];
+            for (idx, &(r, i)) in pairs_32.iter().enumerate() {
+                let word = (u64::from(i as u32) << 32) | u64::from(r as u32);
+                let band = idx % 2;
+                let diff = word.wrapping_sub(prev[band]);
+                prev[band] = word;
+                raw.extend(match bo {
+                    ByteOrder::Little => diff.to_le_bytes(),
+                    ByteOrder::Big => diff.to_be_bytes(),
+                });
             }
             let spec = ReconstructTileSpec {
                 tile_w: 2,

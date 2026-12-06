@@ -5,12 +5,19 @@ use bytemuck::{Pod, Zeroable};
 use crate::colormap::GpuPixelOutput;
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::wgpu_util::{
-    IdleShrinkTracker, OutputPair, ShrinkableBuffer, UnmapGuard, create_buffer_checked,
-    create_compute_pipeline, with_error_scopes,
+    BufSpec, IdleShrinkTracker, OutputPair, ShrinkableBuffer, UnmapGuard, create_buf,
+    create_buffer_checked, create_compute_pipeline, create_uniform_buf, encode_compute_pass,
 };
 
 const MAX_RETAINED_SCENE_BYTES: usize = 512 * 512 * 4 * 4;
 const MAX_RETAINED_OUT_WORDS: usize = 512 * 512;
+const SCENE_BUF_SPEC: BufSpec = BufSpec {
+    label: "cogzilla-mosaic-scenes",
+    elem_bytes: 1,
+    min_bytes: 256,
+    usage: wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST),
+    max_retained: MAX_RETAINED_SCENE_BYTES,
+};
 
 pub use cogzilla_raster::GpuPixelSelection;
 
@@ -282,27 +289,19 @@ impl GpuMosaicCompositor {
         let medoid_bands_pipeline =
             mk_pipe("cogzilla-mosaic-medoid-bands", "mosaic_select_medoid_bands");
 
-        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-mosaic-params"),
-            size: std::mem::size_of::<MosaicParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-mosaic-lut"),
-            size: (256 * std::mem::size_of::<u32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let params_buf = create_uniform_buf::<MosaicParams>(&device, "cogzilla-mosaic-params");
+        let lut_buf = create_buf(
+            &device,
+            "cogzilla-mosaic-lut",
+            (256 * std::mem::size_of::<u32>()) as u64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
 
         let out = ShrinkableBuffer::new(
             OutputPair::new_unchecked(&device, MAX_RETAINED_OUT_WORDS, Self::OUT_LABELS),
             MAX_RETAINED_OUT_WORDS,
         );
-        let scene_buf = ShrinkableBuffer::new(
-            Self::alloc_scene_buf(&device, MAX_RETAINED_SCENE_BYTES),
-            MAX_RETAINED_SCENE_BYTES,
-        );
+        let scene_buf = SCENE_BUF_SPEC.new_shrinkable(&device);
         let limits = device.limits();
         let min_storage_align = limits.min_storage_buffer_offset_alignment.max(256) as u64;
         let max_scene_bytes = (limits.max_storage_buffer_binding_size as u64)
@@ -330,15 +329,6 @@ impl GpuMosaicCompositor {
         }
     }
 
-    fn alloc_scene_buf(device: &wgpu::Device, bytes: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-mosaic-scenes"),
-            size: bytes.max(256) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
     const OUT_LABELS: (&'static str, &'static str) =
         ("cogzilla-mosaic-out", "cogzilla-mosaic-staging");
 
@@ -346,9 +336,7 @@ impl GpuMosaicCompositor {
         if bytes > MAX_RETAINED_SCENE_BYTES {
             self.used_oversized_this_job = true;
         }
-        let device = &self.device;
-        self.scene_buf
-            .grow_to(bytes, |cap| with_error_scopes(device, || Self::alloc_scene_buf(device, cap)))
+        SCENE_BUF_SPEC.grow_exact(&self.device, &mut self.scene_buf, bytes)
     }
 
     fn ensure_out_cap(&mut self, words: usize) -> Result<(), GpuError> {
@@ -588,10 +576,8 @@ impl GpuMosaicCompositor {
         {
             return;
         }
+        SCENE_BUF_SPEC.shrink(&self.device, &mut self.scene_buf);
         let device = &self.device;
-        self.scene_buf.shrink_to(MAX_RETAINED_SCENE_BYTES, |cap| {
-            with_error_scopes(device, || Self::alloc_scene_buf(device, cap))
-        });
         out.shrink_to(MAX_RETAINED_OUT_WORDS, |cap| {
             OutputPair::new_checked(device, cap, Self::OUT_LABELS)
         });
@@ -999,23 +985,6 @@ impl GpuMosaicCompositor {
         }
     }
 
-    fn encode_pass(
-        encoder: &mut wgpu::CommandEncoder,
-        label: &str,
-        pipeline: &wgpu::ComputePipeline,
-        bind_group: &wgpu::BindGroup,
-        wg_x: u32,
-        wg_y: u32,
-    ) {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(label),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.dispatch_workgroups(wg_x, wg_y, 1);
-    }
-
     fn run_styled_binding(
         &self,
         scene_binding: wgpu::BufferBinding<'_>,
@@ -1106,13 +1075,12 @@ impl GpuMosaicCompositor {
         let pair = out.get_mut();
         for (b, binding) in bindings.iter().enumerate() {
             let bind_group = self.make_bind_group(binding.clone(), &pair.output);
-            Self::encode_pass(
+            encode_compute_pass(
                 &mut encoder,
                 "cogzilla-mosaic-band-pass",
                 &self.f32_pipeline,
                 &bind_group,
-                wg_x,
-                wg_y,
+                (wg_x, wg_y, 1),
             );
             encoder.copy_buffer_to_buffer(
                 &pair.output,
@@ -1147,13 +1115,12 @@ impl GpuMosaicCompositor {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("cogzilla-mosaic-jpeg-enc"),
             });
-        Self::encode_pass(
+        encode_compute_pass(
             &mut encoder,
             "cogzilla-mosaic-jpeg-pass",
             pipeline,
             &bind_group,
-            width.div_ceil(16),
-            height.div_ceil(16),
+            (width.div_ceil(16), height.div_ceil(16), 1),
         );
         let jpeg_ticket = jpeg.record_encode_rgba8_from_buffer(
             &mut encoder,
@@ -1184,13 +1151,12 @@ impl GpuMosaicCompositor {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("cogzilla-mosaic-enc"),
             });
-        Self::encode_pass(
+        encode_compute_pass(
             &mut encoder,
             "cogzilla-mosaic-pass",
             pipeline,
             &bind_group,
-            wg_x,
-            wg_y,
+            (wg_x, wg_y, 1),
         );
         encoder.copy_buffer_to_buffer(&pair.output, 0, &pair.staging, 0, out_bytes as u64);
         self.queue.submit(Some(encoder.finish()));
