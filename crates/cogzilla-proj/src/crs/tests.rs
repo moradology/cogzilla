@@ -942,15 +942,11 @@ fn geostationary_full_disk_bounds_and_coord_plan_limb_behavior() {
     assert_eq!((hw, he), (-180.0, 180.0));
     assert!(hs < -80.0 && hn > 80.0);
 
-    // Horizon-straddling tile at z=9 near limb (~0E, 0N is ~75E from -75W -> near limb at ~6.3E)
-    // z=9, x=265 (lon ~ +6.3..+7.0), y=255 (lat ~ 0..+0.7): straddles GOES-16 limb!
+    // The equatorial limb is at 6.2995°E. Tile 265 starts at 6.328125°E, entirely in space.
+    let far_side = TileCoord { z: 9, x: 265, y: 255 };
+    assert!(CoordPlan::<256>::build(&crs, &c2p, None, 5424, 5424, far_side).is_none());
     let limb_plan = CoordPlan::<256>::build(
-        &crs,
-        &c2p,
-        None,
-        5424,
-        5424,
-        TileCoord { z: 9, x: 265, y: 255 },
+        &crs, &c2p, None, 5424, 5424, TileCoord { x: 264, ..far_side },
     )
     .expect("limb-straddling tile must produce Exact2D plan");
     match limb_plan {
@@ -1099,6 +1095,105 @@ fn transform_point_roundtrips_and_handles_invalid_inputs() {
 
     // Out-of-domain point (>75° from UTM zone 10N central meridian -123°) -> None
     assert_eq!(wgs84.transform_point(&utm10, 100.0, 0.0), None);
+}
+
+#[test]
+fn geostationary_limb_and_clipped_disk() {
+    for (sweep, x45, y45) in [
+        (SweepAxis::Y, 3_857_345.611693, 3_822_369.550607),
+        (SweepAxis::X, 3_835_277.720691, 3_844_512.107649),
+    ] {
+        let geos = CrsModel::Geostationary(Geostationary::new(
+            Ellipsoid::WGS84, 35_785_831.0, 0.0, sweep, 0.0, 0.0,
+        ));
+        let disk = geos.wgs84_bounds_of_bbox([-6e6, -6e6, 6e6, 6e6]).unwrap();
+        let raster = Affine2D { a: 1e6, b: 0.0, c: -6e6, d: 0.0, e: -1e6, f: 6e6 };
+        assert_eq!(geos.wgs84_bounds(&raster, None, 12, 12), disk);
+        for (actual, expected) in disk.into_iter().zip([-81.29948, -81.32820, 81.29948, 81.32820]) {
+            assert!((actual - expected).abs() < 1e-5, "{disk:?}");
+        }
+        // Vertical and horizontal edges through the same off-axis tangent point.
+        let east = geos.wgs84_bounds_of_bbox([x45, 0.0, 6e6, 6e6]).unwrap();
+        let north = geos.wgs84_bounds_of_bbox([0.0, y45, 6e6, 6e6]).unwrap();
+        assert!((east[3] - 44.440596).abs() < 1e-5, "{east:?}");
+        assert!((north[2] - 77.788470).abs() < 1e-5, "{north:?}");
+    }
+}
+
+#[test]
+fn geostationary_forward_rejects_far_side_of_limb() {
+    let geos = CrsModel::Geostationary(Geostationary::new(
+        Ellipsoid::WGS84, 35_785_831.0, 0.0, SweepAxis::Y, 0.0, 0.0,
+    ));
+    assert!(CrsModel::Geographic.transform_point(&geos, 81.4, 0.0).is_none());
+    assert!(CrsModel::Geographic.transform_point(&geos, 81.2, 0.0).is_some());
+}
+
+#[test]
+fn polar_bbox_preserves_projected_edge_northings() {
+    for code in [3413, 3031] {
+        let polar = CrsModel::from_epsg(code).unwrap();
+        let bbox = polar.transform_bbox(&CrsModel::Epsg3857, [-1000.0, -1000.0, 1000.0, 1000.0]).unwrap();
+        let (_, y) = polar.transform_point(&CrsModel::Epsg3857, 1000.0, 0.0).unwrap();
+        assert!(bbox[1] <= y && y <= bbox[3], "EPSG:{code} {y} outside {bbox:?}");
+    }
+}
+
+#[test]
+fn mollweide_bbox_crosses_offset_cut_at_widest_parallel() {
+    let moll = CrsModel::Mollweide(Mollweide::new(Ellipsoid::WGS84, -30.0, 0.0, 0.0));
+    let bbox = CrsModel::Geographic.transform_bbox(&moll, [100.0, -10.0, 180.0, 10.0]).unwrap();
+    assert!((bbox[0] + 18_040_095.696).abs() < 0.001, "{bbox:?}");
+    assert!((bbox[2] - 18_040_095.696).abs() < 0.001, "{bbox:?}");
+}
+
+#[test]
+fn sinusoidal_bbox_intersects_both_lobe_edges() {
+    let sinu = CrsModel::Sinusoidal(Sinusoidal::new(Ellipsoid::sphere(6_371_000.0), 0.0, 0.0, 0.0));
+    let bbox = sinu.wgs84_bounds_of_bbox([-21e6, 1e6, 21e6, 2e6]).unwrap();
+    assert!((bbox[0] + 180.0).abs() < 1e-12 && (bbox[2] - 180.0).abs() < 1e-12, "{bbox:?}");
+    let shifted = CrsModel::Sinusoidal(Sinusoidal::new(Ellipsoid::sphere(6_371_000.0), 75.0, 0.0, 0.0));
+    let bbox = shifted.wgs84_bounds_of_bbox([-1e9, 1e6, 1e9, 2e6]).unwrap();
+    assert_eq!((bbox[0], bbox[2]), (-180.0, 180.0));
+    // The tallest latitude in this strip lies on its western edge at cos(phi) = x/(pi R).
+    let bbox = sinu.wgs84_bounds_of_bbox([19.5e6, 1e6, 21e6, 3e6]).unwrap();
+    let expected = (19.5e6 / (std::f64::consts::PI * 6_371_000.0)).acos().to_degrees();
+    assert!((bbox[3] - expected).abs() < 1e-8, "{bbox:?}");
+}
+
+#[test]
+fn bbox_encloses_rotated_target_poles() {
+    let rotated = CrsModel::RotatedPole(RotatedPole::new(40.0, 15.0, 0.0));
+    for (bounds, i, pole) in [
+        ([5.0, 30.0, 25.0, 50.0], 3, 90.0),
+        ([-175.0, -50.0, -155.0, -30.0], 1, -90.0),
+    ] {
+        let bbox = CrsModel::Geographic.transform_bbox(&rotated, bounds).unwrap();
+        assert_eq!((bbox[0], bbox[i], bbox[2]), (-180.0, pole, 180.0));
+    }
+}
+
+#[test]
+fn shifted_global_grid_wraps_to_native_column() {
+    let geo = CrsModel::Geographic;
+    let raster = Affine2D { a: 1.0, b: 0.0, c: -20.0, d: 0.0, e: -1.0, f: 90.0 };
+    let grid = geo.lon_domain(&raster, 360);
+    for lon in [-99.5, -819.5, 980.5] {
+        let x = grid.wrap_lon_into_domain(lon);
+        assert_eq!(x, 260.5);
+        assert_eq!(raster.invert().unwrap().forward(x, 45.0).0.floor(), 280.0);
+    }
+    assert_eq!(geo.wgs84_bounds(&raster, None, 360, 180), [-180.0, -90.0, 180.0, 90.0]);
+}
+
+#[test]
+fn checked_world_mercator_agrees_across_units() {
+    let world = CrsModel::from_epsg(3395).unwrap();
+    for (dst, unit) in [(world.clone(), 1.0), (world.with_linear_unit(1000.0), 1000.0)] {
+        let (_, y) = CrsModel::Geographic.transform_point(&dst, 0.0, 88.0).unwrap();
+        assert!((y * unit - 25_776_731.364).abs() < 0.001);
+        assert!(CrsModel::Geographic.transform_point(&dst, 0.0, 90.0).is_none());
+    }
 }
 
 #[test]
