@@ -3,8 +3,6 @@
 use crate::color_formula::ColorFormula;
 use crate::colormap::{ColormapLut, ColormapName, CustomColormap};
 
-use super::safe_rescale_denom;
-
 /// A value as a byte, by rio-tiler's `linear_rescale` step for step and in its double
 /// precision: clip to the range, take the share of it, scale to 255, drop the fraction.
 /// Done in another order or in single precision, a value on a boundary lands a level off.
@@ -19,7 +17,10 @@ use super::safe_rescale_denom;
 #[inline(always)]
 pub fn rescale_byte(v: f32, min: f32, max: f32) -> u8 {
     let (v, min, max) = (f64::from(v), f64::from(min), f64::from(max));
-    let span = if (max - min).abs() < 1e-12 { 1e-12 } else { max - min };
+    if min == max {
+        return 0;
+    }
+    let span = max - min;
     // Either way, what is not a number lands on `min` and so on 0.
     let within = if min <= max { v.max(min).min(max) } else { v.min(min).max(max) };
     ((within - min) / span * 255.0) as u8
@@ -42,7 +43,6 @@ enum ColorizerMode<'a> {
     NamedWithFormula(Box<[[u8; 4]; 256]>),
     Custom {
         cmap: &'a CustomColormap,
-        inv_range: f32,
         formula: Option<&'a ColorFormula>,
     },
 }
@@ -75,7 +75,6 @@ impl<'a> ScalarColorizer<'a> {
         let mode = if let Some(cmap) = custom {
             ColorizerMode::Custom {
                 cmap,
-                inv_range: 255.0 / safe_rescale_denom(rmin, rmax),
                 formula: color_formula,
             }
         } else {
@@ -112,10 +111,9 @@ impl<'a> ScalarColorizer<'a> {
             }
             ColorizerMode::Custom {
                 cmap,
-                inv_range,
                 formula,
             } => {
-                let mut px = cmap.lookup(val, self.rmin, *inv_range);
+                let mut px = cmap.lookup_range(val, self.rmin, self.rmax);
                 if px[3] != 0
                     && let Some(cf) = formula
                 {
@@ -168,14 +166,12 @@ impl<'a> ScalarColorizer<'a> {
             }
             ColorizerMode::Custom {
                 cmap,
-                inv_range,
                 formula,
             } => {
                 let rmin = self.rmin;
-                let inv = *inv_range;
                 for (px, &val) in active.chunks_exact_mut(4).zip(plane) {
                     if val.is_finite() {
-                        px.copy_from_slice(&cmap.lookup(val, rmin, inv));
+                        px.copy_from_slice(&cmap.lookup_range(val, rmin, self.rmax));
                     } else {
                         px.copy_from_slice(&[0; 4]);
                     }
@@ -210,6 +206,19 @@ pub fn colorize_f32_plane_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_stretches_and_discrete_endpoint_use_the_full_byte_range() {
+        let s = 2.0_f32.powi(-42);
+        assert_eq!(rescale_byte(s, 0.0, s), 255);
+        assert_eq!(rescale_byte(0.0, s, 0.0), 255);
+        let map = CustomColormap::from_json_str(r##"{"255":"#f00"}"##, true).unwrap();
+        let color = ScalarColorizer::new((0.0, 7.0), ColormapName::Grayscale, Some(&map), None);
+        assert_eq!(color.rgba(7.0), [255, 0, 0, 255]);
+        let mut buf = [0; 4];
+        color.colorize_into(&mut buf, &[7.0]);
+        assert_eq!(buf, color.rgba(7.0));
+    }
 
     #[test]
     fn non_finite_transparency_and_degenerate_or_inverted_rescale() {

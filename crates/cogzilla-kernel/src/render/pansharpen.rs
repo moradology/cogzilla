@@ -6,7 +6,8 @@
 
 pub use cogzilla_raster::{PansharpenMethod, PansharpenParams};
 
-/// Evaluate a single pansharpened pixel `[R_out, G_out, B_out]`.
+/// Evaluate a single pansharpened pixel `[R_out, G_out, B_out]`. HPM requires
+/// neighborhood data and returns NaNs here. Use [`pansharpen_hpm_strip`] for HPM.
 #[inline(always)]
 pub fn pansharpen_pixel(
     r: f32,
@@ -32,18 +33,23 @@ pub fn pansharpen_pixel(
     };
 
     let [w0, w1, w2, w3] = params.weights;
-    let pseudo_pan = w0 * r + w1 * g + w2 * b + w3 * nir_val;
 
     match params.method {
-        PansharpenMethod::Brovey | PansharpenMethod::Weighted | PansharpenMethod::Hpm => {
-            if pseudo_pan <= 1e-6 {
+        PansharpenMethod::Brovey | PansharpenMethod::Weighted => {
+            let pseudo_pan = f64::from(w0) * f64::from(r)
+                + f64::from(w1) * f64::from(g)
+                + f64::from(w2) * f64::from(b)
+                + f64::from(w3) * f64::from(nir_val);
+            if pseudo_pan <= 0.0 {
                 [r.max(0.0), g.max(0.0), b.max(0.0)]
             } else {
-                let gain = pan / pseudo_pan;
-                [r * gain, g * gain, b * gain]
+                let gain = f64::from(pan) / pseudo_pan;
+                [r, g, b].map(|v| (f64::from(v) * gain) as f32)
             }
         }
+        PansharpenMethod::Hpm => [f32::NAN; 3],
         PansharpenMethod::Ihs => {
+            let pseudo_pan = w0 * r + w1 * g + w2 * b + w3 * nir_val;
             let delta = pan - pseudo_pan;
             if r >= 0.0 && g >= 0.0 && b >= 0.0 && pan >= 0.0 {
                 [(r + delta).max(0.0), (g + delta).max(0.0), (b + delta).max(0.0)]
@@ -291,6 +297,19 @@ mod tests {
         } else {
             10.0 * (f64::from(peak) * f64::from(peak) / mse).log10()
         }
+    }
+
+    #[test]
+    fn pointwise_gain_handles_dim_brovey_and_requires_a_neighborhood_for_hpm() {
+        let brovey =
+            PansharpenParams::from_weights(PansharpenMethod::Brovey, Some(&[0.25, 0.5, 0.25]), false).unwrap();
+        let s = 2.0_f32.powi(-22);
+        assert_eq!(pansharpen_pixel(s, s, s, None, 2.0 * s, &brovey), [2.0 * s; 3]);
+        let hpm = PansharpenParams::from_weights(PansharpenMethod::Hpm, None, false).unwrap();
+        assert!(pansharpen_pixel(1.0, 1.0, 1.0, None, 2.0, &hpm).into_iter().all(f32::is_nan));
+        let [mut r, mut g, mut b] = [[0.0]; 3];
+        pansharpen_hpm_strip([&[1.0]; 3], None, &[2.0; 9], (1, 1, 1), &hpm, [&mut r, &mut g, &mut b]);
+        assert_eq!([r, g, b], [[1.0]; 3]);
     }
 
     #[test]

@@ -268,36 +268,48 @@ impl CustomColormap {
         }
     }
 
-    /// Map a finite pixel value `v` to `[r, g, b, a]`.
+    /// Map a finite pixel using a supplied reciprocal scale (`255 / span`).
+    /// With explicit range endpoints, [`Self::lookup_range`] retains their full precision.
     #[inline(always)]
     pub fn lookup(&self, v: f32, rescale_min: f32, inv_range: f32) -> [u8; 4] {
+        self.lookup_scaled(v, || {
+            // Callers with only a rounded reciprocal can still recognize the upper endpoint
+            // by applying the same rounding to the candidate span.
+            if v != rescale_min && 255.0 / (v - rescale_min) == inv_range {
+                255.0
+            } else {
+                (f64::from(v) - f64::from(rescale_min)) * f64::from(inv_range)
+            }
+        })
+    }
+
+    /// Map a finite pixel using the original endpoints of its rescale interval.
+    pub fn lookup_range(&self, v: f32, min: f32, max: f32) -> [u8; 4] {
+        self.lookup_scaled(v, || {
+            if min == max {
+                return 0.0;
+            }
+            (f64::from(v) - f64::from(min)) / (f64::from(max) - f64::from(min)) * 255.0
+        })
+    }
+
+    fn lookup_scaled(&self, v: f32, scaled: impl FnOnce() -> f64) -> [u8; 4] {
+        let direct = self.uses_direct_lookup();
+        let x = if direct { f64::from(v) } else { scaled().clamp(0.0, 255.0) };
         match self {
-            Self::Discrete {
-                lut,
-                extra,
-                direct_lookup,
-            } => {
-                if *direct_lookup {
-                    let key = v.round() as i64;
-                    if (0..=255).contains(&key) {
-                        lut.rgba_u32[key as usize].to_le_bytes()
-                    } else {
-                        extra.get(&key).copied().unwrap_or([0, 0, 0, 0])
-                    }
+            Self::Discrete { lut, extra, .. } => {
+                if direct && (x.fract() != 0.0 || x < i64::MIN as f64 || x >= -(i64::MIN as f64)) {
+                    return [0; 4];
+                }
+                let key = x as i64;
+                if (0..=255).contains(&key) {
+                    lut.rgba_u32[key as usize].to_le_bytes()
                 } else {
-                    let idx = ((v - rescale_min) * inv_range).clamp(0.0, 255.0) as usize;
-                    lut.rgba_u32[idx].to_le_bytes()
+                    extra.get(&key).copied().unwrap_or([0; 4])
                 }
             }
-            Self::Linear {
-                stops,
-                direct_lookup,
-            } => {
-                let x = if *direct_lookup {
-                    v
-                } else {
-                    ((v - rescale_min) * inv_range).clamp(0.0, 255.0)
-                };
+            Self::Linear { stops, .. } => {
+                let x = x as f32;
                 if stops.is_empty() {
                     return [0, 0, 0, 0];
                 }
@@ -331,17 +343,9 @@ impl CustomColormap {
                     lerp(c0[3], c1[3]),
                 ]
             }
-            Self::Intervals {
-                intervals,
-                direct_lookup,
-            } => {
-                let x = if *direct_lookup {
-                    v
-                } else {
-                    ((v - rescale_min) * inv_range).clamp(0.0, 255.0)
-                };
-                for &(lo, hi, rgba) in intervals {
-                    if x >= lo && x < hi {
+            Self::Intervals { intervals, .. } => {
+                for &(lo, hi, rgba) in intervals.iter().rev() {
+                    if x >= f64::from(lo) && x < f64::from(hi) {
                         return rgba;
                     }
                 }
@@ -479,6 +483,16 @@ impl std::str::FromStr for ColormapName {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_classes_are_exact_and_last_matching_interval_wins() {
+        let palette = CustomColormap::from_json_str(r##"{"255":"#f00"}"##, true).unwrap();
+        assert_eq!(palette.lookup(7.0, 0.0, 255.0 / 7.0), [255, 0, 0, 255]);
+        let map = CustomColormap::from_json_str(r##"{"1":"#f00"}"##, false).unwrap();
+        assert_eq!(map.lookup(0.75, 0.0, 1.0), [0; 4]);
+        let intervals = CustomColormap::from_json_str(r##"[[[0,10],"#f00"],[[5,15],"#00f"]]"##, false).unwrap();
+        assert_eq!(intervals.lookup(7.0, 0.0, 1.0), [0, 0, 255, 255]);
+    }
 
     #[test]
     fn a_band_with_no_colour_map_is_drawn_as_its_own_byte() {

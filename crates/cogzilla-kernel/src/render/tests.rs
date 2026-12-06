@@ -2018,3 +2018,122 @@ fn terrain_and_shaded_relief_encode_numeric_rgb_planes() {
         }
     }
 }
+
+#[test]
+fn complex_rms_weights_components_and_rejects_unordered_statistics() {
+    let mut re = AlignedF32Slab::filled(4, 0.0);
+    re.as_mut_slice().copy_from_slice(&[2.0, 8.0, 2.0, 8.0]);
+    let band = DecodedBand {
+        width: 2,
+        height: 2,
+        stats: clean_stats(2.0, 8.0),
+        data: BandData::ComplexF32 { re, im: AlignedF32Slab::filled(4, 0.0) },
+    };
+    let blocks = [Some(&band)];
+    let src = single_src(&blocks);
+    let real = |u, mode| sample_complex_general_scaled(&src, u, 0.5, 2.0, 2.0, mode, ComplexMode::Real);
+    assert_eq!(real(0.5, ResampleMode::Rms), 34.0_f32.sqrt());
+    // Left column has full overlap, right column half overlap.
+    assert_eq!(real(0.0, ResampleMode::Rms), 24.0_f32.sqrt());
+    for mode in [ResampleMode::Min, ResampleMode::Max, ResampleMode::Med, ResampleMode::Q1, ResampleMode::Q3] {
+        assert!(real(0.5, mode).is_nan(), "{mode:?}");
+    }
+}
+
+#[test]
+fn cfloat64_bilinear_retains_source_precision_through_projection_and_encoding() {
+    let value = 16_777_217.0;
+    let band = DecodedBand {
+        width: 2,
+        height: 2,
+        stats: clean_stats(value as f32, value as f32),
+        data: BandData::ComplexF64 { re: vec![value; 4].into(), im: vec![0.0; 4].into() },
+    };
+    let blocks = [Some(&band)];
+    let src = single_src(&blocks);
+    let plan = sep_plan::<1>((0.5, 0.0), (0.5, 0.0), (0, 1), (0, 1));
+    let style = SingleBandStyle {
+        format: OutputFormat::RawF64,
+        resample: ResampleMode::Bilinear,
+        ..Default::default()
+    };
+    assert_eq!(&render_complex_tile(&plan, &src, &style, ComplexMode::Real)[..], &value.to_le_bytes());
+}
+
+#[test]
+fn coherence_extrapolates_west_and_north_in_both_source_coordinates() {
+    let reference = f32_band(4, 4, 1.0, 1.0, |_, _| 1.0);
+    let first = [Some(&reference)];
+    let style =
+        SingleBandStyle { format: OutputFormat::RawF32, resample: ResampleMode::Nearest, ..Default::default() };
+    for transpose in [false, true] {
+        let cols = vec![1.0, 2.0, 1.0, 2.0];
+        let rows = vec![1.0, 1.0, 2.0, 2.0];
+        let (u, v) = if transpose { (rows, cols) } else { (cols, rows) };
+        let plan = CoordPlan::<2>::Exact2D {
+            u: u.into(),
+            v: v.into(),
+            src_min_col: 1,
+            src_max_col: 2,
+            src_min_row: 1,
+            src_max_row: 2,
+            all_in_bounds: true,
+        };
+        for first_col in [false, true] {
+            let band =
+                f32_band(4, 4, -1.0, 1.0, |x, y| if (if first_col { x } else { y }) == 0 { -1.0 } else { 1.0 });
+            let second = [Some(&band)];
+            let tile =
+                render_complex_coherence_tile(&plan, &single_src(&first), &single_src(&second), 3, &style);
+            assert_eq!(f32::from_le_bytes(tile[..4].try_into().unwrap()), 1.0 / 3.0);
+        }
+    }
+}
+
+#[test]
+fn numeric_rgb_encodes_chw_width_header_and_wide_samples() {
+    let plan = sep_plan::<1>((1.0, 1.0), (1.0, 1.0), (1, 1), (1, 1));
+    for values in [[1.0, 2.0, 3.0], [16_777_217., 2.0, 3.0]] {
+        let bands = values.map(|v| DecodedBand {
+            width: 4,
+            height: 4,
+            stats: clean_stats(v as f32, v as f32),
+            data: BandData::F64(vec![v; 16].into()),
+        });
+        let blocks = bands.each_ref().map(|b| [Some(b)]);
+        let srcs = blocks.each_ref().map(single_src);
+        for format in [OutputFormat::RawF32, OutputFormat::RawF64, OutputFormat::Npy, OutputFormat::NpyF64] {
+            let wide = matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64);
+            let expected = |rgb: [f64; 3]| {
+                let mut bytes = if matches!(format, OutputFormat::Npy | OutputFormat::NpyF64) {
+                    encode_npy_header(if wide { "<f8" } else { "<f4" }, &[3, 1, 1])
+                } else {
+                    Vec::new()
+                };
+                for v in rgb {
+                    if wide {
+                        bytes.extend(v.to_le_bytes());
+                    } else {
+                        bytes.extend((v as f32).to_le_bytes());
+                    }
+                }
+                bytes
+            };
+            for resample in
+                [ResampleMode::Nearest, ResampleMode::Bilinear, ResampleMode::Cubic, ResampleMode::Average]
+            {
+                let style = RgbStyle { format, resample, ..Default::default() };
+                assert_eq!(&render_rgb_bands(&plan, &srcs, &style)[..], expected(values));
+            }
+            // Subtracting the 2^24 pedestal exposes rounding before the Lupton transform.
+            let minimum = if values[0] > 3.0 { 16_777_216.0 } else { 0.0 };
+            let params = LuptonParams { minimum: [minimum, 0.0, 0.0], ..Default::default() };
+            let r = if wide { (values[0] - f64::from(minimum)) as f32 } else { values[0] as f32 - minimum };
+            let rgb = lupton_rgb_f32(r, 2.0, 3.0, &LuptonParams::default()).map(f64::from);
+            assert_eq!(
+                &render_lupton_rgb(&plan, &srcs, &params, ResampleMode::Nearest, format)[..],
+                expected(rgb)
+            );
+        }
+    }
+}

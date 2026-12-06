@@ -242,9 +242,15 @@ pub fn render_sar_rgb<const N: usize>(
 
     match style.format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            super::rgb::encode_rgb_f32_planes(plan, |u, v| {
-                let (r, g, b) = sample_pair(u, v);
-                [r, g, b]
+            super::rgb::encode_sampled_planes(plan, style.format, |_, _, u, v| {
+                if matches!(style.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+                    let [vv, vh] = super::rgb::sample_bands_f64(srcs, u, v, scale_x, scale_y, style.resample)
+                        .map(|p| if p > 0.0 { 10.0 * p.log10() } else { f64::NAN });
+                    [vv, vh, vv - vh]
+                } else {
+                    let (r, g, b) = sample_pair(u, v);
+                    [r, g, b].map(f64::from)
+                }
             })
         }
         OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
@@ -936,6 +942,19 @@ mod tests {
                 }
             }
         }
+
+        let npy = render_sar_rgb(
+            &plan,
+            &[single_src(&vv_blk), single_src(&vh_blk)],
+            &RgbStyle { format: OutputFormat::NpyF64, ..raw_style },
+        );
+        let header = super::super::encode_npy_header("<f8", &[3, N, N]);
+        assert!(npy.starts_with(&header));
+        assert_eq!(npy.len(), header.len() + 3 * N * N * 8);
+        assert_eq!(
+            f64::from_le_bytes(npy[header.len()..][..8].try_into().unwrap()),
+            10.0 * f64::from(0.01_f32).log10()
+        );
 
         // RawRgba: zero-power pixel (1, 1) must be [0, 0, 0, 0]; valid pixels must have alpha 255.
         let rgba_style = RgbStyle {

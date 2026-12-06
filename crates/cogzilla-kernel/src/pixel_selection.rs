@@ -255,7 +255,7 @@ enum State<T> {
     Scored { kept: Vec<T>, scores: Vec<f64>, program: crate::point_expr::Program, score_bands: usize },
     /// `mean` and `stdev`: the sum, the sum of squared distances from the mean and how many
     /// values went into them.
-    Moments { sum: Vec<f64>, squares: Vec<f64>, count: Vec<u32> },
+    Moments { anchor: Vec<f64>, sum: Vec<f64>, squares: Vec<f64>, count: Vec<u32> },
     /// `median`, percentiles, `iqr`, and `medoid`: every scene's values, scene after scene.
     All(Vec<Vec<T>>),
     /// `count`: how many scenes had a value in the first band.
@@ -340,11 +340,13 @@ impl<T: Sample> Fold<T> {
                     | Selection::LastBandLow
                     | Selection::LastBandHigh => State::Kept(vec![T::NAN; len]),
                     Selection::Mean => State::Moments {
+                        anchor: Vec::new(),
                         sum: vec![0.0; len],
                         squares: Vec::new(),
                         count: vec![0; len],
                     },
                     Selection::Stdev => State::Moments {
+                        anchor: vec![0.0; len],
                         sum: vec![0.0; len],
                         squares: vec![0.0; len],
                         count: vec![0; len],
@@ -414,7 +416,7 @@ impl<T: Sample> Fold<T> {
     pub fn working_bytes(method: Selection, bands: usize, pixels: usize) -> usize {
         let each = match method {
             Selection::Mean => std::mem::size_of::<f64>() + std::mem::size_of::<u32>(),
-            Selection::Stdev => 2 * std::mem::size_of::<f64>() + std::mem::size_of::<u32>(),
+            Selection::Stdev => 3 * std::mem::size_of::<f64>() + std::mem::size_of::<u32>(),
             Selection::Median | Selection::Percentile(_) | Selection::Iqr | Selection::Medoid => 0,
             Selection::QualityHigh | Selection::QualityLow => {
                 return bands
@@ -529,11 +531,17 @@ impl<T: Sample> Fold<T> {
                     program,
                 );
             }
-            State::Moments { sum, squares, count } => {
+            State::Moments { anchor, sum, squares, count } => {
                 let track_sq = !squares.is_empty();
                 for (i, v) in scene.enumerate().take(sum.len()) {
                     if !v.is_nan() {
-                        let v = v.to_f64();
+                        let mut v = v.to_f64();
+                        if track_sq {
+                            if count[i] == 0 && v.is_finite() {
+                                anchor[i] = v;
+                            }
+                            v -= anchor[i];
+                        }
                         // The squared distances are kept, not the squares: the squares of
                         // large values that sit close together lose the spread between them.
                         if track_sq && count[i] > 0 {
@@ -743,7 +751,7 @@ impl<T: Sample> Fold<T> {
                 kept
             }
             State::Scored { kept, .. } => kept,
-            State::Moments { sum, squares, count } => {
+            State::Moments { sum, squares, count, .. } => {
                 let mut values = vec![T::NAN; len];
                 for i in 0..len {
                     if count[i] == 0 {
@@ -1044,8 +1052,9 @@ mod tests {
         assert_eq!(got.values, [0.0]);
         // A small spread around a large value is kept.
         let mut fold = Fold::<f64>::try_new(Selection::Stdev, 1, 1, None).expect("valid fold");
-        fold.add([1_000_000_001.0].into_iter(), false);
-        fold.add([1_000_000_002.0].into_iter(), false);
+        let base = 2.0_f64.powi(52);
+        fold.add([base + 1.0].into_iter(), false);
+        fold.add([base + 2.0].into_iter(), false);
         assert_eq!(fold.finish().unwrap().values, [0.5]);
     }
 
@@ -1127,7 +1136,7 @@ mod tests {
         assert_eq!(Fold::<f32>::working_bytes(Selection::First, 3, px), 3 * px * 4);
         assert_eq!(Fold::<f64>::working_bytes(Selection::Highest, 3, px), 3 * px * 8);
         assert_eq!(Fold::<f32>::working_bytes(Selection::Mean, 3, px), 3 * px * 12);
-        assert_eq!(Fold::<f32>::working_bytes(Selection::Stdev, 3, px), 3 * px * 20);
+        assert_eq!(Fold::<f32>::working_bytes(Selection::Stdev, 3, px), 3 * px * 28);
         assert_eq!(Fold::<f32>::working_bytes(Selection::Count, 3, px), px * 4);
         assert_eq!(Fold::<f32>::working_bytes(Selection::Median, 3, px), 0);
     }

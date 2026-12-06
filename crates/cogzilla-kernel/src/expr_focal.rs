@@ -438,14 +438,12 @@ fn sobel_grad_2d(src: &[f32], out_w: usize, out_h: usize, op: SpatialOp, out: &m
             let s = r2[c] as f64;
             let se = r2[c + 1] as f64;
 
+            let dx = || ((ne - nw) + 2.0 * (e - w) + (se - sw)) * 0.125;
+            let dy = || ((sw - nw) + 2.0 * (s - n) + (se - ne)) * 0.125;
             dst[px] = match op {
-                SpatialOp::Dx => (((ne + 2.0 * e + se) - (nw + 2.0 * w + sw)) * 0.125) as f32,
-                SpatialOp::Dy => (((sw + 2.0 * s + se) - (nw + 2.0 * n + ne)) * 0.125) as f32,
-                SpatialOp::Grad => {
-                    let dx = ((ne + 2.0 * e + se) - (nw + 2.0 * w + sw)) * 0.125;
-                    let dy = ((sw + 2.0 * s + se) - (nw + 2.0 * n + ne)) * 0.125;
-                    (dx * dx + dy * dy).sqrt() as f32
-                }
+                SpatialOp::Dx => dx() as f32,
+                SpatialOp::Dy => dy() as f32,
+                SpatialOp::Grad => dx().hypot(dy()) as f32,
                 _ => unreachable!(),
             };
         }
@@ -492,6 +490,20 @@ pub fn eval_spatial_op(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sobel_differences_opposing_large_taps_before_adding() {
+        let h = 2.0_f32.powi(54);
+        for (op, patch) in [
+            (SpatialOp::Dx, [h, 0.0, h, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+            (SpatialOp::Dy, [h, 0.0, 0.0, 0.0, 0.0, 0.0, h, 1.0, 0.0]),
+            (SpatialOp::Grad, [h, 0.0, h, 0.0, 0.0, 1.0, h, 0.0, h]),
+        ] {
+            let mut out = [0.0];
+            eval_spatial_op(op, &patch, 1, 1, 1, &mut out);
+            assert_eq!(out, [0.25]);
+        }
+    }
 
     #[test]
     fn focal_scratch_releases_oversized_buffers_after_wide_eval_1686() {

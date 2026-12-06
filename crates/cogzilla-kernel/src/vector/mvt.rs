@@ -344,13 +344,15 @@ pub fn shoelace_2x_f64(ring: &[[f64; 2]]) -> f64 {
     if n < 3 {
         return 0.0;
     }
-    let mut sum = 0.0f64;
-    for i in 0..n {
-        let a = ring[i];
-        let b = ring[(i + 1) % n];
-        sum += a[0] * b[1] - b[0] * a[1];
-    }
-    sum
+    let [x, y] = ring[0];
+    ring[1..]
+        .windows(2)
+        .map(|edge| {
+            let [a, b] = edge[0];
+            let [c, d] = edge[1];
+            (a - x) * (d - y) - (c - x) * (b - y)
+        })
+        .sum()
 }
 
 /// Orient a closed ring (`first == last` or open) for RFC 7946 GeoJSON (Y-up coordinate space):
@@ -684,69 +686,31 @@ pub fn encode_polygons_mvt(
     let mut cy = 0i32;
 
     for poly in polygons {
-        let Some(raw_ext) = poly.first() else {
-            continue;
-        };
-        let clipped_ext = sutherland_hodgman_clip_ring(raw_ext, min_b, min_b, max_b, max_b);
-        if clipped_ext.len() < 3 {
-            continue;
-        }
-        let q_ext: Vec<[i32; 2]> = clipped_ext
-            .into_iter()
-            .map(|[x, y]| [x.round() as i32, y.round() as i32])
-            .collect();
-        let mut ext = sanitize_int_ring(&q_ext);
-        if ext.len() < 3 {
-            continue;
-        }
-        // Exterior must be CW (`area > 0` in Y-down tile coordinates).
-        if shoelace_2x_i64(&ext) < 0 {
-            ext.reverse();
-        }
-
-        let mut ext_components: Vec<Vec<[i32; 2]>> = Vec::new();
-        let mut sanitized_holes: Vec<Vec<[i32; 2]>> = Vec::new();
-        for comp in split_clip_bridge_rings(&ext, min_b.round() as i32, max_b.round() as i32) {
-            let area = shoelace_2x_i64(&comp);
-            if area > 0 {
-                ext_components.push(comp);
-            } else if area < 0 {
-                // A negative-area cycle split off from a CW exterior is a pinched-off void
-                // (e.g. a narrow-mouthed bay whose mouth snapped to a single vertex), which
-                // must be emitted as an interior hole rather than flipped into a solid exterior.
-                sanitized_holes.push(comp);
+        let mut rings = Vec::with_capacity(poly.len());
+        for (i, raw) in poly.iter().enumerate() {
+            let clipped = sutherland_hodgman_clip_ring(raw, min_b, min_b, max_b, max_b);
+            let mut ring: Vec<_> =
+                clipped.into_iter().map(|[x, y]| [x.round() as i32, y.round() as i32]).collect();
+            ring.dedup();
+            if ring.first() == ring.last() {
+                ring.pop();
             }
-        }
-        if ext_components.is_empty() {
-            continue;
-        }
-
-        for raw_hole in &poly[1..] {
-            let clipped_hole = sutherland_hodgman_clip_ring(raw_hole, min_b, min_b, max_b, max_b);
-            if clipped_hole.len() < 3 {
-                continue;
-            }
-            let q_hole: Vec<[i32; 2]> = clipped_hole
-                .into_iter()
-                .map(|[x, y]| [x.round() as i32, y.round() as i32])
-                .collect();
-            let mut hole = sanitize_int_ring(&q_hole);
-            if hole.len() < 3 {
-                continue;
-            }
-            // Hole must be CCW (`area < 0` in Y-down tile coordinates).
-            if shoelace_2x_i64(&hole) > 0 {
-                hole.reverse();
-            }
-            for h_comp in split_clip_bridge_rings(&hole, min_b.round() as i32, max_b.round() as i32) {
-                let area = shoelace_2x_i64(&h_comp);
-                if area < 0 {
-                    sanitized_holes.push(h_comp);
-                } else if area > 0 {
-                    ext_components.push(h_comp);
+            let area = shoelace_2x_i64(&ring);
+            if area == 0 {
+                if i == 0 {
+                    break;
                 }
+                continue;
             }
+            if (area > 0) != (i == 0) {
+                ring.reverse();
+            }
+            rings.push(ring);
         }
+        let (ext_components, sanitized_holes): (Vec<_>, Vec<_>) =
+            split_clip_bridge_rings(rings, min_b as i32, max_b as i32)
+                .into_iter()
+                .partition(|ring| shoelace_2x_i64(ring) > 0);
 
         if ext_components.len() == 1 {
             emit_ring_cmds(&ext_components[0], &mut cmds, &mut cx, &mut cy);
@@ -781,7 +745,7 @@ pub fn encode_polygons_mvt(
     cmds
 }
 
-/// Split a Sutherland-Hodgman-clipped integer ring at zero-width retracing bridges along the
+/// Reconstruct a clipped shell and its holes together, cancelling shared edges along the
 /// clip box boundaries `[min_i, max_i] x [min_i, max_i]` into disjoint simple components.
 ///
 /// When a concave polygon (e.g., a U-shape) is clipped to a rectangle by Sutherland-Hodgman,
@@ -789,13 +753,8 @@ pub fn encode_polygons_mvt(
 /// `(1,0)->(7,0)` overlapping `(5,0)->(3,0)`). Subdividing boundary edges at all incident
 /// boundary vertices, cancelling exact opposing pairs `(u->v)` / `(v->u)`, and tracing the
 /// remaining directed edges recovers the exact disjoint MVT components.
-fn split_clip_bridge_rings(ring: &[[i32; 2]], min_i: i32, max_i: i32) -> Vec<Vec<[i32; 2]>> {
+fn split_clip_bridge_rings(rings: Vec<Vec<[i32; 2]>>, min_i: i32, max_i: i32) -> Vec<Vec<[i32; 2]>> {
     use std::collections::{BTreeMap, BTreeSet};
-
-    let n = ring.len();
-    if n < 3 {
-        return Vec::new();
-    }
 
     // Collect all ring vertices on each of the 4 clip boundaries for subdivision AND fast-path
     // detection of either opposing boundary edges (U-bridge) or an interior point-contact pinch
@@ -804,47 +763,30 @@ fn split_clip_bridge_rings(ring: &[[i32; 2]], min_i: i32, max_i: i32) -> Vec<Vec
     let mut on_y_max = BTreeSet::new();
     let mut on_x_min = BTreeSet::new();
     let mut on_x_max = BTreeSet::new();
-    for &[x, y] in ring {
+    let mut seen = std::collections::HashSet::new();
+    let mut needs_split = false;
+    for &[x, y] in rings.iter().flatten() {
+        needs_split |= !seen.insert([x, y]);
         if y == min_i { on_y_min.insert(x); }
         if y == max_i { on_y_max.insert(x); }
         if x == min_i { on_x_min.insert(y); }
         if x == max_i { on_x_max.insert(y); }
     }
 
-    let mut needs_split = false;
-    let mut has_pos = [false; 4]; // 0: y==min, 1: y==max, 2: x==min, 3: x==max
-    let mut has_neg = [false; 4];
-    for i in 0..n {
-        let a = ring[i];
-        let b = ring[(i + 1) % n];
-        if a[1] == min_i && b[1] == min_i && a[0] != b[0] {
-            if b[0] > a[0] { has_pos[0] = true; } else { has_neg[0] = true; }
-            let (lo, hi) = (a[0].min(b[0]), a[0].max(b[0]));
-            if on_y_min.range((std::ops::Bound::Excluded(lo), std::ops::Bound::Excluded(hi))).next().is_some() {
-                needs_split = true;
-            }
-        } else if a[1] == max_i && b[1] == max_i && a[0] != b[0] {
-            if b[0] > a[0] { has_pos[1] = true; } else { has_neg[1] = true; }
-            let (lo, hi) = (a[0].min(b[0]), a[0].max(b[0]));
-            if on_y_max.range((std::ops::Bound::Excluded(lo), std::ops::Bound::Excluded(hi))).next().is_some() {
-                needs_split = true;
-            }
-        } else if a[0] == min_i && b[0] == min_i && a[1] != b[1] {
-            if b[1] > a[1] { has_pos[2] = true; } else { has_neg[2] = true; }
-            let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
-            if on_x_min.range((std::ops::Bound::Excluded(lo), std::ops::Bound::Excluded(hi))).next().is_some() {
-                needs_split = true;
-            }
-        } else if a[0] == max_i && b[0] == max_i && a[1] != b[1] {
-            if b[1] > a[1] { has_pos[3] = true; } else { has_neg[3] = true; }
-            let (lo, hi) = (a[1].min(b[1]), a[1].max(b[1]));
-            if on_x_max.range((std::ops::Bound::Excluded(lo), std::ops::Bound::Excluded(hi))).next().is_some() {
-                needs_split = true;
-            }
-        }
-    }
-    if !needs_split && !(0..4).any(|k| has_pos[k] && has_neg[k]) {
-        return vec![ring.to_vec()];
+    let edges = || rings.iter().flat_map(|ring| ring.iter().copied().zip(ring.iter().copied().cycle().skip(1)));
+    let interior = |points: &BTreeSet<i32>, a: i32, b: i32| {
+        use std::ops::Bound::Excluded;
+        points.range((Excluded(a.min(b)), Excluded(a.max(b)))).next().is_some()
+    };
+    if !needs_split
+        && !edges().any(|([x, y], [u, v])| {
+            (y == v && y == min_i && interior(&on_y_min, x, u))
+                || (y == v && y == max_i && interior(&on_y_max, x, u))
+                || (x == u && x == min_i && interior(&on_x_min, y, v))
+                || (x == u && x == max_i && interior(&on_x_max, y, v))
+        })
+    {
+        return rings.iter().map(|ring| sanitize_int_ring(ring)).filter(|ring| !ring.is_empty()).collect();
     }
 
     // Subdivide boundary edges and cancel opposing pairs `(u->v)` with `(v->u)`.
@@ -863,9 +805,7 @@ fn split_clip_bridge_rings(ring: &[[i32; 2]], min_i: i32, max_i: i32) -> Vec<Vec
         }
     };
 
-    for i in 0..n {
-        let a = ring[i];
-        let b = ring[(i + 1) % n];
+    for (a, b) in edges() {
         if a[1] == min_i && b[1] == min_i && a[0] != b[0] {
             let (lo, hi) = (a[0].min(b[0]), a[0].max(b[0]));
             let pts: Vec<i32> = on_y_min.range(lo..=hi).copied().collect();
@@ -905,9 +845,7 @@ fn split_clip_bridge_rings(ring: &[[i32; 2]], min_i: i32, max_i: i32) -> Vec<Vec
 
     // Build adjacency list and trace closed loops.
     let mut adj: BTreeMap<[i32; 2], Vec<[i32; 2]>> = BTreeMap::new();
-    let mut total_edges = 0usize;
     for ((u, v), cnt) in edge_counts {
-        total_edges = total_edges.saturating_add(cnt);
         let list = adj.entry(u).or_default();
         for _ in 0..cnt {
             list.push(v);
@@ -921,25 +859,20 @@ fn split_clip_bridge_rings(ring: &[[i32; 2]], min_i: i32, max_i: i32) -> Vec<Vec
         }
     };
 
-    let max_steps = total_edges.saturating_add(1);
     let mut out = Vec::new();
     let mut pos_map: std::collections::HashMap<[i32; 2], usize> = std::collections::HashMap::new();
-    while let Some((&start, _)) = adj.iter().find(|(_, vs)| !vs.is_empty()) {
+    while let Some((&start, _)) = adj.first_key_value() {
         let mut loop_pts = vec![start];
         pos_map.clear();
         pos_map.insert(start, 0);
         let mut cur = start;
-        let mut guard = 0usize;
         let mut closed = false;
-        loop {
-            guard += 1;
-            if guard > max_steps {
-                break;
+        while let Some(edges) = adj.get_mut(&cur) {
+            let next = edges.pop();
+            if edges.is_empty() {
+                adj.remove(&cur);
             }
-            let next_opt = adj.get_mut(&cur).and_then(Vec::pop);
-            let Some(next) = next_opt else {
-                break;
-            };
+            let Some(next) = next else { break };
             if next == start {
                 closed = true;
                 break;
@@ -1224,6 +1157,45 @@ mod tests {
         }
         assert!(cur_ring.is_empty());
         rings
+    }
+
+    #[test]
+    fn clipping_cancels_full_and_partial_hole_edges() {
+        let rect = |lo, hi, y0, y1| vec![[lo, y0], [hi, y0], [hi, y1], [lo, y1]];
+        let shell = rect(-5.0, 15.0, -5.0, 15.0);
+        assert!(encode_polygons_mvt(&[vec![shell.clone(), rect(-2.0, 12.0, -2.0, 12.0)]], 10, 0).is_empty());
+        let commands = encode_polygons_mvt(&[vec![shell, rect(2.0, 8.0, -2.0, 4.0)]], 10, 0);
+        let rings = decode_polygon_rings(&commands);
+        assert_eq!(rings.len(), 1);
+        assert_eq!(shoelace_2x_i64(&rings[0]), 2 * (100 - 24));
+    }
+
+    #[test]
+    fn interior_quantized_pinch_splits_into_two_squares() {
+        let ring = vec![
+            [2.0, 2.0],
+            [5.0, 2.0],
+            [5.2, 4.8],
+            [8.0, 5.0],
+            [8.0, 8.0],
+            [5.0, 8.0],
+            [4.8, 5.2],
+            [2.0, 5.0],
+        ];
+        let rings = decode_polygon_rings(&encode_polygons_mvt(&[vec![ring]], 10, 0));
+        assert_eq!(rings.len(), 2);
+        for r in rings {
+            assert_eq!(r.len(), 4);
+            assert_eq!(shoelace_2x_i64(&r), 18);
+        }
+    }
+
+    #[test]
+    fn tiny_translated_geojson_shell_is_rewound() {
+        let (x, y, s) = (100.0, 45.0, 1e-7);
+        let mut ring = [[x, y], [x, y + s], [x + s, y + s], [x + s, y], [x, y]];
+        orient_ring_y_up(&mut ring, true);
+        assert_eq!(ring[1], [x + s, y]);
     }
 
     #[test]

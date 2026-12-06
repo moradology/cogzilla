@@ -501,7 +501,7 @@ mod tests {
                 let (min, max) = ranges[i / pixels];
                 let clamped = {
                     let (v, min, max) = (f64::from(*v), f64::from(min), f64::from(max));
-                    let span = if (max - min).abs() < 1e-12 { 1e-12 } else { max - min };
+                    let span = if max == min { 1e-12 } else { max - min };
                     let (low, high) = if min <= max { (min, max) } else { (max, min) };
                     if v.is_nan() { 0 } else { (((v.max(low).min(high) - min) / span) * 255.0).clamp(0.0, 255.0) as u8 }
                 };

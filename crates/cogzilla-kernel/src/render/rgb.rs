@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use cogzilla_proj::CoordPlan;
 
 use crate::png_fast::{encode_filtered_png, filter_sub_rgb_row, filter_sub_rgba_row};
@@ -1498,29 +1498,30 @@ pub(super) fn encode_packed_rgb_rows<const N: usize, const RGBA: bool>(
     })
 }
 
-/// Write three little-endian CHW planes directly into the requested numeric output.
-pub(super) fn encode_rgb_planes<const N: usize>(
+/// Write band-major little-endian samples with the requested float width and NPY header.
+pub(super) fn encode_sampled_planes<const N: usize, const B: usize, T: Into<f64>>(
     plan: &CoordPlan<N>,
     format: OutputFormat,
-    mut sample: impl FnMut(usize, usize, f32, f32) -> [f32; 3],
+    mut sample: impl FnMut(usize, usize, f32, f32) -> [T; B],
 ) -> Bytes {
     let wide = matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64);
     let width = if wide { 8 } else { 4 };
     let mut out = if matches!(format, OutputFormat::Npy | OutputFormat::NpyF64) {
-        super::encode_npy_header(if wide { "<f8" } else { "<f4" }, &[3, N, N])
+        super::encode_npy_header(if wide { "<f8" } else { "<f4" }, &[B, N, N])
     } else {
         Vec::new()
     };
     let start = out.len();
-    out.resize(start + 3 * N * N * width, 0);
+    out.resize(start + B * N * N * width, 0);
     for py in 0..N {
         for_each_pixel_in_row(plan, py, |px, u, v| {
             for (ch, value) in sample(px, py, u, v).into_iter().enumerate() {
+                let value = value.into();
                 let off = start + ((ch * N + py) * N + px) * width;
                 if wide {
-                    out[off..off + 8].copy_from_slice(&f64::from(value).to_le_bytes());
+                    out[off..off + 8].copy_from_slice(&value.to_le_bytes());
                 } else {
-                    out[off..off + 4].copy_from_slice(&value.to_le_bytes());
+                    out[off..off + 4].copy_from_slice(&(value as f32).to_le_bytes());
                 }
             }
         });
@@ -1528,11 +1529,15 @@ pub(super) fn encode_rgb_planes<const N: usize>(
     Bytes::from(out)
 }
 
-pub(super) fn encode_rgb_f32_planes<const N: usize>(
-    plan: &CoordPlan<N>,
-    mut sample: impl FnMut(f32, f32) -> [f32; 3],
-) -> Bytes {
-    encode_rgb_planes(plan, OutputFormat::RawF32, |_, _, u, v| sample(u, v))
+pub(super) fn sample_bands_f64<const B: usize>(
+    srcs: &[BandSource<'_>; B],
+    u: f32,
+    v: f32,
+    sx: f32,
+    sy: f32,
+    mode: ResampleMode,
+) -> [f64; B] {
+    srcs.each_ref().map(|src| super::sample_f64_scaled(src, u.into(), v.into(), sx.into(), sy.into(), mode))
 }
 
 fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: bool>(
@@ -1554,16 +1559,9 @@ fn render_rgb_specialized<const N: usize, const BILINEAR: bool, const CLEAN: boo
 
     match style.format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            let mut out = BytesMut::with_capacity(N * N * 3 * 4);
-            for b in 0..3 {
-                for py in 0..N {
-                    for_each_pixel_in_row(plan, py, |_px, u, v| {
-                        let val = sample_val::<BILINEAR, CLEAN>(&srcs[b], u, v);
-                        out.put_slice(&val.to_le_bytes());
-                    });
-                }
-            }
-            out.freeze()
+            encode_sampled_planes(plan, style.format, |_, _, u, v| {
+                srcs.each_ref().map(|src| sample_val::<BILINEAR, CLEAN>(src, u, v))
+            })
         }
         OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
             if CLEAN {
@@ -1591,6 +1589,12 @@ pub fn render_rgb_bands<const N: usize>(
 ) -> Bytes {
     if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
         return empty_tile_bytes(N as u32, style.format, 3);
+    }
+    if matches!(style.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+        let (sx, sy) = coord_plan_scale(plan);
+        return encode_sampled_planes(plan, style.format, |_, _, u, v| {
+            sample_bands_f64(srcs, u, v, sx, sy, style.resample)
+        });
     }
     let fill = [
         srcs[0].nodata_fill(),
@@ -1689,7 +1693,7 @@ pub fn render_rgb_bands<const N: usize>(
                     widened_plane_separable_into_with_tables(
                         &u[..], &v[..], &srcs[2], tbl, &mut p2[..len],
                     );
-                    let out = render_rgb_planes::<N>([&p0[..len], &p1[..len], &p2[..len]], style, clean, fill);
+                    let out = render_rgb_planes::<N>(plan, [&p0[..len], &p1[..len], &p2[..len]], style, clean, fill);
                     for p in planes.iter_mut() {
                         super::trim_tls_vec(p, super::MAX_TLS_F32_ELEMS);
                     }
@@ -1701,7 +1705,7 @@ pub fn render_rgb_bands<const N: usize>(
                     widened_plane(plan, &srcs[1], mode, sx, sy),
                     widened_plane(plan, &srcs[2], mode, sx, sy),
                 ];
-                render_rgb_planes::<N>([&planes[0], &planes[1], &planes[2]], style, clean, fill)
+                render_rgb_planes::<N>(plan, [&planes[0], &planes[1], &planes[2]], style, clean, fill)
             }
         }
         (ResampleMode::Bilinear, true) => render_rgb_specialized::<N, true, true>(plan, srcs, style),
@@ -1722,6 +1726,7 @@ pub fn render_rgb_bands<const N: usize>(
 /// Direct encoder for 3 precomputed `N x N` f32 planes (zero `index_plan` allocation, direct flat
 /// indexing, and 3-byte RGB fast path for clean JPEG/WebP without RGBA alpha stripping).
 fn render_rgb_planes<const N: usize>(
+    plan: &CoordPlan<N>,
     planes: [&[f32]; 3],
     style: &RgbStyle,
     clean: bool,
@@ -1736,13 +1741,7 @@ fn render_rgb_planes<const N: usize>(
     let [pr, pg, pb] = planes;
     match style.format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            let mut out = BytesMut::with_capacity(N * N * 12);
-            for plane in planes {
-                for &v in plane {
-                    out.put_slice(&v.to_le_bytes());
-                }
-            }
-            out.freeze()
+            encode_sampled_planes(plan, style.format, |px, py, _, _| planes.map(|plane| plane[py * N + px]))
         }
         OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
             if clean && !matches!(style.format, OutputFormat::RawRgba) {
@@ -1800,15 +1799,9 @@ fn render_rgb_cubic<const N: usize>(
     let mins = style.rescale_min;
     match style.format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            let mut out = BytesMut::with_capacity(N * N * 12);
-            for b in 0..3 {
-                for py in 0..N {
-                    for_each_pixel_in_row(plan, py, |_px, u, v| {
-                        out.put_slice(&sample_band(b, u, v).to_le_bytes());
-                    });
-                }
-            }
-            out.freeze()
+            encode_sampled_planes(plan, style.format, |_, _, u, v| {
+                std::array::from_fn::<_, 3, _>(|b| sample_band(b, u, v))
+            })
         }
         OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
             if clean && matches!(style.format, OutputFormat::Png) {
@@ -1877,15 +1870,17 @@ impl Default for LuptonParams {
 /// chromaticity instead of clipping independently. Output is rounded `[0.0..=255.0]`.
 #[inline(always)]
 pub fn lupton_rgb_f32(r: f32, g: f32, b: f32, params: &LuptonParams) -> [f32; 3] {
-    let rl = (r - params.minimum[0]).max(0.0);
-    let gl = (g - params.minimum[1]).max(0.0);
-    let bl = (b - params.minimum[2]).max(0.0);
+    lupton_rgb_f64([r.into(), g.into(), b.into()], params).map(|v| v as f32)
+}
+
+fn lupton_rgb_f64(rgb: [f64; 3], params: &LuptonParams) -> [f64; 3] {
+    let [rl, gl, bl] = std::array::from_fn(|c| (rgb[c] - f64::from(params.minimum[c])).max(0.0));
     let intensity = (rl + gl + bl) * (1.0 / 3.0);
     if intensity <= 0.0 || intensity.is_nan() {
         return [0.0, 0.0, 0.0];
     }
-    let q = params.q.max(1e-6);
-    let stretch = params.stretch.max(1e-6);
+    let q = f64::from(params.q).max(1e-6);
+    let stretch = f64::from(params.stretch).max(1e-6);
     let qi = q * intensity;
     let scale = (qi / stretch).asinh() / qi;
     let mut rf = rl * scale;
@@ -1982,15 +1977,18 @@ pub fn render_lupton_rgb<const N: usize>(
 
     match format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            encode_rgb_f32_planes(plan, |u, v| {
-                let (r, g, b) = sample_rgb(u, v);
-                if !r.is_finite() && !g.is_finite() && !b.is_finite() {
-                    [f32::NAN; 3]
+            encode_sampled_planes(plan, format, |_, _, u, v| {
+                let rgb = if matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+                    sample_bands_f64(srcs, u, v, scale_x, scale_y, resample)
                 } else {
-                    lupton_rgb_f32(
-                        if r.is_finite() { r } else { fill[0] },
-                        if g.is_finite() { g } else { fill[1] },
-                        if b.is_finite() { b } else { fill[2] },
+                    let (r, g, b) = sample_rgb(u, v);
+                    [r, g, b].map(f64::from)
+                };
+                if rgb.iter().all(|v| !v.is_finite()) {
+                    [f64::NAN; 3]
+                } else {
+                    lupton_rgb_f64(
+                        std::array::from_fn(|c| if rgb[c].is_finite() { rgb[c] } else { f64::from(fill[c]) }),
                         params,
                     )
                 }

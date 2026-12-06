@@ -298,7 +298,7 @@ pub fn render_terrain_tile<const N: usize>(
 
     match format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            super::rgb::encode_rgb_planes(plan, format, |_, _, u, v| {
+            super::rgb::encode_sampled_planes(plan, format, |_, _, u, v| {
                 terrain_sample_f32(algorithm, sample_px(u, v), 255, missing_planes)
             })
         }
@@ -2190,7 +2190,7 @@ pub fn render_dem_algorithm<const N: usize>(
             };
             return match style.format {
                 OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-                    super::rgb::encode_rgb_planes(plan, style.format, |px, py, _, _| {
+                    super::rgb::encode_sampled_planes(plan, style.format, |px, py, _, _| {
                         let [r, g, b, a] = if let Some(ref rgba) = horizon_rgba {
                             rgba[py * N + px]
                         } else {

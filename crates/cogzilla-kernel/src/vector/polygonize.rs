@@ -42,7 +42,7 @@ pub fn polygonize_grid(
 
     let mut classes: Vec<Option<i64>> = Vec::with_capacity(w * h);
     for &v in &grid.values {
-        if v.is_finite() && v >= (i64::MIN as f64) && v <= (i64::MAX as f64) {
+        if v.is_finite() && v >= (i64::MIN as f64) && v < -(i64::MIN as f64) {
             classes.push(Some(v.round() as i64));
         } else {
             classes.push(None);
@@ -101,6 +101,44 @@ pub fn polygonize_grid(
         let mut visited = vec![false; edges.len()];
         let mut raw_rings: Vec<(Vec<[f64; 2]>, f64)> = Vec::new();
 
+        let mut emit_cycle = |corner_loop: &[[u32; 2]]| -> Result<(), String> {
+            // Merge collinear vertices along straight orthogonal pixel runs.
+            let n = corner_loop.len();
+            let mut simplified: Vec<[i32; 2]> = Vec::with_capacity(n);
+            for i in 0..n {
+                let p = corner_loop[(i + n - 1) % n];
+                let c = corner_loop[i];
+                let q = corner_loop[(i + 1) % n];
+                let dx1 = i64::from(c[0]) - i64::from(p[0]);
+                let dy1 = i64::from(c[1]) - i64::from(p[1]);
+                let dx2 = i64::from(q[0]) - i64::from(c[0]);
+                let dy2 = i64::from(q[1]) - i64::from(c[1]);
+                if dx1 * dy2 - dy1 * dx2 != 0 {
+                    simplified.push([c[0] as i32, c[1] as i32]);
+                }
+            }
+            if simplified.len() < 3 {
+                return Ok(());
+            }
+            let area2 = shoelace_2x_i64(&simplified);
+            if area2 == 0 {
+                return Ok(());
+            }
+
+            total_vertices += simplified.len() + 1;
+            if total_vertices > max_verts {
+                return Err(format!(
+                    "polygonize vertex count exceeds cap ({max_vertices}); reduce bbox/max_size"
+                ));
+            }
+
+            let mut world_ring: Vec<[f64; 2]> =
+                simplified.iter().map(|&[gc, gr]| corner_xy(gc as u32, gr as u32)).collect();
+            world_ring.push(world_ring[0]);
+            raw_rings.push((world_ring, area2 as f64));
+            Ok(())
+        };
+
         for start_idx in 0..edges.len() {
             if visited[start_idx] {
                 continue;
@@ -113,10 +151,24 @@ pub fn polygonize_grid(
                 corner_loop.push(cur_v);
             }
 
+            // Only corners with multiple outgoing edges can recur on the active walk.
+            let mut junctions = HashMap::new();
             while cur_v != start_v {
                 let Some(cands) = out_adj.get(&cur_v) else {
                     break;
                 };
+                if cands.len() > 1 {
+                    let pos = corner_loop.len() - 1;
+                    if let Some(&first) = junctions.get(&cur_v) {
+                        emit_cycle(&corner_loop[first..pos])?;
+                        for p in &corner_loop[first + 1..pos] {
+                            junctions.remove(p);
+                        }
+                        corner_loop.truncate(first + 1);
+                    } else {
+                        junctions.insert(cur_v, pos);
+                    }
+                }
                 let bx = f64::from(prev_v[0] as i64 as i32) - f64::from(cur_v[0] as i64 as i32);
                 let by = f64::from(prev_v[1] as i64 as i32) - f64::from(cur_v[1] as i64 as i32);
                 let base_ang = by.atan2(bx);
@@ -155,42 +207,7 @@ pub fn polygonize_grid(
                 continue;
             }
 
-            // Merge collinear vertices along straight orthogonal pixel runs.
-            let n = corner_loop.len();
-            let mut simplified: Vec<[i32; 2]> = Vec::with_capacity(n);
-            for i in 0..n {
-                let p = corner_loop[(i + n - 1) % n];
-                let c = corner_loop[i];
-                let q = corner_loop[(i + 1) % n];
-                let dx1 = i64::from(c[0]) - i64::from(p[0]);
-                let dy1 = i64::from(c[1]) - i64::from(p[1]);
-                let dx2 = i64::from(q[0]) - i64::from(c[0]);
-                let dy2 = i64::from(q[1]) - i64::from(c[1]);
-                if dx1 * dy2 - dy1 * dx2 != 0 {
-                    simplified.push([c[0] as i32, c[1] as i32]);
-                }
-            }
-            if simplified.len() < 3 {
-                continue;
-            }
-            let area2 = shoelace_2x_i64(&simplified);
-            if area2 == 0 {
-                continue;
-            }
-
-            total_vertices += simplified.len() + 1;
-            if total_vertices > max_verts {
-                return Err(format!(
-                    "polygonize vertex count exceeds cap ({max_vertices}); reduce bbox/max_size"
-                ));
-            }
-
-            let mut world_ring: Vec<[f64; 2]> = simplified
-                .iter()
-                .map(|&[gc, gr]| corner_xy(gc as u32, gr as u32))
-                .collect();
-            world_ring.push(world_ring[0]);
-            raw_rings.push((world_ring, area2 as f64));
+            emit_cycle(&corner_loop)?;
         }
 
         let polygons = nest_rings(raw_rings);
@@ -209,6 +226,42 @@ pub fn polygonize_grid(
 mod tests {
     use super::*;
     use super::super::mvt::shoelace_2x_f64;
+
+    #[test]
+    fn touching_hole_and_shell_are_individually_simple() {
+        let grid = ContourGrid::from_pixel_centers(
+            [0.0, 0.0, 3.0, 3.0],
+            3,
+            3,
+            vec![1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0],
+        )
+        .unwrap();
+        let classes = polygonize_grid(&grid, 0).unwrap();
+        let polys = &classes.iter().find(|c| c.value == 1).unwrap().polygons;
+        assert_eq!(polys.len(), 1);
+        assert_eq!(polys[0].len(), 2);
+        for (ring, area) in polys[0].iter().zip([8.0, 1.0]) {
+            assert_eq!(ring.first(), ring.last());
+            for i in 1..ring.len() - 1 {
+                assert!(!ring[..i].contains(&ring[i]));
+            }
+            assert_eq!(shoelace_2x_f64(ring).abs(), 2.0 * area);
+        }
+    }
+
+    #[test]
+    fn two_to_the_63_is_outside_the_class_range() {
+        let grid = ContourGrid {
+            width: 1,
+            height: 1,
+            origin_x: 0.5,
+            origin_y: 0.5,
+            step_x: 1.0,
+            step_y: -1.0,
+            values: vec![2.0_f64.powi(63)],
+        };
+        assert!(polygonize_grid(&grid, 0).unwrap().is_empty());
+    }
 
     #[test]
     fn polygonize_nested_islands_holes_and_nodata_on_pixel_corners() {
