@@ -717,7 +717,7 @@ async fn time_3d_noleap_fixture_round_trips_sel_and_reads_slices() {
 
     // Every decoded timestamp round-trips back to its exact index via `?sel=time=<iso>`
     for (expected_idx, &v) in raw_times.iter().enumerate() {
-        let iso = cf.decode_to_iso(v);
+        let iso = cf.decode_to_iso(v).unwrap();
         let parsed = parse_sel_params(&[format!("time={iso}")]).unwrap();
         let idxs = resolve_sel_indices(&parsed[0], &raw_times, Some(&cf)).unwrap();
         assert_eq!(idxs, vec![expected_idx], "round-trip failed for {iso}");

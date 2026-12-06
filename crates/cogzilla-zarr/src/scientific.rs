@@ -570,9 +570,10 @@ pub(crate) fn decode_delta(
     use SampleType::*;
     let accumulator = match (in_dtype, out_dtype) {
         (Float64, _) | (_, Float64) => Float64,
-        (Float16 | Float32, Int32 | Uint32 | Int64 | Uint64) | (Int32 | Uint32 | Int64 | Uint64, Float16 | Float32) => {
-            Float64
-        }
+        (Float16 | Float32, Int32 | Uint32 | Int64 | Uint64)
+        | (Int32 | Uint32 | Int64 | Uint64, Float16 | Float32)
+        | (Uint64, Int8 | Int16 | Int32 | Int64)
+        | (Int8 | Int16 | Int32 | Int64, Uint64) => Float64,
         (Float32, _) | (_, Float32) | (Float16, Int16 | Uint16) | (Int16 | Uint16, Float16) => Float32,
         (Float16, _) | (_, Float16) => Float16,
         _ => out_dtype,
@@ -1266,6 +1267,50 @@ mod tests {
             .is_empty());
         assert!(decode_delta(&[1], SampleType::Bool, Endianness::Little, SampleType::Bool, "c").is_err());
         assert!(decode_delta(&[1, 2, 3], SampleType::Int32, Endianness::Little, SampleType::Int32, "c").is_err());
+    }
+
+    #[test]
+    fn decode_delta_mixed_u64_and_signed_promotes_to_float64() {
+        // NumPy promotes mixed Uint64 + signed integer pairs (e.g. i8/u8, u8/i8) to float64.
+        // At 2^53, adding 1 in f64 rounds back to 2^53 (ties-to-even), matching numcodecs 0.17.1.
+        let base_u64 = 1_u64 << 53;
+        let raw_u64: Vec<u8> = [base_u64, 1_u64, 1_u64]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        let out_i64 = decode_delta(
+            &raw_u64,
+            SampleType::Uint64,
+            Endianness::Little,
+            SampleType::Int64,
+            "c",
+        )
+        .unwrap();
+        let vals_i64: Vec<i64> = out_i64
+            .chunks_exact(8)
+            .map(|c| i64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(vals_i64, vec![1_i64 << 53, 1_i64 << 53, 1_i64 << 53]);
+
+        // Reverse signedness pair: dtype=u8 (Uint64), astype=i8 (Int64).
+        let base_i64 = 1_i64 << 53;
+        let raw_i64: Vec<u8> = [base_i64, 1_i64, 1_i64]
+            .into_iter()
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        let out_u64 = decode_delta(
+            &raw_i64,
+            SampleType::Int64,
+            Endianness::Little,
+            SampleType::Uint64,
+            "c",
+        )
+        .unwrap();
+        let vals_u64: Vec<u64> = out_u64
+            .chunks_exact(8)
+            .map(|c| u64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(vals_u64, vec![base_u64, base_u64, base_u64]);
     }
 
     #[test]

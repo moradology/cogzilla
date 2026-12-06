@@ -105,22 +105,36 @@ impl RectilinearAxis {
         })
     }
 
-    fn with_bounds(mut self, dim: &str, bounds: &[f64]) -> Result<Self, ZarrError> {
+    #[cfg(test)]
+    fn with_bounds(self, dim: &str, bounds: &[f64]) -> Result<Self, ZarrError> {
+        self.with_bounds_with_dtype(dim, bounds, SampleType::Float64)
+    }
+
+    fn with_bounds_with_dtype(mut self, dim: &str, bounds: &[f64], dtype: SampleType) -> Result<Self, ZarrError> {
         if bounds.len() / 2 != self.centers.len() || !bounds.len().is_multiple_of(2) {
             return Err(ZarrError::InvalidSelection { detail: format!("invalid cell bounds length for {dim}") });
         }
-        let mut edges = Vec::with_capacity(self.centers.len() + 1);
+        let (eps, min_subnormal) = match dtype {
+            SampleType::Float16 => (half::f16::EPSILON.to_f64(), half::f16::from_bits(1).to_f64()),
+            SampleType::Float32 => (f32::EPSILON as f64, f32::from_bits(1) as f64),
+            _ => (f64::EPSILON, f64::from_bits(1)),
+        };
+        let mut edges: Vec<f64> = Vec::with_capacity(self.centers.len() + 1);
+        let mut prev_width: Option<f64> = None;
         for (i, (&center, &[a, b])) in self.centers.iter().zip(bounds.as_chunks::<2>().0).enumerate() {
             let (lo, hi) = (a.min(b), a.max(b));
+            let width = hi - lo;
             let (start, end) = if self.ascending { (lo, hi) } else { (hi, lo) };
+            let non_contiguous = edges.last().zip(prev_width).is_some_and(|(&prev, pw)| {
+                let min_width = pw.min(width);
+                let ulp_tol = 64.0 * (eps * prev.abs().max(start.abs())).max(min_subnormal);
+                let tol = (1e-9 * min_width).max(ulp_tol).min(1e-3 * min_width);
+                (prev - start).abs() > tol
+            });
             if !a.is_finite()
                 || !b.is_finite()
                 || !(lo < hi && lo <= center && center <= hi)
-                || edges
-                    .last()
-                    .is_some_and(|&prev: &f64| {
-                        (prev - start).abs() > 1e-9 * (hi - lo).max(prev.abs()).max(1.0)
-                    })
+                || non_contiguous
             {
                 return Err(ZarrError::IrregularGrid {
                     dim: dim.into(),
@@ -132,6 +146,7 @@ impl RectilinearAxis {
                 edges.push(start);
             }
             edges.push(end);
+            prev_width = Some(width);
         }
         self.edge_lo = edges[0];
         self.edge_hi = edges[self.centers.len()];
@@ -755,13 +770,13 @@ struct AxisCoordinates<'a> {
     name: String,
     centers: &'a [f64],
     dtype: SampleType,
-    bounds: Option<Vec<f64>>,
+    bounds: Option<(Vec<f64>, SampleType)>,
 }
 
 impl AxisCoordinates<'_> {
     fn affine_step(&self) -> Option<f64> {
         let step = check_regular_axis_with_dtype(&self.name, self.centers, self.dtype).ok()?;
-        if let Some(bounds) = &self.bounds {
+        if let Some((bounds, _)) = &self.bounds {
             let origin = self.centers[0] - step / 2.0;
             for (i, &[a, b]) in bounds.as_chunks::<2>().0.iter().enumerate() {
                 let start = origin + i as f64 * step;
@@ -777,7 +792,7 @@ impl AxisCoordinates<'_> {
     fn rectilinear(&self) -> Result<RectilinearAxis, ZarrError> {
         let axis = RectilinearAxis::from_centers(&self.name, self.centers)?;
         match &self.bounds {
-            Some(bounds) => axis.with_bounds(&self.name, bounds),
+            Some((bounds, bounds_dtype)) => axis.with_bounds_with_dtype(&self.name, bounds, *bounds_dtype),
             None => Ok(axis),
         }
     }
@@ -901,7 +916,7 @@ async fn read_axis_bounds(
     group: &GroupView<'_>,
     meta: &ArrayMeta,
     caps: &ZarrCaps,
-) -> Result<Option<Vec<f64>>, ZarrError> {
+) -> Result<Option<(Vec<f64>, SampleType)>, ZarrError> {
     let Some(attr) = meta.attributes.get("bounds") else {
         return Ok(None);
     };
@@ -927,7 +942,7 @@ async fn read_axis_bounds(
     // CF bounds use (coordinate, vertex), including when the coordinate is X.
     let dims = ArrangedDims { rank: 2, y_axis: 0, x_axis: 1, y_name: None, x_name: None, non_spatial: vec![] };
     let values = read_coord_2d_with_dims(store, &group.child_prefix(name), bounds, &dims, caps).await?;
-    Ok(Some(values))
+    Ok(Some((values, bounds.dtype)))
 }
 
 /// Check that a 1-D coordinate array has uniform spacing within tolerance, returning the step
@@ -2176,5 +2191,40 @@ mod tests {
         assert_eq!(axis.coord_to_pixel(-90.0), 0.5);
         assert!(axis.coord_to_pixel(90.0).is_finite());
         assert!(axis.coord_to_pixel(-90.5).is_finite());
+    }
+
+    #[test]
+    fn rectilinear_cf_bounds_reject_large_coordinate_gap() {
+        let base = 1_000_000_000.0;
+        let err = RectilinearAxis::from_centers("x", &[base + 0.05, base + 0.95])
+            .unwrap()
+            .with_bounds("x", &[base, base + 0.1, base + 0.9, base + 1.0])
+            .unwrap_err();
+        assert!(matches!(err, ZarrError::IrregularGrid { index: 1, .. }), "unexpected err: {err:?}");
+
+        // Genuine ULP-level rounding noise at 1e9 with 0.1-wide cells is still accepted.
+        let ok = RectilinearAxis::from_centers("x", &[base + 0.05, base + 0.15])
+            .unwrap()
+            .with_bounds("x", &[base, base + 0.1, base + 0.1 + 5e-7, base + 0.2]);
+        assert!(ok.is_ok(), "expected ULP-level rounding noise to pass: {ok:?}");
+
+        // Float32 bounds sharing an edge differing by 1 f32 ULP are accepted while real gaps fail.
+        let edge_f32 = 0.0001_f32;
+        let next_f32 = f32::from_bits(edge_f32.to_bits() + 1);
+        let ok_f32 = RectilinearAxis::from_centers("x", &[0.00005, 0.00015])
+            .unwrap()
+            .with_bounds_with_dtype(
+                "x",
+                &[0.0, edge_f32 as f64, next_f32 as f64, 0.0002],
+                SampleType::Float32,
+            );
+        assert!(ok_f32.is_ok(), "expected 1-ULP f32 bounds noise to pass: {ok_f32:?}");
+
+        // Float16 bounds sharing an edge at zero differing by 1 f16 subnormal ULP are accepted.
+        let sub_f16 = half::f16::from_bits(1).to_f64();
+        let ok_f16 = RectilinearAxis::from_centers("x", &[-0.0005, 0.0005])
+            .unwrap()
+            .with_bounds_with_dtype("x", &[-0.001, 0.0, sub_f16, 0.001], SampleType::Float16);
+        assert!(ok_f16.is_ok(), "expected 1-ULP f16 subnormal bounds noise to pass: {ok_f16:?}");
     }
 }
