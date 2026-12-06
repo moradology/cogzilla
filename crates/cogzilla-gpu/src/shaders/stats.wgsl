@@ -12,6 +12,10 @@ struct StatsParams {
     num_wg: u32,
     has_nodata: u32,
     num_bins: u32,
+    width: u32,
+    stride: u32,
+    member_min: f32,
+    member_max: f32,
     has_hist_range: u32,
     nodata_val: f32,
     h_min: f32,
@@ -23,6 +27,7 @@ struct PartialStats {
     max_val: f32,
     sum: f32,
     count: u32,
+    anchor: f32,
 }
 
 struct ResolvedStats {
@@ -35,7 +40,7 @@ struct ResolvedStats {
     h_max: f32,
     h_inv_span: f32,
     valid_count: u32,
-    _pad0: u32,
+    anchor: f32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -47,10 +52,7 @@ struct ResolvedStats {
 @group(0) @binding(4) var<storage, read_write> hist_out: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> var_partials: array<f32>;
 
-var<workgroup> sh_min: array<f32, 256>;
-var<workgroup> sh_max: array<f32, 256>;
-var<workgroup> sh_sum: array<f32, 256>;
-var<workgroup> sh_cnt: array<u32, 256>;
+var<workgroup> sh_stats: array<PartialStats, 256>;
 
 var<workgroup> sh_hist: array<atomic<u32>, 1024>;
 var<workgroup> sh_cdf: array<atomic<u32>, 1024>;
@@ -66,126 +68,88 @@ fn is_valid_pixel(v: f32) -> bool {
     return true;
 }
 
+fn logical_pixel(i: u32) -> f32 {
+    if (params.width == params.stride) { return pixels[i]; }
+    return pixels[(i / params.width) * params.stride + i % params.width];
+}
+
+// Subtract the first sample when all offsets are exact in f32 (Sterbenz's bound).
+// For a wider range, use zero: opposite extremes can overflow the subtraction.
+fn stats_anchor(first: f32, lo: f32, hi: f32) -> f32 {
+    return select(0.0, first, lo >= 0.5 * hi || hi <= 0.5 * lo);
+}
+
+fn merge_stats(a: PartialStats, b: PartialStats) -> PartialStats {
+    if (a.count == 0u) { return b; }
+    if (b.count == 0u) { return a; }
+    let lo = min(a.min_val, b.min_val);
+    let hi = max(a.max_val, b.max_val);
+    let anchor = stats_anchor(a.anchor, lo, hi);
+    let left = fma(a.anchor - anchor, f32(a.count), a.sum);
+    let right = fma(b.anchor - anchor, f32(b.count), b.sum);
+    return PartialStats(lo, hi, left + right, a.count + b.count, anchor);
+}
+
+fn reduce_group(tid: u32, local: PartialStats) {
+    sh_stats[tid] = local;
+    workgroupBarrier();
+    for (var step = 128u; step > 0u; step >>= 1u) {
+        if (tid < step) {
+            sh_stats[tid] = merge_stats(sh_stats[tid], sh_stats[tid + step]);
+        }
+        workgroupBarrier();
+    }
+}
+
 @compute @workgroup_size(256, 1, 1)
 fn stats_reduce_pass1(
     @builtin(workgroup_id) wgid: vec3<u32>,
     @builtin(num_workgroups) num_wg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let tid = lid.x;
-    let stride = num_wg.x * 256u;
-    var idx = wgid.x * 256u + tid;
-
-    var local_min: f32 = 3.402823466e+38;
-    var local_max: f32 = -3.402823466e+38;
-    var local_sum: f32 = 0.0;
-    var local_comp: f32 = 0.0;
-    var local_cnt: u32 = 0u;
-
-    while (idx < params.len) {
-        let v = pixels[idx];
-        if (is_valid_pixel(v)) {
-            local_min = min(local_min, v);
-            local_max = max(local_max, v);
-            let y = v - local_comp;
-            let t = local_sum + y;
-            local_comp = (t - local_sum) - y;
-            local_sum = t;
-            local_cnt = local_cnt + 1u;
-        }
-        idx = idx + stride;
-    }
-
-    sh_min[tid] = local_min;
-    sh_max[tid] = local_max;
-    sh_sum[tid] = local_sum;
-    sh_cnt[tid] = local_cnt;
-    workgroupBarrier();
-
-    var s: u32 = 128u;
-    while (s > 0u) {
-        if (tid < s) {
-            let c_other = sh_cnt[tid + s];
-            if (c_other > 0u) {
-                if (sh_cnt[tid] == 0u) {
-                    sh_min[tid] = sh_min[tid + s];
-                    sh_max[tid] = sh_max[tid + s];
-                } else {
-                    sh_min[tid] = min(sh_min[tid], sh_min[tid + s]);
-                    sh_max[tid] = max(sh_max[tid], sh_max[tid + s]);
-                }
-                sh_sum[tid] = sh_sum[tid] + sh_sum[tid + s];
-                sh_cnt[tid] = sh_cnt[tid] + c_other;
+    var local: PartialStats;
+    var comp = 0.0;
+    for (var i = wgid.x * 256u + lid.x; i < params.len; i += num_wg.x * 256u) {
+        let v = logical_pixel(i);
+        if (!is_valid_pixel(v)) { continue; }
+        if (local.count == 0u) {
+            local = PartialStats(v, v, 0.0, 1u, v);
+        } else {
+            local.min_val = min(local.min_val, v);
+            local.max_val = max(local.max_val, v);
+            let anchor = stats_anchor(local.anchor, local.min_val, local.max_val);
+            if (anchor != local.anchor) {
+                local.sum = fma(local.anchor, f32(local.count), local.sum);
+                local.anchor = anchor;
+                comp = 0.0;
             }
+            let y = (v - anchor) - comp;
+            let t = local.sum + y;
+            comp = (t - local.sum) - y;
+            local.sum = t;
+            local.count++;
         }
-        workgroupBarrier();
-        s = s >> 1u;
     }
-
-    if (tid == 0u) {
-        partials[wgid.x] = PartialStats(sh_min[0], sh_max[0], sh_sum[0], sh_cnt[0]);
-    }
+    reduce_group(lid.x, local);
+    if (lid.x == 0u) { partials[wgid.x] = sh_stats[0]; }
 }
 
 @compute @workgroup_size(256, 1, 1)
 fn stats_finalize_pass1(@builtin(local_invocation_id) lid: vec3<u32>) {
     let tid = lid.x;
-    var lmin: f32 = 3.402823466e+38;
-    var lmax: f32 = -3.402823466e+38;
-    var lsum: f32 = 0.0;
-    var lcnt: u32 = 0u;
-
-    var i = tid;
-    while (i < params.num_wg) {
-        let p = partials[i];
-        if (p.count > 0u) {
-            if (lcnt == 0u) {
-                lmin = p.min_val;
-                lmax = p.max_val;
-            } else {
-                lmin = min(lmin, p.min_val);
-                lmax = max(lmax, p.max_val);
-            }
-            lsum = lsum + p.sum;
-            lcnt = lcnt + p.count;
-        }
-        i = i + 256u;
+    var local: PartialStats;
+    for (var i = tid; i < params.num_wg; i += 256u) {
+        local = merge_stats(local, partials[i]);
     }
-
-    sh_min[tid] = lmin;
-    sh_max[tid] = lmax;
-    sh_sum[tid] = lsum;
-    sh_cnt[tid] = lcnt;
-    workgroupBarrier();
-
-    var s: u32 = 128u;
-    while (s > 0u) {
-        if (tid < s) {
-            let c_other = sh_cnt[tid + s];
-            if (c_other > 0u) {
-                if (sh_cnt[tid] == 0u) {
-                    sh_min[tid] = sh_min[tid + s];
-                    sh_max[tid] = sh_max[tid + s];
-                } else {
-                    sh_min[tid] = min(sh_min[tid], sh_min[tid + s]);
-                    sh_max[tid] = max(sh_max[tid], sh_max[tid + s]);
-                }
-                sh_sum[tid] = sh_sum[tid] + sh_sum[tid + s];
-                sh_cnt[tid] = sh_cnt[tid] + c_other;
-            }
-        }
-        workgroupBarrier();
-        s = s >> 1u;
-    }
-
+    reduce_group(tid, local);
     if (tid == 0u) {
-        let vc = sh_cnt[0];
+        let vc = sh_stats[0].count;
         if (vc == 0u) {
-            resolved = ResolvedStats(0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0u, 0u, 0u, 0u);
+            resolved = ResolvedStats(0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0u, 0.0, 0u, 0u);
         } else {
-            let mn = sh_min[0];
-            let mx = sh_max[0];
-            let sm = sh_sum[0];
+            let mn = sh_stats[0].min_val;
+            let mx = sh_stats[0].max_val;
+            let sm = sh_stats[0].sum;
             let avg = sm / f32(vc);
             let p_span = max(mx - mn, 1e-12);
             let hm0 = select(mn, params.h_min, params.has_hist_range != 0u);
@@ -201,7 +165,7 @@ fn stats_finalize_pass1(@builtin(local_invocation_id) lid: vec3<u32>) {
                 hm1,
                 1.0 / h_span,
                 vc,
-                0u,
+                sh_stats[0].anchor,
                 0u,
                 0u,
             );
@@ -244,16 +208,17 @@ fn stats_hist_pass2(
     let h_step = (h_max - h_min) / n_bins_f;
 
     while (idx < params.len) {
-        let v = pixels[idx];
+        let v = logical_pixel(idx);
         if (is_valid_pixel(v)) {
-            let d = v - avg;
-            local_var = local_var + d * d;
+            // Expand (s - avg)^2 so Metal fast-math cannot reassociate (v - anchor) - avg into v - (anchor + avg).
+            let s = v - resolved.anchor;
+            local_var = local_var + (s * s + avg * (avg - 2.0 * s));
 
             let cdf_f = floor((v - p_min) * p_inv * 1024.0);
             let cdf_bin = u32(clamp(cdf_f, 0.0, 1023.0));
             atomicAdd(&sh_cdf[cdf_bin], 1u);
 
-            if (params.has_hist_range == 0u || (v >= h_min && v <= h_max)) {
+            if (params.has_hist_range == 0u || (v >= params.member_min && v <= params.member_max)) {
                 let hf = floor((v - h_min) * h_inv * n_bins_f);
                 var hbin = u32(clamp(hf, 0.0, f32(max_bin)));
                 // Match numpy.histogram (`edges[i] <= v < edges[i + 1]`, last bin closed):

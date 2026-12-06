@@ -174,8 +174,8 @@ fn eval_speckle_from_shared(lx: u32, ly: u32, r_u: u32) -> f32 {
             } else {
                 let alpha = (1.0 + cu2) / (ci2 - cu2);
                 let b = alpha - looks - 1.0;
-                let disc = max(b * b * mu * mu + 4.0 * alpha * looks * mu * z, 0.0);
-                filtered = (b * mu + sqrt(disc)) / (2.0 * alpha);
+                let disc = max(b * b + 4.0 * alpha * looks * (z / mu), 0.0);
+                filtered = mu * ((b + sqrt(disc)) / (2.0 * alpha));
             }
         }
     }

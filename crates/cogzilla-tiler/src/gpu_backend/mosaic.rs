@@ -362,7 +362,7 @@ impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession {
 impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
     fn should_use_gpu(
         &self,
-        _op: cogzilla_zarr::TemporalOp,
+        op: cogzilla_zarr::TemporalOp,
         num_slices: usize,
         slot_count: usize,
         tw: usize,
@@ -370,6 +370,12 @@ impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
     ) -> bool {
         if !self.ctx.is_healthy() {
             self.record_fallback(GpuFallbackReason::Unhealthy);
+            return false;
+        }
+        // The Zarr hook passes only f32 times. A slope requires the original f64
+        // times: two valid observations can collapse even when a third time differs.
+        if op == cogzilla_zarr::TemporalOp::TrendSlope {
+            self.record_fallback(GpuFallbackReason::Unsupported);
             return false;
         }
         let Some(slot_plane) = tw.checked_mul(th) else {

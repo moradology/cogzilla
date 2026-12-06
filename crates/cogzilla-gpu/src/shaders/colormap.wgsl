@@ -8,7 +8,7 @@ struct ColormapParams {
     mode: u32,
     rescale_min: f32,
     inv_range_255: f32,
-    _pad0: u32,
+    nodata_merged: u32,
     /// 0 = Separable1D, 1 = Grid2D (17x17 control grid), 2 = Exact2D (dst_w * dst_h)
     coord_mode: u32,
     /// GDAL widened kernel scales (>= 1.0); values <= 1.0 take the fixed-tap fast path.
@@ -35,7 +35,7 @@ fn fused_colormap_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let uv = eval_uv(px, py);
-    let val = sample_mode(uv.x, uv.y);
+    let val = sample_mode(uv.x, uv.y, params.scale_x, params.scale_y);
     dst_words[py * params.dst_w + px] = value_to_rgba8(val);
 }
 
@@ -47,7 +47,7 @@ fn resample_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let uv = eval_uv(px, py);
-    let val = sample_mode(uv.x, uv.y);
+    let val = sample_mode(uv.x, uv.y, params.scale_x, params.scale_y);
     dst_words[py * params.dst_w + px] = bitcast<u32>(val);
 }
 
@@ -68,7 +68,7 @@ fn fused_colormap_indexed_u8(@builtin(global_invocation_id) gid: vec3<u32>) {
         let px = base_x + k;
         if (px < params.dst_w) {
             let uv = eval_uv(px, py);
-            let val = sample_mode(uv.x, uv.y);
+            let val = sample_mode(uv.x, uv.y, params.scale_x, params.scale_y);
             let idx = value_to_indexed_u8(val);
             packed = packed | ((idx & 0xffu) << (k * 8u));
         }

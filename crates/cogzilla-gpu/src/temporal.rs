@@ -199,7 +199,7 @@ impl GpuTemporalReducer {
             label: Some("cogzilla-temporal-bgl"),
             entries: &[
                 bgl_uniform(0),
-                bgl_storage_rw(1),
+                bgl_storage_ro(1),
                 bgl_storage_ro(2),
                 bgl_storage_rw(3),
                 bgl_storage_rw(4),
@@ -642,6 +642,7 @@ impl GpuTemporalReducer {
     ///
     /// Automatically shards across `T` (with in-encoder Chan parallel merge) when spatial dims are
     /// small relative to `T`, and streams across temporal chunks if the cube exceeds GPU buffer limits.
+    /// For slopes, distinct observation times must remain distinguishable in `t_vals`.
     pub fn reduce_cube(
         &mut self,
         op: TemporalOp,
@@ -1097,7 +1098,7 @@ mod tests {
     fn temporal_bind_group_layout_entries_match_wgsl_bindings() {
         let entries = [
             bgl_uniform(0),
-            bgl_storage_rw(1),
+            bgl_storage_ro(1),
             bgl_storage_ro(2),
             bgl_storage_rw(3),
             bgl_storage_rw(4),
@@ -1114,14 +1115,16 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(
-            entries[2].ty,
-            wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                ..
-            }
-        ));
-        for idx in [1usize, 3, 4, 5] {
+        for entry in &entries[1..=2] {
+            assert!(matches!(
+                entry.ty,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    ..
+                }
+            ));
+        }
+        for idx in [3usize, 4, 5] {
             assert!(matches!(
                 entries[idx].ty,
                 wgpu::BindingType::Buffer {

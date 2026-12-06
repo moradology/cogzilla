@@ -20,7 +20,7 @@ fn fmod_f32(x: f32, y: f32) -> f32 {
     let sx: u32 = ux & 0x80000000u;
     ux = ux & 0x7fffffffu;
     uy = uy & 0x7fffffffu;
-    if (uy == 0u || ex == 0xff || ey == 0xff) {
+    if (uy == 0u || ex == 0xff || uy > 0x7f800000u) {
         return nan_f32();
     }
     if (ux <= uy) {
@@ -133,10 +133,11 @@ fn eval_expr_vm_range(
                 } else if (b == 0.0) {
                     stack[sp - 1u] = 1.0;
                 } else if (a == 0.0) {
-                    stack[sp - 1u] = select(nan_f32(), 0.0, b > 0.0);
+                    let odd = trunc(b) == b && b - 2.0 * floor(b * 0.5) == 1.0;
+                    stack[sp - 1u] = select(nan_f32(), select(0.0, a, odd), b > 0.0);
                 } else if (trunc(b) == b && abs(b) <= 16.0) {
                     var n = u32(abs(b));
-                    var base = a;
+                    var base = select(a, 1.0 / a, b < 0.0);
                     var acc: f32 = 1.0;
                     while (n > 0u) {
                         if ((n & 1u) != 0u) {
@@ -147,11 +148,7 @@ fn eval_expr_vm_range(
                             base = base * base;
                         }
                     }
-                    if (b < 0.0) {
-                        stack[sp - 1u] = select(1.0 / acc, nan_f32(), acc == 0.0);
-                    } else {
-                        stack[sp - 1u] = acc;
-                    }
+                    stack[sp - 1u] = acc;
                 } else if (a > 0.0) {
                     stack[sp - 1u] = pow(a, b);
                 } else if (trunc(b) == b) {

@@ -126,6 +126,10 @@ mod tests {
             ("TERRAIN_WGSL", crate::shaders::TERRAIN_WGSL),
             ("EXPR_WGSL", crate::shaders::EXPR_WGSL),
             ("SPECKLE_WGSL", crate::shaders::SPECKLE_WGSL),
+            ("STATS_WGSL", crate::shaders::STATS_WGSL),
+            ("WEIGHTED_STATS_WGSL", crate::shaders::WEIGHTED_STATS_WGSL),
+            ("WEIGHTED_EXPR_WGSL", crate::shaders::WEIGHTED_EXPR_WGSL),
+            ("TEMPORAL_WELFORD_WGSL", crate::shaders::TEMPORAL_WELFORD_WGSL),
         ] {
             let module = wgpu::naga::front::wgsl::parse_str(src)
                 .unwrap_or_else(|e| panic!("{name} must parse: {e}"));

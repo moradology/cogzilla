@@ -44,6 +44,17 @@ pub fn pack_rgb_lut(rgb: &[[u8; 3]; 256]) -> [u32; 256] {
     packed
 }
 
+/// Closest adjacent RGB pair, using the same distance and first-tie rule as the PNG palette.
+pub(crate) fn nodata_merged(lut: &[u32; 256]) -> u32 {
+    (1..256)
+        .min_by_key(|&i| {
+            let a = lut[i - 1].to_le_bytes();
+            let b = lut[i].to_le_bytes();
+            (0..3).map(|k| u32::from(a[k].abs_diff(b[k])).pow(2)).sum::<u32>()
+        })
+        .unwrap_or(1) as u32
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;

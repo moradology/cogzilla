@@ -53,7 +53,7 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
         // First
         for (var s: u32 = 0u; s < n; s = s + 1u) {
             let v = scene_planes[base_off + s * params.plane_stride + px_idx];
-            if (is_finite_f32(v)) {
+            if (!is_nan_f32(v)) {
                 return v;
             }
         }
@@ -66,7 +66,7 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
         var count: u32 = 0u;
         for (var s: u32 = 0u; s < n; s = s + 1u) {
             let v = scene_planes[base_off + s * params.plane_stride + px_idx];
-            if (is_finite_f32(v)) {
+            if (!is_nan_f32(v)) {
                 if (count == 0u || v > best) {
                     best = v;
                 }
@@ -82,7 +82,7 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
         var count: u32 = 0u;
         for (var s: u32 = 0u; s < n; s = s + 1u) {
             let v = scene_planes[base_off + s * params.plane_stride + px_idx];
-            if (is_finite_f32(v)) {
+            if (!is_nan_f32(v)) {
                 if (count == 0u || v < best) {
                     best = v;
                 }
@@ -95,15 +95,21 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
     if (params.method == 3u) {
         // Mean: Welford online mean with per-term scaling so 4+ scenes near ±3.4e38 never overflow to Inf.
         var mean = 0.0;
+        var inf_bits = 0u;
         var count: u32 = 0u;
         for (var s: u32 = 0u; s < n; s = s + 1u) {
             let v = scene_planes[base_off + s * params.plane_stride + px_idx];
-            if (is_finite_f32(v)) {
+            if (!is_nan_f32(v) && !is_finite_f32(v)) {
+                let bits = bitcast<u32>(v);
+                if (inf_bits != 0u && bits != inf_bits) { return nan_f32(); }
+                inf_bits = bits;
+            } else if (is_finite_f32(v)) {
                 count += 1u;
                 let inv_c = 1.0 / f32(count);
                 mean = mean + (v * inv_c - mean * inv_c);
             }
         }
+        if (inf_bits != 0u) { return bitcast<f32>(inf_bits); }
         return select(nan_f32(), mean, count > 0u);
     }
 
@@ -133,6 +139,7 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
             }
             let a = vals[mid - 1u];
             let b = vals[mid];
+            if (!is_finite_f32(a) || !is_finite_f32(b)) { return (a + b) * 0.5; }
             // Same-sign: `a + 0.5 * (b - a)` avoids Metal fast-math factoring `0.5*a + 0.5*b` into `0.5*(a+b)`.
             // Opposite-sign: `a + b` cannot overflow.
             if ((a < 0.0) == (b < 0.0)) {
@@ -167,18 +174,21 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
 
     if (params.method == 5u) {
         // Stdev (Welford's online algorithm for numerical stability in f32)
+        var anchor = 0.0;
         var mean = 0.0;
         var m2 = 0.0;
         var count: u32 = 0u;
         for (var s: u32 = 0u; s < n; s = s + 1u) {
             let v = scene_planes[base_off + s * params.plane_stride + px_idx];
-            if (is_finite_f32(v)) {
-                count += 1u;
-                let delta = v - mean;
-                mean += delta / f32(count);
-                let delta2 = v - mean;
-                m2 += delta * delta2;
-            }
+            if (is_nan_f32(v)) { continue; }
+            if (!is_finite_f32(v)) { return nan_f32(); }
+            if (count == 0u) { anchor = v; }
+            let shifted = v - anchor;
+            count += 1u;
+            let delta = shifted - mean;
+            mean += delta / f32(count);
+            let delta2 = shifted - mean;
+            m2 += delta * delta2;
         }
         if (count == 0u) {
             return nan_f32();
@@ -191,7 +201,7 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
         var count: u32 = 0u;
         for (var s: u32 = 0u; s < n; s = s + 1u) {
             let v = scene_planes[base_off + s * params.plane_stride + px_idx];
-            if (is_finite_f32(v)) {
+            if (!is_nan_f32(v)) {
                 count += 1u;
             }
         }
@@ -304,11 +314,15 @@ fn medoid_select_scene(px_idx: u32, nb: u32) -> i32 {
                 count += 1u;
             }
         }
-        let med = interp_sorted_quantile(&vals, count, 0.5);
+        let lo = vals[(count - 1u) / 2u];
+        let hi = vals[count / 2u];
         for (var s: u32 = 0u; s < n; s = s + 1u) {
             if ((valid_mask & (1u << s)) != 0u) {
-                let diff = scene_planes[band_off + s * params.plane_stride + px_idx] - med;
-                dists[s] = dists[s] + diff * diff;
+                let v = scene_planes[band_off + s * params.plane_stride + px_idx];
+                // Expand (0.5*(v-lo) + 0.5*(v-hi))^2 so Metal fast-math cannot factor v - 0.5*(lo + hi).
+                let d_lo = v - lo;
+                let d_hi = v - hi;
+                dists[s] = dists[s] + 0.25 * (d_lo * d_lo + 2.0 * d_lo * d_hi + d_hi * d_hi);
             }
         }
     }

@@ -10,7 +10,7 @@ use crate::wgpu_util::{
     encode_compute_pass, unpack_indexed_u8,
 };
 
-const MAX_RETAINED_COORD_CAP: usize = 256 * 64;
+const MAX_RETAINED_COORD_CAP: usize = (256 + 1) * 64;
 const MAX_RETAINED_OUT_WORDS: usize = 64 * 256 * 64;
 
 const U_BUF_SPEC: BufSpec = BufSpec {
@@ -35,11 +35,11 @@ struct BatchParams {
     tile_h: u32,
     batch_size: u32,
     mode: u32,
-    scale_x: f32,
+    nodata_merged: u32,
     rescale_min: f32,
     inv_range_255: f32,
     _pad0: u32,
-    scale_y: f32,
+    _pad1: u32,
 }
 
 /// A single tile's separable 1D `(u_coords, v_coords)` inside a micro-batch.
@@ -233,28 +233,6 @@ impl GpuTileBatcher {
             }
         }
 
-        let (scale_x, scale_y) = if matches!(mode, GpuColormapMode::Nearest) {
-            (1.0, 1.0)
-        } else {
-            let (mut sx, mut sy) = (1.0f32, 1.0f32);
-            for t in tiles {
-                let (dx, dy) = crate::coalesce::separable_coord_scale(t.u_coords, t.v_coords);
-                let tx = crate::coalesce::gdal_kernel_scale(dx);
-                let ty = crate::coalesce::gdal_kernel_scale(dy);
-                if tx > crate::coalesce::MAX_GPU_WIDENED_SCALE
-                    || ty > crate::coalesce::MAX_GPU_WIDENED_SCALE
-                {
-                    return Err(GpuError::Unsupported(format!(
-                        "widened downsampling scale ({tx}x{ty}) exceeds GPU shader limit ({}x)",
-                        crate::coalesce::MAX_GPU_WIDENED_SCALE
-                    )));
-                }
-                sx = sx.max(tx);
-                sy = sy.max(ty);
-            }
-            (sx, sy)
-        };
-
         let words_per_row = match output {
             GpuPixelOutput::Rgba8 => tile_w,
             GpuPixelOutput::IndexedU8 => tile_w.div_ceil(4),
@@ -262,16 +240,34 @@ impl GpuTileBatcher {
         let tile_words = words_per_row * tile_h;
         let total_words = tile_words * batch_size;
 
-        let u_total = tile_w * batch_size;
-        let v_total = tile_h * batch_size;
-        self.ensure_capacities(u_total, v_total, total_words)?;
+        let u_total = (tile_w + 1) * batch_size;
+        let v_total = (tile_h + 1) * batch_size;
 
         self.u_scratch.clear();
         self.v_scratch.clear();
+        // Prefix each axis with its own kernel scale, alongside that tile's coordinates.
         for t in tiles {
+            let (sx, sy) = if mode == GpuColormapMode::Nearest {
+                (1.0, 1.0)
+            } else {
+                let (dx, dy) = crate::coalesce::separable_coord_scale(t.u_coords, t.v_coords);
+                (
+                    crate::coalesce::gdal_kernel_scale(dx),
+                    crate::coalesce::gdal_kernel_scale(dy),
+                )
+            };
+            if sx.max(sy) > crate::coalesce::MAX_GPU_WIDENED_SCALE {
+                return Err(GpuError::Unsupported(format!(
+                    "unsupported batch kernel scale ({sx}x{sy})"
+                )));
+            }
+            self.u_scratch.push(sx);
+            self.v_scratch.push(sy);
             self.u_scratch.extend_from_slice(t.u_coords);
             self.v_scratch.extend_from_slice(t.v_coords);
         }
+
+        self.ensure_capacities(u_total, v_total, total_words)?;
 
         let inv_range_255 = 255.0 / crate::wgpu_util::safe_range(rescale_min, rescale_max);
         let params = BatchParams {
@@ -282,11 +278,15 @@ impl GpuTileBatcher {
             tile_h: tile_h as u32,
             batch_size: batch_size as u32,
             mode: mode.as_u32(),
-            scale_x,
+            nodata_merged: if output == GpuPixelOutput::IndexedU8 {
+                crate::colormap::nodata_merged(lut_rgba_u32)
+            } else {
+                0
+            },
             rescale_min,
             inv_range_255,
             _pad0: 0,
-            scale_y,
+            _pad1: 0,
         };
 
         self.queue
@@ -459,7 +459,8 @@ mod tests {
         let lut_u32 = pack_rgb_lut(&lut.rgb);
         let rmin = 500.0f32;
         let rmax = 1500.0f32;
-        let inv254 = 254.0 / (rmax - rmin);
+        let inv255 = 255.0 / (rmax - rmin);
+        let merged = lut.nodata_plte().1;
 
         let batch_out = batcher
             .render_batch(
@@ -491,7 +492,8 @@ mod tests {
                     } else if g == 0 {
                         mask_err += 1;
                     } else {
-                        let c = 1 + ((val - rmin) * inv254).clamp(0.0, 254.0) as i32;
+                        let v = ((val - rmin) * inv255).clamp(0.0, 255.0) as u8;
+                        let c = i32::from(v + u8::from(v < merged));
                         max_diff = max_diff.max((c - g as i32).abs());
                     }
                 }
@@ -524,11 +526,11 @@ mod tests {
             tile_h: 128,
             batch_size: 16,
             mode: GpuColormapMode::Lanczos3.as_u32(),
-            scale_x: 2.5,
+            nodata_merged: 142,
             rescale_min: -40.25,
             inv_range_255: 255.0 / 100.0,
             _pad0: 0,
-            scale_y: 1.75,
+            _pad1: 0,
         };
         let bytes = bytemuck::bytes_of(&params);
         assert_eq!(&bytes[0..4], &1024u32.to_le_bytes());
@@ -538,11 +540,11 @@ mod tests {
         assert_eq!(&bytes[16..20], &128u32.to_le_bytes());
         assert_eq!(&bytes[20..24], &16u32.to_le_bytes());
         assert_eq!(&bytes[24..28], &2u32.to_le_bytes());
-        assert_eq!(&bytes[28..32], &2.5f32.to_bits().to_le_bytes());
+        assert_eq!(&bytes[28..32], &142u32.to_le_bytes());
         assert_eq!(&bytes[32..36], &(-40.25f32).to_bits().to_le_bytes());
         assert_eq!(&bytes[36..40], &(255.0f32 / 100.0).to_bits().to_le_bytes());
         assert_eq!(&bytes[40..44], &0u32.to_le_bytes());
-        assert_eq!(&bytes[44..48], &1.75f32.to_bits().to_le_bytes());
+        assert_eq!(&bytes[44..48], &0u32.to_le_bytes());
     }
 
     #[test]
