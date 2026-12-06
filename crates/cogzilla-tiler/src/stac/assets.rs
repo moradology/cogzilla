@@ -53,19 +53,7 @@ impl<S: ByteStore> std::fmt::Debug for StacRasterAsset<S> {
 impl<S: ByteStore> StacRasterAsset<S> {
     pub fn band_count(&self) -> u16 {
         match self {
-            Self::Cog(cog) => {
-                let ifd = cog.index.full_res();
-                if cogzilla_codec::alpha_channel_index(
-                    ifd.samples_per_pixel as usize,
-                    &ifd.extra_samples,
-                )
-                .is_some()
-                {
-                    ifd.samples_per_pixel.saturating_sub(1).max(1)
-                } else {
-                    ifd.samples_per_pixel
-                }
-            }
+            Self::Cog(cog) => crate::output::data_band_count(cog.index.full_res()),
             #[cfg(feature = "zarr")]
             Self::Zarr(_) => 1,
             #[cfg(not(feature = "zarr"))]

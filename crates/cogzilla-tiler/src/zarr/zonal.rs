@@ -804,26 +804,17 @@ fn project_line_lonlat_to_pixel_for_zarr(
     }
     let is_geo_dataset = geo.crs.model.is_geographic();
     let is_wgs84_geo = geo.crs.model.is_wgs84_degrees();
-    let max_step_deg = if total_vertices_hint > 2048 { 0.1 } else { 0.01 };
     let mut crs_pts: Vec<(f64, f64)> = Vec::with_capacity(line.len());
-    let to_crs = |lon: f64, lat: f64| {
-        lonlat_to_dataset_crs(&geo.crs.model, is_geo_dataset, is_wgs84_geo, lon_shift_deg, lon, lat)
-    };
-    for i in 0..line.len() {
-        let (x0, y0) = line[i];
-        crs_pts.push(to_crs(x0, y0));
-        if i + 1 < line.len() {
-            let (x1, y1) = line[i + 1];
-            let dist = (x1 - x0).hypot(y1 - y0);
-            if dist > max_step_deg {
-                let segs = ((dist / max_step_deg).ceil() as usize).clamp(1, 64);
-                for k in 1..segs {
-                    let t = k as f64 / segs as f64;
-                    crs_pts.push(to_crs(x0 + t * (x1 - x0), y0 + t * (y1 - y0)));
-                }
-            }
-        }
-    }
+    cogzilla_zonal::visit_densified_lonlat(line, true, total_vertices_hint, false, |lon, lat| {
+        crs_pts.push(lonlat_to_dataset_crs(
+            &geo.crs.model,
+            is_geo_dataset,
+            is_wgs84_geo,
+            lon_shift_deg,
+            lon,
+            lat,
+        ));
+    });
 
     let nx = rect.x.centers.len();
     let ny = rect.y.centers.len();
