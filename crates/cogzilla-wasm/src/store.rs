@@ -437,50 +437,9 @@ mod imp {
     };
 
     #[derive(Clone)]
-    enum ClonedIoError {
-        HttpStatus { status: u16, url: String },
-        SourceChanged { url: String },
-        RangeNotSupported { url: String },
-        ResponseTooLarge { limit: usize, actual: Option<u64> },
-        Unsupported(String),
-        Transport(String),
-    }
-
-    impl ClonedIoError {
-        fn from_io(err: &IoError) -> Self {
-            match err {
-                IoError::HttpStatus { status, url } => Self::HttpStatus {
-                    status: *status,
-                    url: url.clone(),
-                },
-                IoError::SourceChanged { url } => Self::SourceChanged { url: url.clone() },
-                IoError::RangeNotSupported { url } => Self::RangeNotSupported { url: url.clone() },
-                IoError::ResponseTooLarge { limit, actual } => Self::ResponseTooLarge {
-                    limit: *limit,
-                    actual: *actual,
-                },
-                IoError::Unsupported(s) => Self::Unsupported(s.clone()),
-                other => Self::Transport(other.to_string()),
-            }
-        }
-
-        fn into_io(self) -> IoError {
-            match self {
-                Self::HttpStatus { status, url } => IoError::HttpStatus { status, url },
-                Self::SourceChanged { url } => IoError::SourceChanged { url },
-                Self::RangeNotSupported { url } => IoError::RangeNotSupported { url },
-                Self::ResponseTooLarge { limit, actual } => {
-                    IoError::ResponseTooLarge { limit, actual }
-                }
-                Self::Unsupported(s) => IoError::Unsupported(s),
-                Self::Transport(s) => IoError::Transport(s),
-            }
-        }
-    }
-
     struct FlightEntry<T> {
         promise: js_sys::Promise,
-        outcome: Rc<RefCell<Option<Result<T, ClonedIoError>>>>,
+        outcome: Rc<RefCell<Option<Result<T, IoError>>>>,
         subscribers: std::cell::Cell<usize>,
         abort_controller: Option<JsValue>,
     }
@@ -708,8 +667,7 @@ mod imp {
                     Some((a, s)) => (Some(a), Some(s)),
                     None => (None, None),
                 };
-                let outcome: Rc<RefCell<Option<Result<T, ClonedIoError>>>> =
-                    Rc::new(RefCell::new(None));
+                let outcome: Rc<RefCell<Option<Result<T, IoError>>>> = Rc::new(RefCell::new(None));
                 let outcome_w = Rc::clone(&outcome);
                 let telemetry = self.telemetry.clone();
                 let in_flight = Rc::clone(&self.backend.in_flight);
@@ -717,16 +675,12 @@ mod imp {
                 let entry_ref: Rc<RefCell<Option<FlightSlot<T>>>> = Rc::new(RefCell::new(None));
                 let entry_ref_w = Rc::clone(&entry_ref);
                 let p = future_to_promise(async move {
-                    let stored = match fetch(sig).await {
-                        Ok(val) => {
-                            let n = remote_bytes(&val);
-                            if n > 0 {
-                                telemetry.write(|t| t.remote_bytes_fetched += n);
-                            }
-                            Ok(val)
+                    let stored = fetch(sig).await.inspect(|val| {
+                        let n = remote_bytes(val);
+                        if n > 0 {
+                            telemetry.write(|t| t.remote_bytes_fetched += n);
                         }
-                        Err(e) => Err(ClonedIoError::from_io(&e)),
-                    };
+                    });
                     *outcome_w.borrow_mut() = Some(stored);
                     if let Some(me) = entry_ref_w.borrow_mut().take() {
                         let mut guard = in_flight.borrow_mut();
@@ -756,12 +710,13 @@ mod imp {
                 entry: Rc::clone(&entry),
             };
             let _ = JsFuture::from(entry.promise.clone()).await;
-            let res = entry.outcome.borrow().clone().unwrap_or_else(|| {
-                Err(ClonedIoError::Transport(format!(
+            match entry.outcome.borrow().as_ref() {
+                Some(Ok(v)) => Ok(v.clone()),
+                Some(Err(e)) => Err(crate::coalescer::clone_io_error(e)),
+                None => Err(IoError::Transport(format!(
                     "in-flight {label} promise resolved without outcome"
-                )))
-            });
-            res.map_err(ClonedIoError::into_io)
+                ))),
+            }
         }
     }
 
