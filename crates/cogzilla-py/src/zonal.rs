@@ -392,6 +392,46 @@ struct ZonalRunOpts {
     exact: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn eval_zone_features<R: DatasetReader>(
+    reader: &R,
+    features: impl IntoIterator<Item = ZoneFeature>,
+    crs: Option<&CrsModel>,
+    id_field: Option<&str>,
+    row_idx: &mut u64,
+    max_size: u32,
+    read_opts: &ReadOpts,
+    stats_opts: &StatsOptions,
+    exact: bool,
+    records: &mut Vec<ZoneStatsRecord>,
+) -> Result<(), cogzilla_tiler::TilerError> {
+    for feat in features {
+        let props: serde_json::Map<String, serde_json::Value> = feat
+            .properties
+            .into_iter()
+            .map(|(k, v)| (k, zone_value_to_json(&v)))
+            .collect();
+        let id = id_field
+            .and_then(|k| props.get(k).cloned())
+            .or_else(|| feat.id.as_ref().map(zone_value_to_json))
+            .unwrap_or_else(|| serde_json::Value::from(*row_idx));
+        *row_idx += 1;
+        let (pm, bbox) = PolygonMask::from_zone_geometry_in_crs(&feat.geometry, crs)
+            .map_err(|e| cogzilla_tiler::TilerError::BadRequest(e.to_string()))?;
+        let statistics = compute_dataset_polygon_stats_mode(
+            reader, &pm, bbox, max_size, read_opts, stats_opts, exact,
+        )
+        .await?;
+        records.push(ZoneStatsRecord {
+            id,
+            properties: props,
+            geometry: None,
+            statistics,
+        });
+    }
+    Ok(())
+}
+
 async fn run_zonal_on_reader<R: DatasetReader + 'static>(
     store: crate::store::PyByteStore,
     reader: Arc<R>,
@@ -428,114 +468,41 @@ async fn run_zonal_on_reader<R: DatasetReader + 'static>(
                 let mut records = Vec::new();
                 let mut row_idx = 0u64;
                 while let Some(batch) = stream.next_batch().await? {
-                    for feat in batch {
-                        let mut props = serde_json::Map::new();
-                        for (k, v) in feat.properties {
-                            props.insert(k, zone_value_to_json(&v));
-                        }
-                        let id = stream_opts
-                            .id_field
-                            .as_ref()
-                            .and_then(|k| props.get(k).cloned())
-                            .or_else(|| feat.id.as_ref().map(zone_value_to_json))
-                            .unwrap_or_else(|| serde_json::Value::from(row_idx));
-                        row_idx += 1;
-                        let (pm, bbox) = PolygonMask::from_zone_geometry_in_crs(
-                            &feat.geometry,
-                            resolved_crs.as_ref(),
-                        )
-                        .map_err(|e| cogzilla_tiler::TilerError::BadRequest(e.to_string()))?;
-                        let stats_json = compute_dataset_polygon_stats_mode(
-                            reader.as_ref(),
-                            &pm,
-                            bbox,
-                            max_size,
-                            &read_opts,
-                            &stats_opts,
-                            false,
-                        )
-                        .await?;
-                        records.push(ZoneStatsRecord {
-                            id,
-                            properties: props,
-                            geometry: None,
-                            statistics: stats_json,
-                        });
-                    }
+                    eval_zone_features(
+                        reader.as_ref(),
+                        batch,
+                        resolved_crs.as_ref(),
+                        stream_opts.id_field.as_deref(),
+                        &mut row_idx,
+                        max_size,
+                        &read_opts,
+                        &stats_opts,
+                        false,
+                        &mut records,
+                    )
+                    .await?;
                 }
                 Ok(records)
             }
         }
         ZonesInput::GeoJson(val) => {
-            let crs = extract_geojson_crs(&val)
-                .map_err(|e| cogzilla_tiler::TilerError::BadRequest(e.to_string()))?;
-            let items: Vec<(serde_json::Value, serde_json::Map<String, serde_json::Value>, &serde_json::Value)> =
-                match val.get("type").and_then(|v| v.as_str()) {
-                    Some("FeatureCollection") => val
-                        .get("features")
-                        .and_then(|f| f.as_array())
-                        .ok_or_else(|| {
-                            cogzilla_tiler::TilerError::BadRequest(
-                                "FeatureCollection missing 'features'".into(),
-                            )
-                        })?
-                        .iter()
-                        .enumerate()
-                        .map(|(i, f)| {
-                            let props = f
-                                .get("properties")
-                                .and_then(|p| p.as_object())
-                                .cloned()
-                                .unwrap_or_default();
-                            let id = id_field
-                                .as_ref()
-                                .and_then(|k| props.get(k).cloned())
-                                .or_else(|| f.get("id").cloned())
-                                .unwrap_or_else(|| serde_json::Value::from(i as u64));
-                            (id, props, f)
-                        })
-                        .collect(),
-                    Some("Feature") => {
-                        let props = val
-                            .get("properties")
-                            .and_then(|p| p.as_object())
-                            .cloned()
-                            .unwrap_or_default();
-                        let id = id_field
-                            .as_ref()
-                            .and_then(|k| props.get(k).cloned())
-                            .or_else(|| val.get("id").cloned())
-                            .unwrap_or_else(|| serde_json::Value::from(0u64));
-                        vec![(id, props, &val)]
-                    }
-                    _ => vec![(serde_json::Value::from(0u64), serde_json::Map::new(), &val)],
-                };
-
-            let mut records = Vec::with_capacity(items.len());
-            for (id, props, feat_val) in items {
-                let (pm, bbox) = if let Some(ref c) = crs {
-                    PolygonMask::from_geojson_in_crs(feat_val, Some(c))
-                } else {
-                    PolygonMask::from_geojson(feat_val)
-                }
-                .map_err(|e| cogzilla_tiler::TilerError::BadRequest(e.to_string()))?;
-                let stats_json = compute_dataset_polygon_stats_mode(
-                    reader.as_ref(),
-                    &pm,
-                    bbox,
-                    max_size,
-                    &read_opts,
-                    &stats_opts,
-                    exact,
-                )
-                .await?;
-                records.push(ZoneStatsRecord {
-                    id,
-                    properties: props,
-                    geometry: None,
-                    statistics: stats_json,
-                });
-            }
+            let (features, crs) = geojson_value_to_zone_features_with_crs(&val)
+                .map_err(cogzilla_tiler::TilerError::BadRequest)?;
+            let mut records = Vec::with_capacity(features.len());
+            let mut row_idx = 0u64;
+            eval_zone_features(
+                reader.as_ref(),
+                features,
+                crs.as_ref(),
+                id_field.as_deref(),
+                &mut row_idx,
+                max_size,
+                &read_opts,
+                &stats_opts,
+                exact,
+                &mut records,
+            )
+            .await?;
             Ok(records)
         }
     }
