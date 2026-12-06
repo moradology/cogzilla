@@ -87,6 +87,108 @@ pub(crate) fn create_compute_pipeline(
     })
 }
 
+/// Record a single compute pass binding `bind_group` at slot 0 and dispatching `workgroups`.
+#[inline]
+pub(crate) fn encode_compute_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    pipeline: &wgpu::ComputePipeline,
+    bind_group: &wgpu::BindGroup,
+    workgroups: (u32, u32, u32),
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some(label),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bind_group, &[]);
+    pass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
+}
+
+/// Create an unmapped `wgpu::Buffer` with the given byte size and usage.
+#[inline]
+pub(crate) fn create_buf(
+    device: &wgpu::Device,
+    label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage,
+        mapped_at_creation: false,
+    })
+}
+
+/// Create an unmapped `UNIFORM | COPY_DST` buffer sized for `T`.
+#[inline]
+pub(crate) fn create_uniform_buf<T>(device: &wgpu::Device, label: &str) -> wgpu::Buffer {
+    create_buf(
+        device,
+        label,
+        std::mem::size_of::<T>() as u64,
+        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    )
+}
+
+/// Declarative specification for a growable/shrinkable GPU storage buffer.
+#[derive(Clone, Copy)]
+pub(crate) struct BufSpec {
+    pub(crate) label: &'static str,
+    pub(crate) elem_bytes: usize,
+    pub(crate) min_bytes: usize,
+    pub(crate) usage: wgpu::BufferUsages,
+    pub(crate) max_retained: usize,
+}
+
+impl BufSpec {
+    pub(crate) fn alloc(self, device: &wgpu::Device, elems: usize) -> wgpu::Buffer {
+        let bytes = elems.saturating_mul(self.elem_bytes).max(self.min_bytes);
+        create_buf(device, self.label, bytes as u64, self.usage)
+    }
+
+    pub(crate) fn new_shrinkable(self, device: &wgpu::Device) -> ShrinkableBuffer<wgpu::Buffer> {
+        ShrinkableBuffer::new(self.alloc(device, self.max_retained), self.max_retained)
+    }
+
+    pub(crate) fn grow_exact(
+        self,
+        device: &wgpu::Device,
+        buf: &mut ShrinkableBuffer<wgpu::Buffer>,
+        elems: usize,
+    ) -> Result<(), GpuError> {
+        buf.grow_to(elems, |cap| {
+            with_error_scopes(device, || self.alloc(device, cap))
+        })
+    }
+
+    pub(crate) fn grow_pow2(
+        self,
+        device: &wgpu::Device,
+        buf: &mut ShrinkableBuffer<wgpu::Buffer>,
+        elems: usize,
+        max_elems: Option<usize>,
+    ) -> Result<(), GpuError> {
+        if elems <= buf.capacity() {
+            return Ok(());
+        }
+        let mut next_cap = elems.next_power_of_two();
+        if let Some(limit) = max_elems {
+            next_cap = next_cap.min(limit);
+        }
+        buf.grow_to(next_cap.max(elems), |cap| {
+            with_error_scopes(device, || self.alloc(device, cap))
+        })
+    }
+
+    pub(crate) fn shrink(self, device: &wgpu::Device, buf: &mut ShrinkableBuffer<wgpu::Buffer>) {
+        buf.shrink_to(self.max_retained, |cap| {
+            with_error_scopes(device, || self.alloc(device, cap))
+        });
+    }
+}
+
 /// Safe denominator for `[min, max]` linear rescaling — delegates to
 /// [`cogzilla_raster::safe_rescale_denom`] for exact CPU/GPU parity.
 #[inline]

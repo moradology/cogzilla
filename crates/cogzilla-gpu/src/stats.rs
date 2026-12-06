@@ -15,13 +15,20 @@ use bytemuck::{Pod, Zeroable};
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::resample::GpuSlab;
 use crate::wgpu_util::{
-    IdleShrinkTracker, ShrinkableBuffer, create_bind_group_buffers, create_compute_pipeline,
-    with_error_scopes,
+    BufSpec, IdleShrinkTracker, ShrinkableBuffer, create_bind_group_buffers, create_buf,
+    create_compute_pipeline, create_uniform_buf, encode_compute_pass,
 };
 
 pub(crate) const MAX_WG: u32 = 1024;
 pub(crate) const CDF_BINS: usize = 1024;
 const MAX_RETAINED_SRC_ELEMS: usize = 1024 * 1024;
+const SRC_BUF_SPEC: BufSpec = BufSpec {
+    label: "cogzilla-stats-src",
+    elem_bytes: std::mem::size_of::<f32>(),
+    min_bytes: std::mem::size_of::<f32>(),
+    usage: wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST),
+    max_retained: MAX_RETAINED_SRC_ELEMS,
+};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -162,58 +169,44 @@ impl GpuStatsReducer {
         let health = ctx.health_handle();
         let poller = ctx.poller();
 
-        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-stats-params"),
-            size: std::mem::size_of::<StatsParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let src_buf = ShrinkableBuffer::new(
-            Self::alloc_src(&device, MAX_RETAINED_SRC_ELEMS),
-            MAX_RETAINED_SRC_ELEMS,
-        );
+        let params_buf = create_uniform_buf::<StatsParams>(&device, "cogzilla-stats-params");
+        let src_buf = SRC_BUF_SPEC.new_shrinkable(&device);
 
         let partials_bytes = (MAX_WG as usize * std::mem::size_of::<PartialStats>()) as u64;
-        let partials_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-stats-partials"),
-            size: partials_bytes,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-
+        let partials_buf = create_buf(
+            &device,
+            "cogzilla-stats-partials",
+            partials_bytes,
+            wgpu::BufferUsages::STORAGE,
+        );
         let resolved_bytes = std::mem::size_of::<ResolvedStats>() as u64;
-        let resolved_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-stats-resolved"),
-            size: resolved_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
+        let resolved_buf = create_buf(
+            &device,
+            "cogzilla-stats-resolved",
+            resolved_bytes,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
         let hist_bytes = (2 * CDF_BINS * std::mem::size_of::<u32>()) as u64;
-        let hist_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-stats-hist"),
-            size: hist_bytes,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
+        let hist_buf = create_buf(
+            &device,
+            "cogzilla-stats-hist",
+            hist_bytes,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        );
         let var_bytes = (MAX_WG as usize * std::mem::size_of::<f32>()) as u64;
-        let var_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-stats-var"),
-            size: var_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
+        let var_buf = create_buf(
+            &device,
+            "cogzilla-stats-var",
+            var_bytes,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        );
         // Single packed staging buffer: [ResolvedStats (48 B) | hist_out (8192 B) | var_partials (<=4096 B)]
-        let staging_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-stats-staging"),
-            size: resolved_bytes + hist_bytes + var_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let staging_buf = create_buf(
+            &device,
+            "cogzilla-stats-staging",
+            resolved_bytes + hist_bytes + var_bytes,
+            wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        );
 
         Self {
             device,
@@ -239,15 +232,6 @@ impl GpuStatsReducer {
         &self.pipeline
     }
 
-    fn alloc_src(device: &wgpu::Device, elems: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-stats-src"),
-            size: (elems.max(1) * std::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    }
-
     /// Compute full band statistics, histogram, and percentiles from a host `f32` slice
     /// in a single GPU submission.
     pub fn reduce_f32(
@@ -269,13 +253,12 @@ impl GpuStatsReducer {
                 "stats input ({needed_bytes} bytes) exceeds adapter max_storage_buffer_binding_size ({max_binding} bytes)"
             )));
         }
-        if pixels.len() > self.src_buf.capacity() {
-            let max_elems = (max_binding / 4) as usize;
-            let next_cap = pixels.len().next_power_of_two().min(max_elems);
-            let device = &self.device;
-            self.src_buf
-                .grow_to(next_cap, |cap| with_error_scopes(device, || Self::alloc_src(device, cap)))?;
-        }
+        SRC_BUF_SPEC.grow_pow2(
+            &self.device,
+            &mut self.src_buf,
+            pixels.len(),
+            Some((max_binding / 4) as usize),
+        )?;
         self.used_oversized_src_this_job = pixels.len() > MAX_RETAINED_SRC_ELEMS;
         self.queue
             .write_buffer(self.src_buf.get(), 0, bytemuck::cast_slice(pixels));
@@ -290,10 +273,7 @@ impl GpuStatsReducer {
         ) {
             return;
         }
-        let device = &self.device;
-        self.src_buf.shrink_to(MAX_RETAINED_SRC_ELEMS, |cap| {
-            with_error_scopes(device, || Self::alloc_src(device, cap))
-        });
+        SRC_BUF_SPEC.shrink(&self.device, &mut self.src_buf);
     }
 
     /// Compute full band statistics directly on a GPU-resident `GpuSlab` (zero CPU→GPU upload!).
@@ -376,33 +356,9 @@ impl GpuStatsReducer {
                 label: Some("cogzilla-stats-enc"),
             });
         encoder.clear_buffer(&self.hist_buf, 0, None);
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("cogzilla-stats-pass1"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline.pipe_pass1);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(num_wg, 1, 1);
-        }
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("cogzilla-stats-finalize1"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline.pipe_finalize1);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
-        }
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("cogzilla-stats-pass2"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline.pipe_pass2);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(num_wg, 1, 1);
-        }
+        encode_compute_pass(&mut encoder, "cogzilla-stats-pass1", &self.pipeline.pipe_pass1, &bg, (num_wg, 1, 1));
+        encode_compute_pass(&mut encoder, "cogzilla-stats-finalize1", &self.pipeline.pipe_finalize1, &bg, (1, 1, 1));
+        encode_compute_pass(&mut encoder, "cogzilla-stats-pass2", &self.pipeline.pipe_pass2, &bg, (num_wg, 1, 1));
         encoder.copy_buffer_to_buffer(&self.resolved_buf, 0, &self.staging_buf, 0, resolved_bytes);
         encoder.copy_buffer_to_buffer(
             &self.hist_buf,
