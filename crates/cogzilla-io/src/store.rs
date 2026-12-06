@@ -3011,18 +3011,7 @@ impl CogStore {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let permit = self
-            .heavy_cpu_sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| IoError::Fs(std::io::Error::other(format!("heavy CPU semaphore closed: {e}"))))?;
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            f()
-        })
-        .await
-        .map_err(|e| IoError::Fs(std::io::Error::other(format!("heavy CPU task failed: {e}"))))
+        run_heavy_cpu_with_sem(self.heavy_cpu_sem.clone(), "heavy CPU task failed", f).await
     }
 
     /// Attach a persistent tier-2 compressed-block disk cache for remote S3/HTTP sources.
@@ -4172,27 +4161,14 @@ impl CogStore {
             let src = ctx.cog_source.clone();
             let meta = decode_meta.clone();
             decode_set.spawn(async move {
-                let res: Result<DecodedTile, IoError> = async {
-                    let permit = sem.acquire_owned().await.map_err(|e| {
-                        IoError::Fs(std::io::Error::other(format!(
-                            "heavy CPU semaphore closed: {e}"
-                        )))
-                    })?;
-                    tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        let bytes = read_local_block_bytes(&src, item.offset, item.count)?;
-                        Ok::<_, IoError>(decode_tile_rows_for_mode::<APPLY_MASK>(
-                            &bytes, &meta, byte_order, nodata, tidx, rows,
-                        )?)
-                    })
-                    .await
-                    .map_err(|e| {
-                        IoError::Fs(std::io::Error::other(format!(
-                            "heavy local decode task failed: {e}"
-                        )))
-                    })?
-                }
-                .await;
+                let res = run_heavy_cpu_with_sem(sem, "heavy local decode task failed", move || {
+                    let bytes = read_local_block_bytes(&src, item.offset, item.count)?;
+                    Ok::<_, IoError>(decode_tile_rows_for_mode::<APPLY_MASK>(
+                        &bytes, &meta, byte_order, nodata, tidx, rows,
+                    )?)
+                })
+                .await
+                .and_then(|inner| inner);
                 finish_block_guard(item.guard, res).map(|arc| (item.slot, arc))
             });
         }
@@ -4557,28 +4533,18 @@ impl CogStore {
                     let rows = ctx.block_rows(item.slot);
                     let tidx = ctx.tile_indices.get(item.slot).and_then(|o| *o);
                     let decode_res: Result<DecodedTile, IoError> = if ctx.heavy_block {
-                        let permit = Arc::clone(&self.heavy_cpu_sem)
-                            .acquire_owned()
-                            .await
-                            .map_err(|e| {
-                                IoError::Fs(std::io::Error::other(format!(
-                                    "heavy CPU semaphore closed: {e}"
-                                )))
-                            })?;
                         let m = clone_for_decode(ctx.ifd);
                         let s_clone = slice.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let _permit = permit;
-                            decode_tile_rows_for_mode::<APPLY_MASK>(
-                                &s_clone, &m, byte_order, nodata, tidx, rows,
-                            )
-                        })
-                        .await
-                        .map_err(|e| {
-                            IoError::Fs(std::io::Error::other(format!(
-                                "heavy remote decode task failed: {e}"
-                            )))
-                        })?
+                        run_heavy_cpu_with_sem(
+                            Arc::clone(&self.heavy_cpu_sem),
+                            "heavy remote decode task failed",
+                            move || {
+                                decode_tile_rows_for_mode::<APPLY_MASK>(
+                                    &s_clone, &m, byte_order, nodata, tidx, rows,
+                                )
+                            },
+                        )
+                        .await?
                         .map_err(IoError::from)
                     } else {
                         decode_tile_rows_for_mode::<APPLY_MASK>(
@@ -5053,23 +5019,16 @@ impl CogStore {
                 };
                 let decode_res: Result<DecodedTile, IoError> = async {
                     if let Some(sem) = sem {
-                        let permit = sem.acquire_owned().await.map_err(|e| {
-                            IoError::Fs(std::io::Error::other(format!(
-                                "heavy CPU semaphore closed: {e}"
-                            )))
-                        })?;
-                        let tile = tokio::task::spawn_blocking(move || {
-                            let _permit = permit;
-                            decode_tile_rows_for_mode::<APPLY_MASK>(
-                                &slice, &m, byte_order, nodata, tidx, rows,
-                            )
-                        })
-                        .await
-                        .map_err(|e| {
-                            IoError::Fs(std::io::Error::other(format!(
-                                "heavy remote decode task failed: {e}"
-                            )))
-                        })??;
+                        let tile = run_heavy_cpu_with_sem(
+                            sem,
+                            "heavy remote decode task failed",
+                            move || {
+                                decode_tile_rows_for_mode::<APPLY_MASK>(
+                                    &slice, &m, byte_order, nodata, tidx, rows,
+                                )
+                            },
+                        )
+                        .await??;
                         Ok(tile)
                     } else {
                         Ok(decode_tile_rows_for_mode::<APPLY_MASK>(
@@ -5871,6 +5830,29 @@ impl CogStore {
         names.truncate(capped);
         Ok(names)
     }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+async fn run_heavy_cpu_with_sem<F, R>(
+    sem: Arc<tokio::sync::Semaphore>,
+    task_name: &'static str,
+    f: F,
+) -> Result<R, IoError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let permit = sem.acquire_owned().await.map_err(|e| {
+        IoError::Fs(std::io::Error::other(format!(
+            "heavy CPU semaphore closed: {e}"
+        )))
+    })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|e| IoError::Fs(std::io::Error::other(format!("{task_name}: {e}"))))
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
