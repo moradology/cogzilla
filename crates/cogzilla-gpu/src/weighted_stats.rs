@@ -908,7 +908,7 @@ fn decode_weighted_readback(
 }
 
 #[cfg(test)]
-crate::layout_reflection_tests::private_layout_tests!(weighted_stats);
+include!("weighted_stats/layout_tests.rs");
 
 #[cfg(test)]
 mod tests;

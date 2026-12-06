@@ -775,7 +775,7 @@ impl GpuTemporalReducer {
 }
 
 #[cfg(test)]
-crate::layout_reflection_tests::private_layout_tests!(temporal);
+include!("temporal/layout_tests.rs");
 
 #[cfg(test)]
 mod tests;

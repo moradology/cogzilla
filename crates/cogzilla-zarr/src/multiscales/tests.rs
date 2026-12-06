@@ -390,3 +390,11 @@ async fn rejects_wrong_rank_and_negative_scales_and_composes_multiscale_transfor
     );
     assert_eq!(cpyr.levels[1].downsample_factor, 2.0);
 }
+
+fn extract_dataset_paths(ms_val: &Value) -> Vec<String> {
+    extract_dataset_entries(ms_val)
+        .0
+        .into_iter()
+        .map(|e| e.path)
+        .collect()
+}

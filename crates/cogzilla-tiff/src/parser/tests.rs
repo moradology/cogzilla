@@ -1331,3 +1331,13 @@ fn abbreviated_jpeg_tables_retained_bytes_match_metadata_budget_accounting_1698(
         "expected metadata-budget error, got {err:?}"
     );
 }
+
+fn parse_single_ifd(
+    r: &Reader<'_>,
+    current_ifd_offset: u64,
+    entries: &[TagEntry],
+    state: &mut CogParseState,
+) -> Result<(), TiffError> {
+    let raw = decode_ifd_tags(r, entries, state, state.ifds.is_empty(), None)?;
+    finalize_single_ifd(r.bo, current_ifd_offset, raw, state)
+}

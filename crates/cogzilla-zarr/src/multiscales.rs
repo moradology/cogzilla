@@ -426,13 +426,4 @@ fn parse_f64_vec(val: Option<&Value>) -> Option<Vec<f64>> {
 }
 
 #[cfg(test)]
-fn extract_dataset_paths(ms_val: &Value) -> Vec<String> {
-    extract_dataset_entries(ms_val)
-        .0
-        .into_iter()
-        .map(|e| e.path)
-        .collect()
-}
-
-#[cfg(test)]
 mod tests;

@@ -1001,18 +1001,5 @@ fn is_boolean(v: &Value) -> bool {
     }
 }
 
-/// Used by the tests: the JSON whether or not it passes the schema check.
-#[cfg(test)]
-fn parse_only(text: &str) -> Result<(Value, bool), CatalogError> {
-    let mut parser = Parser { src: text, pos: 0, depth: 0, preserve_ints: false };
-    let expr = parser.expr()?;
-    parser.skip_space();
-    if parser.pos != parser.src.len() {
-        return Err(parser.unexpected());
-    }
-    let valid = is_boolean(&expr);
-    Ok((expr, valid))
-}
-
 #[cfg(test)]
 mod tests;

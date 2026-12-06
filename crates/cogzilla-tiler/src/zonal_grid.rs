@@ -20,16 +20,6 @@ pub struct GridShape {
     pub points: Vec<(f64, f64)>,
 }
 
-#[cfg(test)]
-fn cover_counts(
-    polygons: &[Vec<Ring>],
-    width: usize,
-    height: usize,
-    scale: usize,
-) -> Result<Vec<u32>, String> {
-    shape_cover_counts(&GridShape { polygons: polygons.to_vec(), ..Default::default() }, width, height, scale)
-}
-
 /// For every pixel of a `width` x `height` grid, how many of its `scale` x `scale`
 /// sub-cells the shape touches.
 pub fn shape_cover_counts(

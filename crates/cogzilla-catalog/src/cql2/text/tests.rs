@@ -379,3 +379,15 @@ fn malformed_syntax_wkt_and_json_normalization_errors() {
         Err(CatalogError::InvalidCql2(ref msg)) if msg == "the filter is nested too deeply"
     ));
 }
+
+/// Used by the tests: the JSON whether or not it passes the schema check.
+fn parse_only(text: &str) -> Result<(Value, bool), CatalogError> {
+    let mut parser = Parser { src: text, pos: 0, depth: 0, preserve_ints: false };
+    let expr = parser.expr()?;
+    parser.skip_space();
+    if parser.pos != parser.src.len() {
+        return Err(parser.unexpected());
+    }
+    let valid = is_boolean(&expr);
+    Ok((expr, valid))
+}

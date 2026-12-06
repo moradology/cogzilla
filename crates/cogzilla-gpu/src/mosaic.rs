@@ -1167,7 +1167,7 @@ impl GpuMosaicCompositor {
 }
 
 #[cfg(test)]
-crate::layout_reflection_tests::private_layout_tests!(mosaic);
+include!("mosaic/layout_tests.rs");
 
 #[cfg(test)]
 mod tests;

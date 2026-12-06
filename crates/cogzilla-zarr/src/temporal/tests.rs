@@ -362,3 +362,11 @@ fn threshold_reducers_match_bruteforce_and_preserve_nodata() {
         assert!(vals[1].is_nan(), "{op:?}: all-NaN pixel must stay NaN");
     }
 }
+
+type TileWelford = TileTemporalAccumulator;
+
+impl TileTemporalAccumulator {
+    fn new(op: TemporalOp, tw: usize, th: usize, vw: usize, vh: usize) -> Self {
+        Self::new_with_params(op, &TemporalParams::default(), tw, th, vw, vh)
+    }
+}
