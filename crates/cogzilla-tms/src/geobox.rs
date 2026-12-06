@@ -1,5 +1,5 @@
 use cogzilla_proj::{CrsModel, normalize_geographic_lon};
-use cogzilla_raster::{Affine2D, Bounds, DEFAULT_SUBPIXEL_TOLERANCE, PixelWindow, Size};
+use cogzilla_raster::{Affine2D, Bounds, DEFAULT_SUBPIXEL_TOLERANCE, LonSpan, PixelWindow, Size};
 
 use crate::{TmsDef, TmsError, auto_utm_epsg, tile_origin_span};
 
@@ -51,21 +51,16 @@ fn validate_epsg_for_crs(crs: &CrsModel, epsg: u16) -> Result<(), TmsError> {
     }
 }
 
-fn normalize_bbox(mut bbox: [f64; 4], crs: &CrsModel) -> Result<[f64; 4], TmsError> {
-    if !bbox.iter().all(|v| v.is_finite()) || bbox[1] >= bbox[3] {
-        return Err(TmsError::InvalidGeoBox(format!(
-            "invalid bbox: [{}, {}, {}, {}]",
-            bbox[0], bbox[1], bbox[2], bbox[3]
-        )));
+/// Validate a positive-area render rectangle, keeping geographic grids anchored at the input west.
+pub fn normalize_bbox(mut bbox: [f64; 4], crs: &CrsModel) -> Result<[f64; 4], TmsError> {
+    if crs.is_geographic()
+        && let Some(span) = LonSpan::from_west_east(bbox[0], bbox[2])
+        && (bbox[2] < bbox[0] || span.width() == 360.0)
+    {
+        bbox[2] = bbox[0] + span.width();
     }
-    if crs.is_geographic() && bbox[0] > bbox[2] {
-        bbox[2] += 360.0;
-    }
-    if bbox[0] >= bbox[2] {
-        return Err(TmsError::InvalidGeoBox(format!(
-            "invalid bbox: [{}, {}, {}, {}]",
-            bbox[0], bbox[1], bbox[2], bbox[3]
-        )));
+    if !bbox.iter().all(|v| v.is_finite()) || bbox[1] >= bbox[3] || bbox[0] >= bbox[2] {
+        return Err(TmsError::InvalidGeoBox(format!("invalid bbox: {bbox:?}")));
     }
     Ok(bbox)
 }

@@ -100,7 +100,7 @@ pub use slab::{
 };
 pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
-pub use vocab::{BandIndex, Bounds, ByteRange, Crs, PixelWindow, Size, ValueRange};
+pub use vocab::{BandIndex, Bounds, ByteRange, Crs, LonSpan, PixelWindow, Size, ValueRange};
 pub use work::{
     WorkError, WorkingMemoryBudget, WorkingMemoryDenialSnapshot, WorkingMemoryLease,
     WorkingMemorySite, WorkingMemorySiteDenialSnapshot, WorkingMemorySnapshot,

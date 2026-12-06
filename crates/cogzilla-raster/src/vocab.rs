@@ -122,25 +122,20 @@ impl Bounds {
         if !self.is_finite() || !other.is_finite() {
             return false;
         }
-        // Latitude intersection (must be non-inverted and overlapping).
+        // Accept latitude endpoints in either order.
         let (ay0, ay1) = (self.min_y.min(self.max_y), self.min_y.max(self.max_y));
         let (by0, by1) = (other.min_y.min(other.max_y), other.min_y.max(other.max_y));
         if ay0 > by1 || ay1 < by0 {
             return false;
         }
 
-        let (a0, span_a) = normalize_wgs84_lon_span(self.min_x, self.max_x);
-        let (b0, span_b) = normalize_wgs84_lon_span(other.min_x, other.max_x);
-        if span_a >= 360.0 || span_b >= 360.0 {
-            return true;
-        }
-        let a1 = a0 + span_a;
-        let b1 = b0 + span_b;
-        // Since a0, b0 ∈ [-180, 180) and 0 <= span_a, span_b < 360, the intervals intersect
-        // modulo 360° iff [a0, a1] overlaps [b0 + 360*k, b1 + 360*k] for some k ∈ {-1, 0, 1}.
-        [-360.0, 0.0, 360.0]
-            .into_iter()
-            .any(|shift| a0 <= b1 + shift && a1 >= b0 + shift)
+        self.normalize_wgs84_lon_span()
+            .zip(other.normalize_wgs84_lon_span())
+            .is_some_and(|(a, b)| a.intersects(b))
+    }
+
+    fn normalize_wgs84_lon_span(self) -> Option<LonSpan> {
+        LonSpan::from_west_east(self.min_x, self.max_x)
     }
 
     /// Smallest axis-aligned bounding box enclosing both `self` and `other`.
@@ -166,22 +161,98 @@ impl Bounds {
     }
 }
 
-/// Normalize a WGS84 longitude range `(min_x, max_x)` to `(start, span)` where
-/// `start ∈ [-180.0, 180.0)` and `span >= 0.0`.
-///
-/// When `min_x > max_x` (RFC 7946 antimeridian crossing), `max_x` is unwrapped forward
-/// by multiples of `360°` so `hi >= min_x`.
-#[inline]
-fn normalize_wgs84_lon_span(min_x: f64, max_x: f64) -> (f64, f64) {
-    let hi = if min_x <= max_x {
-        max_x
-    } else {
-        let turns = ((min_x - max_x) / 360.0).ceil();
-        max_x + 360.0 * turns
-    };
-    let span = hi - min_x;
-    let start = ((min_x + 180.0).rem_euclid(360.0)) - 180.0;
-    (start, span)
+/// A closed, eastward longitude interval. Zero width is a meridian and 360° is the globe.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LonSpan {
+    west: f64,
+    width: f64,
+}
+
+impl LonSpan {
+    /// Construct from finite longitudes. A positive full turn covers the globe.
+    /// A reversed east endpoint advances by as many whole turns as needed.
+    pub fn from_west_east(west: f64, east: f64) -> Option<Self> {
+        if !west.is_finite() || !east.is_finite() {
+            return None;
+        }
+        let delta = east - west;
+        let west = Self::wrap(west);
+        let width = if delta < 0.0 {
+            Self::distance(west, Self::wrap(east))
+        } else {
+            delta
+        };
+        if width >= 360.0 {
+            Some(Self { west: -180.0, width: 360.0 })
+        } else {
+            Some(Self { west, width })
+        }
+    }
+
+    fn wrap(lon: f64) -> f64 {
+        let lon = lon % 360.0;
+        if lon >= 180.0 {
+            lon - 360.0
+        } else if lon < -180.0 {
+            lon + 360.0
+        } else {
+            lon
+        }
+    }
+
+    // Eastward distance between canonical meridians, measured through the seam if needed.
+    fn distance(west: f64, east: f64) -> f64 {
+        if west <= east { east - west } else { (180.0 - west) + (east + 180.0) }
+    }
+
+    /// One or two closed pieces in ascending longitude order within `[-180, 180]`.
+    pub fn parts(self) -> impl Iterator<Item = (f64, f64)> {
+        let to_seam = 180.0 - self.west;
+        let (first, second) = if self.width > to_seam {
+            ((-180.0, (self.width - to_seam) - 180.0), Some((self.west, 180.0)))
+        } else {
+            // Adding a rounded width back to west can overshoot an exact seam endpoint.
+            let east = if self.width == to_seam { 180.0 } else { self.west + self.width };
+            ((self.west, east), None)
+        };
+        std::iter::once(first).chain(second)
+    }
+
+    /// Eastward angular width in degrees.
+    pub fn width(self) -> f64 {
+        self.width
+    }
+
+    /// Longitude halfway along the arc, in degrees. The full globe is centered on Greenwich.
+    pub fn midpoint(self) -> f64 {
+        let mid = self.west + self.width / 2.0;
+        if mid > 180.0 { mid - 360.0 } else { mid }
+    }
+
+    /// Whether the arcs overlap, including contact across the ±180° seam.
+    pub fn intersects(self, other: Self) -> bool {
+        Self::distance(self.west, other.west) <= self.width
+            || Self::distance(other.west, self.west) <= other.width
+    }
+
+    /// Smallest arc enclosing all inputs, or `None` for empty input. Equal largest gaps
+    /// are resolved by choosing the enclosing arc with the lowest canonical west.
+    pub fn enclosing(spans: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let mut parts: Vec<_> = spans.into_iter().flat_map(Self::parts).collect();
+        parts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let &(first, mut end) = parts.first()?;
+        let last = parts.iter().map(|p| p.1).fold(end, f64::max);
+        let mut gap = (180.0 - last) + (first + 180.0);
+        let (mut west, mut east) = (first, last);
+        for &(left, right) in &parts[1..] {
+            if left - end > gap {
+                gap = left - end;
+                (west, east) = (left, end);
+            }
+            end = end.max(right);
+        }
+        Self::from_west_east(west, east)
+    }
 }
 
 impl From<[f64; 4]> for Bounds {
@@ -694,6 +765,25 @@ mod tests {
         assert!(b.intersects(other));
         assert!(b.intersects(Bounds::new(-122.0, 38.0, -121.0, 39.0))); // touching corner
         assert!(!b.intersects(Bounds::new(-121.9, 37.5, -121.0, 38.0)));
+    }
+
+    #[test]
+    fn directed_lon_spans_and_largest_gap() {
+        let arc = |w, e| LonSpan::from_west_east(w, e).unwrap();
+        let globe = arc(-180.0, 180.0);
+        assert_eq!(globe.width(), 360.0);
+        assert_eq!(arc(180.0, -180.0).width(), 0.0);
+        assert_eq!(arc(530.0, -170.0), arc(170.0, 190.0));
+        for west in [-76.001, -76.013] {
+            let edge = arc(west, 180.0);
+            assert!(edge.parts().eq([(west, 180.0)]));
+            assert!(edge.intersects(arc(-180.0, -180.0)));
+        }
+        assert!(LonSpan::from_west_east(f64::INFINITY, 0.0).is_none());
+        assert_eq!(LonSpan::enclosing([]), None);
+        assert_eq!(LonSpan::enclosing([arc(-180.0, 0.0), arc(0.0, 180.0)]), Some(globe));
+        // Equal gaps around antipodal points select the lower west.
+        assert_eq!(LonSpan::enclosing([arc(90.0, 90.0), arc(-90.0, -90.0)]), Some(arc(-90.0, 90.0)));
     }
 
     #[test]
