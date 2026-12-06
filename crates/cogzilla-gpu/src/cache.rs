@@ -196,9 +196,7 @@ impl GpuSlabCache {
     }
 
     pub fn insert(&self, key: SlabKey, slab: Arc<GpuSlab>) {
-        let bytes = (slab.height as usize)
-            .saturating_mul(slab.stride as usize)
-            .saturating_mul(std::mem::size_of::<f32>());
+        let bytes = usize::try_from(slab.buffer.size()).unwrap_or(usize::MAX);
         self.inner.insert(key, slab, bytes);
     }
 
@@ -277,9 +275,7 @@ impl GpuMultiBandCache {
     }
 
     pub fn insert(&self, key: MultiBandSlabKey, slab: Arc<GpuMultiBandSlab>) {
-        let bytes = (slab.num_bands as usize)
-            .saturating_mul(slab.band_stride as usize)
-            .saturating_mul(std::mem::size_of::<f32>());
+        let bytes = usize::try_from(slab.buffer.size()).unwrap_or(usize::MAX);
         self.inner.insert(key, slab, bytes);
     }
 

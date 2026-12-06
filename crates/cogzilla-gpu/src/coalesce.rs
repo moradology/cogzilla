@@ -1236,7 +1236,6 @@ struct PendingRequest {
 /// concurrent submitters can never overshoot the queue limit (#1627).
 struct PendingPermit {
     counter: Arc<AtomicUsize>,
-    released: bool,
 }
 
 impl PendingPermit {
@@ -1255,25 +1254,17 @@ impl PendingPermit {
                 Ok(_) => {
                     return Some(Self {
                         counter: Arc::clone(counter),
-                        released: false,
                     });
                 }
                 Err(actual) => cur = actual,
             }
         }
     }
-
-    fn release(&mut self) {
-        if !self.released {
-            self.released = true;
-            self.counter.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
 }
 
 impl Drop for PendingPermit {
     fn drop(&mut self) {
-        self.release();
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -4524,7 +4515,7 @@ impl GpuCoalescer {
                 "coalesced job output ({staging_bytes} B staging / {slot_bytes} B slot) exceeds adapter buffer limit"
             )));
         }
-        let Some(mut permit) = PendingPermit::try_acquire(&self.pending_count, self.max_pending)
+        let Some(permit) = PendingPermit::try_acquire(&self.pending_count, self.max_pending)
         else {
             self.telemetry
                 .record_rejection(CoalescerRejectionReason::QueueFull);
@@ -4534,7 +4525,7 @@ impl GpuCoalescer {
             job,
             reply: Box::new(move |res| {
                 // Release permit BEFORE invoking `on_done` so reentrant submissions succeed.
-                permit.release();
+                drop(permit);
                 on_done(res);
             }),
             cancelled,

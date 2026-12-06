@@ -1622,18 +1622,17 @@ fn pending_permit_cas_never_overshoots_max_pending_under_concurrent_submitters()
     assert_eq!(pending_count.load(Ordering::Acquire), 0);
     assert_eq!(max_observed.load(Ordering::Acquire), max_pending);
 
-    // Phase 2: Sustained concurrent acquire/release churn across many rounds, mixing explicit
-    // `release()` + `Drop` to verify both boundedness and idempotent release.
+    // Phase 2: Sustain concurrent acquire/drop churn across many rounds.
     let churn_barrier = Arc::new(Barrier::new(threads));
     std::thread::scope(|s| {
-        for tid in 0..threads {
+        for _ in 0..threads {
             let pending_count = Arc::clone(&pending_count);
             let max_observed = Arc::clone(&max_observed);
             let churn_barrier = Arc::clone(&churn_barrier);
             s.spawn(move || {
                 churn_barrier.wait();
-                for iter in 0..rounds {
-                    if let Some(mut permit) =
+                for _ in 0..rounds {
+                    if let Some(permit) =
                         PendingPermit::try_acquire(&pending_count, max_pending)
                     {
                         let cur = pending_count.load(Ordering::Acquire);
@@ -1642,10 +1641,6 @@ fn pending_permit_cas_never_overshoots_max_pending_under_concurrent_submitters()
                             cur <= max_pending,
                             "pending_count {cur} overshot max_pending {max_pending}"
                         );
-                        if (tid + iter) % 2 == 0 {
-                            permit.release();
-                        }
-                        // Drop runs either after `release()` (must be no-op) or as sole release.
                         drop(permit);
                     }
                 }
