@@ -1,0 +1,192 @@
+use super::*;
+
+impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<S, C> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+        Some(&self.ctx.working_mem)
+    }
+
+    fn info(&self) -> DatasetInfo {
+        mosaic_dataset_info(
+            self.bounds_wgs84.or_else(|| self.catalog.bounds_wgs84()),
+            self.minzoom,
+            self.maxzoom,
+            1,
+        )
+    }
+
+    fn try_info(&self) -> Result<DatasetInfo, TilerError> {
+        mosaic_try_info(self.bounds_wgs84.or_else(|| self.catalog.bounds_wgs84()), self.info())
+    }
+
+    fn read(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> impl std::future::Future<Output = Result<RasterBuffer, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let geobox = geobox.clone();
+        let opts = opts.clone();
+        async move { Ok(self.composite_geobox(&geobox, &opts).await?.0) }
+    }
+
+    fn render(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> impl std::future::Future<Output = Result<EncodedOutput, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let geobox = geobox.clone();
+        let plan = plan.clone();
+        async move {
+            use crate::output::product::ValidatedProduct;
+
+            let (product, target_geobox) =
+                crate::reader::prepare_render_target(&geobox, &plan)?;
+
+            if matches!(
+                product,
+                ValidatedProduct::VectorMvt | ValidatedProduct::VectorGeoJson
+            ) {
+                #[cfg(target_arch = "wasm32")]
+                return Err(TilerError::NotImplemented(
+                    "vector tile extraction is not enabled on wasm32".into(),
+                ));
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (sample_geobox, read_opts) =
+                        crate::reader::prepare_vector_read(&target_geobox, &plan)?;
+                    let (buf, _, _) = self.composite_geobox(&sample_geobox, &read_opts).await?;
+                    return crate::reader::encode_vector_from_buffer(
+                        &buf,
+                        &target_geobox,
+                        geobox.bounds(),
+                        &sample_geobox,
+                        &plan,
+                    );
+                }
+            }
+
+            if let Some(out) = self
+                .try_render_integer_selection(None, &target_geobox, &plan)
+                .await?
+            {
+                return Ok(out.output);
+            }
+
+            // Fast front-to-back mosaic tile path (`Selection::First` on WebMercator XYZ tiles):
+            // composites scenes directly in styled RGBA/f32/f64 and preserves 1-scene zero-decode
+            // JPEG/WebP passthrough and GPU/SIMD per-scene tile rendering.
+            if plan.color_formula.is_none()
+                && let Some((tile, fmt)) = self.xyz_fast_path_tile(&target_geobox, &plan, true)
+            {
+                // Query unpruned candidates here: `render_mosaic_scenes_style_with_path`
+                // streams scenes lazily (`ahead = 1`) and stops as soon as all pixels are
+                // filled, so opaque front scenes still never open rear TIFFs while front
+                // scenes with nodata holes can fall through to rear scenes.
+                let (scene_hrefs, _) = self.catalog_scene_hrefs(&target_geobox, false).await?;
+                return Ok(self
+                    .render_fast_xyz_scenes(
+                        &scene_hrefs,
+                        tile,
+                        target_geobox.width,
+                        fmt,
+                        &plan,
+                        false,
+                    )
+                    .await?
+                    .output);
+            }
+
+            // Full `Selection::First` bbox renderer supporting every `RenderStyle`,
+            // `custom_colormap`, `color_formula`, JPEG quality, `GeoTiff`, `ortho`, and arbitrary CRS.
+            if self.query.pixel_selection == Selection::First
+                && self.query.quality_expr.is_none()
+            {
+                #[cfg(not(target_arch = "wasm32"))]
+                if matches!(product, ValidatedProduct::GeoTiff(_)) {
+                    crate::reader::check_geotiff_render_dims(&target_geobox)?;
+                }
+                return self.render_first_selection_bbox(&target_geobox, &plan).await;
+            }
+
+            // General pixel-selection / arbitrary-CRS mosaic fallback (uses GPU fold when active).
+            let bands = match &plan.style {
+                RenderStyle::SingleBand { band_1based, .. } => {
+                    BandSelection::Indices(vec![*band_1based])
+                }
+                RenderStyle::Rgb { bands_1based, .. }
+                | RenderStyle::LuptonRgb { bands_1based, .. } => {
+                    BandSelection::Indices(bands_1based.to_vec())
+                }
+                RenderStyle::SarRgb { bands_1based, .. } => {
+                    BandSelection::Indices(bands_1based.to_vec())
+                }
+                RenderStyle::Spectral {
+                    expr, bands_1based, ..
+                } => BandSelection::Indices(bands_1based[..expr.required_bands()].to_vec()),
+                RenderStyle::Terrain {
+                    band_1based, math, ..
+                } => match math {
+                    Some(prog) => BandSelection::Expr(prog.clone()),
+                    None => BandSelection::Indices(vec![*band_1based]),
+                },
+                RenderStyle::MultiBand { bands_1based } => {
+                    BandSelection::Indices(bands_1based.clone())
+                }
+                RenderStyle::ExprVm { prog, .. } => BandSelection::Expr(prog.clone()),
+                RenderStyle::ExprRgb { progs, .. } => BandSelection::ExprMulti(progs.to_vec()),
+                RenderStyle::ExprMulti { progs } => BandSelection::ExprMulti(progs.clone()),
+                other => {
+                    return Err(TilerError::NotImplemented(format!(
+                        "MosaicReader with pixel_selection {:?} does not support style {}",
+                        self.query.pixel_selection,
+                        other.variant_name()
+                    )));
+                }
+            };
+            let read_opts = ReadOpts {
+                bands,
+                resample: plan.resample,
+                unscale: plan.unscale,
+                nodata_override: plan.nodata_override,
+                return_mask: true,
+                ortho: plan.ortho.clone(),
+            };
+            let (buf, _, gpu_used) = self.composite_geobox(&target_geobox, &read_opts).await?;
+            let mut out = encode_mosaic_composited_buffer(&buf, &plan, product)?;
+            if gpu_used {
+                out.path = RenderPath::Gpu;
+            }
+            Ok(out)
+        }
+    }
+
+    fn point(
+        &self,
+        lon: f64,
+        lat: f64,
+        opts: &PointOpts,
+    ) -> impl std::future::Future<Output = Result<PointResult, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let opts = opts.clone();
+        async move {
+            let (geobox, read_opts) = point_query_geobox_and_opts(lon, lat, &opts)?;
+            let (buf, _, _) = self.composite_geobox(&geobox, &read_opts).await?;
+            Ok(raster_buffer_to_point_result(&buf, lon, lat, true))
+        }
+    }
+
+    fn statistics(
+        &self,
+        opts: &DatasetStatsOpts,
+    ) -> impl std::future::Future<Output = Result<DatasetStatistics, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let bounds = self.info().bounds_wgs84;
+        let opts = opts.clone();
+        async move {
+            let (geobox, read_opts) = stats_query_geobox_and_opts(bounds, &opts)?;
+            let (buf, _, _) = self.composite_geobox(&geobox, &read_opts).await?;
+            Ok(raster_buffer_to_statistics(&buf, &opts.stats))
+        }
+    }
+}
