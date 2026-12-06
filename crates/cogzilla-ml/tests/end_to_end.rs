@@ -926,6 +926,25 @@ async fn resume_detects_changed_recipe_or_shard_size_and_allows_legacy_dir_witho
         "expected shard_size mismatch error: {err_shard}"
     );
 
+    let mut changed_bbox = patches.clone();
+    changed_bbox[0].bbox[0] -= 0.25;
+    let err = run_chip_with_store(store.clone(), &changed_bbox, &base_cfg)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("manifest changed"), "{err}");
+
+    let fp_path = work.join(RESUME_FINGERPRINT_FILE);
+    let mut fp: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&fp_path).unwrap()).unwrap();
+    fp["version"] = 1.into();
+    std::fs::write(&fp_path, serde_json::to_vec(&fp).unwrap()).unwrap();
+    let err = run_chip_with_store(store.clone(), &patches, &base_cfg)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("version changed"), "{err}");
+
     // Removing the fingerprint file preserves backward compatibility with legacy shard dirs.
     std::fs::remove_file(work.join(RESUME_FINGERPRINT_FILE)).unwrap();
     let s_legacy = run_chip_with_store(store, &patches, &base_cfg)
