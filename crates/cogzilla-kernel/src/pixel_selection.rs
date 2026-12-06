@@ -818,6 +818,22 @@ impl<T: Sample> Fold<T> {
     }
 }
 
+/// Overflow-safe linear interpolation between two finite `f64` endpoints for `frac in [0, 1]`.
+#[inline]
+fn lerp_finite(a: f64, b: f64, frac: f64) -> f64 {
+    if frac == 0.0 {
+        a
+    } else if frac == 1.0 {
+        b
+    } else if frac == 0.5 {
+        a.midpoint(b)
+    } else if (a < 0.0) != (b < 0.0) {
+        (1.0 - frac) * a + frac * b
+    } else {
+        a + frac * (b - a)
+    }
+}
+
 /// NumPy Type-7 (`method="linear"`) quantile in `O(n)` via partial selection.
 fn quantile_linear<T: Sample>(vals: &mut [T], q: f64) -> f64 {
     let n = vals.len();
@@ -838,12 +854,7 @@ fn quantile_linear<T: Sample>(vals: &mut [T], q: f64) -> f64 {
             .copied()
             .min_by(T::total_order)
             .map_or(a, T::to_f64);
-        let frac = pos - lo as f64;
-        if frac == 0.5 {
-            (a + b) * 0.5
-        } else {
-            a + (b - a) * frac
-        }
+        lerp_finite(a, b, pos - lo as f64)
     }
 }
 
@@ -863,7 +874,7 @@ fn iqr_linear<T: Sample>(vals: &mut [T]) -> f64 {
             if hi == lo {
                 a
             } else {
-                a + (vals[hi].to_f64() - a) * (pos - lo as f64)
+                lerp_finite(a, vals[hi].to_f64(), pos - lo as f64)
             }
         };
         return (at(0.75) - at(0.25)).max(0.0);
@@ -883,7 +894,7 @@ fn iqr_linear<T: Sample>(vals: &mut [T]) -> f64 {
             .copied()
             .min_by(T::total_order)
             .map_or(a75, T::to_f64);
-        a75 + (b75 - a75) * (pos75 - lo75 as f64)
+        lerp_finite(a75, b75, pos75 - lo75 as f64)
     };
     let pos25 = 0.25 * (n - 1) as f64;
     let lo25 = pos25.floor() as usize;
@@ -898,7 +909,7 @@ fn iqr_linear<T: Sample>(vals: &mut [T]) -> f64 {
             .copied()
             .min_by(T::total_order)
             .map_or(a25, T::to_f64);
-        a25 + (b25 - a25) * (pos25 - lo25 as f64)
+        lerp_finite(a25, b25, pos25 - lo25 as f64)
     };
     (q75 - q25).max(0.0)
 }
@@ -1506,5 +1517,13 @@ mod tests {
         );
         let got_nd_slices = fold_nodata_slices.finish().unwrap();
         assert!((got_nd_slices.values[0] - 80.0).abs() < 1e-6, "got {:?}", got_nd_slices.values);
+    }
+
+    #[test]
+    fn quantile_linear_does_not_overflow_extreme_midpoints() {
+        let l = 2.0f64.powi(1023);
+        assert_eq!(quantile_linear(&mut [l, l], 0.5), l);
+        assert_eq!(quantile_linear(&mut [-l, l], 0.5), 0.0);
+        assert_eq!(quantile_linear(&mut [-l, l], 0.25), -0.5 * l);
     }
 }
