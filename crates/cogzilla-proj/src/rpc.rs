@@ -1,6 +1,8 @@
 //! Pure-Rust RPC00B rational polynomial camera model (`#![forbid(unsafe_code)]`)
 //! with analytic 2×2 Jacobian, damped Gauss-Newton inverse, and DEM elevation sampling hook.
 
+mod bounds;
+
 use cogzilla_raster::{Affine2D, RpcCoeffs};
 
 /// Validate that all RPC00B coefficients and offsets are finite, all five scales are non-zero,
@@ -178,6 +180,10 @@ fn dot20(c: &[f64; 20], b: &[f64; 20]) -> f64 {
     (s0 + s1) + (s2 + s3)
 }
 
+const INVERSE_ITERS: usize = 32;
+const MAX_STEP: f64 = 0.5;
+const INVERSE_PIXEL_TOL: f64 = 0.01;
+
 /// Pure-Rust RPC00B sensor model wrapping [`RpcCoeffs`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RpcModel {
@@ -205,36 +211,39 @@ impl RpcModel {
         self.coeffs.pixel_is_area
     }
 
-    /// Unwrap `lon_deg` into the `[-180, +180]` neighbourhood around `long_off`.
-    #[inline(always)]
-    fn unwrap_lon(&self, lon_deg: f64) -> f64 {
-        let mut d = lon_deg - self.coeffs.long_off;
-        if d > 180.0 {
-            d -= 360.0;
-        } else if d < -180.0 {
-            d += 360.0;
-        }
-        self.coeffs.long_off + d
+    /// Normalized sample and line, together with their denominators for the Jacobian.
+    #[inline]
+    fn ratios(&self, basis: &[f64; 20]) -> Option<[(f64, f64); 2]> {
+        let ratio = |num, den: &[f64; 20]| {
+            let d = dot20(den, basis);
+            // Bound cancellation relative to the terms of the polynomial. A small,
+            // resolved denominator can still give a perfectly ordinary quotient.
+            let magnitude: f64 = den.iter().zip(basis).map(|(c, b)| (c * b).abs()).sum();
+            if d.abs() <= 20.0 * f64::EPSILON * magnitude {
+                return None;
+            }
+            let q = dot20(num, basis) / d;
+            (d.is_finite() && q.is_finite()).then_some((q, d))
+        };
+        Some([
+            ratio(&self.coeffs.samp_num_coeff, &self.coeffs.samp_den_coeff)?,
+            ratio(&self.coeffs.line_num_coeff, &self.coeffs.line_den_coeff)?,
+        ])
     }
 
-    /// Evaluate normalized `(c_n, r_n)` at normalized `(l, p, h)`.
-    #[inline(always)]
+    #[inline]
     fn forward_norm(&self, l: f64, p: f64, h: f64) -> Option<(f64, f64)> {
-        let t = eval_rpc00b_basis(l, p, h);
-        let sn = dot20(&self.coeffs.samp_num_coeff, &t);
-        let sd = dot20(&self.coeffs.samp_den_coeff, &t);
-        let ln = dot20(&self.coeffs.line_num_coeff, &t);
-        let ld = dot20(&self.coeffs.line_den_coeff, &t);
-        if !sd.is_finite()
-            || !ld.is_finite()
-            || sd.abs() < 1e-12
-            || ld.abs() < 1e-12
-            || !sn.is_finite()
-            || !ln.is_finite()
-        {
-            return None;
-        }
-        Some((sn / sd, ln / ld))
+        let [(c, _), (r, _)] = self.ratios(&eval_rpc00b_basis(l, p, h))?;
+        Some((c, r))
+    }
+
+    fn value_and_jacobian(&self, l: f64, p: f64, h: f64) -> Option<([f64; 2], [f64; 4])> {
+        let (t, dl, dp) = eval_rpc00b_with_derivs(l, p, h);
+        let [(c, sd), (r, ld)] = self.ratios(&t)?;
+        let deriv = |num, den, q: f64, d: f64, dt| (dot20(num, dt) - q * dot20(den, dt)) / d;
+        let sc = |dt| deriv(&self.coeffs.samp_num_coeff, &self.coeffs.samp_den_coeff, c, sd, dt);
+        let ln = |dt| deriv(&self.coeffs.line_num_coeff, &self.coeffs.line_den_coeff, r, ld, dt);
+        Some(([c, r], [sc(&dl), sc(&dp), ln(&dl), ln(&dp)]))
     }
 
     /// Forward RPC00B projection: WGS84 `(lon_deg, lat_deg, height_m) -> (samp, line)` in IFD-0
@@ -244,8 +253,7 @@ impl RpcModel {
         if !lon_deg.is_finite() || !lat_deg.is_finite() || !height_m.is_finite() {
             return (f64::NAN, f64::NAN);
         }
-        let lon = self.unwrap_lon(lon_deg);
-        let l = (lon - self.coeffs.long_off) / self.coeffs.long_scale;
+        let l = crate::wrap_degrees(lon_deg - self.coeffs.long_off) / self.coeffs.long_scale;
         let p = (lat_deg - self.coeffs.lat_off) / self.coeffs.lat_scale;
         let h = (height_m - self.coeffs.height_off) / self.coeffs.height_scale;
         let Some((cn, rn)) = self.forward_norm(l, p, h) else {
@@ -326,17 +334,10 @@ impl RpcModel {
         let mut l = 0.0f64;
         let mut p = 0.0f64;
 
-        for _ in 0..32 {
-            let (t, dt_dl, dt_dp) = eval_rpc00b_with_derivs(l, p, h);
-            let sn = dot20(&self.coeffs.samp_num_coeff, &t);
-            let sd = dot20(&self.coeffs.samp_den_coeff, &t);
-            let ln = dot20(&self.coeffs.line_num_coeff, &t);
-            let ld = dot20(&self.coeffs.line_den_coeff, &t);
-            if !sd.is_finite() || !ld.is_finite() || sd.abs() < 1e-12 || ld.abs() < 1e-12 {
+        for iter in 0..INVERSE_ITERS {
+            let Some(([cn, rn], [j00, j01, j10, j11])) = self.value_and_jacobian(l, p, h) else {
                 return (f64::NAN, f64::NAN);
-            }
-            let cn = sn / sd;
-            let rn = ln / ld;
+            };
             let ec = cn - c_target;
             let er = rn - r_target;
             let err2 = ec * ec + er * er;
@@ -346,34 +347,31 @@ impl RpcModel {
                 break;
             }
 
-            let dsn_dl = dot20(&self.coeffs.samp_num_coeff, &dt_dl);
-            let dsd_dl = dot20(&self.coeffs.samp_den_coeff, &dt_dl);
-            let dsn_dp = dot20(&self.coeffs.samp_num_coeff, &dt_dp);
-            let dsd_dp = dot20(&self.coeffs.samp_den_coeff, &dt_dp);
-
-            let dln_dl = dot20(&self.coeffs.line_num_coeff, &dt_dl);
-            let dld_dl = dot20(&self.coeffs.line_den_coeff, &dt_dl);
-            let dln_dp = dot20(&self.coeffs.line_num_coeff, &dt_dp);
-            let dld_dp = dot20(&self.coeffs.line_den_coeff, &dt_dp);
-
-            let j00 = (dsn_dl * sd - sn * dsd_dl) / (sd * sd);
-            let j01 = (dsn_dp * sd - sn * dsd_dp) / (sd * sd);
-            let j10 = (dln_dl * ld - ln * dld_dl) / (ld * ld);
-            let j11 = (dln_dp * ld - ln * dld_dp) / (ld * ld);
-
             let det = j00 * j11 - j01 * j10;
-            if !det.is_finite() || det.abs() < 1e-18 {
+            let (mut step_l, mut step_p) = if det.is_finite() && det.abs() >= 1e-18 {
+                (-(j11 * ec - j01 * er) / det, (j10 * ec - j00 * er) / det)
+            } else if iter == 0 {
+                // A height-dependent singularity can affect just the initial guess.
+                // Take the first step toward the validated HEIGHT_OFF affine seed.
+                let Some(affine) = self.coeffs.nominal_tangent_affine() else {
+                    return (f64::NAN, f64::NAN);
+                };
+                let shift = if self.pixel_is_area() { 0.0 } else { 0.5 };
+                let (lon, lat) = affine.forward(samp + shift, line + shift);
+                (
+                    (lon - self.coeffs.long_off) / self.coeffs.long_scale,
+                    (lat - self.coeffs.lat_off) / self.coeffs.lat_scale,
+                )
+            } else {
                 return (f64::NAN, f64::NAN);
-            }
-            let mut step_l = -(j11 * ec - j01 * er) / det;
-            let mut step_p = -(-j10 * ec + j00 * er) / det;
+            };
             if !step_l.is_finite() || !step_p.is_finite() {
                 return (f64::NAN, f64::NAN);
             }
-            // Trust-region step clamp to prevent jumping outside normalized [-2, 2] domain
+            // Limit each step in normalized ground coordinates.
             let max_step = step_l.abs().max(step_p.abs());
-            if max_step > 0.5 {
-                let s = 0.5 / max_step;
+            if max_step > MAX_STEP {
+                let s = MAX_STEP / max_step;
                 step_l *= s;
                 step_p *= s;
             }
@@ -396,8 +394,9 @@ impl RpcModel {
                 alpha *= 0.5;
             }
             if !accepted {
-                l += 0.25 * step_l;
-                p += 0.25 * step_p;
+                alpha = 0.25;
+                l += alpha * step_l;
+                p += alpha * step_p;
             }
             let dl_deg = (alpha * step_l * self.coeffs.long_scale).abs();
             let dp_deg = (alpha * step_p * self.coeffs.lat_scale).abs();
@@ -406,55 +405,14 @@ impl RpcModel {
             }
         }
 
-        // Verify convergence to < 1e-3 px
-        let Some((fc, fr)) = self.forward_norm(l, p, h) else {
-            return (f64::NAN, f64::NAN);
-        };
-        let px_err = ((fc - c_target) * self.coeffs.samp_scale)
-            .hypot((fr - r_target) * self.coeffs.line_scale);
-        if !px_err.is_finite() || px_err > 1e-2 {
-            return (f64::NAN, f64::NAN);
-        }
-
-        let mut lon = l * self.coeffs.long_scale + self.coeffs.long_off;
+        let lon = crate::wrap_degrees(l * self.coeffs.long_scale + self.coeffs.long_off);
         let lat = p * self.coeffs.lat_scale + self.coeffs.lat_off;
-        if !lon.is_finite() || !lat.is_finite() || lat.abs() > 90.0 {
+        let (fc, fr) = self.forward_lonlat_h(lon, lat, height_m);
+        let px_err = (fc - samp).hypot(fr - line);
+        if !px_err.is_finite() || px_err > INVERSE_PIXEL_TOL || lat.abs() > 90.0 {
             return (f64::NAN, f64::NAN);
-        }
-        if !(-180.0..=180.0).contains(&lon) {
-            lon = ((lon + 180.0).rem_euclid(360.0)) - 180.0;
         }
         (lon, lat)
-    }
-
-    /// Compute WGS84 geographic bounding box `[min_lon, min_lat, max_lon, max_lat]` at `height_m`
-    /// by inverting the 4 image edges (17 points/edge) and a 5×5 interior lattice.
-    pub fn wgs84_bounds(&self, width: u32, height: u32, height_m: f64) -> [f64; 4] {
-        let w = width.max(1) as f64;
-        let h = height.max(1) as f64;
-
-        let sample_corner = |col_c: f64, row_c: f64| -> Option<(f64, f64)> {
-            let (s, l) = self.corner_to_rpc_samp_line(col_c, row_c);
-            Some(self.inverse_pixel_h(s, l, height_m))
-        };
-
-        let mut acc = walk_edge_bounds(w, h, 16, 180.0, sample_corner);
-        for iy in 1..5 {
-            let rc = (iy as f64 / 5.0) * h;
-            for ix in 1..5 {
-                let cc = (ix as f64 / 5.0) * w;
-                acc.push_point(sample_corner(cc, rc));
-            }
-        }
-
-        if !acc.is_valid() {
-            return [-180.0, -85.05112878, 180.0, 85.05112878];
-        }
-        if acc.crosses_seam {
-            acc.min_x = -180.0;
-            acc.max_x = 180.0;
-        }
-        acc.bounds()
     }
 
     /// Estimate TiTiler-compatible `(minzoom, maxzoom)` in `WebMercatorQuad` for this RPC dataset.
@@ -479,11 +437,13 @@ impl RpcModel {
             to_merc(wf, hf),
             wf,
             hf,
-            ORIGIN_SHIFT,
             1e-3,
         )
         .unwrap_or_else(|| {
-            let (rx_deg, ry_deg) = self.nominal_deg_per_px();
+            let (rx_deg, ry_deg) = self.deg_per_px_at_height(height_m).unwrap_or_else(|| {
+                let [w, s, e, n] = self.wgs84_bounds(width, height, height_m);
+                ((e - w) / wf, (n - s) / hf)
+            });
             let lat_rad = self.coeffs.lat_off.clamp(-85.0, 85.0).to_radians();
             let meters_per_deg = (ORIGIN_SHIFT / 180.0) / lat_rad.cos().max(0.05);
             let res = (rx_deg.max(ry_deg) * meters_per_deg).max(1e-3);
@@ -498,11 +458,23 @@ impl RpcModel {
         let wf = (width.max(1)) as f64;
         let hf = (height.max(1)) as f64;
         let [w, s, e, n] = self.wgs84_bounds(width, height, height_m);
-        let (rx_deg, ry_deg) = self.nominal_deg_per_px();
+        let (rx_deg, ry_deg) = self
+            .deg_per_px_at_height(height_m)
+            .unwrap_or(((e - w) / wf, (n - s) / hf));
         let res = rx_deg.max(ry_deg).max(1e-8);
         let ww = ((e - w) / res + 0.5).floor().max(1.0).min(wf * 4.0);
         let wh = ((n - s) / res + 0.5).floor().max(1.0).min(hf * 4.0);
         zoom_range_from_res(res, ww, wh, CELL0_CRS84, MAX_Z_CRS84)
+    }
+
+    fn deg_per_px_at_height(&self, height_m: f64) -> Option<(f64, f64)> {
+        let c = &self.coeffs;
+        let h = (height_m - c.height_off) / c.height_scale;
+        let (_, [a, b, d, e]) = self.value_and_jacobian(0.0, 0.0, h)?;
+        let det = a * e - b * d;
+        let rx = (e * c.long_scale).hypot(d * c.lat_scale) / (det * c.samp_scale).abs();
+        let ry = (b * c.long_scale).hypot(a * c.lat_scale) / (det * c.line_scale).abs();
+        (rx.is_finite() && ry.is_finite()).then_some((rx, ry))
     }
 
     /// Nominal full-resolution ground sample distance `(rx_deg, ry_deg)` in degrees/pixel.
@@ -587,10 +559,12 @@ mod tests {
     fn rpc00b_forward_inverse_roundtrip_subpixel() {
         let model = realistic_cubic_rpc();
         for &h in &[-50.0, 250.0, 900.0] {
+            let bounds = crate::Bounds::from_array(model.wgs84_bounds(4096, 4096, h));
             for &row in &[0.0, 512.0, 2048.0, 3584.0, 4095.0] {
                 for &col in &[0.0, 512.0, 2048.0, 3584.0, 4095.0] {
                     let (lon, lat) = model.inverse_pixel_h(col, row, h);
                     assert!(lon.is_finite() && lat.is_finite(), "col={col} row={row} h={h}");
+                    assert!(bounds.contains(lon, lat), "col={col} row={row} h={h}");
                     let (rc, rr) = model.forward_lonlat_h(lon, lat, h);
                     assert!(
                         (rc - col).abs() < 1e-6 && (rr - row).abs() < 1e-6,
@@ -624,11 +598,12 @@ mod tests {
     fn rpc00b_zero_denominator_returns_nan() {
         let mut coeffs = realistic_cubic_rpc().coeffs().clone();
         // Force denominator to zero at L = 1, P = 0, H = 0: line_den[0] = 1, line_den[1] = -1
+        coeffs.long_scale = 1.0;
         coeffs.line_den_coeff = [0.0; 20];
         coeffs.line_den_coeff[0] = 1.0;
         coeffs.line_den_coeff[1] = -1.0;
         let model = RpcModel::new(coeffs).unwrap();
-        let (s, l) = model.forward_lonlat_h(-122.15, 37.75, 250.0);
+        let (s, l) = model.forward_lonlat_h(-121.25, 37.75, 250.0);
         assert!(s.is_nan() && l.is_nan());
     }
 }

@@ -1996,7 +1996,7 @@ impl CrsModel {
 
             if lat_ok
                 && let Some(diag) =
-                    warped_diagonal_res(&acc, ul, lr, wf, hf, half_world, warped_min_res)
+                    warped_diagonal_res(&acc, ul, lr, wf, hf, warped_min_res)
             {
                 diag
             } else {

@@ -99,14 +99,22 @@ pub fn normalize_geographic_lon(lon: f64) -> Option<f64> {
     if !lon.is_finite() || lon.abs() > 720.0 {
         return None;
     }
-    let mut w = lon;
-    while w > 180.0 {
-        w -= 360.0;
+    Some(wrap_degrees(lon))
+}
+
+#[inline]
+fn wrap_degrees(angle: f64) -> f64 {
+    if (-180.0..=180.0).contains(&angle) {
+        return angle;
     }
-    while w < -180.0 {
-        w += 360.0;
+    let w = angle % 360.0;
+    if w > 180.0 {
+        w - 360.0
+    } else if w < -180.0 {
+        w + 360.0
+    } else {
+        w
     }
-    Some(w)
 }
 
 #[cfg(test)]
