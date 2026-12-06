@@ -2204,6 +2204,7 @@ pub struct CogStore {
     pub heavy_cpu_sem: Arc<tokio::sync::Semaphore>,
     /// Process-wide transient working-memory budget shared with `TilerContext` and HTTP handlers (#1746).
     pub working_mem: Arc<cogzilla_raster::WorkingMemoryBudget>,
+    working_mem_configured: bool,
     pub client: reqwest::Client,
     /// Separate client with redirects disabled for S3/GCS/Azure so 307 region redirects are
     /// handled explicitly (with SigV4 re-signing) instead of failing the HTTP allowlist redirect hook.
@@ -2438,6 +2439,11 @@ fn build_gdal_http_headers(allowlist: &crate::allowlist::UrlAllowlist) -> reqwes
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl ByteStore for CogStore {
+    fn decode_working_memory(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+        (self.working_mem_configured || !self.working_mem.is_unlimited())
+            .then_some(&self.working_mem)
+    }
+
     fn get_range(
         &self,
         uri: &str,
@@ -2862,6 +2868,7 @@ impl CogStore {
             upstream_limiter,
             heavy_cpu_sem: Arc::new(tokio::sync::Semaphore::new(heavy_permits)),
             working_mem: Arc::new(cogzilla_raster::WorkingMemoryBudget::unlimited()),
+            working_mem_configured: false,
             client,
             cloud_client,
             allowlist,
@@ -2999,6 +3006,7 @@ impl CogStore {
         mut self,
         budget: Arc<cogzilla_raster::WorkingMemoryBudget>,
     ) -> Self {
+        self.working_mem_configured = true;
         self.working_mem = budget;
         self
     }

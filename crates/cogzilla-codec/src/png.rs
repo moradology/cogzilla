@@ -393,6 +393,14 @@ fn unfilter_scanline(
     }
 }
 
+pub(super) fn dimensions(src: &[u8]) -> Result<(u32, u32), CodecError> {
+    let header = src
+        .get(16..29)
+        .ok_or_else(|| CodecError::Png("missing IHDR".into()))?;
+    let ihdr = validate_ihdr(header)?;
+    Ok((ihdr.width, ihdr.height))
+}
+
 fn validate_ihdr(data: &[u8]) -> Result<Ihdr, CodecError> {
     if data.len() != 13 {
         return Err(CodecError::Png("invalid IHDR length".into()));

@@ -14,7 +14,7 @@ use bytes::Bytes;
 use cogzilla_parquet::{
     BboxCols, DecodedColumn, FileMetaData, GeoCrs, GeoCrsState, GeoParquetMeta, LeafColumn,
     LogicalType, PARQUET_MAGIC, PhysicalType, SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence,
-    aggregate_spatial_bounds, decode_row_group_leaves, extract_rg_bbox_evidence_with_meta,
+    aggregate_spatial_bounds, decode_admitted_row_group, extract_rg_bbox_evidence_with_meta,
     find_bbox_cols, parse_footer_with_fetch, parse_geo_metadata, plan_row_group_leaves,
 };
 
@@ -687,6 +687,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         &mut self,
         rg_idx: usize,
         leaf_indices: &[usize],
+        leases: &mut Vec<cogzilla_raster::WorkingMemoryLease>,
     ) -> Result<HashMap<usize, DecodedColumn>, IoError> {
         if leaf_indices.is_empty() {
             return Ok(HashMap::new());
@@ -701,10 +702,25 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         if planned.is_empty() {
             return Ok(HashMap::new());
         }
+        let mut lease = cogzilla_parquet::reserve_row_group(
+            self.reader.store.decode_working_memory(),
+            &self.reader.meta.row_groups[rg_idx],
+            &planned,
+        )
+        .map_err(|e| match e {
+            cogzilla_parquet::ParquetError::Work(w) => IoError::Work(w),
+            other => IoError::InvalidZone(other.to_string()),
+        })?;
         let ranges: Vec<(u64, u64)> = planned.iter().map(|p| (p.offset, p.length)).collect();
         let raw_chunks = self.reader.read_ranges(&ranges).await?;
-        decode_row_group_leaves(&self.reader.meta, rg_idx, &planned, &raw_chunks)
-            .map_err(|e| IoError::InvalidZone(format!("GeoParquet decode error: {e}")))
+        let cols =
+            decode_admitted_row_group(&self.reader.meta, rg_idx, &planned, &raw_chunks, &mut lease)
+                .map_err(|e| match e {
+                    cogzilla_parquet::ParquetError::Work(w) => IoError::Work(w),
+                    other => IoError::InvalidZone(format!("GeoParquet decode error: {other}")),
+                })?;
+        leases.push(lease);
+        Ok(cols)
     }
 
     async fn load_row_group(&mut self, rg_idx: usize) -> Result<VecDeque<ZoneFeature>, IoError> {
@@ -715,12 +731,13 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
 
         // Phase 1: when query_bbox and bbox columns exist, read only the 4 scalar bbox columns
         // first so RowGroups with 0 intersecting rows skip geometry + attributes completely.
+        let mut leases = Vec::new();
         let mut bbox_checked_rows: Option<Vec<Option<[f64; 4]>>> = None;
         let surviving_rows: Option<Vec<usize>> = if let (Some(qb), Some(bb)) =
             (self.query_bbox, self.reader.bbox_cols)
         {
             let mut cols = self
-                .read_and_decode_leaves(rg_idx, &[bb.xmin, bb.ymin, bb.xmax, bb.ymax])
+                .read_and_decode_leaves(rg_idx, &[bb.xmin, bb.ymin, bb.xmax, bb.ymax], &mut leases)
                 .await?;
             let decode_f64 = |li: usize, map: &mut HashMap<usize, DecodedColumn>| -> Result<Option<Vec<Option<f64>>>, IoError> {
                 match map.remove(&li) {
@@ -785,7 +802,9 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         for pc in &self.projected_props {
             phase2_leaves.push(pc.leaf_index);
         }
-        let mut col_map = self.read_and_decode_leaves(rg_idx, &phase2_leaves).await?;
+        let mut col_map = self
+            .read_and_decode_leaves(rg_idx, &phase2_leaves, &mut leases)
+            .await?;
 
         let wkbs = match col_map.remove(&self.reader.geometry_leaf) {
             Some(dc) => dc

@@ -31,7 +31,7 @@ use super::warp_io::{
 };
 use super::warp_math::{
     AssetSpec, MAX_PART_SIDE, PartSize, WarpPath, engine_gathers_too_little,
-    fold_within_limits_with_score_bands, part_dims, resize_nearest, warped_resolution,
+    create_fold, FoldMemory, part_dims, resize_nearest, warped_resolution,
 };
 
 /// The most values, bands times pixels, one item's assets may be read into for an image.
@@ -211,6 +211,7 @@ impl Window {
                 let own = |span: f64| ((span / res).round() as u64).max(1);
                 let read = warp_nearest_typed::<T, S>(
                     tiler,
+                    0,
                     &WarpNearestParams {
                         cog: &cog,
                         crs: &crs,
@@ -296,6 +297,7 @@ impl Window {
                 }
                 let read = match warp_nearest_typed::<T, S>(
                     tiler,
+                    0,
                     &WarpNearestParams {
                         cog: &cog,
                         crs: &crs,
@@ -496,6 +498,7 @@ impl PlanesTile {
 
     async fn mosaic_items<T, F, I>(
         &self,
+        mut memory: FoldMemory<'_>,
         items: I,
         max_read_ahead: usize,
         finish: impl FnOnce(Fold<T>) -> Option<Selected<T>>,
@@ -534,7 +537,7 @@ impl PlanesTile {
                             ));
                         }
                         let score_bands = item.score_bands.as_ref().map_or(bands, Vec::len);
-                        let new = fold_within_limits_with_score_bands::<T>(
+                        let new = create_fold::<T>(
                             self.selection,
                             self.quality_expr.as_deref(),
                             scene_count,
@@ -542,6 +545,7 @@ impl PlanesTile {
                             score_bands,
                             pixels,
                             true,
+                            &mut memory,
                         )?;
                         let absent = self.nodata.or(item.source_nodata).unwrap_or(0.0);
                         OpenFold::new(new.absent_as(T::from_f64(absent)), item.sample_type, item.dtype_rule)
@@ -610,7 +614,9 @@ impl PlanesTile {
         max_read_ahead: usize,
     ) -> Result<Option<(Selected, SampleType, SampleType)>, TilerError> {
         let (w, h) = self.window.dims();
+        let mut fold_lease = tiler.working_mem.try_acquire(0)?;
         self.mosaic_items(
+            FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease),
             (0..scenes.len()).map(|i| self.item_typed::<f32, S>(tiler, &scenes[i], headers)),
             max_read_ahead,
             |fold| fold.try_gpu_composite(tiler, w, h).or_else(|| fold.finish()),
@@ -624,7 +630,9 @@ impl PlanesTile {
         scenes: &[Vec<String>],
         headers: &MosaicHeaders,
     ) -> Result<Option<(Selected<f64>, SampleType, SampleType)>, TilerError> {
+        let mut fold_lease = tiler.working_mem.try_acquire(0)?;
         self.mosaic_items(
+            FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease),
             (0..scenes.len()).map(|i| self.item_typed::<f64, S>(tiler, &scenes[i], headers)),
             MOSAIC_SCENES_AHEAD,
             Fold::finish,
@@ -696,7 +704,9 @@ impl PlanesTile {
         };
         if let Some(content_type) = raw_npy {
             let selected = if first {
+                let mut fold_lease = tiler.working_mem.try_acquire(0)?;
                 self.mosaic_items(
+                    FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease),
                     (0..scenes.len()).map(|i| self.first_item(tiler, &scenes[i])),
                     1,
                     Fold::finish,

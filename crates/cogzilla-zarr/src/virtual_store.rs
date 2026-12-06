@@ -66,6 +66,13 @@ pub fn virtual_target_error(
     }
 }
 
+/// Bound raw/decode overlap while retaining coalescing within each batch.
+pub(crate) fn chunk_batch_size(concurrency: usize, decoded_bytes: usize) -> usize {
+    concurrency
+        .clamp(1, 16)
+        .min(((16 * 1024 * 1024) / decoded_bytes.max(1)).max(1))
+}
+
 /// Fetch raw chunk payloads for `keys` in caller order.
 ///
 /// - **Native fast path:** when `store.virtual_resolver()` is `None`, reads directly via

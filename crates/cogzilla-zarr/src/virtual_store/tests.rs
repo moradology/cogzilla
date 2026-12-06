@@ -973,3 +973,39 @@ fn kerchunk_whole_object_shard_fetches_once_and_reuses_cached_object() {
     assert_eq!(object_fetches.load(Ordering::Relaxed), 1);
     assert_eq!(range_fetches.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn sixty_four_chunk_window_decodes_in_four_coalesced_batches() {
+    let uri: Arc<str> = Arc::from("https://data.example/chunks");
+    let mut mem = MemoryStore::new();
+    mem.insert(uri.as_ref(), (0u8..64).collect::<Vec<_>>());
+    let map = (0..64)
+        .map(|i| {
+            (
+                format!("v/{}.{}", i / 8, i % 8),
+                ChunkLocation::ByteRange {
+                    uri: uri.clone(),
+                    offset: i,
+                    length: 1,
+                },
+            )
+        })
+        .collect();
+    let inner = CountingRangeStore {
+        inner: mem,
+        external_calls: AtomicUsize::new(0),
+        remote: true,
+    };
+    let store = VirtualZarrStore::new(inner, MapResolver { map }, true);
+    let meta = ArrayMeta::from_v2(br#"{"zarr_format":2,"shape":[8,8],"chunks":[1,1],"dtype":"|u1","compressor":null,"filters":null,"fill_value":null,"order":"C"}"#, None).unwrap();
+    let blocks = run_async(
+        crate::ChunkWindowRequest::new("v", &meta, 0, 0, 8, 8)
+            .with_concurrency(64)
+            .read_chunk_window(&store),
+    )
+    .unwrap();
+    for i in 0..64 {
+        assert_eq!(blocks.sample_f64_checked(i % 8, i / 8), f64::from(i));
+    }
+    assert_eq!(store.inner.external_calls.load(Ordering::Relaxed), 4);
+}

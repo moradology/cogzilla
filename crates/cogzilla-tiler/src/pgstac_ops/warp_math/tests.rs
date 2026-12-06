@@ -93,3 +93,43 @@ fn wgs84_grid_align_grows_genuinely_fractional_bounds_outward() {
     assert!(nan_aligned[2].is_infinite());
     assert!(nan_aligned[3].is_infinite());
 }
+
+#[test]
+fn pgstac_fold_admission_accounts_for_retained_scenes() {
+    use cogzilla_raster::{WorkError, WorkingMemoryBudget};
+    let budget = std::sync::Arc::new(WorkingMemoryBudget::new(128));
+    let mut lease = budget.try_acquire(0).unwrap();
+    let hold = budget.try_acquire(1).unwrap();
+    let make = |lease| {
+        create_fold::<f64>(
+            Selection::Median,
+            None,
+            2,
+            2,
+            2,
+            4,
+            false,
+            &mut FoldMemory::Reserve(lease),
+        )
+    };
+    assert!(matches!(
+        make(&mut lease),
+        Err(TilerError::Work(WorkError::Busy { .. }))
+    ));
+    drop(hold);
+    let _fold = create_fold::<f64>(
+        Selection::Median,
+        None,
+        2,
+        2,
+        2,
+        4,
+        false,
+        &mut FoldMemory::Reserve(&mut lease),
+    )
+    .unwrap();
+    assert_eq!(budget.live_bytes(), 128);
+    drop(_fold);
+    drop(lease);
+    assert_eq!(budget.live_bytes(), 0);
+}

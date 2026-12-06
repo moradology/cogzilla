@@ -1705,6 +1705,47 @@ pub fn decode_webp_image(_src: &[u8]) -> Result<DecodedImage, CodecError> {
     ))
 }
 
+/// Read image dimensions for working-memory admission before decoding pixels.
+pub fn raster_image_dimensions(
+    src: &[u8],
+    hint: ImageFormatHint,
+) -> Result<(u32, u32), CodecError> {
+    match hint {
+        ImageFormatHint::Png => png::dimensions(src),
+        #[cfg(feature = "jpeg")]
+        ImageFormatHint::Jpeg => {
+            let mut decoder = zune_jpeg::JpegDecoder::new(src);
+            decoder
+                .decode_headers()
+                .map_err(|e| CodecError::Jpeg(e.to_string()))?;
+            decoder
+                .dimensions()
+                .map(|(w, h)| (w as u32, h as u32))
+                .ok_or_else(|| CodecError::Jpeg("missing image dimensions".into()))
+        }
+        #[cfg(all(feature = "webp", feature = "c-codecs", not(target_arch = "wasm32")))]
+        ImageFormatHint::Webp => {
+            let (mut width, mut height) = (0, 0);
+            // SAFETY: src and both output pointers are valid for the call.
+            if unsafe { libwebp_sys::WebPGetInfo(src.as_ptr(), src.len(), &mut width, &mut height) }
+                == 0
+            {
+                return Err(CodecError::Webp);
+            }
+            Ok((width as u32, height as u32))
+        }
+        #[cfg(all(
+            feature = "webp",
+            not(all(feature = "c-codecs", not(target_arch = "wasm32")))
+        ))]
+        ImageFormatHint::Webp => image_webp::WebPDecoder::new(std::io::Cursor::new(src))
+            .map(|d| d.dimensions())
+            .map_err(|_| CodecError::Webp),
+        #[cfg(not(all(feature = "jpeg", feature = "webp")))]
+        _ => Err(CodecError::Unsupported("image codec unavailable".into())),
+    }
+}
+
 /// Decode a PNG, JPEG, or WebP payload into [`DecodedImage`] using `cogzilla-codec`'s caps.
 pub fn decode_image(src: &[u8], hint: ImageFormatHint) -> Result<DecodedImage, CodecError> {
     match hint {

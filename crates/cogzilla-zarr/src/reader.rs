@@ -19,7 +19,7 @@ use crate::codecs::{PlaneSlicePlan, max_decoded_bytes_per_sample};
 use crate::decode_pool::{DecodeWork, decode_parallel};
 use crate::sharding::{
     ShardIndexCache, ShardingConfig, decode_sharded_inner_chunk, fetch_sharded_inner_chunk_raw,
-    fetch_sharded_raw_batch, fetch_sharded_raw_batch_with_meta,
+    fetch_sharded_raw_batch_with_meta,
 };
 use crate::temporal::{
     TemporalOp, TemporalParams, TemporalSample, TemporalSlice, TileTemporalAccumulator,
@@ -1715,6 +1715,7 @@ where
             Ok(())
         };
 
+    let batch_size = crate::virtual_store::chunk_batch_size(concurrency, decoded_chunk_bytes);
     if let Some(ref scfg) = sharding {
         struct ShardedJob {
             slot: usize,
@@ -1804,7 +1805,13 @@ where
         };
 
         let mut refetch_all: Vec<ShardedJob> = Vec::new();
-        if !misses.is_empty() {
+        let mut revisions = HashMap::new();
+        let mut misses = misses.into_iter();
+        loop {
+            let misses: Vec<_> = misses.by_ref().take(batch_size).collect();
+            if misses.is_empty() {
+                break;
+            }
             let inner_indices: Vec<Vec<u64>> =
                 misses.iter().map(|j| j.chunk_coords.clone()).collect();
             let (raw_slots, shard_meta) = fetch_sharded_raw_batch_with_meta(
@@ -1818,6 +1825,7 @@ where
             )
             .await?;
 
+            crate::sharding::check_batch_revisions(&mut revisions, &shard_meta)?;
             // Any shard whose cold fetch observed a replacement or a different revision than its
             // provisional warm siblings (#1703) falls straight through to one whole-group refetch.
             let mut conflicted: std::collections::HashSet<&str> =
@@ -1850,7 +1858,12 @@ where
             }
         }
 
-        if !refetch_all.is_empty() {
+        let mut retries = refetch_all.into_iter();
+        loop {
+            let refetch_all: Vec<_> = retries.by_ref().take(batch_size).collect();
+            if refetch_all.is_empty() {
+                break;
+            }
             let all_indices: Vec<Vec<u64>> =
                 refetch_all.iter().map(|j| j.chunk_coords.clone()).collect();
             let (final_raw, final_meta) = fetch_sharded_raw_batch_with_meta(
@@ -1863,6 +1876,7 @@ where
                 concurrency,
             )
             .await?;
+            crate::sharding::check_batch_revisions(&mut revisions, &final_meta)?;
             let fetched: Vec<FetchedChunkItem> = refetch_all
                 .into_iter()
                 .zip(final_raw)
@@ -1893,17 +1907,18 @@ where
                 miss_keys.push(key);
             }
         }
-        if !miss_jobs.is_empty() {
+        for (jobs, keys) in miss_jobs.chunks(batch_size).zip(miss_keys.chunks(batch_size)) {
             let payloads = crate::virtual_store::fetch_chunk_payloads(
                 store,
-                &miss_keys,
+                keys,
                 has_fill,
                 concurrency,
             )
             .await?;
-            let fetched: Vec<FetchedChunkItem> = miss_jobs
-                .into_iter()
-                .zip(miss_keys)
+            let fetched: Vec<FetchedChunkItem> = jobs
+                .iter()
+                .copied()
+                .zip(keys.iter().cloned())
                 .zip(payloads)
                 .filter_map(|(((slot, tx, ty), key), raw)| {
                     raw.map(|raw| FetchedChunkItem {
@@ -2369,71 +2384,71 @@ pub async fn read_timeseries_tz_slab(
     let concurrency = max_concurrency.max(1);
     let sharding = plan.sharding.as_deref();
     let mut chunks = vec![None; spatial_coords.len()];
-    let fetched: Vec<(usize, Vec<u8>, String)> = if let Some(scfg) = sharding {
-        let inner_indices: Vec<Vec<u64>> = spatial_coords
+    let batch_size = crate::virtual_store::chunk_batch_size(concurrency, plan.chunk_bytes);
+    let mut revisions = HashMap::new();
+    for (batch, coords) in spatial_coords.chunks(batch_size).enumerate() {
+        let indices: Vec<_> = coords
             .iter()
             .map(|&(tx, ty)| plan.chunk_coords_for(tz, tx, ty))
             .collect();
-        let raw_slots = fetch_sharded_raw_batch(
-            store,
-            prefix,
-            meta,
-            scfg,
-            index_cache,
-            &inner_indices,
-            concurrency,
-        )
-        .await?;
-        raw_slots
+        let raw_slots = if let Some(scfg) = sharding {
+            let (slots, observed) = fetch_sharded_raw_batch_with_meta(
+                store,
+                prefix,
+                meta,
+                scfg,
+                index_cache,
+                &indices,
+                concurrency,
+            )
+            .await?;
+            crate::sharding::check_batch_revisions(&mut revisions, &observed)?;
+            slots
+        } else {
+            let keys: Vec<_> = indices
+                .iter()
+                .map(|idx| {
+                    let key = meta.chunk_key(idx);
+                    if prefix.is_empty() {
+                        key
+                    } else {
+                        format!("{prefix}/{key}")
+                    }
+                })
+                .collect();
+            crate::virtual_store::fetch_chunk_payloads(store, &keys, plan.has_fill, concurrency)
+                .await?
+                .into_iter()
+                .zip(keys)
+                .map(|(raw, key)| raw.map(|r| (r, key)))
+                .collect()
+        };
+        let fetched: Vec<_> = raw_slots
             .into_iter()
             .enumerate()
-            .filter_map(|(slot, opt)| opt.map(|(raw, key)| (slot, raw, key)))
-            .collect()
-    } else {
-        let fetched: Vec<_> = stream::iter(spatial_coords.iter().copied().enumerate())
-            .map(|(slot, (tx, ty))| {
-                let idx = plan.chunk_coords_for(tz, tx, ty);
-                async move {
-                    fetch_nd_chunk_raw(
-                        store,
-                        prefix,
-                        meta,
-                        sharding,
-                        index_cache,
-                        &idx,
-                        plan.has_fill,
-                    )
-                    .await
-                    .transpose()
-                    .map(|result| result.map(|(raw, key)| (slot, raw, key)))
-                }
-            })
-            .buffered(concurrency)
-            .filter_map(std::future::ready)
-            .collect()
-            .await;
-        fetched.into_iter().collect::<Result<Vec<_>, _>>()?
-    };
-    let codecs = sharding.map_or(&meta.codecs, |scfg| &scfg.inner_codecs);
-    let work = DecodeWork::new(codecs, fetched.len(), plan.chunk_bytes);
-    let results = decode_parallel(fetched, work, |(slot, raw, key)| {
-        let bytes = decode_nd_chunk_raw(meta, sharding, &raw, &key)?;
-        if bytes.len() < plan.expected_bytes {
-            return Err(ZarrError::Codec {
-                codec: "chunk".into(),
-                chunk_key: format!("tz[{tz}] slot[{slot}]"),
-                detail: format!(
-                    "decoded N-D chunk len {} < expected {}",
-                    bytes.len(),
-                    plan.expected_bytes
-                ),
-            });
+            .filter_map(|(i, slot)| slot.map(|(raw, key)| (batch * batch_size + i, raw, key)))
+            .collect();
+        let codecs = sharding.map_or(&meta.codecs, |scfg| &scfg.inner_codecs);
+        let work = DecodeWork::new(codecs, fetched.len(), plan.chunk_bytes);
+        let results = decode_parallel(fetched, work, |(slot, raw, key)| {
+            let bytes = decode_nd_chunk_raw(meta, sharding, &raw, &key)?;
+            if bytes.len() < plan.expected_bytes {
+                return Err(ZarrError::Codec {
+                    codec: "chunk".into(),
+                    chunk_key: format!("tz[{tz}] slot[{slot}]"),
+                    detail: format!(
+                        "decoded N-D chunk len {} < expected {}",
+                        bytes.len(),
+                        plan.expected_bytes
+                    ),
+                });
+            }
+            Ok((slot, bytes))
+        });
+        for result in results {
+            let (slot, decoded) = result?;
+            chunks[slot] = Some(decoded);
         }
-        Ok((slot, bytes))
-    });
-    for result in results {
-        let (slot, decoded) = result?;
-        chunks[slot] = Some(decoded);
     }
 
     // Materialize unwritten Zarr v3 chunks when storage `fill_value` is valid data (#1878).

@@ -572,6 +572,21 @@ pub(crate) struct ShardFetchMeta {
     pub(crate) replaced: bool,
 }
 
+/// Verify that separate raw batches never publish different versions of one shard.
+pub(crate) fn check_batch_revisions(
+    revisions: &mut HashMap<String, Option<String>>,
+    observed: &HashMap<String, ShardFetchMeta>,
+) -> Result<(), ZarrError> {
+    for (key, revision) in observed {
+        if let Some(prior) = revisions.insert(key.clone(), revision.validator.clone())
+            && (prior != revision.validator || revision.replaced)
+        {
+            return Err(ZarrError::SourceChanged { key: key.clone() });
+        }
+    }
+    Ok(())
+}
+
 /// Group an admitted list of N-D inner-chunk coordinates by physical shard, resolve each unique
 /// shard index once in parallel (up to `max_concurrency`), and fetch all needed inner-chunk byte
 /// ranges per shard via a single [`ZarrStore::get_ranges_for_key`] call.

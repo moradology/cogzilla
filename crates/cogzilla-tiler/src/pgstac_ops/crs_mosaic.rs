@@ -32,7 +32,7 @@ use super::encoding::{
     rgba_to_npy_u8,
 };
 use super::warp_math::{
-    MAX_PART_SIDE, PartSize, fold_within_limits_with_score_bands, part_dims, warped_resolution_crs,
+    FoldMemory, MAX_PART_SIDE, PartSize, create_fold, part_dims, warped_resolution_crs,
 };
 
 /// Parameters for [`render_crs_bbox_mosaic`].
@@ -98,18 +98,26 @@ enum MosaicAcc {
 }
 
 impl MosaicAcc {
-    fn widen_if_needed(&mut self, wide_in: bool, scenes: usize, px: usize) -> Result<(), TilerError> {
+    fn widen_if_needed<S: crate::block_store::CogBlockStore>(
+        &mut self, wide_in: bool, scenes: usize, px: usize,
+        tiler: &TilerContext<S>, fold_lease: &mut cogzilla_raster::WorkingMemoryLease,
+    ) -> Result<(), TilerError> {
         if !wide_in || !matches!(self, Self::FoldF32 { widen_on_wide: true, .. }) {
             return Ok(());
         }
         let Self::FoldF32 { fold: narrow, count, .. } = std::mem::replace(self, Self::Unstarted) else {
             unreachable!()
         };
-        let mut wide = fold_within_limits_with_score_bands::<f64>(Selection::First, None, scenes, count, count, px, false)?;
+        let mut wide_lease = tiler.working_mem.try_acquire(0)?;
+        let mut wide = create_fold::<f64>(
+            Selection::First, None, scenes, count, count, px, false,
+            &mut FoldMemory::for_context(tiler.working_mem_configured, &mut wide_lease),
+        )?;
         if let Some(selected) = narrow.finish() {
             // A first-valid fold only needs the values already set.
             wide.add(selected.values.into_iter().map(f64::from), false);
         }
+        *fold_lease = wide_lease;
         *self = Self::FoldF64 { fold: wide, count };
         Ok(())
     }
@@ -134,6 +142,7 @@ where
         .map_err(TilerError::BadRequest)?;
     let (mut width, mut height) = p.fixed_dims.unwrap_or((0, 0));
     let mut acc = MosaicAcc::Unstarted;
+    let mut fold_lease = tiler.working_mem.try_acquire(0)?;
     let visual_array = p.colormap_explicit || formula.is_some() || p.has_rescale;
     let mut map_after: Option<MapAfterFormula> = None;
     let mut one_grey = false;
@@ -253,8 +262,9 @@ where
                     headers = MosaicHeaders::scan(tiler, hrefs, &cogs, true).await;
                 }
                 if headers.needs_f64() || (widen_on_wide && scene_dtype_rule.has_wide_input()) {
-                    let fold = fold_within_limits_with_score_bands::<f64>(
+                    let fold = create_fold::<f64>(
                         method, p.quality_expr, p.scenes.len(), count, score_count, width * height, false,
+                        &mut FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease),
                     )?
                     .absent_as(absent);
                     MosaicAcc::FoldF64 { fold, count }
@@ -269,8 +279,9 @@ where
                         }
                         Some(Box::new(bands.clone()))
                     };
-                    let fold = fold_within_limits_with_score_bands(
+                    let fold = create_fold(
                         method, p.quality_expr, p.scenes.len(), count, score_count, width * height, false,
+                        &mut FoldMemory::for_context(tiler.working_mem_configured, &mut fold_lease),
                     )?
                     .absent_as(absent as f32);
                     MosaicAcc::FoldF32 { fold, paint_bands, count, widen_on_wide }
@@ -279,7 +290,7 @@ where
                 MosaicAcc::Rgba(FirstAccumulator::rgba(width * height))
             };
         }
-        acc.widen_if_needed(scene_dtype_rule.has_wide_input(), p.scenes.len(), width * height)?;
+        acc.widen_if_needed(scene_dtype_rule.has_wide_input(), p.scenes.len(), width * height, tiler, &mut fold_lease)?;
         if let MosaicAcc::Rgba(first_acc) = &mut acc {
             if p.unscale {
                 (cb.apply_unscale)(&mut bands, &cogs);

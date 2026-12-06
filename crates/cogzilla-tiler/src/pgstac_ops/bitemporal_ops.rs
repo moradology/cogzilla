@@ -71,13 +71,19 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
     let total_px = (out_w as usize).saturating_mul(out_h as usize);
     let n_epochs = windows.len().max(1);
     let limits = WindowByteLimits {
-        working: MAX_WORKING_BYTES / n_epochs,
+        working: if !tiler.working_mem_configured {
+            MAX_WORKING_BYTES / n_epochs
+        } else {
+            usize::MAX
+        },
         held: MAX_HELD_BYTES / n_epochs,
     };
 
     let mut per_window: Vec<Option<Selected<f64>>> = Vec::with_capacity(n_epochs);
     let mut used_assets = Vec::new();
 
+    let mut lease = tiler.working_mem.try_acquire(0)?;
+    let mut retained = 0u64;
     for (w_idx, win) in windows.iter().enumerate() {
         let mut acc = RasterWindowAcc::new(win.selection, p.quality_expr, total_px, limits);
 
@@ -113,6 +119,21 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                 })
                 .sum();
             acc.check_planned_bands(planned_scene_nb)?;
+            let fold = cogzilla_kernel::pixel_selection::Fold::<f64>::working_bytes(
+                win.selection,
+                planned_scene_nb,
+                total_px,
+            );
+            let held = cogzilla_kernel::pixel_selection::Fold::<f64>::held_bytes(
+                win.selection,
+                scene_i + 1,
+                planned_scene_nb,
+                total_px,
+            );
+            let scene = planned_scene_nb.saturating_mul(total_px).saturating_mul(8);
+            lease.try_grow_to(
+                retained.saturating_add(fold.saturating_add(held).saturating_add(scene) as u64),
+            )?;
 
             let mut scene_bytes: Vec<u8> = Vec::new();
             let mut scene_integer = true;
@@ -177,9 +198,21 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                 break;
             }
         }
-        per_window.push(acc.finish());
+        let selected = acc.finish();
+        retained += selected.as_ref().map_or(0, |s| s.values.len() as u64 * 8);
+        lease.shrink_to(retained);
+        per_window.push(selected);
     }
 
+    if per_window.iter().any(Option::is_some) {
+        let outputs = crate::stac::server_helpers::expression_parts(p.expr_raw)
+            .count()
+            .max(1);
+        let output_bytes = cogzilla_raster::checked_working_bytes(&[outputs, total_px, 4])
+            .and_then(|bytes| retained.checked_add(bytes))
+            .ok_or_else(|| tiler.working_mem.reject_too_large(u64::MAX))?;
+        lease.try_grow_to(output_bytes)?;
+    }
     let (selected, orig_parts) = eval_temporal_window_planes(
         per_window,
         total_px,
@@ -231,8 +264,10 @@ pub async fn composite_windows_point<S: CogBlockStore>(
             let mut integer = !unscale;
             let mut absent = 0.0;
             for (spec, href) in assets.iter().zip(hrefs) {
-                let Ok(cog) = tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata)) else {
-                    continue 'scene;
+                let cog = match tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata)) {
+                    Ok(c) => c,
+                    Err(err) if err.is_fatal() => return Err(err),
+                    Err(_) => continue 'scene,
                 };
                 integer &= cog.index.full_res().sample_type.storable_range().is_some();
                 absent = crate::mosaic::fold::scene_absent_f64(nodata, &cog);

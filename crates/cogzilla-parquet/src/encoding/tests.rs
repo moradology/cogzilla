@@ -366,7 +366,7 @@ fn rejects_delta_byte_array_prefix_overflow_before_allocation() {
     buf.extend_from_slice(&[0, 0, 0, 0]);
     buf.extend_from_slice(b"ab");
 
-    let err = decode_delta_byte_array(&buf, 2).unwrap_err();
+    let err = decode_delta_byte_array(&buf, 2, None).unwrap_err();
     assert!(matches!(err, ParquetError::Format(_)));
     assert!(err.to_string().contains("prefix overflow"));
 }

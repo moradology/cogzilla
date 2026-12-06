@@ -28,7 +28,7 @@ use crate::mosaic::fold::{
 };
 use crate::mosaic::render_ops::{
     MAX_MEDIAN_BUFFER_BYTES, RawSceneFoldParams, RenderedFoldScene, SceneCrsBboxParams, default_raw_band_count,
-    last_band_absent, reads_whole_numbers, render_scene_crs_bbox, render_scene_with_optional_score_raw,
+    last_band_absent, reads_whole_numbers, render_scene_crs_bbox, render_scene_with_prepaid_score_raw,
     MosaicHeaders, scene_data_bands_and_dtype, try_open_scene_cogs,
 };
 use crate::zonal_ext::compute_native_exact_mosaic_fold_stats;
@@ -114,6 +114,21 @@ fn preflight_mosaic_scene_working_budget(
     Ok(())
 }
 
+fn numeric_fold_bytes<T: cogzilla_kernel::pixel_selection::Sample>(
+    method: Selection,
+    bands: usize,
+    pixels: usize,
+    scenes: usize,
+) -> usize {
+    Fold::<T>::working_bytes(method, bands, pixels)
+        .saturating_add(Fold::<T>::held_bytes(method, scenes, bands, pixels))
+}
+
+fn first_f64_accumulator_bytes(bands: usize, pixels: usize, carry_alpha: bool) -> usize {
+    let masks = if carry_alpha { 1 + size_of::<f32>() } else { 1 };
+    pixels.saturating_mul(bands.saturating_mul(size_of::<f64>()).saturating_add(masks))
+}
+
 /// Composite up to 64 intersecting MosaicJSON or catalog scenes for `/mosaicjson/{bbox,feature}`,
 /// `/mosaic/{name}/{bbox,feature}`, and non-WebMercator tiles.
 #[allow(clippy::too_many_arguments)]
@@ -146,6 +161,8 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let scenes = &scenes[..scenes.len().min(64)];
     let method = opts.pixel_selection;
     let total_px = (out_w as usize).saturating_mul(out_h as usize);
+    let mut lease = tiler.working_mem.try_acquire(0)?;
+    let configured = tiler.working_mem_configured;
     let mut eff_fmt: Option<OutputFormat> = None;
     let mut first_bands: Option<RenderStyle> = None;
     let mut first_lut: Option<CustomColormap> = None;
@@ -263,6 +280,54 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             ));
         }
         let use_f64 = matches!(scene_fmt, OutputFormat::RawF64 | OutputFormat::NpyF64);
+        let nb = bands.output_bands().max(1);
+        let scene_bytes = if method == Selection::First && !is_float_out {
+            total_px.saturating_mul(4)
+        } else {
+            nb.saturating_mul(total_px)
+                .saturating_mul(if use_f64 { 8 } else { 4 })
+        };
+        let carry_alpha = method == Selection::First
+            && matches!(scene_fmt, OutputFormat::NpyF64)
+            && opts.return_mask;
+        let scene_has_alpha = carry_alpha
+            && cogs.iter().any(|c| {
+                let full = c.index.full_res();
+                cogzilla_codec::alpha_channel_index(
+                    full.samples_per_pixel as usize,
+                    &full.extra_samples,
+                )
+                .is_some()
+            });
+        let scene_needs_f64 = cogs
+            .iter()
+            .any(|c| c.index.full_res().sample_type.needs_f64());
+        let scene_has_continuous_alpha = scene_has_alpha && !scene_needs_f64;
+        let mut scratch = scene_bytes;
+        if method.accepts_quality_expr() && opts.has_expr {
+            scratch = scratch.saturating_add(
+                usize::from(data_bands)
+                    .saturating_mul(total_px)
+                    .saturating_mul(if use_f64 { 8 } else { 4 }),
+            );
+        }
+        if configured {
+            let accumulator = if method == Selection::First && use_f64 {
+                first_f64_accumulator_bytes(nb, total_px, carry_alpha)
+            } else if method == Selection::First && !is_float_out {
+                scene_bytes
+            } else if use_f64 {
+                numeric_fold_bytes::<f64>(method, nb, total_px, scene_i + 1)
+            } else {
+                numeric_fold_bytes::<f32>(method, nb, total_px, scene_i + 1)
+            };
+            if scene_has_alpha && scene_needs_f64 {
+                scratch =
+                    scratch.saturating_add((nb + 1).saturating_mul(total_px).saturating_mul(4));
+            }
+            lease.try_grow_to(accumulator.saturating_add(scratch) as u64)?;
+        }
+        let credit = if configured { scene_bytes as u64 } else { 0 };
         if method == Selection::First && use_f64 {
             let planned_nb = default_raw_band_count(&bands, method).max(1);
             preflight_mosaic_scene_working_budget(
@@ -271,20 +336,20 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 total_px,
                 true,
                 true,
-                MAX_FIRST_F64_WORKING_BYTES,
+                if configured {
+                    usize::MAX
+                } else {
+                    MAX_FIRST_F64_WORKING_BYTES
+                },
                 "width, height, or band count",
             )?;
-            let carry_alpha = matches!(scene_fmt, OutputFormat::NpyF64) && opts.return_mask;
-            let scene_has_alpha = carry_alpha
-                && cogs.iter().any(|c| {
-                    let full = c.index.full_res();
-                    cogzilla_codec::alpha_channel_index(full.samples_per_pixel as usize, &full.extra_samples).is_some()
-                });
-            let scene_needs_f64 = cogs.iter().any(|c| c.index.full_res().sample_type.needs_f64());
-            let scene_has_continuous_alpha = scene_has_alpha && !scene_needs_f64;
             let fetch_fmt = if scene_has_continuous_alpha { OutputFormat::Npy } else { OutputFormat::RawF64 };
             let Some(raw) = tracker.observe_render(
-                render_scene_crs_bbox(tiler, &make_scene_params(fetch_fmt, false, true)).await,
+                crate::bbox::core::with_scene_scratch(
+                    credit,
+                    render_scene_crs_bbox(tiler, &make_scene_params(fetch_fmt, false, true)),
+                )
+                .await,
                 scene,
                 true,
             )? else {
@@ -306,7 +371,18 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                     acc.push_f32_npy_into_f64_with_alpha(&raw, expected_nb, out_h as usize, out_w as usize, round, alpha_buf)?;
                 }
             } else if scene_has_alpha {
-                let alpha_npy = render_scene_crs_bbox(tiler, &make_scene_params(OutputFormat::Npy, false, true)).await?;
+                let alpha_npy = crate::bbox::core::with_scene_scratch(
+                    if configured {
+                        (scratch - scene_bytes) as u64
+                    } else {
+                        0
+                    },
+                    render_scene_crs_bbox(
+                        tiler,
+                        &make_scene_params(OutputFormat::Npy, false, true),
+                    ),
+                )
+                .await?;
                 first_used_continuous_alpha = true;
                 if let Some(alpha_buf) = alpha_buf {
                     acc.push_f64_bytes_with_npy_alpha(&raw, &alpha_npy, expected_nb, out_h as usize, out_w as usize, round, alpha_buf)?;
@@ -329,19 +405,28 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 total_px,
                 use_f64,
                 false,
-                MAX_MEDIAN_BUFFER_BYTES,
+                if configured {
+                    usize::MAX
+                } else {
+                    MAX_MEDIAN_BUFFER_BYTES
+                },
                 "width, height, or band count",
             )?;
             let raw_fmt = if use_f64 { OutputFormat::RawF64 } else { OutputFormat::RawF32 };
             let raw_params = make_scene_params(raw_fmt, false, true);
             let Some(RenderedFoldScene { raw, score_raw, last_band_scores }) = tracker.observe_render(
-                render_scene_with_optional_score_raw(
+                render_scene_with_prepaid_score_raw(
                     tiler,
                     opts.has_expr,
                     method,
                     data_bands,
                     &raw_params,
                     opts.nodata,
+                    (credit, if configured {
+                        (scratch - scene_bytes) as u64
+                    } else {
+                        0
+                    }),
                 )
                 .await,
                 scene,
@@ -359,6 +444,11 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
                 use_f64,
                 bands.output_bands().max(1),
                 &RawSceneFoldParams {
+                    working_limit: if configured {
+                        usize::MAX
+                    } else {
+                        MAX_MEDIAN_BUFFER_BYTES
+                    },
                     raw: &raw,
                     score_raw: score_raw.as_deref(),
                     last_band_scores: last_band_scores.as_ref(),
@@ -382,7 +472,11 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             continue;
         }
         let Some(raw) = tracker.observe_render(
-            render_scene_crs_bbox(tiler, &make_scene_params(OutputFormat::RawRgba, true, true)).await,
+            crate::bbox::core::with_scene_scratch(
+                credit,
+                render_scene_crs_bbox(tiler, &make_scene_params(OutputFormat::RawRgba, true, true)),
+            )
+            .await,
             scene,
             true,
         )? else {
@@ -627,6 +721,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
         && crate::output::select::supports_exact_f64_resample(opts.resample);
     let mut headers = None;
     let mut use_f64 = false;
+    let mut lease = tiler.working_mem.try_acquire(0)?;
     let mut fold_state = MosaicFoldState::new();
     // Scenes the exact fast path already failed to open stay recorded in `tracker` (so they still
     // reach `X-Failed-Assets` when `First` finishes early) and are not re-fetched here.
@@ -746,7 +841,30 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             headers = Some(prepared);
         }
         let planned_nb = default_raw_band_count(&bands, method).max(1);
-        let stats_cap = if method == Selection::First && use_f64 {
+        let mut scene_credit = 0;
+        let mut score_credit = 0;
+        let stats_cap = if tiler.working_mem_configured {
+            let nb = bands.output_bands().max(1);
+            let score_bands = if method.accepts_quality_expr() && opts.expr_raw.is_some() {
+                usize::from(data_bands)
+            } else {
+                0
+            };
+            let plane_bytes = total_px.saturating_mul(if use_f64 { 8 } else { 4 });
+            scene_credit = nb.saturating_mul(plane_bytes);
+            score_credit = score_bands.saturating_mul(plane_bytes);
+            let accumulator = if use_f64 {
+                numeric_fold_bytes::<f64>(method, nb, total_px, scene_i + 1)
+            } else {
+                numeric_fold_bytes::<f32>(method, nb, total_px, scene_i + 1)
+            };
+            lease.try_grow_to(
+                accumulator
+                    .saturating_add(scene_credit)
+                    .saturating_add(score_credit) as u64,
+            )?;
+            usize::MAX
+        } else if method == Selection::First && use_f64 {
             MAX_FIRST_F64_WORKING_BYTES
         } else {
             MAX_MEDIAN_BUFFER_BYTES
@@ -777,13 +895,14 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             unscale: opts.unscale,
         };
         let Some(RenderedFoldScene { raw, score_raw, last_band_scores }) = tracker.observe_render(
-            render_scene_with_optional_score_raw(
+            render_scene_with_prepaid_score_raw(
                 tiler,
                 opts.expr_raw.is_some(),
                 method,
                 data_bands,
                 &stats_params,
                 opts.nodata,
+                (scene_credit as u64, score_credit as u64),
             )
             .await,
             scene,
@@ -805,6 +924,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
             use_f64,
             bands.output_bands().max(1),
             &RawSceneFoldParams {
+                working_limit: stats_cap,
                 raw: &raw,
                 score_raw: score_raw.as_deref(),
                 last_band_scores: last_band_scores.as_ref(),

@@ -191,6 +191,11 @@ impl<T> MaybeSync for T {}
 /// or `CogStore::fetch_uri_byte_range` / `CogStore::fetch_uri_byte_ranges`) when converting between
 /// the two conventions.
 pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
+    /// Host budget for transient format decoding.
+    fn decode_working_memory(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+        None
+    }
+
     /// Fetch exact byte slice `[offset .. offset + len)` from `uri`.
     fn get_range(
         &self,
@@ -371,6 +376,11 @@ async fn fetch_coalesced_ranges<S: ByteStore>(
 }
 
 impl<T: ByteStore> ByteStore for Arc<T> {
+    /// Host budget for transient format decoding.
+    fn decode_working_memory(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+        self.as_ref().decode_working_memory()
+    }
+
     fn get_range(
         &self,
         uri: &str,

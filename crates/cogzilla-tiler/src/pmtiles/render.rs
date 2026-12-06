@@ -21,7 +21,7 @@ use super::general::{
     PmTilesGeneralOpts, PmTilesGeneralOutput, PmTilesRasterGrid, render_pmtiles_general_raster,
     render_pmtiles_general_terrain,
 };
-use super::io::{fetch_and_decode_elevation, fetch_and_decode_raster};
+use super::io::{GridDecodeBudget, fetch_grid_elevation, fetch_grid_raster};
 use super::{
     PmTilesState, apply_expr_to_band, pmtiles_needs_dem_halo, pmtiles_needs_expr_halo,
     resolve_pmtiles_tile_size, web_mercator_buffered_3857_bbox,
@@ -298,6 +298,13 @@ pub async fn render_pmtiles_decoded<F>(
 where
     F: FnOnce(u16, SampleType) -> Result<(RenderStyle, OutputFormat), TilerError>,
 {
+    let budget = pmtiles
+        .working_mem
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let grid_budget = GridDecodeBudget::new(&budget);
+    let grid = Some(&grid_budget);
     let z = params.z;
     let x = params.x;
     let y = params.y;
@@ -322,7 +329,7 @@ where
         };
         let center_band = require_center_tile(
             pmtiles,
-            fetch_and_decode_elevation(pmtiles, archive, z, x, y, encoding).await?,
+            fetch_grid_elevation(pmtiles, archive, z, x, y, encoding, grid).await?,
         )?;
         let spec = PmTilesGridPlanSpec {
             center_w: center_band.width,
@@ -345,7 +352,7 @@ where
             |nx, ny| {
                 let arch = Arc::clone(archive);
                 async move {
-                    fetch_and_decode_elevation(pmtiles, &arch, z, nx, ny, encoding).await
+                    fetch_grid_elevation(pmtiles, &arch, z, nx, ny, encoding, grid).await
                 }
             },
             |b, px| b.width == px && b.height == px,
@@ -436,7 +443,7 @@ where
     // Plain RGB / RGBA / Grayscale raster PMTiles decode path
     let center_tile = require_center_tile(
         pmtiles,
-        fetch_and_decode_raster(pmtiles, archive, z, x, y, params.return_mask).await?,
+        fetch_grid_raster(pmtiles, archive, z, x, y, params.return_mask, grid).await?,
     )?;
     let n_channels = center_tile.bands.len();
     if n_channels == 0 {
@@ -465,7 +472,7 @@ where
         |nx, ny| {
             let arch = Arc::clone(archive);
             let rm = params.return_mask;
-            async move { fetch_and_decode_raster(pmtiles, &arch, z, nx, ny, rm).await }
+            async move { fetch_grid_raster(pmtiles, &arch, z, nx, ny, rm, grid).await }
         },
         |t, px| t.bands.len() == n_channels && t.bands[0].width == px && t.bands[0].height == px,
         |t| t.bands.iter().map(|b| b.data.byte_len()).sum(),

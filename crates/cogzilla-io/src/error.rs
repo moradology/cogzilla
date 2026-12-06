@@ -23,6 +23,8 @@ fn format_limit_exceeded(what: &str, limit: u64, actual: u64) -> String {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum IoError {
+    #[error(transparent)]
+    Work(#[from] cogzilla_raster::WorkError),
     #[error("filesystem error: {0}")]
     Fs(#[from] std::io::Error),
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -91,6 +93,7 @@ impl IoError {
                     ErrorKind::Upstream
                 }
             }
+            IoError::Work(_) => ErrorKind::LimitExceeded,
             IoError::Transport(_) | IoError::SourceChanged { .. } => ErrorKind::Upstream,
             IoError::UpstreamTimeout(_) => ErrorKind::Timeout,
             IoError::HttpStatus { status, .. } => match *status {
@@ -115,7 +118,7 @@ impl IoError {
     /// allowlist rejection (`COGZILLA_ALLOWED_URL_PREFIXES`), where silence
     /// would hide a security refusal.
     pub fn is_fatal(&self) -> bool {
-        matches!(self.root(), IoError::Forbidden(_))
+        matches!(self.root(), IoError::Forbidden(_) | IoError::Work(_))
     }
 }
 

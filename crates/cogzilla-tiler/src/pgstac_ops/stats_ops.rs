@@ -19,12 +19,11 @@ use crate::work::resize_lease_checked;
 
 use super::algorithms::BandAlgorithm;
 use super::warp_io::{
-    ResampledPlanesParams, WarpNearestParams, resampled_planes, resampled_planes_f64, warp_nearest,
-    warp_nearest_f64,
+    ResampledPlanesParams, WarpNearestParams, resampled_planes, resampled_planes_f64, warp_nearest_typed,
 };
 use super::warp_math::{
     AssetSpec, MAX_HELD_BYTES, PartSize, WarpPath, asset_bands, check_working_bytes,
-    fold_within_limits, fold_within_limits_with_score_bands, in_raster_type, in_raster_type_f64,
+    create_fold, FoldMemory, in_raster_type, in_raster_type_f64,
     part_dims, resize_nearest, warped_grid,
 };
 
@@ -210,8 +209,9 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
             let sample_type = cog.index.full_res().sample_type;
             if sample_type.needs_f64() && !params.unscale {
                 let read = if resample == ResampleMode::Nearest {
-                    warp_nearest_f64(
+                    warp_nearest_typed::<f64, S>(
                         tiler,
+                        work_lease.bytes(),
                         &WarpNearestParams {
                             cog,
                             crs: &crs,
@@ -264,8 +264,9 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 continue;
             }
             let read = if resample == ResampleMode::Nearest {
-                warp_nearest(
+                warp_nearest_typed::<f32, S>(
                     tiler,
+                    work_lease.bytes(),
                     &WarpNearestParams {
                         cog,
                         crs: &crs,
@@ -374,7 +375,13 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                         method.name()
                     )));
                 }
-                check_working_bytes(Fold::<f64>::working_bytes(method, canvas_bands, width * height))?;
+                if !tiler.working_mem_configured {
+                    check_working_bytes(Fold::<f64>::working_bytes(
+                        method,
+                        canvas_bands,
+                        width * height,
+                    ))?;
+                }
             }
             resize_lease_checked(
                 &tiler.working_mem,
@@ -384,15 +391,21 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
             )?;
             let meta = StatsMeta { input_bands, descriptions, program, whole: scene_whole };
             accum = if let Some(method) = params.selection {
-                let new = if meta.program.is_some() && method.accepts_quality_expr() {
-                    fold_within_limits_with_score_bands::<f64>(
-                        method, params.quality_expr, scene_count, canvas_bands, input_bands, width * height, false,
-                    )?
+                let score_bands = if meta.program.is_some() && method.accepts_quality_expr() {
+                    input_bands
                 } else {
-                    fold_within_limits::<f64>(
-                        method, params.quality_expr, scene_count, canvas_bands, width * height, false,
-                    )?
+                    canvas_bands
                 };
+                let new = create_fold::<f64>(
+                    method,
+                    params.quality_expr,
+                    scene_count,
+                    canvas_bands,
+                    score_bands,
+                    width * height,
+                    false,
+                    &mut FoldMemory::Prepaid,
+                )?;
                 let absent = cogs.last().map_or_else(
                     || params.nodata.unwrap_or(0.0),
                     |c| scene_absent_f64(params.nodata, c),

@@ -37,6 +37,7 @@ pub struct WarpNearestParams<'a> {
 }
 
 struct WarpNearestPrepared {
+    tile_lease: cogzilla_raster::WorkingMemoryLease,
     level: usize,
     bands: usize,
     planar: bool,
@@ -51,6 +52,7 @@ struct WarpNearestPrepared {
 
 async fn prepare_warp_nearest<S: CogBlockStore>(
     tiler: &TilerContext<S>,
+    parent_bytes: u64,
     p: &WarpNearestParams<'_>,
 ) -> Result<Option<WarpNearestPrepared>, TilerError> {
     let WarpNearestParams {
@@ -104,6 +106,22 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
     let bands = ifd.samples_per_pixel as usize;
     let (dx, dy) = ((bounds[2] - bounds[0]) / grid_w as f64, (bounds[3] - bounds[1]) / grid_h as f64);
 
+    let cells_bytes =
+        cogzilla_raster::checked_working_bytes(&[width, height, size_of::<(i32, i32)>()])
+            .ok_or_else(|| tiler.working_mem.reject_too_large(u64::MAX))?;
+    let coordinate_peak =
+        cogzilla_raster::checked_working_bytes(&[grid_w, size_of::<(f64, f64)>()])
+            .and_then(|row| cells_bytes.checked_add(row))
+            .ok_or_else(|| tiler.working_mem.reject_too_large(u64::MAX))?;
+    let check_request_peak = |scratch: u64| -> Result<(), TilerError> {
+        let peak = parent_bytes.saturating_add(scratch);
+        if peak > tiler.working_mem.limit_bytes() {
+            return Err(tiler.working_mem.reject_too_large(peak).into());
+        }
+        Ok(())
+    };
+    check_request_peak(coordinate_peak)?;
+    let coordinate_lease = tiler.working_mem.try_acquire(coordinate_peak)?;
     let (cog_for_cells, crs_for_cells) = (cog.clone(), crs.clone());
     let work = move || {
         let (cog, crs) = (cog_for_cells, crs_for_cells);
@@ -139,9 +157,13 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
                 }
             }
         }
-        (cells, c0, c1, r0, r1)
+        (coordinate_lease, cells, c0, c1, r0, r1)
     };
-    let (cells, c0, c1, r0, r1) = if pool { tiler.store.run_heavy_cpu(work).await? } else { work() };
+    let (mut tile_lease, cells, c0, c1, r0, r1) = if pool {
+        tiler.store.run_heavy_cpu(work).await?
+    } else {
+        work()
+    };
     let read = |band: usize| only.is_empty() || only.contains(&(band as u16 + 1));
     if c0 > c1 {
         return Ok(None);
@@ -153,13 +175,30 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
     let planar = ifd.planar_config == cogzilla_tiff::PlanarConfig::Planar;
     let fetches = if planar { bands } else { 1 };
     let mut tiles = Vec::with_capacity(fetches);
-    let held = (0..fetches).filter(|b| !planar || read(*b)).count() as u64
-        * u64::from(grid_w) * u64::from(grid_h) * u64::from(ifd.tile_width) * u64::from(ifd.tile_height) * 4;
-    if planar && held > MAX_WORKING_BYTES as u64 {
+    let decoded_bands = if planar {
+        (0..fetches).filter(|b| !planar || read(*b)).count()
+    } else {
+        bands
+    };
+    let held = cogzilla_raster::checked_working_bytes(&[
+        decoded_bands,
+        grid_w as usize,
+        grid_h as usize,
+        ifd.tile_width as usize,
+        ifd.tile_height as usize,
+        if ifd.sample_type.needs_f64() { 8 } else { 4 },
+    ])
+    .ok_or_else(|| tiler.working_mem.reject_too_large(u64::MAX))?;
+    if !tiler.working_mem_configured && planar && held > MAX_WORKING_BYTES as u64 {
         return Err(TilerError::BadRequest(
             "the bands asked for are too many to read at this size; choose fewer with `bidx`".into(),
         ));
     }
+    tile_lease.shrink_to(cells_bytes);
+    let tile_peak = cells_bytes.checked_add(held)
+        .ok_or_else(|| tiler.working_mem.reject_too_large(u64::MAX))?;
+    check_request_peak(tile_peak)?;
+    tile_lease.try_grow_to(tile_peak)?;
     for plane in 0..fetches {
         if planar && !read(plane) {
             tiles.push(Vec::new());
@@ -175,6 +214,7 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
     }
     let skip: Vec<bool> = if only.is_empty() { Vec::new() } else { (0..bands).map(|b| !read(b)).collect() };
     Ok(Some(WarpNearestPrepared {
+        tile_lease,
         level,
         bands,
         planar,
@@ -266,17 +306,30 @@ impl PlaneFloat for f64 {
 
 pub(crate) async fn warp_nearest_typed<T: PlaneFloat, S: CogBlockStore>(
     tiler: &TilerContext<S>,
+    parent_bytes: u64,
     p: &WarpNearestParams<'_>,
 ) -> Result<Vec<Vec<T>>, TilerError> {
     let (width, height) = p.size;
-    let Some(prep) = prepare_warp_nearest(tiler, p).await? else {
+    let Some(prep) = prepare_warp_nearest(tiler, parent_bytes, p).await? else {
         let bands = p.cog.index.full_res().samples_per_pixel as usize;
         let read = |band: usize| p.only.is_empty() || p.only.contains(&(band as u16 + 1));
         return Ok((0..bands).map(|b| if read(b) { vec![T::NAN; width * height] } else { Vec::new() }).collect());
     };
     let (cog_for_planes, unscale, nodata, pool) = (p.cog.clone(), p.unscale, p.nodata, p.pool);
     let work = move || {
-        let WarpNearestPrepared { level, bands, planar, tx0, ty0, grid_w, grid_h, cells, tiles, skip } = prep;
+        let WarpNearestPrepared {
+            tile_lease: _tile_lease,
+            level,
+            bands,
+            planar,
+            tx0,
+            ty0,
+            grid_w,
+            grid_h,
+            cells,
+            tiles,
+            skip,
+        } = prep;
         let cog = cog_for_planes;
         let ifd = &cog.index.ifds[level];
         let own_f64 = cog.index.nodata_f64.or_else(|| cog.index.nodata.map(f64::from));
@@ -332,7 +385,7 @@ pub async fn warp_nearest<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     p: &WarpNearestParams<'_>,
 ) -> Result<Vec<Vec<f32>>, TilerError> {
-    warp_nearest_typed::<f32, S>(tiler, p).await
+    warp_nearest_typed::<f32, S>(tiler, 0, p).await
 }
 
 /// `f64` twin of [`warp_nearest`], preserving full precision for wide integer (`int32`, `uint32`,
@@ -341,7 +394,7 @@ pub async fn warp_nearest_f64<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     p: &WarpNearestParams<'_>,
 ) -> Result<Vec<Vec<f64>>, TilerError> {
-    warp_nearest_typed::<f64, S>(tiler, p).await
+    warp_nearest_typed::<f64, S>(tiler, 0, p).await
 }
 
 /// Parameters for [`resampled_planes`].

@@ -302,14 +302,19 @@ async fn maybe_upgrade_kerchunk_parquet<S: ZarrByteStore>(
         let inner = store.uncached_ranges();
         let validator: Arc<dyn super::kerchunk_parquet::ParquetKeyValidator> =
             Arc::new(inner.clone());
-        let pstore = Arc::new(
-            super::kerchunk_parquet::ParquetRefStore::from_zmetadata_bytes(
+        let mut pstore = super::kerchunk_parquet::ParquetRefStore::from_zmetadata_bytes(
                 inner,
                 manifest_uri,
                 &zmeta_bytes,
             )?
-            .with_key_validator(validator),
-        );
+            .with_key_validator(validator);
+        pstore.working_mem = match store {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            ByteStoreZarrAdapter::Local { caches, .. } => Some(caches.working_mem.clone()),
+            ByteStoreZarrAdapter::ByteStore { caches, .. } => Some(caches.working_mem.clone()),
+            ByteStoreZarrAdapter::Virtual(_) => None,
+        };
+        let pstore = Arc::new(pstore);
         let h = Arc::new(pstore.hierarchy().clone());
         let vs: Arc<dyn ZarrStore> = Arc::clone(&pstore) as Arc<dyn ZarrStore>;
         let reval: Arc<dyn ParquetRefsRevalidator> = pstore;

@@ -89,6 +89,7 @@ impl CatalogError {
             }
             Self::NotFound(_) => ErrorKind::NotFound,
             Self::Parquet(err) => match err {
+                cogzilla_parquet::ParquetError::Work(_) => ErrorKind::LimitExceeded,
                 cogzilla_parquet::ParquetError::Unsupported(_) => ErrorKind::Unsupported,
                 cogzilla_parquet::ParquetError::UnknownColumn { .. } => ErrorKind::InvalidInput,
                 cogzilla_parquet::ParquetError::Format(_)
@@ -108,7 +109,8 @@ impl CatalogError {
     /// Whether this error is fatal (such as an SSRF `IoError::Forbidden`) and must abort
     /// catalog/mosaic scanning rather than being skipped.
     pub fn is_fatal(&self) -> bool {
-        matches!(self, Self::Io(e) if e.is_fatal())
+        matches!(self, Self::Parquet(cogzilla_parquet::ParquetError::Work(_)))
+            || matches!(self, Self::Io(e) if e.is_fatal())
     }
 }
 

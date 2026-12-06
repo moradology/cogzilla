@@ -3,7 +3,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use cogzilla_io::ByteStore;
-use cogzilla_parquet::{SpatialBoundEvidence, decode_row_group_leaves, plan_row_group_leaves};
+use cogzilla_parquet::{SpatialBoundEvidence, decode_admitted_row_group, plan_row_group_leaves};
 use crate::coverage::{
     Coverage, Polygon, SampleGrid, WkbDecodeError, decode_wkb_with_edges, walk_catalog_wkb,
 };
@@ -282,9 +282,12 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
         }
 
         let planned = plan_row_group_leaves(&part.meta, rg_idx, part.tail.file_size, &leaves)?;
+        let mut projection =
+            cogzilla_parquet::reserve_row_group(io.decode_working_memory(), rg, &planned)?;
         let ranges: Vec<(u64, u64)> = planned.iter().map(|p| (p.offset, p.length)).collect();
         let fetched = part.read_ranges(io, &ranges, 4).await?;
-        let mut cols = decode_row_group_leaves(&part.meta, rg_idx, &planned, &fetched)?;
+        let mut cols =
+            decode_admitted_row_group(&part.meta, rg_idx, &planned, &fetched, &mut projection)?;
 
         let mut cql_cols: HashMap<String, Vec<RowValue>> = HashMap::new();
         for (prop, li) in &cql_prop_leaves {
@@ -323,14 +326,18 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
             (vec![None; n], Some(geom_bytes), n)
         };
 
+        let mut geometry;
         if wkbs.is_none()
             && row_bboxes.iter().any(Option::is_none)
             && let Some(gl) = part.geometry_leaf
         {
             let gp = plan_row_group_leaves(&part.meta, rg_idx, part.tail.file_size, &[gl])?;
+            geometry = cogzilla_parquet::reserve_row_group(io.decode_working_memory(), rg, &gp)?;
             let gr: Vec<(u64, u64)> = gp.iter().map(|p| (p.offset, p.length)).collect();
             let gf = part.read_ranges(io, &gr, 4).await?;
-            if let Some(dc) = decode_row_group_leaves(&part.meta, rg_idx, &gp, &gf)?.remove(&gl) {
+            if let Some(dc) =
+                decode_admitted_row_group(&part.meta, rg_idx, &gp, &gf, &mut geometry)?.remove(&gl)
+            {
                 let gb = dc.take_flat_bytes()?;
                 if gb.len() != n_rows {
                     return Err(CatalogError::BadRequest(format!("catalog {uri:?} row group {rg_idx} geometry column length {} != {n_rows}", gb.len())));
@@ -741,6 +748,11 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
 
         let planned = plan_row_group_leaves(&part.meta, rg_idx, part.tail.file_size, &leaf_indices)
             .map_err(|er| CatalogError::BadRequest(er.to_string()))?;
+        let mut projection = cogzilla_parquet::reserve_row_group(
+            self.io.decode_working_memory(),
+            &part.meta.row_groups[rg_idx],
+            &planned,
+        )?;
         let fetched = if planned.is_empty() {
             Vec::new()
         } else {
@@ -756,8 +768,8 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 Err(e) => return Err(e),
             }
         };
-        let mut col_map = decode_row_group_leaves(&part.meta, rg_idx, &planned, &fetched)
-            .map_err(|e| CatalogError::BadRequest(e.to_string()))?;
+        let mut col_map =
+            decode_admitted_row_group(&part.meta, rg_idx, &planned, &fetched, &mut projection)?;
 
         let parse_err = |e: cogzilla_parquet::ParquetError| CatalogError::BadRequest(e.to_string());
 

@@ -584,3 +584,48 @@ async fn render_decoded_alpha_ignores_data_nodata_override_and_missing_neighbor_
         }
     }
 }
+
+#[tokio::test]
+async fn pmtiles_admits_center_and_each_neighbor_before_decode() {
+    let tile = encode_terrarium_png(32, 100.0);
+    let (mut pmtiles, archive) = open_memory_archive(
+        "mem://grid-budget.pmtiles",
+        vec![(2, 1, 1, tile.clone()), (2, 2, 1, tile)],
+    )
+    .await;
+    let mut p = base_params();
+    p.use_terrain_decode = true;
+    p.terrain_encoding = Some(TerrainEncoding::Terrarium);
+    p.resample = ResampleMode::Bilinear;
+    let peak = 32 * 32 * (4 + 24);
+    for limit in [23 * 32 * 32, peak - 1, peak] {
+        pmtiles.decoded_tile_cache.clear();
+        let budget = Arc::new(cogzilla_raster::WorkingMemoryBudget::new(limit));
+        *pmtiles.working_mem.get_mut().unwrap() = budget.clone();
+        let result = render_pmtiles_decoded(
+            &pmtiles,
+            None,
+            &EngineStats::default(),
+            &tokio::sync::Semaphore::new(1),
+            &archive,
+            &p,
+            |_, _| {
+                Ok((
+                    RenderStyle::SingleBand {
+                        band_1based: 1,
+                        rescale: (0.0, 1000.0),
+                        colormap: ColormapName::Grayscale,
+                    },
+                    OutputFormat::RawF32,
+                ))
+            },
+        )
+        .await;
+        if limit == peak {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(TilerError::Work(_))), "{result:?}");
+        }
+        assert_eq!(budget.live_bytes(), 0);
+    }
+}
