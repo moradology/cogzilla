@@ -780,7 +780,12 @@ fn projected_bounds(crs: &CrsModel, [w, s, e, n]: [f64; 4], tile_span: f64) -> O
                 }
                 // An unresolved edge or a projection singularity can span the grid.
                 if steps == 4096 {
-                    acc.all_ok = false;
+                    if !err_x.is_finite() || !err_y.is_finite() || err_x.max(err_y) > tile_span {
+                        acc.all_ok = false;
+                    } else {
+                        pad_x = pad_x.max(err_x);
+                        pad_y = pad_y.max(err_y);
+                    }
                     break;
                 }
                 steps *= 2;
@@ -1617,6 +1622,20 @@ mod tests {
         let affine_2x = Affine2D { a: 50.0, e: -50.0, ..affine };
         let wm_range_2x = wm.zoom_range_for_cog(&laea_crs, &affine_2x, 2048, 2048, 4.0);
         assert_eq!(wm_range_2x.1, wm_range.1 + 1);
+    }
+
+    #[test]
+    fn high_zoom_projected_bbox_does_not_blow_up_to_full_grid() {
+        let tms = TmsDef::by_id("NZTM2000Quad").unwrap();
+        let crs = tms.crs_model().unwrap();
+        let m = tms.matrices.last().unwrap();
+        let [Some((min_x, max_x, min_y, max_y)), None] =
+            tms.coverage(m, &crs, [170.0, -45.0, 178.0, -35.0], false)
+        else {
+            panic!("expected single finite tile coverage range");
+        };
+        assert!(min_x > 0 || max_x + 1 < m.matrix_width);
+        assert!(min_y > 0 || max_y + 1 < m.matrix_height);
     }
 }
 
