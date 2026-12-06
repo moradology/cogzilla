@@ -984,28 +984,13 @@ mod imp {
                 while let Some(res) = fetches.next().await {
                     let (span, bytes, total_size) = res?;
                     for item in span.items {
-                        let rel_start = usize::try_from(item.offset.saturating_sub(span.start))
-                            .unwrap_or(usize::MAX);
-                        let expected_len = total_size
-                            .map_or(u64::from(item.len), |t| {
-                                u64::from(item.len).min(t.saturating_sub(item.offset))
-                            }) as usize;
-                        let rel_end = rel_start.saturating_add(expected_len);
-                        if expected_len == 0 {
-                            results[item.slot] = Bytes::new();
-                        } else if rel_start <= bytes.len() && rel_end <= bytes.len() {
-                            results[item.slot] = bytes.slice(rel_start..rel_end);
-                        } else if total_size.is_none() {
-                            // Unknown total length (no Content-Range or /*): treat short read as EOF.
-                            let s = rel_start.min(bytes.len());
-                            results[item.slot] = bytes.slice(s..bytes.len());
-                        } else {
-                            let received = bytes.len().saturating_sub(rel_start);
-                            return Err(IoError::Transport(format!(
-                                "truncated coalesced range at offset {}: expected {}, received {}",
-                                item.offset, expected_len, received
-                            )));
-                        }
+                        results[item.slot] = crate::coalescer::slice_coalesced_range(
+                            span.start,
+                            &bytes,
+                            total_size,
+                            item.offset,
+                            item.len,
+                        )?;
                     }
                 }
                 Ok(results)
