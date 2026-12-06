@@ -1,0 +1,652 @@
+use super::*;
+
+use cogzilla_io::{MemoryByteStore, OpenedCog};
+use cogzilla_kernel::{ColormapName, ExprProgram, SpectralExpr};
+use cogzilla_proj::CrsModel;
+use cogzilla_raster::{Affine2D, SampleType};
+use cogzilla_tiff::GeoKeys;
+
+#[derive(Clone)]
+struct MockAsset {
+    scales_offsets: Vec<(f32, f32)>,
+}
+
+impl StacAssetLike for MockAsset {
+    fn asset_band_count(&self) -> u16 {
+        self.scales_offsets.len().max(1) as u16
+    }
+
+    fn asset_sample_type(&self) -> SampleType {
+        SampleType::Uint16
+    }
+
+    fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32) {
+        self.scales_offsets
+            .get(band_0based)
+            .copied()
+            .unwrap_or((1.0, 0.0))
+    }
+
+    fn asset_nodata_f64(&self) -> Option<f64> {
+        None
+    }
+
+    fn asset_as_cog(&self) -> Option<&OpenedCog> {
+        None
+    }
+}
+
+fn make_synthetic_cog(
+    width: u32,
+    height: u32,
+    pixel_to_crs: Affine2D,
+    geo_keys: GeoKeys,
+) -> OpenedCog {
+    let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(width, height)
+        .tile_size(256, 256)
+        .bands(3)
+        .pixel_to_crs(pixel_to_crs)
+        .default_tile_byte_count(0)
+        .build();
+    let index = cogzilla_tiff::fixture::CogIndexBuilder::from_ifd(ifd)
+        .geo_keys(geo_keys)
+        .build();
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    OpenedCog::from_index(
+        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        "mem://dims_test.tif",
+        index,
+    )
+}
+
+#[test]
+fn aspect_preserving_dims_covers_landscape_portrait_square_degenerate_and_clamping() {
+    // Landscape, portrait, square
+    assert_eq!(aspect_preserving_dims([0.0, 0.0, 20.0, 10.0], 512), (512, 256));
+    assert_eq!(aspect_preserving_dims([0.0, 0.0, 10.0, 20.0], 512), (256, 512));
+    assert_eq!(aspect_preserving_dims([0.0, 0.0, 10.0, 10.0], 512), (512, 512));
+
+    // Reversed coordinates use .abs()
+    assert_eq!(aspect_preserving_dims([20.0, 10.0, 0.0, 0.0], 200), (200, 100));
+
+    // Degenerate zero-width or zero-height bbox returns square (clamped, clamped)
+    assert_eq!(aspect_preserving_dims([5.0, 0.0, 5.0, 10.0], 256), (256, 256));
+    assert_eq!(aspect_preserving_dims([0.0, 5.0, 10.0, 5.0], 256), (256, 256));
+    assert_eq!(aspect_preserving_dims([5.0, 5.0, 5.0, 5.0], 0), (1, 1));
+    assert_eq!(aspect_preserving_dims([5.0, 5.0, 5.0, 5.0], 99_999), (4096, 4096));
+
+    // Extreme aspect ratios clamp the short side to at least 1
+    assert_eq!(aspect_preserving_dims([0.0, 0.0, 100_000.0, 1.0], 256), (256, 1));
+    assert_eq!(aspect_preserving_dims([0.0, 0.0, 1.0, 100_000.0], 256), (1, 256));
+
+    // max_size clamping at 0 and > 4096
+    assert_eq!(aspect_preserving_dims([0.0, 0.0, 4.0, 2.0], 0), (1, 1));
+    assert_eq!(aspect_preserving_dims([0.0, 0.0, 4.0, 2.0], u32::MAX), (4096, 2048));
+}
+
+#[test]
+fn apply_unscale_cogs_handles_empty_single_and_multi_cog_slots() {
+    // Empty cogs slice is a no-op
+    let mut style = RenderStyle::SingleBand {
+        band_1based: 1,
+        rescale: (10.0, 20.0),
+        colormap: ColormapName::Grayscale,
+    };
+    let empty: Vec<MockAsset> = Vec::new();
+    apply_unscale_cogs(&mut style, &empty, None);
+    assert!(matches!(
+        style,
+        RenderStyle::SingleBand { rescale: (r0, r1), .. }
+        if (r0 - 10.0).abs() < 1e-6 && (r1 - 20.0).abs() < 1e-6
+    ));
+
+    // Single COG: band 2 uses scales_offsets[1] = (2.0, 10.0) -> ((20-10)/2, (50-10)/2) = (5, 20)
+    let single = vec![MockAsset {
+        scales_offsets: vec![(0.5, 0.0), (2.0, 10.0), (4.0, -4.0)],
+    }];
+    let mut single_band = RenderStyle::SingleBand {
+        band_1based: 2,
+        rescale: (20.0, 50.0),
+        colormap: ColormapName::Viridis,
+    };
+    apply_unscale_cogs(&mut single_band, &single, None);
+    assert!(matches!(
+        single_band,
+        RenderStyle::SingleBand { rescale: (r0, r1), .. }
+        if (r0 - 5.0).abs() < 1e-6 && (r1 - 20.0).abs() < 1e-6
+    ));
+
+    // Multi-COG without slot_bands: each band slot reads band 0 of its COG, clamping excess slots
+    let multi = vec![
+        MockAsset {
+            scales_offsets: vec![(2.0, 0.0), (10.0, 0.0)],
+        },
+        MockAsset {
+            scales_offsets: vec![(4.0, 4.0), (5.0, 5.0)],
+        },
+    ];
+    let mut rgb = RenderStyle::Rgb {
+        bands_1based: [1, 2, 3], // slot 0 -> cog 0; slot 1 -> cog 1; slot 2 -> clamped to cog 1
+        rescale_min: [2.0, 8.0, 12.0],
+        rescale_max: [10.0, 24.0, 28.0],
+    };
+    apply_unscale_cogs(&mut rgb, &multi, None);
+    match rgb {
+        RenderStyle::Rgb {
+            rescale_min,
+            rescale_max,
+            ..
+        } => {
+            assert!((rescale_min[0] - 1.0).abs() < 1e-6);
+            assert!((rescale_max[0] - 5.0).abs() < 1e-6);
+            assert!((rescale_min[1] - 1.0).abs() < 1e-6);
+            assert!((rescale_max[1] - 5.0).abs() < 1e-6);
+            assert!((rescale_min[2] - 2.0).abs() < 1e-6);
+            assert!((rescale_max[2] - 6.0).abs() < 1e-6);
+        }
+        _ => panic!("expected Rgb"),
+    }
+
+    // Multi-COG with explicit slot_bands: slot 0 -> band 2 of cog 0 (10.0, 0.0), slot 1 -> band 2 of cog 1 (5.0, 5.0)
+    let mut rgb_slots = RenderStyle::Rgb {
+        bands_1based: [1, 2, 1],
+        rescale_min: [10.0, 10.0, 20.0],
+        rescale_max: [100.0, 55.0, 40.0],
+    };
+    apply_unscale_cogs(&mut rgb_slots, &multi, Some(&[2, 2]));
+    match rgb_slots {
+        RenderStyle::Rgb {
+            rescale_min,
+            rescale_max,
+            ..
+        } => {
+            assert!((rescale_min[0] - 1.0).abs() < 1e-6);
+            assert!((rescale_max[0] - 10.0).abs() < 1e-6);
+            assert!((rescale_min[1] - 1.0).abs() < 1e-6);
+            assert!((rescale_max[1] - 10.0).abs() < 1e-6);
+            assert!((rescale_min[2] - 2.0).abs() < 1e-6);
+            assert!((rescale_max[2] - 4.0).abs() < 1e-6);
+        }
+        _ => panic!("expected Rgb"),
+    }
+
+    // Single-COG with explicit slot_bands (STAC `assets=data|bidx=2`, #1673)
+    let mut single_slot2 = RenderStyle::SingleBand {
+        band_1based: 1,
+        rescale: (10.0, 100.0),
+        colormap: ColormapName::Grayscale,
+    };
+    apply_unscale_cogs(&mut single_slot2, &single, Some(&[2]));
+    match single_slot2 {
+        RenderStyle::SingleBand { rescale, .. } => {
+            // Band 2 of single has scale=2.0, offset=10.0 -> ((10-10)/2, (100-10)/2) = (0.0, 45.0)
+            assert!((rescale.0 - 0.0).abs() < 1e-6, "got {:?}", rescale);
+            assert!((rescale.1 - 45.0).abs() < 1e-6, "got {:?}", rescale);
+        }
+        _ => panic!("expected SingleBand"),
+    }
+
+    // Small nonzero scale (1e-13) with offset=100 must not be skipped (#1673)
+    let mut small_sc = RenderStyle::SingleBand {
+        band_1based: 1,
+        rescale: (0.0, 255.0),
+        colormap: ColormapName::Grayscale,
+    };
+    small_sc.fold_unscale(|_| (1e-13_f32, 100.0_f32));
+    match small_sc {
+        RenderStyle::SingleBand { rescale, .. } => {
+            assert!(rescale.0 < -1e14 && rescale.1 > 1e14, "got {:?}", rescale);
+        }
+        _ => panic!("expected SingleBand"),
+    }
+}
+
+#[test]
+fn resolve_bbox_query_dims_with_ortho_handles_native_cap_overrides_and_crs_fallback() {
+    let store = MemoryByteStore::new();
+    let tiler = TilerContext::new(store, 1024 * 1024);
+    let ortho = OrthoOptions::default();
+
+    // Geographic 1000x500 COG at 0.01 deg/px covering [0, 0, 10, 5]
+    let geo_keys = GeoKeys {
+        model_type: Some(2),
+        geographic_type: Some(4326),
+        ..GeoKeys::default()
+    };
+    let cog = make_synthetic_cog(
+        1000,
+        500,
+        Affine2D {
+            a: 0.01,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -0.01,
+            f: 5.0,
+        },
+        geo_keys,
+    );
+    let bbox = [0.0, 0.0, 10.0, 5.0];
+
+    // Explicit (Some(w), Some(h)) clamps to [1, 4096]
+    assert_eq!(
+        resolve_bbox_query_dims_with_ortho(
+            &tiler,
+            &cog,
+            &CrsModel::Geographic,
+            bbox,
+            bbox,
+            512,
+            Some(0),
+            Some(9999),
+            &ortho,
+        ),
+        (1, 4096)
+    );
+
+    // (None, None) within cap returns native resolution (1000, 500) without upsampling
+    assert_eq!(
+        resolve_bbox_query_dims_with_ortho(
+            &tiler,
+            &cog,
+            &CrsModel::Geographic,
+            bbox,
+            bbox,
+            2048,
+            None,
+            None,
+            &ortho,
+        ),
+        (1000, 500)
+    );
+
+    // (None, None) exceeding cap (landscape) scales down with ceil
+    assert_eq!(
+        resolve_bbox_query_dims_with_ortho(
+            &tiler,
+            &cog,
+            &CrsModel::Geographic,
+            bbox,
+            bbox,
+            256,
+            None,
+            None,
+            &ortho,
+        ),
+        (256, 128)
+    );
+
+    // (None, None) exceeding cap (portrait) scales down with ceil
+    let tall_bbox = [0.0, 0.0, 2.0, 5.0]; // native 200x500
+    assert_eq!(
+        resolve_bbox_query_dims_with_ortho(
+            &tiler,
+            &cog,
+            &CrsModel::Geographic,
+            tall_bbox,
+            tall_bbox,
+            250,
+            None,
+            None,
+            &ortho,
+        ),
+        (100, 250)
+    );
+
+    // Single-axis overrides preserve aspect ratio
+    assert_eq!(
+        resolve_bbox_query_dims_with_ortho(
+            &tiler,
+            &cog,
+            &CrsModel::Geographic,
+            bbox,
+            bbox,
+            512,
+            Some(400),
+            None,
+            &ortho,
+        ),
+        (400, 200)
+    );
+    assert_eq!(
+        resolve_bbox_query_dims_with_ortho(
+            &tiler,
+            &cog,
+            &CrsModel::Geographic,
+            bbox,
+            bbox,
+            512,
+            None,
+            Some(150),
+            &ortho,
+        ),
+        (300, 150)
+    );
+
+    // Invalid CRS falls back to aspect_preserving_dims(dst_bbox, cap)
+    let bad_crs_cog = make_synthetic_cog(
+        1000,
+        500,
+        Affine2D {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -1.0,
+            f: 500.0,
+        },
+        GeoKeys {
+            model_type: Some(1),
+            projected_cs_type: Some(65534), // unknown EPSG
+            ..GeoKeys::default()
+        },
+    );
+    assert_eq!(
+        resolve_bbox_query_dims_with_ortho(
+            &tiler,
+            &bad_crs_cog,
+            &CrsModel::Geographic,
+            bbox,
+            bbox,
+            200,
+            None,
+            None,
+            &ortho,
+        ),
+        (200, 100)
+    );
+    assert_eq!(
+        resolve_bbox_query_dims_with_ortho(
+            &tiler,
+            &bad_crs_cog,
+            &CrsModel::Geographic,
+            bbox,
+            bbox,
+            200,
+            Some(300),
+            None,
+            &ortho,
+        ),
+        (300, 150)
+    );
+}
+
+#[test]
+fn resolve_resample_distinguishes_same_crs_cross_crs_and_user_defined_epsg() {
+    let store = MemoryByteStore::new();
+    let tiler = TilerContext::new(store, 1024 * 1024);
+    let aff = Affine2D {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 0.0,
+        e: -1.0,
+        f: 100.0,
+    };
+
+    // None source_cog -> resample
+    assert_eq!(
+        resolve_resample::<MemoryByteStore>(
+            None,
+            ResampleMode::Nearest,
+            ResampleMode::Bilinear,
+            None,
+            3857,
+        ),
+        ResampleMode::Nearest
+    );
+
+    // Projected 3857 matching 3857 -> resample; targeting 4326 -> reproject
+    let cog_3857 = make_synthetic_cog(
+        256,
+        256,
+        aff,
+        GeoKeys {
+            model_type: Some(1),
+            projected_cs_type: Some(3857),
+            ..GeoKeys::default()
+        },
+    );
+    assert_eq!(
+        resolve_resample(
+            Some(&tiler),
+            ResampleMode::Nearest,
+            ResampleMode::Cubic,
+            Some(&cog_3857),
+            3857,
+        ),
+        ResampleMode::Nearest
+    );
+    assert_eq!(
+        resolve_resample(
+            Some(&tiler),
+            ResampleMode::Nearest,
+            ResampleMode::Cubic,
+            Some(&cog_3857),
+            4326,
+        ),
+        ResampleMode::Cubic
+    );
+
+    // Geographic 4326 matching 4326 -> resample; targeting 3857 -> reproject
+    let cog_4326 = make_synthetic_cog(
+        256,
+        256,
+        aff,
+        GeoKeys {
+            model_type: Some(2),
+            geographic_type: Some(4326),
+            ..GeoKeys::default()
+        },
+    );
+    assert_eq!(
+        resolve_resample::<MemoryByteStore>(
+            None,
+            ResampleMode::Nearest,
+            ResampleMode::Bilinear,
+            Some(&cog_4326),
+            4326,
+        ),
+        ResampleMode::Nearest
+    );
+    assert_eq!(
+        resolve_resample::<MemoryByteStore>(
+            None,
+            ResampleMode::Nearest,
+            ResampleMode::Bilinear,
+            Some(&cog_4326),
+            3857,
+        ),
+        ResampleMode::Bilinear
+    );
+
+    // Projected UTM with geographic_type=4326 targeting 4326 must NOT match geographic_type
+    let cog_utm = make_synthetic_cog(
+        256,
+        256,
+        aff,
+        GeoKeys {
+            model_type: Some(1),
+            geographic_type: Some(4326),
+            projected_cs_type: Some(32610),
+            ..GeoKeys::default()
+        },
+    );
+    assert_eq!(
+        resolve_resample(
+            Some(&tiler),
+            ResampleMode::Nearest,
+            ResampleMode::Bilinear,
+            Some(&cog_utm),
+            4326,
+        ),
+        ResampleMode::Bilinear
+    );
+    assert_eq!(
+        resolve_resample(
+            Some(&tiler),
+            ResampleMode::Nearest,
+            ResampleMode::Bilinear,
+            Some(&cog_utm),
+            32610,
+        ),
+        ResampleMode::Nearest
+    );
+
+    // User-defined EPSG 32767 must not falsely match target_epsg == 32767
+    let cog_user_def = make_synthetic_cog(
+        256,
+        256,
+        aff,
+        GeoKeys {
+            model_type: Some(1),
+            projected_cs_type: Some(32767),
+            ..GeoKeys::default()
+        },
+    );
+    assert_eq!(
+        resolve_resample::<MemoryByteStore>(
+            None,
+            ResampleMode::Nearest,
+            ResampleMode::Bilinear,
+            Some(&cog_user_def),
+            32767,
+        ),
+        ResampleMode::Bilinear
+    );
+}
+
+#[test]
+fn resolve_input_bbox_validates_normalizes_and_handles_antimeridian_and_projected() {
+    // Rejects non-finite coordinates
+    assert!(resolve_input_bbox([f64::NAN, 0.0, 10.0, 10.0], None).is_err());
+    assert!(resolve_input_bbox([0.0, f64::NEG_INFINITY, 10.0, 10.0], None).is_err());
+    assert!(resolve_input_bbox([0.0, 0.0, f64::INFINITY, 10.0], None).is_err());
+
+    // Rejects miny >= maxy and minx == maxx
+    assert!(resolve_input_bbox([0.0, 10.0, 10.0, 10.0], None).is_err());
+    assert!(resolve_input_bbox([0.0, 20.0, 10.0, 10.0], None).is_err());
+    assert!(resolve_input_bbox([5.0, 0.0, 5.0, 10.0], None).is_err());
+
+    // Normal geographic bbox passes through unchanged
+    assert_eq!(
+        resolve_input_bbox([-10.0, 20.0, 10.0, 40.0], None).unwrap(),
+        [-10.0, 20.0, 10.0, 40.0]
+    );
+
+    // Geographic antimeridian crossing adds 360 to maxx
+    assert_eq!(
+        resolve_input_bbox([170.0, -10.0, -170.0, 10.0], Some(&CrsModel::Geographic)).unwrap(),
+        [170.0, -10.0, 190.0, 10.0]
+    );
+
+    // Shifted 0..360 geographic bbox normalizes into [-180, 180]
+    let shifted = resolve_input_bbox([190.0, -10.0, 210.0, 10.0], None).unwrap();
+    assert!((shifted[0] - (-170.0)).abs() < 1e-9);
+    assert!((shifted[2] - (-150.0)).abs() < 1e-9);
+
+    // Shifted negative geographic bbox normalizes into [-180, 180]
+    let shifted_neg = resolve_input_bbox([-350.0, 0.0, -340.0, 10.0], None).unwrap();
+    assert!((shifted_neg[0] - 10.0).abs() < 1e-9);
+    assert!((shifted_neg[2] - 20.0).abs() < 1e-9);
+
+    // Geographic out-of-range inverted bbox (minx > 180, maxx in [-180, 180]) is rejected
+    assert!(resolve_input_bbox([200.0, 0.0, 10.0, 10.0], None).is_err());
+
+    // Projected CRS: large coordinates are NOT longitude-wrapped; inverted minx > maxx is rejected
+    assert_eq!(
+        resolve_input_bbox(
+            [500_000.0, 4_000_000.0, 501_000.0, 4_001_000.0],
+            Some(&CrsModel::Epsg3857),
+        )
+        .unwrap(),
+        [500_000.0, 4_000_000.0, 501_000.0, 4_001_000.0]
+    );
+    assert!(resolve_input_bbox([170.0, -10.0, -170.0, 10.0], Some(&CrsModel::Epsg3857)).is_err());
+}
+
+#[test]
+fn reads_whole_numbers_checks_unscale_style_and_sample_type() {
+    let single = RenderStyle::SingleBand {
+        band_1based: 1,
+        rescale: (0.0, 255.0),
+        colormap: ColormapName::Grayscale,
+    };
+    let rgb = RenderStyle::Rgb {
+        bands_1based: [1, 2, 3],
+        rescale_min: [0.0; 3],
+        rescale_max: [255.0; 3],
+    };
+    let multi = RenderStyle::MultiBand {
+        bands_1based: vec![1, 2],
+    };
+    let spectral = RenderStyle::Spectral {
+        expr: SpectralExpr::SarRgb,
+        bands_1based: [1, 2, 3, 4],
+        rescale: (-1.0, 1.0),
+        colormap: ColormapName::Viridis,
+    };
+    let expr_vm = RenderStyle::ExprVm {
+        prog: ExprProgram::compile("b1 + 1").expect("valid expr"),
+        rescale: (0.0, 255.0),
+        colormap: ColormapName::Grayscale,
+    };
+
+    for st in [
+        SampleType::Uint8,
+        SampleType::Int8,
+        SampleType::Uint16,
+        SampleType::Int16,
+        SampleType::Uint32,
+        SampleType::Int32,
+        SampleType::Uint64,
+        SampleType::Int64,
+    ] {
+        assert!(reads_whole_numbers(false, &single, st));
+        assert!(reads_whole_numbers(false, &rgb, st));
+        assert!(reads_whole_numbers(false, &multi, st));
+        assert!(!reads_whole_numbers(true, &single, st));
+        assert!(!reads_whole_numbers(false, &spectral, st));
+        assert!(!reads_whole_numbers(false, &expr_vm, st));
+    }
+
+    for st in [
+        SampleType::Float16,
+        SampleType::Float32,
+        SampleType::Float64,
+        SampleType::CInt16,
+        SampleType::CInt32,
+        SampleType::CFloat32,
+        SampleType::CFloat64,
+    ] {
+        assert!(!reads_whole_numbers(false, &single, st));
+        assert!(!reads_whole_numbers(false, &rgb, st));
+        assert!(!reads_whole_numbers(false, &multi, st));
+    }
+}
+
+#[test]
+fn resolve_query_dims_and_zoom_range_handle_overrides_and_edge_cases() {
+    // Both axes specified: clamped to [1, 4096]
+    assert_eq!(resolve_query_dims_f64(100.0, 50.0, Some(0), Some(5000)), (1, 4096));
+    assert_eq!(resolve_query_dims(100, 50, Some(300), Some(150)), (300, 150));
+
+    // Single axis preserves exact unrounded float aspect ratio
+    assert_eq!(resolve_query_dims_f64(100.4, 50.2, Some(200), None), (200, 100));
+    assert_eq!(resolve_query_dims_f64(100.4, 50.2, None, Some(100)), (200, 100));
+
+    // Zero default axis does not divide by zero or panic; result clamps into [1, 4096]
+    assert_eq!(resolve_query_dims_f64(0.0, 50.0, Some(100), None), (100, 4096));
+    assert_eq!(resolve_query_dims_f64(50.0, 0.0, None, Some(100)), (4096, 100));
+    assert_eq!(resolve_query_dims_f64(0.0, 0.0, None, None), (1, 1));
+    assert_eq!(resolve_query_dims_f64(9000.6, 0.2, None, None), (4096, 1));
+
+    // Zoom range combinations including inverted bounds
+    assert_eq!(resolve_zoom_range(2, 12, None, None), (2, 12));
+    assert_eq!(resolve_zoom_range(2, 12, Some(5), None), (5, 12));
+    assert_eq!(resolve_zoom_range(2, 12, Some(15), None), (15, 15));
+    assert_eq!(resolve_zoom_range(2, 12, None, Some(8)), (2, 8));
+    assert_eq!(resolve_zoom_range(2, 12, None, Some(1)), (1, 1));
+    assert_eq!(resolve_zoom_range(2, 12, Some(4), Some(10)), (4, 10));
+    assert_eq!(resolve_zoom_range(2, 12, Some(10), Some(4)), (10, 10));
+}

@@ -1,0 +1,666 @@
+use super::*;
+
+#[test]
+fn validate_patch_id_rejects_traversal_and_unsafe_characters() {
+    assert!(validate_patch_id("patch_000001").is_ok());
+    assert!(validate_patch_id("tile-1.a").is_ok());
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "a/../b",
+        "sub/patch",
+        "sub\\patch",
+        "bad\0id",
+    ] {
+        let err = validate_patch_id(bad).unwrap_err();
+        assert!(
+            matches!(err, MlError::InvalidArgument(_)),
+            "expected InvalidArgument for {bad:?}, got {err:?}"
+        );
+    }
+}
+
+fn dummy_patch(id: &str) -> ManifestPatch {
+    ManifestPatch {
+        patch_id: id.into(),
+        epsg: 32610,
+        affine: [10.0, 0.0, 500_000.0, 0.0, -10.0, 4_200_000.0],
+        width: 4,
+        height: 4,
+        bbox: [-122.5, 37.7, -122.4, 37.8],
+        scene_ids: vec!["scene-0".into()],
+        timestamp: Some("2024-06-01T00:00:00Z".into()),
+    }
+}
+
+fn dummy_modality(name: &str, channels: usize, w: usize, h: usize) -> EvaluatedModality {
+    let pixels = w * h;
+    let data_f32: Vec<f32> = (0..(channels * pixels)).map(|i| i as f32 * 0.5).collect();
+    let mut valid_mask = vec![1u8; pixels];
+    if !valid_mask.is_empty() {
+        valid_mask[0] = 0;
+    }
+    EvaluatedModality {
+        name: name.into(),
+        channels,
+        width: w,
+        height: h,
+        data_f32,
+        valid_mask,
+        band_names: (1..=channels).map(|c| format!("B{c}")).collect(),
+        nodata: Some(-9999.0),
+    }
+}
+
+#[test]
+fn select_and_order_patches_shuffle_determinism_and_ddp_sharding() {
+    let patches: Vec<ManifestPatch> = (0..12).map(|i| dummy_patch(&format!("p_{i:02}"))).collect();
+
+    // Unshuffled preserves order.
+    let unshuffled = select_and_order_patches(&patches, 42, false, None).unwrap();
+    assert_eq!(unshuffled, patches);
+
+    // Shuffled is deterministic for same seed and differs from unshuffled.
+    let shuf_a = select_and_order_patches(&patches, 42, true, None).unwrap();
+    let shuf_b = select_and_order_patches(&patches, 42, true, None).unwrap();
+    assert_eq!(shuf_a, shuf_b);
+    assert_ne!(shuf_a, patches);
+
+    // DDP shards 0/3, 1/3, 2/3 partition all 12 patches disjointly.
+    let mut seen = HashSet::new();
+    for rank in 0..3 {
+        let shard =
+            select_and_order_patches(&patches, 42, true, Some(&format!("{rank}/3"))).unwrap();
+        assert_eq!(shard.len(), 4);
+        for p in shard {
+            assert!(seen.insert(p.patch_id));
+        }
+    }
+    assert_eq!(seen.len(), 12);
+
+    // Invalid shard spec returns InvalidArgument.
+    assert!(select_and_order_patches(&patches, 42, false, Some("3/3")).is_err());
+}
+
+#[test]
+fn encode_modality_and_label_safetensors_roundtrip_all_variants() {
+    use crate::tensor::decode_safetensors;
+
+    let patch = dummy_patch("patch_000001");
+    let modality = dummy_modality("rgb", 2, 4, 4);
+
+    let st_bytes = encode_modality_safetensors(&patch, &modality).unwrap();
+    let hdr_len = u64::from_le_bytes(st_bytes[0..8].try_into().unwrap()) as usize;
+    assert_eq!((8 + hdr_len) % 64, 0);
+
+    let decoded = decode_safetensors(&st_bytes).unwrap();
+    assert_eq!(decoded.metadata["crs"], "EPSG:32610");
+    assert_eq!(decoded.metadata["nodata"], "-9999");
+    assert_eq!(decoded.tensors["data"].0, SafeTensorDtype::F32);
+    assert_eq!(decoded.tensors["data"].1, vec![2, 4, 4]);
+    assert_eq!(decoded.tensors["valid_mask"].0, SafeTensorDtype::U8);
+    assert_eq!(decoded.tensors["valid_mask"].1, vec![4, 4]);
+    assert_eq!(decoded.tensors["valid_mask"].2, modality.valid_mask.as_slice());
+
+    // I32, U32, and FractionalF32 label variants.
+    let lbl_i32 = BurnedLabels::I32 {
+        data: vec![0, 1, 2, 3],
+        width: 2,
+        height: 2,
+    };
+    let enc_i32 = encode_label_safetensors(&patch, &lbl_i32).unwrap();
+    let dec_i32 = decode_safetensors(&enc_i32).unwrap();
+    assert_eq!(dec_i32.tensors["label"].0, SafeTensorDtype::I32);
+    assert_eq!(dec_i32.tensors["label"].1, vec![2, 2]);
+
+    let lbl_u32 = BurnedLabels::U32 {
+        data: vec![10, 20, 30, 40],
+        width: 2,
+        height: 2,
+    };
+    let enc_u32 = encode_label_safetensors(&patch, &lbl_u32).unwrap();
+    let dec_u32 = decode_safetensors(&enc_u32).unwrap();
+    assert_eq!(dec_u32.tensors["label"].0, SafeTensorDtype::U32);
+    assert_eq!(dec_u32.tensors["label"].1, vec![2, 2]);
+
+    let lbl_frac = BurnedLabels::FractionalF32 {
+        data: vec![0.25; 3 * 2 * 2],
+        classes: 3,
+        width: 2,
+        height: 2,
+    };
+    let enc_frac = encode_label_safetensors(&patch, &lbl_frac).unwrap();
+    let dec_frac = decode_safetensors(&enc_frac).unwrap();
+    assert_eq!(dec_frac.tensors["label"].0, SafeTensorDtype::F32);
+    assert_eq!(dec_frac.tensors["label"].1, vec![3, 2, 2]);
+}
+
+#[test]
+fn write_patch_to_tar_and_sidecar_json_roundtrip_and_safety() {
+    let ep = EvaluatedPatch {
+        patch: dummy_patch("patch_000007"),
+        modalities: vec![dummy_modality("image", 2, 4, 4), dummy_modality("dem", 1, 4, 4)],
+        label: Some(BurnedLabels::I32 {
+            data: vec![1; 16],
+            width: 4,
+            height: 4,
+        }),
+    };
+
+    let mut tar_buf = Vec::new();
+    {
+        let mut tw = TarWriter::new(&mut tar_buf);
+        write_patch_to_tar(&mut tw, &ep).unwrap();
+        tw.finish().unwrap();
+    }
+    let entries = parse_tar_entries(&tar_buf).unwrap();
+    let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "patch_000007.image.safetensors",
+            "patch_000007.dem.safetensors",
+            "patch_000007.mask.safetensors",
+            "patch_000007.json",
+        ]
+    );
+    let sidecar: serde_json::Value = serde_json::from_slice(&entries[3].1).unwrap();
+    assert_eq!(sidecar["patch_id"], "patch_000007");
+    assert_eq!(sidecar["epsg"], 32610);
+    assert_eq!(sidecar["has_label"], true);
+    assert_eq!(sidecar["modalities"].as_array().unwrap().len(), 2);
+
+    // Traversal modality name must be rejected.
+    let mut bad_ep = ep;
+    bad_ep.modalities[0].name = "../evil".into();
+    let mut sink = Vec::new();
+    let mut tw = TarWriter::new(&mut sink);
+    assert!(write_patch_to_tar(&mut tw, &bad_ep).is_err());
+}
+
+#[tokio::test]
+async fn chip_geotiffs_keep_the_manifest_affine_for_modality_and_label() {
+    let store = cogzilla_tiler::MemoryByteStore::new();
+    let ctx = Arc::new(TilerContext::new(store.clone(), 1 << 20));
+    let label = BurnedLabels::I32 { data: vec![1, 2, 3, 4], width: 2, height: 2 };
+    let mut image = dummy_modality("image", 1, 2, 2);
+    image.nodata = None;
+    for (i, affine) in [[1., 0., 0., 0., 1., 0.], [0., 1., 0., -1., 0., 2.]].into_iter().enumerate() {
+        let patch = ManifestPatch { width: 2, height: 2, epsg: 4326, affine, ..dummy_patch("p") };
+        for (name, tif) in [
+            ("image", encode_modality_geotiff(&patch, &image)),
+            ("label", encode_label_geotiff(&patch, &label)),
+        ] {
+            let uri = format!("mem://{name}_{i}.tif");
+            store.insert(&uri, tif.unwrap().to_vec());
+            let reader = CogReader::open(ctx.clone(), &uri).await.unwrap();
+            assert_eq!(reader.cog.index.full_res().pixel_to_crs, patch.to_geobox().unwrap().affine);
+        }
+    }
+}
+
+#[tokio::test]
+async fn exported_channels_and_dataset_mask_round_trip() {
+    let store = cogzilla_tiler::MemoryByteStore::new();
+    let ctx = Arc::new(TilerContext::new(store.clone(), 1 << 20));
+    for (width, channels) in [(1, 16), (2, 1), (2, 16)] {
+        let patch = ManifestPatch {
+            width,
+            height: 1,
+            epsg: 4326,
+            affine: [1., 0., 0., 0., -1., 1.],
+            ..dummy_patch("p")
+        };
+        let mut m = dummy_modality("image", channels, width as usize, 1);
+        m.nodata = None;
+        m.valid_mask = if width == 1 { vec![1] } else { vec![1, 0] };
+        m.data_f32 = if width == 1 {
+            (1..=16).map(|i| i as f32).collect()
+        } else {
+            (0..channels).flat_map(|c| [7.0 + c as f32, 9.0]).collect()
+        };
+        let uri = format!("mem://{width}_{channels}.tif");
+        store.insert(&uri, encode_modality_geotiff(&patch, &m).unwrap().to_vec());
+        let reader = CogReader::open(ctx.clone(), &uri).await.unwrap();
+        let ifd = reader.cog.index.full_res();
+        assert_eq!(usize::from(ifd.samples_per_pixel), channels);
+        let opts = ReadOpts { resample: cogzilla_tiler::ResampleMode::Nearest, ..Default::default() };
+        let buf = reader.read(&patch.to_geobox().unwrap(), &opts).await.unwrap();
+        if width == 1 {
+            for c in 0..channels {
+                assert_eq!(buf.band_to_f32(c).unwrap(), [(c + 1) as f32]);
+            }
+        } else {
+            assert!(ifd.mask_ifd.is_some());
+            assert!(matches!(buf.mask, RasterMask::AlphaU8(ref v) if v[0] != 0 && v[1] == 0));
+            assert_eq!(buf.band_to_f32(channels - 1).unwrap()[0], 7.0 + (channels - 1) as f32);
+        }
+    }
+}
+
+#[tokio::test]
+async fn zarr_expression_reaches_chip_and_corpus_stats() {
+    let store = cogzilla_tiler::MemoryByteStore::new();
+    let base = "mem://cube.zarr";
+    let array = |shape: &[usize]| {
+        json!({"zarr_format":2,"shape":shape,"chunks":shape,
+        "dtype":"<f4","compressor":null,"fill_value":null,"order":"C","filters":null})
+    };
+    let meta = json!({"zarr_consolidated_format":1,"metadata":{
+        ".zgroup":{"zarr_format":2}, ".zattrs":{},
+        "lon/.zarray":array(&[2]), "lon/.zattrs":{"_ARRAY_DIMENSIONS":["lon"]},
+        "lat/.zarray":array(&[2]), "lat/.zattrs":{"_ARRAY_DIMENSIONS":["lat"]},
+        "v/.zarray":array(&[2,2]), "v/.zattrs":{"_ARRAY_DIMENSIONS":["lat","lon"]}
+    }});
+    store.insert(format!("{base}/.zmetadata"), meta.to_string().into_bytes());
+    for (key, values) in [("lon/0", &[0.5, 1.5][..]), ("lat/0", &[1.5, 0.5]), ("v/0.0", &[3.; 4])] {
+        store.insert(format!("{base}/{key}"), f32_slice_to_le_bytes(values));
+    }
+    let recipe: DatasetRecipe = serde_json::from_value(json!({"modalities":[{
+        "name":"image","kind":"zarr","uri":base,"variable":"v","expression":"b1*2","resample":"nearest"
+    }]}))
+    .unwrap();
+    let patch = ManifestPatch {
+        width: 1,
+        height: 1,
+        epsg: 4326,
+        affine: [1., 0., 0., 0., -1., 1.],
+        timestamp: None,
+        ..dummy_patch("p")
+    };
+    let ctx = Arc::new(TilerContext::new(store.clone(), 1 << 20));
+    let ep = evaluate_patch(ctx, Arc::default(), &patch, &recipe, None, 0.0).await.unwrap().unwrap();
+    assert_eq!(ep.modalities[0].data_f32, [6.0]);
+    let cfg = crate::stats::StatsConfig { recipe, ..Default::default() };
+    let stats = crate::stats::run_stats_with_store(store, &[patch], &cfg).await.unwrap();
+    assert_eq!(stats.modalities["image"][0].mean, 6.0);
+}
+
+#[tokio::test]
+async fn encode_modality_and_label_geotiff_produce_valid_readable_cogs() {
+    use cogzilla_tiler::MemoryByteStore;
+
+    let patch = dummy_patch("patch_tif");
+    let modality = dummy_modality("image", 2, 4, 4);
+    let mod_tif = encode_modality_geotiff(&patch, &modality).unwrap();
+
+    let store = MemoryByteStore::new();
+    store.insert("mem://mod.tif", mod_tif.to_vec());
+    let ctx = Arc::new(TilerContext::new(store.clone(), 4 * 1024 * 1024));
+    let reader = CogReader::open(ctx.clone(), "mem://mod.tif").await.unwrap();
+    let full = reader.cog.index.full_res();
+    assert_eq!((full.width, full.height), (4, 4));
+    assert_eq!(reader.cog.index.geo_keys.projected_cs_type, Some(32610));
+
+    // Verify all three BurnedLabels variants encode as valid readable GeoTIFFs.
+    let labels = [
+        (
+            "mem://lbl_i32.tif",
+            BurnedLabels::I32 {
+                data: vec![0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3],
+                width: 4,
+                height: 4,
+            },
+            1u16,
+        ),
+        (
+            "mem://lbl_u32.tif",
+            BurnedLabels::U32 {
+                data: vec![10; 16],
+                width: 4,
+                height: 4,
+            },
+            1u16,
+        ),
+        (
+            "mem://lbl_frac.tif",
+            BurnedLabels::FractionalF32 {
+                data: vec![0.5; 3 * 16],
+                classes: 3,
+                width: 4,
+                height: 4,
+            },
+            3u16,
+        ),
+    ];
+    for (uri, lbl, expected_bands) in labels {
+        let tif = encode_label_geotiff(&patch, &lbl).unwrap();
+        store.insert(uri, tif.to_vec());
+        let r = CogReader::open(ctx.clone(), uri).await.unwrap();
+        let f = r.cog.index.full_res();
+        assert_eq!((f.width, f.height, f.samples_per_pixel), (4, 4, expected_bands));
+    }
+}
+
+#[test]
+fn resume_fingerprint_is_canonical_and_detects_mutations() {
+    let patches = vec![dummy_patch("p0"), dummy_patch("p1")];
+    let cfg = ChipConfig::default();
+    let fp_base = build_resume_fingerprint(&patches, &cfg).unwrap();
+    assert_eq!(fp_base, build_resume_fingerprint(&patches, &cfg).unwrap());
+
+    // Canonical JSON hashing is invariant to object key insertion order.
+    let v1 = json!({"b": 2, "a": [true, null, "hi"]});
+    let v2 = json!({"a": [true, null, "hi"], "b": 2});
+    let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h2 = 0xcbf2_9ce4_8422_2325u64;
+    hash_canonical_json_value(&v1, &mut h1);
+    hash_canonical_json_value(&v2, &mut h2);
+    assert_eq!(h1, h2);
+
+    // Mutating format, shard_size, min_valid, seed, shuffle, shard, or manifest changes fingerprint.
+    let mut cfg_fmt = cfg.clone();
+    cfg_fmt.format = ChipFormat::SafeTensorsDir;
+    assert_ne!(build_resume_fingerprint(&patches, &cfg_fmt).unwrap(), fp_base);
+
+    let mut cfg_seed = cfg.clone();
+    cfg_seed.seed = 999;
+    assert_ne!(build_resume_fingerprint(&patches, &cfg_seed).unwrap(), fp_base);
+
+    let mut cfg_shard = cfg.clone();
+    cfg_shard.shard = Some("0/2".into());
+    assert_ne!(build_resume_fingerprint(&patches, &cfg_shard).unwrap(), fp_base);
+
+    let fp_shorter = build_resume_fingerprint(&patches[..1], &cfg).unwrap();
+    assert_ne!(fp_shorter.manifest_hash, fp_base.manifest_hash);
+}
+
+struct TestTempDir(PathBuf);
+
+impl TestTempDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cogzilla_ml_chip_{label}_{}_{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sorted_entry_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+fn assert_no_stray_temp_or_part_files(dir: &Path) {
+    let stray: Vec<String> = sorted_entry_names(dir)
+        .into_iter()
+        .filter(|n| n.contains(".tmp.") || n.contains(".tar.part"))
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "expected zero stray temp/part files in {}, found: {stray:?}",
+        dir.display()
+    );
+}
+
+fn single_cog_recipe(uri: &str) -> DatasetRecipe {
+    DatasetRecipe {
+        version: Some(1),
+        modalities: vec![ModalitySpec {
+            name: "image".into(),
+            kind: ModalityKind::Cog,
+            uri: uri.into(),
+            bands: vec![],
+            assets: vec![],
+            variable: None,
+            expression: None,
+            sar_filter: None,
+            resample: "nearest".into(),
+            nodata: None,
+            unscale: false,
+        }],
+        labels: None,
+    }
+}
+
+#[tokio::test]
+async fn run_chip_webdataset_tar_atomic_write_and_overwrite_leave_no_part_or_tmp_files() {
+    use cogzilla_tiler::MemoryByteStore;
+
+    let tmp = TestTempDir::new("tar_atomic");
+    let patch0 = dummy_patch("patch_000000");
+    let cog_bytes = encode_modality_geotiff(&patch0, &dummy_modality("image", 1, 4, 4)).unwrap();
+
+    let store = MemoryByteStore::new();
+    store.insert("mem://tiny.tif", cog_bytes.to_vec());
+
+    let cfg = ChipConfig {
+        recipe: single_cog_recipe("mem://tiny.tif"),
+        format: ChipFormat::WebDatasetTar,
+        out_dir: tmp.path().to_path_buf(),
+        shard_size: 16,
+        resume: false,
+        continue_on_error: false,
+        concurrency: 2,
+        ..ChipConfig::default()
+    };
+
+    // Initial atomic shard creation.
+    let summary1 = run_chip_with_store(store.clone(), std::slice::from_ref(&patch0), &cfg)
+        .await
+        .unwrap();
+    assert_eq!(summary1.patches_emitted, 1);
+    assert_eq!(summary1.shards_written, 1);
+    assert_no_stray_temp_or_part_files(tmp.path());
+
+    let shard_path = tmp.path().join("shard-00000.tar");
+    let entries1 = parse_tar_entries(&std::fs::read(&shard_path).unwrap()).unwrap();
+    let names1: Vec<&str> = entries1.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names1,
+        vec!["patch_000000.image.safetensors", "patch_000000.json"]
+    );
+
+    // Atomic overwrite of the existing shard with 2 patches.
+    let patch1 = dummy_patch("patch_000001");
+    let summary2 = run_chip_with_store(store, &[patch0, patch1], &cfg)
+        .await
+        .unwrap();
+    assert_eq!(summary2.patches_emitted, 2);
+    assert_eq!(summary2.shards_written, 1);
+    assert_no_stray_temp_or_part_files(tmp.path());
+
+    let entries2 = parse_tar_entries(&std::fs::read(&shard_path).unwrap()).unwrap();
+    let names2: Vec<&str> = entries2.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names2,
+        vec![
+            "patch_000000.image.safetensors",
+            "patch_000000.json",
+            "patch_000001.image.safetensors",
+            "patch_000001.json",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn run_chip_webdataset_tar_error_cleans_up_part_file_and_preserves_existing_shard() {
+    use cogzilla_tiler::MemoryByteStore;
+
+    let tmp = TestTempDir::new("tar_err");
+    let shard_path = tmp.path().join("shard-00000.tar");
+    let sentinel = b"existing-good-shard-bytes";
+    std::fs::write(&shard_path, sentinel).unwrap();
+
+    let store = MemoryByteStore::new();
+    let cfg = ChipConfig {
+        recipe: single_cog_recipe("mem://missing.tif"),
+        format: ChipFormat::WebDatasetTar,
+        out_dir: tmp.path().to_path_buf(),
+        shard_size: 4,
+        resume: false,
+        continue_on_error: false,
+        concurrency: 1,
+        ..ChipConfig::default()
+    };
+
+    let err = run_chip_with_store(store, &[dummy_patch("patch_fail")], &cfg)
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().is_empty());
+
+    // Original shard must remain untouched and TempFileGuard must unlink the `.tar.part.*` file.
+    assert_eq!(std::fs::read(&shard_path).unwrap(), sentinel);
+    assert_no_stray_temp_or_part_files(tmp.path());
+}
+
+#[derive(Clone)]
+struct PendingStore {
+    entered: Arc<tokio::sync::Notify>,
+}
+
+impl ByteStore for PendingStore {
+    async fn get_range(
+        &self,
+        _uri: &str,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<cogzilla_tiler::RangeResponse, cogzilla_tiler::IoError> {
+        self.entered.notify_waiters();
+        std::future::pending().await
+    }
+
+    async fn get_suffix(
+        &self,
+        _uri: &str,
+        _suffix_len: u64,
+    ) -> Result<Option<cogzilla_tiler::RangeResponse>, cogzilla_tiler::IoError> {
+        self.entered.notify_waiters();
+        std::future::pending().await
+    }
+
+    async fn get_size(&self, _uri: &str) -> Result<Option<u64>, cogzilla_tiler::IoError> {
+        self.entered.notify_waiters();
+        std::future::pending().await
+    }
+
+    async fn get_bytes_capped(
+        &self,
+        _uri: &str,
+        _max_bytes: usize,
+    ) -> Result<bytes::Bytes, cogzilla_tiler::IoError> {
+        self.entered.notify_waiters();
+        std::future::pending().await
+    }
+}
+
+impl CogBlockStore for PendingStore {}
+impl ZarrByteStore for PendingStore {}
+
+#[tokio::test]
+async fn run_chip_webdataset_tar_drop_cancels_cleanly_and_unlinks_part_file() {
+    let tmp = TestTempDir::new("tar_cancel");
+    let shard_path = tmp.path().join("shard-00000.tar");
+    let sentinel = b"existing-good-shard-before-cancel";
+    std::fs::write(&shard_path, sentinel).unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let store = PendingStore {
+        entered: Arc::clone(&entered),
+    };
+    let cfg = ChipConfig {
+        recipe: single_cog_recipe("mem://hangs.tif"),
+        format: ChipFormat::WebDatasetTar,
+        out_dir: tmp.path().to_path_buf(),
+        shard_size: 4,
+        resume: false,
+        continue_on_error: false,
+        concurrency: 1,
+        ..ChipConfig::default()
+    };
+    let patches = vec![dummy_patch("patch_cancel")];
+
+    {
+        let mut fut = std::pin::pin!(run_chip_with_store(store, &patches, &cfg));
+        let notified = entered.notified();
+        tokio::select! {
+            _ = &mut fut => panic!("PendingStore must never resolve"),
+            () = notified => {}
+        }
+
+        // Confirm the `.tar.part.*` file is actually live on disk while suspended at `st.next().await`.
+        let part_files: Vec<String> = sorted_entry_names(tmp.path())
+            .into_iter()
+            .filter(|n| n.starts_with("shard-00000.tar.part."))
+            .collect();
+        assert_eq!(
+            part_files.len(),
+            1,
+            "expected active .tar.part.* file before cancellation, found: {part_files:?}"
+        );
+        // `fut` drops here, exercising `TempFileGuard::drop` after `TarWriter` drops.
+    }
+
+    assert_no_stray_temp_or_part_files(tmp.path());
+    assert_eq!(std::fs::read(&shard_path).unwrap(), sentinel);
+}
+
+#[test]
+fn write_dir_patch_atomic_write_overwrite_and_failure_cleanup() {
+    use crate::tensor::decode_safetensors;
+
+    let tmp = TestTempDir::new("dir_patch");
+    let ep_v1 = EvaluatedPatch {
+        patch: dummy_patch("patch_dir_01"),
+        modalities: vec![dummy_modality("image", 1, 4, 4)],
+        label: None,
+    };
+
+    write_dir_patch(tmp.path(), &ep_v1, ChipFormat::SafeTensorsDir).unwrap();
+    assert_eq!(
+        sorted_entry_names(tmp.path()),
+        vec!["patch_dir_01.json", "patch_dir_01.safetensors"]
+    );
+    let raw_v1 = std::fs::read(tmp.path().join("patch_dir_01.safetensors")).unwrap();
+    let decoded_v1 = decode_safetensors(&raw_v1).unwrap();
+    assert_eq!(decoded_v1.tensors["data"].1, vec![1, 4, 4]);
+
+    // Overwrite existing patch outputs atomically with 2 channels.
+    let ep_v2 = EvaluatedPatch {
+        patch: dummy_patch("patch_dir_01"),
+        modalities: vec![dummy_modality("image", 2, 4, 4)],
+        label: None,
+    };
+    write_dir_patch(tmp.path(), &ep_v2, ChipFormat::SafeTensorsDir).unwrap();
+    assert_eq!(
+        sorted_entry_names(tmp.path()),
+        vec!["patch_dir_01.json", "patch_dir_01.safetensors"]
+    );
+    let raw_v2 = std::fs::read(tmp.path().join("patch_dir_01.safetensors")).unwrap();
+    let decoded_v2 = decode_safetensors(&raw_v2).unwrap();
+    assert_eq!(decoded_v2.tensors["data"].1, vec![2, 4, 4]);
+
+    // Blocking the target `.json` with a directory causes atomic rename to fail;
+    // the directory stays intact and zero `.tmp.*` files leak.
+    let blocked = tmp.path().join("patch_dir_02.json");
+    std::fs::create_dir(&blocked).unwrap();
+    let ep_blocked = EvaluatedPatch {
+        patch: dummy_patch("patch_dir_02"),
+        modalities: vec![dummy_modality("image", 1, 4, 4)],
+        label: None,
+    };
+    assert!(write_dir_patch(tmp.path(), &ep_blocked, ChipFormat::SafeTensorsDir).is_err());
+    assert!(blocked.is_dir());
+    assert_no_stray_temp_or_part_files(tmp.path());
+}
