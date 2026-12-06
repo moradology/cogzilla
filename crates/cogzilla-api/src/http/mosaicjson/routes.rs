@@ -14,13 +14,13 @@ use crate::http::format::data_band_count;
 use crate::http::geo::{bbox_to_wgs84, coord_to_lonlat};
 use crate::http::mosaic_composite::{MosaicCompositeTarget, render_mosaic_scenes_bbox_composite};
 use crate::http::mosaic_render::{prepare_mosaic_pq, prepare_mosaic_tile_format, render_mosaic_scenes_styled_with_coverage, validate_mosaic_tile_params};
-use crate::http::ogc::{OgcTilesetParams, TileRequestParams, apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_tile_request, strip_null_object_fields};
+use crate::http::ogc::{TileRequestParams, apply_point_filters, build_tile_request, build_wmts_params, lookup_tms_or_404, ogc_tileset_resp, ogc_tilesets_list_resp, strip_null_object_fields};
 use crate::http::parsing::{apply_info_bounds_crs, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_y_scale_ext, resolve_input_bbox, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_first_mosaic_cog, plain_resp, read_limited_body};
 use crate::http::responses::{MosaicResponseMeta, attach_tile_geo_headers, error_to_http_response, json_error_resp, to_http_response, to_http_response_cached};
 use crate::http::stac::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
-use crate::stats::{PolygonMask, WmtsParams, build_map_html, build_wmts_capabilities_multi};
+use crate::stats::{PolygonMask, build_map_html, build_wmts_capabilities_multi};
 use crate::tile_cache::TileHeaders;
 use hyper::{Request, StatusCode};
 use std::sync::Arc;
@@ -420,9 +420,9 @@ pub(super) async fn handle_mosaic_get(
             Ok((Bytes::from(serde_json::json!(flatten_grouped_hrefs(&grouped)).to_string()), "application/json"))
         }
         ["bbox", bbox_seg, dims_ext] => handle_mosaic_bbox(engine, endpoint, pq, &MosaicBboxPath { bbox_seg, dims_ext_opt: Some(dims_ext), last_seg }, meta).await,
-        ["tiles"] => Ok((Bytes::from(build_ogc_tilesets_list(host, forwarded_prefix, &prefix, raw_query, endpoint.resolve_optional(engine).await?.and_then(|m| m.bounds_wgs84())).to_string()), "application/json")),
+        ["tiles"] => Ok(ogc_tilesets_list_resp(host, forwarded_prefix, &prefix, raw_query, endpoint.resolve_optional(engine).await?.and_then(|m| m.bounds_wgs84()))),
         ["tiles", tms] => {
-            let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms).ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
+            let tms_def = lookup_tms_or_404(tms)?;
             let (bounds, minz, maxz) = match endpoint.resolve_optional(engine).await? {
                 Some(m) => {
                     let info = mosaic_reader(engine, &m, pq).info();
@@ -430,22 +430,7 @@ pub(super) async fn handle_mosaic_get(
                 }
                 None => (None, pq.minzoom, pq.maxzoom),
             };
-            Ok((
-                Bytes::from(
-                    build_ogc_tileset_json(&OgcTilesetParams {
-                        host,
-                        forwarded_prefix,
-                        route_prefix: &prefix,
-                        tms_def,
-                        raw_query,
-                        bounds,
-                        minzoom: minz,
-                        maxzoom: maxz,
-                    })
-                    .to_string(),
-                ),
-                "application/json",
-            ))
+            Ok(ogc_tileset_resp(host, forwarded_prefix, &prefix, tms_def, raw_query, bounds, minz, maxz))
         }
         ["point", coord] => {
             let mosaic = endpoint.resolve(engine).await?;
@@ -513,18 +498,7 @@ pub(super) async fn handle_mosaic_get(
                 build_wmts_capabilities_multi(
                     &entries,
                     None,
-                    &WmtsParams {
-                        host,
-                        family: &prefix,
-                        title,
-                        bounds,
-                        tile_format: fmt,
-                        tile_scale: scale,
-                        tile_query: &tile_q,
-                        capabilities_query: raw_query,
-                        use_epsg: pq.use_epsg,
-                        layer_identifier: None,
-                    },
+                    &build_wmts_params(host, &prefix, title, bounds, pq, fmt, scale, &tile_q, raw_query),
                 )
             };
             Ok((Bytes::from(xml), "application/xml"))

@@ -13,7 +13,7 @@ use crate::http::pmtiles::{finalize_pmtiles_output, pmtiles_error_to_response};
 use crate::http::query::{ParsedQuery, PmTilesParams};
 use crate::http::request_helpers::plain_resp;
 use crate::http::responses::{attach_tile_geo_headers, cache_control_header, cached_binary_response};
-use crate::stats::{WmtsParams, build_map_html, build_wmts_capabilities};
+use crate::stats::{build_map_html, build_wmts_capabilities};
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -252,13 +252,12 @@ async fn handle_wmts(
     require_pmtiles_tms(tms_id)?;
     let (archive, meta) = open_archive_and_metadata(io, pmtiles, url).await?;
     let bounds = meta.bounds.unwrap_or_else(|| archive.header.wgs84_bounds());
-    let (def_min, def_max) = (archive.header.min_zoom, archive.header.max_zoom);
-    let (minzoom, maxzoom) = match (pq.minzoom, pq.maxzoom) {
-        (Some(mn), Some(mx)) => (mn, mx.max(mn)),
-        (Some(mn), None) => (mn, def_max.max(mn)),
-        (None, Some(mx)) => (def_min.min(mx), mx),
-        (None, None) => (def_min, def_max),
-    };
+    let (minzoom, maxzoom) = crate::http::parsing::resolve_zoom_range(
+        archive.header.min_zoom,
+        archive.header.max_zoom,
+        pq.minzoom,
+        pq.maxzoom,
+    );
     let tile_format = pq
         .tile_format
         .as_deref()
@@ -270,18 +269,17 @@ async fn handle_wmts(
         tms_id,
         minzoom,
         maxzoom,
-        &WmtsParams {
+        &crate::http::ogc::build_wmts_params(
             host,
-            family: "pmtiles",
-            title: meta.name.as_deref().unwrap_or(url),
+            "pmtiles",
+            meta.name.as_deref().unwrap_or(url),
             bounds,
+            pq,
             tile_format,
             tile_scale,
-            tile_query: &tile_query,
-            capabilities_query: raw_query,
-            use_epsg: pq.use_epsg,
-            layer_identifier: None,
-        },
+            &tile_query,
+            raw_query,
+        ),
     );
     Ok(plain_resp(StatusCode::OK, Bytes::from(xml), "application/xml"))
 }

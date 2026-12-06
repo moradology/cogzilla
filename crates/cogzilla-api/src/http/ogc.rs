@@ -46,6 +46,39 @@ pub(super) fn method_not_allowed_resp(allow: &'static str) -> Resp {
     method_not_allowed_opt(Some(allow))
 }
 
+pub(super) fn lookup_tms_or_404(tms: &str) -> Result<&'static cogzilla_tiler::deps::tms::TmsDef, EngineError> {
+    cogzilla_tiler::deps::tms::lookup_tms(tms)
+        .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))
+}
+
+pub(super) fn ogc_tilesets_list_resp(
+    host: &str, forwarded_prefix: &str, route_prefix: &str, raw_query: &str, bounds: Option<[f64; 4]>,
+) -> (Bytes, &'static str) {
+    (Bytes::from(build_ogc_tilesets_list(host, forwarded_prefix, route_prefix, raw_query, bounds).to_string()), "application/json")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ogc_tileset_resp(
+    host: &str, forwarded_prefix: &str, route_prefix: &str, tms_def: &cogzilla_tiler::deps::tms::TmsDef,
+    raw_query: &str, bounds: Option<[f64; 4]>, minzoom: Option<u8>, maxzoom: Option<u8>,
+) -> (Bytes, &'static str) {
+    let doc = build_ogc_tileset_json(&OgcTilesetParams {
+        host, forwarded_prefix, route_prefix, tms_def, raw_query, bounds, minzoom, maxzoom,
+    });
+    (Bytes::from(doc.to_string()), "application/json")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_wmts_params<'a>(
+    host: &'a str, family: &'a str, title: &'a str, bounds: [f64; 4], pq: &'a ParsedQuery,
+    tile_format: &'a str, tile_scale: u32, tile_query: &'a str, capabilities_query: &'a str,
+) -> crate::stats::WmtsParams<'a> {
+    crate::stats::WmtsParams {
+        host, family, title, bounds, tile_format, tile_scale, tile_query, capabilities_query,
+        use_epsg: pq.use_epsg, layer_identifier: None,
+    }
+}
+
 pub(super) fn effective_bbox_max_size(pq: &ParsedQuery) -> u32 {
     if pq.keys.iter().any(|k| k == "max_size") {
         pq.max_size
