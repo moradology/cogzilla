@@ -5,7 +5,6 @@
 //! interior holes inside their enclosing exterior rings.
 
 use std::collections::{BTreeMap, HashMap};
-use std::f64::consts::TAU;
 
 use super::contours::ContourGrid;
 use super::isobands::nest_rings;
@@ -169,32 +168,12 @@ pub fn polygonize_grid(
                         junctions.insert(cur_v, pos);
                     }
                 }
-                let bx = f64::from(prev_v[0] as i64 as i32) - f64::from(cur_v[0] as i64 as i32);
-                let by = f64::from(prev_v[1] as i64 as i32) - f64::from(cur_v[1] as i64 as i32);
-                let base_ang = by.atan2(bx);
-
-                let mut best_idx: Option<usize> = None;
-                let mut best_ang = f64::INFINITY;
-                for &ci in cands {
-                    if visited[ci] {
-                        continue;
-                    }
-                    let (_, nv) = edges[ci];
-                    let fx = f64::from(nv[0] as i64 as i32) - f64::from(cur_v[0] as i64 as i32);
-                    let fy = f64::from(nv[1] as i64 as i32) - f64::from(cur_v[1] as i64 as i32);
-                    let mut diff = base_ang - fy.atan2(fx);
-                    if diff <= 0.0 {
-                        diff += TAU;
-                    }
-                    if diff < best_ang {
-                        best_ang = diff;
-                        best_idx = Some(ci);
-                    }
-                }
-                let Some(next_idx) = best_idx else {
+                let grid_point = |p: [u32; 2]| p.map(|v| f64::from(v as i32));
+                let Some(next_idx) = super::take_rightmost_unvisited(
+                    grid_point(prev_v), grid_point(cur_v), cands, &mut visited, |i| grid_point(edges[i].1),
+                ) else {
                     break;
                 };
-                visited[next_idx] = true;
                 let (_, nv) = edges[next_idx];
                 prev_v = cur_v;
                 cur_v = nv;

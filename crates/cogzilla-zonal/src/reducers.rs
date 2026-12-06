@@ -348,8 +348,6 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
     // Exact f64 key -> `(coverage_sum, area_m2_sum)` for categorical stats (T2 + T4)
     let mut cat_map: std::collections::BTreeMap<OrderedF64, (f64, f64)> =
         std::collections::BTreeMap::new();
-    let mut cat_map_all: std::collections::BTreeMap<OrderedF64, (f64, f64)> =
-        std::collections::BTreeMap::new();
 
     let mut record_valid = |vf: f64, c: f64, in_pixel_set: bool, cell_area_m2: f64| {
         valid_pixels_all += 1;
@@ -362,17 +360,13 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
             min_v = min_v.min(vf);
             max_v = max_v.max(vf);
         }
-        if is_categorical {
-            let key = OrderedF64::new(vf);
-            if in_pixel_set {
-                let entry = cat_map.entry(key).or_insert((0.0, 0.0));
-                entry.0 += c;
-                entry.1 += cell_area_m2;
-            } else if valid_pixels == 0 {
-                let entry = cat_map_all.entry(key).or_insert((0.0, 0.0));
-                entry.0 += c;
-                entry.1 += cell_area_m2;
+        if is_categorical && (in_pixel_set || valid_pixels == 0) {
+            if in_pixel_set && valid_pixels == 1 {
+                cat_map.clear();
             }
+            let entry = cat_map.entry(OrderedF64::new(vf)).or_default();
+            entry.0 += c;
+            entry.1 += cell_area_m2;
         }
     };
 
@@ -480,9 +474,6 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
         masked_pixels = masked_pixels_all;
         min_v = min_v_all;
         max_v = max_v_all;
-        if cat_map.is_empty() {
-            cat_map = cat_map_all;
-        }
     }
 
     if valid_pixels == 0 {
