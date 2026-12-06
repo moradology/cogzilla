@@ -1,15 +1,52 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::render_ops`].
 
-use bytes::Bytes;
 use cogzilla_tiler::RenderStyle;
+use cogzilla_tiler::deps::io::OpenedCog;
+use cogzilla_tiler::deps::kernel::{OutputFormat, pixel_selection::Selection};
+use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::output::select::u16_png_render_format;
 use cogzilla_tiler::plan::tile::ResolvedTileRequest;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
 use crate::http::query::ParsedQuery;
+use crate::http::format::{GEOTIFF_CONTENT_TYPE, geotiff_render_format, wants_u16_png};
 use crate::http::request_helpers::resolve_custom_lut;
 use cogzilla_tiler::stac::tile_helpers::names_in_expression;
 use std::sync::Arc;
-use cogzilla_tiler::mosaic::render_ops::{self, MosaicTileRenderOpts, MosaicTileSpec};
+use cogzilla_tiler::mosaic::render_ops::{self, MosaicHeaders, MosaicTileRenderOpts, MosaicTileSpec};
+
+fn parse_output_dtype(value: Option<&str>) -> Result<SampleType, EngineError> {
+    value.and_then(|name| cogzilla_tiler::array_type::cast_type(Some(name)))
+        .ok_or_else(|| EngineError::BadRequest("output_dtype must name a supported numeric dtype".into()))
+}
+
+pub(super) fn registered_output_dtype(value: Option<&serde_json::Value>) -> Result<Option<SampleType>, EngineError> {
+    value.map(|value| parse_output_dtype(value.as_str())).transpose()
+}
+
+pub(super) fn numeric_mosaic_tile(pq: &ParsedQuery, ext: Option<&str>) -> bool {
+    matches!(ext.filter(|ext| !ext.is_empty()).or(pq.format_param.as_deref()), Some("npy" | "tif" | "tiff"))
+        && pq.rescale.is_empty()
+        && pq.color_formula.is_none()
+        && !pq.colormap_explicit
+        && pq.custom_colormap_json.is_none()
+        && pq.algorithm.is_none()
+}
+
+pub(super) fn resolve_output_dtype(
+    pq: &ParsedQuery,
+    ext: Option<&str>,
+    default: Option<SampleType>,
+) -> Result<Option<SampleType>, EngineError> {
+    let requested = pq.output_dtype.as_deref().map(|name| parse_output_dtype(Some(name))).transpose()?;
+    if numeric_mosaic_tile(pq, ext) {
+        Ok(requested.or(default))
+    } else if requested.is_some() {
+        Err(EngineError::BadRequest("output_dtype requires a numeric .npy or .tif tile".into()))
+    } else {
+        Ok(None)
+    }
+}
 
 
 pub(super) use cogzilla_tiler::mosaic::render_ops::{
@@ -92,22 +129,60 @@ pub(super) fn paint_rescales_from_pq(
     }
 }
 
-pub(super) async fn render_mosaic_tile_styled(
-    engine: &TileEngine, urls: &[String], treq: ResolvedTileRequest, pq: &ParsedQuery,
-    first_has_colormap: bool, failed_out: &mut Vec<String>,
-) -> Result<Bytes, EngineError> {
-    let scenes: Vec<Vec<String>> = urls.iter().map(|u| vec![u.clone()]).collect();
-    render_mosaic_scenes_styled_with_coverage(
-        engine, &scenes, treq, pq, first_has_colormap, true, false, failed_out,
-    )
-    .await
-    .map(|out| out.bytes)
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn prepare_mosaic_tile_format(
+    engine: &TileEngine,
+    pq: &ParsedQuery,
+    treq: &mut ResolvedTileRequest,
+    content_type: &str,
+    scenes: &[Vec<String>],
+    first_cogs: &[Arc<OpenedCog>],
+    mut sample_type: SampleType,
+    auto_format: bool,
+    may_composite: bool,
+) -> Option<MosaicHeaders> {
+    if auto_format {
+        treq.format = OutputFormat::RawRgba;
+        return None;
+    }
+    let raw = matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy)
+        || content_type == GEOTIFF_CONTENT_TYPE;
+    let may_need_u16_png = content_type == "image/png"
+        && !pq.unscale
+        && pq.rescale.is_empty()
+        && !pq.colormap_explicit
+        && pq.custom_colormap_json.is_none()
+        && pq.color_formula.is_none()
+        && pq.algorithm.is_none()
+        && pq.expr_raw.is_none();
+    let headers = if scenes.len() > 1 && pq.pixel_selection != Selection::First && (raw || may_need_u16_png) {
+        let hrefs = scenes.iter().flatten().cloned().collect();
+        let headers = MosaicHeaders::scan(&engine.tiler, hrefs, first_cogs, false).await;
+        sample_type = headers.sample_types().resolve().unwrap_or(sample_type);
+        Some(headers)
+    } else {
+        None
+    };
+    let first_cog = first_cogs.first().map(Arc::as_ref);
+    if raw {
+        treq.format = geotiff_render_format(treq.format, content_type, pq, first_cog, &treq.style, sample_type, true);
+    }
+    if wants_u16_png(treq.format, content_type, pq, first_cog, &treq.style, sample_type) {
+        treq.format = if pq.return_mask && may_composite && pq.pixel_selection == Selection::First {
+            OutputFormat::Npy
+        } else {
+            u16_png_render_format(first_cog, pq.return_mask)
+        };
+    }
+    headers
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn render_mosaic_scenes_styled_with_coverage(
     engine: &TileEngine, scenes: &[Vec<String>], treq: ResolvedTileRequest, pq: &ParsedQuery,
     first_has_colormap: bool, first_on_one_grid: bool, probe_unfilled: bool, failed_out: &mut Vec<String>,
+    headers: Option<&MosaicHeaders>,
+    output_dtype: Option<SampleType>,
 ) -> Result<render_ops::MosaicStyledTile, EngineError> {
     let eff_pq = prepare_mosaic_pq(pq)?;
     let (pq, cf) = (&eff_pq, eff_pq.parse_color_formula()?);
@@ -120,6 +195,8 @@ pub(super) async fn render_mosaic_scenes_styled_with_coverage(
         unscale: treq.unscale,
     };
     let opts = MosaicTileRenderOpts {
+        headers,
+        output_dtype,
         pixel_selection: pq.pixel_selection, nodata: pq.nodata, buffer: pq.buffer, unscale: pq.unscale,
         return_mask: pq.return_mask, bidx_empty: pq.bidx.is_empty(), has_expr: pq.expr_raw.is_some(),
         has_algorithm: pq.algorithm.is_some(), has_custom_colormap: pq.custom_colormap_json.is_some(),

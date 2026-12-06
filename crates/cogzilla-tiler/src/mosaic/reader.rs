@@ -91,7 +91,7 @@ impl Default for MosaicQuery {
             quality_expr: None,
             scan_limit: None,
             sort_by_datetime: None,
-            max_scenes: 64,
+            max_scenes: crate::mosaic::engine::MAX_MOSAIC_SCENES_PER_TILE,
             tolerate_asset_failure: true,
             max_fold_bytes: 256 * 1024 * 1024,
         }

@@ -28,8 +28,8 @@ pub const MOSAIC_SCENES_AHEAD: usize = 8;
 /// Maximum bands of one raster [`TilerContext::raster_planes`] reads for one tile.
 pub const MAX_PLANES_PER_RASTER: usize = 32;
 
-/// Maximum scenes handled by the fast-path WebMercator XYZ tile mosaic renderer.
-pub(crate) const MAX_MOSAIC_SCENES_PER_TILE: usize = 64;
+/// Maximum scenes rendered by the WebMercator XYZ tile mosaic engine.
+pub const MAX_MOSAIC_SCENES_PER_TILE: usize = 64;
 
 pub(crate) fn catalog_err_to_tiler(err: impl Into<TilerError>) -> TilerError {
     err.into()
@@ -215,6 +215,7 @@ struct MosaicSceneFoldParams<'a> {
     scene_req: TileDispatch<'a>,
     unscale: bool,
     ahead: usize,
+    max_ahead: usize,
     skip_unopened: bool,
 }
 
@@ -339,7 +340,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             ));
         }
         let scenes = &scenes[..scenes.len().min(MAX_MOSAIC_SCENES_PER_TILE)];
-        self.render_mosaic_impl(scenes, req, 1, skip_unopened).await
+        self.render_mosaic_impl(scenes, req, 1, MOSAIC_SCENES_AHEAD, skip_unopened).await
     }
 
     async fn open_scene(&self, scene: &[String]) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
@@ -443,6 +444,63 @@ impl<S: CogBlockStore> TilerContext<S> {
         Ok((planes, sample_type))
     }
 
+    /// Stream each contributing scene's raw `f64` CHW values over the tile to `each`,
+    /// merging every opened scene's sample-type rule into `opened_rule` regardless of pixel content.
+    pub async fn mosaic_scene_values_f64(
+        &self,
+        scenes: &[Vec<String>],
+        req: &TileRequest,
+        opened_rule: &mut crate::array_type::DtypeRule,
+        mut each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
+    ) -> Result<(), TilerError> {
+        let style = RenderStyle::from(&req.bands);
+        let dispatch = req.dispatch(&style);
+        if scenes.is_empty() || scenes.iter().any(|s| s.is_empty()) {
+            return Err(TilerError::BadRequest(
+                "mosaic requires at least one asset per scene".into(),
+            ));
+        }
+        let len_f64 = dispatch.style.output_bands() * (dispatch.tile_size as usize).pow(2) * 8;
+        let len_f32 = len_f64 / 2;
+        let scene_req = TileDispatch {
+            format: OutputFormat::RawF64,
+            ..dispatch
+        };
+        let mut reading = OrderedLoads::new(
+            (0..scenes.len()).map(|i| self.render_mosaic_scene(&scenes[i], scene_req, false)),
+        );
+        let nothing_f64 = |scene: &[u8]| {
+            scene
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .all(|&v| f64::from_le_bytes(v).is_nan())
+        };
+        let nothing_f32 = |scene: &[u8]| {
+            scene
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&v| f32::from_le_bytes(v).is_nan())
+        };
+        let mut widened: Vec<u8> = Vec::new();
+        while let Some(scene) = reading.next(MOSAIC_SCENES_AHEAD).await {
+            let (scene, kind) = scene.map_err(SceneFailure::into_error)?;
+            opened_rule.merge(kind);
+            if scene.len() == len_f64 && !nothing_f64(&scene) {
+                each(&scene, kind.resolve());
+            } else if scene.len() == len_f32 && !nothing_f32(&scene) {
+                widened.clear();
+                widened.reserve(len_f64);
+                for &c in scene.as_chunks::<4>().0 {
+                    widened.extend_from_slice(&f64::from(f32::from_le_bytes(c)).to_le_bytes());
+                }
+                each(&widened, kind.resolve());
+            }
+        }
+        Ok(())
+    }
+
     /// Stream each contributing scene's raw `f32` CHW values over the tile to `each`.
     pub async fn mosaic_scene_values(
         &self,
@@ -450,15 +508,29 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
         each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
     ) -> Result<(), TilerError> {
+        let mut ignored = crate::array_type::DtypeRule::default();
+        self.mosaic_scene_values_with_rule(scenes, req, &mut ignored, each).await
+    }
+
+    /// Like [`Self::mosaic_scene_values`], also merging every opened scene's sample-type rule
+    /// into `opened_rule` regardless of pixel content.
+    pub async fn mosaic_scene_values_with_rule(
+        &self,
+        scenes: &[Vec<String>],
+        req: &TileRequest,
+        opened_rule: &mut crate::array_type::DtypeRule,
+        each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
+    ) -> Result<(), TilerError> {
         let style = RenderStyle::from(&req.bands);
         let dispatch = req.dispatch(&style);
-        self.mosaic_scene_values_style(scenes, dispatch, each).await
+        self.mosaic_scene_values_style(scenes, dispatch, opened_rule, each).await
     }
 
     pub(crate) async fn mosaic_scene_values_style(
         &self,
         scenes: &[Vec<String>],
         req: TileDispatch<'_>,
+        opened_rule: &mut crate::array_type::DtypeRule,
         mut each: impl FnMut(&[u8], Option<cogzilla_raster::SampleType>),
     ) -> Result<(), TilerError> {
         if scenes.is_empty() || scenes.iter().any(|s| s.is_empty()) {
@@ -481,6 +553,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         };
         while let Some(scene) = reading.next(MOSAIC_SCENES_AHEAD).await {
             let (scene, kind) = scene.map_err(SceneFailure::into_error)?;
+            opened_rule.merge(kind);
             if scene.len() == len && !nothing(&scene) {
                 each(&scene, kind.resolve());
             }
@@ -496,7 +569,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     ) -> Result<Bytes, TilerError> {
         let style = RenderStyle::from(&req.bands);
         let dispatch = req.dispatch(&style);
-        Ok(self.render_mosaic_impl(scenes, dispatch, 1, true).await?.0)
+        Ok(self.render_mosaic_impl(scenes, dispatch, 1, MOSAIC_SCENES_AHEAD, true).await?.0)
     }
 
     /// Render a front-to-back mosaic across `scenes` directly from [`TileDispatch`] and return
@@ -507,7 +580,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: TileDispatch<'_>,
         skip_unopened: bool,
     ) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
-        let (bytes, _, path) = self.render_mosaic_impl(scenes, req, 1, skip_unopened).await?;
+        let (bytes, _, path) = self.render_mosaic_impl(scenes, req, 1, MOSAIC_SCENES_AHEAD, skip_unopened).await?;
         Ok((bytes, path))
     }
 
@@ -520,7 +593,59 @@ impl<S: CogBlockStore> TilerContext<S> {
     ) -> Result<Bytes, TilerError> {
         let style = RenderStyle::from(&req.bands);
         let dispatch = req.dispatch(&style);
-        Ok(self.render_mosaic_impl(scenes, dispatch, ahead, false).await?.0)
+        Ok(self.render_mosaic_impl(scenes, dispatch, ahead, MOSAIC_SCENES_AHEAD, false).await?.0)
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) async fn render_mosaic_scenes_serial(
+        &self,
+        scenes: &[Vec<String>],
+        req: &TileRequest,
+    ) -> Result<Bytes, TilerError> {
+        let style = RenderStyle::from(&req.bands);
+        let dispatch = req.dispatch(&style);
+        Ok(self.render_mosaic_impl(scenes, dispatch, 1, 1, false).await?.0)
+    }
+
+    /// Read and reduce one scene at a time, retaining the dtype of the consumed inputs.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) async fn render_mosaic_first_values(
+        &self,
+        scenes: &[Vec<String>],
+        req: &TileRequest,
+    ) -> Result<(Vec<f64>, Option<cogzilla_raster::SampleType>), TilerError> {
+        let style = RenderStyle::from(&req.bands);
+        let bands = style.output_bands();
+        let (acc, _) = self.fold_mosaic_numeric(
+            &MosaicSceneFoldParams {
+                scenes,
+                scene_req: req.dispatch(&style),
+                unscale: false,
+                ahead: 1,
+                max_ahead: 1,
+                skip_unopened: false,
+            },
+            bands,
+        ).await?;
+        let (_, values, _, _, kind) = acc.into_f64(bands);
+        Ok((values, kind))
+    }
+
+    async fn fold_mosaic_numeric(
+        &self,
+        params: &MosaicSceneFoldParams<'_>,
+        bands: usize,
+    ) -> Result<(FirstAccumulator, SceneErrorTracker), TilerError> {
+        let req = params.scene_req;
+        let mut acc = FirstAccumulator::f64((req.tile_size as usize).pow(2), Some(bands));
+        let tracker = self.fold_mosaic_scenes(params, &mut acc, |acc, src, rule| {
+            let round = rule.resolve().and_then(|kind| {
+                let whole = crate::plan::dims::reads_whole_numbers(req.unscale, req.style, kind);
+                crate::array_type::SceneRounding::of(whole, kind, req.resample)
+            });
+            acc.push_f64_or_widened_f32_bytes(src, round);
+        }).await?;
+        Ok((acc, tracker))
     }
 
     async fn fold_mosaic_scenes(
@@ -534,12 +659,13 @@ impl<S: CogBlockStore> TilerContext<S> {
             scene_req,
             unscale,
             ahead,
+            max_ahead,
             skip_unopened,
         } = *p;
         let mut tracker = SceneErrorTracker::default();
         let scene_style = scene_req.style.for_mosaic_scene();
         let scene_req = TileDispatch { style: &scene_style, ..scene_req };
-        let mut window = ahead.clamp(1, MOSAIC_SCENES_AHEAD);
+        let mut window = ahead.clamp(1, max_ahead);
         let mut reading = OrderedLoads::new((0..scenes.len()).map(|i| {
             let scene = &scenes[i];
             async move {
@@ -554,7 +680,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             let Some((scene_urls, src)) = reading.next(window).await else {
                 break;
             };
-            window = ramp_mosaic_ahead(window, MOSAIC_SCENES_AHEAD);
+            window = ramp_mosaic_ahead(window, max_ahead);
             let (src, st) = match src {
                 Ok((bytes, st)) => {
                     tracker.rendered_any = true;
@@ -582,6 +708,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         scenes: &[Vec<String>],
         req: TileDispatch<'_>,
         ahead: usize,
+        max_ahead: usize,
         skip_unopened: bool,
     ) -> Result<(Bytes, Vec<String>, crate::plan::RenderPath), TilerError> {
         use crate::plan::RenderPath;
@@ -629,29 +756,17 @@ impl<S: CogBlockStore> TilerContext<S> {
 
         // Exact f64 mosaic path (`RawF64` / `NpyF64`).
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
-            let mut acc = FirstAccumulator::f64(total_pixels, Some(f32_bands));
-            let scene_req = TileDispatch {
-                format: OutputFormat::RawF64,
-                ..req
-            };
-            let scene_rounding = |rule: crate::array_type::DtypeRule| {
-                let kind = rule.resolve()?;
-                let whole = crate::plan::dims::reads_whole_numbers(req.unscale, req.style, kind);
-                crate::array_type::SceneRounding::of(whole, kind, req.resample)
-            };
-            let mut tracker = self
-                .fold_mosaic_scenes(
-                    &MosaicSceneFoldParams {
-                        scenes,
-                        scene_req,
-                        unscale: false,
-                        ahead,
-                        skip_unopened,
-                    },
-                    &mut acc,
-                    |acc, src, st| acc.push_f64_or_widened_f32_bytes(src, scene_rounding(st)),
-                )
-                .await?;
+            let (acc, mut tracker) = self.fold_mosaic_numeric(
+                &MosaicSceneFoldParams {
+                    scenes,
+                    scene_req: TileDispatch { format: OutputFormat::RawF64, ..req },
+                    unscale: false,
+                    ahead,
+                    max_ahead,
+                    skip_unopened,
+                },
+                f32_bands,
+            ).await?;
 
             let (_, mut canvas, filled_mask, filled, sample_type) = acc.into_f64(f32_bands);
             let opened_any = tracker.any_ok();
@@ -691,6 +806,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         scene_req,
                         unscale: false,
                         ahead,
+                        max_ahead,
                         skip_unopened,
                     },
                     &mut acc,
@@ -745,6 +861,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     scene_req: base_scene_req,
                     unscale: req.unscale,
                     ahead,
+                    max_ahead,
                     skip_unopened,
                 },
                 &mut acc,
@@ -1206,6 +1323,8 @@ mod tests {
             let mut failed = Vec::new();
             let style = RenderStyle::from(&req.bands);
             let opts = MosaicTileRenderOpts {
+                headers: None,
+                output_dtype: None,
                 pixel_selection: Selection::First,
                 nodata: None,
                 buffer: 0.0,

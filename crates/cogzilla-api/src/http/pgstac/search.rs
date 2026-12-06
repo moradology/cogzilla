@@ -43,6 +43,9 @@ where
         Ok(parts) => parts,
         Err(resp) => return resp,
     };
+    if let Err(e) = crate::http::mosaic_render::registered_output_dtype(metadata.pointer("/cogzilla/output_dtype")) {
+        return engine_error(&e);
+    }
     match pg.register_search(&search, &metadata).await {
         Ok(rec) => json_resp(StatusCode::OK, &json!({ "id": rec.hash, "links": register_links(ctx.host, &rec) })),
         Err(e) => db_error(&e),

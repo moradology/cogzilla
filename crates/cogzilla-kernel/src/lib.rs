@@ -172,7 +172,7 @@ pub use render::{
     render_f32_array_to_size, sample_complex_f64_general_scaled, sample_complex_general_scaled,
     sample_complex_pair_scaled, separable_coord_scale, empty_tile_bytes, encode_npy_f32_header,
     encode_npy_exact_i64, encode_npy_exact_u64, encode_npy_header, encode_npy_typed,
-    encode_npy_typed_f64, encode_npy_typed_f64_with, f32_npy_shape,
+    encode_npy_typed_f64, encode_npy_typed_f64_with, encode_npy_typed_f64_with_alpha, f32_npy_shape,
     is_valid_mask_sample, retype_f32_npy, retype_f32_npy_with, retype_value_with_mask,
     encode_grey_rgba_tile, encode_rgba_tile, encode_terrain_pixel, encode_terrain_plane_rgba,
     encode_terrain_rgb, encode_terrarium_rgb, dem_gradient, eval_dem_scalar_plane,

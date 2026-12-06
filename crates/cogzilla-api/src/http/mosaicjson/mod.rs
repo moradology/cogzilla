@@ -71,16 +71,16 @@ impl MosaicEndpoint {
     /// Resolve the mosaic backend together with its tile-cache source identity suffix so a
     /// concurrent MosaicJSON reload or catalog swap can never pair revision A's scenes with
     /// revision B's cache key (#1631).
-    async fn resolve_with_source_id(&self, engine: &TileEngine) -> Result<(ResolvedMosaic, String), EngineError> {
+    async fn resolve_with_source_id(&self, engine: &TileEngine) -> Result<(ResolvedMosaic, String, Option<cogzilla_tiler::deps::raster::SampleType>), EngineError> {
         match self {
             Self::MosaicJson { url } => {
                 let u = url.as_deref().ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
                 let (cat, hash) = load_mosaicjson_with_hash(engine, u).await?;
-                Ok((ResolvedMosaic::MosaicJson(cat), format!("#mj={hash:016x}")))
+                Ok((ResolvedMosaic::MosaicJson(cat), format!("#mj={hash:016x}"), None))
             }
             Self::NamedCatalog { name } => {
-                let catalog = engine
-                    .resolve_catalog(name)
+                let (catalog, output_dtype) = engine
+                    .resolve_catalog_with_dtype(name)
                     .await?
                     .ok_or_else(|| EngineError::NotFound(format!("mosaic catalog '{name}'")))?;
                 let source_id = format!(
@@ -88,7 +88,7 @@ impl MosaicEndpoint {
                     Arc::as_ptr(&catalog) as *const () as usize,
                     catalog.cache_generation()
                 );
-                Ok((ResolvedMosaic::Catalog { catalog }, source_id))
+                Ok((ResolvedMosaic::Catalog { catalog }, source_id, output_dtype))
             }
             Self::StatelessGeoParquet { url } => {
                 let catalog: Arc<dyn SceneCatalog> = resolve_geoparquet_catalog(
@@ -102,12 +102,12 @@ impl MosaicEndpoint {
                     Arc::as_ptr(&catalog) as *const () as usize,
                     catalog.cache_generation()
                 );
-                Ok((ResolvedMosaic::Catalog { catalog }, source_id))
+                Ok((ResolvedMosaic::Catalog { catalog }, source_id, None))
             }
         }
     }
     async fn resolve(&self, engine: &TileEngine) -> Result<ResolvedMosaic, EngineError> {
-        self.resolve_with_source_id(engine).await.map(|(m, _)| m)
+        self.resolve_with_source_id(engine).await.map(|(m, _, _)| m)
     }
     async fn resolve_optional(&self, engine: &TileEngine) -> Result<Option<ResolvedMosaic>, EngineError> {
         match self {
@@ -361,7 +361,7 @@ mod tests {
         // MosaicJson with local file: resolves with deterministic #mj=<16-hex> source id.
         let tmp = temp_json(SAMPLE_MOSAICJSON);
         let mj_local = MosaicEndpoint::MosaicJson { url: Some(tmp.path_str()) };
-        let (resolved, sid) = mj_local.resolve_with_source_id(&engine).await.unwrap();
+        let (resolved, sid, _) = mj_local.resolve_with_source_id(&engine).await.unwrap();
         assert!(matches!(resolved, ResolvedMosaic::MosaicJson(_)));
         assert!(sid.starts_with("#mj=") && sid.len() == 20, "unexpected source id: {sid}");
         assert!(mj_local.resolve_optional(&engine).await.unwrap().is_some());
@@ -378,7 +378,7 @@ mod tests {
         ));
 
         let known = MosaicEndpoint::NamedCatalog { name: "demo".into() };
-        let (resolved, sid) = known.resolve_with_source_id(&engine).await.unwrap();
+        let (resolved, sid, _) = known.resolve_with_source_id(&engine).await.unwrap();
         assert!(matches!(resolved, ResolvedMosaic::Catalog { .. }));
         assert!(sid.starts_with("#cat=") && sid.contains(":g"), "unexpected source id: {sid}");
         assert!(known.resolve_optional(&engine).await.unwrap().is_some());

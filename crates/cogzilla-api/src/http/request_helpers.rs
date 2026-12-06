@@ -701,7 +701,7 @@ pub(crate) async fn ensure_sources_fresh_for_cache(
         {
             all.push(dem);
         }
-        engine.tile_cache.evict_uris(&all);
+        engine.tile_cache.evict_for_unverified_uris(&all);
     }
     first_err.map_or(Ok(()), Err)
 }

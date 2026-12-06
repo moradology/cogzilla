@@ -420,6 +420,19 @@ impl FirstAccumulator {
         w: usize,
         round: Option<SceneRounding>,
     ) -> Result<bool, TilerError> {
+        self.push_f64_bytes_exact_with_alpha(raw, expected_nb, h, w, round, None)
+    }
+
+    /// Composite one scene's `f64` CHW bytes, setting `alpha_out[i] = 255.0` for newly filled pixels.
+    pub(crate) fn push_f64_bytes_exact_with_alpha(
+        &mut self,
+        raw: &[u8],
+        expected_nb: usize,
+        h: usize,
+        w: usize,
+        round: Option<SceneRounding>,
+        alpha_out: Option<&mut [f32]>,
+    ) -> Result<bool, TilerError> {
         let Self::F64 { bands, buf, filled_mask, filled, n_px, .. } = self else {
             debug_assert!(false, "push_f64_bytes_exact on non-F64 FirstAccumulator");
             return Ok(false);
@@ -437,7 +450,153 @@ impl FirstAccumulator {
         if acc_nb != expected_nb {
             return Ok(false);
         }
-        composite_f64_first::<f64>(buf, filled_mask, raw, expected_nb, n_px, filled, round);
+        if let Some(alpha_out) = alpha_out.filter(|a| a.len() == n_px) {
+            self.push_f64_bytes_with_optional_scene_alpha(raw, expected_nb, round, None, alpha_out);
+        } else {
+            composite_f64_first::<f64>(buf, filled_mask, raw, expected_nb, n_px, filled, round);
+        }
+        Ok(true)
+    }
+
+    /// Composite one scene's `f64` CHW bytes using continuous alpha extracted from a companion
+    /// f32 `.npy` `(nb + 1, H, W)` buffer (for wide-source scenes that also carry an alpha band).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_f64_bytes_with_npy_alpha(
+        &mut self,
+        raw_f64: &[u8],
+        alpha_npy: &[u8],
+        expected_nb: usize,
+        h: usize,
+        w: usize,
+        round: Option<SceneRounding>,
+        alpha_out: &mut [f32],
+    ) -> Result<bool, TilerError> {
+        let Self::F64 { bands, buf, n_px, .. } = self else {
+            debug_assert!(false, "push_f64_bytes_with_npy_alpha on non-F64 FirstAccumulator");
+            return Ok(false);
+        };
+        let n_px = *n_px;
+        if n_px == 0 || alpha_out.len() != n_px {
+            return Ok(false);
+        }
+        let expected_nb = expected_nb.max(1);
+        crate::buffer::ChwShape::new(expected_nb, h, w).validate_byte_len(8, raw_f64.len())?;
+        let acc_nb = *bands.get_or_insert_with(|| {
+            buf.resize(expected_nb * n_px, f64::NAN);
+            expected_nb
+        });
+        if acc_nb != expected_nb {
+            return Ok(false);
+        }
+        let scene_alpha = cogzilla_raster::f32_npy_shape(alpha_npy).and_then(|(shape, start)| {
+            let [planes, nh, nw] = shape[..] else { return None };
+            if nh == h && nw == w && planes >= 2 && alpha_npy.len() - start == planes * n_px * 4 {
+                Some(&alpha_npy[start + (planes - 1) * n_px * 4..])
+            } else {
+                None
+            }
+        });
+        self.push_f64_bytes_with_optional_scene_alpha(raw_f64, expected_nb, round, scene_alpha, alpha_out);
+        Ok(true)
+    }
+
+    fn push_f64_bytes_with_optional_scene_alpha(
+        &mut self,
+        raw: &[u8],
+        expected_nb: usize,
+        round: Option<SceneRounding>,
+        scene_alpha_f32_le: Option<&[u8]>,
+        alpha_out: &mut [f32],
+    ) {
+        let Self::F64 { buf, filled_mask, filled, n_px, .. } = self else { return };
+        let n_px = *n_px;
+        let chunks = raw.as_chunks::<8>().0;
+        let alpha_chunks = scene_alpha_f32_le.map(|b| b.as_chunks::<4>().0);
+        for i in 0..n_px {
+            if filled_mask[i] {
+                continue;
+            }
+            let (valid, a) = if let Some(ac) = alpha_chunks {
+                let a = f32::from_le_bytes(ac[i]);
+                (a.is_finite() && a > 0.0, a)
+            } else {
+                let mut any = false;
+                for b in 0..expected_nb {
+                    if !f64::from_le_bytes(chunks[b * n_px + i]).is_nan() {
+                        any = true;
+                        break;
+                    }
+                }
+                (any, 255.0)
+            };
+            if valid {
+                for b in 0..expected_nb {
+                    let v = f64::from_le_bytes(chunks[b * n_px + i]);
+                    buf[b * n_px + i] = round.map_or(v, |r| r.apply(v));
+                }
+                filled_mask[i] = true;
+                alpha_out[i] = a;
+                *filled += 1;
+            }
+        }
+    }
+
+    /// Composite one scene's f32 `.npy` `(nb + 1, H, W)` buffer (trailing continuous `0.0..=255.0`
+    /// alpha plane) into an `F64` accumulator, copying each winning pixel's alpha into `alpha_out`.
+    pub(crate) fn push_f32_npy_into_f64_with_alpha(
+        &mut self,
+        raw: &[u8],
+        expected_nb: usize,
+        h: usize,
+        w: usize,
+        round: Option<SceneRounding>,
+        alpha_out: &mut [f32],
+    ) -> Result<bool, TilerError> {
+        let Self::F64 { bands, buf, filled_mask, filled, n_px, .. } = self else {
+            debug_assert!(false, "push_f32_npy_into_f64_with_alpha on non-F64 FirstAccumulator");
+            return Ok(false);
+        };
+        let n_px = *n_px;
+        if n_px == 0 || alpha_out.len() != n_px {
+            return Ok(false);
+        }
+        let Some((shape, start)) = cogzilla_raster::f32_npy_shape(raw) else {
+            return Ok(false);
+        };
+        let [planes, nh, nw] = shape[..] else {
+            return Ok(false);
+        };
+        if nh != h || nw != w || planes < 2 || raw.len() - start != planes * n_px * 4 {
+            return Ok(false);
+        }
+        let nb = planes - 1;
+        if nb != expected_nb.max(1) {
+            return Ok(false);
+        }
+        let acc_nb = *bands.get_or_insert_with(|| {
+            buf.resize(nb * n_px, f64::NAN);
+            nb
+        });
+        if acc_nb != nb {
+            return Ok(false);
+        }
+        let chunks = raw[start..].as_chunks::<4>().0;
+        let alpha_base = nb * n_px;
+        for i in 0..n_px {
+            if filled_mask[i] {
+                continue;
+            }
+            let a = f32::from_le_bytes(chunks[alpha_base + i]);
+            if a.is_finite() && a > 0.0 {
+                for b in 0..nb {
+                    let v = f64::from(f32::from_le_bytes(chunks[b * n_px + i]));
+                    buf[b * n_px + i] = round.map_or(v, |r| r.apply(v));
+                }
+                filled_mask[i] = true;
+                alpha_out[i] = a;
+                *filled += 1;
+            }
+        }
         Ok(true)
     }
 
@@ -712,6 +871,35 @@ pub(crate) fn add_f32_le_bytes_to_fold(
     }
 }
 
+/// Feed little-endian `f64` bytes into `fold`, applying optional scene-local rounding.
+#[allow(dead_code)]
+pub(crate) fn add_f64_le_bytes_to_fold(
+    fold: &mut Fold<f64>,
+    raw: &[u8],
+    round: Option<SceneRounding>,
+    integer: bool,
+    scratch: &mut Vec<f64>,
+) {
+    match round {
+        Some(r) => {
+            scratch.clear();
+            scratch.extend(
+                raw.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| r.apply(f64::from_le_bytes(c))),
+            );
+            fold.add(scratch.iter().copied(), integer);
+        }
+        None => {
+            fold.add(
+                raw.as_chunks::<8>().0.iter().map(|&c| f64::from_le_bytes(c)),
+                integer,
+            );
+        }
+    }
+}
+
 /// Decode `expected_samples` little-endian `f64` (or widened `f32`) values, applying `round`.
 #[allow(dead_code)]
 pub(crate) fn decode_f64_or_f32_samples(
@@ -931,25 +1119,6 @@ pub(crate) fn scene_absent_f64(nodata_override: Option<f64>, cog: &OpenedCog) ->
         .unwrap_or(0.0)
 }
 
-/// Probe up to 63 subsequent scenes to check whether any requires `f64` exact precision.
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-#[allow(dead_code)]
-pub(crate) async fn any_later_scene_needs_f64<S: CogBlockStore>(
-    tiler: &TilerContext<S>,
-    later_scenes: &[Vec<String>],
-) -> bool {
-    for later in later_scenes.iter().take(63) {
-        for href in later {
-            if let Ok(cog) = tiler.open_cog(href).await
-                && cog.index.full_res().sample_type.needs_f64()
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Resolve the typed `.npy` [`SampleType`] for `f64` mosaic outputs.
 #[inline]
 #[allow(dead_code)]
@@ -986,15 +1155,33 @@ pub(crate) fn encode_f64_raw_or_npy(
     absent_fill: Option<f64>,
     return_mask: bool,
 ) -> Bytes {
+    encode_f64_raw_or_npy_with_alpha(values, bands, width, height, fmt, kind, absent_fill, None, return_mask)
+}
+
+/// Like [`encode_f64_raw_or_npy`], optionally carrying a continuous `0.0..=255.0` alpha plane.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_f64_raw_or_npy_with_alpha(
+    values: &[f64],
+    bands: usize,
+    width: usize,
+    height: usize,
+    fmt: OutputFormat,
+    kind: SampleType,
+    absent_fill: Option<f64>,
+    alpha_mask: Option<&[f32]>,
+    return_mask: bool,
+) -> Bytes {
     if matches!(fmt, OutputFormat::NpyF64) {
-        cogzilla_kernel::encode_npy_typed_f64(
+        cogzilla_kernel::encode_npy_typed_f64_with_alpha(
             values,
             bands,
             height,
             width,
             kind,
             absent_fill,
+            alpha_mask,
             return_mask,
+            |v| v,
         )
     } else {
         crate::encode::f64_slice_to_le_bytes(values)
@@ -1307,5 +1494,37 @@ mod tests {
         assert_eq!((nb, filled), (1, 4));
         assert_eq!(vals, vec![5000.0, 1000.0, 2000.0, 3000.0]);
         assert_eq!(alpha_out, vec![64.0, 128.0, 1.0, 255.0]);
+
+        let mut acc64 = super::FirstAccumulator::f64(4, None);
+        let mut alpha64 = vec![0.0f32; 4];
+        assert!(acc64.push_f32_npy_into_f64_with_alpha(&front_npy, 1, 2, 2, None, &mut alpha64).unwrap());
+        assert!(acc64.has_unfilled());
+        assert!(acc64.push_f32_npy_into_f64_with_alpha(&rear_npy, 1, 2, 2, None, &mut alpha64).unwrap());
+        assert!(!acc64.has_unfilled());
+        let (nb64, vals64, _, filled64, _) = acc64.into_f64(1);
+        assert_eq!((nb64, filled64), (1, 4));
+        assert_eq!(vals64, vec![5000.0, 1000.0, 2000.0, 3000.0]);
+        assert_eq!(alpha64, vec![64.0, 128.0, 1.0, 255.0]);
+
+        let encoded = super::encode_f64_raw_or_npy_with_alpha(
+            &vals64,
+            1,
+            2,
+            2,
+            cogzilla_kernel::OutputFormat::NpyF64,
+            cogzilla_raster::SampleType::Float32,
+            None,
+            Some(&alpha64),
+            true,
+        );
+        let (_, start) = cogzilla_raster::f32_npy_shape(&encoded).unwrap();
+        let body: Vec<f32> = encoded[start..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert_eq!(&body[..4], &[5000.0, 1000.0, 2000.0, 3000.0]);
+        assert_eq!(&body[4..], &[64.0, 128.0, 1.0, 255.0]);
     }
 }

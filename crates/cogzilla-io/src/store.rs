@@ -205,6 +205,24 @@ use crate::limiter::{AimdLimiter, OriginLimiterPool, upstream_origin_key};
 use crate::s3::S3Config;
 
 const INITIAL_HEADER_FETCH_BYTES: u64 = 128 * 1024;
+
+/// Reuse the strip when the first remote read already contains the whole object.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn prefetched_single_strip(index: &CogIndex, response: &crate::RangeResponse) -> Option<bytes::Bytes> {
+    let len = response.bytes.len() as u64;
+    if response.total_size != Some(len) || len > INITIAL_HEADER_FETCH_BYTES {
+        return None;
+    }
+    let [ifd] = &index.ifds[..] else { return None };
+    if !ifd.is_stripped || ifd.mask_ifd.is_some() || !ifd.extra_samples.is_empty() {
+        return None;
+    }
+    let ([offset], [count]) = (&ifd.tile_offsets[..], &ifd.tile_byte_counts[..]) else { return None };
+    let start = usize::try_from(*offset).ok()?;
+    let end = start.checked_add(*count as usize)?;
+    (*count != 0 && end <= response.bytes.len()).then(|| response.bytes.slice(start..end))
+}
+
 /// Maximum cumulative bytes fetched during incremental TIFF header/IFD discovery
 /// (`open_cog_with_store` and `CogStore` remote open).
 pub const MAX_HEADER_DISCOVERY_BYTES: u64 = 32 * 1024 * 1024;
@@ -2193,6 +2211,26 @@ pub struct CogStore {
     invalidation_log: Arc<InvalidationLog>,
 }
 
+/// The in-process generation of a COG source consulted by a render.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CogSourceVersion {
+    pub uri: String,
+    pub source_id: u64,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct CogReadScope {
+    store_id: u64,
+    sources: HashMap<String, u64>,
+    complete: bool,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+tokio::task_local! {
+    static COG_READ_SCOPE: std::cell::RefCell<CogReadScope>;
+}
+
 /// Identifies a single invalidated COG source for scoped downstream cache eviction (#1224).
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3515,9 +3553,80 @@ impl CogStore {
         self.open_source_unchecked(uri)
     }
 
+    /// Capture the COG versions opened by a render on this store in the current task.
+    ///
+    /// A failed open or two different versions of the same URI makes the result
+    /// unsuitable for a warm cache. Detached tasks do not inherit the capture.
+    pub async fn capture_cog_reads<T>(
+        &self,
+        render: impl std::future::Future<Output = T>,
+    ) -> (T, Option<Vec<CogSourceVersion>>) {
+        // A nested scope would otherwise hide its reads from the outer render.
+        let _ = COG_READ_SCOPE.try_with(|scope| scope.borrow_mut().complete = false);
+        let scope = std::cell::RefCell::new(CogReadScope {
+            store_id: self.store_id(),
+            sources: HashMap::new(),
+            complete: true,
+        });
+        COG_READ_SCOPE.scope(scope, async {
+            let result = render.await;
+            let sources = COG_READ_SCOPE.with(|scope| {
+                let mut scope = scope.borrow_mut();
+                (scope.complete && !scope.sources.is_empty()).then(|| {
+                    scope.sources.drain().map(|(uri, source_id)| CogSourceVersion { uri, source_id }).collect()
+                })
+            });
+            (result, sources)
+        }).await
+    }
+
+    /// Check that the metadata cache still holds the exact generations used by a render.
+    pub fn cog_sources_are_current(&self, sources: &[CogSourceVersion]) -> bool {
+        sources.iter().all(|source| {
+            self.inner.datasets_by_uri.with_value(&source.uri, |entry| {
+                entry.view.source_id == source.source_id
+            }) == Some(true)
+        })
+    }
+
+    /// Validate the original generations without opening a missing or replaced source.
+    pub async fn revalidate_cog_sources(&self, sources: &[CogSourceVersion]) -> bool {
+        for source in sources {
+            let Some(cog) = self.get_ready_uri(&source.uri) else {
+                return false;
+            };
+            if cog.source_id != source.source_id
+                || !matches!(self.is_cached_cog_fresh(&source.uri, &cog).await, Ok(true))
+            {
+                return false;
+            }
+        }
+        // An earlier dependency can be replaced while a later one awaits its validator.
+        self.cog_sources_are_current(sources)
+    }
+
     /// Open (or fetch from metadata cache) any local path, `file://`, `http(s)://`, or `s3://` COG.
     /// Singleflight-deduplicated so a 32-tile cold burst against a new S3 COG issues only 1 header GET.
     pub async fn open_uri(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
+        let result = self.open_uri_inner(uri).await;
+        let _ = COG_READ_SCOPE.try_with(|scope| {
+            let mut scope = scope.borrow_mut();
+            if scope.store_id != self.store_id() {
+                scope.complete = false;
+            } else if let Ok(cog) = &result {
+                match scope.sources.get(uri) {
+                    Some(&source_id) if source_id != cog.source_id => scope.complete = false,
+                    Some(_) => {}
+                    None => { scope.sources.insert(uri.to_owned(), cog.source_id); }
+                }
+            } else {
+                scope.complete = false;
+            }
+        });
+        result
+    }
+
+    async fn open_uri_inner(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
         self.allowlist.check_url(uri)?;
         loop {
             if let Some(cog) = self.get_ready_uri(uri) {
@@ -3558,10 +3667,10 @@ impl CogStore {
             let guard = self.inner.uri_flights.guard(uri.to_string(), my_flight);
             let start_epoch = self.invalidation_epoch.load(Ordering::Acquire);
 
-            let open_res: Result<Arc<OpenedCog>, IoError> = async {
+            let open_res: Result<_, IoError> = async {
                 let source = self.open_source_unchecked(uri)?;
 
-                let (index, freshness) = match &source {
+                let (index, freshness, prefetched_strip) = match &source {
                     CogSource::LocalFile { .. } => {
                         let local_path = crate::backend::resolve_local_or_reject_scheme(uri)?;
                         let meta = source.local_metadata()?.ok_or_else(|| {
@@ -3574,7 +3683,7 @@ impl CogStore {
                             mtime: meta.modified().ok(),
                             inode: file_inode(&meta),
                         };
-                        (idx, fresh)
+                        (idx, fresh, None)
                     }
                     CogSource::RemoteS3 { .. }
                     | CogSource::RemoteHttp { .. }
@@ -3584,12 +3693,12 @@ impl CogStore {
                         // array lies further in the file (e.g. non-COG GeoTIFFs with trailing IFDs),
                         // jump directly to its offset with a bounded range request instead of
                         // downloading the intervening pixel data.
-                        let first_resp = source
+                        let mut first_resp = source
                             .fetch_range_with_meta(0, INITIAL_HEADER_FETCH_BYTES, None)
                             .await?;
                         let validator = crate::backend::RemoteValidator {
-                            etag: first_resp.etag,
-                            last_modified: first_resp.last_modified,
+                            etag: first_resp.etag.take(),
+                            last_modified: first_resp.last_modified.take(),
                         };
                         let source_ref = &source;
                         let validator_ref = &validator;
@@ -3614,7 +3723,12 @@ impl CogStore {
                             last_checked_ms: AtomicU64::new(0),
                             revalidate_lock: tokio::sync::Mutex::new(()),
                         };
-                        (idx, fresh)
+                        let strip = if self.raw_cache.is_enabled() {
+                            prefetched_single_strip(&idx, &first_resp)
+                        } else {
+                            None
+                        };
+                        (idx, fresh, strip)
                     }
                 };
 
@@ -3625,7 +3739,7 @@ impl CogStore {
                     SourceFreshness::Local { .. } => None,
                 };
                 let n_ifds = index.ifds.len();
-                Ok(Arc::new(OpenedCog {
+                let cog = Arc::new(OpenedCog {
                     id,
                     source_id: id,
                     sparse_fill,
@@ -3638,15 +3752,20 @@ impl CogStore {
                     ),
                     source: Some(source),
                     freshness: Some(freshness),
-                }))
+                });
+                Ok((cog, prefetched_strip))
             }
             .await;
 
             match open_res {
-                Ok(cog) => {
+                Ok((cog, prefetched_strip)) => {
                     let published = guard
                         .finish(Ok(Arc::clone(&cog)), |c| {
                             if self.invalidation_epoch.load(Ordering::Acquire) == start_epoch {
+                                if let Some(strip) = &prefetched_strip {
+                                    let key = BlockKey { dataset_id: c.id, ifd_idx: 0, tile_idx: 0 };
+                                    self.raw_cache.put_prefetched_strip(key, strip);
+                                }
                                 self.insert_ready_uri_locked(uri.to_string(), Arc::clone(c));
                                 true
                             } else {
@@ -7829,6 +7948,88 @@ XMoRBOr1UxTegx7x9Finp1A31Q==
             .await
             .unwrap();
         assert_eq!(status, crate::UriFreshness::Unknown);
+    }
+
+    #[tokio::test]
+    async fn small_remote_strip_reuses_header_bytes_for_its_source_generation() {
+        use crate::test_http::{MockHttpServer, MockResponse};
+        use cogzilla_raster::SampleType;
+        use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64_with_options};
+        use std::sync::atomic::AtomicU8;
+
+        let make_strip = |size: u32, value| {
+            write_geotiff_typed_f64_with_options(
+                &vec![value; (size * size) as usize],
+                1,
+                SampleType::Uint8,
+                GeoTiffGridSpec::uncompressed(size, size, [0.0, 0.0, 1.0, 1.0], 4326, false),
+            )
+        };
+        let strips = [make_strip(32, 7.0), make_strip(32, 19.0), make_strip(512, 31.0)];
+        let version = Arc::new(AtomicU8::new(0));
+        let server = MockHttpServer::spawn({
+            let version = Arc::clone(&version);
+            move |req| {
+                let current = version.load(Ordering::Relaxed);
+                MockResponse::range_bytes(&req, &strips[current as usize])
+                    .header("ETag", format!("\"strip-{current}\""))
+            }
+        }).await;
+        let uri = format!("{}/strip.tif", server.url());
+        let store = CogStore::new(4 * 1024 * 1024);
+        let mut previous = None;
+        for (revision, value, gets) in [(0, 7, 1), (1, 19, 1), (2, 31, 2)] {
+            version.store(revision, Ordering::Relaxed);
+            if let Some(id) = previous {
+                store.invalidate_uri(&uri, Some(id));
+            }
+            let before = server.hits();
+            let cog = store.open_uri(&uri).await.unwrap();
+            assert_ne!(Some(cog.source_id), previous);
+            let blocks = store.get_blocks(&cog, 0, &[Some(0)]).await.unwrap();
+            let cogzilla_codec::BandData::U8 { data, .. } = &blocks[0].as_ref().unwrap().bands[0].data else {
+                panic!("expected an unsigned byte strip");
+            };
+            assert!(data.iter().all(|&sample| sample == value));
+            assert_eq!(server.hits() - before, gets, "revision {revision}");
+            previous = Some(cog.source_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn cog_reads_distinguish_a_reopened_uri_from_its_original_generation() {
+        let bytes = build_sparse_tiled_tiff(16, 8, 1);
+        let server = crate::test_http::MockHttpServer::spawn(move |request| {
+            crate::test_http::MockResponse::range_bytes(&request, &bytes).header("ETag", r#""test""#)
+        }).await;
+        let a = format!("{}/a.tif", server.url());
+        let b = format!("{}/b.tif", server.url());
+        let base = CogStore::new(1024 * 1024);
+        let store = CogStore::with_limits(1024 * 1024, 1, Arc::clone(&base.upstream_limiter));
+
+        let (old_id, sources) = store.capture_cog_reads(async {
+            let first = store.open_uri(&a).await.unwrap();
+            let again = store.open_uri(&a).await.unwrap();
+            assert_eq!(first.source_id, again.source_id);
+            first.source_id
+        }).await;
+        let sources = sources.unwrap();
+        assert_eq!(sources, [CogSourceVersion { uri: a.clone(), source_id: old_id }]);
+        assert!(store.revalidate_cog_sources(&sources).await);
+
+        store.open_uri(&b).await.unwrap();
+        assert!(!store.revalidate_cog_sources(&sources).await);
+        let reopened = store.open_uri(&a).await.unwrap();
+        assert_ne!(reopened.source_id, old_id);
+        assert_eq!(store.ensure_uris_fresh(std::slice::from_ref(&a)).await.unwrap(), crate::UriFreshness::Fresh);
+        assert!(!store.revalidate_cog_sources(&sources).await);
+
+        let (_, mixed) = store.capture_cog_reads(async {
+            store.open_uri(&a).await.unwrap();
+            store.open_uri(&b).await.unwrap();
+            store.open_uri(&a).await.unwrap();
+        }).await;
+        assert!(mixed.is_none());
     }
 
     #[test]

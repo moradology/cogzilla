@@ -817,12 +817,13 @@ struct RawEntry {
     last_used: AtomicU64,
 }
 
-/// Tier-1.5 compressed-in-RAM block cache for remote COGs (DEFLATE/ZSTD/LZW/JPEG/WebP).
+/// Tier-1.5 raw block cache for remote COGs.
 ///
 /// Retains the raw compressed tile bytes already fetched from HTTP/S3/GCS/Azure whenever they
 /// compress at least 2x smaller than the decoded slab. When L1 decoded slabs evict under memory
 /// pressure, L2 serves the compressed block in ~0.2ms of local CPU instead of a 10-150ms remote
 /// Range request, multiplying effective RAM cache capacity 2-10x within the same memory budget.
+/// A complete single strip obtained during header discovery can also be admitted to avoid a second read.
 pub struct RawBlockCache {
     map: SyncMap<BlockKey, RawEntry>,
     budget: ByteBudget,
@@ -892,15 +893,24 @@ impl RawBlockCache {
 
     /// Store raw compressed block bytes if compression ratio is >= 2x and size fits within budget.
     pub fn put(&self, key: BlockKey, bytes: Bytes, decoded_bytes: usize) {
-        let max = self.budget.max_bytes();
-        if max == 0 || bytes.is_empty() {
-            return;
-        }
         let len = bytes.len();
-        // Only cache genuinely compressed blocks (>= 2x savings vs decoded slab) and cap single entry.
-        if len.saturating_mul(2) > decoded_bytes || (len as u64) > (max / 4).max(1) {
+        if len.saturating_mul(2) <= decoded_bytes {
+            self.put_if_fits(key, len, || bytes);
+        }
+    }
+
+    /// Retain a strip obtained while opening its COG to avoid fetching it again.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) fn put_prefetched_strip(&self, key: BlockKey, bytes: &[u8]) {
+        self.put_if_fits(key, bytes.len(), || Bytes::copy_from_slice(bytes));
+    }
+
+    fn put_if_fits(&self, key: BlockKey, len: usize, bytes: impl FnOnce() -> Bytes) {
+        let max = self.budget.max_bytes();
+        if max == 0 || len == 0 || (len as u64) > (max / 4).max(1) {
             return;
         }
+        let bytes = bytes();
         let new_bytes = len as u64;
         let mut now_bytes = self.budget.add(new_bytes);
         let entry = RawEntry {

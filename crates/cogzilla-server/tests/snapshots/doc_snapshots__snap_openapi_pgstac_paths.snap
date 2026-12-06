@@ -19,6 +19,7 @@ expression: digest
     "{\"description\":\"Explicit output height\",\"in\":\"query\",\"name\":\"height\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Explicit output width\",\"in\":\"query\",\"name\":\"width\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Filter or target CRS\",\"in\":\"query\",\"name\":\"crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Fixed sample dtype for numeric NPY or GeoTIFF tiles, for example float64. Defaults to the registered search declaration or per-tile inference.\",\"in\":\"query\",\"name\":\"output_dtype\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Histogram bin count or comma-separated edges\",\"in\":\"query\",\"name\":\"histogram_bins\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Include alpha/validity mask in output (default true; accepts true/false, 1/0, yes/no, on/off, t/f, y/n)\",\"example\":false,\"explode\":true,\"in\":\"query\",\"name\":\"return_mask\",\"required\":false,\"schema\":{\"default\":true,\"type\":\"boolean\"},\"style\":\"form\"}",
     "{\"description\":\"JSON-encoded STAC API query extension filter\",\"in\":\"query\",\"name\":\"query\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
@@ -322,7 +323,7 @@ expression: digest
       ]
     },
     "GET /collections/{collection_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
-      "parameters": "{collection_id}* {tileMatrixSetId}* {z}* {x}* {y}* assets* format tilesize ids bbox datetime query sortby filter filter-lang scan_limit items_limit time_limit exitwhenfull skipcovered expression asset_as_band nodata unscale resampling reproject pixel_selection buffer padding algorithm algorithm_params colormap_name colormap rescale color_formula return_mask",
+      "parameters": "{collection_id}* {tileMatrixSetId}* {z}* {x}* {y}* assets* format tilesize ids bbox datetime query sortby filter filter-lang scan_limit items_limit time_limit exitwhenfull skipcovered expression asset_as_band nodata unscale resampling reproject pixel_selection buffer padding algorithm algorithm_params colormap_name colormap rescale color_formula return_mask output_dtype",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render pgSTAC collection mosaic tile, format from the pixels",
       "tags": [
@@ -330,7 +331,7 @@ expression: digest
       ]
     },
     "GET /collections/{collection_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
-      "parameters": "{collection_id}* {tileMatrixSetId}* {z}* {x}* {y}* {format}* assets* tilesize ids bbox datetime query sortby filter filter-lang scan_limit items_limit time_limit exitwhenfull skipcovered expression asset_as_band nodata unscale resampling reproject pixel_selection buffer padding algorithm algorithm_params colormap_name colormap rescale color_formula return_mask",
+      "parameters": "{collection_id}* {tileMatrixSetId}* {z}* {x}* {y}* {format}* assets* tilesize ids bbox datetime query sortby filter filter-lang scan_limit items_limit time_limit exitwhenfull skipcovered expression asset_as_band nodata unscale resampling reproject pixel_selection buffer padding algorithm algorithm_params colormap_name colormap rescale color_formula return_mask output_dtype",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render pgSTAC collection mosaic tile",
       "tags": [
@@ -450,7 +451,7 @@ expression: digest
       ]
     },
     "GET /searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
-      "parameters": "{search_id}* {tileMatrixSetId}* {z}* {x}* {y}* assets* format tilesize scan_limit items_limit time_limit exitwhenfull skipcovered expression asset_as_band nodata unscale resampling reproject pixel_selection buffer padding algorithm algorithm_params colormap_name colormap rescale color_formula return_mask",
+      "parameters": "{search_id}* {tileMatrixSetId}* {z}* {x}* {y}* assets* format tilesize scan_limit items_limit time_limit exitwhenfull skipcovered expression asset_as_band nodata unscale resampling reproject pixel_selection buffer padding algorithm algorithm_params colormap_name colormap rescale color_formula return_mask output_dtype",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render pgSTAC search mosaic tile, format from the pixels",
       "tags": [
@@ -458,7 +459,7 @@ expression: digest
       ]
     },
     "GET /searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
-      "parameters": "{search_id}* {tileMatrixSetId}* {z}* {x}* {y}* {format}* assets* tilesize scan_limit items_limit time_limit exitwhenfull skipcovered expression asset_as_band nodata unscale resampling reproject pixel_selection buffer padding algorithm algorithm_params colormap_name colormap rescale color_formula return_mask",
+      "parameters": "{search_id}* {tileMatrixSetId}* {z}* {x}* {y}* {format}* assets* tilesize scan_limit items_limit time_limit exitwhenfull skipcovered expression asset_as_band nodata unscale resampling reproject pixel_selection buffer padding algorithm algorithm_params colormap_name colormap rescale color_formula return_mask output_dtype",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render pgSTAC search mosaic tile",
       "tags": [
@@ -639,7 +640,7 @@ expression: digest
         "content": {
           "application/json": {
             "schema": {
-              "description": "STAC API search (collections, ids, bbox, intersects, datetime, query, filter, filter-lang, sortby) with an optional metadata object",
+              "description": "STAC API search with optional metadata. Set metadata.cogzilla.output_dtype to declare the dtype of numeric mosaic tiles.",
               "type": "object"
             }
           }

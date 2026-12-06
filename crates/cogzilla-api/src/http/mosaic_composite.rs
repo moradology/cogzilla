@@ -29,11 +29,13 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     scenes: &[Vec<String>],
     target: &MosaicCompositeTarget<'_>,
     pq: &ParsedQuery,
+    output_dtype: Option<cogzilla_tiler::deps::raster::SampleType>,
 ) -> Result<(Bytes, Vec<String>, Vec<String>), EngineError> {
     let MosaicCompositeTarget { bbox, dst_crs, out_w, out_h, poly_mask, fmt, ct, epsg } = *target;
     let eff_pq = prepare_mosaic_pq(pq)?;
     let (pq, cf) = (&eff_pq, eff_pq.parse_color_formula()?);
     let opts = MosaicBboxCompositeOpts {
+        output_dtype,
         pixel_selection: pq.pixel_selection, nodata: pq.nodata, unscale: pq.unscale,
         return_mask: pq.return_mask, bidx_empty: pq.bidx.is_empty(), has_expr: pq.expr_raw.is_some(),
         has_algorithm: pq.algorithm.is_some(), has_custom_colormap: pq.custom_colormap_json.is_some(),
@@ -46,7 +48,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
         |db, st| build_style_for_output(pq, db, st, fmt, ct),
         |cog, bands, st| {
             let _ = primary_nodata.set(resolve_geotiff_nodata(pq, Some(cog)));
-            render_output_format(fmt, ct, pq, Some(cog), bands, st, true)
+            if fmt == OutputFormat::NpyF64 { fmt } else { render_output_format(fmt, ct, pq, Some(cog), bands, st, true) }
         },
         |bands, cogs| apply_unscale_cogs(bands, cogs, None),
         |cog, bands| resolve_custom_lut(pq, cog, bands),

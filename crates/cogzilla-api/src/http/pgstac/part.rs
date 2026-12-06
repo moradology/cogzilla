@@ -26,7 +26,7 @@ use serde_json::Value;
 use std::sync::Arc;
 pub(super) async fn run_crs_mosaic(
     engine: &TileEngine, params: &CrsMosaicParams<'_>, pq: &ParsedQuery,
-    selection: Option<Selection>, expr_override: Option<&str>,
+    selection: Option<Selection>, expr_override: Option<&str>, output_dtype: Option<SampleType>,
 ) -> Result<(Bytes, &'static str), EngineError> {
     let cb = CrsMosaicCallbacks {
         build_bands: |cog: &cogzilla_tiler::deps::io::OpenedCog, n_cogs: usize| {
@@ -44,11 +44,11 @@ pub(super) async fn run_crs_mosaic(
             }
         },
         paint_selected: |bands: &BandRequest, sel: &Selected, pixels: usize| Paint::of(&RenderStyle::from(bands)).map(|p| p.rgba(sel, pixels)),
-        resolve_raw_st: |raw_reads: &[SampleType]| match selection {
+        resolve_raw_st: |raw_reads: &[SampleType]| output_dtype.unwrap_or_else(|| match selection {
             Some(Selection::Count) => SampleType::Uint8,
             Some(s) if s.is_dispersion() => SampleType::Float64,
             _ => ArrayRule::of(pq).and_then(|r| r.kind(raw_reads, expr_override)).unwrap_or(SampleType::Float32),
-        },
+        }),
     };
     render_crs_bbox_mosaic(&engine.tiler, params, cb).await
 }
@@ -66,11 +66,12 @@ pub(super) struct PartImageSpec<'a> {
 pub(super) async fn part_image(
     ctx: &Ctx<'_>, pg: &PgStac, spec: &PartImageSpec<'_>, pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Resp {
-    part_image_of(ctx, pg, spec, pq, pairs).await
+    part_image_of(ctx, pg, spec, pq, pairs, None).await
 }
 
 pub(super) async fn part_image_of(
     ctx: &Ctx<'_>, pg: &PgStac, spec: &PartImageSpec<'_>, mut pq: ParsedQuery, pairs: &[(String, String)],
+    output_dtype: Option<SampleType>,
 ) -> Resp {
     let PartImageSpec { source, geometry, searched, bbox, mask, size, ext } = *spec;
     let res: Result<Resp, Resp> = async {
@@ -150,7 +151,9 @@ pub(super) async fn part_image_of(
                     asked: format.map(|(f, ct)| (f, if explicit.as_deref() == Some("jpg") { "image/jpg" } else { ct })),
                     jpeg_quality: pq.jpeg_quality, return_mask: pq.return_mask,
                 };
-                return job.picture(&engine.tiler, &scenes, w as usize, h as usize, &look, resolve_planes_kind(&job)).await;
+                return job.picture(&engine.tiler, &scenes, w as usize, h as usize, &look, |widest, math| {
+                    output_dtype.unwrap_or_else(|| resolve_planes_kind(&job)(widest, math))
+                }).await;
             }
             let params = CrsMosaicParams {
                 scenes: &scenes, bbox, dst_crs: &drawn_crs, dst_epsg: drawn_epsg, fixed_dims: None, size, mask,
@@ -162,7 +165,7 @@ pub(super) async fn part_image_of(
                 explicit_jpg: explicit.as_deref() == Some("jpg"), jpeg_quality: pq.jpeg_quality,
                 return_mask: pq.return_mask, geotiff_opts: pq.geotiff_write_options(), tiff_raw_values: false,
             };
-            run_crs_mosaic(engine, &params, &pq, query.selection, expression.as_deref()).await
+            run_crs_mosaic(engine, &params, &pq, query.selection, expression.as_deref(), output_dtype).await
         }.await.map_err(|e| engine_error(&e))?;
 
         let (body, content_type) = as_geotiff(made, tiff, bbox, drawn_epsg, pq.return_mask, pq.geotiff_write_options());

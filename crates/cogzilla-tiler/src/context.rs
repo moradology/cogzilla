@@ -802,9 +802,13 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// [`OpenedCog`] metadata in `cog_cache` for generic stores (`MemoryByteStore`,
     /// `FetchByteStore`).
     pub async fn open_cog(&self, uri: &str) -> Result<Arc<OpenedCog>, TilerError> {
+        Ok(self.open_cog_io(uri).await?)
+    }
+
+    pub(crate) async fn open_cog_io(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
         if self.store.caches_opened_cogs() {
             let id = cogzilla_io::next_dataset_id();
-            return Ok(self.store.open_cog(uri, id).await?);
+            return self.store.open_cog(uri, id).await;
         }
         if let Some(hit) = self.cog_cache.get(uri) {
             return Ok(hit);

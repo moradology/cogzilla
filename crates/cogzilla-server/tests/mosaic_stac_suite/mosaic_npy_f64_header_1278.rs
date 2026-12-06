@@ -379,3 +379,49 @@ async fn mosaic_npy_with_nodata_preserves_header_bands_and_f64_precision_for_wid
         }
     }
 }
+
+#[tokio::test]
+async fn mosaic_tile_precision_scan_and_renderer_admit_the_same_scenes() {
+    let dir = TempDir::new("mosaic_tile_admission_1804");
+    let tile = TileCoord { z: 9, x: 270, y: 173 };
+    let (west, south, east, north) = tile_bounds_3857(tile);
+    let builder = GeoTiffBuilder::new(16, 16).epsg(3857).bounds([west, south, east, north]);
+    let narrow = builder.clone().build_typed_f64_fn(SampleType::Uint8, 1, |_, _, _| 1.0);
+    let wide = builder.build_typed_f64_fn(SampleType::Int32, 1, |_, _, _| 16_777_217.0);
+    let mut urls: Vec<_> = (0..64)
+        .map(|i| {
+            let path = dir.join(format!("{i}.tif"));
+            fs::write(&path, &narrow).unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let wide_path = dir.join("wide.tif");
+    fs::write(&wide_path, wide).unwrap();
+    urls.push(wide_path.to_string_lossy().into_owned());
+
+    let engine = test_engine();
+    for (position, expected) in [(65, 1.0), (64, 16_777_217.0)] {
+        let mut doc = single_scene_mosaicjson_doc(tile, &wide_path);
+        doc["tiles"][quadkey(tile)] = json!(urls);
+        let json_path = dir.join(format!("mosaic-{position}.json"));
+        fs::write(&json_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+        let response = get(
+            &engine,
+            &format!(
+                "/mosaicjson/tiles/WebMercatorQuad/{}/{}/{}.npy?url={}&pixel_selection=highest&return_mask=false&tilesize=64",
+                tile.z, tile.x, tile.y, json_path.display(),
+            ),
+        )
+        .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", String::from_utf8_lossy(&response.body));
+        let npy = parse_npy(&response.body);
+        let sample = match npy.descr.as_str() {
+            "|u1" => f64::from(npy.body[0]),
+            "<i4" => read_elem_as_f64(&npy.descr, &npy.body[..4]),
+            descr => panic!("unexpected mosaic dtype {descr}"),
+        };
+        assert_eq!(sample, expected, "wide scene at position {position}");
+        urls.swap(63, 64);
+    }
+}
