@@ -1433,44 +1433,8 @@ impl CrsModel {
 
         // Intersect the box edges and the two symmetry axes with the source footprint.
         // A full disk can have no valid edge samples; a narrow strip can miss every knot.
-        let bounds = [x0, y0, x1, y1];
         let project = |x, y| self.transform_point(dst, x, y);
-        match self.unshifted() {
-            Self::Geostationary(g) => sample_lobe_sections(
-                &mut acc, bounds, (g.false_easting, g.false_northing),
-                |dy| g.limb_half_span(dy, g.ab2, 1.0),
-                |dx| g.limb_half_span(dx, 1.0, g.ab2),
-                project,
-            ),
-            Self::Sinusoidal(s) => {
-                let r = s.a * std::f64::consts::PI / s.unit;
-                sample_lobe_sections(
-                    &mut acc, bounds, (s.false_easting, s.false_northing),
-                    |dy| {
-                        let (_, lat) = s.inverse(s.false_easting, s.false_northing + dy);
-                        r * lat.cos() / (1.0 - s.e2 * lat.sin().powi(2)).sqrt()
-                    },
-                    |dx| {
-                        // Solve x²/r² = cos²(phi)/(1-e² sin²(phi)) on the cut.
-                        let q = (dx / r).powi(2);
-                        let lat = ((1.0 - q) / (1.0 - s.e2 * q)).sqrt().asin();
-                        s.forward(s.lon0, lat).1 - s.false_northing
-                    },
-                    project,
-                );
-            }
-            Self::Mollweide(m) => {
-                let ry = m.a * std::f64::consts::SQRT_2 / m.unit;
-                let rx = 2.0 * ry;
-                sample_lobe_sections(
-                    &mut acc, bounds, (m.false_easting, m.false_northing),
-                    |dy| rx * (1.0 - (dy / ry).powi(2)).sqrt(),
-                    |dx| ry * (1.0 - (dx / rx).powi(2)).sqrt(),
-                    project,
-                );
-            }
-            _ => {}
-        }
+        self.sample_lobe_bounds(&mut acc, [x0, y0, x1, y1], project);
 
         // Polar parallels are circular arcs with extrema a quarter turn apart.
         if self.is_geographic() && let Self::PolarStereographic(ps) = dst.unshifted() {
@@ -1750,62 +1714,13 @@ impl CrsModel {
 
         let mut acc = walk_edge_bounds(w, h, steps, 180.0, sample_pt);
 
-        // Full-disk Geostationary rasters have all 4 corners in deep space and borders tangent
-        // to the limb; sample along the inscribed horizon limb and sub-satellite crosshairs.
-        if let Self::Geostationary(geos) = self.unshifted()
-            && let Some(crs_to_pixel) = pixel_to_crs.invert()
-        {
-            let max_r = geos.max_limb_angle_rad() * 1.05;
-            let scale = geos.h / geos.unit;
-            acc.walk_polyline(
-                (0..=72).filter_map(|i| {
-                    let ang = (i as f64) * std::f64::consts::TAU / 72.0;
-                    let (sin_a, cos_a) = ang.sin_cos();
-                    let mut lo = 0.0_f64;
-                    let mut hi = max_r;
-                    for _ in 0..24 {
-                        let mid = 0.5 * (lo + hi);
-                        let sx = geos.false_easting + mid * cos_a * scale;
-                        let sy = geos.false_northing + mid * sin_a * scale;
-                        let (lon, _) = geos.inverse(sx, sy);
-                        if lon.is_finite() {
-                            lo = mid;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    let r = lo * (1.0 - 1e-4);
-                    let sx = geos.false_easting + r * cos_a * scale;
-                    let sy = geos.false_northing + r * sin_a * scale;
-                    let (col, row) = crs_to_pixel.forward(sx, sy);
-                    (col >= 0.0 && col <= w && row >= 0.0 && row <= h).then_some((col, row))
-                }),
-                sample_pt,
-            );
-
-            let r_lim = geos.max_limb_angle_rad();
-            acc.walk_polyline(
-                (0..=64).filter_map(|i| {
-                    let t = -r_lim + (2.0 * r_lim) * (i as f64 / 64.0);
-                    let (col, row) = crs_to_pixel
-                        .forward(geos.false_easting + t * scale, geos.false_northing);
-                    (col >= 0.0 && col <= w && row >= 0.0 && row <= h).then_some((col, row))
-                }),
-                sample_pt,
-            );
-            acc.walk_polyline(
-                (0..=64).filter_map(|i| {
-                    let t = -r_lim + (2.0 * r_lim) * (i as f64 / 64.0);
-                    let (col, row) = crs_to_pixel
-                        .forward(geos.false_easting, geos.false_northing + t * scale);
-                    (col >= 0.0 && col <= w && row >= 0.0 && row <= h).then_some((col, row))
-                }),
-                sample_pt,
-            );
-        }
-
-        if let Self::Mollweide(m) = self.unshifted()
-            && let Some(crs_to_pixel) = pixel_to_crs.invert()
+        // For rotated/sheared lobe-bounded projections (Geostationary, Sinusoidal, Mollweide),
+        // intersect the 4-corner CRS bbox and symmetry axes with the projection footprint and
+        // filter samples back to the raster rectangle.
+        if matches!(
+            self.unshifted(),
+            Self::Geostationary(_) | Self::Sinusoidal(_) | Self::Mollweide(_)
+        ) && let Some(crs_to_pixel) = pixel_to_crs.invert()
         {
             let corners = [
                 pixel_to_crs.forward(0.0, 0.0),
@@ -1817,52 +1732,11 @@ impl CrsModel {
             let bx1 = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
             let by0 = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
             let by1 = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
-            let x_c = m.false_easting;
-            let y_c = m.false_northing;
-            let y_half = m.a * std::f64::consts::SQRT_2 / m.unit;
-            let x_eq_max = 2.0 * y_half;
-            let cy0 = by0.max(y_c - y_half);
-            let cy1 = by1.min(y_c + y_half);
-            let mut push_crs_if_in_raster = |sx: f64, sy: f64| {
+            self.sample_lobe_bounds(&mut acc, [bx0, by0, bx1, by1], |sx, sy| {
                 let (col, row) = crs_to_pixel.forward(sx, sy);
-                if col >= -1e-6 && col <= w + 1e-6 && row >= -1e-6 && row <= h + 1e-6 {
-                    let (lon, lat) = self.to_lonlat_deg(sx, sy);
-                    if lon.is_finite() && lat.is_finite() {
-                        acc.push_point(Some((lon, lat)));
-                    }
-                }
-            };
-            if cy0 <= cy1 {
-                for y in [cy0, cy1, y_c] {
-                    if y < cy0 || y > cy1 {
-                        continue;
-                    }
-                    let sin_t = ((y - y_c) / y_half).clamp(-1.0, 1.0);
-                    let cos_t = (1.0 - sin_t * sin_t).max(0.0).sqrt();
-                    let x_half = x_eq_max * cos_t;
-                    let lx = bx0.max(x_c - x_half);
-                    let rx = bx1.min(x_c + x_half);
-                    if lx <= rx {
-                        push_crs_if_in_raster(lx, y);
-                        push_crs_if_in_raster(rx, y);
-                        if lx <= x_c && x_c <= rx {
-                            push_crs_if_in_raster(x_c, y);
-                        }
-                    }
-                }
-                for x_edge in [bx0, bx1] {
-                    let dx = (x_edge - x_c).abs();
-                    if dx <= x_eq_max {
-                        let cos_t = (dx / x_eq_max).clamp(0.0, 1.0);
-                        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-                        for y_int in [y_c - y_half * sin_t, y_c + y_half * sin_t] {
-                            if y_int >= by0 && y_int <= by1 {
-                                push_crs_if_in_raster(x_edge, y_int);
-                            }
-                        }
-                    }
-                }
-            }
+                (col >= -1e-6 && col <= w + 1e-6 && row >= -1e-6 && row <= h + 1e-6)
+                    .then(|| self.to_lonlat_deg(sx, sy))
+            });
         }
 
         if acc.crosses_seam {
@@ -2374,6 +2248,58 @@ impl EpsgDef {
 }
 
 /// Clip horizontal and vertical sections of a symmetric projection footprint to the box.
+impl CrsModel {
+    fn sample_lobe_bounds(
+        &self,
+        acc: &mut EdgeBoundsAcc,
+        bounds: [f64; 4],
+        project: impl Fn(f64, f64) -> Option<(f64, f64)>,
+    ) {
+        match self.unshifted() {
+            Self::Geostationary(g) => sample_lobe_sections(
+                acc,
+                bounds,
+                (g.false_easting, g.false_northing),
+                |dy| g.limb_half_span(dy, g.ab2, 1.0),
+                |dx| g.limb_half_span(dx, 1.0, g.ab2),
+                project,
+            ),
+            Self::Sinusoidal(s) => {
+                let r = s.a * std::f64::consts::PI / s.unit;
+                sample_lobe_sections(
+                    acc,
+                    bounds,
+                    (s.false_easting, s.false_northing),
+                    |dy| {
+                        let (_, lat) = s.inverse(s.false_easting, s.false_northing + dy);
+                        r * lat.cos() / (1.0 - s.e2 * lat.sin().powi(2)).sqrt()
+                    },
+                    |dx| {
+                        // Solve x²/r² = cos²(phi)/(1-e² sin²(phi)) on the cut.
+                        let q = (dx / r).powi(2);
+                        let lat = ((1.0 - q) / (1.0 - s.e2 * q)).sqrt().asin();
+                        s.forward(s.lon0, lat).1 - s.false_northing
+                    },
+                    project,
+                );
+            }
+            Self::Mollweide(m) => {
+                let ry = m.a * std::f64::consts::SQRT_2 / m.unit;
+                let rx = 2.0 * ry;
+                sample_lobe_sections(
+                    acc,
+                    bounds,
+                    (m.false_easting, m.false_northing),
+                    |dy| rx * (1.0 - (dy / ry).powi(2)).sqrt(),
+                    |dx| ry * (1.0 - (dx / rx).powi(2)).sqrt(),
+                    project,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
 fn sample_lobe_sections(
     acc: &mut EdgeBoundsAcc,
     [x0, y0, x1, y1]: [f64; 4],
