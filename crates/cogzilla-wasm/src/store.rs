@@ -9,6 +9,10 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::future::Future;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use crate::engine::FreshnessClock;
 
 use bytes::Bytes;
 #[cfg(target_arch = "wasm32")]
@@ -240,12 +244,44 @@ enum ReloadPolicy {
     #[default]
     Normal,
     AlwaysReload,
+    ReloadEvictedCog,
     IgnorePrefixReload,
 }
 
 enum ReloadTrigger {
     Always,
     PrefixOnce(ReloadTicket),
+}
+
+struct CogFreshness {
+    checked: FreshnessClock,
+    max_age: Duration,
+    total_size: Option<u64>,
+    current: Option<bool>,
+}
+
+struct CogEntry {
+    handle: Weak<cogzilla_tiler::OpenedCog>,
+    freshness: Arc<futures_util::lock::Mutex<CogFreshness>>,
+}
+
+fn response_max_age(header: Option<&str>) -> Duration {
+    let mut limit = Duration::MAX;
+    for directive in header.unwrap_or_default().split(',') {
+        let (name, value) = directive
+            .trim()
+            .split_once('=')
+            .unwrap_or((directive.trim(), ""));
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("no-cache") {
+            return Duration::ZERO;
+        }
+        if name.eq_ignore_ascii_case("max-age") {
+            let seconds = value.trim().trim_matches('"').parse().unwrap_or(0);
+            limit = limit.min(Duration::from_secs(seconds));
+        }
+    }
+    limit
 }
 
 /// Browser/host byte store with `local://` overlay, per-prefix reload-once tracking,
@@ -257,6 +293,8 @@ enum ReloadTrigger {
 #[derive(Clone, Default)]
 pub struct WasmByteStore {
     backend: imp::Backend,
+    cog_entries: SharedCell<FxHashMap<u64, CogEntry>>,
+    cog_ttl: SharedCell<Option<Duration>>,
     local: SharedCell<FxHashMap<String, Bytes>>,
     telemetry: SharedCell<StoreTelemetrySnapshot>,
     reload_policy: ReloadPolicy,
@@ -274,10 +312,8 @@ impl WasmByteStore {
     pub fn with_cache_reload(&self) -> Self {
         Self {
             backend: self.backend.with_cache_reload(),
-            local: self.local.clone(),
-            telemetry: self.telemetry.clone(),
             reload_policy: ReloadPolicy::AlwaysReload,
-            reload_prefixes: self.reload_prefixes.clone(),
+            ..self.clone()
         }
     }
 
@@ -303,7 +339,9 @@ impl WasmByteStore {
 
     fn reload_trigger(&self, uri: &str, reval_key: &str) -> Option<ReloadTrigger> {
         match self.reload_policy {
-            ReloadPolicy::AlwaysReload => Some(ReloadTrigger::Always),
+            ReloadPolicy::AlwaysReload | ReloadPolicy::ReloadEvictedCog => {
+                Some(ReloadTrigger::Always)
+            }
             ReloadPolicy::IgnorePrefixReload => None,
             ReloadPolicy::Normal => self
                 .reload_prefixes
@@ -315,6 +353,17 @@ impl WasmByteStore {
     fn mark_revalidated(&self, reval_key: &str, ticket: &ReloadTicket) {
         self.reload_prefixes
             .write(|p| p.mark_revalidated(reval_key, ticket));
+    }
+
+    /// Set the maximum time a warm COG can be reused without probing its source.
+    pub fn set_cog_latest_ttl(&self, ttl: Duration) {
+        self.cog_ttl.write(|value| *value = Some(ttl));
+    }
+
+    /// Maximum reuse interval for cacheable COGs (60 seconds by default).
+    pub fn cog_latest_ttl(&self) -> Duration {
+        self.cog_ttl
+            .read(|value| value.unwrap_or(Duration::from_secs(60)))
     }
 
     pub fn coalescer_config(&self) -> CoalescerConfig {
@@ -470,7 +519,7 @@ mod imp {
 
     #[derive(Clone, Default)]
     pub(super) struct Backend {
-        inner: FetchByteStore,
+        pub(super) inner: FetchByteStore,
         local_blobs: Rc<RefCell<FxHashMap<String, web_sys::Blob>>>,
         in_flight: Rc<RefCell<InFlight>>,
         coalescer: WasmRangeCoalescer,
@@ -565,7 +614,7 @@ mod imp {
             self.backend.local_blobs.borrow_mut().insert(key, blob);
         }
 
-        fn lookup_local_blob(&self, uri: &str) -> Option<web_sys::Blob> {
+        pub(super) fn lookup_local_blob(&self, uri: &str) -> Option<web_sys::Blob> {
             self.backend.local_blobs.borrow().get(uri).cloned()
         }
 
@@ -584,7 +633,9 @@ mod imp {
                 ReloadTrigger::Always => self.backend.inner.clone(),
                 ReloadTrigger::PrefixOnce(_) => self.backend.inner.with_cache_reload(),
             };
-            self.invalidate_uri(uri);
+            if self.reload_policy != ReloadPolicy::ReloadEvictedCog {
+                self.invalidate_uri(uri);
+            }
             self.telemetry.write(|t| t.cache_misses += 1);
             let val = fetch(reload_inner).await?;
             let (n, should_reval) = bytes_and_reval(&val);
@@ -1133,9 +1184,11 @@ mod imp {
 
     #[derive(Clone, Default)]
     pub(super) struct Backend {
-        inner: MemoryByteStore,
+        pub(super) inner: MemoryByteStore,
         coalescer_config: SharedCell<CoalescerConfig>,
-        reload_uris: SharedCell<Vec<String>>,
+        #[cfg(test)]
+        pub(super) response_headers: SharedCell<FxHashMap<String, (String, bool)>>,
+        pub(super) reload_uris: SharedCell<Vec<String>>,
     }
 
     impl Backend {
@@ -1172,6 +1225,18 @@ mod imp {
         /// URIs fetched through a `with_cache_reload()` handle (host test helper).
         pub fn reload_uris(&self) -> Vec<String> {
             self.backend.reload_uris.read(Clone::clone)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn set_remote_headers(
+            &self,
+            uri: &str,
+            cache_control: &str,
+            expose_validator: bool,
+        ) {
+            self.backend.response_headers.write(|headers| {
+                headers.insert(uri.into(), (cache_control.into(), expose_validator));
+            });
         }
 
         /// Clear recorded `reload_uris` (host test helper).
@@ -1312,7 +1377,139 @@ mod imp {
     }
 }
 
-impl CogBlockStore for WasmByteStore {}
+fn is_http_uri(uri: &str) -> bool {
+    uri.starts_with("https://") || uri.starts_with("http://")
+}
+
+impl WasmByteStore {
+    async fn cog_header(
+        &self,
+        uri: &str,
+        len: u64,
+    ) -> Result<(RangeResponse, Option<String>), IoError> {
+        #[cfg(target_arch = "wasm32")]
+        return self
+            .backend
+            .inner
+            .get_range_with_cache_control(uri, len)
+            .await;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if matches!(self.reload_policy, ReloadPolicy::AlwaysReload | ReloadPolicy::ReloadEvictedCog) {
+                self.backend.reload_uris.write(|uris| uris.push(uri.to_owned()));
+            }
+            let response = self.backend.inner.get_range(uri, 0, len).await?;
+            #[cfg(test)]
+            if let Some((header, expose)) =
+                self.backend.response_headers.read(|h| h.get(uri).cloned())
+            {
+                let mut response = response;
+                if !expose {
+                    response.etag = None;
+                    response.last_modified = None;
+                }
+                return Ok((response, Some(header)));
+            }
+            Ok((response, None))
+        }
+    }
+}
+
+impl CogBlockStore for WasmByteStore {
+    async fn cached_cog_is_current(
+        &self,
+        cog: &cogzilla_tiler::OpenedCog,
+    ) -> Result<bool, IoError> {
+        let Some(entry) = self
+            .cog_entries
+            .read(|entries| entries.get(&cog.id).map(|e| e.freshness.clone()))
+        else {
+            return Ok(true);
+        };
+        let mut record = if let Some(record) = entry.try_lock() {
+            record
+        } else {
+            // Concurrent callers share the probe even when the response forbids reuse.
+            let record = entry.lock().await;
+            if let Some(current) = record.current {
+                return Ok(current);
+            }
+            record
+        };
+        if record.current == Some(false) {
+            return Ok(false);
+        }
+        if record.checked.elapsed() < self.cog_latest_ttl().min(record.max_age) {
+            return Ok(true);
+        }
+        record.current = None;
+        let (probe, policy) = self.with_cache_reload().cog_header(&cog.uri, 1).await?;
+        self.telemetry
+            .write(|t| t.remote_bytes_fetched += probe.bytes.len() as u64);
+        let current = cogzilla_tiler::RemoteValidator::from_response(&probe) == cog.validator
+            && record
+                .total_size
+                .zip(probe.total_size)
+                .is_none_or(|(old, new)| old == new);
+        record.total_size = probe.total_size.or(record.total_size);
+        record.checked = FreshnessClock::now();
+        record.max_age = response_max_age(policy.as_deref());
+        record.current = Some(current);
+        Ok(current)
+    }
+
+    async fn reopen_stale_cog(
+        &self,
+        uri: &str,
+        id: u64,
+    ) -> Result<Arc<cogzilla_tiler::OpenedCog>, IoError> {
+        self.invalidate_uri(uri);
+        let mut store = self.with_cache_reload();
+        store.reload_policy = ReloadPolicy::ReloadEvictedCog;
+        store.open_cog(uri, id).await
+    }
+
+    async fn open_cog(
+        &self,
+        uri: &str,
+        id: u64,
+    ) -> Result<Arc<cogzilla_tiler::OpenedCog>, IoError> {
+        let remote = is_http_uri(uri) && self.lookup_local(uri).is_none();
+        #[cfg(target_arch = "wasm32")]
+        let remote = remote && self.lookup_local_blob(uri).is_none();
+        if !remote {
+            return Ok(Arc::new(
+                cogzilla_tiler::open_cog_with_store(self, uri, id).await?,
+            ));
+        }
+        let (header, policy) = self
+            .cog_header(uri, cogzilla_tiler::INITIAL_HEADER_FETCH_BYTES)
+            .await?;
+        self.telemetry.write(|t| {
+            t.cache_misses += 1;
+            t.remote_bytes_fetched += header.bytes.len() as u64;
+        });
+        let total_size = header.total_size;
+        let cog = Arc::new(cogzilla_tiler::open_cog_from_header(self, uri, id, header).await?);
+        self.cog_entries.write(|entries| {
+            entries.retain(|_, e| e.handle.strong_count() > 0);
+            entries.insert(
+                id,
+                CogEntry {
+                    handle: Arc::downgrade(&cog),
+                    freshness: Arc::new(futures_util::lock::Mutex::new(CogFreshness {
+                        checked: FreshnessClock::now(),
+                        max_age: response_max_age(policy.as_deref()),
+                        total_size,
+                        current: None,
+                    })),
+                },
+            );
+        });
+        Ok(cog)
+    }
+}
 impl ZarrByteStore for WasmByteStore {}
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

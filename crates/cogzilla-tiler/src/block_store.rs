@@ -135,6 +135,23 @@ pub trait CogBlockStore: ByteStore {
         false
     }
 
+    /// Check whether a handle retained by the context can still serve this request.
+    fn cached_cog_is_current(
+        &self,
+        _cog: &OpenedCog,
+    ) -> impl Future<Output = Result<bool, IoError>> + MaybeSend {
+        std::future::ready(Ok(true))
+    }
+
+    /// Reopen a source after its stale handle was evicted.
+    fn reopen_stale_cog(
+        &self,
+        uri: &str,
+        id: u64,
+    ) -> impl Future<Output = Result<Arc<OpenedCog>, IoError>> + MaybeSend {
+        self.open_cog(uri, id)
+    }
+
     fn open_cog(
         &self,
         uri: &str,
@@ -349,6 +366,22 @@ pub trait CogBlockStore: ByteStore {
 impl<T: CogBlockStore> CogBlockStore for Arc<T> {
     fn caches_opened_cogs(&self) -> bool {
         (**self).caches_opened_cogs()
+    }
+
+    fn cached_cog_is_current(
+        &self,
+        cog: &OpenedCog,
+    ) -> impl Future<Output = Result<bool, IoError>> + MaybeSend {
+        (**self).cached_cog_is_current(cog)
+    }
+
+    /// Reopen a source after its stale handle was evicted.
+    fn reopen_stale_cog(
+        &self,
+        uri: &str,
+        id: u64,
+    ) -> impl Future<Output = Result<Arc<OpenedCog>, IoError>> + MaybeSend {
+        (**self).reopen_stale_cog(uri, id)
     }
 
     fn open_cog(

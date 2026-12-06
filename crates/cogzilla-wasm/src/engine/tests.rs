@@ -691,3 +691,105 @@ fn zarr_unscale_transforms_default_rescale_including_negative_scale() {
         (0.0, 1.0)
     );
 }
+
+fn remote_cog_fixture(size: u32, value: u8) -> Bytes {
+    use crate::export::{EncodeCogSpec, encode_cog_buffer};
+    let spec = EncodeCogSpec {
+        width: size,
+        height: size,
+        bands: 1,
+        dtype: "uint8".into(),
+        epsg: 3857,
+        bounds: Some([-20037508.34, -20037508.34, 20037508.34, 20037508.34]),
+        affine: None,
+        nodata: None,
+        max_pixels: None,
+        write: Default::default(),
+    };
+    encode_cog_buffer(&vec![value; (size * size) as usize], None, &spec).unwrap()
+}
+
+#[tokio::test]
+async fn fully_warm_remote_cog_revalidates_metadata_and_pixels() {
+    let url = "https://example.test/live.tif";
+    let store = WasmByteStore::new();
+    let engine = WasmEngine::new(store.clone());
+    let opts = RenderOptions {
+        rescale: Some([0., 255.]),
+        ..Default::default()
+    };
+    let tile = || engine.render_tile_rgba(url, 0, 0, 0, &opts);
+
+    store.set_remote_headers(url, "no-store", true);
+    // MemoryByteStore has no HTTP cache and issues a new strong ETag per insertion.
+    store.insert_remote(url, remote_cog_fixture(1024, 17));
+    assert_eq!(engine.open_cog(url).await.unwrap().width, 1024);
+    let warm = tile().await.unwrap();
+    assert_eq!(&warm[..4], &[17, 17, 17, 255]);
+    let before = engine.cache_stats();
+    assert_eq!(tile().await.unwrap(), warm);
+    let after = engine.cache_stats();
+    assert_eq!(after.remote_bytes_fetched - before.remote_bytes_fetched, 1);
+    assert_eq!(before.cache_misses, after.cache_misses);
+    assert!(after.cache_hits > before.cache_hits);
+
+    let replacement = remote_cog_fixture(512, 187);
+    store.insert_remote(url, replacement.clone());
+    assert_eq!(&tile().await.unwrap()[..4], &[187, 187, 187, 255]);
+    assert_eq!(engine.open_cog(url).await.unwrap().width, 512);
+
+    store.insert_remote(url, remote_cog_fixture(1024, 17));
+    assert_eq!(engine.open_cog(url).await.unwrap().width, 1024);
+    store.insert_remote(url, replacement);
+    assert_eq!(engine.open_cog(url).await.unwrap().width, 512);
+    assert_eq!(&tile().await.unwrap()[..4], &[187, 187, 187, 255]);
+}
+
+#[tokio::test]
+async fn cacheable_cog_skips_probes_until_ttl_expires() {
+    let store = WasmByteStore::new();
+    let url = "https://example.test/cacheable.tif";
+    store.insert_remote(url, remote_cog_fixture(512, 17));
+    store.set_remote_headers(url, "public, max-age=300", true);
+    let engine = WasmEngine::new(store.clone());
+    let opts = RenderOptions::default();
+    let tile = || engine.render_tile_rgba(url, 0, 0, 0, &opts);
+    let warm = tile().await.unwrap();
+    let before = engine.cache_stats();
+    assert_eq!(tile().await.unwrap(), warm);
+    assert_eq!(
+        engine.cache_stats().remote_bytes_fetched,
+        before.remote_bytes_fetched
+    );
+    assert!(store.reload_uris().is_empty());
+    store.set_remote_headers(url, "public, max-age=0", true);
+    store.set_cog_latest_ttl(std::time::Duration::ZERO);
+    assert_eq!(tile().await.unwrap(), warm);
+    let after = engine.cache_stats();
+    assert_eq!(after.remote_bytes_fetched, before.remote_bytes_fetched + 1);
+    assert_eq!(after.cache_misses, before.cache_misses);
+    store.set_cog_latest_ttl(std::time::Duration::from_secs(60));
+    assert_eq!(tile().await.unwrap(), warm);
+    assert_eq!(store.reload_uris(), vec![url, url]);
+}
+
+#[tokio::test]
+async fn unexposed_cog_validator_preserves_warm_blocks_until_size_changes() {
+    let store = WasmByteStore::new();
+    let url = "https://example.test/cors.tif";
+    store.insert_remote(url, remote_cog_fixture(1024, 17));
+    store.set_remote_headers(url, "no-cache", false);
+    let engine = WasmEngine::new(store.clone());
+    let opts = RenderOptions::default();
+    let tile = || engine.render_tile_rgba(url, 0, 0, 0, &opts);
+    let warm = tile().await.unwrap();
+    let before = engine.cache_stats();
+    for _ in 0..3 {
+        assert_eq!(tile().await.unwrap(), warm);
+    }
+    let after = engine.cache_stats();
+    assert_eq!(after.cache_misses, before.cache_misses);
+    assert_eq!(after.remote_bytes_fetched, before.remote_bytes_fetched + 3);
+    store.insert_remote(url, remote_cog_fixture(512, 187));
+    assert_eq!(engine.open_cog(url).await.unwrap().width, 512);
+}

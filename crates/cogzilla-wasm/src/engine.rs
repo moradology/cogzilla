@@ -159,7 +159,7 @@ pub const DEFAULT_ZARR_LATEST_TTL: Duration = Duration::from_secs(60);
 
 /// Target-agnostic monotonic/wall-clock timestamp safe on both native and `wasm32`.
 #[derive(Debug, Clone, Copy)]
-struct FreshnessClock {
+pub(crate) struct FreshnessClock {
     #[cfg(target_arch = "wasm32")]
     ms: f64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -167,7 +167,7 @@ struct FreshnessClock {
 }
 
 impl FreshnessClock {
-    fn now() -> Self {
+    pub(crate) fn now() -> Self {
         Self {
             #[cfg(target_arch = "wasm32")]
             ms: js_sys::Date::now(),
@@ -176,7 +176,7 @@ impl FreshnessClock {
         }
     }
 
-    fn elapsed(&self) -> Duration {
+    pub(crate) fn elapsed(&self) -> Duration {
         #[cfg(target_arch = "wasm32")]
         {
             let diff_ms = (js_sys::Date::now() - self.ms).max(0.0);
@@ -708,6 +708,8 @@ impl WasmEngine {
     }
 
     /// Open a remote (CORS-enabled) or registered local COG and return its bounds & metadata.
+    ///
+    /// Warm HTTP opens and renders revalidate the validator and object size after the freshness TTL.
     pub async fn open_cog(&self, url: &str) -> Result<CogMetadata, WasmError> {
         let resolved = self.resolve_uri(url);
         let reader = match CogReader::open(Arc::clone(&self.ctx), &resolved).await {

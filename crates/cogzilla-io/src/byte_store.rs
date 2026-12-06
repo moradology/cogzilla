@@ -821,6 +821,7 @@ pub struct FetchByteStore {
     size_epoch: std::rc::Rc<std::cell::Cell<u64>>,
     min_size_epoch: std::rc::Rc<std::cell::Cell<u64>>,
     telemetry: std::rc::Rc<std::cell::RefCell<FetchTelemetry>>,
+    capture_cache_control: Option<std::rc::Rc<std::cell::RefCell<Option<String>>>>,
     cache_reload: bool,
 }
 
@@ -858,6 +859,19 @@ impl FetchByteStore {
         let mut cloned = self.clone();
         cloned.cache_reload = true;
         cloned
+    }
+
+    /// Read an opening header or freshness probe together with its HTTP cache policy.
+    pub async fn get_range_with_cache_control(
+        &self,
+        uri: &str,
+        len: u64,
+    ) -> Result<(RangeResponse, Option<String>), IoError> {
+        let mut store = self.clone();
+        let header = std::rc::Rc::new(std::cell::RefCell::new(None));
+        store.capture_cache_control = Some(header.clone());
+        let response = store.get_range(uri, 0, len).await?;
+        Ok((response, header.take()))
     }
 
     /// Register an in-memory byte buffer under `uri` (e.g. a drag-and-drop local file).
@@ -1356,6 +1370,9 @@ impl FetchByteStore {
         self.telemetry.borrow_mut().requests += 1;
         let req = self.build_request_with_signal(p.uri, "GET", Some(p.range_hdr), p.signal)?;
         let resp = Self::fetch_request(&req).await?;
+        if let Some(header) = &self.capture_cache_control {
+            header.replace(resp.headers().get("cache-control").ok().flatten());
+        }
         let hdrs = BrowserResponseHeaders::from_web_response(&resp);
         if mode != BrowserRangeMode::Strict && hdrs.status == 400 {
             self.invalidate_known_size(p.uri);

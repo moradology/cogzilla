@@ -10,7 +10,9 @@ use bytes::Bytes;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::OutputFormat;
-use cogzilla_kernel::pixel_selection::{Fold, Sample, Selected, Selection};
+#[cfg(any(test, all(feature = "native-io", not(target_arch = "wasm32"))))]
+use cogzilla_kernel::pixel_selection::Selected;
+use cogzilla_kernel::pixel_selection::{Fold, Sample, Selection};
 use cogzilla_raster::SampleType;
 
 use crate::array_type::{DtypeRule, SceneRounding};
@@ -149,7 +151,7 @@ pub(crate) struct OpenFold<T: Sample> {
     dtype_rule: DtypeRule,
 }
 
-/// Finalized mosaic fold that can only be consumed to produce a [`Selected<T>`].
+/// Finalized mosaic fold that can only be consumed to produce a [`Selected<T>`](cogzilla_kernel::pixel_selection::Selected).
 pub(crate) struct ClosedFold<T: Sample> {
     fold: Fold<T>,
     first_st: SampleType,

@@ -220,7 +220,7 @@ pub use s3::{AwsCredentials, CredentialError, DynamicCredsCache, S3Config, parse
 pub use store::{CogSourceVersion, CogStore, CogStoreBuilder, InvalidatedSource, InvalidationDelta};
 pub use store::{
     CoarseBlockSample, ConditionalBytes, OpenedCog, fetch_cog_blocks_with_store, heavy_lane_permits,
-    ifd_has_alpha_or_mask, next_dataset_id, open_cog_with_store, pick_strided_coords,
+    ifd_has_alpha_or_mask, next_dataset_id, INITIAL_HEADER_FETCH_BYTES, open_cog_from_header, open_cog_with_store, pick_strided_coords,
 };
 pub use sync_map::SyncMap;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
