@@ -617,28 +617,13 @@ mod tests {
     use std::collections::BTreeMap;
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::ExprProgram;
-    use cogzilla_raster::SampleType;
-    use cogzilla_tiff::geotiff::{GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
     use cogzilla_zonal::zones::{ZoneGeometry, ZoneValue};
 
     fn make_cog(vals: &[f32], w: u32, h: u32, bbox: [f64; 4]) -> Vec<u8> {
-        let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        write_geotiff_typed_f32_chw_with_options(
-            &raw,
-            SampleType::Float32,
-            None,
-            None,
-            |v| v,
-            GeoTiffGridSpec {
-                width: w,
-                height: h,
-                bbox,
-                epsg: 4326,
-                return_mask: false,
-                options: GeoTiffWriteOptions::default(),
-            },
-        )
-        .to_vec()
+        GeoTiffBuilder::new(w, h)
+            .bounds(bbox)
+            .build_f32_planes(&[vals.to_vec()])
     }
 
     fn square_poly(x0: f64, y0: f64, x1: f64, y1: f64) -> ZoneGeometry {

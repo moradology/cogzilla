@@ -1376,42 +1376,22 @@ mod tests {
 
     use cogzilla_io::MemoryByteStore;
     use cogzilla_proj::tile_bounds_3857;
-    use cogzilla_tiff::geotiff::{
-        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
-    };
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
     use crate::bbox::render_crs_bbox_style_with_ortho;
 
     fn make_3857_tile_cog_bytes(tc: TileCoord, nodata: Option<f64>) -> Vec<u8> {
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tc);
-        let w = 64u32;
-        let h = 64u32;
-        let nodata_str = nodata.map(|nd| format!("{nd}"));
-        let spec = GeoTiffSpec {
-            width: w,
-            height: h,
-            bands: 1,
-            sample: GeoTiffSample::F32,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata: nodata_str.as_deref(),
-            bbox: [min_x, min_y, max_x, max_y],
-            epsg: 3857,
-        };
-        write_geotiff(&spec, |buf| {
-            for y in 0..h {
-                for x in 0..w {
-                    let v = if x < 16 && y < 16 {
-                        nodata.map(|nd| nd as f32).unwrap_or(0.0)
-                    } else {
-                        (x as f32) * 3.25 + (y as f32) * 1.75 + 12.5
-                    };
-                    buf.extend_from_slice(&v.to_le_bytes());
+        GeoTiffBuilder::new(64, 64)
+            .bounds([min_x, min_y, max_x, max_y])
+            .epsg(3857)
+            .nodata(nodata)
+            .build_f32_fn(1, |_, x, y| {
+                if x < 16 && y < 16 {
+                    nodata.map(|nd| nd as f32).unwrap_or(0.0)
+                } else {
+                    (x as f32) * 3.25 + (y as f32) * 1.75 + 12.5
                 }
-            }
-        })
-        .to_vec()
+            })
     }
 
     #[tokio::test]
@@ -1826,20 +1806,9 @@ mod tests {
             2, 2, 2, 2, //
             3, 3, 3, 3, //
         ];
-        let spec = GeoTiffSpec {
-            width: w,
-            height: h,
-            bands: 1,
-            sample: GeoTiffSample::U8,
-            sample_format_tag: false,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata: None,
-            bbox: [0.0, 0.0, 4.0, 4.0],
-            epsg: 4326,
-        };
-        let bytes = write_geotiff(&spec, |buf| buf.extend_from_slice(&data)).to_vec();
+        let bytes = GeoTiffBuilder::new(w, h)
+            .bounds([0.0, 0.0, 4.0, 4.0])
+            .build_u8_planes(&[data]);
         let store = MemoryByteStore::new();
         store.insert("mem://cat.tif", bytes);
         let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
@@ -1899,24 +1868,10 @@ mod tests {
             10.0, 10.0, 10.0, 10.0, //
             20.0, 20.0, 20.0, 20.0, //
         ];
-        let mut raw = Vec::with_capacity(vals.len() * 4);
-        for v in vals {
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-        let spec = GeoTiffSpec {
-            width: w,
-            height: h,
-            bands: 1,
-            sample: GeoTiffSample::F32,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata: Some("-9999"),
-            bbox: [0.0, 0.0, 4.0, 4.0],
-            epsg: 4326,
-        };
-        let bytes = write_geotiff(&spec, |buf| buf.extend_from_slice(&raw)).to_vec();
+        let bytes = GeoTiffBuilder::new(w, h)
+            .bounds([0.0, 0.0, 4.0, 4.0])
+            .nodata(Some(-9999.0))
+            .build_f32_planes(&[vals.to_vec()]);
         let store = MemoryByteStore::new();
         store.insert("mem://nd_override.tif", bytes);
         let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
@@ -2041,33 +1996,17 @@ mod tests {
     }
 
     fn make_2band_wgs84_cog_bytes(w: u32, h: u32, nodata: Option<&str>) -> Vec<u8> {
-        let mut raw = Vec::with_capacity((w * h * 2 * 4) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                // Pixel (0, 0) carries -9999.0 when nodata is configured; otherwise deterministic ramp.
-                let (v1, v2) = if nodata.is_some() && x == 0 && y == 0 {
-                    (-9999.0f32, -9999.0f32)
+        let nd_f64 = nodata.map(|s| s.parse::<f64>().expect("numeric nodata"));
+        GeoTiffBuilder::new(w, h)
+            .bounds([0.0, 0.0, w as f64, h as f64])
+            .nodata(nd_f64)
+            .build_f32_fn(2, |band, x, y| {
+                if nodata.is_some() && x == 0 && y == 0 {
+                    -9999.0f32
                 } else {
-                    ((y * 10 + x) as f32, 100.0 + (y * 10 + x) as f32)
-                };
-                raw.extend_from_slice(&v1.to_le_bytes());
-                raw.extend_from_slice(&v2.to_le_bytes());
-            }
-        }
-        let spec = GeoTiffSpec {
-            width: w,
-            height: h,
-            bands: 2,
-            sample: GeoTiffSample::F32,
-            sample_format_tag: true,
-            layout: GeoTiffLayout::Chunky,
-            photometric: GeoTiffPhotometric::MinIsBlack,
-            extra_samples: &[],
-            nodata,
-            bbox: [0.0, 0.0, w as f64, h as f64],
-            epsg: 4326,
-        };
-        write_geotiff(&spec, |buf| buf.extend_from_slice(&raw)).to_vec()
+                    (band as f32) * 100.0 + (y * 10 + x) as f32
+                }
+            })
     }
 
     #[tokio::test]
