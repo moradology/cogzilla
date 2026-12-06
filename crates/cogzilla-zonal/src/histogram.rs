@@ -123,74 +123,74 @@ fn has_float_literal(expr: &str) -> bool {
 
 /// The bin edges `numpy.histogram` makes. `custom` edges (two or more) are returned as given;
 /// otherwise `bins` equal bins span `range`, or the data's `min ..= max` (`None` when there is no
-/// data). `min`/`max` of a float32 band must be its float32 values.
+/// data). Generated edges must be finite and strictly increasing after rounding to the
+/// requested precision. Returns an error if the range cannot accommodate that many bins.
 pub fn bin_edges(
     bins: usize,
     custom: Option<&[f64]>,
     range: Option<(f64, f64)>,
     data_min_max: Option<(f64, f64)>,
     dtype: HistDtype,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, crate::ZonalError> {
     if let Some(edges) = custom
         && edges.len() >= 2
     {
-        return edges.to_vec();
+        return Ok(edges.to_vec());
     }
     let n = bins.max(1);
-    match (range, data_min_max, dtype) {
-        // The data's own least and greatest float32 values: numpy's `linspace` runs in float32.
-        (None, Some((lo, hi)), HistDtype::Float32) => {
-            let (mut first, mut last) = (lo as f32, hi as f32);
-            if first == last {
-                first -= 0.5;
-                last += 0.5;
-            }
-            let step = (last - first) / n as f32;
-            let mut edges: Vec<f64> = if step.is_finite() {
-                (0..=n).map(|k| f64::from(k as f32 * step + first)).collect()
-            } else {
-                let (f64_first, f64_last) = (f64::from(first), f64::from(last));
-                (0..=n)
-                    .map(|k| {
-                        let t = k as f64 / n as f64;
-                        f64::from((f64_first * (1.0 - t) + f64_last * t) as f32)
-                    })
-                    .collect()
-            };
-            edges[n] = f64::from(last);
-            edges
+    let (mut first, mut last) = range.or(data_min_max).unwrap_or((0.0, 1.0));
+    let native_f32 = dtype == HistDtype::Float32 && range.is_none() && data_min_max.is_some();
+    if native_f32 {
+        first = f64::from(first as f32);
+        last = f64::from(last as f32);
+    }
+    if first == last {
+        first -= 0.5;
+        last += 0.5;
+    }
+    let step32 = (last as f32 - first as f32) / n as f32;
+    let step = (last - first) / n as f64;
+    let cast = |v: f64| {
+        if dtype == HistDtype::Float32 && first.abs().max(last.abs()) <= f64::from(f32::MAX) {
+            f64::from(v as f32)
+        } else {
+            v
         }
-        _ => {
-            // A range from the request (Python floats), integer data, or float64 data: `linspace`
-            // runs in float64 and, for float32 data, each edge is cast to float32.
-            let (mut first, mut last) = range.or(data_min_max).unwrap_or((0.0, 1.0));
-            if first == last {
-                first -= 0.5;
-                last += 0.5;
-            }
-            let step = (last - first) / n as f64;
-            let mut edges: Vec<f64> = if step.is_finite() {
-                (0..=n).map(|k| k as f64 * step + first).collect()
+    };
+    let make_edges = |native: bool| {
+        (0..=n).map(|k| {
+            if k == n {
+                cast(last)
+            } else if native {
+                f64::from(k as f32 * step32 + first as f32)
+            } else if step.is_normal() {
+                cast(k as f64 * step + first)
             } else {
-                // A span beyond `f64::MAX` (numpy gives up here): interpolate instead.
-                (0..=n)
-                    .map(|k| {
-                        let t = k as f64 / n as f64;
-                        first * (1.0 - t) + last * t
-                    })
-                    .collect()
-            };
-            edges[n] = last;
-            if dtype == HistDtype::Float32
-                && first.abs() <= f32::MAX as f64
-                && last.abs() <= f32::MAX as f64
-            {
-                for e in &mut edges {
-                    *e = f64::from(*e as f32);
-                }
+                let t = k as f64 / n as f64;
+                cast(if (last - first).is_finite() {
+                    first + t * (last - first)
+                } else {
+                    first * (1.0 - t) + last * t
+                })
             }
-            edges
+        }).collect::<Vec<_>>()
+    };
+    let increasing = |e: &[f64]| e.iter().all(|x| x.is_finite()) && e.windows(2).all(|w| w[0] < w[1]);
+    // Preserve NumPy float32 rounding on ordinary ranges. A rounded step can
+    // collapse or overshoot the last bins even when all edges are representable.
+    if native_f32 && step32.is_normal() {
+        let edges = make_edges(true);
+        if increasing(&edges) {
+            return Ok(edges);
         }
+    }
+    let edges = make_edges(false);
+    if increasing(&edges) {
+        Ok(edges)
+    } else {
+        Err(crate::ZonalError::BadRequest(format!(
+            "{n} distinct histogram bins cannot be represented between {first} and {last} in {dtype}"
+        )))
     }
 }
 
@@ -352,13 +352,13 @@ mod tests {
     #[test]
     fn float64_edges_follow_linspace() {
         // numpy.histogram([7, 255], bins=10)[1]
-        let e = bin_edges(10, None, None, Some((7.0, 255.0)), HistDtype::Float64);
+        let e = bin_edges(10, None, None, Some((7.0, 255.0)), HistDtype::Float64).unwrap();
         assert_eq!(e[3], 81.4);
         assert_eq!(e[6], 155.8);
         assert_eq!(e[9], 230.20000000000002);
         assert_eq!(e[10], 255.0);
         // numpy.histogram(np.array([-8399, 8399], np.int16), bins=10)[1]
-        let e = bin_edges(10, None, None, Some((-8399.0, 8399.0)), HistDtype::Float64);
+        let e = bin_edges(10, None, None, Some((-8399.0, 8399.0)), HistDtype::Float64).unwrap();
         assert_eq!(e[4], -1679.8000000000002);
         assert_eq!(e[7], 3359.6000000000004);
         assert_eq!(e[9], 6719.199999999999);
@@ -369,7 +369,7 @@ mod tests {
         // numpy.histogram(np.array([80.00247, 919.9995], np.float32), bins=10)[1]
         let lo = f64::from(80.002_47_f32);
         let hi = f64::from(919.999_5_f32);
-        let e = bin_edges(10, None, None, Some((lo, hi)), HistDtype::Float32);
+        let e = bin_edges(10, None, None, Some((lo, hi)), HistDtype::Float32).unwrap();
         assert_eq!(e[0], 80.00247192382812);
         assert_eq!(e[1], 164.00218200683594);
         assert_eq!(e[2], 248.00189208984375);
@@ -379,27 +379,27 @@ mod tests {
     #[test]
     fn float32_edges_from_a_requested_range_are_cast() {
         // numpy.histogram(np.array([1, 2, 3], np.float32), bins=3, range=(0.1, 3.0))[1]
-        let e = bin_edges(3, None, Some((0.1, 3.0)), Some((1.0, 3.0)), HistDtype::Float32);
+        let e = bin_edges(3, None, Some((0.1, 3.0)), Some((1.0, 3.0)), HistDtype::Float32).unwrap();
         assert_eq!(e, vec![f64::from(0.1_f32), f64::from(1.066_666_7_f32), f64::from(2.033_333_3_f32), 3.0]);
     }
 
     #[test]
     fn one_value_widens_by_half() {
-        let e = bin_edges(10, None, None, Some((7.0, 7.0)), HistDtype::Float64);
+        let e = bin_edges(10, None, None, Some((7.0, 7.0)), HistDtype::Float64).unwrap();
         assert_eq!(e[0], 6.5);
         assert_eq!(e[5], 7.0);
         assert_eq!(e[10], 7.5);
         assert_eq!(np_counts(&[7.0, 7.0], &e), vec![0, 0, 0, 0, 0, 2, 0, 0, 0, 0]);
         // numpy.histogram(np.full(4, 1037.8, np.float32))[1]
         let v = f64::from(1037.8_f32);
-        let e = bin_edges(10, None, None, Some((v, v)), HistDtype::Float32);
+        let e = bin_edges(10, None, None, Some((v, v)), HistDtype::Float32).unwrap();
         assert_eq!(e[0], 1037.300048828125);
         assert_eq!(e[1], 1037.4000244140625);
         assert_eq!(e[5], 1037.800048828125);
         assert_eq!(e[10], 1038.300048828125);
         assert_eq!(np_counts(&[v], &e)[5], 1);
         // No data: numpy's range is 0 .. 1.
-        let e = bin_edges(10, None, None, None, HistDtype::Float64);
+        let e = bin_edges(10, None, None, None, HistDtype::Float64).unwrap();
         assert_eq!(e[3], 0.30000000000000004);
         assert_eq!(e[10], 1.0);
     }
@@ -468,13 +468,22 @@ mod tests {
     }
 
     #[test]
+    fn subnormal_bins_are_strictly_increasing_or_return_an_error() {
+        let u = f64::from(f32::from_bits(1));
+        let edges = bin_edges(10, None, None, Some((0.0, 16.0 * u)), HistDtype::Float32).unwrap();
+        assert_eq!(edges.iter().map(|&e| e / u).collect::<Vec<_>>(),
+            [0., 2., 3., 5., 6., 8., 10., 11., 13., 14., 16.]);
+        assert!(bin_edges(17, None, None, Some((0.0, 16.0 * u)), HistDtype::Float32).is_err());
+    }
+
+    #[test]
     fn extreme_float32_spans_and_ranges_stay_finite() {
-        let e = bin_edges(4, None, None, Some((f64::from(f32::MIN), f64::from(f32::MAX))), HistDtype::Float32);
+        let e = bin_edges(4, None, None, Some((f64::from(f32::MIN), f64::from(f32::MAX))), HistDtype::Float32).unwrap();
         assert_eq!(e.len(), 5);
         assert!(e.iter().all(|v| v.is_finite()), "edges must stay finite: {e:?}");
         assert_eq!(e[0], f64::from(f32::MIN));
         assert_eq!(e[4], f64::from(f32::MAX));
-        let e2 = bin_edges(4, None, Some((-1e100, 1e100)), Some((0.0, 1.0)), HistDtype::Float32);
+        let e2 = bin_edges(4, None, Some((-1e100, 1e100)), Some((0.0, 1.0)), HistDtype::Float32).unwrap();
         assert!(e2.iter().all(|v| v.is_finite()), "wide range edges must stay finite: {e2:?}");
     }
 

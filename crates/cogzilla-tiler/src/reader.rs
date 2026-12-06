@@ -969,7 +969,9 @@ pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
         .and_then(|c| c.as_object())
         .cloned();
 
-    let hist = if categories.is_some() {
+    let hist = if let Some(message) = v["histogram"]["error"].as_str() {
+        BandHistogram::Error(message.to_owned())
+    } else if categories.is_some() {
         BandHistogram::Categorical(
             v.get("histogram")
                 .cloned()
