@@ -614,6 +614,24 @@ pub(super) async fn open_first_mosaic_cog(
     Err(last_err.unwrap_or_else(|| EngineError::BadGateway("mosaic contains no readable scenes".into())))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CogSource<'a> {
+    Urls(&'a [String]),
+    Registered(&'a [Arc<cogzilla_tiler::deps::io::OpenedCog>]),
+}
+
+impl CogSource<'_> {
+    pub(super) async fn open(
+        self, engine: &TileEngine, nodata: Option<f64>, nodata_i64: Option<i64>, nodata_u64: Option<u64>,
+    ) -> Result<Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>, EngineError> {
+        match self {
+            Self::Urls(urls) => open_query_urls_exact(engine, urls, nodata, nodata_i64, nodata_u64).await,
+            Self::Registered(scene) => Ok(scene.iter()
+                .map(|cog| engine.store.with_nodata_exact(cog, nodata, nodata_i64, nodata_u64)).collect()),
+        }
+    }
+}
+
 pub(super) async fn open_query_urls(
     engine: &TileEngine,
     urls: &[String],

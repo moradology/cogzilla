@@ -4,7 +4,7 @@ use cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::format::{StacAssetLike, data_band_count, may_be_f32_array, widest_sample_type};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{open_query_urls, resolve_custom_lut};
+use crate::http::request_helpers::{CogSource, resolve_custom_lut};
 use crate::http::stac::helpers::{expand_stac_asset_bidx, stac_entry_options};
 use crate::stac::StacSource;
 use hyper::Response;
@@ -45,9 +45,9 @@ async fn resolve_shown(engine: &TileEngine, asked: ArrayAsked, cogs: &[Arc<cogzi
     ArrayAsked::Shown(pq)
 }
 fn apply_asked<A: StacAssetLike>(asked: ArrayAsked, assets: &[A], expr: Option<&str>, data: Bytes) -> Bytes { tiler_ar::apply_array_asked(Some(asked), assets, expr, data, ParsedQuery::geotiff_write_options, shown_array) }
-pub(super) async fn cog_array_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, urls: &[String], data: Bytes) -> Bytes {
+pub(super) async fn cog_array_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, source: CogSource<'_>, data: Bytes) -> Bytes {
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else { return data; };
-    let Ok(cogs) = open_query_urls(engine, urls, asked.shown_nodata(|pq| pq.nodata)).await else { return data; };
+    let Ok(cogs) = source.open(engine, asked.shown_nodata(|pq| pq.nodata), None, None).await else { return data; };
     apply_asked(resolve_shown(engine, asked, &cogs, None).await, &cogs, None, data)
 }
 pub(super) async fn stac_items_array_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, items: &[Arc<crate::stac::StacItem>], data: Bytes) -> Bytes {
@@ -97,7 +97,12 @@ pub(super) async fn mosaic_array_in_its_type(
         cogs
     }, ParsedQuery::geotiff_write_options, shown_array).await
 }
-pub(super) async fn cog_tile_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, urls: &[String], rendered: impl std::future::Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>) -> Result<(Bytes, &'static str, Option<String>), EngineError> { tiler_ar::tile_in_its_type(rendered, |d| cog_array_in_its_type(engine, asked, urls, d)).await }
+pub(super) async fn cog_tile_in_its_type(
+    engine: &TileEngine, asked: Option<ArrayAsked>, source: CogSource<'_>,
+    rendered: impl std::future::Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
+) -> Result<(Bytes, &'static str, Option<String>), EngineError> {
+    tiler_ar::tile_in_its_type(rendered, |data| cog_array_in_its_type(engine, asked, source, data)).await
+}
 pub(super) async fn stac_tile_in_its_type(engine: &TileEngine, asked: Option<ArrayAsked>, source: StacSource, rendered: impl std::future::Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>) -> Result<(Bytes, &'static str, Option<String>), EngineError> { tiler_ar::tile_in_its_type(rendered, |d| async move { if asked.is_none() || !may_be_f32_array(&d) { return d; } match source.load_epochs(engine).await { Ok(items) => stac_items_array_in_its_type(engine, asked, &items, d).await, Err(_) => d } }).await }
 pub(super) fn geotiff_stage_options(pq: &ParsedQuery, fmt: OutputFormat, ct: &str, will_retype: bool) -> GeoTiffWriteOptions { cogzilla_tiler::output::finalize::geotiff_stage_options(pq.geotiff_write_options(), fmt, ct, will_retype) }
 pub(super) fn attach_x_assets<B>(resp: &mut Response<B>, assets: &[String]) { attach_redacted(resp, "x-assets", assets); }

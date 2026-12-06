@@ -400,7 +400,8 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     };
     let is_ogc_map = is_dataset_family && segs.get(1) == Some(&"map");
     let is_tileset_meta = is_dataset_family && segs.get(1) == Some(&"tiles") && segs.len() <= 3;
-    let is_vector_tile = route("tiles")
+    let registered_tile = matches!(segs, ["tiles", _, _, _, _]);
+    let is_vector_tile = (registered_tile || route("tiles"))
         && segs
             .last()
             .is_some_and(|s| s.ends_with(".geojson") || s.ends_with(".mvt") || s.ends_with(".pbf"));

@@ -17,7 +17,7 @@ use crate::http::array_resolve::{ArrayAsked, finalize_image_output_with_nodata, 
 use crate::http::band_request::resolve_resample;
 use crate::http::format::{data_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type};
 use crate::http::ogc::{TileRequestParams, build_resolved_tile_request_for_tms, build_tile_request_for_tms, resolve_geotiff_nodata};
-use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
+use crate::http::parsing::parse_tile_path;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, resolve_custom_lut_opt};
 use crate::http::responses::{
@@ -95,7 +95,8 @@ pub(super) async fn handle_tile(
     };
     let _ = ensure_sources_fresh_for_cache(engine, &plan.cog_urls, pq.dem_url.as_deref()).await;
 
-    if let (Some(z), Some(x), Some((y, sc, Some(ext)))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys))
+    let parsed_xyz = parse_tile_path(zs, xs, ys);
+    if let Some((z, x, y, sc, Some(ext))) = parsed_xyz
         && let Some(vfmt) = cogzilla_tiler::vector::VectorTileFormat::from_ext(ext)
     {
         let cached = engine.tile_cache.get_or_render_with_policy(cache_key, cache_policy, || {
@@ -111,7 +112,7 @@ pub(super) async fn handle_tile(
         let (bytes, ct, auto_etag) = stac_tile_in_its_type(engine, stac_array.clone(), stac_source, async {
             let mut pq_stac = pq;
             let r = open_stac_tile_plan_for_render(engine, plan, &mut pq_stac, stac_prefix, true).await?;
-            let (Some(z), Some(x), Some((y, sc, ext))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)) else {
+            let Some((z, x, y, sc, ext)) = parsed_xyz else {
                 return Err(EngineError::BadRequest("invalid z/x/y tile coord".into()));
             };
             let all_cog = r.assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
@@ -198,7 +199,7 @@ pub(super) async fn handle_tile(
     #[cfg(feature = "pgstac")]
     if stac_prefix != "stac" && let Err(e) = &cached { return pgstac::engine_error(e); }
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
-    if let (Some(z), Some(x), Some((y, sc, _))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)) {
+    if let Some((z, x, y, sc, _)) = parsed_xyz {
         let mut opts = stac_tile_geo;
         opts.use_python_float = stac_prefix != "stac";
         attach_tile_geo_headers_opts(&mut resp, tms, z, x, y, sc, opts);
