@@ -10,11 +10,19 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::context::{GpuContext, GpuError, GpuHealth};
 use crate::wgpu_util::{
-    IdleShrinkTracker, OutputPair, ShrinkableBuffer, create_bind_group_buffers, with_error_scopes,
+    BufSpec, IdleShrinkTracker, OutputPair, ShrinkableBuffer, create_bind_group_buffers,
+    create_buf, create_uniform_buf, encode_compute_pass,
 };
 
 const MAX_RETAINED_SRC_BYTES: usize = 1024 * 1024 * 4;
 const MAX_RETAINED_OUT_WORDS: usize = 64 * 64 * 192;
+const SRC_BUF_SPEC: BufSpec = BufSpec {
+    label: "cogzilla-jpeg-src",
+    elem_bytes: 1,
+    min_bytes: 4,
+    usage: wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST),
+    max_retained: MAX_RETAINED_SRC_BYTES,
+};
 
 // Standard JPEG Annex K quantization tables (natural raster order)
 const STD_LUMA_Q: [u8; 64] = [
@@ -619,22 +627,14 @@ impl GpuJpegEncoder {
         let health = ctx.health_handle();
         let poller = ctx.poller();
 
-        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-jpeg-params"),
-            size: std::mem::size_of::<JpegParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let inv_q_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-jpeg-inv-q"),
-            size: (128 * std::mem::size_of::<f32>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let src_buf = ShrinkableBuffer::new(
-            Self::alloc_src(&device, MAX_RETAINED_SRC_BYTES),
-            MAX_RETAINED_SRC_BYTES,
+        let params_buf = create_uniform_buf::<JpegParams>(&device, "cogzilla-jpeg-params");
+        let inv_q_buf = create_buf(
+            &device,
+            "cogzilla-jpeg-inv-q",
+            (128 * std::mem::size_of::<f32>()) as u64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
+        let src_buf = SRC_BUF_SPEC.new_shrinkable(&device);
         let out = ShrinkableBuffer::new(
             OutputPair::new_unchecked(&device, MAX_RETAINED_OUT_WORDS, Self::OUT_LABELS),
             MAX_RETAINED_OUT_WORDS,
@@ -664,15 +664,6 @@ impl GpuJpegEncoder {
     #[inline]
     pub fn pipeline(&self) -> &Arc<JpegDctPipeline> {
         &self.pipeline
-    }
-
-    fn alloc_src(device: &wgpu::Device, bytes: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("cogzilla-jpeg-src"),
-            size: bytes.max(4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
     }
 
     const OUT_LABELS: (&'static str, &'static str) = ("cogzilla-jpeg-out", "cogzilla-jpeg-staging");
@@ -706,12 +697,7 @@ impl GpuJpegEncoder {
         if expected > MAX_RETAINED_SRC_BYTES {
             self.used_oversized_this_job = true;
         }
-        if expected > self.src_buf.capacity() {
-            let next_cap = expected.next_power_of_two().min(max_binding);
-            let device = &self.device;
-            self.src_buf
-                .grow_to(next_cap, |cap| with_error_scopes(device, || Self::alloc_src(device, cap)))?;
-        }
+        SRC_BUF_SPEC.grow_pow2(&self.device, &mut self.src_buf, expected, Some(max_binding))?;
         self.queue
             .write_buffer(self.src_buf.get(), 0, &rgba[..expected]);
         let src_buf = self.src_buf.get().clone();
@@ -803,15 +789,13 @@ impl GpuJpegEncoder {
         );
 
         let out_bytes = (total_words * 4) as u64;
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("cogzilla-jpeg-pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipeline.pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(mcu_w, mcu_h, 1);
-        }
+        encode_compute_pass(
+            encoder,
+            "cogzilla-jpeg-pass",
+            &self.pipeline.pipeline,
+            &bg,
+            (mcu_w, mcu_h, 1),
+        );
         encoder.copy_buffer_to_buffer(
             &self.out.get().output,
             0,
@@ -868,10 +852,8 @@ impl GpuJpegEncoder {
         {
             return;
         }
+        SRC_BUF_SPEC.shrink(&self.device, &mut self.src_buf);
         let device = &self.device;
-        self.src_buf.shrink_to(MAX_RETAINED_SRC_BYTES, |cap| {
-            with_error_scopes(device, || Self::alloc_src(device, cap))
-        });
         self.out.shrink_to(MAX_RETAINED_OUT_WORDS, |cap| {
             OutputPair::new_checked(device, cap, Self::OUT_LABELS)
         });
