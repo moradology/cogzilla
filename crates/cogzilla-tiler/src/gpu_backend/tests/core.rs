@@ -332,11 +332,22 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
                 max_err = max_err.max((cpu_v - gpu_v).abs());
             }
         }
+        // Mesa Lavapipe's SPIR-V GLSL.std.450 Asin/Acos polynomial approximation has
+        // max error ~2.2e-4 near |x| = 0.5..0.8; keep 1e-4 for all other scalar opcodes.
+        let tol = if expr.starts_with("arcsin")
+            || expr.starts_with("asin")
+            || expr.starts_with("arccos")
+            || expr.starts_with("acos")
+        {
+            5e-4
+        } else {
+            1e-4
+        };
         if let Some((op, first)) = declared {
             for (k, case) in op.cases.iter().enumerate() {
                 let gpu_v = gpu_f32[first + k];
                 assert!(
-                    PilotCase::matches(gpu_v.into(), case.tile.into(), 1e-4),
+                    PilotCase::matches(gpu_v.into(), case.tile.into(), f64::from(tol)),
                     "{expr} {:?}: gpu={gpu_v} declared={}",
                     case.args,
                     case.tile
@@ -370,13 +381,6 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
                 );
             }
         }
-        // Mesa Lavapipe's SPIR-V GLSL.std.450 Asin/Acos polynomial approximation has
-        // max error ~2.2e-4 near |x| = 0.8; keep 1e-4 for all other scalar opcodes.
-        let tol = if expr.starts_with("arcsin") || expr.starts_with("arccos") {
-            5e-4
-        } else {
-            1e-4
-        };
         assert!(
             max_err < tol,
             "{expr}: CPU vs GPU max_err={max_err} exceeded {tol}"
