@@ -137,28 +137,7 @@ impl CompressionCodec {
                 compress_zstd_into(data, level, &mut out)?;
                 Ok(out)
             }
-            Self::Brotli => {
-                #[cfg(feature = "brotli")]
-                {
-                    use std::io::Write;
-                    let quality = level.clamp(0, 11) as u32;
-                    let mut out = Vec::with_capacity(data.len() / 2);
-                    {
-                        let mut writer = brotli::CompressorWriter::new(&mut out, 4096, quality, 22);
-                        writer
-                            .write_all(data)
-                            .map_err(|e| CodecError::Brotli(format!("brotli compress error: {e}")))?;
-                    }
-                    Ok(out)
-                }
-                #[cfg(not(feature = "brotli"))]
-                {
-                    let _ = (data, level);
-                    Err(CodecError::Unsupported(
-                        "brotli compression requires the `brotli` feature".into(),
-                    ))
-                }
-            }
+            Self::Brotli => compress_brotli_level(data, level.clamp(0, 11) as u32),
         }
     }
 
@@ -480,13 +459,12 @@ pub fn compress_zstd_into(_src: &[u8], _level: i32, _out: &mut Vec<u8>) -> Resul
     ))
 }
 
-/// Compress a byte slice into a Brotli stream (RFC 7932) at fast HTTP quality (level 4, lgwin 22).
 #[cfg(feature = "brotli")]
-pub fn compress_brotli(input: &[u8]) -> Result<Vec<u8>, CodecError> {
+fn compress_brotli_level(input: &[u8], quality: u32) -> Result<Vec<u8>, CodecError> {
     use std::io::Write;
     let mut out = Vec::with_capacity(input.len() / 2);
     {
-        let mut writer = brotli::CompressorWriter::new(&mut out, 4096, 4, 22);
+        let mut writer = brotli::CompressorWriter::new(&mut out, 4096, quality, 22);
         writer
             .write_all(input)
             .map_err(|e| CodecError::Brotli(format!("brotli compress error: {e}")))?;
@@ -495,10 +473,15 @@ pub fn compress_brotli(input: &[u8]) -> Result<Vec<u8>, CodecError> {
 }
 
 #[cfg(not(feature = "brotli"))]
-pub fn compress_brotli(_input: &[u8]) -> Result<Vec<u8>, CodecError> {
+fn compress_brotli_level(_input: &[u8], _quality: u32) -> Result<Vec<u8>, CodecError> {
     Err(CodecError::Unsupported(
         "brotli compression requires the `brotli` feature".into(),
     ))
+}
+
+/// Compress a byte slice into a Brotli stream (RFC 7932) at fast HTTP quality (level 4, lgwin 22).
+pub fn compress_brotli(input: &[u8]) -> Result<Vec<u8>, CodecError> {
+    compress_brotli_level(input, 4)
 }
 
 /// Decompress a Brotli-encoded buffer with an upper bound on decompressed size.
@@ -1189,23 +1172,14 @@ pub fn zstd_to_vec(src: &[u8], expected: usize) -> Result<Vec<u8>, CodecError> {
 /// Decompress a Brotli stream into an owned `Vec<u8>`, enforcing an upper cap of `max_bytes`.
 #[cfg(feature = "brotli")]
 pub fn brotli_to_vec(src: &[u8], max_bytes: usize) -> Result<Vec<u8>, CodecError> {
-    use std::io::Read;
-    let mut decoder = brotli::Decompressor::new(src, 4096);
-    let mut out = Vec::with_capacity(max_bytes.min(64 * 1024));
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = decoder
-            .read(&mut buf)
-            .map_err(|e| CodecError::Brotli(format!("brotli decompress error: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > max_bytes {
-            return Err(CodecError::OutputLimitExceeded { limit: max_bytes });
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    Ok(out)
+    let mut reader = brotli::Decompressor::new(src, 4096);
+    read_to_vec_capped(
+        &mut reader,
+        src.len(),
+        max_bytes,
+        |e| CodecError::Brotli(format!("brotli decompress error: {e}")),
+        |_| CodecError::OutputLimitExceeded { limit: max_bytes },
+    )
 }
 
 #[cfg(not(feature = "brotli"))]
@@ -1343,21 +1317,76 @@ impl std::str::FromStr for TerrainEncoding {
     }
 }
 
-/// Decode a standalone JPEG tile payload into [`DecodedImage`] (`1` Gray, `3` RGB, or `4` RGBA).
 #[cfg(feature = "jpeg")]
-pub fn decode_jpeg_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
-    use zune_jpeg::zune_core::colorspace::ColorSpace;
-    use zune_jpeg::zune_core::options::DecoderOptions;
+type OpenedJpeg<'a> = (
+    zune_jpeg::JpegDecoder<&'a [u8]>,
+    zune_jpeg::zune_core::options::DecoderOptions,
+    usize,
+    usize,
+);
 
+#[cfg(feature = "jpeg")]
+fn open_jpeg_decoder(src: &[u8], max_w: usize, max_h: usize) -> Result<OpenedJpeg<'_>, CodecError> {
+    use zune_jpeg::zune_core::options::DecoderOptions;
     let opts = DecoderOptions::default()
-        .set_max_width(16_384)
-        .set_max_height(16_384);
+        .set_max_width(max_w)
+        .set_max_height(max_h);
     let mut dec = zune_jpeg::JpegDecoder::new_with_options(src, opts);
     dec.decode_headers()
         .map_err(|e| CodecError::Jpeg(e.to_string()))?;
     let (jw, jh) = dec
         .dimensions()
         .ok_or_else(|| CodecError::Jpeg("JPEG header missing dimensions".into()))?;
+    Ok((dec, opts, jw, jh))
+}
+
+#[cfg(feature = "jpeg")]
+fn validate_jpeg_tile_bytes(jw: usize, jh: usize, channels: usize) -> Result<usize, CodecError> {
+    jw.checked_mul(jh)
+        .and_then(|px| px.checked_mul(channels))
+        .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
+        .ok_or_else(|| {
+            CodecError::Jpeg(format!(
+                "JPEG dimensions {jw}x{jh}x{channels} exceed max decoded tile size"
+            ))
+        })
+}
+
+#[cfg(feature = "jpeg")]
+fn decode_jpeg_into_slice(
+    dec: &mut zune_jpeg::JpegDecoder<&[u8]>,
+    dst: &mut [u8],
+    allow_short_zero_tail: bool,
+) -> Result<(), CodecError> {
+    let expected = dst.len();
+    let out_len = dec.output_buffer_size().unwrap_or(expected);
+    if out_len == expected || (allow_short_zero_tail && out_len < expected) {
+        dec.decode_into(&mut dst[..out_len])
+            .map_err(|e| CodecError::Jpeg(e.to_string()))?;
+        if out_len < expected {
+            dst[out_len..expected].fill(0);
+        }
+    } else {
+        let pixels = dec
+            .decode()
+            .map_err(|e| CodecError::Jpeg(e.to_string()))?;
+        if pixels.len() < expected {
+            return Err(CodecError::Jpeg(format!(
+                "decoded JPEG buffer too small: {} < {expected}",
+                pixels.len()
+            )));
+        }
+        dst.copy_from_slice(&pixels[..expected]);
+    }
+    Ok(())
+}
+
+/// Decode a standalone JPEG tile payload into [`DecodedImage`] (`1` Gray, `3` RGB, or `4` RGBA).
+#[cfg(feature = "jpeg")]
+pub fn decode_jpeg_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+
+    let (mut dec, opts, jw, jh) = open_jpeg_decoder(src, 16_384, 16_384)?;
     if jw == 0 || jh == 0 || jw > 16_384 || jh > 16_384 {
         return Err(CodecError::Jpeg(format!("invalid JPEG dimensions {jw}x{jh}")));
     }
@@ -1367,33 +1396,10 @@ pub fn decode_jpeg_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
         4 => (in_cs, 4),
         _ => (ColorSpace::RGB, 3),
     };
-    let expected = jw
-        .checked_mul(jh)
-        .and_then(|px| px.checked_mul(channels as usize))
-        .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
-        .ok_or_else(|| {
-            CodecError::Jpeg(format!(
-                "JPEG dimensions {jw}x{jh}x{channels} exceed max decoded tile size"
-            ))
-        })?;
+    let expected = validate_jpeg_tile_bytes(jw, jh, channels as usize)?;
     dec.set_options(opts.jpeg_set_out_colorspace(out_cs));
     let mut pixels = vec![0u8; expected];
-    let out_len = dec.output_buffer_size().unwrap_or(expected);
-    if out_len == expected {
-        dec.decode_into(&mut pixels)
-            .map_err(|e| CodecError::Jpeg(e.to_string()))?;
-    } else {
-        let decoded = dec
-            .decode()
-            .map_err(|e| CodecError::Jpeg(e.to_string()))?;
-        if decoded.len() < expected {
-            return Err(CodecError::Jpeg(format!(
-                "decoded JPEG buffer too small: {} < {expected}",
-                decoded.len()
-            )));
-        }
-        pixels.copy_from_slice(&decoded[..expected]);
-    }
+    decode_jpeg_into_slice(&mut dec, &mut pixels, false)?;
     Ok(DecodedImage {
         width: jw as u32,
         height: jh as u32,
@@ -1420,15 +1426,9 @@ fn decode_jpeg_into_buf(
     raw_slice: &mut [u8],
 ) -> Result<(), CodecError> {
     use zune_jpeg::zune_core::colorspace::ColorSpace;
-    use zune_jpeg::zune_core::options::DecoderOptions;
 
-    let expected_bytes = raw_slice.len();
-    let opts = DecoderOptions::default()
-        .set_max_width(tile_w.next_multiple_of(16))
-        .set_max_height(tile_h.next_multiple_of(16));
-    let mut dec = zune_jpeg::JpegDecoder::new_with_options(jpeg_bytes, opts);
-    dec.decode_headers()
-        .map_err(|e| CodecError::Jpeg(e.to_string()))?;
+    let (mut dec, opts, jw, jh) =
+        open_jpeg_decoder(jpeg_bytes, tile_w.next_multiple_of(16), tile_h.next_multiple_of(16))?;
     let out_cs = match (bands_in_tile, photometric) {
         (1, _) => ColorSpace::Luma,
         // Photometric=2 (RGB): match the stream's own input colorspace (RGB if an Adobe
@@ -1449,39 +1449,10 @@ fn decode_jpeg_into_buf(
             out_cs.num_components()
         )));
     }
-    let (jw, jh) = dec
-        .dimensions()
-        .ok_or_else(|| CodecError::Jpeg("JPEG header missing dimensions".into()))?;
-    let _decoded_jpeg_bytes = jw
-        .checked_mul(jh)
-        .and_then(|px| px.checked_mul(bands_in_tile))
-        .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
-        .ok_or_else(|| {
-            CodecError::Jpeg(format!(
-                "JPEG dimensions {jw}x{jh}x{bands_in_tile} exceed max decoded tile size"
-            ))
-        })?;
+    let _decoded_jpeg_bytes = validate_jpeg_tile_bytes(jw, jh, bands_in_tile)?;
     dec.set_options(opts.jpeg_set_out_colorspace(out_cs));
     if jw == tile_w {
-        let out_len = dec.output_buffer_size().unwrap_or(expected_bytes);
-        if out_len <= expected_bytes {
-            dec.decode_into(&mut raw_slice[..out_len])
-                .map_err(|e| CodecError::Jpeg(e.to_string()))?;
-            if out_len < expected_bytes {
-                raw_slice[out_len..expected_bytes].fill(0);
-            }
-        } else {
-            let pixels = dec
-                .decode()
-                .map_err(|e| CodecError::Jpeg(e.to_string()))?;
-            if pixels.len() < expected_bytes {
-                return Err(CodecError::Jpeg(format!(
-                    "decoded JPEG buffer too small: {} < {expected_bytes}",
-                    pixels.len()
-                )));
-            }
-            raw_slice[..expected_bytes].copy_from_slice(&pixels[..expected_bytes]);
-        }
+        decode_jpeg_into_slice(&mut dec, raw_slice, true)?;
     } else {
         // MCU-padded or narrower JPEG stream: copy row-by-row so rows don't shear.
         let pixels = dec
