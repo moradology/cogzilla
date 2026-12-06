@@ -484,26 +484,22 @@ pub async fn query_zarr_point_value<S: ZarrByteStore>(
 ) -> Result<PointResult, TilerError> {
     let norm_lon = normalize_geographic_lon(lon)
         .ok_or_else(|| TilerError::NotFound(format!("longitude {lon} out of range")))?;
-    let ifd_w = z.meta.shape[z.dims.x_axis] as i32;
-    let ifd_h = z.meta.shape[z.dims.y_axis] as i32;
+    let ifd_w = z.meta.shape[z.dims.x_axis] as i64;
+    let ifd_h = z.meta.shape[z.dims.y_axis] as i64;
     let Some((col_f, row_f)) = z.geo.lonlat_to_pixel(norm_lon, lat) else {
         return Err(TilerError::NotFound(format!(
             "point ({orig_x}, {orig_y}) outside Zarr dataset bounds"
         )));
     };
-    let col = col_f.floor() as i32;
-    let row = row_f.floor() as i32;
-    if !col_f.is_finite()
-        || !row_f.is_finite()
-        || col < 0
-        || row < 0
-        || col >= ifd_w
-        || row >= ifd_h
-    {
+    let (Some(col), Some(row)) = (
+        crate::point_batch::nearest_point_cell(col_f, ifd_w),
+        crate::point_batch::nearest_point_cell(row_f, ifd_h),
+    ) else {
         return Err(TilerError::NotFound(format!(
             "point ({orig_x}, {orig_y}) outside Zarr dataset bounds"
         )));
-    }
+    };
+    let (col, row) = (col as i32, row as i32);
 
     let wb = read_asset_window(
         z,

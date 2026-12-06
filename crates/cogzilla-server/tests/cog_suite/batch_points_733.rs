@@ -265,7 +265,7 @@ async fn stac_mosaicjson_zarr_and_coord_crs_work_end_to_end() {
     let (st_z, r_z) = post_json(&engine, &format!("/zarr/points?url={z_url}&variable=temp&resampling=nearest"), &json!({ "coordinates": [[-122.45, 37.95], [10.0, 10.0]] })).await;
     assert_eq!(st_z, StatusCode::OK, "zarr batch failed: {r_z}");
     let z0 = r_z["values"][0][0].as_f64().unwrap();
-    assert!(z0.is_finite() && z0 > 0.0);
+    assert!((z0 - 1010.0).abs() < 1e-6, "expected cell (10, 10) = 1010, got {z0}");
     assert_eq!(r_z["values"][1], json!([null]));
 
     // Exact match against GET /zarr/point/{lon},{lat}
