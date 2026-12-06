@@ -420,12 +420,7 @@ pub(super) async fn handle_get_contours(
     let plan = RenderPlan {
         style: RenderStyle::Vector {
             band_1based: 1, math: render_spec.expr, mode: mode_extract,
-            spec: cogzilla_tiler::ContourExtractSpec {
-                increment: contour_spec.increment as f32,
-                minz: contour_spec.minz.map(|v| v as f32),
-                maxz: contour_spec.maxz.map(|v| v as f32),
-                max_levels: cogzilla_tiler::MAX_CONTOUR_LEVELS,
-            },
+            spec: contour_spec,
             mvt_extent: 4096, mvt_buffer: 0, corner_lattice: false,
         },
         format: plan_fmt, resample, unscale: q.common.unscale, nodata_override: q.common.nodata,

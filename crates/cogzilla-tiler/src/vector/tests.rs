@@ -57,3 +57,17 @@ fn contour_extract_spec_rejects_non_finite_minz_maxz() {
     assert!(ContourExtractSpec::from_opts(Some(10.0), Some(f64::NEG_INFINITY), Some(100.0)).is_err());
     assert!(ContourExtractSpec::from_opts(Some(10.0), Some(100.0), Some(100.0)).is_ok());
 }
+
+#[test]
+fn contour_extract_spec_enforces_custom_max_levels() {
+    let spec = ContourExtractSpec {
+        increment: 10.0,
+        minz: None,
+        maxz: None,
+        max_levels: 3,
+    };
+    assert!(resolve_contour_levels(0.0, 20.0, &spec).is_ok());
+    assert!(resolve_contour_levels(0.0, 50.0, &spec).is_err());
+    assert!(resolve_isoband_breaks(0.0, 20.0, &spec).is_ok());
+    assert!(resolve_isoband_breaks(0.0, 50.0, &spec).is_err());
+}

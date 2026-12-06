@@ -23,6 +23,7 @@ use cogzilla_kernel::{
     LuptonParams, OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
 };
 use cogzilla_proj::CrsModel;
+use crate::error::TilerError;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::StatsOptions;
 use serde::{Deserialize, Serialize};
@@ -178,14 +179,15 @@ impl std::str::FromStr for VectorExtractMode {
 /// Level specification for marching-squares contours and isobands.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContourExtractSpec {
-    /// Contour interval in band/elevation units (default: `100.0`).
-    pub increment: f32,
+    /// Contour interval in band/elevation units (default: `100.0`; HTTP/endpoint default via
+    /// [`Self::from_opts`]: [`crate::vector::DEFAULT_CONTOUR_INCREMENT`]).
+    pub increment: f64,
     /// Optional minimum contour level in band/elevation units; uses data minimum when `None`
     /// (default: `None`).
-    pub minz: Option<f32>,
+    pub minz: Option<f64>,
     /// Optional maximum contour level in band/elevation units; uses data maximum when `None`
     /// (default: `None`).
-    pub maxz: Option<f32>,
+    pub maxz: Option<f64>,
     /// Upper bound on generated contour levels to cap extraction work
     /// (default: [`MAX_CONTOUR_LEVELS`]).
     pub max_levels: usize,
@@ -199,6 +201,70 @@ impl Default for ContourExtractSpec {
             maxz: None,
             max_levels: MAX_CONTOUR_LEVELS,
         }
+    }
+}
+
+impl ContourExtractSpec {
+    /// Construct and validate a [`ContourExtractSpec`] from optional query/API parameters,
+    /// defaulting `increment` to [`crate::vector::DEFAULT_CONTOUR_INCREMENT`] and `max_levels`
+    /// to [`MAX_CONTOUR_LEVELS`].
+    pub fn from_opts(
+        increment: Option<f64>,
+        minz: Option<f64>,
+        maxz: Option<f64>,
+    ) -> Result<Self, TilerError> {
+        let spec = Self {
+            increment: increment.unwrap_or(crate::vector::DEFAULT_CONTOUR_INCREMENT),
+            minz,
+            maxz,
+            max_levels: MAX_CONTOUR_LEVELS,
+        };
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Validate that `increment` is finite and positive, any `minz`/`maxz` bounds are finite
+    /// with `minz <= maxz`, and `max_levels >= 1`.
+    pub fn validate(&self) -> Result<(), TilerError> {
+        if !self.increment.is_finite() || self.increment <= 0.0 {
+            return Err(TilerError::BadRequest(format!(
+                "invalid contour increment '{}': must be finite and > 0",
+                self.increment
+            )));
+        }
+        if let Some(lo) = self.minz
+            && !lo.is_finite()
+        {
+            return Err(TilerError::BadRequest(format!(
+                "invalid contour minz '{lo}': must be finite"
+            )));
+        }
+        if let Some(hi) = self.maxz
+            && !hi.is_finite()
+        {
+            return Err(TilerError::BadRequest(format!(
+                "invalid contour maxz '{hi}': must be finite"
+            )));
+        }
+        if let (Some(lo), Some(hi)) = (self.minz, self.maxz)
+            && lo > hi
+        {
+            return Err(TilerError::BadRequest(format!(
+                "invalid contour bounds: minz ({lo}) must be <= maxz ({hi})"
+            )));
+        }
+        if self.max_levels == 0 {
+            return Err(TilerError::BadRequest(
+                "invalid contour max_levels '0': must be >= 1".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Effective level cap: `self.max_levels` clamped to the hard DoS limit [`MAX_CONTOUR_LEVELS`].
+    #[inline]
+    pub fn effective_max_levels(&self) -> usize {
+        self.max_levels.clamp(1, MAX_CONTOUR_LEVELS)
     }
 }
 

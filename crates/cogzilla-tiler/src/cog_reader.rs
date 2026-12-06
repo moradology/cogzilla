@@ -34,9 +34,7 @@ use crate::statistics::compute_statistics_with_options_and_ortho;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::vector::sample_cog_scalar_grid_with_ortho;
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
-use crate::vector::{
-    ContourExtractSpec as VectorContourSpec, extract_vector_geojson, extract_vector_mvt,
-};
+use crate::vector::{VectorTileFormat, encode_vector_grid_bytes};
 
 /// Cheaply cloneable COG dataset reader backed by any [`CogBlockStore`] (`CogStore`,
 /// `MemoryByteStore`, `FetchByteStore`, `CogSource`).
@@ -704,28 +702,25 @@ pub(crate) fn encode_vector_grid(
         ContourGrid::from_pixel_centers(grid_bbox, w, h, grid_vals)
     }
     .map_err(TilerError::BadRequest)?;
-    let vec_spec = VectorContourSpec::from_opts(
-        Some(f64::from(spec.increment)),
-        spec.minz.map(f64::from),
-        spec.maxz.map(f64::from),
-    )?;
-    let bytes = match format {
-        TilerOutputFormat::Mvt => {
-            extract_vector_mvt(&grid, clip_bbox, mode, &vec_spec, mvt_buffer)?
-        }
-        TilerOutputFormat::GeoJson => extract_vector_geojson(
-            &grid,
-            &target_geobox.crs,
-            geojson_crs.unwrap_or(&CrsModel::Geographic),
-            mode,
-            &vec_spec,
-        )?,
+    let vfmt = match format {
+        TilerOutputFormat::Mvt => VectorTileFormat::Mvt,
+        TilerOutputFormat::GeoJson => VectorTileFormat::GeoJson,
         _ => {
             return Err(TilerError::BadRequest(
                 "vector style requires MVT or GeoJSON output format".into(),
             ));
         }
     };
+    let bytes = encode_vector_grid_bytes(
+        &grid,
+        clip_bbox,
+        &target_geobox.crs,
+        geojson_crs.unwrap_or(&CrsModel::Geographic),
+        mode,
+        spec,
+        mvt_buffer,
+        vfmt,
+    )?;
     Ok(EncodedOutput {
         bytes: Bytes::from(bytes),
         content_type: format.content_type(),
