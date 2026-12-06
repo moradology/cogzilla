@@ -1419,103 +1419,25 @@ mod tests {
 
     /// Build a valid uncompressed single-band uint8 EPSG:4326 GeoTIFF covering `[0, 0, w, h]`.
     fn make_minimal_geotiff(width: u32, height: u32, fill: u8) -> Vec<u8> {
-        let pixel_data = vec![fill; (width * height) as usize];
-        let ifd_offset: u32 = 8;
-        let scale_offset: u32 = 176;
-        let tie_offset: u32 = 200;
-        let geokey_offset: u32 = 248;
-        let strip_offset: u32 = 272;
-
-        let entries: [(u16, u16, u32, u32); 13] = [
-            (256, 4, 1, width),
-            (257, 4, 1, height),
-            (258, 3, 1, 8),
-            (259, 3, 1, 1),
-            (262, 3, 1, 1),
-            (273, 4, 1, strip_offset),
-            (277, 3, 1, 1),
-            (278, 4, 1, height),
-            (279, 4, 1, pixel_data.len() as u32),
-            (339, 3, 1, 1),
-            (33550, 12, 3, scale_offset),
-            (33922, 12, 6, tie_offset),
-            (34735, 3, 8, geokey_offset),
-        ];
-
-        let mut buf = Vec::with_capacity(strip_offset as usize + pixel_data.len());
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&ifd_offset.to_le_bytes());
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, typ, count, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&typ.to_le_bytes());
-            buf.extend_from_slice(&count.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.resize(scale_offset as usize, 0);
-        for v in [1.0f64, 1.0, 0.0] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in [0.0f64, 0.0, 0.0, 0.0, height as f64, 0.0] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in [1u16, 1, 0, 1, 2048, 0, 1, 4326] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        buf.resize(strip_offset as usize, 0);
-        buf.extend_from_slice(&pixel_data);
-        buf
+        cogzilla_tiler::deps::tiff::fixture::GeoTiffBuilder::new(width, height)
+            .build_raw_ifd(1, 8, 1, &vec![fill; (width * height) as usize])
     }
 
     /// Write a 3D `(time=4, y=4, x=4)` Zarr v2 consolidated store on disk where slice `t` has
     /// constant value `10.0 + 10.0 * t`.
     fn write_temporal_zarr_v2(root: &Path) {
-        let zmeta = serde_json::json!({
-            "zarr_consolidated_format": 1,
-            "metadata": {
-                ".zgroup": { "zarr_format": 2 },
-                ".zattrs": {},
-                "time/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "time/.zattrs": { "_ARRAY_DIMENSIONS": ["time"] },
-                "x/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
-                "y/.zarray": {
-                    "zarr_format": 2, "shape": [4], "chunks": [4],
-                    "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
-                },
-                "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
-                "temp/.zarray": {
-                    "zarr_format": 2, "shape": [4, 4, 4], "chunks": [2, 4, 4],
-                    "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-                },
-                "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["time", "y", "x"] }
-            }
-        });
-        std::fs::write(root.join(".zmetadata"), zmeta.to_string()).unwrap();
-        for sub in ["time", "x", "y", "temp"] {
-            std::fs::create_dir_all(root.join(sub)).unwrap();
-        }
-        let f64_bytes = |vals: &[f64]| -> Vec<u8> {
-            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-        };
-        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
-            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
-        };
-        std::fs::write(root.join("time/0"), f64_bytes(&[0.0, 1.0, 2.0, 3.0])).unwrap();
-        std::fs::write(root.join("x/0"), f64_bytes(&[0.5, 1.5, 2.5, 3.5])).unwrap();
-        std::fs::write(root.join("y/0"), f64_bytes(&[3.5, 2.5, 1.5, 0.5])).unwrap();
+        let f32_bytes = |vals: &[f32]| vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
         let c0: Vec<f32> = (0..2).flat_map(|t| vec![10.0 + 10.0 * (t as f32); 16]).collect();
         let c1: Vec<f32> = (2..4).flat_map(|t| vec![10.0 + 10.0 * (t as f32); 16]).collect();
-        std::fs::write(root.join("temp/0.0.0"), f32_bytes(&c0)).unwrap();
-        std::fs::write(root.join("temp/1.0.0"), f32_bytes(&c1)).unwrap();
+        cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+            .consolidated(true)
+            .coord_f64("time", &[0.0, 1.0, 2.0, 3.0], serde_json::json!({}))
+            .coord_f64("x", &[0.5, 1.5, 2.5, 3.5], serde_json::json!({ "standard_name": "longitude" }))
+            .coord_f64("y", &[3.5, 2.5, 1.5, 0.5], serde_json::json!({ "standard_name": "latitude" }))
+            .array_meta("temp", &[4, 4, 4], &[2, 4, 4], "<f4", &["time", "y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+            .chunk("temp", &[0, 0, 0], f32_bytes(&c0))
+            .chunk("temp", &[1, 0, 0], f32_bytes(&c1))
+            .write_to_dir(root);
     }
 
     #[test]
