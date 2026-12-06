@@ -7,10 +7,7 @@ use std::sync::Arc;
 use cogzilla_raster::{PixelWindow, Sample, SampleType, SampleValue, Size};
 
 use crate::geo::read_coord_1d_values_with_caps;
-use crate::reader::{
-    ChunkWindow, ExactInt64NodataList, RawChunkPlanesRequest, ValidRangeFilter,
-    read_raw_chunk_planes_with_slices_and_caps, resolve_exact_int64_nodata,
-};
+use crate::reader::{ChunkWindow, RawChunkPlanesRequest, read_raw_chunk_planes_with_slices_and_caps};
 use crate::sel::{CfTimeUnits, SelDimSpec, SelMethod, resolve_sel_indices_values};
 use crate::select::{ArrangedDims, arrange_dims};
 use crate::store::ZarrStore;
@@ -829,119 +826,25 @@ fn assemble_window_data(
     })
 }
 
-#[inline]
-pub(crate) fn is_f64_valid(v: f64, nodata: &[f64], valid_range: ValidRangeFilter) -> bool {
-    if v.is_nan() {
-        return false;
-    }
-    if nodata.iter().any(|&nd| !nd.is_nan() && v == nd) {
-        return false;
-    }
-    !valid_range.rejects_f64(v)
-}
-
-fn mark_f64_valid<T: Copy>(
-    vals: &[T],
-    valid: &mut [bool],
-    nodata: &[f64],
-    valid_range: ValidRangeFilter,
-    to_f64: impl Fn(T) -> f64,
-) {
-    for (&v, ok) in vals.iter().zip(valid.iter_mut()) {
-        *ok = is_f64_valid(to_f64(v), nodata, valid_range);
-    }
-}
-
 pub(crate) fn cf_validity(meta: &ArrayMeta, data: &ZarrWindowData) -> Vec<bool> {
-    let mut valid = vec![true; data.len()];
-    compute_cf_validity(
-        meta.dtype,
-        data,
-        &meta.nodata_values(),
-        &meta.complex_nodata_values(),
-        resolve_exact_int64_nodata(meta, None).as_ref(),
-        ValidRangeFilter::from_meta(meta),
-        &mut valid,
-    );
-    valid
-}
-
-fn compute_cf_validity(
-    dtype: SampleType,
-    data: &ZarrWindowData,
-    nodata_values: &[f64],
-    complex_nodata: &[(f64, f64)],
-    exact_int64_nodata: Option<&ExactInt64NodataList>,
-    valid_range: ValidRangeFilter,
-    valid: &mut [bool],
-) {
-    match data {
-        ZarrWindowData::U8(vals) => mark_f64_valid(vals, valid, nodata_values, valid_range, f64::from),
-        ZarrWindowData::I8(vals) => mark_f64_valid(vals, valid, nodata_values, valid_range, f64::from),
-        ZarrWindowData::U16(vals) => mark_f64_valid(vals, valid, nodata_values, valid_range, f64::from),
-        ZarrWindowData::I16(vals) => mark_f64_valid(vals, valid, nodata_values, valid_range, f64::from),
-        ZarrWindowData::U32(vals) => mark_f64_valid(vals, valid, nodata_values, valid_range, f64::from),
-        ZarrWindowData::I32(vals) => mark_f64_valid(vals, valid, nodata_values, valid_range, f64::from),
-        ZarrWindowData::F64(vals) => mark_f64_valid(vals, valid, nodata_values, valid_range, |v| v),
-        ZarrWindowData::I64(vals) => {
-            let exact = match exact_int64_nodata {
-                Some(ExactInt64NodataList::I64(list)) => list.as_slice(),
-                _ => &[],
-            };
-            for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = !exact.contains(v) && !valid_range.rejects_i64(*v);
-            }
-        }
-        ZarrWindowData::U64(vals) => {
-            let exact = match exact_int64_nodata {
-                Some(ExactInt64NodataList::U64(list)) => list.as_slice(),
-                _ => &[],
-            };
-            for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = !exact.contains(v) && !valid_range.rejects_u64(*v);
-            }
-        }
-        ZarrWindowData::F32(vals) => {
-            // Quantize CF nodata sentinels to packed sample precision so e.g. `0.1_f32` or
-            // `crate::packed_f16(0.1)` matches `_FillValue: 0.1` / `missing_value: 0.1` (#1882).
-            // Drop finite sentinels that overflow to ±Inf in the narrower packed dtype so they
-            // cannot spuriously mask stored ±Inf samples.
-            let nd_f32s = packed_float_nodata(dtype, nodata_values);
-            for (v, ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = !v.is_nan()
-                    && !nd_f32s.contains(v)
-                    && !valid_range.rejects_f64(f64::from(*v));
-            }
-        }
-        ZarrWindowData::ComplexF32(vals) => {
-            for (&(re, im), ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = re.is_finite()
-                    && im.is_finite()
-                    && !complex_nodata.iter().any(|&(nr, ni)| {
-                        !nr.is_nan() && !ni.is_nan() && re == (nr as f32) && im == (ni as f32)
-                    });
-            }
-        }
-        ZarrWindowData::ComplexF64(vals) => {
-            for (&(re, im), ok) in vals.iter().zip(valid.iter_mut()) {
-                *ok = re.is_finite()
-                    && im.is_finite()
-                    && !complex_nodata
-                        .iter()
-                        .any(|&(nr, ni)| !nr.is_nan() && !ni.is_nan() && re == nr && im == ni);
-            }
-        }
+    use crate::validity::PackedValidity as P;
+    use ZarrWindowData as D;
+    let validity = P::from_meta(meta, None);
+    match (&validity, data) {
+        (P::U8(r), D::U8(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
+        (P::I8(r), D::I8(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
+        (P::U16(r), D::U16(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
+        (P::I16(r), D::I16(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
+        (P::U32(r), D::U32(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
+        (P::I32(r), D::I32(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
+        (P::U64(r), D::U64(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
+        (P::I64(r), D::I64(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
+        (P::F64(r), D::F64(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
+        (P::F16(r) | P::F32(r), D::F32(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
+        (P::CInt16(r) | P::CFloat32(r), D::ComplexF32(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
+        (P::CInt32(r) | P::CFloat64(r), D::ComplexF64(v)) => v.iter().map(|&x| r.accepts(x)).collect(),
+        _ => unreachable!("window buffer must match its packed dtype"),
     }
-}
-
-pub(crate) fn packed_float_nodata(dtype: SampleType, values: &[f64]) -> Vec<f32> {
-    values
-        .iter()
-        .filter_map(|&v| {
-            let q = if dtype == SampleType::Float16 { crate::packed_f16(v).to_f32() } else { v as f32 };
-            (!v.is_nan() && (!v.is_finite() || q.is_finite())).then_some(q)
-        })
-        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -1143,62 +1046,44 @@ mod tests {
 
     #[test]
     fn cf_validity_and_scaling_handle_nodata_valid_range_exact_int64_and_complex() {
-        let none_range = ValidRangeFilter::default();
-        let range_0_10 = ValidRangeFilter {
-            min: Some(crate::select::ExactValidBound::Float(0.0)),
-            max: Some(crate::select::ExactValidBound::Float(10.0)),
-        };
-        assert!(!is_f64_valid(f64::NAN, &[], none_range));
-        assert!(!is_f64_valid(-9999.0, &[-9999.0, f64::NAN], none_range));
-        assert!(is_f64_valid(0.0, &[f64::NAN], range_0_10));
-        assert!(is_f64_valid(10.0, &[], range_0_10));
-        assert!(!is_f64_valid(-0.1, &[], range_0_10));
-        assert!(!is_f64_valid(10.1, &[], range_0_10));
+        let values = ZarrWindowData::F64(vec![f64::NAN, -9999.0, 0.0, 10.0, -0.1, 10.1]);
+        let meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[1,6],"chunks":[1,6],"dtype":"<f8","fill_value":null}"#,
+            Some(br#"{"valid_range":[0,10],"missing_value":-9999}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            cf_validity(&meta, &values),
+            [false, false, true, true, false, false]
+        );
 
         // Exact i64 nodata distinguishes values above 2^53
         let big_nd: i64 = (1_i64 << 55) + 1;
         let big_ok: i64 = (1_i64 << 55) + 2;
         let data_i64 = ZarrWindowData::I64(vec![big_nd, big_ok]);
-        let mut valid_i64 = vec![true; 2];
-        compute_cf_validity(
-            SampleType::Int64,
-            &data_i64,
-            &[],
-            &[],
-            Some(&ExactInt64NodataList::I64(vec![big_nd])),
-            none_range,
-            &mut valid_i64,
-        );
+        let cf_meta = |dtype: &str, missing: serde_json::Value| {
+            ArrayMeta::from_v2(
+                format!(
+                    r#"{{"zarr_format":2,"shape":[1,2],"chunks":[1,2],"dtype":"{dtype}","fill_value":null}}"#
+                )
+                .as_bytes(),
+                Some(&serde_json::to_vec(&serde_json::json!({"missing_value": missing})).unwrap()),
+            )
+            .unwrap()
+        };
+        let valid_i64 = cf_validity(&cf_meta("<i8", big_nd.into()), &data_i64);
         assert_eq!(valid_i64, vec![false, true]);
 
         // Exact u64 nodata
         let ubig_nd: u64 = (1_u64 << 55) + 3;
         let ubig_ok: u64 = (1_u64 << 55) + 4;
         let data_u64 = ZarrWindowData::U64(vec![ubig_nd, ubig_ok]);
-        let mut valid_u64 = vec![true; 2];
-        compute_cf_validity(
-            SampleType::Uint64,
-            &data_u64,
-            &[],
-            &[],
-            Some(&ExactInt64NodataList::U64(vec![ubig_nd])),
-            none_range,
-            &mut valid_u64,
-        );
+        let valid_u64 = cf_validity(&cf_meta("<u8", ubig_nd.into()), &data_u64);
         assert_eq!(valid_u64, vec![false, true]);
 
         // Complex validity checks finiteness and scaling uses hypot magnitude
         let data_c = ZarrWindowData::ComplexF32(vec![(3.0, 4.0), (f32::NAN, 1.0), (1.0, f32::INFINITY)]);
-        let mut valid_c = vec![true; 3];
-        compute_cf_validity(
-            SampleType::CFloat32,
-            &data_c,
-            &[],
-            &[],
-            None,
-            none_range,
-            &mut valid_c,
-        );
+        let valid_c = cf_validity(&cf_meta("<c8", serde_json::Value::Null), &data_c);
         assert_eq!(valid_c, vec![true, false, false]);
         let scaled_c =
             scale_window_to_f64(&data_c, &valid_c, CfPacking { scale: 2.0, offset: 1.0, integers: Some((2, 1)) });
