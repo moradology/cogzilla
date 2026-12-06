@@ -101,44 +101,33 @@ fn eval_multidir_dot(gx: f32, gy: f32) -> f32 {
     return (weighted_p * params.sun_e + params.sun_u) / sqrt(r_sq + 1.0);
 }
 
-fn oklab_modulate_rgba8(word: u32, dot: f32, flat_dot: f32, blend_in: f32) -> u32 {
-    let blend = clamp(blend_in, 0.0, 1.0);
-    if (blend <= 0.0) {
-        return word;
-    }
+fn srgb_u32_to_oklab(word: u32) -> vec3<f32> {
     let lr = srgb_u32_to_lin(word & 0xffu);
     let lg = srgb_u32_to_lin((word >> 8u) & 0xffu);
     let lb = srgb_u32_to_lin((word >> 16u) & 0xffu);
 
-    let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
-    let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
-    let s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
+    let l_ = pow(max(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb, 0.0), 1.0 / 3.0);
+    let m_ = pow(max(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb, 0.0), 1.0 / 3.0);
+    let s_ = pow(max(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb, 0.0), 1.0 / 3.0);
 
-    let l_ = pow(max(l, 0.0), 1.0 / 3.0);
-    let m_ = pow(max(m, 0.0), 1.0 / 3.0);
-    let s_ = pow(max(s, 0.0), 1.0 / 3.0);
+    return vec3<f32>(
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    );
+}
 
-    let l_ok = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
-    let a_ok = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
-    let b_ok = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
-
+fn oklab_hillshade_l(l_ok: f32, dot: f32, flat_dot: f32, blend: f32) -> f32 {
     let delta = dot - flat_dot;
-    var rel: f32;
-    if (delta >= 0.0) {
-        rel = delta / max(1.0 - flat_dot, 1e-4);
-    } else {
-        rel = delta / max(1.0 + flat_dot, 1e-4);
-    }
-    rel = clamp(rel, -1.0, 1.0);
-
-    var l_new: f32;
+    let denom = select(max(1.0 + flat_dot, 1e-4), max(1.0 - flat_dot, 1e-4), delta >= 0.0);
+    let rel = clamp(delta / denom, -1.0, 1.0);
     if (rel >= 0.0) {
-        l_new = l_ok + (1.0 - l_ok) * rel * blend * 0.65;
-    } else {
-        l_new = l_ok * (1.0 + rel * blend * 0.85);
+        return l_ok + (1.0 - l_ok) * rel * blend * 0.65;
     }
-    l_new = clamp(l_new, 0.0, 1.0);
+    return l_ok * (1.0 + rel * blend * 0.85);
+}
 
+fn oklab_to_srgb_rgba8(l_new: f32, a_ok: f32, b_ok: f32) -> u32 {
     let l_p = l_new + 0.3963377774 * a_ok + 0.2158037573 * b_ok;
     let m_p = l_new - 0.1055613458 * a_ok - 0.0638541728 * b_ok;
     let s_p = l_new - 0.0894841775 * a_ok - 1.2914855480 * b_ok;
@@ -179,6 +168,16 @@ fn oklab_modulate_rgba8(word: u32, dot: f32, flat_dot: f32, blend_in: f32) -> u3
     let g8 = lin_to_srgb_u32_rounded(og);
     let b8 = lin_to_srgb_u32_rounded(ob);
     return r8 | (g8 << 8u) | (b8 << 16u) | 0xff000000u;
+}
+
+fn oklab_modulate_rgba8(word: u32, dot: f32, flat_dot: f32, blend_in: f32) -> u32 {
+    let blend = clamp(blend_in, 0.0, 1.0);
+    if (blend <= 0.0) {
+        return word;
+    }
+    let lab = srgb_u32_to_oklab(word);
+    let l_new = clamp(oklab_hillshade_l(lab.x, dot, flat_dot, blend), 0.0, 1.0);
+    return oklab_to_srgb_rgba8(l_new, lab.y, lab.z);
 }
 
 fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
@@ -512,24 +511,15 @@ fn dem_horn_f32(
 }
 
 /// Fused resample + 18x18 shared-memory Horn 3x3 -> packed IndexedU8 (4 pixels per u32, 4x smaller readback).
-@compute @workgroup_size(16, 16, 1)
-fn dem_horn_indexed_u8(
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(global_invocation_id) gid: vec3<u32>,
-) {
-    load_shared_tile(wg_id, lid);
-
-    let px = gid.x;
-    let py = gid.y;
-    var q: u32 = 0u;
-    if (px < params.dst_w && py < params.dst_h) {
-        let val = eval_dem_from_shared(lid.x, lid.y);
-        if (is_finite_f32(val)) {
-            let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-            q = max(1u, u32(scaled));
-        }
+fn quantize_indexed_u8(val: f32) -> u32 {
+    if (!is_finite_f32(val)) {
+        return 0u;
     }
+    let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
+    return max(1u, u32(scaled));
+}
+
+fn flush_shared_indexed_u8(lid: vec3<u32>, px: u32, py: u32, q: u32) {
     shared_idx[lid.y * 16u + lid.x] = q;
     workgroupBarrier();
 
@@ -547,6 +537,23 @@ fn dem_horn_indexed_u8(
                 (p0 & 0xffu) | ((p1 & 0xffu) << 8u) | ((p2 & 0xffu) << 16u) | ((p3 & 0xffu) << 24u);
         }
     }
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn dem_horn_indexed_u8(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    load_shared_tile(wg_id, lid);
+
+    let px = gid.x;
+    let py = gid.y;
+    var q: u32 = 0u;
+    if (px < params.dst_w && py < params.dst_h) {
+        q = quantize_indexed_u8(eval_dem_from_shared(lid.x, lid.y));
+    }
+    flush_shared_indexed_u8(lid, px, py, q);
 }
 
 fn eval_terrain_rgb_u32(elev: f32) -> u32 {
@@ -840,28 +847,9 @@ fn tpi_vert_indexed_u8(
     let py = gid.y;
     var q: u32 = 0u;
     if (px < params.dst_w && py < params.dst_h) {
-        let val = eval_tpi_from_vert(px, py, lid.x, lid.y, r);
-        if (is_finite_f32(val)) {
-            let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-            q = max(1u, u32(scaled));
-        }
+        q = quantize_indexed_u8(eval_tpi_from_vert(px, py, lid.x, lid.y, r));
     }
-    shared_idx[lid.y * 16u + lid.x] = q;
-    workgroupBarrier();
-
-    if ((lid.x & 3u) == 0u && py < params.dst_h) {
-        let word_x = px >> 2u;
-        let words_per_row = (params.dst_w + 3u) >> 2u;
-        if (word_x < words_per_row) {
-            let base = lid.y * 16u + lid.x;
-            let p0 = shared_idx[base];
-            let p1 = shared_idx[base + 1u];
-            let p2 = shared_idx[base + 2u];
-            let p3 = shared_idx[base + 3u];
-            dst_words[py * words_per_row + word_x] =
-                (p0 & 0xffu) | ((p1 & 0xffu) << 8u) | ((p2 & 0xffu) << 16u) | ((p3 & 0xffu) << 24u);
-        }
-    }
+    flush_shared_indexed_u8(lid, px, py, q);
 }
 
 const TAU_F32: f32 = 6.283185307179586;
@@ -1012,84 +1000,15 @@ fn oklab_modulate_rgba8_horizon(
         dot = shadow_target + (dot - shadow_target) * clamp(shadow_lit, 0.0, 1.0);
     }
 
-    let lr = srgb_u32_to_lin(word & 0xffu);
-    let lg = srgb_u32_to_lin((word >> 8u) & 0xffu);
-    let lb = srgb_u32_to_lin((word >> 16u) & 0xffu);
-
-    let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
-    let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
-    let s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
-
-    let l_ = pow(max(l, 0.0), 1.0 / 3.0);
-    let m_ = pow(max(m, 0.0), 1.0 / 3.0);
-    let s_ = pow(max(s, 0.0), 1.0 / 3.0);
-
-    let l_ok = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
-    let a_ok = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
-    let b_ok = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
-
-    var l_new = l_ok;
+    let lab = srgb_u32_to_oklab(word);
+    var l_new = lab.x;
     if (blend > 0.0) {
-        let delta = dot - flat_dot;
-        var rel: f32;
-        if (delta >= 0.0) {
-            rel = delta / max(1.0 - flat_dot, 1e-4);
-        } else {
-            rel = delta / max(1.0 + flat_dot, 1e-4);
-        }
-        rel = clamp(rel, -1.0, 1.0);
-        if (rel >= 0.0) {
-            l_new = l_ok + (1.0 - l_ok) * rel * blend * 0.65;
-        } else {
-            l_new = l_ok * (1.0 + rel * blend * 0.85);
-        }
+        l_new = oklab_hillshade_l(lab.x, dot, flat_dot, blend);
     }
     if (amb > 0.0) {
-        let svf_factor = 1.0 - amb * (1.0 - clamp(svf, 0.0, 1.0));
-        l_new = l_new * svf_factor;
+        l_new = l_new * (1.0 - amb * (1.0 - clamp(svf, 0.0, 1.0)));
     }
-    l_new = clamp(l_new, 0.0, 1.0);
-
-    let l_p = l_new + 0.3963377774 * a_ok + 0.2158037573 * b_ok;
-    let m_p = l_new - 0.1055613458 * a_ok - 0.0638541728 * b_ok;
-    let s_p = l_new - 0.0894841775 * a_ok - 1.2914855480 * b_ok;
-
-    let l3 = l_p * l_p * l_p;
-    let m3 = m_p * m_p * m_p;
-    let s3 = s_p * s_p * s_p;
-
-    var or_ = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
-    var og = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
-    var ob = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
-
-    let g_gray = clamp(l_new * l_new * l_new, 0.0, 1.0);
-    var t: f32 = 1.0;
-    if (or_ < 0.0) {
-        t = min(t, g_gray / max(g_gray - or_, 1e-6));
-    } else if (or_ > 1.0) {
-        t = min(t, (1.0 - g_gray) / max(or_ - g_gray, 1e-6));
-    }
-    if (og < 0.0) {
-        t = min(t, g_gray / max(g_gray - og, 1e-6));
-    } else if (og > 1.0) {
-        t = min(t, (1.0 - g_gray) / max(og - g_gray, 1e-6));
-    }
-    if (ob < 0.0) {
-        t = min(t, g_gray / max(g_gray - ob, 1e-6));
-    } else if (ob > 1.0) {
-        t = min(t, (1.0 - g_gray) / max(ob - g_gray, 1e-6));
-    }
-    if (t < 1.0) {
-        let tc = max(t, 0.0);
-        or_ = g_gray + tc * (or_ - g_gray);
-        og = g_gray + tc * (og - g_gray);
-        ob = g_gray + tc * (ob - g_gray);
-    }
-
-    let r8 = lin_to_srgb_u32_rounded(or_);
-    let g8 = lin_to_srgb_u32_rounded(og);
-    let b8 = lin_to_srgb_u32_rounded(ob);
-    return r8 | (g8 << 8u) | (b8 << 16u) | 0xff000000u;
+    return oklab_to_srgb_rgba8(clamp(l_new, 0.0, 1.0), lab.y, lab.z);
 }
 
 /// Global/L1-cached horizon ray-marching (`svf`, `openness`, `shadows`) -> RGBA8.
@@ -1131,28 +1050,9 @@ fn dem_horizon_indexed_u8(
     let py = gid.y;
     var q: u32 = 0u;
     if (px < params.dst_w && py < params.dst_h) {
-        let val = eval_horizon_pixel(px, py);
-        if (is_finite_f32(val)) {
-            let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
-            q = max(1u, u32(scaled));
-        }
+        q = quantize_indexed_u8(eval_horizon_pixel(px, py));
     }
-    shared_idx[lid.y * 16u + lid.x] = q;
-    workgroupBarrier();
-
-    if ((lid.x & 3u) == 0u && py < params.dst_h) {
-        let word_x = px >> 2u;
-        let words_per_row = (params.dst_w + 3u) >> 2u;
-        if (word_x < words_per_row) {
-            let base = lid.y * 16u + lid.x;
-            let p0 = shared_idx[base];
-            let p1 = shared_idx[base + 1u];
-            let p2 = shared_idx[base + 2u];
-            let p3 = shared_idx[base + 3u];
-            dst_words[py * words_per_row + word_x] =
-                (p0 & 0xffu) | ((p1 & 0xffu) << 8u) | ((p2 & 0xffu) << 16u) | ((p3 & 0xffu) << 24u);
-        }
-    }
+    flush_shared_indexed_u8(lid, px, py, q);
 }
 
 /// Global/L1-cached fused shaded relief with cast shadows & SVF ambient occlusion -> RGBA8.
