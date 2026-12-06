@@ -35,9 +35,6 @@ pub struct ResolvedCogGrid {
     pub widen_kernel: bool,
     pub cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
     pub band_scale_offsets: Vec<(f32, f32)>,
-    pub is_single_planar: bool,
-    pub planar_bands: Vec<u16>,
-    pub single_cog: bool,
     pub src_bands_1based: Vec<u16>,
     pub(crate) bound_planes: BoundPlanes,
 }
@@ -186,9 +183,6 @@ pub(super) async fn resolve_grid_with_ortho<S: CogBlockStore>(
         widen_kernel: geom.widen_kernel,
         cog_tiles,
         band_scale_offsets,
-        is_single_planar,
-        planar_bands,
-        single_cog: bound_planes.single_cog,
         src_bands_1based: src_bands_1based.to_vec(),
         bound_planes,
     }))

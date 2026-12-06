@@ -234,7 +234,7 @@ pub(super) fn compute_statistics_checked(
             mask_total_pixels, ..
         } => *mask_total_pixels,
     };
-    let capacity_hint = if poly_mask.is_some() {
+    let denom_pixels = if poly_mask.is_some() {
         mask_total_pixels
     } else {
         total_pixels
@@ -280,8 +280,7 @@ pub(super) fn compute_statistics_checked(
                 step,
                 tile_xs: &tile_xs,
                 tile_ys: &tile_ys,
-                total_pixels,
-                mask_total_pixels,
+                denom_pixels,
                 opts,
                 exprs,
                 gpu,
@@ -379,9 +378,9 @@ pub(super) fn compute_statistics_checked(
     let mut per_band: Vec<BandStatsAcc> = (0..count)
         .map(|b| {
             if unscale && band_unscale_needs_f64(cog, b) {
-                BandStatsAcc::Floats64(Vec::with_capacity(capacity_hint))
+                BandStatsAcc::Floats64(Vec::with_capacity(denom_pixels))
             } else {
-                BandStatsAcc::for_sample_type(ifd.sample_type, capacity_hint)
+                BandStatsAcc::for_sample_type(ifd.sample_type, denom_pixels)
             }
         })
         .collect();
@@ -434,12 +433,6 @@ pub(super) fn compute_statistics_checked(
             }
         }
     }
-
-    let denom_pixels = if poly_mask.is_some() {
-        mask_total_pixels
-    } else {
-        total_pixels
-    };
 
     let mut out = serde_json::Map::new();
     for (b, acc) in per_band.into_iter().enumerate() {

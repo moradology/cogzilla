@@ -184,6 +184,7 @@ async fn try_render_pansharpen_gpu<S: CogBlockStore>(
     let pan_src = build_band_source(&pan_grid, &pan_refs, pan_sc, pan_off, nodata_override);
 
     let ms_cache_key = ms_grid
+        .bound_planes
         .single_cog
         .then(|| {
             GpuBackend::multiband_key(

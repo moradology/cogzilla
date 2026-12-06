@@ -87,8 +87,7 @@ pub(super) struct ExprStatsParams<'a> {
     pub(super) step: usize,
     pub(super) tile_xs: &'a Option<Vec<Vec<usize>>>,
     pub(super) tile_ys: &'a Option<Vec<Vec<usize>>>,
-    pub(super) total_pixels: usize,
-    pub(super) mask_total_pixels: usize,
+    pub(super) denom_pixels: usize,
     pub(super) opts: &'a StatsOptions,
     pub(super) exprs: &'a [(String, cogzilla_kernel::ExprProgram)],
     pub(super) gpu: Option<&'a crate::gpu::GpuBackend>,
@@ -108,17 +107,11 @@ pub(super) fn compute_expression_statistics_cpu(
         step,
         tile_xs,
         tile_ys,
-        total_pixels,
-        mask_total_pixels,
+        denom_pixels,
         opts,
         exprs,
         gpu,
     } = *p;
-    let denom_pixels = if poly_mask.is_some() {
-        mask_total_pixels
-    } else {
-        total_pixels
-    };
     let tile_masks = match &fetched {
         StatsTiles::Chunky { tile_masks, .. } | StatsTiles::Planar { tile_masks, .. } => tile_masks,
     };
