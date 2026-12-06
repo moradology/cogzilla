@@ -1,4 +1,5 @@
 use super::*;
+use cogzilla_kernel::ResampleMode;
 use std::sync::atomic::Ordering;
 
 use cogzilla_io::MemoryByteStore;

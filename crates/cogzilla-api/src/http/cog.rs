@@ -567,12 +567,12 @@ pub(super) async fn cog_point_json(
     } else {
         MultiCogReader::new(Arc::clone(&engine.tiler), cogs).point(lon, lat, &opts).await?
     };
-    let mut json = serde_json::json!({
-        "coordinates": if coord_crs.is_some() { [x, y] } else { pt.coordinates },
-        "values": pt.values,
-        "band_names": pt.band_names,
-        "band_descriptions": pt.band_names,
-    });
+    let mut json = crate::http::request_helpers::point_result_json(
+        if coord_crs.is_some() { [x, y] } else { pt.coordinates },
+        &pt.values,
+        &pt.band_names,
+        &pt.band_names,
+    );
     apply_point_filters(&mut json, pq.expr_raw.as_deref(), &pq.bidx)?;
     Ok(json)
 }

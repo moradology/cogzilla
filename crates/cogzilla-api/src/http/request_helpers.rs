@@ -717,3 +717,21 @@ pub(crate) async fn ensure_sources_fresh_for_cache(
 
 #[cfg(test)]
 mod tests;
+
+/// Base `/point` JSON body `{coordinates, values, band_names, band_descriptions}` shared by the
+/// COG, STAC, PMTiles and mosaic point routes; callers add route-specific keys and apply
+/// `apply_point_filters`.
+pub(super) fn point_result_json<C, V, N, D>(coordinates: C, values: V, band_names: N, band_descriptions: D) -> serde_json::Value
+where
+    C: serde::Serialize,
+    V: serde::Serialize,
+    N: serde::Serialize,
+    D: serde::Serialize,
+{
+    serde_json::json!({
+        "coordinates": coordinates,
+        "values": values,
+        "band_names": band_names,
+        "band_descriptions": band_descriptions,
+    })
+}

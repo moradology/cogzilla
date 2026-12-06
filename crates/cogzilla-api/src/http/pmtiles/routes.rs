@@ -326,13 +326,8 @@ async fn handle_point(
                 (values, names.clone(), names)
             }
         };
-    let mut pt = json!({
-        "coordinates": [px, py],
-        "values": values_json,
-        "band_names": band_names,
-        "band_descriptions": band_descriptions,
-        "zoom": sample.zoom,
-    });
+    let mut pt = crate::http::request_helpers::point_result_json([px, py], values_json, band_names, band_descriptions);
+    pt["zoom"] = json!(sample.zoom);
     apply_point_filters(&mut pt, pq.expr_raw.as_deref(), &pq.bidx)?;
     Ok(json_ok(&pt, "application/json"))
 }

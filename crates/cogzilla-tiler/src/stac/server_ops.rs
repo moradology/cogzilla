@@ -7,7 +7,7 @@ use std::sync::Arc;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::expr_vm::ExprProgram;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
-use cogzilla_proj::{CrsModel, normalize_geographic_lon};
+use cogzilla_proj::CrsModel;
 use cogzilla_zonal::{
     PolygonMask, StatsOptions, compute_exact_grid_polygon_stats_in_crs,
 };
@@ -21,7 +21,7 @@ use crate::plan::RenderStyle;
 use crate::error::TilerError;
 use crate::geo::tile_box_intersects_cog;
 use crate::ortho::{OrthoOptions, resolve_cog_rpc, tile_box_intersects_rpc};
-use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
+use crate::point_batch::sample_single_cog_point;
 use crate::stac::item::EpochFootprintMode;
 use crate::stac::multi_asset::{le_bytes_to_f32_vec, render_mixed_raster_bbox_with_ortho};
 use crate::stac::native_assets::NativeStacAsset;
@@ -61,26 +61,7 @@ pub async fn query_cog_point_json<S: CogBlockStore>(
     nodata_override: Option<f64>,
     ortho: &OrthoOptions,
 ) -> Result<Value, TilerError> {
-    let Some(norm_lon) = normalize_geographic_lon(lon) else {
-        return Err(TilerError::NotFound(format!(
-            "point ({lon}, {lat}) is outside dataset bounds"
-        )));
-    };
-    let sampled = sample_cog_points_at_ifd_with_ortho(
-        ctx,
-        cog,
-        &[(norm_lon, lat)],
-        &CogPointSampleOptions {
-            ifd_idx: 0,
-            selected_bands_1based: None,
-            resample: ResampleMode::Nearest,
-            unscale,
-            nodata_override,
-            max_blocks: 0,
-            ortho,
-        },
-    )
-    .await?;
+    let sampled = sample_single_cog_point(ctx, cog, (lon, lat), unscale, nodata_override, ortho).await?;
     if sampled.blocks_fetched == 0 {
         return Err(TilerError::NotFound(format!(
             "point ({lon}, {lat}) is outside dataset bounds"

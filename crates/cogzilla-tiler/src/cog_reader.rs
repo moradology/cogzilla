@@ -9,8 +9,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_codec::AlignedF32Slab;
 use cogzilla_io::{MaybeSend, OpenedCog};
-use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat, ResampleMode};
-use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon};
+use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat};
+use cogzilla_proj::{CrsModel, TileCoord};
 #[cfg(any(not(target_arch = "wasm32"), feature = "stac"))]
 use cogzilla_kernel::vector::ContourGrid;
 use cogzilla_raster::SampleType;
@@ -28,7 +28,7 @@ use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
     PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
 };
-use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
+use crate::point_batch::sample_single_cog_point;
 use crate::reader::{DatasetReader, json_to_band_stats};
 use crate::statistics::compute_statistics_with_options_and_ortho;
 #[cfg(not(target_arch = "wasm32"))]
@@ -981,32 +981,16 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         let cog = Arc::clone(&self.cog);
         let opts = opts.clone();
         async move {
-            let Some(norm_lon) = normalize_geographic_lon(lon) else {
-                return Err(TilerError::NotFound(format!(
-                    "point ({lon}, {lat}) is outside dataset bounds"
-                )));
-            };
             let cog = ctx.store.with_nodata(&cog, opts.nodata_override);
-            let sampled = sample_cog_points_at_ifd_with_ortho(
+            let sampled = sample_single_cog_point(
                 &ctx,
                 &cog,
-                &[(norm_lon, lat)],
-                &CogPointSampleOptions {
-                    ifd_idx: 0,
-                    selected_bands_1based: None,
-                    resample: ResampleMode::Nearest,
-                    unscale: opts.unscale,
-                    nodata_override: normalize_nodata_override(&cog, opts.nodata_override),
-                    max_blocks: 0,
-                    ortho: &opts.ortho,
-                },
+                (lon, lat),
+                opts.unscale,
+                opts.nodata_override,
+                &opts.ortho,
             )
             .await?;
-            if sampled.in_bounds_points == 0 {
-                return Err(TilerError::NotFound(format!(
-                    "point ({lon}, {lat}) is outside dataset bounds"
-                )));
-            }
             let values = sampled
                 .values_as_json_rows()
                 .into_iter()
