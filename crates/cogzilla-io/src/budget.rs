@@ -6,7 +6,7 @@
 //! - atomic usage accounting (`add` / batched saturating `sub`) or live target-reported count
 //!   (`EvictTarget::current_usage`),
 //! - a shared logical recency clock (`touch` / zero-write `touch_hit`),
-//! - a single-evictor CAS guard with an RAII reset and Dekker `SeqCst` handoff fences so
+//! - a single-evictor guard with explicit idle, running and rerun-requested transitions so
 //!   concurrent writers stay lock-free,
 //! - rotating shard-sampled candidate collection (`EvictTarget::sample_candidates`): the window
 //!   is sized by candidate count (64 to 256 per pass), not by a fixed number of shards, and each
@@ -22,7 +22,7 @@
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync_map::SyncMap;
 
@@ -49,6 +49,7 @@ pub trait EvictTarget {
 
     /// Optional live usage (e.g. `DashMap::len() as u64` for count-bounded caches).
     /// When `None` (default), [`ByteBudget`] tracks usage via its own atomic counter.
+    /// The accounting mode must remain the same throughout a drain.
     fn current_usage(&self) -> Option<u64> {
         None
     }
@@ -83,20 +84,249 @@ pub trait EvictTarget {
 #[derive(Debug)]
 pub struct ByteBudget {
     current: AtomicU64,
+    policy: EntryBudget,
+}
+
+/// LRU policy for caches whose map owns the live entry count.
+#[derive(Debug)]
+pub struct EntryBudget {
     max: AtomicU64,
-    evicting: AtomicBool,
+    evicting: AtomicU8,
+    requested_limit: AtomicU64,
     clock: AtomicU64,
     shard_cursor: AtomicUsize,
     /// Shards per sampled pass, adapted to hold [`MIN_SAMPLE_CANDIDATES`]..=[`MAX_SAMPLE_CANDIDATES`].
     sample_window: AtomicUsize,
 }
 
-impl ByteBudget {
-    pub const fn new(max_bytes: u64) -> Self {
+// A publisher that encounters an active evictor requests another pass. Both
+// ownership transfer and notification use the same atomic modification order.
+const IDLE: u8 = 0;
+const RUNNING: u8 = 1;
+const REQUESTED: u8 = 2;
+
+struct Evicting<'a>(&'a AtomicU8);
+
+impl<'a> Evicting<'a> {
+    fn request(state: &'a AtomicU8) -> Option<Self> {
+        let mut observed = IDLE;
+        loop {
+            let next = if observed == IDLE { RUNNING } else { REQUESTED };
+            match state.compare_exchange_weak(observed, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(IDLE) => return Some(Self(state)),
+                Ok(_) => return None,
+                Err(current) => observed = current,
+            }
+        }
+    }
+}
+
+impl Drop for Evicting<'_> {
+    fn drop(&mut self) {
+        self.0.store(IDLE, Ordering::Release);
+    }
+}
+
+/// Charge held before publication. Dropping an unpublished charge refunds it.
+#[derive(Debug)]
+#[must_use]
+pub struct Reservation<'a> {
+    budget: &'a ByteBudget,
+    bytes: u64,
+    stamp: u64,
+}
+
+impl Reservation<'_> {
+    /// Recency of this publication, retained across every eviction pass it triggers.
+    pub fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    /// Transfer the charge to the published entry and retire its predecessor.
+    pub fn commit(mut self, replaced: u64) -> u64 {
+        self.bytes = 0;
+        if replaced == 0 {
+            self.budget.current_bytes_acquire()
+        } else {
+            self.budget.sub(replaced)
+        }
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.budget.sub(self.bytes);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Window,
+    Full,
+}
+
+struct Sample<K> {
+    candidates: Vec<(u64, K)>,
+    scope: Scope,
+    window: usize,
+    shards: usize,
+}
+
+impl<K> Sample<K> {
+    fn target_drop(&self, excess: u64, limit: u64, sampled: bool) -> u64 {
+        // Drop a fraction of the window's share of the budget; see `MIN_DROP_DIVISOR`.
+        // Unsampled targets always pay for a full-cache scan, so they keep the
+        // coarser 25% (`limit / 4`) hysteresis to avoid frequent full sweeps.
+        let hysteresis = if sampled {
+            let share = (u128::from(limit) * self.window as u128 / self.shards as u128) as u64;
+            let mean_entry = share / self.candidates.len().max(1) as u64;
+            let divisor =
+                (mean_entry / DROP_DIVISOR_UNIT).clamp(MIN_DROP_DIVISOR, MAX_DROP_DIVISOR);
+            share / divisor
+        } else {
+            limit / 4
+        };
+        excess.max(hysteresis).max(1)
+    }
+
+    fn evict(
+        mut self,
+        target: &impl EvictTarget<Key = K>,
+        protected_stamp: u64,
+        target_drop: u64,
+        limit: u64,
+        usage: impl Fn() -> u64,
+        charged: Option<&ByteBudget>,
+    ) -> u64 {
+        // Sort the full candidate sample so eviction recency is strictly oldest-first
+        // however much of the sample `target_drop` takes.
+        self.candidates.sort_unstable_by_key(|(stamp, _)| *stamp);
+
+        let mut dropped = 0u64;
+        let mut skipped: Vec<K> = Vec::new();
+
+        // Protect the triggering insert. Other publishers may keep adding entries while
+        // we own the guard. Each removal rechecks the sampled stamp under its shard lock.
+        for (stamp, key) in self.candidates {
+            if dropped >= target_drop {
+                break;
+            }
+            if stamp == protected_stamp {
+                skipped.push(key);
+                continue;
+            }
+            if let Some(freed) = target.remove_if_cold(&key, stamp) {
+                dropped = dropped.saturating_add(freed);
+            } else {
+                skipped.push(key);
+            }
+        }
+
+        // Batch atomic subtraction once after Pass 1 (1 CAS instead of N CAS loops).
+        if let Some(budget) = charged
+            && dropped > 0
+        {
+            budget.sub(dropped);
+        }
+
+        // Pass 2: only on a full sweep — if concurrent reads touched every candidate
+        // and we are still over cap, evict the oldest entries regardless of recent hits
+        // so memory stays strictly bounded. On a partial shard sample, skip Pass 2 and
+        // widen/escalate the sample instead so a just-inserted large entry is never
+        // self-evicted while cold entries exist in other shards.
+        let mut pass2_dropped = 0u64;
+        if self.scope == Scope::Full && dropped < target_drop && usage() > limit {
+            for key in skipped {
+                let est = if charged.is_some() {
+                    usage().saturating_sub(pass2_dropped)
+                } else {
+                    usage()
+                };
+                if est <= limit {
+                    break;
+                }
+                if let Some(freed) = target.remove_now(&key) {
+                    pass2_dropped = pass2_dropped.saturating_add(freed);
+                }
+            }
+            if let Some(budget) = charged
+                && pass2_dropped > 0
+            {
+                budget.sub(pass2_dropped);
+            }
+        }
+
+        dropped.saturating_add(pass2_dropped)
+    }
+}
+
+struct Sampler {
+    window: usize,
+    shards: usize,
+    sampled: bool,
+}
+
+impl Sampler {
+    fn new(budget: &EntryBudget) -> Self {
         Self {
-            current: AtomicU64::new(0),
-            max: AtomicU64::new(max_bytes),
-            evicting: AtomicBool::new(false),
+            window: budget.sample_window.load(Ordering::Relaxed).max(1),
+            shards: 1,
+            sampled: true,
+        }
+    }
+
+    fn widen(&mut self) {
+        self.window = self.window.saturating_mul(2).min(self.shards);
+    }
+
+    fn collect<T: EvictTarget>(
+        &mut self,
+        budget: &EntryBudget,
+        target: &T,
+        scope: Scope,
+    ) -> Sample<T::Key> {
+        while self.sampled && scope == Scope::Window {
+            let window = self.window;
+            let start = budget.shard_cursor.fetch_add(window, Ordering::Relaxed);
+            let Some((candidates, shards)) = target.sample_candidates(start, window) else {
+                self.sampled = false;
+                break;
+            };
+            self.shards = shards.max(1);
+            let full = window >= self.shards;
+            if !full && candidates.len() < MIN_SAMPLE_CANDIDATES {
+                self.widen();
+                continue;
+            }
+            if candidates.len() > MAX_SAMPLE_CANDIDATES {
+                self.window = (window / 2).max(1);
+            }
+            return Sample {
+                candidates,
+                // Only candidates() is authoritative for forced removal and exhaustion.
+                // An empty or pinned shard snapshot always escalates, even at maximum width.
+                scope: Scope::Window,
+                window: window.min(self.shards),
+                shards: self.shards,
+            };
+        }
+        Sample {
+            candidates: target.candidates(),
+            scope: Scope::Full,
+            window: self.shards,
+            shards: self.shards,
+        }
+    }
+}
+
+impl EntryBudget {
+    pub const fn new(limit: u64) -> Self {
+        Self {
+            max: AtomicU64::new(limit),
+            evicting: AtomicU8::new(IDLE),
+            requested_limit: AtomicU64::new(u64::MAX),
             clock: AtomicU64::new(0),
             shard_cursor: AtomicUsize::new(0),
             sample_window: AtomicUsize::new(1),
@@ -104,25 +334,15 @@ impl ByteBudget {
     }
 
     #[inline(always)]
-    pub fn max_bytes(&self) -> u64 {
+    pub fn limit(&self) -> u64 {
         self.max.load(Ordering::Acquire)
     }
 
     /// Atomically update the budget ceiling in place. Callers should invoke
-    /// [`Self::evict_to_budget`] afterward to shed excess `Ready` entries.
+    /// [`Self::evict_after_insert`] afterward to shed excess `Ready` entries.
     #[inline(always)]
-    pub fn set_max_bytes(&self, max_bytes: u64) {
-        self.max.store(max_bytes, Ordering::Release);
-    }
-
-    #[inline(always)]
-    pub fn current_bytes(&self) -> u64 {
-        self.current.load(Ordering::Relaxed)
-    }
-
-    #[inline(always)]
-    pub fn current_bytes_acquire(&self) -> u64 {
-        self.current.load(Ordering::Acquire)
+    pub fn set_limit(&self, limit: u64) {
+        self.max.store(limit, Ordering::Release);
     }
 
     /// Advance and return a monotonically increasing recency stamp (used on inserts/misses).
@@ -149,10 +369,77 @@ impl ByteBudget {
         }
     }
 
+    /// Drain the map against the configured entry ceiling using its live count.
+    pub fn evict_after_insert<T: EvictTarget>(
+        &self,
+        target: &T,
+        count: impl Fn() -> u64,
+        stamp: u64,
+    ) {
+        self.drain(target, || self.limit(), stamp, count, None);
+    }
+}
+
+impl ByteBudget {
+    pub const fn new(max_bytes: u64) -> Self {
+        Self {
+            current: AtomicU64::new(0),
+            policy: EntryBudget::new(max_bytes),
+        }
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.policy.limit()
+    }
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        self.policy.set_limit(max_bytes);
+    }
+    pub fn touch(&self) -> u64 {
+        self.policy.touch()
+    }
+    pub fn touch_hit(&self, stamp: &AtomicU64) {
+        self.policy.touch_hit(stamp);
+    }
+
+    #[inline(always)]
+    pub fn current_bytes(&self) -> u64 {
+        self.current.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub fn current_bytes_acquire(&self) -> u64 {
+        self.current.load(Ordering::Acquire)
+    }
+
+    /// Charge before publishing an evictable entry. The ledger includes pending
+    /// reservations until rollback or transfer to the map. Writers request eviction
+    /// after publication so an active evictor can see every committed charge.
+    pub fn reserve(&self, bytes: u64) -> Reservation<'_> {
+        self.add(bytes);
+        Reservation {
+            budget: self,
+            bytes,
+            stamp: self.touch(),
+        }
+    }
+
     /// Reserve `bytes` in the budget and return the updated total.
     #[inline(always)]
     pub fn add(&self, bytes: u64) -> u64 {
-        self.current.fetch_add(bytes, Ordering::AcqRel) + bytes
+        let mut current = self.current.load(Ordering::Relaxed);
+        loop {
+            assert!(bytes <= u64::MAX - current, "cache charge exceeds u64");
+            let next = current + bytes;
+            match self.current.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Saturating atomic subtract of `bytes`, returning the updated total.
@@ -195,230 +482,116 @@ impl ByteBudget {
     /// usage `<= max_bytes` or no evictable entries remain. Re-reads `self.max` on every check
     /// so an in-progress evictor honors concurrent [`Self::set_max_bytes`] shrinks.
     pub fn evict_to_budget<T: EvictTarget>(&self, target: &T) {
-        self.evict_with_limit(target, || self.max.load(Ordering::Acquire));
+        self.evict_with_limit(target, || self.max_bytes());
     }
 
-    /// Same as [`Self::evict_to_budget`], but using an explicit per-call `limit` (used by
-    /// count-bounded caches whose cap is supplied per store, e.g. `io.max_open_uris()`).
+    /// Drain to a per-call ceiling without changing the configured maximum.
     pub fn evict_to_limit<T: EvictTarget>(&self, target: &T, limit: u64) {
-        self.evict_with_limit(target, || limit);
+        if target
+            .current_usage()
+            .unwrap_or_else(|| self.current_bytes_acquire())
+            > limit
+        {
+            self.policy
+                .requested_limit
+                .fetch_min(limit, Ordering::AcqRel);
+            self.evict_to_budget(target);
+        }
     }
 
-    /// Same as [`Self::evict_to_budget`], re-evaluating `limit_fn` on every check (including
-    /// after releasing the single-evictor guard) so concurrent budget shrinks are never missed.
+    /// Drain against a live ceiling, including on passes requested by concurrent writers.
     pub fn evict_with_limit<T: EvictTarget>(&self, target: &T, limit_fn: impl Fn() -> u64) {
-        let usage = || {
-            target
-                .current_usage()
-                .unwrap_or_else(|| self.current.load(Ordering::Acquire))
+        // A maintenance pass has no triggering insert to protect.
+        let protect = u64::MAX;
+        // Legacy targets can report a live count. Select the ledger once for this drain.
+        if target.current_usage().is_some() {
+            self.policy.drain(
+                target,
+                limit_fn,
+                protect,
+                || target.current_usage().unwrap_or(0),
+                None,
+            );
+        } else {
+            self.evict_after_insert(target, limit_fn, protect);
+        }
+    }
+
+    /// Drain against the live limit, protecting the triggering insert during the cold pass.
+    pub fn evict_after_insert<T: EvictTarget>(
+        &self,
+        target: &T,
+        limit_fn: impl Fn() -> u64,
+        protected_stamp: u64,
+    ) {
+        self.policy.drain(
+            target,
+            limit_fn,
+            protected_stamp,
+            || self.current_bytes_acquire(),
+            Some(self),
+        );
+    }
+}
+
+impl EntryBudget {
+    fn drain<T: EvictTarget>(
+        &self,
+        target: &T,
+        limit_fn: impl Fn() -> u64,
+        protected_stamp: u64,
+        usage: impl Fn() -> u64,
+        charged: Option<&ByteBudget>,
+    ) {
+        if self.requested_limit.load(Ordering::Acquire) == u64::MAX && usage() <= limit_fn() {
+            return;
+        }
+        let Some(guard) = Evicting::request(&self.evicting) else {
+            return;
         };
-        let track_atomic = target.current_usage().is_none();
-
-        let mut exhausted_passes = 0u8;
-        // The insert that triggered this call took the newest stamp, `clock - 1` (strictly newer
-        // than any prior `touch_hit`, which took at most `clock - 2`). Pass 1 never removes an
-        // entry stamped at or after `protect_from`, across both inner passes and outer
-        // Dekker-handoff retries (each pass advances the clock, so recomputing it per pass or
-        // retry would expose the triggering entry).
-        let mut protect_from = self.clock.load(Ordering::Relaxed).saturating_sub(1);
-
+        let mut sampler = Sampler::new(self);
         loop {
-            let limit = limit_fn();
-            if usage() <= limit {
-                return;
+            // Drain until within cap with rotating shard samples; see the module docs.
+            let requested_limit = if self.requested_limit.load(Ordering::Acquire) == u64::MAX {
+                u64::MAX
+            } else {
+                self.requested_limit.swap(u64::MAX, Ordering::AcqRel)
+            };
+            let mut scope = Scope::Window;
+            loop {
+                let limit = limit_fn().min(requested_limit);
+                let cur = usage();
+                if cur <= limit {
+                    break;
+                }
+                let excess = cur - limit;
+                let sample = sampler.collect(self, target, scope);
+                let visited = sample.scope;
+                let target_drop = sample.target_drop(excess, limit, sampler.sampled);
+                self.clock.fetch_add(2, Ordering::Relaxed);
+                let total_dropped =
+                    sample.evict(target, protected_stamp, target_drop, limit, &usage, charged);
+                scope = match (visited, total_dropped) {
+                    (Scope::Full, 0) => break,
+                    (Scope::Window, 0) => Scope::Full,
+                    (Scope::Window, n) if n < target_drop => {
+                        sampler.widen();
+                        Scope::Window
+                    }
+                    _ => Scope::Window,
+                };
             }
-            // Dekker fence pair (writer side): ensure our prior insert / `add()` is globally
-            // visible before we observe `evicting` in the CAS below, matching the post-release
-            // fence after `Reset::drop` so a racing writer and exiting evictor cannot both miss
-            // each other.
-            std::sync::atomic::fence(Ordering::SeqCst);
-            // Non-blocking guard: at most 1 worker evicts while all other workers stay lock-free.
+            self.sample_window.store(sampler.window, Ordering::Relaxed);
+            // A racing publication either requests this pass or takes ownership after release.
             if self
                 .evicting
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
+                .compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
             {
+                std::mem::forget(guard);
                 return;
             }
-
-            let mut exhausted = false;
-            {
-                struct Reset<'a>(&'a AtomicBool);
-                impl Drop for Reset<'_> {
-                    fn drop(&mut self) {
-                        self.0.store(false, Ordering::Release);
-                    }
-                }
-                let _reset = Reset(&self.evicting);
-
-                // Drain until within cap with rotating shard samples; see the module docs.
-                let mut sample_shards = self.sample_window.load(Ordering::Relaxed).max(1);
-                let mut total_shards_hint = 1usize;
-                let mut force_full_sweep = false;
-                let mut supports_sampling = true;
-                loop {
-                    let limit = limit_fn();
-                    let cur = usage();
-                    if cur <= limit {
-                        break;
-                    }
-                    let excess = cur - limit;
-
-                    let (mut candidates, used_full_sweep) =
-                        if force_full_sweep || !supports_sampling {
-                            (target.candidates(), true)
-                        } else {
-                            let start_shard = self
-                                .shard_cursor
-                                .fetch_add(sample_shards, Ordering::Relaxed);
-                            match target.sample_candidates(start_shard, sample_shards) {
-                                Some((cands, total_shards)) => {
-                                    total_shards_hint = total_shards.max(1);
-                                    let full = sample_shards >= total_shards_hint;
-                                    if !full && cands.len() < MIN_SAMPLE_CANDIDATES {
-                                        sample_shards = (sample_shards * 2).min(total_shards_hint);
-                                        self.sample_window.store(sample_shards, Ordering::Relaxed);
-                                        continue;
-                                    }
-                                    if cands.len() > MAX_SAMPLE_CANDIDATES && sample_shards > 1 {
-                                        self.sample_window
-                                            .fetch_min(sample_shards / 2, Ordering::Relaxed);
-                                    }
-                                    (cands, full)
-                                }
-                                None => {
-                                    supports_sampling = false;
-                                    (target.candidates(), true)
-                                }
-                            }
-                        };
-
-                    // Drop a fraction of the window's share of the budget; see `MIN_DROP_DIVISOR`.
-                    // Unsampled targets always pay for a full-cache scan, so they keep the
-                    // coarser 25% (`limit / 4`) hysteresis to avoid frequent full sweeps.
-                    let hysteresis = if supports_sampling {
-                        let window_shards = if used_full_sweep {
-                            total_shards_hint
-                        } else {
-                            sample_shards
-                        };
-                        let share = (u128::from(limit) * window_shards as u128
-                            / total_shards_hint as u128) as u64;
-                        let mean_entry = share / candidates.len().max(1) as u64;
-                        let divisor = (mean_entry / DROP_DIVISOR_UNIT)
-                            .clamp(MIN_DROP_DIVISOR, MAX_DROP_DIVISOR);
-                        share / divisor
-                    } else {
-                        limit / 4
-                    };
-                    let target_drop = excess.max(hysteresis).max(1);
-
-                    if candidates.is_empty() {
-                        exhausted = true;
-                        break;
-                    }
-                    // Advance the clock by 2 so a hit during this pass restamps its entry (making
-                    // `remove_if_cold` refuse it) and so refreshing `protect_from` to `clock - 1`
-                    // after a Pass-2 full sweep places all pre-pass entries below `protect_from`.
-                    self.clock.fetch_add(2, Ordering::Relaxed);
-                    // Sort the full candidate sample so eviction recency is strictly oldest-first
-                    // however much of the sample `target_drop` takes.
-                    candidates.sort_unstable_by_key(|(stamp, _)| *stamp);
-
-                    let mut dropped = 0u64;
-                    let mut skipped: Vec<T::Key> = Vec::new();
-
-                    // Pass 1: drop genuinely cold entries whose recency stamp hasn't advanced
-                    // and that were not just inserted or hit (`stamp < protect_from`).
-                    for (stamp, key) in candidates {
-                        if dropped >= target_drop {
-                            break;
-                        }
-                        if stamp >= protect_from {
-                            skipped.push(key);
-                            continue;
-                        }
-                        if let Some(freed) = target.remove_if_cold(&key, stamp) {
-                            dropped = dropped.saturating_add(freed);
-                        } else {
-                            skipped.push(key);
-                        }
-                    }
-
-                    // Batch atomic subtraction once after Pass 1 (1 CAS instead of N CAS loops).
-                    if track_atomic && dropped > 0 {
-                        self.sub(dropped);
-                    }
-
-                    // Pass 2: only on a full sweep — if concurrent reads touched every candidate
-                    // and we are still over cap, evict the oldest entries regardless of recent hits
-                    // so memory stays strictly bounded. On a partial shard sample, skip Pass 2 and
-                    // widen/escalate the sample instead so a just-inserted large entry is never
-                    // self-evicted while cold entries exist in other shards.
-                    let mut pass2_dropped = 0u64;
-                    if used_full_sweep && dropped < target_drop && usage() > limit {
-                        for key in skipped {
-                            let est = if track_atomic {
-                                usage().saturating_sub(pass2_dropped)
-                            } else {
-                                usage()
-                            };
-                            if est <= limit {
-                                break;
-                            }
-                            if let Some(freed) = target.remove_now(&key) {
-                                pass2_dropped = pass2_dropped.saturating_add(freed);
-                            }
-                        }
-                        if track_atomic && pass2_dropped > 0 {
-                            self.sub(pass2_dropped);
-                        }
-                    }
-
-                    let total_dropped = dropped.saturating_add(pass2_dropped);
-                    if total_dropped == 0 {
-                        if used_full_sweep {
-                            exhausted = true;
-                            break;
-                        }
-                        // Partial shard sample yielded 0 evictions (e.g. pinned entries in sampled
-                        // shards); escalate directly to an exact full sweep before giving up.
-                        force_full_sweep = true;
-                    } else if used_full_sweep {
-                        // A full sweep made progress; return to sampled windows for any remaining
-                        // passes instead of staying stuck in full-sweep mode.
-                        force_full_sweep = false;
-                        if pass2_dropped > 0 {
-                            // Pass 2 ran on a full sweep, proving no evictable entries
-                            // `< protect_from` remain. Refresh `protect_from` so later passes
-                            // under sustained concurrent writes don't repeatedly stall on Pass 1.
-                            protect_from = self.clock.load(Ordering::Relaxed).saturating_sub(1);
-                        }
-                    } else if total_dropped < target_drop {
-                        // Gently widen sample if one shard window wasn't enough to satisfy `target_drop`.
-                        sample_shards = (sample_shards * 2).min(total_shards_hint);
-                    }
-                }
-            }
-
-            // Dekker fence pair (evictor side): ensure `evicting = false` is globally visible
-            // before re-reading `usage()` to close the lost-wakeup race where another thread
-            // inserted while we were exiting `evict_to_limit`.
-            std::sync::atomic::fence(Ordering::SeqCst);
-            if usage() <= limit_fn() {
-                return;
-            }
-            if exhausted {
-                // Allow one retry in case a concurrent writer had reserved bytes via `add()`
-                // before finishing its map insert and bounced off `evicting == true`; stop on
-                // the second consecutive exhausted pass so pinned/unremovable caches never spin.
-                if exhausted_passes >= 1 {
-                    return;
-                }
-                exhausted_passes += 1;
-            } else {
-                exhausted_passes = 0;
-            }
+            self.evicting.swap(RUNNING, Ordering::AcqRel);
         }
     }
 }
@@ -651,20 +824,19 @@ impl<V> SingleflightLruCache<V> {
         if bytes == 0 || bytes > self.max_entry_bytes || bytes > self.budget.max_bytes() {
             return;
         }
-        let mut now = self.budget.add(bytes);
-        let stamp = self.budget.touch();
-        if let Some(old) = self.map.insert(
+        let reservation = self.budget.reserve(bytes);
+        let stamp = reservation.stamp();
+        let replaced = self.map.insert(
             key,
             LruEntry {
                 value,
                 bytes,
                 last_used: AtomicU64::new(stamp),
             },
-        ) {
-            now = self.budget.sub(old.bytes);
-        }
-        if now > self.budget.max_bytes() {
-            self.budget.evict_to_budget(self);
+        );
+        if reservation.commit(replaced.map_or(0, |entry| entry.bytes)) > self.budget.max_bytes() {
+            self.budget
+                .evict_after_insert(self, || self.budget.max_bytes(), stamp);
         }
     }
 

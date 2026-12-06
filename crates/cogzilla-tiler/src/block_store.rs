@@ -14,6 +14,8 @@ use cogzilla_io::{
 };
 use cogzilla_tiff::PlanarConfig;
 
+pub(crate) const DEFAULT_MAX_OPEN_URIS: usize = 1024;
+
 /// Allocate a process-unique [`OpenedCog::id`] for generic [`CogBlockStore`] views and
 /// standalone opens, from the same counter every other opener uses.
 #[inline]
@@ -126,6 +128,11 @@ pub(crate) async fn generic_sample_coarse_blocks<S: ByteStore>(
 /// hit its tuned native sync-mmap, coalescer, tier-2 disk cache, and singleflight LRU paths
 /// with 0% latency regression.
 pub trait CogBlockStore: ByteStore {
+    /// Block caches used by a new context. Native stores reuse their configured pair.
+    fn block_caches(&self, total: usize) -> (Arc<SingleflightBlockCache>, Arc<RawBlockCache>) {
+        SingleflightBlockCache::linked_pair(total)
+    }
+
     /// Returns `true` when this store maintains its own opened-COG cache with freshness /
     /// invalidation tracking (such as `cogzilla_io::CogStore`). When `true`,
     /// `TilerContext::open_cog` delegates directly to `self.open_cog` instead of caching
@@ -260,7 +267,7 @@ pub trait CogBlockStore: ByteStore {
 
     /// Maximum number of open archive/dataset handles retained in downstream caches.
     fn max_open_uris(&self) -> usize {
-        1024
+        DEFAULT_MAX_OPEN_URIS
     }
 
     /// Return a view of `cog` with `nodata` replacing its own `GDAL_NODATA` (or `cog` itself
@@ -364,6 +371,10 @@ pub trait CogBlockStore: ByteStore {
 }
 
 impl<T: CogBlockStore> CogBlockStore for Arc<T> {
+    fn block_caches(&self, total: usize) -> (Arc<SingleflightBlockCache>, Arc<RawBlockCache>) {
+        (**self).block_caches(total)
+    }
+
     fn caches_opened_cogs(&self) -> bool {
         (**self).caches_opened_cogs()
     }
@@ -508,6 +519,10 @@ impl CogBlockStore for cogzilla_io::CogSource {}
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl CogBlockStore for cogzilla_io::CogStore {
+    fn block_caches(&self, _total: usize) -> (Arc<SingleflightBlockCache>, Arc<RawBlockCache>) {
+        (Arc::clone(&self.cache), Arc::clone(&self.raw_cache))
+    }
+
     fn caches_opened_cogs(&self) -> bool {
         true
     }

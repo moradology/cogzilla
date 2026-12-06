@@ -92,6 +92,10 @@ fn archive_cache_evicts_cold_entries_and_preserves_hot_entries() {
     assert!(cache.get_entry(1, "d.pmtiles").is_some());
     assert!(cache.get_entry(1, "e.pmtiles").is_some());
 
+    let url = "f.pmtiles";
+    cache.insert_and_evict(archive_cache_key(1, url), dummy_opened(1, url, cache.budget.touch()), 0);
+    assert!(cache.is_empty(), "a zero store limit drains all retained entries");
+
     cache.clear();
     assert_eq!(cache.len(), 0);
     assert!(cache.is_empty());

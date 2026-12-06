@@ -499,7 +499,7 @@ impl DiskBlockCache {
 
         // Lock order: `publish_lock.read()` -> `key_lock(&key)` -> `entries` (matches `clear()`).
         // Serializes same-key rename + index publication against both `clear()` and removal.
-        let now_after_publish = {
+        let (now_after_publish, stamp) = {
             let _pub_guard = self.publish_lock.read();
             let _kguard = self.key_lock(&key);
             if stale() {
@@ -516,7 +516,8 @@ impl DiskBlockCache {
             };
             let new_sz = u64::from(new_sz_u32);
             let generation = (self.entry_gen_seq.fetch_add(1, Ordering::Relaxed) as u32).max(1);
-            let mut now = self.budget.add(new_sz);
+            let reservation = self.budget.reserve(new_sz);
+            let stamp = reservation.stamp();
             let old_sz = self
                 .entries
                 .insert(
@@ -524,19 +525,17 @@ impl DiskBlockCache {
                     DiskEntry {
                         bytes: new_sz_u32,
                         generation,
-                        last_used: AtomicU64::new(self.tick()),
+                        last_used: AtomicU64::new(stamp),
                     },
                 )
                 .map(|e| u64::from(e.bytes))
                 .unwrap_or(0);
-            if old_sz > 0 {
-                now = self.budget.sub(old_sz);
-            }
-            now
+            (reservation.commit(old_sz), stamp)
         };
 
         if now_after_publish > self.budget.max_bytes() {
-            self.budget.evict_to_budget(self);
+            self.budget
+                .evict_after_insert(self, || self.budget.max_bytes(), stamp);
         }
     }
 

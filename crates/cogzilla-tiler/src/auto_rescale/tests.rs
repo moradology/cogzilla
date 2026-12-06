@@ -151,8 +151,10 @@ async fn evict_sources_during_inflight_sample_does_not_reinsert_orphan() {
 fn byte_budget_evicts_cold_sketches_and_preserves_hot_sketches() {
     let cache = AutoRescaleCache::with_capacity(4);
     for name in ["s_a", "s_b", "s_c", "s_d"] {
-        cache.insert_checked_locked(name.into(), Arc::new(vec![1.0, 2.0]), &[]);
-        cache.evict_if_over_budget();
+        let stamp = cache
+            .insert_checked_locked(name.into(), Arc::new(vec![1.0, 2.0]), &[])
+            .unwrap();
+        cache.evict_if_over_budget(stamp);
     }
     assert_eq!(cache.len(), 4);
 
@@ -160,8 +162,10 @@ fn byte_budget_evicts_cold_sketches_and_preserves_hot_sketches() {
     assert!(cache.get_cached("s_a").is_some());
 
     // Inserting s_e past capacity evicts cold s_b while preserving hot s_a and new s_e.
-    cache.insert_checked_locked("s_e".into(), Arc::new(vec![3.0, 4.0]), &[]);
-    cache.evict_if_over_budget();
+    let stamp = cache
+        .insert_checked_locked("s_e".into(), Arc::new(vec![3.0, 4.0]), &[])
+        .unwrap();
+    cache.evict_if_over_budget(stamp);
     assert!(cache.len() <= 4);
     assert!(cache.get_cached("s_b").is_none());
     assert!(cache.get_cached("s_a").is_some());

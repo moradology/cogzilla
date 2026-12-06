@@ -23,7 +23,7 @@ use crate::algorithms::{AlgorithmId, lookup_algorithm};
 use crate::error::TilerError;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::BroadcastClaim;
-use cogzilla_io::{BroadcastFlight, ByteBudget, StampedMapEvictTarget, SyncMap};
+use cogzilla_io::{BroadcastFlight, EntryBudget, StampedMapEvictTarget, SyncMap};
 
 /// Maximum number of finite values retained per sorted quantile sketch (`65,536 * 8 B = 512 KiB`).
 pub const MAX_SKETCH_SAMPLES: usize = 65_536;
@@ -57,7 +57,7 @@ pub struct AutoRescaleCache {
     /// orphaned sketch after [`Self::evict_sources`] runs. Lock order: `flights` -> `evicted_sources`
     /// -> `sketches`.
     evicted_sources: std::sync::Mutex<VecDeque<u64>>,
-    budget: ByteBudget,
+    budget: EntryBudget,
 }
 
 impl std::fmt::Debug for AutoRescaleCache {
@@ -86,7 +86,7 @@ impl AutoRescaleCache {
             sketches: SyncMap::new(),
             flights,
             evicted_sources: std::sync::Mutex::new(VecDeque::new()),
-            budget: ByteBudget::new(max_sketches.max(1) as u64),
+            budget: EntryBudget::new(max_sketches.max(1) as u64),
         }
     }
 
@@ -105,14 +105,14 @@ impl AutoRescaleCache {
         key: String,
         sorted: Arc<Vec<f64>>,
         source_ids: &[u64],
-    ) -> bool {
+    ) -> Option<u64> {
         if !source_ids.is_empty() {
             let evicted = self
                 .evicted_sources
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if source_ids.iter().any(|id| evicted.contains(id)) {
-                return false;
+                return None;
             }
         }
         let ts = self.budget.touch();
@@ -124,14 +124,13 @@ impl AutoRescaleCache {
                 stamp: AtomicU64::new(ts),
             },
         );
-        true
+        Some(ts)
     }
 
-    fn evict_if_over_budget(&self) {
-        if (self.sketches.len() as u64) > self.budget.max_bytes() {
-            let target = StampedMapEvictTarget::count_bounded(&self.sketches, |e| &e.stamp);
-            self.budget.evict_to_budget(&target);
-        }
+    fn evict_if_over_budget(&self, stamp: u64) {
+        let target = StampedMapEvictTarget::count_bounded(&self.sketches, |e| &e.stamp);
+        self.budget
+            .evict_after_insert(&target, || self.sketches.len() as u64, stamp);
     }
 
     /// Evict only cached rescale sketches whose key references any URI in `uris` (#1224).
@@ -264,9 +263,9 @@ impl AutoRescaleCache {
                             .finish(Ok(Arc::clone(&arc)), |s| {
                                 self.insert_checked_locked(key, Arc::clone(s), source_ids)
                             })
-                            .unwrap_or(false);
-                        if inserted {
-                            self.evict_if_over_budget();
+                            .flatten();
+                        if let Some(stamp) = inserted {
+                            self.evict_if_over_budget(stamp);
                         }
                         Ok(arc)
                     }
@@ -282,12 +281,12 @@ impl AutoRescaleCache {
         #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
             let arc = sort_finite_sketch(sample_fn().await?);
-            let mut inserted = false;
+            let mut inserted = None;
             self.flights.if_epoch(start_epoch, || {
                 inserted = self.insert_checked_locked(key, Arc::clone(&arc), source_ids);
             });
-            if inserted {
-                self.evict_if_over_budget();
+            if let Some(stamp) = inserted {
+                self.evict_if_over_budget(stamp);
             }
             Ok(arc)
         }

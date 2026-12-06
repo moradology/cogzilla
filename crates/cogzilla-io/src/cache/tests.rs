@@ -628,3 +628,38 @@ async fn broadcast_flight_clear_detach_where_and_follower_cancel() {
     assert!(g3.finish(Ok(Arc::new(33)), |_| ()).is_some());
     assert!(flights.is_empty());
 }
+
+#[test]
+fn raw_only_publication_trims_linked_decoded_cache() {
+    let (decoded, raw) = SingleflightBlockCache::linked_pair(BLOCK_BYTES * 2);
+    insert(&decoded, 1);
+    insert(&decoded, 2);
+    assert_eq!(decoded.current_bytes(), BLOCK_BYTES * 2);
+    raw.put(key(3), Bytes::from_static(b"compressed"), 100);
+    assert!(raw.get(&key(3)).is_some());
+    assert!(decoded.current_bytes() + raw.current_bytes() <= BLOCK_BYTES * 2);
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[test]
+fn source_eviction_removes_ready_and_pending_view_blocks() {
+    let cache = Arc::new(SingleflightBlockCache::new(BLOCK_BYTES * 4));
+    let source = 5;
+    let publish = |id| {
+        let key = key_for_dataset(id, 0);
+        let LookupResult::Owner(flight) = cache.acquire_for_source(key, source) else {
+            panic!("expected miss")
+        };
+        cache.guard_for_source(key, source, flight)
+    };
+    publish(6).complete(block());
+    let stale = publish(7);
+    cache.insert_ready(key_for_dataset(8, 0), block());
+    cache.evict_source(source);
+    stale.complete(block());
+    assert_eq!(cache.in_flight_count(), 0);
+    assert!(cache.try_get_fast(&key_for_dataset(6, 0)).is_none());
+    assert!(cache.try_get_fast(&key_for_dataset(7, 0)).is_none());
+    assert!(cache.try_get_fast(&key_for_dataset(8, 0)).is_some());
+    assert_eq!(cache.current_bytes(), BLOCK_BYTES);
+}

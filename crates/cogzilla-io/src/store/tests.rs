@@ -2377,3 +2377,14 @@ async fn cloud_conditional_probe_403_propagates_without_second_get_1901() {
         "403 from revalidate_remote must propagate without issuing a second GET"
     );
 }
+
+#[test]
+fn open_publication_checks_only_its_uri_and_full_flushes() {
+    let store = CogStore::new(1024);
+    let epoch = store.invalidation_epoch.load(Ordering::Acquire);
+    store.invalidate_uri("a", None);
+    assert!(store.uri_invalidated_since(epoch, "a"));
+    assert!(!store.uri_invalidated_since(epoch, "b"));
+    store.clear_open_uris();
+    assert!(store.uri_invalidated_since(epoch, "b"));
+}

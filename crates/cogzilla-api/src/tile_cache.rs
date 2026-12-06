@@ -237,7 +237,6 @@ pub struct TileCache {
     /// then overwrite `ready` after an invalidation completes.
     publish_lock: std::sync::RwLock<()>,
     budget: ByteBudget,
-    clear_epoch: AtomicU64,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub coalesced: AtomicU64,
@@ -287,7 +286,6 @@ impl TileCache {
             inflight: DashMap::with_hasher(ahash::RandomState::new()),
             publish_lock: std::sync::RwLock::new(()),
             budget: ByteBudget::new(max_bytes as u64),
-            clear_epoch: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             coalesced: AtomicU64::new(0),
@@ -307,7 +305,6 @@ impl TileCache {
             .publish_lock
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         // Detach and mark all in-flight renders stale so post-clear callers never join a
         // pre-clear render and pre-clear completions never repopulate `ready`.
         self.inflight.retain(|_, slot| {
@@ -373,11 +370,6 @@ impl TileCache {
         }
     }
 
-    #[inline]
-    fn tick(&self) -> u64 {
-        self.budget.touch()
-    }
-
     fn insert_ready(&self, key: Arc<str>, tile: CachedTile, sources: Option<SourceVersions>) {
         if self.budget.max_bytes() == 0 || tile.has_failed_assets() {
             return;
@@ -396,9 +388,9 @@ impl TileCache {
         if (byte_len as u64) > self.budget.max_bytes() {
             return;
         }
-        let stamp = self.tick();
         // Reserve `byte_len` before inserting so concurrent eviction/clear cannot subtract first.
-        let mut now = self.budget.add(byte_len as u64);
+        let reservation = self.budget.reserve(byte_len as u64);
+        let stamp = reservation.stamp();
         let old_len = self
             .ready
             .insert(
@@ -414,11 +406,9 @@ impl TileCache {
             .map(|old| old.byte_len as u64)
             .unwrap_or(0);
 
-        if old_len > 0 {
-            now = self.budget.sub(old_len);
-        }
-        if now > self.budget.max_bytes() {
-            self.budget.evict_to_budget(self);
+        if reservation.commit(old_len) > self.budget.max_bytes() {
+            self.budget
+                .evict_after_insert(self, || self.budget.max_bytes(), stamp);
         }
     }
 
@@ -807,8 +797,7 @@ impl TileCache {
                             key: key.clone(),
                             slot,
                         };
-                        let start_epoch = self.clear_epoch.load(Ordering::Acquire);
-                        break Some((guard, slot_ref, start_epoch));
+                        break Some((guard, slot_ref));
                     }
                 }
             }
@@ -834,7 +823,7 @@ impl TileCache {
                     has_failed_assets: has_failed,
                     extra_headers: Arc::from(extra_headers.headers),
                 };
-                if let Some((guard, slot_ref, start_epoch)) = singleflight {
+                if let Some((guard, slot_ref)) = singleflight {
                     // Wake all singleflight waiters immediately BEFORE any ready-cache LRU
                     // eviction scan, while keeping the slot in `inflight` until ready-cache
                     // publication finishes so concurrent `clear()`/`evict_uris()` cannot miss both.
@@ -848,7 +837,6 @@ impl TileCache {
                     });
                     if retain
                         && !slot_ref.stale.load(Ordering::Acquire)
-                        && self.clear_epoch.load(Ordering::Acquire) == start_epoch
                     {
                         self.insert_ready(key, tile.clone(), sources);
                     }
@@ -857,7 +845,7 @@ impl TileCache {
                 Ok(tile)
             }
             Err(e) => {
-                if let Some((guard, _, _)) = singleflight {
+                if let Some((guard, _)) = singleflight {
                     let shared = Arc::new(e);
                     guard.deliver_and_notify(Err(shared.clone()));
                     Err(EngineError::Shared(shared))
