@@ -184,19 +184,12 @@ pub enum PreparedZonalGeom {
 impl PreparedZonalGeom {
     #[inline]
     pub fn kind(&self) -> ZonalGeomKind {
-        match self {
-            Self::Polygon { .. } => ZonalGeomKind::Polygon,
-            Self::Line { .. } => ZonalGeomKind::Line,
-            Self::Point => ZonalGeomKind::Point,
-        }
+        self.as_weighted_geom().kind()
     }
 
     #[inline]
     pub fn total_poly_area_px(&self) -> Option<f64> {
-        match self {
-            Self::Polygon { total_area_px, .. } => *total_area_px,
-            Self::Line { .. } | Self::Point => None,
-        }
+        self.as_weighted_geom().total_poly_area_px()
     }
 
     #[inline]
