@@ -14,7 +14,6 @@
 //!    using Sutherland-Hodgman clipping against convex cell pieces plus exact x-slab trapezoidal
 //!    integration when holes or multiple overlapping parts touch the same cell.
 
-use cogzilla_proj::unwrap_lon_near;
 use cogzilla_raster::{WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes};
 use cogzilla_zarr::{ArrangedDims, ArrayMeta, CurvilinearGrid2D, ZarrError, ZarrGeo};
 use cogzilla_zonal::{
@@ -24,7 +23,7 @@ use cogzilla_zonal::{
 use crate::work::resize_lease_checked;
 use crate::zarr::zonal::{
     PreparedZarrZone, build_zarr_pixel_area_model, project_line_lonlat_to_pixel_for_zarr,
-    rasterize_zarr_line_lengths_m, zarr_ring_lon_shifts,
+    quad_signed_twice_area, rasterize_zarr_line_lengths_m, unwrap_quad_longitudes, zarr_ring_lon_shifts,
 };
 
 struct NativePolygon {
@@ -561,10 +560,7 @@ fn cell_quad_coverage(
     scratch: &mut ClipScratch,
 ) -> f64 {
     if is_geographic {
-        let ref_lon = corners[0].0;
-        for pt in &mut corners[1..] {
-            pt.0 = unwrap_lon_near(pt.0, ref_lon);
-        }
+        unwrap_quad_longitudes(&mut corners);
     }
 
     let origin = corners[0];
@@ -1047,16 +1043,6 @@ fn slab_union_area(clip_area: f64, scratch: &mut ClipScratch) -> f64 {
 #[inline]
 fn cross2(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
     (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0)
-}
-
-#[inline]
-fn quad_signed_twice_area(q: &[(f64, f64); 4]) -> f64 {
-    let mut sum = 0.0;
-    for i in 0..4 {
-        let j = (i + 1) & 3;
-        sum += q[i].0 * q[j].1 - q[j].0 * q[i].1;
-    }
-    sum
 }
 
 #[inline]
