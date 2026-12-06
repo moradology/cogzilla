@@ -16,7 +16,7 @@ fn parse_json_channel(v: &serde_json::Value) -> Option<u8> {
 
 /// Parse a TiTiler JSON color value: `[r, g, b]` / `[r, g, b, a]` (integers or integral floats in
 /// `0..=255`) or hex `"#rgb"` / `"#rgba"` / `"#rrggbb"` / `"#rrggbbaa"`.
-fn parse_json_rgba(v: &serde_json::Value) -> Option<[u8; 4]> {
+pub(crate) fn parse_json_rgba(v: &serde_json::Value) -> Option<[u8; 4]> {
     if let Some(arr) = v.as_array() {
         if arr.len() == 3 || arr.len() == 4 {
             let r = parse_json_channel(&arr[0])?;
