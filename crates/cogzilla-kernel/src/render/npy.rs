@@ -252,9 +252,40 @@ pub fn retype_f32_npy_with(
         && let Some(ms) = mask_slice
     {
         write_npy_typed_planes(&mut out, kind, data, None::<std::iter::Empty<bool>>);
-        if kind == SampleType::Uint8 {
-            for v in ms.chunks_exact(4) {
-                let m = f32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+        write_continuous_alpha_plane(
+            &mut out,
+            kind,
+            ms.chunks_exact(4)
+                .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]])),
+        );
+        return Some(Bytes::from(out));
+    }
+    let mask_bits = mask_slice.map(|ms| {
+        ms.chunks_exact(4).map(|v| {
+            is_valid_mask_sample(f64::from(f32::from_le_bytes([v[0], v[1], v[2], v[3]])))
+        })
+    });
+    write_npy_typed_planes(&mut out, kind, data, mask_bits);
+    Some(Bytes::from(out))
+}
+
+fn supports_continuous_alpha(kind: SampleType) -> bool {
+    matches!(
+        kind,
+        SampleType::Uint8 | SampleType::Uint16 | SampleType::Float32 | SampleType::Float64
+    )
+}
+
+/// Emit a continuous `0.0..=255.0` alpha plane quantized for `kind` (`Uint8`, `Uint16` scaled
+/// bit-exact `0..=65535`, `Float32`, or `Float64`).
+fn write_continuous_alpha_plane(
+    out: &mut Vec<u8>,
+    kind: SampleType,
+    alpha: impl Iterator<Item = f32>,
+) {
+    match kind {
+        SampleType::Uint8 => {
+            for m in alpha {
                 let b = if !m.is_finite() || m <= 0.0 {
                     0u8
                 } else if m >= 255.0 {
@@ -264,12 +295,12 @@ pub fn retype_f32_npy_with(
                 };
                 out.push(b);
             }
-        } else {
+        }
+        SampleType::Uint16 => {
             // Preserve continuous 0..=65535 alpha for uint16 RGBA / Gray+Alpha rasters.
             // f32 has 24-bit significand precision, so scaling 0..=65535 -> 0..=255 -> 0..=65535
             // round-trips every u16 value bit-exactly.
-            for v in ms.chunks_exact(4) {
-                let m = f32::from_le_bytes([v[0], v[1], v[2], v[3]]);
+            for m in alpha {
                 let u = if !m.is_finite() || m <= 0.0 {
                     0u16
                 } else if m >= 255.0 {
@@ -280,15 +311,18 @@ pub fn retype_f32_npy_with(
                 out.extend_from_slice(&u.to_le_bytes());
             }
         }
-        return Some(Bytes::from(out));
+        SampleType::Float32 => {
+            for m in alpha {
+                out.extend_from_slice(&m.to_le_bytes());
+            }
+        }
+        SampleType::Float64 => {
+            for m in alpha {
+                out.extend_from_slice(&f64::from(m).to_le_bytes());
+            }
+        }
+        _ => unreachable!(),
     }
-    let mask_bits = mask_slice.map(|ms| {
-        ms.chunks_exact(4).map(|v| {
-            is_valid_mask_sample(f64::from(f32::from_le_bytes([v[0], v[1], v[2], v[3]])))
-        })
-    });
-    write_npy_typed_planes(&mut out, kind, data, mask_bits);
-    Some(Bytes::from(out))
 }
 
 /// Like [`encode_npy_typed`], taking full-precision CHW `f64` values (preserving exact
@@ -352,48 +386,9 @@ pub fn encode_npy_typed_f64_with_alpha(
     if mask
         && let Some(alpha) = alpha_mask.filter(|a| a.len() == pixels)
     {
-        if matches!(
-            kind,
-            SampleType::Uint8 | SampleType::Uint16 | SampleType::Float32 | SampleType::Float64
-        ) {
+        if supports_continuous_alpha(kind) {
             write_npy_typed_planes(&mut out, kind, vals, None::<std::iter::Empty<bool>>);
-            match kind {
-                SampleType::Uint8 => {
-                    for &m in alpha {
-                        let b = if !m.is_finite() || m <= 0.0 {
-                            0u8
-                        } else if m >= 255.0 {
-                            255u8
-                        } else {
-                            m.round() as u8
-                        };
-                        out.push(b);
-                    }
-                }
-                SampleType::Uint16 => {
-                    for &m in alpha {
-                        let u = if !m.is_finite() || m <= 0.0 {
-                            0u16
-                        } else if m >= 255.0 {
-                            u16::MAX
-                        } else {
-                            (f64::from(m) * (f64::from(u16::MAX) / 255.0)).round() as u16
-                        };
-                        out.extend_from_slice(&u.to_le_bytes());
-                    }
-                }
-                SampleType::Float32 => {
-                    for &m in alpha {
-                        out.extend_from_slice(&m.to_le_bytes());
-                    }
-                }
-                SampleType::Float64 => {
-                    for &m in alpha {
-                        out.extend_from_slice(&f64::from(m).to_le_bytes());
-                    }
-                }
-                _ => unreachable!(),
-            }
+            write_continuous_alpha_plane(&mut out, kind, alpha.iter().copied());
             return Bytes::from(out);
         }
         let mask_bits = Some(alpha.iter().map(|&m| is_valid_mask_sample(f64::from(m))));
