@@ -13,7 +13,7 @@ use crate::block_store::CogBlockStore;
 use crate::cog::{TileDispatch, TileRequest, TilerContext, format_float_tile};
 use crate::plan::RenderStyle;
 use crate::error::{TilerError, asset_fetch_error};
-use crate::bbox::grid::validate_multi_cog_grid;
+pub use crate::bbox::grid::cogs_share_base_grid as on_one_grid;
 use crate::encode::f32_slice_to_le_bytes;
 use crate::mosaic::fold::{
     FirstAccumulator, SceneErrorTracker, encode_f64_raw_or_npy, ramp_mosaic_ahead,
@@ -223,25 +223,6 @@ impl SceneFailure {
             Self::Unopened(e) | Self::Unread(e) => e,
         }
     }
-}
-
-/// Whether rasters lie on one grid, pixel for pixel at every overview and in the same place.
-pub fn on_one_grid(cogs: &[Arc<OpenedCog>]) -> bool {
-    let Some(first) = cogs.first() else {
-        return true;
-    };
-    let placed = |c: &OpenedCog| {
-        let t = &c.index.full_res().crs_to_pixel;
-        [t.a, t.b, t.c, t.d, t.e, t.f]
-    };
-    let origin = placed(first);
-    cogs.iter().all(|c| {
-        c.index.ifds.len() == first.index.ifds.len()
-            && placed(c)
-                .iter()
-                .zip(&origin)
-                .all(|(a, b)| (a - b).abs() <= 1e-9 * b.abs().max(1.0))
-    }) && (0..first.index.ifds.len()).all(|ifd| validate_multi_cog_grid(cogs, ifd).is_ok())
 }
 
 /// Resolve bands to read from a raster with `count` total samples and `extra` extra samples.

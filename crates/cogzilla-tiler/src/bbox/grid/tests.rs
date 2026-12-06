@@ -148,3 +148,24 @@ fn affines_match_uses_pixel_coordinates_on_large_origins_and_rotated_grids() {
         }
     ));
 }
+
+#[cfg(feature = "mosaic")]
+#[test]
+fn mosaic_accepts_subpixel_shear_at_large_origin() {
+    use cogzilla_tiff::fixture::{CogIndexBuilder, IfdMetaBuilder};
+
+    let cog = |shear| {
+        let affine = Affine2D::from_gdal([500_000., 1., shear, 4_100_000., 0., -1.]);
+        let ifd = IfdMetaBuilder::new(16, 16).pixel_to_crs(affine).build();
+        Arc::new(OpenedCog::from_index(
+            1,
+            "mem://grid",
+            CogIndexBuilder::from_ifd(ifd).build(),
+        ))
+    };
+    for (shear, expected) in [(1e-8, true), (0.01, false)] {
+        let cogs = [cog(0.), cog(shear)];
+        assert_eq!(crate::mosaic::on_one_grid(&cogs), expected);
+        assert_eq!(validate_multi_cog_grid(&cogs, 0).is_ok(), expected);
+    }
+}
