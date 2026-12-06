@@ -904,8 +904,8 @@ impl BandStats {
 pub struct BandStatsFinalize<'a> {
     pub denom_pixels: usize,
     pub unscale: bool,
-    pub scale: f32,
-    pub offset: f32,
+    pub scale: f64,
+    pub offset: f64,
     pub nodata_override: Option<f64>,
     pub description: &'a str,
     pub opts: &'a StatsOptions,
@@ -1169,8 +1169,8 @@ pub fn empty_band_stats_json(
 struct HistFinalizeParams<'a> {
     denom_pixels: usize,
     unscale: bool,
-    scale: f32,
-    offset: f32,
+    scale: f64,
+    offset: f64,
     description: &'a str,
     opts: &'a StatsOptions,
     dtype: HistDtype,
@@ -1198,11 +1198,11 @@ impl BandStatsAcc {
             return empty_band_stats_json(masked_px, description, opts, dtype);
         }
         let reverse = unscale && scale < 0.0;
-        let to_val = |k: usize| -> f32 {
+        let to_val = |k: usize| -> f64 {
             if unscale {
-                (k as f32) * scale + offset
+                (k as f64) * scale + offset
             } else {
-                k as f32
+                k as f64
             }
         };
         let rank_med = quantile_rank(valid_px, 0.5);
@@ -1211,17 +1211,17 @@ impl BandStatsAcc {
             .iter()
             .map(|&p| quantile_rank(valid_px, p.clamp(0.0, 100.0) / 100.0))
             .collect();
-        let mut p_vals: Vec<f32> = vec![f32::NAN; p_ranks.len()];
+        let mut p_vals: Vec<f64> = vec![f64::NAN; p_ranks.len()];
 
-        let mut min = f32::NAN;
-        let mut max = f32::NAN;
-        let mut median = f32::NAN;
+        let mut min = f64::NAN;
+        let mut max = f64::NAN;
+        let mut median = f64::NAN;
         let mut sum = 0.0f64;
         let mut cum = 0usize;
         let mut unique = 0usize;
-        let mut maj_val = f32::NAN;
+        let mut maj_val = f64::NAN;
         let mut maj_cnt = 0usize;
-        let mut min_val = f32::NAN;
+        let mut min_val = f64::NAN;
         let mut min_cnt = usize::MAX;
         let mut categories = if opts.categorical {
             Some(serde_json::Map::new())
@@ -1230,13 +1230,12 @@ impl BandStatsAcc {
         };
         let mut cat_observed: Vec<(f64, u64)> = Vec::new();
 
-        let mut flush_run = |v: f32, c: usize| {
+        let mut flush_run = |v: f64, c: usize| {
             unique += 1;
             if let Some(ref mut cats) = categories {
-                let vf = v as f64;
-                cat_observed.push((vf, c as u64));
-                if matches_category_filter(vf, &opts.categories) {
-                    cats.insert(format_category_key(vf), serde_json::json!(c));
+                cat_observed.push((v, c as u64));
+                if matches_category_filter(v, &opts.categories) {
+                    cats.insert(format_category_key(v), serde_json::json!(c));
                 }
             }
             if c > maj_cnt {
@@ -1261,13 +1260,13 @@ impl BandStatsAcc {
                     p_vals[idx] = v;
                 }
             }
-            sum += (v as f64) * (c as f64);
+            sum += v * (c as f64);
         };
 
-        // Coalesce adjacent histogram buckets whose scaled `f32` values collide (e.g. distinct
+        // Coalesce adjacent histogram buckets whose scaled `f64` values collide (e.g. distinct
         // raw integers with tiny `scale` rounding to the same `offset`) so `unique`, categorical
         // counts, majority, and minority reflect the post-unscale distribution.
-        let mut pending: Option<(f32, usize)> = None;
+        let mut pending: Option<(f64, usize)> = None;
         let n = hist.len();
         for step in 0..n {
             let k = if reverse { n - 1 - step } else { step };
@@ -1297,7 +1296,7 @@ impl BandStatsAcc {
         let mean = sum / (valid_px as f64);
         let mut var_sum = 0.0f64;
         // Each distinct value goes to numpy's bin with its whole count.
-        let edges = opts.histogram_bin_edges(Some((min as f64, max as f64)), dtype);
+        let edges = opts.histogram_bin_edges(Some((min, max)), dtype);
         let bins = edges.as_deref().unwrap_or_default();
         let mut counts = vec![0; bins.len().saturating_sub(1)];
         let mut ascending = AscendingBins::new(bins);
@@ -1305,7 +1304,7 @@ impl BandStatsAcc {
             if c == 0 {
                 continue;
             }
-            let v = to_val(k) as f64;
+            let v = to_val(k);
             let d = v - mean;
             var_sum += d * d * (c as f64);
             let bin = if reverse { bin_of(bins, v) } else { ascending.bin_of(v) };

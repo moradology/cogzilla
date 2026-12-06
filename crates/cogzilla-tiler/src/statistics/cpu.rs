@@ -446,8 +446,8 @@ pub(super) fn compute_statistics_cpu(
             &BandStatsFinalize {
                 denom_pixels,
                 unscale,
-                scale: cog.index.band_scale_f64(b) as f32,
-                offset: cog.index.band_offset_f64(b) as f32,
+                scale: cog.index.band_scale_f64(b),
+                offset: cog.index.band_offset_f64(b),
                 nodata_override,
                 description: &bname,
                 opts,
