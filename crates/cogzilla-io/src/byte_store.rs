@@ -744,6 +744,31 @@ struct KnownObjectSize {
 #[cfg(target_arch = "wasm32")]
 const MAX_KNOWN_OBJECT_SIZES: usize = 1024;
 
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrowserRangeMode {
+    Strict,
+    SuffixFastPath,
+    SuffixFallback,
+}
+
+#[cfg(target_arch = "wasm32")]
+struct BrowserRangeFetch<'a> {
+    uri: &'a str,
+    redacted_url: &'a str,
+    range_hdr: &'a str,
+    cap: usize,
+    validator: Option<&'a RemoteValidator>,
+    signal: Option<&'a wasm_bindgen::JsValue>,
+}
+
+#[cfg(target_arch = "wasm32")]
+enum BrowserRangeOutcome {
+    Partial { bytes: Bytes, hdrs: BrowserResponseHeaders, total: Option<u64> },
+    Full(RangeResponse),
+    Unsatisfiable,
+}
+
 /// Compute an inclusive `bytes=start-end` tail range (CORS-safelisted) for a known object size (#1401).
 #[cfg(any(target_arch = "wasm32", test))]
 #[inline]
@@ -1179,105 +1204,33 @@ impl FetchByteStore {
             });
         }
 
-        store.telemetry.borrow_mut().requests += 1;
         let req_epoch = store.next_size_epoch();
         let end_incl = offset.saturating_add(len).saturating_sub(1);
         let range_hdr = format!("bytes={offset}-{end_incl}");
-        let req = store.build_request_with_signal(
-            &uri_owned,
-            "GET",
-            Some(&range_hdr),
-            signal,
-        )?;
-        let resp = Self::fetch_request(&req).await?;
         let redacted_url = crate::backend::redact_http_url(&uri_owned);
-        let hdrs = BrowserResponseHeaders::from_web_response(&resp);
-
-        let cap = ignored_range_200_cap(len);
-        let spec = crate::range_classify::ReadSpec {
-            url_redacted: &redacted_url,
-            shape: crate::range_classify::ReadShape::From(offset),
-            pin: crate::range_classify::PinPolicy::VerifyEcho(val_owned.as_ref()),
-            max_full_response_len: Some(cap as u64),
+        let p = BrowserRangeFetch {
+            uri: &uri_owned, redacted_url: &redacted_url, range_hdr: &range_hdr,
+            cap: ignored_range_200_cap(len), validator: val_owned.as_ref(), signal,
         };
-        match crate::range_classify::classify_read(&spec, &hdrs.as_head()) {
-            Ok(crate::range_classify::ReadDecision::Partial { total }) => {
+        let max_len = usize::try_from(len).unwrap_or(usize::MAX);
+        match store
+            .fetch_and_classify_range(
+                &p, req_epoch, BrowserRangeMode::Strict,
+                |_| crate::range_classify::ReadShape::From(offset),
+                |b| if b.len() > max_len { b.slice(..max_len) } else { b },
+            )
+            .await?
+        {
+            BrowserRangeOutcome::Partial { bytes, hdrs, total } => {
                 if let Some(total_size) = total {
-                    store.record_known_size_at(
-                        &uri_owned,
-                        req_epoch,
-                        total_size,
-                        hdrs.etag.as_deref(),
-                        hdrs.last_modified.as_deref(),
-                    );
+                    store.record_known_size_at(&uri_owned, req_epoch, total_size, hdrs.etag.as_deref(), hdrs.last_modified.as_deref());
                 }
-                let bytes = Self::read_response_bytes(&resp).await?;
-                store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
-                Ok(RangeResponse {
-                    bytes,
-                    etag: hdrs.etag,
-                    last_modified: hdrs.last_modified,
-                    total_size: total,
-                })
+                Ok(RangeResponse { bytes, etag: hdrs.etag, last_modified: hdrs.last_modified, total_size: total })
             }
-            Ok(crate::range_classify::ReadDecision::Full) => {
-                let bytes = match Self::read_response_bytes_bounded(&resp, cap).await? {
-                    Ok(b) => b,
-                    Err((transferred, _cl)) => {
-                        store.telemetry.borrow_mut().bytes_read += transferred;
-                        return Err(IoError::RangeNotSupported { url: redacted_url });
-                    }
-                };
-                let total_size = Some(bytes.len() as u64);
-                store.record_known_size_at(
-                    &uri_owned,
-                    req_epoch,
-                    bytes.len() as u64,
-                    hdrs.etag.as_deref(),
-                    hdrs.last_modified.as_deref(),
-                );
-                // Count ALL bytes transferred on the 200 OK response, not just the sliced prefix (#1383).
-                store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
-                let max_len = usize::try_from(len).unwrap_or(usize::MAX);
-                let out = if bytes.len() > max_len {
-                    bytes.slice(..max_len)
-                } else {
-                    bytes
-                };
-                Ok(RangeResponse {
-                    bytes: out,
-                    etag: hdrs.etag,
-                    last_modified: hdrs.last_modified,
-                    total_size,
-                })
-            }
-            Ok(crate::range_classify::ReadDecision::Unsatisfiable) => {
-                store.invalidate_known_size(&uri_owned);
-                Self::cancel_response_body(&resp);
-                Ok(RangeResponse {
-                    bytes: Bytes::new(),
-                    etag: None,
-                    last_modified: None,
-                    total_size: None,
-                })
-            }
-            Ok(crate::range_classify::ReadDecision::Retryable) => {
-                Self::cancel_response_body(&resp);
-                Err(IoError::HttpStatus {
-                    status: hdrs.status,
-                    url: redacted_url,
-                })
-            }
-            Err(err) => {
-                if hdrs.status == 412
-                    || hdrs.status == 416
-                    || matches!(err, IoError::SourceChanged { .. })
-                {
-                    store.invalidate_known_size(&uri_owned);
-                }
-                Self::cancel_response_body(&resp);
-                Err(err)
-            }
+            BrowserRangeOutcome::Full(resp) => Ok(resp),
+            BrowserRangeOutcome::Unsatisfiable => Ok(RangeResponse {
+                bytes: Bytes::new(), etag: None, last_modified: None, total_size: None,
+            }),
         }
     }
 
@@ -1325,207 +1278,141 @@ impl FetchByteStore {
         };
         let redacted_url = crate::backend::redact_http_url(&uri_owned);
         let cap = ignored_range_200_cap(suffix_len);
+        let slice_suffix = |b: Bytes| {
+            let n = usize::try_from(suffix_len).unwrap_or(usize::MAX).min(b.len());
+            b.slice(b.len() - n..)
+        };
         if let Some(known) = known_opt
             && let Some((start, end_incl)) = explicit_suffix_range(known.size, suffix_len)
         {
             let expected_len = usize::try_from(end_incl - start + 1).unwrap_or(usize::MAX);
-            store.telemetry.borrow_mut().requests += 1;
             let range_hdr = format!("bytes={start}-{end_incl}");
-            let req = store.build_request_with_signal(&uri_owned, "GET", Some(&range_hdr), signal)?;
-            let resp = Self::fetch_request(&req).await?;
-            let hdrs = BrowserResponseHeaders::from_web_response(&resp);
-            if hdrs.status == 400 {
-                store.invalidate_known_size(&uri_owned);
-                Self::cancel_response_body(&resp);
-            } else {
-                let spec = crate::range_classify::ReadSpec {
-                    url_redacted: &redacted_url,
-                    shape: if hdrs.status == 200 {
-                        crate::range_classify::ReadShape::Suffix
-                    } else {
-                        crate::range_classify::ReadShape::From(start)
-                    },
-                    pin: crate::range_classify::PinPolicy::VerifyEcho(None),
-                    max_full_response_len: Some(cap as u64),
-                };
-                match crate::range_classify::classify_read(&spec, &hdrs.as_head()) {
-                    Ok(crate::range_classify::ReadDecision::Partial { total }) => {
-                        let bytes = Self::read_response_bytes(&resp).await?;
-                        store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
-                        if known_size_response_matches(
-                            &known,
-                            expected_len,
-                            bytes.len(),
-                            total,
-                            hdrs.etag.as_deref(),
-                            hdrs.last_modified.as_deref(),
-                        ) {
-                            store.record_known_size_at(
-                                &uri_owned,
-                                req_epoch,
-                                known.size,
-                                hdrs.etag.as_deref().or(known.etag.as_deref()),
-                                hdrs.last_modified
-                                    .as_deref()
-                                    .or(known.last_modified.as_deref()),
-                            );
-                            return Ok(Some(RangeResponse {
-                                bytes,
-                                etag: hdrs.etag,
-                                last_modified: hdrs.last_modified,
-                                total_size: Some(known.size),
-                            }));
-                        }
-                        // Object size or validator changed; drop stale cache entry and fall back.
-                        store.invalidate_known_size(&uri_owned);
+            let p = BrowserRangeFetch {
+                uri: &uri_owned, redacted_url: &redacted_url, range_hdr: &range_hdr,
+                cap, validator: None, signal,
+            };
+            match store
+                .fetch_and_classify_range(
+                    &p, req_epoch, BrowserRangeMode::SuffixFastPath,
+                    |status| if status == 200 { crate::range_classify::ReadShape::Suffix } else { crate::range_classify::ReadShape::From(start) },
+                    slice_suffix,
+                )
+                .await?
+            {
+                BrowserRangeOutcome::Partial { bytes, hdrs, total } => {
+                    if known_size_response_matches(
+                        &known, expected_len, bytes.len(), total, hdrs.etag.as_deref(), hdrs.last_modified.as_deref(),
+                    ) {
+                        store.record_known_size_at(
+                            &uri_owned, req_epoch, known.size,
+                            hdrs.etag.as_deref().or(known.etag.as_deref()),
+                            hdrs.last_modified.as_deref().or(known.last_modified.as_deref()),
+                        );
+                        return Ok(Some(RangeResponse {
+                            bytes, etag: hdrs.etag, last_modified: hdrs.last_modified, total_size: Some(known.size),
+                        }));
                     }
-                    Ok(crate::range_classify::ReadDecision::Full) => {
-                        return store
-                            .finish_full_suffix_response(
-                                &uri_owned,
-                                req_epoch,
-                                suffix_len,
-                                cap,
-                                redacted_url,
-                                &resp,
-                                hdrs,
-                            )
-                            .await;
-                    }
-                    Ok(crate::range_classify::ReadDecision::Unsatisfiable) => {
-                        store.invalidate_known_size(&uri_owned);
-                        Self::cancel_response_body(&resp);
-                    }
-                    Ok(crate::range_classify::ReadDecision::Retryable) => {
-                        Self::cancel_response_body(&resp);
-                        return Err(IoError::HttpStatus {
-                            status: hdrs.status,
-                            url: redacted_url,
-                        });
-                    }
-                    Err(err) => {
-                        if hdrs.status == 412 || matches!(err, IoError::SourceChanged { .. }) {
-                            store.invalidate_known_size(&uri_owned);
-                        }
-                        Self::cancel_response_body(&resp);
-                        return Err(err);
-                    }
+                    // Object size or validator changed; drop stale cache entry and fall back.
+                    store.invalidate_known_size(&uri_owned);
                 }
+                BrowserRangeOutcome::Full(resp) => return Ok(Some(resp)),
+                BrowserRangeOutcome::Unsatisfiable => {}
             }
         }
 
-        store.telemetry.borrow_mut().requests += 1;
         let range_hdr = format!("bytes=-{suffix_len}");
-        let req = store.build_request_with_signal(&uri_owned, "GET", Some(&range_hdr), signal)?;
-        let resp = Self::fetch_request(&req).await?;
-        let hdrs = BrowserResponseHeaders::from_web_response(&resp);
-        if hdrs.status == 400 {
-            store.invalidate_known_size(&uri_owned);
-            Self::cancel_response_body(&resp);
-            return Ok(None);
-        }
-        let spec = crate::range_classify::ReadSpec {
-            url_redacted: &redacted_url,
-            shape: crate::range_classify::ReadShape::Suffix,
-            pin: crate::range_classify::PinPolicy::VerifyEcho(None),
-            max_full_response_len: Some(cap as u64),
+        let p = BrowserRangeFetch {
+            uri: &uri_owned, redacted_url: &redacted_url, range_hdr: &range_hdr,
+            cap, validator: None, signal,
         };
-        match crate::range_classify::classify_read(&spec, &hdrs.as_head()) {
-            Ok(crate::range_classify::ReadDecision::Unsatisfiable) => {
-                store.invalidate_known_size(&uri_owned);
-                Self::cancel_response_body(&resp);
-                Ok(None)
-            }
-            Ok(crate::range_classify::ReadDecision::Partial { total }) => {
-                let bytes = Self::read_response_bytes(&resp).await?;
-                store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
-                let Some(total_size) = total else {
-                    return Ok(None);
-                };
-                store.record_known_size_at(
-                    &uri_owned,
-                    req_epoch,
-                    total_size,
-                    hdrs.etag.as_deref(),
-                    hdrs.last_modified.as_deref(),
-                );
+        match store
+            .fetch_and_classify_range(
+                &p, req_epoch, BrowserRangeMode::SuffixFallback,
+                |_| crate::range_classify::ReadShape::Suffix,
+                slice_suffix,
+            )
+            .await?
+        {
+            BrowserRangeOutcome::Unsatisfiable => Ok(None),
+            BrowserRangeOutcome::Partial { bytes, hdrs, total } => {
+                let Some(total_size) = total else { return Ok(None); };
+                store.record_known_size_at(&uri_owned, req_epoch, total_size, hdrs.etag.as_deref(), hdrs.last_modified.as_deref());
                 Ok(Some(RangeResponse {
-                    bytes,
-                    etag: hdrs.etag,
-                    last_modified: hdrs.last_modified,
-                    total_size: Some(total_size),
+                    bytes, etag: hdrs.etag, last_modified: hdrs.last_modified, total_size: Some(total_size),
                 }))
             }
+            BrowserRangeOutcome::Full(resp) => Ok(Some(resp)),
+        }
+    }
+
+    async fn fetch_and_classify_range(
+        &self,
+        p: &BrowserRangeFetch<'_>,
+        req_epoch: u64,
+        mode: BrowserRangeMode,
+        shape: impl FnOnce(u16) -> crate::range_classify::ReadShape,
+        slice_full: impl FnOnce(Bytes) -> Bytes,
+    ) -> Result<BrowserRangeOutcome, IoError> {
+        self.telemetry.borrow_mut().requests += 1;
+        let req = self.build_request_with_signal(p.uri, "GET", Some(p.range_hdr), p.signal)?;
+        let resp = Self::fetch_request(&req).await?;
+        let hdrs = BrowserResponseHeaders::from_web_response(&resp);
+        if mode != BrowserRangeMode::Strict && hdrs.status == 400 {
+            self.invalidate_known_size(p.uri);
+            Self::cancel_response_body(&resp);
+            return Ok(BrowserRangeOutcome::Unsatisfiable);
+        }
+        let spec = crate::range_classify::ReadSpec {
+            url_redacted: p.redacted_url,
+            shape: shape(hdrs.status),
+            pin: crate::range_classify::PinPolicy::VerifyEcho(p.validator),
+            max_full_response_len: Some(p.cap as u64),
+        };
+        match crate::range_classify::classify_read(&spec, &hdrs.as_head()) {
+            Ok(crate::range_classify::ReadDecision::Partial { total }) => {
+                let bytes = Self::read_response_bytes(&resp).await?;
+                self.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
+                Ok(BrowserRangeOutcome::Partial { bytes, hdrs, total })
+            }
             Ok(crate::range_classify::ReadDecision::Full) => {
-                // 200 OK full object returned: bound buffered bytes and cancel stream if oversized (#1383).
-                store
-                    .finish_full_suffix_response(
-                        &uri_owned,
-                        req_epoch,
-                        suffix_len,
-                        cap,
-                        redacted_url,
-                        &resp,
-                        hdrs,
-                    )
-                    .await
+                let bytes = match Self::read_response_bytes_bounded(&resp, p.cap).await? {
+                    Ok(b) => b,
+                    Err((transferred, _cl)) => {
+                        self.telemetry.borrow_mut().bytes_read += transferred;
+                        return Err(IoError::RangeNotSupported { url: p.redacted_url.to_string() });
+                    }
+                };
+                let total_size = bytes.len() as u64;
+                self.record_known_size_at(p.uri, req_epoch, total_size, hdrs.etag.as_deref(), hdrs.last_modified.as_deref());
+                // Count ALL bytes transferred on the 200 OK response, not just the sliced subset (#1383).
+                self.telemetry.borrow_mut().bytes_read += total_size;
+                Ok(BrowserRangeOutcome::Full(RangeResponse {
+                    bytes: slice_full(bytes), etag: hdrs.etag, last_modified: hdrs.last_modified, total_size: Some(total_size),
+                }))
+            }
+            Ok(crate::range_classify::ReadDecision::Unsatisfiable) => {
+                self.invalidate_known_size(p.uri);
+                Self::cancel_response_body(&resp);
+                Ok(BrowserRangeOutcome::Unsatisfiable)
             }
             Ok(crate::range_classify::ReadDecision::Retryable) => {
                 Self::cancel_response_body(&resp);
-                Err(IoError::HttpStatus {
-                    status: hdrs.status,
-                    url: redacted_url,
-                })
+                Err(IoError::HttpStatus { status: hdrs.status, url: p.redacted_url.to_string() })
             }
-            Err(IoError::RangeNotSupported { .. }) if hdrs.status == 206 => {
+            Err(IoError::RangeNotSupported { .. })
+                if mode == BrowserRangeMode::SuffixFallback && hdrs.status == 206 =>
+            {
                 Self::cancel_response_body(&resp);
-                Ok(None)
+                Ok(BrowserRangeOutcome::Unsatisfiable)
             }
             Err(err) => {
-                if hdrs.status == 412 || matches!(err, IoError::SourceChanged { .. }) {
-                    store.invalidate_known_size(&uri_owned);
+                if hdrs.status == 412 || hdrs.status == 416 || matches!(err, IoError::SourceChanged { .. }) {
+                    self.invalidate_known_size(p.uri);
                 }
                 Self::cancel_response_body(&resp);
                 Err(err)
             }
         }
-    }
-
-    async fn finish_full_suffix_response(
-        &self,
-        uri: &str,
-        req_epoch: u64,
-        suffix_len: u64,
-        cap: usize,
-        redacted_url: String,
-        resp: &web_sys::Response,
-        hdrs: BrowserResponseHeaders,
-    ) -> Result<Option<RangeResponse>, IoError> {
-        let bytes = match Self::read_response_bytes_bounded(resp, cap).await? {
-            Ok(b) => b,
-            Err((transferred, _cl)) => {
-                self.telemetry.borrow_mut().bytes_read += transferred;
-                return Err(IoError::RangeNotSupported { url: redacted_url });
-            }
-        };
-        let total_size = bytes.len() as u64;
-        self.record_known_size_at(
-            uri,
-            req_epoch,
-            total_size,
-            hdrs.etag.as_deref(),
-            hdrs.last_modified.as_deref(),
-        );
-        self.telemetry.borrow_mut().bytes_read += total_size;
-        let n = usize::try_from(suffix_len)
-            .unwrap_or(usize::MAX)
-            .min(bytes.len());
-        Ok(Some(RangeResponse {
-            bytes: bytes.slice(bytes.len() - n..),
-            etag: hdrs.etag,
-            last_modified: hdrs.last_modified,
-            total_size: Some(total_size),
-        }))
     }
 
     /// `HEAD` size probe with an optional JS `AbortSignal`.
