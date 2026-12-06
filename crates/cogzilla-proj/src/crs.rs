@@ -306,6 +306,33 @@ pub fn parse_linear_unit_metres(raw: &str) -> Option<f64> {
     }
 }
 
+/// Exhaustively match all 17 radian-taking `CrsModel` projections alongside explicit arms for
+/// `Epsg3857`, `WorldMercator`, `Geographic`, and `DatumShifted`.
+macro_rules! match_crs_rad {
+    ($self:expr, $p:ident => $rad_arm:expr, { $($non_rad:tt)* }) => {
+        match $self {
+            $($non_rad)*
+            Self::TransverseMercator($p) => $rad_arm,
+            Self::Albers($p) => $rad_arm,
+            Self::LambertConformalConic($p) => $rad_arm,
+            Self::PolarStereographic($p) => $rad_arm,
+            Self::Laea($p) => $rad_arm,
+            Self::Sinusoidal($p) => $rad_arm,
+            Self::CylindricalEqualArea($p) => $rad_arm,
+            Self::EqualEarth($p) => $rad_arm,
+            Self::Mollweide($p) => $rad_arm,
+            Self::Equirectangular($p) => $rad_arm,
+            Self::Mercator($p) => $rad_arm,
+            Self::ObliqueStereographic($p) => $rad_arm,
+            Self::SwissObliqueMercator($p) => $rad_arm,
+            Self::Geostationary($p) => $rad_arm,
+            Self::HotineObliqueMercator($p) => $rad_arm,
+            Self::RotatedPole($p) => $rad_arm,
+            Self::Krovak($p) => $rad_arm,
+        }
+    };
+}
+
 impl CrsModel {
     /// Returns `true` for geographic (degree-based) CRSes, including datum-shifted geographic
     /// CRSes such as NAD27 (`EPSG:4267`), OSGB36 (`EPSG:4277`), Amersfoort (`EPSG:4289`), and
@@ -1043,87 +1070,22 @@ impl CrsModel {
     /// use [`Self::transform_point`] for a checked `Option<(f64, f64)>` interface.
     #[inline(always)]
     pub fn from_3857(&self, mx: f64, my: f64) -> (f64, f64) {
-        match self {
+        match_crs_rad!(self, p => {
+            let (lon, lat) = mercator_to_lonlat_rad(mx, my);
+            p.forward(lon, lat)
+        }, {
             Self::Epsg3857 => (mx, my),
             Self::WorldMercator => {
                 let (lon, lat) = mercator_to_lonlat_deg(mx, my);
                 world_mercator_forward(lon, lat)
             }
             Self::Geographic => mercator_to_lonlat_deg(mx, my),
-            Self::TransverseMercator(tm) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                tm.forward(lon, lat)
-            }
-            Self::Albers(alb) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                alb.forward(lon, lat)
-            }
-            Self::LambertConformalConic(lcc) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                lcc.forward(lon, lat)
-            }
-            Self::PolarStereographic(ps) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                ps.forward(lon, lat)
-            }
-            Self::Laea(p) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                p.forward(lon, lat)
-            }
-            Self::Sinusoidal(p) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                p.forward(lon, lat)
-            }
-            Self::CylindricalEqualArea(p) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                p.forward(lon, lat)
-            }
-            Self::EqualEarth(p) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                p.forward(lon, lat)
-            }
-            Self::Mollweide(p) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                p.forward(lon, lat)
-            }
-            Self::Equirectangular(p) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                p.forward(lon, lat)
-            }
-            Self::Mercator(p) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                p.forward(lon, lat)
-            }
-            Self::ObliqueStereographic(p) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                p.forward(lon, lat)
-            }
-            Self::SwissObliqueMercator(p) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                p.forward(lon, lat)
-            }
-            Self::Geostationary(p) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                p.forward(lon, lat)
-            }
-            Self::HotineObliqueMercator(p) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                p.forward(lon, lat)
-            }
-            Self::RotatedPole(p) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                p.forward(lon, lat)
-            }
-            Self::Krovak(p) => {
-                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-                p.forward(lon, lat)
-            }
             Self::DatumShifted { inner, helmert } => {
                 let (lon, lat) = mercator_to_lonlat_deg(mx, my);
                 let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon, lat);
                 inner.from_lonlat_deg(dlon, dlat)
             }
-        }
+        })
     }
 
     /// Estimate the target pixel resolution `(rx, ry)` in source CRS units at the center of an XYZ tile,
@@ -1168,36 +1130,15 @@ impl CrsModel {
     /// `Option<(f64, f64)>` interface with unclamped Web Mercator projection over `(-90°, +90°)`.
     #[inline(always)]
     pub fn from_lonlat_deg(&self, lon_deg: f64, lat_deg: f64) -> (f64, f64) {
-        match self {
+        match_crs_rad!(self, p => p.forward(lon_deg.to_radians(), lat_deg.to_radians()), {
             Self::Epsg3857 => lonlat_deg_to_mercator(lon_deg, lat_deg),
             Self::WorldMercator => world_mercator_forward(lon_deg, lat_deg),
             Self::Geographic => (lon_deg, lat_deg),
-            Self::TransverseMercator(tm) => tm.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::Albers(alb) => alb.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::LambertConformalConic(lcc) => {
-                lcc.forward(lon_deg.to_radians(), lat_deg.to_radians())
-            }
-            Self::PolarStereographic(ps) => ps.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::Laea(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::Sinusoidal(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::CylindricalEqualArea(p) => {
-                p.forward(lon_deg.to_radians(), lat_deg.to_radians())
-            }
-            Self::EqualEarth(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::Mollweide(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::Equirectangular(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::Mercator(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::ObliqueStereographic(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::SwissObliqueMercator(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::Geostationary(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::HotineObliqueMercator(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::RotatedPole(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::Krovak(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
             Self::DatumShifted { inner, helmert } => {
                 let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon_deg, lat_deg);
                 inner.from_lonlat_deg(dlon, dlat)
             }
-        }
+        })
     }
 
     /// Estimate metres per pixel as the shorter WGS84 geodesic from a sample to its
@@ -1233,83 +1174,18 @@ impl CrsModel {
     /// Out-of-domain or non-finite inputs produce `(f64::NAN, f64::NAN)` (or non-finite values);
     /// use [`Self::transform_point`] for a checked `Option<(f64, f64)>` interface.
     pub fn to_lonlat_deg(&self, x: f64, y: f64) -> (f64, f64) {
-        let (lon, lat) = match self {
+        let (lon, lat) = match_crs_rad!(self, p => {
+            let (lon, lat) = p.inverse(x, y);
+            (lon.to_degrees(), lat.to_degrees())
+        }, {
             Self::Epsg3857 => mercator_to_lonlat_deg(x, y),
             Self::WorldMercator => world_mercator_inverse(x, y),
             Self::Geographic => (x, y),
-            Self::TransverseMercator(tm) => {
-                let (lon, lat) = tm.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::Albers(alb) => {
-                let (lon, lat) = alb.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::LambertConformalConic(lcc) => {
-                let (lon, lat) = lcc.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::PolarStereographic(ps) => {
-                let (lon, lat) = ps.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::Laea(p) => {
-                let (lon, lat) = p.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::Sinusoidal(p) => {
-                let (lon, lat) = p.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::CylindricalEqualArea(p) => {
-                let (lon, lat) = p.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::EqualEarth(p) => {
-                let (lon, lat) = p.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::Mollweide(p) => {
-                let (lon, lat) = p.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::Equirectangular(p) => {
-                let (lon, lat) = p.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::Mercator(p) => {
-                let (lon, lat) = p.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::ObliqueStereographic(p) => {
-                let (lon, lat) = p.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::SwissObliqueMercator(p) => {
-                let (lon, lat) = p.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::Geostationary(p) => {
-                let (lon, lat) = p.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::HotineObliqueMercator(p) => {
-                let (lon, lat) = p.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::RotatedPole(p) => {
-                let (lon, lat) = p.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
-            Self::Krovak(p) => {
-                let (lon, lat) = p.inverse(x, y);
-                (lon.to_degrees(), lat.to_degrees())
-            }
             Self::DatumShifted { inner, helmert } => {
                 let (dlon, dlat) = inner.to_lonlat_deg(x, y);
                 helmert.datum_to_wgs84_deg(dlon, dlat)
             }
-        };
+        });
         let norm_lon = if lon.is_finite() && !(-180.0..=180.0).contains(&lon) {
             ((lon + 180.0).rem_euclid(360.0)) - 180.0
         } else {
