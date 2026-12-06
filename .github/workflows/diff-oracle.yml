@@ -2,7 +2,8 @@ name: Differential Oracle
 
 # Runs the live TiTiler 2.4 vs cogzilla-server HTTP differential oracle (#450)
 # across /cog, /stac, and /mosaicjson on a nightly schedule, on manual dispatch,
-# or on any pull request carrying the `run-oracle` label.
+# on any pull request carrying the `run-oracle` label, or on GitHub's batched
+# merge queue (fast `cog` family + adversarial & resampler oracles).
 on:
   schedule:
     - cron: "0 6 * * *"
@@ -13,7 +14,8 @@ on:
         type: string
         default: "cog,stac,mosaicjson"
   pull_request:
-    types: [labeled, synchronize, reopened]
+    types: [opened, labeled, synchronize, reopened]
+  merge_group:
 
 permissions:
   contents: read
@@ -66,9 +68,9 @@ jobs:
       - name: Build cogzilla-server (release)
         run: cargo build --release --locked -p cogzilla-server
 
-      - name: Run TiTiler differential oracle (193 reference-compared checks)
+      - name: Run TiTiler differential oracle
         env:
-          FAMILIES: ${{ inputs.families || 'cog,stac,mosaicjson' }}
+          FAMILIES: ${{ github.event_name == 'merge_group' && 'cog' || inputs.families || 'cog,stac,mosaicjson' }}
         run: |
           set -o pipefail
           mkdir -p benches/results
