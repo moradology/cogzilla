@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -322,40 +322,38 @@ impl DiskBlockCache {
     }
 
     pub(crate) fn read_verified_with_gen(&self, key: [u8; 16], path: &Path) -> Option<(Bytes, u32)> {
-        let Some(generation) = self.entries.get(&key).map(|e| e.generation) else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        };
-        let raw = match fs::read(path) {
-            Ok(b) => b,
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    self.read_errors.fetch_add(1, Ordering::Relaxed);
-                }
-                // Conditionally prune only if the entry generation still matches what we observed,
-                // so a stale read can never unlink a freshly repaired replacement (#1667).
-                self.remove_entry_if_gen(key, generation);
+        let (generation, file) = {
+            let _guard = self.key_lock(&key);
+            let Some(generation) = self.entries.get(&key).map(|entry| entry.generation) else {
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 return None;
-            }
+            };
+            (generation, fs::File::open(path))
         };
-
-        if raw.len() < HEADER_LEN || raw[..4] != MAGIC {
-            self.read_errors.fetch_add(1, Ordering::Relaxed);
-            self.remove_entry_if_gen(key, generation);
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
+        let verified = file.and_then(|mut file| {
+            let mut raw = Vec::new();
+            file.read_to_end(&mut raw)?;
+            if raw.len() < HEADER_LEN || raw[..4] != MAGIC
+                || raw[4..HEADER_LEN] != crc32fast::hash(&raw[HEADER_LEN..]).to_le_bytes()
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(Bytes::from(raw).slice(HEADER_LEN..))
+        });
+        match verified {
+            Ok(bytes) => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                Some((bytes, generation))
+            }
+            Err(err) => {
+                if err.kind() != io::ErrorKind::NotFound {
+                    self.read_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                self.invalidate_if_gen(key, generation);
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
         }
-        let expected_crc = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-        if crc32fast::hash(&raw[HEADER_LEN..]) != expected_crc {
-            self.read_errors.fetch_add(1, Ordering::Relaxed);
-            self.remove_entry_if_gen(key, generation);
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Some((Bytes::from(raw).slice(HEADER_LEN..), generation))
     }
 
     /// Remove all cached block files on disk and clear the in-memory index.
@@ -366,7 +364,7 @@ impl DiskBlockCache {
         self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         let keys: Vec<[u8; 16]> = self.entries.iter().map(|e| *e.key()).collect();
         for key in keys {
-            self.remove_entry(key);
+            self.invalidate(key);
         }
     }
 
@@ -397,7 +395,9 @@ impl DiskBlockCache {
     /// Remove a stale or undecodable entry from the in-memory index and on-disk directory
     /// so a subsequent remote refetch can overwrite it cleanly.
     pub fn invalidate(&self, key: [u8; 16]) {
-        self.remove_entry(key);
+        if let Some(bytes) = self.remove_matching(key, |_| true) {
+            self.budget.sub(bytes);
+        }
     }
 
     /// Queue a non-blocking background write of raw compressed block bytes.
@@ -498,7 +498,7 @@ impl DiskBlockCache {
         }
 
         // Lock order: `publish_lock.read()` -> `key_lock(&key)` -> `entries` (matches `clear()`).
-        // Serializes same-key rename + index publication against both `clear()` and `remove_entry`.
+        // Serializes same-key rename + index publication against both `clear()` and removal.
         let now_after_publish = {
             let _pub_guard = self.publish_lock.read();
             let _kguard = self.key_lock(&key);
@@ -540,22 +540,20 @@ impl DiskBlockCache {
         }
     }
 
-    fn remove_entry(&self, key: [u8; 16]) {
-        let _kguard = self.key_lock(&key);
-        if let Some((_, entry)) = self.entries.remove(&key) {
-            let _ = fs::remove_file(self.entry_path(key));
-            self.budget.sub(u64::from(entry.bytes));
+    fn remove_matching(&self, key: [u8; 16], predicate: impl FnOnce(&DiskEntry) -> bool) -> Option<u64> {
+        let _guard = self.key_lock(&key);
+        let (_, entry) = self.entries.remove_if(&key, |_, entry| predicate(entry))?;
+        if let Err(err) = fs::remove_file(self.entry_path(key))
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            self.write_errors.fetch_add(1, Ordering::Relaxed);
         }
+        Some(u64::from(entry.bytes))
     }
 
-    pub(crate) fn remove_entry_if_gen(&self, key: [u8; 16], expected_gen: u32) {
-        let _kguard = self.key_lock(&key);
-        if let Some((_, entry)) = self
-            .entries
-            .remove_if(&key, |_, e| e.generation == expected_gen)
-        {
-            let _ = fs::remove_file(self.entry_path(key));
-            self.budget.sub(u64::from(entry.bytes));
+    pub(crate) fn invalidate_if_gen(&self, key: [u8; 16], generation: u32) {
+        if let Some(bytes) = self.remove_matching(key, |e| e.generation == generation) {
+            self.budget.sub(bytes);
         }
     }
 
@@ -588,21 +586,15 @@ impl EvictTarget for DiskBlockCache {
     }
 
     fn remove_if_cold(&self, key: &[u8; 16], expected_stamp: u64) -> Option<u64> {
-        let _kguard = self.key_lock(key);
-        let (_, entry) = self
-            .entries
-            .remove_if(key, |_, e| e.last_used.load(Ordering::Relaxed) == expected_stamp)?;
-        let _ = fs::remove_file(self.entry_path(*key));
+        let bytes = self.remove_matching(*key, |e| e.last_used.load(Ordering::Relaxed) == expected_stamp)?;
         self.evictions.fetch_add(1, Ordering::Relaxed);
-        Some(u64::from(entry.bytes))
+        Some(bytes)
     }
 
     fn remove_now(&self, key: &[u8; 16]) -> Option<u64> {
-        let _kguard = self.key_lock(key);
-        let (_, entry) = self.entries.remove(key)?;
-        let _ = fs::remove_file(self.entry_path(*key));
+        let bytes = self.remove_matching(*key, |_| true)?;
         self.evictions.fetch_add(1, Ordering::Relaxed);
-        Some(u64::from(entry.bytes))
+        Some(bytes)
     }
 }
 

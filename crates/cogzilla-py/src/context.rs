@@ -24,6 +24,7 @@ use std::sync::{Arc, OnceLock};
 
 use cogzilla_tiler::{CogStore, DiskBlockCache, TilerContext};
 use parking_lot::Mutex;
+use tokio::sync::OnceCell;
 #[cfg(not(feature = "gpu"))]
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -33,7 +34,7 @@ use crate::store::PyByteStore;
 
 struct PidSlot<T> {
     pid: AtomicU32,
-    state: Mutex<Option<T>>,
+    state: T,
 }
 
 /// Fork-safe PID-keyed state container.
@@ -46,18 +47,16 @@ pub(crate) struct ForkSafe<T> {
     slot: AtomicPtr<PidSlot<T>>,
 }
 
-// SAFETY: `PidSlot<T>` holds an `AtomicU32` and a `Mutex<Option<T>>`, which are `Send + Sync`
-// whenever `T: Send`. `ForkSafe<T>` only shares `&PidSlot<T>` while alive and only frees a slot
-// in `Drop` when `&mut self` guarantees exclusive access and the slot belongs to the current PID.
+// SAFETY: slots share their state by reference and are freed only with exclusive access in Drop.
 unsafe impl<T: Send> Send for ForkSafe<T> {}
-// SAFETY: See `Send` impl above.
-unsafe impl<T: Send> Sync for ForkSafe<T> {}
+// SAFETY: shared access to the slot requires its state to be thread-safe.
+unsafe impl<T: Send + Sync> Sync for ForkSafe<T> {}
 
 impl<T> ForkSafe<T> {
-    pub(crate) fn new(value: T) -> Self {
+    fn from_state(state: T) -> Self {
         let slot = Box::into_raw(Box::new(PidSlot {
             pid: AtomicU32::new(std::process::id()),
-            state: Mutex::new(Some(value)),
+            state,
         }));
         Self {
             slot: AtomicPtr::new(slot),
@@ -69,7 +68,10 @@ impl<T> ForkSafe<T> {
     /// If `os.fork()` occurred since this container was created or last accessed, allocates a
     /// fresh child-owned slot with a new unlocked `Mutex` and swaps it in without touching or
     /// dropping the inherited slot.
-    fn current_slot(&self) -> &PidSlot<T> {
+    fn current_slot(&self) -> &PidSlot<T>
+    where
+        T: Default,
+    {
         let current_pid = std::process::id();
         loop {
             let ptr = self.slot.load(Ordering::Acquire);
@@ -82,7 +84,7 @@ impl<T> ForkSafe<T> {
             }
             let fresh = Box::into_raw(Box::new(PidSlot {
                 pid: AtomicU32::new(current_pid),
-                state: Mutex::new(None),
+                state: T::default(),
             }));
             match self
                 .slot
@@ -102,6 +104,28 @@ impl<T> ForkSafe<T> {
         }
     }
 
+    /// Current PID recorded by the active slot (lock-free; useful for diagnostics and tests).
+    pub(crate) fn owner_pid(&self) -> u32 {
+        let ptr = self.slot.load(Ordering::Acquire);
+        // SAFETY: See `current_slot`.
+        unsafe { (*ptr).pid.load(Ordering::Relaxed) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_fork_pid(&self) {
+        let ptr = self.slot.load(Ordering::Acquire);
+        // SAFETY: See `current_slot`.
+        unsafe { (*ptr).pid.fetch_add(1, Ordering::Relaxed) };
+    }
+}
+
+type SyncHandle<T> = ForkSafe<Mutex<Option<T>>>;
+
+impl<T> SyncHandle<T> {
+    fn new(value: T) -> Self {
+        Self::from_state(Mutex::new(Some(value)))
+    }
+
     /// Return the current process's value, lazily initializing it via `init` after `os.fork()`.
     pub(crate) fn get_or_init<E>(&self, init: impl FnOnce() -> Result<T, E>) -> Result<T, E>
     where
@@ -117,56 +141,23 @@ impl<T> ForkSafe<T> {
         Ok(fresh)
     }
 
-    /// Return the current process's value without initializing or touching any inherited pre-fork
-    /// lock. Returns `None` if `os.fork()` occurred and no child value has been installed yet.
-    pub(crate) fn try_get_current(&self) -> Option<T>
-    where
-        T: Clone,
-    {
-        let current_pid = std::process::id();
-        let ptr = self.slot.load(Ordering::Acquire);
-        // SAFETY: See `current_slot`.
-        let slot = unsafe { &*ptr };
-        if slot.pid.load(Ordering::Relaxed) != current_pid {
-            return None;
-        }
-        slot.state.lock().clone()
-    }
-
-    /// Install a freshly built value for the current process (or return the value already
-    /// installed by a racing thread in the same process).
-    pub(crate) fn install_current(&self, value: T) -> T
-    where
-        T: Clone,
-    {
-        let slot = self.current_slot();
-        let mut guard = slot.state.lock();
-        if let Some(ref existing) = *guard {
-            return existing.clone();
-        }
-        *guard = Some(value.clone());
-        value
-    }
-
-    /// Current PID recorded by the active slot (lock-free; useful for diagnostics and tests).
-    pub(crate) fn owner_pid(&self) -> u32 {
-        let ptr = self.slot.load(Ordering::Acquire);
-        // SAFETY: See `current_slot`.
-        unsafe { (*ptr).pid.load(Ordering::Relaxed) }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn simulate_fork_pid(&self) {
-        let ptr = self.slot.load(Ordering::Acquire);
-        // SAFETY: See `current_slot`.
-        unsafe { (*ptr).pid.fetch_add(1, Ordering::Relaxed) };
-    }
-
     #[cfg(test)]
     pub(crate) fn lock_active_slot_for_test(&self) -> parking_lot::MutexGuard<'_, Option<T>> {
         let ptr = self.slot.load(Ordering::Acquire);
         // SAFETY: See `current_slot`.
         unsafe { (*ptr).state.lock() }
+    }
+}
+
+pub(crate) type AsyncHandle<T> = ForkSafe<OnceCell<T>>;
+
+impl<T> AsyncHandle<T> {
+    pub(crate) fn initialized(value: T) -> Self {
+        Self::from_state(OnceCell::new_with(Some(value)))
+    }
+
+    pub(crate) fn cell(&self) -> &OnceCell<T> {
+        &self.current_slot().state
     }
 }
 
@@ -191,14 +182,14 @@ impl<T> Drop for ForkSafe<T> {
 
 /// PID-keyed Tokio runtime wrapper that safely survives `os.fork()`.
 pub struct ForkSafeRuntime {
-    state: ForkSafe<Arc<tokio::runtime::Runtime>>,
+    state: SyncHandle<Arc<tokio::runtime::Runtime>>,
 }
 
 impl ForkSafeRuntime {
     pub fn new() -> Result<Self, String> {
         let rt = Self::build_runtime()?;
         Ok(Self {
-            state: ForkSafe::new(Arc::new(rt)),
+            state: SyncHandle::new(Arc::new(rt)),
         })
     }
 
@@ -242,7 +233,7 @@ pub struct ContextInner {
     pub runtime: Arc<ForkSafeRuntime>,
     /// PID-keyed `(Arc<CogStore>, Arc<TilerContext<PyByteStore>>)` so forked children also
     /// get a fresh HTTP connection pool / store rather than sharing pre-fork sockets or locks.
-    tiler_state: Arc<ForkSafe<PidTilerState>>,
+    tiler_state: Arc<SyncHandle<PidTilerState>>,
 }
 
 impl ContextInner {
@@ -263,7 +254,7 @@ impl ContextInner {
             disk_cache_bytes,
             gpu,
             runtime,
-            tiler_state: Arc::new(ForkSafe::new((cog_store, tiler))),
+            tiler_state: Arc::new(SyncHandle::new((cog_store, tiler))),
         })
     }
 
@@ -502,7 +493,7 @@ mod tests {
         // 2. Dropping an inherited ForkSafe<T> in a child process must never run T::drop
         //    and must never touch a parent-held mutex.
         let dropped = Arc::new(AtomicBool::new(false));
-        let cell = ForkSafe::new(DropFlag(Arc::clone(&dropped)));
+        let cell = SyncHandle::new(DropFlag(Arc::clone(&dropped)));
         let cell_guard = cell.lock_active_slot_for_test();
         cell.simulate_fork_pid();
         std::mem::forget(cell_guard);
@@ -514,7 +505,7 @@ mod tests {
 
         // 3. Dropping a same-process ForkSafe<T> must drop inner state normally.
         let dropped_same = Arc::new(AtomicBool::new(false));
-        let cell_same = ForkSafe::new(DropFlag(Arc::clone(&dropped_same)));
+        let cell_same = SyncHandle::new(DropFlag(Arc::clone(&dropped_same)));
         drop(cell_same);
         assert!(
             dropped_same.load(Ordering::SeqCst),
