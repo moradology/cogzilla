@@ -90,6 +90,31 @@ impl<FBands, FUnscale, FPaint, FRawSt> std::fmt::Debug
     }
 }
 
+enum MosaicAcc {
+    Unstarted,
+    Rgba(FirstAccumulator),
+    FoldF32 { fold: Fold, paint_bands: Option<Box<RenderStyle>>, count: usize, widen_on_wide: bool },
+    FoldF64 { fold: Fold<f64>, count: usize },
+}
+
+impl MosaicAcc {
+    fn widen_if_needed(&mut self, wide_in: bool, scenes: usize, px: usize) -> Result<(), TilerError> {
+        if !wide_in || !matches!(self, Self::FoldF32 { widen_on_wide: true, .. }) {
+            return Ok(());
+        }
+        let Self::FoldF32 { fold: narrow, count, .. } = std::mem::replace(self, Self::Unstarted) else {
+            unreachable!()
+        };
+        let mut wide = fold_within_limits_with_score_bands::<f64>(Selection::First, None, scenes, count, count, px, false)?;
+        if let Some(selected) = narrow.finish() {
+            // A first-valid fold only needs the values already set.
+            wide.add(selected.values.into_iter().map(f64::from), false);
+        }
+        *self = Self::FoldF64 { fold: wide, count };
+        Ok(())
+    }
+}
+
 /// Composite scenes over `bbox` in `dst_crs` into PNG/JPEG/WebP/NPY/GeoTIFF bytes.
 pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore, FBands, FUnscale, FPaint, FRawSt>(
     tiler: &TilerContext<S>,
@@ -108,10 +133,7 @@ where
         .transpose()
         .map_err(TilerError::BadRequest)?;
     let (mut width, mut height) = p.fixed_dims.unwrap_or((0, 0));
-    let mut first_acc: Option<FirstAccumulator> = None;
-    let mut selecting: Option<(Fold, Option<RenderStyle>, usize)> = None;
-    let mut selecting_f64: Option<(Fold<f64>, usize)> = None;
-    let mut exact_first = false;
+    let mut acc = MosaicAcc::Unstarted;
     let visual_array = p.colormap_explicit || formula.is_some() || p.has_rescale;
     let mut map_after: Option<MapAfterFormula> = None;
     let mut one_grey = false;
@@ -175,7 +197,6 @@ where
                 && (one_grey_band(&bands) || p.selection == Some(Selection::Count))
                 && !has_palette;
         }
-        let exact = formula.is_some() && one_grey_band(&bands) && (map_after.is_some() || one_grey);
         let gk = &cogs[0].index.geo_keys;
         let same_crs = match p.dst_epsg {
             4326 => matches!(crs, Some(CrsModel::Geographic)),
@@ -201,59 +222,42 @@ where
             unscale: p.unscale,
             ortho: &default_ortho,
         };
-        let raw_values = if p.tiff_raw_values {
-            ((p.want_array && !visual_array) || (p.tiff && !p.has_algorithm))
-                && !matches!(bands, RenderStyle::Terrain { .. })
-        } else {
-            p.want_array
-                && !visual_array
-                && !matches!(bands, RenderStyle::Terrain { .. })
-                && !matches!(bands, RenderStyle::Dem { algorithm, .. } if algorithm.is_colorized_rgba())
+        let (data_bands, _) = scene_data_bands_and_dtype(&cogs);
+        let needs_raw_score = |m: Selection| {
+            p.has_expr && m.accepts_quality_expr() && data_bands >= 1 && !band_request_is_full_identity(&bands, data_bands)
         };
-        if let Some(method) = p.selection.or((exact || raw_values).then_some(Selection::First)) {
-            let count = value_bands(&bands);
-            let (data_bands, _) = scene_data_bands_and_dtype(&cogs);
-            let needs_raw_score = p.has_expr
-                && method.accepts_quality_expr()
-                && data_bands >= 1
-                && !band_request_is_full_identity(&bands, data_bands);
-            let score_count = if needs_raw_score {
-                usize::from(data_bands)
+        if matches!(acc, MosaicAcc::Unstarted) {
+            let exact = formula.is_some() && one_grey_band(&bands) && (map_after.is_some() || one_grey);
+            let raw_values = if p.tiff_raw_values {
+                ((p.want_array && !visual_array) || (p.tiff && !p.has_algorithm))
+                    && !matches!(bands, RenderStyle::Terrain { .. })
             } else {
-                count
+                p.want_array
+                    && !visual_array
+                    && !matches!(bands, RenderStyle::Terrain { .. })
+                    && !matches!(bands, RenderStyle::Dem { algorithm, .. } if algorithm.is_colorized_rgba())
             };
-            let absent_cog = cogs.last().unwrap_or(&cogs[0]);
-            let absent = scene_absent_f64(p.nodata, absent_cog);
-            if n == 0 {
+            acc = if let Some(method) = p.selection.or((exact || raw_values).then_some(Selection::First)) {
+                let count = value_bands(&bands);
+                let score_count = if needs_raw_score(method) { usize::from(data_bands) } else { count };
+                let absent = scene_absent_f64(p.nodata, cogs.last().unwrap_or(&cogs[0]));
                 let can_use_f64 = raw_values
                     && !p.unscale
                     && crate::output::select::supports_exact_f64_resample(resample)
-                    && matches!(
-                        bands,
-                        RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. }
-                    );
+                    && matches!(bands, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. });
                 // First can switch precision on demand, using only scenes that
                 // can still contribute a value.
-                exact_first = can_use_f64 && method == Selection::First;
-                if can_use_f64 && !exact_first {
+                let widen_on_wide = can_use_f64 && method == Selection::First;
+                if can_use_f64 && !widen_on_wide {
                     let hrefs = p.scenes[1..].iter().flatten().cloned().collect();
                     headers = MosaicHeaders::scan(tiler, hrefs, &cogs, true).await;
                 }
-                let use_f64 = headers.needs_f64() || (exact_first && scene_dtype_rule.has_wide_input());
-                if use_f64 {
-                    selecting_f64 = Some((
-                        fold_within_limits_with_score_bands::<f64>(
-                            method,
-                            p.quality_expr,
-                            p.scenes.len(),
-                            count,
-                            score_count,
-                            width * height,
-                            false,
-                        )?
-                        .absent_as(absent),
-                        count,
-                    ));
+                if headers.needs_f64() || (widen_on_wide && scene_dtype_rule.has_wide_input()) {
+                    let fold = fold_within_limits_with_score_bands::<f64>(
+                        method, p.quality_expr, p.scenes.len(), count, score_count, width * height, false,
+                    )?
+                    .absent_as(absent);
+                    MosaicAcc::FoldF64 { fold, count }
                 } else {
                     let paint_bands = if raw_values {
                         None
@@ -263,146 +267,97 @@ where
                                 "pixel_selection other than 'first' cannot be used with a terrain encoding".into(),
                             ));
                         }
-                        Some(bands.clone())
+                        Some(Box::new(bands.clone()))
                     };
-                    selecting = Some((
-                        fold_within_limits_with_score_bands(
-                            method,
-                            p.quality_expr,
-                            p.scenes.len(),
-                            count,
-                            score_count,
-                            width * height,
-                            false,
-                        )?
-                        .absent_as(absent as f32),
-                        paint_bands,
-                        count,
-                    ));
+                    let fold = fold_within_limits_with_score_bands(
+                        method, p.quality_expr, p.scenes.len(), count, score_count, width * height, false,
+                    )?
+                    .absent_as(absent as f32);
+                    MosaicAcc::FoldF32 { fold, paint_bands, count, widen_on_wide }
                 }
+            } else {
+                MosaicAcc::Rgba(FirstAccumulator::rgba(width * height))
+            };
+        }
+        acc.widen_if_needed(scene_dtype_rule.has_wide_input(), p.scenes.len(), width * height)?;
+        if let MosaicAcc::Rgba(first_acc) = &mut acc {
+            if p.unscale {
+                (cb.apply_unscale)(&mut bands, &cogs);
             }
-            if exact_first
-                && scene_dtype_rule.has_wide_input()
-                && let Some((narrow, _, bands)) = selecting.take()
-            {
-                let mut wide = fold_within_limits_with_score_bands::<f64>(
-                    Selection::First, None, p.scenes.len(), bands, bands, width * height, false,
-                )?;
-                if let Some(selected) = narrow.finish() {
-                    // A first-valid fold only needs the values already set.
-                    wide.add(selected.values.into_iter().map(f64::from), false);
-                }
-                selecting_f64 = Some((wide, bands));
+            let rgba = render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&bands, OutputFormat::RawRgba)).await?;
+            if !first_acc.push_rgba(&rgba) {
+                return Err(TilerError::BadRequest("unexpected image size from the renderer".into()));
             }
-            let kind = scene_dtype_rule.resolve();
-            let round = kind.and_then(|k| SceneRounding::of(reads_whole, k, resample));
-            // The score bands are the bands as read, which round whatever `bands` is.
-            let score_whole = !p.unscale && scene_dtype_rule.is_all_integer();
-            let score_round = kind.and_then(|k| SceneRounding::of(score_whole, k, resample));
-            if let Some((fold, expected_count)) = &mut selecting_f64 {
+            if first_acc.is_complete() {
+                break;
+            }
+            continue;
+        }
+        let (method, expected_count, expected_score_bands) = match &acc {
+            MosaicAcc::FoldF64 { fold, count } => (fold.method(), *count, fold.score_bands()),
+            MosaicAcc::FoldF32 { fold, count, .. } => (fold.method(), *count, fold.score_bands()),
+            MosaicAcc::Rgba(_) | MosaicAcc::Unstarted => unreachable!(),
+        };
+        let raw_score = needs_raw_score(method);
+        if value_bands(&bands) != expected_count || (raw_score && usize::from(data_bands) != expected_score_bands) {
+            continue;
+        }
+        let kind = scene_dtype_rule.resolve();
+        let round = kind.and_then(|k| SceneRounding::of(reads_whole, k, resample));
+        // The score bands are the bands as read, which round whatever `bands` is.
+        let score_round = kind.and_then(|k| SceneRounding::of(!p.unscale && scene_dtype_rule.is_all_integer(), k, resample));
+        match &mut acc {
+            MosaicAcc::FoldF64 { fold, .. } => {
                 let format = if method == Selection::First && !scene_dtype_rule.has_wide_input() {
                     OutputFormat::RawF32
                 } else {
                     OutputFormat::RawF64
                 };
                 let values = render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&bands, format)).await?;
-                let score_vals = if needs_raw_score {
-                    if score_count != fold.score_bands() {
-                        continue;
-                    }
-                    let raw_bands = RenderStyle::MultiBand {
-                        bands_1based: (1..=data_bands).collect(),
-                    };
+                let score_vals = if raw_score {
+                    let raw_bands = RenderStyle::MultiBand { bands_1based: (1..=data_bands).collect() };
                     let score_bytes =
                         render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&raw_bands, OutputFormat::RawF64)).await?;
-                    let Some(sv) = decode_f64_or_f32_samples(&score_bytes, fold.score_bands() * width * height, score_round) else {
+                    let Some(sv) = decode_f64_or_f32_samples(&score_bytes, expected_score_bands * width * height, score_round) else {
                         continue;
                     };
                     Some(sv)
                 } else {
                     None
                 };
-                if feed_f64_or_widened_f32_to_fold(
-                    fold,
-                    &values,
-                    *expected_count * width * height,
-                    round,
-                    score_vals.as_deref(),
-                    reads_whole,
-                ) {
+                if feed_f64_or_widened_f32_to_fold(fold, &values, expected_count * width * height, round, score_vals.as_deref(), reads_whole) {
                     break;
                 }
-                continue;
             }
-            let values = render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&bands, OutputFormat::RawF32)).await?;
-            if let Some((fold, _, _)) = &mut selecting
-                && values.len() == count * width * height * 4
-            {
-                let score_vals = if needs_raw_score {
-                    if score_count != fold.score_bands() {
-                        continue;
-                    }
-                    let raw_bands = RenderStyle::MultiBand {
-                        bands_1based: (1..=data_bands).collect(),
-                    };
+            MosaicAcc::FoldF32 { fold, .. } => {
+                let values = render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&bands, OutputFormat::RawF32)).await?;
+                if values.len() != expected_count * width * height * 4 {
+                    continue;
+                }
+                let score_vals = if raw_score {
+                    let raw_bands = RenderStyle::MultiBand { bands_1based: (1..=data_bands).collect() };
                     let score_bytes =
                         render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&raw_bands, OutputFormat::RawF32)).await?;
-                    if score_bytes.len() != fold.score_bands() * width * height * 4 {
+                    if score_bytes.len() != expected_score_bands * width * height * 4 {
                         continue;
                     }
-                    Some(
-                        score_bytes
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|&c| {
-                                let v = f32::from_le_bytes(c);
-                                score_round.map_or(v, |r| r.apply_to(v))
-                            })
-                            .collect::<Vec<f32>>(),
-                    )
+                    Some(score_bytes.as_chunks::<4>().0.iter().map(|&c| {
+                        let v = f32::from_le_bytes(c);
+                        score_round.map_or(v, |r| r.apply_to(v))
+                    }).collect::<Vec<f32>>())
                 } else {
                     None
                 };
-                add_f32_le_bytes_to_fold(
-                    fold,
-                    &values,
-                    round,
-                    score_vals.as_deref(),
-                    reads_whole,
-                    &mut Vec::new(),
-                );
+                add_f32_le_bytes_to_fold(fold, &values, round, score_vals.as_deref(), reads_whole, &mut Vec::new());
                 if fold.is_done() {
                     break;
                 }
             }
-            continue;
-        }
-        if p.unscale {
-            (cb.apply_unscale)(&mut bands, &cogs);
-        }
-        let rgba = render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&bands, OutputFormat::RawRgba)).await?;
-        let acc = first_acc.get_or_insert_with(|| FirstAccumulator::rgba(width * height));
-        if !acc.push_rgba(&rgba) {
-            return Err(TilerError::BadRequest("unexpected image size from the renderer".into()));
-        }
-        if acc.is_complete() {
-            break;
+            MosaicAcc::Rgba(_) | MosaicAcc::Unstarted => unreachable!(),
         }
     }
 
-    let mut canvas = first_acc
-        .map_or_else(|| vec![0u8; width * height * 4], |acc| acc.into_rgba().0);
-
-    let raw_output = if p.tiff_raw_values {
-        (p.want_array && !visual_array) || (p.tiff && !p.has_algorithm)
-    } else {
-        p.want_array && !visual_array
-    };
-    let raw_reads: Vec<SampleType> = raw_read_rules
-        .iter()
-        .filter_map(|r| r.resolve())
-        .collect();
+    let raw_reads: Vec<SampleType> = raw_read_rules.into_iter().filter_map(DtypeRule::resolve).collect();
     let wrap_tiff = |made| {
         if p.tiff_raw_values {
             as_geotiff(made, p.tiff, p.bbox, p.dst_epsg, p.return_mask, p.geotiff_opts)
@@ -410,41 +365,42 @@ where
             made
         }
     };
-    if let Some((fold, count)) = selecting_f64 {
-        let raw_st = (cb.resolve_raw_st)(&raw_reads);
-        let (vals, bands, st) = match fold.finish() {
-            Some(selected) => (selected.values, selected.bands, raw_st),
-            None => (
-                vec![f64::NAN; count.saturating_mul(width).saturating_mul(height)],
-                count,
-                if p.tiff_raw_values { raw_st } else { SampleType::Float32 },
-            ),
-        };
-        let npy = cogzilla_kernel::encode_npy_typed_f64(&vals, bands, height, width, st, None, p.return_mask);
-        return Ok(wrap_tiff((npy, "application/x-binary")));
-    }
-    if let Some((fold, paint_bands, count)) = selecting {
-        let raw_st = (cb.resolve_raw_st)(&raw_reads);
-        let selected = fold.finish();
-        if raw_output {
-            let (vals, bands, st) = match selected {
-                Some(s) => (s.values, s.bands, raw_st),
+    let mut canvas = match acc {
+        MosaicAcc::FoldF64 { fold, count } => {
+            let raw_st = (cb.resolve_raw_st)(&raw_reads);
+            let (vals, bands, st) = match fold.finish() {
+                Some(selected) => (selected.values, selected.bands, raw_st),
                 None => (
-                    vec![f32::NAN; count.saturating_mul(width).saturating_mul(height)],
+                    vec![f64::NAN; count.saturating_mul(width).saturating_mul(height)],
                     count,
                     if p.tiff_raw_values { raw_st } else { SampleType::Float32 },
                 ),
             };
-            let npy = npy_array(&vals, bands, width, height, st, p.return_mask, None);
+            let npy = cogzilla_kernel::encode_npy_typed_f64(&vals, bands, height, width, st, None, p.return_mask);
             return Ok(wrap_tiff((npy, "application/x-binary")));
         }
-        if let Some(selected) = selected
-            && let Some(pb) = paint_bands
-            && let Some(painted) = (cb.paint_selected)(&pb, &selected, width * height)
-        {
-            canvas = painted;
+        MosaicAcc::FoldF32 { fold, paint_bands, count, .. } => {
+            let selected = fold.finish();
+            if (p.want_array && !visual_array) || (p.tiff_raw_values && p.tiff && !p.has_algorithm) {
+                let raw_st = (cb.resolve_raw_st)(&raw_reads);
+                let (vals, bands, st) = match selected {
+                    Some(s) => (s.values, s.bands, raw_st),
+                    None => (
+                        vec![f32::NAN; count.saturating_mul(width).saturating_mul(height)],
+                        count,
+                        if p.tiff_raw_values { raw_st } else { SampleType::Float32 },
+                    ),
+                };
+                let npy = npy_array(&vals, bands, width, height, st, p.return_mask, None);
+                return Ok(wrap_tiff((npy, "application/x-binary")));
+            }
+            selected
+                .and_then(|s| paint_bands.as_deref().and_then(|pb| (cb.paint_selected)(pb, &s, width * height)))
+                .unwrap_or_else(|| vec![0u8; width * height * 4])
         }
-    }
+        MosaicAcc::Rgba(first_acc) => first_acc.into_rgba().0,
+        MosaicAcc::Unstarted => vec![0u8; width * height * 4],
+    };
     let is_grey = |buf: &[u8]| one_grey && rgba_is_grey(buf);
     match (&map_after, formula) {
         (Some(map_after), _) => map_after.colour(&mut canvas),

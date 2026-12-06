@@ -139,8 +139,14 @@ impl AutoRescaleCache {
         if uris.is_empty() {
             return;
         }
-        self.sketches
-            .retain(|k, _| !uris.iter().any(|u| k.contains(u)));
+        self.flights.detach_where(
+            true,
+            |k| uris.iter().any(|u| k.contains(u)),
+            || {
+                self.sketches
+                    .retain(|k, _| !uris.iter().any(|u| k.contains(u)));
+            },
+        );
     }
 
     /// Evict cached rescale sketches sampled from any source in `source_ids`.
