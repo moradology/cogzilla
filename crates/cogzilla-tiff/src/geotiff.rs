@@ -3154,22 +3154,9 @@ pub fn encode_geotiff_from_npy_with_nodata_and_options(
     nodata: Option<&str>,
     options: GeoTiffWriteOptions,
 ) -> Option<Bytes> {
-    if npy.get(..6)? != b"\x93NUMPY" {
-        return None;
-    }
-    let major = *npy.get(6)?;
-    let (hdr_off, head_len) = match major {
-        1 => (10usize, usize::from(u16::from_le_bytes([*npy.get(8)?, *npy.get(9)?]))),
-        2 | 3 => (
-            12usize,
-            u32::from_le_bytes([*npy.get(8)?, *npy.get(9)?, *npy.get(10)?, *npy.get(11)?]) as usize,
-        ),
-        _ => return None,
-    };
-    let head = std::str::from_utf8(npy.get(hdr_off..hdr_off.checked_add(head_len)?)?).ok()?;
-    let data = npy.get(hdr_off + head_len..)?;
-    let descr = head.split("'descr': '").nth(1)?.split('\'').next()?;
-    let sample = match descr {
+    let hdr = cogzilla_raster::parse_npy_header(npy)?;
+    let data = npy.get(hdr.data_offset..)?;
+    let sample = match hdr.descr {
         "|u1" | "<u1" | ">u1" | "|b1" => GeoTiffSample::U8,
         "|i1" | "<i1" | ">i1" => GeoTiffSample::I8,
         "<u2" => GeoTiffSample::U16,
@@ -3182,14 +3169,9 @@ pub fn encode_geotiff_from_npy_with_nodata_and_options(
         "<f8" => GeoTiffSample::F64,
         _ => return None,
     };
-    let mut shape = head
-        .split("'shape': (")
-        .nth(1)?
-        .split(')')
-        .next()?
-        .split(',')
-        .filter_map(|n| n.trim().parse::<usize>().ok());
-    let (bands, height, width) = (shape.next()?, shape.next()?, shape.next()?);
+    let &[bands, height, width, ..] = hdr.shape.as_slice() else {
+        return None;
+    };
     let strip = width.checked_mul(height)?.checked_mul(sample.byte_width())?;
     if bands == 0 || bands > 64 || strip == 0 || data.len() != strip.checked_mul(bands)? {
         return None;

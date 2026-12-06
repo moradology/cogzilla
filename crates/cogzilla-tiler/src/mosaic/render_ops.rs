@@ -994,26 +994,14 @@ pub fn masked_output_has_unfilled_pixels(fmt: OutputFormat, bytes: &[u8], n_px: 
             })
         }
         OutputFormat::Npy | OutputFormat::NpyF64 => {
-            if bytes.len() <= 10 || &bytes[0..6] != b"\x93NUMPY" {
-                return false;
-            }
-            let (hdr_len, hdr_start): (usize, usize) = if bytes[6] == 1 {
-                (u16::from_le_bytes([bytes[8], bytes[9]]) as usize, 10)
-            } else if bytes.len() >= 12 {
-                (
-                    u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize,
-                    12,
-                )
-            } else {
+            let Some(parsed) = cogzilla_raster::parse_npy_header(bytes) else {
                 return false;
             };
-            let data_start = hdr_start.saturating_add(hdr_len);
+            let data_start = parsed.data_offset;
             if data_start >= bytes.len() {
                 return false;
             }
-            let Ok(hdr) = std::str::from_utf8(&bytes[hdr_start..data_start]) else {
-                return false;
-            };
+            let hdr = parsed.descr;
             enum MaskKind {
                 F64,
                 F32,

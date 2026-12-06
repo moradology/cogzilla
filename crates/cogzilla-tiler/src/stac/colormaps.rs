@@ -79,16 +79,8 @@ pub fn get_colormap_image(
     let h = height.unwrap_or(def_h).clamp(1, 4096) as usize;
     let denom = if vertical { h } else { w }.saturating_sub(1).max(1);
     if matches!(format, cogzilla_kernel::OutputFormat::Npy) {
-        let mut dict = format!("{{'descr': '|u1', 'fortran_order': False, 'shape': (4, {h}, {w}), }}");
-        while (10 + dict.len() + 1) % 64 != 0 {
-            dict.push(' ');
-        }
-        dict.push('\n');
-        let hlen = dict.len() as u16;
-        let mut out = Vec::with_capacity(10 + dict.len() + 4 * w * h);
-        out.extend_from_slice(b"\x93NUMPY\x01\x00");
-        out.extend_from_slice(&hlen.to_le_bytes());
-        out.extend_from_slice(dict.as_bytes());
+        let mut out = cogzilla_kernel::encode_npy_header("|u1", &[4, h, w]);
+        out.reserve_exact(4 * w * h);
         for ch in 0..4usize {
             for y in 0..h {
                 for x in 0..w {
