@@ -1747,6 +1747,117 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
     }
 }
 
+/// Pixel-space bounding-box accumulator shared by mask projection (`project_mask_to_ifd`)
+/// and vector label burning (`burn_zones_to_grid`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PixelBoundsAcc {
+    min_c: f64,
+    max_c: f64,
+    min_r: f64,
+    max_r: f64,
+}
+
+impl Default for PixelBoundsAcc {
+    fn default() -> Self {
+        Self {
+            min_c: f64::INFINITY,
+            max_c: f64::NEG_INFINITY,
+            min_r: f64::INFINITY,
+            max_r: f64::NEG_INFINITY,
+        }
+    }
+}
+
+impl PixelBoundsAcc {
+    #[inline]
+    pub(crate) fn include_padded(&mut self, c: f64, r: f64, pad: f64) -> bool {
+        if c.is_finite() && r.is_finite() {
+            self.min_c = self.min_c.min(c);
+            self.max_c = self.max_c.max(c + pad);
+            self.min_r = self.min_r.min(r);
+            self.max_r = self.max_r.max(r + pad);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(crate) fn include_pt(&mut self, c: f64, r: f64) {
+        self.include_padded(c, r, 0.0);
+    }
+
+    #[inline]
+    pub(crate) fn include_cell_pt(&mut self, c: f64, r: f64) {
+        self.include_padded(c, r, 1.0);
+    }
+
+    /// Return `Some((c0, c1, r0, r1))` clamped to `[0..width] × [0..height]` when non-empty.
+    pub(crate) fn clamped_window(
+        &self,
+        width: usize,
+        height: usize,
+    ) -> Option<(usize, usize, usize, usize)> {
+        let (c0, c1, r0, r1, _) = self.clamped_bounds(width, height)?;
+        (c1 > c0 && r1 > r0).then_some((c0, c1, r0, r1))
+    }
+
+    /// Return `Some((c0, c1, r0, r1, clipped_outside))` clamped to `[0..width] × [0..height]`,
+    /// or `None` if no finite point was recorded.
+    pub(crate) fn clamped_bounds(
+        &self,
+        width: usize,
+        height: usize,
+    ) -> Option<(usize, usize, usize, usize, bool)> {
+        if !self.min_c.is_finite() || !self.min_r.is_finite() {
+            return None;
+        }
+        let wf = width as f64;
+        let hf = height as f64;
+        let clipped_outside =
+            self.min_c < 0.0 || self.max_c > wf || self.min_r < 0.0 || self.max_r > hf;
+        let c0 = self.min_c.floor().clamp(0.0, wf) as usize;
+        let c1 = self.max_c.ceil().clamp(c0 as f64, wf) as usize;
+        let r0 = self.min_r.floor().clamp(0.0, hf) as usize;
+        let r1 = self.max_r.ceil().clamp(r0 as f64, hf) as usize;
+        Some((c0, c1, r0, r1, clipped_outside))
+    }
+}
+
+/// Project a polygon's rings across `shifts` with the outer-ring-collapse guard (never promote
+/// a hole ring to exterior when the outer ring is degenerate/clipped away).
+pub(crate) fn collect_shifted_polygon_rings(
+    shifts: &[f64],
+    ring_count: usize,
+    require_positive_area: bool,
+    out: &mut Vec<Vec<Vec<(f64, f64)>>>,
+    mut on_ring: impl FnMut(&[(f64, f64)]),
+    mut project_ring: impl FnMut(usize, f64) -> Vec<(f64, f64)>,
+) {
+    for &shift in shifts {
+        let mut rings_px: Vec<Vec<(f64, f64)>> = Vec::with_capacity(ring_count);
+        let mut outer_ok = true;
+        for ring_idx in 0..ring_count {
+            let rpx = project_ring(ring_idx, shift);
+            let degenerate =
+                rpx.len() < 3 || (require_positive_area && ring_area_px(&rpx) <= COV_EPS);
+            if degenerate {
+                if ring_idx == 0 {
+                    // Never promote a hole ring to exterior when outer ring is degenerate/clipped.
+                    outer_ok = false;
+                    break;
+                }
+                continue;
+            }
+            on_ring(&rpx);
+            rings_px.push(rpx);
+        }
+        if outer_ok && !rings_px.is_empty() {
+            out.push(rings_px);
+        }
+    }
+}
+
 /// Project a [`PolygonMask`] onto `ifd`'s pixel grid, densifying geodesic edges when needed and
 /// returning the clamped `[c0, c1) × [r0, r1)` pixel window.
 pub fn project_mask_to_ifd(
@@ -1758,18 +1869,7 @@ pub fn project_mask_to_ifd(
     total_verts: usize,
 ) -> Result<ProjectedMaskWindow, ZonalError> {
     let proj = GridProjector::from_ifd(ifd, crs, is_geo, densify_lonlat)?;
-    let mut bounds = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-    let mut include_pt = |c: f64, r: f64, pad: f64| -> bool {
-        if c.is_finite() && r.is_finite() {
-            bounds.0 = bounds.0.min(c);
-            bounds.1 = bounds.1.max(c + pad);
-            bounds.2 = bounds.2.min(r);
-            bounds.3 = bounds.3.max(r + pad);
-            true
-        } else {
-            false
-        }
-    };
+    let mut bounds = PixelBoundsAcc::default();
 
     let mut polys_px = Vec::with_capacity(pm.polygons.len());
     let mut poly_area_px = 0.0_f64;
@@ -1789,7 +1889,7 @@ pub fn project_mask_to_ifd(
             .unwrap_or_else(|| vec![0.0]);
         let copies: Vec<_> = shifts.iter().map(|&shift| project_poly(poly, shift)).collect();
         for &(c, r) in copies.iter().flatten().flatten() {
-            include_pt(c, r, 0.0);
+            bounds.include_pt(c, r);
         }
         if let Some(first) = copies.first() {
             poly_area_px += polygon_total_area_px(std::slice::from_ref(first));
@@ -1803,7 +1903,7 @@ pub fn project_mask_to_ifd(
         for shift in proj.lon_shifts(line) {
             let lp = proj.project_ring(line, shift, total_verts);
             for &(c, r) in &lp {
-                include_pt(c, r, 1.0);
+                bounds.include_cell_pt(c, r);
             }
             lines_px.push(lp);
         }
@@ -1814,34 +1914,14 @@ pub fn project_mask_to_ifd(
         let adj_lon = proj.shift_point_lon(lon);
         let (sx, sy) = proj.lonlat_to_target_crs(lon, lat, adj_lon - lon);
         let (c, r) = ifd.crs_to_pixel_pt(sx, sy);
-        if include_pt(c, r, 1.0) {
+        if bounds.include_padded(c, r, 1.0) {
             pts_px.push((c, r));
         }
     }
 
-    let (min_c, max_c, min_r, max_r) = bounds;
-
-    if !min_c.is_finite() || !min_r.is_finite() {
-        return Ok(ProjectedMaskWindow {
-            polys_px,
-            planar,
-            poly_area_px,
-            lines_px,
-            pts_px,
-            c0: 0,
-            c1: 0,
-            r0: 0,
-            r1: 0,
-            clipped_outside: false,
-        });
-    }
-    let wf = proj.width as f64;
-    let hf = proj.height as f64;
-    let clipped_outside = min_c < 0.0 || max_c > wf || min_r < 0.0 || max_r > hf;
-    let c0 = min_c.floor().clamp(0.0, wf) as usize;
-    let c1 = max_c.ceil().clamp(c0 as f64, wf) as usize;
-    let r0 = min_r.floor().clamp(0.0, hf) as usize;
-    let r1 = max_r.ceil().clamp(r0 as f64, hf) as usize;
+    let (c0, c1, r0, r1, clipped_outside) = bounds
+        .clamped_bounds(proj.width, proj.height)
+        .unwrap_or((0, 0, 0, 0, false));
     Ok(ProjectedMaskWindow {
         polys_px,
         planar,
@@ -1901,23 +1981,16 @@ impl PolygonMask {
             let mut polys_px: Vec<Vec<Vec<(f64, f64)>>> =
                 Vec::with_capacity(self.polygons.len() * shifts.len());
             for poly in &self.polygons {
-                for &lon_shift in shifts {
-                    let mut rings_px: Vec<Vec<(f64, f64)>> = Vec::with_capacity(poly.len());
-                    let mut outer_ok = true;
-                    for (ring_idx, ring) in poly.iter().enumerate() {
-                        let rpx = proj.project_ring_finite(ring, lon_shift, total_verts);
-                        if rpx.len() >= 3 {
-                            rings_px.push(rpx);
-                        } else if ring_idx == 0 {
-                            // Never promote a hole ring to exterior when the outer ring is clipped away.
-                            outer_ok = false;
-                            break;
-                        }
-                    }
-                    if outer_ok && !rings_px.is_empty() {
-                        polys_px.push(rings_px);
-                    }
-                }
+                collect_shifted_polygon_rings(
+                    shifts,
+                    poly.len(),
+                    false,
+                    &mut polys_px,
+                    |_| {},
+                    |ring_idx, lon_shift| {
+                        proj.project_ring_finite(&poly[ring_idx], lon_shift, total_verts)
+                    },
+                );
             }
             rast.polygons(&polys_px);
         }
