@@ -13,7 +13,7 @@ use cogzilla_zarr::{
     SelectedVariable, TemporalOp, TemporalParams, TemporalSlice, TrendUnit,
     ZarrError, ZarrHierarchy, ZarrStore, harmonic_angular_freq,
     normalize_temporal_slices, parse_sel_params, parse_temporal_op,
-    read_coord_1d_values, resolve_sel_indices, resolve_sel_indices_values,
+    read_coord_1d_values, resolve_sel_indices_values,
     resolve_sel_range_indices, resolve_trend_unit,
 };
 use serde_json::{Value, json};
@@ -254,58 +254,38 @@ pub async fn coord_range_hint<Z: ZarrStore>(
         && len <= 1_048_576
         && let Ok(vals) = read_coord_1d_values(store, &group.child_prefix(dim), meta).await
     {
-        match vals {
+        let numeric = match &vals {
             CoordValues::String(strs) => {
                 if let (Some(first), Some(last)) = (strs.first(), strs.last()) {
                     return format!("[{first:?}..{last:?}] (len={len})");
                 }
+                None
             }
             CoordValues::Numeric(nums) if !nums.is_empty() => {
                 let min = nums.iter().copied().fold(f64::INFINITY, f64::min);
                 let max = nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                if decode_times
-                    && !meta.is_string()
-                    && let Ok(Some(cf)) = CfTimeUnits::from_meta(meta)
-                {
-                    return format!(
-                        "[{}..{}] (len={len})",
-                        cf.decode_to_iso(min),
-                        cf.decode_to_iso(max)
-                    );
-                }
-                return format!("[{min}..{max}] (len={len})");
+                Some((min, max, format!("[{min}..{max}] (len={len})")))
             }
             CoordValues::Int64(nums) if !nums.is_empty() => {
                 let min = nums.iter().copied().min().unwrap_or(0);
                 let max = nums.iter().copied().max().unwrap_or(0);
-                if decode_times
-                    && !meta.is_string()
-                    && let Ok(Some(cf)) = CfTimeUnits::from_meta(meta)
-                {
-                    return format!(
-                        "[{}..{}] (len={len})",
-                        cf.decode_to_iso(min as f64),
-                        cf.decode_to_iso(max as f64)
-                    );
-                }
-                return format!("[{min}..{max}] (len={len})");
+                Some((min as f64, max as f64, format!("[{min}..{max}] (len={len})")))
             }
             CoordValues::Uint64(nums) if !nums.is_empty() => {
                 let min = nums.iter().copied().min().unwrap_or(0);
                 let max = nums.iter().copied().max().unwrap_or(0);
-                if decode_times
-                    && !meta.is_string()
-                    && let Ok(Some(cf)) = CfTimeUnits::from_meta(meta)
-                {
-                    return format!(
-                        "[{}..{}] (len={len})",
-                        cf.decode_to_iso(min as f64),
-                        cf.decode_to_iso(max as f64)
-                    );
-                }
-                return format!("[{min}..{max}] (len={len})");
+                Some((min as f64, max as f64, format!("[{min}..{max}] (len={len})")))
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some((min_f, max_f, raw_range)) = numeric {
+            if decode_times
+                && !meta.is_string()
+                && let Ok(Some(cf)) = CfTimeUnits::from_meta(meta)
+            {
+                return format!("[{}..{}] (len={len})", cf.decode_to_iso(min_f), cf.decode_to_iso(max_f));
+            }
+            return raw_range;
         }
     }
     format!("indices [0..{}] (len={len})", len.saturating_sub(1))
@@ -333,6 +313,92 @@ impl<Z: ZarrStore> std::fmt::Debug for ZarrNonSpatialSliceParams<'_, Z> {
     }
 }
 
+fn parse_and_validate_sel(
+    sel_params: &[String],
+    dims: &ArrangedDims,
+    allow_ranges: bool,
+) -> Result<Vec<cogzilla_zarr::SelDimSpec>, ZarrError> {
+    let specs = if sel_params.is_empty() {
+        Vec::new()
+    } else {
+        parse_sel_params(sel_params)?
+    };
+    if !allow_ranges && specs.iter().any(|s| s.values.iter().any(|v| v.contains(".."))) {
+        return Err(ZarrError::InvalidSel {
+            detail: "sel range syntax '..' requires 'temporal_op'".into(),
+        });
+    }
+    let selectable: Vec<&str> = dims
+        .non_spatial
+        .iter()
+        .filter_map(|ns| ns.name.as_deref())
+        .collect();
+    for spec in &specs {
+        if !selectable.contains(&spec.dim.as_str()) {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "unknown or spatial dimension {:?} in sel (selectable non-spatial dimensions: {:?})",
+                    spec.dim, selectable
+                ),
+            });
+        }
+    }
+    Ok(specs)
+}
+
+async fn resolve_pinned_dim_index<Z: ZarrStore>(
+    store: &Z,
+    hierarchy: &ZarrHierarchy,
+    group: &GroupView<'_>,
+    spec: &cogzilla_zarr::SelDimSpec,
+    decode_times: bool,
+    multi_err_suffix: &str,
+) -> Result<u64, ZarrError> {
+    let dim = &spec.dim;
+    let (coord_meta, coord_prefix) = find_coord_meta(hierarchy, group, dim);
+    let coord_meta = coord_meta.ok_or_else(|| ZarrError::InvalidSelection {
+        detail: format!(
+            "dimension {dim:?} has no 1D coordinate array; cannot resolve sel={:?}",
+            spec.values
+        ),
+    })?;
+    let vals = read_coord_1d_values(store, &coord_prefix, coord_meta).await?;
+    let cf = if decode_times && !coord_meta.is_string() {
+        CfTimeUnits::from_meta(coord_meta)?
+    } else {
+        None
+    };
+    let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
+    if idxs.len() > 1 {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("dimension {dim:?} matched {} slices {multi_err_suffix}", idxs.len()),
+        });
+    }
+    Ok(idxs[0] as u64)
+}
+
+async fn format_missing_pins_err<Z: ZarrStore>(
+    store: &Z,
+    group: &GroupView<'_>,
+    rank: usize,
+    var_name: &str,
+    missing: &[(String, u64)],
+    decode_times: bool,
+    dim_kind: &str,
+) -> ZarrError {
+    let mut parts = Vec::with_capacity(missing.len());
+    for (dim, len) in missing {
+        let range = coord_range_hint(store, group, dim, *len, decode_times).await;
+        parts.push(format!("{dim} {range}"));
+    }
+    ZarrError::InvalidSelection {
+        detail: format!(
+            "{rank}D variable {var_name:?} requires 'sel' pinning for all {dim_kind} dimensions; missing: {}",
+            parts.join(", ")
+        ),
+    }
+}
+
 pub async fn resolve_non_spatial_slices_parts<Z: ZarrStore>(
     params: &ZarrNonSpatialSliceParams<'_, Z>,
 ) -> Result<Vec<(usize, u64)>, ZarrError> {
@@ -347,104 +413,38 @@ pub async fn resolve_non_spatial_slices_parts<Z: ZarrStore>(
         bidx_0based,
         decode_times,
     } = *params;
-    let specs = if sel_params.is_empty() {
-        Vec::new()
-    } else {
-        parse_sel_params(sel_params)?
-    };
-
-    for spec in &specs {
-        if spec.values.iter().any(|v| v.contains("..")) {
-            return Err(ZarrError::InvalidSel {
-                detail: "sel range syntax '..' requires 'temporal_op'".into(),
-            });
-        }
-    }
-
-    let selectable: Vec<&str> = dims
-        .non_spatial
-        .iter()
-        .filter_map(|ns| ns.name.as_deref())
-        .collect();
-
-    for spec in &specs {
-        if !selectable.contains(&spec.dim.as_str()) {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!(
-                    "unknown or spatial dimension {:?} in sel (selectable non-spatial dimensions: {:?})",
-                    spec.dim, selectable
-                ),
-            });
-        }
-    }
-
+    let specs = parse_and_validate_sel(sel_params, dims, false)?;
     if rank == 2 {
         return Ok(Vec::new());
     }
 
     let mut pinned = Vec::with_capacity(dims.non_spatial.len());
     let mut missing: Vec<(String, u64)> = Vec::new();
-
     for ns in &dims.non_spatial {
-        let matched_spec = ns
-            .name
-            .as_deref()
-            .and_then(|dname| specs.iter().find(|s| s.dim == dname));
-
-        if let Some(spec) = matched_spec {
-            let dim = &spec.dim;
-            let (coord_meta, coord_prefix) = find_coord_meta(hierarchy, group, dim);
-            let coord_meta = coord_meta.ok_or_else(|| ZarrError::InvalidSelection {
-                detail: format!(
-                    "dimension {dim:?} has no 1D coordinate array; cannot resolve sel={:?}",
-                    spec.values
-                ),
-            })?;
-            let vals = read_coord_1d_values(store, &coord_prefix, coord_meta).await?;
-            let cf = if decode_times && !coord_meta.is_string() {
-                CfTimeUnits::from_meta(coord_meta)?
-            } else {
-                None
-            };
-            let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
-            if idxs.len() > 1 {
-                return Err(ZarrError::InvalidSelection {
-                    detail: format!(
-                        "dimension {dim:?} matched {} slices via 'sel'; single-band raster operation requires a single pinned value",
-                        idxs.len()
-                    ),
-                });
-            }
-            pinned.push((ns.axis, idxs[0] as u64));
+        if let Some(spec) = ns.name.as_deref().and_then(|d| specs.iter().find(|s| s.dim == d)) {
+            let idx = resolve_pinned_dim_index(
+                store,
+                hierarchy,
+                group,
+                spec,
+                decode_times,
+                "via 'sel'; single-band raster operation requires a single pinned value",
+            )
+            .await?;
+            pinned.push((ns.axis, idx));
         } else if rank == 3 {
             pinned.push((ns.axis, bidx_0based.unwrap_or(0)));
         } else if ns.len == 1 {
             pinned.push((ns.axis, 0));
         } else {
-            let label = ns
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("axis_{}", ns.axis));
-            missing.push((label, ns.len));
+            missing.push((ns.name.clone().unwrap_or_else(|| format!("axis_{}", ns.axis)), ns.len));
         }
     }
-
     if !missing.is_empty() {
-        let mut parts = Vec::with_capacity(missing.len());
-        for (dim, len) in &missing {
-            let range = coord_range_hint(store, group, dim, *len, decode_times).await;
-            parts.push(format!("{dim} {range}"));
-        }
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "{}D variable {:?} requires 'sel' pinning for all non-spatial dimensions; missing: {}",
-                rank,
-                var_name,
-                parts.join(", ")
-            ),
-        });
+        return Err(
+            format_missing_pins_err(store, group, rank, var_name, &missing, decode_times, "non-spatial").await,
+        );
     }
-
     Ok(pinned)
 }
 
@@ -481,27 +481,7 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
             ),
         });
     }
-    let specs = if sel_params.is_empty() {
-        Vec::new()
-    } else {
-        parse_sel_params(sel_params)?
-    };
-    let selectable: Vec<&str> = sel_var
-        .dims
-        .non_spatial
-        .iter()
-        .filter_map(|ns| ns.name.as_deref())
-        .collect();
-    for spec in &specs {
-        if !selectable.contains(&spec.dim.as_str()) {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!(
-                    "unknown or spatial dimension {:?} in sel (selectable non-spatial dimensions: {:?})",
-                    spec.dim, selectable
-                ),
-            });
-        }
-    }
+    let specs = parse_and_validate_sel(sel_params, &sel_var.dims, true)?;
 
     let time_axis = if sel_var.dims.non_spatial.len() == 1 {
         sel_var.dims.non_spatial[0].axis
@@ -581,59 +561,34 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
         if ns.axis == time_axis {
             continue;
         }
-        let matched_spec = ns
-            .name
-            .as_deref()
-            .and_then(|dname| specs.iter().find(|s| s.dim == dname));
-        if let Some(spec) = matched_spec {
-            let dim = &spec.dim;
-            let (coord_meta, coord_prefix) = find_coord_meta(hierarchy, group, dim);
-            let coord_meta = coord_meta.ok_or_else(|| ZarrError::InvalidSelection {
-                detail: format!(
-                    "dimension {dim:?} has no 1D coordinate array; cannot resolve sel={:?}",
-                    spec.values
-                ),
-            })?;
-            let vals = read_coord_1d_values(store, &coord_prefix, coord_meta).await?;
-            let cf = if decode_times && !coord_meta.is_string() {
-                CfTimeUnits::from_meta(coord_meta)?
-            } else {
-                None
-            };
-            let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
-            if idxs.len() > 1 {
-                return Err(ZarrError::InvalidSelection {
-                    detail: format!(
-                        "dimension {dim:?} matched {} slices via sel=; non-temporal dimensions require a single pinned value",
-                        idxs.len()
-                    ),
-                });
-            }
-            pinned.push((ns.axis, idxs[0] as u64));
+        if let Some(spec) = ns.name.as_deref().and_then(|d| specs.iter().find(|s| s.dim == d)) {
+            let idx = resolve_pinned_dim_index(
+                store,
+                hierarchy,
+                group,
+                spec,
+                decode_times,
+                "via sel=; non-temporal dimensions require a single pinned value",
+            )
+            .await?;
+            pinned.push((ns.axis, idx));
         } else if ns.len == 1 {
             pinned.push((ns.axis, 0));
         } else {
-            let label = ns
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("axis_{}", ns.axis));
-            missing.push((label, ns.len));
+            missing.push((ns.name.clone().unwrap_or_else(|| format!("axis_{}", ns.axis)), ns.len));
         }
     }
     if !missing.is_empty() {
-        let mut parts = Vec::with_capacity(missing.len());
-        for (dim, len) in &missing {
-            let range = coord_range_hint(store, group, dim, *len, decode_times).await;
-            parts.push(format!("{dim} {range}"));
-        }
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "{}D variable {:?} requires 'sel' pinning for all non-temporal dimensions; missing: {}",
-                sel_var.meta.rank(),
-                sel_var.name,
-                parts.join(", ")
-            ),
-        });
+        return Err(format_missing_pins_err(
+            store,
+            group,
+            sel_var.meta.rank(),
+            &sel_var.name,
+            &missing,
+            decode_times,
+            "non-temporal",
+        )
+        .await);
     }
 
     let matching_spec = specs.iter().find(|spec| {
@@ -648,92 +603,7 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
     let mut time_labels = HashMap::new();
     let (raw_slices, cf_time) = if let Some(cm) = coord_meta {
         let vals = read_coord_1d_values(store, &coord_prefix, cm).await?;
-        match vals {
-            CoordValues::Numeric(nums) => {
-                let cf = if decode_times {
-                    CfTimeUnits::from_meta(cm)?
-                } else {
-                    None
-                };
-                let pairs: Vec<(usize, f64)> = if let Some(spec) = matching_spec {
-                    if spec.values.iter().any(|v| v.contains("..")) {
-                        resolve_sel_range_indices(spec, &nums, cf.as_ref())?
-                    } else {
-                        let idxs = resolve_sel_indices(spec, &nums, cf.as_ref())?;
-                        idxs.into_iter().map(|i| (i, nums[i])).collect()
-                    }
-                } else {
-                    nums.iter().copied().enumerate().collect()
-                };
-                for &(idx, val) in &pairs {
-                    let lbl = match &cf {
-                        Some(cft) => json!(cft.decode_to_iso(val)),
-                        None => json!(val),
-                    };
-                    time_labels.insert(idx, lbl);
-                }
-                (pairs, cf)
-            }
-            CoordValues::Int64(nums) => {
-                let cf = if decode_times {
-                    CfTimeUnits::from_meta(cm)?
-                } else {
-                    None
-                };
-                let fnums: Vec<f64> = nums.iter().map(|&v| v as f64).collect();
-                let pairs: Vec<(usize, f64)> = if let Some(spec) = matching_spec {
-                    if spec.values.iter().any(|v| v.contains("..")) {
-                        resolve_sel_range_indices(spec, &fnums, cf.as_ref())?
-                    } else {
-                        let idxs = resolve_sel_indices_values(
-                            spec,
-                            &CoordValues::Int64(nums.clone()),
-                            cf.as_ref(),
-                        )?;
-                        idxs.into_iter().map(|i| (i, fnums[i])).collect()
-                    }
-                } else {
-                    fnums.iter().copied().enumerate().collect()
-                };
-                for &(idx, val) in &pairs {
-                    let lbl = match &cf {
-                        Some(cft) => json!(cft.decode_to_iso(val)),
-                        None => json!(nums[idx]),
-                    };
-                    time_labels.insert(idx, lbl);
-                }
-                (pairs, cf)
-            }
-            CoordValues::Uint64(nums) => {
-                let cf = if decode_times {
-                    CfTimeUnits::from_meta(cm)?
-                } else {
-                    None
-                };
-                let fnums: Vec<f64> = nums.iter().map(|&v| v as f64).collect();
-                let pairs: Vec<(usize, f64)> = if let Some(spec) = matching_spec {
-                    if spec.values.iter().any(|v| v.contains("..")) {
-                        resolve_sel_range_indices(spec, &fnums, cf.as_ref())?
-                    } else {
-                        let idxs = resolve_sel_indices_values(
-                            spec,
-                            &CoordValues::Uint64(nums.clone()),
-                            cf.as_ref(),
-                        )?;
-                        idxs.into_iter().map(|i| (i, fnums[i])).collect()
-                    }
-                } else {
-                    fnums.iter().copied().enumerate().collect()
-                };
-                for &(idx, val) in &pairs {
-                    let lbl = match &cf {
-                        Some(cft) => json!(cft.decode_to_iso(val)),
-                        None => json!(nums[idx]),
-                    };
-                    time_labels.insert(idx, lbl);
-                }
-                (pairs, cf)
-            }
+        match &vals {
             CoordValues::String(strs) => {
                 if require_numeric_time {
                     return Err(ZarrError::InvalidSelection {
@@ -752,7 +622,7 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
                             ),
                         });
                     }
-                    resolve_sel_indices_values(spec, &CoordValues::String(strs.clone()), None)?
+                    resolve_sel_indices_values(spec, &vals, None)?
                 } else {
                     (0..strs.len()).collect()
                 };
@@ -765,6 +635,45 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
                     })
                     .collect();
                 (pairs, None)
+            }
+            CoordValues::Numeric(_) | CoordValues::Int64(_) | CoordValues::Uint64(_) => {
+                let cf = if decode_times {
+                    CfTimeUnits::from_meta(cm)?
+                } else {
+                    None
+                };
+                let fnums: std::borrow::Cow<'_, [f64]> = match &vals {
+                    CoordValues::Numeric(nums) => std::borrow::Cow::Borrowed(nums),
+                    CoordValues::Int64(nums) => {
+                        std::borrow::Cow::Owned(nums.iter().map(|&v| v as f64).collect())
+                    }
+                    CoordValues::Uint64(nums) => {
+                        std::borrow::Cow::Owned(nums.iter().map(|&v| v as f64).collect())
+                    }
+                    CoordValues::String(_) => unreachable!(),
+                };
+                let pairs: Vec<(usize, f64)> = if let Some(spec) = matching_spec {
+                    if spec.values.iter().any(|v| v.contains("..")) {
+                        resolve_sel_range_indices(spec, &fnums, cf.as_ref())?
+                    } else {
+                        resolve_sel_indices_values(spec, &vals, cf.as_ref())?
+                            .into_iter()
+                            .map(|i| (i, fnums[i]))
+                            .collect()
+                    }
+                } else {
+                    fnums.iter().copied().enumerate().collect()
+                };
+                for &(idx, val) in &pairs {
+                    let lbl = match (&cf, &vals) {
+                        (Some(cft), _) => json!(cft.decode_to_iso(val)),
+                        (None, CoordValues::Int64(nums)) => json!(nums[idx]),
+                        (None, CoordValues::Uint64(nums)) => json!(nums[idx]),
+                        (None, _) => json!(val),
+                    };
+                    time_labels.insert(idx, lbl);
+                }
+                (pairs, cf)
             }
         }
     } else {

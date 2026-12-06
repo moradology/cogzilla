@@ -970,6 +970,50 @@ impl WasmEngine {
         .await
     }
 
+    async fn open_zarr_reader_raw(
+        &self,
+        store: &WasmByteStore,
+        caches: &Arc<ZarrCaches>,
+        base_url: &str,
+        var_opt: Option<&str>,
+        open_opts: &ZarrOpenOpts,
+    ) -> Result<Arc<ZarrReader<WasmByteStore>>, WasmError> {
+        ZarrReader::open(
+            store,
+            caches,
+            cogzilla_tiler::GpuSlot::none(),
+            Some(Arc::clone(&self.ctx.stats)),
+            base_url,
+            var_opt,
+            None,
+            open_opts,
+        )
+        .await
+        .map_err(WasmError::from)
+    }
+
+    fn cache_opened_zarr(
+        &self,
+        cache_key: (String, String, String),
+        reader: Arc<ZarrReader<WasmByteStore>>,
+        meta: ZarrMetadata,
+        resolved_fingerprint: Vec<(String, usize, String)>,
+    ) -> Arc<CachedZarr> {
+        self.with_tables_mut(|t| {
+            let seq = t.next_zarr_seq();
+            #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+            let cached = Arc::new(CachedZarr {
+                reader,
+                meta,
+                resolved_fingerprint,
+                fetched_at: FreshnessClock::now(),
+                last_used: AtomicU64::new(seq),
+            });
+            t.insert_opened_zarr(cache_key, Arc::clone(&cached));
+            cached
+        })
+    }
+
     async fn get_or_open_zarr(
         &self,
         url: &str,
@@ -1025,22 +1069,19 @@ impl WasmEngine {
             } else {
                 self.ctx.store.without_prefix_reload()
             };
-            let base_reader = ZarrReader::open(
-                &probe_store,
-                caches_ref,
-                cogzilla_tiler::GpuSlot::none(),
-                Some(Arc::clone(&self.ctx.stats)),
-                &base_url,
-                var_opt,
-                None,
-                &ZarrOpenOpts {
-                    require_pinned: false,
-                    decode_times: true,
-                    ..ZarrOpenOpts::default()
-                },
-            )
-            .await
-            .map_err(WasmError::from)?;
+            let base_reader = self
+                .open_zarr_reader_raw(
+                    &probe_store,
+                    caches_ref,
+                    &base_url,
+                    var_opt,
+                    &ZarrOpenOpts {
+                        require_pinned: false,
+                        decode_times: true,
+                        ..ZarrOpenOpts::default()
+                    },
+                )
+                .await?;
             let group = base_reader.hierarchy.group(None).map_err(|e| {
                 WasmError::new(
                     WasmError::classify_zarr(&e),
@@ -1070,53 +1111,28 @@ impl WasmEngine {
                         format!("failed to read coordinate values for dimension '{dim}': {e}"),
                     )
                 })?;
+                let first_or_err = |len: usize| -> Result<usize, WasmError> {
+                    if len == 0 {
+                        Err(WasmError::bad_request(format!("coordinate '{dim}' is empty")))
+                    } else {
+                        Ok(0)
+                    }
+                };
                 let (idx, coord_len, fingerprint_val) = match &vals {
                     CoordValues::Numeric(nums) => {
-                        let idx = if is_latest {
-                            resolve_latest_numeric_index(dim, nums)?
-                        } else if nums.is_empty() {
-                            return Err(WasmError::bad_request(format!(
-                                "coordinate '{dim}' is empty"
-                            )));
-                        } else {
-                            0
-                        };
+                        let idx = if is_latest { resolve_latest_numeric_index(dim, nums)? } else { first_or_err(nums.len())? };
                         (idx, nums.len(), format!("f64:{:016x}", nums[idx].to_bits()))
                     }
                     CoordValues::Int64(nums) => {
-                        let idx = if is_latest {
-                            resolve_latest_ord_index(dim, nums)?
-                        } else if nums.is_empty() {
-                            return Err(WasmError::bad_request(format!(
-                                "coordinate '{dim}' is empty"
-                            )));
-                        } else {
-                            0
-                        };
+                        let idx = if is_latest { resolve_latest_ord_index(dim, nums)? } else { first_or_err(nums.len())? };
                         (idx, nums.len(), format!("i64:{}", nums[idx]))
                     }
                     CoordValues::Uint64(nums) => {
-                        let idx = if is_latest {
-                            resolve_latest_ord_index(dim, nums)?
-                        } else if nums.is_empty() {
-                            return Err(WasmError::bad_request(format!(
-                                "coordinate '{dim}' is empty"
-                            )));
-                        } else {
-                            0
-                        };
+                        let idx = if is_latest { resolve_latest_ord_index(dim, nums)? } else { first_or_err(nums.len())? };
                         (idx, nums.len(), format!("u64:{}", nums[idx]))
                     }
                     CoordValues::String(strs) => {
-                        let idx = if is_latest {
-                            resolve_latest_string_index(dim, strs)?
-                        } else if strs.is_empty() {
-                            return Err(WasmError::bad_request(format!(
-                                "coordinate '{dim}' is empty"
-                            )));
-                        } else {
-                            0
-                        };
+                        let idx = if is_latest { resolve_latest_string_index(dim, strs)? } else { first_or_err(strs.len())? };
                         (idx, strs.len(), format!("str:{}", strs[idx]))
                     }
                 };
@@ -1151,20 +1167,12 @@ impl WasmEngine {
             if let Some(ref prev) = existing
                 && prev.resolved_fingerprint == resolved_fingerprint
             {
-                let refreshed = self.with_tables_mut(|t| {
-                    let seq = t.next_zarr_seq();
-                    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-                    let refreshed = Arc::new(CachedZarr {
-                        reader: Arc::clone(&prev.reader),
-                        meta: prev.meta.clone(),
-                        resolved_fingerprint,
-                        fetched_at: FreshnessClock::now(),
-                        last_used: AtomicU64::new(seq),
-                    });
-                    t.insert_opened_zarr(cache_key, Arc::clone(&refreshed));
-                    refreshed
-                });
-                return Ok(refreshed);
+                return Ok(self.cache_opened_zarr(
+                    cache_key,
+                    Arc::clone(&prev.reader),
+                    prev.meta.clone(),
+                    resolved_fingerprint,
+                ));
             }
             if existing.is_some() || self.ctx.zarr_caches.hierarchies.contains(&base_url) {
                 // Fingerprint changed OR an evicted `latest` entry is reopening an already-cached
@@ -1189,36 +1197,17 @@ impl WasmEngine {
                 decode_times: true,
                 ..ZarrOpenOpts::default()
             };
-            ZarrReader::open(
-                &open_store,
-                &self.ctx.zarr_caches,
-                cogzilla_tiler::GpuSlot::none(),
-                Some(Arc::clone(&self.ctx.stats)),
-                &base_url,
-                var_opt,
-                None,
-                &open_opts,
-            )
-            .await
-            .map_err(WasmError::from)?
+            self.open_zarr_reader_raw(&open_store, &self.ctx.zarr_caches, &base_url, var_opt, &open_opts)
+                .await?
         } else {
             let open_opts = ZarrOpenOpts {
                 require_pinned: false,
                 decode_times: true,
                 ..ZarrOpenOpts::default()
             };
-            let reader = ZarrReader::open(
-                &open_store,
-                &self.ctx.zarr_caches,
-                cogzilla_tiler::GpuSlot::none(),
-                Some(Arc::clone(&self.ctx.stats)),
-                &base_url,
-                var_opt,
-                None,
-                &open_opts,
-            )
-            .await
-            .map_err(WasmError::from)?;
+            let reader = self
+                .open_zarr_reader_raw(&open_store, &self.ctx.zarr_caches, &base_url, var_opt, &open_opts)
+                .await?;
             let explicit_specs = if parsed_sel.explicit_sel.is_empty() {
                 Vec::new()
             } else {
@@ -1383,20 +1372,7 @@ impl WasmEngine {
             time_steps,
             selected_time_idx,
         };
-        let cached = self.with_tables_mut(|t| {
-            let seq = t.next_zarr_seq();
-            #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-            let cached = Arc::new(CachedZarr {
-                reader,
-                meta,
-                resolved_fingerprint,
-                fetched_at: FreshnessClock::now(),
-                last_used: AtomicU64::new(seq),
-            });
-            t.insert_opened_zarr(cache_key, Arc::clone(&cached));
-            cached
-        });
-        Ok(cached)
+        Ok(self.cache_opened_zarr(cache_key, reader, meta, resolved_fingerprint))
     }
 
     /// Open a Zarr v2/v3 dataset and return its bounds, zoom range, dimensions, and time info.
