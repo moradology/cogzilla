@@ -4,7 +4,9 @@ use crate::ByteOrder;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use super::simd_ops::decode;
 
-use super::{BandStatAcc, check_val, check_val_f64, finalize_stats, validate_tile_buf};
+#[cfg(test)]
+use super::finalize_stats;
+use super::{BandStatAcc, check_val, check_val_f64, validate_tile_buf};
 use crate::CodecError;
 use crate::slab::{AlignedF32Slab, BandData, DecodedBand};
 
@@ -25,10 +27,7 @@ unsafe fn reconstruct_predictor1_le_avx2(
     use std::arch::x86_64::*;
     let pixels = dst.len();
     let mut i = 0usize;
-    let mut any_valid = false;
-    let mut any_nodata = false;
-    let mut min_val = f32::INFINITY;
-    let mut max_val = f32::NEG_INFINITY;
+    let mut acc = BandStatAcc::<f32>::EMPTY;
 
     // SAFETY: The caller verified AVX2 availability.
     let mut stats = unsafe { decode::f32_stats_init(finite_nodata) };
@@ -62,10 +61,10 @@ unsafe fn reconstruct_predictor1_le_avx2(
     unsafe {
         decode::f32_stats_reduce(
             &stats,
-            &mut any_valid,
-            &mut any_nodata,
-            &mut min_val,
-            &mut max_val,
+            &mut acc.any_valid,
+            &mut acc.any_nodata,
+            &mut acc.min,
+            &mut acc.max,
         )
     };
 
@@ -74,20 +73,10 @@ unsafe fn reconstruct_predictor1_le_avx2(
         let v_raw = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
         let (v, is_nd) = check_val(v_raw, finite_nodata);
         dst[i] = v;
-        if is_nd {
-            any_nodata = true;
-        } else {
-            any_valid = true;
-            if v < min_val {
-                min_val = v;
-            }
-            if v > max_val {
-                max_val = v;
-            }
-        }
+        acc.record(v, is_nd);
         i += 1;
     }
-    finalize_stats(any_valid, any_nodata, min_val, max_val)
+    acc.finalize()
 }
 
 /// Reconstruct Predictor 1 (None) into planar `DecodedBand`s with nodata normalization + `BlockStats`.
@@ -110,10 +99,7 @@ pub fn reconstruct_predictor1(
             use std::arch::aarch64::*;
             let dst = slab.as_mut_slice();
             let mut i = 0usize;
-            let mut any_valid = false;
-            let mut any_nodata = false;
-            let mut min_val = f32::INFINITY;
-            let mut max_val = f32::NEG_INFINITY;
+            let mut acc = BandStatAcc::<f32>::EMPTY;
             // SAFETY: NEON is mandatory on aarch64.
             let mut stats = unsafe { decode::f32_stats_init(finite_nodata) };
 
@@ -140,10 +126,10 @@ pub fn reconstruct_predictor1(
             unsafe {
                 decode::f32_stats_reduce(
                     &stats,
-                    &mut any_valid,
-                    &mut any_nodata,
-                    &mut min_val,
-                    &mut max_val,
+                    &mut acc.any_valid,
+                    &mut acc.any_nodata,
+                    &mut acc.min,
+                    &mut acc.max,
                 );
             }
             while i < pixels {
@@ -151,24 +137,14 @@ pub fn reconstruct_predictor1(
                 let v_raw = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
                 let (v, is_nd) = check_val(v_raw, finite_nodata);
                 dst[i] = v;
-                if is_nd {
-                    any_nodata = true;
-                } else {
-                    any_valid = true;
-                    if v < min_val {
-                        min_val = v;
-                    }
-                    if v > max_val {
-                        max_val = v;
-                    }
-                }
+                acc.record(v, is_nd);
                 i += 1;
             }
             return Ok(vec![DecodedBand {
                 data: BandData::F32(slab),
                 width: tile_w,
                 height: tile_h,
-                stats: finalize_stats(any_valid, any_nodata, min_val, max_val),
+                stats: acc.finalize(),
             }]);
         }
 
@@ -185,10 +161,7 @@ pub fn reconstruct_predictor1(
             }]);
         }
 
-        let mut any_valid = false;
-        let mut any_nodata = false;
-        let mut min_val = f32::INFINITY;
-        let mut max_val = f32::NEG_INFINITY;
+        let mut acc = BandStatAcc::<f32>::EMPTY;
         for i in 0..pixels {
             let off = i * 4;
             let bytes = [raw[off], raw[off + 1], raw[off + 2], raw[off + 3]];
@@ -198,24 +171,14 @@ pub fn reconstruct_predictor1(
             };
             let (v, is_nd) = check_val(v_raw, finite_nodata);
             slab[i] = v;
-            if is_nd {
-                any_nodata = true;
-            } else {
-                any_valid = true;
-                if v < min_val {
-                    min_val = v;
-                }
-                if v > max_val {
-                    max_val = v;
-                }
-            }
+            acc.record(v, is_nd);
         }
 
         Ok(vec![DecodedBand {
             data: BandData::F32(slab),
             width: tile_w,
             height: tile_h,
-            stats: finalize_stats(any_valid, any_nodata, min_val, max_val),
+            stats: acc.finalize(),
         }])
     } else {
         let mut slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
