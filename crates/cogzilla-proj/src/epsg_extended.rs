@@ -14,28 +14,8 @@ use crate::epsg_extended_table::{
 /// Sentinel `shift_idx` indicating no Helmert datum shift (WGS84-equivalent datum).
 pub const SHIFT_NONE: u16 = u16::MAX;
 
-/// Projection method tag for [`ExtendedProjDef`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ExtMethod {
-    Tm = 0,
-    Lcc2sp = 1,
-    Lcc1sp = 2,
-    Albers = 3,
-    PolarTs = 4,
-    PolarK = 5,
-    Laea = 6,
-    Sinusoidal = 7,
-    Cea = 8,
-    EqualEarth = 9,
-    OmercA = 10,
-    OmercB = 11,
-    Merc1sp = 12,
-    Merc2sp = 13,
-    Eqc = 14,
-    ObliqueStere = 15,
-    Somerc = 16,
-}
+/// Projection method tag for [`ExtendedProjDef`] (unified with [`crate::epsg_def::Method`]).
+pub type ExtMethod = crate::epsg_def::Method;
 
 /// Deduplicated 7-parameter Position-Vector Helmert shift (`local -> WGS84`).
 #[derive(Debug, Clone, Copy)]

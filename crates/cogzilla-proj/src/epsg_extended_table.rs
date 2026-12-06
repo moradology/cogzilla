@@ -11,7 +11,8 @@
 //
 // Every entry is checked directionally against PROJ in tests/extended_epsg_table.rs.
 
-use crate::epsg_extended::{ExtMethod::*, ExtendedGcsDef, ExtendedProjDef, HelmertEntry};
+use crate::epsg_def::Method::*;
+use crate::epsg_extended::{ExtendedGcsDef, ExtendedProjDef, HelmertEntry};
 
 /// 16 deduplicated `(a, rf)` ellipsoids for extended EPSG tables.
 #[rustfmt::skip]

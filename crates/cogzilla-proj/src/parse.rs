@@ -501,7 +501,7 @@ fn parse_proj4(
                         "conflicting ellipsoid parameters with '+R=' for '{proj_label}'"
                     )));
                 }
-                if !(6.35e6..=6.40e6).contains(&radius) {
+                if !Ellipsoid::is_earth_sphere_radius(radius) {
                     return Err(invalid(format!(
                         "sphere radius '+R={radius}' is outside Earth range"
                     )));
@@ -567,22 +567,8 @@ fn parse_proj4(
                         )));
                     }
                 };
-                if inv_f == 0.0 {
-                    if !(6.35e6..=6.40e6).contains(&a_val) {
-                        return Err(invalid(format!(
-                            "sphere radius '+a={a_val}' is outside Earth range"
-                        )));
-                    }
-                    Ok(Ellipsoid::sphere(a_val))
-                } else if (a_val - Ellipsoid::WGS84.a).abs() <= 1.0
-                    && (inv_f - 298.257_223_563).abs() <= 0.01
-                {
-                    Ok(Ellipsoid::new(a_val, inv_f))
-                } else {
-                    Err(invalid(format!(
-                        "unsupported ellipsoid (a={a_val}, 1/f={inv_f}) for '{proj_label}'"
-                    )))
-                }
+                Ellipsoid::resolve_wgs84_or_sphere(a_val, inv_f, &format!("'{proj_label}'"))
+                    .map_err(invalid)
             } else {
                 let eff_datum = resolve_datum()?;
                 if !matches!(eff_datum, ProjDatum::Wgs84 | ProjDatum::Nad83) {

@@ -28,6 +28,16 @@ pub enum Method {
     OmercA = 10,
     /// Hotine Oblique Mercator Variant B (center origin): `[lat0, lonc, alpha, gamma, k0, x0, y0]`
     OmercB = 11,
+    /// Mercator (variant A / 1SP): `[lon0, k0, x0, y0]`
+    Merc1sp = 12,
+    /// Mercator (variant B / 2SP): `[lat_ts, lon0, x0, y0]`
+    Merc2sp = 13,
+    /// Equidistant Cylindrical / Plate Carrée: `[lat0, lat_ts, lon0, x0, y0]`
+    Eqc = 14,
+    /// Oblique Stereographic: `[lat0, lon0, k0, x0, y0]`
+    ObliqueStere = 15,
+    /// Swiss Oblique Mercator: `[lat0, lon0, x0, y0]`
+    Somerc = 16,
 }
 
 impl Method {
@@ -45,7 +55,12 @@ impl Method {
             8 => Self::Cea,
             9 => Self::EqualEarth,
             10 => Self::OmercA,
-            _ => Self::OmercB,
+            11 => Self::OmercB,
+            12 => Self::Merc1sp,
+            13 => Self::Merc2sp,
+            14 => Self::Eqc,
+            15 => Self::ObliqueStere,
+            _ => Self::Somerc,
         }
     }
 }
@@ -63,6 +78,7 @@ pub struct CompactEpsgDef {
 impl CompactEpsgDef {
     #[inline]
     pub const fn new(code: u16, method: Method, unit: u8, ell_idx: u8, p: [u16; 7]) -> Self {
+        assert!((method as u8) < 16, "CompactEpsgDef packs method in 4 bits");
         Self {
             code,
             p,
