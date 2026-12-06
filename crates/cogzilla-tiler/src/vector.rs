@@ -116,75 +116,40 @@ impl VectorExtractMode {
     }
 }
 
-/// Validated contour extraction interval and elevation clamping parameters.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ContourExtractSpec {
-    pub increment: f64,
-    pub minz: Option<f64>,
-    pub maxz: Option<f64>,
+pub use crate::plan::ContourExtractSpec;
+
+fn clamp_spec_range(data_min: f64, data_max: f64, spec: &ContourExtractSpec) -> Option<(f64, f64)> {
+    if !data_min.is_finite() || !data_max.is_finite() {
+        return None;
+    }
+    let lo = spec.minz.map_or(data_min, |m| m.max(data_min));
+    let hi = spec.maxz.map_or(data_max, |m| m.min(data_max));
+    (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
 }
 
-impl ContourExtractSpec {
-    pub fn from_opts(
-        increment: Option<f64>,
-        minz: Option<f64>,
-        maxz: Option<f64>,
-    ) -> Result<Self, TilerError> {
-        let inc = increment.unwrap_or(DEFAULT_CONTOUR_INCREMENT);
-        if !inc.is_finite() || inc <= 0.0 {
-            return Err(TilerError::BadRequest(format!(
-                "invalid contour increment '{inc}': must be finite and > 0"
-            )));
-        }
-        if let Some(lo) = minz
-            && !lo.is_finite()
-        {
-            return Err(TilerError::BadRequest(format!(
-                "invalid contour minz '{lo}': must be finite"
-            )));
-        }
-        if let Some(hi) = maxz
-            && !hi.is_finite()
-        {
-            return Err(TilerError::BadRequest(format!(
-                "invalid contour maxz '{hi}': must be finite"
-            )));
-        }
-        if let (Some(lo), Some(hi)) = (minz, maxz)
-            && lo > hi
-        {
-            return Err(TilerError::BadRequest(format!(
-                "invalid contour bounds: minz ({lo}) must be <= maxz ({hi})"
-            )));
-        }
-        Ok(Self {
-            increment: inc,
-            minz,
-            maxz,
-        })
-    }
+#[inline]
+fn round_contour_level(k: i64, inc: f64) -> f64 {
+    // Round tiny IEEE-754 representation tails (e.g. `3 * 0.1 = 0.30000000000000004`).
+    let raw = (k as f64) * inc;
+    (raw * 1e12).round() / 1e12
 }
 
 /// Resolve discrete contour elevations clamped strictly to the grid's finite `[data_min, data_max]`,
-/// enforcing the `<= 256` level DoS cap before marching squares executes.
+/// enforcing the `spec.effective_max_levels()` (`<= 256`) DoS cap before marching squares executes.
 pub fn resolve_contour_levels(
     data_min: f64,
     data_max: f64,
     spec: &ContourExtractSpec,
 ) -> Result<Vec<f64>, TilerError> {
-    if !data_min.is_finite() || !data_max.is_finite() {
+    let Some((lo, hi)) = clamp_spec_range(data_min, data_max, spec) else {
         return Ok(Vec::new());
-    }
-    let lo = spec.minz.map_or(data_min, |m| m.max(data_min));
-    let hi = spec.maxz.map_or(data_max, |m| m.min(data_max));
-    if !lo.is_finite() || !hi.is_finite() || lo > hi {
-        return Ok(Vec::new());
-    }
+    };
     let inc = spec.increment;
+    let max_levels = spec.effective_max_levels();
     let est_levels = ((hi - lo) / inc).floor() + 1.0;
-    if !est_levels.is_finite() || est_levels > (MAX_CONTOUR_LEVELS as f64) + 1.0 {
+    if !est_levels.is_finite() || est_levels > (max_levels as f64) + 1.0 {
         return Err(TilerError::BadRequest(format!(
-            "requested contour range ({hi:.4} - {lo:.4}) / {inc} (~{est_levels:.0} levels) exceeds maximum {MAX_CONTOUR_LEVELS} contour levels"
+            "requested contour range ({hi:.4} - {lo:.4}) / {inc} (~{est_levels:.0} levels) exceeds maximum {max_levels} contour levels"
         )));
     }
 
@@ -194,17 +159,15 @@ pub fn resolve_contour_levels(
         return Ok(Vec::new());
     }
     let count = (k_end - k_start + 1) as usize;
-    if count > MAX_CONTOUR_LEVELS {
+    if count > max_levels {
         return Err(TilerError::BadRequest(format!(
-            "requested contour range ({hi:.4} - {lo:.4}) / {inc} ({count} levels) exceeds maximum {MAX_CONTOUR_LEVELS} contour levels"
+            "requested contour range ({hi:.4} - {lo:.4}) / {inc} ({count} levels) exceeds maximum {max_levels} contour levels"
         )));
     }
 
     let mut levels = Vec::with_capacity(count);
     for k in k_start..=k_end {
-        // Round tiny IEEE-754 representation tails (e.g. `3 * 0.1 = 0.30000000000000004`).
-        let raw = (k as f64) * inc;
-        let clean = (raw * 1e12).round() / 1e12;
+        let clean = round_contour_level(k, inc);
         if clean >= lo - 1e-9 && clean <= hi + 1e-9 {
             levels.push(clean);
         }
@@ -267,19 +230,15 @@ pub fn resolve_isoband_breaks(
     data_max: f64,
     spec: &ContourExtractSpec,
 ) -> Result<Vec<f64>, TilerError> {
-    if !data_min.is_finite() || !data_max.is_finite() {
+    let Some((lo, hi)) = clamp_spec_range(data_min, data_max, spec) else {
         return Ok(Vec::new());
-    }
-    let lo = spec.minz.map_or(data_min, |m| m.max(data_min));
-    let hi = spec.maxz.map_or(data_max, |m| m.min(data_max));
-    if !lo.is_finite() || !hi.is_finite() || lo > hi {
-        return Ok(Vec::new());
-    }
+    };
     let inc = spec.increment;
+    let max_levels = spec.effective_max_levels();
     let est_bands = ((hi - lo) / inc).ceil() + 1.0;
-    if !est_bands.is_finite() || est_bands > (MAX_CONTOUR_LEVELS as f64) + 2.0 {
+    if !est_bands.is_finite() || est_bands > (max_levels as f64) + 2.0 {
         return Err(TilerError::BadRequest(format!(
-            "requested isoband range ({hi:.4} - {lo:.4}) / {inc} (~{est_bands:.0} bands) exceeds maximum {MAX_CONTOUR_LEVELS} bands"
+            "requested isoband range ({hi:.4} - {lo:.4}) / {inc} (~{est_bands:.0} bands) exceeds maximum {max_levels} bands"
         )));
     }
 
@@ -293,18 +252,32 @@ pub fn resolve_isoband_breaks(
         k_end = k_start + 1;
     }
     let band_count = (k_end - k_start) as usize;
-    if band_count > MAX_CONTOUR_LEVELS {
+    if band_count > max_levels {
         return Err(TilerError::BadRequest(format!(
-            "requested isoband range ({hi:.4} - {lo:.4}) / {inc} ({band_count} bands) exceeds maximum {MAX_CONTOUR_LEVELS} bands"
+            "requested isoband range ({hi:.4} - {lo:.4}) / {inc} ({band_count} bands) exceeds maximum {max_levels} bands"
         )));
     }
 
-    let mut breaks = Vec::with_capacity(band_count + 1);
-    for k in k_start..=k_end {
-        let raw = (k as f64) * inc;
-        breaks.push((raw * 1e12).round() / 1e12);
+    Ok((k_start..=k_end).map(|k| round_contour_level(k, inc)).collect())
+}
+
+/// Validate `spec` and encode `grid` to either GeoJSON or MVT bytes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_vector_grid_bytes(
+    grid: &ContourGrid,
+    clip_bbox: [f64; 4],
+    grid_crs: &CrsModel,
+    dst_crs: &CrsModel,
+    mode: VectorExtractMode,
+    spec: &ContourExtractSpec,
+    mvt_buffer: i32,
+    fmt: VectorTileFormat,
+) -> Result<Vec<u8>, TilerError> {
+    spec.validate()?;
+    match fmt {
+        VectorTileFormat::Mvt => extract_vector_mvt(grid, clip_bbox, mode, spec, mvt_buffer),
+        VectorTileFormat::GeoJson => extract_vector_geojson(grid, grid_crs, dst_crs, mode, spec),
     }
-    Ok(breaks)
 }
 
 #[inline]

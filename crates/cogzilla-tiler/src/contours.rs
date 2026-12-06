@@ -20,7 +20,7 @@ use crate::ortho::OrthoOptions;
 pub use crate::vector::VectorTileFormat;
 use crate::vector::{
     ContourExtractSpec, VectorExtractMode, expanded_corner_bbox,
-    extract_vector_geojson, extract_vector_mvt, sample_cog_scalar_grid_with_ortho,
+    sample_cog_scalar_grid_with_ortho,
 };
 
 /// Parse an optional vector contour output format parameter (`geojson`, `mvt`, or `pbf`),
@@ -185,18 +185,16 @@ pub fn encode_vector_tile_bytes(
     }
     .map_err(TilerError::BadRequest)?;
 
-    let bytes = match fmt {
-        VectorTileFormat::GeoJson => {
-            extract_vector_geojson(&grid, grid_crs, dst_crs, plan.mode, &plan.spec)?
-        }
-        VectorTileFormat::Mvt => extract_vector_mvt(
-            &grid,
-            plan.unbuffered_tb,
-            plan.mode,
-            &plan.spec,
-            plan.mvt_buffer,
-        )?,
-    };
+    let bytes = crate::vector::encode_vector_grid_bytes(
+        &grid,
+        plan.unbuffered_tb,
+        grid_crs,
+        dst_crs,
+        plan.mode,
+        &plan.spec,
+        plan.mvt_buffer,
+        fmt,
+    )?;
     Ok((Bytes::from(bytes), fmt.content_type()))
 }
 
@@ -232,12 +230,16 @@ pub fn encode_pixel_center_contours(
         req.values,
     )
     .map_err(TilerError::BadRequest)?;
-    let bytes = match req.fmt {
-        VectorTileFormat::GeoJson => {
-            extract_vector_geojson(&grid, req.dst_crs, req.dst_crs, req.mode, req.spec)?
-        }
-        VectorTileFormat::Mvt => extract_vector_mvt(&grid, req.dst_bbox, req.mode, req.spec, 0)?,
-    };
+    let bytes = crate::vector::encode_vector_grid_bytes(
+        &grid,
+        req.dst_bbox,
+        req.dst_crs,
+        req.dst_crs,
+        req.mode,
+        req.spec,
+        0,
+        req.fmt,
+    )?;
     Ok((Bytes::from(bytes), req.fmt.content_type()))
 }
 
