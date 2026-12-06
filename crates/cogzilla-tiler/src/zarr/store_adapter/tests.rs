@@ -1191,20 +1191,23 @@ async fn virtual_adapter_forwards_get_resolved_store_key_without_double_resoluti
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn wait_for_publication_distinguishes_published_outcomes_from_aborted_owner() {
+    use crate::zarr::cache::TailFlightOutcome;
+    use tokio::sync::watch;
+
     // Already-published value is returned immediately without awaiting `changed()`.
-    let (tx, rx) = tokio::sync::watch::channel(Some(Ok(None)));
+    let (tx, rx) = watch::channel::<Option<TailFlightOutcome>>(Some(Ok(None)));
     drop(tx);
     assert!(matches!(wait_for_publication(rx).await, Some(Ok(None))));
 
     // Published Err completes the call rather than restarting election.
-    let (tx, rx) = tokio::sync::watch::channel(None);
+    let (tx, rx) = watch::channel::<Option<TailFlightOutcome>>(None);
     let err = Arc::new(IoError::InvalidUri("boom".into()));
     tx.send_replace(Some(Err(Arc::clone(&err))));
     drop(tx);
     assert!(matches!(wait_for_publication(rx).await, Some(Err(_))));
 
     // Channel closed without publication returns None so follower restarts election.
-    let (tx, rx) = tokio::sync::watch::channel(None);
+    let (tx, rx) = watch::channel::<Option<TailFlightOutcome>>(None);
     drop(tx);
     assert!(wait_for_publication(rx).await.is_none());
 }
@@ -1584,4 +1587,142 @@ async fn parquet_inner_adapter_forwards_range_validator_and_virtual_preflight_de
         .expect("range bytes");
     assert_eq!(bytes, b"2345");
     assert_eq!(validator.as_deref(), Some("etag-v1"));
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn waiting_range_reader_receives_error_and_can_retry() {
+    use super::super::cache::RangeClaim;
+    use futures_util::FutureExt;
+
+    let store = MemoryByteStore::new();
+    let caches = ZarrCaches::new();
+    let uri = "mem://bucket/shard";
+    store.insert(uri, Bytes::from_static(b"data"));
+    let key = Arc::from(scoped_range_cache_key(uri, None, 0, 4));
+    let Some(RangeClaim::Owner(owner)) = caches.remote_chunks.claim_many(uri, &[key]).pop() else {
+        panic!("expected cold range owner");
+    };
+    let read = || store_get_ranges(&store, &caches, uri, None, &[(0, 4)], false);
+    let mut follower = Box::pin(read());
+    assert!(follower.as_mut().now_or_never().is_none());
+    owner.finish_err(Arc::new(IoError::HttpStatus {
+        url: uri.into(),
+        status: 503,
+    }));
+    let err = follower
+        .now_or_never()
+        .expect("follower still waiting")
+        .unwrap_err();
+    assert!(matches!(err, ZarrError::UpstreamError { detail, .. } if detail.contains("503")));
+    assert_eq!(store.requests(), 0);
+    assert_eq!(caches.remote_chunks.inflight_len(), 0);
+    assert_eq!(read().await.unwrap(), vec![Some(b"data".to_vec())]);
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn speculative_budget_bounds_suffix_reads_and_releases_credit() {
+    use futures_util::FutureExt;
+
+    #[derive(Clone)]
+    struct SuffixStore;
+
+    impl ByteStore for SuffixStore {
+        async fn get_suffix(
+            &self,
+            uri: &str,
+            len: u64,
+        ) -> Result<Option<cogzilla_io::RangeResponse>, IoError> {
+            if uri.ends_with("/held") {
+                assert_eq!(len, SPECULATIVE_MAX_BYTES + 4);
+                return std::future::pending().await;
+            }
+            if uri.ends_with("/error") {
+                assert_eq!(len, SPECULATIVE_MAX_BYTES + 4);
+                return Err(IoError::HttpStatus {
+                    url: uri.into(),
+                    status: 503,
+                });
+            }
+            if uri.ends_with("/success") {
+                assert_eq!(len, SPECULATIVE_MAX_BYTES + 4);
+            } else {
+                assert_eq!(len, 4);
+            }
+            Ok(Some(cogzilla_io::RangeResponse {
+                bytes: if len == 4 {
+                    Bytes::from_static(b"tail")
+                } else {
+                    Bytes::from_static(b"bodytail")
+                },
+                total_size: Some(8),
+                etag: None,
+                last_modified: None,
+            }))
+        }
+
+        async fn get_range(
+            &self,
+            _: &str,
+            _: u64,
+            _: u64,
+        ) -> Result<cogzilla_io::RangeResponse, IoError> {
+            unreachable!()
+        }
+
+        async fn get_size(&self, _: &str) -> Result<Option<u64>, IoError> {
+            unreachable!()
+        }
+
+        async fn get_bytes_capped(&self, _: &str, _: usize) -> Result<Bytes, IoError> {
+            unreachable!()
+        }
+    }
+    impl ZarrByteStore for SuffixStore {}
+
+    let caches = Arc::new(ZarrCaches::new());
+    let adapter =
+        ByteStoreZarrAdapter::from_url("mem://bucket", SuffixStore, Arc::clone(&caches)).unwrap();
+    let reserve = |bytes| {
+        caches
+            .shard_indexes
+            .try_reserve_speculative(bytes, SPECULATIVE_INFLIGHT_BUDGET)
+    };
+    let other_probes = reserve(SPECULATIVE_INFLIGHT_BUDGET - SPECULATIVE_MAX_BYTES).unwrap();
+    let mut held = adapter.get_shard_index_tail("a/held", 4, 1, 4, 64);
+    assert!(held.as_mut().now_or_never().is_none());
+    assert!(reserve(1).is_none());
+
+    let footer = adapter
+        .get_shard_index_tail("b/bounded", 4, 1, 4, 64)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (footer.start, footer.raw.as_slice()),
+        (4, b"tail".as_slice())
+    );
+    assert_eq!(
+        adapter.get_suffix_with_size("b/normal", 4).await.unwrap(),
+        Some((b"tail".to_vec(), 8))
+    );
+    drop(held);
+    drop(other_probes);
+    assert!(reserve(SPECULATIVE_INFLIGHT_BUDGET).is_some());
+
+    adapter
+        .get_shard_index_tail("d/success", 4, 1, 4, 64)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reserve(SPECULATIVE_INFLIGHT_BUDGET).is_some());
+
+    assert!(
+        adapter
+            .get_shard_index_tail("c/error", 4, 1, 4, 64)
+            .await
+            .is_err()
+    );
+    assert!(reserve(SPECULATIVE_INFLIGHT_BUDGET).is_some());
 }

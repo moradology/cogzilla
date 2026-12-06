@@ -274,6 +274,12 @@ fn range_flight_clear_epoch_prevents_stale_loader_from_republishing_after_clear(
     };
     assert_eq!(cache.inflight_len(), 1);
 
+    let Some(RangeClaim::Follower(old_reader)) =
+        cache.claim_many(uri, std::slice::from_ref(&key)).pop()
+    else {
+        panic!("expected reader to join pre-clear flight");
+    };
+
     // 2. `clear()` advances the invalidation epoch and detaches A's in-flight slot.
     cache.clear();
     assert_eq!(cache.inflight_len(), 0);
@@ -294,6 +300,10 @@ fn range_flight_clear_epoch_prevents_stale_loader_from_republishing_after_clear(
 
     // 5. Stale pre-clear loader A finishes LAST: must NOT overwrite B in ready cache.
     flight_a.finish_ok(Bytes::from_static(b"STALE_A"));
+    assert!(matches!(
+        &*old_reader.borrow(),
+        Some(Ok(Some(bytes))) if bytes.as_ref() == b"STALE_A"
+    ));
     assert_eq!(
         cache.get(&key),
         Some(Bytes::from_static(b"FRESH_B")),
