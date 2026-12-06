@@ -542,62 +542,10 @@ async fn dem_with_expr_gpu_cpu_parity_at_high_latitude() {
 /// Build a minimal classic little-endian EPSG:4326 GeoTIFF with `PhotometricInterpretation = 0`
 /// (`MinIsWhite` / `WhiteIsZero`), 1 band, uncompressed, 1 strip covering `[0.0, 0.0, 2.0, 2.0]`.
 fn build_miniswhite_geotiff_bytes(bits_per_sample: u16, width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(b"II");
-    buf.extend_from_slice(&42u16.to_le_bytes());
-    buf.extend_from_slice(&8u32.to_le_bytes());
-
-    let n_entries: u16 = 12;
-    let ifd_end: u32 = 8 + 2 + u32::from(n_entries) * 12 + 4;
-    let scale_off = ifd_end;
-    let tiepoint_off = scale_off + 24;
-    let geokey_off = tiepoint_off + 48;
-    let data_off = geokey_off + 24;
-
-    let entries: [(u16, u16, u32, u32); 12] = [
-        (256, 4, 1, width),
-        (257, 4, 1, height),
-        (258, 3, 1, u32::from(bits_per_sample)),
-        (259, 3, 1, 1), // Compression = None
-        (262, 3, 1, 0), // Photometric = MinIsWhite (0)
-        (273, 4, 1, data_off),
-        (277, 3, 1, 1), // SamplesPerPixel = 1
-        (278, 4, 1, height),
-        (279, 4, 1, pixels.len() as u32),
-        (33550, 12, 3, scale_off),    // ModelPixelScaleTag (3 x f64)
-        (33922, 12, 6, tiepoint_off), // ModelTiepointTag (6 x f64)
-        (34735, 3, 12, geokey_off),   // GeoKeyDirectoryTag (12 x u16)
-    ];
-
-    buf.extend_from_slice(&n_entries.to_le_bytes());
-    for (tag, typ, cnt, val) in entries {
-        buf.extend_from_slice(&tag.to_le_bytes());
-        buf.extend_from_slice(&typ.to_le_bytes());
-        buf.extend_from_slice(&cnt.to_le_bytes());
-        buf.extend_from_slice(&val.to_le_bytes());
-    }
-    buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
-
-    // ModelPixelScaleTag: 1.0 deg/px in X and Y
-    for v in [1.0f64, 1.0, 0.0] {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    // ModelTiepointTag: pixel (0, 0) -> lon 0.0, lat 2.0
-    for v in [0.0f64, 0.0, 0.0, 0.0, 2.0, 0.0] {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-    // GeoKeyDirectoryTag: Geographic EPSG:4326
-    let geokeys: [u16; 12] = [
-        1, 1, 0, 2,    // version 1.1.0, 2 keys
-        1024, 0, 1, 2, // GTModelTypeGeoKey = ModelTypeGeographic
-        2048, 0, 1, 4326, // GeographicTypeGeoKey = WGS 84
-    ];
-    for k in geokeys {
-        buf.extend_from_slice(&k.to_le_bytes());
-    }
-    debug_assert_eq!(buf.len() as u32, data_off);
-    buf.extend_from_slice(pixels);
-    buf
+    cogzilla_tiff::fixture::GeoTiffBuilder::new(width, height)
+        .bounds([0.0, 0.0, 2.0, 2.0])
+        .raw_photometric(0)
+        .build_raw_ifd(1, bits_per_sample, 1, pixels)
 }
 
 fn decode_npy_f32_values(npy: &[u8]) -> Vec<f32> {
