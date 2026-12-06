@@ -181,7 +181,7 @@ fn parse_hive_partition_metadata_dates_leap_years_and_custom_props() {
     let (dt_override, cols2, props2) = parse_hive_partition_metadata(
         "year=2024/month=13/day=0/date=2024-05-01/collection=sentinel-2-l2a/\
              eo_cloud_cover=15/gsd=10.5/bad_float=NaN/mgrs=18TXL/\
-             skip=__HIVE_DEFAULT_PARTITION__/=empty/empty=/part.parquet",
+             skip=__HIVE_DEFAULT_PARTITION__/=empty/empty=/collection=export.parquet",
     );
     let may1 = days_from_civil(2024, 5, 1) as i128 * NS_PER_DAY;
     assert_eq!(dt_override, Some((may1, may1 + NS_PER_DAY - 1)));

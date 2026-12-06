@@ -165,17 +165,22 @@ async fn zonal_null_bbox_row_with_valid_wkb_is_not_pruned_1697() {
     let cols = [
         WriteColumn::required(
             "id",
-            WriteColumnData::Utf8(vec![Some("outside".into()), Some("null_bbox_hit".into())]),
+            WriteColumnData::Utf8(vec![
+                Some("outside".into()),
+                Some("null_bbox_hit".into()),
+                Some("inverted_hit".into()),
+            ]),
         ),
-        WriteColumn::optional("xmin", WriteColumnData::Float64(vec![Some(100.0), None])),
-        WriteColumn::optional("ymin", WriteColumnData::Float64(vec![Some(10.0), None])),
-        WriteColumn::optional("xmax", WriteColumnData::Float64(vec![Some(110.0), None])),
-        WriteColumn::optional("ymax", WriteColumnData::Float64(vec![Some(20.0), None])),
+        WriteColumn::optional("xmin", WriteColumnData::Float64(vec![Some(100.0), None, Some(50.0)])),
+        WriteColumn::optional("ymin", WriteColumnData::Float64(vec![Some(10.0), None, Some(0.0)])),
+        WriteColumn::optional("xmax", WriteColumnData::Float64(vec![Some(110.0), None, Some(-50.0)])),
+        WriteColumn::optional("ymax", WriteColumnData::Float64(vec![Some(20.0), None, Some(0.0)])),
         WriteColumn::required(
             "geometry",
             WriteColumnData::Binary(vec![
                 Some(encode_wkb_point(105.0, 15.0)),
                 Some(encode_wkb_point(0.0, 0.0)),
+                Some(encode_wkb_point(1.0, 1.0)),
             ]),
         ),
     ];
@@ -199,7 +204,7 @@ async fn zonal_null_bbox_row_with_valid_wkb_is_not_pruned_1697() {
             .unwrap(),
     )
     .await;
-    assert_eq!(ids, vec!["null_bbox_hit".to_string()]);
+    assert_eq!(ids, ["null_bbox_hit", "inverted_hit"]);
 }
 
 #[tokio::test]

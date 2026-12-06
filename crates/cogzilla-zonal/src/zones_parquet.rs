@@ -714,8 +714,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         // Phase 1: when query_bbox and bbox columns exist, read only the 4 scalar bbox columns
         // first so RowGroups with 0 intersecting rows skip geometry + attributes completely.
         let mut leases = Vec::new();
-        let mut bbox_checked_rows: Option<Vec<Option<[f64; 4]>>> = None;
-        let surviving_rows: Option<Vec<usize>> = if let (Some(qb), Some(bb)) =
+        let surviving_rows: Option<Vec<(usize, bool)>> = if let (Some(qb), Some(bb)) =
             (self.query_bbox, self.reader.bbox_cols)
         {
             let mut cols = self
@@ -739,35 +738,27 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
                 (xmins, ymins, xmaxs, ymaxs)
             {
                 let mut keep = Vec::new();
-                let mut row_bboxes = Vec::with_capacity(n_rows);
                 for r in 0..n_rows {
-                    let rb = match (
+                    match (
                         xmins.get(r).copied().flatten(),
                         ymins.get(r).copied().flatten(),
                         xmaxs.get(r).copied().flatten(),
                         ymaxs.get(r).copied().flatten(),
                     ) {
                         (Some(x0), Some(y0), Some(x1), Some(y1))
-                            if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() =>
+                            if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()
+                                && x0 <= x1 && y0 <= y1 =>
                         {
-                            Some([x0, y0, x1, y1])
+                            if bboxes_intersect(qb, [x0, y0, x1, y1]) {
+                                keep.push((r, false));
+                            }
                         }
-                        _ => None,
-                    };
-                    if let Some(b) = rb {
-                        if bboxes_intersect(qb, b) {
-                            keep.push(r);
-                        }
-                    } else {
-                        // Missing/null row bbox: fall back to checking decoded geometry in Phase 2.
-                        keep.push(r);
+                        _ => keep.push((r, true)),
                     }
-                    row_bboxes.push(rb);
                 }
                 if keep.is_empty() {
                     return Ok(VecDeque::new());
                 }
-                bbox_checked_rows = Some(row_bboxes);
                 Some(keep)
             } else {
                 // One or more bbox columns absent in this row group: skip pre-filter without
@@ -806,38 +797,32 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
             decoded_props.push((pc, vals));
         }
 
-        let row_iter: Box<dyn Iterator<Item = usize>> = match surviving_rows {
+        let row_iter: Box<dyn Iterator<Item = (usize, bool)>> = match surviving_rows {
             Some(rows) => Box::new(rows.into_iter()),
-            None => Box::new(0..n_rows),
+            None => Box::new((0..n_rows).map(|r| (r, true))),
         };
 
         let mut rows = VecDeque::new();
-        for r in row_iter {
+        for (r, needs_geometry_check) in row_iter {
             let (geometry, srid) = match wkbs.get(r).and_then(|o| o.as_deref()) {
                 Some(raw_wkb) => wkb_to_zone_geometry(raw_wkb)?,
                 None => (ZoneGeometry::Null, None),
             };
 
-            if let Some(qb) = self.query_bbox {
-                let row_had_bbox = bbox_checked_rows
-                    .as_ref()
-                    .and_then(|v| v.get(r).copied().flatten())
-                    .is_some();
-                if !row_had_bbox {
-                    // For plain Parquet files without GeoParquet CRS metadata, a row with a
-                    // non-WGS84 embedded EWKB SRID may use projected units (e.g. EPSG:3857/900913
-                    // metres) rather than an assumed-WGS84 degree `query_bbox`; defer spatial
-                    // filtering until the caller resolves CRS/units.
-                    let defer_for_unknown_srid = self.reader.geo_crs_state.is_none()
-                        && srid.is_some_and(|s| s > 0 && s != 4326);
-                    if !defer_for_unknown_srid {
-                        let keep = match geometry.bbox() {
-                            Some(gb) => bboxes_intersect(qb, gb),
-                            None => false,
-                        };
-                        if !keep {
-                            continue;
-                        }
+            if let Some(qb) = self.query_bbox.filter(|_| needs_geometry_check) {
+                // For plain Parquet files without GeoParquet CRS metadata, a row with a
+                // non-WGS84 embedded EWKB SRID may use projected units (e.g. EPSG:3857/900913
+                // metres) rather than an assumed-WGS84 degree `query_bbox`; defer spatial
+                // filtering until the caller resolves CRS/units.
+                let defer_for_unknown_srid = self.reader.geo_crs_state.is_none()
+                    && srid.is_some_and(|s| s > 0 && s != 4326);
+                if !defer_for_unknown_srid {
+                    let keep = match geometry.bbox() {
+                        Some(gb) => bboxes_intersect(qb, gb),
+                        None => false,
+                    };
+                    if !keep {
+                        continue;
                     }
                 }
             }
