@@ -301,6 +301,96 @@ pub fn apply_point_filters(
     Ok(())
 }
 
+/// Pre-validated stacking & expression-rewriting plan shared by single-point (`/stac/point`) and
+/// multi-point (`/stac/points`, `/stac/profile`) STAC samplers.
+pub(crate) struct StacPointStackPlan {
+    pub single_pick: Option<Vec<u16>>,
+    pub single_asset_expr: bool,
+    pub named: bool,
+}
+
+impl StacPointStackPlan {
+    pub(crate) fn prepare(
+        names: &[String],
+        entry_opts: &[(Option<String>, Option<Vec<u16>>)],
+        stac_prefix: &str,
+        expr_raw: Option<&str>,
+        has_rewritten_expr: bool,
+    ) -> Result<Self, TilerError> {
+        let single_pick: Option<Vec<u16>> = match entry_opts {
+            [(None, Some(sel))] if has_rewritten_expr => Some(sel.clone()),
+            _ => None,
+        };
+        let single_asset_expr = names.len() == 1
+            && has_rewritten_expr
+            && (single_pick.is_some()
+                || entry_opts.iter().all(|(own, sel)| own.is_none() && sel.is_none()));
+        let named = stac_prefix == "stac"
+            && names.len() > 1
+            && expr_raw.is_some_and(|expr| names_in_expression(expr, names));
+        if named && entry_opts.iter().any(|(own, _)| own.is_some()) {
+            return Err(TilerError::BadRequest(
+                "an expression over the results of the assets' own band math takes b1..bn, not asset names"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            single_pick,
+            single_asset_expr,
+            named,
+        })
+    }
+}
+
+/// Validate that an asset produces at most one band when `asset_as_band` is set.
+pub(crate) fn validate_asset_as_band_single(
+    name: &str,
+    own: Option<&str>,
+    sel: Option<&[u16]>,
+    band_count: usize,
+) -> Result<(), TilerError> {
+    let gives = match (own, sel) {
+        (Some(own), _) => expression_parts(own).count(),
+        (None, Some(sel)) => sel.len(),
+        (None, None) => band_count,
+    };
+    if gives > 1 {
+        return Err(TilerError::BadRequest(format!(
+            "Can't use `asset_as_band` for multibands asset ('{name}' gives {gives} bands)"
+        )));
+    }
+    Ok(())
+}
+
+/// Rewrite an asset-named STAC expression into stacked 1-based band indices (`b1..bn`).
+pub(crate) fn rewrite_named_stac_point_expr(
+    expr: &str,
+    asset_names: &[String],
+    stacked_bands: &[Vec<u16>],
+) -> Result<String, TilerError> {
+    let mut at = 0usize;
+    let offsets: Vec<usize> = stacked_bands
+        .iter()
+        .map(|b| {
+            let first = at;
+            at += b.len();
+            first
+        })
+        .collect();
+    rewrite_stac_expr_to(expr, asset_names, |asset, name, band| {
+        let place = match band {
+            None => Some(0),
+            Some(k) => stacked_bands[asset - 1].iter().position(|&b| usize::from(b) == k),
+        };
+        place.map(|p| offsets[asset - 1] + p + 1).ok_or_else(|| {
+            TilerError::BadRequest(format!(
+                "band {} of asset '{name}' is not read",
+                band.unwrap_or(0)
+            ))
+        })
+    })
+}
+
 /// Assemble and evaluate a single-item STAC `/stac/point/{lon},{lat}` response from sampled
 /// per-asset point JSON values.
 #[allow(clippy::too_many_arguments)]
@@ -317,40 +407,26 @@ pub fn assemble_single_epoch_stac_point(
 ) -> Result<Value, TilerError> {
     let mut all_vals = Vec::new();
     let mut all_names = Vec::new();
-    let single_pick: Option<Vec<u16>> = match entry_opts.as_slice() {
-        [(None, Some(sel))] if rewritten_expr.is_some() => Some(sel.clone()),
-        _ => None,
-    };
-    let single_asset_expr = names.len() == 1
-        && rewritten_expr.is_some()
-        && (single_pick.is_some()
-            || entry_opts.iter().all(|(own, sel)| own.is_none() && sel.is_none()));
+    let plan = StacPointStackPlan::prepare(
+        &names,
+        &entry_opts,
+        stac_prefix,
+        expr_raw,
+        rewritten_expr.is_some(),
+    )?;
+    let StacPointStackPlan {
+        single_pick,
+        single_asset_expr,
+        named,
+    } = plan;
     let mut used_asset_bidx = false;
-    let named = stac_prefix == "stac"
-        && names.len() > 1
-        && expr_raw.is_some_and(|expr| names_in_expression(expr, &names));
-    if named && entry_opts.iter().any(|(own, _)| own.is_some()) {
-        return Err(TilerError::BadRequest(
-            "an expression over the results of the assets' own band math takes b1..bn, not asset names"
-                .into(),
-        ));
-    }
     let asset_names = names.clone();
     let mut stacked: Vec<Vec<u16>> = Vec::with_capacity(names.len());
     for ((name, pt), (own, sel)) in names.into_iter().zip(ordered).zip(entry_opts) {
         let mut on_stack: Vec<u16> = Vec::new();
         if let Some(vs) = pt.as_ref().and_then(|p| p["values"].as_array()) {
             if asset_as_band {
-                let gives = match (own.as_deref(), sel.as_deref()) {
-                    (Some(own), _) => expression_parts(own).count(),
-                    (None, Some(sel)) => sel.len(),
-                    (None, None) => vs.len(),
-                };
-                if gives > 1 {
-                    return Err(TilerError::BadRequest(format!(
-                        "Can't use `asset_as_band` for multibands asset ('{name}' gives {gives} bands)"
-                    )));
-                }
+                validate_asset_as_band_single(&name, own.as_deref(), sel.as_deref(), vs.len())?;
             }
             if !single_asset_expr
                 && let Some(expr_str) = own.as_deref()
@@ -398,19 +474,7 @@ pub fn assemble_single_epoch_stac_point(
     }
     let stack_names = all_names.clone();
     let rewritten_expr = match expr_raw {
-        Some(expr) if named => {
-            let mut at = 0usize;
-            let offsets: Vec<usize> = stacked.iter().map(|b| { let f = at; at += b.len(); f }).collect();
-            Some(rewrite_stac_expr_to(expr, &asset_names, |asset, name, band| {
-                let place = match band {
-                    None => Some(0),
-                    Some(k) => stacked[asset - 1].iter().position(|&b| usize::from(b) == k),
-                };
-                place.map(|p| offsets[asset - 1] + p + 1).ok_or_else(|| {
-                    TilerError::BadRequest(format!("band {} of asset '{name}' is not read", band.unwrap_or(0)))
-                })
-            })?)
-        }
+        Some(expr) if named => Some(rewrite_named_stac_point_expr(expr, &asset_names, &stacked)?),
         Some(expr) if single_pick.is_some() => {
             let sel = single_pick.as_deref().unwrap_or_default();
             let read: &[String] = if stac_prefix == "stac" { &asset_names } else { &[] };
