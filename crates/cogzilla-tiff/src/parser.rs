@@ -2018,30 +2018,10 @@ mod tests {
 
     #[test]
     fn miniswhite_synthesizes_inverted_grayscale_palette() {
-        // Minimal classic LE TIFF with Photometric=0 (MinIsWhite), 1-band uint8, 1 strip.
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes());
-        let entries: &[(u16, u16, u32, u32)] = &[
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 4),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 4),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 8),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 0),
-            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, 200),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 4),
-            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 16),
-        ];
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for &(tag, typ, cnt, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&typ.to_le_bytes());
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        let buf = crate::fixture::RawTiffBuilder::new(4, 4)
+            .photometric(0)
+            .pixels_bytes(vec![0u8; 16])
+            .build();
         let cog = parse_cog(&buf).expect("parse MinIsWhite TIFF");
         let pal = cog
             .color_map
@@ -2054,30 +2034,11 @@ mod tests {
 
     #[test]
     fn miniswhite_uint16_preserves_photometric_without_synthesizing_palette() {
-        // Minimal classic LE TIFF with Photometric=0 (MinIsWhite), 1-band uint16, 1 strip.
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes());
-        let entries: &[(u16, u16, u32, u32)] = &[
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 2),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 16),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 0),
-            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, 200),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 2),
-            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 8),
-        ];
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for &(tag, typ, cnt, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&typ.to_le_bytes());
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        let buf = crate::fixture::RawTiffBuilder::new(2, 2)
+            .bps(16)
+            .photometric(0)
+            .pixels_bytes(vec![0u8; 8])
+            .build();
         let cog = parse_cog(&buf).expect("parse 16-bit MinIsWhite TIFF");
         assert_eq!(cog.full_res().photometric, 0);
         assert_eq!(cog.full_res().sample_type, SampleType::Uint16);
@@ -2095,29 +2056,10 @@ mod tests {
             (50002u16, Compression::Jxl),
             (52546u16, Compression::Jxl),
         ] {
-            let mut buf = Vec::new();
-            buf.extend_from_slice(b"II");
-            buf.extend_from_slice(&42u16.to_le_bytes());
-            buf.extend_from_slice(&8u32.to_le_bytes());
-            let entries: &[(u16, u16, u32, u32)] = &[
-                (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 4),
-                (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 4),
-                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 8),
-                (TAG_COMPRESSION, TYPE_SHORT, 1, code as u32),
-                (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-                (TAG_STRIP_OFFSETS, TYPE_LONG, 1, 200),
-                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-                (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 4),
-                (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 16),
-            ];
-            buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-            for &(tag, typ, cnt, val) in entries {
-                buf.extend_from_slice(&tag.to_le_bytes());
-                buf.extend_from_slice(&typ.to_le_bytes());
-                buf.extend_from_slice(&cnt.to_le_bytes());
-                buf.extend_from_slice(&val.to_le_bytes());
-            }
-            buf.extend_from_slice(&0u32.to_le_bytes());
+            let buf = crate::fixture::RawTiffBuilder::new(4, 4)
+                .compression(code)
+                .pixels_bytes(vec![0u8; 16])
+                .build();
             let cog = parse_cog(&buf).expect("parse compression TIFF");
             assert_eq!(cog.full_res().compression, expected, "code={code}");
         }

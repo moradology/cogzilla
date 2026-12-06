@@ -1085,98 +1085,23 @@ mod tests {
         alpha: [u8; 2],
         mask: Option<[u8; 2]>,
     ) -> Vec<u8> {
-        use crate::tags::*;
-
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes());
-
-        let n_entries: u16 = 13;
-        let ifd0_end = 8 + 2 + (n_entries as usize) * 12 + 4;
-        let mut extra = Vec::new();
-
-        // BitsPerSample = [8, 8] (4 bytes inline in value field: 0x0008_0008)
-        let bps_inline = u32::from_le_bytes([8, 0, 8, 0]);
-        // SampleFormat = [1, 1] (4 bytes inline)
-        let sf_inline = u32::from_le_bytes([1, 0, 1, 0]);
-
-        let gray_off = (ifd0_end + extra.len()) as u32;
-        extra.extend_from_slice(&gray);
-        let alpha_off = (ifd0_end + extra.len()) as u32;
-        extra.extend_from_slice(&alpha);
-
-        let offsets_off = (ifd0_end + extra.len()) as u32;
-        extra.extend_from_slice(&gray_off.to_le_bytes());
-        extra.extend_from_slice(&alpha_off.to_le_bytes());
-
-        let counts_off = (ifd0_end + extra.len()) as u32;
-        extra.extend_from_slice(&2u32.to_le_bytes());
-        extra.extend_from_slice(&2u32.to_le_bytes());
-
-        let next_ifd_off = if mask.is_some() {
-            (ifd0_end + extra.len()) as u32
-        } else {
-            0u32
-        };
-
-        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 2, bps_inline),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-            (TAG_STRIP_OFFSETS, TYPE_LONG, 2, offsets_off),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 2),
-            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 1),
-            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 2, counts_off),
-            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 2), // Planar
-            (TAG_EXTRA_SAMPLES, TYPE_SHORT, 1, 2), // UnassociatedAlpha
-            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 2, sf_inline),
-            (TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, 0),
-        ];
-        entries.sort_by_key(|e| e.0);
-
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, typ, cnt, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&typ.to_le_bytes());
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&next_ifd_off.to_le_bytes());
-        buf.extend_from_slice(&extra);
-
+        use crate::fixture::RawTiffBuilder;
+        let mut b = RawTiffBuilder::new(2, 1)
+            .new_subfile_type(0)
+            .bands(2)
+            .planar(2)
+            .extra_samples(2)
+            .sample_format(1)
+            .tiles_bytes(vec![gray.to_vec(), alpha.to_vec()]);
         if let Some(mask_bytes) = mask {
-            let mask_ifd_start = buf.len();
-            let mask_n_entries: u16 = 11;
-            let mask_data_off = (mask_ifd_start + 2 + (mask_n_entries as usize) * 12 + 4) as u32;
-            let mut m_entries: Vec<(u16, u16, u32, u32)> = vec![
-                (TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, 4), // Transparency mask
-                (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2),
-                (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
-                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 8),
-                (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-                (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 4),
-                (TAG_STRIP_OFFSETS, TYPE_LONG, 1, mask_data_off),
-                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-                (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 1),
-                (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 2),
-                (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-            ];
-            m_entries.sort_by_key(|e| e.0);
-            buf.extend_from_slice(&(m_entries.len() as u16).to_le_bytes());
-            for (tag, typ, cnt, val) in m_entries {
-                buf.extend_from_slice(&tag.to_le_bytes());
-                buf.extend_from_slice(&typ.to_le_bytes());
-                buf.extend_from_slice(&cnt.to_le_bytes());
-                buf.extend_from_slice(&val.to_le_bytes());
-            }
-            buf.extend_from_slice(&0u32.to_le_bytes());
-            buf.extend_from_slice(&mask_bytes);
+            b = b.page(
+                RawTiffBuilder::new(2, 1)
+                    .new_subfile_type(4)
+                    .photometric(4)
+                    .pixels_bytes(mask_bytes.to_vec()),
+            );
         }
-
-        buf
+        b.build()
     }
 
     #[test]
@@ -1252,8 +1177,6 @@ mod tests {
     #[cfg(feature = "full-codecs")]
     #[test]
     fn tiff_block_decode_preserves_uint8_lerc_intrinsic_validity_1698() {
-        use crate::tags::*;
-
         // Build a minimal valid LERC2 v4 2x1 UInt8 blob where:
         //   pixel 0 = genuine 0 (valid)
         //   pixel 1 = LERC-masked (invalid)
@@ -1301,35 +1224,11 @@ mod tests {
         lerc[csum_off..csum_off + 4].copy_from_slice(&checksum.to_le_bytes());
 
         // Wrap in a minimal 2x1 UInt8 LERC TIFF with no GDAL_NODATA.
-        let mut tiff = Vec::new();
-        tiff.extend_from_slice(b"II");
-        tiff.extend_from_slice(&42u16.to_le_bytes());
-        tiff.extend_from_slice(&8u32.to_le_bytes());
-        let n_entries: u16 = 11;
-        let data_off = (8 + 2 + (n_entries as usize) * 12 + 4) as u32;
-        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 8),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 34887), // LERC
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, data_off),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 1),
-            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, lerc.len() as u32),
-            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 1),
-        ];
-        entries.sort_by_key(|e| e.0);
-        tiff.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, typ, cnt, val) in entries {
-            tiff.extend_from_slice(&tag.to_le_bytes());
-            tiff.extend_from_slice(&typ.to_le_bytes());
-            tiff.extend_from_slice(&cnt.to_le_bytes());
-            tiff.extend_from_slice(&val.to_le_bytes());
-        }
-        tiff.extend_from_slice(&0u32.to_le_bytes());
-        tiff.extend_from_slice(&lerc);
+        let tiff = crate::fixture::RawTiffBuilder::new(2, 1)
+            .compression(34887)
+            .sample_format(1)
+            .pixels_bytes(lerc)
+            .build();
 
         let idx = parse_cog(&tiff).expect("parse UInt8 LERC TIFF");
         let blk = idx
@@ -1352,7 +1251,7 @@ mod tests {
     #[test]
     #[allow(clippy::manual_is_multiple_of)]
     fn tiff_block_mismatched_mask_grid_65x49_with_sparse_quadrant_and_edge_tiles() {
-        use crate::tags::*;
+        use crate::fixture::RawTiffBuilder;
 
         // 65x49 UInt16 image with 32x32 data tiles (3x2 = 6 tiles) and 16x16 1-bit internal mask
         // tiles (5x4 = 20 tiles). Mask tile (mtx=1, mty=0) is sparse (byte_count == 0), covering
@@ -1426,107 +1325,19 @@ mod tests {
         }
 
         // Assemble standard little-endian TIFF with IFD0 (data) -> IFD1 (1-bit internal mask).
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
-
-        let ifd0_entries = 11u16;
-        let ifd0_end = 8 + 2 + (ifd0_entries as usize) * 12 + 4;
-        let data_offs_pos = ifd0_end;
-        let data_counts_pos = data_offs_pos + data_tiles.len() * 4;
-        let mut cursor = data_counts_pos + data_tiles.len() * 4;
-        let mut data_offsets = Vec::with_capacity(data_tiles.len());
-        let mut data_counts = Vec::with_capacity(data_tiles.len());
-        for t in &data_tiles {
-            data_offsets.push(cursor as u32);
-            data_counts.push(t.len() as u32);
-            cursor += t.len();
-        }
-        let ifd1_off = cursor as u32;
-
-        let mut e0: Vec<(u16, u16, u32, u32)> = vec![
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, w),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, h),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 16),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-            (TAG_TILE_WIDTH, TYPE_LONG, 1, dtw),
-            (TAG_TILE_LENGTH, TYPE_LONG, 1, dth),
-            (TAG_TILE_OFFSETS, TYPE_LONG, data_tiles.len() as u32, data_offs_pos as u32),
-            (TAG_TILE_BYTE_COUNTS, TYPE_LONG, data_tiles.len() as u32, data_counts_pos as u32),
-        ];
-        e0.sort_by_key(|e| e.0);
-        buf.extend_from_slice(&(e0.len() as u16).to_le_bytes());
-        for (tag, typ, cnt, val) in e0 {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&typ.to_le_bytes());
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&ifd1_off.to_le_bytes());
-        for off in &data_offsets {
-            buf.extend_from_slice(&off.to_le_bytes());
-        }
-        for cnt in &data_counts {
-            buf.extend_from_slice(&cnt.to_le_bytes());
-        }
-        for t in &data_tiles {
-            buf.extend_from_slice(t);
-        }
-        assert_eq!(buf.len(), ifd1_off as usize);
-
-        let ifd1_entries = 12u16;
-        let ifd1_end = buf.len() + 2 + (ifd1_entries as usize) * 12 + 4;
-        let mask_offs_pos = ifd1_end;
-        let mask_counts_pos = mask_offs_pos + mask_tiles.len() * 4;
-        let mut mcursor = mask_counts_pos + mask_tiles.len() * 4;
-        let mut mask_offsets = Vec::with_capacity(mask_tiles.len());
-        let mut mask_counts = Vec::with_capacity(mask_tiles.len());
-        for mt in &mask_tiles {
-            if let Some(bytes) = mt {
-                mask_offsets.push(mcursor as u32);
-                mask_counts.push(bytes.len() as u32);
-                mcursor += bytes.len();
-            } else {
-                mask_offsets.push(0);
-                mask_counts.push(0);
-            }
-        }
-        let mut e1: Vec<(u16, u16, u32, u32)> = vec![
-            (TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, 4), // transparency mask
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, w),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, h),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 1),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 4), // TransparencyMask
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-            (TAG_TILE_WIDTH, TYPE_LONG, 1, mtw),
-            (TAG_TILE_LENGTH, TYPE_LONG, 1, mth),
-            (TAG_TILE_OFFSETS, TYPE_LONG, mask_tiles.len() as u32, mask_offs_pos as u32),
-            (TAG_TILE_BYTE_COUNTS, TYPE_LONG, mask_tiles.len() as u32, mask_counts_pos as u32),
-        ];
-        e1.sort_by_key(|e| e.0);
-        buf.extend_from_slice(&(e1.len() as u16).to_le_bytes());
-        for (tag, typ, cnt, val) in e1 {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&typ.to_le_bytes());
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        for off in &mask_offsets {
-            buf.extend_from_slice(&off.to_le_bytes());
-        }
-        for cnt in &mask_counts {
-            buf.extend_from_slice(&cnt.to_le_bytes());
-        }
-        for bytes in mask_tiles.iter().flatten() {
-            buf.extend_from_slice(bytes);
-        }
+        let buf = RawTiffBuilder::new(w, h)
+            .bps(16)
+            .tiled(dtw, dth)
+            .tiles_bytes(data_tiles)
+            .page(
+                RawTiffBuilder::new(w, h)
+                    .new_subfile_type(4)
+                    .bps(1)
+                    .photometric(4)
+                    .tiled(mtw, mth)
+                    .tiles_bytes(mask_tiles.into_iter().map(Option::unwrap_or_default).collect()),
+            )
+            .build();
 
         let idx = parse_cog(&buf).expect("parse 65x49 mismatched-grid masked TIFF");
         assert!(matches!(idx.ifds[0].validity_sidecar(true), ValiditySidecar::Mask(_)));
