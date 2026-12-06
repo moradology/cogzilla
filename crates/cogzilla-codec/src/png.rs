@@ -4,6 +4,8 @@
 //! (both non-interlaced and Adam7 interlaced), enforcing `MAX_DECODED_TILE_BYTES` before
 //! allocating scanline or pixel buffers.
 
+use std::borrow::Cow;
+
 use crate::{CodecError, DecodedImage, DeflateWrapper, MAX_DECODED_TILE_BYTES, inflate_to_vec};
 
 const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -472,63 +474,55 @@ fn scale_subbyte_gray(val: u8, bit_depth: u8) -> u8 {
     }
 }
 
+fn next_chunk<'a>(chunks: &mut &'a [u8]) -> Result<(&'a [u8], &'a [u8]), CodecError> {
+    let Some((len, rest)) = chunks.split_first_chunk::<4>() else {
+        return Err(CodecError::Png("truncated PNG stream (missing IEND)".into()));
+    };
+    let len = u32::from_be_bytes(*len) as usize;
+    let truncated = || CodecError::Png("truncated PNG chunk".into());
+    let (kind, rest) = rest.split_at_checked(4).ok_or_else(truncated)?;
+    let (payload, rest) = rest.split_at_checked(len).ok_or_else(truncated)?;
+    let (crc, rest) = rest.split_first_chunk::<4>().ok_or_else(truncated)?;
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(kind);
+    hasher.update(payload);
+    if hasher.finalize() != u32::from_be_bytes(*crc) {
+        return Err(CodecError::Png(format!(
+            "PNG CRC mismatch in chunk {}",
+            String::from_utf8_lossy(kind)
+        )));
+    }
+    *chunks = rest;
+    Ok((kind, payload))
+}
+
 /// Decode a PNG payload into a compact [`DecodedImage`] (`1` Gray, `3` RGB, or `4` RGBA channels).
 pub fn decode_png_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
     if src.len() < PNG_SIG.len() || src[..8] != PNG_SIG {
         return Err(CodecError::Png("invalid PNG signature".into()));
     }
 
-    let mut pos = 8usize;
-    let mut ihdr: Option<Ihdr> = None;
+    enum IdatState<'a> {
+        Before,
+        Reading(Cow<'a, [u8]>),
+        Closed(Cow<'a, [u8]>),
+    }
+
+    let mut chunks = &src[8..];
+    let (kind, payload) = next_chunk(&mut chunks)?;
+    if kind != b"IHDR" {
+        return Err(CodecError::Png("first PNG chunk must be IHDR".into()));
+    }
+    let ihdr = validate_ihdr(payload)?;
     let mut palette: Option<Vec<[u8; 3]>> = None;
-    let mut trns: Option<Vec<u8>> = None;
-    let mut idat_single: Option<&[u8]> = None;
-    let mut idat_multi: Option<Vec<u8>> = None;
-    let mut saw_iend = false;
-
-    while pos + 12 <= src.len() {
-        let len = u32::from_be_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]) as usize;
-        let ctype = [src[pos + 4], src[pos + 5], src[pos + 6], src[pos + 7]];
-        let data_start = pos + 8;
-        let Some(data_end) = data_start.checked_add(len) else {
-            return Err(CodecError::Png("PNG chunk length overflow".into()));
-        };
-        let Some(crc_end) = data_end.checked_add(4) else {
-            return Err(CodecError::Png("PNG chunk CRC overflow".into()));
-        };
-        if crc_end > src.len() {
-            return Err(CodecError::Png("truncated PNG chunk".into()));
-        }
-        let payload = &src[data_start..data_end];
-        let expected_crc = u32::from_be_bytes([
-            src[data_end],
-            src[data_end + 1],
-            src[data_end + 2],
-            src[data_end + 3],
-        ]);
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&ctype);
-        hasher.update(payload);
-        if hasher.finalize() != expected_crc {
-            return Err(CodecError::Png(format!(
-                "PNG CRC mismatch in chunk {}",
-                String::from_utf8_lossy(&ctype)
-            )));
-        }
-        pos = crc_end;
-
-        if ihdr.is_none() && &ctype != b"IHDR" {
-            return Err(CodecError::Png("first PNG chunk must be IHDR".into()));
-        }
-        match &ctype {
-            b"IHDR" => {
-                if ihdr.is_some() {
-                    return Err(CodecError::Png("duplicate IHDR chunk".into()));
-                }
-                ihdr = Some(validate_ihdr(payload)?);
-            }
+    let mut trns = None;
+    let mut state = IdatState::Before;
+    let compressed_idat = loop {
+        let (kind, payload) = next_chunk(&mut chunks)?;
+        match kind {
+            b"IHDR" => return Err(CodecError::Png("duplicate IHDR chunk".into())),
             b"PLTE" => {
-                if ihdr.is_none() || idat_single.is_some() || idat_multi.is_some() {
+                if !matches!(state, IdatState::Before) {
                     return Err(CodecError::Png("misplaced PLTE chunk".into()));
                 }
                 if payload.is_empty() || !payload.len().is_multiple_of(3) || payload.len() > 768 {
@@ -541,7 +535,7 @@ pub fn decode_png_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
                 palette = Some(entries);
             }
             b"tRNS" => {
-                if ihdr.is_none() || idat_single.is_some() || idat_multi.is_some() {
+                if !matches!(state, IdatState::Before) {
                     return Err(CodecError::Png("misplaced tRNS chunk".into()));
                 }
                 if payload.len() > 256 {
@@ -549,49 +543,41 @@ pub fn decode_png_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
                 }
                 trns = Some(payload.to_vec());
             }
-            b"IDAT" => {
-                if ihdr.is_none() {
-                    return Err(CodecError::Png("IDAT before IHDR".into()));
+            b"IDAT" => match &mut state {
+                IdatState::Closed(_) => {
+                    return Err(CodecError::Png("non-consecutive IDAT chunks".into()));
                 }
-                if let Some(ref mut buf) = idat_multi {
-                    if buf.len().saturating_add(payload.len()) > MAX_DECODED_TILE_BYTES {
+                IdatState::Before => state = IdatState::Reading(Cow::Borrowed(payload)),
+                IdatState::Reading(data) => {
+                    let total = data.len().saturating_add(payload.len());
+                    if total > MAX_DECODED_TILE_BYTES {
                         return Err(CodecError::Png("compressed IDAT exceeds tile limit".into()));
                     }
-                    buf.extend_from_slice(payload);
-                } else if let Some(first) = idat_single.take() {
-                    let combined_len = first.len().saturating_add(payload.len());
-                    if combined_len > MAX_DECODED_TILE_BYTES {
-                        return Err(CodecError::Png("compressed IDAT exceeds tile limit".into()));
+                    match data {
+                        Cow::Borrowed(first) => {
+                            let mut buf = Vec::with_capacity(total);
+                            buf.extend_from_slice(first);
+                            buf.extend_from_slice(payload);
+                            *data = Cow::Owned(buf);
+                        }
+                        Cow::Owned(buf) => buf.extend_from_slice(payload),
                     }
-                    let mut buf = Vec::with_capacity(combined_len);
-                    buf.extend_from_slice(first);
-                    buf.extend_from_slice(payload);
-                    idat_multi = Some(buf);
-                } else {
-                    idat_single = Some(payload);
+                }
+            },
+            b"IEND" => match state {
+                IdatState::Reading(data) | IdatState::Closed(data) => break data,
+                IdatState::Before => return Err(CodecError::Png("PNG missing IDAT chunk".into())),
+            },
+            _ => {
+                if let IdatState::Reading(data) = state {
+                    state = IdatState::Closed(data);
                 }
             }
-            b"IEND" => {
-                saw_iend = true;
-                break;
-            }
-            _ => {}
         }
-    }
-
-    if !saw_iend {
-        return Err(CodecError::Png("truncated PNG stream (missing IEND)".into()));
-    }
-    let ihdr = ihdr.ok_or_else(|| CodecError::Png("missing IHDR chunk".into()))?;
+    };
     if ihdr.color_type == 3 && palette.is_none() {
         return Err(CodecError::Png("indexed PNG missing PLTE chunk".into()));
     }
-    let compressed_idat = match (idat_multi.as_deref(), idat_single) {
-        (Some(m), _) => m,
-        (None, Some(s)) => s,
-        (None, None) => return Err(CodecError::Png("PNG missing IDAT chunk".into())),
-    };
-
     let bpp_bits = ihdr.bits_per_pixel();
     let expected_filtered = if ihdr.interlace == 0 {
         pass_filtered_bytes(ihdr.width, ihdr.height, bpp_bits)
@@ -607,7 +593,7 @@ pub fn decode_png_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
     .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
     .ok_or_else(|| CodecError::Png("PNG filtered buffer size exceeds decoded tile limit".into()))?;
 
-    let mut filtered = inflate_to_vec(compressed_idat, expected_filtered, DeflateWrapper::Zlib)?;
+    let mut filtered = inflate_to_vec(&compressed_idat, expected_filtered, DeflateWrapper::Zlib)?;
     if filtered.len() != expected_filtered {
         return Err(CodecError::Png(format!(
             "PNG IDAT length mismatch: expected {expected_filtered} bytes, got {}",
@@ -862,69 +848,4 @@ pub fn decode_png_rgba(src: &[u8]) -> Result<(u32, u32, Vec<u8>), CodecError> {
 }
 
 #[cfg(test)]
-mod unfilter_tests {
-    use super::*;
-
-    fn ref_unfilter(filter: u8, row: &mut [u8], prev: &[u8], bpp: usize) {
-        match filter {
-            0 => {}
-            1 => {
-                for i in bpp..row.len() {
-                    row[i] = row[i].wrapping_add(row[i - bpp]);
-                }
-            }
-            2 => {
-                if !prev.is_empty() {
-                    for i in 0..row.len() {
-                        row[i] = row[i].wrapping_add(prev[i]);
-                    }
-                }
-            }
-            3 => {
-                for i in 0..row.len() {
-                    let a = if i >= bpp { row[i - bpp] as u16 } else { 0 };
-                    let b = if !prev.is_empty() { prev[i] as u16 } else { 0 };
-                    row[i] = row[i].wrapping_add(((a + b) >> 1) as u8);
-                }
-            }
-            4 => {
-                for i in 0..row.len() {
-                    let a = if i >= bpp { row[i - bpp] } else { 0 };
-                    let b = if !prev.is_empty() { prev[i] } else { 0 };
-                    let c = if i >= bpp && !prev.is_empty() {
-                        prev[i - bpp]
-                    } else {
-                        0
-                    };
-                    row[i] = row[i].wrapping_add(paeth_predictor(a, b, c));
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn simd_and_specialized_unfilter_match_reference() {
-        let mut x = 0xDEAD_BEEFu32;
-        for bpp in [1usize, 2, 3, 4, 6] {
-            let len = 64 * bpp;
-            let mut prev = vec![0u8; len];
-            let mut base = vec![0u8; len];
-            for i in 0..len {
-                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
-                prev[i] = if i < 16 { [0, 1, 127, 128, 255][i % 5] } else { (x >> 24) as u8 };
-                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
-                base[i] = if i < 16 { [0, 255, 128, 127, 1][i % 5] } else { (x >> 24) as u8 };
-            }
-            for filter in 0..=4u8 {
-                for p in [&[][..], &prev[..]] {
-                    let mut got = base.clone();
-                    let mut want = base.clone();
-                    unfilter_scanline(filter, &mut got, p, bpp).unwrap();
-                    ref_unfilter(filter, &mut want, p, bpp);
-                    assert_eq!(got, want, "mismatch for filter={filter} bpp={bpp} has_prev={}", !p.is_empty());
-                }
-            }
-        }
-    }
-}
+mod unfilter_tests;

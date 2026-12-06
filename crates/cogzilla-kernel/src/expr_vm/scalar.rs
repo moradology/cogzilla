@@ -148,6 +148,16 @@ pub(super) fn eval_sqrt_scalar(x: Scalar) -> Scalar {
 }
 
 #[inline(always)]
+pub(super) fn eval_ln_scalar(x: Scalar) -> Scalar {
+    if x > 0.0 { x.ln() } else { Scalar::NAN }
+}
+
+#[inline(always)]
+pub(super) fn eval_log10_scalar(x: Scalar) -> Scalar {
+    if x > 0.0 { x.log10() } else { Scalar::NAN }
+}
+
+#[inline(always)]
 pub(super) fn eval_log1p_scalar(x: Scalar) -> Scalar {
     if x > -1.0 { x.ln_1p() } else { Scalar::NAN }
 }
@@ -165,6 +175,16 @@ pub(super) fn eval_arccos_scalar(x: Scalar) -> Scalar {
 #[inline(always)]
 pub(super) fn eval_bitand_scalar(a: Scalar, b: Scalar) -> Scalar {
     eval_bit_binary(a, b, |x, y| x & y, |x, y| x & y)
+}
+
+#[inline(always)]
+pub(super) fn eval_bitor_scalar(a: Scalar, b: Scalar) -> Scalar {
+    eval_bit_binary(a, b, |x, y| x | y, |x, y| x | y)
+}
+
+#[inline(always)]
+pub(super) fn eval_bitxor_scalar(a: Scalar, b: Scalar) -> Scalar {
+    eval_bit_binary(a, b, |x, y| x ^ y, |x, y| x ^ y)
 }
 
 #[inline(always)]
@@ -242,12 +262,6 @@ pub(super) fn eval_ops_scalar(
                 let b = stack[sp];
                 stack[sp - 1] = eval_pow(a, b);
             }
-            Op::BitOr => {
-                sp -= 1;
-                let a = stack[sp - 1];
-                let b = stack[sp];
-                stack[sp - 1] = eval_bit_binary(a, b, |x, y| x | y, |x, y| x | y);
-            }
             Op::BitNot => {
                 let x = stack[sp - 1];
                 stack[sp - 1] = if x.is_nan() {
@@ -257,33 +271,6 @@ pub(super) fn eval_ops_scalar(
                 } else {
                     0.0
                 };
-            }
-            Op::BitXor => {
-                sp -= 1;
-                let a = stack[sp - 1];
-                let b = stack[sp];
-                stack[sp - 1] = eval_bit_binary(a, b, |x, y| x ^ y, |x, y| x ^ y);
-            }
-            Op::BitNotInt => {
-                stack[sp - 1] = eval_bit_not_int(stack[sp - 1]);
-            }
-            Op::Shl => {
-                sp -= 1;
-                let a = stack[sp - 1];
-                let b = stack[sp];
-                stack[sp - 1] = eval_shl(a, b);
-            }
-            Op::Shr => {
-                sp -= 1;
-                let a = stack[sp - 1];
-                let b = stack[sp];
-                stack[sp - 1] = eval_shr(a, b);
-            }
-            Op::Bit => {
-                sp -= 1;
-                let x = stack[sp - 1];
-                let k = stack[sp];
-                stack[sp - 1] = eval_bit(x, k);
             }
             Op::In(n) => {
                 let k = n as usize;
@@ -304,23 +291,12 @@ pub(super) fn eval_ops_scalar(
             Op::Neg => {
                 stack[sp - 1] = -stack[sp - 1];
             }
-            Op::Log10 => {
-                let x = stack[sp - 1];
-                stack[sp - 1] = if x > 0.0 { x.log10() } else { Scalar::NAN };
-            }
-            Op::Ln => {
-                let x = stack[sp - 1];
-                stack[sp - 1] = if x > 0.0 { x.ln() } else { Scalar::NAN };
-            }
             Op::Log2 => {
                 let x = stack[sp - 1];
                 stack[sp - 1] = if x > 0.0 { x.log2() } else { Scalar::NAN };
             }
             Op::Db => {
                 stack[sp - 1] = db_from_power(stack[sp - 1]);
-            }
-            Op::Exp => {
-                stack[sp - 1] = stack[sp - 1].exp();
             }
             Op::Sign => {
                 let x = stack[sp - 1];
@@ -333,12 +309,6 @@ pub(super) fn eval_ops_scalar(
                 } else {
                     0.0
                 };
-            }
-            Op::Sin => {
-                stack[sp - 1] = stack[sp - 1].sin();
-            }
-            Op::Cos => {
-                stack[sp - 1] = stack[sp - 1].cos();
             }
             Op::Min => {
                 sp -= 1;
