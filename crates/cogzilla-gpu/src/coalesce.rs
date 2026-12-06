@@ -33,6 +33,15 @@ pub(crate) use cogzilla_raster::coord_scale::{
 use cogzilla_raster::telemetry::{AtomicHistogram, HistogramSnapshot, duration_to_us};
 use cogzilla_raster::{DemAlgorithm, PansharpenParams, SpeckleAlgorithm};
 
+#[inline]
+fn indexed_nodata_merged(output: CoalescedOutput, lut_u32: &[u32; 256]) -> u32 {
+    if output == CoalescedOutput::IndexedU8 {
+        crate::colormap::nodata_merged(lut_u32)
+    } else {
+        0
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct ColormapParams {
@@ -82,6 +91,7 @@ struct TerrainParams {
     /// Sub-mode for the algorithm in `alg_mode`; [`DemAlgorithm::gpu_submode`] is the only writer.
     alg_submode: u32,
     altitude_deg: f32,
+    nodata_merged: u32,
 }
 
 #[repr(C)]
@@ -101,7 +111,7 @@ struct ExprParams {
     _pad1: u32,
     rescale_min: f32,
     inv_range_255: f32,
-    _pad0: u32,
+    nodata_merged: u32,
     saturation: f32,
     rgb_min: [f32; 4],
     rgb_inv_255: [f32; 4],
@@ -141,7 +151,7 @@ impl ExprParams {
             _pad1: 0,
             rescale_min: 0.0,
             inv_range_255: 1.0,
-            _pad0: 0,
+            nodata_merged: 0,
             saturation: 1.0,
             rgb_min: [0.0; 4],
             rgb_inv_255: [1.0; 4],
@@ -172,7 +182,7 @@ struct SpeckleParams {
     looks: f32,
     rescale_min: f32,
     inv_range_255: f32,
-    _pad0: u32,
+    nodata_merged: u32,
 }
 
 #[repr(C)]
@@ -2299,11 +2309,7 @@ impl WorkerGpu {
             mode: mode.as_u32(),
             rescale_min,
             inv_range_255,
-            nodata_merged: if output == CoalescedOutput::IndexedU8 {
-                crate::colormap::nodata_merged(&lut_u32)
-            } else {
-                0
-            },
+            nodata_merged: indexed_nodata_merged(output, &lut_u32),
             coord_mode,
             scale_x,
             scale_y,
@@ -2588,6 +2594,7 @@ impl WorkerGpu {
             saturation,
             alg_submode: alg.gpu_submode(),
             altitude_deg: u.altitude_deg,
+            nodata_merged: indexed_nodata_merged(output, &lut_u32),
         };
         self.queue
             .write_buffer(&slot.tr_params_buf, 0, bytemuck::bytes_of(&params));
@@ -2704,9 +2711,10 @@ impl WorkerGpu {
             num_instrs: instrs.len() as u32,
             rescale_min,
             inv_range_255,
+            nodata_merged: indexed_nodata_merged(output, &lut_u32),
             ..ExprParams::base(&slab, dst_w, dst_h, mode.as_u32(), coord_mode, scale_x, scale_y)
         };
-        if !matches!(output, CoalescedOutput::RawF32) {
+        if matches!(output, CoalescedOutput::Rgba8) {
             self.queue
                 .write_buffer(&slot.lut_buf, 0, bytemuck::cast_slice(&lut_u32));
         }
@@ -3030,7 +3038,7 @@ impl WorkerGpu {
             looks: alg.looks(),
             rescale_min: rescale_min[0],
             inv_range_255,
-            _pad0: 0,
+            nodata_merged: indexed_nodata_merged(output, &lut_u32),
         };
         self.queue.write_buffer(
             &slot.speckle_params_buf,
@@ -3116,6 +3124,7 @@ impl WorkerGpu {
             formula_flags: flags,
             rescale_min: rescale_min[0],
             inv_range_255,
+            nodata_merged: indexed_nodata_merged(output, &lut_u32),
             saturation,
             rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
             rgb_inv_255: crate::wgpu_util::rgb_inv_255(rescale_min, rescale_max),

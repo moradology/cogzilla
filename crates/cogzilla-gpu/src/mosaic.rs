@@ -139,7 +139,7 @@ struct MosaicParams {
     num_bands: u32,
     rescale_min: f32,
     inv_range_255: f32,
-    _pad2: u32,
+    nodata_merged: u32,
     _pad3: f32,
     rescale_min_g: f32,
     inv_range_255_g: f32,
@@ -166,7 +166,7 @@ impl MosaicParams {
             num_bands: 1,
             rescale_min: 0.0,
             inv_range_255: 1.0,
-            _pad2: 0,
+            nodata_merged: 1,
             _pad3: 0.0,
             rescale_min_g: 0.0,
             inv_range_255_g: 1.0,
@@ -181,13 +181,14 @@ impl MosaicParams {
         plane_stride: u32,
         num_scenes: u32,
         method: GpuPixelSelection,
-        rescale_min: f32,
-        rescale_max: f32,
+        rescale: (f32, f32),
+        nodata_merged: u32,
     ) -> Self {
-        let inv_range_255 = 255.0 / crate::wgpu_util::safe_range(rescale_min, rescale_max);
+        let inv_range_255 = 255.0 / crate::wgpu_util::safe_range(rescale.0, rescale.1);
         Self {
-            rescale_min,
+            rescale_min: rescale.0,
             inv_range_255,
+            nodata_merged,
             ..Self::raw(width, height, plane_stride, num_scenes, method)
         }
     }
@@ -772,14 +773,19 @@ impl GpuMosaicCompositor {
             GpuPixelOutput::IndexedU8 => (width as usize).div_ceil(4),
         };
         self.ensure_out_cap(words_per_row * height as usize)?;
+        let nodata_merged = if output == GpuPixelOutput::IndexedU8 {
+            crate::colormap::nodata_merged(lut)
+        } else {
+            1
+        };
         let params = MosaicParams::styled(
             width,
             height,
             plane_stride,
             num_scenes,
             selection,
-            rescale.0,
-            rescale.1,
+            rescale,
+            nodata_merged,
         );
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
