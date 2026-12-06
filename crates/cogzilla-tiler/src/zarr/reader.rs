@@ -43,8 +43,9 @@ use super::ops::eval_scalar_plane_expr_f64;
 use super::render::{
     ZarrAlg, ZarrBandSelection, ZarrCoordsTarget, ZarrRectScalarTarget, ZarrRenderOpts,
     ZarrRenderSpec, ZarrSelectionParams, configure_band_source, render_zarr_coords_with_ctx,
-    render_zarr_rect_scalar_with_ctx, resolve_zarr_selection,
+    render_zarr_rect_scalar_with_ctx,
 };
+use super::selection::resolve_zarr_selection_with_pins;
 use super::store_adapter::{ByteStoreZarrAdapter, ZarrByteStore, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_with_ref;
 use super::tile::{
@@ -165,20 +166,24 @@ impl<S: ZarrByteStore> ZarrReader<S> {
         let selection = if opts.temporal_op.is_some()
             || opts.require_pinned
             || !opts.sel.is_empty()
+            || !opts.pinned_indices.is_empty()
             || opts.bidx_0based.is_some()
         {
-            resolve_zarr_selection(&ZarrSelectionParams {
-                store: &adapter,
-                hierarchy: &hierarchy,
-                group: &grp,
-                sel_var: &sel_var,
-                sel_params: &opts.sel,
-                bidx_0based: opts.bidx_0based,
-                decode_times: opts.decode_times,
-                temporal_op: opts.temporal_op.as_deref(),
-                trend_unit: opts.trend_unit.as_deref(),
-                threshold_explicit: opts.threshold_explicit,
-            })
+            resolve_zarr_selection_with_pins(
+                &ZarrSelectionParams {
+                    store: &adapter,
+                    hierarchy: &hierarchy,
+                    group: &grp,
+                    sel_var: &sel_var,
+                    sel_params: &opts.sel,
+                    bidx_0based: opts.bidx_0based,
+                    decode_times: opts.decode_times,
+                    temporal_op: opts.temporal_op.as_deref(),
+                    trend_unit: opts.trend_unit.as_deref(),
+                    threshold_explicit: opts.threshold_explicit,
+                },
+                &opts.pinned_indices,
+            )
             .await?
         } else {
             ZarrBandSelection::Single(Vec::new())
