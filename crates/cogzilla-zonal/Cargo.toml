@@ -35,6 +35,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 cogzilla-parquet = { workspace = true, default-features = true, features = ["test-util"] }
+cogzilla-tiff = { workspace = true, features = ["test-util"] }
 # The GeoParquet zone tests write ZSTD pages, which needs the C zstd encoder; enable it when this
 # crate is tested on its own.
 cogzilla-codec = { workspace = true, features = ["zstd", "c-codecs"] }
