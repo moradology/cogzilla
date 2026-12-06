@@ -129,6 +129,7 @@ pub(super) fn compute_expression_statistics_cpu(
     // The GPU unscales in f32, so a scale/offset f32 cannot hold takes the CPU's f64 unscale.
     if poly_mask.is_none()
         && tile_masks.is_none()
+        && !ifd.sample_type.needs_f64()
         && !opts.categorical
         && opts.histogram_edges.is_none()
         && let Some(gpu_ref) = gpu
@@ -209,7 +210,7 @@ pub(super) fn compute_expression_statistics_cpu(
                             HistDtype::for_sample_type(ifd.sample_type, unscale),
                         ),
                         None,
-                    ),
+                    )?,
                 ))
             }) {
                 return gpu_val;
@@ -246,18 +247,8 @@ pub(super) fn compute_expression_statistics_cpu(
                     valid = false;
                     break;
                 };
-                let raw = bd.get_f32(idx);
-                if !raw.is_finite() {
-                    if allow_nan {
-                        slot_vals[si] = f32::NAN;
-                        continue;
-                    }
-                    valid = false;
-                    break;
-                }
-                if let Some(nd) = nodata_override
-                    && f64::from(raw) == nd
-                {
+                let raw = bd.get_f64(idx);
+                if !raw.is_finite() || nodata_override == Some(raw) {
                     if allow_nan {
                         slot_vals[si] = f32::NAN;
                         continue;
@@ -268,11 +259,11 @@ pub(super) fn compute_expression_statistics_cpu(
                 let v = if unscale {
                     let sc = cog.index.band_scale_f64(bi);
                     let off = cog.index.band_offset_f64(bi);
-                    (f64::from(raw) * sc + off) as f32
+                    raw * sc + off
                 } else {
                     raw
                 };
-                slot_vals[si] = v;
+                slot_vals[si] = v as f32;
             }
             if valid {
                 let r = prog.eval(&slot_vals[..prog.used_bands.len()]);

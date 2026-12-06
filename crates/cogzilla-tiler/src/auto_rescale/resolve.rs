@@ -449,7 +449,8 @@ mod tests {
         offsets: Vec<f64>,
         validator: Option<RemoteValidator>,
     ) -> Arc<OpenedCog> {
-        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(16, 16)
+        // The longest mocked sample row contains the ramp 0..=100.
+        let ifd = cogzilla_tiff::fixture::IfdMetaBuilder::new(101, 16)
             .sample_type(sample_type)
             .bands(samples_per_pixel)
             .photometric(1)

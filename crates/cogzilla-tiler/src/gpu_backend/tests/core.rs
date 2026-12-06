@@ -5,6 +5,21 @@ use cogzilla_kernel::expr_vm::Op;
 use cogzilla_kernel::{ColormapName, ExprProgram, RgbStyle, sample_cubic};
 
 #[test]
+fn forced_gpu_stats_returns_observed_median_and_modes() {
+    let Some(gpu) = GpuBackend::try_init_always(64 << 20) else {
+        eprintln!("skipping forced GPU statistics test (no adapter)");
+        return;
+    };
+    let stats = crate::band_stats::compute_f32_band_stats_with_gpu(
+        Some(&gpu), &[0.0, 0.25, 1024.0, 1024.0], "b1", &Default::default(),
+    );
+    assert_eq!(stats["median"], 0.25);
+    assert_eq!(stats["majority"], 1024.0);
+    assert_eq!(stats["minority"], 0.0);
+    assert_eq!(stats["unique"], 3);
+}
+
+#[test]
 fn multiblock_u16_stitch_and_crop_matches_cpu() {
     let Some(gpu) = GpuBackend::try_init_test(64 * 1024 * 1024) else {
         eprintln!("skipping GPU multi-block test (no adapter)");

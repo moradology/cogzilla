@@ -106,6 +106,7 @@ pub(super) fn finalize_acc_with_optional_gpu(
         && !finalize.opts.categorical
         && finalize.opts.histogram_edges.is_none()
         && let Some(gpu_ref) = gpu
+        && crate::band_stats::constant_finite_samples(vals)
         && let Some(gs) = gpu_ref.try_reduce_f32_stats(
             vals,
             None,
@@ -113,15 +114,16 @@ pub(super) fn finalize_acc_with_optional_gpu(
             finalize.opts.histogram_range,
             &finalize.opts.percentiles,
         )
-    {
-        return gpu_band_stats_to_json(
+        && let Some(stats) = gpu_band_stats_to_json(
             &gs,
             finalize.denom_pixels,
             finalize.description,
             finalize.opts,
             gpu_dtype,
-            Some(vals),
-        );
+            None,
+        )
+    {
+        return stats;
     }
     acc.finalize(finalize)
 }
@@ -360,7 +362,7 @@ pub(super) fn compute_statistics_cpu(
                         .and_then(crate::gpu::GpuBboxResult::into_stats)?;
                     let bname = format!("b{}", b + 1);
                     let dtype = HistDtype::for_sample_type(ifd.sample_type, unscale);
-                    Some((bname.clone(), gpu_band_stats_to_json(&gs, total_pixels, &bname, opts, dtype, None)))
+                    Some((bname.clone(), gpu_band_stats_to_json(&gs, total_pixels, &bname, opts, dtype, None)?))
                 }) {
                     return gpu_val;
                 }

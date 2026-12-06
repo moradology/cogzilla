@@ -74,7 +74,7 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
         held: MAX_HELD_BYTES / n_epochs,
     };
 
-    let mut per_window: Vec<Option<Selected>> = Vec::with_capacity(n_epochs);
+    let mut per_window: Vec<Option<Selected<f64>>> = Vec::with_capacity(n_epochs);
     let mut used_assets = Vec::new();
 
     for (w_idx, win) in windows.iter().enumerate() {
@@ -149,7 +149,7 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                         poly_mask: p.poly_mask,
                         bands: &band_req,
                         resample,
-                        format: OutputFormat::RawF32,
+                        format: OutputFormat::RawF64,
                         nodata_override: p.nodata,
                         custom_lut: None,
                         color_formula: None,
@@ -167,15 +167,16 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
                     }
                     Err(e) => return Err(e),
                 };
-                if total_px > 0 && raw.len() == bands_sel.len() * total_px * 4 {
+                if total_px > 0 && raw.len() == bands_sel.len() * total_px * 8 {
                     scene_nb += bands_sel.len();
                     scene_bytes.extend_from_slice(&raw);
                 }
             }
-            if scene_nb == 0 || scene_bytes.len() != scene_nb * total_px * 4 {
+            if scene_nb == 0 || scene_bytes.len() != scene_nb * total_px * 8 {
                 continue;
             }
-            let absent = p.nodata.map(|v| v as f32).or(cogs[0].index.nodata).unwrap_or(0.0);
+            let Some(last) = cogs.last() else { continue };
+            let absent = crate::mosaic::fold::scene_absent_f64(p.nodata, last);
             if acc.push(&scene_bytes, absent, scene_integer)?.record(&mut used_assets, w_idx, item_label) {
                 break;
             }
@@ -225,9 +226,11 @@ pub async fn composite_windows_point<S: CogBlockStore>(
     let mut used_assets = Vec::new();
 
     for (w_idx, win) in windows.iter().enumerate() {
-        let mut acc = PointWindowAcc::new(win.selection, quality_expr, nodata);
+        let mut acc = PointWindowAcc::new(win.selection, quality_expr);
         for (item_label, hrefs) in win.scenes.iter().take(max_scenes_per_tile) {
             let mut scene_vals = Vec::new();
+            let mut integer = !unscale;
+            let mut absent = 0.0;
             let mut missed = false;
             for (spec, href) in assets.iter().zip(hrefs) {
                 let cog = match tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata)) {
@@ -237,6 +240,8 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                         break;
                     }
                 };
+                integer &= cog.index.full_res().sample_type.storable_range().is_some();
+                absent = crate::mosaic::fold::scene_absent_f64(nodata, &cog);
                 let sampled = match sample_cog_points_at_ifd_with_ortho(
                     tiler,
                     &cog,
@@ -274,7 +279,7 @@ pub async fn composite_windows_point<S: CogBlockStore>(
             if missed {
                 continue;
             }
-            if acc.push(scene_vals)?.record(&mut used_assets, w_idx, item_label) {
+            if acc.push(&scene_vals, integer, absent)?.record(&mut used_assets, w_idx, item_label) {
                 break;
             }
         }

@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicU64;
 #[cfg(all(feature = "zarr", feature = "server-compat"))]
 use cogzilla_zarr::{
     MultiscalePyramid, SelectedVariable, ZarrCaps, ZarrError, ZarrHierarchy, ZarrStore,
-    read_strided_chunk_sample_for_band_with_caps,
+    read_strided_chunk_sample_with_nodata,
 };
 #[cfg(all(feature = "zarr", feature = "server-compat"))]
 use cogzilla_kernel::ExprProgram;
@@ -340,14 +340,10 @@ pub fn range_from_sketch(
         return fallback;
     }
     let (mut lo_f, mut hi_f) = (f64_to_finite_f32(lo), f64_to_finite_f32(hi));
-    if (hi_f - lo_f).abs() < 1e-6 {
-        let min_v = sorted[0];
-        let max_v = sorted[sorted.len() - 1];
-        if (max_v - min_v).abs() > 1e-6 {
-            lo_f = f64_to_finite_f32(min_v);
-            hi_f = f64_to_finite_f32(max_v);
-        }
-        if (hi_f - lo_f).abs() < 1e-6 {
+    if lo_f == hi_f {
+        lo_f = f64_to_finite_f32(sorted[0]);
+        hi_f = f64_to_finite_f32(sorted[sorted.len() - 1]);
+        if lo_f == hi_f {
             let eps = (lo_f.abs() * 1e-3).max(1.0);
             lo_f -= eps;
             hi_f += eps;
@@ -445,11 +441,12 @@ pub async fn resolve_zarr_rescale(
 
     let sketch = cache
         .get_or_sample(key, || async move {
-            let sampled = read_strided_chunk_sample_for_band_with_caps(
+            let sampled = read_strided_chunk_sample_with_nodata(
                 store,
                 &sample_prefix,
                 &sample_meta,
                 band_idx,
+                crate::zarr::effective_zarr_nodata(sample_meta.dtype, nodata),
                 MAX_SAMPLE_BLOCKS,
                 16,
                 &caps,
@@ -470,7 +467,6 @@ pub async fn resolve_zarr_rescale(
 
             let tile_w = sampled.tile_w as usize;
             let (sc, off) = sampled.scale_offset.unwrap_or((1.0, 0.0));
-            let nd_f64 = nodata.filter(|v| !v.is_nan());
             let mut total_px = 0usize;
             for b in sampled.blocks.iter().flatten() {
                 total_px += (b.width as usize) * (b.height as usize);
@@ -478,7 +474,7 @@ pub async fn resolve_zarr_rescale(
             if total_px == 0 {
                 return Ok(Vec::new());
             }
-            let stride = (total_px / MAX_SKETCH_SAMPLES).max(1);
+            let stride = total_px.div_ceil(MAX_SKETCH_SAMPLES);
             let mut out = Vec::with_capacity(total_px.min(MAX_SKETCH_SAMPLES));
             let mut counter = 0usize;
             for b in sampled.blocks.iter().flatten() {
@@ -499,11 +495,6 @@ pub async fn resolve_zarr_rescale(
                         }
                         let raw = b.data.get_f64(row_base + lx);
                         if !raw.is_finite() {
-                            continue;
-                        }
-                        if let Some(nd) = nd_f64
-                            && (raw - nd).abs() < 1e-6
-                        {
                             continue;
                         }
                         let val = apply_unscale_val(raw, unscale, sc, off);
@@ -528,9 +519,6 @@ pub async fn resolve_zarr_rescale(
                         }
                         if final_v.is_finite() {
                             out.push(final_v);
-                            if out.len() >= MAX_SKETCH_SAMPLES {
-                                return Ok(out);
-                            }
                         }
                     }
                 }
@@ -622,6 +610,40 @@ mod key_tests {
             0.0,
         );
         assert_ne!(k_none, k_zero);
+    }
+
+    #[cfg(feature = "server-compat")]
+    #[tokio::test]
+    async fn zarr_sketch_preserves_near_nodata_and_samples_late_chunks() {
+        let tiny = 2.0_f32.powi(-22);
+        for six_chunks in [false, true] {
+            let size = if six_chunks { 128 } else { 2 };
+            let count = if six_chunks { 6 } else { 1 };
+            let mut b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2().consolidated(true)
+                .array_meta("temp", &[size, count * size], &[size, size], "<f4", &["y", "x"],
+                    serde_json::json!(null), serde_json::json!({}));
+            for i in 0..count {
+                let vals = if six_chunks {
+                    vec![if i < 4 { 0.0 } else { 100.0 }; 128 * 128]
+                } else {
+                    vec![0.0, tiny, 1.0, 2.0]
+                };
+                b = b.chunk("temp", &[0, i as usize], vals.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>());
+            }
+            let store = b.build_memory();
+            let hierarchy = ZarrHierarchy::open(&store).await.unwrap();
+            let var = cogzilla_zarr::select_variable(&hierarchy, None, Some("temp")).unwrap();
+            let (lo, hi, _) = resolve_zarr_rescale(&AutoRescaleCache::new(), &store, &hierarchy,
+                &var, None, Some("temp"), None, 0.0, if six_chunks { 98.0 } else { 100.0 },
+                None, None, 0.0, false, (!six_chunks).then_some(0.0), "test").await.unwrap();
+            assert_eq!((lo, hi), if six_chunks { (0.0, 100.0) } else { (tiny, 2.0) });
+        }
+    }
+
+    #[test]
+    fn tiny_distinct_f32_percentiles_are_preserved() {
+        let hi = 2.0_f32.powi(-24);
+        assert_eq!(range_from_sketch(&[0.0, hi.into()], 0.0, 100.0, (-1.0, 1.0)), (0.0, hi));
     }
 
     #[test]

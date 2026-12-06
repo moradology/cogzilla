@@ -24,7 +24,6 @@ use crate::reader::json_to_band_stats;
 
 use super::cache::{ZarrCaches, ZarrSourceRevision};
 use super::ctx::ZarrVarCtx;
-use super::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
 use super::grid_coords::{ZarrRectCoordsParams, build_zarr_rect_coords};
 use super::grid_plan::{
     sample_zarr_footprint_grid, wgs84_bounds_for_geo, zarr_geo_covers_bbox,
@@ -436,27 +435,12 @@ pub async fn sample_zarr_plane<S: ZarrByteStore>(
 ) -> Result<Vec<f32>, TilerError> {
     let n_px = (out_w as usize) * (out_h as usize);
     let use_native_swath = native_preview && matches!(z.geo.grid, ZarrGrid::Curvilinear2D(_));
-    let Some(mut plan) = plan_zarr_rect_uv(&ZarrRectUvParams {
-        geo: &z.geo,
-        dst_crs,
-        dst_bounds,
-        out_w,
-        out_h,
-        halo: 0,
-        poly_mask,
-        native_preview: use_native_swath,
-        pad: 2,
-    }) else {
+    let Some(built) = super::grid_coords::build_rect_coords(&ZarrRectCoordsParams {
+        geo: &z.geo, dst_crs, dst_bounds, out_w, out_h, halo: 0, poly_mask, resample,
+    }, use_native_swath).map_err(zarr_err_to_tiler_err)? else {
         return Ok(vec![f32::NAN; n_px]);
     };
-    plan.expand_window_for_resample(
-        resample,
-        out_w as usize,
-        out_h as usize,
-        z.geo.width,
-        z.geo.height,
-    );
-    let (wx0, wy0, wx1, wy1) = plan.window_bounds();
+    let (wx0, wy0, wx1, wy1) = (built.wx0, built.wy0, built.wx1, built.wy1);
 
     let eff_nodata = effective_zarr_nodata(z.dtype, nodata_override);
     let wb = cogzilla_zarr::ChunkWindowRequest::new(
@@ -481,7 +465,7 @@ pub async fn sample_zarr_plane<S: ZarrByteStore>(
         src = src.without_scale_offset();
     }
 
-    Ok(plan.sample_plane(&src, out_w as usize, out_h as usize, resample))
+    Ok(built.sample_plane_cpu(&src, resample, None))
 }
 
 /// Footprint validity check for an [`OpenedZarrAsset`] without fetching chunks.

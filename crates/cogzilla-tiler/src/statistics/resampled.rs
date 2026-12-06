@@ -58,6 +58,8 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     }
     let bbox = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
     let request = BandRequest::MultiBand { bands_1based: read_bands.clone() };
+    let wide_source = full.sample_type.needs_f64();
+    let sample_bytes = if wide_source { 8 } else { 4 };
     let raw = render_native_preview(
         engine,
         std::slice::from_ref(cog),
@@ -66,7 +68,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         out_h as u32,
         &request,
         opts.resample,
-        OutputFormat::RawF32,
+        if wide_source { OutputFormat::RawF64 } else { OutputFormat::RawF32 },
         nodata_override,
         None,
         None,
@@ -75,7 +77,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     )
     .await?;
     let n_px = out_w * out_h;
-    if raw.len() < n_px * 4 * read_bands.len() {
+    if raw.len() < n_px * sample_bytes * read_bands.len() {
         return Err(TilerError::BadRequest("statistics read returned fewer bands than asked".into()));
     }
     // An integer band's range, as GDAL holds a resampled value to it.
@@ -93,11 +95,8 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
             )
         })
         .collect();
-    // A scale/offset f32 cannot hold keeps the unscaled band values in f64 (band math runs in
-    // f32 either way); every other read stays on f32.
-    let wide = unscale
-        && opts.expressions.is_none()
-        && scales.iter().any(|&(sc, off)| super::scale_offset_needs_f64(sc, off));
+    let wide_unscale = unscale && scales.iter().any(|&(sc, off)| super::scale_offset_needs_f64(sc, off));
+    let wide = opts.expressions.is_none() && (wide_source || wide_unscale);
     let worker_est = if wide {
         checked_working_bytes(&[n_px, 16])
     } else {
@@ -115,7 +114,11 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         let (raw, _work_lease) = admitted_raw.into_parts();
         // Each band as read: GDAL rounds a resampled value into an integer type; NaN is masked.
         let value = |c: &[u8], (scale, offset): (f64, f64)| -> f64 {
-            let v = f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            let v = if wide_source {
+                f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+            } else {
+                f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            };
             let v = match whole {
                 Some((lo, hi)) if v.is_finite() => {
                     let r = v.round().clamp(lo, hi);
@@ -128,13 +131,13 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         let planes: Vec<Vec<f32>> = if wide {
             Vec::new()
         } else {
-            raw.chunks_exact(n_px * 4)
+            raw.chunks_exact(n_px * sample_bytes)
                 .take(read_bands.len())
                 .zip(&scales)
-                .map(|(plane, &so)| plane.chunks_exact(4).map(|c| value(c, so) as f32).collect())
+                .map(|(plane, &so)| plane.chunks_exact(sample_bytes).map(|c| value(c, so) as f32).collect())
                 .collect()
         };
-        let band_dtype = super::band_hist_dtype(sample_type, unscale, wide);
+        let band_dtype = super::band_hist_dtype(sample_type, unscale, wide_unscale);
         let finish = |acc: BandStatsAcc, desc: &str, dtype: HistDtype| {
             acc.finalize(&BandStatsFinalize {
                 denom_pixels: n_px,
@@ -156,12 +159,13 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
             for (i, (expr_str, prog)) in exprs.iter().enumerate() {
                 let width = prog.used_bands.iter().copied().max().unwrap_or(1) as usize;
                 let mut px = vec![f32::NAN; width];
+                let allow_nan = prog.contains_where();
                 let values: Vec<f32> = (0..n_px)
                     .map(|p| {
                         for &b in &prog.used_bands {
                             px[(b - 1) as usize] = slot(b).map_or(f32::NAN, |s| planes[s][p]);
                         }
-                        if prog.used_bands.iter().any(|&b| px[(b - 1) as usize].is_nan()) {
+                        if !allow_nan && prog.used_bands.iter().any(|&b| px[(b - 1) as usize].is_nan()) {
                             f32::NAN
                         } else {
                             prog.eval_by_band(&px)
@@ -172,9 +176,9 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
                 out.insert(format!("b{}", i + 1), finish(floats(values), expr_str, dtype));
             }
         } else if wide {
-            for ((plane, &so), &b) in raw.chunks_exact(n_px * 4).zip(&scales).zip(&read_bands) {
+            for ((plane, &so), &b) in raw.chunks_exact(n_px * sample_bytes).zip(&scales).zip(&read_bands) {
                 let name = format!("b{b}");
-                let vals = plane.chunks_exact(4).map(|c| value(c, so)).filter(|v| v.is_finite());
+                let vals = plane.chunks_exact(sample_bytes).map(|c| value(c, so)).filter(|v| v.is_finite());
                 let val = finish(BandStatsAcc::Floats64(vals.collect()), &name, band_dtype);
                 out.insert(name, val);
             }
@@ -310,6 +314,39 @@ mod tests {
             b = b.nodata_str(nd);
         }
         b.build_raw_ifd(bands, 16, 1, &raw_bytes)
+    }
+
+    #[tokio::test]
+    async fn wide_preview_and_native_expression_preserve_low_bit() {
+        let raw = 16_777_217.0;
+        let bytes = GeoTiffBuilder::new(2, 2).build_typed_f64(cogzilla_raster::SampleType::Uint32, 1, &[raw; 4]);
+        let (ctx, cog) = open_cog_bytes("mem://wide-preview", bytes).await;
+        let stats = compute_statistics_with_options(&ctx, &cog, 1, None, false, None,
+            &StatsOptions { resample: ResampleMode::Average, ..Default::default() }).await.unwrap();
+        for key in ["min", "max", "mean"] {
+            assert_eq!(stats["b1"][key].as_f64(), Some(raw));
+        }
+        assert_eq!(stats["b1"]["count"], 1);
+
+        let bytes = GeoTiffBuilder::new(1, 1)
+            .gdal_metadata(r#"<GDALMetadata><Item name="OFFSET" sample="0">-16777216</Item></GDALMetadata>"#)
+            .build_raw_ifd(1, 64, 3, &raw.to_le_bytes());
+        let (ctx, cog) = open_cog_bytes("mem://wide-expr", bytes).await;
+        let opts = StatsOptions { expressions: Some(vec![("b1".into(), ExprProgram::compile("b1").unwrap())]),
+            ..Default::default() };
+        let stats = compute_statistics_with_options(&ctx, &cog, 0, None, true, Some(raw - 1.0), &opts).await.unwrap();
+        assert_eq!(stats["b1"]["mean"].as_f64(), Some(1.0));
+    }
+
+    #[tokio::test]
+    async fn resampled_where_keeps_selected_valid_branch() {
+        let (ctx, cog) = open_f32_cog("mem://where", 2, 2, 2, &[7.0, -9999.0].repeat(4), Some("-9999"), &[0]).await;
+        let expr = "where(b1>0,b1,b2)";
+        let opts = StatsOptions { expressions: Some(vec![(expr.into(), ExprProgram::compile(expr).unwrap())]),
+            resample: ResampleMode::Average, ..Default::default() };
+        let stats = compute_statistics_with_options(&ctx, &cog, 1, None, false, None, &opts).await.unwrap();
+        assert_eq!(stats["b1"]["mean"].as_f64(), Some(7.0));
+        assert_eq!(stats["b1"]["count"], 1);
     }
 
     #[tokio::test]

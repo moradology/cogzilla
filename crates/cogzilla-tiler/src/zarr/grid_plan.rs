@@ -397,6 +397,18 @@ pub fn zarr_geo_covers_bbox(
     let fw = geo.width as f64;
     let fh = geo.height as f64;
     let [min_x, min_y, max_x, max_y] = dst_bounds;
+    if let ZarrGrid::Rectilinear1D(grid) = &geo.grid
+        && (*dst_crs == geo.crs.model || (dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees()))
+    {
+        let overlaps = |lo, hi| min_x <= hi && max_x >= lo;
+        let mut x_overlap = overlaps(grid.x.min_val, grid.x.max_val);
+        let domain = geo.lon_domain();
+        if domain.wrap_lo.is_some() || domain.wrap_hi.is_some() || domain.global.is_some() {
+            let shift = ((min_x - grid.x.max_val) / 360.0).ceil() * 360.0;
+            x_overlap = overlaps(grid.x.min_val + shift, grid.x.max_val + shift);
+        }
+        return x_overlap && min_y <= grid.y.max_val && max_y >= grid.y.min_val;
+    }
     let samples = 8usize;
     for py in 0..=samples {
         let fy = min_y + (max_y - min_y) * (py as f64 / samples as f64);
@@ -676,6 +688,13 @@ mod tests {
         )
         .expect("WorldCRS84Quad plan");
         assert!(matches!(plan_crs84, CoordPlan::Exact2D { .. }));
+    }
+
+    #[test]
+    fn small_rectilinear_extent_between_probes_overlaps_request() {
+        let geo = rectilinear_geo_wgs84(&[0.42, 0.46, 0.52], &[0.52, 0.46, 0.42]);
+        assert!(zarr_geo_covers_bbox(&geo, &CrsModel::Geographic, [0.0, 0.0, 8.0, 8.0]));
+        assert!(!zarr_geo_covers_bbox(&geo, &CrsModel::Geographic, [0.56, 0.0, 8.0, 8.0]));
     }
 
     #[test]

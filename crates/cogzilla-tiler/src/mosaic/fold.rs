@@ -892,7 +892,7 @@ impl MosaicFoldState {
     }
 }
 
-/// Promote a single-band or RGB style to all `1..=data_bands` when a `by_last_band` selection is
+/// Promote a single-band or RGB style to all physical data bands when a `by_last_band` selection is
 /// requested without explicit `bidx`, expression, or algorithm.
 #[inline]
 #[allow(dead_code)]
@@ -902,18 +902,21 @@ pub(crate) fn promote_by_last_band_style(
     bidx_empty: bool,
     has_expr: bool,
     has_algorithm: bool,
-    data_bands: u16,
+    cogs: &[std::sync::Arc<cogzilla_io::OpenedCog>],
 ) {
     if method.by_last_band()
         && bidx_empty
         && !has_expr
         && !has_algorithm
-        && data_bands >= 2
-        && matches!(style, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. })
+        && matches!(style, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. })
     {
-        *style = RenderStyle::MultiBand {
-            bands_1based: (1..=data_bands).collect(),
+        let bands_1based = match cogs {
+            [cog] => crate::zonal_native::select_default_bands(cog.index.full_res(), None),
+            _ => (1..=cogs.len().min(u16::MAX as usize) as u16).collect(),
         };
+        if bands_1based.len() >= 2 {
+            *style = RenderStyle::MultiBand { bands_1based };
+        }
     }
 }
 
