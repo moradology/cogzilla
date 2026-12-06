@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use cogzilla_pgstac::jsonb_key_order;
-use super::search_meta::{py_str, py_truthy, quote_plus};
+use super::search_meta::{merge_asset_pipe_options, py_str, py_truthy, quote_plus, value_as_list};
 
 /// The asset media types rio-tiler reads by default. An asset with no type is taken too.
 pub const READABLE_ASSET_TYPES: [&str; 12] = [
@@ -67,10 +67,6 @@ pub fn item_renders(item: &Value) -> Vec<ItemRender> {
     let Some(renders) = item.pointer("/properties/renders").and_then(Value::as_object) else {
         return Vec::new();
     };
-    let as_list = |v: &Value| match v {
-        Value::Array(a) => a.clone(),
-        other => vec![other.clone()],
-    };
     let mut names: Vec<String> = renders.keys().cloned().collect();
     jsonb_key_order(&mut names);
     let mut out = Vec::new();
@@ -80,28 +76,12 @@ pub fn item_renders(item: &Value) -> Vec<ItemRender> {
         };
         let mut params = render.clone();
         let assets: Vec<String> = match params.get("assets") {
-            Some(v) if py_truthy(v) => as_list(v).iter().map(py_str).collect(),
+            Some(v) if py_truthy(v) => value_as_list(v).iter().map(py_str).collect(),
             _ => Vec::new(),
         };
         if !assets.is_empty() {
-            let mut options: Vec<Vec<String>> = vec![Vec::new(); assets.len()];
-            for (key, label) in [("asset_bidx", "bidx"), ("asset_expression", "expression")] {
-                let Some(value) = params.remove(key) else { continue };
-                for entry in as_list(&value) {
-                    let entry = py_str(&entry);
-                    if let Some((asset, opt)) = entry.split_once('|')
-                        && let Some(i) = assets.iter().position(|a| a == asset)
-                    {
-                        options[i].push(format!("{label}={opt}"));
-                    }
-                }
-            }
-            let merged: Vec<Value> = assets
-                .iter()
-                .zip(&options)
-                .map(|(a, o)| if o.is_empty() { json!(a) } else { json!(format!("{a}|{}", o.join("|"))) })
-                .collect();
-            params.insert("assets".into(), Value::Array(merged));
+            let merged = merge_asset_pipe_options(&assets, |key| params.remove(key));
+            params.insert("assets".into(), merged);
         }
         out.push(ItemRender { name, params, valid: !assets.is_empty() });
     }
