@@ -872,91 +872,38 @@ pub fn widened_plane<const N: usize>(
 }
 
 /// SIMD dot product of `K` f32 taps (`K` is 4, 8, 12, or 16).
-/// Uses explicit NEON on `aarch64`, 4-wide tree-reduced accumulators on other targets (breaking
-/// the serial FP32 dependency chain so LLVM emits AVX2/SSE FMAs cleanly).
+/// Uses 4-wide `simd_f32::ops` on `aarch64` NEON and `wasm32` `simd128`, and 4-wide tree-reduced
+/// accumulators on other targets (breaking the serial FP32 dependency chain for LLVM).
 #[inline(always)]
 unsafe fn dot_fixed<const K: usize>(a: *const f32, b: *const f32) -> f32 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
     {
-        use std::arch::aarch64::{vaddq_f32, vaddvq_f32, vfmaq_f32, vld1q_f32, vmulq_f32};
-        unsafe {
-            match K {
-                4 => {
-                    let v0 = vmulq_f32(vld1q_f32(a), vld1q_f32(b));
-                    vaddvq_f32(v0)
-                }
-                8 => {
-                    let v0 = vmulq_f32(vld1q_f32(a), vld1q_f32(b));
-                    let v1 = vfmaq_f32(v0, vld1q_f32(a.add(4)), vld1q_f32(b.add(4)));
-                    vaddvq_f32(v1)
-                }
-                12 => {
-                    let v0 = vmulq_f32(vld1q_f32(a), vld1q_f32(b));
-                    let v1 = vmulq_f32(vld1q_f32(a.add(4)), vld1q_f32(b.add(4)));
-                    let v0 = vfmaq_f32(v0, vld1q_f32(a.add(8)), vld1q_f32(b.add(8)));
-                    vaddvq_f32(vaddq_f32(v0, v1))
-                }
-                16 => {
-                    let v0 = vmulq_f32(vld1q_f32(a), vld1q_f32(b));
-                    let v1 = vmulq_f32(vld1q_f32(a.add(4)), vld1q_f32(b.add(4)));
-                    let v0 = vfmaq_f32(v0, vld1q_f32(a.add(8)), vld1q_f32(b.add(8)));
-                    let v1 = vfmaq_f32(v1, vld1q_f32(a.add(12)), vld1q_f32(b.add(12)));
-                    vaddvq_f32(vaddq_f32(v0, v1))
-                }
-                _ => unreachable!(),
-            }
-        }
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::*;
+        use crate::simd_f32::ops;
         unsafe {
             let sum = match K {
-                4 => f32x4_mul(
-                    v128_load(a as *const v128),
-                    v128_load(b as *const v128),
-                ),
+                4 => ops::mul(ops::load(a), ops::load(b)),
                 8 => {
-                    let v0 = f32x4_mul(v128_load(a as *const v128), v128_load(b as *const v128));
-                    let v1 = f32x4_mul(
-                        v128_load(a.add(4) as *const v128),
-                        v128_load(b.add(4) as *const v128),
-                    );
-                    f32x4_add(v0, v1)
+                    let v0 = ops::mul(ops::load(a), ops::load(b));
+                    ops::fma(ops::load(a.add(4)), ops::load(b.add(4)), v0)
                 }
                 12 => {
-                    let v0 = f32x4_mul(v128_load(a as *const v128), v128_load(b as *const v128));
-                    let v1 = f32x4_mul(
-                        v128_load(a.add(4) as *const v128),
-                        v128_load(b.add(4) as *const v128),
-                    );
-                    let v2 = f32x4_mul(
-                        v128_load(a.add(8) as *const v128),
-                        v128_load(b.add(8) as *const v128),
-                    );
-                    f32x4_add(f32x4_add(v0, v1), v2)
+                    let v0 = ops::mul(ops::load(a), ops::load(b));
+                    let v1 = ops::mul(ops::load(a.add(4)), ops::load(b.add(4)));
+                    ops::add(ops::fma(ops::load(a.add(8)), ops::load(b.add(8)), v0), v1)
                 }
                 16 => {
-                    let v0 = f32x4_mul(v128_load(a as *const v128), v128_load(b as *const v128));
-                    let v1 = f32x4_mul(
-                        v128_load(a.add(4) as *const v128),
-                        v128_load(b.add(4) as *const v128),
-                    );
-                    let v2 = f32x4_mul(
-                        v128_load(a.add(8) as *const v128),
-                        v128_load(b.add(8) as *const v128),
-                    );
-                    let v3 = f32x4_mul(
-                        v128_load(a.add(12) as *const v128),
-                        v128_load(b.add(12) as *const v128),
-                    );
-                    f32x4_add(f32x4_add(v0, v1), f32x4_add(v2, v3))
+                    let v0 = ops::mul(ops::load(a), ops::load(b));
+                    let v1 = ops::mul(ops::load(a.add(4)), ops::load(b.add(4)));
+                    let v0 = ops::fma(ops::load(a.add(8)), ops::load(b.add(8)), v0);
+                    let v1 = ops::fma(ops::load(a.add(12)), ops::load(b.add(12)), v1);
+                    ops::add(v0, v1)
                 }
                 _ => unreachable!(),
             };
-            let pair = f32x4_add(sum, i32x4_shuffle::<1, 0, 3, 2>(sum, sum));
-            let total = f32x4_add(pair, i32x4_shuffle::<2, 3, 0, 1>(pair, pair));
-            f32x4_extract_lane::<0>(total)
+            ops::hsum(sum)
         }
     }
     #[cfg(not(any(
@@ -1108,36 +1055,20 @@ fn h_pass_chunks4(
             let off = (cols.start[px] - gc0) as usize;
             let src_sl = &seg[off..off + stride];
             let tap_sl = cols.taps_padded(px);
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(
+                target_arch = "aarch64",
+                all(target_arch = "wasm32", target_feature = "simd128")
+            ))]
             {
-                use std::arch::aarch64::{vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32};
+                use crate::simd_f32::ops;
                 unsafe {
-                    let mut v = vdupq_n_f32(0.0);
+                    let mut v = ops::splat(0.0);
                     let mut k = 0;
                     while k < stride {
-                        v = vfmaq_f32(v, vld1q_f32(src_sl.as_ptr().add(k)), vld1q_f32(tap_sl.as_ptr().add(k)));
-                        k += 4;
+                        v = ops::fma(ops::load(src_sl.as_ptr().add(k)), ops::load(tap_sl.as_ptr().add(k)), v);
+                        k += ops::LANES;
                     }
-                    *out = vaddvq_f32(v);
-                }
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            {
-                use core::arch::wasm32::*;
-                unsafe {
-                    let mut v = f32x4_splat(0.0);
-                    let mut k = 0;
-                    let src_ptr = src_sl.as_ptr();
-                    let tap_ptr = tap_sl.as_ptr();
-                    while k < stride {
-                        let a = v128_load(src_ptr.add(k) as *const v128);
-                        let b = v128_load(tap_ptr.add(k) as *const v128);
-                        v = f32x4_add(v, f32x4_mul(a, b));
-                        k += 4;
-                    }
-                    let pair = f32x4_add(v, i32x4_shuffle::<1, 0, 3, 2>(v, v));
-                    let total = f32x4_add(pair, i32x4_shuffle::<2, 3, 0, 1>(pair, pair));
-                    *out = f32x4_extract_lane::<0>(total);
+                    *out = ops::hsum(v);
                 }
             }
             #[cfg(not(any(
