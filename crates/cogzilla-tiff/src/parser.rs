@@ -1128,6 +1128,77 @@ fn decode_ifd_tags(
     Ok(raw)
 }
 
+struct RawBlockTables {
+    width: u32,
+    height: u32,
+    tile_width: u32,
+    tile_height: u32,
+    rows_per_strip: u32,
+    tile_offsets: Option<Box<[u64]>>,
+    tile_byte_counts: Option<Box<[u32]>>,
+    strip_offsets: Option<Box<[u64]>>,
+    strip_byte_counts: Option<Box<[u32]>>,
+}
+
+struct ResolvedBlockTable {
+    tile_width: u32,
+    tile_height: u32,
+    tiles_across: u32,
+    tiles_down: u32,
+    is_stripped: bool,
+    offsets: Box<[u64]>,
+    byte_counts: Box<[u32]>,
+}
+
+fn resolve_ifd_block_table(
+    raw: RawBlockTables,
+    planes: u64,
+    short_tiled_err: &'static str,
+    short_stripped_err: &'static str,
+) -> Result<Option<ResolvedBlockTable>, TiffError> {
+    let (tile_width, tile_height, is_stripped, offsets, byte_counts, short_err) =
+        if raw.tile_width > 0 && raw.tile_height > 0 {
+            let (Some(offs), Some(cnts)) = (raw.tile_offsets, raw.tile_byte_counts) else {
+                return Ok(None);
+            };
+            (raw.tile_width, raw.tile_height, false, offs, cnts, short_tiled_err)
+        } else if raw.width > 0
+            && raw.height > 0
+            && let (Some(offs), Some(cnts)) = (raw.strip_offsets, raw.strip_byte_counts)
+        {
+            let rps = if raw.rows_per_strip == 0 || raw.rows_per_strip > raw.height {
+                raw.height
+            } else {
+                raw.rows_per_strip
+            };
+            (raw.width, rps, true, offs, cnts, short_stripped_err)
+        } else {
+            return Ok(None);
+        };
+
+    let tiles_across = raw.width.div_ceil(tile_width);
+    let tiles_down = raw.height.div_ceil(tile_height);
+    let expected = (tiles_across as u64)
+        .checked_mul(tiles_down as u64)
+        .and_then(|n| n.checked_mul(planes))
+        .ok_or(TiffError::Corrupt("tile grid count overflow"))?;
+    if (offsets.len() as u64) < expected || (byte_counts.len() as u64) < expected {
+        return Err(TiffError::Corrupt(short_err));
+    }
+    let exp = expected as usize;
+    let offsets = if offsets.len() > exp { offsets[..exp].into() } else { offsets };
+    let byte_counts = if byte_counts.len() > exp { byte_counts[..exp].into() } else { byte_counts };
+    Ok(Some(ResolvedBlockTable {
+        tile_width,
+        tile_height,
+        tiles_across,
+        tiles_down,
+        is_stripped,
+        offsets,
+        byte_counts,
+    }))
+}
+
 /// Capture internal transparency mask IFDs (bit 2 of `NewSubfileType == 4`),
 /// supporting both tiled and stripped mask IFDs.
 fn try_build_mask_ifd(
@@ -1155,51 +1226,33 @@ fn try_build_mask_ifd(
         });
     }
 
-    let (tile_width, tile_height, ta, td, is_stripped, offs, cnts, short_err) =
-        if raw.tile_width > 0 && raw.tile_height > 0 {
-            let (Some(offs), Some(cnts)) = (raw.tile_offsets, raw.tile_byte_counts) else {
-                return Ok(None);
-            };
-            (
-                raw.tile_width,
-                raw.tile_height,
-                raw.width.div_ceil(raw.tile_width),
-                raw.height.div_ceil(raw.tile_height),
-                false,
-                offs,
-                cnts,
-                "mask IFD tile offset/byte-count table shorter than tile grid",
-            )
-        } else if let (Some(offs), Some(cnts)) = (raw.strip_offsets, raw.strip_byte_counts)
-            && raw.width > 0
-            && raw.height > 0
-        {
-            let rps = if raw.rows_per_strip == 0 {
-                raw.height
-            } else {
-                raw.rows_per_strip
-            }
-            .clamp(1, raw.height.max(1));
-            (
-                raw.width,
-                rps,
-                1,
-                raw.height.div_ceil(rps),
-                true,
-                offs,
-                cnts,
-                "mask IFD strip offset/byte-count table shorter than strip count",
-            )
-        } else {
-            return Ok(None);
-        };
-
-    let exp = (ta as usize).saturating_mul(td as usize);
-    if offs.len() < exp || cnts.len() < exp {
-        return Err(TiffError::Corrupt(short_err));
-    }
-    let offs: Box<[u64]> = if offs.len() > exp { offs[..exp].into() } else { offs };
-    let cnts: Box<[u32]> = if cnts.len() > exp { cnts[..exp].into() } else { cnts };
+    let Some(ResolvedBlockTable {
+        tile_width,
+        tile_height,
+        tiles_across: ta,
+        tiles_down: td,
+        is_stripped,
+        offsets: offs,
+        byte_counts: cnts,
+    }) = resolve_ifd_block_table(
+        RawBlockTables {
+            width: raw.width,
+            height: raw.height,
+            tile_width: raw.tile_width,
+            tile_height: raw.tile_height,
+            rows_per_strip: raw.rows_per_strip,
+            tile_offsets: raw.tile_offsets,
+            tile_byte_counts: raw.tile_byte_counts,
+            strip_offsets: raw.strip_offsets,
+            strip_byte_counts: raw.strip_byte_counts,
+        },
+        1,
+        "mask IFD tile offset/byte-count table shorter than tile grid",
+        "mask IFD strip offset/byte-count table shorter than strip count",
+    )?
+    else {
+        return Ok(None);
+    };
     let bytes = offs
         .len()
         .saturating_mul(8)
@@ -1542,50 +1595,35 @@ fn finalize_single_ifd(
         }
     }
 
-    let (tile_width, tile_height, tile_offsets, tile_byte_counts, is_stripped) =
-        if raw.tile_width > 0 && raw.tile_height > 0 {
-            let to = raw.tile_offsets.ok_or(TiffError::NotTiled)?;
-            let tbc = raw.tile_byte_counts.ok_or(TiffError::NotTiled)?;
-            (raw.tile_width, raw.tile_height, to, tbc, false)
-        } else if let (Some(so), Some(sbc)) = (raw.strip_offsets, raw.strip_byte_counts) {
-            let rps = if raw.rows_per_strip == 0 || raw.rows_per_strip > raw.height {
-                raw.height
-            } else {
-                raw.rows_per_strip
-            };
-            (raw.width, rps, so, sbc, true)
-        } else {
-            return Err(TiffError::NotTiled);
-        };
-
-    let tiles_across = raw.width.div_ceil(tile_width);
-    let tiles_down = raw.height.div_ceil(tile_height);
     let planes: u64 = match raw.planar_config {
         PlanarConfig::Chunky => 1,
         PlanarConfig::Planar => raw.samples_per_pixel as u64,
     };
-    let expected_tiles = (tiles_across as u64)
-        .checked_mul(tiles_down as u64)
-        .and_then(|n| n.checked_mul(planes))
-        .ok_or(TiffError::Corrupt("tile grid count overflow"))?;
-    if (tile_offsets.len() as u64) < expected_tiles
-        || (tile_byte_counts.len() as u64) < expected_tiles
-    {
-        return Err(TiffError::Corrupt(
-            "truncated tile/strip offset or byte-count table",
-        ));
-    }
-    let expected_usize = expected_tiles as usize;
-    let tile_offsets: Box<[u64]> = if tile_offsets.len() > expected_usize {
-        tile_offsets[..expected_usize].into()
-    } else {
-        tile_offsets
-    };
-    let tile_byte_counts: Box<[u32]> = if tile_byte_counts.len() > expected_usize {
-        tile_byte_counts[..expected_usize].into()
-    } else {
-        tile_byte_counts
-    };
+    let ResolvedBlockTable {
+        tile_width,
+        tile_height,
+        tiles_across,
+        tiles_down,
+        is_stripped,
+        offsets: tile_offsets,
+        byte_counts: tile_byte_counts,
+    } = resolve_ifd_block_table(
+        RawBlockTables {
+            width: raw.width,
+            height: raw.height,
+            tile_width: raw.tile_width,
+            tile_height: raw.tile_height,
+            rows_per_strip: raw.rows_per_strip,
+            tile_offsets: raw.tile_offsets,
+            tile_byte_counts: raw.tile_byte_counts,
+            strip_offsets: raw.strip_offsets,
+            strip_byte_counts: raw.strip_byte_counts,
+        },
+        planes,
+        "truncated tile/strip offset or byte-count table",
+        "truncated tile/strip offset or byte-count table",
+    )?
+    .ok_or(TiffError::NotTiled)?;
     if raw.extra_samples.len() > raw.samples_per_pixel as usize {
         return Err(TiffError::Corrupt("ExtraSamples exceeds SamplesPerPixel"));
     }
