@@ -17,7 +17,7 @@ use hyper::{Method, Response, StatusCode};
 use serde_json::Value;
 
 use crate::engine::{EngineError, TileEngine};
-use crate::stats::PolygonMask;
+use crate::stats::{PolygonMask, StatsOptions};
 
 use super::query::{
     ZarrQuery, open_zarr_reader, parse_output_format, resolve_zarr_band_selections,
@@ -41,16 +41,12 @@ fn parse_coord_crs_opt(code: Option<u16>) -> Result<Option<CrsModel>, ZarrError>
 struct ZarrMaskRunner {
     reader: Arc<ServerZarrReader>,
     q: ZarrQuery,
+    opts: Arc<StatsOptions>,
     bands: Arc<Vec<(String, ZarrBandSelection)>>,
 }
 
 impl ZarrMaskRunner {
     async fn run(self, mask: Arc<PolygonMask>) -> Result<Value, EngineError> {
-        let opts = self
-            .q
-            .stats_opts
-            .as_ref()
-            .map_err(|d| ZarrError::InvalidSelection { detail: d.to_string() })?;
         Ok(self
             .reader
             .mask_statistics_bands_json(
@@ -58,7 +54,7 @@ impl ZarrMaskRunner {
                 self.q.area_weighted,
                 self.q.common.unscale,
                 self.q.common.nodata,
-                opts,
+                &self.opts,
                 true,
                 &self.bands,
                 self.q.common.expr_raw.as_deref(),
@@ -90,14 +86,14 @@ pub(super) async fn handle_statistics(
     if let Some(raw_expr) = q.common.expr_raw.as_deref() {
         let _ = compile_zarr_pointwise_expressions(raw_expr, bands.len())?;
     }
-    let opts = q.stats_opts.as_ref().map_err(|d| EngineError::BadRequest(d.to_string()))?;
+    let opts = crate::http::ogc::build_stats_options(&q.common, false)?;
 
     if q.common.zones_url.is_none() && (*method == Method::GET || body_bytes.is_empty()) {
         let body = reader
             .whole_statistics_bands_json(
                 q.common.unscale,
                 q.common.nodata,
-                opts,
+                &opts,
                 &bands,
                 q.common.expr_raw.as_deref(),
             )
@@ -111,7 +107,8 @@ pub(super) async fn handle_statistics(
     let runner = ZarrMaskRunner {
         reader: Arc::clone(&reader),
         q: q.clone(),
-        bands: Arc::clone(&bands),
+        opts: Arc::new(opts),
+        bands,
     };
     let compute_for_mask = Arc::new(move |mask: Arc<PolygonMask>, _: [f64; 4]| {
         let r = runner.clone();

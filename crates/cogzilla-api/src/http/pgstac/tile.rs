@@ -2,7 +2,6 @@
 use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
 use cogzilla_tiler::deps::kernel::pixel_selection::{Selected, Selection};
 use cogzilla_pgstac::PgStac;
-use crate::pgstac_http::query_params::query_value;
 use cogzilla_tiler::deps::proj::{TileCoord, tile_bounds_3857};
 use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::RenderStyle;
@@ -158,10 +157,13 @@ pub(super) async fn tile(
         let side = checked_tile_side(scale, pq.tile_size)?;
         let odd_for_renderer = !matches!(side, 256 | 512)
             && (pq.algorithm.is_some() || check_mosaic_query(&pq, pairs).is_ok_and(|q| !planes_read_all(&pq, &q)));
+        let path_ext = (!ext.is_empty()).then_some(ext);
+        let format = path_ext.or(pq.format_param.as_deref()).map(str::to_owned);
+        let explicit = format.as_deref();
         if pq.buffer > 0.0 || odd_for_renderer {
             let buffer = pq.buffer;
             pq.buffer = 0.0;
-            let raw = matches!(ext, "bin" | "raw" | "f32") || matches!(query_value(pairs, "format"), Some("bin" | "raw" | "f32"));
+            let raw = matches!(explicit, Some("bin" | "raw" | "f32"));
             check_mosaic_query(&pq, pairs)?;
             if raw { return Err(detail(StatusCode::BAD_REQUEST, "a tile with a `buffer`, or of a size other than 256 and 512 drawn by the renderer, is drawn as a picture, `.npy` or `.tif`")); }
             if (buffer * 2.0).fract() != 0.0 { return Err(detail(StatusCode::BAD_REQUEST, "`buffer` must be a multiple of `0.5`")); }
@@ -171,9 +173,9 @@ pub(super) async fn tile(
             const OF_A_BOX: [&str; 6] = ["buffer", "coord_crs", "dst_crs", "width", "height", "max_size"];
             let filtered: Vec<_> = pairs.iter().filter(|(k, _)| !OF_A_BOX.contains(&k.as_str())).cloned().collect();
             let under = tile_polygon(tile);
-            return Ok(Box::pin(part_image_of(ctx, pg, &PartImageSpec { source, geometry: &under, searched: Some(&under), bbox, mask: None, size: PartSize::Exact(grown, grown), ext: (!ext.is_empty()).then_some(ext) }, pq, &filtered, output_dtype)).await);
+            return Ok(Box::pin(part_image_of(ctx, pg, &PartImageSpec { source, geometry: &under, searched: Some(&under), bbox, mask: None, size: PartSize::Exact(grown, grown), ext: path_ext }, pq, &filtered, output_dtype)).await);
         }
-        let index = normalized_index_as_band_math(&mut pq, Some(ext).filter(|e| !e.is_empty()));
+        let index = normalized_index_as_band_math(&mut pq, explicit);
         let query = check_mosaic_query(&pq, pairs)?;
         let custom = pq.custom_colormap_json.as_deref().map(MosaicColormap::parse).transpose().map_err(|e| engine_error(&e))?.flatten();
         let nodata = pq.nodata;
@@ -188,7 +190,6 @@ pub(super) async fn tile(
         if items.is_empty() { return Ok(no_content()); }
         let scenes = collect_scenes(&items, &names)?;
 
-        let explicit = (!ext.is_empty()).then_some(ext).or(pq.format_param.as_deref());
         let tiff = matches!(explicit, Some("tif" | "tiff"));
         let explicit = if tiff { Some("npy") } else { explicit };
         let engine = ctx.engine;

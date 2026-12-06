@@ -186,7 +186,7 @@ fn zarr_query_parses_dst_crs_and_shape_mask() {
 
     let q_st = parse_zarr_q("categorical=true&c=10&c=20&p=10&p=90&histogram_bins=5&histogram_range=0,100&area_weighted=false");
     assert!(!q_st.area_weighted);
-    let opts = q_st.stats_opts.expect("valid stats opts");
+    let opts = crate::http::ogc::build_stats_options(&q_st.common, false).expect("valid stats opts");
     assert!(opts.categorical);
     assert_eq!((opts.categories, opts.percentiles, opts.histogram_bins, opts.histogram_range), (Some(vec![10.0, 20.0]), vec![10.0, 90.0], 5, Some((0.0, 100.0))));
 }
