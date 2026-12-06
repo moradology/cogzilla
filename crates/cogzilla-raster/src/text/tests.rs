@@ -11,13 +11,19 @@ fn percent_encode_variants() {
 fn percent_decode_variants() {
     assert_eq!(percent_decode_lossy("a+b%20c%2Fd", true), "a b c/d");
     assert_eq!(percent_decode_lossy("a+b%20c%2Fd", false), "a+b c/d");
-    assert_eq!(percent_decode_utf8("hello%20world", false).unwrap(), "hello world");
+    assert_eq!(
+        percent_decode_utf8("hello%20world", false).unwrap(),
+        "hello world"
+    );
     assert!(percent_decode_utf8("%FF", false).is_err());
 }
 
 #[test]
 fn xml_escape_all_specials() {
-    assert_eq!(xml_escape(r#"a&b<c>d"e'f"#), "a&amp;b&lt;c&gt;d&quot;e&apos;f");
+    assert_eq!(
+        xml_escape(r#"a&b<c>d"e'f"#),
+        "a&amp;b&lt;c&gt;d&quot;e&apos;f"
+    );
 }
 
 #[test]
@@ -38,10 +44,7 @@ fn normalize_path_segments_clamping() {
 #[test]
 fn percent_encode_decode_edge_cases_and_utf8_roundtrip() {
     assert_eq!(percent_encode_component(""), "");
-    assert_eq!(
-        percent_encode_component("AZaz09-_.~"),
-        "AZaz09-_.~"
-    );
+    assert_eq!(percent_encode_component("AZaz09-_.~"), "AZaz09-_.~");
     // Multi-byte UTF-8 roundtrip
     let unicode = "café/🌍?a=1&b=2";
     let enc = percent_encode_component(unicode);
@@ -76,8 +79,32 @@ fn xml_escape_and_normalize_path_edge_cases() {
     assert_eq!(xml_escape("plain text 123"), "plain text 123");
 
     assert_eq!(normalize_path_segments("", "", true), "");
-    assert_eq!(normalize_path_segments("/a//b/", ".//c///d/", true), "a/b/c/d");
+    assert_eq!(
+        normalize_path_segments("/a//b/", ".//c///d/", true),
+        "a/b/c/d"
+    );
     assert_eq!(normalize_path_segments("", "../../x", true), "x");
     assert_eq!(normalize_path_segments("", "../../x", false), "../../x");
     assert_eq!(normalize_path_segments("..", "../x", false), "../../x");
+}
+
+#[test]
+fn traversal_guard_backslash_policy() {
+    let path = r"folder\file";
+    assert!(!has_encoded_traversal_or_control(path, false));
+    assert!(has_encoded_traversal_or_control(path, true));
+    for reject_backslash in [false, true] {
+        for rejected in [r"folder\..\file", "%5C", "%25252E", "%2F", "%250a", "%7f"] {
+            assert!(
+                has_encoded_traversal_or_control(rejected, reject_backslash),
+                "{rejected}"
+            );
+        }
+        for accepted in ["file..name", "%zz", "%ff", "%2525252e", "%252500"] {
+            assert!(
+                !has_encoded_traversal_or_control(accepted, reject_backslash),
+                "{accepted}"
+            );
+        }
+    }
 }

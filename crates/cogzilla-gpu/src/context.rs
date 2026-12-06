@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
+use cogzilla_raster::env_parse::env_truthy;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -62,19 +63,7 @@ impl GpuHealth {
     }
 }
 
-fn env_truthy(var: &str) -> bool {
-    matches!(
-        std::env::var(var)
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("1" | "true" | "yes")
-    )
-}
-
-/// Returns `true` when `COGZILLA_REQUIRE_GPU` is set to a truthy value (`1`, `true`, `yes`).
+/// Returns `true` when `COGZILLA_REQUIRE_GPU` is set to a truthy value (`1`, `true`, `yes`, `on`).
 ///
 /// GPU parity tests call this so that CI jobs expecting a Vulkan/Lavapipe or hardware GPU fail
 /// loudly instead of silently returning early when adapter initialization fails.
@@ -87,7 +76,7 @@ pub struct GpuOptions {
     /// Explicit 0-based hardware adapter index (overrides `COGZILLA_GPU_INDEX`).
     pub adapter_index: Option<usize>,
     /// Allow software fallback adapters (e.g. llvmpipe/lavapipe) if no hardware GPU is found.
-    /// Also enabled when `COGZILLA_ALLOW_SOFTWARE_GPU` is truthy (`1`, `true`, `yes`).
+    /// Also enabled when `COGZILLA_ALLOW_SOFTWARE_GPU` is truthy (`1`, `true`, `yes`, `on`).
     pub allow_software: bool,
 }
 

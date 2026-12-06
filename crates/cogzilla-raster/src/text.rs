@@ -78,6 +78,56 @@ pub fn percent_decode_utf8(
     String::from_utf8(percent_decode_bytes(input, plus_as_space))
 }
 
+fn decode_percent_once(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h1), Some(h2)) = (
+                (b[i + 1] as char).to_digit(16),
+                (b[i + 2] as char).to_digit(16),
+            )
+        {
+            let byte = ((h1 << 4) | h2) as u8;
+            if byte.is_ascii() {
+                out.push(byte as char);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
+}
+
+/// Inspect the input and up to two successive ASCII percent-decodings for control
+/// characters, encoded dots or separators, and parent segments. Both slash styles
+/// delimit segments. Set `reject_backslash` to reject any literal backslash as well.
+pub fn has_encoded_traversal_or_control(inspect: &str, reject_backslash: bool) -> bool {
+    let mut cur = inspect.to_string();
+    for _ in 0..3 {
+        if cur.bytes().any(|b| b <= 0x1f || b == 0x7f) || (reject_backslash && cur.contains('\\')) {
+            return true;
+        }
+        let lower = cur.to_ascii_lowercase();
+        if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+            return true;
+        }
+        if cur.split(['/', '\\']).any(|seg| seg == "..") {
+            return true;
+        }
+        let next = decode_percent_once(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    false
+}
+
 /// Format an `f64` as Python does (shortest digits, scientific notation outside `1e-4..1e16`).
 pub fn python_float(c: f64) -> String {
     let c = c + 0.0;
