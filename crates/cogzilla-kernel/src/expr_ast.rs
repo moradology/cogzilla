@@ -128,10 +128,11 @@ impl ExprDialect {
             _ => {}
         }
 
-        // Fixed-arity functions (shared + dialect-specific).
-        let fixed: Option<(ResolvedCall, usize)> = match lower.as_str() {
+        // Fixed-arity functions (pilot ops derived from `expr_ops::with_pilot_expr_ops!`,
+        // followed by remaining shared + dialect-specific ops).
+        let fixed: Option<(ResolvedCall, usize)> = resolve_pilot_call(self, lower.as_str())
+            .or_else(|| match lower.as_str() {
             // Shared unary
-            "sqrt" => Some((ResolvedCall::Sqrt, 1)),
             "abs" => Some((ResolvedCall::Abs, 1)),
             "exp" => Some((ResolvedCall::Exp, 1)),
             "expm1" => Some((ResolvedCall::Expm1, 1)),
@@ -155,10 +156,8 @@ impl ExprDialect {
             "isinf" => Some((ResolvedCall::IsInf, 1)),
             "bitnot" => Some((ResolvedCall::BitNotInt, 1)),
             // Shared binary
-            "arctan2" => Some((ResolvedCall::Arctan2, 2)),
             "minimum" => Some((ResolvedCall::Minimum, 2)),
             "maximum" => Some((ResolvedCall::Maximum, 2)),
-            "bitand" => Some((ResolvedCall::BitAnd, 2)),
             "bitor" => Some((ResolvedCall::BitOr, 2)),
             "xor" | "bitxor" => Some((ResolvedCall::BitXor, 2)),
             "shl" => Some((ResolvedCall::Shl, 2)),
@@ -175,7 +174,6 @@ impl ExprDialect {
             "asin" if self == Self::TileF32 => Some((ResolvedCall::Arcsin, 1)),
             "acos" if self == Self::TileF32 => Some((ResolvedCall::Arccos, 1)),
             "atan" if self == Self::TileF32 => Some((ResolvedCall::Arctan, 1)),
-            "atan2" if self == Self::TileF32 => Some((ResolvedCall::Arctan2, 2)),
             "min" if self == Self::TileF32 => Some((ResolvedCall::Minimum, 2)),
             "max" if self == Self::TileF32 => Some((ResolvedCall::Maximum, 2)),
             "clip" if self == Self::TileF32 => Some((ResolvedCall::Clip, 3)),
@@ -187,7 +185,7 @@ impl ExprDialect {
             "real" if self == Self::PointF64 => Some((ResolvedCall::Real, 1)),
             "ones_like" if self == Self::PointF64 => Some((ResolvedCall::OnesLike, 1)),
             _ => None,
-        };
+        });
 
         match fixed {
             Some((call, expected)) if arity == expected => Ok(call),
@@ -279,9 +277,12 @@ impl ResolvedCall {
     /// are boolean. Shared by both lowerers so unary `~` resolves identically to logical NOT
     /// versus bitwise integer NOT in `expr_vm` and `point_expr`.
     pub const fn returns_bool(self, arg_bools: &[bool]) -> bool {
+        if let Some(b) = pilot_returns_bool(self, arg_bools) {
+            return b;
+        }
         match self {
             Self::IsFinite | Self::IsNan | Self::IsInf | Self::Bit | Self::In(_) => true,
-            Self::BitAnd | Self::BitOr | Self::BitXor => {
+            Self::BitOr | Self::BitXor => {
                 arg_bools.len() >= 2 && arg_bools[0] && arg_bools[1]
             }
             Self::Where => arg_bools.len() >= 3 && arg_bools[1] && arg_bools[2],
@@ -289,6 +290,49 @@ impl ResolvedCall {
         }
     }
 }
+
+macro_rules! pilot_result_kind_returns_bool {
+    (AlwaysDouble, $arg_bools:ident) => {
+        false
+    };
+    (JoinOperands, $arg_bools:ident) => {
+        $arg_bools.len() >= 2 && $arg_bools[0] && $arg_bools[1]
+    };
+}
+
+macro_rules! define_pilot_ast_bindings {
+    (
+        $($variant:ident: $name:literal, [$($alias:literal),*], $arity:ident, $result_kind:ident, $point_plain:literal,
+            $point_kind:ident($($point_arg:tt)*), $vm_scalar:ident, $vm_row_kind:ident($($vm_row_arg:tt)*), $wire:literal, $wgsl_fn:literal, cases $cases:tt;)*
+    ) => {
+        fn resolve_pilot_call(dialect: ExprDialect, lower: &str) -> Option<(ResolvedCall, usize)> {
+            match lower {
+                $(
+                    $name => Some((ResolvedCall::$variant, crate::expr_ops::pilot_arity_count!($arity))),
+                    $(
+                        $alias if dialect == ExprDialect::TileF32 => {
+                            Some((ResolvedCall::$variant, crate::expr_ops::pilot_arity_count!($arity)))
+                        }
+                    )*
+                )*
+                _ => None,
+            }
+        }
+
+        const fn pilot_returns_bool(call: ResolvedCall, arg_bools: &[bool]) -> Option<bool> {
+            match call {
+                $(
+                    ResolvedCall::$variant => {
+                        Some(pilot_result_kind_returns_bool!($result_kind, arg_bools))
+                    }
+                )*
+                _ => None,
+            }
+        }
+    };
+}
+
+crate::expr_ops::with_pilot_expr_ops!(define_pilot_ast_bindings);
 
 /// Dialect knobs for the canonical expression parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

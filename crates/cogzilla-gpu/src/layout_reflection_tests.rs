@@ -257,7 +257,7 @@ macro_rules! layout_tests {
                 $(
                     $crate::layout_reflection_tests::assert_layout(
                         stringify!($shader),
-                        $crate::shaders::$shader,
+                        &*$crate::shaders::$shader,
                         ($group, $binding),
                         stringify!($rust),
                         &fields,

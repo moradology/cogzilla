@@ -1,6 +1,7 @@
 use super::super::*;
 use cogzilla_codec::{BandData, BlockStats, DecodedBand};
 use cogzilla_gpu::CoalescedOutput;
+use cogzilla_kernel::expr_ops::{PILOT_EXPR_CASES, PilotCase};
 use cogzilla_kernel::expr_vm::Op;
 use cogzilla_kernel::{ColormapName, ExprProgram, RgbStyle, sample_cubic};
 
@@ -231,6 +232,22 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
         b1_vals[idx] = x;
         b2_vals[idx] = y;
     }
+    // Every case declared in `with_pilot_expr_ops!`, one pixel each after the edge pixels.
+    let mut declared = Vec::new();
+    let mut px = edge_b1.len();
+    for op in PILOT_EXPR_CASES {
+        let first = px;
+        for case in op.cases {
+            b1_vals[px] = case.args[0] as f32;
+            b2_vals[px] = case.args.get(1).map_or(0.0, |&v| v as f32);
+            px += 1;
+        }
+        for spelling in std::iter::once(op.name).chain(op.tile_aliases.iter().copied()) {
+            declared.push((op.call(spelling), op, first));
+        }
+    }
+    // The CPU-vs-GPU sweep below keeps its tolerances for the generated range only.
+    let declared_px = edge_b1.len()..px;
     let slab = Arc::new(
         cogzilla_gpu::GpuMultiBandSlab::upload_bands(
             &gpu.ctx.device,
@@ -245,7 +262,7 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
     let u: Vec<f32> = (0..w).map(|x| x as f32).collect();
     let v: Vec<f32> = (0..h).map(|y| y as f32).collect();
 
-    for expr in [
+    let fixed = [
         "b2 % 3.0",
         "b1 % 3.0",
         "b2 % 4",
@@ -265,7 +282,10 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
         "cosh(b1)",
         "tanh(b1)",
         "trunc(b2 * 3.0 - 5.0)",
-    ] {
+    ];
+    let exprs = fixed.iter().map(|e| (e.to_string(), None)).chain(declared.into_iter().map(|(e, op, first)| (e, Some((op, first)))));
+    for (expr, declared) in exprs {
+        let expr = expr.as_str();
         let prog = ExprProgram::compile(expr).unwrap();
         let mut instrs = GpuBackend::compile_expr_to_gpu(&prog).unwrap();
         // Map prog.used_bands slots directly into our 2-band slab (b1 -> 0, b2 -> 1)
@@ -295,7 +315,7 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect();
         let mut max_err = 0.0f32;
-        for i in 0..n {
+        for i in (0..n).filter(|i| !declared_px.contains(i)) {
             let slot_vals: Vec<f32> = prog
                 .used_bands
                 .iter()
@@ -310,6 +330,17 @@ fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
             );
             if !cpu_v.is_nan() {
                 max_err = max_err.max((cpu_v - gpu_v).abs());
+            }
+        }
+        if let Some((op, first)) = declared {
+            for (k, case) in op.cases.iter().enumerate() {
+                let gpu_v = gpu_f32[first + k];
+                assert!(
+                    PilotCase::matches(gpu_v.into(), case.tile.into(), 1e-4),
+                    "{expr} {:?}: gpu={gpu_v} declared={}",
+                    case.args,
+                    case.tile
+                );
             }
         }
         // Pin exact IEEE-754 bit patterns for all double-zero (`(±0, ±0)` at 1..=4) and

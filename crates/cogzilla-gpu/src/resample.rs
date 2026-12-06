@@ -124,11 +124,11 @@ mod tests {
             ("COLORMAP_WGSL", crate::shaders::COLORMAP_WGSL),
             ("BATCH_TILE_WGSL", crate::shaders::BATCH_TILE_WGSL),
             ("TERRAIN_WGSL", crate::shaders::TERRAIN_WGSL),
-            ("EXPR_WGSL", crate::shaders::EXPR_WGSL),
+            ("EXPR_WGSL", crate::shaders::EXPR_WGSL.as_str()),
+            ("WEIGHTED_EXPR_WGSL", crate::shaders::WEIGHTED_EXPR_WGSL.as_str()),
             ("SPECKLE_WGSL", crate::shaders::SPECKLE_WGSL),
             ("STATS_WGSL", crate::shaders::STATS_WGSL),
             ("WEIGHTED_STATS_WGSL", crate::shaders::WEIGHTED_STATS_WGSL),
-            ("WEIGHTED_EXPR_WGSL", crate::shaders::WEIGHTED_EXPR_WGSL),
             ("TEMPORAL_WELFORD_WGSL", crate::shaders::TEMPORAL_WELFORD_WGSL),
         ] {
             let module = wgpu::naga::front::wgsl::parse_str(src)

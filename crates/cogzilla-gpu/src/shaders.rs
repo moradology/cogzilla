@@ -1,5 +1,23 @@
 //! Composed WGSL shader sources assembled at compile time from shared fragments.
 
+use std::sync::LazyLock;
+
+const PILOT_CASES_MARKER: &str = "// __COGZILLA_PILOT_EXPR_CASES__";
+
+pub(crate) static COMMON_EXPR_VM_WGSL: LazyLock<String> = LazyLock::new(|| {
+    let template = include_str!("shaders/common_expr_vm.wgsl");
+    assert_eq!(
+        template.matches(PILOT_CASES_MARKER).count(),
+        1,
+        "common_expr_vm.wgsl must contain exactly one `{PILOT_CASES_MARKER}` marker"
+    );
+    template.replacen(
+        PILOT_CASES_MARKER,
+        cogzilla_kernel::expr_ops::PILOT_WGSL_SWITCH_CASES.trim_end_matches('\n'),
+        1,
+    )
+});
+
 pub(crate) const COLORMAP_WGSL: &str = concat!(
     include_str!("shaders/common_math.wgsl"),
     "\n",
@@ -46,23 +64,25 @@ pub(crate) const TERRAIN_WGSL: &str = concat!(
     include_str!("shaders/common_eval_uv.wgsl"),
 );
 
-pub(crate) const EXPR_WGSL: &str = concat!(
-    include_str!("shaders/common_math.wgsl"),
-    "\n",
-    include_str!("shaders/common_color.wgsl"),
-    "\n",
-    include_str!("shaders/common_expr_vm.wgsl"),
-    "\n",
-    include_str!("shaders/expr.wgsl"),
-    "\n",
-    include_str!("shaders/common_extent.wgsl"),
-    "\n",
-    include_str!("shaders/common_sample_multiband.wgsl"),
-    "\n",
-    include_str!("shaders/common_sample.wgsl"),
-    "\n",
-    include_str!("shaders/common_eval_uv.wgsl"),
-);
+pub(crate) static EXPR_WGSL: LazyLock<String> = LazyLock::new(|| {
+    let mut out = String::with_capacity(COMMON_EXPR_VM_WGSL.len() + 42_000);
+    for part in [
+        include_str!("shaders/common_math.wgsl"),
+        include_str!("shaders/common_color.wgsl"),
+        COMMON_EXPR_VM_WGSL.as_str(),
+        include_str!("shaders/expr.wgsl"),
+        include_str!("shaders/common_extent.wgsl"),
+        include_str!("shaders/common_sample_multiband.wgsl"),
+        include_str!("shaders/common_sample.wgsl"),
+        include_str!("shaders/common_eval_uv.wgsl"),
+    ] {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(part);
+    }
+    out
+});
 
 pub(crate) const SPECKLE_WGSL: &str = concat!(
     include_str!("shaders/common_math.wgsl"),
@@ -84,13 +104,20 @@ pub(crate) const MOSAIC_WGSL: &str = concat!(
     include_str!("shaders/mosaic.wgsl"),
 );
 
-pub(crate) const WEIGHTED_EXPR_WGSL: &str = concat!(
-    include_str!("shaders/common_math.wgsl"),
-    "\n",
-    include_str!("shaders/common_expr_vm.wgsl"),
-    "\n",
-    include_str!("shaders/weighted_expr.wgsl"),
-);
+pub(crate) static WEIGHTED_EXPR_WGSL: LazyLock<String> = LazyLock::new(|| {
+    let mut out = String::with_capacity(COMMON_EXPR_VM_WGSL.len() + 6_000);
+    for part in [
+        include_str!("shaders/common_math.wgsl"),
+        COMMON_EXPR_VM_WGSL.as_str(),
+        include_str!("shaders/weighted_expr.wgsl"),
+    ] {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(part);
+    }
+    out
+});
 
 pub(crate) const JPEG_DCT_WGSL: &str = include_str!("shaders/jpeg_dct.wgsl");
 pub(crate) const STATS_WGSL: &str = concat!(
@@ -119,7 +146,7 @@ mod tests {
             ("COLORMAP_WGSL", COLORMAP_WGSL),
             ("BATCH_TILE_WGSL", BATCH_TILE_WGSL),
             ("TERRAIN_WGSL", TERRAIN_WGSL),
-            ("EXPR_WGSL", EXPR_WGSL),
+            ("EXPR_WGSL", EXPR_WGSL.as_str()),
             ("SPECKLE_WGSL", SPECKLE_WGSL),
         ] {
             assert!(
@@ -154,7 +181,7 @@ mod tests {
             ("colormap.wgsl", COLORMAP_WGSL),
             ("batch_tile.wgsl", BATCH_TILE_WGSL),
             ("mosaic.wgsl", MOSAIC_WGSL),
-            ("expr.wgsl", EXPR_WGSL),
+            ("expr.wgsl", EXPR_WGSL.as_str()),
             ("speckle.wgsl", SPECKLE_WGSL),
         ] {
             assert!(
