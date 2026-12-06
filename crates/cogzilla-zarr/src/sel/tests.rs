@@ -778,3 +778,32 @@ fn sel_pad_backfill_follow_index_order_and_nearest_prefers_larger_label_1877() {
         vec![0], // 2000-01-21
     );
 }
+
+#[test]
+fn iso_parse_is_calendar_agnostic_and_calendar_specific_on_encode() {
+    let cf = |cal| {
+        CfTimeUnits::from_meta(&time_meta("days since 2000-01-01", Some(cal))).unwrap().unwrap()
+    };
+    // 360_day: Feb 30 is real; Feb 30 -> day 59.
+    assert_eq!(cf("360_day").encode_iso("2000-02-30").unwrap(), 59.0);
+    assert!(parse_iso_datetime("2000-02-30").is_ok());
+    // all_leap accepts Feb 29 in a non-leap year; noleap rejects it; standard rejects Feb 30.
+    assert_eq!(cf("all_leap").encode_iso("2001-02-29").unwrap(), 366.0 + 59.0);
+    assert!(cf("noleap").encode_iso("2000-02-29").is_err());
+    assert!(cf("standard").encode_iso("2000-02-30").is_err());
+}
+
+#[test]
+fn iso_parse_fraction_offset_and_negative_year() {
+    let dt = parse_iso_datetime("2000-01-01T12:30:15.123456789012 +05:30").unwrap();
+    assert_eq!((dt.hour, dt.minute, dt.second, dt.offset_seconds), (12, 30, 15, 19_800));
+    assert_eq!(dt.frac_second, 0.123456789012_f64);
+    assert_eq!(parse_iso_datetime("2000-01-01T00:00:00-0600").unwrap().offset_seconds, -21_600);
+    assert_eq!(parse_iso_datetime("2000-01-01T00:00:00+05").unwrap().offset_seconds, 18_000);
+    assert_eq!(parse_iso_datetime("2000-01-01T00:00 UTC").unwrap().offset_seconds, 0);
+    assert_eq!(parse_iso_datetime("-0044-03-15").unwrap().year, -44);
+    assert!(parse_iso_datetime("2000-13-01").is_err());
+    assert!(parse_iso_datetime("2000-01-01T24:00:00").is_err());
+    assert!(parse_iso_datetime("2000-01-01T00:00:60").is_err());
+    assert!(parse_iso_datetime("2000-01-01T").is_err());
+}

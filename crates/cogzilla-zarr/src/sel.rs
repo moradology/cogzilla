@@ -875,205 +875,21 @@ fn split_since(units: &str) -> Option<(&str, &str)> {
     Some((&units[..idx], &units[idx + 7..]))
 }
 
-fn parse_u32_digits(s: &str, min_len: usize, max_len: usize) -> Option<u32> {
-    if !(min_len..=max_len).contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
-fn parse_tz_offset(tz: &str, full_input: &str) -> Result<i64, ZarrError> {
-    let tz = tz.trim();
-    if tz.is_empty() || tz.eq_ignore_ascii_case("z") || tz.eq_ignore_ascii_case("utc") {
-        return Ok(0);
-    }
-    let (sign, rest) = match tz.as_bytes().first() {
-        Some(b'+') => (1_i64, &tz[1..]),
-        Some(b'-') => (-1_i64, &tz[1..]),
-        _ => {
-            return Err(ZarrError::InvalidSel {
-                detail: format!("invalid timezone suffix {tz:?} in {full_input:?}"),
-            });
-        }
-    };
-    let (hh, mm) = if let Some((hh_s, mm_s)) = rest.split_once(':') {
-        let Some(h) = parse_u32_digits(hh_s, 1, 2) else {
-            return Err(ZarrError::InvalidSel {
-                detail: format!("invalid timezone offset hours in {full_input:?}"),
-            });
-        };
-        let Some(m) = parse_u32_digits(mm_s, 2, 2) else {
-            return Err(ZarrError::InvalidSel {
-                detail: format!("invalid timezone offset minutes in {full_input:?}"),
-            });
-        };
-        (h, m)
-    } else if (3..=4).contains(&rest.len()) && rest.is_ascii() {
-        let (hours, minutes) = rest.split_at(rest.len() - 2);
-        let Some(h) = parse_u32_digits(hours, 1, 2) else {
-            return Err(ZarrError::InvalidSel {
-                detail: format!("invalid timezone offset hours in {full_input:?}"),
-            });
-        };
-        let Some(m) = parse_u32_digits(minutes, 2, 2) else {
-            return Err(ZarrError::InvalidSel {
-                detail: format!("invalid timezone offset minutes in {full_input:?}"),
-            });
-        };
-        (h, m)
-    } else if (1..=2).contains(&rest.len()) {
-        let Some(h) = parse_u32_digits(rest, 1, 2) else {
-            return Err(ZarrError::InvalidSel {
-                detail: format!("invalid timezone offset hours in {full_input:?}"),
-            });
-        };
-        (h, 0)
-    } else {
-        return Err(ZarrError::InvalidSel {
-            detail: format!("invalid timezone offset {tz:?} in {full_input:?}"),
-        });
-    };
-
-    if hh > 23 || mm > 59 {
-        return Err(ZarrError::InvalidSel {
-            detail: format!("timezone offset out of range in {full_input:?}"),
-        });
-    }
-    Ok(sign * ((hh as i64) * 3600 + (mm as i64) * 60))
-}
-
 fn parse_iso_datetime(s: &str) -> Result<SimpleDateTime, ZarrError> {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return Err(ZarrError::InvalidSel {
-            detail: format!("invalid ISO date {s:?} (expected YYYY-MM-DD[THH:MM:SS])"),
-        });
-    }
-    let (date_raw, time_part) = match trimmed.split_once(['T', 't', ' ']) {
-        Some((d, t)) => {
-            let t_trimmed = t.trim();
-            if t_trimmed.is_empty() {
-                return Err(ZarrError::InvalidSel {
-                    detail: format!("missing time component after separator in {s:?}"),
-                });
-            }
-            (d, Some(t_trimmed))
-        }
-        None => (trimmed, None),
-    };
-
-    // Allow a single trailing `Z`/`z` on date-only strings (e.g. `2000-01-01Z`).
-    let date_part = if time_part.is_none() {
-        date_raw
-            .strip_suffix('Z')
-            .or_else(|| date_raw.strip_suffix('z'))
-            .unwrap_or(date_raw)
-    } else {
-        date_raw
-    };
-
-    let negative_year = date_part.starts_with('-');
-    let d_parts: Vec<&str> = date_part.strip_prefix('-').unwrap_or(date_part).split('-').collect();
-    if d_parts.len() != 3 {
-        return Err(ZarrError::InvalidSel {
-            detail: format!("invalid ISO date {s:?} (expected YYYY-MM-DD[THH:MM:SS])"),
-        });
-    }
-    let year_u = parse_u32_digits(d_parts[0], 1, 6).ok_or_else(|| ZarrError::InvalidSel {
-        detail: format!("invalid year in {s:?}"),
+    use cogzilla_raster::datetime::{CivilParseOptions, parse_civil_fields};
+    // Calendar-agnostic: `2000-02-30` is valid in `360_day`; calendar checks live in `date_to_days`.
+    let f = parse_civil_fields(s, CivilParseOptions::LENIENT).map_err(|e| ZarrError::InvalidSel {
+        detail: format!("{} in {s:?}", e.describe()),
     })?;
-    let year = if negative_year { -(year_u as i32) } else { year_u as i32 };
-    let month = parse_u32_digits(d_parts[1], 1, 2).ok_or_else(|| ZarrError::InvalidSel {
-        detail: format!("invalid month in {s:?}"),
-    })?;
-    let day = parse_u32_digits(d_parts[2], 1, 2).ok_or_else(|| ZarrError::InvalidSel {
-        detail: format!("invalid day in {s:?}"),
-    })?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return Err(ZarrError::InvalidSel {
-            detail: format!("date out of range in {s:?}"),
-        });
-    }
-
-    let (hour, minute, second, frac_second, offset_seconds) = if let Some(tp) = time_part {
-        // Split clock fields (`HH[:MM[:SS[.fff]]]`) from optional timezone suffix
-        // (`Z`, `UTC`, `+HH:MM`, `-HH:MM`, `+HHMM`, `-HHMM`, `+HH`, `-HH`, with optional space).
-        let tz_start = tp
-            .bytes()
-            .position(|b| !b.is_ascii_digit() && b != b':' && b != b'.')
-            .unwrap_or(tp.len());
-        let (clock_str, tz_str) = tp.split_at(tz_start);
-        if clock_str.is_empty() {
-            return Err(ZarrError::InvalidSel {
-                detail: format!("invalid time component in {s:?}"),
-            });
-        }
-        let offset_seconds = parse_tz_offset(tz_str, s)?;
-
-        let t_parts: Vec<&str> = clock_str.split(':').collect();
-        if !(1..=3).contains(&t_parts.len()) {
-            return Err(ZarrError::InvalidSel {
-                detail: format!("invalid time component in {s:?}"),
-            });
-        }
-        let h = parse_u32_digits(t_parts[0], 1, 2).ok_or_else(|| ZarrError::InvalidSel {
-            detail: format!("invalid hour in {s:?}"),
-        })?;
-        let m = if let Some(m_str) = t_parts.get(1) {
-            parse_u32_digits(m_str, 1, 2).ok_or_else(|| ZarrError::InvalidSel {
-                detail: format!("invalid minute in {s:?}"),
-            })?
-        } else {
-            0
-        };
-        let (sec, frac) = if let Some(sec_str) = t_parts.get(2) {
-            if let Some((sec_int_s, frac_s)) = sec_str.split_once('.') {
-                let sec_int =
-                    parse_u32_digits(sec_int_s, 1, 2).ok_or_else(|| ZarrError::InvalidSel {
-                        detail: format!("invalid second in {s:?}"),
-                    })?;
-                if frac_s.is_empty() || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(ZarrError::InvalidSel {
-                        detail: format!("invalid fractional second in {s:?}"),
-                    });
-                }
-                let frac_val: f64 =
-                    format!("0.{frac_s}")
-                        .parse()
-                        .map_err(|_| ZarrError::InvalidSel {
-                            detail: format!("invalid fractional second in {s:?}"),
-                        })?;
-                (sec_int, frac_val)
-            } else {
-                let sec_int =
-                    parse_u32_digits(sec_str, 1, 2).ok_or_else(|| ZarrError::InvalidSel {
-                        detail: format!("invalid second in {s:?}"),
-                    })?;
-                (sec_int, 0.0)
-            }
-        } else {
-            (0, 0.0)
-        };
-
-        if h > 23 || m > 59 || sec > 59 {
-            return Err(ZarrError::InvalidSel {
-                detail: format!("time out of range in {s:?}"),
-            });
-        }
-        (h, m, sec, frac, offset_seconds)
-    } else {
-        (0, 0, 0, 0.0, 0)
-    };
-
     Ok(SimpleDateTime {
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
-        frac_second,
-        offset_seconds,
+        year: f.year as i32,
+        month: f.month,
+        day: f.day,
+        hour: f.hour,
+        minute: f.minute,
+        second: f.second,
+        frac_second: f.frac_second,
+        offset_seconds: f.offset_seconds,
     })
 }
 
