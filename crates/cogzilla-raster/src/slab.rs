@@ -618,6 +618,18 @@ fn scalar_or_nan<T: Copy + PartialEq, F>(
     if nodata == Some(v) { nan } else { cast(v) }
 }
 
+fn promote_to_f32<T: Copy + PartialEq + Into<f32>>(src: &[T], nodata: Option<T>, dst: &mut [f32]) {
+    if let Some(nd) = nodata {
+        for (&value, out) in src.iter().zip(dst) {
+            *out = if value == nd { f32::NAN } else { value.into() };
+        }
+    } else {
+        for (&value, out) in src.iter().zip(dst) {
+            *out = value.into();
+        }
+    }
+}
+
 impl BandData {
     #[inline(always)]
     pub fn len(&self) -> usize {
@@ -1137,9 +1149,15 @@ impl BandData {
             let n = self.len();
             let mut slab = AlignedF32Slab::new_uninit(n);
             let dst = slab.as_mut_slice();
-            for (i, d) in dst.iter_mut().enumerate() {
-                // SAFETY: `dst.len() == n == self.len()`, so `i < self.len()`.
-                *d = unsafe { self.get_f32_unchecked(i) };
+            match self {
+                Self::U8 { data, nodata } => promote_to_f32(data, *nodata, dst),
+                Self::U16 { data, nodata } => promote_to_f32(data, *nodata, dst),
+                _ => {
+                    for (i, d) in dst.iter_mut().enumerate() {
+                        // SAFETY: `dst.len() == n == self.len()`, so `i < self.len()`.
+                        *d = unsafe { self.get_f32_unchecked(i) };
+                    }
+                }
             }
             *self = Self::F32(slab);
         }
@@ -1631,6 +1649,24 @@ mod tests {
         assert!(bands[7].0.as_complex_f64().is_none());
         assert!(bands[8].0.as_complex_f64().is_some());
         assert!(bands[8].0.as_complex_f32().is_none());
+    }
+
+    #[test]
+    fn unsigned_promotion_matches_checked_reads() {
+        fn check(mut band: BandData) {
+            let expected: Vec<_> = (0..band.len()).map(|i| band.get_f32(i).to_bits()).collect();
+            let actual = band.make_f32_mut();
+            assert!(actual.iter().map(|v| v.to_bits()).eq(expected));
+        }
+
+        for nodata in [None, Some(0), Some(u8::MAX)] {
+            let data = [0, 1, 127, 255].into_iter().cycle().take(35).collect();
+            check(BandData::U8 { data, nodata });
+        }
+        for nodata in [None, Some(0), Some(u16::MAX)] {
+            let data = [0, 255, 256, u16::MAX].into_iter().cycle().take(35).collect();
+            check(BandData::U16 { data, nodata });
+        }
     }
 
     #[test]
