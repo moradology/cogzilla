@@ -329,37 +329,13 @@ impl WorkingMemoryBudget {
     /// Best-effort reservation for optional optimizations (e.g. response compression) that can
     /// fall back gracefully without incrementing HTTP rejection counters (#1755).
     pub fn try_acquire_optional(self: &Arc<Self>, bytes: u64) -> Option<WorkingMemoryLease> {
-        if bytes == 0 {
-            return Some(WorkingMemoryLease {
-                budget: Some(Arc::clone(self)),
-                bytes: 0,
-            });
+        if bytes != 0 {
+            self.reserve_once(bytes).ok()?;
         }
-        if bytes > self.limit_bytes {
-            return None;
-        }
-        let mut cur = self.live_bytes.load(Ordering::Relaxed);
-        loop {
-            let next = cur.checked_add(bytes)?;
-            if next > self.limit_bytes {
-                return None;
-            }
-            match self.live_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    self.peak_bytes.fetch_max(next, Ordering::Relaxed);
-                    return Some(WorkingMemoryLease {
-                        budget: Some(Arc::clone(self)),
-                        bytes,
-                    });
-                }
-                Err(observed) => cur = observed,
-            }
-        }
+        Some(WorkingMemoryLease {
+            budget: Some(Arc::clone(self)),
+            bytes,
+        })
     }
 
     /// Fail-fast reservation of `bytes` from this budget.
@@ -419,30 +395,30 @@ impl WorkingMemoryBudget {
         if total_needed > self.limit_bytes {
             return Err(self.reject_too_large_at(site, total_needed));
         }
-        let mut reclaimed = false;
-        let mut cur = self.live_bytes.load(Ordering::Relaxed);
+        if self.reserve_once(delta).is_ok() {
+            return Ok(());
+        }
+        self.run_reclaimers();
+        // Retry even if another caller drained the reclaimers first.
+        self.reserve_once(delta).map_err(|live| {
+            self.rejected_busy.fetch_add(1, Ordering::Relaxed);
+            self.site_denials[site.index()]
+                .busy
+                .fetch_add(1, Ordering::Relaxed);
+            WorkError::Busy {
+                needed: total_needed,
+                available: self.limit_bytes.saturating_sub(live),
+                limit: self.limit_bytes,
+            }
+        })
+    }
+
+    fn reserve_once(&self, delta: u64) -> Result<(), u64> {
+        let mut cur = self.live_bytes.load(Ordering::Acquire);
         loop {
             let next = match cur.checked_add(delta) {
                 Some(n) if n <= self.limit_bytes => n,
-                _ => {
-                    if !reclaimed {
-                        reclaimed = true;
-                        let _ = self.run_reclaimers();
-                        // Always reload `live_bytes` after reclamation even if our own call
-                        // freed 0 bytes: a concurrent caller may have already drained the pool.
-                        cur = self.live_bytes.load(Ordering::Acquire);
-                        continue;
-                    }
-                    self.rejected_busy.fetch_add(1, Ordering::Relaxed);
-                    self.site_denials[site.index()]
-                        .busy
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Err(WorkError::Busy {
-                        needed: total_needed,
-                        available: self.limit_bytes.saturating_sub(cur),
-                        limit: self.limit_bytes,
-                    });
-                }
+                _ => return Err(cur),
             };
             match self.live_bytes.compare_exchange_weak(
                 cur,
