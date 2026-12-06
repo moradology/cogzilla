@@ -112,76 +112,34 @@ fn build_auto_channels(
 
     if let Some(raw_expr) = &pq.expr_raw {
         if let Some(preset) = SpectralExpr::from_str_opt(raw_expr) {
-            return match preset {
-                SpectralExpr::Db => {
-                    let b = pq.bidx.first().copied().unwrap_or(1);
-                    Ok((
-                        vec![AutoChannel::Spectral1 {
-                            expr: preset,
-                            band_1based: b,
-                            fallback: (-25.0, 0.0),
-                        }],
-                        false,
-                    ))
-                }
-                SpectralExpr::SarRgb => {
-                    let bs = if pq.bidx.len() >= 2 {
-                        [pq.bidx[0], pq.bidx[1]]
-                    } else {
-                        [1, 2]
-                    };
-                    Ok((
-                        vec![
-                            AutoChannel::SarRgb {
-                                bands: bs,
-                                component: 0,
-                                fallback: (-20.0, 0.0),
-                            },
-                            AutoChannel::SarRgb {
-                                bands: bs,
-                                component: 1,
-                                fallback: (-25.0, -5.0),
-                            },
-                            AutoChannel::SarRgb {
-                                bands: bs,
-                                component: 2,
-                                fallback: (0.0, 15.0),
-                            },
-                        ],
-                        true,
-                    ))
-                }
-                SpectralExpr::Evi => {
-                    let bs = if pq.bidx.len() >= 3 {
-                        [pq.bidx[0], pq.bidx[1], pq.bidx[2]]
-                    } else {
-                        [1, 2, 3]
-                    };
-                    Ok((
-                        vec![AutoChannel::Spectral3 {
-                            expr: preset,
-                            bands: bs,
-                            fallback: (-0.2, 0.8),
-                        }],
-                        false,
-                    ))
-                }
-                _ => {
-                    let bs = if pq.bidx.len() >= 2 {
-                        [pq.bidx[0], pq.bidx[1]]
-                    } else {
-                        [1, 2]
-                    };
-                    Ok((
-                        vec![AutoChannel::Spectral2 {
-                            expr: preset,
-                            bands: bs,
-                            fallback: (-1.0, 1.0),
-                        }],
-                        false,
-                    ))
-                }
+            if preset == SpectralExpr::SarRgb {
+                let bs = if pq.bidx.len() >= 2 { [pq.bidx[0], pq.bidx[1]] } else { [1, 2] };
+                return Ok((
+                    vec![
+                        AutoChannel::SarRgb { bands: bs, component: 0, fallback: (-20.0, 0.0) },
+                        AutoChannel::SarRgb { bands: bs, component: 1, fallback: (-25.0, -5.0) },
+                        AutoChannel::SarRgb { bands: bs, component: 2, fallback: (0.0, 15.0) },
+                    ],
+                    true,
+                ));
+            }
+            let fallback = preset.default_rescale();
+            let band = |i: usize| pq.bidx.get(i).copied().unwrap_or((i + 1) as u16);
+            let ch = match preset.required_bands() {
+                1 => AutoChannel::Spectral1 { expr: preset, band_1based: band(0), fallback },
+                2 => AutoChannel::Spectral2 { expr: preset, bands: [band(0), band(1)], fallback },
+                3 => AutoChannel::Spectral3 {
+                    expr: preset,
+                    bands: [band(0), band(1), band(2)],
+                    fallback,
+                },
+                _ => AutoChannel::Spectral4 {
+                    expr: preset,
+                    bands: [band(0), band(1), band(2), band(3)],
+                    fallback,
+                },
             };
+            return Ok((vec![ch], false));
         }
 
         let parts: Vec<&str> = raw_expr

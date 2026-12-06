@@ -56,6 +56,11 @@ pub enum AutoChannel {
         bands: [u16; 3],
         fallback: (f32, f32),
     },
+    Spectral4 {
+        expr: SpectralExpr,
+        bands: [u16; 4],
+        fallback: (f32, f32),
+    },
     SarRgb {
         bands: [u16; 2],
         /// 0 = VV dB, 1 = VH dB, 2 = VV - VH dB
@@ -76,6 +81,7 @@ impl AutoChannel {
             | Self::Spectral1 { fallback, .. }
             | Self::Spectral2 { fallback, .. }
             | Self::Spectral3 { fallback, .. }
+            | Self::Spectral4 { fallback, .. }
             | Self::SarRgb { fallback, .. }
             | Self::Expr { fallback, .. } => *fallback,
         }
@@ -87,6 +93,7 @@ impl AutoChannel {
             Self::Spectral1 { band_1based, .. } => vec![*band_1based],
             Self::Spectral2 { bands, .. } | Self::SarRgb { bands, .. } => bands.to_vec(),
             Self::Spectral3 { bands, .. } => bands.to_vec(),
+            Self::Spectral4 { bands, .. } => bands.to_vec(),
             Self::Expr { prog, .. } => prog.used_bands.clone(),
         }
     }
@@ -103,6 +110,9 @@ impl AutoChannel {
             Self::Spectral2 { expr, bands, .. } => format!("sp2:{expr:?}:{}:{}", bands[0], bands[1]),
             Self::Spectral3 { expr, bands, .. } => {
                 format!("sp3:{expr:?}:{}:{}:{}", bands[0], bands[1], bands[2])
+            }
+            Self::Spectral4 { expr, bands, .. } => {
+                format!("sp4:{expr:?}:{}:{}:{}:{}", bands[0], bands[1], bands[2], bands[3])
             }
             Self::SarRgb { bands, component, .. } => {
                 format!("sarrgb:{}:{}:{component}", bands[0], bands[1])
@@ -285,6 +295,12 @@ fn eval_channel_from_band_vals(ch: &AutoChannel, stack_vals: &[Option<f64>]) -> 
             get(bands[0])? as f32,
             get(bands[1])? as f32,
             get(bands[2])? as f32,
+        )),
+        AutoChannel::Spectral4 { expr, bands, .. } => f64::from(expr.eval4(
+            get(bands[0])? as f32,
+            get(bands[1])? as f32,
+            get(bands[2])? as f32,
+            get(bands[3])? as f32,
         )),
         AutoChannel::SarRgb { bands, component, .. } => {
             let p0 = get(bands[0])? as f32;

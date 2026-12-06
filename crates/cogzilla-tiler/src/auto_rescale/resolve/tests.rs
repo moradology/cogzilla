@@ -563,6 +563,31 @@ fn build_auto_channels_composes_algorithm_over_expression() {
     ));
 }
 
+#[test]
+fn build_auto_channels_handles_4band_bsi_and_preset_default_rescale() {
+    let mut q = default_query();
+    q.expr_raw = Some("bsi".into());
+    q.bidx = vec![11, 4, 8, 2];
+    let (ch, is_three) = build_auto_channels(&q, 12, SampleType::Uint16).unwrap();
+    assert!(!is_three);
+    assert_eq!(ch.len(), 1);
+    assert!(matches!(
+        ch[0],
+        AutoChannel::Spectral4 {
+            expr: SpectralExpr::Bsi,
+            bands: [11, 4, 8, 2],
+            fallback: (-1.0, 1.0),
+        }
+    ));
+
+    for (name, expected) in [("evi2", (-0.2, 0.8)), ("msavi", (-0.2, 0.8)), ("rvi", (0.0, 2.0))] {
+        let mut q = default_query();
+        q.expr_raw = Some(name.into());
+        let (ch, _) = build_auto_channels(&q, 4, SampleType::Float32).unwrap();
+        assert_eq!(ch[0].fallback(), expected, "preset {name} fallback mismatch");
+    }
+}
+
 // -----------------------------------------------------------------------
 // resolve_cog_rescale_core async offline tests
 // -----------------------------------------------------------------------
