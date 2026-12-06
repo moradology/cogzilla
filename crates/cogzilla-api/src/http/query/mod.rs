@@ -101,39 +101,21 @@ pub(super) fn apply_zarr_param(zp: &mut ZarrParams, k: &str, v: &str) {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PmTilesParams {
-    pub(super) terrain_encoding: Option<cogzilla_tiler::deps::pmtiles::TerrainEncoding>,
-    pub(super) encoding_error: Option<String>,
-    pub(super) z: Option<u8>,
-    pub(super) z_error: Option<String>,
-}
-
-impl PmTilesParams {
-    pub(super) fn first_error(&self) -> Option<&str> {
-        self.encoding_error.as_deref().or(self.z_error.as_deref())
-    }
+    pub(super) terrain_encoding: Option<Result<cogzilla_tiler::deps::pmtiles::TerrainEncoding, String>>,
+    pub(super) z: Option<Result<u8, String>>,
 }
 
 pub(super) fn apply_pmtiles_param(pp: &mut PmTilesParams, k: &str, v: &str) {
     match k {
         "terrain_encoding" | "encoding" => {
             let dec = percent_decode(v);
-            if let Some(enc) = cogzilla_tiler::deps::pmtiles::TerrainEncoding::parse(&dec) {
-                pp.terrain_encoding = Some(enc);
-                pp.encoding_error = None;
-            } else {
-                pp.encoding_error = Some(format!(
-                    "unsupported {k} '{dec}' (expected 'terrarium' or 'terrainrgb')"
-                ));
-            }
+            pp.terrain_encoding = Some(cogzilla_tiler::deps::pmtiles::TerrainEncoding::parse(&dec).ok_or_else(|| {
+                format!("unsupported {k} '{dec}' (expected 'terrarium' or 'terrainrgb')")
+            }));
         }
         "z" => {
             let dec = percent_decode(v);
-            if let Some(zv) = parse_u8_like(&dec) {
-                pp.z = Some(zv);
-                pp.z_error = None;
-            } else {
-                pp.z_error = Some(format!("invalid zoom parameter z='{dec}'"));
-            }
+            pp.z = Some(parse_u8_like(&dec).ok_or_else(|| format!("invalid zoom parameter z='{dec}'")));
         }
         _ => {}
     }

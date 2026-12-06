@@ -215,35 +215,24 @@ fn pmtiles_params_invalid_z_is_not_erased_by_subsequent_valid_encoding() {
     };
     assert_eq!(
         pp.terrain_encoding,
-        Some(cogzilla_tiler::deps::pmtiles::TerrainEncoding::Terrarium)
+        Some(Ok(cogzilla_tiler::deps::pmtiles::TerrainEncoding::Terrarium))
     );
-    assert!(pp.encoding_error.is_none());
-    assert_eq!(
-        pp.z_error.as_deref(),
-        Some("invalid zoom parameter z='abc'")
-    );
-    assert_eq!(pp.first_error(), Some("invalid zoom parameter z='abc'"));
+    assert_eq!(pp.z, Some(Err("invalid zoom parameter z='abc'".into())));
 
-    // Reverse order: invalid encoding followed by valid z preserves encoding_error.
     let parsed_rev = parse_pmtiles_request("encoding=bogus&z=2");
     let FamilyParams::PmTiles(pp_rev) = parsed_rev.family else {
         panic!("expected FamilyParams::PmTiles");
     };
-    assert_eq!(pp_rev.z, Some(2));
-    assert!(pp_rev.z_error.is_none());
-    assert!(
-        pp_rev
-            .first_error()
-            .is_some_and(|e| e.contains("unsupported encoding 'bogus'"))
-    );
+    assert_eq!(pp_rev.z, Some(Ok(2)));
+    assert!(matches!(pp_rev.terrain_encoding, Some(Err(e)) if e.contains("unsupported encoding 'bogus'")));
 
     // Subsequent valid z overrides an earlier invalid z without affecting encoding.
     let parsed_fixed = parse_pmtiles_request("z=abc&z=2&encoding=terrarium");
     let FamilyParams::PmTiles(pp_fixed) = parsed_fixed.family else {
         panic!("expected FamilyParams::PmTiles");
     };
-    assert_eq!(pp_fixed.z, Some(2));
-    assert!(pp_fixed.first_error().is_none());
+    assert_eq!(pp_fixed.z, Some(Ok(2)));
+    assert_eq!(pp_fixed.terrain_encoding, pp.terrain_encoding);
 }
 
 #[tokio::test]

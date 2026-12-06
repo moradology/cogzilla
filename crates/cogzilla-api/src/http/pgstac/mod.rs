@@ -130,25 +130,15 @@ async fn pixel_items(
     if let Some(only) = ctx.only {
         return Ok(Arc::clone(only));
     }
-    match q.source {
-        MosaicSource::Registered(rec) => {
-            pg.items_for_pixels(q.geometry, &rec.hash, q.limits, q.names, q.grid, q.lookup).await
-        }
-        MosaicSource::Ephemeral(rec) => {
-            pg.items_for_search_pixels(q.geometry, rec, q.limits, q.names, q.grid, q.lookup).await
-        }
-    }
+    q.fetch(pg).await
 }
 
-pub(super) async fn geometry_items(
-    pg: &PgStac,
-    source: MosaicSource<'_>,
-    geometry: &Value,
-    limits: SearchLimits,
-) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
-    match source {
-        MosaicSource::Registered(rec) => pg.items_for_geometry(geometry, &rec.hash, limits).await,
-        MosaicSource::Ephemeral(rec) => pg.items_for_search_geometry(geometry, rec, limits).await,
+impl PixelItemsQuery<'_> {
+    async fn fetch(&self, pg: &PgStac) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
+        match self.source {
+            MosaicSource::Registered(rec) => pg.items_for_pixels(self.geometry, &rec.hash, self.limits, self.names, self.grid, self.lookup).await,
+            MosaicSource::Ephemeral(rec) => pg.items_for_search_pixels(self.geometry, rec, self.limits, self.names, self.grid, self.lookup).await,
+        }
     }
 }
 

@@ -120,46 +120,41 @@ async fn can_zero_decode_passthrough_checks_format_and_all_disqualifiers() {
         .unwrap();
 
     let empty_pq = parse_query(None);
-    let default_pp = PmTilesParams::default();
 
-    let can_zero_decode_passthrough = |archive: &OpenedPmTiles, scale, ext: Option<&str>, pq: &ParsedQuery, pp: &PmTilesParams| {
-        passthrough_content_type(archive.header.tile_type, scale, ext.or(pq.format_param.as_deref()), pq, pp).is_some()
+    let can_zero_decode_passthrough = |archive: &OpenedPmTiles, scale, ext: Option<&str>, pq: &ParsedQuery, encoding: Option<TerrainEncoding>| {
+        passthrough_content_type(archive.header.tile_type, scale, ext.or(pq.format_param.as_deref()), pq, encoding).is_some()
     };
 
     // Allowed passthrough cases
-    assert!(can_zero_decode_passthrough(&png_arch, None, None, &empty_pq, &default_pp));
-    assert!(can_zero_decode_passthrough(&png_arch, Some(1), Some("png"), &empty_pq, &default_pp));
-    assert!(can_zero_decode_passthrough(&png_arch, None, Some("PNG"), &empty_pq, &default_pp));
+    assert!(can_zero_decode_passthrough(&png_arch, None, None, &empty_pq, None));
+    assert!(can_zero_decode_passthrough(&png_arch, Some(1), Some("png"), &empty_pq, None));
+    assert!(can_zero_decode_passthrough(&png_arch, None, Some("PNG"), &empty_pq, None));
     assert!(can_zero_decode_passthrough(
         &png_arch,
         None,
         None,
         &parse_query(Some("format=png")),
-        &default_pp
+        None
     ));
-    assert!(can_zero_decode_passthrough(&mvt_arch, None, None, &empty_pq, &default_pp));
-    assert!(can_zero_decode_passthrough(&mvt_arch, None, Some("pbf"), &empty_pq, &default_pp));
-    assert!(can_zero_decode_passthrough(&mvt_arch, None, Some("mvt"), &empty_pq, &default_pp));
+    assert!(can_zero_decode_passthrough(&mvt_arch, None, None, &empty_pq, None));
+    assert!(can_zero_decode_passthrough(&mvt_arch, None, Some("pbf"), &empty_pq, None));
+    assert!(can_zero_decode_passthrough(&mvt_arch, None, Some("mvt"), &empty_pq, None));
 
     // Mismatched format
-    assert!(!can_zero_decode_passthrough(&png_arch, None, Some("webp"), &empty_pq, &default_pp));
+    assert!(!can_zero_decode_passthrough(&png_arch, None, Some("webp"), &empty_pq, None));
     assert!(!can_zero_decode_passthrough(
         &png_arch,
         None,
         None,
         &parse_query(Some("format=jpeg")),
-        &default_pp
+        None
     ));
 
     // Scale != 1 disqualifies passthrough
-    assert!(!can_zero_decode_passthrough(&png_arch, Some(2), Some("png"), &empty_pq, &default_pp));
+    assert!(!can_zero_decode_passthrough(&png_arch, Some(2), Some("png"), &empty_pq, None));
 
     // Terrain encoding param disqualifies passthrough
-    let terrain_pp = PmTilesParams {
-        terrain_encoding: Some(TerrainEncoding::Terrarium),
-        ..PmTilesParams::default()
-    };
-    assert!(!can_zero_decode_passthrough(&png_arch, None, Some("png"), &empty_pq, &terrain_pp));
+    assert!(!can_zero_decode_passthrough(&png_arch, None, Some("png"), &empty_pq, Some(TerrainEncoding::Terrarium)));
 
     // Each query-level processing option disqualifies passthrough
     let disqualifying_queries = [
@@ -184,7 +179,7 @@ async fn can_zero_decode_passthrough_checks_format_and_all_disqualifiers() {
     for qs in disqualifying_queries {
         let pq = parse_query(Some(qs));
         assert!(
-            !can_zero_decode_passthrough(&png_arch, None, Some("png"), &pq, &default_pp),
+            !can_zero_decode_passthrough(&png_arch, None, Some("png"), &pq, None),
             "query '{qs}' should disqualify zero-decode passthrough"
         );
     }
@@ -259,8 +254,8 @@ async fn handle_rejects_non_get_query_errors_encoding_error_and_unknown_routes()
     let (status, _, _) = send_req(&engine, Method::GET, "/pmtiles/info?buffer=notanumber", None).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 
-    // Invalid terrain_encoding -> 400 Bad Request
-    let (status, _, body) = send_req(&engine, Method::GET, "/pmtiles/info?terrain_encoding=bogus", None).await;
+    // Encoding errors take precedence even when invalid zoom appears first.
+    let (status, _, body) = send_req(&engine, Method::GET, "/pmtiles/info?z=bad&terrain_encoding=bogus", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(
         std::str::from_utf8(&body).unwrap().contains("terrain_encoding"),
@@ -427,7 +422,7 @@ async fn handle_tile_validation_passthrough_304_and_decoded_paths() {
                 if_none_match: None,
             },
             &bad_pq,
-            &PmTilesParams::default(),
+            None,
         )
         .await
         .unwrap_err();
