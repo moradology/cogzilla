@@ -2067,35 +2067,7 @@ mod tests {
 
     #[test]
     fn parses_rpc_tag_50844_and_gdal_metadata_rpc_domain() {
-        // Build minimal LE TIFF with Tag 50844 (92 f64s) and no GeoTransform
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes());
-        let num_entries = 10u16;
-        let data_off = (8 + 2 + num_entries as usize * 12 + 4) as u32;
-        let rpc_off = data_off;
-        let pixel_off = data_off + 92 * 8;
-        let entries: &[(u16, u16, u32, u32)] = &[
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 64),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 64),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 8),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, pixel_off),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 64),
-            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 64 * 64),
-            (TAG_RPC_COEFFICIENT, TYPE_DOUBLE, 92, rpc_off),
-        ];
-        buf.extend_from_slice(&num_entries.to_le_bytes());
-        for &(tag, typ, cnt, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&typ.to_le_bytes());
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&0u32.to_le_bytes());
+        use crate::fixture::RawTiffBuilder;
         let mut rpc_vals = [0.0f64; 92];
         rpc_vals[2] = 32.0; // LINE_OFF
         rpc_vals[3] = 32.0; // SAMP_OFF
@@ -2111,10 +2083,10 @@ mod tests {
         rpc_vals[32] = 1.0; // LINE_DEN_COEFF[0] = 1
         rpc_vals[52 + 1] = 1.0; // SAMP_NUM_COEFF[1] = +L
         rpc_vals[72] = 1.0; // SAMP_DEN_COEFF[0] = 1
-        for v in rpc_vals {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        buf.extend_from_slice(&vec![1u8; 64 * 64]);
+        let buf = RawTiffBuilder::new(64, 64)
+            .rpc(rpc_vals.to_vec())
+            .pixels_bytes(vec![1u8; 64 * 64])
+            .build();
         let cog = parse_cog(&buf).expect("parse RPC tag 50844 TIFF");
         assert!(cog.is_georeferenced);
         assert!(!cog.has_geo_transform);
@@ -2141,37 +2113,12 @@ mod tests {
             "<Item name=\"LINE_DEN_COEFF\" domain=\"RPC\">1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0</Item>",
             "<Item name=\"SAMP_NUM_COEFF\" domain=\"RPC\">0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0</Item>",
             "<Item name=\"SAMP_DEN_COEFF\" domain=\"RPC\">1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0</Item>",
-            "</GDALMetadata>\0"
+            "</GDALMetadata>"
         );
-        let mut buf2 = Vec::new();
-        buf2.extend_from_slice(b"II");
-        buf2.extend_from_slice(&42u16.to_le_bytes());
-        buf2.extend_from_slice(&8u32.to_le_bytes());
-        let data_off2 = (8 + 2 + 10 * 12 + 4) as u32;
-        let xml_off = data_off2;
-        let pixel_off2 = xml_off + xml.len() as u32;
-        let entries2: &[(u16, u16, u32, u32)] = &[
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 64),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 64),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 8),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-            (TAG_STRIP_OFFSETS, TYPE_LONG, 1, pixel_off2),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-            (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 64),
-            (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 64 * 64),
-            (TAG_GDAL_METADATA, TYPE_ASCII, xml.len() as u32, xml_off),
-        ];
-        buf2.extend_from_slice(&10u16.to_le_bytes());
-        for &(tag, typ, cnt, val) in entries2 {
-            buf2.extend_from_slice(&tag.to_le_bytes());
-            buf2.extend_from_slice(&typ.to_le_bytes());
-            buf2.extend_from_slice(&cnt.to_le_bytes());
-            buf2.extend_from_slice(&val.to_le_bytes());
-        }
-        buf2.extend_from_slice(&0u32.to_le_bytes());
-        buf2.extend_from_slice(xml.as_bytes());
-        buf2.extend_from_slice(&vec![1u8; 64 * 64]);
+        let buf2 = RawTiffBuilder::new(64, 64)
+            .gdal_metadata(xml)
+            .pixels_bytes(vec![1u8; 64 * 64])
+            .build();
         let cog2 = parse_cog(&buf2).expect("parse GDAL_METADATA RPC TIFF");
         assert!(cog2.is_georeferenced);
         assert!(cog2.rpc.is_some());
@@ -2517,84 +2464,20 @@ mod tests {
     }
 
     fn build_minimal_tiff_with_tags(photometric: u16, gdal_nodata: Option<&str>) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes());
-
-        let has_nodata = gdal_nodata.is_some();
-        let has_ycbcr_subsampling = photometric == 6;
-        let spp: u16 = if matches!(photometric, 2 | 6 | 8..=10) {
-            3
-        } else {
-            1
-        };
-        let n_entries: u16 = 12 + u16::from(has_nodata) + u16::from(has_ycbcr_subsampling);
-        let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
-
-        let mut extra = Vec::new();
-        let bps_val = if spp == 1 {
-            8u32
-        } else {
-            let off = (ifd_end + extra.len()) as u32;
-            for _ in 0..spp {
-                extra.extend_from_slice(&8u16.to_le_bytes());
-            }
-            off
-        };
-        let tile_data_off = (ifd_end + extra.len()) as u32;
-        let tile_bytes = 4 * 4 * (spp as usize);
-        extra.extend(std::iter::repeat_n(0u8, tile_bytes));
-
-        let nodata_entry = gdal_nodata.map(|s| {
-            let mut bytes = s.as_bytes().to_vec();
-            bytes.push(0);
-            let count = bytes.len() as u32;
-            let val = if count <= 4 {
-                let mut inline = [0u8; 4];
-                inline[..bytes.len()].copy_from_slice(&bytes);
-                u32::from_le_bytes(inline)
-            } else {
-                let off = (ifd_end + extra.len()) as u32;
-                extra.extend_from_slice(&bytes);
-                off
-            };
-            (TAG_GDAL_NODATA, TYPE_ASCII, count, val)
-        });
-
-        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 4),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 4),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, spp as u32, bps_val),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, photometric as u32),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, spp as u32),
-            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-            (TAG_TILE_WIDTH, TYPE_LONG, 1, 4),
-            (TAG_TILE_LENGTH, TYPE_LONG, 1, 4),
-            (TAG_TILE_OFFSETS, TYPE_LONG, 1, tile_data_off),
-            (TAG_TILE_BYTE_COUNTS, TYPE_LONG, 1, tile_bytes as u32),
-            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 1),
-        ];
-        if has_ycbcr_subsampling {
-            // [1, 1] as two little-endian u16 values packed inline into the 4-byte value field.
-            entries.push((TAG_YCBCR_SUBSAMPLING, TYPE_SHORT, 2, 0x0001_0001));
+        let spp: u16 = if matches!(photometric, 2 | 6 | 8..=10) { 3 } else { 1 };
+        let mut b = crate::fixture::RawTiffBuilder::new(4, 4)
+            .bands(spp)
+            .photometric(photometric)
+            .sample_format(1)
+            .tiled(4, 4)
+            .pixels_bytes(vec![0u8; 4 * 4 * usize::from(spp)]);
+        if photometric == 6 {
+            b = b.extra_tag(TAG_YCBCR_SUBSAMPLING, TYPE_SHORT, 2, [1u16, 1].iter().flat_map(|v| v.to_le_bytes()).collect());
         }
-        if let Some(ne) = nodata_entry {
-            entries.push(ne);
+        if let Some(nd) = gdal_nodata {
+            b = b.nodata(nd);
         }
-        entries.sort_by_key(|e| e.0);
-
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, ty, count, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&ty.to_le_bytes());
-            buf.extend_from_slice(&count.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&extra);
-        buf
+        b.build()
     }
 
     #[test]
@@ -2691,85 +2574,27 @@ mod tests {
     }
 
     fn build_multipage_tiff(pages: &[TestPageSpec]) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes()); // patched to first IFD
-
-        let mut prev_next_ifd_pos: Option<usize> = None;
-
-        for (idx, p) in pages.iter().enumerate() {
-            if buf.len() % 2 == 1 {
-                buf.push(0);
-            }
-            let bytes_per_sample = (p.bps as usize) / 8;
-            let pixel_bytes = (p.width as usize)
-                * (p.height as usize)
-                * (p.spp as usize)
-                * bytes_per_sample;
-            let data_off = buf.len() as u32;
-            buf.extend(std::iter::repeat_n(p.fill_byte, pixel_bytes));
-
-            let bps_val = if p.spp == 1 {
-                p.bps as u32
-            } else {
-                let off = buf.len() as u32;
-                for _ in 0..p.spp {
-                    buf.extend_from_slice(&p.bps.to_le_bytes());
-                }
-                off
-            };
-            let sf_val = if p.spp == 1 {
-                p.sample_format as u32
-            } else {
-                let off = buf.len() as u32;
-                for _ in 0..p.spp {
-                    buf.extend_from_slice(&p.sample_format.to_le_bytes());
-                }
-                off
-            };
-
-            let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-                (TAG_IMAGE_WIDTH, TYPE_LONG, 1, p.width),
-                (TAG_IMAGE_LENGTH, TYPE_LONG, 1, p.height),
-                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, p.spp as u32, bps_val),
-                (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-                (TAG_PHOTOMETRIC, TYPE_SHORT, 1, p.photometric as u32),
-                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, p.spp as u32),
-                (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-                (TAG_TILE_WIDTH, TYPE_LONG, 1, p.width),
-                (TAG_TILE_LENGTH, TYPE_LONG, 1, p.height),
-                (TAG_TILE_OFFSETS, TYPE_LONG, 1, data_off),
-                (TAG_TILE_BYTE_COUNTS, TYPE_LONG, 1, pixel_bytes as u32),
-                (TAG_SAMPLE_FORMAT, TYPE_SHORT, p.spp as u32, sf_val),
-            ];
+        use crate::fixture::RawTiffBuilder;
+        let to_builder = |p: &TestPageSpec| {
+            let n = (p.width as usize) * (p.height as usize) * usize::from(p.spp) * usize::from(p.bps / 8);
+            let mut b = RawTiffBuilder::new(p.width, p.height)
+                .bands(p.spp)
+                .bps(p.bps)
+                .photometric(p.photometric)
+                .sample_format(p.sample_format)
+                .tiled(p.width, p.height)
+                .pixels_bytes(vec![p.fill_byte; n]);
             if let Some(st) = p.subfile_type {
-                entries.push((TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, st));
+                b = b.new_subfile_type(st);
             }
-            entries.sort_by_key(|e| e.0);
-
-            if buf.len() % 2 == 1 {
-                buf.push(0);
-            }
-            let ifd_off = buf.len() as u32;
-            if idx == 0 {
-                buf[4..8].copy_from_slice(&ifd_off.to_le_bytes());
-            } else if let Some(pos) = prev_next_ifd_pos {
-                buf[pos..pos + 4].copy_from_slice(&ifd_off.to_le_bytes());
-            }
-
-            buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-            for (tag, ty, count, val) in entries {
-                buf.extend_from_slice(&tag.to_le_bytes());
-                buf.extend_from_slice(&ty.to_le_bytes());
-                buf.extend_from_slice(&count.to_le_bytes());
-                buf.extend_from_slice(&val.to_le_bytes());
-            }
-            prev_next_ifd_pos = Some(buf.len());
-            buf.extend_from_slice(&0u32.to_le_bytes());
+            b
+        };
+        let mut iter = pages.iter().map(to_builder);
+        let mut root = iter.next().expect("at least one page");
+        for p in iter {
+            root = root.page(p);
         }
-
-        buf
+        root.build()
     }
 
     fn u8_page(width: u32, height: u32, subfile_type: Option<u32>, fill_byte: u8) -> TestPageSpec {
@@ -2925,56 +2750,18 @@ mod tests {
         predictor: u16,
         subfile_type: Option<u32>,
     ) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes()); // patched to IFD offset
-
-        let tile_off = buf.len() as u32;
-        buf.extend_from_slice(&[0u8; 64]);
-
-        let scale_off = buf.len() as u32;
-        for v in [1.0f64, 1.0, 0.0] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        let tie_off = buf.len() as u32;
-        for v in [0.0f64, 0.0, 0.0, 0.0, 16.0, 0.0] {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-
-        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 16),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 16),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, u32::from(bps)),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 8), // Deflate
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-            (TAG_PREDICTOR, TYPE_SHORT, 1, u32::from(predictor)),
-            (TAG_TILE_WIDTH, TYPE_LONG, 1, 16),
-            (TAG_TILE_LENGTH, TYPE_LONG, 1, 16),
-            (TAG_TILE_OFFSETS, TYPE_LONG, 1, tile_off),
-            (TAG_TILE_BYTE_COUNTS, TYPE_LONG, 1, 64),
-            (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, u32::from(sample_format)),
-            (TAG_MODEL_PIXEL_SCALE, TYPE_DOUBLE, 3, scale_off),
-            (TAG_MODEL_TIEPOINT, TYPE_DOUBLE, 6, tie_off),
-        ];
+        let mut b = crate::fixture::RawTiffBuilder::new(16, 16)
+            .bps(bps)
+            .compression(8) // Deflate
+            .predictor(predictor)
+            .sample_format(sample_format)
+            .tiled(16, 16)
+            .scale_tiepoint([1.0, 1.0, 0.0], vec![0.0, 0.0, 0.0, 0.0, 16.0, 0.0])
+            .pixels_bytes(vec![0u8; 64]);
         if let Some(st) = subfile_type {
-            entries.push((TAG_NEW_SUBFILE_TYPE, TYPE_LONG, 1, st));
+            b = b.new_subfile_type(st);
         }
-        entries.sort_by_key(|e| e.0);
-
-        let ifd_off = buf.len() as u32;
-        buf[4..8].copy_from_slice(&ifd_off.to_le_bytes());
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, ty, cnt, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&ty.to_le_bytes());
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf
+        b.build()
     }
 
     #[test]
@@ -3136,29 +2923,10 @@ mod tests {
 
         // Unsupported compression codes -> UnsupportedCompression(code)
         for bad_comp in [6u16, 32771, 999] {
-            let mut buf = Vec::new();
-            buf.extend_from_slice(b"II");
-            buf.extend_from_slice(&42u16.to_le_bytes());
-            buf.extend_from_slice(&8u32.to_le_bytes());
-            let entries: &[(u16, u16, u32, u32)] = &[
-                (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 4),
-                (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 4),
-                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 1, 8),
-                (TAG_COMPRESSION, TYPE_SHORT, 1, u32::from(bad_comp)),
-                (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 1),
-                (TAG_STRIP_OFFSETS, TYPE_LONG, 1, 200),
-                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 1),
-                (TAG_ROWS_PER_STRIP, TYPE_LONG, 1, 4),
-                (TAG_STRIP_BYTE_COUNTS, TYPE_LONG, 1, 16),
-            ];
-            buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-            for &(tag, typ, cnt, val) in entries {
-                buf.extend_from_slice(&tag.to_le_bytes());
-                buf.extend_from_slice(&typ.to_le_bytes());
-                buf.extend_from_slice(&cnt.to_le_bytes());
-                buf.extend_from_slice(&val.to_le_bytes());
-            }
-            buf.extend_from_slice(&0u32.to_le_bytes());
+            let buf = crate::fixture::RawTiffBuilder::new(4, 4)
+                .compression(bad_comp)
+                .pixels_bytes(vec![0u8; 16])
+                .build();
             let err = parse_cog(&buf).unwrap_err();
             assert!(
                 matches!(err, TiffError::UnsupportedCompression(c) if c == bad_comp),
@@ -3286,55 +3054,22 @@ mod tests {
             subsampling: Option<[u16; 2]>,
             pixels: &[u8],
         ) -> Vec<u8> {
-            let mut buf = Vec::new();
-            buf.extend_from_slice(b"II");
-            buf.extend_from_slice(&42u16.to_le_bytes());
-            buf.extend_from_slice(&8u32.to_le_bytes());
-
-            let n_entries: u16 = 12 + u16::from(subsampling.is_some());
-            let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
-            let mut extra = Vec::new();
-            let bps_off = (ifd_end + extra.len()) as u32;
-            extra.extend_from_slice(&8u16.to_le_bytes());
-            extra.extend_from_slice(&8u16.to_le_bytes());
-            extra.extend_from_slice(&8u16.to_le_bytes());
-            let tile_off = (ifd_end + extra.len()) as u32;
-            extra.extend_from_slice(pixels);
-
-            let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-                (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2),
-                (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
-                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 3, bps_off),
-                (TAG_COMPRESSION, TYPE_SHORT, 1, compression as u32),
-                (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 6), // YCbCr
-                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 3),
-                (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-                (TAG_TILE_WIDTH, TYPE_LONG, 1, 2),
-                (TAG_TILE_LENGTH, TYPE_LONG, 1, 1),
-                (TAG_TILE_OFFSETS, TYPE_LONG, 1, tile_off),
-                (TAG_TILE_BYTE_COUNTS, TYPE_LONG, 1, pixels.len() as u32),
-                (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 1),
-            ];
-            if let Some([h, v]) = subsampling {
-                let packed = u32::from_le_bytes([
-                    h as u8,
-                    (h >> 8) as u8,
-                    v as u8,
-                    (v >> 8) as u8,
-                ]);
-                entries.push((TAG_YCBCR_SUBSAMPLING, TYPE_SHORT, 2, packed));
+            let mut b = crate::fixture::RawTiffBuilder::new(2, 1)
+                .bands(3)
+                .compression(compression)
+                .photometric(6)
+                .sample_format(1)
+                .tiled(2, 1)
+                .pixels_bytes(pixels.to_vec());
+            if let Some(sub) = subsampling {
+                b = b.extra_tag(
+                    TAG_YCBCR_SUBSAMPLING,
+                    TYPE_SHORT,
+                    2,
+                    sub.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                );
             }
-            entries.sort_by_key(|e| e.0);
-            buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-            for (tag, typ, cnt, val) in entries {
-                buf.extend_from_slice(&tag.to_le_bytes());
-                buf.extend_from_slice(&typ.to_le_bytes());
-                buf.extend_from_slice(&cnt.to_le_bytes());
-                buf.extend_from_slice(&val.to_le_bytes());
-            }
-            buf.extend_from_slice(&0u32.to_le_bytes());
-            buf.extend_from_slice(&extra);
-            buf
+            b.build()
         }
 
         // 1. 1x1 uncompressed YCbCr:
@@ -3402,71 +3137,23 @@ mod tests {
             coeffs: Option<[(u32, u32); 3]>,
             rbw: Option<[(u32, u32); 6]>,
         ) -> Vec<u8> {
-            let mut buf = Vec::new();
-            buf.extend_from_slice(b"II");
-            buf.extend_from_slice(&42u16.to_le_bytes());
-            buf.extend_from_slice(&8u32.to_le_bytes());
-
-            let n_entries: u16 =
-                13 + u16::from(coeffs.is_some()) + u16::from(rbw.is_some());
-            let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
-            let mut extra = Vec::new();
-            let bps_off = (ifd_end + extra.len()) as u32;
-            for _ in 0..3 {
-                extra.extend_from_slice(&8u16.to_le_bytes());
+            let rat_bytes = |pairs: &[(u32, u32)]| -> Vec<u8> {
+                pairs.iter().flat_map(|&(n, d)| [n.to_le_bytes(), d.to_le_bytes()]).flatten().collect()
+            };
+            let mut b = crate::fixture::RawTiffBuilder::new(2, 1)
+                .bands(3)
+                .photometric(6)
+                .sample_format(1)
+                .tiled(2, 1)
+                .pixels_bytes(pixels.to_vec())
+                .extra_tag(TAG_YCBCR_SUBSAMPLING, TYPE_SHORT, 2, [1u16, 1].iter().flat_map(|v| v.to_le_bytes()).collect());
+            if let Some(c) = coeffs {
+                b = b.extra_tag(TAG_YCBCR_COEFFICIENTS, TYPE_RATIONAL, 3, rat_bytes(&c));
             }
-            let tile_off = (ifd_end + extra.len()) as u32;
-            extra.extend_from_slice(pixels);
-
-            let coeffs_off = coeffs.map(|c| {
-                let off = (ifd_end + extra.len()) as u32;
-                for (num, den) in c {
-                    extra.extend_from_slice(&num.to_le_bytes());
-                    extra.extend_from_slice(&den.to_le_bytes());
-                }
-                off
-            });
-            let rbw_off = rbw.map(|r| {
-                let off = (ifd_end + extra.len()) as u32;
-                for (num, den) in r {
-                    extra.extend_from_slice(&num.to_le_bytes());
-                    extra.extend_from_slice(&den.to_le_bytes());
-                }
-                off
-            });
-
-            let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-                (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 2),
-                (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 1),
-                (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 3, bps_off),
-                (TAG_COMPRESSION, TYPE_SHORT, 1, 1),
-                (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 6),
-                (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 3),
-                (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-                (TAG_TILE_WIDTH, TYPE_LONG, 1, 2),
-                (TAG_TILE_LENGTH, TYPE_LONG, 1, 1),
-                (TAG_TILE_OFFSETS, TYPE_LONG, 1, tile_off),
-                (TAG_TILE_BYTE_COUNTS, TYPE_LONG, 1, pixels.len() as u32),
-                (TAG_SAMPLE_FORMAT, TYPE_SHORT, 1, 1),
-                (TAG_YCBCR_SUBSAMPLING, TYPE_SHORT, 2, 0x0001_0001),
-            ];
-            if let Some(off) = coeffs_off {
-                entries.push((TAG_YCBCR_COEFFICIENTS, TYPE_RATIONAL, 3, off));
+            if let Some(r) = rbw {
+                b = b.extra_tag(TAG_REFERENCE_BLACK_WHITE, TYPE_RATIONAL, 6, rat_bytes(&r));
             }
-            if let Some(off) = rbw_off {
-                entries.push((TAG_REFERENCE_BLACK_WHITE, TYPE_RATIONAL, 6, off));
-            }
-            entries.sort_by_key(|e| e.0);
-            buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-            for (tag, typ, cnt, val) in entries {
-                buf.extend_from_slice(&tag.to_le_bytes());
-                buf.extend_from_slice(&typ.to_le_bytes());
-                buf.extend_from_slice(&cnt.to_le_bytes());
-                buf.extend_from_slice(&val.to_le_bytes());
-            }
-            buf.extend_from_slice(&0u32.to_le_bytes());
-            buf.extend_from_slice(&extra);
-            buf
+            b.build()
         }
 
         // Studio-swing ReferenceBlackWhite = [16, 235, 128, 240, 128, 240]:
@@ -3511,50 +3198,16 @@ mod tests {
 
     #[test]
     fn abbreviated_jpeg_tables_retained_bytes_match_metadata_budget_accounting_1698() {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"II");
-        buf.extend_from_slice(&42u16.to_le_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes());
-
         let fake_tables = vec![0xABu8; 4096];
-        let n_entries: u16 = 13;
-        let ifd_end = 8 + 2 + (n_entries as usize) * 12 + 4;
-        let mut extra = Vec::new();
-
-        let bps_off = (ifd_end + extra.len()) as u32;
-        for _ in 0..4 {
-            extra.extend_from_slice(&8u16.to_le_bytes());
-        }
-        let tables_off = (ifd_end + extra.len()) as u32;
-        extra.extend_from_slice(&fake_tables);
-        let tile_off = (ifd_end + extra.len()) as u32;
-        extra.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xD9]);
-
-        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
-            (TAG_IMAGE_WIDTH, TYPE_LONG, 1, 16),
-            (TAG_IMAGE_LENGTH, TYPE_LONG, 1, 16),
-            (TAG_BITS_PER_SAMPLE, TYPE_SHORT, 4, bps_off),
-            (TAG_COMPRESSION, TYPE_SHORT, 1, 7), // JPEG
-            (TAG_PHOTOMETRIC, TYPE_SHORT, 1, 2), // RGB
-            (TAG_SAMPLES_PER_PIXEL, TYPE_SHORT, 1, 4),
-            (TAG_PLANAR_CONFIG, TYPE_SHORT, 1, 1),
-            (TAG_TILE_WIDTH, TYPE_LONG, 1, 16),
-            (TAG_TILE_LENGTH, TYPE_LONG, 1, 16),
-            (TAG_TILE_OFFSETS, TYPE_LONG, 1, tile_off),
-            (TAG_TILE_BYTE_COUNTS, TYPE_LONG, 1, 4),
-            (TAG_EXTRA_SAMPLES, TYPE_SHORT, 1, 2),
-            (TAG_JPEG_TABLES, TYPE_UNDEFINED, fake_tables.len() as u32, tables_off),
-        ];
-        entries.sort_by_key(|e| e.0);
-        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        for (tag, typ, cnt, val) in entries {
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&typ.to_le_bytes());
-            buf.extend_from_slice(&cnt.to_le_bytes());
-            buf.extend_from_slice(&val.to_le_bytes());
-        }
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&extra);
+        let buf = crate::fixture::RawTiffBuilder::new(16, 16)
+            .bands(4)
+            .compression(7) // JPEG
+            .photometric(2) // RGB
+            .extra_samples(2)
+            .tiled(16, 16)
+            .extra_tag(TAG_JPEG_TABLES, TYPE_UNDEFINED, fake_tables.len() as u32, fake_tables.clone())
+            .pixels_bytes(vec![0xFF, 0xD8, 0xFF, 0xD9])
+            .build();
 
         let idx = parse_cog(&buf).expect("parse abbreviated JPEG TIFF");
         let ifd = idx.full_res();

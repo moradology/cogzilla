@@ -674,6 +674,7 @@ pub struct RawTiffBuilder {
     ifd_at_tail: Option<usize>,
     blocks: Vec<Vec<u8>>,
     repeat_block_count: Option<usize>,
+    extra_tags: Vec<(u16, u16, u32, Vec<u8>)>,
 }
 
 impl RawTiffBuilder {
@@ -704,6 +705,7 @@ impl RawTiffBuilder {
             ifd_at_tail: None,
             blocks: Vec::new(),
             repeat_block_count: None,
+            extra_tags: Vec::new(),
         }
     }
 
@@ -737,6 +739,19 @@ impl RawTiffBuilder {
     }
     #[must_use] pub fn ifd_at_tail(mut self, min_pad: usize) -> Self { self.ifd_at_tail = Some(min_pad); self }
     #[must_use] pub fn rpc(mut self, coeffs: Vec<f64>) -> Self { self.rpc = Some(coeffs); self }
+    /// Append an arbitrary raw TIFF tag `(tag_id, tiff_type, count, raw_le_bytes)`.
+    #[must_use]
+    pub fn extra_tag(mut self, tag: u16, ty: u16, count: u32, raw: Vec<u8>) -> Self {
+        self.extra_tags.push((tag, ty, count, raw));
+        self
+    }
+    /// Set `ModelPixelScale` and `ModelTiepoint` directly without emitting `GeoKeyDirectory`.
+    #[must_use]
+    pub fn scale_tiepoint(mut self, scale: [f64; 3], tiepoints: Vec<f64>) -> Self {
+        self.scale = Some(scale);
+        self.tiepoints = tiepoints;
+        self
+    }
 
     #[must_use]
     pub fn geo_4326(self, origin_lon: f64, origin_lat: f64, pixel_deg: f64) -> Self {
@@ -872,6 +887,7 @@ impl RawTiffBuilder {
         if let Some(rpc) = self.rpc {
             tags.push((50844, 12, rpc.len() as u32, f64_vec(&rpc)));
         }
+        tags.extend(self.extra_tags);
 
         assert!(!self.blocks.is_empty(), "RawTiffBuilder requires at least one pixel block");
         let nblocks = self.repeat_block_count.unwrap_or(self.blocks.len()) as u32;
