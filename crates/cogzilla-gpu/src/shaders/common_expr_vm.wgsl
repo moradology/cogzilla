@@ -91,13 +91,28 @@ fn eval_bitand_f32(a: f32, b: f32) -> f32 {
     }
 }
 
-// IEEE-754 signed-zero handling; Metal's atan2 ignores single-zero signs.
+// IEEE-754 signed-zero and infinity handling; Metal's atan2 ignores single-zero signs
+// and returns NaN for infinite pairs such as atan2(+inf, -inf) (#2299).
 fn eval_arctan2_f32(a: f32, b: f32) -> f32 {
     if (is_nan_f32(a) || is_nan_f32(b)) {
         return nan_f32();
+    }
+    let neg_a = (bitcast<u32>(a) & 0x80000000u) != 0u;
+    let neg_b = (bitcast<u32>(b) & 0x80000000u) != 0u;
+    let inf_a = !is_finite_f32(a);
+    let inf_b = !is_finite_f32(b);
+    if (inf_a && inf_b) {
+        let mag = select(0.7853981633974483, 2.356194490192345, neg_b);
+        return select(mag, -mag, neg_a);
+    } else if (inf_a) {
+        return select(1.5707963267948966, -1.5707963267948966, neg_a);
+    } else if (inf_b) {
+        if (neg_b) {
+            return select(3.14159265358979323846, -3.14159265358979323846, neg_a);
+        } else {
+            return select(0.0, -0.0, neg_a);
+        }
     } else if (a == 0.0) {
-        let neg_a = (bitcast<u32>(a) & 0x80000000u) != 0u;
-        let neg_b = (bitcast<u32>(b) & 0x80000000u) != 0u;
         if (neg_b) {
             return select(3.14159265358979323846, -3.14159265358979323846, neg_a);
         } else {

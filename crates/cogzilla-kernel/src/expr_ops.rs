@@ -54,6 +54,16 @@ macro_rules! with_pilot_expr_ops {
                     [-0.0, -1.0] => -core::f64::consts::PI, -core::f32::consts::PI;
                     [1.0, -0.0] => core::f64::consts::FRAC_PI_2, core::f32::consts::FRAC_PI_2;
                     [-1.0, -0.0] => -core::f64::consts::FRAC_PI_2, -core::f32::consts::FRAC_PI_2;
+                    [f64::INFINITY, f64::INFINITY] => core::f64::consts::FRAC_PI_4, core::f32::consts::FRAC_PI_4;
+                    [f64::INFINITY, f64::NEG_INFINITY] => 2.356_194_490_192_345, 2.356_194_5;
+                    [f64::NEG_INFINITY, f64::NEG_INFINITY] => -2.356_194_490_192_345, -2.356_194_5;
+                    [f64::NEG_INFINITY, f64::INFINITY] => -core::f64::consts::FRAC_PI_4, -core::f32::consts::FRAC_PI_4;
+                    [f64::INFINITY, 1.0] => core::f64::consts::FRAC_PI_2, core::f32::consts::FRAC_PI_2;
+                    [f64::NEG_INFINITY, 1.0] => -core::f64::consts::FRAC_PI_2, -core::f32::consts::FRAC_PI_2;
+                    [1.0, f64::INFINITY] => 0.0, 0.0;
+                    [-1.0, f64::INFINITY] => -0.0, -0.0;
+                    [1.0, f64::NEG_INFINITY] => core::f64::consts::PI, core::f32::consts::PI;
+                    [-1.0, f64::NEG_INFINITY] => -core::f64::consts::PI, -core::f32::consts::PI;
                     [f64::NAN, 1.0] => f64::NAN, f32::NAN;
                 ];
         }
