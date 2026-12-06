@@ -161,7 +161,7 @@ where
         }
         (_, ["points"]) => return crate::http::ogc::method_not_allowed_resp("POST"),
         (Method::POST, ["profile"]) => {
-            return finish_engine_resp(caches, handle_post_profile(engine, &q, raw_query, post_body.unwrap_or_default()).await);
+            return finish_engine_resp(caches, handle_post_profile(engine, &q, post_body.unwrap_or_default()).await);
         }
         (_, ["profile"]) => return crate::http::ogc::method_not_allowed_resp("POST"),
         (Method::POST, ["feature"]) => {

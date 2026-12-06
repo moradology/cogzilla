@@ -299,3 +299,17 @@ async fn render_zarr_raw_f32_and_handlers_work_end_to_end_on_local_store() {
     let cnt_doc: serde_json::Value = serde_json::from_slice(&cnt_bytes).unwrap();
     assert_eq!(cnt_doc["type"], "FeatureCollection");
 }
+
+#[tokio::test]
+async fn preview_builds_one_render_spec_with_auto_rescale() {
+    use super::super::query::RENDER_SPEC_BUILDS;
+
+    let tmp = make_temp_dir("preview_single_spec");
+    let url = write_geo_zarr_v3(&tmp.0, &std::array::from_fn(|i| i as f32));
+    let q = parse_zarr_q(&format!("url={url}&variable=band&rescale=auto"));
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let before = RENDER_SPEC_BUILDS.get();
+    let response = handle_preview(&engine, &q, Some((4, 4)), Some("png"), "", None).await.unwrap();
+    assert_eq!(response.status(), hyper::StatusCode::OK);
+    assert_eq!(RENDER_SPEC_BUILDS.get() - before, 1);
+}

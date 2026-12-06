@@ -501,12 +501,6 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
         ByteStoreZarrAdapter::Local {
             fs, single_file, ..
         } => {
-            if single_file.is_none()
-                && !has_local_zarr_root_meta(fs.root())
-                && cogzilla_zarr::icechunk::looks_like_icechunk(&adapter, ice_ref).await
-            {
-                return Box::pin(open_icechunk_store(store, caches, url, adapter, ice_ref)).await;
-            }
             let matched_root = match single_file {
                 Some(file_path) => Some(ZarrRootRevision::Local {
                     validator: Arc::from(local_file_validator(file_path)),
@@ -516,8 +510,12 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         Some((Arc::clone(&entry.hierarchy), entry.revision.root()?.clone()))
                     });
                     cached_check.and_then(|(cached_h, expected)| {
+                        let validator = local_store_validator(fs.root(), &cached_h);
+                        if validator == "fs:none" {
+                            return None;
+                        }
                         let cur = ZarrRootRevision::Local {
-                            validator: Arc::from(local_store_validator(fs.root(), &cached_h)),
+                            validator: Arc::from(validator),
                         };
                         (cur == expected).then_some(cur)
                     })
@@ -563,6 +561,12 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     }
                     None => {}
                 }
+            }
+            if single_file.is_none()
+                && !has_local_zarr_root_meta(fs.root())
+                && cogzilla_zarr::icechunk::looks_like_icechunk(&adapter, ice_ref).await
+            {
+                return Box::pin(open_icechunk_store(store, caches, url, adapter, ice_ref)).await;
             }
             let start_epoch = caches.hierarchies.clear_epoch();
             let (out_store, hierarchy, virtual_store, parquet_revalidator, base_root) =

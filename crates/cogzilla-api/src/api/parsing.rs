@@ -672,6 +672,15 @@ pub fn parse_profile_params(
     parsed_resample: ResampleMode,
     resample_explicit: bool,
 ) -> Result<cogzilla_tiler::profile::ProfileParams, TilerError> {
+    let pairs = raw_query.split('&').map(|pair| pair.split_once('=').unwrap_or((pair, "")));
+    profile_params_from_pairs(pairs, parsed_resample, resample_explicit)
+}
+
+pub(crate) fn profile_params_from_pairs<'a>(
+    pairs: impl Iterator<Item = (&'a str, &'a str)>,
+    parsed_resample: ResampleMode,
+    resample_explicit: bool,
+) -> Result<cogzilla_tiler::profile::ProfileParams, TilerError> {
     use cogzilla_tiler::profile::{
         DEFAULT_PROFILE_SAMPLES, MAX_PROFILE_SAMPLES_PARAM, MIN_PROFILE_SAMPLES, ProfileParams,
         ProfileSampling,
@@ -681,11 +690,10 @@ pub fn parse_profile_params(
     let mut step_m: Option<f64> = None;
     let mut mode_native = false;
 
-    for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
-        let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
-        let k = cogzilla_tiler::deps::raster::text::percent_decode_lossy(k_raw, true);
+    for (k_raw, v_raw) in pairs {
+        let k = query_key(k_raw);
         let v = cogzilla_tiler::deps::raster::text::percent_decode_lossy(v_raw, true);
-        match k.as_str() {
+        match k.as_ref() {
             "samples" => {
                 let n: usize = v.trim().parse().map_err(|_| {
                     TilerError::BadRequest(format!(

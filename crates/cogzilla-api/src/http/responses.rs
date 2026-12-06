@@ -181,7 +181,7 @@ pub(super) fn finish_mosaic_response(
     resp
 }
 
-pub(super) fn json_full_ok(val: &serde_json::Value, content_type: &'static str) -> Response<Full<Bytes>> {
+pub(super) fn json_full_ok(val: &impl serde::Serialize, content_type: &'static str) -> Response<Full<Bytes>> {
     let body = serde_json::to_vec(val).unwrap_or_default();
     let mut resp = plain_full_resp(StatusCode::OK, Bytes::from(body), content_type);
     super::html::append_vary_accept(resp.headers_mut());

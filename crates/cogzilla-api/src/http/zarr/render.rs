@@ -12,7 +12,7 @@ use cogzilla_tiler::deps::kernel::ColormapName;
 #[cfg(test)]
 use cogzilla_tiler::deps::raster::ComplexMode;
 use cogzilla_tiler::zarr::{
-    ZarrBandSelection, ZarrRenderSpec, compile_zarr_pointwise_expressions,
+    ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, compile_zarr_pointwise_expressions,
     compute_contour_grid_dims, eval_scalar_plane_expr_f64, parse_lon_lat_pair,
     resolve_zarr_bbox_request, resolve_zarr_contours_bounds,
 };
@@ -39,8 +39,8 @@ pub(super) async fn resolve_zarr_auto_rescale(
     engine: &TileEngine,
     reader: &ServerZarrReader,
     q: &ZarrQuery,
-) -> Result<(ZarrQuery, Option<String>), ZarrError> {
-    let mut q_res = q.clone();
+) -> Result<(ZarrRenderOpts, Option<String>), ZarrError> {
+    let mut rescale = q.rescale;
     let sel_var = reader.asset.selected_variable();
     let auto_etag = match &reader.selection {
         ZarrBandSelection::Single(_) => {
@@ -49,7 +49,7 @@ pub(super) async fn resolve_zarr_auto_rescale(
                 &reader.asset.store,
                 &reader.hierarchy,
                 &sel_var,
-                &mut q_res.rescale,
+                &mut rescale,
                 &crate::stats::auto_rescale::ZarrRescaleRequest {
                     group_path: q.zp.group.as_deref(),
                     variable: q.zp.variable.as_deref(),
@@ -74,7 +74,9 @@ pub(super) async fn resolve_zarr_auto_rescale(
             None
         }
     };
-    Ok((q_res, auto_etag))
+    let mut opts = q.to_render_opts();
+    opts.rescale = rescale.and_then(|r| r.as_numeric());
+    Ok((opts, auto_etag))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -164,21 +166,21 @@ pub(super) async fn render_zarr_via_reader(
     reader: &ServerZarrReader,
     grid: &ZarrRenderGrid<'_>,
     poly_mask: Option<&crate::stats::PolygonMask>,
-    q: &ZarrQuery,
+    opts: &ZarrRenderOpts,
+    spec: ZarrRenderSpec,
     fmt: OutputFormat,
     content_type: &'static str,
 ) -> Result<Bytes, EngineError> {
     let ZarrRenderGrid { dst_crs, dst_bounds, dst_epsg, out_w, out_h } = *grid;
-    let (opts, spec) = (q.to_render_opts(), zarr_render_spec_from_query(q)?);
     if fmt == OutputFormat::RawF32 && content_type == "application/octet-stream" {
-        return Ok(reader.render_raw_f32(dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, &opts, spec).await?);
+        return Ok(reader.render_raw_f32(dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, opts, spec).await?);
     }
-    let out = if poly_mask.is_none() && let Some(plan) = try_zarr_plan(reader, &opts, &spec, fmt, dst_epsg) {
+    let out = if poly_mask.is_none() && let Some(plan) = try_zarr_plan(reader, opts, &spec, fmt, dst_epsg) {
         let geobox = GeoBox::from_bbox(dst_bounds, dst_crs.clone(), out_w, out_h)
             .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
         reader.render(&geobox, &plan).await?
     } else {
-        reader.render_rect(dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, &opts, &spec, fmt, content_type).await?
+        reader.render_rect(dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, opts, &spec, fmt, content_type).await?
     };
     debug_assert_ne!(out.path, RenderPath::Generic);
     Ok(out.bytes)
@@ -237,7 +239,7 @@ pub(super) async fn handle_tile(
     let tile_size = resolve_zarr_tile_size(q, tms_id, matrix.tile_width, scale_opt)?;
 
     q.validate_single_band_bidx()?;
-    let _spec = zarr_render_spec_from_query(q)?;
+    let render_spec = zarr_render_spec_from_query(q)?;
     let vector_fmt = ext_opt.and_then(cogzilla_tiler::vector::VectorTileFormat::from_ext);
     let raster_fmt = if vector_fmt.is_none() {
         Some(parse_output_format(ext_opt, q)?)
@@ -302,7 +304,6 @@ pub(super) async fn handle_tile(
         let rendered = engine
             .tile_cache
             .get_or_render_with_policy(cache_key, cache_policy, || async {
-                let render_spec = zarr_render_spec_from_query(q)?;
                 let (plane, render_spec, _) = reader
                     .render_scalar_plane(
                         &dst_crs,
@@ -333,20 +334,18 @@ pub(super) async fn handle_tile(
     let rendered = engine
         .tile_cache
         .get_or_render_with_etag_policy(cache_key, cache_policy, || async {
-            let (q_res, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
-            let opts = q_res.to_render_opts();
-            let spec = zarr_render_spec_from_query(&q_res)?;
+            let (opts, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
             let bytes = if fmt == OutputFormat::RawF32 && content_type == "application/octet-stream" {
-                reader.render_raw_f32(&dst_crs, tile_bounds, tms.epsg, out_dim, out_dim, None, &opts, spec).await?
+                reader.render_raw_f32(&dst_crs, tile_bounds, tms.epsg, out_dim, out_dim, None, &opts, render_spec).await?
             } else {
-                let out = if tile_size != 256 && let Some(plan) = try_zarr_plan(&reader, &opts, &spec, fmt, tms.epsg) {
+                let out = if tile_size != 256 && let Some(plan) = try_zarr_plan(&reader, &opts, &render_spec, fmt, tms.epsg) {
                     let geobox = GeoBox::from_bbox(tile_bounds, dst_crs.clone(), out_dim, out_dim)
                         .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
                     reader.render(&geobox, &plan).await?
                 } else {
                     reader.render_tile_raster(
                         tms_id, tms.epsg, TileCoord { z, x, y }, &dst_crs, tile_bounds,
-                        tile_size, out_dim, q_res.common.buffer, &opts, &spec, fmt, content_type,
+                        tile_size, out_dim, q.common.buffer, &opts, &render_spec, fmt, content_type,
                     ).await?
                 };
                 debug_assert_ne!(out.path, RenderPath::Generic);
@@ -476,7 +475,7 @@ pub(super) async fn handle_point(
             q.common.expr_raw.as_deref(),
         )
         .await?;
-    Ok(json_ok(&serde_json::json!(pt), "application/json"))
+    Ok(json_ok(&pt, "application/json"))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -496,16 +495,16 @@ async fn handle_rect_common(
 ) -> Result<Response<Full<Bytes>>, EngineError> {
     let RectReqMeta { ext, raw_query, if_none_match, etag_prefix } = *meta;
     q.validate_single_band_bidx()?;
-    let _spec = zarr_render_spec_from_query(q)?;
+    let render_spec = zarr_render_spec_from_query(q)?;
     let (fmt, content_type) = parse_output_format(ext, q)?;
     let reader = open_zarr_reader(engine, q, true, false).await?;
-    let (q_res, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
+    let (opts, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
     let (dst_crs, dst_epsg, dst_bounds, (out_w, out_h)) = match target {
         Some((crs, epsg, bounds)) => {
             let wh = dims.unwrap_or_else(|| {
-                let (dw, dh) = if let Some(ms) = q_res.max_size().filter(|&m| m > 0) {
+                let (dw, dh) = if let Some(ms) = q.max_size().filter(|&m| m > 0) {
                     crate::http::band_request::aspect_preserving_dims(bounds, ms)
-                } else if q_res.common.width.is_some() || q_res.common.height.is_some() {
+                } else if q.common.width.is_some() || q.common.height.is_some() {
                     crate::http::band_request::aspect_preserving_dims(bounds, 256)
                 } else {
                     (256, 256)
@@ -513,8 +512,8 @@ async fn handle_rect_common(
                 cogzilla_tiler::plan::dims::resolve_query_dims(
                     dw,
                     dh,
-                    q_res.common.width,
-                    q_res.common.height,
+                    q.common.width,
+                    q.common.height,
                 )
             });
             (crs, epsg, bounds, wh)
@@ -525,7 +524,7 @@ async fn handle_rect_common(
                 info.width,
                 info.height,
                 dims,
-                q_res.max_size(),
+                q.max_size(),
             );
             let wh = if dims.is_some() {
                 base
@@ -533,8 +532,8 @@ async fn handle_rect_common(
                 cogzilla_tiler::plan::dims::resolve_query_dims(
                     base.0,
                     base.1,
-                    q_res.common.width,
-                    q_res.common.height,
+                    q.common.width,
+                    q.common.height,
                 )
             };
             let crs = &reader.asset.geo.crs;
@@ -559,7 +558,7 @@ async fn handle_rect_common(
     let body = render_zarr_via_reader(
         &reader,
         &ZarrRenderGrid { dst_crs: &dst_crs, dst_bounds, dst_epsg, out_w, out_h },
-        None, &q_res, fmt, content_type,
+        None, &opts, render_spec, fmt, content_type,
     )
     .await?;
     let mut resp = zarr_binary_ok(body, content_type, None, Some(&etag_key), if_none_match);

@@ -50,6 +50,7 @@ pub(super) struct ZarrParams {
     pub(super) snapshot: Option<String>,
     pub(super) branch: Option<String>,
     pub(super) tag: Option<String>,
+    pub(super) profile_pairs: Vec<(String, String)>,
     pub(super) decode_times: bool,
     pub(super) show_times: bool,
     pub(super) temporal_op: Option<String>,
@@ -65,7 +66,7 @@ impl Default for ZarrParams {
     fn default() -> Self {
         Self {
             variable: None, group: None, snapshot: None, branch: None, tag: None,
-            decode_times: true, show_times: false, temporal_op: None, trend_unit: None,
+            profile_pairs: Vec::new(), decode_times: true, show_times: false, temporal_op: None, trend_unit: None,
             threshold_explicit: None, bidx: Vec::new(), resample: ResampleMode::Nearest,
             coord_crs_raw_epsg: None, dst_crs_raw_epsg: None,
         }
@@ -74,6 +75,7 @@ impl Default for ZarrParams {
 
 pub(super) fn apply_zarr_param(zp: &mut ZarrParams, k: &str, v: &str) {
     match k {
+        "samples" | "step_m" | "mode" => zp.profile_pairs.push((k.to_owned(), v.to_owned())),
         "variable" => zp.variable = Some(percent_decode(v)),
         "group" => zp.group = Some(percent_decode(v)),
         "snapshot" => zp.snapshot = Some(percent_decode(v)),
