@@ -1696,7 +1696,11 @@ fn apply_wkt_parameter(
         .find_child(&["LENGTHUNIT", "UNIT"])
         .and_then(|u| u.arg_f64(1))
         .unwrap_or(default_len_to_m);
-    out.apply_named_parameter(&norm, raw_val, angle_scale, len_scale);
+    let scale = param
+        .find_child(&["SCALEUNIT"])
+        .and_then(|u| u.arg_f64(1))
+        .unwrap_or(1.0);
+    out.apply_named_parameter(&norm, raw_val * scale, angle_scale, len_scale);
 }
 
 #[cfg(test)]
@@ -2436,6 +2440,19 @@ mod tests {
             DeclaredCrsParams::default()
         );
         validate_wkt_against_epsg(boundcrs, 4267, &CrsModel::from_epsg(4267).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn wkt2_utm_scale_in_parts_per_million() {
+        let wkt = r#"PROJCRS["WGS 84 / UTM zone 31N",BASEGEOGCRS["WGS 84",ID["EPSG",4326]],
+            CONVERSION["UTM zone 31N",METHOD["Transverse Mercator"],
+            PARAMETER["Scale factor at natural origin",999600,SCALEUNIT["parts per million",1E-6]]],
+            CS[Cartesian,2],LENGTHUNIT["metre",1],ID["EPSG",32631]]"#;
+        let (utm, code) = CrsModel::from_wkt(wkt).unwrap();
+        assert_eq!(code, 32631);
+        let (x, y) = utm.from_lonlat_deg(3.0, 45.0);
+        assert!((x - 500_000.0).abs() < 0.001 && (y - 4_982_950.400).abs() < 0.001);
+        assert!(CrsModel::from_wkt(&wkt.replace("1E-6", "1E-5")).is_err());
     }
 
     #[test]

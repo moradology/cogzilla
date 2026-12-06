@@ -393,14 +393,11 @@ pub fn resolve_cf_datum(
         if ![dx, dy, dz, rx, ry, rz, ds].iter().all(|v| v.is_finite()) {
             return Err("CF towgs84 parameters must be finite".into());
         }
-        let is_zero = dx.abs() < 1e-6
-            && dy.abs() < 1e-6
-            && dz.abs() < 1e-6
-            && rx.abs() < 1e-9
-            && ry.abs() < 1e-9
-            && rz.abs() < 1e-9
-            && ds.abs() < 1e-9;
-        if is_zero && (is_wgs84_like_ellip || is_earth_sphere) {
+        // Even a zero translation changes geodetic latitude between different ellipsoids.
+        if vals.iter().all(|&v| v == 0.0)
+            && ellip.a == Ellipsoid::WGS84.a
+            && ellip.f == Ellipsoid::WGS84.f
+        {
             return Ok(None);
         }
         return Ok(Some(HelmertTransform::position_vector(
@@ -484,6 +481,16 @@ mod tests {
         // CF sphere gate uses half-open `6.35e6..6.40e6`.
         assert!(resolve_cf_datum(Ellipsoid::sphere(6_371_229.0), base).unwrap().is_none());
         assert!(resolve_cf_datum(Ellipsoid::sphere(6_400_000.0), base).is_err());
+
+        let sphere = resolve_cf_datum(
+            Ellipsoid::sphere(6_371_000.0),
+            CfDatumDeclaration { towgs84: Some(&[0.0; 3]), ..base },
+        )
+        .unwrap()
+        .unwrap();
+        let (lon, lat) = sphere.datum_to_wgs84_deg(0.0, 45.0);
+        assert_eq!(lon, 0.0);
+        assert!((lat - 45.192_315_024).abs() < 1e-9);
 
         // Zero towgs84 on a historical ellipsoid still produces a Helmert transform (ellipsoid shift).
         let clarke66 = Ellipsoid::new(6_378_206.4, 294.978_698_213_898_2);

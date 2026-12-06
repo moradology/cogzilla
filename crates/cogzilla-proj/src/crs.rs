@@ -58,9 +58,8 @@ pub struct LonDomain {
     /// When `Some(hi)`, longitudes `> hi` are wrapped by `-360.0` (e.g. `[-190, -170]` grids).
     pub wrap_hi: Option<f64>,
     /// When `Some((lo, hi, px_w))`, the raster spans a full 360° globe (within half a pixel):
-    /// longitudes falling in the half-cell overhang `(hi, hi + px_w]` or `[lo - px_w, lo)`
-    /// are clamped inward to `hi - 1e-9` / `lo + 1e-9` instead of falling out of bounds or
-    /// wrapping across the entire raster width.
+    /// longitudes wrap relative to the western edge. For pixel-centred antimeridian grids,
+    /// a longitude in the half-cell overhang is clamped to the adjacent raster edge.
     pub global: Option<(f64, f64, f64)>,
 }
 
@@ -97,21 +96,21 @@ impl LonDomain {
         if !lon.is_finite() {
             return lon;
         }
-        if let Some(lo) = self.wrap_lo
-            && lon < lo
-        {
-            lon += 360.0;
-        } else if let Some(hi) = self.wrap_hi
-            && lon > hi
-        {
-            lon -= 360.0;
-        }
         if let Some((lo, hi, px_w)) = self.global {
-            if lon > hi && lon <= hi + px_w {
-                lon = hi - 1e-9;
-            } else if lon < lo && lon >= lo - px_w {
-                lon = lo + 1e-9;
+            // Pixel-centred grids can overhang the conventional antimeridian by half a cell.
+            if lon > hi && lon <= hi + px_w && (hi - 180.0).abs() <= 0.5 * px_w {
+                return hi - 1e-9;
             }
+            if lon < lo && lon >= lo - px_w && (lo + 180.0).abs() <= 0.5 * px_w {
+                return lo + 1e-9;
+            }
+            if lon < lo || lon >= hi {
+                lon = (lo + (lon - lo).rem_euclid(360.0)).min(hi - 1e-9);
+            }
+        } else if let Some(lo) = self.wrap_lo && lon < lo {
+            lon += 360.0;
+        } else if let Some(hi) = self.wrap_hi && lon > hi {
+            lon -= 360.0;
         }
         lon
     }
@@ -1330,17 +1329,17 @@ impl CrsModel {
         if !lon_deg.is_finite() || !lat_deg.is_finite() || !(-90.0..=90.0).contains(&lat_deg) {
             return None;
         }
-        match self {
-            Self::Epsg3857 => lonlat_deg_to_mercator_checked(lon_deg, lat_deg),
+        let (x, y) = match self {
+            Self::Epsg3857 => return lonlat_deg_to_mercator_checked(lon_deg, lat_deg),
             Self::DatumShifted { inner, helmert } => {
                 let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon_deg, lat_deg);
-                inner.project_lonlat_deg_checked(dlon, dlat)
+                return inner.project_lonlat_deg_checked(dlon, dlat);
             }
-            other => {
-                let (ox, oy) = other.from_lonlat_deg(lon_deg, lat_deg);
-                (ox.is_finite() && oy.is_finite()).then_some((ox, oy))
-            }
-        }
+            Self::WorldMercator => Mercator::new_1sp(Ellipsoid::WGS84, 0.0, 1.0, 0.0, 0.0)
+                .forward(lon_deg.to_radians(), lat_deg.to_radians()),
+            other => other.from_lonlat_deg(lon_deg, lat_deg),
+        };
+        (x.is_finite() && y.is_finite()).then_some((x, y))
     }
 
     /// Transform a single point `(x, y)` from `self` into `dst` (in each CRS's native units:
@@ -1382,12 +1381,14 @@ impl CrsModel {
     }
 
     /// Transform an axis-aligned bounding box `[min_x, min_y, max_x, max_y]` from `self` into
-    /// `dst` by edge-walk sampling along all four edges plus a North/South Pole enclosure check.
+    /// `dst` by sampling all four edges, projection footprint boundaries, and enclosed poles.
     ///
-    /// Fast-paths identical CRSes (`self == dst`). Falls back to a 3×3 interior sample grid when
-    /// all edge samples fall outside a lobe-bounded projection (such as Sinusoidal or
-    /// Geostationary). Returns `None` if any input coordinate is non-finite or no sampled point
-    /// transforms to finite coordinates.
+    /// Fast-paths identical CRSes (`self == dst`). Falls back to a 3×3 interior sample grid
+    /// when boundary sampling yields no points. Returns `None` if any input coordinate is
+    /// non-finite or no sampled point transforms to finite coordinates.
+    ///
+    /// For Web Mercator at an enclosed pole, the mathematical extent is unbounded. The finite
+    /// estimate includes sampled northings and reaches at least the corresponding tile-matrix edge.
     pub fn transform_bbox(&self, dst: &CrsModel, bbox: [f64; 4]) -> Option<[f64; 4]> {
         let [raw_x0, raw_y0, raw_x1, raw_y1] = bbox;
         if !raw_x0.is_finite() || !raw_y0.is_finite() || !raw_x1.is_finite() || !raw_y1.is_finite()
@@ -1430,74 +1431,77 @@ impl CrsModel {
             self.transform_point(dst, x0 + dx, y0 + dy)
         });
 
-        // For Mollweide source bboxes, sample exact intersections of the bbox with the
-        // Mollweide ellipse boundary and equator (y = false_northing) so bboxes wider than
-        // the ellipse at a given latitude still resolve the full [-180°, +180°] extent.
-        if let Self::Mollweide(m) = self.unshifted() {
-            let x_c = m.false_easting;
-            let y_c = m.false_northing;
-            let y_half = m.a * std::f64::consts::SQRT_2 / m.unit;
-            let x_eq_max = 2.0 * y_half;
-            let cy0 = y0.max(y_c - y_half);
-            let cy1 = y1.min(y_c + y_half);
-            if cy0 <= cy1 {
-                let mut sample_y = |y: f64| {
-                    let sin_t = ((y - y_c) / y_half).clamp(-1.0, 1.0);
-                    let cos_t = (1.0 - sin_t * sin_t).max(0.0).sqrt();
-                    let x_half = x_eq_max * cos_t;
-                    let lx = x0.max(x_c - x_half);
-                    let rx = x1.min(x_c + x_half);
-                    if lx <= rx {
-                        acc.push_point(self.transform_point(dst, lx, y));
-                        acc.push_point(self.transform_point(dst, rx, y));
-                        if lx <= x_c && x_c <= rx {
-                            acc.push_point(self.transform_point(dst, x_c, y));
-                        }
-                    }
-                };
-                sample_y(cy0);
-                sample_y(cy1);
-                if cy0 <= y_c && y_c <= cy1 {
-                    sample_y(y_c);
+        // Intersect the box edges and the two symmetry axes with the source footprint.
+        // A full disk can have no valid edge samples; a narrow strip can miss every knot.
+        let bounds = [x0, y0, x1, y1];
+        let project = |x, y| self.transform_point(dst, x, y);
+        match self.unshifted() {
+            Self::Geostationary(g) => sample_lobe_sections(
+                &mut acc, bounds, (g.false_easting, g.false_northing),
+                |dy| g.limb_half_span(dy, g.ab2, 1.0),
+                |dx| g.limb_half_span(dx, 1.0, g.ab2),
+                project,
+            ),
+            Self::Sinusoidal(s) => {
+                let r = s.a * std::f64::consts::PI / s.unit;
+                sample_lobe_sections(
+                    &mut acc, bounds, (s.false_easting, s.false_northing),
+                    |dy| {
+                        let (_, lat) = s.inverse(s.false_easting, s.false_northing + dy);
+                        r * lat.cos() / (1.0 - s.e2 * lat.sin().powi(2)).sqrt()
+                    },
+                    |dx| {
+                        // Solve x²/r² = cos²(phi)/(1-e² sin²(phi)) on the cut.
+                        let q = (dx / r).powi(2);
+                        let lat = ((1.0 - q) / (1.0 - s.e2 * q)).sqrt().asin();
+                        s.forward(s.lon0, lat).1 - s.false_northing
+                    },
+                    project,
+                );
+            }
+            Self::Mollweide(m) => {
+                let ry = m.a * std::f64::consts::SQRT_2 / m.unit;
+                let rx = 2.0 * ry;
+                sample_lobe_sections(
+                    &mut acc, bounds, (m.false_easting, m.false_northing),
+                    |dy| rx * (1.0 - (dy / ry).powi(2)).sqrt(),
+                    |dx| ry * (1.0 - (dx / rx).powi(2)).sqrt(),
+                    project,
+                );
+            }
+            _ => {}
+        }
+
+        if self.is_geographic()
+            && let Self::Mollweide(m) = dst.unshifted()
+        {
+            let lat = 0.0_f64.clamp(y0, y1);
+            acc.push_point(self.transform_point(dst, x0, lat));
+            acc.push_point(self.transform_point(dst, x1, lat));
+            // First copy of the cut at or east of the west edge. At the cut the
+            // two limiting eastings are symmetric about false easting.
+            let cut = x0 + (m.lon0.to_degrees() + 180.0 - x0).rem_euclid(360.0);
+            if cut <= x1 {
+                let (x, y) = m.forward(m.lon0 + std::f64::consts::PI, lat.to_radians());
+                let radius = (x - m.false_easting).abs();
+                if cut < x1 {
+                    acc.push_point(Some((m.false_easting - radius, y)));
                 }
-                for x_edge in [x0, x1] {
-                    let dx = (x_edge - x_c).abs();
-                    if dx <= x_eq_max {
-                        let cos_t = (dx / x_eq_max).clamp(0.0, 1.0);
-                        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-                        for y_int in [y_c - y_half * sin_t, y_c + y_half * sin_t] {
-                            if y_int >= y0 && y_int <= y1 {
-                                acc.push_point(self.transform_point(dst, x_edge, y_int));
-                            }
-                        }
-                    }
+                if cut > x0 || cut + 360.0 <= x1 {
+                    acc.push_point(Some((m.false_easting + radius, y)));
                 }
             }
         }
 
-        // For geographic bboxes targeting Mollweide, sample the equator (widest parallel) and
-        // both sides of the antimeridian cut (lon0 ± 180° ∓ ε) when the box crosses it.
-        if self.is_geographic()
-            && let Self::Mollweide(m) = dst.unshifted()
-        {
-            if y0 <= 0.0 && y1 >= 0.0 {
-                acc.push_point(self.transform_point(dst, x0, 0.0));
-                acc.push_point(self.transform_point(dst, x1, 0.0));
-            }
-            let cut_deg = (m.lon0.to_degrees() + 180.0).rem_euclid(360.0) - 180.0;
-            for k in -1..=1 {
-                let cut = cut_deg + 360.0 * (k as f64);
-                if cut > x0 && cut < x1 {
-                    let eps = 1e-6_f64.min(0.25 * (cut - x0)).min(0.25 * (x1 - cut));
-                    let mut sample_cut = |lat: f64| {
-                        acc.push_point(self.transform_point(dst, cut - eps, lat));
-                        acc.push_point(self.transform_point(dst, cut + eps, lat));
-                    };
-                    sample_cut(y0);
-                    sample_cut(y1);
-                    if y0 <= 0.0 && y1 >= 0.0 {
-                        sample_cut(0.0);
-                    }
+        if matches!(dst.unshifted(), Self::RotatedPole(_)) {
+            for lat in [-90.0, 90.0] {
+                if let Some((x, y)) = dst.transform_point(self, 0.0, lat)
+                    && (y0..=y1).contains(&y)
+                    && ((x0..=x1).contains(&x)
+                        || (self.is_geographic() && (x - x0).rem_euclid(360.0) <= w))
+                {
+                    acc.push_point(Some((-180.0, lat)));
+                    acc.push_point(Some((180.0, lat)));
                 }
             }
         }
@@ -1545,9 +1549,9 @@ impl CrsModel {
                         acc.min_x = -ORIGIN_SHIFT;
                         acc.max_x = ORIGIN_SHIFT;
                         if pole_lat > 0.0 {
-                            acc.max_y = ORIGIN_SHIFT;
+                            acc.max_y = acc.max_y.max(ORIGIN_SHIFT);
                         } else {
-                            acc.min_y = -ORIGIN_SHIFT;
+                            acc.min_y = acc.min_y.min(-ORIGIN_SHIFT);
                         }
                     } else {
                         let (dx, dy) = dst.from_lonlat_deg(0.0, pole_lat);
@@ -1706,13 +1710,21 @@ impl CrsModel {
             if !acc.is_valid() {
                 return [-180.0, -85.05112878, 180.0, 85.05112878];
             }
-            // Global 0..360° grids (e.g. NOAA GFS / ECMWF ERA5) normalize to [-180, 180],
-            // while regional antimeridian-crossing files (e.g. 170..190 or -190..-170) keep
-            // their native geographic bounds so map clients don't zoom out to the whole world.
-            if self.is_geographic_0_360(pixel_to_crs, width) && acc.max_x - acc.min_x >= 359.0 {
+            // Publish full-period grids in canonical longitude so footprint culling agrees
+            // with the wrapped column lookup. Keep regional antimeridian bounds in native degrees.
+            let domain = self.lon_domain(pixel_to_crs, width);
+            if (domain.global.is_some() || domain.wrap_lo.is_some()) && acc.max_x - acc.min_x >= 359.0 {
                 return [-180.0, acc.min_y, 180.0, acc.max_y];
             }
             return acc.bounds();
+        }
+        if pixel_to_crs.is_axis_aligned()
+            && matches!(self.unshifted(), Self::Geostationary(_) | Self::Sinusoidal(_) | Self::Mollweide(_))
+        {
+            let (x0, y0) = pixel_to_crs.forward(0.0, 0.0);
+            let (x1, y1) = pixel_to_crs.forward(w, h);
+            return self.wgs84_bounds_of_bbox([x0, y0, x1, y1])
+                .unwrap_or([-180.0, -85.05112878, 180.0, 85.05112878]);
         }
         let steps = if matches!(self.unshifted(), Self::Geostationary(_)) {
             32
@@ -2362,6 +2374,36 @@ impl EpsgDef {
             unit_metres(self.unit),
             &self.p,
         )
+    }
+}
+
+/// Clip horizontal and vertical sections of a symmetric projection footprint to the box.
+fn sample_lobe_sections(
+    acc: &mut EdgeBoundsAcc,
+    [x0, y0, x1, y1]: [f64; 4],
+    (cx, cy): (f64, f64),
+    half_width: impl Fn(f64) -> f64,
+    half_height: impl Fn(f64) -> f64,
+    project: impl Fn(f64, f64) -> Option<(f64, f64)>,
+) {
+    let clip = |lo: f64, hi: f64, centre: f64, radius: f64| {
+        let start = lo.max(centre - radius);
+        let end = hi.min(centre + radius);
+        (radius.is_finite() && start <= end).then(|| {
+            let middle = centre.clamp(start, end);
+            // Split each half so a wrapped 180° longitude interval registers a seam jump.
+            [start, start.midpoint(middle), middle, middle.midpoint(end), end]
+        })
+    };
+    for y in [y0, cy.clamp(y0, y1), y1] {
+        if let Some(xs) = clip(x0, x1, cx, half_width(y - cy)) {
+            acc.walk_polyline(xs.map(|x| (x, y)), &project);
+        }
+    }
+    for x in [x0, cx.clamp(x0, x1), x1] {
+        if let Some(ys) = clip(y0, y1, cy, half_height(x - cx)) {
+            acc.walk_polyline(ys.map(|y| (x, y)), &project);
+        }
     }
 }
 
