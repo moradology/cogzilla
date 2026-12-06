@@ -19,6 +19,7 @@ pub use native::{
     MultiCogExprStatsParams, burn_zones_to_geobox, compute_native_exact_multi_cog_expr_stats,
     compute_native_exact_polygon_stats,
 };
+pub use cogzilla_zonal::zones::SpatialFilter;
 pub use stream::{
     ZoneStatsRecord, ZoneStreamOptions, collect_zone_stats, compute_dataset_polygon_stats,
     compute_dataset_zone_stats, intersect_wgs84_bounds, open_zone_stream, parse_crs_identifier,

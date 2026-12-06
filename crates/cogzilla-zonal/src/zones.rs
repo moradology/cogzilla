@@ -704,21 +704,43 @@ impl<S: ByteStore> ZoneSource<S> {
 
     pub async fn prepare_query(
         self,
-        query_bbox: Option<[f64; 4]>,
+        spatial_filter: impl Into<SpatialFilter>,
         id_field: Option<&str>,
         columns: Option<&[String]>,
         max_features: usize,
     ) -> Result<ZoneFeatureStream<S>, IoError> {
+        let spatial_filter = spatial_filter.into();
         match self {
             Self::Fgb(fgb) => fgb
-                .prepare_query_with_columns(query_bbox, id_field, columns, max_features)
+                .prepare_query_with_columns(spatial_filter, id_field, columns, max_features)
                 .await
                 .map(ZoneFeatureStream::Fgb),
             #[cfg(feature = "parquet")]
             Self::Geoparquet(pq) => pq
-                .prepare_query(query_bbox, id_field, columns, max_features)
+                .prepare_query(spatial_filter, id_field, columns, max_features)
                 .await
                 .map(ZoneFeatureStream::Geoparquet),
+        }
+    }
+}
+
+/// Spatial bounding-box filter for streaming zone queries.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum SpatialFilter {
+    /// No spatial restriction.
+    #[default]
+    Unrestricted,
+    /// Intersect features against `[min_x, min_y, max_x, max_y]`.
+    Bounds([f64; 4]),
+    /// Provably empty spatial intersection; yields no features after source/column validation.
+    Empty,
+}
+
+impl From<Option<[f64; 4]>> for SpatialFilter {
+    fn from(bbox: Option<[f64; 4]>) -> Self {
+        match bbox {
+            Some(b) => Self::Bounds(b),
+            None => Self::Unrestricted,
         }
     }
 }
@@ -966,25 +988,26 @@ impl<S: ByteStore> FgbZoneSource<S> {
         Ok(rr.bytes)
     }
 
-    /// Query matching features intersecting optional `query_bbox` (in the `.fgb`'s CRS), validating
+    /// Query matching features matching `spatial_filter` (in the `.fgb`'s CRS), validating
     /// `id_field` against the schema and enforcing `max_features` on the **post-R-tree** matches.
     pub async fn prepare_query(
         self,
-        query_bbox: Option<[f64; 4]>,
+        spatial_filter: impl Into<SpatialFilter>,
         id_field: Option<&str>,
         max_features: usize,
     ) -> Result<FgbFeatureStream<S>, IoError> {
-        self.prepare_query_with_columns(query_bbox, id_field, None, max_features)
+        self.prepare_query_with_columns(spatial_filter.into(), id_field, None, max_features)
             .await
     }
 
     pub(crate) async fn prepare_query_with_columns(
         mut self,
-        query_bbox: Option<[f64; 4]>,
+        spatial_filter: impl Into<SpatialFilter>,
         id_field: Option<&str>,
         columns: Option<&[String]>,
         max_features: usize,
     ) -> Result<FgbFeatureStream<S>, IoError> {
+        let spatial_filter = spatial_filter.into();
         if let Some(field) = id_field
             && !self.header.columns.iter().any(|c| c.name == field)
         {
@@ -1005,6 +1028,18 @@ impl<S: ByteStore> FgbZoneSource<S> {
             Some(wanted.to_vec())
         } else {
             None
+        };
+
+        let query_bbox = match spatial_filter {
+            SpatialFilter::Empty => {
+                return Ok(FgbFeatureStream::empty(
+                    self,
+                    id_field.map(str::to_string),
+                    col_filter,
+                ));
+            }
+            SpatialFilter::Unrestricted => None,
+            SpatialFilter::Bounds(qb) => Some(qb),
         };
 
         if let (Some(qb), Some(env)) = (query_bbox, self.header.envelope)
@@ -1285,7 +1320,6 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                 }
                 let batch_end = (*cursor + LEAF_BATCH_TARGET_FEATURES).min(spans.len());
                 let slice = &spans[*cursor..batch_end];
-                *cursor = batch_end;
 
                 let mut reqs = Vec::with_capacity(slice.len());
                 let mut tail_unknown = Vec::new();
@@ -1375,6 +1409,7 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                         self.id_field.as_deref(),
                     )?);
                 }
+                *cursor = batch_end;
                 Ok(Some(out))
             }
             StreamPlan::Sequential {
@@ -1383,18 +1418,20 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                 max_features,
                 yielded,
             } => {
+                let mut next_offset = *offset;
+                let mut next_yielded = *yielded;
                 let mut batch = Vec::new();
                 while batch.len() < LEAF_BATCH_TARGET_FEATURES {
                     let end = match self.reader.header.total_size {
                         Some(tot) => {
-                            if *offset >= tot {
+                            if next_offset >= tot {
                                 break;
                             }
-                            tot.min(*offset + 1024 * 1024)
+                            tot.min(next_offset + 1024 * 1024)
                         }
-                        None => *offset + 1024 * 1024,
+                        None => next_offset + 1024 * 1024,
                     };
-                    let window_start = *offset;
+                    let window_start = next_offset;
                     let buf = self.reader.read_range(window_start, end).await?;
                     if buf.is_empty() {
                         break;
@@ -1419,8 +1456,8 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                                 (None, _) => true,
                             };
                             if keep {
-                                *yielded += 1;
-                                if *max_features > 0 && *yielded > *max_features {
+                                next_yielded += 1;
+                                if *max_features > 0 && next_yielded > *max_features {
                                     return Err(IoError::InvalidZone(format!(
                                         "matching zones exceed max_features limit ({max_features})"
                                     )));
@@ -1431,8 +1468,8 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                         };
                         if pos + 4 + flen > buf.len() {
                             if !advanced_any {
-                                let abs_end = *offset + 4 + (flen as u64);
-                                let full = self.reader.read_range(*offset, abs_end).await?;
+                                let abs_end = next_offset + 4 + (flen as u64);
+                                let full = self.reader.read_range(next_offset, abs_end).await?;
                                 if full.len() < 4 + flen {
                                     return Err(IoError::InvalidZone(
                                         "truncated FlatGeobuf sequential feature".into(),
@@ -1443,7 +1480,7 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                                     &self.reader.header,
                                     self.id_field.as_deref(),
                                 )?;
-                                *offset = abs_end;
+                                next_offset = abs_end;
                                 push_matching(feat)?;
                                 advanced_any = true;
                             }
@@ -1455,7 +1492,7 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                             self.id_field.as_deref(),
                         )?;
                         pos += 4 + flen;
-                        *offset += 4 + (flen as u64);
+                        next_offset += 4 + (flen as u64);
                         advanced_any = true;
                         push_matching(feat)?;
                         if batch.len() >= LEAF_BATCH_TARGET_FEATURES {
@@ -1463,11 +1500,13 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                         }
                     }
                     // A short read means EOF. Compare against the window start: an oversized
-                    // feature read past `end` moves `*offset` beyond it.
+                    // feature read past `end` moves `next_offset` beyond it.
                     if !advanced_any || (buf.len() as u64) < end - window_start {
                         break;
                     }
                 }
+                *offset = next_offset;
+                *yielded = next_yielded;
                 if batch.is_empty() {
                     Ok(None)
                 } else {

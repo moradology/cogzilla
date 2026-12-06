@@ -164,7 +164,7 @@ pub fn burn_zones(
                             let stream_opts = ZoneStreamOptions {
                                 columns: cols,
                                 explicit_coord_crs: exp_crs,
-                                wgs84_bounds: wgs84_bbox,
+                                wgs84_bounds: wgs84_bbox.into(),
                                 ..ZoneStreamOptions::default()
                             };
                             let (mut stream, resolved_crs) =
