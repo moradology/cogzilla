@@ -12,7 +12,7 @@ mod common;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cogzilla_io::CogStore;
 use cogzilla_proj::RpcModel;
@@ -710,7 +710,8 @@ async fn cog_tiles_with_http_dem_url_revalidates_after_ttl_and_busts_tile_cache_
     let dem_http_url = mock.put("/dem.tif", dem_v1_bytes, "\"dem-v1\"").await;
 
     let mut store = CogStore::new(16 * 1024 * 1024);
-    store.remote_cache_ttl = Duration::from_millis(300);
+    let ttl = Duration::from_secs(2);
+    store.remote_cache_ttl = ttl;
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(
         Arc::new(store),
         4 * 1024 * 1024,
@@ -722,6 +723,7 @@ async fn cog_tiles_with_http_dem_url_revalidates_after_ttl_and_busts_tile_cache_
     );
 
     let r1 = get(&engine, &tile_url).await;
+    let t_after_r1 = Instant::now();
     assert_eq!(r1.status, StatusCode::OK);
     let etag1 = r1.etag().expect("cached /cog/tiles response must have ETag").to_string();
 
@@ -738,7 +740,7 @@ async fn cog_tiles_with_http_dem_url_revalidates_after_ttl_and_busts_tile_cache_
 
     // Update the remote DEM with a new ETag and wait for TTL to expire.
     let _ = mock.put("/dem.tif", dem_v2_bytes, "\"dem-v2\"").await;
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(ttl.saturating_sub(t_after_r1.elapsed()) + Duration::from_millis(100)).await;
 
     let r2 = get(&engine, &tile_url).await;
     assert_eq!(r2.status, StatusCode::OK);
