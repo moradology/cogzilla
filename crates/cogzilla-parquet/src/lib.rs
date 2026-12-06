@@ -261,6 +261,52 @@ pub fn decode_admitted_row_group<B: AsRef<[u8]>>(
     decode_row_group_leaves_inner(meta, rg_idx, planned, raw_chunks, Some(lease))
 }
 
+/// Pipeline stage that produced a [`ParquetError`] inside [`fetch_row_group_leaves`], so callers
+/// can keep their own error mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowGroupStage {
+    /// [`plan_row_group_leaves`].
+    Plan,
+    /// [`reserve_row_group`].
+    Reserve,
+    /// [`decode_admitted_row_group`].
+    Decode,
+}
+
+/// Plan, reserve working memory, fetch via `fetch(&ranges)`, and decode `leaf_indices` of row
+/// group `rg_idx`, returning the decoded columns and the held working-memory lease.
+///
+/// `fetch` receives `(offset, length)` ranges and must return one buffer per range, in order.
+/// When nothing is planned, no memory is reserved, `fetch` is not called, and the lease is inert.
+/// Parquet-side errors are mapped with `map_err(stage, error)`; fetch errors pass through.
+pub async fn fetch_row_group_leaves<B, E, F, Fut>(
+    meta: &FileMetaData,
+    rg_idx: usize,
+    file_size: u64,
+    leaf_indices: &[usize],
+    budget: Option<&std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>>,
+    fetch: F,
+    map_err: impl Fn(RowGroupStage, ParquetError) -> E,
+) -> Result<(HashMap<usize, DecodedColumn>, cogzilla_raster::WorkingMemoryLease), E>
+where
+    B: AsRef<[u8]>,
+    F: FnOnce(Vec<(u64, u64)>) -> Fut,
+    Fut: Future<Output = Result<Vec<B>, E>>,
+{
+    let planned = plan_row_group_leaves(meta, rg_idx, file_size, leaf_indices)
+        .map_err(|e| map_err(RowGroupStage::Plan, e))?;
+    if planned.is_empty() {
+        return Ok((HashMap::new(), cogzilla_raster::WorkingMemoryLease::inert()));
+    }
+    let mut lease = reserve_row_group(budget, &meta.row_groups[rg_idx], &planned)
+        .map_err(|e| map_err(RowGroupStage::Reserve, e))?;
+    let ranges = planned.iter().map(|p| (p.offset, p.length)).collect();
+    let raw_chunks = fetch(ranges).await?;
+    let cols = decode_admitted_row_group(meta, rg_idx, &planned, &raw_chunks, &mut lease)
+        .map_err(|e| map_err(RowGroupStage::Decode, e))?;
+    Ok((cols, lease))
+}
+
 fn decode_row_group_leaves_inner<B: AsRef<[u8]>>(
     meta: &FileMetaData,
     rg_idx: usize,

@@ -3,7 +3,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use cogzilla_io::ByteStore;
-use cogzilla_parquet::{SpatialBoundEvidence, decode_admitted_row_group, plan_row_group_leaves};
+use cogzilla_parquet::SpatialBoundEvidence;
 use crate::coverage::{
     Coverage, Polygon, SampleGrid, WkbDecodeError, decode_wkb_with_edges, walk_catalog_wkb,
 };
@@ -383,20 +383,16 @@ async fn read_and_decode_row_group<S: ByteStore>(
     leaves: &[usize],
     concurrency: usize,
 ) -> Result<(HashMap<usize, cogzilla_parquet::DecodedColumn>, cogzilla_raster::WorkingMemoryLease), CatalogError> {
-    let planned = plan_row_group_leaves(&part.meta, rg_idx, part.tail.file_size, leaves)?;
-    let mut projection = cogzilla_parquet::reserve_row_group(
+    cogzilla_parquet::fetch_row_group_leaves(
+        &part.meta,
+        rg_idx,
+        part.tail.file_size,
+        leaves,
         io.decode_working_memory(),
-        &part.meta.row_groups[rg_idx],
-        &planned,
-    )?;
-    let fetched = if planned.is_empty() {
-        Vec::new()
-    } else {
-        let ranges: Vec<(u64, u64)> = planned.iter().map(|p| (p.offset, p.length)).collect();
-        part.read_ranges(io, &ranges, concurrency).await?
-    };
-    let cols = decode_admitted_row_group(&part.meta, rg_idx, &planned, &fetched, &mut projection)?;
-    Ok((cols, projection))
+        |ranges| async move { part.read_ranges(io, &ranges, concurrency).await },
+        |_, e| CatalogError::from(e),
+    )
+    .await
 }
 
 /// Extract per-row finite `[xmin, ymin, xmax, ymax]` bboxes from decoded Parquet columns.
