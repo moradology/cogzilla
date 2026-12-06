@@ -155,19 +155,19 @@ impl<S: CogBlockStore> TilerContext<S> {
         ) {
             let mut raw_req = req;
             raw_req.format = OutputFormat::RawF32;
-            let (raw, path) = match raw_req.tile_size {
-                256 => self.render_multi_cog_sized_with_ortho::<256>(cogs, raw_req, ortho).await?,
-                #[cfg(not(target_arch = "wasm32"))]
-                512 => self.render_multi_cog_sized_with_ortho::<512>(cogs, raw_req, ortho).await?,
-                other => {
-                    return Err(TilerError::BadRequest(format!(
-                        "unsupported tile_size={other}, expected 256 or 512"
-                    )));
-                }
-            };
+            let (raw, path) = self.dispatch_multi_cog_tile_size(cogs, raw_req, ortho).await?;
             let nb = req.style.output_bands();
             return Ok((format_float_tile(raw, nb, req.tile_size, req.format), path));
         }
+        self.dispatch_multi_cog_tile_size(cogs, req, ortho).await
+    }
+
+    async fn dispatch_multi_cog_tile_size(
+        &self,
+        cogs: &[Arc<OpenedCog>],
+        req: TileDispatch<'_>,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<(Bytes, crate::RenderPath), TilerError> {
         match req.tile_size {
             256 => self.render_multi_cog_sized_with_ortho::<256>(cogs, req, ortho).await,
             #[cfg(not(target_arch = "wasm32"))]
@@ -304,7 +304,6 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 crs: None,
             };
         };
-        let full = primary.index.full_res();
         let ortho = crate::ortho::OrthoOptions::default();
         let bounds_wgs84 =
             crate::ortho::cog_wgs84_bounds_with_ortho(&self.ctx, primary, &ortho)
@@ -312,31 +311,14 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
         let (minzoom, maxzoom) =
             crate::ortho::cog_web_mercator_zoom_range_with_ortho(&self.ctx, primary, &ortho)
                 .unwrap_or((0, 0));
-        let band_descriptions = self
-            .cogs
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                c.index
-                    .band_descriptions
-                    .first()
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| format!("b{}", i + 1))
-            })
-            .collect();
-        crate::plan::DatasetInfo {
+        build_multi_cog_dataset_info(
+            &self.cogs,
+            primary,
             bounds_wgs84,
             minzoom,
             maxzoom,
-            width: full.width,
-            height: full.height,
-            band_count: self.cogs.len() as u16,
-            sample_type: full.sample_type,
-            nodata: primary.index.nodata.map(f64::from),
-            band_descriptions,
-            crs: self.ctx.get_or_build_crs(primary).ok(),
-        }
+            self.ctx.get_or_build_crs(primary).ok(),
+        )
     }
 
     fn try_info(&self) -> Result<crate::plan::DatasetInfo, TilerError> {
@@ -345,7 +327,6 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 "multi-COG dataset has no bands; bounds are unavailable".into(),
             ));
         };
-        let full = primary.index.full_res();
         let ortho = crate::ortho::OrthoOptions::default();
         let crs = self.ctx.get_or_build_crs(primary)?;
         let bounds_wgs84 =
@@ -357,31 +338,14 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
         }
         let (minzoom, maxzoom) =
             crate::ortho::cog_web_mercator_zoom_range_with_ortho(&self.ctx, primary, &ortho)?;
-        let band_descriptions = self
-            .cogs
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                c.index
-                    .band_descriptions
-                    .first()
-                    .filter(|s| !s.is_empty())
-                    .cloned()
-                    .unwrap_or_else(|| format!("b{}", i + 1))
-            })
-            .collect();
-        Ok(crate::plan::DatasetInfo {
+        Ok(build_multi_cog_dataset_info(
+            &self.cogs,
+            primary,
             bounds_wgs84,
             minzoom,
             maxzoom,
-            width: full.width,
-            height: full.height,
-            band_count: self.cogs.len() as u16,
-            sample_type: full.sample_type,
-            nodata: primary.index.nodata.map(f64::from),
-            band_descriptions,
-            crs: Some(crs),
-        })
+            Some(crs),
+        ))
     }
 
     fn read(
@@ -603,6 +567,41 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
             }
             Ok(crate::plan::DatasetStatistics { bands })
         }
+    }
+}
+
+fn build_multi_cog_dataset_info(
+    cogs: &[Arc<OpenedCog>],
+    primary: &OpenedCog,
+    bounds_wgs84: [f64; 4],
+    minzoom: u8,
+    maxzoom: u8,
+    crs: Option<cogzilla_proj::CrsModel>,
+) -> crate::plan::DatasetInfo {
+    let full = primary.index.full_res();
+    let band_descriptions = cogs
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            c.index
+                .band_descriptions
+                .first()
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("b{}", i + 1))
+        })
+        .collect();
+    crate::plan::DatasetInfo {
+        bounds_wgs84,
+        minzoom,
+        maxzoom,
+        width: full.width,
+        height: full.height,
+        band_count: cogs.len() as u16,
+        sample_type: full.sample_type,
+        nodata: primary.index.nodata.map(f64::from),
+        band_descriptions,
+        crs,
     }
 }
 
