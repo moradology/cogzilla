@@ -761,21 +761,39 @@ fn build_resume_fingerprint(
     })
 }
 
-fn validate_or_write_resume_fingerprint(
+#[derive(Serialize, Deserialize)]
+enum ResumeState {
+    Replacing,
+    // Keep existing fingerprint sidecars readable in both directions.
+    #[serde(untagged)]
+    Resumable(ResumeFingerprint),
+}
+
+impl ResumeState {
+    fn write(&self, path: &Path) -> Result<(), MlError> {
+        write_atomic(path, &serde_json::to_vec_pretty(self)?)
+    }
+}
+
+/// A replacement publishes its new fingerprint only after all old completion markers
+/// for the current run have been superseded.
+fn prepare_resume_state(
     ordered: &[ManifestPatch],
     cfg: &ChipConfig,
-) -> Result<(), MlError> {
+    fp_path: &Path,
+) -> Result<Option<ResumeFingerprint>, MlError> {
     let current = build_resume_fingerprint(ordered, cfg)?;
-    let fp_path = cfg.out_dir.join(RESUME_FINGERPRINT_FILE);
-
-    if cfg.resume && fp_path.exists() {
-        let raw = std::fs::read_to_string(&fp_path)?;
-        let existing: ResumeFingerprint = serde_json::from_str(&raw).map_err(|e| {
+    if cfg.resume && fp_path.try_exists()? {
+        let raw = std::fs::read_to_string(fp_path)?;
+        let state: ResumeState = serde_json::from_str(&raw).map_err(|e| {
             MlError::InvalidArgument(format!(
                 "corrupt resume fingerprint {}: {e}",
                 fp_path.display()
             ))
         })?;
+        let ResumeState::Resumable(existing) = state else {
+            return Ok(Some(current));
+        };
         let mut diffs = Vec::new();
         if existing.format != current.format {
             diffs.push(format!(
@@ -830,12 +848,14 @@ fn validate_or_write_resume_fingerprint(
                 RESUME_FINGERPRINT_FILE
             )));
         }
+    } else if !cfg.resume && std::fs::read_dir(&cfg.out_dir)?.next().transpose()?.is_some() {
+        ResumeState::Replacing.write(fp_path)?;
+        return Ok(Some(current));
     } else {
-        let bytes = serde_json::to_vec_pretty(&current)?;
-        write_atomic(&fp_path, &bytes)?;
+        ResumeState::Resumable(current).write(fp_path)?;
     }
 
-    Ok(())
+    Ok(None)
 }
 
 struct ChipRuntime<S: CogBlockStore> {
@@ -927,7 +947,9 @@ where
 {
     let (rt, ordered) = ChipRuntime::prepare(store, patches, cfg).await?;
     std::fs::create_dir_all(&cfg.out_dir)?;
-    validate_or_write_resume_fingerprint(&ordered, cfg)?;
+    let fp_path = cfg.out_dir.join(RESUME_FINGERPRINT_FILE);
+    let replacement = prepare_resume_state(&ordered, cfg, &fp_path)?;
+    let resume = cfg.resume && replacement.is_none();
 
     let concurrency = cfg.concurrency.max(1);
     let mut summary = ChipSummary::default();
@@ -947,7 +969,7 @@ where
                 let final_path = cfg.out_dir.join(format!("shard-{shard_idx:05}.tar"));
                 let incomplete_path = incomplete_shard_path(&final_path);
 
-                if cfg.resume && final_path.exists() && !incomplete_path.exists() {
+                if resume && final_path.exists() && !incomplete_path.exists() {
                     summary.patches_skipped_resume += chunk.len();
                     continue;
                 }
@@ -957,7 +979,7 @@ where
                 let mut kept_emitted_ids: Vec<String> = Vec::new();
                 let mut kept_skipped_valid_ids: Vec<String> = Vec::new();
 
-                let pending: Vec<ManifestPatch> = if cfg.resume && incomplete_path.exists() {
+                let pending: Vec<ManifestPatch> = if resume && incomplete_path.exists() {
                     let raw_state = std::fs::read_to_string(&incomplete_path)?;
                     let state: IncompleteShardState =
                         serde_json::from_str(&raw_state).map_err(|e| {
@@ -1141,6 +1163,9 @@ where
                     summary.shards_written += 1;
                 } else {
                     drop(tw);
+                    if replacement.is_some() && final_path.try_exists()? {
+                        std::fs::remove_file(&final_path)?;
+                    }
                 }
                 if !has_failures && incomplete_path.exists() {
                     std::fs::remove_file(&incomplete_path)?;
@@ -1156,8 +1181,14 @@ where
             let mut todo = Vec::new();
             for p in &ordered {
                 let data_path = cfg.out_dir.join(format!("{}.{ext}", p.patch_id));
-                let json_path = cfg.out_dir.join(format!("{}.json", p.patch_id));
-                if cfg.resume && data_path.exists() && json_path.exists() {
+                let json_name = format!("{}.json", p.patch_id);
+                if json_name.eq_ignore_ascii_case(RESUME_FINGERPRINT_FILE) {
+                    return Err(MlError::InvalidArgument(format!(
+                        "patch metadata {json_name} conflicts with the resume sidecar"
+                    )));
+                }
+                let json_path = cfg.out_dir.join(json_name);
+                if resume && data_path.exists() && json_path.exists() {
                     summary.patches_skipped_resume += 1;
                     continue;
                 }
@@ -1170,6 +1201,12 @@ where
 
             while let Some((patch_id, res)) = st.next().await {
                 summary.patches_processed += 1;
+                if replacement.is_some() && !matches!(res, Ok(Some(_))) {
+                    let marker = cfg.out_dir.join(format!("{patch_id}.json"));
+                    if marker.try_exists()? {
+                        std::fs::remove_file(marker)?;
+                    }
+                }
                 match res {
                     Ok(Some(ep)) => {
                         write_dir_patch(&cfg.out_dir, &ep, cfg.format)?;
@@ -1186,6 +1223,9 @@ where
         }
     }
 
+    if let Some(current) = replacement {
+        ResumeState::Resumable(current).write(&fp_path)?;
+    }
     Ok(summary)
 }
 
