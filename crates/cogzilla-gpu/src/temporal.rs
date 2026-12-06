@@ -170,7 +170,7 @@ pub struct GpuTemporalReducer {
     staging_buf: ShrinkableBuffer<wgpu::Buffer>,
     shrink_tracker: IdleShrinkTracker,
     used_oversized_this_job: bool,
-    grid_active: bool,
+    active_extent: Option<usize>,
 }
 
 impl std::fmt::Debug for GpuTemporalReducer {
@@ -246,7 +246,7 @@ impl GpuTemporalReducer {
             staging_buf,
             shrink_tracker: IdleShrinkTracker::new(),
             used_oversized_this_job: false,
-            grid_active: false,
+            active_extent: None,
         }
     }
 
@@ -381,7 +381,7 @@ impl GpuTemporalReducer {
             self.state_buf.get(),
             (total_state_elems * WELFORD_STATE_BYTES) as u64,
         );
-        self.grid_active = true;
+        self.active_extent = Some(total_state_elems);
         Ok(())
     }
 
@@ -389,6 +389,7 @@ impl GpuTemporalReducer {
         &mut self,
         state_buf: &wgpu::Buffer,
         out_buf: &wgpu::Buffer,
+        extent: usize,
         batch: TemporalSlotBatch<'_>,
     ) -> Result<(), GpuError> {
         let TemporalSlotBatch {
@@ -401,6 +402,12 @@ impl GpuTemporalReducer {
             is_last,
             merge,
         } = batch;
+        let end = u64::from(state_base)
+            + u64::from(height.saturating_sub(1)) * u64::from(state_row_stride)
+            + u64::from(width);
+        if end > extent as u64 {
+            return Err(GpuError::InvalidDimensions("temporal batch out of grid bounds".into()));
+        }
         let w = width as usize;
         let h = height as usize;
         let plane = w
@@ -473,15 +480,7 @@ impl GpuTemporalReducer {
         batch: TemporalSlotBatch<'_>,
     ) -> Result<(), GpuError> {
         self.health.check()?;
-        let req_end = (batch.state_base as usize)
-            + (batch.height.saturating_sub(1) as usize) * (batch.state_row_stride as usize)
-            + (batch.width as usize);
-        if req_end > grid.total_state_elems {
-            return Err(GpuError::InvalidDimensions(
-                "temporal push_grid_batch out of grid bounds".into(),
-            ));
-        }
-        self.push_slot_batch_into(&grid.state_buf, &grid.out_buf, batch)
+        self.push_slot_batch_into(&grid.state_buf, &grid.out_buf, grid.total_state_elems, batch)
     }
 
     /// Fold a contiguous `(batch_t, height, width)` slice batch into slot `(state_base, state_row_stride)`
@@ -490,7 +489,7 @@ impl GpuTemporalReducer {
         self.health.check()?;
         let state_buf = self.state_buf.get().clone();
         let out_buf = self.out_buf.get().clone();
-        self.push_slot_batch_into(&state_buf, &out_buf, batch)
+        self.push_slot_batch_into(&state_buf, &out_buf, self.active_extent.unwrap_or(0), batch)
     }
 
     fn finish_grid_into(
@@ -576,13 +575,13 @@ impl GpuTemporalReducer {
     fn maybe_shrink_oversized(&mut self, used_oversized: bool) {
         // Never replace reducer-owned `state_buf` while a `begin_grid` session is still open;
         // doing so would wipe the live Welford accumulator to NaN.
-        let can_shrink_state = !self.grid_active;
+        let can_shrink_grid = self.active_extent.is_none();
         let is_oversized = self.cube_buf.capacity() > MAX_RETAINED_CUBE_ELEMS
             || self.meta_buf.capacity() > MAX_RETAINED_META_ELEMS
-            || (can_shrink_state && self.state_buf.capacity() > MAX_RETAINED_STATE_ELEMS)
+            || (can_shrink_grid && self.state_buf.capacity() > MAX_RETAINED_STATE_ELEMS)
             || self.partials_buf.capacity() > MAX_RETAINED_PARTIALS_ELEMS
-            || self.out_buf.capacity() > MAX_RETAINED_OUT_ELEMS
-            || self.staging_buf.capacity() > MAX_RETAINED_STAGING_ELEMS;
+            || (can_shrink_grid && self.out_buf.capacity() > MAX_RETAINED_OUT_ELEMS)
+            || (can_shrink_grid && self.staging_buf.capacity() > MAX_RETAINED_STAGING_ELEMS);
         if !self
             .shrink_tracker
             .record_completion(is_oversized, used_oversized)
@@ -591,12 +590,12 @@ impl GpuTemporalReducer {
         }
         CUBE_SPEC.shrink(&self.device, &mut self.cube_buf);
         META_SPEC.shrink(&self.device, &mut self.meta_buf);
-        if can_shrink_state {
+        if can_shrink_grid {
             STATES_SPEC.shrink(&self.device, &mut self.state_buf);
+            OUT_SPEC.shrink(&self.device, &mut self.out_buf);
+            STAGING_SPEC.shrink(&self.device, &mut self.staging_buf);
         }
         PARTIALS_SPEC.shrink(&self.device, &mut self.partials_buf);
-        OUT_SPEC.shrink(&self.device, &mut self.out_buf);
-        STAGING_SPEC.shrink(&self.device, &mut self.staging_buf);
     }
 
     /// Finalize all streaming spatial slots `(state_base, state_row_stride, vw, vh)` inside **ONE**
@@ -609,10 +608,9 @@ impl GpuTemporalReducer {
         total_out_elems: usize,
     ) -> Result<Vec<f32>, GpuError> {
         self.health.check()?;
-        if slots.is_empty() || total_out_elems == 0 {
-            return Err(GpuError::InvalidDimensions("empty temporal finalize grid".into()));
+        if slots.is_empty() || self.active_extent != Some(total_out_elems) {
+            return Err(GpuError::InvalidDimensions("empty or mismatched temporal finalize grid".into()));
         }
-        self.ensure_state_and_out(total_out_elems, 1)?;
         let state_buf = self.state_buf.get().clone();
         let out_buf = self.out_buf.get().clone();
         let mut staging_buf = self.staging_buf.get().clone();
@@ -627,7 +625,7 @@ impl GpuTemporalReducer {
         if res.is_err() {
             *self.staging_buf.get_mut() = staging_buf;
         } else {
-            self.grid_active = false;
+            self.active_extent = None;
             let used_oversized = std::mem::take(&mut self.used_oversized_this_job);
             self.maybe_shrink_oversized(used_oversized);
         }
@@ -648,7 +646,7 @@ impl GpuTemporalReducer {
         width: u32,
         height: u32,
     ) -> Result<Vec<f32>, GpuError> {
-        if self.grid_active {
+        if self.active_extent.is_some() {
             return Err(GpuError::Unsupported("reduce_cube called with an active grid".into()));
         }
         self.health.check()?;
@@ -770,7 +768,7 @@ impl GpuTemporalReducer {
             self.finish_grid(op, &[(0, width, width, height)], npix)
         })();
         if res.is_err() {
-            self.grid_active = false;
+            self.active_extent = None;
         }
         res
     }

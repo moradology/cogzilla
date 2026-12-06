@@ -4422,7 +4422,7 @@ impl CogStore {
                     }
                     // Stale length or undecodable payload: evict from disk cache
                     // so the remote refetch can persist the fresh block.
-                    dc_c.remove_entry_if_gen(key, generation);
+                    dc_c.invalidate_if_gen(key, generation);
                     None
                 })
                 .await
@@ -5281,7 +5281,7 @@ impl CogStore {
                     return Ok(cached);
                 }
                 let key = DiskBlockCache::key_bytes(dcu, ifd_idx as u16, tile_idx);
-                dc.remove_entry_if_gen(key, generation);
+                dc.invalidate_if_gen(key, generation);
             }
         let end = offset.checked_add(byte_len as u64).ok_or_else(|| {
             IoError::Tiff(TiffError::NeedMoreBytes {

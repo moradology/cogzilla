@@ -20,7 +20,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use crate::context::{ContextInner, ForkSafe, PyContext, resolve_context};
+use crate::context::{AsyncHandle, ContextInner, PyContext, resolve_context};
 use crate::error::{BadRequestError, CogzillaError, catalog_err, io_err, tiler_err, tms_err};
 use crate::ffi_buffer::py_buffer_to_bytes;
 use crate::geobox::PyGeoBox;
@@ -504,7 +504,7 @@ async fn open_reader_from_source(
 #[derive(Clone)]
 pub struct PyDatasetReader {
     pub ctx: ContextInner,
-    state: Arc<ForkSafe<AnyReader>>,
+    state: Arc<AsyncHandle<AnyReader>>,
     source: Arc<ReaderSource>,
 }
 
@@ -512,7 +512,7 @@ impl PyDatasetReader {
     fn new_with_source(ctx: ContextInner, reader: AnyReader, source: ReaderSource) -> Self {
         Self {
             ctx,
-            state: Arc::new(ForkSafe::new(reader)),
+            state: Arc::new(AsyncHandle::initialized(reader)),
             source: Arc::new(source),
         }
     }
@@ -520,24 +520,23 @@ impl PyDatasetReader {
     /// Return the active [`AnyReader`] for the current process, lazily re-opening against the
     /// child's fresh `TilerContext` if `os.fork()` occurred since the reader was opened.
     pub(crate) fn current_reader(&self, py: Python<'_>) -> PyResult<AnyReader> {
-        if let Some(reader) = self.state.try_get_current() {
-            return Ok(reader);
+        let cell = self.state.cell();
+        if let Some(reader) = cell.get() {
+            return Ok(reader.clone());
         }
-        let ctx = self.ctx.clone();
-        let source = Arc::clone(&self.source);
-        let fresh = self.ctx.run_gil_free(
+        self.ctx.run_gil_free(
             py,
-            async move { open_reader_from_source(&ctx, &source).await },
+            cell.get_or_try_init(|| open_reader_from_source(&self.ctx, &self.source)),
             reopen_err,
-        )?;
-        Ok(self.state.install_current(fresh))
+        )
+        .cloned()
     }
 
     /// Snapshot the currently stored [`AnyReader`] without I/O (used for `__repr__`).
     /// Returns `None` in a forked child before the reader has been reopened, avoiding any lock on
     /// inherited parent mutexes.
     pub(crate) fn snapshot_reader(&self) -> Option<AnyReader> {
-        self.state.try_get_current()
+        self.state.cell().get().cloned()
     }
 
     #[cfg(test)]
@@ -938,7 +937,7 @@ enum CatalogBackend {
     /// Immutable in-memory JSON/MosaicJSON catalog (no `CogStore` or sockets; fork-safe).
     InMemory(Arc<dyn SceneCatalog>),
     /// GeoParquet catalog backed by a PID-owned `CogStore` (rebuilt in forked children).
-    Geoparquet(Arc<ForkSafe<Arc<dyn SceneCatalog>>>),
+    Geoparquet(Arc<AsyncHandle<Arc<dyn SceneCatalog>>>),
 }
 
 #[pyclass(name = "Catalog")]
@@ -952,7 +951,7 @@ pub struct PyCatalog {
 impl PyCatalog {
     fn new_with_inner(ctx: ContextInner, inner: Arc<dyn SceneCatalog>, uri: String) -> Self {
         let backend = if is_geoparquet_catalog_uri(&uri) {
-            CatalogBackend::Geoparquet(Arc::new(ForkSafe::new(inner)))
+            CatalogBackend::Geoparquet(Arc::new(AsyncHandle::initialized(inner)))
         } else {
             CatalogBackend::InMemory(inner)
         };
@@ -964,32 +963,29 @@ impl PyCatalog {
             CatalogBackend::InMemory(cat) => return Ok(Arc::clone(cat)),
             CatalogBackend::Geoparquet(state) => state,
         };
-        if let Some(cat) = state.try_get_current() {
-            return Ok(cat);
-        }
-        let cog_store = self.ctx.cog_store().map_err(ReopenError::Context)?;
-        let fresh: Arc<dyn SceneCatalog> = GeoparquetCatalog::open(
-            cog_store,
-            self.uri.clone(),
-            GeoparquetOptions::default(),
-        )
-        .await
-        .map_err(ReopenError::Catalog)?;
-        Ok(state.install_current(fresh))
+        state.cell()
+            .get_or_try_init(|| async {
+                let store = self.ctx.cog_store().map_err(ReopenError::Context)?;
+                let cat: Arc<dyn SceneCatalog> =
+                    GeoparquetCatalog::open(store, self.uri.clone(), GeoparquetOptions::default())
+                        .await
+                        .map_err(ReopenError::Catalog)?;
+                Ok(cat)
+            })
+            .await
+            .cloned()
     }
 
     fn current_catalog(&self, py: Python<'_>) -> PyResult<Arc<dyn SceneCatalog>> {
         match &self.backend {
             CatalogBackend::InMemory(cat) => return Ok(Arc::clone(cat)),
             CatalogBackend::Geoparquet(state) => {
-                if let Some(cat) = state.try_get_current() {
-                    return Ok(cat);
+                if let Some(cat) = state.cell().get() {
+                    return Ok(Arc::clone(cat));
                 }
             }
         }
-        let this = self.clone();
-        self.ctx
-            .run_gil_free(py, async move { this.current_catalog_async().await }, reopen_err)
+        self.ctx.run_gil_free(py, self.current_catalog_async(), reopen_err)
     }
 }
 

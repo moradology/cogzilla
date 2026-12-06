@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
+use parking_lot::Mutex;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
@@ -742,22 +741,22 @@ pub(crate) fn parse_iso8601_utc_epoch(s: &str) -> Option<u64> {
 /// Maximum number of `(endpoint, bucket) -> region` entries retained in [`BucketRegionCache`].
 const MAX_BUCKET_REGION_CACHE_ENTRIES: usize = 1024;
 
-struct CachedBucketRegion {
-    region: String,
-    stamp: AtomicU64,
+/// Bounded LRU cache mapping `(endpoint, bucket) -> discovered AWS region`, newest first.
+#[derive(Default)]
+struct BucketRegionLru {
+    entries: std::collections::HashMap<String, (String, u64)>,
+    clock: u64,
 }
 
-/// Bounded concurrent LRU cache mapping `(endpoint, bucket) -> discovered AWS region`.
 pub struct BucketRegionCache {
-    map: DashMap<String, CachedBucketRegion, ahash::RandomState>,
-    clock: AtomicU64,
+    state: Mutex<BucketRegionLru>,
     cap: usize,
 }
 
 impl std::fmt::Debug for BucketRegionCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BucketRegionCache")
-            .field("len", &self.map.len())
+            .field("len", &self.len())
             .field("cap", &self.cap)
             .finish()
     }
@@ -765,69 +764,58 @@ impl std::fmt::Debug for BucketRegionCache {
 
 impl BucketRegionCache {
     pub fn new(cap: usize) -> Self {
-        Self {
-            map: DashMap::with_hasher(ahash::RandomState::new()),
-            clock: AtomicU64::new(0),
-            cap: cap.max(1),
-        }
+        Self { state: Mutex::default(), cap: cap.max(1) }
     }
 
-    #[inline]
     pub fn get(&self, key: &str) -> Option<String> {
-        self.map.get(key).map(|entry| {
-            let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-            entry.value().stamp.store(ts, Ordering::Relaxed);
-            entry.value().region.clone()
-        })
+        let mut state = self.state.lock();
+        state.clock = state.clock.wrapping_add(1);
+        let tick = state.clock;
+        let entry = state.entries.get_mut(key)?;
+        entry.1 = tick;
+        Some(entry.0.clone())
     }
 
     pub fn insert(&self, key: String, region: String) {
-        while self.map.len() >= self.cap && !self.map.contains_key(&key) {
-            let mut oldest: Option<(String, u64)> = None;
-            for entry in self.map.iter() {
-                let s = entry.value().stamp.load(Ordering::Relaxed);
-                if oldest.as_ref().is_none_or(|(_, best)| s < *best) {
-                    oldest = Some((entry.key().clone(), s));
-                }
-            }
-            match oldest {
-                Some((evict_key, _)) => {
-                    self.map.remove(&evict_key);
-                }
-                None => break,
-            }
+        let mut state = self.state.lock();
+        state.clock = state.clock.wrapping_add(1);
+        let tick = state.clock;
+        if let Some(entry) = state.entries.get_mut(&key) {
+            entry.0 = region;
+            entry.1 = tick;
+            return;
         }
-        let ts = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
-        self.map.insert(
-            key,
-            CachedBucketRegion {
-                region,
-                stamp: AtomicU64::new(ts),
-            },
-        );
+        if state.entries.len() >= self.cap
+            && let Some(victim) = state
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            state.entries.remove(&victim);
+        }
+        state.entries.insert(key, (region, tick));
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.state.lock().entries.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.state.lock().entries.is_empty()
     }
 
     pub fn clear(&self) {
-        self.map.clear();
+        let mut state = self.state.lock();
+        state.entries.clear();
+        state.clock = 0;
     }
 
     #[cfg(all(test, unix))]
-    pub(crate) fn with_shard_write_lock_for_test(&self, key: &str, f: impl FnOnce()) {
-        #[allow(clippy::expect_used)]
-        let _guard = self
-            .map
-            .get_mut(key)
-            .expect("inserted test bucket entry must exist");
+    pub(crate) fn with_shard_write_lock_for_test(&self, _key: &str, f: impl FnOnce()) {
+        let _guard = self.state.lock();
         f();
     }
 }
@@ -835,8 +823,8 @@ impl BucketRegionCache {
 /// Global bounded LRU cache mapping `(endpoint, bucket) -> discovered AWS region` (populated
 /// automatically whenever S3 returns `301`/`307`/`400`/`403` with `x-amz-bucket-region`).
 ///
-/// Fork-safe: checks the owning process ID atomically before touching any internal `DashMap`
-/// shard lock. After `fork()`, a child process swaps in a fresh cache and intentionally leaks
+/// Fork-safe: checks the owning process ID atomically before touching any cache
+/// lock. After `fork()`, a child process swaps in a fresh cache and intentionally leaks
 /// the inherited pre-fork cache without locking or dropping it.
 pub fn bucket_region_cache() -> &'static BucketRegionCache {
     static ACTIVE_CACHE: crate::fork_safe::ForkSafeStatic<BucketRegionCache> =

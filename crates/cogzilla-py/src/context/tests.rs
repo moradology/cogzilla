@@ -46,7 +46,7 @@ fn fork_safe_survives_locked_parent_mutex_and_child_drop() {
     // 2. Dropping an inherited ForkSafe<T> in a child process must never run T::drop
     //    and must never touch a parent-held mutex.
     let dropped = Arc::new(AtomicBool::new(false));
-    let cell = ForkSafe::new(DropFlag(Arc::clone(&dropped)));
+    let cell = SyncHandle::new(DropFlag(Arc::clone(&dropped)));
     let cell_guard = cell.lock_active_slot_for_test();
     cell.simulate_fork_pid();
     std::mem::forget(cell_guard);
@@ -58,7 +58,7 @@ fn fork_safe_survives_locked_parent_mutex_and_child_drop() {
 
     // 3. Dropping a same-process ForkSafe<T> must drop inner state normally.
     let dropped_same = Arc::new(AtomicBool::new(false));
-    let cell_same = ForkSafe::new(DropFlag(Arc::clone(&dropped_same)));
+    let cell_same = SyncHandle::new(DropFlag(Arc::clone(&dropped_same)));
     drop(cell_same);
     assert!(
         dropped_same.load(Ordering::SeqCst),
