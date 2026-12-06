@@ -177,13 +177,7 @@ impl NpyArray {
     }
 
     fn as_f64(&self) -> Vec<f64> {
-        let step = match self.descr.as_str() {
-            "|u1" | "|i1" => 1,
-            "<u2" | "<i2" => 2,
-            "<u4" | "<i4" | "<f4" => 4,
-            "<f8" => 8,
-            other => panic!("unexpected npy dtype {other}"),
-        };
+        let step = crate::common::npy_elem_bytes(&self.descr);
         self.data.chunks_exact(step).map(|c| crate::common::read_npy_elem_as_f64(&self.descr, c)).collect()
     }
 

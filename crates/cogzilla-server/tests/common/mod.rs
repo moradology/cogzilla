@@ -291,6 +291,8 @@ pub fn parse_u8_npy_band0(npy: &[u8]) -> Vec<u8> {
 /// Element byte width for common `.npy` dtype descriptors.
 pub fn npy_elem_bytes(descr: &str) -> usize {
     match descr {
+        "|u1" | "|i1" => 1,
+        "<u2" | "<i2" => 2,
         "<i4" | "<u4" | "<f4" => 4,
         "<i8" | "<u8" | "<f8" => 8,
         other => panic!("unexpected npy descr: {other}"),
@@ -300,8 +302,13 @@ pub fn npy_elem_bytes(descr: &str) -> usize {
 /// Decode a single little-endian `.npy` element as `f64`.
 pub fn read_npy_elem_as_f64(descr: &str, chunk: &[u8]) -> f64 {
     match descr {
+        "|u1" => f64::from(chunk[0]),
+        "|i1" => f64::from(chunk[0] as i8),
+        "<u2" => f64::from(u16::from_le_bytes(chunk.try_into().unwrap())),
+        "<i2" => f64::from(i16::from_le_bytes(chunk.try_into().unwrap())),
         "<i4" => f64::from(i32::from_le_bytes(chunk.try_into().unwrap())),
         "<u4" => f64::from(u32::from_le_bytes(chunk.try_into().unwrap())),
+        "<f4" => f64::from(f32::from_le_bytes(chunk.try_into().unwrap())),
         "<f8" => f64::from_le_bytes(chunk.try_into().unwrap()),
         "<i8" => i64::from_le_bytes(chunk.try_into().unwrap()) as f64,
         "<u8" => u64::from_le_bytes(chunk.try_into().unwrap()) as f64,
