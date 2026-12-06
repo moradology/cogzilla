@@ -2708,6 +2708,8 @@ mod tests {
         let low_bit = ExprProgram::compile("bit(b1,0)").unwrap();
         assert_eq!(low_bit.eval_f64(&[f64::from(u32::MAX)]), 1.0);
         assert!(low_bit.eval_f64(&[f64::from(u32::MAX) + 1.0]).is_nan());
+        let bitand_low = ExprProgram::compile("bitand(b1,1)").unwrap();
+        assert_eq!(bitand_low.eval_f64(&[f64::from(u32::MAX)]), 1.0);
     }
 
     #[test]
