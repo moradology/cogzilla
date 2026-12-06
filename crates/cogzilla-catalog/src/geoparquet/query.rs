@@ -3,9 +3,9 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::sync::Arc;
 
 use cogzilla_io::ByteStore;
-use cogzilla_parquet::{decode_row_group_leaves, plan_row_group_leaves};
+use cogzilla_parquet::{SpatialBoundEvidence, decode_row_group_leaves, plan_row_group_leaves};
 use crate::coverage::{
-    Coverage, Polygon, SampleGrid, WkbDecodeError, decode_wkb_structured, wkb_envelope,
+    Coverage, Polygon, SampleGrid, WkbDecodeError, decode_wkb_with_edges, walk_catalog_wkb,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
@@ -13,9 +13,9 @@ use crate::CatalogError;
 use crate::catalog::{CatalogQuery, CatalogScene};
 use crate::cql2::{
     ColumnStatSummary, Cql2Filter, PropertyBound, PruneDecision, RowValue,
-    summary_from_parquet_stats,
+    scale_ts_to_ns, summary_from_parquet_stats,
 };
-use crate::datetime::{DatetimeRange, NS_PER_DAY};
+use crate::datetime::{DatetimeRange, NS_PER_DAY, format_utc_ns_rfc3339};
 
 use super::decode::{
     AssetSchema, decode_datetime_intervals_column, decoded_column_to_row_values,
@@ -72,7 +72,8 @@ impl SceneCollector {
             cov.is_full() || self.contributing >= self.scan_limit
         } else {
             self.scenes.push(scene);
-            self.scenes.len() >= self.scan_limit
+            self.contributing += 1;
+            self.contributing >= self.scan_limit
         }
     }
 }
@@ -246,7 +247,12 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
             continue;
         }
         if let Some(filter) = cql2
-            && filter.prune_row_group(&part.meta, rg, &resolve_prop) == PruneDecision::DefiniteSkip
+            && filter.prune_row_group(&part.meta, rg, &|prop| {
+                let li = resolve_prop(prop)?;
+                let leaf = &part.meta.leaves[li];
+                // RFC 3339 offsets make lexical bounds unsafe after timestamp coercion.
+                (!super::decode::is_datetime_string_leaf(leaf)).then_some(li)
+            }) == PruneDecision::DefiniteSkip
         {
             continue;
         }
@@ -336,8 +342,15 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
             Some(dc) => dc.into_flat_strings()?,
             None => vec![None; n_rows],
         };
-        let dts = match dt_leaf.and_then(|l| cols.remove(&l)) {
-            Some(dc) => dc.into_flat_strings().unwrap_or_else(|_| vec![None; n_rows]),
+        let dts = match dt_leaf
+            .and_then(|li| cols.remove(&li).map(|dc| (dc, part.meta.leaves[li].timestamp_unit())))
+        {
+            Some((dc, Some((unit, true)))) => dc
+                .into_flat_i64()?
+                .into_iter()
+                .map(|v| v.and_then(|n| format_utc_ns_rfc3339(scale_ts_to_ns(n, unit))))
+                .collect(),
+            Some((dc, _)) => dc.into_flat_strings().unwrap_or_else(|_| vec![None; n_rows]),
             None => vec![None; n_rows],
         };
         if ids.len() != n_rows || dts.len() != n_rows || cql_cols.values().any(|v| v.len() != n_rows) {
@@ -348,7 +361,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
             let bb = if let Some(bb) = row_bboxes[i] {
                 bb
             } else if let Some(wkb) = wkbs.as_ref().and_then(|v| v.get(i)).and_then(Option::as_deref) {
-                let Some(eb) = wkb_envelope(wkb).map_err(|r| {
+                let Some(eb) = walk_catalog_wkb(wkb, None, part.spherical_edges).map_err(|r| {
                     CatalogError::BadRequest(format!("invalid WKB geometry in {uri:?} row group {rg_idx} row {i}: {r}"))
                 })? else {
                     continue;
@@ -358,7 +371,7 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
                 continue;
             };
             if let Some(qb) = query_bbox
-                && (bb[2] < qb[0] || bb[0] > qb[2] || bb[3] < qb[1] || bb[1] > qb[3])
+                && SpatialBoundEvidence::KnownOuterBound(bb).can_prune_for_query(qb)
             {
                 continue;
             }
@@ -573,14 +586,8 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             // Non-early-exit / sorted path: open surviving partition footers concurrently (bounded)
             let opened_parts = open_partitions_bounded(self, &epoch, &surviving_parts).await?;
             let collected: Vec<ScannedRow> = if eff_sort_by_datetime {
-                // Bounded top-K heap over ALL matching rows across every surviving partition/row-group
-                // so the newest scene is never missed regardless of row order.
-                let heap_cap = if collector.cover.is_some() {
-                    eff_scan_limit.saturating_mul(4).max(eff_scan_limit)
-                } else {
-                    eff_scan_limit
-                };
-                let mut top_k: BinaryHeap<SortedSceneCandidate> = BinaryHeap::with_capacity(heap_cap);
+                // With coverage, even the oldest candidate may supply the first open sample.
+                let mut top_k = BinaryHeap::with_capacity(eff_scan_limit);
                 let mut seq: usize = 0;
                 self.scan_partition_wave(&epoch, opened_parts, scan_params, |rows| {
                     for (ts_ns, scene, polys) in rows {
@@ -591,7 +598,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                             polys,
                         };
                         seq += 1;
-                        if top_k.len() < heap_cap {
+                        if collector.cover.is_some() || top_k.len() < eff_scan_limit {
                             top_k.push(cand);
                         } else if let Some(mut worst) = top_k.peek_mut()
                             && cand < *worst
@@ -686,7 +693,6 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             wanted_assets,
             need_datetime,
         } = params;
-        let [west, south, east, north] = wgs84_bbox;
         let rg = &part.meta.row_groups[rg_idx];
         let n_rows = rg.num_rows.max(0) as usize;
         if n_rows == 0 {
@@ -933,17 +939,17 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             };
             let mut decoded_wkb_polys: Option<Vec<Polygon>> = None;
             let effective_bbox = if let Some(bb) = row_bbox {
-                if bb[2] < west || bb[0] > east || bb[3] < south || bb[1] > north {
+                if SpatialBoundEvidence::KnownOuterBound(bb).can_prune_for_query(wgs84_bbox) {
                     continue;
                 }
                 Some(bb)
             } else if let Some(Some(wkb)) = wkbs.get(row) {
-                match decode_wkb_structured(wkb) {
+                match decode_wkb_with_edges(wkb, part.spherical_edges) {
                     Ok(decoded) => {
                         let Some(eb) = decoded.envelope else {
                             continue;
                         };
-                        if eb[2] < west || eb[0] > east || eb[3] < south || eb[1] > north {
+                        if SpatialBoundEvidence::KnownOuterBound(eb).can_prune_for_query(wgs84_bbox) {
                             continue;
                         }
                         decoded_wkb_polys = Some(decoded.polygons);
@@ -980,7 +986,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             let polys = if let Some(p) = decoded_wkb_polys {
                 (!p.is_empty()).then_some(p)
             } else if let Some(Some(wkb)) = wkbs.get(row) {
-                match decode_wkb_structured(wkb) {
+                match decode_wkb_with_edges(wkb, part.spherical_edges) {
                     Ok(decoded) => (!decoded.polygons.is_empty()).then_some(decoded.polygons),
                     Err(WkbDecodeError::UnsupportedType(_) | WkbDecodeError::NonFinite(_)) => {
                         // Valid row bbox already exists; fall back to no polygon coverage without
@@ -989,15 +995,12 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                     }
                     Err(WkbDecodeError::Malformed(reason)) => return Err(wkb_err(&reason)),
                 }
+            } else if part.spherical_edges {
+                None
             } else {
                 effective_bbox.map(|[x0, y0, x1, y1]| {
-                    vec![vec![vec![
-                        [x0, y0],
-                        [x1, y0],
-                        [x1, y1],
-                        [x0, y1],
-                        [x0, y0],
-                    ]]]
+                    let rect = |w, e| vec![vec![[w, y0], [e, y0], [e, y1], [w, y1], [w, y0]]];
+                    if x0 > x1 { vec![rect(x0, 180.0), rect(-180.0, x1)] } else { vec![rect(x0, x1)] }
                 })
             };
 
@@ -1090,7 +1093,7 @@ fn partition_matches(
             {
                 return Some(ColumnStatSummary {
                     bound: Some(PropertyBound::TimestampNs(lo, hi)),
-                    null_count: Some(0),
+                    null_count: None,
                     num_rows: part.num_rows.map(|n| n as i64),
                 });
             }
@@ -1522,6 +1525,7 @@ mod tests {
             id_leaf: opened.id_leaf,
             asset_schema: opened.asset_schema.clone(),
             bounds_wgs84: opened.bounds_wgs84,
+            spherical_edges: opened.spherical_edges,
             prop_leaves: opened.prop_leaves.clone(),
         };
         assert_eq!(

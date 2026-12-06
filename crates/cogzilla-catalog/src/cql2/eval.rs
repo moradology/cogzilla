@@ -88,6 +88,7 @@ pub enum RowValue {
     Null,
     Bool(bool),
     Int(i64),
+    Uint(u64),
     Float(f64),
     Str(String),
     TimestampNs(i128),
@@ -190,7 +191,9 @@ pub fn summary_from_parquet_stats(
     stats: &ColumnStats,
     num_rows: i64,
 ) -> ColumnStatSummary {
-    let bound = if let Some((unit, _utc)) = leaf.timestamp_unit() {
+    let bound = if leaf.is_decimal() {
+        None
+    } else if let Some((unit, _utc)) = leaf.timestamp_unit() {
         stats
             .min_max_i64(leaf, order)
             .map(|(lo, hi)| PropertyBound::TimestampNs(scale_ts_to_ns(lo, unit), scale_ts_to_ns(hi, unit)))
@@ -379,6 +382,30 @@ fn parse_ts_or_date_obj(map: &serde_json::Map<String, Value>) -> Option<i128> {
     parse_rfc3339_to_utc_ns(raw).map(|(ns, _)| ns)
 }
 
+fn parse_interval(ends: &[Value], lookup: &impl Fn(&str) -> Option<RowValue>) -> Option<Literal> {
+    let side = |v: &Value, upper: bool| -> Option<Option<i128>> {
+        let parse = |s: &str| {
+            let (lo, hi) = parse_str_ts_interval(s)?;
+            Some(if upper { hi } else { lo })
+        };
+        if let Some(prop) = v.get("property").and_then(Value::as_str) {
+            return match lookup(prop)? {
+                RowValue::TimestampNs(ns) => Some(Some(ns)),
+                RowValue::Str(s) => parse(&s),
+                _ => None,
+            };
+        }
+        match v {
+            Value::String(s) if s == ".." => Some(None),
+            Value::String(s) => parse(s),
+            Value::Object(m) => parse(m.get("timestamp").or_else(|| m.get("date"))?.as_str()?),
+            _ => None,
+        }
+    };
+    let [start, end] = ends else { return None };
+    Some(Literal::Interval(side(start, false)?, side(end, true)?))
+}
+
 fn parse_literal(v: &Value) -> Option<Literal> {
     match v {
         Value::Null => Some(Literal::Null),
@@ -397,30 +424,8 @@ fn parse_literal(v: &Value) -> Option<Literal> {
             if let Some(ns) = parse_ts_or_date_obj(map) {
                 return Some(Literal::TimestampNs(ns));
             }
-            if let Some(ends) = map.get("interval").and_then(Value::as_array)
-                && ends.len() == 2
-            {
-                let parse_side = |item: &Value, is_upper: bool| -> Option<Option<i128>> {
-                    let raw = match item {
-                        Value::String(s) if s == ".." => return Some(None),
-                        Value::String(s) => s.as_str(),
-                        Value::Object(m) => m
-                            .get("timestamp")
-                            .or_else(|| m.get("date"))
-                            .and_then(Value::as_str)?,
-                        _ => return None,
-                    };
-                    let (ns, date_only) = parse_rfc3339_to_utc_ns(raw)?;
-                    Some(Some(if is_upper && date_only {
-                        ns + NS_PER_DAY - 1
-                    } else {
-                        ns
-                    }))
-                };
-                return Some(Literal::Interval(
-                    parse_side(&ends[0], false)?,
-                    parse_side(&ends[1], true)?,
-                ));
+            if let Some(ends) = map.get("interval").and_then(Value::as_array) {
+                return parse_interval(ends, &|_| None);
             }
             None
         }
@@ -839,6 +844,7 @@ impl From<RowValue> for EvalValue {
             RowValue::Null => Self::Null,
             RowValue::Bool(b) => Self::Bool(b),
             RowValue::Int(i) => Self::Int(i128::from(i)),
+            RowValue::Uint(i) => Self::Int(i128::from(i)),
             RowValue::Float(f) => Self::Float(f),
             RowValue::Str(s) => Self::Str(s),
             RowValue::TimestampNs(ns) => Self::TimestampNs(ns),
@@ -1097,6 +1103,9 @@ where
     F: Fn(&str) -> Option<RowValue>,
 {
     let parse_arg = |v: &Value| -> Option<(Option<i128>, Option<i128>)> {
+        if let Some(ends) = v.get("interval").and_then(Value::as_array) {
+            return literal_to_ts_interval(&parse_interval(ends, lookup)?);
+        }
         if let Some(lit) = parse_literal(v) {
             return literal_to_ts_interval(&lit);
         }
@@ -1109,34 +1118,30 @@ where
     let (Some((a0, a1)), Some((b0, b1))) = (parse_arg(left), parse_arg(right)) else {
         return TriBool::Unknown;
     };
-    let enclosed = |inner: (Option<i128>, Option<i128>), outer: (Option<i128>, Option<i128>)| {
-        outer.0.is_none_or(|os| inner.0.is_some_and(|is| is >= os))
-            && outer.1.is_none_or(|oe| inner.1.is_some_and(|ie| ie <= oe))
-    };
-    let is_disjoint = matches!((a1, b0), (Some(ae), Some(bs)) if ae < bs)
-        || matches!((a0, b1), (Some(as_), Some(be)) if as_ > be);
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Endpoint {
+        Past,
+        At(i128),
+        Future,
+    }
+    let (a0, a1) = (a0.map_or(Endpoint::Past, Endpoint::At), a1.map_or(Endpoint::Future, Endpoint::At));
+    let (b0, b1) = (b0.map_or(Endpoint::Past, Endpoint::At), b1.map_or(Endpoint::Future, Endpoint::At));
     let matched = match op {
-        "t_after" => matches!((a0, b1), (Some(s), Some(e)) if s > e),
-        "t_before" => matches!((a1, b0), (Some(e), Some(s)) if e < s),
-        "t_during" => enclosed((a0, a1), (b0, b1)),
-        "t_contains" => enclosed((b0, b1), (a0, a1)),
-        "t_intersects" => !is_disjoint,
-        "t_disjoint" => is_disjoint,
+        "t_after" => a0 > b1,
+        "t_before" => a1 < b0,
+        "t_during" => b0 <= a0 && a1 <= b1,
+        "t_contains" => a0 <= b0 && b1 <= a1,
+        "t_intersects" => a1 >= b0 && a0 <= b1,
+        "t_disjoint" => a1 < b0 || a0 > b1,
         "t_equals" => a0 == b0 && a1 == b1,
-        "t_meets" => matches!((a1, b0), (Some(ae), Some(bs)) if ae == bs),
-        "t_metBy" => matches!((a0, b1), (Some(as_), Some(be)) if as_ == be),
-        "t_starts" => a0 == b0 && matches!((a1, b1), (Some(ae), Some(be)) if ae < be),
-        "t_startedBy" => a0 == b0 && matches!((a1, b1), (Some(ae), Some(be)) if ae > be),
-        "t_finishes" => a1 == b1 && matches!((a0, b0), (Some(as_), Some(bs)) if as_ > bs),
-        "t_finishedBy" => a1 == b1 && matches!((a0, b0), (Some(as_), Some(bs)) if as_ < bs),
-        "t_overlaps" => matches!(
-            (a0, a1, b0, b1),
-            (Some(as_), Some(ae), Some(bs), Some(be)) if as_ < bs && bs < ae && ae < be
-        ),
-        "t_overlappedBy" => matches!(
-            (a0, a1, b0, b1),
-            (Some(as_), Some(ae), Some(bs), Some(be)) if bs < as_ && as_ < be && be < ae
-        ),
+        "t_meets" => a1 == b0,
+        "t_metBy" => a0 == b1,
+        "t_starts" => a0 == b0 && a1 < b1,
+        "t_startedBy" => a0 == b0 && a1 > b1,
+        "t_finishes" => a1 == b1 && a0 > b0,
+        "t_finishedBy" => a1 == b1 && a0 < b0,
+        "t_overlaps" => a0 < b0 && b0 < a1 && a1 < b1,
+        "t_overlappedBy" => b0 < a0 && a0 < b1 && b1 < a1,
         _ => return TriBool::Unknown,
     };
     if matched { TriBool::True } else { TriBool::False }
@@ -1319,6 +1324,27 @@ fn like_match(text: &str, pattern: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporal_intervals_resolve_row_endpoints_and_order_open_bounds() {
+        let row = |name: &str| match name {
+            "start" => Some(RowValue::TimestampNs(0)),
+            "finish" => Some(RowValue::TimestampNs(2_000_000_000)),
+            _ => None,
+        };
+        let closed = "INTERVAL(start,finish)";
+        let open = "INTERVAL('1970-01-01T00:00:01Z','..')";
+        for expr in [
+            format!("T_INTERSECTS({closed}, TIMESTAMP('1970-01-01T00:00:01Z'))"),
+            format!("T_OVERLAPS({closed}, {open})"),
+            format!("T_OVERLAPPEDBY({open}, {closed})"),
+            format!("T_OVERLAPS(INTERVAL('..',finish), {open})"),
+        ] {
+            let filter = Cql2Filter::parse(&expr, None).unwrap();
+            assert!(filter.eval_row(&row), "{expr}");
+            assert!(!filter.eval_row(&|_| None), "{expr}");
+        }
+    }
 
     #[test]
     fn cql2_text_and_json_prune_and_eval() {

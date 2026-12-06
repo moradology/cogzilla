@@ -46,7 +46,7 @@ pub enum SpatialBoundEvidence {
     /// Unit is proven to contain zero rows and can always be skipped spatially.
     Empty,
     /// Unit has a proven outer 2D bounding box `[xmin, ymin, xmax, ymax]` covering all rows.
-    /// A query disjoint from this box can safely prune the unit.
+    /// Geographic bounds can cross the antimeridian (west > east).
     KnownOuterBound([f64; 4]),
     /// Spatial extent cannot be proven (e.g., missing bbox columns/statistics, non-zero or
     /// unknown `null_count` on optional bbox columns, legacy `min`/`max` statistics,
@@ -74,8 +74,14 @@ impl SpatialBoundEvidence {
     pub fn can_prune_for_query(self, query: [f64; 4]) -> bool {
         match self {
             Self::Empty => true,
-            Self::KnownOuterBound([x0, y0, x1, y1]) => {
-                x1 < query[0] || x0 > query[2] || y1 < query[1] || y0 > query[3]
+            Self::KnownOuterBound([west, south, east, north]) => {
+                let [qw, qs, qe, qn] = query;
+                let intervals = |w, e| if w > e { [(w, 180.0), (-180.0, e)] } else { [(w, e); 2] };
+                north < qs
+                    || south > qn
+                    || intervals(west, east)
+                        .iter()
+                        .all(|&(w, e)| intervals(qw, qe).iter().all(|&(a, b)| e < a || b < w))
             }
             Self::Unknown => false,
         }
@@ -310,6 +316,7 @@ impl GeoCrs {
 pub struct GeoColumnMeta {
     pub encoding: String,
     pub geometry_types: Vec<String>,
+    pub spherical_edges: bool,
     /// Declared CRS when explicitly present and non-null.
     ///
     /// Prefer [`Self::crs_state`] to distinguish omitted `"crs"` ([`GeoCrsState::DefaultCrs84`])
@@ -436,6 +443,7 @@ pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>,
                 GeoColumnMeta {
                     encoding,
                     geometry_types,
+                    spherical_edges: col.get("edges").and_then(Value::as_str) == Some("spherical"),
                     crs,
                     crs_state,
                     bbox,
@@ -493,36 +501,28 @@ pub fn find_bbox_cols(
         }
     }
 
-    for prefix in ["bbox", "bounds"] {
-        if let (Some(xmin), Some(ymin), Some(xmax), Some(ymax)) = (
-            meta.leaf_by_path(&[prefix, "xmin"]),
-            meta.leaf_by_path(&[prefix, "ymin"]),
-            meta.leaf_by_path(&[prefix, "xmax"]),
-            meta.leaf_by_path(&[prefix, "ymax"]),
-        ) && let Some(cols) = check(
-            xmin.leaf_index,
-            ymin.leaf_index,
-            xmax.leaf_index,
-            ymax.leaf_index,
-        ) {
+    // A conventional name may belong to a different geometry column.
+    let geo = parse_geo_metadata(meta).ok()?;
+    let fallback_leaf = |path: &[&str]| {
+        let leaf = meta.leaf_by_path(path)?;
+        let claimed = geo
+            .iter()
+            .flat_map(|g| g.columns.values())
+            .filter_map(|c| c.covering_bbox.as_ref())
+            .any(|c| [&c.xmin, &c.ymin, &c.xmax, &c.ymax].contains(&&leaf.path));
+        (!claimed).then_some(leaf.leaf_index)
+    };
+    for prefix in [Some("bbox"), Some("bounds"), None] {
+        let find = |name| match prefix {
+            Some(group) => fallback_leaf(&[group, name]),
+            None => fallback_leaf(&[name]),
+        };
+        if let [Some(x0), Some(y0), Some(x1), Some(y1)] = ["xmin", "ymin", "xmax", "ymax"].map(find)
+            && let Some(cols) = check(x0, y0, x1, y1)
+        {
             return Some(cols);
         }
     }
-
-    if let (Some(xmin), Some(ymin), Some(xmax), Some(ymax)) = (
-        meta.leaf_by_path(&["xmin"]),
-        meta.leaf_by_path(&["ymin"]),
-        meta.leaf_by_path(&["xmax"]),
-        meta.leaf_by_path(&["ymax"]),
-    ) && let Some(cols) = check(
-        xmin.leaf_index,
-        ymin.leaf_index,
-        xmax.leaf_index,
-        ymax.leaf_index,
-    ) {
-        return Some(cols);
-    }
-
     None
 }
 
@@ -564,19 +564,20 @@ fn extract_rg_bbox_evidence_inner(
         }
         st.min_max_f64(leaf, column_order(li))
     };
-    let Some((xmin, _)) = stat_for(bb.xmin) else {
+    let Some((xmin, max_west)) = stat_for(bb.xmin) else {
         return SpatialBoundEvidence::Unknown;
     };
     let Some((ymin, _)) = stat_for(bb.ymin) else {
         return SpatialBoundEvidence::Unknown;
     };
-    let Some((_, xmax)) = stat_for(bb.xmax) else {
+    let Some((min_east, xmax)) = stat_for(bb.xmax) else {
         return SpatialBoundEvidence::Unknown;
     };
     let Some((_, ymax)) = stat_for(bb.ymax) else {
         return SpatialBoundEvidence::Unknown;
     };
-    if xmin > xmax || ymin > ymax {
+    // Independent extrema enclose every row only if no west endpoint can exceed its east.
+    if max_west > min_east || ymin > ymax {
         return SpatialBoundEvidence::Unknown;
     }
     SpatialBoundEvidence::KnownOuterBound([xmin, ymin, xmax, ymax])
@@ -875,6 +876,15 @@ mod tests {
                 ymax: 35.0,
             })
         );
+
+        let mut wrapped = make_rg(2, Some(0), false);
+        wrapped.columns = vec![
+            make_col(0., 179., Some(0), false),
+            make_col(0., 0., Some(0), false),
+            make_col(-179., 0., Some(0), false),
+            make_col(0., 0., Some(0), false),
+        ];
+        assert_eq!(extract_rg_bbox_evidence(&wrapped, bbox_cols, &leaves), SpatialBoundEvidence::Unknown);
 
         // Legacy min/max stats are rejected
         let legacy_rg = make_rg(2, Some(0), true);

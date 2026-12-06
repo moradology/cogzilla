@@ -86,6 +86,7 @@ struct OpenedPartition {
     tail: cogzilla_io::PinnedTailReader,
     meta: Arc<FileMetaData>,
     bbox_cols: Option<BboxCols>,
+    spherical_edges: bool,
     rg_bounds: Vec<SpatialBoundEvidence>,
     geometry_leaf: Option<usize>,
     datetime_leaf: Option<usize>,

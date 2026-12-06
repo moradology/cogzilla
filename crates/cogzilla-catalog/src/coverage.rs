@@ -64,6 +64,7 @@ struct CatalogWkbVisitor<'a> {
     env: Option<[f64; 4]>,
     polygons: Option<&'a mut Vec<Polygon>>,
     current_polygon: Option<Polygon>,
+    spherical_edges: bool,
 }
 
 impl WkbVisitor for CatalogWkbVisitor<'_> {
@@ -76,6 +77,10 @@ impl WkbVisitor for CatalogWkbVisitor<'_> {
     }
 
     fn on_linestring(&mut self, coords: WkbCoordIter<'_>) -> Result<(), WkbDecodeError> {
+        // The vertex envelope need not enclose a great-circle arc.
+        if self.spherical_edges && coords.len() > 1 {
+            self.env = Some([-180.0, -90.0, 180.0, 90.0]);
+        }
         for xy in coords {
             extend_envelope(&mut self.env, xy)?;
         }
@@ -90,6 +95,9 @@ impl WkbVisitor for CatalogWkbVisitor<'_> {
     }
 
     fn on_ring(&mut self, coords: WkbCoordIter<'_>) -> Result<(), WkbDecodeError> {
+        if self.spherical_edges {
+            return self.on_linestring(coords);
+        }
         let mut ring = self.current_polygon.as_ref().map(|_| Ring::with_capacity(coords.len()));
         for xy in coords {
             extend_envelope(&mut self.env, xy)?;
@@ -111,14 +119,16 @@ impl WkbVisitor for CatalogWkbVisitor<'_> {
     }
 }
 
-fn walk_catalog_wkb(
+pub(crate) fn walk_catalog_wkb(
     wkb: &[u8],
     polygons: Option<&mut Vec<Polygon>>,
+    spherical_edges: bool,
 ) -> Result<Option<[f64; 4]>, WkbDecodeError> {
     let mut visitor = CatalogWkbVisitor {
         env: None,
         polygons,
         current_polygon: None,
+        spherical_edges,
     };
     let consumed = walk_wkb(wkb, true, &mut visitor)?;
     if consumed != wkb.len() {
@@ -133,8 +143,12 @@ fn walk_catalog_wkb(
 /// Decode both the 2D `[xmin, ymin, xmax, ymax]` envelope and any polygons of an ISO WKB / EWKB
 /// geometry in a single checked pass, returning a structured [`WkbDecodeError`].
 pub fn decode_wkb_structured(wkb: &[u8]) -> Result<DecodedWkb, WkbDecodeError> {
+    decode_wkb_with_edges(wkb, false)
+}
+
+pub(crate) fn decode_wkb_with_edges(wkb: &[u8], spherical: bool) -> Result<DecodedWkb, WkbDecodeError> {
     let mut polygons = Vec::new();
-    let envelope = walk_catalog_wkb(wkb, Some(&mut polygons))?;
+    let envelope = walk_catalog_wkb(wkb, (!spherical).then_some(&mut polygons), spherical)?;
     Ok(DecodedWkb { envelope, polygons })
 }
 
@@ -162,7 +176,7 @@ pub fn polygons_from_wkb(wkb: &[u8]) -> Option<Vec<Polygon>> {
 /// - `Ok(None)` for a valid empty geometry (e.g., `POINT EMPTY`, `LINESTRING EMPTY`, empty collection).
 /// - `Err(reason)` for malformed, truncated, unsupported, or trailing-garbage WKB payloads.
 pub fn wkb_envelope(wkb: &[u8]) -> Result<Option<[f64; 4]>, String> {
-    walk_catalog_wkb(wkb, None).map_err(|e| e.to_string())
+    walk_catalog_wkb(wkb, None, false).map_err(|e| e.to_string())
 }
 
 /// The samples of a request and which of them a footprint has covered so far.
@@ -290,7 +304,7 @@ impl Coverage {
                 let lat = self.row_lat[row];
                 self.crossings.clear();
                 for ring in polygon {
-                    for (a, b) in ring.iter().zip(ring.iter().skip(1)) {
+                    for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
                         if (a[1] <= lat) != (b[1] <= lat) {
                             self.crossings.push(a[0] + (lat - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
                         }
@@ -368,6 +382,13 @@ mod tests {
         assert_eq!(SampleGrid::for_image(4096, 10, false), Some(SampleGrid { cols: 4096, rows: 10, mercator_rows: false }));
         assert_eq!(SampleGrid::for_image(4097, 10, false), None);
         assert_eq!(SampleGrid::for_image(0, 10, false), None);
+    }
+
+    #[test]
+    fn implicit_closing_edge_fills_all_four_samples() {
+        let area = [vec![vec![[0., 0.], [2., 0.], [2., 2.], [0., 2.]]]];
+        let mut coverage = Coverage::new(&area, grid(2)).unwrap();
+        assert_eq!(coverage.add(&area), 4);
     }
 
     #[test]

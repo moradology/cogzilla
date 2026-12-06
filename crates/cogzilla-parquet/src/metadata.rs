@@ -1141,6 +1141,8 @@ pub enum PageType {
 #[derive(Debug, Clone)]
 pub enum PageHeaderKind {
     Data {
+        def_encoding: Encoding,
+        rep_encoding: Encoding,
         num_values: usize,
         encoding: Encoding,
     },
@@ -1193,8 +1195,8 @@ pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetErro
             }
             (2, CompactType::I32) => uncompressed_page_size = r.read_i32()?,
             (3, CompactType::I32) => compressed_page_size = r.read_i32()?,
-            (5, CompactType::Struct) => data_hdr = Some(read_v1_or_dict_page_header(&mut r)?),
-            (7, CompactType::Struct) => dict_hdr = Some(read_v1_or_dict_page_header(&mut r)?),
+            (5, CompactType::Struct) => data_hdr = Some(read_v1_or_dict_page_header(&mut r, false)?),
+            (7, CompactType::Struct) => dict_hdr = Some(read_v1_or_dict_page_header(&mut r, true)?),
             (8, CompactType::Struct) => v2_hdr = Some(read_data_page_header_v2(&mut r)?),
             (_, w) => r.skip_value(w)?,
         }
@@ -1204,24 +1206,12 @@ pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetErro
         return Err(ParquetError::Format("negative Parquet page size".into()));
     }
     let kind = match page_type {
-        PageType::DataPage => {
-            let (num_values, encoding) = data_hdr.ok_or_else(|| {
-                ParquetError::Format("missing data_page_header in DATA_PAGE".into())
-            })?;
-            PageHeaderKind::Data {
-                num_values,
-                encoding,
-            }
-        }
-        PageType::DictionaryPage => {
-            let (num_values, encoding) = dict_hdr.ok_or_else(|| {
-                ParquetError::Format("missing dictionary_page_header".into())
-            })?;
-            PageHeaderKind::Dictionary {
-                num_values,
-                encoding,
-            }
-        }
+        PageType::DataPage => data_hdr.ok_or_else(|| {
+            ParquetError::Format("missing data_page_header in DATA_PAGE".into())
+        })?,
+        PageType::DictionaryPage => dict_hdr.ok_or_else(|| {
+            ParquetError::Format("missing dictionary_page_header".into())
+        })?,
         PageType::DataPageV2 => v2_hdr.ok_or_else(|| {
             ParquetError::Format("missing data_page_header_v2 in DATA_PAGE_V2".into())
         })?,
@@ -1240,21 +1230,32 @@ pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetErro
 }
 
 /// Both `DataPageHeader` and `DictionaryPageHeader` carry `(1: num_values, 2: encoding)` as their
-/// first two i32 fields; all other fields are skipped.
-fn read_v1_or_dict_page_header(r: &mut CompactReader<'_>) -> Result<(usize, Encoding), ParquetError> {
+/// first two i32 fields. V1 data headers additionally encode definition and repetition levels.
+fn read_v1_or_dict_page_header(
+    r: &mut CompactReader<'_>,
+    dictionary: bool,
+) -> Result<PageHeaderKind, ParquetError> {
     let mut last = 0i16;
     let mut num_values = 0i32;
     let mut encoding = Encoding::Plain;
+    let mut def_encoding = Encoding::Rle;
+    let mut rep_encoding = Encoding::Rle;
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
             (1, CompactType::I32) => num_values = r.read_i32()?,
             (2, CompactType::I32) => encoding = Encoding::from_i32(r.read_i32()?)?,
+            (3, CompactType::I32) if !dictionary => def_encoding = Encoding::from_i32(r.read_i32()?)?,
+            (4, CompactType::I32) if !dictionary => rep_encoding = Encoding::from_i32(r.read_i32()?)?,
             (_, w) => r.skip_value(w)?,
         }
     }
     let num_values = usize::try_from(num_values)
         .map_err(|_| ParquetError::Format(format!("negative Parquet page num_values: {num_values}")))?;
-    Ok((num_values, encoding))
+    Ok(if dictionary {
+        PageHeaderKind::Dictionary { num_values, encoding }
+    } else {
+        PageHeaderKind::Data { num_values, encoding, def_encoding, rep_encoding }
+    })
 }
 
 fn read_data_page_header_v2(r: &mut CompactReader<'_>) -> Result<PageHeaderKind, ParquetError> {

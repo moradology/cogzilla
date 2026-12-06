@@ -3336,3 +3336,159 @@ fn resolve_child_uri_handles_slash_in_signed_url_query_1701() {
         "/data/survey#2/part2.parquet"
     );
 }
+
+#[tokio::test]
+async fn spatial_queries_respect_wrapped_boxes_geometry_ownership_and_spherical_edges() {
+    use cogzilla_parquet::writer::{
+        ParquetWriterOptions, WriteColumn as Col, WriteColumnData::*, write_parquet,
+    };
+
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    let check = async |name: &str, geo: Value, mut cols: Vec<Col>, query: [f64; 4], expected: usize| {
+        let uri = format!("mem://{name}.parquet");
+        let n = cols[0].data.len();
+        cols.push(Col::required("href", Utf8(vec![Some("https://example.org/hit.tif".into()); n])));
+        let options = ParquetWriterOptions {
+            key_value_metadata: [("geo".into(), geo.to_string())].into(),
+            ..Default::default()
+        };
+        store.insert(uri.clone(), write_parquet(&cols, &options).unwrap());
+        let cat = GeoparquetCatalog::open(store.clone(), &uri, Default::default()).await.unwrap();
+        assert_eq!(cat.query_wgs84(query, None).await.unwrap().len(), expected, "{name}");
+        assert_eq!(
+            query_geoparquet_extents(&*store, &uri, Some(query), None).await.unwrap().len(),
+            expected,
+            "{name}"
+        );
+    };
+    let meta = |columns| serde_json::json!({"version":"1.1.0","primary_column":"geometry","columns":columns});
+    let wrapped = [177., -20., -178., -16.];
+    for (name, query, expected) in [
+        ("file-east", [178., -19., 180., -17.], 1),
+        ("file-west", [-180., -19., -179., -17.], 1),
+        ("file-gap", [0., -19., 1., -17.], 0),
+    ] {
+        let file = meta(serde_json::json!({"geometry":{"encoding":"WKB","bbox":wrapped}}));
+        check(name, file, vec![Col::required("bbox", BboxStruct(vec![wrapped]))], query, expected).await;
+    }
+
+    let cols = vec![Col::required("bbox", BboxStruct(vec![[179., 0., -179., 0.], [0.; 4]]))];
+    check(
+        "wrapped-row",
+        meta(serde_json::json!({"geometry":{"encoding":"WKB"}})),
+        cols,
+        [179., 0., 179., 0.],
+        1,
+    )
+    .await;
+
+    let geometries = serde_json::json!({
+        "geometry":{"encoding":"WKB"},
+        "secondary":{"encoding":"WKB","covering":{"bbox":{
+            "xmin":["bbox","xmin"],"ymin":["bbox","ymin"],"xmax":["bbox","xmax"],"ymax":["bbox","ymax"]
+        }}}
+    });
+    let cols = vec![
+        Col::required("geometry", Binary(vec![Some(encode_wkb_point_le(0., 0.))])),
+        Col::required("secondary", Binary(vec![Some(encode_wkb_point_le(50., 50.))])),
+        Col::required("bbox", BboxStruct(vec![[50.; 4]])),
+    ];
+    check("secondary", meta(geometries), cols, [-1., -1., 1., 1.], 1).await;
+
+    let line = encode_wkb_linestring_le(&[[-45., 60.], [45., 60.]]);
+    for (edges, expected) in [("spherical", 1), ("planar", 0)] {
+        let metadata = meta(serde_json::json!({"geometry":{"encoding":"WKB","edges":edges}}));
+        check(
+            edges,
+            metadata,
+            vec![Col::required("geometry", Binary(vec![Some(line.clone())]))],
+            [-1., 67., 1., 68.],
+            expected,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn sorted_scan_limit_counts_contributions_and_extents_use_timestamp_units() {
+    let rows = ["first", "second", "third", "fourth", "fifth"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| RichStacRow {
+            id,
+            collection: "test",
+            bbox: if i == 4 { [0., 0., 2., 2.] } else { [0., 0., 0.5, 0.5] },
+            datetime_ms: 1004 - i as i64,
+            cloud_cover: 0.,
+            platform: "test",
+            red_href: "https://example.org/red.tif",
+            nir_href: "https://example.org/nir.tif",
+        })
+        .collect();
+    let uri = "mem://sorted.parquet";
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    store.insert(uri, build_rich_stac_geoparquet(&[rows], false).0);
+    let cat = GeoparquetCatalog::open(store.clone(), uri, Default::default()).await.unwrap();
+    let q = CatalogQuery {
+        scan_limit: Some(1),
+        sort_by_datetime: Some(true),
+        allow_coverage_pruning: true,
+        ..Default::default()
+    };
+    let grid = Some(SampleGrid { cols: 1, rows: 1, mercator_rows: false });
+    let hits = cat.query_scenes_wgs84_with_opts([0., 0., 2., 2.], grid, &q).await.unwrap();
+    assert_eq!(hits.iter().map(|s| s.id.as_deref()).collect::<Vec<_>>(), [Some("fifth")]);
+    let extents = query_geoparquet_extents(&*store, uri, None, None).await.unwrap();
+    assert_eq!(extents[4].timestamp.as_deref(), Some("1970-01-01T00:00:01Z"));
+}
+
+#[tokio::test]
+async fn temporal_filters_keep_offset_equivalents_open_intervals_and_null_datetimes() {
+    use cogzilla_parquet::writer::{
+        ParquetWriterOptions, WriteColumn as Col, WriteColumnData::*, write_parquet,
+    };
+
+    let store = Arc::new(cogzilla_io::MemoryByteStore::new());
+    let uri = "mem://time/items.parquet";
+    let cols = [
+        Col::required("bbox", BboxStruct(vec![[0., 0., 1., 1.]; 2])),
+        Col::required("href", Utf8(vec![Some("https://example.org/hit.tif".into()); 2])),
+        Col::required(
+            "datetime",
+            Utf8(vec![Some("2024-01-01T01:00:00+01:00".into()), Some("1970-01-01T00:00:00Z/..".into())]),
+        ),
+    ];
+    store.insert(
+        uri,
+        write_parquet(&cols, &ParquetWriterOptions { row_group_size: 1, ..Default::default() }).unwrap(),
+    );
+    let filter = crate::cql2::Cql2Filter::parse("datetime = '2024-01-01T00:00:00Z'", None).unwrap();
+    let extents = query_geoparquet_extents(&*store, uri, None, Some(&filter)).await.unwrap();
+    assert_eq!(extents.len(), 1);
+    assert_eq!(extents[0].timestamp.as_deref(), Some("2024-01-01T01:00:00+01:00"));
+
+    let cat = GeoparquetCatalog::open(store.clone(), uri, Default::default()).await.unwrap();
+    let q = CatalogQuery { datetime: Some("1970-01-01T00:00:01Z".into()), ..Default::default() };
+    assert_eq!(cat.query_scenes_wgs84_with_opts([0., 0., 1., 1.], None, &q).await.unwrap().len(), 1);
+
+    // Only the interval row belongs to this January partition.
+    let jan = "mem://time/january.parquet";
+    store.insert(
+        jan,
+        build_parity_stac_geoparquet(&[vec![ParityRow {
+            id: "interval",
+            bbox: [0., 0., 1., 1.],
+            datetime: None,
+            start_datetime: Some("2024-01-01"),
+            end_datetime: Some("2024-01-31"),
+            assets_json: r#"{"visual":{"href":"https://example.org/hit.tif"}}"#,
+        }]]),
+    );
+    let manifest =
+        serde_json::json!({"partitions":[{"href":"january.parquet","datetime":"2024-01","num_rows":1}]});
+    store.insert("mem://time/manifest.json", serde_json::to_vec(&manifest).unwrap());
+    let cat = GeoparquetCatalog::open(store, "mem://time/manifest.json", Default::default()).await.unwrap();
+    let q = CatalogQuery { filter: Some("datetime IS NULL".into()), ..Default::default() };
+    let hits = cat.query_scenes_wgs84_with_opts([0., 0., 1., 1.], None, &q).await.unwrap();
+    assert_eq!(hits.iter().map(|s| s.id.as_deref()).collect::<Vec<_>>(), [Some("interval")]);
+}
