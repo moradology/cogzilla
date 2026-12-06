@@ -121,37 +121,23 @@ impl TileWindow {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct StitchTileSpec {
+pub(crate) struct StitchTileSpec<T = f32> {
     pub(crate) band_in_tile: usize,
     pub(crate) tile_w: usize,
     pub(crate) tile_h: usize,
     pub(crate) eff_nodata: Option<f64>,
-    pub(crate) scale_off: Option<(f32, f32)>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct StitchTileSpecF64 {
-    pub(crate) band_in_tile: usize,
-    pub(crate) tile_w: usize,
-    pub(crate) tile_h: usize,
-    pub(crate) eff_nodata: Option<f64>,
-    pub(crate) scale_off: Option<(f64, f64)>,
+    pub(crate) scale_off: Option<(T, T)>,
 }
 
 impl TileWindow {
-    pub(crate) fn stitch_tiles_into(
+    fn for_each_tile_rect(
         &self,
         tiles: &[Option<Arc<DecodedTile>>],
-        spec: StitchTileSpec,
-        dst: &mut [f32],
+        band_in_tile: usize,
+        tile_w: usize,
+        tile_h: usize,
+        mut copy_rect: impl FnMut(&cogzilla_codec::BandData, usize, usize, usize, usize, usize, usize),
     ) {
-        let StitchTileSpec {
-            band_in_tile,
-            tile_w,
-            tile_h,
-            eff_nodata,
-            scale_off,
-        } = spec;
         for (bi, tile_opt) in tiles.iter().enumerate() {
             let Some(band) = tile_opt.as_ref().and_then(|t| t.bands.get(band_in_tile)) else {
                 continue;
@@ -160,13 +146,29 @@ impl TileWindow {
             let tile_y0 = (self.ty0 + bi / self.blocks_x) * tile_h;
             let (rx0, rx1) = (self.c0.max(tile_x0), self.c1.min(tile_x0 + tile_w));
             let (ry0, ry1) = (self.r0.max(tile_y0), self.r1.min(tile_y0 + tile_h));
-            cogzilla_kernel::copy_band_data_rect_to_f32(
-                &band.data, tile_w, rx0 - tile_x0, ry0 - tile_y0,
-                rx1.saturating_sub(rx0), ry1.saturating_sub(ry0),
-                dst, self.win_w, rx0 - self.c0, ry0 - self.r0,
-                eff_nodata, scale_off, true,
+            copy_rect(
+                &band.data,
+                rx0 - tile_x0,
+                ry0 - tile_y0,
+                rx1.saturating_sub(rx0),
+                ry1.saturating_sub(ry0),
+                rx0 - self.c0,
+                ry0 - self.r0,
             );
         }
+    }
+
+    pub(crate) fn stitch_tiles_into(
+        &self,
+        tiles: &[Option<Arc<DecodedTile>>],
+        spec: StitchTileSpec<f32>,
+        dst: &mut [f32],
+    ) {
+        self.for_each_tile_rect(tiles, spec.band_in_tile, spec.tile_w, spec.tile_h, |data, lx0, ly0, w, h, dx0, dy0| {
+            cogzilla_kernel::copy_band_data_rect_to_f32(
+                data, spec.tile_w, lx0, ly0, w, h, dst, self.win_w, dx0, dy0, spec.eff_nodata, spec.scale_off, true,
+            );
+        });
     }
 
     pub(crate) fn stitch_tiles(
@@ -179,42 +181,21 @@ impl TileWindow {
         scale_off: Option<(f32, f32)>,
     ) -> Vec<f32> {
         let mut pixels = vec![f32::NAN; self.n_px];
-        self.stitch_tiles_into(
-            tiles,
-            StitchTileSpec { band_in_tile, tile_w, tile_h, eff_nodata, scale_off },
-            &mut pixels,
-        );
+        self.stitch_tiles_into(tiles, StitchTileSpec { band_in_tile, tile_w, tile_h, eff_nodata, scale_off }, &mut pixels);
         pixels
     }
 
     pub(crate) fn stitch_tiles_into_f64(
         &self,
         tiles: &[Option<Arc<DecodedTile>>],
-        spec: StitchTileSpecF64,
+        spec: StitchTileSpec<f64>,
         dst: &mut [f64],
     ) {
-        let StitchTileSpecF64 {
-            band_in_tile,
-            tile_w,
-            tile_h,
-            eff_nodata,
-            scale_off,
-        } = spec;
-        for (bi, tile_opt) in tiles.iter().enumerate() {
-            let Some(band) = tile_opt.as_ref().and_then(|t| t.bands.get(band_in_tile)) else {
-                continue;
-            };
-            let tile_x0 = (self.tx0 + bi % self.blocks_x) * tile_w;
-            let tile_y0 = (self.ty0 + bi / self.blocks_x) * tile_h;
-            let (rx0, rx1) = (self.c0.max(tile_x0), self.c1.min(tile_x0 + tile_w));
-            let (ry0, ry1) = (self.r0.max(tile_y0), self.r1.min(tile_y0 + tile_h));
+        self.for_each_tile_rect(tiles, spec.band_in_tile, spec.tile_w, spec.tile_h, |data, lx0, ly0, w, h, dx0, dy0| {
             cogzilla_kernel::copy_band_data_rect_to_f64(
-                &band.data, tile_w, rx0 - tile_x0, ry0 - tile_y0,
-                rx1.saturating_sub(rx0), ry1.saturating_sub(ry0),
-                dst, self.win_w, rx0 - self.c0, ry0 - self.r0,
-                eff_nodata, scale_off, true,
+                data, spec.tile_w, lx0, ly0, w, h, dst, self.win_w, dx0, dy0, spec.eff_nodata, spec.scale_off, true,
             );
-        }
+        });
     }
 
     pub(crate) fn stitch_tiles_f64(
@@ -227,11 +208,7 @@ impl TileWindow {
         scale_off: Option<(f64, f64)>,
     ) -> Vec<f64> {
         let mut pixels = vec![f64::NAN; self.n_px];
-        self.stitch_tiles_into_f64(
-            tiles,
-            StitchTileSpecF64 { band_in_tile, tile_w, tile_h, eff_nodata, scale_off },
-            &mut pixels,
-        );
+        self.stitch_tiles_into_f64(tiles, StitchTileSpec { band_in_tile, tile_w, tile_h, eff_nodata, scale_off }, &mut pixels);
         pixels
     }
 }
@@ -895,7 +872,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
                     }
                     win.stitch_tiles_into_f64(
                         tiles,
-                        StitchTileSpecF64 {
+                        StitchTileSpec {
                             band_in_tile: (b1 - 1) as usize,
                             tile_w: win.tw,
                             tile_h: win.th,
