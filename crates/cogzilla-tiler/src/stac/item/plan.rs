@@ -131,17 +131,15 @@ pub fn plan_multi_epoch_stac(
             .or_else(|| {
                 (!top_bidx.is_empty() && asset_entries.len() <= 1).then(|| top_bidx.to_vec())
             });
-        let zarr_opts = entry
-            .map(|e| StacZarrSlotOpts {
-                variable: e.variable.clone(),
-                group: e.group.clone(),
-                sel: e.sel.clone(),
-                bidx_0based: explicit_bidx
-                    .as_ref()
-                    .and_then(|b| b.first())
-                    .map(|&v| u64::from(v.saturating_sub(1))),
-            })
-            .unwrap_or_default();
+        let zarr_opts = StacZarrSlotOpts {
+            variable: entry.and_then(|e| e.variable.clone()),
+            group: entry.and_then(|e| e.group.clone()),
+            sel: entry.map(|e| e.sel.clone()).unwrap_or_default(),
+            bidx_0based: explicit_bidx
+                .as_ref()
+                .and_then(|b| b.first())
+                .map(|&v| u64::from(v.saturating_sub(1))),
+        };
         out.push(EpochAssetSelection {
             epoch_1based: epoch,
             asset_name: asset_name.to_string(),

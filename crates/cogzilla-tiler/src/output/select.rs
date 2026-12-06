@@ -21,14 +21,14 @@ pub(crate) use crate::encode::GEOTIFF_CONTENT_TYPE;
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use compat::{
-    OutputInputs, StacAssetLike, geotiff_render_format, parse_ext_format, reads_type,
+    OutputInputs, StacAssetLike, geotiff_render_format, masked_f32_render_format, parse_ext_format, reads_type,
     render_output_format, u16_png_render_format, wants_f32_geotiff, wants_u16_png,
     widest_sample_type, wrap_geotiff_fmt, wrap_geotiff_fmt_with_nodata,
 };
 #[cfg(not(feature = "server-compat"))]
 #[allow(unused_imports)]
 pub(crate) use compat::{
-    OutputInputs, StacAssetLike, geotiff_render_format, parse_ext_format, reads_type,
+    OutputInputs, StacAssetLike, geotiff_render_format, masked_f32_render_format, parse_ext_format, reads_type,
     render_output_format, u16_png_render_format, wants_f32_geotiff, wants_u16_png,
     widest_sample_type, wrap_geotiff_fmt, wrap_geotiff_fmt_with_nodata,
 };
@@ -458,19 +458,8 @@ mod compat {
                 } else {
                     OutputFormat::RawF64
                 }
-            } else if q.return_mask
-                && source_cog.is_some_and(|c| {
-                    let full = c.index.full_res();
-                    cogzilla_codec::alpha_channel_index(
-                        full.samples_per_pixel as usize,
-                        &full.extra_samples,
-                    )
-                    .is_some()
-                })
-            {
-                OutputFormat::Npy
             } else {
-                OutputFormat::RawF32
+                masked_f32_render_format(source_cog, q.return_mask)
             }
         } else if fmt == OutputFormat::Npy && can_exact_f64 {
             OutputFormat::NpyF64
@@ -503,10 +492,10 @@ mod compat {
             && (bands.output_bands() + usize::from(q.return_mask)) <= 4
     }
 
-    /// Intermediate render format for 16-bit PNG output: uses [`OutputFormat::Npy`] when
-    /// `return_mask` is enabled on a source with an alpha band so continuous 16-bit alpha
-    /// (`1..=65534`) is preserved instead of binarized, and [`OutputFormat::RawF32`] otherwise.
-    pub fn u16_png_render_format(
+    pub use masked_f32_render_format as u16_png_render_format;
+
+    /// Preserve continuous source alpha in an NPY mask plane when a mask is requested.
+    pub fn masked_f32_render_format(
         source_cog: Option<&cogzilla_io::OpenedCog>,
         return_mask: bool,
     ) -> OutputFormat {
@@ -538,7 +527,7 @@ mod compat {
         if wants_u16_png(fmt, ct, q, bands, sample_type)
             && source_cog.is_none_or(|c| miniswhite_visual_max(c).is_none())
         {
-            u16_png_render_format(source_cog, q.return_mask)
+            masked_f32_render_format(source_cog, q.return_mask)
         } else {
             geotiff_render_format(fmt, ct, q, source_cog, bands, sample_type, allow_f64)
         }
