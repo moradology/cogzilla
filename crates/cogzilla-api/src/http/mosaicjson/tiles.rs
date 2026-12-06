@@ -3,7 +3,7 @@
 
 use cogzilla_tiler::mosaic::catalog_ops::{ResolvedMosaic, flatten_grouped_hrefs};
 use crate::http::mosaicjson::{MosaicEndpoint, mosaic_reader, query_scenes_3857, query_scenes_wgs84};
-use crate::http::statistics::{FailedAssetSink, dispatch_geojson_stats};
+use crate::http::statistics::FailedAssetSink;
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::{OutputFormat, pixel_selection::Selection};
 use cogzilla_tiler::mosaic::engine::MAX_MOSAIC_SCENES_PER_TILE;
@@ -11,7 +11,7 @@ use cogzilla_tiler::deps::proj::TileCoord;
 use cogzilla_tiler::deps::raster::SampleType;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
-use crate::http::array_resolve::{array_asked, attach_x_assets, finalize_image_output_with_nodata, mosaic_array_in_its_type};
+use crate::http::array_resolve::{array_asked, finalize_image_output_with_nodata, mosaic_array_in_its_type};
 use crate::http::format::wrap_geotiff_fmt;
 use crate::http::geo::bbox_to_wgs84;
 use crate::http::mosaic_composite::{
@@ -22,10 +22,10 @@ use crate::http::mosaic_render::{default_raw_band_count, open_first_mosaic_scene
 use crate::http::ogc::{TileRequestParams, build_stats_options, build_tile_request, build_tile_request_for_tms};
 use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, plain_resp, read_limited_body};
+use crate::http::request_helpers::{TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache};
 use crate::http::responses::{attach_tile_geo_headers, to_http_response, to_http_response_cached};
 use crate::stats::{PolygonMask, encode_auto_image};
-use hyper::{Method, Request, StatusCode};
+use hyper::{Method, Request};
 use std::sync::Arc;
 use cogzilla_tiler::mosaic::catalog_ops::{
     empty_mosaic_tile_bytes, empty_mosaic_tile_error,
@@ -359,10 +359,7 @@ where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
-    let accept_hdr = req.headers().get(hyper::header::ACCEPT).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let ndjson = crate::http::statistics::wants_ndjson(accept_hdr.as_deref(), pq.format_param.as_deref());
-    let body_bytes = if *method == Method::POST { read_limited_body(req.into_body()).await? } else { Bytes::new() };
-    crate::http::statistics::reject_zones_url_with_body(pq.zones_url.as_deref(), &body_bytes)?;
+    let (ndjson, body_bytes) = crate::http::statistics::prepare_statistics_request(method, &pq, req).await?;
 
     let mosaic = Arc::new(endpoint.resolve(engine).await?);
     let (bounds, stats_opts, pq_shared) = (mosaic.effective_bounds_wgs84(), build_stats_options(&pq, false)?, Arc::new(pq.clone()));
@@ -388,23 +385,14 @@ where
         })
     };
 
-    if let Some(zones_url) = pq.zones_url.as_deref() {
-        return crate::http::statistics::execute_zones_statistics(
-            engine, &pq, zones_url, pq.coord_crs.as_ref(), mosaic.bounds_wgs84(), ndjson,
-            move |mask, bbox| compute_for_mask(mask, bbox),
-        ).await;
-    }
-    if *method == Method::GET || body_bytes.is_empty() {
+    if pq.zones_url.is_none() && (*method == Method::GET || body_bytes.is_empty()) {
         let (_, scenes) = query_scenes_wgs84(&mosaic, bounds, &pq, None).await?;
         let (json, used, failed) = compute_mosaic_scenes_statistics_with_fold(engine, &scenes, bounds, None, &pq, &stats_opts).await?;
-        let mut resp = plain_resp(StatusCode::OK, Bytes::from(json.to_string()), "application/json");
-        attach_x_assets(&mut resp, &used);
-        crate::tile_cache::attach_failed_assets(&mut resp, &failed);
-        return Ok(resp);
+        return Ok(crate::http::statistics::json_stats_with_assets_resp(&json, &used, &failed));
     }
-    let mut resp = dispatch_geojson_stats(&body_bytes, pq.coord_crs.as_ref(), pq.return_geometry, ndjson, true, compute_for_mask).await?;
-    failed_sink.attach(&mut resp);
-    Ok(resp)
+    crate::http::statistics::dispatch_zones_or_geojson_stats(
+        engine, &pq, &body_bytes, pq.coord_crs.as_ref(), mosaic.bounds_wgs84(), ndjson, true, Some(&failed_sink), compute_for_mask,
+    ).await
 }
 
 #[cfg(test)]

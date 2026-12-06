@@ -107,33 +107,25 @@ pub(super) async fn handle_statistics(
 
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
 
+    let ds_bounds = reader.info().bounds_wgs84;
     let runner = ZarrMaskRunner {
         reader: Arc::clone(&reader),
         q: q.clone(),
         bands: Arc::clone(&bands),
     };
-    if let Some(zones_url) = q.common.zones_url.as_deref() {
-        let ds_bounds = reader.info().bounds_wgs84;
-        return super::super::statistics::execute_zones_statistics(
-            engine, &q.common, zones_url, coord_crs_model.as_ref(), Some(ds_bounds), ndjson,
-            move |mask, _| {
-                let r = runner.clone();
-                async move { Ok((r.run(mask).await?, Vec::new())) }
-            },
-        )
-        .await;
-    }
-
     let compute_for_mask = Arc::new(move |mask: Arc<PolygonMask>, _: [f64; 4]| {
         let r = runner.clone();
         async move { Ok((r.run(mask).await?, Vec::new())) }
     });
-    super::super::statistics::dispatch_geojson_stats(
+    super::super::statistics::dispatch_zones_or_geojson_stats(
+        engine,
+        &q.common,
         &body_bytes,
         coord_crs_model.as_ref(),
-        q.common.return_geometry,
+        Some(ds_bounds),
         ndjson,
         false,
+        None,
         compute_for_mask,
     )
     .await

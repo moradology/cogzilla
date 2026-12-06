@@ -3,6 +3,7 @@ use crate::http::query::parse_query;
 use cogzilla_tiler::deps::catalog::catalog::{InMemoryCatalog, MosaicJsonCatalog};
 use cogzilla_tiler::deps::kernel::DemAlgorithm;
 use http_body_util::{BodyExt, Full};
+use hyper::StatusCode;
 use hyper::header::{ACCEPT, CONTENT_TYPE, ETAG};
 
 fn empty_resolved_mosaic() -> ResolvedMosaic {

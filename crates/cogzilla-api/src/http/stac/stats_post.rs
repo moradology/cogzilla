@@ -2,13 +2,11 @@
 
 use crate::http::stac::helpers::{compute_epochs_wgs84_bounds, resolve_stac_epochs_for_render, resolve_stac_multi_epoch_raw, resolve_stac_poly};
 use crate::stac::{EpochFootprintMode, StacRasterAsset};
-use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::ExprProgram;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::band_request::{apply_unscale_cogs, build_render_style};
 use crate::http::ogc::{build_stats_options, build_stats_options_with_bands, compile_stats_parts, reads_type};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::read_limited_body;
 use cogzilla_tiler::stac::tile_helpers::expression_parts;
 use super::helpers::{expand_stac_asset_bidx, stac_entry_options, stac_stats_band_math};
 use crate::stac::{StacItem, StacSource};
@@ -114,10 +112,7 @@ where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
 {
-    let accept_hdr = req.headers().get(hyper::header::ACCEPT).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let ndjson = crate::http::statistics::wants_ndjson(accept_hdr.as_deref(), pq.format_param.as_deref());
-    let body_bytes = if *method == Method::POST { read_limited_body(req.into_body()).await? } else { Bytes::new() };
-    crate::http::statistics::reject_zones_url_with_body(pq.zones_url.as_deref(), &body_bytes)?;
+    let (ndjson, body_bytes) = crate::http::statistics::prepare_statistics_request(method, &pq, req).await?;
 
     let st = prepare_post_stats(engine, stac_source, stac_prefix, pq).await?;
     let mut stats_opts_post = build_stats_options(&st.pq, false)?;
@@ -152,18 +147,19 @@ where
         }
     });
 
-    if let Some(zones_url) = st.pq.zones_url.as_deref() {
-        return crate::http::statistics::execute_zones_statistics(
-            engine, &st.pq, zones_url, st.pq.coord_crs.as_ref(), ds_bounds, ndjson,
-            move |mask, poly_bbox| { let c = Arc::clone(&compute_stac_merged_stats); async move { Ok((c(mask, poly_bbox).await?, Vec::new())) } },
-        ).await;
-    }
-
-    crate::http::statistics::dispatch_geojson_stats(
-        &body_bytes, st.pq.coord_crs.as_ref(), st.pq.return_geometry, ndjson, false,
+    crate::http::statistics::dispatch_zones_or_geojson_stats(
+        engine,
+        &st.pq,
+        &body_bytes,
+        st.pq.coord_crs.as_ref(),
+        ds_bounds,
+        ndjson,
+        false,
+        None,
         Arc::new(move |mask, poly_bbox| {
             let c = Arc::clone(&compute_stac_merged_stats);
             async move { Ok((c(mask, poly_bbox).await?, Vec::new())) }
         }),
-    ).await
+    )
+    .await
 }
