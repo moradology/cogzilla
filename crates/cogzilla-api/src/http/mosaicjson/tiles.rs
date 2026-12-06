@@ -202,7 +202,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
         None => format!("{path}?{raw_query}{source_id}"),
     };
 
-    let cached = engine.tile_cache.get_or_render_with_headers(cache_key, || Box::pin(async {
+    let cached = engine.tile_cache.get_or_render(cache_key, || Box::pin(async {
         let TileGridPlan { geobox, out_dim, out_bbox, .. } = grid;
         match plan {
             MosaicTilePlan::OtherTms { epsg, dst_crs, wgs, scenes } => {

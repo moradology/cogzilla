@@ -166,9 +166,29 @@ pub(crate) type SourceValidator<'a> =
 
 type RenderOutput = (Bytes, &'static str, Option<String>, TileHeaders);
 
-struct RenderedTile {
+/// Rendered tile payload accepted by [`TileCache::get_or_render`] and friends via [`From`].
+#[derive(Debug)]
+pub struct RenderedTile {
     output: RenderOutput,
     sources: Option<SourceVersions>,
+}
+
+impl From<(Bytes, &'static str)> for RenderedTile {
+    fn from((bytes, ct): (Bytes, &'static str)) -> Self {
+        Self { output: (bytes, ct, None, TileHeaders::default()), sources: None }
+    }
+}
+
+impl From<(Bytes, &'static str, TileHeaders)> for RenderedTile {
+    fn from((bytes, ct, headers): (Bytes, &'static str, TileHeaders)) -> Self {
+        Self { output: (bytes, ct, None, headers), sources: None }
+    }
+}
+
+impl From<(Bytes, &'static str, Option<String>)> for RenderedTile {
+    fn from((bytes, ct, etag_extra): (Bytes, &'static str, Option<String>)) -> Self {
+        Self { output: (bytes, ct, etag_extra, TileHeaders::default()), sources: None }
+    }
 }
 
 impl From<RenderOutput> for RenderedTile {
@@ -444,187 +464,27 @@ impl TileCache {
     }
 
     /// Execute `render_fn` with request-level singleflight deduplication and optional LRU caching.
-    pub async fn get_or_render<F, Fut>(
+    ///
+    /// `render_fn` may return any tuple convertible into [`RenderedTile`]: `(Bytes, &'static str)`,
+    /// `(Bytes, &'static str, TileHeaders)`, `(Bytes, &'static str, Option<String>)`, or
+    /// `(Bytes, &'static str, Option<String>, TileHeaders)`.
+    pub async fn get_or_render<F, Fut, Product>(
         &self,
         key: String,
         render_fn: F,
     ) -> Result<CachedTile, EngineError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
-    {
-        self.get_or_render_maybe_cached(key, true, render_fn).await
-    }
-
-    /// Like [`Self::get_or_render`], but only reads from / inserts into the warm LRU ready map
-    /// when `cache_ready` is `true` (still deduplicating concurrent identical in-flight renders
-    /// and computing deterministic `ETag`s).
-    pub async fn get_or_render_maybe_cached<F, Fut>(
-        &self,
-        key: String,
-        cache_ready: bool,
-        render_fn: F,
-    ) -> Result<CachedTile, EngineError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
-    {
-        let policy = CachePolicy::from_cache_ready(cache_ready);
-        self.get_or_render_with_policy(key, policy, render_fn).await
-    }
-
-    /// Like [`Self::get_or_render`], with an explicit [`CachePolicy`] controlling ready-map
-    /// retention and singleflight coalescing independently.
-    pub async fn get_or_render_with_policy<F, Fut>(
-        &self,
-        key: String,
-        policy: CachePolicy,
-        render_fn: F,
-    ) -> Result<CachedTile, EngineError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
-    {
-        self.get_or_render_full(key, false, policy, None, || async move {
-            let (bytes, ct) = render_fn().await?;
-            Ok((bytes, ct, None, TileHeaders::default()))
-        })
-        .await
-    }
-
-    /// Like [`Self::get_or_render`], but always generates a deterministic weak `ETag` even for
-    /// non-binary representations such as `application/json`.
-    pub async fn get_or_render_with_forced_etag<F, Fut>(
-        &self,
-        key: String,
-        render_fn: F,
-    ) -> Result<CachedTile, EngineError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
-    {
-        self.get_or_render_full(key, true, CachePolicy::CacheAndCoalesce, None, || async move {
-            let (bytes, ct) = render_fn().await?;
-            Ok((bytes, ct, None, TileHeaders::default()))
-        })
-        .await
-    }
-
-    /// Like [`Self::get_or_render`], but lets `render_fn` return extra response headers
-    /// (e.g. `x-assets`, `x-failed-assets`) and explicit `has_failed_assets` metadata that are
-    /// cached and broadcast to all singleflight waiters and warm cache hits.
-    pub async fn get_or_render_with_headers<F, Fut>(
-        &self,
-        key: String,
-        render_fn: F,
-    ) -> Result<CachedTile, EngineError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(Bytes, &'static str, TileHeaders), EngineError>>,
-    {
-        self.get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, None, || async move {
-            let (bytes, ct, headers) = render_fn().await?;
-            Ok((bytes, ct, None, headers))
-        })
-        .await
-    }
-
-    /// Like [`Self::get_or_render`], but lets `render_fn` supply an optional extra salt (e.g.
-    /// resolved `rescale=auto` bounds + dataset validator) folded into the stored `ETag` while
-    /// keeping warm [`TileCache`] lookups keyed strictly on `key`.
-    pub async fn get_or_render_with_etag<F, Fut>(
-        &self,
-        key: String,
-        render_fn: F,
-    ) -> Result<CachedTile, EngineError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
-    {
-        self.get_or_render_with_etag_maybe_cached(key, true, render_fn)
-            .await
-    }
-
-    /// Like [`Self::get_or_render_with_etag`], but skips warm LRU ready-map lookup and insertion
-    /// when `cache_ready` is `false` (still coalescing concurrent identical renders).
-    pub async fn get_or_render_with_etag_maybe_cached<F, Fut>(
-        &self,
-        key: String,
-        cache_ready: bool,
-        render_fn: F,
-    ) -> Result<CachedTile, EngineError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
-    {
-        let policy = CachePolicy::from_cache_ready(cache_ready);
-        self.get_or_render_with_etag_policy(key, policy, render_fn)
-            .await
-    }
-
-    /// Like [`Self::get_or_render_with_etag`], with an explicit [`CachePolicy`].
-    pub async fn get_or_render_with_etag_policy<F, Fut>(
-        &self,
-        key: String,
-        policy: CachePolicy,
-        render_fn: F,
-    ) -> Result<CachedTile, EngineError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
-    {
-        self.get_or_render_full(key, false, policy, None, || async move {
-            let (bytes, ct, etag_extra) = render_fn().await?;
-            Ok((bytes, ct, etag_extra, TileHeaders::default()))
-        })
-        .await
-    }
-
-    /// Like [`Self::get_or_render_with_etag`], but also caches extra response headers
-    /// (e.g. `x-assets`, `x-failed-assets`) and explicit `has_failed_assets` metadata alongside
-    /// the encoded tile and ETag.
-    pub async fn get_or_render_with_etag_and_headers<F, Fut>(
-        &self,
-        key: String,
-        render_fn: F,
-    ) -> Result<CachedTile, EngineError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<
-            Output = Result<
-                (Bytes, &'static str, Option<String>, TileHeaders),
-                EngineError,
-            >,
-        >,
+        Fut: Future<Output = Result<Product, EngineError>>,
+        Product: Into<RenderedTile>,
     {
         self.get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, None, render_fn)
             .await
     }
 
-    /// Like [`Self::get_or_render_with_etag_and_headers`], but skips warm LRU ready-map lookup
-    /// and insertion when `cache_ready` is `false` (still coalescing concurrent identical renders).
-    pub async fn get_or_render_with_etag_and_headers_maybe_cached<F, Fut>(
-        &self,
-        key: String,
-        cache_ready: bool,
-        render_fn: F,
-    ) -> Result<CachedTile, EngineError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<
-            Output = Result<
-                (Bytes, &'static str, Option<String>, TileHeaders),
-                EngineError,
-            >,
-        >,
-    {
-        let policy = CachePolicy::from_cache_ready(cache_ready);
-        self.get_or_render_with_etag_and_headers_policy(key, policy, render_fn)
-            .await
-    }
-
-    /// Like [`Self::get_or_render_with_etag_and_headers`], with an explicit [`CachePolicy`].
-    pub async fn get_or_render_with_etag_and_headers_policy<F, Fut>(
+    /// Like [`Self::get_or_render`], with an explicit [`CachePolicy`] controlling ready-map
+    /// retention and singleflight coalescing independently.
+    pub async fn get_or_render_with_policy<F, Fut, Product>(
         &self,
         key: String,
         policy: CachePolicy,
@@ -632,14 +492,27 @@ impl TileCache {
     ) -> Result<CachedTile, EngineError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<
-            Output = Result<
-                (Bytes, &'static str, Option<String>, TileHeaders),
-                EngineError,
-            >,
-        >,
+        Fut: Future<Output = Result<Product, EngineError>>,
+        Product: Into<RenderedTile>,
     {
-        self.get_or_render_full(key, false, policy, None, render_fn).await
+        self.get_or_render_full(key, false, policy, None, render_fn)
+            .await
+    }
+
+    /// Like [`Self::get_or_render`], but always generates a deterministic weak `ETag` even for
+    /// non-binary representations such as `application/json`.
+    pub async fn get_or_render_with_forced_etag<F, Fut, Product>(
+        &self,
+        key: String,
+        render_fn: F,
+    ) -> Result<CachedTile, EngineError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Product, EngineError>>,
+        Product: Into<RenderedTile>,
+    {
+        self.get_or_render_full(key, true, CachePolicy::CacheAndCoalesce, None, render_fn)
+            .await
     }
 
     /// Validate an exact ready entry's source generations before serving it.

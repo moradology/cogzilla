@@ -333,7 +333,7 @@ pub(super) async fn handle_tile(
     let cache_policy = crate::tile_cache::CachePolicy::from_cache_ready(cache_ready);
     let rendered = engine
         .tile_cache
-        .get_or_render_with_etag_policy(cache_key, cache_policy, || async {
+        .get_or_render_with_policy(cache_key, cache_policy, || async {
             let (opts, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
             let bytes = if fmt == OutputFormat::RawF32 && content_type == "application/octet-stream" {
                 reader.render_raw_f32(&dst_crs, tile_bounds, tms.epsg, out_dim, out_dim, None, &opts, render_spec).await?
