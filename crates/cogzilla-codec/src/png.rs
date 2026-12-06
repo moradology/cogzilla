@@ -135,59 +135,42 @@ fn unfilter_avg4_sse2(row: &mut [u8], prev: &[u8]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn unfilter_paeth4_sse2(row: &mut [u8], prev: &[u8]) {
-    use std::arch::x86_64::*;
-    // SAFETY: SSE2 is guaranteed on x86_64; `row` and `prev` are zipped in 4-byte chunks.
-    unsafe {
-        let zero = _mm_setzero_si128();
-        let mask_ff = _mm_set1_epi16(0x00FF);
-        let mut a = zero;
-        let mut c = zero;
-        for (rc, pc) in row.chunks_exact_mut(4).zip(prev.chunks_exact(4)) {
-            let b = _mm_unpacklo_epi8(
-                _mm_cvtsi32_si128(i32::from_ne_bytes([pc[0], pc[1], pc[2], pc[3]])),
-                zero,
-            );
-            let cur = _mm_unpacklo_epi8(
-                _mm_cvtsi32_si128(i32::from_ne_bytes([rc[0], rc[1], rc[2], rc[3]])),
-                zero,
-            );
-            let pred = paeth_step_sse2(a, b, c);
-            a = _mm_and_si128(_mm_add_epi16(cur, pred), mask_ff);
-            c = b;
-            let packed = _mm_packus_epi16(a, zero);
-            rc.copy_from_slice(&_mm_cvtsi128_si32(packed).to_ne_bytes());
-        }
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn load_px_u32<const BPP: usize>(px: &[u8]) -> u32 {
+    const { assert!(BPP == 3 || BPP == 4) };
+    if BPP == 4 {
+        u32::from_ne_bytes([px[0], px[1], px[2], px[3]])
+    } else {
+        u32::from_ne_bytes([px[0], px[1], px[2], 0])
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+fn store_px_u32<const BPP: usize>(dst: &mut [u8], val: u32) {
+    const { assert!(BPP == 3 || BPP == 4) };
+    let out = val.to_ne_bytes();
+    dst[..BPP].copy_from_slice(&out[..BPP]);
+}
+
 #[cfg(target_arch = "x86_64")]
-fn unfilter_paeth3_sse2(row: &mut [u8], prev: &[u8]) {
+fn unfilter_paeth_sse2<const BPP: usize>(row: &mut [u8], prev: &[u8]) {
     use std::arch::x86_64::*;
-    // SAFETY: SSE2 is guaranteed on x86_64; `row` and `prev` are zipped in 3-byte chunks.
+    // SAFETY: SSE2 is guaranteed on x86_64; `row` and `prev` are zipped in `BPP`-byte chunks.
     unsafe {
         let zero = _mm_setzero_si128();
         let mask_ff = _mm_set1_epi16(0x00FF);
         let mut a = zero;
         let mut c = zero;
-        for (rc, pc) in row.chunks_exact_mut(3).zip(prev.chunks_exact(3)) {
-            let b = _mm_unpacklo_epi8(
-                _mm_cvtsi32_si128(i32::from_ne_bytes([pc[0], pc[1], pc[2], 0])),
-                zero,
-            );
-            let cur = _mm_unpacklo_epi8(
-                _mm_cvtsi32_si128(i32::from_ne_bytes([rc[0], rc[1], rc[2], 0])),
-                zero,
-            );
+        for (rc, pc) in row.chunks_exact_mut(BPP).zip(prev.chunks_exact(BPP)) {
+            let b = _mm_unpacklo_epi8(_mm_cvtsi32_si128(load_px_u32::<BPP>(pc) as i32), zero);
+            let cur = _mm_unpacklo_epi8(_mm_cvtsi32_si128(load_px_u32::<BPP>(rc) as i32), zero);
             let pred = paeth_step_sse2(a, b, c);
             a = _mm_and_si128(_mm_add_epi16(cur, pred), mask_ff);
             c = b;
             let packed = _mm_packus_epi16(a, zero);
-            let out = _mm_cvtsi128_si32(packed).to_ne_bytes();
-            rc[0] = out[0];
-            rc[1] = out[1];
-            rc[2] = out[2];
+            store_px_u32::<BPP>(rc, _mm_cvtsi128_si32(packed) as u32);
         }
     }
 }
@@ -215,92 +198,85 @@ unsafe fn paeth_step_neon(
 }
 
 #[cfg(target_arch = "aarch64")]
-fn unfilter_paeth4_neon(row: &mut [u8], prev: &[u8]) {
+fn unfilter_paeth_neon<const BPP: usize>(row: &mut [u8], prev: &[u8]) {
     use std::arch::aarch64::*;
-    // SAFETY: NEON is guaranteed on aarch64; `row` and `prev` are zipped in 4-byte chunks.
+    // SAFETY: NEON is guaranteed on aarch64; `row` and `prev` are zipped in `BPP`-byte chunks.
     unsafe {
         let mut a = vdup_n_s16(0);
         let mut c = vdup_n_s16(0);
         let mask_ff = vdup_n_s16(0x00FF);
-        for (rc, pc) in row.chunks_exact_mut(4).zip(prev.chunks_exact(4)) {
-            let b_u8 = vcreate_u8(u32::from_ne_bytes([pc[0], pc[1], pc[2], pc[3]]) as u64);
-            let cur_u8 = vcreate_u8(u32::from_ne_bytes([rc[0], rc[1], rc[2], rc[3]]) as u64);
+        for (rc, pc) in row.chunks_exact_mut(BPP).zip(prev.chunks_exact(BPP)) {
+            let b_u8 = vcreate_u8(load_px_u32::<BPP>(pc) as u64);
+            let cur_u8 = vcreate_u8(load_px_u32::<BPP>(rc) as u64);
             let b = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(b_u8)));
             let cur = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(cur_u8)));
             let pred = paeth_step_neon(a, b, c);
             a = vand_s16(vadd_s16(cur, pred), mask_ff);
             c = b;
             let packed = vqmovun_s16(vcombine_s16(a, a));
-            let out = (vget_lane_u32(vreinterpret_u32_u8(packed), 0)).to_ne_bytes();
-            rc.copy_from_slice(&out);
+            store_px_u32::<BPP>(rc, vget_lane_u32(vreinterpret_u32_u8(packed), 0));
         }
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-fn unfilter_paeth3_neon(row: &mut [u8], prev: &[u8]) {
-    use std::arch::aarch64::*;
-    // SAFETY: NEON is guaranteed on aarch64; `row` and `prev` are zipped in 3-byte chunks.
-    unsafe {
-        let mut a = vdup_n_s16(0);
-        let mut c = vdup_n_s16(0);
-        let mask_ff = vdup_n_s16(0x00FF);
-        for (rc, pc) in row.chunks_exact_mut(3).zip(prev.chunks_exact(3)) {
-            let b_u8 = vcreate_u8(u32::from_ne_bytes([pc[0], pc[1], pc[2], 0]) as u64);
-            let cur_u8 = vcreate_u8(u32::from_ne_bytes([rc[0], rc[1], rc[2], 0]) as u64);
-            let b = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(b_u8)));
-            let cur = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(cur_u8)));
-            let pred = paeth_step_neon(a, b, c);
-            a = vand_s16(vadd_s16(cur, pred), mask_ff);
-            c = b;
-            let packed = vqmovun_s16(vcombine_s16(a, a));
-            let out = (vget_lane_u32(vreinterpret_u32_u8(packed), 0)).to_ne_bytes();
-            rc[0] = out[0];
-            rc[1] = out[1];
-            rc[2] = out[2];
+#[inline(always)]
+fn unfilter_sub_n<const BPP: usize>(row: &mut [u8]) {
+    let mut acc = [0u8; BPP];
+    for c in row.chunks_exact_mut(BPP) {
+        for k in 0..BPP {
+            acc[k] = acc[k].wrapping_add(c[k]);
+            c[k] = acc[k];
+        }
+    }
+}
+
+#[inline(always)]
+fn unfilter_avg_first_n<const BPP: usize>(row: &mut [u8]) {
+    let mut acc = [0u8; BPP];
+    for c in row.chunks_exact_mut(BPP) {
+        for k in 0..BPP {
+            acc[k] = c[k].wrapping_add(acc[k] >> 1);
+            c[k] = acc[k];
+        }
+    }
+}
+
+#[inline(always)]
+fn unfilter_avg_n<const BPP: usize>(row: &mut [u8], prev: &[u8]) {
+    let mut acc = [0u16; BPP];
+    for (rc, pc) in row.chunks_exact_mut(BPP).zip(prev.chunks_exact(BPP)) {
+        for k in 0..BPP {
+            let v = rc[k].wrapping_add(((acc[k] + pc[k] as u16) >> 1) as u8);
+            rc[k] = v;
+            acc[k] = v as u16;
+        }
+    }
+}
+
+#[inline(always)]
+fn unfilter_paeth_scalar_n<const BPP: usize>(row: &mut [u8], prev: &[u8]) {
+    let mut a = [0u8; BPP];
+    let mut c = [0u8; BPP];
+    for (rc, pc) in row.chunks_exact_mut(BPP).zip(prev.chunks_exact(BPP)) {
+        for k in 0..BPP {
+            let b = pc[k];
+            let v = rc[k].wrapping_add(paeth_predictor(a[k], b, c[k]));
+            rc[k] = v;
+            a[k] = v;
+            c[k] = b;
         }
     }
 }
 
 fn unfilter_sub(row: &mut [u8], bpp: usize) {
     match bpp {
-        1 => {
-            let mut acc = 0u8;
-            for b in row.iter_mut() {
-                acc = acc.wrapping_add(*b);
-                *b = acc;
-            }
-        }
-        3 => {
-            let (mut r, mut g, mut b) = (0u8, 0u8, 0u8);
-            for c in row.chunks_exact_mut(3) {
-                r = r.wrapping_add(c[0]);
-                g = g.wrapping_add(c[1]);
-                b = b.wrapping_add(c[2]);
-                c[0] = r;
-                c[1] = g;
-                c[2] = b;
-            }
-        }
+        1 => unfilter_sub_n::<1>(row),
+        3 => unfilter_sub_n::<3>(row),
         4 => {
             #[cfg(target_arch = "x86_64")]
-            {
-                unfilter_sub4_sse2(row);
-            }
+            unfilter_sub4_sse2(row);
             #[cfg(not(target_arch = "x86_64"))]
-            {
-                let (mut r, mut g, mut b, mut a) = (0u8, 0u8, 0u8, 0u8);
-                for c in row.chunks_exact_mut(4) {
-                    r = r.wrapping_add(c[0]);
-                    g = g.wrapping_add(c[1]);
-                    b = b.wrapping_add(c[2]);
-                    a = a.wrapping_add(c[3]);
-                    c[0] = r;
-                    c[1] = g;
-                    c[2] = b;
-                    c[3] = a;
-                }
-            }
+            unfilter_sub_n::<4>(row);
         }
         _ => {
             for i in bpp..row.len() {
@@ -313,37 +289,9 @@ fn unfilter_sub(row: &mut [u8], bpp: usize) {
 fn unfilter_avg(row: &mut [u8], prev: &[u8], bpp: usize) {
     if prev.is_empty() {
         match bpp {
-            1 => {
-                let mut a = 0u8;
-                for dst in row.iter_mut() {
-                    a = dst.wrapping_add(a >> 1);
-                    *dst = a;
-                }
-            }
-            3 => {
-                let (mut r, mut g, mut b) = (0u8, 0u8, 0u8);
-                for c in row.chunks_exact_mut(3) {
-                    r = c[0].wrapping_add(r >> 1);
-                    g = c[1].wrapping_add(g >> 1);
-                    b = c[2].wrapping_add(b >> 1);
-                    c[0] = r;
-                    c[1] = g;
-                    c[2] = b;
-                }
-            }
-            4 => {
-                let (mut r, mut g, mut b, mut a) = (0u8, 0u8, 0u8, 0u8);
-                for c in row.chunks_exact_mut(4) {
-                    r = c[0].wrapping_add(r >> 1);
-                    g = c[1].wrapping_add(g >> 1);
-                    b = c[2].wrapping_add(b >> 1);
-                    a = c[3].wrapping_add(a >> 1);
-                    c[0] = r;
-                    c[1] = g;
-                    c[2] = b;
-                    c[3] = a;
-                }
-            }
+            1 => unfilter_avg_first_n::<1>(row),
+            3 => unfilter_avg_first_n::<3>(row),
+            4 => unfilter_avg_first_n::<4>(row),
             _ => {
                 for i in bpp..row.len() {
                     row[i] = row[i].wrapping_add(row[i - bpp] >> 1);
@@ -354,51 +302,13 @@ fn unfilter_avg(row: &mut [u8], prev: &[u8], bpp: usize) {
     }
 
     match bpp {
-        1 => {
-            let mut a = 0u16;
-            for (dst, &up) in row.iter_mut().zip(prev.iter()) {
-                let v = dst.wrapping_add(((a + up as u16) >> 1) as u8);
-                *dst = v;
-                a = v as u16;
-            }
-        }
-        3 => {
-            let (mut r, mut g, mut b) = (0u16, 0u16, 0u16);
-            for (rc, pc) in row.chunks_exact_mut(3).zip(prev.chunks_exact(3)) {
-                let nr = rc[0].wrapping_add(((r + pc[0] as u16) >> 1) as u8);
-                let ng = rc[1].wrapping_add(((g + pc[1] as u16) >> 1) as u8);
-                let nb = rc[2].wrapping_add(((b + pc[2] as u16) >> 1) as u8);
-                rc[0] = nr;
-                rc[1] = ng;
-                rc[2] = nb;
-                r = nr as u16;
-                g = ng as u16;
-                b = nb as u16;
-            }
-        }
+        1 => unfilter_avg_n::<1>(row, prev),
+        3 => unfilter_avg_n::<3>(row, prev),
         4 => {
             #[cfg(target_arch = "x86_64")]
-            {
-                unfilter_avg4_sse2(row, prev);
-            }
+            unfilter_avg4_sse2(row, prev);
             #[cfg(not(target_arch = "x86_64"))]
-            {
-                let (mut r, mut g, mut b, mut a) = (0u16, 0u16, 0u16, 0u16);
-                for (rc, pc) in row.chunks_exact_mut(4).zip(prev.chunks_exact(4)) {
-                    let nr = rc[0].wrapping_add(((r + pc[0] as u16) >> 1) as u8);
-                    let ng = rc[1].wrapping_add(((g + pc[1] as u16) >> 1) as u8);
-                    let nb = rc[2].wrapping_add(((b + pc[2] as u16) >> 1) as u8);
-                    let na = rc[3].wrapping_add(((a + pc[3] as u16) >> 1) as u8);
-                    rc[0] = nr;
-                    rc[1] = ng;
-                    rc[2] = nb;
-                    rc[3] = na;
-                    r = nr as u16;
-                    g = ng as u16;
-                    b = nb as u16;
-                    a = na as u16;
-                }
-            }
+            unfilter_avg_n::<4>(row, prev);
         }
         _ => {
             let head = bpp.min(row.len());
@@ -420,72 +330,22 @@ fn unfilter_paeth(row: &mut [u8], prev: &[u8], bpp: usize) {
     }
 
     match bpp {
-        1 => {
-            let mut a = 0u8;
-            let mut c = 0u8;
-            for (dst, &b) in row.iter_mut().zip(prev.iter()) {
-                let v = dst.wrapping_add(paeth_predictor(a, b, c));
-                *dst = v;
-                a = v;
-                c = b;
-            }
-        }
+        1 => unfilter_paeth_scalar_n::<1>(row, prev),
         3 => {
             #[cfg(target_arch = "x86_64")]
-            {
-                unfilter_paeth3_sse2(row, prev);
-            }
+            unfilter_paeth_sse2::<3>(row, prev);
             #[cfg(target_arch = "aarch64")]
-            {
-                unfilter_paeth3_neon(row, prev);
-            }
+            unfilter_paeth_neon::<3>(row, prev);
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            {
-                let (mut ar, mut ag, mut ab) = (0u8, 0u8, 0u8);
-                let (mut cr, mut cg, mut cb) = (0u8, 0u8, 0u8);
-                for (rc, pc) in row.chunks_exact_mut(3).zip(prev.chunks_exact(3)) {
-                    let (br, bg, bb) = (pc[0], pc[1], pc[2]);
-                    ar = rc[0].wrapping_add(paeth_predictor(ar, br, cr));
-                    ag = rc[1].wrapping_add(paeth_predictor(ag, bg, cg));
-                    ab = rc[2].wrapping_add(paeth_predictor(ab, bb, cb));
-                    rc[0] = ar;
-                    rc[1] = ag;
-                    rc[2] = ab;
-                    cr = br;
-                    cg = bg;
-                    cb = bb;
-                }
-            }
+            unfilter_paeth_scalar_n::<3>(row, prev);
         }
         4 => {
             #[cfg(target_arch = "x86_64")]
-            {
-                unfilter_paeth4_sse2(row, prev);
-            }
+            unfilter_paeth_sse2::<4>(row, prev);
             #[cfg(target_arch = "aarch64")]
-            {
-                unfilter_paeth4_neon(row, prev);
-            }
+            unfilter_paeth_neon::<4>(row, prev);
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            {
-                let (mut ar, mut ag, mut ab, mut aa) = (0u8, 0u8, 0u8, 0u8);
-                let (mut cr, mut cg, mut cb, mut ca) = (0u8, 0u8, 0u8, 0u8);
-                for (rc, pc) in row.chunks_exact_mut(4).zip(prev.chunks_exact(4)) {
-                    let (br, bg, bb, ba) = (pc[0], pc[1], pc[2], pc[3]);
-                    ar = rc[0].wrapping_add(paeth_predictor(ar, br, cr));
-                    ag = rc[1].wrapping_add(paeth_predictor(ag, bg, cg));
-                    ab = rc[2].wrapping_add(paeth_predictor(ab, bb, cb));
-                    aa = rc[3].wrapping_add(paeth_predictor(aa, ba, ca));
-                    rc[0] = ar;
-                    rc[1] = ag;
-                    rc[2] = ab;
-                    rc[3] = aa;
-                    cr = br;
-                    cg = bg;
-                    cb = bb;
-                    ca = ba;
-                }
-            }
+            unfilter_paeth_scalar_n::<4>(row, prev);
         }
         _ => {
             let head = bpp.min(row.len());
