@@ -542,8 +542,7 @@ impl<'a> TiffBlock<'a> {
     fn finish_decode(
         &self,
         sample_bytes: &[u8],
-        mask: Option<Vec<u8>>,
-        all_masked: bool,
+        validity: DecodedValidity,
     ) -> Result<DecodedTiffBand, CodecError> {
         let block = decode_block(sample_bytes, self.layout, &self.decode_options())?;
         let block_band = match self.layout.planar_config {
@@ -551,7 +550,7 @@ impl<'a> TiffBlock<'a> {
             PlanarConfig::Planar => BandIndex::new(1)
                 .ok_or_else(|| CodecError::Unsupported("invalid planar block band index".into()))?,
         };
-        Ok(DecodedTiffBand { block, block_band, mask, all_masked })
+        Ok(DecodedTiffBand { block, block_band, validity })
     }
 
     /// Decode this block from externally fetched `sample_bytes` (for [`Self::range`]) and
@@ -562,20 +561,19 @@ impl<'a> TiffBlock<'a> {
         sample_bytes: &[u8],
         piece_bytes: &[&[u8]],
     ) -> Result<DecodedTiffBand, CodecError> {
-        let (mask, all_masked) = match self.sidecar {
+        let validity = match self.sidecar {
             BlockSidecarPlan::Stitched { ifd, mask_ifd, tile_idx } => {
                 match ValiditySidecar::Mask(mask_ifd).mask_block_plan(ifd, tile_idx) {
-                    Some(MaskBlockPlan::Stitched { dst_width, dst_height, pieces }) => (
-                        Some(MaskBlockPlan::decode_stitched(
+                    Some(MaskBlockPlan::Stitched { dst_width, dst_height, pieces }) => {
+                        DecodedValidity::Mask(MaskBlockPlan::decode_stitched(
                             mask_ifd,
                             dst_width,
                             dst_height,
                             &pieces,
                             piece_bytes,
-                        )?),
-                        false,
-                    ),
-                    _ => (None, true),
+                        )?)
+                    }
+                    _ => DecodedValidity::AllInvalid,
                 }
             }
             BlockSidecarPlan::Transparent {
@@ -588,16 +586,16 @@ impl<'a> TiffBlock<'a> {
                     "same-grid internal mask block; use decode() with single mask_bytes".into(),
                 ));
             }
-            BlockSidecarPlan::Transparent { .. } => (None, true),
+            BlockSidecarPlan::Transparent { .. } => DecodedValidity::AllInvalid,
             BlockSidecarPlan::AlphaRange { .. } => {
                 return Err(CodecError::Unsupported(
                     "block has a planar alpha validity sidecar; use decode() with sidecar bytes from sidecar_range()"
                         .into(),
                 ));
             }
-            BlockSidecarPlan::None(_) => (None, false),
+            BlockSidecarPlan::None(_) => DecodedValidity::Inherit,
         };
-        self.finish_decode(sample_bytes, mask, all_masked)
+        self.finish_decode(sample_bytes, validity)
     }
 
     /// Decode this block from externally fetched `sample_bytes` (for [`Self::range`]) and optional
@@ -613,7 +611,7 @@ impl<'a> TiffBlock<'a> {
         sample_bytes: &[u8],
         mask_bytes: Option<&[u8]>,
     ) -> Result<DecodedTiffBand, CodecError> {
-        let (mask, all_masked) = match (self.sidecar, mask_bytes) {
+        let validity = match (self.sidecar, mask_bytes) {
             (BlockSidecarPlan::Stitched { .. }, _) => {
                 return Err(CodecError::Unsupported(
                     "block has a mismatched-grid internal transparency mask; use decode_from_slice() or decode_with_mask_pieces()"
@@ -621,7 +619,7 @@ impl<'a> TiffBlock<'a> {
                 ));
             }
             (BlockSidecarPlan::MaskRange { mask_ifd, mask_rows, .. }, Some(mbytes)) => {
-                (Some(decode_mask_tile_rows(mbytes, &mask_ifd.layout, mask_rows)?), false)
+                DecodedValidity::Mask(decode_mask_tile_rows(mbytes, &mask_ifd.layout, mask_rows)?)
             }
             (BlockSidecarPlan::MaskRange { .. }, None) => {
                 return Err(CodecError::Unsupported(
@@ -645,7 +643,7 @@ impl<'a> TiffBlock<'a> {
                         if !a.is_nan() && a > 0.0 { 255u8 } else { 0u8 }
                     })
                     .collect();
-                (Some(validity), false)
+                DecodedValidity::Mask(validity)
             }
             (BlockSidecarPlan::AlphaRange { .. }, None) => {
                 return Err(CodecError::Unsupported(
@@ -653,10 +651,10 @@ impl<'a> TiffBlock<'a> {
                         .into(),
                 ));
             }
-            (BlockSidecarPlan::Transparent { .. }, _) => (None, true),
-            (BlockSidecarPlan::None(_), _) => (None, false),
+            (BlockSidecarPlan::Transparent { .. }, _) => DecodedValidity::AllInvalid,
+            (BlockSidecarPlan::None(_), _) => DecodedValidity::Inherit,
         };
-        self.finish_decode(sample_bytes, mask, all_masked)
+        self.finish_decode(sample_bytes, validity)
     }
 
     /// Resolve [`Self::range`] (and [`Self::sidecar_range`] when present) from a contiguous
@@ -690,10 +688,10 @@ impl<'a> TiffBlock<'a> {
                         &pieces,
                         &piece_slices,
                     )?;
-                    self.finish_decode(sample_bytes, Some(mask), false)
+                    self.finish_decode(sample_bytes, DecodedValidity::Mask(mask))
                         .map_err(TiffError::from)
                 } else {
-                    self.finish_decode(sample_bytes, None, true).map_err(TiffError::from)
+                    self.finish_decode(sample_bytes, DecodedValidity::AllInvalid).map_err(TiffError::from)
                 }
             }
             BlockSidecarPlan::MaskRange { range, .. }
@@ -717,8 +715,14 @@ impl<'a> TiffBlock<'a> {
 pub struct DecodedTiffBand {
     block: DecodedBlock,
     block_band: BandIndex,
-    mask: Option<Vec<u8>>,
-    all_masked: bool,
+    validity: DecodedValidity,
+}
+
+#[derive(Debug)]
+enum DecodedValidity {
+    Inherit,
+    AllInvalid,
+    Mask(Vec<u8>),
 }
 
 impl DecodedTiffBand {
@@ -756,13 +760,11 @@ impl DecodedTiffBand {
     #[inline]
     pub fn sample(&self, index: usize) -> Option<Sample> {
         let mut sample = self.block.band(self.block_band)?.sample(index)?;
-        if self.all_masked {
-            sample.valid = false;
-        } else if let Some(ref mask) = self.mask
-            && mask.get(index).copied().unwrap_or(0) == 0
-        {
-            sample.valid = false;
-        }
+        sample.valid &= match &self.validity {
+            DecodedValidity::Inherit => true,
+            DecodedValidity::AllInvalid => false,
+            DecodedValidity::Mask(mask) => mask.get(index).copied().unwrap_or(0) != 0,
+        };
         Some(sample)
     }
 

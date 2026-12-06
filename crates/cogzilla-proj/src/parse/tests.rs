@@ -922,6 +922,7 @@ fn parses_geostationary_proj4_and_wkt1_wkt2_and_sweep_discrimination() {
         "+proj=geos +h=35786023 +zone=10",
         "+proj=geos +h=35786023 +k=0.9996",
         "+proj=geos +h=35786023 +a=6378137",
+        "+proj=geos +h=35786023 +a=6378137 +rf=298.257222101 +f=garbage",
         "+proj=geos +h=35786023 +a=6378206.4 +rf=294.9786982",
         "+proj=moll +h=35786023",
         "+proj=utm +zone=10 +sweep=x",
