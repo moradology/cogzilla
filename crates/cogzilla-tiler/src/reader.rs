@@ -392,12 +392,14 @@ pub(crate) fn encode_geotiff_f64_chw_output(
         return_mask,
         options,
     };
-    let bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64_with_nodata_and_options(
+    let aff = geobox.affine;
+    let bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64_affine_with_options(
         &vals,
         bands,
         sample_type,
         nodata,
         grid_spec,
+        Some([aff.a, aff.b, aff.c, aff.d, aff.e, aff.f]),
     );
     EncodedOutput {
         bytes,

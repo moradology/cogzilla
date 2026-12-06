@@ -1852,6 +1852,23 @@ fn try_write_geotiff_multiband_tiled_roundtrip_across_dtypes_with_nodata_and_aff
 }
 
 #[test]
+fn write_geotiff_typed_f64_preserves_rotated_affine() {
+    let affine = [2.0, 0.5, 100.0, -0.25, -3.0, 200.0];
+    let tiff = write_geotiff_typed_f64_affine_with_options(
+        &[1.0; 4],
+        1,
+        SampleType::Float64,
+        None,
+        GeoTiffGridSpec::uncompressed(2, 2, [0.0, 0.0, 2.0, 2.0], 4326, false),
+        Some(affine),
+    );
+    let (_, ifds) = walk_ifd_tags_ascending(&tiff);
+    assert!(ifds[0].1.contains(&TAG_MODEL_TRANSFORMATION));
+    let aff = parse_cog(&tiff).unwrap().full_res().pixel_to_crs;
+    assert_eq!([aff.a, aff.b, aff.c, aff.d, aff.e, aff.f], affine);
+}
+
+#[test]
 fn write_geotiff_typed_f64_with_nodata_preserves_int32_nodata_fill() {
     use cogzilla_raster::{BandIndex, SampleValue};
     let vals = [123_456_789.0_f64, f64::NAN, -42.0, f64::NAN];

@@ -2559,6 +2559,19 @@ pub fn write_geotiff_typed_f64_with_nodata_and_options(
     nodata: Option<f64>,
     grid: GeoTiffGridSpec,
 ) -> Bytes {
+    write_geotiff_typed_f64_affine_with_options(values, bands, kind, nodata, grid, None)
+}
+
+/// Like [`write_geotiff_typed_f64_with_nodata_and_options`] with an optional pixel-to-CRS
+/// affine `[a, b, c, d, e, f]`. When supplied, the affine takes precedence over `grid.bbox`.
+pub fn write_geotiff_typed_f64_affine_with_options(
+    values: &[f64],
+    bands: usize,
+    kind: cogzilla_raster::SampleType,
+    nodata: Option<f64>,
+    grid: GeoTiffGridSpec,
+    affine: Option<[f64; 6]>,
+) -> Bytes {
     let GeoTiffGridSpec {
         width,
         height,
@@ -2606,10 +2619,13 @@ pub fn write_geotiff_typed_f64_with_nodata_and_options(
                 .map(|i| u8::from(data.get(i).is_some_and(|v| !v.is_nan())))
                 .collect::<Vec<u8>>()
         });
-    let (pixel_size, corner) = spec.pixel_size_and_corner();
+    let placement = affine.map(GeoTiffPlacement::from_affine).unwrap_or_else(|| {
+        let (pixel_size, corner) = spec.pixel_size_and_corner();
+        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner }
+    });
     write_geotiff_placed_with_options_and_mask(
         &spec,
-        GeoTiffPlacement::ScaleTiepoint { pixel_size, corner },
+        placement,
         options,
         overview_validity,
         internal_mask,
