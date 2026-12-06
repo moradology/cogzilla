@@ -67,7 +67,7 @@ fn apply_point_asset_math_handles_noop_errors_and_per_asset_expressions() {
         vec![None],
         false,
     )
-    .unwrap();
+    .expect_err("point response shape mismatch");
     assert_eq!(mismatch_doc, mismatch_before);
 
     // ":all:" with per-asset expression is rejected.

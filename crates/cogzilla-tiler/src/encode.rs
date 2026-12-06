@@ -484,6 +484,8 @@ mod compat {
         pub formula: Option<&'a ColorFormula>,
         /// Explicitly requested output format and media type, or `None` for auto JPEG/PNG.
         pub asked: Option<(OutputFormat, &'static str)>,
+        /// Whether the source has two bands, which JPEG cannot represent.
+        pub two_band: bool,
         /// JPEG quality when auto-selecting JPEG for opaque frames.
         pub jpeg_quality: u8,
         /// Whether to preserve an alpha channel when requested.
@@ -499,7 +501,7 @@ mod compat {
         height: usize,
         opts: EncodePictureOptions<'_>,
     ) -> Result<(Bytes, &'static str), TilerError> {
-        let EncodePictureOptions { formula, asked, jpeg_quality, return_mask, grey } = opts;
+        let EncodePictureOptions { formula, asked, two_band, jpeg_quality, return_mask, grey } = opts;
         if let Some(formula) = formula {
             formula.apply_buffer_in_place(&mut rgba, 4);
             if grey {
@@ -507,11 +509,21 @@ mod compat {
             }
         }
         let all_opaque = rgba.len() == width * height * 4 && rgba.chunks_exact(4).all(|p| p[3] == 255);
-        let (format, content_type) = asked.unwrap_or(if all_opaque {
+        let auto_opaque = if two_band {
+            rgba.len() == width * height * 4 && rgba.chunks_exact(4).all(|p| p[2] == 255)
+        } else {
+            all_opaque
+        };
+        let (format, content_type) = asked.unwrap_or(if auto_opaque {
             (OutputFormat::Jpeg { quality: jpeg_quality }, "image/jpeg")
         } else {
             (OutputFormat::Png, "image/png")
         });
+        if two_band && matches!(format, OutputFormat::Jpeg { .. }) {
+            return Err(TilerError::BadRequest(format!(
+                "Could not encode array of shape (2,{height},{width}) and of datatype `uint8` using JPEG driver"
+            )));
+        }
         let alpha = return_mask && !(matches!(format, OutputFormat::Png) && all_opaque);
         if grey && rgba.len() == width * height * 4 {
             match format {

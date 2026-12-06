@@ -43,7 +43,10 @@ pub fn apply_point_asset_math(
     let descriptions: Vec<String> =
         doc["band_descriptions"].as_array().into_iter().flatten().map(|d| d.as_str().unwrap_or_default().to_string()).collect();
     if values.len() != descriptions.len() || chosen.len() != specs.len() {
-        return Ok(());
+        return Err(TilerError::BadRequest(format!(
+            "point response has {} values for {} descriptions and {} selections for {} asset specs",
+            values.len(), descriptions.len(), chosen.len(), specs.len()
+        )));
     }
     let band_of = |name: &str, d: &str| -> Option<usize> {
         let k = d.strip_prefix(name)?.strip_prefix("_b")?;
