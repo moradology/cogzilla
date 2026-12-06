@@ -273,7 +273,12 @@ pub fn asset_intersects_tile_native<S: CogBlockStore>(
             let full = cog.index.full_res();
             if let Some(resolved) = resolve_cog_rpc(cog, ortho)? {
                 return Ok(tile_box_intersects_rpc(
-                    &resolved.model, full.width, full.height, resolved.base_height, dst_crs, tile_bbox,
+                    &resolved.model,
+                    full.width,
+                    full.height,
+                    ortho.dem_url.is_none().then_some(resolved.base_height),
+                    dst_crs,
+                    tile_bbox,
                 ));
             }
             let crs = ctx.get_or_build_crs(cog)?;

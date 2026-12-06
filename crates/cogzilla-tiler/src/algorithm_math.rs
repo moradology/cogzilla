@@ -66,7 +66,7 @@ pub fn whole_numbers(source: SampleType, unscale: bool) -> Option<SampleType> {
 
 /// `b{band}` as TiTiler's `cast` (to `dtype`, uint8 when none is named), `ceil` or
 /// `floor` leaves it: rounded (`cast` truncates toward zero), then wrapped into a type of up
-/// to 16 bits, and the type's range, which a picture of it spans.
+/// to 32 bits, and the type's range, which a picture of it spans.
 /// A `cast` to a float type, or to a name that is not a type, leaves the band
 /// as it is, with no range of its own.
 pub fn integer_band(alg: &str, band: u16, whole: Option<SampleType>, dtype: Option<&str>) -> (String, Option<(f32, f32)>) {
@@ -81,11 +81,13 @@ pub fn integer_band(alg: &str, band: u16, whole: Option<SampleType>, dtype: Opti
         (None, "floor") => format!("floor({b})"),
         (None, _) => format!("trunc({b})"),
     };
-    // Whole numbers already inside the type's range are what `astype` leaves them, and
-    // 32-bit types are only truncated, as `astype` does.
+    // Powers of two through 2^32 are exact literals in both expression evaluators.
     let fits = whole.and_then(SampleType::storable_range).is_some_and(|(from, to)| from >= lo && to <= hi);
-    let expr = if fits || kind.bytes_per_sample() > 2 {
+    let expr = if fits || kind.bytes_per_sample() > 4 {
         rounded
+    } else if kind == SampleType::Int32 {
+        let unsigned = format!("({rounded} % 4294967296)");
+        format!("where({unsigned} >= 2147483648, -((-{rounded}) % 4294967296), {unsigned})")
     } else if lo == 0.0 {
         format!("{rounded} % {}", hi + 1.0)
     } else {
@@ -359,6 +361,19 @@ mod tests {
         assert_eq!(eval(&int16.0, &[-2.5]), -2.0);
         assert_eq!(integer_band("cast", 1, Some(T::Int16), Some("int32")).0, "b1");
         assert_eq!(integer_band("cast", 1, None, Some("float32")), ("b1".to_string(), None));
+    }
+
+    #[test]
+    fn signed_unsigned_32_bit_casts_wrap_in_f64() {
+        assert_eq!(eval(&integer_band("cast", 1, None, Some("int32")).0, &[-1.5]), -1.0);
+        for (src, dst, value, expected) in [
+            (SampleType::Int32, "uint32", -1.0, 4294967295.0),
+            (SampleType::Uint32, "int32", 4294967295.0, -1.0),
+        ] {
+            let expr = integer_band("cast", 1, Some(src), Some(dst)).0;
+            let program = cogzilla_kernel::point_expr::Program::parse(&expr, 1).unwrap();
+            assert_eq!(program.eval(0, &[value]), expected);
+        }
     }
 
     #[test]

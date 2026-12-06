@@ -15,7 +15,7 @@ use crate::plan::stack::BoundPlanes;
 
 use super::coord_map::BboxCoordMap;
 use crate::exact_f64::{decode_mask_for_ifd, fetch_blocks_for_mask_mode};
-use super::geom::{BboxGridGeomParams, build_bbox_grid_geom, select_ifd_for_bbox};
+use super::geom::{BboxGridGeomParams, build_bbox_grid_geom, select_ifd_for_bbox_with_affine};
 use super::grid::validate_multi_cog_grid;
 
 #[derive(Debug)]
@@ -105,17 +105,27 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
     src_bands_1based: &[u16],
     req: &ResolveCogGridRequest<'_>,
 ) -> Result<Option<ResolvedCogGrid>, TilerError> {
+    resolve_grid_with_ortho(engine, cogs, src_bands_1based, req, &Default::default()).await
+}
+
+pub(super) async fn resolve_grid_with_ortho<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cogs: &[Arc<OpenedCog>],
+    src_bands_1based: &[u16],
+    req: &ResolveCogGridRequest<'_>,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<Option<ResolvedCogGrid>, TilerError> {
     let ResolveCogGridRequest { bbox, dst_crs, w, h, poly_mask, resample, return_mask } = *req;
     if cogs.is_empty() {
         return Ok(None);
     }
     let primary = &cogs[0];
+    let rpc_ctx = crate::ortho::resolve_cog_rpc(primary, ortho)?;
     let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
-        select_ifd_for_bbox(engine, primary, bbox, dst_crs, false, w, h)?;
+        select_ifd_for_bbox_with_affine(engine, primary, bbox, None, dst_crs, false, w, h, rpc_ctx.as_ref())?;
     if cogs.len() > 1 && validate_multi_cog_grid(cogs, ifd_idx).is_err() {
         return Ok(None);
     }
-    let ortho = crate::ortho::OrthoOptions::default();
     let geom = build_bbox_grid_geom(
         engine,
         primary,
@@ -135,8 +145,8 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
             poly_mask,
             resample,
             halo_out_px: 0,
-            ortho: &ortho,
-            rpc_ctx: None,
+            ortho,
+            rpc_ctx,
         },
     )
     .await?;

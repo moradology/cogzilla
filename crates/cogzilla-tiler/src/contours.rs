@@ -282,8 +282,12 @@ pub fn resolve_contour_wgs_and_dst_bbox(
         };
         let dst_b = if in_epsg == dst_epsg {
             normalize_render_bbox(raw_bbox, dst_crs)?
-        } else {
+        } else if in_epsg == 4326 {
             reproject_wgs84_bounds(wgs, dst_crs)?
+        } else {
+            in_crs
+                .transform_bbox(dst_crs, raw_bbox)
+                .ok_or_else(|| TilerError::BadRequest("bounds could not be projected to target CRS".into()))?
         };
         Ok((wgs, dst_b))
     } else {
@@ -398,6 +402,17 @@ pub async fn extract_cog_vector_tile<S: CogBlockStore>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_contour_bounds_follow_original_perimeter() {
+        let src = CrsModel::from_epsg(3413).unwrap();
+        let dst = CrsModel::from_epsg(3995).unwrap();
+        let bbox = [100000., -1000000., 110000., -500000.];
+        let (_, bounds) =
+            resolve_contour_wgs_and_dst_bbox([0.; 4], Some(bbox), Some((&src, 3413)), &dst, 3995).unwrap();
+        assert!((bounds[1] + 787244.).abs() < 1.);
+        assert!((bounds[3] + 425537.).abs() < 1.);
+    }
 
     fn default_spec() -> ContourExtractSpec {
         ContourExtractSpec::from_opts(Some(10.0), None, None).unwrap()

@@ -789,8 +789,8 @@ mod tests {
         .unwrap();
         let men_json: serde_json::Value = serde_json::from_slice(&men_bytes).unwrap();
         assert!(men_json["values"].as_array().is_some_and(|v| !v.is_empty()));
-        assert_eq!(men_json["values"][0][0].as_f64(), Some(10.0));
-        assert_eq!(men_json["values"][0][1].as_f64(), Some(25.0));
+        assert!((men_json["values"][0][0].as_f64().unwrap() - 10.0).abs() < 1e-12);
+        assert!((men_json["values"][0][1].as_f64().unwrap() - 25.0).abs() < 1e-12);
     }
 
     #[tokio::test]
@@ -841,7 +841,7 @@ mod tests {
             .unwrap();
         let nat_json: serde_json::Value = serde_json::from_slice(&nat_bytes).unwrap();
         assert!(nat_json["values"].as_array().is_some_and(|v| !v.is_empty()));
-        assert_eq!(nat_json["values"][0][0].as_f64(), Some(42.0));
+        assert!((nat_json["values"][0][0].as_f64().unwrap() - 42.0).abs() < 1e-12);
 
         // NativeGrid profile outside mosaic bounds returns NotFound.
         let line_out = serde_json::to_vec(&serde_json::json!({

@@ -37,6 +37,17 @@ pub fn geo_keys_match(a: &cogzilla_tiff::GeoKeys, b: &cogzilla_tiff::GeoKeys) ->
     true
 }
 
+fn ifd_grids_match(o: &cogzilla_tiff::IfdMeta, p: &cogzilla_tiff::IfdMeta) -> bool {
+    o.width == p.width
+        && o.height == p.height
+        && o.tile_width == p.tile_width
+        && o.tile_height == p.tile_height
+        && o.tiles_across == p.tiles_across
+        && o.tiles_down == p.tiles_down
+        && affines_match(&o.pixel_to_crs, &p.pixel_to_crs)
+        && o.gcp_poly == p.gcp_poly
+}
+
 /// Fast check whether all COGs in a multi-COG / STAC composite share the exact same base
 /// dimensions, tile grid, overview count, CRS, and geotransform across all IFDs (allowing the
 /// single-grid fast path).
@@ -58,13 +69,7 @@ pub fn cogs_share_base_grid(cogs: &[Arc<OpenedCog>]) -> bool {
         (0..n_ifds).all(|idx| {
             let p = &cogs[0].index.ifds[idx];
             let o = &c.index.ifds[idx];
-            o.width == p.width
-                && o.height == p.height
-                && o.tile_width == p.tile_width
-                && o.tile_height == p.tile_height
-                && o.tiles_across == p.tiles_across
-                && o.tiles_down == p.tiles_down
-                && affines_match(&o.pixel_to_crs, &p.pixel_to_crs)
+            ifd_grids_match(o, p)
         })
     })
 }
@@ -93,14 +98,7 @@ pub fn validate_multi_cog_grid(
                 c.index.ifds.len()
             )));
         };
-        if other.width != primary_ifd.width
-            || other.height != primary_ifd.height
-            || other.tile_width != primary_ifd.tile_width
-            || other.tile_height != primary_ifd.tile_height
-            || other.tiles_across != primary_ifd.tiles_across
-            || other.tiles_down != primary_ifd.tiles_down
-            || !affines_match(&other.pixel_to_crs, &primary_ifd.pixel_to_crs)
-        {
+        if !ifd_grids_match(other, primary_ifd) {
             return Err(TilerError::BadRequest(format!(
                 "multi-COG asset #{k} grid ({}x{}, tile {}x{}) does not match primary ({}x{}, tile {}x{})",
                 other.width,

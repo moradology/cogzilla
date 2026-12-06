@@ -160,6 +160,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         coord_map,
         footprint_sx,
         footprint_sy,
+        oblique,
         widen_kernel,
         tx0,
         tx1,
@@ -343,7 +344,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         (None, false)
     };
 
-    let gpu_ctx = engine.gpu.get().filter(|_| !widen_kernel).map(|g| {
+    let gpu_ctx = engine.gpu.get().filter(|_| !widen_kernel && oblique.is_none()).map(|g| {
         let asset_ids: Vec<u64> = cogs.iter().map(|c| c.id).collect();
         (Arc::clone(g), Arc::clone(&engine.stats), primary.id, asset_ids)
     });
@@ -389,6 +390,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             resample,
             footprint_sx,
             footprint_sy,
+            oblique,
             widen_kernel,
             native_dem_dxy,
             dlx,
@@ -612,6 +614,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                             resample,
                             footprint_sx,
                             footprint_sy,
+                            oblique,
                             widen_kernel,
                             native_dem_dxy,
                             dlx,
@@ -745,6 +748,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                 resample,
                                 footprint_sx,
                                 footprint_sy,
+                                oblique,
                                 widen_kernel,
                                 native_dem_dxy,
                                 dlx,
@@ -876,6 +880,7 @@ mod tests {
                 },
                 footprint_sx: 1.0,
                 footprint_sy: 1.0,
+                oblique: None,
                 widen_kernel: false,
                 tx0: 0,
                 tx1: 0,

@@ -510,7 +510,7 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
             &resolved.model,
             full.width,
             full.height,
-            resolved.base_height,
+            ortho.dem_url.is_none().then_some(resolved.base_height),
             &dst_crs,
             tb,
         ));
@@ -751,6 +751,176 @@ pub fn pad_degenerate_wgs84_bbox(wgs_b: &mut [f64; 4]) {
         wgs_b[1] -= 1e-4;
         wgs_b[3] += 1e-4;
     }
+}
+
+/// Nearest cell for a centre-based coordinate, with ties going to the greater index.
+pub(crate) fn nearest_cell(c: f64) -> i32 {
+    let base = c.floor();
+    (base as i32).saturating_add(i32::from(c - base >= 0.5))
+}
+
+pub(crate) fn footprint_cells(c: f64, scale: f64, size: i32) -> std::ops::Range<i32> {
+    let center = c + 0.5;
+    let half = 0.5 * scale.abs().max(1e-6);
+    ((center - half).floor() as i32).clamp(0, size)..((center + half).ceil() as i32).clamp(0, size)
+}
+
+/// Destination pixel basis expressed in source pixel coordinates.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PixelFootprint {
+    col: (f64, f64),
+    row: (f64, f64),
+}
+
+impl PixelFootprint {
+    pub(crate) fn for_rotated_ifd(
+        ifd: &cogzilla_tiff::IfdMeta,
+        src: &CrsModel,
+        dst: &CrsModel,
+        bbox: [f64; 4],
+        dx: f64,
+        dy: f64,
+    ) -> Option<Self> {
+        if ifd.crs_to_pixel.is_axis_aligned() {
+            return None;
+        }
+        let (x, y) = (0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3]));
+        let basis = |dx: f64, dy: f64| {
+            let (dx, dy) = if src == dst {
+                (dx, dy)
+            } else {
+                let project = |x, y| dst_to_src_crs(dst, src, cogzilla_proj::LonDomain::NONE, x, y);
+                let (sx, sy) = project(x, y);
+                let (ex, ey) = project(x + dx, y + dy);
+                let ex = if src.is_geographic() { cogzilla_proj::unwrap_lon_near(ex, sx) } else { ex };
+                (ex - sx, ey - sy)
+            };
+            let a = &ifd.crs_to_pixel;
+            (a.a * dx + a.b * dy, a.d * dx + a.e * dy)
+        };
+        let col = basis(dx, 0.0);
+        let row = basis(0.0, -dy);
+        [col.0, col.1, row.0, row.1].iter().all(|v| v.is_finite()).then_some(Self { col, row })
+    }
+
+    pub(crate) fn extent(self) -> (f64, f64) {
+        (self.col.0.abs() + self.row.0.abs(), self.col.1.abs() + self.row.1.abs())
+    }
+
+    pub(crate) fn oblique(self) -> bool {
+        (self.col.0 != 0.0 && self.col.1 != 0.0) || (self.row.0 != 0.0 && self.row.1 != 0.0)
+    }
+
+    fn cells(
+        self,
+        u: f64,
+        v: f64,
+        src: &cogzilla_kernel::BandSource<'_>,
+    ) -> impl Iterator<Item = (i32, i32, f64)> {
+        let (sx, sy) = self.extent();
+        let cols = footprint_cells(u, sx, src.ifd_w());
+        let rows = footprint_cells(v, sy, src.ifd_h());
+        let corners = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
+            .map(|(x, y)| [x * self.col.0 + y * self.row.0, x * self.col.1 + y * self.row.1]);
+        rows.flat_map(move |row| {
+            cols.clone().filter_map(move |col| {
+                // Clip in cell-local coordinates to avoid cancellation at large raster offsets.
+                let ring =
+                    corners.map(|[x, y]| [x + (u - f64::from(col)) + 0.5, y + (v - f64::from(row)) + 0.5]);
+                let clipped =
+                    cogzilla_kernel::vector::mvt::sutherland_hodgman_clip_ring(&ring, 0., 0., 1., 1.);
+                let area = 0.5 * cogzilla_kernel::vector::shoelace_2x_f64(&clipped).abs();
+                (area > 0.0).then_some((col, row, area))
+            })
+        })
+    }
+
+    pub(crate) fn extrema<T: Ord>(
+        self,
+        u: f64,
+        v: f64,
+        src: &cogzilla_kernel::BandSource<'_>,
+        min: bool,
+        sample: impl Fn(i32, i32) -> Option<T>,
+    ) -> Option<T> {
+        let values = self.cells(u, v, src).filter_map(|(x, y, _)| sample(x, y));
+        if min { values.min() } else { values.max() }
+    }
+
+    pub(crate) fn sample(
+        self,
+        src: &cogzilla_kernel::BandSource<'_>,
+        u: f64,
+        v: f64,
+        mode: cogzilla_kernel::ResampleMode,
+    ) -> f64 {
+        use cogzilla_kernel::ResampleMode::*;
+        let mut samples = self
+            .cells(u, v, src)
+            .filter_map(|(x, y, area)| {
+                let value = src.sample_f64_checked(x, y);
+                (!value.is_nan()).then_some((value, area))
+            })
+            .peekable();
+        if samples.peek().is_none() {
+            return f64::NAN;
+        }
+        match mode {
+            Min => samples.map(|s| s.0).fold(f64::INFINITY, f64::min),
+            Max => samples.map(|s| s.0).fold(f64::NEG_INFINITY, f64::max),
+            Sum => samples.map(|(v, a)| v * a).sum(),
+            Average | Rms => {
+                let (mut total, mut weight) = (0.0_f64, 0.0);
+                for (v, a) in samples {
+                    total = if mode == Rms { total.hypot(v * a.sqrt()) } else { total + v * a };
+                    weight += a;
+                }
+                if mode == Rms { total / weight.sqrt() } else { total / weight }
+            }
+            Mode => {
+                let mut bins: Vec<(f64, f64)> = Vec::new();
+                for (v, a) in samples {
+                    if let Some(bin) = bins.iter_mut().find(|b| b.0 == v) {
+                        bin.1 += a;
+                    } else {
+                        bins.push((v, a));
+                    }
+                }
+                bins.into_iter().reduce(|a, b| if b.1 > a.1 { b } else { a }).map_or(f64::NAN, |bin| bin.0)
+            }
+            Med | Q1 | Q3 => {
+                let mut values: Vec<_> = samples.map(|s| s.0).collect();
+                values.sort_unstable_by(f64::total_cmp);
+                let q = if mode == Q1 {
+                    0.25
+                } else if mode == Q3 {
+                    0.75
+                } else {
+                    0.5
+                };
+                let pos = q * (values.len() - 1) as f64;
+                let (lo, hi) = (values[pos.floor() as usize], values[pos.ceil() as usize]);
+                if lo == hi { lo } else { lo * (1.0 - pos.fract()) + hi * pos.fract() }
+            }
+            _ => unreachable!("point kernel used with an area footprint"),
+        }
+    }
+}
+
+pub(crate) fn is_footprint_resample(resample: cogzilla_kernel::ResampleMode) -> bool {
+    use cogzilla_kernel::ResampleMode;
+    matches!(
+        resample,
+        ResampleMode::Average
+            | ResampleMode::Mode
+            | ResampleMode::Rms
+            | ResampleMode::Min
+            | ResampleMode::Max
+            | ResampleMode::Med
+            | ResampleMode::Q1
+            | ResampleMode::Q3
+            | ResampleMode::Sum
+    )
 }
 
 /// Transform a destination CRS coordinate `(x, y)` into `src_crs`, wrapping longitude into `lon_domain`.
