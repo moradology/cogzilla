@@ -202,10 +202,7 @@ struct WrittenChunk {
     total_uncompressed_size: i64,
     total_compressed_size: i64,
     data_page_offset: i64,
-    null_count: i64,
-    nan_count: Option<i64>,
-    min_value: Option<Vec<u8>>,
-    max_value: Option<Vec<u8>>,
+    stats: PageStats,
 }
 
 struct WrittenRowGroup {
@@ -466,11 +463,40 @@ fn encode_def_levels_bitwidth1(present: &[bool], out: &mut Vec<u8>) {
     out.extend_from_slice(&rle);
 }
 
+enum PageBounds<T> {
+    Empty,
+    Bounds(T, T),
+    Suppressed,
+}
+
+impl<T: Copy> PageBounds<T> {
+    fn observe(&mut self, v: T, min: impl FnOnce(T, T) -> T, max: impl FnOnce(T, T) -> T) {
+        *self = match *self {
+            Self::Empty => Self::Bounds(v, v),
+            Self::Bounds(lo, hi) => Self::Bounds(min(lo, v), max(hi, v)),
+            Self::Suppressed => return,
+        };
+    }
+
+    fn observe_ord(&mut self, v: T)
+    where
+        T: Ord,
+    {
+        self.observe(v, Ord::min, Ord::max);
+    }
+
+    fn encode(self, bytes: impl Fn(T) -> Vec<u8>) -> Option<(Vec<u8>, Vec<u8>)> {
+        match self {
+            Self::Bounds(lo, hi) => Some((bytes(lo), bytes(hi))),
+            _ => None,
+        }
+    }
+}
+
 struct PageStats {
     null_count: i64,
     nan_count: Option<i64>,
-    min_value: Option<Vec<u8>>,
-    max_value: Option<Vec<u8>>,
+    bounds: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 fn emit_data_page(
@@ -495,10 +521,7 @@ fn emit_data_page(
         total_uncompressed_size: (hdr_len + raw_page.len()) as i64,
         total_compressed_size: total_comp as i64,
         data_page_offset,
-        null_count: stats.null_count,
-        nan_count: stats.nan_count,
-        min_value: stats.min_value,
-        max_value: stats.max_value,
+        stats,
     })
 }
 
@@ -524,15 +547,13 @@ fn write_int_chunk<T: Copy + Ord, const N: usize>(
 ) -> Result<WrittenChunk, ParquetError> {
     let mut raw = Vec::new();
     let mut null_count = 0i64;
-    let mut min_v: Option<T> = None;
-    let mut max_v: Option<T> = None;
+    let mut bounds = PageBounds::Empty;
     encode_nullable_def_levels(values, nullable, &mut raw);
     for &opt in values {
         match opt {
             Some(v) => {
                 raw.extend_from_slice(&to_le(v));
-                min_v = Some(min_v.map_or(v, |m| m.min(v)));
-                max_v = Some(max_v.map_or(v, |m| m.max(v)));
+                bounds.observe_ord(v);
             }
             None => {
                 if !nullable {
@@ -551,8 +572,7 @@ fn write_int_chunk<T: Copy + Ord, const N: usize>(
         PageStats {
             null_count,
             nan_count: None,
-            min_value: min_v.map(|v| to_le(v).to_vec()),
-            max_value: max_v.map(|v| to_le(v).to_vec()),
+            bounds: bounds.encode(|v| to_le(v).to_vec()),
         },
     )
 }
@@ -574,9 +594,7 @@ fn write_float_chunk<T: Copy, const N: usize>(
     let mut raw = Vec::new();
     let mut null_count = 0i64;
     let mut nan_count = 0i64;
-    let mut min_v: Option<T> = None;
-    let mut max_v: Option<T> = None;
-    let mut saw_non_finite = false;
+    let mut bounds = PageBounds::Empty;
 
     encode_nullable_def_levels(values, nullable, &mut raw);
     for &opt in values {
@@ -584,13 +602,12 @@ fn write_float_chunk<T: Copy, const N: usize>(
             Some(v) => {
                 raw.extend_from_slice(&to_le(v));
                 if is_finite(v) {
-                    min_v = Some(min_v.map_or(v, |m| min_fn(m, v)));
-                    max_v = Some(max_v.map_or(v, |m| max_fn(m, v)));
+                    bounds.observe(v, min_fn, max_fn);
                 } else {
                     if is_nan(v) {
                         nan_count += 1;
                     }
-                    saw_non_finite = true;
+                    bounds = PageBounds::Suppressed;
                 }
             }
             None => {
@@ -601,14 +618,6 @@ fn write_float_chunk<T: Copy, const N: usize>(
             }
         }
     }
-    let (min_b, max_b) = if saw_non_finite {
-        (None, None)
-    } else {
-        (
-            min_v.map(|v| to_le(v).to_vec()),
-            max_v.map(|v| to_le(v).to_vec()),
-        )
-    };
     emit_data_page(
         file,
         leaf,
@@ -618,8 +627,7 @@ fn write_float_chunk<T: Copy, const N: usize>(
         PageStats {
             null_count,
             nan_count: Some(nan_count),
-            min_value: min_b,
-            max_value: max_b,
+            bounds: bounds.encode(|v| to_le(v).to_vec()),
         },
     )
 }
@@ -634,8 +642,7 @@ fn write_bytes_chunk<T: AsRef<[u8]>>(
 ) -> Result<WrittenChunk, ParquetError> {
     let mut raw = Vec::new();
     let mut null_count = 0i64;
-    let mut min_v: Option<&[u8]> = None;
-    let mut max_v: Option<&[u8]> = None;
+    let mut bounds = PageBounds::Empty;
     encode_nullable_def_levels(values, nullable, &mut raw);
     for opt in values {
         match opt {
@@ -643,8 +650,7 @@ fn write_bytes_chunk<T: AsRef<[u8]>>(
                 let b = v.as_ref();
                 raw.extend_from_slice(&(b.len() as u32).to_le_bytes());
                 raw.extend_from_slice(b);
-                min_v = Some(min_v.map_or(b, |m| m.min(b)));
-                max_v = Some(max_v.map_or(b, |m| m.max(b)));
+                bounds.observe_ord(b);
             }
             None => {
                 if !nullable {
@@ -663,8 +669,7 @@ fn write_bytes_chunk<T: AsRef<[u8]>>(
         PageStats {
             null_count,
             nan_count: None,
-            min_value: min_v.map(|b| b.to_vec()),
-            max_value: max_v.map(|b| b.to_vec()),
+            bounds: bounds.encode(|b| b.to_vec()),
         },
     )
 }
@@ -707,8 +712,7 @@ fn write_scalar_chunk(
             encode_nullable_def_levels(slice, nullable, &mut raw);
             let mut bit_idx = 0usize;
             let mut cur_byte = 0u8;
-            let mut min_v: Option<bool> = None;
-            let mut max_v: Option<bool> = None;
+            let mut bounds = PageBounds::Empty;
             for &opt in slice {
                 match opt {
                     Some(b) => {
@@ -720,8 +724,7 @@ fn write_scalar_chunk(
                             raw.push(cur_byte);
                             cur_byte = 0;
                         }
-                        min_v = Some(min_v.map_or(b, |m| m & b));
-                        max_v = Some(max_v.map_or(b, |m| m | b));
+                        bounds.observe_ord(b);
                     }
                     None => {
                         if !nullable {
@@ -743,8 +746,7 @@ fn write_scalar_chunk(
                 PageStats {
                     null_count,
                     nan_count: None,
-                    min_value: min_v.map(|b| vec![u8::from(b)]),
-                    max_value: max_v.map(|b| vec![u8::from(b)]),
+                    bounds: bounds.encode(|b| vec![u8::from(b)]),
                 },
             )
         }
@@ -869,14 +871,12 @@ fn encode_file_metadata(
             // Field 12: statistics
             fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
             let mut st = 0i16;
-            fmd.write_i64_field(&mut st, 3, ch.null_count);
-            if let Some(ref max_b) = ch.max_value {
+            fmd.write_i64_field(&mut st, 3, ch.stats.null_count);
+            if let Some((min_b, max_b)) = &ch.stats.bounds {
                 fmd.write_binary_field(&mut st, 5, max_b);
-            }
-            if let Some(ref min_b) = ch.min_value {
                 fmd.write_binary_field(&mut st, 6, min_b);
             }
-            if let Some(nc) = ch.nan_count {
+            if let Some(nc) = ch.stats.nan_count {
                 fmd.write_i64_field(&mut st, 9, nc);
             }
             fmd.write_stop(); // Statistics
