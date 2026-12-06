@@ -236,7 +236,7 @@ macro_rules! with_pilot_expr_ops {
                     [f64::NAN] => f32::NAN;
                 ];
             Sign: "sign", [], Unary, AlwaysDouble, false,
-                TileOnly(), eval_sign, Elementwise(scalar32::eval_sign), 38, "select(select(select(0.0, -1.0, a < 0.0), 1.0, a > 0.0), nan_f32(), is_nan_f32(a))", cases[
+                TileOnly(), eval_sign, Elementwise(scalar32::eval_sign), 38, "select(f32(i32(a > 0.0) - i32(a < 0.0)), nan_f32(), is_nan_f32(a))", cases[
                     [-3.0] => -1.0;
                     [2.0] => 1.0;
                     [f64::NEG_INFINITY] => -1.0;
