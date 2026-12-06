@@ -399,6 +399,17 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         std::borrow::Cow::Owned(style) => Some(style),
         std::borrow::Cow::Borrowed(_) => None,
     };
+    #[derive(Clone, Copy)]
+    enum DispatchMode {
+        Float(OutputFormat),
+        Rgba,
+    }
+    let dispatch_mode = match format {
+        OutputFormat::RawF32 | OutputFormat::RawF64 => DispatchMode::Float(OutputFormat::RawF32),
+        OutputFormat::Npy | OutputFormat::NpyF64 => DispatchMode::Float(OutputFormat::Npy),
+        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. }
+        | OutputFormat::RawRgba => DispatchMode::Rgba,
+    };
     let render_cpu = move |probe: &cogzilla_raster::work::CancelProbe,
                            coord_map: BboxCoordMap,
                            cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
@@ -426,15 +437,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             GpuDecision::NotAttempted
         };
 
-        if matches!(
-            format,
-            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
-        ) {
-            let gpu_format = match format {
-                OutputFormat::RawF64 => OutputFormat::RawF32,
-                OutputFormat::NpyF64 => OutputFormat::Npy,
-                other => other,
-            };
+        if let DispatchMode::Float(gpu_format) = dispatch_mode {
             if !prior_gpu_declined
                 && let Some((ref gpu, ref stats, primary_id, ref asset_ids)) = gpu_ctx
             {
@@ -453,7 +456,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     color_formula,
                     attempted: std::cell::Cell::new(false),
                 };
-                if matches!(format, OutputFormat::RawF32 | OutputFormat::RawF64)
+                if gpu_format == OutputFormat::RawF32
                     && let Some((sopts, desc)) = fused_stats
                     && !sopts.categorical
                     && sopts.histogram_edges.is_none()
@@ -511,13 +514,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
 
         if !prior_gpu_declined
             && continuous_alpha.is_none()
-            && matches!(
-                format,
-                OutputFormat::Png
-                    | OutputFormat::Webp { .. }
-                    | OutputFormat::Jpeg { .. }
-                    | OutputFormat::RawRgba
-            )
+            && matches!(dispatch_mode, DispatchMode::Rgba)
             && let Some((ref gpu, ref stats, primary_id, ref asset_ids)) = gpu_ctx
         {
             let dispatcher = GpuBboxDispatcher {
@@ -572,20 +569,6 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         {
             let visual_bands_owned =
                 visual_style(&bands_owned, cogs, format, lut_owned.is_some()).into_owned();
-            let is_float_format = matches!(
-                format,
-                OutputFormat::RawF32
-                    | OutputFormat::RawF64
-                    | OutputFormat::Npy
-                    | OutputFormat::NpyF64
-            );
-            let is_rgba_out = matches!(
-                format,
-                OutputFormat::Png
-                    | OutputFormat::Webp { .. }
-                    | OutputFormat::Jpeg { .. }
-                    | OutputFormat::RawRgba
-            );
             let planar_bands_p1 = planar_bands_async.clone();
             let band_scale_offsets_p1 = band_scale_offsets_async.clone();
             let gpu_p1 = Arc::clone(&gpu);
@@ -596,7 +579,6 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
 
             struct BulkGpuAwaitState {
                 prepared: crate::gpu::PreparedGpuBboxJob,
-                is_float: bool,
                 coord_map: BboxCoordMap,
                 cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
                 continuous_alpha: Option<Vec<f32>>,
@@ -622,42 +604,40 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                             &cog_tiles,
                         );
                         continuous_alpha = sampler.sample_continuous_alpha(alpha_band_info);
-                        if is_float_format || (is_rgba_out && continuous_alpha.is_none()) {
-                            let gpu_format = match format {
-                                OutputFormat::RawF64 => OutputFormat::RawF32,
-                                OutputFormat::NpyF64 => OutputFormat::Npy,
-                                other => other,
-                            };
-                            let dispatcher = GpuBboxDispatcher {
-                                gpu: &gpu_p1,
-                                sampler: &sampler,
-                                coords: coord_map.as_gpu_source(w, h),
-                                primary_id,
-                                asset_ids: &asset_ids,
-                                asset_decode_masks: &asset_decode_masks_p1,
-                                ifd_idx,
-                                decode_mask,
-                                format: gpu_format,
-                                return_mask,
-                                custom_lut: lut_p1.as_ref(),
-                                color_formula: cf_p1.as_ref(),
-                                attempted: std::cell::Cell::new(false),
-                            };
-                            let prepared = if is_float_format {
-                                dispatcher.try_prepare_f32(&bands_p1)
-                            } else {
-                                dispatcher.try_prepare_rgba(&visual_p1)
-                            };
-                            let declined = prepared.is_none() && dispatcher.attempted.get();
-                            (prepared, declined)
-                        } else {
-                            (None, false)
+                        let dispatcher = |gpu_format| GpuBboxDispatcher {
+                            gpu: &gpu_p1,
+                            sampler: &sampler,
+                            coords: coord_map.as_gpu_source(w, h),
+                            primary_id,
+                            asset_ids: &asset_ids,
+                            asset_decode_masks: &asset_decode_masks_p1,
+                            ifd_idx,
+                            decode_mask,
+                            format: gpu_format,
+                            return_mask,
+                            custom_lut: lut_p1.as_ref(),
+                            color_formula: cf_p1.as_ref(),
+                            attempted: std::cell::Cell::new(false),
+                        };
+                        match dispatch_mode {
+                            DispatchMode::Float(gpu_format) => {
+                                let dispatcher = dispatcher(gpu_format);
+                                let prepared = dispatcher.try_prepare_f32(&bands_p1);
+                                let declined = prepared.is_none() && dispatcher.attempted.get();
+                                (prepared, declined)
+                            }
+                            DispatchMode::Rgba if continuous_alpha.is_none() => {
+                                let dispatcher = dispatcher(format);
+                                let prepared = dispatcher.try_prepare_rgba(&visual_p1);
+                                let declined = prepared.is_none() && dispatcher.attempted.get();
+                                (prepared, declined)
+                            }
+                            DispatchMode::Rgba => (None, false),
                         }
                     };
                     if let Some(prepared) = prepared_opt {
                         Ok(BulkGpuPhase1::AwaitGpu(Box::new(BulkGpuAwaitState {
                             prepared,
-                            is_float: is_float_format,
                             coord_map,
                             cog_tiles,
                             continuous_alpha,
@@ -682,14 +662,12 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 BulkGpuPhase1::AwaitGpu(state) => {
                     let BulkGpuAwaitState {
                         prepared,
-                        is_float,
                         coord_map,
                         cog_tiles,
                         continuous_alpha,
                     } = *state;
                     // Phase 2: await GPU completion with ZERO heavy_lane / cpu_render permits held.
-                    let direct_npy_mask = (is_float
-                        && format == OutputFormat::Npy
+                    let direct_npy_mask = (format == OutputFormat::Npy
                         && continuous_alpha.is_none())
                     .then_some(return_mask);
                     let completed = gpu.await_prepared_bbox_job(prepared, direct_npy_mask).await;
@@ -703,7 +681,9 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 let pre_encoded_npy = completed.is_pre_encoded_npy();
                                 let raw = gpu.finish_prepared_bbox_job(completed, &working_mem_p3);
-                                let bytes = if is_float && !pre_encoded_npy {
+                                let bytes = if matches!(dispatch_mode, DispatchMode::Float(_))
+                                    && !pre_encoded_npy
+                                {
                                     encode_f32_float_sink(
                                         raw,
                                         bands_owned.output_bands(),
@@ -734,7 +714,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                                 &coord_map,
                                 &cog_tiles,
                             );
-                            if is_float {
+                            if matches!(dispatch_mode, DispatchMode::Float(_)) {
                                 let raw = render_cpu_raw_f32(
                                     &sampler,
                                     &bands_owned,
