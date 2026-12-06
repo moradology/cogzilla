@@ -8,10 +8,8 @@ use cogzilla_kernel::{
     ColormapName, ExprProgram, OutputFormat, ResampleMode, SpectralExpr, f32_npy_shape,
 };
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::{SampleType, TileCoord};
-use cogzilla_tiff::geotiff::{
-    GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
-};
+use cogzilla_raster::TileCoord;
+use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiler::{
     BandRequest, BandSelection, DatasetReader, DatasetStatsOpts, MultiCogReader, PointOpts,
     ReadOpts, RenderPlan, RenderStyle, TileRequest, TilerContext, TilerError, TilerOutputFormat,
@@ -20,23 +18,10 @@ use cogzilla_tiler::{
 use cogzilla_tms::GeoBox;
 
 fn make_single_band_cog(vals: &[f32], w: u32, h: u32, bbox: [f64; 4], epsg: u16) -> Vec<u8> {
-    let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox,
-            epsg,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    GeoTiffBuilder::new(w, h)
+        .bounds(bbox)
+        .epsg(epsg)
+        .build_f32_planes(&[vals.to_vec()])
 }
 
 fn tile_covering_wgs84(lon: f64, lat: f64, z: u8) -> TileCoord {

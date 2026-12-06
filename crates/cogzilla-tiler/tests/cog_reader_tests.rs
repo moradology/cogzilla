@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
-use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
+use cogzilla_tiff::fixture::GeoTiffBuilder;
+use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use cogzilla_kernel::{
     ColormapName, DemAlgorithm, ExprProgram, OpennessKind, OutputFormat, ResampleMode,
     SpeckleAlgorithm,
@@ -22,35 +23,9 @@ use cogzilla_tiler::{
 
 /// Synthesize a 3-band 32×32 Float32 GeoTIFF in WGS84 (`[-10, 40, -9, 41]`) in memory.
 fn make_synthetic_3band_cog_bytes() -> Vec<u8> {
-    let w = 32u32;
-    let h = 32u32;
-    let pixels = (w * h) as usize;
-    let mut raw = Vec::with_capacity(3 * pixels * 4);
-    for b in 0..3usize {
-        for y in 0..h as usize {
-            for x in 0..w as usize {
-                // Smooth elevation / radiance ramp with distinct per-band offsets
-                let v = (b as f32) * 100.0 + (x as f32) * 2.0 + (y as f32) * 3.0 + 10.0;
-                raw.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-    }
-    write_geotiff_typed_f32_chw_with_options(
-        &raw,
-        SampleType::Float32,
-        None,
-        None,
-        |v| v,
-        cogzilla_tiff::geotiff::GeoTiffGridSpec {
-            width: w,
-            height: h,
-            bbox: [-10.0, 40.0, -9.0, 41.0],
-            epsg: 4326,
-            return_mask: false,
-            options: GeoTiffWriteOptions::default(),
-        },
-    )
-    .to_vec()
+    GeoTiffBuilder::new(32, 32)
+        .bounds([-10.0, 40.0, -9.0, 41.0])
+        .build_f32_fn(3, |b, x, y| (b as f32) * 100.0 + (x as f32) * 2.0 + (y as f32) * 3.0 + 10.0)
 }
 
 #[tokio::test]

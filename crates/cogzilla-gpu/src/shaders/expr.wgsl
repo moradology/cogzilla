@@ -275,6 +275,53 @@ fn pack_rgb_formula(vr: f32, vg: f32, vb: f32) -> u32 {
     return r | (g << 8u) | (b << 16u) | (0xffu << 24u);
 }
 
+fn sample_rgb_3bands(uv: vec2<f32>) -> vec3<f32> {
+    if (params.scale_x > 1.0 || params.scale_y > 1.0) {
+        return sample_widened_rgb(params.resample_mode, uv.x, uv.y, params.scale_x, params.scale_y);
+    }
+    return vec3<f32>(sample_band(0u, uv.x, uv.y), sample_band(1u, uv.x, uv.y), sample_band(2u, uv.x, uv.y));
+}
+
+fn pack_rgb_formula_checked(rgb: vec3<f32>) -> u32 {
+    let r_ok = is_finite_f32(rgb.x);
+    let g_ok = is_finite_f32(rgb.y);
+    let b_ok = is_finite_f32(rgb.z);
+    if (!r_ok && !g_ok && !b_ok) {
+        return 0u;
+    }
+    let r_val = select(params.rgb_nodata_fill.x, rgb.x, r_ok);
+    let g_val = select(params.rgb_nodata_fill.y, rgb.y, g_ok);
+    let b_val = select(params.rgb_nodata_fill.z, rgb.z, b_ok);
+    return pack_rgb_formula(r_val, g_val, b_val);
+}
+
+fn write_planar_rgb_f32(pix: u32, rgb: vec3<f32>) {
+    let plane_pix = params.dst_w * params.dst_h;
+    dst_words[pix] = bitcast<u32>(rgb.x);
+    dst_words[plane_pix + pix] = bitcast<u32>(rgb.y);
+    dst_words[2u * plane_pix + pix] = bitcast<u32>(rgb.z);
+}
+
+fn eval_expr_rgb_triplet(uv: vec2<f32>) -> vec3<f32> {
+    var bvals: array<f32, EXPR_VM_MAX_BANDS>;
+    let nb = min(params.num_bands, EXPR_VM_MAX_BANDS);
+    for (var b: u32 = 0u; b < EXPR_VM_MAX_BANDS; b = b + 1u) {
+        if (b < nb) {
+            bvals[b] = sample_band(b, uv.x, uv.y);
+        } else {
+            bvals[b] = nan_f32();
+        }
+    }
+    let len0 = params.num_instrs & 0xffu;
+    let len1 = (params.num_instrs >> 8u) & 0xffu;
+    let len2 = (params.num_instrs >> 16u) & 0xffu;
+    return vec3<f32>(
+        eval_expr_vm_range(&bvals, 0u, len0),
+        eval_expr_vm_range(&bvals, len0, len0 + len1),
+        eval_expr_vm_range(&bvals, len0 + len1, len0 + len1 + len2),
+    );
+}
+
 /// Fused 3-band RGB resample -> per-channel rescale -> Gamma/Sigmoidal LUT -> LCH Saturation -> RGBA8.
 @compute @workgroup_size(16, 16, 1)
 fn rgb_color_formula_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -283,35 +330,7 @@ fn rgb_color_formula_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (px >= params.dst_w || py >= params.dst_h) {
         return;
     }
-
-    let uv = eval_uv(px, py);
-    var vr: f32;
-    var vg: f32;
-    var vb: f32;
-    if (params.scale_x > 1.0 || params.scale_y > 1.0) {
-        let rgb = sample_widened_rgb(params.resample_mode, uv.x, uv.y, params.scale_x, params.scale_y);
-        vr = rgb.x;
-        vg = rgb.y;
-        vb = rgb.z;
-    } else {
-        vr = sample_band(0u, uv.x, uv.y);
-        vg = sample_band(1u, uv.x, uv.y);
-        vb = sample_band(2u, uv.x, uv.y);
-    }
-    let out_idx = py * params.dst_w + px;
-
-    let r_ok = is_finite_f32(vr);
-    let g_ok = is_finite_f32(vg);
-    let b_ok = is_finite_f32(vb);
-    if (!r_ok && !g_ok && !b_ok) {
-        dst_words[out_idx] = 0u;
-        return;
-    }
-
-    let r_val = select(params.rgb_nodata_fill.x, vr, r_ok);
-    let g_val = select(params.rgb_nodata_fill.y, vg, g_ok);
-    let b_val = select(params.rgb_nodata_fill.z, vb, b_ok);
-    dst_words[out_idx] = pack_rgb_formula(r_val, g_val, b_val);
+    dst_words[py * params.dst_w + px] = pack_rgb_formula_checked(sample_rgb_3bands(eval_uv(px, py)));
 }
 
 /// Fused Dual-Pol SAR False-Color RGB ([VV_dB, VH_dB, VV_dB - VH_dB]) -> rescale ->
@@ -336,9 +355,7 @@ fn sar_rgb_color_formula_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let vv = 10.0 * log(p_vv) * INV_LN10;
     let vh = 10.0 * log(p_vh) * INV_LN10;
-    let diff = vv - vh;
-
-    dst_words[out_idx] = pack_rgb_formula(vv, vh, diff);
+    dst_words[out_idx] = pack_rgb_formula(vv, vh, vv - vh);
 }
 
 /// Fused Dual-Pol SAR False-Color dB ([VV_dB, VH_dB, VV_dB - VH_dB]) -> 3 planar f32 bands.
@@ -350,8 +367,6 @@ fn sar_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let uv = eval_uv(px, py);
-    let plane_pix = params.dst_w * params.dst_h;
-    let pix = py * params.dst_w + px;
     let p_vv = sample_band(0u, uv.x, uv.y);
     let p_vh = sample_band(1u, uv.x, uv.y);
     var vv = nan_f32();
@@ -366,9 +381,7 @@ fn sar_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (is_finite_f32(vv) && is_finite_f32(vh)) {
         diff = vv - vh;
     }
-    dst_words[pix] = bitcast<u32>(vv);
-    dst_words[plane_pix + pix] = bitcast<u32>(vh);
-    dst_words[2u * plane_pix + pix] = bitcast<u32>(diff);
+    write_planar_rgb_f32(py * params.dst_w + px, vec3<f32>(vv, vh, diff));
 }
 
 /// Fused 3-expression CustomExprRgb (`[prog_r, prog_g, prog_b]`) -> rescale ->
@@ -388,35 +401,7 @@ fn expr_rgb_color_formula_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
         dst_words[out_idx] = 0u;
         return;
     }
-    var bvals: array<f32, EXPR_VM_MAX_BANDS>;
-    let nb = min(params.num_bands, EXPR_VM_MAX_BANDS);
-    for (var b: u32 = 0u; b < EXPR_VM_MAX_BANDS; b = b + 1u) {
-        if (b < nb) {
-            bvals[b] = sample_band(b, uv.x, uv.y);
-        } else {
-            bvals[b] = nan_f32();
-        }
-    }
-
-    let len0 = params.num_instrs & 0xffu;
-    let len1 = (params.num_instrs >> 8u) & 0xffu;
-    let len2 = (params.num_instrs >> 16u) & 0xffu;
-    let vr = eval_expr_vm_range(&bvals, 0u, len0);
-    let vg = eval_expr_vm_range(&bvals, len0, len0 + len1);
-    let vb = eval_expr_vm_range(&bvals, len0 + len1, len0 + len1 + len2);
-
-    let r_ok = is_finite_f32(vr);
-    let g_ok = is_finite_f32(vg);
-    let b_ok = is_finite_f32(vb);
-    if (!r_ok && !g_ok && !b_ok) {
-        dst_words[out_idx] = 0u;
-        return;
-    }
-
-    let r_val = select(params.rgb_nodata_fill.x, vr, r_ok);
-    let g_val = select(params.rgb_nodata_fill.y, vg, g_ok);
-    let b_val = select(params.rgb_nodata_fill.z, vb, b_ok);
-    dst_words[out_idx] = pack_rgb_formula(r_val, g_val, b_val);
+    dst_words[out_idx] = pack_rgb_formula_checked(eval_expr_rgb_triplet(uv));
 }
 
 /// Multi-band planar `(num_bands, dst_h, dst_w)` Float32 resampling for scientific `.npy` / `.tif`
@@ -444,33 +429,12 @@ fn expr_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let uv = eval_uv(px, py);
-    let plane_pix = params.dst_w * params.dst_h;
     let pix = py * params.dst_w + px;
     if (!is_finite_f32(uv.x) || !is_finite_f32(uv.y)) {
-        let nan_bits = bitcast<u32>(nan_f32());
-        dst_words[pix] = nan_bits;
-        dst_words[plane_pix + pix] = nan_bits;
-        dst_words[2u * plane_pix + pix] = nan_bits;
+        write_planar_rgb_f32(pix, vec3<f32>(nan_f32()));
         return;
     }
-    var bvals: array<f32, EXPR_VM_MAX_BANDS>;
-    let nb = min(params.num_bands, EXPR_VM_MAX_BANDS);
-    for (var b: u32 = 0u; b < EXPR_VM_MAX_BANDS; b = b + 1u) {
-        if (b < nb) {
-            bvals[b] = sample_band(b, uv.x, uv.y);
-        } else {
-            bvals[b] = nan_f32();
-        }
-    }
-    let len0 = params.num_instrs & 0xffu;
-    let len1 = (params.num_instrs >> 8u) & 0xffu;
-    let len2 = (params.num_instrs >> 16u) & 0xffu;
-    let vr = eval_expr_vm_range(&bvals, 0u, len0);
-    let vg = eval_expr_vm_range(&bvals, len0, len0 + len1);
-    let vb = eval_expr_vm_range(&bvals, len0 + len1, len0 + len1 + len2);
-    dst_words[pix] = bitcast<u32>(vr);
-    dst_words[plane_pix + pix] = bitcast<u32>(vg);
-    dst_words[2u * plane_pix + pix] = bitcast<u32>(vb);
+    write_planar_rgb_f32(pix, eval_expr_rgb_triplet(uv));
 }
 
 /// Planar `(3, dst_h, dst_w)` Float32 evaluation for Lupton `asinh` RGB stretch `.npy` / `.f32`.
@@ -481,39 +445,19 @@ fn lupton_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (px >= params.dst_w || py >= params.dst_h) {
         return;
     }
-    let uv = eval_uv(px, py);
-    let plane_pix = params.dst_w * params.dst_h;
     let pix = py * params.dst_w + px;
-    var vr: f32;
-    var vg: f32;
-    var vb: f32;
-    if (params.scale_x > 1.0 || params.scale_y > 1.0) {
-        let rgb = sample_widened_rgb(params.resample_mode, uv.x, uv.y, params.scale_x, params.scale_y);
-        vr = rgb.x;
-        vg = rgb.y;
-        vb = rgb.z;
-    } else {
-        vr = sample_band(0u, uv.x, uv.y);
-        vg = sample_band(1u, uv.x, uv.y);
-        vb = sample_band(2u, uv.x, uv.y);
-    }
-    let r_ok = is_finite_f32(vr);
-    let g_ok = is_finite_f32(vg);
-    let b_ok = is_finite_f32(vb);
+    let rgb = sample_rgb_3bands(eval_uv(px, py));
+    let r_ok = is_finite_f32(rgb.x);
+    let g_ok = is_finite_f32(rgb.y);
+    let b_ok = is_finite_f32(rgb.z);
     if (!r_ok && !g_ok && !b_ok) {
-        let nan_bits = bitcast<u32>(nan_f32());
-        dst_words[pix] = nan_bits;
-        dst_words[plane_pix + pix] = nan_bits;
-        dst_words[2u * plane_pix + pix] = nan_bits;
+        write_planar_rgb_f32(pix, vec3<f32>(nan_f32()));
         return;
     }
-    let r_val = select(params.rgb_nodata_fill.x, vr, r_ok);
-    let g_val = select(params.rgb_nodata_fill.y, vg, g_ok);
-    let b_val = select(params.rgb_nodata_fill.z, vb, b_ok);
-    let lup = eval_lupton_rgb(r_val, g_val, b_val);
-    dst_words[pix] = bitcast<u32>(lup.x);
-    dst_words[plane_pix + pix] = bitcast<u32>(lup.y);
-    dst_words[2u * plane_pix + pix] = bitcast<u32>(lup.z);
+    let r_val = select(params.rgb_nodata_fill.x, rgb.x, r_ok);
+    let g_val = select(params.rgb_nodata_fill.y, rgb.y, g_ok);
+    let b_val = select(params.rgb_nodata_fill.z, rgb.z, b_ok);
+    write_planar_rgb_f32(pix, eval_lupton_rgb(r_val, g_val, b_val));
 }
 
 /// 1:1 source-pixel ExprVM evaluation -> intermediate `GpuSlab` (`dst_words` of size `src_w * src_h`),
@@ -585,52 +529,48 @@ struct PanParams {
 @group(1) @binding(2) var<storage, read> pan_u_coords: array<f32>;
 @group(1) @binding(3) var<storage, read> pan_v_coords: array<f32>;
 
+fn eval_pan_grid2d(px: u32, py: u32, packed_v: bool) -> vec2<f32> {
+    let gx_f = f32(px) * 16.0 / f32(pan_params.dst_w);
+    let gy_f = f32(py) * 16.0 / f32(pan_params.dst_h);
+    let gx = min(u32(gx_f), 15u);
+    let gy = min(u32(gy_f), 15u);
+    let tx = gx_f - f32(gx);
+    let ty = gy_f - f32(gy);
+    let r0 = gy * 17u + gx;
+    let r1 = (gy + 1u) * 17u + gx;
+    let u_l = pan_u_coords[r0] + (pan_u_coords[r1] - pan_u_coords[r0]) * ty;
+    let u_r = pan_u_coords[r0 + 1u] + (pan_u_coords[r1 + 1u] - pan_u_coords[r0 + 1u]) * ty;
+    let v_l = select(
+        pan_v_coords[r0] + (pan_v_coords[r1] - pan_v_coords[r0]) * ty,
+        pan_u_coords[289u + r0] + (pan_u_coords[289u + r1] - pan_u_coords[289u + r0]) * ty,
+        packed_v,
+    );
+    let v_r = select(
+        pan_v_coords[r0 + 1u] + (pan_v_coords[r1 + 1u] - pan_v_coords[r0 + 1u]) * ty,
+        pan_u_coords[289u + r0 + 1u] + (pan_u_coords[289u + r1 + 1u] - pan_u_coords[289u + r0 + 1u]) * ty,
+        packed_v,
+    );
+    return vec2<f32>(u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx);
+}
+
 fn eval_pan_uv(px: u32, py: u32) -> vec2<f32> {
     if (pan_params.pan_coord_mode == 0u) {
         return vec2<f32>(pan_u_coords[px], pan_v_coords[py]);
     } else if (pan_params.pan_coord_mode == 1u) {
-        let gx_f = f32(px) * 16.0 / f32(pan_params.dst_w);
-        let gy_f = f32(py) * 16.0 / f32(pan_params.dst_h);
-        let gx = min(u32(gx_f), 15u);
-        let gy = min(u32(gy_f), 15u);
-        let tx = gx_f - f32(gx);
-        let ty = gy_f - f32(gy);
-        let r0 = gy * 17u + gx;
-        let r1 = (gy + 1u) * 17u + gx;
-        let u_l = pan_u_coords[r0] + (pan_u_coords[r1] - pan_u_coords[r0]) * ty;
-        let u_r = pan_u_coords[r0 + 1u] + (pan_u_coords[r1 + 1u] - pan_u_coords[r0 + 1u]) * ty;
-        let v_l = pan_v_coords[r0] + (pan_v_coords[r1] - pan_v_coords[r0]) * ty;
-        let v_r = pan_v_coords[r0 + 1u] + (pan_v_coords[r1 + 1u] - pan_v_coords[r0 + 1u]) * ty;
-        return vec2<f32>(u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx);
+        return eval_pan_grid2d(px, py, false);
     } else if (pan_params.pan_coord_mode == 2u) {
         let idx = py * pan_params.dst_w + px;
         return vec2<f32>(pan_u_coords[idx], pan_v_coords[idx]);
-    } else if (pan_params.pan_coord_mode == 3u) {
-        let idx = py * pan_params.dst_w + px;
-        let word = bitcast<u32>(pan_v_coords[idx >> 5u]);
-        if ((word & (1u << (idx & 31u))) == 0u) {
-            return vec2<f32>(nan_f32(), nan_f32());
-        }
-        return vec2<f32>(pan_u_coords[px], pan_u_coords[pan_params.dst_w + py]);
     } else {
         let idx = py * pan_params.dst_w + px;
         let word = bitcast<u32>(pan_v_coords[idx >> 5u]);
         if ((word & (1u << (idx & 31u))) == 0u) {
             return vec2<f32>(nan_f32(), nan_f32());
         }
-        let gx_f = f32(px) * 16.0 / f32(pan_params.dst_w);
-        let gy_f = f32(py) * 16.0 / f32(pan_params.dst_h);
-        let gx = min(u32(gx_f), 15u);
-        let gy = min(u32(gy_f), 15u);
-        let tx = gx_f - f32(gx);
-        let ty = gy_f - f32(gy);
-        let r0 = gy * 17u + gx;
-        let r1 = (gy + 1u) * 17u + gx;
-        let u_l = pan_u_coords[r0] + (pan_u_coords[r1] - pan_u_coords[r0]) * ty;
-        let u_r = pan_u_coords[r0 + 1u] + (pan_u_coords[r1 + 1u] - pan_u_coords[r0 + 1u]) * ty;
-        let v_l = pan_u_coords[289u + r0] + (pan_u_coords[289u + r1] - pan_u_coords[289u + r0]) * ty;
-        let v_r = pan_u_coords[289u + r0 + 1u] + (pan_u_coords[289u + r1 + 1u] - pan_u_coords[289u + r0 + 1u]) * ty;
-        return vec2<f32>(u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx);
+        if (pan_params.pan_coord_mode == 3u) {
+            return vec2<f32>(pan_u_coords[px], pan_u_coords[pan_params.dst_w + py]);
+        }
+        return eval_pan_grid2d(px, py, true);
     }
 }
 
@@ -827,10 +767,5 @@ fn pansharpen_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (px >= params.dst_w || py >= params.dst_h) {
         return;
     }
-    let plane_pix = params.dst_w * params.dst_h;
-    let pix = py * params.dst_w + px;
-    let rgb = eval_pansharpen_pixel(px, py);
-    dst_words[pix] = bitcast<u32>(rgb.x);
-    dst_words[plane_pix + pix] = bitcast<u32>(rgb.y);
-    dst_words[2u * plane_pix + pix] = bitcast<u32>(rgb.z);
+    write_planar_rgb_f32(py * params.dst_w + px, eval_pansharpen_pixel(px, py));
 }

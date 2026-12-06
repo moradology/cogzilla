@@ -2058,157 +2058,71 @@ mod tests {
 
     #[tokio::test]
     async fn v3_and_v2_stores_open_when_one_array_has_unsupported_dtype() {
-        // 1) Zarr v3 (consolidated & walked) with fixed_length_utf32 + numpy.datetime64 + good float32
-        let good_v3 = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [2, 2],
-            "data_type": "float32",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
-            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
-            "fill_value": "NaN",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["y", "x"],
-            "attributes": {}
-        });
-        let utf32_v3 = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [2],
-            "data_type": {"name": "fixed_length_utf32", "configuration": {"length_bytes": 16}},
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
-            "fill_value": "",
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["labels"],
-            "attributes": {}
-        });
-        let dt64_v3 = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [2, 2],
-            "data_type": {"name": "numpy.datetime64", "configuration": {"unit": "ns", "scale_factor": 1}},
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 2]}},
-            "fill_value": 0,
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": ["y", "x"],
-            "attributes": {}
-        });
+        use crate::fixture::ZarrFixtureBuilder;
+        let v3_bad = |shape: &[usize], dtype: Value, fill: Value, dims: &[&str]| {
+            serde_json::json!({
+                "zarr_format": 3, "node_type": "array", "shape": shape, "data_type": dtype,
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": shape}},
+                "fill_value": fill, "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": dims, "attributes": {}
+            })
+        };
+        let utf32_v3 = v3_bad(
+            &[2],
+            serde_json::json!({"name": "fixed_length_utf32", "configuration": {"length_bytes": 16}}),
+            serde_json::json!(""),
+            &["labels"],
+        );
+        let dt64_v3 = v3_bad(
+            &[2, 2],
+            serde_json::json!({"name": "numpy.datetime64", "configuration": {"unit": "ns", "scale_factor": 1}}),
+            serde_json::json!(0),
+            &["y", "x"],
+        );
 
+        // 1) Zarr v3 (consolidated & walked) with fixed_length_utf32 + numpy.datetime64 + good float32
         for consolidated in [true, false] {
-            let mut store = MemoryStore::new();
-            if consolidated {
-                store.insert(
-                    "zarr.json",
-                    serde_json::to_vec(&serde_json::json!({
-                        "zarr_format": 3,
-                        "node_type": "group",
-                        "attributes": {},
-                        "consolidated_metadata": {
-                            "kind": "inline",
-                            "metadata": {
-                                "good": good_v3,
-                                "labels": utf32_v3,
-                                "ts": dt64_v3,
-                            }
-                        }
-                    }))
-                    .unwrap(),
-                );
-            } else {
-                store.insert(
-                    "zarr.json",
-                    r#"{"zarr_format":3,"node_type":"group","attributes":{}}"#,
-                );
-                store.insert("good/zarr.json", serde_json::to_vec(&good_v3).unwrap());
-                store.insert("labels/zarr.json", serde_json::to_vec(&utf32_v3).unwrap());
-                store.insert("ts/zarr.json", serde_json::to_vec(&dt64_v3).unwrap());
-            }
+            let store = ZarrFixtureBuilder::v3()
+                .consolidated(consolidated)
+                .array_meta("good", &[2, 2], &[2, 2], "float32", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+                .meta_file("labels/zarr.json", utf32_v3.clone())
+                .meta_file("ts/zarr.json", dt64_v3.clone())
+                .build_memory();
             let h = ZarrHierarchy::open(&store).await.unwrap();
-            assert_eq!(
-                h.open_mode,
-                if consolidated {
-                    OpenMode::V3Consolidated
-                } else {
-                    OpenMode::V3Walked
-                }
-            );
+            assert_eq!(h.open_mode, if consolidated { OpenMode::V3Consolidated } else { OpenMode::V3Walked });
             assert!(crate::select_variable(&h, None, Some("good")).is_ok());
-            let err_lbl = crate::select_variable(&h, None, Some("labels")).unwrap_err();
-            assert_eq!(err_lbl.to_string(), "unsupported data type fixed_length_utf32");
-            let err_ts = crate::select_variable(&h, None, Some("ts")).unwrap_err();
-            assert_eq!(err_ts.to_string(), "unsupported data type numpy.datetime64");
+            assert_eq!(
+                crate::select_variable(&h, None, Some("labels")).unwrap_err().to_string(),
+                "unsupported data type fixed_length_utf32"
+            );
+            assert_eq!(
+                crate::select_variable(&h, None, Some("ts")).unwrap_err().to_string(),
+                "unsupported data type numpy.datetime64"
+            );
         }
 
         // 2) Zarr v2 (consolidated & walked) with <M8[ns] + structured dtype + good float32
-        let good_v2 = serde_json::json!({
-            "zarr_format": 2,
-            "shape": [2, 2],
-            "chunks": [2, 2],
-            "dtype": "<f4",
-            "compressor": null,
-            "fill_value": "NaN",
-            "order": "C",
-            "filters": null
-        });
-        let dt64_v2 = serde_json::json!({
-            "zarr_format": 2,
-            "shape": [2, 2],
-            "chunks": [2, 2],
-            "dtype": "<M8[ns]",
-            "compressor": null,
-            "fill_value": null,
-            "order": "C",
-            "filters": null
-        });
-        let struct_v2 = serde_json::json!({
-            "zarr_format": 2,
-            "shape": [2, 2],
-            "chunks": [2, 2],
-            "dtype": [["a", "<i4"], ["b", "<f4"]],
-            "compressor": null,
-            "fill_value": null,
-            "order": "C",
-            "filters": null
-        });
+        let v2_bad = |dtype: Value| {
+            serde_json::json!({
+                "zarr_format": 2, "shape": [2, 2], "chunks": [2, 2], "dtype": dtype,
+                "compressor": null, "fill_value": null, "order": "C", "filters": null
+            })
+        };
+        let dt64_v2 = v2_bad(serde_json::json!("<M8[ns]"));
+        let struct_v2 = v2_bad(serde_json::json!([["a", "<i4"], ["b", "<f4"]]));
         let attrs_yx = serde_json::json!({"_ARRAY_DIMENSIONS": ["y", "x"]});
 
         for consolidated in [true, false] {
-            let mut store = MemoryStore::new();
-            if consolidated {
-                store.insert(
-                    ".zmetadata",
-                    serde_json::to_vec(&serde_json::json!({
-                        "zarr_consolidated_format": 1,
-                        "metadata": {
-                            ".zgroup": {"zarr_format": 2},
-                            "good/.zarray": good_v2,
-                            "good/.zattrs": attrs_yx,
-                            "ts/.zarray": dt64_v2,
-                            "ts/.zattrs": attrs_yx,
-                            "rec/.zarray": struct_v2,
-                            "rec/.zattrs": attrs_yx,
-                        }
-                    }))
-                    .unwrap(),
-                );
-            } else {
-                store.insert(".zgroup", r#"{"zarr_format":2}"#);
-                store.insert("good/.zarray", serde_json::to_vec(&good_v2).unwrap());
-                store.insert("good/.zattrs", serde_json::to_vec(&attrs_yx).unwrap());
-                store.insert("ts/.zarray", serde_json::to_vec(&dt64_v2).unwrap());
-                store.insert("ts/.zattrs", serde_json::to_vec(&attrs_yx).unwrap());
-                store.insert("rec/.zarray", serde_json::to_vec(&struct_v2).unwrap());
-                store.insert("rec/.zattrs", serde_json::to_vec(&attrs_yx).unwrap());
-            }
+            let store = ZarrFixtureBuilder::v2()
+                .consolidated(consolidated)
+                .array_meta("good", &[2, 2], &[2, 2], "<f4", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
+                .meta_file("ts/.zarray", dt64_v2.clone())
+                .meta_file("ts/.zattrs", attrs_yx.clone())
+                .meta_file("rec/.zarray", struct_v2.clone())
+                .meta_file("rec/.zattrs", attrs_yx.clone())
+                .build_memory();
             let h = ZarrHierarchy::open(&store).await.unwrap();
-            assert_eq!(
-                h.open_mode,
-                if consolidated {
-                    OpenMode::V2Consolidated
-                } else {
-                    OpenMode::V2Walked
-                }
-            );
+            assert_eq!(h.open_mode, if consolidated { OpenMode::V2Consolidated } else { OpenMode::V2Walked });
             assert!(crate::select_variable(&h, None, Some("good")).is_ok());
             let err_ts = crate::select_variable(&h, None, Some("ts")).unwrap_err();
             assert!(err_ts.to_string().contains("M8[ns]"), "{err_ts}");
@@ -2324,44 +2238,21 @@ mod tests {
         }
 
         // 1. Unconsolidated Zarr v3 store (root group + temp + coords + grid_mapping + spatial_ref).
-        let mut mem_v3 = MemoryStore::new();
-        mem_v3.insert("zarr.json", r#"{"zarr_format":3,"node_type":"group","attributes":{}}"#);
-        mem_v3.insert(
-            "temp/zarr.json",
-            r#"{
-                "zarr_format":3,"node_type":"array","shape":[2,4,4],"data_type":"float32",
-                "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,4,4]}},
-                "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
-                "fill_value":"NaN",
-                "codecs":[{"name":"bytes","configuration":{"endian":"little"}}],
-                "dimension_names":["time","latitude","longitude"],
-                "attributes":{"coordinates":["extra_coord"],"grid_mapping":"crs:latitude longitude"}
-            }"#,
+        let mut b3 = crate::fixture::ZarrFixtureBuilder::v3().array_meta(
+            "temp",
+            &[2, 4, 4],
+            &[1, 4, 4],
+            "float32",
+            &["time", "latitude", "longitude"],
+            serde_json::json!("NaN"),
+            serde_json::json!({"coordinates": ["extra_coord"], "grid_mapping": "crs:latitude longitude"}),
         );
-        for (name, shape) in [
-            ("time", "[2]"),
-            ("latitude", "[4]"),
-            ("longitude", "[4]"),
-            ("extra_coord", "[4]"),
-            ("crs", "[1]"),
-            ("spatial_ref", "[1]"),
+        for (name, len) in [
+            ("time", 2), ("latitude", 4), ("longitude", 4), ("extra_coord", 4), ("crs", 1), ("spatial_ref", 1),
         ] {
-            mem_v3.insert(
-                format!("{name}/zarr.json"),
-                format!(
-                    r#"{{
-                        "zarr_format":3,"node_type":"array","shape":{shape},"data_type":"float64",
-                        "chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":{shape}}}}},
-                        "chunk_key_encoding":{{"name":"default","configuration":{{"separator":"/"}}}},
-                        "fill_value":"NaN",
-                        "codecs":[{{"name":"bytes","configuration":{{"endian":"little"}}}}],
-                        "dimension_names":["{name}"],
-                        "attributes":{{}}
-                    }}"#
-                ),
-            );
+            b3 = b3.array_meta(name, &[len], &[len], "float64", &[name], serde_json::json!("NaN"), serde_json::json!({}));
         }
-        let store_v3 = UnlistableStore(mem_v3);
+        let store_v3 = UnlistableStore(b3.build_memory());
         let mut h3 = ZarrHierarchy::open(&store_v3).await.unwrap();
         assert_eq!(h3.open_mode, OpenMode::V3Unlistable);
         assert!(h3.probe_variable(&store_v3, None, "temp").await.unwrap());
@@ -2387,28 +2278,29 @@ mod tests {
         }
 
         // 2. Unconsolidated Zarr v2 store with nested subgroup `sub`.
-        let mut mem_v2 = MemoryStore::new();
-        mem_v2.insert(".zgroup", r#"{"zarr_format":2}"#);
-        mem_v2.insert("sub/.zgroup", r#"{"zarr_format":2}"#);
-        mem_v2.insert(
-            "sub/sst/.zarray",
-            r#"{"zarr_format":2,"shape":[4,4],"chunks":[4,4],"dtype":"<f4","compressor":null,"fill_value":"NaN","order":"C","filters":null}"#,
-        );
-        mem_v2.insert(
-            "sub/sst/.zattrs",
-            r#"{"_ARRAY_DIMENSIONS":["y","x"],"grid_mapping":"spatial_ref"}"#,
-        );
-        for name in ["y", "x", "spatial_ref"] {
-            mem_v2.insert(
-                format!("sub/{name}/.zarray"),
-                r#"{"zarr_format":2,"shape":[4],"chunks":[4],"dtype":"<f8","compressor":null,"fill_value":"NaN","order":"C","filters":null}"#,
+        let mut b2 = crate::fixture::ZarrFixtureBuilder::v2()
+            .group("sub", serde_json::json!({}))
+            .array_meta(
+                "sub/sst",
+                &[4, 4],
+                &[4, 4],
+                "<f4",
+                &["y", "x"],
+                serde_json::json!("NaN"),
+                serde_json::json!({"grid_mapping": "spatial_ref"}),
             );
-            mem_v2.insert(
-                format!("sub/{name}/.zattrs"),
-                format!(r#"{{"_ARRAY_DIMENSIONS":["{name}"]}}"#),
+        for name in ["y", "x", "spatial_ref"] {
+            b2 = b2.array_meta(
+                &format!("sub/{name}"),
+                &[4],
+                &[4],
+                "<f8",
+                &[name],
+                serde_json::json!("NaN"),
+                serde_json::json!({}),
             );
         }
-        let store_v2 = UnlistableStore(mem_v2);
+        let store_v2 = UnlistableStore(b2.build_memory());
         let mut h2 = ZarrHierarchy::open(&store_v2).await.unwrap();
         assert_eq!(h2.open_mode, OpenMode::V2Unlistable);
         assert!(h2.probe_variable(&store_v2, Some("sub"), "sst").await.unwrap());
