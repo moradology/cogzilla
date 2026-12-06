@@ -58,23 +58,24 @@ impl SceneCollector {
     /// Push a scene, applying optional polygon-coverage pruning. Returns `true` when the scan
     /// limit or full coverage has been reached and the caller should stop early.
     fn push(&mut self, scene: CatalogScene, polys_opt: Option<&[Polygon]>) -> bool {
-        if let (Some(cov), Some(polys)) = (self.cover.as_mut(), polys_opt) {
+        let full = if let (Some(cov), Some(polys)) = (self.cover.as_mut(), polys_opt) {
             // Keep a bounded ordered prefix of redundant scenes (so a nodata hole in `A` can still
             // be filled by `B` before `C`), without letting deep stacks of edge-overlapping scenes
             // starve `scan_limit` and drop the full-tile scene `C`.
-            if cov.add(polys) > 0 {
-                self.contributing += 1;
-                self.scenes.push(scene);
-            } else if self.redundant < self.max_redundant {
-                self.redundant += 1;
-                self.scenes.push(scene);
+            if cov.add(polys) == 0 {
+                if self.redundant < self.max_redundant {
+                    self.redundant += 1;
+                    self.scenes.push(scene);
+                }
+                return cov.is_full();
             }
-            cov.is_full() || self.contributing >= self.scan_limit
+            cov.is_full()
         } else {
-            self.scenes.push(scene);
-            self.contributing += 1;
-            self.contributing >= self.scan_limit
-        }
+            false
+        };
+        self.scenes.push(scene);
+        self.contributing += 1;
+        full || self.contributing >= self.scan_limit
     }
 }
 
@@ -545,7 +546,6 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         } else {
             None
         };
-        let use_early_exit = allow_coverage_pruning && !eff_sort_by_datetime && cover.is_some();
         let extra_props: Vec<String> = cql_filter
             .as_ref()
             .map(|f| f.referenced_properties().to_vec())
@@ -561,17 +561,11 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         };
 
         let mut collector = SceneCollector::new(cover, eff_scan_limit);
-        if use_early_exit {
-            // Scan surviving partitions in controlled waves so full coverage exits before opening
-            // remaining partition footers.
-            let mut offset = 0usize;
-            let mut batch_size = 1usize;
-            while offset < surviving_parts.len() {
-                let end = (offset + batch_size).min(surviving_parts.len());
-                let wave =
-                    open_partitions_bounded(self, &epoch, &surviving_parts[offset..end]).await?;
-                offset = end;
-                batch_size = MAX_CONCURRENT_FOOTER_OPENS;
+        if !eff_sort_by_datetime {
+            // Start with one footer so a small query can finish in the first partition.
+            let (first, rest) = surviving_parts.split_at(1);
+            for parts in std::iter::once(first).chain(rest.chunks(MAX_CONCURRENT_FOOTER_OPENS)) {
+                let wave = open_partitions_bounded(self, &epoch, parts).await?;
                 if self
                     .scan_partition_wave(&epoch, wave, scan_params, |rows| {
                         rows.into_iter()
@@ -583,53 +577,32 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 }
             }
         } else {
-            // Non-early-exit / sorted path: open surviving partition footers concurrently (bounded)
             let opened_parts = open_partitions_bounded(self, &epoch, &surviving_parts).await?;
-            let collected: Vec<ScannedRow> = if eff_sort_by_datetime {
-                // With coverage, even the oldest candidate may supply the first open sample.
-                let mut top_k = BinaryHeap::with_capacity(eff_scan_limit);
-                let mut seq: usize = 0;
-                self.scan_partition_wave(&epoch, opened_parts, scan_params, |rows| {
-                    for (ts_ns, scene, polys) in rows {
-                        let cand = SortedSceneCandidate {
-                            ts_ns,
-                            seq,
-                            scene,
-                            polys,
-                        };
-                        seq += 1;
-                        if collector.cover.is_some() || top_k.len() < eff_scan_limit {
-                            top_k.push(cand);
-                        } else if let Some(mut worst) = top_k.peek_mut()
-                            && cand < *worst
-                        {
-                            *worst = cand;
-                        }
+            // With coverage, even the oldest candidate may supply the first open sample.
+            let mut top_k = BinaryHeap::with_capacity(eff_scan_limit);
+            let mut seq: usize = 0;
+            self.scan_partition_wave(&epoch, opened_parts, scan_params, |rows| {
+                for (ts_ns, scene, polys) in rows {
+                    let cand = SortedSceneCandidate {
+                        ts_ns,
+                        seq,
+                        scene,
+                        polys,
+                    };
+                    seq += 1;
+                    if collector.cover.is_some() || top_k.len() < eff_scan_limit {
+                        top_k.push(cand);
+                    } else if let Some(mut worst) = top_k.peek_mut()
+                        && cand < *worst
+                    {
+                        *worst = cand;
                     }
-                    false
-                })
-                .await?;
-                top_k
-                    .into_sorted_vec()
-                    .into_iter()
-                    .map(|c| (c.ts_ns, c.scene, c.polys))
-                    .collect()
-            } else {
-                let mut collected = Vec::new();
-                self.scan_partition_wave(&epoch, opened_parts, scan_params, |rows| {
-                    for row in rows {
-                        collected.push(row);
-                        if collected.len() >= eff_scan_limit {
-                            return true;
-                        }
-                    }
-                    false
-                })
-                .await?;
-                collected
-            };
-            for (_, scene, polys) in collected {
-                if collector.push(scene, polys.as_deref()) {
+                }
+                false
+            })
+            .await?;
+            for candidate in top_k.into_sorted_vec() {
+                if collector.push(candidate.scene, candidate.polys.as_deref()) {
                     break;
                 }
             }
