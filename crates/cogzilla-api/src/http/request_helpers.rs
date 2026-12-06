@@ -1,4 +1,5 @@
 
+use cogzilla_tiler::hash::fnv1a64;
 use cogzilla_tiler::deps::proj::TileCoord;
 use bytes::Bytes;
 use cogzilla_tiler::deps::catalog::catalog::MosaicJsonCatalog;
@@ -127,15 +128,6 @@ const REMOTE_MOSAICJSON_TTL: std::time::Duration = std::time::Duration::from_sec
 
 fn local_file_stamp(uri: &str) -> Option<crate::engine::LocalFileStamp> {
     crate::engine::local_file_stamp(uri)
-}
-
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
 }
 
 pub(super) async fn load_mosaicjson(

@@ -1,3 +1,4 @@
+use cogzilla_raster::hash::{FNV1A64_OFFSET_BASIS, fnv1a64_update};
 use super::*;
 
 #[test]
@@ -13,12 +14,10 @@ fn try_catalog_lut_bounds_check() {
 fn compressed_catalog_matches_uncompressed_bytes_bit_for_bit_1328() {
     let luts = all_catalog_luts();
     assert_eq!(luts.len(), 211);
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h = FNV1A64_OFFSET_BASIS;
     for lut in luts {
         for &px in &lut.rgba_u32 {
-            for b in px.to_le_bytes() {
-                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-            }
+            h = fnv1a64_update(h, &px.to_le_bytes());
         }
     }
     assert_eq!(

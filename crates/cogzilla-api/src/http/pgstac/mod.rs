@@ -15,6 +15,7 @@ use super::Resp;
 use super::array_type::ArrayRule;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::parsing::parse_bbox4;
+use crate::http::responses::fastapi_detail_resp;
 
 #[cfg(test)]
 use cogzilla_tiler::deps::kernel::ColormapName;
@@ -151,11 +152,11 @@ fn no_content() -> Resp { crate::http::responses::error_to_http_response(&Engine
 pub(super) fn bad_request(message: String) -> Resp { detail(StatusCode::BAD_REQUEST, message) }
 
 fn missing_query_param(name: &str) -> Resp {
-    json_resp(StatusCode::UNPROCESSABLE_ENTITY, &json!({ "detail": [{ "type": "missing", "loc": ["query", name], "msg": "Field required", "input": null }] }))
+    fastapi_detail_resp("missing", &["query", name], "Field required", Some(Value::Null), None)
 }
 
 fn invalid_param(location: &str, name: &str, msg: impl Into<String>) -> Resp {
-    json_resp(StatusCode::UNPROCESSABLE_ENTITY, &json!({ "detail": [{ "type": "value_error", "loc": [location, name], "msg": msg.into() }] }))
+    fastapi_detail_resp("value_error", &[location, name], &msg.into(), None, None)
 }
 
 fn param_error(err: ParamError) -> Resp {
@@ -163,9 +164,7 @@ fn param_error(err: ParamError) -> Resp {
         ParamError::Missing(name) => missing_query_param(name),
         ParamError::Invalid { loc, name, msg } => invalid_param(loc, name, msg),
         ParamError::Literal { loc, name, msg, input, expected } => {
-            let mut entry = json!({ "type": "literal_error", "loc": [loc, name], "msg": msg, "input": input });
-            if let Some(exp) = expected { entry["ctx"] = json!({ "expected": exp }); }
-            json_resp(StatusCode::UNPROCESSABLE_ENTITY, &json!({ "detail": [entry] }))
+            fastapi_detail_resp("literal_error", &[loc, name], &msg, Some(input.into()), expected.map(|exp| json!({ "expected": exp })))
         }
         ParamError::BadRequest(msg) => detail(StatusCode::BAD_REQUEST, msg),
         ParamError::Forbidden(msg) => detail(StatusCode::FORBIDDEN, msg),

@@ -255,18 +255,12 @@ pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
 
 /// FastAPI-compatible 422 response for syntactically invalid `algorithm_params` JSON.
 pub(in crate::http) fn invalid_algorithm_params_422(input: &str) -> super::Resp {
-    let body = serde_json::json!({
-        "detail": [{
-            "type": "value_error",
-            "loc": ["query", "algorithm_params"],
-            "msg": "Value error, invalid JSON content",
-            "input": input,
-        }]
-    });
-    super::request_helpers::plain_resp(
-        hyper::StatusCode::UNPROCESSABLE_ENTITY,
-        body.to_string(),
-        "application/json",
+    super::responses::fastapi_detail_resp(
+        "value_error",
+        &["query", "algorithm_params"],
+        "Value error, invalid JSON content",
+        Some(input.into()),
+        None,
     )
 }
 

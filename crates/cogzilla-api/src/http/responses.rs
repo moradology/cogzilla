@@ -19,6 +19,25 @@ pub(super) fn pgstac_cacheable(mut resp: Resp, method: &Method) -> Resp {
     resp
 }
 
+/// Build a FastAPI validation error. An explicit JSON null input differs from an absent input.
+pub(super) fn fastapi_detail_resp(
+    kind: &str,
+    loc: &[&str],
+    msg: &str,
+    input: Option<serde_json::Value>,
+    ctx: Option<serde_json::Value>,
+) -> Resp {
+    let mut entry = serde_json::json!({ "type": kind, "loc": loc, "msg": msg });
+    if let Some(input) = input {
+        entry["input"] = input;
+    }
+    if let Some(ctx) = ctx {
+        entry["ctx"] = ctx;
+    }
+    let body = serde_json::json!({ "detail": [entry] });
+    plain_resp(StatusCode::UNPROCESSABLE_ENTITY, body.to_string(), "application/json")
+}
+
 pub(super) fn cache_control_header() -> &'static HeaderValue {
     crate::config::Config::global().cache_control_header()
 }

@@ -287,12 +287,7 @@ where
 /// in the Morton sort key.
 #[inline]
 pub fn stable_scene_hash(scene_id: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in scene_id.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    cogzilla_tiler::hash::fnv1a64(scene_id.as_bytes())
 }
 
 fn resolve_target_epsg(crs_spec: &str, lon: f64, lat: f64) -> Result<u16, MlError> {
