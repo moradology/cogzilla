@@ -1,23 +1,38 @@
 use super::*;
+use crate::encode::GEOTIFF_CONTENT_TYPE;
 
 #[test]
-fn geotiff_stage_options_resets_only_when_retyping_float_or_npy_geotiff() {
-    let custom = GeoTiffWriteOptions {
-        tile_size: Some(128),
-        overviews: true,
-        ..GeoTiffWriteOptions::default()
+fn staged_geotiff_preserves_encoding_when_retype_returns_input() {
+    use crate::output::select::array_in_its_type;
+    use cogzilla_raster::SampleType;
+    use cogzilla_tiff::Compression;
+
+    let options = GeoTiffWriteOptions {
+        compression: Compression::Deflate,
+        tile_size: Some(16),
+        ..Default::default()
     };
-
-    // Retyping a GeoTIFF from RawF32 / RawF64 / Npy drops intermediate tiling/overviews.
-    for fmt in [OutputFormat::RawF32, OutputFormat::RawF64, OutputFormat::Npy] {
-        let staged = geotiff_stage_options(custom, fmt, GEOTIFF_CONTENT_TYPE, true);
-        assert!(!staged.overviews, "expected default options for {fmt:?}");
+    let mut typed_npy = cogzilla_kernel::encode_npy_header("<i2", &[1, 2, 2]);
+    typed_npy.extend(7i16.to_le_bytes().repeat(4));
+    for (fmt, payload, target, expected_type) in [
+        (OutputFormat::RawF32, 7f32.to_le_bytes().repeat(4), None, SampleType::Float32),
+        (OutputFormat::RawF64, 7f64.to_le_bytes().repeat(4), None, SampleType::Float64),
+        (OutputFormat::Npy, typed_npy, Some(SampleType::Int16), SampleType::Int16),
+    ] {
+        let (stage, _) = finalize_image_output(
+            payload.into(), GEOTIFF_CONTENT_TYPE, fmt, false, 2, 2,
+            [0.0, 0.0, 1.0, 1.0], 4326, 85, false,
+            geotiff_stage_options(options, fmt, GEOTIFF_CONTENT_TYPE, true),
+        );
+        let result = array_in_its_type(stage.clone(), target, false, options);
+        assert_eq!(result, stage);
+        let index = cogzilla_tiff::parse_cog(&result).unwrap();
+        let ifd = index.full_res();
+        assert_eq!(ifd.sample_type, expected_type);
+        assert_eq!(ifd.compression, Compression::Deflate);
+        assert!(!ifd.is_stripped);
+        assert_eq!((ifd.tile_width, ifd.tile_height), (16, 16));
     }
-
-    // Without retype, or for visual formats / non-GeoTIFF content-type, base options persist.
-    assert!(geotiff_stage_options(custom, OutputFormat::RawF32, GEOTIFF_CONTENT_TYPE, false).overviews);
-    assert!(geotiff_stage_options(custom, OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE, true).overviews);
-    assert!(geotiff_stage_options(custom, OutputFormat::RawF32, "image/png", true).overviews);
 }
 
 #[test]
