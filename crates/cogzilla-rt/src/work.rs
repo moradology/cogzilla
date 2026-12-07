@@ -116,14 +116,14 @@ pub struct WorkingMemorySnapshot {
     pub rejected_busy: u64,
     /// Cumulative number of [`WorkError::TooLarge`] rejections.
     pub rejected_too_large: u64,
-    /// Completed busy bursts: windows from a first [`WorkError::Busy`] rejection until a lease
-    /// release freed headroom.
+    /// Completed busy bursts: windows from a first [`WorkError::Busy`] rejection until released
+    /// headroom fits the rejected request.
     pub busy_bursts: u64,
     /// Cumulative duration of completed busy bursts in nanoseconds.
     pub busy_burst_total_ns: u64,
     /// Longest completed busy burst in nanoseconds.
     pub busy_burst_max_ns: u64,
-    /// Whether a busy burst is open right now (rejected and no release since).
+    /// Whether a busy burst is open right now (rejected and headroom not yet restored).
     pub busy_active: bool,
 }
 
@@ -241,6 +241,9 @@ pub struct WorkingMemoryBudget {
     epoch: Instant,
     /// Nanos since `epoch` plus one at the first `Busy` rejection of the open burst; 0 when idle.
     busy_since_ns: AtomicU64,
+    /// Bytes the rejected reservation that opened the burst needed; the burst closes once
+    /// `live + needed <= limit` (0 means any release closes it).
+    busy_needed_bytes: AtomicU64,
     busy_bursts: AtomicU64,
     busy_burst_total_ns: AtomicU64,
     busy_burst_max_ns: AtomicU64,
@@ -260,6 +263,7 @@ impl WorkingMemoryBudget {
             #[cfg(not(target_arch = "wasm32"))]
             epoch: Instant::now(),
             busy_since_ns: AtomicU64::new(0),
+            busy_needed_bytes: AtomicU64::new(0),
             busy_bursts: AtomicU64::new(0),
             busy_burst_total_ns: AtomicU64::new(0),
             busy_burst_max_ns: AtomicU64::new(0),
@@ -425,22 +429,37 @@ impl WorkingMemoryBudget {
             return Err(self.reject_too_large_at(site, total_needed));
         }
         if self.reserve_once(delta).is_ok() {
+            self.close_burst_if_open();
             return Ok(());
         }
         self.run_reclaimers();
         // Retry even if another caller drained the reclaimers first.
-        self.reserve_once(delta).map_err(|live| {
-            self.rejected_busy.fetch_add(1, Ordering::Relaxed);
-            self.site_denials[site.index()]
-                .busy
-                .fetch_add(1, Ordering::Relaxed);
-            self.open_busy_burst();
-            WorkError::Busy {
-                needed: total_needed,
-                available: self.limit_bytes.saturating_sub(live),
-                limit: self.limit_bytes,
+        match self.reserve_once(delta) {
+            Ok(()) => {
+                self.close_burst_if_open();
+                Ok(())
             }
-        })
+            Err(live) => {
+                self.rejected_busy.fetch_add(1, Ordering::Relaxed);
+                self.site_denials[site.index()]
+                    .busy
+                    .fetch_add(1, Ordering::Relaxed);
+                self.open_busy_burst(delta);
+                Err(WorkError::Busy {
+                    needed: total_needed,
+                    available: self.limit_bytes.saturating_sub(live),
+                    limit: self.limit_bytes,
+                })
+            }
+        }
+    }
+
+    /// A required reservation succeeded: any open burst is over. One load on the hot path.
+    #[inline]
+    fn close_burst_if_open(&self) {
+        if self.busy_since_ns.load(Ordering::SeqCst) != 0 {
+            self.close_busy_burst();
+        }
     }
 
     #[inline]
@@ -457,16 +476,22 @@ impl WorkingMemoryBudget {
 
     /// Open a busy burst on the first rejection; later rejections in the same burst are a load.
     #[cold]
-    fn open_busy_burst(&self) {
+    fn open_busy_burst(&self, delta: u64) {
         if self.busy_since_ns.load(Ordering::Relaxed) == 0 {
             let now = self.elapsed_ns_plus_one();
+            // Publish `needed` before the burst becomes visible to `release`.
+            self.busy_needed_bytes.store(delta, Ordering::SeqCst);
             if self
                 .busy_since_ns
                 .compare_exchange(0, now, Ordering::SeqCst, Ordering::Relaxed)
                 .is_ok()
-                && self.live_bytes.load(Ordering::SeqCst) == 0
+                && self
+                    .live_bytes
+                    .load(Ordering::SeqCst)
+                    .saturating_add(delta)
+                    <= self.limit_bytes
             {
-                // All leases drained between the failed reserve and storing `now`; close
+                // Headroom was restored between the failed reserve and storing `now`; close
                 // immediately so `busy_active` cannot stay stuck at 1 while idle.
                 self.close_busy_burst();
             }
@@ -529,9 +554,13 @@ impl WorkingMemoryBudget {
             prev >= bytes,
             "WorkingMemoryBudget underflow: prev={prev}, release={bytes}"
         );
-        // Hot path cost: one load; the cold close runs only while a burst is open.
+        // Hot path cost: one load; the cold close runs only while a burst is open, and only
+        // once the release restored enough headroom for the reservation that was rejected.
         if self.busy_since_ns.load(Ordering::SeqCst) != 0 {
-            self.close_busy_burst();
+            let needed = self.busy_needed_bytes.load(Ordering::SeqCst);
+            if (prev - bytes.min(prev)).saturating_add(needed) <= self.limit_bytes {
+                self.close_busy_burst();
+            }
         }
     }
 }

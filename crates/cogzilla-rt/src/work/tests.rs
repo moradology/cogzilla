@@ -212,3 +212,25 @@ fn busy_burst_duration_recorded_on_release_and_resets_when_idle() {
     drop(budget.try_acquire(10).unwrap());
     assert_eq!(budget.snapshot().busy_bursts, 1);
 }
+
+#[test]
+fn busy_burst_closes_only_when_rejected_request_would_fit() {
+    let budget = Arc::new(WorkingMemoryBudget::new(100));
+    let big = budget.try_acquire(60).unwrap();
+    let small = budget.try_acquire(39).unwrap();
+    budget.try_acquire(50).unwrap_err();
+    assert!(budget.snapshot().busy_active);
+
+    // A 1-byte shrink frees nothing near the 50 bytes needed.
+    let mut small = small;
+    small.shrink_to(38);
+    let s = budget.snapshot();
+    assert!(s.busy_active);
+    assert_eq!(s.busy_bursts, 0);
+
+    // Dropping the 60-byte lease leaves 38 live: 38 + 50 <= 100.
+    drop(big);
+    let s = budget.snapshot();
+    assert!(!s.busy_active);
+    assert_eq!(s.busy_bursts, 1);
+}

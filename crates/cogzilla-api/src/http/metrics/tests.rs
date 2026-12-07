@@ -519,8 +519,8 @@ fn working_memory_busy_burst_and_site_denials_render_on_metrics_and_stats() {
     let closed = parse_and_validate_prometheus(&render_prometheus_metrics(&engine));
     assert_eq!(get(&closed, "cogzilla_working_memory_busy_active"), Some(0.0));
     assert_eq!(get(&closed, "cogzilla_working_memory_busy_bursts_total"), Some(1.0));
-    assert!(get(&closed, "cogzilla_working_memory_busy_burst_duration_ms_total").unwrap() >= 5.0);
-    assert!(get(&closed, "cogzilla_working_memory_busy_burst_duration_ms_max").unwrap() >= 5.0);
+    assert!(get(&closed, "cogzilla_working_memory_busy_burst_duration_seconds_total").unwrap() >= 0.005);
+    assert!(get(&closed, "cogzilla_working_memory_busy_burst_duration_seconds_max").unwrap() >= 0.005);
     let stats: serde_json::Value = serde_json::from_str(&render_stats_json(&engine)).unwrap();
     assert_eq!(stats["working_memory"]["busy_bursts"], 1);
     assert_eq!(stats["working_memory"]["busy_active"], 0);

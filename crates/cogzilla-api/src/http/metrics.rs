@@ -29,6 +29,8 @@ struct MetricEntry {
     kind: MetricKind,
     help: &'static str,
     value: u64,
+    /// `value` is nanoseconds and is emitted as fractional seconds.
+    ns_as_seconds: bool,
 }
 
 impl MetricEntry {
@@ -38,7 +40,7 @@ impl MetricEntry {
         help: &'static str,
         value: u64,
     ) -> Self {
-        Self { json_key, prom_name, kind: MetricKind::Counter, help, value }
+        Self { json_key, prom_name, kind: MetricKind::Counter, help, value, ns_as_seconds: false }
     }
 
     const fn gauge(
@@ -47,7 +49,33 @@ impl MetricEntry {
         help: &'static str,
         value: u64,
     ) -> Self {
-        Self { json_key, prom_name, kind: MetricKind::Gauge, help, value }
+        Self { json_key, prom_name, kind: MetricKind::Gauge, help, value, ns_as_seconds: false }
+    }
+
+    const fn counter_seconds(
+        json_key: &'static str,
+        prom_name: &'static str,
+        help: &'static str,
+        ns: u64,
+    ) -> Self {
+        Self { json_key, prom_name, kind: MetricKind::Counter, help, value: ns, ns_as_seconds: true }
+    }
+
+    const fn gauge_seconds(
+        json_key: &'static str,
+        prom_name: &'static str,
+        help: &'static str,
+        ns: u64,
+    ) -> Self {
+        Self { json_key, prom_name, kind: MetricKind::Gauge, help, value: ns, ns_as_seconds: true }
+    }
+
+    fn json_value(&self) -> serde_json::Value {
+        if self.ns_as_seconds {
+            serde_json::Value::from(self.value as f64 / 1e9)
+        } else {
+            serde_json::Value::from(self.value)
+        }
     }
 }
 
@@ -311,20 +339,20 @@ impl MetricsSnapshot {
             MetricEntry::counter(
                 "busy_bursts",
                 "cogzilla_working_memory_busy_bursts_total",
-                "Completed busy bursts: first Busy rejection until a lease release freed headroom.",
+                "Completed busy bursts: first Busy rejection until released headroom fits the rejected request.",
                 wm.busy_bursts,
             ),
-            MetricEntry::counter(
-                "busy_burst_duration_ms_total",
-                "cogzilla_working_memory_busy_burst_duration_ms_total",
-                "Cumulative duration of completed working-memory busy bursts in milliseconds.",
-                wm.busy_burst_total_ns / 1_000_000,
+            MetricEntry::counter_seconds(
+                "busy_burst_duration_seconds_total",
+                "cogzilla_working_memory_busy_burst_duration_seconds_total",
+                "Cumulative duration of completed working-memory busy bursts in seconds.",
+                wm.busy_burst_total_ns,
             ),
-            MetricEntry::gauge(
-                "busy_burst_duration_ms_max",
-                "cogzilla_working_memory_busy_burst_duration_ms_max",
-                "Longest completed working-memory busy burst in milliseconds.",
-                wm.busy_burst_max_ns / 1_000_000,
+            MetricEntry::gauge_seconds(
+                "busy_burst_duration_seconds_max",
+                "cogzilla_working_memory_busy_burst_duration_seconds_max",
+                "Longest completed working-memory busy burst in seconds.",
+                wm.busy_burst_max_ns,
             ),
             MetricEntry::gauge(
                 "busy_active",
@@ -410,7 +438,7 @@ impl MetricsSnapshot {
 fn entries_to_json_map(entries: &[MetricEntry]) -> serde_json::Map<String, serde_json::Value> {
     let mut map = serde_json::Map::with_capacity(entries.len());
     for e in entries {
-        map.insert(e.json_key.to_string(), serde_json::Value::from(e.value));
+        map.insert(e.json_key.to_string(), e.json_value());
     }
     map
 }
@@ -419,7 +447,11 @@ fn write_prom_entries(out: &mut String, entries: &[MetricEntry]) {
     for e in entries {
         let _ = writeln!(out, "# HELP {} {}", e.prom_name, e.help);
         let _ = writeln!(out, "# TYPE {} {}", e.prom_name, e.kind.as_str());
-        let _ = writeln!(out, "{} {}", e.prom_name, e.value);
+        if e.ns_as_seconds {
+            let _ = writeln!(out, "{} {}", e.prom_name, e.value as f64 / 1e9);
+        } else {
+            let _ = writeln!(out, "{} {}", e.prom_name, e.value);
+        }
     }
 }
 
@@ -924,7 +956,7 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
     root.insert("version".into(), serde_json::Value::from(env!("CARGO_PKG_VERSION")));
     root.insert("git_sha".into(), serde_json::json!(super::build_git_sha()));
     for e in &snap.core {
-        root.insert(e.json_key.to_string(), serde_json::Value::from(e.value));
+        root.insert(e.json_key.to_string(), e.json_value());
     }
     root.insert("aimd".into(), serde_json::Value::Object(entries_to_json_map(&snap.aimd)));
     root.insert(
