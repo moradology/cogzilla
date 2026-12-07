@@ -541,109 +541,45 @@ async fn concurrent_ranges_from_distinct_objects_keep_their_own_bytes() {
 }
 
 #[test]
-fn span_tracker_and_adaptive_defaults() {
+fn adaptive_defaults_and_disable() {
     let lib_default = RemoteRangeCoalescer::from_lookup(&|_| None, 32 * 1024, 4 * 1024 * 1024);
     assert!(!lib_default.is_enabled(), "library default must stay 0ms (off)");
-    assert!(!lib_default.is_adaptive());
-
-    let off = RemoteRangeCoalescer::new_adaptive(
-        Duration::ZERO,
-        Duration::from_millis(10),
-        32 * 1024,
-        4 * 1024 * 1024,
-    );
+    let off = RemoteRangeCoalescer::new_adaptive(Duration::ZERO, Duration::from_millis(10), 32 * 1024, 4 * 1024 * 1024);
     assert!(!off.is_enabled());
-
-    let srv = RemoteRangeCoalescer::new_adaptive(
-        Duration::from_millis(3),
-        Duration::from_millis(10),
-        32 * 1024,
-        4 * 1024 * 1024,
-    );
+    let srv = RemoteRangeCoalescer::new_adaptive(Duration::from_millis(3), Duration::from_millis(10), 32 * 1024, 4 * 1024 * 1024);
     assert!(srv.is_enabled());
-    assert!(srv.is_adaptive());
-    assert_eq!(srv.window(), Duration::from_millis(3));
-    assert_eq!(srv.max_window(), Duration::from_millis(10));
-
-    let mut st = SpanTracker::default();
-    assert!(!st.insert(0, 100, 64, 1024));
-    assert!(st.insert(150, 100, 64, 1024)); // gap 50 <= 64 -> merges
-    assert_eq!(st.len(), 1);
-    assert!(!st.insert(500, 100, 64, 1024)); // gap 250 > 64 -> new span
-    assert_eq!(st.len(), 2);
-    assert!(st.insert(260, 200, 64, 1024)); // bridges both spans -> 1 span
-    assert_eq!(st.len(), 1);
 }
 
 #[tokio::test]
 async fn adaptive_bypasses_sparse_idle_and_coalesces_staggered_bursts() {
     let payload: Arc<Vec<u8>> = Arc::new((0..16_384u32).map(|i| (i & 0xff) as u8).collect());
     let gets = Arc::new(AtomicUsize::new(0));
-    let p_srv = Arc::clone(&payload);
-    let g_srv = Arc::clone(&gets);
+    let (p_srv, g_srv) = (Arc::clone(&payload), Arc::clone(&gets));
     let srv = MockHttpServer::spawn(move |req| {
         let (start, end) = req.range_span(p_srv.len()).unwrap_or((0, p_srv.len() - 1));
         g_srv.fetch_add(1, Ordering::SeqCst);
         MockResponse::partial(&p_srv[start..=end], start, end, p_srv.len())
-    })
-    .await;
-    let src = CogSource::open_remote(
-        &format!("http://{}/adapt.tif", srv.addr()),
-        reqwest::Client::new(),
-        None,
-        Arc::new(crate::backend::IoMetrics::default()),
-    )
-    .unwrap();
+    }).await;
+    let src = CogSource::open_remote(&format!("http://{}/adapt.tif", srv.addr()), reqwest::Client::new(), None, Arc::new(crate::backend::IoMetrics::default())).unwrap();
+    let coalescer = Arc::new(RemoteRangeCoalescer::new_adaptive(Duration::from_millis(20), Duration::from_millis(50), 64 * 1024, 4 * 1024 * 1024));
 
-    // Large window (40ms) makes bypass vs wait unmistakable in wall-clock time.
-    let coalescer = Arc::new(RemoteRangeCoalescer::new_adaptive(
-        Duration::from_millis(40),
-        Duration::from_millis(80),
-        64 * 1024,
-        4 * 1024 * 1024,
-    ));
-
-    // 1. First solo request probes and sets solo_streak >= 1 (and low RTT on loopback).
+    assert!(coalescer.try_bypass_sparse(&src).is_none());
     let r0 = coalescer.fetch_ranges(1, src.clone(), None, &[(0, 256)], None).await;
     assert_eq!(r0[0].as_ref().unwrap().as_ref(), &payload[0..256]);
     assert_eq!(gets.load(Ordering::SeqCst), 1);
 
-    // 2. Subsequent idle sparse request (> 20ms later) bypasses the 40ms window immediately.
     tokio::time::sleep(Duration::from_millis(25)).await;
-    let t0 = Instant::now();
-    let r1 = coalescer.fetch_ranges(1, src.clone(), None, &[(512, 256)], None).await;
-    assert_eq!(r1[0].as_ref().unwrap().as_ref(), &payload[512..768]);
-    assert!(
-        t0.elapsed() < Duration::from_millis(25),
-        "idle sparse request must bypass 40ms window, took {:?}",
-        t0.elapsed()
-    );
-    assert_eq!(gets.load(Ordering::SeqCst), 2);
+    coalescer.try_bypass_sparse(&src).expect("idle sparse request must bypass").finish_ok();
+    assert!(coalescer.try_bypass_sparse(&src).is_none());
 
-    // 3. Concurrent burst re-engages coalescing and merges adjacent ranges.
-    let c_a = coalescer.clone();
-    let s_a = src.clone();
-    let h_a = tokio::spawn(async move {
-        c_a.fetch_ranges(2, s_a, None, &[(1024, 256)], None).await
-    });
-    tokio::time::sleep(Duration::from_millis(1)).await;
-    let c_b = coalescer.clone();
-    let s_b = src.clone();
-    let h_b = tokio::spawn(async move {
-        c_b.fetch_ranges(2, s_b, None, &[(1280, 256)], None).await
-    });
-    tokio::time::sleep(Duration::from_millis(1)).await;
-    let c_c = coalescer.clone();
-    let s_c = src.clone();
-    let h_c = tokio::spawn(async move {
-        c_c.fetch_ranges(2, s_c, None, &[(1536, 256)], None).await
-    });
-    let (ra, rb, rc) = tokio::join!(h_a, h_b, h_c);
+    let (c_a, s_a, c_b, s_b) = (coalescer.clone(), src.clone(), coalescer.clone(), src.clone());
+    let h_a = tokio::spawn(async move { c_a.fetch_ranges(2, s_a, None, &[(1024, 256)], None).await });
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let h_b = tokio::spawn(async move { c_b.fetch_ranges(2, s_b, None, &[(1280, 256)], None).await });
+    let (ra, rb) = tokio::join!(h_a, h_b);
     assert_eq!(ra.unwrap()[0].as_ref().unwrap().as_ref(), &payload[1024..1280]);
     assert_eq!(rb.unwrap()[0].as_ref().unwrap().as_ref(), &payload[1280..1536]);
-    assert_eq!(rc.unwrap()[0].as_ref().unwrap().as_ref(), &payload[1536..1792]);
-    // At most 2 GETs (1 for bypass on cold-idle task a if gap >= 20ms, 1 merged GET for b+c).
-    assert!(gets.load(Ordering::SeqCst) <= 4);
+    assert_eq!(gets.load(Ordering::SeqCst), 2, "burst ranges must coalesce into 1 GET");
     assert_eq!(coalescer.pending_len(), 0);
     srv.abort();
 }
