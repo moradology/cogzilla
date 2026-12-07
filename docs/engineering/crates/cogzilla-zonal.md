@@ -41,6 +41,7 @@ Owns exact analytical zonal statistics (exactextract-style scanline coverage), b
 
 ## Related invariants
 
+- [Cooperative CancelProbe checkpoints, lease release, and singleflight isolation](../invariants/cooperative-cancel-probe.md)
 - [Multipart zonal area union semantics across grid, native, and Zarr pipelines](../invariants/zonal-multipart-union-area.md)
 
 ## Verify

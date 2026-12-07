@@ -37,6 +37,7 @@ Owns a minimal, IO-free Parquet reader (footer, row-group planning, column decod
 
 ## Related invariants
 
+- [Cooperative CancelProbe checkpoints, lease release, and singleflight isolation](../invariants/cooperative-cancel-probe.md)
 - [Parquet untrusted-input bounds and pre-allocation checks](../invariants/parquet-untrusted-input-bounds.md)
 
 ## Verify

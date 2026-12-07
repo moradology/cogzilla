@@ -44,6 +44,7 @@ Owns dataset reading, tile rendering, orthorectification, vector extraction, zon
 ## Related invariants
 
 - [Cache generation linearizability and scoped invalidation](../invariants/cache-generation-and-invalidation.md)
+- [Cooperative CancelProbe checkpoints, lease release, and singleflight isolation](../invariants/cooperative-cancel-probe.md)
 - [Crate dependency boundaries and ratchets](../invariants/crate-boundaries.md)
 - [GPU device health gating and clean CPU fallback](../invariants/gpu-health-and-cpu-fallback.md)
 - [HTTP range coalescing, EOF truncation, and cancellation (native & WASM)](../invariants/range-coalescing.md)

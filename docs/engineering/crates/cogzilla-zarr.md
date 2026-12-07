@@ -43,6 +43,7 @@ Owns Zarr v2 and v3 array access: metadata and hierarchy parsing, chunk addressi
 
 ## Related invariants
 
+- [Cooperative CancelProbe checkpoints, lease release, and singleflight isolation](../invariants/cooperative-cancel-probe.md)
 - [PROJJSON CRS parameter extraction and unit normalization](../invariants/proj-projjson-crs-units.md)
 - [Zarr v2 vs. v3 fill_value and nodata semantics](../invariants/zarr-fill-value-and-nodata.md)
 - [Zarr coordinate selection index order and nearest tie-breaking](../invariants/zarr-sel-index-and-tie-breaking.md)

@@ -40,6 +40,7 @@ Owns async range-read storage: the `ByteStore` abstraction, HTTP/S3/GCS/Azure/lo
 
 ## Related invariants
 
+- [Cooperative CancelProbe checkpoints, lease release, and singleflight isolation](../invariants/cooperative-cancel-probe.md)
 - [HTTP range coalescing, EOF truncation, and cancellation (native & WASM)](../invariants/range-coalescing.md)
 - [Cache generation linearizability and scoped invalidation](../invariants/cache-generation-and-invalidation.md)
 - [HTTP AIMD admission measures local work, not origin latency](../invariants/http-aimd-admission-control.md)
