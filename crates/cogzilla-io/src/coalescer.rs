@@ -124,10 +124,10 @@ impl OriginState {
     }
 
     #[inline]
-    fn record_batch(&self, enqueue_us: u64, callers: usize, pruned_cancelled: usize) {
+    fn record_batch(&self, enqueue_us: u64, callers: usize, pruned_cancelled: usize, any_ok: bool) {
         if callers > 1 || pruned_cancelled > 0 {
             self.solo_streak.store(0, Ordering::Relaxed);
-        } else if self.last_enqueue_us.load(Ordering::Relaxed) == enqueue_us {
+        } else if any_ok && self.last_enqueue_us.load(Ordering::Relaxed) == enqueue_us {
             let cur = self.solo_streak.load(Ordering::Relaxed);
             if cur < 16 {
                 self.solo_streak.store(cur + 1, Ordering::Relaxed);
@@ -139,8 +139,7 @@ impl OriginState {
 struct AdaptiveState {
     enabled: bool,
     epoch: Instant,
-    origins: DashMap<u64, Arc<OriginState>, ahash::RandomState>,
-    fallback: Arc<OriginState>,
+    origins: parking_lot::RwLock<ahash::AHashMap<u64, Arc<OriginState>>>,
 }
 
 impl AdaptiveState {
@@ -148,8 +147,7 @@ impl AdaptiveState {
         Self {
             enabled,
             epoch: Instant::now(),
-            origins: DashMap::with_hasher(ahash::RandomState::new()),
-            fallback: Arc::new(OriginState::default()),
+            origins: Default::default(),
         }
     }
 
@@ -158,15 +156,23 @@ impl AdaptiveState {
         (self.epoch.elapsed().as_micros() as u64).max(1)
     }
 
-    fn origin_state(&self, source: &CogSource) -> Arc<OriginState> {
+    fn origin_state(&self, source: &CogSource) -> Option<Arc<OriginState>> {
         let fp = origin_fingerprint(source);
-        if let Some(existing) = self.origins.get(&fp) {
-            return Arc::clone(&existing);
+        if let Some(existing) = self.origins.read().get(&fp) {
+            return Some(Arc::clone(existing));
         }
-        if self.origins.len() >= MAX_TRACKED_ORIGINS {
-            return Arc::clone(&self.fallback);
+        let mut origins = self.origins.write();
+        if origins.len() >= MAX_TRACKED_ORIGINS && !origins.contains_key(&fp) {
+            let oldest = origins
+                .iter()
+                .filter(|(_, state)| {
+                    state.pending_batches.load(Ordering::Acquire) == 0 && Arc::strong_count(state) == 1
+                })
+                .min_by_key(|(_, state)| state.last_enqueue_us.load(Ordering::Relaxed))
+                .map(|(&key, _)| key)?;
+            origins.remove(&oldest);
         }
-        Arc::clone(&self.origins.entry(fp).or_insert_with(|| Arc::new(OriginState::default())))
+        Some(Arc::clone(origins.entry(fp).or_default()))
     }
 }
 
@@ -184,7 +190,7 @@ impl SparseBypassGuard {
     #[inline]
     pub(crate) fn finish_ok(self) {
         self.origin.record_rtt(self.started_at.elapsed());
-        self.origin.record_batch(self.enqueue_us, 1, 0);
+        self.origin.record_batch(self.enqueue_us, 1, 0, true);
     }
 }
 
@@ -194,6 +200,7 @@ struct PendingBatch {
     items: Vec<PendingItem>,
     total_bytes: u64,
     callers: usize,
+    pruned_at_enqueue: usize,
     enqueue_us: u64,
     idle_deadline_us: Arc<AtomicU64>,
     origin: Arc<OriginState>,
@@ -384,7 +391,7 @@ impl RemoteRangeCoalescer {
         self.max_span_bytes
     }
 
-    /// Lock-free zero-allocation bypass check for sparse single-tile streams and low-RTT VPC origins.
+    /// Bypass check for sparse single-tile streams and low-RTT VPC origins.
     ///
     /// Returns `Ok(SparseBypassGuard)` when the caller should run its direct parallel path at 0 ms
     /// wait, or `Err(Option<OriginHandle>)` carrying the resolved origin state for `enqueue_ranges`
@@ -396,7 +403,7 @@ impl RemoteRangeCoalescer {
         if !self.adaptive.enabled {
             return Err(None);
         }
-        let origin = self.adaptive.origin_state(source);
+        let origin = self.adaptive.origin_state(source).ok_or(None)?;
         let now_us = self.adaptive.now_us();
         let prev_us = origin.last_enqueue_us.swap(now_us, Ordering::Relaxed);
         let gap_us = if prev_us == 0 { u64::MAX } else { now_us.saturating_sub(prev_us) };
@@ -479,7 +486,10 @@ impl RemoteRangeCoalescer {
             added_bytes = added_bytes.saturating_add(len as u64);
         }
 
-        let origin = origin_hint.map_or_else(|| self.adaptive.origin_state(&source), |h| h.0);
+        let origin = origin_hint
+            .map(|handle| handle.0)
+            .or_else(|| self.adaptive.origin_state(&source))
+            .unwrap_or_default();
         let now_us = self.adaptive.now_us();
         origin.last_enqueue_us.store(now_us, Ordering::Relaxed);
 
@@ -495,6 +505,7 @@ impl RemoteRangeCoalescer {
                 let before = batch.items.len();
                 batch.items.retain(|it| !it.tx.is_closed());
                 if batch.items.len() != before {
+                    batch.pruned_at_enqueue += before - batch.items.len();
                     batch.total_bytes = batch.items.iter().map(|it| it.len as u64).sum();
                     if batch.items.is_empty() {
                         batch.callers = 0;
@@ -528,25 +539,27 @@ impl RemoteRangeCoalescer {
                     new_items.len() >= FLUSH_ITEM_THRESHOLD || added_bytes >= FLUSH_BYTE_THRESHOLD;
                 let idle_deadline_us = Arc::new(AtomicU64::new(now_us.saturating_add(window_us)));
                 origin.pending_batches.fetch_add(1, Ordering::Release);
+                let start = tokio::time::Instant::now();
+                let hard_deadline = start + self.max_window;
                 entry.insert(PendingBatch {
                     source,
                     validator,
                     items: new_items,
                     total_bytes: added_bytes,
                     callers: 1,
+                    pruned_at_enqueue: 0,
                     enqueue_us: now_us,
                     idle_deadline_us: idle_deadline_us.clone(),
                     origin: Arc::clone(&origin),
                     flush_notify: notify.clone(),
                     gap_stashes: gap_stash.into_iter().collect(),
                 });
-                Some((notify, idle_deadline_us, immediate))
+                Some((notify, idle_deadline_us, immediate, start, hard_deadline))
             }
         };
 
-        if let Some((notify, idle_deadline_us, immediate)) = spawn_flusher {
+        if let Some((notify, idle_deadline_us, immediate, start, hard_deadline)) = spawn_flusher {
             let window = self.window;
-            let max_window = self.max_window;
             let gap = self.gap_threshold;
             let max_span = self.max_span_bytes;
             let adaptive = self.adaptive.clone();
@@ -560,8 +573,6 @@ impl RemoteRangeCoalescer {
             };
             tokio::spawn(async move {
                 if !immediate && !window.is_zero() {
-                    let start = tokio::time::Instant::now();
-                    let hard_deadline = start + max_window;
                     let mut deadline = start
                         + if adaptive_sliding { Duration::from_micros(burst_idle_us) } else { window };
                     loop {
@@ -609,6 +620,7 @@ async fn execute_batch(
         validator,
         items,
         callers,
+        pruned_at_enqueue,
         enqueue_us,
         origin,
         gap_stashes,
@@ -618,10 +630,10 @@ async fn execute_batch(
     // Drop ranges whose caller already cancelled before the coalescing window flushed (#1393).
     let submitted = items.len();
     let items: Vec<PendingItem> = items.into_iter().filter(|it| !it.tx.is_closed()).collect();
-    let pruned_cancelled = submitted.saturating_sub(items.len());
+    let pruned_cancelled = pruned_at_enqueue + (submitted - items.len());
     if items.is_empty() {
         if adaptive_enabled {
-            origin.record_batch(enqueue_us, callers, pruned_cancelled);
+            origin.record_batch(enqueue_us, callers, pruned_cancelled, false);
         }
         return;
     }
@@ -761,7 +773,7 @@ async fn execute_batch(
         if any_ok {
             origin.record_rtt(t0.elapsed());
         }
-        origin.record_batch(enqueue_us, callers, pruned_cancelled);
+        origin.record_batch(enqueue_us, callers, pruned_cancelled, any_ok);
     }
 }
 

@@ -2290,6 +2290,29 @@ async fn gcs_limiter_for_uri_matches_fetch_uri_bytes_origin_key_1631() {
 }
 
 #[tokio::test]
+async fn coalescer_sparse_uri_bypass_rejects_mid_file_truncation() {
+    use crate::test_http::{MockHttpServer, MockResponse};
+
+    let srv = MockHttpServer::spawn(|req| {
+        let (start, end) = req.range_span(1000).unwrap();
+        let end = end.min(149);
+        MockResponse::partial(vec![0; end - start + 1], start, end, 1000)
+    })
+    .await;
+    let mut store = CogStore::new(1024 * 1024);
+    store.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new_adaptive(
+        Duration::from_millis(3), Duration::from_millis(10), 0, 1024,
+    ));
+    let url = format!("http://{}/sparse", srv.addr());
+    assert_eq!(store.fetch_uri_range(&url, 0, 1).await.unwrap().len(), 1);
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    // Batched errors are wrapped in Shared. A direct Transport error proves bypass ran.
+    let err = store.fetch_uri_range(&url, 100, 200).await.unwrap_err();
+    assert!(matches!(err, IoError::Transport(ref msg) if msg.contains("expected 100 bytes")
+        && msg.contains("returned 50 bytes")), "{err:?}");
+}
+
+#[tokio::test]
 async fn fetch_uri_ranges_rejects_u64_overflow_without_upstream_request_1665() {
     use crate::test_http::{MockHttpServer, MockResponse};
 

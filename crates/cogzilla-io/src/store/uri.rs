@@ -242,11 +242,11 @@ impl CogStore {
         {
             match self.range_coalescer.try_bypass_sparse(&source) {
                 Ok(bypass) => {
-                    let res = source.fetch_range(start, end).await;
-                    if res.is_ok() {
-                        bypass.finish_ok();
-                    }
-                    return res;
+                    let resp = source.fetch_range_with_meta(start, end, None).await?;
+                    let item = crate::backend::TileByteReq { slot: 0, offset: start, len: len as u32 };
+                    let bytes = crate::byte_store::slice_coalesced_span_item(uri, start, end, item, &resp)?;
+                    bypass.finish_ok();
+                    return Ok(bytes);
                 }
                 Err(origin) => {
                     let mut results = self
@@ -278,7 +278,8 @@ impl CogStore {
 
     /// Fetch multiple `(offset, len)` byte ranges from `uri` in caller order, coalescing
     /// nearby ranges into fewer upstream `Range` GETs via [`crate::backend::coalesce_ranges`]
-    /// even when cross-request `COGZILLA_RANGE_COALESCE_MS` is disabled (`0`).
+    /// even when cross-request batching is disabled (`COGZILLA_RANGE_COALESCE_MS=0`, the
+    /// library default). The server defaults to a 3 ms adaptive window and a 10 ms maximum.
     ///
     /// Note: each element of `ranges` is `(offset, len)` (byte offset + byte length, matching
     /// [`ByteStore::get_range`]), NOT half-open `[start, end)` like [`Self::fetch_uri_range`].
