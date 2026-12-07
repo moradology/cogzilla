@@ -157,6 +157,9 @@ pub(super) fn record_zarr_cap_refusal(caches: &ZarrCaches, err: &ZarrError) {
 }
 
 pub(super) fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
+    if let ZarrError::Work(work_err) = err {
+        super::responses::log_working_mem_rejection(work_err);
+    }
     let detail = redact_zarr_error_detail(err);
     let body = serde_json::to_vec(&json!({ "detail": detail })).unwrap_or_default();
     let mut resp = crate::http::request_helpers::plain_full_resp(zarr_error_status(err), Bytes::from(body), "application/json");

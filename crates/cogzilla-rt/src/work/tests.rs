@@ -217,12 +217,17 @@ fn busy_burst_duration_recorded_on_release_and_resets_when_idle() {
 fn busy_burst_closes_only_when_rejected_request_would_fit() {
     let budget = Arc::new(WorkingMemoryBudget::new(100));
     let big = budget.try_acquire(60).unwrap();
-    let small = budget.try_acquire(39).unwrap();
+    let mut small = budget.try_acquire(39).unwrap();
     budget.try_acquire(50).unwrap_err();
     assert!(budget.snapshot().busy_active);
 
-    // A 1-byte shrink frees nothing near the 50 bytes needed.
-    let mut small = small;
+    // A small acquire/release during an open 50-byte burst must not close it.
+    let tiny = budget.try_acquire(1).unwrap();
+    assert!(budget.snapshot().busy_active);
+    drop(tiny);
+    assert!(budget.snapshot().busy_active);
+
+    // A 1-byte shrink still leaves headroom well below 50 bytes.
     small.shrink_to(38);
     let s = budget.snapshot();
     assert!(s.busy_active);
@@ -233,4 +238,40 @@ fn busy_burst_closes_only_when_rejected_request_would_fit() {
     let s = budget.snapshot();
     assert!(!s.busy_active);
     assert_eq!(s.busy_bursts, 1);
+}
+
+#[test]
+fn busy_burst_unlimited_overflow_stays_open_until_headroom_fits() {
+    let budget = Arc::new(WorkingMemoryBudget::unlimited());
+    let held = budget.try_acquire(10).unwrap();
+    assert!(matches!(budget.try_acquire(u64::MAX), Err(WorkError::Busy { .. })));
+    assert!(budget.snapshot().busy_active);
+    drop(held);
+    let s = budget.snapshot();
+    assert!(!s.busy_active);
+    assert_eq!(s.busy_bursts, 1);
+}
+
+#[test]
+fn busy_burst_keeps_first_opener_threshold_and_ignores_stale_closer() {
+    let budget = Arc::new(WorkingMemoryBudget::new(100));
+    let a = budget.try_acquire(60).unwrap();
+    let b = budget.try_acquire(30).unwrap();
+    // First rejection opens with needed=50; second rejection with needed=20 must not overwrite it.
+    budget.try_acquire(50).unwrap_err();
+    budget.try_acquire(20).unwrap_err();
+    drop(b); // live=60, headroom=40 (< 50): still open.
+    assert!(budget.snapshot().busy_active);
+    drop(a); // live=0: closes burst 1.
+    assert_eq!(budget.snapshot().busy_bursts, 1);
+
+    // Open burst 2 with needed=50 while live=80; a stale close check must not close it.
+    let c = budget.try_acquire(80).unwrap();
+    budget.try_acquire(50).unwrap_err();
+    budget.maybe_close_busy_burst();
+    assert!(budget.snapshot().busy_active);
+    assert_eq!(budget.snapshot().busy_bursts, 1);
+    drop(c);
+    assert!(!budget.snapshot().busy_active);
+    assert_eq!(budget.snapshot().busy_bursts, 2);
 }

@@ -391,6 +391,34 @@ pub(crate) fn classify_io_error(io_e: &cogzilla_tiler::IoError) -> HttpErrorClas
     }
 }
 
+pub(super) fn log_working_mem_rejection(work_err: &cogzilla_tiler::WorkError) {
+    match work_err {
+        cogzilla_tiler::WorkError::TooLarge { needed, limit } => {
+            tracing::warn!(
+                reason = "too_large",
+                needed_bytes = *needed,
+                limit_bytes = *limit,
+                "working-memory reservation rejected"
+            );
+        }
+        cogzilla_tiler::WorkError::Busy {
+            needed,
+            available,
+            limit,
+        } => {
+            tracing::warn!(
+                reason = "busy",
+                needed_bytes = *needed,
+                available_bytes = *available,
+                limit_bytes = *limit,
+                live_bytes = limit.saturating_sub(*available),
+                "working-memory reservation rejected"
+            );
+        }
+        cogzilla_tiler::WorkError::Cancelled => {}
+    }
+}
+
 pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Bytes>> {
     match err {
         TilerError::Shared(inner) => error_to_full_http_response(inner),
@@ -411,40 +439,26 @@ pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Byt
             json_error_full_resp(HttpErrorClass::from_kind(err.kind()).status(), &err.to_string())
         }
         TilerError::RequestTimeout(msg) => json_error_full_resp(StatusCode::REQUEST_TIMEOUT, msg),
-        TilerError::Work(work_err) => match work_err {
-            cogzilla_tiler::WorkError::Cancelled => {
-                json_error_full_resp(HttpErrorClass::ClientClosed.status(), &work_err.to_string())
+        TilerError::Work(work_err) => {
+            log_working_mem_rejection(work_err);
+            match work_err {
+                cogzilla_tiler::WorkError::Cancelled => {
+                    json_error_full_resp(HttpErrorClass::ClientClosed.status(), &work_err.to_string())
+                }
+                cogzilla_tiler::WorkError::TooLarge { .. } => {
+                    json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, &work_err.to_string())
+                }
+                cogzilla_tiler::WorkError::Busy { .. } => {
+                    let mut resp = json_error_full_resp(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &work_err.to_string(),
+                    );
+                    resp.headers_mut()
+                        .insert(hyper::header::RETRY_AFTER, HeaderValue::from_static("1"));
+                    resp
+                }
             }
-            cogzilla_tiler::WorkError::TooLarge { needed, limit } => {
-                tracing::debug!(
-                    reason = "too_large",
-                    needed_bytes = *needed,
-                    limit_bytes = *limit,
-                    "working-memory reservation rejected"
-                );
-                json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, &work_err.to_string())
-            }
-            cogzilla_tiler::WorkError::Busy {
-                needed,
-                available,
-                limit,
-            } => {
-                tracing::debug!(
-                    reason = "busy",
-                    needed_bytes = *needed,
-                    available_bytes = *available,
-                    limit_bytes = *limit,
-                    "working-memory reservation rejected"
-                );
-                let mut resp = json_error_full_resp(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    &work_err.to_string(),
-                );
-                resp.headers_mut()
-                    .insert(hyper::header::RETRY_AFTER, HeaderValue::from_static("1"));
-                resp
-            }
-        },
+        }
         TilerError::Proj(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
         TilerError::Tms(e @ cogzilla_tiler::TmsError::UnknownTileMatrixSet(_)) => {
             json_error_full_resp(HttpErrorClass::NotFound.status(), &e.to_string())

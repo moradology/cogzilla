@@ -524,4 +524,5 @@ fn working_memory_busy_burst_and_site_denials_render_on_metrics_and_stats() {
     let stats: serde_json::Value = serde_json::from_str(&render_stats_json(&engine)).unwrap();
     assert_eq!(stats["working_memory"]["busy_bursts"], 1);
     assert_eq!(stats["working_memory"]["busy_active"], 0);
+    assert!(stats["working_memory"]["busy_burst_duration_seconds_total"].as_f64().unwrap() >= 0.005);
 }
