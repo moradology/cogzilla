@@ -204,7 +204,7 @@ impl OpenedPmTiles {
                 let end = start.saturating_add(len);
                 let raw = self.fetch_range(pmtiles, start, end).await?;
                 if (raw.len() as u64) < len {
-                    return Err(TilerError::BadGateway(format!(
+                    return Err(TilerError::Upstream(format!(
                         "PMTiles metadata truncated: expected {len} bytes, got {}",
                         raw.len()
                     )));

@@ -235,7 +235,7 @@ async fn cached_resp_with_etag_and_finish_cached_tile_handle_200_304_and_errors(
 
     // Error propagates without incrementing tiles_served
     let before = engine.stats.tiles_served.load(Ordering::Relaxed);
-    let err = finish_cached_tile(&engine, Err(EngineError::NotFound("missing".into())), &meta_200, &pq)
+    let err = finish_cached_tile(&engine, Err(TilerError::NotFound("missing".into())), &meta_200, &pq)
         .unwrap_err();
     assert!(matches!(err, TilerError::NotFound(_)));
     assert_eq!(engine.stats.tiles_served.load(Ordering::Relaxed), before);

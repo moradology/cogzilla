@@ -237,7 +237,7 @@ pub fn pmtiles_stats_json(state: &PmTilesState) -> Value {
 pub fn map_pmtiles_err(err: PmTilesError) -> TilerError {
     match err {
         PmTilesError::UnsupportedCompression(_) => TilerError::NotImplemented(err.to_string()),
-        PmTilesError::Decompress(_) => TilerError::BadGateway(err.to_string()),
+        PmTilesError::Decompress(_) => TilerError::Upstream(err.to_string()),
         other => TilerError::BadRequest(other.to_string()),
     }
 }

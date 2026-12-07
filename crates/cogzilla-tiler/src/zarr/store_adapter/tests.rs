@@ -317,7 +317,7 @@ fn zarr_err_to_tiler_err_preserves_error_classes_and_fatality() {
     ] {
         let mapped = zarr_err_to_tiler_err(err);
         assert!(
-            matches!(mapped, TilerError::BadGateway(_)),
+            matches!(mapped, TilerError::Upstream(_)),
             "expected BadGateway, got {mapped:?}"
         );
     }

@@ -177,7 +177,7 @@ pub async fn sample_mosaic_points<S: crate::block_store::CogBlockStore>(
         match joined {
             Ok(Ok((idx, entry))) => ordered[idx] = entry,
             Ok(Err(e)) => return Err(e),
-            Err(e) => return Err(TilerError::BadGateway(format!("pgSTAC point task failed: {e}"))),
+            Err(e) => return Err(TilerError::Upstream(format!("pgSTAC point task failed: {e}"))),
         }
     }
     Ok(ordered.into_iter().flatten().collect())

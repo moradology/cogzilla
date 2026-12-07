@@ -23,7 +23,8 @@ use cogzilla_tiler::profile::{
 };
 use cogzilla_tiler::deps::zarr::{ArrayMeta, ZarrGeo, ZarrStore};
 
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 
 use super::mosaic_render::catalog_query_from_pq;
 use super::responses::json_payload_ok as json_ok;
@@ -36,14 +37,14 @@ pub(super) use cogzilla_tiler::analytics::{
     apply_batch_expression, build_points_response_json, build_profile_response_json,
 };
 
-pub(super) fn parse_points_body(body_bytes: &[u8]) -> Result<(Vec<[f64; 2]>, Option<CrsModel>), EngineError> {
+pub(super) fn parse_points_body(body_bytes: &[u8]) -> Result<(Vec<[f64; 2]>, Option<CrsModel>), TilerError> {
     crate::api::parsing::parse_points_body(body_bytes, crate::config::Config::global().max_batch_points)
 }
 
 type NormalizedPoints = (Vec<[f64; 2]>, Vec<(f64, f64)>);
 type NormalizedProfile = (ProfileParams, Vec<Vec<(f64, f64)>>, bool);
 
-fn parse_normalized_points(pq: &ParsedQuery, body_bytes: &[u8]) -> Result<NormalizedPoints, EngineError> {
+fn parse_normalized_points(pq: &ParsedQuery, body_bytes: &[u8]) -> Result<NormalizedPoints, TilerError> {
     let (raw_coords, body_crs) = parse_points_body(body_bytes)?;
     let eff_crs = pq.coord_crs.as_ref().or(body_crs.as_ref());
     let lonlat_pts = normalize_batch_coords(&raw_coords, eff_crs, crate::config::Config::global().max_batch_points)?;
@@ -54,7 +55,7 @@ fn parse_normalized_profile(
     pq: &ParsedQuery,
     raw_query: &str,
     body_bytes: &[u8],
-) -> Result<NormalizedProfile, EngineError> {
+) -> Result<NormalizedProfile, TilerError> {
     let resample_explicit = pq.keys.iter().any(|k| matches!(k.as_str(), "resample" | "resampling"));
     let params = parse_profile_params(raw_query, pq.resample, resample_explicit)?;
     let (raw_parts, is_multi, body_crs) = parse_profile_body(body_bytes)?;
@@ -66,14 +67,14 @@ fn discretize_non_native(
     norm_parts: &[Vec<(f64, f64)>],
     is_multi: bool,
     sampling: &ProfileSampling,
-) -> Result<(DiscretizedProfile, Option<f64>), EngineError> {
+) -> Result<(DiscretizedProfile, Option<f64>), TilerError> {
     let p = discretize_geodesic_profile(norm_parts, is_multi, sampling, MAX_PROFILE_OUTPUT_SAMPLES)?;
     let step = p.avg_step_m();
     Ok((p, Some(step)))
 }
 
 /// `POST /cog/points`
-pub(super) async fn handle_cog_points(engine: &Arc<TileEngine>, pq: &ParsedQuery, body_bytes: &[u8]) -> Result<(Bytes, &'static str), EngineError> {
+pub(super) async fn handle_cog_points(engine: &Arc<TileEngine>, pq: &ParsedQuery, body_bytes: &[u8]) -> Result<(Bytes, &'static str), TilerError> {
     let (raw_coords, lonlat_pts) = parse_normalized_points(pq, body_bytes)?;
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
     let matrix = sample_cog_matrix(
@@ -90,7 +91,7 @@ pub(super) async fn handle_cog_profile(
     pq: &ParsedQuery,
     raw_query: &str,
     body_bytes: &[u8],
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let (params, norm_parts, is_multi) = parse_normalized_profile(pq, raw_query, body_bytes)?;
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
     let (prof, ds_m) = discretize_cog_profile(&engine.tiler, &cogs[0], &norm_parts, is_multi, &params.sampling)?;
@@ -110,7 +111,7 @@ async fn sample_multi_epoch_stac_matrix(
     lonlat_pts: Arc<Vec<(f64, f64)>>,
     resample: ResampleMode,
     ds_m: Option<f64>,
-) -> Result<SampledPointMatrix, EngineError> {
+) -> Result<SampledPointMatrix, TilerError> {
     let max_blocks = crate::config::Config::global().max_batch_blocks;
     let plan = crate::stac::plan_multi_epoch_stac(items, &pq.asset_entries, &pq.asset_bidx_by_name, pq.expr_raw.as_deref(), &pq.bidx)?;
     let resolved = crate::stac::open_multi_epoch_assets(
@@ -119,7 +120,7 @@ async fn sample_multi_epoch_stac_matrix(
     let cogs = match resolved {
         crate::stac::ResolvedAssets::AllCog(cogs) => cogs,
         crate::stac::ResolvedAssets::Mixed(_) => {
-            return Err(EngineError::BadRequest("this operation requires COG/GeoTIFF assets; found a Zarr asset".into()));
+            return Err(TilerError::BadRequest("this operation requires COG/GeoTIFF assets; found a Zarr asset".into()));
         }
     };
 
@@ -133,12 +134,12 @@ async fn sample_multi_epoch_stac_matrix(
                 _ => 0,
             };
             let mat = sample_cog_points_at_ifd(&eng.tiler, &cog_c, ifd_idx, &pts, bidx_sel.as_deref(), resample, unscale, None, max_blocks).await?;
-            Ok::<_, EngineError>((idx, mat))
+            Ok::<_, TilerError>((idx, mat))
         });
     }
     let mut ordered: Vec<Option<SampledPointMatrix>> = vec![None; cogs.len()];
     while let Some(res) = set.join_next().await {
-        let (idx, mat) = res.map_err(|e| EngineError::BadRequest(format!("STAC point worker failed: {e}")))??;
+        let (idx, mat) = res.map_err(|e| TilerError::BadRequest(format!("STAC point worker failed: {e}")))??;
         ordered[idx] = Some(mat);
     }
 
@@ -149,7 +150,7 @@ async fn sample_multi_epoch_stac_matrix(
     let (mut stack_rows, mut per_point_valid_epochs, mut total_blocks) = (vec![Vec::new(); n_pts], vec![Vec::new(); n_pts], 0usize);
     for (sel, mat_opt) in plan.selections.iter().zip(ordered) {
         let mat = mat_opt.ok_or_else(|| {
-            EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other("selection matrix missing")))
+            TilerError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other("selection matrix missing")))
         })?;
         total_blocks += mat.blocks_fetched;
         for (pt_i, row) in mat.rows.iter().enumerate() {
@@ -192,7 +193,7 @@ pub(super) async fn handle_stac_points(
     stac_prefix: &str,
     pq: &ParsedQuery,
     body_bytes: &[u8],
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let (raw_coords, lonlat_pts) = parse_normalized_points(pq, body_bytes)?;
     let items = stac_source.load_epochs(engine).await?;
     let matrix = if items.len() > 1 {
@@ -201,7 +202,7 @@ pub(super) async fn handle_stac_points(
         let item = items
             .into_iter()
             .next()
-            .ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
+            .ok_or_else(|| TilerError::BadRequest("missing ?url=".into()))?;
         let (names, cogs, rw) = crate::stac::resolve_stac_assets(engine, &item, &pq.assets, pq.expr_raw.as_deref(), pq.nodata).await?;
         let opts = stac_sample_opts(stac_prefix, pq, &names);
         sample_stac_matrix(&engine.tiler, opts, names, cogs, rw, &lonlat_pts, pq.resample, None).await?
@@ -217,7 +218,7 @@ pub(super) async fn handle_stac_profile(
     pq: &ParsedQuery,
     raw_query: &str,
     body_bytes: &[u8],
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let (params, norm_parts, is_multi) = parse_normalized_profile(pq, raw_query, body_bytes)?;
     let items = stac_source.load_epochs(engine).await?;
     if items.len() > 1 {
@@ -230,7 +231,7 @@ pub(super) async fn handle_stac_profile(
                 let ref_cog = match &resolved {
                     crate::stac::ResolvedAssets::AllCog(cogs) => cogs.first().cloned(),
                     crate::stac::ResolvedAssets::Mixed(_) => None,
-                }.ok_or_else(|| EngineError::NotFound("no matching STAC COG assets resolved for profile".into()))?;
+                }.ok_or_else(|| TilerError::NotFound("no matching STAC COG assets resolved for profile".into()))?;
                 discretize_cog_profile(&engine.tiler, &ref_cog, &norm_parts, is_multi, &ProfileSampling::NativeGrid)?
             }
             ref sampling => discretize_non_native(&norm_parts, is_multi, sampling)?,
@@ -242,9 +243,9 @@ pub(super) async fn handle_stac_profile(
     let item = items
         .into_iter()
         .next()
-        .ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
+        .ok_or_else(|| TilerError::BadRequest("missing ?url=".into()))?;
     let (names, cogs, rw) = crate::stac::resolve_stac_assets(engine, &item, &pq.assets, pq.expr_raw.as_deref(), pq.nodata).await?;
-    let ref_cog = cogs.first().ok_or_else(|| EngineError::NotFound("no matching STAC assets resolved for profile".into()))?;
+    let ref_cog = cogs.first().ok_or_else(|| TilerError::NotFound("no matching STAC assets resolved for profile".into()))?;
     let (prof, ds_m) = discretize_cog_profile(&engine.tiler, ref_cog, &norm_parts, is_multi, &params.sampling)?;
     let opts = stac_sample_opts(stac_prefix, pq, &names);
     let matrix = sample_stac_matrix(&engine.tiler, opts, names, cogs, rw, &prof.lonlat_pts, params.resample, ds_m).await?;
@@ -266,7 +267,7 @@ pub(super) async fn handle_mosaic_catalog_points(
     catalog: &dyn SceneCatalog,
     pq: &ParsedQuery,
     body_bytes: &[u8],
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let (raw_coords, lonlat_pts) = parse_normalized_points(pq, body_bytes)?;
     let eff_pq = prepare_mosaic_pq(pq)?;
     let matrix = sample_mosaic_matrix(
@@ -285,7 +286,7 @@ pub(super) async fn handle_mosaic_catalog_profile(
     pq: &ParsedQuery,
     raw_query: &str,
     body_bytes: &[u8],
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let (params, norm_parts, is_multi) = parse_normalized_profile(pq, raw_query, body_bytes)?;
     let (prof, ds_m) = match params.sampling {
         ProfileSampling::NativeGrid => {
@@ -312,7 +313,7 @@ pub(super) async fn handle_mosaic_catalog_profile(
                     .find_map(|s| s.resolve_hrefs(&pq.assets, allow_flat_fallback))
                     .and_then(|v| v.into_iter().next())
             } else { None }
-            .ok_or_else(|| EngineError::NotFound("profile transect is completely outside mosaic bounds".into()))?;
+            .ok_or_else(|| TilerError::NotFound("profile transect is completely outside mosaic bounds".into()))?;
             let cog = engine.store.open_uri(&first_url).await.map_err(|e| crate::engine::asset_fetch_error(&first_url, e))?;
             discretize_cog_profile(&engine.tiler, &cog, &norm_parts, is_multi, &ProfileSampling::NativeGrid)?
         }
@@ -348,14 +349,14 @@ pub(super) async fn handle_zarr_points_from_parts(
     nodata: Option<f64>,
     expression: Option<&str>,
     body_bytes: &[u8],
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     let cfg = crate::config::Config::global();
     let (raw_coords, body_crs) = parse_points_body(body_bytes)?;
     let eff_crs = coord_crs.or(body_crs.as_ref());
     sample_zarr_points_bands_json(
         src.store, src.array_prefix, src.meta, src.x_axis, src.y_axis, src.geo, src.bands,
         &raw_coords, eff_crs, resample, unscale, nodata, expression,
-        cfg.max_batch_points, cfg.max_batch_blocks, EngineError::from,
+        cfg.max_batch_points, cfg.max_batch_blocks, TilerError::from,
     ).await
 }
 
@@ -367,7 +368,7 @@ pub(super) fn prepare_zarr_profile(
     base_w: u32,
     base_h: u32,
     body_bytes: &[u8],
-) -> Result<(DiscretizedProfile, ResampleMode, Option<f64>), EngineError> {
+) -> Result<(DiscretizedProfile, ResampleMode, Option<f64>), TilerError> {
     let (raw_parts, is_multi, body_crs) = parse_profile_body(body_bytes)?;
     let eff_crs = coord_crs.or(body_crs.as_ref());
     let norm_parts = normalize_profile_parts(&raw_parts, eff_crs)?;
@@ -405,11 +406,11 @@ pub(super) async fn finish_zarr_profile(
     unscale: bool,
     nodata: Option<f64>,
     expression: Option<&str>,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     finish_zarr_profile_bands_json(
         src.store, src.array_prefix, src.meta, src.x_axis, src.y_axis, src.geo, src.bands,
         prof, resample, unscale, nodata, expression,
-        crate::config::Config::global().max_batch_blocks, EngineError::from,
+        crate::config::Config::global().max_batch_blocks, TilerError::from,
     ).await
 }
 

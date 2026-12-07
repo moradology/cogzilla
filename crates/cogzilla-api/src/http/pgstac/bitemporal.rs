@@ -21,7 +21,8 @@ use cogzilla_tiler::pgstac_ops::{
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::array_resolve::attach_x_assets;
 use crate::http::band_request::{apply_unscale_cogs, aspect_preserving_dims};
@@ -129,13 +130,13 @@ fn build_window_scenes(
     asset_names: &[String],
     per_win_cap: usize,
     strict: bool,
-) -> Result<Vec<TemporalWindowScenes>, EngineError> {
+) -> Result<Vec<TemporalWindowScenes>, TilerError> {
     let raw = extract_window_scenes(per_win_items, asset_names, per_win_cap, strict)
         .map_err(|e| match e {
             crate::pgstac_http::query_params::ParamError::Forbidden(msg) => {
-                EngineError::Io(cogzilla_tiler::deps::io::IoError::Forbidden(msg))
+                TilerError::Io(cogzilla_tiler::deps::io::IoError::Forbidden(msg))
             }
-            other => EngineError::BadRequest(other.to_string()),
+            other => TilerError::BadRequest(other.to_string()),
         })?;
     Ok(plans.iter().zip(raw).map(|(p, scenes)| TemporalWindowScenes { selection: p.selection, scenes }).collect())
 }
@@ -155,7 +156,7 @@ async fn composite_pg_windows_raster(
     rw: &ResolvedWindows,
     per_win_items: &[Arc<Vec<MosaicItem>>],
     grid: &PgWindowRasterGrid<'_>,
-) -> Result<cogzilla_tiler::mosaic::bitemporal::TemporalComposite, EngineError> {
+) -> Result<cogzilla_tiler::mosaic::bitemporal::TemporalComposite, TilerError> {
     let PgWindowRasterGrid { bbox, dst_crs, dst_epsg, out_w, out_h, poly_mask } = *grid;
     let per_win_cap = per_window_scene_cap(MAX_SCENES_PER_TILE, rw.plans.len());
     let windows = build_window_scenes(&rw.plans, per_win_items, &rw.asset_names, per_win_cap, true)?;

@@ -501,7 +501,7 @@ async fn open_scene_cogs_validates_bounds_and_reports_failing_asset_uri() {
     .await
     .unwrap_err();
     match err {
-        TilerError::BadGateway(msg) => {
+        TilerError::Upstream(msg) => {
             assert!(
                 msg.contains("missing-band.tif"),
                 "expected failing asset URI in error, got: {msg}"

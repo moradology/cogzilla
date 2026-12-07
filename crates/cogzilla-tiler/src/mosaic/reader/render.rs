@@ -263,7 +263,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             if let Some(err) = last_asset_err {
                 return Err(err);
             }
-            return Err(TilerError::NoContent);
+            return Err(TilerError::Empty);
         }
         Ok(out)
     }

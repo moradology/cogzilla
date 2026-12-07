@@ -64,7 +64,7 @@ pub async fn query_temporal_mosaic_point_native<S: CogBlockStore>(
         assets,
     )
     .await?;
-    check_windows_availability(&window_urls, &referenced_epochs, mode, || TilerError::NoContent)?;
+    check_windows_availability(&window_urls, &referenced_epochs, mode, || TilerError::Empty)?;
 
     let mut per_win_vals: Vec<Option<Vec<f64>>> = Vec::with_capacity(windows.len());
     let mut used_assets = Vec::new();

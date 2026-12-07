@@ -102,20 +102,27 @@ fn tiler_err_ref(err: &TilerError) -> PyErr {
         TilerError::Shared(inner) => tiler_err_ref(inner),
         TilerError::Proj(e) => BadRequestError::new_err(e.to_string()),
         TilerError::Tms(e) => BadRequestError::new_err(e.to_string()),
-        TilerError::NoContent | TilerError::MethodNotAllowed(_) => {
-            CogzillaError::new_err(err.to_string())
-        }
+        TilerError::Empty => CogzillaError::new_err(err.to_string()),
         TilerError::Io(io) => io_err_ref(io),
         TilerError::Zarr(z) => zarr_err_ref(z),
-        TilerError::NotFound(msg) if is_out_of_bounds_message(msg) => {
+        TilerError::NotFound(msg)
+        | TilerError::Catalog(CatalogError::NotFound(msg))
+            if is_out_of_bounds_message(msg) =>
+        {
             OutOfBoundsError::new_err(msg.clone())
         }
+        TilerError::Catalog(CatalogError::NotFound(msg)) => NotFoundError::new_err(msg.clone()),
+        TilerError::Catalog(
+            CatalogError::BadRequest(msg)
+            | CatalogError::InvalidJson(msg)
+            | CatalogError::InvalidCql2(msg),
+        ) => BadRequestError::new_err(msg.clone()),
         TilerError::NotFound(msg)
         | TilerError::BadRequest(msg)
         | TilerError::NotImplemented(msg)
-        | TilerError::PayloadTooLarge(msg)
+        | TilerError::LimitExceeded(msg)
         | TilerError::RequestTimeout(msg)
-        | TilerError::BadGateway(msg) => kind_to_py_err(err.kind(), msg.clone(), false),
+        | TilerError::Upstream(msg) => kind_to_py_err(err.kind(), msg.clone(), false),
         other => kind_to_py_err(other.kind(), other.to_string(), false),
     }
 }
@@ -158,14 +165,7 @@ pub fn tms_err(err: TmsError) -> PyErr {
 }
 
 pub fn catalog_err(err: CatalogError) -> PyErr {
-    match err {
-        CatalogError::Io(io) => io_err(io),
-        CatalogError::NotFound(msg) => NotFoundError::new_err(msg),
-        CatalogError::BadRequest(msg)
-        | CatalogError::InvalidJson(msg)
-        | CatalogError::InvalidCql2(msg) => BadRequestError::new_err(msg),
-        other => CogzillaError::new_err(other.to_string()),
-    }
+    tiler_err(TilerError::from(err))
 }
 
 #[cfg(test)]

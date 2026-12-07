@@ -61,14 +61,14 @@ fn parse_window_specs_validates_windows_expressions_and_errors() {
         "datetime_a=2024-01-01T00:00:00Z/2024-01-31T00:00:00Z&datetime_b=2024-06-01T00:00:00Z/2024-06-30T00:00:00Z",
     ));
     let err = parse_window_specs(&pq_no_expr).unwrap_err();
-    assert!(matches!(err, EngineError::BadRequest(_)), "expected BadRequest, got {err:?}");
+    assert!(matches!(err, TilerError::BadRequest(_)), "expected BadRequest, got {err:?}");
 
     // Invalid datetime string (missing datetime_b) is rejected.
     let pq_bad_dt = parse_query(Some(
         "datetime_a=2024-01-01T00:00:00Z/2024-01-31T00:00:00Z&expression=t2_b1-t1_b1",
     ));
     let err_dt = parse_window_specs(&pq_bad_dt).unwrap_err();
-    assert!(matches!(err_dt, EngineError::BadRequest(_)), "expected BadRequest, got {err_dt:?}");
+    assert!(matches!(err_dt, TilerError::BadRequest(_)), "expected BadRequest, got {err_dt:?}");
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn parse_window_specs_rejects_algorithm() {
     ));
     let err = parse_window_specs(&pq).unwrap_err();
     assert!(
-        matches!(err, EngineError::BadRequest(ref msg) if msg.contains("algorithm is not supported")),
+        matches!(err, TilerError::BadRequest(ref msg) if msg.contains("algorithm is not supported")),
         "expected BadRequest rejecting algorithm, got {err:?}"
     );
 }
@@ -88,7 +88,7 @@ fn temporal_raster_opts_requires_expression_and_forwards_fields() {
     let pq_empty = parse_query(None);
     let err = temporal_raster_opts(&pq_empty).unwrap_err();
     assert!(
-        matches!(err, EngineError::BadRequest(ref msg) if msg.contains("?expression=")),
+        matches!(err, TilerError::BadRequest(ref msg) if msg.contains("?expression=")),
         "expected BadRequest mentioning ?expression=, got {err:?}"
     );
 
@@ -149,7 +149,7 @@ fn encode_temporal_selected_output_handles_raw_geotiff_npy_visual_and_invalid_ba
     )
     .unwrap_err();
     assert!(
-        matches!(err, EngineError::BadRequest(ref msg) if msg.contains("unsupported expression band count 2")),
+        matches!(err, TilerError::BadRequest(ref msg) if msg.contains("unsupported expression band count 2")),
         "expected BadRequest for 2-band visual output, got {err:?}"
     );
 

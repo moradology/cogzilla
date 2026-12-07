@@ -7,7 +7,8 @@ use crate::http::mosaicjson::{MosaicEndpoint, mosaic_reader, query_scenes_wgs84,
 use cogzilla_tiler::deps::proj::TileCoord;
 use bytes::Bytes;
 use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
-use crate::engine::{EngineError, RegisterCatalogError, TileEngine};
+use crate::engine::{RegisterCatalogError, TileEngine};
+use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::array_resolve::{array_asked, mosaic_array_in_its_type};
 use crate::http::format::data_band_count;
@@ -82,7 +83,7 @@ where
     };
     let spec: serde_json::Value = match serde_json::from_slice(&body_bytes) {
         Ok(v) => v,
-        Err(e) => return error_to_http_response(&EngineError::BadRequest(format!("invalid JSON body: {e}"))),
+        Err(e) => return error_to_http_response(&TilerError::BadRequest(format!("invalid JSON body: {e}"))),
     };
     let name = match validate_catalog_name(&spec) {
         Ok(n) => n,
@@ -112,7 +113,7 @@ where
             Err(e) => return error_to_http_response(&e),
         };
         if cat.is_empty() {
-            return error_to_http_response(&EngineError::BadRequest(
+            return error_to_http_response(&TilerError::BadRequest(
                 "catalog contains no scenes".into(),
             ));
         }
@@ -215,13 +216,13 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         ).await;
     }
     let Some(("WebMercatorQuad", _, _, _, Some(z), Some(x), Some((y, sc, ext)))) = parsed else {
-        return to_http_response(engine, Err(EngineError::BadRequest("invalid /mosaic/tiles coordinate path".into())), if_none_match);
+        return to_http_response(engine, Err(TilerError::BadRequest("invalid /mosaic/tiles coordinate path".into())), if_none_match);
     };
     if let Err(e) = validate_dynamic_mosaic_tile_urls(z, &pq.urls) { return to_http_response(engine, Err(e), if_none_match); }
     if let Err(e) = ensure_sources_fresh_for_cache(engine, &pq.urls, pq.dem_url.as_deref()).await
         && !matches!(e.root(), cogzilla_tiler::deps::io::IoError::Fs(io) if io.kind() == std::io::ErrorKind::NotFound)
     {
-        return to_http_response(engine, Err(EngineError::Io(e)), if_none_match);
+        return to_http_response(engine, Err(TilerError::Io(e)), if_none_match);
     }
 
     let cached = engine.tile_cache.get_or_render(format!("{path}?{raw_query}"), || async {
@@ -239,7 +240,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         ).await;
         let (ts, fmt) = (treq.tile_size, treq.format);
         let wm = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad")
-            .ok_or_else(|| EngineError::BadRequest("unsupported TMS 'WebMercatorQuad'".into()))?;
+            .ok_or_else(|| TilerError::BadRequest("unsupported TMS 'WebMercatorQuad'".into()))?;
         let TileGridPlan { out_dim, out_bbox: buf_bbox, .. } = build_tile_geobox(wm, "WebMercatorQuad", z, x, y, ts, pq.buffer)?;
         let mut failed = Vec::new();
         let b = render_mosaic_scenes_styled_with_coverage(
@@ -270,7 +271,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
     resp
 }
 
-pub(super) async fn handle_validate<B>(req: Request<B>) -> Result<(Bytes, &'static str), EngineError>
+pub(super) async fn handle_validate<B>(req: Request<B>) -> Result<(Bytes, &'static str), TilerError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
@@ -296,7 +297,7 @@ async fn composite_and_attach(
     req: &MosaicCompositeReq<'_>,
     pq: &ParsedQuery,
     meta: &mut MosaicResponseMeta,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let MosaicCompositeReq { out_bbox, dst_crs, dst_epsg, out_w, out_h, mask, ext, last_seg } = *req;
     let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
     let (data, used, failed) = render_mosaic_scenes_bbox_composite(
@@ -323,7 +324,7 @@ pub(super) struct MosaicFeaturePath<'a> {
 pub(super) async fn handle_mosaic_feature<B>(
     engine: &TileEngine, endpoint: &MosaicEndpoint, pq: &ParsedQuery, path: &MosaicFeaturePath<'_>,
     req: Request<B>, meta: &mut MosaicResponseMeta,
-) -> Result<(Bytes, &'static str), EngineError>
+) -> Result<(Bytes, &'static str), TilerError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
@@ -351,8 +352,8 @@ struct MosaicBboxPath<'a> {
 async fn handle_mosaic_bbox(
     engine: &TileEngine, endpoint: &MosaicEndpoint, pq: &ParsedQuery, path: &MosaicBboxPath<'_>,
     meta: &mut MosaicResponseMeta,
-) -> Result<(Bytes, &'static str), EngineError> {
-    let Some((raw_bbox, bbox_ext)) = parse_bbox4(path.bbox_seg) else { return Err(EngineError::BadRequest("invalid bbox".into())); };
+) -> Result<(Bytes, &'static str), TilerError> {
+    let Some((raw_bbox, bbox_ext)) = parse_bbox4(path.bbox_seg) else { return Err(TilerError::BadRequest("invalid bbox".into())); };
     let (bbox, (explicit_dims, ext_opt)) = (resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?, parse_dims_and_ext(path.dims_ext_opt, bbox_ext)?);
     let (mosaic, wgs_bbox) = (endpoint.resolve(engine).await?, bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?);
     let (_, scenes) = query_scenes_wgs84(&mosaic, wgs_bbox, pq, None).await?;
@@ -365,16 +366,16 @@ async fn handle_mosaic_bbox(
     ).await
 }
 
-async fn handle_tile_assets(engine: &TileEngine, endpoint: &MosaicEndpoint, pq: &ParsedQuery, tms: &str, (zs, xs, ys): (&str, &str, &str)) -> Result<(Bytes, &'static str), EngineError> {
+async fn handle_tile_assets(engine: &TileEngine, endpoint: &MosaicEndpoint, pq: &ParsedQuery, tms: &str, (zs, xs, ys): (&str, &str, &str)) -> Result<(Bytes, &'static str), TilerError> {
     let mosaic = endpoint.resolve(engine).await?;
-    let (Some(z), Some(x), Some(y)) = (parse_u8_like(zs), parse_u32_like(xs), parse_u32_like(ys)) else { return Err(EngineError::BadRequest("invalid z/x/y tile coord".into())); };
+    let (Some(z), Some(x), Some(y)) = (parse_u8_like(zs), parse_u32_like(xs), parse_u32_like(ys)) else { return Err(TilerError::BadRequest("invalid z/x/y tile coord".into())); };
     Ok((Bytes::from(serde_json::json!(query_mosaic_tile_assets(&mosaic, tms, z, x, y, pq.buffer, 256, &filter_params_from_pq(pq)).await?).to_string()), "application/json"))
 }
 
 pub(super) async fn handle_mosaic_get(
     ctx: crate::http::RequestCtx<'_>, endpoint: &MosaicEndpoint, sub: &[&str], pq: &ParsedQuery,
     last_seg: Option<&str>, meta: &mut MosaicResponseMeta,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let crate::http::RequestCtx { engine, path, raw_query, host, forwarded_prefix, .. } = ctx;
     let prefix = endpoint.prefix();
     match sub {
@@ -385,7 +386,7 @@ pub(super) async fn handle_mosaic_get(
         ["viewer"] | [_, "map.html"] | ["map.html"] => {
             let tms = if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" };
             if let MosaicEndpoint::NamedCatalog { ref name } = *endpoint && engine.get_catalog(name).is_none() {
-                return Err(EngineError::NotFound(format!("mosaic catalog '{name}'")));
+                return Err(TilerError::NotFound(format!("mosaic catalog '{name}'")));
             }
             Ok((Bytes::from(build_map_html(&format!("{forwarded_prefix}/{prefix}/{tms}/tilejson.json?{raw_query}"))), "text/html; charset=utf-8"))
         }
@@ -419,7 +420,7 @@ pub(super) async fn handle_mosaic_get(
         ["bounds"] => Ok((Bytes::from(build_mosaic_bounds_json(&endpoint.resolve(engine).await?, pq.bounds_crs.as_ref().map(|(c, epsg)| (c, *epsg)))?.to_string()), "application/json")),
         ["bbox", bbox_seg] => handle_mosaic_bbox(engine, endpoint, pq, &MosaicBboxPath { bbox_seg, dims_ext_opt: None, last_seg }, meta).await,
         ["bbox", bbox_seg, "assets"] => {
-            let Some((raw_bbox, _)) = parse_bbox4(bbox_seg) else { return Err(EngineError::BadRequest("invalid bbox".into())); };
+            let Some((raw_bbox, _)) = parse_bbox4(bbox_seg) else { return Err(TilerError::BadRequest("invalid bbox".into())); };
             let (mosaic, wgs_bbox) = (endpoint.resolve(engine).await?, bbox_to_wgs84(resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?, pq.coord_crs.as_ref())?);
             let mut params = filter_params_from_pq(pq);
             params.allow_coverage_pruning = false;
@@ -442,7 +443,7 @@ pub(super) async fn handle_mosaic_get(
         }
         ["point", coord] => {
             let mosaic = endpoint.resolve(engine).await?;
-            let Some((x, y)) = parse_point_coord(coord) else { return Err(EngineError::BadRequest(format!("expected /{prefix}/point/{{lon}},{{lat}}"))); };
+            let Some((x, y)) = parse_point_coord(coord) else { return Err(TilerError::BadRequest(format!("expected /{prefix}/point/{{lon}},{{lat}}"))); };
             let (lon, lat) = coord_to_lonlat(x, y, pq.coord_crs.as_ref())?;
             let (mx, my) = if pq.coord_crs_3857 { (x, y) } else { lonlat_deg_to_mercator(lon, lat) };
             let eff_pq = prepare_mosaic_pq(pq)?;
@@ -472,13 +473,13 @@ pub(super) async fn handle_mosaic_get(
         }
         ["point", coord, "assets"] => {
             let mosaic = endpoint.resolve(engine).await?;
-            let Some((x, y)) = parse_point_coord(coord) else { return Err(EngineError::BadRequest(format!("expected /{prefix}/point/{{lon}},{{lat}}/assets"))); };
+            let Some((x, y)) = parse_point_coord(coord) else { return Err(TilerError::BadRequest(format!("expected /{prefix}/point/{{lon}},{{lat}}/assets"))); };
             let (lon, lat) = coord_to_lonlat(x, y, pq.coord_crs.as_ref())?;
             Ok((Bytes::from(serde_json::json!(query_mosaic_point_assets(&mosaic, lon, lat, &filter_params_from_pq(pq)).await?).to_string()), "application/json"))
         }
         [_, "WMTSCapabilities.xml"] | ["WMTSCapabilities.xml"] => {
             let explicit_tms = (sub.len() == 2).then_some(sub[0]);
-            if let Some(tms) = explicit_tms && cogzilla_tiler::deps::tms::lookup_tms(tms).is_none() { return Err(EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'"))); }
+            if let Some(tms) = explicit_tms && cogzilla_tiler::deps::tms::lookup_tms(tms).is_none() { return Err(TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'"))); }
             let mosaic = endpoint.resolve(engine).await?;
             let reader = mosaic_reader(engine, &mosaic, pq);
             let info = reader.info();
@@ -520,7 +521,7 @@ pub(super) async fn handle_mosaic_get(
         }
         ["tiles", tms, zs, xs, ys, "assets"] => handle_tile_assets(engine, endpoint, pq, tms, (zs, xs, ys)).await,
         ["tiles", zs, xs, ys, "assets"] | [zs, xs, ys, "assets"] => handle_tile_assets(engine, endpoint, pq, "WebMercatorQuad", (zs, xs, ys)).await,
-        _ => Err(EngineError::NotFound(path.to_string())),
+        _ => Err(TilerError::NotFound(path.to_string())),
     }
 }
 

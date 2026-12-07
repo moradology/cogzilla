@@ -7,7 +7,7 @@ use crate::http::pgstac;
 #[cfg(feature = "pgstac")]
 use crate::http::responses::pgstac_cacheable;
 use bytes::Bytes;
-use crate::engine::EngineError;
+use cogzilla_tiler::TilerError;
 use crate::http::{RequestCtx, Resp};
 use crate::http::array_resolve::{ArrayAsked, array_asked, attach_x_assets, stac_items_array_in_its_type};
 use crate::http::format::may_be_f32_array;
@@ -121,7 +121,7 @@ where
     }
 
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
-    let res: Result<(Bytes, &'static str), EngineError> = match (method.clone(), sub) {
+    let res: Result<(Bytes, &'static str), TilerError> = match (method.clone(), sub) {
         (Method::GET, ["assets"]) => metadata::handle_assets(&engine, &stac_source).await,
         (Method::GET, ["bounds"]) => metadata::handle_bounds(&engine, &stac_source, &pq).await,
         (Method::GET, ["info"]) => metadata::handle_info(&engine, &stac_source, &pq, false).await,
@@ -133,7 +133,7 @@ where
         (Method::GET, [_, "tilejson.json"]) | (Method::GET, ["tilejson.json"]) => {
             metadata::handle_tilejson(&engine, &stac_source, &pq, host, route_mode.as_prefix(), if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" }, raw_query).await
         }
-        (Method::GET, ["viewer"]) if route_mode.is_pgstac_item() => Err(EngineError::NotFound("Not Found".into())),
+        (Method::GET, ["viewer"]) if route_mode.is_pgstac_item() => Err(TilerError::NotFound("Not Found".into())),
         (Method::GET, [_, "map.html"]) | (Method::GET, ["map.html"]) | (Method::GET, ["viewer"]) => {
             let tms = if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" };
             Ok((Bytes::from(build_map_html(&format!("{forwarded_prefix}/{}/{tms}/tilejson.json?{raw_query}", route_mode.as_prefix()))), "text/html; charset=utf-8"))
@@ -163,7 +163,7 @@ where
                 let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, route_mode, stac_has_typed_retype };
                 render::handle_preview(&rctx, pq, Some((w, h)), ext_opt, &mut geo_meta).await
             }
-            Err(e) => Err(EngineError::BadRequest(e.to_string())),
+            Err(e) => Err(TilerError::BadRequest(e.to_string())),
         },
         (Method::GET, ["bbox", bbox_seg]) => {
             let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, route_mode, stac_has_typed_retype };
@@ -181,7 +181,10 @@ where
             let rctx = render::StacRenderCtx { engine: &engine, stac_source: &stac_source, route_mode, stac_has_typed_retype };
             render::handle_feature(&rctx, pq, None, f.strip_prefix("feature."), req, &mut geo_meta).await
         }
-        _ => Err(stac_allowed_methods(sub).map_or_else(|| EngineError::NotFound(path.to_string()), EngineError::MethodNotAllowed)),
+        _ => match stac_allowed_methods(sub) {
+            Some(allow) => return crate::http::ogc::method_not_allowed_resp(allow),
+            None => Err(TilerError::NotFound(path.to_string())),
+        },
     };
 
     let res = match res {

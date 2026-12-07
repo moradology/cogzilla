@@ -12,7 +12,8 @@ use crate::http::{contours, zarr};
 #[cfg(feature = "pgstac")]
 use crate::http::pgstac;
 use cogzilla_tiler::deps::kernel::OutputFormat;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::array_resolve::{ArrayAsked, finalize_image_output_with_nodata, geotiff_stage_options, stac_tile_in_its_type};
 use crate::http::band_request::resolve_resample;
@@ -119,7 +120,7 @@ pub(super) async fn handle_tile(
             let mut pq_stac = pq;
             let r = open_stac_tile_plan_for_render(engine, plan, &mut pq_stac, route_mode, true).await?;
             let Some((z, x, y, sc, ext)) = parsed_xyz else {
-                return Err(EngineError::BadRequest("invalid z/x/y tile coord".into()));
+                return Err(TilerError::BadRequest("invalid z/x/y tile coord".into()));
             };
             let all_cog = r.assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
             let (slot_bands, ortho, item_route) = (r.slot_bands, pq_stac.ortho_options(), route_mode.is_pgstac_item());
@@ -159,7 +160,7 @@ pub(super) async fn handle_tile(
             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &treq.style)?;
             let cf = pq_stac.parse_color_formula()?;
             let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
-                .ok_or_else(|| EngineError::BadRequest(format!("unsupported TMS '{tms}'")))?;
+                .ok_or_else(|| TilerError::BadRequest(format!("unsupported TMS '{tms}'")))?;
 
             let TileGridPlan { geobox, buffer_px, out_dim, out_bbox } =
                 build_tile_geobox(tms_def, tms, z, x, y, treq.tile_size, pq_stac.buffer)?;

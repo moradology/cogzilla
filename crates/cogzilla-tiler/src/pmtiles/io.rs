@@ -104,7 +104,7 @@ async fn open_speculative_pmtiles(
             .await?
             .bytes;
         if (fetched.len() as u64) < header.root_dir_bytes {
-            return Err(TilerError::BadGateway(
+            return Err(TilerError::Upstream(
                 "PMTiles root directory read truncated".into(),
             ));
         }
@@ -378,7 +378,7 @@ pub async fn lookup_tile_byte_range(
                     .get_or_fetch(&cache_key, || async {
                         let raw = archive.fetch_range(pmtiles, start, end).await?;
                         if (raw.len() as u64) < length {
-                            return Err(TilerError::BadGateway(format!(
+                            return Err(TilerError::Upstream(format!(
                                 "PMTiles leaf directory truncated: expected {length} bytes, got {}",
                                 raw.len()
                             )));
@@ -415,7 +415,7 @@ pub async fn fetch_raw_tile_payload(
         .ok_or_else(|| TilerError::BadRequest("PMTiles tile byte range overflow".into()))?;
     let raw = archive.fetch_range(pmtiles, abs_offset, end).await?;
     if (raw.len() as u64) < length {
-        return Err(TilerError::BadGateway(format!(
+        return Err(TilerError::Upstream(format!(
             "PMTiles tile payload truncated: expected {length} bytes, got {}",
             raw.len()
         )));
@@ -459,7 +459,7 @@ pub async fn fetch_passthrough_tile(
 ) -> Result<Bytes, TilerError> {
     let Some((off, len)) = lookup_tile_byte_range(pmtiles, archive, z, x, y).await? else {
         pmtiles.metrics.tile_holes.fetch_add(1, Ordering::Relaxed);
-        return Err(TilerError::NoContent);
+        return Err(TilerError::Empty);
     };
     let bytes = fetch_uncompressed_tile_payload(pmtiles, archive, off, len).await?;
     pmtiles
@@ -752,7 +752,7 @@ async fn sample_pmtiles_point_inner<S: CogBlockStore>(
             let Some(band) = retry_if_changed!(
                 fetch_and_decode_elevation(pmtiles, &archive, z, tx, ty, encoding).await
             ) else {
-                return Err(TilerError::NoContent);
+                return Err(TilerError::Empty);
             };
             let idx = tile_pixel_idx(fx, fy, tx, ty, band.width, band.height);
             let elev = mask_point_nodata(band.data.get_f32(idx), nodata);
@@ -765,11 +765,11 @@ async fn sample_pmtiles_point_inner<S: CogBlockStore>(
         let Some(tile) = retry_if_changed!(
             fetch_and_decode_raster(pmtiles, &archive, z, tx, ty, true).await
         ) else {
-            return Err(TilerError::NoContent);
+            return Err(TilerError::Empty);
         };
         let n_channels = tile.bands.len();
         if n_channels == 0 {
-            return Err(TilerError::BadGateway(
+            return Err(TilerError::Upstream(
                 "decoded raster tile has 0 bands".into(),
             ));
         }

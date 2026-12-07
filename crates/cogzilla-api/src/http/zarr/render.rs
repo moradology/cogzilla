@@ -24,7 +24,8 @@ use cogzilla_tiler::deps::zarr::ZarrError;
 use http_body_util::Full;
 use hyper::{Response, header::HeaderValue};
 
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 
 use crate::http::parsing::parse_tile_path;
 use super::metadata::require_tms;
@@ -170,7 +171,7 @@ pub(super) async fn render_zarr_via_reader(
     spec: ZarrRenderSpec,
     fmt: OutputFormat,
     content_type: &'static str,
-) -> Result<Bytes, EngineError> {
+) -> Result<Bytes, TilerError> {
     let ZarrRenderGrid { dst_crs, dst_bounds, dst_epsg, out_w, out_h } = *grid;
     if fmt == OutputFormat::RawF32 && content_type == "application/octet-stream" {
         return Ok(reader.render_raw_f32(dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, opts, spec).await?);
@@ -217,7 +218,7 @@ pub(super) async fn handle_tile(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     req: &ZarrTileReq<'_>,
-) -> Result<Response<Full<Bytes>>, EngineError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let ZarrTileReq { path, tms_id, zs, xs, ys, raw_query, if_none_match } = *req;
     let tms = require_tms(tms_id)?;
     let Some((z, x, y, scale_opt, ext_opt)) = parse_tile_path(zs, xs, ys) else {
@@ -368,7 +369,7 @@ pub(super) async fn handle_get_contours(
     q: &ZarrQuery,
     raw_query: &str,
     if_none_match: Option<&str>,
-) -> Result<Response<Full<Bytes>>, EngineError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     q.validate_single_band_bidx()?;
     let contour_spec = zarr_contour_spec(q)?;
     let reader = open_zarr_reader(engine, q, true, true).await?;
@@ -485,7 +486,7 @@ async fn handle_rect_common(
     meta: &RectReqMeta<'_>,
     target: Option<(CrsModel, u16, [f64; 4])>,
     dims: Option<(u32, u32)>,
-) -> Result<Response<Full<Bytes>>, EngineError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let RectReqMeta { ext, raw_query, if_none_match, etag_prefix } = *meta;
     q.validate_single_band_bidx()?;
     let render_spec = zarr_render_spec_from_query(q)?;
@@ -571,7 +572,7 @@ pub(super) async fn handle_preview(
     ext: Option<&str>,
     raw_query: &str,
     if_none_match: Option<&str>,
-) -> Result<Response<Full<Bytes>>, EngineError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     handle_rect_common(engine, q, &RectReqMeta { ext, raw_query, if_none_match, etag_prefix: "zarr:preview" }, None, dims).await
 }
 
@@ -583,7 +584,7 @@ pub(super) async fn handle_bbox(
     ext: Option<&str>,
     raw_query: &str,
     if_none_match: Option<&str>,
-) -> Result<Response<Full<Bytes>>, EngineError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     let target = resolve_zarr_bbox_request(bbox_str, q.coord_crs, q.dst_crs)?;
     let prefix = format!("zarr:bbox:{bbox_str}");
     handle_rect_common(engine, q, &RectReqMeta { ext, raw_query, if_none_match, etag_prefix: &prefix }, Some(target), dims).await

@@ -23,8 +23,8 @@ pub enum TilerError {
     Zarr(ZarrError),
     #[error("invalid request: {0}")]
     BadRequest(String),
-    #[error("payload too large: {0}")]
-    PayloadTooLarge(String),
+    #[error("limit exceeded: {0}")]
+    LimitExceeded(String),
     #[error("request timeout: {0}")]
     RequestTimeout(String),
     #[error("dataset not found: {0}")]
@@ -32,11 +32,14 @@ pub enum TilerError {
     #[error("not implemented: {0}")]
     NotImplemented(String),
     #[error("upstream error: {0}")]
-    BadGateway(String),
+    Upstream(String),
     #[error("no content")]
-    NoContent,
-    #[error("method not allowed")]
-    MethodNotAllowed(&'static str),
+    Empty,
+    #[error("{0}")]
+    Zonal(cogzilla_zonal::ZonalError),
+    #[cfg(feature = "mosaic")]
+    #[error("{0}")]
+    Catalog(cogzilla_catalog::CatalogError),
     #[error("{0}")]
     Work(#[from] cogzilla_rt::WorkError),
     #[error("{0}")]
@@ -67,28 +70,17 @@ impl From<cogzilla_catalog::CatalogError> for TilerError {
     fn from(err: cogzilla_catalog::CatalogError) -> Self {
         match err {
             cogzilla_catalog::CatalogError::Io(e) => e.into(),
-            cogzilla_catalog::CatalogError::NotFound(msg) => Self::NotFound(msg),
-            cogzilla_catalog::CatalogError::BadRequest(msg)
-            | cogzilla_catalog::CatalogError::InvalidJson(msg)
-            | cogzilla_catalog::CatalogError::InvalidCql2(msg) => Self::BadRequest(msg),
             cogzilla_catalog::CatalogError::Parquet(cogzilla_parquet::ParquetError::Work(e)) => {
                 Self::Work(e)
             }
-            cogzilla_catalog::CatalogError::Parquet(e) => Self::BadRequest(e.to_string()),
-            cogzilla_catalog::CatalogError::Codec(e) => Self::BadRequest(e.to_string()),
-            other => Self::BadRequest(other.to_string()),
+            other => Self::Catalog(other),
         }
     }
 }
 
 impl From<cogzilla_zonal::ZonalError> for TilerError {
     fn from(err: cogzilla_zonal::ZonalError) -> Self {
-        match err {
-            cogzilla_zonal::ZonalError::AllocationLimitExceeded { .. } => {
-                Self::PayloadTooLarge(err.to_string())
-            }
-            other => Self::BadRequest(other.to_string()),
-        }
+        Self::Zonal(err)
     }
 }
 
@@ -131,12 +123,15 @@ impl TilerError {
             #[cfg(feature = "zarr")]
             Self::Zarr(z) => z.kind(),
             Self::BadRequest(_) => ErrorKind::InvalidInput,
-            Self::PayloadTooLarge(_) => ErrorKind::LimitExceeded,
+            Self::Zonal(z) => z.kind(),
+            #[cfg(feature = "mosaic")]
+            Self::Catalog(c) => c.kind(),
+            Self::LimitExceeded(_) => ErrorKind::LimitExceeded,
             Self::RequestTimeout(_) => ErrorKind::Timeout,
             Self::NotFound(_) => ErrorKind::NotFound,
-            Self::NotImplemented(_) | Self::MethodNotAllowed(_) => ErrorKind::Unsupported,
-            Self::BadGateway(_) => ErrorKind::Upstream,
-            Self::NoContent => ErrorKind::OutOfBounds,
+            Self::NotImplemented(_) => ErrorKind::Unsupported,
+            Self::Upstream(_) => ErrorKind::Upstream,
+            Self::Empty => ErrorKind::OutOfBounds,
             Self::Work(w) => match w {
                 cogzilla_rt::WorkError::Cancelled => ErrorKind::Cancelled,
                 cogzilla_rt::WorkError::TooLarge { .. }
@@ -152,6 +147,10 @@ impl TilerError {
         match self {
             Self::Shared(inner) => inner.is_source_changed(),
             Self::Io(io) => matches!(io.root(), IoError::SourceChanged { .. }),
+            #[cfg(feature = "mosaic")]
+            Self::Catalog(cogzilla_catalog::CatalogError::Io(io)) => {
+                matches!(io.root(), IoError::SourceChanged { .. })
+            }
             #[cfg(feature = "zarr")]
             Self::Zarr(ZarrError::SourceChanged { .. }) => true,
             _ => false,
@@ -163,6 +162,12 @@ impl TilerError {
     pub fn is_fatal(&self) -> bool {
         match self {
             Self::Io(io) => io.is_fatal(),
+            #[cfg(feature = "mosaic")]
+            Self::Catalog(cogzilla_catalog::CatalogError::Io(io)) => io.is_fatal(),
+            #[cfg(feature = "mosaic")]
+            Self::Catalog(cogzilla_catalog::CatalogError::Parquet(
+                cogzilla_parquet::ParquetError::Work(_),
+            )) => true,
             #[cfg(feature = "zarr")]
             Self::Zarr(
                 ZarrError::Forbidden(_)
@@ -180,6 +185,10 @@ impl TilerError {
         match self {
             Self::Work(cogzilla_rt::WorkError::Busy { .. }) => true,
             Self::Shared(inner) => inner.is_work_busy(),
+            #[cfg(feature = "mosaic")]
+            Self::Catalog(cogzilla_catalog::CatalogError::Parquet(
+                cogzilla_parquet::ParquetError::Work(cogzilla_rt::WorkError::Busy { .. }),
+            )) => true,
             #[cfg(feature = "zarr")]
             Self::Zarr(ZarrError::Work(cogzilla_rt::WorkError::Busy { .. })) => true,
             _ => false,
@@ -188,7 +197,7 @@ impl TilerError {
 }
 
 /// Map a fetch/I/O error on an asset referenced by a STAC item or MosaicJSON document to
-/// `BadGateway` naming the asset (while preserving fatal allowlist rejections, policy limits,
+/// `Upstream` naming the asset (while preserving fatal allowlist rejections, policy limits,
 /// unsupported TIFF features, and invalid URIs / malformed TIFFs).
 pub fn asset_fetch_error(asset_uri: &str, err: IoError) -> TilerError {
     if err.is_fatal() {
@@ -201,7 +210,7 @@ pub fn asset_fetch_error(asset_uri: &str, err: IoError) -> TilerError {
         | IoError::LimitExceeded { .. } => TilerError::Io(err),
         _ => {
             let safe = cogzilla_io::redact_http_url(asset_uri);
-            TilerError::BadGateway(format!(
+            TilerError::Upstream(format!(
                 "referenced asset '{safe}' could not be fetched: {err}"
             ))
         }

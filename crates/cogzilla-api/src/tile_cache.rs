@@ -9,7 +9,7 @@ use dashmap::DashMap;
 use hyper::header::{HeaderName, HeaderValue};
 use tokio::sync::watch;
 
-use crate::engine::EngineError;
+use cogzilla_tiler::TilerError;
 
 fn etag_hasher() -> ahash::RandomState {
     ahash::RandomState::with_seeds(
@@ -205,7 +205,7 @@ struct ReadyEntry {
     last_used: AtomicU64,
 }
 
-type InFlightResult = Result<CachedTile, Arc<EngineError>>;
+type InFlightResult = Result<CachedTile, Arc<TilerError>>;
 
 struct InFlightSlot {
     rx: watch::Receiver<Option<InFlightResult>>,
@@ -466,10 +466,10 @@ impl TileCache {
         &self,
         key: String,
         render_fn: F,
-    ) -> Result<CachedTile, EngineError>
+    ) -> Result<CachedTile, TilerError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Product, EngineError>>,
+        Fut: Future<Output = Result<Product, TilerError>>,
         Product: Into<RenderedTile>,
     {
         self.get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, None, render_fn)
@@ -483,10 +483,10 @@ impl TileCache {
         key: String,
         policy: CachePolicy,
         render_fn: F,
-    ) -> Result<CachedTile, EngineError>
+    ) -> Result<CachedTile, TilerError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Product, EngineError>>,
+        Fut: Future<Output = Result<Product, TilerError>>,
         Product: Into<RenderedTile>,
     {
         self.get_or_render_full(key, false, policy, None, render_fn)
@@ -499,10 +499,10 @@ impl TileCache {
         &self,
         key: String,
         render_fn: F,
-    ) -> Result<CachedTile, EngineError>
+    ) -> Result<CachedTile, TilerError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Product, EngineError>>,
+        Fut: Future<Output = Result<Product, TilerError>>,
         Product: Into<RenderedTile>,
     {
         self.get_or_render_full(key, true, CachePolicy::CacheAndCoalesce, None, render_fn)
@@ -517,10 +517,10 @@ impl TileCache {
         key: String,
         validate: &SourceValidator<'_>,
         render_fn: F,
-    ) -> Result<CachedTile, EngineError>
+    ) -> Result<CachedTile, TilerError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<(Bytes, &'static str, Option<Vec<CogSourceVersion>>), EngineError>>,
+        Fut: Future<Output = Result<(Bytes, &'static str, Option<Vec<CogSourceVersion>>), TilerError>>,
     {
         self.get_or_render_full(key, false, CachePolicy::CacheAndCoalesce, Some(validate), || async move {
             let (bytes, ct, sources) = render_fn().await?;
@@ -578,10 +578,10 @@ impl TileCache {
         policy: CachePolicy,
         validate: Option<&SourceValidator<'_>>,
         render_fn: F,
-    ) -> Result<CachedTile, EngineError>
+    ) -> Result<CachedTile, TilerError>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Product, EngineError>>,
+        Fut: Future<Output = Result<Product, TilerError>>,
         Product: Into<RenderedTile>,
     {
         let use_ready = matches!(policy, CachePolicy::CacheAndCoalesce) && self.max_bytes() > 0;
@@ -607,7 +607,7 @@ impl TileCache {
                         drop(occ);
                         self.coalesced.fetch_add(1, Ordering::Relaxed);
                         if let Some(res) = rx.borrow().clone() {
-                            return res.map_err(EngineError::Shared);
+                            return res.map_err(TilerError::Shared);
                         }
                         // Idle until the render that owns this tile finishes; that render
                         // reports its own local work to admission control.
@@ -619,7 +619,7 @@ impl TileCache {
                                 .and_then(|v| v.clone())
                         };
                         if let Some(res) = res {
-                            return res.map_err(EngineError::Shared);
+                            return res.map_err(TilerError::Shared);
                         }
                         // Owner dropped/cancelled without publishing a result: loop to retry and become the new owner.
                         continue;
@@ -701,7 +701,7 @@ impl TileCache {
                 if let Some(guard) = singleflight {
                     let shared = Arc::new(e);
                     guard.deliver(Err(shared.clone()));
-                    Err(EngineError::Shared(shared))
+                    Err(TilerError::Shared(shared))
                 } else {
                     Err(e)
                 }

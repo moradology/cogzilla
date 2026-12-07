@@ -38,7 +38,7 @@ enum SceneFailure {
 /// and continuing to the next scene) rather than aborting the entire mosaic request.
 ///
 /// Fatal security/policy errors (`err.is_fatal()`) and client/request-level errors
-/// (`BadRequest`, `PayloadTooLarge`, `NotImplemented`, `MethodNotAllowed`, `Tms`, `NoContent`)
+/// (`BadRequest`, `LimitExceeded`, `NotImplemented`, `Tms`, `Empty`)
 /// always abort immediately so a bad request returns 400/413/501 consistently across every
 /// mosaic tile, bbox, and pixel-selection path.
 pub(crate) fn is_skippable_scene_error(err: &TilerError) -> bool {
@@ -47,19 +47,20 @@ pub(crate) fn is_skippable_scene_error(err: &TilerError) -> bool {
     }
     match err {
         TilerError::Io(_)
-        | TilerError::BadGateway(_)
+        | TilerError::Upstream(_)
         | TilerError::RequestTimeout(_)
         | TilerError::NotFound(_)
         | TilerError::Proj(_) => true,
         #[cfg(feature = "zarr")]
         TilerError::Zarr(_) => true,
         TilerError::Shared(inner) => is_skippable_scene_error(inner),
+        TilerError::Catalog(c) => c.kind() == crate::ErrorKind::NotFound,
         TilerError::BadRequest(_)
-        | TilerError::PayloadTooLarge(_)
+        | TilerError::LimitExceeded(_)
         | TilerError::NotImplemented(_)
-        | TilerError::MethodNotAllowed(_)
         | TilerError::Tms(_)
-        | TilerError::NoContent
+        | TilerError::Zonal(_)
+        | TilerError::Empty
         | TilerError::Work(_) => false,
     }
 }

@@ -6,7 +6,7 @@ use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
 use super::BandAlgorithmParseExt;
 use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PartSize, StatsPlanesParams, burn_polygon_counts, compute_band_statistics_from_planes, compute_feature_stats_planes, polygons_of_collection, resolve_empty_stats_descriptions, rings_on_grid};
 use cogzilla_tiler::zonal_grid::{Bins, StatsOptions, band_statistics};
-use crate::engine::EngineError;
+use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::pgstac::{Ctx, MAX_SCENES_PER_TILE, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, invalid_param, json_resp, param_error, pixel_items};
 use crate::http::pgstac::search::collect_named_scenes;
@@ -68,7 +68,7 @@ async fn feature_statistics(
     if items.is_empty() { return Ok(None); }
     let scenes = collect_named_scenes(&items, &names, MAX_SCENES_PER_TILE)?;
     let engine = ctx.engine;
-    let computed: Result<Option<(Value, Vec<String>)>, EngineError> = async {
+    let computed: Result<Option<(Value, Vec<String>)>, TilerError> = async {
         let params = StatsPlanesParams {
             assets: &req.query.assets, asset_as_band: req.query.asset_as_band, resampling: req.query.resampling,
             reproject: req.query.reproject, selection: req.query.selection, quality_expr: req.query.quality_expr.as_deref(),

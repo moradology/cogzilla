@@ -1,5 +1,6 @@
 use super::*;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use cogzilla_tiler::deps::zarr::ZarrError;
 use crate::http::query::{FamilyParams, parse_zarr_request};
 use crate::http::{RequestCtx, RespBody, handle_request};
@@ -79,7 +80,7 @@ async fn finish_engine_resp_maps_errors_and_records_cap_refusals() {
     assert_eq!(ok_r.into_body().collect().await.unwrap().to_bytes(), Bytes::from_static(b"1234"));
 
     let before = caches.metrics.cap_refusals.load(Ordering::Relaxed);
-    let cap_err = EngineError::Zarr(ZarrError::CapExceeded {
+    let cap_err = TilerError::Zarr(ZarrError::CapExceeded {
         kind: "chunks",
         computed: 100,
         cap: 10,
@@ -88,7 +89,7 @@ async fn finish_engine_resp_maps_errors_and_records_cap_refusals() {
     assert_eq!(err_r.status(), StatusCode::BAD_REQUEST);
     assert_eq!(caches.metrics.cap_refusals.load(Ordering::Relaxed), before + 1);
 
-    let shared_cap = EngineError::Shared(Arc::new(EngineError::Zarr(ZarrError::CapExceeded {
+    let shared_cap = TilerError::Shared(Arc::new(TilerError::Zarr(ZarrError::CapExceeded {
         kind: "chunks",
         computed: 100,
         cap: 10,
@@ -102,9 +103,9 @@ async fn finish_engine_resp_maps_errors_and_records_cap_refusals() {
         limit: 256,
     };
     for err in [
-        EngineError::Zarr(ZarrError::Work(busy())),
-        EngineError::Shared(Arc::new(EngineError::Zarr(ZarrError::Work(busy())))),
-        EngineError::Work(busy()),
+        TilerError::Zarr(ZarrError::Work(busy())),
+        TilerError::Shared(Arc::new(TilerError::Zarr(ZarrError::Work(busy())))),
+        TilerError::Work(busy()),
     ] {
         let r = finish_engine_resp(caches, Err(err));
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);

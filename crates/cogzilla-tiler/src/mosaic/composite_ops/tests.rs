@@ -232,7 +232,7 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
     .await
     .expect_err("unreadable scenes must return error");
     assert!(
-        matches!(err, TilerError::BadGateway(_)),
+        matches!(err, TilerError::Upstream(_)),
         "expected BadGateway for missing asset, got: {err:?}"
     );
 
@@ -268,7 +268,7 @@ async fn bbox_composite_empty_scenes_and_all_unreadable_return_errors() {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, TilerError::BadGateway(_)), "{err:?}");
+        assert!(matches!(err, TilerError::Upstream(_)), "{err:?}");
     }
 }
 

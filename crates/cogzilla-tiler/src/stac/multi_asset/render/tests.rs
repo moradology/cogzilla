@@ -266,7 +266,7 @@ async fn render_mixed_raster_dimension_clamping_poly_budget_and_validation_error
         .await
         .unwrap_err();
     assert!(
-        matches!(err_budget, TilerError::PayloadTooLarge(_)),
+        matches!(err_budget, TilerError::LimitExceeded(_)),
         "expected PayloadTooLarge for excessive polygon work budget, got {err_budget:?}"
     );
 

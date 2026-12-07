@@ -1,5 +1,6 @@
 use super::{StacRouteMode, helpers::*};
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::{band_request::to_style_inputs, ogc::stats_inputs, query::ParsedQuery};
 use crate::stac::StacSource;
 use cogzilla_tiler::output::select::StacAssetLike;
@@ -31,7 +32,7 @@ impl StatsQuery for ParsedQuery {
         assets: Vec<A>,
         expr: Option<String>,
         read_names: bool,
-    ) -> Result<(Vec<A>, Option<Vec<u16>>), EngineError> {
+    ) -> Result<(Vec<A>, Option<Vec<u16>>), TilerError> {
         expand_stac_asset_bidx(self, names, assets, expr, read_names)
     }
     fn apply_epoch_selection(&mut self, expanded: &ResolvedStacExpanded) {
@@ -57,7 +58,7 @@ impl EpochBounds<ParsedQuery> for TileEngine {
         slots: &[usize],
         epochs: &[usize],
         footprint: crate::stac::EpochFootprintMode,
-    ) -> Result<[f64; 4], EngineError> {
+    ) -> Result<[f64; 4], TilerError> {
         compute_epochs_wgs84_bounds(self, items, Some((assets, slots, epochs, footprint)), query).await
     }
 }
@@ -68,7 +69,7 @@ pub(super) async fn resolve(
     mode: StacRouteMode<'_>,
     pq: ParsedQuery,
     route: StatsRoute,
-) -> Result<ResolvedStatsInput<ParsedQuery>, EngineError> {
+) -> Result<ResolvedStatsInput<ParsedQuery>, TilerError> {
     let multi = matches!(&source, StacSource::Urls(urls) if urls.len() > 1);
     if route == StatsRoute::Polygon || (multi && route == StatsRoute::Summary) {
         check_stats_algorithm(pq.algorithm.as_deref(), route == StatsRoute::Summary)?;

@@ -37,7 +37,7 @@ fn exception_hierarchy_and_tiler_error_mapping() {
         assert!(unsup.is_instance_of::<CogzillaError>(py));
 
         // PayloadTooLarge -> LimitError (CogzillaError)
-        let lim = tiler_err(TilerError::PayloadTooLarge("too big".to_string()));
+        let lim = tiler_err(TilerError::LimitExceeded("too big".to_string()));
         assert!(lim.is_instance_of::<LimitError>(py));
         assert!(lim.is_instance_of::<CogzillaError>(py));
 
@@ -436,7 +436,7 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
             ),
             (
                 "PayloadTooLarge",
-                TilerError::PayloadTooLarge("tile too big".into()),
+                TilerError::LimitExceeded("tile too big".into()),
                 ErrorKind::LimitExceeded,
                 is_limit,
             ),
@@ -448,20 +448,14 @@ fn tiler_error_kind_aligns_with_python_exception_mapping() {
             ),
             (
                 "BadGateway",
-                TilerError::BadGateway("upstream 502".into()),
+                TilerError::Upstream("upstream 502".into()),
                 ErrorKind::Upstream,
                 is_io,
             ),
             (
                 "NoContent",
-                TilerError::NoContent,
+                TilerError::Empty,
                 ErrorKind::OutOfBounds,
-                is_base_only,
-            ),
-            (
-                "MethodNotAllowed",
-                TilerError::MethodNotAllowed("GET"),
-                ErrorKind::Unsupported,
                 is_base_only,
             ),
             (

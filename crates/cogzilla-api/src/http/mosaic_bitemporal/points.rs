@@ -12,7 +12,8 @@ use cogzilla_tiler::point_batch::normalize_batch_coords;
 use crate::api::parsing::{parse_profile_body, parse_profile_params};
 use cogzilla_tiler::profile::normalize_profile_parts;
 
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 
 use super::super::analytics::{
     apply_batch_expression, build_points_response_json, build_profile_response_json,
@@ -27,10 +28,10 @@ use super::parse_window_specs;
 
 pub(super) async fn handle_temporal_mosaic_point(
     engine: &TileEngine, catalog: &dyn SceneCatalog, coord: &str, pq: &ParsedQuery, meta: &mut MosaicResponseMeta,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let windows = parse_window_specs(pq)?;
-    let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| EngineError::BadRequest("dual-window mosaic point requires ?expression=".into()))?;
-    let Some((x, y)) = parse_point_coord(coord) else { return Err(EngineError::BadRequest("expected /point/{lon},{lat}".into())); };
+    let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| TilerError::BadRequest("dual-window mosaic point requires ?expression=".into()))?;
+    let Some((x, y)) = parse_point_coord(coord) else { return Err(TilerError::BadRequest("expected /point/{lon},{lat}".into())); };
     let (lon, lat) = coord_to_lonlat(x, y, pq.coord_crs.as_ref())?;
     let (mx, my) = if pq.coord_crs_3857 { (x, y) } else { lonlat_deg_to_mercator(lon, lat) };
     let (body, used, failed) = query_temporal_mosaic_point_native(
@@ -43,9 +44,9 @@ pub(super) async fn handle_temporal_mosaic_point(
 
 pub(super) async fn handle_temporal_mosaic_points(
     engine: &Arc<TileEngine>, pq: &ParsedQuery, catalog: &dyn SceneCatalog, body_bytes: &[u8], meta: &mut MosaicResponseMeta,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let windows = parse_window_specs(pq)?;
-    let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| EngineError::BadRequest("dual-window mosaic batch sampling requires ?expression=".into()))?;
+    let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| TilerError::BadRequest("dual-window mosaic batch sampling requires ?expression=".into()))?;
     let (raw_coords, body_crs) = parse_points_body(body_bytes)?;
     let cfg = crate::config::Config::global();
     let lonlat_pts = normalize_batch_coords(&raw_coords, pq.coord_crs.as_ref().or(body_crs.as_ref()), cfg.max_batch_points)?;
@@ -60,9 +61,9 @@ pub(super) async fn handle_temporal_mosaic_points(
 
 pub(super) async fn handle_temporal_mosaic_profile(
     engine: &Arc<TileEngine>, pq: &ParsedQuery, catalog: &dyn SceneCatalog, raw_query: &str, body_bytes: &[u8], meta: &mut MosaicResponseMeta,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let windows = parse_window_specs(pq)?;
-    let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| EngineError::BadRequest("dual-window mosaic batch sampling requires ?expression=".into()))?;
+    let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| TilerError::BadRequest("dual-window mosaic batch sampling requires ?expression=".into()))?;
     let resample_explicit = pq.keys.iter().any(|k| matches!(k.as_str(), "resample" | "resampling"));
     let params = parse_profile_params(raw_query, pq.resample, resample_explicit)?;
     let (raw_parts, is_multi, body_crs) = parse_profile_body(body_bytes)?;

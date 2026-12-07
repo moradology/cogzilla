@@ -11,7 +11,8 @@ use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::Resp;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::parsing::parse_bbox4;
 use crate::http::responses::fastapi_detail_resp;
 
@@ -146,7 +147,7 @@ fn json_resp(status: StatusCode, body: &Value) -> Resp {
 }
 fn detail(status: StatusCode, msg: impl Into<String>) -> Resp { crate::http::responses::json_error_resp(status, &msg.into()) }
 fn method_not_allowed(takes: Option<Method>) -> Resp { crate::http::ogc::method_not_allowed_opt(takes.as_ref().map(Method::as_str)) }
-fn no_content() -> Resp { crate::http::responses::error_to_http_response(&EngineError::NoContent) }
+fn no_content() -> Resp { crate::http::responses::error_to_http_response(&TilerError::Empty) }
 pub(super) fn bad_request(message: String) -> Resp { detail(StatusCode::BAD_REQUEST, message) }
 
 fn missing_query_param(name: &str) -> Resp {
@@ -185,15 +186,7 @@ fn db_error(err: &PgStacError) -> Resp {
     }
 }
 
-pub(super) fn engine_error(err: &EngineError) -> Resp {
-    match err {
-        EngineError::Shared(inner) => engine_error(inner),
-        EngineError::MethodNotAllowed(allow) => {
-            method_not_allowed(Some(if allow.contains("GET") { Method::GET } else { Method::POST }))
-        }
-        other => crate::http::responses::error_to_http_response(other),
-    }
-}
+pub(super) use crate::http::responses::error_to_http_response as engine_error;
 
 pub(super) fn source_identity<T: std::hash::Hash>(sources: &T) -> u64 {
     use std::hash::Hasher;
@@ -203,12 +196,12 @@ pub(super) fn source_identity<T: std::hash::Hash>(sources: &T) -> u64 {
 }
 
 trait BandAlgorithmParseExt: Sized {
-    fn parse(name: &str, params: Option<&str>) -> Result<Option<Self>, EngineError>;
+    fn parse(name: &str, params: Option<&str>) -> Result<Option<Self>, TilerError>;
 }
 impl BandAlgorithmParseExt for BandAlgorithm {
-    fn parse(name: &str, params: Option<&str>) -> Result<Option<Self>, EngineError> {
+    fn parse(name: &str, params: Option<&str>) -> Result<Option<Self>, TilerError> {
         Self::parse_with_validator(name, params, |alg, map| {
-            crate::http::algorithm_params::check(alg, map).map_err(EngineError::BadRequest)
+            crate::http::algorithm_params::check(alg, map).map_err(TilerError::BadRequest)
         })
     }
 }

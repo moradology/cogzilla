@@ -1,5 +1,6 @@
 use super::{StacRouteMode, stats_input};
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::query::ParsedQuery;
 use crate::stac::StacSource;
 use cogzilla_tiler::stac::statistics::StatsRoute;
@@ -13,7 +14,7 @@ pub(super) async fn handle_post_statistics<B>(
     route_mode: StacRouteMode<'_>,
     pq: ParsedQuery,
     req: Request<B>,
-) -> Result<super::Resp, EngineError>
+) -> Result<super::Resp, TilerError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,

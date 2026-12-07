@@ -769,7 +769,7 @@ async fn cooperative_owner_cancellation_allows_subscriber_takeover() {
     let (release, wait) = tokio::sync::oneshot::channel();
     let mut owner = Box::pin(cache.get_or_render("key".into(), || async {
         wait.await.unwrap();
-        Err::<(Bytes, &'static str), _>(EngineError::Work(cogzilla_tiler::WorkError::Cancelled))
+        Err::<(Bytes, &'static str), _>(TilerError::Work(cogzilla_tiler::WorkError::Cancelled))
     }));
     assert!(owner.as_mut().now_or_never().is_none());
     let mut subscriber = Box::pin(cache.get_or_render("key".into(), || async {
@@ -777,6 +777,6 @@ async fn cooperative_owner_cancellation_allows_subscriber_takeover() {
     }));
     assert!(subscriber.as_mut().now_or_never().is_none());
     release.send(()).unwrap();
-    assert!(matches!(owner.await, Err(EngineError::Work(cogzilla_tiler::WorkError::Cancelled))));
+    assert!(matches!(owner.await, Err(TilerError::Work(cogzilla_tiler::WorkError::Cancelled))));
     assert_eq!(subscriber.await.unwrap().bytes, "replacement");
 }

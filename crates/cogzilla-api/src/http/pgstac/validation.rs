@@ -4,7 +4,7 @@ use cogzilla_pgstac::{Lookup, SampleGrid, SearchLimits};
 use crate::pgstac_http::query_params::{own_error, parse_point_coords, query_value};
 use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
 use cogzilla_tiler::pgstac_ops::{AssetSpec, PartSize, PixelSelectionParamError, coords_in_degrees, parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs, resolve_part_bboxes, validate_renderer_assets, wants_planes_mosaic};
-use crate::engine::EngineError;
+use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::pgstac::{MAX_ASSETS_PER_ITEM, MAX_ASSETS_PER_SCENE, detail, engine_error, invalid_param, param_error};
 use crate::http::query::{ParsedQuery, QueryDialect, RescaleSpec, StrictRenderScope, strict_render_error};
@@ -310,8 +310,8 @@ pub(super) fn resolve_pg_part_bboxes(
         drawn_epsg,
         drawn_crs,
         has_mask,
-        |b, c| crate::http::geo::bbox_to_wgs84(b, Some(c)).map_err(|e| EngineError::BadRequest(e.to_string())),
-        |b, c| crate::http::geo::reproject_wgs84_bounds(b, c).map_err(|e| EngineError::BadRequest(e.to_string())),
+        |b, c| crate::http::geo::bbox_to_wgs84(b, Some(c)).map_err(|e| TilerError::BadRequest(e.to_string())),
+        |b, c| crate::http::geo::reproject_wgs84_bounds(b, c).map_err(|e| TilerError::BadRequest(e.to_string())),
     )
     .map_err(|e| engine_error(&e))
 }

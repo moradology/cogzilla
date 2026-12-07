@@ -16,7 +16,8 @@ use cogzilla_tiler::vector::{
     ContourExtractSpec, DEFAULT_CONTOUR_MAX_SIZE, VectorExtractMode, VectorTileFormat,
 };
 
-use crate::engine::{RenderStyle, EngineError, TileEngine};
+use crate::engine::{RenderStyle, TileEngine};
+use cogzilla_tiler::TilerError;
 
 use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho};
 use crate::http::format::{data_band_count, widest_sample_type};
@@ -29,9 +30,9 @@ pub(super) use cogzilla_tiler::contours::{
     VectorTilePlan, build_vector_tile_plan, encode_vector_tile_bytes,
 };
 
-fn contour_spec_from_query(pq: &ParsedQuery) -> Result<ContourExtractSpec, EngineError> {
+fn contour_spec_from_query(pq: &ParsedQuery) -> Result<ContourExtractSpec, TilerError> {
     if let Some(msg) = pq.algorithm_error.as_deref() {
-        return Err(EngineError::BadRequest(msg.to_string()));
+        return Err(TilerError::BadRequest(msg.to_string()));
     }
     ContourExtractSpec::from_opts(pq.contour_increment_f64, pq.contour_minz_f64, pq.contour_maxz_f64)
 }
@@ -48,7 +49,7 @@ fn vector_resample(pq: &ParsedQuery, mode: VectorExtractMode) -> ResampleMode {
 
 fn parse_contours_request(
     pq: &ParsedQuery,
-) -> Result<(VectorExtractMode, VectorTileFormat, ContourExtractSpec), EngineError> {
+) -> Result<(VectorExtractMode, VectorTileFormat, ContourExtractSpec), TilerError> {
     Ok((
         VectorExtractMode::from_contours_route_algorithm(pq.algorithm.as_deref())?,
         resolve_contours_route_format(pq.format_param.as_deref())?,
@@ -60,7 +61,7 @@ fn resolve_contour_bbox_dims(
     engine: &TileEngine,
     primary_cog: &OpenedCog,
     pq: &ParsedQuery,
-) -> Result<([f64; 4], CrsModel, u32, u32), EngineError> {
+) -> Result<([f64; 4], CrsModel, u32, u32), TilerError> {
     let ortho = pq.ortho_options();
     let ds_wgs = cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, primary_cog, &ortho)?;
     let (dst_crs, dst_epsg) = pq.dst_crs.clone().or_else(|| pq.bounds_crs.clone()).unwrap_or((CrsModel::Geographic, 4326));
@@ -76,7 +77,7 @@ fn resolve_contour_bbox_dims(
     let (wgs_bbox, dst_bbox) = resolve_contour_wgs_and_dst_bbox(ds_wgs, resolved_raw, in_crs_pair, &dst_crs, dst_epsg)?;
     let (raw_w, raw_h) = resolve_bbox_query_dims_with_ortho(engine, primary_cog, &BboxDimsQuery { dst_crs: &dst_crs, wgs_bbox, dst_bbox, max_dim, q_w: pq.width, q_h: pq.height, ortho: &ortho });
     if pq.width.is_some_and(|x| x < 2) || pq.height.is_some_and(|y| y < 2) {
-        return Err(EngineError::BadRequest("contour grid width and height must be >= 2".into()));
+        return Err(TilerError::BadRequest("contour grid width and height must be >= 2".into()));
     }
     Ok((dst_bbox, dst_crs, raw_w.clamp(2, 4096), raw_h.clamp(2, 4096)))
 }
@@ -85,7 +86,7 @@ fn scalar_band_request_for_contours(
     pq: &ParsedQuery,
     cogs: &[Arc<OpenedCog>],
     slot_bands: Option<&[u16]>,
-) -> Result<RenderStyle, EngineError> {
+) -> Result<RenderStyle, TilerError> {
     let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
     let mut pq_scalar = pq.clone();
     pq_scalar.algorithm = None;
@@ -98,7 +99,7 @@ fn scalar_band_request_for_contours(
         RenderStyle::SingleBand { .. }
         | RenderStyle::Spectral { .. }
         | RenderStyle::ExprVm { .. } => Ok(style),
-        other => Err(EngineError::BadRequest(format!(
+        other => Err(TilerError::BadRequest(format!(
             "vector extraction requires a single elevation/class band or scalar expression (got {other:?}; pass ?bidx=1 or ?expression=)"
         ))),
     }
@@ -110,7 +111,7 @@ fn resolve_vector_tile_size(
     tms_def: &cogzilla_tiler::deps::tms::TmsDef,
     z: u8,
     scale_opt: Option<u32>,
-) -> Result<u32, EngineError> {
+) -> Result<u32, TilerError> {
     let max_ts = crate::config::Config::global().max_tilesize;
     let base_tile_size = if tms == "WebMercatorQuad" {
         256
@@ -124,13 +125,13 @@ fn resolve_vector_tile_size(
         Some(sc) if (1..=4).contains(&sc) => {
             let sz = sc.saturating_mul(base_tile_size);
             if sz > max_ts {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "scaled tile size {sz} exceeds maximum ({max_ts}) for {tms}"
                 )));
             }
             Ok(sz)
         }
-        Some(other) => Err(EngineError::BadRequest(format!(
+        Some(other) => Err(TilerError::BadRequest(format!(
             "invalid tile scale @{other}x (expected 1..=4)"
         ))),
         None => Ok(if pq.has_explicit_tile_size() {
@@ -147,11 +148,11 @@ fn plan_vector_tile_from_query(
     coord: TileCoord,
     scale_opt: Option<u32>,
     fmt: VectorTileFormat,
-) -> Result<(VectorTilePlan, CrsModel, CrsModel), EngineError> {
+) -> Result<(VectorTilePlan, CrsModel, CrsModel), TilerError> {
     let mode = VectorExtractMode::from_tile_algorithm(pq.algorithm.as_deref())?;
     let spec = contour_spec_from_query(pq)?;
     let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
-        .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
+        .ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
     let base_ts = resolve_vector_tile_size(pq, tms, tms_def, coord.z, scale_opt)?;
     let plan = build_vector_tile_plan(
         tms_def, tms, coord, base_ts, pq.algorithm.as_deref(), spec,
@@ -175,7 +176,7 @@ async fn resolve_stac_contour_cogs(
     engine: &TileEngine,
     items: &[Arc<crate::stac::StacItem>],
     pq: &ParsedQuery,
-) -> Result<StacContourCogs, EngineError> {
+) -> Result<StacContourCogs, TilerError> {
     let mut pq_stac = pq.clone();
     let expanded =
         super::stac::helpers::resolve_stac_epochs_for_render_items(engine, items.to_vec(), &mut pq_stac, super::stac::StacRouteMode::Stac, true)
@@ -185,7 +186,7 @@ async fn resolve_stac_contour_cogs(
         .into_iter()
         .map(|a| match a {
             crate::stac::StacRasterAsset::Cog(c) => Ok(c),
-            crate::stac::StacRasterAsset::Zarr(_) => Err(EngineError::BadRequest(
+            crate::stac::StacRasterAsset::Zarr(_) => Err(TilerError::BadRequest(
                 "this operation requires COG/GeoTIFF assets; found a Zarr asset".into(),
             )),
         })
@@ -215,7 +216,7 @@ async fn render_stac_scalar_grid(
     engine: &TileEngine,
     stac: &StacContourCogs,
     spec: &ScalarGridSpec<'_>,
-) -> Result<Vec<f64>, EngineError> {
+) -> Result<Vec<f64>, TilerError> {
     let ScalarGridSpec { bbox, crs, w, h, resample, ortho, label } = *spec;
     let bands = scalar_band_request_for_contours(&stac.pq, &stac.cogs, stac.slot_bands.as_deref())?;
     if stac.cogs.len() == 1
@@ -251,7 +252,7 @@ async fn render_stac_scalar_grid(
         .await?;
         let expected_len = (w as usize).saturating_mul(h as usize);
         if raw.len() != expected_len * 8 {
-            return Err(EngineError::BadRequest(format!(
+            return Err(TilerError::BadRequest(format!(
                 "unexpected {label} f64 byte length {} (expected {})",
                 raw.len(),
                 expected_len * 8
@@ -289,7 +290,7 @@ async fn render_stac_scalar_grid(
 }
 
 /// `GET /cog/contours`
-pub(super) async fn handle_cog_contours(engine: &Arc<TileEngine>, pq: &ParsedQuery) -> Result<(Bytes, &'static str), EngineError> {
+pub(super) async fn handle_cog_contours(engine: &Arc<TileEngine>, pq: &ParsedQuery) -> Result<(Bytes, &'static str), TilerError> {
     let (mode, fmt, spec) = parse_contours_request(pq)?;
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
     let (dst_bbox, dst_crs, out_w, out_h) = resolve_contour_bbox_dims(engine, &cogs[0], pq)?;
@@ -305,7 +306,7 @@ pub(super) async fn handle_stac_contours(
     engine: &Arc<TileEngine>,
     stac_source: crate::stac::StacSource,
     pq: &ParsedQuery,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let (mode, fmt, spec) = parse_contours_request(pq)?;
     let items = stac_source.load_epochs(engine).await?;
     let stac = resolve_stac_contour_cogs(engine, &items, pq).await?;
@@ -333,7 +334,7 @@ pub(super) async fn handle_cog_vector_tile(
     scale_opt: Option<u32>,
     fmt: VectorTileFormat,
     source: super::request_helpers::CogSource<'_>,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let (plan, tms_crs, dst_crs) = plan_vector_tile_from_query(pq, tms, coord, scale_opt, fmt)?;
     let cogs = source.open(engine, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let bands = scalar_band_request_for_contours(pq, &cogs, None)?;
@@ -352,7 +353,7 @@ pub(super) async fn handle_stac_vector_tile(
     coord: TileCoord,
     scale_opt: Option<u32>,
     fmt: VectorTileFormat,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let (plan, tms_crs, dst_crs) = plan_vector_tile_from_query(pq, tms, coord, scale_opt, fmt)?;
     let stac = resolve_stac_contour_cogs(engine, items, pq).await?;
     let ortho = pq.ortho_options();

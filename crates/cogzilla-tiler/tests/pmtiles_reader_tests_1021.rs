@@ -248,12 +248,12 @@ mod io_tests {
         let hole_err = fetch_passthrough_tile(&state, &opened, 1, 0, 1)
             .await
             .unwrap_err();
-        assert!(matches!(hole_err, TilerError::NoContent));
+        assert!(matches!(hole_err, TilerError::Empty));
 
         let ooz_err = fetch_passthrough_tile(&state, &opened, 6, 0, 0)
             .await
             .unwrap_err();
-        assert!(matches!(ooz_err, TilerError::NoContent));
+        assert!(matches!(ooz_err, TilerError::Empty));
 
         // Raster decode + decoded tile cache population
         let decoded = fetch_and_decode_raster(&state, &opened, 0, 0, 0, false)
@@ -590,7 +590,7 @@ mod io_tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(dir_err, TilerError::BadGateway(_) | TilerError::BadRequest(_) | TilerError::Io(_)),
+            matches!(dir_err, TilerError::Upstream(_) | TilerError::BadRequest(_) | TilerError::Io(_)),
             "expected error for truncated root directory, got {dir_err:?}"
         );
     }

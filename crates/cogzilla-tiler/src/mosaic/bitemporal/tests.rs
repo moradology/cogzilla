@@ -322,11 +322,11 @@ async fn query_catalog_windows_forwards_grid_only_for_first_and_propagates_error
     assert!(recorded[0].is_some(), "Selection::First should receive SampleGrid");
     assert!(recorded[1].is_none(), "Selection::Mean should not receive SampleGrid");
 
-    // Catalog without datetime support maps CatalogError::BadRequest -> TilerError::BadRequest.
+    // Catalog without datetime support wraps CatalogError::BadRequest as TilerError::Catalog.
     let err = query_catalog_windows(&UnsupportedDatetimeCatalog, &windows, bbox_3857, grid)
         .await
         .unwrap_err();
-    assert!(matches!(err, TilerError::BadRequest(_)));
+    assert!(matches!(err, TilerError::Catalog(_)));
 }
 
 #[tokio::test]
@@ -476,7 +476,7 @@ async fn temporal_change_retains_uint32_low_bit_and_ignores_physical_alpha() {
         make_window("2024-03", Selection::LastBandHigh)];
     let urls = [vec!["mem://t1".into()], vec!["mem://t2".into()], vec!["mem://gray1".into(), "mem://gray2".into()]];
     let comp = composite_temporal_windows_raster(&ctx, &make_default_opts("t2_b1-t1_b1;t3_b1"), &windows,
-        &urls, bbox, &CrsModel::Geographic, 1, 1, None, || TilerError::NoContent,
+        &urls, bbox, &CrsModel::Geographic, 1, 1, None, || TilerError::Empty,
         |_| ResampleMode::Nearest, |_, _| {}).await.unwrap();
     assert_eq!(comp.selected.values, [1.0, 20.0]);
 
@@ -548,7 +548,7 @@ async fn bitemporal_evaluation_peak_and_retry() {
     let run = async |ctx: &TilerContext<_>| {
         composite_temporal_windows_raster(
             ctx, &opts, &windows, &urls, bbox, &CrsModel::Geographic, 4, 4, None,
-            || TilerError::NoContent, |_| ResampleMode::Nearest, |_, _| {},
+            || TilerError::Empty, |_| ResampleMode::Nearest, |_, _| {},
         ).await
     };
     // Both f64 windows coexist with three f32 outputs during evaluation.
@@ -953,7 +953,7 @@ fn temporal_window_missing_leading_epoch_infers_output_width() {
         1,
         "where(isfinite(t1_b2), t1_b2, t2_b2); t2_b1",
         None,
-        || TilerError::NoContent,
+        || TilerError::Empty,
     )
     .unwrap();
     assert_eq!(sel.values, vec![40.0, 30.0]);
@@ -963,7 +963,7 @@ fn temporal_window_missing_leading_epoch_infers_output_width() {
             1,
             "where(isfinite(t1_b3), t1_b3, t2_b1)",
             None,
-            || TilerError::NoContent,
+            || TilerError::Empty,
         ),
         Err(TilerError::BadRequest(_))
     ));
@@ -999,7 +999,7 @@ fn temporal_window_missing_leading_epoch_infers_output_width() {
             None,
             EpochFootprintMode::Intersection,
         ),
-        Err(TilerError::NoContent)
+        Err(TilerError::Empty)
     ));
 }
 

@@ -366,7 +366,7 @@ async fn mosaic_point_assets_obeys_tolerate_asset_failure_and_distinguishes_out_
         .await
         .expect_err("strict point_assets must surface unreadable overlapping asset error");
     assert!(
-        matches!(strict_err, TilerError::BadGateway(_) | TilerError::Io(_)),
+        matches!(strict_err, TilerError::Upstream(_) | TilerError::Io(_)),
         "expected asset fetch error, got {strict_err:?}"
     );
 
@@ -468,7 +468,7 @@ async fn mosaic_point_assets_obeys_tolerate_asset_failure_and_distinguishes_out_
             .await
             .expect_err("failing + out-of-footprint must return asset error, not Ok");
         assert!(
-            matches!(err, TilerError::BadGateway(_) | TilerError::Io(_)),
+            matches!(err, TilerError::Upstream(_) | TilerError::Io(_)),
             "{label}: expected remembered asset error instead of NoContent, got {err:?}"
         );
     }
@@ -492,7 +492,7 @@ async fn mosaic_point_assets_obeys_tolerate_asset_failure_and_distinguishes_out_
         .await
         .expect_err("pure out-of-footprint must return NoContent");
     assert!(
-        matches!(only_oof_err, TilerError::NoContent),
+        matches!(only_oof_err, TilerError::Empty),
         "expected NoContent, got {only_oof_err:?}"
     );
 
@@ -515,7 +515,7 @@ async fn mosaic_point_assets_obeys_tolerate_asset_failure_and_distinguishes_out_
                 match res {
                     Ok(_) => assert!(uri.ends_with("good.tif"), "{uri} {method:?} tolerate={tolerate}"),
                     Err(e) => assert!(
-                        uri.ends_with("missing.tif") && matches!(e, TilerError::BadGateway(_)),
+                        uri.ends_with("missing.tif") && matches!(e, TilerError::Upstream(_)),
                         "{uri} {method:?} tolerate={tolerate}: {e:?}"
                     ),
                 }

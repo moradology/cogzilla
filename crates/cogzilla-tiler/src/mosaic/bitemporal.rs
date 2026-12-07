@@ -447,7 +447,7 @@ pub(crate) fn eval_temporal_window_point(
     mode: EpochFootprintMode,
 ) -> Result<TemporalPointEval, TilerError> {
     let Some(first_bands) = per_win_vals.iter().flatten().next().map(Vec::len) else {
-        return Err(TilerError::NoContent);
+        return Err(TilerError::Empty);
     };
     let fallback_nb = first_bands.max(1);
     let mut window_bands = Vec::with_capacity(per_win_vals.len());
@@ -476,7 +476,7 @@ pub(crate) fn eval_temporal_window_point(
         band_names.push(format!("b{}", p + 1));
     }
     if out_vals.iter().all(Value::is_null) && mode == EpochFootprintMode::Intersection {
-        return Err(TilerError::NoContent);
+        return Err(TilerError::Empty);
     }
     Ok((out_vals, band_names, orig_parts))
 }

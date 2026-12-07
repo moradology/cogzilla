@@ -6,7 +6,7 @@ use crate::pgstac_http::query_params::error_parameter;
 use cogzilla_tiler::deps::proj::{CrsModel, TileCoord, tile_bounds_3857};
 use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
 use cogzilla_tiler::pgstac_ops::{MAX_BANDS_PER_ITEM, MAX_PART_SIDE, grid_extent_wgs84_mercator, point_expression, resolve_item_bbox_placed};
-use crate::engine::EngineError;
+use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::parsing::{parse_y_scale_ext, percent_decode};
 use crate::http::pgstac::{Ctx, db_error, detail, engine_error, json_resp, param_error, placed, placed_as, source_identity};
@@ -135,8 +135,8 @@ pub(in crate::http) fn item_drawn_placed(resp: Resp, sub: &[&str], drawn: Option
     }
 }
 
-pub(in crate::http) fn check_item_band_math_names(expression: &str) -> Result<(), EngineError> {
-    Program::parse(expression, MAX_BANDS_PER_ITEM).map(|_| ()).map_err(EngineError::BadRequest)
+pub(in crate::http) fn check_item_band_math_names(expression: &str) -> Result<(), TilerError> {
+    Program::parse(expression, MAX_BANDS_PER_ITEM).map(|_| ()).map_err(TilerError::BadRequest)
 }
 
 pub(in crate::http) fn item_fixup(
@@ -153,7 +153,7 @@ pub(in crate::http) fn item_fixup(
     fixup_item_json_doc(sub, ext_tuple, pairs, &mut doc, point_asset_math, point_expression)
         .map_err(|err| {
             let msg = match err {
-                EngineError::BadRequest(msg) => msg,
+                TilerError::BadRequest(msg) => msg,
                 other => other.to_string(),
             };
             detail(StatusCode::BAD_REQUEST, msg)
@@ -197,7 +197,7 @@ pub(in crate::http) async fn item_route(
         item.assets.retain(|name, _| doc["assets"][name]["href"].as_str().is_some_and(|h| h.contains("://") || h.starts_with('/')));
     }
     if let Err(e) = cogzilla_tiler::stac::validate_stac_item_hrefs(&item, self_href) {
-        return Done(engine_error(&EngineError::from(e)));
+        return Done(engine_error(&e));
     }
     let (item, get) = (Arc::new(item), *method == Method::GET);
 

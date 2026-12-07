@@ -266,7 +266,7 @@ async fn pmtiles_open_and_tile_read_over_memory_byte_store() {
         1,
     )
     .await;
-    assert!(matches!(missing, Err(TilerError::NoContent)));
+    assert!(matches!(missing, Err(TilerError::Empty)));
 
     assert!(store_a.requests() > 0);
     assert!(store_a.bytes_read() > 0);
@@ -948,7 +948,7 @@ async fn sample_pmtiles_point_rgb_rgba_terrain_and_mvt() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(hole_err, TilerError::NoContent));
+    assert!(matches!(hole_err, TilerError::Empty));
 
     // 2. 4-channel RGBA PNG at 0/0/0: left half opaque [10, 20, 30, 255], right half transparent [10, 20, 30, 0].
     let mut rgba_px = Vec::with_capacity(4 * 4 * 4);

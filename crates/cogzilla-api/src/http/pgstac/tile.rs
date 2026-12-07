@@ -5,7 +5,8 @@ use cogzilla_pgstac::PgStac;
 use cogzilla_tiler::deps::proj::{TileCoord, tile_bounds_3857};
 use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::pgstac_ops::{CrsMosaicParams, MosaicColormap, PartSize, WebMercatorTileParams, render_crs_bbox_mosaic, render_web_mercator_mosaic_tile};
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::array_type::ArrayRule;
 use crate::http::band_request::to_style_inputs;
@@ -58,7 +59,7 @@ pub(super) struct PgTileReq<'a> {
     pub(super) ext: &'a str,
 }
 
-fn tile_output_dtype(source: MosaicSource<'_>, pq: &ParsedQuery, ext: &str) -> Result<Option<SampleType>, EngineError> {
+fn tile_output_dtype(source: MosaicSource<'_>, pq: &ParsedQuery, ext: &str) -> Result<Option<SampleType>, TilerError> {
     use crate::http::mosaic_render::{registered_output_dtype, resolve_output_dtype};
     let default = registered_output_dtype(source.record().metadata.pointer("/cogzilla/output_dtype"))?;
     resolve_output_dtype(pq, Some(ext), default)
@@ -126,10 +127,10 @@ async fn cached_first_tile<F, Fut>(
     engine: &TileEngine,
     key: String,
     render: F,
-) -> Result<CachedTile, EngineError>
+) -> Result<CachedTile, TilerError>
 where
     F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
+    Fut: Future<Output = Result<(Bytes, &'static str), TilerError>>,
 {
     engine.sync_tile_cache_epoch();
     let validate: &SourceValidator<'_> = &|sources| Box::pin(async move {

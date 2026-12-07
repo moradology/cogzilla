@@ -299,7 +299,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             let raw = tiler.render_mosaic_scenes_serial(p.scenes, &treq).await?;
             let pixels = dim * dim;
             if raw.len() != pixels * size_of::<f32>() {
-                return Err(TilerError::BadGateway("unexpected grayscale mosaic byte length".into()));
+                return Err(TilerError::Upstream("unexpected grayscale mosaic byte length".into()));
             }
             Paint::rgba_for(&treq.bands, &Selected { bands: 1, values: f32s(&raw) }, pixels)
                 .ok_or_else(|| TilerError::BadRequest("not a band of values".into()))?

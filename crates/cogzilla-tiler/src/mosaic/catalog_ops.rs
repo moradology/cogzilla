@@ -511,7 +511,7 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
         (!hrefs.is_empty()).then_some((scene, hrefs))
     });
     let mut assets_out = Vec::new();
-    let mut open_result = Err(TilerError::NoContent);
+    let mut open_result = Err(TilerError::Empty);
     let default_ortho = OrthoOptions::default();
 
     'scene: for (scene_meta, scene_hrefs) in scenes.take(16) {
@@ -583,7 +583,7 @@ pub async fn query_mosaic_point_native<S: CogBlockStore>(
     }
     if assets_out.is_empty() {
         open_result?;
-        return Err(TilerError::NoContent);
+        return Err(TilerError::Empty);
     }
     Ok(json!({ "coordinates": [x, y], "assets": assets_out }))
 }
@@ -781,7 +781,7 @@ pub fn empty_mosaic_tile_error(
             mb[0], mb[1], mb[2], mb[3]
         ));
     }
-    TilerError::NoContent
+    TilerError::Empty
 }
 
 /// Build `/mosaic*/bounds` JSON response: the bounds and the CRS they are in, which is WGS84

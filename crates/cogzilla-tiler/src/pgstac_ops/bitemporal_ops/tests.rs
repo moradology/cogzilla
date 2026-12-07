@@ -274,7 +274,7 @@ async fn composite_windows_raster_validation_and_empty_errors() {
     )
     .await
     .expect_err("empty windows must return NoContent");
-    assert!(matches!(err, TilerError::NoContent));
+    assert!(matches!(err, TilerError::Empty));
 
     // Out-of-range bidx -> BadRequest
     let err = composite_windows_raster(
@@ -558,7 +558,7 @@ async fn composite_windows_point_evaluates_epochs_modes_and_errors() {
     )
     .await
     .expect_err("NaN lon must return NoContent");
-    assert!(matches!(err, TilerError::NoContent));
+    assert!(matches!(err, TilerError::Empty));
 
     // Point outside COG bounds -> NoContent
     let err = composite_windows_point(
@@ -578,7 +578,7 @@ async fn composite_windows_point_evaluates_epochs_modes_and_errors() {
     )
     .await
     .expect_err("out-of-bounds point must return NoContent");
-    assert!(matches!(err, TilerError::NoContent));
+    assert!(matches!(err, TilerError::Empty));
 
     // Point inside COG bounds evaluates Mean on t1 (15.0) and First on t2 (45.0)
     let (vals, names, descs, used) = composite_windows_point(
@@ -630,7 +630,7 @@ async fn composite_windows_point_evaluates_epochs_modes_and_errors() {
     )
     .await
     .expect_err("Intersection with all-null result must return NoContent");
-    assert!(matches!(err_inter, TilerError::NoContent));
+    assert!(matches!(err_inter, TilerError::Empty));
 
     let (vals_union, _, _, _) = composite_windows_point(
         &tiler,

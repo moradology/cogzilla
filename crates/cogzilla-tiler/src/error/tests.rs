@@ -3,17 +3,16 @@ use super::*;
 #[test]
 fn tiler_error_kind_classifies_every_variant() {
     assert_eq!(TilerError::BadRequest("bad".into()).kind(), ErrorKind::InvalidInput);
-    assert_eq!(TilerError::PayloadTooLarge("big".into()).kind(), ErrorKind::LimitExceeded);
+    assert_eq!(TilerError::LimitExceeded("big".into()).kind(), ErrorKind::LimitExceeded);
     assert_eq!(TilerError::RequestTimeout("slow".into()).kind(), ErrorKind::Timeout);
     assert_eq!(TilerError::NotFound("missing".into()).kind(), ErrorKind::NotFound);
     assert_eq!(TilerError::NotImplemented("todo".into()).kind(), ErrorKind::Unsupported);
-    assert_eq!(TilerError::MethodNotAllowed("GET").kind(), ErrorKind::Unsupported);
-    assert_eq!(TilerError::BadGateway("502".into()).kind(), ErrorKind::Upstream);
-    assert_eq!(TilerError::NoContent.kind(), ErrorKind::OutOfBounds);
+    assert_eq!(TilerError::Upstream("502".into()).kind(), ErrorKind::Upstream);
+    assert_eq!(TilerError::Empty.kind(), ErrorKind::OutOfBounds);
 
     // Shared wrapper
     assert_eq!(
-        TilerError::Shared(Arc::new(TilerError::PayloadTooLarge("cap".into()))).kind(),
+        TilerError::Shared(Arc::new(TilerError::LimitExceeded("cap".into()))).kind(),
         ErrorKind::LimitExceeded
     );
 

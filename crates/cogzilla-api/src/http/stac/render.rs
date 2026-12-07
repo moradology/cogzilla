@@ -6,7 +6,8 @@ use crate::http::stac::helpers::{build_resolved_style_for_assets, check_epochs_i
 use crate::stac::StacRasterAsset;
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::ResampleMode;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::band_request::{BboxDimsQuery, aspect_preserving_dims};
 use crate::http::format::{default_band_count, widest_sample_type};
 use crate::http::geo::{bbox_to_wgs84, normalize_render_bbox, reproject_wgs84_bounds};
@@ -35,7 +36,7 @@ pub(super) struct StacRenderCtx<'a> {
 
 async fn prepare_render_style(
     engine: &TileEngine, pq: &mut ParsedQuery, assets: &[StacRasterAsset], slot_bands: Option<&[u16]>, ext: &str, auto_fmt: bool,
-) -> Result<PreparedRenderStyle, EngineError> {
+) -> Result<PreparedRenderStyle, TilerError> {
     let db = default_band_count(assets);
     let (raw_fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
     let st = widest_sample_type(assets);
@@ -85,7 +86,7 @@ async fn render_and_finalize(
     style: &PreparedRenderStyle,
     pq: &ParsedQuery,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let data = if !target.native_preview && target.mask.is_none() {
         let geobox = GeoBox::from_bbox(target.render_bbox, target.dst_crs.clone(), target.out_w, target.out_h)?;
         let plan = style.to_render_plan(pq, target.resample, pq.nodata, target.ortho.clone());
@@ -137,7 +138,7 @@ async fn render_and_finalize(
 pub(super) async fn handle_map(
     engine: &TileEngine, stac_source: &StacSource, route_mode: StacRouteMode<'_>, mut pq: ParsedQuery,
     stac_has_typed_retype: bool, geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let ortho = pq.ortho_options();
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
     let (dst_crs, dst_epsg) = pq.dst_crs.clone().or_else(|| pq.bounds_crs.clone()).unwrap_or((cogzilla_tiler::deps::proj::CrsModel::Geographic, 4326));
@@ -167,7 +168,7 @@ pub(super) async fn handle_preview(
     ctx: &StacRenderCtx<'_>, mut pq: ParsedQuery,
     explicit_dims: Option<(u32, u32)>, ext_opt: Option<&str>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let StacRenderCtx { engine, stac_source, route_mode, stac_has_typed_retype } = *ctx;
     let (ortho, auto_fmt) = (pq.ortho_options(), explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none());
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
@@ -196,9 +197,9 @@ pub(super) async fn handle_bbox(
     ctx: &StacRenderCtx<'_>, mut pq: ParsedQuery,
     bbox_seg: &str, dims_ext_opt: Option<&str>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let StacRenderCtx { engine, stac_source, route_mode, stac_has_typed_retype } = *ctx;
-    let Some((raw_bbox, bbox_ext)) = parse_bbox4(bbox_seg) else { return Err(EngineError::BadRequest("invalid bbox".into())); };
+    let Some((raw_bbox, bbox_ext)) = parse_bbox4(bbox_seg) else { return Err(TilerError::BadRequest("invalid bbox".into())); };
     let (ortho, bbox, (explicit_dims, ext_opt)) = (pq.ortho_options(), resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?, parse_dims_and_ext(dims_ext_opt, bbox_ext)?);
     let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
@@ -221,7 +222,7 @@ pub(super) async fn handle_feature<B>(
     ctx: &StacRenderCtx<'_>, mut pq: ParsedQuery,
     dims_ext_opt: Option<&str>, feat_ext_opt: Option<&str>, req: Request<B>,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-) -> Result<(Bytes, &'static str), EngineError>
+) -> Result<(Bytes, &'static str), TilerError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,

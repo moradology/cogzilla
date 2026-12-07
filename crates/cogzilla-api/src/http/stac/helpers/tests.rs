@@ -194,7 +194,7 @@ async fn open_stac_tile_plan_for_render_errors_when_multi_epoch_plan_missing() {
     let err = open_stac_tile_plan_for_render(&engine, plan, &mut pq, StacRouteMode::Stac, false)
         .await
         .expect_err("missing multi-epoch plan should error");
-    assert!(matches!(err, EngineError::BadRequest(ref s) if s.contains("multi-epoch plan missing")));
+    assert!(matches!(err, TilerError::BadRequest(ref s) if s.contains("multi-epoch plan missing")));
 }
 
 #[tokio::test]
@@ -474,5 +474,5 @@ fn resolve_bbox_dst_crs_and_parse_dims_and_ext_work() {
     assert_eq!(parse_dims_and_ext(Some("256x128.png"), Some("jpg")).unwrap(), (Some((256, 128)), Some("png")));
     assert_eq!(parse_dims_and_ext(Some("512x512"), Some("jpg")).unwrap(), (Some((512, 512)), None));
     assert_eq!(parse_dims_and_ext(None, Some("webp")).unwrap(), (None, Some("webp")));
-    assert!(matches!(parse_dims_and_ext(Some("badxdims"), None), Err(EngineError::BadRequest(_))));
+    assert!(matches!(parse_dims_and_ext(Some("badxdims"), None), Err(TilerError::BadRequest(_))));
 }

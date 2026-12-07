@@ -69,7 +69,7 @@ async fn dispatch_geojson_stats_single_feature_and_invalid_json() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, EngineError::BadRequest(msg) if msg.contains("invalid GeoJSON")));
+    assert!(matches!(err, TilerError::BadRequest(msg) if msg.contains("invalid GeoJSON")));
 
     let body = serde_json::to_vec(&unit_square_feature("f1")).unwrap();
     let resp = dispatch_geojson_stats(
@@ -141,11 +141,11 @@ async fn dispatch_geojson_stats_feature_collection_ndjson_and_error_propagation(
         true,
         false,
         false,
-        Arc::new(|_, _| async { Err(EngineError::BadRequest("boom".into())) }),
+        Arc::new(|_, _| async { Err(TilerError::BadRequest("boom".into())) }),
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, EngineError::BadRequest(msg) if msg.contains("boom")));
+    assert!(matches!(err, TilerError::BadRequest(msg) if msg.contains("boom")));
 }
 
 #[test]

@@ -8,7 +8,8 @@ use cogzilla_tiler::deps::proj::TileCoord;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::plan::tile::{self as core_tile, ResolvedTileRequest};
 use cogzilla_tiler::statistics::options as core_stats_opts;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::band_request::{build_render_style, to_style_inputs};
 use crate::http::parsing::parse_ext_format;
@@ -46,9 +47,9 @@ pub(super) fn method_not_allowed_resp(allow: &'static str) -> Resp {
     method_not_allowed_opt(Some(allow))
 }
 
-pub(super) fn lookup_tms_or_404(tms: &str) -> Result<&'static cogzilla_tiler::deps::tms::TmsDef, EngineError> {
+pub(super) fn lookup_tms_or_404(tms: &str) -> Result<&'static cogzilla_tiler::deps::tms::TmsDef, TilerError> {
     cogzilla_tiler::deps::tms::lookup_tms(tms)
-        .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))
+        .ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))
 }
 
 pub(super) fn ogc_tilesets_list_resp(
@@ -147,7 +148,7 @@ pub(super) async fn build_resolved_style_for_output(
     pq: &mut ParsedQuery,
     cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>],
     spec: &OutputStyleSpec<'_>,
-) -> Result<RenderStyle, EngineError> {
+) -> Result<RenderStyle, TilerError> {
     let _ = crate::stats::auto_rescale::resolve_cog_rescale(
         engine, pq, cogs, spec.slot_bands, spec.default_bands, spec.sample_type,
     )
@@ -172,7 +173,7 @@ pub(super) async fn build_resolved_tile_request_for_tms(
     params: &TileRequestParams<'_>,
     tms_id: &str,
     typed_arrays: bool,
-) -> Result<(ResolvedTileRequest, &'static str, Option<String>), EngineError> {
+) -> Result<(ResolvedTileRequest, &'static str, Option<String>), TilerError> {
     let eff_ext = params.ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
     let (_format, _content_type) = parse_ext_format(eff_ext, pq.webp_quality, pq.jpeg_quality)?;
     let source_cog = cogs.first().map(Arc::as_ref);
@@ -318,7 +319,7 @@ pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLi
     _assets: &[A],
     style: RenderStyle,
     spec: &PreparedStyleSpec<'_>,
-) -> Result<PreparedRenderStyle, EngineError> {
+) -> Result<PreparedRenderStyle, TilerError> {
     let fmt = if spec.auto_fmt {
         OutputFormat::RawRgba
     } else {
@@ -352,7 +353,7 @@ pub(super) fn build_style_for_output(
     sample_type: cogzilla_tiler::deps::raster::SampleType,
     fmt: OutputFormat,
     ct: &str,
-) -> Result<RenderStyle, EngineError> {
+) -> Result<RenderStyle, TilerError> {
     let style = build_render_style(pq, default_bands, sample_type)?;
     let style = maybe_upgrade_multiband_default(style, fmt, ct, pq, default_bands);
     Ok(keep_algorithm_bands(style, fmt, ct, pq, default_bands))
@@ -364,7 +365,7 @@ pub(super) fn build_tile_request(
     params: &TileRequestParams<'_>,
     is_crs84: bool,
     source_cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
-) -> Result<(ResolvedTileRequest, &'static str), EngineError> {
+) -> Result<(ResolvedTileRequest, &'static str), TilerError> {
     let tms_id = if is_crs84 {
         "WorldCRS84Quad"
     } else {
@@ -398,7 +399,7 @@ pub(super) fn build_tile_request_for_tms(
     tms_id: &str,
     source_cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
     typed_arrays: bool,
-) -> Result<(ResolvedTileRequest, &'static str), EngineError> {
+) -> Result<(ResolvedTileRequest, &'static str), TilerError> {
     let view = tile_inputs(pq);
     let (treq, ct) = core_tile::build_tile_request_for_tms(
         engine.map(|e| e.tiler.as_ref()),
@@ -414,7 +415,7 @@ pub(super) fn build_tile_request_for_tms(
     )?;
     let max_ts = crate::config::Config::global().max_tilesize;
     if treq.tile_size > max_ts {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "tile size {} exceeds maximum {max_ts}",
             treq.tile_size
         )));
@@ -456,7 +457,7 @@ pub(super) fn compile_stats_parts(
     pq: &ParsedQuery,
     parts: Vec<(String, String)>,
     read: Option<cogzilla_tiler::deps::raster::SampleType>,
-) -> Result<core_stats_opts::CompiledStatsParts, EngineError> {
+) -> Result<core_stats_opts::CompiledStatsParts, TilerError> {
     let inputs = stats_inputs(pq);
     core_stats_opts::compile_stats_parts(&inputs, parts, read)
 }
@@ -464,7 +465,7 @@ pub(super) fn compile_stats_parts(
 pub(super) fn build_stats_options(
     pq: &ParsedQuery,
     allow_expr: bool,
-) -> Result<StatsOptions, EngineError> {
+) -> Result<StatsOptions, TilerError> {
     build_stats_options_with_bands(pq, allow_expr, 0, None)
 }
 
@@ -473,7 +474,7 @@ pub(super) fn build_stats_options_with_bands(
     allow_expr: bool,
     default_bands: u16,
     read: Option<cogzilla_tiler::deps::raster::SampleType>,
-) -> Result<StatsOptions, EngineError> {
+) -> Result<StatsOptions, TilerError> {
     let inputs = stats_inputs(pq);
     core_stats_opts::build_stats_options_with_bands(&inputs, allow_expr, default_bands, read)
 }

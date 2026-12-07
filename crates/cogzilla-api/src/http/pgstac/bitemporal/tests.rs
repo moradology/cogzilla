@@ -80,11 +80,11 @@ fn build_window_scenes_preserves_selections_caps_items_and_handles_strict_and_fo
     // Strict mode fails with BadRequest when an item lacks the requested asset.
     let err_strict = build_window_scenes(&plans, &[w1, w2], &assets, 5, true).unwrap_err();
     assert!(
-        matches!(err_strict, EngineError::BadRequest(ref msg) if msg.contains("missing requested asset")),
+        matches!(err_strict, TilerError::BadRequest(ref msg) if msg.contains("missing requested asset")),
         "expected BadRequest for missing asset, got {err_strict:?}"
     );
 
-    // Remote self_href with local file:// asset href triggers Forbidden -> EngineError::Io(Forbidden).
+    // Remote self_href with local file:// asset href triggers Forbidden -> TilerError::Io(Forbidden).
     let forbidden_item = Arc::new(vec![make_item(
         "bad",
         &[("red", "file:///etc/passwd")],
@@ -95,7 +95,7 @@ fn build_window_scenes_preserves_selections_caps_items_and_handles_strict_and_fo
     assert!(
         matches!(
             err_forbidden,
-            EngineError::Io(cogzilla_tiler::deps::io::IoError::Forbidden(_))
+            TilerError::Io(cogzilla_tiler::deps::io::IoError::Forbidden(_))
         ),
         "expected IoError::Forbidden, got {err_forbidden:?}"
     );

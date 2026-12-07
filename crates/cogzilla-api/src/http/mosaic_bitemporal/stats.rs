@@ -1,7 +1,8 @@
 //! Thin zonal and global statistics HTTP handler for multi-window temporal mosaics.
 
 use cogzilla_tiler::deps::catalog::catalog::SceneCatalog;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
 use crate::http::mosaic_bitemporal::{parse_window_specs, temporal_raster_opts};
@@ -18,7 +19,7 @@ use crate::http::ogc::build_stats_options;
 
 pub(super) async fn handle_temporal_mosaic_statistics<B>(
     engine: &Arc<TileEngine>, method: &Method, pq: ParsedQuery, catalog: Arc<dyn SceneCatalog>, req: hyper::Request<B>,
-) -> Result<Resp, EngineError>
+) -> Result<Resp, TilerError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
@@ -46,7 +47,7 @@ where
     };
 
     if pq.zones_url.is_none() && (*method == Method::GET || body_bytes.is_empty()) {
-        let wgs_bbox = cat_bounds.ok_or_else(|| EngineError::BadRequest("GET /statistics on temporal catalog requires catalog bounds or POST GeoJSON geometry".into()))?;
+        let wgs_bbox = cat_bounds.ok_or_else(|| TilerError::BadRequest("GET /statistics on temporal catalog requires catalog bounds or POST GeoJSON geometry".into()))?;
         let (val, used, failed) = compute_temporal_global_stats_native(
             &engine.tiler, catalog.as_ref(), &windows, &temporal_raster_opts(&pq)?, wgs_bbox,
             pq.max_size, pq.width, pq.height, &stats_opts,

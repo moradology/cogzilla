@@ -2,7 +2,8 @@
 
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::OutputFormat;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options};
 use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, to_style_inputs};
 use crate::http::format::{render_output_format, wrap_geotiff_fmt_with_nodata};
@@ -29,7 +30,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     target: &MosaicCompositeTarget<'_>,
     pq: &ParsedQuery,
     output_dtype: Option<cogzilla_tiler::deps::raster::SampleType>,
-) -> Result<(Bytes, Vec<String>, Vec<String>), EngineError> {
+) -> Result<(Bytes, Vec<String>, Vec<String>), TilerError> {
     let MosaicCompositeTarget { bbox, dst_crs, out_w, out_h, poly_mask, fmt, ct, epsg } = *target;
     let eff_pq = prepare_mosaic_pq(pq)?;
     let (pq, cf) = (&eff_pq, eff_pq.parse_color_formula()?);
@@ -81,7 +82,7 @@ pub(super) async fn compute_mosaic_empty_polygon_stats(
     mask: &PolygonMask,
     pq: &ParsedQuery,
     stats_opts: &crate::stats::StatsOptions,
-) -> Result<(serde_json::Value, Vec<String>), EngineError> {
+) -> Result<(serde_json::Value, Vec<String>), TilerError> {
     let (eff_pq, orig_expr_raw) = (prepare_mosaic_pq(pq)?, pq.expr_raw.as_deref());
     let pq = &eff_pq;
     let opts = MosaicStatsOpts {
@@ -100,7 +101,7 @@ pub(super) async fn compute_mosaic_empty_polygon_stats(
 pub(super) async fn compute_mosaic_scenes_statistics_with_fold(
     engine: &TileEngine, scenes: &[Vec<String>], wgs_bbox: [f64; 4], poly_mask: Option<&PolygonMask>,
     pq: &ParsedQuery, stats_opts: &crate::stats::StatsOptions,
-) -> Result<(serde_json::Value, Vec<String>, Vec<String>), EngineError> {
+) -> Result<(serde_json::Value, Vec<String>, Vec<String>), TilerError> {
     let (eff_pq, orig_expr_raw) = (prepare_mosaic_pq(pq)?, pq.expr_raw.as_deref());
     let pq = &eff_pq;
     let opts = MosaicStatsOpts {

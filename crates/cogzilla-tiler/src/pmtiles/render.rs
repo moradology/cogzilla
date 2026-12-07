@@ -89,7 +89,7 @@ fn require_center_tile<T>(
         Some(tile) => Ok(tile),
         None => {
             pmtiles.metrics.tile_holes.fetch_add(1, Ordering::Relaxed);
-            Err(TilerError::NoContent)
+            Err(TilerError::Empty)
         }
     }
 }
@@ -448,7 +448,7 @@ where
     )?;
     let n_channels = center_tile.bands.len();
     if n_channels == 0 {
-        return Err(TilerError::BadGateway(
+        return Err(TilerError::Upstream(
             "decoded raster tile has 0 bands".into(),
         ));
     }

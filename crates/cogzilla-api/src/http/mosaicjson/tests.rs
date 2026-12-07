@@ -82,7 +82,7 @@ async fn mosaic_endpoint_resolve_and_source_id_paths() {
     // MosaicJson without url: resolve fails with BadRequest, resolve_optional returns Ok(None).
     let mj_missing = MosaicEndpoint::MosaicJson { url: None };
     let err = mj_missing.resolve_with_source_id(&engine).await.err().unwrap();
-    assert!(matches!(err, EngineError::BadRequest(ref msg) if msg.contains("missing ?url=")));
+    assert!(matches!(err, TilerError::BadRequest(ref msg) if msg.contains("missing ?url=")));
     assert!(mj_missing.resolve_optional(&engine).await.unwrap().is_none());
 
     // MosaicJson with local file: resolves with deterministic #mj=<16-hex> source id.
@@ -97,11 +97,11 @@ async fn mosaic_endpoint_resolve_and_source_id_paths() {
     let unknown = MosaicEndpoint::NamedCatalog { name: "nope".into() };
     assert!(matches!(
         unknown.resolve_with_source_id(&engine).await.err(),
-        Some(EngineError::NotFound(_))
+        Some(TilerError::NotFound(_))
     ));
     assert!(matches!(
         unknown.resolve_optional(&engine).await.err(),
-        Some(EngineError::NotFound(_))
+        Some(TilerError::NotFound(_))
     ));
 
     let known = MosaicEndpoint::NamedCatalog { name: "demo".into() };

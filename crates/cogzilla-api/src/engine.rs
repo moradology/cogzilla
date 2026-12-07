@@ -20,13 +20,11 @@ pub use cogzilla_tiler::{RenderStyle, asset_fetch_error, tolerate_asset_failure}
 
 use cogzilla_tiler::deps::catalog::catalog::{MosaicJsonCatalog, SceneCatalog};
 use crate::tile_cache::TileCache;
+use cogzilla_tiler::TilerError;
 
 /// The most scenes of a mosaic that are read at once.
 pub const MOSAIC_SCENES_AHEAD: usize = cogzilla_tiler::MOSAIC_SCENES_AHEAD;
 
-
-/// Unified server error type (alias of [`cogzilla_tiler::TilerError`]).
-pub type EngineError = cogzilla_tiler::TilerError;
 
 /// Shared startup configuration for `cogzilla-server` and `cogzilla-lambda`.
 #[derive(Debug, Clone)]
@@ -310,14 +308,6 @@ fn parse_json_catalog_bytes(
         ))
     })?;
     cogzilla_tiler::deps::catalog::load_catalog_json_str_for_uri(raw, uri)
-}
-
-fn catalog_err_to_engine(err: cogzilla_tiler::deps::catalog::CatalogError) -> EngineError {
-    match err {
-        cogzilla_tiler::deps::catalog::CatalogError::Io(io) => EngineError::Io(io),
-        cogzilla_tiler::deps::catalog::CatalogError::NotFound(m) => EngineError::NotFound(m),
-        other => EngineError::BadRequest(other.to_string()),
-    }
 }
 
 /// Freshness validator stored alongside a cached [`MosaicJsonCatalog`].
@@ -1140,14 +1130,14 @@ impl TileEngine {
     pub async fn resolve_catalog(
         &self,
         name: &str,
-    ) -> Result<Option<Arc<dyn SceneCatalog>>, EngineError> {
+    ) -> Result<Option<Arc<dyn SceneCatalog>>, TilerError> {
         Ok(self.resolve_catalog_with_dtype(name).await?.map(|(catalog, _)| catalog))
     }
 
     pub(crate) async fn resolve_catalog_with_dtype(
         &self,
         name: &str,
-    ) -> Result<Option<(Arc<dyn SceneCatalog>, Option<cogzilla_tiler::deps::raster::SampleType>)>, EngineError> {
+    ) -> Result<Option<(Arc<dyn SceneCatalog>, Option<cogzilla_tiler::deps::raster::SampleType>)>, TilerError> {
         let entry = self
             .catalogs
             .get(name)
@@ -1184,7 +1174,7 @@ impl TileEngine {
         uri: &str,
         cached: &Arc<tokio::sync::RwLock<JsonCatalogCacheEntry>>,
         expected_generation: u64,
-    ) -> Result<Arc<dyn SceneCatalog>, EngineError> {
+    ) -> Result<Arc<dyn SceneCatalog>, TilerError> {
         let is_entry_fresh = |entry: &JsonCatalogCacheEntry, cur_epoch: u64| -> bool {
             if entry.cache_epoch != cur_epoch {
                 return false;
@@ -1242,7 +1232,7 @@ impl TileEngine {
                 Ok(Arc::clone(&guard.catalog))
             }
             cogzilla_tiler::deps::io::ConditionalBytes::Modified { bytes, validator } => {
-                let new_cat = parse_json_catalog_bytes(&bytes, uri).map_err(catalog_err_to_engine)?;
+                let new_cat = parse_json_catalog_bytes(&bytes, uri)?;
                 *guard = JsonCatalogCacheEntry::new(Arc::clone(&new_cat), pre_stamp, validator, cur_epoch);
                 self.publish_refreshed_catalog(name, expected_generation, &new_cat);
                 Ok(new_cat)
@@ -1290,7 +1280,7 @@ impl TileEngine {
         &self,
         name: impl Into<String>,
         paths: &[P],
-    ) -> Result<Vec<Arc<OpenedCog>>, EngineError> {
+    ) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
         let name_str = name.into();
         let mut cogs = Vec::with_capacity(paths.len());
         for p in paths {
@@ -1314,7 +1304,7 @@ impl TileEngine {
     /// Look up a registered multi-COG scene and validate each band's local `stat(len, mtime, inode)`
     /// freshness. If any band changed on disk, reopens it, rebuilds its CRS model, and updates the
     /// scene entry in place so stale or mixed blocks are never served.
-    pub fn get_scene_fresh(&self, name: &str) -> Result<Option<Vec<Arc<OpenedCog>>>, EngineError> {
+    pub fn get_scene_fresh(&self, name: &str) -> Result<Option<Vec<Arc<OpenedCog>>>, TilerError> {
         let Some(mut cur) = self.scenes.get_mut(name) else {
             return Ok(None);
         };
@@ -1338,7 +1328,7 @@ impl TileEngine {
         Ok(Some(updated))
     }
 
-    pub fn get_or_build_crs(&self, cog: &OpenedCog) -> Result<CrsModel, EngineError> {
+    pub fn get_or_build_crs(&self, cog: &OpenedCog) -> Result<CrsModel, TilerError> {
         self.tiler.get_or_build_crs(cog)
     }
 }

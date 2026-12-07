@@ -2,7 +2,8 @@
 
 use cogzilla_tiler::deps::kernel::ResampleMode;
 use cogzilla_tiler::RenderStyle;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::query::ParsedQuery;
 #[cfg(test)]
 use crate::http::query::RescaleSpec;
@@ -102,7 +103,7 @@ pub(super) fn resolve_bbox_query_dims_with_ortho(
 pub(super) fn algorithm_over_expression(
     pq: &ParsedQuery,
     read: Option<cogzilla_tiler::deps::raster::SampleType>,
-) -> Result<Option<ParsedQuery>, EngineError> {
+) -> Result<Option<ParsedQuery>, TilerError> {
     let Some(c) = core_style::compose_algorithm_over_expression(
         pq.algorithm.as_deref(),
         pq.expr_raw.as_deref(),
@@ -131,7 +132,7 @@ pub(super) fn build_render_style(
     pq: &ParsedQuery,
     default_bands: u16,
     sample_type: cogzilla_tiler::deps::raster::SampleType,
-) -> Result<RenderStyle, EngineError> {
+) -> Result<RenderStyle, TilerError> {
     let inputs = to_style_inputs(pq);
     core_style::build_render_style(&inputs, default_bands, sample_type)
 }
