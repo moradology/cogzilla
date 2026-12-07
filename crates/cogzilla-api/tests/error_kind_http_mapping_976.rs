@@ -614,6 +614,14 @@ fn error_kind_alignment_matrix_across_crates() {
     );
     assert_eq!(CatalogError::InvalidCql2("bad filter".into()).kind(), ErrorKind::InvalidInput);
     assert_eq!(ZonalError::SingularTransform.kind(), ErrorKind::InvalidInput);
+    assert_eq!(
+        ZonalError::UnsupportedGeometry {
+            kind: "Point",
+            mode: "FractionalCoverage",
+        }
+        .kind(),
+        ErrorKind::InvalidInput
+    );
     assert_eq!(TmsError::InvalidGeoBox("degenerate".into()).kind(), ErrorKind::InvalidInput);
     #[cfg(feature = "pgstac")]
     assert_eq!(
@@ -690,14 +698,6 @@ fn error_kind_alignment_matrix_across_crates() {
     );
     assert_eq!(
         CatalogError::Codec(CodecError::Unsupported("brotli".into())).kind(),
-        ErrorKind::Unsupported
-    );
-    assert_eq!(
-        ZonalError::UnsupportedGeometry {
-            kind: "Point",
-            mode: "FractionalCoverage",
-        }
-        .kind(),
         ErrorKind::Unsupported
     );
     assert_eq!(
