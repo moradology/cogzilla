@@ -42,6 +42,7 @@ PyO3 (ABI3 py39+) bindings that expose Cogzilla readers, rasters, GeoBox, zonal 
 ## Related invariants
 
 - [Crate dependency boundaries and ratchets](../invariants/crate-boundaries.md)
+- [Python exception hierarchy and core ErrorKind mapping alignment](../invariants/py-error-mapping-and-hierarchy.md)
 - [Multipart zonal area union semantics across grid, native, and Zarr pipelines](../invariants/zonal-multipart-union-area.md)
 - [Nodata and validity mask precision across raster, kernel, and GeoTIFF](../invariants/raster-nodata-mask-precision.md)
 
