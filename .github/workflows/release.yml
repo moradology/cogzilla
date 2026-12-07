@@ -235,8 +235,22 @@ jobs:
         run: |
           cat dist/*.sha256 > dist/SHA256SUMS
           rm dist/*.sha256
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="$GITHUB_REF_NAME" --jq .body > release_notes.md
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("release_notes.md")
+          body = p.read_text(encoding="utf-8")
+          limit = 120_000
+          if len(body) > limit:
+              lines = body.splitlines()
+              footer = next((l for l in reversed(lines) if l.startswith("**Full Changelog**")), "")
+              suffix = f"\n\n*(Release notes truncated to fit GitHub's 125 KB limit.)*\n\n{footer}\n"
+              cut = body[: limit - len(suffix)].rsplit("\n", 1)[0]
+              p.write_text(cut + suffix, encoding="utf-8")
+          PY
           gh release create "$GITHUB_REF_NAME" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
-            --generate-notes \
+            --notes-file release_notes.md \
             --verify-tag
