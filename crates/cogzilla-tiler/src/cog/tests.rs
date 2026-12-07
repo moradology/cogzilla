@@ -595,7 +595,6 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
         is_shown: false,
         algorithm: None,
         has_expr_raw: false,
-        buffer: 0.0,
         resample: ResampleMode::Nearest,
         reproject: ResampleMode::Nearest,
         return_mask: false,
