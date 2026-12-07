@@ -79,7 +79,7 @@ where
 use crate::http::responses::json_ok;
 
 fn require_pmtiles_tms(tms_id: &str) -> Result<(), TilerError> {
-    if cogzilla_tiler::deps::tms::lookup_tms(tms_id).is_none() {
+    if cogzilla_tiler::lookup_tms(tms_id).is_none() {
         return Err(TilerError::BadRequest(format!(
             "tile matrix set '{tms_id}' is not supported (see /tileMatrixSets)"
         )));

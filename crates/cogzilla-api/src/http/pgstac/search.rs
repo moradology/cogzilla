@@ -106,7 +106,7 @@ async fn listed_items(
         .fetch(pg).await.map_err(|e| db_error(&e))
 }
 
-pub(super) fn tms_tile_polygon(tms_def: &cogzilla_tiler::deps::tms::TmsDef, addr: TmsTileAddr) -> Option<Value> {
+pub(super) fn tms_tile_polygon(tms_def: &cogzilla_tiler::TmsDef, addr: TmsTileAddr) -> Option<Value> {
     tms_tile_polygon_wgs84(tms_def, addr.matrix, addr.x, addr.y)
 }
 

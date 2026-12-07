@@ -1,6 +1,6 @@
 use super::*;
 
-use cogzilla_tiler::deps::catalog::catalog::MosaicJsonCatalog;
+use cogzilla_catalog::catalog::MosaicJsonCatalog;
 use hyper::Method;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 
@@ -22,7 +22,7 @@ fn sample_mosaic_payload(name: &str) -> Bytes {
     )
 }
 
-fn dummy_startup_catalog() -> Arc<dyn cogzilla_tiler::deps::catalog::catalog::SceneCatalog> {
+fn dummy_startup_catalog() -> Arc<dyn cogzilla_catalog::catalog::SceneCatalog> {
     Arc::new(
         MosaicJsonCatalog::from_json_str(
             r#"{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{"0":["https://example.com/startup.tif"]}}"#,
@@ -823,7 +823,7 @@ async fn route_error_404_405_and_dynamic_tiles_validation_paths() {
 async fn geoparquet_polar_mosaic_geographic_endpoints_and_polar_tms_1884() {
     use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
     use cogzilla_tiler::deps::raster::SampleType;
-    use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+    use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
 
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1065,7 +1065,7 @@ async fn geoparquet_first_valid_preserves_rear_scene_when_return_mask_false_1883
     use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
     use cogzilla_codec::decode_png_rgba;
     use cogzilla_tiler::deps::raster::SampleType;
-    use cogzilla_tiler::deps::tiff::geotiff::{
+    use cogzilla_tiff::geotiff::{
         GeoTiffGridSpec, write_geotiff_typed_f64_with_nodata_and_options,
     };
 

@@ -236,17 +236,10 @@ pub(crate) mod gpu {
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub mod deps {
-    #[cfg(feature = "mosaic")]
-    pub use cogzilla_catalog as catalog;
     pub use cogzilla_io as io;
     pub use cogzilla_kernel as kernel;
     pub use cogzilla_proj as proj;
     pub use cogzilla_raster as raster;
-    pub use cogzilla_rt as rt;
-    pub use cogzilla_tiff as tiff;
-    pub use cogzilla_tms as tms;
-    #[cfg(feature = "zarr")]
-    pub use cogzilla_zarr as zarr;
 }
 
 pub use bytes::Bytes;
@@ -257,12 +250,13 @@ pub use serde_json::Value as JsonValue;
 #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_catalog::{
     GeoparquetCatalog, GeoparquetOptions, SceneExtent, decoded_column_to_row_values_with_dt,
-    is_geoparquet_catalog_uri, query_geoparquet_extents,
+    is_geoparquet_catalog_uri, load_catalog_json_file, query_geoparquet_extents,
 };
 #[cfg(feature = "mosaic")]
 pub use cogzilla_catalog::{
-    CatalogError, CatalogQuery, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry, cql2,
-    load_catalog_json_str, wgs84_bbox_to_3857, wkb_envelope,
+    CatalogError, CatalogQuery, CatalogScene, DatetimeRange, InMemoryCatalog, MosaicJsonCatalog,
+    SampleGrid, SceneCatalog, SceneEntry, cql2, load_catalog_json_str,
+    load_catalog_json_str_for_uri, tile_to_quadkey, wgs84_bbox_to_3857, wkb_envelope,
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::{CogStore, DiskBlockCache};
@@ -294,19 +288,23 @@ pub use cogzilla_raster::{
     PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
     datetime, hash,
 };
-pub use cogzilla_rt::WorkingMemoryBudget;
-pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, geotiff};
+pub use cogzilla_rt::work::CancelTrigger;
+pub use cogzilla_rt::{WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, telemetry, text};
+pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, TiffError, geotiff};
 pub use cogzilla_tms::{
-    ALL_TMS, GeoBox, TmsDef, TmsError, auto_utm_epsg, lookup_tms, lookup_tms_or_err,
+    ALL_TMS, GeoBox, TileMatrixDef, TmsDef, TmsError, auto_utm_epsg, get_tms_def_json, lookup_tms,
+    lookup_tms_or_err,
 };
 #[cfg(all(feature = "zarr", feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_zarr::FsStore;
 #[cfg(feature = "zarr")]
 pub use cogzilla_zarr::{
-    ArrayMeta, ArrangedDims, CfTimeUnits, CoordValues, GroupView, IcechunkRef, SelectedVariable,
+    ArrayMeta, ArrangedDims, CfTimeUnits, CoordValues, GroupView, IcechunkRef, OpenMode, SelectedVariable,
     ShardIndexTail, TemporalParams, TemporalSlice, VirtualChunkResolver, ZarrCaps, ZarrError,
     ZarrErrorKind, ZarrGeo, ZarrHierarchy, ZarrNode, ZarrStore, parse_sel_params,
-    read_coord_1d_values, resolve_sel_indices_values,
+    read_coord_1d_values, resolve_sel_indices_values, select_variable,
+    ZARR_MAX_CHUNKS_PER_REQUEST_ENV, ZARR_MAX_COORD_BYTES_ENV, ZARR_MAX_DECODED_WINDOW_BYTES_ENV,
+    ZARR_MAX_TIMESERIES_CHUNKS_ENV,
 };
 #[cfg(feature = "zones")]
 pub use cogzilla_catalog::zones;

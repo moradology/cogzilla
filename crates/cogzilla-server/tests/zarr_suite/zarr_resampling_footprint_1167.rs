@@ -6,7 +6,7 @@
 //! non-source values for `mode`/`min`/`max` on integer class variables.
 
 use crate::common;
-use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use cogzilla_zarr::fixture::ZarrFixtureBuilder;
 use common::{TempDir, get, parse_npy, test_engine};
 use hyper::StatusCode;
 use serde_json::json;

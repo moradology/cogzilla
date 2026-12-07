@@ -270,7 +270,7 @@ fn tile_limits_and_bounding_box_handle_normal_antimeridian_and_fallback_zoom() {
     assert!(high["minTileCol"].as_u64().unwrap() <= high["maxTileCol"].as_u64().unwrap());
 
     // Transition across registry max (24) into fallback (25..=26), clamp >30, and non-WebMercator TMS
-    let wmq = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad").unwrap();
+    let wmq = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
     let trans = pgstac_tile_matrix_set_limits(wmq, 24, 26, [0.0, 0.0, 1.0, 1.0]);
     assert_eq!(trans.len(), 3);
     assert_eq!((&trans[0]["tileMatrix"], &trans[2]["tileMatrix"]), (&json!("24"), &json!("26")));
@@ -279,7 +279,7 @@ fn tile_limits_and_bounding_box_handle_normal_antimeridian_and_fallback_zoom() {
     assert_eq!(clamped[0]["tileMatrix"], "30");
     assert!(pgstac_tile_matrix_set_limits(wmq, 10, 5, [0.0, 0.0, 1.0, 1.0]).is_empty());
 
-    let crs84 = cogzilla_tiler::deps::tms::lookup_tms("WorldCRS84Quad").unwrap();
+    let crs84 = cogzilla_tms::lookup_tms("WorldCRS84Quad").unwrap();
     let non_wm = pgstac_tile_matrix_set_limits(crs84, 0, 1, [-10.0, 20.0, 30.0, 40.0]);
     assert_eq!(non_wm.len(), 2);
     assert_eq!(non_wm[0]["tileMatrix"], "0");

@@ -420,16 +420,16 @@ pub(super) fn parse_extended_param(
             _ => bad("expected positive integer scan_limit"),
         },
         "tiff_compression" => match percent_decode(v).to_ascii_lowercase().as_str() {
-            "none" => pq.tiff_compression = cogzilla_tiler::deps::tiff::Compression::None,
-            "deflate" | "zlib" => pq.tiff_compression = cogzilla_tiler::deps::tiff::Compression::Deflate,
-            "zstd" => pq.tiff_compression = cogzilla_tiler::deps::tiff::Compression::Zstd,
+            "none" => pq.tiff_compression = cogzilla_tiler::Compression::None,
+            "deflate" | "zlib" => pq.tiff_compression = cogzilla_tiler::Compression::Deflate,
+            "zstd" => pq.tiff_compression = cogzilla_tiler::Compression::Zstd,
             _ => bad("expected none, deflate, or zstd"),
         },
         "tiff_predictor" => match percent_decode(v).to_ascii_lowercase().as_str() {
             "auto" => pq.tiff_predictor = None,
-            "1" | "none" => pq.tiff_predictor = Some(cogzilla_tiler::deps::tiff::Predictor::None),
-            "2" | "horizontal" => pq.tiff_predictor = Some(cogzilla_tiler::deps::tiff::Predictor::HorizontalInt),
-            "3" | "floating_point" | "fp" => pq.tiff_predictor = Some(cogzilla_tiler::deps::tiff::Predictor::FloatingPoint),
+            "1" | "none" => pq.tiff_predictor = Some(cogzilla_tiler::Predictor::None),
+            "2" | "horizontal" => pq.tiff_predictor = Some(cogzilla_tiler::Predictor::HorizontalInt),
+            "3" | "floating_point" | "fp" => pq.tiff_predictor = Some(cogzilla_tiler::Predictor::FloatingPoint),
             _ => bad("expected auto, 1 (none), 2 (horizontal), or 3 (floating_point)"),
         },
         "tiff_tile_size" => match parse_u32_like(v) {

@@ -3,7 +3,7 @@
 //! 1D time, offset-only, combined scale+offset, and independence from data `unscale`).
 
 use crate::common;
-use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use cogzilla_zarr::fixture::ZarrFixtureBuilder;
 use common::{TempDir, get_ok_json as get_json, test_engine};
 use serde_json::{Value, json};
 

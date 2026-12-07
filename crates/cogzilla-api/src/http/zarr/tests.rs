@@ -8,7 +8,7 @@ use cogzilla_tiler::deps::kernel::OutputFormat;
 use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::zarr::multiscale_downsample_factor;
 use cogzilla_tiler::zarr::render::encode_zarr_npy;
-use cogzilla_tiler::deps::zarr::SUPPORTED_CODECS;
+use cogzilla_zarr::SUPPORTED_CODECS;
 use http_body_util::BodyExt;
 use hyper::{Method, Request, StatusCode};
 use std::collections::HashMap;
@@ -454,7 +454,7 @@ async fn zarr_http_routes_f32_gif_scale_and_resampling_parity() {
     ));
     let grid: Vec<f32> = (0..16).map(|i| 10.0 + (i as f32) * 5.0).collect();
     let grid_bytes: Vec<u8> = grid.iter().flat_map(|v| v.to_le_bytes()).collect();
-    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+    cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
         .consolidated(true)
         .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
         .array_meta("temp", &[4, 4], &[4, 4], "<f4", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
@@ -736,7 +736,7 @@ async fn issue_1215_zarr_query_validation_and_bidx_bounds() {
     let f32_bytes = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
     let grid: Vec<f32> = (0..16).map(|i| 10.0 + (i as f32) * 5.0).collect();
     let stack: Vec<f32> = (0..48).map(|i| 10.0 + (i as f32) * 2.0).collect();
-    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+    cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
         .consolidated(true)
         .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
         .array_meta("band", &[3], &[3], "<i4", &["band"], serde_json::Value::Null, serde_json::json!({}))
@@ -834,7 +834,7 @@ async fn zarr_info_and_point_resolve_and_refuse_crs_attrs_issue_1266() {
         let xs: Vec<f64> = (0..4).map(|i| 400_000.0 + (i as f64) * 30.0).collect();
         let ys: Vec<f64> = (0..4).map(|i| 3_800_000.0 - (i as f64) * 30.0).collect();
         let vals: Vec<u8> = (0..16).flat_map(|i| (100.0 + i as f32).to_le_bytes()).collect();
-        cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v3()
+        cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
             .consolidated(true)
             .group_attrs(group_attrs)
             .coord_f64("x", &xs, json!({}))

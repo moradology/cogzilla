@@ -56,6 +56,7 @@ cogzilla-raster.workspace = true
 cogzilla-rt.workspace = true
 cogzilla-tiff = { workspace = true, default-features = true, features = ["test-util"] }
 cogzilla-tiler = { workspace = true, features = ["native", "server-compat"] }
+cogzilla-zarr.workspace = true
 cogzilla-zonal.workspace = true
 http-body-util.workspace = true
 insta = { version = "1.49", default-features = false, features = ["json"] }

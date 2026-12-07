@@ -40,7 +40,7 @@ fn catalog_query_from_pq_propagates_bbox_and_filters() {
 #[test]
 fn geoparquet_opts_from_pq_applies_overrides_and_keeps_defaults() {
     let def = geoparquet_opts_from_pq(&parse_query(None));
-    let expected_def = cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default();
+    let expected_def = cogzilla_catalog::geoparquet::GeoparquetOptions::default();
     assert_eq!(def.assets, expected_def.assets);
     assert_eq!(def.collections, expected_def.collections);
     assert_eq!(def.scan_limit, expected_def.scan_limit);

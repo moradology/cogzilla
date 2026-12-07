@@ -109,7 +109,7 @@ where
         )
         .await
         {
-            Ok(c) => c as Arc<dyn cogzilla_tiler::deps::catalog::catalog::SceneCatalog>,
+            Ok(c) => c as Arc<dyn cogzilla_tiler::SceneCatalog>,
             Err(e) => return error_to_http_response(&e),
         };
         if cat.is_empty() {
@@ -205,7 +205,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
         ["mosaic", "tiles", zs, xs, ys] => Some(("WebMercatorQuad", *zs, *xs, *ys)),
         _ => None,
     }.map(|(tms, zs, xs, ys)| (tms, zs, xs, ys, parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)));
-    if pq.urls.len() == 1 && cogzilla_tiler::deps::catalog::geoparquet::is_geoparquet_catalog_uri(&pq.urls[0])
+    if pq.urls.len() == 1 && cogzilla_tiler::is_geoparquet_catalog_uri(&pq.urls[0])
         && let Some((tms, zs, xs, ys, Some(_), Some(_), Some(_))) = parsed
     {
         return tiles::render_mosaic_endpoint_tile(
@@ -239,7 +239,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
             auto_fmt, pq.urls.len() > 1,
         ).await;
         let (ts, fmt) = (treq.tile_size, treq.format);
-        let wm = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad")
+        let wm = cogzilla_tiler::lookup_tms("WebMercatorQuad")
             .ok_or_else(|| TilerError::BadRequest("unsupported TMS 'WebMercatorQuad'".into()))?;
         let TileGridPlan { out_dim, out_bbox: buf_bbox, .. } = build_tile_geobox(wm, "WebMercatorQuad", z, x, y, ts, pq.buffer)?;
         let mut failed = Vec::new();
@@ -479,7 +479,7 @@ pub(super) async fn handle_mosaic_get(
         }
         [_, "WMTSCapabilities.xml"] | ["WMTSCapabilities.xml"] => {
             let explicit_tms = (sub.len() == 2).then_some(sub[0]);
-            if let Some(tms) = explicit_tms && cogzilla_tiler::deps::tms::lookup_tms(tms).is_none() { return Err(TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'"))); }
+            if let Some(tms) = explicit_tms && cogzilla_tiler::lookup_tms(tms).is_none() { return Err(TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'"))); }
             let mosaic = endpoint.resolve(engine).await?;
             let reader = mosaic_reader(engine, &mosaic, pq);
             let info = reader.info();
@@ -503,7 +503,7 @@ pub(super) async fn handle_mosaic_get(
                     },
                 )
             } else {
-                let entries: Vec<(&str, u8, u8)> = cogzilla_tiler::deps::tms::ALL_TMS.iter().map(|t| (t.id, minz, maxz)).collect();
+                let entries: Vec<(&str, u8, u8)> = cogzilla_tiler::ALL_TMS.iter().map(|t| (t.id, minz, maxz)).collect();
                 build_wmts_capabilities_multi(
                     &entries,
                     None,

@@ -64,7 +64,7 @@ pub(super) fn in_degrees(pq: &ParsedQuery, pairs: &[(String, String)], x: f64, y
 }
 
 pub(super) fn check_tms(tms: &str) -> Result<(), Resp> {
-    cogzilla_tiler::deps::tms::lookup_tms(tms).map(|_| ())
+    cogzilla_tiler::lookup_tms(tms).map(|_| ())
         .ok_or_else(|| invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"))
 }
 
@@ -211,12 +211,12 @@ pub(super) fn parse_zxy(zs: &str, xs: &str, y: u32) -> Result<Option<TileCoord>,
 
 #[derive(Clone, Copy)]
 pub(super) struct TmsTileAddr {
-    pub(super) matrix: &'static cogzilla_tiler::deps::tms::TileMatrixDef,
+    pub(super) matrix: &'static cogzilla_tiler::TileMatrixDef,
     pub(super) x: u32,
     pub(super) y: u32,
 }
 
-pub(super) fn parse_tms_addr(tms_def: &'static cogzilla_tiler::deps::tms::TmsDef, zs: &str, xs: &str, y: u32) -> Result<Option<TmsTileAddr>, Resp> {
+pub(super) fn parse_tms_addr(tms_def: &'static cogzilla_tiler::TmsDef, zs: &str, xs: &str, y: u32) -> Result<Option<TmsTileAddr>, Resp> {
     parse_tms_tile_addr(tms_def, zs, xs, y)
         .map(|opt| opt.map(|(matrix, x, y)| TmsTileAddr { matrix, x, y }))
         .map_err(|name| invalid_param("path", name, "Input should be a valid integer"))

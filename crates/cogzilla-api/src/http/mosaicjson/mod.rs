@@ -2,7 +2,7 @@
 //! [`cogzilla_tiler::mosaic::catalog_ops`].
 
 use crate::http::analytics;
-use cogzilla_tiler::deps::catalog::catalog::SceneCatalog;
+use cogzilla_tiler::SceneCatalog;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::{RequestCtx, Resp};
@@ -16,7 +16,7 @@ use std::sync::Arc;
 mod routes;
 mod tiles;
 
-use cogzilla_tiler::deps::catalog::catalog::CatalogScene;
+use cogzilla_tiler::CatalogScene;
 use cogzilla_tiler::mosaic::catalog_ops::{
     ResolvedMosaic, query_scenes_3857 as tiler_query_3857,
     query_scenes_wgs84 as tiler_query_wgs84, resolve_geoparquet_catalog_cached,
@@ -95,7 +95,7 @@ impl MosaicEndpoint {
                 let catalog: Arc<dyn SceneCatalog> = resolve_geoparquet_catalog(
                     engine,
                     url,
-                    cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default(),
+                    cogzilla_tiler::GeoparquetOptions::default(),
                 )
                 .await?;
                 let source_id = format!(
@@ -119,11 +119,11 @@ impl MosaicEndpoint {
     }
 }
 
-async fn query_scenes_wgs84(mosaic: &ResolvedMosaic, wgs_bbox: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_tiler::deps::catalog::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), TilerError> {
+async fn query_scenes_wgs84(mosaic: &ResolvedMosaic, wgs_bbox: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_tiler::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), TilerError> {
     tiler_query_wgs84(mosaic, wgs_bbox, &filter_params_from_pq(pq), grid).await
 }
 
-async fn query_scenes_3857(mosaic: &ResolvedMosaic, bbox_3857: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_tiler::deps::catalog::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), TilerError> {
+async fn query_scenes_3857(mosaic: &ResolvedMosaic, bbox_3857: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_tiler::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), TilerError> {
     tiler_query_3857(mosaic, bbox_3857, &filter_params_from_pq(pq), grid).await
 }
 
@@ -266,7 +266,7 @@ fn method_not_allowed_for_sub(endpoint: &MosaicEndpoint, sub: &[&str]) -> Resp {
     })
 }
 
-async fn resolve_geoparquet_catalog(engine: &TileEngine, url: &str, opts: cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions) -> Result<Arc<cogzilla_tiler::deps::catalog::geoparquet::GeoparquetCatalog>, TilerError> {
+async fn resolve_geoparquet_catalog(engine: &TileEngine, url: &str, opts: cogzilla_tiler::GeoparquetOptions) -> Result<Arc<cogzilla_tiler::GeoparquetCatalog>, TilerError> {
     resolve_geoparquet_catalog_cached(&engine.geoparquet_cache, &engine.store, url, opts).await
 }
 

@@ -21,11 +21,11 @@ impl SceneCatalog for EmptyCatalog {
         _min_y: f64,
         _max_x: f64,
         _max_y: f64,
-        _range: &'a cogzilla_tiler::deps::catalog::datetime::DatetimeRange,
+        _range: &'a cogzilla_catalog::datetime::DatetimeRange,
         _grid: Option<SampleGrid>,
     ) -> std::pin::Pin<
         Box<
-            dyn std::future::Future<Output = Result<Vec<String>, cogzilla_tiler::deps::catalog::CatalogError>>
+            dyn std::future::Future<Output = Result<Vec<String>, cogzilla_catalog::CatalogError>>
                 + Send
                 + 'a,
         >,

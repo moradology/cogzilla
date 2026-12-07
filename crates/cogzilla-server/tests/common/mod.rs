@@ -335,7 +335,7 @@ pub fn write_zarr_v3_f32_4326(
     let (chunk_w, chunk_h) = chunk_size;
     let xs: Vec<f64> = (0..width).map(|i| origin_lon + (i as f64 + 0.5) * px_w).collect();
     let ys: Vec<f64> = (0..height).map(|i| origin_lat - (i as f64 + 0.5) * px_h).collect();
-    let mut b = cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v3()
+    let mut b = cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
         .coord_f64("x", &xs, json!({"standard_name": "longitude", "units": "degrees_east"}))
         .coord_f64("y", &ys, json!({"standard_name": "latitude", "units": "degrees_north"}))
         .array_meta(

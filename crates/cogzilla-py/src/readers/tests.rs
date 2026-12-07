@@ -18,7 +18,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 
 /// Build a valid uncompressed single-band uint8 EPSG:4326 GeoTIFF covering `[0, 0, w, h]`.
 fn make_minimal_geotiff(width: u32, height: u32, fill: u8) -> Vec<u8> {
-    cogzilla_tiler::deps::tiff::fixture::GeoTiffBuilder::new(width, height)
+    cogzilla_tiff::fixture::GeoTiffBuilder::new(width, height)
         .build_raw_ifd(1, 8, 1, &vec![fill; (width * height) as usize])
 }
 
@@ -28,7 +28,7 @@ fn write_temporal_zarr_v2(root: &Path) {
     let f32_bytes = |vals: &[f32]| vals.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
     let c0: Vec<f32> = (0..2).flat_map(|t| vec![10.0 + 10.0 * (t as f32); 16]).collect();
     let c1: Vec<f32> = (2..4).flat_map(|t| vec![10.0 + 10.0 * (t as f32); 16]).collect();
-    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+    cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
         .consolidated(true)
         .coord_f64("time", &[0.0, 1.0, 2.0, 3.0], serde_json::json!({}))
         .coord_f64("x", &[0.5, 1.5, 2.5, 3.5], serde_json::json!({ "standard_name": "longitude" }))
@@ -1091,7 +1091,7 @@ fn any_reader_forwards_working_mem_and_try_info() {
         assert_eq!(wrapped_info.bounds_wgs84, inner_info.bounds_wgs84);
 
         // 3. A failing inner try_info() (unsupported EPSG) must surface as Err through AnyReader.
-        let bad_tif = cogzilla_tiler::deps::tiff::fixture::GeoTiffBuilder::new(8, 8)
+        let bad_tif = cogzilla_tiff::fixture::GeoTiffBuilder::new(8, 8)
             .epsg(2)
             .build_raw_ifd(1, 8, 1, &[0u8; 64]);
         let bad_store = PyByteStore::from_memory_bytes("mem://any_reader_bad_crs.tif", Bytes::from(bad_tif));

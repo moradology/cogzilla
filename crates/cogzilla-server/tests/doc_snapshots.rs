@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_server::TileEngine;
-use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use cogzilla_zarr::fixture::ZarrFixtureBuilder;
 use common::{GeoTiffBuilder, TempDir, fixture_str, get_hdrs, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};

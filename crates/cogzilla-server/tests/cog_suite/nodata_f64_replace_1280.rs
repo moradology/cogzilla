@@ -25,7 +25,7 @@ use cogzilla_tiler::pgstac_ops::{
     AssetSpec, PartSize, StatsPlanesParams, WarpPath, burn_polygon_counts,
     compute_feature_stats_planes, nodata_fits, sample_mosaic_points,
 };
-use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use cogzilla_zarr::fixture::ZarrFixtureBuilder;
 use common::{TempDir, get, get_ok_json, parse_npy, post_json, test_engine, write_stac_item_json};
 use hyper::StatusCode;
 use serde_json::{Value, json};

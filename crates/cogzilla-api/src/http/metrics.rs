@@ -459,7 +459,7 @@ fn write_prom_histogram_u64<const N: usize>(
     name: &str,
     help: &str,
     bounds: &[u64; N],
-    snap: &cogzilla_tiler::deps::rt::telemetry::HistogramSnapshot<N>,
+    snap: &cogzilla_tiler::telemetry::HistogramSnapshot<N>,
 ) {
     let _ = writeln!(out, "# HELP {name} {help}");
     let _ = writeln!(out, "# TYPE {name} histogram");
@@ -478,7 +478,7 @@ fn write_prom_histogram_us_series<const N: usize>(
     name: &str,
     extra_labels: &str,
     bounds_us: &[u64; N],
-    snap: &cogzilla_tiler::deps::rt::telemetry::HistogramSnapshot<N>,
+    snap: &cogzilla_tiler::telemetry::HistogramSnapshot<N>,
 ) {
     let cumulative = snap.cumulative_bins();
     let total = snap.total_count();
@@ -507,7 +507,7 @@ fn write_prom_histogram_us<const N: usize>(
     name: &str,
     help: &str,
     bounds_us: &[u64; N],
-    snap: &cogzilla_tiler::deps::rt::telemetry::HistogramSnapshot<N>,
+    snap: &cogzilla_tiler::telemetry::HistogramSnapshot<N>,
 ) {
     let _ = writeln!(out, "# HELP {name} {help}");
     let _ = writeln!(out, "# TYPE {name} histogram");
@@ -524,7 +524,7 @@ fn append_http_budget_origin_zarr_metrics(
     use cogzilla_tiler::deps::io::{
         UPSTREAM_PERMIT_WAIT_US_BOUNDS, UpstreamPermitTimeoutPhase, UpstreamPermitWaitOutcome,
     };
-    use cogzilla_tiler::deps::rt::WorkingMemorySite;
+    use cogzilla_tiler::WorkingMemorySite;
 
     let http = engine.http_telemetry.snapshot();
     write_prom_header(
@@ -554,7 +554,7 @@ fn append_http_budget_origin_zarr_metrics(
         &http.probe,
     );
 
-    let aimd_lat: [(cogzilla_tiler::deps::rt::telemetry::HistogramSnapshot<20>, u64); 3] =
+    let aimd_lat: [(cogzilla_tiler::telemetry::HistogramSnapshot<20>, u64); 3] =
         std::array::from_fn(|i| engine.aimd.latency_snapshot_class(WorkloadClass::ALL[i]));
     write_prom_header(
         out,

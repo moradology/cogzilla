@@ -55,7 +55,7 @@ fn write_multiband_u8_geotiff(path: &Path, spec: &MultibandGeoTiffSpec, pixels: 
 
 /// Write a single-scene MosaicJSON covering `tile` pointing to `cog_path`.
 fn write_single_scene_mosaicjson(path: &Path, tile: TileCoord, cog_path: &Path) {
-    let qk = cogzilla_tiler::deps::catalog::tile_to_quadkey(tile.z, tile.x, tile.y);
+    let qk = cogzilla_catalog::tile_to_quadkey(tile.z, tile.x, tile.y);
     let mj = json!({
         "mosaicjson": "0.0.3",
         "minzoom": tile.z,

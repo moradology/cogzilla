@@ -69,13 +69,13 @@ pub(super) fn filter_params_from_pq(pq: &ParsedQuery) -> cogzilla_tiler::mosaic:
 pub(super) fn catalog_query_from_pq(
     pq: &ParsedQuery,
     bbox_3857: [f64; 4],
-    grid: Option<cogzilla_tiler::deps::catalog::coverage::SampleGrid>,
-) -> cogzilla_tiler::deps::catalog::catalog::CatalogQuery {
+    grid: Option<cogzilla_tiler::SampleGrid>,
+) -> cogzilla_tiler::CatalogQuery {
     filter_params_from_pq(pq).to_catalog_query(bbox_3857, grid)
 }
 
-pub(super) fn geoparquet_opts_from_pq(pq: &ParsedQuery) -> cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions {
-    let mut opts = cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default();
+pub(super) fn geoparquet_opts_from_pq(pq: &ParsedQuery) -> cogzilla_tiler::GeoparquetOptions {
+    let mut opts = cogzilla_tiler::GeoparquetOptions::default();
     if !pq.assets.is_empty() {
         opts.assets = pq.assets.clone();
     }

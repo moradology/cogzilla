@@ -4,7 +4,7 @@ use std::sync::Arc;
 #[tokio::test]
 async fn extensionless_mosaic_tile_selects_format_from_coverage() {
     use cogzilla_pgstac::{MosaicItem, PgStacConfig, SearchRecord};
-    use cogzilla_tiler::deps::tiff::fixture::GeoTiffBuilder;
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
     use http_body_util::BodyExt;
     use serde_json::json;
 
@@ -42,7 +42,7 @@ async fn neighboring_first_tiles_use_declared_or_inferred_dtype_without_opening_
     use bytes::Bytes;
     use cogzilla_pgstac::{MosaicItem, PgStacConfig, SearchRecord};
     use cogzilla_tiler::deps::io::test_http::{MockHttpServer, MockResponse};
-    use cogzilla_tiler::deps::tiff::fixture::GeoTiffBuilder;
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
     use http_body_util::{BodyExt, Full};
     use hyper::{Method, Request};
     use serde_json::json;
@@ -157,7 +157,7 @@ async fn neighboring_first_tiles_use_declared_or_inferred_dtype_without_opening_
                         assert!(header.contains(if expect_f64 { "'<f8'" } else { "'<f4'" }), "{path}: {header}");
                         start
                     } else {
-                        let tif = cogzilla_tiler::deps::tiff::parser::parse_cog(&bytes).unwrap();
+                        let tif = cogzilla_tiff::parser::parse_cog(&bytes).unwrap();
                         let ifd = tif.full_res();
                         let expected = if expect_f64 { SampleType::Float64 } else { SampleType::Float32 };
                         assert_eq!(ifd.sample_type, expected, "{path}");
@@ -187,7 +187,7 @@ async fn neighboring_first_tiles_use_declared_or_inferred_dtype_without_opening_
 async fn first_tile_revalidates_only_the_versions_used_to_render_it() {
     use cogzilla_pgstac::{MosaicItem, PgStacConfig, SearchRecord};
     use cogzilla_tiler::deps::io::{CogStore, test_http::{MockHttpServer, MockResponse}};
-    use cogzilla_tiler::deps::tiff::fixture::GeoTiffBuilder;
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
     use http_body_util::BodyExt;
     use hyper::header::ETAG;
     use serde_json::json;

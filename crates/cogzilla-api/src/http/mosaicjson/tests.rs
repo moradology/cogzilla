@@ -2,7 +2,7 @@ use super::*;
 use crate::http::handle_bytes_request;
 use crate::http::query::parse_query;
 use bytes::Bytes;
-use cogzilla_tiler::deps::catalog::catalog::MosaicJsonCatalog;
+use cogzilla_catalog::catalog::MosaicJsonCatalog;
 use hyper::header::ALLOW;
 use crate::http::test_support::TempTestFile;
 
@@ -297,11 +297,11 @@ async fn two_engines_serving_different_mosaicjson_revisions_produce_distinct_til
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let make_tif = |val: f64| -> Vec<u8> {
-        cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64(
+        cogzilla_tiff::geotiff::write_geotiff_typed_f64(
             &[val; 16],
             1,
             cogzilla_tiler::deps::raster::SampleType::Uint8,
-            cogzilla_tiler::deps::tiff::geotiff::GeoTiffGridSpec::uncompressed(
+            cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(
                 4,
                 4,
                 [-180.0, -85.0, 180.0, 85.0],
@@ -409,11 +409,11 @@ async fn two_engines_serving_different_mosaicjson_revisions_produce_distinct_til
 async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030() {
     use hyper::header::{CACHE_CONTROL, ETAG, IF_NONE_MATCH};
 
-    let tif_bytes = cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64(
+    let tif_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64(
         &[120.0; 16],
         1,
         cogzilla_tiler::deps::raster::SampleType::Uint8,
-        cogzilla_tiler::deps::tiff::geotiff::GeoTiffGridSpec::uncompressed(
+        cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(
             4,
             4,
             [-10.0, -10.0, 10.0, 10.0],
@@ -435,11 +435,11 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
     let extra_tif = |tag: &str, bytes: &[u8]| TempTestFile::write_bytes(tag, "tif", bytes);
     let other_grid_tif = extra_tif(
         "other_grid",
-        &cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64(
+        &cogzilla_tiff::geotiff::write_geotiff_typed_f64(
             &[60.0; 64],
             1,
             cogzilla_tiler::deps::raster::SampleType::Uint8,
-            cogzilla_tiler::deps::tiff::geotiff::GeoTiffGridSpec::uncompressed(
+            cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(
                 8,
                 8,
                 [-10.0, -10.0, 10.0, 10.0],

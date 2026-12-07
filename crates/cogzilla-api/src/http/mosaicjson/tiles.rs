@@ -164,7 +164,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
     let infer_first = pq.pixel_selection == Selection::First && pq.expr_raw.is_none() && pq.asset_exprs.is_empty()
         && crate::http::mosaic_render::numeric_mosaic_tile(pq, ext);
     let native_dtype = output_dtype.or_else(|| (infer_first && pq.unscale).then_some(SampleType::Float32));
-    let Some(tms_def) = cogzilla_tiler::deps::tms::lookup_tms(tms) else {
+    let Some(tms_def) = cogzilla_tiler::lookup_tms(tms) else {
         return to_http_response(engine, Err(TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'"))), if_none_match);
     };
     let base_ts = if tms == "WebMercatorQuad" { 256 } else { tms_def.matrix(z).map_or(256, |m| m.tile_width.clamp(64, 4096)) };
@@ -188,7 +188,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
     } else {
         let (_, mut scenes) = match query_scenes_3857(
             &mosaic, grid.out_bbox, pq,
-            cogzilla_tiler::deps::catalog::coverage::SampleGrid::for_image(grid.out_dim, grid.out_dim, true),
+            cogzilla_tiler::SampleGrid::for_image(grid.out_dim, grid.out_dim, true),
         ).await {
             Ok(res) => res,
             Err(e) => return to_http_response(engine, Err(e), if_none_match),

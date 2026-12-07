@@ -502,7 +502,7 @@ fn resolve_geotiff_nodata_and_finalize_output_propagate_gdal_nodata() {
         &mut geo_meta,
     );
     assert_eq!(ct, crate::http::format::GEOTIFF_CONTENT_TYPE);
-    let idx = cogzilla_tiler::deps::tiff::parse_cog(&tif).expect("parse geotiff");
+    let idx = cogzilla_tiff::parse_cog(&tif).expect("parse geotiff");
     assert_eq!(idx.nodata_i64, Some(9_007_199_254_740_993));
     assert_eq!(geo_meta, Some(([0.0, 0.0, 1.0, 1.0], Some(4326), false)));
 }

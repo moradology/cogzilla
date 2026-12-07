@@ -108,7 +108,7 @@ fn scalar_band_request_for_contours(
 fn resolve_vector_tile_size(
     pq: &ParsedQuery,
     tms: &str,
-    tms_def: &cogzilla_tiler::deps::tms::TmsDef,
+    tms_def: &cogzilla_tiler::TmsDef,
     z: u8,
     scale_opt: Option<u32>,
 ) -> Result<u32, TilerError> {
@@ -151,7 +151,7 @@ fn plan_vector_tile_from_query(
 ) -> Result<(VectorTilePlan, CrsModel, CrsModel), TilerError> {
     let mode = VectorExtractMode::from_tile_algorithm(pq.algorithm.as_deref())?;
     let spec = contour_spec_from_query(pq)?;
-    let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
+    let tms_def = cogzilla_tiler::lookup_tms(tms)
         .ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
     let base_ts = resolve_vector_tile_size(pq, tms, tms_def, coord.z, scale_opt)?;
     let plan = build_vector_tile_plan(

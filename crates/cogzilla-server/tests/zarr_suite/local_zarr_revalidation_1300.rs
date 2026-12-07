@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cogzilla_server::engine::TileEngine;
-use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use cogzilla_zarr::fixture::ZarrFixtureBuilder;
 use common::{TempDir, decode_png_rgba, get, get_hdrs, get_ok_json};
 use hyper::StatusCode;
 use serde_json::json;

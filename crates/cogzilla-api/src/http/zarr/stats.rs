@@ -10,7 +10,7 @@ use cogzilla_tiler::zarr::{
     ZarrBandSelection, compile_zarr_pointwise_expressions, resolve_zarr_feature_bounds,
     resolve_zarr_profile_target,
 };
-use cogzilla_tiler::deps::zarr::ZarrError;
+use cogzilla_tiler::ZarrError;
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Response, StatusCode};

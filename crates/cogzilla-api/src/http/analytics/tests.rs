@@ -2,12 +2,12 @@ use super::*;
 
 
 
-use cogzilla_tiler::deps::catalog::catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
+use cogzilla_catalog::catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_tiler::deps::proj::Affine2D;
 use cogzilla_tiler::deps::raster::SampleType;
 
-use cogzilla_tiler::deps::zarr::{MemoryStore, ZarrCrs, ZarrGrid};
+use cogzilla_zarr::{MemoryStore, ZarrCrs, ZarrGrid};
 
 use crate::http::query::parse_query;
 use crate::stac::{StacSource, stac_item_from_json};

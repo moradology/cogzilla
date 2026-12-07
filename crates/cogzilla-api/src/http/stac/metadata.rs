@@ -77,7 +77,7 @@ pub(super) async fn handle_tilejson(engine: &TileEngine, stac_source: &StacSourc
     let mut spec = match &assets[0] {
         StacRasterAsset::Cog(cog) => cog_tilejson_spec(&engine.tiler, cog, host, tms, raw_query, &ortho)?,
         StacRasterAsset::Zarr(z) => {
-            let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms).ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
+            let tms_def = cogzilla_tiler::lookup_tms(tms).ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
             let (minz, maxz) = crate::http::zarr::zarr_zoom_range(tms_def, z);
             stac_zarr_tilejson_spec(&StacZarrTileJsonParams {
                 item_id: &items[0].id,
@@ -138,7 +138,7 @@ pub(super) async fn handle_wmts(engine: &TileEngine, stac_source: &StacSource, p
     let (item_id, fmt, scale, tile_q) = (combined_item_id(raw.items()), pq.tile_format.as_deref().unwrap_or("png"), pq.tile_scale.unwrap_or(1), filter_tile_template_query(raw_query));
     let wmts_params = build_wmts_params(host, "stac", &item_id, bounds, pq, fmt, scale, &tile_q, raw_query);
     let xml = if let Some(tms) = explicit_tms {
-        let (dmin, dmax) = cogzilla_tiler::deps::tms::lookup_tms(tms).or_else(|| cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad"))
+        let (dmin, dmax) = cogzilla_tiler::lookup_tms(tms).or_else(|| cogzilla_tiler::lookup_tms("WebMercatorQuad"))
             .map(|t| assets[0].zoom_range(&engine.tiler, t, &ortho)).transpose()?.unwrap_or((0, 24));
         let (minz, maxz) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
         build_wmts_capabilities(tms, minz, maxz, &wmts_params)

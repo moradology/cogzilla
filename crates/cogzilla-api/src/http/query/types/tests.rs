@@ -1,7 +1,7 @@
 use super::*;
 use cogzilla_tiler::style::resolve::{PERCENTILE_RESCALE_ERR, numeric_rescale_at};
 use crate::http::query::parse_query;
-use cogzilla_tiler::deps::tiff::{Compression, Predictor};
+use cogzilla_tiff::{Compression, Predictor};
 
 fn empty_query() -> ParsedQuery {
     parse_query(None)

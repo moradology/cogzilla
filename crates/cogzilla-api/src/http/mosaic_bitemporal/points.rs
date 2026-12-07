@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::catalog::catalog::SceneCatalog;
+use cogzilla_tiler::SceneCatalog;
 use cogzilla_tiler::mosaic::bitemporal_points::{
     discretize_temporal_profile_native, query_temporal_mosaic_point_native,
     sample_temporal_mosaic_matrix_native,

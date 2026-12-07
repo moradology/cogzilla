@@ -38,7 +38,7 @@ async fn stac_url_tile_revalidates_edited_item_and_busts_tile_cache() {
     let raw_new: Vec<u8> = (0..16 * 16).flat_map(|_| 220.0f32.to_le_bytes()).collect();
     std::fs::write(
         &old_tif,
-        cogzilla_tiler::deps::tiff::geotiff::encode_geotiff_f32(
+        cogzilla_tiff::geotiff::encode_geotiff_f32(
             16,
             16,
             &raw_old,
@@ -50,7 +50,7 @@ async fn stac_url_tile_revalidates_edited_item_and_busts_tile_cache() {
     .unwrap();
     std::fs::write(
         &new_tif,
-        cogzilla_tiler::deps::tiff::geotiff::encode_geotiff_f32(
+        cogzilla_tiff::geotiff::encode_geotiff_f32(
             16,
             16,
             &raw_new,

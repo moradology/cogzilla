@@ -6,7 +6,7 @@
 //!   suffixes, and reject unparsable datetime fields with HTTP 400 instead of defaulting to zero.
 
 use crate::common;
-use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use cogzilla_zarr::fixture::ZarrFixtureBuilder;
 use common::{TempDir, get, get_ok_json as get_json, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};

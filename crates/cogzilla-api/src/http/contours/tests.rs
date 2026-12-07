@@ -87,11 +87,11 @@ async fn stac_contours_preserves_exact_f64_precision_and_rejects_complex() {
         }
     }
     let bbox = [0.0, 0.0, 4.0, 4.0];
-    let tiff_bytes = cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64(
+    let tiff_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64(
         &grid_vals,
         1,
         cogzilla_tiler::deps::raster::SampleType::Float64,
-        cogzilla_tiler::deps::tiff::geotiff::GeoTiffGridSpec::uncompressed(
+        cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(
             w, h, bbox, 4326, false,
         ),
     );

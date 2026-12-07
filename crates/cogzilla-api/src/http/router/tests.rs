@@ -701,7 +701,7 @@ async fn handle_request_control_plane_routes_omit_default_cache_control_and_norm
 #[tokio::test]
 async fn stream_guard_distinguishes_eof_error_and_drop() {
     use crate::http::StreamBody;
-    use cogzilla_tiler::deps::rt::work::CancelTrigger;
+    use cogzilla_rt::work::CancelTrigger;
     let stream = |items| {
         let guard = CancelTrigger::default();
         let probe = guard.probe();

@@ -1027,7 +1027,7 @@ async fn lean_lookup_preserves_order_across_512_row_boundary_and_empty_leading_c
 #[tokio::test]
 async fn pgstac_routes_accept_exactly_what_openapi_advertises() {
     use cogzilla_tiler::deps::raster::SampleType;
-    use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+    use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
 
     let Ok(url) = std::env::var("COGZILLA_TEST_DATABASE_URL") else {
         eprintln!("COGZILLA_TEST_DATABASE_URL not set; skipping pgSTAC parameter contract test");

@@ -18,7 +18,7 @@ use crate::pgstac_http::query_params::request_expression;
 use crate::pgstac_http::search_meta::{encoded_query, quote_plus};
 use cogzilla_tiler::pgstac_ops::*;
 fn strs(v: &[&str]) -> Vec<String> { v.iter().map(|s| (*s).to_string()).collect() }
-fn utm(epsg: u16) -> CrsModel { CrsModel::from_geo_keys(&cogzilla_tiler::deps::tiff::GeoKeys { model_type: Some(1), projected_cs_type: Some(epsg), ..Default::default() }).unwrap() }
+fn utm(epsg: u16) -> CrsModel { CrsModel::from_geo_keys(&cogzilla_tiff::GeoKeys { model_type: Some(1), projected_cs_type: Some(epsg), ..Default::default() }).unwrap() }
 fn empty_resp(status: StatusCode) -> Resp { Response::builder().status(status).body(super::super::RespBody::empty()).unwrap() }
 fn hdr(resp: &Resp, name: &str) -> Option<String> { resp.headers().get(name).map(|v| v.to_str().unwrap().to_string()) }
 fn crs_uri(epsg: u16) -> String { format!("<http://www.opengis.net/def/crs/EPSG/0/{epsg}>") }
@@ -644,7 +644,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     assert_eq!(without_search_options("algorithm=hillshade&algorithm_params={}"), "algorithm=hillshade&algorithm_params={}");
 }
 #[test] fn an_array_asked_for_as_a_geotiff_is_one() {
-    let opts = cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions::default();
+    let opts = cogzilla_tiff::geotiff::GeoTiffWriteOptions::default();
     let npy = npy_array(&[1.0, f32::NAN, 3.0, 4.0], 2, 2, 1, SampleType::Uint16, true, None);
     let (tiff, kind) = as_geotiff((npy.clone(), "application/x-binary"), true, [8.0, 45.0, 9.0, 46.0], 4326, true, opts);
     assert_eq!((kind, &tiff[..4], u16::from_le_bytes([tiff[8], tiff[9]])), (crate::http::format::GEOTIFF_CONTENT_TYPE, &b"II*\0"[..], 15));
@@ -1376,7 +1376,7 @@ async fn issue_1286_pgstac_asset_bidx_and_bidx_e2e_pixels_and_oob() {
     vals.extend([200.0f32; 4]);
     vals.extend([300.0f32; 4]);
     let npy = npy_array(&vals, 3, 2, 2, SampleType::Uint16, true, None);
-    let opts = cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions::default();
+    let opts = cogzilla_tiff::geotiff::GeoTiffWriteOptions::default();
     let (tiff_bytes, _) = as_geotiff((npy, "application/x-binary"), true, [8.0, 45.0, 9.0, 46.0], 4326, false, opts);
     let tmp = std::env::temp_dir().join(format!("cogzilla_issue_1286_{}.tif", std::process::id()));
     std::fs::write(&tmp, &tiff_bytes).unwrap();

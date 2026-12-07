@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_server::engine::TileEngine;
-use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use cogzilla_zarr::fixture::ZarrFixtureBuilder;
 use common::{
     GeoTiffBuilder, MockHttpRangeServer, TempDir, decode_npy_f32, decode_png_rgba, get, get_hdrs,
     Grid4326, get_json, get_ok_json, post_json, post_json_raw, send, test_engine,
@@ -1677,11 +1677,11 @@ type IcTwoCommitFixtures = (
 );
 
 fn build_ic_two_commit_fixtures() -> IcTwoCommitFixtures {
-    use cogzilla_tiler::deps::zarr::fixture::{
+    use cogzilla_zarr::fixture::{
         IcechunkArraySpec, IcechunkTestChunk, build_icechunk_manifest, build_icechunk_repo_v2,
         build_icechunk_snapshot,
     };
-    use cogzilla_tiler::deps::zarr::icechunk::encode_crockford;
+    use cogzilla_zarr::icechunk::encode_crockford;
 
     let dim = 16u64;
     let n_px = (dim * dim) as usize;

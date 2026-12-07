@@ -165,7 +165,7 @@ pub(crate) async fn open_multi_epoch_assets(
 }
 
 pub fn list_tms_json(host: &str) -> serde_json::Value { crate::api::list_all_tms_json(host) }
-pub fn get_tms_json(id: &str) -> Result<serde_json::Value, TilerError> { Ok(cogzilla_tiler::deps::tms::get_tms_def_json(id)?) }
+pub fn get_tms_json(id: &str) -> Result<serde_json::Value, TilerError> { Ok(cogzilla_tiler::get_tms_def_json(id)?) }
 
 #[cfg(test)]
 mod tests;

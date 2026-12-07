@@ -33,7 +33,7 @@ fn utc_now_rfc3339_matches_iso8601_utc_shape() {
 
 #[test]
 fn build_ogc_tileset_json_filters_zooms_strips_crs_and_applies_prefix() {
-    let wmq = cogzilla_tiler::deps::tms::ALL_TMS
+    let wmq = cogzilla_tms::ALL_TMS
         .iter()
         .find(|t| t.id == "WebMercatorQuad")
         .expect("WebMercatorQuad TMS");
@@ -71,7 +71,7 @@ fn build_ogc_tileset_json_filters_zooms_strips_crs_and_applies_prefix() {
 fn build_ogc_tilesets_list_contains_all_tms() {
     let list = build_ogc_tilesets_list("https://example.com", "", "cog", "", None);
     let tilesets = list["tilesets"].as_array().unwrap();
-    assert_eq!(tilesets.len(), cogzilla_tiler::deps::tms::ALL_TMS.len());
+    assert_eq!(tilesets.len(), cogzilla_tms::ALL_TMS.len());
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::{CustomColormap, OutputFormat};
-use cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions;
+use cogzilla_tiler::geotiff::GeoTiffWriteOptions;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::format::{StacAssetLike, data_band_count, may_be_f32_array, widest_sample_type};

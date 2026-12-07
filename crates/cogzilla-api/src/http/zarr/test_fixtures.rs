@@ -54,7 +54,7 @@ pub(super) fn zarr_v3_array_meta(
 
 /// Write a consolidated EPSG:4326 Zarr v3 store on `(xs, ys)` with 2D `band` (`vals`).
 pub(super) fn write_geo_zarr_v3_grid(dir: &Path, xs: &[f64], ys: &[f64], vals: &[f32]) -> String {
-    use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+    use cogzilla_zarr::fixture::ZarrFixtureBuilder;
     let band_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     ZarrFixtureBuilder::v3()
         .consolidated(true)
@@ -74,7 +74,7 @@ pub(super) fn write_geo_zarr_v3(dir: &Path, vals: &[f32; 16]) -> String {
 
 /// Write a minimal 2×4×4 (time, y, x) geographic Zarr v3 store for temporal_op tests.
 pub(super) fn write_temporal_zarr_v3(dir: &Path) -> String {
-    use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+    use cogzilla_zarr::fixture::ZarrFixtureBuilder;
     let t_bytes: Vec<u8> = [0_i64, 1].iter().flat_map(|v| v.to_le_bytes()).collect();
     let vals: Vec<u8> = (0..32).flat_map(|i| (i as f32).to_le_bytes()).collect();
     ZarrFixtureBuilder::v3()

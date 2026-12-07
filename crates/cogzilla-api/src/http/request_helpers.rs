@@ -2,7 +2,7 @@
 use cogzilla_tiler::hash::fnv1a64;
 use cogzilla_tiler::deps::proj::TileCoord;
 use bytes::Bytes;
-use cogzilla_tiler::deps::catalog::catalog::MosaicJsonCatalog;
+use cogzilla_tiler::MosaicJsonCatalog;
 use cogzilla_tiler::deps::kernel::CustomColormap;
 use cogzilla_tiler::deps::proj::tile_bounds_3857;
 use cogzilla_tiler::RenderStyle;
@@ -25,14 +25,14 @@ pub(super) fn web_mercator_buffered_3857_bbox(z: u8, x: u32, y: u32, buffer: f32
 /// Resolved tile grid plan for integer-buffered (base `GeoBox` + `buffer_px`) and
 /// fractional-buffered (already-expanded `GeoBox` + `buffer_px == 0`) tile requests.
 pub(super) struct TileGridPlan {
-    pub(super) geobox: cogzilla_tiler::deps::tms::GeoBox,
+    pub(super) geobox: cogzilla_tiler::GeoBox,
     pub(super) buffer_px: u32,
     pub(super) out_dim: u32,
     pub(super) out_bbox: [f64; 4],
 }
 
 pub(super) fn build_tile_geobox(
-    tms_def: &cogzilla_tiler::deps::tms::TmsDef,
+    tms_def: &cogzilla_tiler::TmsDef,
     tms_name: &str,
     z: u8,
     x: u32,
@@ -42,7 +42,7 @@ pub(super) fn build_tile_geobox(
 ) -> Result<TileGridPlan, TilerError> {
     let oob = || TilerError::NotFound(format!("Tile {z}/{x}/{y} is outside {tms_name} matrix"));
     if buffer.fract() == 0.0 {
-        let geobox = cogzilla_tiler::deps::tms::GeoBox::from_tms_tile(tms_def, z, x, y, Some(tile_size))
+        let geobox = cogzilla_tiler::GeoBox::from_tms_tile(tms_def, z, x, y, Some(tile_size))
             .map_err(|_| oob())?;
         let buffer_px = buffer as u32;
         let (out_dim, out_bbox) = if buffer_px == 0 {
@@ -55,7 +55,7 @@ pub(super) fn build_tile_geobox(
     } else {
         let out_bbox = tms_def.tile_bounds(z, x, y, buffer, tile_size).ok_or_else(oob)?;
         let out_dim = (tile_size as f32 + 2.0 * buffer).round() as u32;
-        let geobox = cogzilla_tiler::deps::tms::GeoBox::from_bbox(
+        let geobox = cogzilla_tiler::GeoBox::from_bbox(
             out_bbox,
             tms_def.crs_model()?,
             out_dim,
@@ -163,7 +163,7 @@ pub(super) async fn load_mosaicjson_with_hash(
     let entry_bytes = (json_bytes.len().saturating_add(uri.len()).max(1)) as u64;
     let cat = MosaicJsonCatalog::from_json_str(&String::from_utf8_lossy(json_bytes))?;
     cat.validate_for_parent_uri(uri).map_err(|e| match e {
-        cogzilla_tiler::deps::catalog::CatalogError::Io(io) => TilerError::Io(io),
+        cogzilla_tiler::CatalogError::Io(io) => TilerError::Io(io),
         other => TilerError::BadRequest(other.to_string()),
     })?;
     let cat = Arc::new(cat);

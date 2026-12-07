@@ -682,7 +682,7 @@ fn py_byte_store_memory_validator_detects_mutation() {
 
 /// Build a minimal uncompressed single-band uint8 EPSG:4326 GeoTIFF covering `[0, 0, w, h]`.
 fn make_minimal_geotiff(width: u32, height: u32, fill: u8) -> Vec<u8> {
-    cogzilla_tiler::deps::tiff::fixture::GeoTiffBuilder::new(width, height)
+    cogzilla_tiff::fixture::GeoTiffBuilder::new(width, height)
         .bounds([0.0, 0.0, width as f64, height as f64])
         .build_u8_planes(&[vec![fill; (width * height) as usize]])
 }

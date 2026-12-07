@@ -66,7 +66,7 @@ fn tile_output_dtype(source: MosaicSource<'_>, pq: &ParsedQuery, ext: &str) -> R
 }
 
 pub(super) async fn render_non_mercator_tms_tile(
-    ctx: &Ctx<'_>, pg: &PgStac, tms_def: &'static cogzilla_tiler::deps::tms::TmsDef,
+    ctx: &Ctx<'_>, pg: &PgStac, tms_def: &'static cogzilla_tiler::TmsDef,
     addr: TmsTileAddr, req: &PgTileReq<'_>, mut pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Resp {
     let PgTileReq { source, scale, ext } = *req;

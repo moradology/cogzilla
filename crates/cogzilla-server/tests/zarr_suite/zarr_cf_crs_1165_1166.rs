@@ -8,7 +8,7 @@
 
 use crate::common;
 use cogzilla_proj::CrsModel;
-use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use cogzilla_zarr::fixture::ZarrFixtureBuilder;
 use common::{TempDir, get, get_ok_json as get_json, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};

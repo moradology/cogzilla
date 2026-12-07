@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::catalog::catalog::SceneCatalog;
+use cogzilla_tiler::SceneCatalog;
 use cogzilla_tiler::deps::kernel::ResampleMode;
 use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::analytics::{
@@ -21,7 +21,7 @@ use cogzilla_tiler::profile::{
     discretize_geodesic_profile, discretize_native_profile_zarr, normalize_profile_parts,
     select_cog_profile_ifd,
 };
-use cogzilla_tiler::deps::zarr::{ArrayMeta, ZarrGeo, ZarrStore};
+use cogzilla_tiler::{ArrayMeta, ZarrGeo, ZarrStore};
 
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;

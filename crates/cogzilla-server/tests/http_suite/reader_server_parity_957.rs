@@ -118,7 +118,7 @@ fn write_temporal_zarr_v2(root: &Path) {
         vals.push(if i == 0 { f32::NAN } else { 100.0 + (i as f32) * 2.0 });
     }
     let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+    cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
         .consolidated(true)
         .coord_f64("time", &[0.0, 1.0], json!({}))
         .coord_f64("x", &[0.5, 1.5, 2.5, 3.5], json!({"standard_name": "longitude"}))
