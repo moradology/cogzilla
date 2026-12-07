@@ -947,12 +947,29 @@ pub(super) fn encode_single_band_rows_with_scratch<const N: usize, const CLEAN: 
     }
 }
 
-/// Encode a styled single-band `N x N` tile from a monomorphized row-producing closure
+/// Encode a styled single-band `N x N` tile from a row-producing closure
 /// `sample_row(py, &mut row_f32)`, borrowing thread-local [`SCRATCH`] buffers.
 #[inline(always)]
 pub(super) fn render_single_from_rows<const N: usize, const CLEAN: bool>(
     style: &SingleBandStyle,
     sample_row: impl FnMut(usize, &mut [f32; N]),
+) -> Bytes {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut sample_row = sample_row;
+        encode_single_rows::<N, CLEAN>(style, &mut sample_row)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    encode_single_rows::<N, CLEAN>(style, sample_row)
+}
+
+// Share all format loops across wasm row producers. The indirect call is once per row.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn encode_single_rows<const N: usize, const CLEAN: bool>(
+    style: &SingleBandStyle,
+    #[cfg(target_arch = "wasm32")] sample_row: &mut dyn FnMut(usize, &mut [f32; N]),
+    #[cfg(not(target_arch = "wasm32"))] sample_row: impl FnMut(usize, &mut [f32; N]),
 ) -> Bytes {
     match style.format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {

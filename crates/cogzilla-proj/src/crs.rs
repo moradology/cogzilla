@@ -1070,16 +1070,25 @@ impl CrsModel {
     /// use [`Self::transform_point`] for a checked `Option<(f64, f64)>` interface.
     #[inline(always)]
     pub fn from_3857(&self, mx: f64, my: f64) -> (f64, f64) {
-        match_crs_rad!(self, p => {
-            let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-            p.forward(lon, lat)
-        }, {
+        match self {
             Self::Epsg3857 => (mx, my),
             Self::WorldMercator => {
                 let (lon, lat) = mercator_to_lonlat_deg(mx, my);
                 world_mercator_forward(lon, lat)
             }
             Self::Geographic => mercator_to_lonlat_deg(mx, my),
+            _ => self.project_3857(mx, my),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn project_3857(&self, mx: f64, my: f64) -> (f64, f64) {
+        match_crs_rad!(self, p => {
+            let (lon, lat) = mercator_to_lonlat_rad(mx, my);
+            p.forward(lon, lat)
+        }, {
+            Self::Epsg3857 | Self::WorldMercator | Self::Geographic => unreachable!("handled by from_3857"),
             Self::DatumShifted { inner, helmert } => {
                 let (lon, lat) = mercator_to_lonlat_deg(mx, my);
                 let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon, lat);
@@ -1136,10 +1145,19 @@ impl CrsModel {
     /// `Option<(f64, f64)>` interface with unclamped Web Mercator projection over `(-90°, +90°)`.
     #[inline(always)]
     pub fn from_lonlat_deg(&self, lon_deg: f64, lat_deg: f64) -> (f64, f64) {
-        match_crs_rad!(self, p => p.forward(lon_deg.to_radians(), lat_deg.to_radians()), {
+        match self {
             Self::Epsg3857 => lonlat_deg_to_mercator(lon_deg, lat_deg),
             Self::WorldMercator => world_mercator_forward(lon_deg, lat_deg),
             Self::Geographic => (lon_deg, lat_deg),
+            _ => self.project_lonlat_deg(lon_deg, lat_deg),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn project_lonlat_deg(&self, lon_deg: f64, lat_deg: f64) -> (f64, f64) {
+        match_crs_rad!(self, p => p.forward(lon_deg.to_radians(), lat_deg.to_radians()), {
+            Self::Epsg3857 | Self::WorldMercator | Self::Geographic => unreachable!("handled by from_lonlat_deg"),
             Self::DatumShifted { inner, helmert } => {
                 let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon_deg, lat_deg);
                 inner.from_lonlat_deg(dlon, dlat)
