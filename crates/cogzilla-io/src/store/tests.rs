@@ -582,6 +582,26 @@ fn cog_store_builder_configures_caches_allowlist_and_coalescing() {
 }
 
 #[tokio::test]
+async fn byte_store_validated_ranges_use_configured_gap_and_span() {
+    use crate::byte_store::ByteStore;
+    use crate::test_http::{MockHttpServer, MockResponse};
+
+    let server = MockHttpServer::spawn(|req| {
+        assert_eq!(req.header("if-match"), Some("\"v1\""));
+        MockResponse::range_bytes(&req, b"0123456789").header("ETag", "\"v1\"")
+    })
+    .await;
+    let mut store = CogStore::new(1024);
+    store.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(Duration::ZERO, 1, 4));
+    let reqs = [7, 4, 2, 0].map(|offset| TileByteReq { slot: 0, offset, len: 1 });
+    let validator = crate::RemoteValidator { etag: Some("\"v1\"".into()), last_modified: None };
+    let bytes = store.get_ranges_validated(&server.url(), &reqs, 4, Some(&validator)).await.unwrap();
+    assert_eq!(bytes.concat(), b"7420");
+    // The span cap splits at offset 4 and the gap threshold splits at offset 7.
+    assert_eq!(server.hits(), 3);
+}
+
+#[tokio::test]
 async fn byte_range_conversions_with_memory_byte_store_and_cog_store() {
     use crate::ByteRange;
     use crate::byte_store::{ByteStore, MemoryByteStore};
