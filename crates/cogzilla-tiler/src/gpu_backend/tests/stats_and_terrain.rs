@@ -289,7 +289,7 @@ fn slab_key_folds_overrides_and_supports_large_grids() {
     let huge_blocks: Vec<Option<&cogzilla_codec::DecodedBand>> = vec![None; 256];
     let huge_grid = BandSource::new(256, 2048, 256, 8, 0, 0, 1, 256, &huge_blocks);
     let k_huge = source_slab_key(42, 0, DecodeMask::Apply, 0, &huge_grid).expect("grid >= 256 supported");
-    assert_eq!(k_huge.grid_h, 256);
+    assert_eq!(k_huge.raw.grid_h, 256);
 
     let z0 = ZarrGpuSourceKey {
         store_url: "file:///tmp/a.zarr",

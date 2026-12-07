@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use cogzilla_gpu::{
-    CoalescedJob, CoalescedOutput, GpuInstr, GpuOp, GpuPixelOutput, MultiBandSlabKey, pack_rgb_lut,
+    CoalescedJob, CoalescedOutput, GpuInstr, GpuOp, GpuPixelOutput, pack_rgb_lut,
 };
 use cogzilla_kernel::expr_vm::{GPU_MAX_BANDS, GPU_MAX_OPS, Op};
 use cogzilla_kernel::{BandSource, ExprProgram, ResampleMode, SpectralExpr};
@@ -88,7 +88,7 @@ impl GpuBackend {
 
     pub(super) fn prepare_bbox_instrs(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         instrs: &[GpuInstr],
@@ -145,7 +145,7 @@ impl GpuBackend {
     /// Built-in `SpectralExpr` GPU render with an explicit 256-entry RGB LUT.
     pub(super) fn try_render_bbox_spectral_with_lut(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         expr: SpectralExpr,
@@ -159,7 +159,7 @@ impl GpuBackend {
     /// `.f32`, and multi-scene mosaic routes.
     pub(super) fn try_render_bbox_spectral_f32(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         expr: SpectralExpr,
@@ -182,7 +182,7 @@ impl GpuBackend {
 
     pub(super) fn try_render_bbox_instrs(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         instrs: &[GpuInstr],
@@ -198,7 +198,7 @@ impl GpuBackend {
     /// `.f32`, and mosaic routes (reusing `multi_slab_cache`).
     pub(super) fn try_render_bbox_expr_f32(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         prog: &ExprProgram,
@@ -210,7 +210,7 @@ impl GpuBackend {
 
     pub(super) fn try_render_bbox_instrs_f32(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         instrs: &[GpuInstr],

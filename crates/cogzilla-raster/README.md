@@ -11,7 +11,7 @@ Format-agnostic raster vocabulary shared across all [Cogzilla](https://github.co
 - **Aligned raster slabs & checked samples**: `BandData` (`sample`), `BandValidity`, `Sample`, `SampleValue`, `AlignedF32Slab`, `DecodedBand`, `DecodedTile`, `BlockStats`.
 - **Web Mercator (`EPSG:3857`)**: `TileCoord`, `tile_bounds_3857`, `tile_ground_dxy_3857`, `lonlat_deg_to_mercator`, `lonlat_deg_to_mercator_checked`, `mercator_to_lonlat_deg`.
 - **Georeferencing**: `GeoKeys`, `GcpPoly`, `GcpFit`, `fit_gcps`, `RpcCoeffs`, `is_geographic_epsg`, `WGS84_LIKE_GCS`.
-- **Algorithm & GPU descriptors**: `DemAlgorithm`, `CurvatureKind`, `OpennessKind`, `ComplexMode`, `SpeckleAlgorithm`, `PansharpenMethod`, `PansharpenParams`, `TemporalOp`, `GpuBandStats`, `GpuWeightedBandStats`, `GpuPixelSelection`.
+- **Algorithm descriptors**: `DemAlgorithm`, `CurvatureKind`, `OpennessKind`, `ComplexMode`, `SpeckleAlgorithm`, `PansharpenMethod`, `PansharpenParams`, `TemporalOp`.
 - **Text & numeric utilities**: `text` (`percent_encode_component`, `percent_encode_path`, `percent_decode_utf8`, `xml_escape`, `normalize_path_segments`), `is_valid_mask_sample`, `retype_value_with_mask`, `exact_i64_from_f64`, `exact_u64_from_f64`, `f32_npy_shape`.
 
 ## Installation

@@ -111,7 +111,7 @@ pub(crate) fn compute_f32_band_stats_with_gpu(
 }
 
 fn gpu_band_stats_to_json_impl(
-    gs: &crate::gpu::GpuBandStats,
+    gs: &crate::gpu::ReducedBandStats,
     denom_pixels: usize,
     description: &str,
     opts: &StatsOptions,
@@ -179,7 +179,7 @@ fn gpu_band_stats_to_json_impl(
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub fn gpu_band_stats_to_json(
-    gs: &crate::gpu::GpuBandStats,
+    gs: &crate::gpu::ReducedBandStats,
     denom_pixels: usize,
     description: &str,
     opts: &StatsOptions,
@@ -191,7 +191,7 @@ pub fn gpu_band_stats_to_json(
 
 #[cfg(not(feature = "server-compat"))]
 pub(crate) fn gpu_band_stats_to_json(
-    gs: &crate::gpu::GpuBandStats,
+    gs: &crate::gpu::ReducedBandStats,
     denom_pixels: usize,
     description: &str,
     opts: &StatsOptions,

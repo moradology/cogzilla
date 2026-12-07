@@ -19,7 +19,87 @@ const SCENE_BUF_SPEC: BufSpec = BufSpec {
     max_retained: MAX_RETAINED_SCENE_BYTES,
 };
 
-pub use cogzilla_raster::GpuPixelSelection;
+use cogzilla_kernel::pixel_selection::Selection;
+
+/// Pixel-selection reduction mode for GPU mosaic compositing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuPixelSelection {
+    First,
+    Highest,
+    Lowest,
+    Mean,
+    Median,
+    Stdev,
+    Count,
+    Percentile(u8),
+    Iqr,
+    Medoid,
+}
+
+impl GpuPixelSelection {
+    /// Exhaustive list of all GPU-supported pixel-selection wire modes, ordered by wire code `0..=9`.
+    pub const ALL: [Self; 10] = [
+        Self::First,
+        Self::Highest,
+        Self::Lowest,
+        Self::Mean,
+        Self::Median,
+        Self::Stdev,
+        Self::Count,
+        Self::Percentile(25),
+        Self::Iqr,
+        Self::Medoid,
+    ];
+
+    #[inline(always)]
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::First => 0,
+            Self::Highest => 1,
+            Self::Lowest => 2,
+            Self::Mean => 3,
+            Self::Median => 4,
+            Self::Stdev => 5,
+            Self::Count => 6,
+            Self::Percentile(_) => 7,
+            Self::Iqr => 8,
+            Self::Medoid => 9,
+        }
+    }
+
+    /// Normalized quantile `q in [0, 1]` for `Percentile(p)` (e.g. `p25` -> `0.25`).
+    #[inline(always)]
+    pub const fn quantile(self) -> f32 {
+        match self {
+            Self::Percentile(p) => (p as f32) / 100.0,
+            Self::Median => 0.5,
+            _ => 0.0,
+        }
+    }
+}
+
+impl GpuPixelSelection {
+    /// Map the API-level [`Selection`] onto its GPU shader mode, or `None` for CPU-only
+    /// methods (`LastBand*`, `Quality*`).
+    pub const fn from_selection(sel: Selection) -> Option<Self> {
+        match sel {
+            Selection::First => Some(Self::First),
+            Selection::Highest => Some(Self::Highest),
+            Selection::Lowest => Some(Self::Lowest),
+            Selection::Mean => Some(Self::Mean),
+            Selection::Median => Some(Self::Median),
+            Selection::Stdev => Some(Self::Stdev),
+            Selection::Count => Some(Self::Count),
+            Selection::Percentile(p) => Some(Self::Percentile(p)),
+            Selection::Iqr => Some(Self::Iqr),
+            Selection::Medoid => Some(Self::Medoid),
+            Selection::LastBandLow
+            | Selection::LastBandHigh
+            | Selection::QualityHigh
+            | Selection::QualityLow => None,
+        }
+    }
+}
 
 struct SceneStackLayout {
     plane_stride: usize,

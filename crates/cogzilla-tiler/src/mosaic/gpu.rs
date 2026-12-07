@@ -24,7 +24,6 @@ impl FoldGpuExt for Fold<f32> {
         height: u32,
     ) -> Option<Selected<f32>> {
         let gpu = ctx.gpu.as_deref()?;
-        let gpu_method = self.method().gpu()?;
         let (nb, scenes) = self.held_scenes_for_gpu()?;
         if scenes.len() > 32 || (width as usize).saturating_mul(height as usize) != self.pixels() {
             return None;
@@ -43,7 +42,7 @@ impl FoldGpuExt for Fold<f32> {
                 width,
                 height,
                 input: MosaicCompositeInput::Bands(&band_planes),
-                method: gpu_method,
+                method: self.method(),
                 output: MosaicCompositeOutput::F32,
             })
             .and_then(MosaicCompositeResult::into_f32_bands)?;

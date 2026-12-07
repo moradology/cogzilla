@@ -412,7 +412,7 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                 width: w,
                 height: h,
                 input: MosaicCompositeInput::Single(&refs_med),
-                method: GpuPixelSelection::Median,
+                method: Selection::Median,
                 output: MosaicCompositeOutput::F32,
             })
             .and_then(MosaicCompositeResult::into_f32)
@@ -431,7 +431,7 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                 width: w,
                 height: h,
                 input: MosaicCompositeInput::Single(&refs_mean),
-                method: GpuPixelSelection::Mean,
+                method: Selection::Mean,
                 output: MosaicCompositeOutput::F32,
             })
             .and_then(MosaicCompositeResult::into_f32)
@@ -452,7 +452,7 @@ async fn gpu_cpu_diff_fuzz_historical_regression_pins() {
                 width: w,
                 height: h,
                 input: MosaicCompositeInput::Single(&refs_q),
-                method: GpuPixelSelection::Percentile(25),
+                method: Selection::Percentile(25),
                 output: MosaicCompositeOutput::F32,
             })
             .and_then(MosaicCompositeResult::into_f32)
@@ -1103,7 +1103,7 @@ async fn gpu_cpu_diff_fuzz_all_six_pipelines() {
                 width: dw as u32,
                 height: dh as u32,
                 input: MosaicCompositeInput::Single(&refs),
-                method: gpu_sel,
+                method: cpu_sel,
                 output: MosaicCompositeOutput::F32,
             })
             .and_then(MosaicCompositeResult::into_f32)

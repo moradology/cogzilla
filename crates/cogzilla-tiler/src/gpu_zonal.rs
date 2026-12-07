@@ -9,7 +9,7 @@ use cogzilla_zonal::{
     weighted_valid_percent_and_masked,
 };
 
-use crate::gpu::{GpuBackend, GpuInstr, GpuWeightedBandStats};
+use crate::gpu::{GpuBackend, ReducedWeightedBandStats};
 
 struct GpuZonalWeights {
     row_areas: Vec<f32>,
@@ -89,7 +89,7 @@ struct WeightedGpuStatsFormat<'a> {
 }
 
 fn weighted_gpu_stats_to_json(
-    gs: &GpuWeightedBandStats,
+    gs: &ReducedWeightedBandStats,
     fmt: WeightedGpuStatsFormat<'_>,
 ) -> serde_json::Value {
     let WeightedGpuStatsFormat {
@@ -254,31 +254,13 @@ pub fn try_gpu_weighted_polygon_exprs(
         return None;
     }
 
-    let mut compiled: Vec<(Vec<GpuInstr>, u32)> = Vec::with_capacity(exprs.len());
-    for (_, prog) in exprs {
-        let mut instrs = GpuBackend::compile_expr_to_gpu(prog).ok()?;
-        let mut band_mask = 0u32;
-        let mut slot_remap: Vec<u32> = Vec::with_capacity(prog.used_bands.len());
-        for &b1 in &prog.used_bands {
-            let shared_idx = band_bufs.iter().position(|(k, _)| *k == b1)?;
-            slot_remap.push(shared_idx as u32);
-            band_mask |= 1u32 << (shared_idx as u32);
-        }
-        for ins in &mut instrs {
-            if ins.opcode == 1 {
-                let local = ins.imm_u32 as usize;
-                ins.imm_u32 = *slot_remap.get(local)?;
-            }
-        }
-        compiled.push((instrs, band_mask));
+    if !exprs.iter().all(|(_, prog)| GpuBackend::supports_expr(prog)) {
+        return None;
     }
-
+    let band_ids: Vec<u16> = band_bufs.iter().map(|(k, _)| *k).collect();
     let weights = prepare_gpu_zonal_weights(cov, win_h, area_model, opts)?;
     let raw_slices: Vec<&[f32]> = band_bufs.iter().map(|(_, b)| b.as_slice()).collect();
-    let expr_refs: Vec<(&[GpuInstr], u32)> = compiled
-        .iter()
-        .map(|(ins, mask)| (ins.as_slice(), *mask))
-        .collect();
+    let progs: Vec<&cogzilla_kernel::ExprProgram> = exprs.iter().map(|(_, prog)| prog).collect();
     let cfg = crate::gpu_types::WeightedZonalConfig {
         covs: &weights.cov_f32,
         win_w,
@@ -290,7 +272,7 @@ pub fn try_gpu_weighted_polygon_exprs(
         hist_range: opts.histogram_range,
         percentiles: &weights.pcts,
     };
-    let gs_list = gpu.try_reduce_weighted_zonal_expr_stats(&raw_slices, &expr_refs, &cfg)?;
+    let gs_list = gpu.try_reduce_weighted_zonal_expr_stats(&band_ids, &raw_slices, &progs, &cfg)?;
     if gs_list.iter().any(|gs| gs.valid_pixels == 0) {
         return None;
     }

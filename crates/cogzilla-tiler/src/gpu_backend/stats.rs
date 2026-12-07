@@ -3,7 +3,7 @@
 
 use cogzilla_gpu::{
     CoalescedJob, CoalescedOutput, GpuBandStats, GpuInstr, GpuWeightedBandStats,
-    MultiBandSlabKey, SlabKey, WeightedStatsRequest,
+    WeightedStatsRequest,
 };
 use cogzilla_kernel::{BandSource, SpectralExpr};
 
@@ -37,7 +37,7 @@ impl GpuBackend {
         num_bins: usize,
         hist_range: Option<(f64, f64)>,
         percentiles: &[f64],
-    ) -> Option<GpuBandStats> {
+    ) -> Option<ReducedBandStats> {
         if !self.ctx.is_healthy() {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
@@ -60,6 +60,7 @@ impl GpuBackend {
         }
         let mut guard = self.lock_or_fallback(&self.stats)?;
         self.map_gpu_result(guard.reduce_f32(pixels, nodata_f32, num_bins, hist_range, percentiles))
+            .map(Into::into)
     }
 
     /// Single-submit GPU weighted zonal statistics across one or more aligned bands sharing
@@ -69,7 +70,7 @@ impl GpuBackend {
         &self,
         bands: &[&[f32]],
         cfg: &WeightedZonalConfig<'_>,
-    ) -> Option<Vec<GpuWeightedBandStats>> {
+    ) -> Option<Vec<ReducedWeightedBandStats>> {
         if !self.ctx.is_healthy() {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
@@ -100,6 +101,7 @@ impl GpuBackend {
                 percentiles: cfg.percentiles,
             },
         ))
+        .map(|v| v.into_iter().map(Into::into).collect())
     }
 
     /// 1-pass fused GPU expression VM + single-submit weighted zonal statistics across `E`
@@ -108,15 +110,19 @@ impl GpuBackend {
     /// and gates `Auto` deterministically (`512×512` unified for 1 expr, `256×256` otherwise).
     pub(crate) fn try_reduce_weighted_zonal_expr_stats(
         &self,
+        band_ids: &[u16],
         raw_bands: &[&[f32]],
-        exprs: &[(&[GpuInstr], u32)],
+        progs: &[&ExprProgram],
         cfg: &WeightedZonalConfig<'_>,
-    ) -> Option<Vec<GpuWeightedBandStats>> {
+    ) -> Option<Vec<ReducedWeightedBandStats>> {
         if !self.ctx.is_healthy() {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
-        if GpuEligibility::bands(raw_bands.len()).is_err() || exprs.is_empty() {
+        if GpuEligibility::bands(raw_bands.len()).is_err()
+            || progs.is_empty()
+            || band_ids.len() != raw_bands.len()
+        {
             self.record_fallback(GpuFallbackReason::Unsupported);
             return None;
         }
@@ -124,13 +130,34 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
         }
-        if !self.decide_deterministic_gpu(GpuOp::WeightedStats, cfg.covs.len(), exprs.len()) {
+        if !self.decide_deterministic_gpu(GpuOp::WeightedStats, cfg.covs.len(), progs.len()) {
             return None;
         }
+        // Compile each program and remap its band slots onto the shared `raw_bands` order.
+        let mut compiled: Vec<(Vec<GpuInstr>, u32)> = Vec::with_capacity(progs.len());
+        for prog in progs {
+            let mut instrs = Self::compile_expr_to_gpu(prog).ok()?;
+            let mut band_mask = 0u32;
+            let mut slot_remap: Vec<u32> = Vec::with_capacity(prog.used_bands.len());
+            for &b1 in &prog.used_bands {
+                let shared_idx = band_ids.iter().position(|k| *k == b1)?;
+                slot_remap.push(shared_idx as u32);
+                band_mask |= 1u32 << (shared_idx as u32);
+            }
+            for ins in &mut instrs {
+                if ins.opcode == 1 {
+                    let local = ins.imm_u32 as usize;
+                    ins.imm_u32 = *slot_remap.get(local)?;
+                }
+            }
+            compiled.push((instrs, band_mask));
+        }
+        let exprs: Vec<(&[GpuInstr], u32)> =
+            compiled.iter().map(|(ins, mask)| (ins.as_slice(), *mask)).collect();
         let mut guard = self.lock_or_fallback(&self.weighted_stats)?;
         self.map_gpu_result(guard.reduce_weighted_exprs(
             raw_bands,
-            exprs,
+            &exprs,
             WeightedStatsRequest {
                 covs: cfg.covs,
                 win_w: cfg.win_w,
@@ -143,13 +170,14 @@ impl GpuBackend {
                 percentiles: cfg.percentiles,
             },
         ))
+        .map(|v| v.into_iter().map(Into::into).collect())
     }
 
     /// 1-pass fused GPU single-band resampling + band statistics/histogram/percentiles
     /// (`CoalescedJob::WithStats` — zero `f32` readback, zero re-upload, 12 KB readback).
     pub(super) fn try_render_bbox_single_band_stats(
         &self,
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         stats: BboxStatsSpec<'_>,
@@ -163,7 +191,7 @@ impl GpuBackend {
         if !self.decide_deterministic_gpu(GpuOp::Stats, dst_w.saturating_mul(dst_h), 1) {
             return None;
         }
-        let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
+        let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k.raw));
         let (_active, _guard) = self.enter_in_flight();
         let (slab, base_col, base_row) = self.resolve_source_slab(cache_key, warm_slab, src)?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
@@ -200,7 +228,7 @@ impl GpuBackend {
     /// (`CoalescedJob::WithStats` — zero `f32` readback, zero re-upload, 12 KB readback).
     pub(super) fn try_render_bbox_spectral_stats(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         expr: SpectralExpr,
@@ -212,7 +240,7 @@ impl GpuBackend {
 
     pub(super) fn try_render_bbox_instrs_stats(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         instrs: Vec<GpuInstr>,
@@ -231,7 +259,7 @@ impl GpuBackend {
         if !self.decide_deterministic_gpu(GpuOp::Stats, dst_w.saturating_mul(dst_h), 1) {
             return None;
         }
-        let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
+        let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k.raw));
         let (_active, _guard) = self.enter_in_flight();
         let (slab, base_col, base_row) = self.resolve_multiband_slab(cache_key, warm_slab, srcs)?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
@@ -295,7 +323,7 @@ impl GpuBackend {
         }
         let job = match input {
             super::dem_terrain::DemInput::Single { cache_key, src } => {
-                let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
+                let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k.raw));
                 let (_active, _guard) = self.enter_in_flight();
                 let (slab, base_col, base_row) =
                     self.resolve_source_slab(cache_key, warm_slab, src)?;
@@ -316,7 +344,7 @@ impl GpuBackend {
             }
             super::dem_terrain::DemInput::Expr(expr) => {
                 let instrs = compiled_expr?;
-                let warm_slab = expr.cache_key.and_then(|k| self.multi_slab_cache.get(&k));
+                let warm_slab = expr.cache_key.and_then(|k| self.multi_slab_cache.get(&k.raw));
                 let (_active, _guard) = self.enter_in_flight();
                 let (slab, base_col, base_row) =
                     self.resolve_multiband_slab(expr.cache_key, warm_slab, expr.srcs)?;
@@ -346,4 +374,32 @@ impl GpuBackend {
         )
     }
 
+}
+
+impl From<GpuBandStats> for ReducedBandStats {
+    fn from(g: GpuBandStats) -> Self {
+        let GpuBandStats {
+            total_pixels, valid_pixels, masked_pixels, valid_percent, min, max, mean, sum, std,
+            median, majority, minority, unique_bins, percentiles, hist_counts, hist_edges,
+        } = g;
+        Self {
+            total_pixels, valid_pixels, masked_pixels, valid_percent, min, max, mean, sum, std,
+            median, majority, minority, unique_bins, percentiles, hist_counts, hist_edges,
+        }
+    }
+}
+
+impl From<GpuWeightedBandStats> for ReducedWeightedBandStats {
+    fn from(g: GpuWeightedBandStats) -> Self {
+        let GpuWeightedBandStats {
+            valid_pixels, masked_pixels, count_cov, sum_cov, w_total, area_valid_m2, min, max,
+            mean, std, median, majority, minority, unique_bins, percentiles, hist_counts,
+            hist_edges,
+        } = g;
+        Self {
+            valid_pixels, masked_pixels, count_cov, sum_cov, w_total, area_valid_m2, min, max,
+            mean, std, median, majority, minority, unique_bins, percentiles, hist_counts,
+            hist_edges,
+        }
+    }
 }

@@ -420,7 +420,7 @@ fn gpu_bbox_result_accessors_extract_matching_variant() {
     let b2 = GpuBboxResult::Bytes(Bytes::from_static(b"ok"));
     assert!(b2.into_stats().is_none());
 
-    let stats = GpuBandStats {
+    let stats = ReducedBandStats {
         total_pixels: 4,
         valid_pixels: 4,
         masked_pixels: 0,

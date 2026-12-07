@@ -13,33 +13,71 @@ use cogzilla_kernel::{
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use cogzilla_proj::CoordPlan;
 
-/// Shared plain-data GPU types re-exported directly from `cogzilla-raster`
-/// (identical across GPU and CPU-only builds; cannot drift).
-pub use cogzilla_raster::{DecodeMask, GpuBandStats, GpuPixelSelection, GpuWeightedBandStats};
+pub use cogzilla_raster::DecodeMask;
 
-#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-pub use cogzilla_gpu::{GpuInstr, MultiBandSlabKey, SlabKey};
-
-/// Stub matching `cogzilla_gpu::GpuInstr` (16-byte POD instruction; field layout pinned by
-/// a compile-time assertion in `gpu_backend/mod.rs`).
-#[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
-#[derive(Clone, Copy, Debug)]
-pub struct GpuInstr {
-    pub opcode: u32,
-    pub imm_u32: u32,
-    pub imm_f32: f32,
-    pub _pad: u32,
+/// Opaque VRAM single-band slab cache key.
+///
+/// Carries a `cogzilla_gpu::SlabKey` on GPU builds and is zero-sized otherwise, so the
+/// request/result types stay identical across builds without naming GPU wire types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SlabCacheKey {
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub(crate) raw: cogzilla_gpu::SlabKey,
 }
 
-/// Stub re-export matching `cogzilla_gpu::SlabKey`.
-#[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
+/// Opaque VRAM multi-band slab cache key (see [`SlabCacheKey`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SlabKey;
+pub struct MultiBandCacheKey {
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub(crate) raw: cogzilla_gpu::MultiBandSlabKey,
+}
 
-/// Stub re-export matching `cogzilla_gpu::MultiBandSlabKey`.
-#[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct MultiBandSlabKey;
+/// Complete TiTiler-compatible band statistics reduced on the GPU, as plain data.
+///
+/// Converted from `cogzilla_gpu::GpuBandStats` inside the GPU backend only.
+#[derive(Debug, Clone)]
+pub struct ReducedBandStats {
+    pub total_pixels: usize,
+    pub valid_pixels: usize,
+    pub masked_pixels: usize,
+    pub valid_percent: f64,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub mean: Option<f64>,
+    pub sum: f64,
+    pub std: Option<f64>,
+    pub median: Option<f64>,
+    pub majority: Option<f64>,
+    pub minority: Option<f64>,
+    pub unique_bins: usize,
+    pub percentiles: Vec<(f64, Option<f64>)>,
+    pub hist_counts: Vec<u64>,
+    pub hist_edges: Vec<f64>,
+}
+
+/// Coverage-/area-weighted zonal statistics reduced on the GPU, as plain data.
+///
+/// Converted from `cogzilla_gpu::GpuWeightedBandStats` inside the GPU backend only.
+#[derive(Debug, Clone)]
+pub struct ReducedWeightedBandStats {
+    pub valid_pixels: usize,
+    pub masked_pixels: usize,
+    pub count_cov: f64,
+    pub sum_cov: f64,
+    pub w_total: f64,
+    pub area_valid_m2: f64,
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
+    pub std: f64,
+    pub median: f64,
+    pub majority: f64,
+    pub minority: f64,
+    pub unique_bins: usize,
+    pub percentiles: Vec<(f64, f64)>,
+    pub hist_counts: Vec<f64>,
+    pub hist_edges: Vec<f64>,
+}
 
 /// Structured reason why an [`ExprProgram`] cannot be translated to GPU WGSL VM bytecode
 /// and must fall back to CPU evaluation.
@@ -339,7 +377,7 @@ pub struct MosaicCompositeRequest<'a> {
     pub width: u32,
     pub height: u32,
     pub input: MosaicCompositeInput<'a>,
-    pub method: GpuPixelSelection,
+    pub method: cogzilla_kernel::pixel_selection::Selection,
     pub output: MosaicCompositeOutput,
 }
 
@@ -375,7 +413,7 @@ impl MosaicCompositeResult {
 }
 
 /// Identity descriptor for a Zarr array slice + freshness validator + longitude-wrap state,
-/// used to derive collision-free GPU [`SlabKey`] / [`MultiBandSlabKey`] values.
+/// used to derive collision-free GPU [`SlabCacheKey`] / [`MultiBandCacheKey`] values.
 #[cfg(feature = "zarr")]
 #[derive(Clone, Debug)]
 pub struct ZarrGpuSourceKey<'a> {
@@ -396,18 +434,18 @@ pub struct ZarrGpuSourceKey<'a> {
 #[derive(Debug)]
 pub enum GpuBboxBands<'a> {
     Single {
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         src: &'a BandSource<'a>,
     },
     Dem {
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         src: &'a BandSource<'a>,
         algorithm: DemAlgorithm,
         dx_m: f32,
         dy_m: f32,
     },
     DemFromExpr {
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         srcs: &'a [BandSource<'a>],
         prog: &'a ExprProgram,
         algorithm: DemAlgorithm,
@@ -415,52 +453,52 @@ pub enum GpuBboxBands<'a> {
         dy_m: f32,
     },
     Terrain {
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         src: &'a BandSource<'a>,
         algorithm: DemAlgorithm,
     },
     TerrainFromExpr {
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         srcs: &'a [BandSource<'a>],
         prog: &'a ExprProgram,
         algorithm: DemAlgorithm,
     },
     Spectral {
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         srcs: &'a [BandSource<'a>],
         expr: SpectralExpr,
     },
     Expr {
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         srcs: &'a [BandSource<'a>],
         prog: &'a ExprProgram,
     },
     Rgb {
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         srcs: &'a [BandSource<'a>; 3],
     },
     SarRgb {
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         srcs: &'a [BandSource<'a>; 2],
     },
     ExprRgb {
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         unique_bands: &'a [u16],
         srcs: &'a [BandSource<'a>],
         progs: &'a [ExprProgram; 3],
     },
     MultiBand {
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         srcs: &'a [BandSource<'a>],
     },
     Speckle {
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         srcs: &'a [BandSource<'a>],
         algorithm: SpeckleAlgorithm,
         post: Option<SpectralExpr>,
     },
     Pansharpen {
-        ms_cache_key: Option<MultiBandSlabKey>,
+        ms_cache_key: Option<MultiBandCacheKey>,
         ms_srcs: &'a [BandSource<'a>],
         pan_cog_id: u64,
         pan_ifd_idx: usize,
@@ -548,7 +586,7 @@ pub enum GpuBboxOutput<'a> {
 #[derive(Debug)]
 pub enum GpuBboxResult {
     Bytes(Bytes),
-    Stats(GpuBandStats),
+    Stats(ReducedBandStats),
 }
 
 impl GpuBboxResult {
@@ -559,7 +597,7 @@ impl GpuBboxResult {
         }
     }
 
-    pub fn into_stats(self) -> Option<GpuBandStats> {
+    pub fn into_stats(self) -> Option<ReducedBandStats> {
         match self {
             Self::Stats(s) => Some(s),
             _ => None,
@@ -587,7 +625,7 @@ pub struct WeightedZonalConfig<'a> {
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PansharpenDualRequest<'a> {
-    pub ms_cache_key: Option<MultiBandSlabKey>,
+    pub ms_cache_key: Option<MultiBandCacheKey>,
     pub ms_coords: BboxCoordSource<'a>,
     pub ms_srcs: &'a [BandSource<'a>],
     pub pan_cog_id: u64,

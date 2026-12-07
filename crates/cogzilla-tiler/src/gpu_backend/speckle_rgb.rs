@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_gpu::{
     CoalescedJob, CoalescedOutput, GpuBandStats, GpuColorFormula, GpuColormapMode, GpuOp,
-    GpuPixelOutput, GpuSpecklePost, MultiBandSlabKey, OwnedCoordPlan, pack_rgb_lut,
+    GpuPixelOutput, GpuSpecklePost, OwnedCoordPlan, pack_rgb_lut,
 };
 use cogzilla_kernel::{
     BandSource, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SpectralExpr,
@@ -31,7 +31,7 @@ impl GpuBackend {
     #[allow(clippy::too_many_arguments)]
     fn resolve_multiband_plan(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         op: GpuOp,
@@ -61,7 +61,7 @@ impl GpuBackend {
     #[allow(clippy::too_many_arguments)]
     fn build_speckle_job(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         speckle: SpeckleFilterSpec,
@@ -130,7 +130,7 @@ impl GpuBackend {
 
     pub(super) fn prepare_bbox_speckle_lut(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         speckle: SpeckleFilterSpec,
@@ -164,7 +164,7 @@ impl GpuBackend {
 
     pub(super) fn prepare_bbox_speckle_rgb(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         speckle: SpeckleFilterSpec,
@@ -196,7 +196,7 @@ impl GpuBackend {
 
     pub(super) fn prepare_bbox_speckle_f32(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         speckle: SpeckleFilterSpec,
@@ -225,7 +225,7 @@ impl GpuBackend {
 
     pub(super) fn try_render_bbox_speckle_with_lut(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         speckle: SpeckleFilterSpec,
@@ -239,7 +239,7 @@ impl GpuBackend {
 
     pub(super) fn try_render_bbox_speckle_rgb(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         speckle: SpeckleFilterSpec,
@@ -254,7 +254,7 @@ impl GpuBackend {
 
     pub(super) fn try_render_bbox_speckle_f32(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         speckle: SpeckleFilterSpec,
@@ -269,7 +269,7 @@ impl GpuBackend {
 
     pub(super) fn try_render_bbox_speckle_stats(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         speckle: SpeckleFilterSpec,
@@ -293,7 +293,7 @@ impl GpuBackend {
         if !self.decide_deterministic_gpu(GpuOp::Stats, dst_w.saturating_mul(dst_h), 1) {
             return None;
         }
-        let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
+        let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k.raw));
         let (_active, _guard) = self.enter_in_flight();
         let (slab, base_col, base_row) = self.resolve_multiband_slab(cache_key, warm_slab, srcs)?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
@@ -322,7 +322,7 @@ impl GpuBackend {
 
     pub(super) fn prepare_bbox_rgb(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>; 3],
         opts: RgbRenderOpts<'_>,
@@ -372,7 +372,7 @@ impl GpuBackend {
 
     pub(super) fn try_render_bbox_lupton_rgb_f32(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>; 3],
         params: &LuptonParams,
@@ -434,7 +434,7 @@ impl GpuBackend {
         };
 
         let (active, _guard) = self.enter_in_flight();
-        let warm_ms = req.ms_cache_key.and_then(|k| self.multi_slab_cache.get(&k));
+        let warm_ms = req.ms_cache_key.and_then(|k| self.multi_slab_cache.get(&k.raw));
         let pan_key = source_slab_key(
             req.pan_cog_id,
             req.pan_ifd_idx,
@@ -442,7 +442,7 @@ impl GpuBackend {
             req.pan_band0,
             req.pan_src,
         );
-        let warm_pan = pan_key.and_then(|k| self.slab_cache.get(&k));
+        let warm_pan = pan_key.and_then(|k| self.slab_cache.get(&k.raw));
         let ms_upload: usize = if warm_ms.is_some() {
             0
         } else {
@@ -568,7 +568,7 @@ impl GpuBackend {
     /// (`Separable`, `Grid2D`, or `Exact2D` for `/cog/preview`, `/cog/bbox`, `/cog/feature`, and tiles).
     pub(super) fn try_render_bbox_rgb(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>; 3],
         opts: RgbRenderOpts<'_>,
@@ -581,7 +581,7 @@ impl GpuBackend {
 
     pub(super) fn try_render_bbox_lupton_rgb(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>; 3],
         opts: LuptonRenderOpts<'_>,
@@ -609,7 +609,7 @@ impl GpuBackend {
 
     pub(super) fn prepare_bbox_sar_rgb(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>; 2],
         opts: RgbRenderOpts<'_>,
@@ -654,7 +654,7 @@ impl GpuBackend {
     /// and `GpuMultiBandCache`) for `/cog/preview`, `/cog/bbox`, `/cog/feature`, and tiles.
     pub(super) fn try_render_bbox_sar_rgb(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>; 2],
         opts: RgbRenderOpts<'_>,
@@ -714,7 +714,7 @@ impl GpuBackend {
 
     pub(super) fn prepare_bbox_multiband_f32(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         resample: ResampleMode,
@@ -743,7 +743,7 @@ impl GpuBackend {
     /// for `.npy`, Float32 `.tif`, and `.f32` scientific ML tensor cubes (`1..=8` bands).
     pub(super) fn try_render_bbox_multiband_f32(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>],
         resample: ResampleMode,

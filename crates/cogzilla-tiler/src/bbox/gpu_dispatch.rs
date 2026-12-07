@@ -10,8 +10,8 @@ use cogzilla_kernel::{
 
 use crate::plan::RenderStyle;
 use crate::gpu::{
-    BboxCoordSource, DecodeMask, GpuBackend, GpuBandStats, GpuBboxBands, GpuBboxOutput,
-    GpuBboxResult, MultiBandSlabKey, PreparedGpuBboxJob, SlabKey,
+    BboxCoordSource, DecodeMask, GpuBackend, ReducedBandStats, GpuBboxBands, GpuBboxOutput,
+    GpuBboxResult, MultiBandCacheKey, PreparedGpuBboxJob, SlabCacheKey,
 };
 
 use super::sampler::BboxSampler;
@@ -54,7 +54,7 @@ impl<'a> GpuBboxDispatcher<'a> {
         }
     }
 
-    fn mb_key(&self, b1s: &[u16], srcs: &[BandSource<'_>]) -> Option<MultiBandSlabKey> {
+    fn mb_key(&self, b1s: &[u16], srcs: &[BandSource<'_>]) -> Option<MultiBandCacheKey> {
         (self.sampler.num_cogs == 1)
             .then(|| {
                 GpuBackend::multiband_key(self.primary_id, self.ifd_idx, self.decode_mask, b1s, srcs)
@@ -65,7 +65,7 @@ impl<'a> GpuBboxDispatcher<'a> {
     fn with_single_src<R>(
         &self,
         b1: u16,
-        f: impl FnOnce(Option<SlabKey>, &BandSource<'_>) -> Option<R>,
+        f: impl FnOnce(Option<SlabCacheKey>, &BandSource<'_>) -> Option<R>,
     ) -> Option<R> {
         let refs = self.sampler.band_refs(b1);
         let src = self.sampler.make_src(&refs);
@@ -79,7 +79,7 @@ impl<'a> GpuBboxDispatcher<'a> {
     fn with_band_srcs<R>(
         &self,
         b1s: &[u16],
-        f: impl FnOnce(Option<MultiBandSlabKey>, &[BandSource<'_>]) -> Option<R>,
+        f: impl FnOnce(Option<MultiBandCacheKey>, &[BandSource<'_>]) -> Option<R>,
     ) -> Option<R> {
         let ref_vecs: Vec<_> = b1s.iter().map(|&b| self.sampler.band_refs(b)).collect();
         let srcs: Vec<_> = ref_vecs.iter().map(|r| self.sampler.make_src(r)).collect();
@@ -336,7 +336,7 @@ impl<'a> GpuBboxDispatcher<'a> {
         &self,
         bands: &RenderStyle,
         stats_out: &GpuBboxOutput<'_>,
-    ) -> Option<GpuBandStats> {
+    ) -> Option<ReducedBandStats> {
         let res = match bands {
             RenderStyle::SingleBand { band_1based, .. } => self.dispatch_single(*band_1based, stats_out),
             RenderStyle::ExprVm { prog, .. } => self.dispatch_expr(prog, stats_out),

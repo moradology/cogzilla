@@ -1,5 +1,5 @@
 use super::*;
-use crate::gpu::GpuBandStats;
+use crate::gpu::ReducedBandStats;
 use cogzilla_io::MemoryByteStore;
 
 fn default_opts() -> StatsOptions {
@@ -95,7 +95,7 @@ fn gpu_band_stats_to_json_covers_empty_constant_values_and_prebinned_paths() {
     };
 
     // 1. valid_pixels == 0 -> empty band stats JSON.
-    let empty_gs = GpuBandStats {
+    let empty_gs = ReducedBandStats {
         total_pixels: 10,
         valid_pixels: 0,
         masked_pixels: 10,
@@ -120,7 +120,7 @@ fn gpu_band_stats_to_json_covers_empty_constant_values_and_prebinned_paths() {
     assert_eq!(empty_json["description"], "zero");
 
     // 2. values = Some(...) recomputes histogram counts from values and rounds valid_percent.
-    let gs = GpuBandStats {
+    let gs = ReducedBandStats {
         total_pixels: 3,
         valid_pixels: 2,
         masked_pixels: 1,
@@ -148,7 +148,7 @@ fn gpu_band_stats_to_json_covers_empty_constant_values_and_prebinned_paths() {
     assert_eq!(with_vals["histogram"][0], serde_json::json!([1, 0, 0, 1]));
 
     // 3. values = None with constant min == max puts all valid_pixels in one bin.
-    let const_gs = GpuBandStats {
+    let const_gs = ReducedBandStats {
         total_pixels: 5,
         valid_pixels: 5,
         masked_pixels: 0,
@@ -179,7 +179,7 @@ fn gpu_band_stats_to_json_covers_empty_constant_values_and_prebinned_paths() {
     // A fused readback cannot recover exact ranks without the sample plane.
     assert!(gpu_band_stats_to_json(&gs, 3, "vals", &opts, HistDtype::Float32, None).is_none());
     let values = [0.0, 0.25, 1024.0, 1024.0];
-    let binned = GpuBandStats { min: Some(0.0), max: Some(1024.0), valid_pixels: 4,
+    let binned = ReducedBandStats { min: Some(0.0), max: Some(1024.0), valid_pixels: 4,
         median: Some(0.75), majority: Some(0.5), unique_bins: 2, ..gs };
     let exact = gpu_band_stats_to_json(&binned, 4, "b1", &opts, HistDtype::Float32, Some(&values)).unwrap();
     assert_eq!((&exact["median"], &exact["majority"], &exact["unique"]), (&serde_json::json!(0.25), &serde_json::json!(1024.0), &serde_json::json!(3)));

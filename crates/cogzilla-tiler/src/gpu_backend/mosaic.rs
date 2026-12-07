@@ -57,9 +57,11 @@ impl GpuBackend {
         &self,
         req: &MosaicCompositeRequest<'_>,
     ) -> Option<MosaicCompositeResult> {
+        // CPU-only methods (`LastBand*`, `Quality*`) have no GPU shader mode.
+        let method = GpuPixelSelection::from_selection(req.method)?;
         // Admission: health + `in_flight` accounting held for the whole composite.
         let ticket = self.admit()?;
-        let (width, height, method) = (req.width, req.height, req.method);
+        let (width, height) = (req.width, req.height);
         if width == 0 || height == 0 {
             self.record_fallback(GpuFallbackReason::InvalidDimensions);
             return None;
