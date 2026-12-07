@@ -480,6 +480,7 @@ jobs:
           cargo check -p cogzilla-zonal --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-catalog --no-default-features --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-tiler --no-default-features --target wasm32-unknown-unknown --locked
+          cargo check -p cogzilla-tiler --no-default-features --features pmtiles --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked
       - name: Check portable scalar wasm32 build (no simd128)
         run: |

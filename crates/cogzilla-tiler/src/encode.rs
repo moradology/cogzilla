@@ -553,6 +553,7 @@ mod compat {
 }
 
 /// Unpack interleaved RGBA8 bytes into 3 CHW `f32` planes (0.0..=255.0 where alpha > 0, else NaN).
+// Callers: zarr/render_encode.rs and pmtiles::general (gated behind native-io + !wasm32).
 #[cfg(any(
     feature = "zarr",
     all(feature = "pmtiles", feature = "native-io", not(target_arch = "wasm32"))
