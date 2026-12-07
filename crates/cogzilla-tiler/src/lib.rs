@@ -281,9 +281,7 @@ pub use cogzilla_io::{
     validate_content_range_headers,
 };
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
-pub use cogzilla_kernel::pixel_selection::{
-    Fold, PixelSelectionError, Sample, Selected, Selection,
-};
+pub use cogzilla_kernel::pixel_selection::{PixelSelectionError, Selection};
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, LuptonParams,
