@@ -314,6 +314,7 @@ export class SharedFetchPool {
     this._inFlightSpans = new Map();
     // Event-driven free-socket wakeup callbacks for stalled-stream hedging
     this._slotWaiters = new Set();
+    this._activeHedges = 0;
     this._adaptiveSeq = 0;
     // CORS preflight warm-up gate: serializes the first request per `(url, header-set)`
     // until response headers arrive so Chromium caches the OPTIONS preflight instead of
@@ -603,6 +604,8 @@ export class SharedFetchPool {
     const headers = new Headers();
     if (rec.status === 206 && rec.start !== null && rec.end !== null) {
       headers.set('content-range', `bytes ${rec.start}-${rec.end}/${rec.total ?? '*'}`);
+    } else if (rec.status === 416 && rec.total != null) {
+      headers.set('content-range', `bytes */${rec.total}`);
     }
     if (rec.etag) headers.set('etag', rec.etag);
     if (rec.lastModified) headers.set('last-modified', rec.lastModified);
@@ -996,7 +999,15 @@ export class SharedFetchPool {
           } else {
             buf = new Uint8Array(await resp.arrayBuffer());
           }
-          const cr = resp.status === 200 ? null : parseContentRange(resp.headers.get('content-range'));
+          const rawCr = resp.headers.get('content-range');
+          const cr = resp.status === 200 ? null : parseContentRange(rawCr);
+          const unsatisfiableTotal =
+            resp.status === 416 && rawCr
+              ? (() => {
+                  const m = /^bytes\s+\*\/(\d+)$/i.exec(rawCr.trim());
+                  return m ? Number(m[1]) : null;
+                })()
+              : null;
           const maxAgeMs = parseMaxAgeMs(resp.headers);
           const ageMs = maxAgeMs !== null ? parseAgeMs(resp.headers) : 0;
           const nowAtStore = this._now();
@@ -1027,7 +1038,7 @@ export class SharedFetchPool {
                 ? (cappedContentLength ?? buf.byteLength)
                 : cr
                   ? cr.total
-                  : null,
+                  : unsatisfiableTotal,
             bytes: buf,
             status: resp.status,
             etag: resp.headers.get('etag'),
@@ -1115,6 +1126,7 @@ export class SharedFetchPool {
           flight.aborted = true;
           if (this._inFlight.get(flightKey) === flight) {
             this._inFlight.delete(flightKey);
+            this._notifySlotFreed();
           }
           flight.releaseGate?.('aborted');
           this._stats.abortedOriginFetches += 1;
@@ -1286,10 +1298,6 @@ export class SharedFetchPool {
     this._usedBytes = 0;
   }
 
-  /**
-   * Enable or disable W3 cross-worker bounded adaptive byte-range coalescing.
-   * Pass `null` / `false` to disable, or `{ initialMs: 3, extendMs: 2, maxDeadlineMs: 10, maxGapBytes: 32768, maxSpanBytes: 4*1024*1024 }`.
-   */
   _notifySlotFreed() {
     if (this._slotWaiters.size === 0) return;
     const cbs = Array.from(this._slotWaiters);
@@ -1303,9 +1311,14 @@ export class SharedFetchPool {
 
     const primaryAc = new AbortController();
     const hedgeAc = new AbortController();
+    let winnerAc = null;
     const onParentAbort = () => {
-      primaryAc.abort();
-      hedgeAc.abort();
+      if (winnerAc) {
+        winnerAc.abort();
+      } else {
+        primaryAc.abort();
+        hedgeAc.abort();
+      }
     };
     parentSignal?.addEventListener('abort', onParentAbort, { once: true });
 
@@ -1317,13 +1330,15 @@ export class SharedFetchPool {
       let firstErr = null;
       let timer = null;
 
-      const cleanup = () => {
+      const clearPending = (keepParentAbort = false) => {
         if (timer !== null) {
           clearTimeout(timer);
           timer = null;
         }
         this._slotWaiters.delete(tryHedge);
-        parentSignal?.removeEventListener('abort', onParentAbort);
+        if (!keepParentAbort) {
+          parentSignal?.removeEventListener('abort', onParentAbort);
+        }
       };
 
       const win = (resp, isHedge) => {
@@ -1332,7 +1347,8 @@ export class SharedFetchPool {
           return;
         }
         settled = true;
-        cleanup();
+        winnerAc = isHedge ? hedgeAc : primaryAc;
+        clearPending(true);
         if (isHedge) {
           this._stats.hedgeWins += 1;
           primaryAc.abort();
@@ -1346,7 +1362,7 @@ export class SharedFetchPool {
         if (settled) return;
         if (parentSignal?.aborted) {
           settled = true;
-          cleanup();
+          clearPending(false);
           reject(makeAbortError());
           return;
         }
@@ -1356,7 +1372,7 @@ export class SharedFetchPool {
         // Only reject once both primary and hedge (if started) have failed, or if primary failed before hedge and we abort
         if (primaryFailed && (!hedgeStarted || hedgeFailed)) {
           settled = true;
-          cleanup();
+          clearPending(false);
           reject(firstErr);
         }
       };
@@ -1373,23 +1389,28 @@ export class SharedFetchPool {
         }
         this._slotWaiters.delete(tryHedge);
         if (settled || parentSignal?.aborted) return;
-        if (this._inFlight.size + (this._activeHedges || 0) >= 6) {
+        if (this._inFlight.size + this._activeHedges >= 6) {
           this._slotWaiters.add(tryHedge);
           timer = setTimeout(tryHedge, 100);
           return;
         }
         hedgeStarted = true;
         this._stats.hedgesFired += 1;
-        this._activeHedges = (this._activeHedges || 0) + 1;
+        this._activeHedges += 1;
+        let hedgeReleased = false;
+        const releaseHedge = () => {
+          if (hedgeReleased) return;
+          hedgeReleased = true;
+          this._activeHedges = Math.max(0, this._activeHedges - 1);
+          this._notifySlotFreed();
+        };
         this.baseFetch(url, { ...forwardInit, signal: hedgeAc.signal }).then(
           (resp) => {
-            this._activeHedges = Math.max(0, (this._activeHedges || 1) - 1);
-            this._notifySlotFreed();
             win(resp, true);
+            releaseHedge();
           },
           (err) => {
-            this._activeHedges = Math.max(0, (this._activeHedges || 1) - 1);
-            this._notifySlotFreed();
+            releaseHedge();
             fail(err, true);
           },
         );
@@ -1511,7 +1532,7 @@ export class SharedFetchPool {
         if (received >= knownLen * 0.65) return;
         // Wait for a free socket (counting both primary flights AND active hedges!)
         // so multiple stalled streams never stampede and saturate the 6-socket pool.
-        if (this._inFlight.size + (this._activeHedges || 0) >= 6) {
+        if (this._inFlight.size + this._activeHedges >= 6) {
           this._slotWaiters.add(checkStall);
           stallTimer = setTimeout(checkStall, recheckMs);
           return;
@@ -1533,7 +1554,7 @@ export class SharedFetchPool {
         if (resumeStart > explicitRange.end) return;
 
         this._stats.hedgesFired += 1;
-        this._activeHedges = (this._activeHedges || 0) + 1;
+        this._activeHedges += 1;
         const hedgeHeaders = new Headers(forwardInit.headers);
         hedgeHeaders.set('Range', `bytes=${resumeStart}-${explicitRange.end}`);
 
@@ -1545,11 +1566,14 @@ export class SharedFetchPool {
               signal: hedgeAc.signal,
             });
             const hedgeValidator = getValidator(hResp.headers);
+            const hedgeCr = parseContentRange(hResp.headers.get('content-range'));
             if (
               settled ||
               hResp.status !== 206 ||
               !hResp.body ||
-              hedgeValidator !== primaryValidator
+              hedgeValidator !== primaryValidator ||
+              !hedgeCr ||
+              hedgeCr.start !== resumeStart
             ) {
               hResp.body?.cancel?.().catch(() => {});
               return;
@@ -1585,7 +1609,7 @@ export class SharedFetchPool {
           } catch {
             // Ignore hedge errors; primary is still running!
           } finally {
-            this._activeHedges = Math.max(0, (this._activeHedges || 1) - 1);
+            this._activeHedges = Math.max(0, this._activeHedges - 1);
             this._notifySlotFreed();
             try {
               hedgeReader?.releaseLock?.();
@@ -1600,6 +1624,10 @@ export class SharedFetchPool {
     });
   }
 
+  /**
+   * Enable or disable W3 cross-worker bounded adaptive byte-range coalescing.
+   * Pass `null` / `false` to disable, or `{ initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4*1024*1024 }`.
+   */
   setAdaptiveCoalesce(cfg) {
     this._adaptiveCoalesce = cfg ? {
       initialMs: cfg.initialMs ?? 3,
@@ -1641,6 +1669,8 @@ export class SharedFetchPool {
       const pending = Array.from(this._adaptiveGroups.values());
       this._adaptiveGroups.clear();
       for (const group of pending) {
+        if (group.flushed) continue;
+        group.flushed = true;
         if (group.timer != null) {
           clearTimeout(group.timer);
           group.timer = null;
@@ -1707,6 +1737,7 @@ export class SharedFetchPool {
             alreadyCovered = true;
             break;
           }
+          if (compatible) continue;
           const spanStart = Math.min(ex.start, item.start);
           const spanEnd = Math.max(ex.end, item.end);
           if (
@@ -1905,6 +1936,9 @@ export class SharedFetchPool {
       const splitTarget = targetParallel > 0 ? targetParallel : 4;
       const minSplitBytes = cfg.minSplitSpanBytes ?? 3500 * 1024;
       const splitSpanAt = (span) => {
+        // Never split a lone oversized individual request; route it through the single-fetch path
+        // so bounded 200-fallback memory caps apply before headers arrive.
+        if (span.items.length === 1 && span.items[0].len > cfg.maxSpanBytes) return [span];
         const spanLen = span.end - span.start + 1;
         const mid = span.start + Math.floor(spanLen / 2) - 1;
         const lo = span.start + Math.floor(spanLen * 0.35);
@@ -1987,10 +2021,10 @@ export class SharedFetchPool {
     for (const [it, count] of itemSpanCounts.entries()) {
       if (count > 1) {
         assemblers.set(it, {
-          item: it,
           remaining: count,
-          buf: new Uint8Array(it.len),
-          actualEnd: 0,
+          buf: null,
+          parts: [],
+          releaseSiblings: [],
           validator: undefined,
           etag: null,
           lm: null,
@@ -2018,227 +2052,307 @@ export class SharedFetchPool {
 
   _dispatchPlannedSpan(group, ws, assemblers, cfg) {
     const enableStreaming = cfg.streaming !== false;
-    {
-      const spanStart = ws.start;
-      const spanEnd = ws.end;
-      const pending = [];
-      for (const it of ws.items) {
-        const acc = assemblers.get(it);
-        if (!acc) {
-          pending.push(it);
-          continue;
-        }
-        const pStart = Math.max(it.start, spanStart);
-        const pEnd = Math.min(it.end, spanEnd);
-        const pLen = pEnd - pStart + 1;
-        const part = {
-          start: pStart,
-          end: pEnd,
-          len: pLen,
+    const spanStart = ws.start;
+    const spanEnd = ws.end;
+    const pending = [];
+    const hdrs = new Headers(group.reqHeaders);
+    hdrs.set('Range', `bytes=${spanStart}-${spanEnd}`);
+    const ac = new AbortController();
+
+    // Deferred release helper wired after `livePending` is initialized.
+    let livePending = 0;
+    const releaseSpanFor = (part) => {
+      if (part.resolved || part._spanAborted) return;
+      part._spanAborted = true;
+      livePending -= 1;
+      part._cleanup?.();
+      if (livePending <= 0) ac.abort();
+    };
+
+    for (const it of ws.items) {
+      const acc = assemblers.get(it);
+      if (!acc) {
+        pending.push(it);
+        continue;
+      }
+      const pStart = Math.max(it.start, spanStart);
+      const pEnd = Math.min(it.end, spanEnd);
+      const pLen = pEnd - pStart + 1;
+      const partRec = { start: pStart, end: pEnd, len: pLen, received: -1 };
+      acc.parts.push(partRec);
+
+      const abortOtherParts = () => {
+        for (const fn of acc.releaseSiblings) fn();
+        acc.releaseSiblings.length = 0;
+      };
+
+      const fallbackCoherentReload = () => {
+        if (acc.settled) return;
+        acc.settled = true;
+        abortOtherParts();
+        const fbHdrs = new Headers(group.reqHeaders);
+        fbHdrs.set('Range', `bytes=${it.start}-${it.end}`);
+        this.fetch(group.url, {
+          method: 'GET',
+          headers: fbHdrs,
+          cache: 'reload',
           signal: it.signal,
-          aborted: false,
-          resolved: false,
-          _onSlice: (slice, etag, lm, totalStr) => {
-            if (acc.settled || it.aborted || it.signal?.aborted) return;
-            const partVal = etag ? `etag:${etag.trim()}` : lm ? `lm:${lm.trim()}` : null;
-            if (acc.validator === undefined) {
-              acc.validator = partVal;
-              acc.etag = etag;
-              acc.lm = lm;
-              acc.totalStr = totalStr;
-            } else if (acc.validator !== partVal) {
-              // Validator rotated mid-flight across split sub-spans: fall back to single fetch.
-              acc.settled = true;
-              const fbHdrs = new Headers(group.reqHeaders);
-              fbHdrs.set('Range', `bytes=${it.start}-${it.end}`);
-              this.fetch(group.url, {
-                method: 'GET',
-                headers: fbHdrs,
-                cache: 'reload',
-                signal: it.signal,
-                _bypassAdaptive: true,
-                _bypassInFlightSpan: true,
-              }).then(
-                (resp) => {
-                  if (it.resolved || it.aborted) return;
-                  it.resolved = true;
-                  it._cleanup?.();
-                  it.resolve(resp);
-                },
-                (err) => {
-                  if (it.resolved || it.aborted) return;
-                  it.resolved = true;
-                  it._cleanup?.();
-                  it.reject(err);
-                },
-              );
-              return;
-            }
-            const dstOff = pStart - it.start;
-            const copyLen = Math.min(slice.byteLength, acc.buf.byteLength - dstOff);
-            if (copyLen > 0) {
-              acc.buf.set(copyLen === slice.byteLength ? slice : slice.subarray(0, copyLen), dstOff);
-              if (dstOff + copyLen > acc.actualEnd) acc.actualEnd = dstOff + copyLen;
-            }
-            acc.remaining -= 1;
-            if (acc.remaining === 0) {
-              acc.settled = true;
-              if (it.resolved || it.aborted) return;
-              it.resolved = true;
-              it._cleanup?.();
-              const out = acc.actualEnd < acc.buf.byteLength ? acc.buf.subarray(0, acc.actualEnd) : acc.buf;
-              const outHdrs = new Headers();
-              outHdrs.set('content-length', String(out.byteLength));
-              outHdrs.set('content-range', `bytes ${it.start}-${it.start + out.byteLength - 1}/${acc.totalStr}`);
-              if (acc.etag) outHdrs.set('etag', acc.etag);
-              if (acc.lm) outHdrs.set('last-modified', acc.lm);
-              it.resolve(new Response(out, { status: 206, headers: outHdrs }));
-            }
-          },
-          resolve: (resp) => {
-            // Non-206 fallback (e.g., 200 OK or 4xx) on a split part
-            if (acc.settled || it.aborted || it.resolved) return;
-            acc.settled = true;
+          _bypassAdaptive: true,
+          _bypassInFlightSpan: true,
+        }).then(
+          (resp) => {
+            if (it.resolved || it.aborted) return;
             it.resolved = true;
             it._cleanup?.();
             it.resolve(resp);
           },
-          reject: (err) => {
-            if (acc.settled || it.aborted || it.resolved) return;
-            acc.settled = true;
+          (err) => {
+            if (it.resolved || it.aborted) return;
             it.resolved = true;
             it._cleanup?.();
             it.reject(err);
           },
-        };
-        pending.push(part);
-      }
+        );
+      };
 
-      const hdrs = new Headers(group.reqHeaders);
-      hdrs.set('Range', `bytes=${spanStart}-${spanEnd}`);
-      const ac = new AbortController();
-
-      // Sort pending items by end byte ascending for O(1) streaming wakeup checks.
-      pending.sort((a, b) => a.end - b.end);
-      let pendingHead = 0;
-      let livePending = pending.length;
-
-      for (const it of pending) {
-        if (it.signal) {
-          const onSpanAbort = () => {
-            if (it.resolved || it._spanAborted) return;
-            it._spanAborted = true;
-            livePending -= 1;
-            if (livePending <= 0) ac.abort();
-          };
-          it.signal.addEventListener('abort', onSpanAbort, { once: true });
-          const prevClean = it._cleanup;
-          it._cleanup = () => {
-            prevClean?.();
-            it.signal.removeEventListener('abort', onSpanAbort);
-          };
-        }
-      }
-
-      const deliverSubrange = (it, buf, etag, lm, totalStr) => {
-        if (it.resolved || it.aborted || it._spanAborted) return;
+      const finalizeAssembler = () => {
+        acc.settled = true;
+        if (it.resolved || it.aborted) return;
         it.resolved = true;
-        livePending -= 1;
         it._cleanup?.();
-        const relStart = it.start - spanStart;
-        const relEnd = relStart + it.len;
-        const slice = buf.slice(relStart, Math.min(relEnd, buf.byteLength));
-        if (it._onSlice) {
-          it._onSlice(slice, etag, lm, totalStr);
+        const total = acc.totalStr !== '*' ? Number(acc.totalStr) : null;
+        acc.parts.sort((a, b) => a.start - b.start);
+        let validLen = 0;
+        let eofReached = false;
+        for (const pr of acc.parts) {
+          if (pr.received < 0) {
+            it.reject(new Error('Incomplete split range response'));
+            return;
+          }
+          if (eofReached) {
+            if (pr.received !== 0) {
+              it.reject(new Error('Inconsistent split range response after EOF'));
+              return;
+            }
+            continue;
+          }
+          if (pr.received < pr.len) {
+            if (total !== null && Number.isFinite(total) && pr.start + pr.received === total) {
+              validLen += pr.received;
+              eofReached = true;
+            } else {
+              it.reject(new Error('Truncated split range response'));
+              return;
+            }
+          } else {
+            validLen += pr.received;
+          }
+        }
+        if (validLen === 0 && total !== null && Number.isFinite(total) && it.start >= total) {
+          const outHdrs = new Headers({ 'content-range': `bytes */${total}` });
+          it.resolve(new Response(null, { status: 416, headers: outHdrs }));
           return;
         }
+        const raw = acc.buf || new Uint8Array(0);
+        const out = validLen < raw.byteLength ? raw.subarray(0, validLen) : raw;
         const outHdrs = new Headers();
-        outHdrs.set('content-length', String(slice.byteLength));
-        outHdrs.set('content-range', `bytes ${it.start}-${it.start + slice.byteLength - 1}/${totalStr}`);
-        if (etag) outHdrs.set('etag', etag);
-        if (lm) outHdrs.set('last-modified', lm);
-        it.resolve(new Response(slice, { status: 206, headers: outHdrs }));
+        outHdrs.set('content-length', String(out.byteLength));
+        outHdrs.set('content-range', `bytes ${it.start}-${it.start + out.byteLength - 1}/${acc.totalStr}`);
+        if (acc.etag) outHdrs.set('etag', acc.etag);
+        if (acc.lm) outHdrs.set('last-modified', acc.lm);
+        it.resolve(new Response(out, { status: 206, headers: outHdrs }));
       };
 
-      let streamMeta = null;
-      const onStreamChunk = enableStreaming
-        ? (buf, received, resp) => {
-            if (!streamMeta) {
-              const etag = resp.headers.get('etag');
-              const lm = resp.headers.get('last-modified');
-              const cr = resp.headers.get('content-range');
-              const totalMatch = cr && /\/(\d+|\*)$/.exec(cr);
-              streamMeta = { etag, lm, totalStr: totalMatch ? totalMatch[1] : '*' };
-            }
-            while (pendingHead < pending.length) {
-              const it = pending[pendingHead];
-              if (it.resolved || it.aborted || it._spanAborted) {
-                pendingHead += 1;
-                continue;
-              }
-              const relEnd = it.end - spanStart + 1;
-              if (relEnd > received) break;
-              pendingHead += 1;
-              if (received < spanEnd - spanStart + 1) {
-                this._stats.streamedEarlyWakeups += 1;
-              }
-              deliverSubrange(it, buf, streamMeta.etag, streamMeta.lm, streamMeta.totalStr);
+      const part = {
+        start: pStart,
+        end: pEnd,
+        len: pLen,
+        signal: it.signal,
+        aborted: false,
+        resolved: false,
+        _onSlice: (slice, etag, lm, totalStr) => {
+          if (acc.settled || it.aborted || it.signal?.aborted) return;
+          const partVal = etag ? `etag:${etag.trim()}` : lm ? `lm:${lm.trim()}` : null;
+          // Without a validator (ETag/Last-Modified), separate split GETs cannot prove object
+          // identity; fall back to a single coherent reload GET.
+          if (partVal === null) {
+            fallbackCoherentReload();
+            return;
+          }
+          if (acc.validator === undefined) {
+            acc.validator = partVal;
+            acc.etag = etag;
+            acc.lm = lm;
+            if (totalStr !== '*') acc.totalStr = totalStr;
+          } else if (acc.validator !== partVal) {
+            // Validator rotated mid-flight across split sub-spans: fall back to single fetch.
+            fallbackCoherentReload();
+            return;
+          } else if (acc.totalStr === '*' && totalStr !== '*') {
+            acc.totalStr = totalStr;
+          }
+          const dstOff = pStart - it.start;
+          const copyLen = Math.min(slice.byteLength, it.len - dstOff);
+          if (copyLen > 0) {
+            if (!acc.buf) acc.buf = new Uint8Array(it.len);
+            acc.buf.set(copyLen === slice.byteLength ? slice : slice.subarray(0, copyLen), dstOff);
+          }
+          partRec.received = copyLen;
+          acc.remaining -= 1;
+          if (acc.remaining === 0) finalizeAssembler();
+        },
+        resolve: (resp) => {
+          if (acc.settled || it.aborted || it.resolved) return;
+          // A trailing split part past EOF returns 416 `bytes */total`: record it as 0 bytes
+          // so earlier parts covering `[it.start..total-1]` still assemble into a valid 206.
+          if (resp.status === 416) {
+            const cr = resp.headers.get('content-range');
+            const m = cr && /^bytes\s+\*\/(\d+)$/i.exec(cr.trim());
+            const total = m ? Number(m[1]) : acc.totalStr !== '*' ? Number(acc.totalStr) : null;
+            if (total !== null && Number.isFinite(total) && pStart >= total) {
+              acc.totalStr = String(total);
+              partRec.received = 0;
+              acc.remaining -= 1;
+              if (acc.remaining === 0) finalizeAssembler();
+              return;
             }
           }
-        : undefined;
+          // Non-206 fallback (e.g., 200 OK or 4xx/5xx) on a split part: settle and abort siblings.
+          acc.settled = true;
+          abortOtherParts();
+          it.resolved = true;
+          it._cleanup?.();
+          it.resolve(resp);
+        },
+        reject: (err) => {
+          if (acc.settled || it.aborted || it.resolved) return;
+          acc.settled = true;
+          abortOtherParts();
+          it.resolved = true;
+          it._cleanup?.();
+          it.reject(err);
+        },
+      };
+      acc.releaseSiblings.push(() => releaseSpanFor(part));
+      pending.push(part);
+    }
 
-      const isStreamingComplete = () => {
+    // Sort pending items by end byte ascending for O(1) streaming wakeup checks.
+    pending.sort((a, b) => a.end - b.end);
+    let pendingHead = 0;
+    livePending = pending.length;
+
+    for (const it of pending) {
+      if (it.signal) {
+        const onSpanAbort = () => releaseSpanFor(it);
+        it.signal.addEventListener('abort', onSpanAbort, { once: true });
+        const prevClean = it._cleanup;
+        it._cleanup = () => {
+          prevClean?.();
+          it.signal.removeEventListener('abort', onSpanAbort);
+        };
+      }
+    }
+
+    const deliverSubrange = (it, buf, etag, lm, totalStr) => {
+      if (it.resolved || it.aborted || it._spanAborted) return;
+      it.resolved = true;
+      livePending -= 1;
+      it._cleanup?.();
+      const relStart = it.start - spanStart;
+      const relEnd = Math.min(relStart + it.len, buf.byteLength);
+      if (it._onSlice) {
+        // `_onSlice` copies immediately into `acc.buf`, so a zero-copy subarray avoids an extra copy.
+        it._onSlice(buf.subarray(relStart, relEnd), etag, lm, totalStr);
+        return;
+      }
+      const slice = buf.slice(relStart, relEnd);
+      const outHdrs = new Headers();
+      outHdrs.set('content-length', String(slice.byteLength));
+      outHdrs.set('content-range', `bytes ${it.start}-${it.start + slice.byteLength - 1}/${totalStr}`);
+      if (etag) outHdrs.set('etag', etag);
+      if (lm) outHdrs.set('last-modified', lm);
+      it.resolve(new Response(slice, { status: 206, headers: outHdrs }));
+    };
+
+    let streamMeta = null;
+    const onStreamChunk = enableStreaming
+      ? (buf, received, resp) => {
+          if (!streamMeta) {
+            const etag = resp.headers.get('etag');
+            const lm = resp.headers.get('last-modified');
+            const cr = resp.headers.get('content-range');
+            const totalMatch = cr && /\/(\d+|\*)$/.exec(cr);
+            streamMeta = { etag, lm, totalStr: totalMatch ? totalMatch[1] : '*' };
+          }
+          while (pendingHead < pending.length) {
+            const it = pending[pendingHead];
+            if (it.resolved || it.aborted || it._spanAborted) {
+              pendingHead += 1;
+              continue;
+            }
+            const relEnd = it.end - spanStart + 1;
+            if (relEnd > received) break;
+            pendingHead += 1;
+            if (received < spanEnd - spanStart + 1) {
+              this._stats.streamedEarlyWakeups += 1;
+            }
+            deliverSubrange(it, buf, streamMeta.etag, streamMeta.lm, streamMeta.totalStr);
+          }
+        }
+      : undefined;
+
+    const isStreamingComplete = () => {
+      for (let i = pendingHead; i < pending.length; i++) {
+        const it = pending[i];
+        if (!it.resolved && !it.aborted && !it._spanAborted) return false;
+      }
+      return true;
+    };
+
+    this.fetch(group.url, {
+      method: 'GET',
+      headers: hdrs,
+      cache: group.cacheMode,
+      signal: ac.signal,
+      _bypassAdaptive: true,
+      _onStreamChunk: onStreamChunk,
+      _isStreamingComplete: enableStreaming ? isStreamingComplete : undefined,
+    })
+      .then(async (resp) => {
+        // If all items were already delivered via streaming, we are done!
+        if (isStreamingComplete()) return;
+
+        const status = resp.status;
+        const etag = resp.headers.get('etag');
+        const lm = resp.headers.get('last-modified');
+        const cr = resp.headers.get('content-range');
+        const totalMatch = cr && /\/(\d+|\*)$/.exec(cr);
+        const totalStr = totalMatch ? totalMatch[1] : '*';
+        const buf = new Uint8Array(await resp.arrayBuffer());
         for (let i = pendingHead; i < pending.length; i++) {
           const it = pending[i];
-          if (!it.resolved && !it.aborted && !it._spanAborted) return false;
-        }
-        return true;
-      };
-
-      this.fetch(group.url, {
-        method: 'GET',
-        headers: hdrs,
-        cache: group.cacheMode,
-        signal: ac.signal,
-        _bypassAdaptive: true,
-        _onStreamChunk: onStreamChunk,
-        _isStreamingComplete: enableStreaming ? isStreamingComplete : undefined,
-      })
-        .then(async (resp) => {
-          // If all items were already delivered via streaming, we are done!
-          if (isStreamingComplete()) return;
-
-          const status = resp.status;
-          const etag = resp.headers.get('etag');
-          const lm = resp.headers.get('last-modified');
-          const cr = resp.headers.get('content-range');
-          const totalMatch = cr && /\/(\d+|\*)$/.exec(cr);
-          const totalStr = totalMatch ? totalMatch[1] : '*';
-          const buf = new Uint8Array(await resp.arrayBuffer());
-          for (let i = pendingHead; i < pending.length; i++) {
-            const it = pending[i];
-            if (it.resolved || it.aborted || it._spanAborted) continue;
-            if (status === 206) {
-              deliverSubrange(it, buf, etag, lm, totalStr);
-            } else {
-              it.resolved = true;
-              livePending -= 1;
-              it._cleanup?.();
-              it.resolve(new Response(buf.slice(), { status, headers: resp.headers }));
-            }
-          }
-        })
-        .catch((err) => {
-          for (let i = pendingHead; i < pending.length; i++) {
-            const it = pending[i];
-            if (it.resolved || it.aborted || it._spanAborted) continue;
+          if (it.resolved || it.aborted || it._spanAborted) continue;
+          if (status === 206) {
+            deliverSubrange(it, buf, etag, lm, totalStr);
+          } else {
             it.resolved = true;
             livePending -= 1;
             it._cleanup?.();
-            it.reject(err);
+            it.resolve(new Response(buf.slice(), { status, headers: resp.headers }));
           }
-        });
-    }
+        }
+      })
+      .catch((err) => {
+        for (let i = pendingHead; i < pending.length; i++) {
+          const it = pending[i];
+          if (it.resolved || it.aborted || it._spanAborted) continue;
+          it.resolved = true;
+          livePending -= 1;
+          it._cleanup?.();
+          it.reject(err);
+        }
+      });
   }
 
   stats() {
