@@ -136,7 +136,7 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
     }
     const MAX_STATS_BLOCKS: usize = 512;
     const MAX_STATS_MASK_TILES: usize = 65_536;
-    let crs = if poly_mask.is_none() && !cog.index.is_georeferenced {
+    let crs = if poly_mask.is_none() && !cog.index.is_georeferenced() {
         cogzilla_proj::CrsModel::Geographic
     } else {
         engine.get_or_build_crs(cog)?

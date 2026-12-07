@@ -319,18 +319,23 @@ impl IfdMeta {
     }
 }
 
+/// Source of the primary image's georeferencing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Georef {
+    Affine,
+    /// Maximum pixel residual of the ground control point fit.
+    Gcp { residual_px: f64 },
+    RpcOnly,
+    /// Whether RPC metadata was present but could not georeference the image.
+    None { rpc_unusable: bool },
+}
+
 /// Complete parsed metadata index for a single Cloud Optimized GeoTIFF (COG).
 #[derive(Debug, Clone)]
 pub struct CogIndex {
     pub byte_order: ByteOrder,
     pub is_bigtiff: bool,
-    /// False for ungeoreferenced TIFFs (no GeoTransform, GCPs, or valid RPCs).
-    pub is_georeferenced: bool,
-    /// True when the primary IFD has an explicit GeoTransform (`ModelPixelScale`/`ModelTiepoint` or
-    /// `ModelTransformation`) or GCPs (`>= 3` tiepoints). False for RPC-only and ungeoreferenced TIFFs.
-    pub has_geo_transform: bool,
-    /// True when the primary IFD carries `RPCCoefficientTag` (TIFF tag 50844) or `GDAL_METADATA` `domain="RPC"`.
-    pub has_rpc: bool,
+    pub georef: Georef,
     /// Parsed & validated RPC00B rational polynomial camera model (from Tag 50844, Tag 42112,
     /// `.RPB` sidecar, or STAC `rpc:*` fallback).
     pub rpc: Option<Box<crate::rpc::RpcCoeffs>>,
@@ -338,8 +343,6 @@ pub struct CogIndex {
     pub main_ifd_offset: u64,
     /// Byte offsets of each image IFD corresponding 1:1 with `ifds`.
     pub ifd_offsets: Vec<u64>,
-    /// Max pixel residual when georeferenced via Ground Control Points (`ModelTiepointTag`).
-    pub gcp_residual_px: Option<f64>,
     /// `None` means no explicit GDAL_NODATA tag (NaN is still always treated as nodata).
     /// `Some(v)` where `v.is_nan()` means explicit NaN nodata; finite `v` means sentinel nodata.
     pub nodata: Option<f32>,
@@ -374,6 +377,29 @@ pub struct CogIndex {
 }
 
 impl CogIndex {
+    pub fn georef(&self) -> Georef {
+        self.georef
+    }
+
+    pub fn is_georeferenced(&self) -> bool {
+        !matches!(self.georef, Georef::None { .. })
+    }
+
+    pub fn has_geo_transform(&self) -> bool {
+        matches!(self.georef, Georef::Affine | Georef::Gcp { .. })
+    }
+
+    pub fn gcp_residual_px(&self) -> Option<f64> {
+        match self.georef {
+            Georef::Gcp { residual_px } => Some(residual_px),
+            _ => None,
+        }
+    }
+
+    pub fn has_unusable_rpc(&self) -> bool {
+        matches!(self.georef, Georef::None { rpc_unusable: true })
+    }
+
     /// Canonical EPSG code from [`Self::geo_keys`], or `None` when the CRS is user-defined
     /// (`32767`), unspecified (`0` or absent), or a custom projection.
     ///
@@ -458,18 +484,25 @@ impl CogIndex {
     }
 
     /// Attach or override `RpcCoeffs` (e.g. from STAC `rpc:*` metadata or a `.RPB` sidecar).
-    /// When the TIFF has no GeoTransform/GCPs, promotes `is_georeferenced = true` and populates
-    /// nominal degrees-per-pixel tangent transforms across IFDs so `select_ifd` picks overviews accurately.
+    /// Without a GeoTransform or GCPs, use the RPC tangent for overview selection.
     pub fn attach_rpc(&mut self, rpc: RpcCoeffs) {
-        if !rpc.is_valid() {
+        let valid = rpc.is_valid();
+        if self.has_geo_transform() {
+            if valid {
+                self.rpc = Some(Box::new(rpc));
+            }
             return;
         }
-        self.has_rpc = true;
-        if !self.has_geo_transform
-            && let Some(base_aff) = rpc.nominal_tangent_affine()
-            && !self.ifds.is_empty()
-        {
-            self.is_georeferenced = true;
+
+        let Some(base_aff) = valid.then(|| rpc.nominal_tangent_affine()).flatten() else {
+            if matches!(self.georef, Georef::None { .. }) {
+                self.georef = Georef::None { rpc_unusable: true };
+            }
+            return;
+        };
+        self.georef = Georef::RpcOnly;
+        self.rpc = Some(Box::new(rpc));
+        if !self.ifds.is_empty() {
             let bw = self.ifds[0].width.max(1) as f64;
             let bh = self.ifds[0].height.max(1) as f64;
             let mut updated: Vec<IfdMeta> = self.ifds.iter().cloned().collect();
@@ -491,7 +524,6 @@ impl CogIndex {
             }
             self.ifds = updated.into();
         }
-        self.rpc = Some(Box::new(rpc));
     }
 }
 

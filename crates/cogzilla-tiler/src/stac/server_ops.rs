@@ -595,7 +595,7 @@ pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore + crate::stac:
         && height.is_none()
         && !ortho.is_explicitly_requested()
         && let Some(cogs) = cogs_opt
-        && cogs.iter().all(|c| c.index.has_geo_transform)
+        && cogs.iter().all(|c| c.index.has_geo_transform())
         && let Some(exact) = compute_native_exact_multi_cog_expr_stats(
             ctx,
             cogs,

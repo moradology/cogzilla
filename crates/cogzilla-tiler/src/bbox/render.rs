@@ -259,7 +259,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
     };
     let (ground_meters_scale, is_geographic_crs): (Option<(f64, f64)>, bool) = if native_preview {
         if (crs.is_geographic() || matches!(crs, cogzilla_proj::CrsModel::Epsg3857))
-            && primary.index.is_georeferenced
+            && primary.index.is_georeferenced()
         {
             let full = primary.index.full_res();
             let wb = crs.wgs84_bounds(

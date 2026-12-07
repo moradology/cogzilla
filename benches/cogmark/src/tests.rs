@@ -3,7 +3,7 @@ use cogzilla_io::{MemoryByteStore, OpenedCog};
 use cogzilla_proj::tile_bounds_3857;
 use cogzilla_raster::{Affine2D, SampleType};
 use cogzilla_tiff::{
-    ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig, Predictor,
+    ByteOrder, CogIndex, Compression, GeoKeys, Georef, IfdMeta, PlanarConfig, Predictor,
 };
 use cogzilla_tiler::TilerContext;
 
@@ -84,13 +84,10 @@ async fn reader_route_passthrough_is_byte_identical_and_non_generic() {
     let index = CogIndex {
         byte_order: ByteOrder::Little,
         is_bigtiff: false,
-        is_georeferenced: true,
-        has_geo_transform: true,
-        has_rpc: false,
+        georef: Georef::Affine,
         rpc: None,
         main_ifd_offset: 8,
         ifd_offsets: vec![8],
-        gcp_residual_px: None,
         geo_keys: GeoKeys {
             model_type: Some(1),
             projected_cs_type: Some(3857),

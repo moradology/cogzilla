@@ -3,7 +3,7 @@ use cogzilla_raster::{Affine2D, SampleType};
 use crate::gdal_meta::{extract_gdal_rpc_items, parse_gdal_metadata};
 use crate::tags::*;
 use crate::types::{
-    BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, MaskBlockLayout, MaskIfdMeta,
+    BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, Georef, IfdMeta, MaskBlockLayout, MaskIfdMeta,
     PlanarConfig, Predictor, TiffError, photometric_name,
 };
 
@@ -632,11 +632,8 @@ struct CogParseState {
     color_map: Option<Vec<[u8; 4]>>,
     base_grid: Option<(Affine2D, (u32, u32))>,
     base_gcp_poly: Option<crate::gcp::GcpPoly>,
-    is_georeferenced: bool,
-    has_geo_transform: bool,
-    has_rpc: bool,
+    georef: Georef,
     rpc: Option<Box<crate::rpc::RpcCoeffs>>,
-    gcp_residual_px: Option<f64>,
     total_meta_bytes: usize,
     parsed_tag_bytes: usize,
 }
@@ -653,11 +650,8 @@ impl CogParseState {
             color_map: None,
             base_grid: None,
             base_gcp_poly: None,
-            is_georeferenced: true,
-            has_geo_transform: true,
-            has_rpc: false,
+            georef: Georef::Affine,
             rpc: None,
-            gcp_residual_px: None,
             total_meta_bytes: 0,
             parsed_tag_bytes: 0,
         }
@@ -691,6 +685,7 @@ impl CogParseState {
 /// GeoTIFF georeferencing tags decoded from a single IFD (only populated on the first image IFD).
 #[derive(Default)]
 struct RawIfdGeoref {
+    rpc_present: bool,
     pixel_scale: Option<Vec<f64>>,
     tiepoint: Option<Vec<f64>>,
     model_transform: Option<Vec<f64>>,
@@ -701,7 +696,6 @@ struct RawIfdGeoref {
 
 /// All raw tag values decoded from a single IFD before validation and layout resolution.
 struct RawIfdTags {
-    has_rpc_tag: bool,
     rpc_tag_doubles: Option<Vec<f64>>,
     subfile_type: u32,
     width: u32,
@@ -736,7 +730,6 @@ struct RawIfdTags {
 impl Default for RawIfdTags {
     fn default() -> Self {
         Self {
-            has_rpc_tag: false,
             rpc_tag_doubles: None,
             subfile_type: 0,
             width: 0,
@@ -1055,7 +1048,7 @@ fn decode_ifd_tags(
                 }
             }
             TAG_RPC_COEFFICIENT if is_first_image_ifd => {
-                raw.has_rpc_tag = true;
+                raw.georef.rpc_present = true;
                 if entry.ty == TYPE_DOUBLE && entry.count == 92 {
                     state.charge_tag(entry.count, 8)?;
                     raw.rpc_tag_doubles = Some(try_read!(entry.read_typed_vec::<f64>(r)));
@@ -1400,7 +1393,9 @@ fn extract_ifd_georef(
         {
             let fit = crate::gcp::fit_gcps(tp, state.geo_keys.raster_type == Some(2))
                 .ok_or(TiffError::Corrupt("degenerate or collinear GCPs"))?;
-            state.gcp_residual_px = Some(fit.residual_px);
+            state.georef = Georef::Gcp {
+                residual_px: fit.residual_px,
+            };
             (fit.affine, fit.poly)
         } else if let Some(tp) = georef.tiepoint.as_ref()
             && tp.len() >= 12
@@ -1411,14 +1406,15 @@ fn extract_ifd_georef(
         {
             // RPC00B-only TIFF: valid georeferencing via WGS84 rational polynomial model,
             // with nominal degrees-per-pixel tangent affine for IFD overview selection.
-            state.has_geo_transform = false;
-            state.is_georeferenced = true;
+            state.georef = Georef::RpcOnly;
             (aff, None)
         } else {
             // Ungeoreferenced TIFF (U3) or degenerate/zero-scale RPC: allow pixel-space
             // metadata, preview, and statistics while returning 400 on geographic routes.
-            state.has_geo_transform = false;
-            state.is_georeferenced = false;
+            state.georef = Georef::None {
+                rpc_unusable: georef.rpc_present,
+            };
+            state.rpc = None;
             (
                 Affine2D {
                     a: 1.0,
@@ -1462,7 +1458,7 @@ fn extract_ifd_georef(
 fn finalize_single_ifd(
     byte_order: ByteOrder,
     current_ifd_offset: u64,
-    raw: RawIfdTags,
+    mut raw: RawIfdTags,
     state: &mut CogParseState,
 ) -> Result<(), TiffError> {
 
@@ -1507,7 +1503,7 @@ fn finalize_single_ifd(
             .as_deref()
             .map(extract_gdal_rpc_items)
             .unwrap_or_default();
-        state.has_rpc = raw.has_rpc_tag || !xml_items.is_empty();
+        raw.georef.rpc_present |= !xml_items.is_empty();
         state.rpc = raw
             .rpc_tag_doubles
             .as_deref()
@@ -1809,13 +1805,10 @@ fn finalize_cog_index(
     Ok(CogIndex {
         byte_order,
         is_bigtiff,
-        is_georeferenced: state.is_georeferenced,
-        has_geo_transform: state.has_geo_transform,
-        has_rpc: state.has_rpc,
+        georef: state.georef,
         rpc: state.rpc,
         main_ifd_offset,
         ifd_offsets,
-        gcp_residual_px: state.gcp_residual_px,
         nodata: nodata_f64.map(|v| v as f32),
         nodata_f64,
         nodata_i64,

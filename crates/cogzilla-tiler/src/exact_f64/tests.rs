@@ -520,7 +520,7 @@ async fn resampling_modes_native_preview_bounds_errors_and_polygon_mask() {
 
     // 5. Native preview works on a non-georeferenced COG.
     let mut ungeo_index = (*cog.index).clone();
-    ungeo_index.is_georeferenced = false;
+    ungeo_index.georef = cogzilla_tiff::Georef::None { rpc_unusable: false };
     let ungeo_cog = OpenedCog::from_index(502, cog.uri.clone(), ungeo_index);
     let native_req = ExactF64RenderRequest {
         native_preview: true,
@@ -1675,7 +1675,7 @@ async fn alpha_mask_propagation_web_mercator_multitile_and_edge_errors() {
     assert!(zero_dim[0].is_finite());
 
     let mut ungeo_idx = (*cog_mt_f64.index).clone();
-    ungeo_idx.is_georeferenced = false;
+    ungeo_idx.georef = cogzilla_tiff::Georef::None { rpc_unusable: false };
     let ungeo_cog = OpenedCog::from_index(605, cog_mt_f64.uri.clone(), ungeo_idx);
     assert!(matches!(
         render_exact_f64_array_with_ortho(&ctx, &ungeo_cog, &base).await,

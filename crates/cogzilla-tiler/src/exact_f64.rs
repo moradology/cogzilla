@@ -378,7 +378,7 @@ async fn sample_exact_into<S: CogBlockStore>(
     }
     let w = width.clamp(1, 4096) as usize;
     let h = height.clamp(1, 4096) as usize;
-    let crs = if native_preview && !cog.index.is_georeferenced {
+    let crs = if native_preview && !cog.index.is_georeferenced() {
         cogzilla_proj::CrsModel::Geographic
     } else {
         engine.get_or_build_crs(cog)?

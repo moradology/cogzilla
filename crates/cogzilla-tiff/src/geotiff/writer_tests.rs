@@ -260,7 +260,7 @@ fn write_and_check(spec: &GeoTiffSpec<'_>, data: &[u8]) -> Bytes {
     // The repo's own reader agrees.
     let index = parse_cog(&file).expect("cogzilla-tiff opens the file");
     assert_eq!(index.ifds.len(), 1);
-    assert!(index.is_georeferenced);
+    assert!(index.is_georeferenced());
     let full = index.full_res();
     assert_eq!((full.width, full.height), (spec.width, spec.height));
     assert_eq!(full.samples_per_pixel, spec.bands);

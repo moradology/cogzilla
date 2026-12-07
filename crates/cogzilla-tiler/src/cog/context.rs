@@ -468,7 +468,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             (0..reqs.len()).map(|_| None).collect();
 
         if reqs.len() >= 2
-            && cog.index.has_geo_transform
+            && cog.index.has_geo_transform()
             && let Some(gpu) = self.gpu.get()
             && let Ok(crs) = self.get_or_build_crs_arc(cog)
         {

@@ -9,7 +9,7 @@ use crate::geotiff::{
     write_geotiff_typed_f64_with_nodata_and_options, write_geotiff_with_options,
 };
 use crate::types::{
-    Affine2D, BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig,
+    Affine2D, BlockLayout, ByteOrder, CogIndex, Compression, GeoKeys, Georef, IfdMeta, PlanarConfig,
     Predictor,
 };
 
@@ -539,8 +539,7 @@ impl IfdMetaBuilder {
 pub struct CogIndexBuilder {
     ifds: Vec<IfdMeta>,
     geo_keys: GeoKeys,
-    is_georeferenced: bool,
-    has_geo_transform: bool,
+    georef: Georef,
     nodata: Option<f64>,
     scales: Option<Vec<f32>>,
     offsets: Option<Vec<f32>>,
@@ -563,8 +562,7 @@ impl CogIndexBuilder {
                 projected_cs_type: Some(3857),
                 ..GeoKeys::default()
             },
-            is_georeferenced: true,
-            has_geo_transform: true,
+            georef: Georef::Affine,
             nodata: None,
             scales: None,
             offsets: None,
@@ -598,8 +596,11 @@ impl CogIndexBuilder {
         self
     }
     #[must_use] pub fn georeferenced(mut self, is_georeferenced: bool) -> Self {
-        self.is_georeferenced = is_georeferenced;
-        self.has_geo_transform = is_georeferenced;
+        self.georef = if is_georeferenced {
+            Georef::Affine
+        } else {
+            Georef::None { rpc_unusable: false }
+        };
         self
     }
 
@@ -621,13 +622,10 @@ impl CogIndexBuilder {
         CogIndex {
             byte_order: ByteOrder::Little,
             is_bigtiff: false,
-            is_georeferenced: self.is_georeferenced,
-            has_geo_transform: self.has_geo_transform,
-            has_rpc: false,
+            georef: self.georef,
             rpc: None,
             main_ifd_offset: 8,
             ifd_offsets,
-            gcp_residual_px: None,
             nodata: self.nodata.map(|v| v as f32),
             nodata_f64: self.nodata,
             nodata_i64: None,

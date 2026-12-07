@@ -327,7 +327,7 @@ async fn choose_stac_preview_plan_geotiff_missing_epsg_and_rpc() {
     // 2. RPC-active COG with GeoTIFF content type forces Geographic resample.
     let rpc_cog = clone_cog_with_index(&base_cog, 99_002, |idx| {
         idx.rpc = Some(Box::new(sample_rpc()));
-        idx.has_geo_transform = false;
+        idx.georef = cogzilla_tiff::Georef::RpcOnly;
     });
     let rpc_asset = NativeStacAsset::Cog(rpc_cog);
     let plan_rpc_tif = choose_stac_preview_plan(

@@ -38,7 +38,7 @@ pub fn geo_keys_match(a: &cogzilla_tiff::GeoKeys, b: &cogzilla_tiff::GeoKeys) ->
 pub(crate) fn same_source_grid(a: &CogIndex, left: &IfdMeta, b: &CogIndex, right: &IfdMeta) -> bool {
     geo_keys_match(&a.geo_keys, &b.geo_keys)
         && a.rpc == b.rpc
-        && a.has_geo_transform == b.has_geo_transform
+        && a.has_geo_transform() == b.has_geo_transform()
         && left.width == right.width
         && left.height == right.height
         && left.tile_width == right.tile_width

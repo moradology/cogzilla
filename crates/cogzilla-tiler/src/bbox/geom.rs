@@ -53,7 +53,7 @@ pub(super) fn select_ifd_for_bbox_with_affine<S: CogBlockStore>(
     h: usize,
     rpc: Option<&ResolvedCogRpc>,
 ) -> Result<(cogzilla_proj::CrsModel, usize, f64, f64, f64, f64), TilerError> {
-    let crs = if native_preview && !primary.index.is_georeferenced {
+    let crs = if native_preview && !primary.index.is_georeferenced() {
         cogzilla_proj::CrsModel::Geographic
     } else {
         engine.get_or_build_crs(primary)?
