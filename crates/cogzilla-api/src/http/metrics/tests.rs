@@ -483,3 +483,45 @@ fn zarr_and_pmtiles_prometheus_text_matches_exact_exposition_format() {
         )
     );
 }
+
+#[test]
+fn working_memory_busy_burst_and_site_denials_render_on_metrics_and_stats() {
+    let store = std::sync::Arc::new(
+        cogzilla_tiler::CogStore::new(1024 * 1024)
+            .with_working_mem(std::sync::Arc::new(cogzilla_rt::WorkingMemoryBudget::new(1024))),
+    );
+    let engine = TileEngine::with_store(store);
+    let budget = std::sync::Arc::clone(&engine.tiler.working_mem);
+    let limit = budget.limit_bytes();
+    let held = budget.try_acquire(limit).unwrap();
+    budget
+        .try_acquire_at(cogzilla_rt::WorkingMemorySite::BboxRender, 1)
+        .unwrap_err();
+    budget
+        .reject_too_large_at(cogzilla_rt::WorkingMemorySite::NativeZonal, limit + 1);
+
+    let open = parse_and_validate_prometheus(&render_prometheus_metrics(&engine));
+    let get = |p: &ParsedExposition, k: &str| p.raw_series.get(k).copied();
+    assert_eq!(get(&open, "cogzilla_working_memory_busy_active"), Some(1.0));
+    assert_eq!(get(&open, "cogzilla_working_memory_busy_bursts_total"), Some(0.0));
+    assert_eq!(get(&open, "cogzilla_working_memory_rejected_busy_total"), Some(1.0));
+    assert_eq!(
+        get(&open, "cogzilla_working_memory_reservation_denials_total{site=\"bbox_render\",reason=\"busy\"}"),
+        Some(1.0)
+    );
+    assert_eq!(
+        get(&open, "cogzilla_working_memory_reservation_denials_total{site=\"native_zonal\",reason=\"too_large\"}"),
+        Some(1.0)
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    drop(held);
+    let closed = parse_and_validate_prometheus(&render_prometheus_metrics(&engine));
+    assert_eq!(get(&closed, "cogzilla_working_memory_busy_active"), Some(0.0));
+    assert_eq!(get(&closed, "cogzilla_working_memory_busy_bursts_total"), Some(1.0));
+    assert!(get(&closed, "cogzilla_working_memory_busy_burst_duration_ms_total").unwrap() >= 5.0);
+    assert!(get(&closed, "cogzilla_working_memory_busy_burst_duration_ms_max").unwrap() >= 5.0);
+    let stats: serde_json::Value = serde_json::from_str(&render_stats_json(&engine)).unwrap();
+    assert_eq!(stats["working_memory"]["busy_bursts"], 1);
+    assert_eq!(stats["working_memory"]["busy_active"], 0);
+}

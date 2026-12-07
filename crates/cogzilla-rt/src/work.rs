@@ -16,6 +16,8 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 /// Request owner. The shared flag is allocated only when work asks for a probe.
 #[derive(Debug, Default)]
@@ -114,6 +116,15 @@ pub struct WorkingMemorySnapshot {
     pub rejected_busy: u64,
     /// Cumulative number of [`WorkError::TooLarge`] rejections.
     pub rejected_too_large: u64,
+    /// Completed busy bursts: windows from a first [`WorkError::Busy`] rejection until a lease
+    /// release freed headroom.
+    pub busy_bursts: u64,
+    /// Cumulative duration of completed busy bursts in nanoseconds.
+    pub busy_burst_total_ns: u64,
+    /// Longest completed busy burst in nanoseconds.
+    pub busy_burst_max_ns: u64,
+    /// Whether a busy burst is open right now (rejected and no release since).
+    pub busy_active: bool,
 }
 
 /// Reservation call-site label for per-site working-memory denial telemetry.
@@ -225,6 +236,14 @@ pub struct WorkingMemoryBudget {
     peak_bytes: AtomicU64,
     rejected_busy: AtomicU64,
     rejected_too_large: AtomicU64,
+    /// Origin for `busy_since_ns`; only read on a `Busy` rejection or a release in a burst.
+    #[cfg(not(target_arch = "wasm32"))]
+    epoch: Instant,
+    /// Nanos since `epoch` plus one at the first `Busy` rejection of the open burst; 0 when idle.
+    busy_since_ns: AtomicU64,
+    busy_bursts: AtomicU64,
+    busy_burst_total_ns: AtomicU64,
+    busy_burst_max_ns: AtomicU64,
     site_denials: [SiteDenials; 10],
     reclaimers: Reclaimers,
 }
@@ -238,6 +257,12 @@ impl WorkingMemoryBudget {
             peak_bytes: AtomicU64::new(0),
             rejected_busy: AtomicU64::new(0),
             rejected_too_large: AtomicU64::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            epoch: Instant::now(),
+            busy_since_ns: AtomicU64::new(0),
+            busy_bursts: AtomicU64::new(0),
+            busy_burst_total_ns: AtomicU64::new(0),
+            busy_burst_max_ns: AtomicU64::new(0),
             site_denials: std::array::from_fn(|_| SiteDenials::new()),
             reclaimers: Reclaimers::new(),
         }
@@ -313,6 +338,10 @@ impl WorkingMemoryBudget {
             peak_bytes,
             rejected_busy: self.rejected_busy.load(Ordering::Relaxed),
             rejected_too_large: self.rejected_too_large.load(Ordering::Relaxed),
+            busy_bursts: self.busy_bursts.load(Ordering::Relaxed),
+            busy_burst_total_ns: self.busy_burst_total_ns.load(Ordering::Relaxed),
+            busy_burst_max_ns: self.busy_burst_max_ns.load(Ordering::Relaxed),
+            busy_active: self.busy_since_ns.load(Ordering::Relaxed) != 0,
         }
     }
 
@@ -405,12 +434,67 @@ impl WorkingMemoryBudget {
             self.site_denials[site.index()]
                 .busy
                 .fetch_add(1, Ordering::Relaxed);
+            self.open_busy_burst();
             WorkError::Busy {
                 needed: total_needed,
                 available: self.limit_bytes.saturating_sub(live),
                 limit: self.limit_bytes,
             }
         })
+    }
+
+    #[inline]
+    fn elapsed_ns_plus_one(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            (self.epoch.elapsed().as_nanos().min(u64::MAX as u128 - 1) as u64) + 1
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            1
+        }
+    }
+
+    /// Open a busy burst on the first rejection; later rejections in the same burst are a load.
+    #[cold]
+    fn open_busy_burst(&self) {
+        if self.busy_since_ns.load(Ordering::Relaxed) == 0 {
+            let now = self.elapsed_ns_plus_one();
+            if self
+                .busy_since_ns
+                .compare_exchange(0, now, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+                && self.live_bytes.load(Ordering::SeqCst) == 0
+            {
+                // All leases drained between the failed reserve and storing `now`; close
+                // immediately so `busy_active` cannot stay stuck at 1 while idle.
+                self.close_busy_burst();
+            }
+        }
+    }
+
+    /// Close the open busy burst (if any) now that a release freed headroom.
+    #[cold]
+    fn close_busy_burst(&self) {
+        // Sample `now` before clearing the marker so a deschedule after clearing cannot
+        // inflate duration or overlap with a subsequent burst, and a stale release cannot
+        // close a newer burst opened strictly after `now`.
+        let now = self.elapsed_ns_plus_one();
+        let since = self.busy_since_ns.load(Ordering::Acquire);
+        if since == 0 || since > now {
+            return;
+        }
+        if self
+            .busy_since_ns
+            .compare_exchange(since, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let dur = now.saturating_sub(since);
+        self.busy_bursts.fetch_add(1, Ordering::Relaxed);
+        self.busy_burst_total_ns.fetch_add(dur, Ordering::Relaxed);
+        self.busy_burst_max_ns.fetch_max(dur, Ordering::Relaxed);
     }
 
     fn reserve_once(&self, delta: u64) -> Result<(), u64> {
@@ -440,11 +524,15 @@ impl WorkingMemoryBudget {
         if bytes == 0 {
             return;
         }
-        let prev = self.live_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        let prev = self.live_bytes.fetch_sub(bytes, Ordering::SeqCst);
         debug_assert!(
             prev >= bytes,
             "WorkingMemoryBudget underflow: prev={prev}, release={bytes}"
         );
+        // Hot path cost: one load; the cold close runs only while a burst is open.
+        if self.busy_since_ns.load(Ordering::SeqCst) != 0 {
+            self.close_busy_burst();
+        }
     }
 }
 

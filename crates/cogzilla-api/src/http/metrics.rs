@@ -77,7 +77,7 @@ struct GpuSnapshot {
 struct MetricsSnapshot {
     core: [MetricEntry; 17],
     aimd: [MetricEntry; 13],
-    working_memory: [MetricEntry; 5],
+    working_memory: [MetricEntry; 9],
     disk_cache: Option<DiskCacheSnapshot>,
     gpu: Option<GpuSnapshot>,
     #[cfg(feature = "pgstac")]
@@ -307,6 +307,30 @@ impl MetricsSnapshot {
                 "cogzilla_working_memory_rejected_too_large_total",
                 "Total working-memory reservation attempts denied because demand exceeded the budget limit.",
                 wm.rejected_too_large,
+            ),
+            MetricEntry::counter(
+                "busy_bursts",
+                "cogzilla_working_memory_busy_bursts_total",
+                "Completed busy bursts: first Busy rejection until a lease release freed headroom.",
+                wm.busy_bursts,
+            ),
+            MetricEntry::counter(
+                "busy_burst_duration_ms_total",
+                "cogzilla_working_memory_busy_burst_duration_ms_total",
+                "Cumulative duration of completed working-memory busy bursts in milliseconds.",
+                wm.busy_burst_total_ns / 1_000_000,
+            ),
+            MetricEntry::gauge(
+                "busy_burst_duration_ms_max",
+                "cogzilla_working_memory_busy_burst_duration_ms_max",
+                "Longest completed working-memory busy burst in milliseconds.",
+                wm.busy_burst_max_ns / 1_000_000,
+            ),
+            MetricEntry::gauge(
+                "busy_active",
+                "cogzilla_working_memory_busy_active",
+                "1 while a busy burst is open (rejected, no release since), else 0.",
+                u64::from(wm.busy_active),
             ),
         ];
 

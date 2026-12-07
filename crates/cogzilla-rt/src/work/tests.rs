@@ -187,3 +187,28 @@ fn reclaimer_evicts_idle_leases_before_returning_busy() {
     drop(zonal);
     assert_eq!(budget.live_bytes(), 0);
 }
+
+#[test]
+fn busy_burst_duration_recorded_on_release_and_resets_when_idle() {
+    let budget = Arc::new(WorkingMemoryBudget::new(100));
+    let lease = budget.try_acquire(100).unwrap();
+    assert!(!budget.snapshot().busy_active);
+
+    budget.try_acquire(1).unwrap_err();
+    thread::sleep(std::time::Duration::from_millis(5));
+    budget.try_acquire(1).unwrap_err();
+    let open = budget.snapshot();
+    assert!(open.busy_active);
+    assert_eq!((open.rejected_busy, open.busy_bursts), (2, 0));
+
+    drop(lease);
+    let closed = budget.snapshot();
+    assert!(!closed.busy_active);
+    assert_eq!(closed.busy_bursts, 1);
+    assert!(closed.busy_burst_total_ns >= 5_000_000);
+    assert_eq!(closed.busy_burst_max_ns, closed.busy_burst_total_ns);
+
+    // Idle acquire/release does not open or close bursts.
+    drop(budget.try_acquire(10).unwrap());
+    assert_eq!(budget.snapshot().busy_bursts, 1);
+}

@@ -415,10 +415,28 @@ pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Byt
             cogzilla_tiler::WorkError::Cancelled => {
                 json_error_full_resp(HttpErrorClass::ClientClosed.status(), &work_err.to_string())
             }
-            cogzilla_tiler::WorkError::TooLarge { .. } => {
+            cogzilla_tiler::WorkError::TooLarge { needed, limit } => {
+                tracing::warn!(
+                    reason = "too_large",
+                    needed_bytes = *needed,
+                    limit_bytes = *limit,
+                    "working-memory reservation rejected"
+                );
                 json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, &work_err.to_string())
             }
-            cogzilla_tiler::WorkError::Busy { .. } => {
+            cogzilla_tiler::WorkError::Busy {
+                needed,
+                available,
+                limit,
+            } => {
+                tracing::warn!(
+                    reason = "busy",
+                    needed_bytes = *needed,
+                    available_bytes = *available,
+                    limit_bytes = *limit,
+                    live_bytes = limit.saturating_sub(*available),
+                    "working-memory reservation rejected"
+                );
                 let mut resp = json_error_full_resp(
                     StatusCode::SERVICE_UNAVAILABLE,
                     &work_err.to_string(),
