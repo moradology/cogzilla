@@ -240,21 +240,25 @@ impl CogStore {
             && len > 0
             && len <= u32::MAX as u64
         {
-            if let Some(bypass) = self.range_coalescer.try_bypass_sparse(&source) {
-                let res = source.fetch_range(start, end).await;
-                if res.is_ok() {
-                    bypass.finish_ok();
+            match self.range_coalescer.try_bypass_sparse(&source) {
+                Ok(bypass) => {
+                    let res = source.fetch_range(start, end).await;
+                    if res.is_ok() {
+                        bypass.finish_ok();
+                    }
+                    return res;
                 }
-                return res;
+                Err(origin) => {
+                    let mut results = self
+                        .range_coalescer
+                        .fetch_uri_ranges(source, None, &[(start, len as u32)], None, origin)
+                        .await;
+                    return results
+                        .pop()
+                        .unwrap_or_else(|| Ok(bytes::Bytes::new()))
+                        .map_err(IoError::Shared);
+                }
             }
-            let mut results = self
-                .range_coalescer
-                .fetch_uri_ranges(source, None, &[(start, len as u32)], None)
-                .await;
-            return results
-                .pop()
-                .unwrap_or_else(|| Ok(bytes::Bytes::new()))
-                .map_err(IoError::Shared);
         }
         source.fetch_range(start, end).await
     }
@@ -337,24 +341,33 @@ impl CogStore {
 
         let source = self.open_source_unchecked(uri)?;
 
+        let mut sparse_bypass = None;
         if !source.is_local() && ranges.len() == 1 && self.range_coalescer.is_enabled() {
             let (offset, len) = to_offset_len(&ranges[0]);
             if len == 0 {
                 return Ok(vec![bytes::Bytes::new()]);
             }
-            if len <= u32::MAX as u64
-                && offset.checked_add(len).is_some()
-                && self.range_coalescer.try_bypass_sparse(&source).is_none()
-            {
-                let mut results = self
-                    .range_coalescer
-                    .fetch_uri_ranges(source, validator.cloned(), &[(offset, len as u32)], None)
-                    .await;
-                let res = results
-                    .pop()
-                    .unwrap_or_else(|| Ok(bytes::Bytes::new()))
-                    .map_err(IoError::Shared)?;
-                return Ok(vec![res]);
+            if len <= u32::MAX as u64 && offset.checked_add(len).is_some() {
+                match self.range_coalescer.try_bypass_sparse(&source) {
+                    Ok(bypass) => sparse_bypass = Some(bypass),
+                    Err(origin) => {
+                        let mut results = self
+                            .range_coalescer
+                            .fetch_uri_ranges(
+                                source,
+                                validator.cloned(),
+                                &[(offset, len as u32)],
+                                None,
+                                origin,
+                            )
+                            .await;
+                        let res = results
+                            .pop()
+                            .unwrap_or_else(|| Ok(bytes::Bytes::new()))
+                            .map_err(IoError::Shared)?;
+                        return Ok(vec![res]);
+                    }
+                }
             }
         }
 
@@ -446,6 +459,9 @@ impl CogStore {
             };
         }
 
+        if let Some(bypass) = sparse_bypass {
+            bypass.finish_ok();
+        }
         Ok(out)
     }
 

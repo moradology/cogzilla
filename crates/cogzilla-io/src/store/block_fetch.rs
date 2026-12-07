@@ -485,17 +485,21 @@ impl CogStore {
             return Ok(());
         }
         if ctx.no_sidecar_mask && self.range_coalescer.is_enabled() {
-            if let Some(bypass) = self.range_coalescer.try_bypass_sparse(ctx.cog_source) {
-                let res = self
-                    .fetch_remote_coalesced_spans::<APPLY_MASK>(ctx, owned, results)
-                    .await;
-                if res.is_ok() {
-                    bypass.finish_ok();
+            match self.range_coalescer.try_bypass_sparse(ctx.cog_source) {
+                Ok(bypass) => {
+                    let res = self
+                        .fetch_remote_coalesced_spans::<APPLY_MASK>(ctx, owned, results)
+                        .await;
+                    if res.is_ok() {
+                        bypass.finish_ok();
+                    }
+                    res
                 }
-                return res;
+                Err(origin) => {
+                    self.fetch_remote_via_coalescer::<APPLY_MASK>(ctx, owned, results, origin)
+                        .await
+                }
             }
-            self.fetch_remote_via_coalescer::<APPLY_MASK>(ctx, owned, results)
-                .await
         } else {
             self.fetch_remote_coalesced_spans::<APPLY_MASK>(ctx, owned, results)
                 .await
@@ -705,6 +709,7 @@ impl CogStore {
         ctx: &BlockFetchContext<'_>,
         owned: &mut Vec<OwnedBlockSlot>,
         results: &mut [Option<Arc<DecodedTile>>],
+        origin: Option<crate::coalescer::OriginHandle>,
     ) -> Result<(), IoError> {
         let remote_val = ctx.cog.remote_validator().cloned();
         let ranges: Vec<(u64, u32)> = owned
@@ -734,6 +739,7 @@ impl CogStore {
             remote_val,
             &ranges,
             gap_stash,
+            origin,
         );
 
         let byte_order = ctx.cog.index.byte_order;

@@ -52,7 +52,7 @@ async fn coalesces_concurrent_adjacent_ranges_and_prunes_pending_slot() {
 
     // #1997: URI reads clamp at EOF using RangeResponse.total_size; indexed TIFF blocks still require exact length.
     let eof_uri = coalescer
-        .fetch_uri_ranges(src.clone(), None, &[(65_500, 100)], None)
+        .fetch_uri_ranges(src.clone(), None, &[(65_500, 100)], None, None)
         .await;
     assert_eq!(eof_uri[0].as_ref().unwrap().as_ref(), &payload[65_500..]);
     let eof_tiff = coalescer
@@ -563,14 +563,14 @@ async fn adaptive_bypasses_sparse_idle_and_coalesces_staggered_bursts() {
     let src = CogSource::open_remote(&format!("http://{}/adapt.tif", srv.addr()), reqwest::Client::new(), None, Arc::new(crate::backend::IoMetrics::default())).unwrap();
     let coalescer = Arc::new(RemoteRangeCoalescer::new_adaptive(Duration::from_millis(20), Duration::from_millis(50), 64 * 1024, 4 * 1024 * 1024));
 
-    assert!(coalescer.try_bypass_sparse(&src).is_none());
+    assert!(coalescer.try_bypass_sparse(&src).is_err());
     let r0 = coalescer.fetch_ranges(1, src.clone(), None, &[(0, 256)], None).await;
     assert_eq!(r0[0].as_ref().unwrap().as_ref(), &payload[0..256]);
     assert_eq!(gets.load(Ordering::SeqCst), 1);
 
     tokio::time::sleep(Duration::from_millis(25)).await;
-    coalescer.try_bypass_sparse(&src).expect("idle sparse request must bypass").finish_ok();
-    assert!(coalescer.try_bypass_sparse(&src).is_none());
+    coalescer.try_bypass_sparse(&src).ok().expect("idle sparse request must bypass").finish_ok();
+    assert!(coalescer.try_bypass_sparse(&src).is_err());
 
     let (c_a, s_a, c_b, s_b) = (coalescer.clone(), src.clone(), coalescer.clone(), src.clone());
     let h_a = tokio::spawn(async move { c_a.fetch_ranges(2, s_a, None, &[(1024, 256)], None).await });
