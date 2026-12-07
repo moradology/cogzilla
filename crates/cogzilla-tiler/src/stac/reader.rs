@@ -230,6 +230,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> std::fmt::Debug for StacReader<S, Z> {
             .field("asset_names", &self.asset_names)
             .field("slot_bands", &self.slot_bands)
             .field("rewritten_expr", &self.rewritten_expr)
+            .field("default_nodata", &self.default_nodata)
             .finish_non_exhaustive()
     }
 }
@@ -286,9 +287,13 @@ impl<S: CogBlockStore, Z: ZarrByteStore> StacReader<S, Z> {
         opts: &PointOpts,
     ) -> Result<Vec<PointResult>, TilerError> {
         let poly = self.assets.as_polymorphic();
+        let default_nodata = self.default_nodata;
         let futs = poly.into_iter().map(|asset| {
             let ctx = Arc::clone(&self.ctx);
-            let opts = opts.clone();
+            let mut opts = opts.clone();
+            if opts.nodata_override.is_none() {
+                opts.nodata_override = default_nodata;
+            }
             async move {
                 match asset {
                     StacRasterAsset::Cog(cog) => {

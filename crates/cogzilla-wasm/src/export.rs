@@ -539,7 +539,7 @@ fn finish_crop_export(
 ) -> Result<Bytes, WasmError> {
     reconcile_crop_nodata(&mut buf, req.render.nodata, req.render.unscale);
     let buf = match retype_to {
-        Some(target) => retype_buffer_to_sample_type(buf, target),
+        Some(target) => retype_buffer_to_sample_type(buf, target)?,
         None => buf,
     };
     on_progress("encoding", 0.85);
@@ -551,11 +551,14 @@ fn finish_crop_export(
 
 /// Convert a resampled `RasterBuffer` (typically `F32` from `CogReader::read`) back to the
 /// source's native `SampleType` for plain crops (`#1872`), preserving `nodata` on masked pixels.
-fn retype_buffer_to_sample_type(buf: RasterBuffer, target: SampleType) -> RasterBuffer {
+fn retype_buffer_to_sample_type(
+    buf: RasterBuffer,
+    target: SampleType,
+) -> Result<RasterBuffer, WasmError> {
     if let RasterStorage::ContiguousChw { ref data, .. } = *buf.storage()
         && data.sample_type() == target
     {
-        return buf;
+        return Ok(buf);
     }
 
     let bands = buf.bands();
@@ -566,7 +569,7 @@ fn retype_buffer_to_sample_type(buf: RasterBuffer, target: SampleType) -> Raster
     for b in 0..bands {
         match buf.band_to_f64(b) {
             Some(p) => f64_planes.push(p),
-            None => return buf,
+            None => return Ok(buf),
         }
     }
 
@@ -608,11 +611,11 @@ fn retype_buffer_to_sample_type(buf: RasterBuffer, target: SampleType) -> Raster
             }
             RasterPlanes::F64(out)
         }
-        _ => return buf,
+        _ => return Ok(buf),
     };
 
     let (geobox, _, mask, band_meta) = buf.into_parts();
-    RasterBuffer::try_new(
+    Ok(RasterBuffer::try_new(
         geobox,
         RasterStorage::ContiguousChw {
             bands,
@@ -620,8 +623,7 @@ fn retype_buffer_to_sample_type(buf: RasterBuffer, target: SampleType) -> Raster
         },
         mask,
         band_meta,
-    )
-    .expect("retyped planes keep the source buffer's validated shape")
+    )?)
 }
 
 /// Wrap raw CHW `f32` bytes (produced by `render(..., OutputFormat::RawF32)` for derived

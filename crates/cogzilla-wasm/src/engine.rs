@@ -572,8 +572,9 @@ impl WasmEngine {
         let budget = normalize_block_cache_bytes(block_cache_bytes);
         self.block_cache_bytes.store(budget, Ordering::Release);
         self.ctx.set_block_cache_bytes(budget);
-        // Raw Zarr chunks stay disabled on WASM32 (the JS `SharedFetchPool` already caches them).
-        self.ctx.set_zarr_cache_budgets(0, budget);
+        // Raw Zarr chunks stay disabled on WASM32 (the JS `SharedFetchPool` already caches them);
+        // resize only decoded/shard caches so we never bump `remote_chunks`'s clear epoch.
+        self.ctx.set_zarr_decoded_cache_bytes(budget);
         budget
     }
 

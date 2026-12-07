@@ -883,13 +883,14 @@ impl TileEngine {
     /// GPU VRAM slabs, STAC/MosaicJSON/GeoParquet document caches, Zarr caches, PMTiles caches,
     /// and pgSTAC TTL caches when enabled).
     pub fn clear_caches(&self) {
-        self.tiler.clear_all_caches();
+        self.tiler.clear_block_caches();
         self.store.clear_open_uris();
         self.sync_tile_cache_epoch();
         self.stac_cache.clear();
         self.mosaicjson_cache.clear();
         self.geoparquet_cache.clear();
         self.json_catalog_cache_epoch.fetch_add(1, Ordering::AcqRel);
+        self.tiler.clear_dataset_caches();
         #[cfg(feature = "pgstac")]
         if let Some(pg) = self.pgstac() {
             pg.clear_caches();

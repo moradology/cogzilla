@@ -177,40 +177,20 @@ impl<S: DatasetStore> DatasetReader for Dataset<S> {
         dispatch_dataset!(self, r => r.working_mem())
     }
 
-    fn read(
-        &self,
-        geobox: &GeoBox,
-        opts: &ReadOpts,
-    ) -> impl Future<Output = Result<RasterBuffer, TilerError>> + MaybeSend {
-        let (this, geobox, opts) = (self.clone(), geobox.clone(), opts.clone());
-        async move { dispatch_dataset!(&this, r => r.read(&geobox, &opts).await) }
+    async fn read(&self, geobox: &GeoBox, opts: &ReadOpts) -> Result<RasterBuffer, TilerError> {
+        dispatch_dataset!(self, r => r.read(geobox, opts).await)
     }
 
-    fn render(
-        &self,
-        geobox: &GeoBox,
-        plan: &RenderPlan,
-    ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
-        let (this, geobox, plan) = (self.clone(), geobox.clone(), plan.clone());
-        async move { dispatch_dataset!(&this, r => r.render(&geobox, &plan).await) }
+    async fn render(&self, geobox: &GeoBox, plan: &RenderPlan) -> Result<EncodedOutput, TilerError> {
+        dispatch_dataset!(self, r => r.render(geobox, plan).await)
     }
 
-    fn point(
-        &self,
-        lon: f64,
-        lat: f64,
-        opts: &PointOpts,
-    ) -> impl Future<Output = Result<PointResult, TilerError>> + MaybeSend {
-        let (this, opts) = (self.clone(), opts.clone());
-        async move { dispatch_dataset!(&this, r => r.point(lon, lat, &opts).await) }
+    async fn point(&self, lon: f64, lat: f64, opts: &PointOpts) -> Result<PointResult, TilerError> {
+        dispatch_dataset!(self, r => r.point(lon, lat, opts).await)
     }
 
-    fn statistics(
-        &self,
-        opts: &DatasetStatsOpts,
-    ) -> impl Future<Output = Result<DatasetStatistics, TilerError>> + MaybeSend {
-        let (this, opts) = (self.clone(), opts.clone());
-        async move { dispatch_dataset!(&this, r => r.statistics(&opts).await) }
+    async fn statistics(&self, opts: &DatasetStatsOpts) -> Result<DatasetStatistics, TilerError> {
+        dispatch_dataset!(self, r => r.statistics(opts).await)
     }
 }
 

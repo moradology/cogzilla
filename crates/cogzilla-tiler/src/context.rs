@@ -589,7 +589,6 @@ tokio::task_local! {
 /// bounding `2048²` PNG and `4096²` `.npy` exports independently of `COGZILLA_MAX_WORKING_MEM_MB`.
 pub(crate) const BULK_EXPORT_PIXEL_THRESHOLD: u32 = 1024 * 1024;
 
-/// RAII permit for an admitted bulk bbox export (`w * h > 1024 * 1024`).
 /// Snapshot returned by [`TilerContext::cache_stats`].
 #[derive(Debug, Clone, Copy)]
 pub struct TilerCacheStats {
@@ -600,6 +599,7 @@ pub struct TilerCacheStats {
     pub zarr: crate::zarr::ZarrCacheStats,
 }
 
+/// RAII permit for an admitted bulk bbox export (`w * h > 1024 * 1024`).
 #[derive(Debug)]
 pub struct BulkExportPermit {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -870,12 +870,12 @@ impl<S: CogBlockStore> TilerContext<S> {
         self.block_cache.set_max_bytes(bytes);
     }
 
-    /// Resize the Zarr raw-chunk and decoded-chunk caches in place (`0` disables a cache). The
-    /// shard-index cache follows the decoded budget, capped at 4 MiB.
+    /// Resize the Zarr decoded-chunk and shard-index caches in place without touching the raw
+    /// remote-chunk cache or detaching in-flight raw reads. The shard-index cache follows the
+    /// decoded budget, capped at 4 MiB.
     #[cfg(feature = "zarr")]
-    pub fn set_zarr_cache_budgets(&self, remote_bytes: usize, decoded_bytes: usize) {
+    pub fn set_zarr_decoded_cache_bytes(&self, decoded_bytes: usize) {
         const MAX_SHARD_INDEX_BYTES: u64 = 4 * 1024 * 1024;
-        self.zarr_caches.remote_chunks.set_max_bytes(remote_bytes as u64);
         self.zarr_caches.decoded_chunks.set_max_bytes(decoded_bytes as u64);
         self.zarr_caches
             .shard_indexes
@@ -894,12 +894,14 @@ impl<S: CogBlockStore> TilerContext<S> {
         self.zarr_caches.hierarchies.contains(url)
     }
 
-    /// Flush the decoded/raw block caches, auto-rescale sketches, catalog document caches, and
-    /// the Zarr and PMTiles caches. Opened-COG handles and the backing store are untouched.
-    pub fn clear_all_caches(&self) {
+    /// Flush the decoded and raw block caches owned by this context.
+    pub fn clear_block_caches(&self) {
         self.block_cache.clear();
         self.raw_block_cache.clear();
-        self.auto_rescale_cache.clear();
+    }
+
+    /// Flush the catalog document, Zarr, and PMTiles caches owned by this context.
+    pub fn clear_dataset_caches(&self) {
         #[cfg(any(feature = "stac", feature = "mosaic"))]
         self.catalog_caches.clear();
         #[cfg(feature = "zarr")]
