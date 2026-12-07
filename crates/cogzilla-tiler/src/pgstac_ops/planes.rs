@@ -387,6 +387,14 @@ impl Window {
 }
 
 impl PlanesTile {
+    /// The type an array of this job is written in: `widest` read, or what band math makes of it.
+    pub fn array_kind(&self, widest: SampleType, math: bool) -> SampleType {
+        let math_of = || self.expression.iter().chain(self.assets.iter().filter_map(|a| a.expression.as_ref()));
+        crate::array_type::ArrayRule::Selection { unscale: self.window.unscale(), selection: self.selection, index: self.index }
+            .kind_with_exprs(&[widest], math.then(math_of))
+            .unwrap_or(widest)
+    }
+
     async fn asset_typed<T: PlaneFloat, S: CogBlockStore>(
         &self,
         tiler: &TilerContext<S>,

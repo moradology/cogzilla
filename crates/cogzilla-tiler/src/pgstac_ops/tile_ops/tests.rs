@@ -1,4 +1,5 @@
 use super::*;
+use crate::style::resolve::StyleInputs;
 
 use cogzilla_io::MemoryByteStore;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
@@ -52,119 +53,37 @@ fn base_params<'a>(
         colormap_explicit: false,
         custom: None,
         color_formula: None,
-        has_rescale: false,
+        rescale: &[],
         planes_wanted: false,
         planes_can: false,
         planes_preferred: false,
         index: false,
         geotiff_opts: GeoTiffWriteOptions::default(),
+        scale: None,
+        max_tile_size: 4096,
+        tile_inputs: TileInputs {
+            style: StyleInputs::default(),
+            format_param: None,
+            webp_quality: None,
+            jpeg_quality: 85,
+            pixel_selection: Selection::First,
+            has_explicit_tile_size: false,
+            tile_size: 256,
+            buffer: 0.0,
+            reproject: ResampleMode::Nearest,
+            is_shown: false,
+            has_asset_exprs: false,
+            has_color_formula: false,
+            return_mask: true,
+        },
     }
 }
 
-fn parse_fmt(ext: &str) -> Result<(OutputFormat, &'static str), TilerError> {
-    match ext {
-        "png" => Ok((OutputFormat::Png, "image/png")),
-        "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: 85 }, "image/jpeg")),
-        "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
-        "f32" | "raw" | "bin" => Ok((OutputFormat::RawF32, "application/octet-stream")),
-        other => Err(TilerError::BadRequest(format!("unknown format {other}"))),
-    }
-}
-
-fn paint_grey(_req: &RenderStyle, sel: &Selected, pixels: usize) -> Option<Vec<u8>> {
-    let mut rgba = vec![0u8; pixels * 4];
-    if sel.bands >= 1 && sel.values.len() >= pixels {
-        for i in 0..pixels {
-            let v = sel.values[i];
-            if v.is_finite() {
-                let b = v.clamp(0.0, 255.0).round() as u8;
-                rgba[i * 4] = b;
-                rgba[i * 4 + 1] = b;
-                rgba[i * 4 + 2] = b;
-                rgba[i * 4 + 3] = 255;
-            }
-        }
-    }
-    Some(rgba)
-}
-
-#[allow(clippy::type_complexity)]
-fn make_callbacks(
-    tile: TileCoord,
-    dim: u32,
-    fmt: OutputFormat,
-    ct: &'static str,
-    allow_paint: bool,
-) -> WebMercatorTileCallbacks<
-    impl FnOnce(&str) -> Result<(OutputFormat, &'static str), TilerError>,
-    impl FnOnce() -> Result<Vec<(f32, f32)>, TilerError>,
-    impl FnOnce() -> Result<Option<(f32, f32)>, TilerError>,
-    impl FnOnce(u16, SampleType, &Arc<OpenedCog>) -> Result<(TileRequest, &'static str), TilerError>,
-    impl Fn(&OpenedCog, &RenderStyle) -> bool,
-    impl Fn(&RenderStyle, SampleType) -> bool,
-    impl Fn(&RenderStyle, &Selected, usize) -> Option<Vec<u8>>,
-    impl FnOnce(Bytes, &'static str, OutputFormat, u32, [f64; 4]) -> Bytes,
-    impl FnOnce(&[SampleType], bool) -> Option<SampleType>,
-    impl Fn(&PlanesTile, SampleType, bool) -> SampleType,
-> {
-    WebMercatorTileCallbacks {
-        parse_format: parse_fmt,
-        numeric_rescales: || Ok(vec![]),
-        first_numeric_rescale: || Ok(Some((0.0, 255.0))),
-        build_tile_request: move |default_bands: u16, _st: SampleType, _cog: &Arc<OpenedCog>| {
-            let bands = if default_bands >= 3 {
-                RenderStyle::Rgb {
-                    bands_1based: [1, 2, 3],
-                    rescale_min: [0.0; 3],
-                    rescale_max: [255.0; 3],
-                }
-            } else {
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0.0, 255.0),
-                    colormap: ColormapName::Grayscale,
-                }
-            };
-            Ok((
-                TileRequest {
-                    tile,
-                    tile_size: dim,
-                    bands,
-                    resample: ResampleMode::Nearest,
-                    format: fmt,
-                    unscale: false,
-                },
-                ct,
-            ))
-        },
-        has_embedded_palette: |_cog: &OpenedCog, _bands: &RenderStyle| false,
-        reads_whole_numbers: |_bands: &RenderStyle, st: SampleType| {
-            !matches!(st, SampleType::Float16 | SampleType::Float32 | SampleType::Float64)
-        },
-        paint_selected: move |req: &RenderStyle, sel: &Selected, px: usize| {
-            if allow_paint {
-                paint_grey(req, sel, px)
-            } else {
-                None
-            }
-        },
-        wrap_geotiff: |bytes: Bytes, _ct: &'static str, _fmt: OutputFormat, _dim: u32, _bounds: [f64; 4]| bytes,
-        resolve_array_kind: |reads: &[SampleType], is_math: bool| {
-            if is_math {
-                Some(SampleType::Float32)
-            } else {
-                reads.first().copied()
-            }
-        },
-        resolve_planes_kind: |_job: &PlanesTile, widest: SampleType, _math: bool| widest,
-    }
-}
-
-#[test]
-fn callbacks_debug_impl_formats() {
-    let cb = make_callbacks(TileCoord { z: 2, x: 1, y: 1 }, 256, OutputFormat::Png, "image/png", true);
-    let dbg = format!("{cb:?}");
-    assert!(dbg.contains("WebMercatorTileCallbacks"));
+/// Ask for a tile `dim` pixels on a side.
+fn with_dim(p: &mut WebMercatorTileParams<'_>, dim: u32) {
+    p.dim = dim;
+    p.tile_inputs.tile_size = dim;
+    p.tile_inputs.has_explicit_tile_size = true;
 }
 
 #[tokio::test]
@@ -185,11 +104,7 @@ async fn planes_branch_renders_png_npy_jpg_odd_size_and_rejects_unsupported() {
     let mut p = base_params(&scenes, &specs, tile);
     p.planes_wanted = true;
     p.has_algorithm = true;
-    let err = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p,
-        make_callbacks(tile, 256, OutputFormat::Png, "image/png", true),
-    )
+    let err = render_web_mercator_mosaic_tile(&tiler, &p)
     .await
     .expect_err("algorithm in planes branch must fail");
     assert!(matches!(err, TilerError::BadRequest(_)));
@@ -198,11 +113,7 @@ async fn planes_branch_renders_png_npy_jpg_odd_size_and_rejects_unsupported() {
     let mut p = base_params(&scenes, &specs, tile);
     p.planes_wanted = true;
     p.explicit = "f32";
-    let err = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p,
-        make_callbacks(tile, 256, OutputFormat::RawF32, "application/octet-stream", true),
-    )
+    let err = render_web_mercator_mosaic_tile(&tiler, &p)
     .await
     .expect_err("raw format in planes branch must fail");
     assert!(matches!(err, TilerError::BadRequest(_)));
@@ -210,13 +121,9 @@ async fn planes_branch_renders_png_npy_jpg_odd_size_and_rejects_unsupported() {
     // PNG render via planes branch
     let mut p = base_params(&scenes, &specs, tile);
     p.planes_wanted = true;
-    p.dim = 16;
+    with_dim(&mut p, 16);
     p.explicit = "png";
-    let (png, ct) = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p,
-        make_callbacks(tile, 16, OutputFormat::Png, "image/png", true),
-    )
+    let (png, ct) = render_web_mercator_mosaic_tile(&tiler, &p)
     .await
     .expect("planes PNG");
     assert_eq!(ct, "image/png");
@@ -225,13 +132,9 @@ async fn planes_branch_renders_png_npy_jpg_odd_size_and_rejects_unsupported() {
     // NPY render via planes branch
     let mut p = base_params(&scenes, &specs, tile);
     p.planes_wanted = true;
-    p.dim = 16;
+    with_dim(&mut p, 16);
     p.explicit = "npy";
-    let (npy, ct_npy) = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p,
-        make_callbacks(tile, 16, OutputFormat::Npy, "application/x-binary", true),
-    )
+    let (npy, ct_npy) = render_web_mercator_mosaic_tile(&tiler, &p)
     .await
     .expect("planes NPY");
     assert_eq!(ct_npy, "application/x-binary");
@@ -240,13 +143,9 @@ async fn planes_branch_renders_png_npy_jpg_odd_size_and_rejects_unsupported() {
     // Explicit "jpg" rewrites content-type to image/jpg
     let mut p = base_params(&scenes, &specs, tile);
     p.planes_wanted = true;
-    p.dim = 16;
+    with_dim(&mut p, 16);
     p.explicit = "jpg";
-    let (jpg, ct_jpg) = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p,
-        make_callbacks(tile, 16, OutputFormat::Jpeg { quality: 85 }, "image/jpeg", true),
-    )
+    let (jpg, ct_jpg) = render_web_mercator_mosaic_tile(&tiler, &p)
     .await
     .expect("planes JPG");
     assert_eq!(ct_jpg, "image/jpg");
@@ -256,13 +155,9 @@ async fn planes_branch_renders_png_npy_jpg_odd_size_and_rejects_unsupported() {
     let mut p = base_params(&scenes, &specs, tile);
     p.planes_wanted = false;
     p.planes_can = true;
-    p.dim = 64;
+    with_dim(&mut p, 64);
     p.explicit = "png";
-    let (odd_png, odd_ct) = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p,
-        make_callbacks(tile, 64, OutputFormat::Png, "image/png", true),
-    )
+    let (odd_png, odd_ct) = render_web_mercator_mosaic_tile(&tiler, &p)
     .await
     .expect("odd_size planes PNG");
     assert_eq!(odd_ct, "image/png");
@@ -292,11 +187,7 @@ async fn mosaic_branch_validation_errors() {
     // Invalid color_formula
     let mut p = base_params(&scenes_1b, &specs, tile);
     p.color_formula = Some("BogusFormula ???");
-    let err = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p,
-        make_callbacks(tile, 256, OutputFormat::Png, "image/png", true),
-    )
+    let err = render_web_mercator_mosaic_tile(&tiler, &p)
     .await
     .expect_err("invalid color_formula must fail");
     assert!(matches!(err, TilerError::BadRequest(_)));
@@ -304,24 +195,16 @@ async fn mosaic_branch_validation_errors() {
     // asset_as_band on multiband COG
     let mut p = base_params(&scenes_3b, &specs, tile);
     p.asset_as_band = true;
-    let err = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p,
-        make_callbacks(tile, 256, OutputFormat::Png, "image/png", true),
-    )
+    let err = render_web_mercator_mosaic_tile(&tiler, &p)
     .await
     .expect_err("asset_as_band on 3-band COG must fail");
     assert!(matches!(err, TilerError::BadRequest(_)));
 
     // Non-256/512 tile size when planes_can is false
     let mut p = base_params(&scenes_1b, &specs, tile);
-    p.dim = 128;
+    with_dim(&mut p, 128);
     p.planes_can = false;
-    let err = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p,
-        make_callbacks(tile, 128, OutputFormat::Png, "image/png", true),
-    )
+    let err = render_web_mercator_mosaic_tile(&tiler, &p)
     .await
     .expect_err("dim=128 without planes_can must fail");
     assert!(matches!(err, TilerError::BadRequest(_)));
@@ -329,11 +212,8 @@ async fn mosaic_branch_validation_errors() {
     // Terrain guard when selection is Some and paint_selected returns None
     let mut p = base_params(&scenes_1b, &specs, tile);
     p.selection = Some(Selection::Mean);
-    let err = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p,
-        make_callbacks(tile, 256, OutputFormat::Png, "image/png", false),
-    )
+    p.tile_inputs.style.algorithm = Some("terrarium");
+    let err = render_web_mercator_mosaic_tile(&tiler, &p)
     .await
     .expect_err("selection with non-paintable terrain must fail");
     assert!(matches!(err, TilerError::BadRequest(_)));
@@ -342,25 +222,9 @@ async fn mosaic_branch_validation_errors() {
     let mut p = base_params(&scenes_1b, &specs, tile);
     p.selection = Some(Selection::Mean);
     p.explicit = "f32";
-    let err = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p,
-        make_callbacks(tile, 256, OutputFormat::RawF32, "application/octet-stream", true),
-    )
+    let err = render_web_mercator_mosaic_tile(&tiler, &p)
     .await
     .expect_err("raw f32 with selection must fail");
-    assert!(matches!(err, TilerError::BadRequest(_)));
-
-    // Exact formula path with non-paintable bands returns BadRequest
-    let mut p = base_params(&scenes_1b, &specs, tile);
-    p.color_formula = Some("Gamma RGB 1.2");
-    let err = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p,
-        make_callbacks(tile, 256, OutputFormat::Png, "image/png", false),
-    )
-    .await
-    .expect_err("exact formula with non-paintable bands must fail");
     assert!(matches!(err, TilerError::BadRequest(_)));
 }
 
@@ -380,11 +244,7 @@ async fn mosaic_branch_renders_png_geotiff_and_npy_paths() {
 
     // Standard PNG
     let p_png = base_params(&scenes, &specs, tile);
-    let (png, ct_png) = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p_png,
-        make_callbacks(tile, 256, OutputFormat::Png, "image/png", true),
-    )
+    let (png, ct_png) = render_web_mercator_mosaic_tile(&tiler, &p_png)
     .await
     .expect("mosaic PNG");
     assert_eq!(ct_png, "image/png");
@@ -394,11 +254,7 @@ async fn mosaic_branch_renders_png_geotiff_and_npy_paths() {
     let mut p_tif = base_params(&scenes, &specs, tile);
     p_tif.tiff = true;
     p_tif.explicit = "npy";
-    let (tif, ct_tif) = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p_tif,
-        make_callbacks(tile, 256, OutputFormat::Npy, "application/x-binary", true),
-    )
+    let (tif, ct_tif) = render_web_mercator_mosaic_tile(&tiler, &p_tif)
     .await
     .expect("mosaic GeoTIFF from NPY");
     assert_eq!(ct_tif, GEOTIFF_CONTENT_TYPE);
@@ -407,11 +263,7 @@ async fn mosaic_branch_renders_png_geotiff_and_npy_paths() {
     // NPY fast path without rescale preserves Uint16 (<u2)
     let mut p_npy = base_params(&scenes, &specs, tile);
     p_npy.explicit = "npy";
-    let (npy, ct_npy) = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p_npy,
-        make_callbacks(tile, 256, OutputFormat::Npy, "application/x-binary", true),
-    )
+    let (npy, ct_npy) = render_web_mercator_mosaic_tile(&tiler, &p_npy)
     .await
     .expect("mosaic NPY uint16");
     assert_eq!(ct_npy, "application/x-binary");
@@ -420,21 +272,22 @@ async fn mosaic_branch_renders_png_geotiff_and_npy_paths() {
     let hdr = std::str::from_utf8(&npy[10..10 + hdr_len]).unwrap();
     assert!(hdr.contains("<u2"), "expected <u2 dtype in header: {hdr}");
 
-    // NPY fast path with has_rescale outputs Uint8 (|u1)
+    // NPY fast path with rescale outputs Uint8 (|u1) preserving rescaled value 100
     let mut p_npy_rs = base_params(&scenes, &specs, tile);
     p_npy_rs.explicit = "npy";
-    p_npy_rs.has_rescale = true;
-    let (npy_rs, ct_rs) = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p_npy_rs,
-        make_callbacks(tile, 256, OutputFormat::Npy, "application/x-binary", true),
-    )
+    let rescale = [RescaleSpec::Numeric(0.0, 255.0)];
+    p_npy_rs.rescale = &rescale;
+    p_npy_rs.tile_inputs.style.rescale_vals = Ok(crate::style::resolve::RescalePairs::one((0.0, 255.0)));
+    p_npy_rs.tile_inputs.style.has_any_rescale = true;
+    let (npy_rs, ct_rs) = render_web_mercator_mosaic_tile(&tiler, &p_npy_rs)
     .await
     .expect("mosaic NPY rescaled uint8");
     assert_eq!(ct_rs, "application/x-binary");
     let hdr_len = u16::from_le_bytes([npy_rs[8], npy_rs[9]]) as usize;
     let hdr = std::str::from_utf8(&npy_rs[10..10 + hdr_len]).unwrap();
     assert!(hdr.contains("|u1"), "expected |u1 dtype in header: {hdr}");
+    let body = &npy_rs[10 + hdr_len..];
+    assert_eq!(body[0], 100, "rescaled 0..255 uint8 pixel must be 100");
 }
 
 #[tokio::test]
@@ -471,8 +324,7 @@ async fn first_npy_tile_reads_only_until_it_is_covered() {
             p.planes_wanted = planes_wanted;
             p.return_mask = false;
             let render = render_web_mercator_mosaic_tile(
-                &tiler, &p, make_callbacks(tile, dim, OutputFormat::Npy, "application/x-binary", true),
-            );
+                &tiler, &p);
             tokio::pin!(render);
             tokio::select! {
                 biased;
@@ -524,10 +376,10 @@ async fn mosaic_branch_rounds_resampled_uint8_scenes_2059() {
     p.selection = Some(Selection::Mean);
     p.resampling = ResampleMode::Bilinear;
     p.return_mask = false;
-    for (explicit, fmt, ct) in [("png", OutputFormat::Png, "image/png"), ("npy", OutputFormat::Npy, "application/x-binary")] {
+    for (explicit, fmt) in [("png", OutputFormat::Png), ("npy", OutputFormat::Npy)] {
         p.explicit = explicit;
-        let (out, _) = render_web_mercator_mosaic_tile(&tiler, &p, make_callbacks(tile, 256, fmt, ct, true))
-            .await
+        let (out, _) = render_web_mercator_mosaic_tile(&tiler, &p)
+    .await
             .unwrap();
         let got: Vec<u8> = if fmt == OutputFormat::Png {
             let (_, _, rgba) = cogzilla_codec::png::decode_png_rgba(&out).unwrap();
@@ -565,11 +417,7 @@ async fn mosaic_branch_selection_and_exact_formula() {
     // Selection::Mean -> PNG
     let mut p_mean = base_params(&scenes, &specs, tile);
     p_mean.selection = Some(Selection::Mean);
-    let (png, ct) = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p_mean,
-        make_callbacks(tile, 256, OutputFormat::Png, "image/png", true),
-    )
+    let (png, ct) = render_web_mercator_mosaic_tile(&tiler, &p_mean)
     .await
     .expect("selection Mean PNG");
     assert_eq!(ct, "image/png");
@@ -579,11 +427,7 @@ async fn mosaic_branch_selection_and_exact_formula() {
     let mut p_cnt = base_params(&scenes, &specs, tile);
     p_cnt.selection = Some(Selection::Count);
     p_cnt.explicit = "npy";
-    let (npy_cnt, ct_cnt) = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p_cnt,
-        make_callbacks(tile, 256, OutputFormat::Npy, "application/x-binary", true),
-    )
+    let (npy_cnt, ct_cnt) = render_web_mercator_mosaic_tile(&tiler, &p_cnt)
     .await
     .expect("selection Count NPY");
     assert_eq!(ct_cnt, "application/x-binary");
@@ -596,12 +440,8 @@ async fn mosaic_branch_selection_and_exact_formula() {
     let mut p_rs = base_params(&scenes, &specs, tile);
     p_rs.selection = Some(Selection::Mean);
     p_rs.explicit = "npy";
-    p_rs.has_rescale = true;
-    let (npy_rs, _) = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p_rs,
-        make_callbacks(tile, 256, OutputFormat::Npy, "application/x-binary", true),
-    )
+    p_rs.rescale = &[RescaleSpec::Numeric(0.0, 255.0)];
+    let (npy_rs, _) = render_web_mercator_mosaic_tile(&tiler, &p_rs)
     .await
     .expect("selection Mean rescaled NPY");
     assert_eq!(&npy_rs[..6], b"\x93NUMPY");
@@ -609,11 +449,7 @@ async fn mosaic_branch_selection_and_exact_formula() {
     // Exact formula path (selection: None, color_formula: Some(...), single greyscale band)
     let mut p_exact = base_params(&scenes, &specs, tile);
     p_exact.color_formula = Some("Gamma RGB 1.2");
-    let (png_exact, ct_exact) = render_web_mercator_mosaic_tile(
-        &tiler,
-        &p_exact,
-        make_callbacks(tile, 256, OutputFormat::Png, "image/png", true),
-    )
+    let (png_exact, ct_exact) = render_web_mercator_mosaic_tile(&tiler, &p_exact)
     .await
     .expect("exact formula PNG");
     assert_eq!(ct_exact, "image/png");

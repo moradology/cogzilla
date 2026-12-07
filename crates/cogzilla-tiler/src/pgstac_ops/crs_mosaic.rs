@@ -15,7 +15,12 @@ use crate::array_type::{DtypeRule, SceneRounding};
 use crate::bbox::render_bbox_with_request;
 use crate::ortho::OrthoOptions;
 use crate::cog::TilerContext;
+use crate::array_type::ArrayRule;
+use crate::output::select::data_band_count;
 use crate::plan::RenderStyle;
+use crate::plan::dims::{apply_unscale_cogs, has_embedded_palette, reads_whole_numbers};
+use crate::style::Paint;
+use crate::style::resolve::{StyleInputs, build_render_style};
 use crate::encode::encode_rgba_output_colour;
 use crate::error::TilerError;
 use crate::mosaic::loader::headers::MosaicHeaders;
@@ -68,25 +73,28 @@ pub struct CrsMosaicParams<'a> {
     pub geotiff_opts: GeoTiffWriteOptions,
     /// When `true` (non-WebMercator TMS tiles), GeoTIFF without algorithm reads raw values.
     pub tiff_raw_values: bool,
+    /// The request's styling, from which each scene's [`RenderStyle`] is built.
+    pub style: StyleInputs<'a>,
+    /// A dtype the request fixed for the raw `.npy` / `.tif` output.
+    pub output_dtype: Option<SampleType>,
+    /// What types the raw output from the types read, when the request did not fix one.
+    pub array_rule: Option<ArrayRule>,
+    /// The band math the array rule types, when it differs from `style.expr_raw`.
+    pub array_expr: Option<&'a str>,
 }
 
-/// Callbacks bridging server-side `RenderStyle` / `Paint` / `ArrayRule` construction.
-pub struct CrsMosaicCallbacks<FBands, FUnscale, FPaint, FRawSt> {
-    /// Given `(first_cog, num_cogs)`, return `(bands, has_embedded_palette, reads_whole_numbers)`.
-    pub build_bands: FBands,
-    /// Apply `unscale` adjustments to `bands` for `cogs`.
-    pub apply_unscale: FUnscale,
-    /// Paint a `Selected` into RGBA for `bands` (`None` if unsupported, e.g. terrain encoding).
-    pub paint_selected: FPaint,
-    /// Resolve the raw `.npy` / `.tif` output [`SampleType`] from the first scene's sample types.
-    pub resolve_raw_st: FRawSt,
-}
-
-impl<FBands, FUnscale, FPaint, FRawSt> std::fmt::Debug
-    for CrsMosaicCallbacks<FBands, FUnscale, FPaint, FRawSt>
-{
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CrsMosaicCallbacks").finish_non_exhaustive()
+impl CrsMosaicParams<'_> {
+    /// The raw `.npy` / `.tif` output [`SampleType`] from the first scene's sample types.
+    fn raw_sample_type(&self, raw_reads: &[SampleType]) -> SampleType {
+        self.output_dtype.unwrap_or_else(|| match self.selection {
+            Some(Selection::Count) => SampleType::Uint8,
+            Some(s) if s.is_dispersion() => SampleType::Float64,
+            _ => self
+                .array_rule
+                .as_ref()
+                .and_then(|rule| rule.kind(raw_reads, self.array_expr))
+                .unwrap_or(SampleType::Float32),
+        })
     }
 }
 
@@ -124,17 +132,10 @@ impl MosaicAcc {
 }
 
 /// Composite scenes over `bbox` in `dst_crs` into PNG/JPEG/WebP/NPY/GeoTIFF bytes.
-pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore, FBands, FUnscale, FPaint, FRawSt>(
+pub async fn render_crs_bbox_mosaic<S: crate::block_store::CogBlockStore>(
     tiler: &TilerContext<S>,
     p: &CrsMosaicParams<'_>,
-    mut cb: CrsMosaicCallbacks<FBands, FUnscale, FPaint, FRawSt>,
-) -> Result<(Bytes, &'static str), TilerError>
-where
-    FBands: FnMut(&OpenedCog, usize) -> Result<(RenderStyle, bool, bool), TilerError>,
-    FUnscale: FnMut(&mut RenderStyle, &[Arc<OpenedCog>]),
-    FPaint: Fn(&RenderStyle, &Selected, usize) -> Option<Vec<u8>>,
-    FRawSt: FnOnce(&[SampleType]) -> SampleType,
-{
+) -> Result<(Bytes, &'static str), TilerError> {
     let formula = p
         .color_formula
         .map(ColorFormula::parse)
@@ -192,7 +193,13 @@ where
             }
             (width, height) = (w as usize, h as usize);
         }
-        let (mut bands, has_palette, reads_whole) = (cb.build_bands)(&cogs[0], cogs.len())?;
+        let default_bands = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
+        let mut bands = build_render_style(&p.style, default_bands, full.sample_type)?;
+        bands.ensure_raster()?;
+        let has_palette = has_embedded_palette(
+            p.style.has_custom_colormap, p.style.colormap_explicit, p.style.has_any_rescale, &cogs[0], &bands,
+        );
+        let reads_whole = reads_whole_numbers(p.style.unscale, &bands, full.sample_type);
         let scene_dtype_rule: DtypeRule = cogs
             .iter()
             .map(|c| c.index.full_res().sample_type)
@@ -274,7 +281,7 @@ where
                     let paint_bands = if raw_values {
                         None
                     } else {
-                        if (cb.paint_selected)(&bands, &Selected { bands: 0, values: Vec::new() }, 0).is_none() {
+                        if Paint::rgba_for(&bands, &Selected { bands: 0, values: Vec::new() }, 0).is_none() {
                             return Err(TilerError::BadRequest(
                                 "pixel_selection other than 'first' cannot be used with a terrain encoding".into(),
                             ));
@@ -295,7 +302,7 @@ where
         acc.widen_if_needed(scene_dtype_rule.has_wide_input(), p.scenes.len(), width * height, tiler, &mut fold_lease)?;
         if let MosaicAcc::Rgba(first_acc) = &mut acc {
             if p.unscale {
-                (cb.apply_unscale)(&mut bands, &cogs);
+                apply_unscale_cogs(&mut bands, &cogs, None);
             }
             let rgba = render_bbox_with_request(tiler, &cogs, &make_req(&bands, OutputFormat::RawRgba)).await?;
             probe.check()?;
@@ -383,7 +390,7 @@ where
     };
     let mut canvas = match acc {
         MosaicAcc::FoldF64 { fold, count } => {
-            let raw_st = (cb.resolve_raw_st)(&raw_reads);
+            let raw_st = p.raw_sample_type(&raw_reads);
             let (vals, bands, st) = match fold.finish() {
                 Some(selected) => (selected.values, selected.bands, raw_st),
                 None => (
@@ -398,7 +405,7 @@ where
         MosaicAcc::FoldF32 { fold, paint_bands, count, .. } => {
             let selected = fold.finish();
             if (p.want_array && !visual_array) || (p.tiff_raw_values && p.tiff && !p.has_algorithm) {
-                let raw_st = (cb.resolve_raw_st)(&raw_reads);
+                let raw_st = p.raw_sample_type(&raw_reads);
                 let (vals, bands, st) = match selected {
                     Some(s) => (s.values, s.bands, raw_st),
                     None => (
@@ -411,7 +418,7 @@ where
                 return Ok(wrap_tiff((npy, "application/x-binary")));
             }
             selected
-                .and_then(|s| paint_bands.as_deref().and_then(|pb| (cb.paint_selected)(pb, &s, width * height)))
+                .and_then(|s| paint_bands.as_deref().and_then(|pb| Paint::rgba_for(pb, &s, width * height)))
                 .unwrap_or_else(|| vec![0u8; width * height * 4])
         }
         MosaicAcc::Rgba(first_acc) => first_acc.into_rgba().0,

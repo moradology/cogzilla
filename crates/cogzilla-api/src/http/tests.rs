@@ -9,7 +9,7 @@ use crate::http::array_resolve::{ArrayAsked, array_asked, attach_x_assets, attac
 use crate::http::band_request::{algorithm_over_expression, aspect_preserving_dims, build_render_style, default_rescale_for_dtype};
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, wants_f32_geotiff, wants_u16_png, wrap_geotiff_fmt};
 use crate::http::geo::{bbox_to_wgs84, cog_standard_epsg, native_bbox_dims_in_crs, normalize_render_bbox, parse_coord_crs_with_epsg, reproject_wgs84_bounds, wgs84_bboxes_intersect};
-use crate::http::mosaic_render::{MAX_MEDIAN_BUFFER_BYTES, paint_rescales_from_pq};
+use crate::http::mosaic_render::MAX_MEDIAN_BUFFER_BYTES;
 use crate::http::ogc::{OgcTilesetParams, TileRequestParams, build_ogc_tileset_json, build_stac_render_entry, build_tile_request, build_tile_request_for_tms};
 use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_pixel_selection, parse_y_scale_ext, reads_whole_numbers, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range, validate_query};
 use crate::http::query::{RescaleSpec, parse_query};
@@ -65,7 +65,7 @@ fn paint_selected_from_pq(
     custom: Option<&CustomColormap>,
 ) -> Result<Vec<u8>, EngineError> {
     let formula = pq.parse_color_formula()?;
-    let rescales = paint_rescales_from_pq(pq, bands, selected.bands)?;
+    let rescales = cogzilla_tiler::mosaic::render_ops::paint_rescales(&pq.rescale, bands, selected.bands)?;
     Ok(cogzilla_tiler::mosaic::render_ops::paint_selected(
         selected,
         pixels,

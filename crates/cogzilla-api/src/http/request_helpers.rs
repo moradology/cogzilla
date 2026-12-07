@@ -70,17 +70,9 @@ pub(super) fn resolve_custom_lut_opt(
     cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
     bands: &RenderStyle,
 ) -> Result<Option<CustomColormap>, EngineError> {
-    if let Some(j) = pq.custom_colormap_json.as_deref() {
-        return CustomColormap::parse_opt(j, !pq.rescale.is_empty(), pq.colormap_type_linear)
-            .map_err(EngineError::BadRequest);
-    }
-    if let Some(cog) = cog
-        && has_embedded_palette(pq, cog, bands)
-        && let Some(ref pal) = cog.index.color_map
-    {
-        return Ok(Some(CustomColormap::from_rgba_palette(pal)));
-    }
-    Ok(None)
+    cogzilla_tiler::plan::dims::resolve_custom_lut(
+        pq.custom_colormap_json.as_deref(), !pq.rescale.is_empty(), pq.colormap_type_linear, pq.colormap_explicit, cog, bands,
+    )
 }
 
 pub(super) fn resolve_custom_lut(
@@ -96,11 +88,9 @@ pub(super) fn has_embedded_palette(
     cog: &cogzilla_tiler::deps::io::OpenedCog,
     bands: &RenderStyle,
 ) -> bool {
-    pq.custom_colormap_json.is_none()
-        && !pq.colormap_explicit
-        && pq.rescale.is_empty()
-        && matches!(bands, RenderStyle::SingleBand { .. })
-        && cog.index.color_map.is_some()
+    cogzilla_tiler::plan::dims::has_embedded_palette(
+        pq.custom_colormap_json.is_some(), pq.colormap_explicit, !pq.rescale.is_empty(), cog, bands,
+    )
 }
 
 pub(super) fn plain_full_resp(

@@ -233,6 +233,47 @@ impl std::ops::Deref for RescalePairs {
     }
 }
 
+/// A `rescale` pair as the request gave it: numbers, or a percentile pair resolved against data.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RescaleSpec {
+    Numeric(f32, f32),
+    Percentile(f32, f32),
+}
+
+pub const PERCENTILE_RESCALE_ERR: &str =
+    "rescale=auto / percentile rescale is not supported on this route; supply numeric min,max";
+
+impl RescaleSpec {
+    #[inline]
+    pub fn is_percentile(&self) -> bool {
+        matches!(self, Self::Percentile(_, _))
+    }
+
+    #[inline]
+    pub fn as_numeric(&self) -> Option<(f32, f32)> {
+        match *self {
+            Self::Numeric(lo, hi) => Some((lo, hi)),
+            Self::Percentile(_, _) => None,
+        }
+    }
+}
+
+/// The numeric pair at `idx`, `None` past the end, an error for a percentile.
+pub fn numeric_rescale_at(rescale: &[RescaleSpec], idx: usize) -> Result<Option<(f32, f32)>, TilerError> {
+    rescale
+        .get(idx)
+        .map(|r| r.as_numeric().ok_or_else(|| TilerError::BadRequest(PERCENTILE_RESCALE_ERR.into())))
+        .transpose()
+}
+
+/// Every pair as numbers, or an error when any is a percentile.
+pub fn numeric_rescales(rescale: &[RescaleSpec]) -> Result<Vec<(f32, f32)>, TilerError> {
+    rescale
+        .iter()
+        .map(|r| r.as_numeric().ok_or_else(|| TilerError::BadRequest(PERCENTILE_RESCALE_ERR.into())))
+        .collect()
+}
+
 /// Borrowed query parameters consumed by [`build_render_style`] and [`compose_algorithm_over_expression`].
 #[derive(Debug, Clone)]
 pub struct StyleInputs<'a> {
@@ -259,6 +300,41 @@ pub struct StyleInputs<'a> {
     pub speckle_to_db: bool,
     pub resample: ResampleMode,
     pub has_explicit_resampling: bool,
+}
+
+impl Default for StyleInputs<'_> {
+    /// Every input unset or at its canonical default.
+    fn default() -> Self {
+        use crate::algorithms::{
+            DEFAULT_BITONAL_THRESHOLD, DEFAULT_SPECKLE_LOOKS, DEFAULT_SPECKLE_TO_DB,
+            DEFAULT_SPECKLE_WINDOW,
+        };
+        StyleInputs {
+            bidx: &[],
+            expr_raw: None,
+            expr_op_budget: ExprProgram::MAX_OPS,
+            algorithm: None,
+            algorithm_params: None,
+            cast_dtype: None,
+            threshold: DEFAULT_BITONAL_THRESHOLD as f32,
+            unscale: false,
+            band_math_type: None,
+            complex_mode: None,
+            complex_mode_error: None,
+            colormap: ColormapName::Grayscale,
+            colormap_explicit: false,
+            colormap_name_set: false,
+            has_custom_colormap: false,
+            rescale_vals: Ok(RescalePairs::empty()),
+            has_any_rescale: false,
+            dem_params: DemParams::default(),
+            speckle_window: DEFAULT_SPECKLE_WINDOW,
+            speckle_looks: DEFAULT_SPECKLE_LOOKS as f32,
+            speckle_to_db: DEFAULT_SPECKLE_TO_DB,
+            resample: ResampleMode::Nearest,
+            has_explicit_resampling: false,
+        }
+    }
 }
 
 /// Result of composing a band-math `algorithm` over an `expression` (used by both

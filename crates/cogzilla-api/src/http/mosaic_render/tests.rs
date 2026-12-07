@@ -1,4 +1,5 @@
 use super::*;
+use cogzilla_tiler::RenderStyle;
 use crate::http::query::parse_query;
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 
@@ -98,14 +99,14 @@ fn prepare_mosaic_pq_rewrites_asset_expressions_and_leaves_others_unchanged() {
 }
 
 #[test]
-fn paint_rescales_from_pq_respects_selected_band_count() {
+fn paint_rescales_respects_selected_band_count() {
     let style = RenderStyle::MultiBand { bands_1based: vec![1] };
     let pq_one = parse_query(Some("rescale=0,100"));
-    assert_eq!(paint_rescales_from_pq(&pq_one, &style, 1).unwrap(), vec![(0.0, 100.0)]);
-    assert_eq!(paint_rescales_from_pq(&pq_one, &style, 3).unwrap(), vec![(0.0, 100.0); 3]);
+    assert_eq!(render_ops::paint_rescales(&pq_one.rescale, &style, 1).unwrap(), vec![(0.0, 100.0)]);
+    assert_eq!(render_ops::paint_rescales(&pq_one.rescale, &style, 3).unwrap(), vec![(0.0, 100.0); 3]);
 
     // Unused 2nd channel percentile does not fail a 1-band gray selection, but fails 3-band RGB.
     let pq_extra_pct = parse_query(Some("rescale=0,100&rescale=p2,p98"));
-    assert_eq!(paint_rescales_from_pq(&pq_extra_pct, &style, 1).unwrap(), vec![(0.0, 100.0)]);
-    assert!(matches!(paint_rescales_from_pq(&pq_extra_pct, &style, 3), Err(EngineError::BadRequest(_))));
+    assert_eq!(render_ops::paint_rescales(&pq_extra_pct.rescale, &style, 1).unwrap(), vec![(0.0, 100.0)]);
+    assert!(matches!(render_ops::paint_rescales(&pq_extra_pct.rescale, &style, 3), Err(EngineError::BadRequest(_))));
 }

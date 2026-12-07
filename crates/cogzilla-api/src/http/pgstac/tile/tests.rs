@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 #[tokio::test]
 async fn extensionless_mosaic_tile_selects_format_from_coverage() {

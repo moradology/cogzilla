@@ -10,26 +10,7 @@ pub(in crate::http) enum HistogramBinsSpec {
     Edges(Vec<f64>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum RescaleSpec {
-    Numeric(f32, f32),
-    Percentile(f32, f32),
-}
-
-impl RescaleSpec {
-    #[inline]
-    pub(crate) fn is_percentile(&self) -> bool {
-        matches!(self, Self::Percentile(_, _))
-    }
-
-    #[inline]
-    pub(crate) fn as_numeric(&self) -> Option<(f32, f32)> {
-        match *self {
-            Self::Numeric(lo, hi) => Some((lo, hi)),
-            Self::Percentile(_, _) => None,
-        }
-    }
-}
+pub(crate) use cogzilla_tiler::style::resolve::RescaleSpec;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct AssetEntry {
@@ -185,9 +166,6 @@ pub(crate) struct EpochWindow {
     pub(crate) pixel_selection: Option<Selection>,
 }
 
-const PERCENTILE_RESCALE_ERR: &str =
-    "rescale=auto / percentile rescale is not supported on this route; supply numeric min,max";
-
 impl ParsedQuery {
     #[inline]
     pub(in crate::http) fn has_explicit_tile_size(&self) -> bool {
@@ -304,25 +282,8 @@ impl ParsedQuery {
         self.rescale.iter().any(RescaleSpec::is_percentile)
     }
 
-    #[inline]
-    pub(in crate::http) fn first_numeric_rescale(&self) -> Result<Option<(f32, f32)>, EngineError> {
-        self.numeric_rescale_at(0)
-    }
-
-    #[inline]
-    pub(in crate::http) fn numeric_rescale_at(&self, idx: usize) -> Result<Option<(f32, f32)>, EngineError> {
-        match self.rescale.get(idx) {
-            None => Ok(None),
-            Some(RescaleSpec::Numeric(mn, mx)) => Ok(Some((*mn, *mx))),
-            Some(RescaleSpec::Percentile(_, _)) => Err(EngineError::BadRequest(PERCENTILE_RESCALE_ERR.into())),
-        }
-    }
-
     pub(in crate::http) fn numeric_rescales(&self) -> Result<Vec<(f32, f32)>, EngineError> {
-        self.rescale
-            .iter()
-            .map(|&r| r.as_numeric().ok_or_else(|| EngineError::BadRequest(PERCENTILE_RESCALE_ERR.into())))
-            .collect()
+        cogzilla_tiler::style::resolve::numeric_rescales(&self.rescale)
     }
 
     pub(in crate::http) fn numeric_rescale_pairs(
@@ -331,7 +292,7 @@ impl ParsedQuery {
         cogzilla_tiler::style::resolve::RescalePairs::try_from_iter(
             self.rescale
                 .iter()
-                .map(|&r| r.as_numeric().ok_or(PERCENTILE_RESCALE_ERR)),
+                .map(|&r| r.as_numeric().ok_or(cogzilla_tiler::style::resolve::PERCENTILE_RESCALE_ERR)),
         )
     }
 

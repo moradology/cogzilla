@@ -1,4 +1,5 @@
 use super::*;
+use cogzilla_tiler::style::resolve::{PERCENTILE_RESCALE_ERR, numeric_rescale_at};
 use crate::http::query::parse_query;
 use cogzilla_tiler::deps::tiff::{Compression, Predictor};
 
@@ -203,23 +204,22 @@ fn parse_color_formula_accepts_valid_and_rejects_invalid() {
 fn numeric_rescale_extractors_handle_empty_numeric_and_percentile() {
     let mut pq = empty_query();
     assert!(!pq.has_percentile_rescale());
-    assert_eq!(pq.first_numeric_rescale().unwrap(), None);
-    assert_eq!(pq.numeric_rescale_at(0).unwrap(), None);
+    assert_eq!(numeric_rescale_at(&pq.rescale, 0).unwrap(), None);
     assert_eq!(pq.numeric_rescales().unwrap(), vec![]);
     assert!(pq.numeric_rescale_pairs().is_ok());
 
     pq.rescale = vec![RescaleSpec::Numeric(0.0, 100.0), RescaleSpec::Numeric(10.0, 200.0)];
     assert!(!pq.has_percentile_rescale());
-    assert_eq!(pq.first_numeric_rescale().unwrap(), Some((0.0, 100.0)));
-    assert_eq!(pq.numeric_rescale_at(1).unwrap(), Some((10.0, 200.0)));
-    assert_eq!(pq.numeric_rescale_at(2).unwrap(), None);
+    assert_eq!(numeric_rescale_at(&pq.rescale, 0).unwrap(), Some((0.0, 100.0)));
+    assert_eq!(numeric_rescale_at(&pq.rescale, 1).unwrap(), Some((10.0, 200.0)));
+    assert_eq!(numeric_rescale_at(&pq.rescale, 2).unwrap(), None);
     assert_eq!(pq.numeric_rescales().unwrap(), vec![(0.0, 100.0), (10.0, 200.0)]);
     assert!(pq.numeric_rescale_pairs().is_ok());
 
     pq.rescale = vec![RescaleSpec::Numeric(0.0, 100.0), RescaleSpec::Percentile(2.0, 98.0)];
     assert!(pq.has_percentile_rescale());
-    assert_eq!(pq.first_numeric_rescale().unwrap(), Some((0.0, 100.0)));
-    assert!(matches!(pq.numeric_rescale_at(1), Err(EngineError::BadRequest(_))));
+    assert_eq!(numeric_rescale_at(&pq.rescale, 0).unwrap(), Some((0.0, 100.0)));
+    assert!(matches!(numeric_rescale_at(&pq.rescale, 1), Err(EngineError::BadRequest(_))));
     assert!(matches!(pq.numeric_rescales(), Err(EngineError::BadRequest(_))));
     assert_eq!(pq.numeric_rescale_pairs().unwrap_err(), PERCENTILE_RESCALE_ERR);
 }

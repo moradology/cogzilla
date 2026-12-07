@@ -82,9 +82,7 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         bidx_empty: false,
         has_expr: false,
         has_algorithm: false,
-        has_custom_colormap: false,
-        colormap_explicit: true,
-        color_formula: None,
+        look: plain_look(true),
         quality_expr: None,
     };
     let err_styled_rgba = render_mosaic_scenes_styled(
@@ -102,10 +100,6 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         false,
         true,
         &mut failed,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        |_, n_px, _, _| Ok(vec![255u8; n_px * 4]),
     )
     .await
     .unwrap_err();
@@ -130,10 +124,6 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         false,
         true,
         &mut failed,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        |_, n_px, _, _| Ok(vec![255u8; n_px * 4]),
     )
     .await
     .unwrap_err();
@@ -160,10 +150,6 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         false,
         true,
         &mut failed,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        |_, n_px, _, _| Ok(vec![255u8; n_px * 4]),
     )
     .await
     .unwrap_err();
@@ -258,10 +244,6 @@ async fn failing_scene_error_policy_is_consistent_across_all_mosaic_paths() {
         false,
         true,
         &mut failed_styled,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        |_, n_px, _, _| Ok(vec![255u8; n_px * 4]),
     )
     .await
     .unwrap();
@@ -355,9 +337,7 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
         bidx_empty: false,
         has_expr: false,
         has_algorithm: false,
-        has_custom_colormap: false,
-        colormap_explicit: false,
-        color_formula: None,
+        look: plain_look(false),
         quality_expr: None,
     };
     let style_2b = RenderStyle::MultiBand {
@@ -385,10 +365,6 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
         false,
         true,
         &mut failed,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        |_, n_px, _, _| Ok(vec![0u8; n_px * 4]),
     )
     .await
     .unwrap();
@@ -432,10 +408,6 @@ async fn styled_mosaic_npy_f64_and_raw_f64_preserve_header_bands_and_nodata() {
         false,
         true,
         &mut failed,
-        |_, _| {},
-        |_, _| Ok(None),
-        |_| ResampleMode::Nearest,
-        |_, n_px, _, _| Ok(vec![0u8; n_px * 4]),
     )
     .await
     .unwrap();
@@ -718,20 +690,10 @@ async fn render_mosaic_scenes_pixel_selection_quality_expr_scores_raw_bands_with
                 bidx_empty: false,
                 has_expr: true,
                 has_algorithm: false,
-                has_custom_colormap: false,
-                colormap_explicit: false,
-                color_formula: None,
+                look: plain_look(false),
                 quality_expr: Some(quality_expr),
             },
             &mut failed,
-            MosaicPixelSelectionCallbacks {
-                apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
-                resolve_lut: |_: &OpenedCog, _: &RenderStyle| Ok(None),
-                resolve_resample: |_: &OpenedCog| ResampleMode::Nearest,
-                paint_fn: |_: Selected, _: usize, _: &RenderStyle, _: Option<&CustomColormap>| {
-                    Ok(Vec::new())
-                },
-            },
         )
         .await
         .unwrap();
@@ -807,20 +769,10 @@ async fn render_mosaic_scenes_bidx_without_expression_scores_selected_band() {
             bidx_empty: false,
             has_expr: false,
             has_algorithm: false,
-            has_custom_colormap: false,
-            colormap_explicit: false,
-            color_formula: None,
+            look: plain_look(false),
             quality_expr: Some("b1"),
         },
         &mut failed,
-        MosaicPixelSelectionCallbacks {
-            apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
-            resolve_lut: |_: &OpenedCog, _: &RenderStyle| Ok(None),
-            resolve_resample: |_: &OpenedCog| ResampleMode::Nearest,
-            paint_fn: |_: Selected, _: usize, _: &RenderStyle, _: Option<&CustomColormap>| {
-                Ok(Vec::new())
-            },
-        },
     )
     .await
     .unwrap();
@@ -899,20 +851,10 @@ async fn render_mosaic_scenes_round_resampled_integer_scenes_2059() {
                     bidx_empty: false,
                     has_expr: quality_expr.is_some(),
                     has_algorithm: false,
-                    has_custom_colormap: false,
-                    colormap_explicit: false,
-                    color_formula: None,
+                    look: MosaicLook { resample: ResampleMode::Bilinear, ..plain_look(false) },
                     quality_expr,
                 },
                 &mut Vec::new(),
-                MosaicPixelSelectionCallbacks {
-                    apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
-                    resolve_lut: |_: &OpenedCog, _: &RenderStyle| Ok(None),
-                    resolve_resample: |_: &OpenedCog| ResampleMode::Bilinear,
-                    paint_fn: |_: Selected, _: usize, _: &RenderStyle, _: Option<&CustomColormap>| {
-                        Ok(Vec::new())
-                    },
-                },
             )
             .await
             .unwrap();
@@ -1014,20 +956,10 @@ async fn render_mosaic_scenes_quality_expr_skips_nan_expression_output() {
                 bidx_empty: false,
                 has_expr: true,
                 has_algorithm: false,
-                has_custom_colormap: false,
-                colormap_explicit: false,
-                color_formula: None,
+                look: plain_look(false),
                 quality_expr: Some(quality_expr),
             },
             &mut failed,
-            MosaicPixelSelectionCallbacks {
-                apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
-                resolve_lut: |_: &OpenedCog, _: &RenderStyle| Ok(None),
-                resolve_resample: |_: &OpenedCog| ResampleMode::Nearest,
-                paint_fn: |_: Selected, _: usize, _: &RenderStyle, _: Option<&CustomColormap>| {
-                    Ok(Vec::new())
-                },
-            },
         )
         .await
         .unwrap();
@@ -1095,4 +1027,17 @@ fn paint_selected_renders_gray_rgb_rescales_custom_lut_and_formula() {
     assert_eq!(&rgba_lut[0..4], &[10, 20, 30, 255]);
     assert_eq!(&rgba_lut[8..12], &[40, 50, 60, 255]);
     assert_eq!(&rgba_lut[12..16], &[0, 0, 0, 0]);
+}
+
+fn plain_look(colormap_explicit: bool) -> MosaicLook<'static> {
+    MosaicLook {
+        colormap: ColormapName::Grayscale,
+        colormap_explicit,
+        custom_colormap_json: None,
+        colormap_type_linear: false,
+        rescale: &[],
+        color_formula: None,
+        resample: ResampleMode::Nearest,
+        reproject: ResampleMode::Nearest,
+    }
 }
