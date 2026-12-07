@@ -250,7 +250,7 @@ def chart_io(run: Run, out: Path):
 
 
 def chart_io_cloud(run: Run, out: Path):
-    """Real S3/GCS workloads: cold 4x4 viewport latency (left), total CPU-seconds + peak RSS (right)."""
+    """Real S3/GCS workloads: 0-based linear latency (row 1) and linear CPU-seconds + peak RSS (row 2)."""
     d = run.load("real_cloud_io")
     keys = [k for k in d if not k.startswith("_") and S(d, k, "variants", "cogzilla_c0", "viewport_ms") and S(d, k, "variants", "titiler", "viewport_ms")]
     if not keys:
@@ -261,8 +261,11 @@ def chart_io_cloud(run: Run, out: Path):
                 ("cogzilla_c3", "cogzilla (3 ms coalesce)", TEAL),
                 ("titiler", f"TiTiler {run.manifest.get('titiler.core') or ''} (10 workers)".replace("  ", " "), AMBER)]
     get = lambda k, v, m: S(d, k, "variants", v, m)
+    # Split heavy multi-hundred-MiB workloads onto their own 0-based linear axis instead of using a log bar axis.
+    heavy = [k for k in keys if med(get(k, "titiler", "viewport_ms")) >= 10_000]
+    std = [k for k in keys if k not in heavy]
     cpu_x, rss_x, lat_x = [], [], []
-    lat_lbl, res_lbl = [], []
+    lat_lbl, res_lbl = {}, {}
     for k in keys:
         name = CLOUD_NAMES.get(k, k)
         t_cpu, c_cpu = get(k, "titiler", "cpu_s"), get(k, "cogzilla_c0", "cpu_s")
@@ -271,33 +274,47 @@ def chart_io_cloud(run: Run, out: Path):
         for lst, r in ((cpu_x, r_cpu), (rss_x, r_rss), (lat_x, r_lat)):
             if r:
                 lst.append(r)
-        lat_lbl.append(f"{name}\n{fx(r_lat)} faster" if r_lat else f"{name}\nno TiTiler run")
+        lat_lbl[k] = f"{name}\n{fx(r_lat)} faster" if r_lat else f"{name}\nno TiTiler run"
         if t_rss and c_rss:
-            res_lbl.append(f"{name}\n{fmt_mem(med(c_rss))} vs {fmt_mem(med(t_rss))}\n{fx(r_cpu)} CPU\n{fx(r_rss)} RAM")
+            res_lbl[k] = f"{name}\n{fmt_mem(med(c_rss))} vs {fmt_mem(med(t_rss))}\n{fx(r_cpu)} CPU · {fx(r_rss)} RAM"
         else:
-            res_lbl.append(f"{name}\n{fmt_mem(med(c_rss))} peak RSS\nno TiTiler run\n")
-    fig, axes = new_fig(1, 2, 16, 6.8)
-    ax = axes[0, 0]
-    fmt_ms = lambda v: f"{v / 1000:.1f}s" if v >= 10000 else f"{v:.0f}"
-    grouped(ax, keys, variants, lambda k, v: get(k, v, "viewport_ms"), run, fmt_ms,
-            "Cold 4×4 viewport latency (ms, log scale)", lat_lbl)
-    ax.set_yscale("log")
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 1000:g}s" if v >= 1000 else f"{v:g}ms"))
-    ax.set_ylim(200, 150_000)
-    h, l = swatches(variants)
-    top_legend(ax, h, l, "Cold 4×4 viewport latency (log scale)", ncol=1)
-    ax = axes[0, 1]
-    grouped(ax, keys, variants, lambda k, v: get(k, v, "cpu_s"), run, lambda v: f"{v:.1f}" if v >= 10 else f"{v:.2f}",
-            "Total CPU-seconds (log scale)", res_lbl)
-    ax.set_yscale("log")
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
-    ax.set_ylim(0.04, 60)
-    top_legend(ax, h, l, "Total CPU-seconds for the cold viewport + pan (log) · peak RSS below", ncol=1)
-    sub = "Cold 4×4 viewport (16 tiles) then an 8-tile pan against public S3/GCS COGs and Zarr v2/v3, fresh process per trial."
+            res_lbl[k] = f"{name}\n{fmt_mem(med(c_rss))} peak RSS"
+
+    h_in, head_in, foot_in = 9.8, 1.75, 0.65
+    ncols = 2 if heavy else 1
+    ratios = [max(len(std), 1), max(len(heavy) * 1.45, 1.45)] if heavy else [1]
+    fig, axes = plt.subplots(2, ncols, figsize=(15.5, h_in), layout="constrained", squeeze=False,
+                             gridspec_kw={"width_ratios": ratios})
+    fig.get_layout_engine().set(rect=(0, foot_in / h_in, 1, 1 - head_in / h_in), w_pad=0.18, h_pad=0.18)
+    fig._head_in, fig._foot_in, fig._h = head_in, foot_in, h_in
+    h_sw, l_sw = swatches(variants)
+
+    # Row 0: Cold 4x4 viewport latency (linear)
+    grouped(axes[0, 0], std, variants, lambda k, v: get(k, v, "viewport_ms"), run, lambda v: f"{v:.0f}",
+            "Cold 4×4 viewport latency (ms)", [lat_lbl[k] for k in std])
+    top_legend(axes[0, 0], h_sw, l_sw, "A · Cold 4×4 viewport latency — COGs & Zarr v2 (linear ms)", ncol=3)
+    if heavy:
+        def sec_sum(k, v):
+            s = get(k, v, "viewport_ms")
+            if not s:
+                return None
+            return {**s, "median": s["median"] / 1000.0, "p25": s["p25"] / 1000.0, "p75": s["p75"] / 1000.0}
+        grouped(axes[0, 1], heavy, variants, sec_sum, run, lambda v: f"{v:.1f}s",
+                "Latency (seconds)", [lat_lbl[k] for k in heavy])
+        axes[0, 1].set_title("B · 64-band S3 Zarr v3 (linear s)", pad=10 + 14)
+
+    # Row 1: Total server CPU-seconds (linear) + peak RSS below
+    grouped(axes[1, 0], std, variants, lambda k, v: get(k, v, "cpu_s"), run, lambda v: f"{v:.2f}",
+            "Total server CPU-seconds", [res_lbl[k] for k in std])
+    axes[1, 0].set_title("C · Total server CPU-seconds (view + pan, linear) · peak RSS below", pad=10)
+    if heavy:
+        grouped(axes[1, 1], heavy, variants, lambda k, v: get(k, v, "cpu_s"), run, lambda v: f"{v:.1f}",
+                "CPU-seconds", [res_lbl[k] for k in heavy])
+        axes[1, 1].set_title("D · 64-band S3 Zarr v3 CPU", pad=10)
+
+    sub = "All bars start at 0 on linear axes (AlphaEarth 64-band Zarr v3 fetches 542 MiB and gets its own linear scale). Cold 4×4 viewport + 8-tile pan, fresh process per trial."
     if cpu_x and rss_x:
-        sub = (f"Real cloud data: cogzilla uses {rng(cpu_x)} less CPU and {rng(rss_x)} less peak RSS than TiTiler"
-               + (f", with {rng(lat_x)} lower cold-viewport latency. " if lat_x and min(lat_x) >= 1 else ". ")
-               + sub)
+        sub = f"Real cloud data: cogzilla uses {rng(cpu_x)} less CPU and {rng(rss_x)} less peak RSS than TiTiler. " + sub
     finish(fig, run, "bench-io-cold-remote.png", out, "Cold remote reads on real S3/GCS data", sub)
 
 
