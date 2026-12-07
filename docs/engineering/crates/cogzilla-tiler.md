@@ -53,6 +53,7 @@ Owns dataset reading, tile rendering, orthorectification, vector extraction, zon
 - [WorkingMemoryBudget leases, reclaimer eviction, and Busy vs. TooLarge accounting](../invariants/working-memory-budget.md)
 - [PROJJSON CRS parameter extraction and unit normalization](../invariants/proj-projjson-crs-units.md)
 - [Statistics f64 scale/offset precision, raw nodata order, and expression tile semantics](../invariants/statistics-f64-unscale-and-expr-nodata.md)
+- [RPC and DEM-assisted orthorectification precedence, security, and cache invalidation](../invariants/tiler-rpc-dem-ortho.md)
 - [Zarr v2 vs. v3 fill_value and nodata semantics](../invariants/zarr-fill-value-and-nodata.md)
 - [Zarr coordinate selection index order and nearest tie-breaking](../invariants/zarr-sel-index-and-tie-breaking.md)
 - [Multipart zonal area union semantics across grid, native, and Zarr pipelines](../invariants/zonal-multipart-union-area.md)
