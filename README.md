@@ -47,13 +47,13 @@ Every tile is decoded, resampled and encoded in native Rust code with no Python 
 `cogzilla` is one process whose memory use is set by its caches, while TiTiler runs one worker per core and each worker holds its own copy of everything. When more requests arrive than the server can finish, an adaptive limit (AIMD) turns the excess away early with `429` instead of queueing it, so requests that are accepted stay fast. Two settings bound memory: `--cache-mb` limits the block cache and `COGZILLA_MAX_WORKING_MEM_MB` limits transient working-memory reservations (neither is a cap on total OS RSS).
 
 <p align="center">
-  <img src="assets/bench-aimd-knobs.png" alt="Overload protection on vs off from 4 to 256 clients, throughput and memory against the cache-size setting, and the working-memory cap" width="100%" />
+  <img src="assets/bench-aimd-knobs.png" alt="Open-loop overload protection on vs off from 300 to 1,800 req/s, throughput and memory against the cache-size setting, and the working-memory cap" width="100%" />
 </p>
 
 <details>
 <summary><strong>GPU (Vulkan / Metal)</strong>: where it helps and where the CPU already matches it</summary>
 
-The GPU is used automatically when a hardware adapter is found, and the server falls back to the CPU otherwise. On this host it speeds up band-math tiles by 1.5× and does not change 512² JPEG tiles, where the 48-thread CPU is already as fast; it also adds 457–558 MiB of additional process RSS. Full results in [docs/gpu-benchmarks.md](docs/gpu-benchmarks.md).
+The GPU is used automatically when a hardware adapter is found, and the server falls back to the CPU otherwise. On this host it speeds up band-math tiles by 1.5× and matches the 48-thread CPU on 512² JPEG tiles and 2048² `/bbox` crops; it also adds ~450–550 MiB of additional process RSS. Full results in [docs/gpu-benchmarks.md](docs/gpu-benchmarks.md).
 
 <p align="center">
   <img src="assets/bench-gpu-vs-cpu.png" alt="RTX 3090 Ti Vulkan against 48-thread Threadripper CPU on 512 by 512 JPEG and band-math tiles" width="100%" />

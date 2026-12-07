@@ -137,30 +137,29 @@ python3 benches/plot_benchmarks.py                                              
 ## 3. Memory, overload and resource knobs
 
 <p align="center">
-  <img src="../assets/bench-aimd-knobs.png" alt="Overload protection on vs off from 4 to 256 clients, throughput and memory against the cache-size setting, and the working-memory cap" width="100%" />
+  <img src="../assets/bench-aimd-knobs.png" alt="Open-loop overload protection on vs off from 300 to 1,800 req/s, throughput and memory against the cache-size setting, and the working-memory cap" width="100%" />
 </p>
 
 ### Overload protection (AIMD)
 
-A 4-core `cogzilla` serves 512² Lanczos3 JPEG tiles while the number of clients grows from 4 to 256. Protection is `COGZILLA_AIMD=on` with an 80 ms latency target and a minimum limit of 4. Served req/s counts only `200` responses; `429`/`503` are counted as rejected.
+A 4-core `cogzilla` serves 512² Lanczos3 JPEG tiles from a pool of 5,104 unique tiles (`z=11..15`, preventing singleflight collisions) while an open-loop load generator drives offered arrival rates from 300 to 1,800 req/s (about 0.4× to 2.6× the 4-core render ceiling of ~683 req/s). Protection is `COGZILLA_AIMD=on` with an 80 ms latency target and a minimum limit of 4. Served req/s counts only `200` responses; `429`/`503` are counted as rejected.
 
-| Clients | Protection | Served req/s | Rejected (`429`/`503`) | p50 ms | p99 ms | `/healthz` p99 ms | Peak RSS MiB |
+| Offered req/s | Protection | Served req/s | Rejected (`429`/`503`) | p50 ms | p99 ms | `/healthz` p99 ms | Peak RSS MiB |
 | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4 | off | 630 | 0.0% | 5.6 | 11.6 (11.5–11.7) | 2.0 | 121 |
-| 4 | on | 634 | 0.0% | 5.6 | 11.5 (11.5–11.6) | 2.1 | 124 |
-| 16 | off | 642 | 0.0% | 24.8 | 33.5 (32.8–33.5) | 2.2 | 135 |
-| 16 | on | 639 | 0.0% | 24.9 | 32.9 (32.8–33.0) | 1.6 | 132 |
-| 64 | off | 646 | 0.0% | 100.2 | 113.2 (112.6–113.6) | 2.1 | 136 |
-| 64 | on | 667 | 97.5% | 71.8 | 96.1 (95.8–98.1) | 2.5 | 138 |
-| 128 | off | 659 | 0.0% | 199.3 | 215.4 (214.9–215.6) | 2.5 | 146 |
-| 128 | on | 646 | 98.3% | 73.6 | 100.7 (98.7–101.4) | 4.5 | 137 |
-| 256 | off | 955 | 0.0% | 275.5 | 361.1 (334.7–366.8) | 3.3 | 154 |
-| 256 | on | 640 | 98.5% | 76.2 | 103.8 (102.6–106.3) | 9.7 | 143 |
+| 300 | off | 300 | 0.0% | 4.9 | 5.3 (5.3–5.4) | 0.2 | 108 |
+| 300 | on | 300 | 0.0% | 4.9 | 5.6 (5.3–5.6) | 0.6 | 112 |
+| 600 | off | 600 | 0.0% | 5.1 | 11.2 (11.2–11.4) | 1.1 | 125 |
+| 600 | on | 600 | 0.0% | 5.1 | 11.2 (11.1–11.2) | 1.2 | 123 |
+| 900 | off | 685 | 0.0% | 731.6 | 774.5 (765.4–788.8) | 2.0 | 183 |
+| 900 | on | 682 | 23.5% | 72.8 | **91.7** (91.7–93.6) | 1.6 | 141 |
+| 1,200 | off | 681 | 0.0% | 739.0 | 778.1 (774.4–780.0) | 1.5 | 178 |
+| 1,200 | on | 679 | 42.6% | 71.5 | **95.8** (94.6–96.5) | 1.1 | 137 |
+| 1,800 | off | 683 | 0.0% | 744.9 | 773.4 (767.2–776.0) | 1.4 | 181 |
+| 1,800 | on | 679 | 61.9% | 72.7 | **92.8** (91.3–93.3) | 1.1 | 137 |
 
-- Up to 16 clients the server is not overloaded, and protection changes nothing.
-- From 64 clients the server can only finish about 640–660 tiles per second under AIMD. Without protection the extra clients just wait in line, so p99 grows with the client count (113 → 215 → 361 ms). With protection the limit holds served p99 near 100 ms, and rejects 97–98% of attempts quickly.
-- This is a trade, not free capacity. Clients must handle `429`s (retry, or fall back to a cached tile). At 256 clients the unprotected server served more requests per second (955 against 640, with a wide spread) and the protected server answered `/healthz` more slowly (9.7 against 3.3 ms p99), because turning requests away still costs work.
-- Memory under protection is a little lower at 256 clients (143 against 154 MiB).
+- Up to 600 req/s (below the ~683 req/s 4-core ceiling), protection changes nothing: zero rejections and identical latency.
+- From 900 to 1,800 req/s, the unprotected server queues excess work until p99 reaches 773–778 ms and peak RSS climbs to 178–183 MiB. With AIMD on, the server sustains **99.4–99.8%** of maximum goodput (`679–682 req/s`), holds `200 OK` p99 at **92–96 ms** (**8.1–8.4× lower**), keeps `/healthz` p99 at **1.1–1.6 ms**, trims peak RSS by ~42 MiB (`137–141 MiB`), and sheds the exact excess fraction (`23.5%`, `42.6%`, `61.9%`).
+- **Workload-class isolation:** Under a simultaneous flood of 24 concurrent `1024²` `/cog/bbox` renders (`Heavy` lane) alongside `150 req/s` of interactive `/cog/tiles` (`Tile` lane), `aimd_on` shed **58.4%** of excess `Heavy` requests while shedding **0.0%** of interactive tiles (`149.9 req/s`, p99 `16.2 ms`, `/healthz` p99 `2.0 ms`) and completing the same number of heavy exports (`257` vs `256`).
 
 ### `--cache-mb`
 
@@ -168,37 +167,37 @@ The decoded-block cache, swept on 8 cores with the 256² PNG workload at 32 clie
 
 | `--cache-mb` | req/s | p50 ms | Steady RSS MiB |
 | ---: | ---: | ---: | ---: |
-| 0 | 2,094 (2,063–2,098) | 14.8 | 177 |
-| 16 | 2,290 (2,285–2,294) | 13.6 | 174 |
-| 64 | 4,675 (4,642–4,675) | 6.9 | 128 |
-| 256 | 4,676 (4,656–4,679) | 6.9 | 127 |
+| 0 | 2,112 (2,079–2,124) | 14.6 | 179 |
+| 16 | 2,304 (2,300–2,305) | 13.5 | 175 |
+| 64 | 4,655 (4,651–4,660) | 6.9 | 127 |
+| 256 | 4,673 (4,671–4,692) | 6.9 | 126 |
 
 Once the cache holds the working set (64 MiB here) throughput more than doubles and steady memory is lower, not higher, because the server stops re-decoding and re-allocating. This fixture is small; size the cache to your own hot data.
 
 ### `COGZILLA_MAX_WORKING_MEM_MB`
 
-A hard cap on memory used by in-flight requests, tested with 8 clients sending 2048² Lanczos3 crops for 6 seconds.
+A hard cap on transient working memory used by in-flight requests, tested with 8 clients sending 2048² Lanczos3 crops for 6 seconds (`COGZILLA_MAX_BULK_EXPORTS=0` so only the memory cap applies).
 
 | `COGZILLA_MAX_WORKING_MEM_MB` | Requests served (`200`) | Requests refused (`413`/`503`) | Peak RSS MiB |
 | ---: | ---: | ---: | ---: |
-| 64 | 0 | 491,804 | 21 |
-| 256 | 45 | 312,029 | 250 |
-| 1024 | 45 | 303,892 | 254 |
+| 64 | 0 | 496,636 | 21 |
+| 256 | 48 | 327,234 | 255 |
+| 1024 | 136 | 0 | 492 |
 
-At 64 MiB the cap is smaller than one request, so every request is refused before allocation (`413`) and peak RSS stays at 21 MiB. At 256 MiB and 1024 MiB the same 45 requests were served; the roughly 300,000 `503` refusals there come from `COGZILLA_MAX_BULK_EXPORTS`, which limits concurrent exports larger than 1024², not from the memory cap. Peak memory was about 250 MiB in both. This test shows pre-allocation rejection at 64 MiB; it does not show how throughput changes between 256 and 1024 MiB.
+At 64 MiB the cap is smaller than one 2048² request, so every request is refused before allocation (`413`) and peak RSS stays at 21 MiB. At 256 MiB, `cogzilla` admits concurrent exports up to the ceiling (48 served, peak RSS 255 MiB) and sheds excess load with `503`. At 1024 MiB, all 136 requests complete with zero rejections (peak RSS 492 MiB).
 
-### Request merging on a local origin
+### Request merging on a local 25 ms-RTT origin
 
-One cold 4×4 view against a local origin with 25 ms of added latency:
+One cold 4×4 view against a zero-copy local origin with 25 ms of added latency (full per-fixture results in `benches/results/v0.15-thales/io.json`):
 
 | `COGZILLA_RANGE_COALESCE_MS` | Cold view ms | Origin requests | Egress KiB |
 | ---: | ---: | ---: | ---: |
-| 0 | 113 | 9 | 14,621 |
-| 1 | 114 | 8 | 14,621 |
-| 2 | 115 | 9 | 14,621 |
-| 5 | 117 | 8 | 14,621 |
+| 0 | 88 | 8 | 14,621 |
+| 1 | 95 | 7 | 14,621 |
+| 3 | 95 | 8 | 14,621 |
+| 5 | 90 | 7 | 14,621 |
 
-Merging made no difference here; the view already needed only 8–9 requests. The benefit seen in section 1 appears only on files with many small adjacent reads.
+On the controlled 25 ms-RTT fixtures (`io.json`), `cogzilla` is **4.3–15.5× faster** than TiTiler on cold 4×4 COG viewports (`76–95 ms` vs `403–1,331 ms`) with **4.5–9.2× fewer** origin requests and **3.0–4.8× less** egress, and **4.0× faster** on Zarr v2 (`355 ms` vs `1,438 ms`, `12.1×` fewer requests). Merging made little difference on this single-band-block local fixture because the view already needed only 7–8 requests; the benefit in section 1 appears on real COGs with many small adjacent reads.
 
 ## 4. Honest caveats: where we are close or slower
 
@@ -206,7 +205,6 @@ Merging made no difference here; the view already needed only 8–9 requests. Th
 - **Merging is not always faster.** On the 3DEP pan the 3 ms setting was slower than 0 ms (651 against 555 ms), and on Copernicus the pans are inside the noise.
 - **Local tests are a best case.** Section 2 has no network and a warm cache. Quote the cloud section for first-view latency.
 - **Rejecting load is a policy choice.** See the overload section: protection trades rejected requests for bounded latency.
-- **GPU is not a universal win.** On 512² Lanczos3 JPEG the GPU matches the 48-thread CPU and adds 457–558 MiB of additional process RSS ([gpu-benchmarks.md](gpu-benchmarks.md)).
-- **One GPU test was invalid and is left out.** The 2048² crop test in `gpu.json` returned an error for nearly every request on both CPU and GPU, so it says nothing about speed.
+- **GPU is not a universal win.** On 512² Lanczos3 JPEG and 2048² `/bbox` JPEG exports, GPU `auto` matches the 48-thread CPU and adds ~450–550 MiB of additional process RSS ([gpu-benchmarks.md](gpu-benchmarks.md)).
 - **Not measured at this commit.** GCS/Azure/HTTP behaviour other than the datasets above, Apple Silicon, small cloud instances, and Zarr v3 against a TiTiler baseline. Earlier results for those were removed rather than mixed with these.
 - **Pixel agreement.** Output is the same picture as TiTiler, not the same bytes; see [titiler-divergences.md](titiler-divergences.md).
