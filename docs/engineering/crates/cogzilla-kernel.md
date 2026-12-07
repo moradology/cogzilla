@@ -39,6 +39,7 @@ Owns CPU raster rendering: band-source sampling and resampling, band-math expres
 
 ## Related invariants
 
+- [Focal expression thread-local scratch cap and numerical cancellation invariants](../invariants/kernel-focal-scratch-and-numerics.md)
 - [Nodata and validity mask precision across raster, kernel, and GeoTIFF](../invariants/raster-nodata-mask-precision.md)
 
 ## Verify
