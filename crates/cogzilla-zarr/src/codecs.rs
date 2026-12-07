@@ -102,14 +102,36 @@ pub fn decode_chunk_bytes(
     )
 }
 
-#[derive(Debug, Clone)]
-enum StageOp {
-    Checksum(Checksum),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compressor {
     Gzip,
     Zlib,
     Zstd,
     Lz4,
     Blosc,
+}
+
+impl Compressor {
+    fn from_canonical_name(name: &str, codec: &CodecSpec, chunk_key: &str) -> Result<Self, ZarrError> {
+        match name {
+            "gzip" => Ok(Self::Gzip),
+            "zlib" => Ok(Self::Zlib),
+            "zstd" => Ok(Self::Zstd),
+            "lz4" => Ok(Self::Lz4),
+            "blosc" => Ok(Self::Blosc),
+            _ => Err(ZarrError::UnsupportedCodec {
+                codec: codec.name.clone(),
+                chunk_key: chunk_key.to_string(),
+                supported: SUPPORTED_CODECS,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum StageOp {
+    Checksum(Checksum),
+    Decompress(Compressor),
     Shuffle(Option<usize>),
     BitShuffle(Option<usize>),
     Bytes(Endianness),
@@ -211,11 +233,6 @@ fn resolve_stage_plan(
                 pending_checksums += 1;
                 StageOp::Checksum(Checksum::Fletcher32)
             }
-            "gzip" => StageOp::Gzip,
-            "zlib" => StageOp::Zlib,
-            "zstd" => StageOp::Zstd,
-            "lz4" => StageOp::Lz4,
-            "blosc" => StageOp::Blosc,
             "shuffle" => {
                 let elem_size = codec
                     .configuration
@@ -308,19 +325,10 @@ fn resolve_stage_plan(
                 scientific::validate_pcodec_dtype(cur_dtype, chunk_key)?;
                 StageOp::Pcodec
             }
-            _ => {
-                return Err(ZarrError::UnsupportedCodec {
-                    codec: codec.name.clone(),
-                    chunk_key: chunk_key.to_string(),
-                    supported: SUPPORTED_CODECS,
-                });
-            }
+            name => StageOp::Decompress(Compressor::from_canonical_name(name, codec, chunk_key)?),
         };
 
-        variable_size |= matches!(
-            op,
-            StageOp::Gzip | StageOp::Zlib | StageOp::Zstd | StageOp::Lz4 | StageOp::Blosc | StageOp::Pcodec
-        );
+        variable_size |= matches!(op, StageOp::Decompress(_) | StageOp::Pcodec);
         stages.push(StageLayout {
             op,
             logical_dtype,
@@ -339,39 +347,43 @@ fn resolve_stage_plan(
 }
 
 fn decompress_bytes_stage(
-    codec: &str,
+    compressor: Compressor,
     buf: &[u8],
     exact_expected: Option<usize>,
     chunk_key: &str,
 ) -> Result<Vec<u8>, ZarrError> {
-    let map_codec_err = |e: cogzilla_codec::CodecError| ZarrError::Codec {
-        codec: codec.into(),
-        chunk_key: chunk_key.into(),
-        detail: e.to_string(),
-    };
-    let run_capped = |f: fn(&[u8], usize) -> Result<Vec<u8>, cogzilla_codec::CodecError>| {
-        match exact_expected {
-            Some(exp) => f(buf, exp).map_err(map_codec_err),
-            None => decompress_bounded(buf, codec, chunk_key, |s, cap| {
-                f(s, cap).map_err(map_codec_err)
-            }),
-        }
-    };
-    match codec {
-        "gzip" => run_capped(|s, cap| {
+    let run_capped =
+        |codec: &str, f: fn(&[u8], usize) -> Result<Vec<u8>, cogzilla_codec::CodecError>| {
+            let map_codec_err = |e: cogzilla_codec::CodecError| ZarrError::Codec {
+                codec: codec.into(),
+                chunk_key: chunk_key.into(),
+                detail: e.to_string(),
+            };
+            match exact_expected {
+                Some(exp) => f(buf, exp).map_err(map_codec_err),
+                None => decompress_bounded(buf, codec, chunk_key, |s, cap| {
+                    f(s, cap).map_err(map_codec_err)
+                }),
+            }
+        };
+    match compressor {
+        Compressor::Gzip => run_capped("gzip", |s, cap| {
             cogzilla_codec::inflate_to_vec(s, cap, cogzilla_codec::DeflateWrapper::Gzip)
         }),
-        "zlib" => run_capped(|s, cap| {
+        Compressor::Zlib => run_capped("zlib", |s, cap| {
             cogzilla_codec::inflate_to_vec(s, cap, cogzilla_codec::DeflateWrapper::Zlib)
         }),
-        "zstd" => run_capped(cogzilla_codec::zstd_to_vec),
-        "lz4" => decompress_lz4(buf, exact_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES), chunk_key),
-        "blosc" => crate::blosc::decompress_blosc(
+        Compressor::Zstd => run_capped("zstd", cogzilla_codec::zstd_to_vec),
+        Compressor::Lz4 => decompress_lz4(
             buf,
             exact_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES),
             chunk_key,
         ),
-        _ => unreachable!("unexpected bytes-to-bytes codec {codec:?}"),
+        Compressor::Blosc => crate::blosc::decompress_blosc(
+            buf,
+            exact_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES),
+            chunk_key,
+        ),
     }
 }
 
@@ -404,11 +416,9 @@ pub fn decode_chunk_with_shape(
         };
         match &stage.op {
             StageOp::Checksum(checksum) => checksum.strip(&mut buf, chunk_key)?,
-            StageOp::Gzip => buf = decompress_bytes_stage("gzip", &buf, exact_expected, chunk_key)?,
-            StageOp::Zlib => buf = decompress_bytes_stage("zlib", &buf, exact_expected, chunk_key)?,
-            StageOp::Zstd => buf = decompress_bytes_stage("zstd", &buf, exact_expected, chunk_key)?,
-            StageOp::Lz4 => buf = decompress_bytes_stage("lz4", &buf, exact_expected, chunk_key)?,
-            StageOp::Blosc => buf = decompress_bytes_stage("blosc", &buf, exact_expected, chunk_key)?,
+            StageOp::Decompress(comp) => {
+                buf = decompress_bytes_stage(*comp, &buf, exact_expected, chunk_key)?
+            }
             StageOp::Shuffle(explicit) => {
                 let elem_size = explicit.unwrap_or_else(|| stage.wire_dtype.bytes_per_sample());
                 buf = unshuffle_bytes(&buf, elem_size, chunk_key)?;
@@ -584,9 +594,6 @@ pub fn decode_string_chunk(
             "crc32c" => {
                 Checksum::crc32c(meta, codec, chunk_key)?.strip(&mut buf, chunk_key)?;
             }
-            c @ ("gzip" | "zlib" | "zstd" | "lz4" | "blosc") => {
-                buf = decompress_bytes_stage(c, &buf, decoded_size, chunk_key)?;
-            }
             "bytes" => {
                 if let (Some((_, swap_unit, _)), Some(exp)) = (fixed_spec, fixed_expected) {
                     let endian = parse_bytes_endian(&codec.configuration, swap_unit > 1)?;
@@ -595,13 +602,9 @@ pub fn decode_string_chunk(
                     order = BufferOrder::Native;
                 }
             }
-            other => {
-                let _ = other;
-                return Err(ZarrError::UnsupportedCodec {
-                    codec: codec.name.clone(),
-                    chunk_key: chunk_key.to_string(),
-                    supported: SUPPORTED_CODECS,
-                });
+            name => {
+                let comp = Compressor::from_canonical_name(name, codec, chunk_key)?;
+                buf = decompress_bytes_stage(comp, &buf, decoded_size, chunk_key)?;
             }
         }
     }
@@ -1180,15 +1183,6 @@ impl Checksum {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PlaneCompressor {
-    Gzip,
-    Zlib,
-    Zstd,
-    Lz4,
-    Blosc,
-}
-
 /// Precompiled N-D → 2-D byte-plane extraction plan that algebraically composes any single
 /// `Transpose` permutation with pinned non-spatial coordinates and `(y_axis, x_axis)` into affine
 /// byte strides, enabling zero-copy raw reads, selective Blosc block decompression, and
@@ -1196,7 +1190,7 @@ pub(crate) enum PlaneCompressor {
 #[derive(Debug, Clone)]
 pub(crate) struct PlaneSlicePlan {
     outer_checksums: Vec<Checksum>,
-    pub(crate) compressor: Option<PlaneCompressor>,
+    compressor: Option<Compressor>,
     pub(crate) wire_total_bytes: usize,
     swap_from: Option<Endianness>,
     pub(crate) dtype: SampleType,
@@ -1253,7 +1247,7 @@ impl PlaneSlicePlan {
         let elem_size = dtype.bytes_per_sample();
 
         let mut outer_checksums = Vec::new();
-        let mut compressor: Option<PlaneCompressor> = None;
+        let mut compressor: Option<Compressor> = None;
         let mut bytes_endian: Option<Endianness> = None;
         let mut transpose_order: Option<Vec<usize>> = None;
 
@@ -1267,18 +1261,11 @@ impl PlaneSlicePlan {
                     }
                     outer_checksums.push(*checksum);
                 }
-                StageOp::Gzip | StageOp::Zlib | StageOp::Zstd | StageOp::Lz4 | StageOp::Blosc => {
+                StageOp::Decompress(comp) => {
                     if compressor.is_some() || past_byte_filters || stage.decoded_size.is_none() {
                         return Ok(None);
                     }
-                    compressor = Some(match stage.op {
-                        StageOp::Gzip => PlaneCompressor::Gzip,
-                        StageOp::Zlib => PlaneCompressor::Zlib,
-                        StageOp::Zstd => PlaneCompressor::Zstd,
-                        StageOp::Lz4 => PlaneCompressor::Lz4,
-                        StageOp::Blosc => PlaneCompressor::Blosc,
-                        _ => unreachable!(),
-                    });
+                    compressor = Some(*comp);
                 }
                 StageOp::Bytes(endian) => {
                     if bytes_endian.is_some() {
@@ -1375,20 +1362,13 @@ impl PlaneSlicePlan {
     }
 
     /// Decompress a single-frame compressed slice directly without `raw.to_vec()`.
-    pub(crate) fn decompress_single_frame(
+    fn decompress_single_frame(
         &self,
-        comp: PlaneCompressor,
+        comp: Compressor,
         src: &[u8],
         chunk_key: &str,
     ) -> Result<Vec<u8>, ZarrError> {
-        let codec = match comp {
-            PlaneCompressor::Gzip => "gzip",
-            PlaneCompressor::Zlib => "zlib",
-            PlaneCompressor::Zstd => "zstd",
-            PlaneCompressor::Lz4 => "lz4",
-            PlaneCompressor::Blosc => "blosc",
-        };
-        let out = decompress_bytes_stage(codec, src, Some(self.wire_total_bytes), chunk_key)?;
+        let out = decompress_bytes_stage(comp, src, Some(self.wire_total_bytes), chunk_key)?;
         if out.len() < self.wire_total_bytes {
             return Err(ZarrError::Codec {
                 codec: "chunk".into(),
@@ -1551,7 +1531,7 @@ impl PlaneSlicePlan {
                 ensure_exact_len(payload, self.wire_total_bytes, "chunk", chunk_key)?;
                 Ok(self.gather_plane_bytes(payload, self.base_bytes))
             }
-            Some(PlaneCompressor::Blosc) => {
+            Some(Compressor::Blosc) => {
                 let dec = crate::blosc::BloscBlockDecoder::open(
                     payload,
                     self.wire_total_bytes,
