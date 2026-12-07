@@ -7,12 +7,14 @@ use crate::bandmath::{SpectralExpr, fast_db_from_power};
 use crate::expr_vm::ExprProgram;
 use crate::source::BandSource;
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::sample_bilinear;
 use super::single_band::render_single_from_rows;
 use super::{
     OutputFormat, ResampleMode, RgbStyle, SCRATCH, SingleBandStyle, SingleBlockRef, WidenedSampler,
     coord_plan_scale, empty_tile_bytes, for_each_pixel_in_row,
     plan_separable_conv_scale, plan_widened_scale, rescale_u8, safe_rescale_denom,
-    sample_bilinear, sample_cubic, sample_general_unwidened, sample_nearest, widened_plane,
+    sample_cubic, sample_general_unwidened, sample_nearest, widened_plane,
 };
 
 // ============================================================================
@@ -46,6 +48,43 @@ pub(super) fn render_plane_single<const N: usize>(plane: &[f32], style: &SingleB
     }
 }
 
+// Only wasm trades the fused native fallback for one sampler per tile width.
+#[cfg(target_arch = "wasm32")]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn sample_band_row<const N: usize>(
+    plan: &CoordPlan<N>,
+    py: usize,
+    src: &BandSource<'_>,
+    mode: ResampleMode,
+    clean: bool,
+    row: &mut [f32; N],
+) {
+    use super::sample_bilinear_outlined;
+    match (mode, clean) {
+        (ResampleMode::Bilinear, true) => for_each_pixel_in_row(plan, py, |px, u, v| {
+            row[px] = sample_bilinear_outlined::<true>(src, u, v);
+        }),
+        (ResampleMode::Bilinear, false) => for_each_pixel_in_row(plan, py, |px, u, v| {
+            row[px] = sample_bilinear_outlined::<false>(src, u, v);
+        }),
+        (ResampleMode::Nearest, true) => for_each_pixel_in_row(plan, py, |px, u, v| {
+            row[px] = sample_nearest::<true>(src, u, v);
+        }),
+        (ResampleMode::Nearest, false) => for_each_pixel_in_row(plan, py, |px, u, v| {
+            row[px] = sample_nearest::<false>(src, u, v);
+        }),
+        (ResampleMode::Cubic, _) => for_each_pixel_in_row(plan, py, |px, u, v| {
+            row[px] = sample_cubic(src, u, v);
+        }),
+        (other, _) => {
+            let (sx, sy) = coord_plan_scale(plan);
+            for_each_pixel_in_row(plan, py, |px, u, v| {
+                row[px] = sample_general_unwidened(src, u, v, sx, sy, other);
+            });
+        }
+    }
+}
+
 /// Shared const-generic N-band spectral evaluation dispatcher across all `ResampleMode`s,
 /// centralizing nodata short-circuit, `clean` in-bounds detection, AVX2/NEON `SingleBlockRef`
 /// row sampling, and separable `widened_plane`.
@@ -76,7 +115,7 @@ fn render_nband_eval<const N: usize, const B: usize>(
             let (sx, sy) = coord_plan_scale(plan);
             let planes: [Vec<f32>; B] =
                 std::array::from_fn(|i| widened_plane(plan, srcs[i], mode, sx, sy));
-            if is_clean {
+            return if is_clean {
                 render_single_from_rows::<N, false>(style, |py, row_f32| {
                     let row_off = py * N;
                     for px in 0..N {
@@ -92,7 +131,7 @@ fn render_nband_eval<const N: usize, const B: usize>(
                         row_f32[px] = eval_checked(vals);
                     }
                 })
-            }
+            };
         }
         (ResampleMode::Bilinear, true) => {
             if let CoordPlan::Separable1D { u, v, .. } = plan {
@@ -114,13 +153,7 @@ fn render_nband_eval<const N: usize, const B: usize>(
                     });
                 }
             }
-            render_eval_fn(plan, style, |u, v| {
-                eval(std::array::from_fn(|i| sample_bilinear::<true>(srcs[i], u, v)))
-            })
         }
-        (ResampleMode::Bilinear, false) => render_eval_fn(plan, style, |u, v| {
-            eval_checked(std::array::from_fn(|i| sample_bilinear::<false>(srcs[i], u, v)))
-        }),
         (ResampleMode::Nearest, true) => {
             if let CoordPlan::Separable1D { u, v, .. } = plan {
                 let singles: [Option<SingleBlockRef<'_>>; B] =
@@ -145,10 +178,42 @@ fn render_nband_eval<const N: usize, const B: usize>(
                     });
                 }
             }
-            render_eval_fn(plan, style, |u, v| {
-                eval(std::array::from_fn(|i| sample_nearest::<true>(srcs[i], u, v)))
-            })
         }
+        _ => {}
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut band_rows = [[0.0; N]; B];
+        // Match the columns visited by for_each_pixel_in_row for custom grid tile widths.
+        let sampled_cols = match plan {
+            CoordPlan::Grid2D { .. } => N - N % (cogzilla_proj::GRID_DIM - 1),
+            _ => N,
+        };
+        let unchecked = clean
+            && matches!(style.resample, ResampleMode::Nearest | ResampleMode::Bilinear);
+        render_single_from_rows::<N, false>(style, |py, row| {
+            for (src, band_row) in srcs.iter().zip(&mut band_rows) {
+                sample_band_row(plan, py, src, style.resample, clean, band_row);
+            }
+            for px in 0..sampled_cols {
+                let vals = std::array::from_fn(|i| band_rows[i][px]);
+                row[px] = if unchecked { eval(vals) } else { eval_checked(vals) };
+            }
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    match (style.resample, clean) {
+        (ResampleMode::Bilinear, true) => render_eval_fn(plan, style, |u, v| {
+            eval(std::array::from_fn(|i| sample_bilinear::<true>(srcs[i], u, v)))
+        }),
+        (ResampleMode::Bilinear, false) => render_eval_fn(plan, style, |u, v| {
+            eval_checked(std::array::from_fn(|i| sample_bilinear::<false>(srcs[i], u, v)))
+        }),
+        (ResampleMode::Nearest, true) => render_eval_fn(plan, style, |u, v| {
+            eval(std::array::from_fn(|i| sample_nearest::<true>(srcs[i], u, v)))
+        }),
         (ResampleMode::Nearest, false) => render_eval_fn(plan, style, |u, v| {
             eval_checked(std::array::from_fn(|i| sample_nearest::<false>(srcs[i], u, v)))
         }),
@@ -376,6 +441,7 @@ pub fn render_expr_vm<const N: usize>(
                 for b in 0..nb {
                     band_rows[b].copy_from_slice(&widened_planes[b][py * N..(py + 1) * N]);
                 }
+                return;
             }
             (ResampleMode::Bilinear, true) => {
                 if let CoordPlan::Separable1D { u, v, .. } = plan
@@ -387,18 +453,6 @@ pub fn render_expr_vm<const N: usize>(
                     }
                     return;
                 }
-                for_each_pixel_in_row(plan, py, |px, u, v| {
-                    for b in 0..nb {
-                        band_rows[b][px] = sample_bilinear::<true>(&srcs[b], u, v);
-                    }
-                });
-            }
-            (ResampleMode::Bilinear, false) => {
-                for_each_pixel_in_row(plan, py, |px, u, v| {
-                    for b in 0..nb {
-                        band_rows[b][px] = sample_bilinear::<false>(&srcs[b], u, v);
-                    }
-                });
             }
             (ResampleMode::Nearest, true) => {
                 if let CoordPlan::Separable1D { v, .. } = plan
@@ -414,6 +468,30 @@ pub fn render_expr_vm<const N: usize>(
                     }
                     return;
                 }
+            }
+            _ => {}
+        }
+        #[cfg(target_arch = "wasm32")]
+        for (src, row) in srcs.iter().zip(band_rows) {
+            sample_band_row(plan, py, src, style.resample, all_clean, row);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        match (style.resample, all_clean) {
+            (ResampleMode::Bilinear, true) => {
+                for_each_pixel_in_row(plan, py, |px, u, v| {
+                    for b in 0..nb {
+                        band_rows[b][px] = sample_bilinear::<true>(&srcs[b], u, v);
+                    }
+                });
+            }
+            (ResampleMode::Bilinear, false) => {
+                for_each_pixel_in_row(plan, py, |px, u, v| {
+                    for b in 0..nb {
+                        band_rows[b][px] = sample_bilinear::<false>(&srcs[b], u, v);
+                    }
+                });
+            }
+            (ResampleMode::Nearest, true) => {
                 for_each_pixel_in_row(plan, py, |px, u, v| {
                     for b in 0..nb {
                         band_rows[b][px] = sample_nearest::<true>(&srcs[b], u, v);

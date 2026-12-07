@@ -8,9 +8,11 @@
 
 use cogzilla_tiler::{
     AlgorithmId, ColormapName, CurvatureKind, DEFAULT_RESAMPLE_MODE, DemParams, GeoBox,
-    RenderOptions as TilerRenderOptions, RenderPlan, RenderStyle, ResampleMode, Selection,
-    lookup_tms, resolve_dem_spec,
+    RenderOptions as TilerRenderOptions, RenderPlan, RenderStyle, ResampleMode, lookup_tms,
+    resolve_dem_spec,
 };
+#[cfg(feature = "mosaic")]
+use cogzilla_tiler::Selection;
 use serde::{Deserialize, Serialize};
 
 /// Single 1-based band index (`2`) or multi-band list (`[4, 3, 2]`) accepted by `bidx`/`bands`.
@@ -155,6 +157,7 @@ pub struct RenderOptions {
     pub algorithm: Option<String>,
     /// Expression or preset (`ndvi`, `ndwi`, `nbr`, `db`, `sar_rgb`, `(b1-b2)/(b1+b2)`).
     pub expression: Option<String>,
+    #[cfg(feature = "mosaic")]
     /// Multi-scene mosaic pixel selection (`first`, `lowest`, `highest`, `mean`, `median`, `p25`, `medoid`).
     pub pixel_selection: Option<String>,
     /// Colormap name (`viridis`, `inferno`, `magma`, `terrain`, `rdylgn`, `rdbu_r`, `gray`, ...).
@@ -240,6 +243,7 @@ pub struct WasmCacheStats {
     pub tiles_rendered: u64,
 }
 
+#[cfg(feature = "zarr")]
 /// Per-tile Zarr rendering options serialized from JS as JSON.
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -271,6 +275,7 @@ pub struct ZarrRenderOptions {
     pub custom_colormap: Option<String>,
 }
 
+#[cfg(feature = "zarr")]
 /// Metadata returned by `open_zarr()` to JS / MapLibre.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ZarrMetadata {
@@ -307,6 +312,7 @@ pub fn parse_colormap(s: Option<&str>, fallback: ColormapName) -> Result<Colorma
     }
 }
 
+#[cfg(feature = "mosaic")]
 /// Parse a mosaic pixel-selection string via the canonical [`Selection`] `FromStr` implementation.
 ///
 /// Returns `Ok(None)` when omitted or blank, and an error on unrecognized values instead of
@@ -495,6 +501,7 @@ pub fn build_render_plan(
 
 /// Inspect `sel` entries for `dim=latest` and `dim=first` shorthands, separating them from
 /// standard `cogzilla_zarr::parse_sel_params` selectors.
+#[cfg(feature = "zarr")]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ParsedWasmZarrSel {
     pub latest_dims: Vec<String>,
@@ -502,6 +509,7 @@ pub struct ParsedWasmZarrSel {
     pub explicit_sel: Vec<String>,
 }
 
+#[cfg(feature = "zarr")]
 pub fn split_zarr_sel_shorthands(sel: &[String]) -> ParsedWasmZarrSel {
     let mut out = ParsedWasmZarrSel::default();
     for entry in sel {

@@ -7,6 +7,7 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::DecodeMask;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions};
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::PolygonMask;
 
 use crate::bbox::coord_map::BboxCoordMap;
@@ -451,6 +452,7 @@ async fn resolve_single_tiled_cog_overview_subbbox_aspect_and_resample() {
     }
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn resolve_reprojected_crs_and_polygon_mask() {
     let bytes = make_tiled_single_band_cog(

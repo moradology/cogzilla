@@ -5,7 +5,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
-use cogzilla_zonal::{PolygonMask, StatsOptions};
+use crate::PolygonMask;
+use super::StatsOptions;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
@@ -122,6 +123,7 @@ pub(crate) async fn render_same_grid_bbox_with_ortho<S: CogBlockStore>(
 ) -> Result<Bytes, TilerError> {
     match Box::pin(render_bbox_core_with_ortho_inner(engine, cogs, *req, None, None, true)).await? {
         BboxRenderOutput::Bytes(b, _) => Ok(b),
+        #[cfg(feature = "zonal")]
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
 }
@@ -146,6 +148,7 @@ pub(crate) async fn render_same_grid_bbox_with_ortho_and_affine<S: CogBlockStore
     .await?
     {
         BboxRenderOutput::Bytes(b, receipt) => Ok((b, receipt)),
+        #[cfg(feature = "zonal")]
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
 }
@@ -162,6 +165,7 @@ pub(crate) async fn render_same_grid_bbox_preleased<S: CogBlockStore>(
         .await?
     {
         BboxRenderOutput::Bytes(b, _) => Ok(b),
+        #[cfg(feature = "zonal")]
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
 }
@@ -300,6 +304,7 @@ pub(crate) fn estimate_bbox_working_bytes_with_mask_width(
         .checked_add(coord_map_bytes)
 }
 
+#[cfg(feature = "zonal")]
 pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
@@ -496,6 +501,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         h,
         rpc_ctx.as_ref(),
     )?;
+    #[cfg(feature = "zonal")]
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))?;
     }

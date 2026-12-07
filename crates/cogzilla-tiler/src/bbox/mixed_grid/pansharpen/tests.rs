@@ -418,6 +418,7 @@ async fn render_pansharpen_strips_hpm_auto_ratio_halo_modulation_and_crs_mismatc
     assert!(cb.iter().all(|&v| (v - 60.0).abs() < 1e-3));
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn render_pansharpen_strips_nodata_override_partial_nan_and_polygon_mask_propagation() {
     let bbox = [0.0, 0.0, 8.0, 8.0];

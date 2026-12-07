@@ -2,7 +2,7 @@
 //! readers with format-polymorphic COG + Zarr asset composition (#856).
 
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub mod statistics;
 
@@ -18,14 +18,14 @@ pub mod colormaps;
 #[doc(hidden)]
 pub mod native_assets;
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub mod route_ops;
 
 #[doc(hidden)]
 pub mod server_helpers;
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub mod server_ops;
 

@@ -6,7 +6,7 @@
 
 use cogzilla_proj::{AdaptiveGridConfig, CrsModel, fill_adaptive_grid};
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
-use cogzilla_zonal::PolygonMask;
+use crate::PolygonMask;
 
 use super::grid_coords::ZarrRectCoords;
 
@@ -341,6 +341,9 @@ impl<'a> ZarrDstProjector<'a> {
         dy: f64,
         poly_mask: Option<&PolygonMask>,
     ) -> Option<(f64, f64)> {
+        #[cfg(not(feature = "zonal"))]
+        let _ = poly_mask;
+        #[cfg(feature = "zonal")]
         if let Some(pm) = poly_mask {
             let (lon, lat) = self.dst_crs.to_lonlat_deg(dx, dy);
             if !lon.is_finite() || !lat.is_finite() || !pm.contains(lon, lat) {

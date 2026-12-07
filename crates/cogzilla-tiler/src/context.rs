@@ -449,7 +449,7 @@ pub struct CatalogCaches {
     #[cfg(feature = "mosaic")]
     pub mosaicjson_cache:
         BoundedValidatedCache<cogzilla_catalog::MosaicJsonCatalog, MAX_MOSAICJSON_CACHE_ENTRIES>,
-    #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+    #[cfg(all(feature = "parquet", feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
     pub geoparquet_cache: crate::mosaic::catalog_ops::BoundedGeoparquetCache,
 }
 
@@ -463,7 +463,7 @@ impl std::fmt::Debug for CatalogCaches {
         s.field("rpb_len", &self.rpb_cache.len());
         #[cfg(feature = "mosaic")]
         s.field("mosaicjson_len", &self.mosaicjson_cache.len());
-        #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "parquet", feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
         s.field("geoparquet_len", &self.geoparquet_cache.len());
         s.finish_non_exhaustive()
     }
@@ -486,7 +486,7 @@ impl CatalogCaches {
             rpb_cache: BoundedValidatedCache::default(),
             #[cfg(feature = "mosaic")]
             mosaicjson_cache: BoundedValidatedCache::default(),
-            #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+            #[cfg(all(feature = "parquet", feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
             geoparquet_cache: crate::mosaic::catalog_ops::BoundedGeoparquetCache::default(),
         }
     }
@@ -499,7 +499,7 @@ impl CatalogCaches {
         self.rpb_cache.clear();
         #[cfg(feature = "mosaic")]
         self.mosaicjson_cache.clear();
-        #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "parquet", feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
         self.geoparquet_cache.clear();
     }
 }

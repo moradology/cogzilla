@@ -27,12 +27,13 @@ use crate::mosaic::engine::{
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::mosaic::gpu::FoldGpuExt;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 use crate::mosaic::render_ops::{
     RawSceneFoldParams, push_raw_f32_scene_to_fold, push_raw_f64_scene_to_fold,
 };
 use crate::plan::RenderStyle;
 
+#[cfg(any(test, all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))))]
 pub(super) fn validate_last_band_input(method: Selection, bands: usize) -> Result<(), TilerError> {
     if method.by_last_band() && bands < 2 {
         return Err(TilerError::BadRequest(
@@ -397,6 +398,7 @@ impl FirstAccumulator {
 
     /// Whether at least one output pixel remains unfilled (`n_px > 0 && filled < n_px`).
     #[inline]
+    #[cfg(any(test, all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))))]
     pub(crate) fn has_unfilled(&self) -> bool {
         match self {
             Self::Rgba { filled, n_px, .. }
@@ -495,6 +497,7 @@ impl FirstAccumulator {
 
     /// Composite one scene's f32 `.npy` `(nb + 1, H, W)` buffer (where the trailing plane is
     /// continuous `0.0..=255.0` alpha), copying the winning scene's alpha into `alpha_out`.
+    #[cfg(any(test, all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))))]
     pub(crate) fn push_f32_npy_with_alpha(&mut self, raw: &[u8], h: usize, w: usize, alpha_out: &mut [f32]) -> bool {
         let Self::F32 { n_px, .. } = *self else {
             debug_assert!(false, "push_f32_npy_with_alpha on non-F32 FirstAccumulator");
@@ -543,6 +546,7 @@ impl FirstAccumulator {
     /// Composite one scene's `f64` CHW bytes using continuous alpha extracted from a companion
     /// f32 `.npy` `(nb + 1, H, W)` buffer (for wide-source scenes that also carry an alpha band).
     #[allow(clippy::too_many_arguments)]
+    #[cfg(any(test, all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))))]
     pub(crate) fn push_f64_bytes_with_npy_alpha(
         &mut self,
         raw_f64: &[u8],
@@ -639,6 +643,7 @@ impl FirstAccumulator {
 
     /// Composite one scene's f32 `.npy` `(nb + 1, H, W)` buffer (trailing continuous `0.0..=255.0`
     /// alpha plane) into an `F64` accumulator, copying each winning pixel's alpha into `alpha_out`.
+    #[cfg(any(test, all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32"))))]
     pub(crate) fn push_f32_npy_into_f64_with_alpha(
         &mut self,
         raw: &[u8],
@@ -1057,7 +1062,7 @@ pub(crate) fn feed_f64_or_widened_f32_to_fold(
     }
 }
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 enum FoldLane {
     F32(Option<FoldStep<f32>>),
     F64(Option<FoldStep<f64>>),
@@ -1065,13 +1070,13 @@ enum FoldLane {
 
 /// Unified typed (`f32` or `f64`) pixel-selection fold state backed by [`FoldStep`], tracking
 /// associative [`DtypeRule`] promotion and scene count across `composite_ops` and `render_ops`.
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 pub(crate) struct MosaicFoldState {
     lane: FoldLane,
     taken: usize,
 }
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "native-io", feature = "zonal", not(target_arch = "wasm32")))]
 #[allow(dead_code)]
 impl MosaicFoldState {
     #[inline]
@@ -1183,7 +1188,7 @@ pub(crate) fn promote_by_last_band_style(
         && matches!(style, RenderStyle::SingleBand { .. } | RenderStyle::Rgb { .. } | RenderStyle::MultiBand { .. })
     {
         let bands_1based = match cogs {
-            [cog] => crate::zonal_native::select_default_bands(cog.index.full_res(), None),
+            [cog] => crate::cog_reader::select_default_bands(cog.index.full_res(), None),
             _ => (1..=cogs.len().min(u16::MAX as usize) as u16).collect(),
         };
         *style = RenderStyle::MultiBand { bands_1based };

@@ -19,16 +19,20 @@ use cogzilla_tiler::{
     Affine2D, AlignedF32Slab, BandMeta, BandSelection, CogReader, Compression, CrsModel,
     DatasetReader, GeoBox, MultiCogReader, OpenedCog, OutputFormat, Predictor, RasterBuffer,
     RasterMask, RasterPlanes, RasterStorage, ReadOpts, RenderPlan, RenderStyle, ResampleMode,
-    SampleType, Selection, TilerOutputFormat, encode_raster_buffer,
+    SampleType, TilerOutputFormat, encode_raster_buffer,
 };
+#[cfg(feature = "mosaic")]
+use cogzilla_tiler::Selection;
 use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{WasmEngine, WasmError};
 use crate::options::{
     RenderOptions, build_render_plan, deserialize_opt_nodata, non_empty_trimmed,
-    parse_pixel_selection, parse_resample,
+    parse_resample,
 };
+#[cfg(feature = "mosaic")]
+use crate::options::parse_pixel_selection;
 
 /// Default safety cap on output raster pixels (`2048 × 2048 = 4,194,304` pixels) to keep browser
 /// linear memory bounded by default. Callers may raise this up to [`HARD_MAX_EXPORT_PIXELS`].
@@ -766,12 +770,14 @@ impl WasmEngine {
     {
         let gt_opts = req.write.to_geotiff_options()?;
         let resample = parse_resample(req.render.reproject.as_deref()).map_err(WasmError::bad_request)?;
+        #[cfg(feature = "mosaic")]
         let pixel_selection =
             parse_pixel_selection(req.render.pixel_selection.as_deref()).map_err(WasmError::bad_request)?;
 
         on_progress("opening", 0.1);
 
         // 1. Multi-scene mosaic export (`pixel_selection` + `extra_urls`).
+        #[cfg(feature = "mosaic")]
         if let Some(method) = pixel_selection
             && !req.render.extra_urls.is_empty()
         {

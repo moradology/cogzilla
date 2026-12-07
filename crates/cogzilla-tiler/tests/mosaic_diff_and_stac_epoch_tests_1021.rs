@@ -24,11 +24,14 @@ use cogzilla_raster::SampleType;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 use cogzilla_tiler::{
-    AssetSpec, DatasetReader, DatasetStatsOpts, EpochFootprintMode, MosaicDiffReader, MosaicQuery,
+    AssetSpec, DatasetReader, EpochFootprintMode, MosaicDiffReader, MosaicQuery,
     MosaicWindowSpec, PointOpts, ReadOpts, RenderPlan, RenderStyle, StacMultiEpochOpenOpts,
     StacMultiEpochReader, TilerContext, TilerOutputFormat, stac_item_from_json,
 };
 use cogzilla_tms::GeoBox;
+#[cfg(feature = "zonal")]
+use cogzilla_tiler::DatasetStatsOpts;
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::{StatCount, StatScalar};
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -41,6 +44,7 @@ const OOB_LON: f64 = 50.0;
 const OOB_LAT: f64 = -20.0;
 const NODATA_VAL: f32 = -9999.0;
 
+#[cfg(feature = "zonal")]
 fn stat_scalar_to_f64(s: StatScalar) -> f64 {
     match s {
         StatScalar::F32(v) => f64::from(v),
@@ -48,6 +52,7 @@ fn stat_scalar_to_f64(s: StatScalar) -> f64 {
     }
 }
 
+#[cfg(feature = "zonal")]
 fn stat_count_to_f64(c: StatCount) -> f64 {
     match c {
         StatCount::Int(n) => n as f64,
@@ -133,6 +138,7 @@ fn make_stac_item(
     Arc::new(stac_item_from_json(&json, &format!("mem://1021/{id}.json")))
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn mosaic_diff_change_detection_diff_and_ndvi_diff() {
     let bbox_3857 = wgs84_bbox_to_3857(BOUNDS);
@@ -296,6 +302,7 @@ async fn mosaic_diff_change_detection_diff_and_ndvi_diff() {
     assert!((nbstat.mean.unwrap() - 0.3).abs() < 1e-4);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn mosaic_diff_nodata_propagation_and_union_where() {
     let bbox_3857 = wgs84_bbox_to_3857(BOUNDS);
@@ -495,6 +502,7 @@ async fn mosaic_diff_error_handling_invalid_expr_windows_and_empty_catalog() {
     }
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn stac_multi_epoch_diff_ndvi_and_multi_output_expr() {
     let store = MemoryByteStore::new();
@@ -697,6 +705,7 @@ async fn stac_multi_epoch_diff_ndvi_and_multi_output_expr() {
     assert_eq!(sbuf.bands(), 2);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn stac_multi_epoch_nodata_propagation_and_union_where() {
     let store = MemoryByteStore::new();

@@ -294,7 +294,7 @@ self.onmessage = async (event) => {
         const maskU8 = msg.mask == null
           ? undefined
           : (msg.mask instanceof Uint8Array ? msg.mask : new Uint8Array(msg.mask));
-        const u8 = mod.encode_cog(dataU8, maskU8, msg.specJson);
+        const u8 = await mod.encode_cog(dataU8, maskU8, msg.specJson);
         const buf = u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
           ? u8.buffer
           : u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);

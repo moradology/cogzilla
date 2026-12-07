@@ -11,10 +11,12 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::TileCoord;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiler::{
-    BandSelection, DatasetReader, DatasetStatsOpts, MultiCogReader, PointOpts,
+    BandSelection, DatasetReader, MultiCogReader, PointOpts,
     ReadOpts, RenderPlan, RenderStyle, TileRequest, TilerContext, TilerError, TilerOutputFormat,
     cogs_share_base_grid, validate_multi_cog_grid,
 };
+#[cfg(feature = "zonal")]
+use cogzilla_tiler::DatasetStatsOpts;
 use cogzilla_tms::GeoBox;
 
 fn make_single_band_cog(vals: &[f32], w: u32, h: u32, bbox: [f64; 4], epsg: u16) -> Vec<u8> {
@@ -264,6 +266,7 @@ async fn multi_cog_tile_render_formats_png_raw_f32_raw_f64_and_npy() {
     assert!(shape[0] == 3 || shape[0] == 4);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn multi_cog_reader_point_statistics_and_nodata_handling() {
     let bbox = [-10.0, 40.0, -9.0, 41.0];

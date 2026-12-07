@@ -13,6 +13,8 @@ set -euo pipefail
 VARIANT="${1:-simd128}"
 OUT_DIR="${2:-examples/wasm-demo/pkg}"
 PROFILE="${WASM_PROFILE:-wasm-release}"
+WASM_SPLIT="${WASM_SPLIT:-auto}"
+WASM_BROTLI="${WASM_BROTLI:-1}"
 
 build_one() {
   local variant="$1"
@@ -42,13 +44,29 @@ build_one() {
       ;;
   esac
 
-  echo "==> Building cogzilla-wasm ($variant, profile=$PROFILE) -> $out_dir"
+  local use_split=0
+  if [ "$WASM_SPLIT" = "1" ] || { [ "$WASM_SPLIT" = "auto" ] && command -v wasm-split-cli >/dev/null 2>&1; }; then
+    if ! command -v wasm-split-cli >/dev/null 2>&1; then
+      echo "ERROR: WASM_SPLIT=1 requested but wasm-split-cli is not installed (cargo install wasm_split_cli_support --version 0.2.5 --features build-binary --locked)" >&2
+      exit 1
+    fi
+    use_split=1
+  fi
+
+  local cargo_features=()
+  if [ "$use_split" -eq 1 ]; then
+    rustflags="${rustflags:+$rustflags }-C link-arg=--emit-relocs"
+    cargo_features=(--features wasm-split)
+  fi
+
+  echo "==> Building cogzilla-wasm ($variant, profile=$PROFILE, split=$use_split) -> $out_dir"
   # In debug builds zlib-rs needs optimization to eliminate its unreachable SIMD paths.
   RUSTFLAGS="$rustflags" cargo build \
     --config 'profile.dev.package.zlib-rs.opt-level=1' \
     --target wasm32-unknown-unknown \
     --profile "$PROFILE" \
     --locked \
+    ${cargo_features[@]+"${cargo_features[@]}"} \
     -p cogzilla-wasm
 
   local target_dir="${CARGO_TARGET_DIR:-target}"
@@ -57,7 +75,22 @@ build_one() {
   local wasm_in="$target_dir/wasm32-unknown-unknown/$profile_dir/cogzilla_wasm.wasm"
 
   mkdir -p "$out_dir"
-  wasm-bindgen --target web --out-dir "$out_dir" "$wasm_in"
+  rm -f "$out_dir"/__wasm_split.js "$out_dir"/split_*.wasm "$out_dir"/chunk_*.wasm "$out_dir"/*.wasm.br
+
+  if [ "$use_split" -eq 1 ]; then
+    local split_dir
+    split_dir="$(mktemp -d "${TMPDIR:-/tmp}/cogzilla-wasm-split.XXXXXX")"
+    wasm-split-cli --target web --out-name cogzilla_wasm "$wasm_in" "$split_dir"
+    wasm-bindgen --keep-lld-exports --target web --out-dir "$out_dir" "$split_dir/cogzilla_wasm.wasm"
+    cp "$split_dir/__wasm_split.js" "$out_dir/"
+    for chunk in "$split_dir"/*.wasm; do
+      [ -e "$chunk" ] || continue
+      [ "${chunk##*/}" != "cogzilla_wasm.wasm" ] && cp "$chunk" "$out_dir/"
+    done
+    rm -rf "$split_dir"
+  else
+    wasm-bindgen --target web --out-dir "$out_dir" "$wasm_in"
+  fi
 
   # Build the app-facing entry point from the binding signatures. wasm-bindgen
   # shares the in-flight initialization and allows a retry if loading fails.
@@ -100,10 +133,19 @@ TS
 
   local wasm_out="$out_dir/cogzilla_wasm_bg.wasm"
   if command -v wasm-opt >/dev/null 2>&1; then
-    # shellcheck disable=SC2086
-    wasm-opt -O3 $wasm_opt_flags --strip-debug --strip-producers \
-      -o "${wasm_out}.opt" "$wasm_out"
-    mv "${wasm_out}.opt" "$wasm_out"
+    for module in "$out_dir"/*.wasm; do
+      [ -e "$module" ] || continue
+      # shellcheck disable=SC2086
+      wasm-opt -O3 $wasm_opt_flags --strip-debug --strip-producers \
+        -o "${module}.opt" "$module"
+      mv "${module}.opt" "$module"
+    done
+  fi
+  if [ "$WASM_BROTLI" != "0" ] && command -v brotli >/dev/null 2>&1; then
+    for module in "$out_dir"/*.wasm; do
+      [ -e "$module" ] || continue
+      brotli -q 11 -f -o "${module}.br" "$module"
+    done
   fi
 
   cp LICENSE NOTICE "$out_dir/"

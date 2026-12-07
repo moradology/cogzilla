@@ -1,7 +1,7 @@
 //! Target-agnostic WASM rendering engine built directly on `cogzilla-tiler<WasmByteStore>`.
 //!
 //! Routes all COG, multi-COG, mosaic, and Zarr rendering through [`TilerContext`],
-//! [`CogReader`], [`MultiCogReader`], [`MosaicReader`], and [`ZarrReader`].
+//! [`CogReader`], [`MultiCogReader`], `MosaicReader`, and `ZarrReader`.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -13,18 +13,24 @@ use rustc_hash::FxHashMap;
 
 use bytes::Bytes;
 use cogzilla_tiler::{
-    CogReader, ColormapName, CoordValues, CustomColormap, DatasetReader, InMemoryCatalog, IoError,
-    MosaicQuery, MosaicReader, MultiCogReader, OpenedCog, OutputFormat, RenderPlan, RenderStyle,
-    ResampleMode, SceneEntry, TilerContext, TilerError, TilerOutputFormat, ZarrCaches, ZarrError,
-    ZarrOpenOpts, ZarrReader, read_coord_1d_values, wgs84_bbox_to_3857,
+    CogReader, ColormapName, CustomColormap, DatasetReader, IoError, MultiCogReader,
+    OutputFormat, RenderPlan, RenderStyle, ResampleMode, TilerContext, TilerError,
+    TilerOutputFormat,
 };
+#[cfg(feature = "mosaic")]
+use cogzilla_tiler::{InMemoryCatalog, MosaicQuery, MosaicReader, OpenedCog, SceneEntry, wgs84_bbox_to_3857};
+#[cfg(feature = "zarr")]
+use cogzilla_tiler::{CoordValues, ZarrCaches, ZarrError, ZarrOpenOpts, ZarrReader, read_coord_1d_values};
 use futures_util::future::try_join_all;
 
 use crate::options::{
-    CogMetadata, RenderOptions, WasmCacheStats, ZarrMetadata, ZarrRenderOptions, build_render_plan,
-    non_empty_trimmed, parse_colormap, parse_pixel_selection, parse_resample, resolve_tile_geobox,
-    split_zarr_sel_shorthands,
+    CogMetadata, RenderOptions, WasmCacheStats, build_render_plan, non_empty_trimmed,
+    parse_colormap, parse_resample, resolve_tile_geobox,
 };
+#[cfg(feature = "mosaic")]
+use crate::options::parse_pixel_selection;
+#[cfg(feature = "zarr")]
+use crate::options::{ZarrMetadata, ZarrRenderOptions, split_zarr_sel_shorthands};
 use crate::store::WasmByteStore;
 
 /// Structured error returned by [`WasmEngine`] and converted to a JS `Error` with `.code` on
@@ -87,6 +93,7 @@ impl WasmError {
         Self::classify_kind(err.kind(), Self::IO_ERROR)
     }
 
+    #[cfg(feature = "zarr")]
     fn classify_zarr(err: &ZarrError) -> &'static str {
         match err {
             ZarrError::SelOutOfRange { .. }
@@ -102,6 +109,7 @@ impl WasmError {
             TilerError::Shared(inner) => Self::classify_tiler(inner),
             TilerError::Proj(_) | TilerError::Tms(_) => Self::BAD_REQUEST,
             TilerError::Io(io) => Self::classify_io(io),
+            #[cfg(feature = "zarr")]
             TilerError::Zarr(z) => Self::classify_zarr(z),
             _ => Self::classify_kind(err.kind(), Self::INTERNAL),
         }
@@ -128,6 +136,7 @@ impl From<IoError> for WasmError {
     }
 }
 
+#[cfg(feature = "zarr")]
 impl From<ZarrError> for WasmError {
     fn from(err: ZarrError) -> Self {
         Self::new(Self::classify_zarr(&err), err.to_string())
@@ -156,6 +165,7 @@ pub fn normalize_block_cache_bytes(bytes: usize) -> usize {
 /// metadata re-fetches; after the TTL elapses, the next `latest` open/render revalidates the
 /// store's consolidated metadata and coordinate arrays so newly appended time slices are
 /// discovered within the same session.
+#[cfg(feature = "zarr")]
 pub const DEFAULT_ZARR_LATEST_TTL: Duration = Duration::from_secs(60);
 
 /// Target-agnostic monotonic/wall-clock timestamp safe on both native and `wasm32`.
@@ -194,6 +204,7 @@ impl FreshnessClock {
     }
 }
 
+#[cfg(feature = "zarr")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ParsedIsoTimestamp {
     nanos_utc: i128,
@@ -201,6 +212,7 @@ struct ParsedIsoTimestamp {
 }
 
 /// Parse an ISO-8601 / RFC-3339 date or datetime string into UTC epoch nanoseconds.
+#[cfg(feature = "zarr")]
 fn parse_iso8601_timestamp(raw: &str) -> Result<ParsedIsoTimestamp, String> {
     let trimmed = raw.trim();
     if trimmed.as_bytes().get(10) == Some(&b'_') {
@@ -219,6 +231,7 @@ fn parse_iso8601_timestamp(raw: &str) -> Result<ParsedIsoTimestamp, String> {
 
 /// Resolve the index of the most recent coordinate on a strictly monotonic ascending or descending
 /// coordinate axis using `cmp`.
+#[cfg(feature = "zarr")]
 fn resolve_latest_by<T>(
     dim: &str,
     vals: &[T],
@@ -243,10 +256,12 @@ fn resolve_latest_by<T>(
     )))
 }
 
+#[cfg(feature = "zarr")]
 fn resolve_latest_ord_index<T: Ord>(dim: &str, vals: &[T]) -> Result<usize, WasmError> {
     resolve_latest_by(dim, vals, T::cmp)
 }
 
+#[cfg(feature = "zarr")]
 fn resolve_latest_numeric_index(dim: &str, nums: &[f64]) -> Result<usize, WasmError> {
     if nums.iter().any(|v| !v.is_finite()) {
         return Err(WasmError::bad_request(format!(
@@ -260,6 +275,7 @@ fn resolve_latest_numeric_index(dim: &str, nums: &[f64]) -> Result<usize, WasmEr
 
 /// Resolve the index of the most recent coordinate on a strictly monotonic ascending or descending
 /// ISO-8601 / RFC-3339 string coordinate axis.
+#[cfg(feature = "zarr")]
 fn resolve_latest_string_index(dim: &str, strs: &[String]) -> Result<usize, WasmError> {
     if strs.is_empty() {
         return Err(WasmError::bad_request(format!(
@@ -291,8 +307,10 @@ type EngineLock<T> = std::cell::RefCell<T>;
 type EngineLock<T> = std::sync::RwLock<T>;
 
 /// Maximum number of `(url, variable, sel)` Zarr readers retained per [`WasmEngine`] (#1686).
+#[cfg(feature = "zarr")]
 pub(crate) const MAX_WASM_OPENED_ZARR_ENTRIES: usize = 64;
 
+#[cfg(feature = "zarr")]
 struct CachedZarr {
     reader: Arc<ZarrReader<WasmByteStore>>,
     meta: ZarrMetadata,
@@ -432,6 +450,7 @@ fn apply_embedded_palette_if_applicable(
 /// Compute the default Zarr rescale window from CF `valid_min`/`valid_max`, transforming packed
 /// bounds through CF `scale_factor`/`add_offset` when `unscale` is enabled (ordering `(min, max)`
 /// when `scale_factor` is negative).
+#[cfg(feature = "zarr")]
 fn resolve_zarr_default_rescale(
     valid_min: Option<f64>,
     valid_max: Option<f64>,
@@ -459,21 +478,30 @@ struct EngineTables {
     /// Monotonic engine-wide generation counter (never reset on `clear_caches()`) so re-dropped
     /// local aliases stay unique without an unbounded per-name generation map (#1686).
     next_local_gen: u64,
+    #[cfg(feature = "zarr")]
     opened_zarr: FxHashMap<(String, String, String), Arc<CachedZarr>>,
+    #[cfg(feature = "zarr")]
     max_opened_zarr: usize,
+    #[cfg(feature = "zarr")]
     zarr_lru_seq: u64,
+    #[cfg(feature = "zarr")]
     zarr_clear_epoch: u64,
+    #[cfg(feature = "zarr")]
     zarr_latest_ttl: Duration,
     compiled_render_opts: FxHashMap<u32, Arc<Compiled<RenderOptions>>>,
+    #[cfg(feature = "zarr")]
     compiled_zarr_opts: FxHashMap<u32, Arc<Compiled<ZarrRenderOptions>>>,
 }
 
+#[cfg(feature = "zarr")]
 impl EngineTables {
+    #[cfg(feature = "zarr")]
     fn next_zarr_seq(&mut self) -> u64 {
         self.zarr_lru_seq = self.zarr_lru_seq.wrapping_add(1);
         self.zarr_lru_seq
     }
 
+    #[cfg(feature = "zarr")]
     fn insert_opened_zarr(
         &mut self,
         key: (String, String, String),
@@ -501,12 +529,18 @@ impl Default for EngineTables {
         Self {
             local_aliases: FxHashMap::default(),
             next_local_gen: 0,
+            #[cfg(feature = "zarr")]
             opened_zarr: FxHashMap::default(),
+            #[cfg(feature = "zarr")]
             max_opened_zarr: MAX_WASM_OPENED_ZARR_ENTRIES,
+            #[cfg(feature = "zarr")]
             zarr_lru_seq: 0,
+            #[cfg(feature = "zarr")]
             zarr_clear_epoch: 0,
+            #[cfg(feature = "zarr")]
             zarr_latest_ttl: DEFAULT_ZARR_LATEST_TTL,
             compiled_render_opts: FxHashMap::default(),
+            #[cfg(feature = "zarr")]
             compiled_zarr_opts: FxHashMap::default(),
         }
     }
@@ -574,6 +608,7 @@ impl WasmEngine {
         self.ctx.set_block_cache_bytes(budget);
         // Raw Zarr chunks stay disabled on WASM32 (the JS `SharedFetchPool` already caches them);
         // resize only decoded/shard caches so we never bump `remote_chunks`'s clear epoch.
+        #[cfg(feature = "zarr")]
         self.ctx.set_zarr_decoded_cache_bytes(budget);
         budget
     }
@@ -583,6 +618,7 @@ impl WasmEngine {
     ///
     /// Setting `Duration::ZERO` revalidates `latest` selectors on every open/render call while
     /// keeping immutable (non-`latest`) selectors cached.
+    #[cfg(feature = "zarr")]
     pub fn with_zarr_latest_ttl(self, ttl: Duration) -> Self {
         self.set_zarr_latest_ttl(ttl);
         self
@@ -591,6 +627,7 @@ impl WasmEngine {
     /// Update the freshness TTL for cached dynamic Zarr selectors (e.g. `init_time=latest`).
     ///
     /// Immutable selectors (without `latest`) remain cached regardless of this setting.
+    #[cfg(feature = "zarr")]
     pub fn set_zarr_latest_ttl(&self, ttl: Duration) {
         self.with_tables_mut(|t| {
             t.zarr_latest_ttl = ttl;
@@ -598,6 +635,7 @@ impl WasmEngine {
     }
 
     /// Return the configured freshness TTL for cached dynamic Zarr selectors.
+    #[cfg(feature = "zarr")]
     pub fn zarr_latest_ttl(&self) -> Duration {
         self.with_tables(|t| t.zarr_latest_ttl)
     }
@@ -817,6 +855,7 @@ impl WasmEngine {
             .collect()
     }
 
+    #[cfg(feature = "mosaic")]
     pub(crate) fn build_mosaic_reader(
         &self,
         resolved_urls: &[String],
@@ -885,6 +924,7 @@ impl WasmEngine {
     ) -> Result<Bytes, WasmError> {
         let opts = call.opts();
         // Validate options upfront so typos and invalid specs fail fast before any I/O.
+        #[cfg(feature = "mosaic")]
         let pixel_selection = parse_pixel_selection(opts.pixel_selection.as_deref())
             .map_err(WasmError::bad_request)?;
         let _ = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
@@ -906,22 +946,18 @@ impl WasmEngine {
             return self
                 .render_with_source_changed_retry(&resolved_urls, || async {
                     let cogs = try_join_all(resolved_urls.iter().map(|u| self.ctx.open_cog(u))).await?;
-                    let band_count = cogs
-                        .first()
-                        .map(|c| c.index.full_res().samples_per_pixel)
-                        .unwrap_or(if pixel_selection.is_some() { 3 } else { 1 });
-                    let asset_count = if pixel_selection.is_some() { 1 } else { cogs.len() };
-                    let plan = make_plan(band_count, asset_count)
+                    let band_count = cogs.first().map(|c| c.index.full_res().samples_per_pixel);
+                    #[cfg(feature = "mosaic")]
+                    if let Some(method) = pixel_selection {
+                        let plan = make_plan(band_count.unwrap_or(3), 1)
+                            .map_err(|e| TilerError::BadRequest(e.message))?;
+                        return Ok(self.build_mosaic_reader(&resolved_urls, &cogs, method)
+                            .render(&geobox, &plan).await?.bytes);
+                    }
+                    let plan = make_plan(band_count.unwrap_or(1), cogs.len())
                         .map_err(|e| TilerError::BadRequest(e.message))?;
-                    let out = if let Some(method) = pixel_selection {
-                        self.build_mosaic_reader(&resolved_urls, &cogs, method)
-                            .render(&geobox, &plan)
-                            .await?
-                    } else {
-                        MultiCogReader::new(Arc::clone(&self.ctx), cogs)
-                            .render(&geobox, &plan)
-                            .await?
-                    };
+                    let out = MultiCogReader::new(Arc::clone(&self.ctx), cogs)
+                        .render(&geobox, &plan).await?;
                     Ok(out.bytes)
                 })
                 .await;
@@ -944,6 +980,7 @@ impl WasmEngine {
         .await
     }
 
+    #[cfg(feature = "zarr")]
     async fn open_zarr_reader_raw(
         &self,
         store: &WasmByteStore,
@@ -966,6 +1003,7 @@ impl WasmEngine {
         .map_err(WasmError::from)
     }
 
+    #[cfg(feature = "zarr")]
     fn cache_opened_zarr(
         &self,
         cache_key: (String, String, String),
@@ -1009,6 +1047,7 @@ impl WasmEngine {
         })
     }
 
+    #[cfg(feature = "zarr")]
     async fn get_or_open_zarr(
         &self,
         url: &str,
@@ -1184,6 +1223,7 @@ impl WasmEngine {
             if existing.is_some() || self.ctx.has_zarr_hierarchy(&base_url) {
                 // Fingerprint changed OR an evicted `latest` entry is reopening an already-cached
                 // store: clear local Zarr caches so stale chunks/coords/geo are never served (#1686).
+                #[cfg(feature = "zarr")]
                 self.ctx.clear_zarr_caches();
             }
             // Whether this is a rollover, an evicted reopen, or a cold worker opening a `latest`
@@ -1252,6 +1292,7 @@ impl WasmEngine {
     }
 
     /// Open a Zarr v2/v3 dataset and return its bounds, zoom range, dimensions, and time info.
+    #[cfg(feature = "zarr")]
     pub async fn open_zarr(
         &self,
         url: &str,
@@ -1262,6 +1303,7 @@ impl WasmEngine {
         Ok(opened.meta.clone())
     }
 
+    #[cfg(feature = "zarr")]
     async fn render_zarr_inline_fmt(
         &self,
         url: &str,
@@ -1276,15 +1318,18 @@ impl WasmEngine {
     }
 
     /// Render a 256×256 PNG tile from a Zarr v2/v3 variable via [`ZarrReader::render`].
+    #[cfg(feature = "zarr")]
     pub async fn render_zarr_tile(&self, url: &str, z: u8, x: u32, y: u32, opts: &ZarrRenderOptions) -> Result<Bytes, WasmError> {
         self.render_zarr_inline_fmt(url, z, x, y, opts, OutputFormat::Png).await
     }
 
     /// Render a 256×256 uncompressed RGBA8 tile from a Zarr v2/v3 variable.
+    #[cfg(feature = "zarr")]
     pub async fn render_zarr_tile_rgba(&self, url: &str, z: u8, x: u32, y: u32, opts: &ZarrRenderOptions) -> Result<Bytes, WasmError> {
         self.render_zarr_inline_fmt(url, z, x, y, opts, OutputFormat::RawRgba).await
     }
 
+    #[cfg(feature = "zarr")]
     async fn render_zarr_tile_with_format(
         &self,
         url: &str,
@@ -1339,6 +1384,7 @@ impl WasmEngine {
     /// Pre-validate and store [`RenderOptions`] (plus any pre-parsed `custom_colormap`) under an
     /// integer handle so repeated tile renders skip per-tile JSON parsing.
     pub fn compile_render_options(&self, opts: RenderOptions) -> Result<u32, WasmError> {
+        #[cfg(feature = "mosaic")]
         let _ = parse_pixel_selection(opts.pixel_selection.as_deref())
             .map_err(WasmError::bad_request)?;
         let plan = build_render_plan(&opts, 1, 1).map_err(WasmError::bad_request)?;
@@ -1429,6 +1475,7 @@ impl WasmEngine {
 
     /// Pre-validate and store [`ZarrRenderOptions`] (plus any pre-parsed `custom_colormap`) under
     /// an integer handle so repeated Zarr tile renders skip per-tile JSON parsing.
+    #[cfg(feature = "zarr")]
     pub fn compile_zarr_options(&self, opts: ZarrRenderOptions) -> Result<u32, WasmError> {
         let _ = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Viridis)
             .map_err(WasmError::bad_request)?;
@@ -1446,12 +1493,14 @@ impl WasmEngine {
         Ok(h)
     }
 
+    #[cfg(feature = "zarr")]
     pub fn drop_zarr_options(&self, handle: u32) {
         self.with_tables_mut(|t| {
             t.compiled_zarr_opts.remove(&handle);
         });
     }
 
+    #[cfg(feature = "zarr")]
     async fn render_zarr_handle_fmt(
         &self,
         url: &str,
@@ -1468,10 +1517,12 @@ impl WasmEngine {
             .await
     }
 
+    #[cfg(feature = "zarr")]
     pub async fn render_zarr_tile_with_handle(&self, url: &str, z: u8, x: u32, y: u32, handle: u32) -> Result<Bytes, WasmError> {
         self.render_zarr_handle_fmt(url, z, x, y, handle, OutputFormat::Png).await
     }
 
+    #[cfg(feature = "zarr")]
     pub async fn render_zarr_tile_rgba_with_handle(&self, url: &str, z: u8, x: u32, y: u32, handle: u32) -> Result<Bytes, WasmError> {
         self.render_zarr_handle_fmt(url, z, x, y, handle, OutputFormat::RawRgba).await
     }
@@ -1479,14 +1530,19 @@ impl WasmEngine {
     /// Clear all registered in-memory `local://` COGs and opened-dataset caches.
     pub fn clear_caches(&self) {
         self.ctx.store.clear_local();
+        #[cfg(feature = "zarr")]
         self.ctx.store.clear_reload_prefixes();
         self.ctx.clear_cog_cache();
+        #[cfg(feature = "zarr")]
         self.ctx.clear_zarr_caches();
         self.with_tables_mut(|t| {
             t.local_aliases.clear();
+            #[cfg(feature = "zarr")]
             t.opened_zarr.clear();
-            t.zarr_clear_epoch = t.zarr_clear_epoch.wrapping_add(1);
+            #[cfg(feature = "zarr")]
+            { t.zarr_clear_epoch = t.zarr_clear_epoch.wrapping_add(1); }
             t.compiled_render_opts.clear();
+            #[cfg(feature = "zarr")]
             t.compiled_zarr_opts.clear();
         });
     }
@@ -1494,22 +1550,14 @@ impl WasmEngine {
     /// Return live client-side cache & fetch telemetry.
     pub fn cache_stats(&self) -> WasmCacheStats {
         let opened_cogs = self.ctx.cog_cache_len();
-        let opened_zarr = self.with_tables(|t| t.opened_zarr.len());
         let store_tel = self.ctx.store.snapshot_telemetry();
         let tiler_stats = self.ctx.cache_stats();
-        let zarr_stats = tiler_stats.zarr;
         let cog_block_bytes = tiler_stats.block_cache_ready_bytes;
         let cog_blocks_est = if cog_block_bytes > 0 {
             (cog_block_bytes / (256 * 256)).max(1)
         } else {
             0
         };
-        let zarr_chunk_bytes =
-            zarr_stats.remote_chunk_cache_bytes + zarr_stats.decoded_chunk_cache_bytes;
-        let zarr_cached_est = zarr_stats.hierarchy_cache_entries
-            + (zarr_chunk_bytes / (64 * 1024)) as usize
-            + usize::from(zarr_chunk_bytes > 0)
-            + usize::from(zarr_stats.shard_index_cache_bytes > 0);
         let block_hits = tiler_stats.block_cache_hits;
         let block_misses = tiler_stats.block_cache_misses;
         // L1 (decoded block_cache) misses fall through to L2 (WasmByteStore / CompressedRangeCache).
@@ -1518,14 +1566,31 @@ impl WasmEngine {
         let cog_and_store_misses = store_tel
             .cache_misses
             .max(block_misses.saturating_sub(store_tel.cache_hits));
-        WasmCacheStats {
-            opened_cogs: opened_cogs + opened_zarr,
-            cached_blocks: cog_blocks_est + zarr_cached_est,
-            cache_hits: cog_and_store_hits + zarr_stats.geo_cache_hits,
-            cache_misses: cog_and_store_misses + zarr_stats.geo_cache_misses,
+        let stats = WasmCacheStats {
+            opened_cogs,
+            cached_blocks: cog_blocks_est,
+            cache_hits: cog_and_store_hits,
+            cache_misses: cog_and_store_misses,
             remote_bytes_fetched: store_tel.remote_bytes_fetched,
             tiles_rendered: self.tiles_rendered.load(Ordering::Relaxed),
-        }
+        };
+        #[cfg(feature = "zarr")]
+        let stats = {
+            let zarr = tiler_stats.zarr;
+            let chunk_bytes = zarr.remote_chunk_cache_bytes + zarr.decoded_chunk_cache_bytes;
+            let cached = zarr.hierarchy_cache_entries
+                + (chunk_bytes / (64 * 1024)) as usize
+                + usize::from(chunk_bytes > 0)
+                + usize::from(zarr.shard_index_cache_bytes > 0);
+            WasmCacheStats {
+                opened_cogs: stats.opened_cogs + self.with_tables(|t| t.opened_zarr.len()),
+                cached_blocks: stats.cached_blocks + cached,
+                cache_hits: stats.cache_hits + zarr.geo_cache_hits,
+                cache_misses: stats.cache_misses + zarr.geo_cache_misses,
+                ..stats
+            }
+        };
+        stats
     }
 }
 

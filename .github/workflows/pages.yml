@@ -53,9 +53,11 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen-cli@0.2.130,wasm-opt
-      - name: Build cogzilla-wasm (simd128 + portable scalar fallback + wasm-opt)
+      - name: Install wasm-split-cli (wasm_split_cli_support 0.2.5)
+        run: cargo install wasm_split_cli_support --version 0.2.5 --features build-binary --locked
+      - name: Build cogzilla-wasm (simd128 + portable scalar fallback + wasm-split + wasm-opt)
         run: |
-          bash scripts/build-wasm.sh dual
+          WASM_SPLIT=1 bash scripts/build-wasm.sh dual
           ls -lh examples/wasm-demo/pkg/ examples/wasm-demo/pkg-scalar/
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3

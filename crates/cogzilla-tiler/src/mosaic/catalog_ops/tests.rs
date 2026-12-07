@@ -2,6 +2,7 @@ use super::*;
 use cogzilla_parquet::fixture::{FixtureSchema, ParquetFixtureBuilder};
 use cogzilla_parquet::{PhysicalType, Repetition};
 
+#[cfg(feature = "parquet")]
 fn build_minimal_stac_geoparquet(bbox: [f64; 4]) -> Vec<u8> {
     let mut fb = ParquetFixtureBuilder::new();
     fb.set_schema(vec![
@@ -36,6 +37,7 @@ fn build_minimal_stac_geoparquet(bbox: [f64; 4]) -> Vec<u8> {
     fb.finish().0
 }
 
+#[cfg(feature = "parquet")]
 #[tokio::test]
 async fn bounded_geoparquet_cache_evicts_lru_without_clear_all_storm() {
     let store = Arc::new(cogzilla_io::MemoryByteStore::new());
@@ -87,6 +89,7 @@ async fn bounded_geoparquet_cache_evicts_lru_without_clear_all_storm() {
     }
 }
 
+#[cfg(feature = "parquet")]
 #[tokio::test]
 async fn geoparquet_cache_and_validators_are_isolated_per_tiler_context_and_cleared_together() {
     let nanos = std::time::SystemTime::now()
@@ -153,6 +156,7 @@ async fn geoparquet_cache_and_validators_are_isolated_per_tiler_context_and_clea
     assert_eq!(cat_b_updated.bounds_wgs84(), Some([10.0, 20.0, 30.0, 40.0]));
 }
 
+#[cfg(feature = "parquet")]
 #[tokio::test]
 async fn local_hive_directory_validator_revalidates_on_partition_replace_and_add() {
     let nanos = std::time::SystemTime::now()

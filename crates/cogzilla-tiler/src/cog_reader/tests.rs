@@ -413,6 +413,7 @@ fn cog_reader_info_populates_crs_for_projected_geographic_utm_and_ungeoreference
     assert_eq!(r_none.info().crs, None);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn statistics_categorical_preserves_categories_and_histogram() {
     let w = 4u32;
@@ -474,6 +475,7 @@ async fn statistics_categorical_preserves_categories_and_histogram() {
     );
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn statistics_nodata_override_replaces_declared_file_nodata() {
     let w = 4u32;

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use cogzilla_io::ByteStore;
 use cogzilla_zarr::ZarrStore;
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 
 use crate::error::TilerError;
@@ -11,10 +12,9 @@ use crate::error::TilerError;
 use super::reader::ZarrReader;
 use super::render::{ResolvedTemporalAxis, resolve_temporal_axis_and_slices};
 use super::store_adapter::zarr_err_to_tiler_err;
-use super::timeseries::{
-    TimeseriesPointsOutput, TimeseriesZonesOutput, ZarrPointsTimeseriesParams,
-    ZarrZonesTimeseriesParams, timeseries_at_points, timeseries_over_zones,
-};
+use super::timeseries::{TimeseriesPointsOutput, ZarrPointsTimeseriesParams, timeseries_at_points};
+#[cfg(feature = "zonal")]
+use super::timeseries::{TimeseriesZonesOutput, ZarrZonesTimeseriesParams, timeseries_over_zones};
 
 impl<S: ByteStore> ZarrReader<S> {
     async fn resolve_timeseries_axis(
@@ -69,6 +69,7 @@ impl<S: ByteStore> ZarrReader<S> {
 
     /// Chunk-amortized zonal statistics timeseries over one or more [`PolygonMask`] zones.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "zonal")]
     pub async fn timeseries_over_zones(
         &self,
         sel_params: &[String],

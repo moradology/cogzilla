@@ -5,7 +5,7 @@ use std::sync::Arc;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
-use cogzilla_zonal::PolygonMask;
+use crate::PolygonMask;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
@@ -228,6 +228,10 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
         ortho,
         rpc_ctx,
     } = params;
+    #[cfg(feature = "zonal")]
+    let coverage = || poly_mask.map(|pm| pm.rasterize_all_touched_bits(w, h, bbox, dst_crs));
+    #[cfg(not(feature = "zonal"))]
+    let coverage = || None::<(Vec<u32>, usize)>;
     let ifd = &primary.index.ifds[ifd_idx];
     let dem: Option<Arc<PrefetchedDem>> = if rpc_ctx.is_some() {
         if let Some(ref dem_url) = ortho.dem_url {
@@ -353,8 +357,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 (min_u, max_u, min_v, max_v) =
                     (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
             }
-            if let Some(pm) = poly_mask {
-                let (mask_bits, covered) = pm.rasterize_all_touched_bits(w, h, bbox, dst_crs);
+            if let Some((mask_bits, covered)) = coverage() {
                 if covered == 0 {
                     (min_u, max_u, min_v, max_v) =
                         (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
@@ -554,9 +557,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                                 f32::NEG_INFINITY,
                             );
                         }
-                        if let Some(pm) = poly_mask {
-                            let (mask_bits, covered) =
-                                pm.rasterize_all_touched_bits(w, h, bbox, dst_crs);
+                        if let Some((mask_bits, covered)) = coverage() {
                             if covered == 0 {
                                 (min_u, max_u, min_v, max_v) = (
                                     f32::INFINITY,
@@ -600,11 +601,15 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 let ifd_height = ifd.height;
                 let rpc_ctx = rpc_ctx.clone();
                 let dem = dem.clone();
+                #[cfg(feature = "zonal")]
                 let poly_mask_owned = poly_mask.cloned();
                 let build_uv_maps = move |probe: &cogzilla_rt::work::CancelProbe| {
+                    #[cfg(feature = "zonal")]
                     let touched_mask: Option<Vec<bool>> = poly_mask_owned
                         .as_ref()
                         .map(|pm| pm.rasterize_all_touched(w, h, bbox, &dst_crs));
+                    #[cfg(not(feature = "zonal"))]
+                    let touched_mask: Option<Vec<bool>> = None;
                     let uv_ctx = crate::geo::DstToIfdUvContext {
                         dst_crs: &dst_crs,
                         src_crs: &crs,

@@ -16,7 +16,7 @@ use super::{
     AxisTapTable, OutputFormat, ResampleMode, SCRATCH, SeparableTables, SingleBandStyle,
     SingleBlockRef, build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes,
     encode_rgba_or_rgb_tail_wh, fast_floor_i32, nearest_block_index, nearest_index, for_each_pixel_in_row, plan_separable_conv_scale,
-    render_eval_fn, render_plane_single, rescale_u8, safe_rescale_denom, sample_bilinear,
+    render_eval_fn, render_plane_single, rescale_u8, safe_rescale_denom, sample_bilinear_outlined,
     sample_cubic, sample_general_unwidened, sample_val, widened_plane,
     widened_plane_separable_into_with_tables,
 };
@@ -415,7 +415,7 @@ impl<const N: usize> SeparableBilinearPlan<N> {
 
         let Some((gy, ly)) = interior_y else {
             for px in 0..N {
-                out[px] = sample_bilinear::<CLEAN>(src, u[px], vy);
+                out[px] = sample_bilinear_outlined::<CLEAN>(src, u[px], vy);
             }
             return;
         };
@@ -430,7 +430,7 @@ impl<const N: usize> SeparableBilinearPlan<N> {
         for run in &self.runs {
             if run.gx == u32::MAX {
                 for px in run.start..run.end {
-                    out[px] = sample_bilinear::<CLEAN>(src, u[px], vy);
+                    out[px] = sample_bilinear_outlined::<CLEAN>(src, u[px], vy);
                 }
                 continue;
             }
@@ -459,7 +459,7 @@ impl<const N: usize> SeparableBilinearPlan<N> {
                 }
                 Some(_) => {
                     for px in run.start..run.end {
-                        out[px] = sample_bilinear::<CLEAN>(src, u[px], vy);
+                        out[px] = sample_bilinear_outlined::<CLEAN>(src, u[px], vy);
                     }
                 }
             }
@@ -947,12 +947,29 @@ pub(super) fn encode_single_band_rows_with_scratch<const N: usize, const CLEAN: 
     }
 }
 
-/// Encode a styled single-band `N x N` tile from a monomorphized row-producing closure
+/// Encode a styled single-band `N x N` tile from a row-producing closure
 /// `sample_row(py, &mut row_f32)`, borrowing thread-local [`SCRATCH`] buffers.
 #[inline(always)]
 pub(super) fn render_single_from_rows<const N: usize, const CLEAN: bool>(
     style: &SingleBandStyle,
     sample_row: impl FnMut(usize, &mut [f32; N]),
+) -> Bytes {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut sample_row = sample_row;
+        encode_single_rows::<N, CLEAN>(style, &mut sample_row)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    encode_single_rows::<N, CLEAN>(style, sample_row)
+}
+
+// Share all format loops across wasm row producers. The indirect call is once per row.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn encode_single_rows<const N: usize, const CLEAN: bool>(
+    style: &SingleBandStyle,
+    #[cfg(target_arch = "wasm32")] sample_row: &mut dyn FnMut(usize, &mut [f32; N]),
+    #[cfg(not(target_arch = "wasm32"))] sample_row: impl FnMut(usize, &mut [f32; N]),
 ) -> Bytes {
     match style.format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {

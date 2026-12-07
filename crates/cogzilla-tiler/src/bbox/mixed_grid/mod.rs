@@ -17,7 +17,7 @@ use cogzilla_kernel::{
 };
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
-use cogzilla_zonal::PolygonMask;
+use crate::PolygonMask;
 
 use crate::bbox::core::{
     BboxRenderRequest, check_general_affine_render, render_same_grid_bbox_preleased,
@@ -817,6 +817,7 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
     } = *req;
     let (w, h) = (width as usize, height as usize);
     check_slot_dims(w, h, "mixed-grid render")?;
+    #[cfg(feature = "zonal")]
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))
             .map_err(|e| TilerError::LimitExceeded(e.to_string()))?;
@@ -948,6 +949,9 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
     };
     let spatial_halo = speckle_cfg.map_or(expr_halo, |(h, _)| h);
     let any_halo = spatial_halo.max(dem_halo.map_or(0, |(_, h)| h));
+    #[cfg(not(feature = "zonal"))]
+    let halo_poly_keep: Option<Vec<bool>> = None;
+    #[cfg(feature = "zonal")]
     let halo_poly_keep = (any_halo > 0)
         .then(|| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)))
         .flatten();
@@ -1011,9 +1015,12 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
             }),
         )
         .await?;
-        let mut coh = cogzilla_kernel::eval_coherence_plane(
+        let coh = cogzilla_kernel::eval_coherence_plane(
             &comp_pairs[0].0, &comp_pairs[0].1, &comp_pairs[1].0, &comp_pairs[1].1, w, h, halo,
         );
+        #[cfg(feature = "zonal")]
+        let mut coh = coh;
+        #[cfg(feature = "zonal")]
         if let Some(pm) = poly_mask {
             apply_bool_mask_nan(&mut coh, &pm.rasterize_all_touched(w, h, eff_bbox, eff_crs));
         }

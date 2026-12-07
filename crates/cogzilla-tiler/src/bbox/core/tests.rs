@@ -1501,6 +1501,7 @@ async fn render_bbox_nodata_override_alpha_formats_color_formula_and_custom_lut(
     assert_ne!(png_styled, png_alpha);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn render_bbox_polygon_mask_clips_pixels_and_enforces_work_budget() {
     let store = MemoryByteStore::new();
@@ -1589,6 +1590,7 @@ async fn render_bbox_polygon_mask_clips_pixels_and_enforces_work_budget() {
     );
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn render_bbox_core_multi_cog_homogeneous_fused_stats_and_rpc00b() {
     let store = MemoryByteStore::new();

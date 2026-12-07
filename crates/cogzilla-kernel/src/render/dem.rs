@@ -8,6 +8,10 @@ use crate::colormap::{CustomColormap, nodata_index};
 use crate::png_fast::{encode_indexed_png, filter_sub_u8_row};
 use crate::source::BandSource;
 
+#[cfg(not(target_arch = "wasm32"))]
+use super::sample_bilinear;
+#[cfg(target_arch = "wasm32")]
+use super::sample_bilinear_outlined as sample_bilinear;
 use super::single_band::{
     encode_opaque_filtered_png, encode_opaque_u8_index_rows, encode_single_band_rows_with_scratch,
 };
@@ -15,7 +19,7 @@ use super::{
     OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, WidenedSampler,
     bilinear_row_flat_dispatch, build_plte_nodata, coord_plan_scale,
     empty_tile_bytes, encode_rgba_tile, fast_floor_i32, fill_uv_row,
-    for_each_pixel_in_row, plan_widened_scale, rescale_u8, sample_bilinear, sample_cubic,
+    for_each_pixel_in_row, plan_widened_scale, rescale_u8, sample_cubic,
     sample_general_unwidened, sample_kernel_widened, sample_nearest,
 };
 
@@ -257,7 +261,97 @@ pub fn empty_terrain_tile_bytes(tile_size: u32, missing: [u8; 4], format: Output
     }
 }
 
-/// Render a single-band DEM directly into a Terrarium or Mapbox Terrain-RGB tile in one fused pass.
+#[cfg(target_arch = "wasm32")]
+struct DemRowSampler<'a, 'src> {
+    src: &'a BandSource<'src>,
+    mode: ResampleMode,
+    clean: bool,
+    scale: (f32, f32),
+    wide: Option<&'a WidenedSampler>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl DemRowSampler<'_, '_> {
+    #[inline(never)]
+    fn sample_terrain_row<const N: usize>(
+        &self,
+        plan: &CoordPlan<N>,
+        py: usize,
+        row: &mut [f32; N],
+    ) -> usize {
+        let mut us = [0.0; N];
+        let mut vs = [0.0; N];
+        let mut len = 0;
+        for_each_pixel_in_row(plan, py, |px, u, v| {
+            us[px] = u;
+            vs[px] = v;
+            len = px + 1;
+        });
+        self.sample_row(false, &us[..len], &vs[..len], &mut row[..len]);
+        len
+    }
+
+    // Select the interior sampler once per row. V8 can tier up each direct-call
+    // loop independently of the encoder and lighting algorithms.
+    #[inline(never)]
+    fn sample_row(&self, complex: bool, u: &[f32], v: &[f32], out: &mut [f32]) {
+        #[inline(never)]
+        fn fill(u: &[f32], v: &[f32], out: &mut [f32], sample: impl Fn(f32, f32) -> f32) {
+            for ((dst, &u), &v) in out.iter_mut().zip(u).zip(v) {
+                *dst = sample(u, v);
+            }
+        }
+
+        let Self {
+            src,
+            mode,
+            clean,
+            scale: (sx, sy),
+            wide,
+        } = *self;
+        if complex {
+            fill(u, v, out, |u, v| {
+                super::complex::sample_complex_general_scaled(
+                    src,
+                    u,
+                    v,
+                    sx,
+                    sy,
+                    mode,
+                    cogzilla_raster::ComplexMode::Intensity,
+                )
+            });
+            return;
+        }
+        match (mode, clean) {
+            (
+                ResampleMode::Bilinear
+                | ResampleMode::Cubic
+                | ResampleMode::CubicSpline
+                | ResampleMode::Lanczos,
+                _,
+            ) if let Some(wide) = wide => fill(u, v, out, |u, v| wide.sample(src, u, v)),
+            (ResampleMode::Bilinear, true) => {
+                fill(u, v, out, |u, v| sample_bilinear::<true>(src, u, v))
+            }
+            (ResampleMode::Bilinear, false) => {
+                fill(u, v, out, |u, v| sample_bilinear::<false>(src, u, v))
+            }
+            (ResampleMode::Nearest, true) => {
+                fill(u, v, out, |u, v| sample_nearest::<true>(src, u, v))
+            }
+            (ResampleMode::Nearest, false) => {
+                fill(u, v, out, |u, v| sample_nearest::<false>(src, u, v))
+            }
+            (ResampleMode::Cubic, _) => fill(u, v, out, |u, v| sample_cubic(src, u, v)),
+            (other, _) => fill(u, v, out, |u, v| {
+                sample_general_unwidened(src, u, v, sx, sy, other)
+            }),
+        }
+    }
+}
+
+/// Render a single-band DEM directly into a Terrarium or Mapbox Terrain-RGB tile.
 ///
 /// A sample with no elevation is written as [`terrain_missing_rgba`] (image formats) or
 /// [`terrain_missing_planes`] (raw `f32` planes).
@@ -281,6 +375,7 @@ pub fn render_terrain_tile<const N: usize>(
     let widen = resample != ResampleMode::Nearest && plan_widened_scale(plan, resample).is_some();
     let wide = widen.then(|| WidenedSampler::new(resample, scale_x, scale_y));
 
+    #[cfg(not(target_arch = "wasm32"))]
     let sample_px = |u: f32, v: f32| -> f32 {
         match (resample, clean) {
             (
@@ -296,10 +391,40 @@ pub fn render_terrain_tile<const N: usize>(
         }
     };
 
+    #[cfg(target_arch = "wasm32")]
+    let sampler = DemRowSampler {
+        src,
+        mode: resample,
+        clean,
+        scale: (scale_x, scale_y),
+        wide: wide.as_ref(),
+    };
+
+    // Native fuses sampling and encoding. Wasm shares its sampling loops with the DEM halo.
+    macro_rules! terrain_row {
+        ($py:expr, |$px:ident, $elev:ident| $encode:block) => {{
+            #[cfg(not(target_arch = "wasm32"))]
+            for_each_pixel_in_row(plan, $py, |$px, u, v| {
+                let $elev = sample_px(u, v);
+                $encode
+            });
+            #[cfg(target_arch = "wasm32")]
+            {
+                let mut row = [0.0; N];
+                let len = sampler.sample_terrain_row(plan, $py, &mut row);
+                for ($px, &$elev) in row[..len].iter().enumerate() {
+                    $encode
+                }
+            }
+        }};
+    }
+
     match format {
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            super::rgb::encode_sampled_planes(plan, format, |_, _, u, v| {
-                terrain_sample_f32(algorithm, sample_px(u, v), 255, missing_planes)
+            super::rgb::encode_plane_rows::<N, 3, f32>(format, |py, write| {
+                terrain_row!(py, |px, elev| {
+                    write(px, terrain_sample_f32(algorithm, elev, 255, missing_planes));
+                });
             })
         }
         OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } if clean => {
@@ -348,8 +473,8 @@ pub fn render_terrain_tile<const N: usize>(
                                 row_rgb[off + 2] = b;
                             }
                         } else {
-                            for_each_pixel_in_row(plan, py, |px, u, v| {
-                                let [r, g, b] = encode_px(sample_px(u, v));
+                            terrain_row!(py, |px, elev| {
+                                let [r, g, b] = encode_px(elev);
                                 let off = px * 3;
                                 row_rgb[off] = r;
                                 row_rgb[off + 1] = g;
@@ -363,8 +488,8 @@ pub fn render_terrain_tile<const N: usize>(
         OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
             super::rgb::encode_packed_rgb_rows::<N, true>(format, |py, row_rgba| {
                 if clean {
-                    for_each_pixel_in_row(plan, py, |px, u, v| {
-                        let [r, g, b] = encode_px(sample_px(u, v));
+                    terrain_row!(py, |px, elev| {
+                        let [r, g, b] = encode_px(elev);
                         let off = px * 4;
                         row_rgba[off] = r;
                         row_rgba[off + 1] = g;
@@ -372,11 +497,11 @@ pub fn render_terrain_tile<const N: usize>(
                         row_rgba[off + 3] = 255;
                     });
                 } else {
-                    for_each_pixel_in_row(plan, py, |px, u, v| {
+                    terrain_row!(py, |px, elev| {
                         let off = px * 4;
                         row_rgba[off..off + 4].copy_from_slice(&terrain_sample_rgba(
                             algorithm,
-                            sample_px(u, v),
+                            elev,
                             255,
                             missing,
                         ));
@@ -1458,6 +1583,15 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
     let widen = resample != ResampleMode::Nearest && plan_widened_scale(plan, resample).is_some();
     let wide = widen.then(|| WidenedSampler::new(resample, scale_x, scale_y));
 
+    #[cfg(target_arch = "wasm32")]
+    let sampler = DemRowSampler {
+        src,
+        mode: resample,
+        clean,
+        scale: (scale_x, scale_y),
+        wide: wide.as_ref(),
+    };
+    #[cfg(not(target_arch = "wasm32"))]
     let sample_px = |u: f32, v: f32| -> f32 {
         if src.is_complex() {
             return super::complex::sample_complex_general_scaled(
@@ -1551,6 +1685,14 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
                 &mut elev[row_off + halo..row_off + halo + N],
             );
         } else {
+            #[cfg(target_arch = "wasm32")]
+            sampler.sample_row(
+                src.is_complex(),
+                &u_row,
+                &v_row,
+                &mut elev[row_off + halo..row_off + halo + N],
+            );
+            #[cfg(not(target_arch = "wasm32"))]
             for px in 0..N {
                 elev[row_off + halo + px] = sample_px(u_row[px], v_row[px]);
             }

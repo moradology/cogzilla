@@ -12,7 +12,7 @@ use cogzilla_kernel::{
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{ComplexMode, SampleType};
 use cogzilla_zarr::{TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo, ZarrStore};
-use cogzilla_zonal::PolygonMask;
+use crate::PolygonMask;
 
 use crate::gpu::{
     GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult, MultiBandCacheKey, SlabCacheKey,

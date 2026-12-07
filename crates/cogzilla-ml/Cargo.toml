@@ -27,7 +27,7 @@ mozjpeg = ["cogzilla-tiler/mozjpeg"]
 gpu = ["cogzilla-tiler/gpu"]
 
 [dependencies]
-cogzilla-tiler = { workspace = true, features = ["native-io", "full-codecs", "zarr", "mosaic"] }
+cogzilla-tiler = { workspace = true, features = ["native-io", "full-codecs", "zarr", "mosaic", "zones", "parquet", "zonal"] }
 cogzilla-parquet.workspace = true
 cogzilla-tiff.workspace = true
 bytes.workspace = true

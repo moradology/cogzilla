@@ -12,14 +12,17 @@ categories = ["science::geo", "data-structures", "parsing"]
 
 [package.metadata.docs.rs]
 no-default-features = true
-features = ["native-io", "brotli"]
+features = ["native-io", "brotli", "parquet"]
 targets = ["x86_64-unknown-linux-gnu"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["native-io", "c-codecs", "brotli"]
-test-fixtures = []
-test-util = ["cogzilla-parquet/test-util"]
+default = ["native-io", "c-codecs", "brotli", "parquet", "zones"]
+parquet = ["dep:cogzilla-parquet"]
+browser-parquet = ["parquet", "dep:tokio"]
+test-fixtures = ["parquet"]
+zones = ["dep:cogzilla-zonal", "parquet"]
+test-util = ["parquet", "cogzilla-parquet/test-util"]
 c-codecs = ["cogzilla-codec/c-codecs"]
 brotli = ["cogzilla-codec/brotli"]
 native-io = [
@@ -33,8 +36,8 @@ cogzilla-raster = { workspace = true, features = ["geojson"] }
 cogzilla-rt.workspace = true
 cogzilla-proj.workspace = true
 cogzilla-codec = { workspace = true, features = ["deflate", "zstd"] }
-cogzilla-parquet.workspace = true
-cogzilla-zonal.workspace = true
+cogzilla-parquet = { workspace = true, optional = true }
+cogzilla-zonal = { workspace = true, optional = true }
 bytes.workspace = true
 cogzilla-io.workspace = true
 serde_json.workspace = true
@@ -44,6 +47,9 @@ futures-util.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ahash = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["sync"], optional = true }
 
 [dev-dependencies]
 tokio.workspace = true

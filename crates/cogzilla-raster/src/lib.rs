@@ -257,6 +257,36 @@ pub fn f32_npy_shape(npy: &[u8]) -> Option<(Vec<usize>, usize)> {
     Some((hdr.shape, hdr.data_offset))
 }
 
+/// Interpolate a type-7 quantile on a sorted non-empty slice.
+#[inline]
+pub fn quantile_linear_type7<T: Copy + Into<f64>>(sorted: &[T], p: f64) -> f64 {
+    let n = sorted.len();
+    debug_assert!(n > 0);
+    if n == 0 {
+        return f64::NAN;
+    }
+    if n == 1 {
+        return sorted[0].into();
+    }
+    let pos = p.clamp(0.0, 1.0) * ((n - 1) as f64);
+    let lo = (pos.floor() as usize).min(n - 1);
+    let hi = (lo + 1).min(n - 1);
+    let frac = pos - (lo as f64);
+    let a = sorted[lo].into();
+    let b = sorted[hi].into();
+    if frac == 0.0 {
+        a
+    } else if frac == 1.0 {
+        b
+    } else if frac == 0.5 {
+        a.midpoint(b)
+    } else if (a < 0.0) != (b < 0.0) {
+        (1.0 - frac) * a + frac * b
+    } else {
+        a + frac * (b - a)
+    }
+}
+
 /// True when two axis-aligned 2D bounding boxes `[min_x, min_y, max_x, max_y]` intersect (inclusive).
 #[inline]
 pub fn bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {

@@ -7,7 +7,7 @@ Provides the shared `SceneCatalog` trait and in-memory, MosaicJSON, and STAC-Geo
 ## Main Public Entry Points
 
 - `SceneCatalog`, `InMemoryCatalog`, `MosaicJsonCatalog`, `SceneEntry`, `CatalogScene`, `CatalogQuery` — spatial scene indexing and priority-ordered querying in `EPSG:3857`.
-- `GeoparquetCatalog` *(requires `native-io` on non-WASM)* — partitioned STAC-GeoParquet catalog with row-group pruning.
+- `GeoparquetCatalog` *(requires `native-io` and `parquet` on non-WASM)* — partitioned STAC-GeoParquet catalog with row-group pruning.
 - `cql2` & `DatetimeRange` — OGC CQL2-Text and CQL2-JSON filter parsing, pruning, and per-scene evaluation.
 - `SampleGrid` & `Coverage` — pixel-coverage early-exit tracking for mosaic scene selection.
 
@@ -46,8 +46,9 @@ assert_eq!(grid.rows, 256 * 5);
 
 ## Features & Toolchain Requirements
 
-- `default` = `["native-io", "c-codecs", "brotli"]`
-- `native-io` — enables `cogzilla-io/native-io`, `tokio`, `ahash`, and `GeoparquetCatalog`.
+- `default` = `["native-io", "c-codecs", "brotli", "parquet"]`
+- `native-io` — enables `cogzilla-io/native-io`, `tokio`, and `ahash`.
+- `parquet` — enables Parquet row-group pruning and the native `GeoparquetCatalog` backend.
 - `c-codecs` — enables C-accelerated Deflate/Zstd codecs via `cogzilla-codec/c-codecs` (**requires a C compiler** on non-WASM targets).
 - `brotli` — enables Brotli decompression for GeoParquet pages.
 - `test-fixtures` — exposes helper fixtures for integration tests.

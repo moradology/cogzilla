@@ -7,6 +7,7 @@ use std::sync::Arc;
 use cogzilla_catalog::catalog::{
     CatalogQuery, CatalogScene, SceneCatalog, load_catalog_json_str_for_uri,
 };
+#[cfg(feature = "parquet")]
 use cogzilla_catalog::geoparquet::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri};
 use cogzilla_catalog::MosaicJsonCatalog;
 use cogzilla_io::{ByteStore, IoError};
@@ -17,9 +18,11 @@ use serde_json::{Value, json};
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
+#[cfg(feature = "zonal")]
 use crate::mosaic::render_ops::open_scene_cogs;
 use crate::ortho::OrthoOptions;
 use crate::stac::server_helpers::apply_point_filters;
+#[cfg(feature = "zonal")]
 use crate::stac::server_ops::query_cog_point_json;
 
 const MAX_CATALOG_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -274,6 +277,7 @@ pub fn parse_string_list_json(v: &Value) -> Vec<String> {
     }
 }
 
+#[cfg(feature = "parquet")]
 pub fn geoparquet_opts_from_json(spec: &Value) -> GeoparquetOptions {
     let mut opts = GeoparquetOptions::default();
     if let Some(v) = spec.get("assets") {
@@ -292,6 +296,7 @@ pub fn geoparquet_opts_from_json(spec: &Value) -> GeoparquetOptions {
 }
 
 /// Maximum number of cached [`GeoparquetCatalog`] entries retained per [`BoundedGeoparquetCache`].
+#[cfg(feature = "parquet")]
 pub const MAX_GEOPARQUET_CACHE_ENTRIES: usize = 64;
 
 /// Bounded concurrent LRU cache of opened [`GeoparquetCatalog`] handles and their freshness
@@ -300,9 +305,11 @@ pub const MAX_GEOPARQUET_CACHE_ENTRIES: usize = 64;
 /// Held per [`crate::CatalogCaches`] (and standalone callers) so distinct
 /// [`TilerContext`] instances are completely isolated, clearing the cache clears validators
 /// atomically, and inserts at capacity evict only the least-recently-used entry.
+#[cfg(feature = "parquet")]
 pub type BoundedGeoparquetCache<S = cogzilla_io::CogStore> =
     crate::context::BoundedValidatedCache<GeoparquetCatalog<S>, MAX_GEOPARQUET_CACHE_ENTRIES>;
 
+#[cfg(feature = "parquet")]
 fn geoparquet_cache_key(url: &str, opts: &GeoparquetOptions) -> String {
     if opts.assets.is_empty()
         && opts.collections.is_empty()
@@ -323,6 +330,7 @@ fn geoparquet_cache_key(url: &str, opts: &GeoparquetOptions) -> String {
 
 /// Open a GeoParquet catalog and seed `cache` with its freshness validator, returning the
 /// underlying [`cogzilla_catalog::CatalogError`] directly on failure (for startup boot errors).
+#[cfg(feature = "parquet")]
 pub async fn open_and_cache_geoparquet_catalog<S: ByteStore>(
     cache: &BoundedGeoparquetCache<S>,
     store: &Arc<S>,
@@ -337,6 +345,7 @@ pub async fn open_and_cache_geoparquet_catalog<S: ByteStore>(
     Ok(cat)
 }
 
+#[cfg(feature = "parquet")]
 pub async fn resolve_geoparquet_catalog_cached<S: ByteStore>(
     cache: &BoundedGeoparquetCache<S>,
     store: &Arc<S>,
@@ -354,6 +363,7 @@ pub async fn resolve_geoparquet_catalog_cached<S: ByteStore>(
 
 /// Extract `(geoparquet_url, GeoparquetOptions)` from a `/mosaic/register` JSON spec when it
 /// registers a GeoParquet catalog (and not an inline `catalog` or `stac_api_url`).
+#[cfg(feature = "parquet")]
 pub fn extract_geoparquet_register_spec(spec: &Value) -> Option<(String, GeoparquetOptions)> {
     if spec.get("catalog").is_some()
         || spec.get("stac_api_url").and_then(|v| v.as_str()).is_some()
@@ -372,6 +382,7 @@ pub fn extract_geoparquet_register_spec(spec: &Value) -> Option<(String, Geoparq
 }
 
 /// Resolve a `SceneCatalog` from a JSON registration body (`catalog`, `stac_api_url`, or `geoparquet_url`).
+#[cfg(feature = "parquet")]
 pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
     store: &Arc<S>,
     spec: &Value,
@@ -427,6 +438,7 @@ pub async fn resolve_catalog_from_register_spec<S: CogBlockStore>(
 }
 
 /// Resolve a `SceneCatalog` directly from a URI (GeoParquet, plain JSON, or gzipped JSON).
+#[cfg(feature = "parquet")]
 pub async fn resolve_catalog_from_uri<S: ByteStore>(
     cache: &BoundedGeoparquetCache<S>,
     store: &Arc<S>,
@@ -479,6 +491,7 @@ impl std::fmt::Debug for MosaicPointQueryParams<'_> {
 }
 
 /// Query a point against a [`ResolvedMosaic`] across up to 16 overlapping scenes.
+#[cfg(feature = "zonal")]
 pub async fn query_mosaic_point_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     p: &MosaicPointQueryParams<'_>,
@@ -696,6 +709,7 @@ pub fn resolve_mosaic_bbox_grid(
 
 /// Resolve output `(dst_crs, dst_epsg, out_bbox, out_w, out_h)` for a mosaic `/feature` request.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "zonal")]
 pub fn resolve_mosaic_feature_grid(
     mask: &cogzilla_zonal::PolygonMask,
     bbox: [f64; 4],

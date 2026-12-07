@@ -1,5 +1,6 @@
 //! Opened Zarr asset representation, plane/footprint sampling, point query, and stats.
 
+#[cfg(feature = "zonal")]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -11,30 +12,44 @@ use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, IcechunkRef, SelectedVariable, ZarrCaps, ZarrGeo, ZarrGrid,
     select_variable,
 };
-use cogzilla_zonal::{PolygonMask, StatsOptions, compute_f64_band_stats};
+use crate::PolygonMask;
+#[cfg(feature = "zonal")]
+use cogzilla_zonal::{StatsOptions, compute_f64_band_stats};
 use serde_json::{Value, json};
 
+#[cfg(feature = "zonal")]
 use crate::band_stats::compute_f32_band_stats_with_gpu;
 use crate::buffer::{BandMeta, RasterMask, RasterPlanes};
+#[cfg(feature = "zonal")]
 use crate::engine_stats::EngineStats;
 use crate::error::TilerError;
+#[cfg(feature = "zonal")]
 use crate::gpu::GpuBackend;
-use crate::plan::{DatasetInfo, DatasetStatistics, DatasetStatsOpts, PointResult};
+use crate::plan::{DatasetInfo, PointResult};
+#[cfg(feature = "zonal")]
+use crate::plan::{DatasetStatistics, DatasetStatsOpts};
+#[cfg(feature = "zonal")]
 use crate::reader::json_to_band_stats;
 
 use super::cache::{ZarrCaches, ZarrSourceRevision};
+#[cfg(feature = "zonal")]
 use super::ctx::ZarrVarCtx;
-use super::grid_coords::{ZarrRectCoordsParams, build_zarr_rect_coords};
+use super::grid_coords::ZarrRectCoordsParams;
+#[cfg(feature = "zonal")]
+use super::grid_coords::build_zarr_rect_coords;
 use super::grid_plan::{
     sample_zarr_footprint_grid, wgs84_bounds_for_geo, zarr_geo_covers_bbox,
     zoom_range_for_zarr_geo,
 };
+#[cfg(feature = "zonal")]
+use super::render::ZarrBandSelection;
 use super::render::{
-    ZarrBandSelection, ZarrNonSpatialSliceParams, effective_zarr_nodata,
+    ZarrNonSpatialSliceParams, effective_zarr_nodata,
     resolve_non_spatial_slices_parts,
 };
 use super::store_adapter::{ByteStoreZarrAdapter, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_url;
+#[cfg(feature = "zonal")]
 use super::zonal::{ZarrMaskStatsRequest, compute_zarr_mask_stats_bands_with_ctx};
 
 /// Options controlling [`crate::TilerContext::open_zarr`] and [`crate::ZarrReader::open`].
@@ -565,6 +580,7 @@ fn asset_band_source<'a>(
 }
 
 /// Compute single-asset statistics JSON `{ "b1": ... }` for an [`OpenedZarrAsset`].
+#[cfg(feature = "zonal")]
 pub async fn compute_zarr_asset_stats_json<S: ByteStore>(
     gpu: Option<&GpuBackend>,
     stats: Option<&EngineStats>,
@@ -643,6 +659,7 @@ pub async fn compute_zarr_asset_stats_json<S: ByteStore>(
 }
 
 /// Compute typed [`DatasetStatistics`] for an [`OpenedZarrAsset`].
+#[cfg(feature = "zonal")]
 pub async fn compute_zarr_asset_stats_typed<S: ByteStore>(
     gpu: Option<&GpuBackend>,
     stats: Option<&EngineStats>,
@@ -670,6 +687,7 @@ pub async fn compute_zarr_asset_stats_typed<S: ByteStore>(
 
 /// Exact analytical coverage-weighted zonal statistics JSON for an [`OpenedZarrAsset`].
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "zonal")]
 pub async fn compute_zarr_polygon_stats<S: ByteStore>(
     gpu: Option<&GpuBackend>,
     stats: Option<&EngineStats>,

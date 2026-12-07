@@ -521,6 +521,8 @@ async fn zarr_read_rejects_unsupported_band_selections_with_zero_chunk_reads() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn zarr_vector_geojson_projected_crs_and_corner_lattice_edge_stitching() {
+    use serde_json::Value;
+    use std::collections::BTreeMap;
     use crate::plan::{ContourExtractSpec, VectorExtractMode};
 
     let mem = MemoryByteStore::new();

@@ -248,20 +248,7 @@ pub(crate) fn band_description(cog: &OpenedCog, b1: u16) -> String {
         .unwrap_or_else(|| format!("b{b1}"))
 }
 
-pub(crate) fn select_default_bands(ifd: &IfdMeta, bidx: Option<&[u16]>) -> Vec<u16> {
-    match bidx {
-        Some(b) if !b.is_empty() => b.to_vec(),
-        _ => {
-            let alpha_idx = cogzilla_codec::alpha_channel_index(
-                ifd.samples_per_pixel as usize,
-                &ifd.extra_samples,
-            );
-            (1..=ifd.samples_per_pixel)
-                .filter(|&b| Some((b - 1) as usize) != alpha_idx)
-                .collect()
-        }
-    }
-}
+pub(crate) use crate::cog_reader::select_default_bands;
 
 pub(crate) fn needed_expr_bands(exprs: &[(String, cogzilla_kernel::ExprProgram)]) -> Vec<u16> {
     let mut needed = Vec::new();

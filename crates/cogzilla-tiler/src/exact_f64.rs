@@ -8,7 +8,7 @@ use cogzilla_kernel::{ResampleMode, footprint_cells, nearest_index_f64};
 use cogzilla_proj::LonDomain;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::PlanarConfig;
-use cogzilla_zonal::PolygonMask;
+use crate::PolygonMask;
 
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
@@ -361,7 +361,10 @@ async fn sample_exact_into<S: CogBlockStore>(
         native_preview,
         width,
         height,
+        #[cfg(feature = "zonal")]
         poly_mask,
+        #[cfg(not(feature = "zonal"))]
+        poly_mask: _,
         bands_1based,
         resample,
         nodata_override,
@@ -463,9 +466,13 @@ async fn sample_exact_into<S: CogBlockStore>(
             }
         }
     } else {
+        #[cfg(feature = "zonal")]
         if let Some(pm) = poly_mask {
             pm.check_work_budget(w * h)?;
         }
+        #[cfg(not(feature = "zonal"))]
+        let touched_mask: Option<Vec<bool>> = None;
+        #[cfg(feature = "zonal")]
         let touched_mask: Option<Vec<bool>> =
             poly_mask.map(|pm| pm.rasterize_all_touched(w, h, bbox, dst_crs));
         let full = cog.index.full_res();

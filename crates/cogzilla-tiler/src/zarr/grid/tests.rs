@@ -348,6 +348,7 @@ fn plan_zarr_rect_uv_curvilinear_uses_dense_adaptive_grid() {
     }
 }
 
+#[cfg(feature = "zonal")]
 #[test]
 fn plan_zarr_rect_uv_with_polygon_mask_filters_outside_pixels() {
     let geo = regular_geo_wgs84(8, 8, 0.0, 8.0, 1.0, -1.0);

@@ -826,7 +826,7 @@ impl<const N: usize> CoordPlan<N> {
         Self::build_exact_2d(ifd_w, ifd_h, |px, py| {
             let my = max_y - (py as f64 + 0.5) * step_y;
             let mx = min_x + (px as f64 + 0.5) * step_x;
-            let (sx, sy) = crs.from_3857(mx, my);
+            let (sx, sy) = crs.project_from_3857_outlined(mx, my);
             if !sx.is_finite() || !sy.is_finite() {
                 return (f32::NAN, f32::NAN);
             }
@@ -1004,7 +1004,7 @@ impl<const N: usize> CoordPlan<N> {
             let eval_px_uv = |px_f: f64, py_f: f64| -> (f32, f32) {
                 let mx = min_x + (px_f + 0.5) * step_x;
                 let my = max_y - (py_f + 0.5) * step_y;
-                let (sx, sy) = crs.from_3857(mx, my);
+                let (sx, sy) = crs.project_from_3857_outlined(mx, my);
                 let sx = lon_domain.wrap_lon_into_domain(sx);
                 if !sx.is_finite() || !sy.is_finite() {
                     return (f32::NAN, f32::NAN);

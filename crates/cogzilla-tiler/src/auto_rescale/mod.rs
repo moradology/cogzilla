@@ -299,7 +299,7 @@ impl AutoRescaleCache {
 /// slice of finite values, with percentile `p_pct` in `[0.0, 100.0]`.
 #[inline]
 pub fn quantile_from_sorted(sorted: &[f64], p_pct: f64) -> f64 {
-    cogzilla_zonal::quantile_linear_type7(sorted, p_pct / 100.0)
+    cogzilla_raster::quantile_linear_type7(sorted, p_pct / 100.0)
 }
 
 #[inline]

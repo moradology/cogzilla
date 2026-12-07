@@ -1,6 +1,7 @@
 //! `CogReader<S>` implementing [`DatasetReader`] with zero-copy contiguous `(C, H, W)`
 //! `read(&GeoBox, &ReadOpts)` and zero-decode passthrough / fused SIMD+GPU `render(&GeoBox, &RenderPlan)`.
 
+#[cfg(feature = "zonal")]
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -19,13 +20,16 @@ use crate::encode::raster_content_type;
 use crate::error::TilerError;
 use crate::ortho::{OrthoOptions, cog_web_mercator_zoom_range_with_ortho};
 use crate::plan::{
-    BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
+    BandSelection, DatasetInfo, EncodedOutput, PointOpts,
     PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle,
 };
 #[cfg(test)]
 use crate::plan::TilerOutputFormat;
 use crate::point_batch::sample_single_cog_point;
-use crate::reader::{DatasetReader, json_to_band_stats};
+use crate::reader::DatasetReader;
+#[cfg(feature = "zonal")]
+use crate::{plan::{DatasetStatistics, DatasetStatsOpts}, reader::json_to_band_stats};
+#[cfg(feature = "zonal")]
 use crate::statistics::compute_statistics_with_options_and_ortho;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::vector::sample_cog_scalar_grid_with_ortho;
@@ -297,7 +301,7 @@ pub(crate) fn raw_f32_bytes_to_contiguous_slab(
 /// Compute per-band [`DatasetStatistics`] from a [`RasterBuffer`], passing all `H * W` pixels
 /// (with masked/invalid pixels encoded as `f32::NAN`) to `compute_f32_band_stats` so
 /// `valid_percent`, `masked_pixels`, `valid_pixels`, and `percentiles` are all accurate.
-#[cfg(feature = "stac")]
+#[cfg(all(feature = "stac", feature = "zonal"))]
 pub(crate) fn raster_buffer_to_statistics(
     buf: &RasterBuffer,
     opts: &cogzilla_zonal::StatsOptions,
@@ -880,6 +884,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         }
     }
 
+    #[cfg(feature = "zonal")]
     fn statistics(
         &self,
         opts: &DatasetStatsOpts,
@@ -915,3 +920,18 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+
+pub(crate) fn select_default_bands(ifd: &cogzilla_tiff::IfdMeta, bidx: Option<&[u16]>) -> Vec<u16> {
+    match bidx {
+        Some(b) if !b.is_empty() => b.to_vec(),
+        _ => {
+            let alpha_idx = cogzilla_codec::alpha_channel_index(
+                ifd.samples_per_pixel as usize,
+                &ifd.extra_samples,
+            );
+            (1..=ifd.samples_per_pixel)
+                .filter(|&b| Some((b - 1) as usize) != alpha_idx)
+                .collect()
+        }
+    }
+}

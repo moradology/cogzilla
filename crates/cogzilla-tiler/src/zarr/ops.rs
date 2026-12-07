@@ -10,7 +10,8 @@ use cogzilla_raster::ComplexMode;
 use cogzilla_zarr::{
     ArrayMeta, SelectedVariable, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore, select_variable,
 };
-use cogzilla_zonal::PolygonMask;
+#[cfg(feature = "zonal")]
+use crate::PolygonMask;
 use serde_json::{Value, json};
 
 use crate::algorithms::{DemParams, lookup_algorithm};
@@ -394,6 +395,7 @@ pub fn resolve_zarr_contours_bounds(
 }
 
 /// Resolve `(dst_crs, dst_epsg, dst_bounds)` for `POST /zarr/feature`.
+#[cfg(feature = "zonal")]
 pub fn resolve_zarr_feature_bounds(
     mask: &PolygonMask,
     wgs_bbox: [f64; 4],

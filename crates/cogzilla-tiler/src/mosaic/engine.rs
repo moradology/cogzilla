@@ -55,11 +55,12 @@ pub(crate) fn is_skippable_scene_error(err: &TilerError) -> bool {
         TilerError::Zarr(_) => true,
         TilerError::Shared(inner) => is_skippable_scene_error(inner),
         TilerError::Catalog(c) => c.kind() == crate::ErrorKind::NotFound,
+        #[cfg(feature = "polygon-stats")]
+        TilerError::Zonal(_) => false,
         TilerError::BadRequest(_)
         | TilerError::LimitExceeded(_)
         | TilerError::NotImplemented(_)
         | TilerError::Tms(_)
-        | TilerError::Zonal(_)
         | TilerError::Empty
         | TilerError::Work(_) => false,
     }

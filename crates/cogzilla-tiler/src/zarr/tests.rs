@@ -1,6 +1,8 @@
 use super::*;
+#[cfg(feature = "zonal")]
+use crate::plan::DatasetStatsOpts;
 use crate::plan::{
-    DatasetStatsOpts, PointOpts, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
+    PointOpts, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
 };
 use crate::reader::DatasetReader;
 use cogzilla_io::{ByteStore, MemoryByteStore};
@@ -9,6 +11,7 @@ use cogzilla_proj::CrsModel;
 use cogzilla_tms::GeoBox;
 use cogzilla_zarr::ZarrGrid;
 use cogzilla_zarr::fixture::ZarrFixtureBuilder;
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::{PolygonMask, StatCount, StatsOptions};
 use serde_json::json;
 
@@ -86,6 +89,7 @@ fn insert_v2_curvilinear_store(mem: &MemoryByteStore, base: &str) {
     insert_fixture(mem, base, b);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn zarr_reader_v2_read_render_point_stats_and_mvt_contours() {
     let mem = MemoryByteStore::new();
@@ -188,6 +192,7 @@ async fn zarr_geo_cache_reuses_curvilinear_bvh_across_opens() {
     assert_eq!(ctx.zarr_caches.stats().hierarchy_cache_entries, 0);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn zarr_reader_temporal_reducers_and_timeseries() {
     let mem = MemoryByteStore::new();
@@ -335,6 +340,7 @@ fn insert_v2_utm_store(
     insert_fixture(mem, base, b);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn zarr_and_geotiff_line_length_is_physical_metres_and_resolution_invariant() {
     use cogzilla_tiff::fixture::GeoTiffBuilder;
@@ -455,6 +461,7 @@ async fn zarr_and_geotiff_line_length_is_physical_metres_and_resolution_invarian
     );
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn zarr_single_slice_and_streaming_timeseries_share_polygon_denominator() {
     let mem = MemoryByteStore::new();
@@ -522,6 +529,7 @@ async fn zarr_single_slice_and_streaming_timeseries_share_polygon_denominator() 
     assert_eq!(single_mp, ts_mp);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn sharded_zarr_timeseries_uses_inner_chunk_coordinates() {
     // 2x4x4 sharded Zarr v3 array: outer shard [1, 4, 4], inner chunk [1, 2, 2].
@@ -703,6 +711,7 @@ async fn sharded_zarr_timeseries_uses_inner_chunk_coordinates() {
     assert!((zones.zones[2][1]["mean"].as_f64().unwrap() - 12.0).abs() < 1e-9);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn zarr_streaming_timeseries_line_valid_masked_and_off_raster() {
     let mem = MemoryByteStore::new();
@@ -789,6 +798,7 @@ async fn zarr_streaming_timeseries_line_valid_masked_and_off_raster() {
     }
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn zarr_cf_valid_range_masks_tiles_point_stats_packed_and_timeseries_1857() {
     let mem = MemoryByteStore::new();
@@ -924,6 +934,7 @@ async fn zarr_cf_valid_range_masks_tiles_point_stats_packed_and_timeseries_1857(
     assert_eq!(ts_pt.values, vec![Some(30.0)]);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn zarr_v3_unwritten_storage_fill_matches_written_fill_1878() {
     let u16_bytes = |vals: &[u16]| -> Vec<u8> {

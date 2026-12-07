@@ -15,6 +15,7 @@ impl Backend {
         self.clone()
     }
 
+    #[cfg(feature = "zarr")]
     pub(super) fn on_mark_prefix_reload(&self, _base_url: &str) {}
 
     pub(super) fn coalescer_config(&self) -> CoalescerConfig {
@@ -84,11 +85,12 @@ impl WasmByteStore {
         }
         self.telemetry.write(|t| t.cache_misses += 1);
         let val = fetch.await?;
-        let (n, should_reval) = bytes_and_reval(&val);
+        let (n, _should_reval) = bytes_and_reval(&val);
         if n > 0 {
             self.telemetry.write(|t| t.remote_bytes_fetched += n);
         }
-        if should_reval && let Some(ReloadTrigger::PrefixOnce(ref ticket)) = trigger {
+        #[cfg(feature = "zarr")]
+        if _should_reval && let Some(ReloadTrigger::PrefixOnce(ref ticket)) = trigger {
             self.mark_revalidated(reval_key, ticket);
         }
         Ok(val)
@@ -119,7 +121,10 @@ impl ByteStore for WasmByteStore {
             if let Some(local) = store.lookup_local(&uri_owned) {
                 return Ok(slice_local_range(&local, offset, len));
             }
+            #[cfg(feature = "zarr")]
             let reval_key = format!("{uri_owned}\0r:{offset}:{len}");
+            #[cfg(not(feature = "zarr"))]
+            let reval_key = "";
             let fut = store.backend.inner.get_range_validated(
                 &uri_owned,
                 offset,
@@ -145,7 +150,10 @@ impl ByteStore for WasmByteStore {
             if let Some(local) = store.lookup_local(&uri_owned) {
                 return Ok(Some(slice_local_suffix(&local, suffix_len)));
             }
+            #[cfg(feature = "zarr")]
             let reval_key = format!("{uri_owned}\0s:{suffix_len}");
+            #[cfg(not(feature = "zarr"))]
+            let reval_key = "";
             let fut = store.backend.inner.get_suffix(&uri_owned, suffix_len);
             store
                 .run_host_fetch(&uri_owned, &reval_key, fut, |res| {
@@ -168,7 +176,10 @@ impl ByteStore for WasmByteStore {
             if let Some(local) = store.lookup_local(&uri_owned) {
                 return Ok(Some(local.len() as u64));
             }
+            #[cfg(feature = "zarr")]
             let reval_key = format!("{uri_owned}\0size");
+            #[cfg(not(feature = "zarr"))]
+            let reval_key = "";
             let fut = store.backend.inner.get_size(&uri_owned);
             store
                 .run_host_fetch(&uri_owned, &reval_key, fut, |_| (0, true))

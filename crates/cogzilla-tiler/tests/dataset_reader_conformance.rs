@@ -20,10 +20,13 @@ use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat};
 use cogzilla_proj::CrsModel;
 use cogzilla_tiler::{
-    CogReader, DatasetReader, DatasetStatsOpts, MultiCogReader, PointOpts, ReadOpts, RenderPlan,
+    CogReader, DatasetReader, MultiCogReader, PointOpts, ReadOpts, RenderPlan,
     RenderStyle, TilerContext, TilerError, TilerOutputFormat,
 };
 use cogzilla_tms::GeoBox;
+#[cfg(feature = "zonal")]
+use cogzilla_tiler::DatasetStatsOpts;
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::{StatCount, StatScalar};
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -33,6 +36,7 @@ const VALID_LAT: f64 = 40.5;
 const OOB_LON: f64 = 50.0;
 const OOB_LAT: f64 = -20.0;
 
+#[cfg(feature = "zonal")]
 fn stat_scalar_to_f64(s: StatScalar) -> f64 {
     match s {
         StatScalar::F32(v) => f64::from(v),
@@ -40,6 +44,7 @@ fn stat_scalar_to_f64(s: StatScalar) -> f64 {
     }
 }
 
+#[cfg(feature = "zonal")]
 fn stat_count_to_f64(c: StatCount) -> f64 {
     match c {
         StatCount::Int(n) => n as f64,
@@ -295,6 +300,12 @@ async fn assert_dataset_reader_conformance<R: DatasetReader>(reader: &R, label: 
         );
     }
 
+    #[cfg(feature = "zonal")]
+    assert_dataset_statistics(reader, label, info.band_count).await;
+}
+
+#[cfg(feature = "zonal")]
+async fn assert_dataset_statistics<R: DatasetReader>(reader: &R, label: &str, band_count: u16) {
     // 5. statistics(): valid DatasetStatistics with valid_pixels > 0 and min <= mean <= max
     let stats = reader
         .statistics(&DatasetStatsOpts::default())
@@ -302,7 +313,7 @@ async fn assert_dataset_reader_conformance<R: DatasetReader>(reader: &R, label: 
         .unwrap_or_else(|e| panic!("{label}: DatasetReader::statistics failed: {e}"));
     assert_eq!(
         stats.bands.len(),
-        usize::from(info.band_count),
+        usize::from(band_count),
         "{label}: statistics() band count must match info().band_count"
     );
     for (name, band) in &stats.bands {
@@ -585,6 +596,7 @@ async fn dataset_reader_conformance_zarr_reader() {
 }
 
 #[cfg(all(feature = "zarr", feature = "stac", feature = "mosaic"))]
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn dataset_reader_cross_backend_numerical_agreement() {
     use cogzilla_catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};

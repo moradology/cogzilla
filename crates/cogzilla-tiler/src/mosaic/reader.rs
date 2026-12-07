@@ -17,7 +17,9 @@ use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
-use crate::cog_reader::{CogReader, raster_buffer_to_statistics};
+use crate::cog_reader::CogReader;
+#[cfg(feature = "zonal")]
+use crate::cog_reader::raster_buffer_to_statistics;
 use crate::encode::{encode_mosaic_rgba_format, raster_content_type};
 use crate::error::TilerError;
 use crate::mosaic::engine::{
@@ -30,9 +32,11 @@ use crate::mosaic::fold::{
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::mosaic::loader::OrderedLoads;
 use crate::plan::{
-    BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
+    BandSelection, DatasetInfo, EncodedOutput, PointOpts, PointResult, ReadOpts, RenderPath,
+    RenderPlan, RenderStyle, TilerOutputFormat,
 };
+#[cfg(feature = "zonal")]
+use crate::plan::{DatasetStatistics, DatasetStatsOpts};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::reader::geobox_geotiff_epsg;
 use crate::reader::{DatasetReader, render_via_read};

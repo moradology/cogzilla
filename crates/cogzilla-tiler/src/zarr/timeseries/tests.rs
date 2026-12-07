@@ -184,6 +184,7 @@ async fn build_timeseries_plan_succeeds_and_rejects_empty_slices() {
     );
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn prepare_slots_and_eval_zone_slice_stats_dedup_chunks_and_handle_empty_or_missing() {
     let store = build_3d_zarr_v3_store();
@@ -474,6 +475,7 @@ async fn prepared_point_timeseries_handles_single_batch_crs_errors_and_eval() {
     assert_eq!(single.eval_single_json(&missing_slab, &plan, 0), Value::Null);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn prepared_zones_timeseries_handles_single_feature_and_feature_collection() {
     let store = build_3d_zarr_v3_store();
@@ -549,6 +551,7 @@ async fn prepared_zones_timeseries_handles_single_feature_and_feature_collection
     ));
 }
 
+#[cfg(feature = "zonal")]
 #[test]
 fn prepared_zones_timeseries_enforces_working_mem_and_holds_lease_1904() {
     use cogzilla_raster::{Affine2D};
@@ -872,6 +875,7 @@ async fn timeseries_at_points_extracts_exact_values_and_handles_all_outside() {
     assert_eq!(all_out.series[1].values, vec![None, None, None]);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn timeseries_over_zones_extracts_exact_zonal_stats_and_handles_all_outside() {
     let store = Arc::new(build_3d_zarr_v3_store());

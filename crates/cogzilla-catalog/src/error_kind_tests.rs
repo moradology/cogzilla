@@ -1,6 +1,7 @@
 use super::*;
 use cogzilla_codec::CodecError;
 use cogzilla_io::IoError;
+#[cfg(feature = "parquet")]
 use cogzilla_parquet::ParquetError;
 
 #[test]
@@ -23,10 +24,12 @@ fn catalog_error_kind_classifies_every_variant() {
     );
 
     // ParquetError variants
+    #[cfg(feature = "parquet")]
     assert_eq!(
         CatalogError::Parquet(ParquetError::Unsupported("v2".into())).kind(),
         ErrorKind::Unsupported
     );
+    #[cfg(feature = "parquet")]
     assert_eq!(
         CatalogError::Parquet(ParquetError::UnknownColumn {
             path: vec!["assets".into()],
@@ -34,14 +37,17 @@ fn catalog_error_kind_classifies_every_variant() {
         .kind(),
         ErrorKind::InvalidInput
     );
+    #[cfg(feature = "parquet")]
     assert_eq!(
         CatalogError::Parquet(ParquetError::Format("bad magic".into())).kind(),
         ErrorKind::Corrupt
     );
+    #[cfg(feature = "parquet")]
     assert_eq!(
         CatalogError::Parquet(ParquetError::Thrift("truncated".into())).kind(),
         ErrorKind::Corrupt
     );
+    #[cfg(feature = "parquet")]
     assert_eq!(
         CatalogError::Parquet(ParquetError::Codec("bad page".into())).kind(),
         ErrorKind::Corrupt

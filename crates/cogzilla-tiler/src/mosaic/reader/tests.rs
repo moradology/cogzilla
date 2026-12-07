@@ -85,6 +85,7 @@ fn make_nodata_wgs84_cog_bytes(
         })
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn reader_parity_statistics_nodata_percentiles_and_render_styles() {
     use cogzilla_kernel::{CustomColormap, DemAlgorithm, ResampleMode};

@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::DemAlgorithm;
 
@@ -11,6 +12,7 @@ fn make_synthetic_cog(bands: usize, w: u32, h: u32) -> Vec<u8> {
 }
 
 #[tokio::test]
+#[cfg(feature = "zonal")]
 async fn build_cog_stac_item_assembles_proj_raster_eo_and_media_types() {
     let store = MemoryByteStore::new();
     store.insert("mem://scene_dem.tif", make_synthetic_cog(2, 16, 16));
@@ -61,6 +63,7 @@ async fn build_cog_stac_item_assembles_proj_raster_eo_and_media_types() {
 }
 
 #[tokio::test]
+#[cfg(feature = "zonal")]
 async fn compute_cog_whole_dem_stats_covers_single_dem_and_multiband_paths() {
     let store = MemoryByteStore::new();
     store.insert("mem://dem.tif", make_synthetic_cog(3, 16, 16));

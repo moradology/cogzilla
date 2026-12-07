@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(feature = "zarr")]
 #[test]
 fn parses_iso8601_and_rfc3339_timestamps_accurately() {
     let utc = parse_iso8601_timestamp("2026-01-01T00:00:00Z").unwrap();
@@ -26,6 +27,7 @@ fn parses_iso8601_and_rfc3339_timestamps_accurately() {
     assert!(parse_iso8601_timestamp("2026-01-01T00:00:00Zextra").is_err());
 }
 
+#[cfg(feature = "zarr")]
 #[test]
 fn latest_numeric_handles_ascending_descending_and_rejects_ambiguous() {
     assert_eq!(
@@ -62,6 +64,7 @@ fn latest_numeric_handles_ascending_descending_and_rejects_ambiguous() {
     );
 }
 
+#[cfg(feature = "zarr")]
 #[test]
 fn latest_string_handles_ascending_descending_tz_and_rejects_ambiguous() {
     let asc = vec![
@@ -125,10 +128,13 @@ fn latest_string_handles_ascending_descending_tz_and_rejects_ambiguous() {
 fn compiled_handle_ids_never_reuse_across_clear_caches_or_new_engine() {
     let engine = WasmEngine::default();
     let h1 = engine.compile_render_options(RenderOptions::default()).unwrap();
-    let z1 = engine.compile_zarr_options(ZarrRenderOptions::default()).unwrap();
     assert_ne!(h1, 0);
-    assert_ne!(z1, 0);
-    assert_ne!(h1, z1);
+    #[cfg(feature = "zarr")]
+    {
+        let z1 = engine.compile_zarr_options(ZarrRenderOptions::default()).unwrap();
+        assert_ne!(z1, 0);
+        assert_ne!(h1, z1);
+    }
 
     engine.clear_caches();
     let h2 = engine.compile_render_options(RenderOptions::default()).unwrap();
@@ -158,31 +164,35 @@ fn block_cache_budget_normalizes_and_configures_engine() {
     // Redundant per-worker raw COG and raw Zarr caches are disabled on WASM32;
     // decoded caches receive the full per-worker budget without static partitioning cliffs.
     assert!(!e_split.ctx.raw_block_cache.is_enabled());
-    e_split
-        .ctx
-        .zarr_caches
-        .remote_chunks
-        .put("raw/0".into(), bytes::Bytes::from_static(b"compressed"));
-    assert!(
-        e_split.ctx.zarr_caches.remote_chunks.get("raw/0").is_none(),
-        "raw Zarr chunk cache must decline retention on WASM32"
-    );
-    e_split.ctx.zarr_caches.decoded_chunks.put(
-        "dec/0".into(),
-        Arc::new(cogzilla_tiler::zarr::ValidatedChunkEntry::unvalidated(
-            vec![1u8; 1024],
-        )),
-    );
-    assert!(
-        e_split.ctx.zarr_caches.decoded_chunks.get("dec/0").is_some(),
-        "decoded Zarr chunk cache must retain entries within budget"
-    );
-    assert!(
-        e_split.cache_stats().cached_blocks >= 1,
-        "cache_stats().cached_blocks must reflect decoded Zarr chunks"
-    );
+    #[cfg(feature = "zarr")]
+    {
+        e_split
+            .ctx
+            .zarr_caches
+            .remote_chunks
+            .put("raw/0".into(), bytes::Bytes::from_static(b"compressed"));
+        assert!(
+            e_split.ctx.zarr_caches.remote_chunks.get("raw/0").is_none(),
+            "raw Zarr chunk cache must decline retention on WASM32"
+        );
+        e_split.ctx.zarr_caches.decoded_chunks.put(
+            "dec/0".into(),
+            Arc::new(cogzilla_tiler::zarr::ValidatedChunkEntry::unvalidated(
+                vec![1u8; 1024],
+            )),
+        );
+        assert!(
+            e_split.ctx.zarr_caches.decoded_chunks.get("dec/0").is_some(),
+            "decoded Zarr chunk cache must retain entries within budget"
+        );
+        assert!(
+            e_split.cache_stats().cached_blocks >= 1,
+            "cache_stats().cached_blocks must reflect decoded Zarr chunks"
+        );
+    }
 }
 
+#[cfg(feature = "zarr")]
 #[test]
 fn resolve_latest_ord_index_preserves_64bit_integer_precision_above_2_pow_53() {
     let base_i64: i64 = 1_i64 << 53;
@@ -305,6 +315,7 @@ fn set_block_cache_bytes_resizes_in_place_without_wiping_tables() {
             ..Default::default()
         })
         .expect("compile cog render options");
+    #[cfg(feature = "zarr")]
     let zarr_opts = engine
         .compile_zarr_options(crate::ZarrRenderOptions {
             variable: "temp".to_string(),
@@ -313,26 +324,30 @@ fn set_block_cache_bytes_resizes_in_place_without_wiping_tables() {
         .expect("compile zarr render options");
     engine.register_local_cog("local://keep.tif".to_string(), Bytes::from_static(b"II*\0"));
 
-    // Populate Zarr decoded chunk cache and shard index cache above the 1 MiB target.
-    let big = Arc::new(cogzilla_tiler::zarr::ValidatedChunkEntry::unvalidated(vec![
-        42u8;
-        768 * 1024
-    ]));
-    engine
-        .ctx
-        .zarr_caches
-        .decoded_chunks
-        .put(Arc::from("chunk-1"), Arc::clone(&big));
-    engine
-        .ctx
-        .zarr_caches
-        .decoded_chunks
-        .put(Arc::from("chunk-2"), Arc::clone(&big));
-    assert!(engine.ctx.zarr_caches.decoded_chunks.current_bytes() > 1024 * 1024);
+    #[cfg(feature = "zarr")]
+    {
+        // Populate Zarr decoded chunk cache and shard index cache above the 1 MiB target.
+        let big = Arc::new(cogzilla_tiler::zarr::ValidatedChunkEntry::unvalidated(vec![
+            42u8;
+            768 * 1024
+        ]));
+        engine
+            .ctx
+            .zarr_caches
+            .decoded_chunks
+            .put(Arc::from("chunk-1"), Arc::clone(&big));
+        engine
+            .ctx
+            .zarr_caches
+            .decoded_chunks
+            .put(Arc::from("chunk-2"), Arc::clone(&big));
+        assert!(engine.ctx.zarr_caches.decoded_chunks.current_bytes() > 1024 * 1024);
+    }
 
     let effective = engine.set_block_cache_bytes(1024 * 1024);
     assert_eq!(effective, 1024 * 1024);
     assert_eq!(engine.block_cache_bytes(), 1024 * 1024);
+    #[cfg(feature = "zarr")]
     assert!(
         engine.ctx.zarr_caches.decoded_chunks.current_bytes() <= 1024 * 1024,
         "decoded_chunks should shrink to new budget"
@@ -341,6 +356,7 @@ fn set_block_cache_bytes_resizes_in_place_without_wiping_tables() {
     // Both compiled handles and registered local:// source must remain intact.
     engine.with_tables(|t| {
         assert!(t.compiled_render_opts.contains_key(&cog_opts));
+        #[cfg(feature = "zarr")]
         assert!(t.compiled_zarr_opts.contains_key(&zarr_opts));
         assert!(t.local_aliases.contains_key("local://keep.tif"));
     });
@@ -388,12 +404,15 @@ fn wasm_error_maps_tiler_work_errors_to_bad_request_1759() {
     }));
     assert_eq!(busy.code, WasmError::BAD_REQUEST);
 
-    let cap = WasmError::from(ZarrError::CapExceeded {
-        kind: "chunks",
-        computed: 1000,
-        cap: 256,
-    });
-    assert_eq!(cap.code, WasmError::BAD_REQUEST);
+    #[cfg(feature = "zarr")]
+    {
+        let cap = WasmError::from(ZarrError::CapExceeded {
+            kind: "chunks",
+            computed: 1000,
+            cap: 256,
+        });
+        assert_eq!(cap.code, WasmError::BAD_REQUEST);
+    }
 }
 
 #[test]
@@ -509,23 +528,26 @@ fn compile_render_and_zarr_options_validate_upfront_and_cache_custom_colormap() 
         assert!(entry.custom_colormap.is_none());
     });
 
-    // Zarr upfront validation and pre-parsing.
-    let bad_zarr: ZarrRenderOptions =
-        serde_json::from_str(r#"{"variable":"t2m","custom_colormap":"{bad"}"#).unwrap();
-    assert_eq!(
-        engine.compile_zarr_options(bad_zarr).unwrap_err().code,
-        WasmError::BAD_REQUEST
-    );
+    #[cfg(feature = "zarr")]
+    {
+        // Zarr upfront validation and pre-parsing.
+        let bad_zarr: ZarrRenderOptions =
+            serde_json::from_str(r#"{"variable":"t2m","custom_colormap":"{bad"}"#).unwrap();
+        assert_eq!(
+            engine.compile_zarr_options(bad_zarr).unwrap_err().code,
+            WasmError::BAD_REQUEST
+        );
 
-    let good_zarr: ZarrRenderOptions = serde_json::from_str(
-        r#"{"variable":"t2m","custom_colormap":"{\"10\":[0,128,255,255]}"}"#,
-    )
-    .unwrap();
-    let zh = engine.compile_zarr_options(good_zarr).unwrap();
-    engine.with_tables(|t| {
-        let entry = t.compiled_zarr_opts.get(&zh).expect("compiled zarr handle");
-        assert!(entry.custom_colormap.is_some());
-    });
+        let good_zarr: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","custom_colormap":"{\"10\":[0,128,255,255]}"}"#,
+        )
+        .unwrap();
+        let zh = engine.compile_zarr_options(good_zarr).unwrap();
+        engine.with_tables(|t| {
+            let entry = t.compiled_zarr_opts.get(&zh).expect("compiled zarr handle");
+            assert!(entry.custom_colormap.is_some());
+        });
+    }
 }
 
 #[test]
@@ -649,20 +671,24 @@ fn compile_options_accepts_raw_json_object_and_array_custom_colormap() {
         ));
     });
 
-    let z_obj: ZarrRenderOptions = serde_json::from_str(
-        r#"{"variable":"t2m","custom_colormap":{"10":[0,128,255,255]}}"#,
-    )
-    .unwrap();
-    let zh = engine.compile_zarr_options(z_obj).unwrap();
-    engine.with_tables(|t| {
-        let entry = t.compiled_zarr_opts.get(&zh).unwrap();
-        assert!(matches!(
-            entry.custom_colormap,
-            Some(CustomColormap::Discrete { .. })
-        ));
-    });
+    #[cfg(feature = "zarr")]
+    {
+        let z_obj: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","custom_colormap":{"10":[0,128,255,255]}}"#,
+        )
+        .unwrap();
+        let zh = engine.compile_zarr_options(z_obj).unwrap();
+        engine.with_tables(|t| {
+            let entry = t.compiled_zarr_opts.get(&zh).unwrap();
+            assert!(matches!(
+                entry.custom_colormap,
+                Some(CustomColormap::Discrete { .. })
+            ));
+        });
+    }
 }
 
+#[cfg(feature = "zarr")]
 #[test]
 fn zarr_unscale_transforms_default_rescale_including_negative_scale() {
     // Positive scale + offset
@@ -693,20 +719,32 @@ fn zarr_unscale_transforms_default_rescale_including_negative_scale() {
 }
 
 fn remote_cog_fixture(size: u32, value: u8) -> Bytes {
-    use crate::export::{EncodeCogSpec, encode_cog_buffer};
-    let spec = EncodeCogSpec {
+    use cogzilla_tiler::geotiff::{
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
+        write_geotiff_with_options,
+    };
+    let spec = GeoTiffSpec {
         width: size,
         height: size,
         bands: 1,
-        dtype: "uint8".into(),
+        sample: GeoTiffSample::U8,
+        sample_format_tag: true,
+        layout: GeoTiffLayout::Chunky,
+        photometric: GeoTiffPhotometric::MinIsBlack,
+        extra_samples: &[],
+        bbox: [-20037508.34, -20037508.34, 20037508.34, 20037508.34],
         epsg: 3857,
-        bounds: Some([-20037508.34, -20037508.34, 20037508.34, 20037508.34]),
-        affine: None,
         nodata: None,
-        max_pixels: None,
-        write: Default::default(),
     };
-    encode_cog_buffer(&vec![value; (size * size) as usize], None, &spec).unwrap()
+    let options = GeoTiffWriteOptions {
+        compression: cogzilla_tiler::Compression::Deflate,
+        tile_size: Some(256),
+        overviews: true,
+        ..Default::default()
+    };
+    write_geotiff_with_options(&spec, options, |pixels| {
+        pixels.resize((size * size) as usize, value);
+    })
 }
 
 #[tokio::test]

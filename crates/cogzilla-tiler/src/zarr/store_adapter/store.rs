@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(feature = "parquet")]
 impl<S: ByteStore> crate::zarr::kerchunk_parquet::ParquetKeyValidator for ByteStoreZarrAdapter<S> {
     fn probe_key<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Option<String>> {
         let trimmed = key.trim_start_matches('/');

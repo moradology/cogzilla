@@ -24,18 +24,21 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
-use cogzilla_io::{ByteStore, Bytes, CogStore};
+use cogzilla_io::{ByteStore, Bytes};
+#[cfg(not(target_arch = "wasm32"))]
+use cogzilla_io::CogStore;
 pub use cogzilla_parquet::is_geoparquet_path;
 pub use decode::decoded_column_to_row_values_with_dt;
 use cogzilla_parquet::{BboxCols, FileMetaData, SpatialBoundEvidence};
+#[cfg(not(target_arch = "wasm32"))]
 use cogzilla_proj::mercator_to_lonlat_deg;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::coverage::SampleGrid;
 use serde_json::Value;
 
 use crate::CatalogError;
-use crate::catalog::{
-    CatalogFuture, CatalogQuery, CatalogScene, SceneCatalog, next_cache_generation,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::catalog::{CatalogFuture, CatalogQuery, CatalogScene, SceneCatalog, next_cache_generation};
 use crate::cql2::ColumnStatSummary;
 
 use decode::AssetSchema;
@@ -121,6 +124,7 @@ struct PartitionSource {
 }
 
 struct CatalogEpochState {
+    #[cfg(not(target_arch = "wasm32"))]
     generation: u64,
     opened_partitions: Vec<tokio::sync::OnceCell<Arc<OpenedPartition>>>,
     query_cache: Mutex<BoundedQueryCache>,
@@ -129,6 +133,7 @@ struct CatalogEpochState {
 impl CatalogEpochState {
     fn new(partition_count: usize) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
             generation: next_cache_generation(),
             opened_partitions: (0..partition_count)
                 .map(|_| tokio::sync::OnceCell::new())
@@ -139,6 +144,7 @@ impl CatalogEpochState {
 
     fn with_single_opened(opened: Arc<OpenedPartition>) -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
             generation: next_cache_generation(),
             opened_partitions: vec![tokio::sync::OnceCell::new_with(Some(opened))],
             query_cache: Mutex::new(BoundedQueryCache::new()),
@@ -147,12 +153,14 @@ impl CatalogEpochState {
 }
 
 #[derive(Clone)]
+#[cfg(not(target_arch = "wasm32"))]
 struct CurrentCatalogMetadata {
     bounds_wgs84: Option<[f64; 4]>,
     total_rows: usize,
     known_assets: Vec<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CurrentCatalogMetadata {
     fn from_opened(part: &OpenedPartition) -> Self {
         let known_assets = match &part.asset_schema {
@@ -170,10 +178,14 @@ impl CurrentCatalogMetadata {
 struct CatalogState {
     current_epoch: Arc<CatalogEpochState>,
     /// Single-file metadata retained across epoch rotations until the current epoch reopens.
+    #[cfg(not(target_arch = "wasm32"))]
     last_known_metadata: Option<CurrentCatalogMetadata>,
 }
 
-pub struct GeoparquetCatalog<S: ByteStore = CogStore> {
+pub struct GeoparquetCatalog<
+    #[cfg(not(target_arch = "wasm32"))] S: ByteStore = CogStore,
+    #[cfg(target_arch = "wasm32")] S: ByteStore,
+> {
     io: Arc<S>,
     uri: String,
     is_remote: bool,
@@ -190,6 +202,7 @@ impl<S: ByteStore> std::fmt::Debug for GeoparquetCatalog<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GeoparquetCatalog")
             .field("uri", &self.uri)
+            .field("kind", &self.kind)
             .field("is_remote", &self.is_remote)
             .field("partition_count", &self.partitions.len())
             .field("bounds_wgs84", &self.bounds_wgs84)
@@ -229,6 +242,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 properties_bounds: HashMap::new(),
                 num_rows: total_rows.map(|n| n as u64),
             };
+            #[cfg(not(target_arch = "wasm32"))]
             let last_known = CurrentCatalogMetadata::from_opened(&opened);
             return Ok(Arc::new(Self {
                 io,
@@ -242,6 +256,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 opts,
                 state: RwLock::new(CatalogState {
                     current_epoch: Arc::new(CatalogEpochState::with_single_opened(opened)),
+                    #[cfg(not(target_arch = "wasm32"))]
                     last_known_metadata: Some(last_known),
                 }),
             }));
@@ -294,6 +309,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 opts,
                 state: RwLock::new(CatalogState {
                     current_epoch: Arc::new(CatalogEpochState::new(partition_count)),
+                    #[cfg(not(target_arch = "wasm32"))]
                     last_known_metadata: None,
                 }),
             }));
@@ -335,6 +351,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
             opts,
             state: RwLock::new(CatalogState {
                 current_epoch: Arc::new(CatalogEpochState::new(partition_count)),
+                #[cfg(not(target_arch = "wasm32"))]
                 last_known_metadata: None,
             }),
         }))
@@ -400,6 +417,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 let part = &self.partitions[part_idx];
                 check_child_uri_allowed(self.is_remote, &part.uri)?;
                 let opened = open_parquet_partition(self.io.as_ref(), &part.uri).await?;
+                #[cfg(not(target_arch = "wasm32"))]
                 if self.kind == CatalogSourceKind::SingleFile && part_idx == 0 {
                     let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
                     if Arc::ptr_eq(&state.current_epoch, epoch) {
@@ -413,6 +431,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         Ok(Arc::clone(opened))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn current_metadata(&self) -> CurrentCatalogMetadata {
         if self.kind == CatalogSourceKind::SingleFile {
             let state = self.state.read().unwrap_or_else(|e| e.into_inner());
@@ -428,6 +447,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl<S: ByteStore> SceneCatalog for GeoparquetCatalog<S> {
     fn query_bbox_3857(&self, _min_x: f64, _min_y: f64, _max_x: f64, _max_y: f64) -> Vec<String> {
         Vec::new()

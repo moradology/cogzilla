@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use cogzilla_kernel::ExprProgram;
+#[cfg(any(test, feature = "zonal"))]
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 #[cfg(test)]
@@ -13,15 +14,17 @@ use futures_util::future::try_join_all;
 use crate::block_store::CogBlockStore;
 use crate::buffer::RasterBuffer;
 use crate::cog::TilerContext;
-use crate::cog_reader::{
-    CogReader, raster_buffer_to_statistics,
-};
+use crate::cog_reader::CogReader;
+#[cfg(feature = "zonal")]
+use crate::cog_reader::raster_buffer_to_statistics;
 use crate::error::TilerError;
 use crate::multi_cog::MultiCogReader;
 use crate::plan::{
-    BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
+    BandSelection, DatasetInfo, EncodedOutput, PointOpts,
     PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle,
 };
+#[cfg(feature = "zonal")]
+use crate::plan::{DatasetStatistics, DatasetStatsOpts};
 use crate::reader::{DatasetReader, render_via_read};
 use crate::stac::assets::{
     ResolvedAssets, StacRasterAsset, finalize_multi_epoch_expr, multi_epoch_slot_epochs,
@@ -35,7 +38,9 @@ use crate::stac::multi_asset::read_mixed_raster_geobox;
 use crate::stac::server_helpers::expression_parts;
 use cogzilla_io::ByteStore;
 #[cfg(feature = "zarr")]
-use crate::zarr::{compute_zarr_asset_stats_typed, query_zarr_point_value};
+use crate::zarr::query_zarr_point_value;
+#[cfg(all(feature = "zarr", feature = "zonal"))]
+use crate::zarr::compute_zarr_asset_stats_typed;
 
 fn asset_dataset_info<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &Arc<TilerContext<S>>,
@@ -663,6 +668,7 @@ impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
         }
     }
 
+    #[cfg(feature = "zonal")]
     fn statistics(
         &self,
         opts: &DatasetStatsOpts,
@@ -922,6 +928,7 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
         }
     }
 
+    #[cfg(feature = "zonal")]
     fn statistics(
         &self,
         opts: &DatasetStatsOpts,

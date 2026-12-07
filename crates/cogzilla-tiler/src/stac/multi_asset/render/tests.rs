@@ -10,6 +10,7 @@ use cogzilla_kernel::{
 };
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::ComplexMode;
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::PolygonMask;
 
 fn make_const_cog_bytes(w: u32, h: u32, bbox: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
@@ -145,6 +146,7 @@ fn png_ihdr_info(bytes: &[u8]) -> (u32, u32, u8) {
     (w, h, color_type)
 }
 
+#[cfg(feature = "zonal")]
 fn rect_poly_mask(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> PolygonMask {
     let gj = serde_json::json!({
         "type": "Polygon",
@@ -223,6 +225,7 @@ async fn render_multi_asset_bbox_with_ortho_band_selection_formats_and_errors() 
     assert!(matches!(err, TilerError::BadRequest(_)), "expected BadRequest, got {err:?}");
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn render_mixed_raster_dimension_clamping_poly_budget_and_validation_errors() {
     let bounds = [0.0, 0.0, 4.0, 4.0];
@@ -751,6 +754,7 @@ async fn render_mixed_raster_pansharpen_cog_path() {
     assert!(vals.iter().all(|v| v.is_finite() && *v > 0.0));
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn render_mixed_raster_speckle_halo_post_to_db_and_poly_mask() {
     let bounds = [0.0, 0.0, 8.0, 8.0];
@@ -832,6 +836,7 @@ async fn render_mixed_raster_speckle_halo_post_to_db_and_poly_mask() {
     assert!(pm_vals[3].is_nan(), "outside polygon must be masked to NaN");
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn render_mixed_raster_complex_and_complex_coherence_with_poly_mask() {
     let bounds = [0.0, 0.0, 8.0, 8.0];
@@ -923,6 +928,7 @@ async fn render_mixed_raster_complex_and_complex_coherence_with_poly_mask() {
     assert!(le_bytes_to_f32_vec(&raw_coh_ab, 16).iter().all(|&v| v > 0.99));
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn render_mixed_raster_expr_vm_rgb_multi_footprint_masks_and_focal_halo() {
     let store = MemoryByteStore::new();
@@ -1073,7 +1079,7 @@ async fn render_mixed_raster_expr_vm_rgb_multi_footprint_masks_and_focal_halo() 
     assert!((v_mh[16] - 99.0).abs() < 1e-4);
 }
 
-#[cfg(feature = "zarr")]
+#[cfg(all(feature = "zarr", feature = "zonal"))]
 #[tokio::test]
 async fn render_mixed_raster_zarr_dem_halo_native_preview_and_pansharpen_error() {
     let bounds = [0.0, 0.0, 8.0, 8.0];

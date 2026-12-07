@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+#[cfg(feature = "parquet")]
 use cogzilla_parquet::{ColumnOrder, ColumnStats, FileMetaData, LeafColumn, PhysicalType, RowGroupMetaData, TimeUnit};
 use serde_json::Value;
 
@@ -150,6 +151,7 @@ impl Cql2Filter {
     }
 
     /// Prune a Parquet `RowGroupMetaData` using `ColumnStats` + `ColumnOrder::TypeDefinedOrder`.
+    #[cfg(feature = "parquet")]
     pub fn prune_row_group<F>(
         &self,
         meta: &FileMetaData,
@@ -185,6 +187,7 @@ impl Cql2Filter {
 }
 
 /// Convert Parquet `ColumnStats` + `LeafColumn` + `ColumnOrder` into a typed [`ColumnStatSummary`].
+#[cfg(feature = "parquet")]
 pub fn summary_from_parquet_stats(
     leaf: &LeafColumn,
     order: ColumnOrder,
@@ -226,6 +229,7 @@ pub fn summary_from_parquet_stats(
 }
 
 #[inline]
+#[cfg(feature = "parquet")]
 pub fn scale_ts_to_ns(v: i64, unit: TimeUnit) -> i128 {
     match unit {
         TimeUnit::Millis => (v as i128) * 1_000_000,

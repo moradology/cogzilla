@@ -514,6 +514,7 @@ mod async_tests {
         assert!((phase.values[0].unwrap() - 4.0f64.atan2(3.0)).abs() < 1e-4);
     }
 
+    #[cfg(feature = "zonal")]
     #[tokio::test]
     async fn query_zarr_point_bands_and_whole_stats_with_expressions_and_f64() {
         let mem = MemoryByteStore::new();
@@ -661,6 +662,7 @@ mod async_tests {
         insert_fixture(mem, base, b);
     }
 
+    #[cfg(feature = "zonal")]
     #[tokio::test]
     async fn temporal_f64_whole_and_polygon_stats_preserve_precision_and_large_values() {
         use crate::zarr::selection::TemporalPlan;

@@ -1070,22 +1070,37 @@ impl CrsModel {
     /// use [`Self::transform_point`] for a checked `Option<(f64, f64)>` interface.
     #[inline(always)]
     pub fn from_3857(&self, mx: f64, my: f64) -> (f64, f64) {
-        match_crs_rad!(self, p => {
-            let (lon, lat) = mercator_to_lonlat_rad(mx, my);
-            p.forward(lon, lat)
-        }, {
+        match self {
             Self::Epsg3857 => (mx, my),
             Self::WorldMercator => {
                 let (lon, lat) = mercator_to_lonlat_deg(mx, my);
                 world_mercator_forward(lon, lat)
             }
             Self::Geographic => mercator_to_lonlat_deg(mx, my),
+            _ => self.project_3857(mx, my),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn project_3857(&self, mx: f64, my: f64) -> (f64, f64) {
+        match_crs_rad!(self, p => {
+            let (lon, lat) = mercator_to_lonlat_rad(mx, my);
+            p.forward(lon, lat)
+        }, {
+            Self::Epsg3857 | Self::WorldMercator | Self::Geographic => unreachable!("handled by from_3857"),
             Self::DatumShifted { inner, helmert } => {
                 let (lon, lat) = mercator_to_lonlat_deg(mx, my);
                 let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon, lat);
                 inner.from_lonlat_deg(dlon, dlat)
             }
         })
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    pub(crate) fn project_from_3857_outlined(&self, mx: f64, my: f64) -> (f64, f64) {
+        self.from_3857(mx, my)
     }
 
     /// Estimate the target pixel resolution `(rx, ry)` in source CRS units at the center of an XYZ tile,
@@ -1099,9 +1114,9 @@ impl CrsModel {
         let probe = |fx: f64, fy: f64| -> (f64, f64) {
             let cx = min_x + fx * (max_x - min_x);
             let cy = min_y + fy * (max_y - min_y);
-            let (x0, y0) = self.from_3857(cx, cy);
-            let (xx, yx) = self.from_3857(cx + dx, cy);
-            let (xy, yy) = self.from_3857(cx, cy - dy);
+            let (x0, y0) = self.project_from_3857_outlined(cx, cy);
+            let (xx, yx) = self.project_from_3857_outlined(cx + dx, cy);
+            let (xy, yy) = self.project_from_3857_outlined(cx, cy - dy);
             let rx = ((xx - x0).powi(2) + (yx - y0).powi(2)).sqrt();
             let ry = ((xy - x0).powi(2) + (yy - y0).powi(2)).sqrt();
             (rx, ry)
@@ -1130,10 +1145,19 @@ impl CrsModel {
     /// `Option<(f64, f64)>` interface with unclamped Web Mercator projection over `(-90°, +90°)`.
     #[inline(always)]
     pub fn from_lonlat_deg(&self, lon_deg: f64, lat_deg: f64) -> (f64, f64) {
-        match_crs_rad!(self, p => p.forward(lon_deg.to_radians(), lat_deg.to_radians()), {
+        match self {
             Self::Epsg3857 => lonlat_deg_to_mercator(lon_deg, lat_deg),
             Self::WorldMercator => world_mercator_forward(lon_deg, lat_deg),
             Self::Geographic => (lon_deg, lat_deg),
+            _ => self.project_lonlat_deg(lon_deg, lat_deg),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    fn project_lonlat_deg(&self, lon_deg: f64, lat_deg: f64) -> (f64, f64) {
+        match_crs_rad!(self, p => p.forward(lon_deg.to_radians(), lat_deg.to_radians()), {
+            Self::Epsg3857 | Self::WorldMercator | Self::Geographic => unreachable!("handled by from_lonlat_deg"),
             Self::DatumShifted { inner, helmert } => {
                 let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon_deg, lat_deg);
                 inner.from_lonlat_deg(dlon, dlat)
@@ -1551,7 +1575,8 @@ impl CrsModel {
     }
 
     /// Affine-only fast path for [`Self::wgs84_bounds`] (edge samples + pole check).
-    #[inline(always)]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn wgs84_bounds_affine(&self, pixel_to_crs: &Affine2D, width: u32, height: u32) -> [f64; 4] {
         let w = width as f64;
         let h = height as f64;

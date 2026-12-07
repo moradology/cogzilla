@@ -3,9 +3,11 @@
 use std::borrow::Cow;
 
 use bytes::Bytes;
+#[cfg(not(target_arch = "wasm32"))]
+use cogzilla_tiff::geotiff::{encode_geotiff_f32_with_options, write_geotiff_typed_f32_chw_with_options};
 use cogzilla_tiff::geotiff::{
-    GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_from_npy_with_options,
-    encode_geotiff_rgba_with_options, write_geotiff_typed_f32_chw_with_options,
+    GeoTiffWriteOptions, encode_geotiff_from_npy_with_options,
+    encode_geotiff_rgba_with_options,
     write_geotiff_typed_f64_with_nodata_and_options,
 };
 use cogzilla_kernel::{
@@ -252,12 +254,14 @@ pub fn configure_band_source<'a>(
 /// Whether a Zarr variable requires `f64` sampling to preserve precision (wide dtype or unscaled
 /// non-complex CF scale/offset).
 #[inline]
+#[cfg(feature = "zonal")]
 pub(crate) fn zarr_meta_needs_f64(meta: &cogzilla_zarr::ArrayMeta, unscale: bool) -> bool {
     meta.dtype.needs_f64()
         || (unscale && !meta.dtype.is_complex() && meta.scale_offset_f64().is_some())
 }
 
 /// Sample a `[c0..c0+w, r0..r0+h]` pixel window from `src` in row-major `f32` order.
+#[cfg(feature = "zonal")]
 pub(crate) fn sample_window_f32(
     src: &BandSource<'_>,
     c0: usize,
@@ -275,6 +279,7 @@ pub(crate) fn sample_window_f32(
 }
 
 /// Sample a `[c0..c0+w, r0..r0+h]` pixel window from `src` in row-major `f64` order.
+#[cfg(feature = "zonal")]
 pub(crate) fn sample_window_f64(
     src: &BandSource<'_>,
     c0: usize,

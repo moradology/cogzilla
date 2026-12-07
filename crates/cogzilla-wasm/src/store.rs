@@ -6,7 +6,10 @@
 //! - On native host targets (unit/parity tests): wraps [`cogzilla_tiler::MemoryByteStore`] with the
 //!   same `local://` overlay and telemetry surface.
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
+#[cfg(feature = "zarr")]
+use rustc_hash::FxHashSet;
+#[cfg(feature = "zarr")]
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Weak};
@@ -52,11 +55,14 @@ fn slice_local_suffix(local: &Bytes, suffix_len: u64) -> RangeResponse {
     }
 }
 
+#[cfg(feature = "zarr")]
 const MAX_RELOAD_PREFIXES: usize = 64;
+#[cfg(feature = "zarr")]
 const MAX_REVALIDATED_KEYS_PER_PREFIX: usize = 4096;
 
 /// Normalize a store base URL into a path-boundary-safe prefix so `.../a.zarr` matches
 /// `.../a.zarr/...` (and `.../a.zarr?...`) and never matches `.../a.zarr2/...`.
+#[cfg(feature = "zarr")]
 fn normalize_reload_prefix(base_url: &str) -> Option<String> {
     let without_frag = base_url.split('#').next().unwrap_or(base_url);
     let without_query = without_frag.split('?').next().unwrap_or(without_frag);
@@ -67,6 +73,7 @@ fn normalize_reload_prefix(base_url: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+#[cfg(feature = "zarr")]
 fn uri_matches_prefix(uri: &str, normalized_prefix: &str) -> bool {
     let Some(rest) = uri.strip_prefix(normalized_prefix) else {
         return false;
@@ -75,12 +82,14 @@ fn uri_matches_prefix(uri: &str, normalized_prefix: &str) -> bool {
 }
 
 #[derive(Default)]
+#[cfg(feature = "zarr")]
 struct PrefixReloadEntry {
     revision: u64,
     revalidated: FxHashSet<String>,
     order: VecDeque<String>,
 }
 
+#[cfg(feature = "zarr")]
 impl PrefixReloadEntry {
     fn new(revision: u64) -> Self {
         Self {
@@ -106,6 +115,7 @@ impl PrefixReloadEntry {
 }
 
 #[derive(Clone, Debug)]
+#[cfg(feature = "zarr")]
 struct ReloadTicket {
     matched: Vec<(String, u64)>,
 }
@@ -117,11 +127,13 @@ struct ReloadTicket {
 /// `SharedFetchPool` and browser HTTP caches via `cache: "reload"`. Once a URL succeeds, it is
 /// recorded for that prefix revision so subsequent fetches return to normal cached mode (#1888).
 #[derive(Default)]
+#[cfg(feature = "zarr")]
 struct PrefixReloadState {
     next_revision: u64,
     prefixes: FxHashMap<String, PrefixReloadEntry>,
 }
 
+#[cfg(feature = "zarr")]
 impl PrefixReloadState {
     fn mark_prefix(&mut self, base_url: &str) {
         let Some(prefix) = normalize_reload_prefix(base_url) else {
@@ -230,11 +242,13 @@ enum ReloadPolicy {
     Normal,
     AlwaysReload,
     ReloadEvictedCog,
+    #[cfg(feature = "zarr")]
     IgnorePrefixReload,
 }
 
 enum ReloadTrigger {
     Always,
+    #[cfg(feature = "zarr")]
     PrefixOnce(ReloadTicket),
 }
 
@@ -283,6 +297,7 @@ pub struct WasmByteStore {
     local: SharedCell<FxHashMap<String, Bytes>>,
     telemetry: SharedCell<StoreTelemetrySnapshot>,
     reload_policy: ReloadPolicy,
+    #[cfg(feature = "zarr")]
     reload_prefixes: SharedCell<PrefixReloadState>,
 }
 
@@ -304,6 +319,7 @@ impl WasmByteStore {
 
     /// Return a shallow clone that ignores per-prefix `latest` reload-once marks so static
     /// selectors never issue `cache: "reload"` fetches.
+    #[cfg(feature = "zarr")]
     pub fn without_prefix_reload(&self) -> Self {
         let mut cloned = self.clone();
         cloned.reload_policy = ReloadPolicy::IgnorePrefixReload;
@@ -312,22 +328,30 @@ impl WasmByteStore {
 
     /// Mark a store base URL prefix so the next fetch of each URL under that prefix
     /// sends `cache: "reload"` once before returning to normal cached fetches.
+    #[cfg(feature = "zarr")]
     pub fn mark_prefix_needs_reload(&self, base_url: &str) {
         self.reload_prefixes.write(|p| p.mark_prefix(base_url));
         self.backend.on_mark_prefix_reload(base_url);
     }
 
     /// Clear all active per-prefix reload-once state.
+    #[cfg(feature = "zarr")]
     pub fn clear_reload_prefixes(&self) {
         self.reload_prefixes.write(PrefixReloadState::clear);
     }
 
     fn reload_trigger(&self, uri: &str, reval_key: &str) -> Option<ReloadTrigger> {
+        #[cfg(not(feature = "zarr"))]
+        let _ = (uri, reval_key);
         match self.reload_policy {
+            #[cfg(not(feature = "zarr"))]
+            ReloadPolicy::Normal => None,
             ReloadPolicy::AlwaysReload | ReloadPolicy::ReloadEvictedCog => {
                 Some(ReloadTrigger::Always)
             }
+            #[cfg(feature = "zarr")]
             ReloadPolicy::IgnorePrefixReload => None,
+            #[cfg(feature = "zarr")]
             ReloadPolicy::Normal => self
                 .reload_prefixes
                 .read(|p| p.check_needs_reload(uri, reval_key))
@@ -335,6 +359,7 @@ impl WasmByteStore {
         }
     }
 
+    #[cfg(feature = "zarr")]
     fn mark_revalidated(&self, reval_key: &str, ticket: &ReloadTicket) {
         self.reload_prefixes
             .write(|p| p.mark_revalidated(reval_key, ticket));
@@ -415,5 +440,5 @@ mod imp;
 #[path = "store/backend_native.rs"]
 mod imp;
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, feature = "zarr", not(target_arch = "wasm32")))]
 mod tests;

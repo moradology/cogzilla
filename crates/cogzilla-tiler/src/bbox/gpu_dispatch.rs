@@ -9,8 +9,10 @@ use cogzilla_kernel::{
 };
 
 use crate::plan::RenderStyle;
+#[cfg(feature = "zonal")]
+use crate::gpu::ReducedBandStats;
 use crate::gpu::{
-    BboxCoordSource, DecodeMask, GpuBackend, ReducedBandStats, GpuBboxBands, GpuBboxOutput,
+    BboxCoordSource, DecodeMask, GpuBackend, GpuBboxBands, GpuBboxOutput,
     GpuBboxResult, MultiBandCacheKey, PreparedGpuBboxJob, SlabCacheKey,
 };
 
@@ -332,6 +334,7 @@ impl<'a> GpuBboxDispatcher<'a> {
         }
     }
 
+    #[cfg(feature = "zonal")]
     pub(super) fn try_stats(
         &self,
         bands: &RenderStyle,

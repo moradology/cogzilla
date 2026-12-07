@@ -23,6 +23,9 @@ use cogzilla_zarr::kerchunk::resolve_target_uri;
 use cogzilla_zarr::virtual_store::{ChunkLocation, ChunkTarget, VirtualChunkResolver};
 use cogzilla_zarr::{ChunkKeyEncoding, ZarrError};
 
+use super::cache::ParquetRefsRevalidator;
+pub use super::store_open::is_kerchunk_parquet_store;
+
 pub const DEFAULT_PARQUET_RECORD_SIZE: u64 = 100_000;
 const MAX_CACHED_FOOTERS: usize = 256;
 const MAX_CACHED_ROW_GROUPS: usize = 32;
@@ -34,12 +37,6 @@ const MAX_CACHED_ROW_GROUPS: usize = 32;
 /// tuple), or `None` when the partition does not exist or cannot be validated.
 pub trait ParquetKeyValidator: MaybeSend + MaybeSync {
     fn probe_key<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Option<String>>;
-}
-
-/// Internal revalidation hook stored alongside a cached [`ParquetRefStore`] in `ZarrHierarchyCache`.
-pub(crate) trait ParquetRefsRevalidator: MaybeSend + MaybeSync {
-    fn revalidate_refs<'a>(&'a self) -> BoxFuture<'a, bool>;
-    fn refs_generation(&self) -> u64;
 }
 
 #[derive(Debug, Clone)]
@@ -768,24 +765,6 @@ impl<S: ZarrStore> ParquetRefsRevalidator for ParquetRefStore<S> {
     fn refs_generation(&self) -> u64 {
         ParquetRefStore::refs_generation(self)
     }
-}
-
-/// Returns `true` when `.zmetadata` (either `"record_size"` key or `.parq`/`.parquet` store path)
-/// represents a Kerchunk Parquet store rather than a plain object-per-chunk Zarr v2 store.
-pub fn is_kerchunk_parquet_store(store_uri: &str, zmetadata_bytes: &[u8]) -> bool {
-    let base = store_uri
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(store_uri)
-        .trim_end_matches('/')
-        .to_ascii_lowercase();
-    if base.ends_with(".parq") || base.ends_with(".parquet") {
-        return true;
-    }
-    if let Ok(val) = serde_json::from_slice::<Value>(zmetadata_bytes) {
-        return val.get("record_size").is_some();
-    }
-    false
 }
 
 fn parse_chunk_coords(rel: &str, enc: &ChunkKeyEncoding, rank: usize) -> Option<Vec<u64>> {

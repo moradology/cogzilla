@@ -2,24 +2,32 @@
 //! vector contour extraction, and whole-array statistics helpers.
 
 use bytes::Bytes;
+#[cfg(any(test, feature = "zonal"))]
+use cogzilla_kernel::ResampleMode;
 use cogzilla_kernel::{
-    ColormapName, OutputFormat, ResampleMode, SingleBandStyle, render_complex_tile,
+    ColormapName, OutputFormat, SingleBandStyle, render_complex_tile,
     render_single_band,
 };
 use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
 use cogzilla_raster::ComplexMode;
 use cogzilla_zarr::{ZarrCaps, ZarrError, ZarrGeo, ZarrStore};
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::histogram::HistDtype;
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::{StatsOptions, compute_f64_band_stats};
+#[cfg(any(test, feature = "zonal"))]
 use serde_json::Value;
 
+#[cfg(feature = "zonal")]
 use crate::band_stats::{compute_f32_band_stats_with_gpu, gpu_band_stats_to_json};
+#[cfg(feature = "zonal")]
 use crate::gpu::{BboxCoordSource, GpuBboxBands, GpuBboxOutput, GpuBboxResult};
 use crate::plan::{PointResult, RenderPath};
 use crate::point_batch::ZarrPointProjection;
 use crate::vector::DEFAULT_CONTOUR_MAX_SIZE;
 use crate::zarr::ctx::{ZarrExecCtx, ZarrVarCtx};
 use crate::zarr::grid_plan::build_zarr_tile_plan;
+#[cfg(feature = "zonal")]
 use crate::zarr::render_encode::{sample_window_f32, sample_window_f64, zarr_meta_needs_f64};
 use crate::zarr::render::{
     ZarrBandSelection, ZarrCoordsTarget, ZarrRenderOpts, ZarrRenderSpec, configure_band_source,
@@ -467,6 +475,7 @@ pub fn compute_contour_grid_dims(
     Ok(dims)
 }
 
+#[cfg(feature = "zonal")]
 pub(crate) async fn compute_zarr_whole_stats_bands_with_ctx<Z: ZarrStore>(
     ctx: ZarrExecCtx<'_, Z>,
     unscale: bool,
