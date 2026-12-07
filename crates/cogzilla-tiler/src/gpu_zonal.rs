@@ -254,9 +254,6 @@ pub fn try_gpu_weighted_polygon_exprs(
         return None;
     }
 
-    if !exprs.iter().all(|(_, prog)| GpuBackend::supports_expr(prog)) {
-        return None;
-    }
     let band_ids: Vec<u16> = band_bufs.iter().map(|(k, _)| *k).collect();
     let weights = prepare_gpu_zonal_weights(cov, win_h, area_model, opts)?;
     let raw_slices: Vec<&[f32]> = band_bufs.iter().map(|(_, b)| b.as_slice()).collect();

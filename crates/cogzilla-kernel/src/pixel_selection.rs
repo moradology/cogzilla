@@ -121,6 +121,24 @@ impl Selection {
         matches!(self, Self::LastBandLow | Self::LastBandHigh)
     }
 
+    /// Whether the GPU mosaic path can composite this method (mirrors the GPU wire mapping).
+    /// Last-band and quality-score methods are CPU-only.
+    pub const fn gpu_capable(self) -> bool {
+        match self {
+            Self::First
+            | Self::Highest
+            | Self::Lowest
+            | Self::Mean
+            | Self::Median
+            | Self::Stdev
+            | Self::Count
+            | Self::Percentile(_)
+            | Self::Iqr
+            | Self::Medoid => true,
+            Self::LastBandLow | Self::LastBandHigh | Self::QualityHigh | Self::QualityLow => false,
+        }
+    }
+
     /// Whether the method requires an explicit quality score formula (`quality_expr`).
     pub const fn requires_quality_expr(self) -> bool {
         matches!(self, Self::QualityHigh | Self::QualityLow)
@@ -868,10 +886,7 @@ impl<T: Sample> Fold<T> {
     /// (`First`, `Highest`, `Lowest`, `Mean`, `Stdev`, `Count`) fold in O(1) per-pixel state on
     /// CPU without allocating a scene stack, so they return `None`.
     pub fn held_scenes_for_gpu(&self) -> Option<(usize, &[Vec<T>])> {
-        if !matches!(
-            self.method,
-            Selection::LastBandLow | Selection::LastBandHigh | Selection::QualityHigh | Selection::QualityLow
-        )
+        if self.method.gpu_capable()
             && (!self.integer || !self.method.truncates_integers())
             && self.scenes >= 3
             && let State::All(ref scenes) = self.state

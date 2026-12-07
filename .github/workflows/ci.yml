@@ -61,6 +61,7 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
             wasm:
+              - 'crates/cogzilla-rt/**'
               - 'crates/cogzilla-wasm/**'
               - 'examples/wasm-demo/**'
               - 'benches/wasm/**'
@@ -416,6 +417,7 @@ jobs:
         run: |
           cargo check --locked \
             -p cogzilla-lz4 \
+            -p cogzilla-rt \
             -p cogzilla-raster \
             -p cogzilla-codec \
             -p cogzilla-proj \

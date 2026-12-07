@@ -137,7 +137,7 @@
     "callback_generic_params": 18,
     "pub_fields_on_handles": 27,
     "root_export_name_collisions": 0,
-    "json_value_in_tiler_sigs": 51
+    "json_value_in_tiler_sigs": 137
   },
   "tiler_deps_refs_by_crate": {
     "catalog": 44,

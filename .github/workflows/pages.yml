@@ -4,6 +4,7 @@ on:
   push:
     branches: ["main"]
     paths:
+      - "crates/cogzilla-rt/**"
       - "crates/cogzilla-raster/**"
       - "crates/cogzilla-tiff/**"
       - "crates/cogzilla-codec/**"

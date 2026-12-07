@@ -136,18 +136,28 @@ impl GpuBackend {
         // Compile each program and remap its band slots onto the shared `raw_bands` order.
         let mut compiled: Vec<(Vec<GpuInstr>, u32)> = Vec::with_capacity(progs.len());
         for prog in progs {
-            let mut instrs = Self::compile_expr_to_gpu(prog).ok()?;
+            let Ok(mut instrs) = Self::compile_expr_to_gpu(prog) else {
+                self.record_fallback(GpuFallbackReason::Unsupported);
+                return None;
+            };
             let mut band_mask = 0u32;
             let mut slot_remap: Vec<u32> = Vec::with_capacity(prog.used_bands.len());
             for &b1 in &prog.used_bands {
-                let shared_idx = band_ids.iter().position(|k| *k == b1)?;
+                let Some(shared_idx) = band_ids.iter().position(|k| *k == b1) else {
+                    self.record_fallback(GpuFallbackReason::Unsupported);
+                    return None;
+                };
                 slot_remap.push(shared_idx as u32);
                 band_mask |= 1u32 << (shared_idx as u32);
             }
             for ins in &mut instrs {
                 if ins.opcode == 1 {
                     let local = ins.imm_u32 as usize;
-                    ins.imm_u32 = *slot_remap.get(local)?;
+                    let Some(&mapped) = slot_remap.get(local) else {
+                        self.record_fallback(GpuFallbackReason::Unsupported);
+                        return None;
+                    };
+                    ins.imm_u32 = mapped;
                 }
             }
             compiled.push((instrs, band_mask));

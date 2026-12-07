@@ -501,3 +501,21 @@ fn json_to_band_stats_preserves_fractional_and_integer_histograms() {
         other => panic!("expected NumericInt histogram, got {other:?}"),
     }
 }
+
+#[test]
+fn json_to_band_stats_rejects_invalid_histogram_counts_and_edges() {
+    for histogram in [
+        serde_json::json!([[1, null], [0.0, 1.0, 2.0]]),
+        serde_json::json!([[1, -2], [0.0, 1.0, 2.0]]),
+        serde_json::json!([[1, "x"], [0.0, 1.0, 2.0]]),
+        serde_json::json!([[1, 2], [0.0, null, 2.0]]),
+        serde_json::json!([[1, 2], [0.0, 1.0]]),
+    ] {
+        let stats = json_to_band_stats(&serde_json::json!({ "histogram": histogram }));
+        assert!(
+            matches!(stats.histogram, cogzilla_zonal::BandHistogram::Error(_)),
+            "expected Error for {histogram}, got {:?}",
+            stats.histogram
+        );
+    }
+}

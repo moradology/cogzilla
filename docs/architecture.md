@@ -13,7 +13,7 @@ The cost is scope. If your data is in an unsupported format or projection outsid
 3. **Projecting (`cogzilla-proj`, `cogzilla-tms`).** Closed-form `f64` math covering 3,280+ projected EPSG codes and 270+ geographic codes generated from PROJ's database and checked against PROJ to a millimetre, plus GCP polynomial fitting and RPC00B sensor-model orthorectification (with optional live DEM sampling). Unsupported projections or datums are refused with `400` rather than drawn out of place (see [api.md](api.md#coordinate-systems)). `cogzilla-tms` provides all 13 OGC TileMatrixSets, `GeoBox`, and UTM grid math.
 4. **Rendering & analytics (`cogzilla-tiler`, `cogzilla-kernel`, `cogzilla-tiff`, `cogzilla-gpu`, `cogzilla-zonal`).** Rendering happens in **`cogzilla-tiler`**, not in the HTTP layer. `cogzilla-tiler` plans overviews, coordinates block/chunk fetches through `DatasetReader`, dispatches heavy workloads to `cogzilla-gpu` (`wgpu` Metal/Vulkan via `GpuCoalescer`) or CPU SIMD kernels in `cogzilla-kernel` (all 15 GDAL resampling methods, 35 algorithms, band-math bytecode VM, 211 `rio-tiler` colormaps, `vector` contour/isoband/polygonize/MVT extraction, and PNG/JPEG/WebP/`.npy`/raw float encoders), writes GeoTIFF outputs via `cogzilla-tiff`, and runs exact analytical scanline zonal statistics via `cogzilla-zonal`. Every frontend (`cogzilla-api` powering `cogzilla-server` and `cogzilla-lambda`, plus `cogzilla-wasm`, `cogzilla-ml`, and `cogzilla-py`) is a thin adapter over `cogzilla-tiler`.
 
-## Workspace layering (22 crates + `cogmark`)
+## Workspace layering (23 crates + `cogmark`)
 
 The workspace is organized into six layers with strictly downward dependencies:
 
@@ -25,7 +25,7 @@ flowchart TD
     L3["Layer 3: Storage, Catalogs & Zonal<br/>cogzilla-io · cogzilla-catalog · cogzilla-pgstac · cogzilla-zonal"]
     L2["Layer 2: Compute & Zarr (IO-free)<br/>cogzilla-kernel · cogzilla-gpu · cogzilla-zarr"]
     L1["Layer 1: Formats, Codecs & Projections (IO-free)<br/>cogzilla-codec · cogzilla-tiff · cogzilla-proj · cogzilla-tms · cogzilla-parquet · cogzilla-pmtiles"]
-    L0["Layer 0: Foundation Vocabulary & Primitives (zero deps)<br/>cogzilla-raster · cogzilla-lz4"]
+    L0["Layer 0: Foundation Vocabulary & Primitives (zero deps)<br/>cogzilla-rt · cogzilla-raster · cogzilla-lz4"]
 
     L5B --> L5A
     L5A --> L4

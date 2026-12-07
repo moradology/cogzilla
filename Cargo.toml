@@ -41,6 +41,7 @@ repository = "https://github.com/moradology/cogzilla"
 allowlist = [
     # Layer 1: leaf crates (no internal dependencies)
     "cogzilla-lz4",
+    "cogzilla-rt",
     "cogzilla-raster",
     # Layer 2
     "cogzilla-codec",

@@ -70,26 +70,32 @@ CFG_TEST_MOD_RE = re.compile(
 )
 COGSTORE_WORD_RE = re.compile(r"\bCogStore\b")
 TILER_DEPS_REF_RE = re.compile(r"\bcogzilla_tiler::deps::([a-z0-9_]+)\b")
-CALLBACK_STRUCT_RE = re.compile(r"(?m)\bpub\s+struct\s+([A-Za-z0-9_]*Callbacks)\s*<([^>]+)>")
+TILER_DEPS_GROUP_RE = re.compile(r"\bcogzilla_tiler::deps::\{([^}]*)\}")
+CALLBACK_STRUCT_RE = re.compile(r"(?m)\bpub\s+struct\s+([A-Za-z0-9_]*Callbacks)\s*<")
 JSON_VALUE_RE = re.compile(r"\b(?:serde_json::Value|JsonValue)\b")
+JSON_VALUE_IMPORT_RE = re.compile(
+    r"\buse\s+serde_json::(?:Value\b(?!\s+as\b)|\{[^}]*\bValue\b(?!\s+as\b)[^}]*\})"
+)
+BARE_JSON_VALUE_RE = re.compile(r"(?<![:\w])Value\b")
 HANDLE_STRUCTS = (
     ("CogStore", "cogzilla-io"),
     ("TilerContext", "cogzilla-tiler"),
     ("RasterBuffer", "cogzilla-tiler"),
 )
+# Symbols legitimately re-exported by a mid-layer crate (`cogzilla_io`) from `cogzilla_rt`
+# and then re-exported at `cogzilla_tiler` root (same underlying type, not a collision).
+TRANSITIVE_RT_REEXPORTS = frozenset({"ErrorKind", "MaybeSend"})
 # Symbols legitimately re-exported by a mid-layer crate from `cogzilla_raster` and
 # then re-exported at `cogzilla_tiler` root (same underlying type, not a collision).
 TRANSITIVE_RASTER_REEXPORTS = frozenset({
     "Affine2D",
     "Crs",
     "DemAlgorithm",
-    "ErrorKind",
     "LonSpan",
     "PansharpenParams",
     "RpcCoeffs",
     "TileCoord",
     "WEB_MERCATOR_MAX_LAT",
-    "WorkError",
 })
 
 
@@ -447,7 +453,52 @@ def measure_tiler_deps_refs_by_crate(
                 sub = m.group(1)
                 line = cleaned.count("\n", 0, m.start()) + 1
                 by_sub.setdefault(sub, []).append(f"{rel}:{line}: deps::{sub}")
+            for m in TILER_DEPS_GROUP_RE.finditer(cleaned):
+                line = cleaned.count("\n", 0, m.start()) + 1
+                for item in _split_top_level(m.group(1)):
+                    sub_m = re.match(r"([a-z0-9_]+)\b", item.strip())
+                    if sub_m:
+                        sub = sub_m.group(1)
+                        by_sub.setdefault(sub, []).append(f"{rel}:{line}: deps::{sub}")
     return by_sub
+
+
+def _balanced_angle_body(text: str, start: int) -> str | None:
+    """Return the text after an opening `<` (at `start - 1`) up to its matching `>`.
+
+    `->` arrows (e.g. `F: Fn() -> T`) do not close the list.
+    """
+    depth = 1
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and text[i - 1] != "-":
+            depth -= 1
+            if depth == 0:
+                return text[start:i]
+        i += 1
+    return None
+
+
+def _split_top_level(body: str) -> list[str]:
+    """Split on commas that are not nested inside `<>`, `()`, `[]`, or `{}` (ignoring `->`)."""
+    parts: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    for i, ch in enumerate(body):
+        if ch in "<([{" :
+            depth += 1
+        elif ch in ")]}" or (ch == ">" and body[i - 1:i] != "-"):
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return [p for p in parts if p.strip()]
 
 
 def measure_callback_generic_params(
@@ -463,7 +514,10 @@ def measure_callback_generic_params(
         for m in CALLBACK_STRUCT_RE.finditer(cleaned):
             struct_name = m.group(1)
             line = cleaned.count("\n", 0, m.start()) + 1
-            for param in m.group(2).split(","):
+            generics = _balanced_angle_body(cleaned, m.end())
+            if generics is None:
+                continue
+            for param in _split_top_level(generics):
                 param = param.strip()
                 if param and not param.startswith("'"):
                     hits.append(f"{rel}:{line}: {struct_name}<{param}>")
@@ -508,42 +562,66 @@ def measure_pub_fields_on_handles(
     return hits
 
 
+def _flatten_use_tree(tree: str, prefix: str = "") -> list[tuple[str, str]]:
+    """Flatten a `use` tree (including nested `{a::{B, C}, D}` groups) to `(exported_name, path)`.
+
+    `self` and glob (`*`) entries and `as _` re-exports contribute no named export.
+    """
+    tree = tree.strip()
+    if not tree:
+        return []
+    brace = tree.find("{")
+    if brace == -1:
+        if tree == "self" or tree.endswith("*"):
+            return []
+        path, _, alias = tree.partition(" as ")
+        name = (alias or path).strip().split("::")[-1].strip()
+        if not name or name == "_":
+            return []
+        full = f"{prefix}::{path.strip()}" if prefix else path.strip()
+        return [(name, full)]
+    head = tree[:brace].strip().rstrip(":")
+    depth = 0
+    close = len(tree)
+    for i in range(brace, len(tree)):
+        if tree[i] == "{":
+            depth += 1
+        elif tree[i] == "}":
+            depth -= 1
+            if depth == 0:
+                close = i
+                break
+    new_prefix = "::".join(x for x in (prefix, head) if x)
+    out: list[tuple[str, str]] = []
+    for item in _split_top_level(tree[brace + 1 : close]):
+        out.extend(_flatten_use_tree(item, new_prefix))
+    return out
+
+
 def _root_exports(lib_rs: pathlib.Path) -> dict[str, str]:
     txt = strip_cfg_test(strip_comments_and_literals(lib_rs.read_text(encoding="utf-8")))
     out: dict[str, str] = {}
+
+    def top_level(pos: int) -> bool:
+        return txt.count("{", 0, pos) == txt.count("}", 0, pos)
+
     for m in re.finditer(r"(?ms)^[ \t]*pub\s+use\s+([^;]+);", txt):
-        stmt = m.group(1).strip()
-        if "{" in stmt:
-            prefix, rest = stmt.split("{", 1)
-            prefix = prefix.strip().rstrip(":")
-            inner = rest.rsplit("}", 1)[0]
-            for item in inner.split(","):
-                item = item.strip()
-                if not item or item == "self":
-                    continue
-                name = (
-                    item.split(" as ")[-1].strip()
-                    if " as " in item
-                    else item.split("::")[-1].strip()
-                )
-                out[name] = f"{prefix}::{item}"
-        else:
-            name = (
-                stmt.split(" as ")[-1].strip()
-                if " as " in stmt
-                else stmt.split("::")[-1].strip()
-            )
-            out[name] = stmt
+        if not top_level(m.start()):
+            continue
+        for name, path in _flatten_use_tree(m.group(1)):
+            out[name] = path
     for m in re.finditer(
         r"(?m)^[ \t]*pub\s+(?:struct|enum|trait|fn|type|const)\s+([A-Za-z_][A-Za-z0-9_]*)",
         txt,
     ):
-        out[m.group(1)] = f"local::{m.group(1)}"
+        if top_level(m.start()):
+            out[m.group(1)] = f"local::{m.group(1)}"
     return out
 
 
 def measure_root_export_name_collisions(crates_dir: pathlib.Path) -> list[str]:
     raster_exp = _root_exports(crates_dir / "cogzilla-raster" / "src" / "lib.rs")
+    rt_exp = _root_exports(crates_dir / "cogzilla-rt" / "src" / "lib.rs")
     tiler_exp = _root_exports(crates_dir / "cogzilla-tiler" / "src" / "lib.rs")
     hits: list[str] = []
     for name in sorted(set(raster_exp) & set(tiler_exp)):
@@ -551,6 +629,11 @@ def measure_root_export_name_collisions(crates_dir: pathlib.Path) -> list[str]:
         if "cogzilla_raster" in src or name in TRANSITIVE_RASTER_REEXPORTS:
             continue
         hits.append(f"{name}: raster({raster_exp[name]}) vs tiler({src})")
+    for name in sorted(set(rt_exp) & set(tiler_exp)):
+        src = tiler_exp[name]
+        if "cogzilla_rt" in src or name in TRANSITIVE_RT_REEXPORTS:
+            continue
+        hits.append(f"{name}: rt({rt_exp[name]}) vs tiler({src})")
     return hits
 
 
@@ -564,8 +647,11 @@ def measure_json_value_in_tiler_sigs(
         cleaned = strip_cfg_test(
             strip_comments_and_literals(p.read_text(encoding="utf-8"))
         )
+        bare_value = bool(JSON_VALUE_IMPORT_RE.search(cleaned))
         for line, is_pub, name, sig in extract_fn_signatures(cleaned):
-            if is_pub and JSON_VALUE_RE.search(sig):
+            if is_pub and (
+                JSON_VALUE_RE.search(sig) or (bare_value and BARE_JSON_VALUE_RE.search(sig))
+            ):
                 hits.append(f"{rel}:{line}: fn {name}")
     return hits
 

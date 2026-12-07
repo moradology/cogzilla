@@ -1089,5 +1089,20 @@ fn any_reader_forwards_working_mem_and_try_info() {
         let wrapped_info = wrapped.try_info().unwrap();
         assert_eq!(wrapped_info.band_count, inner_info.band_count);
         assert_eq!(wrapped_info.bounds_wgs84, inner_info.bounds_wgs84);
+
+        // 3. A failing inner try_info() (unsupported EPSG) must surface as Err through AnyReader.
+        let bad_tif = cogzilla_tiler::deps::tiff::fixture::GeoTiffBuilder::new(8, 8)
+            .epsg(2)
+            .build_raw_ifd(1, 8, 1, &[0u8; 64]);
+        let bad_store = PyByteStore::from_memory_bytes("mem://any_reader_bad_crs.tif", Bytes::from(bad_tif));
+        let bad_ctx = Arc::new(TilerContext::new(bad_store, 4 * 1024 * 1024));
+        let bad_cog = Arc::new(
+            CogReader::open(Arc::clone(&bad_ctx), "mem://any_reader_bad_crs.tif")
+                .await
+                .unwrap(),
+        );
+        assert!(bad_cog.try_info().is_err(), "unsupported EPSG must fail try_info");
+        let bad_wrapped = AnyReader::Cog(Arc::clone(&bad_cog));
+        assert!(bad_wrapped.try_info().is_err(), "AnyReader must forward try_info errors");
     });
 }

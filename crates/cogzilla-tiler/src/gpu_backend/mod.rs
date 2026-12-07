@@ -316,12 +316,6 @@ impl GpuBackend {
         GpuEligibility::bands(count).is_ok()
     }
 
-    /// Whether `prog` compiles to GPU expression-VM bytecode (no CPU fallback needed).
-    #[inline]
-    pub(crate) fn supports_expr(prog: &ExprProgram) -> bool {
-        Self::compile_expr_to_gpu(prog).is_ok()
-    }
-
     /// Number of GPU tile/render operations currently executing.
     #[inline]
     pub fn in_flight(&self) -> usize {

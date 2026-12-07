@@ -170,11 +170,6 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    pub(crate) fn supports_expr(_prog: &ExprProgram) -> bool {
-        false
-    }
-
-    #[inline(always)]
     pub fn resolve_styled_rgb_lut(
         _colormap: ColormapName,
         _custom_lut: Option<&CustomColormap>,

@@ -141,8 +141,8 @@ fn tile_engine_clear_caches_clears_all_caches_including_zarr_and_resets_accounti
     assert_eq!(zstats.shard_index_cache_bytes, 0);
 }
 
-#[test]
-fn two_tile_engines_sharing_one_store_keep_independent_zarr_caches() {
+#[tokio::test]
+async fn two_tile_engines_sharing_one_store_keep_independent_zarr_caches() {
     let shared_store = Arc::new(CogStore::new(1024 * 1024));
     let engine_a = TileEngine::with_store(Arc::clone(&shared_store));
     let engine_b = TileEngine::with_store(Arc::clone(&shared_store));
@@ -155,7 +155,18 @@ fn two_tile_engines_sharing_one_store_keep_independent_zarr_caches() {
     ));
 
     let caches_b = Arc::clone(&engine_b.tiler.zarr_caches);
+    // No URLs -> no validators, but the call must run against engine A's own caches.
+    assert!(
+        crate::http::zarr::zarr_validators_hash(&engine_a.store, &engine_a.tiler.zarr_caches, &[])
+            .await
+            .is_none()
+    );
     drop(engine_a);
+    assert!(
+        crate::http::zarr::zarr_validators_hash(&engine_b.store, &engine_b.tiler.zarr_caches, &[])
+            .await
+            .is_none()
+    );
     assert!(Arc::ptr_eq(&engine_b.tiler.zarr_caches, &caches_b));
 
     let engine_c = TileEngine::with_store(Arc::clone(&shared_store));

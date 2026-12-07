@@ -21,7 +21,7 @@ Keeping crates.io publishing in its own workflow and concurrency group means:
 
 The release scope is declared explicitly in root [`Cargo.toml`](../Cargo.toml) under `[workspace.metadata.publish]`:
 
-- `allowlist`: the 19 publishable workspace crates (from leaf crates `cogzilla-lz4` and `cogzilla-raster` up to `cogzilla-server`).
+- `allowlist`: the 20 publishable workspace crates (from leaf crates `cogzilla-lz4`, `cogzilla-rt`, and `cogzilla-raster` up to `cogzilla-server`).
 - `excluded`: non-crates.io workspace members (`cogzilla-lambda`, `cogzilla-py`, `cogzilla-wasm`, `cogmark`), each required to set `publish = false`.
 
 [`scripts/crates_release.py`](../scripts/crates_release.py) derives the exact topological publish order directly from `cargo metadata --no-deps --format-version 1`, covering **all** internal registry dependencies: normal, build, optional, target-specific (`cfg(...)`), and versioned dev-dependencies. It fails fast if:
