@@ -886,6 +886,9 @@ impl<V> SingleflightLruCache<V> {
         F: FnOnce(Option<V>) -> Fut,
         Fut: Future<Output = Result<Option<V>, E>>,
     {
+        if self.budget.max_bytes() == 0 {
+            return refresh(None).await;
+        }
         if let Some(hit) = self.get(key).filter(&is_fresh) {
             return Ok(Some(hit));
         }
