@@ -133,25 +133,6 @@
   "ratchets": {
     "cogstore_in_non_io_signatures": 7,
     "url_vocab_in_lib_signatures": 0,
-    "frontend_direct_lower_crate_deps": 0,
-    "callback_generic_params": 18,
-    "pub_fields_on_handles": 27,
-    "root_export_name_collisions": 0,
-    "json_value_in_tiler_sigs": 137
-  },
-  "tiler_deps_refs_by_crate": {
-    "catalog": 44,
-    "codec": 5,
-    "gpu": 5,
-    "io": 118,
-    "kernel": 62,
-    "pmtiles": 5,
-    "proj": 65,
-    "raster": 38,
-    "rt": 29,
-    "tiff": 16,
-    "tms": 52,
-    "zarr": 22,
-    "zonal": 4
+    "frontend_direct_lower_crate_deps": 0
   }
 }
