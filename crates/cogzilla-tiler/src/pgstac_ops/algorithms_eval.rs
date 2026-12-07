@@ -248,20 +248,20 @@ impl BandAlgorithm {
                     .collect();
                 one(crop(aspect, width, height, *buffer), "aspect")
             }
-            Self::KernelDem { algorithm, buffer } => {
+            Self::Curvature { .. }
+            | Self::Tri
+            | Self::TriNormalized
+            | Self::Roughness
+            | Self::RoughnessNormalized
+            | Self::Tpi { .. }
+            | Self::TpiScaled { .. }
+            | Self::Svf { .. }
+            | Self::Openness { .. }
+            | Self::Shadows { .. } => {
+                let Some((algorithm, buffer, name)) = self.as_kernel_dem() else { unreachable!() };
                 let halo = if algorithm.is_horizon() { algorithm.halo_pixels() as usize } else { 0 };
-                let plane = eval_dem_f64(&bands[0], width, height, pixel, halo, *algorithm);
-                let name = match algorithm {
-                    DemAlgorithm::Curvature { .. } => "curvature",
-                    DemAlgorithm::Tri { .. } => "tri",
-                    DemAlgorithm::Roughness { .. } => "roughness",
-                    DemAlgorithm::Tpi { .. } => "tpi",
-                    DemAlgorithm::Svf { .. } => "svf",
-                    DemAlgorithm::Openness { .. } => "openness",
-                    DemAlgorithm::Shadows { .. } => "shadows",
-                    _ => "dem",
-                };
-                one(crop(plane, width, height, *buffer), name)
+                let plane = eval_dem_f64(&bands[0], width, height, pixel, halo, algorithm);
+                one(crop(plane, width, height, buffer), name)
             }
             Self::Contours { increment, thickness, minz, maxz } => {
                 if n != 1 {

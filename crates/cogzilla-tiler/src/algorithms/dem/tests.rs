@@ -63,13 +63,11 @@ fn dem_params_registry_and_band_algorithm_defaults_agree_919() {
     assert_eq!(dp.directions as f64, param_f64("openness", "directions"));
     let (DemAlgorithm::Svf { radius: svf_r, .. }, _) =
         resolve_dem_spec(AlgorithmId::Svf, &dp).unwrap() else { panic!("expected Svf") };
-    let BandAlgorithm::KernelDem { algorithm, .. } = band_alg("svf") else { panic!("expected kernel DEM") };
-    assert_eq!(algorithm, resolve_dem_algorithm(AlgorithmId::Svf, &dp).unwrap());
+    assert_eq!(band_alg("svf").as_kernel_dem().unwrap().0, resolve_dem_algorithm(AlgorithmId::Svf, &dp).unwrap());
     assert_eq!(svf_r as f64, param_f64("svf", "radius"));
 
     // Shadows
-    let BandAlgorithm::KernelDem { algorithm, .. } = band_alg("shadows") else { panic!("expected kernel DEM") };
-    assert_eq!(algorithm, resolve_dem_algorithm(AlgorithmId::Shadows, &dp).unwrap());
+    assert_eq!(band_alg("shadows").as_kernel_dem().unwrap().0, resolve_dem_algorithm(AlgorithmId::Shadows, &dp).unwrap());
 
     assert_eq!(param_f64("shadows", "azimuth"), DEFAULT_AZIMUTH_DEG);
     assert_eq!(param_f64("shadows", "altitude"), DEFAULT_SHADOWS_ALTITUDE_DEG);
@@ -93,8 +91,7 @@ fn dem_params_registry_and_band_algorithm_defaults_agree_919() {
     assert_eq!(dp.dem_normalize, param_bool("tpi", "normalize"));
     let (DemAlgorithm::Tpi { radius: tpi_r, normalize: tpi_n, .. }, _) =
         resolve_dem_spec(AlgorithmId::Tpi, &dp).unwrap() else { panic!("expected Tpi") };
-    let BandAlgorithm::KernelDem { algorithm, .. } = band_alg("tpi") else { panic!("expected kernel DEM") };
-    assert_eq!(algorithm, resolve_dem_algorithm(AlgorithmId::Tpi, &dp).unwrap());
+    assert_eq!(band_alg("tpi").as_kernel_dem().unwrap().0, resolve_dem_algorithm(AlgorithmId::Tpi, &dp).unwrap());
     assert_eq!(tpi_r as f64, param_f64("tpi", "radius"));
     assert!(!tpi_n);
 }

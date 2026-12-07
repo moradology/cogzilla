@@ -186,7 +186,7 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                     Ok(s) if s.blocks_fetched > 0 => s,
                     Ok(_) => continue 'scene,
                     Err(e) => {
-                        tracker.record_render_error(e, std::slice::from_ref(href), true)?;
+                        tracker.record_render_error(e, std::slice::from_ref(href), false)?;
                         continue 'scene;
                     }
                 };

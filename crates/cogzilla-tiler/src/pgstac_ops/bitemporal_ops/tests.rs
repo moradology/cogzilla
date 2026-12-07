@@ -758,3 +758,29 @@ async fn temporal_point_requires_a_complete_multi_asset_scene() {
     assert_eq!(values[0].as_f64(), Some(8.0));
     assert_eq!(used, ["t1:complete"]);
 }
+
+#[tokio::test]
+async fn temporal_point_propagates_sampling_error_after_open() {
+    let store = MemoryByteStore::new();
+    let good = "mem://point_good.tif";
+    let bad = "mem://point_bad.tif";
+    let cog = make_cog(1, 8, 8, [10.0, 20.0, 12.0, 22.0], 4326, SampleType::Float32, None, |_, _, _| 4.0);
+    store.insert(good, cog.clone());
+    store.insert(bad, cog);
+    let tiler = TilerContext::new(store.clone(), 4 * 1024 * 1024);
+    tiler.open_cog(bad).await.unwrap();
+    store.insert(bad, Vec::<u8>::new());
+    let assets = [AssetSpec { name: "a".into(), indexes: Some(vec![1]), expression: None }];
+    let names = ["a".to_owned()];
+    let window = TemporalWindowScenes {
+        selection: Selection::Mean,
+        scenes: vec![("good".into(), vec![good.into()]), ("bad".into(), vec![bad.into()])],
+    };
+    let err = composite_windows_point(
+        &tiler, &[window], &assets, &names, false, "t1_b1", None, None, false,
+        11.0, 21.0, EpochFootprintMode::Union, 10,
+    )
+    .await
+    .expect_err("sampling error on second scene must propagate instead of returning partial mean");
+    assert!(matches!(err, TilerError::Io(_) | TilerError::Upstream(_)), "unexpected err: {err}");
+}

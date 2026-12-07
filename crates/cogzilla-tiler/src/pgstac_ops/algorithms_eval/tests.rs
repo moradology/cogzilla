@@ -115,7 +115,7 @@ fn tri_roughness_tpi_honor_normalize_and_radius_m_and_terrarium_names_919() {
     let tri_norm = BandAlgorithm::from_checked_params(tri_def, norm_json.as_object().unwrap())
         .unwrap()
         .unwrap();
-    let (tri_raw, _) = BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Tri { normalize: false }, buffer: 0 }.apply(vec![spike.clone()], false, 3, pixel).unwrap();
+    let (tri_raw, _) = BandAlgorithm::Tri.apply(vec![spike.clone()], false, 3, pixel).unwrap();
     let (tri_n, _) = tri_norm.apply(vec![spike.clone()], false, 3, pixel).unwrap();
     assert!((tri_n[0][4] - tri_raw[0][4] / 10.0).abs() < 1e-5);
 
@@ -123,7 +123,7 @@ fn tri_roughness_tpi_honor_normalize_and_radius_m_and_terrarium_names_919() {
     let rough_norm = BandAlgorithm::from_checked_params(rough_def, norm_json.as_object().unwrap())
         .unwrap()
         .unwrap();
-    let (r_raw, _) = BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Roughness { normalize: false }, buffer: 0 }.apply(vec![spike.clone()], false, 3, pixel).unwrap();
+    let (r_raw, _) = BandAlgorithm::Roughness.apply(vec![spike.clone()], false, 3, pixel).unwrap();
     let (r_n, _) = rough_norm.apply(vec![spike.clone()], false, 3, pixel).unwrap();
     assert!((r_n[0][4] - r_raw[0][4] / 10.0).abs() < 1e-5);
 
@@ -131,7 +131,7 @@ fn tri_roughness_tpi_honor_normalize_and_radius_m_and_terrarium_names_919() {
     let tpi_norm = BandAlgorithm::from_checked_params(tpi_def, norm_json.as_object().unwrap())
         .unwrap()
         .unwrap();
-    let (t_raw, _) = BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }, buffer: 0 }.apply(vec![spike.clone()], false, 3, pixel).unwrap();
+    let (t_raw, _) = BandAlgorithm::Tpi { radius: 1 }.apply(vec![spike.clone()], false, 3, pixel).unwrap();
     let (t_n, _) = tpi_norm.apply(vec![spike], false, 3, pixel).unwrap();
     assert!((t_n[0][4] - t_raw[0][4] / 10.0).abs() < 1e-5);
 
@@ -141,7 +141,7 @@ fn tri_roughness_tpi_honor_normalize_and_radius_m_and_terrarium_names_919() {
     let tpi_rm = BandAlgorithm::from_checked_params(tpi_def, tpi_rm_json.as_object().unwrap())
         .unwrap()
         .unwrap();
-    let (t_ms_raw, _) = BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Tpi { radius: 2, radius_m: None, normalize: false }, buffer: 0 }.apply(vec![grid_5x5.clone()], false, 5, pixel).unwrap();
+    let (t_ms_raw, _) = BandAlgorithm::Tpi { radius: 2 }.apply(vec![grid_5x5.clone()], false, 5, pixel).unwrap();
     let (t_ms_norm, _) = tpi_rm.apply(vec![grid_5x5], false, 5, pixel).unwrap();
     // radius_m = 20m at dx = 10m -> resolved radius = 2, normalized by (2 * 10) = 20.0
     assert!((t_ms_norm[0][12] - t_ms_raw[0][12] / 20.0).abs() < 1e-5);
