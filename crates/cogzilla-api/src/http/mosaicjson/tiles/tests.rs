@@ -1,7 +1,7 @@
 use super::*;
 use crate::http::query::parse_query;
 use cogzilla_catalog::catalog::{InMemoryCatalog, MosaicJsonCatalog};
-use cogzilla_tiler::deps::kernel::DemAlgorithm;
+use cogzilla_tiler::DemAlgorithm;
 use http_body_util::{BodyExt, Full};
 use hyper::StatusCode;
 use hyper::header::{ACCEPT, CONTENT_TYPE, ETAG};

@@ -6,9 +6,9 @@ use crate::http::responses::pgstac_cacheable;
 #[cfg(feature = "pgstac")]
 use crate::http::request_helpers::read_limited_body;
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::OutputFormat;
+use cogzilla_tiler::OutputFormat;
 #[cfg(feature = "pgstac")]
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+use cogzilla_tiler::Selection;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::array_resolve::array_asked;
@@ -288,7 +288,7 @@ async fn handle_registered_tile(
     {
         return to_http_response(engine, Err(TilerError::Io(e)), if_none_match);
     }
-    let cogs: Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>> = match engine.get_scene_fresh(ds) {
+    let cogs: Vec<Arc<cogzilla_tiler::OpenedCog>> = match engine.get_scene_fresh(ds) {
         Ok(Some(scene)) => scene,
         Ok(None) => match engine.store.get_registered_fresh(ds) {
             Ok(Some(cog)) => vec![cog],

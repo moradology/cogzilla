@@ -19,9 +19,9 @@ use bytes::Bytes;
 use cogzilla_api::api::parsing::parse_pixel_selection;
 use cogzilla_api::{Api, InMemoryCatalog, SceneEntry, TileEngine, wgs84_bbox_to_3857};
 use cogzilla_tiler::COLORMAP_CATALOG_NAMES;
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
-use cogzilla_tiler::deps::kernel::{ColormapName, OutputFormat, ResampleMode};
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::Selection;
+use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
+use cogzilla_tiler::SampleType;
 use cogzilla_tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64,
 };

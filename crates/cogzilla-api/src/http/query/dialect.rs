@@ -1,7 +1,7 @@
 //! Explicit query-parsing dialect policy separating Cogzilla's standard lenient rules from
 //! titiler-pgstac's strict FastAPI/pydantic compatibility contract.
 
-use cogzilla_tiler::deps::kernel::{ColormapName, ResampleMode};
+use cogzilla_tiler::{ColormapName, ResampleMode};
 
 use super::types::parse_resample_mode;
 #[cfg(feature = "pgstac")]
@@ -86,7 +86,7 @@ pub(in crate::http) fn strict_render_error(
         ParamError, parse_bool_strict, py_number, py_whole, query_value, tile_bounds_error,
         validate_colormap_name,
     };
-    use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+    use cogzilla_tiler::Selection;
     use serde_json::Value;
 
     let dialect = QueryDialect::StrictTiTilerPgStac;
@@ -128,7 +128,7 @@ pub(in crate::http) fn strict_render_error(
                 .then_some(("pixel_selection", "Input should be a pixel selection method")),
             "color_formula" => (value.is_empty()
                 || value.starts_with(char::is_whitespace)
-                || (cogzilla_tiler::deps::kernel::ColorFormula::parse(value).is_err()
+                || (cogzilla_tiler::ColorFormula::parse(value).is_err()
                     && !value.split_whitespace().next().is_some_and(|op| {
                         matches!(op.to_ascii_lowercase().as_str(), "gamma" | "sigmoidal" | "saturation")
                     })))

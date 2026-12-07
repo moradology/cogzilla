@@ -1,6 +1,6 @@
-use cogzilla_tiler::deps::kernel::ColormapName;
+use cogzilla_tiler::ColormapName;
 #[cfg(test)]
-use cogzilla_tiler::deps::kernel::ResampleMode;
+use cogzilla_tiler::ResampleMode;
 use crate::http::parse_coord_crs_with_epsg;
 use crate::http::parsing::{parse_ext_format, parse_pixel_selection, parse_u32_like, parse_u8_like, percent_decode, percent_decode_opts};
 use crate::http::query::{QueryDialect, decode_non_empty, push_sel_spec};
@@ -38,7 +38,7 @@ pub(super) fn checked_scale_tilesize(sc: u32, max_ts: u32) -> Result<u32, ScaleT
     Ok(sz)
 }
 
-fn set_crs(dst: &mut Option<(cogzilla_tiler::deps::proj::CrsModel, u16)>, v: &str, bad: &mut impl FnMut(&str)) {
+fn set_crs(dst: &mut Option<(cogzilla_tiler::CrsModel, u16)>, v: &str, bad: &mut impl FnMut(&str)) {
     match parse_coord_crs_with_epsg(&percent_decode(v)) {
         Ok(pair) => *dst = Some(pair),
         Err(msg) => bad(&msg),
@@ -207,7 +207,7 @@ pub(super) fn parse_extended_param(
         },
         "coord_crs" => match parse_coord_crs_with_epsg(&percent_decode(v)) {
             Ok((crs, epsg)) => {
-                pq.coord_crs_3857 = matches!(crs, cogzilla_tiler::deps::proj::CrsModel::Epsg3857);
+                pq.coord_crs_3857 = matches!(crs, cogzilla_tiler::CrsModel::Epsg3857);
                 pq.coord_crs = Some(crs);
                 pq.coord_crs_epsg = Some(epsg);
             }

@@ -2,7 +2,7 @@ use super::*;
 
 
 
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::SampleType;
 
 
 

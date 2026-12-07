@@ -68,7 +68,7 @@ assert_eq!(resp.status(), hyper::StatusCode::OK);
 - `gpu` — enables `cogzilla-tiler/gpu` (`wgpu` Metal/Vulkan/DX12 acceleration).
 - `pgstac` — enables `cogzilla-pgstac` dynamic pgSTAC mosaic endpoints.
 - `tower` — implements `tower_service::Service<hyper::Request<B>>` for `Api`.
-- Always enables `cogzilla-tiler` with `native` (`c-codecs` + `mozjpeg`) and `server-compat`, so building **requires a C compiler** (and `nasm` on x86/x86_64 for MozJPEG).
+- Always enables `cogzilla-tiler` with `native` (`c-codecs` + `mozjpeg`) and the `zarr`, `pmtiles` and `mosaic` features, so building **requires a C compiler** (and `nasm` on x86/x86_64 for MozJPEG).
 
 ## Pre-1.0 Compatibility
 

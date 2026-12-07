@@ -1,7 +1,7 @@
 //! Transport-agnostic query/path/extension/TileJSON parsers and route query validator
 //! for `cogzilla-api` HTTP handlers and tile-cache key normalization.
 
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+use cogzilla_tiler::Selection;
 
 use cogzilla_tiler::{ResampleMode, TilerError};
 
@@ -611,7 +611,7 @@ pub fn apply_tilejson_overrides(
 /// native bounds when available so that:
 /// - requesting the dataset's own CRS returns the exact native bounds unchanged,
 /// - requesting another projected CRS transforms the native footprint directly via
-///   [`cogzilla_tiler::deps::proj::CrsModel::transform_bbox`] instead of round-tripping through a
+///   [`cogzilla_tiler::CrsModel::transform_bbox`] instead of round-tripping through a
 ///   WGS84 bounding box.
 ///
 /// Falls back to [`cogzilla_tiler::geo::reproject_wgs84_bounds`] when native CRS/bounds are not
@@ -619,8 +619,8 @@ pub fn apply_tilejson_overrides(
 /// interior-lattice handling).
 pub fn project_bounds_to_crs(
     wgs84_bounds: [f64; 4],
-    native: Option<(&cogzilla_tiler::deps::proj::CrsModel, Option<u16>, [f64; 4])>,
-    dst_crs: &cogzilla_tiler::deps::proj::CrsModel,
+    native: Option<(&cogzilla_tiler::CrsModel, Option<u16>, [f64; 4])>,
+    dst_crs: &cogzilla_tiler::CrsModel,
     dst_epsg: u16,
 ) -> Result<[f64; 4], TilerError> {
     if let Some((native_crs, native_epsg, native_bounds)) = native {
@@ -649,8 +649,8 @@ pub fn project_bounds_to_crs(
 pub fn apply_info_bounds_crs_with_native(
     info: &mut serde_json::Value,
     wgs84_bounds: [f64; 4],
-    native: Option<(&cogzilla_tiler::deps::proj::CrsModel, Option<u16>, [f64; 4])>,
-    bounds_crs: Option<&(cogzilla_tiler::deps::proj::CrsModel, u16)>,
+    native: Option<(&cogzilla_tiler::CrsModel, Option<u16>, [f64; 4])>,
+    bounds_crs: Option<&(cogzilla_tiler::CrsModel, u16)>,
 ) -> Result<(), TilerError> {
     if let Some((dst_crs, dst_epsg)) = bounds_crs {
         let proj_bounds = project_bounds_to_crs(wgs84_bounds, native, dst_crs, *dst_epsg)?;
@@ -665,7 +665,7 @@ pub fn apply_info_bounds_crs_with_native(
 pub fn apply_info_bounds_crs(
     info: &mut serde_json::Value,
     wgs84_bounds: [f64; 4],
-    bounds_crs: Option<&(cogzilla_tiler::deps::proj::CrsModel, u16)>,
+    bounds_crs: Option<&(cogzilla_tiler::CrsModel, u16)>,
 ) -> Result<(), TilerError> {
     apply_info_bounds_crs_with_native(info, wgs84_bounds, None, bounds_crs)
 }
@@ -801,7 +801,7 @@ fn extract_line_ring(val: &serde_json::Value, ctx: &str) -> Result<Vec<[f64; 2]>
 pub type ParsedProfileBody = (
     Vec<Vec<[f64; 2]>>,
     bool,
-    Option<cogzilla_tiler::deps::proj::CrsModel>,
+    Option<cogzilla_tiler::CrsModel>,
 );
 
 /// Parse GeoJSON `LineString`, `MultiLineString`, or `Feature` wrapping one into polyline parts.
@@ -891,7 +891,7 @@ pub fn parse_profile_body(body_bytes: &[u8]) -> Result<ParsedProfileBody, TilerE
 pub fn parse_points_body(
     body_bytes: &[u8],
     max_batch_points: usize,
-) -> Result<(Vec<[f64; 2]>, Option<cogzilla_tiler::deps::proj::CrsModel>), TilerError> {
+) -> Result<(Vec<[f64; 2]>, Option<cogzilla_tiler::CrsModel>), TilerError> {
     if body_bytes.is_empty() {
         return Err(TilerError::BadRequest(
             "expected JSON body with 'coordinates' array or GeoJSON Point/MultiPoint/FeatureCollection"

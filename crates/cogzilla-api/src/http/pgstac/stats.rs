@@ -2,7 +2,7 @@ use bytes::Bytes;
 use cogzilla_pgstac::{Lookup, PgStac};
 use crate::pgstac_http::query_params::{error_parameter, extract_posted_geometries, parse_feature_or_fc_capped, query_value};
 use crate::pgstac_http::search_meta::bbox_polygon;
-use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_tiler::lonlat_deg_to_mercator;
 use super::BandAlgorithmParseExt;
 use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PartSize, StatsPlanesParams, burn_polygon_counts, compute_band_statistics_from_planes, compute_feature_stats_planes, polygons_of_collection, resolve_empty_stats_descriptions, rings_on_grid};
 use cogzilla_tiler::zonal_grid::{Bins, StatsOptions, band_statistics};

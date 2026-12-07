@@ -52,7 +52,6 @@ zarr = ["dep:cogzilla-zarr", "parquet"]
 pmtiles = ["dep:cogzilla-pmtiles"]
 stac = []
 mosaic = ["stac", "zones"]
-server-compat = ["native-io", "zarr", "pmtiles", "stac", "mosaic", "zones"]
 test-util = ["cogzilla-io/test-util", "cogzilla-tiff/test-util"]
 
 [dependencies]

@@ -5,83 +5,41 @@
 mod asset;
 pub mod cache;
 pub(crate) mod ctx;
-#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 mod grid_coords;
-#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 mod grid_plan;
 mod reader;
 mod reader_cube;
-#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 mod render_encode;
-#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 mod selection;
 pub mod store_adapter;
-#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 mod store_open;
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub mod grid;
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports, dead_code, unreachable_pub)]
-pub(crate) mod grid;
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub mod kerchunk_parquet;
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports, dead_code, unreachable_pub)]
-pub(crate) mod kerchunk_parquet;
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub mod metadata;
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports, dead_code, unreachable_pub)]
-pub(crate) mod metadata;
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub mod ops;
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports, dead_code, unreachable_pub)]
-pub(crate) mod ops;
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub mod render;
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports, dead_code, unreachable_pub)]
-pub(crate) mod render;
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub mod tile;
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports, dead_code, unreachable_pub)]
-pub(crate) mod tile;
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub mod timeseries;
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports, dead_code, unreachable_pub)]
-pub(crate) mod timeseries;
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub mod timeseries_exec;
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports, dead_code, unreachable_pub)]
-pub(crate) mod timeseries_exec;
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub mod zonal;
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports, dead_code, unreachable_pub)]
-pub(crate) mod zonal;
-#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 pub(crate) mod zonal_curvilinear;
 
 use std::sync::Arc;
@@ -115,28 +73,23 @@ pub use self::timeseries::{
     TimeseriesPointSeries, TimeseriesPointsOutput, TimeseriesZonesOutput,
 };
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::grid_coords::{
     BuiltZarrRectCoords, CorePlane, PaddedPlane, WindowLayout, WindowLayoutError,
     ZarrExactInt64Plane, ZarrRectCoords, ZarrRectCoordsParams, build_zarr_rect_coords,
     sample_zarr_scalar,
 };
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::grid_plan::{
     build_zarr_tile_plan, multiscale_downsample_factor, sample_zarr_footprint_grid,
     wgs84_bounds_for_geo, zarr_geo_covers_bbox, zoom_range_for_zarr_geo,
 };
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::kerchunk_parquet::{
     DEFAULT_PARQUET_RECORD_SIZE, ParquetRefStore, is_kerchunk_parquet_store,
 };
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::metadata::{
     ZarrMultiscaleTileParams, build_zarr_coordinate_json, build_zarr_dataset_dict_json,
@@ -144,7 +97,6 @@ pub use self::metadata::{
     resolve_default_multiscale_group, resolve_default_multiscale_target,
     resolve_multiscale_group_for_tile, resolve_multiscale_target_for_tile,
 };
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::ops::{
     ResolvedProfileTarget, ZarrRenderSpecParams, build_zarr_render_spec,
@@ -154,7 +106,6 @@ pub use self::ops::{
     resolve_zarr_feature_bounds, resolve_zarr_profile_target, validate_point_query_spec,
     wrap_feature_statistics, zarr_bbox_to_wgs84, zarr_expression_max_band,
 };
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::render::{
     ResolvedTemporalAxis, ZarrExactInt64EncodeParams, ZarrF64EncodeParams, ZarrGpuRenderParams,
@@ -167,21 +118,17 @@ pub use self::render::{
 };
 #[doc(hidden)]
 pub use self::render_encode::encode_zarr_plane_raw_f32;
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::render_encode::window_blocks_as_band_source;
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::store_open::{
     open_icechunk_store, open_store_and_hierarchy_url, open_store_and_hierarchy_with_ref,
     zarr_validators_hash,
 };
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::tile::{
     compute_contour_grid_dims, compute_preview_dims, parse_dims_ext, split_bbox_ext,
 };
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::timeseries::{
     PreparedFeatureSlots, PreparedPointTimeseries, PreparedZonesTimeseries, ZarrFeatureSlotParams,
@@ -190,22 +137,13 @@ pub use self::timeseries::{
     prepare_feature_slots, prepare_mask_slots, slice_time_label, timeseries_at_points,
     timeseries_over_zones,
 };
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::timeseries_exec::{
     TimeseriesNdjsonStream, TimeseriesOutput, run_batch_points_timeseries, run_point_timeseries,
     run_zones_timeseries,
 };
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::zonal::{PreparedZarrZone, ZoneChunkPixel, ZoneChunkSlot};
-
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports)]
-pub(crate) use self::render::effective_zarr_nodata;
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports)]
-pub(crate) use self::render_encode::window_blocks_as_band_source;
 
 /// Flush all cached Zarr refs, hierarchies, curvilinear BVHs, remote chunks, and shard indexes
 /// stored in `ctx`.

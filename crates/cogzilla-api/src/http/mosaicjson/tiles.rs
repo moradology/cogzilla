@@ -5,10 +5,10 @@ use cogzilla_tiler::mosaic::catalog_ops::{ResolvedMosaic, flatten_grouped_hrefs}
 use crate::http::mosaicjson::{MosaicEndpoint, mosaic_reader, query_scenes_3857, query_scenes_wgs84};
 use crate::http::statistics::FailedAssetSink;
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::{OutputFormat, pixel_selection::Selection};
+use cogzilla_tiler::{OutputFormat, Selection};
 use cogzilla_tiler::mosaic::engine::MAX_MOSAIC_SCENES_PER_TILE;
-use cogzilla_tiler::deps::proj::TileCoord;
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::TileCoord;
+use cogzilla_tiler::SampleType;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::Resp;
@@ -42,7 +42,7 @@ enum MosaicTilePlan {
     },
     OtherTms {
         epsg: u16,
-        dst_crs: Box<cogzilla_tiler::deps::proj::CrsModel>,
+        dst_crs: Box<cogzilla_tiler::CrsModel>,
         wgs: [f64; 4],
         scenes: Vec<Vec<String>>,
     },
@@ -91,21 +91,21 @@ fn handle_empty_mosaic_tile(
     if let Some(kind) = output_dtype {
         let dim = out_dim as usize;
         let bands = default_raw_band_count(bands, pq.pixel_selection);
-        let npy = cogzilla_tiler::deps::kernel::encode_npy_typed_f64(
+        let npy = cogzilla_tiler::encode_npy_typed_f64(
             &vec![f64::NAN; bands * dim * dim], bands, dim, dim, kind, pq.nodata, pq.return_mask,
         );
         return Ok((wrap_geotiff_fmt(npy, ct, OutputFormat::NpyF64, out_dim, out_dim, bbox, epsg, pq.return_mask, pq.geotiff_write_options()), ct));
     }
     if auto_fmt {
         let raw = if let Some(fill) = bands.terrain_nodata_fill() {
-            cogzilla_tiler::deps::kernel::empty_terrain_tile_bytes(out_dim, fill, OutputFormat::RawRgba)
+            cogzilla_tiler::empty_terrain_tile_bytes(out_dim, fill, OutputFormat::RawRgba)
         } else {
-            cogzilla_tiler::deps::kernel::empty_tile_bytes(out_dim, OutputFormat::RawRgba, 3)
+            cogzilla_tiler::empty_tile_bytes(out_dim, OutputFormat::RawRgba, 3)
         };
         return Ok(encode_auto_image(out_dim as usize, out_dim as usize, &raw, pq.jpeg_quality, pq.return_mask));
     }
     let b = if let Some(fill) = bands.terrain_nodata_fill() {
-        cogzilla_tiler::deps::kernel::empty_terrain_tile_bytes(out_dim, fill, fmt)
+        cogzilla_tiler::empty_terrain_tile_bytes(out_dim, fill, fmt)
     } else {
         empty_mosaic_tile_bytes(fmt, out_dim, default_raw_band_count(bands, pq.pixel_selection), pq.return_mask)
     };
@@ -213,7 +213,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
                     let first = open_first_mosaic_scene_cogs(engine, &scenes).await?;
                     scene_data_bands_and_dtype(&first)
                 } else {
-                    (empty_default_bands(pq), cogzilla_tiler::deps::raster::SampleType::Uint8)
+                    (empty_default_bands(pq), cogzilla_tiler::SampleType::Uint8)
                 };
                 let (mut treq, ct) = build_tile_request_for_tms(
                     Some(engine), pq, &TileRequestParams { tile, scale_opt: sc, ext_opt: ext, default_bands, sample_type },
@@ -241,7 +241,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
             MosaicTilePlan::WebMercator { scenes, mut allow_fast } => {
                 let buf_bbox = out_bbox;
                 if scenes.is_empty() {
-                    let (treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile, scale_opt: sc, ext_opt: ext, default_bands: empty_default_bands(pq), sample_type: cogzilla_tiler::deps::raster::SampleType::Uint8 }, false, None)?;
+                    let (treq, ct) = build_tile_request(Some(engine), pq, &TileRequestParams { tile, scale_opt: sc, ext_opt: ext, default_bands: empty_default_bands(pq), sample_type: cogzilla_tiler::SampleType::Uint8 }, false, None)?;
                     validate_mosaic_tile_params(pq, treq.tile_size)?;
                     let tile_wgs = cogzilla_tiler::stac::route_ops::mercator_bbox_to_wgs84(buf_bbox);
                     let (bytes, ct) = handle_empty_mosaic_tile(&mosaic, &EmptyMosaicTileSpec { tms: "WebMercatorQuad", tile, tile_wgs, empty_as_200, fmt: treq.format, ct, auto_fmt, out_dim, bbox: buf_bbox, epsg: 3857 }, &treq.style, pq, output_dtype)?;
@@ -370,7 +370,7 @@ pub(super) struct MosaicTileFinalizeSpec<'a, I> {
     pub auto_fmt: bool,
     pub out_dim: u32,
     pub buf_bbox: [f64; 4],
-    pub first_cog: Option<&'a cogzilla_tiler::deps::io::OpenedCog>,
+    pub first_cog: Option<&'a cogzilla_tiler::OpenedCog>,
     pub all_assets: I,
     pub failed: &'a [String],
     pub asked_array: Option<ArrayAsked>,

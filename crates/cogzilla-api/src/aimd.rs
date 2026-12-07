@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use cogzilla_tiler::deps::io::{UpstreamWaitObserver, UpstreamWaitTracker};
+use cogzilla_tiler::{UpstreamWaitObserver, UpstreamWaitTracker};
 use cogzilla_tiler::telemetry::{AtomicHistogram, HistogramSnapshot};
 
 /// Shared inclusive upper bounds (in microseconds) for HTTP handler, probe, and AIMD

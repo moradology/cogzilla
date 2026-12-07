@@ -17,9 +17,9 @@ use crate::http::parsing::parse_bbox4;
 use crate::http::responses::fastapi_detail_resp;
 
 #[cfg(test)]
-use cogzilla_tiler::deps::kernel::ColormapName;
+use cogzilla_tiler::ColormapName;
 #[cfg(test)]
-use cogzilla_tiler::deps::kernel::pixel_selection::Selected;
+use cogzilla_tiler::Selected;
 #[cfg(test)]
 use crate::pgstac_http::item_meta::{
     ProjGrid, item_proj_grid, item_render_json, item_renders, item_route_needs_assets,

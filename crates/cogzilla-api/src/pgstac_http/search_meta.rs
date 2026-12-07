@@ -336,7 +336,7 @@ pub fn tile_limits(z: i64, bounds: [f64; 4]) -> Value {
         return tile_matrix_limits_json(tms, m, bounds);
     }
     const EPS: f64 = 1e-11;
-    const MAX_LAT: f64 = cogzilla_tiler::deps::proj::WEB_MERCATOR_MAX_LAT;
+    const MAX_LAT: f64 = cogzilla_tiler::WEB_MERCATOR_MAX_LAT;
     let z_clamped = z.clamp(0, 30) as u32;
     let n = (1u64 << z_clamped) as f64;
     let last = (1u64 << z_clamped) - 1;
@@ -557,9 +557,9 @@ pub fn mosaic_extent(
         .and_then(|a| Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?, a[3].as_f64()?]))
         .unwrap_or([
             -180.0,
-            -cogzilla_tiler::deps::proj::WEB_MERCATOR_MAX_LAT,
+            -cogzilla_tiler::WEB_MERCATOR_MAX_LAT,
             180.0,
-            cogzilla_tiler::deps::proj::WEB_MERCATOR_MAX_LAT,
+            cogzilla_tiler::WEB_MERCATOR_MAX_LAT,
         ]);
     Ok((minzoom, maxzoom, bounds))
 }

@@ -1,5 +1,5 @@
 use super::*;
-use cogzilla_tiler::deps::io::IoError;
+use cogzilla_tiler::IoError;
 use hyper::header::VARY;
 
 #[test]
@@ -91,7 +91,7 @@ fn pmtiles_error_to_response_preserves_lossless_io_and_tiler_statuses() {
 #[tokio::test]
 async fn pmtiles_info_and_geojson_bounds_and_crs_always_agree() {
     use cogzilla_pmtiles::{PmTilesBuilder, TileType};
-    use cogzilla_tiler::deps::proj::CrsModel;
+    use cogzilla_tiler::CrsModel;
     use crate::engine::TileEngine;
     use crate::http::geo::reproject_wgs84_bounds;
     use crate::http::router::handle_request;
@@ -268,8 +268,8 @@ async fn spawn_swapping_pmtiles_http_server(
     initial_etag: &'static str,
     swap_target: Option<(Vec<u8>, &'static str)>,
     delay_first_412_ms: u64,
-) -> (String, cogzilla_tiler::deps::io::test_http::MockHttpServer) {
-    use cogzilla_tiler::deps::io::test_http::{MockHttpServer, MockResponse};
+) -> (String, cogzilla_io::test_http::MockHttpServer) {
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, RwLock};
 

@@ -51,7 +51,7 @@ async fn every_documented_path_is_routed() {
     let tif_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64(
         &[1.0f64; 16],
         1,
-        cogzilla_tiler::deps::raster::SampleType::Uint8,
+        cogzilla_tiler::SampleType::Uint8,
         cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(
             4,
             4,

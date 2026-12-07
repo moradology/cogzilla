@@ -1,7 +1,7 @@
 use super::*;
 use crate::http::RequestCtx;
 use crate::http::query::parse_query;
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+use cogzilla_tiler::Selection;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode};
 

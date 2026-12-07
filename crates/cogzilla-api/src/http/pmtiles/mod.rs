@@ -5,7 +5,7 @@
 //! query/header parsing, ETag caching, and response encoding.
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::{OutputFormat, wrap_raw_f32_as_npy_with_mask};
+use cogzilla_tiler::{OutputFormat, wrap_raw_f32_as_npy_with_mask};
 use cogzilla_tiler::TilerError;
 use hyper::StatusCode;
 

@@ -1,10 +1,10 @@
 
 use cogzilla_tiler::hash::fnv1a64;
-use cogzilla_tiler::deps::proj::TileCoord;
+use cogzilla_tiler::TileCoord;
 use bytes::Bytes;
 use cogzilla_tiler::MosaicJsonCatalog;
-use cogzilla_tiler::deps::kernel::CustomColormap;
-use cogzilla_tiler::deps::proj::tile_bounds_3857;
+use cogzilla_tiler::CustomColormap;
+use cogzilla_tiler::tile_bounds_3857;
 use cogzilla_tiler::RenderStyle;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
@@ -68,7 +68,7 @@ pub(super) fn build_tile_geobox(
 
 pub(super) fn resolve_custom_lut_opt(
     pq: &ParsedQuery,
-    cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
+    cog: Option<&cogzilla_tiler::OpenedCog>,
     bands: &RenderStyle,
 ) -> Result<Option<CustomColormap>, TilerError> {
     cogzilla_tiler::plan::dims::resolve_custom_lut(
@@ -78,7 +78,7 @@ pub(super) fn resolve_custom_lut_opt(
 
 pub(super) fn resolve_custom_lut(
     pq: &ParsedQuery,
-    cog: &cogzilla_tiler::deps::io::OpenedCog,
+    cog: &cogzilla_tiler::OpenedCog,
     bands: &RenderStyle,
 ) -> Result<Option<CustomColormap>, TilerError> {
     resolve_custom_lut_opt(pq, Some(cog), bands)
@@ -86,7 +86,7 @@ pub(super) fn resolve_custom_lut(
 
 pub(super) fn has_embedded_palette(
     pq: &ParsedQuery,
-    cog: &cogzilla_tiler::deps::io::OpenedCog,
+    cog: &cogzilla_tiler::OpenedCog,
     bands: &RenderStyle,
 ) -> bool {
     cogzilla_tiler::plan::dims::has_embedded_palette(
@@ -134,7 +134,7 @@ pub(super) async fn load_mosaicjson_with_hash(
     engine: &TileEngine,
     uri: &str,
 ) -> Result<(Arc<MosaicJsonCatalog>, u64), TilerError> {
-    cogzilla_tiler::deps::io::check_uri_allowed(uri)?;
+    cogzilla_tiler::check_uri_allowed(uri)?;
     if let Some(cached) = engine.mosaicjson_cache.get(uri) {
         let fresh = match cached.validator {
             crate::engine::MosaicJsonValidator::Local(prev) => {
@@ -407,7 +407,7 @@ fn is_null_geometry_feature(feat: &serde_json::Value) -> bool {
 
 pub(super) fn parse_feature_mask_or_null(
     feat: &serde_json::Value,
-    coord_crs: Option<&cogzilla_tiler::deps::proj::CrsModel>,
+    coord_crs: Option<&cogzilla_tiler::CrsModel>,
 ) -> Result<(PolygonMask, [f64; 4]), TilerError> {
     if is_null_geometry_feature(feat) {
         return Ok((PolygonMask::empty(), [0.0; 4]));
@@ -444,7 +444,7 @@ pub(super) fn fc_worker_count(n: usize) -> usize {
 
 pub(super) async fn run_feature_collection_stats<T, F, Fut>(
     geojson: &mut serde_json::Value,
-    fc_crs: Option<&cogzilla_tiler::deps::proj::CrsModel>,
+    fc_crs: Option<&cogzilla_tiler::CrsModel>,
     compute: F,
 ) -> Result<Vec<T>, TilerError>
 where
@@ -469,7 +469,7 @@ where
                 .map_err(|e| wrap_feature_error(idx, feat, e))
         })
         .collect::<Result<_, _>>()?;
-    let tracker = cogzilla_tiler::deps::io::current_upstream_wait_tracker();
+    let tracker = cogzilla_tiler::current_upstream_wait_tracker();
     let results = cogzilla_tiler::run_batch_with_busy_fallback(
         n_feats,
         fc_worker_count(n_feats),
@@ -478,7 +478,7 @@ where
             let (fut, tracker) = (compute(mask, bbox), tracker.clone());
             async move {
                 cogzilla_tiler::cancellation::current_probe().check().map_err(|e| (Some(idx), TilerError::Work(e)))?;
-                cogzilla_tiler::deps::io::maybe_scope_upstream_wait(tracker, fut)
+                cogzilla_tiler::maybe_scope_upstream_wait(tracker, fut)
                     .await
                     .map_err(|e| (Some(idx), e))
             }
@@ -563,7 +563,7 @@ where
 /// Read a POSTed GeoJSON feature body and rasterize its [`PolygonMask`] + WGS84 bbox.
 pub(super) async fn read_feature_polygon_mask<B>(
     body: B,
-    coord_crs: Option<&cogzilla_tiler::deps::proj::CrsModel>,
+    coord_crs: Option<&cogzilla_tiler::CrsModel>,
 ) -> Result<(cogzilla_tiler::PolygonMask, [f64; 4]), TilerError>
 where
     B: hyper::body::Body,
@@ -588,7 +588,7 @@ where
 pub(super) async fn open_first_mosaic_cog(
     engine: &TileEngine,
     urls: &[String],
-) -> Result<Arc<cogzilla_tiler::deps::io::OpenedCog>, TilerError> {
+) -> Result<Arc<cogzilla_tiler::OpenedCog>, TilerError> {
     let mut last_err: Option<TilerError> = None;
     for u in urls.iter().take(16) {
         match engine.store.open_uri(u).await {
@@ -603,13 +603,13 @@ pub(super) async fn open_first_mosaic_cog(
 #[derive(Clone, Copy)]
 pub(super) enum CogSource<'a> {
     Urls(&'a [String]),
-    Registered(&'a [Arc<cogzilla_tiler::deps::io::OpenedCog>]),
+    Registered(&'a [Arc<cogzilla_tiler::OpenedCog>]),
 }
 
 impl CogSource<'_> {
     pub(super) async fn open(
         self, engine: &TileEngine, nodata: Option<f64>, nodata_i64: Option<i64>, nodata_u64: Option<u64>,
-    ) -> Result<Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>, TilerError> {
+    ) -> Result<Vec<Arc<cogzilla_tiler::OpenedCog>>, TilerError> {
         match self {
             Self::Urls(urls) => open_query_urls_exact(engine, urls, nodata, nodata_i64, nodata_u64).await,
             Self::Registered(scene) => Ok(scene.iter()
@@ -622,7 +622,7 @@ pub(super) async fn open_query_urls(
     engine: &TileEngine,
     urls: &[String],
     nodata: Option<f64>,
-) -> Result<Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>, TilerError> {
+) -> Result<Vec<Arc<cogzilla_tiler::OpenedCog>>, TilerError> {
     open_query_urls_exact(engine, urls, nodata, None, None).await
 }
 
@@ -632,7 +632,7 @@ pub(super) async fn open_query_urls_exact(
     nodata: Option<f64>,
     nodata_i64: Option<i64>,
     nodata_u64: Option<u64>,
-) -> Result<Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>, TilerError> {
+) -> Result<Vec<Arc<cogzilla_tiler::OpenedCog>>, TilerError> {
     if urls.is_empty() {
         return Err(TilerError::BadRequest("missing ?url=... query parameter".to_string()));
     }
@@ -644,20 +644,20 @@ pub(super) async fn open_query_urls_exact(
         return Ok(vec![engine.store.with_nodata_exact(&cog, nodata, nodata_i64, nodata_u64)]);
     }
     let mut js = tokio::task::JoinSet::new();
-    let tracker = cogzilla_tiler::deps::io::current_upstream_wait_tracker();
+    let tracker = cogzilla_tiler::current_upstream_wait_tracker();
     for (idx, u) in urls.iter().enumerate() {
         let (store, url, tracker) = (engine.store.clone(), u.clone(), tracker.clone());
         js.spawn(async move {
-            cogzilla_tiler::deps::io::maybe_scope_upstream_wait(tracker, async move {
-                Ok::<_, cogzilla_tiler::deps::io::IoError>((idx, store.open_uri(&url).await?))
+            cogzilla_tiler::maybe_scope_upstream_wait(tracker, async move {
+                Ok::<_, cogzilla_tiler::IoError>((idx, store.open_uri(&url).await?))
             })
             .await
         });
     }
-    let mut slots: Vec<Option<Arc<cogzilla_tiler::deps::io::OpenedCog>>> = vec![None; urls.len()];
+    let mut slots: Vec<Option<Arc<cogzilla_tiler::OpenedCog>>> = vec![None; urls.len()];
     while let Some(res) = js.join_next().await {
         let (idx, cog) = res.map_err(|e| {
-            TilerError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other(format!("open_uri task failed: {e}"))))
+            TilerError::Io(cogzilla_tiler::IoError::Fs(std::io::Error::other(format!("open_uri task failed: {e}"))))
         })??;
         slots[idx] = Some(cog);
     }
@@ -665,7 +665,7 @@ pub(super) async fn open_query_urls_exact(
         .into_iter()
         .map(|s| {
             let cog = s.ok_or_else(|| {
-                TilerError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other("missing opened COG slot")))
+                TilerError::Io(cogzilla_tiler::IoError::Fs(std::io::Error::other("missing opened COG slot")))
             })?;
             Ok(engine.store.with_nodata_exact(&cog, nodata, nodata_i64, nodata_u64))
         })
@@ -682,8 +682,8 @@ pub(crate) async fn ensure_sources_fresh_for_cache(
     engine: &TileEngine,
     uris: &[String],
     dem_url: Option<&str>,
-) -> Result<(), cogzilla_tiler::deps::io::IoError> {
-    use cogzilla_tiler::deps::io::UriFreshness;
+) -> Result<(), cogzilla_tiler::IoError> {
+    use cogzilla_tiler::UriFreshness;
     let distinct_dem = dem_url.filter(|dem| !uris.iter().any(|uri| uri == dem));
     let dem = distinct_dem.map(str::to_owned);
     let mut eviction = Ok(false);

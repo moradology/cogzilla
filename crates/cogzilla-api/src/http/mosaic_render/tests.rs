@@ -1,7 +1,7 @@
 use super::*;
 use cogzilla_tiler::RenderStyle;
 use crate::http::query::parse_query;
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+use cogzilla_tiler::Selection;
 
 #[test]
 fn filter_params_from_pq_propagates_filters_and_coverage_pruning_flag() {

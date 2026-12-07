@@ -1,5 +1,5 @@
 use super::*;
-use cogzilla_tiler::deps::raster::{ComplexMode, CurvatureKind, OpennessKind};
+use cogzilla_raster::{ComplexMode, CurvatureKind, OpennessKind};
 
 #[test]
 fn helper_primitives_validate_booleans_bands_and_ranges() {

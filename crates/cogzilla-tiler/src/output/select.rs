@@ -11,23 +11,11 @@ use crate::algorithm_math::expression_parts;
 use crate::array_type::astype;
 use crate::plan::RenderStyle;
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use crate::encode::GEOTIFF_CONTENT_TYPE;
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports)]
-pub(crate) use crate::encode::GEOTIFF_CONTENT_TYPE;
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use compat::{
-    OutputInputs, StacAssetLike, geotiff_render_format, masked_f32_render_format, parse_ext_format, reads_type,
-    render_output_format, u16_png_render_format, wants_f32_geotiff, wants_u16_png,
-    default_band_count, widest_sample_type, wrap_geotiff_fmt, wrap_geotiff_fmt_with_nodata,
-};
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports)]
-pub(crate) use compat::{
     OutputInputs, StacAssetLike, geotiff_render_format, masked_f32_render_format, parse_ext_format, reads_type,
     render_output_format, u16_png_render_format, wants_f32_geotiff, wants_u16_png,
     default_band_count, widest_sample_type, wrap_geotiff_fmt, wrap_geotiff_fmt_with_nodata,
@@ -232,7 +220,6 @@ pub(crate) fn apply_miniswhite_visual_rescale(
     rescale
 }
 
-#[cfg_attr(not(feature = "server-compat"), allow(dead_code, unreachable_pub))]
 mod compat {
     use std::sync::Arc;
 

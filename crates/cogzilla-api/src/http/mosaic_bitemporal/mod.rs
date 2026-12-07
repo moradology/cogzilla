@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_tiler::{SceneCatalog, wgs84_bbox_to_3857};
-use cogzilla_tiler::deps::kernel::pixel_selection::Selected;
-use cogzilla_tiler::deps::kernel::OutputFormat;
-use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
+use cogzilla_tiler::Selected;
+use cogzilla_tiler::OutputFormat;
+use cogzilla_tiler::{CrsModel, TileCoord};
 use cogzilla_tiler::SampleGrid;
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::SampleType;
 use cogzilla_tiler::mosaic::bitemporal::{
     TemporalRasterOpts, TemporalWindow, cache_key_for_windows, composite_temporal_windows_raster,
     encode_temporal_raw_f32_or_npy, prepare_temporal_tile_plan,

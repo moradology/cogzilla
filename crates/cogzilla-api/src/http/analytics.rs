@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_tiler::SceneCatalog;
-use cogzilla_tiler::deps::kernel::ResampleMode;
-use cogzilla_tiler::deps::proj::CrsModel;
+use cogzilla_tiler::ResampleMode;
+use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::analytics::{
     MosaicSampleOpts, StacSampleOpts, discretize_cog_profile,
     finish_zarr_profile_bands_json, sample_cog_matrix, sample_mosaic_matrix, sample_stac_matrix,
@@ -150,7 +150,7 @@ async fn sample_multi_epoch_stac_matrix(
     let (mut stack_rows, mut per_point_valid_epochs, mut total_blocks) = (vec![Vec::new(); n_pts], vec![Vec::new(); n_pts], 0usize);
     for (sel, mat_opt) in plan.selections.iter().zip(ordered) {
         let mat = mat_opt.ok_or_else(|| {
-            TilerError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other("selection matrix missing")))
+            TilerError::Io(cogzilla_tiler::IoError::Fs(std::io::Error::other("selection matrix missing")))
         })?;
         total_blocks += mat.blocks_fetched;
         for (pt_i, row) in mat.rows.iter().enumerate() {
@@ -297,7 +297,7 @@ pub(super) async fn handle_mosaic_catalog_profile(
                     lon_min = lon_min.min(lon); lat_min = lat_min.min(lat);
                     lon_max = lon_max.max(lon); lat_max = lat_max.max(lat);
                 }
-                let (mx, my) = cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator(lon, lat);
+                let (mx, my) = cogzilla_tiler::lonlat_deg_to_mercator(lon, lat);
                 if mx.is_finite() && my.is_finite() {
                     mx_min = mx_min.min(mx); my_min = my_min.min(my);
                     mx_max = mx_max.max(mx); my_max = my_max.max(my);

@@ -59,14 +59,8 @@ impl CompletedGpuBboxJob {
 /// CPU-only stub for `GpuBackend`: [`Self::try_init`] always returns `None`.
 #[derive(Debug, Default)]
 pub struct GpuBackend {
-    #[cfg(feature = "server-compat")]
     pub slab_cache: StubSlabCache,
-    #[cfg(not(feature = "server-compat"))]
-    pub(crate) slab_cache: StubSlabCache,
-    #[cfg(feature = "server-compat")]
     pub multi_slab_cache: StubSlabCache,
-    #[cfg(not(feature = "server-compat"))]
-    pub(crate) multi_slab_cache: StubSlabCache,
 }
 
 /// Longest a caller that needs a GPU answer now waits for initialization (unused without GPU).
@@ -242,18 +236,8 @@ impl GpuBackend {
         None
     }
 
-    #[cfg(feature = "server-compat")]
     #[inline(always)]
     pub fn try_composite_mosaic(
-        &self,
-        _req: &MosaicCompositeRequest<'_>,
-    ) -> Option<MosaicCompositeResult> {
-        None
-    }
-
-    #[cfg(not(feature = "server-compat"))]
-    #[inline(always)]
-    pub(crate) fn try_composite_mosaic(
         &self,
         _req: &MosaicCompositeRequest<'_>,
     ) -> Option<MosaicCompositeResult> {
@@ -305,6 +289,7 @@ impl GpuBackend {
     }
 
     #[inline(always)]
+    #[cfg_attr(not(feature = "zarr"), allow(dead_code))]
     pub(crate) async fn try_render_single_band_with_key<const N: usize>(
         &self,
         _cache_key: Option<SlabCacheKey>,
@@ -316,6 +301,7 @@ impl GpuBackend {
     }
 
     #[inline(always)]
+    #[cfg_attr(not(feature = "zarr"), allow(dead_code))]
     pub(crate) async fn try_render_single_band_f32_with_key<const N: usize>(
         &self,
         _cache_key: Option<SlabCacheKey>,

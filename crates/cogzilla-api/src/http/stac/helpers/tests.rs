@@ -1,8 +1,8 @@
 use super::*;
 use crate::http::query::parse_query as parse_query_opt;
 use crate::stac::stac_item_from_json;
-use cogzilla_tiler::deps::proj::CrsModel;
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::CrsModel;
+use cogzilla_tiler::SampleType;
 
 
 
@@ -347,15 +347,15 @@ async fn single_and_multi_epoch_cog_helpers_work_offline_with_synthetic_tiffs() 
 #[derive(Clone, Debug)]
 struct MockAsset {
     bands: u16,
-    sample_type: cogzilla_tiler::deps::raster::SampleType,
+    sample_type: cogzilla_tiler::SampleType,
 }
 
 impl StacAssetLike for MockAsset {
     fn asset_band_count(&self) -> u16 { self.bands }
-    fn asset_sample_type(&self) -> cogzilla_tiler::deps::raster::SampleType { self.sample_type }
+    fn asset_sample_type(&self) -> cogzilla_tiler::SampleType { self.sample_type }
     fn asset_scale_offset(&self, _band_0based: usize) -> (f32, f32) { (1.0, 0.0) }
     fn asset_nodata_f64(&self) -> Option<f64> { None }
-    fn asset_as_cog(&self) -> Option<&cogzilla_tiler::deps::io::OpenedCog> { None }
+    fn asset_as_cog(&self) -> Option<&cogzilla_tiler::OpenedCog> { None }
 }
 
 #[test]
@@ -413,7 +413,7 @@ fn stac_slots_consume_reordered_duplicates_and_apply_named_band_defaults() {
 fn expand_stac_asset_bidx_and_stats_band_math_work() {
     use cogzilla_tiler::stac::statistics::StatsQuery;
     use crate::http::query::parse_query;
-    use cogzilla_tiler::deps::raster::SampleType;
+    use cogzilla_tiler::SampleType;
     let mut pq_single = parse_query(Some("asset_bidx=visual|1,2"));
     let (single_cogs, single_slots) = expand_stac_asset_bidx(
         &mut pq_single,

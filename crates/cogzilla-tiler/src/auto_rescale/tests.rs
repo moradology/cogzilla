@@ -192,7 +192,7 @@ fn byte_budget_evicts_cold_sketches_and_preserves_hot_sketches() {
     assert!(cache.get_cached("s_e").is_some());
 }
 
-#[cfg(all(feature = "zarr", feature = "server-compat"))]
+#[cfg(feature = "zarr")]
 #[test]
 fn tiler_err_to_zarr_preserves_work_error() {
     use cogzilla_rt::work::WorkError;

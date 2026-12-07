@@ -89,19 +89,8 @@ fn compute_f32_band_stats_with_gpu_impl(
 
 /// Compute band statistics on an f32 raster slice, using an optional GPU
 /// reducer when available and beneficial.
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub fn compute_f32_band_stats_with_gpu(
-    gpu: Option<&crate::gpu::GpuBackend>,
-    pixels: &[f32],
-    description: &str,
-    opts: &StatsOptions,
-) -> serde_json::Value {
-    compute_f32_band_stats_with_gpu_impl(gpu, pixels, description, opts)
-}
-
-#[cfg(not(feature = "server-compat"))]
-pub(crate) fn compute_f32_band_stats_with_gpu(
     gpu: Option<&crate::gpu::GpuBackend>,
     pixels: &[f32],
     description: &str,
@@ -176,21 +165,8 @@ fn gpu_band_stats_to_json_impl(
 }
 
 /// Format exact GPU statistics, returning `None` when the sample values are required.
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub fn gpu_band_stats_to_json(
-    gs: &crate::gpu::ReducedBandStats,
-    denom_pixels: usize,
-    description: &str,
-    opts: &StatsOptions,
-    dtype: HistDtype,
-    values: Option<&[f32]>,
-) -> Option<serde_json::Value> {
-    gpu_band_stats_to_json_impl(gs, denom_pixels, description, opts, dtype, values)
-}
-
-#[cfg(not(feature = "server-compat"))]
-pub(crate) fn gpu_band_stats_to_json(
     gs: &crate::gpu::ReducedBandStats,
     denom_pixels: usize,
     description: &str,

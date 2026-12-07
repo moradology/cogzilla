@@ -1,8 +1,8 @@
 
-use cogzilla_tiler::deps::kernel::ColormapName;
+use cogzilla_tiler::ColormapName;
 #[cfg(test)]
-use cogzilla_tiler::deps::kernel::ResampleMode;
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+use cogzilla_tiler::ResampleMode;
+use cogzilla_tiler::Selection;
 use crate::http::{algorithm_params, query_key};
 use crate::http::parsing::{parse_bbox4, parse_u16_like, percent_decode, percent_decode_opts};
 use crate::http::query::{PmTilesParams, QueryDialect, ZarrParams, apply_pmtiles_param, apply_zarr_param, push_sel_spec};
@@ -64,7 +64,7 @@ fn new_parsed_query() -> ParsedQuery {
     ParsedQuery {
         urls: vec![], assets: vec![], asset_bidx: vec![], asset_exprs: vec![],
         asset_entries: vec![], asset_bidx_by_name: vec![], asset_math_stages: None,
-        band_math_type: None, expr_op_budget: cogzilla_tiler::deps::kernel::ExprProgram::MAX_OPS,
+        band_math_type: None, expr_op_budget: cogzilla_tiler::ExprProgram::MAX_OPS,
         asset_as_band: false, bidx: vec![], rescale: vec![], colormap: ColormapName::Grayscale,
         custom_colormap_json: None, color_formula: None, resample: super::spec::DEFAULT_RESAMPLE,
         reproject: super::spec::DEFAULT_RESAMPLE, tile_size: 256, max_size: 1024, width: None,
@@ -159,8 +159,8 @@ fn apply_algorithm_params_obj(
     }
     if let Some(db) = algorithm_params::boolean(&obj, "to_db") { pq.speckle_to_db = db; }
     if let Some(k) = algorithm_params::string(&obj, "kind") {
-        if let Some(kind) = cogzilla_tiler::deps::raster::CurvatureKind::from_str_opt(k) { pq.curvature_kind = kind; }
-        if let Some(okind) = cogzilla_tiler::deps::raster::OpennessKind::from_str_opt(k) { pq.openness_kind = okind; }
+        if let Some(kind) = cogzilla_tiler::CurvatureKind::from_str_opt(k) { pq.curvature_kind = kind; }
+        if let Some(okind) = cogzilla_tiler::OpennessKind::from_str_opt(k) { pq.openness_kind = okind; }
     }
     if let Some(r) = int_in("radius", 1.0, 64.0) { pq.radius = Some(r as u8); }
     if let Some(rm) = number("radius_m").filter(|rm| (1.0..=100_000.0).contains(rm)) {
@@ -415,9 +415,9 @@ fn parse_single_part(
             },
             "kind" => {
                 let dec = percent_decode(v).to_ascii_lowercase();
-                if let Some(kind) = cogzilla_tiler::deps::raster::CurvatureKind::from_str_opt(&dec) {
+                if let Some(kind) = cogzilla_tiler::CurvatureKind::from_str_opt(&dec) {
                     pq.curvature_kind = kind;
-                } else if let Some(okind) = cogzilla_tiler::deps::raster::OpennessKind::from_str_opt(&dec) {
+                } else if let Some(okind) = cogzilla_tiler::OpennessKind::from_str_opt(&dec) {
                     pq.openness_kind = okind;
                 } else {
                     bad("expected one of mean, profile, planform, tangential, gaussian, positive, negative");
@@ -443,7 +443,7 @@ fn parse_single_part(
             },
             "complex_mode" => {
                 let dec = percent_decode(v);
-                match cogzilla_tiler::deps::raster::ComplexMode::from_str_opt(&dec) {
+                match cogzilla_tiler::ComplexMode::from_str_opt(&dec) {
                     Some(m) => { pq.complex_mode = Some(m); pq.complex_mode_error = None; }
                     None => {
                         let msg = format!(

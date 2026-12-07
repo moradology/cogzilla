@@ -39,7 +39,7 @@ fn zarr_cache_key_separates_none_and_some_zero_nodata() {
     assert_ne!(k_none, k_zero);
 }
 
-#[cfg(feature = "server-compat")]
+#[cfg(all(feature = "zarr", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn zarr_sketch_preserves_near_nodata_and_samples_late_chunks() {
     let tiny = 2.0_f32.powi(-22);

@@ -1,8 +1,8 @@
 use bytes::Bytes;
-use cogzilla_tiler::deps::raster::SampleType;
-use cogzilla_tiler::deps::kernel::ResampleMode;
-use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
-use cogzilla_tiler::deps::proj::{CrsModel, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
+use cogzilla_tiler::SampleType;
+use cogzilla_tiler::ResampleMode;
+use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_proj::{CrsModel, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
 use cogzilla_tiler::RenderStyle;
 use crate::http::pgstac::collections::{WmtsSource, collection_search, wmts};
 use crate::http::pgstac::items::{grid_extent, item_picture_by_asset, without_search_options};
@@ -331,7 +331,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     let rgb = Paint::of(&RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0, 100.0, 10.0] }).unwrap();
     assert_eq!(rgb.rgba(&Selected { bands: 3, values: vec![255.0, nan, nan, 50.0, 50.0, nan, 5.0, nan, nan] }, 3), [255, 127, 127, 255, 0, 127, 0, 255, 0, 0, 0, 0]);
     assert_eq!(rgb.rgba(&Selected { bands: 1, values: vec![0.0, 255.0] }, 2), [0, 0, 0, 255, 255, 255, 255, 255]);
-    assert!(Paint::of(&RenderStyle::Terrain { band_1based: 1, algorithm: cogzilla_tiler::deps::kernel::DemAlgorithm::Terrarium { nodata_height: None }, math: None }).is_none());
+    assert!(Paint::of(&RenderStyle::Terrain { band_1based: 1, algorithm: cogzilla_tiler::DemAlgorithm::Terrarium { nodata_height: None }, math: None }).is_none());
 }
 #[test] fn bands_are_painted_as_titiler_encodes_them() {
     let nan = f32::NAN;
@@ -362,8 +362,8 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
 #[test] fn band_math_is_held_to_what_a_tile_needs() {
     let bands = [vec![1.0f32; 4]];
     for (expr, msg) in [
-        (vec!["b1"; cogzilla_tiler::deps::kernel::point_expr::MAX_RESULTS + 1].join(";"), "results"),
-        (format!("b1{}", "+b1".repeat(cogzilla_tiler::deps::kernel::point_expr::MAX_EXPRESSION_BYTES / 3)), "longer"),
+        (vec!["b1"; cogzilla_kernel::point_expr::MAX_RESULTS + 1].join(";"), "results"),
+        (format!("b1{}", "+b1".repeat(cogzilla_kernel::point_expr::MAX_EXPRESSION_BYTES / 3)), "longer"),
         (format!("{}b1{}", "(".repeat(1000), ")".repeat(1000)), "nests"),
         (format!("{}b1", "-".repeat(1000)), "nests"),
     ] {
@@ -392,11 +392,11 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     assert!(out[0][2].is_nan());
     assert_eq!((out[1][1], out[1][4], out[1][5]), (f32::MAX, f32::MIN, 0.0));
     for px in 0..bands[0].len() {
-        let expected = if bands[0][px].is_nan() || bands[1][px].is_nan() { f32::NAN } else { cogzilla_tiler::deps::kernel::band_math_nan_to_num(bands[0][px] / bands[1][px]) };
+        let expected = if bands[0][px].is_nan() || bands[1][px].is_nan() { f32::NAN } else { cogzilla_kernel::band_math_nan_to_num(bands[0][px] / bands[1][px]) };
         assert_eq!(out[1][px].to_bits(), expected.to_bits(), "px {px}");
     }
-    let (p64, n64) = (cogzilla_tiler::deps::kernel::band_math_nan_to_num_f64(2.0 / 0.0), cogzilla_tiler::deps::kernel::band_math_nan_to_num_f64(-2.0 / 0.0));
-    assert_eq!((p64, cogzilla_tiler::deps::kernel::band_math_nan_to_num(p64 as f32), n64, cogzilla_tiler::deps::kernel::band_math_nan_to_num(n64 as f32)), (f64::MAX, f32::MAX, f64::MIN, f32::MIN));
+    let (p64, n64) = (cogzilla_kernel::band_math_nan_to_num_f64(2.0 / 0.0), cogzilla_kernel::band_math_nan_to_num_f64(-2.0 / 0.0));
+    assert_eq!((p64, cogzilla_kernel::band_math_nan_to_num(p64 as f32), n64, cogzilla_kernel::band_math_nan_to_num(n64 as f32)), (f64::MAX, f32::MAX, f64::MIN, f32::MIN));
     assert!(band_math("b3", &bands).is_err());
 }
 #[test] fn part_sizes_follow_rio_tiler() {
@@ -511,8 +511,8 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     assert!(row[10].0.is_nan() && row[60] == (60.0, 1.0));
 }
 #[test] fn pictures_take_the_projections_pixel_in_hostile_cases() {
-    use cogzilla_tiler::deps::proj::{Ellipsoid, Sinusoidal};
-    use cogzilla_tiler::deps::raster::Affine2D;
+    use cogzilla_proj::{Ellipsoid, Sinusoidal};
+    use cogzilla_tiler::Affine2D;
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut pick = move |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
     let mut systems: Vec<(String, CrsModel, (f64, f64))> = [
@@ -522,7 +522,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
         (5070, (-96.0, 37.0)), (3338, (-154.0, 60.0)), (2154, (3.0, 46.5)), (3978, (-95.0, 60.0)), (2193, (173.0, -41.0)), (3006, (15.0, 62.0)),
     ].into_iter().map(|(c, h)| (format!("EPSG:{c}"), CrsModel::from_epsg(c).unwrap(), h)).collect();
     systems.push(("sinusoidal".into(), CrsModel::Sinusoidal(Sinusoidal::new(Ellipsoid::sphere(6_371_007.181), 0.0, 0.0, 0.0)), (20.0, 40.0)));
-    let world = cogzilla_tiler::deps::proj::ORIGIN_SHIFT;
+    let world = cogzilla_proj::ORIGIN_SHIFT;
     let cases: usize = std::env::var("HOSTILE_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
     let (mut pixels, mut worst_off) = (0u64, 0f64);
     for case in 0..cases {
@@ -747,7 +747,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     }
 }
 #[test] fn a_nodata_the_samples_cannot_hold_is_refused() {
-    use cogzilla_tiler::deps::raster::SampleType as T;
+    use cogzilla_tiler::SampleType as T;
     assert!(nodata_fits(1000.0, T::Uint16) && nodata_fits(1000.5, T::Uint16) && nodata_fits(-1.0, T::Int16));
     for bad in [f64::NAN, f64::INFINITY, -1.0, 70000.0] { assert!(!nodata_fits(bad, T::Uint16)); }
     assert!(!nodata_fits(256.0, T::Uint8) && nodata_fits(f64::NAN, T::Float32));
@@ -858,13 +858,13 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
         ("roughness", None, BandAlgorithm::Roughness),
         ("tpi", Some(r#"{"radius":4}"#), BandAlgorithm::Tpi { radius: 4 }),
         ("svf", Some(r#"{"radius":16,"directions":8,"z_exaggeration":1.5}"#), BandAlgorithm::Svf { radius: 16, directions: 8, z: 1.5 }),
-        ("openness", Some(r#"{"kind":"negative","radius":12,"directions":8}"#), BandAlgorithm::Openness { kind: cogzilla_tiler::deps::raster::OpennessKind::Negative, radius: 12, directions: 8, z: 1.0 }),
+        ("openness", Some(r#"{"kind":"negative","radius":12,"directions":8}"#), BandAlgorithm::Openness { kind: cogzilla_tiler::OpennessKind::Negative, radius: 12, directions: 8, z: 1.0 }),
         ("shadows", Some(r#"{"azimuth":180,"altitude":20,"radius":16,"penumbra_deg":0}"#), BandAlgorithm::Shadows { azimuth: 180.0, altitude: 20.0, radius: 16, z: 1.0, penumbra_deg: 0.0 }),
     ] {
         assert_eq!(BandAlgorithm::parse(name, params).unwrap(), Some(want), "{name}");
     }
     assert!(matches!(BandAlgorithm::parse("contours", Some(r#"{"increment":2.5}"#)), Ok(Some(BandAlgorithm::Contours { increment, .. })) if increment == 2.5));
-    assert!(matches!(BandAlgorithm::parse("curvature", Some(r#"{"kind":"profile"}"#)), Ok(Some(BandAlgorithm::Curvature { kind: cogzilla_tiler::deps::raster::CurvatureKind::Profile, buffer: 3, .. }))));
+    assert!(matches!(BandAlgorithm::parse("curvature", Some(r#"{"kind":"profile"}"#)), Ok(Some(BandAlgorithm::Curvature { kind: cogzilla_tiler::CurvatureKind::Profile, buffer: 3, .. }))));
     for (name, bad) in [
         ("aspect", r#"{"buffer":100}"#), ("multidirectional_hillshade", r#"{"altitude":120}"#),
         ("shaded_relief", r#"{"blend_intensity":2.0}"#), ("hillshade", r#"{"azimuth":400}"#),
@@ -881,11 +881,11 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     assert!(BandAlgorithm::Aspect { buffer: 0, z: 1.0 }.apply(vec![vec![0.0, 0.0, 0.0, 10.0, 10.0, 10.0, 20.0, 20.0, 20.0]], false, 3, (1.0, 1.0)).unwrap().0[0][4].abs() < 1e-4);
     assert!(BandAlgorithm::Aspect { buffer: 0, z: 1.0 }.apply(vec![vec![5.0; 9]], false, 3, (1.0, 1.0)).unwrap().0[0][4].is_nan());
     let (m_out, mn) = BandAlgorithm::MultidirectionalHillshade { altitude: 30.0, buffer: 0, z: 1.5 }.apply(vec![vec![100.0, 110.0, 120.0, 95.0, 105.0, 118.0, 90.0, 100.0, 112.0]], false, 3, (1.0, 1.0)).unwrap();
-    let m_ref = cogzilla_tiler::deps::kernel::eval_dem_stencil(cogzilla_tiler::deps::kernel::DemStencil3x3::cross(110.0, 95.0, 105.0, 118.0, 100.0), 1.0, 1.0, cogzilla_tiler::deps::kernel::DemAlgorithm::MultidirectionalHillshade { altitude_deg: 30.0, z_factor: 1.5 });
+    let m_ref = cogzilla_kernel::eval_dem_stencil(cogzilla_kernel::DemStencil3x3::cross(110.0, 95.0, 105.0, 118.0, 100.0), 1.0, 1.0, cogzilla_tiler::DemAlgorithm::MultidirectionalHillshade { altitude_deg: 30.0, z_factor: 1.5 });
     assert!(mn == ["multidirectional_hillshade"] && m_out[0][4] == f64::from(m_ref));
     let saddle: Vec<f64> = (0..9).map(|i| 1e-3 * (((i % 3) as f64 - 1.0) * 10.0) * ((1.0 - (i / 3) as f64) * 10.0)).collect();
-    let (hv, hn) = BandAlgorithm::Curvature { kind: cogzilla_tiler::deps::raster::CurvatureKind::Mean, buffer: 0, z: 1.0 }.apply(vec![saddle.clone()], false, 3, (10.0, 10.0)).unwrap();
-    let (kv, _) = BandAlgorithm::Curvature { kind: cogzilla_tiler::deps::raster::CurvatureKind::Gaussian, buffer: 0, z: 1.0 }.apply(vec![saddle], false, 3, (10.0, 10.0)).unwrap();
+    let (hv, hn) = BandAlgorithm::Curvature { kind: cogzilla_tiler::CurvatureKind::Mean, buffer: 0, z: 1.0 }.apply(vec![saddle.clone()], false, 3, (10.0, 10.0)).unwrap();
+    let (kv, _) = BandAlgorithm::Curvature { kind: cogzilla_tiler::CurvatureKind::Gaussian, buffer: 0, z: 1.0 }.apply(vec![saddle], false, 3, (10.0, 10.0)).unwrap();
     assert!(hn == ["curvature"] && hv[0][4].abs() < 1e-9 && (kv[0][4] + 1e-6).abs() < 1e-9);
     let spike = vec![10.0, 12.0, 14.0, 8.0, 25.0, 11.0, 6.0, 9.0, 15.0];
     let (rv, rn) = BandAlgorithm::Roughness.apply(vec![spike.clone()], false, 3, (1.0, 1.0)).unwrap();
@@ -894,7 +894,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     let tile_8x8 = vec![100.0; 64];
     for (alg, want_name, want_val, tol) in [
         (BandAlgorithm::Svf { radius: 32, directions: 8, z: 1.0 }, "svf", 1.0, 1e-5),
-        (BandAlgorithm::Openness { kind: cogzilla_tiler::deps::raster::OpennessKind::Positive, radius: 16, directions: 8, z: 1.0 }, "openness", 90.0, 1e-4),
+        (BandAlgorithm::Openness { kind: cogzilla_tiler::OpennessKind::Positive, radius: 16, directions: 8, z: 1.0 }, "openness", 90.0, 1e-4),
         (BandAlgorithm::Shadows { azimuth: 315.0, altitude: 25.0, radius: 16, z: 1.0, penumbra_deg: 0.53 }, "shadows", 1.0, 1e-5),
     ] {
         let (v, n) = alg.apply(vec![tile_8x8.clone()], false, 8, (10.0, 10.0)).unwrap();
@@ -981,7 +981,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
 }
 #[test] fn a_colour_formula_comes_before_the_colour_map() {
     let one = Selected { bands: 1, values: vec![64.0, f32::NAN] };
-    let formula = cogzilla_tiler::deps::kernel::ColorFormula::parse("gamma r 2").unwrap();
+    let formula = cogzilla_tiler::ColorFormula::parse("gamma r 2").unwrap();
     let mut level = [64u8, 64, 64, 255];
     formula.apply_buffer_in_place(&mut level, 4);
     assert_ne!(level[0], 64);
@@ -989,7 +989,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     assert_eq!((&got[..3], &got[3..]), (ColormapName::Viridis.lut().rgb[usize::from(level[0])].as_slice(), &[255, 0, 0, 0, 0][..]));
 }
 #[test] fn the_renderers_grey_takes_the_formula_and_then_the_map() {
-    let formula = cogzilla_tiler::deps::kernel::ColorFormula::parse("gamma r 2").unwrap();
+    let formula = cogzilla_tiler::ColorFormula::parse("gamma r 2").unwrap();
     let level = formula_levels(&formula)[64];
     let want_rgb = ColormapName::Viridis.lut().rgb[usize::from(level)];
     let mut bands = RenderStyle::SingleBand { band_1based: 1, rescale: (0.0, 255.0), colormap: ColormapName::Viridis };
@@ -1001,7 +1001,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     assert!(MapAfterFormula::take(&formula, &mut bands).is_none());
     let mut rgb = RenderStyle::Rgb { bands_1based: [1, 2, 3], rescale_min: [0.0; 3], rescale_max: [255.0; 3] };
     assert!(MapAfterFormula::take(&formula, &mut rgb).is_none());
-    let mut dem = RenderStyle::Dem { band_1based: 1, algorithm: cogzilla_tiler::deps::kernel::DemAlgorithm::Hillshade { azimuth_deg: 315.0, altitude_deg: 45.0, z_factor: 1.0 }, rescale: (0.0, 255.0), colormap: ColormapName::Viridis, math: None };
+    let mut dem = RenderStyle::Dem { band_1based: 1, algorithm: cogzilla_tiler::DemAlgorithm::Hillshade { azimuth_deg: 315.0, altitude_deg: 45.0, z_factor: 1.0 }, rescale: (0.0, 255.0), colormap: ColormapName::Viridis, math: None };
     assert!(!one_grey_band(&dem));
     let dem_after = MapAfterFormula::take(&formula, &mut dem).unwrap();
     assert!(one_grey_band(&dem));
@@ -1014,7 +1014,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     assert_eq!(encoded_query(&query_pairs("assets=data&format=png")), "assets=data&format=png");
 }
 #[test] fn in_raster_type_clamps_packed_overshoot_to_storable_range() {
-    use cogzilla_tiler::deps::raster::SampleType as T;
+    use cogzilla_tiler::SampleType as T;
     let u1 = in_raster_type(vec![vec![-0.4, 0.4, 0.6, 5.2, f32::NAN]], T::Uint1, false);
     assert!(u1[0][..4] == [0.0, 0.0, 1.0, 1.0] && u1[0][4].is_nan());
     let u4 = in_raster_type(vec![vec![-3.0, 7.6, 42.0, f32::NAN]], T::Uint4, false);
@@ -1025,7 +1025,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
 }
 #[test] fn pgstac_spatial_expressions_reject_point_and_route_away_from_planes_preferred() {
     for op in ["focal_max(b1, 2)", "focal_min(b1, 2)", "focal_mean(b1, 2)", "focal_std(b1, 2)", "dx(b1)", "dy(b1)", "grad(b1)"] {
-        let err = cogzilla_tiler::deps::kernel::point_expr::Program::parse(op, 2).expect_err("expected error");
+        let err = cogzilla_kernel::point_expr::Program::parse(op, 2).expect_err("expected error");
         assert!(err.contains(op.split('(').next().unwrap()), "{op}: {err}");
     }
     let q_str = "assets=b04&assets=scl&expression=where(focal_max(in(b2,3,8,9),4),nan,b1)";
@@ -1230,7 +1230,7 @@ fn pgstac_bbox_assets_not_routed_to_temporal_part() {
 
 #[test]
 fn temporal_output_encoder_colour_and_band_parity() {
-    use cogzilla_tiler::deps::kernel::OutputFormat;
+    use cogzilla_tiler::OutputFormat;
 
     let pq = crate::http::query::parse_query(Some("rescale=0,255"));
 
@@ -1367,7 +1367,7 @@ fn issue_1286_pgstac_asset_bidx_and_bidx_parsing_and_validation() {
 
 #[tokio::test]
 async fn issue_1286_pgstac_asset_bidx_and_bidx_e2e_pixels_and_oob() {
-    use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+    use cogzilla_tiler::Selection;
 
     // Build a 3-band uint16 GeoTIFF covering [8, 45, 9, 46] in EPSG:4326:
     // band 1 = 100, band 2 = 200, band 3 = 300 (band-planar input; npy_array appends mask, as_geotiff strips it).
@@ -1389,7 +1389,7 @@ async fn issue_1286_pgstac_asset_bidx_and_bidx_e2e_pixels_and_oob() {
         mapped: false,
         custom: None,
         formula: None,
-        asked: Some((cogzilla_tiler::deps::kernel::OutputFormat::Npy, "application/x-binary")),
+        asked: Some((cogzilla_tiler::OutputFormat::Npy, "application/x-binary")),
         jpeg_quality: 85,
         return_mask: true,
     };

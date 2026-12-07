@@ -37,16 +37,7 @@ impl GpuBackend {
     /// Collapses the single-band `f32`, multi-band `f32`, fused single-band styled (PNG `IndexedU8`
     /// / GPU JPEG FDCT / WebP / RawRgba), and fused 3-band RGB styled paths behind one dispatch
     /// gate and one `(input, output)` match table.
-    #[cfg(feature = "server-compat")]
     pub fn try_composite_mosaic(
-        &self,
-        req: &MosaicCompositeRequest<'_>,
-    ) -> Option<MosaicCompositeResult> {
-        self.try_composite_mosaic_inner(req)
-    }
-
-    #[cfg(not(feature = "server-compat"))]
-    pub(crate) fn try_composite_mosaic(
         &self,
         req: &MosaicCompositeRequest<'_>,
     ) -> Option<MosaicCompositeResult> {

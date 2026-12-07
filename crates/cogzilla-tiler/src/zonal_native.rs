@@ -664,7 +664,6 @@ pub(crate) fn admit_exact_window(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
 pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &Arc<OpenedCog>,

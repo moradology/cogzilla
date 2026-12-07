@@ -1,8 +1,8 @@
-use cogzilla_tiler::deps::kernel::ResampleMode;
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+use cogzilla_tiler::ResampleMode;
+use cogzilla_tiler::Selection;
 use cogzilla_pgstac::{Lookup, SampleGrid, SearchLimits};
 use crate::pgstac_http::query_params::{own_error, parse_point_coords, query_value};
-use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
+use cogzilla_tiler::{CrsModel, TileCoord};
 use cogzilla_tiler::pgstac_ops::{AssetSpec, PartSize, PixelSelectionParamError, coords_in_degrees, parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs, resolve_part_bboxes, validate_renderer_assets, wants_planes_mosaic};
 use cogzilla_tiler::TilerError;
 use crate::http::Resp;

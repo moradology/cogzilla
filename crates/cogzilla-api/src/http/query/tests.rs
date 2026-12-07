@@ -1,4 +1,4 @@
-    use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+    use cogzilla_tiler::Selection;
 
     use super::types::{parse_histogram_range_spec, parse_nodata_value};
     use super::*;

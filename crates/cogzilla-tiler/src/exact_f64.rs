@@ -43,7 +43,6 @@ pub(crate) async fn fetch_blocks_for_mask_mode<S: CogBlockStore>(
 
 /// Borrowed parameter bundle for [`render_exact_f64_array_with_ortho`].
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
 pub struct ExactF64RenderRequest<'a> {
     /// Target bounding box in `dst_crs` (or native pixel space when `native_preview` is `true`).
     pub bbox: [f64; 4],

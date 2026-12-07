@@ -290,7 +290,7 @@ async fn pgstac_ops_preserve_f64_nodata_and_replace_semantics() {
 
     let engine = test_engine();
     let tiler = Arc::clone(&engine.tiler);
-    let crs = cogzilla_tiler::deps::proj::CrsModel::Geographic;
+    let crs = cogzilla_tiler::CrsModel::Geographic;
 
     // 1. nodata_fits preserves f64 precision
     assert!(nodata_fits(f64::from(HIGH_VAL), SampleType::Uint32));

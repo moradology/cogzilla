@@ -1,6 +1,6 @@
 
-use cogzilla_tiler::deps::kernel::{ColorFormula, ColormapName, ResampleMode};
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+use cogzilla_tiler::{ColorFormula, ColormapName, ResampleMode};
+use cogzilla_tiler::Selection;
 pub(crate) use crate::api::parsing::{QueryErrorKind, QueryParseError};
 use cogzilla_tiler::TilerError;
 use crate::http::parsing::percent_decode;
@@ -32,7 +32,7 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) asset_entries: Vec<AssetEntry>,
     pub(in crate::http) asset_bidx_by_name: Vec<(String, Vec<u16>)>,
     pub(in crate::http) asset_math_stages: Option<(Vec<Option<String>>, String)>,
-    pub(in crate::http) band_math_type: Option<cogzilla_tiler::deps::raster::SampleType>,
+    pub(in crate::http) band_math_type: Option<cogzilla_tiler::SampleType>,
     pub(crate) expr_op_budget: usize,
     pub(in crate::http) asset_as_band: bool,
     pub(crate) bidx: Vec<u16>,
@@ -73,11 +73,11 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) buffer: f32,
     pub(in crate::http) alg_buffer: Option<f32>,
     pub(in crate::http) coord_crs_3857: bool,
-    pub(in crate::http) coord_crs: Option<cogzilla_tiler::deps::proj::CrsModel>,
+    pub(in crate::http) coord_crs: Option<cogzilla_tiler::CrsModel>,
     pub(in crate::http) coord_crs_epsg: Option<u16>,
-    pub(in crate::http) dst_crs: Option<(cogzilla_tiler::deps::proj::CrsModel, u16)>,
-    pub(in crate::http) bounds_crs: Option<(cogzilla_tiler::deps::proj::CrsModel, u16)>,
-    pub(in crate::http) bbox_crs: Option<(cogzilla_tiler::deps::proj::CrsModel, u16)>,
+    pub(in crate::http) dst_crs: Option<(cogzilla_tiler::CrsModel, u16)>,
+    pub(in crate::http) bounds_crs: Option<(cogzilla_tiler::CrsModel, u16)>,
+    pub(in crate::http) bbox_crs: Option<(cogzilla_tiler::CrsModel, u16)>,
     pub(in crate::http) bbox_param: Option<[f64; 4]>,
     pub(in crate::http) format_param: Option<String>,
     pub(in crate::http) output_dtype: Option<String>,
@@ -92,8 +92,8 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) z_factor: f32,
     pub(in crate::http) blend_intensity: f32,
     pub(in crate::http) multidirectional: bool,
-    pub(in crate::http) curvature_kind: cogzilla_tiler::deps::raster::CurvatureKind,
-    pub(in crate::http) openness_kind: cogzilla_tiler::deps::raster::OpennessKind,
+    pub(in crate::http) curvature_kind: cogzilla_tiler::CurvatureKind,
+    pub(in crate::http) openness_kind: cogzilla_tiler::OpennessKind,
     pub(in crate::http) radius: Option<u8>,
     pub(in crate::http) tpi_radius_m: Option<f32>,
     pub(in crate::http) dem_normalize: bool,
@@ -115,7 +115,7 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) speckle_window: u8,
     pub(in crate::http) speckle_looks: f32,
     pub(in crate::http) speckle_to_db: bool,
-    pub(in crate::http) complex_mode: Option<cogzilla_tiler::deps::raster::ComplexMode>,
+    pub(in crate::http) complex_mode: Option<cogzilla_tiler::ComplexMode>,
     pub(in crate::http) complex_mode_error: Option<String>,
     pub(in crate::http) contour_increment_f64: Option<f64>,
     pub(in crate::http) contour_minz_f64: Option<f64>,

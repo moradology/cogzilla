@@ -44,7 +44,7 @@ fn mosaic_reader(
     engine: &TileEngine,
     mosaic: &ResolvedMosaic,
     pq: &ParsedQuery,
-) -> cogzilla_tiler::MosaicReader<cogzilla_tiler::deps::io::CogStore> {
+) -> cogzilla_tiler::MosaicReader<cogzilla_tiler::CogStore> {
     cogzilla_tiler::MosaicReader::new(
         Arc::clone(&engine.tiler),
         mosaic.as_catalog(),
@@ -72,7 +72,7 @@ impl MosaicEndpoint {
     /// Resolve the mosaic backend together with its tile-cache source identity suffix so a
     /// concurrent MosaicJSON reload or catalog swap can never pair revision A's scenes with
     /// revision B's cache key (#1631).
-    async fn resolve_with_source_id(&self, engine: &TileEngine) -> Result<(ResolvedMosaic, String, Option<cogzilla_tiler::deps::raster::SampleType>), TilerError> {
+    async fn resolve_with_source_id(&self, engine: &TileEngine) -> Result<(ResolvedMosaic, String, Option<cogzilla_tiler::SampleType>), TilerError> {
         match self {
             Self::MosaicJson { url } => {
                 let u = url.as_deref().ok_or_else(|| TilerError::BadRequest("missing ?url=".into()))?;

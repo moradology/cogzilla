@@ -1,7 +1,7 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::output::select`].
 
 use crate::http::array_type;
-use cogzilla_tiler::deps::kernel::OutputFormat;
+use cogzilla_tiler::OutputFormat;
 use cogzilla_tiler::RenderStyle;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::has_embedded_palette;
@@ -16,7 +16,7 @@ pub(super) use core_format::{
 
 fn output_inputs<'a>(
     pq: &'a ParsedQuery,
-    source_cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
+    source_cog: Option<&cogzilla_tiler::OpenedCog>,
     bands: &RenderStyle,
 ) -> core_format::OutputInputs<'a> {
     core_format::OutputInputs {
@@ -39,9 +39,9 @@ fn output_inputs<'a>(
 pub(super) fn wants_f32_geotiff(
     ct: &str,
     pq: &ParsedQuery,
-    source_cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
+    source_cog: Option<&cogzilla_tiler::OpenedCog>,
     bands: &RenderStyle,
-    sample_type: cogzilla_tiler::deps::raster::SampleType,
+    sample_type: cogzilla_tiler::SampleType,
 ) -> bool {
     let view = output_inputs(pq, source_cog, bands);
     core_format::wants_f32_geotiff(ct, &view, source_cog, bands, sample_type)
@@ -51,9 +51,9 @@ pub(super) fn geotiff_render_format(
     fmt: OutputFormat,
     ct: &str,
     pq: &ParsedQuery,
-    source_cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
+    source_cog: Option<&cogzilla_tiler::OpenedCog>,
     bands: &RenderStyle,
-    sample_type: cogzilla_tiler::deps::raster::SampleType,
+    sample_type: cogzilla_tiler::SampleType,
     allow_f64: bool,
 ) -> OutputFormat {
     let view = output_inputs(pq, source_cog, bands);
@@ -64,9 +64,9 @@ pub(super) fn wants_u16_png(
     fmt: OutputFormat,
     ct: &str,
     pq: &ParsedQuery,
-    source_cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
+    source_cog: Option<&cogzilla_tiler::OpenedCog>,
     bands: &RenderStyle,
-    sample_type: cogzilla_tiler::deps::raster::SampleType,
+    sample_type: cogzilla_tiler::SampleType,
 ) -> bool {
     let view = output_inputs(pq, source_cog, bands);
     core_format::wants_u16_png(fmt, ct, &view, bands, sample_type)
@@ -76,9 +76,9 @@ pub(super) fn render_output_format(
     fmt: OutputFormat,
     ct: &str,
     pq: &ParsedQuery,
-    source_cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
+    source_cog: Option<&cogzilla_tiler::OpenedCog>,
     bands: &RenderStyle,
-    sample_type: cogzilla_tiler::deps::raster::SampleType,
+    sample_type: cogzilla_tiler::SampleType,
     allow_f64: bool,
 ) -> OutputFormat {
     let view = output_inputs(pq, source_cog, bands);

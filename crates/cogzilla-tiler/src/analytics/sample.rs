@@ -1,6 +1,6 @@
 //! Multi-COG, STAC, Mosaic, and Zarr batch point/profile sampling orchestration.
 
-#[cfg(any(feature = "stac", feature = "mosaic"))]
+#[cfg(feature = "mosaic")]
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use cogzilla_kernel::pixel_selection::{Fold, Selection};
 use cogzilla_kernel::point_expr::Program as PointProgram;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
-#[cfg(any(feature = "stac", feature = "mosaic", feature = "zarr"))]
+#[cfg(feature = "zarr")]
 use cogzilla_proj::CrsModel;
 #[cfg(feature = "zarr")]
 use cogzilla_zarr::{ArrayMeta, ZarrGeo, ZarrStore};
@@ -20,7 +20,7 @@ use futures_util::future::try_join_all;
 
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
-#[cfg(any(feature = "stac", feature = "mosaic"))]
+#[cfg(feature = "mosaic")]
 use crate::error::asset_fetch_error;
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;

@@ -407,7 +407,7 @@ fn heavy_class_rejection_never_transiently_sheds_concurrent_tile() {
 #[test]
 fn aimd_permit_drop_saturates_max_upstream_wait_without_panicking_1666() {
     let engine = Arc::new(crate::engine::TileEngine::with_store(Arc::new(
-        cogzilla_tiler::deps::io::CogStore::new(1024 * 1024),
+        cogzilla_tiler::CogStore::new(1024 * 1024),
     )));
     let tracker = Arc::new(UpstreamWaitTracker::new());
     tracker.enter();

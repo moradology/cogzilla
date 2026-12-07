@@ -90,7 +90,7 @@ async fn stac_contours_preserves_exact_f64_precision_and_rejects_complex() {
     let tiff_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64(
         &grid_vals,
         1,
-        cogzilla_tiler::deps::raster::SampleType::Float64,
+        cogzilla_tiler::SampleType::Float64,
         cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(
             w, h, bbox, 4326, false,
         ),
@@ -166,7 +166,7 @@ async fn stac_contours_preserves_exact_f64_precision_and_rejects_complex() {
 
     // Complex sample types must be rejected consistently with vector.rs.
     let mut complex_ifd = stac.cogs[0].index.full_res().clone();
-    complex_ifd.sample_type = cogzilla_tiler::deps::raster::SampleType::CFloat32;
+    complex_ifd.sample_type = cogzilla_tiler::SampleType::CFloat32;
     let mut complex_index = (*stac.cogs[0].index).clone();
     complex_index.ifds = vec![complex_ifd].into();
     let complex_cog = Arc::new(OpenedCog::from_index(999, "mem://complex.tif", complex_index));

@@ -3,9 +3,9 @@ use super::*;
 
 
 use cogzilla_catalog::catalog::{InMemoryCatalog, SceneEntry, wgs84_bbox_to_3857};
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
-use cogzilla_tiler::deps::proj::Affine2D;
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::Selection;
+use cogzilla_proj::Affine2D;
+use cogzilla_tiler::SampleType;
 
 use cogzilla_zarr::{MemoryStore, ZarrCrs, ZarrGrid};
 
@@ -105,7 +105,7 @@ fn parse_points_and_normalized_points_handle_crs_and_errors() {
     assert_eq!(lonlat, vec![(1.0, 2.0), (3.0, 4.0)]);
 
     // Explicit coord_crs=EPSG:3857 reprojects coordinates into WGS84 lon/lat.
-    let (mx, my) = cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator(2.5, -3.5);
+    let (mx, my) = cogzilla_proj::mercator::lonlat_deg_to_mercator(2.5, -3.5);
     let pq_3857 = parse_query(Some("coord_crs=EPSG:3857"));
     let merc_body = serde_json::to_vec(&serde_json::json!({
         "type": "MultiPoint",
@@ -212,7 +212,7 @@ async fn handle_cog_points_and_profile_sample_synthetic_geotiff_offline() {
     assert_eq!(rows[1][0].as_f64(), Some(20.0));
 
     // 2. POST /cog/points with coord_crs=EPSG:3857 echoes raw coords and samples correctly.
-    let (mx, my) = cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator(0.0, 0.0);
+    let (mx, my) = cogzilla_proj::mercator::lonlat_deg_to_mercator(0.0, 0.0);
     let merc_body = serde_json::to_vec(&serde_json::json!({
         "type": "MultiPoint",
         "coordinates": [[mx, my]]

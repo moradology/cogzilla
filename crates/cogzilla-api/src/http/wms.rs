@@ -8,8 +8,8 @@ use hyper::StatusCode;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::bbox::{BboxRenderRequest, render_bbox_with_request};
-use cogzilla_tiler::deps::kernel::OutputFormat;
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::OutputFormat;
+use cogzilla_tiler::SampleType;
 use cogzilla_tiler::encode::encode_rgba_output;
 
 use super::{Resp, parse_coord_crs_with_epsg, query_key};
@@ -418,7 +418,7 @@ fn lay_on_background(rgba: &mut [u8], colour: [u8; 3]) {
 
 /// The dataset's own CRS as the layer offers it: only when GetMap can render in it and the
 /// dataset has an extent in it to state.
-fn wms_native_crs(cog: &cogzilla_tiler::deps::io::OpenedCog) -> Option<WmsNativeCrs> {
+fn wms_native_crs(cog: &cogzilla_tiler::OpenedCog) -> Option<WmsNativeCrs> {
     let (native_epsg, native_bounds) = cog_native_epsg_and_bounds(cog);
     native_epsg.filter(|_| cog.index.full_res().gcp_poly.is_none()).and_then(|epsg| {
         let (model, _) = parse_coord_crs_with_epsg(&format!("EPSG:{epsg}")).ok()?;
@@ -434,7 +434,7 @@ fn wms_native_crs(cog: &cogzilla_tiler::deps::io::OpenedCog) -> Option<WmsNative
 /// Exception (code = "InvalidSRS")." What the layer offers is what its capabilities list.
 fn check_crs_is_offered(
     requested: &str,
-    cog: &cogzilla_tiler::deps::io::OpenedCog,
+    cog: &cogzilla_tiler::OpenedCog,
     version: WmsVersion,
 ) -> Result<(), WmsFault> {
     let offered = wms_layer_crs(wms_native_crs(cog), version);
@@ -555,12 +555,12 @@ struct GetMapParams<'a> {
 struct GetMapRequest {
     /// The box in `dst_crs`, east or longitude first.
     bbox: [f64; 4],
-    dst_crs: cogzilla_tiler::deps::proj::CrsModel,
+    dst_crs: cogzilla_tiler::CrsModel,
     dst_epsg: u16,
     is_crs84: bool,
     out_w: u32,
     out_h: u32,
-    fmt: cogzilla_tiler::deps::kernel::OutputFormat,
+    fmt: cogzilla_tiler::OutputFormat,
     ct: &'static str,
     transparent: Option<bool>,
     /// The background of an opaque map.

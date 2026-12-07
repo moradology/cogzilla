@@ -300,7 +300,7 @@ async fn two_engines_serving_different_mosaicjson_revisions_produce_distinct_til
         cogzilla_tiff::geotiff::write_geotiff_typed_f64(
             &[val; 16],
             1,
-            cogzilla_tiler::deps::raster::SampleType::Uint8,
+            cogzilla_tiler::SampleType::Uint8,
             cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(
                 4,
                 4,
@@ -319,7 +319,7 @@ async fn two_engines_serving_different_mosaicjson_revisions_produce_distinct_til
         let mosaic_hits = Arc::clone(&mosaic_hits);
         let tif_a = Arc::clone(&tif_a);
         let tif_b = Arc::clone(&tif_b);
-        cogzilla_tiler::deps::io::test_http::MockHttpServer::spawn_with_addr(move |addr| {
+        cogzilla_io::test_http::MockHttpServer::spawn_with_addr(move |addr| {
             let body_a = format!(
                 r#"{{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{{"":["http://{addr}/rev_a.tif"]}}}}"#
             );
@@ -327,7 +327,7 @@ async fn two_engines_serving_different_mosaicjson_revisions_produce_distinct_til
                 r#"{{"mosaicjson":"0.0.2","version":"1.0.0","minzoom":0,"maxzoom":4,"quadkey_zoom":0,"bounds":[-180,-85,180,85],"tiles":{{"":["http://{addr}/rev_b.tif"]}}}}"#
             );
             move |req| {
-                use cogzilla_tiler::deps::io::test_http::MockResponse;
+                use cogzilla_io::test_http::MockResponse;
                 let (ct, payload): (&str, Vec<u8>) = match req.path.as_str() {
                     "/shared-mosaic.json" => {
                         let hit = mosaic_hits.fetch_add(1, Ordering::AcqRel);
@@ -352,11 +352,11 @@ async fn two_engines_serving_different_mosaicjson_revisions_produce_distinct_til
     let uri = format!("{}/shared-mosaic.json", server.url());
 
     let engine_a = Arc::new(TileEngine::with_store_and_tile_cache(
-        Arc::new(cogzilla_tiler::deps::io::CogStore::new(1024 * 1024)),
+        Arc::new(cogzilla_tiler::CogStore::new(1024 * 1024)),
         1024 * 1024,
     ));
     let engine_b = Arc::new(TileEngine::with_store_and_tile_cache(
-        Arc::new(cogzilla_tiler::deps::io::CogStore::new(1024 * 1024)),
+        Arc::new(cogzilla_tiler::CogStore::new(1024 * 1024)),
         1024 * 1024,
     ));
 
@@ -412,7 +412,7 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
     let tif_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64(
         &[120.0; 16],
         1,
-        cogzilla_tiler::deps::raster::SampleType::Uint8,
+        cogzilla_tiler::SampleType::Uint8,
         cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(
             4,
             4,
@@ -438,7 +438,7 @@ async fn mosaic_partial_results_surface_failed_assets_and_disable_caching_2030()
         &cogzilla_tiff::geotiff::write_geotiff_typed_f64(
             &[60.0; 64],
             1,
-            cogzilla_tiler::deps::raster::SampleType::Uint8,
+            cogzilla_tiler::SampleType::Uint8,
             cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(
                 8,
                 8,

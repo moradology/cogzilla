@@ -335,7 +335,6 @@ impl AlgorithmDef {
     }
 
     /// True for terrain/DEM algorithms that do not support `rescale=auto` / percentile rescaling.
-    #[cfg(any(feature = "zarr", feature = "server-compat"))]
     pub(crate) const fn rejects_percentile_rescale(&self) -> bool {
         matches!(self.kind, AlgorithmKind::Dem)
     }

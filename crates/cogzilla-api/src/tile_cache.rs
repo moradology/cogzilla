@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::io::{ByteBudget, CogSourceVersion, EvictTarget, SampledCandidates, SyncMap};
+use cogzilla_tiler::{ByteBudget, CogSourceVersion, EvictTarget, SampledCandidates, SyncMap};
 use dashmap::DashMap;
 use hyper::header::{HeaderName, HeaderValue};
 use tokio::sync::watch;
@@ -612,7 +612,7 @@ impl TileCache {
                         // Idle until the render that owns this tile finishes; that render
                         // reports its own local work to admission control.
                         let res = {
-                            let _wait = cogzilla_tiler::deps::io::track_upstream_wait();
+                            let _wait = cogzilla_tiler::track_upstream_wait();
                             rx.wait_for(Option::is_some)
                                 .await
                                 .ok()

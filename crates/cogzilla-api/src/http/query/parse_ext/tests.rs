@@ -1,8 +1,8 @@
 use super::*;
 use crate::http::query::HistogramBinsSpec;
 use crate::http::query::parse_query;
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
-use cogzilla_tiler::deps::proj::CrsModel;
+use cogzilla_tiler::Selection;
+use cogzilla_tiler::CrsModel;
 use cogzilla_tiff::{Compression, Predictor};
 
 fn run_ext(pairs: &[(&str, &str)]) -> (ParsedQuery, Vec<QueryParseError>) {
