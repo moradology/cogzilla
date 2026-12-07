@@ -53,7 +53,7 @@ pub enum BandAlgorithm {
     },
     Slope { buffer: usize, z: f64 },
     Aspect { buffer: usize, z: f64 },
-    KernelDem { algorithm: DemAlgorithm, name: &'static str, buffer: usize },
+    KernelDem { algorithm: DemAlgorithm, buffer: usize },
     Contours { increment: f64, thickness: f64, minz: f64, maxz: f64 },
     Speckle(SpeckleAlgorithm),
     LuptonRgb { q: f32, stretch: f32, minimum: [f32; 3] },
@@ -165,7 +165,6 @@ impl BandAlgorithm {
                 dem.penumbra_deg = num("penumbra_deg", DEFAULT_PENUMBRA_DEG).clamp(0.0, 10.0) as f32;
                 return Ok(resolve_dem_algorithm(def.id, &dem).map(|algorithm| Self::KernelDem {
                     algorithm,
-                    name: def.name,
                     buffer: if def.id == AlgorithmId::Curvature { buf() } else { 0 },
                 }));
             }

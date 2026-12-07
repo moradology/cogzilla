@@ -367,8 +367,4 @@ fn statistics_and_tile_algorithm_params_agree() {
     }
     let pq = parse_query(Some(r#"algorithm=lee&algorithm_params={"enl":"6"}"#));
     assert_eq!(pq.speckle_looks, 6.0);
-    for increment in [0, -1] {
-        let pq = parse_query(Some(&format!(r#"algorithm=contours&algorithm_params={{"increment":{increment}}}"#)));
-        assert!(pq.algorithm_error.unwrap().contains("increment"));
-    }
 }

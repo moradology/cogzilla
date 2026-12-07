@@ -1214,7 +1214,6 @@ pub(crate) fn promote_by_last_band_style(
 /// Resolve the `absent` nodata sentinel for a scene from an explicit override or a COG header.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn scene_absent_f64(nodata_override: Option<f64>, cog: &OpenedCog) -> f64 {
     nodata_override
         .or(cog.index.nodata_f64)
@@ -1233,7 +1232,6 @@ pub(crate) fn selection_sample_type(method: Selection) -> Option<SampleType> {
 
 /// Resolve the typed `.npy` [`SampleType`] for `f64` mosaic outputs.
 #[inline]
-#[allow(dead_code)]
 pub(crate) fn resolve_f64_npy_sample_type(
     method: Selection,
     scene_count: usize,
