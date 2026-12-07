@@ -69,6 +69,28 @@ CFG_TEST_MOD_RE = re.compile(
     r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"
 )
 COGSTORE_WORD_RE = re.compile(r"\bCogStore\b")
+TILER_DEPS_REF_RE = re.compile(r"\bcogzilla_tiler::deps::([a-z0-9_]+)\b")
+CALLBACK_STRUCT_RE = re.compile(r"(?m)\bpub\s+struct\s+([A-Za-z0-9_]*Callbacks)\s*<([^>]+)>")
+JSON_VALUE_RE = re.compile(r"\b(?:serde_json::Value|JsonValue)\b")
+HANDLE_STRUCTS = (
+    ("CogStore", "cogzilla-io"),
+    ("TilerContext", "cogzilla-tiler"),
+    ("RasterBuffer", "cogzilla-tiler"),
+)
+# Symbols legitimately re-exported by a mid-layer crate from `cogzilla_raster` and
+# then re-exported at `cogzilla_tiler` root (same underlying type, not a collision).
+TRANSITIVE_RASTER_REEXPORTS = frozenset({
+    "Affine2D",
+    "Crs",
+    "DemAlgorithm",
+    "ErrorKind",
+    "LonSpan",
+    "PansharpenParams",
+    "RpcCoeffs",
+    "TileCoord",
+    "WEB_MERCATOR_MAX_LAT",
+    "WorkError",
+})
 
 
 def load_cargo_metadata() -> dict[str, Any]:
@@ -410,6 +432,144 @@ def measure_frontend_direct_lower_crate_deps(meta: dict[str, Any]) -> list[str]:
     return hits
 
 
+def measure_tiler_deps_refs_by_crate(
+    crates_dir: pathlib.Path, excluded_paths: set[pathlib.Path]
+) -> dict[str, list[str]]:
+    by_sub: dict[str, list[str]] = {}
+    for fe in FRONTEND_CRATES:
+        src_dir = crates_dir / fe / "src"
+        for p in iter_non_test_rs_files(src_dir, excluded_paths):
+            rel = p.relative_to(REPO_ROOT).as_posix()
+            cleaned = strip_cfg_test(
+                strip_comments_and_literals(p.read_text(encoding="utf-8"))
+            )
+            for m in TILER_DEPS_REF_RE.finditer(cleaned):
+                sub = m.group(1)
+                line = cleaned.count("\n", 0, m.start()) + 1
+                by_sub.setdefault(sub, []).append(f"{rel}:{line}: deps::{sub}")
+    return by_sub
+
+
+def measure_callback_generic_params(
+    crates_dir: pathlib.Path, excluded_paths: set[pathlib.Path]
+) -> list[str]:
+    hits: list[str] = []
+    src_dir = crates_dir / "cogzilla-tiler" / "src"
+    for p in iter_non_test_rs_files(src_dir, excluded_paths):
+        rel = p.relative_to(REPO_ROOT).as_posix()
+        cleaned = strip_cfg_test(
+            strip_comments_and_literals(p.read_text(encoding="utf-8"))
+        )
+        for m in CALLBACK_STRUCT_RE.finditer(cleaned):
+            struct_name = m.group(1)
+            line = cleaned.count("\n", 0, m.start()) + 1
+            for param in m.group(2).split(","):
+                param = param.strip()
+                if param and not param.startswith("'"):
+                    hits.append(f"{rel}:{line}: {struct_name}<{param}>")
+    return hits
+
+
+def measure_pub_fields_on_handles(
+    crates_dir: pathlib.Path, excluded_paths: set[pathlib.Path]
+) -> list[str]:
+    hits: list[str] = []
+    for struct_name, crate_name in HANDLE_STRUCTS:
+        pat = re.compile(rf"(?m)\bpub\s+struct\s+{struct_name}\b[^{{]*\{{")
+        src_dir = crates_dir / crate_name / "src"
+        for p in iter_non_test_rs_files(src_dir, excluded_paths):
+            rel = p.relative_to(REPO_ROOT).as_posix()
+            cleaned = strip_comments_and_literals(p.read_text(encoding="utf-8"))
+            m = pat.search(cleaned)
+            if not m:
+                continue
+            depth = 1
+            i = m.end()
+            while i < len(cleaned) and depth > 0:
+                if cleaned[i] == "{":
+                    depth += 1
+                elif cleaned[i] == "}":
+                    depth -= 1
+                i += 1
+            body = cleaned[m.end() : i - 1]
+            skip_next = False
+            for raw_line in body.splitlines():
+                stripped = raw_line.strip()
+                if CFG_TEST_RE.search(stripped):
+                    skip_next = True
+                    continue
+                if skip_next:
+                    if stripped and not stripped.startswith("#["):
+                        skip_next = False
+                    continue
+                fm = re.match(r"pub\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*:", stripped)
+                if fm:
+                    hits.append(f"{rel}: {struct_name}.{fm.group(1)}")
+    return hits
+
+
+def _root_exports(lib_rs: pathlib.Path) -> dict[str, str]:
+    txt = strip_cfg_test(strip_comments_and_literals(lib_rs.read_text(encoding="utf-8")))
+    out: dict[str, str] = {}
+    for m in re.finditer(r"(?ms)^[ \t]*pub\s+use\s+([^;]+);", txt):
+        stmt = m.group(1).strip()
+        if "{" in stmt:
+            prefix, rest = stmt.split("{", 1)
+            prefix = prefix.strip().rstrip(":")
+            inner = rest.rsplit("}", 1)[0]
+            for item in inner.split(","):
+                item = item.strip()
+                if not item or item == "self":
+                    continue
+                name = (
+                    item.split(" as ")[-1].strip()
+                    if " as " in item
+                    else item.split("::")[-1].strip()
+                )
+                out[name] = f"{prefix}::{item}"
+        else:
+            name = (
+                stmt.split(" as ")[-1].strip()
+                if " as " in stmt
+                else stmt.split("::")[-1].strip()
+            )
+            out[name] = stmt
+    for m in re.finditer(
+        r"(?m)^[ \t]*pub\s+(?:struct|enum|trait|fn|type|const)\s+([A-Za-z_][A-Za-z0-9_]*)",
+        txt,
+    ):
+        out[m.group(1)] = f"local::{m.group(1)}"
+    return out
+
+
+def measure_root_export_name_collisions(crates_dir: pathlib.Path) -> list[str]:
+    raster_exp = _root_exports(crates_dir / "cogzilla-raster" / "src" / "lib.rs")
+    tiler_exp = _root_exports(crates_dir / "cogzilla-tiler" / "src" / "lib.rs")
+    hits: list[str] = []
+    for name in sorted(set(raster_exp) & set(tiler_exp)):
+        src = tiler_exp[name]
+        if "cogzilla_raster" in src or name in TRANSITIVE_RASTER_REEXPORTS:
+            continue
+        hits.append(f"{name}: raster({raster_exp[name]}) vs tiler({src})")
+    return hits
+
+
+def measure_json_value_in_tiler_sigs(
+    crates_dir: pathlib.Path, excluded_paths: set[pathlib.Path]
+) -> list[str]:
+    hits: list[str] = []
+    src_dir = crates_dir / "cogzilla-tiler" / "src"
+    for p in iter_non_test_rs_files(src_dir, excluded_paths):
+        rel = p.relative_to(REPO_ROOT).as_posix()
+        cleaned = strip_cfg_test(
+            strip_comments_and_literals(p.read_text(encoding="utf-8"))
+        )
+        for line, is_pub, name, sig in extract_fn_signatures(cleaned):
+            if is_pub and JSON_VALUE_RE.search(sig):
+                hits.append(f"{rel}:{line}: fn {name}")
+    return hits
+
+
 def check_ratchet(
     name: str, limit: int, hits: list[str], notes: list[str]
 ) -> bool:
@@ -458,6 +618,16 @@ def main() -> int:
         "frontend_direct_lower_crate_deps": measure_frontend_direct_lower_crate_deps(
             meta
         ),
+        "callback_generic_params": measure_callback_generic_params(
+            crates_dir, excluded_paths
+        ),
+        "pub_fields_on_handles": measure_pub_fields_on_handles(
+            crates_dir, excluded_paths
+        ),
+        "root_export_name_collisions": measure_root_export_name_collisions(crates_dir),
+        "json_value_in_tiler_sigs": measure_json_value_in_tiler_sigs(
+            crates_dir, excluded_paths
+        ),
     }
 
     for ratchet_name, hits in measurements.items():
@@ -467,6 +637,14 @@ def main() -> int:
             )
             return 2
         if not check_ratchet(ratchet_name, ratchets[ratchet_name], hits, notes):
+            ok = False
+
+    deps_limits: dict[str, int] = config.get("tiler_deps_refs_by_crate", {})
+    deps_actual = measure_tiler_deps_refs_by_crate(crates_dir, excluded_paths)
+    for sub in sorted(set(deps_limits) | set(deps_actual)):
+        limit = deps_limits.get(sub, 0)
+        hits = deps_actual.get(sub, [])
+        if not check_ratchet(f"tiler_deps_refs[{sub}]", limit, hits, notes):
             ok = False
 
     if notes:
