@@ -25,10 +25,10 @@ python3 benches/plot_benchmarks.py                                              
 ## 1. Real cloud I/O
 
 <p align="center">
-  <img src="../assets/bench-io-cold-remote.png" alt="Cold first view and pan on real public S3 COGs, Google ARCO-ERA5 Zarr v2 and NOAA GFS Zarr v3, with 0 ms and 3 ms request merging against TiTiler 2.5" width="100%" />
+  <img src="../assets/bench-io-cold-remote.png" alt="Cold first view and pan on real public S3 COGs, Google ARCO-ERA5 Zarr v2 and AlphaEarth S3 Zarr v3, with 0 ms and 3 ms request merging against TiTiler 2.5" width="100%" />
 </p>
 
-**What was run.** For each dataset a new server shows a cold 4×4 view (16 tiles requested at once) and then pans right (8 more tiles). `cogzilla` was run with request merging off (0 ms) and on (3 ms, `COGZILLA_RANGE_COALESCE_MS=3`); merging combines nearby range requests that arrive within that window. Zarr data is at zoom 4, COGs at zoom 11. TiTiler was not run on the NOAA GFS Zarr v3 dataset (the harness only runs the `titiler.xarray` baseline on the Zarr v2 data), so that row has no baseline.
+**What was run.** For each dataset a new server shows a cold 4×4 view (16 tiles requested at once) and then pans right (8 more tiles). `cogzilla` was run with request merging off (0 ms) and on (3 ms, `COGZILLA_RANGE_COALESCE_MS=3`); merging combines nearby range requests that arrive within that window. COGs are at zoom 11, ARCO-ERA5 / NOAA GFS Zarr at zoom 4, and AlphaEarth S3 Zarr v3 at zoom 12. TiTiler 2.5 (`titiler.xarray` / `obstore`) returns `500` on NOAA GFS (`data.dynamical.org` serves `zarr.json` without `Content-Length`; see [titiler-divergences.md](titiler-divergences.md#114-chunked--missing-content-length-https-zarr-v3-stores)), so AlphaEarth on AWS S3 provides the head-to-head Zarr v3 baseline.
 
 **First 4×4 view, milliseconds.**
 
@@ -39,7 +39,8 @@ python3 benches/plot_benchmarks.py                                              
 | USGS 3DEP DEM (S3, COG) | 1,150 (1,139–1,255) | 1,186 (1,163–1,230) | 2,651 (2,211–3,451) |
 | Copernicus DEM 30 m (S3, COG) | 2,712 (2,229–3,265) | 2,458 (2,445–2,470) | 2,678 (2,654–2,908) |
 | Google ARCO-ERA5 (GCS, Zarr v2) | 658 (655–663) | 656 (652–851) | 1,963 (1,784–2,061) |
-| NOAA GFS (HTTPS, Zarr v3) | 1,604 (1,599–1,744) | 1,626 (1,613–1,642) | not run |
+| AlphaEarth Mosaic (S3, sharded Zarr v3) | 20,475 (20,212–22,683) | 22,033 (20,942–22,411) | 51,726 (42,044–52,675) |
+| NOAA GFS (HTTPS, sharded Zarr v3) | 1,604 (1,599–1,744) | 1,626 (1,613–1,642) | `500` (`obstore`) |
 
 **Pan right (8 tiles), milliseconds.**
 
@@ -50,7 +51,8 @@ python3 benches/plot_benchmarks.py                                              
 | USGS 3DEP DEM (S3, COG) | 555 (515–748) | 651 (576–802) | 1,605 (1,572–2,095) |
 | Copernicus DEM 30 m (S3, COG) | 3,311 (1,935–4,003) | 4,628 (2,076–4,664) | 3,111 (1,605–4,288) |
 | Google ARCO-ERA5 (GCS, Zarr v2) | 41 (38–41) | 40 (40–41) | 795 (602–958) |
-| NOAA GFS (HTTPS, Zarr v3) | 752 (724–811) | 795 (522–814) | not run |
+| AlphaEarth Mosaic (S3, sharded Zarr v3) | 24,589 (22,783–25,358) | 24,115 (23,027–25,307) | 9,135 (8,305–9,510) |
+| NOAA GFS (HTTPS, sharded Zarr v3) | 752 (724–811) | 795 (522–814) | `500` (`obstore`) |
 
 **Origin range requests for the first view (`cogzilla` only; TiTiler's are not counted in this harness).**
 
@@ -61,9 +63,10 @@ python3 benches/plot_benchmarks.py                                              
 | USGS 3DEP DEM (S3, COG) | 10 (10–11) | 9 (9–10) |
 | Copernicus DEM 30 m (S3, COG) | 8 (8–8) | 8 (8–8) |
 | Google ARCO-ERA5 (GCS, Zarr v2) | 13 (13–13) | 13 (13–13) |
-| NOAA GFS (HTTPS, Zarr v3) | 15 (15–15) | 15 (15–15) |
+| AlphaEarth Mosaic (S3, sharded Zarr v3) | 294 (293–295) | 296 (295–297) |
+| NOAA GFS (HTTPS, sharded Zarr v3) | 15 (15–15) | 15 (15–15) |
 
-**MiB fetched for the first view (`cogzilla` only; equal rounded medians with and without merging).**
+**MiB fetched for the first view (`cogzilla` only).**
 
 | Dataset | `cogzilla` 0 ms | `cogzilla` 3 ms |
 | :--- | ---: | ---: |
@@ -72,7 +75,8 @@ python3 benches/plot_benchmarks.py                                              
 | USGS 3DEP DEM (S3, COG) | 9.02 (9.01–9.02) | 9.02 (9.02–9.02) |
 | Copernicus DEM 30 m (S3, COG) | 13.21 (13.21–13.21) | 13.21 (13.21–13.21) |
 | Google ARCO-ERA5 (GCS, Zarr v2) | 2.29 (2.29–2.29) | 2.29 (2.29–2.29) |
-| NOAA GFS (HTTPS, Zarr v3) | 9.36 (9.36–9.36) | 9.36 (9.36–9.36) |
+| AlphaEarth Mosaic (S3, sharded Zarr v3) | 542.4 (540.5–544.5) | 548.5 (546.7–549.4) |
+| NOAA GFS (HTTPS, sharded Zarr v3) | 9.36 (9.36–9.36) | 9.36 (9.36–9.36) |
 
 **Peak memory, MiB, for the view and pan together.**
 
@@ -83,7 +87,8 @@ python3 benches/plot_benchmarks.py                                              
 | USGS 3DEP DEM (S3, COG) | 94 (92–95) | 94 (94–98) | 2,140 (2,119–2,143) |
 | Copernicus DEM 30 m (S3, COG) | 140 (134–141) | 141 (138–142) | 2,132 (2,128–2,137) |
 | Google ARCO-ERA5 (GCS, Zarr v2) | 62 (60–64) | 74 (72–80) | 2,394 (2,391–2,399) |
-| NOAA GFS (HTTPS, Zarr v3) | 159 (148–163) | 158 (150–174) | not run |
+| AlphaEarth Mosaic (S3, sharded Zarr v3) | 536 (534–541) | 541 (539–545) | 10,973 (10,750–11,100) |
+| NOAA GFS (HTTPS, sharded Zarr v3) | 159 (148–163) | 158 (150–174) | `500` (`obstore`) |
 
 **Server CPU-seconds for the view and pan together.**
 
@@ -94,12 +99,14 @@ python3 benches/plot_benchmarks.py                                              
 | USGS 3DEP DEM (S3, COG) | 0.13 (0.13–0.14) | 0.14 (0.13–0.14) | 6.42 (6.24–6.52) |
 | Copernicus DEM 30 m (S3, COG) | 0.17 (0.16–0.17) | 0.17 (0.17–0.17) | 2.57 (2.54–2.72) |
 | Google ARCO-ERA5 (GCS, Zarr v2) | 0.25 (0.25–0.25) | 0.25 (0.24–0.25) | 4.42 (4.41–4.43) |
-| NOAA GFS (HTTPS, Zarr v3) | 0.37 (0.36–0.37) | 0.36 (0.34–0.37) | not run |
+| AlphaEarth Mosaic (S3, sharded Zarr v3) | 7.82 (7.74–7.88) | 7.82 (7.75–7.84) | 16.68 (16.61–16.82) |
+| NOAA GFS (HTTPS, sharded Zarr v3) | 0.37 (0.36–0.37) | 0.36 (0.34–0.37) | `500` (`obstore`) |
 
 **Reading it.**
 
 - On the Sentinel-2 and USGS 3DEP COGs, `cogzilla` is 1.4–2.2× faster on the first view (3 ms setting) and 2.5–3.6× faster on the pan, using 77–94 MiB where TiTiler's workers use about 2.0–2.1 GiB, and 0.11–0.15 CPU-seconds where TiTiler uses 2.65–6.42.
-- On ARCO-ERA5 the first view is 3.0× faster and the pan is about 20× faster: it needs no network requests at all, because the view already fetched every chunk the pan touches.
+- On ARCO-ERA5 (Zarr v2) the first view is 3.0× faster and the pan is about 20× faster: it needs no network requests at all, because the view already fetched every chunk the pan touches.
+- On AlphaEarth Mosaic (64-band sharded GeoZarr v3 on S3), `cogzilla` is **2.5× faster** on the cold viewport (`20.5 s` vs `51.7 s`), uses **2.1× less CPU** (`7.8 s` vs `16.7 s`), and uses **20.5× less RAM** (`536 MiB` vs `10.7 GiB`). On the subsequent pan, TiTiler is faster (`9.1 s` vs `24.6 s`) because its 10 workers retain ~10.7 GiB of decoded chunks in memory, whereas `cogzilla` stays bounded at `536 MiB` and re-fetches chunks evicted from its default cache.
 - A 3 ms merging window cut the number of origin requests on the Sentinel-2 files from about 13 to about 10 and made the first view 14–18% faster. On the other datasets it made no useful difference, which is why it is off by default.
 
 ## 2. CPU and core scaling

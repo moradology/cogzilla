@@ -22,8 +22,10 @@ S2_BBOX, DEM_BBOX = (-104.90, 39.75, -103.85, 40.55), (-105.90, 39.10, -105.10, 
 DEM_RESCALE = "rescale=1500,4300&colormap_name=terrain"
 ERA5 = "https://storage.googleapis.com/gcp-public-data-arco-era5/ar/1959-2022-full_37-1h-0p25deg-chunk-1.zarr-v2"
 GFS = "https://data.dynamical.org/noaa/gfs/forecast/latest.zarr"
+AEF = "https://s3.us-west-2.amazonaws.com/us-west-2.opendata.source.coop/tge-labs/aef-mosaic"
 ERA5_SEL = quote("time=nearest::2020-01-01T00:00:00", safe="")
 GFS_SEL = "&".join(f"sel={quote(s, safe='')}" for s in ("init_time=nearest::2026-12-06T00:00:00", "lead_time=0"))
+AEF_SEL = "sel=time=2024&sel=band=A00"
 
 # name -> (source, ext, query, bbox, zoom, route, titiler_runs)
 WORKLOADS = {
@@ -36,6 +38,8 @@ WORKLOADS = {
                   DEM_BBOX, 11, "cog", True),
     "zarr_v2_arco_era5": (ERA5, "png", f"variable=2m_temperature&sel={ERA5_SEL}&rescale=240,315&colormap_name=viridis",
                           (-115.0, 28.0, -75.0, 48.0), 4, "zarr", True),
+    "zarr_v3_aef": (AEF, "png", f"variable=embeddings&{AEF_SEL}&rescale=-127,127&colormap_name=viridis",
+                    S2_BBOX, 12, "zarr", True),
     "zarr_v3_gfs": (GFS, "png", f"variable=temperature_2m&{GFS_SEL}&rescale=-25,40&colormap_name=rdylbu_r",
                     (-115.0, 28.0, -75.0, 48.0), 4, "zarr", False),
 }

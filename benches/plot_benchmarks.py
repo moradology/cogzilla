@@ -59,7 +59,7 @@ GPU_NAMES = {
 }
 CLOUD_NAMES = {
     "s2_b08": "Sentinel-2 B08", "s2_tci": "Sentinel-2 TCI", "dem_3dep": "USGS 3DEP DEM", "dem_cop30": "Copernicus GLO-30",
-    "zarr_v2_arco_era5": "ARCO-ERA5\nZarr v2", "zarr_v3_gfs": "NOAA GFS\nZarr v3",
+    "zarr_v2_arco_era5": "ARCO-ERA5\nZarr v2", "zarr_v3_aef": "AlphaEarth\nS3 Zarr v3", "zarr_v3_gfs": "NOAA GFS\nZarr v3",
 }
 
 
@@ -252,7 +252,9 @@ def chart_io(run: Run, out: Path):
 def chart_io_cloud(run: Run, out: Path):
     """Real S3/GCS workloads: cold 4x4 viewport latency (left), total CPU-seconds + peak RSS (right)."""
     d = run.load("real_cloud_io")
-    keys = [k for k in d if not k.startswith("_") and S(d, k, "variants", "cogzilla_c0", "viewport_ms")]
+    keys = [k for k in d if not k.startswith("_") and S(d, k, "variants", "cogzilla_c0", "viewport_ms") and S(d, k, "variants", "titiler", "viewport_ms")]
+    if not keys:
+        keys = [k for k in d if not k.startswith("_") and S(d, k, "variants", "cogzilla_c0", "viewport_ms")]
     if not keys:
         return print("skip bench-io-cold-remote.png: real_cloud_io.json has no viewport data")
     variants = [("cogzilla_c0", "cogzilla (default, 0 ms coalesce)", BLUE),
@@ -276,18 +278,22 @@ def chart_io_cloud(run: Run, out: Path):
             res_lbl.append(f"{name}\n{fmt_mem(med(c_rss))} peak RSS\nno TiTiler run\n")
     fig, axes = new_fig(1, 2, 16, 6.8)
     ax = axes[0, 0]
-    grouped(ax, keys, variants, lambda k, v: get(k, v, "viewport_ms"), run, lambda v: f"{v:.0f}",
-            "Cold 4×4 viewport latency (ms)", lat_lbl)
+    fmt_ms = lambda v: f"{v / 1000:.1f}s" if v >= 10000 else f"{v:.0f}"
+    grouped(ax, keys, variants, lambda k, v: get(k, v, "viewport_ms"), run, fmt_ms,
+            "Cold 4×4 viewport latency (ms, log scale)", lat_lbl)
+    ax.set_yscale("log")
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 1000:g}s" if v >= 1000 else f"{v:g}ms"))
+    ax.set_ylim(200, 150_000)
     h, l = swatches(variants)
-    top_legend(ax, h, l, "Cold 4×4 viewport latency (ms)", ncol=1)
+    top_legend(ax, h, l, "Cold 4×4 viewport latency (log scale)", ncol=1)
     ax = axes[0, 1]
-    grouped(ax, keys, variants, lambda k, v: get(k, v, "cpu_s"), run, lambda v: f"{v:.2f}",
+    grouped(ax, keys, variants, lambda k, v: get(k, v, "cpu_s"), run, lambda v: f"{v:.1f}" if v >= 10 else f"{v:.2f}",
             "Total CPU-seconds (log scale)", res_lbl)
     ax.set_yscale("log")
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
-    ax.set_ylim(0.04, 40)
+    ax.set_ylim(0.04, 60)
     top_legend(ax, h, l, "Total CPU-seconds for the cold viewport + pan (log) · peak RSS below", ncol=1)
-    sub = "Cold 4×4 viewport (z11 COG / z4 Zarr, 16 tiles) then an 8-tile pan against public S3/GCS data, fresh process per trial."
+    sub = "Cold 4×4 viewport (16 tiles) then an 8-tile pan against public S3/GCS COGs and Zarr v2/v3, fresh process per trial."
     if cpu_x and rss_x:
         sub = (f"Real cloud data: cogzilla uses {rng(cpu_x)} less CPU and {rng(rss_x)} less peak RSS than TiTiler"
                + (f", with {rng(lat_x)} lower cold-viewport latency. " if lat_x and min(lat_x) >= 1 else ". ")
