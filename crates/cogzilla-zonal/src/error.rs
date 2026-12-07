@@ -26,8 +26,8 @@ impl ZonalError {
             Self::BadRequest(_)
             | Self::SingularTransform
             | Self::InvalidGeometry(_)
-            | Self::InvalidClassId { .. } => ErrorKind::InvalidInput,
-            Self::UnsupportedGeometry { .. } => ErrorKind::Unsupported,
+            | Self::InvalidClassId { .. }
+            | Self::UnsupportedGeometry { .. } => ErrorKind::InvalidInput,
             Self::AllocationLimitExceeded { .. } => ErrorKind::LimitExceeded,
         }
     }

@@ -25,7 +25,7 @@ fn zonal_error_kind_classifies_every_variant() {
             mode: "FractionalCoverage",
         }
         .kind(),
-        ErrorKind::Unsupported
+        ErrorKind::InvalidInput
     );
     assert_eq!(
         ZonalError::AllocationLimitExceeded {
