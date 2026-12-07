@@ -1611,10 +1611,10 @@ export class SharedFetchPool {
       flushBytes: cfg.flushBytes ?? 64 * 1024 * 1024,
       extendOnSameUrl: cfg.extendOnSameUrl ?? true,
       streaming: cfg.streaming ?? true,
-      targetParallelSpans: cfg.targetParallelSpans ?? 4,
+      targetParallelSpans: cfg.targetParallelSpans ?? 5,
       minParallelSpanBytes: cfg.minParallelSpanBytes ?? 256 * 1024,
       balanceSpans: cfg.balanceSpans ?? true,
-      minSplitSpanBytes: cfg.minSplitSpanBytes ?? 3500 * 1024,
+      minSplitSpanBytes: cfg.minSplitSpanBytes ?? 2400 * 1024,
       headerFastPath: cfg.headerFastPath ?? true,
       hedgeMs: cfg.hedgeMs ?? 0,
       bodyStallMs: cfg.bodyStallMs ?? 0,
@@ -1764,54 +1764,19 @@ export class SharedFetchPool {
   }
 
   _flushAdaptiveGroup(group, cfg) {
-    // Co-flush any sibling pending groups on the same origin (e.g. multi-band NDVI
-    // B08.tif + B04.tif) and dispatch spans round-robin so all bands share warm sockets.
-    const groups = [group];
-    let groupOrigin = null;
-    try { groupOrigin = new URL(group.url).origin; } catch { /* ignore */ }
-    if (groupOrigin && this._adaptiveGroups && this._adaptiveGroups.size > 0) {
-      for (const [k, other] of Array.from(this._adaptiveGroups.entries())) {
-        if (other === group || other.flushed) continue;
-        try {
-          if (new URL(other.url).origin === groupOrigin) {
-            other.flushed = true;
-            if (other.timer != null) {
-              clearTimeout(other.timer);
-              other.timer = null;
-            }
-            this._adaptiveGroups.delete(k);
-            groups.push(other);
-          }
-        } catch { /* ignore */ }
-      }
-    }
-
-    const plans = [];
-    for (const g of groups) {
-      const plan = this._planAdaptiveGroup(g, cfg, groups.length);
-      if (plan) plans.push(plan);
-    }
-    if (plans.length === 0) return;
-
-    // Sort plans by earliest-arriving item so the center-viewport band dispatches first,
-    // then interleave wire spans round-robin across co-flushed same-origin URLs.
-    plans.sort((a, b) => a.minSeq - b.minSeq);
-    const maxLen = Math.max(...plans.map((p) => p.activeSpans.length));
-    for (let idx = 0; idx < maxLen; idx++) {
-      for (const plan of plans) {
-        if (idx < plan.activeSpans.length) {
-          this._dispatchPlannedSpan(plan.group, plan.activeSpans[idx], plan.assemblers, cfg);
-        }
-      }
+    const plan = this._planAdaptiveGroup(group, cfg);
+    if (!plan) return;
+    for (const ws of plan.activeSpans) {
+      this._dispatchPlannedSpan(plan.group, ws, plan.assemblers, cfg);
     }
   }
 
-  _planAdaptiveGroup(group, cfg, siblingOriginCount = 1) {
+  _planAdaptiveGroup(group, cfg) {
     const live = group.items.filter((it) => !it.aborted && !it.signal?.aborted);
     if (live.length === 0) return null;
 
     live.sort((a, b) => a.start - b.start);
-    const baseParallel = cfg.targetParallelSpans ?? 4;
+    const baseParallel = cfg.targetParallelSpans ?? 5;
     let targetParallel = baseParallel;
     if (baseParallel > 2) {
       let groupOrigin = null;
@@ -1833,9 +1798,8 @@ export class SharedFetchPool {
             } catch { /* ignore */ }
           }
         }
-        const totalOriginUrls = Math.max(activeUrls.size, siblingOriginCount);
-        if (totalOriginUrls > 1) {
-          targetParallel = Math.max(2, Math.min(baseParallel, Math.floor(6 / totalOriginUrls)));
+        if (activeUrls.size > 1) {
+          targetParallel = Math.max(2, Math.min(baseParallel, Math.floor(6 / activeUrls.size)));
         }
       }
     }
@@ -1938,8 +1902,8 @@ export class SharedFetchPool {
     //    split the largest span >= `minSplitSpanBytes` at an internal item boundary near its
     //    midpoint so all available sockets finish in parallel without stragglers.
     if (balanceSpans) {
-      const splitTarget = targetParallel > 0 ? targetParallel : 4;
-      const minSplitBytes = cfg.minSplitSpanBytes ?? 3500 * 1024;
+      const splitTarget = targetParallel > 0 ? targetParallel : 5;
+      const minSplitBytes = cfg.minSplitSpanBytes ?? 2400 * 1024;
       const splitSpanAt = (span) => {
         const spanLen = span.end - span.start + 1;
         const mid = span.start + Math.floor(spanLen / 2) - 1;
@@ -2036,23 +2000,33 @@ export class SharedFetchPool {
       }
     }
 
-    // Dispatch spans containing the earliest-arriving (center-viewport) tiles first so
-    // center tiles claim the warm keep-alive TCP+TLS socket from the header GET (crushing
-    // TTFT & p50), with largest-span tie-breaking to minimize straggler tail.
-    let groupMinSeq = Infinity;
-    for (const ws of activeSpans) {
-      let sMin = Infinity;
-      for (const it of ws.items) {
-        if (it.seq < sMin) sMin = it.seq;
-      }
-      ws._minSeq = sMin;
-      if (sMin < groupMinSeq) groupMinSeq = sMin;
-    }
+    // Warm-socket dispatch ordering:
+    // - When spans are asymmetric (e.g. 1 unsplit ~3.2-4.0 MiB span alongside ~1.6-2.4 MiB
+    //   split spans), put the heaviest span on the warm keep-alive TCP+TLS socket (~180 ms
+    //   head start + ramped CWND) so all sockets finish together while streaming delivers
+    //   its first tile immediately.
+    // - When spans are symmetric, dispatch earliest-arriving (center-viewport) span first.
     if (balanceSpans && activeSpans.length > 1) {
-      activeSpans.sort((a, b) => (a._minSeq - b._minSeq) || ((b.end - b.start) - (a.end - a.start)));
+      let minLen = Infinity;
+      let maxLen = 0;
+      for (const ws of activeSpans) {
+        const len = ws.end - ws.start + 1;
+        if (len < minLen) minLen = len;
+        if (len > maxLen) maxLen = len;
+        let sMin = Infinity;
+        for (const it of ws.items) {
+          if (it.seq < sMin) sMin = it.seq;
+        }
+        ws._minSeq = sMin;
+      }
+      if (maxLen > minLen * 1.35) {
+        activeSpans.sort((a, b) => ((b.end - b.start) - (a.end - a.start)) || (a._minSeq - b._minSeq));
+      } else {
+        activeSpans.sort((a, b) => (a._minSeq - b._minSeq) || ((b.end - b.start) - (a.end - a.start)));
+      }
     }
 
-    return { group, activeSpans, assemblers, minSeq: groupMinSeq };
+    return { group, activeSpans, assemblers };
   }
 
   _dispatchPlannedSpan(group, ws, assemblers, cfg) {

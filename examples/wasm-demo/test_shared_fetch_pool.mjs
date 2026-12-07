@@ -2002,14 +2002,14 @@ test('Wave-packer falls back to single coherent fetch when split sub-spans retur
   assert.equal(calls, 3, '2 mismatched split spans + 1 coherent fallback fetch');
 });
 
-test('Wave-packer cold header fast-path dispatches on microtask and co-flushes same-origin URLs round-robin', async () => {
+test('Wave-packer cold header fast-path dispatches on microtask and orders warm-socket dispatch cleanly', async () => {
   const dispatchOrder = [];
   const pool = new SharedFetchPool({
     preflightGate: false,
     baseFetch: async (url, init) => {
       const r = parseExplicitRange(init.headers.get('range'));
       const len = r.end - r.start + 1;
-      dispatchOrder.push({ url, start: r.start, end: r.end });
+      dispatchOrder.push({ url, start: r.start, end: r.end, len });
       return new Response(new Uint8Array(len), {
         status: 206,
         headers: { 'content-range': `bytes ${r.start}-${r.end}/16777216`, 'content-length': String(len) },
@@ -2022,8 +2022,9 @@ test('Wave-packer cold header fast-path dispatches on microtask and co-flushes s
     maxDeadlineMs: 40,
     maxGapBytes: 32 * 1024,
     maxSpanBytes: 4 * 1024 * 1024,
-    targetParallelSpans: 4,
+    targetParallelSpans: 5,
     balanceSpans: true,
+    minSplitSpanBytes: 2400 * 1024,
     headerFastPath: true,
     streaming: true,
   });
@@ -2034,7 +2035,7 @@ test('Wave-packer cold header fast-path dispatches on microtask and co-flushes s
   const hdrMs = performance.now() - t0;
   assert.ok(hdrMs < 15, `cold header fast-path should dispatch via microtask, got ${hdrMs.toFixed(1)}ms`);
 
-  // 2. Multi-band same-origin spans (B08 + B04) co-flush round-robin, center-first (earliest arrival)
+  // 2. Symmetric disjoint spans dispatch earliest-arriving (center-viewport) span first
   dispatchOrder.length = 0;
   pool.setAdaptiveCoalesce({
     initialMs: 4,
@@ -2042,23 +2043,32 @@ test('Wave-packer cold header fast-path dispatches on microtask and co-flushes s
     maxDeadlineMs: 10,
     maxGapBytes: 32 * 1024,
     maxSpanBytes: 4 * 1024 * 1024,
-    targetParallelSpans: 4,
+    targetParallelSpans: 5,
     balanceSpans: true,
+    minSplitSpanBytes: 2400 * 1024,
     headerFastPath: true,
     streaming: true,
   });
   const MB = 1024 * 1024;
   await Promise.all([
-    // Center row arrives first (offset 4M), top row arrives second (offset 1M)
-    pool.fetch('https://s3.example/B08.tif', { headers: { Range: `bytes=${4 * MB}-${5 * MB - 1}` } }),
-    pool.fetch('https://s3.example/B04.tif', { headers: { Range: `bytes=${4 * MB}-${5 * MB - 1}` } }),
-    pool.fetch('https://s3.example/B08.tif', { headers: { Range: `bytes=${1 * MB}-${2 * MB - 1}` } }),
-    pool.fetch('https://s3.example/B04.tif', { headers: { Range: `bytes=${1 * MB}-${2 * MB - 1}` } }),
+    pool.fetch('https://s3.example/rgb.tif', { headers: { Range: `bytes=${4 * MB}-${5 * MB - 1}` } }),
+    pool.fetch('https://s3.example/rgb.tif', { headers: { Range: `bytes=${1 * MB}-${2 * MB - 1}` } }),
   ]);
-  assert.equal(dispatchOrder.length, 4);
-  // Round-robin: B08 center, B04 center, B08 top, B04 top
   assert.deepEqual(
-    dispatchOrder.map((d) => `${d.url.slice(-7)}@${d.start / MB}M`),
-    ['B08.tif@4M', 'B04.tif@4M', 'B08.tif@1M', 'B04.tif@1M'],
+    dispatchOrder.map((d) => d.start / MB),
+    [4, 1],
+    'symmetric spans must dispatch earliest-arriving center span first',
+  );
+
+  // 3. Asymmetric spans (>1.35x ratio) dispatch heaviest span first onto warm keep-alive socket
+  dispatchOrder.length = 0;
+  await Promise.all([
+    pool.fetch('https://s3.example/dem.tif', { headers: { Range: `bytes=${1 * MB}-${2 * MB - 1}` } }),
+    pool.fetch('https://s3.example/dem.tif', { headers: { Range: `bytes=${6 * MB}-${8 * MB - 1}` } }),
+  ]);
+  assert.deepEqual(
+    dispatchOrder.map((d) => d.len / MB),
+    [2, 1],
+    'asymmetric spans must dispatch heaviest span first onto warm keep-alive socket',
   );
 });
