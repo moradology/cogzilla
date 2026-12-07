@@ -552,6 +552,14 @@ pub fn parse_cog(bytes: &[u8]) -> Result<CogIndex, TiffError> {
     parse_cog_with_backing(Backing::Contiguous(bytes))
 }
 
+/// Read the original GDAL_NODATA text when rewriting a TIFF without changing dtype.
+pub(crate) fn read_nodata_tag(bytes: &[u8], index: &CogIndex) -> Result<Option<String>, TiffError> {
+    let reader = Reader { backing: Backing::Contiguous(bytes), bo: index.byte_order };
+    let (entries, _) = parse_ifd_entries(&reader, index.main_ifd_offset, index.is_bigtiff)?;
+    entries.iter().find(|entry| entry.tag == TAG_GDAL_NODATA)
+        .map(|entry| entry.read_ascii(&reader)).transpose()
+}
+
 /// Parse a TIFF/BigTIFF from a set of sparse `(file_offset, bytes)` chunks (e.g. non-COG remote
 /// GeoTIFFs whose IFDs live near the end of the file).
 ///

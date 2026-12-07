@@ -7,8 +7,9 @@ use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_auto_image};
 use crate::output::select::wrap_geotiff_fmt_with_nodata;
 
-/// GeoTIFF options for [`wrap_geotiff_fmt_with_nodata`]: skip intermediate compression/tiling when a
-/// downstream typed retype pass will rewrite the final GeoTIFF cleanly in a single pass.
+/// GeoTIFF options for [`wrap_geotiff_fmt_with_nodata`]: emit an uncompressed single-strip stage
+/// when a downstream typed retype pass will rewrite the final GeoTIFF (fallback paths that keep
+/// staged bytes apply the requested options via `reencode_staged_geotiff_if_needed`).
 #[inline]
 pub fn geotiff_stage_options(
     base_options: GeoTiffWriteOptions,
