@@ -383,7 +383,8 @@ def chart_aimd_knobs(run: Run, out: Path):
     variants = [("aimd_off", "AIMD off", SLATE), ("aimd_on", "AIMD on", BLUE)]
 
     if aimd:
-        ks = sorted(aimd, key=num_key)
+        ks = sorted([k for k in aimd if k.startswith(("rps=", "c="))], key=num_key)
+        is_open = any(k.startswith("rps=") for k in ks)
         xs = list(range(len(ks)))
         xl = [k.split("=")[-1] for k in ks]
 
@@ -401,7 +402,7 @@ def chart_aimd_knobs(run: Run, out: Path):
                 if h:
                     hs.append(h); ls.append(f"{name} · {yr.split(' (')[0]}")
             ax.set_xticks(xs, xl)
-            ax.set_xlabel("Offered concurrency (closed-loop clients)")
+            ax.set_xlabel("Offered arrival rate (open-loop req/s)" if is_open else "Offered concurrency (closed-loop clients)")
             ax.set_ylabel(yl + "  (solid)")
             ax2.set_ylabel(yr + "  (dashed)")
             if logy:
@@ -429,8 +430,8 @@ def chart_aimd_knobs(run: Run, out: Path):
                 continue
             rejected = ok and med(ok) == 0
             note = f"{med(pk):.0f} MiB" + ("\nrejected pre-alloc" if rejected else "")
-            ax.annotate(note, (x, med(pk)), xytext=(12, -6) if rejected else (0, -16), textcoords="offset points",
-                        ha="left" if rejected else "center", va="top", fontsize=7.5, color=INK)
+            ax.annotate(note, (x, med(pk)), xytext=(8, 12) if rejected else (0, -16), textcoords="offset points",
+                        ha="left" if rejected else "center", va="bottom" if rejected else "top", fontsize=7.5, color=INK)
         return []
 
     def knob_panel(ax, section, left, right, ttl, xlabel, yl, yr, lc, rc, xfmt, extra=None):
@@ -469,11 +470,14 @@ def chart_aimd_knobs(run: Run, out: Path):
 
     sub = "Adaptive concurrency limiting (A, B) and the cache and working-memory knobs (C, D), cogzilla only, 4-core pin for AIMD."
     if aimd:
-        hi = sorted(aimd, key=num_key)[-1]
-        off, on = S(aimd, hi, "aimd_off", "healthz_p99_ms"), S(aimd, hi, "aimd_on", "healthz_p99_ms")
-        r = ratio(off, on)
-        if r and r > 1:
-            sub = f"At {hi.split('=')[-1]} offered clients AIMD keeps /healthz p99 {fx(r)} lower ({med(on):.0f} vs {med(off):.0f} ms). " + sub
+        ks = sorted([k for k in aimd if k.startswith(("rps=", "c="))], key=num_key)
+        if ks:
+            hi = ks[-1]
+            off, on = S(aimd, hi, "aimd_off", "p99_ms"), S(aimd, hi, "aimd_on", "p99_ms")
+            r = ratio(off, on)
+            unit = "req/s" if hi.startswith("rps=") else "offered clients"
+            if r and r > 1:
+                sub = f"At {hi.split('=')[-1]} {unit} AIMD keeps 200 OK p99 {fx(r)} lower ({med(on):.0f} vs {med(off):.0f} ms). " + sub
     finish(fig, run, "bench-aimd-knobs.png", out, "Overload control and tuning knobs", sub)
 
 

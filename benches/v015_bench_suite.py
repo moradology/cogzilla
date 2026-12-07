@@ -347,43 +347,129 @@ def warm(urls: list[str], seconds: float = 2.0) -> None:
             c.get(u)
 
 
-async def _aimd_load(base: str, urls: list[str], conc: int, seconds: float) -> dict:
-    """Closed-loop keep-alive client recording per-status latencies, plus 100 ms /healthz probes."""
-    lat: dict[int, list[float]] = {}; health: list[float] = []; end = time.time() + seconds
+async def _http_req(r, w, path: str, timeout: float = 10.0) -> tuple[int, bool]:
+    w.write(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode()); await w.drain()
+    head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), timeout=timeout)
+    lines = head.decode().split("\r\n")
+    hd = {k.lower(): v.strip() for k, v in (l.split(":", 1) for l in lines[1:] if ":" in l)}
+    clen = int(hd.get("content-length", 0))
+    if clen:
+        await asyncio.wait_for(r.readexactly(clen), timeout=timeout)
+    return int(lines[0].split()[1]), hd.get("connection", "").lower() == "close"
 
-    async def req(r, w, path):
-        w.write(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode()); await w.drain()
-        head = await r.readuntil(b"\r\n\r\n"); lines = head.decode().split("\r\n")
-        hd = {k.lower(): v.strip() for k, v in (l.split(":", 1) for l in lines[1:] if ":" in l)}
-        await r.readexactly(int(hd.get("content-length", 0)))
-        return int(lines[0].split()[1]), hd.get("connection", "").lower() == "close"
 
-    async def conn():
-        return await asyncio.open_connection("127.0.0.1", int(base.rsplit(":", 1)[1]))
+async def _aimd_open_loop(base: str, urls: list[str], target_rps: int, seconds: float,
+                          max_in_flight: int = 512, timeout: float = 10.0) -> dict:
+    """Open-loop arrival-rate client with keep-alive pool + 100 ms /healthz probes."""
+    port = int(base.rsplit(":", 1)[1])
+    lat: dict[int, list[float]] = {}; health: list[float] = []
+    idle: list[tuple] = []; sem = asyncio.Semaphore(max_in_flight)
+    tasks: set[asyncio.Task] = set()
+    t_start = time.perf_counter(); t_end = t_start + seconds
+    stop_probe = False
 
-    async def worker(i):
-        r, w = await conn(); k = i
-        while time.time() < end:
-            t0 = time.perf_counter(); path = urls[k % len(urls)].removeprefix(base); k += conc
+    async def one(path: str):
+        try:
+            r, w = idle.pop() if idle else await asyncio.open_connection("127.0.0.1", port)
+            t0 = time.perf_counter()
             try:
-                code, close = await req(r, w, path)
-            except (asyncio.IncompleteReadError, ConnectionError):
+                code, close = await _http_req(r, w, path, timeout=timeout)
+            except (asyncio.IncompleteReadError, ConnectionError, asyncio.TimeoutError, OSError):
                 code, close = 0, True
             lat.setdefault(code, []).append((time.perf_counter() - t0) * 1e3)
-            if close: w.close(); r, w = await conn()
-        w.close()
+            if close:
+                try: w.close()
+                except Exception: pass
+            else:
+                idle.append((r, w))
+        except (ConnectionError, OSError):
+            lat.setdefault(0, []).append(0.0)
+        finally:
+            sem.release()
 
     async def probe():
-        r, w = await conn()
-        while time.time() < end:
+        r = w = None
+        while not stop_probe:
+            if r is None:
+                try: r, w = await asyncio.open_connection("127.0.0.1", port)
+                except OSError: await asyncio.sleep(0.05); continue
             t0 = time.perf_counter()
-            try: await req(r, w, "/healthz"); health.append((time.perf_counter() - t0) * 1e3)
-            except (asyncio.IncompleteReadError, ConnectionError): r, w = await conn()
+            try:
+                code, close = await _http_req(r, w, "/healthz", timeout=5.0)
+                if code == 200: health.append((time.perf_counter() - t0) * 1e3)
+                if close: w.close(); r = w = None
+            except (asyncio.IncompleteReadError, ConnectionError, asyncio.TimeoutError, OSError):
+                try: w.close()
+                except Exception: pass
+                r = w = None
             await asyncio.sleep(0.1)
-        w.close()
+        if w is not None:
+            try: w.close()
+            except Exception: pass
 
-    await asyncio.gather(probe(), *(worker(i) for i in range(conc)))
-    return {"lat": lat, "health": health, "elapsed": time.time() - (end - seconds)}
+    probe_task = asyncio.create_task(probe())
+    interval = 1.0 / target_rps
+    next_t = t_start; idx = 0; n_urls = len(urls)
+    while True:
+        now = time.perf_counter()
+        if now >= t_end: break
+        if next_t > now:
+            await asyncio.sleep(next_t - now)
+        next_t += interval
+        await sem.acquire()
+        if time.perf_counter() >= t_end:
+            sem.release(); break
+        path = urls[idx % n_urls].removeprefix(base); idx += 1
+        t = asyncio.create_task(one(path))
+        tasks.add(t); t.add_done_callback(tasks.discard)
+
+    if tasks:
+        _, pending = await asyncio.wait(tasks, timeout=3.0)
+        for p in pending: p.cancel()
+    elapsed = time.perf_counter() - t_start
+    stop_probe = True
+    await probe_task
+    for _, w in idle:
+        try: w.close()
+        except Exception: pass
+    return {"lat": lat, "health": health, "elapsed": elapsed}
+
+
+async def _aimd_class_isolation(base: str, tile_urls: list[str], heavy_urls: list[str],
+                                tile_rps: int = 150, heavy_conc: int = 24, seconds: float = 6.0) -> dict:
+    """Simultaneous Heavy (/bbox) flood + interactive Tile open-loop traffic + /healthz probes."""
+    port = int(base.rsplit(":", 1)[1])
+    heavy_lat: dict[int, list[float]] = {}
+    t_end = time.perf_counter() + seconds
+
+    async def heavy_worker(i: int):
+        r = w = None; k = i; n_h = len(heavy_urls)
+        while time.perf_counter() < t_end:
+            if r is None:
+                try: r, w = await asyncio.open_connection("127.0.0.1", port)
+                except OSError: await asyncio.sleep(0.05); continue
+            path = heavy_urls[k % n_h].removeprefix(base); k += heavy_conc
+            t0 = time.perf_counter()
+            try:
+                code, close = await _http_req(r, w, path, timeout=15.0)
+            except (asyncio.IncompleteReadError, ConnectionError, asyncio.TimeoutError, OSError):
+                code, close = 0, True
+            heavy_lat.setdefault(code, []).append((time.perf_counter() - t0) * 1e3)
+            if close:
+                try: w.close()
+                except Exception: pass
+                r = w = None
+            if code in (429, 503):
+                await asyncio.sleep(0.05)  # realistic backoff, no 429 spin-storm
+        if w is not None:
+            try: w.close()
+            except Exception: pass
+
+    heavy_tasks = [asyncio.create_task(heavy_worker(i)) for i in range(heavy_conc)]
+    tile_out = await _aimd_open_loop(base, tile_urls, tile_rps, seconds)
+    _, pending = await asyncio.wait(heavy_tasks, timeout=3.0)
+    for p in pending: p.cancel()
+    return {"tile": tile_out, "heavy_lat": heavy_lat}
 
 
 def pct(v: list[float], q: float) -> float:
@@ -409,7 +495,7 @@ def suite_io(args) -> dict:
         if not (FIX / rel).exists():
             print(f"[io] skip {rel}: fixture missing", file=sys.stderr); continue
         variants = [("cogzilla_coalesce0", "cogzilla", {"COGZILLA_RANGE_COALESCE_MS": "0"}),
-                    ("cogzilla_coalesce1", "cogzilla", {"COGZILLA_RANGE_COALESCE_MS": "1"}),
+                    ("cogzilla_coalesce3", "cogzilla", {"COGZILLA_RANGE_COALESCE_MS": "3"}),
                     ("titiler", "titiler", {})]
         if label == "zarr_v3": variants = variants[:2]  # titiler.xarray reference covers Zarr v2
         acc: dict[str, dict[str, list]] = {v[0]: {} for v in variants}
@@ -459,24 +545,46 @@ def suite_cpu(args) -> dict:
 def suite_aimd(args) -> dict:
     crs, bounds = raster_info(SAT); src = str((FIX / SAT).resolve())
     q = "bidx=1&bidx=2&bidx=3&rescale=0,0.35&tilesize=512&resampling=lanczos"
-    tiles = tile_pool(crs, bounds, (11, 12, 13)); random.Random(2).shuffle(tiles)
-    base_env = {"COGZILLA_GPU_POLICY": "never"}
+    # z=11..15 gives ~4,900 unique tiles so concurrent clients never collide on singleflight coalescing.
+    tiles = tile_pool(crs, bounds, (11, 12, 13, 14, 15)); random.Random(2).shuffle(tiles)
+    base_env = {"COGZILLA_GPU_POLICY": "never", "COGZILLA_MAX_BULK_EXPORTS": "0"}
     variants = [("aimd_off", {**base_env, "COGZILLA_AIMD": "off"}),
                 ("aimd_on", {**base_env, "COGZILLA_AIMD": "on", "COGZILLA_AIMD_TARGET_MS": "80", "COGZILLA_AIMD_MIN_LIMIT": "4"})]
-    res = {}
-    for c in (4, 16, 64, 128, 256):
+    res: dict = {"_meta": {"mode": "open_loop", "cores": 4, "unique_tiles": len(tiles), "target_ms": 80}}
+    for rps in (300, 600, 900, 1200, 1800):
         acc: dict[str, dict[str, list]] = {v[0]: {} for v in variants}
         for trial in range(args.trials):
             for vname, env in order(variants, trial):
                 with Server("cogzilla", args, cores=4, env=env) as srv:
                     urls = [tile_url(srv.base, t, src, "jpg", q) for t in tiles]; warm(urls)
-                    with RssSampler(srv) as rs: out = asyncio.run(_aimd_load(srv.base, urls, c, 6.0))
+                    with RssSampler(srv) as rs: out = asyncio.run(_aimd_open_loop(srv.base, urls, rps, 6.0))
                 n_all = sum(len(v) for v in out["lat"].values()); ok = out["lat"].get(200, [])
                 shed = sum(len(out["lat"].get(k, [])) for k in (429, 503))
-                m = {"accepted_rps": len(ok) / out["elapsed"], "shed_pct": 100 * shed / max(n_all, 1), "p50_ms": pct(ok, 50),
-                     "p95_ms": pct(ok, 95), "p99_ms": pct(ok, 99), "healthz_p99_ms": pct(out["health"], 99), "peak_rss_mib": rs.peak}
+                m = {"accepted_rps": len(ok) / out["elapsed"], "shed_pct": 100 * shed / max(n_all, 1),
+                     "p50_ms": pct(ok, 50), "p95_ms": pct(ok, 95), "p99_ms": pct(ok, 99),
+                     "healthz_p99_ms": pct(out["health"], 99), "peak_rss_mib": rs.peak}
                 for k, x in m.items(): acc[vname].setdefault(k, []).append(x)
-        res[f"c={c}"] = {v: {k: summarize(x) for k, x in m.items()} for v, m in acc.items()}
+        res[f"rps={rps}"] = {v: {k: summarize(x) for k, x in m.items()} for v, m in acc.items()}
+
+    # Workload-class isolation: 24 concurrent Heavy 1024x1024 /bbox renders alongside 150 req/s interactive /tiles
+    iso_acc: dict[str, dict[str, list]] = {v[0]: {} for v in variants}
+    for trial in range(args.trials):
+        for vname, env in order(variants, trial):
+            with Server("cogzilla", args, cores=4, env=env) as srv:
+                t_urls = [tile_url(srv.base, t, src, "jpg", q) for t in tiles]; warm(t_urls)
+                h_urls = bbox_urls(srv.base, src, crs, bounds, 64, 1024, "bidx=1&bidx=2&bidx=3&rescale=0,0.35&resampling=lanczos")
+                with RssSampler(srv) as rs: out = asyncio.run(_aimd_class_isolation(srv.base, t_urls, h_urls, 150, 24, 6.0))
+            tout = out["tile"]; hlat = out["heavy_lat"]
+            tn = sum(len(v) for v in tout["lat"].values()); tok = tout["lat"].get(200, [])
+            tshed = sum(len(tout["lat"].get(k, [])) for k in (429, 503))
+            hn = sum(len(v) for v in hlat.values()); hok = hlat.get(200, [])
+            hshed = sum(len(hlat.get(k, [])) for k in (429, 503))
+            m = {"tile_rps": len(tok) / tout["elapsed"], "tile_shed_pct": 100 * tshed / max(tn, 1),
+                 "tile_p50_ms": pct(tok, 50), "tile_p99_ms": pct(tok, 99),
+                 "heavy_ok": len(hok), "heavy_shed_pct": 100 * hshed / max(hn, 1),
+                 "healthz_p99_ms": pct(tout["health"], 99), "peak_rss_mib": rs.peak}
+            for k, x in m.items(): iso_acc[vname].setdefault(k, []).append(x)
+    res["class_isolation"] = {v: {k: summarize(x) for k, x in m.items()} for v, m in iso_acc.items()}
     return res
 
 
@@ -500,7 +608,7 @@ def suite_knobs(args) -> dict:
         return {"req_per_s": m["rps"], "p50_ms": m["p50_ms"], "steady_rss_mib": rs.steady}
 
     def wmem(mb):
-        with Server("cogzilla", args, cores=cores, env={"COGZILLA_GPU_POLICY": "never", "COGZILLA_MAX_WORKING_MEM_MB": str(mb)}) as srv:
+        with Server("cogzilla", args, cores=cores, env={"COGZILLA_GPU_POLICY": "never", "COGZILLA_MAX_BULK_EXPORTS": "0", "COGZILLA_MAX_WORKING_MEM_MB": str(mb)}) as srv:
             urls = bbox_urls(srv.base, src, crs, bounds, 64, 2048, "bidx=1&bidx=2&bidx=3&rescale=0,0.35&resampling=lanczos")
             with RssSampler(srv) as rs: m = oha(args, urls, 6, 8, args.out)
         return {"ok_200": m["ok"], "backpressure_413_503": m["codes"].get(413, 0) + m["codes"].get(503, 0), "peak_rss_mib": rs.peak}
@@ -515,7 +623,7 @@ def suite_knobs(args) -> dict:
 
     run("cache_mb", [0, 16, 64, 256], cache)
     run("working_mem_mb", [64, 256, 1024], wmem)
-    run("coalesce_ms", [0, 1, 2, 5], coalesce)
+    run("coalesce_ms", [0, 1, 3, 5], coalesce)
     return res
 
 
@@ -529,7 +637,8 @@ def suite_gpu(args) -> dict:
         "expr512_viridis_png": (32, lambda b: [tile_url(b, t, src, "png", expr + "&tilesize=512") for t in tiles]),
         "bbox2048_lanczos3_jpeg": (8, lambda b: bbox_urls(b, src, crs, bounds, 64, 2048, rgb)),
     }
-    variants = [("gpu_never", {"COGZILLA_GPU_POLICY": "never"}), ("gpu_auto", {"COGZILLA_GPU_POLICY": "auto"})]
+    variants = [("gpu_never", {"COGZILLA_GPU_POLICY": "never", "COGZILLA_MAX_BULK_EXPORTS": "0"}),
+                ("gpu_auto", {"COGZILLA_GPU_POLICY": "auto", "COGZILLA_MAX_BULK_EXPORTS": "0"})]
     res = {}
     for wl, (conc, mk) in workloads.items():
         acc: dict[str, dict[str, list]] = {v[0]: {} for v in variants}
