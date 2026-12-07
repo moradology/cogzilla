@@ -571,15 +571,9 @@ impl WasmEngine {
     pub fn set_block_cache_bytes(&self, block_cache_bytes: usize) -> usize {
         let budget = normalize_block_cache_bytes(block_cache_bytes);
         self.block_cache_bytes.store(budget, Ordering::Release);
-        self.ctx.block_cache.set_max_bytes(budget);
-        self.ctx
-            .zarr_caches
-            .decoded_chunks
-            .set_max_bytes(budget as u64);
-        self.ctx
-            .zarr_caches
-            .shard_indexes
-            .set_max_bytes((budget as u64).min(4 * 1024 * 1024));
+        self.ctx.set_block_cache_bytes(budget);
+        // Raw Zarr chunks stay disabled on WASM32 (the JS `SharedFetchPool` already caches them).
+        self.ctx.set_zarr_cache_budgets(0, budget);
         budget
     }
 
@@ -1186,10 +1180,10 @@ impl WasmEngine {
                     resolved_fingerprint,
                 ));
             }
-            if existing.is_some() || self.ctx.zarr_caches.hierarchies.contains(&base_url) {
+            if existing.is_some() || self.ctx.has_zarr_hierarchy(&base_url) {
                 // Fingerprint changed OR an evicted `latest` entry is reopening an already-cached
                 // store: clear local Zarr caches so stale chunks/coords/geo are never served (#1686).
-                self.ctx.zarr_caches.clear();
+                self.ctx.clear_zarr_caches();
             }
             // Whether this is a rollover, an evicted reopen, or a cold worker opening a `latest`
             // store whose prior revision may still be cached in `SharedFetchPool`, mark the store
@@ -1486,7 +1480,7 @@ impl WasmEngine {
         self.ctx.store.clear_local();
         self.ctx.store.clear_reload_prefixes();
         self.ctx.clear_cog_cache();
-        self.ctx.zarr_caches.clear();
+        self.ctx.clear_zarr_caches();
         self.with_tables_mut(|t| {
             t.local_aliases.clear();
             t.opened_zarr.clear();
@@ -1501,8 +1495,9 @@ impl WasmEngine {
         let opened_cogs = self.ctx.cog_cache_len();
         let opened_zarr = self.with_tables(|t| t.opened_zarr.len());
         let store_tel = self.ctx.store.snapshot_telemetry();
-        let zarr_stats = self.ctx.zarr_caches.stats();
-        let cog_block_bytes = self.ctx.block_cache.exact_ready_bytes();
+        let tiler_stats = self.ctx.cache_stats();
+        let zarr_stats = tiler_stats.zarr;
+        let cog_block_bytes = tiler_stats.block_cache_ready_bytes;
         let cog_blocks_est = if cog_block_bytes > 0 {
             (cog_block_bytes / (256 * 256)).max(1)
         } else {
@@ -1514,8 +1509,8 @@ impl WasmEngine {
             + (zarr_chunk_bytes / (64 * 1024)) as usize
             + usize::from(zarr_chunk_bytes > 0)
             + usize::from(zarr_stats.shard_index_cache_bytes > 0);
-        let block_hits = self.ctx.block_cache.hits.load(Ordering::Relaxed);
-        let block_misses = self.ctx.block_cache.misses.load(Ordering::Relaxed);
+        let block_hits = tiler_stats.block_cache_hits;
+        let block_misses = tiler_stats.block_cache_misses;
         // L1 (decoded block_cache) misses fall through to L2 (WasmByteStore / CompressedRangeCache).
         // Avoid double-counting a single cold block read as two misses or diluting a 100% L2 hit to 50%.
         let cog_and_store_hits = block_hits + store_tel.cache_hits;

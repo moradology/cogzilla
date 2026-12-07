@@ -455,8 +455,8 @@ pub fn parse_speckle_algo(s: &str) -> Result<SpeckleAlgorithm, MlError> {
 }
 
 fn raster_buffer_to_evaluated(name: &str, buf: &RasterBuffer) -> Result<EvaluatedModality, MlError> {
-    let w = buf.geobox.width as usize;
-    let h = buf.geobox.height as usize;
+    let w = buf.geobox().width as usize;
+    let h = buf.geobox().height as usize;
     let pixels = w * h;
     let channels = buf.bands();
     let mut data_f32 = Vec::with_capacity(channels * pixels);
@@ -466,12 +466,12 @@ fn raster_buffer_to_evaluated(name: &str, buf: &RasterBuffer) -> Result<Evaluate
             .ok_or_else(|| MlError::Raster(format!("failed to extract band {c} as f32")))?;
         data_f32.extend_from_slice(&plane);
     }
-    let valid_mask = match &buf.mask {
+    let valid_mask = match buf.mask() {
         RasterMask::AllValid => vec![1u8; pixels],
         RasterMask::AlphaU8(v) => v.iter().map(|&b| u8::from(b != 0)).collect(),
     };
-    let band_names: Vec<String> = buf.band_meta.iter().map(|b| b.name.clone()).collect();
-    let nodata = buf.band_meta.first().and_then(|b| b.nodata);
+    let band_names: Vec<String> = buf.band_meta().iter().map(|b| b.name.clone()).collect();
+    let nodata = buf.band_meta().first().and_then(|b| b.nodata);
     Ok(EvaluatedModality {
         name: name.to_string(),
         channels,

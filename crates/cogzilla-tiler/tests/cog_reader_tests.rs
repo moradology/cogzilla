@@ -51,7 +51,7 @@ async fn cog_reader_memory_store_contiguous_chw_pin_and_arc_reader() {
 
     // Pin zero-copy contiguous `(C, H, W)` storage invariant (#858/#859)
     assert!(buf.is_contiguous_chw());
-    match &buf.storage {
+    match buf.storage() {
         RasterStorage::ContiguousChw {
             bands,
             data: RasterPlanes::F32(slab),

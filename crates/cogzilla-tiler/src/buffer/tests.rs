@@ -234,18 +234,18 @@ fn band_meta_default_and_raster_buffer_dimensions() {
     assert_eq!(meta.colorinterp, None);
 
     let geobox = GeoBox::from_bbox([0.0, 0.0, 4.0, 2.0], CrsModel::Geographic, 4, 2).unwrap();
-    let buf = RasterBuffer {
+    let buf = RasterBuffer::try_new(
         geobox,
-        storage: RasterStorage::ContiguousChw {
+        RasterStorage::ContiguousChw {
             bands: 2,
             data: RasterPlanes::from_f32_planes(&[
                 &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
                 &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0],
             ]),
         },
-        mask: RasterMask::AllValid,
-        band_meta: vec![meta.clone(), meta],
-    };
+        RasterMask::AllValid,
+        vec![meta.clone(), meta],
+    ).unwrap();
     assert_eq!(buf.width(), 4);
     assert_eq!(buf.height(), 2);
     assert_eq!(buf.pixels(), 8);

@@ -253,6 +253,11 @@ impl ZarrRemoteChunkCache {
     pub fn current_bytes(&self) -> u64 {
         self.inner.current_bytes()
     }
+
+    /// Resize the raw-chunk cache budget in place (`0` disables retention).
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        self.inner.set_max_bytes(max_bytes);
+    }
     pub fn len(&self) -> usize {
         self.inner.len()
     }

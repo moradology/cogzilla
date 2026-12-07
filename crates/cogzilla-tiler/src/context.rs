@@ -590,6 +590,16 @@ tokio::task_local! {
 pub(crate) const BULK_EXPORT_PIXEL_THRESHOLD: u32 = 1024 * 1024;
 
 /// RAII permit for an admitted bulk bbox export (`w * h > 1024 * 1024`).
+/// Snapshot returned by [`TilerContext::cache_stats`].
+#[derive(Debug, Clone, Copy)]
+pub struct TilerCacheStats {
+    pub block_cache_ready_bytes: usize,
+    pub block_cache_hits: u64,
+    pub block_cache_misses: u64,
+    #[cfg(feature = "zarr")]
+    pub zarr: crate::zarr::ZarrCacheStats,
+}
+
 #[derive(Debug)]
 pub struct BulkExportPermit {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -853,6 +863,63 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// or `POST /admin/clear-cache` bumps the store's invalidation epoch).
     pub fn clear_cog_cache(&self) {
         self.cog_cache.clear();
+    }
+
+    /// Resize the decoded COG block cache in place, evicting excess entries.
+    pub fn set_block_cache_bytes(&self, bytes: usize) {
+        self.block_cache.set_max_bytes(bytes);
+    }
+
+    /// Resize the Zarr raw-chunk and decoded-chunk caches in place (`0` disables a cache). The
+    /// shard-index cache follows the decoded budget, capped at 4 MiB.
+    #[cfg(feature = "zarr")]
+    pub fn set_zarr_cache_budgets(&self, remote_bytes: usize, decoded_bytes: usize) {
+        const MAX_SHARD_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+        self.zarr_caches.remote_chunks.set_max_bytes(remote_bytes as u64);
+        self.zarr_caches.decoded_chunks.set_max_bytes(decoded_bytes as u64);
+        self.zarr_caches
+            .shard_indexes
+            .set_max_bytes((decoded_bytes as u64).min(MAX_SHARD_INDEX_BYTES));
+    }
+
+    /// Flush all Zarr refs, hierarchies, chunks, and shard indexes.
+    #[cfg(feature = "zarr")]
+    pub fn clear_zarr_caches(&self) {
+        self.zarr_caches.clear();
+    }
+
+    /// Whether a Zarr hierarchy for `url` is currently cached.
+    #[cfg(feature = "zarr")]
+    pub fn has_zarr_hierarchy(&self, url: &str) -> bool {
+        self.zarr_caches.hierarchies.contains(url)
+    }
+
+    /// Flush the decoded/raw block caches, auto-rescale sketches, catalog document caches, and
+    /// the Zarr and PMTiles caches. Opened-COG handles and the backing store are untouched.
+    pub fn clear_all_caches(&self) {
+        self.block_cache.clear();
+        self.raw_block_cache.clear();
+        self.auto_rescale_cache.clear();
+        #[cfg(any(feature = "stac", feature = "mosaic"))]
+        self.catalog_caches.clear();
+        #[cfg(feature = "zarr")]
+        self.clear_zarr_caches();
+        #[cfg(feature = "pmtiles")]
+        crate::pmtiles::clear_pmtiles_cache(&self.pmtiles);
+    }
+
+    /// Point-in-time cache occupancy and hit/miss counters.
+    pub fn cache_stats(&self) -> TilerCacheStats {
+        TilerCacheStats {
+            block_cache_ready_bytes: self.block_cache.exact_ready_bytes(),
+            block_cache_hits: self.block_cache.hits.load(std::sync::atomic::Ordering::Relaxed),
+            block_cache_misses: self
+                .block_cache
+                .misses
+                .load(std::sync::atomic::Ordering::Relaxed),
+            #[cfg(feature = "zarr")]
+            zarr: self.zarr_caches.stats(),
+        }
     }
 
     /// Number of currently cached opened COG handles.

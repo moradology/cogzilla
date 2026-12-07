@@ -491,15 +491,15 @@ pub fn encode_cog_buffer(
             ..BandMeta::default()
         })
         .collect();
-    let buf = RasterBuffer {
-        storage: RasterStorage::ContiguousChw {
+    let buf = RasterBuffer::try_new(
+        geobox,
+        RasterStorage::ContiguousChw {
             bands,
             data: planes,
         },
         mask,
-        geobox,
         band_meta,
-    };
+    )?;
 
     encode_geotiff_buffer(&buf, gt_opts, return_mask)
 }
@@ -543,7 +543,7 @@ fn finish_crop_export(
         None => buf,
     };
     on_progress("encoding", 0.85);
-    let return_mask = req.include_mask.unwrap_or(!buf.mask.is_all_valid());
+    let return_mask = req.include_mask.unwrap_or(!buf.mask().is_all_valid());
     let bytes = encode_geotiff_buffer(&buf, gt_opts, return_mask)?;
     on_progress("done", 1.0);
     Ok(bytes)
@@ -552,7 +552,7 @@ fn finish_crop_export(
 /// Convert a resampled `RasterBuffer` (typically `F32` from `CogReader::read`) back to the
 /// source's native `SampleType` for plain crops (`#1872`), preserving `nodata` on masked pixels.
 fn retype_buffer_to_sample_type(buf: RasterBuffer, target: SampleType) -> RasterBuffer {
-    if let RasterStorage::ContiguousChw { ref data, .. } = buf.storage
+    if let RasterStorage::ContiguousChw { ref data, .. } = *buf.storage()
         && data.sample_type() == target
     {
         return buf;
@@ -561,7 +561,7 @@ fn retype_buffer_to_sample_type(buf: RasterBuffer, target: SampleType) -> Raster
     let bands = buf.bands();
     let pixels = buf.pixels();
     let total = bands * pixels;
-    let alpha = buf.mask.as_alpha_slice();
+    let alpha = buf.mask().as_alpha_slice();
     let mut f64_planes: Vec<Vec<f64>> = Vec::with_capacity(bands);
     for b in 0..bands {
         match buf.band_to_f64(b) {
@@ -575,7 +575,7 @@ fn retype_buffer_to_sample_type(buf: RasterBuffer, target: SampleType) -> Raster
             let mut out = Vec::with_capacity(total);
             for (b, plane) in f64_planes.iter().enumerate() {
                 let nd = buf
-                    .band_meta
+                    .band_meta()
                     .get(b)
                     .and_then(|m| m.nodata)
                     .filter(|v| v.is_finite())
@@ -611,15 +611,17 @@ fn retype_buffer_to_sample_type(buf: RasterBuffer, target: SampleType) -> Raster
         _ => return buf,
     };
 
-    RasterBuffer {
-        geobox: buf.geobox,
-        storage: RasterStorage::ContiguousChw {
+    let (geobox, _, mask, band_meta) = buf.into_parts();
+    RasterBuffer::try_new(
+        geobox,
+        RasterStorage::ContiguousChw {
             bands,
             data: planes,
         },
-        mask: buf.mask,
-        band_meta: buf.band_meta,
-    }
+        mask,
+        band_meta,
+    )
+    .expect("retyped planes keep the source buffer's validated shape")
 }
 
 /// Wrap raw CHW `f32` bytes (produced by `render(..., OutputFormat::RawF32)` for derived
@@ -643,8 +645,8 @@ fn resolve_export_bands(req: &CogExportRequest, cog: &OpenedCog) -> Vec<u16> {
 }
 
 fn reconcile_crop_nodata(buf: &mut RasterBuffer, nodata_override: Option<f64>, unscale: bool) {
-    let has_masked = !buf.mask.is_all_valid();
-    for meta in &mut buf.band_meta {
+    let has_masked = !buf.mask().is_all_valid();
+    for meta in buf.band_meta_mut() {
         if unscale {
             meta.nodata = has_masked.then_some(f64::NAN);
         } else if let Some(ov) = nodata_override {
@@ -694,15 +696,15 @@ fn encode_derived_raw_f32_cog(
             ..BandMeta::default()
         })
         .collect();
-    let buf = RasterBuffer {
+    let buf = RasterBuffer::try_new(
         geobox,
-        storage: RasterStorage::ContiguousChw {
+        RasterStorage::ContiguousChw {
             bands,
             data: RasterPlanes::F32(slab),
         },
         mask,
         band_meta,
-    };
+    )?;
     encode_geotiff_buffer(&buf, gt_opts, include_mask.unwrap_or(has_masked))
 }
 
