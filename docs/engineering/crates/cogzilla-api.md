@@ -39,6 +39,7 @@ Owns the TiTiler-compatible HTTP surface: routing, request parsing, response sha
 
 - [Cache generation linearizability and scoped invalidation](../invariants/cache-generation-and-invalidation.md)
 - [HTTP AIMD admission measures local work, not origin latency](../invariants/http-aimd-admission-control.md)
+- [HTML UI security headers, pinned CDN SRI hashes, and disable-html-ui toggle](../invariants/http-html-security-headers-and-sri.md)
 - [MosaicJSON and STAC scene selection parity across routes](../invariants/mosaic-selection.md)
 - [pgSTAC search cache identity and read-only compilation](../invariants/pgstac-search-cache-identity.md)
 - [Crate dependency boundaries and ratchets](../invariants/crate-boundaries.md)
