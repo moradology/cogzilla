@@ -26,7 +26,7 @@ There is no parallel render pipeline. Decoded Zarr chunks enter `cogzilla-kernel
     - `COGZILLA_ZARR_MAX_COORD_BYTES` (default `67108864` / 64 MiB combined across 2D curvilinear `(lat, lon)` arrays)
     - `COGZILLA_ZARR_MAX_TIMESERIES_CHUNKS` (default `4096` for `/zarr/timeseries`)
     - `COGZILLA_ZARR_MAX_MANIFEST_BYTES` (default `33554432` / 32 MiB for Icechunk manifests)
-  - Bounded `ZarrCaches` (`ZarrHierarchyCache` with cached `ZarrGeo`/BVH tables, `ZarrRefCache` for Icechunk tags/branches, `128 MiB` `ZarrRemoteChunkCache`, `16 MiB` `ZarrShardIndexCache`), local `stat` / remote `HEAD` TTL revalidation (`COGZILLA_CACHE_TTL_SECS`), validator-folded ETags, `COGZILLA_CACHE_CONTROL_MAX_AGE_ZARR`, shared `TileCache`, and Prometheus `cogzilla_zarr_*` metrics (see [cache-tiers.md](cache-tiers.md)).
+  - Bounded `ZarrCaches` (`ZarrHierarchyCache` with cached `ZarrGeo`/BVH tables, `ZarrRefCache` for Icechunk tags/branches, `64 MiB` raw + `64 MiB` decoded `ZarrRemoteChunkCache` and `16 MiB` `ZarrShardIndexCache` by default, configurable via `COGZILLA_ZARR_CACHE_MB` / `--zarr-cache-mb`), local `stat` / remote `HEAD` TTL revalidation (`COGZILLA_CACHE_TTL_SECS`), validator-folded ETags, `COGZILLA_CACHE_CONTROL_MAX_AGE_ZARR`, shared `TileCache`, and Prometheus `cogzilla_zarr_*` metrics (see [cache-tiers.md](cache-tiers.md)).
 
 ## Endpoints
 
