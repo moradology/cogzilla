@@ -303,8 +303,12 @@ pub struct StyleInputs<'a> {
 }
 
 impl Default for StyleInputs<'_> {
-    /// Every input unset or at its default.
+    /// Every input unset or at its canonical default.
     fn default() -> Self {
+        use crate::algorithms::{
+            DEFAULT_BITONAL_THRESHOLD, DEFAULT_SPECKLE_LOOKS, DEFAULT_SPECKLE_TO_DB,
+            DEFAULT_SPECKLE_WINDOW,
+        };
         StyleInputs {
             bidx: &[],
             expr_raw: None,
@@ -312,7 +316,7 @@ impl Default for StyleInputs<'_> {
             algorithm: None,
             algorithm_params: None,
             cast_dtype: None,
-            threshold: 0.0,
+            threshold: DEFAULT_BITONAL_THRESHOLD as f32,
             unscale: false,
             band_math_type: None,
             complex_mode: None,
@@ -323,34 +327,10 @@ impl Default for StyleInputs<'_> {
             has_custom_colormap: false,
             rescale_vals: Ok(RescalePairs::empty()),
             has_any_rescale: false,
-            dem_params: DemParams {
-                azimuth: 315.0,
-                azimuth_param: None,
-                altitude: None,
-                z_factor: 1.0,
-                blend_intensity: 0.6,
-                multidirectional: false,
-                cast_shadows: false,
-                ambient_svf: 0.0,
-                shadow_radius: 32,
-                penumbra_deg: 0.53,
-                curvature_kind: cogzilla_kernel::CurvatureKind::Mean,
-                dem_normalize: false,
-                radius: None,
-                tpi_radius_m: None,
-                directions: 8,
-                openness_kind: cogzilla_kernel::OpennessKind::Positive,
-                minz_opt: None,
-                maxz_opt: None,
-                contour_increment: 10.0,
-                contour_thickness: 1,
-                contour_minz: 0.0,
-                contour_maxz: 1000.0,
-                nodata_height: None,
-            },
-            speckle_window: 5,
-            speckle_looks: 1.0,
-            speckle_to_db: false,
+            dem_params: DemParams::default(),
+            speckle_window: DEFAULT_SPECKLE_WINDOW,
+            speckle_looks: DEFAULT_SPECKLE_LOOKS as f32,
+            speckle_to_db: DEFAULT_SPECKLE_TO_DB,
             resample: ResampleMode::Nearest,
             has_explicit_resampling: false,
         }

@@ -272,10 +272,13 @@ async fn mosaic_branch_renders_png_geotiff_and_npy_paths() {
     let hdr = std::str::from_utf8(&npy[10..10 + hdr_len]).unwrap();
     assert!(hdr.contains("<u2"), "expected <u2 dtype in header: {hdr}");
 
-    // NPY fast path with has_rescale outputs Uint8 (|u1)
+    // NPY fast path with rescale outputs Uint8 (|u1) preserving rescaled value 100
     let mut p_npy_rs = base_params(&scenes, &specs, tile);
     p_npy_rs.explicit = "npy";
-    p_npy_rs.rescale = &[RescaleSpec::Numeric(0.0, 255.0)];
+    let rescale = [RescaleSpec::Numeric(0.0, 255.0)];
+    p_npy_rs.rescale = &rescale;
+    p_npy_rs.tile_inputs.style.rescale_vals = Ok(crate::style::resolve::RescalePairs::one((0.0, 255.0)));
+    p_npy_rs.tile_inputs.style.has_any_rescale = true;
     let (npy_rs, ct_rs) = render_web_mercator_mosaic_tile(&tiler, &p_npy_rs)
     .await
     .expect("mosaic NPY rescaled uint8");
@@ -283,6 +286,8 @@ async fn mosaic_branch_renders_png_geotiff_and_npy_paths() {
     let hdr_len = u16::from_le_bytes([npy_rs[8], npy_rs[9]]) as usize;
     let hdr = std::str::from_utf8(&npy_rs[10..10 + hdr_len]).unwrap();
     assert!(hdr.contains("|u1"), "expected |u1 dtype in header: {hdr}");
+    let body = &npy_rs[10 + hdr_len..];
+    assert_eq!(body[0], 100, "rescaled 0..255 uint8 pixel must be 100");
 }
 
 #[tokio::test]

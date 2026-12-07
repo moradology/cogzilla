@@ -205,7 +205,6 @@ fn numeric_rescale_extractors_handle_empty_numeric_and_percentile() {
     let mut pq = empty_query();
     assert!(!pq.has_percentile_rescale());
     assert_eq!(numeric_rescale_at(&pq.rescale, 0).unwrap(), None);
-    assert_eq!(numeric_rescale_at(&pq.rescale, 0).unwrap(), None);
     assert_eq!(pq.numeric_rescales().unwrap(), vec![]);
     assert!(pq.numeric_rescale_pairs().is_ok());
 
