@@ -347,7 +347,7 @@ impl CogStore {
             return Ok(Vec::new());
         }
 
-        let source = self.open_source_unchecked(uri)?;
+        let source = self.cached_or_open_source(uri)?;
 
         if !source.is_local() && ranges.len() == 1 && self.range_coalescer.is_enabled() {
             let (offset, len) = to_offset_len(&ranges[0]);
@@ -355,10 +355,12 @@ impl CogStore {
                 return Ok(vec![bytes::Bytes::new()]);
             }
             if len <= u32::MAX as u64 && offset.checked_add(len).is_some() {
-                let mut results = self
-                    .range_coalescer
-                    .fetch_uri_ranges(source, validator.cloned(), &[(offset, len as u32)], None)
-                    .await;
+                let mut results = {
+                    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
+                    self.range_coalescer
+                        .fetch_uri_ranges(source, validator.cloned(), &[(offset, len as u32)], None)
+                        .await
+                };
                 let res = results
                     .pop()
                     .unwrap_or_else(|| Ok(bytes::Bytes::new()))

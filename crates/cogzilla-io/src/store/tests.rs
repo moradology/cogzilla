@@ -602,6 +602,65 @@ async fn byte_store_validated_ranges_use_configured_gap_and_span() {
 }
 
 #[tokio::test]
+async fn byte_store_batch_read_uses_pinned_open_local_source_after_atomic_replace() {
+    use crate::byte_store::ByteStore;
+
+    let dir = std::env::temp_dir().join(format!(
+        "cogzilla-io-pinned-batch-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pinned.tif");
+    let replacement = dir.join("pinned.tif.new");
+    let original = build_sparse_tiled_tiff(16, 8, 1);
+    std::fs::write(&path, &original).unwrap();
+
+    let store = CogStore::new(1024 * 1024);
+    let uri = path.to_string_lossy().to_string();
+    let _cog = store.open_uri(&uri).await.unwrap();
+
+    std::fs::write(&replacement, b"REPLACED_LOCAL_FILE_BYTES").unwrap();
+    std::fs::rename(&replacement, &path).unwrap();
+
+    let scalar = store.get_range_validated(&uri, 0, 16, None).await.unwrap().bytes;
+    let batch = store
+        .get_ranges_validated(&uri, &[TileByteReq { slot: 0, offset: 0, len: 16 }], 1, None)
+        .await
+        .unwrap();
+    assert_eq!(scalar.as_ref(), &original[..16]);
+    assert_eq!(batch[0].as_ref(), scalar.as_ref());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn byte_store_coalesced_singleton_range_tracks_upstream_wait() {
+    use crate::byte_store::ByteStore;
+    use crate::test_http::{MockHttpServer, MockResponse};
+    use crate::upstream_wait::{UpstreamWaitTracker, scope_upstream_wait};
+
+    let server = MockHttpServer::spawn_async(|req| async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        MockResponse::range_bytes(&req, b"0123456789")
+    })
+    .await;
+    let store = CogStore::new(1024).with_range_coalesce_window(Duration::from_millis(5));
+    let tracker = Arc::new(UpstreamWaitTracker::new());
+    let reqs = [TileByteReq { slot: 0, offset: 2, len: 4 }];
+    let bytes = scope_upstream_wait(
+        Arc::clone(&tracker),
+        store.get_ranges_validated(&server.url(), &reqs, 1, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bytes[0].as_ref(), b"2345");
+    assert!(
+        tracker.elapsed() >= Duration::from_millis(25),
+        "expected coalesced singleton range to record upstream wait, got {:?}",
+        tracker.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn byte_range_conversions_with_memory_byte_store_and_cog_store() {
     use crate::ByteRange;
     use crate::byte_store::{ByteStore, MemoryByteStore};
