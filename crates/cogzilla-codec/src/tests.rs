@@ -1319,3 +1319,31 @@ fn corrupt_jpeg_and_deflate_errors_use_display_formatting() {
         );
     }
 }
+
+#[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
+#[test]
+fn zstd_stream_scan_matches_full_decode_and_rejects_corrupt_tail() {
+    let payload: Vec<u8> = (0usize..(512 * 1024))
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
+        .collect();
+    let compressed = compress_zstd(&payload, 3).unwrap();
+
+    // Streaming scan must reproduce the exact uncompressed byte stream and total length.
+    let mut collected = Vec::with_capacity(payload.len());
+    let total = zstd_stream_scan(&compressed, payload.len(), |offset, chunk| {
+        assert_eq!(offset, collected.len());
+        collected.extend_from_slice(chunk);
+    })
+    .unwrap();
+    assert_eq!(total, payload.len());
+    assert_eq!(collected, payload);
+
+    // Enforcing `max_out` smaller than the frame must fail cleanly.
+    assert!(zstd_stream_scan(&compressed, payload.len() - 1, |_, _| {}).is_err());
+
+    // Corrupting the tail of the zstd frame must still fail even when the caller ignores later bytes.
+    let mut corrupt = compressed.clone();
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 0xFF;
+    assert!(zstd_stream_scan(&corrupt, payload.len(), |_, _| {}).is_err());
+}

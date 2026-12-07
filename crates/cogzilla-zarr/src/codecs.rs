@@ -398,7 +398,7 @@ pub fn decode_chunk_with_shape(
 ) -> Result<Vec<u8>, ZarrError> {
     meta.require_readable()?;
     let (logical_bytes, stages) = resolve_stage_plan(meta, chunk_shape, codecs, chunk_key)?;
-    let mut buf = raw.to_vec();
+    let mut buf: Cow<'_, [u8]> = Cow::Borrowed(raw);
     enum BufferOrder {
         Wire,
         Native,
@@ -415,32 +415,38 @@ pub fn decode_chunk_with_shape(
             BufferOrder::Native => native_endian(),
         };
         match &stage.op {
-            StageOp::Checksum(checksum) => checksum.strip(&mut buf, chunk_key)?,
+            StageOp::Checksum(checksum) => match &mut buf {
+                Cow::Borrowed(slice) => *slice = checksum.verify(slice, chunk_key)?,
+                Cow::Owned(vec) => checksum.strip(vec, chunk_key)?,
+            },
             StageOp::Decompress(comp) => {
-                buf = decompress_bytes_stage(*comp, &buf, exact_expected, chunk_key)?
+                buf = Cow::Owned(decompress_bytes_stage(*comp, &buf, exact_expected, chunk_key)?);
             }
             StageOp::Shuffle(explicit) => {
                 let elem_size = explicit.unwrap_or_else(|| stage.wire_dtype.bytes_per_sample());
-                buf = unshuffle_bytes(&buf, elem_size, chunk_key)?;
+                buf = Cow::Owned(unshuffle_bytes(&buf, elem_size, chunk_key)?);
             }
             StageOp::BitShuffle(explicit) => {
                 let elem_size = explicit.unwrap_or_else(|| stage.wire_dtype.bytes_per_sample());
-                buf = unbitshuffle_bytes(&buf, elem_size, chunk_key)?;
+                buf = Cow::Owned(unbitshuffle_bytes(&buf, elem_size, chunk_key)?);
             }
             StageOp::Bytes(endian) => {
                 ensure_exact_len(&buf, stage.wire_bytes, "bytes", chunk_key)?;
-                convert_endian_to_native(&mut buf, stage.wire_dtype.component_bytes(), *endian);
+                let comp_bytes = stage.wire_dtype.component_bytes();
+                if comp_bytes > 1 && *endian != native_endian() {
+                    convert_endian_to_native(buf.to_mut(), comp_bytes, *endian);
+                }
                 order = BufferOrder::Native;
             }
             StageOp::Transpose { order, input_shape } => {
                 ensure_exact_len(&buf, stage.wire_bytes, "transpose", chunk_key)?;
-                buf = untranspose(
+                buf = Cow::Owned(untranspose(
                     &buf,
                     input_shape,
                     order,
                     stage.wire_dtype.bytes_per_sample(),
                     chunk_key,
-                )?;
+                )?);
             }
             StageOp::BitRound => {
                 // Numcodecs decodes by viewing the integer bits as the same-width float.
@@ -448,7 +454,7 @@ pub fn decode_chunk_with_shape(
             }
             StageOp::FixedScaleOffset { scale, offset } => {
                 ensure_exact_len(&buf, stage.wire_bytes, "fixedscaleoffset", chunk_key)?;
-                buf = scientific::decode_fixedscaleoffset(
+                buf = Cow::Owned(scientific::decode_fixedscaleoffset(
                     &buf,
                     stage.wire_dtype,
                     in_endian,
@@ -456,18 +462,18 @@ pub fn decode_chunk_with_shape(
                     *scale,
                     *offset,
                     chunk_key,
-                )?;
+                )?);
                 order = BufferOrder::Native;
             }
             StageOp::Delta => {
                 ensure_exact_len(&buf, stage.wire_bytes, "delta", chunk_key)?;
-                buf = scientific::decode_delta(
+                buf = Cow::Owned(scientific::decode_delta(
                     &buf,
                     stage.wire_dtype,
                     in_endian,
                     stage.logical_dtype,
                     chunk_key,
-                )?;
+                )?);
                 order = BufferOrder::Native;
             }
             StageOp::AsType | StageOp::Quantize => {
@@ -480,18 +486,23 @@ pub fn decode_chunk_with_shape(
                 {
                     continue;
                 }
-                buf = scientific::decode_astype(
+                buf = Cow::Owned(scientific::decode_astype(
                     &buf,
                     stage.wire_dtype,
                     in_endian,
                     stage.logical_dtype,
                     chunk_key,
-                )?;
+                )?);
                 order = BufferOrder::Native;
             }
             StageOp::Pcodec => {
                 let expected_elems = stage.wire_bytes / stage.wire_dtype.bytes_per_sample();
-                buf = scientific::decode_pcodec(&buf, stage.wire_dtype, expected_elems, chunk_key)?;
+                buf = Cow::Owned(scientific::decode_pcodec(
+                    &buf,
+                    stage.wire_dtype,
+                    expected_elems,
+                    chunk_key,
+                )?);
                 order = BufferOrder::Native;
             }
         }
@@ -499,7 +510,7 @@ pub fn decode_chunk_with_shape(
 
     // Verify final decoded length matches declared chunk shape.
     ensure_exact_len(&buf, logical_bytes, "chunk", chunk_key)?;
-    Ok(buf)
+    Ok(buf.into_owned())
 }
 
 /// Decode a raw string chunk (`|S<N>`, `<U<N>`, `>U<N>`, `|O`+`vlen-utf8`, or Zarr v3 `string`)
@@ -1573,6 +1584,50 @@ impl PlaneSlicePlan {
                     self.gather_plane_bytes(&decoded, self.base_bytes)
                         .into_owned(),
                 ))
+            }
+            Some(Compressor::Zstd)
+                if self.x_stride_bytes == self.elem_size
+                    && self.y_stride_bytes == self.cw.saturating_mul(self.elem_size) =>
+            {
+                let plane_len = self
+                    .ch
+                    .saturating_mul(self.cw)
+                    .saturating_mul(self.elem_size);
+                let plane_start = self.base_bytes;
+                let plane_end = plane_start.saturating_add(plane_len);
+                let mut plane = vec![0u8; plane_len];
+                let total = cogzilla_codec::zstd_stream_scan(
+                    payload,
+                    self.wire_total_bytes,
+                    |off, chunk| {
+                        let c_end = off + chunk.len();
+                        let lo = off.max(plane_start);
+                        let hi = c_end.min(plane_end);
+                        if lo < hi {
+                            plane[lo - plane_start..hi - plane_start]
+                                .copy_from_slice(&chunk[lo - off..hi - off]);
+                        }
+                    },
+                )
+                .map_err(|e| ZarrError::Codec {
+                    codec: "zstd".into(),
+                    chunk_key: chunk_key.to_string(),
+                    detail: e.to_string(),
+                })?;
+                if total != self.wire_total_bytes {
+                    return Err(ZarrError::Codec {
+                        codec: "chunk".into(),
+                        chunk_key: chunk_key.to_string(),
+                        detail: format!(
+                            "decoded chunk len {total} does not match expected {}",
+                            self.wire_total_bytes
+                        ),
+                    });
+                }
+                if let Some(endian) = self.swap_from {
+                    convert_endian_to_native(&mut plane, self.dtype.component_bytes(), endian);
+                }
+                Ok(Cow::Owned(plane))
             }
             Some(comp) => {
                 let decoded = self.decompress_single_frame(comp, payload, chunk_key)?;

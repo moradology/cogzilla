@@ -1254,7 +1254,7 @@ async fn read_chunk_coords_with_slices_and_caps(
     // strided buffer length `(valid_h - 1) * tile_w + valid_w` (avoiding padded `tile_w * tile_h`
     // allocations on partial/edge chunks).
     let mut fill_probe = LazyV3FillProbe::new(req.meta, dtype, tile_w);
-    read_chunk_coords_with_slices_and_caps_map(
+    Box::pin(read_chunk_coords_with_slices_and_caps_map(
         store,
         req,
         dims,
@@ -1278,7 +1278,7 @@ async fn read_chunk_coords_with_slices_and_caps(
                 &validity,
             )
         },
-    )
+    ))
     .await
 }
 
@@ -1590,6 +1590,22 @@ fn resolve_non_spatial_pins(
     Ok(ResolvedPins { base_chunk_coords, local_non_spatial })
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn run_decode_blocking<R>(f: impl FnOnce() -> R) -> R {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+fn run_decode_blocking<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 async fn read_chunk_coords_with_slices_and_caps_map<T, F, U>(
     store: &dyn ZarrStore,
     req: &ChunkCoordsReadRequest<'_>,
@@ -1664,18 +1680,49 @@ where
 
     let mut blocks: Vec<Option<T>> = (0..count).map(|_| None).collect();
     let decoded_chunk_bytes = chunk_elems.saturating_mul(dtype.bytes_per_sample());
+    let plane_bytes = (tile_w as usize)
+        .saturating_mul(tile_h as usize)
+        .saturating_mul(dtype.bytes_per_sample());
     // Default max decoded-cache entry size (16 MiB); chunks exceeding this or on stores without
     // a decoded-chunk cache use N-D slice pushdown directly without materializing the full volume.
     const MAX_CACHED_DECODED_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+    // When an N-D chunk is large (>= 512 KiB) and the requested 2-D plane is at least 4x smaller
+    // than the full chunk (e.g. 64-band embeddings or 105-lead-time forecasts), cache only the
+    // extracted 2-D plane keyed by slice coordinates so 100s of chunks fit in the decoded cache
+    // without thrashing and PlaneSlicePlan streams without full-volume allocations.
+    const MIN_PLANE_ONLY_CHUNK_BYTES: usize = 512 * 1024;
 
     let cache_decoded = store.has_decoded_chunk_cache();
     let cache_token = store.decoded_chunk_token();
+    let cache_plane_only = cache_decoded
+        && !local_non_spatial.is_empty()
+        && decoded_chunk_bytes >= MIN_PLANE_ONLY_CHUNK_BYTES
+        && plane_bytes > 0
+        && plane_bytes.saturating_mul(4) <= decoded_chunk_bytes;
+    let expected_cached_bytes = if cache_plane_only {
+        plane_bytes
+    } else {
+        decoded_chunk_bytes
+    };
+    let plane_key_suffix: Option<String> = cache_plane_only.then(|| {
+        use std::fmt::Write as _;
+        let mut s = format!("#p:{},{}", dims.y_axis, dims.x_axis);
+        for &(ax, coord) in &local_non_spatial {
+            let _ = write!(s, ";{ax}={coord}");
+        }
+        s
+    });
     let effective_codecs = sharding
         .as_ref()
         .map_or(meta.codecs.as_slice(), |scfg| scfg.inner_codecs.as_slice());
 
     let extract_warm_plane = |tx: u32, ty: u32, payload: &[u8]| -> Result<T, ZarrError> {
         probe.check()?;
+        let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
+        let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
+        if cache_plane_only {
+            return Ok(decode_plane(payload, valid_w, valid_h));
+        }
         let plane_bytes = extract_2d_plane_nd(
             effective_chunk_shape,
             dtype,
@@ -1684,8 +1731,6 @@ where
             &local_non_spatial,
             payload,
         )?;
-        let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
-        let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
         Ok(decode_plane(plane_bytes.as_ref(), valid_w, valid_h))
     };
 
@@ -1699,67 +1744,112 @@ where
         validator: Option<String>,
     }
     let decode_and_store_batch =
-        |fetched: Vec<FetchedChunkItem>, blocks: &mut [Option<T>]| -> Result<(), ZarrError> {
+        |fetched: Vec<FetchedChunkItem>,
+         leaders: Vec<Option<Box<dyn crate::DecodedChunkFlightLeader + '_>>>,
+         blocks: &mut [Option<T>]|
+         -> Result<(), ZarrError> {
             probe.check()?;
             if fetched.is_empty() {
                 return Ok(());
             }
-            let plane_plan =
-                if !cache_decoded || decoded_chunk_bytes > MAX_CACHED_DECODED_CHUNK_BYTES {
-                    PlaneSlicePlan::try_compile(
-                        meta,
-                        effective_chunk_shape,
-                        effective_codecs,
-                        dims.y_axis,
-                        dims.x_axis,
-                        &local_non_spatial,
-                        &fetched[0].key,
-                    )?
-                } else {
-                    None
-                };
+            let plane_plan = if !cache_decoded
+                || cache_plane_only
+                || decoded_chunk_bytes > MAX_CACHED_DECODED_CHUNK_BYTES
+            {
+                PlaneSlicePlan::try_compile(
+                    meta,
+                    effective_chunk_shape,
+                    effective_codecs,
+                    dims.y_axis,
+                    dims.x_axis,
+                    &local_non_spatial,
+                    &fetched[0].key,
+                )?
+            } else {
+                None
+            };
             let work = DecodeWork::new(effective_codecs, fetched.len(), decoded_chunk_bytes);
             let plan_ref = plane_plan.as_ref();
             let sharding_ref = sharding.as_deref();
-            let results = decode_parallel(fetched, work, |item| {
-                probe.check()?;
-                let FetchedChunkItem {
-                    slot,
-                    tx,
-                    ty,
-                    cache_key,
-                    key,
-                    raw,
-                    validator,
-                } = item;
-                if let Some(plan) = plan_ref {
+            let results = run_decode_blocking(|| {
+                decode_parallel(fetched, work, |item| {
+                    probe.check()?;
+                    let FetchedChunkItem {
+                        slot,
+                        tx,
+                        ty,
+                        cache_key,
+                        key,
+                        raw,
+                        validator,
+                    } = item;
                     let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
                     let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
-                    let plane_bytes = plan.extract_plane_bytes(&raw, &key)?;
-                    let band = decode_plane(plane_bytes.as_ref(), valid_w, valid_h);
-                    return Ok::<_, ZarrError>((slot, None, band));
-                }
-                let decoded_vec = decode_nd_chunk_raw(meta, sharding_ref, &raw, &key)?;
-                let band = extract_warm_plane(tx, ty, &decoded_vec)?;
-                let cached = cache_decoded.then(|| {
-                    (
-                        cache_key.unwrap_or(key),
-                        Arc::new(crate::ValidatedChunkEntry::new(decoded_vec, validator)),
-                    )
-                });
-                Ok::<_, ZarrError>((slot, cached, band))
+                    if let Some(plan) = plan_ref {
+                        let plane = plan.extract_plane_bytes(&raw, &key)?;
+                        let band = decode_plane(plane.as_ref(), valid_w, valid_h);
+                        let cached = cache_plane_only.then(|| {
+                            (
+                                cache_key.unwrap_or(key),
+                                Arc::new(crate::ValidatedChunkEntry::new(
+                                    plane.into_owned(),
+                                    validator,
+                                )),
+                            )
+                        });
+                        return Ok::<_, ZarrError>((slot, cached, band));
+                    }
+                    let decoded_vec = decode_nd_chunk_raw(meta, sharding_ref, &raw, &key)?;
+                    if cache_plane_only {
+                        let plane = extract_2d_plane_nd(
+                            effective_chunk_shape,
+                            dtype,
+                            dims.y_axis,
+                            dims.x_axis,
+                            &local_non_spatial,
+                            &decoded_vec,
+                        )?
+                        .into_owned();
+                        let band = decode_plane(&plane, valid_w, valid_h);
+                        let cached = Some((
+                            cache_key.unwrap_or(key),
+                            Arc::new(crate::ValidatedChunkEntry::new(plane, validator)),
+                        ));
+                        return Ok::<_, ZarrError>((slot, cached, band));
+                    }
+                    let band = extract_warm_plane(tx, ty, &decoded_vec)?;
+                    let cached = cache_decoded.then(|| {
+                        (
+                            cache_key.unwrap_or(key),
+                            Arc::new(crate::ValidatedChunkEntry::new(decoded_vec, validator)),
+                        )
+                    });
+                    Ok::<_, ZarrError>((slot, cached, band))
+                })
             });
-            for result in results {
+            for (result, leader) in results.into_iter().zip(leaders) {
                 let (slot, cached, band) = result?;
                 if let Some((cache_key, entry)) = cached {
-                    store.put_decoded_chunk_at(&cache_key, cache_token, entry);
+                    if let Some(leader) = leader {
+                        leader.finish(crate::DecodedFlightResult::Ready(entry));
+                    } else {
+                        store.put_decoded_chunk_at(&cache_key, cache_token, entry);
+                    }
+                } else if let Some(leader) = leader {
+                    leader.finish(crate::DecodedFlightResult::Failed);
                 }
                 blocks[slot] = Some(band);
             }
             Ok(())
         };
 
-    let batch_size = crate::virtual_store::chunk_batch_size(concurrency, decoded_chunk_bytes);
+    let batch_size = if cache_plane_only {
+        concurrency
+            .clamp(4, 8)
+            .min(((16 * 1024 * 1024) / plane_bytes.max(1)).max(1))
+    } else {
+        crate::virtual_store::chunk_batch_size(concurrency, decoded_chunk_bytes)
+    };
     if let Some(ref scfg) = sharding {
         struct ShardedJob {
             slot: usize,
@@ -1775,8 +1865,7 @@ where
             band: T,
         }
 
-        let mut misses: Vec<ShardedJob> = Vec::with_capacity(jobs.len());
-        let mut warm_by_shard: HashMap<String, Vec<WarmShardedHit<T>>> = HashMap::new();
+        let mut pending: Vec<ShardedJob> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
             probe.check()?;
             let mut chunk_coords = base_chunk_coords.clone();
@@ -1785,50 +1874,27 @@ where
             let shard_key = shard_key_for_inner(prefix, meta, scfg, &chunk_coords);
             let cache_key = if cache_decoded {
                 let rel_key = meta.chunk_key(&chunk_coords);
-                if prefix.is_empty() {
+                let mut k = if prefix.is_empty() {
                     format!("#sharded/{rel_key}")
                 } else {
                     format!("{prefix}/#sharded/{rel_key}")
+                };
+                if let Some(ref suffix) = plane_key_suffix {
+                    k.push_str(suffix);
                 }
+                k
             } else {
                 String::new()
             };
-            let job = ShardedJob {
+            pending.push(ShardedJob {
                 slot,
                 tx,
                 ty,
                 cache_key,
                 chunk_coords,
                 shard_key,
-            };
-            if cache_decoded
-                && let Some(entry) = store.get_decoded_chunk_at(&job.cache_key, cache_token)
-                && entry.payload.len() == decoded_chunk_bytes
-            {
-                let band = extract_warm_plane(tx, ty, &entry.payload)?;
-                warm_by_shard
-                    .entry(job.shard_key.clone())
-                    .or_default()
-                    .push(WarmShardedHit {
-                        job,
-                        validator: entry.validator.clone(),
-                        band,
-                    });
-            } else {
-                misses.push(job);
-            }
+            });
         }
-
-        // Warm siblings from the same shard that disagree on revision must be refetched together.
-        warm_by_shard.retain(|_, hits| {
-            let consistent = hits
-                .first()
-                .is_none_or(|first| hits[1..].iter().all(|h| h.validator == first.validator));
-            if !consistent {
-                misses.extend(hits.drain(..).map(|h| h.job));
-            }
-            consistent
-        });
 
         let to_fetched = |job: ShardedJob,
                           raw_opt: Option<(Vec<u8>, String)>,
@@ -1849,52 +1915,207 @@ where
             })
         };
 
-        let mut refetch_all: Vec<ShardedJob> = Vec::new();
-        let mut revisions = HashMap::new();
-        let mut misses = misses.into_iter();
-        loop {
+        let mut warm_by_shard: HashMap<String, Vec<WarmShardedHit<T>>> = HashMap::new();
+        let mut revisions: HashMap<String, Option<String>> = HashMap::new();
+
+        while !pending.is_empty() {
             probe.check()?;
-            let misses: Vec<_> = misses.by_ref().take(batch_size).collect();
-            if misses.is_empty() {
-                break;
-            }
-            let inner_indices: Vec<Vec<u64>> =
-                misses.iter().map(|j| j.chunk_coords.clone()).collect();
-            let (raw_slots, shard_meta) = fetch_sharded_raw_batch_with_meta(
-                store,
-                prefix,
-                meta,
-                scfg,
-                &index_cache,
-                &inner_indices,
-                concurrency,
-            )
-            .await?;
+            let mut misses: Vec<(ShardedJob, Option<Box<dyn crate::DecodedChunkFlightLeader + '_>>)> =
+                Vec::new();
+            let mut followers: Vec<(
+                ShardedJob,
+                crate::BoxFuture<'static, Option<crate::DecodedFlightResult>>,
+            )> = Vec::new();
 
-            crate::sharding::check_batch_revisions(&mut revisions, &shard_meta)?;
-            // Any shard whose cold fetch observed a replacement or a different revision than its
-            // provisional warm siblings (#1703) falls straight through to one whole-group refetch.
-            let mut conflicted: std::collections::HashSet<&str> =
-                std::collections::HashSet::new();
-            for (shard_key, smeta) in &shard_meta {
-                let conflict = warm_by_shard.get(shard_key).is_some_and(|hits| {
-                    smeta.replaced || hits.iter().any(|w| w.validator != smeta.validator)
+            let claimed = if cache_decoded {
+                let keys: Vec<String> = pending.iter().map(|j| j.cache_key.clone()).collect();
+                store.claim_decoded_chunks_at(&keys, cache_token)
+            } else {
+                None
+            };
+
+            if let Some(claims) = claimed {
+                for (job, claim) in pending.into_iter().zip(claims) {
+                    match claim {
+                        crate::DecodedChunkClaim::Hit(entry)
+                            if entry.payload.len() == expected_cached_bytes =>
+                        {
+                            let band = extract_warm_plane(job.tx, job.ty, &entry.payload)?;
+                            warm_by_shard
+                                .entry(job.shard_key.clone())
+                                .or_default()
+                                .push(WarmShardedHit {
+                                    job,
+                                    validator: entry.validator.clone(),
+                                    band,
+                                });
+                        }
+                        crate::DecodedChunkClaim::Hit(_) => {
+                            misses.push((job, None));
+                        }
+                        crate::DecodedChunkClaim::Owner(leader) => {
+                            misses.push((job, Some(leader)));
+                        }
+                        crate::DecodedChunkClaim::Follower(fut) => {
+                            followers.push((job, fut));
+                        }
+                    }
+                }
+            } else {
+                for job in pending {
+                    if cache_decoded
+                        && let Some(entry) = store.get_decoded_chunk_at(&job.cache_key, cache_token)
+                        && entry.payload.len() == expected_cached_bytes
+                    {
+                        let band = extract_warm_plane(job.tx, job.ty, &entry.payload)?;
+                        warm_by_shard
+                            .entry(job.shard_key.clone())
+                            .or_default()
+                            .push(WarmShardedHit {
+                                job,
+                                validator: entry.validator.clone(),
+                                band,
+                            });
+                    } else {
+                        misses.push((job, None));
+                    }
+                }
+            }
+
+            // Warm siblings from the same shard that disagree on revision must be refetched together.
+            warm_by_shard.retain(|shard_key, hits| {
+                let consistent = hits.first().is_none_or(|first| {
+                    revisions
+                        .get(shard_key)
+                        .is_none_or(|rev| *rev == first.validator)
+                        && hits[1..].iter().all(|h| h.validator == first.validator)
                 });
-                if conflict && let Some(hits) = warm_by_shard.remove(shard_key) {
-                    conflicted.insert(shard_key.as_str());
-                    refetch_all.extend(hits.into_iter().map(|h| h.job));
+                if !consistent {
+                    misses.extend(hits.drain(..).map(|h| (h.job, None)));
                 }
+                consistent
+            });
+
+            let mut refetch_all: Vec<ShardedJob> = Vec::new();
+            let mut misses_iter = misses.into_iter();
+            loop {
+                probe.check()?;
+                let batch: Vec<_> = misses_iter.by_ref().take(batch_size).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                let inner_indices: Vec<Vec<u64>> =
+                    batch.iter().map(|(j, _)| j.chunk_coords.clone()).collect();
+                let (raw_slots, shard_meta) = fetch_sharded_raw_batch_with_meta(
+                    store,
+                    prefix,
+                    meta,
+                    scfg,
+                    &index_cache,
+                    &inner_indices,
+                    concurrency,
+                )
+                .await?;
+
+                crate::sharding::check_batch_revisions(&mut revisions, &shard_meta)?;
+                // Any shard whose cold fetch observed a replacement or a different revision than its
+                // provisional warm siblings (#1703) falls straight through to one whole-group refetch.
+                let mut conflicted: std::collections::HashSet<&str> =
+                    std::collections::HashSet::new();
+                for (shard_key, smeta) in &shard_meta {
+                    let conflict = warm_by_shard.get(shard_key).is_some_and(|hits| {
+                        smeta.replaced || hits.iter().any(|w| w.validator != smeta.validator)
+                    });
+                    if conflict && let Some(hits) = warm_by_shard.remove(shard_key) {
+                        conflicted.insert(shard_key.as_str());
+                        refetch_all.extend(hits.into_iter().map(|h| h.job));
+                    }
+                }
+
+                let mut consistent_fetched: Vec<FetchedChunkItem> = Vec::new();
+                let mut consistent_leaders = Vec::new();
+                for ((job, leader), raw_opt) in batch.into_iter().zip(raw_slots) {
+                    if conflicted.contains(job.shard_key.as_str()) {
+                        drop(leader);
+                        refetch_all.push(job);
+                    } else if let Some(item) = to_fetched(job, raw_opt, &shard_meta) {
+                        consistent_fetched.push(item);
+                        consistent_leaders.push(leader);
+                    } else if let Some(leader) = leader {
+                        leader.finish(crate::DecodedFlightResult::Missing);
+                    }
+                }
+                decode_and_store_batch(consistent_fetched, consistent_leaders, &mut blocks)?;
             }
 
-            let mut consistent_fetched: Vec<FetchedChunkItem> = Vec::new();
-            for (job, raw_opt) in misses.into_iter().zip(raw_slots) {
-                if conflicted.contains(job.shard_key.as_str()) {
-                    refetch_all.push(job);
-                } else if let Some(item) = to_fetched(job, raw_opt, &shard_meta) {
-                    consistent_fetched.push(item);
+            // Await any joined follower flights ONLY AFTER all owned leaders above have finished
+            // (guaranteeing deadlock freedom).
+            let mut retry_jobs: Vec<ShardedJob> = Vec::new();
+            if !followers.is_empty() {
+                for (job, fut) in followers {
+                    probe.check()?;
+                    match fut.await {
+                        Some(crate::DecodedFlightResult::Ready(entry))
+                            if entry.payload.len() == expected_cached_bytes =>
+                        {
+                            let band = extract_warm_plane(job.tx, job.ty, &entry.payload)?;
+                            warm_by_shard
+                                .entry(job.shard_key.clone())
+                                .or_default()
+                                .push(WarmShardedHit {
+                                    job,
+                                    validator: entry.validator.clone(),
+                                    band,
+                                });
+                        }
+                        Some(crate::DecodedFlightResult::Missing) => {}
+                        _ => retry_jobs.push(job),
+                    }
                 }
+                warm_by_shard.retain(|shard_key, hits| {
+                    let consistent = hits.first().is_none_or(|first| {
+                        revisions
+                            .get(shard_key)
+                            .is_none_or(|rev| *rev == first.validator)
+                            && hits[1..].iter().all(|h| h.validator == first.validator)
+                    });
+                    if !consistent {
+                        refetch_all.extend(hits.drain(..).map(|h| h.job));
+                    }
+                    consistent
+                });
             }
-            decode_and_store_batch(consistent_fetched, &mut blocks)?;
+
+            let mut retries = refetch_all.into_iter();
+            loop {
+                probe.check()?;
+                let refetch_batch: Vec<_> = retries.by_ref().take(batch_size).collect();
+                if refetch_batch.is_empty() {
+                    break;
+                }
+                let all_indices: Vec<Vec<u64>> =
+                    refetch_batch.iter().map(|j| j.chunk_coords.clone()).collect();
+                let (final_raw, final_meta) = fetch_sharded_raw_batch_with_meta(
+                    store,
+                    prefix,
+                    meta,
+                    scfg,
+                    &index_cache,
+                    &all_indices,
+                    concurrency,
+                )
+                .await?;
+                crate::sharding::check_batch_revisions(&mut revisions, &final_meta)?;
+                let fetched: Vec<FetchedChunkItem> = refetch_batch
+                    .into_iter()
+                    .zip(final_raw)
+                    .filter_map(|(job, raw_opt)| to_fetched(job, raw_opt, &final_meta))
+                    .collect();
+                let no_leaders = (0..fetched.len()).map(|_| None).collect();
+                decode_and_store_batch(fetched, no_leaders, &mut blocks)?;
+            }
+
+            pending = retry_jobs;
         }
 
         // Commit surviving provisional warm hits once all siblings in their shard agree.
@@ -1903,37 +2124,16 @@ where
                 blocks[hit.job.slot] = Some(hit.band);
             }
         }
-
-        let mut retries = refetch_all.into_iter();
-        loop {
-            probe.check()?;
-            let refetch_all: Vec<_> = retries.by_ref().take(batch_size).collect();
-            if refetch_all.is_empty() {
-                break;
-            }
-            let all_indices: Vec<Vec<u64>> =
-                refetch_all.iter().map(|j| j.chunk_coords.clone()).collect();
-            let (final_raw, final_meta) = fetch_sharded_raw_batch_with_meta(
-                store,
-                prefix,
-                meta,
-                scfg,
-                &index_cache,
-                &all_indices,
-                concurrency,
-            )
-            .await?;
-            crate::sharding::check_batch_revisions(&mut revisions, &final_meta)?;
-            let fetched: Vec<FetchedChunkItem> = refetch_all
-                .into_iter()
-                .zip(final_raw)
-                .filter_map(|(job, raw_opt)| to_fetched(job, raw_opt, &final_meta))
-                .collect();
-            decode_and_store_batch(fetched, &mut blocks)?;
-        }
     } else {
-        let mut miss_jobs: Vec<(usize, u32, u32)> = Vec::with_capacity(jobs.len());
-        let mut miss_keys: Vec<String> = Vec::with_capacity(jobs.len());
+        struct UnshardedJob {
+            slot: usize,
+            tx: u32,
+            ty: u32,
+            key: String,
+            cache_key: String,
+        }
+
+        let mut pending: Vec<UnshardedJob> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
             probe.check()?;
             let mut chunk_coords = base_chunk_coords.clone();
@@ -1945,43 +2145,121 @@ where
             } else {
                 format!("{prefix}/{rel_key}")
             };
-            if cache_decoded
-                && let Some(entry) = store.get_decoded_chunk_at(&key, cache_token)
-                && entry.payload.len() == decoded_chunk_bytes
-            {
-                blocks[slot] = Some(extract_warm_plane(tx, ty, &entry.payload)?);
+            let cache_key = if let Some(ref suffix) = plane_key_suffix {
+                format!("{key}{suffix}")
             } else {
-                miss_jobs.push((slot, tx, ty));
-                miss_keys.push(key);
-            }
+                key.clone()
+            };
+            pending.push(UnshardedJob {
+                slot,
+                tx,
+                ty,
+                key,
+                cache_key,
+            });
         }
-        for (jobs, keys) in miss_jobs.chunks(batch_size).zip(miss_keys.chunks(batch_size)) {
+
+        while !pending.is_empty() {
             probe.check()?;
-            let payloads = crate::virtual_store::fetch_chunk_payloads(
-                store,
-                keys,
-                has_fill,
-                concurrency,
-            )
-            .await?;
-            let fetched: Vec<FetchedChunkItem> = jobs
-                .iter()
-                .copied()
-                .zip(keys.iter().cloned())
-                .zip(payloads)
-                .filter_map(|(((slot, tx, ty), key), raw)| {
-                    raw.map(|raw| FetchedChunkItem {
-                        slot,
-                        tx,
-                        ty,
-                        cache_key: None,
-                        key,
-                        raw,
-                        validator: None,
-                    })
-                })
-                .collect();
-            decode_and_store_batch(fetched, &mut blocks)?;
+            let mut owned: Vec<(UnshardedJob, Option<Box<dyn crate::DecodedChunkFlightLeader + '_>>)> =
+                Vec::new();
+            let mut followers: Vec<(
+                UnshardedJob,
+                crate::BoxFuture<'static, Option<crate::DecodedFlightResult>>,
+            )> = Vec::new();
+
+            let claimed = if cache_decoded {
+                let keys: Vec<String> = pending.iter().map(|j| j.cache_key.clone()).collect();
+                store.claim_decoded_chunks_at(&keys, cache_token)
+            } else {
+                None
+            };
+
+            if let Some(claims) = claimed {
+                for (job, claim) in pending.into_iter().zip(claims) {
+                    match claim {
+                        crate::DecodedChunkClaim::Hit(entry)
+                            if entry.payload.len() == expected_cached_bytes =>
+                        {
+                            blocks[job.slot] =
+                                Some(extract_warm_plane(job.tx, job.ty, &entry.payload)?);
+                        }
+                        crate::DecodedChunkClaim::Hit(_) => {
+                            owned.push((job, None));
+                        }
+                        crate::DecodedChunkClaim::Owner(leader) => {
+                            owned.push((job, Some(leader)));
+                        }
+                        crate::DecodedChunkClaim::Follower(fut) => {
+                            followers.push((job, fut));
+                        }
+                    }
+                }
+            } else {
+                for job in pending {
+                    if cache_decoded
+                        && let Some(entry) = store.get_decoded_chunk_at(&job.cache_key, cache_token)
+                        && entry.payload.len() == expected_cached_bytes
+                    {
+                        blocks[job.slot] =
+                            Some(extract_warm_plane(job.tx, job.ty, &entry.payload)?);
+                    } else {
+                        owned.push((job, None));
+                    }
+                }
+            }
+
+            let mut owned_iter = owned.into_iter();
+            loop {
+                probe.check()?;
+                let batch: Vec<_> = owned_iter.by_ref().take(batch_size).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                let batch_keys: Vec<String> = batch.iter().map(|(j, _)| j.key.clone()).collect();
+                let payloads = crate::virtual_store::fetch_chunk_payloads(
+                    store,
+                    &batch_keys,
+                    has_fill,
+                    concurrency,
+                )
+                .await?;
+                let mut fetched = Vec::with_capacity(batch.len());
+                let mut leaders = Vec::with_capacity(batch.len());
+                for ((job, leader), raw_opt) in batch.into_iter().zip(payloads) {
+                    if let Some(raw) = raw_opt {
+                        fetched.push(FetchedChunkItem {
+                            slot: job.slot,
+                            tx: job.tx,
+                            ty: job.ty,
+                            cache_key: Some(job.cache_key),
+                            key: job.key,
+                            raw,
+                            validator: None,
+                        });
+                        leaders.push(leader);
+                    } else if let Some(leader) = leader {
+                        leader.finish(crate::DecodedFlightResult::Missing);
+                    }
+                }
+                decode_and_store_batch(fetched, leaders, &mut blocks)?;
+            }
+
+            let mut retry_jobs = Vec::new();
+            for (job, fut) in followers {
+                probe.check()?;
+                match fut.await {
+                    Some(crate::DecodedFlightResult::Ready(entry))
+                        if entry.payload.len() == expected_cached_bytes =>
+                    {
+                        blocks[job.slot] =
+                            Some(extract_warm_plane(job.tx, job.ty, &entry.payload)?);
+                    }
+                    Some(crate::DecodedFlightResult::Missing) => {}
+                    _ => retry_jobs.push(job),
+                }
+            }
+            pending = retry_jobs;
         }
     }
 

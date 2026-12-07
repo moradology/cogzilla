@@ -946,7 +946,7 @@ pub(crate) async fn fetch_sharded_raw_batch_with_meta(
                     ));
                 }
             })
-            .buffer_unordered((concurrency / 4).max(1))
+            .buffer_unordered(concurrency)
             .collect()
             .await;
 

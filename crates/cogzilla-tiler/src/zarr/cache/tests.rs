@@ -631,3 +631,61 @@ fn zarr_geo_cache_clear_blocks_stale_geo_and_multiscale_publish() {
     gc.insert_multiscale_if_epoch(start_epoch, "var".into(), None);
     assert!(gc.multiscales.is_empty());
 }
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn decoded_chunk_cache_claim_many_coalesces_and_respects_clear() {
+    use cogzilla_zarr::{DecodedChunkClaim, DecodedFlightResult, ValidatedChunkEntry};
+
+    let cache = ZarrDecodedChunkCache::new(1024 * 1024);
+    let epoch = cache.clear_epoch();
+    let key: Arc<str> = Arc::from("https://example.com/a.zarr/c/0/0#p:2,3;0=0,1=0");
+
+    // 1. First caller owns the flight; second caller joins as follower.
+    let mut c1 = cache.claim_many("grp", std::slice::from_ref(&key), epoch).unwrap();
+    let owner = match c1.pop().unwrap() {
+        DecodedChunkClaim::Owner(leader) => leader,
+        _ => panic!("expected Owner for first caller"),
+    };
+    let mut c2 = cache.claim_many("grp", std::slice::from_ref(&key), epoch).unwrap();
+    let follower_fut = match c2.pop().unwrap() {
+        DecodedChunkClaim::Follower(fut) => fut,
+        _ => panic!("expected Follower for concurrent caller"),
+    };
+
+    let entry = Arc::new(ValidatedChunkEntry::new(vec![7u8; 64], Some("etag-1".into())));
+    owner.finish(DecodedFlightResult::Ready(Arc::clone(&entry)));
+
+    match follower_fut.await {
+        Some(DecodedFlightResult::Ready(got)) => {
+            assert_eq!(got.payload, entry.payload);
+            assert_eq!(got.validator, entry.validator);
+        }
+        _ => panic!("follower did not receive published decoded entry"),
+    }
+
+    // 2. Subsequent caller gets an immediate cache hit.
+    let mut c3 = cache.claim_many("grp", std::slice::from_ref(&key), epoch).unwrap();
+    match c3.pop().unwrap() {
+        DecodedChunkClaim::Hit(got) => assert_eq!(got.payload, entry.payload),
+        _ => panic!("expected Hit after leader publication"),
+    }
+
+    // 3. Stale leader detached by `clear()` cannot overwrite post-clear entry.
+    cache.clear();
+    let epoch2 = cache.clear_epoch();
+    assert!(cache.claim_many("grp", std::slice::from_ref(&key), epoch).is_none());
+    let mut c_old = cache.claim_many("grp", std::slice::from_ref(&key), epoch2).unwrap();
+    let old_owner = match c_old.pop().unwrap() {
+        DecodedChunkClaim::Owner(leader) => leader,
+        _ => panic!("expected Owner after clear"),
+    };
+    cache.clear();
+    let epoch3 = cache.clear_epoch();
+    let fresh = Arc::new(ValidatedChunkEntry::unvalidated(vec![9u8; 64]));
+    cache.put_if_epoch(Arc::clone(&key), Arc::clone(&fresh), epoch3);
+    old_owner.finish(DecodedFlightResult::Ready(Arc::new(
+        ValidatedChunkEntry::unvalidated(vec![1u8; 64]),
+    )));
+    assert_eq!(cache.get(&key).unwrap().payload, fresh.payload);
+}

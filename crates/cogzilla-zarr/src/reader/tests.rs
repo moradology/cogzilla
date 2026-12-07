@@ -3501,3 +3501,135 @@ async fn unsharded_decoded_cache_rejects_mismatched_payload_len_and_refetches() 
         );
     }
 }
+
+#[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn large_nd_zstd_chunk_caches_plane_only_and_separates_slices() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingDecodedStore {
+        inner: MemoryStore,
+        gets: AtomicUsize,
+        decoded: Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
+    }
+    impl ZarrStore for CountingDecodedStore {
+        fn get<'a>(&'a self, key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            self.gets.fetch_add(1, Ordering::Relaxed);
+            self.inner.get(key)
+        }
+        fn has_decoded_chunk_cache(&self) -> bool {
+            true
+        }
+        fn get_decoded_chunk_at(
+            &self,
+            key: &str,
+            _token: crate::DecodedChunkToken,
+        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
+            self.decoded.lock().unwrap().get(key).cloned()
+        }
+        fn put_decoded_chunk_at(
+            &self,
+            key: &str,
+            _token: crate::DecodedChunkToken,
+            entry: Arc<crate::ValidatedChunkEntry>,
+        ) {
+            self.decoded.lock().unwrap().insert(key.to_string(), entry);
+        }
+    }
+
+    // 4-D chunk [1, 16, 256, 128] int8 = 512 KiB decoded; 2-D plane = 32 KiB (1/16th).
+    let meta = ArrayMeta::from_v3_value(&serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [1, 16, 256, 128],
+        "data_type": "int8",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 16, 256, 128]}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "codecs": [
+            {"name": "bytes"},
+            {"name": "zstd", "configuration": {"level": 1, "checksum": false}}
+        ],
+        "fill_value": 0,
+        "dimension_names": ["time", "band", "y", "x"]
+    }))
+    .unwrap();
+
+    let plane_len = 256 * 128;
+    let mut raw_chunk = vec![0u8; 16 * plane_len];
+    for band in 0..16usize {
+        let val = (band as i8 + 1) as u8;
+        raw_chunk[band * plane_len..(band + 1) * plane_len].fill(val);
+    }
+    let compressed = cogzilla_codec::compress_zstd(&raw_chunk, 1).unwrap();
+    let mut inner = MemoryStore::new();
+    inner.insert("c/0/0/0/0", compressed);
+    let store = CountingDecodedStore {
+        inner,
+        gets: AtomicUsize::new(0),
+        decoded: Mutex::new(HashMap::new()),
+    };
+    let dims = arrange_dims(&meta).unwrap();
+    let grid = ChunkGridDims {
+        ifd_w: 128,
+        ifd_h: 256,
+        tile_w: 128,
+        tile_h: 256,
+    };
+    let caps = ZarrCaps::default();
+    let req = ChunkCoordsReadRequest {
+        array_prefix: "",
+        meta: &meta,
+        grid,
+        coords: &[(0, 0)],
+        max_concurrency: 4,
+        caps: &caps,
+        nodata_override: None,
+    };
+
+    // Read band 0: caches only the 32 KiB plane (not the full 512 KiB chunk).
+    let b0 = read_chunk_coords_with_slices_and_caps(
+        &store,
+        &req,
+        &dims,
+        &[(0, 0), (1, 0)],
+        &CancelProbe::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(b0[0].as_ref().unwrap().data.as_f32_slice().unwrap()[0], 1.0);
+    assert_eq!(store.gets.load(Ordering::Relaxed), 1);
+    {
+        let map = store.decoded.lock().unwrap();
+        assert_eq!(map.len(), 1);
+        let entry = map.values().next().unwrap();
+        assert_eq!(entry.payload.len(), plane_len);
+    }
+
+    // Re-read band 0: served from plane-scoped decoded cache with 0 additional fetches.
+    let b0_warm = read_chunk_coords_with_slices_and_caps(
+        &store,
+        &req,
+        &dims,
+        &[(0, 0), (1, 0)],
+        &CancelProbe::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(b0_warm[0].as_ref().unwrap().data.as_f32_slice().unwrap()[0], 1.0);
+    assert_eq!(store.gets.load(Ordering::Relaxed), 1);
+
+    // Read band 5: distinct slice key, returns band 5 values without colliding with band 0.
+    let b5 = read_chunk_coords_with_slices_and_caps(
+        &store,
+        &req,
+        &dims,
+        &[(0, 0), (1, 5)],
+        &CancelProbe::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(b5[0].as_ref().unwrap().data.as_f32_slice().unwrap()[0], 6.0);
+    assert_eq!(store.decoded.lock().unwrap().len(), 2);
+}

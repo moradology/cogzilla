@@ -1185,6 +1185,13 @@ macro_rules! impl_store_forwarding {
         ) {
             self.$field.put_decoded_chunk_at(key, token, entry);
         }
+        fn claim_decoded_chunks_at<'a>(
+            &'a self,
+            keys: &[String],
+            token: $crate::DecodedChunkToken,
+        ) -> Option<Vec<$crate::DecodedChunkClaim<'a>>> {
+            self.$field.claim_decoded_chunks_at(keys, token)
+        }
     };
     (@group $field:ident; resolved_key) => {
         fn get_resolved_store_key<'a>(
