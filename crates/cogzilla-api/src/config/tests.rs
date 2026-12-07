@@ -484,20 +484,28 @@ fn zarr_and_pmtiles_cache_budgets_env_and_flag_1022() {
 
 #[test]
 fn zarr_and_pmtiles_budgets_reach_tiler_context_1022() {
-    use cogzilla_tiler::TilerContext;
     let mib = 1024 * 1024u64;
-    let ctx = TilerContext::from_cog_store(cogzilla_tiler::CogStore::new(0))
-        .with_zarr_pmtiles_cache_bytes(144 * mib, 80 * mib);
-    assert_eq!(ctx.zarr_caches.remote_chunks.max_bytes(), 64 * mib);
-    assert_eq!(ctx.zarr_caches.decoded_chunks.max_bytes(), 64 * mib);
-    assert_eq!(ctx.zarr_caches.shard_indexes.max_bytes(), 16 * mib);
-    assert_eq!(ctx.pmtiles.leaf_dir_cache.max_bytes(), 16 * mib);
-    assert_eq!(ctx.pmtiles.decoded_tile_cache.max_bytes(), 64 * mib);
+    let (cfg, _) = lookup(&[
+        (CACHE_MB_ENV, "0"),
+        (ZARR_CACHE_MB_ENV, "72"),
+        (PMTILES_CACHE_MB_ENV, "40"),
+    ]);
+    let engine = crate::TileEngine::boot(cfg.engine_boot_config());
+    assert_eq!(engine.tiler.zarr_caches.remote_chunks.max_bytes(), 32 * mib);
+    assert_eq!(engine.tiler.zarr_caches.decoded_chunks.max_bytes(), 32 * mib);
+    assert_eq!(engine.tiler.zarr_caches.shard_indexes.max_bytes(), 8 * mib);
+    assert_eq!(engine.tiler.pmtiles.leaf_dir_cache.max_bytes(), 8 * mib);
+    assert_eq!(engine.tiler.pmtiles.decoded_tile_cache.max_bytes(), 32 * mib);
 
-    let ctx = ctx.with_zarr_pmtiles_cache_bytes(0, 0);
-    assert_eq!(ctx.zarr_caches.remote_chunks.max_bytes(), 0);
-    assert_eq!(ctx.zarr_caches.decoded_chunks.max_bytes(), 0);
-    assert_eq!(ctx.zarr_caches.shard_indexes.max_bytes(), 0);
-    assert_eq!(ctx.pmtiles.leaf_dir_cache.max_bytes(), 0);
-    assert_eq!(ctx.pmtiles.decoded_tile_cache.max_bytes(), 0);
+    let (cfg, _) = lookup(&[
+        (CACHE_MB_ENV, "0"),
+        (ZARR_CACHE_MB_ENV, "0"),
+        (PMTILES_CACHE_MB_ENV, "0"),
+    ]);
+    let engine = crate::TileEngine::boot(cfg.engine_boot_config());
+    assert_eq!(engine.tiler.zarr_caches.remote_chunks.max_bytes(), 0);
+    assert_eq!(engine.tiler.zarr_caches.decoded_chunks.max_bytes(), 0);
+    assert_eq!(engine.tiler.zarr_caches.shard_indexes.max_bytes(), 0);
+    assert_eq!(engine.tiler.pmtiles.leaf_dir_cache.max_bytes(), 0);
+    assert_eq!(engine.tiler.pmtiles.decoded_tile_cache.max_bytes(), 0);
 }

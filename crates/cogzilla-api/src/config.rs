@@ -667,12 +667,13 @@ const MAX_AUTO_WORKING_MEM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MIN_AUTO_WORKING_MEM_BYTES: u64 = 64 * 1024 * 1024;
 /// Nominal floor on `>= 1 GiB` hosts (`256 MiB`).
 const NORMAL_FLOOR_WORKING_MEM_BYTES: u64 = 256 * 1024 * 1024;
-/// Fixed resident reserve beyond the configured caches (MosaicJSON document cache, 32 MiB).
-const AUX_RESIDENT_CACHE_RESERVE_MB: u64 = 32;
 
 /// Compute the auto-sized working-memory budget from an optional effective RAM reading (bytes)
 /// and configured resident cache sizes (`cache_mb`, `tile_cache_mb`, `zarr_cache_mb`,
-/// `pmtiles_cache_mb`).
+/// `pmtiles_cache_mb`), plus [`crate::engine::DEFAULT_MOSAICJSON_CACHE_BYTES`].
+///
+/// Tier 1.5 `RawBlockCache` (`cache_mb / 2`) is deliberately uncounted here; it shares the
+/// remaining half of `headroom` alongside OS and allocator overhead.
 pub fn compute_auto_working_mem_bytes(
     effective_ram_bytes: Option<u64>,
     cache_mb: usize,
@@ -687,8 +688,8 @@ pub fn compute_auto_working_mem_bytes(
         .saturating_add(tile_cache_mb as u64)
         .saturating_add(zarr_cache_mb as u64)
         .saturating_add(pmtiles_cache_mb as u64)
-        .saturating_add(AUX_RESIDENT_CACHE_RESERVE_MB)
-        .saturating_mul(1024 * 1024);
+        .saturating_mul(1024 * 1024)
+        .saturating_add(crate::engine::DEFAULT_MOSAICJSON_CACHE_BYTES);
     let headroom = ram.saturating_sub(resident_reserve);
     // Cap the floor by available headroom so a tight container with a large cache never over-commits.
     let floor = (ram / 4)
