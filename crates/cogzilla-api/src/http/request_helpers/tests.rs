@@ -63,7 +63,7 @@ fn web_mercator_buffered_3857_bbox_zero_and_positive_buffer() {
 
 #[test]
 fn build_tile_geobox_handles_integer_fractional_named_tms_and_oob() {
-    let wm = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad").unwrap();
+    let wm = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
 
     let p0 = build_tile_geobox(wm, "WebMercatorQuad", 2, 1, 1, 256, 0.0).unwrap();
     assert_eq!((p0.buffer_px, p0.out_dim, p0.geobox.width), (0, 256, 256));
@@ -80,7 +80,7 @@ fn build_tile_geobox_handles_integer_fractional_named_tms_and_oob() {
     }
 
     // Named TMS preserves EPSG on fractional buffers and rejects OOB with NotFound.
-    let crs84 = cogzilla_tiler::deps::tms::lookup_tms("WorldCRS84Quad").unwrap();
+    let crs84 = cogzilla_tms::lookup_tms("WorldCRS84Quad").unwrap();
     let p_crs84 = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 0, 0, 256, 0.5).unwrap();
     assert_eq!(p_crs84.geobox.epsg, Some(crs84.epsg));
     let err = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 99, 0, 256, 0.0).err().unwrap();
@@ -399,7 +399,7 @@ fn preflight_geojson_bytes_rejects_excess_features_and_vertices_1690() {
 
 #[tokio::test]
 async fn feature_collection_adapts_parallelism_on_working_mem_busy_and_sheds_when_saturated_1755() {
-    use cogzilla_tiler::deps::rt::{WorkError, WorkingMemoryBudget};
+    use cogzilla_rt::{WorkError, WorkingMemoryBudget};
     // Budget allows exactly 1 feature (100 B) in flight at a time.
     let budget = Arc::new(WorkingMemoryBudget::new(100));
     let make_fc = || {

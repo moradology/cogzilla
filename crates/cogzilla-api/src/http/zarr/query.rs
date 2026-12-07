@@ -9,7 +9,7 @@ use cogzilla_tiler::zarr::{
     ResolvedTemporalAxis, ZarrBandSelection, ZarrOpenOpts, ZarrRenderOpts, ZarrRenderSpec,
     ZarrRenderSpecParams, build_zarr_render_spec, zarr_expression_max_band,
 };
-use cogzilla_tiler::deps::zarr::{IcechunkRef, SelectedVariable, ZarrError, ZarrHierarchy};
+use cogzilla_tiler::{IcechunkRef, SelectedVariable, ZarrError, ZarrHierarchy};
 
 use crate::engine::TileEngine;
 
@@ -398,7 +398,7 @@ pub(super) async fn open_zarr_reader_for_tile(
 pub(super) async fn resolve_temporal_axis_and_slices(
     store: &ServerZarrStore,
     hierarchy: &ZarrHierarchy,
-    group: &cogzilla_tiler::deps::zarr::GroupView<'_>,
+    group: &cogzilla_tiler::GroupView<'_>,
     sel_var: &SelectedVariable<'_>,
     q: &ZarrQuery,
     require_numeric_time: bool,

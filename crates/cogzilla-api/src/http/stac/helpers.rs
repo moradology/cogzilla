@@ -24,7 +24,7 @@ use cogzilla_tiler::stac::server_helpers::check_epoch_bounds_overlap;
 use cogzilla_tiler::stac::server_ops::compute_epochs_wgs84_bounds_native;
 use cogzilla_tiler::stac::server_render::target_grid_asset_index;
 use cogzilla_tiler::{CogReader, DatasetReader, RenderPath, RenderPlan, StacReader};
-use cogzilla_tiler::deps::tms::GeoBox;
+use cogzilla_tiler::GeoBox;
 
 use crate::stac::resolve_stac_assets_poly;
 use crate::http::query::AssetEntry;

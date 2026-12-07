@@ -19,16 +19,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use cogzilla_api::{Api, ApiBody, TileEngine};
-use cogzilla_tiler::deps::catalog::CatalogError;
+use cogzilla_catalog::CatalogError;
 use cogzilla_tiler::CodecError;
 use cogzilla_tiler::deps::io::{CogStore, ErrorKind as IoErrorKind, IoError, UrlAllowlist};
 use cogzilla_tiler::pmtiles::{Compression as PmTilesCompression, ErrorKind as PmTilesErrorKind, PmTilesError};
 use cogzilla_tiler::deps::proj::ProjError;
 use cogzilla_tiler::deps::raster::SampleType;
-use cogzilla_tiler::deps::tiff::TiffError;
-use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
-use cogzilla_tiler::deps::tms::{ErrorKind as TmsErrorKind, TmsError};
-use cogzilla_tiler::deps::zarr::{ZarrError, ZarrErrorKind};
+use cogzilla_tiff::TiffError;
+use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+use cogzilla_tms::{ErrorKind as TmsErrorKind, TmsError};
+use cogzilla_zarr::{ZarrError, ZarrErrorKind};
 use cogzilla_zonal::{ErrorKind as ZonalErrorKind, ZonalError};
 use cogzilla_tiler::{ErrorKind as TilerErrorKind, TilerError};
 use http_body_util::{BodyExt, Full};
@@ -592,13 +592,13 @@ async fn method_not_allowed_maps_to_405_with_allow_header() {
 
 #[test]
 fn error_kind_alignment_matrix_across_crates() {
-    use cogzilla_tiler::deps::rt::ErrorKind;
+    use cogzilla_rt::ErrorKind;
 
     // 1. Type identity: every crate re-exports canonical `cogzilla_rt::ErrorKind`.
     let _: IoErrorKind = ErrorKind::InvalidInput;
     let _: TilerErrorKind = ErrorKind::InvalidInput;
     let _: ZarrErrorKind = ErrorKind::NotFound;
-    let _: cogzilla_tiler::deps::catalog::ErrorKind = ErrorKind::NotFound;
+    let _: cogzilla_catalog::ErrorKind = ErrorKind::NotFound;
     let _: ZonalErrorKind = ErrorKind::LimitExceeded;
     let _: TmsErrorKind = ErrorKind::OutOfBounds;
     let _: PmTilesErrorKind = ErrorKind::Corrupt;

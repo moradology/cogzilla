@@ -22,7 +22,7 @@ use cogzilla_tiler::COLORMAP_CATALOG_NAMES;
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_tiler::deps::kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_tiler::deps::raster::SampleType;
-use cogzilla_tiler::deps::tiff::geotiff::{
+use cogzilla_tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f64,
 };
 use cogzilla_tiler::plan::TilerOutputFormat;

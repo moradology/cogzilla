@@ -1,6 +1,6 @@
 //! Thin zonal and global statistics HTTP handler for multi-window temporal mosaics.
 
-use cogzilla_tiler::deps::catalog::catalog::SceneCatalog;
+use cogzilla_tiler::SceneCatalog;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::Resp;

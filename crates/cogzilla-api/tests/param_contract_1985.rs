@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_api::{Api, TileEngine};
 use cogzilla_tiler::deps::raster::SampleType;
-use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use serde_json::{Value, json};

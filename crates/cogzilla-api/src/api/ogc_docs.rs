@@ -5,8 +5,8 @@
 //! scaling, media types, OGC Tileset serialization, and XML escaping so downstream metadata
 //! producers share one consistent implementation.
 
-use cogzilla_tiler::deps::rt::text::{python_float, xml_escape};
-use cogzilla_tiler::deps::tms::{TileMatrixDef, TmsDef, lookup_tms};
+use cogzilla_tiler::text::{python_float, xml_escape};
+use cogzilla_tiler::{TileMatrixDef, TmsDef, lookup_tms};
 use serde_json::{Map, Value, json};
 
 pub(crate) const CRS84_URI: &str = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";

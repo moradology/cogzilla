@@ -74,7 +74,7 @@ pub(in crate::http) fn attach_geo_headers_formatted<B>(
         return;
     }
     let bbox_str = if use_python_float {
-        bbox.map(cogzilla_tiler::deps::rt::text::python_float).join(",")
+        bbox.map(cogzilla_tiler::text::python_float).join(",")
     } else {
         format!("{},{},{},{}", bbox[0], bbox[1], bbox[2], bbox[3])
     };
@@ -145,7 +145,7 @@ pub(super) fn attach_tile_geo_headers_opts<B>(
     if tms == "WebMercatorQuad" {
         let bbox = web_mercator_buffered_3857_bbox(z, x, y, opts.buffer, eff_ts(256));
         attach_geo_headers_formatted(resp, bbox, Some(3857), false, opts.use_python_float);
-    } else if let Some(tms_def) = cogzilla_tiler::deps::tms::lookup_tms(tms)
+    } else if let Some(tms_def) = cogzilla_tiler::lookup_tms(tms)
         && let Some(m) = tms_def.matrix(z)
         && let Some(bbox) = tms_def.tile_bounds(z, x, y, opts.buffer, eff_ts(m.tile_width.clamp(64, 4096)))
     {
@@ -368,8 +368,8 @@ impl HttpErrorClass {
     }
 }
 
-pub(crate) fn classify_tiff_error(err: &cogzilla_tiler::deps::tiff::TiffError) -> HttpErrorClass {
-    use cogzilla_tiler::deps::tiff::TiffError;
+pub(crate) fn classify_tiff_error(err: &cogzilla_tiler::TiffError) -> HttpErrorClass {
+    use cogzilla_tiler::TiffError;
     match err {
         TiffError::UnsupportedCompression(_)
         | TiffError::UnsupportedPredictor(_)
@@ -415,10 +415,10 @@ pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Byt
             cogzilla_tiler::WorkError::Cancelled => {
                 json_error_full_resp(HttpErrorClass::ClientClosed.status(), &work_err.to_string())
             }
-            cogzilla_tiler::deps::rt::WorkError::TooLarge { .. } => {
+            cogzilla_tiler::WorkError::TooLarge { .. } => {
                 json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, &work_err.to_string())
             }
-            cogzilla_tiler::deps::rt::WorkError::Busy { .. } => {
+            cogzilla_tiler::WorkError::Busy { .. } => {
                 let mut resp = json_error_full_resp(
                     StatusCode::SERVICE_UNAVAILABLE,
                     &work_err.to_string(),
@@ -429,7 +429,7 @@ pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Byt
             }
         },
         TilerError::Proj(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
-        TilerError::Tms(e @ cogzilla_tiler::deps::tms::TmsError::UnknownTileMatrixSet(_)) => {
+        TilerError::Tms(e @ cogzilla_tiler::TmsError::UnknownTileMatrixSet(_)) => {
             json_error_full_resp(HttpErrorClass::NotFound.status(), &e.to_string())
         }
         TilerError::Tms(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),

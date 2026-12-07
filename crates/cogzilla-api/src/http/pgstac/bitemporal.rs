@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::catalog::catalog::DatetimeRange;
+use cogzilla_tiler::DatetimeRange;
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_tiler::deps::kernel::OutputFormat;
 use crate::pgstac_http::mosaic_meta::{
@@ -241,7 +241,7 @@ async fn handle_temporal_tile(
 ) -> Result<Resp, Resp> {
     let PgTemporalTileReq { base, rest, tms, zs, xs, ys } = *req;
     if let Some(r) = tile_bounds_error(pairs).or_else(|| render_query_error(pairs)) { return Err(r); }
-    let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
+    let tms_def = cogzilla_tiler::lookup_tms(tms)
         .ok_or_else(|| invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"))?;
     let (y, scale, ext_opt) = parse_y_scale_ext(ys).ok_or_else(|| invalid_param("path", "y", "Input should be a valid integer"))?;
     let side = checked_tile_side(scale, pq.tile_size)?;

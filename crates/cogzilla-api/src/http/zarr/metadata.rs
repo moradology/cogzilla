@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_tiler::DatasetReader;
-use cogzilla_tiler::deps::zarr::{ZarrError, ZarrHierarchy, select_variable};
+use cogzilla_tiler::{ZarrError, ZarrHierarchy, select_variable};
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::Response;
@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::engine::TileEngine;
 use crate::stats::build_map_html;
-use cogzilla_tiler::deps::tms::{TmsDef, lookup_tms};
+use cogzilla_tiler::{TmsDef, lookup_tms};
 
 use super::query::{ZarrQuery, open_store_and_hierarchy, open_zarr_reader};
 use crate::http::responses::json_full_ok as json_ok;
@@ -105,14 +105,14 @@ pub(super) async fn handle_validate(
 fn require_listable_group<'a>(
     hierarchy: &'a ZarrHierarchy,
     group_path: Option<&str>,
-) -> Result<cogzilla_tiler::deps::zarr::GroupView<'a>, ZarrError> {
+) -> Result<cogzilla_tiler::GroupView<'a>, ZarrError> {
     let group = hierarchy.group(group_path)?;
     if group.is_unlistable()
         || hierarchy.has_unlistable_ancestor(group.path())
         || matches!(
             hierarchy.open_mode,
-            cogzilla_tiler::deps::zarr::OpenMode::V2Unlistable
-                | cogzilla_tiler::deps::zarr::OpenMode::V3Unlistable
+            cogzilla_tiler::OpenMode::V2Unlistable
+                | cogzilla_tiler::OpenMode::V3Unlistable
         )
     {
         return Err(ZarrError::UnsupportedOperation {

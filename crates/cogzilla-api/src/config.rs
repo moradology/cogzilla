@@ -817,28 +817,28 @@ fn gpu_policy_env_source(get: &dyn Fn(&str) -> Option<String>, var: &str) -> Con
 pub fn library_entries_with_sources_from_lookup(
     get: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<(&'static str, String, ConfigSource)> {
-    let caps = cogzilla_tiler::deps::zarr::ZarrCaps::from_lookup(get);
+    let caps = cogzilla_tiler::ZarrCaps::from_lookup(get);
     let range_gap_kb = cogzilla_tiler::deps::io::store::range_gap_threshold_bytes_from_lookup(get) / 1024;
     let entries = vec![
         (
-            cogzilla_tiler::deps::zarr::ZARR_MAX_CHUNKS_PER_REQUEST_ENV,
+            cogzilla_tiler::ZARR_MAX_CHUNKS_PER_REQUEST_ENV,
             caps.max_chunks_per_request.to_string(),
-            positive_usize_env_source(get, cogzilla_tiler::deps::zarr::ZARR_MAX_CHUNKS_PER_REQUEST_ENV),
+            positive_usize_env_source(get, cogzilla_tiler::ZARR_MAX_CHUNKS_PER_REQUEST_ENV),
         ),
         (
-            cogzilla_tiler::deps::zarr::ZARR_MAX_DECODED_WINDOW_BYTES_ENV,
+            cogzilla_tiler::ZARR_MAX_DECODED_WINDOW_BYTES_ENV,
             caps.max_decoded_window_bytes.to_string(),
-            positive_usize_env_source(get, cogzilla_tiler::deps::zarr::ZARR_MAX_DECODED_WINDOW_BYTES_ENV),
+            positive_usize_env_source(get, cogzilla_tiler::ZARR_MAX_DECODED_WINDOW_BYTES_ENV),
         ),
         (
-            cogzilla_tiler::deps::zarr::ZARR_MAX_COORD_BYTES_ENV,
+            cogzilla_tiler::ZARR_MAX_COORD_BYTES_ENV,
             caps.max_curvilinear_coord_bytes.to_string(),
-            positive_usize_env_source(get, cogzilla_tiler::deps::zarr::ZARR_MAX_COORD_BYTES_ENV),
+            positive_usize_env_source(get, cogzilla_tiler::ZARR_MAX_COORD_BYTES_ENV),
         ),
         (
-            cogzilla_tiler::deps::zarr::ZARR_MAX_TIMESERIES_CHUNKS_ENV,
+            cogzilla_tiler::ZARR_MAX_TIMESERIES_CHUNKS_ENV,
             caps.max_timeseries_chunks.to_string(),
-            positive_usize_env_source(get, cogzilla_tiler::deps::zarr::ZARR_MAX_TIMESERIES_CHUNKS_ENV),
+            positive_usize_env_source(get, cogzilla_tiler::ZARR_MAX_TIMESERIES_CHUNKS_ENV),
         ),
         (
             cogzilla_tiler::deps::io::store::RANGE_GAP_KB_ENV,

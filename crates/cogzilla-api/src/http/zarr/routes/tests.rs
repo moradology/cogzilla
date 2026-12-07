@@ -1,7 +1,7 @@
 use super::*;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
-use cogzilla_tiler::deps::zarr::ZarrError;
+use cogzilla_zarr::ZarrError;
 use crate::http::query::{FamilyParams, parse_zarr_request};
 use crate::http::{RequestCtx, RespBody, handle_request};
 use http_body_util::BodyExt;
@@ -97,7 +97,7 @@ async fn finish_engine_resp_maps_errors_and_records_cap_refusals() {
     assert_eq!(finish_engine_resp(caches, Err(shared_cap)).status(), StatusCode::BAD_REQUEST);
     assert_eq!(caches.metrics.cap_refusals.load(Ordering::Relaxed), before + 2);
 
-    let busy = || cogzilla_tiler::deps::rt::WorkError::Busy {
+    let busy = || cogzilla_rt::WorkError::Busy {
         needed: 128,
         available: 64,
         limit: 256,

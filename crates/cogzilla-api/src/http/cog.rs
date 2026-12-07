@@ -36,7 +36,7 @@ use cogzilla_tiler::ortho::cog_tms_zoom_range_with_ortho;
 use cogzilla_tiler::{
     CogReader, DatasetReader, MultiCogReader, PointOpts, RenderPath, RenderPlan, TilerOutputFormat,
 };
-use cogzilla_tiler::deps::tms::GeoBox;
+use cogzilla_tiler::GeoBox;
 
 
 fn cog_reader(engine: &TileEngine, cog: &Arc<cogzilla_tiler::deps::io::OpenedCog>) -> CogReader<cogzilla_tiler::deps::io::CogStore> {
@@ -406,7 +406,7 @@ async fn render_cog_raster_tile(
     }
     let custom_lut = resolve_custom_lut(&pq, &cogs[0], &treq.style)?;
     let cf = pq.parse_color_formula()?;
-    let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
+    let tms_def = cogzilla_tiler::lookup_tms(tms)
         .ok_or_else(|| TilerError::BadRequest(format!("unsupported TMS '{tms}'")))?;
 
     let TileGridPlan { geobox, buffer_px, out_dim, out_bbox } =
@@ -532,7 +532,7 @@ async fn handle_cog_wmts(
         let (minz, maxz) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
         build_wmts_capabilities(tms, minz, maxz, &wmts_params)
     } else {
-        let entries: Vec<(&str, u8, u8)> = cogzilla_tiler::deps::tms::ALL_TMS.iter().filter_map(|t| {
+        let entries: Vec<(&str, u8, u8)> = cogzilla_tiler::ALL_TMS.iter().filter_map(|t| {
             cog_tms_zoom_range_with_ortho(&engine.tiler, &cogs[0], t.id, &ortho).ok().map(|(dmin, dmax)| {
                 let (z0, z1) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
                 (t.id, z0, z1)

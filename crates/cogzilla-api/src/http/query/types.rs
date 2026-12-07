@@ -151,8 +151,8 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) pixel_selection_c: Option<Selection>,
     pub(in crate::http) pixel_selection_d: Option<Selection>,
     pub(in crate::http) datetimes: Vec<String>,
-    pub(crate) tiff_compression: cogzilla_tiler::deps::tiff::Compression,
-    pub(crate) tiff_predictor: Option<cogzilla_tiler::deps::tiff::Predictor>,
+    pub(crate) tiff_compression: cogzilla_tiler::Compression,
+    pub(crate) tiff_predictor: Option<cogzilla_tiler::Predictor>,
     pub(crate) tiff_tiled: bool,
     pub(crate) tiff_tile_size: Option<u32>,
     pub(crate) tiff_overviews: bool,
@@ -249,13 +249,13 @@ impl ParsedQuery {
     }
 
     #[inline]
-    pub(crate) fn geotiff_write_options(&self) -> cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions {
-        cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions {
+    pub(crate) fn geotiff_write_options(&self) -> cogzilla_tiler::geotiff::GeoTiffWriteOptions {
+        cogzilla_tiler::geotiff::GeoTiffWriteOptions {
             compression: self.tiff_compression,
             predictor: self.tiff_predictor,
             tile_size: self.tiff_tile_size.or_else(|| self.tiff_tiled.then_some(256)),
             overviews: self.tiff_overviews,
-            ..cogzilla_tiler::deps::tiff::geotiff::GeoTiffWriteOptions::default()
+            ..cogzilla_tiler::geotiff::GeoTiffWriteOptions::default()
         }
     }
 
@@ -405,7 +405,7 @@ pub(in crate::http) fn validate_stac_datetime_range(raw: &str) -> bool {
         && parts.iter().all(|p| is_open(p) || looks_like_rfc3339_datetime(p))
 }
 
-pub(crate) use cogzilla_tiler::deps::catalog::cql2::looks_like_rfc3339_datetime;
+pub(crate) use cogzilla_tiler::cql2::looks_like_rfc3339_datetime;
 
 pub(in crate::http) fn parse_resample_mode(raw: &str) -> Option<ResampleMode> {
     super::spec::parse_standard(raw)

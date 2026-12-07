@@ -23,7 +23,7 @@ use std::sync::Arc;
 use cogzilla_tiler::stac::route_ops::choose_stac_preview_plan;
 use cogzilla_tiler::stac::server_render::select_bbox_target;
 use cogzilla_tiler::stac::tile_helpers::render_stac_raster_bbox_opt_with_ortho;
-use cogzilla_tiler::deps::tms::GeoBox;
+use cogzilla_tiler::GeoBox;
 
 
 #[derive(Clone, Copy)]

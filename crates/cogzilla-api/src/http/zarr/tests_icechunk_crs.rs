@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cogzilla_tiler::deps::zarr::fixture::{
+use cogzilla_zarr::fixture::{
     IcechunkArraySpec, IcechunkTestChunk, build_icechunk_manifest, build_icechunk_snapshot,
 };
 
@@ -49,7 +49,7 @@ fn build_ic_snapshot(s: &IcSnapshotSpec<'_>) -> Vec<u8> {
 
 #[tokio::test]
 async fn icechunk_http_versioning_caching_etag_and_security() {
-    use cogzilla_tiler::deps::zarr::icechunk::encode_crockford;
+    use cogzilla_zarr::icechunk::encode_crockford;
 
     let real_rainier_path = std::env::var("COGZILLA_REAL_RAINIER_F32").ok();
     let dim: u64 = if real_rainier_path.is_some() { 256 } else { 16 };
@@ -304,8 +304,8 @@ async fn zarr_info_point_tiles_support_geos_rad_m_omerc_rotated_pole_and_krovak(
 #[tokio::test]
 async fn reopen_same_icechunk_snapshot_after_config_yaml_change_sees_updated_config_1703() {
     use cogzilla_tiler::deps::io::test_http::{MockHttpServer, MockResponse};
-    use cogzilla_tiler::deps::zarr::ZarrStore as _;
-    use cogzilla_tiler::deps::zarr::icechunk::{IcechunkRef, encode_crockford};
+    use cogzilla_zarr::ZarrStore as _;
+    use cogzilla_zarr::icechunk::{IcechunkRef, encode_crockford};
     use cogzilla_tiler::zarr::{ZarrCaches, open_store_and_hierarchy_with_ref};
 
     let snap_bytes_id = [7u8; 12];
@@ -399,7 +399,7 @@ async fn reopen_same_icechunk_snapshot_after_config_yaml_change_sees_updated_con
         .resolve_chunk("elev/c/0/0")
         .await;
     assert!(
-        matches!(res1, Err(cogzilla_tiler::deps::zarr::ZarrError::Forbidden(_))),
+        matches!(res1, Err(cogzilla_zarr::ZarrError::Forbidden(_))),
         "v2 chunk must be forbidden under v1 config.yaml, got {res1:?}"
     );
 
@@ -425,7 +425,7 @@ async fn reopen_same_icechunk_snapshot_after_config_yaml_change_sees_updated_con
     assert!(
         matches!(
             res2,
-            Some(cogzilla_tiler::deps::zarr::ChunkLocation::ByteRange { ref uri, .. })
+            Some(cogzilla_zarr::ChunkLocation::ByteRange { ref uri, .. })
                 if uri.as_ref() == "https://v2.example/chunk.bin"
         ),
         "expected resolved virtual chunk for v2.example, got {res2:?}"
@@ -440,8 +440,8 @@ async fn reopen_same_icechunk_snapshot_after_config_yaml_change_sees_updated_con
 #[tokio::test]
 async fn icechunk_revoked_config_does_not_hit_stale_decoded_chunk_cache_1703() {
     use cogzilla_tiler::deps::io::test_http::{MockHttpServer, MockResponse};
-    use cogzilla_tiler::deps::zarr::icechunk::{IcechunkRef, encode_crockford};
-    use cogzilla_tiler::deps::zarr::read_chunk_window;
+    use cogzilla_zarr::icechunk::{IcechunkRef, encode_crockford};
+    use cogzilla_zarr::read_chunk_window;
     use cogzilla_tiler::zarr::{ZarrCaches, open_store_and_hierarchy_with_ref};
     use std::sync::{Arc, Mutex};
 
@@ -565,7 +565,7 @@ async fn icechunk_revoked_config_does_not_hit_stale_decoded_chunk_cache_1703() {
         .await
         .expect_err("revoked virtual chunk container must fail instead of hitting decoded cache");
     assert!(
-        matches!(err, cogzilla_tiler::deps::zarr::ZarrError::Forbidden(_)),
+        matches!(err, cogzilla_zarr::ZarrError::Forbidden(_)),
         "expected Forbidden after config revocation, got {err:?}"
     );
 

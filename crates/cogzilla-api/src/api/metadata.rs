@@ -1,8 +1,8 @@
 //! HTTP metadata document builders (WMTS 1.0.0, TileJSON 3.0.0, and Zarr OGC Tilesets).
 
 use cogzilla_tiler::deps::io::OpenedCog;
-use cogzilla_tiler::deps::tms::{ALL_TMS, TmsDef};
-use cogzilla_tiler::deps::zarr::ZarrGeo;
+use cogzilla_tiler::{ALL_TMS, TmsDef};
+use cogzilla_tiler::ZarrGeo;
 use cogzilla_tiler::ortho::{OrthoOptions, cog_tms_zoom_range_with_ortho, resolve_cog_rpc};
 use cogzilla_tiler::zarr::zoom_range_for_zarr_geo;
 use cogzilla_tiler::{CogBlockStore, TilerContext, TilerError};

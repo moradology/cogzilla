@@ -52,7 +52,7 @@ fn count_get_requests(stats: &RangeMockStats, path: &str) -> u64 {
 }
 
 fn build_v3_consolidated_root_json(revision: u32) -> Vec<u8> {
-    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v3()
+    cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
         .consolidated(true)
         .group_attrs(json!({"revision": revision}))
         .array_meta("lat", &[4], &[4], "float64", &["lat"], json!("NaN"), json!({"standard_name": "latitude", "units": "degrees_north"}))

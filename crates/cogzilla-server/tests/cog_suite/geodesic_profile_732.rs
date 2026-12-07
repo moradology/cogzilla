@@ -14,7 +14,7 @@ use common::{
 
 use cogzilla_catalog::catalog::tile_to_quadkey;
 use cogzilla_proj::{CrsModel, geodesic_inverse};
-use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use cogzilla_zarr::fixture::ZarrFixtureBuilder;
 use cogzilla_tiler::profile::select_cog_profile_ifd;
 use hyper::StatusCode;
 use serde_json::json;

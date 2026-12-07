@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use cogzilla_pgstac::{MosaicItem, SearchRecord, jsonb_key_order};
 
-pub use cogzilla_tiler::deps::rt::text::{percent_encode_plus as quote_plus, python_float, xml_escape};
+pub use cogzilla_tiler::text::{percent_encode_plus as quote_plus, python_float, xml_escape};
 
 /// Python's `str()` of a JSON value, which is what `urlencode` writes into a link.
 pub fn py_str(v: &Value) -> String {
@@ -330,7 +330,7 @@ pub fn collection_metadata(id: &str, collection: &Value, bbox: Option<Vec<f64>>)
 pub fn tile_limits(z: i64, bounds: [f64; 4]) -> Value {
     use crate::api::ogc_docs::{tile_matrix_limit_json, tile_matrix_limits_json};
     if let Ok(zu8) = u8::try_from(z)
-        && let Some(tms) = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad")
+        && let Some(tms) = cogzilla_tiler::lookup_tms("WebMercatorQuad")
         && let Some(m) = tms.matrix(zu8)
     {
         return tile_matrix_limits_json(tms, m, bounds);
@@ -356,7 +356,7 @@ pub fn tile_limits(z: i64, bounds: [f64; 4]) -> Value {
 
 /// Compute `tileMatrixSetLimits` JSON entries for a pgSTAC tileset over `minzoom..=maxzoom`.
 pub fn pgstac_tile_matrix_set_limits(
-    tms_def: &cogzilla_tiler::deps::tms::TmsDef,
+    tms_def: &cogzilla_tiler::TmsDef,
     minzoom: i64,
     maxzoom: i64,
     bounds: [f64; 4],

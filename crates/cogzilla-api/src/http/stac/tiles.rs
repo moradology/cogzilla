@@ -140,7 +140,7 @@ pub(super) async fn handle_tile(
                 ).await?;
                 let grid_cog = target_grid_cog(&cogs, &tr.style);
                 if !Arc::ptr_eq(grid_cog, &cogs[0]) {
-                    tr.resample = resolve_resample(Some(engine), &pq_stac, Some(grid_cog), cogzilla_tiler::deps::tms::lookup_tms(tms).map_or(3857, |d| d.epsg));
+                    tr.resample = resolve_resample(Some(engine), &pq_stac, Some(grid_cog), cogzilla_tiler::lookup_tms(tms).map_or(3857, |d| d.epsg));
                 }
                 (tr, ct, etag)
             } else {
@@ -159,7 +159,7 @@ pub(super) async fn handle_tile(
             else if wants_u16_png(treq.format, ct, &pq_stac, first_cog, &treq.style, st) { treq.format = cogzilla_tiler::output::select::u16_png_render_format(first_cog, pq_stac.return_mask); }
             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &treq.style)?;
             let cf = pq_stac.parse_color_formula()?;
-            let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
+            let tms_def = cogzilla_tiler::lookup_tms(tms)
                 .ok_or_else(|| TilerError::BadRequest(format!("unsupported TMS '{tms}'")))?;
 
             let TileGridPlan { geobox, buffer_px, out_dim, out_bbox } =

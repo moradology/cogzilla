@@ -93,7 +93,7 @@ pub mod tile_cache;
 pub use aimd::{AimdLimiter, AimdPermit, AimdSnapshot, WorkloadClass};
 pub use config::{CliOverrides, Config, ConfigSource, ConfigWarning};
 
-pub use cogzilla_tiler::deps::catalog::catalog::{
+pub use cogzilla_tiler::{
     CatalogQuery, CatalogScene, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry,
     load_catalog_json_file, load_catalog_json_str, tile_to_quadkey, wgs84_bbox_to_3857,
 };
@@ -122,7 +122,7 @@ pub enum BootError {
         name: String,
         path: String,
         #[source]
-        source: cogzilla_tiler::deps::catalog::CatalogError,
+        source: cogzilla_tiler::CatalogError,
     },
     /// Failed to load a JSON spatial mosaic catalog.
     #[error("Failed to load mosaic catalog '{name}' ({path}): {source}")]
@@ -130,12 +130,12 @@ pub enum BootError {
         name: String,
         path: String,
         #[source]
-        source: cogzilla_tiler::deps::catalog::CatalogError,
+        source: cogzilla_tiler::CatalogError,
     },
 }
 
 fn is_startup_geoparquet_source(path: &str) -> bool {
-    if cogzilla_tiler::deps::catalog::geoparquet::is_geoparquet_catalog_uri(path) {
+    if cogzilla_tiler::is_geoparquet_catalog_uri(path) {
         return true;
     }
     if cogzilla_tiler::deps::io::is_remote_uri(path) {
@@ -198,7 +198,7 @@ pub async fn boot_engine(
                 .open_and_register_startup_geoparquet_catalog(
                     name,
                     path.to_string(),
-                    cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions::default(),
+                    cogzilla_tiler::GeoparquetOptions::default(),
                 )
                 .await
             {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::http::HttpErrorClass;
-use cogzilla_tiler::deps::zarr::SUPPORTED_CODECS;
+use cogzilla_zarr::SUPPORTED_CODECS;
 use http_body_util::BodyExt;
 
 #[tokio::test]

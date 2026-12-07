@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::zarr::ZarrError;
+use cogzilla_tiler::ZarrError;
 use cogzilla_tiler::ByteStore;
 use cogzilla_tiler::zarr::ZarrCaches;
 use http_body_util::Full;
@@ -70,7 +70,7 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
         | ZarrError::Codec { .. }
         | ZarrError::Io { .. } => HttpErrorClass::UpstreamFault,
         ZarrError::SourceChanged { .. }
-        | ZarrError::Work(cogzilla_tiler::deps::rt::WorkError::Busy { .. }) => {
+        | ZarrError::Work(cogzilla_tiler::WorkError::Busy { .. }) => {
             HttpErrorClass::Internal
         }
         _ => HttpErrorClass::from_kind(err.kind()),
@@ -80,7 +80,7 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
 pub(super) fn zarr_error_status(err: &ZarrError) -> StatusCode {
     if matches!(
         err,
-        ZarrError::Work(cogzilla_tiler::deps::rt::WorkError::Busy { .. })
+        ZarrError::Work(cogzilla_tiler::WorkError::Busy { .. })
     ) {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
@@ -162,7 +162,7 @@ pub(super) fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
     let mut resp = crate::http::request_helpers::plain_full_resp(zarr_error_status(err), Bytes::from(body), "application/json");
     if matches!(
         err,
-        ZarrError::Work(cogzilla_tiler::deps::rt::WorkError::Busy { .. })
+        ZarrError::Work(cogzilla_tiler::WorkError::Busy { .. })
     ) {
         resp.headers_mut().insert(
             hyper::header::RETRY_AFTER,

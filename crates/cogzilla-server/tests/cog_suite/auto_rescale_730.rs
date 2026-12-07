@@ -270,7 +270,7 @@ async fn rescale_auto_landsat_stac_and_zarr_end_to_end() {
     let zarr_dir = tmp.join("flat.zarr");
     let ys: Vec<f64> = (0..64).map(|i| 1.0 - (i as f64 + 0.5) / 64.0).collect();
     let xs: Vec<f64> = (0..64).map(|i| (i as f64 + 0.5) / 64.0).collect();
-    let mut zb = cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+    let mut zb = cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
         .coord_f64("y", &ys, serde_json::json!({}))
         .coord_f64("x", &xs, serde_json::json!({}))
         .array_meta("temp", &[64, 64], &[8, 8], "<f4", &["y", "x"], serde_json::json!("NaN"), serde_json::json!({}));

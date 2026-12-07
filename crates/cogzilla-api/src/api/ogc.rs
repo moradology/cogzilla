@@ -1,6 +1,6 @@
 //! OGC API Tiles JSON builders and STAC render entry builders.
 
-pub use cogzilla_tiler::deps::rt::text::percent_encode_component;
+pub use cogzilla_tiler::text::percent_encode_component;
 pub use cogzilla_tiler::stac::server_helpers::apply_point_filters;
 
 use super::ogc_docs::{
@@ -14,7 +14,7 @@ pub struct OgcTilesetParams<'a> {
     pub host: &'a str,
     pub forwarded_prefix: &'a str,
     pub route_prefix: &'a str,
-    pub tms_def: &'a cogzilla_tiler::deps::tms::TmsDef,
+    pub tms_def: &'a cogzilla_tiler::TmsDef,
     pub raw_query: &'a str,
     pub bounds: Option<[f64; 4]>,
     pub minzoom: Option<u8>,
@@ -100,7 +100,7 @@ pub fn build_ogc_tilesets_list(
     raw_query: &str,
     bounds: Option<[f64; 4]>,
 ) -> serde_json::Value {
-    build_ogc_tilesets_list_doc(cogzilla_tiler::deps::tms::ALL_TMS.iter().map(|t| {
+    build_ogc_tilesets_list_doc(cogzilla_tiler::ALL_TMS.iter().map(|t| {
         build_ogc_tileset_json(&OgcTilesetParams {
             host,
             forwarded_prefix,

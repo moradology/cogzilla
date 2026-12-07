@@ -4,8 +4,8 @@
 use super::tests::{spawn_mock_http_server, zarr_get, zarr_req};
 use super::*;
 use crate::engine::TileEngine;
-use cogzilla_tiler::deps::zarr::hdf5_fletcher32;
-use cogzilla_tiler::deps::zarr::hierarchy::BoxFuture;
+use cogzilla_zarr::hdf5_fletcher32;
+use cogzilla_zarr::hierarchy::BoxFuture;
 use hyper::{Method, StatusCode};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -43,7 +43,7 @@ fn b64(data: &[u8]) -> String {
 
 #[tokio::test]
 async fn virtual_zarr_coalesces_adjacent_http_byteranges_under_default_config_and_blocks_file_pivot() {
-    use cogzilla_tiler::deps::zarr::{
+    use cogzilla_zarr::{
         ArrayMeta, ChunkKeyEncoding, ChunkLocation, CodecSpec, Endianness,
         VirtualChunkResolver, VirtualZarrStore, ZarrError, ZarrStore, ZarrVersion, read_chunk_window,
     };

@@ -106,7 +106,7 @@ pub(super) fn item_path_error(method: &Method, rest: &[&str], pq: &ParsedQuery, 
         rest,
         pairs,
         &pq.errors,
-        |tms| cogzilla_tiler::deps::tms::lookup_tms(tms).is_some(),
+        |tms| cogzilla_tiler::lookup_tms(tms).is_some(),
         |ys| parse_y_scale_ext(ys).map(|(y, _, ext)| (y, ext)),
         crate::http::parsing::percent_decode,
     ) {
@@ -240,7 +240,7 @@ pub(super) async fn mosaic_route(
         ["tiles"] => tilesets(ctx, base, &rec.metadata, pairs),
         ["tiles", tms] => tileset(ctx, base, &rec.metadata, tms, pairs),
         ["tiles", tms, zs, xs, ys, "assets"] => {
-            let Some(tms_def) = cogzilla_tiler::deps::tms::lookup_tms(tms) else { return invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"); };
+            let Some(tms_def) = cogzilla_tiler::lookup_tms(tms) else { return invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"); };
             let Ok(y) = ys.parse::<u32>() else { return detail(StatusCode::BAD_REQUEST, "invalid z/x/y tile coordinate"); };
             if tms_def.id == "WebMercatorQuad" {
                 match parse_zxy(zs, xs, y) {
@@ -261,7 +261,7 @@ pub(super) async fn mosaic_route(
         }
         ["tiles", _, _, _, _] if tile_bounds_error(pairs).is_some() => tile_bounds_error(pairs).unwrap_or_else(not_found),
         ["tiles", tms, zs, xs, ys] => {
-            let Some(tms_def) = cogzilla_tiler::deps::tms::lookup_tms(tms) else { return invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"); };
+            let Some(tms_def) = cogzilla_tiler::lookup_tms(tms) else { return invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet"); };
             let Some((y, scale, ext)) = parse_y_scale_ext(ys) else { return invalid_param("path", "y", "Input should be a valid integer"); };
             let ext = if ys.contains('.') { ext.unwrap_or("") } else { "" };
             if tms_def.id == "WebMercatorQuad" {

@@ -4,7 +4,7 @@ use crate::common;
 use std::fs;
 use std::path::Path;
 
-use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use cogzilla_zarr::fixture::ZarrFixtureBuilder;
 use common::{
     TempDir, decode_npy_f32, get, get_json, get_ok_json, post_json, test_engine,
     write_stripped_f32_geotiff,

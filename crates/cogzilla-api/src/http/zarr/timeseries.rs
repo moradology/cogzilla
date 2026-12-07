@@ -9,7 +9,7 @@ use cogzilla_tiler::zarr::{
     TimeseriesOutput, build_timeseries_plan, is_points_geojson, parse_lon_lat_pair,
     run_batch_points_timeseries, run_point_timeseries, run_zones_timeseries,
 };
-use cogzilla_tiler::deps::zarr::ZarrStore;
+use cogzilla_tiler::ZarrStore;
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::Response;

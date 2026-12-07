@@ -18,7 +18,7 @@ pub use cogzilla_tiler::cog::{
 };
 pub use cogzilla_tiler::{RenderStyle, asset_fetch_error, tolerate_asset_failure};
 
-use cogzilla_tiler::deps::catalog::catalog::{MosaicJsonCatalog, SceneCatalog};
+use cogzilla_tiler::{MosaicJsonCatalog, SceneCatalog};
 use crate::tile_cache::TileCache;
 use cogzilla_tiler::TilerError;
 
@@ -282,7 +282,7 @@ impl JsonCatalogCacheEntry {
 enum NamedCatalogSource {
     Geoparquet {
         url: String,
-        opts: cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions,
+        opts: cogzilla_tiler::GeoparquetOptions,
     },
     Json {
         uri: String,
@@ -293,7 +293,7 @@ enum NamedCatalogSource {
 fn parse_json_catalog_bytes(
     bytes: &[u8],
     uri: &str,
-) -> Result<Arc<dyn SceneCatalog>, cogzilla_tiler::deps::catalog::CatalogError> {
+) -> Result<Arc<dyn SceneCatalog>, cogzilla_tiler::CatalogError> {
     let decoded_buf: Vec<u8>;
     let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
         decoded_buf =
@@ -303,11 +303,11 @@ fn parse_json_catalog_bytes(
         bytes
     };
     let raw = std::str::from_utf8(json_bytes).map_err(|e| {
-        cogzilla_tiler::deps::catalog::CatalogError::InvalidJson(format!(
+        cogzilla_tiler::CatalogError::InvalidJson(format!(
             "catalog {uri} is not valid UTF-8: {e}"
         ))
     })?;
-    cogzilla_tiler::deps::catalog::load_catalog_json_str_for_uri(raw, uri)
+    cogzilla_tiler::load_catalog_json_str_for_uri(raw, uri)
 }
 
 /// Freshness validator stored alongside a cached [`MosaicJsonCatalog`].
@@ -415,8 +415,8 @@ impl OptionalDenialReason {
 
 /// Lock-free HTTP handler, probe, and optional-compression telemetry owned by [`TileEngine`].
 pub(crate) struct HttpTelemetry {
-    handler: [[cogzilla_tiler::deps::rt::telemetry::AtomicHistogram<20>; 5]; 3],
-    probe: cogzilla_tiler::deps::rt::telemetry::AtomicHistogram<20>,
+    handler: [[cogzilla_tiler::telemetry::AtomicHistogram<20>; 5]; 3],
+    probe: cogzilla_tiler::telemetry::AtomicHistogram<20>,
     compression_denials: [AtomicU64; 2],
 }
 
@@ -425,10 +425,10 @@ impl HttpTelemetry {
         Self {
             handler: std::array::from_fn(|_| {
                 std::array::from_fn(|_| {
-                    cogzilla_tiler::deps::rt::telemetry::AtomicHistogram::new()
+                    cogzilla_tiler::telemetry::AtomicHistogram::new()
                 })
             }),
-            probe: cogzilla_tiler::deps::rt::telemetry::AtomicHistogram::new(),
+            probe: cogzilla_tiler::telemetry::AtomicHistogram::new(),
             compression_denials: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -442,7 +442,7 @@ impl HttpTelemetry {
     ) {
         self.handler[class.index()][outcome.index()].observe(
             &crate::aimd::HTTP_DURATION_US_BOUNDS,
-            cogzilla_tiler::deps::rt::telemetry::duration_to_us(duration),
+            cogzilla_tiler::telemetry::duration_to_us(duration),
         );
     }
 
@@ -450,7 +450,7 @@ impl HttpTelemetry {
     pub(crate) fn observe_probe(&self, duration: std::time::Duration) {
         self.probe.observe(
             &crate::aimd::HTTP_DURATION_US_BOUNDS,
-            cogzilla_tiler::deps::rt::telemetry::duration_to_us(duration),
+            cogzilla_tiler::telemetry::duration_to_us(duration),
         );
     }
 
@@ -474,8 +474,8 @@ impl HttpTelemetry {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HttpTelemetrySnapshot {
-    pub(crate) handler: [[cogzilla_tiler::deps::rt::telemetry::HistogramSnapshot<20>; 5]; 3],
-    pub(crate) probe: cogzilla_tiler::deps::rt::telemetry::HistogramSnapshot<20>,
+    pub(crate) handler: [[cogzilla_tiler::telemetry::HistogramSnapshot<20>; 5]; 3],
+    pub(crate) probe: cogzilla_tiler::telemetry::HistogramSnapshot<20>,
     pub(crate) compression_denials: [u64; 2],
 }
 
@@ -742,7 +742,7 @@ impl TileEngine {
             cfg.cache_mb,
             cfg.tile_cache_mb,
         );
-        let working_mem = Arc::new(cogzilla_tiler::deps::rt::WorkingMemoryBudget::new(
+        let working_mem = Arc::new(cogzilla_tiler::WorkingMemoryBudget::new(
             working_mem_bytes,
         ));
         if working_mem.is_unlimited() {
@@ -902,8 +902,8 @@ impl TileEngine {
         &self,
         name: impl Into<String>,
         url: String,
-        opts: cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions,
-    ) -> Result<Arc<dyn SceneCatalog>, cogzilla_tiler::deps::catalog::CatalogError> {
+        opts: cogzilla_tiler::GeoparquetOptions,
+    ) -> Result<Arc<dyn SceneCatalog>, cogzilla_tiler::CatalogError> {
         let cat = cogzilla_tiler::mosaic::catalog_ops::open_and_cache_geoparquet_catalog(
             &self.geoparquet_cache,
             &self.store,
@@ -927,7 +927,7 @@ impl TileEngine {
         &self,
         name: impl Into<String>,
         uri: String,
-    ) -> Result<Arc<dyn SceneCatalog>, cogzilla_tiler::deps::catalog::CatalogError> {
+    ) -> Result<Arc<dyn SceneCatalog>, cogzilla_tiler::CatalogError> {
         let pre_stamp = local_file_stamp(&uri);
         let cache_epoch = self.json_catalog_cache_epoch.load(Ordering::Acquire);
         let fetched = self
@@ -1012,7 +1012,7 @@ impl TileEngine {
         &self,
         name: String,
         url: String,
-        opts: cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions,
+        opts: cogzilla_tiler::GeoparquetOptions,
         catalog: Arc<dyn SceneCatalog>,
         approx_bytes: u64,
     ) -> Result<bool, RegisterCatalogError> {
@@ -1026,7 +1026,7 @@ impl TileEngine {
         approx_bytes: u64,
         geoparquet_source: Option<(
             String,
-            cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions,
+            cogzilla_tiler::GeoparquetOptions,
         )>,
         output_dtype: Option<cogzilla_tiler::deps::raster::SampleType>,
     ) -> Result<bool, RegisterCatalogError> {

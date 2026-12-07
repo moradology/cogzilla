@@ -279,7 +279,7 @@ fn parse_zxy_tms_addr_point_coords_and_sizes() {
     assert_eq!(parse_zxy("0", "5", 0).unwrap(), None);
     assert_eq!(parse_zxy("abc", "0", 0).unwrap_err().status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    let tms = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad").unwrap();
+    let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
     let addr = parse_tms_addr(tms, "1", "1", 0).unwrap().unwrap();
     assert_eq!((addr.x, addr.y), (1, 0));
     assert!(parse_tms_addr(tms, "0", "9", 0).unwrap().is_none());

@@ -41,7 +41,7 @@ fn build_fixtures(tmp: &TempDir) -> (String, String, String) {
     stack_u16.extend_from_slice(&band1_u16);
     stack_u16.extend_from_slice(&band2_u16);
     stack_u16.extend_from_slice(&band3_u16);
-    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v2()
+    cogzilla_zarr::fixture::ZarrFixtureBuilder::v2()
         .consolidated(true)
         .lat_lon_f64(&[3.5, 2.5, 1.5, 0.5], &[0.5, 1.5, 2.5, 3.5])
         .array_meta("band", &[3], &[3], "<i4", &["band"], Value::Null, json!({}))

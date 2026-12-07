@@ -47,8 +47,8 @@ pub(super) fn method_not_allowed_resp(allow: &'static str) -> Resp {
     method_not_allowed_opt(Some(allow))
 }
 
-pub(super) fn lookup_tms_or_404(tms: &str) -> Result<&'static cogzilla_tiler::deps::tms::TmsDef, TilerError> {
-    cogzilla_tiler::deps::tms::lookup_tms(tms)
+pub(super) fn lookup_tms_or_404(tms: &str) -> Result<&'static cogzilla_tiler::TmsDef, TilerError> {
+    cogzilla_tiler::lookup_tms(tms)
         .ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))
 }
 
@@ -60,7 +60,7 @@ pub(super) fn ogc_tilesets_list_resp(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ogc_tileset_resp(
-    host: &str, forwarded_prefix: &str, route_prefix: &str, tms_def: &cogzilla_tiler::deps::tms::TmsDef,
+    host: &str, forwarded_prefix: &str, route_prefix: &str, tms_def: &cogzilla_tiler::TmsDef,
     raw_query: &str, bounds: Option<[f64; 4]>, minzoom: Option<u8>, maxzoom: Option<u8>,
 ) -> (Bytes, &'static str) {
     let doc = build_ogc_tileset_json(&OgcTilesetParams {

@@ -48,7 +48,7 @@ pub fn normalize_http_origin_with_prefix(host: &str, forwarded_prefix: &str) -> 
 /// Build the OGC `/tileMatrixSets` JSON listing for all 13 built-in TileMatrixSets.
 pub fn list_all_tms_json(host: &str) -> serde_json::Value {
     let origin = normalize_http_origin(host);
-    let sets: Vec<serde_json::Value> = cogzilla_tiler::deps::tms::ALL_TMS
+    let sets: Vec<serde_json::Value> = cogzilla_tiler::ALL_TMS
         .iter()
         .map(|t| {
             serde_json::json!({

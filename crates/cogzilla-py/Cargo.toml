@@ -33,6 +33,8 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+cogzilla-tiff.workspace = true
+cogzilla-zarr.workspace = true
 cogzilla-tiler = { workspace = true, features = ["server-compat", "test-util"] }
 
 [lints]

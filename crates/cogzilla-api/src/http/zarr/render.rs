@@ -18,9 +18,9 @@ use cogzilla_tiler::zarr::{
 };
 #[cfg(test)]
 pub(super) use cogzilla_tiler::zarr::reproject_bbox_between_crs;
-use cogzilla_tiler::deps::tms::GeoBox;
+use cogzilla_tiler::GeoBox;
 use cogzilla_tiler::{DatasetReader, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat};
-use cogzilla_tiler::deps::zarr::ZarrError;
+use cogzilla_tiler::ZarrError;
 use http_body_util::Full;
 use hyper::{Response, header::HeaderValue};
 

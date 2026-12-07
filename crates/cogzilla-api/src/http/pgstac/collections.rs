@@ -25,8 +25,8 @@ pub(super) fn collection_search(
         collection,
         pairs,
         looks_like_datetime,
-        cogzilla_tiler::deps::catalog::cql2::text::to_json,
-        cogzilla_tiler::deps::catalog::cql2::text::json_to_json,
+        cogzilla_tiler::cql2::text::to_json,
+        cogzilla_tiler::cql2::text::json_to_json,
     )
     .map_err(param_error)
 }
@@ -101,7 +101,7 @@ pub(super) fn tileset(
     tms: &str,
     pairs: &[(String, String)],
 ) -> Resp {
-    let Some(tms_def) = cogzilla_tiler::deps::tms::lookup_tms(tms) else {
+    let Some(tms_def) = cogzilla_tiler::lookup_tms(tms) else {
         return invalid_param("path", "tileMatrixSetId", "Input should be a supported TileMatrixSet");
     };
     let (minzoom, maxzoom, bounds) = match mosaic_extent(metadata, pairs) {
@@ -120,9 +120,9 @@ pub(super) fn tilesets(ctx: &Ctx<'_>, base: &str, metadata: &Value, pairs: &[(St
         Ok(e) => e,
         Err(r) => return r,
     };
-    let ordered = cogzilla_tiler::deps::tms::lookup_tms("WebMercatorQuad")
+    let ordered = cogzilla_tiler::lookup_tms("WebMercatorQuad")
         .into_iter()
-        .chain(cogzilla_tiler::deps::tms::ALL_TMS.iter().filter(|t| t.id != "WebMercatorQuad"))
+        .chain(cogzilla_tiler::ALL_TMS.iter().filter(|t| t.id != "WebMercatorQuad"))
         .map(|t| (t.id, t.crs_uri));
     json_resp(StatusCode::OK, &build_tilesets_doc(ctx.host, base, ordered, bounds, pairs))
 }
@@ -174,7 +174,7 @@ pub(super) fn tilejson(
         Err(r) => return r,
     };
     if tms != "WebMercatorQuad"
-        && let Some(tms_def) = cogzilla_tiler::deps::tms::lookup_tms(tms)
+        && let Some(tms_def) = cogzilla_tiler::lookup_tms(tms)
     {
         let has_meta_bounds = rec
             .metadata

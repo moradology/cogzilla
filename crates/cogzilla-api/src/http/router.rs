@@ -148,7 +148,7 @@ async fn compress_body(
     raw: Bytes,
     enc: PreferredEncoding,
     permit: Option<crate::aimd::OwnedAimdPermit>,
-    lease: Option<cogzilla_tiler::deps::rt::WorkingMemoryLease>,
+    lease: Option<cogzilla_tiler::WorkingMemoryLease>,
     large_comp_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Option<(Bytes, &'static str)> {
     if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
@@ -493,7 +493,7 @@ where
             let RespBody::Full(body) = body else { unreachable!("checked full body") };
             let Ok(collected) = body.collect().await;
             let raw = collected.to_bytes();
-            let already_compressed_tiff = is_tiff && cogzilla_tiler::deps::tiff::geotiff::is_geotiff_compressed(&raw);
+            let already_compressed_tiff = is_tiff && cogzilla_tiler::geotiff::is_geotiff_compressed(&raw);
             let max_comp = max_compress_body_bytes();
             let within_comp_cap = is_text_like || max_comp == 0 || raw.len() <= max_comp;
             let compressed = if !already_compressed_tiff && raw.len() >= 500 && within_comp_cap {
@@ -528,7 +528,7 @@ where
                     }
                     lease
                 } else {
-                    Some(cogzilla_tiler::deps::rt::WorkingMemoryLease::inert())
+                    Some(cogzilla_tiler::WorkingMemoryLease::inert())
                 };
                 if let Some(lease) = comp_lease {
                     // Keep the concurrency slot held through blocking compression without polluting

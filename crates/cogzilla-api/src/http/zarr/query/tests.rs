@@ -155,7 +155,7 @@ async fn resolve_zarr_band_selections_labels_wide_bidx_accurately() {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder::v3()
+    cogzilla_zarr::fixture::ZarrFixtureBuilder::v3()
         .consolidated(false)
         .array_meta("data", &[70005, 2, 2], &[1, 2, 2], "float32", &["band", "y", "x"], serde_json::json!("NaN"), serde_json::json!({}))
         .coord_f64("y", &[1.5, 0.5], serde_json::json!({"standard_name": "latitude", "units": "degrees_north"}))

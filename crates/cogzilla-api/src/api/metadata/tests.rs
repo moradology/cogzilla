@@ -1,8 +1,8 @@
 use super::*;
 use cogzilla_tiler::deps::proj::CrsModel;
 use cogzilla_tiler::deps::raster::Affine2D;
-use cogzilla_tiler::deps::tms::lookup_tms;
-use cogzilla_tiler::deps::zarr::{ZarrCrs, ZarrGrid};
+use cogzilla_tms::lookup_tms;
+use cogzilla_zarr::{ZarrCrs, ZarrGrid};
 
 fn sample_zarr_geo() -> ZarrGeo {
     ZarrGeo {

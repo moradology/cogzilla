@@ -106,7 +106,7 @@ async fn validate_request_query_preserves_status_and_loc_across_message_rewordin
 #[tokio::test]
 async fn registered_tile_geotiff_propagates_nodata_tag() {
     use cogzilla_tiler::deps::raster::SampleType;
-    use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
+    use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
     use http_body_util::{BodyExt, Full};
 
     let path = std::env::temp_dir().join(format!(
@@ -140,7 +140,7 @@ async fn registered_tile_geotiff_propagates_nodata_tag() {
         crate::http::format::GEOTIFF_CONTENT_TYPE
     );
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let idx = cogzilla_tiler::deps::tiff::parse_cog(&bytes).expect("parse registered tile geotiff");
+    let idx = cogzilla_tiff::parse_cog(&bytes).expect("parse registered tile geotiff");
     assert_eq!(idx.nodata_i64, Some(9_007_199_254_740_993));
 }
 

@@ -5,7 +5,7 @@
 use crate::common;
 use std::path::Path;
 
-use cogzilla_tiler::deps::zarr::fixture::ZarrFixtureBuilder;
+use cogzilla_zarr::fixture::ZarrFixtureBuilder;
 use common::{TempDir, decode_npy_f32, get, get_ok_json, post_json, test_engine};
 use hyper::StatusCode;
 use serde_json::{Value, json};

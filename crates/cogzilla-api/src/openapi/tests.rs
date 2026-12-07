@@ -48,11 +48,11 @@ async fn every_documented_path_is_routed() {
 
     let engine = Arc::new(crate::engine::TileEngine::new(8 * 1024 * 1024));
     let tmp_tif = std::env::temp_dir().join(format!("cogzilla_openapi_x_{}.tif", std::process::id()));
-    let tif_bytes = cogzilla_tiler::deps::tiff::geotiff::write_geotiff_typed_f64(
+    let tif_bytes = cogzilla_tiff::geotiff::write_geotiff_typed_f64(
         &[1.0f64; 16],
         1,
         cogzilla_tiler::deps::raster::SampleType::Uint8,
-        cogzilla_tiler::deps::tiff::geotiff::GeoTiffGridSpec::uncompressed(
+        cogzilla_tiff::geotiff::GeoTiffGridSpec::uncompressed(
             4,
             4,
             [-10.0, -10.0, 10.0, 10.0],
@@ -61,9 +61,9 @@ async fn every_documented_path_is_routed() {
         ),
     );
     std::fs::write(&tmp_tif, tif_bytes.as_ref()).unwrap();
-    let cat = cogzilla_tiler::deps::catalog::catalog::InMemoryCatalog::new(vec![cogzilla_tiler::deps::catalog::catalog::SceneEntry {
+    let cat = cogzilla_catalog::catalog::InMemoryCatalog::new(vec![cogzilla_catalog::catalog::SceneEntry {
         uri: tmp_tif.to_string_lossy().to_string(),
-        bbox_3857: cogzilla_tiler::deps::catalog::catalog::wgs84_bbox_to_3857([-10.0, -10.0, 10.0, 10.0]),
+        bbox_3857: cogzilla_catalog::catalog::wgs84_bbox_to_3857([-10.0, -10.0, 10.0, 10.0]),
         priority: 1,
     }]);
     engine.register_catalog("x", Arc::new(cat));
