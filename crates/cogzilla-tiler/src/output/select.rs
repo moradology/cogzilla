@@ -376,7 +376,6 @@ mod compat {
         pub is_shown: bool,
         pub algorithm: Option<&'a str>,
         pub has_expr_raw: bool,
-        pub buffer: f32,
         pub resample: ResampleMode,
         pub reproject: ResampleMode,
         pub return_mask: bool,

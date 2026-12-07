@@ -28,7 +28,6 @@ fn output_inputs<'a>(
         is_shown: array_type::shown(pq),
         algorithm: pq.algorithm.as_deref(),
         has_expr_raw: pq.expr_raw.is_some(),
-        buffer: pq.buffer,
         resample: pq.resample,
         reproject: pq.reproject,
         return_mask: pq.return_mask,

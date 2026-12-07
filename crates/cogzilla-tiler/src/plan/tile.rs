@@ -234,7 +234,6 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         is_shown: q.is_shown,
         algorithm: bq.algorithm,
         has_expr_raw: bq.expr_raw.is_some(),
-        buffer: q.buffer,
         resample: bq.resample,
         reproject: q.reproject,
         return_mask: q.return_mask,

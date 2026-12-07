@@ -66,12 +66,11 @@ pub(in crate::http) fn stac_entry_options(pq: &ParsedQuery, names: &[String]) ->
 pub(in crate::http) fn expand_stac_asset_bidx<A: StacAssetLike>(
     pq: &mut ParsedQuery, names: &[String], cogs: Vec<A>, rewritten: Option<String>, read_names: bool,
 ) -> Result<(Vec<A>, Option<Vec<u16>>), EngineError> {
-    let original = pq.expr_raw.take();
     let options = stac_entry_options(pq, names);
     let band_counts: Vec<u16> = cogs.iter().map(StacAssetLike::asset_band_count).collect();
     let sample_types: Vec<cogzilla_tiler::deps::raster::SampleType> = cogs.iter().map(StacAssetLike::asset_sample_type).collect();
     let plan = tile_helpers::expand_stac_asset_bidx_plan(
-        names, &band_counts, &sample_types, &options, original, rewritten,
+        names, &band_counts, &sample_types, &options, pq.expr_raw.clone(), rewritten,
         pq.asset_as_band, pq.unscale, pq.bidx.is_empty(), read_names,
     )?;
     pq.expr_raw = plan.expr_raw;
@@ -279,8 +278,7 @@ fn expand_raw_stac_for_render(
             })
         }
         ResolvedStacRaw::Multi(multi) => {
-            let expr_orig = pq.expr_raw.take();
-            let expanded = cogzilla_tiler::stac::route_ops::finalize_multi_epoch_render(multi, expr_orig.as_deref(), pq.asset_as_band)?;
+            let expanded = cogzilla_tiler::stac::route_ops::finalize_multi_epoch_render(multi, pq.expr_raw.as_deref(), pq.asset_as_band)?;
             apply_epoch_selection(pq, &expanded);
             Ok(expanded)
         }
