@@ -45,6 +45,7 @@ Owns the format-agnostic raster vocabulary shared by every cogzilla crate: sampl
 ## Related invariants
 
 - [Nodata and validity mask precision across raster, kernel, and GeoTIFF](../invariants/raster-nodata-mask-precision.md)
+- [WorkingMemoryBudget leases, reclaimer eviction, and Busy vs. TooLarge accounting](../invariants/working-memory-budget.md)
 - [Crate dependency boundaries and ratchets](../invariants/crate-boundaries.md)
 
 ## Verify
