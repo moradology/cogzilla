@@ -1,6 +1,13 @@
 //! Per-context Zarr caches (`ZarrCaches`): ref resolution, opened hierarchies, curvilinear BVHs,
 //! remote chunks, shard indexes, and observability metrics.
 
+use cogzilla_zarr::hierarchy::{BoxFuture, MaybeSend, MaybeSync};
+
+pub(crate) trait ParquetRefsRevalidator: MaybeSend + MaybeSync {
+    fn revalidate_refs<'a>(&'a self) -> BoxFuture<'a, bool>;
+    fn refs_generation(&self) -> u64;
+}
+
 mod bundle;
 mod chunks;
 mod geo;

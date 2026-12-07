@@ -12,6 +12,7 @@ use cogzilla_tiff::geotiff::{
     try_write_geotiff_affine_with_options,
 };
 use cogzilla_tms::GeoBox;
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
 
 use crate::buffer::{BandBuffer, BandMeta, RasterBuffer, RasterPlanes, RasterStorage};
@@ -20,9 +21,11 @@ use crate::error::TilerError;
 use crate::output::product::ValidatedProduct;
 use crate::plan::grid::ValidatedGrid;
 use crate::plan::{
-    BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
+    BandSelection, DatasetInfo, EncodedOutput, PointOpts,
     PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, Target,
 };
+#[cfg(feature = "zonal")]
+use crate::plan::{DatasetStatistics, DatasetStatsOpts};
 
 /// Zero-vtable async dataset reader trait implemented by all 7 live readers:
 /// [`CogReader`](crate::CogReader), [`MultiCogReader`](crate::MultiCogReader),
@@ -86,6 +89,7 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
     ) -> impl Future<Output = Result<PointResult, TilerError>> + MaybeSend;
 
     /// Compute typed per-band dataset summary statistics (`BTreeMap<String, BandStats>`).
+    #[cfg(feature = "zonal")]
     fn statistics(
         &self,
         opts: &DatasetStatsOpts,
@@ -199,6 +203,7 @@ impl<S: DatasetStore> DatasetReader for Dataset<S> {
         dispatch_dataset!(self, r => r.point(lon, lat, opts).await)
     }
 
+    #[cfg(feature = "zonal")]
     async fn statistics(&self, opts: &DatasetStatsOpts) -> Result<DatasetStatistics, TilerError> {
         dispatch_dataset!(self, r => r.statistics(opts).await)
     }
@@ -246,6 +251,7 @@ impl<R: DatasetReader> DatasetReader for Arc<R> {
         (**self).point(lon, lat, opts)
     }
 
+    #[cfg(feature = "zonal")]
     fn statistics(
         &self,
         opts: &DatasetStatsOpts,
@@ -1012,6 +1018,7 @@ fn encode_raster_buffer_validated(
 
 /// Validate a numeric `[counts, edges]` JSON histogram: every count must be a non-negative
 /// finite number, every edge a finite number, and non-empty counts need `counts.len() + 1` edges.
+#[cfg(feature = "zonal")]
 fn numeric_histogram_from_json(
     raw_counts: &[serde_json::Value],
     raw_edges: &[serde_json::Value],
@@ -1041,6 +1048,7 @@ fn numeric_histogram_from_json(
 
 /// Convert a TiTiler-compatible per-band JSON statistics object into a typed [`BandStats`],
 /// preserving categorical `categories`, categorical `histogram` payloads, and sorted percentiles.
+#[cfg(feature = "zonal")]
 pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
     let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
     let count_field = |k: &str| {

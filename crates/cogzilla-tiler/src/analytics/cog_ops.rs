@@ -1,29 +1,39 @@
 //! Shared COG metadata/STAC-item assembly, multi-COG point query, and whole-COG DEM statistics.
 
+#[cfg(feature = "zonal")]
 use std::sync::Arc;
 
 use cogzilla_io::OpenedCog;
+#[cfg(feature = "zonal")]
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::StatsOptions;
 
+#[cfg(feature = "zonal")]
 use crate::band_stats::{is_single_band_fast_stats, raw_f32_planes_to_stats_map};
+#[cfg(feature = "zonal")]
 use crate::bbox::{
     BboxRenderRequest, BboxStatsRequest, render_bbox_with_request, render_native_preview_stats_style,
     render_wgs84_bbox_stats_style_with_ortho,
 };
 use crate::block_store::CogBlockStore;
+#[cfg(feature = "zonal")]
 use crate::plan::RenderStyle;
 use crate::context::TilerContext;
 use crate::error::TilerError;
 use crate::geo::{
-    dataset_native_crs_and_bounds_with_ortho, normalize_render_bbox, reproject_wgs84_bounds,
+    normalize_render_bbox, reproject_wgs84_bounds,
 };
-use crate::ortho::{OrthoOptions, cog_wgs84_bounds_with_ortho, resolve_cog_rpc};
+use crate::ortho::{OrthoOptions, cog_wgs84_bounds_with_ortho};
+#[cfg(feature = "zonal")]
+use crate::{ortho::resolve_cog_rpc, geo::dataset_native_crs_and_bounds_with_ortho};
+#[cfg(feature = "zonal")]
 use crate::statistics::compute_statistics_with_options;
 
 /// Options for building a STAC 1.1.0 Item JSON from a COG (`GET /cog/stac`).
 #[derive(Debug, Clone)]
+#[cfg(feature = "zonal")]
 pub struct CogStacItemOpts {
     pub id: Option<String>,
     pub collection: Option<String>,
@@ -40,6 +50,7 @@ pub struct CogStacItemOpts {
 }
 
 /// Build a STAC 1.1.0 Item GeoJSON document describing a COG (matching TiTiler / rio-stac).
+#[cfg(feature = "zonal")]
 pub async fn build_cog_stac_item<S: CogBlockStore>(
     tiler: &Arc<TilerContext<S>>,
     cog: &Arc<OpenedCog>,
@@ -221,6 +232,7 @@ pub async fn build_cog_stac_item<S: CogBlockStore>(
 
 /// Compute whole-COG DEM/windowed-algorithm statistics over `TilerContext<S>`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "zonal")]
 pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
     tiler: &Arc<TilerContext<S>>,
     cogs: &[Arc<OpenedCog>],

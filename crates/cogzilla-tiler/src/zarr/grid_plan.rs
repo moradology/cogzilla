@@ -3,7 +3,7 @@
 use cogzilla_proj::{CoordPlan, CrsModel, GRID_DIM, TileCoord};
 use cogzilla_tms::TmsDef;
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
-use cogzilla_zonal::PolygonMask;
+use crate::PolygonMask;
 
 use super::grid::{
     fill_adaptive_uv_grid, is_separable_crs_pair, map_separable_x_val, map_separable_y_val,
@@ -426,6 +426,8 @@ pub fn sample_zarr_footprint_grid(
     out_h: u32,
     poly_mask: Option<&PolygonMask>,
 ) -> Vec<bool> {
+    #[cfg(not(feature = "zonal"))]
+    let _ = poly_mask;
     let n_px = (out_w as usize) * (out_h as usize);
     let mut out = vec![false; n_px];
     let ifd_w = geo.width as f64;

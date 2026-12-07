@@ -1269,8 +1269,11 @@ fn cql2_numeric_coercion_arithmetic_and_parse_errors() {
     )
     .unwrap();
     assert!(auto_json.eval_row(&|_| Some(RowValue::Str("s2b".into()))));
+}
 
-    // Timestamp scaling helper.
+#[cfg(feature = "parquet")]
+#[test]
+fn parquet_timestamp_scaling() {
     assert_eq!(scale_ts_to_ns(1_000, TimeUnit::Millis), 1_000_000_000);
     assert_eq!(scale_ts_to_ns(1_000, TimeUnit::Micros), 1_000_000);
     assert_eq!(scale_ts_to_ns(1_000, TimeUnit::Nanos), 1_000);

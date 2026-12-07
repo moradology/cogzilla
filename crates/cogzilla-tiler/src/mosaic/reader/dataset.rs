@@ -176,6 +176,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
         }
     }
 
+    #[cfg(feature = "zonal")]
     fn statistics(
         &self,
         opts: &DatasetStatsOpts,

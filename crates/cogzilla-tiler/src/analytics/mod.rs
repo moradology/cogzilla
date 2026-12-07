@@ -9,6 +9,7 @@ pub mod parse;
 #[doc(hidden)]
 pub mod sample;
 
+#[cfg(feature = "zonal")]
 pub use cog_ops::{CogStacItemOpts, build_cog_stac_item, compute_cog_whole_dem_stats};
 #[doc(hidden)]
 pub use cog_ops::{ResolvedCogMapBboxes, resolve_cog_map_crs_and_bboxes};

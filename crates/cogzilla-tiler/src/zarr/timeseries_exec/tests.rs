@@ -88,40 +88,43 @@ fn timeseries_output_debug_and_attach_feature_timeseries() {
     let dbg_ndjson = format!("{:?}", TimeseriesOutput::Ndjson(empty_stream));
     assert!(dbg_ndjson.contains("Ndjson"));
 
-    // return_geometry=false nulls geometry and creates properties when non-object.
-    let mut feat = json!({
-        "type": "Feature",
-        "geometry": { "type": "Point", "coordinates": [0.0, 0.0] },
-        "properties": null,
-    });
-    attach_feature_timeseries(
-        feat.as_object_mut().unwrap(),
-        "temp",
-        "time",
-        vec![json!({"index": 0})],
-        false,
-    );
-    assert_eq!(feat["geometry"], Value::Null);
-    assert_eq!(feat["properties"]["variable"], json!("temp"));
-    assert_eq!(feat["properties"]["dimension"], json!("time"));
-    assert_eq!(feat["properties"]["timeseries"].as_array().unwrap().len(), 1);
+    #[cfg(feature = "zonal")]
+    {
+        // return_geometry=false nulls geometry and creates properties when non-object.
+        let mut feat = json!({
+            "type": "Feature",
+            "geometry": { "type": "Point", "coordinates": [0.0, 0.0] },
+            "properties": null,
+        });
+        attach_feature_timeseries(
+            feat.as_object_mut().unwrap(),
+            "temp",
+            "time",
+            vec![json!({"index": 0})],
+            false,
+        );
+        assert_eq!(feat["geometry"], Value::Null);
+        assert_eq!(feat["properties"]["variable"], json!("temp"));
+        assert_eq!(feat["properties"]["dimension"], json!("time"));
+        assert_eq!(feat["properties"]["timeseries"].as_array().unwrap().len(), 1);
 
-    // return_geometry=true preserves geometry and existing properties.
-    let mut feat2 = json!({
-        "type": "Feature",
-        "geometry": { "type": "Point", "coordinates": [1.0, 2.0] },
-        "properties": { "name": "zone-a" },
-    });
-    attach_feature_timeseries(
-        feat2.as_object_mut().unwrap(),
-        "temp",
-        "time",
-        vec![],
-        true,
-    );
-    assert_eq!(feat2["geometry"]["type"], json!("Point"));
-    assert_eq!(feat2["properties"]["name"], json!("zone-a"));
-    assert_eq!(feat2["properties"]["variable"], json!("temp"));
+        // return_geometry=true preserves geometry and existing properties.
+        let mut feat2 = json!({
+            "type": "Feature",
+            "geometry": { "type": "Point", "coordinates": [1.0, 2.0] },
+            "properties": { "name": "zone-a" },
+        });
+        attach_feature_timeseries(
+            feat2.as_object_mut().unwrap(),
+            "temp",
+            "time",
+            vec![],
+            true,
+        );
+        assert_eq!(feat2["geometry"]["type"], json!("Point"));
+        assert_eq!(feat2["properties"]["name"], json!("zone-a"));
+        assert_eq!(feat2["properties"]["variable"], json!("temp"));
+    }
 }
 
 async fn open_test_reader(url: &str) -> Arc<crate::zarr::ZarrReader<MemoryByteStore>> {
@@ -247,6 +250,7 @@ async fn run_point_and_batch_timeseries_json_and_ndjson() {
 }
 
 #[tokio::test]
+#[cfg(feature = "zonal")]
 async fn run_zones_timeseries_handles_polygon_feature_and_feature_collection_in_json_and_ndjson() {
     let reader = open_test_reader("mem://ts_exec_zones.zarr").await;
     let asset = &reader.asset;
@@ -493,149 +497,152 @@ async fn ndjson_json_parity_empty_chunks_and_working_mem_lease() {
     let oob_lines = collect_ndjson(oob_nd).await;
     assert_eq!(oob_lines.len(), 4);
     assert!(oob_lines.iter().all(|l| l["values"] == json!([Value::Null, Value::Null])));
-    let outside_poly = json!({
-        "type": "Polygon",
-        "coordinates": [[[50.0, 50.0], [51.0, 50.0], [51.0, 51.0], [50.0, 51.0], [50.0, 50.0]]]
-    });
-    let outside_fc = json!({
-        "type": "FeatureCollection",
-        "features": [
-            { "type": "Feature", "id": "oob-0", "geometry": outside_poly.clone(), "properties": {} },
-            { "type": "Feature", "id": "oob-1", "geometry": outside_poly, "properties": {} }
-        ]
-    });
-    let run_empty_zones = |fc: Value| {
-        run_zones_timeseries(
-            Arc::clone(&empty_caches),
-            Arc::clone(&store),
-            &sel_var,
-            &asset.geo,
-            None,
-            Arc::clone(&plan),
-            "time".into(),
-            time_labels_partial(),
-            4,
-            fc,
-            false,
-            false,
-            true,
-        )
-    };
-    let outside_fc_nd = run_empty_zones(outside_fc).await.unwrap();
-    let outside_fc_lines = collect_ndjson(outside_fc_nd).await;
-    assert_eq!(outside_fc_lines.len(), 8);
-    assert!(
-        outside_fc_lines
-            .iter()
-            .all(|l| l["statistics"]["b1"]["count"].as_u64() == Some(0))
-    );
-    let empty_fc = json!({ "type": "FeatureCollection", "features": [] });
-    let empty_fc_nd = run_empty_zones(empty_fc).await.unwrap();
-    assert!(collect_ndjson(empty_fc_nd).await.is_empty());
-    assert_eq!(empty_caches.metrics.chunks_fetched.load(Ordering::Relaxed), 0);
-    assert_eq!(empty_caches.metrics.bytes_decoded.load(Ordering::Relaxed), 0);
+    #[cfg(feature = "zonal")]
+    {
+        let outside_poly = json!({
+            "type": "Polygon",
+            "coordinates": [[[50.0, 50.0], [51.0, 50.0], [51.0, 51.0], [50.0, 51.0], [50.0, 50.0]]]
+        });
+        let outside_fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                { "type": "Feature", "id": "oob-0", "geometry": outside_poly.clone(), "properties": {} },
+                { "type": "Feature", "id": "oob-1", "geometry": outside_poly, "properties": {} }
+            ]
+        });
+        let run_empty_zones = |fc: Value| {
+            run_zones_timeseries(
+                Arc::clone(&empty_caches),
+                Arc::clone(&store),
+                &sel_var,
+                &asset.geo,
+                None,
+                Arc::clone(&plan),
+                "time".into(),
+                time_labels_partial(),
+                4,
+                fc,
+                false,
+                false,
+                true,
+            )
+        };
+        let outside_fc_nd = run_empty_zones(outside_fc).await.unwrap();
+        let outside_fc_lines = collect_ndjson(outside_fc_nd).await;
+        assert_eq!(outside_fc_lines.len(), 8);
+        assert!(
+            outside_fc_lines
+                .iter()
+                .all(|l| l["statistics"]["b1"]["count"].as_u64() == Some(0))
+        );
+        let empty_fc = json!({ "type": "FeatureCollection", "features": [] });
+        let empty_fc_nd = run_empty_zones(empty_fc).await.unwrap();
+        assert!(collect_ndjson(empty_fc_nd).await.is_empty());
+        assert_eq!(empty_caches.metrics.chunks_fetched.load(Ordering::Relaxed), 0);
+        assert_eq!(empty_caches.metrics.bytes_decoded.load(Ordering::Relaxed), 0);
 
-    // 3. Working-memory lease is held across NDJSON stream until dropped (early or unpolled).
-    //    Use a 512x512 grid (> 8 MiB WORKING_MEM_RESERVE_THRESHOLD) backed by an empty store.
-    let (w, h) = (512usize, 512usize);
-    let big_meta = cogzilla_zarr::ArrayMeta::from_v2_value(
-        &json!({
-            "zarr_format": 2, "shape": [2, h, w], "chunks": [1, 256, 256],
-            "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
-        }),
-        Some(&json!({ "_ARRAY_DIMENSIONS": ["time", "y", "x"] })),
-    )
-    .unwrap();
-    let big_dims = cogzilla_zarr::ArrangedDims {
-        rank: 3,
-        x_axis: 2,
-        y_axis: 1,
-        x_name: Some("x".into()),
-        y_name: Some("y".into()),
-        non_spatial: vec![cogzilla_zarr::NonSpatialAxis {
-            axis: 0,
-            name: Some("time".into()),
-            len: 2,
-        }],
-    };
-    let big_geo = ZarrGeo {
-        crs: cogzilla_zarr::ZarrCrs {
-            model: CrsModel::Geographic,
-            epsg: Some(4326),
-            description: "EPSG:4326".into(),
-        },
-        grid: cogzilla_zarr::ZarrGrid::Regular(cogzilla_raster::Affine2D {
-            a: 1.0 / (w as f64),
-            b: 0.0,
-            c: 0.0,
-            d: 0.0,
-            e: -1.0 / (h as f64),
-            f: 1.0,
-        }),
-        width: w as u32,
-        height: h as u32,
-        bounds: [0.0, 0.0, 1.0, 1.0],
-        x_dim: "x".into(),
-        y_dim: "y".into(),
-        lon_0_360: false,
-        lon_wrap_shift: 0,
-    };
-    let big_sel = SelectedVariable {
-        name: "temp".into(),
-        store_prefix: "temp".into(),
-        meta: &big_meta,
-        dims: big_dims.clone(),
-        valid_min: None,
-        valid_max: None,
-    };
-    let big_slices = vec![
-        TemporalSlice { slice_idx: 0, t_val: 0.0, duration_days: 1.0, is_last: false },
-        TemporalSlice { slice_idx: 1, t_val: 1.0, duration_days: 1.0, is_last: true },
-    ];
-    let big_plan = Arc::new(
-        TemporalChunkPlan::new(&big_meta, &big_dims, 0, &[], &big_slices, None, false).unwrap(),
-    );
-    let empty_store: Arc<dyn ZarrStore> = Arc::new(cogzilla_zarr::MemoryStore::new());
-    let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(32 * 1024 * 1024));
-    let lease_caches = Arc::new(ZarrCaches::new().with_working_mem(Arc::clone(&budget)));
-    let unit_poly = json!({
-        "type": "Polygon",
-        "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
-    });
-    let run_lease_stream = || {
-        run_zones_timeseries(
-            Arc::clone(&lease_caches),
-            Arc::clone(&empty_store),
-            &big_sel,
-            &big_geo,
-            None,
-            Arc::clone(&big_plan),
-            "time".into(),
-            HashMap::new(),
-            2,
-            unit_poly.clone(),
-            false,
-            false,
-            true,
+        // 3. Working-memory lease is held across NDJSON stream until dropped (early or unpolled).
+        //    Use a 512x512 grid (> 8 MiB WORKING_MEM_RESERVE_THRESHOLD) backed by an empty store.
+        let (w, h) = (512usize, 512usize);
+        let big_meta = cogzilla_zarr::ArrayMeta::from_v2_value(
+            &json!({
+                "zarr_format": 2, "shape": [2, h, w], "chunks": [1, 256, 256],
+                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+            }),
+            Some(&json!({ "_ARRAY_DIMENSIONS": ["time", "y", "x"] })),
         )
-    };
-    let TimeseriesOutput::Ndjson(mut stream) = run_lease_stream().await.unwrap() else {
-        panic!("expected Ndjson");
-    };
-    let held_before_poll = budget.snapshot().live_bytes;
-    assert!(held_before_poll > 0, "NDJSON stream must hold working_mem lease before first poll");
-    assert!(stream.next().await.expect("first slab").is_ok());
-    assert_eq!(
-        budget.snapshot().live_bytes,
-        held_before_poll,
-        "NDJSON stream must retain working_mem lease across slabs"
-    );
-    drop(stream);
-    assert_eq!(budget.snapshot().live_bytes, 0);
+        .unwrap();
+        let big_dims = cogzilla_zarr::ArrangedDims {
+            rank: 3,
+            x_axis: 2,
+            y_axis: 1,
+            x_name: Some("x".into()),
+            y_name: Some("y".into()),
+            non_spatial: vec![cogzilla_zarr::NonSpatialAxis {
+                axis: 0,
+                name: Some("time".into()),
+                len: 2,
+            }],
+        };
+        let big_geo = ZarrGeo {
+            crs: cogzilla_zarr::ZarrCrs {
+                model: CrsModel::Geographic,
+                epsg: Some(4326),
+                description: "EPSG:4326".into(),
+            },
+            grid: cogzilla_zarr::ZarrGrid::Regular(cogzilla_raster::Affine2D {
+                a: 1.0 / (w as f64),
+                b: 0.0,
+                c: 0.0,
+                d: 0.0,
+                e: -1.0 / (h as f64),
+                f: 1.0,
+            }),
+            width: w as u32,
+            height: h as u32,
+            bounds: [0.0, 0.0, 1.0, 1.0],
+            x_dim: "x".into(),
+            y_dim: "y".into(),
+            lon_0_360: false,
+            lon_wrap_shift: 0,
+        };
+        let big_sel = SelectedVariable {
+            name: "temp".into(),
+            store_prefix: "temp".into(),
+            meta: &big_meta,
+            dims: big_dims.clone(),
+            valid_min: None,
+            valid_max: None,
+        };
+        let big_slices = vec![
+            TemporalSlice { slice_idx: 0, t_val: 0.0, duration_days: 1.0, is_last: false },
+            TemporalSlice { slice_idx: 1, t_val: 1.0, duration_days: 1.0, is_last: true },
+        ];
+        let big_plan = Arc::new(
+            TemporalChunkPlan::new(&big_meta, &big_dims, 0, &[], &big_slices, None, false).unwrap(),
+        );
+        let empty_store: Arc<dyn ZarrStore> = Arc::new(cogzilla_zarr::MemoryStore::new());
+        let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(32 * 1024 * 1024));
+        let lease_caches = Arc::new(ZarrCaches::new().with_working_mem(Arc::clone(&budget)));
+        let unit_poly = json!({
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
+        });
+        let run_lease_stream = || {
+            run_zones_timeseries(
+                Arc::clone(&lease_caches),
+                Arc::clone(&empty_store),
+                &big_sel,
+                &big_geo,
+                None,
+                Arc::clone(&big_plan),
+                "time".into(),
+                HashMap::new(),
+                2,
+                unit_poly.clone(),
+                false,
+                false,
+                true,
+            )
+        };
+        let TimeseriesOutput::Ndjson(mut stream) = run_lease_stream().await.unwrap() else {
+            panic!("expected Ndjson");
+        };
+        let held_before_poll = budget.snapshot().live_bytes;
+        assert!(held_before_poll > 0, "NDJSON stream must hold working_mem lease before first poll");
+        assert!(stream.next().await.expect("first slab").is_ok());
+        assert_eq!(
+            budget.snapshot().live_bytes,
+            held_before_poll,
+            "NDJSON stream must retain working_mem lease across slabs"
+        );
+        drop(stream);
+        assert_eq!(budget.snapshot().live_bytes, 0);
 
-    // Unpolled NDJSON stream also releases lease cleanly on drop.
-    let unpolled = run_lease_stream().await.unwrap();
-    assert_eq!(budget.snapshot().live_bytes, held_before_poll);
-    drop(unpolled);
-    assert_eq!(budget.snapshot().live_bytes, 0);
+        // Unpolled NDJSON stream also releases lease cleanly on drop.
+        let unpolled = run_lease_stream().await.unwrap();
+        assert_eq!(budget.snapshot().live_bytes, held_before_poll);
+        drop(unpolled);
+        assert_eq!(budget.snapshot().live_bytes, 0);
+    }
 }

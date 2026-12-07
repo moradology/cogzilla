@@ -332,7 +332,7 @@ fn make_3band_nodata_i16_cog(
         })
 }
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32"), feature = "zonal"))]
 #[tokio::test]
 async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
     use crate::mosaic::render_ops::{

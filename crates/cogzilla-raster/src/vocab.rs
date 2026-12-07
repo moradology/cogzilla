@@ -42,6 +42,17 @@ impl Bounds {
         }
     }
 
+    /// Extract finite horizontal bounds from a 2D or 3D bbox in axis order.
+    /// The third ordinate in each 3D corner is ignored.
+    pub fn from_bbox_ordinates<T>(coords: &[T], number: impl Fn(&T) -> Option<f64>) -> Option<Self> {
+        let (xmin, ymin, xmax, ymax) = match coords {
+            [xmin, ymin, xmax, ymax] | [xmin, ymin, _, xmax, ymax, _] => (xmin, ymin, xmax, ymax),
+            _ => return None,
+        };
+        let bounds = Self::new(number(xmin)?, number(ymin)?, number(xmax)?, number(ymax)?);
+        bounds.is_finite().then_some(bounds)
+    }
+
     /// Construct a validated [`Bounds`], returning `None` if any coordinate is non-finite
     /// or if `min_x > max_x` or `min_y > max_y`.
     #[inline]

@@ -352,23 +352,8 @@ impl GeoParquetMeta {
 /// Parse a 2D (`[xmin, ymin, xmax, ymax]`) or 3D (`[xmin, ymin, zmin, xmax, ymax, zmax]`) JSON
 /// bbox array into finite 2D `[xmin, ymin, xmax, ymax]` coordinates.
 pub fn parse_bbox_json(v: &Value) -> Option<[f64; 4]> {
-    let arr = v.as_array()?;
-    let coords = match arr.len() {
-        4 => [
-            arr[0].as_f64()?,
-            arr[1].as_f64()?,
-            arr[2].as_f64()?,
-            arr[3].as_f64()?,
-        ],
-        6 => [
-            arr[0].as_f64()?,
-            arr[1].as_f64()?,
-            arr[3].as_f64()?,
-            arr[4].as_f64()?,
-        ],
-        _ => return None,
-    };
-    coords.iter().all(|x| x.is_finite()).then_some(coords)
+    cogzilla_raster::Bounds::from_bbox_ordinates(v.as_array()?, serde_json::Value::as_f64)
+        .map(cogzilla_raster::Bounds::to_array)
 }
 
 /// Parse the Parquet `"geo"` key-value metadata JSON, if present.

@@ -15,7 +15,7 @@ use crate::zarr::cache::{
     ZarrRootRevision, ZarrSourceRevision,
 };
 
-use super::kerchunk_parquet::ParquetRefsRevalidator;
+use super::cache::ParquetRefsRevalidator;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use super::store_adapter::local_path_stamp;
 use super::store_adapter::{
@@ -278,6 +278,24 @@ fn read_local_file_capped(
     read_capped(file, key, cap, hint)
 }
 
+/// Returns `true` when `.zmetadata` (either `"record_size"` key or `.parq`/`.parquet` store path)
+/// represents a Kerchunk Parquet store rather than a plain object-per-chunk Zarr v2 store.
+pub fn is_kerchunk_parquet_store(store_uri: &str, zmetadata_bytes: &[u8]) -> bool {
+    let base = store_uri
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(store_uri)
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if base.ends_with(".parq") || base.ends_with(".parquet") {
+        return true;
+    }
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(zmetadata_bytes) {
+        return val.get("record_size").is_some();
+    }
+    false
+}
+
 async fn maybe_upgrade_kerchunk_parquet<S: ByteStore>(
     store: &ByteStoreZarrAdapter<S>,
     manifest_uri: &str,
@@ -285,28 +303,33 @@ async fn maybe_upgrade_kerchunk_parquet<S: ByteStore>(
 ) -> Result<OpenedHierarchy, ZarrError> {
     if hierarchy.open_mode == cogzilla_zarr::OpenMode::V2Consolidated
         && let Some(zmeta_bytes) = store.get(".zmetadata").await?
-        && super::kerchunk_parquet::is_kerchunk_parquet_store(manifest_uri, &zmeta_bytes)
+        && is_kerchunk_parquet_store(manifest_uri, &zmeta_bytes)
     {
-        let inner = store.uncached_ranges();
-        let validator: Arc<dyn super::kerchunk_parquet::ParquetKeyValidator> =
-            Arc::new(inner.clone());
-        let mut pstore = super::kerchunk_parquet::ParquetRefStore::from_zmetadata_bytes(
-                inner,
-                manifest_uri,
-                &zmeta_bytes,
-            )?
-            .with_key_validator(validator);
-        pstore.working_mem = match store {
-            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            ByteStoreZarrAdapter::Local { caches, .. } => Some(caches.working_mem.clone()),
-            ByteStoreZarrAdapter::ByteStore { caches, .. } => Some(caches.working_mem.clone()),
-            ByteStoreZarrAdapter::Virtual(_) => None,
-        };
-        let pstore = Arc::new(pstore);
-        let h = Arc::new(pstore.hierarchy().clone());
-        let vs: Arc<dyn ZarrStore> = Arc::clone(&pstore) as Arc<dyn ZarrStore>;
-        let reval: Arc<dyn ParquetRefsRevalidator> = pstore;
-        return Ok((h, Some(vs), Some(reval)));
+        #[cfg(not(feature = "parquet"))]
+        return Err(ZarrError::UnsupportedOperation { detail: "Kerchunk Parquet reference stores require the parquet feature".into() });
+        #[cfg(feature = "parquet")]
+        {
+            let inner = store.uncached_ranges();
+            let validator: Arc<dyn super::kerchunk_parquet::ParquetKeyValidator> =
+                Arc::new(inner.clone());
+            let mut pstore = super::kerchunk_parquet::ParquetRefStore::from_zmetadata_bytes(
+                    inner,
+                    manifest_uri,
+                    &zmeta_bytes,
+                )?
+                .with_key_validator(validator);
+            pstore.working_mem = match store {
+                #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+                ByteStoreZarrAdapter::Local { caches, .. } => Some(caches.working_mem.clone()),
+                ByteStoreZarrAdapter::ByteStore { caches, .. } => Some(caches.working_mem.clone()),
+                ByteStoreZarrAdapter::Virtual(_) => None,
+            };
+            let pstore = Arc::new(pstore);
+            let h = Arc::new(pstore.hierarchy().clone());
+            let vs: Arc<dyn ZarrStore> = Arc::clone(&pstore) as Arc<dyn ZarrStore>;
+            let reval: Arc<dyn ParquetRefsRevalidator> = pstore;
+            return Ok((h, Some(vs), Some(reval)));
+        }
     }
     Ok((hierarchy, None, None))
 }

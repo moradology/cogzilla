@@ -18,6 +18,7 @@ mod store_open;
 pub mod grid;
 
 #[doc(hidden)]
+#[cfg(feature = "parquet")]
 pub mod kerchunk_parquet;
 
 #[doc(hidden)]
@@ -39,7 +40,9 @@ pub mod timeseries;
 pub mod timeseries_exec;
 
 #[doc(hidden)]
+#[cfg(feature = "zonal")]
 pub mod zonal;
+#[cfg(feature = "zonal")]
 pub(crate) mod zonal_curvilinear;
 
 use std::sync::Arc;
@@ -50,9 +53,12 @@ use crate::error::TilerError;
 
 pub use self::asset::{
     OpenedZarrAsset, TemporalRasterCube, ZarrAssetOpenOpts, ZarrOpenOpts,
-    build_zarr_asset_info_value, compute_zarr_asset_stats_json, compute_zarr_asset_stats_typed,
-    compute_zarr_polygon_stats, open_zarr_asset, query_zarr_point_value, sample_zarr_footprint,
+    build_zarr_asset_info_value, open_zarr_asset, query_zarr_point_value, sample_zarr_footprint,
     sample_zarr_plane, zarr_asset_covers_bbox, zarr_zoom_range,
+};
+#[cfg(feature = "zonal")]
+pub use self::asset::{
+    compute_zarr_asset_stats_json, compute_zarr_asset_stats_typed, compute_zarr_polygon_stats,
 };
 pub use cogzilla_zarr::ValidatedChunkEntry;
 pub use self::cache::{
@@ -69,9 +75,9 @@ pub use self::selection::{
 pub use self::store_adapter::{
     ByteStoreZarrAdapter, is_remote_zarr_uri, map_io_err, zarr_err_to_tiler_err,
 };
-pub use self::timeseries::{
-    TimeseriesPointSeries, TimeseriesPointsOutput, TimeseriesZonesOutput,
-};
+pub use self::timeseries::{TimeseriesPointSeries, TimeseriesPointsOutput};
+#[cfg(feature = "zonal")]
+pub use self::timeseries::TimeseriesZonesOutput;
 
 #[doc(hidden)]
 pub use self::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
@@ -87,8 +93,9 @@ pub use self::grid_plan::{
     wgs84_bounds_for_geo, zarr_geo_covers_bbox, zoom_range_for_zarr_geo,
 };
 #[doc(hidden)]
+#[cfg(feature = "parquet")]
 pub use self::kerchunk_parquet::{
-    DEFAULT_PARQUET_RECORD_SIZE, ParquetRefStore, is_kerchunk_parquet_store,
+    DEFAULT_PARQUET_RECORD_SIZE, ParquetRefStore,
 };
 #[doc(hidden)]
 pub use self::metadata::{
@@ -103,9 +110,11 @@ pub use self::ops::{
     compile_zarr_pointwise_expressions, eval_scalar_plane_expr_f64, eval_zarr_expr_plane,
     format_zarr_stats_json, parse_lon_lat_pair, reproject_bbox_between_crs,
     reproject_zarr_wgs84_bounds, resolve_zarr_bbox_request, resolve_zarr_contours_bounds,
-    resolve_zarr_feature_bounds, resolve_zarr_profile_target, validate_point_query_spec,
-    wrap_feature_statistics, zarr_bbox_to_wgs84, zarr_expression_max_band,
+    resolve_zarr_profile_target, validate_point_query_spec, wrap_feature_statistics,
+    zarr_bbox_to_wgs84, zarr_expression_max_band,
 };
+#[cfg(feature = "zonal")]
+pub use self::ops::resolve_zarr_feature_bounds;
 #[doc(hidden)]
 pub use self::render::{
     ResolvedTemporalAxis, ZarrExactInt64EncodeParams, ZarrF64EncodeParams, ZarrGpuRenderParams,
@@ -122,7 +131,7 @@ pub use self::render_encode::encode_zarr_plane_raw_f32;
 pub use self::render_encode::window_blocks_as_band_source;
 #[doc(hidden)]
 pub use self::store_open::{
-    open_icechunk_store, open_store_and_hierarchy_url, open_store_and_hierarchy_with_ref,
+    is_kerchunk_parquet_store, open_icechunk_store, open_store_and_hierarchy_url, open_store_and_hierarchy_with_ref,
     zarr_validators_hash,
 };
 #[doc(hidden)]
@@ -131,18 +140,23 @@ pub use self::tile::{
 };
 #[doc(hidden)]
 pub use self::timeseries::{
-    PreparedFeatureSlots, PreparedPointTimeseries, PreparedZonesTimeseries, ZarrFeatureSlotParams,
-    ZarrMaskSlotParams, ZarrPointsTimeseriesParams, ZarrZonesTimeseriesParams,
-    build_timeseries_plan, eval_zone_slice_stats, f64_to_json, is_points_geojson,
-    prepare_feature_slots, prepare_mask_slots, slice_time_label, timeseries_at_points,
+    PreparedPointTimeseries, ZarrPointsTimeseriesParams, build_timeseries_plan, f64_to_json,
+    is_points_geojson, slice_time_label, timeseries_at_points,
+};
+#[cfg(feature = "zonal")]
+pub use self::timeseries::{
+    PreparedFeatureSlots, PreparedZonesTimeseries, ZarrFeatureSlotParams, ZarrMaskSlotParams,
+    ZarrZonesTimeseriesParams, eval_zone_slice_stats, prepare_feature_slots, prepare_mask_slots,
     timeseries_over_zones,
 };
 #[doc(hidden)]
 pub use self::timeseries_exec::{
     TimeseriesNdjsonStream, TimeseriesOutput, run_batch_points_timeseries, run_point_timeseries,
-    run_zones_timeseries,
 };
+#[cfg(feature = "zonal")]
+pub use self::timeseries_exec::run_zones_timeseries;
 #[doc(hidden)]
+#[cfg(feature = "zonal")]
 pub use self::zonal::{PreparedZarrZone, ZoneChunkPixel, ZoneChunkSlot};
 
 /// Flush all cached Zarr refs, hierarchies, curvilinear BVHs, remote chunks, and shard indexes

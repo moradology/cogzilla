@@ -7,6 +7,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
 };
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::PolygonMask;
 
 use crate::bbox::coord_map::BboxCoordMap;
@@ -213,6 +214,7 @@ async fn select_ifd_for_bbox_antimeridian_wrap_and_utm_out_of_domain_fallback() 
     );
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn build_bbox_grid_geom_native_preview_and_separable_masked_paths() {
     let bytes = make_cog(64, 64, [0.0, 0.0, 64.0, 64.0], 4326, Some(16), false);

@@ -23,7 +23,7 @@ numpy = "0.30"
 arrow-array = { version = "60", default-features = false, features = ["ffi"] }
 arrow-schema = { version = "60", default-features = false }
 
-cogzilla-tiler = { workspace = true, features = ["native", "zarr", "stac", "mosaic"] }
+cogzilla-tiler = { workspace = true, features = ["native", "zarr", "stac", "mosaic", "zones", "parquet", "zonal"] }
 
 bytes.workspace = true
 futures-util.workspace = true
@@ -35,7 +35,7 @@ tokio.workspace = true
 [dev-dependencies]
 cogzilla-tiff.workspace = true
 cogzilla-zarr.workspace = true
-cogzilla-tiler = { workspace = true, features = ["native", "zarr", "pmtiles", "mosaic", "test-util"] }
+cogzilla-tiler = { workspace = true, features = ["native", "zarr", "pmtiles", "mosaic", "zones", "test-util"] }
 
 [lints]
 workspace = true

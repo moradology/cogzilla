@@ -8,7 +8,7 @@ use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
 
-pub use cogzilla_zonal::parse_coord_crs_with_epsg;
+pub use cogzilla_proj::parse_coord_crs_with_epsg;
 
 /// Compute the buffered WebMercator (EPSG:3857) bounding box for tile `(z, x, y)`.
 pub fn web_mercator_buffered_3857_bbox(

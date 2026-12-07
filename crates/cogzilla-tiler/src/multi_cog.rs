@@ -524,6 +524,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
         }
     }
 
+    #[cfg(feature = "zonal")]
     fn statistics(
         &self,
         opts: &crate::plan::DatasetStatsOpts,

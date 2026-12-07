@@ -821,7 +821,7 @@ async fn scene_catalog_cross_backend_in_memory_and_mosaic_agreement() {
     );
 }
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "parquet", feature = "native-io", not(target_arch = "wasm32")))]
 mod geoparquet_conformance {
     use super::*;
     use std::sync::Arc;

@@ -15,9 +15,11 @@ use cogzilla_kernel::{
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
+#[cfg(feature = "zonal")]
+use cogzilla_tiler::DatasetStatsOpts;
 use cogzilla_tiler::{
     ALGORITHMS, AlgorithmId, AlgorithmKind, BandSelection, CogReader, ContourExtractSpec,
-    DatasetReader, DatasetStatsOpts, DemParams, PointOpts, RasterPlanes, RasterStorage, ReadOpts,
+    DatasetReader, DemParams, PointOpts, RasterPlanes, RasterStorage, ReadOpts,
     RenderPlan, RenderStyle, TilerContext, TilerOutputFormat, VectorExtractMode, resolve_dem_spec,
 };
 
@@ -112,6 +114,7 @@ async fn cog_reader_focal_expr_halo_read() {
     assert!(slice.iter().all(|v| v.is_finite()));
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn cog_reader_render_formats_dem_sar_vector_point_and_typed_stats() {
     let store = MemoryByteStore::new();

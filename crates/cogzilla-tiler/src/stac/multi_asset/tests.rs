@@ -46,6 +46,7 @@ use cogzilla_rt::WorkingMemoryBudget;
 use cogzilla_tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
 };
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::PolygonMask;
 
 fn make_const_cog_bytes(w: u32, h: u32, bbox: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
@@ -263,6 +264,7 @@ fn push_checked_slots_validation_order_and_dedup() {
     );
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn sample_slot_plane_cog_band_selection_nodata_and_poly_mask() {
     let bounds = [0.0, 0.0, 8.0, 8.0];

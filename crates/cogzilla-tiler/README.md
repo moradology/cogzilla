@@ -21,7 +21,7 @@ Unifies Cloud Optimized GeoTIFFs, multi-asset COG stacks, Zarr v2/v3 cubes, STAC
 cogzilla-tiler = "0.14"
 ```
 
-Enables `default = ["native", "zarr", "pmtiles", "stac", "mosaic"]`, where `native = ["native-io", "c-codecs", "mozjpeg", "full-codecs"]`.
+Enables `default = ["native", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet"]`, where `native = ["native-io", "c-codecs", "mozjpeg", "full-codecs"]`.
 
 ### Slim downstream configurations
 
@@ -47,7 +47,7 @@ cogzilla-tiler = { version = "0.14", default-features = false }
 
 ```toml
 [dependencies]
-cogzilla-tiler = { version = "0.14", default-features = false, features = ["full-codecs", "zarr", "pmtiles", "stac", "mosaic"] }
+cogzilla-tiler = { version = "0.14", default-features = false, features = ["full-codecs", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet"] }
 ```
 
 - **Opt-in GPU acceleration** (`wgpu` Metal/Vulkan/DX12):
@@ -85,12 +85,13 @@ See also the runnable examples in `crates/cogzilla-tiler/examples/` (`cog_reader
 
 ## Features & Toolchain Requirements
 
-- `default` = `["native", "zarr", "pmtiles", "stac", "mosaic"]`
+- `default` = `["native", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet"]`
 - `native` = `["native-io", "c-codecs", "mozjpeg", "full-codecs"]`
 - `c-codecs` — C-accelerated Deflate/Zstd/WebP (**requires a C compiler**).
 - `mozjpeg` — MozJPEG SIMD encoder (**requires a C compiler and `nasm`** on x86/x86_64).
 - `native-io` — Tokio/DashMap async I/O and concurrent caches (expects a Tokio `rt-multi-thread` + `time` + `io` runtime; disable for `wasm32`).
 - `full-codecs` — enables all pure-Rust codecs across `cogzilla-codec`, `cogzilla-tiff`, `cogzilla-kernel`, `cogzilla-zarr`, and `cogzilla-parquet`.
+- `zonal` enables polygon masks, dataset statistics, and zonal reducers. `zones` adds catalog-backed zone sources.
 - Format features: `zarr`, `pmtiles`, `stac`, `mosaic`, `parquet`.
 - `gpu` *(opt-in)* — enables `cogzilla-gpu` (`wgpu` Metal/Vulkan/DX12).
 

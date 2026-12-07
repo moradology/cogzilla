@@ -17,7 +17,9 @@ use crate::bbox::core::reserve_multi_asset_planes_working_mem;
 use crate::bbox::mixed_grid::{
     AssetSlotSource, cog_native_crs_and_bbox, sample_cog_slot_plane_inner,
 };
-pub(crate) use crate::bbox::mixed_grid::{SlotFootprintParams, crop_2d_f32, le_bytes_to_f32_vec};
+pub(crate) use crate::bbox::mixed_grid::{SlotFootprintParams, crop_2d_f32};
+#[cfg(any(test, all(feature = "zonal", feature = "native-io", not(target_arch = "wasm32"))))]
+pub(crate) use crate::bbox::mixed_grid::le_bytes_to_f32_vec;
 pub use crate::bbox::mixed_grid::SlotPlaneParams;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};

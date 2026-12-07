@@ -22,6 +22,7 @@ use cogzilla_proj::{CrsModel, TileCoord};
 use cogzilla_tms::{GeoBox, TmsDef};
 use crate::error::TilerError;
 use cogzilla_raster::SampleType;
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::StatsOptions;
 use serde::{Deserialize, Serialize};
 
@@ -1081,6 +1082,7 @@ pub struct PointResult {
 }
 
 /// Options for [`crate::DatasetReader::statistics`].
+#[cfg(feature = "zonal")]
 #[derive(Debug, Clone)]
 pub struct DatasetStatsOpts {
     /// Maximum pixel dimension along the longest axis when downsampling large datasets for
@@ -1098,6 +1100,7 @@ pub struct DatasetStatsOpts {
     pub ortho: OrthoOptions,
 }
 
+#[cfg(feature = "zonal")]
 impl Default for DatasetStatsOpts {
     fn default() -> Self {
         Self {
@@ -1112,12 +1115,14 @@ impl Default for DatasetStatsOpts {
 
 /// Typed per-band statistics returned by [`crate::DatasetReader::statistics`],
 /// consumable directly by `cogzilla-ml` and `cogzilla-py` without JSON round-tripping.
+#[cfg(feature = "zonal")]
 #[derive(Debug, Clone)]
 pub struct DatasetStatistics {
     /// Map of 1-based band keys (e.g. `"b1"`, `"b2"`) to typed per-band statistics.
     pub bands: std::collections::BTreeMap<String, cogzilla_zonal::BandStats>,
 }
 
+#[cfg(feature = "zonal")]
 impl DatasetStatistics {
     /// Create an empty [`DatasetStatistics`] container with no bands.
     pub fn new() -> Self {
@@ -1136,6 +1141,7 @@ impl DatasetStatistics {
     }
 }
 
+#[cfg(feature = "zonal")]
 impl Default for DatasetStatistics {
     fn default() -> Self {
         Self::new()

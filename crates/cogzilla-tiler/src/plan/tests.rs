@@ -3,7 +3,7 @@ use crate::algorithms::{ALGORITHMS, AlgorithmId};
 use crate::auto_rescale::AutoRescaleCache;
 #[cfg(any(feature = "stac", feature = "mosaic"))]
 use crate::context::CatalogCaches;
-use crate::cog::{EngineStats, TilerContext};
+use crate::{EngineStats, TilerContext};
 #[cfg(feature = "mosaic")]
 use crate::mosaic::MosaicQuery;
 use crate::point_batch::PointResample;
@@ -13,6 +13,7 @@ use crate::stac::{AssetFormat, EpochFootprintMode};
 use crate::vector::VectorTileFormat;
 #[cfg(feature = "zarr")]
 use crate::zarr::{ZarrCaches, ZarrOpenOpts};
+#[cfg(feature = "zonal")]
 use crate::zonal_grid::Bins;
 
 #[test]
@@ -102,6 +103,7 @@ fn tiler_enums_display_and_from_str_roundtrip() {
     }
 }
 
+#[cfg(feature = "zonal")]
 #[test]
 fn tiler_option_defaults_and_debug() {
     let plan = RenderPlan::default();

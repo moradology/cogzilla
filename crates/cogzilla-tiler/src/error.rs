@@ -35,9 +35,10 @@ pub enum TilerError {
     Upstream(String),
     #[error("no content")]
     Empty,
+    #[cfg(feature = "zonal")]
     #[error("{0}")]
     Zonal(cogzilla_zonal::ZonalError),
-    #[cfg(feature = "mosaic")]
+    #[cfg(any(feature = "mosaic", feature = "zones"))]
     #[error("{0}")]
     Catalog(cogzilla_catalog::CatalogError),
     #[error("{0}")]
@@ -65,11 +66,12 @@ impl From<ZarrError> for TilerError {
     }
 }
 
-#[cfg(feature = "zones")]
+#[cfg(any(feature = "zones", feature = "mosaic"))]
 impl From<cogzilla_catalog::CatalogError> for TilerError {
     fn from(err: cogzilla_catalog::CatalogError) -> Self {
         match err {
             cogzilla_catalog::CatalogError::Io(e) => e.into(),
+            #[cfg(feature = "parquet")]
             cogzilla_catalog::CatalogError::Parquet(cogzilla_parquet::ParquetError::Work(e)) => {
                 Self::Work(e)
             }
@@ -78,6 +80,7 @@ impl From<cogzilla_catalog::CatalogError> for TilerError {
     }
 }
 
+#[cfg(feature = "zonal")]
 impl From<cogzilla_zonal::ZonalError> for TilerError {
     fn from(err: cogzilla_zonal::ZonalError) -> Self {
         Self::Zonal(err)
@@ -123,8 +126,9 @@ impl TilerError {
             #[cfg(feature = "zarr")]
             Self::Zarr(z) => z.kind(),
             Self::BadRequest(_) => ErrorKind::InvalidInput,
+            #[cfg(feature = "zonal")]
             Self::Zonal(z) => z.kind(),
-            #[cfg(feature = "mosaic")]
+            #[cfg(any(feature = "mosaic", feature = "zones"))]
             Self::Catalog(c) => c.kind(),
             Self::LimitExceeded(_) => ErrorKind::LimitExceeded,
             Self::RequestTimeout(_) => ErrorKind::Timeout,
@@ -147,7 +151,7 @@ impl TilerError {
         match self {
             Self::Shared(inner) => inner.is_source_changed(),
             Self::Io(io) => matches!(io.root(), IoError::SourceChanged { .. }),
-            #[cfg(feature = "mosaic")]
+            #[cfg(any(feature = "mosaic", feature = "zones"))]
             Self::Catalog(cogzilla_catalog::CatalogError::Io(io)) => {
                 matches!(io.root(), IoError::SourceChanged { .. })
             }
@@ -162,9 +166,9 @@ impl TilerError {
     pub fn is_fatal(&self) -> bool {
         match self {
             Self::Io(io) => io.is_fatal(),
-            #[cfg(feature = "mosaic")]
+            #[cfg(any(feature = "mosaic", feature = "zones"))]
             Self::Catalog(cogzilla_catalog::CatalogError::Io(io)) => io.is_fatal(),
-            #[cfg(feature = "mosaic")]
+            #[cfg(all(any(feature = "mosaic", feature = "zones"), feature = "parquet"))]
             Self::Catalog(cogzilla_catalog::CatalogError::Parquet(
                 cogzilla_parquet::ParquetError::Work(_),
             )) => true,
@@ -185,7 +189,7 @@ impl TilerError {
         match self {
             Self::Work(cogzilla_rt::WorkError::Busy { .. }) => true,
             Self::Shared(inner) => inner.is_work_busy(),
-            #[cfg(feature = "mosaic")]
+            #[cfg(all(any(feature = "mosaic", feature = "zones"), feature = "parquet"))]
             Self::Catalog(cogzilla_catalog::CatalogError::Parquet(
                 cogzilla_parquet::ParquetError::Work(cogzilla_rt::WorkError::Busy { .. }),
             )) => true,

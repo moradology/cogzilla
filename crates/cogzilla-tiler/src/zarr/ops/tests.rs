@@ -280,6 +280,7 @@ fn resolve_zarr_bbox_request_parses_wraps_reprojects_and_rejects_bad() {
     ));
 }
 
+#[cfg(feature = "zonal")]
 #[test]
 fn resolve_zarr_contours_and_feature_bounds() {
     let geo = ZarrGeo {

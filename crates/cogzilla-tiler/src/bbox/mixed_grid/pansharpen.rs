@@ -8,7 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
-use cogzilla_zonal::PolygonMask;
+use crate::PolygonMask;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 use futures_util::future::try_join;
 

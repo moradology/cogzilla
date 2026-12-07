@@ -6,11 +6,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
+#[cfg(feature = "zonal")]
 use cogzilla_proj::CrsModel;
 use cogzilla_zarr::{
     MaybeSend, SelectedVariable, TemporalChunkPlan, TimeseriesTzSlab, ZarrGeo, ZarrStore,
     reader::TimeseriesSlabStream,
 };
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::StreamingZonalAcc;
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
@@ -19,9 +21,10 @@ use crate::error::TilerError;
 use crate::point_batch::PointResample;
 use crate::zarr::cache::ZarrCaches;
 use crate::zarr::timeseries::{
-    PreparedPointTimeseries, PreparedZonesTimeseries, consume_timeseries_slabs,
-    eval_zone_slice_stats, open_timeseries_slab_stream, slice_time_label,
+    PreparedPointTimeseries, consume_timeseries_slabs, open_timeseries_slab_stream, slice_time_label,
 };
+#[cfg(feature = "zonal")]
+use crate::zarr::timeseries::{PreparedZonesTimeseries, eval_zone_slice_stats};
 
 /// Boxed streaming NDJSON byte stream produced by timeseries endpoints.
 #[cfg(not(target_arch = "wasm32"))]
@@ -248,6 +251,7 @@ pub async fn run_batch_points_timeseries(
     .await
 }
 
+#[cfg(feature = "zonal")]
 fn attach_feature_timeseries(
     obj: &mut serde_json::Map<String, Value>,
     var_name: &str,
@@ -271,6 +275,7 @@ fn attach_feature_timeseries(
 /// Execute `POST /zarr/timeseries` for polygon / feature / FeatureCollection zones as either
 /// GeoJSON or streaming NDJSON.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "zonal")]
 pub async fn run_zones_timeseries(
     caches: Arc<ZarrCaches>,
     store: Arc<dyn ZarrStore>,

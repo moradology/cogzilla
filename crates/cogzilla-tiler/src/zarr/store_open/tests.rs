@@ -1,5 +1,18 @@
 use super::*;
 
+#[cfg(not(feature = "parquet"))]
+#[tokio::test]
+async fn parquet_refs_require_parquet_feature() {
+    let store = cogzilla_io::MemoryByteStore::new();
+    let base = "mem://refs.zarr";
+    store.insert(
+        format!("{base}/.zmetadata"),
+        &br#"{"zarr_consolidated_format":1,"record_size":1000,"metadata":{".zgroup":{"zarr_format":2}}}"#[..],
+    );
+    let result = open_store_and_hierarchy_url(&store, &Arc::new(ZarrCaches::new()), base).await;
+    assert!(matches!(result, Err(ZarrError::UnsupportedOperation { .. })));
+}
+
 struct TempFileGuard(std::path::PathBuf);
 
 impl TempFileGuard {

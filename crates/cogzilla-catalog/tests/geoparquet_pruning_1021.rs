@@ -13,7 +13,7 @@
 //!   explicit rejection of unsupported CQL2 ops (`#1187`)
 //! - Coverage-pruning opt-in and bidirectional query-cache isolation (`#1188`).
 
-#![cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#![cfg(all(feature = "parquet", feature = "native-io", not(target_arch = "wasm32")))]
 
 use std::sync::{Arc, Mutex};
 

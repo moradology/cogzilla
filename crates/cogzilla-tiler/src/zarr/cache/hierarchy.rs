@@ -10,7 +10,7 @@ pub(crate) struct CachedZarrStore {
     pub(crate) hierarchy: Arc<ZarrHierarchy>,
     pub(crate) virtual_store: Option<Arc<dyn ZarrStore>>,
     pub(crate) parquet_revalidator:
-        Option<Arc<dyn crate::zarr::kerchunk_parquet::ParquetRefsRevalidator>>,
+        Option<Arc<dyn super::ParquetRefsRevalidator>>,
     pub(crate) revision: ZarrSourceRevision,
     pub(crate) geo_cache: Arc<ZarrGeoCache>,
     pub(crate) fetched_at: Timestamp,
@@ -117,7 +117,7 @@ impl ZarrHierarchyCache {
         &self,
         url: &str,
         expected_root: &ZarrRootRevision,
-        reval: &Arc<dyn crate::zarr::kerchunk_parquet::ParquetRefsRevalidator>,
+        reval: &Arc<dyn super::ParquetRefsRevalidator>,
         on_commit: impl FnOnce(&mut CachedZarrStore) -> R,
     ) -> Option<R> {
         self.get_mut_if(url, |entry| {

@@ -22,7 +22,7 @@ pgstac = ["dep:cogzilla-pgstac"]
 tower = ["dep:tower-service"]
 
 [dependencies]
-cogzilla-tiler = { workspace = true, features = ["native", "zarr", "pmtiles", "mosaic"] }
+cogzilla-tiler = { workspace = true, features = ["native", "zarr", "pmtiles", "mosaic", "zones"] }
 cogzilla-pgstac = { workspace = true, optional = true }
 tower-service = { version = "0.3", optional = true }
 thiserror.workspace = true

@@ -111,6 +111,7 @@ mod async_tests {
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
     use cogzilla_tiff::geotiff::{GeoTiffGridSpec, GeoTiffWriteOptions};
+    #[cfg(feature = "zonal")]
     use cogzilla_zonal::StatCount;
 
     fn make_cog_f32(w: u32, h: u32, bounds: [f64; 4], band_vals: &[f32]) -> Vec<u8> {
@@ -226,6 +227,7 @@ mod async_tests {
         assert_eq!(ok.bounds_wgs84, [0.0, 1.0, 2.0, 3.0]);
     }
 
+    #[cfg(feature = "zonal")]
     #[tokio::test]
     async fn stac_reader_single_cog_read_render_point_and_stats() {
         let bounds = [10.0, 20.0, 11.0, 21.0];
@@ -313,6 +315,7 @@ mod async_tests {
         assert!((s2.mean.unwrap() - 84.0).abs() < 1e-3);
     }
 
+    #[cfg(feature = "zonal")]
     #[tokio::test]
     async fn stac_reader_slot_bands_remapping_covers_geotiff_vector_auto_and_errors() {
         let bounds = [2.0, 3.0, 3.0, 4.0];
@@ -461,6 +464,7 @@ mod async_tests {
         assert!(stats.bands.contains_key("ramp"));
     }
 
+    #[cfg(feature = "zonal")]
     #[tokio::test]
     async fn stac_reader_multi_cog_union_bounds_expr_and_wide_f64_geotiff() {
         let b_left = [0.0, 0.0, 2.0, 2.0];
@@ -578,7 +582,7 @@ mod async_tests {
         assert!(gt.bytes.starts_with(b"II*\0") || gt.bytes.starts_with(b"MM\0*"));
     }
 
-    #[cfg(feature = "zarr")]
+    #[cfg(all(feature = "zarr", feature = "zonal"))]
     #[tokio::test]
     async fn stac_reader_mixed_cog_and_zarr_read_render_point_and_stats() {
         let bounds = [-5.0, 35.0, -4.0, 36.0];
@@ -675,6 +679,7 @@ mod async_tests {
         assert!((stats.bands["zarr"].mean.unwrap() - 20.0).abs() < 1e-3);
     }
 
+    #[cfg(feature = "zonal")]
     #[tokio::test]
     async fn stac_multi_epoch_reader_intersection_and_where_union_and_raw_slots() {
         let b1 = [0.0, 0.0, 2.0, 2.0];

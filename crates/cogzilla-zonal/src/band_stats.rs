@@ -922,34 +922,6 @@ pub fn quantile_rank(n: usize, q: f64) -> usize {
     (target.ceil() as usize).saturating_sub(1).min(n.saturating_sub(1))
 }
 
-#[inline]
-fn linear_type7_interp(n: usize, p: f64, at: impl Fn(usize) -> f64) -> f64 {
-    debug_assert!(n > 0);
-    if n == 0 {
-        return f64::NAN;
-    }
-    if n == 1 {
-        return at(0);
-    }
-    let pos = p.clamp(0.0, 1.0) * ((n - 1) as f64);
-    let lo = (pos.floor() as usize).min(n - 1);
-    let hi = (lo + 1).min(n - 1);
-    let frac = pos - (lo as f64);
-    let a = at(lo);
-    let b = at(hi);
-    if frac == 0.0 {
-        a
-    } else if frac == 1.0 {
-        b
-    } else if frac == 0.5 {
-        a.midpoint(b)
-    } else if (a < 0.0) != (b < 0.0) {
-        (1.0 - frac) * a + frac * b
-    } else {
-        a + frac * (b - a)
-    }
-}
-
 /// Linear-interpolated quantile (NumPy default / Hyndman-Fan type 7) on a sorted non-empty
 /// slice of finite values, with probability `p` clamped to `[0.0, 1.0]`.
 ///
@@ -964,13 +936,13 @@ fn linear_type7_interp(n: usize, p: f64, at: impl Fn(usize) -> f64) -> f64 {
 /// | NumPy linear (Hyndman-Fan type 7) | [`quantile_linear_type7`] / [`quantile_linear_type7_f32`] | `rescale=auto` / `rescale=p<lo>,p<hi>` (`cogzilla-tiler`) and ML corpus stats (`cogzilla-ml`) |
 #[inline]
 pub fn quantile_linear_type7(sorted: &[f64], p: f64) -> f64 {
-    linear_type7_interp(sorted.len(), p, |i| sorted[i])
+    cogzilla_raster::quantile_linear_type7(sorted, p)
 }
 
 /// `f32` wrapper for [`quantile_linear_type7`], promoting endpoints to `f64` before interpolating.
 #[inline]
 pub fn quantile_linear_type7_f32(sorted: &[f32], p: f64) -> f64 {
-    linear_type7_interp(sorted.len(), p, |i| f64::from(sorted[i]))
+    cogzilla_raster::quantile_linear_type7(sorted, p)
 }
 
 /// Coverage-weighted band statistics using rio-tiler's weighted-step quantile rule

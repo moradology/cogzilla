@@ -298,6 +298,7 @@ fn zarr_geo_covers_bbox_and_wgs84_bounds_for_geo() {
     assert!(!zarr_geo_covers_bbox(&curv, &CrsModel::Geographic, [60.0, 60.0, 70.0, 70.0]));
 }
 
+#[cfg(feature = "zonal")]
 #[test]
 fn sample_zarr_footprint_grid_respects_extent_and_polygon_mask() {
     // Raster covers [0..4, 0..4]. Query bbox [0..8, 0..4] at 8x4 => left half true, right half false.

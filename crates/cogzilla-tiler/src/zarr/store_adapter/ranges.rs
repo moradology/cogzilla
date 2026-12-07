@@ -57,6 +57,7 @@ pub(super) fn byte_range_overflow_err(uri: &str, start: u64, len: u64) -> ZarrEr
 }
 
 /// True when `err` is a cooperative cancellation of the calling request.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(super) fn is_cancelled_io_err(err: &IoError) -> bool {
     matches!(
         err.root(),

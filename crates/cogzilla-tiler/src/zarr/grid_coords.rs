@@ -7,7 +7,7 @@ use cogzilla_kernel::{
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zarr::{ZarrExactInt64Window, ZarrGeo};
-use cogzilla_zonal::PolygonMask;
+use crate::PolygonMask;
 
 use super::grid::{ZarrRectUvParams, plan_zarr_rect_uv};
 
@@ -914,6 +914,9 @@ fn rectilinear_footprints(p: &ZarrRectCoordsParams<'_>, layout: WindowLayout) ->
     }).collect();
     let (u_cols, widths, wx0, wx1) = axis(x_edges, p.geo.width, rect.x.ascending == (dx > 0.0))?;
     let (v_rows, heights, wy0, wy1) = axis(y_edges, p.geo.height, rect.y.ascending == (dy > 0.0))?;
+    #[cfg(not(feature = "zonal"))]
+    let coords = ZarrRectCoords::Separable { u_cols, v_rows };
+    #[cfg(feature = "zonal")]
     let coords = if let Some(mask) = p.poly_mask {
         let mut mask_bits = vec![0; layout.sampled_len().div_ceil(32)];
         for i in 0..layout.sampled_len() {

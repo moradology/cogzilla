@@ -47,11 +47,12 @@
 //!
 //! # Feature Flags
 //!
-//! - `default` = `["native", "zarr", "pmtiles", "stac", "mosaic"]`
+//! - `default` = `["native", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet"]`
 //! - `native` = `["native-io", "c-codecs", "mozjpeg", "full-codecs"]`
 //! - `native-io` — Tokio/DashMap async I/O and concurrent caches (disable for `wasm32`)
 //! - `full-codecs` — all pure-Rust codecs across `cogzilla-codec`, `cogzilla-tiff`, `cogzilla-kernel`, `cogzilla-zarr`, and `cogzilla-parquet`
 //! - `c-codecs` / `mozjpeg` — C-accelerated codecs and MozJPEG SIMD encoder (requires a C compiler, plus `nasm` on x86/x86_64)
+//! - `zonal` enables polygon masks, dataset statistics, and zonal reducers. `zones` adds catalog-backed zone sources.
 //! - Format features: `zarr`, `pmtiles`, `stac`, `mosaic`, `parquet`
 //! - `gpu` *(opt-in)* — optional wgpu/Metal/Vulkan compute acceleration via [`GpuBackend`]
 //!
@@ -140,10 +141,12 @@ pub(crate) mod gpu_impl;
 #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
 #[path = "gpu_stub.rs"]
 pub(crate) mod gpu_impl;
+#[cfg(feature = "zonal")]
 pub(crate) mod gpu_zonal;
 pub(crate) mod options;
 pub(crate) mod reader;
 pub(crate) mod work;
+#[cfg(feature = "zonal")]
 pub(crate) mod zonal_native;
 
 // Public domain modules.
@@ -152,7 +155,9 @@ pub mod algorithms;
 pub mod analytics;
 pub mod array_type;
 pub mod auto_rescale;
+#[cfg(feature = "zonal")]
 pub mod band_stats;
+#[cfg(feature = "zonal")]
 pub use band_stats::CoverageModel;
 pub mod bbox;
 pub mod cog;
@@ -173,16 +178,19 @@ pub mod point_batch;
 pub mod profile;
 #[cfg(feature = "stac")]
 pub mod stac;
+#[cfg(feature = "zonal")]
 pub mod statistics;
 pub mod style;
 pub mod vector;
 #[cfg(feature = "zarr")]
 pub mod zarr;
+#[cfg(feature = "zonal")]
 pub mod zonal_ext;
+#[cfg(feature = "zonal")]
 pub mod zonal_grid;
 
 // Server-bridge module: hidden from public docs.
-#[cfg(feature = "mosaic")]
+#[cfg(all(feature = "mosaic", feature = "zonal"))]
 #[doc(hidden)]
 pub mod pgstac_ops;
 
@@ -191,6 +199,7 @@ pub mod pgstac_ops;
 #[doc(hidden)]
 pub mod gpu {
     pub use crate::gpu_impl::*;
+    #[cfg(feature = "zonal")]
     pub use crate::gpu_zonal::{
         GpuWeightedExprParams, try_gpu_weighted_polygon_bands, try_gpu_weighted_polygon_exprs,
     };
@@ -202,16 +211,22 @@ pub mod gpu {
     };
 }
 
+// Without zonal support render requests can only carry an absent polygon mask.
+#[cfg(not(feature = "zonal"))]
+pub(crate) type PolygonMask = std::convert::Infallible;
+
 pub use bytes::Bytes;
 pub use serde_json::Value as JsonValue;
 
 // Core vocabulary re-exports so embedders depending only on `cogzilla-tiler` can open a store,
 // construct a `GeoBox` and `RenderPlan`, and render/read/point/stats without extra crates.
-#[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "mosaic", feature = "parquet", feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_catalog::{
     GeoparquetCatalog, GeoparquetOptions, SceneExtent, decoded_column_to_row_values_with_dt,
-    is_geoparquet_catalog_uri, load_catalog_json_file, query_geoparquet_extents,
+    is_geoparquet_catalog_uri, query_geoparquet_extents,
 };
+#[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+pub use cogzilla_catalog::load_catalog_json_file;
 #[cfg(feature = "mosaic")]
 pub use cogzilla_catalog::{
     CatalogError, CatalogQuery, CatalogScene, DatetimeRange, InMemoryCatalog, MosaicJsonCatalog,
@@ -288,6 +303,7 @@ pub use cogzilla_zarr::{
 pub use cogzilla_catalog::zones;
 #[cfg(feature = "zones")]
 pub use cogzilla_catalog::zones_parquet::wkb_to_zone_geometry;
+#[cfg(feature = "zonal")]
 pub use cogzilla_zonal::{
     BurnMerge, BurnMode, BurnedLabels, MAX_POLYGON_VERTICES, PolygonMask, StatsOptions, ZonalError,
     burn_zones_to_grid, compute_f32_band_stats, extract_geojson_crs, quantile_linear_type7_f32,
@@ -329,7 +345,7 @@ pub use crate::gpu_impl::{GpuBackend, GpuSlot};
 pub use crate::gpu_impl::{GpuFallbackReason, GpuFallbackSnapshot, GpuPolicyDeclineReason};
 #[cfg(feature = "mosaic")]
 pub use crate::mosaic::reader::{MosaicAssetPoint, MosaicRenderReport};
-#[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32"), feature = "parquet"))]
 pub use crate::mosaic::{BoundedGeoparquetCache, MAX_GEOPARQUET_CACHE_ENTRIES};
 #[cfg(feature = "mosaic")]
 pub use crate::mosaic::{
@@ -345,11 +361,13 @@ pub use crate::options::{
 pub use crate::bbox::BboxRenderRequest;
 pub use crate::ortho::{OrthoOptions, PrefetchedDem, ResolvedCogRpc};
 pub use crate::plan::{
-    BandSelection, ContourExtractSpec, DatasetInfo, DatasetStatistics, DatasetStatsOpts,
+    BandSelection, ContourExtractSpec, DatasetInfo,
     EncodedOutput, MAX_CONTOUR_LEVELS, PointOpts, PointResult, ReadOpts, RenderPath, RenderPlan,
     RenderStyle, Target, TilerOutputFormat, VectorExtractMode,
 };
 pub use crate::reader::{Dataset, DatasetReader, DatasetStore, encode_raster_buffer, render_via_read};
+#[cfg(feature = "zonal")]
+pub use crate::plan::{DatasetStatistics, DatasetStatsOpts};
 #[cfg(feature = "stac")]
 pub use crate::stac::assets::{OpenStacAssetsOpts, ResolvedAssets, StacRasterAsset};
 #[cfg(feature = "stac")]
@@ -363,14 +381,18 @@ pub use crate::stac::{
 #[cfg(feature = "zarr")]
 pub use crate::zarr::{
     ByteStoreZarrAdapter, OpenedZarrAsset, TemporalPlan, TemporalRasterCube, TimeseriesPointSeries,
-    TimeseriesPointsOutput, TimeseriesZonesOutput, ZarrAlg, ZarrAssetOpenOpts, ZarrBandSelection,
+    TimeseriesPointsOutput, ZarrAlg, ZarrAssetOpenOpts, ZarrBandSelection,
     ZarrCacheStats, ZarrCaches, ZarrGeoCache, ZarrHierarchyCache, ZarrMetrics,
     ZarrOpenOpts, ZarrReader, ZarrRefCache, ZarrRemoteChunkCache, ZarrRenderOpts, ZarrRenderSpec,
     ZarrShardIndexCache, build_zarr_asset_info_value, clear_zarr_caches, open_zarr_asset,
 };
-#[cfg(feature = "mosaic")]
+#[cfg(all(feature = "zarr", feature = "zonal"))]
+pub use crate::zarr::TimeseriesZonesOutput;
+#[cfg(all(feature = "mosaic", feature = "zonal"))]
 pub use crate::zonal_ext::{MosaicFoldStatsParams, compute_native_exact_mosaic_fold_stats};
+#[cfg(feature = "zonal")]
 pub use crate::zonal_ext::{MultiCogExprStatsParams, compute_native_exact_multi_cog_expr_stats};
+#[cfg(feature = "zonal")]
 pub use crate::zonal_ext::{
     burn_zones_to_geobox, compute_dataset_polygon_stats, compute_dataset_polygon_stats_with_mode,
 };

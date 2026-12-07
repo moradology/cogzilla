@@ -363,7 +363,7 @@ impl ResolvedDemGrid {
     }
 }
 
-#[cfg(all(test, feature = "mosaic"))]
+#[cfg(all(test, feature = "mosaic", feature = "zonal"))]
 mod tests;
 
 #[cfg(test)]

@@ -2,16 +2,24 @@
 //! `timeseries_over_zones`) using `cogzilla_zarr::stream_timeseries_chunks` and
 //! `cogzilla_zonal::StreamingZonalAcc` (#828, #855).
 
+#[cfg(any(test, feature = "zonal"))]
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(any(feature = "zonal", test))]
+use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use cogzilla_proj::{CrsModel, normalize_geographic_lon};
+#[cfg(any(feature = "zonal", test))]
+use cogzilla_zarr::SelectedVariable;
 use cogzilla_zarr::{
-    ArrangedDims, ArrayMeta, SelectedVariable, TemporalChunkPlan, TimeseriesTzSlab, ZarrCaps,
+    ArrangedDims, ArrayMeta, TemporalChunkPlan, TimeseriesTzSlab, ZarrCaps,
     ZarrError, ZarrGeo, ZarrStore, stream_timeseries_chunks_with_probe,
 };
-use cogzilla_zonal::{PolygonMask, StatsOptions, StreamingZonalAcc, ZonalGeomKind};
+#[cfg(any(test, feature = "zonal"))]
+use crate::PolygonMask;
+#[cfg(feature = "zonal")]
+use cogzilla_zonal::{StatsOptions, StreamingZonalAcc, ZonalGeomKind};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,6 +29,7 @@ use crate::point_batch::{PointResample, ZarrPointProjection, morton2d};
 use crate::zarr::cache::ZarrCaches;
 use crate::zarr::render::{ResolvedTemporalAxis, effective_zarr_nodata};
 use crate::zarr::store_adapter::zarr_err_to_tiler_err;
+#[cfg(feature = "zonal")]
 use crate::zarr::zonal::{PreparedZarrZone, ZoneChunkSlot};
 
 /// Per-point extracted timeseries values aligned with `TimeseriesPointsOutput::times`.
@@ -40,6 +49,7 @@ pub struct TimeseriesPointsOutput {
 }
 
 /// Chunk-amortized zonal timeseries output (one per-time stats sequence per input zone).
+#[cfg(feature = "zonal")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimeseriesZonesOutput {
     pub variable: String,
@@ -84,6 +94,7 @@ pub fn slice_time_label(labels: &HashMap<usize, Value>, slice_idx: usize) -> Val
 }
 
 /// Pre-planned spatial chunk slots for one zone geometry across all temporal slabs.
+#[cfg(feature = "zonal")]
 #[derive(Debug)]
 pub struct PreparedFeatureSlots {
     pub geom_kind: ZonalGeomKind,
@@ -96,6 +107,7 @@ pub struct PreparedFeatureSlots {
 }
 
 /// Parameters for [`prepare_mask_slots`].
+#[cfg(feature = "zonal")]
 #[derive(Debug)]
 pub struct ZarrMaskSlotParams<'a> {
     pub meta: &'a ArrayMeta,
@@ -111,6 +123,7 @@ pub struct ZarrMaskSlotParams<'a> {
 /// Pre-rasterize a [`PolygonMask`] and merge its active `(tx, ty)` spatial chunks into
 /// `active_map` / `active_chunks` so multiple zones share decoded chunks across the entire
 /// temporal cube.
+#[cfg(feature = "zonal")]
 pub fn prepare_mask_slots(
     params: &ZarrMaskSlotParams<'_>,
     active_map: &mut BTreeMap<(u32, u32), usize>,
@@ -132,6 +145,7 @@ pub fn prepare_mask_slots(
 /// cumulatively across features (`cumulative_retained + next_feature_peak` during preparation,
 /// then shrunk to the updated `cumulative_retained`) so earlier features never self-contend
 /// later features into `Busy` (503) and oversized collections cleanly return `TooLarge` (413).
+#[cfg(feature = "zonal")]
 pub(crate) fn prepare_mask_slots_into_lease(
     params: &ZarrMaskSlotParams<'_>,
     working_mem: Option<&Arc<cogzilla_rt::WorkingMemoryBudget>>,
@@ -230,6 +244,7 @@ pub(crate) fn prepare_mask_slots_into_lease(
 }
 
 /// Parameters for [`prepare_feature_slots`].
+#[cfg(feature = "zonal")]
 #[derive(Debug)]
 pub struct ZarrFeatureSlotParams<'a> {
     pub meta: &'a ArrayMeta,
@@ -244,6 +259,7 @@ pub struct ZarrFeatureSlotParams<'a> {
 }
 
 /// GeoJSON convenience wrapper around [`prepare_mask_slots`].
+#[cfg(feature = "zonal")]
 pub fn prepare_feature_slots(
     params: &ZarrFeatureSlotParams<'_>,
     active_map: &mut BTreeMap<(u32, u32), usize>,
@@ -279,6 +295,7 @@ pub fn prepare_feature_slots(
 }
 
 /// Evaluate exact zonal statistics for one temporal slice `lz` inside `slab`.
+#[cfg(feature = "zonal")]
 pub fn eval_zone_slice_stats(
     feat: &PreparedFeatureSlots,
     slab: &TimeseriesTzSlab,
@@ -443,6 +460,7 @@ pub async fn timeseries_at_points(
 }
 
 /// Parameters for [`timeseries_over_zones`].
+#[cfg(feature = "zonal")]
 pub struct ZarrZonesTimeseriesParams<'a> {
     pub store: Arc<dyn ZarrStore>,
     pub caches: &'a ZarrCaches,
@@ -459,6 +477,7 @@ pub struct ZarrZonesTimeseriesParams<'a> {
     pub stats_opts: &'a StatsOptions,
 }
 
+#[cfg(feature = "zonal")]
 impl std::fmt::Debug for ZarrZonesTimeseriesParams<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ZarrZonesTimeseriesParams")
@@ -469,6 +488,7 @@ impl std::fmt::Debug for ZarrZonesTimeseriesParams<'_> {
 }
 
 /// Extract chunk-amortized zonal statistics timeseries over one or more [`PolygonMask`] zones.
+#[cfg(feature = "zonal")]
 pub async fn timeseries_over_zones(
     params: ZarrZonesTimeseriesParams<'_>,
 ) -> Result<TimeseriesZonesOutput, TilerError> {
@@ -748,6 +768,7 @@ impl PreparedPointTimeseries {
 
 /// Pre-planned spatial chunk layout for streaming GeoJSON Feature / FeatureCollection zonal
 /// timeseries extraction.
+#[cfg(feature = "zonal")]
 #[derive(Debug)]
 pub struct PreparedZonesTimeseries {
     pub is_fc: bool,
@@ -759,6 +780,7 @@ pub struct PreparedZonesTimeseries {
     pub(crate) _work_lease: cogzilla_rt::WorkingMemoryLease,
 }
 
+#[cfg(feature = "zonal")]
 impl PreparedZonesTimeseries {
     #[allow(clippy::too_many_arguments)]
     fn prepare_from_masks<'a, I>(

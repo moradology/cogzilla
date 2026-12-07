@@ -135,6 +135,7 @@ pub(super) fn raster_buffer_to_point_result(
     PointResult { coordinates: [lon, lat], values, band_names }
 }
 
+#[cfg(feature = "zonal")]
 pub(super) fn stats_query_geobox_and_opts(
     bounds: [f64; 4],
     opts: &DatasetStatsOpts,

@@ -8,7 +8,7 @@
 //! # Capabilities
 //!
 //! - **Spatial catalog backends** ([`SceneCatalog`], [`InMemoryCatalog`], [`MosaicJsonCatalog`],
-//!   and `GeoparquetCatalog<S: ByteStore>` with `native-io` on non-WASM targets): index and query
+//!   and `GeoparquetCatalog<S: ByteStore>` with `native-io` and `parquet` on non-WASM targets): index and query
 //!   scene footprints in `EPSG:3857` meters with front-to-back priority ordering, multi-asset
 //!   [`CatalogScene`] resolution, and dynamic [`CatalogQuery`] filters.
 //! - **OGC CQL2 filtering & datetime ranges** ([`cql2`], [`DatetimeRange`]): parses CQL2-Text
@@ -22,7 +22,7 @@
 //! | Operation | Where to find it |
 //! |---|---|
 //! | Query scene catalogs in `EPSG:3857` with priority & filters | [`SceneCatalog`], [`InMemoryCatalog`], [`MosaicJsonCatalog`], [`SceneEntry`], [`CatalogScene`], [`CatalogQuery`] |
-//! | Query partitioned STAC-GeoParquet catalogs with row-group pruning | `GeoparquetCatalog`, `GeoparquetOptions`, `is_geoparquet_catalog_uri`, `geoparquet` *(requires `native-io`)* |
+//! | Query partitioned STAC-GeoParquet catalogs with row-group pruning | `GeoparquetCatalog`, `GeoparquetOptions`, `is_geoparquet_catalog_uri`, `geoparquet` *(requires `native-io` and `parquet`)* |
 //! | Load MosaicJSON / STAC JSON catalogs & convert tile quadkeys/bboxes | [`load_catalog_json_file`], [`load_catalog_json_str`], [`load_catalog_json_str_for_uri`], [`tile_to_quadkey`], [`wgs84_bbox_to_3857`] |
 //! | Parse & evaluate OGC CQL2-Text/JSON filters and ISO-8601 intervals | [`cql2`], [`DatetimeRange`], [`parse_iso_datetime_bounds_ns`], [`epoch_int_to_ns`] |
 //! | Track pixel coverage & decode WKB footprints for early-exit scans | [`SampleGrid`], [`Coverage`], [`Polygon`], [`Ring`], [`decode_wkb_checked`], [`polygons_from_wkb`], [`wkb_envelope`] |
@@ -57,9 +57,11 @@ pub mod catalog;
 pub mod coverage;
 pub mod cql2;
 pub mod datetime;
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "parquet", feature = "native-io", not(target_arch = "wasm32")))]
 pub mod geoparquet;
+#[cfg(feature = "zones")]
 pub mod zones;
+#[cfg(feature = "zones")]
 pub mod zones_parquet;
 
 /// Error returned by catalog loading, CQL2 parsing, and GeoParquet querying.
@@ -74,6 +76,7 @@ pub enum CatalogError {
     BadRequest(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[cfg(feature = "parquet")]
     #[error("parquet error: {0}")]
     Parquet(#[from] cogzilla_parquet::ParquetError),
     #[error("codec error: {0}")]
@@ -91,9 +94,11 @@ impl CatalogError {
             }
             Self::NotFound(_) => ErrorKind::NotFound,
             // A missing Parquet column in a catalog query is a bad request, not a missing resource.
+            #[cfg(feature = "parquet")]
             Self::Parquet(cogzilla_parquet::ParquetError::UnknownColumn { .. }) => {
                 ErrorKind::InvalidInput
             }
+            #[cfg(feature = "parquet")]
             Self::Parquet(err) => err.kind(),
             Self::Codec(err) => match err {
                 cogzilla_codec::CodecError::Unsupported(_) => ErrorKind::Unsupported,
@@ -107,8 +112,11 @@ impl CatalogError {
     /// Whether this error is fatal (such as an SSRF `IoError::Forbidden`) and must abort
     /// catalog/mosaic scanning rather than being skipped.
     pub fn is_fatal(&self) -> bool {
-        matches!(self, Self::Parquet(cogzilla_parquet::ParquetError::Work(_)))
-            || matches!(self, Self::Io(e) if e.is_fatal())
+        #[cfg(feature = "parquet")]
+        if matches!(self, Self::Parquet(cogzilla_parquet::ParquetError::Work(_))) {
+            return true;
+        }
+        matches!(self, Self::Io(e) if e.is_fatal())
     }
 }
 
@@ -122,7 +130,7 @@ pub use coverage::{
     Coverage, DecodedWkb, Polygon, Ring, SampleGrid, decode_wkb_checked, polygons_from_wkb,
     wkb_envelope,
 };
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "parquet", feature = "native-io", not(target_arch = "wasm32")))]
 pub use geoparquet::{
     GeoparquetCatalog, GeoparquetOptions, SceneExtent, decoded_column_to_row_values_with_dt,
     is_geoparquet_catalog_uri, is_geoparquet_path, query_geoparquet_extents,

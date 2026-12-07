@@ -5,8 +5,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat};
-use cogzilla_zonal::{HistDtype, StatsOptions};
+use super::StatsOptions;
+#[cfg(feature = "zonal")]
+use cogzilla_zonal::HistDtype;
 
+#[cfg(feature = "zonal")]
 use crate::band_stats::gpu_band_stats_to_json;
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
@@ -24,6 +27,7 @@ use super::sampler::{BboxSampler, BboxSamplerParams};
 
 pub(super) enum BboxRenderOutput {
     Bytes(Bytes, ExecutionReceipt),
+    #[cfg(feature = "zonal")]
     Stats(serde_json::Value),
 }
 
@@ -364,7 +368,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                            bands: &RenderStyle,
                            custom_lut: Option<&CustomColormap>,
                            color_formula: Option<&ColorFormula>,
-                           fused_stats: Option<(&StatsOptions, &str)>,
+                           #[cfg(feature = "zonal")] fused_stats: Option<(&StatsOptions, &str)>,
                            prior_gpu_declined: bool|
           -> Result<BboxRenderOutput, TilerError> {
         let apply_source_unscale = should_apply_source_unscale(unscale, bands, format, custom_lut);
@@ -404,6 +408,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                 && let Some((ref gpu, ref stats, primary_id, ref asset_ids)) = gpu_ctx
             {
                 let dispatcher = make_dispatcher(gpu, primary_id, asset_ids, gpu_format);
+                #[cfg(feature = "zonal")]
                 if gpu_format == OutputFormat::RawF32
                     && let Some((sopts, desc)) = fused_stats
                     && !sopts.categorical
@@ -496,6 +501,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         let bands_owned = bands.clone();
         let lut_owned = custom_lut.cloned();
         let cf_owned = color_formula.cloned();
+        #[cfg(feature = "zonal")]
         let stats_owned = fused_stats.map(|(o, d)| (o.clone(), d.to_string()));
         if let Some((
             (gpu, stats, primary_id, asset_ids),
@@ -586,6 +592,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                             &bands_p1,
                             lut_p1.as_ref(),
                             cf_p1.as_ref(),
+                            #[cfg(feature = "zonal")]
                             None,
                             prepare_declined,
                         )))
@@ -680,6 +687,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
                     &bands_owned,
                     lut_owned.as_ref(),
                     cf_owned.as_ref(),
+                    #[cfg(feature = "zonal")]
                     stats_owned.as_ref().map(|(o, d)| (o, d.as_str())),
                     false,
                 )
@@ -693,6 +701,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
             bands,
             custom_lut,
             color_formula,
+            #[cfg(feature = "zonal")]
             fused_stats,
             false,
         )

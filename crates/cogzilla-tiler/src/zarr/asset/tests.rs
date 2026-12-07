@@ -40,6 +40,7 @@ mod async_tests {
     use super::*;
     use cogzilla_io::MemoryByteStore;
     use cogzilla_kernel::ResampleMode;
+    #[cfg(feature = "zonal")]
     use cogzilla_zonal::StatCount;
 
     fn f32_le(vals: &[f32]) -> Vec<u8> {
@@ -288,6 +289,7 @@ mod async_tests {
         assert!((pt_raw.values[0].unwrap() - 10.0).abs() < 1e-6);
     }
 
+    #[cfg(feature = "zonal")]
     #[tokio::test]
     async fn compute_zarr_asset_stats_full_downsampled_scaled_typed_and_polygon() {
         let mem = MemoryByteStore::new();

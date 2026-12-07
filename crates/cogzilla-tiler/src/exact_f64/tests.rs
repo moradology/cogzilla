@@ -409,6 +409,7 @@ async fn int64_and_uint64_nodata_override_fill_and_unrepresentable_fallback() {
     }
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn resampling_modes_native_preview_bounds_errors_and_polygon_mask() {
     let store = MemoryByteStore::new();
@@ -598,6 +599,7 @@ async fn fetch_blocks_for_mask_mode_respects_return_mask_on_alpha_cog() {
     assert_eq!(unmasked[0].as_ref().unwrap().bands[0].data.get_f64(0), 77.0);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn parsed_tiff_f64_scale_precision_preserved_in_exact_f64_and_pgstac_warp_1698() {
     // >24 bits of mantissa precision so f32 rounding diverges from f64.
@@ -922,6 +924,7 @@ async fn int64_and_uint64_nodata_gt_2_pow_53_return_mask_and_boundary_conversion
     }
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn int64_and_uint64_allow_empty_polygon_mask_native_preview_and_f64_fallthrough() {
     let store = MemoryByteStore::new();

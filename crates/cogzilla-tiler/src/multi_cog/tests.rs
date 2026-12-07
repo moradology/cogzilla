@@ -1,8 +1,10 @@
 use super::*;
 use crate::plan::{
-    BandSelection, DatasetStatsOpts, PointOpts, ReadOpts, RenderPlan, RenderStyle,
+    BandSelection, PointOpts, ReadOpts, RenderPlan, RenderStyle,
     TilerOutputFormat,
 };
+#[cfg(feature = "zonal")]
+use crate::plan::DatasetStatsOpts;
 use crate::reader::DatasetReader;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_tiff::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
@@ -86,14 +88,17 @@ async fn exercise_dataset_reader<R: DatasetReader>(reader: &R, geobox: &GeoBox) 
     assert!((pt.values[1].unwrap() - 20.0).abs() < 1e-3);
     assert!((pt.values[2].unwrap() - 30.0).abs() < 1e-3);
 
-    let stats = reader
-        .statistics(&DatasetStatsOpts::default())
-        .await
-        .expect("statistics");
-    assert_eq!(stats.bands.len(), 3);
-    assert!((stats.bands["b1"].mean.unwrap() - 10.0).abs() < 1e-3);
-    assert!((stats.bands["b2"].mean.unwrap() - 20.0).abs() < 1e-3);
-    assert!((stats.bands["b3"].mean.unwrap() - 30.0).abs() < 1e-3);
+    #[cfg(feature = "zonal")]
+    {
+        let stats = reader
+            .statistics(&DatasetStatsOpts::default())
+            .await
+            .expect("statistics");
+        assert_eq!(stats.bands.len(), 3);
+        assert!((stats.bands["b1"].mean.unwrap() - 10.0).abs() < 1e-3);
+        assert!((stats.bands["b2"].mean.unwrap() - 20.0).abs() < 1e-3);
+        assert!((stats.bands["b3"].mean.unwrap() - 30.0).abs() < 1e-3);
+    }
 }
 
 #[tokio::test]
@@ -361,6 +366,7 @@ async fn build_band_meta_handles_empty_in_range_zero_and_out_of_range() {
     assert_eq!(meta[3].source_sample_type, SampleType::Uint8);
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn empty_multi_cog_reader_rejects_read_render_point_and_statistics() {
     let store = MemoryByteStore::new();
@@ -1837,6 +1843,7 @@ async fn render_vector_geojson_mvt_corner_lattice_math_and_format_errors() {
     }
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn point_and_statistics_handle_oob_non_finite_and_nodata_override() {
     let store = MemoryByteStore::new();

@@ -9,6 +9,7 @@ use cogzilla_raster::{CurvatureKind, OpennessKind, SampleType};
 use cogzilla_tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
 };
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::PolygonMask;
 
 fn make_f32_cog_bytes(
@@ -196,6 +197,7 @@ async fn try_render_all_cog_dem_validates_band_bounds_and_empty_cogs() {
     assert!(matches!(err, TilerError::BadRequest(_)), "got {err:?}");
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn try_render_all_cog_dem_single_band_remapping_formats_nodata_and_poly_mask() {
     let store = MemoryByteStore::new();

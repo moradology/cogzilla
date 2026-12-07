@@ -6,7 +6,7 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_raster::DecodeMask;
 use cogzilla_tiff::PlanarConfig;
-use cogzilla_zonal::PolygonMask;
+use crate::PolygonMask;
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;

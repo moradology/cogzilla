@@ -11,6 +11,9 @@ mod render;
 pub(crate) mod resolved_grid;
 mod sampler;
 
+#[cfg(not(feature = "zonal"))]
+type StatsOptions = std::convert::Infallible;
+
 pub use self::coord_map::BboxCoordMap;
 pub use self::core::BboxRenderRequest;
 pub use self::geom::select_ifd_for_bbox;
@@ -24,19 +27,26 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
+#[cfg(feature = "zonal")]
 use cogzilla_kernel::{OutputFormat, ResampleMode};
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 
+#[cfg(feature = "zonal")]
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::block_store::CogBlockStore;
 use crate::context::TilerContext;
 use crate::error::TilerError;
+#[cfg(feature = "zonal")]
 use crate::plan::RenderStyle;
 
+#[cfg(feature = "zonal")]
 use self::core::render_bbox_core_with_ortho;
+#[cfg(feature = "zonal")]
 use self::render::BboxRenderOutput;
 
 /// Zero-overhead borrowed parameter bundle for 1-pass fused bbox/preview statistics.
+#[cfg(feature = "zonal")]
 #[derive(Debug, Clone, Copy)]
 pub struct BboxStatsRequest<'a> {
     /// Target bounding box (WGS84).
@@ -63,6 +73,7 @@ pub struct BboxStatsRequest<'a> {
     pub ortho: &'a crate::ortho::OrthoOptions,
 }
 
+#[cfg(feature = "zonal")]
 async fn render_bbox_stats_core<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
@@ -97,6 +108,7 @@ async fn render_bbox_stats_core<S: CogBlockStore>(
 }
 
 /// 1-pass fused GPU native-preview statistics taking [`RenderStyle`] directly.
+#[cfg(feature = "zonal")]
 pub async fn render_native_preview_stats_style<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],
@@ -130,6 +142,7 @@ pub async fn render_native_preview_stats_style<S: CogBlockStore>(
 }
 
 /// 1-pass fused GPU WGS84 bbox / polygon-masked statistics taking [`RenderStyle`] directly.
+#[cfg(feature = "zonal")]
 pub async fn render_wgs84_bbox_stats_style_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],

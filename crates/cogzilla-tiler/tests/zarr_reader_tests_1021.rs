@@ -16,12 +16,15 @@ use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
+#[cfg(feature = "zonal")]
+use cogzilla_tiler::DatasetStatsOpts;
 use cogzilla_tiler::{
-    BandSelection, DatasetReader, DatasetStatsOpts, PointOpts, RasterMask, ReadOpts, RenderPlan,
+    BandSelection, DatasetReader, PointOpts, RasterMask, ReadOpts, RenderPlan,
     RenderStyle, TilerContext, TilerError, TilerOutputFormat, ZarrError, ZarrOpenOpts, ZarrReader,
 };
 use cogzilla_tms::GeoBox;
 use cogzilla_zarr::fixture::ZarrFixtureBuilder;
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::{StatCount, StatScalar};
 use serde_json::json;
 
@@ -37,6 +40,7 @@ fn insert_fixture(mem: &MemoryByteStore, base: &str, builder: ZarrFixtureBuilder
     }
 }
 
+#[cfg(feature = "zonal")]
 fn stat_scalar_to_f64(s: StatScalar) -> f64 {
     match s {
         StatScalar::F32(v) => f64::from(v),
@@ -172,6 +176,7 @@ async fn zarr_v2_open_info_windowed_read_and_band_selection() {
     }
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn zarr_v3_open_info_read_point_and_statistics() {
     let values: [f32; 16] = std::array::from_fn(|i| 100.0 + (i as f32) * 5.0);
@@ -355,6 +360,7 @@ async fn zarr_render_png_raw_f32_and_format_validation() {
     );
 }
 
+#[cfg(feature = "zonal")]
 #[tokio::test]
 async fn zarr_point_in_bounds_nodata_and_out_of_bounds_and_statistics_nodata() {
     let mut values: [f32; 16] = std::array::from_fn(|i| 10.0 + (i as f32) * 10.0);

@@ -466,6 +466,7 @@ async fn raw_f64_and_npy_f64_preserve_f64_precision_through_cog_reader_and_encod
 }
 
 #[test]
+#[cfg(feature = "zonal")]
 fn json_to_band_stats_preserves_fractional_and_integer_histograms() {
     let weighted_json = serde_json::json!({
         "min": 10.0,
@@ -503,6 +504,7 @@ fn json_to_band_stats_preserves_fractional_and_integer_histograms() {
 }
 
 #[test]
+#[cfg(feature = "zonal")]
 fn json_to_band_stats_rejects_invalid_histogram_counts_and_edges() {
     for histogram in [
         serde_json::json!([[1, null], [0.0, 1.0, 2.0]]),

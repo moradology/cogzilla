@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use cogzilla_kernel::expr_vm::ExprProgram;
+#[cfg(feature = "zonal")]
 use cogzilla_zonal::StatsOptions;
 use serde_json::{Map, Value, json};
 
@@ -123,12 +124,15 @@ pub fn check_stats_algorithm(
     Ok((is_dem_alg, is_spatial_alg))
 }
 
+#[cfg(feature = "zonal")]
 pub use crate::band_stats::raw_f32_planes_to_stats_map;
 
+#[cfg(feature = "zonal")]
 fn empty_band_stats_entry(desc: &str, stats_opts: &StatsOptions) -> Value {
     crate::zonal_native::empty_band_stats_json(desc, None, stats_opts)
 }
 
+#[cfg(feature = "zonal")]
 pub fn empty_alg_stats_map(alg_name: &str, stats_opts: &StatsOptions) -> Value {
     let nb = lookup_algorithm(alg_name).and_then(|d| d.out_bands).unwrap_or(1) as usize;
     let mut map = Map::new();
@@ -139,6 +143,7 @@ pub fn empty_alg_stats_map(alg_name: &str, stats_opts: &StatsOptions) -> Value {
     Value::Object(map)
 }
 
+#[cfg(feature = "zonal")]
 pub fn empty_expr_stats_map(
     compiled: &[(String, ExprProgram)],
     stats_opts: &StatsOptions,

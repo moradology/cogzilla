@@ -1,5 +1,6 @@
 //! [`ZarrReader<S>`] implementing [`DatasetReader`] over any [`ByteStore`].
 
+#[cfg(feature = "zonal")]
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -13,7 +14,10 @@ use cogzilla_tms::GeoBox;
 use cogzilla_zarr::{
     GroupView, SelectedVariable, ZarrCaps, ZarrError, ZarrHierarchy, select_variable,
 };
-use cogzilla_zonal::{PolygonMask, StatsOptions};
+use crate::PolygonMask;
+#[cfg(feature = "zonal")]
+use cogzilla_zonal::StatsOptions;
+#[cfg(feature = "zonal")]
 use serde_json::Value;
 
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
@@ -24,12 +28,18 @@ use crate::gpu::{GpuBackend, GpuSlot};
 use crate::output::product::ValidatedProduct;
 use crate::plan::grid::ValidatedGrid;
 use crate::plan::{
-    BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPlan, RenderStyle,
+    BandSelection, DatasetInfo, EncodedOutput, PointOpts, PointResult, ReadOpts, RenderPlan,
+    RenderStyle,
 };
-use crate::reader::{DatasetReader, json_to_band_stats};
+#[cfg(feature = "zonal")]
+use crate::plan::{DatasetStatistics, DatasetStatsOpts};
+use crate::reader::DatasetReader;
+#[cfg(feature = "zonal")]
+use crate::reader::json_to_band_stats;
 
-use super::asset::{OpenedZarrAsset, ZarrOpenOpts, compute_zarr_asset_stats_typed};
+use super::asset::{OpenedZarrAsset, ZarrOpenOpts};
+#[cfg(feature = "zonal")]
+use super::asset::compute_zarr_asset_stats_typed;
 use super::cache::{ZarrCaches, ZarrGeoResolveParams, ZarrSourceRevision};
 use super::ctx::{ZarrExecCtx, ZarrVarCtx};
 use super::grid_coords::{CorePlane, PaddedPlane, ZarrRectCoordsParams, build_zarr_rect_coords};
@@ -49,9 +59,11 @@ use super::selection::resolve_zarr_selection_with_pins;
 use super::store_adapter::{ByteStoreZarrAdapter, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_with_ref;
 use super::tile::{
-    ZarrPointTarget, ZarrTileTarget, compute_zarr_whole_stats_bands_with_ctx,
-    query_zarr_point_bands_with_ctx, render_zarr_tile_with_ctx,
+    ZarrPointTarget, ZarrTileTarget, query_zarr_point_bands_with_ctx, render_zarr_tile_with_ctx,
 };
+#[cfg(feature = "zonal")]
+use super::tile::compute_zarr_whole_stats_bands_with_ctx;
+#[cfg(feature = "zonal")]
 use super::zonal::{ZarrMaskStatsRequest, compute_zarr_mask_stats_bands_with_ctx};
 
 fn finite_alpha_mask<T: Copy>(vals: &[T], is_finite: impl Fn(T) -> bool) -> RasterMask {
@@ -941,9 +953,14 @@ impl<S: ByteStore> ZarrReader<S> {
                 ),
             });
         }
-        let (mut plane, rem_spec, halo) = self
+        let (plane, rem_spec, halo) = self
             .render_scalar_plane(dst_crs, dst_bounds, out_w, out_h, opts, spec, None)
             .await?;
+        #[cfg(not(feature = "zonal"))]
+        let _ = poly_mask;
+        #[cfg(feature = "zonal")]
+        let mut plane = plane;
+        #[cfg(feature = "zonal")]
         if let Some(mask) = poly_mask {
             let (w, h) = (out_w as usize, out_h as usize);
             let rw = w + 2 * halo;
@@ -1032,6 +1049,7 @@ impl<S: ByteStore> ZarrReader<S> {
 
     /// Compute whole-array band statistics JSON across one or more `(band_name, selection)`
     /// slices, optionally evaluating a pointwise `expression`.
+    #[cfg(feature = "zonal")]
     pub async fn whole_statistics_bands_json(
         &self,
         unscale: bool,
@@ -1056,6 +1074,7 @@ impl<S: ByteStore> ZarrReader<S> {
     /// Compute zonal statistics JSON over a polygon mask across one or more `(band_name, selection)`
     /// slices, optionally evaluating a pointwise `expression`.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "zonal")]
     pub async fn mask_statistics_bands_json(
         &self,
         mask: &PolygonMask,
@@ -1108,6 +1127,7 @@ impl<S: ByteStore> ZarrReader<S> {
 
     /// Compute whole-array band statistics JSON (`{ "b1": ... }`) using the GPU reducer when
     /// available and supporting temporal reductions and wide `f64` dtypes.
+    #[cfg(feature = "zonal")]
     pub async fn whole_statistics_json(
         &self,
         unscale: bool,
@@ -1121,6 +1141,7 @@ impl<S: ByteStore> ZarrReader<S> {
 
     /// Compute zonal statistics JSON (`{ "b1": ... }`) over a polygon mask using this reader's
     /// active variable, selection (including temporal reducers), and GPU backend.
+    #[cfg(feature = "zonal")]
     pub async fn mask_statistics_json(
         &self,
         mask: &PolygonMask,
@@ -1204,6 +1225,7 @@ impl<S: ByteStore> DatasetReader for ZarrReader<S> {
         }
     }
 
+    #[cfg(feature = "zonal")]
     fn statistics(
         &self,
         opts: &DatasetStatsOpts,

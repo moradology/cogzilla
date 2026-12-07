@@ -1016,7 +1016,8 @@ impl SceneCatalog for InMemoryCatalog {
 }
 
 pub(crate) fn parse_bbox4(v: &serde_json::Value) -> Option<[f64; 4]> {
-    cogzilla_parquet::geoparquet::parse_bbox_json(v)
+    cogzilla_raster::Bounds::from_bbox_ordinates(v.as_array()?, serde_json::Value::as_f64)
+        .map(cogzilla_raster::Bounds::to_array)
 }
 
 fn format_feature_label(i: usize, feat: &serde_json::Value) -> String {

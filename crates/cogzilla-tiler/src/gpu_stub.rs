@@ -278,6 +278,7 @@ impl GpuBackend {
     }
 
     #[inline(always)]
+    #[cfg(any(test, feature = "zonal"))]
     pub(crate) fn try_reduce_weighted_zonal_expr_stats(
         &self,
         _band_ids: &[u16],

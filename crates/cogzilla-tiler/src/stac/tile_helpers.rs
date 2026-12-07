@@ -345,6 +345,7 @@ pub async fn render_stac_bbox_opt_with_ortho<S: CogBlockStore>(
 /// Render a single-epoch STAC spatial/DEM algorithm preview for `GET /stac/statistics`.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "zonal")]
 pub async fn eval_single_epoch_spatial_alg_stats_native<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
@@ -375,6 +376,7 @@ pub async fn eval_single_epoch_spatial_alg_stats_native<S: CogBlockStore>(
 
 /// Union WGS84 bounds across `assets` (fallback when single STAC item has no `bbox`).
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(feature = "zonal")]
 pub fn union_assets_wgs84_bounds<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
