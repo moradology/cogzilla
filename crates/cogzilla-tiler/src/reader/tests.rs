@@ -67,15 +67,15 @@ async fn geotiff_utm_crs_tagging_via_cog_reader_and_encode_raster_buffer() {
             .unwrap();
     let mut slab = AlignedF32Slab::new_uninit(64);
     slab.as_mut_slice().fill(42.0);
-    let albers_buf = RasterBuffer {
-        geobox: albers_geobox,
-        storage: RasterStorage::ContiguousChw {
+    let albers_buf = RasterBuffer::try_new(
+        albers_geobox,
+        RasterStorage::ContiguousChw {
             bands: 1,
             data: RasterPlanes::F32(slab),
         },
-        mask: RasterMask::AllValid,
-        band_meta: vec![BandMeta::default()],
-    };
+        RasterMask::AllValid,
+        vec![BandMeta::default()],
+    ).unwrap();
     let albers_out = encode_raster_buffer(&albers_buf, &plan).unwrap();
     let parsed_albers = cogzilla_tiff::parse_cog(&albers_out.bytes).unwrap();
     assert_eq!(parsed_albers.geo_keys.projected_cs_type, Some(5070));
@@ -123,15 +123,15 @@ async fn geotiff_untaggable_crs_returns_error_instead_of_4326() {
     // encode_raster_buffer must also fail instead of silently tagging EPSG:4326
     let mut slab = AlignedF32Slab::new_uninit(64);
     slab.as_mut_slice().fill(1.0);
-    let buf = RasterBuffer {
-        geobox: untagged,
-        storage: RasterStorage::ContiguousChw {
+    let buf = RasterBuffer::try_new(
+        untagged,
+        RasterStorage::ContiguousChw {
             bands: 1,
             data: RasterPlanes::F32(slab),
         },
-        mask: RasterMask::AllValid,
-        band_meta: vec![BandMeta::default()],
-    };
+        RasterMask::AllValid,
+        vec![BandMeta::default()],
+    ).unwrap();
     let encode_err = encode_raster_buffer(&buf, &plan);
     assert!(
         matches!(encode_err, Err(TilerError::BadRequest(_))),
@@ -182,15 +182,15 @@ async fn geotiff_roundtrip_preserves_coordinates_and_epsg_and_rejects_mismatch()
     assert_eq!(laea_geobox.epsg(), Some(3035));
     let mut slab = AlignedF32Slab::new_uninit(64);
     slab.as_mut_slice().fill(7.0);
-    let laea_buf = RasterBuffer {
-        geobox: laea_geobox.clone(),
-        storage: RasterStorage::ContiguousChw {
+    let laea_buf = RasterBuffer::try_new(
+        laea_geobox.clone(),
+        RasterStorage::ContiguousChw {
             bands: 1,
             data: RasterPlanes::F32(slab),
         },
-        mask: RasterMask::AllValid,
-        band_meta: vec![BandMeta::default()],
-    };
+        RasterMask::AllValid,
+        vec![BandMeta::default()],
+    ).unwrap();
     let laea_out = encode_raster_buffer(&laea_buf, &plan).unwrap();
     let parsed_laea = cogzilla_tiff::parse_cog(&laea_out.bytes).unwrap();
     assert_eq!(parsed_laea.epsg(), Some(3035));
@@ -243,15 +243,15 @@ async fn render_via_read_and_encode_reject_unsupported_styles_instead_of_grey() 
         assert!(matches!(encode_raster_buffer(&buf, &bad), Err(TilerError::BadRequest(_))));
     }
 
-    let two_band_buf = RasterBuffer {
-        geobox: geobox.clone(),
-        storage: RasterStorage::ContiguousChw {
+    let two_band_buf = RasterBuffer::try_new(
+        geobox.clone(),
+        RasterStorage::ContiguousChw {
             bands: 2,
             data: RasterPlanes::from_f32_planes(&[&vec![1.5_f32; 64], &vec![42.25_f32; 64]]),
         },
-        mask: RasterMask::AllValid,
-        band_meta: vec![BandMeta::default(); 2],
-    };
+        RasterMask::AllValid,
+        vec![BandMeta::default(); 2],
+    ).unwrap();
     let npy_plan = RenderPlan::new(
         RenderStyle::MultiBand { bands_1based: vec![1, 2] },
         TilerOutputFormat::Raster(OutputFormat::Npy),
@@ -288,15 +288,15 @@ fn encode_raster_buffer_preserves_native_dtypes_and_rejects_unsupported() {
     );
 
     let check_dtype = |planes: RasterPlanes, expected_type: SampleType| {
-        let buf = RasterBuffer {
-            geobox: geobox.clone(),
-            storage: RasterStorage::ContiguousChw {
+        let buf = RasterBuffer::try_new(
+            geobox.clone(),
+            RasterStorage::ContiguousChw {
                 bands: 1,
                 data: planes,
             },
-            mask: RasterMask::AllValid,
-            band_meta: vec![BandMeta::default()],
-        };
+            RasterMask::AllValid,
+            vec![BandMeta::default()],
+        ).unwrap();
         let out = encode_raster_buffer(&buf, &plan).unwrap();
         let parsed = cogzilla_tiff::parse_cog(&out.bytes).unwrap();
         assert_eq!(parsed.full_res().layout.sample_type, expected_type);
@@ -319,15 +319,15 @@ fn encode_raster_buffer_preserves_native_dtypes_and_rejects_unsupported() {
         RasterPlanes::ComplexF64(vec![[1.0, 2.0]; 6]),
     ] {
         let sample_ty = unsupported.sample_type();
-        let buf = RasterBuffer {
-            geobox: geobox.clone(),
-            storage: RasterStorage::ContiguousChw {
+        let buf = RasterBuffer::try_new(
+            geobox.clone(),
+            RasterStorage::ContiguousChw {
                 bands: 1,
                 data: unsupported,
             },
-            mask: RasterMask::AllValid,
-            band_meta: vec![BandMeta::default()],
-        };
+            RasterMask::AllValid,
+            vec![BandMeta::default()],
+        ).unwrap();
         let err = encode_raster_buffer(&buf, &plan);
         assert!(
             matches!(err, Err(TilerError::BadRequest(_))),
@@ -351,15 +351,15 @@ fn encode_raster_buffer_preserves_rotated_sheared_affine() {
         f: 20.0,
     };
     let geobox = GeoBox::new(CrsModel::Epsg3857, affine, 3, 2).unwrap();
-    let buf = RasterBuffer {
+    let buf = RasterBuffer::try_new(
         geobox,
-        storage: RasterStorage::ContiguousChw {
+        RasterStorage::ContiguousChw {
             bands: 1,
             data: RasterPlanes::U16(vec![10, 20, 30, 40, 50, 60]),
         },
-        mask: RasterMask::AllValid,
-        band_meta: vec![BandMeta::default()],
-    };
+        RasterMask::AllValid,
+        vec![BandMeta::default()],
+    ).unwrap();
     let plan = RenderPlan::new(
         RenderStyle::MultiBand {
             bands_1based: vec![1],
@@ -430,12 +430,12 @@ async fn raw_f64_and_npy_f64_preserve_f64_precision_through_cog_reader_and_encod
         },
         RasterStorage::Heterogeneous(vec![BandBuffer::Scalar(RasterPlanes::F64(vals.clone()))]),
     ] {
-        let buf = RasterBuffer {
-            geobox: geobox.clone(),
+        let buf = RasterBuffer::try_new(
+            geobox.clone(),
             storage,
-            mask: RasterMask::AllValid,
-            band_meta: vec![BandMeta::default()],
-        };
+            RasterMask::AllValid,
+            vec![BandMeta::default()],
+        ).unwrap();
 
         let raw_out = encode_raster_buffer(&buf, &raw_plan).unwrap();
         assert_eq!(raw_out.bytes.len(), 4 * 8);

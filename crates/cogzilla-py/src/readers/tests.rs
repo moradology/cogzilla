@@ -497,7 +497,7 @@ fn readers_reopen_against_fresh_tiler_context_on_simulated_fork() {
             _ => panic!("expected ZarrReader"),
         }
         match stac.bind(py).borrow().as_super().snapshot_reader() {
-            Some(AnyReader::Stac { reader, .. }) => assert!(Arc::ptr_eq(&reader.ctx, &tiler_after)),
+            Some(AnyReader::Stac(reader)) => assert!(Arc::ptr_eq(&reader.ctx, &tiler_after)),
             _ => panic!("expected StacReader"),
         }
         match mosaic.bind(py).borrow().as_super().snapshot_reader() {

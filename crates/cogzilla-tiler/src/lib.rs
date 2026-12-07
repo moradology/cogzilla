@@ -333,7 +333,9 @@ pub use crate::cog_reader::CogReader;
 pub use crate::context::{BoundedValidatedCache, CatalogCaches};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use crate::work::cancellation;
-pub use crate::context::{TilerContext, WORKING_MEM_RESERVE_THRESHOLD, attach_lease_to_bytes};
+pub use crate::context::{
+    TilerCacheStats, TilerContext, WORKING_MEM_RESERVE_THRESHOLD, attach_lease_to_bytes,
+};
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use crate::work::run_batch_with_busy_fallback;
@@ -370,7 +372,7 @@ pub use crate::plan::{
     EncodedOutput, MAX_CONTOUR_LEVELS, PointOpts, PointResult, ReadOpts, RenderPath, RenderPlan,
     RenderStyle, TilerOutputFormat, VectorExtractMode,
 };
-pub use crate::reader::{DatasetReader, encode_raster_buffer, render_via_read};
+pub use crate::reader::{Dataset, DatasetReader, DatasetStore, encode_raster_buffer, render_via_read};
 #[cfg(feature = "stac")]
 pub use crate::stac::assets::{OpenStacAssetsOpts, ResolvedAssets, StacRasterAsset};
 #[cfg(feature = "stac")]

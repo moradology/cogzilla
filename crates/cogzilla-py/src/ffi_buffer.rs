@@ -147,7 +147,7 @@ pub fn raster_buffer_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResul
         .and_then(|v| v.checked_mul(w))
         .ok_or_else(|| PyValueError::new_err("raster dimensions overflow"))?;
 
-    match &buf.storage {
+    match buf.storage() {
         RasterStorage::ContiguousChw { data, .. } => {
             let info = plane_raw_info(data);
             if info.len_elems < expected {
@@ -216,7 +216,7 @@ pub fn raster_band_to_numpy(
     let w = buf.width();
     let pixels = buf.pixels();
 
-    match &buf.storage {
+    match buf.storage() {
         RasterStorage::ContiguousChw { data, .. } => {
             let info = plane_raw_info(data);
             let elem_off = band_idx
@@ -317,7 +317,7 @@ pub fn raster_mask_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResult<
     let h = buf.height();
     let w = buf.width();
     let pixels = buf.pixels();
-    match &buf.mask {
+    match buf.mask() {
         RasterMask::AlphaU8(alpha) => {
             if alpha.len() < pixels {
                 return Err(PyValueError::new_err("mask buffer smaller than H*W"));

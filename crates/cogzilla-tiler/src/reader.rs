@@ -42,9 +42,9 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
     /// Fallible version of [`Self::info`] that returns an explicit [`TilerError`] instead of
     /// fabricating fallback bounds or `crs: None` when CRS resolution fails or dataset bounds are
     /// unavailable.
-    fn try_info(&self) -> Result<DatasetInfo, TilerError> {
-        Ok(self.info())
-    }
+    ///
+    /// Required (no default) so a wrapper cannot silently drop a delegate's error reporting.
+    fn try_info(&self) -> Result<DatasetInfo, TilerError>;
 
     /// Read a typed `(C, H, W)` [`RasterBuffer`] aligned to `geobox`.
     fn read(
@@ -79,8 +79,118 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
     ) -> impl Future<Output = Result<DatasetStatistics, TilerError>> + MaybeSend;
 
     /// Shared transient working-memory budget backing this reader, if any.
+    ///
+    /// Required (no default) so a wrapper cannot silently drop its delegate's budget.
+    fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>>;
+}
+
+/// Store bound shared by every [`Dataset`] variant.
+#[cfg(feature = "zarr")]
+pub trait DatasetStore: crate::block_store::CogBlockStore + crate::zarr::ZarrByteStore {}
+#[cfg(feature = "zarr")]
+impl<T: crate::block_store::CogBlockStore + crate::zarr::ZarrByteStore> DatasetStore for T {}
+/// Store bound shared by every [`Dataset`] variant.
+#[cfg(not(feature = "zarr"))]
+pub trait DatasetStore: crate::block_store::CogBlockStore {}
+#[cfg(not(feature = "zarr"))]
+impl<T: crate::block_store::CogBlockStore> DatasetStore for T {}
+
+/// Concrete sum of every live reader, itself a [`DatasetReader`]. Cloning is an `Arc` bump.
+pub enum Dataset<S: DatasetStore> {
+    Cog(Arc<crate::CogReader<S>>),
+    MultiCog(Arc<crate::MultiCogReader<S>>),
+    #[cfg(feature = "zarr")]
+    Zarr(Arc<crate::ZarrReader<S>>),
+    #[cfg(feature = "stac")]
+    Stac(Arc<crate::StacReader<S>>),
+    #[cfg(feature = "mosaic")]
+    Mosaic(Arc<crate::MosaicReader<S, dyn crate::SceneCatalog>>),
+}
+
+impl<S: DatasetStore> Clone for Dataset<S> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Cog(r) => Self::Cog(Arc::clone(r)),
+            Self::MultiCog(r) => Self::MultiCog(Arc::clone(r)),
+            #[cfg(feature = "zarr")]
+            Self::Zarr(r) => Self::Zarr(Arc::clone(r)),
+            #[cfg(feature = "stac")]
+            Self::Stac(r) => Self::Stac(Arc::clone(r)),
+            #[cfg(feature = "mosaic")]
+            Self::Mosaic(r) => Self::Mosaic(Arc::clone(r)),
+        }
+    }
+}
+
+impl<S: DatasetStore> std::fmt::Debug for Dataset<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self {
+            Self::Cog(_) => "Cog",
+            Self::MultiCog(_) => "MultiCog",
+            #[cfg(feature = "zarr")]
+            Self::Zarr(_) => "Zarr",
+            #[cfg(feature = "stac")]
+            Self::Stac(_) => "Stac",
+            #[cfg(feature = "mosaic")]
+            Self::Mosaic(_) => "Mosaic",
+        };
+        f.debug_tuple("Dataset").field(&format_args!("{kind}")).finish()
+    }
+}
+
+macro_rules! dispatch_dataset {
+    ($this:expr, $r:ident => $body:expr) => {
+        match $this {
+            Dataset::Cog($r) => $body,
+            Dataset::MultiCog($r) => $body,
+            #[cfg(feature = "zarr")]
+            Dataset::Zarr($r) => $body,
+            #[cfg(feature = "stac")]
+            Dataset::Stac($r) => $body,
+            #[cfg(feature = "mosaic")]
+            Dataset::Mosaic($r) => $body,
+        }
+    };
+}
+
+impl<S: DatasetStore> Dataset<S> {
+    /// Band count without computing full [`DatasetInfo`] (bounds, zoom range, descriptions) on
+    /// hot render paths.
+    pub fn band_count(&self) -> u16 {
+        match self {
+            Self::Cog(r) => r.cog.index.full_res().samples_per_pixel,
+            other => other.info().band_count,
+        }
+    }
+}
+
+impl<S: DatasetStore> DatasetReader for Dataset<S> {
+    fn info(&self) -> DatasetInfo {
+        dispatch_dataset!(self, r => r.info())
+    }
+
+    fn try_info(&self) -> Result<DatasetInfo, TilerError> {
+        dispatch_dataset!(self, r => r.try_info())
+    }
+
     fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
-        None
+        dispatch_dataset!(self, r => r.working_mem())
+    }
+
+    async fn read(&self, geobox: &GeoBox, opts: &ReadOpts) -> Result<RasterBuffer, TilerError> {
+        dispatch_dataset!(self, r => r.read(geobox, opts).await)
+    }
+
+    async fn render(&self, geobox: &GeoBox, plan: &RenderPlan) -> Result<EncodedOutput, TilerError> {
+        dispatch_dataset!(self, r => r.render(geobox, plan).await)
+    }
+
+    async fn point(&self, lon: f64, lat: f64, opts: &PointOpts) -> Result<PointResult, TilerError> {
+        dispatch_dataset!(self, r => r.point(lon, lat, opts).await)
+    }
+
+    async fn statistics(&self, opts: &DatasetStatsOpts) -> Result<DatasetStatistics, TilerError> {
+        dispatch_dataset!(self, r => r.statistics(opts).await)
     }
 }
 

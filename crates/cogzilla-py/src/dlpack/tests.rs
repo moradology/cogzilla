@@ -18,15 +18,15 @@ fn make_u16_buf(val: u16) -> (Arc<RasterBuffer>, *const c_void) {
     .unwrap();
     let data = vec![val; 2 * 3 * 4];
     let expected_ptr = data.as_ptr().cast::<c_void>();
-    let buf = Arc::new(RasterBuffer {
+    let buf = Arc::new(RasterBuffer::try_new(
         geobox,
-        storage: RasterStorage::ContiguousChw {
+        RasterStorage::ContiguousChw {
             bands: 2,
             data: RasterPlanes::U16(data),
         },
-        mask: RasterMask::AllValid,
-        band_meta: vec![BandMeta::default(); 2],
-    });
+        RasterMask::AllValid,
+        vec![BandMeta::default(); 2],
+    ).unwrap());
     (buf, expected_ptr)
 }
 
@@ -118,7 +118,7 @@ fn dlpack_versioned_zero_copy_readonly_and_copy_preserves_dtype() {
     if let RasterStorage::ContiguousChw {
         data: RasterPlanes::U16(ref orig),
         ..
-    } = buf.storage
+    } = *buf.storage()
     {
         assert_eq!(orig[0], 10);
     } else {
@@ -149,7 +149,7 @@ fn dlpack_versioned_zero_copy_readonly_and_copy_preserves_dtype() {
     if let RasterStorage::ContiguousChw {
         data: RasterPlanes::U16(ref orig),
         ..
-    } = buf.storage
+    } = *buf.storage()
     {
         assert_eq!(orig[0], 10);
     } else {

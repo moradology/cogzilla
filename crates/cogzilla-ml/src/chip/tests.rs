@@ -234,7 +234,7 @@ async fn exported_channels_and_dataset_mask_round_trip() {
             }
         } else {
             assert!(ifd.mask_ifd.is_some());
-            assert!(matches!(buf.mask, RasterMask::AlphaU8(ref v) if v[0] != 0 && v[1] == 0));
+            assert!(matches!(buf.mask(), RasterMask::AlphaU8(v) if v[0] != 0 && v[1] == 0));
             assert_eq!(buf.band_to_f32(channels - 1).unwrap()[0], 7.0 + (channels - 1) as f32);
         }
     }

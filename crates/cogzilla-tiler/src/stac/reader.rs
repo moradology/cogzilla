@@ -220,6 +220,7 @@ pub struct StacReader<S: CogBlockStore, Z: ZarrByteStore = S> {
     pub assets: ResolvedAssets<Z>,
     pub slot_bands: Option<Vec<u16>>,
     pub rewritten_expr: Option<String>,
+    default_nodata: Option<f64>,
 }
 
 impl<S: CogBlockStore, Z: ZarrByteStore> std::fmt::Debug for StacReader<S, Z> {
@@ -229,6 +230,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> std::fmt::Debug for StacReader<S, Z> {
             .field("asset_names", &self.asset_names)
             .field("slot_bands", &self.slot_bands)
             .field("rewritten_expr", &self.rewritten_expr)
+            .field("default_nodata", &self.default_nodata)
             .finish_non_exhaustive()
     }
 }
@@ -244,7 +246,15 @@ impl<S: CogBlockStore, Z: ZarrByteStore> StacReader<S, Z> {
         slot_bands: Option<Vec<u16>>,
         rewritten_expr: Option<String>,
     ) -> Self {
-        Self { ctx, item, asset_names, assets, slot_bands, rewritten_expr }
+        Self { ctx, item, asset_names, assets, slot_bands, rewritten_expr, default_nodata: None }
+    }
+
+    /// Nodata applied to `read`/`render`/`point`/`statistics` calls whose options leave
+    /// `nodata_override` unset.
+    #[must_use]
+    pub fn with_default_nodata(mut self, default_nodata: Option<f64>) -> Self {
+        self.default_nodata = default_nodata;
+        self
     }
 
     /// Return the rewritten `b1..bN` expression, if an asset-named expression was supplied.
@@ -277,9 +287,13 @@ impl<S: CogBlockStore, Z: ZarrByteStore> StacReader<S, Z> {
         opts: &PointOpts,
     ) -> Result<Vec<PointResult>, TilerError> {
         let poly = self.assets.as_polymorphic();
+        let default_nodata = self.default_nodata;
         let futs = poly.into_iter().map(|asset| {
             let ctx = Arc::clone(&self.ctx);
-            let opts = opts.clone();
+            let mut opts = opts.clone();
+            if opts.nodata_override.is_none() {
+                opts.nodata_override = default_nodata;
+            }
             async move {
                 match asset {
                     StacRasterAsset::Cog(cog) => {
@@ -346,7 +360,7 @@ impl<S: CogBlockStore + ZarrByteStore> StacReader<S, S> {
     ) -> Result<Self, TilerError> {
         let (asset_names, assets, rewritten_expr) =
             open_stac_assets(&ctx, &item, requested_assets, opts).await?;
-        Ok(Self { ctx, item, asset_names, assets, slot_bands, rewritten_expr })
+        Ok(Self::from_opened(ctx, item, asset_names, assets, slot_bands, rewritten_expr))
     }
 }
 
@@ -377,6 +391,9 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
         let rewritten_expr = self.rewritten_expr.clone();
         let geobox = geobox.clone();
         let mut opts = opts.clone();
+        if opts.nodata_override.is_none() {
+            opts.nodata_override = self.default_nodata;
+        }
         async move {
             apply_rewritten_expr_selection(rewritten_expr.as_deref(), &mut opts.bands)?;
             if slot_bands.is_none()
@@ -403,7 +420,10 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
         let slot_bands = self.slot_bands.clone();
         let asset_names = self.asset_names.clone();
         let geobox = geobox.clone();
-        let plan = plan.clone();
+        let mut plan = plan.clone();
+        if plan.nodata_override.is_none() {
+            plan.nodata_override = self.default_nodata;
+        }
         async move {
             use crate::output::product::ValidatedProduct;
 
@@ -631,7 +651,10 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
         let poly = self.assets.as_polymorphic();
         let slot_bands = self.slot_bands.clone();
         let names = self.asset_names.clone();
-        let opts = opts.clone();
+        let mut opts = opts.clone();
+        if opts.nodata_override.is_none() {
+            opts.nodata_override = self.default_nodata;
+        }
         async move {
             let values =
                 sample_assets_point_values(&ctx, &poly, slot_bands.as_deref(), lon, lat, &opts).await?;
@@ -648,7 +671,10 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
         let poly = self.assets.as_polymorphic();
         let names = self.asset_names.clone();
         let slot_bands = self.slot_bands.clone();
-        let opts = opts.clone();
+        let mut opts = opts.clone();
+        if opts.nodata_override.is_none() {
+            opts.nodata_override = self.default_nodata;
+        }
         async move {
             let mut stats = DatasetStatistics::new();
             for (idx, asset) in poly.iter().enumerate() {

@@ -350,7 +350,7 @@ async fn mosaic_diff_nodata_propagation_and_union_where() {
 
     let buf = diff.read(&geobox, &ReadOpts::default()).await.unwrap();
     let plane = buf.band_to_f32(0).unwrap();
-    let alpha = buf.mask.to_alpha_vec(buf.pixels());
+    let alpha = buf.mask().to_alpha_vec(buf.pixels());
     for y in 0..8 {
         for x in 0..8 {
             let idx = y * 8 + x;
@@ -401,7 +401,7 @@ async fn mosaic_diff_nodata_propagation_and_union_where() {
 
     let ubuf = union_diff.read(&geobox, &ReadOpts::default()).await.unwrap();
     let uplane = ubuf.band_to_f32(0).unwrap();
-    let ualpha = ubuf.mask.to_alpha_vec(ubuf.pixels());
+    let ualpha = ubuf.mask().to_alpha_vec(ubuf.pixels());
     for y in 0..8 {
         for x in 0..8 {
             let idx = y * 8 + x;
@@ -487,7 +487,7 @@ async fn mosaic_diff_error_handling_invalid_expr_windows_and_empty_catalog() {
 
     let geobox = GeoBox::from_bbox(BOUNDS, CrsModel::Geographic, 8, 8).unwrap();
     if let Ok(buf) = empty_diff.read(&geobox, &ReadOpts::default()).await {
-        let alpha = buf.mask.to_alpha_vec(buf.pixels());
+        let alpha = buf.mask().to_alpha_vec(buf.pixels());
         assert!(
             alpha.iter().all(|&a| a == 0),
             "empty catalog read must be fully masked when Ok"
@@ -744,7 +744,7 @@ async fn stac_multi_epoch_nodata_propagation_and_union_where() {
 
     let buf = diff.read(&geobox, &ReadOpts::default()).await.unwrap();
     let plane = buf.band_to_f32(0).unwrap();
-    let alpha = buf.mask.to_alpha_vec(buf.pixels());
+    let alpha = buf.mask().to_alpha_vec(buf.pixels());
     for y in 0..8 {
         for x in 0..8 {
             let idx = y * 8 + x;
@@ -798,7 +798,7 @@ async fn stac_multi_epoch_nodata_propagation_and_union_where() {
 
     let ubuf = union_reader.read(&geobox, &ReadOpts::default()).await.unwrap();
     let uplane = ubuf.band_to_f32(0).unwrap();
-    let ualpha = ubuf.mask.to_alpha_vec(ubuf.pixels());
+    let ualpha = ubuf.mask().to_alpha_vec(ubuf.pixels());
     for y in 0..8 {
         for x in 0..8 {
             let idx = y * 8 + x;

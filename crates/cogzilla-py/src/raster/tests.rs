@@ -4,14 +4,14 @@ use super::*;
 
 fn sample_u8_raster() -> PyRasterArray {
     let gbox = GeoBox::from_bbox([0.0, 0.0, 16.0, 16.0], CrsModel::Geographic, 16, 16).unwrap();
-    PyRasterArray::from_buffer(RasterBuffer {
-        geobox: gbox,
-        storage: RasterStorage::ContiguousChw {
+    PyRasterArray::from_buffer(RasterBuffer::try_new(
+        gbox,
+        RasterStorage::ContiguousChw {
             bands: 2,
             data: RasterPlanes::U8(vec![42u8; 2 * 16 * 16]),
         },
-        mask: RasterMask::AllValid,
-        band_meta: vec![
+        RasterMask::AllValid,
+        vec![
             BandMeta {
                 name: "red".to_string(),
                 nodata: Some(0.0),
@@ -19,7 +19,7 @@ fn sample_u8_raster() -> PyRasterArray {
             },
             BandMeta::default(),
         ],
-    })
+    ).unwrap())
 }
 
 #[test]
@@ -73,15 +73,15 @@ fn raster_array_crs_matches_geobox_crs_for_utm() {
     let gbox =
         GeoBox::from_bbox_epsg([500_000.0, 4_500_000.0, 500_160.0, 4_500_160.0], 32615, 16, 16)
             .expect("utm geobox");
-    let arr = PyRasterArray::from_buffer(RasterBuffer {
-        geobox: gbox,
-        storage: RasterStorage::ContiguousChw {
+    let arr = PyRasterArray::from_buffer(RasterBuffer::try_new(
+        gbox,
+        RasterStorage::ContiguousChw {
             bands: 1,
             data: RasterPlanes::U8(vec![1u8; 16 * 16]),
         },
-        mask: RasterMask::AllValid,
-        band_meta: vec![BandMeta::default()],
-    });
+        RasterMask::AllValid,
+        vec![BandMeta::default()],
+    ).unwrap());
     assert_eq!(arr.crs(), "EPSG:32615");
     assert_eq!(arr.crs(), arr.geobox().crs_string());
 }

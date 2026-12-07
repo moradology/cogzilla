@@ -669,10 +669,10 @@ impl Default for BandMeta {
 /// Contiguous typed `(C, H, W)` raster cube aligned to a [`GeoBox`].
 #[derive(Debug)]
 pub struct RasterBuffer {
-    pub geobox: GeoBox,
-    pub storage: RasterStorage,
-    pub mask: RasterMask,
-    pub band_meta: Vec<BandMeta>,
+    pub(crate) geobox: GeoBox,
+    pub(crate) storage: RasterStorage,
+    pub(crate) mask: RasterMask,
+    pub(crate) band_meta: Vec<BandMeta>,
 }
 
 impl RasterBuffer {
@@ -759,6 +759,35 @@ impl RasterBuffer {
             )));
         }
         Ok(())
+    }
+
+    /// Grid this buffer is aligned to.
+    pub fn geobox(&self) -> &GeoBox {
+        &self.geobox
+    }
+
+    pub fn storage(&self) -> &RasterStorage {
+        &self.storage
+    }
+
+    pub fn mask(&self) -> &RasterMask {
+        &self.mask
+    }
+
+    /// Per-band metadata (empty when unknown).
+    pub fn band_meta(&self) -> &[BandMeta] {
+        &self.band_meta
+    }
+
+    /// Mutable per-band metadata; the slice cannot change length so the band-count invariant holds.
+    pub fn band_meta_mut(&mut self) -> &mut [BandMeta] {
+        &mut self.band_meta
+    }
+
+    /// Consume the buffer into `(geobox, storage, mask, band_meta)` for zero-copy handoff
+    /// (FFI, NumPy, DLPack). Re-validate via [`RasterBuffer::try_new`] when reassembling.
+    pub fn into_parts(self) -> (GeoBox, RasterStorage, RasterMask, Vec<BandMeta>) {
+        (self.geobox, self.storage, self.mask, self.band_meta)
     }
 
     pub fn width(&self) -> usize {

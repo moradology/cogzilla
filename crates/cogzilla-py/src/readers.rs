@@ -1,17 +1,16 @@
 //! Unified GIL-free dataset readers (`DatasetReader`, `CogReader`, `ZarrReader`, `StacReader`,
 //! `Catalog`, `MosaicReader`) and top-level `open_*` / `read_batch` functions (zero `unsafe`).
 
-use std::future::Future;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_tiler::{
     ByteStore, CatalogError, CatalogQuery, CogReader, ColormapName, DEFAULT_WEBP_QUALITY,
-    DatasetInfo, DatasetReader, DatasetStatistics, DatasetStatsOpts, EncodedOutput, GeoBox,
-    GeoparquetCatalog, GeoparquetOptions, MaybeSend, MosaicJsonCatalog, MosaicQuery, MosaicReader,
-    OrthoOptions, OutputFormat, PointOpts, PointResult, RasterBuffer, ReadOpts, RenderOptions,
+    Dataset, DatasetInfo, DatasetReader, DatasetStatsOpts, GeoBox,
+    GeoparquetCatalog, GeoparquetOptions, MosaicJsonCatalog, MosaicQuery, MosaicReader,
+    OrthoOptions, OutputFormat, PointOpts, ReadOpts, RenderOptions,
     RenderPlan, ResampleMode, SceneCatalog, Selection, StacItem, StacReader, StatsOptions,
-    TilerContext, TilerError, TilerOutputFormat, WorkingMemoryBudget, ZarrOpenOpts, ZarrReader,
+    TilerContext, TilerError, TilerOutputFormat, ZarrOpenOpts, ZarrReader,
     is_geoparquet_catalog_uri, load_catalog_json_str, lookup_tms, stac_item_from_json,
     wgs84_bbox_to_3857,
 };
@@ -234,111 +233,8 @@ async fn read_pairs_async(
 // AnyReader + shared DatasetReader base class
 // ---------------------------------------------------------------------------
 
-/// Concrete sum type unifying all four Python dataset readers under [`DatasetReader`].
-#[derive(Clone)]
-pub enum AnyReader {
-    Cog(Arc<CogReader<PyByteStore>>),
-    Zarr(Arc<ZarrReader<PyByteStore>>),
-    Stac {
-        reader: Arc<StacReader<PyByteStore>>,
-        default_nodata: Option<f64>,
-    },
-    Mosaic(Arc<MosaicReader<PyByteStore, dyn SceneCatalog>>),
-}
-
-impl AnyReader {
-    /// Fast band count lookup without computing full `DatasetInfo` (bounds, zoom range,
-    /// band descriptions) on every `render_tile` / `render_geobox` call (#955).
-    fn band_count(&self) -> u16 {
-        match self {
-            Self::Cog(r) => r.cog.index.full_res().samples_per_pixel,
-            Self::Zarr(r) => r.info().band_count,
-            Self::Stac { reader, .. } => reader.info().band_count,
-            Self::Mosaic(r) => r.info().band_count,
-        }
-    }
-}
-
-macro_rules! dispatch_any_reader {
-    ($this:expr, $r:ident => $body:expr) => {
-        match $this {
-            Self::Cog($r) => $body,
-            Self::Zarr($r) => $body,
-            Self::Stac { reader: $r, .. } => $body,
-            Self::Mosaic($r) => $body,
-        }
-    };
-    (with_nodata $this:expr, $opts:ident, $r:ident => $body:expr) => {
-        match $this {
-            Self::Cog($r) => $body,
-            Self::Zarr($r) => $body,
-            Self::Stac {
-                reader: $r,
-                default_nodata,
-            } => {
-                if $opts.nodata_override.is_none() {
-                    $opts.nodata_override = default_nodata;
-                }
-                $body
-            }
-            Self::Mosaic($r) => $body,
-        }
-    };
-}
-
-impl DatasetReader for AnyReader {
-    fn info(&self) -> DatasetInfo {
-        dispatch_any_reader!(self, r => r.info())
-    }
-
-    fn try_info(&self) -> Result<DatasetInfo, TilerError> {
-        dispatch_any_reader!(self, r => r.try_info())
-    }
-
-    fn working_mem(&self) -> Option<&Arc<WorkingMemoryBudget>> {
-        dispatch_any_reader!(self, r => r.working_mem())
-    }
-
-    fn read(
-        &self,
-        geobox: &GeoBox,
-        opts: &ReadOpts,
-    ) -> impl Future<Output = Result<RasterBuffer, TilerError>> + MaybeSend {
-        let (this, gbox, mut opts) = (self.clone(), geobox.clone(), opts.clone());
-        async move { dispatch_any_reader!(with_nodata this, opts, r => r.read(&gbox, &opts).await) }
-    }
-
-    fn render(
-        &self,
-        geobox: &GeoBox,
-        plan: &RenderPlan,
-    ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
-        let (this, gbox, mut plan) = (self.clone(), geobox.clone(), plan.clone());
-        async move {
-            dispatch_any_reader!(with_nodata this, plan, r => r.render(&gbox, &plan).await)
-        }
-    }
-
-    fn point(
-        &self,
-        lon: f64,
-        lat: f64,
-        opts: &PointOpts,
-    ) -> impl Future<Output = Result<PointResult, TilerError>> + MaybeSend {
-        let (this, mut opts) = (self.clone(), opts.clone());
-        async move {
-            dispatch_any_reader!(with_nodata this, opts, r => r.point(lon, lat, &opts).await)
-        }
-    }
-
-    fn statistics(
-        &self,
-        opts: &DatasetStatsOpts,
-    ) -> impl Future<Output = Result<DatasetStatistics, TilerError>> + MaybeSend {
-        let (this, mut opts) = (self.clone(), opts.clone());
-        async move { dispatch_any_reader!(with_nodata this, opts, r => r.statistics(&opts).await) }
-    }
-}
+/// Python's dataset reader sum type (the shared [`Dataset`] over [`PyByteStore`]).
+pub type AnyReader = Dataset<PyByteStore>;
 
 enum ReopenError {
     Tiler(TilerError),
@@ -458,10 +354,7 @@ async fn open_reader_from_source(
             )
             .await
             .map_err(ReopenError::Tiler)?;
-            Ok(AnyReader::Stac {
-                reader: Arc::new(reader),
-                default_nodata: *nodata,
-            })
+            Ok(AnyReader::Stac(Arc::new(reader.with_default_nodata(*nodata))))
         }
         ReaderSource::StacItem {
             item,
@@ -479,10 +372,7 @@ async fn open_reader_from_source(
             )
             .await
             .map_err(ReopenError::Tiler)?;
-            Ok(AnyReader::Stac {
-                reader: Arc::new(reader),
-                default_nodata: *nodata,
-            })
+            Ok(AnyReader::Stac(Arc::new(reader.with_default_nodata(*nodata))))
         }
         ReaderSource::Mosaic { catalog, query } => {
             let tiler = ctx.tiler().map_err(ReopenError::Context)?;
@@ -927,7 +817,7 @@ pub struct PyStacReader;
 #[pymethods]
 impl PyStacReader {
     fn __repr__(slf: PyRef<'_, Self>) -> String {
-        if let Some(AnyReader::Stac { reader, .. }) = slf.as_super().snapshot_reader() {
+        if let Some(AnyReader::Stac(reader)) = slf.as_super().snapshot_reader() {
             format!("StacReader(assets={:?})", reader.asset_names)
         } else {
             "StacReader()".to_string()

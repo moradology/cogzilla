@@ -188,7 +188,7 @@ fn prepare_dl_tensor(buf: Arc<RasterBuffer>, force_copy: bool) -> Result<Prepare
         .and_then(|v| v.checked_mul(w))
         .ok_or_else(|| "raster dimensions overflow".to_string())?;
 
-    let (data_ptr, dtype, owner) = match &buf.storage {
+    let (data_ptr, dtype, owner) = match buf.storage() {
         RasterStorage::ContiguousChw { data, .. } => {
             let len = data.len();
             if len < expected {
@@ -352,7 +352,7 @@ pub fn raster_buffer_to_dlpack(
     }
 
     let use_versioned = matches!(max_version, Some((major, _)) if major >= 1);
-    let can_borrow = use_versioned && matches!(buf.storage, RasterStorage::ContiguousChw { .. });
+    let can_borrow = use_versioned && matches!(buf.storage(), RasterStorage::ContiguousChw { .. });
     let force_copy = match copy {
         Some(false) if !can_borrow => {
             return Err(PyBufferError::new_err(

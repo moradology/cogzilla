@@ -32,7 +32,7 @@ impl PyRasterArray {
     }
 
     fn dtype_name(&self) -> &'static str {
-        match &self.buf.storage {
+        match self.buf.storage() {
             RasterStorage::ContiguousChw { data, .. } => data.sample_type().numpy_name(),
             RasterStorage::Heterogeneous(_) => "float32",
         }
@@ -79,15 +79,15 @@ impl PyRasterArray {
                 )));
             }
             let bands = dims[0];
-            Ok(PyRasterArray::from_buffer(RasterBuffer {
-                geobox: gbox,
-                storage: RasterStorage::ContiguousChw {
+            Ok(PyRasterArray::from_buffer(RasterBuffer::try_new(
+                gbox,
+                RasterStorage::ContiguousChw {
                     bands,
                     data: to_planes(&arr),
                 },
-                mask: RasterMask::AllValid,
-                band_meta: vec![BandMeta::default(); bands],
-            }))
+                RasterMask::AllValid,
+                vec![BandMeta::default(); bands],
+            ).map_err(|e| PyValueError::new_err(e.to_string()))?))
         }
 
         let gbox = geobox.inner.clone();
@@ -166,17 +166,17 @@ impl PyRasterArray {
 
     #[getter]
     fn geobox(&self) -> PyGeoBox {
-        PyGeoBox::from_geobox(self.buf.geobox.clone())
+        PyGeoBox::from_geobox(self.buf.geobox().clone())
     }
 
     #[getter]
     fn crs(&self) -> String {
-        format_geobox_crs(&self.buf.geobox)
+        format_geobox_crs(self.buf.geobox())
     }
 
     #[getter]
     fn transform(&self) -> (f64, f64, f64, f64, f64, f64) {
-        let t = self.buf.geobox.affine;
+        let t = self.buf.geobox().affine;
         (t.a, t.b, t.c, t.d, t.e, t.f)
     }
 
@@ -192,11 +192,11 @@ impl PyRasterArray {
 
     #[getter]
     fn band_names(&self) -> Vec<String> {
-        if self.buf.band_meta.is_empty() {
+        if self.buf.band_meta().is_empty() {
             (1..=self.buf.bands()).map(|i| format!("b{i}")).collect()
         } else {
             self.buf
-                .band_meta
+                .band_meta()
                 .iter()
                 .enumerate()
                 .map(|(i, m)| {
@@ -212,7 +212,7 @@ impl PyRasterArray {
 
     #[getter]
     fn nodata(&self) -> Option<f64> {
-        self.buf.band_meta.first().and_then(|m| m.nodata)
+        self.buf.band_meta().first().and_then(|m| m.nodata)
     }
 
     /// Encode this raster cube as a Cloud Optimized GeoTIFF (`bytes`) without holding the GIL.
@@ -270,7 +270,7 @@ impl PyRasterArray {
             },
             TilerOutputFormat::GeoTiff(opts),
         );
-        plan.return_mask = !buf.mask.is_all_valid();
+        plan.return_mask = !buf.mask().is_all_valid();
         let encoded = py
             .detach(move || encode_raster_buffer(&buf, &plan))
             .map_err(tiler_err)?;
@@ -329,7 +329,7 @@ impl PyRasterArray {
         let xr = py.import("xarray")?;
         let np = py.import("numpy")?;
         let data = self.data(py)?;
-        let t = self.buf.geobox.affine;
+        let t = self.buf.geobox().affine;
         let w = self.buf.width();
         let h = self.buf.height();
 

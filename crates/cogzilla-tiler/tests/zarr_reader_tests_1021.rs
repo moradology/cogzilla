@@ -126,7 +126,7 @@ async fn zarr_v2_open_info_windowed_read_and_band_selection() {
         .await
         .expect("full read");
     assert_eq!((full_buf.width(), full_buf.height(), full_buf.bands()), (4, 4, 1));
-    assert!(matches!(full_buf.mask, RasterMask::AllValid));
+    assert!(matches!(full_buf.mask(), RasterMask::AllValid));
     let full_vals = full_buf.band_f32_slice(0).expect("f32 band");
     for (got, expected) in full_vals.iter().zip(values.iter()) {
         assert!((got - expected).abs() < 1e-4, "got {got}, expected {expected}");
@@ -582,7 +582,7 @@ async fn zarr_error_handling_missing_store_invalid_variable_group_and_oob_read()
         .read(&oob_box, &ReadOpts::default())
         .await
         .expect("oob read should succeed with empty mask");
-    match &oob_buf.mask {
+    match oob_buf.mask() {
         RasterMask::AlphaU8(alpha) => {
             assert_eq!(alpha.len(), 16);
             assert!(
