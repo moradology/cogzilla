@@ -91,6 +91,11 @@ impl std::fmt::Debug for ZarrRemoteChunkCache {
 }
 
 impl ZarrRemoteChunkCache {
+    /// Effective byte budget of the raw compressed-chunk cache.
+    pub fn max_bytes(&self) -> u64 {
+        self.inner.max_bytes()
+    }
+
     pub fn new(max_bytes: u64) -> Self {
         Self::with_size_cache_capacity(max_bytes, MAX_ZARR_SIZE_CACHE_ENTRIES as u64)
     }

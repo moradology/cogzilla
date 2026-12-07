@@ -874,6 +874,9 @@ impl<V> SingleflightLruCache<V> {
 
     /// Like [`Self::get_or_try_fetch_opt`], but a cached value that `is_fresh` rejects is handed to
     /// `refresh`, which may return it again (e.g. after the origin answered `304 Not Modified`).
+    ///
+    /// When `max_bytes() == 0`, bypasses the per-key singleflight lock so concurrent callers do not
+    /// serialize behind an uncacheable fetch.
     pub async fn get_or_try_refresh<E, F, Fut>(
         &self,
         key: &str,
@@ -886,6 +889,9 @@ impl<V> SingleflightLruCache<V> {
         F: FnOnce(Option<V>) -> Fut,
         Fut: Future<Output = Result<Option<V>, E>>,
     {
+        if self.budget.max_bytes() == 0 {
+            return refresh(None).await;
+        }
         if let Some(hit) = self.get(key).filter(&is_fresh) {
             return Ok(Some(hit));
         }

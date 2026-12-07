@@ -96,6 +96,16 @@ impl ZarrCaches {
         )
     }
 
+    /// Construct `ZarrCaches` from one total byte budget, split 1/9 shard index and 8/9 chunks
+    /// (half raw, half decoded). 144 MiB reproduces the
+    /// [`Self::new`] split of 16 + 64 + 64 MiB; `0` disables every Zarr byte cache.
+    pub fn with_total_budget(total_bytes: u64) -> Self {
+        let shard_index_bytes = total_bytes / 9;
+        let chunk_bytes = total_bytes - shard_index_bytes;
+        let decoded_chunk_bytes = chunk_bytes / 2;
+        Self::with_split_budgets(chunk_bytes - decoded_chunk_bytes, decoded_chunk_bytes, shard_index_bytes)
+    }
+
     pub fn with_budgets(remote_chunk_bytes: u64, shard_index_bytes: u64) -> Self {
         // Carve the decoded-chunk budget out of `remote_chunk_bytes` so total default Zarr chunk
         // cache memory remains bounded by `remote_chunk_bytes` instead of doubling.

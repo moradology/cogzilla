@@ -345,3 +345,26 @@ fn post_parse_colormap_precedence_and_algorithm_radius_range_check() {
         );
     }
 }
+
+#[test]
+fn statistics_and_tile_algorithm_params_agree() {
+    use cogzilla_tiler::pgstac_ops::BandAlgorithm;
+    use serde_json::json;
+
+    for (params, altitude, z) in [
+        (json!({"angle_altitude": "21", "z_factor": 3}), 21.0, 3.0),
+        (json!({"altitude": 35, "angle_altitude": 21, "zfactor": 4}), 35.0, 4.0),
+    ] {
+        let name = "multidirectional_hillshade";
+        let pq = parse_query(Some(&format!("algorithm_params={params}&algorithm={name}")));
+        assert!(pq.algorithm_error.is_none());
+        assert_eq!((pq.altitude, pq.z_factor), (Some(altitude), z));
+        let stats = BandAlgorithm::from_checked_params(
+            cogzilla_tiler::algorithms::lookup_algorithm(name).unwrap(), params.as_object().unwrap(),
+        ).unwrap().unwrap();
+        assert!(matches!(stats, BandAlgorithm::MultidirectionalHillshade { altitude: a, z: v, .. }
+            if a == f64::from(altitude) && v == f64::from(z)));
+    }
+    let pq = parse_query(Some(r#"algorithm=lee&algorithm_params={"enl":"6"}"#));
+    assert_eq!(pq.speckle_looks, 6.0);
+}

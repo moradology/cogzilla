@@ -98,6 +98,17 @@ fn lax(kind: ParamKind, v: &Value) -> Result<Option<f64>, (String, &'static str)
     Ok(Some(number))
 }
 
+fn field<'a>(params: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a Value> {
+    let aliases: &[&str] = match key {
+        "altitude" => &["angle_altitude", "angle"],
+        "angle_altitude" => &["altitude", "angle"],
+        "z_exaggeration" => &["z_factor", "zfactor"],
+        "looks" => &["enl"],
+        _ => &[],
+    };
+    params.get(key).or_else(|| aliases.iter().find_map(|alias| params.get(*alias)))
+}
+
 /// What TiTiler's algorithm `name` (case-insensitive, aliases accepted) says of `params`, a JSON
 /// object: `Ok` when its model takes them, else pydantic's message for every field it refuses.
 pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), String> {
@@ -105,10 +116,9 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
     let Some(title) = def.pydantic_name else { return Ok(()) };
     let mut errors = Vec::new();
     for ParamDef { name: key, kind, min: lo, max: hi, .. } in def.params {
-        let v = params.get(*key).or_else(|| match *key {
+        let v = field(params, key).or_else(|| match *key {
             "q" => params.get("Q"),
             "minimum" => params.get("min"),
-            "altitude" => params.get("angle_altitude"),
             _ => None,
         });
         let Some(v) = v else { continue };
@@ -216,6 +226,9 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
                 Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && !n.is_finite() => {
                     Some(("Input should be a finite number".into(), "finite_number"))
                 }
+                Ok(Some(n)) if def.id == crate::algorithms::AlgorithmId::Contours && *key == "increment" && n <= 0.0 => {
+                    Some(("Input should be greater than 0".into(), "greater_than"))
+                }
                 Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && n < *lo => {
                     Some((format!("Input should be greater than or equal to {}", bound(*lo)), "greater_than_equal"))
                 }
@@ -252,7 +265,18 @@ pub fn check(name: &str, params: &serde_json::Map<String, Value>) -> Result<(), 
 /// A parameter's number as pydantic's lax mode reads it (`"45"`, `true`), for the values the
 /// renderer takes; `None` where [`check`] refuses it or the key is not there.
 pub fn number(params: &serde_json::Map<String, Value>, key: &str) -> Option<f64> {
-    lax(ParamKind::Float, params.get(key)?).ok().flatten()
+    lax(ParamKind::Float, field(params, key)?).ok().flatten()
+}
+
+/// Integral kernel parameter within its inclusive bounds.
+pub fn int_in(params: &serde_json::Map<String, Value>, key: &str, lo: u8, hi: u8) -> Option<u8> {
+    number(params, key)
+        .filter(|x| x.fract() == 0.0 && (f64::from(lo)..=f64::from(hi)).contains(x))
+        .map(|x| x as u8)
+}
+
+pub fn radius_m(params: &serde_json::Map<String, Value>) -> Option<f32> {
+    number(params, "radius_m").filter(|x| (1.0..=100_000.0).contains(x)).map(|x| x as f32)
 }
 
 pub fn boolean(params: &serde_json::Map<String, Value>, key: &str) -> Option<bool> {

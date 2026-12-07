@@ -1,5 +1,6 @@
 //! Core WebMercator mosaic tile rendering pipeline for pgSTAC routes.
 
+use crate::mosaic::fold::selection_sample_type;
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Selected, Selection};
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
@@ -338,11 +339,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
                     .await?;
                 let selected = fold.finish();
                 let inferred_kind = opened_rule.resolve().unwrap_or(full.sample_type);
-                let kind = p.output_dtype.unwrap_or(match method {
-                    Selection::Count => SampleType::Uint8,
-                    s if s.is_dispersion() => SampleType::Float64,
-                    _ => inferred_kind,
-                });
+                let kind = p.output_dtype.or_else(|| selection_sample_type(method)).unwrap_or(inferred_kind);
                 let whole = !matches!(kind, SampleType::Float16 | SampleType::Float32 | SampleType::Float64);
                 let values: Vec<f64> = match selected {
                     Some(selected) => selected.values,
@@ -380,12 +377,7 @@ pub async fn render_web_mercator_mosaic_tile<S: crate::block_store::CogBlockStor
             let selected = fold.try_gpu_composite(tiler, dim as u32, dim as u32).or_else(|| fold.finish());
             if array {
                 let inferred_kind = opened_rule.resolve().unwrap_or(full.sample_type);
-                let kind = p.output_dtype.unwrap_or(match method {
-                    Selection::Count => SampleType::Uint8,
-                    s if s.is_dispersion() => SampleType::Float64,
-                    _ if p.unscale => SampleType::Float32,
-                    _ => inferred_kind,
-                });
+                let kind = p.output_dtype.or_else(|| selection_sample_type(method)).unwrap_or(if p.unscale { SampleType::Float32 } else { inferred_kind });
                 let whole = !matches!(kind, SampleType::Float16 | SampleType::Float32 | SampleType::Float64);
                 let values: Vec<f32> = match selected {
                     Some(selected) => selected.values.iter().map(|v| if whole { v.round() } else { *v }).collect(),
