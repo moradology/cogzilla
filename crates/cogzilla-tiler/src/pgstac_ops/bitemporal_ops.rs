@@ -18,6 +18,7 @@ use crate::mosaic::bitemporal::{
     PointWindowAcc, TemporalComposite, TemporalRasterSpec, TemporalRasterWindow, WindowByteLimits,
     composite_temporal_raster_core, eval_temporal_window_point,
 };
+use crate::mosaic::fold::SceneErrorTracker;
 use crate::ortho::OrthoOptions;
 use crate::point_batch::{CogPointSampleOptions, sample_cog_points_at_ifd_with_ortho};
 use crate::stac::EpochFootprintMode;
@@ -146,6 +147,7 @@ pub async fn composite_windows_point<S: CogBlockStore>(
 
     let probe = crate::work::current_cancel_probe();
     for (w_idx, win) in windows.iter().enumerate() {
+        let mut tracker = SceneErrorTracker::default();
         let mut acc = PointWindowAcc::new(win.selection, quality_expr);
         'scene: for (item_label, hrefs) in win.scenes.iter().take(max_scenes_per_tile) {
             probe.check()?;
@@ -158,12 +160,14 @@ pub async fn composite_windows_point<S: CogBlockStore>(
             for (spec, href) in assets.iter().zip(hrefs) {
                 let cog = match tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata)) {
                     Ok(c) => c,
-                    Err(err) if err.is_fatal() => return Err(err),
-                    Err(_) => continue 'scene,
+                    Err(err) => {
+                        tracker.record_open_error(std::slice::from_ref(href), err, true, false)?;
+                        continue 'scene;
+                    }
                 };
                 integer &= cog.index.full_res().sample_type.storable_range().is_some();
                 absent = crate::mosaic::fold::scene_absent_f64(nodata, &cog);
-                let sampled = match sample_cog_points_at_ifd_with_ortho(
+                let sampled = sample_cog_points_at_ifd_with_ortho(
                     tiler,
                     &cog,
                     &[(norm_lon, lat)],
@@ -177,11 +181,14 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                         ortho: &ortho,
                     },
                 )
-                .await
-                {
+                .await;
+                let sampled = match sampled {
                     Ok(s) if s.blocks_fetched > 0 => s,
-                    Ok(_) | Err(TilerError::NotFound(_)) => continue 'scene,
-                    Err(e) => return Err(e),
+                    Ok(_) => continue 'scene,
+                    Err(e) => {
+                        tracker.record_render_error(e, std::slice::from_ref(href), false)?;
+                        continue 'scene;
+                    }
                 };
                 let bands: Vec<f64> = sampled
                     .values_as_json_rows()
@@ -195,10 +202,12 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                 aplan.pixel(&bands, &mut scene_vals);
             }
             probe.check()?;
+            tracker.rendered_any = true;
             if acc.push(&scene_vals, integer, absent)?.record(&mut used_assets, w_idx, item_label) {
                 break;
             }
         }
+        tracker.check_temporal_window()?;
         per_win_vals.push(acc.finish());
     }
 

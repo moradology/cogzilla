@@ -729,3 +729,58 @@ async fn composite_windows_point_evaluates_epochs_modes_and_errors() {
     .expect_err("empty quality_high window without quality_expr must fail upfront in raster");
     assert!(matches!(err_q_ras, TilerError::BadRequest(_)));
 }
+
+#[tokio::test]
+async fn temporal_point_requires_a_complete_multi_asset_scene() {
+    let store = MemoryByteStore::new();
+    let uri = "mem://point_complete.tif";
+    let missing = "mem://point_missing.tif";
+    store.insert(uri, make_cog(1, 8, 8, [10.0, 20.0, 12.0, 22.0], 4326,
+        SampleType::Float32, None, |_, _, _| 8.0));
+    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+    let assets = [
+        AssetSpec { name: "a".into(), indexes: Some(vec![1]), expression: None },
+        AssetSpec { name: "b".into(), indexes: None, expression: Some("b1 * 2".into()) },
+    ];
+    let names = ["a".to_owned(), "b".to_owned()];
+    let mut window = TemporalWindowScenes {
+        selection: Selection::First,
+        scenes: vec![("partial".into(), vec![uri.into(), missing.into()])],
+    };
+    let sample = async |win: &TemporalWindowScenes| {
+        composite_windows_point(&tiler, std::slice::from_ref(win), &assets, &names, false,
+            "t1_b2 - t1_b1", None, None, false, 11.0, 21.0, EpochFootprintMode::Union, 10).await
+    };
+    let err = sample(&window).await.unwrap_err();
+    assert!(matches!(err, TilerError::Upstream(message) if message.contains(missing)));
+    window.scenes.push(("complete".into(), vec![uri.into(), uri.into()]));
+    let (values, _, _, used) = sample(&window).await.unwrap();
+    assert_eq!(values[0].as_f64(), Some(8.0));
+    assert_eq!(used, ["t1:complete"]);
+}
+
+#[tokio::test]
+async fn temporal_point_propagates_sampling_error_after_open() {
+    let store = MemoryByteStore::new();
+    let good = "mem://point_good.tif";
+    let bad = "mem://point_bad.tif";
+    let cog = make_cog(1, 8, 8, [10.0, 20.0, 12.0, 22.0], 4326, SampleType::Float32, None, |_, _, _| 4.0);
+    store.insert(good, cog.clone());
+    store.insert(bad, cog);
+    let tiler = TilerContext::new(store.clone(), 4 * 1024 * 1024);
+    tiler.open_cog(bad).await.unwrap();
+    store.insert(bad, Vec::<u8>::new());
+    let assets = [AssetSpec { name: "a".into(), indexes: Some(vec![1]), expression: None }];
+    let names = ["a".to_owned()];
+    let window = TemporalWindowScenes {
+        selection: Selection::Mean,
+        scenes: vec![("good".into(), vec![good.into()]), ("bad".into(), vec![bad.into()])],
+    };
+    let err = composite_windows_point(
+        &tiler, &[window], &assets, &names, false, "t1_b1", None, None, false,
+        11.0, 21.0, EpochFootprintMode::Union, 10,
+    )
+    .await
+    .expect_err("sampling error on second scene must propagate instead of returning partial mean");
+    assert!(matches!(err, TilerError::Io(_) | TilerError::Upstream(_)), "unexpected err: {err}");
+}

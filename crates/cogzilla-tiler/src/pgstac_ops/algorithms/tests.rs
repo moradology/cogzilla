@@ -68,12 +68,13 @@ fn from_checked_params_matches_canonical_params_and_pansharpen_sigma() {
     );
     assert_eq!(
         parse("shadows", json!({"angle_altitude": "35.5"})),
-        BandAlgorithm::Shadows {
-            azimuth: DEFAULT_AZIMUTH_DEG,
-            altitude: 35.5,
-            radius: usize::from(DEFAULT_HORIZON_RADIUS),
-            z: DEFAULT_Z_FACTOR,
-            penumbra_deg: DEFAULT_PENUMBRA_DEG,
-        }
+        BandAlgorithm::Shadows { azimuth: 315.0, altitude: 35.5, radius: 32, z: 1.0, penumbra_deg: 0.53 }
     );
+    assert_eq!(parse("lee", json!({"enl": "6"})), parse("lee", json!({"looks": 6})));
+    for increment in [0, -1] {
+        let params = json!({"increment": increment});
+        let obj = params.as_object().unwrap();
+        assert!(alg_params::check("contours", obj).is_err());
+        assert!(BandAlgorithm::from_checked_params(lookup_algorithm("contours").unwrap(), obj).is_err());
+    }
 }
