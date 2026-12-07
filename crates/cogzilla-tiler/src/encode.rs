@@ -553,7 +553,10 @@ mod compat {
 }
 
 /// Unpack interleaved RGBA8 bytes into 3 CHW `f32` planes (0.0..=255.0 where alpha > 0, else NaN).
-#[cfg(any(feature = "zarr", feature = "pmtiles"))]
+#[cfg(any(
+    feature = "zarr",
+    all(feature = "pmtiles", feature = "native-io", not(target_arch = "wasm32"))
+))]
 pub(crate) fn rgba_to_f32_chw(rgba: &[u8], npix: usize) -> Vec<f32> {
     let mut planes = vec![f32::NAN; npix * 3];
     for i in 0..npix {
