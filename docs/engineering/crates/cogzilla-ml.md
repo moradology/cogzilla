@@ -41,6 +41,7 @@ Standalone, zero-unsafe GeoAI CLI (`cogzilla-ml` binary) for raster chip extract
 
 ## Related invariants
 
+- [ML chip atomic output cleanup and continue_on_error parity](../invariants/ml-chip-atomic-output-and-error-handling.md)
 - [Parquet untrusted-input bounds and pre-allocation checks](../invariants/parquet-untrusted-input-bounds.md)
 
 ## Verify
