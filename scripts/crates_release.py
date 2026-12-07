@@ -105,10 +105,11 @@ class PublishReport:
             lines.append(
                 f"  Retry-After hint:       {self.retry_after:.0f}s"
             )
-        if not self.ok:
+        if not self.ok and self.pending:
             lines.append(
                 "  Resume command:         "
-                f"python3 scripts/crates_release.py publish --tag {self.tag}"
+                f"python3 scripts/crates_release.py publish --tag {self.tag} "
+                f"--packages {','.join(self.pending)}"
             )
         return "\n".join(lines)
 
@@ -427,7 +428,16 @@ def validate_and_plan(
 
     ordered, layers = topological_sort_crates(sorted(allow_set), deps_by_crate)
 
-    # Optional wave / package subset filtering.
+    # Optional wave / package subset filtering (falls back to default_wave when set).
+    if wave is None and selected_packages is None:
+        default_wave = publish_meta.get("default_wave")
+        if default_wave is not None:
+            if not isinstance(default_wave, str) or not default_wave.strip():
+                raise ReleaseError(
+                    "`[workspace.metadata.publish].default_wave` must be a non-empty string."
+                )
+            wave = default_wave
+
     target_set: set[str] | None = None
     if wave is not None:
         waves_map = publish_meta.get("waves")
@@ -446,10 +456,22 @@ def validate_and_plan(
             raise ReleaseError(
                 f"Wave {wave!r} includes non-allowlisted crates: {', '.join(unknown_wave)}"
             )
-        target_set = set(wave_crates)
+        wave_set = set(wave_crates)
+        missing_deps = [
+            f"{crate} -> {', '.join(sorted(deps_by_crate[crate] - wave_set))}"
+            for crate in sorted(wave_set)
+            if deps_by_crate[crate] - wave_set
+        ]
+        if missing_deps:
+            raise ReleaseError(
+                f"Wave {wave!r} is missing internal dependencies: {'; '.join(missing_deps)}"
+            )
+        target_set = wave_set
 
-    if selected_packages:
+    if selected_packages is not None:
         requested = [p.strip() for p in selected_packages if p.strip()]
+        if not requested:
+            raise ReleaseError("--packages must contain at least one crate name.")
         unknown_req = sorted(set(requested) - allow_set)
         if unknown_req:
             raise ReleaseError(
@@ -459,6 +481,8 @@ def validate_and_plan(
 
     if target_set is not None:
         ordered = tuple(c for c in ordered if c in target_set)
+        if not ordered:
+            raise ReleaseError("No crates selected after applying wave/package filters.")
         filtered_layers: list[tuple[str, ...]] = []
         for layer in layers:
             sub = tuple(c for c in layer if c in target_set)
@@ -856,9 +880,12 @@ def print_plan(plan: PublishPlan) -> None:
 
 
 def _parse_packages_arg(raw: str | None) -> list[str] | None:
-    if not raw:
+    if raw is None:
         return None
-    return [part.strip() for part in raw.split(",") if part.strip()]
+    packages = [part.strip() for part in raw.split(",") if part.strip()]
+    if not packages:
+        raise ReleaseError("--packages must contain at least one crate name.")
+    return packages
 
 
 def build_parser() -> argparse.ArgumentParser:
