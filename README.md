@@ -134,6 +134,13 @@ Point your client at the new base URL. Routes pass 1,462 live differential check
 | [Releasing](docs/releasing.md) | Version bumps, tagging, crates.io Trusted Publishing, dry-runs, and partial-release recovery |
 | [Security policy](SECURITY.md) | Supported versions, private vulnerability reporting, and deployment hardening |
 
+## Acknowledgements
+
+`cogzilla` stands on the shoulders of the open-source cloud-native geospatial community:
+
+- **[TiTiler](https://github.com/developmentseed/titiler)** and **[rio-tiler](https://github.com/cogeotiff/rio-tiler)** (Development Seed, Vincent Sarago, and contributors) for designing the dynamic COG/STAC/Zarr tile-server API, colormaps, and conventions that `cogzilla` implements and tests against.
+- **[GDAL](https://gdal.org/)**, **[PROJ](https://proj.org/)**, **[Zarr](https://zarr.dev/)**, **[STAC](https://stacspec.org/)**, **[PMTiles](https://github.com/protomaps/PMTiles)**, and **[MapLibre](https://maplibre.org/)** for the open formats, projection definitions, and web mapping ecosystem that make cloud-native geospatial possible.
+
 ## License
 
 [MIT](LICENSE) — see [NOTICE](NOTICE) for third-party library, colormap (`rio-tiler`), and EPSG/PROJ attributions.
