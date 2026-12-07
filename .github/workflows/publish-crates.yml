@@ -55,8 +55,9 @@ permissions:
   contents: read
 
 env:
-  # An explicit package list can select crates outside the automatic wave.
-  RELEASE_WAVE: ${{ inputs.wave || (!inputs.packages && 'standalone') || '' }}
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  RELEASE_WAVE: ${{ github.event_name == 'workflow_dispatch' && inputs.wave || '' }}
+  RELEASE_PACKAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.packages || '' }}
   CARGO_TERM_COLOR: always
   # Override target-cpu=native from .cargo/config.toml for reproducible builds
   # on hosted runners.
@@ -96,13 +97,22 @@ jobs:
           python3 -m unittest scripts/test_crates_release.py -v
           python3 -m unittest scripts/test_check_semver.py -v
 
-      - name: Check semver compatibility for cogzilla-tiler and cogzilla-api
+      - name: Check semver compatibility for selected crates
         env:
-          RELEASE_PACKAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.packages || '' }}
           SEMVER_BASELINE_REV: ${{ github.event_name == 'workflow_dispatch' && inputs.semver_baseline_rev || '' }}
           SEMVER_BASELINE_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.semver_baseline_version || '' }}
         run: |
-          args=()
+          plan_args=(check --tag "$RELEASE_TAG" --json)
+          if [[ -n "$RELEASE_WAVE" ]]; then
+            plan_args+=(--wave "$RELEASE_WAVE")
+          fi
+          if [[ -n "$RELEASE_PACKAGES" ]]; then
+            plan_args+=(--packages "$RELEASE_PACKAGES")
+          fi
+          plan_json=$(python3 scripts/crates_release.py "${plan_args[@]}")
+          resolved_packages=$(python3 -c 'import json, sys; print(",".join(json.loads(sys.argv[1])["ordered_crates"]))' "$plan_json")
+
+          args=(--filter-packages "$resolved_packages")
           if [[ -n "$SEMVER_BASELINE_VERSION" && -n "$SEMVER_BASELINE_REV" ]]; then
             echo "error: set at most one of semver_baseline_version or semver_baseline_rev" >&2
             exit 1
@@ -112,15 +122,9 @@ jobs:
           elif [[ -n "$SEMVER_BASELINE_REV" ]]; then
             args+=(--baseline-rev "$SEMVER_BASELINE_REV")
           fi
-          if [[ -n "$RELEASE_PACKAGES" ]]; then
-            args+=(--filter-packages "$RELEASE_PACKAGES")
-          fi
           python3 scripts/check_semver.py "${args[@]}"
 
       - name: Verify tag/version coherence, topological order, and packaging dry-run
-        env:
-          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          RELEASE_PACKAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.packages || '' }}
         run: |
           args=(verify --tag "$RELEASE_TAG" --mode publish-dry-run)
           if [[ -n "$RELEASE_WAVE" ]]; then
@@ -162,8 +166,6 @@ jobs:
       - name: Publish allowlisted crates in topological order
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
-          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          RELEASE_PACKAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.packages || '' }}
         run: |
           args=(publish --tag "$RELEASE_TAG")
           if [[ -n "$RELEASE_WAVE" ]]; then

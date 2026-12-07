@@ -9,7 +9,7 @@ Pushing a semver tag like `v0.14.0` triggers two independent, serialized GitHub 
 | Workflow | Concurrency group | What it publishes |
 | :--- | :--- | :--- |
 | [`.github/workflows/release.yml`](../.github/workflows/release.yml) | `release` | Cross-platform `cogzilla-server` tarballs, `cogzilla-lambda` zips, `SHA256SUMS`, the GitHub Release, and multi-arch `ghcr.io/moradology/cogzilla` container images (floating tags managed by [`scripts/release_docker_tags.py`](../scripts/release_docker_tags.py)). |
-| [`.github/workflows/publish-crates.yml`](../.github/workflows/publish-crates.yml) | `crates-io-release` | The eleven crates in `workspace.metadata.publish.waves.standalone`, verified credential-free first and then published to crates.io in dependency order via OIDC Trusted Publishing. |
+| [`.github/workflows/publish-crates.yml`](../.github/workflows/publish-crates.yml) | `crates-io-release` | The crates in `workspace.metadata.publish.waves.standalone`, verified credential-free first and then published to crates.io in dependency order via OIDC Trusted Publishing. |
 
 Keeping crates.io publishing in its own workflow and concurrency group means:
 
@@ -22,7 +22,7 @@ Keeping crates.io publishing in its own workflow and concurrency group means:
 The release scope is declared explicitly in root [`Cargo.toml`](../Cargo.toml) under `[workspace.metadata.publish]`:
 
 - `allowlist`: the 20 publishable workspace crates (from leaf crates `cogzilla-lz4`, `cogzilla-rt`, and `cogzilla-raster` up to `cogzilla-server`).
-- `waves.standalone`: the default selection for tag pushes and manual runs without a package or wave override.
+- `default_wave = "standalone"` / `waves.standalone`: the default selection for tag pushes, manual workflow runs, and local `scripts/crates_release.py` commands without `--wave` or `--packages`.
 - `excluded`: non-crates.io workspace members (`cogzilla-lambda`, `cogzilla-py`, `cogzilla-wasm`, `cogmark`), each required to set `publish = false`.
 
 [`scripts/crates_release.py`](../scripts/crates_release.py) derives the exact topological publish order directly from `cargo metadata --no-deps --format-version 1`, covering **all** internal registry dependencies: normal, build, optional, target-specific (`cfg(...)`), and versioned dev-dependencies. It fails fast if:
