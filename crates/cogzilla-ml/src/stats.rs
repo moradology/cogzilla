@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cogzilla_tiler::{
-    BurnedLabels, ByteStore, CogBlockStore, TilerContext, ZarrByteStore, ZarrCaches,
+    BurnedLabels, ByteStore, CogBlockStore, TilerContext, ZarrCaches,
     quantile_linear_type7_f32,
 };
 use futures_util::stream::{self, StreamExt};
@@ -179,7 +179,7 @@ pub async fn run_stats_with_store<S>(
     cfg: &StatsConfig,
 ) -> Result<CorpusStatsReport, MlError>
 where
-    S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
+    S: CogBlockStore + ByteStore + Clone + 'static,
 {
     let mut selected = patches.to_vec();
     let mut rng = SplitMix64::new(cfg.seed);

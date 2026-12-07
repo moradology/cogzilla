@@ -131,6 +131,50 @@ impl ByteStore for CogStore {
         async move { store.list_uri_prefix(&prefix, max_keys).await }
     }
 
+    fn head_validator(
+        &self,
+        uri: &str,
+    ) -> impl std::future::Future<Output = Option<String>> + crate::byte_store::MaybeSend {
+        let (store, uri) = (self.clone(), uri.to_string());
+        async move { store.head_uri_validator(&uri).await }
+    }
+
+    fn get_object_conditional(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+        validator: Option<&crate::backend::RemoteValidator>,
+    ) -> impl std::future::Future<Output = Result<ConditionalBytes, IoError>>
+    + crate::byte_store::MaybeSend {
+        let (store, uri, val) = (self.clone(), uri.to_string(), validator.cloned());
+        async move {
+            store
+                .fetch_uri_bytes_conditional(&uri, max_bytes, val.as_ref())
+                .await
+        }
+    }
+
+    fn is_unchanged(
+        &self,
+        uri: &str,
+        validator: &crate::backend::RemoteValidator,
+    ) -> impl std::future::Future<Output = bool> + crate::byte_store::MaybeSend {
+        let (store, uri, val) = (self.clone(), uri.to_string(), validator.clone());
+        async move { store.revalidate_uri(&uri, &val).await.unwrap_or(false) }
+    }
+
+    fn remote_cache_ttl(&self) -> std::time::Duration {
+        CogStore::remote_cache_ttl(self)
+    }
+
+    fn max_open_uris(&self) -> usize {
+        CogStore::max_open_uris(self)
+    }
+
+    fn is_local_fs(&self) -> bool {
+        true
+    }
+
     fn store_id(&self) -> u64 {
         self.inner.store_id
     }
@@ -313,7 +357,8 @@ impl CogStore {
             }
             if offset.checked_add(len).is_none() {
                 return Err(IoError::InvalidUri(format!(
-                    "byte range {offset}+{len} overflows u64 for {uri}"
+                    "byte range {offset}+{len} overflows u64 for {}",
+                    crate::error::redact_http_url(uri)
                 )));
             }
             if let Ok(len32) = u32::try_from(len) {

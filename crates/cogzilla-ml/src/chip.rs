@@ -18,7 +18,7 @@ use cogzilla_tiler::{
     BurnMerge, BurnMode, BurnedLabels, ByteStore, CogBlockStore, CogReader, CrsModel,
     DatasetReader, GeoBox, GeoparquetCatalog, GeoparquetOptions, InMemoryCatalog, MosaicQuery,
     MosaicReader, RasterBuffer, RasterMask, ReadOpts, RenderOptions, SampleType, SceneCatalog,
-    SceneEntry, SpeckleAlgorithm, StacReader, TilerContext, ZarrByteStore, ZarrCaches,
+    SceneEntry, SpeckleAlgorithm, StacReader, TilerContext, ZarrCaches,
     ZarrOpenOpts, ZarrReader, burn_zones_to_grid, is_geoparquet_catalog_uri, load_catalog_json_str,
     parse_speckle_algorithm, wgs84_bbox_to_3857,
 };
@@ -209,7 +209,7 @@ pub async fn evaluate_patch<S>(
     min_valid: f64,
 ) -> Result<Option<EvaluatedPatch>, MlError>
 where
-    S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
+    S: CogBlockStore + ByteStore + Clone + 'static,
 {
     evaluate_patch_inner(ctx, zarr_caches, None, patch, recipe, loaded_labels, min_valid).await
 }
@@ -224,7 +224,7 @@ async fn evaluate_patch_inner<S>(
     min_valid: f64,
 ) -> Result<Option<EvaluatedPatch>, MlError>
 where
-    S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
+    S: CogBlockStore + ByteStore + Clone + 'static,
 {
     let gbox = patch.to_geobox().map_err(|e| MlError::PatchFailed {
         patch_id: patch.patch_id.clone(),
@@ -306,7 +306,7 @@ async fn fetch_modality<S>(
     patch_timestamp: Option<&str>,
 ) -> Result<EvaluatedModality, MlError>
 where
-    S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
+    S: CogBlockStore + ByteStore + Clone + 'static,
 {
     let buf = match spec.kind {
         ModalityKind::Zarr => {
@@ -887,7 +887,7 @@ struct ChipRuntime<S: CogBlockStore> {
     min_valid: f64,
 }
 
-impl<S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static> ChipRuntime<S> {
+impl<S: CogBlockStore + ByteStore + Clone + 'static> ChipRuntime<S> {
     async fn prepare(
         store: S,
         patches: &[ManifestPatch],
@@ -975,7 +975,7 @@ pub async fn run_chip_with_store<S>(
     cfg: &ChipConfig,
 ) -> Result<ChipSummary, MlError>
 where
-    S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
+    S: CogBlockStore + ByteStore + Clone + 'static,
 {
     let (rt, ordered) = ChipRuntime::prepare(store, patches, cfg).await?;
     if !matches!(cfg.format, ChipFormat::WebDatasetTar)
@@ -1373,7 +1373,7 @@ pub async fn run_pipe_with_store<S, W>(
     writer: W,
 ) -> Result<ChipSummary, MlError>
 where
-    S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
+    S: CogBlockStore + ByteStore + Clone + 'static,
     W: Write,
 {
     let (rt, ordered) = ChipRuntime::prepare(store, patches, cfg).await?;

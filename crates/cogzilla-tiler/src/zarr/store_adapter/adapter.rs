@@ -107,12 +107,12 @@ pub fn is_remote_zarr_uri(uri: &str) -> bool {
         || uri.starts_with("/vsigs/")
         || uri.starts_with("/vsiaz/")
 }
-impl<S: ZarrByteStore> ByteStoreZarrAdapter<S> {
+impl<S: ByteStore> ByteStoreZarrAdapter<S> {
     /// Construct a [`ByteStoreZarrAdapter`] from a store URL/path, `ByteStore`, and [`ZarrCaches`].
     ///
     /// Enforces `COGZILLA_ALLOWED_URL_PREFIXES` via [`cogzilla_io::check_uri_allowed`] on native
     /// targets when the `native-io` feature is enabled (without `native-io`, the allowlist check
-    /// is a no-op), routes local filesystem paths through `FsStore` when `store.zarr_is_local_fs()`
+    /// is a no-op), routes local filesystem paths through `FsStore` when `store.is_local_fs()`
     /// is true, and routes all other URIs (`http://`, `s3://`, `gs://`, `az://`, `mem://`, etc.)
     /// through `ByteStore`.
     pub fn from_url(raw_url: &str, store: S, caches: Arc<ZarrCaches>) -> Result<Self, ZarrError> {
@@ -136,7 +136,7 @@ impl<S: ZarrByteStore> ByteStoreZarrAdapter<S> {
             });
         }
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        if store.zarr_is_local_fs() {
+        if store.is_local_fs() {
             if let Some(scheme_pos) = trimmed.find("://") {
                 let scheme = &trimmed[..scheme_pos];
                 if scheme != "file" {

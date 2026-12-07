@@ -357,12 +357,4 @@ fn cog_store_trait_metadata_overrides() {
     let (decoded, raw) = store.block_caches(128);
     assert!(Arc::ptr_eq(&decoded, &store.cache));
     assert!(Arc::ptr_eq(&raw, &store.raw_cache));
-    assert_eq!(
-        CogBlockStore::max_open_uris(&store),
-        cogzilla_io::CogStore::max_open_uris(&store)
-    );
-    assert_eq!(
-        CogBlockStore::remote_cache_ttl(&store),
-        cogzilla_io::CogStore::remote_cache_ttl(&store)
-    );
 }

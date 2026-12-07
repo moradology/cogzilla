@@ -1,14 +1,6 @@
 //! Single-item ([`StacReader`]) and 2..=4-epoch ([`StacMultiEpochReader`]) STAC dataset
 //! readers with format-polymorphic COG + Zarr asset composition (#856).
 
-#[cfg(feature = "zarr")]
-pub use crate::zarr::ZarrByteStore;
-
-#[cfg(not(feature = "zarr"))]
-pub trait ZarrByteStore: cogzilla_io::ByteStore {}
-
-#[cfg(not(feature = "zarr"))]
-impl<T: cogzilla_io::ByteStore + ?Sized> ZarrByteStore for T {}
 
 #[cfg(all(feature = "server-compat", feature = "native-io", not(target_arch = "wasm32")))]
 #[doc(hidden)]

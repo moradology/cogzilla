@@ -125,7 +125,7 @@ pub(super) struct SuffixFetch {
 /// `size + range` for `index_bytes` when suffix ranges are unsupported or omit `total_size`.
 /// Retries once on `total_size`/length disagreement; a second disagreement returns
 /// `IoError::SourceChanged`.
-pub(super) async fn fetch_suffix_with_size_retry<S: ZarrByteStore>(
+pub(super) async fn fetch_suffix_with_size_retry<S: ByteStore>(
     store: &S,
     uri: &str,
     probe_bytes: u64,
@@ -136,7 +136,7 @@ pub(super) async fn fetch_suffix_with_size_retry<S: ZarrByteStore>(
     let suffix_res = {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         let _credit = credit;
-        store.zarr_fetch_suffix_with_meta(uri, probe_bytes).await
+        store.get_suffix(uri, probe_bytes).await
     };
     match suffix_res {
         Ok(Some(rr)) => {
@@ -161,7 +161,7 @@ pub(super) async fn fetch_suffix_with_size_retry<S: ZarrByteStore>(
         Err(err) => return Err(err),
     }
     for attempt in 0..2 {
-        let total_size = match store.zarr_fetch_size(uri).await {
+        let total_size = match store.get_size(uri).await {
             Ok(Some(sz)) => sz,
             Ok(None) => return Ok(None),
             Err(err) if is_not_found_io_err(&err) => return Ok(None),
@@ -170,7 +170,7 @@ pub(super) async fn fetch_suffix_with_size_retry<S: ZarrByteStore>(
         let start = total_size.saturating_sub(index_bytes);
         let expected_len = total_size.saturating_sub(start);
         let rr = match store
-            .zarr_fetch_range_with_meta(uri, start, total_size, None)
+            .get_range_validated(uri, start, total_size.saturating_sub(start), None)
             .await
         {
             Ok(rr) => rr,
@@ -205,7 +205,7 @@ pub(super) async fn fetch_suffix_with_size_retry<S: ZarrByteStore>(
 
 /// Keep using a shard index from before the last TTL expiry if its shard has not changed since.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-async fn renew_shard_index<S: ZarrByteStore>(
+async fn renew_shard_index<S: ByteStore>(
     store: &S,
     caches: &ZarrCaches,
     uri: &str,
@@ -222,7 +222,7 @@ async fn renew_shard_index<S: ZarrByteStore>(
     }
     if let Some((index, total_size, token)) = caches.shard_indexes.get_with_validator(index_key)
         && let Some(validator) = strong_validator(token.as_deref())
-        && store.zarr_is_unchanged(uri, &validator).await
+        && store.is_unchanged(uri, &validator).await
     {
         flight.put_index_if_fresh(Arc::clone(index_key), index, total_size, token);
     }
@@ -232,7 +232,7 @@ async fn renew_shard_index<S: ZarrByteStore>(
 /// `size+range` fallback shared by `get_suffix_with_size_and_validator` and
 /// `get_shard_index_tail` (#1628, #1966).
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub(super) async fn resolve_or_claim_shard_tail_flight<S: ZarrByteStore>(
+pub(super) async fn resolve_or_claim_shard_tail_flight<S: ByteStore>(
     store: &S,
     caches: &ZarrCaches,
     uri: &str,

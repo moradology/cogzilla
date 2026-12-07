@@ -94,7 +94,7 @@ All dataset access in `cogzilla-tiler` unifies behind the zero-vtable RPITIT [`D
 
 - **`CogReader<S>`** (`cogzilla-tiler/src/cog_reader.rs`): Single Cloud Optimized GeoTIFF with zero-copy contiguous `(C, H, W)` reads.
 - **`MultiCogReader<S>`** (`cogzilla-tiler/src/multi_cog.rs`): Multi-file band stacks (e.g. Landsat RGB or SAR VV+VH) across aligned or mixed grids.
-- **`ZarrReader<S>`** (`cogzilla-tiler/src/zarr/reader.rs`): Zarr v2/v3, sharded, Icechunk, and Kerchunk virtual stores over any `ZarrByteStore`.
+- **`ZarrReader<S>`** (`cogzilla-tiler/src/zarr/reader.rs`): Zarr v2/v3, sharded, Icechunk, and Kerchunk virtual stores over any `ByteStore`.
 - **`StacReader<S, Z>`** and **`StacMultiEpochReader<S>`** (`cogzilla-tiler/src/stac/reader.rs`): Format-polymorphic single-item (COG + Zarr) and multi-epoch (`t1`..`t4`) STAC readers.
 - **`MosaicReader<S, C>`** and **`MosaicDiffReader<S, C>`** (`cogzilla-tiler/src/mosaic/reader.rs`): Spatial mosaic compositing and 2–4 temporal window differencing over any `SceneCatalog` (MosaicJSON, STAC FeatureCollection, STAC-GeoParquet).
 - **`Arc<R>`** blanket impl and `cogzilla-py`'s **`AnyReader`** enum wrapper for dynamic Python reader dispatch.

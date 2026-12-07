@@ -41,7 +41,7 @@ use crate::zonal_ext::native::compute_native_exact_multi_cog_expr_stats;
 
 pub(crate) use crate::band_stats::is_single_band_fast_stats;
 
-async fn render_expr_f32_plane<S: CogBlockStore + crate::stac::ZarrByteStore>(
+async fn render_expr_f32_plane<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     tiler_assets: &[crate::stac::StacRasterAsset<Arc<S>>],
     req: &crate::bbox::BboxRenderRequest<'_>,
@@ -78,7 +78,7 @@ pub async fn query_cog_point_json<S: CogBlockStore>(
 
 /// Concurrent point query fanout across format-polymorphic STAC assets.
 #[allow(clippy::too_many_arguments)]
-pub async fn fanout_stac_point_queries<S: CogBlockStore + crate::stac::ZarrByteStore>(
+pub async fn fanout_stac_point_queries<S: CogBlockStore>(
     ctx: &Arc<TilerContext<S>>,
     assets: Vec<NativeStacAsset<S>>,
     (x, y): (f64, f64),
@@ -133,7 +133,7 @@ pub async fn fanout_stac_point_queries<S: CogBlockStore + crate::stac::ZarrByteS
 
 /// Concurrent per-asset statistics fanout across COG and Zarr STAC assets.
 #[allow(clippy::too_many_arguments)]
-pub async fn fanout_per_asset_stats_native<S: CogBlockStore + crate::stac::ZarrByteStore>(
+pub async fn fanout_per_asset_stats_native<S: CogBlockStore>(
     ctx: &Arc<TilerContext<S>>,
     assets: Vec<NativeStacAsset<S>>,
     entry_opts: &[(Option<String>, Option<Vec<u16>>)],
@@ -392,7 +392,7 @@ pub(crate) fn raw_f32_stats_render_req<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn eval_spatial_alg_stats_core<S: CogBlockStore + crate::stac::ZarrByteStore>(
+pub(crate) async fn eval_spatial_alg_stats_core<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
     cogs_opt: Option<&[Arc<OpenedCog>]>,
@@ -425,7 +425,7 @@ pub(crate) async fn eval_spatial_alg_stats_core<S: CogBlockStore + crate::stac::
 
 /// Evaluate compiled expressions over a bbox for `GET /stac/statistics` (single- or multi-epoch).
 #[allow(clippy::too_many_arguments)]
-pub async fn eval_compiled_expr_stats_native<S: CogBlockStore + crate::stac::ZarrByteStore>(
+pub async fn eval_compiled_expr_stats_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
     slot_bands: Option<&[u16]>,
@@ -498,7 +498,7 @@ pub struct PostDemPolygonStatsParams<'a> {
 }
 
 /// Evaluate a DEM/spatial algorithm over a polygon mask for `POST /stac/statistics`.
-pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore + crate::stac::ZarrByteStore>(
+pub async fn eval_post_dem_polygon_stats_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
     params: &PostDemPolygonStatsParams<'_>,
@@ -565,7 +565,7 @@ pub struct PostExprPolygonStatsParams<'a> {
 }
 
 /// Evaluate compiled expressions over a polygon mask for `POST /stac/statistics`.
-pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore + crate::stac::ZarrByteStore>(
+pub async fn eval_post_expr_polygon_stats_native<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     assets: &[NativeStacAsset<S>],
     compiled: Vec<(String, ExprProgram)>,

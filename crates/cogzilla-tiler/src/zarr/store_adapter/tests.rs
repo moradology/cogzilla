@@ -1,14 +1,14 @@
 use super::*;
+use cogzilla_io::{ConditionalBytes, MemoryByteStore};
 
 #[tokio::test]
-async fn zarr_fetch_ranges_rejects_range_exceeding_u32_max() {
+async fn get_ranges_rejects_range_exceeding_u32_max() {
     let store = MemoryByteStore::new();
     let data: Vec<u8> = (0u8..16).collect();
     store.insert("mem://bucket/shard.bin", data);
 
     let oversized_len = u64::from(u32::MAX) + 1;
-    let err = store
-        .zarr_fetch_ranges("mem://bucket/shard.bin", &[(0, oversized_len)])
+    let err = fetch_ranges_validated(&store, "mem://bucket/shard.bin", &[(0, oversized_len)], None)
         .await
         .expect_err("range > u32::MAX must return an error instead of truncating");
 
@@ -27,12 +27,11 @@ async fn zarr_fetch_ranges_rejects_range_exceeding_u32_max() {
 }
 
 #[tokio::test]
-async fn zarr_fetch_ranges_rejects_u64_offset_len_overflow() {
+async fn get_ranges_rejects_u64_offset_len_overflow() {
     let store = MemoryByteStore::new();
     store.insert("mem://bucket/shard.bin", vec![0u8; 8]);
 
-    let err = store
-        .zarr_fetch_ranges("mem://bucket/shard.bin", &[(u64::MAX - 4, 10)])
+    let err = fetch_ranges_validated(&store, "mem://bucket/shard.bin", &[(u64::MAX - 4, 10)], None)
         .await
         .expect_err("offset + len overflow must return an error");
 
@@ -193,7 +192,6 @@ async fn signed_urls_are_redacted_in_zarr_errors_and_debug_output() {
             })
         }
     }
-    impl ZarrByteStore for RefusingByteStore {}
 
     let store = MemoryByteStore::new();
     let caches = Arc::new(ZarrCaches::default());
@@ -214,12 +212,11 @@ async fn signed_urls_are_redacted_in_zarr_errors_and_debug_output() {
         .unwrap_err();
     assert_redacted(&obj_err.to_string(), "store_get_object fetch failure");
 
-    // 3. zarr_fetch_ranges overflow redacts URI in IoError::InvalidUri.
-    let io_overflow = store
-        .zarr_fetch_ranges(signed, &[(u64::MAX - 2, 10)])
+    // 3. get_ranges overflow redacts URI in IoError::InvalidUri.
+    let io_overflow = fetch_ranges_validated(&store, signed, &[(u64::MAX - 2, 10)], None)
         .await
         .unwrap_err();
-    assert_redacted(&io_overflow.to_string(), "zarr_fetch_ranges overflow");
+    assert_redacted(&io_overflow.to_string(), "fetch_ranges overflow");
 
     // 4. ByteStoreZarrAdapter Debug output redacts base_uri.
     let adapter = ByteStoreZarrAdapter::from_url(signed, store, caches).unwrap();
@@ -701,7 +698,6 @@ async fn store_get_ranges_does_not_pin_parent_span_allocation() {
             unreachable!()
         }
     }
-    impl ZarrByteStore for SlicedSpanStore {}
 
     let dropped = Arc::new(AtomicBool::new(false));
     let store = SlicedSpanStore {
@@ -771,9 +767,8 @@ async fn store_get_ranges_singleflight_deduplicates_and_recovers_on_cancel() {
             unreachable!()
         }
     }
-    impl ZarrByteStore for GatedStore {}
 
-    // 1. Two concurrent identical 4-range callers -> exactly ONE zarr_fetch_ranges call.
+    // 1. Two concurrent identical 4-range callers -> exactly ONE get_ranges call.
     let store = GatedStore {
         calls: Arc::new(AtomicUsize::new(0)),
         entered: Arc::new(Notify::new()),
@@ -874,7 +869,6 @@ async fn range_flight_owner_cancellation_is_not_published_to_live_followers() {
             unreachable!()
         }
     }
-    impl ZarrByteStore for CancelFirstStore {}
 
     let store = CancelFirstStore {
         calls: Arc::new(AtomicUsize::new(0)),
@@ -972,7 +966,6 @@ async fn speculative_tail_clear_epoch_does_not_pair_stale_tail_with_fresh_valida
             unreachable!()
         }
     }
-    impl ZarrByteStore for TwoRevTailStore {}
 
     let store = TwoRevTailStore {
         calls: Arc::new(AtomicUsize::new(0)),
@@ -1075,7 +1068,6 @@ async fn clear_epoch_gates_full_object_get_size_and_decoded_writes_1703() {
             }
         }
     }
-    impl ZarrByteStore for PausedFullObjStore {}
 
     let store = PausedFullObjStore {
         calls: Arc::new(AtomicUsize::new(0)),
@@ -1196,7 +1188,6 @@ async fn size_plus_range_fallback_retries_on_total_size_or_length_disagreement_1
             unreachable!()
         }
     }
-    impl ZarrByteStore for FallbackResizeStore {}
 
     let store = FallbackResizeStore {
         size_calls: Arc::new(AtomicUsize::new(0)),
@@ -1413,10 +1404,8 @@ async fn mutable_generation_advance_reuses_strong_etag_and_rejects_weak_lm_or_ab
                     status: 404,
                 })
         }
-    }
 
-    impl ZarrByteStore for CountingValidatorStore {
-        async fn zarr_get_object(
+        async fn get_object_conditional(
             &self,
             uri: &str,
             _max_bytes: usize,
@@ -1445,7 +1434,7 @@ async fn mutable_generation_advance_reuses_strong_etag_and_rejects_weak_lm_or_ab
             })
         }
 
-        async fn zarr_is_unchanged(&self, uri: &str, known: &RemoteValidator) -> bool {
+        async fn is_unchanged(&self, uri: &str, known: &RemoteValidator) -> bool {
             self.unchanged_checks.fetch_add(1, Ordering::SeqCst);
             let Some(req_etag) = known.strong_etag() else {
                 return false;
@@ -1755,7 +1744,6 @@ async fn speculative_budget_bounds_suffix_reads_and_releases_credit() {
             unreachable!()
         }
     }
-    impl ZarrByteStore for SuffixStore {}
 
     let caches = Arc::new(ZarrCaches::new());
     let adapter =

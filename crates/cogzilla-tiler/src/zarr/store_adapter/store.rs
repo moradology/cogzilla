@@ -1,6 +1,6 @@
 use super::*;
 
-impl<S: ZarrByteStore> crate::zarr::kerchunk_parquet::ParquetKeyValidator for ByteStoreZarrAdapter<S> {
+impl<S: ByteStore> crate::zarr::kerchunk_parquet::ParquetKeyValidator for ByteStoreZarrAdapter<S> {
     fn probe_key<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Option<String>> {
         let trimmed = key.trim_start_matches('/');
         match self {
@@ -14,14 +14,14 @@ impl<S: ZarrByteStore> crate::zarr::kerchunk_parquet::ParquetKeyValidator for By
             } => {
                 let uri = format!("{base_uri}/{trimmed}");
                 let store = store.clone();
-                Box::pin(async move { store.zarr_head_validator(&uri).await })
+                Box::pin(async move { store.head_validator(&uri).await })
             }
             Self::Virtual(_) => Box::pin(async { None }),
         }
     }
 }
 
-impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
+impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
     fn has_decoded_chunk_cache(&self) -> bool {
         match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -123,7 +123,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                         .remote_chunks
                         .get_or_revalidate(&cache_key, generation, |known| async move {
                             match store
-                                .zarr_get_object(
+                                .get_object_conditional(
                                     &uri,
                                     cogzilla_zarr::MAX_DECODED_CHUNK_BYTES,
                                     known.as_ref(),
@@ -179,7 +179,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                     if start >= end {
                         return Ok(Some((Vec::new(), None)));
                     }
-                    match store.zarr_fetch_range_with_meta(&uri, start, end, None).await {
+                    match store.get_range_validated(&uri, start, end.saturating_sub(start), None).await {
                         Ok(rr) => {
                             let val = encode_remote_validator(
                                 rr.etag.as_deref(),
@@ -227,7 +227,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                     if bypass_cache {
                         let remote_val = validator_owned.as_deref().and_then(decode_remote_validator);
                         return match store
-                            .zarr_fetch_range_with_meta(&uri, start, end, remote_val.as_ref())
+                            .get_range_validated(&uri, start, end.saturating_sub(start), remote_val.as_ref())
                             .await
                         {
                             Ok(rr) => Ok(Some(rr.bytes.to_vec())),
@@ -271,7 +271,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 let bypass_cache = *cache_policy == AdapterCachePolicy::BypassRangeAndIndex;
                 Box::pin(async move {
                     if bypass_cache {
-                        return match store.zarr_fetch_size(&uri).await {
+                        return match store.get_size(&uri).await {
                             Ok(size) => Ok(size),
                             Err(err) => map_io_err(key_owned, err),
                         };
@@ -279,7 +279,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                     caches
                         .remote_chunks
                         .get_or_fetch_size(&cache_key, || async {
-                            match store.zarr_fetch_size(&uri).await {
+                            match store.get_size(&uri).await {
                                 Ok(size) => Ok(size),
                                 Err(err) => map_io_err(key_owned, err),
                             }
@@ -375,7 +375,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                         .shard_indexes
                         .get_or_fetch_with_validator(&cache_key, || async {
                             let size_epoch = caches.remote_chunks.size_clear_epoch();
-                            match store.zarr_fetch_suffix_with_meta(&uri, suffix_bytes).await {
+                            match store.get_suffix(&uri, suffix_bytes).await {
                                 Ok(Some(rr)) => {
                                     if let Some(total_size) = rr.total_size {
                                         caches.remote_chunks.record_size_if_epoch(
@@ -396,7 +396,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                             let Some(total_size) = caches
                                 .remote_chunks
                                 .get_or_fetch_size(&size_key, || async {
-                                    match store.zarr_fetch_size(&uri).await {
+                                    match store.get_size(&uri).await {
                                         Ok(sz) => Ok(sz),
                                         Err(err) => map_io_err(key_owned.clone(), err),
                                     }
@@ -407,7 +407,7 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                             };
                             let start = total_size.saturating_sub(suffix_bytes);
                             match store
-                                .zarr_fetch_range_with_meta(&uri, start, total_size, None)
+                                .get_range_validated(&uri, start, total_size.saturating_sub(start), None)
                                 .await
                             {
                                 Ok(rr) => {
@@ -573,9 +573,13 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                         }
                         let fetch_reqs: Vec<(u64, u64)> =
                             reqs.iter().map(|&(_, s, l)| (s, l)).collect();
-                        return match store
-                            .zarr_fetch_ranges_validated(&uri, &fetch_reqs, remote_val.as_ref())
-                            .await
+                        return match fetch_ranges_validated(
+                            &store,
+                            &uri,
+                            &fetch_reqs,
+                            remote_val.as_ref(),
+                        )
+                        .await
                         {
                             Ok(fetched) => {
                                 for ((idx, _, _), data) in reqs.into_iter().zip(fetched) {
@@ -633,8 +637,8 @@ impl<S: ZarrByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
                 };
                 let store = store.clone();
                 Box::pin(async move {
-                    match store.zarr_list_prefix(&uri_prefix, max_keys).await {
-                        Ok(list) => Ok(list),
+                    match store.list_prefix(&uri_prefix, max_keys).await {
+                        Ok(list) => Ok(Some(list)),
                         Err(IoError::Unsupported(d)) => {
                             Err(ZarrError::UnsupportedOperation { detail: d })
                         }

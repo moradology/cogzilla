@@ -109,7 +109,7 @@ pub use self::selection::{
     TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec,
 };
 pub use self::store_adapter::{
-    ByteStoreZarrAdapter, ZarrByteStore, is_remote_zarr_uri, map_io_err, zarr_err_to_tiler_err,
+    ByteStoreZarrAdapter, is_remote_zarr_uri, map_io_err, zarr_err_to_tiler_err,
 };
 pub use self::timeseries::{
     TimeseriesPointSeries, TimeseriesPointsOutput, TimeseriesZonesOutput,
@@ -213,7 +213,7 @@ pub fn clear_zarr_caches<S: CogBlockStore>(ctx: &TilerContext<S>) {
     ctx.zarr_caches.clear();
 }
 
-impl<S: CogBlockStore + ZarrByteStore> TilerContext<S> {
+impl<S: CogBlockStore> TilerContext<S> {
     /// Open a [`ZarrReader<S>`] backed by this context's store, [`ZarrCaches`], and [`crate::GpuBackend`].
     pub async fn open_zarr(
         &self,

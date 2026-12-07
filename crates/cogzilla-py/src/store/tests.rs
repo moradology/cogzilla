@@ -433,7 +433,7 @@ async fn run_py_bytestore_conformance(
     }
 }
 
-/// Shared [`ZarrByteStore`] and [`CogBlockStore`] forwarding conformance harness for
+/// Shared [`ByteStore`] hook and [`CogBlockStore`] forwarding conformance harness for
 /// [`PyByteStore`].
 async fn run_py_zarr_and_block_store_conformance(
     store: &PyByteStore,
@@ -455,91 +455,22 @@ async fn run_py_zarr_and_block_store_conformance(
         "expected NotFound/404 for open_cog(missing), got {missing_cog:?}"
     );
 
-    // ZarrByteStore trait forwarding
-    assert_eq!(store.zarr_is_local_fs(), expect_native);
-    assert!(store.zarr_max_open_uris() > 0);
+    // ByteStore optional-hook forwarding
+    assert_eq!(store.is_local_fs(), expect_native);
+    assert!(store.max_open_uris() > 0);
     if !expect_native {
-        assert_eq!(store.zarr_remote_cache_ttl(), Duration::ZERO);
-        assert_eq!(store.zarr_head_validator(existing_uri).await, None);
+        assert_eq!(store.remote_cache_ttl(), Duration::ZERO);
+        assert_eq!(store.head_validator(existing_uri).await, None);
     }
 
     assert_eq!(
-        store
-            .zarr_fetch_size(existing_uri)
-            .await
-            .expect("zarr_fetch_size(existing)"),
+        store.get_size(existing_uri).await.expect("get_size(existing)"),
         Some(total)
     );
     assert_eq!(
-        store
-            .zarr_fetch_size(missing_uri)
-            .await
-            .expect("zarr_fetch_size(missing)"),
+        store.get_size(missing_uri).await.expect("get_size(missing)"),
         None
     );
-
-    let z_range = store
-        .zarr_fetch_range(existing_uri, 16, 80)
-        .await
-        .expect("zarr_fetch_range");
-    assert_eq!(z_range.as_ref(), &expected[16..80]);
-
-    let z_ranges = store
-        .zarr_fetch_ranges(existing_uri, &[(100, 20), (0, 12), (10, 25)])
-        .await
-        .expect("zarr_fetch_ranges");
-    assert_eq!(z_ranges.len(), 3);
-    assert_eq!(z_ranges[0].as_ref(), &expected[100..120]);
-    assert_eq!(z_ranges[1].as_ref(), &expected[0..12]);
-    assert_eq!(z_ranges[2].as_ref(), &expected[10..35]);
-
-    let z_suffix = store
-        .zarr_fetch_suffix_with_size(existing_uri, 32)
-        .await
-        .expect("zarr_fetch_suffix_with_size")
-        .expect("Some suffix");
-    assert_eq!(z_suffix.0.as_ref(), &expected[expected.len() - 32..]);
-    assert_eq!(z_suffix.1, total);
-
-    let z_suffix_meta = store
-        .zarr_fetch_suffix_with_meta(existing_uri, 32)
-        .await
-        .expect("zarr_fetch_suffix_with_meta")
-        .expect("Some suffix meta");
-    assert_eq!(z_suffix_meta.bytes.as_ref(), &expected[expected.len() - 32..]);
-    assert_eq!(z_suffix_meta.total_size, Some(total));
-
-    let validator = RemoteValidator::from_response(&z_suffix_meta)
-        .expect("zarr_fetch_suffix_with_meta should return validator");
-    let stale = RemoteValidator {
-        etag: Some("\"stale-zarr-1021\"".to_string()),
-        last_modified: None,
-    };
-
-    let z_range_meta = store
-        .zarr_fetch_range_with_meta(existing_uri, 8, 40, Some(&validator))
-        .await
-        .expect("zarr_fetch_range_with_meta matching validator");
-    assert_eq!(z_range_meta.bytes.as_ref(), &expected[8..40]);
-
-    let z_range_stale = store
-        .zarr_fetch_range_with_meta(existing_uri, 8, 40, Some(&stale))
-        .await
-        .expect_err("zarr_fetch_range_with_meta stale validator must fail");
-    assert!(is_source_changed_error(&z_range_stale));
-
-    let z_ranges_ok = store
-        .zarr_fetch_ranges_validated(existing_uri, &[(0, 16), (48, 24)], Some(&validator))
-        .await
-        .expect("zarr_fetch_ranges_validated matching validator");
-    assert_eq!(z_ranges_ok[0].as_ref(), &expected[0..16]);
-    assert_eq!(z_ranges_ok[1].as_ref(), &expected[48..72]);
-
-    let z_ranges_stale = store
-        .zarr_fetch_ranges_validated(existing_uri, &[(0, 16), (48, 24)], Some(&stale))
-        .await
-        .expect_err("zarr_fetch_ranges_validated stale validator must fail");
-    assert!(is_source_changed_error(&z_ranges_stale));
 }
 
 #[test]
@@ -617,7 +548,7 @@ fn py_byte_store_native_conformance() {
         other.store_id(),
         "distinct PyByteStore::Native instances must have distinct store_ids"
     );
-    assert_eq!(store.zarr_remote_cache_ttl(), cog_store.remote_cache_ttl());
+    assert_eq!(store.remote_cache_ttl(), cog_store.remote_cache_ttl());
 
     let existing_str = existing_path.to_str().expect("utf8 path").to_string();
     let missing_str = missing_path.to_str().expect("utf8 path").to_string();
@@ -692,18 +623,6 @@ fn py_byte_store_list_prefix_agrees_across_memory_and_native() {
             .expect("PyByteStore::Native::list_prefix capped");
         assert_eq!(mem_capped, vec!["0001.json", "0002.json"]);
         assert_eq!(native_capped, mem_capped);
-
-        // ZarrByteStore::zarr_list_prefix forwarding agrees as well
-        let z_mem = py_mem
-            .zarr_list_prefix(mem_prefix, 2)
-            .await
-            .expect("zarr_list_prefix memory");
-        let z_native = py_native
-            .zarr_list_prefix(&local_prefix, 2)
-            .await
-            .expect("zarr_list_prefix native");
-        assert_eq!(z_mem, Some(vec!["0001.json".to_string(), "0002.json".to_string()]));
-        assert_eq!(z_native, z_mem);
     });
 }
 

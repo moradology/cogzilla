@@ -272,7 +272,8 @@ pub use cogzilla_io::{PinnedTailReader, ReadBudget};
 #[cfg(target_arch = "wasm32")]
 pub use cogzilla_io::byte_store::{BrowserResponseHeaders, ignored_range_200_cap};
 pub use cogzilla_io::{
-    ByteStore, CoarseBlockSample, CoalescedSpan, IoError, MaybeSend, MemoryByteStore, OpenedCog,
+    ByteStore, CoarseBlockSample, CoalescedSpan, ConditionalBytes, IoError, MaybeSend,
+    MemoryByteStore, OpenedCog,
     PinPolicy, RangeResponse, RawBlockCache, ReadDecision, ReadShape, ReadSpec, RemoteValidator,
     SingleflightBlockCache, TileByteReq, check_bytes_capped, classify_read, coalesce_ranges,
     INITIAL_HEADER_FETCH_BYTES, open_cog_from_header, open_cog_with_store,
@@ -388,7 +389,7 @@ pub use crate::stac::{
 pub use crate::zarr::{
     ByteStoreZarrAdapter, OpenedZarrAsset, TemporalPlan, TemporalRasterCube, TimeseriesPointSeries,
     TimeseriesPointsOutput, TimeseriesZonesOutput, ZarrAlg, ZarrAssetOpenOpts, ZarrBandSelection,
-    ZarrByteStore, ZarrCacheStats, ZarrCaches, ZarrGeoCache, ZarrHierarchyCache, ZarrMetrics,
+    ZarrCacheStats, ZarrCaches, ZarrGeoCache, ZarrHierarchyCache, ZarrMetrics,
     ZarrOpenOpts, ZarrReader, ZarrRefCache, ZarrRemoteChunkCache, ZarrRenderOpts, ZarrRenderSpec,
     ZarrShardIndexCache, build_zarr_asset_info_value, clear_zarr_caches, open_zarr_asset,
 };

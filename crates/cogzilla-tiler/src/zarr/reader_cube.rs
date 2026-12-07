@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use cogzilla_io::ByteStore;
 use cogzilla_zarr::ZarrStore;
 use cogzilla_zonal::{PolygonMask, StatsOptions};
 
@@ -9,13 +10,13 @@ use crate::error::TilerError;
 
 use super::reader::ZarrReader;
 use super::render::{ResolvedTemporalAxis, resolve_temporal_axis_and_slices};
-use super::store_adapter::{ZarrByteStore, zarr_err_to_tiler_err};
+use super::store_adapter::zarr_err_to_tiler_err;
 use super::timeseries::{
     TimeseriesPointsOutput, TimeseriesZonesOutput, ZarrPointsTimeseriesParams,
     ZarrZonesTimeseriesParams, timeseries_at_points, timeseries_over_zones,
 };
 
-impl<S: ZarrByteStore> ZarrReader<S> {
+impl<S: ByteStore> ZarrReader<S> {
     async fn resolve_timeseries_axis(
         &self,
         sel_params: &[String],

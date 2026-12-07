@@ -33,7 +33,7 @@ use crate::stac::item::{
 };
 use crate::stac::multi_asset::read_mixed_raster_geobox;
 use crate::stac::server_helpers::expression_parts;
-use crate::stac::ZarrByteStore;
+use cogzilla_io::ByteStore;
 #[cfg(feature = "zarr")]
 use crate::zarr::{compute_zarr_asset_stats_typed, query_zarr_point_value};
 
@@ -176,7 +176,7 @@ fn apply_rewritten_expr_selection(
     Ok(())
 }
 
-async fn sample_assets_point_values<S: CogBlockStore, Z: ZarrByteStore>(
+async fn sample_assets_point_values<S: CogBlockStore, Z: ByteStore>(
     ctx: &Arc<TilerContext<S>>,
     assets: &[StacRasterAsset<Z>],
     slot_bands: Option<&[u16]>,
@@ -214,7 +214,7 @@ async fn sample_assets_point_values<S: CogBlockStore, Z: ZarrByteStore>(
 
 /// Single-item STAC dataset reader supporting homogeneous COG, mixed-resolution COG+COG,
 /// and mixed COG+Zarr assets.
-pub struct StacReader<S: CogBlockStore, Z: ZarrByteStore = S> {
+pub struct StacReader<S: CogBlockStore, Z: ByteStore = S> {
     pub ctx: Arc<TilerContext<S>>,
     pub item: Arc<StacItem>,
     pub asset_names: Vec<String>,
@@ -224,7 +224,7 @@ pub struct StacReader<S: CogBlockStore, Z: ZarrByteStore = S> {
     default_nodata: Option<f64>,
 }
 
-impl<S: CogBlockStore, Z: ZarrByteStore> std::fmt::Debug for StacReader<S, Z> {
+impl<S: CogBlockStore, Z: ByteStore> std::fmt::Debug for StacReader<S, Z> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StacReader")
             .field("item_id", &self.item.id)
@@ -236,7 +236,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> std::fmt::Debug for StacReader<S, Z> {
     }
 }
 
-impl<S: CogBlockStore, Z: ZarrByteStore> StacReader<S, Z> {
+impl<S: CogBlockStore, Z: ByteStore> StacReader<S, Z> {
     /// Construct a [`StacReader`] from already-opened raster assets (preserving caches,
     /// Zarr selection options, and expanded per-slot band indices).
     pub fn from_opened(
@@ -316,7 +316,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> StacReader<S, Z> {
     }
 }
 
-impl<S: CogBlockStore + ZarrByteStore> StacReader<S, S> {
+impl<S: CogBlockStore> StacReader<S, S> {
     /// Load a STAC Item from `item_uri` and open its requested raster assets.
     pub async fn open(
         ctx: Arc<TilerContext<S>>,
@@ -365,7 +365,7 @@ impl<S: CogBlockStore + ZarrByteStore> StacReader<S, S> {
     }
 }
 
-impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
+impl<S: CogBlockStore, Z: ByteStore> DatasetReader for StacReader<S, Z> {
     fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         Some(&self.ctx.working_mem)
     }
@@ -719,7 +719,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
 
 /// Multi-epoch (`2..=4` STAC items, `t1_`..`t4_` & `t{e}_b{k}`) dataset reader implementing
 /// [`DatasetReader`], preserving `EpochFootprintMode::Intersection` vs `Op::Where` `Union` (#833).
-pub struct StacMultiEpochReader<S: CogBlockStore + ZarrByteStore> {
+pub struct StacMultiEpochReader<S: CogBlockStore> {
     pub ctx: Arc<TilerContext<S>>,
     pub items: Vec<Arc<StacItem>>,
     pub plan: MultiEpochPlan,
@@ -730,7 +730,7 @@ pub struct StacMultiEpochReader<S: CogBlockStore + ZarrByteStore> {
     pub slot_descriptions: Vec<String>,
 }
 
-impl<S: CogBlockStore + ZarrByteStore> std::fmt::Debug for StacMultiEpochReader<S> {
+impl<S: CogBlockStore> std::fmt::Debug for StacMultiEpochReader<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StacMultiEpochReader")
             .field("item_count", &self.items.len())
@@ -759,7 +759,7 @@ pub struct StacMultiEpochOpenOpts<'a> {
     pub asset_as_band: bool,
 }
 
-impl<S: CogBlockStore + ZarrByteStore> StacMultiEpochReader<S> {
+impl<S: CogBlockStore> StacMultiEpochReader<S> {
     /// Load `2..=4` STAC Item URLs, plan asset slots, open all COG/Zarr assets concurrently,
     /// and finalize the rewritten `t1_`..`t4_` expression.
     pub async fn open(
@@ -817,7 +817,7 @@ fn apply_multi_epoch_expr_info(mut info: DatasetInfo, rewritten_expr: Option<&st
     info
 }
 
-impl<S: CogBlockStore + ZarrByteStore> DatasetReader for StacMultiEpochReader<S> {
+impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
     fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         Some(&self.ctx.working_mem)
     }

@@ -57,7 +57,7 @@ pub enum PmTilesFreshness {
 }
 
 /// Type-erased byte-range reader backing an [`OpenedPmTiles`] opened from a generic [`cogzilla_io::ByteStore`].
-pub trait PmTilesRangeReader: Send + Sync + 'static {
+pub(crate) trait PmTilesRangeReader: Send + Sync + 'static {
     fn fetch_range_validated<'a>(
         &'a self,
         start: u64,
@@ -100,7 +100,7 @@ pub trait PmTilesRangeReader: Send + Sync + 'static {
 /// Native `CogStore` opens preserve zero-overhead [`CogSource`] mmap slices and HTTP ETag
 /// revalidation; generic [`cogzilla_io::ByteStore`] implementations (such as `MemoryByteStore`)
 /// use the type-erased [`PmTilesRangeReader`] variant.
-pub enum PmTilesBackend {
+pub(crate) enum PmTilesBackend {
     Native(CogSource),
     Generic(Arc<dyn PmTilesRangeReader>),
 }
@@ -115,7 +115,7 @@ impl std::fmt::Debug for PmTilesBackend {
 }
 
 impl PmTilesBackend {
-    pub async fn fetch_range_with_meta(
+    pub(crate) async fn fetch_range_with_meta(
         &self,
         start: u64,
         end: u64,
@@ -127,7 +127,7 @@ impl PmTilesBackend {
         }
     }
 
-    pub async fn revalidate_remote(&self, validator: &RemoteValidator) -> Result<bool, IoError> {
+    pub(crate) async fn revalidate_remote(&self, validator: &RemoteValidator) -> Result<bool, IoError> {
         match self {
             Self::Native(src) => src.revalidate_remote(validator).await,
             Self::Generic(reader) => reader.revalidate(validator).await,
@@ -140,7 +140,7 @@ pub struct OpenedPmTiles {
     /// each other's HTTP client, credentials, limiter, metrics, or cached private payloads.
     pub store_id: u64,
     pub url: String,
-    pub backend: PmTilesBackend,
+    pub(crate) backend: PmTilesBackend,
     pub header: PmTilesHeader,
     pub root_dir: Vec<DirEntry>,
     pub metadata: tokio::sync::OnceCell<Arc<PmTilesMetadata>>,

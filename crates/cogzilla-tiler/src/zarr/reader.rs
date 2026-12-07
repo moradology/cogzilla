@@ -1,4 +1,4 @@
-//! [`ZarrReader<S>`] implementing [`DatasetReader`] over any [`ZarrByteStore`].
+//! [`ZarrReader<S>`] implementing [`DatasetReader`] over any [`ByteStore`].
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -46,7 +46,7 @@ use super::render::{
     render_zarr_rect_scalar_with_ctx,
 };
 use super::selection::resolve_zarr_selection_with_pins;
-use super::store_adapter::{ByteStoreZarrAdapter, ZarrByteStore, zarr_err_to_tiler_err};
+use super::store_adapter::{ByteStoreZarrAdapter, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_with_ref;
 use super::tile::{
     ZarrPointTarget, ZarrTileTarget, compute_zarr_whole_stats_bands_with_ctx,
@@ -89,7 +89,7 @@ impl<S: ByteStore> std::fmt::Debug for ZarrReader<S> {
     }
 }
 
-struct ZarrReaderInitParams<'a, S: ZarrByteStore> {
+struct ZarrReaderInitParams<'a, S: ByteStore> {
     adapter: ByteStoreZarrAdapter<S>,
     hierarchy: Arc<ZarrHierarchy>,
     revision: ZarrSourceRevision,
@@ -102,7 +102,7 @@ struct ZarrReaderInitParams<'a, S: ZarrByteStore> {
     opts: &'a ZarrOpenOpts,
 }
 
-impl<S: ZarrByteStore> ZarrReader<S> {
+impl<S: ByteStore> ZarrReader<S> {
     async fn from_store_and_hierarchy(
         params: ZarrReaderInitParams<'_, S>,
     ) -> Result<Arc<Self>, ZarrError> {
@@ -1145,7 +1145,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     }
 }
 
-impl<S: ZarrByteStore> DatasetReader for ZarrReader<S> {
+impl<S: ByteStore> DatasetReader for ZarrReader<S> {
     fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         Some(&self.asset.caches.working_mem)
     }

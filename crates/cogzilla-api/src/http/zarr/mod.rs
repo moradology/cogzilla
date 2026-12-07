@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_tiler::deps::zarr::ZarrError;
-use cogzilla_tiler::zarr::{ZarrByteStore, ZarrCaches};
+use cogzilla_tiler::ByteStore;
+use cogzilla_tiler::zarr::ZarrCaches;
 use http_body_util::Full;
 use hyper::{Response, StatusCode};
 use serde_json::{Value, json};
@@ -42,7 +43,7 @@ pub(crate) fn zarr_stats_json(caches: &ZarrCaches) -> Value {
     cogzilla_tiler::zarr::format_zarr_stats_json(&caches.stats())
 }
 
-pub(crate) async fn zarr_validators_hash<S: ZarrByteStore>(
+pub(crate) async fn zarr_validators_hash<S: ByteStore>(
     io: &S,
     caches: &Arc<ZarrCaches>,
     urls: &[String],

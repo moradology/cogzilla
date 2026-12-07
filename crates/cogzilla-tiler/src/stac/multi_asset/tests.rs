@@ -4,7 +4,7 @@ use crate::stac::item::EpochFootprintMode;
 
 async fn resolve_expr_footprint_mask_with_mode<
     S: CogBlockStore,
-    Z: crate::stac::ZarrByteStore,
+    Z: cogzilla_io::ByteStore,
 >(
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],
@@ -23,7 +23,7 @@ async fn resolve_expr_footprint_mask_with_mode<
     .await
 }
 
-async fn resolve_expr_footprint_mask<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
+async fn resolve_expr_footprint_mask<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],
     prog: &ExprProgram,

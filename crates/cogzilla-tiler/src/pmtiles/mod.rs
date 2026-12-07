@@ -31,8 +31,8 @@ pub mod render;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use self::cache::{
-    CachedDecodedTile, OpenedPmTiles, PmTilesArchiveCache, PmTilesBackend,
-    PmTilesDecodedTileCache, PmTilesFreshness, PmTilesLeafDirCache, PmTilesRangeReader,
+    CachedDecodedTile, OpenedPmTiles, PmTilesArchiveCache,
+    PmTilesDecodedTileCache, PmTilesFreshness, PmTilesLeafDirCache,
     is_cached_archive_fresh,
 };
 pub use self::general::{

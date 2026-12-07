@@ -9,7 +9,7 @@ use cogzilla_parquet::{
 };
 use cogzilla_tiler::{
     ByteStore, CogBlockStore, CogReader, DatasetReader, PinnedTailReader, TilerContext,
-    ZarrAssetOpenOpts, ZarrByteStore, ZarrCaches, build_zarr_asset_info_value, open_zarr_asset,
+    ZarrAssetOpenOpts, ZarrCaches, build_zarr_asset_info_value, open_zarr_asset,
 };
 use serde_json::{Value, json};
 
@@ -30,7 +30,7 @@ pub async fn inspect_uri_with_store<S>(
     opts: &InspectOptions,
 ) -> Result<Value, MlError>
 where
-    S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
+    S: CogBlockStore + ByteStore + Clone + 'static,
 {
     let base = uri.split(['?', '#']).next().unwrap_or(uri).trim();
     let lower = base.to_ascii_lowercase();
@@ -130,7 +130,7 @@ where
 
 async fn inspect_zarr<S>(store: &S, uri: &str, opts: &InspectOptions) -> Result<Value, MlError>
 where
-    S: ZarrByteStore + ByteStore + Clone + 'static,
+    S: ByteStore + Clone + 'static,
 {
     let caches = Arc::new(ZarrCaches::default());
     let opened = open_zarr_asset(

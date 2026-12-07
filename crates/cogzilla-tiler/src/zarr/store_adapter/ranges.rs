@@ -4,6 +4,41 @@ pub(super) fn join_uri(base_uri: &str, key: &str) -> String {
     format!("{base_uri}/{}", key.trim_start_matches('/'))
 }
 
+/// Build `TileByteReq`s from `(offset, len)` ranges, rejecting `u64` overflow and `len > u32::MAX`.
+fn tile_byte_reqs(uri: &str, ranges: &[(u64, u64)]) -> Result<Vec<TileByteReq>, IoError> {
+    ranges
+        .iter()
+        .enumerate()
+        .map(|(slot, &(offset, len))| {
+            if offset.checked_add(len).is_none() {
+                return Err(IoError::InvalidUri(format!(
+                    "byte range {offset}+{len} overflows u64 for {}",
+                    cogzilla_io::redact_http_url(uri)
+                )));
+            }
+            let len32 = u32::try_from(len).map_err(|_| IoError::ResponseTooLarge {
+                limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
+                actual: Some(len),
+            })?;
+            Ok(TileByteReq {
+                slot,
+                offset,
+                len: len32,
+            })
+        })
+        .collect()
+}
+
+pub(super) async fn fetch_ranges_validated<S: ByteStore>(
+    store: &S,
+    uri: &str,
+    ranges: &[(u64, u64)],
+    validator: Option<&RemoteValidator>,
+) -> Result<Vec<Bytes>, IoError> {
+    let reqs = tile_byte_reqs(uri, ranges)?;
+    store.get_ranges_validated(uri, &reqs, 16, validator).await
+}
+
 fn fill_range_slots(out: &mut [Option<Vec<u8>>], slots: &[usize], raw: Vec<u8>) {
     if let Some((&last, rest)) = slots.split_last() {
         for &s in rest {
@@ -48,7 +83,7 @@ pub(super) fn map_range_fetch_err(
     }
 }
 
-pub(super) async fn fetch_ranges_or_invalidate<S: ZarrByteStore>(
+pub(super) async fn fetch_ranges_or_invalidate<S: ByteStore>(
     store: &S,
     caches: &ZarrCaches,
     uri: &str,
@@ -74,7 +109,7 @@ pub(super) async fn fetch_ranges_or_invalidate<S: ZarrByteStore>(
     }
 }
 
-pub(super) async fn store_get_ranges<S: ZarrByteStore>(
+pub(super) async fn store_get_ranges<S: ByteStore>(
     store: &S,
     caches: &ZarrCaches,
     uri: &str,
@@ -85,7 +120,7 @@ pub(super) async fn store_get_ranges<S: ZarrByteStore>(
     store_get_ranges_validated(store, caches, uri, revision, ranges, allow_not_found, None).await
 }
 
-async fn store_get_ranges_validated<S: ZarrByteStore>(
+async fn store_get_ranges_validated<S: ByteStore>(
     store: &S,
     caches: &ZarrCaches,
     uri: &str,
@@ -161,16 +196,14 @@ async fn store_get_ranges_validated<S: ZarrByteStore>(
                     .iter()
                     .map(|(u, _)| (unique_ranges[*u].0, unique_ranges[*u].1))
                     .collect();
-                match store
-                    .zarr_fetch_ranges_validated(uri, &reqs, remote_val.as_ref())
-                    .await
+                match fetch_ranges_validated(store, uri, &reqs, remote_val.as_ref()).await
                 {
                     Ok(fetched) => {
                         if fetched.len() != owned.len() {
                             let err = Arc::new(IoError::Fs(std::io::Error::new(
                                 std::io::ErrorKind::UnexpectedEof,
                                 format!(
-                                    "zarr_fetch_ranges returned {} items for {} requested ranges",
+                                    "get_ranges returned {} items for {} requested ranges",
                                     fetched.len(),
                                     owned.len()
                                 ),
@@ -287,9 +320,7 @@ async fn store_get_ranges_validated<S: ZarrByteStore>(
                 .iter()
                 .map(|&u| (unique_ranges[u].0, unique_ranges[u].1))
                 .collect();
-            match store
-                .zarr_fetch_ranges_validated(uri, &reqs, remote_val.as_ref())
-                .await
+            match fetch_ranges_validated(store, uri, &reqs, remote_val.as_ref()).await
             {
                 Ok(fetched) => {
                     for (u_idx, data) in misses.into_iter().zip(fetched) {
@@ -312,7 +343,7 @@ async fn store_get_ranges_validated<S: ZarrByteStore>(
     }
 }
 
-pub(super) async fn store_get_object<S: ZarrByteStore>(
+pub(super) async fn store_get_object<S: ByteStore>(
     store: &S,
     caches: &ZarrCaches,
     uri: &str,

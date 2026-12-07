@@ -60,7 +60,7 @@ pub(crate) fn f32_planes_to_raster_buffer(
     }
 }
 
-impl<Z: crate::stac::ZarrByteStore> AssetSlotSource for StacRasterAsset<Z> {
+impl<Z: cogzilla_io::ByteStore> AssetSlotSource for StacRasterAsset<Z> {
     fn as_cog(&self) -> Option<&Arc<OpenedCog>> {
         StacRasterAsset::as_cog(self)
     }
@@ -110,7 +110,7 @@ impl<Z: crate::stac::ZarrByteStore> AssetSlotSource for StacRasterAsset<Z> {
 }
 
 /// Sample one slot (`Cog` or `Zarr`) into a `(w * h)` `f32` plane in `(eff_bbox, eff_crs)`.
-pub async fn sample_slot_plane<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
+pub async fn sample_slot_plane<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &TilerContext<S>,
     asset: &StacRasterAsset<Z>,
     params: &SlotPlaneParams<'_>,
@@ -118,7 +118,7 @@ pub async fn sample_slot_plane<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
     sample_slot_plane_mode(ctx, asset, params, None).await
 }
 
-pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
+pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &TilerContext<S>,
     asset: &StacRasterAsset<Z>,
     params: &SlotPlaneParams<'_>,
@@ -127,7 +127,7 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore, Z: crate::stac::ZarrByteSt
     sample_slot_plane_mode_inner(ctx, asset, params, complex_mode, None, true).await
 }
 
-async fn sample_slot_plane_mode_inner<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
+async fn sample_slot_plane_mode_inner<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &TilerContext<S>,
     asset: &StacRasterAsset<Z>,
     params: &SlotPlaneParams<'_>,
@@ -237,7 +237,7 @@ fn push_checked_slots(
 
 /// Read co-registered `(C, H, W)` [`RasterBuffer`] from arbitrary mixed-resolution / mixed-format
 /// [`StacRasterAsset`]s aligned to `geobox`.
-pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: crate::stac::ZarrByteStore>(
+pub async fn read_mixed_raster_geobox<S: CogBlockStore, Z: cogzilla_io::ByteStore>(
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],
     slot_bands: Option<&[u16]>,
