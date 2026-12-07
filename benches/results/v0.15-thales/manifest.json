@@ -1,0 +1,24 @@
+{
+  "git_commit": "c1152078f660fbc3f540124075e221ddd1c8ac9b",
+  "utc": "2026-12-07T05:26:03.309683+00:00",
+  "cpu_model": "AMD Ryzen Threadripper 3960X 24-Core Processor",
+  "cpu_cores": 48,
+  "gpu": "NVIDIA GeForce RTX 3090 Ti\nNVIDIA GeForce RTX 3090 Ti",
+  "kernel": "Linux thales 7.2.15-1-omarchy #1 SMP PREEMPT_DYNAMIC Mon, 02 Nov 2026 10:32:17 +0000 x86_64 ",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "oha": "oha 1.17.0",
+  "python": "3.12.16",
+  "titiler.core": "2.5.0",
+  "titiler.xarray": "2.5.0",
+  "rasterio": "1.5.2",
+  "zarr": "3.4.2",
+  "trials": 5,
+  "io_trials": 7,
+  "suites": [
+    "io",
+    "cpu",
+    "aimd",
+    "knobs",
+    "gpu"
+  ]
+}

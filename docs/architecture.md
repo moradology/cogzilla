@@ -40,6 +40,7 @@ flowchart TD
 ```
 
 ### Layer 0 — Foundation vocabulary & primitives
+- **`crates/cogzilla-rt`**: Zero-dependency runtime primitives (`ErrorKind`, `WorkingMemoryBudget`, `WorkingMemoryLease`, `WorkError`, `MaybeSend`, `MaybeSync`, `BoxFuture`, telemetry histograms, URI/text/fs helpers) shared across the workspace.
 - **`crates/cogzilla-raster`**: Pure, zero-dependency format-agnostic raster vocabulary (`SampleType`, `Affine2D`, `Bounds`, `Size`, `Crs`, `GeoKeys`, `GcpPoly`, `RpcCoeffs`, `DemAlgorithm`, `slab` pixel buffers, and `mercator`/`TileCoord`) shared across every crate in the workspace.
 - **`crates/cogzilla-lz4`**: Safe, `no_std`, zero-dependency LZ4 block decoder matching `lz4 1.10.0` acceptance rules (used by `cogzilla-zarr` for LZ4 and Blosc decompression).
 
@@ -97,7 +98,7 @@ All dataset access in `cogzilla-tiler` unifies behind the zero-vtable RPITIT [`D
 - **`ZarrReader<S>`** (`cogzilla-tiler/src/zarr/reader.rs`): Zarr v2/v3, sharded, Icechunk, and Kerchunk virtual stores over any `ByteStore`.
 - **`StacReader<S, Z>`** and **`StacMultiEpochReader<S>`** (`cogzilla-tiler/src/stac/reader.rs`): Format-polymorphic single-item (COG + Zarr) and multi-epoch (`t1`..`t4`) STAC readers.
 - **`MosaicReader<S, C>`** and **`MosaicDiffReader<S, C>`** (`cogzilla-tiler/src/mosaic/reader.rs`): Spatial mosaic compositing and 2–4 temporal window differencing over any `SceneCatalog` (MosaicJSON, STAC FeatureCollection, STAC-GeoParquet).
-- **`Arc<R>`** blanket impl and `cogzilla-py`'s **`AnyReader`** enum wrapper for dynamic Python reader dispatch.
+- **`Arc<R>`** blanket impl and `cogzilla_tiler::Dataset<S>` enum wrapper for dynamic reader dispatch (used directly by `cogzilla-py`).
 
 ## Interactive vs. bulk isolation & GPU strip pipelining
 

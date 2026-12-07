@@ -1,8 +1,8 @@
 # cogzilla-zonal
 
-Exact analytical (`exactextract`-style) scanline zonal statistics, band statistics, deterministic histograms, streaming vector zone sources, and `GeoBox` vector label burning for [Cogzilla](https://github.com/moradology/cogzilla).
+Exact analytical (`exactextract`-style) scanline zonal statistics, band statistics, deterministic histograms, and `GeoBox` vector label burning for [Cogzilla](https://github.com/moradology/cogzilla).
 
-Computes unweighted and sub-pixel fractional-coverage / ellipsoidal-area-weighted raster reductions and burns FlatGeobuf/GeoParquet/GeoJSON vector zones onto raster grids for analytics and GeoAI label generation.
+Pure IO-free compute crate for unweighted and sub-pixel fractional-coverage / ellipsoidal-area-weighted raster reductions and rasterizing vector zones onto grids for analytics and GeoAI label generation.
 
 ## Main Public Entry Points
 
