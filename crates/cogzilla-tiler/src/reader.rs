@@ -943,10 +943,20 @@ pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
                 .unwrap_or_else(|| serde_json::json!([[], []])),
         )
     } else {
-        v.get("histogram")
-            .and_then(|h| h.as_array())
-            .and_then(|arr| numeric_histogram_from_json(arr.first()?.as_array()?, arr.get(1)?.as_array()?))
-            .unwrap_or_else(|| BandHistogram::NumericInt(Vec::new(), Vec::new()))
+        match v.get("histogram") {
+            None => BandHistogram::NumericInt(Vec::new(), Vec::new()),
+            Some(h) => match h.as_array().map(Vec::as_slice) {
+                Some([counts_val, edges_val]) => match (counts_val.as_array(), edges_val.as_array())
+                {
+                    (Some(counts), Some(edges)) => numeric_histogram_from_json(counts, edges)
+                        .unwrap_or_else(|| {
+                            BandHistogram::Error("invalid numeric histogram".to_owned())
+                        }),
+                    _ => BandHistogram::Error("invalid numeric histogram shape".to_owned()),
+                },
+                _ => BandHistogram::Error("invalid numeric histogram shape".to_owned()),
+            },
+        }
     };
 
     let mut percentiles = Vec::new();

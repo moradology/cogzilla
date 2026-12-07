@@ -82,21 +82,24 @@ HANDLE_STRUCTS = (
     ("TilerContext", "cogzilla-tiler"),
     ("RasterBuffer", "cogzilla-tiler"),
 )
-# Symbols legitimately re-exported by a mid-layer crate (`cogzilla_io`) from `cogzilla_rt`
-# and then re-exported at `cogzilla_tiler` root (same underlying type, not a collision).
-TRANSITIVE_RT_REEXPORTS = frozenset({"ErrorKind", "MaybeSend"})
+# Symbols legitimately re-exported by a mid-layer crate from `cogzilla_rt`
+# and then re-exported at `cogzilla_tiler` root (mapped to exact expected origin path).
+TRANSITIVE_RT_REEXPORTS: dict[str, str] = {
+    "ErrorKind": "crate::error::ErrorKind",
+    "MaybeSend": "cogzilla_io::MaybeSend",
+}
 # Symbols legitimately re-exported by a mid-layer crate from `cogzilla_raster` and
-# then re-exported at `cogzilla_tiler` root (same underlying type, not a collision).
-TRANSITIVE_RASTER_REEXPORTS = frozenset({
-    "Affine2D",
-    "Crs",
-    "DemAlgorithm",
-    "LonSpan",
-    "PansharpenParams",
-    "RpcCoeffs",
-    "TileCoord",
-    "WEB_MERCATOR_MAX_LAT",
-})
+# then re-exported at `cogzilla_tiler` root (mapped to exact expected origin path).
+TRANSITIVE_RASTER_REEXPORTS: dict[str, str] = {
+    "Affine2D": "cogzilla_raster::Affine2D",
+    "Crs": "cogzilla_proj::Crs",
+    "DemAlgorithm": "cogzilla_kernel::DemAlgorithm",
+    "LonSpan": "cogzilla_proj::LonSpan",
+    "PansharpenParams": "cogzilla_kernel::PansharpenParams",
+    "RpcCoeffs": "cogzilla_tiff::RpcCoeffs",
+    "TileCoord": "cogzilla_proj::TileCoord",
+    "WEB_MERCATOR_MAX_LAT": "cogzilla_proj::WEB_MERCATOR_MAX_LAT",
+}
 
 
 def load_cargo_metadata() -> dict[str, Any]:
@@ -626,12 +629,12 @@ def measure_root_export_name_collisions(crates_dir: pathlib.Path) -> list[str]:
     hits: list[str] = []
     for name in sorted(set(raster_exp) & set(tiler_exp)):
         src = tiler_exp[name]
-        if "cogzilla_raster" in src or name in TRANSITIVE_RASTER_REEXPORTS:
+        if "cogzilla_raster" in src or TRANSITIVE_RASTER_REEXPORTS.get(name) == src:
             continue
         hits.append(f"{name}: raster({raster_exp[name]}) vs tiler({src})")
     for name in sorted(set(rt_exp) & set(tiler_exp)):
         src = tiler_exp[name]
-        if "cogzilla_rt" in src or name in TRANSITIVE_RT_REEXPORTS:
+        if "cogzilla_rt" in src or TRANSITIVE_RT_REEXPORTS.get(name) == src:
             continue
         hits.append(f"{name}: rt({rt_exp[name]}) vs tiler({src})")
     return hits
