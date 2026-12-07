@@ -118,6 +118,11 @@ Vector GeoJSON isoline extraction (`GET /{cog,stac,zarr}/contours` and `GET /*/t
 
 A box, feature or statistics read into another projection with a smoothing method (`bilinear`, `cubic`, `average`, `lanczos`, ...) is, in rio-tiler, a read of a GDAL warped VRT at a size. GDAL chooses the overview by the least-reduced axis, as cogzilla does, but measures it in the VRT's own pixels: square in degrees (or Web Mercator metres), sized from the raster's diagonal. In degrees a pixel of longitude is shorter on the ground than one of latitude by `cos(latitude)`, so away from the equator GDAL can read an overview coarser than the output's pixels across. For example, a 64×43 box at 45.7°N has pixels of 146 m across and 207 m down; GDAL reads Sentinel-2's 160 m overview, and cogzilla reads the 80 m one with a kernel widened to each pixel's footprint. Whether GDAL drops a level then depends on the box's aspect: a 64×64 box over the same ground reads 80 m in both.
 
+### 1.14 Chunked / Missing-`Content-Length` HTTPS Zarr v3 Stores
+
+- **TiTiler (`titiler.xarray` 2.5 / `obstore`):** Opening an HTTPS Zarr v3 store whose CDN serves `zarr.json` with chunked transfer encoding and no `Content-Length` header (for example, `https://data.dynamical.org/noaa/gfs/forecast/latest.zarr`) fails with `500 Internal Server Error` (`obstore.exceptions.GenericError: Content-Length Header missing from response`).
+- **`cogzilla`:** Reads chunked HTTPS metadata and shard/chunk responses natively without requiring `Content-Length`, so CDN-backed Zarr v3 stores work out of the box.
+
 cogzilla keeps its choice. Against the area mean of the 10 m pixels (the ideal value of each output pixel), cogzilla's 64×43 box has RMSE 35 to 53 under `average`, `bilinear`, `cubic` and `lanczos`. GDAL's choice, made by titiler-pgstac or tried in cogzilla, has RMSE 70 to 88 for the same requests, and is blurrier: its spread is 211 to 226 against 247. So where the two choices differ, cogzilla's pictures and statistics are expected to differ from TiTiler's by being sharper (as in that test): 31 to 40 dB from titiler-pgstac at such sizes, with a higher `std` and a wider range. Where they agree (a 64×64 or 300×200 box), they match TiTiler's to 56 to 70 dB.
 
 ### 1.14 Native Zero-GDAL Zarr v2/v3 Support (`/zarr/*`, PR #359)
