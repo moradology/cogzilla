@@ -323,28 +323,29 @@ impl DemRowSampler<'_, '_> {
             });
             return;
         }
-        match (mode, clean) {
+        match (mode, clean, wide) {
             (
                 ResampleMode::Bilinear
                 | ResampleMode::Cubic
                 | ResampleMode::CubicSpline
                 | ResampleMode::Lanczos,
                 _,
-            ) if let Some(wide) = wide => fill(u, v, out, |u, v| wide.sample(src, u, v)),
-            (ResampleMode::Bilinear, true) => {
+                Some(wide),
+            ) => fill(u, v, out, |u, v| wide.sample(src, u, v)),
+            (ResampleMode::Bilinear, true, _) => {
                 fill(u, v, out, |u, v| sample_bilinear::<true>(src, u, v))
             }
-            (ResampleMode::Bilinear, false) => {
+            (ResampleMode::Bilinear, false, _) => {
                 fill(u, v, out, |u, v| sample_bilinear::<false>(src, u, v))
             }
-            (ResampleMode::Nearest, true) => {
+            (ResampleMode::Nearest, true, _) => {
                 fill(u, v, out, |u, v| sample_nearest::<true>(src, u, v))
             }
-            (ResampleMode::Nearest, false) => {
+            (ResampleMode::Nearest, false, _) => {
                 fill(u, v, out, |u, v| sample_nearest::<false>(src, u, v))
             }
-            (ResampleMode::Cubic, _) => fill(u, v, out, |u, v| sample_cubic(src, u, v)),
-            (other, _) => fill(u, v, out, |u, v| {
+            (ResampleMode::Cubic, _, _) => fill(u, v, out, |u, v| sample_cubic(src, u, v)),
+            (other, _, _) => fill(u, v, out, |u, v| {
                 sample_general_unwidened(src, u, v, sx, sy, other)
             }),
         }
