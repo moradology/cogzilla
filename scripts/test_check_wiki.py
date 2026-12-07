@@ -214,6 +214,10 @@ class TestCheckWiki(unittest.TestCase):
             out = stdout.getvalue()
             self.assertIn("docs/engineering/invariants/eof.md", out)
             self.assertIn("docs/engineering/runbooks/testing.md", out)
+            self.assertLess(
+                out.index("docs/engineering/invariants/eof.md"),
+                out.index("docs/engineering/runbooks/testing.md"),
+            )
 
     def test_long_page_warns_but_exits_zero(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

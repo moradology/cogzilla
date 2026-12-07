@@ -483,6 +483,8 @@ def lookup_pages_for_paths(
         ):
             seen.add(page.rel_path)
             matched.append(page)
+    kind_priority = {"invariant": 0, "crate": 1, "runbook": 2, "index": 3}
+    matched.sort(key=lambda p: (kind_priority.get(p.kind, 99), p.rel_path))
     return matched
 
 
