@@ -11,7 +11,7 @@ use crate::source::BandSource;
 use super::{
     AxisTapTable, OutputFormat, ResampleMode, RgbStyle, SCRATCH, SeparableTables, coord_plan_scale,
     empty_tile_bytes, encode_rgba_or_rgb_tail, fast_floor_i32, nearest_block_index, nearest_index, fill_uv_row, for_each_pixel_in_row,
-    plan_separable_conv_scale, rescale_u8, safe_rescale_denom, sample_bilinear, sample_cubic,
+    plan_separable_conv_scale, rescale_u8, safe_rescale_denom, sample_bilinear, sample_bilinear_outlined, sample_cubic,
     sample_general_unwidened, sample_nearest, sample_val, widened_plane,
     widened_plane_separable_into_with_tables, widened_rgb_separable_stream_clean,
 };
@@ -844,17 +844,17 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                         )
                     } else {
                         (
-                            sample_bilinear::<true>(s0, u, v),
-                            sample_bilinear::<true>(s1, u, v),
-                            sample_bilinear::<true>(s2, u, v),
+                            sample_bilinear_outlined::<true>(s0, u, v),
+                            sample_bilinear_outlined::<true>(s1, u, v),
+                            sample_bilinear_outlined::<true>(s2, u, v),
                         )
                     }
                 }
             } else {
                 (
-                    sample_bilinear::<true>(s0, u, v),
-                    sample_bilinear::<true>(s1, u, v),
-                    sample_bilinear::<true>(s2, u, v),
+                    sample_bilinear_outlined::<true>(s0, u, v),
+                    sample_bilinear_outlined::<true>(s1, u, v),
+                    sample_bilinear_outlined::<true>(s2, u, v),
                 )
             };
             let off = px * 3;
@@ -867,9 +867,9 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
 
     // Fallback for heterogeneous band grids
     for_each_pixel_in_row(plan, py, |px, u, v| {
-        let r = sample_bilinear::<true>(&srcs[0], u, v);
-        let g = sample_bilinear::<true>(&srcs[1], u, v);
-        let b = sample_bilinear::<true>(&srcs[2], u, v);
+        let r = sample_bilinear_outlined::<true>(&srcs[0], u, v);
+        let g = sample_bilinear_outlined::<true>(&srcs[1], u, v);
+        let b = sample_bilinear_outlined::<true>(&srcs[2], u, v);
         let off = px * 3;
         row_rgb[off] = rescale_u8(r, inv[0], mins[0]);
         row_rgb[off + 1] = rescale_u8(g, inv[1], mins[1]);
@@ -1132,10 +1132,15 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
         && s2.scale_offset().is_none();
 
     if !aligned {
+        let sample = if BILINEAR {
+            sample_bilinear_outlined::<false>
+        } else {
+            sample_nearest::<false>
+        };
         for_each_pixel_in_row(plan, py, |px, u, v| {
-            let r = sample_val::<BILINEAR, false>(s0, u, v);
-            let g = sample_val::<BILINEAR, false>(s1, u, v);
-            let b = sample_val::<BILINEAR, false>(s2, u, v);
+            let r = sample(s0, u, v);
+            let g = sample(s1, u, v);
+            let b = sample(s2, u, v);
             write_rgb_nonclean_px(row_rgba, px * 4, [r, g, b], inv, mins, fill);
         });
         return;
@@ -1243,9 +1248,9 @@ fn sample_rgb_row_nonclean<const N: usize, const BILINEAR: bool>(
                     return;
                 }
             }
-            let r = sample_bilinear::<false>(s0, u, v);
-            let g = sample_bilinear::<false>(s1, u, v);
-            let b = sample_bilinear::<false>(s2, u, v);
+            let r = sample_bilinear_outlined::<false>(s0, u, v);
+            let g = sample_bilinear_outlined::<false>(s1, u, v);
+            let b = sample_bilinear_outlined::<false>(s2, u, v);
             write_rgb_nonclean_px(row_rgba, off, [r, g, b], inv, mins, fill);
         });
     }

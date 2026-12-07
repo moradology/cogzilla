@@ -1088,6 +1088,12 @@ impl CrsModel {
         })
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    pub(crate) fn project_from_3857_outlined(&self, mx: f64, my: f64) -> (f64, f64) {
+        self.from_3857(mx, my)
+    }
+
     /// Estimate the target pixel resolution `(rx, ry)` in source CRS units at the center of an XYZ tile,
     /// used to select the optimal COG overview IFD. Falls back to interior quadrant probes if the
     /// tile center falls outside the projection domain (e.g. UTM at low zoom).
@@ -1099,9 +1105,9 @@ impl CrsModel {
         let probe = |fx: f64, fy: f64| -> (f64, f64) {
             let cx = min_x + fx * (max_x - min_x);
             let cy = min_y + fy * (max_y - min_y);
-            let (x0, y0) = self.from_3857(cx, cy);
-            let (xx, yx) = self.from_3857(cx + dx, cy);
-            let (xy, yy) = self.from_3857(cx, cy - dy);
+            let (x0, y0) = self.project_from_3857_outlined(cx, cy);
+            let (xx, yx) = self.project_from_3857_outlined(cx + dx, cy);
+            let (xy, yy) = self.project_from_3857_outlined(cx, cy - dy);
             let rx = ((xx - x0).powi(2) + (yx - y0).powi(2)).sqrt();
             let ry = ((xy - x0).powi(2) + (yy - y0).powi(2)).sqrt();
             (rx, ry)
@@ -1551,7 +1557,8 @@ impl CrsModel {
     }
 
     /// Affine-only fast path for [`Self::wgs84_bounds`] (edge samples + pole check).
-    #[inline(always)]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn wgs84_bounds_affine(&self, pixel_to_crs: &Affine2D, width: u32, height: u32) -> [f64; 4] {
         let w = width as f64;
         let h = height as f64;

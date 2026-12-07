@@ -895,6 +895,16 @@ fn fast_floor_i32(x: f32) -> (i32, f32) {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+pub(crate) fn sample_bilinear_outlined<const CLEAN: bool>(
+    src: &BandSource<'_>,
+    u: f32,
+    v: f32,
+) -> f32 {
+    sample_bilinear::<CLEAN>(src, u, v)
+}
+
 #[inline(always)]
 fn sample_bilinear<const CLEAN: bool>(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
     if CLEAN || (src.scale_offset().is_some() && src.clean_interpolation() && u >= 0.0 && v >= 0.0) {
@@ -1050,6 +1060,12 @@ pub fn sample_cubic(src: &BandSource<'_>, u: f32, v: f32) -> f32 {
         }
     }
 
+    sample_cubic_checked(src, p)
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+fn sample_cubic_checked(src: &BandSource<'_>, p: stencil::PointStencil<f32>) -> f32 {
     p.cubic(|x, y| src.sample_checked(x as i32, y as i32))
 }
 
@@ -1347,7 +1363,7 @@ impl ResampleFloat for f32 {
     #[inline(always)] fn total_cmp(&self, other: &Self) -> std::cmp::Ordering { f32::total_cmp(self, other) }
     #[inline(always)] fn lerp(lo: Self, hi: Self, frac: f64) -> Self { let f = frac as f32; lo * (1.0 - f) + hi * f }
     #[inline(always)] fn sample_nearest_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { sample_nearest::<false>(src, u, v) }
-    #[inline(always)] fn sample_bilinear_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { sample_bilinear::<false>(src, u, v) }
+    #[inline(always)] fn sample_bilinear_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { sample_bilinear_outlined::<false>(src, u, v) }
     #[inline(always)] fn sample_cubic_point(src: &BandSource<'_>, u: Self, v: Self) -> Self { sample_cubic(src, u, v) }
     #[inline(always)] fn cubic_spline_weights(t: Self) -> [Self; 4] { cubic_spline_weights(t) }
     #[inline(always)] fn lanczos3_weight(x: Self) -> Self { lanczos3_weight(x) }

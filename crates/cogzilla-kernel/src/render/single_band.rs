@@ -16,7 +16,7 @@ use super::{
     AxisTapTable, OutputFormat, ResampleMode, SCRATCH, SeparableTables, SingleBandStyle,
     SingleBlockRef, build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes,
     encode_rgba_or_rgb_tail_wh, fast_floor_i32, nearest_block_index, nearest_index, for_each_pixel_in_row, plan_separable_conv_scale,
-    render_eval_fn, render_plane_single, rescale_u8, safe_rescale_denom, sample_bilinear,
+    render_eval_fn, render_plane_single, rescale_u8, safe_rescale_denom, sample_bilinear_outlined,
     sample_cubic, sample_general_unwidened, sample_val, widened_plane,
     widened_plane_separable_into_with_tables,
 };
@@ -415,7 +415,7 @@ impl<const N: usize> SeparableBilinearPlan<N> {
 
         let Some((gy, ly)) = interior_y else {
             for px in 0..N {
-                out[px] = sample_bilinear::<CLEAN>(src, u[px], vy);
+                out[px] = sample_bilinear_outlined::<CLEAN>(src, u[px], vy);
             }
             return;
         };
@@ -430,7 +430,7 @@ impl<const N: usize> SeparableBilinearPlan<N> {
         for run in &self.runs {
             if run.gx == u32::MAX {
                 for px in run.start..run.end {
-                    out[px] = sample_bilinear::<CLEAN>(src, u[px], vy);
+                    out[px] = sample_bilinear_outlined::<CLEAN>(src, u[px], vy);
                 }
                 continue;
             }
@@ -459,7 +459,7 @@ impl<const N: usize> SeparableBilinearPlan<N> {
                 }
                 Some(_) => {
                     for px in run.start..run.end {
-                        out[px] = sample_bilinear::<CLEAN>(src, u[px], vy);
+                        out[px] = sample_bilinear_outlined::<CLEAN>(src, u[px], vy);
                     }
                 }
             }

@@ -151,7 +151,8 @@ fn eval_footprint_pair(
 /// Resample a complex [`BandSource`] in Cartesian `(re, im)` coordinates
 /// before nonlinear projection. Min, Max and quantiles return a NaN pair because complex
 /// samples have no ordering. Mode retains its historical footprint-average behavior.
-#[inline]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
 pub fn sample_complex_pair_scaled(
     src: &BandSource<'_>,
     u: f32,

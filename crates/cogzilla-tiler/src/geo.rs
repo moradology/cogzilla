@@ -306,31 +306,10 @@ pub fn tile_box_intersects_cog(
     let lon_domain = src_crs.lon_domain(&full.pixel_to_crs, full.width);
 
     let dst_pt_in_src = |dx: f64, dy: f64| -> bool {
-        let (sx, sy) = match dst_crs {
-            CrsModel::Epsg3857 => src_crs.from_3857(dx, dy),
-            CrsModel::Geographic => {
-                let lon = if dx > 180.0 {
-                    dx - 360.0
-                } else if dx < -180.0 {
-                    dx + 360.0
-                } else {
-                    dx
-                };
-                src_crs.from_lonlat_deg(lon, dy)
-            }
-            other => {
-                let (lon, lat) = other.to_lonlat_deg(dx, dy);
-                if lon.is_finite() && lat.is_finite() {
-                    src_crs.from_lonlat_deg(lon, lat)
-                } else {
-                    return false;
-                }
-            }
-        };
+        let (sx, sy) = dst_to_src_crs(dst_crs, src_crs, lon_domain, dx, dy);
         if !sx.is_finite() || !sy.is_finite() {
             return false;
         }
-        let sx = lon_domain.wrap_lon_into_domain(sx);
         let (col, row) = full.crs_to_pixel_pt(sx, sy);
         col.is_finite()
             && row.is_finite()
