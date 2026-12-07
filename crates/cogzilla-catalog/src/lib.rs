@@ -59,6 +59,8 @@ pub mod cql2;
 pub mod datetime;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod geoparquet;
+pub mod zones;
+pub mod zones_parquet;
 
 /// Error returned by catalog loading, CQL2 parsing, and GeoParquet querying.
 #[derive(Debug, Error)]

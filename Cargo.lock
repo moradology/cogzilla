@@ -538,12 +538,14 @@ name = "cogzilla-catalog"
 version = "0.14.0"
 dependencies = [
  "ahash",
+ "bytes",
  "cogzilla-codec",
  "cogzilla-io",
  "cogzilla-parquet",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-rt",
+ "cogzilla-zonal",
  "futures-util",
  "serde_json",
  "thiserror 2.0.21",
@@ -894,18 +896,12 @@ dependencies = [
 name = "cogzilla-zonal"
 version = "0.14.0"
 dependencies = [
- "bytes",
- "cogzilla-codec",
- "cogzilla-io",
  "cogzilla-kernel",
- "cogzilla-parquet",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-rt",
- "cogzilla-tiff",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]

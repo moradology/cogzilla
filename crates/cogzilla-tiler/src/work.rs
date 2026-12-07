@@ -143,6 +143,7 @@ pub(crate) fn ifd_decoded_blocks_bytes(ifd: &IfdMeta, n_blocks: usize) -> Option
 /// item has finished, then gets one attempt on its own, so an item that fits alone never fails
 /// because a sibling held memory.
 #[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
+#[cfg_attr(not(any(feature = "zones", feature = "server-compat", test)), allow(dead_code))]
 pub async fn run_batch_with_busy_fallback<T, E, F, Fut, B, J>(
     n: usize,
     concurrency: usize,

@@ -2,7 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
-use cogzilla_zonal::zones::{ZoneGeometry, ZoneValue};
+use cogzilla_catalog::zones::{ZoneGeometry, ZoneValue};
 
 use crate::cog::TilerContext;
 use crate::cog_reader::CogReader;

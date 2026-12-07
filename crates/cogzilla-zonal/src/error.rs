@@ -1,6 +1,6 @@
 //! Typed error model for `cogzilla-zonal`.
 
-pub use cogzilla_io::ErrorKind;
+pub use cogzilla_rt::ErrorKind;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -17,8 +17,6 @@ pub enum ZonalError {
     UnsupportedGeometry { kind: &'static str, mode: &'static str },
     #[error("burned label tensor size {requested_bytes} bytes exceeds cap {max_bytes} bytes")]
     AllocationLimitExceeded { requested_bytes: usize, max_bytes: usize },
-    #[error("I/O error: {0}")]
-    Io(#[from] cogzilla_io::IoError),
 }
 
 impl ZonalError {
@@ -31,7 +29,6 @@ impl ZonalError {
             | Self::InvalidClassId { .. } => ErrorKind::InvalidInput,
             Self::UnsupportedGeometry { .. } => ErrorKind::Unsupported,
             Self::AllocationLimitExceeded { .. } => ErrorKind::LimitExceeded,
-            Self::Io(err) => err.kind(),
         }
     }
 }

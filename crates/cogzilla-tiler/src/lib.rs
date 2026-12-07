@@ -307,12 +307,14 @@ pub use cogzilla_zarr::{
     ZarrErrorKind, ZarrGeo, ZarrHierarchy, ZarrNode, ZarrStore, parse_sel_params,
     read_coord_1d_values, resolve_sel_indices_values,
 };
-#[cfg(feature = "parquet")]
-pub use cogzilla_zonal::wkb_to_zone_geometry;
+#[cfg(feature = "zones")]
+pub use cogzilla_catalog::zones;
+#[cfg(feature = "zones")]
+pub use cogzilla_catalog::zones_parquet::wkb_to_zone_geometry;
 pub use cogzilla_zonal::{
     BurnMerge, BurnMode, BurnedLabels, MAX_POLYGON_VERTICES, PolygonMask, StatsOptions, ZonalError,
     burn_zones_to_grid, compute_f32_band_stats, extract_geojson_crs, quantile_linear_type7_f32,
-    zone_value_to_json, zones,
+    zone_value_to_json,
 };
 
 pub use crate::algorithms::{
@@ -392,10 +394,11 @@ pub use crate::zarr::{
 };
 #[cfg(feature = "mosaic")]
 pub use crate::zonal_ext::{MosaicFoldStatsParams, compute_native_exact_mosaic_fold_stats};
+pub use crate::zonal_ext::{MultiCogExprStatsParams, compute_native_exact_multi_cog_expr_stats};
+#[cfg(feature = "zones")]
 pub use crate::zonal_ext::{
-    MultiCogExprStatsParams, ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox,
+    ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox,
     compute_dataset_polygon_stats, compute_dataset_polygon_stats_with_mode,
-    compute_dataset_zone_stats, compute_dataset_zone_stats_with_mode,
-    compute_native_exact_multi_cog_expr_stats, open_zone_stream,
+    compute_dataset_zone_stats, compute_dataset_zone_stats_with_mode, open_zone_stream,
     parse_crs_identifier,
 };

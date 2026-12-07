@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::ExprProgram;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
-use cogzilla_zonal::zones::{ZoneGeometry, ZoneValue};
+use cogzilla_catalog::zones::{ZoneGeometry, ZoneValue};
 
 fn make_cog(vals: &[f32], w: u32, h: u32, bbox: [f64; 4]) -> Vec<u8> {
     GeoTiffBuilder::new(w, h)

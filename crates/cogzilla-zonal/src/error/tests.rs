@@ -1,5 +1,4 @@
 use super::*;
-use cogzilla_io::IoError;
 
 #[test]
 fn zonal_error_kind_classifies_every_variant() {
@@ -35,21 +34,5 @@ fn zonal_error_kind_classifies_every_variant() {
         }
         .kind(),
         ErrorKind::LimitExceeded
-    );
-    assert_eq!(
-        ZonalError::Io(IoError::Forbidden("https://blocked".into())).kind(),
-        ErrorKind::Forbidden
-    );
-    assert_eq!(
-        ZonalError::Io(IoError::HttpStatus {
-            status: 404,
-            url: "https://ex/zones.fgb".into(),
-        })
-        .kind(),
-        ErrorKind::NotFound
-    );
-    assert_eq!(
-        ZonalError::Io(IoError::UpstreamTimeout("5s".into())).kind(),
-        ErrorKind::Timeout
     );
 }

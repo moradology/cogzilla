@@ -147,7 +147,7 @@ fn gcp_nonlinear_warp_line_measurement_uses_gcp_poly_not_affine() {
         .build();
     ifd.gcp_poly = Some(Box::new(gcp_poly));
 
-    let proj = project_mask_to_ifd(&pm, &crs, &ifd, false, true, pm.vertex_count()).unwrap();
+    let proj = project_mask_to_grid(&pm, &crs, &grid_desc(&ifd), false, true, pm.vertex_count()).unwrap();
     let geom_gcp = ExactGeomContext::build(&proj, &crs, &ifd.pixel_to_crs, ifd.gcp_poly.as_deref())
         .expect("build with GCP poly");
     let geom_aff = ExactGeomContext::build(&proj, &crs, &ifd.pixel_to_crs, None)

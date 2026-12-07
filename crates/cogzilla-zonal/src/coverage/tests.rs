@@ -1,5 +1,4 @@
 use super::*;
-use cogzilla_tiff::IfdMeta;
 
 fn sq(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Vec<(f64, f64)>> {
     vec![vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]]
@@ -66,7 +65,7 @@ fn translated_unit_cell_keeps_its_orientation_and_coverage() {
 fn rotated_ifd_longitude_wrap_reaches_bottom_row() {
     let ifd = test_ifd(2, 2, Affine2D::from_gdal([178.0, 0.1, 2.0, 2.0, 0.0, -1.0]));
     let pm = mask_from_geom("Point", serde_json::json!([-178.95, 0.5]));
-    let window = project_mask_to_ifd(&pm, &CrsModel::Geographic, &ifd, true, false, 1).unwrap();
+    let window = project_mask_to_grid(&pm, &CrsModel::Geographic, &ifd, true, false, 1).unwrap();
     let (x, y) = window.pts_px[0];
     assert!((x - 0.5).abs() < 1e-10 && (y - 1.5).abs() < 1e-10);
     assert_eq!((window.c0, window.c1, window.r0, window.r1), (0, 2, 1, 2));
@@ -232,10 +231,8 @@ fn planar_parts_align_mixed_periodic_longitude_frames() {
     assert!((union - 100.0).abs() < 1e-9, "expected 100.0, got {union}");
 }
 
-fn test_ifd(width: u32, height: u32, p2c: Affine2D) -> IfdMeta {
-    cogzilla_tiff::fixture::IfdMetaBuilder::new(width, height)
-        .pixel_to_crs(p2c)
-        .build()
+fn test_ifd(width: u32, height: u32, p2c: Affine2D) -> GridDesc<'static> {
+    GridDesc { width, height, pixel_to_crs: p2c, gcp_poly: None }
 }
 
 #[test]

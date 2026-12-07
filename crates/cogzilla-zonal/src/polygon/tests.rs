@@ -1,5 +1,5 @@
 use super::*;
-use crate::zones::{ZoneGeometry, ZoneValue};
+use crate::zone_types::{ZoneGeometry, ZoneValue};
 use serde_json::json;
 
 #[test]

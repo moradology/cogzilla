@@ -9,7 +9,7 @@ Computes unweighted and sub-pixel fractional-coverage / ellipsoidal-area-weighte
 - **Band & tile statistics**: `BandStats`, `BandStatsAcc`, `BandStatsFinalize`, `TileTransformParams`, `TileStrideWindow`, `StatsOptions`, `compute_f64_band_stats`, `compute_f32_band_stats`, `compute_weighted_step_band_stats`, `quantile_linear_type7`.
 - **Exact polygon & coverage-weighted zonal statistics**: `PolygonMask`, `WeightedStatsParams`, `compute_weighted_band_stats_with_params`, `compute_weighted_f64_band_stats_with_params`, `compute_exact_grid_polygon_stats`, `compute_exact_grid_polygon_stats_in_crs`, `StreamingZonalAcc`.
 - **Histograms**: `BandHistogram`, `Binner`, `AscendingBins` — linear and custom-edge histogram builders.
-- **Streaming zone sources**: `zones`, `ZoneSource`, `ZoneFeature`, `ZoneGeometry`, `FgbZoneSource`, `GeoparquetZoneSource` *(requires `parquet`)* — streaming spatial-index vector zone readers.
+- **Zone value types**: `ZoneFeature`, `ZoneGeometry`, `ZoneValue` — pure feature types; the streaming FlatGeobuf/GeoParquet readers live in `cogzilla-catalog::zones`.
 - **Vector-to-raster label burning**: `burn_zones_to_grid`, `burn_zone_iter_to_grid`, `BurnMode`, `BurnedLabels` — mask, class-ID, instance-ID, and fractional-coverage burning.
 
 ## Installation
@@ -18,11 +18,7 @@ Computes unweighted and sub-pixel fractional-coverage / ellipsoidal-area-weighte
 cargo add cogzilla-zonal
 ```
 
-For a pure-Rust / `wasm32-unknown-unknown` build without native Tokio I/O:
-
-```sh
-cargo add cogzilla-zonal --no-default-features --features parquet
-```
+The crate is pure, IO-free compute and builds for `wasm32-unknown-unknown` unchanged.
 
 Requires Rust **1.88+**.
 
@@ -74,11 +70,7 @@ assert_eq!(burned, BurnedLabels::I32 { data: vec![1, 1, 1, 1], width: 2, height:
 
 ## Features & Toolchain Requirements
 
-- `default` = `["native-io", "parquet"]`
-- `native-io` — enables `cogzilla-io/native-io` for remote/local async zone fetching.
-- `parquet` — enables `GeoparquetZoneSource` via `cogzilla-parquet`.
-- `test-util` — enables test helper utilities.
-- Disable `native-io` for `wasm32` or pure in-memory computation without native I/O dependencies.
+No Cargo features; the crate has no I/O dependencies.
 
 ## Pre-1.0 Compatibility
 

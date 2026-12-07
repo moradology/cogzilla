@@ -5,7 +5,7 @@ use cogzilla_parquet::{
     CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition,
 };
 
-use crate::zone_types::{ZoneGeometry, ZoneValue};
+use cogzilla_zonal::zone_types::{ZoneGeometry, ZoneValue};
 
 /// Column definition for [`build_geoparquet`].
 #[derive(Debug, Clone)]

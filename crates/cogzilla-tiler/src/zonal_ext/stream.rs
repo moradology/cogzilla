@@ -11,7 +11,7 @@ use std::sync::Arc;
 use cogzilla_io::{ByteStore, MaybeSend, MaybeSync};
 use cogzilla_proj::CrsModel;
 use cogzilla_tms::GeoBox;
-use cogzilla_zonal::zones::{
+use cogzilla_catalog::zones::{
     SpatialFilter, ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneSource,
 };
 use cogzilla_zonal::{
@@ -109,7 +109,6 @@ pub fn parse_crs_identifier(raw: &str) -> Result<CrsModel, TilerError> {
     )))
 }
 
-#[cfg(feature = "parquet")]
 fn non_wgs84_epsg(code: u16, label: &str) -> Result<Option<CrsModel>, TilerError> {
     let model = CrsModel::from_epsg(code)
         .map_err(|e| TilerError::BadRequest(format!("unsupported {label} EPSG:{code}: {e}")))?;
@@ -167,7 +166,6 @@ pub fn resolve_zone_crs_and_bbox(
     } else if let Some(info) = zone_crs {
         match info {
             ZoneCrsInfo::Fgb(meta) => resolve_fgb_meta_crs(meta)?,
-            #[cfg(feature = "parquet")]
             ZoneCrsInfo::GeoParquet(geo_crs) => resolve_geoparquet_crs(geo_crs)?,
         }
     } else {
@@ -243,7 +241,6 @@ pub fn resolve_zone_crs_and_bbox(
     Ok((effective_crs, spatial_filter))
 }
 
-#[cfg(feature = "parquet")]
 fn validate_geoparquet_projjson(
     raw: &serde_json::Value,
     code: u16,
@@ -257,7 +254,6 @@ fn validate_geoparquet_projjson(
     })
 }
 
-#[cfg(feature = "parquet")]
 fn resolve_geoparquet_crs(
     crs_state: &cogzilla_parquet::GeoCrsState,
 ) -> Result<Option<CrsModel>, TilerError> {
@@ -764,7 +760,7 @@ pub async fn compute_dataset_zone_stats_with_mode<S: ByteStore, R: DatasetReader
     Ok(records)
 }
 
-#[cfg(all(test, feature = "parquet"))]
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

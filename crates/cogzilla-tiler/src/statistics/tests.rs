@@ -335,7 +335,7 @@ async fn statistics_native_f64_unscale_preserves_f64_scale_offset_precision_1698
 async fn explicit_dims_polygon_burn_reserves_actual_peak_and_scopes_lease_1904() {
     use super::estimate_all_touched_burn_bytes;
     use cogzilla_rt::{WorkError, WorkingMemoryBudget};
-    use cogzilla_zonal::{PolygonMask, zones::ZoneGeometry};
+    use cogzilla_zonal::{PolygonMask, zone_types::ZoneGeometry};
 
     // 1024x1024 explicit-dims burn allocates N (1 MiB bool mask) + 24*N + 8*H (~24 MiB)
     // ≈ 25 MiB (previously under-charged as N/8 = 128 KiB).

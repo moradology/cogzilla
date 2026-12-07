@@ -284,7 +284,6 @@ async fn unindexed_fgb_and_parquet_501() {
     let _ = std::fs::remove_file(&tmp);
 }
 
-#[cfg(feature = "parquet")]
 #[tokio::test]
 async fn geoparquet_wkb_all_types_id_coercion_pruning_and_geoarrow_501() {
     use crate::zones_parquet::test_parquet_builder::{
@@ -503,7 +502,6 @@ async fn geoparquet_wkb_all_types_id_coercion_pruning_and_geoarrow_501() {
     let _ = std::fs::remove_file(&extless_tmp);
 }
 
-#[cfg(feature = "parquet")]
 #[tokio::test]
 async fn memory_byte_store_reads_fgb_and_geoparquet_zones() {
     use cogzilla_io::MemoryByteStore;

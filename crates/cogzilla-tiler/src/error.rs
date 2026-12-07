@@ -62,7 +62,7 @@ impl From<ZarrError> for TilerError {
     }
 }
 
-#[cfg(feature = "mosaic")]
+#[cfg(feature = "zones")]
 impl From<cogzilla_catalog::CatalogError> for TilerError {
     fn from(err: cogzilla_catalog::CatalogError) -> Self {
         match err {
@@ -84,7 +84,6 @@ impl From<cogzilla_catalog::CatalogError> for TilerError {
 impl From<cogzilla_zonal::ZonalError> for TilerError {
     fn from(err: cogzilla_zonal::ZonalError) -> Self {
         match err {
-            cogzilla_zonal::ZonalError::Io(e) => e.into(),
             cogzilla_zonal::ZonalError::AllocationLimitExceeded { .. } => {
                 Self::PayloadTooLarge(err.to_string())
             }

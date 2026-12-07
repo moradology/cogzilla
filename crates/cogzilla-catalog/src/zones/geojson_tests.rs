@@ -148,7 +148,6 @@ fn geojson_value_and_seq_parsing_and_bbox_filter() {
     ));
 }
 
-#[cfg(feature = "parquet")]
 #[tokio::test]
 async fn geoparquet_zones_rejects_20000_deep_schema_with_invalid_zone_and_stays_alive() {
     use cogzilla_io::MemoryByteStore;

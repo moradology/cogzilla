@@ -8,13 +8,18 @@ use std::sync::Arc;
 #[cfg(feature = "mosaic")]
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::OpenedCog;
+#[cfg(feature = "zones")]
 use cogzilla_proj::CrsModel;
 use cogzilla_rt::WorkingMemorySite;
 use cogzilla_tiff::PlanarConfig;
+#[cfg(feature = "zones")]
 use cogzilla_tms::GeoBox;
-use cogzilla_zonal::zones::ZoneFeature;
+#[cfg(feature = "zones")]
+use cogzilla_catalog::zones::ZoneFeature;
+#[cfg(feature = "zones")]
+use cogzilla_zonal::{BurnMode, BurnedLabels};
 use cogzilla_zonal::{
-    BurnMode, BurnedLabels, HistDtype, PolygonMask, StatsOptions, geom_kind_for_mask,
+    HistDtype, PolygonMask, StatsOptions, geom_kind_for_mask,
 };
 use futures_util::future::try_join_all;
 
@@ -41,6 +46,7 @@ use crate::zonal_native::{
 
 pub use crate::zonal_native::compute_native_exact_polygon_stats;
 
+#[cfg(feature = "zones")]
 /// Burn vector zone features onto a [`GeoBox`] grid, delegating to [`cogzilla_zonal::burn_zones_to_grid`].
 pub fn burn_zones_to_geobox(
     geobox: &GeoBox,
