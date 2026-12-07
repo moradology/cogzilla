@@ -354,6 +354,7 @@ const CATS = [
   { id: 'optical', label: 'Optical' },
   { id: 'sar', label: 'SAR' },
   { id: 'mosaic', label: 'Mosaics' },
+  { id: 'stac', label: 'STAC' },
 ];
 
 const DEMOS = [
@@ -363,10 +364,6 @@ const DEMOS = [
     name: 'Live NOAA GFS 2m Temperature', desc: 'Sharded Zarr v3 (Blosc-Zstd) direct from dynamical.org',
     url: GFS_ZARR, variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'],
     opts: { variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
-    compareBaseline: {
-      label: 'Precipitable Water', kind: 'zarr', url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'],
-      opts: { variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
-    },
     view: US_GFS, tags: 'zarr v3 noaa gfs temperature weather live sharded',
   },
   {
@@ -374,10 +371,6 @@ const DEMOS = [
     name: 'Live NOAA GFS Precipitable Water', desc: 'Total column water vapour (kg/m²), sharded Zarr v3',
     url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'],
     opts: { variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
-    compareBaseline: {
-      label: '2m Temperature (°C)', kind: 'zarr', url: GFS_ZARR, variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'],
-      opts: { variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
-    },
     view: { center: [-90, 32], zoom: 4.2 }, tags: 'zarr v3 noaa gfs moisture pwat weather',
   },
   {
@@ -385,10 +378,6 @@ const DEMOS = [
     name: 'Live NOAA GFS 2m Relative Humidity', desc: 'Surface relative humidity (0–100%), sharded Zarr v3',
     url: GFS_ZARR, variable: 'relative_humidity_2m', sel: ['init_time=latest', 'lead_time=first'],
     opts: { variable: 'relative_humidity_2m', sel: ['init_time=latest', 'lead_time=first'], rescale: [0, 100], colormap_name: 'gnbu', reproject: 'bilinear' },
-    compareBaseline: {
-      label: '2m Temperature (°C)', kind: 'zarr', url: GFS_ZARR, variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'],
-      opts: { variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
-    },
     view: US_GFS, tags: 'zarr v3 noaa gfs humidity weather',
   },
   {
@@ -396,10 +385,6 @@ const DEMOS = [
     name: 'Live NOAA GFS Sea-Level Pressure', desc: 'Mean sea-level pressure (980–1,040 hPa), sharded Zarr v3',
     url: GFS_ZARR, variable: 'pressure_reduced_to_mean_sea_level', sel: ['init_time=latest', 'lead_time=first'],
     opts: { variable: 'pressure_reduced_to_mean_sea_level', sel: ['init_time=latest', 'lead_time=first'], rescale: [98000, 104000], colormap_name: 'coolwarm', reproject: 'bilinear' },
-    compareBaseline: {
-      label: 'Precipitable Water', kind: 'zarr', url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'],
-      opts: { variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
-    },
     view: { center: [-95, 40], zoom: 4.2 }, tags: 'zarr v3 noaa gfs pressure mslp weather',
   },
 
@@ -567,7 +552,7 @@ const DEMOS = [
     view: PUGET, tags: 'mosaic medoid spectral multi-scene sentinel-2 puget',
   },
   {
-    id: 'stac-mosaic', cat: 'mosaic', badge: 'STAC', kind: 'stac',
+    id: 'stac-mosaic', cat: 'stac', badge: 'STAC', kind: 'stac',
     name: 'STAC Catalog Mosaic',
     desc: 'Discover dated scenes from any public STAC API and composite COGs in WASM (first vs p25)',
     tags: 'stac earth search sentinel-2 catalog mosaic first p25 percentile dynamic search',
@@ -694,15 +679,22 @@ async function attachRasterLayer(targetMap, spec, meta, isCurrent = null) {
   return true;
 }
 
+let compareGen = 0;
+
 async function setCompare(on) {
+  const gen = ++compareGen;
   compareOn = Boolean(on && activeDemo && activeDemo.compareBaseline);
   $('compare-btn').setAttribute('aria-pressed', String(compareOn));
   $('map-compare').classList.toggle('active', compareOn);
   $('divider').classList.toggle('active', compareOn);
   $('cmp-left').classList.toggle('active', compareOn);
   $('cmp-right').classList.toggle('active', compareOn);
-  if (!compareOn) return;
+  if (!compareOn) {
+    if (compareMap) clearRasterLayer(compareMap);
+    return;
+  }
   const cm = ensureCompareMap();
+  clearRasterLayer(cm);
   const base = activeDemo.compareBaseline;
   $('cmp-left').textContent = base.label || 'Baseline';
   $('cmp-right').textContent = activeDemo.name;
@@ -712,8 +704,13 @@ async function setCompare(on) {
     center: map.getCenter(), zoom: map.getZoom(),
     bearing: map.getBearing(), pitch: map.getPitch(),
   });
+  const isCurrentCompare = () => gen === compareGen && compareOn;
   const baseMeta = await openLayerSpec(base);
-  const attach = () => { void attachRasterLayer(cm, base, baseMeta); };
+  if (!isCurrentCompare()) return;
+  const attach = () => {
+    if (!isCurrentCompare()) return;
+    void attachRasterLayer(cm, base, baseMeta, isCurrentCompare);
+  };
   if (cm.isStyleLoaded()) attach();
   else cm.once('load', attach);
 }
@@ -724,15 +721,20 @@ $('compare-btn').addEventListener('click', () => setCompare(!compareOn));
 const divider = $('divider');
 let dragging = false;
 divider.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
   dragging = true;
-  divider.setPointerCapture(e.pointerId);
+  try { divider.setPointerCapture(e.pointerId); } catch {}
 });
 divider.addEventListener('pointermove', (e) => {
   if (!dragging) return;
+  e.preventDefault();
   const rect = $('mapwrap').getBoundingClientRect();
-  applySplit(((e.clientX - rect.left) / rect.width) * 100);
+  if (rect.width > 0) applySplit(((e.clientX - rect.left) / rect.width) * 100);
 });
-divider.addEventListener('pointerup', () => { dragging = false; });
+const stopDrag = () => { dragging = false; };
+divider.addEventListener('pointerup', stopDrag);
+divider.addEventListener('pointercancel', stopDrag);
+divider.addEventListener('lostpointercapture', stopDrag);
 
 function clearRasterLayer(targetMap) {
   if (targetMap.getLayer('cog')) targetMap.removeLayer('cog');
@@ -1165,7 +1167,7 @@ async function showDemo(d) {
   document.querySelectorAll('.demo').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.id === d.id)));
   const cmpBtn = $('compare-btn');
   cmpBtn.classList.toggle('visible', Boolean(d.compareBaseline));
-  if (compareOn && !d.compareBaseline) await setCompare(false);
+  if (compareOn) await setCompare(false);
   if (!isCurrentDemo()) return;
   const canExport = d.kind !== 'zarr';
   $('export-btn').classList.toggle('visible', canExport);
