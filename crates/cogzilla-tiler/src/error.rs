@@ -35,7 +35,7 @@ pub enum TilerError {
     Upstream(String),
     #[error("no content")]
     Empty,
-    #[cfg(feature = "zonal")]
+    #[cfg(feature = "polygon-stats")]
     #[error("{0}")]
     Zonal(cogzilla_zonal::ZonalError),
     #[cfg(any(feature = "mosaic", feature = "zones"))]
@@ -80,7 +80,7 @@ impl From<cogzilla_catalog::CatalogError> for TilerError {
     }
 }
 
-#[cfg(feature = "zonal")]
+#[cfg(feature = "polygon-stats")]
 impl From<cogzilla_zonal::ZonalError> for TilerError {
     fn from(err: cogzilla_zonal::ZonalError) -> Self {
         Self::Zonal(err)
@@ -126,7 +126,7 @@ impl TilerError {
             #[cfg(feature = "zarr")]
             Self::Zarr(z) => z.kind(),
             Self::BadRequest(_) => ErrorKind::InvalidInput,
-            #[cfg(feature = "zonal")]
+            #[cfg(feature = "polygon-stats")]
             Self::Zonal(z) => z.kind(),
             #[cfg(any(feature = "mosaic", feature = "zones"))]
             Self::Catalog(c) => c.kind(),

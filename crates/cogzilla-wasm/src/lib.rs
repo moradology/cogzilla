@@ -212,6 +212,11 @@ mod browser_bindings {
     #[cfg(feature = "zarr")]
     use crate::ZarrRenderOptions;
 
+    #[cfg(any(feature = "zarr", feature = "export-cog", feature = "zonal", feature = "parquet"))]
+    #[cfg_attr(feature = "wasm-split", path = "split_points.rs")]
+    #[cfg_attr(not(feature = "wasm-split"), path = "operations.rs")]
+    mod feature_ops;
+
     thread_local! {
         static ENGINE: RefCell<Rc<WasmEngine>> = RefCell::new(Rc::new(WasmEngine::default()));
         static ACTIVE_RENDERS: ActiveRenderRegistry = ActiveRenderRegistry::new();
@@ -244,7 +249,14 @@ mod browser_bindings {
             let bytes = fut.await.map_err(to_js_error)?;
             Ok(JsValue::from(js_sys::Uint8Array::from(bytes.as_ref())))
         };
-        match ACTIVE_RENDERS.with(|reg| reg.start(request_id, mapped, to_abort_error)) {
+        start_cancelable_js(request_id, mapped)
+    }
+
+    fn start_cancelable_js(
+        request_id: u32,
+        fut: impl Future<Output = Result<JsValue, JsValue>> + 'static,
+    ) -> js_sys::Promise {
+        match ACTIVE_RENDERS.with(|reg| reg.start(request_id, fut, to_abort_error)) {
             Ok(cancelable) => future_to_promise(cancelable),
             Err(()) => js_sys::Promise::reject(&to_js_error(WasmError::bad_request(format!(
                 "duplicate active render request_id {request_id}"
@@ -461,19 +473,32 @@ mod browser_bindings {
         variable: String,
         sel_json: String,
     ) -> Result<JsValue, JsValue> {
-        let sel: Vec<String> = parse_json_or_default(&sel_json, "sel_json")?;
-        let meta = engine()
-            .open_zarr(&url, &variable, &sel)
-            .await
-            .map_err(to_js_error)?;
-        serialize_to_js(&meta)
+        feature_ops::zarr_op(engine(), url, ZarrOp::Open(variable, sel_json)).await
     }
 
     #[cfg(feature = "zarr")]
-    wasm_tile_json_export!(
-        /// Render a 256×256 PNG tile from a Zarr v2/v3 variable directly in the browser.
-        render_zarr_tile, ZarrRenderOptions, render_zarr_tile
-    );
+    #[wasm_bindgen]
+    pub async fn render_zarr_tile(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        options_json: String,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        feature_ops::zarr_op(
+            engine(),
+            url,
+            ZarrOp::Tile {
+                z,
+                x,
+                y,
+                options: ZarrOptions::Json(options_json),
+                rgba: false,
+            },
+        )
+        .await
+        .map(JsCast::unchecked_into)
+    }
 
     /// Pre-parse and validate `RenderOptions` JSON once per layer, returning an integer handle
     /// for use with [`render_tile_with_handle`] to avoid per-tile JSON deserialization.
@@ -596,24 +621,135 @@ mod browser_bindings {
         engine().drop_zarr_options(handle);
     }
 
+    /// Render a 256×256 PNG Zarr tile using a pre-compiled handle from [`compile_zarr_options`].
     #[cfg(feature = "zarr")]
-    wasm_tile_handle_exports!(
-        /// Render a 256×256 PNG Zarr tile using a pre-compiled handle from [`compile_zarr_options`].
-        render_zarr_tile_with_handle, render_zarr_tile_with_handle_cancelable, render_zarr_tile_with_handle
-    );
+    #[wasm_bindgen]
+    pub async fn render_zarr_tile_with_handle(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        feature_ops::zarr_op(
+            engine(),
+            url,
+            ZarrOp::Tile {
+                z,
+                x,
+                y,
+                options: ZarrOptions::Handle(handle),
+                rgba: false,
+            },
+        )
+        .await
+        .map(JsCast::unchecked_into)
+    }
 
+    /// Cancelable variant of [`render_zarr_tile_with_handle`] keyed by `request_id` (`#1385`, `#1393`).
     #[cfg(feature = "zarr")]
-    wasm_tile_json_export!(
-        /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
-        render_zarr_tile_rgba, ZarrRenderOptions, render_zarr_tile_rgba
-    );
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn render_zarr_tile_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        start_cancelable_js(
+            request_id,
+            feature_ops::zarr_op(
+                engine(),
+                url,
+                ZarrOp::Tile {
+                    z,
+                    x,
+                    y,
+                    options: ZarrOptions::Handle(handle),
+                    rgba: false,
+                },
+            ),
+        )
+    }
 
+    /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
     #[cfg(feature = "zarr")]
-    wasm_tile_handle_exports!(
-        /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) using a pre-compiled handle
-        /// from [`compile_zarr_options`].
-        render_zarr_tile_rgba_with_handle, render_zarr_tile_rgba_with_handle_cancelable, render_zarr_tile_rgba_with_handle
-    );
+    #[wasm_bindgen]
+    pub async fn render_zarr_tile_rgba(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        options_json: String,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        feature_ops::zarr_op(
+            engine(),
+            url,
+            ZarrOp::Tile {
+                z,
+                x,
+                y,
+                options: ZarrOptions::Json(options_json),
+                rgba: true,
+            },
+        )
+        .await
+        .map(JsCast::unchecked_into)
+    }
+
+    /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) using a pre-compiled handle
+    /// from [`compile_zarr_options`].
+    #[cfg(feature = "zarr")]
+    #[wasm_bindgen]
+    pub async fn render_zarr_tile_rgba_with_handle(
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        feature_ops::zarr_op(
+            engine(),
+            url,
+            ZarrOp::Tile {
+                z,
+                x,
+                y,
+                options: ZarrOptions::Handle(handle),
+                rgba: true,
+            },
+        )
+        .await
+        .map(JsCast::unchecked_into)
+    }
+
+    /// Cancelable variant of [`render_zarr_tile_rgba_with_handle`] keyed by `request_id` (`#1385`, `#1393`, `#1520`).
+    #[cfg(feature = "zarr")]
+    #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
+    pub fn render_zarr_tile_rgba_with_handle_cancelable(
+        request_id: u32,
+        url: String,
+        z: u8,
+        x: u32,
+        y: u32,
+        handle: u32,
+    ) -> js_sys::Promise {
+        start_cancelable_js(
+            request_id,
+            feature_ops::zarr_op(
+                engine(),
+                url,
+                ZarrOp::Tile {
+                    z,
+                    x,
+                    y,
+                    options: ZarrOptions::Handle(handle),
+                    rgba: true,
+                },
+            ),
+        )
+    }
 
     /// Configure how long a cacheable HTTP COG can serve warm tiles between probes.
     #[wasm_bindgen]
@@ -659,18 +795,7 @@ mod browser_bindings {
         url: String,
         request_json: String,
     ) -> Result<js_sys::Uint8Array, JsValue> {
-        let req: CogExportRequest = if request_json.trim().is_empty() {
-            CogExportRequest::default()
-        } else {
-            serde_json::from_str(&request_json).map_err(|e| {
-                to_js_error(WasmError::bad_request(format!("invalid request_json: {e}")))
-            })?
-        };
-        let bytes = engine()
-            .export_cog(&url, &req)
-            .await
-            .map_err(to_js_error)?;
-        Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+        feature_ops::export_op(engine(), ExportOp::Crop(url, request_json, None)).await
     }
 
     /// Cancelable variant of [`export_cog`] keyed by `request_id`, with optional JS progress
@@ -686,37 +811,14 @@ mod browser_bindings {
         request_json: String,
         on_progress: Option<js_sys::Function>,
     ) -> js_sys::Promise {
-        let req: CogExportRequest = if request_json.trim().is_empty() {
-            CogExportRequest::default()
-        } else {
-            match serde_json::from_str(&request_json) {
-                Ok(r) => r,
-                Err(e) => {
-                    return js_sys::Promise::reject(&to_js_error(WasmError::bad_request(format!(
-                        "invalid request_json: {e}"
-                    ))));
-                }
-            }
-        };
-        let eng = engine();
-        start_cancelable(request_id, async move {
-            eng.export_cog_with_progress(&url, &req, |stage, frac| {
-                if let Some(ref cb) = on_progress {
-                    let _ = cb.call2(
-                        &JsValue::NULL,
-                        &JsValue::from_str(stage),
-                        &JsValue::from_f64(f64::from(frac)),
-                    );
-                }
-            })
-            .await
-        })
+        let fut = feature_ops::export_op(engine(), ExportOp::Crop(url, request_json, on_progress));
+        start_cancelable_js(request_id, async move { fut.await.map(Into::into) })
     }
 
     /// Encode an already-computed in-browser raster buffer (CHW little-endian bytes from a
     /// `TypedArray`, optional 1-byte-per-pixel validity mask) into a lossless, tiled Cloud
     /// Optimized GeoTIFF with internal overviews (`#1872`).
-    #[cfg(feature = "export-cog")]
+    #[cfg(all(feature = "export-cog", not(feature = "wasm-split")))]
     #[wasm_bindgen]
     pub fn encode_cog(
         data: &[u8],
@@ -728,6 +830,64 @@ mod browser_bindings {
         })?;
         let bytes = encode_cog_buffer(data, mask.as_deref(), &spec).map_err(to_js_error)?;
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
+    }
+
+    /// Load the export chunk and encode a CHW raster into a tiled Cloud Optimized GeoTIFF.
+    #[cfg(all(feature = "export-cog", feature = "wasm-split"))]
+    #[wasm_bindgen]
+    pub async fn encode_cog(
+        data: Vec<u8>,
+        mask: Option<Vec<u8>>,
+        spec_json: String,
+    ) -> Result<js_sys::Uint8Array, JsValue> {
+        feature_ops::export_op(engine(), ExportOp::Encode(data, mask, spec_json)).await
+    }
+
+    #[cfg(feature = "zarr")]
+    enum ZarrOptions {
+        Json(String),
+        Handle(u32),
+    }
+    #[cfg(feature = "zarr")]
+    enum ZarrOp {
+        Open(String, String),
+        Tile {
+            z: u8,
+            x: u32,
+            y: u32,
+            options: ZarrOptions,
+            rgba: bool,
+        },
+    }
+    #[cfg(feature = "export-cog")]
+    enum ExportOp {
+        Crop(String, String, Option<js_sys::Function>),
+        #[cfg(feature = "wasm-split")]
+        Encode(Vec<u8>, Option<Vec<u8>>, String),
+    }
+
+    /// Compute coverage-weighted band statistics for a WGS84 GeoJSON polygon.
+    /// The optional `max_size` JSON field defaults to 256 samples on the longest axis.
+    #[cfg(feature = "zonal")]
+    #[wasm_bindgen]
+    pub async fn zonal_stats_cog(
+        url: String,
+        geojson: String,
+        options_json: String,
+    ) -> Result<JsValue, JsValue> {
+        feature_ops::zonal_op(engine(), url, geojson, options_json).await
+    }
+
+    /// Return asset hrefs intersecting a WGS84 [west, south, east, north] JSON bbox.
+    /// An optional limit caps the number of returned hrefs.
+    #[cfg(feature = "parquet")]
+    #[wasm_bindgen]
+    pub async fn query_geoparquet_catalog(
+        url: String,
+        bbox_json: String,
+        limit: Option<u32>,
+    ) -> Result<JsValue, JsValue> {
+        feature_ops::parquet_op(engine(), url, bbox_json, limit).await
     }
 
     /// Return live client-side cache & fetch telemetry without JSON serialization.
@@ -765,6 +925,11 @@ pub use browser_bindings::{
 };
 #[cfg(all(target_arch = "wasm32", feature = "export-cog"))]
 pub use browser_bindings::{encode_cog, export_cog, export_cog_cancelable};
+
+#[cfg(all(target_arch = "wasm32", feature = "zonal"))]
+pub use browser_bindings::zonal_stats_cog;
+#[cfg(all(target_arch = "wasm32", feature = "parquet"))]
+pub use browser_bindings::query_geoparquet_catalog;
 
 #[cfg(test)]
 mod cancel_registry_tests;

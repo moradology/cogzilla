@@ -5,11 +5,11 @@
 //! cannot be dropped prematurely before computation starts.
 
 use std::future::Future;
-#[cfg(any(test, feature = "zonal", all(feature = "native-io", not(target_arch = "wasm32"))))]
+#[cfg(any(test, feature = "polygon-stats", all(feature = "native-io", not(target_arch = "wasm32"))))]
 use std::sync::Arc;
 
 use cogzilla_io::{MaybeSend, MaybeSync};
-#[cfg(any(test, feature = "zonal"))]
+#[cfg(any(test, feature = "polygon-stats"))]
 use cogzilla_rt::{WorkError, WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes};
 #[cfg(feature = "zonal")]
 use cogzilla_tiff::{IfdMeta, PlanarConfig};
@@ -47,7 +47,7 @@ impl<J> Admitted<J> {
 }
 
 /// Acquire (`>= WORKING_MEM_RESERVE_THRESHOLD`), grow, or shrink `lease` to `target_bytes`.
-#[cfg(any(test, feature = "zonal"))]
+#[cfg(any(test, feature = "polygon-stats"))]
 pub(crate) fn resize_lease(
     budget: &Arc<WorkingMemoryBudget>,
     lease: &mut WorkingMemoryLease,
@@ -68,7 +68,7 @@ pub(crate) fn resize_lease(
 }
 
 /// Like [`resize_lease`], translating `None` (checked arithmetic overflow) into `WorkError::TooLarge`.
-#[cfg(any(test, feature = "zonal"))]
+#[cfg(any(test, feature = "polygon-stats"))]
 pub(crate) fn resize_lease_checked(
     budget: &Arc<WorkingMemoryBudget>,
     lease: &mut WorkingMemoryLease,
@@ -94,7 +94,7 @@ pub(crate) fn acquire_lease_checked(
 
 /// Peak transient bytes for `rasterize_exact_coverage(win_w, win_h)`:
 /// `24 * win_w * win_h + 8 * win_h` (`cov` output + scanline scratch).
-#[cfg(any(test, feature = "zonal"))]
+#[cfg(any(test, feature = "polygon-stats"))]
 pub(crate) fn exact_coverage_burn_bytes(win_w: usize, win_h: usize) -> Option<u64> {
     let n = checked_working_bytes(&[win_w, win_h])?;
     n.checked_mul(24)?.checked_add((win_h as u64).checked_mul(8)?)
@@ -102,7 +102,7 @@ pub(crate) fn exact_coverage_burn_bytes(win_w: usize, win_h: usize) -> Option<u6
 
 /// Peak CPU weighted-stats reducer scratch bytes (`2 * 24 = 48` B/covered pixel when
 /// area/length-weighted, or `2 * 16 = 32` B/covered pixel otherwise).
-#[cfg(any(test, feature = "zonal"))]
+#[cfg(any(test, feature = "polygon-stats"))]
 pub(crate) fn exact_cpu_reducer_scratch_bytes(
     covered_px: usize,
     area_weighted: bool,
@@ -112,7 +112,7 @@ pub(crate) fn exact_cpu_reducer_scratch_bytes(
 
 /// Peak transient bytes for exact coverage + CPU weighted reduction over `(win_w, win_h)`:
 /// `max(exact_coverage_burn_bytes, 16*N retained coverage and area/length + exact_cpu_reducer_scratch_bytes)`.
-#[cfg(any(test, feature = "zonal"))]
+#[cfg(any(test, feature = "polygon-stats"))]
 pub(crate) fn exact_zonal_eval_bytes(
     win_w: usize,
     win_h: usize,
@@ -126,7 +126,7 @@ pub(crate) fn exact_zonal_eval_bytes(
 }
 
 /// Exact grid evaluation with all rendered f32 band planes retained.
-#[cfg(any(test, feature = "zonal"))]
+#[cfg(any(test, feature = "polygon-stats"))]
 pub(crate) fn exact_grid_stats_bytes(
     width: usize,
     height: usize,

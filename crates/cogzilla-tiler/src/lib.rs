@@ -184,6 +184,8 @@ pub mod style;
 pub mod vector;
 #[cfg(feature = "zarr")]
 pub mod zarr;
+#[cfg(feature = "polygon-stats")]
+pub mod polygon_stats;
 #[cfg(feature = "zonal")]
 pub mod zonal_ext;
 #[cfg(feature = "zonal")]
@@ -227,6 +229,8 @@ pub use cogzilla_catalog::{
 };
 #[cfg(all(feature = "mosaic", feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_catalog::load_catalog_json_file;
+#[cfg(all(feature = "browser-parquet", target_arch = "wasm32"))]
+pub use cogzilla_catalog::GeoparquetCatalog;
 #[cfg(feature = "mosaic")]
 pub use cogzilla_catalog::{
     CatalogError, CatalogQuery, CatalogScene, DatetimeRange, InMemoryCatalog, MosaicJsonCatalog,

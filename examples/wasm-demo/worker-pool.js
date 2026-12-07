@@ -1766,7 +1766,7 @@ export async function createCogzillaEngine(opts = {}) {
           ? new Uint8Array(mask.buffer, mask.byteOffset, mask.byteLength)
           : new Uint8Array(mask);
       const specJson = typeof spec === 'string' ? spec : JSON.stringify(spec);
-      const u8 = mod.encode_cog(dataU8, maskU8, specJson);
+      const u8 = await mod.encode_cog(dataU8, maskU8, specJson);
       const bytes = new Uint8Array(u8.buffer, u8.byteOffset, u8.byteLength).slice();
       const blob = typeof Blob !== 'undefined'
         ? new Blob([bytes], { type: 'image/tiff; application=geotiff; profile=cloud-optimized' })

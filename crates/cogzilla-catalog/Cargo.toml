@@ -19,6 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = ["native-io", "c-codecs", "brotli", "parquet", "zones"]
 parquet = ["dep:cogzilla-parquet"]
+browser-parquet = ["parquet", "dep:tokio"]
 test-fixtures = ["parquet"]
 zones = ["dep:cogzilla-zonal", "parquet"]
 test-util = ["parquet", "cogzilla-parquet/test-util"]
@@ -46,6 +47,9 @@ futures-util.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ahash = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["sync"], optional = true }
 
 [dev-dependencies]
 tokio.workspace = true
