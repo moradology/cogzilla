@@ -250,7 +250,7 @@ export const DEFAULT_ADAPTIVE_IO = Object.freeze({
   headerFastPath: true,
   hedgeMs: 1000,
   bodyStallMs: 700,
-  bodyMinBytesPerSec: 600 * 1024,
+  bodyMinBytesPerSec: 150 * 1024,
   bodyRelativeRatio: 0.35,
   motionInitialMs: 0,
   motionExtendMs: 0,

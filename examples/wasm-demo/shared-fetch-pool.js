@@ -18,6 +18,7 @@ export const DEFAULT_MAX_CACHE_BYTES = 32 * 1024 * 1024; // 32 MiB
 export const MAX_RANGE_FALLBACK_200_BYTES = 4 * 1024 * 1024; // Mirror WasmByteStore #1383 cap on 200 OK fallback
 export const DEFAULT_PREFLIGHT_WARM_TTL_MS = 5_000; // Matches Chromium's default 5 s CORS preflight cache TTL
 export const DEFAULT_MAX_PREFLIGHT_WARM_ENTRIES = 256;
+export const MAX_ORIGIN_CONNECTIONS = 6; // Browser HTTP/1.1 per-origin socket limit
 
 /**
  * Read a `200 OK` response body received for a `Range:` request with a hard `maxBytes` cap,
@@ -115,6 +116,20 @@ function getValidator(headers) {
   const lm = headers.get('last-modified');
   if (lm) return `lm:${lm.trim()}`;
   return null;
+}
+
+function getStrongEtag(etag) {
+  if (!etag) return null;
+  const trimmed = String(etag).trim();
+  return !trimmed || /^W\//i.test(trimmed) ? null : trimmed;
+}
+
+function urlOrigin(url) {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '__unknown__';
+  }
 }
 
 const ALLOWED_CACHE_MODES = new Set([
@@ -312,9 +327,12 @@ export class SharedFetchPool {
     this._inFlight = new Map();
     // Active in-flight explicit-range spans per URL for overlapping sub-range joining
     this._inFlightSpans = new Map();
-    // Event-driven free-socket wakeup callbacks for stalled-stream hedging
-    this._slotWaiters = new Set();
-    this._activeHedges = 0;
+    // Per-origin active flights, active hedges, and free-socket wakeup callbacks
+    this._originFlights = new Map();
+    this._originHedges = new Map();
+    this._slotWaiters = new Map();
+    // URLs observed without a strong ETag (do not split across wire spans)
+    this._noStrongEtagUrls = new Set();
     this._adaptiveSeq = 0;
     // CORS preflight warm-up gate: serializes the first request per `(url, header-set)`
     // until response headers arrive so Chromium caches the OPTIONS preflight instead of
@@ -433,6 +451,7 @@ export class SharedFetchPool {
       }
     }
     this._urlSpans.delete(url);
+    this._noStrongEtagUrls.delete(url);
     return removed;
   }
 
@@ -792,6 +811,7 @@ export class SharedFetchPool {
       : this._getUrlGeneration(url);
     const dispatchExplicitGen = this._getExplicitInvalidationGen(url);
     const flightKey = makeFlightKey(dispatchGen);
+    const flightOrigin = urlOrigin(url);
     let flight = this._inFlight.get(flightKey);
     if (flight?.aborted) {
       flight = undefined;
@@ -929,7 +949,7 @@ export class SharedFetchPool {
                 ? (this._adaptiveCoalesce?.bodyStallMs ?? this.bodyStallMs ?? 0)
                 : 0;
             const effectiveMinBps =
-              this._adaptiveCoalesce?.bodyMinBytesPerSec ?? this.bodyMinBytesPerSec ?? 600 * 1024;
+              this._adaptiveCoalesce?.bodyMinBytesPerSec ?? this.bodyMinBytesPerSec ?? 150 * 1024;
 
             if (effectiveBodyStallMs > 0) {
               buf = await this._stream206WithResumeHedge(
@@ -1084,7 +1104,8 @@ export class SharedFetchPool {
           releaseGate('failed');
           if (this._inFlight.get(flightKey) === entry) {
             this._inFlight.delete(flightKey);
-            this._notifySlotFreed();
+            this._decOrigin(this._originFlights, flightOrigin);
+            this._notifySlotFreed(flightOrigin);
           }
           if (spanRec) {
             const set = this._inFlightSpans.get(url);
@@ -1099,6 +1120,7 @@ export class SharedFetchPool {
       entry.promise = promise;
       flight = entry;
       this._inFlight.set(flightKey, flight);
+      this._incOrigin(this._originFlights, flightOrigin);
       if (spanRec) {
         spanRec.flight = flight;
         let set = this._inFlightSpans.get(url);
@@ -1126,7 +1148,8 @@ export class SharedFetchPool {
           flight.aborted = true;
           if (this._inFlight.get(flightKey) === flight) {
             this._inFlight.delete(flightKey);
-            this._notifySlotFreed();
+            this._decOrigin(this._originFlights, flightOrigin);
+            this._notifySlotFreed(flightOrigin);
           }
           flight.releaseGate?.('aborted');
           this._stats.abortedOriginFetches += 1;
@@ -1294,20 +1317,53 @@ export class SharedFetchPool {
     this._cache.clear();
     this._urlSpans.clear();
     this._urlVersion.clear();
+    this._noStrongEtagUrls.clear();
     this._preflightWarm.clear();
     this._usedBytes = 0;
   }
 
-  _notifySlotFreed() {
-    if (this._slotWaiters.size === 0) return;
-    const cbs = Array.from(this._slotWaiters);
-    this._slotWaiters.clear();
+  _originBusyCount(origin) {
+    return (this._originFlights.get(origin) || 0) + (this._originHedges.get(origin) || 0);
+  }
+
+  _incOrigin(map, origin) {
+    map.set(origin, (map.get(origin) || 0) + 1);
+  }
+
+  _decOrigin(map, origin) {
+    const next = (map.get(origin) || 0) - 1;
+    if (next <= 0) map.delete(origin);
+    else map.set(origin, next);
+  }
+
+  _addSlotWaiter(origin, cb) {
+    let set = this._slotWaiters.get(origin);
+    if (!set) {
+      set = new Set();
+      this._slotWaiters.set(origin, set);
+    }
+    set.add(cb);
+  }
+
+  _deleteSlotWaiter(origin, cb) {
+    const set = this._slotWaiters.get(origin);
+    if (!set) return;
+    set.delete(cb);
+    if (set.size === 0) this._slotWaiters.delete(origin);
+  }
+
+  _notifySlotFreed(origin) {
+    const set = this._slotWaiters.get(origin);
+    if (!set || set.size === 0) return;
+    const cbs = Array.from(set);
+    this._slotWaiters.delete(origin);
     for (const cb of cbs) cb();
   }
 
   _fetchWithHedge(url, forwardInit, hedgeMs) {
     const parentSignal = forwardInit.signal;
     if (parentSignal?.aborted) return Promise.reject(makeAbortError());
+    const origin = urlOrigin(url);
 
     const primaryAc = new AbortController();
     const hedgeAc = new AbortController();
@@ -1335,22 +1391,29 @@ export class SharedFetchPool {
           clearTimeout(timer);
           timer = null;
         }
-        this._slotWaiters.delete(tryHedge);
+        this._deleteSlotWaiter(origin, tryHedge);
         if (!keepParentAbort) {
           parentSignal?.removeEventListener('abort', onParentAbort);
         }
       };
+
+      const isRetryableHttpError = (resp) => resp.status === 429 || resp.status >= 500;
 
       const win = (resp, isHedge) => {
         if (settled) {
           resp.body?.cancel?.().catch(() => {});
           return;
         }
+        if (isHedge && isRetryableHttpError(resp) && !primaryFailed) {
+          resp.body?.cancel?.().catch(() => {});
+          hedgeFailed = true;
+          return;
+        }
         settled = true;
         winnerAc = isHedge ? hedgeAc : primaryAc;
         clearPending(true);
         if (isHedge) {
-          this._stats.hedgeWins += 1;
+          if (!isRetryableHttpError(resp)) this._stats.hedgeWins += 1;
           primaryAc.abort();
         } else {
           hedgeAc.abort();
@@ -1387,22 +1450,22 @@ export class SharedFetchPool {
           clearTimeout(timer);
           timer = null;
         }
-        this._slotWaiters.delete(tryHedge);
+        this._deleteSlotWaiter(origin, tryHedge);
         if (settled || parentSignal?.aborted) return;
-        if (this._inFlight.size + this._activeHedges >= 6) {
-          this._slotWaiters.add(tryHedge);
+        if (this._originBusyCount(origin) >= MAX_ORIGIN_CONNECTIONS) {
+          this._addSlotWaiter(origin, tryHedge);
           timer = setTimeout(tryHedge, 100);
           return;
         }
         hedgeStarted = true;
         this._stats.hedgesFired += 1;
-        this._activeHedges += 1;
+        this._incOrigin(this._originHedges, origin);
         let hedgeReleased = false;
         const releaseHedge = () => {
           if (hedgeReleased) return;
           hedgeReleased = true;
-          this._activeHedges = Math.max(0, this._activeHedges - 1);
-          this._notifySlotFreed();
+          this._decOrigin(this._originHedges, origin);
+          this._notifySlotFreed(origin);
         };
         this.baseFetch(url, { ...forwardInit, signal: hedgeAc.signal }).then(
           (resp) => {
@@ -1422,6 +1485,7 @@ export class SharedFetchPool {
 
   _stream206WithResumeHedge(url, explicitRange, forwardInit, resp, knownLen, bodyStallMs, minBps, onProgress) {
     const parentSignal = forwardInit.signal;
+    const origin = urlOrigin(url);
     const out = new Uint8Array(knownLen);
     const primaryReader = resp.body.getReader();
     const hedgeAc = new AbortController();
@@ -1443,7 +1507,7 @@ export class SharedFetchPool {
           clearTimeout(stallTimer);
           stallTimer = null;
         }
-        this._slotWaiters.delete(checkStall);
+        this._deleteSlotWaiter(origin, checkStall);
         parentSignal?.removeEventListener('abort', onParentAbort);
       };
 
@@ -1524,16 +1588,16 @@ export class SharedFetchPool {
           clearTimeout(stallTimer);
           stallTimer = null;
         }
-        this._slotWaiters.delete(checkStall);
+        this._deleteSlotWaiter(origin, checkStall);
         if (settled || parentSignal?.aborted) return;
         // Require a validator (ETag or Last-Modified) so a resumed suffix can never
         // splice bytes from a newer file version into the primary response's prefix.
         if (!primaryValidator) return;
         if (received >= knownLen * 0.65) return;
-        // Wait for a free socket (counting both primary flights AND active hedges!)
-        // so multiple stalled streams never stampede and saturate the 6-socket pool.
-        if (this._inFlight.size + this._activeHedges >= 6) {
-          this._slotWaiters.add(checkStall);
+        // Wait for a free per-origin socket (counting both primary flights AND active hedges!)
+        // so multiple stalled streams never stampede and saturate the per-origin socket pool.
+        if (this._originBusyCount(origin) >= MAX_ORIGIN_CONNECTIONS) {
+          this._addSlotWaiter(origin, checkStall);
           stallTimer = setTimeout(checkStall, recheckMs);
           return;
         }
@@ -1554,7 +1618,7 @@ export class SharedFetchPool {
         if (resumeStart > explicitRange.end) return;
 
         this._stats.hedgesFired += 1;
-        this._activeHedges += 1;
+        this._incOrigin(this._originHedges, origin);
         const hedgeHeaders = new Headers(forwardInit.headers);
         hedgeHeaders.set('Range', `bytes=${resumeStart}-${explicitRange.end}`);
 
@@ -1609,8 +1673,8 @@ export class SharedFetchPool {
           } catch {
             // Ignore hedge errors; primary is still running!
           } finally {
-            this._activeHedges = Math.max(0, this._activeHedges - 1);
-            this._notifySlotFreed();
+            this._decOrigin(this._originHedges, origin);
+            this._notifySlotFreed(origin);
             try {
               hedgeReader?.releaseLock?.();
             } catch {
@@ -1830,22 +1894,24 @@ export class SharedFetchPool {
           }
         }
         if (activeUrls.size > 1) {
-          targetParallel = Math.max(2, Math.min(baseParallel, Math.floor(6 / activeUrls.size)));
+          targetParallel = Math.max(2, Math.min(baseParallel, Math.floor(MAX_ORIGIN_CONNECTIONS / activeUrls.size)));
         }
       }
     }
     const minParallelBytes = cfg.minParallelSpanBytes ?? 256 * 1024;
-    const balanceSpans = cfg.balanceSpans !== false;
+    const balanceSpans = cfg.balanceSpans !== false && !this._noStrongEtagUrls.has(group.url);
     const spans = [];
 
     // Pass 1: Always deduplicate strictly overlapping/contained ranges, and coalesce
     // tiny adjacent spans (< minParallelBytes) within maxGapBytes.
     // When `balanceSpans` is enabled, unconditionally union overlapping ranges so staircase
     // overlaps never duplicate bytes over the wire; Pass 3 partitions any oversized union
-    // cleanly into strictly disjoint wire spans.
+    // cleanly into strictly disjoint wire spans. Keep oversized individual items (> maxSpanBytes)
+    // isolated so they stay on the single-fetch path.
     for (const it of live) {
       const last = spans[spans.length - 1];
-      if (last) {
+      const itOversized = it.len > cfg.maxSpanBytes;
+      if (last && !itOversized && !last.oversized) {
         const newEnd = Math.max(last.end, it.end);
         const mergedLen = newEnd - last.start + 1;
         const overlaps = it.start <= last.end;
@@ -1863,7 +1929,7 @@ export class SharedFetchPool {
           continue;
         }
       }
-      spans.push({ start: it.start, end: it.end, items: [it] });
+      spans.push({ start: it.start, end: it.end, items: [it], oversized: itOversized });
     }
 
     // Pass 2 (Stage 7 Socket-Budget-Aware Coalescing): If spans still exceed
@@ -1997,6 +2063,7 @@ export class SharedFetchPool {
         let maxLen = minSplitBytes - 1;
         for (let i = 0; i < activeSpans.length; i++) {
           const s = activeSpans[i];
+          if (s.items.length === 1 && s.items[0].len > cfg.maxSpanBytes) continue;
           const len = s.end - s.start + 1;
           if (len > maxLen && s.end > s.start) {
             maxLen = len;
@@ -2086,16 +2153,17 @@ export class SharedFetchPool {
         acc.releaseSiblings.length = 0;
       };
 
-      const fallbackCoherentReload = () => {
+      const fallbackSingleFetch = (isMismatch) => {
         if (acc.settled) return;
         acc.settled = true;
         abortOtherParts();
+        if (isMismatch) this._invalidateUrl(group.url);
         const fbHdrs = new Headers(group.reqHeaders);
         fbHdrs.set('Range', `bytes=${it.start}-${it.end}`);
         this.fetch(group.url, {
           method: 'GET',
           headers: fbHdrs,
-          cache: 'reload',
+          cache: isMismatch ? 'reload' : group.cacheMode,
           signal: it.signal,
           _bypassAdaptive: true,
           _bypassInFlightSpan: true,
@@ -2122,6 +2190,16 @@ export class SharedFetchPool {
         it._cleanup?.();
         const total = acc.totalStr !== '*' ? Number(acc.totalStr) : null;
         acc.parts.sort((a, b) => a.start - b.start);
+        if (
+          total !== null &&
+          Number.isFinite(total) &&
+          it.start >= total &&
+          acc.parts.every((pr) => pr.received === 0)
+        ) {
+          const outHdrs = new Headers({ 'content-range': `bytes */${total}` });
+          it.resolve(new Response(null, { status: 416, headers: outHdrs }));
+          return;
+        }
         let validLen = 0;
         let eofReached = false;
         for (const pr of acc.parts) {
@@ -2148,11 +2226,6 @@ export class SharedFetchPool {
             validLen += pr.received;
           }
         }
-        if (validLen === 0 && total !== null && Number.isFinite(total) && it.start >= total) {
-          const outHdrs = new Headers({ 'content-range': `bytes */${total}` });
-          it.resolve(new Response(null, { status: 416, headers: outHdrs }));
-          return;
-        }
         const raw = acc.buf || new Uint8Array(0);
         const out = validLen < raw.byteLength ? raw.subarray(0, validLen) : raw;
         const outHdrs = new Headers();
@@ -2172,21 +2245,22 @@ export class SharedFetchPool {
         resolved: false,
         _onSlice: (slice, etag, lm, totalStr) => {
           if (acc.settled || it.aborted || it.signal?.aborted) return;
-          const partVal = etag ? `etag:${etag.trim()}` : lm ? `lm:${lm.trim()}` : null;
-          // Without a validator (ETag/Last-Modified), separate split GETs cannot prove object
-          // identity; fall back to a single coherent reload GET.
-          if (partVal === null) {
-            fallbackCoherentReload();
+          const strongEtag = getStrongEtag(etag);
+          // Only a matching strong ETag proves split responses are byte-identical;
+          // without one, remember the URL and fall back to a plain single GET.
+          if (!strongEtag) {
+            this._noStrongEtagUrls.add(group.url);
+            fallbackSingleFetch(false);
             return;
           }
           if (acc.validator === undefined) {
-            acc.validator = partVal;
+            acc.validator = strongEtag;
             acc.etag = etag;
             acc.lm = lm;
             if (totalStr !== '*') acc.totalStr = totalStr;
-          } else if (acc.validator !== partVal) {
-            // Validator rotated mid-flight across split sub-spans: fall back to single fetch.
-            fallbackCoherentReload();
+          } else if (acc.validator !== strongEtag) {
+            // Strong ETag rotated mid-flight across split sub-spans: invalidate and reload.
+            fallbackSingleFetch(true);
             return;
           } else if (acc.totalStr === '*' && totalStr !== '*') {
             acc.totalStr = totalStr;
