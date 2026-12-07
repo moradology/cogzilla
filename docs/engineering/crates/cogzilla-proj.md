@@ -44,6 +44,7 @@ Owns CRS identity (EPSG, WKT, PROJJSON parsing and validation), closed-form proj
 - [Longitude domain wrapping and half-cell antimeridian clamping](../invariants/proj-antimeridian-lon-wrapping.md)
 - [PROJJSON CRS parameter extraction and unit normalization](../invariants/proj-projjson-crs-units.md)
 - [WKT and PROJ4 CRS parsing validation and rejection invariants](../invariants/proj-wkt-and-proj4-parsing.md)
+- [WASM binary size budget, monomorphization outlining, and wasm-split gating](../invariants/wasm-binary-size-budget-and-split.md)
 
 ## Verify
 

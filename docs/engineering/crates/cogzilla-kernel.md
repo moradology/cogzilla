@@ -41,6 +41,7 @@ Owns CPU raster rendering: band-source sampling and resampling, band-math expres
 
 - [Focal expression thread-local scratch cap and numerical cancellation invariants](../invariants/kernel-focal-scratch-and-numerics.md)
 - [Nodata and validity mask precision across raster, kernel, and GeoTIFF](../invariants/raster-nodata-mask-precision.md)
+- [WASM binary size budget, monomorphization outlining, and wasm-split gating](../invariants/wasm-binary-size-budget-and-split.md)
 
 ## Verify
 

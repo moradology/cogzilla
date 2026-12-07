@@ -43,6 +43,7 @@ Browser/WASM rendering front end: `fetch()`-backed byte stores, a single-threade
 ## Related invariants
 
 - [Crate dependency boundaries and ratchets](../invariants/crate-boundaries.md)
+- [WASM binary size budget, monomorphization outlining, and wasm-split gating](../invariants/wasm-binary-size-budget-and-split.md)
 - [WASM cancelable render registry ordering and ID reuse](../invariants/wasm-cancelable-render-registry.md)
 - [HTTP range coalescing, EOF truncation, and cancellation (native & WASM)](../invariants/range-coalescing.md)
 
