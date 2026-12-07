@@ -4,12 +4,11 @@ use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::OutputFormat;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options};
-use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, resolve_resample, to_style_inputs};
+use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, to_style_inputs};
 use crate::http::format::{render_output_format, wrap_geotiff_fmt_with_nodata};
-use crate::http::mosaic_render::{paint_mosaic_selection, prepare_mosaic_pq};
+use crate::http::mosaic_render::{mosaic_look, prepare_mosaic_pq};
 use crate::http::ogc::{build_style_for_output, resolve_geotiff_nodata};
 use crate::http::query::ParsedQuery;
-use crate::http::request_helpers::resolve_custom_lut;
 use crate::stats::PolygonMask;
 use cogzilla_tiler::mosaic::composite_ops::{self, MosaicBboxCompositeOpts, MosaicStatsOpts};
 
@@ -41,6 +40,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
         has_algorithm: pq.algorithm.is_some(), has_custom_colormap: pq.custom_colormap_json.is_some(),
         colormap: pq.colormap, color_formula: cf.as_ref(), quality_expr: pq.quality_expr.as_deref(),
     };
+    let look = mosaic_look(pq, cf.as_ref());
     let typed = matches!(array_asked(pq, None), Some(ArrayAsked::Typed(..)));
     let primary_nodata: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     composite_ops::render_mosaic_scenes_bbox_composite(
@@ -57,9 +57,9 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
             if fmt == OutputFormat::NpyF64 { fmt } else { render_output_format(fmt, ct, pq, Some(cog), bands, st, true) }
         },
         |bands, cogs| apply_unscale_cogs(bands, cogs, None),
-        |cog, bands| resolve_custom_lut(pq, cog, bands),
-        |cog| resolve_resample(Some(engine), pq, Some(cog), epsg),
-        |sel, px, bands, lut| paint_mosaic_selection(pq, sel, px, bands, lut, cf.as_ref()),
+        |cog, bands| look.custom_lut(cog, bands),
+        |cog| look.resample_for(engine.tiler.as_ref(), cog, epsg),
+        |sel, px, bands, lut| look.paint(pq.pixel_selection, sel, px, bands, lut),
         |data, f, staged| {
             let gt_opts = if staged { geotiff_stage_options(pq, f, ct, typed) } else { pq.geotiff_write_options() };
             let fallback_nodata;

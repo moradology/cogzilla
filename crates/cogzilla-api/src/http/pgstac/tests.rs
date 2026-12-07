@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::deps::kernel::ResampleMode;
 use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
 use cogzilla_tiler::deps::proj::{CrsModel, TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
@@ -1439,7 +1440,7 @@ async fn issue_1286_pgstac_asset_bidx_and_bidx_e2e_pixels_and_oob() {
             pool: false,
             index: false,
         };
-        let (npy_out, _) = job.picture(&engine.tiler, &scenes, 2, 2, &look, resolve_planes_kind(&job)).await.unwrap();
+        let (npy_out, _) = job.picture(&engine.tiler, &scenes, 2, 2, &look, |w, m| job.array_kind(w, m)).await.unwrap();
         let (hdr, _) = parse_npy_hdr(&npy_out);
         assert!(hdr.contains("'shape': (2, 2, 2)"), "bbox {q}: {hdr}");
     }
@@ -1469,7 +1470,7 @@ async fn issue_1286_pgstac_asset_bidx_and_bidx_e2e_pixels_and_oob() {
             pool: false,
             index: false,
         };
-        let err = job.picture(&engine.tiler, &scenes, 2, 2, &look, resolve_planes_kind(&job)).await.unwrap_err();
+        let err = job.picture(&engine.tiler, &scenes, 2, 2, &look, |w, m| job.array_kind(w, m)).await.unwrap_err();
         assert!(matches!(err, EngineError::BadRequest(_)), "bbox {bad_q}: {err:?}");
     }
 

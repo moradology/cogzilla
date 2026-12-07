@@ -1,7 +1,7 @@
 use super::*;
+use crate::style::resolve::StyleInputs;
 
 use cogzilla_io::MemoryByteStore;
-use cogzilla_kernel::ColormapName;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 
 #[allow(clippy::too_many_arguments)]
@@ -52,61 +52,11 @@ fn base_params<'a>(scenes: &'a [Vec<String>], bbox: [f64; 4], dst_crs: &'a CrsMo
         return_mask: true,
         geotiff_opts: GeoTiffWriteOptions::default(),
         tiff_raw_values: false,
+        style: StyleInputs::default(),
+        output_dtype: None,
+        array_rule: Some(ArrayRule::Data { unscale: false, resampled: false }),
+        array_expr: None,
     }
-}
-
-#[allow(clippy::type_complexity)]
-fn default_single_band_callbacks() -> CrsMosaicCallbacks<
-    impl FnMut(&OpenedCog, usize) -> Result<(RenderStyle, bool, bool), TilerError>,
-    impl FnMut(&mut RenderStyle, &[Arc<OpenedCog>]),
-    impl Fn(&RenderStyle, &Selected, usize) -> Option<Vec<u8>>,
-    impl FnOnce(&[SampleType]) -> SampleType,
-> {
-    CrsMosaicCallbacks {
-        build_bands: |cog: &OpenedCog, _n: usize| {
-            let st = cog.index.full_res().sample_type;
-            let whole = !matches!(st, SampleType::Float16 | SampleType::Float32 | SampleType::Float64);
-            let req = if cog.index.full_res().samples_per_pixel >= 3 {
-                RenderStyle::Rgb {
-                    bands_1based: [1, 2, 3],
-                    rescale_min: [0.0; 3],
-                    rescale_max: [255.0; 3],
-                }
-            } else {
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0.0, 255.0),
-                    colormap: ColormapName::Grayscale,
-                }
-            };
-            Ok((req, false, whole))
-        },
-        apply_unscale: |_req: &mut RenderStyle, _cogs: &[Arc<OpenedCog>]| {},
-        paint_selected: |_req: &RenderStyle, sel: &Selected, pixels: usize| {
-            let mut rgba = vec![0u8; pixels * 4];
-            if sel.bands >= 1 && sel.values.len() >= pixels {
-                for i in 0..pixels {
-                    let v = sel.values[i];
-                    if v.is_finite() {
-                        let b = v.clamp(0.0, 255.0).round() as u8;
-                        rgba[i * 4] = b;
-                        rgba[i * 4 + 1] = b;
-                        rgba[i * 4 + 2] = b;
-                        rgba[i * 4 + 3] = 255;
-                    }
-                }
-            }
-            Some(rgba)
-        },
-        resolve_raw_st: |reads: &[SampleType]| reads.first().copied().unwrap_or(SampleType::Float32),
-    }
-}
-
-#[test]
-fn callbacks_debug_impl_formats() {
-    let cb = default_single_band_callbacks();
-    let dbg = format!("{cb:?}");
-    assert!(dbg.contains("CrsMosaicCallbacks"));
 }
 
 #[tokio::test]
@@ -203,7 +153,7 @@ async fn render_crs_bbox_mosaic_validation_errors() {
     // Invalid color_formula
     let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
     p.color_formula = Some("NotARealFormula ???");
-    let err = render_crs_bbox_mosaic(&tiler, &p, default_single_band_callbacks())
+    let err = render_crs_bbox_mosaic(&tiler, &p)
         .await
         .expect_err("invalid color_formula must fail");
     assert!(matches!(err, TilerError::BadRequest(_)));
@@ -211,7 +161,7 @@ async fn render_crs_bbox_mosaic_validation_errors() {
     // asset_as_band with multiband COG
     let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
     p.asset_as_band = true;
-    let err = render_crs_bbox_mosaic(&tiler, &p, default_single_band_callbacks())
+    let err = render_crs_bbox_mosaic(&tiler, &p)
         .await
         .expect_err("asset_as_band on multiband must fail");
     assert!(matches!(err, TilerError::BadRequest(_)));
@@ -220,7 +170,7 @@ async fn render_crs_bbox_mosaic_validation_errors() {
     let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
     p.fixed_dims = None;
     p.size = PartSize::Query { max_size: None, width: Some(MAX_PART_SIDE + 1), height: Some(16) };
-    let err = render_crs_bbox_mosaic(&tiler, &p, default_single_band_callbacks())
+    let err = render_crs_bbox_mosaic(&tiler, &p)
         .await
         .expect_err("dynamic dims exceeding MAX_PART_SIDE must fail");
     assert!(matches!(err, TilerError::BadRequest(_)));
@@ -228,14 +178,8 @@ async fn render_crs_bbox_mosaic_validation_errors() {
     // Terrain guard: selection != None when paint_selected returns None
     let mut p = base_params(&scenes, bbox, &CrsModel::Geographic);
     p.selection = Some(Selection::Mean);
-    let cb = default_single_band_callbacks();
-    let cb_none_paint = CrsMosaicCallbacks {
-        build_bands: cb.build_bands,
-        apply_unscale: cb.apply_unscale,
-        paint_selected: |_req: &RenderStyle, _sel: &Selected, _px: usize| None,
-        resolve_raw_st: cb.resolve_raw_st,
-    };
-    let err = render_crs_bbox_mosaic(&tiler, &p, cb_none_paint)
+    p.style.algorithm = Some("terrarium");
+    let err = render_crs_bbox_mosaic(&tiler, &p)
         .await
         .expect_err("selection with non-paintable terrain must fail");
     assert!(matches!(err, TilerError::BadRequest(_)));
@@ -266,7 +210,7 @@ async fn render_crs_bbox_mosaic_rgba_compositing_formats_and_dynamic_dims() {
     // Single partial scene with auto format -> transparent pixels -> PNG
     let scenes_partial = vec![vec![uri_left.to_string()]];
     let p_partial = base_params(&scenes_partial, bbox, &CrsModel::Geographic);
-    let (png_bytes, png_ct) = render_crs_bbox_mosaic(&tiler, &p_partial, default_single_band_callbacks())
+    let (png_bytes, png_ct) = render_crs_bbox_mosaic(&tiler, &p_partial)
         .await
         .expect("partial RGBA auto PNG");
     assert_eq!(png_ct, "image/png");
@@ -275,7 +219,7 @@ async fn render_crs_bbox_mosaic_rgba_compositing_formats_and_dynamic_dims() {
     // Two complementary scenes fill canvas completely -> auto format picks JPEG
     let scenes_both = vec![vec![uri_left.to_string()], vec![uri_right.to_string()]];
     let p_both = base_params(&scenes_both, bbox, &CrsModel::Geographic);
-    let (jpg_bytes, jpg_ct) = render_crs_bbox_mosaic(&tiler, &p_both, default_single_band_callbacks())
+    let (jpg_bytes, jpg_ct) = render_crs_bbox_mosaic(&tiler, &p_both)
         .await
         .expect("opaque RGBA auto JPEG");
     assert_eq!(jpg_ct, "image/jpeg");
@@ -285,7 +229,7 @@ async fn render_crs_bbox_mosaic_rgba_compositing_formats_and_dynamic_dims() {
     let mut p_jpg = base_params(&scenes_both, bbox, &CrsModel::Geographic);
     p_jpg.format = Some((OutputFormat::Jpeg { quality: 80 }, "image/jpeg"));
     p_jpg.explicit_jpg = true;
-    let (_, ct_jpg) = render_crs_bbox_mosaic(&tiler, &p_jpg, default_single_band_callbacks())
+    let (_, ct_jpg) = render_crs_bbox_mosaic(&tiler, &p_jpg)
         .await
         .expect("explicit jpg");
     assert_eq!(ct_jpg, "image/jpg");
@@ -294,7 +238,7 @@ async fn render_crs_bbox_mosaic_rgba_compositing_formats_and_dynamic_dims() {
     let mut p_vis_npy = base_params(&scenes_both, bbox, &CrsModel::Geographic);
     p_vis_npy.want_array = true;
     p_vis_npy.has_rescale = true;
-    let (npy_bytes, npy_ct) = render_crs_bbox_mosaic(&tiler, &p_vis_npy, default_single_band_callbacks())
+    let (npy_bytes, npy_ct) = render_crs_bbox_mosaic(&tiler, &p_vis_npy)
         .await
         .expect("visual npy");
     assert_eq!(npy_ct, "application/x-binary");
@@ -306,7 +250,7 @@ async fn render_crs_bbox_mosaic_rgba_compositing_formats_and_dynamic_dims() {
     p_tif.size = PartSize::Query { max_size: None, width: Some(8), height: Some(8) };
     p_tif.format = Some((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE));
     p_tif.tiff = true;
-    let (tif_bytes, tif_ct) = render_crs_bbox_mosaic(&tiler, &p_tif, default_single_band_callbacks())
+    let (tif_bytes, tif_ct) = render_crs_bbox_mosaic(&tiler, &p_tif)
         .await
         .expect("geotiff rgba");
     assert_eq!(tif_ct, GEOTIFF_CONTENT_TYPE);
@@ -335,7 +279,7 @@ async fn render_crs_bbox_mosaic_selection_raw_npy_f64_and_geotiff() {
     let mut p_png = base_params(&scenes, bbox, &CrsModel::Geographic);
     p_png.selection = Some(Selection::Mean);
     p_png.format = Some((OutputFormat::Png, "image/png"));
-    let (png, ct) = render_crs_bbox_mosaic(&tiler, &p_png, default_single_band_callbacks())
+    let (png, ct) = render_crs_bbox_mosaic(&tiler, &p_png)
         .await
         .expect("mean selection PNG");
     assert_eq!(ct, "image/png");
@@ -345,7 +289,7 @@ async fn render_crs_bbox_mosaic_selection_raw_npy_f64_and_geotiff() {
     let mut p_npy = base_params(&scenes, bbox, &CrsModel::Geographic);
     p_npy.selection = Some(Selection::Mean);
     p_npy.want_array = true;
-    let (npy, ct_npy) = render_crs_bbox_mosaic(&tiler, &p_npy, default_single_band_callbacks())
+    let (npy, ct_npy) = render_crs_bbox_mosaic(&tiler, &p_npy)
         .await
         .expect("mean selection NPY");
     assert_eq!(ct_npy, "application/x-binary");
@@ -356,7 +300,7 @@ async fn render_crs_bbox_mosaic_selection_raw_npy_f64_and_geotiff() {
     p_raw_tif.selection = Some(Selection::Highest);
     p_raw_tif.tiff = true;
     p_raw_tif.tiff_raw_values = true;
-    let (tif, ct_tif) = render_crs_bbox_mosaic(&tiler, &p_raw_tif, default_single_band_callbacks())
+    let (tif, ct_tif) = render_crs_bbox_mosaic(&tiler, &p_raw_tif)
         .await
         .expect("highest selection raw GeoTIFF");
     assert_eq!(ct_tif, GEOTIFF_CONTENT_TYPE);
@@ -368,7 +312,7 @@ async fn render_crs_bbox_mosaic_selection_raw_npy_f64_and_geotiff() {
     p_f64.fixed_dims = Some((4, 4));
     p_f64.want_array = true;
     p_f64.return_mask = false;
-    let (npy_f64, ct_f64) = render_crs_bbox_mosaic(&tiler, &p_f64, default_single_band_callbacks())
+    let (npy_f64, ct_f64) = render_crs_bbox_mosaic(&tiler, &p_f64)
         .await
         .expect("f64 raw NPY");
     assert_eq!(ct_f64, "application/x-binary");
@@ -398,7 +342,7 @@ async fn crs_mosaic_rounds_resampled_uint8_scenes_2059() {
     p.resampling = ResampleMode::Bilinear;
     p.want_array = true;
     p.return_mask = false;
-    let (npy, _) = render_crs_bbox_mosaic(&tiler, &p, default_single_band_callbacks()).await.unwrap();
+    let (npy, _) = render_crs_bbox_mosaic(&tiler, &p).await.unwrap();
     let body = 10 + usize::from(u16::from_le_bytes([npy[8], npy[9]]));
     let header = std::str::from_utf8(&npy[10..body]).unwrap();
     assert!(header.contains("'|u1'"), "{header}");
@@ -408,7 +352,6 @@ async fn crs_mosaic_rounds_resampled_uint8_scenes_2059() {
 
 #[tokio::test]
 async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nodata() {
-    use cogzilla_kernel::ExprProgram;
 
     let store = MemoryByteStore::new();
     let bbox = [0.0, 0.0, 1.0, 1.0];
@@ -487,7 +430,6 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
         vec!["mem://crs_qe_a.tif".to_string()],
         vec!["mem://crs_qe_b.tif".to_string()],
     ];
-    let prog = ExprProgram::compile("b1").unwrap();
     for (sel, expected) in [
         (Selection::QualityHigh, 20.0f32),
         (Selection::QualityLow, 80.0f32),
@@ -499,24 +441,8 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
         p.has_expr = true;
         p.want_array = true;
         p.return_mask = false;
-        let prog_c = prog.clone();
-        let cb = CrsMosaicCallbacks {
-            build_bands: move |_: &OpenedCog, _: usize| {
-                Ok((
-                    RenderStyle::ExprVm {
-                        prog: prog_c.clone(),
-                        rescale: (0.0, 100.0),
-                        colormap: ColormapName::Grayscale,
-                    },
-                    false,
-                    false,
-                ))
-            },
-            apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
-            paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
-            resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
-        };
-        let (npy, _) = render_crs_bbox_mosaic(&tiler, &p, cb).await.unwrap();
+        p.style.expr_raw = Some("b1");
+        let (npy, _) = render_crs_bbox_mosaic(&tiler, &p).await.unwrap();
         let vals = parse_npy_f32(&npy);
         assert!(
             vals.iter().all(|&v| (v - expected).abs() < 1e-4),
@@ -535,20 +461,7 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
         p.selection = Some(Selection::Mean);
         p.want_array = true;
         p.return_mask = false;
-        let cb = CrsMosaicCallbacks {
-            build_bands: default_single_band_callbacks().build_bands,
-            apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
-            paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
-            resolve_raw_st: |reads: &[SampleType]| {
-                reads
-                    .iter()
-                    .copied()
-                    .collect::<DtypeRule>()
-                    .resolve()
-                    .unwrap_or(SampleType::Float32)
-            },
-        };
-        let (npy, _) = render_crs_bbox_mosaic(&tiler, &p, cb).await.unwrap();
+        let (npy, _) = render_crs_bbox_mosaic(&tiler, &p).await.unwrap();
         let vals = parse_npy_f32(&npy);
         assert!(
             vals.iter().all(|&v| (v - 1.75).abs() < 1e-4),
@@ -567,15 +480,9 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     p_lb32.selection = Some(Selection::LastBandHigh);
     p_lb32.want_array = true;
     p_lb32.return_mask = false;
-    let cb_lb = CrsMosaicCallbacks {
-        build_bands: |_: &OpenedCog, _: usize| {
-            Ok((RenderStyle::MultiBand { bands_1based: vec![1, 2] }, false, false))
-        },
-        apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
-        paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
-        resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
-    };
-    let (npy32, _) = render_crs_bbox_mosaic(&tiler, &p_lb32, cb_lb).await.unwrap();
+    p_lb32.style.bidx = &[1, 2];
+    p_lb32.array_rule = None;
+    let (npy32, _) = render_crs_bbox_mosaic(&tiler, &p_lb32).await.unwrap();
     let vals32 = parse_npy_f32(&npy32);
     assert!(
         vals32.iter().all(|&v| (v - 20.0).abs() < 1e-4),
@@ -593,15 +500,9 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     p_lb64.selection = Some(Selection::LastBandHigh);
     p_lb64.want_array = true;
     p_lb64.return_mask = false;
-    let cb_lb64 = CrsMosaicCallbacks {
-        build_bands: |_: &OpenedCog, _: usize| {
-            Ok((RenderStyle::MultiBand { bands_1based: vec![1, 2] }, false, false))
-        },
-        apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
-        paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
-        resolve_raw_st: |_: &[SampleType]| SampleType::Float64,
-    };
-    let (npy64, _) = render_crs_bbox_mosaic(&tiler, &p_lb64, cb_lb64).await.unwrap();
+    p_lb64.style.bidx = &[1, 2];
+    p_lb64.output_dtype = Some(SampleType::Float64);
+    let (npy64, _) = render_crs_bbox_mosaic(&tiler, &p_lb64).await.unwrap();
     let vals64 = parse_npy_f64(&npy64);
     assert!(
         vals64.iter().all(|&v| (v - 20.0).abs() < 1e-4),
@@ -617,23 +518,9 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     p_sb.has_expr = true;
     p_sb.want_array = true;
     p_sb.return_mask = false;
-    let cb_sb = CrsMosaicCallbacks {
-        build_bands: |_: &OpenedCog, _: usize| {
-            Ok((
-                RenderStyle::SingleBand {
-                    band_1based: 1,
-                    rescale: (0.0, 100.0),
-                    colormap: ColormapName::Grayscale,
-                },
-                false,
-                false,
-            ))
-        },
-        apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
-        paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
-        resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
-    };
-    let (npy_sb, _) = render_crs_bbox_mosaic(&tiler, &p_sb, cb_sb).await.unwrap();
+    p_sb.style.bidx = &[1];
+    p_sb.array_rule = None;
+    let (npy_sb, _) = render_crs_bbox_mosaic(&tiler, &p_sb).await.unwrap();
     let vals_sb = parse_npy_f32(&npy_sb);
     assert!(
         vals_sb.iter().all(|&v| (v - 20.0).abs() < 1e-4),
@@ -687,18 +574,9 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     p_ma.selection = Some(Selection::Mean);
     p_ma.want_array = true;
     p_ma.return_mask = false;
-    let cb_ma = CrsMosaicCallbacks {
-        build_bands: |cog: &OpenedCog, _: usize| {
-            // Intentionally compute `whole` from `cogs[0]` (Uint16 -> true) to prove
-            // `render_crs_bbox_mosaic` gates it with the full scene `DtypeRule`!
-            let whole = cog.index.full_res().sample_type.storable_range().is_some();
-            Ok((RenderStyle::MultiBand { bands_1based: vec![1, 2] }, false, whole))
-        },
-        apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
-        paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
-        resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
-    };
-    let (npy_ma, _) = render_crs_bbox_mosaic(&tiler2, &p_ma, cb_ma).await.unwrap();
+    p_ma.style.bidx = &[1, 2];
+    p_ma.array_rule = None;
+    let (npy_ma, _) = render_crs_bbox_mosaic(&tiler2, &p_ma).await.unwrap();
     let vals_ma = parse_npy_f32(&npy_ma);
     assert_eq!(vals_ma.len(), 2 * 16);
     assert!(
@@ -721,15 +599,9 @@ async fn crs_mosaic_quality_expr_raw_bands_mixed_mean_and_last_band_negative_nod
     p_malb.selection = Some(Selection::LastBandHigh);
     p_malb.want_array = true;
     p_malb.return_mask = false;
-    let cb_malb = CrsMosaicCallbacks {
-        build_bands: |_: &OpenedCog, _: usize| {
-            Ok((RenderStyle::MultiBand { bands_1based: vec![1, 2] }, false, false))
-        },
-        apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
-        paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
-        resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
-    };
-    let (npy_malb, _) = render_crs_bbox_mosaic(&tiler2, &p_malb, cb_malb).await.unwrap();
+    p_malb.style.bidx = &[1, 2];
+    p_malb.array_rule = None;
+    let (npy_malb, _) = render_crs_bbox_mosaic(&tiler2, &p_malb).await.unwrap();
     let vals_malb = parse_npy_f32(&npy_malb);
     assert!(
         vals_malb.iter().all(|&v| (v - 20.0).abs() < 1e-4),
@@ -769,23 +641,9 @@ async fn crs_mosaic_bidx_without_expression_scores_selected_band() {
     p.has_expr = false;
     p.want_array = true;
     p.return_mask = false;
-    let cb = CrsMosaicCallbacks {
-        build_bands: |_: &OpenedCog, _: usize| {
-            Ok((
-                RenderStyle::SingleBand {
-                    band_1based: 2,
-                    rescale: (0.0, 255.0),
-                    colormap: ColormapName::Grayscale,
-                },
-                false,
-                false,
-            ))
-        },
-        apply_unscale: |_: &mut RenderStyle, _: &[Arc<OpenedCog>]| {},
-        paint_selected: |_: &RenderStyle, _: &Selected, _: usize| None,
-        resolve_raw_st: |_: &[SampleType]| SampleType::Float32,
-    };
-    let (npy, _) = render_crs_bbox_mosaic(&tiler, &p, cb).await.unwrap();
+    p.style.bidx = &[2];
+    p.array_rule = None;
+    let (npy, _) = render_crs_bbox_mosaic(&tiler, &p).await.unwrap();
     let hdr_len = u16::from_le_bytes([npy[8], npy[9]]) as usize;
     let vals: Vec<f32> = npy[10 + hdr_len..]
         .as_chunks::<4>()
@@ -823,14 +681,7 @@ async fn numeric_mosaic_keeps_a_wide_sample_after_scene_64() {
         p.selection = Some(Selection::Highest);
         p.want_array = true;
         p.return_mask = false;
-        let default_cb = default_single_band_callbacks();
-        let cb = CrsMosaicCallbacks {
-            build_bands: default_cb.build_bands,
-            apply_unscale: default_cb.apply_unscale,
-            paint_selected: default_cb.paint_selected,
-            resolve_raw_st: |reads: &[SampleType]| reads[0],
-        };
-        let (npy, _) = render_crs_bbox_mosaic(&tiler, &p, cb).await.unwrap();
+                let (npy, _) = render_crs_bbox_mosaic(&tiler, &p).await.unwrap();
         let start = 10 + usize::from(u16::from_le_bytes(npy[8..10].try_into().unwrap()));
         let header = std::str::from_utf8(&npy[10..start]).unwrap();
         assert!(header.contains("<i4"), "{header}");
@@ -867,7 +718,7 @@ async fn numeric_first_only_opens_scenes_needed_for_coverage() {
         p.fixed_dims = Some((4, 4));
         p.want_array = true;
         p.return_mask = false;
-        let render = render_crs_bbox_mosaic(&tiler, &p, default_single_band_callbacks());
+        let render = render_crs_bbox_mosaic(&tiler, &p);
         tokio::pin!(render);
         tokio::select! {
             biased;

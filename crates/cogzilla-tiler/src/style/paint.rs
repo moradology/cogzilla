@@ -71,6 +71,11 @@ impl Paint {
         })
     }
 
+    /// [`Paint::of`] `bands`, then its [`Paint::rgba`] of `selected`; `None` when `bands` has no paint.
+    pub fn rgba_for(bands: &RenderStyle, selected: &Selected, pixels: usize) -> Option<Vec<u8>> {
+        Self::of(bands).map(|paint| paint.rgba(selected, pixels))
+    }
+
     /// RGBA for `pixels` pixels. A pixel is transparent when no band of it has a value.
     ///
     /// `pixels` is the number of samples **per band** in `selected`: `selected.values` is

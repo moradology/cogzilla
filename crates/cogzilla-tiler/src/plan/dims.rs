@@ -273,6 +273,42 @@ pub fn reads_whole_numbers(
         && sample_type.storable_range().is_some()
 }
 
+/// Whether a single-band raster's own palette colours the picture: nothing else asked for colour.
+pub fn has_embedded_palette(
+    custom_colormap: bool,
+    colormap_explicit: bool,
+    has_rescale: bool,
+    cog: &cogzilla_io::OpenedCog,
+    bands: &RenderStyle,
+) -> bool {
+    !custom_colormap
+        && !colormap_explicit
+        && !has_rescale
+        && matches!(bands, RenderStyle::SingleBand { .. })
+        && cog.index.color_map.is_some()
+}
+
+/// The colour map a request asks for: its custom JSON map, else the raster's own palette.
+pub fn resolve_custom_lut(
+    custom_colormap_json: Option<&str>,
+    has_rescale: bool,
+    linear: bool,
+    colormap_explicit: bool,
+    cog: Option<&cogzilla_io::OpenedCog>,
+    bands: &RenderStyle,
+) -> Result<Option<cogzilla_kernel::CustomColormap>, TilerError> {
+    if let Some(json) = custom_colormap_json {
+        return cogzilla_kernel::CustomColormap::parse_opt(json, has_rescale, linear).map_err(TilerError::BadRequest);
+    }
+    if let Some(cog) = cog
+        && has_embedded_palette(false, colormap_explicit, has_rescale, cog, bands)
+        && let Some(pal) = &cog.index.color_map
+    {
+        return Ok(Some(cogzilla_kernel::CustomColormap::from_rgba_palette(pal)));
+    }
+    Ok(None)
+}
+
 /// Apply optional `q_w` / `q_h` dimension overrides onto aspect-preserving float dimensions,
 /// preserving exact unrounded aspect ratio when only one axis is specified (matching `rio-tiler`).
 pub fn resolve_query_dims_f64(

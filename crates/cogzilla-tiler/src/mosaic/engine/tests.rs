@@ -415,9 +415,11 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
             bidx_empty: true,
             has_expr: false,
             has_algorithm: false,
-            has_custom_colormap: false,
-            colormap_explicit: false,
-            color_formula: None,
+            look: crate::mosaic::render_ops::MosaicLook {
+                colormap: ColormapName::Grayscale, colormap_explicit: false, custom_colormap_json: None,
+                colormap_type_linear: false, rescale: &[], color_formula: None,
+                resample: ResampleMode::Nearest, reproject: ResampleMode::Nearest,
+            },
             quality_expr: None,
         };
         let treq = MosaicTileSpec {
@@ -436,10 +438,6 @@ async fn mosaic_npy_single_band_nodata_matches_cog_for_u8_and_i16() {
             false,
             true,
             &mut failed,
-            |_, _| {},
-            |_, _| Ok(None),
-            |_| ResampleMode::Nearest,
-            |_, _, _, _| unreachable!("npy does not paint RGBA"),
         )
         .await
         .unwrap();

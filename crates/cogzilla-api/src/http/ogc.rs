@@ -373,15 +373,8 @@ pub(super) fn build_tile_request(
     build_tile_request_for_tms(engine, pq, params, tms_id, source_cog, false)
 }
 
-pub(super) fn build_tile_request_for_tms(
-    engine: Option<&TileEngine>,
-    pq: &ParsedQuery,
-    params: &TileRequestParams<'_>,
-    tms_id: &str,
-    source_cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
-    typed_arrays: bool,
-) -> Result<(ResolvedTileRequest, &'static str), EngineError> {
-    let view = core_tile::TileInputs {
+pub(super) fn tile_inputs(pq: &ParsedQuery) -> core_tile::TileInputs<'_> {
+    core_tile::TileInputs {
         style: to_style_inputs(pq),
         format_param: pq.format_param.as_deref(),
         webp_quality: pq.webp_quality,
@@ -395,7 +388,18 @@ pub(super) fn build_tile_request_for_tms(
         has_asset_exprs: !pq.asset_exprs.is_empty(),
         has_color_formula: pq.color_formula.is_some(),
         return_mask: pq.return_mask,
-    };
+    }
+}
+
+pub(super) fn build_tile_request_for_tms(
+    engine: Option<&TileEngine>,
+    pq: &ParsedQuery,
+    params: &TileRequestParams<'_>,
+    tms_id: &str,
+    source_cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
+    typed_arrays: bool,
+) -> Result<(ResolvedTileRequest, &'static str), EngineError> {
+    let view = tile_inputs(pq);
     let (treq, ct) = core_tile::build_tile_request_for_tms(
         engine.map(|e| e.tiler.as_ref()),
         params.tile,

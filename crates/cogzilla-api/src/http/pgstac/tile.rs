@@ -1,19 +1,18 @@
 
 use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
-use cogzilla_tiler::deps::kernel::pixel_selection::{Selected, Selection};
+use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_pgstac::PgStac;
 use cogzilla_tiler::deps::proj::{TileCoord, tile_bounds_3857};
 use cogzilla_tiler::deps::raster::SampleType;
-use cogzilla_tiler::RenderStyle;
-use cogzilla_tiler::pgstac_ops::{CrsMosaicParams, MosaicColormap, PartSize, PlanesTile, WebMercatorTileCallbacks, WebMercatorTileParams, render_web_mercator_mosaic_tile};
+use cogzilla_tiler::pgstac_ops::{CrsMosaicParams, MosaicColormap, PartSize, WebMercatorTileParams, render_crs_bbox_mosaic, render_web_mercator_mosaic_tile};
 use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_type::ArrayRule;
-use crate::http::ogc::{TileRequestParams, build_tile_request};
-use crate::http::paint::Paint;
+use crate::http::band_request::to_style_inputs;
+use crate::http::ogc::tile_inputs;
 use crate::http::parsing::parse_ext_format;
-use crate::http::pgstac::{Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, no_content, pixel_items, placed, placed_as, resolve_planes_kind, source_identity};
-use crate::http::pgstac::part::{PartImageSpec, part_image_of, run_crs_mosaic};
+use crate::http::pgstac::{Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, no_content, pixel_items, placed, placed_as, source_identity};
+use crate::http::pgstac::part::{PartImageSpec, part_image_of};
 use crate::http::pgstac::search::{collect_scenes, tile_polygon, tms_tile_polygon};
 use crate::http::pgstac::validation::{TmsTileAddr, check_mosaic_query, expression_names, normalized_index_as_band_math, planes_read_all, renderer_assets, tile_grid, wants_planes};
 use crate::http::query::ParsedQuery;
@@ -22,7 +21,6 @@ use crate::tile_cache::{CachedTile, SourceValidator};
 use bytes::Bytes;
 use hyper::StatusCode;
 use std::future::Future;
-use std::sync::Arc;
 
 /// Validate request-derived `@scale` (`1..=8`) and compute the tile side in pixels without
 /// overflow or wraparound, enforcing `max_ts` (`COGZILLA_MAX_TILESIZE`).
@@ -116,8 +114,9 @@ pub(super) async fn render_non_mercator_tms_tile(
             has_algorithm: pq.algorithm.is_some(),
             format, explicit_jpg: explicit.as_deref() == Some("jpg"), jpeg_quality: pq.jpeg_quality,
             return_mask: pq.return_mask, geotiff_opts: pq.geotiff_write_options(), tiff_raw_values: true,
+            style: to_style_inputs(&pq), output_dtype, array_rule: ArrayRule::of(&pq), array_expr: pq.expr_raw.as_deref(),
         };
-        let made = run_crs_mosaic(ctx.engine, &params, &pq, query.selection, pq.expr_raw.as_deref(), output_dtype).await.map_err(|e| engine_error(&e))?;
+        let made = render_crs_bbox_mosaic(&ctx.engine.tiler, &params).await.map_err(|e| engine_error(&e))?;
         Ok(placed(crate::http::responses::to_http_response(ctx.engine, Ok(made), ctx.if_none_match), bbox, tms_def.epsg))
     }.await;
     match res { Ok(r) | Err(r) => r }
@@ -214,7 +213,6 @@ pub(super) async fn tile(
             None => format!("{}?{}#{scene_id:x}", ctx.path, ctx.raw_query),
         };
         let render = || async {
-            let pq_ref: &ParsedQuery = &pq;
             let params = WebMercatorTileParams {
                 output_dtype,
                 scenes: &scenes, specs: &query.assets, tile, dim, explicit: explicit.unwrap_or_default(), tiff, auto_format: explicit.is_none(),
@@ -222,29 +220,11 @@ pub(super) async fn tile(
                 selection: query.selection, quality_expr: query.quality_expr.as_deref(), expression: expression.as_deref(),
                 has_algorithm: pq.algorithm.is_some(), nodata, unscale: pq.unscale, return_mask: pq.return_mask,
                 jpeg_quality: pq.jpeg_quality, colormap: pq.colormap, colormap_explicit: pq.colormap_explicit,
-                custom: custom.as_ref(), color_formula: pq.color_formula.as_deref(), has_rescale: !pq.rescale.is_empty(),
+                custom: custom.as_ref(), color_formula: pq.color_formula.as_deref(), rescale: &pq.rescale,
                 planes_wanted, planes_can, planes_preferred, index, geotiff_opts: pq.geotiff_write_options(),
+                scale, max_tile_size: crate::config::Config::global().max_tilesize, tile_inputs: tile_inputs(&pq),
             };
-            let cb = WebMercatorTileCallbacks {
-                parse_format: |e: &str| parse_ext_format(e, pq.webp_quality, pq.jpeg_quality),
-                numeric_rescales: || pq.numeric_rescales(),
-                first_numeric_rescale: || pq_ref.first_numeric_rescale(),
-                build_tile_request: |default_bands, st, first: &Arc<cogzilla_tiler::deps::io::OpenedCog>| {
-                    let (treq, ct) = build_tile_request(Some(engine), pq_ref, &TileRequestParams { tile, scale_opt: scale, ext_opt: explicit, default_bands, sample_type: st }, false, Some(first))?;
-                    treq.style.ensure_raster()?;
-                    Ok((crate::engine::TileRequest { tile: treq.tile, tile_size: treq.tile_size, bands: treq.style, resample: treq.resample, format: treq.format, unscale: treq.unscale }, ct))
-                },
-                has_embedded_palette: |first: &cogzilla_tiler::deps::io::OpenedCog, bands: &RenderStyle| crate::http::request_helpers::has_embedded_palette(pq_ref, first, bands),
-                reads_whole_numbers: |bands: &RenderStyle, st| crate::http::parsing::reads_whole_numbers(pq_ref.unscale, bands, st),
-                paint_selected: |bands: &RenderStyle, sel: &Selected, pixels| Paint::of(bands).map(|p| p.rgba(sel, pixels)),
-                wrap_geotiff: |made, ct, fmt, d, lies| crate::http::format::wrap_geotiff_fmt(made, ct, fmt, d, d, lies, 3857, pq.return_mask, pq.geotiff_write_options()),
-                resolve_array_kind: |reads: &[SampleType], is_band_math| {
-                    let rule = if is_band_math { ArrayRule::Math { unscale: pq_ref.unscale } } else { ArrayRule::Data { unscale: pq_ref.unscale, resampled: false } };
-                    rule.kind(reads, is_band_math.then_some(pq_ref.expr_raw.as_deref()).flatten())
-                },
-                resolve_planes_kind: |job: &PlanesTile, widest, math| resolve_planes_kind(job)(widest, math),
-            };
-            render_web_mercator_mosaic_tile(&engine.tiler, &params, cb).await
+            render_web_mercator_mosaic_tile(&engine.tiler, &params).await
         };
         let made = if validate_read_sources {
             cached_first_tile(engine, cache_key, render).await

@@ -1,20 +1,18 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::render_ops`].
 
-use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::deps::io::OpenedCog;
+use cogzilla_tiler::deps::kernel::ColorFormula;
 use cogzilla_tiler::deps::kernel::{OutputFormat, pixel_selection::Selection};
 use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::output::select::u16_png_render_format;
 use cogzilla_tiler::plan::tile::ResolvedTileRequest;
 use crate::engine::{EngineError, TileEngine};
-use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
 use crate::http::query::ParsedQuery;
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, geotiff_render_format, wants_u16_png};
-use crate::http::request_helpers::resolve_custom_lut;
 use cogzilla_tiler::stac::tile_helpers::names_in_expression;
 use std::borrow::Cow;
 use std::sync::Arc;
-use cogzilla_tiler::mosaic::render_ops::{self, MosaicHeaders, MosaicTileRenderOpts, MosaicTileSpec};
+use cogzilla_tiler::mosaic::render_ops::{self, MosaicHeaders, MosaicLook, MosaicTileRenderOpts, MosaicTileSpec};
 
 fn parse_output_dtype(value: Option<&str>) -> Result<SampleType, EngineError> {
     value.and_then(|name| cogzilla_tiler::array_type::cast_type(Some(name)))
@@ -114,58 +112,17 @@ pub(super) async fn open_first_mosaic_scene_cogs(engine: &TileEngine, scenes: &[
     render_ops::open_first_mosaic_scene_cogs(&engine.store, scenes).await
 }
 
-pub(super) fn paint_rescales_from_pq(
-    pq: &ParsedQuery,
-    bands: &RenderStyle,
-    selected_bands: usize,
-) -> Result<Vec<(f32, f32)>, EngineError> {
-    if !matches!(bands, RenderStyle::MultiBand { .. }) || pq.rescale.is_empty() {
-        return Ok(Vec::new());
+pub(super) fn mosaic_look<'a>(pq: &'a ParsedQuery, color_formula: Option<&'a ColorFormula>) -> MosaicLook<'a> {
+    MosaicLook {
+        colormap: pq.colormap,
+        colormap_explicit: pq.colormap_explicit,
+        custom_colormap_json: pq.custom_colormap_json.as_deref(),
+        colormap_type_linear: pq.colormap_type_linear,
+        rescale: &pq.rescale,
+        color_formula,
+        resample: pq.resample,
+        reproject: pq.reproject,
     }
-    let r0 = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
-    if selected_bands >= 3 {
-        let r1 = pq.numeric_rescale_at(1)?.unwrap_or(r0);
-        let r2 = pq.numeric_rescale_at(2)?.unwrap_or(r0);
-        Ok(vec![r0, r1, r2])
-    } else {
-        Ok(vec![r0])
-    }
-}
-
-pub(super) fn paint_mosaic_selection(
-    pq: &ParsedQuery,
-    selected: cogzilla_tiler::deps::kernel::pixel_selection::Selected,
-    pixels: usize,
-    style: &RenderStyle,
-    lut: Option<&cogzilla_tiler::deps::kernel::CustomColormap>,
-    formula: Option<&cogzilla_tiler::deps::kernel::ColorFormula>,
-) -> Result<Vec<u8>, EngineError> {
-    let result_style;
-    let style = if pq.pixel_selection.by_last_band() || pq.pixel_selection == Selection::Count {
-        let bands = selected.bands;
-        if !matches!(bands, 1 | 3) {
-            return Err(EngineError::BadRequest(format!(
-                "pixel_selection={} produced {bands} data bands; images require one or three bands (use .npy or .tif)",
-                pq.pixel_selection.name(),
-            )));
-        }
-        if bands != 1 && (pq.colormap_explicit || pq.custom_colormap_json.is_some()) {
-            return Err(EngineError::BadRequest(
-                "a mosaic colormap requires a single data band after pixel selection".into(),
-            ));
-        }
-        if !pq.rescale.is_empty() && pq.rescale.len() != 1 && pq.rescale.len() != bands {
-            return Err(EngineError::BadRequest(format!(
-                "expected one rescale pair or one pair per mosaic output band ({bands})",
-            )));
-        }
-        result_style = RenderStyle::MultiBand { bands_1based: (1..=bands as u16).collect() };
-        &result_style
-    } else {
-        style
-    };
-    let rescales = paint_rescales_from_pq(pq, style, selected.bands)?;
-    Ok(render_ops::paint_selected(selected, pixels, style, &rescales, pq.colormap, lut, formula))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -237,15 +194,10 @@ pub(super) async fn render_mosaic_scenes_styled_with_coverage(
         output_dtype,
         pixel_selection: pq.pixel_selection, nodata: pq.nodata, buffer: pq.buffer, unscale: pq.unscale,
         return_mask: pq.return_mask, bidx_empty: pq.bidx.is_empty(), has_expr: pq.expr_raw.is_some(),
-        has_algorithm: pq.algorithm.is_some(), has_custom_colormap: pq.custom_colormap_json.is_some(),
-        colormap_explicit: pq.colormap_explicit, color_formula: cf.as_ref(), quality_expr: pq.quality_expr.as_deref(),
+        has_algorithm: pq.algorithm.is_some(), look: mosaic_look(pq, cf.as_ref()), quality_expr: pq.quality_expr.as_deref(),
     };
     render_ops::render_mosaic_scenes_styled_with_coverage(
         &engine.tiler, scenes, spec, &opts, first_has_colormap, first_on_one_grid, probe_unfilled, failed_out,
-        |b, cogs| apply_unscale_cogs(b, cogs, None),
-        |cog, b| resolve_custom_lut(pq, cog, b),
-        |cog| resolve_resample(Some(engine), pq, Some(cog), 3857),
-        |sel, px, b, lut| paint_mosaic_selection(pq, sel, px, b, lut, cf.as_ref()),
     ).await
 }
 

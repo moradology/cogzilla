@@ -32,7 +32,7 @@ use crate::http::array_resolve::finalize_image_output;
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
 use crate::http::format::wrap_geotiff_fmt;
 use crate::http::geo::bbox_to_wgs84;
-use crate::http::mosaic_render::{MAX_MEDIAN_BUFFER_BYTES, paint_rescales_from_pq};
+use crate::http::mosaic_render::MAX_MEDIAN_BUFFER_BYTES;
 use crate::http::ogc::{TileRequestParams, build_tile_request};
 use crate::http::parsing::{parse_ext_format, resolve_input_bbox};
 use crate::http::query::ParsedQuery;
@@ -142,7 +142,7 @@ pub(in crate::http) fn encode_temporal_selected_output(
     let dummy_bands = RenderStyle::MultiBand { bands_1based: (1..=selected.bands as u16).collect() };
     let custom_lut = resolve_custom_lut_opt(pq, None, &dummy_bands)?;
     let formula = pq.parse_color_formula()?;
-    let rescales = paint_rescales_from_pq(pq, &dummy_bands, selected.bands)?;
+    let rescales = cogzilla_tiler::mosaic::render_ops::paint_rescales(&pq.rescale, &dummy_bands, selected.bands)?;
     let rgba = cogzilla_tiler::mosaic::render_ops::paint_selected(
         selected,
         (out_w as usize).saturating_mul(out_h as usize),

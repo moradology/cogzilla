@@ -1,7 +1,8 @@
 use super::*;
 use cogzilla_tiler::deps::kernel::ResampleMode;
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
-use cogzilla_tiler::pgstac_ops::Window;
+use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::pgstac_ops::{PlanesTile, Window};
 use http_body_util::BodyExt;
 
 async fn read_body_json(resp: Resp) -> (StatusCode, hyper::HeaderMap, Value) {
@@ -258,18 +259,18 @@ fn resolve_planes_kind_respects_math_expressions_and_unscale() {
 
     // Without math or unscale, preserves widest integer sample type.
     let plain = make_job(None, false);
-    assert_eq!(resolve_planes_kind(&plain)(SampleType::Uint16, false), SampleType::Uint16);
+    assert_eq!(plain.array_kind(SampleType::Uint16, false), SampleType::Uint16);
 
     // With unscale, promotes integer to Float32.
     let unscaled = make_job(None, true);
-    assert_eq!(resolve_planes_kind(&unscaled)(SampleType::Uint16, false), SampleType::Float32);
+    assert_eq!(unscaled.array_kind(SampleType::Uint16, false), SampleType::Float32);
 
     // With division expression and math=true, promotes to float.
     let with_expr = make_job(Some("b1/2"), false);
-    let kind_with_math = resolve_planes_kind(&with_expr)(SampleType::Uint8, true);
+    let kind_with_math = with_expr.array_kind(SampleType::Uint8, true);
     assert_eq!(kind_with_math, SampleType::Float64);
     // When math=false, expression is ignored and widest is kept.
-    assert_eq!(resolve_planes_kind(&with_expr)(SampleType::Uint8, false), SampleType::Uint8);
+    assert_eq!(with_expr.array_kind(SampleType::Uint8, false), SampleType::Uint8);
 }
 
 #[test]

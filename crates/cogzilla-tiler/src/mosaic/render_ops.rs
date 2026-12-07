@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Fold, LastBandScore, LastBandScores, Selected, Selection};
 use cogzilla_io::OpenedCog;
-use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
+use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
@@ -15,6 +15,8 @@ use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
 use crate::block_store::{CogBlockStore, next_block_store_cog_id};
 use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
 use crate::plan::RenderStyle;
+use crate::plan::dims::apply_unscale_cogs;
+use crate::style::resolve::{RescaleSpec, numeric_rescale_at};
 use crate::encode::{encode_mosaic_rgba_output, encode_rgba_output};
 use crate::error::{TilerError, asset_fetch_error};
 use crate::geo::web_mercator_buffered_3857_bbox;
@@ -678,9 +680,7 @@ pub struct MosaicTileRenderOpts<'a> {
     pub bidx_empty: bool,
     pub has_expr: bool,
     pub has_algorithm: bool,
-    pub has_custom_colormap: bool,
-    pub colormap_explicit: bool,
-    pub color_formula: Option<&'a ColorFormula>,
+    pub look: MosaicLook<'a>,
     pub quality_expr: Option<&'a str>,
 }
 
@@ -695,43 +695,101 @@ pub struct MosaicTileSpec {
     pub unscale: bool,
 }
 
-/// Callbacks for [`render_mosaic_scenes_pixel_selection`].
-pub struct MosaicPixelSelectionCallbacks<FUnscale, FLut, FResample, FPaint> {
-    pub apply_unscale: FUnscale,
-    pub resolve_lut: FLut,
-    pub resolve_resample: FResample,
-    pub paint_fn: FPaint,
+/// How selected mosaic pixels are coloured and resampled, as the request gave it.
+#[derive(Debug, Clone, Copy)]
+pub struct MosaicLook<'a> {
+    pub colormap: ColormapName,
+    pub colormap_explicit: bool,
+    pub custom_colormap_json: Option<&'a str>,
+    pub colormap_type_linear: bool,
+    pub rescale: &'a [RescaleSpec],
+    pub color_formula: Option<&'a ColorFormula>,
+    pub resample: ResampleMode,
+    pub reproject: ResampleMode,
 }
 
-impl<FUnscale, FLut, FResample, FPaint> std::fmt::Debug
-    for MosaicPixelSelectionCallbacks<FUnscale, FLut, FResample, FPaint>
-{
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MosaicPixelSelectionCallbacks")
-            .finish_non_exhaustive()
+impl MosaicLook<'_> {
+    pub fn has_custom_colormap(&self) -> bool {
+        self.custom_colormap_json.is_some()
+    }
+
+    /// The colour map for `bands` read from `cog`: the request's own, else the raster's palette.
+    pub fn custom_lut(&self, cog: &OpenedCog, bands: &RenderStyle) -> Result<Option<CustomColormap>, TilerError> {
+        crate::plan::dims::resolve_custom_lut(
+            self.custom_colormap_json, !self.rescale.is_empty(), self.colormap_type_linear, self.colormap_explicit,
+            Some(cog), bands,
+        )
+    }
+
+    /// The resampling a read of `cog` into `target_epsg` uses.
+    pub fn resample_for<S: CogBlockStore>(&self, tiler: &TilerContext<S>, cog: &OpenedCog, target_epsg: u16) -> ResampleMode {
+        crate::plan::dims::resolve_resample(Some(tiler), self.resample, self.reproject, Some(cog), target_epsg)
+    }
+
+    /// Paint `selected`, a `method` fold's result, as RGBA.
+    pub fn paint(
+        &self,
+        method: Selection,
+        selected: Selected,
+        pixels: usize,
+        style: &RenderStyle,
+        lut: Option<&CustomColormap>,
+    ) -> Result<Vec<u8>, TilerError> {
+        let result_style;
+        let style = if method.by_last_band() || method == Selection::Count {
+            let bands = selected.bands;
+            if !matches!(bands, 1 | 3) {
+                return Err(TilerError::BadRequest(format!(
+                    "pixel_selection={} produced {bands} data bands; images require one or three bands (use .npy or .tif)",
+                    method.name(),
+                )));
+            }
+            if bands != 1 && (self.colormap_explicit || self.has_custom_colormap()) {
+                return Err(TilerError::BadRequest(
+                    "a mosaic colormap requires a single data band after pixel selection".into(),
+                ));
+            }
+            if !self.rescale.is_empty() && self.rescale.len() != 1 && self.rescale.len() != bands {
+                return Err(TilerError::BadRequest(format!(
+                    "expected one rescale pair or one pair per mosaic output band ({bands})",
+                )));
+            }
+            result_style = RenderStyle::MultiBand { bands_1based: (1..=bands as u16).collect() };
+            &result_style
+        } else {
+            style
+        };
+        let rescales = paint_rescales(self.rescale, style, selected.bands)?;
+        Ok(paint_selected(selected, pixels, style, &rescales, self.colormap, lut, self.color_formula))
     }
 }
 
-pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore, FUnscale, FLut, FResample, FPaint>(
+/// The rescale pairs a three-band or single-band paint of a `MultiBand` style uses.
+pub fn paint_rescales(
+    rescale: &[RescaleSpec],
+    bands: &RenderStyle,
+    selected_bands: usize,
+) -> Result<Vec<(f32, f32)>, TilerError> {
+    if !matches!(bands, RenderStyle::MultiBand { .. }) || rescale.is_empty() {
+        return Ok(Vec::new());
+    }
+    let r0 = numeric_rescale_at(rescale, 0)?.unwrap_or((0.0, 255.0));
+    if selected_bands >= 3 {
+        let r1 = numeric_rescale_at(rescale, 1)?.unwrap_or(r0);
+        let r2 = numeric_rescale_at(rescale, 2)?.unwrap_or(r0);
+        Ok(vec![r0, r1, r2])
+    } else {
+        Ok(vec![r0])
+    }
+}
+
+pub async fn render_mosaic_scenes_pixel_selection<S: CogBlockStore>(
     tiler: &TilerContext<S>,
     scenes: &[Vec<String>],
     treq: MosaicTileSpec,
     opts: &MosaicTileRenderOpts<'_>,
     failed_out: &mut Vec<String>,
-    cb: MosaicPixelSelectionCallbacks<FUnscale, FLut, FResample, FPaint>,
-) -> Result<Bytes, TilerError>
-where
-    FUnscale: Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
-    FLut: Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormap>, TilerError>,
-    FResample: Fn(&OpenedCog) -> ResampleMode,
-    FPaint: Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
-{
-    let MosaicPixelSelectionCallbacks {
-        apply_unscale,
-        resolve_lut,
-        resolve_resample,
-        paint_fn,
-    } = cb;
+) -> Result<Bytes, TilerError> {
     let scenes = &scenes[..scenes.len().min(MAX_MOSAIC_SCENES_PER_TILE)];
     let out_dim = (treq.tile_size as f32 + 2.0 * opts.buffer).round() as u32;
     let bbox_3857 = web_mercator_buffered_3857_bbox(
@@ -769,8 +827,6 @@ where
 
     let make_scene_fut = |scene_idx: usize| {
         let scene = &scenes[scene_idx];
-        let apply_unscale = &apply_unscale;
-        let resolve_resample = &resolve_resample;
         let treq_style = &treq.style;
         async move {
             let mut local_tracker = SceneErrorTracker::default();
@@ -795,9 +851,9 @@ where
             );
             super::fold::validate_last_band_input(method, scene_bands.output_bands())?;
             if opts.unscale {
-                apply_unscale(&mut scene_bands, &cogs);
+                apply_unscale_cogs(&mut scene_bands, &cogs, None);
             }
-            let resample = resolve_resample(&cogs[0]);
+            let resample = opts.look.resample_for(tiler, &cogs[0], 3857);
             let fmt = if wide_f64 {
                 OutputFormat::RawF64
             } else {
@@ -882,8 +938,8 @@ where
                 rendered,
                 meta,
             } = *opened;
-            if first_lut.is_none() && (opts.has_custom_colormap || !method.skips_custom_lut()) {
-                first_lut = resolve_lut(&first_cog, &scene_bands)?;
+            if first_lut.is_none() && (opts.look.has_custom_colormap() || !method.skips_custom_lut()) {
+                first_lut = opts.look.custom_lut(&first_cog, &scene_bands)?;
             }
             tracker.merge(local_tracker);
             if let Some(RenderedFoldScene { raw, score_raw, last_band_scores }) = rendered? {
@@ -967,7 +1023,7 @@ where
             ));
         }
 
-        let mut rgba = paint_fn(selected, n_px, &treq.style, first_lut.as_ref())?;
+        let mut rgba = opts.look.paint(method, selected, n_px, &treq.style, first_lut.as_ref())?;
         if let Some(fill) = treq.style.terrain_nodata_fill() {
             crate::encode::fill_clear_pixels(&mut rgba, fill);
         }
@@ -1134,10 +1190,6 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
     first_has_colormap: bool,
     first_on_one_grid: bool,
     failed_out: &mut Vec<String>,
-    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
-    resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormap>, TilerError>,
-    resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
-    paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
 ) -> Result<Bytes, TilerError> {
     render_mosaic_scenes_styled_with_coverage(
         tiler,
@@ -1148,10 +1200,6 @@ pub async fn render_mosaic_scenes_styled<S: CogBlockStore>(
         first_on_one_grid,
         false,
         failed_out,
-        apply_unscale,
-        resolve_lut,
-        resolve_resample,
-        paint_fn,
     )
     .await
     .map(|out| out.bytes)
@@ -1167,10 +1215,6 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
     first_on_one_grid: bool,
     probe_unfilled: bool,
     failed_out: &mut Vec<String>,
-    apply_unscale: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
-    resolve_lut: impl Fn(&OpenedCog, &RenderStyle) -> Result<Option<CustomColormap>, TilerError>,
-    resolve_resample: impl Fn(&OpenedCog) -> ResampleMode,
-    paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
 ) -> Result<MosaicStyledTile, TilerError> {
     if opts.pixel_selection != Selection::First {
         let bytes = render_mosaic_scenes_pixel_selection(
@@ -1179,12 +1223,6 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
             treq,
             opts,
             failed_out,
-            MosaicPixelSelectionCallbacks {
-                apply_unscale,
-                resolve_lut,
-                resolve_resample,
-                paint_fn,
-            },
         )
         .await?;
         return Ok(MosaicStyledTile {
@@ -1200,8 +1238,8 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         tile_size: treq.tile_size,
         has_buffer: opts.buffer > 0.0,
         has_nodata_override: opts.nodata.is_some(),
-        has_custom_colormap: opts.has_custom_colormap,
-        has_color_formula: opts.color_formula.is_some(),
+        has_custom_colormap: opts.look.has_custom_colormap(),
+        has_color_formula: opts.look.color_formula.is_some(),
         return_mask: opts.return_mask,
         mosaic_mode: true,
     };
@@ -1209,8 +1247,8 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         || opts.output_dtype.is_some()
         || (treq.format == OutputFormat::NpyF64 && scenes.len() > 1);
     if !needs_bbox_mosaic
-        && !opts.colormap_explicit
-        && !opts.has_custom_colormap
+        && !opts.look.colormap_explicit
+        && !opts.look.has_custom_colormap()
         && first_has_colormap
     {
         needs_bbox_mosaic = true;
@@ -1278,11 +1316,11 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 let mut scene_bands = treq.style.clone();
                 scene_bands.drop_terrain_nodata_height();
                 if opts.unscale {
-                    apply_unscale(&mut scene_bands, &cogs);
+                    apply_unscale_cogs(&mut scene_bands, &cogs, None);
                 }
                 let is_rgba = matches!(scene_fmt, OutputFormat::RawRgba);
-                let scene_lut = if is_rgba { resolve_lut(&cogs[0], &scene_bands)? } else { None };
-                let resample = resolve_resample(&cogs[0]);
+                let scene_lut = if is_rgba { opts.look.custom_lut(&cogs[0], &scene_bands)? } else { None };
+                let resample = opts.look.resample_for(tiler, &cogs[0], 3857);
                 let Some(payload) = tracker.observe_render(
                     render_first_scene_payload(
                         tiler,
@@ -1298,7 +1336,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                             fmt: scene_fmt,
                             nodata: None,
                             custom_lut: scene_lut.as_ref(),
-                            cf: is_rgba.then_some(opts.color_formula).flatten(),
+                            cf: is_rgba.then_some(opts.look.color_formula).flatten(),
                             return_mask: per_scene_mask,
                             unscale: opts.unscale,
                         },
@@ -1400,7 +1438,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         });
     }
 
-    if (opts.color_formula.is_some() || !opts.return_mask)
+    if (opts.look.color_formula.is_some() || !opts.return_mask)
         && !matches!(
             treq.format,
             OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
@@ -1421,7 +1459,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         let has_unfilled_pixels = treq.style.terrain_nodata_fill().is_some()
             || raw.chunks_exact(4).any(|px| px[3] == 0);
         let dim = treq.tile_size as usize;
-        let data = if let Some(cf) = opts.color_formula {
+        let data = if let Some(cf) = opts.look.color_formula {
             let mut buf = raw.to_vec();
             cf.apply_buffer_in_place(&mut buf, 4);
             encode_rgba_output(dim, dim, &buf, orig_format, opts.return_mask)

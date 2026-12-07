@@ -16,55 +16,7 @@ fn expr_cache_returns_identical_program_and_respects_budget() {
 }
 
 fn base_query() -> StyleInputs<'static> {
-    StyleInputs {
-        bidx: &[],
-        expr_raw: None,
-        expr_op_budget: ExprProgram::MAX_OPS,
-        algorithm: None,
-        algorithm_params: None,
-        cast_dtype: None,
-        threshold: 0.0,
-        unscale: false,
-        band_math_type: None,
-        complex_mode: None,
-        complex_mode_error: None,
-        colormap: ColormapName::Grayscale,
-        colormap_explicit: false,
-        colormap_name_set: false,
-        has_custom_colormap: false,
-        rescale_vals: Ok(RescalePairs::empty()),
-        has_any_rescale: false,
-        dem_params: DemParams {
-            azimuth: 315.0,
-            azimuth_param: None,
-            altitude: None,
-            z_factor: 1.0,
-            blend_intensity: 0.6,
-            multidirectional: false,
-            cast_shadows: false,
-            ambient_svf: 0.0,
-            shadow_radius: 32,
-            penumbra_deg: 0.53,
-            curvature_kind: cogzilla_kernel::CurvatureKind::Mean,
-            dem_normalize: false,
-            radius: None,
-            tpi_radius_m: None,
-            directions: 8,
-            openness_kind: cogzilla_kernel::OpennessKind::Positive,
-            minz_opt: None,
-            maxz_opt: None,
-            contour_increment: 10.0,
-            contour_thickness: 1,
-            contour_minz: 0.0,
-            contour_maxz: 1000.0,
-            nodata_height: None,
-        },
-        speckle_window: 5,
-        speckle_looks: 1.0,
-        speckle_to_db: false,
-        resample: ResampleMode::Nearest,
-        has_explicit_resampling: false,
-    }
+    StyleInputs::default()
 }
 
 #[test]

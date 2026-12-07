@@ -1,20 +1,18 @@
 
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
-use cogzilla_tiler::deps::kernel::pixel_selection::{Selected, Selection};
+use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 use cogzilla_pgstac::PgStac;
 use crate::pgstac_http::query_params::{own_size_error, query_value};
 use crate::pgstac_http::search_meta::bbox_polygon;
 use cogzilla_tiler::deps::raster::SampleType;
-use cogzilla_tiler::RenderStyle;
-use cogzilla_tiler::pgstac_ops::{CrsMosaicCallbacks, CrsMosaicParams, Look, MosaicColormap, PartSize, PlanesTile, Window, as_geotiff, burn_polygon_mask, compute_part_planes_dims, open_first_scene_cogs, polygons_of_collection, render_crs_bbox_mosaic};
-use crate::engine::{EngineError, TileEngine};
+use cogzilla_tiler::pgstac_ops::{CrsMosaicParams, Look, MosaicColormap, PartSize, PlanesTile, Window, as_geotiff, burn_polygon_mask, compute_part_planes_dims, open_first_scene_cogs, polygons_of_collection, render_crs_bbox_mosaic};
+use crate::engine::EngineError;
 use crate::http::Resp;
 use crate::http::array_type::ArrayRule;
-use crate::http::band_request::{apply_unscale_cogs, build_render_style};
-use crate::http::paint::Paint;
+use crate::http::band_request::to_style_inputs;
 use crate::http::parsing::parse_ext_format;
-use crate::http::pgstac::{Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, no_content, pixel_items, placed_as, resolve_planes_kind};
+use crate::http::pgstac::{Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, no_content, pixel_items, placed_as};
 use crate::http::pgstac::search::collect_scenes;
 use crate::http::pgstac::validation::{check_mosaic_query, expression_names, format_error, normalized_index_as_band_math, parse_feature_body, parse_feature_path, part_grid, planes_read_all, renderer_assets, resolve_coord_crs, resolve_dst_crs, resolve_pg_part_bboxes, wants_planes};
 use crate::http::query::ParsedQuery;
@@ -24,33 +22,6 @@ use hyper::{Response, StatusCode};
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use serde_json::Value;
 use std::sync::Arc;
-pub(super) async fn run_crs_mosaic(
-    engine: &TileEngine, params: &CrsMosaicParams<'_>, pq: &ParsedQuery,
-    selection: Option<Selection>, expr_override: Option<&str>, output_dtype: Option<SampleType>,
-) -> Result<(Bytes, &'static str), EngineError> {
-    let cb = CrsMosaicCallbacks {
-        build_bands: |cog: &cogzilla_tiler::deps::io::OpenedCog, n_cogs: usize| {
-            let full = cog.index.full_res();
-            let default_bands = if n_cogs > 1 { n_cogs as u16 } else { crate::http::format::data_band_count(full) };
-            let style = build_render_style(pq, default_bands, full.sample_type)?;
-            style.ensure_raster()?;
-            let palette = crate::http::request_helpers::has_embedded_palette(pq, cog, &style);
-            let whole = crate::http::parsing::reads_whole_numbers(pq.unscale, &style, full.sample_type);
-            Ok((style, palette, whole))
-        },
-        apply_unscale: |bands: &mut RenderStyle, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>]| {
-            apply_unscale_cogs(bands, cogs, None);
-        },
-        paint_selected: |bands: &RenderStyle, sel: &Selected, pixels: usize| Paint::of(bands).map(|p| p.rgba(sel, pixels)),
-        resolve_raw_st: |raw_reads: &[SampleType]| output_dtype.unwrap_or_else(|| match selection {
-            Some(Selection::Count) => SampleType::Uint8,
-            Some(s) if s.is_dispersion() => SampleType::Float64,
-            _ => ArrayRule::of(pq).and_then(|r| r.kind(raw_reads, expr_override)).unwrap_or(SampleType::Float32),
-        }),
-    };
-    render_crs_bbox_mosaic(&engine.tiler, params, cb).await
-}
-
 pub(super) struct PartImageSpec<'a> {
     pub(super) source: MosaicSource<'a>,
     pub(super) geometry: &'a Value,
@@ -153,7 +124,7 @@ pub(super) async fn part_image_of(
                     jpeg_quality: pq.jpeg_quality, return_mask: pq.return_mask,
                 };
                 return job.picture(&engine.tiler, &scenes, w as usize, h as usize, &look, |widest, math| {
-                    output_dtype.unwrap_or_else(|| resolve_planes_kind(&job)(widest, math))
+                    output_dtype.unwrap_or_else(|| job.array_kind(widest, math))
                 }).await;
             }
             let params = CrsMosaicParams {
@@ -165,8 +136,9 @@ pub(super) async fn part_image_of(
                 want_array: array, tiff, has_expr: expression.is_some(), has_algorithm: pq.algorithm.is_some(), format,
                 explicit_jpg: explicit.as_deref() == Some("jpg"), jpeg_quality: pq.jpeg_quality,
                 return_mask: pq.return_mask, geotiff_opts: pq.geotiff_write_options(), tiff_raw_values: false,
+                style: to_style_inputs(&pq), output_dtype, array_rule: ArrayRule::of(&pq), array_expr: expression.as_deref(),
             };
-            run_crs_mosaic(engine, &params, &pq, query.selection, expression.as_deref(), output_dtype).await
+            render_crs_bbox_mosaic(&engine.tiler, &params).await
         }.await.map_err(|e| engine_error(&e))?;
 
         let (body, content_type) = as_geotiff(made, tiff, bbox, drawn_epsg, pq.return_mask, pq.geotiff_write_options());

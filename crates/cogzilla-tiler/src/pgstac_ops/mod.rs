@@ -29,7 +29,7 @@ pub use self::bitemporal_ops::{
 };
 #[cfg(feature = "native-io")]
 pub use self::crs_mosaic::{
-    CrsMosaicCallbacks, CrsMosaicParams, compute_part_planes_dims, open_first_scene_cogs,
+    CrsMosaicParams, compute_part_planes_dims, open_first_scene_cogs,
     render_crs_bbox_mosaic,
 };
 #[cfg(feature = "server-compat")]
@@ -56,7 +56,7 @@ pub use self::stats_ops::{
 };
 #[cfg(feature = "native-io")]
 pub use self::tile_ops::{
-    WebMercatorTileCallbacks, WebMercatorTileParams, render_web_mercator_mosaic_tile,
+    WebMercatorTileParams, render_web_mercator_mosaic_tile,
 };
 pub use self::tms_ops::{
     PixelSelectionParamError, bbox_3857_to_wgs84_polygon, burn_polygon_counts, burn_polygon_mask,

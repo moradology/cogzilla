@@ -14,9 +14,9 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
 use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample, GeoTiffWriteOptions};
-use cogzilla_tiler::RenderStyle;
+use cogzilla_tiler::style::resolve::StyleInputs;
 use cogzilla_tiler::pgstac_ops::{
-    AssetSpec, CrsMosaicCallbacks, CrsMosaicParams, Look, PartSize, PlanesTile, StatsPlanesParams,
+    AssetSpec, CrsMosaicParams, Look, PartSize, PlanesTile, StatsPlanesParams,
     Window, as_geotiff, burn_polygon_counts, burn_polygon_mask, compute_band_statistics_from_planes,
     compute_feature_stats_planes, render_crs_bbox_mosaic, rings_on_grid,
 };
@@ -470,24 +470,12 @@ async fn pgstac_planes_crs_mosaic_and_stats_ops_preserve_exact_uint32_int32_floa
             return_mask: true,
             geotiff_opts: GeoTiffWriteOptions::default(),
             tiff_raw_values: false,
+            style: StyleInputs { bidx: &[1], ..Default::default() },
+            output_dtype: Some(expected_st),
+            array_rule: None,
+            array_expr: None,
         };
-        let cb = CrsMosaicCallbacks {
-            build_bands: |_cog: &cogzilla_io::OpenedCog, _n: usize| {
-                Ok((
-                    RenderStyle::SingleBand {
-                        band_1based: 1,
-                        rescale: (0.0, 255.0),
-                        colormap: ColormapName::Grayscale,
-                    },
-                    false,
-                    expected_st == SampleType::Uint32,
-                ))
-            },
-            apply_unscale: |_b: &mut RenderStyle, _c: &[std::sync::Arc<cogzilla_io::OpenedCog>]| {},
-            paint_selected: |_b: &RenderStyle, _s: &cogzilla_kernel::pixel_selection::Selected, _px: usize| None,
-            resolve_raw_st: |_reads: &[SampleType]| expected_st,
-        };
-        let (npy, _) = render_crs_bbox_mosaic(&engine.tiler, &params, cb)
+        let (npy, _) = render_crs_bbox_mosaic(&engine.tiler, &params)
             .await
             .expect("render_crs_bbox_mosaic");
         match expected_st {

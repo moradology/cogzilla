@@ -6,13 +6,11 @@ use std::sync::Arc;
 use crate::pgstac_http::query_params::{ParamError, query_value};
 use crate::pgstac_http::search_meta::{bbox_polygon, item_name};
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, PgStacError, SampleGrid, SearchLimits, SearchRecord};
-use cogzilla_tiler::deps::raster::SampleType;
-use cogzilla_tiler::pgstac_ops::{BandAlgorithm, PlanesTile};
+use cogzilla_tiler::pgstac_ops::BandAlgorithm;
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::Resp;
-use super::array_type::ArrayRule;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::parsing::parse_bbox4;
 use crate::http::responses::fastapi_detail_resp;
@@ -221,15 +219,6 @@ pub(super) fn placed_as(mut resp: Resp, bounds: [f64; 4], epsg: u16, spelled: Op
     let crs84 = epsg == 4326 && spelled.is_some_and(|s| s.to_ascii_lowercase().contains("crs84"));
     crate::http::responses::attach_geo_headers_formatted(&mut resp, bounds, Some(epsg), crs84, true);
     resp
-}
-
-pub(super) fn resolve_planes_kind(job: &PlanesTile) -> impl Fn(SampleType, bool) -> SampleType + '_ {
-    move |widest, math| {
-        let math_of = || job.expression.iter().chain(job.assets.iter().filter_map(|a| a.expression.as_ref()));
-        ArrayRule::Selection { unscale: job.window.unscale(), selection: job.selection, index: job.index }
-            .kind_with_exprs(&[widest], math.then(math_of))
-            .unwrap_or(widest)
-    }
 }
 
 #[cfg(test)]
