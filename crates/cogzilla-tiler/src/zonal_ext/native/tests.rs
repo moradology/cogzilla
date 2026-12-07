@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::ExprProgram;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
-use cogzilla_catalog::zones::{ZoneGeometry, ZoneValue};
+use cogzilla_zonal::zone_types::{ZoneFeature, ZoneGeometry, ZoneValue};
 
 fn make_cog(vals: &[f32], w: u32, h: u32, bbox: [f64; 4]) -> Vec<u8> {
     GeoTiffBuilder::new(w, h)
@@ -422,7 +422,7 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
     use crate::cog_reader::CogReader;
     use crate::plan::ReadOpts;
     use crate::statistics::compute_statistics_with_options;
-    use crate::zonal_ext::stream::compute_dataset_polygon_stats;
+    use crate::zonal_ext::dataset::compute_dataset_polygon_stats;
 
     // 16x16 WGS84 Float32 raster on [-10, 40, -9, 41] (cell size = 0.0625 deg):
     // varying pixel values + NaN nodata on both an interior cell and a fractional-edge cell.
@@ -516,7 +516,7 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
     .unwrap()
     .unwrap();
 
-    // Route 4: zonal_ext::stream::compute_dataset_polygon_stats (ExactAreaFraction on full 16x16 grid)
+    // Route 4: zonal_ext::dataset::compute_dataset_polygon_stats (ExactAreaFraction on full 16x16 grid)
     let reader = CogReader::open(Arc::clone(&ctx), "mem://parity.tif").await.unwrap();
     let r_dataset = compute_dataset_polygon_stats(
         &reader,

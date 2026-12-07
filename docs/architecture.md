@@ -22,8 +22,8 @@ flowchart TD
     L5B["Layer 5b: HTTP Binaries<br/>cogzilla-server · cogzilla-lambda"]
     L5A["Layer 5a: Embeddable API & Language/CLI Frontends<br/>cogzilla-api · cogzilla-wasm · cogzilla-ml · cogzilla-py"]
     L4["Layer 4: Core Tiler Facade<br/>cogzilla-tiler (DatasetReader, planning, GPU/CPU dispatch, rendering, analytics)"]
-    L3["Layer 3: Storage, Catalogs & Zonal<br/>cogzilla-io · cogzilla-catalog · cogzilla-pgstac · cogzilla-zonal"]
-    L2["Layer 2: Compute & Zarr (IO-free)<br/>cogzilla-kernel · cogzilla-gpu · cogzilla-zarr"]
+    L3["Layer 3: Storage & Catalogs<br/>cogzilla-io · cogzilla-catalog · cogzilla-pgstac"]
+    L2["Layer 2: Compute, Zarr & Zonal (IO-free)<br/>cogzilla-kernel · cogzilla-gpu · cogzilla-zarr · cogzilla-zonal"]
     L1["Layer 1: Formats, Codecs & Projections (IO-free)<br/>cogzilla-codec · cogzilla-tiff · cogzilla-proj · cogzilla-tms · cogzilla-parquet · cogzilla-pmtiles"]
     L0["Layer 0: Foundation Vocabulary & Primitives (zero deps)<br/>cogzilla-rt · cogzilla-raster · cogzilla-lz4"]
 
@@ -51,16 +51,16 @@ flowchart TD
 - **`crates/cogzilla-parquet`**: Minimal pure-Rust ranged Apache Parquet reader for Kerchunk Parquet virtual Zarr stores, STAC-GeoParquet catalogs, and GeoParquet zone tables.
 - **`crates/cogzilla-pmtiles`**: Pure-Rust, IO-free PMTiles v3 header/directory parser, Hilbert curve mapper, and writer.
 
-### Layer 2 — Compute & Zarr engines (IO-free)
+### Layer 2 — Compute, Zarr & zonal engines (IO-free)
 - **`crates/cogzilla-kernel`**: Fused SIMD (NEON / AVX2) raster resampling (all 15 GDAL methods including widened downsampling kernels), rescaling, band-math bytecode VM, all 211 `rio-tiler` colormaps, terrain algorithms, PNG/JPEG/WebP/`.npy`/raw float image encoders, and `vector` extraction (`contours`, `isobands`, `polygonize`, `mvt`). Has no `cogzilla-tiff` dependency.
 - **`crates/cogzilla-gpu`**: Optional `wgpu` (Metal/Vulkan) GPU compute backend — continuous micro-batching (`GpuCoalescer`), VRAM slab caches, fused terrain/expression/colormap/mosaic pipelines, GPU JPEG DCT, and single-submit band/weighted-zonal statistics reducers.
 - **`crates/cogzilla-zarr`**: Pure-Rust Zarr v2 and v3 array metadata, chunk addressing, codec pipelines (Blosc, Zstd, LZ4, gzip, scientific filters, `pcodec`, v3 sharding), regular/rectilinear/curvilinear georeferencing, CF time decoding, and Icechunk/Kerchunk virtual stores (see [zarr-integration.md](zarr-integration.md)).
+- **`crates/cogzilla-zonal`**: Exact analytical scanline coverage-weighted and WGS84 ellipsoidal area-weighted zonal statistics, band statistics, histograms, `GeoBox` vector rasterization, and the pure `ZoneFeature`/`ZoneGeometry` value types. It is IO-free L2 compute (depends only on `cogzilla-kernel`, `cogzilla-proj`, `cogzilla-raster`, `cogzilla-rt`); callers describe raster grids with `GridDesc`.
 
-### Layer 3 — Storage, spatial catalogs & zonal analytics
+### Layer 3 — Storage & spatial catalogs
 - **`crates/cogzilla-io`**: Async range-read storage backends (`mmap` local files, HTTP/HTTPS, S3 SigV4, GCS OAuth2/HMAC, Azure SharedKey/SAS/Managed Identity), range coalescing, throttle-only AIMD upstream limiter, SSRF allowlist (`COGZILLA_ALLOWED_URL_PREFIXES`), and the RAM/disk block caches (`SingleflightBlockCache`, `RawBlockCache`, `DiskBlockCache`). Also provides `FetchByteStore` on `wasm32`.
 - **`crates/cogzilla-catalog`**: Spatial catalog indexing (`SceneCatalog`, `InMemoryCatalog`, `MosaicJsonCatalog`), generic `GeoparquetCatalog<S: ByteStore>` with RowGroup pruning, pure-Rust OGC CQL2 text/JSON filtering, and pixel-coverage early-exit tracking (`coverage`), and the streaming FlatGeobuf/GeoParquet zone readers (`zones`, `zones_parquet`: `ZoneSource`, `FgbZoneSource`, `GeoparquetZoneSource`).
 - **`crates/cogzilla-pgstac`**: Pure async PostgreSQL/pgSTAC client (`deadpool-postgres` + `tokio-postgres-rustls`) for querying pgSTAC catalogs, lean item lookup, CQL2 filter conversion, and TTL caches. All HTTP request/response shaping lives in `cogzilla-api`.
-- **`crates/cogzilla-zonal`**: Exact analytical scanline coverage-weighted and WGS84 ellipsoidal area-weighted zonal statistics, band statistics, histograms, `GeoBox` vector rasterization, and the pure `ZoneFeature`/`ZoneGeometry` value types. It is IO-free L2 compute (depends only on `cogzilla-kernel`, `cogzilla-proj`, `cogzilla-raster`, `cogzilla-rt`); callers describe raster grids with `GridDesc`.
 
 ### Layer 4 — Core tiling & dataset facade
 - **`crates/cogzilla-tiler`**: The single top-level facade for all frontends (`cogzilla-api`, `cogzilla-py`, and `cogzilla-wasm` have zero direct lower-crate dependencies; `cogzilla-ml` takes explicit L1 `cogzilla-parquet` and `cogzilla-tiff` edges for manifest/stitch writing). Houses modular `DatasetReader` implementations, overview planning, tile/bbox/preview/feature rendering, multi-COG & mosaic compositing, RPC orthorectification, vector contour/isoband/polygonize extraction, 35-algorithm registry, auto-rescale sketching, Zarr/PMTiles orchestration, GPU/CPU dispatch, and zonal statistics. Optional format features (`zarr`, `pmtiles`, `stac`, `mosaic`, `parquet`) plus `native` and `gpu` let consumers compile minimal native or `wasm32` (`default-features = false`) builds.

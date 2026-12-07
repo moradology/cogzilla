@@ -47,7 +47,7 @@ c-codecs = [
 mozjpeg = ["cogzilla-kernel/mozjpeg"]
 gpu = ["dep:cogzilla-gpu", "dep:tokio", "dep:tracing", "dep:ahash"]
 parquet = ["dep:cogzilla-parquet"]
-zones = ["dep:cogzilla-catalog", "parquet"]
+zones = ["dep:cogzilla-catalog", "parquet", "cogzilla-proj/projjson"]
 zarr = ["dep:cogzilla-zarr", "parquet"]
 pmtiles = ["dep:cogzilla-pmtiles"]
 stac = []
@@ -60,7 +60,7 @@ cogzilla-raster.workspace = true
 cogzilla-rt.workspace = true
 cogzilla-tiff.workspace = true
 cogzilla-codec.workspace = true
-cogzilla-proj = { workspace = true, features = ["projjson"] }
+cogzilla-proj.workspace = true
 cogzilla-tms.workspace = true
 cogzilla-kernel.workspace = true
 cogzilla-io.workspace = true
