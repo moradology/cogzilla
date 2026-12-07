@@ -221,11 +221,11 @@ impl OpenedPmTiles {
     }
 }
 
-pub(crate) type ArchiveFlightGuard<'a> = crate::epoch_guard::EpochFlight<'a, String>;
+pub(crate) type ArchiveFlightGuard<'a> = cogzilla_io::EpochFlight<'a, String>;
 
 pub struct PmTilesArchiveCache {
     pub map: DashMap<String, Arc<OpenedPmTiles>, ahash::RandomState>,
-    epoch_guard: crate::epoch_guard::EpochGuard<String>,
+    epoch_gate: cogzilla_io::EpochGate<String>,
     pub(crate) budget: EntryBudget,
 }
 
@@ -251,7 +251,7 @@ impl PmTilesArchiveCache {
     pub fn new() -> Self {
         Self {
             map: DashMap::with_hasher(ahash::RandomState::new()),
-            epoch_guard: crate::epoch_guard::EpochGuard::new(),
+            epoch_gate: cogzilla_io::EpochGate::new(),
             budget: EntryBudget::new(crate::block_store::DEFAULT_MAX_OPEN_URIS as u64),
         }
     }
@@ -266,11 +266,11 @@ impl PmTilesArchiveCache {
 
     #[inline(always)]
     pub fn inflight_len(&self) -> usize {
-        self.epoch_guard.inflight_len()
+        self.epoch_gate.inflight_len()
     }
 
     pub fn clear(&self) {
-        self.epoch_guard.clear_with(|| self.map.clear());
+        self.epoch_gate.clear_with(|| self.map.clear());
     }
 
     pub(crate) fn insert_if_epoch(
@@ -280,8 +280,8 @@ impl PmTilesArchiveCache {
         entry: Arc<OpenedPmTiles>,
         max_entries: usize,
     ) -> bool {
-        self.epoch_guard
-            .publish_if_epoch(expected_epoch, || self.insert_and_evict(key, entry, max_entries))
+        self.epoch_gate
+            .publish_if(expected_epoch, || self.insert_and_evict(key, entry, max_entries))
             .is_some()
     }
 
@@ -313,8 +313,8 @@ impl PmTilesArchiveCache {
         store_id: u64,
         url: &str,
     ) -> ArchiveFlightGuard<'_> {
-        self.epoch_guard
-            .lock_inflight(&archive_cache_key(store_id, url))
+        self.epoch_gate
+            .lock_flight(&archive_cache_key(store_id, url))
             .await
     }
 

@@ -26,6 +26,9 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync_map::SyncMap;
 
+mod epoch_gate;
+pub use epoch_gate::{EpochFlight, EpochGate};
+
 /// Fewest candidates a sampled pass sorts; a sparser window is widened (doubled) and the wider
 /// window is remembered for later passes.
 const MIN_SAMPLE_CANDIDATES: usize = 64;
@@ -756,11 +759,9 @@ struct LruEntry<V> {
 /// per-key [`FlightLockRegistry`], and memory stays strictly bounded via two-pass LRU eviction.
 pub struct SingleflightLruCache<V> {
     map: SyncMap<Arc<str>, LruEntry<V>>,
-    inflight: FlightLockRegistry<Arc<str>>,
+    gate: EpochGate<Arc<str>>,
     budget: ByteBudget,
     max_entry_bytes: u64,
-    clear_epoch: AtomicU64,
-    publish_lock: std::sync::RwLock<()>,
 }
 
 impl<V> std::fmt::Debug for SingleflightLruCache<V> {
@@ -782,31 +783,24 @@ impl<V> SingleflightLruCache<V> {
     pub fn with_max_entry_bytes(max_bytes: u64, max_entry_bytes: u64) -> Self {
         Self {
             map: SyncMap::new(),
-            inflight: FlightLockRegistry::new(),
+            gate: EpochGate::new(),
             budget: ByteBudget::new(max_bytes),
             max_entry_bytes,
-            clear_epoch: AtomicU64::new(0),
-            publish_lock: std::sync::RwLock::new(()),
         }
     }
 
     /// Current clear epoch, incremented atomically on every [`Self::clear`] or [`Self::clear_with`].
     #[inline(always)]
     pub fn clear_epoch(&self) -> u64 {
-        self.clear_epoch.load(Ordering::Acquire)
+        self.gate.epoch()
     }
 
     /// Insert `value` only if `self.clear_epoch()` still matches `expected_epoch`, synchronized
     /// against concurrent [`Self::clear`] calls so pre-clear writers cannot repopulate post-clear
     /// state.
     pub fn put_if_epoch(&self, key: Arc<str>, value: V, bytes: u64, expected_epoch: u64) {
-        let _publish_guard = self
-            .publish_lock
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.clear_epoch.load(Ordering::Acquire) == expected_epoch {
-            self.put(key, value, bytes);
-        }
+        self.gate
+            .publish_if(expected_epoch, || self.put(key, value, bytes));
     }
 
     #[inline(always)]
@@ -838,16 +832,6 @@ impl<V> SingleflightLruCache<V> {
             self.budget
                 .evict_after_insert(self, || self.budget.max_bytes(), stamp);
         }
-    }
-
-    fn enroll_with_epoch(&self, key: Arc<str>) -> (u64, FlightLockGuard<'_, Arc<str>>) {
-        let _publish_guard = self
-            .publish_lock
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let epoch = self.clear_epoch.load(Ordering::Acquire);
-        let guard = self.inflight.enroll(key);
-        (epoch, guard)
     }
 
     /// Return the cached value for `key`, or run `fetch` under a per-key singleflight lock and
@@ -905,22 +889,22 @@ impl<V> SingleflightLruCache<V> {
         if let Some(hit) = self.get(key).filter(&is_fresh) {
             return Ok(Some(hit));
         }
-        // Bind `start_epoch` capture and flight-slot enrollment atomically under
-        // `publish_lock.read()`, then drop the read guard BEFORE awaiting the per-key mutex.
-        // Re-enroll if `clear()` detached our slot while we were queued so post-clear followers
-        // coalesce in the new epoch.
+        // `lock_flight` binds epoch capture and flight enrollment atomically and re-enrolls if
+        // `clear()` detached our slot while we were queued, so post-clear followers coalesce in
+        // the new epoch.
         let arc_key: Arc<str> = Arc::from(key);
-        let (start_epoch, _guard, stale) = loop {
-            let (epoch, mut guard) = self.enroll_with_epoch(Arc::clone(&arc_key));
-            guard.acquire().await;
-            let cached = self.get(key);
-            if cached.as_ref().is_some_and(&is_fresh) {
-                return Ok(cached);
+        let (flight, stale) = loop {
+            let flight = self.gate.lock_flight(&arc_key).await;
+            let stale = self.get(key);
+            if stale.as_ref().is_some_and(&is_fresh) {
+                return Ok(stale);
             }
-            if self.clear_epoch() == epoch {
-                break (epoch, guard, cached);
+            if self.gate.epoch() == flight.epoch() {
+                break (flight, stale);
             }
         };
+        let start_epoch = flight.epoch();
+        let _flight = flight;
         let res = refresh(stale).await;
         if let Ok(Some(ref val)) = res {
             let bytes = size_of(&arc_key, val);
@@ -950,14 +934,10 @@ impl<V> SingleflightLruCache<V> {
     /// `publish_lock.write()` so external flight registries (such as `StripedFlights` on native
     /// targets) are detached atomically with the epoch advance and map wipe.
     pub fn clear_with(&self, detach: impl FnOnce()) {
-        let _publish_guard = self
-            .publish_lock
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
-        detach();
-        self.inflight.clear();
-        self.retain_keys(|_| false);
+        self.gate.clear_with(|| {
+            detach();
+            self.retain_keys(|_| false);
+        });
     }
 
     pub fn clear(&self) {
@@ -997,7 +977,7 @@ impl<V> SingleflightLruCache<V> {
 
     #[inline(always)]
     pub fn inflight_len(&self) -> usize {
-        self.inflight.len()
+        self.gate.inflight_len()
     }
 }
 
@@ -1231,26 +1211,22 @@ impl<Out> StripedFlightOwner<'_, Out> {
         value: V,
         bytes: u64,
     ) -> bool {
-        let _publish_guard = cache
-            .publish_lock
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.clear_epoch.load(Ordering::Acquire) != self.start_epoch {
-            return false;
-        }
-        let guard = self
-            .stripe
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let is_active = guard
-            .get(&self.key)
-            .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight));
-        if is_active {
-            cache.put(key, value, bytes);
-            true
-        } else {
-            false
-        }
+        cache
+            .gate
+            .publish_if(self.start_epoch, || {
+                let guard = self
+                    .stripe
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let is_active = guard
+                    .get(&self.key)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight));
+                if is_active {
+                    cache.put(key, value, bytes);
+                }
+                is_active
+            })
+            .unwrap_or(false)
     }
 
     /// Detach this flight from its stripe (if still active) and broadcast `Some(out)` to all

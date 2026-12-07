@@ -340,9 +340,10 @@ async fn zarr_hierarchy_and_geo_inflight_drop_prunes_registry_1661() {
 
     // 2. ZarrGeoCache: leader + unpolled follower drop prunes inflight to 0.
     let gc = ZarrGeoCache::new();
-    let g_geo = gc.epoch_guard.inflight.lock(("".into(), "temp".into())).await;
+    let geo_key: (String, String) = ("".into(), "temp".into());
+    let g_geo = gc.epoch_gate.lock_flight(&geo_key).await;
     assert_eq!(gc.inflight_len(), 1);
-    let mut f_geo = Box::pin(gc.epoch_guard.inflight.lock(("".into(), "temp".into())));
+    let mut f_geo = Box::pin(gc.epoch_gate.lock_flight(&geo_key));
     assert!(matches!(f_geo.as_mut().poll(&mut cx), Poll::Pending));
     drop(g_geo);
     assert_eq!(gc.inflight_len(), 1);

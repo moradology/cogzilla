@@ -17,7 +17,7 @@ struct ZarrGeoEntry {
 /// and 2D curvilinear 16x16-patch BVH spatial indexes, #820) keyed by `(group_path, variable)`.
 pub struct ZarrGeoCache {
     map: SyncMap<(String, String), ZarrGeoEntry>,
-    pub(super) epoch_guard: crate::epoch_guard::EpochGuard<(String, String)>,
+    pub(super) epoch_gate: cogzilla_io::EpochGate<(String, String)>,
     /// Per-store-validator cache of discovered [`MultiscalePyramid`] keyed by `variable.unwrap_or("")` (#956).
     pub(super) multiscales: SyncMap<String, Option<Arc<MultiscalePyramid>>>,
     budget: EntryBudget,
@@ -45,7 +45,7 @@ impl ZarrGeoCache {
     pub(crate) fn with_capacity(max_entries: usize) -> Self {
         Self {
             map: SyncMap::new(),
-            epoch_guard: crate::epoch_guard::EpochGuard::new(),
+            epoch_gate: cogzilla_io::EpochGate::new(),
             multiscales: SyncMap::new(),
             budget: EntryBudget::new(max_entries.max(1) as u64),
         }
@@ -53,7 +53,7 @@ impl ZarrGeoCache {
 
     #[cfg(test)]
     pub(crate) fn inflight_len(&self) -> usize {
-        self.epoch_guard.inflight_len()
+        self.epoch_gate.inflight_len()
     }
 
     pub fn len(&self) -> usize {
@@ -65,18 +65,14 @@ impl ZarrGeoCache {
     }
 
     pub(crate) fn clear_epoch(&self) -> u64 {
-        self.epoch_guard.epoch()
+        self.epoch_gate.epoch()
     }
 
     pub fn clear(&self) {
-        self.epoch_guard.clear_with(|| {
+        self.epoch_gate.clear_with(|| {
             self.map.clear();
             self.multiscales.clear();
         });
-    }
-
-    fn enroll_with_epoch(&self, key: (String, String)) -> (u64, cogzilla_io::FlightLockGuard<'_, (String, String)>) {
-        self.epoch_guard.enroll(key)
     }
 
     pub(crate) fn get(&self, key: &(String, String)) -> Option<Arc<ZarrGeo>> {
@@ -87,7 +83,7 @@ impl ZarrGeoCache {
     }
 
     pub(crate) fn insert_if_epoch(&self, expected_epoch: u64, key: (String, String), value: Arc<ZarrGeo>) -> bool {
-        let Some(stamp) = self.epoch_guard.publish_if_epoch(expected_epoch, || {
+        let Some(stamp) = self.epoch_gate.publish_if(expected_epoch, || {
             let stamp = self.budget.touch();
             self.map.insert(key, ZarrGeoEntry { value, last_used: AtomicU64::new(stamp) });
             stamp
@@ -101,7 +97,7 @@ impl ZarrGeoCache {
     }
 
     pub(crate) fn insert_multiscale_if_epoch(&self, expected_epoch: u64, var_key: String, value: Option<Arc<MultiscalePyramid>>) {
-        self.epoch_guard.publish_exclusive_if_epoch(expected_epoch, || {
+        self.epoch_gate.publish_exclusive_if(expected_epoch, || {
             if self.multiscales.len() < MAX_ZARR_GEO_CACHE_ENTRIES {
                 self.multiscales.insert(var_key, value);
             }
@@ -175,17 +171,17 @@ impl ZarrCaches {
             self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(hit);
         }
-        let (start_epoch, _guard) = loop {
-            let (epoch, mut guard) = gc.enroll_with_epoch(key.clone());
-            guard.acquire().await;
+        let flight = loop {
+            let flight = gc.epoch_gate.lock_flight(&key).await;
             if let Some(hit) = gc.get(&key) {
                 self.metrics.geo_cache_hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(hit);
             }
-            if gc.clear_epoch() == epoch {
-                break (epoch, guard);
+            if gc.epoch_gate.epoch() == flight.epoch() {
+                break flight;
             }
         };
+        let start_epoch = flight.epoch();
         self.metrics
             .geo_cache_misses
             .fetch_add(1, Ordering::Relaxed);
