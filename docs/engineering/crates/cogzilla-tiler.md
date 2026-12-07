@@ -43,14 +43,16 @@ Owns dataset reading, tile rendering, orthorectification, vector extraction, zon
 
 ## Related invariants
 
+- [Cache generation linearizability and scoped invalidation](../invariants/cache-generation-and-invalidation.md)
 - [Crate dependency boundaries and ratchets](../invariants/crate-boundaries.md)
 - [GPU device health gating and clean CPU fallback](../invariants/gpu-health-and-cpu-fallback.md)
 - [HTTP range coalescing, EOF truncation, and cancellation (native & WASM)](../invariants/range-coalescing.md)
+- [MosaicJSON and STAC scene selection parity across routes](../invariants/mosaic-selection.md)
 - [Nodata and validity mask precision across raster, kernel, and GeoTIFF](../invariants/raster-nodata-mask-precision.md)
+- [PROJJSON CRS parameter extraction and unit normalization](../invariants/proj-projjson-crs-units.md)
 - [Zarr v2 vs. v3 fill_value and nodata semantics](../invariants/zarr-fill-value-and-nodata.md)
 - [Zarr coordinate selection index order and nearest tie-breaking](../invariants/zarr-sel-index-and-tie-breaking.md)
 - [Multipart zonal area union semantics across grid, native, and Zarr pipelines](../invariants/zonal-multipart-union-area.md)
-- [MosaicJSON and STAC scene selection parity across routes](../invariants/mosaic-selection.md)
 
 ## Verify
 

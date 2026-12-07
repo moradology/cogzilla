@@ -29,8 +29,13 @@ Owns the standalone HTTP/1.1 + HTTP/2 binary: TCP listener, graceful shutdown, p
 
 ## Related invariants
 
+- [Cache generation linearizability and scoped invalidation](../invariants/cache-generation-and-invalidation.md)
 - [Crate dependency boundaries and ratchets](../invariants/crate-boundaries.md)
+- [GPU device health gating and clean CPU fallback](../invariants/gpu-health-and-cpu-fallback.md)
 - [HTTP AIMD admission measures local work, not origin latency](../invariants/http-aimd-admission-control.md)
+- [MosaicJSON and STAC scene selection parity across routes](../invariants/mosaic-selection.md)
+- [Zarr v2 vs. v3 fill_value and nodata semantics](../invariants/zarr-fill-value-and-nodata.md)
+- [Multipart zonal area union semantics across grid, native, and Zarr pipelines](../invariants/zonal-multipart-union-area.md)
 
 ## Verify
 
