@@ -5,7 +5,7 @@ pub use crate::api::metadata::{WmtsParams, build_wmts_capabilities, build_wmts_c
 pub use cogzilla_tiler::algorithms::get_algorithm_json;
 pub use cogzilla_tiler::band_stats::{StatsOptions, compute_f32_band_stats};
 pub use cogzilla_tiler::encode::{encode_auto_image, encode_rgba_output, encode_rgba_output_colour};
-pub use cogzilla_tiler::deps::zonal::polygon::{PolygonMask, extract_geojson_crs};
+pub use cogzilla_tiler::{PolygonMask, extract_geojson_crs};
 
 pub mod auto_rescale;
 mod map_html;

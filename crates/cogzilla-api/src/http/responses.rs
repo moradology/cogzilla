@@ -380,7 +380,7 @@ pub(crate) fn classify_tiff_error(err: &cogzilla_tiler::deps::tiff::TiffError) -
 }
 
 pub(crate) fn classify_io_error(io_e: &cogzilla_tiler::deps::io::IoError) -> HttpErrorClass {
-    use cogzilla_tiler::deps::codec::CodecError;
+    use cogzilla_tiler::CodecError;
     use cogzilla_tiler::deps::io::IoError;
     match io_e.root() {
         IoError::Tiff(e) => classify_tiff_error(e),

@@ -24,14 +24,14 @@ use cogzilla_ml::stitch::{
 use cogzilla_ml::tensor::{
     SafeTensorDtype, decode_safetensors, f32_slice_to_le_bytes, parse_tar_entries,
 };
-use cogzilla_tiler::geotiff::{
+use cogzilla_tiff::geotiff::{
     GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
 };
-use cogzilla_tiler::parquet::writer::{
+use cogzilla_parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_bbox_polygon,
     write_geoparquet,
 };
-use cogzilla_tiler::parquet::{FooterParse, parse_footer_from_tail, parse_geo_metadata};
+use cogzilla_parquet::{FooterParse, parse_footer_from_tail, parse_geo_metadata};
 use cogzilla_tiler::{
     CogReader, CrsModel, DatasetReader, MemoryByteStore, SampleType, SpeckleAlgorithm,
     TilerContext, ZarrCaches, get_algorithm_json,
@@ -69,7 +69,7 @@ fn build_synthetic_utm_cog(width: u32, height: u32, origin_x: f64, origin_y: f64
         None,
         None,
         |v| v,
-        cogzilla_tiler::geotiff::GeoTiffGridSpec {
+        cogzilla_tiff::geotiff::GeoTiffGridSpec {
             width,
             height,
             bbox,
@@ -109,7 +109,7 @@ fn build_synthetic_dem_cog(width: u32, height: u32, origin_x: f64, origin_y: f64
         None,
         None,
         |v| v,
-        cogzilla_tiler::geotiff::GeoTiffGridSpec {
+        cogzilla_tiff::geotiff::GeoTiffGridSpec {
             width,
             height,
             bbox,
@@ -525,7 +525,7 @@ fn build_const_geo_cog(bounds: [f64; 4], width: u32, height: u32, val: f32) -> V
         None,
         None,
         |v| v,
-        cogzilla_tiler::geotiff::GeoTiffGridSpec {
+        cogzilla_tiff::geotiff::GeoTiffGridSpec {
             width,
             height,
             bbox: bounds,

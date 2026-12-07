@@ -57,14 +57,14 @@ fn pmtiles_error_to_response_preserves_lossless_io_and_tiler_statuses() {
             false,
         ),
         (
-            cogzilla_tiler::pmtiles::map_codec_err(cogzilla_tiler::deps::codec::CodecError::Unsupported(
+            cogzilla_tiler::pmtiles::map_codec_err(cogzilla_tiler::CodecError::Unsupported(
                 "jxl".into(),
             )),
             StatusCode::NOT_IMPLEMENTED,
             true,
         ),
         (
-            cogzilla_tiler::pmtiles::map_codec_err(cogzilla_tiler::deps::codec::CodecError::Deflate(
+            cogzilla_tiler::pmtiles::map_codec_err(cogzilla_tiler::CodecError::Deflate(
                 "corrupt stream".into(),
             )),
             StatusCode::BAD_GATEWAY,
@@ -90,7 +90,7 @@ fn pmtiles_error_to_response_preserves_lossless_io_and_tiler_statuses() {
 
 #[tokio::test]
 async fn pmtiles_info_and_geojson_bounds_and_crs_always_agree() {
-    use cogzilla_tiler::deps::pmtiles::{PmTilesBuilder, TileType};
+    use cogzilla_pmtiles::{PmTilesBuilder, TileType};
     use cogzilla_tiler::deps::proj::CrsModel;
     use crate::engine::TileEngine;
     use crate::http::geo::reproject_wgs84_bounds;
@@ -215,7 +215,7 @@ fn pmtiles_params_invalid_z_is_not_erased_by_subsequent_valid_encoding() {
     };
     assert_eq!(
         pp.terrain_encoding,
-        Some(Ok(cogzilla_tiler::deps::pmtiles::TerrainEncoding::Terrarium))
+        Some(Ok(cogzilla_tiler::pmtiles::TerrainEncoding::Terrarium))
     );
     assert_eq!(pp.z, Some(Err("invalid zoom parameter z='abc'".into())));
 
@@ -344,7 +344,7 @@ fn make_terrainrgb_tile_png(dim: usize, elev_m: f64) -> Vec<u8> {
 async fn pmtiles_http_source_changed_retries_terrain_encoding_and_shared_singleflight() {
     use crate::engine::TileEngine;
     use crate::http::router::handle_request;
-    use cogzilla_tiler::deps::pmtiles::{Compression, PmTilesBuilder, TileType};
+    use cogzilla_pmtiles::{Compression, PmTilesBuilder, TileType};
     use http_body_util::{BodyExt, Full};
     use hyper::{Method, Request, header::CONTENT_TYPE};
     use serde_json::json;
@@ -430,7 +430,7 @@ async fn pmtiles_http_source_changed_retries_terrain_encoding_and_shared_singlef
 async fn pmtiles_http_source_changed_passthrough_png_to_jpeg_rechecks_format() {
     use crate::engine::TileEngine;
     use crate::http::router::handle_request;
-    use cogzilla_tiler::deps::pmtiles::{Compression, PmTilesBuilder, TileType};
+    use cogzilla_pmtiles::{Compression, PmTilesBuilder, TileType};
     use http_body_util::{BodyExt, Full};
     use hyper::{Method, Request, header::CONTENT_TYPE};
     use std::sync::Arc;
@@ -502,7 +502,7 @@ async fn pmtiles_http_source_changed_passthrough_png_to_jpeg_rechecks_format() {
 async fn pmtiles_http_point_source_changed_recomputes_zoom_and_encoding() {
     use crate::engine::TileEngine;
     use crate::http::router::handle_request;
-    use cogzilla_tiler::deps::pmtiles::{Compression, PmTilesBuilder, TileType};
+    use cogzilla_pmtiles::{Compression, PmTilesBuilder, TileType};
     use http_body_util::{BodyExt, Full};
     use hyper::{Method, Request};
     use serde_json::{Value, json};
@@ -560,7 +560,7 @@ async fn pmtiles_http_point_source_changed_recomputes_zoom_and_encoding() {
 async fn pmtiles_http_open_root_dir_source_changed_retries_tile_point_and_metadata() {
     use crate::engine::TileEngine;
     use crate::http::router::handle_request;
-    use cogzilla_tiler::deps::pmtiles::{
+    use cogzilla_pmtiles::{
         Compression, DirEntry, PmTilesBuilder, PmTilesHeader, SPECULATIVE_OPEN_BYTES,
         TileType, encode_directory,
     };

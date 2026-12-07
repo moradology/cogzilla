@@ -152,7 +152,7 @@ pub(super) async fn load_mosaicjson_with_hash(
     let bytes = engine.store.fetch_uri_bytes(uri, MAX_POST_BODY_BYTES).await?;
     let decoded_buf: Vec<u8>;
     let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        decoded_buf = cogzilla_tiler::deps::codec::decompress_gzip_limited(&bytes, MAX_POST_BODY_BYTES)
+        decoded_buf = cogzilla_tiler::decompress_gzip_limited(&bytes, MAX_POST_BODY_BYTES)
             .map_err(|e| EngineError::BadRequest(format!("invalid gzipped MosaicJSON: {e}")))?;
         &decoded_buf
     } else {
@@ -197,7 +197,7 @@ pub(super) fn body_timeout_secs() -> u64 {
 /// Maximum numeric coordinate scalars per `"coordinates"` geometry field (derived from
 /// `cogzilla_zonal::polygon::MAX_POLYGON_VERTICES * 3` for up to 3-D vertices) enforced BEFORE
 /// building a `serde_json::Value` (#1690).
-const MAX_GEOJSON_VERTICES: usize = cogzilla_tiler::deps::zonal::polygon::MAX_POLYGON_VERTICES;
+const MAX_GEOJSON_VERTICES: usize = cogzilla_tiler::MAX_POLYGON_VERTICES;
 const MAX_GEOJSON_COORD_NUMBERS_PER_GEOM: usize = MAX_GEOJSON_VERTICES * 3;
 
 /// Zero-allocation linear byte preflight over an inline GeoJSON payload enforcing feature count
@@ -560,7 +560,7 @@ where
 pub(super) async fn read_feature_polygon_mask<B>(
     body: B,
     coord_crs: Option<&cogzilla_tiler::deps::proj::CrsModel>,
-) -> Result<(cogzilla_tiler::deps::zonal::PolygonMask, [f64; 4]), EngineError>
+) -> Result<(cogzilla_tiler::PolygonMask, [f64; 4]), EngineError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
@@ -568,7 +568,7 @@ where
     let body_bytes = read_limited_body(body).await?;
     let geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
-    Ok(cogzilla_tiler::deps::zonal::PolygonMask::from_geojson_in_crs(&geojson, coord_crs)?)
+    Ok(cogzilla_tiler::PolygonMask::from_geojson_in_crs(&geojson, coord_crs)?)
 }
 
 #[cfg(feature = "pgstac")]

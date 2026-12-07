@@ -849,11 +849,11 @@ pub fn library_entries_with_sources_from_lookup(
     #[cfg(feature = "gpu")]
     let entries = {
         let mut entries = entries;
-        let policy = cogzilla_tiler::deps::gpu::PolicyOverride::from_lookup(get);
+        let policy = cogzilla_tiler::gpu::PolicyOverride::from_lookup(get);
         entries.push((
-            cogzilla_tiler::deps::gpu::GPU_POLICY_ENV,
+            cogzilla_tiler::gpu::GPU_POLICY_ENV,
             policy.as_str().to_string(),
-            gpu_policy_env_source(get, cogzilla_tiler::deps::gpu::GPU_POLICY_ENV),
+            gpu_policy_env_source(get, cogzilla_tiler::gpu::GPU_POLICY_ENV),
         ));
         entries
     };

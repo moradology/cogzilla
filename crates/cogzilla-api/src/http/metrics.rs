@@ -69,7 +69,7 @@ struct GpuSnapshot {
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     multi_slab_evictions: u64,
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    coalescer: cogzilla_tiler::deps::gpu::CoalescerTelemetrySnapshot,
+    coalescer: cogzilla_tiler::gpu::CoalescerTelemetrySnapshot,
     #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
     fallback: cogzilla_tiler::GpuFallbackSnapshot,
 }
@@ -661,7 +661,7 @@ fn append_http_budget_origin_zarr_metrics(
 
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 fn append_gpu_extended_metrics(gpu: &GpuSnapshot, out: &mut String) {
-    use cogzilla_tiler::deps::gpu::{
+    use cogzilla_tiler::gpu::{
         COALESCER_BATCH_SIZE_BOUNDS, COALESCER_QUEUE_WAIT_US_BOUNDS, COALESCER_READBACK_US_BOUNDS,
         CoalescerRejectionReason, ReadbackFailureReason, StagingEvent,
     };

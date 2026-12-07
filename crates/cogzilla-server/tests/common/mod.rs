@@ -155,7 +155,7 @@ pub async fn spawn_http_server(engine: Arc<TileEngine>) -> String {
 
 /// Decode an 8-bit non-interlaced PNG (grayscale, RGB, palette+tRNS, gray+alpha, RGBA) to `(w, h, rgba)`.
 pub fn decode_png_rgba(png: &[u8]) -> (u32, u32, Vec<u8>) {
-    cogzilla_tiler::deps::codec::decode_png_rgba(png).expect("decode PNG")
+    cogzilla_codec::decode_png_rgba(png).expect("decode PNG")
 }
 
 /// Parsed NumPy `.npy` (v1 or v2) payload.

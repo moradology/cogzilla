@@ -137,8 +137,8 @@ fn large_compress_sem() -> &'static Arc<tokio::sync::Semaphore> {
 
 fn compress_body_sync(raw: &[u8], enc: PreferredEncoding) -> Option<(Vec<u8>, &'static str)> {
     match enc {
-        PreferredEncoding::Brotli => cogzilla_tiler::deps::codec::compress_brotli(raw).ok().map(|b| (b, "br")),
-        PreferredEncoding::Gzip => cogzilla_tiler::deps::codec::compress_gzip(raw).ok().map(|b| (b, "gzip")),
+        PreferredEncoding::Brotli => cogzilla_tiler::compress_brotli(raw).ok().map(|b| (b, "br")),
+        PreferredEncoding::Gzip => cogzilla_tiler::compress_gzip(raw).ok().map(|b| (b, "gzip")),
         PreferredEncoding::None => None,
     }
 }

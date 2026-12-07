@@ -1063,7 +1063,7 @@ async fn geoparquet_polar_mosaic_geographic_endpoints_and_polar_tms_1884() {
 #[tokio::test]
 async fn geoparquet_first_valid_preserves_rear_scene_when_return_mask_false_1883() {
     use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
-    use cogzilla_tiler::deps::codec::decode_png_rgba;
+    use cogzilla_codec::decode_png_rgba;
     use cogzilla_tiler::deps::raster::SampleType;
     use cogzilla_tiler::deps::tiff::geotiff::{
         GeoTiffGridSpec, write_geotiff_typed_f64_with_nodata_and_options,

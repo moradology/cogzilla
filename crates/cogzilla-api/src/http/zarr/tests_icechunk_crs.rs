@@ -94,7 +94,7 @@ async fn icechunk_http_versioning_caching_etag_and_security() {
     }))
     .unwrap();
 
-    let (comp_t0, comp_t1) = (cogzilla_tiler::deps::codec::compress_zstd(&raw_t0, 3).unwrap(), cogzilla_tiler::deps::codec::compress_zstd(&raw_t1, 3).unwrap());
+    let (comp_t0, comp_t1) = (cogzilla_codec::compress_zstd(&raw_t0, 3).unwrap(), cogzilla_codec::compress_zstd(&raw_t1, 3).unwrap());
     let (snap_t0, snap_t1, snap_ssrf) = ([1u8; 12], [2u8; 12], [3u8; 12]);
     let (man0, man1, man_ssrf) = ([10u8; 12], [11u8; 12], [12u8; 12]);
     let (chk0, chk1) = ([20u8; 12], [21u8; 12]);

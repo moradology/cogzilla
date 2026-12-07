@@ -19,7 +19,7 @@ fn fletcher_bytes(vals: &[f32]) -> Vec<u8> {
 }
 
 fn fletcher_zlib(vals: &[f32]) -> Vec<u8> {
-    cogzilla_tiler::deps::codec::compress_zlib(&fletcher_bytes(vals)).unwrap()
+    cogzilla_codec::compress_zlib(&fletcher_bytes(vals)).unwrap()
 }
 
 fn lat_lon_32() -> (Vec<u8>, Vec<u8>) {
@@ -211,7 +211,7 @@ async fn kerchunk_parquet_serves_info_preview_and_coalesces_single_rowgroup() {
     use cogzilla_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
     fn wrap_zstd(num_values: usize, raw: &[u8]) -> (Vec<u8>, usize, usize) {
-        let comp = cogzilla_tiler::deps::codec::compress_zstd(raw, 3).unwrap();
+        let comp = cogzilla_codec::compress_zstd(raw, 3).unwrap();
         cogzilla_parquet::writer::wrap_data_page_v1(raw.len(), &comp, num_values, Encoding::Plain)
     }
     fn opt_bytes(vals: &[Option<&[u8]>]) -> (Vec<u8>, usize, usize) {

@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cogzilla_codec::{BandData, DecodedBand, ImageFormatHint};
 use cogzilla_io::IoError;
 use cogzilla_kernel::ExprProgram;
-use cogzilla_pmtiles::{Compression, PmTilesError, PmTilesHeader, TileType};
+pub use cogzilla_pmtiles::{
+    Compression, DirEntry, ErrorKind, PmTilesError, PmTilesHeader, PmTilesMetadata,
+    TerrainEncoding, TileType,
+};
 use cogzilla_proj::CoordPlan;
 use serde_json::{Value, json};
 

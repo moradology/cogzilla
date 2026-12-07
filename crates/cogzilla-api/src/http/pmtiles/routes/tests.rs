@@ -2,7 +2,7 @@ use super::*;
 use crate::http::query::parse_query;
 
 use crate::tile_cache::CachedTile;
-use cogzilla_tiler::deps::pmtiles::{PmTilesBuilder, PmTilesMetadata, TerrainEncoding, TileType};
+use cogzilla_pmtiles::{PmTilesBuilder, PmTilesMetadata, TerrainEncoding, TileType};
 use cogzilla_tiler::encode::encode_rgba_output;
 use http_body_util::BodyExt;
 

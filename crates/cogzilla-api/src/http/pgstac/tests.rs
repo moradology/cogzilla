@@ -1144,7 +1144,7 @@ fn pgstac_temporal_and_nontemporal_histogram_options_parity() {
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "query={bad_q}");
     }
 
-    // Valid options convert cleanly to cogzilla_tiler::deps::zonal::StatsOptions with identical parameters.
+    // Valid options convert cleanly to cogzilla_tiler::StatsOptions with identical parameters.
     let (opts, _) = stats_options(&query_pairs(
         "categorical=true&c=1&c=2&p=5&p=95&histogram_bins=0,10,20&histogram_range=0,20",
     ))

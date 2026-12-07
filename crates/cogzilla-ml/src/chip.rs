@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::BufMut;
-use cogzilla_tiler::geotiff::{
+use cogzilla_tiff::geotiff::{
     GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
     retype_f32_geotiff_with_options, try_write_geotiff_affine_with_options,
 };

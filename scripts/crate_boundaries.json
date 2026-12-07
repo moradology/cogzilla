@@ -56,6 +56,8 @@
     ],
     "cogzilla-lz4": [],
     "cogzilla-ml": [
+      "cogzilla-parquet",
+      "cogzilla-tiff",
       "cogzilla-tiler"
     ],
     "cogzilla-parquet": [

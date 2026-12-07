@@ -1,6 +1,6 @@
 use super::*;
 use cogzilla_tiler::MemoryByteStore;
-use cogzilla_tiler::parquet::writer::{
+use cogzilla_parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
     encode_wkb_bbox_polygon, write_geoparquet,
 };
@@ -264,7 +264,7 @@ async fn sample_patches_rejects_invalid_config_parameters() {
 async fn sample_patches_generates_snapped_overlapping_morton_ordered_windows() {
     use crate::tensor::f32_slice_to_le_bytes;
     use cogzilla_tiler::SampleType;
-    use cogzilla_tiler::geotiff::{
+    use cogzilla_tiff::geotiff::{
         GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
     };
 
@@ -411,7 +411,7 @@ async fn sample_patches_aoi_and_positive_fraction_filtering() {
 
 #[tokio::test]
 async fn read_catalog_scenes_recovers_null_bbox_row_from_wkb_geometry() {
-    use cogzilla_tiler::parquet::writer::{
+    use cogzilla_parquet::writer::{
         ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
     };
 
