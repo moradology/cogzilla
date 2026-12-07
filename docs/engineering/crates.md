@@ -8,12 +8,13 @@ paths:
 
 # Workspace crates map
 
-Internal engineering map of all 22 workspace crates in `cogzilla`. For dependency layering rules and ratchets, see [docs/architecture.md](../architecture.md), [crate-boundaries.md](invariants/crate-boundaries.md), and [scripts/crate_boundaries.json](../../scripts/crate_boundaries.json).
+Internal engineering map of all 23 workspace crates in `cogzilla`. For dependency layering rules and ratchets, see [docs/architecture.md](../architecture.md), [crate-boundaries.md](invariants/crate-boundaries.md), and [scripts/crate_boundaries.json](../../scripts/crate_boundaries.json).
 
 ## Core primitives & codecs
 
 | Crate | Role |
 | :--- | :--- |
+| [cogzilla-rt](crates/cogzilla-rt.md) | Runtime primitives (`WorkingMemoryBudget`, `CancelProbe`, `LocalFileIdentity`, URI/text/telemetry) |
 | [cogzilla-lz4](crates/cogzilla-lz4.md) | Pure-Rust LZ4 block/frame decompression |
 | [cogzilla-raster](crates/cogzilla-raster.md) | Core raster types (`DataType`, `Affine2D`, `TileCoord`, masks, band/pixel utilities) |
 | [cogzilla-codec](crates/cogzilla-codec.md) | Image/tile compression codecs (DEFLATE, ZSTD, LZW, LERC, JPEG, JPEG XL, WebP, float predictors) |

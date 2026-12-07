@@ -2,20 +2,22 @@
 title: Cooperative CancelProbe checkpoints, lease release, and singleflight isolation
 kind: invariant
 crates:
+  - cogzilla-rt
   - cogzilla-io
+  - cogzilla-catalog
   - cogzilla-tiler
   - cogzilla-zarr
   - cogzilla-parquet
-  - cogzilla-zonal
 paths:
+  - crates/cogzilla-rt/src/work.rs
   - crates/cogzilla-io/src/cancellation.rs
+  - crates/cogzilla-catalog/src/zones.rs
   - crates/cogzilla-tiler/src/work.rs
   - crates/cogzilla-tiler/src/auto_rescale/mod.rs
   - crates/cogzilla-tiler/src/mosaic/fold.rs
   - crates/cogzilla-tiler/src/zarr/store_adapter/ranges.rs
   - crates/cogzilla-zarr/src/reader.rs
   - crates/cogzilla-parquet/src/file.rs
-  - crates/cogzilla-zonal/src/zones_parquet.rs
 enforced_by:
   - crates/cogzilla-parquet/src/file/tests.rs::cancelled_page_decode_releases_row_group_projection
   - crates/cogzilla-tiler/src/analytics/sample/tests.rs::sample_mosaic_matrix_aborts_on_cancelled_asset_instead_of_partial_success

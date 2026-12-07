@@ -42,6 +42,7 @@ Owns scene and mosaic catalog indexing, STAC-GeoParquet partition querying, CQL2
 
 ## Related invariants
 
+- [Cooperative CancelProbe checkpoints, lease release, and singleflight isolation](../invariants/cooperative-cancel-probe.md)
 - [MosaicJSON and STAC scene selection parity across routes](../invariants/mosaic-selection.md)
 
 ## Verify

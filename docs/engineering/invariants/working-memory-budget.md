@@ -2,23 +2,23 @@
 title: WorkingMemoryBudget leases, reclaimer eviction, and Busy vs. TooLarge accounting
 kind: invariant
 crates:
-  - cogzilla-raster
+  - cogzilla-rt
   - cogzilla-tiler
 paths:
-  - crates/cogzilla-raster/src/work.rs
-  - crates/cogzilla-raster/src/work/tests.rs
+  - crates/cogzilla-rt/src/work.rs
+  - crates/cogzilla-rt/src/work/tests.rs
   - crates/cogzilla-tiler/src/work.rs
 enforced_by:
-  - crates/cogzilla-raster/src/work/tests.rs::budget_acquire_grow_shrink_split_and_drop_invariants
-  - crates/cogzilla-raster/src/work/tests.rs::budget_concurrent_reservations_never_exceed_limit_or_leak
-  - crates/cogzilla-raster/src/work/tests.rs::checked_working_bytes_handles_normal_and_overflow
-  - crates/cogzilla-raster/src/work/tests.rs::per_site_denials_track_busy_too_large_growth_and_match_aggregates
-  - crates/cogzilla-raster/src/work/tests.rs::reclaimer_evicts_idle_leases_before_returning_busy
+  - crates/cogzilla-rt/src/work/tests.rs::budget_acquire_grow_shrink_split_and_drop_invariants
+  - crates/cogzilla-rt/src/work/tests.rs::budget_concurrent_reservations_never_exceed_limit_or_leak
+  - crates/cogzilla-rt/src/work/tests.rs::checked_working_bytes_handles_normal_and_overflow
+  - crates/cogzilla-rt/src/work/tests.rs::per_site_denials_track_busy_too_large_growth_and_match_aggregates
+  - crates/cogzilla-rt/src/work/tests.rs::reclaimer_evicts_idle_leases_before_returning_busy
 ---
 
 # `WorkingMemoryBudget` leases, reclaimer eviction, and `Busy` vs. `TooLarge` accounting
 
-Heavy decode, resample, pansharpen, temporal compositing, and zonal pipelines share `WorkingMemoryBudget` in [crates/cogzilla-raster/src/work.rs](../../../crates/cogzilla-raster/src/work.rs) so concurrent bursts shed load cleanly instead of OOM-killing the process. See [cooperative-cancel-probe.md](cooperative-cancel-probe.md) for lease release on cancellation.
+Heavy decode, resample, pansharpen, temporal compositing, and zonal pipelines share `WorkingMemoryBudget` in [crates/cogzilla-rt/src/work.rs](../../../crates/cogzilla-rt/src/work.rs) so concurrent bursts shed load cleanly instead of OOM-killing the process. See [cooperative-cancel-probe.md](cooperative-cancel-probe.md) for lease release on cancellation.
 
 ## Invariants
 
@@ -30,5 +30,5 @@ Heavy decode, resample, pansharpen, temporal compositing, and zonal pipelines sh
 ## Verify
 
 ```bash
-RUST_MIN_STACK=8388608 cargo test -p cogzilla-raster --locked --lib work::tests
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-rt --locked --lib work::tests
 ```
