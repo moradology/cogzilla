@@ -10,6 +10,7 @@ crates:
 paths:
   - docs/cache-tiers.md
   - crates/cogzilla-api/src/tile_cache.rs
+  - crates/cogzilla-io/src/budget/epoch_gate.rs
   - crates/cogzilla-io/src/cache.rs
   - crates/cogzilla-io/src/store.rs
   - crates/cogzilla-server/tests/http_suite/cache_generation_linearizability_oracle.rs
@@ -35,6 +36,7 @@ For the full cache tier inventory, lookup order, and observability metrics, see 
 2. **Late Gen A completion must never clobber Gen B or break `If-None-Match`:** If an in-flight Gen A read already captured valid `206` bytes before a scoped invalidation and Gen B renders first, releasing Gen A to finish (`200 OK`) must never overwrite Gen B in `TileCache`. Subsequent `If-None-Match: A` must serve `200 OK` (Gen B, warm hit) and `If-None-Match: B` must serve `304 Not Modified` (warm hit).
 3. **Validator-less TTL expiry stays scoped and leak-free (#1224):** Repeated TTL expirations on a validator-less HTTP source (no `ETag`/`Last-Modified`) must never evict unrelated URIs from `TileCache` and must not leak orphaned old-`dataset_id` blocks in `BlockCache`.
 4. **Scoped invalidation clears every derived artifact and URL-escaped key:** Invalidating a URI must evict its cached tiles (including requests made with URL-escaped query keys), handle, CRS model, auto-rescale sketches, GPU slabs, and raw/decoded blocks without flushing unrelated URIs.
+5. **Singleflight epoch gating via `cogzilla_io::EpochGate` (#2618):** Singleflighting caches (`SingleflightLruCache`, Zarr, PMTiles) must share `EpochGate` in [epoch_gate.rs](../../../crates/cogzilla-io/src/budget/epoch_gate.rs) rather than rolling custom epoch locks. Preserve lock order `publish_lock (read/write) -> stripe mutex -> map shard`, keep `publish_*`/`clear_with` closures synchronous with no re-entry, never `.await` under `publish_lock`, and keep warm hits off `publish_lock`.
 
 ## PMTiles archive revalidation
 
