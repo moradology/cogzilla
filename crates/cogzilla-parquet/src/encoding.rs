@@ -375,7 +375,7 @@ pub(crate) fn decode_column_chunk_with_cap(
     chunk_bytes: &[u8],
     max_column_bytes: usize,
 ) -> Result<DecodedColumn, ParquetError> {
-    decode_column_chunk_admitted(leaf, col_meta, chunk_bytes, max_column_bytes, None)
+    decode_column_chunk_admitted(leaf, col_meta, chunk_bytes, max_column_bytes, None, &Default::default())
 }
 
 pub(crate) fn decode_column_chunk_admitted(
@@ -384,6 +384,7 @@ pub(crate) fn decode_column_chunk_admitted(
     chunk_bytes: &[u8],
     max_column_bytes: usize,
     lease: Option<&mut cogzilla_raster::WorkingMemoryLease>,
+    probe: &cogzilla_raster::work::CancelProbe,
 ) -> Result<DecodedColumn, ParquetError> {
     let mut dict: Option<TypedValues> = None;
     let mut def_levels = Vec::new();
@@ -419,6 +420,7 @@ pub(crate) fn decode_column_chunk_admitted(
         && (out.def_levels.len() < total_target
             || (total_target == 0 && col_meta.dictionary_page_offset.is_some() && dict.is_none()))
     {
+        probe.check()?;
         let (hdr, hdr_len) = read_page_header(&chunk_bytes[pos..])?;
         pos += hdr_len;
         let payload_end = pos

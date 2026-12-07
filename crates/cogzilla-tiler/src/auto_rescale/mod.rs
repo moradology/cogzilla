@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicU64;
 #[cfg(all(feature = "zarr", feature = "server-compat"))]
 use cogzilla_zarr::{
     MultiscalePyramid, SelectedVariable, ZarrCaps, ZarrError, ZarrHierarchy, ZarrStore,
-    read_strided_chunk_sample_with_nodata,
+    read_strided_chunk_sample_with_nodata_and_probe,
 };
 #[cfg(all(feature = "zarr", feature = "server-compat"))]
 use cogzilla_kernel::ExprProgram;
@@ -269,6 +269,8 @@ impl AutoRescaleCache {
                         }
                         Ok(arc)
                     }
+                    // Dropping the unpublished guard lets a live waiter take over.
+                    Err(e) if e.kind() == crate::ErrorKind::Cancelled => Err(e),
                     Err(e) => {
                         let shared = Arc::new(e);
                         guard.finish(Err(Arc::clone(&shared)), |_| {});
@@ -464,7 +466,8 @@ pub async fn resolve_zarr_rescale(
 
     let sketch = cache
         .get_or_sample(key, || async move {
-            let sampled = read_strided_chunk_sample_with_nodata(
+            let cancel_probe = crate::work::current_cancel_probe();
+            let sampled = read_strided_chunk_sample_with_nodata_and_probe(
                 store,
                 &sample_prefix,
                 &sample_meta,
@@ -473,20 +476,10 @@ pub async fn resolve_zarr_rescale(
                 MAX_SAMPLE_BLOCKS,
                 16,
                 &caps,
+                &cancel_probe,
             )
             .await
-            .map_err(|e| match e {
-                ZarrError::NotFound { key } => TilerError::NotFound(key),
-                ZarrError::OutOfBounds { detail } => TilerError::NotFound(detail),
-                ZarrError::Forbidden(_) | ZarrError::UpstreamRefused { .. } => {
-                    TilerError::Io(cogzilla_io::IoError::Forbidden(e.to_string()))
-                }
-                ZarrError::UpstreamTimeout { .. } => TilerError::RequestTimeout(e.to_string()),
-                ZarrError::UpstreamError { .. } | ZarrError::MissingChunk { .. } => {
-                    TilerError::BadGateway(e.to_string())
-                }
-                other => TilerError::BadRequest(other.to_string()),
-            })?;
+            .map_err(crate::zarr::store_adapter::zarr_err_to_tiler_err)?;
 
             let tile_w = sampled.tile_w as usize;
             let (sc, off) = sampled.scale_offset.unwrap_or((1.0, 0.0));
@@ -565,6 +558,7 @@ pub async fn resolve_zarr_rescale(
 fn tiler_err_to_zarr(e: &TilerError) -> ZarrError {
     match e {
         TilerError::Shared(inner) => tiler_err_to_zarr(inner),
+        TilerError::Work(work) => ZarrError::Work(work.clone()),
         TilerError::NotFound(k) => ZarrError::NotFound { key: k.clone() },
         TilerError::RequestTimeout(detail) => ZarrError::UpstreamTimeout {
             key: String::new(),

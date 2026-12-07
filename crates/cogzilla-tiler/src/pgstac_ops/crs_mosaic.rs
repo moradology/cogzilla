@@ -149,7 +149,9 @@ where
     let mut headers = MosaicHeaders::default();
     let mut raw_read_rules: Vec<DtypeRule> = Vec::new();
 
+    let probe = crate::work::current_cancel_probe();
     for (n, scene) in p.scenes.iter().enumerate() {
+        probe.check()?;
         let mut cogs = Vec::with_capacity(scene.len());
         for href in scene {
             cogs.push(headers.open(tiler, href, p.nodata).await?);
@@ -296,6 +298,7 @@ where
                 (cb.apply_unscale)(&mut bands, &cogs);
             }
             let rgba = render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&bands, OutputFormat::RawRgba)).await?;
+            probe.check()?;
             if !first_acc.push_rgba(&rgba) {
                 return Err(TilerError::BadRequest("unexpected image size from the renderer".into()));
             }
@@ -336,6 +339,7 @@ where
                 } else {
                     None
                 };
+                probe.check()?;
                 if feed_f64_or_widened_f32_to_fold(fold, &values, expected_count * width * height, round, score_vals.as_deref(), reads_whole) {
                     break;
                 }
@@ -359,6 +363,7 @@ where
                 } else {
                     None
                 };
+                probe.check()?;
                 add_f32_le_bytes_to_fold(fold, &values, round, score_vals.as_deref(), reads_whole, &mut Vec::new());
                 if fold.is_done() {
                     break;
@@ -474,7 +479,9 @@ pub async fn open_first_scene_cogs<S: crate::block_store::CogBlockStore>(
     nodata: Option<f64>,
 ) -> Result<(Vec<Arc<OpenedCog>>, bool), TilerError> {
     let mut first = Vec::with_capacity(hrefs.len());
+    let probe = crate::work::current_cancel_probe();
     for href in hrefs {
+        probe.check()?;
         first.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, nodata))?);
     }
     let alpha = first.iter().any(|cog| !cog.index.full_res().extra_samples.is_empty())

@@ -119,6 +119,46 @@ async fn assemble_grid_rejects_non_square_and_out_of_range_buffer() {
 }
 
 #[tokio::test]
+async fn assemble_grid_aborts_immediately_when_neighbor_is_cancelled() {
+    use cogzilla_raster::work::WorkError;
+    use std::time::Duration;
+
+    let params = base_params();
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        assemble_pmtiles_grid(
+            Arc::new(256u32),
+            PmTilesGridCenter {
+                center_w: 256,
+                center_h: 256,
+                x: 1,
+                y: 1,
+                n_tiles: 4,
+                needs_neighbors: true,
+            },
+            &params,
+            |nx, ny| async move {
+                if (nx, ny) == (0, 0) {
+                    Err(TilerError::Work(WorkError::Cancelled))
+                } else {
+                    std::future::pending::<Result<Option<Arc<u32>>, TilerError>>().await
+                }
+            },
+            |_, _| true,
+            |_| 1024,
+            MAX_PMTILES_GRID_DECODED_BYTES,
+        ),
+    )
+    .await
+    .expect("cancelled neighbor must abort grid assembly without waiting on pending siblings");
+
+    assert!(
+        matches!(res, Err(TilerError::Work(WorkError::Cancelled))),
+        "expected Work(Cancelled), got {res:?}"
+    );
+}
+
+#[tokio::test]
 async fn assemble_grid_neighbor_fetch_clamping_filtering_and_error_propagation() {
     let params = base_params();
 

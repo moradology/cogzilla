@@ -83,6 +83,77 @@ async fn resolve_empty_stats_descriptions_probes_bands_and_falls_back() {
 }
 
 #[tokio::test]
+async fn resolve_empty_stats_descriptions_propagates_fatal_cancelled_open() {
+    use bytes::Bytes;
+    use cogzilla_io::{ByteStore, IoError, MaybeSend, RangeResponse};
+    use cogzilla_raster::work::WorkError;
+    use std::future::Future;
+
+    #[derive(Clone, Default)]
+    struct CancellingStore;
+
+    impl ByteStore for CancellingStore {
+        fn get_range(
+            &self,
+            _uri: &str,
+            _offset: u64,
+            _length: u64,
+        ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+            std::future::ready(Err(IoError::Work(WorkError::Cancelled)))
+        }
+
+        fn get_suffix(
+            &self,
+            _uri: &str,
+            _length: u64,
+        ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
+            std::future::ready(Err(IoError::Work(WorkError::Cancelled)))
+        }
+
+        fn get_size(
+            &self,
+            _uri: &str,
+        ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
+            std::future::ready(Err(IoError::Work(WorkError::Cancelled)))
+        }
+
+        fn get_bytes_capped(
+            &self,
+            _uri: &str,
+            _max_bytes: usize,
+        ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+            std::future::ready(Err(IoError::Work(WorkError::Cancelled)))
+        }
+    }
+
+    impl crate::block_store::CogBlockStore for CancellingStore {}
+
+    let tiler = TilerContext::new(CancellingStore, 1024);
+    let asset = AssetSpec {
+        name: "visual".into(),
+        indexes: None,
+        expression: None,
+    };
+    let probe = vec![("item-1".into(), vec!["mem://cancelled.tif".into()])];
+
+    let err = resolve_empty_stats_descriptions(
+        &tiler,
+        &probe,
+        &[asset],
+        false,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect_err("fatal Cancelled open must not fall back to default descriptions");
+    assert!(
+        matches!(err, TilerError::Work(WorkError::Cancelled)),
+        "expected Work(Cancelled), got {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn stats_planes_quality_expr_raw_bands_and_mixed_dtype_mean() {
     use cogzilla_io::MemoryByteStore;
 

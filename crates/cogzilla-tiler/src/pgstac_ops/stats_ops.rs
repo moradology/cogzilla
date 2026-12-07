@@ -19,7 +19,7 @@ use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::error::TilerError;
 use crate::mosaic::fold::{FoldStep, OpenFold, scene_absent_f64};
-use crate::work::resize_lease_checked;
+use crate::work::{CANCEL_BLOCK_PIXELS, resize_lease_checked};
 
 use super::algorithms::BandAlgorithm;
 use super::warp_io::{
@@ -114,29 +114,39 @@ enum StatsAccum {
     Folding { meta: StatsMeta, method: Selection, step: FoldStep<f64>, taken: usize },
 }
 
-fn eval_program_into(program: &Program, planes: &[Vec<f64>], dst: &mut [Vec<f64>], single: bool) {
+fn eval_program_into(
+    program: &Program,
+    planes: &[Vec<f64>],
+    dst: &mut [Vec<f64>],
+    single: bool,
+    probe: &cogzilla_raster::work::CancelProbe,
+) -> Result<(), TilerError> {
     let mut pixel = vec![0f64; planes.len()];
     let n_px = dst.first().map_or(0, Vec::len);
-    for i in 0..n_px {
-        if dst.iter().all(|band| !band[i].is_nan()) {
-            continue;
-        }
-        for (value, plane) in pixel.iter_mut().zip(planes) {
-            *value = plane[i];
-        }
-        for (part, band) in dst.iter_mut().enumerate() {
-            if band[i].is_nan() {
-                let v = program.eval(part, &pixel);
-                if v.is_finite() {
-                    band[i] = if single {
-                        f64::from(cogzilla_kernel::band_math_nan_to_num(v as f32))
-                    } else {
-                        v
-                    };
+    for start in (0..n_px).step_by(CANCEL_BLOCK_PIXELS) {
+        probe.check()?;
+        for i in start..(start + CANCEL_BLOCK_PIXELS).min(n_px) {
+            if dst.iter().all(|band| !band[i].is_nan()) {
+                continue;
+            }
+            for (value, plane) in pixel.iter_mut().zip(planes) {
+                *value = plane[i];
+            }
+            for (part, band) in dst.iter_mut().enumerate() {
+                if band[i].is_nan() {
+                    let v = program.eval(part, &pixel);
+                    if v.is_finite() {
+                        band[i] = if single {
+                            f64::from(cogzilla_kernel::band_math_nan_to_num(v as f32))
+                        } else {
+                            v
+                        };
+                    }
                 }
             }
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -226,7 +236,9 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
     let pad = params.algorithm.map_or(0, BandAlgorithm::buffer);
     let site = WorkingMemorySite::StatisticsPolygonPlanes;
 
+    let probe = crate::work::current_cancel_probe();
     for (name, hrefs) in scenes {
+        probe.check()?;
         let mut cogs = Vec::with_capacity(hrefs.len());
         for href in &hrefs {
             cogs.push(tiler.open_cog(href).await.map(|c| tiler.store.with_nodata(&c, params.nodata))?);
@@ -235,6 +247,7 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
         let mut names: Vec<String> = Vec::new();
         let mut missing = false;
         'assets: for (asset, cog) in assets.iter().zip(&cogs) {
+            probe.check()?;
             let crs = tiler.get_or_build_crs(cog)?;
             let grid = warped_grid(&crs, cog, mercator).ok_or_else(|| {
                 TilerError::BadRequest(format!("cannot place asset '{}' in WGS84", asset.name))
@@ -419,12 +432,13 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
             meta.whole &= scene_whole;
         }
         let done;
+        probe.check()?;
         accum = match accum {
             StatsAccum::AwaitingCompleteScene => unreachable!(),
             StatsAccum::FillingCanvas { meta, mut canvas } => {
                 retained_bytes = checked_working_bytes(&[canvas.len(), width, height, 8]).unwrap_or(u64::MAX);
                 if let Some(ref program) = meta.program {
-                    eval_program_into(program, &planes, &mut canvas, params.single);
+                    eval_program_into(program, &planes, &mut canvas, params.single, &probe)?;
                 } else {
                     for (band, plane) in canvas.iter_mut().zip(&planes) {
                         for (dst, src) in band.iter_mut().zip(plane) {
@@ -457,7 +471,7 @@ pub async fn compute_feature_stats_planes<S: CogBlockStore>(
                 let bands = match &meta.program {
                     Some(program) => {
                         let mut bands = vec![vec![f64::NAN; width * height]; canvas_bands];
-                        eval_program_into(program, &planes, &mut bands, params.single);
+                        eval_program_into(program, &planes, &mut bands, params.single, &probe)?;
                         bands
                     }
                     None => planes,
@@ -575,17 +589,23 @@ pub async fn resolve_empty_stats_descriptions<S: CogBlockStore>(
     nodata: Option<f64>,
 ) -> Result<Vec<(String, String)>, TilerError> {
     let mut descriptions: Option<Vec<String>> = None;
+    let probe = crate::work::current_cancel_probe();
     for (_, hrefs) in probe_scenes {
+        probe.check()?;
         let mut names: Vec<String> = Vec::new();
         let mut opened_all = true;
         for (asset, href) in assets.iter().zip(hrefs) {
-            let Ok(cog) = tiler
+            let cog = match tiler
                 .open_cog(href)
                 .await
                 .map(|c| tiler.store.with_nodata(&c, nodata))
-            else {
-                opened_all = false;
-                break;
+            {
+                Ok(cog) => cog,
+                Err(err) if err.is_fatal() => return Err(err),
+                Err(_) => {
+                    opened_all = false;
+                    break;
+                }
             };
             let bands = usize::from(cog.index.full_res().samples_per_pixel);
             let (_, described) = asset_bands(asset, bands, asset_as_band)?;

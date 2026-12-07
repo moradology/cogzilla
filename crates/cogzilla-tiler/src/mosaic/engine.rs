@@ -29,10 +29,6 @@ pub const MAX_PLANES_PER_RASTER: usize = 32;
 /// Maximum scenes rendered by the WebMercator XYZ tile mosaic engine.
 pub const MAX_MOSAIC_SCENES_PER_TILE: usize = 64;
 
-pub(crate) fn catalog_err_to_tiler(err: impl Into<TilerError>) -> TilerError {
-    err.into()
-}
-
 enum SceneFailure {
     Unopened(TilerError),
     Unread(TilerError),
@@ -127,7 +123,7 @@ pub(crate) fn composite_float_first<Src: FloatPixel, Dst: From<Src>>(
     total_pixels: usize,
     filled: &mut usize,
 ) {
-    composite_float_first_with(canvas, filled_mask, src, bands, total_pixels, filled, |v| v);
+    *filled += composite_float_first_with(canvas, filled_mask, src, bands, total_pixels, 0..total_pixels, |v| v);
 }
 
 /// [`composite_float_first`], passing each value a pixel takes through `prepare` (a scene's
@@ -138,13 +134,14 @@ pub(crate) fn composite_float_first_with<Src: FloatPixel, Dst: From<Src>>(
     src: &[u8],
     bands: usize,
     total_pixels: usize,
-    filled: &mut usize,
+    pixels: std::ops::Range<usize>,
     prepare: impl Fn(Dst) -> Dst,
-) {
+) -> usize {
     if src.len() != bands * total_pixels * Src::BYTES {
-        return;
+        return 0;
     }
-    for i in 0..total_pixels {
+    let mut added = 0;
+    for i in pixels {
         if filled_mask[i] {
             continue;
         }
@@ -160,9 +157,10 @@ pub(crate) fn composite_float_first_with<Src: FloatPixel, Dst: From<Src>>(
                 canvas[b * total_pixels + i] = prepare(Dst::from(Src::read_le(src, b * total_pixels + i)));
             }
             filled_mask[i] = true;
-            *filled += 1;
+            added += 1;
         }
     }
+    added
 }
 
 /// Write a terrain encoding's `nodata_height` ([`RenderStyle::terrain_nodata_fill`]) into the
@@ -615,7 +613,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let whole = crate::plan::dims::reads_whole_numbers(req.unscale, req.style, kind);
                 crate::array_type::SceneRounding::of(whole, kind, req.resample)
             });
-            acc.push_f64_or_widened_f32_bytes(src, round);
+            acc.push_f64_or_widened_f32_bytes(src, round)
         }).await?;
         Ok((acc, tracker))
     }
@@ -624,7 +622,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         &self,
         p: &MosaicSceneFoldParams<'_>,
         acc: &mut FirstAccumulator,
-        mut on_scene: impl FnMut(&mut FirstAccumulator, &Bytes, crate::array_type::DtypeRule),
+        mut on_scene: impl FnMut(&mut FirstAccumulator, &Bytes, crate::array_type::DtypeRule) -> Result<(), TilerError>,
     ) -> Result<SceneErrorTracker, TilerError> {
         let MosaicSceneFoldParams {
             scenes,
@@ -669,7 +667,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 Err(failure) => return Err(failure.into_error()),
             };
             acc.merge_dtype(st);
-            on_scene(acc, &src, st);
+            on_scene(acc, &src, st)?;
         }
 
         Ok(tracker)
@@ -783,10 +781,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                     },
                     &mut acc,
                     |acc, src, _| {
-                        if src.as_ptr() == empty_f32_sentinel.as_ptr() {
-                            return;
+                        if src.as_ptr() != empty_f32_sentinel.as_ptr() {
+                            acc.push_f32_bytes(src, false);
                         }
-                        acc.push_f32_bytes(src, false);
+                        Ok(())
                     },
                 )
                 .await?;
@@ -838,10 +836,10 @@ impl<S: CogBlockStore> TilerContext<S> {
                 },
                 &mut acc,
                 |acc, src, _| {
-                    if src.as_ptr() == empty_rgba_sentinel.as_ptr() {
-                        return;
+                    if src.as_ptr() != empty_rgba_sentinel.as_ptr() {
+                        acc.push_rgba(src);
                     }
-                    acc.push_rgba(src);
+                    Ok(())
                 },
             )
             .await?;

@@ -13,9 +13,10 @@ use std::sync::{Arc, OnceLock};
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 pub use cogzilla_raster::PixelWindow;
 use cogzilla_raster::{exact_i64_from_f64, exact_u64_from_f64};
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{self, FuturesUnordered, StreamExt};
 
 use crate::codecs::{PlaneSlicePlan, max_decoded_bytes_per_sample};
+use cogzilla_raster::work::CancelProbe;
 use crate::decode_pool::{DecodeWork, decode_parallel};
 use crate::sharding::{
     ShardIndexCache, ShardingConfig, decode_sharded_inner_chunk, fetch_sharded_inner_chunk_raw,
@@ -747,6 +748,16 @@ impl<'a> ChunkWindowRequest<'a> {
 
     /// Fetch and decode all covering chunks for this request from `store`.
     pub async fn read_chunk_window(&self, store: &dyn ZarrStore) -> Result<ZarrWindowBlocks, ZarrError> {
+        self.read_chunk_window_with_probe(store, &CancelProbe::default()).await
+    }
+
+    /// Read a chunk window with cooperative cancellation between fetch and decode stages.
+    pub async fn read_chunk_window_with_probe(
+        &self,
+        store: &dyn ZarrStore,
+        probe: &CancelProbe,
+    ) -> Result<ZarrWindowBlocks, ZarrError> {
+        probe.check()?;
         let _ = self.meta.numeric_dtype()?;
         let mut owned = None;
         let (dims, pinned, window) = self.resolve_dims_and_window(&mut owned)?;
@@ -756,7 +767,7 @@ impl<'a> ChunkWindowRequest<'a> {
         }
         let coords = window.chunk_coords();
         let req = self.coords_read_request(&window, &coords, self.nodata_override);
-        let blocks = read_chunk_coords_with_slices_and_caps(store, &req, dims, pinned).await?;
+        let blocks = read_chunk_coords_with_slices_and_caps(store, &req, dims, pinned, probe).await?;
         Ok(ZarrWindowBlocks { window, blocks, scale_offset })
     }
 
@@ -772,6 +783,17 @@ impl<'a> ChunkWindowRequest<'a> {
         store: &dyn ZarrStore,
         nodata_override: Option<f64>,
     ) -> Result<ZarrExactInt64Window, ZarrError> {
+        self.read_chunk_window_exact_int64_with_probe(store, nodata_override, &CancelProbe::default()).await
+    }
+
+    /// Read an exact integer window with cooperative chunk cancellation.
+    pub async fn read_chunk_window_exact_int64_with_probe(
+        &self,
+        store: &dyn ZarrStore,
+        nodata_override: Option<f64>,
+        probe: &CancelProbe,
+    ) -> Result<ZarrExactInt64Window, ZarrError> {
+        probe.check()?;
         let dtype = self.meta.numeric_dtype()?;
         if !matches!(dtype, SampleType::Int64 | SampleType::Uint64) {
             return Err(ZarrError::InvalidSelection {
@@ -801,6 +823,7 @@ impl<'a> ChunkWindowRequest<'a> {
             &req,
             dims,
             pinned,
+            probe,
             |valid_w, valid_h| {
                 fill_probe.synthesize(
                     valid_w,
@@ -957,6 +980,34 @@ pub async fn read_strided_chunk_sample_with_nodata(
     max_concurrency: usize,
     caps: &ZarrCaps,
 ) -> Result<ZarrSampledBlocks, ZarrError> {
+    read_strided_chunk_sample_with_nodata_and_probe(
+        store,
+        array_prefix,
+        meta,
+        band_idx,
+        nodata_override,
+        max_chunks,
+        max_concurrency,
+        caps,
+        &CancelProbe::default(),
+    )
+    .await
+}
+
+/// Sample strided chunks, applying the request nodata and checking `cancel_probe` cooperatively.
+#[allow(clippy::too_many_arguments)]
+pub async fn read_strided_chunk_sample_with_nodata_and_probe(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    band_idx: Option<u64>,
+    nodata_override: Option<f64>,
+    max_chunks: usize,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+    cancel_probe: &CancelProbe,
+) -> Result<ZarrSampledBlocks, ZarrError> {
+    cancel_probe.check()?;
     let probe = ChunkWindow::from_pixel_window(meta, 0, 0, 1, 1)?;
     let chunks_across = probe.ifd_w.div_ceil(probe.tile_w);
     let chunks_down = probe.ifd_h.div_ceil(probe.tile_h);
@@ -1007,6 +1058,7 @@ pub async fn read_strided_chunk_sample_with_nodata(
                 nodata_override,
             },
             band_idx,
+            cancel_probe,
         )
         .await?
     };
@@ -1048,6 +1100,8 @@ pub struct SparseChunksRequest<'a> {
     /// (`_FillValue`, `missing_value`, and Zarr v2 storage `fill_value`) for written samples, as
     /// TiTiler does for Zarr. Unwritten/absent chunks remain masked.
     pub nodata_override: Option<f64>,
+    /// Cooperative cancellation probe checked between chunk batches and decodes.
+    pub cancel_probe: CancelProbe,
 }
 
 impl<'a> SparseChunksRequest<'a> {
@@ -1061,6 +1115,7 @@ impl<'a> SparseChunksRequest<'a> {
             max_concurrency: DEFAULT_CHUNK_CONCURRENCY,
             caps: ZarrCaps::default(),
             nodata_override: None,
+            cancel_probe: CancelProbe::default(),
         }
     }
 
@@ -1088,11 +1143,18 @@ impl<'a> SparseChunksRequest<'a> {
         self
     }
 
+    /// Attach a cooperative [`CancelProbe`] to abort between chunk batches and decodes.
+    pub fn with_probe(mut self, probe: CancelProbe) -> Self {
+        self.cancel_probe = probe;
+        self
+    }
+
     /// Fetch and decode the requested sparse chunks from `store`.
     pub async fn read_sparse_chunks(
         &self,
         store: &dyn ZarrStore,
     ) -> Result<ZarrSparseChunks, ZarrError> {
+        self.cancel_probe.check()?;
         let probe = ChunkWindow::from_pixel_window(self.meta, 0, 0, 1, 1)?;
         let scale_offset = self.meta.scale_offset_f64();
         let chunks = if self.chunks.is_empty() {
@@ -1110,6 +1172,7 @@ impl<'a> SparseChunksRequest<'a> {
                     nodata_override: self.nodata_override,
                 },
                 self.band_idx,
+                &self.cancel_probe,
             )
             .await?;
             self.chunks.iter().copied().zip(blocks).collect()
@@ -1167,9 +1230,10 @@ async fn read_chunk_coords_for_band_with_caps(
     store: &dyn ZarrStore,
     req: &ChunkCoordsReadRequest<'_>,
     band_idx: Option<u64>,
+    probe: &CancelProbe,
 ) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
     let (dims, pinned) = pin_band_dims(req.meta, band_idx)?;
-    read_chunk_coords_with_slices_and_caps(store, req, &dims, &pinned).await
+    read_chunk_coords_with_slices_and_caps(store, req, &dims, &pinned, probe).await
 }
 
 async fn read_chunk_coords_with_slices_and_caps(
@@ -1177,6 +1241,7 @@ async fn read_chunk_coords_with_slices_and_caps(
     req: &ChunkCoordsReadRequest<'_>,
     dims: &ArrangedDims,
     pinned: &[(usize, u64)],
+    probe: &CancelProbe,
 ) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
     let dtype = req.meta.numeric_dtype()?;
     let validity = PackedValidity::from_meta(req.meta, req.nodata_override);
@@ -1194,6 +1259,7 @@ async fn read_chunk_coords_with_slices_and_caps(
         req,
         dims,
         pinned,
+        probe,
         |valid_w, valid_h| {
             fill_probe.synthesize(
                 valid_w,
@@ -1529,6 +1595,7 @@ async fn read_chunk_coords_with_slices_and_caps_map<T, F, U>(
     req: &ChunkCoordsReadRequest<'_>,
     dims: &ArrangedDims,
     pinned: &[(usize, u64)],
+    probe: &CancelProbe,
     mut fill_unwritten: U,
     decode_plane: F,
 ) -> Result<Vec<Option<T>>, ZarrError>
@@ -1608,6 +1675,7 @@ where
         .map_or(meta.codecs.as_slice(), |scfg| scfg.inner_codecs.as_slice());
 
     let extract_warm_plane = |tx: u32, ty: u32, payload: &[u8]| -> Result<T, ZarrError> {
+        probe.check()?;
         let plane_bytes = extract_2d_plane_nd(
             effective_chunk_shape,
             dtype,
@@ -1632,6 +1700,7 @@ where
     }
     let decode_and_store_batch =
         |fetched: Vec<FetchedChunkItem>, blocks: &mut [Option<T>]| -> Result<(), ZarrError> {
+            probe.check()?;
             if fetched.is_empty() {
                 return Ok(());
             }
@@ -1653,6 +1722,7 @@ where
             let plan_ref = plane_plan.as_ref();
             let sharding_ref = sharding.as_deref();
             let results = decode_parallel(fetched, work, |item| {
+                probe.check()?;
                 let FetchedChunkItem {
                     slot,
                     tx,
@@ -1708,6 +1778,7 @@ where
         let mut misses: Vec<ShardedJob> = Vec::with_capacity(jobs.len());
         let mut warm_by_shard: HashMap<String, Vec<WarmShardedHit<T>>> = HashMap::new();
         for (slot, tx, ty) in jobs {
+            probe.check()?;
             let mut chunk_coords = base_chunk_coords.clone();
             chunk_coords[dims.y_axis] = ty as u64;
             chunk_coords[dims.x_axis] = tx as u64;
@@ -1782,6 +1853,7 @@ where
         let mut revisions = HashMap::new();
         let mut misses = misses.into_iter();
         loop {
+            probe.check()?;
             let misses: Vec<_> = misses.by_ref().take(batch_size).collect();
             if misses.is_empty() {
                 break;
@@ -1834,6 +1906,7 @@ where
 
         let mut retries = refetch_all.into_iter();
         loop {
+            probe.check()?;
             let refetch_all: Vec<_> = retries.by_ref().take(batch_size).collect();
             if refetch_all.is_empty() {
                 break;
@@ -1862,6 +1935,7 @@ where
         let mut miss_jobs: Vec<(usize, u32, u32)> = Vec::with_capacity(jobs.len());
         let mut miss_keys: Vec<String> = Vec::with_capacity(jobs.len());
         for (slot, tx, ty) in jobs {
+            probe.check()?;
             let mut chunk_coords = base_chunk_coords.clone();
             chunk_coords[dims.y_axis] = ty as u64;
             chunk_coords[dims.x_axis] = tx as u64;
@@ -1882,6 +1956,7 @@ where
             }
         }
         for (jobs, keys) in miss_jobs.chunks(batch_size).zip(miss_keys.chunks(batch_size)) {
+            probe.check()?;
             let payloads = crate::virtual_store::fetch_chunk_payloads(
                 store,
                 keys,
@@ -1915,6 +1990,7 @@ where
     if blocks.iter().any(Option::is_none) {
         for (slot, &(tx, ty)) in coords.iter().enumerate() {
             if blocks[slot].is_none() {
+                probe.check()?;
                 let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
                 let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
                 let Some(band) = fill_unwritten(valid_w, valid_h) else {
@@ -1971,25 +2047,11 @@ pub(crate) async fn read_raw_chunk_planes_with_slices_and_caps(
         &coords_req,
         req.dims,
         req.pinned,
+        &CancelProbe::default(),
         |_, _| None,
         |plane_bytes, _, _| plane_bytes.to_vec(),
     )
     .await
-}
-
-async fn fetch_and_decode_nd_chunk(
-    store: &dyn ZarrStore,
-    prefix: &str,
-    meta: &ArrayMeta,
-    sharding: Option<&ShardingConfig>,
-    index_cache: &ShardIndexCache,
-    idx: &[u64],
-    has_fill: bool,
-) -> Result<Option<Vec<u8>>, ZarrError> {
-    fetch_nd_chunk_raw(store, prefix, meta, sharding, index_cache, idx, has_fill)
-        .await?
-        .map(|(raw, key)| decode_nd_chunk_raw(meta, sharding, &raw, &key))
-        .transpose()
 }
 
 async fn fetch_nd_chunk_raw(
@@ -2281,6 +2343,17 @@ pub async fn read_timeseries_tz_slab(
     store: &dyn ZarrStore,
     req: &TimeseriesTzSlabRequest<'_>,
 ) -> Result<TimeseriesTzSlab, ZarrError> {
+    read_timeseries_tz_slab_with_probe(store, req, &CancelProbe::default()).await
+}
+
+/// [`read_timeseries_tz_slab`] that checks `probe` before each fetch batch and inside each
+/// parallel chunk decode.
+pub async fn read_timeseries_tz_slab_with_probe(
+    store: &dyn ZarrStore,
+    req: &TimeseriesTzSlabRequest<'_>,
+    probe: &CancelProbe,
+) -> Result<TimeseriesTzSlab, ZarrError> {
+    probe.check()?;
     let TimeseriesTzSlabRequest {
         array_prefix,
         meta,
@@ -2307,6 +2380,7 @@ pub async fn read_timeseries_tz_slab(
     let batch_size = crate::virtual_store::chunk_batch_size(concurrency, plan.chunk_bytes);
     let mut revisions = HashMap::new();
     for (batch, coords) in spatial_coords.chunks(batch_size).enumerate() {
+        probe.check()?;
         let indices: Vec<_> = coords
             .iter()
             .map(|&(tx, ty)| plan.chunk_coords_for(tz, tx, ty))
@@ -2351,6 +2425,7 @@ pub async fn read_timeseries_tz_slab(
         let codecs = sharding.map_or(&meta.codecs, |scfg| &scfg.inner_codecs);
         let work = DecodeWork::new(codecs, fetched.len(), plan.chunk_bytes);
         let results = decode_parallel(fetched, work, |(slot, raw, key)| {
+            probe.check()?;
             let bytes = decode_nd_chunk_raw(meta, sharding, &raw, &key)?;
             if bytes.len() < plan.expected_bytes {
                 return Err(ZarrError::Codec {
@@ -2417,6 +2492,30 @@ pub fn stream_timeseries_chunks(
     max_concurrency: usize,
     caps: &ZarrCaps,
 ) -> Result<TimeseriesSlabStream, ZarrError> {
+    stream_timeseries_chunks_with_probe(
+        store,
+        array_prefix,
+        meta,
+        plan,
+        spatial_coords,
+        max_concurrency,
+        caps,
+        CancelProbe::default(),
+    )
+}
+
+/// [`stream_timeseries_chunks`] that aborts with [`ZarrError::Work`] once `probe` trips.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_timeseries_chunks_with_probe(
+    store: Arc<dyn ZarrStore>,
+    array_prefix: String,
+    meta: Arc<ArrayMeta>,
+    plan: Arc<TemporalChunkPlan>,
+    spatial_coords: Vec<(u32, u32)>,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+    probe: CancelProbe,
+) -> Result<TimeseriesSlabStream, ZarrError> {
     plan.check_timeseries_caps(spatial_coords.len(), caps)?;
     let index_cache = Arc::new(ShardIndexCache::new());
     let total_tz = plan.tz_groups.len();
@@ -2428,11 +2527,12 @@ pub fn stream_timeseries_chunks(
         let plan = Arc::clone(&plan);
         let spatial_coords = spatial_coords.clone();
         let index_cache = Arc::clone(&index_cache);
+        let probe = probe.clone();
         async move {
             if tz_pos >= total_tz {
                 return None;
             }
-            let res = read_timeseries_tz_slab(
+            let res = read_timeseries_tz_slab_with_probe(
                 store.as_ref(),
                 &TimeseriesTzSlabRequest {
                     array_prefix: &array_prefix,
@@ -2443,6 +2543,7 @@ pub fn stream_timeseries_chunks(
                     spatial_coords: &spatial_coords,
                     max_concurrency,
                 },
+                &probe,
             )
             .await;
             Some((res, tz_pos + 1))
@@ -2618,6 +2719,17 @@ impl<'a> TemporalWindowRequest<'a> {
         store: &dyn ZarrStore,
         gpu: Option<&dyn TemporalCubeGpu>,
     ) -> Result<ZarrWindowBlocks, ZarrError> {
+        self.read_temporal_window_with_gpu_and_probe(store, gpu, &CancelProbe::default()).await
+    }
+
+    /// Reduce a temporal window with cooperative cancellation between chunks.
+    pub async fn read_temporal_window_with_gpu_and_probe(
+        &self,
+        store: &dyn ZarrStore,
+        gpu: Option<&dyn TemporalCubeGpu>,
+        probe: &CancelProbe,
+    ) -> Result<ZarrWindowBlocks, ZarrError> {
+        probe.check()?;
         let time_axis = match self.time_axis {
             Some(ax) => ax,
             None => {
@@ -2731,8 +2843,10 @@ impl<'a> TemporalWindowRequest<'a> {
         let concurrency = max_concurrency.max(1);
         let index_cache = Arc::new(ShardIndexCache::new());
 
-        // Build jobs ordered by `tz` so `.buffered(concurrency)` downloads/decodes up to
-        // `concurrency` chunks in parallel while yielding chunks in deterministic chronological order.
+        // Build jobs ordered by `tz` and poll them in completion order via `FuturesUnordered`
+        // while bounding `in_flight + ready <= concurrency` and draining `ready` in deterministic
+        // chronological order. Unlike `.buffered(concurrency)`, this surfaces any cancellation or
+        // fetch error immediately without waiting behind an earlier stalled chunk.
         let mut jobs = Vec::with_capacity(plan.tz_groups.len() * slot_dims.len());
         for (tz_pos, (tz, _)) in plan.tz_groups.iter().enumerate() {
             for (slot, &(tx, ty, _, _)) in slot_dims.iter().enumerate() {
@@ -2741,26 +2855,41 @@ impl<'a> TemporalWindowRequest<'a> {
             }
         }
 
-        let mut chunk_stream = stream::iter(jobs)
-            .map(|(tz_pos, slot, idx)| {
-                let sharding = plan.sharding.clone();
-                let index_cache = Arc::clone(&index_cache);
-                let has_fill = plan.has_fill;
-                async move {
-                    let decoded = fetch_and_decode_nd_chunk(
-                        store,
-                        prefix,
-                        meta,
-                        sharding.as_deref(),
-                        &index_cache,
-                        &idx,
-                        has_fill,
-                    )
-                    .await?;
-                    Ok::<_, ZarrError>((tz_pos, slot, decoded))
-                }
-            })
-            .buffered(concurrency);
+        let mut pending_jobs = jobs.into_iter().enumerate();
+        let mut in_flight = FuturesUnordered::new();
+        let mut ready: BTreeMap<usize, (usize, usize, Option<Vec<u8>>)> = BTreeMap::new();
+        let mut next_seq = 0usize;
+
+        let make_job = |seq: usize, tz_pos: usize, slot: usize, idx: Vec<u64>| {
+            let sharding = plan.sharding.clone();
+            let index_cache = Arc::clone(&index_cache);
+            let has_fill = plan.has_fill;
+            async move {
+                probe.check()?;
+                let raw = fetch_nd_chunk_raw(
+                    store,
+                    prefix,
+                    meta,
+                    sharding.as_deref(),
+                    &index_cache,
+                    &idx,
+                    has_fill,
+                )
+                .await?;
+                probe.check()?;
+                let decoded = raw
+                    .map(|(raw, key)| decode_nd_chunk_raw(meta, sharding.as_deref(), &raw, &key))
+                    .transpose()?;
+                Ok::<_, ZarrError>((seq, tz_pos, slot, decoded))
+            }
+        };
+
+        while in_flight.len() < concurrency {
+            let Some((seq, (tz_pos, slot, idx))) = pending_jobs.next() else {
+                break;
+            };
+            in_flight.push(make_job(seq, tz_pos, slot, idx));
+        }
 
         let omega = params.harmonic_omega.unwrap_or(2.0 * std::f64::consts::PI);
         let is_harmonic = op.is_harmonic();
@@ -2771,107 +2900,124 @@ impl<'a> TemporalWindowRequest<'a> {
         // extra work, and stream the constant value directly without allocating an N-D buffer.
         let mut v3_unwritten_fill_y: Option<Option<TemporalSample>> = None;
 
-        while let Some(res) = chunk_stream.next().await {
-            let (tz_pos, slot, decoded) = res?;
-            let (_, _, vw, vh) = slot_dims[slot];
-            enum Samples<'a> {
-                Decoded(&'a [u8]),
-                Fill(TemporalSample),
-            }
-            let source = match decoded.as_deref() {
-                Some(bytes) if bytes.len() < plan.expected_bytes => {
-                    return Err(ZarrError::Codec {
-                        codec: "chunk".into(),
-                        chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
-                        detail: format!(
-                            "decoded N-D chunk len {} < expected {}",
-                            bytes.len(),
-                            plan.expected_bytes
-                        ),
-                    });
+        while let Some(res) = in_flight.next().await {
+            probe.check()?;
+            let (seq, tz_pos, slot, decoded) = res?;
+            ready.insert(seq, (tz_pos, slot, decoded));
+
+            while let Some((tz_pos, slot, decoded)) = ready.remove(&next_seq) {
+                next_seq += 1;
+                probe.check()?;
+                let (_, _, vw, vh) = slot_dims[slot];
+                enum Samples<'a> {
+                    Decoded(&'a [u8]),
+                    Fill(TemporalSample),
                 }
-                Some(bytes) => Samples::Decoded(bytes),
-                None => {
-                    let Some(fill) = *v3_unwritten_fill_y.get_or_insert_with(|| {
-                        (meta.version == ZarrVersion::V3)
-                            .then(|| encode_storage_fill_sample_bytes(meta, plan.dtype))
-                            .flatten()
-                            .and_then(|(buf, len)| {
-                                let y = plan.sample_at(&buf[..len], 0);
-                                y.as_f64().is_finite().then_some(y)
-                            })
-                    }) else {
-                        continue;
-                    };
-                    Samples::Fill(fill)
-                }
-            };
-            let sample = |lz, r, c| match source {
-                Samples::Decoded(bytes) => plan.sample_at(bytes, plan.elem_index(lz, r, c)),
-                Samples::Fill(fill) => fill,
-            };
-            let slices = &plan.tz_groups[tz_pos].1;
-            match &mut backend {
-                Backend::Gpu { session, started } => {
-                    let slice_elems = vw * vh;
-                    let max_batch_t = MAX_BATCH_ELEMS / slice_elems.max(1);
-                    for sub in slices.chunks(max_batch_t) {
-                        let mut batch_f32 = Vec::with_capacity(sub.len() * slice_elems);
-                        for s in sub {
+                let source = match decoded.as_deref() {
+                    Some(bytes) if bytes.len() < plan.expected_bytes => {
+                        return Err(ZarrError::Codec {
+                            codec: "chunk".into(),
+                            chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
+                            detail: format!(
+                                "decoded N-D chunk len {} < expected {}",
+                                bytes.len(),
+                                plan.expected_bytes
+                            ),
+                        });
+                    }
+                    Some(bytes) => Samples::Decoded(bytes),
+                    None => {
+                        let Some(fill) = *v3_unwritten_fill_y.get_or_insert_with(|| {
+                            (meta.version == ZarrVersion::V3)
+                                .then(|| encode_storage_fill_sample_bytes(meta, plan.dtype))
+                                .flatten()
+                                .and_then(|(buf, len)| {
+                                    let y = plan.sample_at(&buf[..len], 0);
+                                    y.as_f64().is_finite().then_some(y)
+                                })
+                        }) else {
+                            continue;
+                        };
+                        Samples::Fill(fill)
+                    }
+                };
+                let sample = |lz, r, c| match source {
+                    Samples::Decoded(bytes) => plan.sample_at(bytes, plan.elem_index(lz, r, c)),
+                    Samples::Fill(fill) => fill,
+                };
+                let slices = &plan.tz_groups[tz_pos].1;
+                match &mut backend {
+                    Backend::Gpu { session, started } => {
+                        let slice_elems = vw * vh;
+                        let max_batch_t = MAX_BATCH_ELEMS / slice_elems.max(1);
+                        for sub in slices.chunks(max_batch_t) {
+                            probe.check()?;
+                            let mut batch_f32 = Vec::with_capacity(sub.len() * slice_elems);
+                            for s in sub {
+                                for r in 0..vh {
+                                    for c in 0..vw {
+                                        let y = sample(s.lz, r, c).as_f64();
+                                        batch_f32.push(if y.is_finite() { y as f32 } else { f32::NAN });
+                                    }
+                                }
+                            }
+                            let t_vals_f32: Vec<f32> = sub.iter().map(|s| s.t_val as f32).collect();
+                            let last_flags: Vec<bool> = sub.iter().map(|s| s.is_last).collect();
+                            session
+                                .push_slot_batch(TemporalGpuSlotBatch {
+                                    state_base: (slot * slot_plane) as u32,
+                                    state_row_stride: tw as u32,
+                                    vw: vw as u32,
+                                    vh: vh as u32,
+                                    slices_f32: &batch_f32,
+                                    t_vals: &t_vals_f32,
+                                    is_last: &last_flags,
+                                    merge: started[slot],
+                                })
+                                .map_err(|detail| ZarrError::Codec {
+                                    codec: "gpu-temporal".into(),
+                                    chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
+                                    detail,
+                                })?;
+                            started[slot] = true;
+                        }
+                    }
+                    Backend::Cpu(accumulators) => {
+                        let acc = &mut accumulators[slot];
+                        for s in slices {
+                            probe.check()?;
+                            let trig = if is_harmonic {
+                                (omega * s.t_val).sin_cos()
+                            } else {
+                                (0.0, 0.0)
+                            };
                             for r in 0..vh {
                                 for c in 0..vw {
-                                    let y = sample(s.lz, r, c).as_f64();
-                                    batch_f32.push(if y.is_finite() { y as f32 } else { f32::NAN });
+                                    let y = sample(s.lz, r, c);
+                                    acc.update_pixel_with_trig(
+                                        r * tw + c,
+                                        y,
+                                        s.t_val,
+                                        trig,
+                                        s.is_last,
+                                        s.duration_days,
+                                    );
                                 }
                             }
                         }
-                        let t_vals_f32: Vec<f32> = sub.iter().map(|s| s.t_val as f32).collect();
-                        let last_flags: Vec<bool> = sub.iter().map(|s| s.is_last).collect();
-                        session
-                            .push_slot_batch(TemporalGpuSlotBatch {
-                                state_base: (slot * slot_plane) as u32,
-                                state_row_stride: tw as u32,
-                                vw: vw as u32,
-                                vh: vh as u32,
-                                slices_f32: &batch_f32,
-                                t_vals: &t_vals_f32,
-                                is_last: &last_flags,
-                                merge: started[slot],
-                            })
-                            .map_err(|detail| ZarrError::Codec {
-                                codec: "gpu-temporal".into(),
-                                chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
-                                detail,
-                            })?;
-                        started[slot] = true;
-                    }
-                }
-                Backend::Cpu(accumulators) => {
-                    let acc = &mut accumulators[slot];
-                    for s in slices {
-                        let trig = if is_harmonic {
-                            (omega * s.t_val).sin_cos()
-                        } else {
-                            (0.0, 0.0)
-                        };
-                        for r in 0..vh {
-                            for c in 0..vw {
-                                let y = sample(s.lz, r, c);
-                                acc.update_pixel_with_trig(
-                                    r * tw + c,
-                                    y,
-                                    s.t_val,
-                                    trig,
-                                    s.is_last,
-                                    s.duration_days,
-                                );
-                            }
-                        }
                     }
                 }
             }
+
+            while in_flight.len() + ready.len() < concurrency {
+                let Some((seq, (tz_pos, slot, idx))) = pending_jobs.next() else {
+                    break;
+                };
+                in_flight.push(make_job(seq, tz_pos, slot, idx));
+            }
         }
 
+        probe.check()?;
         let blocks = match backend {
             Backend::Gpu { session, .. } => {
                 let gpu_out =

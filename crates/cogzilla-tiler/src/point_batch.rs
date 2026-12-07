@@ -913,7 +913,9 @@ pub async fn sample_zarr_points_bands(
         .collect();
     let mut blocks_fetched = 0usize;
 
+    let cancel_probe = crate::work::current_cancel_probe();
     for &(_, band_idx) in bands {
+        cancel_probe.check()?;
         let ZarrSparseChunks {
             ifd_w: cw_full,
             ifd_h: ch_full,
@@ -926,6 +928,7 @@ pub async fn sample_zarr_points_bands(
             .with_concurrency(16)
             .with_caps(caps)
             .with_nodata_override(eff_nodata)
+            .with_probe(cancel_probe.clone())
             .read_sparse_chunks(store)
             .await?;
         blocks_fetched += morton_chunks.len();

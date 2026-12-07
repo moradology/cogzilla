@@ -544,7 +544,7 @@ async fn read_asset_window<S: ZarrByteStore>(
         .with_concurrency(concurrency)
         .with_caps(z.caps)
         .with_nodata_override(eff_nodata)
-        .read_chunk_window(&z.store)
+        .read_chunk_window_with_probe(&z.store, &crate::work::current_cancel_probe())
         .await
         .map_err(zarr_err_to_tiler_err)?;
     z.caches.record_window_metrics(&wb);

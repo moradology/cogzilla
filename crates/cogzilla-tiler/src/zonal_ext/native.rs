@@ -41,9 +41,6 @@ use crate::zonal_native::{
 
 pub use crate::zonal_native::compute_native_exact_polygon_stats;
 
-#[cfg(feature = "mosaic")]
-use crate::mosaic::engine::catalog_err_to_tiler;
-
 /// Burn vector zone features onto a [`GeoBox`] grid, delegating to [`cogzilla_zonal::burn_zones_to_grid`].
 pub fn burn_zones_to_geobox(
     geobox: &GeoBox,
@@ -471,10 +468,8 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
             max_fold_bytes / (1024 * 1024)
         )));
     }
-    Fold::<f32>::check_working_limit(method, nb, win.n_px, max_fold_bytes, "max_size or band count")
-        .map_err(catalog_err_to_tiler)?;
-    Fold::<f32>::check_held_limit(method, 1, nb, win.n_px, max_fold_bytes, "max_size or band count")
-        .map_err(catalog_err_to_tiler)?;
+    Fold::<f32>::check_working_limit(method, nb, win.n_px, max_fold_bytes, "max_size or band count")?;
+    Fold::<f32>::check_held_limit(method, 1, nb, win.n_px, max_fold_bytes, "max_size or band count")?;
 
     let grid_blocks = win.blocks_x.saturating_mul(win.blocks_y);
     let any_planar = cogs
@@ -503,8 +498,7 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         .or_else(|| primary.index.nodata.map(f64::from))
         .unwrap_or(0.0) as f32;
     let mut fold_step = FoldStep::Continue(OpenFold::new(
-        Fold::<f32>::try_new(method, nb, win.n_px, quality_expr)
-            .map_err(catalog_err_to_tiler)?
+        Fold::<f32>::try_new(method, nb, win.n_px, quality_expr)?
             .absent_as(absent),
         ifd.sample_type,
         DtypeRule::of(ifd.sample_type),
@@ -526,8 +520,7 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
         let scene_rule = DtypeRule::of(asset_ifd.sample_type);
         let scene_integer = !unscale && scene_rule.is_all_integer();
         let scene_count = used_assets.len() + 1;
-        Fold::<f32>::check_held_limit(method, scene_count, nb, win.n_px, max_fold_bytes, "max_size or band count")
-            .map_err(catalog_err_to_tiler)?;
+        Fold::<f32>::check_held_limit(method, scene_count, nb, win.n_px, max_fold_bytes, "max_size or band count")?;
         if scene_count > 1 {
             resize_lease_checked(
                 &ctx.working_mem,

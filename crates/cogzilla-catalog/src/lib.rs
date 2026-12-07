@@ -88,15 +88,11 @@ impl CatalogError {
                 ErrorKind::InvalidInput
             }
             Self::NotFound(_) => ErrorKind::NotFound,
-            Self::Parquet(err) => match err {
-                cogzilla_parquet::ParquetError::Work(_) => ErrorKind::LimitExceeded,
-                cogzilla_parquet::ParquetError::Unsupported(_) => ErrorKind::Unsupported,
-                cogzilla_parquet::ParquetError::UnknownColumn { .. } => ErrorKind::InvalidInput,
-                cogzilla_parquet::ParquetError::Format(_)
-                | cogzilla_parquet::ParquetError::Thrift(_)
-                | cogzilla_parquet::ParquetError::Codec(_)
-                | _ => ErrorKind::Corrupt,
-            },
+            // A missing Parquet column in a catalog query is a bad request, not a missing resource.
+            Self::Parquet(cogzilla_parquet::ParquetError::UnknownColumn { .. }) => {
+                ErrorKind::InvalidInput
+            }
+            Self::Parquet(err) => err.kind(),
             Self::Codec(err) => match err {
                 cogzilla_codec::CodecError::Unsupported(_) => ErrorKind::Unsupported,
                 cogzilla_codec::CodecError::OutputLimitExceeded { .. } => ErrorKind::LimitExceeded,

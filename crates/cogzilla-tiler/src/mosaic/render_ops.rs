@@ -18,7 +18,7 @@ use crate::plan::RenderStyle;
 use crate::encode::{encode_mosaic_rgba_output, encode_rgba_output};
 use crate::error::{TilerError, asset_fetch_error};
 use crate::geo::web_mercator_buffered_3857_bbox;
-use crate::mosaic::engine::{MAX_MOSAIC_SCENES_PER_TILE, catalog_err_to_tiler, is_skippable_scene_error, on_one_grid};
+use crate::mosaic::engine::{MAX_MOSAIC_SCENES_PER_TILE, is_skippable_scene_error, on_one_grid};
 use crate::mosaic::fold::{
     FirstAccumulator, FoldStep, MosaicFoldState, OpenFold, SceneErrorTracker,
     encode_f32_raw_or_npy, encode_f64_raw_or_npy, encode_f64_raw_or_npy_with_alpha,
@@ -76,6 +76,7 @@ async fn open_scene_cogs_with_headers<S: CogBlockStore>(
     nodata: Option<f64>,
     headers: Option<&MosaicHeaders>,
 ) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
+    crate::work::current_cancel_probe().check()?;
     if scene.is_empty() {
         return Err(TilerError::BadRequest(
             "missing required 'url' parameter".to_string(),
@@ -139,7 +140,9 @@ pub async fn open_first_mosaic_scene_cogs<S: CogBlockStore>(
     scenes: &[Vec<String>],
 ) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
     let mut last_err: Option<TilerError> = None;
+    let probe = crate::work::current_cancel_probe();
     for scene in scenes {
+        probe.check()?;
         match open_scene_cogs(store, scene, None).await {
             Ok(cogs) => return Ok(cogs),
             Err(e) if is_skippable_scene_error(&e) => last_err = Some(e),
@@ -265,6 +268,7 @@ where
     };
     // Count follows the validity of the first selected band, whatever the scene's
     // other bands are. A count fold therefore admits one plane from each scene.
+    crate::work::current_cancel_probe().check()?;
     let fold_bands = if method == Selection::Count { 1 } else { nb };
     let score_nb = score_pair.map_or(fold_bands, |(_, snb)| snb);
     let open = match step.take() {
@@ -275,10 +279,8 @@ where
         }
         None => {
             super::fold::validate_last_band_input(method, nb)?;
-            Fold::<T>::check_working_limit(method, fold_bands, n_px, working_limit, limit_hint)
-                .map_err(catalog_err_to_tiler)?;
-            let fold = Fold::<T>::try_new_with_score_bands(method, fold_bands, score_nb, n_px, quality_expr)
-                .map_err(catalog_err_to_tiler)?;
+            Fold::<T>::check_working_limit(method, fold_bands, n_px, working_limit, limit_hint)?;
+            let fold = Fold::<T>::try_new_with_score_bands(method, fold_bands, score_nb, n_px, quality_expr)?;
             OpenFold::new(fold, dtype_rule.resolve().unwrap_or(SampleType::Float32), dtype_rule)
         }
     };
@@ -290,8 +292,7 @@ where
         return Ok(false);
     }
     *taken += 1;
-    Fold::<T>::check_held_limit(method, *taken, fold_bands, n_px, MAX_MEDIAN_BUFFER_BYTES, limit_hint)
-        .map_err(catalog_err_to_tiler)?;
+    Fold::<T>::check_held_limit(method, *taken, fold_bands, n_px, MAX_MEDIAN_BUFFER_BYTES, limit_hint)?;
     let read = |bytes: &'a [u8]| (0..bytes.len() / T::BYTES).map(move |i| T::read_le(bytes, i));
     let score_vals: Option<Vec<T>> = score_pair.map(|(sr, _)| match score_round {
         Some(r) => read(sr).map(move |v| r.apply_to(v)).collect(),
@@ -553,6 +554,7 @@ impl FirstScenePayload {
         alpha_out: Option<&mut [f32]>,
         used_continuous_alpha: &mut bool,
     ) -> Result<bool, TilerError> {
+        crate::work::current_cancel_probe().check()?;
         let (pushed, continuous_alpha) = match self {
             Self::PackedNpy(raw) => (
                 alpha_out.map_or(Ok(false), |a| {
@@ -891,6 +893,7 @@ where
     };
 
     {
+        let probe = crate::work::current_cancel_probe();
         let mut in_flight = OrderedLoads::new((0..scenes.len()).map(make_scene_fut));
 
         while let Some(res) =
@@ -898,6 +901,7 @@ where
         {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             tokio::task::consume_budget().await;
+            probe.check()?;
             let ScenePipelineOutcome {
                 local_tracker,
                 opened,
@@ -1277,6 +1281,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
         let mut alpha_out = carry_npy_alpha.then(|| vec![0.0f32; n_px]);
         let mut used_continuous_alpha = false;
         let mut tracker = SceneErrorTracker::default();
+        let probe = crate::work::current_cancel_probe();
         {
             let mut opens = OrderedLoads::new((0..scenes.len()).map(|scene_i| {
                 let scene = &scenes[scene_i];
@@ -1292,6 +1297,7 @@ pub async fn render_mosaic_scenes_styled_with_coverage<S: CogBlockStore>(
                 }
             }));
             while !acc.is_complete() {
+                probe.check()?;
                 let Some(res) = opens.next(1).await else {
                     break;
                 };

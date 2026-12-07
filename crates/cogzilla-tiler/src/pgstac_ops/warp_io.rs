@@ -120,17 +120,21 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
         }
         Ok(())
     };
+    let probe = crate::work::current_cancel_probe();
+    probe.check()?;
     check_request_peak(coordinate_peak)?;
     let coordinate_lease = tiler.working_mem.try_acquire(coordinate_peak)?;
-    let (cog_for_cells, crs_for_cells) = (cog.clone(), crs.clone());
-    let work = move || {
-        let (cog, crs) = (cog_for_cells, crs_for_cells);
+    let (cog_for_cells, crs_for_cells, probe_for_cells) = (cog.clone(), crs.clone(), probe.clone());
+    let work = move || -> Result<_, TilerError> {
+        let (cog, crs, probe) = (cog_for_cells, crs_for_cells, probe_for_cells);
+        probe.check()?;
         let ifd = &cog.index.ifds[level];
         let mut cells: Vec<(i32, i32)> = Vec::with_capacity(width * height);
         let mut row_positions = vec![(0f64, 0f64); grid_w];
         let (mut c0, mut c1, mut r0, mut r1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
         let mut worked_row = usize::MAX;
         for j in 0..height {
+            probe.check()?;
             let grid_row = if grid_h == height { j } else { ((2 * j + 1) * grid_h / (2 * height)).min(grid_h - 1) };
             let lat = bounds[3] - (grid_row as f64 + 0.5) * dy;
             let exact = |i: usize| {
@@ -157,12 +161,12 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
                 }
             }
         }
-        (coordinate_lease, cells, c0, c1, r0, r1)
+        Ok((coordinate_lease, cells, c0, c1, r0, r1))
     };
     let (mut tile_lease, cells, c0, c1, r0, r1) = if pool {
-        tiler.store.run_heavy_cpu(work).await?
+        tiler.store.run_heavy_cpu(work).await??
     } else {
-        work()
+        work()?
     };
     let read = |band: usize| only.is_empty() || only.contains(&(band as u16 + 1));
     if c0 > c1 {
@@ -200,6 +204,7 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
     check_request_peak(tile_peak)?;
     tile_lease.try_grow_to(tile_peak)?;
     for plane in 0..fetches {
+        probe.check()?;
         if planar && !read(plane) {
             tiles.push(Vec::new());
             continue;
@@ -315,6 +320,7 @@ pub(crate) async fn warp_nearest_typed<T: PlaneFloat, S: CogBlockStore>(
         let read = |band: usize| p.only.is_empty() || p.only.contains(&(band as u16 + 1));
         return Ok((0..bands).map(|b| if read(b) { vec![T::NAN; width * height] } else { Vec::new() }).collect());
     };
+    let probe = crate::work::current_cancel_probe();
     let (cog_for_planes, unscale, nodata, pool) = (p.cog.clone(), p.unscale, p.nodata, p.pool);
     let work = move || {
         let WarpNearestPrepared {
@@ -336,8 +342,10 @@ pub(crate) async fn warp_nearest_typed<T: PlaneFloat, S: CogBlockStore>(
         let post_nodata = nodata.filter(|&named| {
             !own_f64.is_some_and(|o| o == named || (o.is_nan() && named.is_nan()))
         });
+        let block_size = crate::work::CANCEL_BLOCK_PIXELS;
         let mut planes = Vec::with_capacity(bands);
         for band in 0..bands {
+            probe.check()?;
             if !skip.is_empty() && skip[band] {
                 planes.push(Vec::new());
                 continue;
@@ -354,29 +362,42 @@ pub(crate) async fn warp_nearest_typed<T: PlaneFloat, S: CogBlockStore>(
             if unscale && post_nodata.is_none() {
                 source = source.with_scale_offset_f64(cog.index.band_scale_f64(band), cog.index.band_offset_f64(band));
             }
-            planes.push(cells.iter().map(|&(col, row)| T::sample_checked(&source, col, row)).collect());
+            let mut plane = Vec::with_capacity(cells.len());
+            for block in cells.chunks(block_size) {
+                probe.check()?;
+                plane.extend(block.iter().map(|&(col, row)| T::sample_checked(&source, col, row)));
+            }
+            planes.push(plane);
         }
         if let Some(named) = post_nodata {
             let own = T::own_nodata(&cog, own_f64);
             for plane in planes.iter_mut().filter(|p| !p.is_empty()) {
-                for (v, &(col, _)) in plane.iter_mut().zip(&cells) {
-                    if col < 0 { continue; }
-                    if let (true, Some(own)) = (v.is_nan(), own) { *v = own; }
-                    if v.to_f64() == named { *v = T::NAN; }
+                for (values, coords) in plane.chunks_mut(block_size).zip(cells.chunks(block_size)) {
+                    probe.check()?;
+                    for (v, &(col, _)) in values.iter_mut().zip(coords) {
+                        if col < 0 { continue; }
+                        if let (true, Some(own)) = (v.is_nan(), own) { *v = own; }
+                        if v.to_f64() == named { *v = T::NAN; }
+                    }
                 }
             }
             if unscale {
                 for (band, plane) in planes.iter_mut().enumerate() {
                     let (scale, offset) = (cog.index.band_scale_f64(band), cog.index.band_offset_f64(band));
                     if scale != 1.0 || offset != 0.0 {
-                        plane.iter_mut().for_each(|v| *v = T::from_f64(v.to_f64() * scale + offset));
+                        for block in plane.chunks_mut(block_size) {
+                            probe.check()?;
+                            for v in block {
+                                *v = T::from_f64(v.to_f64() * scale + offset);
+                            }
+                        }
                     }
                 }
             }
         }
-        planes
+        Ok(planes)
     };
-    Ok(if pool { tiler.store.run_heavy_cpu(work).await? } else { work() })
+    if pool { tiler.store.run_heavy_cpu(work).await? } else { work() }
 }
 
 /// Every band of one raster on a WGS84 grid, or with `mercator` on a Web Mercator one,
@@ -421,7 +442,9 @@ pub(crate) async fn resampled_planes_typed<T: PlaneFloat, S: CogBlockStore>(
     let mut planes = Vec::with_capacity(bands.len());
     let cogs = std::slice::from_ref(cog);
     let (w, h) = (width as u32, height as u32);
+    let probe = crate::work::current_cancel_probe();
     for band in bands {
+        probe.check()?;
         let one = RenderStyle::SingleBand {
             band_1based: *band,
             rescale: (0.0, 1.0),

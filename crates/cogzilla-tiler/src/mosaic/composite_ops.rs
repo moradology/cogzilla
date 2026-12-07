@@ -69,7 +69,6 @@ pub struct MosaicStatsOpts<'a> {
     pub quality_expr: Option<&'a str>,
 }
 
-use crate::mosaic::engine::catalog_err_to_tiler;
 use crate::plan::dims::resolve_query_dims_f64;
 
 /// Working-set cap for `Selection::First` `f64` mosaic outputs (`512 MiB`, matching pgSTAC's
@@ -107,11 +106,9 @@ fn preflight_mosaic_scene_working_budget(
         return Ok(());
     }
     if is_f64 {
-        Fold::<f64>::check_working_limit(method, nb, total_px, max_bytes, limit_hint)
-            .map_err(catalog_err_to_tiler)?;
+        Fold::<f64>::check_working_limit(method, nb, total_px, max_bytes, limit_hint)?;
     } else {
-        Fold::<f32>::check_working_limit(method, nb, total_px, max_bytes, limit_hint)
-            .map_err(catalog_err_to_tiler)?;
+        Fold::<f32>::check_working_limit(method, nb, total_px, max_bytes, limit_hint)?;
     }
     Ok(())
 }
@@ -153,6 +150,8 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     paint_fn: impl Fn(Selected, usize, &RenderStyle, Option<&CustomColormap>) -> Result<Vec<u8>, TilerError>,
     wrap_output: impl Fn(Bytes, OutputFormat, bool) -> Bytes,
 ) -> Result<(Bytes, Vec<String>, Vec<String>), TilerError> {
+    let probe = crate::work::current_cancel_probe();
+    probe.check()?;
     if scenes.is_empty() {
         return Err(TilerError::NotFound(
             "no mosaic scenes intersect requested bounds".into(),
@@ -187,6 +186,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
     let prescanned_widest_st = headers.as_ref().and_then(|headers| headers.sample_types().resolve());
 
     for (scene_i, scene) in scenes.iter().enumerate() {
+        probe.check()?;
         if scene_i > 0 {
             tokio::task::consume_budget().await;
         }
@@ -474,6 +474,7 @@ pub async fn render_mosaic_scenes_bbox_composite<S: CogBlockStore>(
             continue;
         };
         tracker.used_assets.extend(scene.iter().cloned());
+        probe.check()?;
         let acc = first_acc.get_or_insert_with(|| FirstAccumulator::rgba(total_px));
         if !acc.push_rgba(&raw) {
             continue;
@@ -638,6 +639,8 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     build_expr_bands: impl Fn(u16, SampleType) -> Result<RenderStyle, TilerError>,
     resolve_fallback_dims: impl Fn(&OpenedCog, [f64; 4], u32) -> (u32, u32),
 ) -> Result<(Value, Vec<String>, Vec<String>), TilerError> {
+    let probe = crate::work::current_cancel_probe();
+    probe.check()?;
     if scenes.is_empty() {
         return Err(TilerError::NotFound(
             "no mosaic scenes intersect requested geometry".into(),
@@ -656,6 +659,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     {
         let mut opened: Vec<(String, Arc<OpenedCog>)> = Vec::with_capacity(scenes.len());
         for scene in scenes {
+            probe.check()?;
             let u = &scene[0];
             match tiler
                 .open_cog(u)
@@ -719,6 +723,7 @@ pub async fn compute_mosaic_scenes_statistics_with_fold<S: CogBlockStore>(
     let fast_path_failed = tracker.failed_assets.len();
 
     for (scene_i, scene) in scenes.iter().enumerate() {
+        probe.check()?;
         if scene_i > 0 {
             tokio::task::consume_budget().await;
         }
@@ -1223,7 +1228,9 @@ pub async fn compute_mosaic_empty_polygon_stats<S: CogBlockStore>(
 
     let mut probed: Option<(Vec<u16>, Vec<String>, SampleType)> = None;
     let mut tracker = SceneErrorTracker::default();
+    let probe = crate::work::current_cancel_probe();
     for scene in grouped.iter().take(8) {
+        probe.check()?;
         let Some(cogs) =
             try_open_scene_cogs(&tiler.store, scene, opts.nodata, &mut tracker, None).await?
         else {

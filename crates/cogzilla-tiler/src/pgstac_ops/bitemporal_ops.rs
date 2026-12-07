@@ -144,9 +144,11 @@ pub async fn composite_windows_point<S: CogBlockStore>(
     let mut per_win_vals: Vec<Option<Vec<f64>>> = Vec::with_capacity(windows.len());
     let mut used_assets = Vec::new();
 
+    let probe = crate::work::current_cancel_probe();
     for (w_idx, win) in windows.iter().enumerate() {
         let mut acc = PointWindowAcc::new(win.selection, quality_expr);
         'scene: for (item_label, hrefs) in win.scenes.iter().take(max_scenes_per_tile) {
+            probe.check()?;
             if assets.is_empty() || hrefs.len() != assets.len() {
                 continue;
             }
@@ -192,6 +194,7 @@ pub async fn composite_windows_point<S: CogBlockStore>(
                 let (aplan, _) = asset_bands(spec, bands.len(), asset_as_band)?;
                 aplan.pixel(&bands, &mut scene_vals);
             }
+            probe.check()?;
             if acc.push(&scene_vals, integer, absent)?.record(&mut used_assets, w_idx, item_label) {
                 break;
             }

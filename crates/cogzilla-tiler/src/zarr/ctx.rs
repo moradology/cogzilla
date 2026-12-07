@@ -81,6 +81,8 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
         unscale: bool,
         gpu: Option<&dyn TemporalCubeGpu>,
     ) -> Result<AdmittedWindow, ZarrError> {
+        let probe = crate::work::current_cancel_probe();
+        probe.check()?;
         let meta = self.sel_var.meta;
         let window = cogzilla_zarr::ChunkWindow::from_pixel_window_dims(
             meta,
@@ -129,7 +131,7 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
                 .with_concurrency(max_concurrency)
                 .with_caps(*caps)
                 .with_nodata_override(effective_zarr_nodata(self.sel_var.meta.dtype, nodata))
-                .read_chunk_window(self.store)
+                .read_chunk_window_with_probe(self.store, &probe)
                 .await?
             }
             ZarrBandSelection::Temporal(plan) => {
@@ -149,7 +151,7 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
                 .with_caps(*caps)
                 .with_nodata_override(effective_zarr_nodata(self.sel_var.meta.dtype, nodata))
                 .with_unscale(unscale)
-                .read_temporal_window_with_gpu(self.store, gpu)
+                .read_temporal_window_with_gpu_and_probe(self.store, gpu, &probe)
                 .await?
             }
         };

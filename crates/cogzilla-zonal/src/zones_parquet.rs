@@ -14,7 +14,7 @@ use bytes::Bytes;
 use cogzilla_parquet::{
     BboxCols, DecodedColumn, FileMetaData, GeoCrs, GeoCrsState, GeoParquetMeta,
     GeoParquetSpatialIndex, LeafColumn, LogicalType, PARQUET_MAGIC, PhysicalType,
-    SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence,     parse_footer_with_fetch,
+    SPECULATIVE_FOOTER_BYTES, SpatialBoundEvidence, parse_footer_with_fetch,
 };
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -557,7 +557,9 @@ impl<S: ByteStore> GeoparquetZoneSource<S> {
         }
 
         let mut surviving_rgs = Vec::new();
+        let probe = cogzilla_io::current_cancel_probe();
         for (rg_idx, rg) in self.meta.row_groups.iter().enumerate() {
+            probe.check()?;
             if rg.num_rows <= 0 {
                 continue;
             }
@@ -632,7 +634,10 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
 
     /// Fetch and decode the next batch (`<= 64` features) of matching GeoParquet features.
     pub async fn next_batch(&mut self) -> Result<Option<Vec<ZoneFeature>>, IoError> {
+        let probe = cogzilla_io::current_cancel_probe();
+        probe.check()?;
         while self.buffered.is_empty() && self.rg_cursor < self.surviving_rgs.len() {
+            probe.check()?;
             let rg_idx = self.surviving_rgs[self.rg_cursor];
             let rows = self.load_row_group(rg_idx).await?;
             self.rg_cursor += 1;
@@ -658,18 +663,21 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         leaf_indices: &[usize],
         leases: &mut Vec<cogzilla_raster::WorkingMemoryLease>,
     ) -> Result<HashMap<usize, DecodedColumn>, IoError> {
+        let probe = cogzilla_io::current_cancel_probe();
+        probe.check()?;
         if leaf_indices.is_empty() {
             return Ok(HashMap::new());
         }
         let reader = &mut self.reader;
         let (meta, tail, store) = (&reader.meta, &reader.tail, &reader.store);
         let (max_bytes, metrics) = (reader.max_zones_bytes, &mut reader.metrics);
-        let (cols, lease) = cogzilla_parquet::fetch_row_group_leaves(
+        let (cols, lease) = cogzilla_parquet::fetch_row_group_leaves_with_probe(
             meta,
             rg_idx,
             tail.file_size,
             leaf_indices,
             store.decode_working_memory(),
+            &probe,
             |ranges| async move {
                 let mut budget = cogzilla_io::ReadBudget {
                     max_bytes,

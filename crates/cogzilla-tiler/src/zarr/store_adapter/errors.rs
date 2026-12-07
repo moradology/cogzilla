@@ -4,6 +4,7 @@ use super::*;
 pub fn map_io_err<T>(key: String, err: IoError) -> Result<Option<T>, ZarrError> {
     let key = cogzilla_io::redact_http_url(&key);
     match err.root() {
+        IoError::Work(w) => Err(ZarrError::Work(w.clone())),
         IoError::HttpStatus { status: 404, .. } => Ok(None),
         IoError::HttpStatus {
             status: status @ (401 | 403),

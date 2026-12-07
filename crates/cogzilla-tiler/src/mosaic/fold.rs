@@ -533,9 +533,9 @@ impl FirstAccumulator {
             return Ok(false);
         };
         if let Some(alpha_out) = alpha_out.filter(|a| a.len() == n_px) {
-            self.push_f64_alpha_bytes::<8>(raw, expected_nb, round, None, alpha_out, f64::from_le_bytes);
+            self.push_f64_alpha_bytes::<8>(raw, expected_nb, round, None, alpha_out, f64::from_le_bytes)?;
         } else if let Self::F64 { buf, filled_mask, filled, .. } = self {
-            composite_f64_first::<f64>(buf, filled_mask, raw, expected_nb, n_px, filled, round);
+            composite_f64_first::<f64>(buf, filled_mask, raw, expected_nb, n_px, filled, round)?;
         }
         Ok(true)
     }
@@ -567,7 +567,7 @@ impl FirstAccumulator {
             scene_alpha,
             alpha_out,
             f64::from_le_bytes,
-        );
+        )?;
         Ok(true)
     }
 
@@ -604,32 +604,37 @@ impl FirstAccumulator {
         scene_alpha_f32_le: Option<&[u8]>,
         alpha_out: &mut [f32],
         decode: fn([u8; B]) -> f64,
-    ) {
-        let Self::F64 { buf, filled_mask, filled, n_px, .. } = self else { return };
+    ) -> Result<(), TilerError> {
+        let Self::F64 { buf, filled_mask, filled, n_px, .. } = self else { return Ok(()) };
         let n_px = *n_px;
         let chunks = raw.as_chunks::<B>().0;
         let alpha_chunks = scene_alpha_f32_le.map(|b| b.as_chunks::<4>().0);
-        for i in 0..n_px {
-            if filled_mask[i] {
-                continue;
-            }
-            let (valid, a) = if let Some(ac) = alpha_chunks {
-                let a = f32::from_le_bytes(ac[i]);
-                (a.is_finite() && a > 0.0, a)
-            } else {
-                let any = (0..nb).any(|b| !decode(chunks[b * n_px + i]).is_nan());
-                (any, 255.0)
-            };
-            if valid {
-                for b in 0..nb {
-                    let v = decode(chunks[b * n_px + i]);
-                    buf[b * n_px + i] = round.map_or(v, |r| r.apply(v));
+        let probe = crate::work::current_cancel_probe();
+        for start in (0..n_px).step_by(crate::work::CANCEL_BLOCK_PIXELS) {
+            probe.check()?;
+            for i in start..(start + crate::work::CANCEL_BLOCK_PIXELS).min(n_px) {
+                if filled_mask[i] {
+                    continue;
                 }
-                filled_mask[i] = true;
-                alpha_out[i] = a;
-                *filled += 1;
+                let (valid, a) = if let Some(ac) = alpha_chunks {
+                    let a = f32::from_le_bytes(ac[i]);
+                    (a.is_finite() && a > 0.0, a)
+                } else {
+                    let any = (0..nb).any(|b| !decode(chunks[b * n_px + i]).is_nan());
+                    (any, 255.0)
+                };
+                if valid {
+                    for b in 0..nb {
+                        let v = decode(chunks[b * n_px + i]);
+                        buf[b * n_px + i] = round.map_or(v, |r| r.apply(v));
+                    }
+                    filled_mask[i] = true;
+                    alpha_out[i] = a;
+                    *filled += 1;
+                }
             }
         }
+        Ok(())
     }
 
     /// Composite one scene's f32 `.npy` `(nb + 1, H, W)` buffer (trailing continuous `0.0..=255.0`
@@ -674,22 +679,22 @@ impl FirstAccumulator {
             Some(scene_alpha),
             alpha_out,
             |b| f64::from(f32::from_le_bytes(b)),
-        );
+        )?;
         Ok(true)
     }
 
     /// Composite one scene's `f64` (or, from a renderer that fell back, `f32`) CHW bytes,
     /// putting its values through `round` first.
     #[inline]
-    pub(crate) fn push_f64_or_widened_f32_bytes(&mut self, raw: &[u8], round: Option<SceneRounding>) {
+    pub(crate) fn push_f64_or_widened_f32_bytes(&mut self, raw: &[u8], round: Option<SceneRounding>) -> Result<(), TilerError> {
         let Self::F64 { bands: Some(nb), buf, filled_mask, filled, n_px, .. } = self else {
             debug_assert!(false, "push_f64_or_widened_f32_bytes requires sized F64 FirstAccumulator");
-            return;
+            return Ok(());
         };
         if raw.len() == *nb * *n_px * 8 {
-            composite_f64_first::<f64>(buf, filled_mask, raw, *nb, *n_px, filled, round);
+            composite_f64_first::<f64>(buf, filled_mask, raw, *nb, *n_px, filled, round)
         } else {
-            composite_f64_first::<f32>(buf, filled_mask, raw, *nb, *n_px, filled, round);
+            composite_f64_first::<f32>(buf, filled_mask, raw, *nb, *n_px, filled, round)
         }
     }
 
@@ -734,13 +739,20 @@ fn composite_f64_first<Src: FloatPixel>(
     n_px: usize,
     filled: &mut usize,
     round: Option<SceneRounding>,
-) where
+) -> Result<(), TilerError>
+where
     f64: From<Src>,
 {
-    match round {
-        Some(r) => composite_float_first_with::<Src, f64>(buf, filled_mask, raw, nb, n_px, filled, |v| r.apply(v)),
-        None => composite_float_first::<Src, f64>(buf, filled_mask, raw, nb, n_px, filled),
+    let probe = crate::work::current_cancel_probe();
+    for start in (0..n_px).step_by(crate::work::CANCEL_BLOCK_PIXELS) {
+        probe.check()?;
+        let pixels = start..(start + crate::work::CANCEL_BLOCK_PIXELS).min(n_px);
+        *filled += match round {
+            Some(r) => composite_float_first_with::<Src, f64>(buf, filled_mask, raw, nb, n_px, pixels, |v| r.apply(v)),
+            None => composite_float_first_with::<Src, f64>(buf, filled_mask, raw, nb, n_px, pixels, |v| v),
+        };
     }
+    Ok(())
 }
 
 /// Per-scene status/error/asset tracker distinguishing open-time `NotFound` (failure) from

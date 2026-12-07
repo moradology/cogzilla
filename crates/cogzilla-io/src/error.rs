@@ -93,6 +93,7 @@ impl IoError {
                     ErrorKind::Upstream
                 }
             }
+            IoError::Work(cogzilla_raster::WorkError::Cancelled) => ErrorKind::Cancelled,
             IoError::Work(_) => ErrorKind::LimitExceeded,
             IoError::Transport(_) | IoError::SourceChanged { .. } => ErrorKind::Upstream,
             IoError::UpstreamTimeout(_) => ErrorKind::Timeout,

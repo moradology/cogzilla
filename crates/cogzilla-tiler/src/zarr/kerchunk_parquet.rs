@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use cogzilla_parquet::{
-    ParquetError, SPECULATIVE_FOOTER_BYTES, decode_admitted_row_group, parse_footer_with_fetch,
+    ParquetError, SPECULATIVE_FOOTER_BYTES, decode_admitted_row_group_with_probe, parse_footer_with_fetch,
     plan_row_group_leaves,
 };
 use serde_json::Value;
@@ -429,6 +429,8 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             .collect();
         let planned = plan_row_group_leaves(&footer.meta, rg_idx, footer.file_size, &leaf_indices)
             .map_err(|er| parquet_err(&footer.parq_key, er))?;
+        let probe = crate::work::current_cancel_probe();
+        probe.check()?;
         let mut lease = cogzilla_parquet::reserve_row_group(
             self.working_mem.as_ref(),
             &footer.meta.row_groups[rg_idx],
@@ -476,7 +478,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut decoded = decode_admitted_row_group(&footer.meta, rg_idx, &planned, &raw_chunks, &mut lease)
+        let mut decoded = decode_admitted_row_group_with_probe(&footer.meta, rg_idx, &planned, &raw_chunks, &mut lease, &probe)
             .map_err(|er| parquet_err(&footer.parq_key, er))?;
 
         let paths = match path_leaf.and_then(|li| decoded.remove(&li)) {

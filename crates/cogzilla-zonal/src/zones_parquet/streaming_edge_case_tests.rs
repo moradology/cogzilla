@@ -39,7 +39,16 @@ async fn streaming_splits_more_than_64_features_into_bounded_batches() {
         .await
         .unwrap();
     let mut stream = src.prepare_query(None, Some("id"), None, 200).await.unwrap();
-    let mut batch_lens = Vec::new();
+    let first = stream.next_batch().await.unwrap().unwrap();
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    {
+        let trigger = cogzilla_raster::work::CancelTrigger::default();
+        let probe = trigger.probe();
+        drop(trigger);
+        let result = cogzilla_io::cancellation::worker(probe, stream.next_batch()).await;
+        assert!(matches!(result, Err(IoError::Work(cogzilla_raster::WorkError::Cancelled))));
+    }
+    let mut batch_lens = vec![first.len()];
     while let Some(batch) = stream.next_batch().await.unwrap() {
         batch_lens.push(batch.len());
     }

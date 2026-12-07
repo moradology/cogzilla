@@ -237,7 +237,9 @@ pub async fn query_geoparquet_extents<S: ByteStore>(
     }
 
     let mut scenes = Vec::new();
+    let probe = cogzilla_io::current_cancel_probe();
     for (rg_idx, rg) in part.meta.row_groups.iter().enumerate() {
+        probe.check().map_err(cogzilla_parquet::ParquetError::from)?;
         if let Some(qb) = query_bbox
             && part.rg_bounds[rg_idx].can_prune_for_query(qb)
         {
@@ -383,12 +385,14 @@ async fn read_and_decode_row_group<S: ByteStore>(
     leaves: &[usize],
     concurrency: usize,
 ) -> Result<(HashMap<usize, cogzilla_parquet::DecodedColumn>, cogzilla_raster::WorkingMemoryLease), CatalogError> {
-    cogzilla_parquet::fetch_row_group_leaves(
+    let probe = cogzilla_io::current_cancel_probe();
+    cogzilla_parquet::fetch_row_group_leaves_with_probe(
         &part.meta,
         rg_idx,
         part.tail.file_size,
         leaves,
         io.decode_working_memory(),
+        &probe,
         |ranges| async move { part.read_ranges(io, &ranges, concurrency).await },
         |_, e| CatalogError::from(e),
     )
@@ -670,6 +674,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
         params: RowGroupScanParams<'_>,
         mut on_rows: impl FnMut(Vec<ScannedRow>) -> bool,
     ) -> Result<bool, CatalogError> {
+        let probe = cogzilla_io::current_cancel_probe();
         for (part_idx, part) in parts {
             if part.bounds_wgs84.can_prune_for_query(params.wgs84_bbox) {
                 continue;
@@ -682,6 +687,7 @@ impl<S: ByteStore> GeoparquetCatalog<S> {
                 params.cql_filter,
             );
             for rg_idx in rg_indices {
+                probe.check().map_err(cogzilla_parquet::ParquetError::from)?;
                 let rows = self
                     .scan_row_group(epoch, part_idx, &part, rg_idx, params)
                     .await?;

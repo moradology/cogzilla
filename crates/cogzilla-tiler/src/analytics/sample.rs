@@ -345,11 +345,7 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
         };
         let mut q = build_query([mx, my, mx, my]);
         q.wgs84_bbox = Some([lon, lat, lon, lat]);
-        let scenes = catalog.query_scenes_3857_async(&q).await.map_err(|err| match err {
-            cogzilla_catalog::CatalogError::Io(e) => TilerError::Io(e),
-            cogzilla_catalog::CatalogError::NotFound(m) => TilerError::NotFound(m),
-            other => TilerError::BadRequest(other.to_string()),
-        })?;
+        let scenes = catalog.query_scenes_3857_async(&q).await?;
         let mut kept_scenes = 0usize;
         for scene in scenes {
             let Some(hrefs) = scene.resolve_hrefs(opts.assets, allow_flat_fallback) else {
@@ -416,7 +412,7 @@ pub async fn sample_mosaic_matrix<S: CogBlockStore>(
                 .map(|c| with_nodata_ref(&c, nodata))
             {
                 Ok(c) => c,
-                Err(TilerError::Io(e)) if e.is_fatal() => return Err(TilerError::Io(e)),
+                Err(e) if e.is_fatal() => return Err(e),
                 Err(TilerError::Io(e)) => {
                     return Ok((asset_url.clone(), Err(asset_fetch_error(&asset_url, e))));
                 }

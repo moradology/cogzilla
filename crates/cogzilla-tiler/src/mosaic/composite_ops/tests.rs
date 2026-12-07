@@ -1731,3 +1731,52 @@ async fn npy_f64_first_2048_budget_reuses_bbox_credit() {
     assert_eq!(budget.live_bytes(), 0);
     assert_eq!(budget.peak_bytes(), peak as u64);
 }
+
+#[cfg(feature = "native-io")]
+#[tokio::test]
+async fn cancelled_mosaic_fold_releases_admitted_scene() {
+    use cogzilla_raster::work::{CancelTrigger, WorkError, WorkingMemoryBudget};
+
+    let store = MemoryByteStore::new();
+    let uri = "mem://cancelled-mosaic.tif";
+    let bbox = [0.0, 0.0, 2.0, 2.0];
+    store.insert(uri, make_f64_cog(&[vec![1.0; 4]], 2, 2, bbox, None));
+    let scenes = vec![vec![uri.to_owned()]; 2];
+    let budget = Arc::new(WorkingMemoryBudget::new(84));
+    let tiler = TilerContext::new(store, 1024).with_working_mem(budget.clone());
+    let trigger = CancelTrigger::default();
+    let probe = trigger.probe();
+    let owner = std::cell::Cell::new(Some(trigger));
+    let result = crate::work::cancellation::worker(
+        probe,
+        render_mosaic_scenes_bbox_composite(
+            &tiler,
+            &scenes,
+            bbox,
+            &CrsModel::Geographic,
+            2,
+            2,
+            None,
+            &default_bbox_opts(Selection::First),
+            OutputFormat::NpyF64,
+            "application/x-npy",
+            |_, _| {
+                drop(owner.take().expect("only the first scene should run"));
+                Ok(single_band_style())
+            },
+            |_, _, _| OutputFormat::NpyF64,
+            |_, _| {},
+            |_, _| Ok(None),
+            |_| ResampleMode::Nearest,
+            simple_paint_fn,
+            |b, _, _| b,
+        ),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(TilerError::Work(WorkError::Cancelled))
+    ));
+    assert_eq!(budget.peak_bytes(), 84);
+    assert_eq!(budget.live_bytes(), 0);
+}

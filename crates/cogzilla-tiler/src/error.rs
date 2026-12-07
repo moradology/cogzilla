@@ -165,7 +165,11 @@ impl TilerError {
         match self {
             Self::Io(io) => io.is_fatal(),
             #[cfg(feature = "zarr")]
-            Self::Zarr(ZarrError::Forbidden(_) | ZarrError::UpstreamRefused { .. }) => true,
+            Self::Zarr(
+                ZarrError::Forbidden(_)
+                | ZarrError::UpstreamRefused { .. }
+                | ZarrError::Work(_),
+            ) => true,
             Self::Work(_) => true,
             Self::Shared(inner) => inner.is_fatal(),
             _ => false,
