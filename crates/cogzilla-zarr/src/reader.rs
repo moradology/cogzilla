@@ -2119,7 +2119,6 @@ pub struct TimeseriesTzSlab {
 /// v3 `sharding_indexed` and arbitrary non-canonical axis orders via [`ArrangedDims`]) (#797).
 #[derive(Debug, Clone)]
 pub struct TemporalChunkPlan {
-    pub rank: usize,
     pub time_axis: usize,
     pub y_axis: usize,
     pub x_axis: usize,
@@ -2130,13 +2129,8 @@ pub struct TemporalChunkPlan {
     pub st: usize,
     pub sy: usize,
     pub sx: usize,
-    pub expected_bytes: usize,
     pub chunk_bytes: usize,
     pub dtype: SampleType,
-    pub nodata: Option<f64>,
-    pub nodata_values: Vec<f64>,
-    pub nd_f16: Option<f32>,
-    pub nd_f16_values: Vec<f32>,
     validity: PackedValidity,
     pub scale_offset_f64: Option<(f64, f64)>,
     pub has_fill: bool,
@@ -2234,18 +2228,9 @@ impl TemporalChunkPlan {
             base_elem = base_elem.saturating_add(coord * strides_elems[ax]);
         }
 
-        let mut nodata_values = Vec::new();
-        let validity = PackedValidity::compile(meta, nodata_override, Some(&mut nodata_values));
-        let nodata = nodata_values.first().copied();
-        let nd_f16_values = match &validity {
-            PackedValidity::F16(rule) => rule.missing.clone(),
-            _ => Vec::new(),
-        };
-        let nd_f16 = nd_f16_values.first().copied();
         let scale_offset_f64 = if unscale { meta.scale_offset_f64() } else { None };
 
         Ok(Self {
-            rank,
             time_axis,
             y_axis: dims.y_axis,
             x_axis: dims.x_axis,
@@ -2256,14 +2241,9 @@ impl TemporalChunkPlan {
             st: strides_elems[time_axis],
             sy: strides_elems[dims.y_axis],
             sx: strides_elems[dims.x_axis],
-            expected_bytes: chunk_bytes,
             chunk_bytes,
             dtype,
-            nodata,
-            nodata_values,
-            nd_f16,
-            nd_f16_values,
-            validity,
+            validity: PackedValidity::from_meta(meta, nodata_override),
             scale_offset_f64,
             has_fill: meta.has_fill_value(),
             tz_groups,
@@ -2427,14 +2407,14 @@ pub async fn read_timeseries_tz_slab_with_probe(
         let results = decode_parallel(fetched, work, |(slot, raw, key)| {
             probe.check()?;
             let bytes = decode_nd_chunk_raw(meta, sharding, &raw, &key)?;
-            if bytes.len() < plan.expected_bytes {
+            if bytes.len() < plan.chunk_bytes {
                 return Err(ZarrError::Codec {
                     codec: "chunk".into(),
                     chunk_key: format!("tz[{tz}] slot[{slot}]"),
                     detail: format!(
                         "decoded N-D chunk len {} < expected {}",
                         bytes.len(),
-                        plan.expected_bytes
+                        plan.chunk_bytes
                     ),
                 });
             }
@@ -2454,7 +2434,7 @@ pub async fn read_timeseries_tz_slab_with_probe(
         let sample = &buf[..len];
         let y = plan.sample_at(sample, 0).as_f64();
         if y.is_finite() {
-            let elem_count = plan.expected_bytes / len;
+            let elem_count = plan.chunk_bytes / len;
             for slot in &mut chunks {
                 if slot.is_none() {
                     *slot = Some(fill_repeated_bytes(sample, elem_count));
@@ -2914,14 +2894,14 @@ impl<'a> TemporalWindowRequest<'a> {
                     Fill(TemporalSample),
                 }
                 let source = match decoded.as_deref() {
-                    Some(bytes) if bytes.len() < plan.expected_bytes => {
+                    Some(bytes) if bytes.len() < plan.chunk_bytes => {
                         return Err(ZarrError::Codec {
                             codec: "chunk".into(),
                             chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
                             detail: format!(
                                 "decoded N-D chunk len {} < expected {}",
                                 bytes.len(),
-                                plan.expected_bytes
+                                plan.chunk_bytes
                             ),
                         });
                     }

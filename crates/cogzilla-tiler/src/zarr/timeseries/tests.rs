@@ -164,13 +164,16 @@ async fn build_timeseries_plan_succeeds_and_rejects_empty_slices() {
         sel_var.meta,
         &sel_var.dims,
         &resolved,
-        Some(-9999.0),
+        Some(-8888.0),
         false,
     )
     .expect("valid plan");
     assert_eq!(plan.time_axis, 0);
     assert_eq!(plan.effective_chunk_shape, vec![2, 2, 2]);
-    assert_eq!(plan.nodata, Some(-9999.0));
+    let chunk = f32_chunk_2x2x2(|_, y, x| [[-9999.0, 42.0], [-8888.0, 43.0]][y][x]);
+    assert!(plan.decode_sample(&chunk, 0, 0, 0).is_nan());
+    assert!(plan.decode_sample(&chunk, 0, 1, 0).is_nan());
+    assert_eq!(plan.decode_sample(&chunk, 0, 0, 1), 42.0);
 
     // Empty raw_slices must fail normalization
     let mut empty_resolved = resolved.clone();

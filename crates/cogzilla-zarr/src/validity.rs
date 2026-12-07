@@ -171,17 +171,8 @@ fn wide_sentinels<T: Copy + PartialEq>(
 
 impl PackedValidity {
     pub(crate) fn from_meta(meta: &ArrayMeta, nodata_override: Option<f64>) -> Self {
-        Self::compile(meta, nodata_override, None)
-    }
-
-    // TemporalChunkPlan also exposes the original scalar metadata to callers.
-    pub(crate) fn compile(
-        meta: &ArrayMeta,
-        nodata_override: Option<f64>,
-        scalar_metadata: Option<&mut Vec<f64>>,
-    ) -> Self {
         use SampleType::*;
-        let needs_scalar = !matches!(meta.dtype, Int64 | Uint64) || scalar_metadata.is_some();
+        let needs_scalar = !matches!(meta.dtype, Int64 | Uint64);
         let mut values = if needs_scalar {
             meta.nodata_values()
         } else {
@@ -199,7 +190,7 @@ impl PackedValidity {
                 integer(missing, bounds, <$ty>::MIN, <$ty>::MAX)
             }};
         }
-        let rules = match meta.dtype {
+        match meta.dtype {
             Uint8 | Bool => Self::U8(small_int!(u8)),
             Int8 => Self::I8(small_int!(i8)),
             Uint16 => Self::U16(small_int!(u16)),
@@ -240,10 +231,6 @@ impl PackedValidity {
             CFloat32 => Self::CFloat32(complex(meta, nodata_override, |v| Some(v as f32))),
             CFloat64 => Self::CFloat64(complex(meta, nodata_override, Some)),
             Uint1 | Uint4 | Uint12 => unreachable!("bit-packed TIFF dtypes cannot occur in Zarr"),
-        };
-        if let Some(out) = scalar_metadata {
-            *out = values;
         }
-        rules
     }
 }
