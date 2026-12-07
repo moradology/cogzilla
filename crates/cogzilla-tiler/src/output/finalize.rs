@@ -4,19 +4,29 @@ use bytes::Bytes;
 use cogzilla_kernel::OutputFormat;
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 
-use crate::encode::encode_auto_image;
+use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_auto_image};
 use crate::output::select::wrap_geotiff_fmt_with_nodata;
 
-/// Preserve the requested encoding on the first write: even a scheduled typed
-/// retype may return these bytes unchanged if type resolution or conversion fails.
+/// GeoTIFF options for [`wrap_geotiff_fmt_with_nodata`]: skip intermediate compression/tiling when a
+/// downstream typed retype pass will rewrite the final GeoTIFF cleanly in a single pass.
 #[inline]
 pub fn geotiff_stage_options(
     base_options: GeoTiffWriteOptions,
-    _fmt: OutputFormat,
-    _ct: &str,
-    _will_retype: bool,
+    fmt: OutputFormat,
+    ct: &str,
+    will_retype: bool,
 ) -> GeoTiffWriteOptions {
-    base_options
+    if will_retype
+        && ct == GEOTIFF_CONTENT_TYPE
+        && matches!(
+            fmt,
+            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy
+        )
+    {
+        GeoTiffWriteOptions::default()
+    } else {
+        base_options
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

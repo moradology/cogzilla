@@ -19,19 +19,84 @@ fn staged_geotiff_preserves_encoding_when_retype_returns_input() {
         (OutputFormat::RawF64, 7f64.to_le_bytes().repeat(4), None, SampleType::Float64),
         (OutputFormat::Npy, typed_npy, Some(SampleType::Int16), SampleType::Int16),
     ] {
-        let (stage, _) = finalize_image_output(
+        let (stage, _) = finalize_image_output_with_nodata(
             payload.into(), GEOTIFF_CONTENT_TYPE, fmt, false, 2, 2,
-            [0.0, 0.0, 1.0, 1.0], 4326, 85, false,
+            [10.0, 20.0, 30.0, 40.0], 3857, 85, false, Some("-9999"),
             geotiff_stage_options(options, fmt, GEOTIFF_CONTENT_TYPE, true),
         );
         let result = array_in_its_type(stage.clone(), target, false, options);
-        assert_eq!(result, stage);
+        let staged = cogzilla_tiff::parse_cog(&stage).unwrap();
+        assert!(staged.full_res().is_stripped);
         let index = cogzilla_tiff::parse_cog(&result).unwrap();
         let ifd = index.full_res();
+        assert_eq!(index.epsg(), Some(3857));
+        assert_eq!(ifd.pixel_to_crs, staged.full_res().pixel_to_crs);
+        assert_eq!(index.nodata_f64.map(f64::to_bits), staged.nodata_f64.map(f64::to_bits));
         assert_eq!(ifd.sample_type, expected_type);
         assert_eq!(ifd.compression, Compression::Deflate);
         assert!(!ifd.is_stripped);
         assert_eq!((ifd.tile_width, ifd.tile_height), (16, 16));
+        let (off, len) = ifd.tile_byte_range(0, 0, 0).unwrap();
+        let tile = cogzilla_codec::decode_tile_rows_exact_unmasked(
+            &result[off as usize..off as usize + len as usize], &ifd.layout, None, 16,
+        ).unwrap();
+        for i in [0, 1, 16, 17] {
+            assert_eq!(tile.bands[0].data.get_f64(i), 7.0);
+        }
+    }
+}
+
+#[test]
+fn typed_retype_from_single_strip_writes_exact_tiled_pyramid() {
+    use crate::output::select::array_in_its_type;
+    use cogzilla_raster::SampleType;
+    use cogzilla_tiff::Compression;
+
+    let options = GeoTiffWriteOptions {
+        compression: Compression::Deflate,
+        tile_size: Some(16),
+        overviews: true,
+        ..Default::default()
+    };
+    let value = |x: u32, y: u32| 1000 + (y / 2) * 16 + x / 2;
+    let pixels: Vec<u8> = (0..32 * 32)
+        .flat_map(|i| (value(i % 32, i / 32) as f32).to_le_bytes())
+        .collect();
+    let fmt = OutputFormat::RawF32;
+    let (stage, _) = finalize_image_output(
+        pixels.into(), GEOTIFF_CONTENT_TYPE, fmt, false, 32, 32,
+        [10.0, 20.0, 42.0, 52.0], 3857, 85, false,
+        geotiff_stage_options(options, fmt, GEOTIFF_CONTENT_TYPE, true),
+    );
+    let staged = cogzilla_tiff::parse_cog(&stage).unwrap();
+    let strip = staged.full_res();
+    assert_eq!(staged.ifds.len(), 1);
+    assert_eq!(strip.sample_type, SampleType::Float32);
+    assert!(strip.is_stripped);
+    assert_eq!(strip.compression, Compression::None);
+    assert_eq!(strip.tile_offsets.len(), 1);
+
+    let result = array_in_its_type(stage, Some(SampleType::Uint16), false, options);
+    let index = cogzilla_tiff::parse_cog(&result).unwrap();
+    assert_eq!(index.ifds.len(), 2);
+    for (ifd, scale) in index.ifds.iter().zip([1, 2]) {
+        assert_eq!((ifd.width, ifd.height), (32 / scale, 32 / scale));
+        assert_eq!(ifd.sample_type, SampleType::Uint16);
+        assert_eq!(ifd.compression, Compression::Deflate);
+        assert!(!ifd.is_stripped);
+        assert_eq!((ifd.tile_width, ifd.tile_height), (16, 16));
+        for ty in 0..ifd.tiles_down {
+            for tx in 0..ifd.tiles_across {
+                let (off, len) = ifd.tile_byte_range(tx, ty, 0).unwrap();
+                let tile = cogzilla_codec::decode_tile_rows_exact_unmasked(
+                    &result[off as usize..off as usize + len as usize], &ifd.layout, None, 16,
+                ).unwrap();
+                for i in 0..256 {
+                    let expected = value((16 * tx + i % 16) * scale, (16 * ty + i / 16) * scale);
+                    assert_eq!(tile.bands[0].data.get_f64(i as usize), f64::from(expected));
+                }
+            }
+        }
     }
 }
 
