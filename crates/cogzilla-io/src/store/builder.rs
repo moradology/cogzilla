@@ -575,6 +575,21 @@ impl CogStore {
         self
     }
 
+    /// Configure adaptive cross-request remote range coalescing (`Duration::ZERO` disables cleanly).
+    pub fn with_adaptive_range_coalescing(
+        mut self,
+        window: Duration,
+        max_window: Duration,
+    ) -> Self {
+        self.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new_adaptive(
+            window,
+            max_window,
+            range_gap_threshold_bytes(),
+            MAX_COALESCED_SPAN,
+        ));
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_range_coalesce_window(mut self, window: Duration) -> Self {
         self.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(

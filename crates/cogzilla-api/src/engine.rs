@@ -44,6 +44,10 @@ pub struct EngineBootConfig {
     /// Whether to disable all HTML UI pages (`/`, `/docs`, `*/map.html`, `*/viewer`, etc.),
     /// returning `404 Not Found` while keeping JSON/API/raster routes active (default `false`).
     pub disable_html_ui: bool,
+    /// Base cross-request remote range coalescing idle window in ms (`0` disables; server default `3`).
+    pub range_coalesce_ms: u64,
+    /// Maximum adaptive cross-request remote range coalescing hold window in ms (server default `10`).
+    pub range_coalesce_max_ms: u64,
 }
 
 /// Default byte budget for the per-engine MosaicJSON document cache (32 MiB).
@@ -754,7 +758,11 @@ impl TileEngine {
             );
         }
         let mut store = CogStore::new(cfg.cache_mb.saturating_mul(1024 * 1024))
-            .with_working_mem(working_mem);
+            .with_working_mem(working_mem)
+            .with_adaptive_range_coalescing(
+                std::time::Duration::from_millis(cfg.range_coalesce_ms),
+                std::time::Duration::from_millis(cfg.range_coalesce_max_ms),
+            );
         if cfg.disk_cache_mb > 0 {
             let dir = cfg
                 .disk_cache_dir
