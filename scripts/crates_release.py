@@ -109,6 +109,7 @@ class PublishReport:
             lines.append(
                 "  Resume command:         "
                 f"python3 scripts/crates_release.py publish --tag {self.tag}"
+                + (f" --packages {','.join(self.pending)}" if self.pending else "")
             )
         return "\n".join(lines)
 

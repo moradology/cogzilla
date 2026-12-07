@@ -399,7 +399,7 @@ class RegistryAndResumablePublishTest(unittest.TestCase):
         self.assertEqual(report.retry_after, 120.0)
         summary = report.format_summary()
         self.assertIn("Resume command:", summary)
-        self.assertIn("--tag v0.14.0", summary)
+        self.assertIn("--tag v0.14.0 --packages b,c", summary)
 
 
 class RunVerifyTest(unittest.TestCase):

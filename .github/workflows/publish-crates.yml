@@ -55,6 +55,8 @@ permissions:
   contents: read
 
 env:
+  # An explicit package list can select crates outside the automatic wave.
+  RELEASE_WAVE: ${{ inputs.wave || (!inputs.packages && 'standalone') || '' }}
   CARGO_TERM_COLOR: always
   # Override target-cpu=native from .cargo/config.toml for reproducible builds
   # on hosted runners.
@@ -118,7 +120,6 @@ jobs:
       - name: Verify tag/version coherence, topological order, and packaging dry-run
         env:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          RELEASE_WAVE: ${{ github.event_name == 'workflow_dispatch' && inputs.wave || '' }}
           RELEASE_PACKAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.packages || '' }}
         run: |
           args=(verify --tag "$RELEASE_TAG" --mode publish-dry-run)
@@ -162,7 +163,6 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          RELEASE_WAVE: ${{ github.event_name == 'workflow_dispatch' && inputs.wave || '' }}
           RELEASE_PACKAGES: ${{ github.event_name == 'workflow_dispatch' && inputs.packages || '' }}
         run: |
           args=(publish --tag "$RELEASE_TAG")

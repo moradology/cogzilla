@@ -75,6 +75,21 @@ excluded = [
     "cogmark",
 ]
 
+[workspace.metadata.publish.waves]
+standalone = [
+    "cogzilla-lz4",
+    "cogzilla-raster",
+    "cogzilla-rt",
+    "cogzilla-codec",
+    "cogzilla-proj",
+    "cogzilla-kernel",
+    "cogzilla-parquet",
+    "cogzilla-pmtiles",
+    "cogzilla-tiff",
+    "cogzilla-tms",
+    "cogzilla-zarr",
+]
+
 [workspace.lints.clippy]
 # `too_many_arguments` and `type_complexity` are enforced workspace-wide;
 # targeted `#[allow]` attributes remain on SIMD/pixel kernels, FFI entrypoints,
