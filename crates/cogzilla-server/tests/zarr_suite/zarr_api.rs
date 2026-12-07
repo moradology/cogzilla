@@ -1687,8 +1687,8 @@ fn build_ic_two_commit_fixtures() -> IcTwoCommitFixtures {
     let n_px = (dim * dim) as usize;
     let raw_v1: Vec<u8> = (0..n_px).flat_map(|_| 10.0f32.to_le_bytes()).collect();
     let raw_v2: Vec<u8> = (0..n_px).flat_map(|_| 200.0f32.to_le_bytes()).collect();
-    let comp_v1 = cogzilla_tiler::compress_zstd(&raw_v1, 3).unwrap();
-    let comp_v2 = cogzilla_tiler::compress_zstd(&raw_v2, 3).unwrap();
+    let comp_v1 = cogzilla_codec::compress_zstd(&raw_v1, 3).unwrap();
+    let comp_v2 = cogzilla_codec::compress_zstd(&raw_v2, 3).unwrap();
 
     let (west, south, east, north) = (-10.0_f64, -10.0_f64, 10.0_f64, 10.0_f64);
     let (dx, dy) = ((east - west) / (dim as f64), -(north - south) / (dim as f64));

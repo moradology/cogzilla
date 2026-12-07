@@ -279,10 +279,7 @@ pub use cogzilla_io::{
     parse_content_range_total_str, redact_http_url, slice_bytes_range, slice_bytes_suffix,
     validate_content_range_headers,
 };
-pub use cogzilla_codec::{
-    CodecError, compress_brotli, compress_gzip, compress_zlib, compress_zstd, decode_png_image,
-    decode_png_rgba, decompress_gzip_limited,
-};
+pub use cogzilla_codec::{CodecError, compress_brotli, compress_gzip, decompress_gzip_limited};
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 pub use cogzilla_kernel::pixel_selection::{PixelSelectionError, Selection};
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
@@ -313,9 +310,9 @@ pub use cogzilla_zarr::{
 #[cfg(feature = "parquet")]
 pub use cogzilla_zonal::wkb_to_zone_geometry;
 pub use cogzilla_zonal::{
-    BurnMerge, BurnMode, BurnedLabels, MAX_POLYGON_VERTICES, PolygonMask, StatsOptions, ZonalError, burn_zones_to_grid,
-    compute_f32_band_stats, extract_geojson_crs, quantile_linear_type7_f32, zone_value_to_json,
-    zones,
+    BurnMerge, BurnMode, BurnedLabels, MAX_POLYGON_VERTICES, PolygonMask, StatsOptions, ZonalError,
+    burn_zones_to_grid, compute_f32_band_stats, extract_geojson_crs, quantile_linear_type7_f32,
+    zone_value_to_json, zones,
 };
 
 pub use crate::algorithms::{

@@ -199,7 +199,7 @@ fn png_dims(png: &[u8]) -> (u32, u32) {
 }
 
 fn decode_png(png: &[u8]) -> (u32, u32, u8, Vec<u8>) {
-    let img = cogzilla_tiler::decode_png_image(png).expect("decode PNG");
+    let img = cogzilla_codec::decode_png_image(png).expect("decode PNG");
     let color_type = png[25];
     (img.width, img.height, color_type, img.pixels)
 }

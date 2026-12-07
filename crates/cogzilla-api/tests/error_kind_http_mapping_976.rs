@@ -29,7 +29,7 @@ use cogzilla_tiler::deps::tiff::TiffError;
 use cogzilla_tiler::deps::tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
 use cogzilla_tiler::deps::tms::{ErrorKind as TmsErrorKind, TmsError};
 use cogzilla_tiler::deps::zarr::{ZarrError, ZarrErrorKind};
-use cogzilla_tiler::{ErrorKind as ZonalErrorKind, ZonalError};
+use cogzilla_zonal::{ErrorKind as ZonalErrorKind, ZonalError};
 use cogzilla_tiler::{ErrorKind as TilerErrorKind, TilerError};
 use http_body_util::{BodyExt, Full};
 use hyper::header::{ALLOW, CONTENT_TYPE};

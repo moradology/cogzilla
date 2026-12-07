@@ -7,8 +7,8 @@ use cogzilla_codec::{BandData, DecodedBand, ImageFormatHint};
 use cogzilla_io::IoError;
 use cogzilla_kernel::ExprProgram;
 pub use cogzilla_pmtiles::{
-    Compression, DirEntry, ErrorKind, PmTilesBuilder, PmTilesError, PmTilesHeader, PmTilesMetadata,
-    SPECULATIVE_OPEN_BYTES, TerrainEncoding, TileType, encode_directory,
+    Compression, DirEntry, ErrorKind, PmTilesError, PmTilesHeader, PmTilesMetadata,
+    TerrainEncoding, TileType,
 };
 use cogzilla_proj::CoordPlan;
 use serde_json::{Value, json};
