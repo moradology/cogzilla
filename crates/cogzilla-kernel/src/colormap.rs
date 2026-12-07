@@ -147,6 +147,15 @@ impl CustomColormap {
     ) -> Result<Option<Self>, String> {
         let val: serde_json::Value =
             serde_json::from_str(json_str).map_err(|e| format!("invalid colormap JSON: {e}"))?;
+        Self::from_json_value(&val, rescale_explicit, linear)
+    }
+
+    /// Build a custom colormap from decoded JSON, treating empty maps as absent.
+    pub fn from_json_value(
+        val: &serde_json::Value,
+        rescale_explicit: bool,
+        linear: bool,
+    ) -> Result<Option<Self>, String> {
         if let Some(obj) = val.as_object() {
             if obj.is_empty() {
                 return Ok(None);

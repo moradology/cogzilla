@@ -1,3 +1,4 @@
+use cogzilla_kernel::DemAlgorithm;
 use bytes::Bytes;
 use cogzilla_tiler::SampleType;
 use cogzilla_tiler::ResampleMode;
@@ -854,17 +855,17 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
         ("terrainrgb", Some(r#"{"interval":1}"#), BandAlgorithm::TerrainRgb { interval: 1.0, baseval: -10000.0 }),
         ("terrain-rgb", None, BandAlgorithm::TerrainRgb { interval: 0.1, baseval: -10000.0 }),
         ("mapbox", None, BandAlgorithm::TerrainRgb { interval: 0.1, baseval: -10000.0 }),
-        ("tri", None, BandAlgorithm::Tri),
-        ("roughness", None, BandAlgorithm::Roughness),
-        ("tpi", Some(r#"{"radius":4}"#), BandAlgorithm::Tpi { radius: 4 }),
-        ("svf", Some(r#"{"radius":16,"directions":8,"z_exaggeration":1.5}"#), BandAlgorithm::Svf { radius: 16, directions: 8, z: 1.5 }),
-        ("openness", Some(r#"{"kind":"negative","radius":12,"directions":8}"#), BandAlgorithm::Openness { kind: cogzilla_tiler::OpennessKind::Negative, radius: 12, directions: 8, z: 1.0 }),
-        ("shadows", Some(r#"{"azimuth":180,"altitude":20,"radius":16,"penumbra_deg":0}"#), BandAlgorithm::Shadows { azimuth: 180.0, altitude: 20.0, radius: 16, z: 1.0, penumbra_deg: 0.0 }),
+        ("tri", None, BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Tri { normalize: false }, buffer: 0, name: "tri" }),
+        ("roughness", None, BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Roughness { normalize: false }, buffer: 0, name: "roughness" }),
+        ("tpi", Some(r#"{"radius":4}"#), BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Tpi { radius: 4, radius_m: None, normalize: false }, buffer: 0, name: "tpi" }),
+        ("svf", Some(r#"{"radius":16,"directions":8,"z_exaggeration":1.5}"#), BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Svf { radius: 16, directions: 8, z_factor: 1.5 }, buffer: 0, name: "svf" }),
+        ("openness", Some(r#"{"kind":"negative","radius":12,"directions":8}"#), BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Openness { kind: cogzilla_tiler::OpennessKind::Negative, radius: 12, directions: 8, z_factor: 1.0 }, buffer: 0, name: "openness" }),
+        ("shadows", Some(r#"{"azimuth":180,"altitude":20,"radius":16,"penumbra_deg":0}"#), BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Shadows { azimuth_deg: 180.0, altitude_deg: 20.0, radius: 16, z_factor: 1.0, penumbra_deg: 0.0 }, buffer: 0, name: "shadows" }),
     ] {
         assert_eq!(BandAlgorithm::parse(name, params).unwrap(), Some(want), "{name}");
     }
     assert!(matches!(BandAlgorithm::parse("contours", Some(r#"{"increment":2.5}"#)), Ok(Some(BandAlgorithm::Contours { increment, .. })) if increment == 2.5));
-    assert!(matches!(BandAlgorithm::parse("curvature", Some(r#"{"kind":"profile"}"#)), Ok(Some(BandAlgorithm::Curvature { kind: cogzilla_tiler::CurvatureKind::Profile, buffer: 3, .. }))));
+    assert!(matches!(BandAlgorithm::parse("curvature", Some(r#"{"kind":"profile"}"#)), Ok(Some(BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Curvature { kind: cogzilla_tiler::CurvatureKind::Profile, .. }, buffer: 3, name: "curvature" }))));
     for (name, bad) in [
         ("aspect", r#"{"buffer":100}"#), ("multidirectional_hillshade", r#"{"altitude":120}"#),
         ("shaded_relief", r#"{"blend_intensity":2.0}"#), ("hillshade", r#"{"azimuth":400}"#),
@@ -884,18 +885,18 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     let m_ref = cogzilla_kernel::eval_dem_stencil(cogzilla_kernel::DemStencil3x3::cross(110.0, 95.0, 105.0, 118.0, 100.0), 1.0, 1.0, cogzilla_tiler::DemAlgorithm::MultidirectionalHillshade { altitude_deg: 30.0, z_factor: 1.5 });
     assert!(mn == ["multidirectional_hillshade"] && m_out[0][4] == f64::from(m_ref));
     let saddle: Vec<f64> = (0..9).map(|i| 1e-3 * (((i % 3) as f64 - 1.0) * 10.0) * ((1.0 - (i / 3) as f64) * 10.0)).collect();
-    let (hv, hn) = BandAlgorithm::Curvature { kind: cogzilla_tiler::CurvatureKind::Mean, buffer: 0, z: 1.0 }.apply(vec![saddle.clone()], false, 3, (10.0, 10.0)).unwrap();
-    let (kv, _) = BandAlgorithm::Curvature { kind: cogzilla_tiler::CurvatureKind::Gaussian, buffer: 0, z: 1.0 }.apply(vec![saddle], false, 3, (10.0, 10.0)).unwrap();
+    let (hv, hn) = BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Curvature { kind: cogzilla_tiler::CurvatureKind::Mean, z_factor: 1.0 }, buffer: 0, name: "curvature" }.apply(vec![saddle.clone()], false, 3, (10.0, 10.0)).unwrap();
+    let (kv, _) = BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Curvature { kind: cogzilla_tiler::CurvatureKind::Gaussian, z_factor: 1.0 }, buffer: 0, name: "curvature" }.apply(vec![saddle], false, 3, (10.0, 10.0)).unwrap();
     assert!(hn == ["curvature"] && hv[0][4].abs() < 1e-9 && (kv[0][4] + 1e-6).abs() < 1e-9);
     let spike = vec![10.0, 12.0, 14.0, 8.0, 25.0, 11.0, 6.0, 9.0, 15.0];
-    let (rv, rn) = BandAlgorithm::Roughness.apply(vec![spike.clone()], false, 3, (1.0, 1.0)).unwrap();
-    let (tv, tn) = BandAlgorithm::Tpi { radius: 1 }.apply(vec![spike], false, 3, (1.0, 1.0)).unwrap();
+    let (rv, rn) = BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Roughness { normalize: false }, buffer: 0, name: "roughness" }.apply(vec![spike.clone()], false, 3, (1.0, 1.0)).unwrap();
+    let (tv, tn) = BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }, buffer: 0, name: "tpi" }.apply(vec![spike], false, 3, (1.0, 1.0)).unwrap();
     assert!(rn == ["roughness"] && (rv[0][4] - 19.0).abs() < 1e-6 && tn == ["tpi"] && (tv[0][4] - 14.375).abs() < 1e-5);
     let tile_8x8 = vec![100.0; 64];
     for (alg, want_name, want_val, tol) in [
-        (BandAlgorithm::Svf { radius: 32, directions: 8, z: 1.0 }, "svf", 1.0, 1e-5),
-        (BandAlgorithm::Openness { kind: cogzilla_tiler::OpennessKind::Positive, radius: 16, directions: 8, z: 1.0 }, "openness", 90.0, 1e-4),
-        (BandAlgorithm::Shadows { azimuth: 315.0, altitude: 25.0, radius: 16, z: 1.0, penumbra_deg: 0.53 }, "shadows", 1.0, 1e-5),
+        (BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Svf { radius: 32, directions: 8, z_factor: 1.0 }, buffer: 0, name: "svf" }, "svf", 1.0, 1e-5),
+        (BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Openness { kind: cogzilla_tiler::OpennessKind::Positive, radius: 16, directions: 8, z_factor: 1.0 }, buffer: 0, name: "openness" }, "openness", 90.0, 1e-4),
+        (BandAlgorithm::KernelDem { algorithm: DemAlgorithm::Shadows { azimuth_deg: 315.0, altitude_deg: 25.0, radius: 16, z_factor: 1.0, penumbra_deg: 0.53 }, buffer: 0, name: "shadows" }, "shadows", 1.0, 1e-5),
     ] {
         let (v, n) = alg.apply(vec![tile_8x8.clone()], false, 8, (10.0, 10.0)).unwrap();
         assert!(n == [want_name] && v[0].iter().all(|x| (x - want_val).abs() < tol), "{want_name}");

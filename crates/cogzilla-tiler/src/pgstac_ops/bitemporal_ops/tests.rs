@@ -729,3 +729,32 @@ async fn composite_windows_point_evaluates_epochs_modes_and_errors() {
     .expect_err("empty quality_high window without quality_expr must fail upfront in raster");
     assert!(matches!(err_q_ras, TilerError::BadRequest(_)));
 }
+
+#[tokio::test]
+async fn temporal_point_requires_a_complete_multi_asset_scene() {
+    let store = MemoryByteStore::new();
+    let uri = "mem://point_complete.tif";
+    let missing = "mem://point_missing.tif";
+    store.insert(uri, make_cog(1, 8, 8, [10.0, 20.0, 12.0, 22.0], 4326,
+        SampleType::Float32, None, |_, _, _| 8.0));
+    let tiler = TilerContext::new(store, 4 * 1024 * 1024);
+    let assets = [
+        AssetSpec { name: "a".into(), indexes: Some(vec![1]), expression: None },
+        AssetSpec { name: "b".into(), indexes: None, expression: Some("b1 * 2".into()) },
+    ];
+    let names = ["a".to_owned(), "b".to_owned()];
+    let mut window = TemporalWindowScenes {
+        selection: Selection::First,
+        scenes: vec![("partial".into(), vec![uri.into(), missing.into()])],
+    };
+    let sample = async |win: &TemporalWindowScenes| {
+        composite_windows_point(&tiler, std::slice::from_ref(win), &assets, &names, false,
+            "t1_b2 - t1_b1", None, None, false, 11.0, 21.0, EpochFootprintMode::Union, 10).await
+    };
+    let err = sample(&window).await.unwrap_err();
+    assert!(matches!(err, TilerError::Upstream(message) if message.contains(missing)));
+    window.scenes.push(("complete".into(), vec![uri.into(), uri.into()]));
+    let (values, _, _, used) = sample(&window).await.unwrap();
+    assert_eq!(values[0].as_f64(), Some(8.0));
+    assert_eq!(used, ["t1:complete"]);
+}

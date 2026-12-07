@@ -1,5 +1,6 @@
 //! Unified CRS-bbox mosaic compositing for non-WebMercator TMS tiles and part/feature images.
 
+use crate::mosaic::fold::selection_sample_type;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -86,15 +87,10 @@ pub struct CrsMosaicParams<'a> {
 impl CrsMosaicParams<'_> {
     /// The raw `.npy` / `.tif` output [`SampleType`] from the first scene's sample types.
     fn raw_sample_type(&self, raw_reads: &[SampleType]) -> SampleType {
-        self.output_dtype.unwrap_or_else(|| match self.selection {
-            Some(Selection::Count) => SampleType::Uint8,
-            Some(s) if s.is_dispersion() => SampleType::Float64,
-            _ => self
-                .array_rule
-                .as_ref()
-                .and_then(|rule| rule.kind(raw_reads, self.array_expr))
-                .unwrap_or(SampleType::Float32),
-        })
+        self.output_dtype
+            .or_else(|| self.selection.and_then(selection_sample_type))
+            .or_else(|| self.array_rule.as_ref().and_then(|rule| rule.kind(raw_reads, self.array_expr)))
+            .unwrap_or(SampleType::Float32)
     }
 }
 

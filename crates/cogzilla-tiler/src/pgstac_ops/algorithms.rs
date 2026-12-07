@@ -1,20 +1,17 @@
 //! Band algorithms for pgSTAC mosaic statistics and plane-based processing.
 
 use cogzilla_kernel::{PansharpenMethod, PansharpenParams, SpeckleAlgorithm};
-use cogzilla_raster::{CurvatureKind, OpennessKind};
+use cogzilla_raster::{CurvatureKind, DemAlgorithm, OpennessKind};
 use serde_json::Value;
 
 use crate::algorithms::{
-    AlgorithmDef, AlgorithmId, DEFAULT_ALTITUDE_DEG, DEFAULT_AMBIENT_SVF, DEFAULT_AZIMUTH_DEG,
-    DEFAULT_BITONAL_THRESHOLD, DEFAULT_BLEND_INTENSITY, DEFAULT_CAST_SHADOWS,
-    DEFAULT_CONTOUR_INCREMENT, DEFAULT_CONTOUR_MAXZ, DEFAULT_CONTOUR_MINZ,
-    DEFAULT_CONTOUR_THICKNESS, DEFAULT_DEM_BUFFER, DEFAULT_DEM_NORMALIZE, DEFAULT_DIRECTIONS,
-    DEFAULT_HORIZON_RADIUS, DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, DEFAULT_MULTIDIRECTIONAL,
-    DEFAULT_PENUMBRA_DEG,
+    AlgorithmDef, AlgorithmId, DEFAULT_ALTITUDE_DEG, DEFAULT_AMBIENT_SVF, DEFAULT_BITONAL_THRESHOLD,
+    DEFAULT_BLEND_INTENSITY, DEFAULT_CAST_SHADOWS, DEFAULT_CONTOUR_INCREMENT, DEFAULT_CONTOUR_MAXZ,
+    DEFAULT_CONTOUR_MINZ, DEFAULT_CONTOUR_THICKNESS, DEFAULT_DEM_BUFFER,
+    DEFAULT_MULTI_HILLSHADE_ALTITUDE_DEG, DEFAULT_MULTIDIRECTIONAL, DEFAULT_PENUMBRA_DEG,
     DEFAULT_SHADED_RELIEF_MAXZ, DEFAULT_SHADED_RELIEF_MINZ, DEFAULT_SHADOW_RADIUS,
-    DEFAULT_SHADOWS_ALTITUDE_DEG, DEFAULT_SPECKLE_LOOKS, DEFAULT_SPECKLE_TO_DB,
-    DEFAULT_SPECKLE_WINDOW, DEFAULT_TERRAINRGB_BASEVAL, DEFAULT_TERRAINRGB_INTERVAL,
-    DEFAULT_TITILER_AZIMUTH_DEG, DEFAULT_TPI_RADIUS, DEFAULT_Z_FACTOR, lookup_algorithm,
+    DEFAULT_SPECKLE_LOOKS, DEFAULT_SPECKLE_TO_DB, DEFAULT_SPECKLE_WINDOW, DEFAULT_TERRAINRGB_BASEVAL,
+    DEFAULT_TERRAINRGB_INTERVAL, DEFAULT_TITILER_AZIMUTH_DEG, DEFAULT_Z_FACTOR, lookup_algorithm,
     params as alg_params,
 };
 use crate::error::TilerError;
@@ -56,16 +53,7 @@ pub enum BandAlgorithm {
     },
     Slope { buffer: usize, z: f64 },
     Aspect { buffer: usize, z: f64 },
-    Curvature { kind: CurvatureKind, buffer: usize, z: f64 },
-    Tri,
-    TriNormalized,
-    Roughness,
-    RoughnessNormalized,
-    Tpi { radius: usize },
-    TpiScaled { radius: usize, radius_m: Option<f32>, normalize: bool },
-    Svf { radius: usize, directions: usize, z: f64 },
-    Openness { kind: OpennessKind, radius: usize, directions: usize, z: f64 },
-    Shadows { azimuth: f64, altitude: f64, radius: usize, z: f64, penumbra_deg: f64 },
+    KernelDem { algorithm: DemAlgorithm, name: &'static str, buffer: usize },
     Contours { increment: f64, thickness: f64, minz: f64, maxz: f64 },
     Speckle(SpeckleAlgorithm),
     LuptonRgb { q: f32, stretch: f32, minimum: [f32; 3] },
@@ -153,76 +141,42 @@ impl BandAlgorithm {
             },
             AlgorithmId::Slope => Self::Slope { buffer: buf(), z: z() },
             AlgorithmId::Aspect => Self::Aspect { buffer: buf(), z: z() },
-            AlgorithmId::Curvature => {
-                let kind_str = alg_params::string(params, "kind").unwrap_or("mean");
-                let kind = CurvatureKind::from_str_opt(kind_str)
-                    .ok_or_else(|| TilerError::BadRequest(format!("unknown curvature kind '{kind_str}'")))?;
-                Self::Curvature { kind, buffer: buf(), z: z() }
-            }
-            AlgorithmId::Tri => {
-                if alg_params::boolean(params, "normalize").unwrap_or(DEFAULT_DEM_NORMALIZE) {
-                    Self::TriNormalized
-                } else {
-                    Self::Tri
+            AlgorithmId::Curvature | AlgorithmId::Tri | AlgorithmId::Roughness | AlgorithmId::Tpi
+            | AlgorithmId::Svf | AlgorithmId::Openness | AlgorithmId::Shadows => {
+                use crate::algorithms::{DemParams, resolve_dem_algorithm};
+
+                let mut dem = DemParams::default();
+                if let Some(kind) = alg_params::string(params, "kind") {
+                    match def.id {
+                        AlgorithmId::Curvature => dem.curvature_kind = CurvatureKind::from_str_opt(kind)
+                            .ok_or_else(|| TilerError::BadRequest(format!("unknown curvature kind '{kind}'")))?,
+                        AlgorithmId::Openness => dem.openness_kind = OpennessKind::from_str_opt(kind)
+                            .ok_or_else(|| TilerError::BadRequest(format!("unknown openness kind '{kind}'")))?,
+                        _ => {}
+                    }
                 }
+                dem.azimuth_param = alg_params::number(params, "azimuth").map(|v| v as f32);
+                dem.altitude = alg_params::number(params, "altitude").map(|v| v as f32);
+                dem.z_factor = z() as f32;
+                dem.radius = alg_params::int_in(params, "radius", 1, 64);
+                dem.directions = alg_params::int_in(params, "directions", 4, 32).unwrap_or(dem.directions);
+                dem.tpi_radius_m = alg_params::radius_m(params);
+                dem.dem_normalize = alg_params::boolean(params, "normalize").unwrap_or(dem.dem_normalize);
+                dem.penumbra_deg = num("penumbra_deg", DEFAULT_PENUMBRA_DEG).clamp(0.0, 10.0) as f32;
+                return Ok(resolve_dem_algorithm(def.id, &dem).map(|algorithm| Self::KernelDem {
+                    algorithm,
+                    name: def.name,
+                    buffer: if def.id == AlgorithmId::Curvature { buf() } else { 0 },
+                }));
             }
-            AlgorithmId::Roughness => {
-                if alg_params::boolean(params, "normalize").unwrap_or(DEFAULT_DEM_NORMALIZE) {
-                    Self::RoughnessNormalized
-                } else {
-                    Self::Roughness
-                }
-            }
-            AlgorithmId::Tpi => {
-                let radius = (num("radius", f64::from(DEFAULT_TPI_RADIUS)) as usize).clamp(1, 32);
-                let radius_m = alg_params::number(params, "radius_m")
-                    .filter(|rm| rm.is_finite() && (1.0..=100_000.0).contains(rm))
-                    .map(|rm| rm as f32);
-                let normalize =
-                    alg_params::boolean(params, "normalize").unwrap_or(DEFAULT_DEM_NORMALIZE);
-                if normalize || radius_m.is_some() {
-                    Self::TpiScaled { radius, radius_m, normalize }
-                } else {
-                    Self::Tpi { radius }
-                }
-            }
-            AlgorithmId::Svf => Self::Svf {
-                radius: (num("radius", f64::from(DEFAULT_HORIZON_RADIUS)) as usize).clamp(8, 64),
-                directions: (num("directions", f64::from(DEFAULT_DIRECTIONS)) as usize)
-                    .clamp(4, 32),
-                z: z(),
-            },
-            AlgorithmId::Openness => {
-                let kind_str = alg_params::string(params, "kind").unwrap_or("positive");
-                let kind = OpennessKind::from_str_opt(kind_str)
-                    .ok_or_else(|| TilerError::BadRequest(format!("unknown openness kind '{kind_str}'")))?;
-                Self::Openness {
-                    kind,
-                    radius: (num("radius", f64::from(DEFAULT_HORIZON_RADIUS)) as usize)
-                        .clamp(8, 64),
-                    directions: (num("directions", f64::from(DEFAULT_DIRECTIONS)) as usize)
-                        .clamp(4, 32),
-                    z: z(),
-                }
-            }
-            AlgorithmId::Shadows => Self::Shadows {
-                azimuth: num("azimuth", DEFAULT_AZIMUTH_DEG),
-                altitude: alg_params::number(params, "altitude")
-                    .or_else(|| alg_params::number(params, "angle_altitude"))
-                    .unwrap_or(DEFAULT_SHADOWS_ALTITUDE_DEG)
-                    .clamp(0.0, 90.0),
-                radius: (num("radius", f64::from(DEFAULT_HORIZON_RADIUS)) as usize).clamp(8, 64),
-                z: z(),
-                penumbra_deg: num("penumbra_deg", DEFAULT_PENUMBRA_DEG).clamp(0.0, 10.0),
-            },
             AlgorithmId::Contours => {
                 let increment = num("increment", DEFAULT_CONTOUR_INCREMENT);
                 let thickness = num("thickness", f64::from(DEFAULT_CONTOUR_THICKNESS));
                 let minz = num("minz", DEFAULT_CONTOUR_MINZ);
                 let maxz = num("maxz", DEFAULT_CONTOUR_MAXZ);
-                if !increment.is_finite() || increment < 0.0 {
+                if !increment.is_finite() || increment <= 0.0 {
                     return Err(TilerError::BadRequest(format!(
-                        "invalid contour increment '{increment}': must be finite and >= 0"
+                        "invalid contour increment '{increment}': must be finite and > 0"
                     )));
                 }
                 if !thickness.is_finite() || thickness < 0.0 {
@@ -280,7 +234,7 @@ impl BandAlgorithm {
             | Self::ShadedRelief { buffer, .. }
             | Self::Slope { buffer, .. }
             | Self::Aspect { buffer, .. }
-            | Self::Curvature { buffer, .. } => *buffer,
+            | Self::KernelDem { buffer, .. } => *buffer,
             Self::Speckle(alg) => alg.halo_pixels(),
             Self::Pansharpen { method: PansharpenMethod::Hpm, hpm_ratio, .. } => {
                 let p = PansharpenParams::default().with_hpm_ratio(hpm_ratio.unwrap_or(2.0));
@@ -295,11 +249,7 @@ impl BandAlgorithm {
         matches!(
             self,
             Self::Hillshade { .. } | Self::MultidirectionalHillshade { .. } | Self::ShadedRelief { .. }
-                | Self::Slope { .. } | Self::Aspect { .. } | Self::Curvature { .. }
-                | Self::Tri | Self::TriNormalized
-                | Self::Roughness | Self::RoughnessNormalized
-                | Self::Tpi { .. } | Self::TpiScaled { .. }
-                | Self::Svf { .. } | Self::Openness { .. } | Self::Shadows { .. }
+                | Self::Slope { .. } | Self::Aspect { .. } | Self::KernelDem { .. }
                 | Self::Speckle(_) | Self::Pansharpen { method: PansharpenMethod::Hpm, .. }
         )
     }
@@ -308,13 +258,9 @@ impl BandAlgorithm {
     pub fn uses_ground_meters(&self) -> bool {
         matches!(
             self,
-            Self::Curvature { .. }
-                | Self::TriNormalized
-                | Self::RoughnessNormalized
-                | Self::TpiScaled { .. }
-                | Self::Svf { .. }
-                | Self::Openness { .. }
-                | Self::Shadows { .. }
+            Self::KernelDem { algorithm, .. } if algorithm.uses_ground_meters() || matches!(algorithm,
+                DemAlgorithm::Tri { normalize: true } | DemAlgorithm::Roughness { normalize: true }
+                    | DemAlgorithm::Tpi { normalize: true, .. })
         ) || matches!(self, Self::ShadedRelief { cast_shadows, ambient_svf, .. } if *cast_shadows || *ambient_svf > 0.0)
     }
 
@@ -322,11 +268,7 @@ impl BandAlgorithm {
     pub fn float32(&self) -> bool {
         matches!(
             self,
-            Self::Slope { .. } | Self::Aspect { .. } | Self::Curvature { .. }
-                | Self::Tri | Self::TriNormalized
-                | Self::Roughness | Self::RoughnessNormalized
-                | Self::Tpi { .. } | Self::TpiScaled { .. }
-                | Self::Svf { .. } | Self::Openness { .. } | Self::Shadows { .. } | Self::Speckle(_)
+            Self::Slope { .. } | Self::Aspect { .. } | Self::KernelDem { .. } | Self::Speckle(_)
         )
     }
 }
