@@ -74,7 +74,7 @@ Override defaults with environment variables or a local `.env` file:
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `COGZILLA_IMAGE` | `ghcr.io/moradology/cogzilla:0.14.0` | `cogzilla` container image |
+| `COGZILLA_IMAGE` | `ghcr.io/moradology/cogzilla:0.15.0` | `cogzilla` container image |
 | `NGINX_PORT` | `8080` | Host port exposed by NGINX |
 | `COGZILLA_CACHE_MB` | `512` | Per-node decoded + L2 compressed block cache (MiB) |
 | `COGZILLA_TILE_CACHE_MB` | `128` | Per-node encoded HTTP tile cache (MiB) |

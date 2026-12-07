@@ -30,7 +30,7 @@ To tear it down:
 Download the prebuilt arm64 zip from the [releases page](https://github.com/moradology/cogzilla/releases/latest) and deploy with [template.yaml](template.yaml):
 
 ```bash
-VERSION=0.14.0
+VERSION=0.15.0
 mkdir -p dist
 curl -fL "https://github.com/moradology/cogzilla/releases/download/v${VERSION}/cogzilla-lambda-v${VERSION}-aarch64-unknown-linux-gnu.zip" \
   -o dist/cogzilla-lambda-aarch64.zip
@@ -51,9 +51,9 @@ Reference it directly from your own Terraform repo:
 
 ```hcl
 module "cogzilla" {
-  source = "github.com/moradology/cogzilla//deploy/lambda/terraform?ref=v0.14.0"
+  source = "github.com/moradology/cogzilla//deploy/lambda/terraform?ref=v0.15.0"
 
-  cogzilla_version     = "v0.14.0"
+  cogzilla_version     = "v0.15.0"
   s3_bucket_arns       = ["arn:aws:s3:::my-cogs-bucket"]
   allowed_url_prefixes = ["s3://my-cogs-bucket/"]
   enable_cloudfront    = true # optional CDN in front of the Function URL
@@ -75,7 +75,7 @@ terraform apply \
   -var='enable_cloudfront=true'
 ```
 
-The module downloads the matching `cogzilla-lambda-v0.14.0-aarch64-unknown-linux-gnu.zip` automatically (or pass `zip_path = "/path/to/bootstrap.zip"` to use a local build). Tear down with `terraform destroy`.
+The module downloads the matching `cogzilla-lambda-v0.15.0-aarch64-unknown-linux-gnu.zip` automatically (or pass `zip_path = "/path/to/bootstrap.zip"` to use a local build). Tear down with `terraform destroy`.
 
 When `enable_cloudfront = true`, the distribution attaches:
 - A `viewer-request` CloudFront Function ([cloudfront_forwarded_headers.js](terraform/cloudfront_forwarded_headers.js)) and origin request policy that copy the viewer `Host` into `X-Forwarded-Host` and forward `X-Forwarded-Host` + `X-Forwarded-Proto` to Lambda without overriding the origin `Host` header, so TileJSON and OGC links point back to CloudFront (or any custom CNAME alias) instead of the raw Lambda Function URL.
