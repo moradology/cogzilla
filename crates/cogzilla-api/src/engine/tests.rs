@@ -142,30 +142,29 @@ fn tile_engine_clear_caches_clears_all_caches_including_zarr_and_resets_accounti
 }
 
 #[test]
-fn tile_engine_routes_http_zarr_bridge_to_tiler_zarr_caches() {
-    let store_a = Arc::new(CogStore::new(1024 * 1024));
-    let engine_a = TileEngine::with_store(Arc::clone(&store_a));
-    let store_b = Arc::new(CogStore::new(1024 * 1024));
-    let engine_b = TileEngine::with_store(Arc::clone(&store_b));
+fn two_tile_engines_sharing_one_store_keep_independent_zarr_caches() {
+    let shared_store = Arc::new(CogStore::new(1024 * 1024));
+    let engine_a = TileEngine::with_store(Arc::clone(&shared_store));
+    let engine_b = TileEngine::with_store(Arc::clone(&shared_store));
 
-    let resolved_a = crate::http::zarr::zarr_caches_for_store(&store_a);
-    let resolved_b = crate::http::zarr::zarr_caches_for_store(&store_b);
-    assert!(
-        Arc::ptr_eq(&resolved_a, &engine_a.tiler.zarr_caches),
-        "HTTP Zarr bridge must share engine.tiler.zarr_caches instead of allocating a duplicate"
-    );
-    assert!(Arc::ptr_eq(&resolved_b, &engine_b.tiler.zarr_caches));
-    assert!(!Arc::ptr_eq(&resolved_a, &resolved_b));
+    // Each engine owns its own ZarrCaches instance; creating or dropping one engine
+    // must not clobber or clear the other's caches even when they share a CogStore.
+    assert!(!Arc::ptr_eq(
+        &engine_a.tiler.zarr_caches,
+        &engine_b.tiler.zarr_caches
+    ));
 
-    // Keep the old Arc<ZarrCaches> alive across drop(engine_a) so the allocator cannot reuse
-    // its address when zarr_caches_for_store falls back to a fresh unshared ZarrCaches.
-    let old_caches = Arc::clone(&engine_a.tiler.zarr_caches);
-    drop(resolved_a);
+    let caches_b = Arc::clone(&engine_b.tiler.zarr_caches);
     drop(engine_a);
+    assert!(Arc::ptr_eq(&engine_b.tiler.zarr_caches, &caches_b));
 
-    // After dropping TileEngine, the weak registry entry is cleaned up.
-    let after_drop = crate::http::zarr::zarr_caches_for_store(&store_a);
-    assert!(!Arc::ptr_eq(&after_drop, &old_caches));
+    let engine_c = TileEngine::with_store(Arc::clone(&shared_store));
+    assert!(!Arc::ptr_eq(
+        &engine_b.tiler.zarr_caches,
+        &engine_c.tiler.zarr_caches
+    ));
+    drop(engine_c);
+    assert!(Arc::ptr_eq(&engine_b.tiler.zarr_caches, &caches_b));
 }
 
 #[tokio::test]

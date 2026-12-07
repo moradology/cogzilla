@@ -917,19 +917,23 @@ pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
         v.get("histogram")
             .and_then(|h| h.as_array())
             .and_then(|arr| {
-                let counts: Vec<u64> = arr
-                    .first()?
-                    .as_array()?
-                    .iter()
-                    .map(|x| x.as_u64().unwrap_or(0))
-                    .collect();
+                let raw_counts = arr.first()?.as_array()?;
                 let edges: Vec<f64> = arr
                     .get(1)?
                     .as_array()?
                     .iter()
                     .filter_map(|x| x.as_f64())
                     .collect();
-                Some(BandHistogram::NumericInt(counts, edges))
+                if raw_counts.iter().all(|x| x.is_u64()) {
+                    let counts: Vec<u64> = raw_counts.iter().filter_map(|x| x.as_u64()).collect();
+                    Some(BandHistogram::NumericInt(counts, edges))
+                } else {
+                    let counts: Vec<f64> = raw_counts
+                        .iter()
+                        .map(|x| x.as_f64().unwrap_or(0.0))
+                        .collect();
+                    Some(BandHistogram::NumericFloat(counts, edges))
+                }
             })
             .unwrap_or_else(|| BandHistogram::NumericInt(Vec::new(), Vec::new()))
     };

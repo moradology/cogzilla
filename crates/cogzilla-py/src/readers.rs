@@ -11,7 +11,7 @@ use cogzilla_tiler::{
     GeoparquetCatalog, GeoparquetOptions, MaybeSend, MosaicJsonCatalog, MosaicQuery, MosaicReader,
     OrthoOptions, OutputFormat, PointOpts, PointResult, RasterBuffer, ReadOpts, RenderOptions,
     RenderPlan, ResampleMode, SceneCatalog, Selection, StacItem, StacReader, StatsOptions,
-    TilerContext, TilerError, TilerOutputFormat, ZarrOpenOpts, ZarrReader,
+    TilerContext, TilerError, TilerOutputFormat, WorkingMemoryBudget, ZarrOpenOpts, ZarrReader,
     is_geoparquet_catalog_uri, load_catalog_json_str, lookup_tms, stac_item_from_json,
     wgs84_bbox_to_3857,
 };
@@ -289,6 +289,14 @@ macro_rules! dispatch_any_reader {
 impl DatasetReader for AnyReader {
     fn info(&self) -> DatasetInfo {
         dispatch_any_reader!(self, r => r.info())
+    }
+
+    fn try_info(&self) -> Result<DatasetInfo, TilerError> {
+        dispatch_any_reader!(self, r => r.try_info())
+    }
+
+    fn working_mem(&self) -> Option<&Arc<WorkingMemoryBudget>> {
+        dispatch_any_reader!(self, r => r.working_mem())
     }
 
     fn read(

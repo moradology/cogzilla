@@ -523,12 +523,6 @@ pub struct TileEngine {
     disable_html_ui: bool,
 }
 
-impl Drop for TileEngine {
-    fn drop(&mut self) {
-        crate::http::zarr::unregister_engine_zarr_caches(&self.store, &self.tiler.zarr_caches);
-    }
-}
-
 impl std::fmt::Debug for TileEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let startup_mosaics = self.catalogs.iter().filter(|e| e.is_startup).count();
@@ -570,7 +564,6 @@ impl TileEngine {
         let auto_rescale_cache = Arc::clone(&tiler.auto_rescale_cache);
         let stats = Arc::clone(&tiler.stats);
         let mosaicjson_cache = Arc::new(BoundedDocCache::new(DEFAULT_MOSAICJSON_CACHE_BYTES));
-        crate::http::zarr::register_engine_zarr_caches(&store, &tiler.zarr_caches);
 
         Self {
             tiler,

@@ -78,7 +78,12 @@ pub(super) async fn handle_tile(
             return error_to_http_response(&e);
         }
     };
-    let zarr_val = zarr::zarr_validators_hash(&engine.store, &plan.zarr_urls).await;
+    let zarr_val = zarr::zarr_validators_hash(
+        &engine.store,
+        &engine.tiler.zarr_caches,
+        &plan.zarr_urls,
+    )
+    .await;
     // Bypass Tier-0 encoded-tile retention whenever any selected STAC asset is a local
     // filesystem Zarr store so in-place chunk-only writes take effect immediately.
     let cache_ready = !zarr_val

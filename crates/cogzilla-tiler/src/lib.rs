@@ -295,8 +295,8 @@ pub use cogzilla_proj::{Crs, CrsModel, LonSpan, ProjError, TileCoord, WEB_MERCAT
 pub use cogzilla_raster::{
     hash,
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodeMask, DecodedTile, OpennessKind,
-    PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
-    datetime,
+    PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, WorkingMemoryBudget,
+    bboxes_intersect, datetime,
 };
 pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, geotiff};
 pub use cogzilla_tms::{
