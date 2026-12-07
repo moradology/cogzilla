@@ -40,6 +40,7 @@ Owns the `#![forbid(unsafe_code)]` TIFF/BigTIFF/COG container layer: header and 
 
 ## Related invariants
 
+- [TIFF/BigTIFF parser hostile-input bounds and multi-page IFD classification](../invariants/tiff-parser-hostile-ifd-and-multipage.md)
 - [Nodata and validity mask precision across raster, kernel, and GeoTIFF](../invariants/raster-nodata-mask-precision.md)
 - [Crate dependency boundaries and ratchets](../invariants/crate-boundaries.md)
 
