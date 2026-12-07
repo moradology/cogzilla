@@ -14,9 +14,19 @@ use cogzilla_zonal::{
     COV_EPS, HistDtype, PixelAreaModel, PolygonMask, PreparedZonalGeom, ProjectedMaskWindow,
     StatsOptions, WeightedStatsParams, ZonalError, ZonalGeomKind, compute_f32_band_stats,
     compute_typed_weighted_band_stats, compute_typed_weighted_f64_band_stats, geom_kind_for_mask,
-    insert_empty_geom_fields, polygon_union_area_px, project_mask_to_ifd, rasterize_exact_coverage,
+    insert_empty_geom_fields, polygon_union_area_px, project_mask_to_grid, rasterize_exact_coverage,
     rasterize_lines_and_points_into, rasterize_line_geodesic_lengths_m_with,
 };
+
+/// Borrow an IFD's georeferencing as the IO-free grid view `cogzilla-zonal` projects onto.
+pub(crate) fn grid_desc(ifd: &IfdMeta) -> cogzilla_zonal::GridDesc<'_> {
+    cogzilla_zonal::GridDesc {
+        width: ifd.width,
+        height: ifd.height,
+        pixel_to_crs: ifd.pixel_to_crs,
+        gcp_poly: ifd.gcp_poly.as_deref(),
+    }
+}
 
 use crate::block_store::CogBlockStore;
 use crate::cog::{EngineStats, TilerContext};
@@ -602,7 +612,7 @@ pub(crate) fn admit_exact_window(
     let total_verts = pm.vertex_count();
 
     let mut ifd_idx = 0usize;
-    let mut proj = project_mask_to_ifd(pm, crs, &ifds[0], is_geo, densify_lonlat, total_verts)?;
+    let mut proj = project_mask_to_grid(pm, crs, &grid_desc(&ifds[0]), is_geo, densify_lonlat, total_verts)?;
     if proj.is_empty() {
         return Ok(ExactWindowAdmission::Empty);
     }
@@ -611,7 +621,7 @@ pub(crate) fn admit_exact_window(
             if !validate(i) {
                 break;
             }
-            proj = project_mask_to_ifd(pm, crs, ov, is_geo, densify_lonlat, total_verts)?;
+            proj = project_mask_to_grid(pm, crs, &grid_desc(ov), is_geo, densify_lonlat, total_verts)?;
             ifd_idx = i;
             if proj.max_dim() <= max_size as usize {
                 break;

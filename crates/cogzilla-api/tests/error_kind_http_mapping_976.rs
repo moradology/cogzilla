@@ -633,14 +633,6 @@ fn error_kind_alignment_matrix_across_crates() {
     assert_eq!(TilerError::NotFound("missing".into()).kind(), ErrorKind::NotFound);
     assert_eq!(ZarrError::NotFound { key: "missing".into() }.kind(), ErrorKind::NotFound);
     assert_eq!(CatalogError::NotFound("missing".into()).kind(), ErrorKind::NotFound);
-    assert_eq!(
-        ZonalError::Io(IoError::Fs(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "missing"
-        )))
-        .kind(),
-        ErrorKind::NotFound
-    );
     assert_eq!(TmsError::UnknownTileMatrixSet("UnknownGrid".into()).kind(), ErrorKind::NotFound);
 
     // 4. OutOfBounds alignment across crates.
@@ -678,7 +670,6 @@ fn error_kind_alignment_matrix_across_crates() {
     );
     assert_eq!(ZarrError::Forbidden("blocked".into()).kind(), ErrorKind::Forbidden);
     assert_eq!(CatalogError::Io(IoError::Forbidden("blocked".into())).kind(), ErrorKind::Forbidden);
-    assert_eq!(ZonalError::Io(IoError::Forbidden("blocked".into())).kind(), ErrorKind::Forbidden);
     #[cfg(feature = "pgstac")]
     assert_eq!(cogzilla_pgstac::PgStacError::ReadOnly.kind(), ErrorKind::Forbidden);
 
@@ -799,7 +790,6 @@ fn error_kind_alignment_matrix_across_crates() {
         .kind(),
         ErrorKind::Timeout
     );
-    assert_eq!(ZonalError::Io(IoError::UpstreamTimeout("5s".into())).kind(), ErrorKind::Timeout);
 
     // 10. Corrupt alignment across crates.
     assert_eq!(IoError::Tiff(TiffError::InvalidHeader).kind(), ErrorKind::Corrupt);

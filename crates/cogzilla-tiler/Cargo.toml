@@ -12,12 +12,12 @@ categories = ["science::geo", "multimedia::images", "asynchronous"]
 
 [package.metadata.docs.rs]
 no-default-features = true
-features = ["native-io", "full-codecs", "zarr", "pmtiles", "stac", "mosaic", "gpu"]
+features = ["native-io", "full-codecs", "zarr", "pmtiles", "stac", "mosaic", "zones", "gpu"]
 targets = ["x86_64-unknown-linux-gnu"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["native", "zarr", "pmtiles", "stac", "mosaic"]
+default = ["native", "zarr", "pmtiles", "stac", "mosaic", "zones"]
 native = ["native-io", "c-codecs", "mozjpeg", "full-codecs"]
 full-codecs = [
     "cogzilla-codec/all-pure",
@@ -32,7 +32,6 @@ full-codecs = [
 native-io = [
     "cogzilla-io/native-io",
     "cogzilla-catalog?/native-io",
-    "cogzilla-zonal/native-io",
     "dep:tokio",
     "dep:dashmap",
     "dep:ahash",
@@ -47,12 +46,13 @@ c-codecs = [
 ]
 mozjpeg = ["cogzilla-kernel/mozjpeg"]
 gpu = ["dep:cogzilla-gpu", "dep:tokio", "dep:tracing", "dep:ahash"]
-parquet = ["dep:cogzilla-parquet", "cogzilla-zonal/parquet", "cogzilla-proj/projjson"]
+parquet = ["dep:cogzilla-parquet"]
+zones = ["dep:cogzilla-catalog", "parquet", "cogzilla-proj/projjson"]
 zarr = ["dep:cogzilla-zarr", "parquet"]
 pmtiles = ["dep:cogzilla-pmtiles"]
 stac = []
-mosaic = ["stac", "dep:cogzilla-catalog", "parquet"]
-server-compat = ["native-io", "zarr", "pmtiles", "stac", "mosaic"]
+mosaic = ["stac", "zones"]
+server-compat = ["native-io", "zarr", "pmtiles", "stac", "mosaic", "zones"]
 test-util = ["cogzilla-io/test-util", "cogzilla-tiff/test-util"]
 
 [dependencies]

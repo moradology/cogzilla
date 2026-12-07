@@ -56,9 +56,9 @@ allowlist = [
     "cogzilla-gpu",
     "cogzilla-io",
     "cogzilla-zarr",
+    "cogzilla-zonal",
     # Layer 5
     "cogzilla-catalog",
-    "cogzilla-zonal",
     # Layer 6
     "cogzilla-pgstac",
     "cogzilla-tiler",

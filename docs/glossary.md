@@ -42,7 +42,7 @@ Always qualify what kind of window is meant when ambiguity is possible:
 
 - **`CogSource`** (`cogzilla-io`): low-level byte-range backend for a single opened object (local `mmap` file or remote HTTP/S3/GCS/Azure resource).
 - **`BandSource`** (`cogzilla-kernel`): zero-copy view over decoded band blocks, nodata rules, and scale/offset metadata consumed by resampling and rendering kernels.
-- **`ZoneSource`** (`cogzilla-zonal`): streaming vector feature reader (`FgbZoneSource`, `GeoparquetZoneSource`) yielding `ZoneFeature` geometries for zonal statistics and label burning.
+- **`ZoneSource`** (`cogzilla-catalog`): streaming vector feature reader (`FgbZoneSource`, `GeoparquetZoneSource`) yielding `ZoneFeature` geometries for zonal statistics and label burning.
 
 ### Bounds / BBox
 

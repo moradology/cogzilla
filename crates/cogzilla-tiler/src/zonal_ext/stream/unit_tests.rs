@@ -1,8 +1,9 @@
 use super::*;
+use crate::zonal_ext::dataset::{compute_dataset_polygon_stats, estimate_dataset_zonal_working_bytes};
 use std::collections::BTreeMap;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
-use cogzilla_zonal::zones::{ZoneGeometry, ZoneValue};
+use cogzilla_catalog::zones::{ZoneGeometry, ZoneValue};
 
 use crate::cog::TilerContext;
 use crate::cog_reader::CogReader;

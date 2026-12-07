@@ -1,23 +1,9 @@
 #![forbid(unsafe_code)]
-//! Shared zone data types ([`DefaultZoneStore`], [`ZoneValue`], [`ZoneGeometry`],
-//! [`ZoneFeature`], [`ZoneReadMetrics`]) shared by FlatGeobuf (`zones`) and GeoParquet
-//! (`zones_parquet`) readers.
+//! Pure zone data types ([`ZoneValue`], [`ZoneGeometry`], [`ZoneFeature`], [`ZoneReadMetrics`])
+//! produced by the FlatGeobuf and GeoParquet zone readers in `cogzilla-catalog` and consumed by
+//! burn/polygon rasterization.
 
 use std::collections::BTreeMap;
-
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use cogzilla_io::CogSource;
-
-/// Default [`cogzilla_io::ByteStore`] for `ZoneSource`, `FgbZoneSource`, and
-/// `GeoparquetZoneSource`: [`CogSource`] on `native-io` and
-/// [`cogzilla_io::MemoryByteStore`] otherwise.
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-pub type DefaultZoneStore = CogSource;
-/// Default [`cogzilla_io::ByteStore`] for `ZoneSource`, `FgbZoneSource`, and
-/// `GeoparquetZoneSource`: `CogSource` on `native-io` and
-/// [`cogzilla_io::MemoryByteStore`] otherwise.
-#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-pub type DefaultZoneStore = cogzilla_io::MemoryByteStore;
 
 /// Typed scalar property value decoded from a FlatGeobuf/GeoParquet `Feature`.
 #[derive(Debug, Clone, PartialEq)]

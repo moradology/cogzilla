@@ -1,5 +1,5 @@
 //! Exact analytical (`exactextract`-style) scanline zonal statistics, band statistics,
-//! histogram builders, streaming vector zone sources, and `GeoBox` vector label burning.
+//! histogram builders, and `GeoBox` vector label burning.
 //!
 //! # Capabilities
 //!
@@ -16,9 +16,8 @@
 //!   evaluation grids.
 //! - **Histograms** ([`BandHistogram`], [`Binner`], [`AscendingBins`]): deterministic linear and
 //!   custom-edge histogram binning for both unweighted and coverage-weighted samples.
-//! - **Streaming zone sources** ([`zones`], [`ZoneSource`], [`ZoneFeature`], [`ZoneGeometry`],
-//!   [`FgbZoneSource`], and `GeoparquetZoneSource` when the `parquet` feature is enabled):
-//!   bounded-memory spatial-index readers for FlatGeobuf and GeoParquet vector layers.
+//! - **Zone value types** ([`ZoneFeature`], [`ZoneGeometry`], [`ZoneValue`]): the pure feature
+//!   types the streaming FlatGeobuf/GeoParquet readers in `cogzilla-catalog` produce.
 //! - **Vector-to-raster label burning** ([`burn_zones_to_grid`], [`burn_zone_iter_to_grid`],
 //!   [`BurnMode`], [`BurnedLabels`]): burns [`ZoneFeature`] geometries onto any target
 //!   `(CrsModel, Affine2D, width, height)` raster grid as constant masks, class IDs, instance IDs,
@@ -31,8 +30,8 @@
 //! | Compute unweighted or coverage-weighted band statistics & quantiles | [`BandStats`], [`BandStatsAcc`], [`StatsOptions`], [`compute_f32_band_stats`], [`compute_f64_band_stats`], [`compute_weighted_step_band_stats`], [`quantile_linear_type7`] |
 //! | Compute exact sub-pixel polygon zonal statistics | [`PolygonMask`], [`WeightedStatsParams`], [`compute_weighted_band_stats_with_params`], [`compute_exact_grid_polygon_stats`], [`compute_exact_grid_polygon_stats_in_crs`], [`StreamingZonalAcc`] |
 //! | Build linear or custom-edge histograms | [`BandHistogram`], [`Binner`], [`AscendingBins`], [`bin_edges`], [`unsorted_counts`], [`unsorted_weighted_counts`] |
-//! | Rasterize exact polygon coverage, line lengths, & cell areas | [`PixelAreaModel`], [`project_mask_to_ifd`], [`rasterize_exact_coverage`], [`rasterize_line_geodesic_lengths_m`], [`wgs84_geographic_cell_area_m2`] |
-//! | Stream vector zone geometries from FlatGeobuf or GeoParquet | [`ZoneSource`], [`ZoneFeature`], [`ZoneGeometry`], [`FgbZoneSource`], [`zones`], `GeoparquetZoneSource` *(requires `parquet`)* |
+//! | Rasterize exact polygon coverage, line lengths, & cell areas | [`PixelAreaModel`], [`project_mask_to_grid`], [`rasterize_exact_coverage`], [`rasterize_line_geodesic_lengths_m`], [`wgs84_geographic_cell_area_m2`] |
+//! | Represent decoded vector zone features (readers live in `cogzilla-catalog::zones`) | [`ZoneFeature`], [`ZoneGeometry`], [`ZoneValue`] |
 //! | Burn vector zone geometries onto a target raster grid | [`burn_zones_to_grid`], [`burn_zone_iter_to_grid`], [`BurnMode`], [`BurnMerge`], [`BurnedLabels`] |
 //! | Parse coordinate CRS specs and classify zonal errors | [`parse_coord_crs_with_epsg`], [`ZonalError`], [`ErrorKind`] |
 //!
@@ -105,9 +104,6 @@ pub mod polygon;
 mod polygon_area;
 pub mod reducers;
 pub mod zone_types;
-pub mod zones;
-#[cfg(feature = "parquet")]
-pub mod zones_parquet;
 
 pub use self::band_stats::{
     BandHistogram, BandStats, BandStatsAcc, BandStatsFinalize, StatCount, StatScalar, StatsOptions,
@@ -121,10 +117,10 @@ pub use self::burn::{
 };
 pub use self::coverage::{
     COV_EPS, PIXEL_SET_EPS, PixelAreaModel, ProjectedMaskWindow, RingToPixelOpts, SegmentBoundary,
-    ZonalGeomKind,
+    ZonalGeomKind, GridDesc,
     densify_ring_lonlat_to_pixel, densify_ring_lonlat_with, geo_point_lon_shift,
     geo_ring_lon_shifts, geom_kind_for_mask, insert_empty_geom_fields, lonlat_to_dataset_crs,
-    polygon_total_area_px, polygon_union_area_px, lon_period_px, PlanarParts, project_mask_to_ifd,
+    polygon_total_area_px, polygon_union_area_px, lon_period_px, PlanarParts, project_mask_to_grid,
     rasterize_exact_coverage, rasterize_lines_and_points_into,
     rasterize_line_geodesic_lengths_m, rasterize_line_geodesic_lengths_m_with, ring_area_px,
     finite_points_bounds, ring_lon_shifts, ring_signed_area, snap_near_int, visit_densified_lonlat,
@@ -149,12 +145,4 @@ pub use self::reducers::{
     compute_weighted_band_stats_with_params, compute_weighted_f64_band_stats_with_params,
     sort_f32_radix, weighted_valid_percent_and_masked,
 };
-pub use self::zones::{
-    ColumnType, DefaultZoneStore, FgbFeatureStream, FgbZoneSource, GeometryType, SpatialFilter,
-    ZoneColumn, ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneGeometry, ZoneHeader,
-    ZoneReadMetrics, ZoneSource, ZoneValue,
-};
-#[cfg(feature = "parquet")]
-pub use self::zones_parquet::{
-    GeoparquetFeatureStream, GeoparquetZoneSource, wkb_to_zone_geometry,
-};
+pub use self::zone_types::{ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};

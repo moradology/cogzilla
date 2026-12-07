@@ -37,7 +37,7 @@
 //! | Stream and composite a scene mosaic | `mosaic`, `MosaicReader`, `MosaicDiffReader`, `MosaicQuery` *(requires `mosaic`)*, [`Selection`] |
 //! | Compute band statistics (CPU/GPU) & histograms | [`band_stats`], [`band_stats::compute_f32_band_stats_with_context`], [`compute_f32_band_stats`] |
 //! | Compute COG & polygon-masked statistics | [`statistics`], [`statistics::compute_statistics_with_options`], [`statistics::compute_statistics_with_options_and_ortho`] |
-//! | Compute dataset & polygon zonal statistics | [`zonal_ext`], [`compute_dataset_zone_stats`], [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`] |
+//! | Compute dataset & polygon zonal statistics | [`zonal_ext`], `compute_dataset_zone_stats` *(requires `zones`)*, [`compute_dataset_polygon_stats`], [`burn_zones_to_geobox`] |
 //! | Burn polygons, lines & points onto a pixel grid with sub-cell coverage | [`zonal_grid`], [`zonal_grid::GridShape`], [`zonal_grid::shape_cover_counts`] |
 //! | Configure stores, caches, and runtime context | [`TilerContext`], `CogStore` *(requires `native-io`)*, [`ByteStore`], [`GpuBackend`] |
 //! | Open and render raster/terrain PMTiles archives | `pmtiles` *(requires `pmtiles`)* |
@@ -307,12 +307,14 @@ pub use cogzilla_zarr::{
     ZarrErrorKind, ZarrGeo, ZarrHierarchy, ZarrNode, ZarrStore, parse_sel_params,
     read_coord_1d_values, resolve_sel_indices_values,
 };
-#[cfg(feature = "parquet")]
-pub use cogzilla_zonal::wkb_to_zone_geometry;
+#[cfg(feature = "zones")]
+pub use cogzilla_catalog::zones;
+#[cfg(feature = "zones")]
+pub use cogzilla_catalog::zones_parquet::wkb_to_zone_geometry;
 pub use cogzilla_zonal::{
     BurnMerge, BurnMode, BurnedLabels, MAX_POLYGON_VERTICES, PolygonMask, StatsOptions, ZonalError,
     burn_zones_to_grid, compute_f32_band_stats, extract_geojson_crs, quantile_linear_type7_f32,
-    zone_value_to_json, zones,
+    zone_value_to_json,
 };
 
 pub use crate::algorithms::{
@@ -392,10 +394,12 @@ pub use crate::zarr::{
 };
 #[cfg(feature = "mosaic")]
 pub use crate::zonal_ext::{MosaicFoldStatsParams, compute_native_exact_mosaic_fold_stats};
+pub use crate::zonal_ext::{MultiCogExprStatsParams, compute_native_exact_multi_cog_expr_stats};
 pub use crate::zonal_ext::{
-    MultiCogExprStatsParams, ZoneStatsRecord, ZoneStreamOptions, burn_zones_to_geobox,
-    compute_dataset_polygon_stats, compute_dataset_polygon_stats_with_mode,
-    compute_dataset_zone_stats, compute_dataset_zone_stats_with_mode,
-    compute_native_exact_multi_cog_expr_stats, open_zone_stream,
-    parse_crs_identifier,
+    burn_zones_to_geobox, compute_dataset_polygon_stats, compute_dataset_polygon_stats_with_mode,
+};
+#[cfg(feature = "zones")]
+pub use crate::zonal_ext::{
+    ZoneStatsRecord, ZoneStreamOptions, compute_dataset_zone_stats,
+    compute_dataset_zone_stats_with_mode, open_zone_stream, parse_crs_identifier,
 };

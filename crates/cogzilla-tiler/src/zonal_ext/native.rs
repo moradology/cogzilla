@@ -12,9 +12,9 @@ use cogzilla_proj::CrsModel;
 use cogzilla_rt::WorkingMemorySite;
 use cogzilla_tiff::PlanarConfig;
 use cogzilla_tms::GeoBox;
-use cogzilla_zonal::zones::ZoneFeature;
+use cogzilla_zonal::{BurnMode, BurnedLabels, ZoneFeature};
 use cogzilla_zonal::{
-    BurnMode, BurnedLabels, HistDtype, PolygonMask, StatsOptions, geom_kind_for_mask,
+    HistDtype, PolygonMask, StatsOptions, geom_kind_for_mask,
 };
 use futures_util::future::try_join_all;
 

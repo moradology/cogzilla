@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::ops::Range;
 
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::Affine2D;
+use cogzilla_raster::{Affine2D, GcpPoly};
 
 use crate::ZonalError;
 use crate::polygon::PolygonMask;
@@ -417,13 +417,13 @@ pub fn ring_lon_shifts(ring: &[(f64, f64)], x_span: (f64, f64)) -> Vec<f64> {
 /// COG IFD's native longitude span.
 pub fn geo_ring_lon_shifts(
     ring: &[(f64, f64)],
-    ifd: &cogzilla_tiff::IfdMeta,
+    grid: &GridDesc<'_>,
     is_geo_dataset: bool,
 ) -> Vec<f64> {
     if !is_geo_dataset {
         return vec![0.0];
     }
-    ring_lon_shifts(ring, affine_lon_span(&ifd.pixel_to_crs, ifd.width as usize, ifd.height as usize))
+    ring_lon_shifts(ring, affine_lon_span(&grid.pixel_to_crs, grid.width as usize, grid.height as usize))
 }
 
 /// Shift a single point's longitude by `±360°` if needed to land inside `[x_lo, x_hi]`.
@@ -447,11 +447,11 @@ pub(crate) fn point_lon_shift(lon: f64, x_span: (f64, f64)) -> f64 {
 
 /// Shift a single point's longitude by `±360°` if needed to land inside a geographic raster's
 /// native `[x_lo, x_hi]` span.
-pub fn geo_point_lon_shift(lon: f64, ifd: &cogzilla_tiff::IfdMeta, is_geo_dataset: bool) -> f64 {
+pub fn geo_point_lon_shift(lon: f64, grid: &GridDesc<'_>, is_geo_dataset: bool) -> f64 {
     if !is_geo_dataset {
         return lon;
     }
-    point_lon_shift(lon, affine_lon_span(&ifd.pixel_to_crs, ifd.width as usize, ifd.height as usize))
+    point_lon_shift(lon, affine_lon_span(&grid.pixel_to_crs, grid.width as usize, grid.height as usize))
 }
 
 /// Transform a WGS84 `(lon, lat)` degree coordinate into the dataset CRS while preserving
@@ -542,7 +542,7 @@ pub fn densify_ring_lonlat_with(
 pub struct RingToPixelOpts<'a> {
     pub crs: &'a CrsModel,
     pub crs_to_pixel: &'a Affine2D,
-    pub gcp_poly: Option<&'a cogzilla_tiff::GcpPoly>,
+    pub gcp_poly: Option<&'a GcpPoly>,
     pub is_geo_dataset: bool,
     pub densify_lonlat: bool,
     pub lon_shift_deg: f64,
@@ -1373,12 +1373,22 @@ pub fn insert_empty_geom_fields(
     }
 }
 
+/// Minimal georeferencing view of a raster grid (one COG IFD, overview, or other pixel grid): size,
+/// affine transform, and optional polynomial GCP warp.
+#[derive(Debug, Clone, Copy)]
+pub struct GridDesc<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub pixel_to_crs: Affine2D,
+    pub gcp_poly: Option<&'a GcpPoly>,
+}
+
 /// Shared CRS-to-pixel projector unifying COG IFD masks, bbox all-touched masks, and zone burning.
 #[derive(Clone, Copy)]
 pub(crate) struct GridProjector<'a> {
     pub(crate) target_crs: &'a CrsModel,
     crs_to_pixel: Affine2D,
-    gcp_poly: Option<&'a cogzilla_tiff::GcpPoly>,
+    gcp_poly: Option<&'a GcpPoly>,
     pub(crate) is_geo: bool,
     is_wgs84_geo: bool,
     densify_lonlat: bool,
@@ -1396,29 +1406,38 @@ fn affine_lon_span(affine: &Affine2D, width: usize, height: usize) -> (f64, f64)
 }
 
 impl<'a> GridProjector<'a> {
-    pub(crate) fn from_ifd(
-        ifd: &'a cogzilla_tiff::IfdMeta,
+    pub(crate) fn from_grid(
+        grid: &'a GridDesc<'a>,
         crs: &'a CrsModel,
         is_geo: bool,
         densify_lonlat: bool,
     ) -> Result<Self, ZonalError> {
-        let crs_to_pixel = ifd
+        let crs_to_pixel = grid
             .pixel_to_crs
             .invert()
             .ok_or(ZonalError::SingularTransform)?;
-        let lon_span = is_geo.then(|| affine_lon_span(&ifd.pixel_to_crs, ifd.width as usize, ifd.height as usize));
+        let lon_span = is_geo.then(|| affine_lon_span(&grid.pixel_to_crs, grid.width as usize, grid.height as usize));
         Ok(Self {
             target_crs: crs,
             crs_to_pixel,
-            gcp_poly: ifd.gcp_poly.as_deref(),
+            gcp_poly: grid.gcp_poly,
             is_geo,
             is_wgs84_geo: crs.is_wgs84_degrees(),
-            densify_lonlat: densify_lonlat || ifd.gcp_poly.is_some(),
+            densify_lonlat: densify_lonlat || grid.gcp_poly.is_some(),
             lon_span,
             lon_span_eps: 0.0,
-            width: ifd.width as usize,
-            height: ifd.height as usize,
+            width: grid.width as usize,
+            height: grid.height as usize,
         })
+    }
+
+    /// Map source CRS `(x, y)` to pixel `(col, row)`, using the GCP polynomial when present.
+    #[inline]
+    fn crs_to_pixel_pt(&self, x: f64, y: f64) -> (f64, f64) {
+        match self.gcp_poly {
+            Some(poly) => poly.crs_to_pixel(x, y),
+            None => self.crs_to_pixel.forward(x, y),
+        }
     }
 
     pub(crate) fn from_bbox(
@@ -1766,7 +1785,7 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
     }
 }
 
-/// Pixel-space bounding-box accumulator shared by mask projection (`project_mask_to_ifd`)
+/// Pixel-space bounding-box accumulator shared by mask projection (`project_mask_to_grid`)
 /// and vector label burning (`burn_zones_to_grid`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PixelBoundsAcc {
@@ -1877,24 +1896,24 @@ pub(crate) fn collect_shifted_polygon_rings(
     }
 }
 
-/// Project a [`PolygonMask`] onto `ifd`'s pixel grid, densifying geodesic edges when needed and
+/// Project a [`PolygonMask`] onto `grid`'s pixel grid, densifying geodesic edges when needed and
 /// returning the clamped `[c0, c1) × [r0, r1)` pixel window.
-pub fn project_mask_to_ifd(
+pub fn project_mask_to_grid(
     pm: &PolygonMask,
     crs: &CrsModel,
-    ifd: &cogzilla_tiff::IfdMeta,
+    grid: &GridDesc<'_>,
     is_geo: bool,
     densify_lonlat: bool,
     total_verts: usize,
 ) -> Result<ProjectedMaskWindow, ZonalError> {
-    let proj = GridProjector::from_ifd(ifd, crs, is_geo, densify_lonlat)?;
+    let proj = GridProjector::from_grid(grid, crs, is_geo, densify_lonlat)?;
     let mut bounds = PixelBoundsAcc::default();
 
     let mut polys_px = Vec::with_capacity(pm.polygons.len());
     let mut poly_area_px = 0.0_f64;
     let mut planar = PlanarParts::new(
         pm.polygons.len(),
-        if ifd.gcp_poly.is_some() { None } else { lon_period_px(&ifd.pixel_to_crs, is_geo) },
+        if grid.gcp_poly.is_some() { None } else { lon_period_px(&grid.pixel_to_crs, is_geo) },
     );
     let project_poly = |poly: &Vec<Vec<(f64, f64)>>, shift: f64| -> Vec<Vec<(f64, f64)>> {
         poly.iter()
@@ -1932,7 +1951,7 @@ pub fn project_mask_to_ifd(
     for &(lon, lat) in &pm.points {
         let adj_lon = proj.shift_point_lon(lon);
         let (sx, sy) = proj.lonlat_to_target_crs(lon, lat, adj_lon - lon);
-        let (c, r) = ifd.crs_to_pixel_pt(sx, sy);
+        let (c, r) = proj.crs_to_pixel_pt(sx, sy);
         if bounds.include_padded(c, r, 1.0) {
             pts_px.push((c, r));
         }

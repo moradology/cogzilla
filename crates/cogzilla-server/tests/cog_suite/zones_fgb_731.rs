@@ -12,7 +12,7 @@ use common::{
     GeoTiffBuilder, TempDir, get_json, get_ok_json, post_json, send, spawn_range_server,
     Grid4326, test_engine, write_stac_item_json, write_tiled_f32_cog, write_zarr_v3_f32_4326,
 };
-use cogzilla_zonal::zones::{ColumnType, ZoneValue, test_fgb_builder::build_polygon_fgb};
+use cogzilla_catalog::zones::{ColumnType, ZoneValue, test_fgb_builder::build_polygon_fgb};
 use cogzilla_server::http::{handle_request, serve_listener_with_shutdown};
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode};
@@ -180,10 +180,10 @@ async fn fgb_rtree_prunes_10k_zones_matches_post_stats_and_streams_ndjson() {
     assert_eq!(get_json(&engine, &format!("/cog/statistics?url={b4}&zones_url={zones_url}&id_field=nonexistent_col")).await.0, StatusCode::BAD_REQUEST);
 
     // 5c. Native GeoArrow-encoded .parquet -> 501 Not Implemented
-    let (ga_bytes, _) = cogzilla_zonal::zones_parquet::test_parquet_builder::build_geoparquet(
-        &[vec![cogzilla_zonal::zones_parquet::test_parquet_builder::RowSpec { wkb: vec![], bbox: None, props: BTreeMap::new() }]],
+    let (ga_bytes, _) = cogzilla_catalog::zones_parquet::test_parquet_builder::build_geoparquet(
+        &[vec![cogzilla_catalog::zones_parquet::test_parquet_builder::RowSpec { wkb: vec![], bbox: None, props: BTreeMap::new() }]],
         &[],
-        &cogzilla_zonal::zones_parquet::test_parquet_builder::GeoParquetBuildConfig {
+        &cogzilla_catalog::zones_parquet::test_parquet_builder::GeoParquetBuildConfig {
             geom_col: "geometry",
             geo_json: Some(r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"geoarrow.polygon","geometry_types":["Polygon"]}}}"#.to_string()),
             include_bbox_cols: false, codec: cogzilla_parquet::CompressionCodec::Uncompressed,
