@@ -1611,10 +1611,10 @@ export class SharedFetchPool {
       flushBytes: cfg.flushBytes ?? 64 * 1024 * 1024,
       extendOnSameUrl: cfg.extendOnSameUrl ?? true,
       streaming: cfg.streaming ?? true,
-      targetParallelSpans: cfg.targetParallelSpans ?? 5,
+      targetParallelSpans: cfg.targetParallelSpans ?? 4,
       minParallelSpanBytes: cfg.minParallelSpanBytes ?? 256 * 1024,
       balanceSpans: cfg.balanceSpans ?? true,
-      minSplitSpanBytes: cfg.minSplitSpanBytes ?? 2400 * 1024,
+      minSplitSpanBytes: cfg.minSplitSpanBytes ?? 3500 * 1024,
       headerFastPath: cfg.headerFastPath ?? true,
       hedgeMs: cfg.hedgeMs ?? 0,
       bodyStallMs: cfg.bodyStallMs ?? 0,
@@ -1776,7 +1776,7 @@ export class SharedFetchPool {
     if (live.length === 0) return null;
 
     live.sort((a, b) => a.start - b.start);
-    const baseParallel = cfg.targetParallelSpans ?? 5;
+    const baseParallel = cfg.targetParallelSpans ?? 4;
     let targetParallel = baseParallel;
     if (baseParallel > 2) {
       let groupOrigin = null;
@@ -1902,8 +1902,8 @@ export class SharedFetchPool {
     //    split the largest span >= `minSplitSpanBytes` at an internal item boundary near its
     //    midpoint so all available sockets finish in parallel without stragglers.
     if (balanceSpans) {
-      const splitTarget = targetParallel > 0 ? targetParallel : 5;
-      const minSplitBytes = cfg.minSplitSpanBytes ?? 2400 * 1024;
+      const splitTarget = targetParallel > 0 ? targetParallel : 4;
+      const minSplitBytes = cfg.minSplitSpanBytes ?? 3500 * 1024;
       const splitSpanAt = (span) => {
         const spanLen = span.end - span.start + 1;
         const mid = span.start + Math.floor(spanLen / 2) - 1;
@@ -2000,30 +2000,17 @@ export class SharedFetchPool {
       }
     }
 
-    // Warm-socket dispatch ordering:
-    // - When spans are asymmetric (e.g. 1 unsplit ~3.2-4.0 MiB span alongside ~1.6-2.4 MiB
-    //   split spans), put the heaviest span on the warm keep-alive TCP+TLS socket (~180 ms
-    //   head start + ramped CWND) so all sockets finish together while streaming delivers
-    //   its first tile immediately.
-    // - When spans are symmetric, dispatch earliest-arriving (center-viewport) span first.
+    // Strict center-first warm-socket dispatch: earliest-arriving (center-viewport) span
+    // claims the warm keep-alive TCP+TLS socket from the header GET, with largest-span tie-break.
     if (balanceSpans && activeSpans.length > 1) {
-      let minLen = Infinity;
-      let maxLen = 0;
       for (const ws of activeSpans) {
-        const len = ws.end - ws.start + 1;
-        if (len < minLen) minLen = len;
-        if (len > maxLen) maxLen = len;
         let sMin = Infinity;
         for (const it of ws.items) {
           if (it.seq < sMin) sMin = it.seq;
         }
         ws._minSeq = sMin;
       }
-      if (maxLen > minLen * 1.35) {
-        activeSpans.sort((a, b) => ((b.end - b.start) - (a.end - a.start)) || (a._minSeq - b._minSeq));
-      } else {
-        activeSpans.sort((a, b) => (a._minSeq - b._minSeq) || ((b.end - b.start) - (a.end - a.start)));
-      }
+      activeSpans.sort((a, b) => (a._minSeq - b._minSeq) || ((b.end - b.start) - (a.end - a.start)));
     }
 
     return { group, activeSpans, assemblers };

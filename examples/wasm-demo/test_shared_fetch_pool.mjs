@@ -2060,7 +2060,7 @@ test('Wave-packer cold header fast-path dispatches on microtask and orders warm-
     'symmetric spans must dispatch earliest-arriving center span first',
   );
 
-  // 3. Asymmetric spans (>1.35x ratio) dispatch heaviest span first onto warm keep-alive socket
+  // 3. Even when later span is larger, strict center-first (minSeq) keeps center tiles on the warm socket
   dispatchOrder.length = 0;
   await Promise.all([
     pool.fetch('https://s3.example/dem.tif', { headers: { Range: `bytes=${1 * MB}-${2 * MB - 1}` } }),
@@ -2068,7 +2068,7 @@ test('Wave-packer cold header fast-path dispatches on microtask and orders warm-
   ]);
   assert.deepEqual(
     dispatchOrder.map((d) => d.len / MB),
-    [2, 1],
-    'asymmetric spans must dispatch heaviest span first onto warm keep-alive socket',
+    [1, 2],
+    'strict center-first must preserve earliest-arriving center span on warm keep-alive socket',
   );
 });
