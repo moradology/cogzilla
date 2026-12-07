@@ -312,6 +312,9 @@ export class SharedFetchPool {
     this._inFlight = new Map();
     // Active in-flight explicit-range spans per URL for overlapping sub-range joining
     this._inFlightSpans = new Map();
+    // Event-driven free-socket wakeup callbacks for stalled-stream hedging
+    this._slotWaiters = new Set();
+    this._adaptiveSeq = 0;
     // CORS preflight warm-up gate: serializes the first request per `(url, header-set)`
     // until response headers arrive so Chromium caches the OPTIONS preflight instead of
     // firing redundant parallel preflights across a cold tile burst.
@@ -694,7 +697,13 @@ export class SharedFetchPool {
 
     // 2a. Join an active in-flight range span that already covers this sub-range
     //     (0 extra origin GETs, 0 ms coalescer wait, early wakeup via streaming chunks).
-    if (!bypassCache && explicitRange && !init._bypassInFlightSpan) {
+    //     Exact in-flight matches route to step 3 so exact dedup telemetry stays accurate.
+    if (
+      !bypassCache &&
+      explicitRange &&
+      !init._bypassInFlightSpan &&
+      !this._inFlight.has(makeFlightKey(this._getUrlGeneration(url)))
+    ) {
       const coveringSpan = this._findCoveringInFlightSpan(
         url,
         explicitRange,
@@ -1064,6 +1073,7 @@ export class SharedFetchPool {
           releaseGate('failed');
           if (this._inFlight.get(flightKey) === entry) {
             this._inFlight.delete(flightKey);
+            this._notifySlotFreed();
           }
           if (spanRec) {
             const set = this._inFlightSpans.get(url);
@@ -1126,7 +1136,11 @@ export class SharedFetchPool {
           if (isFollower) {
             this._stats.bytesSavedByDedup += record.bytes.byteLength;
           }
-          resolve(this._buildResponse(record));
+          if (typeof init._isStreamingComplete === 'function' && init._isStreamingComplete()) {
+            resolve(new Response(null, { status: record.status }));
+          } else {
+            resolve(this._buildResponse(record));
+          }
         },
         (err) => {
           signal?.removeEventListener('abort', onAbort);
@@ -1276,6 +1290,13 @@ export class SharedFetchPool {
    * Enable or disable W3 cross-worker bounded adaptive byte-range coalescing.
    * Pass `null` / `false` to disable, or `{ initialMs: 3, extendMs: 2, maxDeadlineMs: 10, maxGapBytes: 32768, maxSpanBytes: 4*1024*1024 }`.
    */
+  _notifySlotFreed() {
+    if (this._slotWaiters.size === 0) return;
+    const cbs = Array.from(this._slotWaiters);
+    this._slotWaiters.clear();
+    for (const cb of cbs) cb();
+  }
+
   _fetchWithHedge(url, forwardInit, hedgeMs) {
     const parentSignal = forwardInit.signal;
     if (parentSignal?.aborted) return Promise.reject(makeAbortError());
@@ -1301,6 +1322,7 @@ export class SharedFetchPool {
           clearTimeout(timer);
           timer = null;
         }
+        this._slotWaiters.delete(tryHedge);
         parentSignal?.removeEventListener('abort', onParentAbort);
       };
 
@@ -1345,9 +1367,14 @@ export class SharedFetchPool {
       );
 
       const tryHedge = () => {
-        timer = null;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        this._slotWaiters.delete(tryHedge);
         if (settled || parentSignal?.aborted) return;
         if (this._inFlight.size + (this._activeHedges || 0) >= 6) {
+          this._slotWaiters.add(tryHedge);
           timer = setTimeout(tryHedge, 100);
           return;
         }
@@ -1357,10 +1384,12 @@ export class SharedFetchPool {
         this.baseFetch(url, { ...forwardInit, signal: hedgeAc.signal }).then(
           (resp) => {
             this._activeHedges = Math.max(0, (this._activeHedges || 1) - 1);
+            this._notifySlotFreed();
             win(resp, true);
           },
           (err) => {
             this._activeHedges = Math.max(0, (this._activeHedges || 1) - 1);
+            this._notifySlotFreed();
             fail(err, true);
           },
         );
@@ -1393,6 +1422,7 @@ export class SharedFetchPool {
           clearTimeout(stallTimer);
           stallTimer = null;
         }
+        this._slotWaiters.delete(checkStall);
         parentSignal?.removeEventListener('abort', onParentAbort);
       };
 
@@ -1469,7 +1499,11 @@ export class SharedFetchPool {
       const recheckMs = Math.min(250, bodyStallMs);
 
       const checkStall = () => {
-        stallTimer = null;
+        if (stallTimer !== null) {
+          clearTimeout(stallTimer);
+          stallTimer = null;
+        }
+        this._slotWaiters.delete(checkStall);
         if (settled || parentSignal?.aborted) return;
         // Require a validator (ETag or Last-Modified) so a resumed suffix can never
         // splice bytes from a newer file version into the primary response's prefix.
@@ -1478,6 +1512,7 @@ export class SharedFetchPool {
         // Wait for a free socket (counting both primary flights AND active hedges!)
         // so multiple stalled streams never stampede and saturate the 6-socket pool.
         if (this._inFlight.size + (this._activeHedges || 0) >= 6) {
+          this._slotWaiters.add(checkStall);
           stallTimer = setTimeout(checkStall, recheckMs);
           return;
         }
@@ -1551,6 +1586,7 @@ export class SharedFetchPool {
             // Ignore hedge errors; primary is still running!
           } finally {
             this._activeHedges = Math.max(0, (this._activeHedges || 1) - 1);
+            this._notifySlotFreed();
             try {
               hedgeReader?.releaseLock?.();
             } catch {
@@ -1579,6 +1615,7 @@ export class SharedFetchPool {
       minParallelSpanBytes: cfg.minParallelSpanBytes ?? 256 * 1024,
       balanceSpans: cfg.balanceSpans ?? true,
       minSplitSpanBytes: cfg.minSplitSpanBytes ?? 3500 * 1024,
+      headerFastPath: cfg.headerFastPath ?? true,
       hedgeMs: cfg.hedgeMs ?? 0,
       bodyStallMs: cfg.bodyStallMs ?? 0,
       bodyMinBytesPerSec: cfg.bodyMinBytesPerSec ?? 150 * 1024,
@@ -1621,7 +1658,16 @@ export class SharedFetchPool {
 
     return new Promise((resolve, reject) => {
       const len = range.end - range.start + 1;
-      const item = { start: range.start, end: range.end, len, signal, resolve, reject, aborted: false };
+      const item = {
+        start: range.start,
+        end: range.end,
+        len,
+        seq: ++this._adaptiveSeq,
+        signal,
+        resolve,
+        reject,
+        aborted: false,
+      };
       if (signal) {
         const onAbort = () => {
           item.aborted = true;
@@ -1677,6 +1723,8 @@ export class SharedFetchPool {
       group.totalBytes += len;
 
       const flush = () => {
+        if (group.flushed) return;
+        group.flushed = true;
         if (group.timer != null) {
           clearTimeout(group.timer);
           group.timer = null;
@@ -1694,10 +1742,15 @@ export class SharedFetchPool {
 
       const remaining = Math.max(0, group.hardDeadline - now);
       if (group.items.length === 1) {
-        const delay = Math.min(effInitialMs, remaining);
-        if (delay <= 0) flush();
-        else group.timer = setTimeout(flush, delay);
-      } else if (!alreadyCovered && effExtendMs > 0 && (compatible || cfg.extendOnSameUrl !== false)) {
+        if (cfg.headerFastPath !== false && !inMotion && range.start === 0) {
+          group.microtask = true;
+          queueMicrotask(flush);
+        } else {
+          const delay = Math.min(effInitialMs, remaining);
+          if (delay <= 0) flush();
+          else group.timer = setTimeout(flush, delay);
+        }
+      } else if (!group.microtask && !alreadyCovered && effExtendMs > 0 && (compatible || cfg.extendOnSameUrl !== false)) {
         // Under center-out spiral tile order (MapLibre), consecutive arrivals alternate rows
         // (y, y+1, y-1, y...) before circling back to adjacent columns on row y. Extending on
         // same-URL arrivals (bounded by hardDeadline) prevents premature flush before row
@@ -1711,8 +1764,51 @@ export class SharedFetchPool {
   }
 
   _flushAdaptiveGroup(group, cfg) {
+    // Co-flush any sibling pending groups on the same origin (e.g. multi-band NDVI
+    // B08.tif + B04.tif) and dispatch spans round-robin so all bands share warm sockets.
+    const groups = [group];
+    let groupOrigin = null;
+    try { groupOrigin = new URL(group.url).origin; } catch { /* ignore */ }
+    if (groupOrigin && this._adaptiveGroups && this._adaptiveGroups.size > 0) {
+      for (const [k, other] of Array.from(this._adaptiveGroups.entries())) {
+        if (other === group || other.flushed) continue;
+        try {
+          if (new URL(other.url).origin === groupOrigin) {
+            other.flushed = true;
+            if (other.timer != null) {
+              clearTimeout(other.timer);
+              other.timer = null;
+            }
+            this._adaptiveGroups.delete(k);
+            groups.push(other);
+          }
+        } catch { /* ignore */ }
+      }
+    }
+
+    const plans = [];
+    for (const g of groups) {
+      const plan = this._planAdaptiveGroup(g, cfg, groups.length);
+      if (plan) plans.push(plan);
+    }
+    if (plans.length === 0) return;
+
+    // Sort plans by earliest-arriving item so the center-viewport band dispatches first,
+    // then interleave wire spans round-robin across co-flushed same-origin URLs.
+    plans.sort((a, b) => a.minSeq - b.minSeq);
+    const maxLen = Math.max(...plans.map((p) => p.activeSpans.length));
+    for (let idx = 0; idx < maxLen; idx++) {
+      for (const plan of plans) {
+        if (idx < plan.activeSpans.length) {
+          this._dispatchPlannedSpan(plan.group, plan.activeSpans[idx], plan.assemblers, cfg);
+        }
+      }
+    }
+  }
+
+  _planAdaptiveGroup(group, cfg, siblingOriginCount = 1) {
     const live = group.items.filter((it) => !it.aborted && !it.signal?.aborted);
-    if (live.length === 0) return;
+    if (live.length === 0) return null;
 
     live.sort((a, b) => a.start - b.start);
     const baseParallel = cfg.targetParallelSpans ?? 4;
@@ -1737,8 +1833,9 @@ export class SharedFetchPool {
             } catch { /* ignore */ }
           }
         }
-        if (activeUrls.size > 1) {
-          targetParallel = Math.max(2, Math.min(baseParallel, Math.floor(6 / activeUrls.size)));
+        const totalOriginUrls = Math.max(activeUrls.size, siblingOriginCount);
+        if (totalOriginUrls > 1) {
+          targetParallel = Math.max(2, Math.min(baseParallel, Math.floor(6 / totalOriginUrls)));
         }
       }
     }
@@ -1832,7 +1929,7 @@ export class SharedFetchPool {
       }
       activeSpans.push({ start: spanStart, end: spanEnd, items: uncached });
     }
-    if (activeSpans.length === 0) return;
+    if (activeSpans.length === 0) return null;
 
     // Pass 3 (Wave-Packer Load-Balanced Disjoint Span Splitting):
     // 1. Partition any overlap-unioned span exceeding `maxSpanBytes` into strictly disjoint
@@ -1939,15 +2036,28 @@ export class SharedFetchPool {
       }
     }
 
-    // Dispatch largest wire spans first so the heaviest span claims the warm keep-alive
-    // TCP+TLS socket from the preceding header GET (cutting straggler tail & total time).
+    // Dispatch spans containing the earliest-arriving (center-viewport) tiles first so
+    // center tiles claim the warm keep-alive TCP+TLS socket from the header GET (crushing
+    // TTFT & p50), with largest-span tie-breaking to minimize straggler tail.
+    let groupMinSeq = Infinity;
+    for (const ws of activeSpans) {
+      let sMin = Infinity;
+      for (const it of ws.items) {
+        if (it.seq < sMin) sMin = it.seq;
+      }
+      ws._minSeq = sMin;
+      if (sMin < groupMinSeq) groupMinSeq = sMin;
+    }
     if (balanceSpans && activeSpans.length > 1) {
-      activeSpans.sort((a, b) => (b.end - b.start) - (a.end - a.start));
+      activeSpans.sort((a, b) => (a._minSeq - b._minSeq) || ((b.end - b.start) - (a.end - a.start)));
     }
 
-    const enableStreaming = cfg.streaming !== false;
+    return { group, activeSpans, assemblers, minSeq: groupMinSeq };
+  }
 
-    for (const ws of activeSpans) {
+  _dispatchPlannedSpan(group, ws, assemblers, cfg) {
+    const enableStreaming = cfg.streaming !== false;
+    {
       const spanStart = ws.start;
       const spanEnd = ws.end;
       const pending = [];
@@ -1983,9 +2093,10 @@ export class SharedFetchPool {
               this.fetch(group.url, {
                 method: 'GET',
                 headers: fbHdrs,
-                cache: group.cacheMode,
+                cache: 'reload',
                 signal: it.signal,
                 _bypassAdaptive: true,
+                _bypassInFlightSpan: true,
               }).then(
                 (resp) => {
                   if (it.resolved || it.aborted) return;
@@ -2115,6 +2226,14 @@ export class SharedFetchPool {
           }
         : undefined;
 
+      const isStreamingComplete = () => {
+        for (let i = pendingHead; i < pending.length; i++) {
+          const it = pending[i];
+          if (!it.resolved && !it.aborted && !it._spanAborted) return false;
+        }
+        return true;
+      };
+
       this.fetch(group.url, {
         method: 'GET',
         headers: hdrs,
@@ -2122,18 +2241,11 @@ export class SharedFetchPool {
         signal: ac.signal,
         _bypassAdaptive: true,
         _onStreamChunk: onStreamChunk,
+        _isStreamingComplete: enableStreaming ? isStreamingComplete : undefined,
       })
         .then(async (resp) => {
           // If all items were already delivered via streaming, we are done!
-          let anyLeft = false;
-          for (let i = pendingHead; i < pending.length; i++) {
-            const it = pending[i];
-            if (!it.resolved && !it.aborted && !it._spanAborted) {
-              anyLeft = true;
-              break;
-            }
-          }
-          if (!anyLeft) return;
+          if (isStreamingComplete()) return;
 
           const status = resp.status;
           const etag = resp.headers.get('etag');

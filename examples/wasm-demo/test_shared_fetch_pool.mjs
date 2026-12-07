@@ -2001,3 +2001,64 @@ test('Wave-packer falls back to single coherent fetch when split sub-spans retur
   assert.equal(buf[buf.byteLength - 1], 0x22);
   assert.equal(calls, 3, '2 mismatched split spans + 1 coherent fallback fetch');
 });
+
+test('Wave-packer cold header fast-path dispatches on microtask and co-flushes same-origin URLs round-robin', async () => {
+  const dispatchOrder = [];
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async (url, init) => {
+      const r = parseExplicitRange(init.headers.get('range'));
+      const len = r.end - r.start + 1;
+      dispatchOrder.push({ url, start: r.start, end: r.end });
+      return new Response(new Uint8Array(len), {
+        status: 206,
+        headers: { 'content-range': `bytes ${r.start}-${r.end}/16777216`, 'content-length': String(len) },
+      });
+    },
+  });
+  pool.setAdaptiveCoalesce({
+    initialMs: 30,
+    extendMs: 2,
+    maxDeadlineMs: 40,
+    maxGapBytes: 32 * 1024,
+    maxSpanBytes: 4 * 1024 * 1024,
+    targetParallelSpans: 4,
+    balanceSpans: true,
+    headerFastPath: true,
+    streaming: true,
+  });
+
+  // 1. Cold header probe (start === 0) must dispatch immediately via microtask (< 15ms, not 30ms)
+  const t0 = performance.now();
+  await pool.fetch('https://s3.example/B08.tif', { headers: { Range: 'bytes=0-131071' } });
+  const hdrMs = performance.now() - t0;
+  assert.ok(hdrMs < 15, `cold header fast-path should dispatch via microtask, got ${hdrMs.toFixed(1)}ms`);
+
+  // 2. Multi-band same-origin spans (B08 + B04) co-flush round-robin, center-first (earliest arrival)
+  dispatchOrder.length = 0;
+  pool.setAdaptiveCoalesce({
+    initialMs: 4,
+    extendMs: 1,
+    maxDeadlineMs: 10,
+    maxGapBytes: 32 * 1024,
+    maxSpanBytes: 4 * 1024 * 1024,
+    targetParallelSpans: 4,
+    balanceSpans: true,
+    headerFastPath: true,
+    streaming: true,
+  });
+  const MB = 1024 * 1024;
+  await Promise.all([
+    // Center row arrives first (offset 4M), top row arrives second (offset 1M)
+    pool.fetch('https://s3.example/B08.tif', { headers: { Range: `bytes=${4 * MB}-${5 * MB - 1}` } }),
+    pool.fetch('https://s3.example/B04.tif', { headers: { Range: `bytes=${4 * MB}-${5 * MB - 1}` } }),
+    pool.fetch('https://s3.example/B08.tif', { headers: { Range: `bytes=${1 * MB}-${2 * MB - 1}` } }),
+    pool.fetch('https://s3.example/B04.tif', { headers: { Range: `bytes=${1 * MB}-${2 * MB - 1}` } }),
+  ]);
+  assert.equal(dispatchOrder.length, 4);
+  // Round-robin: B08 center, B04 center, B08 top, B04 top
+  assert.deepEqual(
+    dispatchOrder.map((d) => `${d.url.slice(-7)}@${d.start / MB}M`),
+    ['B08.tif@4M', 'B04.tif@4M', 'B08.tif@1M', 'B04.tif@1M'],
+  );
+});
