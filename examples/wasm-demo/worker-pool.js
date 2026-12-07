@@ -234,9 +234,9 @@ class WorkerClient {
 export { WorkerClient };
 
 export const DEFAULT_ADAPTIVE_IO = Object.freeze({
-  initialMs: 3,
-  extendMs: 2,
-  maxDeadlineMs: 12,
+  initialMs: 2,
+  extendMs: 1,
+  maxDeadlineMs: 8,
   maxGapBytes: 32 * 1024,
   maxSpanBytes: 4 * 1024 * 1024,
   flushItems: 64,
@@ -245,8 +245,11 @@ export const DEFAULT_ADAPTIVE_IO = Object.freeze({
   streaming: true,
   targetParallelSpans: 4,
   minParallelSpanBytes: 256 * 1024,
-  bodyStallMs: 1200,
-  bodyMinBytesPerSec: 150 * 1024,
+  balanceSpans: true,
+  minSplitSpanBytes: 3500 * 1024,
+  hedgeMs: 750,
+  bodyStallMs: 850,
+  bodyMinBytesPerSec: 600 * 1024,
   bodyRelativeRatio: 0.35,
   motionInitialMs: 0,
   motionExtendMs: 0,

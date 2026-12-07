@@ -1826,3 +1826,178 @@ test('Stage 9 resume-hedging rejects mismatched ETag and skips validatorless res
   assert.equal(got[512], 0x11, 'must never splice mismatched-ETag bytes');
   assert.equal(pool.stats().hedgeWins, 0);
 });
+
+test('Wave-packer splits staircase-overlapping spans into disjoint wire GETs with zero duplicate bytes and intact streaming reassembly', async () => {
+  const totalBytes = 5 * 1024 * 1024;
+  const backing = new Uint8Array(totalBytes);
+  for (let i = 0; i < totalBytes; i += 4096) {
+    backing[i] = (i >>> 12) & 0xff;
+    backing[i + 1] = ((i >>> 12) * 31) & 0xff;
+  }
+
+  const seenRanges = [];
+  let wireBytes = 0;
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async (_url, init) => {
+      const r = parseExplicitRange(init.headers.get('range'));
+      seenRanges.push(r);
+      const slice = backing.subarray(r.start, r.end + 1);
+      wireBytes += slice.byteLength;
+      return new Response(slice, {
+        status: 206,
+        headers: {
+          'content-range': `bytes ${r.start}-${r.end}/${totalBytes}`,
+          'content-length': String(slice.byteLength),
+          etag: '"wp-v1"',
+        },
+      });
+    },
+  });
+  pool.setAdaptiveCoalesce({
+    initialMs: 3,
+    extendMs: 2,
+    maxDeadlineMs: 10,
+    maxGapBytes: 32 * 1024,
+    maxSpanBytes: 4 * 1024 * 1024,
+    targetParallelSpans: 6,
+    balanceSpans: true,
+    minSplitSpanBytes: 1536 * 1024,
+    streaming: true,
+  });
+
+  // Staircase of 5 overlapping 1.6 MiB ranges spanning 4.8 MiB (> 4 MiB maxSpanBytes)
+  const K800 = 800 * 1024;
+  const reqs = [
+    [0, 2 * K800 - 1],
+    [1 * K800, 3 * K800 - 1],
+    [2 * K800, 4 * K800 - 1],
+    [3 * K800, 5 * K800 - 1],
+    [4 * K800, 6 * K800 - 1],
+  ];
+  const resps = await Promise.all(
+    reqs.map(([s, e]) =>
+      pool.fetch('https://cdn.example/staircase.tif', { headers: { Range: `bytes=${s}-${e}` } }),
+    ),
+  );
+
+  // Wire ranges must be strictly disjoint and total wire bytes == exact union size (4800 KiB)
+  seenRanges.sort((a, b) => a.start - b.start);
+  assert.ok(seenRanges.length >= 2 && seenRanges.length <= 6, `expected 2..6 balanced spans, got ${seenRanges.length}`);
+  for (let i = 1; i < seenRanges.length; i++) {
+    assert.ok(seenRanges[i].start > seenRanges[i - 1].end, 'split wire spans must be strictly disjoint');
+  }
+  assert.equal(wireBytes, 6 * K800, 'zero duplicate bytes over the wire');
+
+  // Every consumer (including straddling consumers) must receive exact bytes
+  for (let i = 0; i < reqs.length; i++) {
+    const [s, e] = reqs[i];
+    const buf = new Uint8Array(await resps[i].arrayBuffer());
+    assert.equal(buf.byteLength, e - s + 1);
+    assert.equal(buf[0], backing[s]);
+    assert.equal(buf[buf.byteLength - 4096], backing[s + buf.byteLength - 4096]);
+  }
+});
+
+test('Wave-packer preserves ref-counted AbortController hygiene across split wire spans', async () => {
+  const abortedRanges = [];
+  const resolvers = [];
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: (_url, init) => {
+      const r = parseExplicitRange(init.headers.get('range'));
+      return new Promise((resolve, reject) => {
+        init.signal.addEventListener('abort', () => {
+          abortedRanges.push(r);
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+        resolvers.push(() => {
+          const len = r.end - r.start + 1;
+          resolve(
+            new Response(new Uint8Array(len), {
+              status: 206,
+              headers: { 'content-range': `bytes ${r.start}-${r.end}/8388608`, 'content-length': String(len), etag: '"a1"' },
+            }),
+          );
+        });
+      });
+    },
+  });
+  pool.setAdaptiveCoalesce({
+    initialMs: 2,
+    extendMs: 1,
+    maxDeadlineMs: 8,
+    maxSpanBytes: 4 * 1024 * 1024,
+    targetParallelSpans: 2,
+    balanceSpans: true,
+    minSplitSpanBytes: 1024 * 1024,
+    streaming: true,
+  });
+
+  const MB = 1024 * 1024;
+  const acLeft = new AbortController();
+  const acStraddle = new AbortController();
+  // 0..1M (left only) + 0.5M..2.5M (straddles midpoint) -> splits into 2 wire spans
+  const pLeft = pool.fetch('https://cdn.example/abort-split.tif', {
+    headers: { Range: `bytes=0-${MB - 1}` },
+    signal: acLeft.signal,
+  });
+  const pStraddle = pool.fetch('https://cdn.example/abort-split.tif', {
+    headers: { Range: `bytes=${0.5 * MB}-${2.5 * MB - 1}` },
+    signal: acStraddle.signal,
+  });
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(resolvers.length, 2, 'must dispatch 2 split wire spans');
+
+  // Aborting only pLeft must preserve both wire spans (pStraddle still needs both!)
+  acLeft.abort();
+  await assert.rejects(pLeft, { name: 'AbortError' });
+  assert.equal(abortedRanges.length, 0, 'aborting one consumer must not abort shared split spans');
+
+  // Aborting the final live consumer (pStraddle) must abort BOTH wire spans
+  acStraddle.abort();
+  await assert.rejects(pStraddle, { name: 'AbortError' });
+  assert.equal(abortedRanges.length, 2, 'aborting final consumer must abort every split wire span');
+});
+
+test('Wave-packer falls back to single coherent fetch when split sub-spans return mismatched ETags', async () => {
+  const MB = 1024 * 1024;
+  let calls = 0;
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async (_url, init) => {
+      calls += 1;
+      const r = parseExplicitRange(init.headers.get('range'));
+      const len = r.end - r.start + 1;
+      // First split span returns v1, second returns v2, fallback single fetch returns v2
+      const etag = calls === 1 ? '"v1"' : '"v2"';
+      const fill = calls === 1 ? 0x11 : 0x22;
+      return new Response(new Uint8Array(len).fill(fill), {
+        status: 206,
+        headers: { 'content-range': `bytes ${r.start}-${r.end}/${4 * MB}`, 'content-length': String(len), etag },
+      });
+    },
+  });
+  pool.setAdaptiveCoalesce({
+    initialMs: 2,
+    extendMs: 1,
+    maxDeadlineMs: 8,
+    maxSpanBytes: 4 * 1024 * 1024,
+    targetParallelSpans: 2,
+    balanceSpans: true,
+    minSplitSpanBytes: 1024 * 1024,
+    streaming: true,
+  });
+
+  const resp = await pool.fetch('https://cdn.example/etag-split.tif', {
+    headers: { Range: `bytes=0-${2 * MB - 1}` },
+  });
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  assert.equal(resp.headers.get('etag'), '"v2"');
+  assert.equal(buf[0], 0x22);
+  assert.equal(buf[buf.byteLength - 1], 0x22);
+  assert.equal(calls, 3, '2 mismatched split spans + 1 coherent fallback fetch');
+});

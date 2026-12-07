@@ -581,28 +581,16 @@ async function main() {
             strips: false,
           },
           {
-            name: 'S1_wasm_1ms',
-            wasmCoalesce: [true, 1, 32768, 2 * 1024 * 1024],
-            poolAdaptive: null,
-            strips: false,
-          },
-          {
-            name: 'S2_buf_4M',
-            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, streaming: false },
-            strips: false,
-          },
-          {
             name: 'S2_stream_4M',
             wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, streaming: true },
+            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, balanceSpans: false, streaming: true },
             strips: false,
           },
           {
-            name: 'S5_strips_stream_4M',
-            wasmCoalesce: [false, 0, 32768, 4 * 1024 * 1024],
-            poolAdaptive: { initialMs: 2, extendMs: 2, maxDeadlineMs: 8, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, streaming: true },
-            strips: true,
+            name: 'W1_wave_pack',
+            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
+            poolAdaptive: { initialMs: 2, extendMs: 1, maxDeadlineMs: 8, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, balanceSpans: true, minSplitSpanBytes: 3500 * 1024, streaming: true, hedgeMs: 750, bodyStallMs: 850, bodyMinBytesPerSec: 600 * 1024, bodyRelativeRatio: 0.35 },
+            strips: false,
           },
         ];
 
