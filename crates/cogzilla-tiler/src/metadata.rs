@@ -91,12 +91,12 @@ fn describe_cog_dataset<S: CogBlockStore>(
         .nodata_f64
         .or_else(|| cog.index.nodata.map(|v| v as f64));
 
-    let geo = if !cog.index.is_georeferenced {
+    let geo = if !cog.index.is_georeferenced() {
         if let Some(w) = warnings {
-            let msg = if cog.index.has_rpc {
-                "Dataset has no supported georeferencing (missing GeoTransform/GCPs; RPC georeferencing is not supported)"
+            let msg = if cog.index.has_unusable_rpc() {
+                "Dataset has no supported georeferencing (missing GeoTransform/GCPs; invalid or singular RPC coefficients)"
             } else {
-                "Dataset has no georeferencing (missing GeoTransform/GCPs; RPCs are not supported)"
+                "Dataset has no georeferencing (missing GeoTransform/GCPs and RPCs)"
             };
             w.push(msg.into());
         }
@@ -262,7 +262,7 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
         "height": full.height,
         "overviews": overviews,
     });
-    if let Some(res) = cog.index.gcp_residual_px {
+    if let Some(res) = cog.index.gcp_residual_px() {
         info["gcp_residual_px"] = serde_json::json!(res);
     }
     if let Some(nv) = nodata_value {

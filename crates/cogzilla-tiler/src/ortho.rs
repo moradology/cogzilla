@@ -61,7 +61,7 @@ pub fn resolve_cog_rpc(
         ));
     }
     if opts.rpc_override == Some(false) {
-        if !cog.index.has_geo_transform {
+        if !cog.index.has_geo_transform() {
             return Err(TilerError::BadRequest(
                 "dataset is RPC-only (missing GeoTransform/GCPs); cannot disable RPC with rpc=false"
                     .into(),
@@ -70,7 +70,7 @@ pub fn resolve_cog_rpc(
         return Ok(None);
     }
 
-    let use_rpc = if !cog.index.has_geo_transform {
+    let use_rpc = if !cog.index.has_geo_transform() {
         cog.index.rpc.is_some()
     } else {
         opts.is_explicitly_requested()
@@ -99,7 +99,7 @@ pub fn select_rpc_ifd(
     target_rx_deg: f64,
     target_ry_deg: f64,
 ) -> usize {
-    if !index.has_geo_transform {
+    if !index.has_geo_transform() {
         return index.select_ifd(target_rx_deg, target_ry_deg);
     }
     let target = target_rx_deg.min(target_ry_deg);

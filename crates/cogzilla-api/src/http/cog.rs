@@ -585,7 +585,7 @@ async fn handle_cog_preview(
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
     let grid_cog = target_grid_cog(&r.cogs, &r.render.style);
     let full = grid_cog.index.full_res();
-    let is_georef = grid_cog.index.is_georeferenced;
+    let is_georef = grid_cog.index.is_georeferenced();
     if !is_georef && pq.dst_crs.is_some() {
         let _ = engine.get_or_build_crs(grid_cog)?;
     }

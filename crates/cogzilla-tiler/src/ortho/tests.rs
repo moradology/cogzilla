@@ -337,7 +337,7 @@ async fn resolve_cog_rpc_and_select_rpc_ifd_cover_all_modes() {
 
     // 3. RPC-only COG (has_geo_transform = false).
     let mut rpc_only_index = (*dual.index).clone();
-    rpc_only_index.has_geo_transform = false;
+    rpc_only_index.georef = cogzilla_tiff::Georef::RpcOnly;
     let rpc_only = OpenedCog::from_index(9001, "mem://rpc_only.tif", rpc_only_index);
     let auto_rpc = resolve_cog_rpc(&rpc_only, &OrthoOptions::default())
         .unwrap()
@@ -512,7 +512,7 @@ async fn rpc_ortho_render_preserves_asymmetric_pixel_orientation() {
     let ctx = TilerContext::new(store.clone(), 1024 * 1024);
     let base_cog = ctx.open_cog("mem://asym_rpc.tif").await.unwrap();
     let mut rpc_only_index = (*base_cog.index).clone();
-    rpc_only_index.has_geo_transform = false;
+    rpc_only_index.georef = cogzilla_tiff::Georef::RpcOnly;
     rpc_only_index.rpc = Some(Box::new(sample_rpc()));
     let rpc_cog = OpenedCog::from_index(9010, base_cog.uri.clone(), rpc_only_index);
 

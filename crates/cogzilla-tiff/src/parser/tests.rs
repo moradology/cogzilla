@@ -177,9 +177,9 @@ fn parses_rpc_tag_50844_and_gdal_metadata_rpc_domain() {
         .pixels_bytes(vec![1u8; 64 * 64])
         .build();
     let cog = parse_cog(&buf).expect("parse RPC tag 50844 TIFF");
-    assert!(cog.is_georeferenced);
-    assert!(!cog.has_geo_transform);
-    assert!(cog.has_rpc);
+    assert!(cog.is_georeferenced());
+    assert!(!cog.has_geo_transform());
+    assert_eq!(cog.georef(), crate::Georef::RpcOnly);
     assert!(cog.rpc.is_some());
     let (rx, ry) = cog.full_res().pixel_resolution();
     assert!((rx - 0.01 / 32.0).abs() < 1e-10);
@@ -209,8 +209,26 @@ fn parses_rpc_tag_50844_and_gdal_metadata_rpc_domain() {
         .pixels_bytes(vec![1u8; 64 * 64])
         .build();
     let cog2 = parse_cog(&buf2).expect("parse GDAL_METADATA RPC TIFF");
-    assert!(cog2.is_georeferenced);
-    assert!(cog2.rpc.is_some());
+    assert!(cog2.is_georeferenced());
+    let rpc = *cog2.rpc.expect("parsed GDAL RPC");
+    rpc_vals[53] = 0.0; // Remove the sample derivative, making the tangent singular.
+    let buf = RawTiffBuilder::new(64, 64)
+        .rpc(rpc_vals.to_vec())
+        .pixels_bytes(vec![1u8; 64 * 64])
+        .build();
+    let mut index = parse_cog(&buf).expect("parse TIFF with singular RPC");
+    assert!(index.has_unusable_rpc());
+    assert!(index.rpc.is_none());
+
+    let mut singular = rpc.clone();
+    singular.samp_num_coeff[1] = 0.0;
+    index.attach_rpc(rpc);
+    assert_eq!(index.georef(), crate::Georef::RpcOnly);
+    let tangent_res = index.full_res().pixel_resolution();
+    index.attach_rpc(singular);
+    assert_eq!(index.georef(), crate::Georef::RpcOnly);
+    assert!(index.rpc.is_some());
+    assert_eq!(index.full_res().pixel_resolution(), tangent_res);
 }
 
 #[test]

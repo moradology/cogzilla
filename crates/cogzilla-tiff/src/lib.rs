@@ -75,5 +75,5 @@ pub use parser::{
     SparseParseResult, parse_cog, parse_cog_sparse, parse_cog_sparse_batch, parse_gdal_nodata,
 };
 pub use types::{
-    CogIndex, ErrorKind, IfdMeta, MaskIfdMeta, TiffError, TileLocation, photometric_name,
+    CogIndex, ErrorKind, Georef, IfdMeta, MaskIfdMeta, TiffError, TileLocation, photometric_name,
 };

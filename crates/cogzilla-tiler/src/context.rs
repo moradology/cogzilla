@@ -1109,8 +1109,8 @@ impl<S: CogBlockStore> TilerContext<S> {
 
     /// Build or fetch a shared `Arc<CrsModel>` for `cog` without deep-cloning `CrsModel` on hit (#955).
     pub fn get_or_build_crs_arc(&self, cog: &OpenedCog) -> Result<Arc<CrsModel>, TilerError> {
-        if !cog.index.is_georeferenced {
-            let msg = if cog.index.has_rpc {
+        if !cog.index.is_georeferenced() {
+            let msg = if cog.index.has_unusable_rpc() {
                 "dataset has no supported georeferencing (invalid or singular RPC coefficients and missing GeoTransform/GCPs); geographic operations require a valid georeferenced raster"
             } else {
                 "dataset has no georeferencing (missing GeoTransform/GCPs; no valid RPCs); geographic operations require a valid georeferenced raster"
@@ -1120,7 +1120,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         if let Some(c) = self.crs_cache.get(&cog.id) {
             return Ok(c);
         }
-        let crs = Arc::new(if !cog.index.has_geo_transform && cog.index.rpc.is_some() {
+        let crs = Arc::new(if !cog.index.has_geo_transform() && cog.index.rpc.is_some() {
             CrsModel::Geographic
         } else {
             CrsModel::from_geo_keys(&cog.index.geo_keys)?
