@@ -10,8 +10,14 @@ fn staged_geotiff_preserves_encoding_when_retype_returns_input() {
     let options = GeoTiffWriteOptions {
         compression: Compression::Deflate,
         tile_size: Some(16),
+        overviews: true,
         ..Default::default()
     };
+    // Without retype, or for visual formats / non-GeoTIFF content-type, base options pass through.
+    assert!(geotiff_stage_options(options, OutputFormat::RawF32, GEOTIFF_CONTENT_TYPE, false).overviews);
+    assert!(geotiff_stage_options(options, OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE, true).overviews);
+    assert!(geotiff_stage_options(options, OutputFormat::RawF32, "image/png", true).overviews);
+
     let mut typed_npy = cogzilla_kernel::encode_npy_header("<i2", &[1, 2, 2]);
     typed_npy.extend(7i16.to_le_bytes().repeat(4));
     for (fmt, payload, target, expected_type) in [

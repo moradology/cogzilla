@@ -2286,7 +2286,7 @@ fn decode_mask_ifd_pixels(tif: &[u8], mask_ifd: &crate::MaskIfdMeta) -> Option<V
 
 /// Apply the final encoding to a staging TIFF without converting its samples.
 pub fn reencode_staged_geotiff_if_needed(data: Bytes, options: GeoTiffWriteOptions) -> Bytes {
-    if (options.is_uncompressed_strip() && !options.overviews)
+    if (options.is_uncompressed_strip() && (!options.overviews || options.tile_size.is_none()))
         || !(data.starts_with(b"II*\0") || data.starts_with(b"II+\0"))
     {
         return data;
@@ -2333,18 +2333,33 @@ fn encode_staged_strips(tif: &[u8], options: GeoTiffWriteOptions) -> Option<Byte
         extra_samples: &ifd.extra_samples,
         nodata: nodata.as_deref(),
         bbox: [0.0; 4],
-        epsg: index.epsg().or(index.geo_keys.projected_cs_type).or(index.geo_keys.geographic_type)?,
+        epsg: index.epsg().or(index.geo_keys.projected_cs_type).or(index.geo_keys.geographic_type).unwrap_or(4326),
     };
     let t = ifd.pixel_to_crs;
     let mask = match ifd.mask_ifd.as_deref() {
         Some(m) => Some(decode_mask_ifd_pixels(tif, m)?),
         None => None,
     };
+    let overview_validity = (options.overviews && options.tile_size.is_some() && mask.is_none())
+        .then(|| match sample {
+            GeoTiffSample::F32 => Some(
+                strips.iter().flat_map(|s| s.as_chunks::<4>().0)
+                    .map(|&b| u8::from(!f32::from_le_bytes(b).is_nan()))
+                    .collect(),
+            ),
+            GeoTiffSample::F64 => Some(
+                strips.iter().flat_map(|s| s.as_chunks::<8>().0)
+                    .map(|&b| u8::from(!f64::from_le_bytes(b).is_nan()))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .flatten();
     try_write_geotiff_placed_with_options_and_mask(
         &spec,
         GeoTiffPlacement::from_affine([t.a, t.b, t.c, t.d, t.e, t.f]),
         downgrade_unsupported_compression(options),
-        None,
+        overview_validity,
         mask,
         |out| {
             for strip in strips {

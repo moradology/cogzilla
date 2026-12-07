@@ -9,7 +9,7 @@ use crate::http::responses::pgstac_cacheable;
 use bytes::Bytes;
 use cogzilla_tiler::TilerError;
 use crate::http::{RequestCtx, Resp};
-use crate::http::array_resolve::{ArrayAsked, array_asked, attach_x_assets, stac_items_array_in_its_type};
+use crate::http::array_resolve::{ArrayAsked, array_asked, attach_x_assets, stac_source_array_in_its_type};
 use crate::http::format::may_be_f32_array;
 use crate::http::parsing::parse_wxh_ext;
 use crate::http::query::ParsedQuery;
@@ -190,10 +190,7 @@ where
     let res = match res {
         Ok((data, ct)) if stac_array.is_some() && may_be_f32_array(&data) => {
             let source = stac_item_hdr.as_ref().map_or_else(|| StacSource::Urls(stac_urls_hdr.clone()), |i| StacSource::Item(i.clone()));
-            match source.load_epochs(&engine).await {
-                Ok(items) => Ok((stac_items_array_in_its_type(&engine, stac_array, &items, data).await, ct)),
-                Err(_) => Ok((data, ct)),
-            }
+            Ok((stac_source_array_in_its_type(&engine, stac_array, &source, data).await, ct))
         }
         res => res,
     };

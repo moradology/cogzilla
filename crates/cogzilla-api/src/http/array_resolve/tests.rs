@@ -22,11 +22,16 @@ async fn empty_stac_items_preserve_requested_geotiff_encoding() {
         pq.return_mask,
         geotiff_stage_options(&pq, fmt, GEOTIFF_CONTENT_TYPE, typed),
     );
-    let result = stac_items_array_in_its_type(&TileEngine::new(0), asked, &[], stage.clone()).await;
+    let engine = TileEngine::new(0);
     assert!(cogzilla_tiff::parse_cog(&stage).unwrap().full_res().is_stripped);
-    let index = cogzilla_tiff::parse_cog(&result).unwrap();
-    let ifd = index.full_res();
-    assert_eq!(ifd.compression, cogzilla_tiler::Compression::Deflate);
-    assert!(!ifd.is_stripped);
-    assert_eq!((ifd.tile_width, ifd.tile_height), (128, 128));
+    for result in [
+        stac_items_array_in_its_type(&engine, asked.clone(), &[], stage.clone()).await,
+        stac_source_array_in_its_type(&engine, asked, &StacSource::Urls(vec!["/nonexistent/stac-item.json".into()]), stage).await,
+    ] {
+        let index = cogzilla_tiff::parse_cog(&result).unwrap();
+        let ifd = index.full_res();
+        assert_eq!(ifd.compression, cogzilla_tiler::Compression::Deflate);
+        assert!(!ifd.is_stripped);
+        assert_eq!((ifd.tile_width, ifd.tile_height), (128, 128));
+    }
 }
