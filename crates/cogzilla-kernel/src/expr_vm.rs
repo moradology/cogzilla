@@ -1536,6 +1536,10 @@ impl ExprProgram {
         stack: &mut [[f32; N]],
         out: &mut [f32; N],
     ) {
+        #[cfg(target_arch = "wasm32")]
+        if N == 64 {
+            return eval_ops_chunk_64(&self.ops, RowSource::Array(band_rows), stack, out);
+        }
         eval_ops_row_with_slice(&self.ops, RowSource::Array(band_rows), stack, out);
     }
 }
@@ -1623,7 +1627,7 @@ fn eval_ops_rect(
         let chunks = rw / 64;
         for c in 0..chunks {
             let x_off = c * 64;
-            eval_ops_row_with_slice::<64>(
+            eval_ops_chunk_64::<64>(
                 ops,
                 RowSource::Slices {
                     bands: &band_row_slices,
@@ -1653,6 +1657,18 @@ fn row_source_band<'a, const N: usize>(src: &'a RowSource<'_, N>, slot: u8) -> O
             .get(slot as usize)
             .and_then(|r| r.get(*x_off..*x_off + N)),
     }
+}
+
+// Share one interpreter between array and plane sources at width 64 on wasm.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+fn eval_ops_chunk_64<const N: usize>(
+    ops: &[Op],
+    src: RowSource<'_, N>,
+    stack: &mut [[f32; N]],
+    out: &mut [f32; N],
+) {
+    eval_ops_row_with_slice(ops, src, stack, out);
 }
 
 #[inline(always)]

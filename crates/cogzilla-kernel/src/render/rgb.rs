@@ -1374,6 +1374,15 @@ pub(super) fn encode_sampled_planes<const N: usize, const B: usize, T: Into<f64>
     format: OutputFormat,
     mut sample: impl FnMut(usize, usize, f32, f32) -> [T; B],
 ) -> Bytes {
+    encode_plane_rows::<N, B, T>(format, |py, write| {
+        for_each_pixel_in_row(plan, py, |px, u, v| write(px, sample(px, py, u, v)));
+    })
+}
+
+pub(super) fn encode_plane_rows<const N: usize, const B: usize, T: Into<f64>>(
+    format: OutputFormat,
+    mut visit_row: impl FnMut(usize, &mut dyn FnMut(usize, [T; B])),
+) -> Bytes {
     let wide = matches!(format, OutputFormat::RawF64 | OutputFormat::NpyF64);
     let width = if wide { 8 } else { 4 };
     let mut out = if matches!(format, OutputFormat::Npy | OutputFormat::NpyF64) {
@@ -1384,8 +1393,8 @@ pub(super) fn encode_sampled_planes<const N: usize, const B: usize, T: Into<f64>
     let start = out.len();
     out.resize(start + B * N * N * width, 0);
     for py in 0..N {
-        for_each_pixel_in_row(plan, py, |px, u, v| {
-            for (ch, value) in sample(px, py, u, v).into_iter().enumerate() {
+        visit_row(py, &mut |px, values| {
+            for (ch, value) in values.into_iter().enumerate() {
                 let value = value.into();
                 let off = start + ((ch * N + py) * N + px) * width;
                 if wide {
