@@ -248,51 +248,20 @@ impl BandAlgorithm {
                     .collect();
                 one(crop(aspect, width, height, *buffer), "aspect")
             }
-            Self::Curvature { kind, buffer, z } => {
-                let alg = cogzilla_raster::DemAlgorithm::Curvature { kind: *kind, z_factor: *z as f32 };
-                one(crop(eval_dem_f64(&bands[0], width, height, pixel, 0, alg), width, height, *buffer), "curvature")
-            }
-            Self::Tri | Self::TriNormalized | Self::Roughness | Self::RoughnessNormalized => {
-                let (alg, label) = match self {
-                    Self::Tri => (cogzilla_raster::DemAlgorithm::Tri { normalize: false }, "tri"),
-                    Self::TriNormalized => (cogzilla_raster::DemAlgorithm::Tri { normalize: true }, "tri"),
-                    Self::Roughness => (cogzilla_raster::DemAlgorithm::Roughness { normalize: false }, "roughness"),
-                    Self::RoughnessNormalized => {
-                        (cogzilla_raster::DemAlgorithm::Roughness { normalize: true }, "roughness")
-                    }
-                    _ => unreachable!(),
-                };
-                one(eval_dem_f64(&bands[0], width, height, pixel, 0, alg), label)
-            }
-            Self::Tpi { radius } | Self::TpiScaled { radius, .. } => {
-                let (radius_m, normalize) = match self {
-                    Self::TpiScaled { radius_m, normalize, .. } => (*radius_m, *normalize),
-                    _ => (None, false),
-                };
-                let alg = cogzilla_raster::DemAlgorithm::Tpi {
-                    radius: (*radius).clamp(1, 32) as u8,
-                    radius_m,
-                    normalize,
-                };
-                one(eval_dem_f64(&bands[0], width, height, pixel, 0, alg), "tpi")
-            }
-            Self::Svf { .. } | Self::Openness { .. } | Self::Shadows { .. } => {
-                let (r, alg, label) = match self {
-                    Self::Svf { radius, directions, z } => {
-                        let r = (*radius).clamp(8, 64);
-                        (r, cogzilla_raster::DemAlgorithm::Svf { radius: r as u8, directions: (*directions).clamp(4, 32) as u8, z_factor: *z as f32 }, "svf")
-                    }
-                    Self::Openness { kind, radius, directions, z } => {
-                        let r = (*radius).clamp(8, 64);
-                        (r, cogzilla_raster::DemAlgorithm::Openness { kind: *kind, radius: r as u8, directions: (*directions).clamp(4, 32) as u8, z_factor: *z as f32 }, "openness")
-                    }
-                    Self::Shadows { azimuth, altitude, radius, z, penumbra_deg } => {
-                        let r = (*radius).clamp(8, 64);
-                        (r, cogzilla_raster::DemAlgorithm::Shadows { azimuth_deg: *azimuth as f32, altitude_deg: *altitude as f32, radius: r as u8, z_factor: *z as f32, penumbra_deg: *penumbra_deg as f32 }, "shadows")
-                    }
-                    _ => unreachable!(),
-                };
-                one(eval_dem_f64(&bands[0], width, height, pixel, r, alg), label)
+            Self::Curvature { .. }
+            | Self::Tri
+            | Self::TriNormalized
+            | Self::Roughness
+            | Self::RoughnessNormalized
+            | Self::Tpi { .. }
+            | Self::TpiScaled { .. }
+            | Self::Svf { .. }
+            | Self::Openness { .. }
+            | Self::Shadows { .. } => {
+                let Some((algorithm, buffer, name)) = self.as_kernel_dem() else { unreachable!() };
+                let halo = if algorithm.is_horizon() { algorithm.halo_pixels() as usize } else { 0 };
+                let plane = eval_dem_f64(&bands[0], width, height, pixel, halo, algorithm);
+                one(crop(plane, width, height, buffer), name)
             }
             Self::Contours { increment, thickness, minz, maxz } => {
                 if n != 1 {

@@ -382,6 +382,11 @@ impl PmTilesLeafDirCache {
         }
     }
 
+    /// Effective byte budget of this cache.
+    pub fn max_bytes(&self) -> u64 {
+        self.inner.max_bytes()
+    }
+
     pub fn current_bytes(&self) -> u64 {
         self.inner.current_bytes()
     }
@@ -452,6 +457,11 @@ impl PmTilesDecodedTileCache {
         Self {
             inner: SingleflightLruCache::new(max_bytes),
         }
+    }
+
+    /// Effective byte budget of this cache.
+    pub fn max_bytes(&self) -> u64 {
+        self.inner.max_bytes()
     }
 
     pub fn current_bytes(&self) -> u64 {

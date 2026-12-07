@@ -35,6 +35,7 @@ license = "MIT"
 repository = "https://github.com/moradology/cogzilla"
 
 [workspace.metadata.publish]
+default_wave = "standalone"
 # Explicit crates.io publish allowlist in topological dependency order
 # (covering both normal and versioned dev-dependencies; issues #1173 / #1175).
 # Members excluded from crates.io set `publish = false` in their Cargo.toml.
@@ -73,6 +74,21 @@ excluded = [
     "cogzilla-py",
     "cogzilla-wasm",
     "cogmark",
+]
+
+[workspace.metadata.publish.waves]
+standalone = [
+    "cogzilla-lz4",
+    "cogzilla-raster",
+    "cogzilla-rt",
+    "cogzilla-codec",
+    "cogzilla-proj",
+    "cogzilla-kernel",
+    "cogzilla-parquet",
+    "cogzilla-pmtiles",
+    "cogzilla-tiff",
+    "cogzilla-tms",
+    "cogzilla-zarr",
 ]
 
 [workspace.lints.clippy]

@@ -31,7 +31,7 @@ impl MosaicColormap {
     }
 
     /// Like [`Self::parse`], forwarding `has_rescale` and `linear` (`colormap_type=linear`)
-    /// to [`CustomColormap::parse_opt`].
+    /// to [`CustomColormap::from_json_value`].
     pub fn parse_with_options(
         json: &str,
         has_rescale: bool,
@@ -53,7 +53,7 @@ impl MosaicColormap {
             _ => false,
         };
         let Some(map) =
-            CustomColormap::parse_opt(json, has_rescale, linear).map_err(TilerError::BadRequest)?
+            CustomColormap::from_json_value(&given, has_rescale, linear).map_err(TilerError::BadRequest)?
         else {
             return Ok(None);
         };

@@ -18,6 +18,7 @@ enforced_by:
   - crates/cogzilla-io/src/coalescer/tests.rs::coalesces_concurrent_adjacent_ranges_and_prunes_pending_slot
   - crates/cogzilla-io/src/coalescer/tests.rs::coalescer_aborts_inflight_range_get_when_all_callers_cancel
   - crates/cogzilla-io/src/coalescer/tests.rs::local_file_atomic_replacement_never_coalesces_stale_fd_1660
+  - crates/cogzilla-io/src/store/tests.rs::byte_store_validated_ranges_use_configured_gap_and_span
   - crates/cogzilla-wasm/src/coalescer/tests.rs::coalescing_near_u64_max_does_not_wrap_or_panic_1665
   - unenforced
 ---
@@ -41,6 +42,7 @@ Both native (`cogzilla-io`) and browser (`cogzilla-wasm`) coalescers merge concu
 2. **Suffix ranges and validators:** Explicit suffix range requests (`bytes=-N`, used by Zarr v3 sharded reads) must preserve ETag/validator matching (#1401).
 3. **Cancellation propagation:** When every caller waiting on a coalesced in-flight range cancels, the underlying origin GET must be aborted and its pending slot pruned.
 4. **Atomic local file replacement:** Replacing a local file via rename must never coalesce reads across the old and new file descriptors (#1660).
+5. **Configured `ByteStore` range coalescing:** `CogStore`'s `ByteStore` range methods (`get_ranges` / `get_ranges_validated`) honour `COGZILLA_RANGE_*` gap, span, and coalesce-window settings.
 
 ## WASM (`cogzilla-wasm`)
 

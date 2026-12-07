@@ -31,6 +31,10 @@ pub const MOSAIC_SCENES_AHEAD: usize = cogzilla_tiler::MOSAIC_SCENES_AHEAD;
 pub struct EngineBootConfig {
     pub cache_mb: usize,
     pub tile_cache_mb: usize,
+    /// Total Zarr byte-cache budget in MiB (`0` disables Zarr chunk/shard-index caching).
+    pub zarr_cache_mb: usize,
+    /// Total PMTiles byte-cache budget in MiB (`0` disables leaf-dir/decoded-tile caching).
+    pub pmtiles_cache_mb: usize,
     pub disk_cache_mb: u64,
     pub disk_cache_dir: Option<std::path::PathBuf>,
     /// Optional explicit transient working-memory budget in MiB (`Some(0)` = unlimited,
@@ -550,7 +554,19 @@ impl TileEngine {
     }
 
     pub fn with_store_and_tile_cache(store: Arc<CogStore>, tile_cache_max_bytes: usize) -> Self {
-        let tiler = Arc::new(TilerContext::from_cog_store((*store).clone()));
+        Self::with_tiler(
+            store.clone(),
+            TilerContext::from_cog_store((*store).clone()),
+            tile_cache_max_bytes,
+        )
+    }
+
+    fn with_tiler(
+        store: Arc<CogStore>,
+        tiler: TilerContext<CogStore>,
+        tile_cache_max_bytes: usize,
+    ) -> Self {
+        let tiler = Arc::new(tiler);
         let gpu = tiler.gpu.clone();
         // Size admission for the GPU while its init is still running in the background. Pending
         // is read first: once it reads false, the slot's value is final.
@@ -745,6 +761,8 @@ impl TileEngine {
             cfg.max_working_mem_mb,
             cfg.cache_mb,
             cfg.tile_cache_mb,
+            cfg.zarr_cache_mb,
+            cfg.pmtiles_cache_mb,
         );
         let working_mem = Arc::new(cogzilla_tiler::WorkingMemoryBudget::new(
             working_mem_bytes,
@@ -789,8 +807,12 @@ impl TileEngine {
             }
         }
         Arc::new(
-            Self::with_store_and_tile_cache(
-                Arc::new(store),
+            Self::with_tiler(
+                Arc::new(store.clone()),
+                TilerContext::from_cog_store(store).with_zarr_pmtiles_cache_bytes(
+                    (cfg.zarr_cache_mb as u64).saturating_mul(1024 * 1024),
+                    (cfg.pmtiles_cache_mb as u64).saturating_mul(1024 * 1024),
+                ),
                 cfg.tile_cache_mb.saturating_mul(1024 * 1024),
             )
             .with_trust_proxy_headers(cfg.trust_proxy_headers)

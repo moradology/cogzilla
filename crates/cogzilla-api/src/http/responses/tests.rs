@@ -299,3 +299,73 @@ async fn cached_tile_and_binary_responses_unify_etag_304_geo_and_partial_headers
     attach_tile_geo_headers_opts(&mut pg_crs84, "WorldCRS84Quad", 0, 0, 0, None, pg_opts);
     assert_eq!(pg_crs84.headers().get("content-crs").unwrap(), "<http://www.opengis.net/def/crs/EPSG/0/4326>");
 }
+
+#[test]
+fn working_mem_rejections_emit_structured_warn_logs_for_tiler_and_zarr() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Id, Metadata, Subscriber, span};
+
+    type RecordedEvent = (tracing::Level, BTreeMap<String, String>);
+
+    #[derive(Default)]
+    struct Capture(Arc<Mutex<Vec<RecordedEvent>>>);
+
+    struct MapVisitor(BTreeMap<String, String>);
+    impl Visit for MapVisitor {
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_string(), format!("{value:?}"));
+        }
+    }
+
+    impl Subscriber for Capture {
+        fn enabled(&self, _: &Metadata<'_>) -> bool { true }
+        fn new_span(&self, _: &span::Attributes<'_>) -> Id { Id::from_u64(1) }
+        fn record(&self, _: &Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut v = MapVisitor(BTreeMap::new());
+            event.record(&mut v);
+            self.0.lock().unwrap().push((*event.metadata().level(), v.0));
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = Capture(Arc::clone(&events));
+    tracing::subscriber::with_default(subscriber, || {
+        let busy = cogzilla_tiler::WorkError::Busy { needed: 500, available: 100, limit: 1000 };
+        let too_large = cogzilla_tiler::WorkError::TooLarge { needed: 2000, limit: 1000 };
+        assert_eq!(error_to_full_http_response(&TilerError::Work(busy.clone())).status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error_to_full_http_response(&TilerError::Work(too_large)).status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(error_to_full_http_response(&TilerError::Work(cogzilla_tiler::WorkError::Cancelled)).status(), StatusCode::from_u16(499).unwrap());
+        assert_eq!(
+            crate::http::zarr::zarr_error_to_response(&cogzilla_tiler::ZarrError::Work(busy)).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    });
+
+    let recorded = events.lock().unwrap();
+    assert_eq!(recorded.len(), 3);
+    for (level, _) in recorded.iter() {
+        assert_eq!(*level, tracing::Level::WARN);
+    }
+    assert_eq!(recorded[0].1.get("reason").map(String::as_str), Some("busy"));
+    assert_eq!(recorded[0].1.get("needed_bytes").map(String::as_str), Some("500"));
+    assert_eq!(recorded[0].1.get("available_bytes").map(String::as_str), Some("100"));
+    assert_eq!(recorded[0].1.get("limit_bytes").map(String::as_str), Some("1000"));
+    assert_eq!(recorded[0].1.get("live_bytes").map(String::as_str), Some("900"));
+    assert_eq!(recorded[1].1.get("reason").map(String::as_str), Some("too_large"));
+    assert_eq!(recorded[1].1.get("needed_bytes").map(String::as_str), Some("2000"));
+    assert_eq!(recorded[1].1.get("limit_bytes").map(String::as_str), Some("1000"));
+    assert_eq!(recorded[2].1.get("reason").map(String::as_str), Some("busy"));
+    assert_eq!(recorded[2].1.get("live_bytes").map(String::as_str), Some("900"));
+}

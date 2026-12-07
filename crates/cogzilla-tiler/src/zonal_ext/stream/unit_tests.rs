@@ -170,7 +170,7 @@ async fn process_zone_batch_evaluates_multiple_features_and_rejects_bad_srid() {
     let wgs84 = CrsModel::from_epsg(4326).unwrap();
     let (effective_crs, _) =
         resolve_zone_crs_and_bbox(Some(&wgs84), None, SpatialFilter::Unrestricted, None).unwrap();
-    let (records, assets) = process_zone_batch(batch, effective_crs.as_ref(), true, 2, &compute)
+    let (records, assets) = process_zone_batch(batch.clone(), effective_crs.as_ref(), true, 2, &compute)
         .await
         .unwrap();
     assert!((records[0].statistics["width"].as_f64().unwrap() - 0.6).abs() < 1e-9);
@@ -179,6 +179,11 @@ async fn process_zone_batch_evaluates_multiple_features_and_rejects_bad_srid() {
     assert_eq!(records[1].id, serde_json::json!(2));
     assert!(records[0].geometry.is_some());
     assert_eq!(assets, vec!["mem://a.tif".to_string()]);
+
+    let mut invalid = batch;
+    invalid[1].geometry = ZoneGeometry::Point([f64::NAN, 0.0]);
+    let err = process_zone_batch(invalid, None, false, 1, &compute).await.unwrap_err();
+    assert!(matches!(err, TilerError::BadRequest(msg) if msg.starts_with("zone feature[1]: ")));
 
     // Unsupported EWKB SRID > u16::MAX returns BadRequest
     let bad = vec![ZoneFeature {

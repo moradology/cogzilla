@@ -232,3 +232,46 @@ fn retype_f32_geotiff_preserves_continuous_u8_and_u16_alpha() {
     let got_u8_alpha: Vec<u8> = u8_body.iter().skip(1).step_by(2).copied().collect();
     assert_eq!(got_u8_alpha, u8_alphas, "uint8 GeoTIFF must preserve continuous 0..=255 alpha");
 }
+
+#[test]
+fn reencode_staged_geotiff_handles_nan_overviews_and_mask_ifd() {
+    let options = GeoTiffWriteOptions {
+        compression: Compression::Deflate,
+        tile_size: Some(16),
+        overviews: true,
+        ..Default::default()
+    };
+    // 32x32 f32 with NaN at (0,0) and 10.0 elsewhere: 2x overview pixel (0,0) must exclude NaN.
+    let mut f32_vals = vec![10.0f32; 32 * 32];
+    f32_vals[0] = f32::NAN;
+    let staged_f32 = encode_geotiff_f32(32, 32, &f32s(&f32_vals), [0.0, 0.0, 32.0, 32.0], 3857, false);
+    let out_f32 = reencode_staged_geotiff_if_needed(staged_f32, options);
+    let idx = crate::parse_cog(&out_f32).unwrap();
+    assert_eq!(idx.ifds.len(), 2);
+    let ovr = &idx.ifds[1];
+    let (off, len) = ovr.tile_byte_range(0, 0, 0).unwrap();
+    let tile = cogzilla_codec::decode_tile_rows_exact_unmasked(
+        &out_f32[off as usize..off as usize + len as usize],
+        &ovr.layout,
+        None,
+        16,
+    )
+    .unwrap();
+    assert_eq!(tile.bands[0].data.get_f64(0), 10.0);
+
+    // Int16 staged TIFF with 1-bit internal mask IFD preserves mask across re-encode.
+    let staged_i16 = retype_f32_geotiff(
+        &encode_geotiff_f32(2, 1, &f32s(&[-2.5, f32::NAN]), [10.0, 40.0, 10.5, 40.25], 4326, true),
+        T::Int16,
+        true,
+    )
+    .unwrap();
+    let out_i16 = reencode_staged_geotiff_if_needed(staged_i16, options);
+    let idx = crate::parse_cog(&out_i16).unwrap();
+    let ifd = idx.full_res();
+    assert_eq!(ifd.sample_type, T::Int16);
+    assert_eq!(ifd.compression, Compression::Deflate);
+    assert!(!ifd.is_stripped);
+    let mask_ifd = ifd.mask_ifd.as_deref().expect("preserved internal mask IFD");
+    assert_eq!(decode_mask_ifd_pixels(&out_i16, mask_ifd).unwrap(), vec![255, 0]);
+}

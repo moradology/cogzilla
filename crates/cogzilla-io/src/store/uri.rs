@@ -20,6 +20,16 @@ pub enum ConditionalBytes {
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn range_error(error: IoError, uri: &str) -> IoError {
+    match error {
+        IoError::SourceChanged { url } if url == "local-file" => IoError::SourceChanged {
+            url: crate::error::redact_http_url(uri),
+        },
+        other => other,
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl ByteStore for CogStore {
     fn decode_working_memory(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         (self.working_mem_configured || !self.working_mem.is_unlimited())
@@ -51,15 +61,31 @@ impl ByteStore for CogStore {
             let src = store.cached_or_open_source(&uri_owned)?;
             src.fetch_range_with_meta(offset, offset.saturating_add(len), val.as_ref())
                 .await
-                .map_err(|e| match e {
-                    IoError::SourceChanged { url } if url == "local-file" => {
-                        IoError::SourceChanged {
-                            url: crate::error::redact_http_url(&uri_owned),
-                        }
-                    }
-                    other => other,
-                })
+                .map_err(|e| range_error(e, &uri_owned))
         }
+    }
+
+    async fn get_ranges(
+        &self,
+        uri: &str,
+        reqs: &[crate::backend::TileByteReq],
+        max_concurrency: usize,
+    ) -> Result<Vec<bytes::Bytes>, IoError> {
+        self.get_ranges_validated(uri, reqs, max_concurrency, None).await
+    }
+
+    async fn get_ranges_validated(
+        &self,
+        uri: &str,
+        reqs: &[crate::backend::TileByteReq],
+        max_concurrency: usize,
+        validator: Option<&crate::backend::RemoteValidator>,
+    ) -> Result<Vec<bytes::Bytes>, IoError> {
+        self.fetch_uri_ranges_with(uri, reqs, Some(max_concurrency), validator, |r| {
+            (r.offset, u64::from(r.len))
+        })
+            .await
+            .map_err(|e| range_error(e, uri))
     }
 
     fn get_suffix(
@@ -74,14 +100,7 @@ impl ByteStore for CogStore {
             let src = store.cached_or_open_source(&uri_owned)?;
             src.fetch_suffix_with_meta(suffix_len)
                 .await
-                .map_err(|e| match e {
-                    IoError::SourceChanged { url } if url == "local-file" => {
-                        IoError::SourceChanged {
-                            url: crate::error::redact_http_url(&uri_owned),
-                        }
-                    }
-                    other => other,
-                })
+                .map_err(|e| range_error(e, &uri_owned))
         }
     }
 
@@ -306,8 +325,7 @@ impl CogStore {
         ranges: &[(u64, u64)],
         validator: Option<&crate::backend::RemoteValidator>,
     ) -> Result<Vec<bytes::Bytes>, IoError> {
-        let pinned = validator.filter(|v| v.is_present());
-        self.fetch_uri_ranges_with(uri, ranges, None, pinned, |&r| r)
+        self.fetch_uri_ranges_with(uri, ranges, None, validator, |&r| r)
             .await
     }
 
@@ -329,18 +347,19 @@ impl CogStore {
         &self,
         uri: &str,
         ranges: &[T],
-        gap_threshold_override: Option<u64>,
+        max_concurrency: Option<usize>,
         validator: Option<&crate::backend::RemoteValidator>,
         to_offset_len: fn(&T) -> (u64, u64),
     ) -> Result<Vec<bytes::Bytes>, IoError> {
         use crate::backend::{TileByteReq, coalesce_ranges};
 
+        let validator = validator.filter(|v| v.is_present());
         self.allowlist.check_url(uri)?;
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
 
-        let source = self.open_source_unchecked(uri)?;
+        let source = self.cached_or_open_source(uri)?;
 
         let mut sparse_bypass = None;
         if !source.is_local() && ranges.len() == 1 && self.range_coalescer.is_enabled() {
@@ -396,10 +415,9 @@ impl CogStore {
             }
         }
 
-        let gap = gap_threshold_override.unwrap_or_else(|| self.range_coalescer.gap_threshold());
         let spans = coalesce_ranges(
             reqs,
-            gap,
+            self.range_coalescer.gap_threshold(),
             self.range_coalescer.max_span_bytes(),
         );
         let mut out = vec![bytes::Bytes::new(); ranges.len()];
@@ -413,7 +431,8 @@ impl CogStore {
                 fetched_spans.push((span, resp));
             }
         } else {
-            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+            let concurrency = max_concurrency.unwrap_or(8).clamp(1, spans.len());
+            let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
             let mut join_set = tokio::task::JoinSet::new();
             for span in spans {
                 let src = source.clone();

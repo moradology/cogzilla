@@ -128,7 +128,7 @@ pub fn may_be_f32_array(data: &[u8]) -> bool {
 
 /// An array the renderers wrote in float32, as `.npy` or as a GeoTIFF, rewritten in `kind`.
 ///
-/// Returns `data` unchanged if `kind` is `None` or if decoding/retyping fails.
+/// On fallback, staged TIFFs keep their sample type and receive the requested encoding.
 pub fn array_in_its_type(
     data: Bytes,
     kind: Option<SampleType>,
@@ -141,7 +141,7 @@ pub fn array_in_its_type(
 /// [`array_in_its_type`], each value first rounded by `rounding` and put in `kind` as
 /// numpy's `astype` puts it ([`crate::array_type::astype`]).
 ///
-/// Returns `data` unchanged if `kind` is `None` or if decoding/retyping fails.
+/// On fallback, staged TIFFs keep their sample type and receive the requested encoding.
 pub fn array_in_its_type_rounded(
     data: Bytes,
     kind: Option<SampleType>,
@@ -150,7 +150,8 @@ pub fn array_in_its_type_rounded(
     rounding: Option<fn(f64) -> f64>,
     tiff_options: GeoTiffWriteOptions,
 ) -> Bytes {
-    let Some(kind) = kind else { return data };
+    let fallback = |data| cogzilla_tiff::geotiff::reencode_staged_geotiff_if_needed(data, tiff_options);
+    let Some(kind) = kind else { return fallback(data) };
     let prepare = |v: f64| match rounding {
         Some(round) => astype(kind, round(v)),
         None => v,
@@ -167,7 +168,7 @@ pub fn array_in_its_type_rounded(
     } else {
         cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, prepare)
     };
-    typed.unwrap_or(data)
+    typed.unwrap_or_else(|| fallback(data))
 }
 
 /// Returns `Some(max_sample)` when `cog` is a single-band unsigned >8-bit (`Uint12` / `Uint16`)

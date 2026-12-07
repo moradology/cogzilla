@@ -30,6 +30,14 @@ struct Args {
     #[arg(long)]
     tile_cache_mb: Option<usize>,
 
+    /// Total Zarr byte-cache size in MiB (overrides COGZILLA_ZARR_CACHE_MB, default 144; 0 disables)
+    #[arg(long)]
+    zarr_cache_mb: Option<usize>,
+
+    /// Total PMTiles byte-cache size in MiB (overrides COGZILLA_PMTILES_CACHE_MB, default 80; 0 disables)
+    #[arg(long)]
+    pmtiles_cache_mb: Option<usize>,
+
     /// Optional directory for persistent compressed-block cache (tier 2, local disk/NVMe; overrides COGZILLA_DISK_CACHE_DIR)
     #[arg(long)]
     disk_cache_dir: Option<PathBuf>,
@@ -72,6 +80,8 @@ impl Args {
         CliOverrides {
             cache_mb: self.cache_mb,
             tile_cache_mb: self.tile_cache_mb,
+            zarr_cache_mb: self.zarr_cache_mb,
+            pmtiles_cache_mb: self.pmtiles_cache_mb,
             disk_cache_mb: self.disk_cache_mb,
             disk_cache_dir: self.disk_cache_dir.clone(),
             mosaics: self.mosaics.clone(),
