@@ -1238,134 +1238,141 @@ pub fn zstd_to_vec(src: &[u8], expected: usize) -> Result<Vec<u8>, CodecError> {
     }
 }
 
-/// Stream-decompress a Zstd frame through an L2-resident scratch buffer, invoking
-/// `on_chunk(offset, bytes)` for each decoded slice in order while validating full-frame
-/// integrity and enforcing `max_out`.
-#[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
-pub fn zstd_stream_scan(
-    src: &[u8],
-    max_out: usize,
-    mut on_chunk: impl FnMut(usize, &[u8]),
-) -> Result<usize, CodecError> {
-    validate_zstd_header(src, max_out)?;
-    struct DctxResetGuard(*mut zstd_sys::ZSTD_DCtx);
-    impl Drop for DctxResetGuard {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is a valid thread-local `ZSTD_DCtx`; resetting session state
-            // leaves it clean for subsequent single-shot or streaming calls.
-            unsafe {
-                zstd_sys::ZSTD_DCtx_reset(
-                    self.0,
-                    zstd_sys::ZSTD_ResetDirective::ZSTD_reset_session_only,
-                );
-            }
+#[cfg(feature = "zstd")]
+fn check_zstd_prefix_bounds(
+    fcs: u64,
+    dst_len: usize,
+    expected_frame_size: Option<usize>,
+) -> Result<bool, CodecError> {
+    if let Some(exp) = expected_frame_size {
+        if fcs > exp as u64 {
+            return Err(CodecError::SizeMismatch {
+                expected: exp,
+                got: usize::try_from(fcs).unwrap_or(usize::MAX),
+            });
+        }
+        if fcs < exp as u64 {
+            // Could be the first frame of a concatenated multi-frame stream: fall back.
+            return Ok(false);
         }
     }
-    // SAFETY: `ZSTD_DStreamOutSize` is a pure constant query (typically 128 KiB).
-    let buf_len = unsafe { zstd_sys::ZSTD_DStreamOutSize() }.clamp(16 * 1024, 256 * 1024);
-    let mut out_scratch = vec![0u8; buf_len];
+    Ok((dst_len as u64) <= fcs)
+}
 
+/// Stream-decompress the first `dst.len()` uncompressed bytes from a compressed prefix `src` of a
+/// single Zstd data frame without content checksums (`Content_Checksum_flag == 0`).
+///
+/// Returns `Ok(Some(dst.len()))` when filled, `Ok(None)` when the frame cannot be satisfied from
+/// a prefix (skippable/multi-frame, checksummed, or truncated prefix), or `Err(_)` on corrupt data.
+#[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
+pub fn zstd_prefix_into(
+    src: &[u8],
+    dst: &mut [u8],
+    expected_frame_size: Option<usize>,
+) -> Result<Option<usize>, CodecError> {
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    if src.len() < 5 || src[0..4] != ZSTD_MAGIC || (src[4] & 0x04) != 0 {
+        return Ok(None);
+    }
+    // SAFETY: `src` is non-empty and starts with the 4-byte Zstd magic.
+    let fcs = unsafe { zstd_sys::ZSTD_getFrameContentSize(src.as_ptr().cast(), src.len()) };
+    if fcs == zstd_sys::ZSTD_CONTENTSIZE_ERROR as u64 {
+        return Err(CodecError::ZstdHeader("corrupt zstd frame header"));
+    }
+    if fcs != zstd_sys::ZSTD_CONTENTSIZE_UNKNOWN as u64
+        && !check_zstd_prefix_bounds(fcs, dst.len(), expected_frame_size)?
+    {
+        return Ok(None);
+    }
+    if dst.is_empty() {
+        return Ok(Some(0));
+    }
     CODEC_STATE.with(|cell| {
         let state = cell.borrow_mut();
-        let dctx = state.zstd_dctx;
-        // SAFETY: Reset session state before beginning streaming decompression.
+        struct ResetGuard(*mut zstd_sys::ZSTD_DCtx);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` is the live thread-local `ZSTD_DCtx`.
+                unsafe {
+                    zstd_sys::ZSTD_DCtx_reset(
+                        self.0,
+                        zstd_sys::ZSTD_ResetDirective::ZSTD_reset_session_only,
+                    );
+                }
+            }
+        }
+        // SAFETY: `state.zstd_dctx` is a valid thread-local `ZSTD_DCtx`.
         unsafe {
             zstd_sys::ZSTD_DCtx_reset(
-                dctx,
+                state.zstd_dctx,
                 zstd_sys::ZSTD_ResetDirective::ZSTD_reset_session_only,
             );
         }
-        let _reset_guard = DctxResetGuard(dctx);
-
-        let mut in_buf = zstd_sys::ZSTD_inBuffer {
-            src: src.as_ptr().cast(),
-            size: src.len(),
-            pos: 0,
-        };
-        let mut total = 0usize;
-        let mut last_rc = 1usize;
-
-        while in_buf.pos < in_buf.size || last_rc != 0 {
-            let mut out_buf = zstd_sys::ZSTD_outBuffer {
-                dst: out_scratch.as_mut_ptr().cast(),
-                size: out_scratch.len(),
-                pos: 0,
-            };
-            // SAFETY: `dctx` is valid and uniquely borrowed via `CODEC_STATE`, `out_scratch` is
-            // writable for `out_scratch.len()` bytes, and `src` is readable for `src.len()` bytes.
-            let rc = unsafe { zstd_sys::ZSTD_decompressStream(dctx, &mut out_buf, &mut in_buf) };
+        let _guard = ResetGuard(state.zstd_dctx);
+        let mut input = zstd_sys::ZSTD_inBuffer { src: src.as_ptr().cast(), size: src.len(), pos: 0 };
+        let mut output = zstd_sys::ZSTD_outBuffer { dst: dst.as_mut_ptr().cast(), size: dst.len(), pos: 0 };
+        while output.pos < dst.len() {
+            let (prev_in, prev_out) = (input.pos, output.pos);
+            // SAFETY: `state.zstd_dctx`, `output.dst[..dst.len()]`, and `input.src[..src.len()]` are valid.
+            let rc = unsafe { zstd_sys::ZSTD_decompressStream(state.zstd_dctx, &mut output, &mut input) };
             // SAFETY: `ZSTD_isError` inspects the return code only.
             if unsafe { zstd_sys::ZSTD_isError(rc) } != 0 {
                 return Err(CodecError::Zstd(rc));
             }
-            last_rc = rc;
-            if out_buf.pos > 0 {
-                let next = total.checked_add(out_buf.pos).ok_or(CodecError::SizeMismatch {
-                    expected: max_out,
-                    got: usize::MAX,
-                })?;
-                if next > max_out {
-                    return Err(CodecError::SizeMismatch {
-                        expected: max_out,
-                        got: next,
-                    });
-                }
-                on_chunk(total, &out_scratch[..out_buf.pos]);
-                total = next;
-            } else if in_buf.pos == in_buf.size && rc != 0 {
-                return Err(CodecError::ZstdHeader("truncated zstd frame"));
+            if output.pos == dst.len() {
+                return Ok(Some(output.pos));
+            }
+            if rc == 0 || (input.pos == prev_in && output.pos == prev_out) {
+                return Ok(None);
             }
         }
-
-        Ok(total)
+        Ok(Some(output.pos))
     })
 }
 
-/// Stream-decompress a Zstd frame through a scratch buffer (pure-Rust `ruzstd` fallback).
+/// Pure-Rust `ruzstd` fallback for [`zstd_prefix_into`].
 #[cfg(all(
     feature = "zstd",
     not(all(feature = "c-codecs", not(target_arch = "wasm32")))
 ))]
-pub fn zstd_stream_scan(
+pub fn zstd_prefix_into(
     src: &[u8],
-    max_out: usize,
-    mut on_chunk: impl FnMut(usize, &[u8]),
-) -> Result<usize, CodecError> {
+    dst: &mut [u8],
+    expected_frame_size: Option<usize>,
+) -> Result<Option<usize>, CodecError> {
     use std::io::Read;
-    validate_zstd_header(src, max_out)?;
-    let mut dec = ruzstd::decoding::StreamingDecoder::new(src)
-        .map_err(|_| CodecError::ZstdHeader("corrupt zstd frame header"))?;
-    let mut out_scratch = vec![0u8; 64 * 1024];
-    let mut total = 0usize;
-    loop {
-        let n = dec.read(&mut out_scratch).map_err(|_| CodecError::Zstd(1))?;
-        if n == 0 {
-            return Ok(total);
-        }
-        let next = total.checked_add(n).ok_or(CodecError::SizeMismatch {
-            expected: max_out,
-            got: usize::MAX,
-        })?;
-        if next > max_out {
-            return Err(CodecError::SizeMismatch {
-                expected: max_out,
-                got: next,
-            });
-        }
-        on_chunk(total, &out_scratch[..n]);
-        total = next;
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    if src.len() < 5 || src[0..4] != ZSTD_MAGIC || (src[4] & 0x04) != 0 {
+        return Ok(None);
     }
+    if dst.is_empty() {
+        return Ok(Some(0));
+    }
+    let Ok(mut dec) = ruzstd::decoding::StreamingDecoder::new(src) else {
+        return Ok(None);
+    };
+    if let Some(fcs) = dec.frame_header().frame_content_size()
+        && !check_zstd_prefix_bounds(fcs, dst.len(), expected_frame_size)?
+    {
+        return Ok(None);
+    }
+    let mut total = 0usize;
+    while total < dst.len() {
+        match dec.read(&mut dst[total..]) {
+            Ok(0) | Err(_) => return Ok(None),
+            Ok(n) => total += n,
+        }
+    }
+    Ok(Some(total))
 }
 
 #[cfg(not(feature = "zstd"))]
-pub fn zstd_stream_scan(
+pub fn zstd_prefix_into(
     _src: &[u8],
-    _max_out: usize,
-    _on_chunk: impl FnMut(usize, &[u8]),
-) -> Result<usize, CodecError> {
-    Err(CodecError::Unsupported(
-        "zstd decompression requires the `zstd` feature".into(),
-    ))
+    _dst: &mut [u8],
+    _expected_frame_size: Option<usize>,
+) -> Result<Option<usize>, CodecError> {
+    Ok(None)
 }
 
 /// Decompress a Brotli stream into an owned `Vec<u8>`, enforcing an upper cap of `max_bytes`.

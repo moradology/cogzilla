@@ -1447,6 +1447,129 @@ impl PlaneSlicePlan {
         Cow::Owned(plane)
     }
 
+    /// Upper bound (exclusive) of the uncompressed byte range touched by this 2-D plane.
+    pub(crate) fn plane_end_bytes(&self) -> Option<usize> {
+        if self.ch == 0 || self.cw == 0 {
+            return Some(self.base_bytes);
+        }
+        let y_span = (self.ch - 1).checked_mul(self.y_stride_bytes)?;
+        let x_span = (self.cw - 1).checked_mul(self.x_stride_bytes)?;
+        self.base_bytes
+            .checked_add(y_span)?
+            .checked_add(x_span)?
+            .checked_add(self.elem_size)
+    }
+
+    /// Bounded compressed prefix size (in bytes) sufficient to extract this 2-D plane from a
+    /// sharded inner chunk without downloading trailing unselected bands/timesteps.
+    pub(crate) fn max_prefix_bytes(&self) -> Option<u64> {
+        if !self.outer_checksums.is_empty() || self.ch == 0 || self.cw == 0 {
+            return None;
+        }
+        let end_bytes = self.plane_end_bytes()?;
+        if end_bytes == 0 || end_bytes > self.wire_total_bytes / 2 {
+            return None;
+        }
+        const BLOCK_MAX: usize = 128 * 1024;
+        let bound = match self.compressor {
+            Some(Compressor::Zstd) => {
+                let n_blocks = end_bytes.div_ceil(BLOCK_MAX);
+                18usize.checked_add(n_blocks.checked_mul(BLOCK_MAX + 3)?)?
+            }
+            Some(Compressor::Blosc) => {
+                let n_blocks = end_bytes.div_ceil(BLOCK_MAX);
+                4096usize.checked_add(n_blocks.checked_mul(BLOCK_MAX + 16)?)?
+            }
+            None => end_bytes,
+            _ => return None,
+        };
+        Some(bound as u64)
+    }
+
+    /// Attempt to extract the 2-D plane from a compressed prefix `prefix` of a sharded inner chunk
+    /// whose full on-disk length is `full_compressed_len`. Returns `Ok(None)` when the prefix is
+    /// insufficient so the caller falls back cleanly to fetching the full inner chunk.
+    pub(crate) fn try_extract_plane_from_prefix(
+        &self,
+        prefix: &[u8],
+        full_compressed_len: u64,
+        chunk_key: &str,
+    ) -> Result<Option<Vec<u8>>, ZarrError> {
+        if !self.outer_checksums.is_empty() {
+            return Ok(None);
+        }
+        let Some(end_bytes) = self.plane_end_bytes() else {
+            return Ok(None);
+        };
+        match self.compressor {
+            None => {
+                if full_compressed_len != self.wire_total_bytes as u64 || prefix.len() < end_bytes {
+                    return Ok(None);
+                }
+                Ok(Some(self.gather_plane_bytes(prefix, self.base_bytes).into_owned()))
+            }
+            Some(Compressor::Zstd) => {
+                let mut decoded = vec![0u8; end_bytes];
+                match cogzilla_codec::zstd_prefix_into(prefix, &mut decoded, Some(self.wire_total_bytes)) {
+                    Ok(Some(n)) if n == end_bytes => {
+                        let plane_len = self.ch * self.cw * self.elem_size;
+                        if self.base_bytes == 0
+                            && self.x_stride_bytes == self.elem_size
+                            && self.y_stride_bytes == self.cw * self.elem_size
+                            && end_bytes == plane_len
+                        {
+                            if let Some(endian) = self.swap_from {
+                                convert_endian_to_native(&mut decoded, self.dtype.component_bytes(), endian);
+                            }
+                            Ok(Some(decoded))
+                        } else {
+                            Ok(Some(self.gather_plane_bytes(&decoded, self.base_bytes).into_owned()))
+                        }
+                    }
+                    Ok(_) => Ok(None),
+                    Err(e) => Err(ZarrError::Codec {
+                        codec: "zstd".into(),
+                        chunk_key: chunk_key.to_string(),
+                        detail: e.to_string(),
+                    }),
+                }
+            }
+            Some(Compressor::Blosc) => {
+                let Some(dec) = crate::blosc::BloscBlockDecoder::open_prefix(
+                    prefix,
+                    full_compressed_len,
+                    self.wire_total_bytes,
+                    chunk_key,
+                )? else {
+                    return Ok(None);
+                };
+                let bsize = dec.blocksize();
+                if self.ch == 0
+                    || self.cw == 0
+                    || self.y_stride_bytes == 0
+                    || self.x_stride_bytes == 0
+                    || !bsize.is_multiple_of(self.elem_size)
+                    || !dec.nbytes().is_multiple_of(self.elem_size)
+                    || !self.base_bytes.is_multiple_of(self.elem_size)
+                    || !self.y_stride_bytes.is_multiple_of(self.elem_size)
+                    || !self.x_stride_bytes.is_multiple_of(self.elem_size)
+                {
+                    return Ok(None);
+                }
+                let j_start = self.base_bytes / bsize;
+                let j_end = ((end_bytes.saturating_sub(1)) / bsize).min(dec.nblocks().saturating_sub(1));
+                for j in j_start..=j_end {
+                    if !dec.block_in_prefix(j) {
+                        return Ok(None);
+                    }
+                }
+                self.stream_blosc_block_range_to_plane_bytes(&dec, j_start..=j_end, chunk_key)
+                    .map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Stream one L2-resident Blosc block at a time, validating every block in the chunk
     /// (preserving whole-chunk corruption semantics) while scattering only intersecting pixels
     /// into a contiguous 2-D plane (avoiding full-volume allocation and transpose).
@@ -1455,9 +1578,25 @@ impl PlaneSlicePlan {
         dec: &crate::blosc::BloscBlockDecoder<'_>,
         chunk_key: &str,
     ) -> Result<Vec<u8>, ZarrError> {
+        self.stream_blosc_block_range_to_plane_bytes(
+            dec,
+            0..=dec.nblocks().saturating_sub(1),
+            chunk_key,
+        )
+    }
+
+    fn stream_blosc_block_range_to_plane_bytes(
+        &self,
+        dec: &crate::blosc::BloscBlockDecoder<'_>,
+        block_range: std::ops::RangeInclusive<usize>,
+        chunk_key: &str,
+    ) -> Result<Vec<u8>, ZarrError> {
         let elem_size = self.elem_size;
         let cw = self.cw;
         let mut plane = vec![0u8; self.ch * cw * elem_size];
+        if dec.nblocks() == 0 {
+            return Ok(plane);
+        }
 
         let (outer_len, outer_stride, inner_len, inner_stride, outer_is_y) =
             if self.y_stride_bytes >= self.x_stride_bytes {
@@ -1471,7 +1610,7 @@ impl PlaneSlicePlan {
         let mut scratch = crate::blosc::BloscScratch::default();
         let mut block_buf = vec![0u8; dec.max_block_len()];
 
-        for j in 0..dec.nblocks() {
+        for j in block_range {
             // Always decode every block into bounded L2 scratch so corrupt blocks anywhere in
             // the chunk surface the exact same error as full-chunk decode.
             let cur_bsize = dec.decode_block_into(j, &mut block_buf, &mut scratch, chunk_key)?;
@@ -1584,50 +1723,6 @@ impl PlaneSlicePlan {
                     self.gather_plane_bytes(&decoded, self.base_bytes)
                         .into_owned(),
                 ))
-            }
-            Some(Compressor::Zstd)
-                if self.x_stride_bytes == self.elem_size
-                    && self.y_stride_bytes == self.cw.saturating_mul(self.elem_size) =>
-            {
-                let plane_len = self
-                    .ch
-                    .saturating_mul(self.cw)
-                    .saturating_mul(self.elem_size);
-                let plane_start = self.base_bytes;
-                let plane_end = plane_start.saturating_add(plane_len);
-                let mut plane = vec![0u8; plane_len];
-                let total = cogzilla_codec::zstd_stream_scan(
-                    payload,
-                    self.wire_total_bytes,
-                    |off, chunk| {
-                        let c_end = off + chunk.len();
-                        let lo = off.max(plane_start);
-                        let hi = c_end.min(plane_end);
-                        if lo < hi {
-                            plane[lo - plane_start..hi - plane_start]
-                                .copy_from_slice(&chunk[lo - off..hi - off]);
-                        }
-                    },
-                )
-                .map_err(|e| ZarrError::Codec {
-                    codec: "zstd".into(),
-                    chunk_key: chunk_key.to_string(),
-                    detail: e.to_string(),
-                })?;
-                if total != self.wire_total_bytes {
-                    return Err(ZarrError::Codec {
-                        codec: "chunk".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!(
-                            "decoded chunk len {total} does not match expected {}",
-                            self.wire_total_bytes
-                        ),
-                    });
-                }
-                if let Some(endian) = self.swap_from {
-                    convert_endian_to_native(&mut plane, self.dtype.component_bytes(), endian);
-                }
-                Ok(Cow::Owned(plane))
             }
             Some(comp) => {
                 let decoded = self.decompress_single_frame(comp, payload, chunk_key)?;

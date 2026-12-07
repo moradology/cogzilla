@@ -19,8 +19,9 @@ use crate::codecs::{PlaneSlicePlan, max_decoded_bytes_per_sample};
 use cogzilla_rt::work::CancelProbe;
 use crate::decode_pool::{DecodeWork, decode_parallel};
 use crate::sharding::{
-    ShardIndexCache, ShardingConfig, decode_sharded_inner_chunk, fetch_sharded_inner_chunk_raw,
-    fetch_sharded_raw_batch_with_meta,
+    ShardIndexCache, ShardedRawChunk, ShardingConfig, decode_sharded_inner_chunk,
+    fetch_sharded_inner_chunk_raw, fetch_sharded_raw_batch_with_meta,
+    fetch_sharded_raw_batch_with_meta_and_prefix,
 };
 use crate::temporal::{
     TemporalOp, TemporalParams, TemporalSample, TemporalSlice, TileTemporalAccumulator,
@@ -1742,15 +1743,35 @@ where
         key: String,
         raw: Vec<u8>,
         validator: Option<String>,
+        full_compressed_len: Option<u64>,
     }
+    let sharded_prefix_plan = if sharding.is_some() {
+        PlaneSlicePlan::try_compile(
+            meta,
+            effective_chunk_shape,
+            effective_codecs,
+            dims.y_axis,
+            dims.x_axis,
+            &local_non_spatial,
+            prefix,
+        )?
+        .filter(|p| p.max_prefix_bytes().is_some())
+    } else {
+        None
+    };
+    let max_prefix_bytes = sharded_prefix_plan
+        .as_ref()
+        .and_then(PlaneSlicePlan::max_prefix_bytes);
+
+    type FlightLeader<'a> = Option<Box<dyn crate::DecodedChunkFlightLeader + 'a>>;
     let decode_and_store_batch =
         |fetched: Vec<FetchedChunkItem>,
-         leaders: Vec<Option<Box<dyn crate::DecodedChunkFlightLeader + '_>>>,
+         leaders: &mut [FlightLeader<'_>],
          blocks: &mut [Option<T>]|
-         -> Result<(), ZarrError> {
+         -> Result<Vec<(usize, usize)>, ZarrError> {
             probe.check()?;
             if fetched.is_empty() {
-                return Ok(());
+                return Ok(Vec::new());
             }
             let plane_plan = if !cache_decoded
                 || cache_plane_only
@@ -1770,6 +1791,7 @@ where
             };
             let work = DecodeWork::new(effective_codecs, fetched.len(), decoded_chunk_bytes);
             let plan_ref = plane_plan.as_ref();
+            let prefix_plan_ref = sharded_prefix_plan.as_ref();
             let sharding_ref = sharding.as_deref();
             let results = run_decode_blocking(|| {
                 decode_parallel(fetched, work, |item| {
@@ -1782,9 +1804,25 @@ where
                         key,
                         raw,
                         validator,
+                        full_compressed_len,
                     } = item;
                     let valid_w = ifd_w.saturating_sub(tx.saturating_mul(tile_w)).min(tile_w);
                     let valid_h = ifd_h.saturating_sub(ty.saturating_mul(tile_h)).min(tile_h);
+                    if let (Some(plan), Some(full_len)) = (prefix_plan_ref, full_compressed_len) {
+                        let Some(plane) =
+                            plan.try_extract_plane_from_prefix(&raw, full_len, &key)?
+                        else {
+                            return Ok::<_, ZarrError>((slot, None, None));
+                        };
+                        let band = decode_plane(&plane, valid_w, valid_h);
+                        let cached = cache_plane_only.then(|| {
+                            (
+                                cache_key.unwrap_or(key),
+                                Arc::new(crate::ValidatedChunkEntry::new(plane, validator)),
+                            )
+                        });
+                        return Ok::<_, ZarrError>((slot, cached, Some(band)));
+                    }
                     if let Some(plan) = plan_ref {
                         let plane = plan.extract_plane_bytes(&raw, &key)?;
                         let band = decode_plane(plane.as_ref(), valid_w, valid_h);
@@ -1797,7 +1835,7 @@ where
                                 )),
                             )
                         });
-                        return Ok::<_, ZarrError>((slot, cached, band));
+                        return Ok::<_, ZarrError>((slot, cached, Some(band)));
                     }
                     let decoded_vec = decode_nd_chunk_raw(meta, sharding_ref, &raw, &key)?;
                     if cache_plane_only {
@@ -1815,7 +1853,7 @@ where
                             cache_key.unwrap_or(key),
                             Arc::new(crate::ValidatedChunkEntry::new(plane, validator)),
                         ));
-                        return Ok::<_, ZarrError>((slot, cached, band));
+                        return Ok::<_, ZarrError>((slot, cached, Some(band)));
                     }
                     let band = extract_warm_plane(tx, ty, &decoded_vec)?;
                     let cached = cache_decoded.then(|| {
@@ -1824,33 +1862,39 @@ where
                             Arc::new(crate::ValidatedChunkEntry::new(decoded_vec, validator)),
                         )
                     });
-                    Ok::<_, ZarrError>((slot, cached, band))
+                    Ok::<_, ZarrError>((slot, cached, Some(band)))
                 })
             });
-            for (result, leader) in results.into_iter().zip(leaders) {
-                let (slot, cached, band) = result?;
+            let mut prefix_fallbacks = Vec::new();
+            for (idx, (result, leader)) in results.into_iter().zip(leaders.iter_mut()).enumerate() {
+                let (slot, cached, band_opt) = result?;
+                let Some(band) = band_opt else {
+                    // Prefix did not cover the target plane: preserve leader in `leaders[idx]`.
+                    prefix_fallbacks.push((slot, idx));
+                    continue;
+                };
                 if let Some((cache_key, entry)) = cached {
-                    if let Some(leader) = leader {
+                    if let Some(leader) = leader.take() {
                         leader.finish(crate::DecodedFlightResult::Ready(entry));
                     } else {
                         store.put_decoded_chunk_at(&cache_key, cache_token, entry);
                     }
-                } else if let Some(leader) = leader {
+                } else if let Some(leader) = leader.take() {
                     leader.finish(crate::DecodedFlightResult::Failed);
                 }
                 blocks[slot] = Some(band);
             }
-            Ok(())
+            Ok(prefix_fallbacks)
         };
 
-    let batch_size = if cache_plane_only {
-        concurrency
-            .clamp(4, 8)
-            .min(((16 * 1024 * 1024) / plane_bytes.max(1)).max(1))
+    let batch_size = if max_prefix_bytes.is_some() || cache_plane_only {
+        let cap = if max_prefix_bytes.is_some() { concurrency.max(32) } else { concurrency.clamp(4, 8) };
+        cap.min(((16 * 1024 * 1024) / plane_bytes.max(1)).max(1))
     } else {
         crate::virtual_store::chunk_batch_size(concurrency, decoded_chunk_bytes)
     };
     if let Some(ref scfg) = sharding {
+        #[derive(Clone)]
         struct ShardedJob {
             slot: usize,
             tx: u32,
@@ -1897,9 +1941,9 @@ where
         }
 
         let to_fetched = |job: ShardedJob,
-                          raw_opt: Option<(Vec<u8>, String)>,
+                          raw_opt: Option<ShardedRawChunk>,
                           shard_meta: &HashMap<String, crate::sharding::ShardFetchMeta>| {
-            raw_opt.map(|(raw, key)| {
+            raw_opt.map(|chunk| {
                 let validator = shard_meta
                     .get(&job.shard_key)
                     .and_then(|m| m.validator.clone());
@@ -1908,9 +1952,10 @@ where
                     tx: job.tx,
                     ty: job.ty,
                     cache_key: Some(job.cache_key),
-                    key,
-                    raw,
+                    key: chunk.key,
+                    raw: chunk.raw,
                     validator,
+                    full_compressed_len: chunk.full_compressed_len,
                 }
             })
         };
@@ -1997,6 +2042,7 @@ where
             });
 
             let mut refetch_all: Vec<ShardedJob> = Vec::new();
+            let mut prefix_retry: Vec<(ShardedJob, FlightLeader<'_>)> = Vec::new();
             let mut misses_iter = misses.into_iter();
             loop {
                 probe.check()?;
@@ -2006,7 +2052,7 @@ where
                 }
                 let inner_indices: Vec<Vec<u64>> =
                     batch.iter().map(|(j, _)| j.chunk_coords.clone()).collect();
-                let (raw_slots, shard_meta) = fetch_sharded_raw_batch_with_meta(
+                let (raw_slots, shard_meta) = fetch_sharded_raw_batch_with_meta_and_prefix(
                     store,
                     prefix,
                     meta,
@@ -2014,6 +2060,7 @@ where
                     &index_cache,
                     &inner_indices,
                     concurrency,
+                    max_prefix_bytes,
                 )
                 .await?;
 
@@ -2034,18 +2081,68 @@ where
 
                 let mut consistent_fetched: Vec<FetchedChunkItem> = Vec::new();
                 let mut consistent_leaders = Vec::new();
+                let mut prefix_jobs: HashMap<usize, ShardedJob> = HashMap::new();
                 for ((job, leader), raw_opt) in batch.into_iter().zip(raw_slots) {
                     if conflicted.contains(job.shard_key.as_str()) {
                         drop(leader);
                         refetch_all.push(job);
-                    } else if let Some(item) = to_fetched(job, raw_opt, &shard_meta) {
-                        consistent_fetched.push(item);
-                        consistent_leaders.push(leader);
+                    } else if let Some(chunk) = raw_opt {
+                        if chunk.full_compressed_len.is_some() {
+                            prefix_jobs.insert(job.slot, job.clone());
+                        }
+                        if let Some(item) = to_fetched(job, Some(chunk), &shard_meta) {
+                            consistent_fetched.push(item);
+                            consistent_leaders.push(leader);
+                        }
                     } else if let Some(leader) = leader {
                         leader.finish(crate::DecodedFlightResult::Missing);
                     }
                 }
-                decode_and_store_batch(consistent_fetched, consistent_leaders, &mut blocks)?;
+                let fallbacks =
+                    decode_and_store_batch(consistent_fetched, &mut consistent_leaders, &mut blocks)?;
+                for (slot, idx) in fallbacks {
+                    if let Some(job) = prefix_jobs.remove(&slot) {
+                        prefix_retry.push((job, consistent_leaders[idx].take()));
+                    }
+                }
+            }
+
+            // Complete any prefix-decode fallbacks with full inner-chunk fetches BEFORE awaiting
+            // followers so every owned singleflight leader publishes cleanly (deadlock-free).
+            let mut prefix_retries = prefix_retry.into_iter();
+            let full_batch_size =
+                crate::virtual_store::chunk_batch_size(concurrency, decoded_chunk_bytes);
+            loop {
+                probe.check()?;
+                let retry_batch: Vec<_> = prefix_retries.by_ref().take(full_batch_size).collect();
+                if retry_batch.is_empty() {
+                    break;
+                }
+                let all_indices: Vec<Vec<u64>> =
+                    retry_batch.iter().map(|(j, _)| j.chunk_coords.clone()).collect();
+                let (full_raw, full_meta) = fetch_sharded_raw_batch_with_meta_and_prefix(
+                    store,
+                    prefix,
+                    meta,
+                    scfg,
+                    &index_cache,
+                    &all_indices,
+                    concurrency,
+                    None,
+                )
+                .await?;
+                crate::sharding::check_batch_revisions(&mut revisions, &full_meta)?;
+                let mut fetched = Vec::with_capacity(retry_batch.len());
+                let mut leaders = Vec::with_capacity(retry_batch.len());
+                for ((job, leader), raw_opt) in retry_batch.into_iter().zip(full_raw) {
+                    if let Some(item) = to_fetched(job, raw_opt, &full_meta) {
+                        fetched.push(item);
+                        leaders.push(leader);
+                    } else if let Some(leader) = leader {
+                        leader.finish(crate::DecodedFlightResult::Missing);
+                    }
+                }
+                let _ = decode_and_store_batch(fetched, &mut leaders, &mut blocks)?;
             }
 
             // Await any joined follower flights ONLY AFTER all owned leaders above have finished
@@ -2089,13 +2186,13 @@ where
             let mut retries = refetch_all.into_iter();
             loop {
                 probe.check()?;
-                let refetch_batch: Vec<_> = retries.by_ref().take(batch_size).collect();
+                let refetch_batch: Vec<_> = retries.by_ref().take(full_batch_size).collect();
                 if refetch_batch.is_empty() {
                     break;
                 }
                 let all_indices: Vec<Vec<u64>> =
                     refetch_batch.iter().map(|j| j.chunk_coords.clone()).collect();
-                let (final_raw, final_meta) = fetch_sharded_raw_batch_with_meta(
+                let (final_raw, final_meta) = fetch_sharded_raw_batch_with_meta_and_prefix(
                     store,
                     prefix,
                     meta,
@@ -2103,6 +2200,7 @@ where
                     &index_cache,
                     &all_indices,
                     concurrency,
+                    None,
                 )
                 .await?;
                 crate::sharding::check_batch_revisions(&mut revisions, &final_meta)?;
@@ -2111,8 +2209,8 @@ where
                     .zip(final_raw)
                     .filter_map(|(job, raw_opt)| to_fetched(job, raw_opt, &final_meta))
                     .collect();
-                let no_leaders = (0..fetched.len()).map(|_| None).collect();
-                decode_and_store_batch(fetched, no_leaders, &mut blocks)?;
+                let mut no_leaders: Vec<FlightLeader<'_>> = (0..fetched.len()).map(|_| None).collect();
+                let _ = decode_and_store_batch(fetched, &mut no_leaders, &mut blocks)?;
             }
 
             pending = retry_jobs;
@@ -2236,13 +2334,14 @@ where
                             key: job.key,
                             raw,
                             validator: None,
+                            full_compressed_len: None,
                         });
                         leaders.push(leader);
                     } else if let Some(leader) = leader {
                         leader.finish(crate::DecodedFlightResult::Missing);
                     }
                 }
-                decode_and_store_batch(fetched, leaders, &mut blocks)?;
+                let _ = decode_and_store_batch(fetched, &mut leaders, &mut blocks)?;
             }
 
             let mut retry_jobs = Vec::new();

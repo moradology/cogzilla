@@ -1,12 +1,15 @@
 use cogzilla_io::{EntryBudget, StampedMapEvictTarget, SyncMap};
 use cogzilla_zarr::{
-    ArrayMeta, GroupView, MultiscalePyramid, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore,
-    resolve_geo,
+    ArrayMeta, CoordValues, GroupView, MultiscalePyramid, ZarrError, ZarrGeo, ZarrHierarchy,
+    ZarrStore, read_coord_1d_values, resolve_geo,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{MAX_ZARR_GEO_CACHE_ENTRIES, ZarrCaches, ZarrSourceRevision};
+
+/// Maximum estimated memory size of a single 1-D coordinate array cached in [`ZarrGeoCache`].
+const MAX_CACHED_COORD_1D_BYTES: usize = 16 * 1024 * 1024;
 
 struct ZarrGeoEntry {
     value: Arc<ZarrGeo>,
@@ -20,6 +23,10 @@ pub struct ZarrGeoCache {
     pub(super) epoch_gate: cogzilla_io::EpochGate<(String, String)>,
     /// Per-store-validator cache of discovered [`MultiscalePyramid`] keyed by `variable.unwrap_or("")` (#956).
     pub(super) multiscales: SyncMap<String, Option<Arc<MultiscalePyramid>>>,
+    /// Per-store-validator singleflighted cache of decoded 1-D non-spatial coordinate arrays
+    /// (e.g. `time`, `band`, `init_time`, `lead_time`) keyed by array prefix.
+    pub(super) coord_1d: SyncMap<String, Arc<CoordValues>>,
+    pub(super) coord_gate: cogzilla_io::EpochGate<String>,
     budget: EntryBudget,
 }
 
@@ -47,6 +54,8 @@ impl ZarrGeoCache {
             map: SyncMap::new(),
             epoch_gate: cogzilla_io::EpochGate::new(),
             multiscales: SyncMap::new(),
+            coord_1d: SyncMap::new(),
+            coord_gate: cogzilla_io::EpochGate::new(),
             budget: EntryBudget::new(max_entries.max(1) as u64),
         }
     }
@@ -72,6 +81,9 @@ impl ZarrGeoCache {
         self.epoch_gate.clear_with(|| {
             self.map.clear();
             self.multiscales.clear();
+        });
+        self.coord_gate.clear_with(|| {
+            self.coord_1d.clear();
         });
     }
 
@@ -194,6 +206,125 @@ impl ZarrCaches {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Singleflight and persist [`ZarrHierarchy::probe_variable`] for unconsolidated, unlistable
+    /// stores so concurrent cold tiles and subsequent pan tiles reuse the probed variable and
+    /// sibling coordinate metadata without re-issuing upstream GETs (including 404 probes).
+    pub(crate) async fn ensure_variable_probed_cached<Z: ZarrStore>(
+        &self,
+        url: Option<&str>,
+        revision: &ZarrSourceRevision,
+        store: &Z,
+        hierarchy: Arc<ZarrHierarchy>,
+        group_path: Option<&str>,
+        variable: Option<&str>,
+    ) -> Result<Arc<ZarrHierarchy>, ZarrError> {
+        if !hierarchy.is_unlistable() {
+            return Ok(hierarchy);
+        }
+        let Some(var_name) = variable.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(hierarchy);
+        };
+        let group_norm = group_path.unwrap_or("").trim_matches('/');
+        let var_path = if group_norm.is_empty() {
+            var_name.to_string()
+        } else {
+            format!("{group_norm}/{var_name}")
+        };
+        if hierarchy.array(&var_path).is_some() {
+            return Ok(hierarchy);
+        }
+        let Some(u) = url.filter(|u| !u.is_empty()) else {
+            let mut probed = (*hierarchy).clone();
+            return if probed.probe_variable(store, group_path, var_name).await? {
+                Ok(Arc::new(probed))
+            } else {
+                Ok(hierarchy)
+            };
+        };
+        let Some(gc) = self.hierarchies.geo_cache_for(u, revision) else {
+            let mut probed = (*hierarchy).clone();
+            return if probed.probe_variable(store, group_path, var_name).await? {
+                Ok(Arc::new(probed))
+            } else {
+                Ok(hierarchy)
+            };
+        };
+        let probe_key = format!("#probe:{var_path}");
+        let _flight = gc.coord_gate.lock_flight(&probe_key).await;
+        let current = self
+            .hierarchies
+            .hierarchy_for(u, revision)
+            .unwrap_or(hierarchy);
+        if current.array(&var_path).is_some() {
+            return Ok(current);
+        }
+        let mut probed = (*current).clone();
+        if probed.probe_variable(store, group_path, var_name).await? {
+            let updated = Arc::new(probed);
+            self.hierarchies
+                .update_hierarchy_if_revision(u, revision, Arc::clone(&updated));
+            Ok(updated)
+        } else {
+            Ok(current)
+        }
+    }
+
+    /// Read and cache a 1-D Zarr coordinate array (e.g. `time`, `band`, `init_time`, `lead_time`)
+    /// per `(url, revision, coord_prefix)` with singleflight deduplication.
+    pub(crate) async fn read_coord_1d_cached<Z: ZarrStore>(
+        &self,
+        url: Option<&str>,
+        revision: &ZarrSourceRevision,
+        store: &Z,
+        coord_prefix: &str,
+        coord_meta: &ArrayMeta,
+    ) -> Result<Arc<CoordValues>, ZarrError> {
+        let Some(gc) = url
+            .filter(|u| !u.is_empty())
+            .and_then(|u| self.hierarchies.geo_cache_for(u, revision))
+        else {
+            return Ok(Arc::new(
+                read_coord_1d_values(store, coord_prefix, coord_meta).await?,
+            ));
+        };
+        if let Some(hit) = gc.coord_1d.with_value(coord_prefix, Arc::clone) {
+            return Ok(hit);
+        }
+        let key = coord_prefix.to_string();
+        let flight = loop {
+            let flight = gc.coord_gate.lock_flight(&key).await;
+            if let Some(hit) = gc.coord_1d.with_value(coord_prefix, Arc::clone) {
+                return Ok(hit);
+            }
+            if gc.coord_gate.epoch() == flight.epoch() {
+                break flight;
+            }
+        };
+        let start_epoch = flight.epoch();
+        let vals = Arc::new(read_coord_1d_values(store, coord_prefix, coord_meta).await?);
+        if coord_values_est_bytes(&vals) <= MAX_CACHED_COORD_1D_BYTES {
+            gc.coord_gate.publish_exclusive_if(start_epoch, || {
+                if gc.coord_1d.len() < MAX_ZARR_GEO_CACHE_ENTRIES {
+                    gc.coord_1d.insert(key, Arc::clone(&vals));
+                }
+            });
+        }
+        Ok(vals)
+    }
+}
+
+fn coord_values_est_bytes(vals: &CoordValues) -> usize {
+    match vals {
+        CoordValues::Numeric(v) => v.len().saturating_mul(8),
+        CoordValues::Int64(v) => v.len().saturating_mul(8),
+        CoordValues::Uint64(v) => v.len().saturating_mul(8),
+        CoordValues::MaskedInteger(v) => v.len().saturating_mul(24),
+        CoordValues::String(v) => v
+            .iter()
+            .map(|s| s.len().saturating_add(std::mem::size_of::<String>()))
+            .fold(0usize, usize::saturating_add),
     }
 }
 

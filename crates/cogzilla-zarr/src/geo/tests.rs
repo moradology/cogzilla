@@ -556,3 +556,66 @@ fn rectilinear_cf_bounds_reject_large_coordinate_gap() {
         .with_bounds_with_dtype("x", &[-0.001, 0.0, sub_f16, 0.001], SampleType::Float16);
     assert!(ok_f16.is_ok(), "expected 1-ULP f16 subnormal bounds noise to pass: {ok_f16:?}");
 }
+
+#[tokio::test]
+async fn spatial_convention_transform_skips_1d_coordinate_reads() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FailOnReadStore(AtomicUsize);
+    impl crate::ZarrStore for FailOnReadStore {
+        fn get<'a>(&'a self, key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let k = key.to_string();
+            Box::pin(async move {
+                Err(ZarrError::Io {
+                    key: k,
+                    message: "should not fetch coordinate arrays when spatial:transform is present".into(),
+                })
+            })
+        }
+    }
+
+    let mut nodes = std::collections::BTreeMap::new();
+    nodes.insert(
+        String::new(),
+        crate::ZarrNode::Group(crate::GroupMeta {
+            attributes: serde_json::json!({
+                "proj:code": "EPSG:4326",
+                "spatial:dimensions": ["y", "x"],
+                "spatial:shape": [100, 200],
+                "spatial:transform_type": "affine",
+                "spatial:transform": [0.01, 0.0, -105.0, 0.0, -0.01, 41.0],
+                "spatial:registration": "pixel"
+            })
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        }),
+    );
+    let arr_meta = ArrayMeta::from_v3_value(&serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [1, 64, 100, 200],
+        "data_type": "int8",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 64, 100, 200]}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "codecs": [{"name": "bytes"}],
+        "fill_value": 0,
+        "dimension_names": ["time", "band", "y", "x"]
+    }))
+    .unwrap();
+    nodes.insert("embeddings".into(), crate::ZarrNode::Array(arr_meta.clone()));
+    let h = crate::ZarrHierarchy::from_v3_nodes(nodes);
+    let grp = h.group(None).unwrap();
+    let store = FailOnReadStore(AtomicUsize::new(0));
+    let geo = resolve_geo(&store, &grp, &arr_meta).await.unwrap();
+    assert_eq!(store.0.load(Ordering::Relaxed), 0);
+    assert_eq!(geo.crs.epsg, Some(4326));
+    assert_eq!((geo.width, geo.height), (200, 100));
+    assert!((geo.bounds[0] - (-105.0)).abs() < 1e-12);
+    assert!((geo.bounds[1] - 40.0).abs() < 1e-12);
+    assert!((geo.bounds[2] - (-103.0)).abs() < 1e-12);
+    assert!((geo.bounds[3] - 41.0).abs() < 1e-12);
+}

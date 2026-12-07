@@ -65,6 +65,26 @@ impl ZarrHierarchy {
         }
     }
 
+    /// Open a Zarr v3 hierarchy from already-fetched root `zarr.json` bytes.
+    pub async fn open_v3_from_bytes(
+        store: &dyn ZarrStore,
+        raw: &[u8],
+    ) -> Result<Self, ZarrError> {
+        let root_val: Value = serde_json::from_slice(raw)?;
+        Self::open_v3(store, &root_val).await
+    }
+
+    /// Open a consolidated Zarr v2 hierarchy from already-fetched `.zmetadata` bytes.
+    pub fn open_v2_consolidated_from_bytes(raw: &[u8]) -> Result<Self, ZarrError> {
+        let cons_val: Value = serde_json::from_slice(raw)?;
+        let hierarchy = Self::parse_v2_consolidated(&cons_val)?;
+        crate::trace_debug!(
+            nodes = hierarchy.nodes.len(),
+            "opened Zarr v2 hierarchy via consolidated .zmetadata"
+        );
+        Ok(hierarchy)
+    }
+
     /// Open a Zarr store by inspecting its root metadata keys rather than trusting the URL.
     ///
     /// Order of probes:

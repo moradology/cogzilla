@@ -1322,28 +1322,40 @@ fn corrupt_jpeg_and_deflate_errors_use_display_formatting() {
 
 #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
 #[test]
-fn zstd_stream_scan_matches_full_decode_and_rejects_corrupt_tail() {
+fn zstd_prefix_into_matches_full_decode_and_handles_fallbacks() {
     let payload: Vec<u8> = (0usize..(512 * 1024))
         .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
         .collect();
     let compressed = compress_zstd(&payload, 3).unwrap();
 
-    // Streaming scan must reproduce the exact uncompressed byte stream and total length.
-    let mut collected = Vec::with_capacity(payload.len());
-    let total = zstd_stream_scan(&compressed, payload.len(), |offset, chunk| {
-        assert_eq!(offset, collected.len());
-        collected.extend_from_slice(chunk);
-    })
-    .unwrap();
-    assert_eq!(total, payload.len());
-    assert_eq!(collected, payload);
+    // 1. Decoding the first 64 KiB from a 128 KiB compressed prefix matches full decode exactly.
+    let prefix = &compressed[..compressed.len().min(128 * 1024)];
+    let mut dst = vec![0u8; 64 * 1024];
+    assert_eq!(
+        zstd_prefix_into(prefix, &mut dst, Some(payload.len())).unwrap(),
+        Some(dst.len())
+    );
+    assert_eq!(dst, payload[..64 * 1024]);
 
-    // Enforcing `max_out` smaller than the frame must fail cleanly.
-    assert!(zstd_stream_scan(&compressed, payload.len() - 1, |_, _| {}).is_err());
+    // 2. Truncated prefix returns Ok(None) for clean fallback.
+    let mut big = vec![0u8; 256 * 1024];
+    assert_eq!(
+        zstd_prefix_into(&compressed[..64], &mut big, Some(payload.len())).unwrap(),
+        None
+    );
 
-    // Corrupting the tail of the zstd frame must still fail even when the caller ignores later bytes.
-    let mut corrupt = compressed.clone();
-    let last = corrupt.len() - 1;
-    corrupt[last] ^= 0xFF;
-    assert!(zstd_stream_scan(&corrupt, payload.len(), |_, _| {}).is_err());
+    // 3. Concatenated multi-frame (fcs < expected) returns Ok(None) rather than SizeMismatch.
+    let mut two_frames = compress_zstd(&payload[..128 * 1024], 1).unwrap();
+    two_frames.extend_from_slice(&compress_zstd(&payload[128 * 1024..256 * 1024], 1).unwrap());
+    let mut out = vec![0u8; 64 * 1024];
+    assert_eq!(
+        zstd_prefix_into(&two_frames, &mut out, Some(256 * 1024)).unwrap(),
+        None
+    );
+
+    // 4. Declared frame size exceeding expected returns Err(SizeMismatch).
+    assert!(matches!(
+        zstd_prefix_into(prefix, &mut dst, Some(payload.len() - 1)),
+        Err(CodecError::SizeMismatch { .. })
+    ));
 }

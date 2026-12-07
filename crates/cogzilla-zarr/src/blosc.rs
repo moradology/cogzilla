@@ -214,6 +214,125 @@ impl<'a> BloscBlockDecoder<'a> {
         })
     }
 
+    /// Open a Blosc 1.x decoder on a compressed prefix `src` of a chunk whose full on-disk length
+    /// is `full_cbytes`. Returns `Ok(None)` when the prefix is too short for the block offset
+    /// table or the chunk uses delta/memcpy/empty encoding (caller falls back to full fetch).
+    pub(crate) fn open_prefix(
+        src: &'a [u8],
+        full_cbytes: u64,
+        expected: usize,
+        chunk_key: &str,
+    ) -> Result<Option<Self>, ZarrError> {
+        let Some((hdr_bytes, _)) = src.split_first_chunk::<BLOSC_MIN_HEADER_LEN>() else {
+            return Ok(None);
+        };
+        let version = hdr_bytes[0];
+        let versionlz = hdr_bytes[1];
+        let flags = hdr_bytes[2];
+        let typesize = hdr_bytes[3] as usize;
+        let nbytes = u32::from_le_bytes([hdr_bytes[4], hdr_bytes[5], hdr_bytes[6], hdr_bytes[7]]) as usize;
+        let blocksize = u32::from_le_bytes([hdr_bytes[8], hdr_bytes[9], hdr_bytes[10], hdr_bytes[11]]) as usize;
+        let cbytes = u32::from_le_bytes([hdr_bytes[12], hdr_bytes[13], hdr_bytes[14], hdr_bytes[15]]) as usize;
+        if typesize == 0 || cbytes < BLOSC_MIN_HEADER_LEN || (cbytes as u64) > full_cbytes {
+            return Ok(None);
+        }
+        if nbytes != expected || nbytes > MAX_DECODED_CHUNK_BYTES {
+            return Err(blosc_err(
+                chunk_key,
+                format!("blosc header declares {nbytes} bytes, expected {expected}"),
+            ));
+        }
+        if (flags & BLOSC_DODELTA) != 0 || (flags & BLOSC_MEMCPYED) != 0 || nbytes == 0 || blocksize == 0 {
+            return Ok(None);
+        }
+        let nblocks = nbytes.div_ceil(blocksize);
+        let Some(bstarts_end) = nblocks
+            .checked_mul(4)
+            .and_then(|n| BLOSC_MIN_HEADER_LEN.checked_add(n))
+        else {
+            return Ok(None);
+        };
+        if bstarts_end > cbytes || bstarts_end > src.len() {
+            return Ok(None);
+        }
+        let hdr = BloscHeader {
+            version,
+            versionlz,
+            flags,
+            typesize,
+            nbytes,
+            blocksize,
+            cbytes: src.len().min(cbytes),
+        };
+        let compcode = hdr.compcode();
+        let do_shuffle = (hdr.flags & BLOSC_DOSHUFFLE) != 0 && hdr.typesize > 1;
+        let do_bitshuffle = !do_shuffle && (hdr.flags & BLOSC_DOBITSHUFFLE) != 0;
+        let split = (hdr.flags & BLOSC_NON_SPLIT) == 0;
+        Ok(Some(Self {
+            src,
+            hdr,
+            nblocks,
+            bstarts_end,
+            compcode,
+            do_shuffle,
+            do_bitshuffle,
+            do_delta: false,
+            split,
+        }))
+    }
+
+    /// True if every compressed stream of block `j` lies completely within `self.src[..self.hdr.cbytes]`.
+    pub(crate) fn block_in_prefix(&self, j: usize) -> bool {
+        if j >= self.nblocks {
+            return false;
+        }
+        let Some(off_pos) = j.checked_mul(4).and_then(|n| BLOSC_MIN_HEADER_LEN.checked_add(n)) else {
+            return false;
+        };
+        let Some(&off_bytes) = self
+            .src
+            .get(off_pos..self.hdr.cbytes)
+            .and_then(|s| s.first_chunk::<4>())
+        else {
+            return false;
+        };
+        let bstart = i32::from_le_bytes(off_bytes);
+        if bstart < 0 || (bstart as usize) < self.bstarts_end || (bstart as usize) > self.hdr.cbytes {
+            return false;
+        }
+        let bsize = self.block_len(j);
+        let is_split_block = self.split
+            && self.hdr.typesize <= BLOSC_MAX_SPLITS
+            && bsize / self.hdr.typesize >= BLOSC_MIN_BUFFERSIZE
+            && bsize == self.hdr.blocksize;
+        if is_split_block && !bsize.is_multiple_of(self.hdr.typesize) {
+            return false;
+        }
+        let nstreams = if is_split_block { self.hdr.typesize } else { 1 };
+        let mut pos = bstart as usize;
+        for _ in 0..nstreams {
+            let Some(&ct_bytes) = self
+                .src
+                .get(pos..self.hdr.cbytes)
+                .and_then(|s| s.first_chunk::<4>())
+            else {
+                return false;
+            };
+            let ct = i32::from_le_bytes(ct_bytes);
+            if ct < 0 {
+                return false;
+            }
+            let Some(next) = pos.checked_add(4).and_then(|p| p.checked_add(ct as usize)) else {
+                return false;
+            };
+            if next > self.hdr.cbytes {
+                return false;
+            }
+            pos = next;
+        }
+        true
+    }
+
     #[inline]
     pub(crate) fn nbytes(&self) -> usize {
         self.hdr.nbytes
