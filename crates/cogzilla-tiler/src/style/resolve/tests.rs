@@ -241,7 +241,7 @@ async fn direct_band_fast_path_is_bit_identical_to_expr_vm() {
     use cogzilla_proj::CrsModel;
     use cogzilla_raster::Affine2D;
 
-    use crate::bbox::render_crs_bbox_style_with_ortho;
+    use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
     use crate::cog::TilerContext;
     use crate::ortho::OrthoOptions;
 
@@ -296,43 +296,27 @@ async fn direct_band_fast_path_is_bit_identical_to_expr_vm() {
                     None,
                 );
             }
-            let a = render_crs_bbox_style_with_ortho(
+            let a = render_bbox_with_request(
                 &ctx,
                 std::slice::from_ref(&cog),
-                bbox,
-                &crs,
-                8,
-                8,
-                None,
-                &direct,
-                ResampleMode::Nearest,
-                fmt,
-                None,
-                None,
-                None,
-                true,
-                unscale,
-                &ortho,
+                &BboxRenderRequest::new(bbox, 8, 8, &direct, fmt)
+                    .dst_crs(&crs)
+                    .resample(ResampleMode::Nearest)
+                    .return_mask(true)
+                    .unscale(unscale)
+                    .ortho(&ortho),
             )
             .await
             .unwrap();
-            let b = render_crs_bbox_style_with_ortho(
+            let b = render_bbox_with_request(
                 &ctx,
                 std::slice::from_ref(&cog),
-                bbox,
-                &crs,
-                8,
-                8,
-                None,
-                &single_vm,
-                ResampleMode::Nearest,
-                fmt,
-                None,
-                None,
-                None,
-                true,
-                unscale,
-                &ortho,
+                &BboxRenderRequest::new(bbox, 8, 8, &single_vm, fmt)
+                    .dst_crs(&crs)
+                    .resample(ResampleMode::Nearest)
+                    .return_mask(true)
+                    .unscale(unscale)
+                    .ortho(&ortho),
             )
             .await
             .unwrap();
@@ -365,43 +349,27 @@ async fn direct_band_fast_path_is_bit_identical_to_expr_vm() {
                     None,
                 );
             }
-            let a = render_crs_bbox_style_with_ortho(
+            let a = render_bbox_with_request(
                 &ctx,
                 std::slice::from_ref(&cog),
-                bbox,
-                &crs,
-                8,
-                8,
-                None,
-                &direct,
-                ResampleMode::Nearest,
-                fmt,
-                None,
-                None,
-                None,
-                true,
-                unscale,
-                &ortho,
+                &BboxRenderRequest::new(bbox, 8, 8, &direct, fmt)
+                    .dst_crs(&crs)
+                    .resample(ResampleMode::Nearest)
+                    .return_mask(true)
+                    .unscale(unscale)
+                    .ortho(&ortho),
             )
             .await
             .unwrap();
-            let b = render_crs_bbox_style_with_ortho(
+            let b = render_bbox_with_request(
                 &ctx,
                 std::slice::from_ref(&cog),
-                bbox,
-                &crs,
-                8,
-                8,
-                None,
-                &rgb_vm,
-                ResampleMode::Nearest,
-                fmt,
-                None,
-                None,
-                None,
-                true,
-                unscale,
-                &ortho,
+                &BboxRenderRequest::new(bbox, 8, 8, &rgb_vm, fmt)
+                    .dst_crs(&crs)
+                    .resample(ResampleMode::Nearest)
+                    .return_mask(true)
+                    .unscale(unscale)
+                    .ortho(&ortho),
             )
             .await
             .unwrap();

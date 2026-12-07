@@ -13,7 +13,7 @@ use cogzilla_tms::GeoBox;
 use futures_util::future::try_join_all;
 
 use crate::array_type::{DtypeRule, SceneRounding};
-use crate::bbox::render_crs_bbox_style_with_ortho;
+use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};

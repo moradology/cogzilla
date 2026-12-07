@@ -22,7 +22,8 @@ use cogzilla_kernel::{
     ColorFormula, ColormapName, ComplexMode, CustomColormap, DemAlgorithm, ExprProgram,
     LuptonParams, OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
 };
-use cogzilla_proj::CrsModel;
+use cogzilla_proj::{CrsModel, TileCoord};
+use cogzilla_tms::{GeoBox, TmsDef};
 use crate::error::TilerError;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::StatsOptions;
@@ -780,6 +781,184 @@ impl RenderPlan {
             custom_colormap: None,
             color_formula: None,
             ortho: OrthoOptions::default(),
+        }
+    }
+}
+
+impl RenderPlan {
+    fn styled(style: RenderStyle) -> Self {
+        Self::new(style, TilerOutputFormat::default())
+    }
+
+    /// Grayscale rendering of 1-based `band_1based`.
+    pub fn single_band(band_1based: u16) -> Self {
+        Self::styled(RenderStyle::SingleBand {
+            band_1based,
+            rescale: (0.0, 255.0),
+            colormap: ColormapName::Grayscale,
+        })
+    }
+
+    /// 3-band RGB composite of 1-based `bands_1based`, rescaled from `0..=255`.
+    pub fn rgb(bands_1based: [u16; 3]) -> Self {
+        Self::styled(RenderStyle::Rgb {
+            bands_1based,
+            rescale_min: [0.0; 3],
+            rescale_max: [255.0; 3],
+        })
+    }
+
+    /// Raw multi-band selection of 1-based `bands_1based` (numeric / GeoTIFF / NPY outputs).
+    pub fn multi_band(bands_1based: Vec<u16>) -> Self {
+        Self::styled(RenderStyle::MultiBand { bands_1based })
+    }
+
+    /// Custom band-math `program`, rescaled from `0.0..=1.0` to grayscale.
+    pub fn expr(prog: ExprProgram) -> Self {
+        Self::styled(RenderStyle::ExprVm {
+            prog,
+            rescale: (0.0, 1.0),
+            colormap: ColormapName::Grayscale,
+        })
+    }
+
+    /// Linear `(min, max)` rescale (applied to every channel of RGB-style plans). No-op on styles
+    /// without a rescale knob (e.g. [`RenderStyle::MultiBand`]).
+    pub fn with_rescale(mut self, min: f32, max: f32) -> Self {
+        match &mut self.style {
+            RenderStyle::SingleBand { rescale, .. }
+            | RenderStyle::Spectral { rescale, .. }
+            | RenderStyle::ExprVm { rescale, .. }
+            | RenderStyle::Dem { rescale, .. }
+            | RenderStyle::Complex { rescale, .. }
+            | RenderStyle::ComplexCoherence { rescale, .. } => *rescale = (min, max),
+            RenderStyle::Rgb { rescale_min, rescale_max, .. }
+            | RenderStyle::SarRgb { rescale_min, rescale_max, .. }
+            | RenderStyle::ExprRgb { rescale_min, rescale_max, .. }
+            | RenderStyle::Speckle { rescale_min, rescale_max, .. }
+            | RenderStyle::Pansharpen { rescale_min, rescale_max, .. } => {
+                (*rescale_min, *rescale_max) = ([min; 3], [max; 3]);
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Named colormap for single-channel styles. No-op on styles without a colormap.
+    pub fn with_colormap(mut self, name: ColormapName) -> Self {
+        match &mut self.style {
+            RenderStyle::SingleBand { colormap, .. }
+            | RenderStyle::Spectral { colormap, .. }
+            | RenderStyle::ExprVm { colormap, .. }
+            | RenderStyle::Dem { colormap, .. }
+            | RenderStyle::Speckle { colormap, .. }
+            | RenderStyle::Complex { colormap, .. }
+            | RenderStyle::ComplexCoherence { colormap, .. } => *colormap = name,
+            _ => {}
+        }
+        self
+    }
+
+    pub fn with_resample(mut self, resample: ResampleMode) -> Self {
+        self.resample = resample;
+        self
+    }
+    pub fn with_format(mut self, format: TilerOutputFormat) -> Self {
+        self.format = format;
+        self
+    }
+    pub fn png(self) -> Self {
+        self.with_format(TilerOutputFormat::Raster(OutputFormat::Png))
+    }
+    pub fn jpeg(self, quality: u8) -> Self {
+        self.with_format(TilerOutputFormat::Raster(OutputFormat::Jpeg { quality }))
+    }
+    /// Lossless WebP when `quality` is `None`.
+    pub fn webp(self, quality: Option<f32>) -> Self {
+        self.with_format(TilerOutputFormat::Raster(OutputFormat::Webp { quality }))
+    }
+    pub fn geotiff(self, opts: GeoTiffWriteOptions) -> Self {
+        self.with_format(TilerOutputFormat::GeoTiff(opts))
+    }
+    pub fn with_nodata(mut self, nodata: f64) -> Self {
+        self.nodata_override = Some(nodata);
+        self
+    }
+    pub fn with_unscale(mut self, unscale: bool) -> Self {
+        self.unscale = unscale;
+        self
+    }
+    pub fn with_return_mask(mut self, return_mask: bool) -> Self {
+        self.return_mask = return_mask;
+        self
+    }
+    pub fn with_buffer_px(mut self, buffer_px: u32) -> Self {
+        self.buffer_px = buffer_px;
+        self
+    }
+    pub fn with_custom_colormap(mut self, colormap: CustomColormap) -> Self {
+        self.custom_colormap = Some(colormap);
+        self
+    }
+    pub fn with_color_formula(mut self, formula: ColorFormula) -> Self {
+        self.color_formula = Some(formula);
+        self
+    }
+    pub fn with_ortho(mut self, ortho: OrthoOptions) -> Self {
+        self.ortho = ortho;
+        self
+    }
+}
+
+/// What a [`crate::DatasetReader::render_target`] call renders onto.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // short-lived request value; boxing would burden `Target::Grid(geobox)` callers
+pub enum Target {
+    /// XYZ tile in a named OGC TileMatrixSet (preserves zero-decode passthrough & const-size fused tile paths).
+    Tile { tms: &'static TmsDef, coord: TileCoord, size: u32 },
+    /// Arbitrary georeferenced grid (`GeoBox`).
+    Grid(GeoBox),
+    /// Native-grid preview scaled down to fit within `max_size` pixels on the longest edge.
+    Preview { max_size: u32 },
+}
+
+impl Target {
+    pub fn tile(tms: &'static TmsDef, coord: TileCoord, size: u32) -> Self {
+        Self::Tile { tms, coord, size }
+    }
+    pub fn grid(geobox: GeoBox) -> Self {
+        Self::Grid(geobox)
+    }
+    pub fn preview(max_size: u32) -> Self {
+        Self::Preview { max_size }
+    }
+
+    /// Resolve to the concrete [`GeoBox`]; `info` is only called for [`Target::Preview`], which
+    /// spans the dataset's WGS84 bounds at its native aspect ratio (never upscaled).
+    pub fn geobox(
+        &self,
+        info: impl FnOnce() -> Result<DatasetInfo, TilerError>,
+    ) -> Result<GeoBox, TilerError> {
+        match self {
+            Self::Grid(geobox) => Ok(geobox.clone()),
+            Self::Tile { tms, coord, size } => {
+                Ok(GeoBox::from_tms_tile(tms, coord.z, coord.x, coord.y, Some(*size))?)
+            }
+            Self::Preview { max_size } => {
+                if *max_size == 0 {
+                    return Err(TilerError::BadRequest("preview max_size must be non-zero".into()));
+                }
+                let info = info()?;
+                let scale =
+                    (f64::from(*max_size) / f64::from(info.width.max(info.height))).min(1.0);
+                let dim = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
+                Ok(GeoBox::from_bbox(
+                    info.bounds_wgs84,
+                    CrsModel::Geographic,
+                    dim(info.width),
+                    dim(info.height),
+                )?)
+            }
         }
     }
 }

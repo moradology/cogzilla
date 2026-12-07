@@ -152,3 +152,24 @@ fn tiler_option_defaults_and_debug() {
     let info = DatasetInfo::default();
     assert!(info.crs.is_none());
 }
+
+#[test]
+fn target_resolves_to_geobox_and_plan_builder_sets_style() {
+    let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
+    let coord = TileCoord { z: 2, x: 1, y: 1 };
+    let tile = Target::tile(tms, coord, 512).geobox(|| unreachable!()).unwrap();
+    assert_eq!(tile, GeoBox::from_tms_tile(tms, 2, 1, 1, Some(512)).unwrap());
+
+    let info = DatasetInfo { width: 4000, height: 1000, bounds_wgs84: [0.0, 0.0, 40.0, 10.0], ..Default::default() };
+    let preview = Target::preview(1000).geobox(|| Ok(info.clone())).unwrap();
+    assert_eq!((preview.width, preview.height), (1000, 250));
+    let small = Target::preview(8000).geobox(|| Ok(info)).unwrap();
+    assert_eq!((small.width, small.height), (4000, 1000));
+
+    let plan = RenderPlan::single_band(3).with_rescale(1.0, 9.0).with_colormap(ColormapName::Viridis).jpeg(80);
+    assert!(matches!(
+        plan.style,
+        RenderStyle::SingleBand { band_1based: 3, rescale: (1.0, 9.0), colormap: ColormapName::Viridis }
+    ));
+    assert_eq!(plan.format.as_str(), "jpeg");
+}

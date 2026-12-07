@@ -20,7 +20,7 @@ use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, Res
 use cogzilla_proj::TileCoord;
 use cogzilla_server::engine::{RenderStyle, TileEngine, TileRequest};
 use cogzilla_server::stats::{PolygonMask, StatsOptions};
-use cogzilla_tiler::bbox::{render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho};
+use cogzilla_tiler::bbox::{BboxRenderRequest, BboxStatsRequest, render_bbox_with_request, render_wgs84_bbox_stats_style_with_ortho};
 use cogzilla_tiler::ortho::OrthoOptions;
 use cogzilla_tiler::zonal_ext::compute_native_exact_polygon_stats;
 
@@ -146,47 +146,40 @@ async fn main() {
         };
 
         for &(ew, eh) in &[(1u32, 1u32), (1, 4096), (4096, 1), (333, 777), (17, 19)] {
-            let b = render_wgs84_bbox_with_ortho(&engine.tiler,
+            let b = render_bbox_with_request(
+                &engine.tiler,
                 &main_cogs,
-                sub_bbox,
-                ew,
-                eh,
-                None,
-                &RenderStyle::Rgb {
+                &BboxRenderRequest::new(sub_bbox, ew, eh, &RenderStyle::Rgb {
                     bands_1based: [1, 2, 3],
                     rescale_min: [0.0, 0.0, 0.0],
                     rescale_max: [0.0, 0.0, 0.0], // degenerate zero range!
-                },
-                ResampleMode::Lanczos,
-                OutputFormat::Jpeg { quality: 85 },
-                None,
-                None,
-                None,
-                false,
-                false,
-                &OrthoOptions::default(),
+                }, OutputFormat::Jpeg { quality: 85 })
+                    .resample(ResampleMode::Lanczos),
             )
             .await
             .expect("degenerate bbox JPEG ok");
             assert!(b.starts_with(&[0xff, 0xd8]), "valid JFIF for {ew}x{eh}");
 
-            let j = render_wgs84_bbox_stats_with_ortho(&engine.tiler,
+            let j = render_wgs84_bbox_stats_style_with_ortho(
+                &engine.tiler,
                 &nan_cogs,
-                sub_bbox,
-                ew,
-                eh,
-                None,
-                &RenderStyle::SingleBand {
+                &BboxStatsRequest {
+                    bbox: sub_bbox,
+                    width: ew,
+                    height: eh,
+                    poly_mask: None,
+                    style: &RenderStyle::SingleBand {
                     band_1based: 1,
                     rescale: (0.0, 1.0),
                     colormap: ColormapName::Viridis,
                 },
-                ResampleMode::Lanczos,
-                None,
-                false,
-                "all_nan",
-                &opts,
-                &OrthoOptions::default(),
+                    resample: ResampleMode::Lanczos,
+                    nodata_override: None,
+                    unscale: false,
+                    description: "all_nan",
+                    stats_opts: &opts,
+                    ortho: &OrthoOptions::default(),
+                },
             )
             .await
             .expect("all-NaN bbox stats ok");
@@ -487,25 +480,15 @@ async fn main() {
             hs.push(tokio::spawn(async move {
                 let cogs = [cog];
                 while Instant::now() < deadline {
-                    let b = render_wgs84_bbox_with_ortho(&eng.tiler,
+                    let b = render_bbox_with_request(
+                        &eng.tiler,
                         &cogs,
-                        sub_bbox,
-                        4096,
-                        4096,
-                        None,
-                        &RenderStyle::Rgb {
+                        &BboxRenderRequest::new(sub_bbox, 4096, 4096, &RenderStyle::Rgb {
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0; 3],
                             rescale_max: [2000.0; 3],
-                        },
-                        ResampleMode::Lanczos,
-                        OutputFormat::Jpeg { quality: 85 },
-                        None,
-                        None,
-                        None,
-                        false,
-                        false,
-                        &OrthoOptions::default(),
+                        }, OutputFormat::Jpeg { quality: 85 })
+                            .resample(ResampleMode::Lanczos),
                     )
                     .await
                     .expect("chaos 4096^2 bbox ok");
@@ -670,25 +653,15 @@ async fn main() {
             big_hs.push(tokio::spawn(async move {
                 let cogs = [cog];
                 while Instant::now() < deadline {
-                    let b = render_wgs84_bbox_with_ortho(&eng.tiler,
+                    let b = render_bbox_with_request(
+                        &eng.tiler,
                         &cogs,
-                        sub_bbox,
-                        4096,
-                        4096,
-                        None,
-                        &RenderStyle::Rgb {
+                        &BboxRenderRequest::new(sub_bbox, 4096, 4096, &RenderStyle::Rgb {
                             bands_1based: [1, 2, 3],
                             rescale_min: [0.0; 3],
                             rescale_max: [2000.0; 3],
-                        },
-                        ResampleMode::Lanczos,
-                        OutputFormat::Jpeg { quality: 85 },
-                        None,
-                        None,
-                        None,
-                        false,
-                        false,
-                        &OrthoOptions::default(),
+                        }, OutputFormat::Jpeg { quality: 85 })
+                            .resample(ResampleMode::Lanczos),
                     )
                     .await
                     .expect("8x 4096^2 bbox ok");

@@ -21,7 +21,7 @@ use crate::output::product::ValidatedProduct;
 use crate::plan::grid::ValidatedGrid;
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle,
+    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, Target,
 };
 
 /// Zero-vtable async dataset reader trait implemented by all 7 live readers:
@@ -63,6 +63,19 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
         geobox: &GeoBox,
         plan: &RenderPlan,
     ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend;
+
+    /// Render `plan` onto `target`. Tiles and previews resolve to a [`GeoBox`] and go through
+    /// [`Self::render`], so readers keep their passthrough / fused fast paths.
+    fn render_target(
+        &self,
+        target: &Target,
+        plan: &RenderPlan,
+    ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
+        async move {
+            let geobox = target.geobox(|| self.try_info())?;
+            self.render(&geobox, plan).await
+        }
+    }
 
     /// Sample exact dataset values at WGS84 `(lon, lat)`.
     fn point(

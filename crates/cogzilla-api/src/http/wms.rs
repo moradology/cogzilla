@@ -6,7 +6,7 @@ use bytes::Bytes;
 use hyper::StatusCode;
 
 use crate::engine::{EngineError, TileEngine};
-use cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho;
+use cogzilla_tiler::bbox::{BboxRenderRequest, render_bbox_with_request};
 use cogzilla_tiler::deps::kernel::OutputFormat;
 use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::encode::encode_rgba_output;
@@ -300,22 +300,17 @@ async fn handle_cog_wms_inner(
             let custom_lut = resolve_custom_lut(pq, &cogs[0], &bands)?;
             let cf = pq.parse_color_formula()?;
             let resample = resolve_resample(Some(engine), pq, Some(&cogs[0]), dst_epsg);
-            let rendered = render_crs_bbox_style_with_ortho(&engine.tiler,
+            let rendered = render_bbox_with_request(
+                &engine.tiler,
                 &cogs,
-                bbox,
-                &dst_crs,
-                out_w,
-                out_h,
-                None,
-                &bands,
-                resample,
-                render_fmt,
-                pq.nodata,
-                custom_lut.as_ref(),
-                cf.as_ref(),
-                render_mask,
-                pq.unscale,
-                &pq.ortho_options(),
+                &BboxRenderRequest::new(bbox, out_w, out_h, &bands, render_fmt)
+                    .dst_crs(&dst_crs)
+                    .resample(resample)
+                    .nodata(pq.nodata)
+                    .styling(custom_lut.as_ref(), cf.as_ref())
+                    .return_mask(render_mask)
+                    .unscale(pq.unscale)
+                    .ortho(&pq.ortho_options()),
             )
             .await;
             // "If a request contains a BBOX whose area does not overlap at all with the

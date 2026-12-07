@@ -14,7 +14,7 @@ use cogzilla_zonal::{PolygonMask, StatsOptions};
 use serde_json::{Map, Value};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
-use crate::bbox::{BboxRenderRequest, render_crs_bbox_with_ortho};
+use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
 use crate::block_store::CogBlockStore;
 use crate::ortho::OrthoOptions;
 use crate::cog::TilerContext;
@@ -609,7 +609,7 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
                     apply_unscale(&mut band_req, &single);
                 }
                 scene_integer &= reads_whole(&band_req, full.sample_type);
-                let rendered = render_crs_bbox_with_ortho(
+                let rendered = render_bbox_with_request(
                     ctx,
                     &single,
                     &BboxRenderRequest {

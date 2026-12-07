@@ -12,7 +12,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 
 use crate::array_type::{DtypeRule, SceneRounding};
-use crate::bbox::render_crs_bbox_with_ortho;
+use crate::bbox::render_bbox_with_request;
 use crate::ortho::OrthoOptions;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
@@ -297,7 +297,7 @@ where
             if p.unscale {
                 (cb.apply_unscale)(&mut bands, &cogs);
             }
-            let rgba = render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&bands, OutputFormat::RawRgba)).await?;
+            let rgba = render_bbox_with_request(tiler, &cogs, &make_req(&bands, OutputFormat::RawRgba)).await?;
             probe.check()?;
             if !first_acc.push_rgba(&rgba) {
                 return Err(TilerError::BadRequest("unexpected image size from the renderer".into()));
@@ -327,11 +327,11 @@ where
                 } else {
                     OutputFormat::RawF64
                 };
-                let values = render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&bands, format)).await?;
+                let values = render_bbox_with_request(tiler, &cogs, &make_req(&bands, format)).await?;
                 let score_vals = if raw_score {
                     let raw_bands = RenderStyle::MultiBand { bands_1based: (1..=data_bands).collect() };
                     let score_bytes =
-                        render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&raw_bands, OutputFormat::RawF64)).await?;
+                        render_bbox_with_request(tiler, &cogs, &make_req(&raw_bands, OutputFormat::RawF64)).await?;
                     let Some(sv) = decode_f64_or_f32_samples(&score_bytes, expected_score_bands * width * height, score_round) else {
                         continue;
                     };
@@ -345,14 +345,14 @@ where
                 }
             }
             MosaicAcc::FoldF32 { fold, .. } => {
-                let values = render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&bands, OutputFormat::RawF32)).await?;
+                let values = render_bbox_with_request(tiler, &cogs, &make_req(&bands, OutputFormat::RawF32)).await?;
                 if values.len() != expected_count * width * height * 4 {
                     continue;
                 }
                 let score_vals = if raw_score {
                     let raw_bands = RenderStyle::MultiBand { bands_1based: (1..=data_bands).collect() };
                     let score_bytes =
-                        render_crs_bbox_with_ortho(tiler, &cogs, &make_req(&raw_bands, OutputFormat::RawF32)).await?;
+                        render_bbox_with_request(tiler, &cogs, &make_req(&raw_bands, OutputFormat::RawF32)).await?;
                     if score_bytes.len() != expected_score_bands * width * height * 4 {
                         continue;
                     }

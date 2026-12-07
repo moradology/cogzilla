@@ -28,7 +28,7 @@ use crate::plan::RenderStyle;
 use crate::error::TilerError;
 
 use super::bbox::{
-    ExactF64RenderRequest, render_crs_bbox_with_ortho, render_exact_f64_array_with_ortho,
+    ExactF64RenderRequest, render_bbox_with_request, render_exact_f64_array_with_ortho,
 };
 
 pub const MAX_CONTOUR_LEVELS: usize = 256;
@@ -778,7 +778,7 @@ pub fn extract_vector_mvt(
     Ok(bytes)
 }
 
-/// Compute expanded `render_crs_bbox_with_ortho` rectangle `(bbox', n + 1)` so GDAL `(col + 0.5, row + 0.5)`
+/// Compute expanded `render_bbox_with_request` rectangle `(bbox', n + 1)` so GDAL `(col + 0.5, row + 0.5)`
 /// sample centers land exactly on the tile's outer corners `[minx, maxx] x [miny, maxy]` (#734).
 pub fn expanded_corner_bbox(tile_bounds: [f64; 4], n_cells: u32) -> ([f64; 4], u32) {
     let n = n_cells.max(2);
@@ -818,7 +818,7 @@ pub struct CogScalarGridRequest<'a> {
     pub ortho: &'a crate::ortho::OrthoOptions,
 }
 
-/// Sample a single-band scalar `f64` grid from COG/STAC datasets via `render_crs_bbox_with_ortho`
+/// Sample a single-band scalar `f64` grid from COG/STAC datasets via `render_bbox_with_request`
 /// (or lossless `render_exact_f64_array_with_ortho` for unstyled wide-dtype single-COG inputs),
 /// with explicit RPC00B height / DEM orthorectification options.
 pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
@@ -889,7 +889,7 @@ pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
         }
     }
 
-    let raw = render_crs_bbox_with_ortho(
+    let raw = render_bbox_with_request(
         engine,
         cogs,
         &crate::bbox::BboxRenderRequest {
