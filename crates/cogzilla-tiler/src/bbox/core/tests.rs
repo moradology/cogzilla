@@ -5,7 +5,8 @@ use cogzilla_kernel::{
     SpectralExpr,
 };
 use cogzilla_proj::{CrsModel, RpcCoeffs};
-use cogzilla_raster::{ComplexMode, SampleType, WorkingMemoryBudget};
+use cogzilla_raster::{ComplexMode, SampleType};
+use cogzilla_rt::{WorkingMemoryBudget};
 use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
 
 use crate::ortho::OrthoOptions;

@@ -384,7 +384,7 @@ async fn read_and_decode_row_group<S: ByteStore>(
     rg_idx: usize,
     leaves: &[usize],
     concurrency: usize,
-) -> Result<(HashMap<usize, cogzilla_parquet::DecodedColumn>, cogzilla_raster::WorkingMemoryLease), CatalogError> {
+) -> Result<(HashMap<usize, cogzilla_parquet::DecodedColumn>, cogzilla_rt::WorkingMemoryLease), CatalogError> {
     let probe = cogzilla_io::current_cancel_probe();
     cogzilla_parquet::fetch_row_group_leaves_with_probe(
         &part.meta,

@@ -736,19 +736,19 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
     };
     // Include the validity slot for exact integer planes and the two f64 coordinate maps.
     let sample_bytes = if exact.integer_planes() { size_of::<Option<i64>>() } else { 8 };
-    let mixed_est_bytes = cogzilla_raster::checked_working_bytes(&[bands_1based.len(), n_px, sample_bytes])
+    let mixed_est_bytes = cogzilla_rt::checked_working_bytes(&[bands_1based.len(), n_px, sample_bytes])
         .and_then(|b| b.checked_add((n_px as u64).saturating_mul(16)))
         .ok_or_else(|| {
             TilerError::Work(ctx.working_mem.reject_too_large_at(
-                cogzilla_raster::WorkingMemorySite::MixedGridBbox,
+                cogzilla_rt::WorkingMemorySite::MixedGridBbox,
                 u64::MAX,
             ))
         })?;
     let _mixed_lease = if mixed_est_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
         ctx.working_mem
-            .try_acquire_at(cogzilla_raster::WorkingMemorySite::MixedGridBbox, crate::bbox::core::uncovered_scene_bytes(mixed_est_bytes))?
+            .try_acquire_at(cogzilla_rt::WorkingMemorySite::MixedGridBbox, crate::bbox::core::uncovered_scene_bytes(mixed_est_bytes))?
     } else {
-        cogzilla_raster::WorkingMemoryLease::inert()
+        cogzilla_rt::WorkingMemoryLease::inert()
     };
 
     let slots: Vec<_> =

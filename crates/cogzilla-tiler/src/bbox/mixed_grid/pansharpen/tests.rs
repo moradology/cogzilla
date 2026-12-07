@@ -620,7 +620,7 @@ async fn render_pansharpen_strips_multi_strip_streaming_and_working_memory_budge
     store.insert("mem://ms_b.tif", make_const_cog_bytes(4, 4, bbox, 4326, 60.0));
     store.insert("mem://ms_pan.tif", make_const_cog_bytes(8, 8, bbox, 4326, 80.0));
 
-    let budget = Arc::new(cogzilla_raster::WorkingMemoryBudget::new(32 * 1024 * 1024));
+    let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(32 * 1024 * 1024));
     let ctx = TilerContext::new(store, 4 * 1024 * 1024).with_working_mem(Arc::clone(&budget));
     let r = ctx.open_cog("mem://ms_r.tif").await.unwrap();
     let g = ctx.open_cog("mem://ms_g.tif").await.unwrap();
@@ -666,7 +666,7 @@ async fn render_pansharpen_strips_multi_strip_streaming_and_working_memory_budge
         .await
         .expect_err("request exceeding working-memory budget must fail");
     assert!(
-        matches!(err, TilerError::Work(cogzilla_raster::WorkError::TooLarge { .. })),
+        matches!(err, TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })),
         "expected WorkError::TooLarge, got {err:?}"
     );
     assert_eq!(budget.live_bytes(), 0);

@@ -1056,3 +1056,53 @@ fn mosaic_reader_rejects_unknown_pixel_selection() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn any_reader_forwards_working_mem_and_try_info() {
+    let raw_tif = make_minimal_geotiff(8, 8, 42);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let store =
+            PyByteStore::from_memory_bytes("mem://any_reader_fwd.tif", Bytes::from(raw_tif));
+        let ctx = Arc::new(TilerContext::new(store, 4 * 1024 * 1024));
+        let cog = Arc::new(
+            CogReader::open(Arc::clone(&ctx), "mem://any_reader_fwd.tif")
+                .await
+                .unwrap(),
+        );
+
+        let wrapped = AnyReader::Cog(Arc::clone(&cog));
+
+        // 1. working_mem() must forward the inner reader's WorkingMemoryBudget Arc.
+        let inner_wm = cog.working_mem().expect("CogReader has working_mem");
+        let wrapped_wm = wrapped
+            .working_mem()
+            .expect("AnyReader must forward working_mem");
+        assert!(Arc::ptr_eq(inner_wm, wrapped_wm));
+
+        // 2. try_info() must forward the inner reader's fallible metadata result.
+        let inner_info = cog.try_info().unwrap();
+        let wrapped_info = wrapped.try_info().unwrap();
+        assert_eq!(wrapped_info.band_count, inner_info.band_count);
+        assert_eq!(wrapped_info.bounds_wgs84, inner_info.bounds_wgs84);
+
+        // 3. A failing inner try_info() (unsupported EPSG) must surface as Err through AnyReader.
+        let bad_tif = cogzilla_tiler::deps::tiff::fixture::GeoTiffBuilder::new(8, 8)
+            .epsg(2)
+            .build_raw_ifd(1, 8, 1, &[0u8; 64]);
+        let bad_store = PyByteStore::from_memory_bytes("mem://any_reader_bad_crs.tif", Bytes::from(bad_tif));
+        let bad_ctx = Arc::new(TilerContext::new(bad_store, 4 * 1024 * 1024));
+        let bad_cog = Arc::new(
+            CogReader::open(Arc::clone(&bad_ctx), "mem://any_reader_bad_crs.tif")
+                .await
+                .unwrap(),
+        );
+        assert!(bad_cog.try_info().is_err(), "unsupported EPSG must fail try_info");
+        let bad_wrapped = AnyReader::Cog(Arc::clone(&bad_cog));
+        assert!(bad_wrapped.try_info().is_err(), "AnyReader must forward try_info errors");
+    });
+}

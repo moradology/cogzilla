@@ -9,7 +9,7 @@ use std::sync::Arc;
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_io::OpenedCog;
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::WorkingMemorySite;
+use cogzilla_rt::WorkingMemorySite;
 use cogzilla_tiff::PlanarConfig;
 use cogzilla_tms::GeoBox;
 use cogzilla_zonal::zones::ZoneFeature;
@@ -78,9 +78,9 @@ fn estimate_multi_cog_expr_working_bytes(
             pinned_tiles_bytes.checked_add(ifd_decoded_blocks_bytes(asset_ifd, n_blocks)?)?;
     }
     let stitched_bytes =
-        cogzilla_raster::checked_working_bytes(&[win.n_px, ref_slots.len().max(1), 4])?;
+        cogzilla_rt::checked_working_bytes(&[win.n_px, ref_slots.len().max(1), 4])?;
     let eval_planes_bytes =
-        cogzilla_raster::checked_working_bytes(&[win.n_px, expr_count.max(1), 4])?;
+        cogzilla_rt::checked_working_bytes(&[win.n_px, expr_count.max(1), 4])?;
     let eval_bytes = exact_zonal_eval_bytes(win.win_w, win.r1.saturating_sub(win.r0), area_weighted)?;
     let fetch_peak = pinned_tiles_bytes.checked_add(stitched_bytes)?;
     let stats_peak = stitched_bytes.checked_add(eval_planes_bytes)?.checked_add(eval_bytes)?;
@@ -117,7 +117,7 @@ fn estimate_mosaic_fold_working_bytes(
     max_asset_tile_bytes: u64,
     area_weighted: bool,
 ) -> Option<u64> {
-    let scene_bytes = cogzilla_raster::checked_working_bytes(&[nb, win.n_px, 4])?;
+    let scene_bytes = cogzilla_rt::checked_working_bytes(&[nb, win.n_px, 4])?;
     let fold_working = Fold::<f32>::working_bytes(method, nb, win.n_px) as u64;
     let fold_held = Fold::<f32>::held_bytes(method, scenes, nb, win.n_px) as u64;
     let fold_peak = scene_bytes
@@ -267,12 +267,12 @@ pub async fn compute_native_exact_multi_cog_expr_stats<S: CogBlockStore>(
                 scale_off: scale_offset(asset_cog, b0, unscale),
             },
         )?;
-        Ok::<_, cogzilla_raster::WorkError>((*b1, px))
+        Ok::<_, cogzilla_rt::WorkError>((*b1, px))
     }).into_iter().collect::<Result<_, _>>()?;
     drop(fetched);
     // Shrink lease now that decoded source tiles are dropped; keep planes + eval + reducer
     // bound to the CPU worker job via `Admitted<J>` until evaluation completes (#1904).
-    let post_stitch_bytes = cogzilla_raster::checked_working_bytes(&[
+    let post_stitch_bytes = cogzilla_rt::checked_working_bytes(&[
         win.n_px,
         band_bufs.len().saturating_add(exprs.len().max(1)),
         4,
@@ -577,7 +577,7 @@ pub async fn compute_native_exact_mosaic_fold_stats<S: CogBlockStore>(
             Some(Selected { bands, values }) => (bands, values),
             None => return Ok(Some((empty_result(), used_assets))),
         };
-    let post_fold_bytes = cogzilla_raster::checked_working_bytes(&[out_nb, win.n_px, 4])
+    let post_fold_bytes = cogzilla_rt::checked_working_bytes(&[out_nb, win.n_px, 4])
         .and_then(|b| {
             b.checked_add(exact_zonal_eval_bytes(
                 win.win_w,

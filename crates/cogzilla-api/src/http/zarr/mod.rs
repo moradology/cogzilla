@@ -2,13 +2,11 @@
 //! Prometheus/JSON metrics, and thin route handlers delegating engine work to
 //! `cogzilla_tiler::zarr`.
 
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::io::ByteStore;
 use cogzilla_tiler::deps::zarr::ZarrError;
 use cogzilla_tiler::zarr::{ZarrByteStore, ZarrCaches};
-use dashmap::DashMap;
 use http_body_util::Full;
 use hyper::{Response, StatusCode};
 use serde_json::{Value, json};
@@ -40,66 +38,16 @@ pub(crate) type ServerZarrStore = cogzilla_tiler::zarr::ByteStoreZarrAdapter<Arc
 /// Server-backed [`cogzilla_tiler::ZarrReader`] (`DatasetReader`) for `/zarr/*` routes (#869).
 pub(super) type ServerZarrReader = cogzilla_tiler::ZarrReader<Arc<cogzilla_tiler::deps::io::CogStore>>;
 
-/// Weak registry mapping each live [`TileEngine`]'s monotonic `CogStore` ID (`ByteStore::store_id`)
-/// to its single [`TilerContext::zarr_caches`] instance (#1022).
-///
-/// This eliminates the old duplicate process-global `static ZarrCaches` while still allowing
-/// store-only bridges (`open_zarr_asset`, `zarr_validators_hash`) to route into the owning
-/// engine's unified `engine.tiler.zarr_caches`.
-fn engine_zarr_registry() -> &'static DashMap<u64, Weak<ZarrCaches>, ahash::RandomState> {
-    static REGISTRY: OnceLock<DashMap<u64, Weak<ZarrCaches>, ahash::RandomState>> =
-        OnceLock::new();
-    REGISTRY.get_or_init(|| DashMap::with_hasher(ahash::RandomState::new()))
-}
-
-#[inline]
-fn store_cache_key<S: ByteStore>(io: &S) -> u64 {
-    io.store_id()
-}
-
-pub(crate) fn register_engine_zarr_caches<S: ByteStore>(
-    io: &S,
-    caches: &Arc<ZarrCaches>,
-) {
-    engine_zarr_registry().insert(store_cache_key(io), Arc::downgrade(caches));
-}
-
-pub(crate) fn unregister_engine_zarr_caches<S: ByteStore>(
-    io: &S,
-    caches: &Arc<ZarrCaches>,
-) {
-    let key = store_cache_key(io);
-    let target = Arc::downgrade(caches);
-    engine_zarr_registry().remove_if(&key, |_, existing| {
-        existing.ptr_eq(&target) || existing.strong_count() == 0
-    });
-}
-
-/// Resolve the unified [`ZarrCaches`] owned by the [`TileEngine`] backing `io`.
-///
-/// Falls back to a short-lived unshared [`ZarrCaches`] only when called with a standalone
-/// store outside any `TileEngine` (e.g., isolated unit tests).
-pub(crate) fn zarr_caches_for_store<S: ByteStore>(io: &S) -> Arc<ZarrCaches> {
-    let key = store_cache_key(io);
-    if let Some(hit) = engine_zarr_registry()
-        .get(&key)
-        .and_then(|weak| weak.value().upgrade())
-    {
-        return hit;
-    }
-    Arc::new(ZarrCaches::new())
-}
-
 pub(crate) fn zarr_stats_json(caches: &ZarrCaches) -> Value {
     cogzilla_tiler::zarr::format_zarr_stats_json(&caches.stats())
 }
 
 pub(crate) async fn zarr_validators_hash<S: ZarrByteStore>(
     io: &S,
+    caches: &Arc<ZarrCaches>,
     urls: &[String],
 ) -> Option<(String, bool)> {
-    let caches = zarr_caches_for_store(io);
-    cogzilla_tiler::zarr::zarr_validators_hash(io, &caches, urls).await
+    cogzilla_tiler::zarr::zarr_validators_hash(io, caches, urls).await
 }
 
 /// Unified failure -> HTTP status table for every `/zarr/*` route (#388).
@@ -121,7 +69,7 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
         | ZarrError::Codec { .. }
         | ZarrError::Io { .. } => HttpErrorClass::UpstreamFault,
         ZarrError::SourceChanged { .. }
-        | ZarrError::Work(cogzilla_tiler::deps::raster::WorkError::Busy { .. }) => {
+        | ZarrError::Work(cogzilla_tiler::deps::rt::WorkError::Busy { .. }) => {
             HttpErrorClass::Internal
         }
         _ => HttpErrorClass::from_kind(err.kind()),
@@ -131,7 +79,7 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
 pub(super) fn zarr_error_status(err: &ZarrError) -> StatusCode {
     if matches!(
         err,
-        ZarrError::Work(cogzilla_tiler::deps::raster::WorkError::Busy { .. })
+        ZarrError::Work(cogzilla_tiler::deps::rt::WorkError::Busy { .. })
     ) {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
@@ -213,7 +161,7 @@ pub(super) fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
     let mut resp = crate::http::request_helpers::plain_full_resp(zarr_error_status(err), Bytes::from(body), "application/json");
     if matches!(
         err,
-        ZarrError::Work(cogzilla_tiler::deps::raster::WorkError::Busy { .. })
+        ZarrError::Work(cogzilla_tiler::deps::rt::WorkError::Busy { .. })
     ) {
         resp.headers_mut().insert(
             hyper::header::RETRY_AFTER,

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::OutputFormat;
-use cogzilla_raster::{WorkingMemorySite, checked_working_bytes};
+use cogzilla_rt::{WorkingMemorySite, checked_working_bytes};
 use cogzilla_zonal::{HistDtype, StatsOptions};
 
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize};
@@ -111,7 +111,7 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
         worker_est,
     )?;
     let admitted_raw = Admitted::with_lease(raw, work_lease);
-    let compute = move |probe: &cogzilla_raster::work::CancelProbe| -> Result<_, TilerError> {
+    let compute = move |probe: &cogzilla_rt::work::CancelProbe| -> Result<_, TilerError> {
         let (raw, _work_lease) = admitted_raw.into_parts();
         // Each band as read: GDAL rounds a resampled value into an integer type; NaN is masked.
         let value = |c: &[u8], (scale, offset): (f64, f64)| -> f64 {

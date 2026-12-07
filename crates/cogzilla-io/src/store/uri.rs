@@ -21,7 +21,7 @@ pub enum ConditionalBytes {
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl ByteStore for CogStore {
-    fn decode_working_memory(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+    fn decode_working_memory(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         (self.working_mem_configured || !self.working_mem.is_unlimited())
             .then_some(&self.working_mem)
     }

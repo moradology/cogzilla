@@ -252,13 +252,13 @@ pub fn fold_within_limits_with_score_bands<T: Sample>(
 pub(crate) enum FoldMemory<'a> {
     Standalone,
     Prepaid,
-    Reserve(&'a mut cogzilla_raster::WorkingMemoryLease),
+    Reserve(&'a mut cogzilla_rt::WorkingMemoryLease),
 }
 
 impl<'a> FoldMemory<'a> {
     pub(crate) fn for_context(
         configured: bool,
-        lease: &'a mut cogzilla_raster::WorkingMemoryLease,
+        lease: &'a mut cogzilla_rt::WorkingMemoryLease,
     ) -> Self {
         if configured {
             Self::Reserve(lease)

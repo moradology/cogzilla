@@ -18,7 +18,7 @@ use crate::zoom::{
     CELL0_CRS84, CELL0_MERC, MAX_Z_CRS84, MAX_Z_MERC, warped_diagonal_res, zoom_range_from_res,
 };
 
-pub use cogzilla_raster::ErrorKind;
+pub use cogzilla_rt::ErrorKind;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]

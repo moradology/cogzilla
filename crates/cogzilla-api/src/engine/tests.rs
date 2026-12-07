@@ -141,31 +141,73 @@ fn tile_engine_clear_caches_clears_all_caches_including_zarr_and_resets_accounti
     assert_eq!(zstats.shard_index_cache_bytes, 0);
 }
 
-#[test]
-fn tile_engine_routes_http_zarr_bridge_to_tiler_zarr_caches() {
-    let store_a = Arc::new(CogStore::new(1024 * 1024));
-    let engine_a = TileEngine::with_store(Arc::clone(&store_a));
-    let store_b = Arc::new(CogStore::new(1024 * 1024));
-    let engine_b = TileEngine::with_store(Arc::clone(&store_b));
+#[tokio::test]
+async fn two_tile_engines_sharing_one_store_keep_independent_zarr_caches() {
+    let tmp = std::env::temp_dir().join(format!(
+        "cogzilla_two_engine_zarr_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let zarr_dir = tmp.join("sample.zarr");
+    std::fs::create_dir_all(&zarr_dir).unwrap();
+    std::fs::write(
+        zarr_dir.join(".zgroup"),
+        r#"{"zarr_format":2}"#,
+    )
+    .unwrap();
+    let url = zarr_dir.to_string_lossy().into_owned();
 
-    let resolved_a = crate::http::zarr::zarr_caches_for_store(&store_a);
-    let resolved_b = crate::http::zarr::zarr_caches_for_store(&store_b);
+    let shared_store = Arc::new(CogStore::new(1024 * 1024));
+    let engine_a = TileEngine::with_store(Arc::clone(&shared_store));
+    let engine_b = TileEngine::with_store(Arc::clone(&shared_store));
+
+    // Each engine owns its own ZarrCaches instance; creating or dropping one engine
+    // must not clobber or clear the other's caches even when they share a CogStore.
+    assert!(!Arc::ptr_eq(
+        &engine_a.tiler.zarr_caches,
+        &engine_b.tiler.zarr_caches
+    ));
+
+    let caches_b = Arc::clone(&engine_b.tiler.zarr_caches);
+    let urls = std::slice::from_ref(&url);
+    let res_a = crate::http::zarr::zarr_validators_hash(
+        &engine_a.store,
+        &engine_a.tiler.zarr_caches,
+        urls,
+    )
+    .await;
+    assert!(res_a.is_some(), "expected local Zarr validator for engine A");
+
+    let res_b_before = crate::http::zarr::zarr_validators_hash(
+        &engine_b.store,
+        &engine_b.tiler.zarr_caches,
+        urls,
+    )
+    .await;
+    assert!(res_b_before.is_some(), "expected local Zarr validator for engine B");
+    let hits_before = engine_b.tiler.zarr_caches.stats().hierarchy_cache_entries;
     assert!(
-        Arc::ptr_eq(&resolved_a, &engine_a.tiler.zarr_caches),
-        "HTTP Zarr bridge must share engine.tiler.zarr_caches instead of allocating a duplicate"
+        hits_before >= 1,
+        "engine B's ZarrCaches must retain the opened hierarchy entry"
     );
-    assert!(Arc::ptr_eq(&resolved_b, &engine_b.tiler.zarr_caches));
-    assert!(!Arc::ptr_eq(&resolved_a, &resolved_b));
 
-    // Keep the old Arc<ZarrCaches> alive across drop(engine_a) so the allocator cannot reuse
-    // its address when zarr_caches_for_store falls back to a fresh unshared ZarrCaches.
-    let old_caches = Arc::clone(&engine_a.tiler.zarr_caches);
-    drop(resolved_a);
     drop(engine_a);
 
-    // After dropping TileEngine, the weak registry entry is cleaned up.
-    let after_drop = crate::http::zarr::zarr_caches_for_store(&store_a);
-    assert!(!Arc::ptr_eq(&after_drop, &old_caches));
+    assert_eq!(
+        engine_b.tiler.zarr_caches.stats().hierarchy_cache_entries,
+        hits_before,
+        "dropping engine A must not evict engine B's cached Zarr hierarchy"
+    );
+    let res_b_after = crate::http::zarr::zarr_validators_hash(
+        &engine_b.store,
+        &engine_b.tiler.zarr_caches,
+        urls,
+    )
+    .await;
+    assert_eq!(res_b_after, res_b_before);
+    assert!(Arc::ptr_eq(&engine_b.tiler.zarr_caches, &caches_b));
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]

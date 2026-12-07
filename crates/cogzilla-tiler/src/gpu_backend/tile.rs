@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use cogzilla_gpu::{
-    BatchRenderOptions, GpuPixelOutput, MultiBandSlabKey, SlabKey, TileCoordSlice, pack_rgb_lut,
+    BatchRenderOptions, GpuPixelOutput, TileCoordSlice, pack_rgb_lut,
 };
 use cogzilla_kernel::{
     BandSource, ExprProgram, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle,
@@ -96,7 +96,7 @@ impl GpuBackend {
     /// Attempt GPU-accelerated single-band tile rendering with an explicit [`SlabKey`].
     pub(crate) async fn try_render_single_band_with_key<const N: usize>(
         &self,
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         plan: &CoordPlan<N>,
         src: &BandSource<'_>,
         style: &SingleBandStyle,
@@ -117,7 +117,7 @@ impl GpuBackend {
     /// Attempt GPU-accelerated raw float32 tile rendering with an explicit [`SlabKey`].
     pub(crate) async fn try_render_single_band_f32_with_key<const N: usize>(
         &self,
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         plan: &CoordPlan<N>,
         src: &BandSource<'_>,
         resample: ResampleMode,
@@ -194,7 +194,7 @@ impl GpuBackend {
     /// Attempt GPU-accelerated VRAM-only `ExprVM -> DEM` tile rendering (non-blocking async coalesced).
     pub(crate) async fn try_render_dem_from_expr<const N: usize>(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         plan: &CoordPlan<N>,
         srcs: &[BandSource<'_>],
         prog: &ExprProgram,
@@ -243,7 +243,7 @@ impl GpuBackend {
     /// Attempt GPU-accelerated VRAM-only `ExprVM -> Terrain` tile rendering (non-blocking async coalesced).
     pub(crate) async fn try_render_terrain_from_expr<const N: usize>(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         plan: &CoordPlan<N>,
         srcs: &[BandSource<'_>],
         prog: &ExprProgram,
@@ -417,7 +417,7 @@ impl GpuBackend {
             source_id.band0,
             src,
         );
-        let warm_slab = key.and_then(|k| self.slab_cache.get(&k));
+        let warm_slab = key.and_then(|k| self.slab_cache.get(&k.raw));
         let upload_bytes = Self::estimate_upload_bytes(&warm_slab, src);
         let per_tile_bytes = match out_kind {
             GpuPixelOutput::IndexedU8 => tile_size * tile_size,

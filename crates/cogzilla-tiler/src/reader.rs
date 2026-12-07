@@ -79,7 +79,7 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
     ) -> impl Future<Output = Result<DatasetStatistics, TilerError>> + MaybeSend;
 
     /// Shared transient working-memory budget backing this reader, if any.
-    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         None
     }
 }
@@ -125,7 +125,7 @@ impl<R: DatasetReader> DatasetReader for Arc<R> {
         (**self).statistics(opts)
     }
 
-    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         (**self).working_mem()
     }
 }
@@ -882,6 +882,35 @@ fn encode_raster_buffer_validated(
     })
 }
 
+/// Validate a numeric `[counts, edges]` JSON histogram: every count must be a non-negative
+/// finite number, every edge a finite number, and non-empty counts need `counts.len() + 1` edges.
+fn numeric_histogram_from_json(
+    raw_counts: &[serde_json::Value],
+    raw_edges: &[serde_json::Value],
+) -> Option<BandHistogram> {
+    let invalid = |why: &str| Some(BandHistogram::Error(format!("invalid histogram: {why}")));
+    let mut edges = Vec::with_capacity(raw_edges.len());
+    for x in raw_edges {
+        match x.as_f64() {
+            Some(e) if e.is_finite() => edges.push(e),
+            _ => return invalid("edges must be finite numbers"),
+        }
+    }
+    if raw_counts.iter().any(|x| !x.as_f64().is_some_and(|c| c.is_finite() && c >= 0.0)) {
+        return invalid("counts must be non-negative finite numbers");
+    }
+    if !raw_counts.is_empty() && edges.len() != raw_counts.len() + 1 {
+        return invalid("edges must be one longer than counts");
+    }
+    if raw_counts.iter().all(|x| x.is_u64()) {
+        let counts: Vec<u64> = raw_counts.iter().filter_map(|x| x.as_u64()).collect();
+        Some(BandHistogram::NumericInt(counts, edges))
+    } else {
+        let counts: Vec<f64> = raw_counts.iter().filter_map(|x| x.as_f64()).collect();
+        Some(BandHistogram::NumericFloat(counts, edges))
+    }
+}
+
 /// Convert a TiTiler-compatible per-band JSON statistics object into a typed [`BandStats`],
 /// preserving categorical `categories`, categorical `histogram` payloads, and sorted percentiles.
 pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
@@ -914,24 +943,20 @@ pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
                 .unwrap_or_else(|| serde_json::json!([[], []])),
         )
     } else {
-        v.get("histogram")
-            .and_then(|h| h.as_array())
-            .and_then(|arr| {
-                let counts: Vec<u64> = arr
-                    .first()?
-                    .as_array()?
-                    .iter()
-                    .map(|x| x.as_u64().unwrap_or(0))
-                    .collect();
-                let edges: Vec<f64> = arr
-                    .get(1)?
-                    .as_array()?
-                    .iter()
-                    .filter_map(|x| x.as_f64())
-                    .collect();
-                Some(BandHistogram::NumericInt(counts, edges))
-            })
-            .unwrap_or_else(|| BandHistogram::NumericInt(Vec::new(), Vec::new()))
+        match v.get("histogram") {
+            None => BandHistogram::NumericInt(Vec::new(), Vec::new()),
+            Some(h) => match h.as_array().map(Vec::as_slice) {
+                Some([counts_val, edges_val]) => match (counts_val.as_array(), edges_val.as_array())
+                {
+                    (Some(counts), Some(edges)) => numeric_histogram_from_json(counts, edges)
+                        .unwrap_or_else(|| {
+                            BandHistogram::Error("invalid numeric histogram".to_owned())
+                        }),
+                    _ => BandHistogram::Error("invalid numeric histogram shape".to_owned()),
+                },
+                _ => BandHistogram::Error("invalid numeric histogram shape".to_owned()),
+            },
+        }
     };
 
     let mut percentiles = Vec::new();

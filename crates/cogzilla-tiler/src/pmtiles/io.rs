@@ -493,12 +493,12 @@ pub async fn fetch_passthrough_tile_with_retry<S: CogBlockStore>(
 }
 
 pub(super) struct GridDecodeBudget<'a> {
-    budget: &'a Arc<cogzilla_raster::WorkingMemoryBudget>,
-    retained: std::sync::Mutex<Vec<cogzilla_raster::WorkingMemoryLease>>,
+    budget: &'a Arc<cogzilla_rt::WorkingMemoryBudget>,
+    retained: std::sync::Mutex<Vec<cogzilla_rt::WorkingMemoryLease>>,
 }
 
 impl<'a> GridDecodeBudget<'a> {
-    pub(super) fn new(budget: &'a Arc<cogzilla_raster::WorkingMemoryBudget>) -> Self {
+    pub(super) fn new(budget: &'a Arc<cogzilla_rt::WorkingMemoryBudget>) -> Self {
         Self {
             budget,
             retained: Default::default(),

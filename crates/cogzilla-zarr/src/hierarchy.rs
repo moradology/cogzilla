@@ -1222,7 +1222,7 @@ where
 }
 
 fn fs_meta_validator(m: &std::fs::Metadata) -> String {
-    cogzilla_raster::LocalFileIdentity::from_metadata(m).to_zarr_validator()
+    cogzilla_rt::LocalFileIdentity::from_metadata(m).to_zarr_validator()
 }
 
 fn fs_io_err(key: &str, e: std::io::Error) -> ZarrError {

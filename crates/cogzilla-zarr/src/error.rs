@@ -1,5 +1,5 @@
-/// High-level cause classification for [`ZarrError`], aliased to [`cogzilla_raster::ErrorKind`].
-pub type ZarrErrorKind = cogzilla_raster::ErrorKind;
+/// High-level cause classification for [`ZarrError`], aliased to [`cogzilla_rt::ErrorKind`].
+pub type ZarrErrorKind = cogzilla_rt::ErrorKind;
 
 /// Anything that can go wrong reading Zarr metadata, navigating a store, or decoding chunks.
 #[derive(Debug, thiserror::Error)]
@@ -102,7 +102,7 @@ pub enum ZarrError {
         cap: usize,
     },
     #[error("{0}")]
-    Work(#[from] cogzilla_raster::WorkError),
+    Work(#[from] cogzilla_rt::WorkError),
 }
 
 impl ZarrError {
@@ -116,7 +116,7 @@ impl ZarrError {
             Self::OutOfBounds { .. } | Self::SelOutOfRange { .. } => ZarrErrorKind::OutOfBounds,
             Self::Forbidden(_) | Self::UpstreamRefused { .. } => ZarrErrorKind::Forbidden,
             Self::UpstreamTimeout { .. } => ZarrErrorKind::Timeout,
-            Self::Work(cogzilla_raster::WorkError::Cancelled) => ZarrErrorKind::Cancelled,
+            Self::Work(cogzilla_rt::WorkError::Cancelled) => ZarrErrorKind::Cancelled,
             Self::CapExceeded { .. } | Self::ChunkTooLarge { .. } | Self::Work(_) => {
                 ZarrErrorKind::LimitExceeded
             }

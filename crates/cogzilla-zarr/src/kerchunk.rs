@@ -475,8 +475,8 @@ pub fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, Za
         return Ok(trimmed.to_string());
     }
 
-    if let Some(base) = cogzilla_raster::uri::classify_uri_base(manifest_uri)
-        && let Some(resolved) = cogzilla_raster::uri::resolve_against_base(base, trimmed)
+    if let Some(base) = cogzilla_rt::uri::classify_uri_base(manifest_uri)
+        && let Some(resolved) = cogzilla_rt::uri::resolve_against_base(base, trimmed)
     {
         return Ok(resolved);
     }
@@ -499,7 +499,7 @@ pub fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, Za
     Ok(format!("{norm}{target_suffix}"))
 }
 
-use cogzilla_raster::text::normalize_path_segments as normalize_rel_segments;
+use cogzilla_rt::text::normalize_path_segments as normalize_rel_segments;
 
 impl<S: ZarrStore> KerchunkStore<S> {
     /// Expected Zarr version (`V2` unless a v3 `zarr.json` was embedded).

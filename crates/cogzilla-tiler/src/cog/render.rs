@@ -574,7 +574,7 @@ impl<S: CogBlockStore> TilerContext<S> {
 
     async fn try_gpu_elevation_expr<const N: usize>(
         gpu: &crate::gpu::GpuBackend,
-        cache_key: Option<crate::gpu::MultiBandSlabKey>,
+        cache_key: Option<crate::gpu::MultiBandCacheKey>,
         plan: &CoordPlan<N>,
         srcs: &[BandSource<'_>],
         prog: &cogzilla_kernel::ExprProgram,

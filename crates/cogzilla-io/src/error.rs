@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicU64;
 use bytes::Bytes;
 use thiserror::Error;
 
-pub use cogzilla_raster::ErrorKind;
+pub use cogzilla_rt::ErrorKind;
 
 fn format_limit_exceeded(what: &str, limit: u64, actual: u64) -> String {
     const MIB: u64 = 1024 * 1024;
@@ -24,7 +24,7 @@ fn format_limit_exceeded(what: &str, limit: u64, actual: u64) -> String {
 #[non_exhaustive]
 pub enum IoError {
     #[error(transparent)]
-    Work(#[from] cogzilla_raster::WorkError),
+    Work(#[from] cogzilla_rt::WorkError),
     #[error("filesystem error: {0}")]
     Fs(#[from] std::io::Error),
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -93,7 +93,7 @@ impl IoError {
                     ErrorKind::Upstream
                 }
             }
-            IoError::Work(cogzilla_raster::WorkError::Cancelled) => ErrorKind::Cancelled,
+            IoError::Work(cogzilla_rt::WorkError::Cancelled) => ErrorKind::Cancelled,
             IoError::Work(_) => ErrorKind::LimitExceeded,
             IoError::Transport(_) | IoError::SourceChanged { .. } => ErrorKind::Upstream,
             IoError::UpstreamTimeout(_) => ErrorKind::Timeout,

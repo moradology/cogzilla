@@ -21,22 +21,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 
-// Compile-time seam contract: pin that `GpuInstr` keeps the exact 4-field 16-byte layout
-// mirrored by `gpu_types::GpuInstr` in non-GPU builds (the other three re-exports are shared
-// directly from `cogzilla-raster` so they cannot drift).
-const _: () = {
-    let _assert_size: [u8; 16] = [0; std::mem::size_of::<GpuInstr>()];
-    let _check_fields = |ins: GpuInstr| -> (u32, u32, f32, u32) {
-        (ins.opcode, ins.imm_u32, ins.imm_f32, ins._pad)
-    };
-    let _ = _check_fields;
-};
 use cogzilla_gpu::{
     CoalescedJob, DispatchPolicy, DispatchReason, DispatchRequest, GpuCoalescer, GpuColormapMode,
     GpuContext, GpuError, GpuJpegEncoder, GpuMosaicCompositor, GpuMultiBandCache, GpuOp,
     GpuPixelOutput, GpuSlab, GpuSlabCache, GpuStatsReducer, GpuTemporalGrid, GpuTemporalReducer,
     GpuTileBatcher, GpuWeightedStatsReducer, JpegDctPipeline, OwnedCoordPlan, PolicyOverride,
-    StatsPipeline,
+    MultiBandSlabKey, SlabKey, StatsPipeline,
 };
 use cogzilla_kernel::png_fast::{
     encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_u8_row,
@@ -112,7 +102,7 @@ pub(super) struct StyledDemOutput<'a> {
 /// Multi-band expression source bundle `(cache_key, srcs, prog)`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ExprBands<'a> {
-    pub cache_key: Option<MultiBandSlabKey>,
+    pub cache_key: Option<MultiBandCacheKey>,
     pub srcs: &'a [BandSource<'a>],
     pub prog: &'a ExprProgram,
 }
@@ -120,7 +110,7 @@ pub(super) struct ExprBands<'a> {
 /// Multi-band 3-expression RGB source bundle `(cache_key, unique_bands, srcs, progs)`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ExprRgbBands<'a> {
-    pub cache_key: Option<MultiBandSlabKey>,
+    pub cache_key: Option<MultiBandCacheKey>,
     pub unique_bands: &'a [u16],
     pub srcs: &'a [BandSource<'a>],
     pub progs: &'a [ExprProgram; 3],
@@ -506,12 +496,12 @@ impl CompletedGpuBboxJob {
 
 struct PooledNpyEntry {
     buf: Vec<u8>,
-    _lease: cogzilla_raster::WorkingMemoryLease,
+    _lease: cogzilla_rt::WorkingMemoryLease,
     returned_at: std::time::Instant,
 }
 
 /// Process-wide reusable buffer pool for large (>= 64 MiB) direct-into-`.npy` allocations.
-/// Each retained buffer is charged to the owning [`cogzilla_raster::WorkingMemoryBudget`] via a
+/// Each retained buffer is charged to the owning [`cogzilla_rt::WorkingMemoryBudget`] via a
 /// `WorkingMemoryLease`, expires after 5 s idle, and uses LRU eviction so odd sizes never wedge
 /// the pool or cause OOM in tight containers.
 fn bulk_npy_pool() -> &'static Arc<std::sync::Mutex<Vec<PooledNpyEntry>>> {
@@ -646,7 +636,7 @@ fn checkout_bulk_npy_buf(out_len: usize) -> Vec<u8> {
 struct PooledNpyBytes {
     buf: Vec<u8>,
     pool: Arc<std::sync::Mutex<Vec<PooledNpyEntry>>>,
-    working_mem: Arc<cogzilla_raster::WorkingMemoryBudget>,
+    working_mem: Arc<cogzilla_rt::WorkingMemoryBudget>,
     max_cached: usize,
 }
 
@@ -1254,7 +1244,7 @@ fn source_slab_key(
     decode_mask: DecodeMask,
     band0: u16,
     src: &BandSource<'_>,
-) -> Option<SlabKey> {
+) -> Option<SlabCacheKey> {
     GpuBackend::cog_slab_key(cog_id, ifd_idx, decode_mask, band0, src)
 }
 
@@ -1387,11 +1377,11 @@ impl GpuBackend {
         decode_mask: DecodeMask,
         band0: u16,
         src: &BandSource<'_>,
-    ) -> Option<SlabKey> {
+    ) -> Option<SlabCacheKey> {
         if src.grid_w() == 0 || src.grid_h() == 0 || ifd_idx > u16::MAX as usize {
             return None;
         }
-        Some(SlabKey {
+        Some(SlabCacheKey { raw: SlabKey {
             domain: SlabKey::DOMAIN_COG,
             dataset_id: fold_cog_overrides(cog_id, &[src]),
             ifd_idx: ifd_idx as u16,
@@ -1401,7 +1391,7 @@ impl GpuBackend {
             ty: src.ty0(),
             grid_w: src.grid_w(),
             grid_h: src.grid_h(),
-        })
+        } })
     }
 
     /// Build a collision-free cache key for a Zarr `GpuSlab` keyed on store URL, validator,
@@ -1412,11 +1402,11 @@ impl GpuBackend {
         zarr: &ZarrGpuSourceKey<'_>,
         band0: u16,
         src: &BandSource<'_>,
-    ) -> Option<SlabKey> {
+    ) -> Option<SlabCacheKey> {
         if src.grid_w() == 0 || src.grid_h() == 0 {
             return None;
         }
-        Some(SlabKey {
+        Some(SlabCacheKey { raw: SlabKey {
             domain: SlabKey::DOMAIN_ZARR,
             dataset_id: zarr_dataset_id(zarr, &[src]),
             ifd_idx: 0,
@@ -1426,7 +1416,7 @@ impl GpuBackend {
             ty: src.ty0(),
             grid_w: src.grid_w(),
             grid_h: src.grid_h(),
-        })
+        } })
     }
 
     /// Resolve `(Arc<GpuSlab>, base_col, base_row)` for either a single-block flat `f32` source
@@ -1434,7 +1424,7 @@ impl GpuBackend {
     /// / `U8` / `U16` neighborhood.
     fn resolve_source_slab(
         &self,
-        key: Option<SlabKey>,
+        key: Option<SlabCacheKey>,
         warm: Option<Arc<GpuSlab>>,
         src: &BandSource<'_>,
     ) -> Option<(Arc<GpuSlab>, u32, u32)> {
@@ -1456,7 +1446,7 @@ impl GpuBackend {
                 None => {
                     if let Some(k) = key {
                         self.map_gpu_result(self.slab_cache.get_or_upload(
-                            k,
+                            k.raw,
                             slice,
                             width,
                             height,
@@ -1492,7 +1482,7 @@ impl GpuBackend {
             },
         ))?);
         if let Some(k) = key {
-            self.slab_cache.insert(k, Arc::clone(&slab));
+            self.slab_cache.insert(k.raw, Arc::clone(&slab));
         }
         Some((slab, bc, br))
     }
@@ -1517,7 +1507,7 @@ impl GpuBackend {
 
     fn gate_and_resolve_single_band(
         &self,
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         src: &BandSource<'_>,
         gate: PolicyGate,
     ) -> Option<(Arc<GpuSlab>, u32, u32)> {
@@ -1525,7 +1515,7 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::Unhealthy);
             return None;
         }
-        let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
+        let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k.raw));
         let upload_bytes = Self::estimate_upload_bytes(&warm_slab, src) + gate.coord_upload_bytes;
         if !self.decide_at_load(gate.active, GateRequest {
             op: gate.op,
@@ -1541,7 +1531,7 @@ impl GpuBackend {
 
     fn gate_and_resolve_multiband(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         srcs: &[BandSource<'_>],
         gate: PolicyGate,
     ) -> Option<(Arc<cogzilla_gpu::GpuMultiBandSlab>, u32, u32)> {
@@ -1555,7 +1545,7 @@ impl GpuBackend {
             self.record_fallback(GpuFallbackReason::Unsupported);
             return None;
         }
-        let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
+        let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k.raw));
         let band_upload_bytes: usize = if warm_slab.is_some() {
             0
         } else {
@@ -1807,7 +1797,7 @@ impl GpuBackend {
     pub(crate) fn finish_prepared_bbox_job(
         &self,
         completed: CompletedGpuBboxJob,
-        working_mem: &Arc<cogzilla_raster::WorkingMemoryBudget>,
+        working_mem: &Arc<cogzilla_rt::WorkingMemoryBudget>,
     ) -> Bytes {
         match completed.post {
             CompletedGpuBboxPost::RawF32 => Bytes::from(completed.raw),
@@ -2102,7 +2092,7 @@ impl GpuBackend {
         decode_mask: DecodeMask,
         bands_1based: &[u16],
         srcs: &[BandSource<'_>],
-    ) -> Option<MultiBandSlabKey> {
+    ) -> Option<MultiBandCacheKey> {
         let ifd_idx = u16::try_from(ifd_idx).ok()?;
         build_multiband_key_common(
             SlabKey::DOMAIN_COG,
@@ -2120,7 +2110,7 @@ impl GpuBackend {
         zarr: &ZarrGpuSourceKey<'_>,
         bands_1based: &[u16],
         srcs: &[BandSource<'_>],
-    ) -> Option<MultiBandSlabKey> {
+    ) -> Option<MultiBandCacheKey> {
         build_multiband_key_common(
             SlabKey::DOMAIN_ZARR,
             0,
@@ -2137,7 +2127,7 @@ impl GpuBackend {
     /// warm hit) or stitch + upload via `self.expr` on a cold miss.
     fn resolve_multiband_slab(
         &self,
-        cache_key: Option<MultiBandSlabKey>,
+        cache_key: Option<MultiBandCacheKey>,
         warm_slab: Option<Arc<cogzilla_gpu::GpuMultiBandSlab>>,
         srcs: &[BandSource<'_>],
     ) -> Option<(Arc<cogzilla_gpu::GpuMultiBandSlab>, u32, u32)> {
@@ -2182,7 +2172,7 @@ impl GpuBackend {
             ),
         )?);
         if let Some(k) = cache_key {
-            self.multi_slab_cache.insert(k, Arc::clone(&slab));
+            self.multi_slab_cache.insert(k.raw, Arc::clone(&slab));
         }
         Some((slab, base_col, base_row))
     }
@@ -2266,7 +2256,7 @@ fn build_multiband_key_common(
     bands_1based: &[u16],
     srcs: &[BandSource<'_>],
     dataset_id: impl FnOnce(&[&BandSource<'_>]) -> u64,
-) -> Option<MultiBandSlabKey> {
+) -> Option<MultiBandCacheKey> {
     if GpuEligibility::bands(srcs.len()).is_err() || bands_1based.len() != srcs.len() {
         return None;
     }
@@ -2290,7 +2280,7 @@ fn build_multiband_key_common(
         *dst = b;
     }
     let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
-    Some(MultiBandSlabKey {
+    Some(MultiBandCacheKey { raw: MultiBandSlabKey {
         domain,
         dataset_id: dataset_id(&src_refs),
         ifd_idx,
@@ -2301,5 +2291,5 @@ fn build_multiband_key_common(
         ty: s0.ty0(),
         grid_w: s0.grid_w(),
         grid_h: s0.grid_h(),
-    })
+    } })
 }

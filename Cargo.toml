@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/cogzilla-rt",
     "crates/cogzilla-raster",
     "crates/cogzilla-tiff",
     "crates/cogzilla-codec",
@@ -40,6 +41,7 @@ repository = "https://github.com/moradology/cogzilla"
 allowlist = [
     # Layer 1: leaf crates (no internal dependencies)
     "cogzilla-lz4",
+    "cogzilla-rt",
     "cogzilla-raster",
     # Layer 2
     "cogzilla-codec",
@@ -85,6 +87,7 @@ needless_range_loop = "allow"
 # Crates with default features set `default-features = false` here so members can
 # opt into minimal/WASM feature sets cleanly under Rust 1.88 workspace inheritance
 # (members wanting defaults pass `default-features = true`).
+cogzilla-rt = { version = "0.14.0", path = "crates/cogzilla-rt" }
 cogzilla-raster = { version = "0.14.0", path = "crates/cogzilla-raster" }
 cogzilla-lz4 = { version = "0.14.0", path = "crates/cogzilla-lz4" }
 cogzilla-codec = { version = "0.14.0", path = "crates/cogzilla-codec", default-features = false }

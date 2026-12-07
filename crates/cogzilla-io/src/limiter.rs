@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use cogzilla_raster::telemetry::{AtomicHistogram, HistogramSnapshot, duration_to_us};
+use cogzilla_rt::telemetry::{AtomicHistogram, HistogramSnapshot, duration_to_us};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 

@@ -592,9 +592,9 @@ async fn method_not_allowed_maps_to_405_with_allow_header() {
 
 #[test]
 fn error_kind_alignment_matrix_across_crates() {
-    use cogzilla_tiler::deps::raster::ErrorKind;
+    use cogzilla_tiler::deps::rt::ErrorKind;
 
-    // 1. Type identity: every crate re-exports canonical `cogzilla_raster::ErrorKind`.
+    // 1. Type identity: every crate re-exports canonical `cogzilla_rt::ErrorKind`.
     let _: IoErrorKind = ErrorKind::InvalidInput;
     let _: TilerErrorKind = ErrorKind::InvalidInput;
     let _: ZarrErrorKind = ErrorKind::NotFound;

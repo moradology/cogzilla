@@ -347,7 +347,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
         let mut lease = self
             .ctx
             .working_mem
-            .try_acquire_at(cogzilla_raster::WorkingMemorySite::BboxRender, 0)?;
+            .try_acquire_at(cogzilla_rt::WorkingMemorySite::BboxRender, 0)?;
         for hrefs in scenes {
             probe.check()?;
             let cogs = match try_join_all(hrefs.iter().map(|uri| async {

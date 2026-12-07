@@ -29,6 +29,7 @@ lerc = ["dep:lerc-core", "dep:lerc-reader"]
 
 [dependencies]
 cogzilla-raster.workspace = true
+cogzilla-rt.workspace = true
 crc32fast.workspace = true
 thiserror.workspace = true
 brotli = { workspace = true, optional = true }

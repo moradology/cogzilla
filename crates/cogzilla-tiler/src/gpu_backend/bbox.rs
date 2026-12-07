@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 use cogzilla_gpu::{
-    CoalescedJob, CoalescedOutput, GpuPixelOutput, SlabKey, pack_rgb_lut,
+    CoalescedJob, CoalescedOutput, GpuPixelOutput, pack_rgb_lut,
 };
 use cogzilla_kernel::{BandSource, OutputFormat, ResampleMode};
 
@@ -12,7 +12,7 @@ use super::*;
 impl GpuBackend {
     pub(super) fn prepare_bbox_single_band(
         &self,
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         out: StyledOutput<'_>,
@@ -93,7 +93,7 @@ impl GpuBackend {
                             percentiles,
                         },
                     )
-                    .map(GpuBboxResult::Stats),
+                    .map(|s| GpuBboxResult::Stats(s.into())),
                 _ => None,
             },
             GpuBboxBands::Dem { .. } | GpuBboxBands::DemFromExpr { .. } => {
@@ -144,7 +144,7 @@ impl GpuBackend {
                             dem,
                             BboxStatsSpec { resample: *resample, num_bins: *num_bins, hist_range: *hist_range, percentiles },
                         )
-                        .map(GpuBboxResult::Stats),
+                        .map(|s| GpuBboxResult::Stats(s.into())),
                     _ => None,
                 }
             }
@@ -196,7 +196,7 @@ impl GpuBackend {
                         *expr,
                         BboxStatsSpec { resample: *resample, num_bins: *num_bins, hist_range: *hist_range, percentiles },
                     )
-                    .map(GpuBboxResult::Stats),
+                    .map(|s| GpuBboxResult::Stats(s.into())),
                 _ => None,
             },
             GpuBboxBands::Expr { cache_key, srcs, prog } => {
@@ -218,7 +218,7 @@ impl GpuBackend {
                             expr_bands,
                             BboxStatsSpec { resample: *resample, num_bins: *num_bins, hist_range: *hist_range, percentiles },
                         )
-                        .map(GpuBboxResult::Stats),
+                        .map(|s| GpuBboxResult::Stats(s.into())),
                     _ => None,
                 }
             }
@@ -325,7 +325,7 @@ impl GpuBackend {
                             spec,
                             BboxStatsSpec { resample: *resample, num_bins: *num_bins, hist_range: *hist_range, percentiles },
                         )
-                        .map(GpuBboxResult::Stats),
+                        .map(|s| GpuBboxResult::Stats(s.into())),
                     _ => None,
                 }
             }
@@ -399,7 +399,7 @@ impl GpuBackend {
     /// and zero-cost `ColorFormula` folding).
     pub(super) fn try_render_bbox_single_band_with_lut(
         &self,
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         out: StyledOutput<'_>,
@@ -505,7 +505,7 @@ impl GpuBackend {
 
     pub(super) fn prepare_bbox_single_band_f32(
         &self,
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         resample: ResampleMode,
@@ -543,7 +543,7 @@ impl GpuBackend {
     /// and multi-scene mosaic scene fetches across `Separable`, `Grid2D`, and `Exact2D`.
     pub(super) fn try_render_bbox_single_band_f32(
         &self,
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         resample: ResampleMode,

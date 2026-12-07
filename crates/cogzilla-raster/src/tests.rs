@@ -336,10 +336,6 @@ fn dem_algorithm_and_pixel_selection_wire_codes() {
     assert!(DemAlgorithm::TerrainRgb { nodata_height: None }.is_terrain_rgb_encoding());
     assert!(!DemAlgorithm::Aspect.is_terrain_rgb_encoding());
     assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.is_terrain_rgb_encoding());
-
-    for (i, sel) in GpuPixelSelection::ALL.into_iter().enumerate() {
-        assert_eq!(sel.as_u32(), i as u32);
-    }
 }
 
 #[test]
@@ -645,19 +641,6 @@ fn affine2d_same_basis_pixel_offset_and_matches_grid() {
     assert!(!singular.same_basis(&base, 1.0));
     assert!(singular.pixel_offset_of(&base).is_none());
     assert!(!singular.matches_grid(&singular, 1.0));
-}
-
-#[test]
-fn gpu_pixel_selection_quantiles() {
-    assert_eq!(GpuPixelSelection::Percentile(0).quantile(), 0.0);
-    assert_eq!(GpuPixelSelection::Percentile(25).quantile(), 0.25);
-    assert_eq!(GpuPixelSelection::Percentile(100).quantile(), 1.0);
-    assert_eq!(GpuPixelSelection::Percentile(90).as_u32(), 7);
-    assert_eq!(GpuPixelSelection::Median.quantile(), 0.5);
-    assert_eq!(GpuPixelSelection::First.quantile(), 0.0);
-    assert_eq!(GpuPixelSelection::Mean.quantile(), 0.0);
-    assert_eq!(GpuPixelSelection::Iqr.quantile(), 0.0);
-    assert_eq!(GpuPixelSelection::Medoid.quantile(), 0.0);
 }
 
 #[test]

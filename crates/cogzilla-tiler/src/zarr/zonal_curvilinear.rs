@@ -15,9 +15,7 @@
 //!    using Sutherland-Hodgman clipping against convex cell pieces plus exact x-slab trapezoidal
 //!    integration when holes or multiple overlapping parts touch the same cell.
 
-use cogzilla_raster::{
-    WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes,
-};
+use cogzilla_rt::{WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes};
 use cogzilla_zarr::{ArrangedDims, ArrayMeta, CurvilinearGrid2D, ZarrError, ZarrGeo};
 use cogzilla_zonal::{
     COV_EPS, PolygonMask, PreparedZonalGeom, finite_points_bounds, lonlat_to_dataset_crs,

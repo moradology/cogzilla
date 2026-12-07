@@ -16,7 +16,7 @@ use cogzilla_raster::{exact_i64_from_f64, exact_u64_from_f64};
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 
 use crate::codecs::{PlaneSlicePlan, max_decoded_bytes_per_sample};
-use cogzilla_raster::work::CancelProbe;
+use cogzilla_rt::work::CancelProbe;
 use crate::decode_pool::{DecodeWork, decode_parallel};
 use crate::sharding::{
     ShardIndexCache, ShardingConfig, decode_sharded_inner_chunk, fetch_sharded_inner_chunk_raw,

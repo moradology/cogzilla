@@ -194,7 +194,7 @@ async fn process_zone_batch_evaluates_multiple_features_and_rejects_bad_srid() {
 #[tokio::test]
 async fn process_zone_batch_retries_busy_zones_sequentially_preserving_order_1904() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use cogzilla_raster::WorkingMemoryBudget;
+    use cogzilla_rt::WorkingMemoryBudget;
 
     // 4 zones that each need 12 MiB on a 16 MiB budget: each fits singly, but never 2 concurrently.
     let batch: Vec<ZoneFeature> = (0..4)
@@ -327,7 +327,7 @@ async fn compute_dataset_polygon_stats_covers_continuous_nodata_empty_and_catego
 
 #[tokio::test]
 async fn compute_dataset_polygon_stats_enforces_working_mem_too_large_and_busy_1904() {
-    use cogzilla_raster::{WorkError, WorkingMemoryBudget};
+    use cogzilla_rt::{WorkError, WorkingMemoryBudget};
 
     let tif = GeoTiffBuilder::new(16, 16)
         .bounds([-10.0, 40.0, -9.0, 41.0])

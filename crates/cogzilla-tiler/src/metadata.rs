@@ -524,10 +524,10 @@ pub fn build_cog_validate<S: CogBlockStore>(
     }))
 }
 
-/// Legacy re-export for `cogzilla-api` WMS XML builders (use `cogzilla_raster::text::xml_escape`).
+/// Legacy re-export for `cogzilla-api` WMS XML builders (use `cogzilla_rt::text::xml_escape`).
 #[cfg(feature = "server-compat")]
 #[doc(hidden)]
-pub use cogzilla_raster::text::xml_escape;
+pub use cogzilla_rt::text::xml_escape;
 
 #[cfg(test)]
 mod tests;

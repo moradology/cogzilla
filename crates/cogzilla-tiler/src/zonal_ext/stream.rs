@@ -581,12 +581,12 @@ pub(crate) fn estimate_dataset_zonal_working_bytes(
     typed_sample_bytes: usize,
     area_weighted: bool,
 ) -> Option<u64> {
-    let n = cogzilla_raster::checked_working_bytes(&[w, h])?;
+    let n = cogzilla_rt::checked_working_bytes(&[w, h])?;
     let bands = bands.max(1);
-    let planes_bytes = cogzilla_raster::checked_working_bytes(&[w, h, bands, 4])?;
+    let planes_bytes = cogzilla_rt::checked_working_bytes(&[w, h, bands, 4])?;
     let stats_peak = crate::work::exact_grid_stats_bytes(w, h, bands, area_weighted)?;
     let typed_bytes =
-        cogzilla_raster::checked_working_bytes(&[w, h, bands, typed_sample_bytes.max(1)])?;
+        cogzilla_rt::checked_working_bytes(&[w, h, bands, typed_sample_bytes.max(1)])?;
     let convert_peak = typed_bytes.checked_add(n)?.checked_add(planes_bytes)?;
     Some(convert_peak.max(stats_peak))
 }
@@ -646,12 +646,12 @@ pub async fn compute_dataset_polygon_stats_with_mode<R: DatasetReader>(
             .unwrap_or(4)
             .max(1),
     };
-    let mut work_lease = cogzilla_raster::WorkingMemoryLease::inert();
+    let mut work_lease = cogzilla_rt::WorkingMemoryLease::inert();
     if let Some(budget) = reader.working_mem() {
         crate::work::resize_lease_checked(
             budget,
             &mut work_lease,
-            cogzilla_raster::WorkingMemorySite::StatisticsPolygonPlanes,
+            cogzilla_rt::WorkingMemorySite::StatisticsPolygonPlanes,
             estimate_dataset_zonal_working_bytes(
                 buf.width(),
                 buf.height(),

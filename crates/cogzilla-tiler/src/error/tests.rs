@@ -163,23 +163,23 @@ fn tiler_error_kind_classifies_every_variant() {
             ErrorKind::Io
         );
         let too_large = TilerError::from(ZarrError::Work(
-            cogzilla_raster::WorkError::TooLarge {
+            cogzilla_rt::WorkError::TooLarge {
                 needed: 32,
                 limit: 16,
             },
         ));
         assert!(matches!(
             too_large,
-            TilerError::Work(cogzilla_raster::WorkError::TooLarge { .. })
+            TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })
         ));
-        let busy = TilerError::from(ZarrError::Work(cogzilla_raster::WorkError::Busy {
+        let busy = TilerError::from(ZarrError::Work(cogzilla_rt::WorkError::Busy {
             needed: 32,
             available: 8,
             limit: 32,
         }));
         assert!(matches!(
             busy,
-            TilerError::Work(cogzilla_raster::WorkError::Busy { .. })
+            TilerError::Work(cogzilla_rt::WorkError::Busy { .. })
         ));
     }
 }

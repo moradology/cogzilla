@@ -3,12 +3,6 @@
 version = 4
 
 [[package]]
-name = "adler2"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
-
-[[package]]
 name = "ahash"
 version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -182,6 +176,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "hyper",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",
@@ -198,6 +193,7 @@ dependencies = [
  "cogzilla-parquet",
  "cogzilla-proj",
  "cogzilla-raster",
+ "cogzilla-rt",
  "futures-util",
  "serde_json",
  "thiserror",
@@ -210,6 +206,7 @@ version = "0.14.0"
 dependencies = [
  "brotli",
  "cogzilla-raster",
+ "cogzilla-rt",
  "crc32fast",
  "flate2",
  "image-webp",
@@ -252,10 +249,12 @@ dependencies = [
  "bytes",
  "cogzilla-codec",
  "cogzilla-raster",
+ "cogzilla-rt",
  "cogzilla-tiff",
  "crc32fast",
  "dashmap",
  "futures-util",
+ "hashbrown 0.15.5",
  "hex",
  "hmac",
  "js-sys",
@@ -303,6 +302,7 @@ version = "0.14.0"
 dependencies = [
  "cogzilla-codec",
  "cogzilla-raster",
+ "cogzilla-rt",
  "serde_json",
  "snap",
  "thiserror",
@@ -314,6 +314,7 @@ version = "0.14.0"
 dependencies = [
  "cogzilla-codec",
  "cogzilla-raster",
+ "cogzilla-rt",
  "serde_json",
  "thiserror",
 ]
@@ -323,11 +324,20 @@ name = "cogzilla-proj"
 version = "0.14.0"
 dependencies = [
  "cogzilla-raster",
+ "cogzilla-rt",
+ "serde_json",
  "thiserror",
 ]
 
 [[package]]
 name = "cogzilla-raster"
+version = "0.14.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "cogzilla-rt"
 version = "0.14.0"
 
 [[package]]
@@ -354,6 +364,7 @@ dependencies = [
  "cogzilla-pmtiles",
  "cogzilla-proj",
  "cogzilla-raster",
+ "cogzilla-rt",
  "cogzilla-tiff",
  "cogzilla-tms",
  "cogzilla-zarr",
@@ -365,7 +376,6 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -374,6 +384,7 @@ version = "0.14.0"
 dependencies = [
  "cogzilla-proj",
  "cogzilla-raster",
+ "cogzilla-rt",
  "serde_json",
  "thiserror",
 ]
@@ -387,6 +398,7 @@ dependencies = [
  "cogzilla-lz4",
  "cogzilla-proj",
  "cogzilla-raster",
+ "cogzilla-rt",
  "crc32c",
  "futures-util",
  "half",
@@ -409,6 +421,7 @@ dependencies = [
  "cogzilla-parquet",
  "cogzilla-proj",
  "cogzilla-raster",
+ "cogzilla-rt",
  "cogzilla-tiff",
  "serde_json",
  "thiserror",
@@ -566,7 +579,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
- "miniz_oxide",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -701,6 +714,12 @@ name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
+
+[[package]]
+name = "hashbrown"
+version = "0.15.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 
 [[package]]
 name = "hashbrown"
@@ -1268,16 +1287,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "miniz_oxide"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
-dependencies = [
- "adler2",
- "simd-adler32",
-]
-
-[[package]]
 name = "mio"
 version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1771,12 +1780,6 @@ dependencies = [
  "errno",
  "libc",
 ]
-
-[[package]]
-name = "simd-adler32"
-version = "0.3.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "slab"
@@ -2411,6 +2414,12 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zmij"

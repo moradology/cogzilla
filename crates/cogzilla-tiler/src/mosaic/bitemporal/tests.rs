@@ -535,7 +535,7 @@ async fn composite_temporal_windows_raster_two_window_diff_and_multipart_expr() 
 
 #[tokio::test]
 async fn bitemporal_evaluation_peak_and_retry() {
-    use cogzilla_raster::{WorkError, WorkingMemoryBudget};
+    use cogzilla_rt::{WorkError, WorkingMemoryBudget};
 
     let bbox = [-10.0, 40.0, -9.0, 41.0];
     let store = MemoryByteStore::new();

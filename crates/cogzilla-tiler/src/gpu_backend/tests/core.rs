@@ -3,6 +3,7 @@ use cogzilla_codec::{BandData, BlockStats, DecodedBand};
 use cogzilla_gpu::CoalescedOutput;
 use cogzilla_kernel::expr_ops::{PILOT_EXPR_CASES, PilotCase};
 use cogzilla_kernel::expr_vm::Op;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_kernel::{ColormapName, ExprProgram, RgbStyle, sample_cubic};
 
 #[test]
@@ -761,7 +762,7 @@ fn mosaic_median_and_styled_match_cpu() {
             width: w,
             height: h,
             input: MosaicCompositeInput::Single(&refs),
-            method: GpuPixelSelection::Median,
+            method: Selection::Median,
             output: MosaicCompositeOutput::F32,
         })
         .and_then(MosaicCompositeResult::into_f32)
@@ -797,7 +798,7 @@ fn mosaic_median_and_styled_match_cpu() {
             width: w,
             height: h,
             input: MosaicCompositeInput::Single(&refs),
-            method: GpuPixelSelection::Median,
+            method: Selection::Median,
             output: MosaicCompositeOutput::Styled {
                 rescale: (50.0, 250.0),
                 colormap: ColormapName::Viridis,
@@ -816,7 +817,7 @@ fn mosaic_median_and_styled_match_cpu() {
             width: w,
             height: h,
             input: MosaicCompositeInput::Single(&refs),
-            method: GpuPixelSelection::Median,
+            method: Selection::Median,
             output: MosaicCompositeOutput::Styled {
                 rescale: (50.0, 250.0),
                 colormap: ColormapName::Viridis,
@@ -839,7 +840,7 @@ fn mosaic_median_and_styled_match_cpu() {
             width: w,
             height: h,
             input: MosaicCompositeInput::Single(&refs),
-            method: GpuPixelSelection::Median,
+            method: Selection::Median,
             output: MosaicCompositeOutput::F32,
         })
         .and_then(MosaicCompositeResult::into_f32),
@@ -847,7 +848,7 @@ fn mosaic_median_and_styled_match_cpu() {
             width: w,
             height: h,
             input: MosaicCompositeInput::Bands(&band_planes),
-            method: GpuPixelSelection::Median,
+            method: Selection::Median,
             output: MosaicCompositeOutput::F32,
         })
         .and_then(MosaicCompositeResult::into_f32_bands),
@@ -872,7 +873,7 @@ fn mosaic_median_and_styled_match_cpu() {
             width: w,
             height: h,
             input: MosaicCompositeInput::Rgb(&rgb_planes),
-            method: GpuPixelSelection::Median,
+            method: Selection::Median,
             output: MosaicCompositeOutput::RgbStyled {
                 rescale_min: [50.0, 50.0, 50.0],
                 rescale_max: [250.0, 250.0, 250.0],
@@ -1838,8 +1839,9 @@ fn forced_gpu_enforces_hard_caps_for_9_bands_and_33_scenes() {
     let nine_bands: Vec<&[f32]> = vec![plane.as_slice(); 9];
     let covs = vec![1.0f32; 64];
     let row_areas = vec![1.0f32; 8];
-    let instrs = vec![GpuInstr::load_band(0)];
-    let exprs: Vec<(&[GpuInstr], u32)> = vec![(instrs.as_slice(), 1u32)];
+    let band_ids: Vec<u16> = (1..=9).collect();
+    let prog = ExprProgram::compile("b1").expect("compile b1");
+    let progs: Vec<&ExprProgram> = vec![&prog];
     let cfg = WeightedZonalConfig {
         covs: &covs,
         win_w: 8,
@@ -1853,7 +1855,7 @@ fn forced_gpu_enforces_hard_caps_for_9_bands_and_33_scenes() {
     };
     let before = gpu.fallback_snapshot();
     assert!(
-        gpu.try_reduce_weighted_zonal_expr_stats(&nine_bands, &exprs, &cfg)
+        gpu.try_reduce_weighted_zonal_expr_stats(&band_ids, &nine_bands, &progs, &cfg)
             .is_none(),
         "9 bands must be declined even under PolicyOverride::Always"
     );
@@ -1872,7 +1874,7 @@ fn forced_gpu_enforces_hard_caps_for_9_bands_and_33_scenes() {
             width: 16,
             height: 16,
             input: MosaicCompositeInput::Single(&thirty_three_scenes),
-            method: GpuPixelSelection::Mean,
+            method: Selection::Mean,
             output: MosaicCompositeOutput::F32,
         })
         .is_none(),
@@ -1964,7 +1966,7 @@ fn production_gpu_op_routing_records_observable_policy_declines() {
             width: 8,
             height: 8,
             input: MosaicCompositeInput::Single(&[s0.as_slice(), s1.as_slice()]),
-            method: GpuPixelSelection::First,
+            method: Selection::First,
             output: MosaicCompositeOutput::F32,
         })
         .is_none()

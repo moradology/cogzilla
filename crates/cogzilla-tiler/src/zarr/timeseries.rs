@@ -116,7 +116,7 @@ pub fn prepare_mask_slots(
     active_map: &mut BTreeMap<(u32, u32), usize>,
     active_chunks: &mut Vec<(u32, u32)>,
 ) -> Result<PreparedFeatureSlots, TilerError> {
-    let mut lease = cogzilla_raster::WorkingMemoryLease::inert();
+    let mut lease = cogzilla_rt::WorkingMemoryLease::inert();
     let mut cumulative_retained = 0u64;
     prepare_mask_slots_into_lease(
         params,
@@ -128,14 +128,14 @@ pub fn prepare_mask_slots(
     )
 }
 
-/// Like [`prepare_mask_slots`], but grows a single request-level [`cogzilla_raster::WorkingMemoryLease`]
+/// Like [`prepare_mask_slots`], but grows a single request-level [`cogzilla_rt::WorkingMemoryLease`]
 /// cumulatively across features (`cumulative_retained + next_feature_peak` during preparation,
 /// then shrunk to the updated `cumulative_retained`) so earlier features never self-contend
 /// later features into `Busy` (503) and oversized collections cleanly return `TooLarge` (413).
 pub(crate) fn prepare_mask_slots_into_lease(
     params: &ZarrMaskSlotParams<'_>,
-    working_mem: Option<&Arc<cogzilla_raster::WorkingMemoryBudget>>,
-    req_lease: &mut cogzilla_raster::WorkingMemoryLease,
+    working_mem: Option<&Arc<cogzilla_rt::WorkingMemoryBudget>>,
+    req_lease: &mut cogzilla_rt::WorkingMemoryLease,
     cumulative_retained: &mut u64,
     active_map: &mut BTreeMap<(u32, u32), usize>,
     active_chunks: &mut Vec<(u32, u32)>,
@@ -175,14 +175,14 @@ pub(crate) fn prepare_mask_slots_into_lease(
         .iter()
         .filter(|&&c| c > cogzilla_zonal::COV_EPS)
         .count();
-    let retained_pixels_bytes = cogzilla_raster::checked_working_bytes(&[
+    let retained_pixels_bytes = cogzilla_rt::checked_working_bytes(&[
         covered_pixels,
         std::mem::size_of::<crate::zarr::zonal::ZoneChunkPixel>(),
     ])
     .ok_or_else(|| {
         if let Some(budget) = working_mem {
             TilerError::Work(budget.reject_too_large_at(
-                cogzilla_raster::WorkingMemorySite::NativeZonal,
+                cogzilla_rt::WorkingMemorySite::NativeZonal,
                 u64::MAX,
             ))
         } else {
@@ -195,11 +195,11 @@ pub(crate) fn prepare_mask_slots_into_lease(
             .and_then(|b| b.checked_add(retained_pixels_bytes))
             .ok_or_else(|| {
                 TilerError::Work(budget.reject_too_large_at(
-                    cogzilla_raster::WorkingMemorySite::NativeZonal,
+                    cogzilla_rt::WorkingMemorySite::NativeZonal,
                     u64::MAX,
                 ))
             })?;
-        crate::work::resize_lease(budget, req_lease, cogzilla_raster::WorkingMemorySite::NativeZonal, peak_bytes)?;
+        crate::work::resize_lease(budget, req_lease, cogzilla_rt::WorkingMemorySite::NativeZonal, peak_bytes)?;
     }
     let geom_kind = zone.geom_kind();
     let total_poly_area_px = zone.total_poly_area_px();
@@ -756,7 +756,7 @@ pub struct PreparedZonesTimeseries {
     pub active_chunks: Vec<(u32, u32)>,
     /// Single request-level working-memory lease covering all retained `ZoneChunkPixel` buffers
     /// across `features_slots`.
-    pub(crate) _work_lease: cogzilla_raster::WorkingMemoryLease,
+    pub(crate) _work_lease: cogzilla_rt::WorkingMemoryLease,
 }
 
 impl PreparedZonesTimeseries {
@@ -769,7 +769,7 @@ impl PreparedZonesTimeseries {
         masks: I,
         area_weighted: bool,
         empty_if_outside: bool,
-        working_mem: Option<&Arc<cogzilla_raster::WorkingMemoryBudget>>,
+        working_mem: Option<&Arc<cogzilla_rt::WorkingMemoryBudget>>,
         is_fc: bool,
     ) -> Result<Self, TilerError>
     where
@@ -784,7 +784,7 @@ impl PreparedZonesTimeseries {
         let mut features_slots: Vec<PreparedFeatureSlots> = Vec::with_capacity(cap);
         let mut fc_meta: Vec<(Option<Value>, Value)> =
             Vec::with_capacity(if is_fc { cap } else { 0 });
-        let mut req_lease = cogzilla_raster::WorkingMemoryLease::inert();
+        let mut req_lease = cogzilla_rt::WorkingMemoryLease::inert();
         let mut cumulative_retained = 0u64;
         for item_res in iter {
             let (mask, feat_opt) = item_res?;
@@ -829,7 +829,7 @@ impl PreparedZonesTimeseries {
         plan: &TemporalChunkPlan,
         zones: &[PolygonMask],
         area_weighted: bool,
-        working_mem: Option<&Arc<cogzilla_raster::WorkingMemoryBudget>>,
+        working_mem: Option<&Arc<cogzilla_rt::WorkingMemoryBudget>>,
     ) -> Result<Self, TilerError> {
         Self::prepare_from_masks(
             meta,
@@ -851,7 +851,7 @@ impl PreparedZonesTimeseries {
         geojson: &Value,
         coord_crs_model: Option<&CrsModel>,
         area_weighted: bool,
-        working_mem: Option<&Arc<cogzilla_raster::WorkingMemoryBudget>>,
+        working_mem: Option<&Arc<cogzilla_rt::WorkingMemoryBudget>>,
     ) -> Result<Self, TilerError> {
         let is_fc = geojson.get("type").and_then(Value::as_str) == Some("FeatureCollection");
         let feats: &[Value] = if is_fc {

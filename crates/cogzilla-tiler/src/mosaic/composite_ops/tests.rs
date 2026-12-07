@@ -1657,7 +1657,7 @@ async fn configured_first_mosaic_admits_scene_and_aborts_on_budget_denial() {
     store.insert(uri, make_f64_cog(&[vec![1.0; 4]], 2, 2, bbox, None));
     let scenes = vec![vec![uri.to_owned()]; 2];
     for (side, limit) in [(2, 84), (2048, 1024)] {
-        let budget = Arc::new(cogzilla_raster::WorkingMemoryBudget::new(limit));
+        let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(limit));
         let tiler = TilerContext::new(store.clone(), 1024).with_working_mem(budget.clone());
         let result = render_mosaic_scenes_bbox_composite(
             &tiler,
@@ -1686,7 +1686,7 @@ async fn configured_first_mosaic_admits_scene_and_aborts_on_budget_denial() {
             assert_eq!(budget.peak_bytes(), needed);
         } else {
             assert!(
-                matches!(result, Err(TilerError::Work(cogzilla_raster::WorkError::TooLarge { needed: n, .. })) if n == needed)
+                matches!(result, Err(TilerError::Work(cogzilla_rt::WorkError::TooLarge { needed: n, .. })) if n == needed)
             );
         }
         assert_eq!(budget.live_bytes(), 0);
@@ -1695,7 +1695,7 @@ async fn configured_first_mosaic_admits_scene_and_aborts_on_budget_denial() {
 
 #[test]
 fn mosaic_scene_tracker_propagates_work_when_skipping_failed_assets() {
-    let err = TilerError::Work(cogzilla_raster::WorkError::Busy {
+    let err = TilerError::Work(cogzilla_rt::WorkError::Busy {
         needed: 10,
         available: 0,
         limit: 10,
@@ -1709,7 +1709,7 @@ fn mosaic_scene_tracker_propagates_work_when_skipping_failed_assets() {
 
 #[tokio::test]
 async fn npy_f64_first_2048_budget_reuses_bbox_credit() {
-    use cogzilla_raster::{WorkingMemoryBudget, WorkingMemorySite};
+    use cogzilla_rt::{WorkingMemoryBudget, WorkingMemorySite};
     let px = 2048 * 2048;
     let scratch = 3 * px * 8;
     let peak = first_f64_accumulator_bytes(3, px, true) + scratch;
@@ -1735,7 +1735,7 @@ async fn npy_f64_first_2048_budget_reuses_bbox_credit() {
 #[cfg(feature = "native-io")]
 #[tokio::test]
 async fn cancelled_mosaic_fold_releases_admitted_scene() {
-    use cogzilla_raster::work::{CancelTrigger, WorkError, WorkingMemoryBudget};
+    use cogzilla_rt::work::{CancelTrigger, WorkError, WorkingMemoryBudget};
 
     let store = MemoryByteStore::new();
     let uri = "mem://cancelled-mosaic.tif";

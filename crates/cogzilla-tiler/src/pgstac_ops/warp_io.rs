@@ -37,7 +37,7 @@ pub struct WarpNearestParams<'a> {
 }
 
 struct WarpNearestPrepared {
-    tile_lease: cogzilla_raster::WorkingMemoryLease,
+    tile_lease: cogzilla_rt::WorkingMemoryLease,
     level: usize,
     bands: usize,
     planar: bool,
@@ -107,10 +107,10 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
     let (dx, dy) = ((bounds[2] - bounds[0]) / grid_w as f64, (bounds[3] - bounds[1]) / grid_h as f64);
 
     let cells_bytes =
-        cogzilla_raster::checked_working_bytes(&[width, height, size_of::<(i32, i32)>()])
+        cogzilla_rt::checked_working_bytes(&[width, height, size_of::<(i32, i32)>()])
             .ok_or_else(|| tiler.working_mem.reject_too_large(u64::MAX))?;
     let coordinate_peak =
-        cogzilla_raster::checked_working_bytes(&[grid_w, size_of::<(f64, f64)>()])
+        cogzilla_rt::checked_working_bytes(&[grid_w, size_of::<(f64, f64)>()])
             .and_then(|row| cells_bytes.checked_add(row))
             .ok_or_else(|| tiler.working_mem.reject_too_large(u64::MAX))?;
     let check_request_peak = |scratch: u64| -> Result<(), TilerError> {
@@ -184,7 +184,7 @@ async fn prepare_warp_nearest<S: CogBlockStore>(
     } else {
         bands
     };
-    let held = cogzilla_raster::checked_working_bytes(&[
+    let held = cogzilla_rt::checked_working_bytes(&[
         decoded_bands,
         grid_w as usize,
         grid_h as usize,

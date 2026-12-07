@@ -331,7 +331,7 @@ fn project_row_group_rejects_invalid_indices_unknown_columns_and_corrupt_ranges(
 #[test]
 fn large_projected_row_group_reserves_overlap_before_reading() {
     use crate::writer::{GeoParquetV11Spec, write_geoparquet};
-    use cogzilla_raster::{WorkError, WorkingMemoryBudget};
+    use cogzilla_rt::{WorkError, WorkingMemoryBudget};
     use std::sync::Arc;
 
     let rows = 65_536;
@@ -383,7 +383,7 @@ fn large_projected_row_group_reserves_overlap_before_reading() {
 
 #[test]
 fn cancelled_page_decode_releases_row_group_projection() {
-    use cogzilla_raster::work::{CancelTrigger, WorkError, WorkingMemoryBudget};
+    use cogzilla_rt::work::{CancelTrigger, WorkError, WorkingMemoryBudget};
     use std::{cell::Cell, sync::Arc};
 
     // Hand the decoder a truncated page just as the request ends. Cancellation

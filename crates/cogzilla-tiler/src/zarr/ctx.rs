@@ -17,7 +17,7 @@ use super::selection::{ZarrBandSelection, effective_zarr_nodata};
 #[derive(Debug)]
 pub(crate) struct AdmittedWindow {
     blocks: ZarrWindowBlocks,
-    _lease: cogzilla_raster::WorkingMemoryLease,
+    _lease: cogzilla_rt::WorkingMemoryLease,
 }
 
 impl std::ops::Deref for AdmittedWindow {
@@ -109,7 +109,7 @@ impl<'a, Z: ZarrStore> ZarrVarCtx<'a, Z> {
             ZarrBandSelection::Single(_) => 4,
         };
         let budget = &self.caches.working_mem;
-        let bytes = cogzilla_raster::checked_working_bytes(&[
+        let bytes = cogzilla_rt::checked_working_bytes(&[
             window.chunk_count(),
             window.tile_w as usize,
             window.tile_h as usize,

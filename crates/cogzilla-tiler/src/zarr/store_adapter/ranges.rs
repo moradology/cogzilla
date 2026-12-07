@@ -25,7 +25,7 @@ pub(super) fn byte_range_overflow_err(uri: &str, start: u64, len: u64) -> ZarrEr
 pub(super) fn is_cancelled_io_err(err: &IoError) -> bool {
     matches!(
         err.root(),
-        IoError::Work(cogzilla_raster::WorkError::Cancelled)
+        IoError::Work(cogzilla_rt::WorkError::Cancelled)
     )
 }
 

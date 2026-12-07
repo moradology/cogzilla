@@ -3,8 +3,6 @@
 //! Leaf module shared by `hierarchy`, `virtual_store`, `sharding`, `kerchunk`,
 //! `icechunk`, `reader`, and `geo`.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use futures_util::stream::{self, StreamExt};
@@ -63,32 +61,7 @@ pub struct DecodedChunkToken {
     pub refs_generation: Option<RefsGeneration>,
 }
 
-/// Marker trait requiring `Send` on native targets and relaxed on single-threaded `wasm32`.
-#[cfg(not(target_arch = "wasm32"))]
-pub trait MaybeSend: Send {}
-#[cfg(not(target_arch = "wasm32"))]
-impl<T: Send + ?Sized> MaybeSend for T {}
-#[cfg(target_arch = "wasm32")]
-pub trait MaybeSend {}
-#[cfg(target_arch = "wasm32")]
-impl<T: ?Sized> MaybeSend for T {}
-
-/// Marker trait requiring `Sync` on native targets and relaxed on single-threaded `wasm32`.
-#[cfg(not(target_arch = "wasm32"))]
-pub trait MaybeSync: Sync {}
-#[cfg(not(target_arch = "wasm32"))]
-impl<T: Sync + ?Sized> MaybeSync for T {}
-#[cfg(target_arch = "wasm32")]
-pub trait MaybeSync {}
-#[cfg(target_arch = "wasm32")]
-impl<T: ?Sized> MaybeSync for T {}
-
-/// Boxed future type for object-safe async [`ZarrStore`] implementations.
-#[cfg(not(target_arch = "wasm32"))]
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-/// Boxed future type on `wasm32` (single-threaded JS event loop; `JsFuture` is `!Send`).
-#[cfg(target_arch = "wasm32")]
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+pub use cogzilla_rt::{BoxFuture, MaybeSend, MaybeSync, is_local_or_non_remote_uri};
 
 /// Resolved backing location of a logical Zarr chunk key (or shard object).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,26 +112,6 @@ pub trait VirtualChunkResolver: MaybeSend + MaybeSync {
             Ok(out)
         })
     }
-}
-
-/// Returns `true` if `uri` is NOT an explicit remote/VSI protocol URI (covering `file://`,
-/// bare filesystem paths, relative paths, or unknown schemes like `ftp://`).
-///
-/// Remote virtual manifests must NEVER resolve targets pointing to local files or `file://` URIs
-/// even when `COGZILLA_ALLOWED_URL_PREFIXES` is unset.
-pub fn is_local_or_non_remote_uri(uri: &str) -> bool {
-    let trimmed = uri.trim();
-    !(trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("s3://")
-        || trimmed.starts_with("gs://")
-        || trimmed.starts_with("az://")
-        || trimmed.starts_with("abfs://")
-        || trimmed.starts_with("abfss://")
-        || trimmed.starts_with("/vsicurl/")
-        || trimmed.starts_with("/vsis3/")
-        || trimmed.starts_with("/vsigs/")
-        || trimmed.starts_with("/vsiaz/"))
 }
 
 /// Return `offset + len`, or the `range {offset}+{len} overflows u64` I/O error for `key`.

@@ -1,5 +1,5 @@
 //! Request-scoped cooperative cancellation.
-use cogzilla_raster::work::{CancelProbe, CancelTrigger};
+use cogzilla_rt::work::{CancelProbe, CancelTrigger};
 use std::future::Future;
 
 enum Scope {

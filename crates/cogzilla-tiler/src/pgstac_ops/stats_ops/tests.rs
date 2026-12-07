@@ -86,7 +86,7 @@ async fn resolve_empty_stats_descriptions_probes_bands_and_falls_back() {
 async fn resolve_empty_stats_descriptions_propagates_fatal_cancelled_open() {
     use bytes::Bytes;
     use cogzilla_io::{ByteStore, IoError, MaybeSend, RangeResponse};
-    use cogzilla_raster::work::WorkError;
+    use cogzilla_rt::work::WorkError;
     use std::future::Future;
 
     #[derive(Clone, Default)]
@@ -266,7 +266,7 @@ async fn stats_planes_quality_expr_raw_bands_and_mixed_dtype_mean() {
 async fn stats_planes_enforces_working_mem_too_large_busy_and_median_growth_1904() {
     use std::sync::Arc;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_raster::{WorkError, WorkingMemoryBudget};
+    use cogzilla_rt::{WorkError, WorkingMemoryBudget};
 
     let store = MemoryByteStore::new();
     let bbox = [0.0, 0.0, 1.0, 1.0];

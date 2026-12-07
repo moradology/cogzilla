@@ -1,6 +1,6 @@
 //! Pull parsing for the XML responses consumed by the native cloud backends.
 
-use cogzilla_raster::text::percent_decode_utf8;
+use cogzilla_rt::text::percent_decode_utf8;
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};

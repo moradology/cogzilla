@@ -488,7 +488,7 @@ fn sts_endpoint_url(
     "https://sts.amazonaws.com".to_string()
 }
 
-use cogzilla_raster::text::{percent_encode_component, percent_encode_path};
+use cogzilla_rt::text::{percent_encode_component, percent_encode_path};
 
 /// Exchange an OIDC web identity token file (`AWS_WEB_IDENTITY_TOKEN_FILE`) + IAM role ARN
 /// (`AWS_ROLE_ARN`) for temporary AWS credentials via STS `AssumeRoleWithWebIdentity` (EKS IRSA).

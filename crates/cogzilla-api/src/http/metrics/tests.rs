@@ -297,7 +297,7 @@ async fn http_telemetry_records_classes_outcomes_probes_bypass_and_compression_d
     //    only optional denial increments (mandatory working-memory denials stay 0).
     let tight_store = Arc::new(
         cogzilla_tiler::deps::io::CogStore::new(1024 * 1024).with_working_mem(Arc::new(
-            cogzilla_tiler::deps::raster::WorkingMemoryBudget::new(1024),
+            cogzilla_tiler::deps::rt::WorkingMemoryBudget::new(1024),
         )),
     );
     let tight_engine = Arc::new(TileEngine::with_store(tight_store));

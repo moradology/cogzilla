@@ -10,7 +10,8 @@ use cogzilla_kernel::pixel_selection::{Fold, Selection};
 use cogzilla_kernel::point_expr::{Kind, Program};
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
-use cogzilla_raster::{SampleType, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes};
+use cogzilla_raster::{SampleType};
+use cogzilla_rt::{WorkingMemoryLease, WorkingMemorySite, checked_working_bytes};
 use cogzilla_zonal::PolygonMask;
 use serde_json::{Value, json};
 
@@ -119,7 +120,7 @@ fn eval_program_into(
     planes: &[Vec<f64>],
     dst: &mut [Vec<f64>],
     single: bool,
-    probe: &cogzilla_raster::work::CancelProbe,
+    probe: &cogzilla_rt::work::CancelProbe,
 ) -> Result<(), TilerError> {
     let mut pixel = vec![0f64; planes.len()];
     let n_px = dst.first().map_or(0, Vec::len);

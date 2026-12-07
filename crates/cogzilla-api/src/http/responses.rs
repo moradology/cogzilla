@@ -74,7 +74,7 @@ pub(in crate::http) fn attach_geo_headers_formatted<B>(
         return;
     }
     let bbox_str = if use_python_float {
-        bbox.map(cogzilla_tiler::deps::raster::text::python_float).join(",")
+        bbox.map(cogzilla_tiler::deps::rt::text::python_float).join(",")
     } else {
         format!("{},{},{},{}", bbox[0], bbox[1], bbox[2], bbox[3])
     };
@@ -416,10 +416,10 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
             cogzilla_tiler::WorkError::Cancelled => {
                 json_error_full_resp(HttpErrorClass::ClientClosed.status(), &work_err.to_string())
             }
-            cogzilla_tiler::deps::raster::WorkError::TooLarge { .. } => {
+            cogzilla_tiler::deps::rt::WorkError::TooLarge { .. } => {
                 json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, &work_err.to_string())
             }
-            cogzilla_tiler::deps::raster::WorkError::Busy { .. } => {
+            cogzilla_tiler::deps::rt::WorkError::Busy { .. } => {
                 let mut resp = json_error_full_resp(
                     StatusCode::SERVICE_UNAVAILABLE,
                     &work_err.to_string(),

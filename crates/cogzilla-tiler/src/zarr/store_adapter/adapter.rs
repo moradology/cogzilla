@@ -243,5 +243,5 @@ impl<S: ByteStore> ByteStoreZarrAdapter<S> {
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) fn local_path_stamp(path: &std::path::Path) -> Option<String> {
     let m = std::fs::metadata(path).ok()?;
-    Some(cogzilla_raster::LocalFileIdentity::from_metadata(&m).to_zarr_validator())
+    Some(cogzilla_rt::LocalFileIdentity::from_metadata(&m).to_zarr_validator())
 }

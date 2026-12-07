@@ -16,7 +16,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
-use cogzilla_raster::WorkingMemorySite;
+use cogzilla_rt::WorkingMemorySite;
 use cogzilla_tiff::PlanarConfig;
 use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 
@@ -65,7 +65,7 @@ pub(crate) fn band_hist_dtype(
 /// `N` bytes bool mask + (`24*N + 8*H` bytes exact-coverage & scanline scratch when polygons are
 /// present, or `N.div_ceil(8)` packed bitset words while `bools` is live).
 pub(crate) fn estimate_all_touched_burn_bytes(w: usize, h: usize, has_polygons: bool) -> Option<u64> {
-    let n = cogzilla_raster::checked_working_bytes(&[w, h])?;
+    let n = cogzilla_rt::checked_working_bytes(&[w, h])?;
     if has_polygons {
         n.checked_add(exact_coverage_burn_bytes(w, h)?)
     } else {

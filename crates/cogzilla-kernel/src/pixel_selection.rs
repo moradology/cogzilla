@@ -121,6 +121,24 @@ impl Selection {
         matches!(self, Self::LastBandLow | Self::LastBandHigh)
     }
 
+    /// Whether the GPU mosaic path can composite this method (mirrors the GPU wire mapping).
+    /// Last-band and quality-score methods are CPU-only.
+    pub const fn gpu_capable(self) -> bool {
+        match self {
+            Self::First
+            | Self::Highest
+            | Self::Lowest
+            | Self::Mean
+            | Self::Median
+            | Self::Stdev
+            | Self::Count
+            | Self::Percentile(_)
+            | Self::Iqr
+            | Self::Medoid => true,
+            Self::LastBandLow | Self::LastBandHigh | Self::QualityHigh | Self::QualityLow => false,
+        }
+    }
+
     /// Whether the method requires an explicit quality score formula (`quality_expr`).
     pub const fn requires_quality_expr(self) -> bool {
         matches!(self, Self::QualityHigh | Self::QualityLow)
@@ -149,24 +167,6 @@ impl Selection {
     /// Whether default custom LUTs from source files should be skipped unless explicitly supplied.
     pub const fn skips_custom_lut(self) -> bool {
         matches!(self, Self::Count | Self::Stdev | Self::Iqr)
-    }
-
-    /// Matching GPU shader mode, or `None` for CPU-only methods (`LastBand*`, `Quality*`).
-    pub const fn gpu(self) -> Option<cogzilla_raster::GpuPixelSelection> {
-        use cogzilla_raster::GpuPixelSelection as G;
-        match self {
-            Self::First => Some(G::First),
-            Self::Highest => Some(G::Highest),
-            Self::Lowest => Some(G::Lowest),
-            Self::Mean => Some(G::Mean),
-            Self::Median => Some(G::Median),
-            Self::Stdev => Some(G::Stdev),
-            Self::Count => Some(G::Count),
-            Self::Percentile(p) => Some(G::Percentile(p)),
-            Self::Iqr => Some(G::Iqr),
-            Self::Medoid => Some(G::Medoid),
-            Self::LastBandLow | Self::LastBandHigh | Self::QualityHigh | Self::QualityLow => None,
-        }
     }
 }
 
@@ -886,7 +886,7 @@ impl<T: Sample> Fold<T> {
     /// (`First`, `Highest`, `Lowest`, `Mean`, `Stdev`, `Count`) fold in O(1) per-pixel state on
     /// CPU without allocating a scene stack, so they return `None`.
     pub fn held_scenes_for_gpu(&self) -> Option<(usize, &[Vec<T>])> {
-        if self.method.gpu().is_some()
+        if self.method.gpu_capable()
             && (!self.integer || !self.method.truncates_integers())
             && self.scenes >= 3
             && let State::All(ref scenes) = self.state

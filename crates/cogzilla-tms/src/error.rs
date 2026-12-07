@@ -1,7 +1,7 @@
 use cogzilla_proj::ProjError;
 use thiserror::Error;
 
-pub use cogzilla_raster::ErrorKind;
+pub use cogzilla_rt::ErrorKind;
 
 /// Errors returned by OGC TileMatrixSet lookups, `GeoBox` construction, and UTM zone selection.
 #[derive(Debug, Error)]

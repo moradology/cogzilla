@@ -4,8 +4,8 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
 use cogzilla_zonal::{WeightedGeom, WeightedStatsParams, compute_weighted_band_stats_with_params};
 
-fn sample_gpu_stats() -> GpuWeightedBandStats {
-    GpuWeightedBandStats {
+fn sample_gpu_stats() -> ReducedWeightedBandStats {
+    ReducedWeightedBandStats {
         valid_pixels: 4,
         masked_pixels: 2,
         count_cov: 3.5,
@@ -359,7 +359,7 @@ fn stats_to_json_constant_value_without_values_places_mass_in_single_bin() {
 
 #[test]
 fn stats_to_json_zero_valid_all_masked() {
-    let gs = GpuWeightedBandStats {
+    let gs = ReducedWeightedBandStats {
         valid_pixels: 0,
         masked_pixels: 8,
         count_cov: 0.0,

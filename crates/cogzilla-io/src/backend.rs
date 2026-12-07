@@ -227,7 +227,7 @@ fn pread_up_to(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Res
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use cogzilla_raster::LocalFileIdentity;
+use cogzilla_rt::LocalFileIdentity;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 enum CloudTarget<'a> {

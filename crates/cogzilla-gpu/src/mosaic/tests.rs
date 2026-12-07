@@ -1002,3 +1002,57 @@ fn composite_direct_bands_rejects_mismatched_band_scene_counts() {
         .expect_err("mismatched band scene counts must fail");
     assert!(matches!(err, GpuError::InvalidDimensions(_)), "got {err:?}");
 }
+
+#[test]
+fn from_selection_mapping_covers_all_wire_codes_and_excludes_lastband() {
+    let all_api = [
+        Selection::First,
+        Selection::Highest,
+        Selection::Lowest,
+        Selection::Mean,
+        Selection::Median,
+        Selection::Stdev,
+        Selection::Count,
+        Selection::Percentile(25),
+        Selection::Iqr,
+        Selection::Medoid,
+        Selection::LastBandLow,
+        Selection::LastBandHigh,
+        Selection::QualityHigh,
+        Selection::QualityLow,
+    ];
+    for sel in all_api {
+        assert_eq!(
+            sel.gpu_capable(),
+            GpuPixelSelection::from_selection(sel).is_some(),
+            "Selection::gpu_capable must agree with GpuPixelSelection::from_selection for {sel:?}"
+        );
+    }
+    let gpu_mapped: Vec<GpuPixelSelection> = all_api.iter().filter_map(|m| GpuPixelSelection::from_selection(*m)).collect();
+    assert_eq!(
+        gpu_mapped.as_slice(),
+        &GpuPixelSelection::ALL,
+        "GpuPixelSelection::from_selection must map 1-to-1 onto GpuPixelSelection::ALL in wire-code order"
+    );
+    assert!(GpuPixelSelection::from_selection(Selection::LastBandLow).is_none());
+    assert!(GpuPixelSelection::from_selection(Selection::LastBandHigh).is_none());
+    assert!(GpuPixelSelection::from_selection(Selection::QualityHigh).is_none());
+    assert!(GpuPixelSelection::from_selection(Selection::QualityLow).is_none());
+    assert_eq!(GpuPixelSelection::from_selection(Selection::Percentile(20)), Some(GpuPixelSelection::Percentile(20)));
+    assert_eq!(GpuPixelSelection::from_selection(Selection::Iqr), Some(GpuPixelSelection::Iqr));
+    assert_eq!(GpuPixelSelection::from_selection(Selection::Medoid), Some(GpuPixelSelection::Medoid));
+}
+
+#[test]
+fn gpu_pixel_selection_quantiles() {
+    assert_eq!(GpuPixelSelection::Percentile(0).quantile(), 0.0);
+    assert_eq!(GpuPixelSelection::Percentile(25).quantile(), 0.25);
+    assert_eq!(GpuPixelSelection::Percentile(100).quantile(), 1.0);
+    assert_eq!(GpuPixelSelection::Percentile(90).as_u32(), 7);
+    assert_eq!(GpuPixelSelection::Median.quantile(), 0.5);
+    assert_eq!(GpuPixelSelection::First.quantile(), 0.0);
+    assert_eq!(GpuPixelSelection::Mean.quantile(), 0.0);
+    assert_eq!(GpuPixelSelection::Iqr.quantile(), 0.0);
+    assert_eq!(GpuPixelSelection::Medoid.quantile(), 0.0);
+}
+

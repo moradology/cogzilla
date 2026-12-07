@@ -464,3 +464,58 @@ async fn raw_f64_and_npy_f64_preserve_f64_precision_through_cog_reader_and_encod
         assert_eq!(npy_bits, expected_bits);
     }
 }
+
+#[test]
+fn json_to_band_stats_preserves_fractional_and_integer_histograms() {
+    let weighted_json = serde_json::json!({
+        "min": 10.0,
+        "max": 30.0,
+        "mean": 17.5,
+        "count": 2.0,
+        "sum": 35.0,
+        "histogram": [[0.5, 1.5], [10.0, 20.0, 30.0]]
+    });
+    let weighted = json_to_band_stats(&weighted_json);
+    match weighted.histogram {
+        cogzilla_zonal::BandHistogram::NumericFloat(counts, edges) => {
+            assert_eq!(counts, vec![0.5, 1.5]);
+            assert_eq!(edges, vec![10.0, 20.0, 30.0]);
+        }
+        other => panic!("expected NumericFloat histogram, got {other:?}"),
+    }
+
+    let int_json = serde_json::json!({
+        "min": 10.0,
+        "max": 30.0,
+        "mean": 20.0,
+        "count": 3,
+        "sum": 60.0,
+        "histogram": [[1, 2], [10.0, 20.0, 30.0]]
+    });
+    let int_stats = json_to_band_stats(&int_json);
+    match int_stats.histogram {
+        cogzilla_zonal::BandHistogram::NumericInt(counts, edges) => {
+            assert_eq!(counts, vec![1, 2]);
+            assert_eq!(edges, vec![10.0, 20.0, 30.0]);
+        }
+        other => panic!("expected NumericInt histogram, got {other:?}"),
+    }
+}
+
+#[test]
+fn json_to_band_stats_rejects_invalid_histogram_counts_and_edges() {
+    for histogram in [
+        serde_json::json!([[1, null], [0.0, 1.0, 2.0]]),
+        serde_json::json!([[1, -2], [0.0, 1.0, 2.0]]),
+        serde_json::json!([[1, "x"], [0.0, 1.0, 2.0]]),
+        serde_json::json!([[1, 2], [0.0, null, 2.0]]),
+        serde_json::json!([[1, 2], [0.0, 1.0]]),
+    ] {
+        let stats = json_to_band_stats(&serde_json::json!({ "histogram": histogram }));
+        assert!(
+            matches!(stats.histogram, cogzilla_zonal::BandHistogram::Error(_)),
+            "expected Error for {histogram}, got {:?}",
+            stats.histogram
+        );
+    }
+}

@@ -1,54 +1,7 @@
 use super::*;
 use crate::http::HttpErrorClass;
-use cogzilla_tiler::deps::io::CogStore;
 use cogzilla_tiler::deps::zarr::SUPPORTED_CODECS;
 use http_body_util::BodyExt;
-
-#[test]
-fn engine_zarr_registry_register_lookup_and_guarded_unregister() {
-    let store = CogStore::new(1024);
-    let caches_a = Arc::new(ZarrCaches::new());
-    let caches_b = Arc::new(ZarrCaches::new());
-
-    // Before registration, each lookup returns a fresh unshared ZarrCaches instance.
-    let before_1 = zarr_caches_for_store(&store);
-    let before_2 = zarr_caches_for_store(&store);
-    assert!(!Arc::ptr_eq(&before_1, &before_2));
-
-    // Registering binds the store's monotonic ID to caches_a.
-    register_engine_zarr_caches(&store, &caches_a);
-    let hit = zarr_caches_for_store(&store);
-    assert!(Arc::ptr_eq(&hit, &caches_a));
-
-    // Unregistering with a different Arc must leave caches_a intact.
-    unregister_engine_zarr_caches(&store, &caches_b);
-    assert!(Arc::ptr_eq(&zarr_caches_for_store(&store), &caches_a));
-
-    // Unregistering with the matching Arc removes the binding.
-    unregister_engine_zarr_caches(&store, &caches_a);
-    let after = zarr_caches_for_store(&store);
-    assert!(!Arc::ptr_eq(&after, &caches_a));
-}
-
-#[test]
-fn engine_zarr_registry_prunes_dropped_weak_entry() {
-    let store = CogStore::new(1024);
-    let key = store_cache_key(&store);
-    let caches = Arc::new(ZarrCaches::new());
-    register_engine_zarr_caches(&store, &caches);
-    assert!(engine_zarr_registry().contains_key(&key));
-
-    // Dropping the strong Arc leaves a dead Weak; lookup falls back to a fresh cache.
-    drop(caches);
-    let fallback_1 = zarr_caches_for_store(&store);
-    let fallback_2 = zarr_caches_for_store(&store);
-    assert!(!Arc::ptr_eq(&fallback_1, &fallback_2));
-
-    // Any unregister call on the same store prunes the dead entry (strong_count == 0).
-    let unrelated = Arc::new(ZarrCaches::new());
-    unregister_engine_zarr_caches(&store, &unrelated);
-    assert!(!engine_zarr_registry().contains_key(&key));
-}
 
 #[tokio::test]
 async fn record_zarr_cap_refusal_and_response_with_caches() {

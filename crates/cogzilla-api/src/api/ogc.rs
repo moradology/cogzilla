@@ -1,6 +1,6 @@
 //! OGC API Tiles JSON builders and STAC render entry builders.
 
-pub use cogzilla_tiler::deps::raster::text::percent_encode_component;
+pub use cogzilla_tiler::deps::rt::text::percent_encode_component;
 pub use cogzilla_tiler::stac::server_helpers::apply_point_filters;
 
 use super::ogc_docs::{

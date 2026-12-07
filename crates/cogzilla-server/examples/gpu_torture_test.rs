@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use cogzilla_tiler::deps::gpu::GpuPixelSelection;
+use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_io::CogStore;
 use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::TileCoord;
@@ -202,7 +202,7 @@ async fn main() {
             width: 2048,
             height: 2048,
             input: cogzilla_tiler::gpu::MosaicCompositeInput::Rgb(&rgb_planes),
-            method: GpuPixelSelection::Median,
+            method: Selection::Median,
             output: cogzilla_tiler::gpu::MosaicCompositeOutput::RgbStyled {
                 rescale_min: [0.0; 3],
                 rescale_max: [255.0; 3],
@@ -581,7 +581,7 @@ async fn main() {
                                     input: cogzilla_tiler::gpu::MosaicCompositeInput::Rgb(
                                         &rgb,
                                     ),
-                                    method: GpuPixelSelection::Median,
+                                    method: Selection::Median,
                                     output: cogzilla_tiler::gpu::MosaicCompositeOutput::RgbStyled {
                                         rescale_min: [0.0; 3],
                                         rescale_max: [255.0; 3],

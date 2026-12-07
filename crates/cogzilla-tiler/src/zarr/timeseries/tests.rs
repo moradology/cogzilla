@@ -551,7 +551,8 @@ async fn prepared_zones_timeseries_handles_single_feature_and_feature_collection
 
 #[test]
 fn prepared_zones_timeseries_enforces_working_mem_and_holds_lease_1904() {
-    use cogzilla_raster::{Affine2D, WorkError, WorkingMemoryBudget};
+    use cogzilla_raster::{Affine2D};
+use cogzilla_rt::{WorkError, WorkingMemoryBudget};
     use cogzilla_zarr::{ZarrCrs, ZarrGrid};
 
     let (w, h) = (512usize, 512usize);

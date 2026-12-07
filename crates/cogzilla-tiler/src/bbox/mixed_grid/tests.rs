@@ -702,7 +702,7 @@ async fn render_mixed_grid_bbox_with_ortho_evaluates_spectral_expr_terrain_pansh
 #[tokio::test]
 async fn multi_asset_over_budget_returns_too_large_not_busy_1759() {
     let (ctx, c1, c2, c3, c4) = setup_mixed_cogs().await;
-    let budget = Arc::new(cogzilla_raster::WorkingMemoryBudget::new(64 * 1024 * 1024));
+    let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(64 * 1024 * 1024));
     let ctx = ctx.with_working_mem(Arc::clone(&budget));
     let ortho = OrthoOptions::default();
     // 4 assets × 2048×2048 × 4 B × 2 = 128 MiB > 64 MiB budget.
@@ -733,7 +733,7 @@ async fn multi_asset_over_budget_returns_too_large_not_busy_1759() {
     assert!(
         matches!(
             err,
-            TilerError::Work(cogzilla_raster::WorkError::TooLarge {
+            TilerError::Work(cogzilla_rt::WorkError::TooLarge {
                 needed: 134_217_728,
                 limit: 67_108_864,
             })
@@ -748,7 +748,7 @@ async fn multi_asset_over_budget_returns_too_large_not_busy_1759() {
 #[tokio::test]
 async fn rendered_bbox_bytes_do_not_pin_working_memory_lease_1759() {
     let (ctx, c1, _, _, _) = setup_mixed_cogs().await;
-    let budget = Arc::new(cogzilla_raster::WorkingMemoryBudget::new(64 * 1024 * 1024));
+    let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(64 * 1024 * 1024));
     let ctx = ctx.with_working_mem(Arc::clone(&budget));
     let ortho = OrthoOptions::default();
     let style = RenderStyle::SingleBand {

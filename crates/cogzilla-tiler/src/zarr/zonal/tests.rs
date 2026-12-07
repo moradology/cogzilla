@@ -325,7 +325,8 @@ fn rectilinear_vertical_line_on_cell_edge_matches_coverage_column() {
 #[test]
 fn zarr_zone_prepare_enforces_working_mem_too_large_and_busy_1904() {
     use std::sync::Arc;
-    use cogzilla_raster::{Affine2D, WorkError, WorkingMemoryBudget};
+    use cogzilla_raster::{Affine2D};
+use cogzilla_rt::{WorkError, WorkingMemoryBudget};
 
     // 1024x1024 window -> exact_coverage_burn_bytes = 24 MiB + 8 KiB.
     assert_eq!(
@@ -419,7 +420,8 @@ fn zarr_zone_prepare_enforces_working_mem_too_large_and_busy_1904() {
 async fn compute_zarr_mask_stats_enforces_working_mem_via_tiler_context_1904() {
     use std::sync::Arc;
     use cogzilla_io::MemoryByteStore;
-    use cogzilla_raster::{Affine2D, WorkError, WorkingMemoryBudget};
+    use cogzilla_raster::{Affine2D};
+use cogzilla_rt::{WorkError, WorkingMemoryBudget};
     use cogzilla_zarr::MemoryStore;
     use crate::context::TilerContext;
 

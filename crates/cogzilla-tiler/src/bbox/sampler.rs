@@ -257,7 +257,7 @@ impl<'a> std::ops::Deref for BboxSampler<'a> {
 }
 
 pub(super) struct BboxSamplerParams<'a> {
-    pub probe: cogzilla_raster::work::CancelProbe,
+    pub probe: cogzilla_rt::work::CancelProbe,
     pub w: usize,
     pub h: usize,
     pub ifd_width: u32,

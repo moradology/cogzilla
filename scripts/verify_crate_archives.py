@@ -49,6 +49,7 @@ EXCLUDED_REPO_TESTS: dict[str, tuple[str, ...]] = {
 # archives outside the checkout with `CI=true`.
 UNPACKED_FULL_TEST_CRATES: tuple[str, ...] = (
     "cogzilla-lz4",
+    "cogzilla-rt",
     "cogzilla-raster",
     "cogzilla-codec",
     "cogzilla-proj",
@@ -241,7 +242,7 @@ edition = "2024"
 [dependencies]
 {deps_block}
 
-{patch_crates_io_block(downstream_crates, version, unpacked_dir)}"""
+{patch_crates_io_block(allowlist, version, unpacked_dir)}"""
     (downstream_dir / "Cargo.toml").write_text(cargo_toml, encoding="utf-8")
 
     main_rs = r"""use cogzilla_codec::{compress_zlib, decode_tile};

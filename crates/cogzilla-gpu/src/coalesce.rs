@@ -30,7 +30,7 @@ use crate::wgpu_util::{
 pub(crate) use cogzilla_raster::coord_scale::{
     exact_coord_scale, gdal_kernel_scale, grid_coord_scale, separable_coord_scale,
 };
-use cogzilla_raster::telemetry::{AtomicHistogram, HistogramSnapshot, duration_to_us};
+use cogzilla_rt::telemetry::{AtomicHistogram, HistogramSnapshot, duration_to_us};
 use cogzilla_raster::{DemAlgorithm, PansharpenParams, SpeckleAlgorithm};
 
 #[inline]

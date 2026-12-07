@@ -596,7 +596,7 @@ async fn ndjson_json_parity_empty_chunks_and_working_mem_lease() {
         TemporalChunkPlan::new(&big_meta, &big_dims, 0, &[], &big_slices, None, false).unwrap(),
     );
     let empty_store: Arc<dyn ZarrStore> = Arc::new(cogzilla_zarr::MemoryStore::new());
-    let budget = Arc::new(cogzilla_raster::WorkingMemoryBudget::new(32 * 1024 * 1024));
+    let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(32 * 1024 * 1024));
     let lease_caches = Arc::new(ZarrCaches::new().with_working_mem(Arc::clone(&budget)));
     let unit_poly = json!({
         "type": "Polygon",

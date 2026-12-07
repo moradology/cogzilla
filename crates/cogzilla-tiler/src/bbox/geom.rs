@@ -601,7 +601,7 @@ pub(super) async fn build_bbox_grid_geom<S: CogBlockStore>(
                 let rpc_ctx = rpc_ctx.clone();
                 let dem = dem.clone();
                 let poly_mask_owned = poly_mask.cloned();
-                let build_uv_maps = move |probe: &cogzilla_raster::work::CancelProbe| {
+                let build_uv_maps = move |probe: &cogzilla_rt::work::CancelProbe| {
                     let touched_mask: Option<Vec<bool>> = poly_mask_owned
                         .as_ref()
                         .map(|pm| pm.rasterize_all_touched(w, h, bbox, &dst_crs));

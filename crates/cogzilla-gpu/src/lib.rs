@@ -134,7 +134,7 @@ pub use cogzilla_raster::{
 pub use temporal::{GpuTemporalGrid, GpuTemporalReducer, TemporalSlotBatch};
 pub use weighted_stats::{GpuWeightedBandStats, GpuWeightedStatsReducer, WeightedStatsRequest};
 
-pub use cogzilla_raster::ErrorKind;
+pub use cogzilla_rt::ErrorKind;
 
 impl GpuError {
     /// Classify this error into a high-level [`ErrorKind`] cause.

@@ -180,7 +180,7 @@ pub struct CogStoreBuilder {
     range_coalescing: bool,
     custom_ca_pems: Vec<Vec<u8>>,
     upstream_limiter: Option<Arc<OriginLimiterPool>>,
-    working_mem: Option<Arc<cogzilla_raster::WorkingMemoryBudget>>,
+    working_mem: Option<Arc<cogzilla_rt::WorkingMemoryBudget>>,
 }
 
 impl Default for CogStoreBuilder {
@@ -250,8 +250,8 @@ impl CogStoreBuilder {
         self
     }
 
-    /// Attach a shared transient [`cogzilla_raster::WorkingMemoryBudget`] (#1746).
-    pub fn working_mem(mut self, budget: Arc<cogzilla_raster::WorkingMemoryBudget>) -> Self {
+    /// Attach a shared transient [`cogzilla_rt::WorkingMemoryBudget`] (#1746).
+    pub fn working_mem(mut self, budget: Arc<cogzilla_rt::WorkingMemoryBudget>) -> Self {
         self.working_mem = Some(budget);
         self
     }
@@ -451,7 +451,7 @@ impl CogStore {
             )),
             upstream_limiter,
             heavy_cpu_sem: Arc::new(tokio::sync::Semaphore::new(heavy_permits)),
-            working_mem: Arc::new(cogzilla_raster::WorkingMemoryBudget::unlimited()),
+            working_mem: Arc::new(cogzilla_rt::WorkingMemoryBudget::unlimited()),
             working_mem_configured: false,
             client,
             cloud_client,
@@ -585,10 +585,10 @@ impl CogStore {
         self
     }
 
-    /// Attach a shared transient [`cogzilla_raster::WorkingMemoryBudget`] to this store (#1746).
+    /// Attach a shared transient [`cogzilla_rt::WorkingMemoryBudget`] to this store (#1746).
     pub fn with_working_mem(
         mut self,
-        budget: Arc<cogzilla_raster::WorkingMemoryBudget>,
+        budget: Arc<cogzilla_rt::WorkingMemoryBudget>,
     ) -> Self {
         self.working_mem_configured = true;
         self.working_mem = budget;

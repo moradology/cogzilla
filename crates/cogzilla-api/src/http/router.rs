@@ -148,7 +148,7 @@ async fn compress_body(
     raw: Bytes,
     enc: PreferredEncoding,
     permit: Option<crate::aimd::OwnedAimdPermit>,
-    lease: Option<cogzilla_tiler::deps::raster::WorkingMemoryLease>,
+    lease: Option<cogzilla_tiler::deps::rt::WorkingMemoryLease>,
     large_comp_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Option<(Bytes, &'static str)> {
     if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
@@ -528,7 +528,7 @@ where
                     }
                     lease
                 } else {
-                    Some(cogzilla_tiler::deps::raster::WorkingMemoryLease::inert())
+                    Some(cogzilla_tiler::deps::rt::WorkingMemoryLease::inert())
                 };
                 if let Some(lease) = comp_lease {
                     // Keep the concurrency slot held through blocking compression without polluting

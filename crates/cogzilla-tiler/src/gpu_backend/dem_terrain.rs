@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use cogzilla_gpu::{
-    CoalescedJob, CoalescedOutput, GpuColormapMode, GpuOp, GpuPixelOutput, SlabKey, pack_rgb_lut,
+    CoalescedJob, CoalescedOutput, GpuColormapMode, GpuOp, GpuPixelOutput, pack_rgb_lut,
 };
 use cogzilla_kernel::{BandSource, ColormapName, DemAlgorithm, ResampleMode, SingleBandStyle};
 
@@ -10,7 +10,7 @@ use super::*;
 
 pub(super) enum DemInput<'a> {
     Single {
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         src: &'a BandSource<'a>,
     },
     Expr(ExprBands<'a>),
@@ -336,7 +336,7 @@ impl GpuBackend {
     #[cfg(test)]
     pub(super) fn try_render_bbox_dem_with_lut(
         &self,
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         dem: DemTileParams,
@@ -353,7 +353,7 @@ impl GpuBackend {
     #[cfg(test)]
     pub(super) fn try_render_bbox_dem_shaded_relief(
         &self,
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         dem: DemTileParams,
@@ -365,7 +365,7 @@ impl GpuBackend {
     #[cfg(test)]
     pub(super) fn try_render_bbox_dem_shaded_relief_f32(
         &self,
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         dem: DemTileParams,
@@ -384,7 +384,7 @@ impl GpuBackend {
     #[cfg(test)]
     pub(super) fn try_render_bbox_terrain(
         &self,
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         terrain: TerrainOutputParams,
@@ -401,7 +401,7 @@ impl GpuBackend {
     #[cfg(test)]
     pub(super) fn try_render_bbox_terrain_f32(
         &self,
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         algorithm: DemAlgorithm,
@@ -418,7 +418,7 @@ impl GpuBackend {
     #[cfg(test)]
     pub(super) fn try_render_bbox_dem_f32(
         &self,
-        cache_key: Option<SlabKey>,
+        cache_key: Option<SlabCacheKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         dem: DemTileParams,

@@ -38,7 +38,7 @@ pub enum TilerError {
     #[error("method not allowed")]
     MethodNotAllowed(&'static str),
     #[error("{0}")]
-    Work(#[from] cogzilla_raster::WorkError),
+    Work(#[from] cogzilla_rt::WorkError),
     #[error("{0}")]
     Shared(Arc<TilerError>),
 }
@@ -139,9 +139,9 @@ impl TilerError {
             Self::BadGateway(_) => ErrorKind::Upstream,
             Self::NoContent => ErrorKind::OutOfBounds,
             Self::Work(w) => match w {
-                cogzilla_raster::WorkError::Cancelled => ErrorKind::Cancelled,
-                cogzilla_raster::WorkError::TooLarge { .. }
-                | cogzilla_raster::WorkError::Busy { .. } => ErrorKind::LimitExceeded,
+                cogzilla_rt::WorkError::Cancelled => ErrorKind::Cancelled,
+                cogzilla_rt::WorkError::TooLarge { .. }
+                | cogzilla_rt::WorkError::Busy { .. } => ErrorKind::LimitExceeded,
             },
         }
     }
@@ -176,13 +176,13 @@ impl TilerError {
         }
     }
 
-    /// True when this error is a transient [`cogzilla_raster::WorkError::Busy`] admission denial.
+    /// True when this error is a transient [`cogzilla_rt::WorkError::Busy`] admission denial.
     pub fn is_work_busy(&self) -> bool {
         match self {
-            Self::Work(cogzilla_raster::WorkError::Busy { .. }) => true,
+            Self::Work(cogzilla_rt::WorkError::Busy { .. }) => true,
             Self::Shared(inner) => inner.is_work_busy(),
             #[cfg(feature = "zarr")]
-            Self::Zarr(ZarrError::Work(cogzilla_raster::WorkError::Busy { .. })) => true,
+            Self::Zarr(ZarrError::Work(cogzilla_rt::WorkError::Busy { .. })) => true,
             _ => false,
         }
     }

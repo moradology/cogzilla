@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use cogzilla_api::TileEngine;
 use cogzilla_io::CogStore;
-use cogzilla_raster::WorkingMemoryBudget;
+use cogzilla_rt::WorkingMemoryBudget;
 use common::{GeoTiffBuilder, MockHttpRangeServer, get};
 use hyper::StatusCode;
 use tokio::sync::{Mutex, Notify};

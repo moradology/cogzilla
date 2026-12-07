@@ -351,7 +351,7 @@ impl<S: CogBlockStore + ZarrByteStore> StacReader<S, S> {
 }
 
 impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
-    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         Some(&self.ctx.working_mem)
     }
 
@@ -791,7 +791,7 @@ fn apply_multi_epoch_expr_info(mut info: DatasetInfo, rewritten_expr: Option<&st
 }
 
 impl<S: CogBlockStore + ZarrByteStore> DatasetReader for StacMultiEpochReader<S> {
-    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         Some(&self.ctx.working_mem)
     }
 

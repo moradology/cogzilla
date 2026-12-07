@@ -273,7 +273,7 @@ async fn compute_native_exact_mosaic_fold_stats_covers_mean_count_errors_and_het
 
 #[tokio::test]
 async fn multi_cog_and_mosaic_fold_enforce_working_mem_and_preserve_400_caps_1904() {
-    use cogzilla_raster::{WorkError, WorkingMemoryBudget};
+    use cogzilla_rt::{WorkError, WorkingMemoryBudget};
 
     // 1024x1024 1-band f32 COGs so pre-fetch / fold estimates exceed the 8 MiB reserve threshold.
     let bbox = [-10.0, 40.0, -9.0, 41.0];
@@ -751,7 +751,7 @@ async fn cross_pipeline_exact_coverage_parity_with_varying_values_fractional_edg
 #[cfg(feature = "mosaic")]
 #[tokio::test]
 async fn mosaic_median_fold_grows_working_mem_lease_across_scenes_1904() {
-    use cogzilla_raster::{WorkError, WorkingMemoryBudget};
+    use cogzilla_rt::{WorkError, WorkingMemoryBudget};
 
     // 512x512 1-band f32 COGs (1 MiB per scene):
     // - 1-scene Median estimate: 14 MiB (single-scene native exact fast path)

@@ -740,7 +740,7 @@ async fn maybe_cached_false_coalesces_concurrent_renders_without_retaining_ready
 
 #[tokio::test]
 async fn cached_tile_render_releases_working_memory_budget_1759() {
-    let budget = Arc::new(cogzilla_tiler::deps::raster::WorkingMemoryBudget::new(
+    let budget = Arc::new(cogzilla_tiler::deps::rt::WorkingMemoryBudget::new(
         64 * 1024 * 1024,
     ));
     let cache = TileCache::new(4 * 1024 * 1024);

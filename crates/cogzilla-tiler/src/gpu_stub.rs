@@ -179,20 +179,13 @@ impl GpuBackend {
     }
 
     #[inline(always)]
-    pub(crate) fn compile_expr_to_gpu(
-        _prog: &ExprProgram,
-    ) -> Result<Vec<GpuInstr>, GpuExprFallback> {
-        Err(GpuExprFallback::GpuDisabled)
-    }
-
-    #[inline(always)]
     pub(crate) fn cog_slab_key(
         _cog_id: u64,
         _ifd_idx: usize,
         _decode_mask: DecodeMask,
         _band0: u16,
         _src: &BandSource<'_>,
-    ) -> Option<SlabKey> {
+    ) -> Option<SlabCacheKey> {
         None
     }
 
@@ -202,7 +195,7 @@ impl GpuBackend {
         _zarr: &ZarrGpuSourceKey<'_>,
         _band0: u16,
         _src: &BandSource<'_>,
-    ) -> Option<SlabKey> {
+    ) -> Option<SlabCacheKey> {
         None
     }
 
@@ -213,7 +206,7 @@ impl GpuBackend {
         _decode_mask: DecodeMask,
         _bands_1based: &[u16],
         _srcs: &[BandSource<'_>],
-    ) -> Option<MultiBandSlabKey> {
+    ) -> Option<MultiBandCacheKey> {
         None
     }
 
@@ -223,7 +216,7 @@ impl GpuBackend {
         _zarr: &ZarrGpuSourceKey<'_>,
         _bands_1based: &[u16],
         _srcs: &[BandSource<'_>],
-    ) -> Option<MultiBandSlabKey> {
+    ) -> Option<MultiBandCacheKey> {
         None
     }
 
@@ -287,7 +280,7 @@ impl GpuBackend {
         _num_bins: usize,
         _hist_range: Option<(f64, f64)>,
         _percentiles: &[f64],
-    ) -> Option<GpuBandStats> {
+    ) -> Option<ReducedBandStats> {
         None
     }
 
@@ -296,24 +289,25 @@ impl GpuBackend {
         &self,
         _bands: &[&[f32]],
         _cfg: &WeightedZonalConfig<'_>,
-    ) -> Option<Vec<GpuWeightedBandStats>> {
+    ) -> Option<Vec<ReducedWeightedBandStats>> {
         None
     }
 
     #[inline(always)]
     pub(crate) fn try_reduce_weighted_zonal_expr_stats(
         &self,
+        _band_ids: &[u16],
         _raw_bands: &[&[f32]],
-        _exprs: &[(&[GpuInstr], u32)],
+        _progs: &[&ExprProgram],
         _cfg: &WeightedZonalConfig<'_>,
-    ) -> Option<Vec<GpuWeightedBandStats>> {
+    ) -> Option<Vec<ReducedWeightedBandStats>> {
         None
     }
 
     #[inline(always)]
     pub(crate) async fn try_render_single_band_with_key<const N: usize>(
         &self,
-        _cache_key: Option<SlabKey>,
+        _cache_key: Option<SlabCacheKey>,
         _plan: &CoordPlan<N>,
         _src: &BandSource<'_>,
         _style: &SingleBandStyle,
@@ -324,7 +318,7 @@ impl GpuBackend {
     #[inline(always)]
     pub(crate) async fn try_render_single_band_f32_with_key<const N: usize>(
         &self,
-        _cache_key: Option<SlabKey>,
+        _cache_key: Option<SlabCacheKey>,
         _plan: &CoordPlan<N>,
         _src: &BandSource<'_>,
         _resample: ResampleMode,
@@ -358,7 +352,7 @@ impl GpuBackend {
     #[inline(always)]
     pub(crate) async fn try_render_dem_from_expr<const N: usize>(
         &self,
-        _cache_key: Option<MultiBandSlabKey>,
+        _cache_key: Option<MultiBandCacheKey>,
         _plan: &CoordPlan<N>,
         _srcs: &[BandSource<'_>],
         _prog: &ExprProgram,
@@ -382,7 +376,7 @@ impl GpuBackend {
     #[inline(always)]
     pub(crate) async fn try_render_terrain_from_expr<const N: usize>(
         &self,
-        _cache_key: Option<MultiBandSlabKey>,
+        _cache_key: Option<MultiBandCacheKey>,
         _plan: &CoordPlan<N>,
         _srcs: &[BandSource<'_>],
         _prog: &ExprProgram,
@@ -494,7 +488,7 @@ impl GpuBackend {
     pub(crate) fn finish_prepared_bbox_job(
         &self,
         _completed: CompletedGpuBboxJob,
-        _working_mem: &Arc<cogzilla_raster::WorkingMemoryBudget>,
+        _working_mem: &Arc<cogzilla_rt::WorkingMemoryBudget>,
     ) -> Bytes {
         Bytes::new()
     }

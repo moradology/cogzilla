@@ -15,7 +15,7 @@ use cogzilla_zarr::{TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo, ZarrStore};
 use cogzilla_zonal::PolygonMask;
 
 use crate::gpu::{
-    GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult, MultiBandSlabKey, SlabKey,
+    GpuBackend, GpuBboxBands, GpuBboxOutput, GpuBboxResult, MultiBandCacheKey, SlabCacheKey,
     ZarrGpuSourceKey,
 };
 use crate::zarr::ctx::{ZarrExecCtx, ZarrVarCtx};
@@ -212,7 +212,7 @@ pub fn make_zarr_slab_key(
     lon_wrap_shift: bool,
     nodata_override: Option<f64>,
     src: &BandSource<'_>,
-) -> Option<SlabKey> {
+) -> Option<SlabCacheKey> {
     if !revision.is_chunk_immutable() {
         return None;
     }
@@ -239,7 +239,7 @@ pub fn make_zarr_multiband_key(
     lon_wrap_shift: bool,
     nodata_override: Option<f64>,
     src: &BandSource<'_>,
-) -> Option<MultiBandSlabKey> {
+) -> Option<MultiBandCacheKey> {
     if !revision.is_chunk_immutable() {
         return None;
     }

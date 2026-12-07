@@ -240,41 +240,6 @@ fn only_median_percentile_and_iqr_hold_scenes() {
 }
 
 #[test]
-fn selection_gpu_mapping_covers_all_wire_codes_and_excludes_lastband() {
-    use cogzilla_raster::GpuPixelSelection;
-
-    let all_api = [
-        Selection::First,
-        Selection::Highest,
-        Selection::Lowest,
-        Selection::Mean,
-        Selection::Median,
-        Selection::Stdev,
-        Selection::Count,
-        Selection::Percentile(25),
-        Selection::Iqr,
-        Selection::Medoid,
-        Selection::LastBandLow,
-        Selection::LastBandHigh,
-        Selection::QualityHigh,
-        Selection::QualityLow,
-    ];
-    let gpu_mapped: Vec<GpuPixelSelection> = all_api.iter().filter_map(|m| m.gpu()).collect();
-    assert_eq!(
-        gpu_mapped.as_slice(),
-        &GpuPixelSelection::ALL,
-        "Selection::gpu() must map 1-to-1 onto GpuPixelSelection::ALL in wire-code order"
-    );
-    assert!(Selection::LastBandLow.gpu().is_none());
-    assert!(Selection::LastBandHigh.gpu().is_none());
-    assert!(Selection::QualityHigh.gpu().is_none());
-    assert!(Selection::QualityLow.gpu().is_none());
-    assert_eq!(Selection::Percentile(20).gpu(), Some(GpuPixelSelection::Percentile(20)));
-    assert_eq!(Selection::Iqr.gpu(), Some(GpuPixelSelection::Iqr));
-    assert_eq!(Selection::Medoid.gpu(), Some(GpuPixelSelection::Medoid));
-}
-
-#[test]
 fn percentiles_and_iqr_resist_clouds_and_preserve_numpy_type7() {
     // 10 scenes at pixel 0: 2 cloud shadows (120, 140), 4 clear vegetation (1400, 1450, 1500, 1550),
     // 4 dense clouds (9200, 9400, 9600, 9800). Plus pixel 1 all-NaN, pixel 2 singleton [42.0].

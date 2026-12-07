@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use cogzilla_pgstac::{MosaicItem, SearchRecord, jsonb_key_order};
 
-pub use cogzilla_tiler::deps::raster::text::{percent_encode_plus as quote_plus, python_float, xml_escape};
+pub use cogzilla_tiler::deps::rt::text::{percent_encode_plus as quote_plus, python_float, xml_escape};
 
 /// Python's `str()` of a JSON value, which is what `urlencode` writes into a link.
 pub fn py_str(v: &Value) -> String {

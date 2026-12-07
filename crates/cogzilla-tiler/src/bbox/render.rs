@@ -358,7 +358,7 @@ pub(super) async fn render_bbox_with_geom<S: CogBlockStore>(
         OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. }
         | OutputFormat::RawRgba => DispatchMode::Rgba,
     };
-    let render_cpu = move |probe: &cogzilla_raster::work::CancelProbe,
+    let render_cpu = move |probe: &cogzilla_rt::work::CancelProbe,
                            coord_map: BboxCoordMap,
                            cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
                            bands: &RenderStyle,
