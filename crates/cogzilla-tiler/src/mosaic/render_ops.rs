@@ -11,7 +11,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_zonal::PolygonMask;
 
 use crate::array_type::{DtypeRule, SceneRounding, wider_type_many};
-use crate::bbox::render_crs_bbox_style_with_ortho;
+use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
 use crate::block_store::{CogBlockStore, next_block_store_cog_id};
 use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
 use crate::plan::RenderStyle;
@@ -650,52 +650,19 @@ pub async fn render_scene_crs_bbox<S: CogBlockStore>(
         return_mask,
         unscale,
     } = *p;
+    let req = BboxRenderRequest::new(bbox, out_w, out_h, bands, fmt)
+        .dst_crs(dst_crs)
+        .poly_mask(poly_mask)
+        .resample(resample)
+        .nodata(nodata)
+        .styling(custom_lut, cf)
+        .return_mask(return_mask)
+        .unscale(unscale);
     if cogs.len() > 1 && !on_one_grid(cogs) {
         let slot_bands = vec![1u16; cogs.len()];
-        let default_ortho = OrthoOptions::default();
-        return render_multi_asset_bbox_with_ortho(
-            tiler,
-            cogs,
-            &slot_bands,
-            &crate::bbox::BboxRenderRequest {
-                bbox,
-                dst_crs,
-                native_preview: false,
-                width: out_w,
-                height: out_h,
-                poly_mask,
-                style: bands,
-                resample,
-                format: fmt,
-                nodata_override: nodata,
-                custom_lut,
-                color_formula: cf,
-                return_mask,
-                unscale,
-                ortho: &default_ortho,
-            },
-        )
-        .await;
+        return render_multi_asset_bbox_with_ortho(tiler, cogs, &slot_bands, &req).await;
     }
-    render_crs_bbox_style_with_ortho(
-        tiler,
-        cogs,
-        bbox,
-        dst_crs,
-        out_w,
-        out_h,
-        poly_mask,
-        bands,
-        resample,
-        fmt,
-        nodata,
-        custom_lut,
-        cf,
-        return_mask,
-        unscale,
-        &OrthoOptions::default(),
-    )
-    .await
+    render_bbox_with_request(tiler, cogs, &req).await
 }
 
 /// Request parameters needed by mosaic tile rendering and pixel selection.

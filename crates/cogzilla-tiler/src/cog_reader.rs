@@ -97,8 +97,10 @@ impl<S: CogBlockStore> CogReader<S> {
     /// Compute [`DatasetInfo`] honouring explicit RPC00B / DEM orthorectification options (#823).
     pub fn info_with_ortho(&self, ortho: &OrthoOptions) -> Result<DatasetInfo, TilerError> {
         let full = self.cog.index.full_res();
+        let mut rpc = false;
         let (bounds_wgs84, crs) =
             if let Some(resolved) = crate::ortho::resolve_cog_rpc(&self.cog, ortho)? {
+                rpc = true;
                 (
                     resolved
                         .model
@@ -128,6 +130,7 @@ impl<S: CogBlockStore> CogReader<S> {
             nodata: self.cog.index.nodata.map(f64::from),
             band_descriptions: self.cog.index.band_descriptions.clone(),
             crs: Some(crs),
+            native_affine: (full.gcp_poly.is_none() && !rpc).then_some(full.pixel_to_crs),
         })
     }
 
@@ -611,6 +614,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     nodata: self.cog.index.nodata.map(f64::from),
                     band_descriptions: self.cog.index.band_descriptions.clone(),
                     crs: self.ctx.get_or_build_crs(&self.cog).ok(),
+                    native_affine: None,
                 }
             })
     }
@@ -832,6 +836,12 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             let (out, _receipt) = reader.render_with_receipt(&geobox, &plan).await?;
             Ok(out)
         }
+    }
+
+    async fn render_target(&self, target: &crate::plan::Target, plan: &RenderPlan) -> Result<EncodedOutput, TilerError> {
+        // Resolve preview extent with the plan's RPC/DEM options so it matches the render.
+        let geobox = target.geobox(|| self.info_with_ortho(&plan.ortho))?;
+        self.render(&geobox, plan).await
     }
 
     fn point(

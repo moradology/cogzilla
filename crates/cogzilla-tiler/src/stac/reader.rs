@@ -150,6 +150,7 @@ fn combine_asset_infos(
             nodata: None,
             band_descriptions: names.to_vec(),
             crs: None,
+            native_affine: None,
         },
     }
 }

@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use cogzilla_io::MemoryByteStore;
 use cogzilla_proj::tile_bounds_3857;
 use cogzilla_tiff::fixture::GeoTiffBuilder;
-use crate::bbox::render_crs_bbox_style_with_ortho;
+use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
 
 fn make_3857_tile_cog_bytes(tc: TileCoord, nodata: Option<f64>) -> Vec<u8> {
     let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tc);
@@ -136,23 +136,13 @@ async fn read_xyz_fused_fast_path_bit_identical_to_crs_bbox() {
                 rescale: (0.0, 1.0),
                 colormap: ColormapName::Grayscale,
             };
-            let bbox_raw = render_crs_bbox_style_with_ortho(
+            let bbox_raw = render_bbox_with_request(
                 &ctx,
                 std::slice::from_ref(&reader.cog),
-                bbox,
-                &geobox.crs,
-                geobox.width,
-                geobox.height,
-                None,
-                &style,
-                resample,
-                OutputFormat::RawF32,
-                None,
-                None,
-                None,
-                true,
-                false,
-                &OrthoOptions::default(),
+                &BboxRenderRequest::new(bbox, geobox.width, geobox.height, &style, OutputFormat::RawF32)
+                    .dst_crs(&geobox.crs)
+                    .resample(resample)
+                    .return_mask(true),
             )
             .await
             .unwrap();

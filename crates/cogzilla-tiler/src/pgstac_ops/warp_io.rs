@@ -7,9 +7,8 @@ use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, mercator_to_lonlat_deg};
 use cogzilla_zonal::PolygonMask;
 
-use crate::bbox::{render_mercator_bbox_with_ortho, render_wgs84_bbox_with_ortho};
+use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
 use crate::block_store::CogBlockStore;
-use crate::ortho::OrthoOptions;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
 use crate::error::TilerError;
@@ -450,37 +449,16 @@ pub(crate) async fn resampled_planes_typed<T: PlaneFloat, S: CogBlockStore>(
             rescale: (0.0, 1.0),
             colormap: ColormapName::Grayscale,
         };
-        let ortho = OrthoOptions::default();
-        let raw = if mercator {
-            render_mercator_bbox_with_ortho(
-                tiler,
-                cogs,
-                &crate::bbox::BboxRenderRequest {
-                    bbox: bounds,
-                    dst_crs: &cogzilla_proj::CrsModel::Epsg3857,
-                    native_preview: false,
-                    width: w,
-                    height: h,
-                    poly_mask: None,
-                    style: &one,
-                    resample,
-                    format: T::RAW_FORMAT,
-                    nodata_override: nodata,
-                    custom_lut: None,
-                    color_formula: None,
-                    return_mask: false,
-                    unscale,
-                    ortho: &ortho,
-                },
-            )
-            .await?
+        let req = BboxRenderRequest::new(bounds, w, h, &one, T::RAW_FORMAT)
+            .resample(resample)
+            .nodata(nodata)
+            .unscale(unscale);
+        let req = if mercator {
+            req.dst_crs(&cogzilla_proj::CrsModel::Epsg3857)
         } else {
-            render_wgs84_bbox_with_ortho(
-                tiler, cogs, bounds, w, h, shape, &one, resample, T::RAW_FORMAT,
-                nodata, None, None, shape.is_some(), unscale, &ortho,
-            )
-            .await?
+            req.poly_mask(shape).return_mask(shape.is_some())
         };
+        let raw = render_bbox_with_request(tiler, cogs, &req).await?;
         planes.push(T::decode_raw_plane(&raw, width * height)?);
     }
     Ok(planes)

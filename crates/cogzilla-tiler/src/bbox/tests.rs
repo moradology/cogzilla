@@ -10,7 +10,7 @@ use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
 
 use super::{
-    ResolveCogGridRequest, render_native_preview_style, render_wgs84_bbox_with_ortho,
+    ResolveCogGridRequest, BboxRenderRequest, render_bbox_with_request,
     resolve_cog_grid_for_bbox, select_ifd_for_bbox,
 };
 
@@ -47,22 +47,12 @@ async fn bbox_rejects_empty_and_over_limit_assets_and_invalid_bboxes() {
     let ortho = OrthoOptions::default();
 
     // 0 assets -> BadRequest
-    let err = render_wgs84_bbox_with_ortho(
+    let err = render_bbox_with_request(
         &ctx,
         &[],
-        [0.0, 0.0, 8.0, 8.0],
-        4,
-        4,
-        None,
-        &bands,
-        ResampleMode::Nearest,
-        OutputFormat::RawF32,
-        None,
-        None,
-        None,
-        false,
-        false,
-        &ortho,
+        &BboxRenderRequest::new([0.0, 0.0, 8.0, 8.0], 4, 4, &bands, OutputFormat::RawF32)
+            .resample(ResampleMode::Nearest)
+            .ortho(&ortho),
     )
     .await
     .unwrap_err();
@@ -70,22 +60,12 @@ async fn bbox_rejects_empty_and_over_limit_assets_and_invalid_bboxes() {
 
     // > 16 assets -> BadRequest
     let too_many: Vec<_> = (0..17).map(|_| cog.clone()).collect();
-    let err = render_wgs84_bbox_with_ortho(
+    let err = render_bbox_with_request(
         &ctx,
         &too_many,
-        [0.0, 0.0, 8.0, 8.0],
-        4,
-        4,
-        None,
-        &bands,
-        ResampleMode::Nearest,
-        OutputFormat::RawF32,
-        None,
-        None,
-        None,
-        false,
-        false,
-        &ortho,
+        &BboxRenderRequest::new([0.0, 0.0, 8.0, 8.0], 4, 4, &bands, OutputFormat::RawF32)
+            .resample(ResampleMode::Nearest)
+            .ortho(&ortho),
     )
     .await
     .unwrap_err();
@@ -99,22 +79,12 @@ async fn bbox_rejects_empty_and_over_limit_assets_and_invalid_bboxes() {
         [f64::NAN, 0.0, 8.0, 8.0],
         [0.0, 0.0, f64::INFINITY, 8.0],
     ] {
-        let err = render_wgs84_bbox_with_ortho(
+        let err = render_bbox_with_request(
             &ctx,
             std::slice::from_ref(&cog),
-            bad_bbox,
-            4,
-            4,
-            None,
-            &bands,
-            ResampleMode::Nearest,
-            OutputFormat::RawF32,
-            None,
-            None,
-            None,
-            false,
-            false,
-            &ortho,
+            &BboxRenderRequest::new(bad_bbox, 4, 4, &bands, OutputFormat::RawF32)
+                .resample(ResampleMode::Nearest)
+                .ortho(&ortho),
         )
         .await
         .unwrap_err();
@@ -128,22 +98,12 @@ async fn bbox_rejects_empty_and_over_limit_assets_and_invalid_bboxes() {
     let two_bands = RenderStyle::MultiBand {
         bands_1based: vec![1, 1],
     };
-    let err = render_wgs84_bbox_with_ortho(
+    let err = render_bbox_with_request(
         &ctx,
         std::slice::from_ref(&cog),
-        [0.0, 0.0, 8.0, 8.0],
-        4,
-        4,
-        None,
-        &two_bands,
-        ResampleMode::Nearest,
-        OutputFormat::Png,
-        None,
-        None,
-        None,
-        false,
-        false,
-        &ortho,
+        &BboxRenderRequest::new([0.0, 0.0, 8.0, 8.0], 4, 4, &two_bands, OutputFormat::Png)
+            .resample(ResampleMode::Nearest)
+            .ortho(&ortho),
     )
     .await
     .unwrap_err();
@@ -196,22 +156,12 @@ async fn bbox_render_round_trip_clamping_and_out_of_bounds() {
     let ortho = OrthoOptions::default();
 
     // Exact 1:1 bbox read returns the exact synthetic ramp values
-    let raw = render_wgs84_bbox_with_ortho(
+    let raw = render_bbox_with_request(
         &ctx,
         std::slice::from_ref(&cog),
-        [0.0, 0.0, 8.0, 8.0],
-        8,
-        8,
-        None,
-        &bands,
-        ResampleMode::Nearest,
-        OutputFormat::RawF32,
-        None,
-        None,
-        None,
-        false,
-        false,
-        &ortho,
+        &BboxRenderRequest::new([0.0, 0.0, 8.0, 8.0], 8, 8, &bands, OutputFormat::RawF32)
+            .resample(ResampleMode::Nearest)
+            .ortho(&ortho),
     )
     .await
     .unwrap();
@@ -232,22 +182,12 @@ async fn bbox_render_round_trip_clamping_and_out_of_bounds() {
     }
 
     // Sub-window bbox [2, 2, 6, 6] at 4x4 reads rows 2..6 (top-down: y=2..6), cols 2..6
-    let sub = render_wgs84_bbox_with_ortho(
+    let sub = render_bbox_with_request(
         &ctx,
         std::slice::from_ref(&cog),
-        [2.0, 2.0, 6.0, 6.0],
-        4,
-        4,
-        None,
-        &bands,
-        ResampleMode::Nearest,
-        OutputFormat::RawF32,
-        None,
-        None,
-        None,
-        false,
-        false,
-        &ortho,
+        &BboxRenderRequest::new([2.0, 2.0, 6.0, 6.0], 4, 4, &bands, OutputFormat::RawF32)
+            .resample(ResampleMode::Nearest)
+            .ortho(&ortho),
     )
     .await
     .unwrap();
@@ -262,42 +202,24 @@ async fn bbox_render_round_trip_clamping_and_out_of_bounds() {
     assert!((sub_vals[15] - 505.0).abs() < 1e-5, "got {}", sub_vals[15]);
 
     // Zero dimensions are clamped to 1x1
-    let clamped = render_native_preview_style(
+    let clamped = render_bbox_with_request(
         &ctx,
         std::slice::from_ref(&cog),
-        [0.0, 0.0, 8.0, 8.0],
-        0,
-        0,
-        &bands,
-        ResampleMode::Nearest,
-        OutputFormat::RawF32,
-        None,
-        None,
-        None,
-        false,
-        false,
+        &BboxRenderRequest::new([0.0, 0.0, 8.0, 8.0], 0, 0, &bands, OutputFormat::RawF32)
+            .native_preview()
+            .resample(ResampleMode::Nearest),
     )
     .await
     .unwrap();
     assert_eq!(clamped.len(), 4);
 
     // Completely out-of-bounds bbox returns NotFound
-    let oob = render_wgs84_bbox_with_ortho(
+    let oob = render_bbox_with_request(
         &ctx,
         std::slice::from_ref(&cog),
-        [50.0, 50.0, 60.0, 60.0],
-        4,
-        4,
-        None,
-        &bands,
-        ResampleMode::Nearest,
-        OutputFormat::RawF32,
-        None,
-        None,
-        None,
-        false,
-        false,
-        &ortho,
+        &BboxRenderRequest::new([50.0, 50.0, 60.0, 60.0], 4, 4, &bands, OutputFormat::RawF32)
+            .resample(ResampleMode::Nearest)
+            .ortho(&ortho),
     )
     .await;
     assert!(matches!(oob, Err(TilerError::NotFound(_))), "got {oob:?}");

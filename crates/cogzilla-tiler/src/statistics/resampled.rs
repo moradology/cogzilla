@@ -8,7 +8,7 @@ use cogzilla_rt::{WorkingMemorySite, checked_working_bytes};
 use cogzilla_zonal::{HistDtype, StatsOptions};
 
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize};
-use crate::bbox::render_native_preview_style;
+use crate::bbox::{BboxRenderRequest, render_bbox_with_request};
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
@@ -61,22 +61,12 @@ pub(super) async fn compute_resampled_statistics<S: CogBlockStore>(
     let request = RenderStyle::MultiBand { bands_1based: read_bands.clone() };
     let wide_source = full.sample_type.needs_f64();
     let sample_bytes = if wide_source { 8 } else { 4 };
-    let raw = render_native_preview_style(
-        engine,
-        std::slice::from_ref(cog),
-        bbox,
-        out_w as u32,
-        out_h as u32,
-        &request,
-        opts.resample,
-        if wide_source { OutputFormat::RawF64 } else { OutputFormat::RawF32 },
-        nodata_override,
-        None,
-        None,
-        false,
-        false,
-    )
-    .await?;
+    let format = if wide_source { OutputFormat::RawF64 } else { OutputFormat::RawF32 };
+    let req = BboxRenderRequest::new(bbox, out_w as u32, out_h as u32, &request, format)
+        .native_preview()
+        .resample(opts.resample)
+        .nodata(nodata_override);
+    let raw = render_bbox_with_request(engine, std::slice::from_ref(cog), &req).await?;
     let n_px = out_w * out_h;
     if raw.len() < n_px * sample_bytes * read_bands.len() {
         return Err(TilerError::BadRequest("statistics read returned fewer bands than asked".into()));

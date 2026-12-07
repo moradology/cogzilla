@@ -540,31 +540,24 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                         });
                     let eff_scene_style: &RenderStyle = folded_scene.as_deref().unwrap_or(scene_style.as_ref());
                     let render_res = if cogs.len() == 1 || on_one_grid(&cogs) {
-                        render_crs_bbox_style_with_ortho(
+                        render_bbox_with_request(
                             &self.ctx,
                             &cogs,
-                            target_geobox.bounds(),
-                            &target_geobox.crs,
-                            target_geobox.width,
-                            target_geobox.height,
-                            None,
-                            eff_scene_style,
-                            plan.resample,
-                            scene_fmt,
-                            None,
-                            if is_f32_out {
+                            &BboxRenderRequest::new(target_geobox.bounds(), target_geobox.width, target_geobox.height, eff_scene_style, scene_fmt)
+                                .dst_crs(&target_geobox.crs)
+                                .resample(plan.resample)
+                                .styling(if is_f32_out {
                                 None
                             } else {
                                 plan.custom_colormap.as_ref()
-                            },
-                            if is_f32_out {
+                            }, if is_f32_out {
                                 None
                             } else {
                                 plan.color_formula.as_ref()
-                            },
-                            true,
-                            plan.unscale,
-                            &plan.ortho,
+                            })
+                                .return_mask(true)
+                                .unscale(plan.unscale)
+                                .ortho(&plan.ortho),
                         )
                         .await
                     } else {

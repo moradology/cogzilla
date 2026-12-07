@@ -78,6 +78,41 @@ pub struct BboxRenderRequest<'a> {
     pub ortho: &'a crate::ortho::OrthoOptions,
 }
 
+static WGS84: cogzilla_proj::CrsModel = cogzilla_proj::CrsModel::Geographic;
+static NO_ORTHO: crate::ortho::OrthoOptions = crate::ortho::OrthoOptions {
+    rpc_override: None,
+    rpc_height: None,
+    dem_url: None,
+    rpc_height_offset: 0.0,
+};
+
+impl<'a> BboxRenderRequest<'a> {
+    /// WGS84 bbox request with bilinear resampling, no mask/nodata/LUT/unscale, and default ortho;
+    /// refine with the chainable setters below.
+    pub fn new(bbox: [f64; 4], width: u32, height: u32, style: &'a RenderStyle, format: OutputFormat) -> Self {
+        Self {
+            bbox, dst_crs: &WGS84, native_preview: false, width, height, poly_mask: None, style,
+            resample: ResampleMode::Bilinear, format, nodata_override: None, custom_lut: None,
+            color_formula: None, return_mask: false, unscale: false, ortho: &NO_ORTHO,
+        }
+    }
+    pub fn dst_crs(self, dst_crs: &'a cogzilla_proj::CrsModel) -> Self { Self { dst_crs, ..self } }
+    /// Render in native source pixel space (`bbox` is WGS84 and only sets the extent); CRS and
+    /// polygon mask do not apply there and are reset.
+    pub fn native_preview(self) -> Self {
+        Self { native_preview: true, dst_crs: &WGS84, poly_mask: None, ..self }
+    }
+    pub fn poly_mask(self, poly_mask: Option<&'a PolygonMask>) -> Self { Self { poly_mask, ..self } }
+    pub fn resample(self, resample: ResampleMode) -> Self { Self { resample, ..self } }
+    pub fn nodata(self, nodata_override: Option<f64>) -> Self { Self { nodata_override, ..self } }
+    pub fn styling(self, custom_lut: Option<&'a CustomColormap>, color_formula: Option<&'a ColorFormula>) -> Self {
+        Self { custom_lut, color_formula, ..self }
+    }
+    pub fn return_mask(self, return_mask: bool) -> Self { Self { return_mask, ..self } }
+    pub fn unscale(self, unscale: bool) -> Self { Self { unscale, ..self } }
+    pub fn ortho(self, ortho: &'a crate::ortho::OrthoOptions) -> Self { Self { ortho, ..self } }
+}
+
 /// Render a single-COG or already-validated same-grid multi-COG bbox directly without
 /// dispatching to `stac::multi_asset` mixed-grid compositing.
 pub(crate) async fn render_same_grid_bbox_with_ortho<S: CogBlockStore>(
@@ -284,11 +319,11 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
 ) -> Result<BboxRenderOutput, TilerError> {
     let BboxRenderRequest {
         ref mut bbox,
-        dst_crs,
+        mut dst_crs,
         native_preview,
         width,
         height,
-        poly_mask,
+        mut poly_mask,
         style: bands,
         resample,
         format,
@@ -305,7 +340,11 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             cogs.len()
         )));
     }
-    if !native_preview {
+    if native_preview {
+        // CRS and polygon mask do not apply in native preview; ignore setter order.
+        dst_crs = &WGS84;
+        poly_mask = None;
+    } else {
         *bbox = crate::geo::normalize_render_bbox(*bbox, dst_crs)?;
     }
     let _ = crate::output::product::ValidatedProduct::classify(

@@ -20,7 +20,7 @@ use cogzilla_kernel::{ColormapName, DemAlgorithm, ExprProgram, OutputFormat, Res
 use cogzilla_proj::TileCoord;
 use cogzilla_server::engine::{RenderStyle, TileEngine, TileRequest};
 use cogzilla_server::stats::{PolygonMask, StatsOptions};
-use cogzilla_tiler::bbox::{render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho};
+use cogzilla_tiler::bbox::{BboxRenderRequest, BboxStatsRequest, render_bbox_with_request, render_wgs84_bbox_stats_style_with_ortho};
 use cogzilla_tiler::ortho::OrthoOptions;
 use cogzilla_tiler::zonal_ext::compute_native_exact_polygon_stats;
 
@@ -351,48 +351,41 @@ async fn run_mixed_contention_soak(
                 let t0 = Instant::now();
                 match iter % 3 {
                     0 => {
-                        let b = render_wgs84_bbox_with_ortho(&eng.tiler,
+                        let b = render_bbox_with_request(
+                            &eng.tiler,
                             &cogs,
-                            sub_bbox,
-                            2048,
-                            2048,
-                            None,
-                            &RenderStyle::Rgb {
+                            &BboxRenderRequest::new(sub_bbox, 2048, 2048, &RenderStyle::Rgb {
                                 bands_1based: [1, 2, 3],
                                 rescale_min: [0.0, 0.0, 0.0],
                                 rescale_max: [2500.0, 1500.0, 1000.0],
-                            },
-                            ResampleMode::Lanczos,
-                            OutputFormat::Jpeg { quality: 85 },
-                            None,
-                            None,
-                            None,
-                            false,
-                            false,
-                            &OrthoOptions::default(),
+                            }, OutputFormat::Jpeg { quality: 85 })
+                                .resample(ResampleMode::Lanczos),
                         )
                         .await
                         .expect("bbox ok");
                         std::hint::black_box(b.len());
                     }
                     1 => {
-                        let j = render_wgs84_bbox_stats_with_ortho(&eng.tiler,
+                        let j = render_wgs84_bbox_stats_style_with_ortho(
+                            &eng.tiler,
                             &cogs,
-                            sub_bbox,
-                            2048,
-                            2048,
-                            None,
-                            &RenderStyle::ExprVm {
+                            &BboxStatsRequest {
+                                bbox: sub_bbox,
+                                width: 2048,
+                                height: 2048,
+                                poly_mask: None,
+                                style: &RenderStyle::ExprVm {
                                 prog: prog.clone(),
                                 rescale: (-1.0, 1.0),
                                 colormap: ColormapName::Viridis,
                             },
-                            ResampleMode::Lanczos,
-                            None,
-                            false,
-                            "ndvi",
-                            &stats_opts,
-                            &OrthoOptions::default(),
+                                resample: ResampleMode::Lanczos,
+                                nodata_override: None,
+                                unscale: false,
+                                description: "ndvi",
+                                stats_opts: &stats_opts,
+                                ortho: &OrthoOptions::default(),
+                            },
                         )
                         .await
                         .expect("bbox stats ok");

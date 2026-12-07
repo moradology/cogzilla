@@ -1655,7 +1655,7 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
     use cogzilla_tiff::fixture::GeoTiffBuilder;
     use cogzilla_tiff::geotiff::{GeoTiffLayout, GeoTiffSample};
 
-    use crate::bbox::{BboxRenderRequest, render_crs_bbox_style_with_ortho_and_path};
+    use crate::bbox::{BboxRenderRequest, render_bbox_with_request_and_path};
     use crate::context::TilerContext;
     use crate::ortho::OrthoOptions;
     use crate::plan::{RenderPath, RenderStyle};
@@ -1759,14 +1759,14 @@ async fn gpu_slab_cache_isolates_decode_mask_apply_and_bypass_single_and_multiba
                     unscale: false,
                     ortho: &ortho,
                 };
-                let (gpu_bytes, gpu_path) = render_crs_bbox_style_with_ortho_and_path(
+                let (gpu_bytes, gpu_path) = render_bbox_with_request_and_path(
                     &gpu_ctx,
                     std::slice::from_ref(&gpu_cog),
                     &req,
                 )
                 .await
                 .unwrap();
-                let (cpu_bytes, cpu_path) = render_crs_bbox_style_with_ortho_and_path(
+                let (cpu_bytes, cpu_path) = render_bbox_with_request_and_path(
                     &cpu_ctx,
                     std::slice::from_ref(&cpu_cog),
                     &req,

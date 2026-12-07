@@ -21,7 +21,9 @@ use cogzilla_tiff::PlanarConfig;
 use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
-use crate::bbox::{render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho};
+use crate::bbox::{
+    BboxRenderRequest, BboxStatsRequest, render_bbox_with_request, render_wgs84_bbox_stats_style_with_ortho,
+};
 use crate::block_store::CogBlockStore;
 use crate::plan::RenderStyle;
 use crate::context::TilerContext;
@@ -282,22 +284,15 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                         rescale: (0.0, 1.0),
                         colormap: ColormapName::Grayscale,
                     };
-                    let raw = match render_wgs84_bbox_with_ortho(
+                    let raw = match render_bbox_with_request(
                         engine,
                         &cogs,
-                        eff_bbox,
-                        out_w,
-                        out_h,
-                        None,
-                        &bands,
-                        ResampleMode::Nearest,
-                        OutputFormat::RawF32,
-                        nodata_override,
-                        None,
-                        None,
-                        true,
-                        unscale,
-                        ortho,
+                        &BboxRenderRequest::new(eff_bbox, out_w, out_h, &bands, OutputFormat::RawF32)
+                            .resample(ResampleMode::Nearest)
+                            .nodata(nodata_override)
+                            .return_mask(true)
+                            .unscale(unscale)
+                            .ortho(ortho),
                     )
                     .await
                     {
@@ -333,22 +328,15 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                             bands_1based: chunk.to_vec(),
                         }
                     };
-                    let raw = match render_wgs84_bbox_with_ortho(
+                    let raw = match render_bbox_with_request(
                         engine,
                         &cogs,
-                        eff_bbox,
-                        out_w,
-                        out_h,
-                        None,
-                        &bands_req,
-                        ResampleMode::Nearest,
-                        OutputFormat::RawF32,
-                        nodata_override,
-                        None,
-                        None,
-                        true,
-                        unscale,
-                        ortho,
+                        &BboxRenderRequest::new(eff_bbox, out_w, out_h, &bands_req, OutputFormat::RawF32)
+                            .resample(ResampleMode::Nearest)
+                            .nodata(nodata_override)
+                            .return_mask(true)
+                            .unscale(unscale)
+                            .ortho(ortho),
                     )
                     .await
                     {
@@ -430,20 +418,22 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     ))),
                     ..opts.clone()
                 };
-                let stat = match render_wgs84_bbox_stats_with_ortho(
+                let stat = match render_wgs84_bbox_stats_style_with_ortho(
                     engine,
                     &cogs,
-                    eff_bbox,
-                    out_w,
-                    out_h,
-                    Some(pm),
-                    &bands,
-                    ResampleMode::Nearest,
-                    nodata_override,
-                    unscale,
-                    desc,
-                    &expr_opts,
-                    ortho,
+                    &BboxStatsRequest {
+                        bbox: eff_bbox,
+                        width: out_w,
+                        height: out_h,
+                        poly_mask: Some(pm),
+                        style: &bands,
+                        resample: ResampleMode::Nearest,
+                        nodata_override,
+                        unscale,
+                        description: desc,
+                        stats_opts: &expr_opts,
+                        ortho,
+                    },
                 )
                 .await
                 {
@@ -474,20 +464,22 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
                     colormap: ColormapName::Grayscale,
                 };
                 let desc = band_description(cog, b1);
-                let stat = match render_wgs84_bbox_stats_with_ortho(
+                let stat = match render_wgs84_bbox_stats_style_with_ortho(
                     engine,
                     &cogs,
-                    eff_bbox,
-                    out_w,
-                    out_h,
-                    Some(pm),
-                    &bands_req,
-                    ResampleMode::Nearest,
-                    nodata_override,
-                    unscale,
-                    &desc,
-                    &band_opts,
-                    ortho,
+                    &BboxStatsRequest {
+                        bbox: eff_bbox,
+                        width: out_w,
+                        height: out_h,
+                        poly_mask: Some(pm),
+                        style: &bands_req,
+                        resample: ResampleMode::Nearest,
+                        nodata_override,
+                        unscale,
+                        description: &desc,
+                        stats_opts: &band_opts,
+                        ortho,
+                    },
                 )
                 .await
                 {
@@ -503,22 +495,16 @@ pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
             let bands_req = RenderStyle::MultiBand {
                 bands_1based: chunk.to_vec(),
             };
-            let raw = match render_wgs84_bbox_with_ortho(
+            let raw = match render_bbox_with_request(
                 engine,
                 &cogs,
-                eff_bbox,
-                out_w,
-                out_h,
-                Some(pm),
-                &bands_req,
-                ResampleMode::Nearest,
-                OutputFormat::RawF32,
-                nodata_override,
-                None,
-                None,
-                true,
-                unscale,
-                ortho,
+                &BboxRenderRequest::new(eff_bbox, out_w, out_h, &bands_req, OutputFormat::RawF32)
+                    .poly_mask(Some(pm))
+                    .resample(ResampleMode::Nearest)
+                    .nodata(nodata_override)
+                    .return_mask(true)
+                    .unscale(unscale)
+                    .ortho(ortho),
             )
             .await
             {

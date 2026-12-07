@@ -27,7 +27,7 @@
 //! | Paint rescaled pixel selections with colormaps & color formulas | [`style`], [`style::Paint`], [`style::rescale_byte`], [`style::formula_levels`] |
 //! | Estimate & cache overview-backed percentile rescale bounds | [`auto_rescale`], [`AutoRescaleCache`], [`auto_rescale::range_from_sketch`], [`auto_rescale::quantile_from_sorted`] |
 //! | Retype float32 NPY/GeoTIFF arrays & inspect band stacks | [`output`], [`output::array_in_its_type`], [`output::data_band_count`], [`output::target_grid_cog`] |
-//! | Render arbitrary-CRS bboxes, previews & exact f64 arrays | [`bbox`], [`BboxRenderRequest`], [`bbox::render_crs_bbox_style_with_ortho`], [`bbox::render_native_preview_style`] |
+//! | Render arbitrary-CRS bboxes, previews & exact f64 arrays | [`bbox`], [`BboxRenderRequest`], [`bbox::render_bbox_with_request`] |
 //! | Sample a point value or band profile | [`DatasetReader::point`], [`PointOpts`], [`PointResult`], [`point_batch`] |
 //! | Discretize geodesic & native raster profiles | [`profile`], [`profile::ProfileParams`], [`profile::discretize_geodesic_profile`] |
 //! | Batch point/profile sampling & COG STAC/DEM analytics | [`analytics`], [`analytics::sample_cog_matrix`], [`analytics::apply_batch_expression`], [`analytics::build_cog_stac_item`] |
@@ -370,7 +370,7 @@ pub use crate::ortho::{OrthoOptions, PrefetchedDem, ResolvedCogRpc};
 pub use crate::plan::{
     BandSelection, ContourExtractSpec, DatasetInfo, DatasetStatistics, DatasetStatsOpts,
     EncodedOutput, MAX_CONTOUR_LEVELS, PointOpts, PointResult, ReadOpts, RenderPath, RenderPlan,
-    RenderStyle, TilerOutputFormat, VectorExtractMode,
+    RenderStyle, Target, TilerOutputFormat, VectorExtractMode,
 };
 pub use crate::reader::{Dataset, DatasetReader, DatasetStore, encode_raster_buffer, render_via_read};
 #[cfg(feature = "stac")]

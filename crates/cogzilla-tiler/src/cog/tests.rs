@@ -638,23 +638,12 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
     );
 
     // 1. Visual PNG preview (matches /cog/preview/2x2.png?resampling=nearest&return_mask=false).
-    let png = crate::bbox::render_crs_bbox_style_with_ortho(
+    let png = crate::bbox::render_bbox_with_request(
         &cpu_ctx,
         std::slice::from_ref(&cog),
-        [0.0, 0.0, 2.0, 2.0],
-        &CrsModel::Geographic,
-        2,
-        2,
-        None,
-        &style,
-        ResampleMode::Nearest,
-        OutputFormat::Png,
-        None,
-        None,
-        None,
-        false,
-        false,
-        &crate::ortho::OrthoOptions::default(),
+        &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 2.0, 2.0], 2, 2, &style, OutputFormat::Png)
+            .dst_crs(&CrsModel::Geographic)
+            .resample(ResampleMode::Nearest),
     )
     .await
     .expect("render 16-bit MinIsWhite PNG");
@@ -683,23 +672,12 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
     // 2. GPU vs CPU parity (when built with --features gpu and an adapter is present).
     let gpu_ctx = make_gpu_forced_ctx(store, 8 * 1024 * 1024);
     if gpu_ctx.gpu.is_some() {
-        let gpu_png = crate::bbox::render_crs_bbox_style_with_ortho(
+        let gpu_png = crate::bbox::render_bbox_with_request(
             &gpu_ctx,
             std::slice::from_ref(&cog),
-            [0.0, 0.0, 2.0, 2.0],
-            &CrsModel::Geographic,
-            2,
-            2,
-            None,
-            &style,
-            ResampleMode::Nearest,
-            OutputFormat::Png,
-            None,
-            None,
-            None,
-            false,
-            false,
-            &crate::ortho::OrthoOptions::default(),
+            &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 2.0, 2.0], 2, 2, &style, OutputFormat::Png)
+                .dst_crs(&CrsModel::Geographic)
+                .resample(ResampleMode::Nearest),
         )
         .await
         .expect("GPU render 16-bit MinIsWhite PNG");
@@ -708,23 +686,12 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
     }
 
     // 3. Raw .npy read must preserve exact stored samples [0, 65535, 16384, 49151] (#627).
-    let npy = crate::bbox::render_crs_bbox_style_with_ortho(
+    let npy = crate::bbox::render_bbox_with_request(
         &cpu_ctx,
         std::slice::from_ref(&cog),
-        [0.0, 0.0, 2.0, 2.0],
-        &CrsModel::Geographic,
-        2,
-        2,
-        None,
-        &style,
-        ResampleMode::Nearest,
-        OutputFormat::Npy,
-        None,
-        None,
-        None,
-        false,
-        false,
-        &crate::ortho::OrthoOptions::default(),
+        &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 2.0, 2.0], 2, 2, &style, OutputFormat::Npy)
+            .dst_crs(&CrsModel::Geographic)
+            .resample(ResampleMode::Nearest),
     )
     .await
     .expect("render 16-bit MinIsWhite NPY");
@@ -779,23 +746,13 @@ async fn miniswhite_u8_control_fixture_maps_zero_white_and_255_black() {
         colormap: ColormapName::Grayscale,
     };
 
-    let png = crate::bbox::render_crs_bbox_style_with_ortho(
+    let png = crate::bbox::render_bbox_with_request(
         &cpu_ctx,
         std::slice::from_ref(&cog),
-        [0.0, 0.0, 2.0, 2.0],
-        &CrsModel::Geographic,
-        2,
-        2,
-        None,
-        &style,
-        ResampleMode::Nearest,
-        OutputFormat::Png,
-        None,
-        Some(&custom_lut),
-        None,
-        false,
-        false,
-        &crate::ortho::OrthoOptions::default(),
+        &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 2.0, 2.0], 2, 2, &style, OutputFormat::Png)
+            .dst_crs(&CrsModel::Geographic)
+            .resample(ResampleMode::Nearest)
+            .styling(Some(&custom_lut), None),
     )
     .await
     .expect("render 8-bit MinIsWhite PNG");
@@ -804,23 +761,13 @@ async fn miniswhite_u8_control_fixture_maps_zero_white_and_255_black() {
     let grays: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0]).collect();
     assert_eq!(grays, vec![255, 0, 0, 255]);
 
-    let npy = crate::bbox::render_crs_bbox_style_with_ortho(
+    let npy = crate::bbox::render_bbox_with_request(
         &cpu_ctx,
         std::slice::from_ref(&cog),
-        [0.0, 0.0, 2.0, 2.0],
-        &CrsModel::Geographic,
-        2,
-        2,
-        None,
-        &style,
-        ResampleMode::Nearest,
-        OutputFormat::Npy,
-        None,
-        Some(&custom_lut),
-        None,
-        false,
-        false,
-        &crate::ortho::OrthoOptions::default(),
+        &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 2.0, 2.0], 2, 2, &style, OutputFormat::Npy)
+            .dst_crs(&CrsModel::Geographic)
+            .resample(ResampleMode::Nearest)
+            .styling(Some(&custom_lut), None),
     )
     .await
     .expect("render 8-bit MinIsWhite NPY");
@@ -874,23 +821,12 @@ async fn multipage_tiff_preview_ignores_extra_page_and_uses_true_overview() {
         let mut ctx = TilerContext::new(store, 8 * 1024 * 1024);
         ctx.gpu = crate::gpu::GpuSlot::none();
 
-        let npy = crate::bbox::render_crs_bbox_style_with_ortho(
+        let npy = crate::bbox::render_bbox_with_request(
             &ctx,
             std::slice::from_ref(&cog),
-            [0.0, 0.0, 1.0, 1.0],
-            &CrsModel::Geographic,
-            32,
-            32,
-            None,
-            &style,
-            ResampleMode::Nearest,
-            OutputFormat::Npy,
-            None,
-            None,
-            None,
-            false,
-            false,
-            &crate::ortho::OrthoOptions::default(),
+            &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 1.0, 1.0], 32, 32, &style, OutputFormat::Npy)
+                .dst_crs(&CrsModel::Geographic)
+                .resample(ResampleMode::Nearest),
         )
         .await
         .expect("render reduced preview");
@@ -915,23 +851,12 @@ async fn multipage_tiff_preview_ignores_extra_page_and_uses_true_overview() {
     let mut ctx = TilerContext::new(store, 8 * 1024 * 1024);
     ctx.gpu = crate::gpu::GpuSlot::none();
 
-    let npy = crate::bbox::render_crs_bbox_style_with_ortho(
+    let npy = crate::bbox::render_bbox_with_request(
         &ctx,
         std::slice::from_ref(&cog),
-        [0.0, 0.0, 1.0, 1.0],
-        &CrsModel::Geographic,
-        32,
-        32,
-        None,
-        &style,
-        ResampleMode::Nearest,
-        OutputFormat::Npy,
-        None,
-        None,
-        None,
-        false,
-        false,
-        &crate::ortho::OrthoOptions::default(),
+        &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 1.0, 1.0], 32, 32, &style, OutputFormat::Npy)
+            .dst_crs(&CrsModel::Geographic)
+            .resample(ResampleMode::Nearest),
     )
     .await
     .expect("render overview preview");

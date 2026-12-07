@@ -9,8 +9,8 @@ use cogzilla_zonal::StatsOptions;
 
 use crate::band_stats::{is_single_band_fast_stats, raw_f32_planes_to_stats_map};
 use crate::bbox::{
-    BboxStatsRequest, render_native_preview_stats_style, render_native_preview_style,
-    render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho,
+    BboxRenderRequest, BboxStatsRequest, render_bbox_with_request, render_native_preview_stats_style,
+    render_wgs84_bbox_stats_style_with_ortho,
 };
 use crate::block_store::CogBlockStore;
 use crate::plan::RenderStyle;
@@ -237,74 +237,35 @@ pub async fn compute_cog_whole_dem_stats<S: CogBlockStore>(
 ) -> Result<serde_json::Value, TilerError> {
     let use_rpc = resolve_cog_rpc(&cogs[0], ortho)?.is_some();
     if is_single_band_fast_stats(bands) {
+        let req = BboxStatsRequest {
+            bbox,
+            width: out_w,
+            height: out_h,
+            poly_mask: None,
+            style: bands,
+            resample,
+            nodata_override: nodata,
+            unscale,
+            description: alg_name,
+            stats_opts,
+            ortho,
+        };
         let stat = if use_rpc {
-            render_wgs84_bbox_stats_with_ortho(
-                tiler, cogs, bbox, out_w, out_h, None, bands, resample, nodata, unscale, alg_name,
-                stats_opts, ortho,
-            )
-            .await?
+            render_wgs84_bbox_stats_style_with_ortho(tiler, cogs, &req).await?
         } else {
-            let default_ortho = OrthoOptions::default();
-            render_native_preview_stats_style(
-                tiler,
-                cogs,
-                &BboxStatsRequest {
-                    bbox,
-                    width: out_w,
-                    height: out_h,
-                    poly_mask: None,
-                    style: bands,
-                    resample,
-                    nodata_override: nodata,
-                    unscale,
-                    description: alg_name,
-                    stats_opts,
-                    ortho: &default_ortho,
-                },
-            )
-            .await?
+            render_native_preview_stats_style(tiler, cogs, &req).await?
         };
         let mut map = serde_json::Map::new();
         map.insert("b1".into(), stat);
         return Ok(serde_json::Value::Object(map));
     }
-    let raw = if use_rpc {
-        render_wgs84_bbox_with_ortho(
-            tiler,
-            cogs,
-            bbox,
-            out_w,
-            out_h,
-            None,
-            bands,
-            resample,
-            OutputFormat::RawF32,
-            nodata,
-            None,
-            None,
-            true,
-            unscale,
-            ortho,
-        )
-        .await?
-    } else {
-        render_native_preview_style(
-            tiler,
-            cogs,
-            bbox,
-            out_w,
-            out_h,
-            bands,
-            resample,
-            OutputFormat::RawF32,
-            nodata,
-            None,
-            None,
-            true,
-            unscale,
-        )
-        .await?
-    };
+    let mut req = BboxRenderRequest::new(bbox, out_w, out_h, bands, OutputFormat::RawF32)
+        .resample(resample)
+        .nodata(nodata)
+        .return_mask(true)
+        .unscale(unscale);
+    req = if use_rpc { req.ortho(ortho) } else { req.native_preview() };
+    let raw = render_bbox_with_request(tiler, cogs, &req).await?;
     Ok(raw_f32_planes_to_stats_map(
         tiler,
         &raw,

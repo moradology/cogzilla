@@ -21,7 +21,7 @@ use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-use crate::bbox::{render_crs_bbox_style_with_ortho, render_native_preview_style};
+use crate::bbox::render_bbox_with_request;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::block_store::CogBlockStore;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -336,42 +336,9 @@ pub async fn render_stac_bbox_opt_with_ortho<S: CogBlockStore>(
     if let Some(ab) = slot_bands {
         render_multi_asset_bbox_with_ortho(tiler, cogs, ab, req).await
     } else if req.native_preview {
-        render_native_preview_style(
-            tiler,
-            cogs,
-            req.bbox,
-            req.width,
-            req.height,
-            req.style,
-            req.resample,
-            req.format,
-            req.nodata_override,
-            req.custom_lut,
-            req.color_formula,
-            req.return_mask,
-            req.unscale,
-        )
-        .await
+        render_bbox_with_request(tiler, cogs, &req.native_preview().ortho(&crate::ortho::OrthoOptions::default())).await
     } else {
-        render_crs_bbox_style_with_ortho(
-            tiler,
-            cogs,
-            req.bbox,
-            req.dst_crs,
-            req.width,
-            req.height,
-            req.poly_mask,
-            req.style,
-            req.resample,
-            req.format,
-            req.nodata_override,
-            req.custom_lut,
-            req.color_formula,
-            req.return_mask,
-            req.unscale,
-            req.ortho,
-        )
-        .await
+        render_bbox_with_request(tiler, cogs, req).await
     }
 }
 

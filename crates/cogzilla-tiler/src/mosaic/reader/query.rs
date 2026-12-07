@@ -60,6 +60,7 @@ pub(super) fn mosaic_dataset_info(
         nodata: None,
         band_descriptions: Vec::new(),
         crs: None,
+        native_affine: None,
     }
 }
 
