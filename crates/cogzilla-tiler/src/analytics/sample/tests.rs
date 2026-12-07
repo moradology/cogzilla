@@ -291,13 +291,13 @@ async fn sample_mosaic_matrix_aborts_on_cancelled_asset_instead_of_partial_succe
     impl ByteStore for CancelOneStore {
         async fn get_range(&self, uri: &str, offset: u64, len: u64) -> Result<RangeResponse, IoError> {
             if uri.contains("cancelled") {
-                return Err(IoError::Work(cogzilla_raster::WorkError::Cancelled));
+                return Err(IoError::Work(cogzilla_rt::WorkError::Cancelled));
             }
             self.0.get_range(uri, offset, len).await
         }
         async fn get_suffix(&self, uri: &str, n: u64) -> Result<Option<RangeResponse>, IoError> {
             if uri.contains("cancelled") {
-                return Err(IoError::Work(cogzilla_raster::WorkError::Cancelled));
+                return Err(IoError::Work(cogzilla_rt::WorkError::Cancelled));
             }
             self.0.get_suffix(uri, n).await
         }
@@ -362,5 +362,5 @@ async fn sample_mosaic_matrix_aborts_on_cancelled_asset_instead_of_partial_succe
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, TilerError::Work(cogzilla_raster::WorkError::Cancelled)), "{err:?}");
+    assert!(matches!(err, TilerError::Work(cogzilla_rt::WorkError::Cancelled)), "{err:?}");
 }

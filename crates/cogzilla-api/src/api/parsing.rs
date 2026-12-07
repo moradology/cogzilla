@@ -20,7 +20,7 @@ pub fn query_key(k: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn percent_decode_opts(input: &str, plus_as_space: bool) -> String {
-    cogzilla_tiler::deps::raster::text::percent_decode_lossy(input, plus_as_space)
+    cogzilla_tiler::deps::rt::text::percent_decode_lossy(input, plus_as_space)
 }
 
 /// Parse an unsigned integer string, also accepting integer-valued decimal strings such as
@@ -696,7 +696,7 @@ pub(crate) fn profile_params_from_pairs<'a>(
 
     for (k_raw, v_raw) in pairs {
         let k = query_key(k_raw);
-        let v = cogzilla_tiler::deps::raster::text::percent_decode_lossy(v_raw, true);
+        let v = cogzilla_tiler::deps::rt::text::percent_decode_lossy(v_raw, true);
         match k.as_ref() {
             "samples" => {
                 let n: usize = v.trim().parse().map_err(|_| {

@@ -285,7 +285,7 @@ impl<S: CogBlockStore> MultiCogReader<S> {
 }
 
 impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
-    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         Some(&self.ctx.working_mem)
     }
 

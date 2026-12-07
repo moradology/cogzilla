@@ -294,7 +294,7 @@ impl ProjectedColumn {
     pub fn decode_with_probe(
         &self,
         chunk_bytes: &[u8],
-        probe: &cogzilla_raster::work::CancelProbe,
+        probe: &cogzilla_rt::work::CancelProbe,
     ) -> Result<DecodedColumn, ParquetError> {
         probe.check()?;
         let decoded = crate::encoding::decode_column_chunk_admitted(

@@ -661,7 +661,7 @@ impl<S: ByteStore> GeoparquetFeatureStream<S> {
         &mut self,
         rg_idx: usize,
         leaf_indices: &[usize],
-        leases: &mut Vec<cogzilla_raster::WorkingMemoryLease>,
+        leases: &mut Vec<cogzilla_rt::WorkingMemoryLease>,
     ) -> Result<HashMap<usize, DecodedColumn>, IoError> {
         let probe = cogzilla_io::current_cancel_probe();
         probe.check()?;

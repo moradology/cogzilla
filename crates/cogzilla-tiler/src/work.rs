@@ -1,6 +1,6 @@
 //! Owned working-memory admission lease helpers and bounded batch retry utilities (SM-4, #1967).
 //!
-//! Bundling [`cogzilla_raster::WorkingMemoryLease`] with the admitted job `J` guarantees the
+//! Bundling [`cogzilla_rt::WorkingMemoryLease`] with the admitted job `J` guarantees the
 //! lease stays held until `J` finishes executing (e.g. across `run_heavy_cpu` boundaries) and
 //! cannot be dropped prematurely before computation starts.
 
@@ -8,9 +8,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use cogzilla_io::{MaybeSend, MaybeSync};
-use cogzilla_raster::{
-    WorkError, WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes,
-};
+use cogzilla_rt::{WorkError, WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, checked_working_bytes};
 use cogzilla_tiff::{IfdMeta, PlanarConfig};
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

@@ -110,7 +110,7 @@ fn grid2d_and_masked_bilinear_interpolation_and_exact2d() {
 
 #[test]
 fn cancellation_stops_sampling_at_the_next_scanline() {
-    let owner = cogzilla_raster::work::CancelTrigger::default();
+    let owner = cogzilla_rt::work::CancelTrigger::default();
     let probe = owner.probe();
     let mut owner = Some(owner);
     let mut visited = 0;
@@ -119,6 +119,6 @@ fn cancellation_stops_sampling_at_the_next_scanline() {
         visited += 1;
         drop(owner.take());
     });
-    assert_eq!(result, Err(cogzilla_raster::WorkError::Cancelled));
+    assert_eq!(result, Err(cogzilla_rt::WorkError::Cancelled));
     assert_eq!(visited, 8);
 }

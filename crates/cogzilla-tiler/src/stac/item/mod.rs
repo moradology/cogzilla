@@ -190,7 +190,7 @@ fn normalize_remote_path(base_dir: &str, href: &str) -> String {
         None => (href, ""),
     };
     let dir = if href_path.starts_with('/') { "" } else { base_dir };
-    let norm = cogzilla_raster::text::normalize_path_segments(dir, href_path, true);
+    let norm = cogzilla_rt::text::normalize_path_segments(dir, href_path, true);
     if norm.is_empty() {
         format!("/{suffix}")
     } else {

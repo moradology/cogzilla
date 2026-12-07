@@ -90,7 +90,7 @@ pub use hilbert::{tile_id_to_zxy, zoom_base_tile_id, zxy_to_tile_id};
 pub use metadata::{MAX_METADATA_BYTES, PmTilesMetadata};
 pub use writer::PmTilesBuilder;
 
-pub use cogzilla_raster::ErrorKind;
+pub use cogzilla_rt::ErrorKind;
 
 /// Errors produced when parsing, validating, or building a PMTiles v3 archive.
 #[derive(Debug, Error)]

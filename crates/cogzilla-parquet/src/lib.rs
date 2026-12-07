@@ -84,13 +84,13 @@ pub use metadata::{
     parse_footer_from_tail,
 };
 
-pub use cogzilla_raster::ErrorKind;
+pub use cogzilla_rt::ErrorKind;
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ParquetError {
     #[error(transparent)]
-    Work(#[from] cogzilla_raster::WorkError),
+    Work(#[from] cogzilla_rt::WorkError),
     #[error("invalid Parquet format: {0}")]
     Format(String),
     #[error("Thrift CompactProtocol decode error: {0}")]
@@ -108,7 +108,7 @@ impl ParquetError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Format(_) | Self::Thrift(_) | Self::Codec(_) => ErrorKind::Corrupt,
-            Self::Work(cogzilla_raster::WorkError::Cancelled) => ErrorKind::Cancelled,
+            Self::Work(cogzilla_rt::WorkError::Cancelled) => ErrorKind::Cancelled,
             Self::Work(_) => ErrorKind::LimitExceeded,
             Self::Unsupported(_) => ErrorKind::Unsupported,
             Self::UnknownColumn { .. } => ErrorKind::NotFound,
@@ -200,12 +200,12 @@ pub fn plan_row_group_leaves(
 /// Reserve the projected row-group inputs, decoded values, levels and conversion
 /// buffers before range I/O. Hold the lease until the consumer drops the projection.
 pub fn reserve_row_group(
-    budget: Option<&std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>>,
+    budget: Option<&std::sync::Arc<cogzilla_rt::WorkingMemoryBudget>>,
     rg: &RowGroupMetaData,
     planned: &[PlannedColumnChunk],
-) -> Result<cogzilla_raster::WorkingMemoryLease, ParquetError> {
+) -> Result<cogzilla_rt::WorkingMemoryLease, ParquetError> {
     let Some(budget) = budget else {
-        return Ok(cogzilla_raster::WorkingMemoryLease::inert());
+        return Ok(cogzilla_rt::WorkingMemoryLease::inert());
     };
     let rows = u64::try_from(rg.num_rows)
         .map_err(|_| ParquetError::Format("negative row group size".into()))?;
@@ -257,7 +257,7 @@ pub fn decode_admitted_row_group<B: AsRef<[u8]>>(
     rg_idx: usize,
     planned: &[PlannedColumnChunk],
     raw_chunks: &[B],
-    lease: &mut cogzilla_raster::WorkingMemoryLease,
+    lease: &mut cogzilla_rt::WorkingMemoryLease,
 ) -> Result<HashMap<usize, DecodedColumn>, ParquetError> {
     decode_admitted_row_group_with_probe(meta, rg_idx, planned, raw_chunks, lease, &Default::default())
 }
@@ -268,8 +268,8 @@ pub fn decode_admitted_row_group_with_probe<B: AsRef<[u8]>>(
     rg_idx: usize,
     planned: &[PlannedColumnChunk],
     raw_chunks: &[B],
-    lease: &mut cogzilla_raster::WorkingMemoryLease,
-    probe: &cogzilla_raster::work::CancelProbe,
+    lease: &mut cogzilla_rt::WorkingMemoryLease,
+    probe: &cogzilla_rt::work::CancelProbe,
 ) -> Result<HashMap<usize, DecodedColumn>, ParquetError> {
     decode_row_group_leaves_inner(meta, rg_idx, planned, raw_chunks, Some(lease), probe)
 }
@@ -297,10 +297,10 @@ pub async fn fetch_row_group_leaves<B, E, F, Fut>(
     rg_idx: usize,
     file_size: u64,
     leaf_indices: &[usize],
-    budget: Option<&std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>>,
+    budget: Option<&std::sync::Arc<cogzilla_rt::WorkingMemoryBudget>>,
     fetch: F,
     map_err: impl Fn(RowGroupStage, ParquetError) -> E,
-) -> Result<(HashMap<usize, DecodedColumn>, cogzilla_raster::WorkingMemoryLease), E>
+) -> Result<(HashMap<usize, DecodedColumn>, cogzilla_rt::WorkingMemoryLease), E>
 where
     B: AsRef<[u8]>,
     F: FnOnce(Vec<(u64, u64)>) -> Fut,
@@ -312,7 +312,7 @@ where
         file_size,
         leaf_indices,
         budget,
-        &cogzilla_raster::work::CancelProbe::default(),
+        &cogzilla_rt::work::CancelProbe::default(),
         fetch,
         map_err,
     )
@@ -327,11 +327,11 @@ pub async fn fetch_row_group_leaves_with_probe<B, E, F, Fut>(
     rg_idx: usize,
     file_size: u64,
     leaf_indices: &[usize],
-    budget: Option<&std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>>,
-    probe: &cogzilla_raster::work::CancelProbe,
+    budget: Option<&std::sync::Arc<cogzilla_rt::WorkingMemoryBudget>>,
+    probe: &cogzilla_rt::work::CancelProbe,
     fetch: F,
     map_err: impl Fn(RowGroupStage, ParquetError) -> E,
-) -> Result<(HashMap<usize, DecodedColumn>, cogzilla_raster::WorkingMemoryLease), E>
+) -> Result<(HashMap<usize, DecodedColumn>, cogzilla_rt::WorkingMemoryLease), E>
 where
     B: AsRef<[u8]>,
     F: FnOnce(Vec<(u64, u64)>) -> Fut,
@@ -343,7 +343,7 @@ where
     let planned = plan_row_group_leaves(meta, rg_idx, file_size, leaf_indices)
         .map_err(|e| map_err(RowGroupStage::Plan, e))?;
     if planned.is_empty() {
-        return Ok((HashMap::new(), cogzilla_raster::WorkingMemoryLease::inert()));
+        return Ok((HashMap::new(), cogzilla_rt::WorkingMemoryLease::inert()));
     }
     let mut lease = reserve_row_group(budget, &meta.row_groups[rg_idx], &planned)
         .map_err(|e| map_err(RowGroupStage::Reserve, e))?;
@@ -359,8 +359,8 @@ fn decode_row_group_leaves_inner<B: AsRef<[u8]>>(
     rg_idx: usize,
     planned: &[PlannedColumnChunk],
     raw_chunks: &[B],
-    mut lease: Option<&mut cogzilla_raster::WorkingMemoryLease>,
-    probe: &cogzilla_raster::work::CancelProbe,
+    mut lease: Option<&mut cogzilla_rt::WorkingMemoryLease>,
+    probe: &cogzilla_rt::work::CancelProbe,
 ) -> Result<HashMap<usize, DecodedColumn>, ParquetError> {
     probe.check()?;
     if planned.len() != raw_chunks.len() {

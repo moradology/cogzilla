@@ -22,7 +22,6 @@
 //! | Select DEM terrain, curvature, and openness modes | [`DemAlgorithm`], [`CurvatureKind`], [`OpennessKind`] |
 //! | Configure SAR, speckle, pansharpen, and temporal ops | [`ComplexMode`], [`SpeckleAlgorithm`], [`PansharpenMethod`], [`PansharpenParams`], [`TemporalOp`] |
 //! | Normalize validity masks, exact integer conversions, & inspect `.npy` headers | [`is_valid_mask_sample`], [`retype_value_with_mask`], [`exact_i64_from_f64`], [`exact_u64_from_f64`], [`f32_npy_shape`] |
-//! | Percent-encode URIs, escape XML, and normalize paths | [`text::percent_encode_component`], [`text::percent_encode_path`], [`text::percent_decode_utf8`], [`text::xml_escape`], [`text::normalize_path_segments`] |
 //! | Share GPU statistics & mosaic pixel-selection types | [`GpuBandStats`], [`GpuWeightedBandStats`], [`GpuPixelSelection`] |
 //!
 //! # Example
@@ -67,7 +66,6 @@ pub mod datetime;
 pub mod dem;
 pub mod env_parse;
 pub mod flatbuffers;
-pub mod fs_identity;
 #[cfg(feature = "geojson")]
 pub mod geojson;
 pub mod georef;
@@ -77,16 +75,11 @@ pub mod pansharpen;
 #[allow(unsafe_code)]
 pub mod slab;
 pub mod speckle;
-#[doc(hidden)]
-pub mod telemetry;
 pub mod temporal;
-pub mod text;
 pub mod uri;
 pub mod vocab;
 pub mod wkb;
-pub mod work;
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
-pub use fs_identity::LocalFileIdentity;
 pub use georef::{
     GcpFit, GcpPoly, GeoKeys, RpcCoeffs, WGS84_LIKE_GCS, fit_gcps, is_geographic_epsg,
 };
@@ -111,41 +104,6 @@ pub use slab::{
 pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
 pub use vocab::{BandIndex, Bounds, ByteRange, Crs, LonSpan, PixelWindow, Size, ValueRange};
-pub use work::{
-    WorkError, WorkingMemoryBudget, WorkingMemoryDenialSnapshot, WorkingMemoryLease,
-    WorkingMemorySite, WorkingMemorySiteDenialSnapshot, WorkingMemorySnapshot,
-    checked_working_bytes,
-};
-
-/// High-level cause classification shared across all Cogzilla library error types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum ErrorKind {
-    /// The caller cancelled the work.
-    Cancelled,
-    /// Malformed or invalid caller input (bad URI, invalid parameters, invalid CRS/projection).
-    InvalidInput,
-    /// Requested dataset, asset, object, or tile matrix set does not exist.
-    NotFound,
-    /// Query falls outside the dataset's spatial, temporal, or zoom extent (or produced no content).
-    OutOfBounds,
-    /// Access refused by policy allowlist or upstream authentication/authorization (HTTP 401/403).
-    Forbidden,
-    /// Feature, compression, sample format, codec, or operation is not supported.
-    Unsupported,
-    /// Request or payload exceeded a configured policy cap or size limit.
-    LimitExceeded,
-    /// Remote origin or upstream service failed (HTTP 5xx, transport error, source mutated mid-read).
-    Upstream,
-    /// Request or upstream operation timed out.
-    Timeout,
-    /// Input file, metadata, or compressed stream is structurally corrupt or truncated.
-    Corrupt,
-    /// Local filesystem or generic I/O failure.
-    Io,
-    /// Unexpected internal error.
-    Internal,
-}
 
 /// Whether per-pixel alpha/nodata mask application is active when decoding source blocks.
 ///

@@ -183,7 +183,7 @@ pub enum Lookup {
     Reference,
 }
 
-pub use cogzilla_raster::ErrorKind;
+pub use cogzilla_rt::ErrorKind;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]

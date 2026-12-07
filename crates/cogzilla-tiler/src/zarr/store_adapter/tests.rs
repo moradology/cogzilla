@@ -866,7 +866,7 @@ async fn range_flight_owner_cancellation_is_not_published_to_live_followers() {
             self.entered.notify_waiters();
             if n == 0 {
                 self.release.notified().await;
-                return Err(IoError::Work(cogzilla_raster::WorkError::Cancelled));
+                return Err(IoError::Work(cogzilla_rt::WorkError::Cancelled));
             }
             Ok(reqs.iter().map(|r| Bytes::from(vec![7u8; r.len as usize])).collect())
         }
@@ -899,7 +899,7 @@ async fn range_flight_owner_cancellation_is_not_published_to_live_followers() {
 
     let owner_err = owner.await.unwrap().unwrap_err();
     assert!(
-        matches!(owner_err, ZarrError::Work(cogzilla_raster::WorkError::Cancelled)),
+        matches!(owner_err, ZarrError::Work(cogzilla_rt::WorkError::Cancelled)),
         "{owner_err:?}"
     );
     let res = follower

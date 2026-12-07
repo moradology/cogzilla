@@ -398,7 +398,7 @@ async fn sample_wide_last_band_scene<S: CogBlockStore>(
         .transpose()?;
     let _lease = (working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD)
         .then(|| tiler.working_mem.try_acquire_at(
-            cogzilla_raster::WorkingMemorySite::BboxRender,
+            cogzilla_rt::WorkingMemorySite::BboxRender,
             working_bytes,
         ))
         .transpose()?;

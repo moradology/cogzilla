@@ -76,6 +76,7 @@ fn classifies_remote_vs_local_or_non_remote_uris() {
         "/vsis3/bucket/key",
         "/vsigs/bucket/key",
         "/vsiaz/container/blob",
+        "HTTP://UPPERCASE/a",
     ] {
         assert!(
             !is_local_or_non_remote_uri(remote),
@@ -91,7 +92,6 @@ fn classifies_remote_vs_local_or_non_remote_uris() {
         "file:///etc/passwd",
         "file://localhost/tmp/a",
         "ftp://host/file",
-        "HTTP://UPPERCASE/a",
     ] {
         assert!(
             is_local_or_non_remote_uri(local),

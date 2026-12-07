@@ -901,7 +901,7 @@ fn vcc_prefix_matches(prefix: &str, uri: &str) -> bool {
     } else {
         uri
     };
-    if cogzilla_raster::text::has_encoded_traversal_or_control(inspect, true) {
+    if cogzilla_rt::text::has_encoded_traversal_or_control(inspect, true) {
         return false;
     }
     match uri.strip_prefix(prefix) {

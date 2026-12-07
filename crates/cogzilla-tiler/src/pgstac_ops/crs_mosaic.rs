@@ -100,7 +100,7 @@ enum MosaicAcc {
 impl MosaicAcc {
     fn widen_if_needed<S: crate::block_store::CogBlockStore>(
         &mut self, wide_in: bool, scenes: usize, px: usize,
-        tiler: &TilerContext<S>, fold_lease: &mut cogzilla_raster::WorkingMemoryLease,
+        tiler: &TilerContext<S>, fold_lease: &mut cogzilla_rt::WorkingMemoryLease,
     ) -> Result<(), TilerError> {
         if !wide_in || !matches!(self, Self::FoldF32 { widen_on_wide: true, .. }) {
             return Ok(());

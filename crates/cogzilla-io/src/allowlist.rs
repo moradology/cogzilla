@@ -169,11 +169,7 @@ pub fn is_remote_uri(uri: &str) -> bool {
     cogzilla_raster::uri::is_remote_uri(uri)
 }
 
-/// Returns `true` if `uri` is NOT an explicit remote/VSI protocol URI (covering `file://`,
-/// bare filesystem paths, relative paths, or unknown schemes).
-pub fn is_local_or_non_remote_uri(uri: &str) -> bool {
-    !is_remote_uri(uri)
-}
+pub use cogzilla_rt::is_local_or_non_remote_uri;
 
 /// Enforce that a child/asset URI referenced from `parent_uri` does not cross from a remote
 /// document into a local filesystem path (`file://`, bare path, `/...`, or non-remote scheme),
@@ -281,7 +277,7 @@ pub(super) fn matches_any_prefix_with_opts(
     } else {
         effective_uri
     };
-    if cogzilla_raster::text::has_encoded_traversal_or_control(inspect, false) {
+    if cogzilla_rt::text::has_encoded_traversal_or_control(inspect, false) {
         return false;
     }
 

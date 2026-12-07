@@ -994,7 +994,7 @@ mod async_tests {
         let h = ZarrHierarchy::open(&store).await.unwrap();
         let g = h.group(None).unwrap();
         let sv = select_variable(&h, None, Some("temp")).unwrap();
-        let budget = std::sync::Arc::new(cogzilla_raster::WorkingMemoryBudget::new(48));
+        let budget = std::sync::Arc::new(cogzilla_rt::WorkingMemoryBudget::new(48));
         let caches = ZarrCaches::new().with_working_mem(budget.clone());
         let caps = ZarrCaps::default();
 
@@ -1040,7 +1040,7 @@ mod async_tests {
             .unwrap_err();
         assert!(matches!(
             denied,
-            ZarrError::Work(cogzilla_raster::WorkError::Busy { .. })
+            ZarrError::Work(cogzilla_rt::WorkError::Busy { .. })
         ));
         drop(wb_single);
         assert_eq!(budget.live_bytes(), 32);

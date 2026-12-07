@@ -57,6 +57,7 @@ test-util = ["cogzilla-io/test-util", "cogzilla-tiff/test-util"]
 
 [dependencies]
 cogzilla-raster.workspace = true
+cogzilla-rt.workspace = true
 cogzilla-tiff.workspace = true
 cogzilla-codec.workspace = true
 cogzilla-proj.workspace = true

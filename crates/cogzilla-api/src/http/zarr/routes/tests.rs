@@ -96,7 +96,7 @@ async fn finish_engine_resp_maps_errors_and_records_cap_refusals() {
     assert_eq!(finish_engine_resp(caches, Err(shared_cap)).status(), StatusCode::BAD_REQUEST);
     assert_eq!(caches.metrics.cap_refusals.load(Ordering::Relaxed), before + 2);
 
-    let busy = || cogzilla_tiler::deps::raster::WorkError::Busy {
+    let busy = || cogzilla_tiler::deps::rt::WorkError::Busy {
         needed: 128,
         available: 64,
         limit: 256,

@@ -592,7 +592,7 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
 }
 
 impl<S: CogBlockStore> DatasetReader for CogReader<S> {
-    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         Some(&self.ctx.working_mem)
     }
 

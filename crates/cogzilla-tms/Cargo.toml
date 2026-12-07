@@ -12,6 +12,7 @@ categories = ["science::geo", "mathematics"]
 
 [dependencies]
 cogzilla-raster.workspace = true
+cogzilla-rt.workspace = true
 cogzilla-proj.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

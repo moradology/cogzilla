@@ -243,6 +243,7 @@ pub mod deps {
     pub use cogzilla_pmtiles as pmtiles;
     pub use cogzilla_proj as proj;
     pub use cogzilla_raster as raster;
+    pub use cogzilla_rt as rt;
     pub use cogzilla_tiff as tiff;
     pub use cogzilla_tms as tms;
     #[cfg(feature = "zarr")]
@@ -291,11 +292,11 @@ pub use cogzilla_kernel::{
 pub use cogzilla_parquet as parquet;
 pub use cogzilla_proj::{Crs, CrsModel, LonSpan, ProjError, TileCoord, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
-    hash,
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodeMask, DecodedTile, OpennessKind,
-    PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, WorkingMemoryBudget,
-    bboxes_intersect, datetime,
+    PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
+    datetime, hash,
 };
+pub use cogzilla_rt::WorkingMemoryBudget;
 pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, geotiff};
 pub use cogzilla_tms::{
     ALL_TMS, GeoBox, TmsDef, TmsError, auto_utm_epsg, lookup_tms, lookup_tms_or_err,
@@ -345,7 +346,7 @@ pub use crate::encode::{
 };
 pub use crate::engine_stats::EngineStats;
 pub use crate::error::{ErrorKind, TilerError, asset_fetch_error, tolerate_asset_failure};
-pub use cogzilla_raster::WorkError;
+pub use cogzilla_rt::WorkError;
 pub use crate::gpu_impl::{GpuBackend, GpuSlot};
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 pub use crate::gpu_impl::{GpuFallbackReason, GpuFallbackSnapshot, GpuPolicyDeclineReason};

@@ -29,6 +29,7 @@ pcodec = ["dep:pco"]
 cogzilla-codec = { workspace = true, features = ["deflate", "zstd"] }
 cogzilla-proj = { workspace = true, features = ["projjson"] }
 cogzilla-raster.workspace = true
+cogzilla-rt.workspace = true
 thiserror.workspace = true
 base64.workspace = true
 crc32c = "0.6"

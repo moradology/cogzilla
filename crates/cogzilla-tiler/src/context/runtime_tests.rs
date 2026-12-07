@@ -184,7 +184,7 @@ async fn two_lane_compute_scheduling_keeps_full_tile_permits_and_caps_heavy_lane
 
 #[test]
 fn attach_lease_to_bytes_retains_output_charge_until_last_clone_drops_1755() {
-    let budget = Arc::new(cogzilla_raster::WorkingMemoryBudget::new(4096));
+    let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(4096));
     let lease = budget.try_acquire(2048).unwrap();
     assert_eq!(budget.live_bytes(), 2048);
 
@@ -223,7 +223,7 @@ async fn dropped_request_keeps_cpu_and_memory_admission_until_worker_exits() {
     assert_eq!(ctx.cpu_render_sem.available_permits(), 0);
     assert_eq!(ctx.working_mem.live_bytes(), 64);
     release.send(()).unwrap();
-    assert_eq!(outcome.await.unwrap(), Err(cogzilla_raster::WorkError::Cancelled));
+    assert_eq!(outcome.await.unwrap(), Err(cogzilla_rt::WorkError::Cancelled));
     let _permit = ctx.cpu_render_sem.acquire().await.unwrap();
     assert_eq!(ctx.working_mem.live_bytes(), 0);
 }

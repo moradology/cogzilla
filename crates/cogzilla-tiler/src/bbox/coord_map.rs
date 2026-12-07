@@ -88,9 +88,9 @@ impl BboxCoordMap {
     }
 
     pub(super) fn for_each_uv_checked(
-        &self, probe: &cogzilla_raster::work::CancelProbe, w: usize, h: usize,
+        &self, probe: &cogzilla_rt::work::CancelProbe, w: usize, h: usize,
         f: impl FnMut(usize, f32, f32),
-    ) -> Result<(), cogzilla_raster::WorkError> {
+    ) -> Result<(), cogzilla_rt::WorkError> {
         self.visit_rows(w, h, || probe.check(), f)
     }
 

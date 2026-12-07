@@ -152,7 +152,7 @@ impl ConnParts {
 }
 
 fn percent_decode(s: &str) -> Result<String, PgStacError> {
-    cogzilla_raster::text::percent_decode_utf8(s, false).map_err(|_| invalid_connection_string())
+    cogzilla_rt::text::percent_decode_utf8(s, false).map_err(|_| invalid_connection_string())
 }
 
 /// Split the TLS settings off a `postgresql://` URL. Only the query is looked at, and

@@ -57,7 +57,7 @@ fn build_git_sha() -> Option<String> {
 
 /// Streaming response body wrapper holding an optional AIMD admission permit until completion.
 pub struct StreamBody {
-    cancel: Option<cogzilla_tiler::deps::raster::work::CancelTrigger>,
+    cancel: Option<cogzilla_tiler::deps::rt::work::CancelTrigger>,
     stream: Option<futures_util::stream::BoxStream<'static, Result<Bytes, std::io::Error>>>,
     permit: Option<crate::aimd::OwnedAimdPermit>,
     ignore_rtt: bool,

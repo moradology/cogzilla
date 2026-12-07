@@ -499,7 +499,7 @@ pub fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, Za
     Ok(format!("{norm}{target_suffix}"))
 }
 
-use cogzilla_raster::text::normalize_path_segments as normalize_rel_segments;
+use cogzilla_rt::text::normalize_path_segments as normalize_rel_segments;
 
 impl<S: ZarrStore> KerchunkStore<S> {
     /// Expected Zarr version (`V2` unless a v3 `zarr.json` was embedded).

@@ -18,7 +18,7 @@ use super::geom::{BboxGridGeomParams, build_bbox_grid_geom};
 use super::grid::validate_multi_cog_grid;
 use super::render::{BboxRenderOutput, BboxResolvedRender, render_bbox_with_geom};
 
-type BboxReservation = (Option<crate::context::BulkExportPermit>, cogzilla_raster::WorkingMemoryLease);
+type BboxReservation = (Option<crate::context::BulkExportPermit>, cogzilla_rt::WorkingMemoryLease);
 
 /// Shared only across large CPU stages. A preleased child must finish before
 /// returning control to the caller that owns its reservation.
@@ -29,7 +29,7 @@ impl BboxAdmission {
     pub(super) async fn run<S: CogBlockStore, R: cogzilla_io::MaybeSend + 'static>(
         &self,
         engine: &TilerContext<S>,
-        job: impl FnOnce(&cogzilla_raster::work::CancelProbe) -> Result<R, TilerError> + cogzilla_io::MaybeSend + 'static,
+        job: impl FnOnce(&cogzilla_rt::work::CancelProbe) -> Result<R, TilerError> + cogzilla_io::MaybeSend + 'static,
     ) -> Result<R, TilerError> {
         if let Some(admission) = self.0.clone() {
             engine.run_heavy_cpu_owned(move |probe| {
@@ -195,26 +195,26 @@ pub(crate) fn uncovered_scene_bytes(bytes: u64) -> u64 {
 /// overlap). Returns `WorkError::TooLarge` immediately if summed demand exceeds the budget limit
 /// instead of letting per-asset sub-renders fail with retryable `Busy` (#1759).
 pub(crate) fn reserve_multi_asset_planes_working_mem(
-    budget: &Arc<cogzilla_raster::WorkingMemoryBudget>,
+    budget: &Arc<cogzilla_rt::WorkingMemoryBudget>,
     w: usize,
     h: usize,
     n_planes: usize,
-) -> Result<cogzilla_raster::WorkingMemoryLease, TilerError> {
-    let est = cogzilla_raster::checked_working_bytes(&[w, h, n_planes.max(1), 4, 2]).ok_or_else(
+) -> Result<cogzilla_rt::WorkingMemoryLease, TilerError> {
+    let est = cogzilla_rt::checked_working_bytes(&[w, h, n_planes.max(1), 4, 2]).ok_or_else(
         || {
             TilerError::Work(budget.reject_too_large_at(
-                cogzilla_raster::WorkingMemorySite::MultiAssetPlanes,
+                cogzilla_rt::WorkingMemorySite::MultiAssetPlanes,
                 u64::MAX,
             ))
         },
     )?;
     if est > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
         Ok(budget.try_acquire_at(
-            cogzilla_raster::WorkingMemorySite::MultiAssetPlanes,
+            cogzilla_rt::WorkingMemorySite::MultiAssetPlanes,
             uncovered_scene_bytes(est),
         )?)
     } else {
-        Ok(cogzilla_raster::WorkingMemoryLease::inert())
+        Ok(cogzilla_rt::WorkingMemoryLease::inert())
     }
 }
 
@@ -239,9 +239,9 @@ pub(crate) fn estimate_bbox_working_bytes_with_mask_width(
     let est_bands = render_style_output_bands(style);
     let est_elem_bytes: usize = if use_exact_f64 { 8 } else { 4 };
     let render_plane_bytes =
-        cogzilla_raster::checked_working_bytes(&[est_px, est_bands, est_elem_bytes])?;
+        cogzilla_rt::checked_working_bytes(&[est_px, est_bands, est_elem_bytes])?;
     let mask_bytes = if mask_elem_bytes > 0 {
-        cogzilla_raster::checked_working_bytes(&[est_px, mask_elem_bytes])?
+        cogzilla_rt::checked_working_bytes(&[est_px, mask_elem_bytes])?
     } else {
         0
     };
@@ -378,7 +378,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             if let Some(req) = &exact
                 && req.integer_planes()
             {
-                let slots = cogzilla_raster::checked_working_bytes(&[
+                let slots = cogzilla_rt::checked_working_bytes(&[
                     width.clamp(1, 4096) as usize,
                     height.clamp(1, 4096) as usize,
                     req.bands_1based.len(),
@@ -391,7 +391,7 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
         })
         .ok_or_else(|| {
             TilerError::Work(engine.working_mem.reject_too_large_at(
-                cogzilla_raster::WorkingMemorySite::BboxRender,
+                cogzilla_rt::WorkingMemorySite::BboxRender,
                 u64::MAX,
             ))
         })?;
@@ -403,15 +403,15 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             };
         let lease = if est_working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
             engine.working_mem.try_acquire_at(
-                cogzilla_raster::WorkingMemorySite::BboxRender,
+                cogzilla_rt::WorkingMemorySite::BboxRender,
                 uncovered_scene_bytes(est_working_bytes),
             )?
         } else {
-            cogzilla_raster::WorkingMemoryLease::inert()
+            cogzilla_rt::WorkingMemoryLease::inert()
         };
         (bulk_permit, lease)
     } else {
-        (None, cogzilla_raster::WorkingMemoryLease::inert())
+        (None, cogzilla_rt::WorkingMemoryLease::inert())
     };
 
     if let Some(exact) = exact {

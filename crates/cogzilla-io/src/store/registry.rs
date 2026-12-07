@@ -209,7 +209,7 @@ pub struct CogStore {
     /// to `num_cpus` so pathological workloads never oversubscribe OS threads or starve Tokio I/O.
     pub heavy_cpu_sem: Arc<tokio::sync::Semaphore>,
     /// Process-wide transient working-memory budget shared with `TilerContext` and HTTP handlers (#1746).
-    pub working_mem: Arc<cogzilla_raster::WorkingMemoryBudget>,
+    pub working_mem: Arc<cogzilla_rt::WorkingMemoryBudget>,
     pub(super) working_mem_configured: bool,
     pub client: reqwest::Client,
     /// Separate client with redirects disabled for S3/GCS/Azure so 307 region redirects are

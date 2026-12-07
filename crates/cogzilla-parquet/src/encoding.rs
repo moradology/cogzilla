@@ -15,7 +15,7 @@ pub const MAX_DECODED_COLUMN_BYTES: usize = 512 * 1024 * 1024;
 // Compact dictionaries and repeated delta prefixes can produce much more WKB/string
 // data than the uncompressed column size. Admit the actual expansion before copying.
 fn charge_expansion(
-    lease: Option<&mut cogzilla_raster::WorkingMemoryLease>,
+    lease: Option<&mut cogzilla_rt::WorkingMemoryLease>,
     decoded: usize,
     encoded: usize,
 ) -> Result<(), ParquetError> {
@@ -383,8 +383,8 @@ pub(crate) fn decode_column_chunk_admitted(
     col_meta: &ColumnMetaData,
     chunk_bytes: &[u8],
     max_column_bytes: usize,
-    lease: Option<&mut cogzilla_raster::WorkingMemoryLease>,
-    probe: &cogzilla_raster::work::CancelProbe,
+    lease: Option<&mut cogzilla_rt::WorkingMemoryLease>,
+    probe: &cogzilla_rt::work::CancelProbe,
 ) -> Result<DecodedColumn, ParquetError> {
     let mut dict: Option<TypedValues> = None;
     let mut def_levels = Vec::new();
@@ -626,7 +626,7 @@ fn decode_page_values(
     out: &mut TypedValues,
     decoded_bytes: &mut usize,
     max_column_bytes: usize,
-    lease: Option<&mut cogzilla_raster::WorkingMemoryLease>,
+    lease: Option<&mut cogzilla_rt::WorkingMemoryLease>,
 ) -> Result<(), ParquetError> {
     if non_null == 0 && (src.is_empty() || encoding != Encoding::DeltaBinaryPacked) {
         return Ok(());
@@ -787,7 +787,7 @@ struct DataPageSlices<'a> {
 }
 
 struct PageOut<'a> {
-    lease: Option<&'a mut cogzilla_raster::WorkingMemoryLease>,
+    lease: Option<&'a mut cogzilla_rt::WorkingMemoryLease>,
     def_levels: &'a mut Vec<u16>,
     rep_levels: &'a mut Vec<u16>,
     values: &'a mut TypedValues,
@@ -1291,7 +1291,7 @@ fn decode_delta_length_byte_array(
 fn decode_delta_byte_array(
     src: &[u8],
     count: usize,
-    lease: Option<&mut cogzilla_raster::WorkingMemoryLease>,
+    lease: Option<&mut cogzilla_rt::WorkingMemoryLease>,
 ) -> Result<Vec<Vec<u8>>, ParquetError> {
     let (prefixes, used_p) = decode_delta_binary_packed(src, count)?;
     let suffixes = decode_delta_length_byte_array(&src[used_p..], count)?;

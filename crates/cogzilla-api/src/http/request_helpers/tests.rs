@@ -399,7 +399,7 @@ fn preflight_geojson_bytes_rejects_excess_features_and_vertices_1690() {
 
 #[tokio::test]
 async fn feature_collection_adapts_parallelism_on_working_mem_busy_and_sheds_when_saturated_1755() {
-    use cogzilla_tiler::deps::raster::{WorkError, WorkingMemoryBudget};
+    use cogzilla_tiler::deps::rt::{WorkError, WorkingMemoryBudget};
     // Budget allows exactly 1 feature (100 B) in flight at a time.
     let budget = Arc::new(WorkingMemoryBudget::new(100));
     let make_fc = || {

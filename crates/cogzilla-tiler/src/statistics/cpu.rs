@@ -204,7 +204,7 @@ fn compute_statistics_cpu(p: &CpuStatsParams<'_>, fetched: StatsTiles) -> serde_
 pub(super) fn compute_statistics_checked(
     p: &CpuStatsParams<'_>,
     fetched: StatsTiles,
-    probe: &cogzilla_raster::work::CancelProbe,
+    probe: &cogzilla_rt::work::CancelProbe,
 ) -> Result<serde_json::Value, crate::TilerError> {
     let CpuStatsParams {
         cog,

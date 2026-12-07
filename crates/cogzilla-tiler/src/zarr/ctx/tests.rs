@@ -18,7 +18,7 @@ fn ctx_types_are_copy_without_store_copy() {
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn cancellation_after_first_chunk_fetch_releases_window_lease() {
-    use cogzilla_raster::work::CancelTrigger;
+    use cogzilla_rt::work::CancelTrigger;
     use std::sync::{Arc, Mutex};
 
     struct CancelOnFetch(Mutex<Option<CancelTrigger>>);
@@ -47,7 +47,7 @@ async fn cancellation_after_first_chunk_fetch_releases_window_lease() {
         valid_min: None,
         valid_max: None,
     };
-    let budget = Arc::new(cogzilla_raster::WorkingMemoryBudget::new(8));
+    let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(8));
     let caches = ZarrCaches::new().with_working_mem(budget.clone());
     let ctx = ZarrVarCtx::new(&store, &caches, &var);
     let result = crate::work::cancellation::worker(
@@ -65,7 +65,7 @@ async fn cancellation_after_first_chunk_fetch_releases_window_lease() {
     .await;
     assert!(matches!(
         result,
-        Err(ZarrError::Work(cogzilla_raster::WorkError::Cancelled))
+        Err(ZarrError::Work(cogzilla_rt::WorkError::Cancelled))
     ));
     assert_eq!(budget.peak_bytes(), 8);
     assert_eq!(budget.live_bytes(), 0);

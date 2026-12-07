@@ -1,6 +1,6 @@
 //! CPU rendering for RawF32/Npy and styled RGBA bbox outputs.
 
-use cogzilla_raster::work::{CancelProbe, WorkError};
+use cogzilla_rt::work::{CancelProbe, WorkError};
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_kernel::{
     BandSource, ColorFormula, CustomColormap, OutputFormat, fast_db_from_power,

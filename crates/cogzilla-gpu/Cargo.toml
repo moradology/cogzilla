@@ -17,6 +17,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 cogzilla-kernel.workspace = true
 cogzilla-raster.workspace = true
+cogzilla-rt.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 thiserror.workspace = true

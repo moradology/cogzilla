@@ -506,12 +506,12 @@ impl CompletedGpuBboxJob {
 
 struct PooledNpyEntry {
     buf: Vec<u8>,
-    _lease: cogzilla_raster::WorkingMemoryLease,
+    _lease: cogzilla_rt::WorkingMemoryLease,
     returned_at: std::time::Instant,
 }
 
 /// Process-wide reusable buffer pool for large (>= 64 MiB) direct-into-`.npy` allocations.
-/// Each retained buffer is charged to the owning [`cogzilla_raster::WorkingMemoryBudget`] via a
+/// Each retained buffer is charged to the owning [`cogzilla_rt::WorkingMemoryBudget`] via a
 /// `WorkingMemoryLease`, expires after 5 s idle, and uses LRU eviction so odd sizes never wedge
 /// the pool or cause OOM in tight containers.
 fn bulk_npy_pool() -> &'static Arc<std::sync::Mutex<Vec<PooledNpyEntry>>> {
@@ -646,7 +646,7 @@ fn checkout_bulk_npy_buf(out_len: usize) -> Vec<u8> {
 struct PooledNpyBytes {
     buf: Vec<u8>,
     pool: Arc<std::sync::Mutex<Vec<PooledNpyEntry>>>,
-    working_mem: Arc<cogzilla_raster::WorkingMemoryBudget>,
+    working_mem: Arc<cogzilla_rt::WorkingMemoryBudget>,
     max_cached: usize,
 }
 
@@ -1807,7 +1807,7 @@ impl GpuBackend {
     pub(crate) fn finish_prepared_bbox_job(
         &self,
         completed: CompletedGpuBboxJob,
-        working_mem: &Arc<cogzilla_raster::WorkingMemoryBudget>,
+        working_mem: &Arc<cogzilla_rt::WorkingMemoryBudget>,
     ) -> Bytes {
         match completed.post {
             CompletedGpuBboxPost::RawF32 => Bytes::from(completed.raw),

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use cogzilla_raster::{WorkError, WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite};
+use cogzilla_rt::{WorkError, WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite};
 
 use super::{Admitted, acquire_lease_checked, resize_lease, resize_lease_checked};
 use crate::context::WORKING_MEM_RESERVE_THRESHOLD;

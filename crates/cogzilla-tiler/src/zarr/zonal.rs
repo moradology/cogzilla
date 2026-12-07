@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-use cogzilla_raster::WorkingMemorySite;
+use cogzilla_rt::WorkingMemorySite;
 use cogzilla_zarr::{
     ArrangedDims, ArrayMeta, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo,
     ZarrGrid, ZarrStore,
@@ -120,16 +120,16 @@ impl PreparedZarrZone {
 
     /// Like [`Self::prepare`], but reserves checked peak rasterization working memory from
     /// `working_mem` *before* allocating coverage and geometry buffers, shrinking the returned
-    /// [`cogzilla_raster::WorkingMemoryLease`] to the retained zone footprint once built.
+    /// [`cogzilla_rt::WorkingMemoryLease`] to the retained zone footprint once built.
     pub fn prepare_with_working_mem(
         var_meta: &ArrayMeta,
         dims: &ArrangedDims,
         geo: &ZarrGeo,
         mask: &PolygonMask,
         empty_if_outside: bool,
-        working_mem: Option<&std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>>,
-    ) -> Result<Option<(Self, cogzilla_raster::WorkingMemoryLease)>, ZarrError> {
-        let mut work_lease = cogzilla_raster::WorkingMemoryLease::inert();
+        working_mem: Option<&std::sync::Arc<cogzilla_rt::WorkingMemoryBudget>>,
+    ) -> Result<Option<(Self, cogzilla_rt::WorkingMemoryLease)>, ZarrError> {
+        let mut work_lease = cogzilla_rt::WorkingMemoryLease::inert();
         let zone = Self::prepare_into_lease(
             var_meta,
             dims,
@@ -153,8 +153,8 @@ impl PreparedZarrZone {
         geo: &ZarrGeo,
         mask: &PolygonMask,
         empty_if_outside: bool,
-        working_mem: Option<&std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>>,
-        work_lease: &mut cogzilla_raster::WorkingMemoryLease,
+        working_mem: Option<&std::sync::Arc<cogzilla_rt::WorkingMemoryBudget>>,
+        work_lease: &mut cogzilla_rt::WorkingMemoryLease,
         base_retained_bytes: u64,
     ) -> Result<Option<Self>, ZarrError> {
         if mask.is_empty() {
@@ -512,7 +512,7 @@ pub(crate) async fn compute_zarr_mask_stats_bands_with_ctx<Z: ZarrStore>(
 
     let is_wide_f64 = compiled_exprs.is_none() && zarr_meta_needs_f64(var_meta, unscale);
     let live_planes = if compiled_exprs.is_some() { bands.len().saturating_add(1) } else { 1 };
-    let base_bytes = cogzilla_raster::checked_working_bytes(&[
+    let base_bytes = cogzilla_rt::checked_working_bytes(&[
         win_len,
         live_planes,
         if is_wide_f64 { 8 } else { 4 },
@@ -625,8 +625,8 @@ fn compute_zonal_f32_band_stat(
     cpu_opts: &StatsOptions,
     gpu_hist_dtype: Option<HistDtype>,
     req: &ZarrMaskStatsRequest<'_>,
-    working_mem: &std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>,
-    zone_lease: &mut cogzilla_raster::WorkingMemoryLease,
+    working_mem: &std::sync::Arc<cogzilla_rt::WorkingMemoryBudget>,
+    zone_lease: &mut cogzilla_rt::WorkingMemoryLease,
     with_cpu_bytes: Option<u64>,
 ) -> Result<Value, ZarrError> {
     if let PreparedZonalGeom::Polygon {

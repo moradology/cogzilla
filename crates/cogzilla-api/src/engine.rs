@@ -425,8 +425,8 @@ impl OptionalDenialReason {
 
 /// Lock-free HTTP handler, probe, and optional-compression telemetry owned by [`TileEngine`].
 pub(crate) struct HttpTelemetry {
-    handler: [[cogzilla_tiler::deps::raster::telemetry::AtomicHistogram<20>; 5]; 3],
-    probe: cogzilla_tiler::deps::raster::telemetry::AtomicHistogram<20>,
+    handler: [[cogzilla_tiler::deps::rt::telemetry::AtomicHistogram<20>; 5]; 3],
+    probe: cogzilla_tiler::deps::rt::telemetry::AtomicHistogram<20>,
     compression_denials: [AtomicU64; 2],
 }
 
@@ -435,10 +435,10 @@ impl HttpTelemetry {
         Self {
             handler: std::array::from_fn(|_| {
                 std::array::from_fn(|_| {
-                    cogzilla_tiler::deps::raster::telemetry::AtomicHistogram::new()
+                    cogzilla_tiler::deps::rt::telemetry::AtomicHistogram::new()
                 })
             }),
-            probe: cogzilla_tiler::deps::raster::telemetry::AtomicHistogram::new(),
+            probe: cogzilla_tiler::deps::rt::telemetry::AtomicHistogram::new(),
             compression_denials: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -452,7 +452,7 @@ impl HttpTelemetry {
     ) {
         self.handler[class.index()][outcome.index()].observe(
             &crate::aimd::HTTP_DURATION_US_BOUNDS,
-            cogzilla_tiler::deps::raster::telemetry::duration_to_us(duration),
+            cogzilla_tiler::deps::rt::telemetry::duration_to_us(duration),
         );
     }
 
@@ -460,7 +460,7 @@ impl HttpTelemetry {
     pub(crate) fn observe_probe(&self, duration: std::time::Duration) {
         self.probe.observe(
             &crate::aimd::HTTP_DURATION_US_BOUNDS,
-            cogzilla_tiler::deps::raster::telemetry::duration_to_us(duration),
+            cogzilla_tiler::deps::rt::telemetry::duration_to_us(duration),
         );
     }
 
@@ -484,8 +484,8 @@ impl HttpTelemetry {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HttpTelemetrySnapshot {
-    pub(crate) handler: [[cogzilla_tiler::deps::raster::telemetry::HistogramSnapshot<20>; 5]; 3],
-    pub(crate) probe: cogzilla_tiler::deps::raster::telemetry::HistogramSnapshot<20>,
+    pub(crate) handler: [[cogzilla_tiler::deps::rt::telemetry::HistogramSnapshot<20>; 5]; 3],
+    pub(crate) probe: cogzilla_tiler::deps::rt::telemetry::HistogramSnapshot<20>,
     pub(crate) compression_denials: [u64; 2],
 }
 
@@ -752,7 +752,7 @@ impl TileEngine {
             cfg.cache_mb,
             cfg.tile_cache_mb,
         );
-        let working_mem = Arc::new(cogzilla_tiler::deps::raster::WorkingMemoryBudget::new(
+        let working_mem = Arc::new(cogzilla_tiler::deps::rt::WorkingMemoryBudget::new(
             working_mem_bytes,
         ));
         if working_mem.is_unlimited() {

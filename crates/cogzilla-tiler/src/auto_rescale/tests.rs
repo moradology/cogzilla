@@ -10,7 +10,7 @@ async fn cancelled_leader_releases_waiting_sampler() {
     let release = tokio::sync::Notify::new();
     let leader = cache.get_or_sample("shared".into(), || async {
         release.notified().await;
-        Err(TilerError::Work(cogzilla_raster::WorkError::Cancelled))
+        Err(TilerError::Work(cogzilla_rt::WorkError::Cancelled))
     });
     let follower = cache.get_or_sample("shared".into(), || async { Ok(vec![42.0]) });
     tokio::pin!(leader, follower);
@@ -18,7 +18,7 @@ async fn cancelled_leader_releases_waiting_sampler() {
     assert!(follower.as_mut().now_or_never().is_none());
 
     release.notify_one();
-    assert!(matches!(leader.await, Err(TilerError::Work(cogzilla_raster::WorkError::Cancelled))));
+    assert!(matches!(leader.await, Err(TilerError::Work(cogzilla_rt::WorkError::Cancelled))));
     assert_eq!(follower.await.unwrap().as_slice(), &[42.0]);
 }
 
@@ -195,7 +195,7 @@ fn byte_budget_evicts_cold_sketches_and_preserves_hot_sketches() {
 #[cfg(all(feature = "zarr", feature = "server-compat"))]
 #[test]
 fn tiler_err_to_zarr_preserves_work_error() {
-    use cogzilla_raster::work::WorkError;
+    use cogzilla_rt::work::WorkError;
     use cogzilla_zarr::ZarrError;
 
     let cancelled = tiler_err_to_zarr(&TilerError::Work(WorkError::Cancelled));

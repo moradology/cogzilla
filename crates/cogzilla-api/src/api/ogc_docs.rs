@@ -5,7 +5,7 @@
 //! scaling, media types, OGC Tileset serialization, and XML escaping so downstream metadata
 //! producers share one consistent implementation.
 
-use cogzilla_tiler::deps::raster::text::{python_float, xml_escape};
+use cogzilla_tiler::deps::rt::text::{python_float, xml_escape};
 use cogzilla_tiler::deps::tms::{TileMatrixDef, TmsDef, lookup_tms};
 use serde_json::{Map, Value, json};
 

@@ -67,7 +67,7 @@ fn slab_charges_crossing_events_before_growth() {
     let (denied, capacity, limited_peak) = run(true, peak);
     assert!(matches!(
         denied,
-        Err(ZarrError::Work(cogzilla_raster::WorkError::TooLarge { .. }))
+        Err(ZarrError::Work(cogzilla_rt::WorkError::TooLarge { .. }))
     ));
     assert_eq!((capacity, limited_peak), (initial, peak));
     let (allowed, capacity, crossing_peak) = run(true, u64::MAX);

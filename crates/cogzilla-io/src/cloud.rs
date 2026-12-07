@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use cogzilla_raster::text::{
+use cogzilla_rt::text::{
     percent_encode_component as encode_query_value, percent_encode_path as encode_path,
 };
 use hmac::{Hmac, Mac};

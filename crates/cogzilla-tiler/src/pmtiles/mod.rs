@@ -113,7 +113,7 @@ pub struct PmTilesStats {
 /// multiple `TilerContext` instances in the same process maintain isolated PMTiles state.
 #[derive(Debug)]
 pub struct PmTilesState {
-    pub(crate) working_mem: std::sync::RwLock<std::sync::Arc<cogzilla_raster::WorkingMemoryBudget>>,
+    pub(crate) working_mem: std::sync::RwLock<std::sync::Arc<cogzilla_rt::WorkingMemoryBudget>>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub archive_cache: PmTilesArchiveCache,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -135,7 +135,7 @@ impl PmTilesState {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             archive_cache: PmTilesArchiveCache::new(),
             working_mem: std::sync::RwLock::new(std::sync::Arc::new(
-                cogzilla_raster::WorkingMemoryBudget::unlimited(),
+                cogzilla_rt::WorkingMemoryBudget::unlimited(),
             )),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             leaf_dir_cache: PmTilesLeafDirCache::new(MAX_LEAF_DIR_CACHE_BYTES),

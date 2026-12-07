@@ -42,7 +42,7 @@ use cogzilla_io::MemoryByteStore;
 use cogzilla_kernel::{
     ColormapName, OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm,
 };
-use cogzilla_raster::WorkingMemoryBudget;
+use cogzilla_rt::WorkingMemoryBudget;
 use cogzilla_tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
 };
@@ -763,7 +763,7 @@ async fn read_mixed_raster_geobox_working_mem_limit_fails_fast() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, TilerError::Work(cogzilla_raster::WorkError::TooLarge { .. })),
+        matches!(err, TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })),
         "expected WorkError::TooLarge when working_mem budget is exceeded, got {err:?}"
     );
 }
@@ -864,7 +864,7 @@ async fn render_multi_asset_and_mixed_raster_bbox_cog_paths() {
     .await
     .unwrap_err();
     assert!(
-        matches!(err, TilerError::Work(cogzilla_raster::WorkError::TooLarge { .. })),
+        matches!(err, TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })),
         "expected WorkError::TooLarge, got {err:?}"
     );
 }

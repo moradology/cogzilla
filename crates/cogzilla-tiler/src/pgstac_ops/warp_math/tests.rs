@@ -96,7 +96,7 @@ fn wgs84_grid_align_grows_genuinely_fractional_bounds_outward() {
 
 #[test]
 fn pgstac_fold_admission_accounts_for_retained_scenes() {
-    use cogzilla_raster::{WorkError, WorkingMemoryBudget};
+    use cogzilla_rt::{WorkError, WorkingMemoryBudget};
     let budget = std::sync::Arc::new(WorkingMemoryBudget::new(128));
     let mut lease = budget.try_acquire(0).unwrap();
     let hold = budget.try_acquire(1).unwrap();

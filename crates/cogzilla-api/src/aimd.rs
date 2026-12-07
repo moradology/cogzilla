@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cogzilla_tiler::deps::io::{UpstreamWaitObserver, UpstreamWaitTracker};
-use cogzilla_tiler::deps::raster::telemetry::{AtomicHistogram, HistogramSnapshot};
+use cogzilla_tiler::deps::rt::telemetry::{AtomicHistogram, HistogramSnapshot};
 
 /// Shared inclusive upper bounds (in microseconds) for HTTP handler, probe, and AIMD
 /// local-work duration histograms.

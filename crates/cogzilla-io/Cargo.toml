@@ -41,6 +41,7 @@ native-io = [
 
 [dependencies]
 cogzilla-raster.workspace = true
+cogzilla-rt.workspace = true
 cogzilla-tiff.workspace = true
 cogzilla-codec = { workspace = true, features = ["deflate", "zstd", "jpeg", "webp"] }
 thiserror.workspace = true

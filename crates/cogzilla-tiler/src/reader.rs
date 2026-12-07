@@ -79,7 +79,7 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
     ) -> impl Future<Output = Result<DatasetStatistics, TilerError>> + MaybeSend;
 
     /// Shared transient working-memory budget backing this reader, if any.
-    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         None
     }
 }
@@ -125,7 +125,7 @@ impl<R: DatasetReader> DatasetReader for Arc<R> {
         (**self).statistics(opts)
     }
 
-    fn working_mem(&self) -> Option<&Arc<cogzilla_raster::WorkingMemoryBudget>> {
+    fn working_mem(&self) -> Option<&Arc<cogzilla_rt::WorkingMemoryBudget>> {
         (**self).working_mem()
     }
 }

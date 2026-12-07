@@ -504,7 +504,7 @@ impl CatalogCaches {
     }
 }
 
-/// Minimum estimated working-memory footprint before reserving from [`cogzilla_raster::WorkingMemoryBudget`].
+/// Minimum estimated working-memory footprint before reserving from [`cogzilla_rt::WorkingMemoryBudget`].
 ///
 /// Set to `8 MiB` so ordinary 256×256 and 512×512 map tiles (including 512² RGB fallback tiles
 /// at `6 MiB` peak estimate) stay completely free of budget atomic traffic and can never be shed
@@ -513,7 +513,7 @@ pub const WORKING_MEM_RESERVE_THRESHOLD: u64 = 8 * 1024 * 1024;
 
 struct LeasedBytesOwner<T> {
     inner: T,
-    _lease: cogzilla_raster::WorkingMemoryLease,
+    _lease: cogzilla_rt::WorkingMemoryLease,
 }
 
 impl<T: AsRef<[u8]>> AsRef<[u8]> for LeasedBytesOwner<T> {
@@ -523,12 +523,12 @@ impl<T: AsRef<[u8]>> AsRef<[u8]> for LeasedBytesOwner<T> {
     }
 }
 
-/// Zero-copy wrapper attaching a [`cogzilla_raster::WorkingMemoryLease`] (shrunk to `bytes.len()`)
+/// Zero-copy wrapper attaching a [`cogzilla_rt::WorkingMemoryLease`] (shrunk to `bytes.len()`)
 /// to a [`Bytes`] buffer so live memory stays charged until Hyper or downstream callers drop the
 /// last clone (#1755).
 pub fn attach_lease_to_bytes(
     bytes: Bytes,
-    mut lease: cogzilla_raster::WorkingMemoryLease,
+    mut lease: cogzilla_rt::WorkingMemoryLease,
 ) -> Bytes {
     if lease.bytes() == 0 || bytes.is_empty() {
         return bytes;
@@ -572,7 +572,7 @@ pub struct TilerContext<S: CogBlockStore> {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     bulk_export_sem: Option<Arc<tokio::sync::Semaphore>>,
     /// Shared transient working-memory budget (#1746).
-    pub working_mem: Arc<cogzilla_raster::WorkingMemoryBudget>,
+    pub working_mem: Arc<cogzilla_rt::WorkingMemoryBudget>,
     pub(crate) working_mem_configured: bool,
 }
 
@@ -706,7 +706,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             bulk_export_sem: default_bulk_export_permits()
                 .map(|n| Arc::new(tokio::sync::Semaphore::new(n))),
-            working_mem: Arc::new(cogzilla_raster::WorkingMemoryBudget::unlimited()),
+            working_mem: Arc::new(cogzilla_rt::WorkingMemoryBudget::unlimited()),
             working_mem_configured: false,
         }
     }
@@ -733,10 +733,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         ctx
     }
 
-    /// Attach a shared transient [`cogzilla_raster::WorkingMemoryBudget`] to this context (#1746).
+    /// Attach a shared transient [`cogzilla_rt::WorkingMemoryBudget`] to this context (#1746).
     pub fn with_working_mem(
         mut self,
-        budget: Arc<cogzilla_raster::WorkingMemoryBudget>,
+        budget: Arc<cogzilla_rt::WorkingMemoryBudget>,
     ) -> Self {
         #[cfg(feature = "zarr")]
         if let Some(zc) = Arc::get_mut(&mut self.zarr_caches) {
@@ -993,7 +993,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             }
             let permit = match &self.bulk_export_sem {
                 Some(sem) => Some(Arc::clone(sem).try_acquire_owned().map_err(|_| {
-                    TilerError::Work(cogzilla_raster::WorkError::Busy {
+                    TilerError::Work(cogzilla_rt::WorkError::Busy {
                         needed: est_bytes,
                         available: 0,
                         limit: self.working_mem.limit_bytes(),
@@ -1045,7 +1045,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     /// Run owned heavy work with admission permits held by the worker until it exits.
     pub async fn run_heavy_cpu_owned<R: cogzilla_io::MaybeSend + 'static>(
         &self,
-        f: impl FnOnce(&cogzilla_raster::work::CancelProbe) -> Result<R, TilerError> + cogzilla_io::MaybeSend + 'static,
+        f: impl FnOnce(&cogzilla_rt::work::CancelProbe) -> Result<R, TilerError> + cogzilla_io::MaybeSend + 'static,
     ) -> Result<R, TilerError> {
         let probe = crate::work::current_cancel_probe();
         probe.check()?;

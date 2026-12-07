@@ -664,7 +664,7 @@ pub(crate) async fn composite_temporal_raster_core<S: CogBlockStore>(
 
     if per_window.iter().any(Option::is_some) {
         let outputs = expression_parts(spec.expr_raw).count().max(1);
-        let output_bytes = cogzilla_raster::checked_working_bytes(&[outputs, total_px, 4])
+        let output_bytes = cogzilla_rt::checked_working_bytes(&[outputs, total_px, 4])
             .and_then(|bytes| retained.checked_add(bytes))
             .ok_or_else(|| ctx.working_mem.reject_too_large(u64::MAX))?;
         lease.try_grow_to(output_bytes)?;

@@ -235,7 +235,7 @@ pub use upstream_wait::{
 pub mod cancellation;
 
 /// Return the active request probe or the inert standalone default.
-pub fn current_cancel_probe() -> cogzilla_raster::work::CancelProbe {
+pub fn current_cancel_probe() -> cogzilla_rt::work::CancelProbe {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     { cancellation::current_probe() }
     #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]

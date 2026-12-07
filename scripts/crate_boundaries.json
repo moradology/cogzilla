@@ -28,18 +28,22 @@
       "cogzilla-io",
       "cogzilla-parquet",
       "cogzilla-proj",
-      "cogzilla-raster"
+      "cogzilla-raster",
+      "cogzilla-rt"
     ],
     "cogzilla-codec": [
-      "cogzilla-raster"
+      "cogzilla-raster",
+      "cogzilla-rt"
     ],
     "cogzilla-gpu": [
       "cogzilla-kernel",
-      "cogzilla-raster"
+      "cogzilla-raster",
+      "cogzilla-rt"
     ],
     "cogzilla-io": [
       "cogzilla-codec",
       "cogzilla-raster",
+      "cogzilla-rt",
       "cogzilla-tiff"
     ],
     "cogzilla-kernel": [
@@ -56,23 +60,28 @@
     ],
     "cogzilla-parquet": [
       "cogzilla-codec",
-      "cogzilla-raster"
+      "cogzilla-raster",
+      "cogzilla-rt"
     ],
     "cogzilla-pgstac": [
       "cogzilla-catalog",
-      "cogzilla-raster"
+      "cogzilla-raster",
+      "cogzilla-rt"
     ],
     "cogzilla-pmtiles": [
       "cogzilla-codec",
-      "cogzilla-raster"
+      "cogzilla-raster",
+      "cogzilla-rt"
     ],
     "cogzilla-proj": [
-      "cogzilla-raster"
+      "cogzilla-raster",
+      "cogzilla-rt"
     ],
     "cogzilla-py": [
       "cogzilla-tiler"
     ],
     "cogzilla-raster": [],
+    "cogzilla-rt": [],
     "cogzilla-server": [
       "cogzilla-api"
     ],
@@ -90,6 +99,7 @@
       "cogzilla-pmtiles",
       "cogzilla-proj",
       "cogzilla-raster",
+      "cogzilla-rt",
       "cogzilla-tiff",
       "cogzilla-tms",
       "cogzilla-zarr",
@@ -97,7 +107,8 @@
     ],
     "cogzilla-tms": [
       "cogzilla-proj",
-      "cogzilla-raster"
+      "cogzilla-raster",
+      "cogzilla-rt"
     ],
     "cogzilla-wasm": [
       "cogzilla-tiler"
@@ -106,7 +117,8 @@
       "cogzilla-codec",
       "cogzilla-lz4",
       "cogzilla-proj",
-      "cogzilla-raster"
+      "cogzilla-raster",
+      "cogzilla-rt"
     ],
     "cogzilla-zonal": [
       "cogzilla-io",
@@ -114,6 +126,7 @@
       "cogzilla-parquet",
       "cogzilla-proj",
       "cogzilla-raster",
+      "cogzilla-rt",
       "cogzilla-tiff"
     ]
   },
@@ -134,7 +147,8 @@
     "kernel": 62,
     "pmtiles": 5,
     "proj": 65,
-    "raster": 67,
+    "raster": 38,
+    "rt": 29,
     "tiff": 16,
     "tms": 52,
     "zarr": 22,

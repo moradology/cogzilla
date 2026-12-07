@@ -134,13 +134,13 @@ pub(crate) struct StitchTileSpec<T = f32> {
 impl TileWindow {
     fn for_each_tile_rect(
         &self,
-        probe: &cogzilla_raster::work::CancelProbe,
+        probe: &cogzilla_rt::work::CancelProbe,
         tiles: &[Option<Arc<DecodedTile>>],
         band_in_tile: usize,
         tile_w: usize,
         tile_h: usize,
         mut copy_rect: impl FnMut(&cogzilla_codec::BandData, usize, usize, usize, usize, usize, usize),
-    ) -> Result<(), cogzilla_raster::WorkError> {
+    ) -> Result<(), cogzilla_rt::WorkError> {
         for (bi, tile_opt) in tiles.iter().enumerate() {
             probe.check()?;
             let Some(band) = tile_opt.as_ref().and_then(|t| t.bands.get(band_in_tile)) else {
@@ -165,11 +165,11 @@ impl TileWindow {
 
     pub(crate) fn stitch_tiles_into(
         &self,
-        probe: &cogzilla_raster::work::CancelProbe,
+        probe: &cogzilla_rt::work::CancelProbe,
         tiles: &[Option<Arc<DecodedTile>>],
         spec: StitchTileSpec<f32>,
         dst: &mut [f32],
-    ) -> Result<(), cogzilla_raster::WorkError> {
+    ) -> Result<(), cogzilla_rt::WorkError> {
         self.for_each_tile_rect(probe, tiles, spec.band_in_tile, spec.tile_w, spec.tile_h, |data, lx0, ly0, w, h, dx0, dy0| {
             cogzilla_kernel::copy_band_data_rect_to_f32(
                 data, spec.tile_w, lx0, ly0, w, h, dst, self.win_w, dx0, dy0, spec.eff_nodata, spec.scale_off, true,
@@ -179,10 +179,10 @@ impl TileWindow {
 
     pub(crate) fn stitch_tiles(
         &self,
-        probe: &cogzilla_raster::work::CancelProbe,
+        probe: &cogzilla_rt::work::CancelProbe,
         tiles: &[Option<Arc<DecodedTile>>],
         spec: StitchTileSpec<f32>,
-    ) -> Result<Vec<f32>, cogzilla_raster::WorkError> {
+    ) -> Result<Vec<f32>, cogzilla_rt::WorkError> {
         probe.check()?;
         let mut pixels = vec![f32::NAN; self.n_px];
         self.stitch_tiles_into(probe, tiles, spec, &mut pixels)?;
@@ -191,11 +191,11 @@ impl TileWindow {
 
     pub(crate) fn stitch_tiles_into_f64(
         &self,
-        probe: &cogzilla_raster::work::CancelProbe,
+        probe: &cogzilla_rt::work::CancelProbe,
         tiles: &[Option<Arc<DecodedTile>>],
         spec: StitchTileSpec<f64>,
         dst: &mut [f64],
-    ) -> Result<(), cogzilla_raster::WorkError> {
+    ) -> Result<(), cogzilla_rt::WorkError> {
         self.for_each_tile_rect(probe, tiles, spec.band_in_tile, spec.tile_w, spec.tile_h, |data, lx0, ly0, w, h, dx0, dy0| {
             cogzilla_kernel::copy_band_data_rect_to_f64(
                 data, spec.tile_w, lx0, ly0, w, h, dst, self.win_w, dx0, dy0, spec.eff_nodata, spec.scale_off, true,
@@ -205,10 +205,10 @@ impl TileWindow {
 
     pub(crate) fn stitch_tiles_f64(
         &self,
-        probe: &cogzilla_raster::work::CancelProbe,
+        probe: &cogzilla_rt::work::CancelProbe,
         tiles: &[Option<Arc<DecodedTile>>],
         spec: StitchTileSpec<f64>,
-    ) -> Result<Vec<f64>, cogzilla_raster::WorkError> {
+    ) -> Result<Vec<f64>, cogzilla_rt::WorkError> {
         probe.check()?;
         let mut pixels = vec![f64::NAN; self.n_px];
         self.stitch_tiles_into_f64(probe, tiles, spec, &mut pixels)?;
@@ -721,7 +721,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     // exact coverage & CPU reducer scratch) BEFORE issuing bulk COG tile fetches (#1755, #1759).
     let work_lease = acquire_lease_checked(
         &engine.working_mem,
-        cogzilla_raster::WorkingMemorySite::NativeZonal,
+        cogzilla_rt::WorkingMemorySite::NativeZonal,
         estimate_native_zonal_working_bytes(
             ifd,
             &win,
@@ -790,7 +790,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
     let gpu_stats_counter = Arc::clone(&engine.stats);
     let gcp_poly = ifd.gcp_poly.clone();
     let admitted_tiles = Admitted::with_lease(all_tiles, work_lease);
-    let compute_cpu = move |probe: &cogzilla_raster::work::CancelProbe| -> Result<serde_json::Value, TilerError> {
+    let compute_cpu = move |probe: &cogzilla_rt::work::CancelProbe| -> Result<serde_json::Value, TilerError> {
         let (all_tiles, _work_lease) = admitted_tiles.into_parts();
         // Stitch retained planes INSIDE the heavy CPU permit so concurrent requests cannot
         // allocate hundreds of MiB of f32/f64 planes while waiting for `heavy_cpu_sem` (#1690).
@@ -808,7 +808,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
                 } else {
                     (&all_tiles[..], b0)
                 };
-                Ok::<_, cogzilla_raster::WorkError>((
+                Ok::<_, cogzilla_rt::WorkError>((
                     b1,
                     win.stitch_tiles_f64(
                         probe,
@@ -838,7 +838,7 @@ pub async fn compute_native_exact_polygon_stats<S: CogBlockStore>(
                     )?;
                     return Ok((b1, px.into_iter().map(|v| v as f32).collect()));
                 }
-                Ok::<_, cogzilla_raster::WorkError>((
+                Ok::<_, cogzilla_rt::WorkError>((
                     b1,
                     win.stitch_tiles(
                         probe,
@@ -953,7 +953,7 @@ fn estimate_native_zonal_working_bytes(
     let n_fetch_blocks = win.blocks_x.checked_mul(win.blocks_y)?.checked_mul(block_mult)?;
     let pinned_tiles_bytes = ifd_decoded_blocks_bytes(ifd, n_fetch_blocks)?;
     let retained_planes_est = if stream_chunky && !is_planar_est { 1 } else { sel_band_count.max(1) };
-    let stitched_est_bytes = cogzilla_raster::checked_working_bytes(&[
+    let stitched_est_bytes = cogzilla_rt::checked_working_bytes(&[
         win.n_px,
         retained_planes_est,
         if f64_planes { 8 } else { 4 },

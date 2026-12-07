@@ -109,7 +109,7 @@ type RowGroupCache = BoundedCache<(String, Option<String>, usize), CachedRowGrou
 /// Virtual Zarr v2 store backed by Kerchunk Parquet partition files (`refs.<N>.parq`).
 pub struct ParquetRefStore<S> {
     inner: S,
-    pub(super) working_mem: Option<Arc<cogzilla_raster::WorkingMemoryBudget>>,
+    pub(super) working_mem: Option<Arc<cogzilla_rt::WorkingMemoryBudget>>,
     manifest_uri: String,
     record_size: u64,
     zmetadata_raw: Vec<u8>,

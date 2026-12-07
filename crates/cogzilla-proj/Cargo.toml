@@ -16,6 +16,7 @@ projjson = ["dep:serde_json"]
 
 [dependencies]
 cogzilla-raster.workspace = true
+cogzilla-rt.workspace = true
 serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 

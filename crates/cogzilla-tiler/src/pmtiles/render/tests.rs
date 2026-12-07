@@ -120,7 +120,7 @@ async fn assemble_grid_rejects_non_square_and_out_of_range_buffer() {
 
 #[tokio::test]
 async fn assemble_grid_aborts_immediately_when_neighbor_is_cancelled() {
-    use cogzilla_raster::work::WorkError;
+    use cogzilla_rt::work::WorkError;
     use std::time::Duration;
 
     let params = base_params();
@@ -640,7 +640,7 @@ async fn pmtiles_admits_center_and_each_neighbor_before_decode() {
     let peak = 32 * 32 * (4 + 24);
     for limit in [23 * 32 * 32, peak - 1, peak] {
         pmtiles.decoded_tile_cache.clear();
-        let budget = Arc::new(cogzilla_raster::WorkingMemoryBudget::new(limit));
+        let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(limit));
         *pmtiles.working_mem.get_mut().unwrap() = budget.clone();
         let result = render_pmtiles_decoded(
             &pmtiles,

@@ -1,0 +1,15 @@
+[package]
+name = "cogzilla-rt"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-dependency runtime primitives (errors, working-memory budgets, telemetry, text, fs identity) shared across cogzilla crates"
+keywords = ["gis", "geospatial", "runtime"]
+categories = ["data-structures"]
+
+[dependencies]
+
+[lints]
+workspace = true

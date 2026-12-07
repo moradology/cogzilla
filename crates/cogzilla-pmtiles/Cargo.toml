@@ -21,6 +21,7 @@ c-codecs = ["cogzilla-codec/c-codecs"]
 [dependencies]
 cogzilla-codec = { workspace = true, features = ["deflate", "zstd", "brotli"] }
 cogzilla-raster.workspace = true
+cogzilla-rt.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 

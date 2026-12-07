@@ -314,31 +314,31 @@ pub(crate) async fn render_pansharpen_strips<S: CogBlockStore>(
     let npix = w * h;
     // Reserve aggregate working memory once at the request level (full output + one strip of
     // `count` bands) so per-strip sub-renders do not self-contend (#1759).
-    let out_bytes = cogzilla_raster::checked_working_bytes(&[npix, if is_float { 12 } else { 4 }])
+    let out_bytes = cogzilla_rt::checked_working_bytes(&[npix, if is_float { 12 } else { 4 }])
         .ok_or_else(|| {
             TilerError::Work(ctx.working_mem.reject_too_large_at(
-                cogzilla_raster::WorkingMemorySite::Pansharpen,
+                cogzilla_rt::WorkingMemorySite::Pansharpen,
                 u64::MAX,
             ))
         })?;
-    let strip_bytes = cogzilla_raster::checked_working_bytes(&[w, strip_h, count, 4, 2])
+    let strip_bytes = cogzilla_rt::checked_working_bytes(&[w, strip_h, count, 4, 2])
         .ok_or_else(|| {
             TilerError::Work(ctx.working_mem.reject_too_large_at(
-                cogzilla_raster::WorkingMemorySite::Pansharpen,
+                cogzilla_rt::WorkingMemorySite::Pansharpen,
                 u64::MAX,
             ))
         })?;
     let pan_est_bytes = out_bytes.checked_add(strip_bytes).ok_or_else(|| {
         TilerError::Work(ctx.working_mem.reject_too_large_at(
-            cogzilla_raster::WorkingMemorySite::Pansharpen,
+            cogzilla_rt::WorkingMemorySite::Pansharpen,
             u64::MAX,
         ))
     })?;
     let _pan_lease = if pan_est_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
         ctx.working_mem
-            .try_acquire_at(cogzilla_raster::WorkingMemorySite::Pansharpen, crate::bbox::core::uncovered_scene_bytes(pan_est_bytes))?
+            .try_acquire_at(cogzilla_rt::WorkingMemorySite::Pansharpen, crate::bbox::core::uncovered_scene_bytes(pan_est_bytes))?
     } else {
-        cogzilla_raster::WorkingMemoryLease::inert()
+        cogzilla_rt::WorkingMemoryLease::inert()
     };
 
     let mut out_planes = if is_float {
