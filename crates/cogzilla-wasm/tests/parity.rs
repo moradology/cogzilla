@@ -8,19 +8,26 @@
 //! 4. End-to-end `CogReader`, `MultiCogReader`, `MosaicReader`, and `ZarrReader` tile rendering
 //!    parity over `WasmByteStore` (`MemoryByteStore` host backend).
 
+#[cfg(feature = "zarr")]
 use std::time::Duration;
 
 use bytes::Bytes;
 use cogzilla_tiler::geotiff::{GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options};
 use cogzilla_tiler::{
-    ALGORITHMS, AlgorithmId, ColormapName, CurvatureKind, DemAlgorithm, DemParams, RenderStyle,
-    ResampleMode, SampleType, Selection, SpeckleAlgorithm, lookup_algorithm, resolve_dem_spec,
+    ALGORITHMS, AlgorithmId, ColormapName, CurvatureKind, DemAlgorithm, DemParams,
+    RenderStyle, ResampleMode, SampleType, SpeckleAlgorithm, lookup_algorithm,
+    resolve_dem_spec,
 };
+#[cfg(feature = "mosaic")]
+use cogzilla_tiler::Selection;
 use cogzilla_wasm::{
-    RenderOptions, WasmByteStore, WasmEngine, WasmError, ZarrRenderOptions, build_dem_params,
-    parse_colormap, parse_pixel_selection, parse_resample, resolve_render_style,
-    resolve_tile_geobox, split_zarr_sel_shorthands,
+    RenderOptions, WasmByteStore, WasmEngine, WasmError, build_dem_params, parse_colormap,
+    parse_resample, resolve_render_style, resolve_tile_geobox,
 };
+#[cfg(feature = "mosaic")]
+use cogzilla_wasm::parse_pixel_selection;
+#[cfg(feature = "zarr")]
+use cogzilla_wasm::{ZarrRenderOptions, split_zarr_sel_shorthands};
 
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -297,34 +304,40 @@ fn speckle_and_demo_options_parsing() {
     assert_eq!(p.tpi_radius_m, Some(600.0));
     assert!(p.dem_normalize);
 
-    // Pixel selection delegates to cogzilla_kernel::pixel_selection::Selection::parse.
-    assert_eq!(
-        parse_pixel_selection(Some("p25")).unwrap(),
-        Some(Selection::Percentile(25))
-    );
-    assert_eq!(
-        parse_pixel_selection(Some("medoid")).unwrap(),
-        Some(Selection::Medoid)
-    );
-    assert_eq!(
-        parse_pixel_selection(Some("lowest")).unwrap(),
-        Some(Selection::Lowest)
-    );
+    #[cfg(feature = "mosaic")]
+    {
+        // Pixel selection delegates to cogzilla_kernel::pixel_selection::Selection::parse.
+        assert_eq!(
+            parse_pixel_selection(Some("p25")).unwrap(),
+            Some(Selection::Percentile(25))
+        );
+        assert_eq!(
+            parse_pixel_selection(Some("medoid")).unwrap(),
+            Some(Selection::Medoid)
+        );
+        assert_eq!(
+            parse_pixel_selection(Some("lowest")).unwrap(),
+            Some(Selection::Lowest)
+        );
+    }
     assert_eq!(parse_resample(Some("lanczos")).unwrap(), ResampleMode::Lanczos);
     assert_eq!(
         parse_colormap(Some("viridis"), ColormapName::Grayscale).unwrap(),
         ColormapName::Viridis
     );
 
-    // Zarr options & `latest`/`first` shorthands.
-    let zopts: ZarrRenderOptions = serde_json::from_str(
-        r#"{"variable":"temperature_2m","sel":["init_time=latest","lead_time=first","level=nearest::500"],"rescale":[-25,40],"colormap_name":"rdylbu_r"}"#,
-    )
-    .unwrap();
-    let split = split_zarr_sel_shorthands(&zopts.sel);
-    assert_eq!(split.latest_dims, vec!["init_time"]);
-    assert_eq!(split.first_dims, vec!["lead_time"]);
-    assert_eq!(split.explicit_sel, vec!["level=nearest::500"]);
+    #[cfg(feature = "zarr")]
+    {
+        // Zarr options & `latest`/`first` shorthands.
+        let zopts: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"temperature_2m","sel":["init_time=latest","lead_time=first","level=nearest::500"],"rescale":[-25,40],"colormap_name":"rdylbu_r"}"#,
+        )
+        .unwrap();
+        let split = split_zarr_sel_shorthands(&zopts.sel);
+        assert_eq!(split.latest_dims, vec!["init_time"]);
+        assert_eq!(split.first_dims, vec!["lead_time"]);
+        assert_eq!(split.explicit_sel, vec!["level=nearest::500"]);
+    }
 
     // Non-Mercator TMS GeoBox support.
     let gb_merc = resolve_tile_geobox(None, 0, 0, 0, 256).unwrap();
@@ -453,29 +466,33 @@ async fn remote_cog_multi_cog_and_mosaic_parity_over_memory_store() {
         .unwrap();
     assert!(mixed_res_png.starts_with(PNG_MAGIC));
 
-    // 3. Multi-scene mosaic via MosaicReader<WasmByteStore, InMemoryCatalog>.
-    let mosaic_png = engine
-        .render_tile(
-            "https://example.test/rgb1.tif",
-            0,
-            0,
-            0,
-            &RenderOptions {
-                extra_urls: vec!["https://example.test/rgb2.tif".into()],
-                pixel_selection: Some("lowest".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert!(mosaic_png.starts_with(PNG_MAGIC));
+    #[cfg(feature = "mosaic")]
+    {
+        // 3. Multi-scene mosaic via MosaicReader<WasmByteStore, InMemoryCatalog>.
+        let mosaic_png = engine
+            .render_tile(
+                "https://example.test/rgb1.tif",
+                0,
+                0,
+                0,
+                &RenderOptions {
+                    extra_urls: vec!["https://example.test/rgb2.tif".into()],
+                    pixel_selection: Some("lowest".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(mosaic_png.starts_with(PNG_MAGIC));
+    }
 
     let stats = engine.cache_stats();
-    assert_eq!(stats.tiles_rendered, 4);
+    assert_eq!(stats.tiles_rendered, 3 + u64::from(cfg!(feature = "mosaic")));
     assert!(stats.remote_bytes_fetched > 0);
-    assert!(stats.opened_cogs >= 4);
+    assert!(stats.opened_cogs >= 3 + usize::from(cfg!(feature = "mosaic")));
 }
 
+#[cfg(feature = "zarr")]
 #[tokio::test]
 async fn zarr_v3_open_shorthands_and_render_parity() {
     let store = WasmByteStore::new();
@@ -547,6 +564,7 @@ async fn zarr_v3_open_shorthands_and_render_parity() {
 async fn validation_rejects_unknown_keys_and_enums_and_supports_aliases_and_clear_caches() {
     // 1. Unknown option keys are rejected rather than silently ignored (#971).
     assert!(serde_json::from_str::<RenderOptions>(r#"{"bogus_key": 1}"#).is_err());
+    #[cfg(feature = "zarr")]
     assert!(
         serde_json::from_str::<ZarrRenderOptions>(r#"{"variable":"t2m","bogus_key": 1}"#).is_err()
     );
@@ -566,6 +584,7 @@ async fn validation_rejects_unknown_keys_and_enums_and_supports_aliases_and_clea
     // 3. Unknown enum strings return structured BAD_REQUEST errors instead of silent fallbacks.
     assert!(parse_resample(Some("not_a_filter")).is_err());
     assert!(parse_colormap(Some("not_a_cmap"), ColormapName::Viridis).is_err());
+    #[cfg(feature = "mosaic")]
     assert!(parse_pixel_selection(Some("not_a_selector")).is_err());
 
     let engine = WasmEngine::default();
@@ -604,52 +623,58 @@ async fn validation_rejects_unknown_keys_and_enums_and_supports_aliases_and_clea
         .unwrap_err();
     assert_eq!(err_cmap.code, WasmError::BAD_REQUEST);
 
-    let err_sel = engine
-        .render_tile(
-            "local://test.tif",
-            0,
-            0,
-            0,
-            &RenderOptions {
-                pixel_selection: Some("bogus_sel".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err_sel.code, WasmError::BAD_REQUEST);
+    #[cfg(feature = "mosaic")]
+    {
+        let err_sel = engine
+            .render_tile(
+                "local://test.tif",
+                0,
+                0,
+                0,
+                &RenderOptions {
+                    pixel_selection: Some("bogus_sel".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_sel.code, WasmError::BAD_REQUEST);
+    }
 
-    let err_zarr_cmap = engine
-        .render_zarr_tile(
-            "https://example.test/unused.zarr",
-            0,
-            0,
-            0,
-            &ZarrRenderOptions {
-                variable: "t2m".into(),
-                colormap_name: Some("bogus_cmap".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err_zarr_cmap.code, WasmError::BAD_REQUEST);
+    #[cfg(feature = "zarr")]
+    {
+        let err_zarr_cmap = engine
+            .render_zarr_tile(
+                "https://example.test/unused.zarr",
+                0,
+                0,
+                0,
+                &ZarrRenderOptions {
+                    variable: "t2m".into(),
+                    colormap_name: Some("bogus_cmap".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_zarr_cmap.code, WasmError::BAD_REQUEST);
 
-    let err_zarr_resample = engine
-        .render_zarr_tile(
-            "https://example.test/unused.zarr",
-            0,
-            0,
-            0,
-            &ZarrRenderOptions {
-                variable: "t2m".into(),
-                reproject: Some("bogus_resample".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err_zarr_resample.code, WasmError::BAD_REQUEST);
+        let err_zarr_resample = engine
+            .render_zarr_tile(
+                "https://example.test/unused.zarr",
+                0,
+                0,
+                0,
+                &ZarrRenderOptions {
+                    variable: "t2m".into(),
+                    reproject: Some("bogus_resample".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_zarr_resample.code, WasmError::BAD_REQUEST);
+    }
 
     // 4. Canonical alias options render a valid PNG, and clear_caches() evicts local + opened state.
     let png = engine
@@ -664,6 +689,7 @@ async fn validation_rejects_unknown_keys_and_enums_and_supports_aliases_and_clea
     assert!(engine.open_cog("local://test.tif").await.is_err());
 }
 
+#[cfg(feature = "zarr")]
 fn encode_vlen_utf8(items: &[&str]) -> Bytes {
     let mut out = Vec::new();
     out.extend_from_slice(&(items.len() as u32).to_le_bytes());
@@ -675,12 +701,14 @@ fn encode_vlen_utf8(items: &[&str]) -> Bytes {
     Bytes::from(out)
 }
 
+#[cfg(feature = "zarr")]
 fn zarr_v3_array_json(shape: &str, chunks: &str, dims: &str, body_fields: &str) -> String {
     format!(
         r#"{{"zarr_format":3,"node_type":"array","shape":{shape},"chunk_grid":{{"name":"regular","configuration":{{"chunk_shape":{chunks}}}}},"chunk_key_encoding":{{"name":"default","configuration":{{"separator":"/"}}}},"dimension_names":{dims},{body_fields}}}"#
     )
 }
 
+#[cfg(feature = "zarr")]
 fn zarr_v3_lat_lon_jsons() -> (String, String) {
     let f64_tail = r#""data_type":"float64","fill_value":"NaN","codecs":[{"name":"bytes","configuration":{"endian":"little"}}]"#;
     (
@@ -689,6 +717,7 @@ fn zarr_v3_lat_lon_jsons() -> (String, String) {
     )
 }
 
+#[cfg(feature = "zarr")]
 fn seed_zarr_v3_3d(
     store: &WasmByteStore,
     base: &str,
@@ -721,6 +750,7 @@ fn seed_zarr_v3_3d(
     }
 }
 
+#[cfg(feature = "zarr")]
 fn seed_zarr_v3_numeric_time(
     store: &WasmByteStore,
     base: &str,
@@ -739,6 +769,7 @@ fn seed_zarr_v3_numeric_time(
     );
 }
 
+#[cfg(feature = "zarr")]
 fn seed_zarr_v3_string_time(
     store: &WasmByteStore,
     base: &str,
@@ -757,6 +788,7 @@ fn seed_zarr_v3_string_time(
     );
 }
 
+#[cfg(feature = "zarr")]
 #[tokio::test]
 async fn zarr_v3_latest_resolves_most_recent_on_ascending_and_descending_numeric_and_string_axes() {
     let store = WasmByteStore::new();
@@ -915,6 +947,7 @@ async fn zarr_v3_latest_resolves_most_recent_on_ascending_and_descending_numeric
     assert_eq!(err_unsup.code, WasmError::BAD_REQUEST);
 }
 
+#[cfg(feature = "zarr")]
 #[tokio::test]
 async fn zarr_v3_latest_discovers_appended_slice_at_same_url_while_caching_immutable_and_within_ttl()
 {
@@ -1052,6 +1085,7 @@ async fn zarr_v3_latest_discovers_appended_slice_at_same_url_while_caching_immut
     assert_eq!(png_v2, png_t2_explicit);
 }
 
+#[cfg(feature = "zarr")]
 #[tokio::test]
 async fn zarr_v3_latest_rollover_reused_chunk_url_reloads_once_and_updates_pixels() {
     let store = WasmByteStore::new();
@@ -1258,7 +1292,7 @@ async fn wasm_object_replaced_mid_session_self_heals_1626_1820() {
 }
 
 #[tokio::test]
-async fn wasm_multi_cog_and_mosaic_self_heal_on_etag_rotation_1820() {
+async fn wasm_multi_cog_self_heal_on_etag_rotation_1820() {
     let store = WasmByteStore::new();
     let uri_a = "https://example.test/rot_a.tif";
     let uri_b = "https://example.test/rot_b.tif";
@@ -1291,6 +1325,14 @@ async fn wasm_multi_cog_and_mosaic_self_heal_on_etag_rotation_1820() {
         multi_rgba[center]
     );
 
+}
+
+#[cfg(feature = "mosaic")]
+#[tokio::test]
+async fn wasm_mosaic_self_heals_on_etag_rotation_1820() {
+    let store = WasmByteStore::new();
+    let engine = WasmEngine::new(store.clone());
+    let center = (128 * 256 + 128) * 4;
     // Separate mosaic test: open uri_c & uri_d (headers cached, blocks not yet cached),
     // rotate uri_c from ~20 to ~230, and verify MosaicReader (`highest`) self-heals.
     let uri_c = "https://example.test/rot_c.tif";
@@ -1370,6 +1412,7 @@ async fn wasm_multi_cog_and_mosaic_self_heal_on_etag_rotation_1820() {
     );
 }
 
+#[cfg(feature = "zarr")]
 #[tokio::test]
 async fn wasm_opens_and_renders_non_consolidated_zarr_v3_store_1830() {
     let store = WasmByteStore::new();

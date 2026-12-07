@@ -8,14 +8,17 @@ fn denies_unknown_option_keys() {
         "expected unknown field error, got: {err}"
     );
 
-    let zerr = serde_json::from_str::<ZarrRenderOptions>(
-        r#"{"variable":"t2m","unknown_flag":true}"#,
-    )
-    .unwrap_err();
-    assert!(
-        zerr.to_string().contains("unknown field"),
-        "expected unknown field error, got: {zerr}"
-    );
+    #[cfg(feature = "zarr")]
+    {
+        let zerr = serde_json::from_str::<ZarrRenderOptions>(
+            r#"{"variable":"t2m","unknown_flag":true}"#,
+        )
+        .unwrap_err();
+        assert!(
+            zerr.to_string().contains("unknown field"),
+            "expected unknown field error, got: {zerr}"
+        );
+    }
 }
 
 #[test]
@@ -34,19 +37,22 @@ fn supports_canonical_aliases_and_existing_keys() {
     assert_eq!(canonical.colormap_name.as_deref(), Some("inferno"));
     assert_eq!(canonical.reproject.as_deref(), Some("lanczos"));
 
-    let z_legacy: ZarrRenderOptions = serde_json::from_str(
-        r#"{"variable":"t2m","colormap_name":"rdbu_r","reproject":"bilinear"}"#,
-    )
-    .unwrap();
-    assert_eq!(z_legacy.colormap_name.as_deref(), Some("rdbu_r"));
-    assert_eq!(z_legacy.reproject.as_deref(), Some("bilinear"));
+    #[cfg(feature = "zarr")]
+    {
+        let z_legacy: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","colormap_name":"rdbu_r","reproject":"bilinear"}"#,
+        )
+        .unwrap();
+        assert_eq!(z_legacy.colormap_name.as_deref(), Some("rdbu_r"));
+        assert_eq!(z_legacy.reproject.as_deref(), Some("bilinear"));
 
-    let z_canonical: ZarrRenderOptions = serde_json::from_str(
-        r#"{"variable":"t2m","colormap":"coolwarm","resample":"nearest"}"#,
-    )
-    .unwrap();
-    assert_eq!(z_canonical.colormap_name.as_deref(), Some("coolwarm"));
-    assert_eq!(z_canonical.reproject.as_deref(), Some("nearest"));
+        let z_canonical: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","colormap":"coolwarm","resample":"nearest"}"#,
+        )
+        .unwrap();
+        assert_eq!(z_canonical.colormap_name.as_deref(), Some("coolwarm"));
+        assert_eq!(z_canonical.reproject.as_deref(), Some("nearest"));
+    }
 }
 
 #[test]
@@ -70,13 +76,16 @@ fn rejects_unknown_enum_strings_instead_of_silent_fallback() {
     );
     assert!(parse_colormap(Some("not_a_real_colormap"), ColormapName::Viridis).is_err());
 
-    assert_eq!(parse_pixel_selection(None).unwrap(), None);
-    assert_eq!(parse_pixel_selection(Some("   ")).unwrap(), None);
-    assert_eq!(
-        parse_pixel_selection(Some("medoid")).unwrap(),
-        Some(Selection::Medoid)
-    );
-    assert!(parse_pixel_selection(Some("bogus_selection")).is_err());
+    #[cfg(feature = "mosaic")]
+    {
+        assert_eq!(parse_pixel_selection(None).unwrap(), None);
+        assert_eq!(parse_pixel_selection(Some("   ")).unwrap(), None);
+        assert_eq!(
+            parse_pixel_selection(Some("medoid")).unwrap(),
+            Some(Selection::Medoid)
+        );
+        assert!(parse_pixel_selection(Some("bogus_selection")).is_err());
+    }
 
     let bad_curv = RenderOptions {
         algorithm: Some("curvature".into()),
@@ -135,6 +144,7 @@ fn wasm_option_parsers_match_canonical_fromstr() {
         );
     }
 
+    #[cfg(feature = "mosaic")]
     for raw in [
         "first",
         "HIGHEST",
@@ -173,6 +183,7 @@ fn empty_json_deserializes_to_defaults_and_invalid_types_fail() {
     assert!(opts.extra_urls.is_empty());
     assert!(opts.algorithm.is_none());
     assert!(opts.expression.is_none());
+    #[cfg(feature = "mosaic")]
     assert!(opts.pixel_selection.is_none());
     assert!(opts.colormap_name.is_none());
     assert!(opts.rescale.is_none());
@@ -181,17 +192,21 @@ fn empty_json_deserializes_to_defaults_and_invalid_types_fail() {
     assert!(opts.bidx.is_none());
     assert!(opts.tms.is_none());
 
-    let zopts: ZarrRenderOptions = serde_json::from_str("{}").unwrap();
-    assert!(zopts.variable.is_empty());
-    assert!(zopts.sel.is_empty());
-    assert!(zopts.colormap_name.is_none());
-    assert!(zopts.rescale.is_none());
-    assert!(zopts.reproject.is_none());
-    assert!(zopts.tms.is_none());
+    #[cfg(feature = "zarr")]
+    {
+        let zopts: ZarrRenderOptions = serde_json::from_str("{}").unwrap();
+        assert!(zopts.variable.is_empty());
+        assert!(zopts.sel.is_empty());
+        assert!(zopts.colormap_name.is_none());
+        assert!(zopts.rescale.is_none());
+        assert!(zopts.reproject.is_none());
+        assert!(zopts.tms.is_none());
+    }
 
     // Malformed field types fail deserialization
     assert!(serde_json::from_str::<RenderOptions>(r#"{"rescale":[0.0]}"#).is_err());
     assert!(serde_json::from_str::<RenderOptions>(r#"{"bidx":"one"}"#).is_err());
+    #[cfg(feature = "zarr")]
     assert!(serde_json::from_str::<ZarrRenderOptions>(r#"{"sel":"not_a_list"}"#).is_err());
 }
 
@@ -220,19 +235,22 @@ fn metadata_and_stats_serde_round_trip() {
     let stats_json = serde_json::to_string(&stats).unwrap();
     assert_eq!(serde_json::from_str::<WasmCacheStats>(&stats_json).unwrap(), stats);
 
-    let zarr = ZarrMetadata {
-        bounds: [-120.0, 30.0, -70.0, 50.0],
-        minzoom: 1,
-        maxzoom: 8,
-        width: 1024,
-        height: 512,
-        variable: "temperature_2m".into(),
-        dtype: "float32".into(),
-        time_steps: 24,
-        selected_time_idx: 23,
-    };
-    let zarr_json = serde_json::to_string(&zarr).unwrap();
-    assert_eq!(serde_json::from_str::<ZarrMetadata>(&zarr_json).unwrap(), zarr);
+    #[cfg(feature = "zarr")]
+    {
+        let zarr = ZarrMetadata {
+            bounds: [-120.0, 30.0, -70.0, 50.0],
+            minzoom: 1,
+            maxzoom: 8,
+            width: 1024,
+            height: 512,
+            variable: "temperature_2m".into(),
+            dtype: "float32".into(),
+            time_steps: 24,
+            selected_time_idx: 23,
+        };
+        let zarr_json = serde_json::to_string(&zarr).unwrap();
+        assert_eq!(serde_json::from_str::<ZarrMetadata>(&zarr_json).unwrap(), zarr);
+    }
 }
 
 #[test]
@@ -382,6 +400,7 @@ fn resolve_render_style_and_build_render_plan_handle_valid_blank_and_invalid_opt
     assert!(build_render_plan(&bad_resample, 1, 1).is_err());
 }
 
+#[cfg(feature = "zarr")]
 #[test]
 fn split_zarr_sel_shorthands_separates_latest_first_and_explicit_entries() {
     assert_eq!(split_zarr_sel_shorthands(&[]), ParsedWasmZarrSel::default());
@@ -667,24 +686,27 @@ fn custom_colormap_accepts_string_object_array_and_normalizes_blank_or_null() {
         Some(r#"[[[0,10],[255,0,0,255]]]"#)
     );
 
-    // ZarrRenderOptions supports all three forms as well
-    let z_obj: ZarrRenderOptions = serde_json::from_str(
-        r#"{"variable":"t2m","custom_colormap":{"10":[0,128,255,255]}}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        z_obj.custom_colormap.as_deref(),
-        Some(r#"{"10":[0,128,255,255]}"#)
-    );
+    #[cfg(feature = "zarr")]
+    {
+        // ZarrRenderOptions supports all three forms as well
+        let z_obj: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","custom_colormap":{"10":[0,128,255,255]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            z_obj.custom_colormap.as_deref(),
+            Some(r#"{"10":[0,128,255,255]}"#)
+        );
 
-    let z_arr: ZarrRenderOptions = serde_json::from_str(
-        r#"{"variable":"t2m","custom_colormap":[[[0,10],[0,128,255,255]]]}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        z_arr.custom_colormap.as_deref(),
-        Some(r#"[[[0,10],[0,128,255,255]]]"#)
-    );
+        let z_arr: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","custom_colormap":[[[0,10],[0,128,255,255]]]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            z_arr.custom_colormap.as_deref(),
+            Some(r#"[[[0,10],[0,128,255,255]]]"#)
+        );
+    }
 
     // Blank strings, null, omitted, and empty JSON objects/arrays (raw or stringified) all normalize to None
     for empty_json in [
@@ -701,8 +723,11 @@ fn custom_colormap_accepts_string_object_array_and_normalizes_blank_or_null() {
     ] {
         let opts: RenderOptions = serde_json::from_str(empty_json).unwrap();
         assert_eq!(opts.custom_colormap, None, "expected None for {empty_json}");
-        let zopts: ZarrRenderOptions = serde_json::from_str(empty_json).unwrap();
-        assert_eq!(zopts.custom_colormap, None, "expected None for Zarr {empty_json}");
+        #[cfg(feature = "zarr")]
+        {
+            let zopts: ZarrRenderOptions = serde_json::from_str(empty_json).unwrap();
+            assert_eq!(zopts.custom_colormap, None, "expected None for Zarr {empty_json}");
+        }
     }
 
     // Non-string/object/array JSON types fail cleanly
@@ -714,6 +739,7 @@ fn custom_colormap_accepts_string_object_array_and_normalizes_blank_or_null() {
             serde_json::from_str::<RenderOptions>(bad_json).is_err(),
             "expected error for {bad_json}"
         );
+        #[cfg(feature = "zarr")]
         assert!(
             serde_json::from_str::<ZarrRenderOptions>(bad_json).is_err(),
             "expected error for Zarr {bad_json}"
@@ -728,9 +754,12 @@ fn nodata_accepts_numbers_special_float_strings_and_null_and_rejects_invalid() {
     assert_eq!(zero.nodata, Some(0.0));
     let neg: RenderOptions = serde_json::from_str(r#"{"nodata":-9999.5}"#).unwrap();
     assert_eq!(neg.nodata, Some(-9999.5));
-    let z_num: ZarrRenderOptions =
-        serde_json::from_str(r#"{"variable":"t2m","nodata":-32768}"#).unwrap();
-    assert_eq!(z_num.nodata, Some(-32768.0));
+    #[cfg(feature = "zarr")]
+    {
+        let z_num: ZarrRenderOptions =
+            serde_json::from_str(r#"{"variable":"t2m","nodata":-32768}"#).unwrap();
+        assert_eq!(z_num.nodata, Some(-32768.0));
+    }
 
     // Null and omitted
     assert_eq!(
@@ -739,6 +768,7 @@ fn nodata_accepts_numbers_special_float_strings_and_null_and_rejects_invalid() {
             .nodata,
         None
     );
+    #[cfg(feature = "zarr")]
     assert_eq!(
         serde_json::from_str::<ZarrRenderOptions>(r#"{"variable":"t2m","nodata":null}"#)
             .unwrap()
@@ -757,11 +787,14 @@ fn nodata_accepts_numbers_special_float_strings_and_null_and_rejects_invalid() {
         let plan = build_render_plan(&opts, 1, 1).unwrap();
         assert!(plan.nodata_override.is_some_and(f64::is_nan));
 
-        let zopts: ZarrRenderOptions = serde_json::from_str(&json).unwrap();
-        assert!(
-            zopts.nodata.is_some_and(f64::is_nan),
-            "expected NaN for Zarr {json}"
-        );
+        #[cfg(feature = "zarr")]
+        {
+            let zopts: ZarrRenderOptions = serde_json::from_str(&json).unwrap();
+            assert!(
+                zopts.nodata.is_some_and(f64::is_nan),
+                "expected NaN for Zarr {json}"
+            );
+        }
     }
 
     // Case-insensitive +inf
@@ -769,12 +802,15 @@ fn nodata_accepts_numbers_special_float_strings_and_null_and_rejects_invalid() {
         let json = format!(r#"{{"nodata":"{s}"}}"#);
         let opts: RenderOptions = serde_json::from_str(&json).unwrap();
         assert_eq!(opts.nodata, Some(f64::INFINITY), "expected +inf for {json}");
-        let zopts: ZarrRenderOptions = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            zopts.nodata,
-            Some(f64::INFINITY),
-            "expected +inf for Zarr {json}"
-        );
+        #[cfg(feature = "zarr")]
+        {
+            let zopts: ZarrRenderOptions = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                zopts.nodata,
+                Some(f64::INFINITY),
+                "expected +inf for Zarr {json}"
+            );
+        }
     }
 
     // Case-insensitive -inf
@@ -786,12 +822,15 @@ fn nodata_accepts_numbers_special_float_strings_and_null_and_rejects_invalid() {
             Some(f64::NEG_INFINITY),
             "expected -inf for {json}"
         );
-        let zopts: ZarrRenderOptions = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            zopts.nodata,
-            Some(f64::NEG_INFINITY),
-            "expected -inf for Zarr {json}"
-        );
+        #[cfg(feature = "zarr")]
+        {
+            let zopts: ZarrRenderOptions = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                zopts.nodata,
+                Some(f64::NEG_INFINITY),
+                "expected -inf for Zarr {json}"
+            );
+        }
     }
 
     // Finite numeric strings (matching server parse_nodata_value)
@@ -799,12 +838,15 @@ fn nodata_accepts_numbers_special_float_strings_and_null_and_rejects_invalid() {
         let json = format!(r#"{{"nodata":"{s}"}}"#);
         let opts: RenderOptions = serde_json::from_str(&json).unwrap();
         assert_eq!(opts.nodata, Some(expected), "expected {expected} for {json}");
-        let zopts: ZarrRenderOptions = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            zopts.nodata,
-            Some(expected),
-            "expected {expected} for Zarr {json}"
-        );
+        #[cfg(feature = "zarr")]
+        {
+            let zopts: ZarrRenderOptions = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                zopts.nodata,
+                Some(expected),
+                "expected {expected} for Zarr {json}"
+            );
+        }
     }
 
     // Invalid strings and non-number/non-string types fail cleanly
@@ -824,6 +866,7 @@ fn nodata_accepts_numbers_special_float_strings_and_null_and_rejects_invalid() {
             serde_json::from_str::<RenderOptions>(bad_json).is_err(),
             "expected error for {bad_json}"
         );
+        #[cfg(feature = "zarr")]
         assert!(
             serde_json::from_str::<ZarrRenderOptions>(bad_json).is_err(),
             "expected error for Zarr {bad_json}"

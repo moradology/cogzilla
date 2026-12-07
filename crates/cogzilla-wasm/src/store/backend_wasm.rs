@@ -46,6 +46,7 @@ impl InFlight {
         self.sizes.retain(|k, _| k != uri);
     }
 
+    #[cfg(feature = "zarr")]
     fn detach_prefix(&mut self, normalized_prefix: &str) {
         self.ranges
             .retain(|k, _| !uri_matches_prefix(&k.0, normalized_prefix));
@@ -76,6 +77,7 @@ impl Backend {
         }
     }
 
+    #[cfg(feature = "zarr")]
     pub(super) fn on_mark_prefix_reload(&self, base_url: &str) {
         if let Some(prefix) = normalize_reload_prefix(base_url) {
             self.in_flight.borrow_mut().detach_prefix(&prefix);
@@ -162,7 +164,7 @@ impl WasmByteStore {
     async fn run_reload<T, Fut>(
         &self,
         uri: &str,
-        reval_key: &str,
+        _reval_key: &str,
         trigger: ReloadTrigger,
         fetch: impl FnOnce(FetchByteStore) -> Fut,
         bytes_and_reval: impl FnOnce(&T) -> (u64, bool),
@@ -172,6 +174,7 @@ impl WasmByteStore {
     {
         let reload_inner = match trigger {
             ReloadTrigger::Always => self.backend.inner.clone(),
+            #[cfg(feature = "zarr")]
             ReloadTrigger::PrefixOnce(_) => self.backend.inner.with_cache_reload(),
         };
         if self.reload_policy != ReloadPolicy::ReloadEvictedCog {
@@ -179,12 +182,13 @@ impl WasmByteStore {
         }
         self.telemetry.write(|t| t.cache_misses += 1);
         let val = fetch(reload_inner).await?;
-        let (n, should_reval) = bytes_and_reval(&val);
+        let (n, _should_reval) = bytes_and_reval(&val);
         if n > 0 {
             self.telemetry.write(|t| t.remote_bytes_fetched += n);
         }
-        if should_reval && let ReloadTrigger::PrefixOnce(ref ticket) = trigger {
-            self.mark_revalidated(reval_key, ticket);
+        #[cfg(feature = "zarr")]
+        if _should_reval && let ReloadTrigger::PrefixOnce(ref ticket) = trigger {
+            self.mark_revalidated(_reval_key, ticket);
         }
         Ok(val)
     }
@@ -353,7 +357,10 @@ impl ByteStore for WasmByteStore {
                     total_size: Some(total),
                 });
             }
+            #[cfg(feature = "zarr")]
             let reval_key = format!("{uri_owned}\0r:{offset}:{len}");
+            #[cfg(not(feature = "zarr"))]
+            let reval_key = "";
             if let Some(trigger) = store.reload_trigger(&uri_owned, &reval_key) {
                 return store
                     .run_reload(
@@ -560,7 +567,10 @@ impl ByteStore for WasmByteStore {
                     total_size: Some(total),
                 }));
             }
+            #[cfg(feature = "zarr")]
             let reval_key = format!("{uri_owned}\0s:{suffix_len}");
+            #[cfg(not(feature = "zarr"))]
+            let reval_key = "";
             if let Some(trigger) = store.reload_trigger(&uri_owned, &reval_key) {
                 return store
                     .run_reload(
@@ -613,7 +623,10 @@ impl ByteStore for WasmByteStore {
             if let Some(blob) = store.lookup_local_blob(&uri_owned) {
                 return Ok(Some(blob.size().max(0.0) as u64));
             }
+            #[cfg(feature = "zarr")]
             let reval_key = format!("{uri_owned}\0size");
+            #[cfg(not(feature = "zarr"))]
+            let reval_key = "";
             if let Some(trigger) = store.reload_trigger(&uri_owned, &reval_key) {
                 return store
                     .run_reload(

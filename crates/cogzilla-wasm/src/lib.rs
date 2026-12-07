@@ -10,6 +10,7 @@
 
 pub mod coalescer;
 pub mod engine;
+#[cfg(feature = "export-cog")]
 pub mod export;
 pub mod options;
 pub mod range_cache;
@@ -17,19 +18,24 @@ pub mod store;
 
 pub use coalescer::CoalescerConfig;
 pub use engine::{
-    DEFAULT_WASM_BLOCK_CACHE_BYTES, DEFAULT_ZARR_LATEST_TTL, WasmEngine, WasmError,
-    normalize_block_cache_bytes,
+    DEFAULT_WASM_BLOCK_CACHE_BYTES, WasmEngine, WasmError, normalize_block_cache_bytes,
 };
+#[cfg(feature = "zarr")]
+pub use engine::DEFAULT_ZARR_LATEST_TTL;
+#[cfg(feature = "export-cog")]
 pub use export::{
     CogExportRequest, CogWriteOptions, DEFAULT_MAX_EXPORT_PIXELS, EncodeCogSpec,
     HARD_MAX_EXPORT_PIXELS, encode_cog_buffer,
 };
 pub use range_cache::{CompressedRangeCache, DEFAULT_COMPRESSED_RANGE_CACHE_BYTES};
 pub use options::{
-    CogMetadata, ParsedWasmZarrSel, RenderOptions, WasmCacheStats, ZarrMetadata, ZarrRenderOptions,
-    build_dem_params, build_render_plan, parse_colormap, parse_pixel_selection, parse_resample,
-    resolve_render_style, resolve_tile_geobox, split_zarr_sel_shorthands,
+    CogMetadata, RenderOptions, WasmCacheStats, build_dem_params, build_render_plan,
+    parse_colormap, parse_resample, resolve_render_style, resolve_tile_geobox,
 };
+#[cfg(feature = "zarr")]
+pub use options::{ParsedWasmZarrSel, ZarrMetadata, ZarrRenderOptions, split_zarr_sel_shorthands};
+#[cfg(feature = "mosaic")]
+pub use options::parse_pixel_selection;
 pub use store::{StoreTelemetrySnapshot, WasmByteStore};
 
 /// Single-threaded cancelable render registry shared by `browser_bindings` and native unit tests (#1664).
@@ -200,10 +206,11 @@ mod browser_bindings {
     use wasm_bindgen_futures::future_to_promise;
 
     use crate::cancel_registry::ActiveRenderRegistry;
-    use crate::{
-        CogExportRequest, EncodeCogSpec, RenderOptions, WasmEngine, WasmError, ZarrRenderOptions,
-        encode_cog_buffer,
-    };
+    use crate::{RenderOptions, WasmEngine, WasmError};
+    #[cfg(feature = "export-cog")]
+    use crate::{CogExportRequest, EncodeCogSpec, encode_cog_buffer};
+    #[cfg(feature = "zarr")]
+    use crate::ZarrRenderOptions;
 
     thread_local! {
         static ENGINE: RefCell<Rc<WasmEngine>> = RefCell::new(Rc::new(WasmEngine::default()));
@@ -299,15 +306,17 @@ mod browser_bindings {
             let cfg = cell.borrow().ctx.store.coalescer_config();
             let rc_bytes = cell.borrow().ctx.store.compressed_range_cache_bytes();
             let budget = cell.borrow().block_cache_bytes();
+            #[cfg(feature = "zarr")]
             let latest_ttl = cell.borrow().zarr_latest_ttl();
             cell.borrow().clear_caches();
             let store = crate::WasmByteStore::new();
             store.set_cog_latest_ttl(cell.borrow().ctx.store.cog_latest_ttl());
             store.set_coalescer_config(cfg);
             store.set_compressed_range_cache_bytes(rc_bytes);
-            *cell.borrow_mut() = Rc::new(
-                WasmEngine::with_block_cache_bytes(store, budget).with_zarr_latest_ttl(latest_ttl),
-            );
+            let engine = WasmEngine::with_block_cache_bytes(store, budget);
+            #[cfg(feature = "zarr")]
+            let engine = engine.with_zarr_latest_ttl(latest_ttl);
+            *cell.borrow_mut() = Rc::new(engine);
         });
     }
 
@@ -445,6 +454,7 @@ mod browser_bindings {
     );
 
     /// Open a Zarr v2/v3 dataset and return its bounds, zoom range, dimensions, and time info.
+    #[cfg(feature = "zarr")]
     #[wasm_bindgen]
     pub async fn open_zarr(
         url: String,
@@ -459,6 +469,7 @@ mod browser_bindings {
         serialize_to_js(&meta)
     }
 
+    #[cfg(feature = "zarr")]
     wasm_tile_json_export!(
         /// Render a 256×256 PNG tile from a Zarr v2/v3 variable directly in the browser.
         render_zarr_tile, ZarrRenderOptions, render_zarr_tile
@@ -571,6 +582,7 @@ mod browser_bindings {
 
     /// Pre-parse and validate `ZarrRenderOptions` JSON once per layer, returning an integer handle
     /// for use with [`render_zarr_tile_with_handle`].
+    #[cfg(feature = "zarr")]
     #[wasm_bindgen]
     pub fn compile_zarr_options(options_json: String) -> Result<u32, JsValue> {
         let opts: ZarrRenderOptions = parse_json_or_default(&options_json, "options_json")?;
@@ -578,21 +590,25 @@ mod browser_bindings {
     }
 
     /// Release a handle previously created by [`compile_zarr_options`].
+    #[cfg(feature = "zarr")]
     #[wasm_bindgen]
     pub fn drop_zarr_options(handle: u32) {
         engine().drop_zarr_options(handle);
     }
 
+    #[cfg(feature = "zarr")]
     wasm_tile_handle_exports!(
         /// Render a 256×256 PNG Zarr tile using a pre-compiled handle from [`compile_zarr_options`].
         render_zarr_tile_with_handle, render_zarr_tile_with_handle_cancelable, render_zarr_tile_with_handle
     );
 
+    #[cfg(feature = "zarr")]
     wasm_tile_json_export!(
         /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) for zero-PNG Canvas2D / WebGL upload.
         render_zarr_tile_rgba, ZarrRenderOptions, render_zarr_tile_rgba
     );
 
+    #[cfg(feature = "zarr")]
     wasm_tile_handle_exports!(
         /// Render a 256×256 uncompressed RGBA8 Zarr tile (`262,144` bytes) using a pre-compiled handle
         /// from [`compile_zarr_options`].
@@ -610,6 +626,7 @@ mod browser_bindings {
 
     /// Configure the freshness TTL (in milliseconds) for cached dynamic Zarr selectors
     /// such as `init_time=latest` (defaults to 60,000 ms; `0` revalidates on every call).
+    #[cfg(feature = "zarr")]
     #[wasm_bindgen]
     pub fn set_zarr_latest_ttl_ms(ms: u32) {
         engine().set_zarr_latest_ttl(std::time::Duration::from_millis(u64::from(ms)));
@@ -636,6 +653,7 @@ mod browser_bindings {
     /// Export a selected area of a local or remote COG (plain crop preserving native dtype,
     /// derived expression/DEM/SAR product, or multi-scene mosaic) as a Cloud Optimized GeoTIFF
     /// (`#1872`).
+    #[cfg(feature = "export-cog")]
     #[wasm_bindgen]
     pub async fn export_cog(
         url: String,
@@ -660,6 +678,7 @@ mod browser_bindings {
     ///
     /// Canceling via `cancel_render(request_id)` aborts in-flight HTTP range fetches and rejects
     /// with `AbortError` (`code = "ABORTED"`), leaving no partial download.
+    #[cfg(feature = "export-cog")]
     #[wasm_bindgen(unchecked_return_type = "Promise<Uint8Array>")]
     pub fn export_cog_cancelable(
         request_id: u32,
@@ -697,6 +716,7 @@ mod browser_bindings {
     /// Encode an already-computed in-browser raster buffer (CHW little-endian bytes from a
     /// `TypedArray`, optional 1-byte-per-pixel validity mask) into a lossless, tiled Cloud
     /// Optimized GeoTIFF with internal overviews (`#1872`).
+    #[cfg(feature = "export-cog")]
     #[wasm_bindgen]
     pub fn encode_cog(
         data: &[u8],
@@ -728,17 +748,23 @@ mod browser_bindings {
 #[cfg(target_arch = "wasm32")]
 pub use browser_bindings::{
     WasmCacheStatsJs, block_cache_bytes, cache_stats, cancel_render, clear_caches,
-    colorize_f32_tile_png, colorize_f32_tile_rgba, compile_render_options, compile_zarr_options,
-    drop_render_options, drop_zarr_options, encode_cog, export_cog, export_cog_cancelable,
-    open_cog, open_zarr, register_local_cog, register_local_file, render_tile,
+    colorize_f32_tile_png, colorize_f32_tile_rgba, compile_render_options,
+    drop_render_options, open_cog, register_local_cog, register_local_file, render_tile,
     render_tile_f32_with_handle_cancelable, render_tile_rgba, render_tile_rgba_with_handle,
     render_tile_rgba_with_handle_cancelable, render_tile_with_handle,
-    render_tile_with_handle_cancelable, render_zarr_tile, render_zarr_tile_rgba,
-    render_zarr_tile_rgba_with_handle, render_zarr_tile_rgba_with_handle_cancelable,
-    render_zarr_tile_with_handle, render_zarr_tile_with_handle_cancelable, set_block_cache_bytes,
+    render_tile_with_handle_cancelable, set_block_cache_bytes,
     set_cog_latest_ttl_ms, set_compressed_range_cache_bytes, set_range_coalescer_config,
-    set_range_coalescer_streaming, set_zarr_latest_ttl_ms,
+    set_range_coalescer_streaming,
 };
+#[cfg(all(target_arch = "wasm32", feature = "zarr"))]
+pub use browser_bindings::{
+    compile_zarr_options, drop_zarr_options, open_zarr, render_zarr_tile,
+    render_zarr_tile_rgba, render_zarr_tile_rgba_with_handle,
+    render_zarr_tile_rgba_with_handle_cancelable, render_zarr_tile_with_handle,
+    render_zarr_tile_with_handle_cancelable, set_zarr_latest_ttl_ms,
+};
+#[cfg(all(target_arch = "wasm32", feature = "export-cog"))]
+pub use browser_bindings::{encode_cog, export_cog, export_cog_cancelable};
 
 #[cfg(test)]
 mod cancel_registry_tests;
