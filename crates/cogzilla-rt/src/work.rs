@@ -16,6 +16,8 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::time::Instant;
 
 /// Request owner. The shared flag is allocated only when work asks for a probe.
 #[derive(Debug, Default)]
@@ -114,6 +116,15 @@ pub struct WorkingMemorySnapshot {
     pub rejected_busy: u64,
     /// Cumulative number of [`WorkError::TooLarge`] rejections.
     pub rejected_too_large: u64,
+    /// Completed busy bursts: windows from a first [`WorkError::Busy`] rejection until released
+    /// headroom fits the rejected request.
+    pub busy_bursts: u64,
+    /// Cumulative duration of completed busy bursts in nanoseconds.
+    pub busy_burst_total_ns: u64,
+    /// Longest completed busy burst in nanoseconds.
+    pub busy_burst_max_ns: u64,
+    /// Whether a busy burst is open right now (rejected and headroom not yet restored).
+    pub busy_active: bool,
 }
 
 /// Reservation call-site label for per-site working-memory denial telemetry.
@@ -213,6 +224,12 @@ impl std::fmt::Debug for Reclaimers {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BusyBurst {
+    since_ns: u64,
+    needed_bytes: u64,
+}
+
 /// Shared, lock-free transient working-memory budget.
 ///
 /// Construct one budget per host process / engine pool and share the same `Arc<WorkingMemoryBudget>`
@@ -225,6 +242,15 @@ pub struct WorkingMemoryBudget {
     peak_bytes: AtomicU64,
     rejected_busy: AtomicU64,
     rejected_too_large: AtomicU64,
+    /// Origin for `BusyBurst::since_ns`; only read on cold burst open/close.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    epoch: Instant,
+    /// Fast-path flag checked on `release`; true while `busy_burst` is `Some(_)`.
+    busy_active: AtomicBool,
+    busy_burst: std::sync::Mutex<Option<BusyBurst>>,
+    busy_bursts: AtomicU64,
+    busy_burst_total_ns: AtomicU64,
+    busy_burst_max_ns: AtomicU64,
     site_denials: [SiteDenials; 10],
     reclaimers: Reclaimers,
 }
@@ -238,6 +264,13 @@ impl WorkingMemoryBudget {
             peak_bytes: AtomicU64::new(0),
             rejected_busy: AtomicU64::new(0),
             rejected_too_large: AtomicU64::new(0),
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            epoch: Instant::now(),
+            busy_active: AtomicBool::new(false),
+            busy_burst: std::sync::Mutex::new(None),
+            busy_bursts: AtomicU64::new(0),
+            busy_burst_total_ns: AtomicU64::new(0),
+            busy_burst_max_ns: AtomicU64::new(0),
             site_denials: std::array::from_fn(|_| SiteDenials::new()),
             reclaimers: Reclaimers::new(),
         }
@@ -313,6 +346,10 @@ impl WorkingMemoryBudget {
             peak_bytes,
             rejected_busy: self.rejected_busy.load(Ordering::Relaxed),
             rejected_too_large: self.rejected_too_large.load(Ordering::Relaxed),
+            busy_bursts: self.busy_bursts.load(Ordering::Relaxed),
+            busy_burst_total_ns: self.busy_burst_total_ns.load(Ordering::Relaxed),
+            busy_burst_max_ns: self.busy_burst_max_ns.load(Ordering::Relaxed),
+            busy_active: self.busy_active.load(Ordering::Relaxed),
         }
     }
 
@@ -400,17 +437,72 @@ impl WorkingMemoryBudget {
         }
         self.run_reclaimers();
         // Retry even if another caller drained the reclaimers first.
-        self.reserve_once(delta).map_err(|live| {
-            self.rejected_busy.fetch_add(1, Ordering::Relaxed);
-            self.site_denials[site.index()]
-                .busy
-                .fetch_add(1, Ordering::Relaxed);
-            WorkError::Busy {
-                needed: total_needed,
-                available: self.limit_bytes.saturating_sub(live),
-                limit: self.limit_bytes,
+        match self.reserve_once(delta) {
+            Ok(()) => Ok(()),
+            Err(live) => {
+                self.rejected_busy.fetch_add(1, Ordering::Relaxed);
+                self.site_denials[site.index()]
+                    .busy
+                    .fetch_add(1, Ordering::Relaxed);
+                self.open_busy_burst(delta);
+                Err(WorkError::Busy {
+                    needed: total_needed,
+                    available: self.limit_bytes.saturating_sub(live),
+                    limit: self.limit_bytes,
+                })
             }
-        })
+        }
+    }
+
+    #[inline]
+    fn elapsed_ns(&self) -> u64 {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            self.epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            0
+        }
+    }
+
+    #[cold]
+    fn open_busy_burst(&self, delta: u64) {
+        let mut guard = self.busy_burst.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return;
+        }
+        *guard = Some(BusyBurst {
+            since_ns: self.elapsed_ns(),
+            needed_bytes: delta,
+        });
+        self.busy_active.store(true, Ordering::SeqCst);
+        // Re-check after publishing `busy_active` (SeqCst pair with `release`) so a
+        // concurrent release cannot leave `busy_active` stuck true while idle.
+        if delta <= self.limit_bytes.saturating_sub(self.live_bytes.load(Ordering::SeqCst)) {
+            self.close_burst_locked(&mut guard);
+        }
+    }
+
+    #[cold]
+    fn maybe_close_busy_burst(&self) {
+        let mut guard = self.busy_burst.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(burst) = *guard else {
+            return;
+        };
+        if burst.needed_bytes <= self.limit_bytes.saturating_sub(self.live_bytes.load(Ordering::Acquire)) {
+            self.close_burst_locked(&mut guard);
+        }
+    }
+
+    fn close_burst_locked(&self, guard: &mut Option<BusyBurst>) {
+        if let Some(burst) = guard.take() {
+            self.busy_active.store(false, Ordering::Release);
+            let dur = self.elapsed_ns().saturating_sub(burst.since_ns);
+            self.busy_bursts.fetch_add(1, Ordering::Relaxed);
+            self.busy_burst_total_ns.fetch_add(dur, Ordering::Relaxed);
+            self.busy_burst_max_ns.fetch_max(dur, Ordering::Relaxed);
+        }
     }
 
     fn reserve_once(&self, delta: u64) -> Result<(), u64> {
@@ -440,11 +532,14 @@ impl WorkingMemoryBudget {
         if bytes == 0 {
             return;
         }
-        let prev = self.live_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        let prev = self.live_bytes.fetch_sub(bytes, Ordering::SeqCst);
         debug_assert!(
             prev >= bytes,
             "WorkingMemoryBudget underflow: prev={prev}, release={bytes}"
         );
+        if self.busy_active.load(Ordering::SeqCst) {
+            self.maybe_close_busy_burst();
+        }
     }
 }
 
