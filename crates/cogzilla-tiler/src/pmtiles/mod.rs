@@ -136,6 +136,15 @@ impl Default for PmTilesState {
 
 impl PmTilesState {
     pub fn new() -> Self {
+        Self::with_total_budget(MAX_LEAF_DIR_CACHE_BYTES + MAX_DECODED_TILE_CACHE_BYTES)
+    }
+
+    /// Construct from one total byte budget, split 1/5 leaf directories and 4/5 decoded tiles.
+    /// 80 MiB gives 16 + 64 MiB; `0` disables both caches.
+    #[cfg_attr(not(all(feature = "native-io", not(target_arch = "wasm32"))), allow(unused_variables))]
+    pub fn with_total_budget(total_bytes: u64) -> Self {
+        let leaf_dir_bytes = total_bytes / 5;
+        let decoded_tile_bytes = total_bytes - leaf_dir_bytes;
         Self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             archive_cache: PmTilesArchiveCache::new(),
@@ -143,9 +152,9 @@ impl PmTilesState {
                 cogzilla_rt::WorkingMemoryBudget::unlimited(),
             )),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            leaf_dir_cache: PmTilesLeafDirCache::new(MAX_LEAF_DIR_CACHE_BYTES),
+            leaf_dir_cache: PmTilesLeafDirCache::new(leaf_dir_bytes),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            decoded_tile_cache: PmTilesDecodedTileCache::new(MAX_DECODED_TILE_CACHE_BYTES),
+            decoded_tile_cache: PmTilesDecodedTileCache::new(decoded_tile_bytes),
             metrics: PmTilesMetrics::new(),
         }
     }

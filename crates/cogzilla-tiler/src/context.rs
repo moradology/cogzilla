@@ -743,6 +743,27 @@ impl<S: CogBlockStore> TilerContext<S> {
         ctx
     }
 
+    /// Replace the Zarr and PMTiles byte caches with ones sized to the given total budgets
+    /// (`0` disables that cache). Call before sharing the context; keeps the working-memory budget.
+    #[allow(unused_variables, unused_mut)]
+    pub fn with_zarr_pmtiles_cache_bytes(mut self, zarr_bytes: u64, pmtiles_bytes: u64) -> Self {
+        #[cfg(feature = "zarr")]
+        {
+            #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+            let caches = crate::zarr::ZarrCaches::with_total_budget(zarr_bytes)
+                .with_working_mem(Arc::clone(&self.working_mem));
+            self.zarr_caches = Arc::new(caches);
+        }
+        #[cfg(feature = "pmtiles")]
+        {
+            let state = crate::pmtiles::PmTilesState::with_total_budget(pmtiles_bytes);
+            *state.working_mem.write().unwrap_or_else(|e| e.into_inner()) =
+                Arc::clone(&self.working_mem);
+            self.pmtiles = Arc::new(state);
+        }
+        self
+    }
+
     /// Attach a shared transient [`cogzilla_rt::WorkingMemoryBudget`] to this context (#1746).
     pub fn with_working_mem(
         mut self,

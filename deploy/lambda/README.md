@@ -88,6 +88,8 @@ When `enable_cloudfront = true`, the distribution attaches:
 | `COGZILLA_CACHE_MB` | `256` | In-memory decoded block cache (tier 1, RAM). Persists across warm invocations. |
 | `COGZILLA_DISK_CACHE_MB` | `0` | Optional compressed-block cache in `/tmp` (tier 2). Set to `256` for warm-start reuse. |
 | `COGZILLA_TILE_CACHE_MB` | `0` | Optional encoded-tile LRU micro-cache in RAM (`0` = singleflight dedup only). |
+| `COGZILLA_ZARR_CACHE_MB` | `144` | Total Zarr byte-cache budget in MiB (`0` disables; set to `0` on COG-only Lambdas to reclaim headroom). |
+| `COGZILLA_PMTILES_CACHE_MB` | `80` | Total PMTiles byte-cache budget in MiB (`0` disables; set to `0` on COG-only Lambdas to reclaim headroom). |
 | `COGZILLA_ALLOWED_URL_PREFIXES` | *(open)* | Comma-separated URL prefixes (`s3://bucket/,https://...`). **Set this on public endpoints.** |
 | `COGZILLA_CACHE_CONTROL_MAX_AGE` | `3600` | `Cache-Control: public, max-age=<N>` header for CloudFront/CDN caching. |
 | `COGZILLA_MOSAIC` | | Optional `name=/path/to/catalog.json` pre-loaded at cold start. |

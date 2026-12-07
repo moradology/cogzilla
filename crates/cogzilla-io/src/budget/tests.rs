@@ -1803,3 +1803,24 @@ fn exhausted_all_shard_sample_checks_authoritative_candidates() {
     assert_eq!(budget.current_bytes(), 0);
     assert!(!target.0.load(Ordering::Relaxed));
 }
+
+#[tokio::test]
+async fn zero_budget_bypasses_singleflight_and_does_not_retain() {
+    let cache: SingleflightLruCache<u32> = SingleflightLruCache::new(0);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let fetch = |val| {
+        let b = Arc::clone(&barrier);
+        cache.get_or_try_fetch("k", |_, _| 16, move || async move {
+            b.wait().await;
+            Ok::<_, ()>(val)
+        })
+    };
+    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(fetch(1), fetch(2))
+    })
+    .await
+    .expect("zero-budget callers must not serialize on the per-key flight lock");
+    assert_eq!((a, b), (Ok(1), Ok(2)));
+    assert_eq!(cache.get("k"), None);
+    assert_eq!(cache.current_bytes(), 0);
+}
