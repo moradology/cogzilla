@@ -325,6 +325,7 @@ jobs:
           cargo test -p cogzilla-codec --no-default-features --locked
           cargo test -p cogzilla-kernel --no-default-features --locked
           cargo test -p cogzilla-tiler --no-default-features --locked
+          cargo check -p cogzilla-tiler --no-default-features --features pmtiles --locked
           cargo check -p cogzilla-tiler --no-default-features --features native-io --locked
           if cargo tree -p cogzilla-tiler --no-default-features --features native-io --locked | grep -E "cogzilla-(zarr|pmtiles|catalog|parquet)"; then
             echo "ERROR: COG-only cogzilla-tiler unexpectedly pulled in format crates" >&2
@@ -479,6 +480,7 @@ jobs:
           cargo check -p cogzilla-zonal --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-catalog --no-default-features --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-tiler --no-default-features --target wasm32-unknown-unknown --locked
+          cargo check -p cogzilla-tiler --no-default-features --features pmtiles --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked
       - name: Check portable scalar wasm32 build (no simd128)
         run: |

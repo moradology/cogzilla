@@ -23,6 +23,7 @@ pub const MAX_DECODED_TILE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 pub mod cache;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod dispatch;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod general;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod io;
@@ -35,6 +36,7 @@ pub use self::cache::{
     PmTilesDecodedTileCache, PmTilesFreshness, PmTilesLeafDirCache,
     is_cached_archive_fresh,
 };
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use self::general::{
     PmTilesGeneralLayout, PmTilesGeneralOpts, PmTilesGeneralOutput, PmTilesRasterGrid,
     render_pmtiles_general_raster, render_pmtiles_general_terrain,
