@@ -133,12 +133,12 @@ macro_rules! trace_warn {
 
 pub(crate) use {trace_debug, trace_warn};
 
-pub mod array;
+pub(crate) mod array;
 pub mod blosc;
 mod codec_primitives;
 pub mod codecs;
 pub mod crs;
-pub mod curvilinear;
+pub(crate) mod curvilinear;
 pub mod decode_pool;
 mod dtype;
 mod error;
@@ -150,14 +150,14 @@ pub mod hierarchy;
 pub mod icechunk;
 pub mod kerchunk;
 mod meta;
-pub mod multiscales;
+pub(crate) mod multiscales;
 pub mod reader;
 mod scientific;
-pub mod sel;
+pub(crate) mod sel;
 pub mod select;
 pub mod sharding;
 pub mod store;
-pub mod temporal;
+pub(crate) mod temporal;
 mod validity;
 pub mod virtual_store;
 

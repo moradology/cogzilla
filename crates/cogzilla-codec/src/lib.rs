@@ -83,13 +83,13 @@
 
 mod block;
 #[cfg(feature = "jxl")]
-pub mod jxl;
-pub mod layout;
+pub(crate) mod jxl;
+pub(crate) mod layout;
 pub mod lzw;
 pub mod png;
 pub mod predictor;
 pub mod unshuffle;
-pub mod varint;
+pub(crate) mod varint;
 
 use std::cell::RefCell;
 
@@ -1961,24 +1961,6 @@ pub fn decode_tile_rows_with_nodata(
     )
 }
 
-/// Like [`decode_tile_rows_with_nodata`], keeping LERC internal validity masks active while
-/// skipping `ExtraSamples` alpha masking (used when a separate TIFF mask IFD is authoritative,
-/// avoiding a per-tile `BlockLayout` clone).
-pub fn decode_tile_rows_ignoring_alpha_with_nodata(
-    compressed: &[u8],
-    layout: &BlockLayout,
-    nodata: TileNodata,
-    actual_rows: u32,
-) -> Result<DecodedTile, CodecError> {
-    decode_tile_rows_exact_impl(
-        compressed,
-        layout,
-        nodata,
-        actual_rows,
-        TileDecodeMode::IgnoreAlpha,
-    )
-}
-
 /// Like [`decode_tile_rows_exact`], but preserves underlying color samples behind `alpha == 0`
 /// (and skips LERC internal validity-mask zeroing) for `return_mask=false` requests (#620).
 pub fn decode_tile_rows_exact_unmasked(
@@ -1991,22 +1973,6 @@ pub fn decode_tile_rows_exact_unmasked(
         compressed,
         layout,
         TileNodata::from_f64(nodata_f64),
-        actual_rows,
-        TileDecodeMode::Unmasked,
-    )
-}
-
-/// Like [`decode_tile_rows_exact_unmasked`], accepting exact `i64`/`u64` nodata sentinels.
-pub fn decode_tile_rows_unmasked_with_nodata(
-    compressed: &[u8],
-    layout: &BlockLayout,
-    nodata: TileNodata,
-    actual_rows: u32,
-) -> Result<DecodedTile, CodecError> {
-    decode_tile_rows_exact_impl(
-        compressed,
-        layout,
-        nodata,
         actual_rows,
         TileDecodeMode::Unmasked,
     )

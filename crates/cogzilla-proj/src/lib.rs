@@ -14,7 +14,7 @@
 //! | Transform between CRSs and WGS84 lon/lat | [`CrsModel::transform_point`], [`CrsModel::from_lonlat_deg`], [`CrsModel::to_lonlat_deg`], [`LonDomain`], [`normalize_geographic_lon`] |
 //! | Build a tile/bbox reprojection coordinate plan | [`CoordPlan`], [`RpcPlanSpec`], [`fill_adaptive_grid`], [`AdaptiveGridConfig`] |
 //! | Look up built-in EPSG projection definitions | [`lookup_epsg`], [`EpsgDef`], [`epsg_table`] |
-//! | Use closed-form map projections directly | [`TransverseMercator`], [`LambertConformalConic`], [`AlbersEqualArea`], [`PolarStereographic`], [`HotineObliqueMercator`], [`HotineObliqueMercatorParams`], [`Krovak`], [`KrovakParams`], [`ellipsoid`] |
+//! | Use closed-form map projections directly | [`TransverseMercator`], [`LambertConformalConic`], [`AlbersEqualArea`], [`PolarStereographic`], [`HotineObliqueMercator`], [`HotineObliqueMercatorParams`], [`Krovak`], [`KrovakParams`] |
 //! | Apply ellipsoid & 7-parameter Helmert datum shifts | [`Ellipsoid`], [`HelmertTransform`] |
 //! | Solve WGS84 forward & inverse geodesics | [`geodesic_inverse`], [`geodesic_direct`], [`unwrap_lon_near`] |
 //! | Orthorectify & project RPC sensor models | [`RpcModel`], [`RpcPlanSpec`], [`ElevationSampler`], [`rpc`] |
@@ -39,16 +39,16 @@
 
 pub mod crs;
 pub mod datum;
-pub mod ellipsoid;
+pub(crate) mod ellipsoid;
 pub mod epsg;
 mod epsg_def;
 pub mod epsg_extended;
 pub mod epsg_extended_table;
 pub mod epsg_table;
-pub mod gcp;
+pub(crate) mod gcp;
 pub mod geodesic;
-pub mod parse;
-pub mod plan;
+pub(crate) mod parse;
+pub(crate) mod plan;
 #[cfg(feature = "projjson")]
 pub mod projjson;
 mod projection_spec;

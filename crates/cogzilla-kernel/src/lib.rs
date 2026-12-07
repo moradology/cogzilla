@@ -46,7 +46,7 @@
 //! | Render an in-memory `f32` grid to PNG/WebP/JPEG or encode numeric arrays | [`render_f32_array`], [`render_f32_array_to_size`], [`encode_f32_array`], [`ArrayEncoding`], [`SingleBandStyle`] |
 //! | Render single-band, RGB, or astronomical Lupton tiles | [`render_single_band`], [`render_rgb_bands`], [`render_lupton_rgb`], [`RgbStyle`], [`LuptonParams`] |
 //! | Compile & evaluate band-math expressions | [`ExprProgram`], [`ExprStage`], [`SpatialOp`], [`render_expr_vm`], [`point_expr`] |
-//! | Compute built-in spectral indices (NDVI, EVI, …) | [`SpectralExpr`], [`render_bandmath`], [`bandmath`] |
+//! | Compute built-in spectral indices (NDVI, EVI, …) | [`SpectralExpr`], [`render_bandmath`] |
 //! | Render DEM terrain, hillshade, & horizon/sky-view derivatives | [`render_terrain_tile`], [`render_dem_algorithm`], [`DemAlgorithm`], [`eval_horizon_plane`], [`eval_shaded_relief_horizon_plane`], [`HorizonPlaneGrid`] |
 //! | Filter SAR speckle, project complex SAR/InSAR, & pansharpen | [`render_speckle_tile`], [`render_sar_rgb`], [`render_complex_tile`], [`render_complex_coherence_tile`], [`pansharpen_scanline`], [`PansharpenMethod`] |
 //! | Apply colormaps, LUTs, and `rio-color` formulas | [`ColormapName`], [`ColormapLut`], [`CustomColormap`], [`ColorFormula`] |
@@ -123,7 +123,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-pub mod bandmath;
+pub(crate) mod bandmath;
 pub mod color_formula;
 pub mod colormap;
 pub mod colormap_catalog;
