@@ -36,7 +36,7 @@ cogzilla-tiler = { version = "0.14", default-features = false, features = ["nati
 
   Add `"full-codecs"` (`features = ["native-io", "full-codecs"]`) to enable all pure-Rust codecs (Brotli, JXL, LERC, Pcodec) without C toolchains.
 
-- **Minimal pure-Rust / `wasm32`-compatible core** (COG reading/rendering with caller-supplied `BlockStore`, no Tokio, no C codecs, no optional format crates):
+- **Minimal pure-Rust / `wasm32`-compatible core** (COG reading/rendering with caller-supplied `ByteStore`, no Tokio, no C codecs, no optional format crates):
 
 ```toml
 [dependencies]

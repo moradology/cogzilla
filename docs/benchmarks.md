@@ -1,137 +1,212 @@
 # Benchmarks
 
-The headline numbers from the README, with where each came from and what it does and does not show. Full method and per-workload tables are in [benches/S3_BENCHMARK.md](../benches/S3_BENCHMARK.md) (real COGs on S3) and [benches/COGMARK.md](../benches/COGMARK.md) (local suite).
+How `cogzilla` was measured against TiTiler, what the numbers are, and where it is only close or slower. Everything here comes from the raw results in [`benches/results/v0.15-thales/`](../benches/results/v0.15-thales/), and the charts are drawn from the same files. GPU results are in [gpu-benchmarks.md](gpu-benchmarks.md).
 
-## Real COGs on S3
+## Methodology and scientific controls
 
-Measured against real COGs on S3 (Sentinel-2, USGS 3DEP, Copernicus DEM), with TiTiler tuned per its own guidance and given one worker per core. This is one run of `cogzilla` v0.1.0 on an **Apple M5 (10-core CPU, 16 GiB RAM, macOS)** over a home network, on 2026-11-22:
+- **One commit, one machine.** Commit `c1152078`, run on 2026-12-07 on a Linux x86-64 host: AMD Ryzen Threadripper 3960X (24 cores / 48 threads) and an NVIDIA RTX 3090 Ti, kernel 7.2.15, Rust 1.100.1, `oha` 1.17.0, Python 3.12.16. No numbers from other commits or machines are mixed in.
+- **Baseline.** TiTiler 2.5.0 (`titiler.core`, and `titiler.xarray` for Zarr) with rasterio 1.5.2, run under `uvicorn` (10 workers in the cloud runs, one worker per core in the scaling runs), using the GDAL cache settings from [`benches/s3_bench.py`](../benches/s3_bench.py).
+- **Repeats.** N=5 trials. Each trial starts a **fresh server process**, and the order of the servers rotates every trial so that drift in the machine does not favour one of them.
+- **Cold means cold.** For the real-cloud runs the encoded-tile cache and disk cache are off (`--tile-cache-mb 0 --disk-cache-mb 0`, empty cache directory) and the process is new, so every byte comes from the network.
+- **Statistics.** Tables show the median with the p25–p75 range in brackets. A point is marked noisy in the raw JSON when that range is wider than 5% of the median. Real-network runs are noisier than local runs, and several cloud rows are noisy.
+- **What was counted.** Request counts and bytes come from `cogzilla`'s own `/stats` counters. TiTiler has no equivalent counter in this harness, so TiTiler rows only have time, memory and CPU. Memory is resident set size summed over the whole process tree (TiTiler runs several workers; `cogzilla` is one process).
+- **Network.** The cloud runs use anonymous access to public data (`AWS_NO_SIGN_REQUEST=YES`), from one host, over the internet. Absolute times depend on that host's connection.
 
-| Real S3 COGs, equal mix of five workloads (Apple M5, 10 cores) | `cogzilla` | TiTiler (10 workers) | Gain |
-| :--- | ---: | ---: | ---: |
-| CPU per 1,000 tiles, never seen before *(total CPU-s across all cores)* | **13.2 CPU-s** | 56.0 CPU-s | **4.3×** |
-| CPU per 1,000 tiles, source blocks cached *(total CPU-s across all cores)* | **1.7 CPU-s** | 55.3 CPU-s | **32×** |
-| Tiles per second per **1 busy core**, cached | **588** | 18 | **32×** |
-| Memory at idle | **4 MiB** | 1,112 MiB (10 workers) | **278×** |
-| Instances for 1,000 uncached tiles/s (modeled, `c7g.xlarge`, 4 vCPU each) | **11** | 47 | **4.3×** |
+Reproduce (needs `oha`, the Python packages listed at the top of each script, and a release build of `cogzilla-server`):
+
+```bash
+cargo build --release -p cogzilla-server
+python3 benches/generate_fixtures.py && python3 benches/generate_zarr_fixtures.py   # local test data
+python3 benches/v015_bench_suite.py --suite cpu,aimd,knobs,gpu --trials 5          # writes benches/results/v0.15-thales/
+python3 benches/v015_real_cloud_io.py --trials 5                                   # needs network; run on a fast host
+python3 benches/plot_benchmarks.py                                                 # redraws assets/bench-*.png
+```
+
+## 1. Real cloud I/O
 
 <p align="center">
-  <img src="../assets/bench-s3-cache-scaling.png" alt="Real S3 COGs compute cost vs decoded block-cache hit rate: cogzilla vs TiTiler" width="100%" />
+  <img src="../assets/bench-io-cold-remote.png" alt="Cold first view and pan on real public S3 COGs, Google ARCO-ERA5 Zarr v2 and NOAA GFS Zarr v3, with 0 ms and 3 ms request merging against TiTiler 2.5" width="100%" />
 </p>
 
-## Cold Remote Blobstore (`25 ms` S3/GCS RTT): COG & Zarr
+**What was run.** For each dataset a new server shows a cold 4×4 view (16 tiles requested at once) and then pans right (8 more tiles). `cogzilla` was run with request merging off (0 ms) and on (3 ms, `COGZILLA_RANGE_COALESCE_MS=3`); merging combines nearby range requests that arrive within that window. Zarr data is at zoom 4, COGs at zoom 11. TiTiler was not run on the NOAA GFS Zarr v3 dataset (the harness only runs the `titiler.xarray` baseline on the Zarr v2 data), so that row has no baseline.
 
-To measure **cold uncached remote I/O** (latency, origin HTTP request count, and cloud egress) cleanly without home-network jitter, both `cogzilla` (single process, `--tile-cache-mb 0`) and live **TiTiler 2.4 / GDAL (`10` Uvicorn workers)** / **`titiler.xarray` (`10` Uvicorn workers)** were benchmarked against a counting HTTP Range origin with **`25 ms` RTT** (typical in-region S3/GCS/Azure) on Apple M5:
+**First 4×4 view, milliseconds.**
 
-### Interactive TMS COGs — Cold 4×4 Viewport (16 Parallel Tiles) & Pan Right+Down (8 Edge Tiles)
+| Dataset | `cogzilla` 0 ms | `cogzilla` 3 ms | TiTiler 2.5 |
+| :--- | ---: | ---: | ---: |
+| Sentinel-2 B08 (S3, COG) | 1,257 (1,068–1,325) | 1,085 (1,075–1,172) | 1,492 (1,320–1,589) |
+| Sentinel-2 TCI (S3, COG) | 1,507 (1,338–1,704) | 1,229 (1,131–1,301) | 1,962 (1,740–2,314) |
+| USGS 3DEP DEM (S3, COG) | 1,150 (1,139–1,255) | 1,186 (1,163–1,230) | 2,651 (2,211–3,451) |
+| Copernicus DEM 30 m (S3, COG) | 2,712 (2,229–3,265) | 2,458 (2,445–2,470) | 2,678 (2,654–2,908) |
+| Google ARCO-ERA5 (GCS, Zarr v2) | 658 (655–663) | 656 (652–851) | 1,963 (1,784–2,061) |
+| NOAA GFS (HTTPS, Zarr v3) | 1,604 (1,599–1,744) | 1,626 (1,613–1,642) | not run |
 
-| Fixture (25 ms Blobstore RTT) | Phase | `cogzilla` Default (`gap=32K, c=0ms`) | `cogzilla` Coalesced (`gap=32K, c=1ms`) | TiTiler 2.4 / GDAL (`10w`) | `cogzilla` (`c=1ms`) vs. TiTiler |
-| :--- | :--- | ---: | ---: | ---: | :--- |
-| **1. UTM10N RGB DEFLATE 512px** (`EPSG:32610`, `u16` `SEPARATE`) | Cold 4×4 (16t) | `86 ms` (`35g`, `1,071K`) | **`82 ms` (`17g`, `1,130K`)** | `318 ms` (`108r`, `3,135K`) | **`3.9×` faster, `6.4×` fewer reqs, `2.8×` less egress** |
-| | Pan (8t) | `9 ms` (`0g`, `0K`) | **`8 ms` (`0g`, `0K`)** | `242 ms` (`34r`, `781K`) | **`30×` faster, `0` vs `34` reqs** |
-| **2. Mercator DEM ZSTD 512px** (`EPSG:3857`, `f32`, hillshade) | Cold 4×4 (16t) | `81 ms` (`8g`, `3,419K`) | **`78 ms` (`7g`, `3,419K`)** | `261 ms` (`48r`, `13,566K`) | **`3.3×` faster, `6.9×` fewer reqs, `4.0×` less egress** |
-| | Pan (8t) | `76 ms` (`6g`, `2,182K`) | **`78 ms` (`4g`, `2,182K`)** | `178 ms` (`15r`, `8,605K`) | **`2.3×` faster, `3.8×` fewer reqs, `3.9×` less egress** |
-| **3. WGS84 RGB JPEG 256px** (`EPSG:4326`, `u8` `CONTIG`) | Cold 4×4 (16t) | `80 ms` (`7g`, `209K`) | **`87 ms` (`2g`, `201K`)** | `262 ms` (`42r`, `513K`) | **`3.0×` faster, `21×` fewer reqs, `2.6×` less egress** |
-| | Pan (8t) | `72 ms` (`5g`, `13K`) | **`75 ms` (`2g`, `10K`)** | `218 ms` (`13r`, `93K`) | **`2.9×` faster, `6.5×` fewer reqs, `9.3×` less egress** |
-| **4. Large-IFD 16K DEFLATE 256px** (`EPSG:3857`, 4,096 tiles/IFD) | Cold 4×4 (16t) | `83 ms` (`12g`, `272K`) | **`87 ms` (`2g`, `221K`)** | `308 ms` (`65r`, `829K`) | **`3.5×` faster, `32.5×` fewer reqs, `3.8×` less egress** |
-| | Pan (8t) | `70 ms` (`6g`, `5K`) | **`72 ms` (`2g`, `4K`)** | `88 ms` (`16r`, `22K`) | **`8.0×` fewer reqs, `5.5×` less egress** |
+**Pan right (8 tiles), milliseconds.**
 
-### Remote Zarr v2 & Zarr v3 Sharded (`25 ms` Blobstore RTT)
+| Dataset | `cogzilla` 0 ms | `cogzilla` 3 ms | TiTiler 2.5 |
+| :--- | ---: | ---: | ---: |
+| Sentinel-2 B08 (S3, COG) | 255 (196–258) | 202 (184–205) | 718 (710–767) |
+| Sentinel-2 TCI (S3, COG) | 364 (265–408) | 262 (219–270) | 736 (723–910) |
+| USGS 3DEP DEM (S3, COG) | 555 (515–748) | 651 (576–802) | 1,605 (1,572–2,095) |
+| Copernicus DEM 30 m (S3, COG) | 3,311 (1,935–4,003) | 4,628 (2,076–4,664) | 3,111 (1,605–4,288) |
+| Google ARCO-ERA5 (GCS, Zarr v2) | 41 (38–41) | 40 (40–41) | 795 (602–958) |
+| NOAA GFS (HTTPS, Zarr v3) | 752 (724–811) | 795 (522–814) | not run |
 
-| Server / Dataset | Cold 4×4 Viewport (16t) | Pan Right+Down (8t) |
+**Origin range requests for the first view (`cogzilla` only; TiTiler's are not counted in this harness).**
+
+| Dataset | `cogzilla` 0 ms | `cogzilla` 3 ms |
 | :--- | ---: | ---: |
-| **`cogzilla`** (Zarr v2 `256px` Blosc, singleflight) | **`270 ms` (`31` reqs, `3,735 KiB`)** (`5.2×` fewer reqs, `2.6×` less egress) | **`80 ms` (`10` reqs, `1,488 KiB`)** (`2.4×` faster, `3.5×` fewer reqs) |
-| `titiler.xarray` (`10w`, Zarr v2 `256px` Blosc) | `266 ms` (`160` reqs, `9,827 KiB`) | `193 ms` (`35` reqs, `4,779 KiB`) |
-| **`cogzilla`** (Zarr v3 Sharded `1K/256px`, 1-RTT `bytes=-N` + `c=0ms`) | **`208 ms` (`33` reqs, `5,463 KiB`)** *(0 shard `HEAD`s)* | **`67 ms` (`10` reqs, `2,169 KiB`)** |
-| **`cogzilla`** (Zarr v3 Sharded `1K/256px`, 1-RTT `bytes=-N` + `c=1ms`) | **`199 ms` (`17` reqs, `5,463 KiB`)** *(0 shard `HEAD`s, `-43%` inner reqs)* | **`78 ms` (`8` reqs, `2,169 KiB`)** |
-| `titiler.xarray` (`10w`, Zarr v3 Sharded `1K/256px`) | `HTTP 500` | — |
+| Sentinel-2 B08 (S3, COG) | 13 (12–13) | 10 (9–11) |
+| Sentinel-2 TCI (S3, COG) | 13 (11–14) | 10 (9–11) |
+| USGS 3DEP DEM (S3, COG) | 10 (10–11) | 9 (9–10) |
+| Copernicus DEM 30 m (S3, COG) | 8 (8–8) | 8 (8–8) |
+| Google ARCO-ERA5 (GCS, Zarr v2) | 13 (13–13) | 13 (13–13) |
+| NOAA GFS (HTTPS, Zarr v3) | 15 (15–15) | 15 (15–15) |
 
-*Notes: `COGZILLA_RANGE_GAP_KB` defaults to `32` KiB (merging adjacent GDAL COG blocks separated by 4–9 B tile leaders while stashing bridged blocks into Tier-1.5 `RawBlockCache`). Cross-request coalescing (`COGZILLA_RANGE_COALESCE_MS`) defaults to `0` (safe for round-robin HA & low-RTT origins) and can be set to `1–2` ms on single-node or URL-consistent-hashed HA clusters — see [docs/configuration.md](configuration.md).*
+**MiB fetched for the first view (`cogzilla` only; equal rounded medians with and without merging).**
 
-## Local fixtures, warm cache
-
-The ceiling, with the network taken out entirely (local files, warm block cache, CPU-only), on two machines. Single-tile rows measure **1 core** (one sequential request); HTTP throughput rows saturate **all cores** (`10 cores` on Apple M5, `4 vCPU` on AMD EPYC 9V45):
-
-| Local fixtures, warm cache (CPU-only) | Apple M5 (`10 cores`) | Linux x86-64 (`4 vCPU` AMD EPYC 9V45) |
+| Dataset | `cogzilla` 0 ms | `cogzilla` 3 ms |
 | :--- | ---: | ---: |
-| HTTP throughput, Mercator PNG, 32 concurrent *(all cores)* | 13,195 vs 180 tiles/s: **73.4×** | 3,363 vs 85 tiles/s: **39.8×** |
-| HTTP throughput, satellite RGB PNG, 32 concurrent *(all cores)* | 5,728 vs 142 tiles/s: **40.2×** | 1,369 vs 62 tiles/s: **22.1×** |
-| Single Mercator PNG tile *(1 core)* | 303 µs vs 16.6 ms: **54.7×** | 632 µs vs 21.4 ms: **33.9×** |
-| Landsat three-file RGB PNG tile *(1 core)* | 1.36 ms vs 52.3 ms: **38.6×** | 2.62 ms vs 62.6 ms: **23.9×** |
+| Sentinel-2 B08 (S3, COG) | 6.24 (6.24–6.24) | 6.24 (6.24–6.24) |
+| Sentinel-2 TCI (S3, COG) | 8.93 (8.93–8.93) | 8.93 (8.93–8.93) |
+| USGS 3DEP DEM (S3, COG) | 9.02 (9.01–9.02) | 9.02 (9.02–9.02) |
+| Copernicus DEM 30 m (S3, COG) | 13.21 (13.21–13.21) | 13.21 (13.21–13.21) |
+| Google ARCO-ERA5 (GCS, Zarr v2) | 2.29 (2.29–2.29) | 2.29 (2.29–2.29) |
+| NOAA GFS (HTTPS, Zarr v3) | 9.36 (9.36–9.36) | 9.36 (9.36–9.36) |
 
-Each cell is `cogzilla` against TiTiler on the same machine. The two columns differ in more than hardware:
+**Peak memory, MiB, for the view and pan together.**
 
-- **Linux** is a single run on a GitHub-hosted shared runner (4 vCPU AMD EPYC 9V45) at commit `56a6500`, with the same kind of build as the release binaries and both servers measured back to back.
-- **M5** is a single run at commit `7282f7c` with a `target-cpu=native` build, TiTiler given 10 workers, and both servers measured back to back. The laptop was not idle during the run, so expect a few percent of movement.
+| Dataset | `cogzilla` 0 ms | `cogzilla` 3 ms | TiTiler 2.5 |
+| :--- | ---: | ---: | ---: |
+| Sentinel-2 B08 (S3, COG) | 78 (72–79) | 77 (76–81) | 2,079 (2,045–2,098) |
+| Sentinel-2 TCI (S3, COG) | 86 (85–88) | 82 (80–88) | 2,095 (2,073–2,100) |
+| USGS 3DEP DEM (S3, COG) | 94 (92–95) | 94 (94–98) | 2,140 (2,119–2,143) |
+| Copernicus DEM 30 m (S3, COG) | 140 (134–141) | 141 (138–142) | 2,132 (2,128–2,137) |
+| Google ARCO-ERA5 (GCS, Zarr v2) | 62 (60–64) | 74 (72–80) | 2,394 (2,391–2,399) |
+| NOAA GFS (HTTPS, Zarr v3) | 159 (148–163) | 158 (150–174) | not run |
 
-## What these numbers do and don't say
+**Server CPU-seconds for the view and pan together.**
 
-- **The 4.3× is the number to plan with.** It is CPU for a tile the server has not seen, which is what an origin behind a CDN mostly serves. It ranged from 2.1× to 4.8× on four workloads (the fifth showed 8.3×, but its file was small enough to be partly cached) and does not depend on the network.
-- **The local multiples depend on the machine.** Warm PNG tiles are 39–75× on the M5 and 24–43× on the 4-vCPU Linux runner; HTTP throughput is 40–73× and 22–40×. The Linux figures are one run on a hosted shared runner (`generic` release build); GitHub assigns a different CPU model from run to run, and TiTiler's own time for the same tile has varied between 21 ms and 31 ms across runs. Quote the Linux range if you need one number for a typical cloud instance.
-- **Not every path is that far ahead.** On the Linux x86-64 run (`45302863059`), lossy WebP output is **10.9×** faster warm (**7.0×** cold) vs GDAL, and first-touch (cold) local PNG tiles are 8.4–21.5× faster (low-zoom multi-file scenes are 23–32× faster with adaptive quadtree projection). One raw decode path remains slightly slower than GDAL on x86-64 (LZW with predictor 1 at `0.9×`; DEFLATE with predictor 2 is 1.1–1.2× and LZW with predictor 3 is 1.4×). Those are decode-only measurements, and a warm tile does no decoding.
-- **The S3 results are M5-only and from v0.1.0.** The CPU, memory and cost figures in the first table have not been repeated on x86, and have not been re-run since the rendering optimizations in 0.2.0.
-- **The larger multiples (13–62× on S3) need the cache to fit.** `cogzilla` keeps decoded blocks in a persistent in-process cache (`CogStore`). GDAL *does* cache COG headers and single-range reads (`GDAL_CACHEMAX=200`, `CPL_VSIL_CURL_CACHE_SIZE=200MB`, `VSI_CACHE=TRUE` were all enabled for TiTiler), but `rio-tiler` opens and closes `rasterio.open(url)` on every HTTP request (flushing `GDAL_CACHEMAX` decoded blocks and per-handle `VSI_CACHE`), and `GTiff` multi-range reads bypass `/vsicurl/`'s global chunk cache — verified against a counting HTTP Range origin on a `3.12 MiB` DEFLATE COG (`4.2` origin reqs/tile and `25.0–25.9 CPU-s/1k` on repeated tiles for both `MERGE_RANGES=YES` and `NO`, vs `0.007` origin reqs/tile and `0.7 CPU-s/1k` on `cogzilla`). With `cogzilla`'s default 512 MiB cache, three of the five S3 workloads outgrew it and fell back to S3; size `--cache-mb` to your working set and budget about 250 MiB on top.
-- **Cold remote latency wins are measured in the `25 ms` blobstore section above** (`3.0–3.9×` faster cold COG viewports, `3–32×` fewer origin requests, `2.5–9.3×` less cloud egress, and `5.2×` fewer requests / `2.4×` faster pans on remote Zarr v2). The earlier v0.1.0 home-network S3 run was bandwidth-limited on both servers.
-- **The cost row is a model, not a bill.** It assumes a Graviton vCPU does half the work of an M5 core, 60% target utilization, and compute only. The ratio is measured; the instance counts are not.
-- **Same picture, not the same bytes.** Valid-data masks agree with TiTiler on 99.6–100% of pixels; pixel values differ slightly on high-frequency imagery (32–34 dB PSNR on Sentinel-2, 49–54 dB on DEMs).
-- **One request in 822 failed.** A single uncached tile returned HTTP 500 during the S3 run, most likely an S3 connection failure that was not retried. Retries and timeouts for that case were added in 0.1.2; the benchmark has not been re-run since.
+| Dataset | `cogzilla` 0 ms | `cogzilla` 3 ms | TiTiler 2.5 |
+| :--- | ---: | ---: | ---: |
+| Sentinel-2 B08 (S3, COG) | 0.11 (0.11–0.11) | 0.11 (0.11–0.11) | 3.16 (2.97–3.34) |
+| Sentinel-2 TCI (S3, COG) | 0.15 (0.15–0.15) | 0.14 (0.14–0.14) | 2.65 (2.65–2.72) |
+| USGS 3DEP DEM (S3, COG) | 0.13 (0.13–0.14) | 0.14 (0.13–0.14) | 6.42 (6.24–6.52) |
+| Copernicus DEM 30 m (S3, COG) | 0.17 (0.16–0.17) | 0.17 (0.17–0.17) | 2.57 (2.54–2.72) |
+| Google ARCO-ERA5 (GCS, Zarr v2) | 0.25 (0.25–0.25) | 0.25 (0.24–0.25) | 4.42 (4.41–4.43) |
+| NOAA GFS (HTTPS, Zarr v3) | 0.37 (0.36–0.37) | 0.36 (0.34–0.37) | not run |
 
-Method, per-workload tables and caveats are in [benches/S3_BENCHMARK.md](../benches/S3_BENCHMARK.md); the full local suite is in [benches/COGMARK.md](../benches/COGMARK.md).
+**Reading it.**
 
-## Terrain rendering throughput
+- On the Sentinel-2 and USGS 3DEP COGs, `cogzilla` is 1.4–2.2× faster on the first view (3 ms setting) and 2.5–3.6× faster on the pan, using 77–94 MiB where TiTiler's workers use about 2.0–2.1 GiB, and 0.11–0.15 CPU-seconds where TiTiler uses 2.65–6.42.
+- On ARCO-ERA5 the first view is 3.0× faster and the pan is about 20× faster: it needs no network requests at all, because the view already fetched every chunk the pan touches.
+- A 3 ms merging window cut the number of origin requests on the Sentinel-2 files from about 13 to about 10 and made the first view 14–18% faster. On the other datasets it made no useful difference, which is why it is off by default.
 
-Serving on-the-fly hillshade tiles (cubic resampling, Horn 3×3, PNG encode per request, encoded-tile cache off) across a whole Copernicus 30 m DEM tile, in one `oha` run against a local build from 2026-11-23 (323 distinct tiles, `z=9..12`, 32 connections, 10,000 requests, Apple M5, load generator on the same machine, source blocks already in the block cache so no S3 requests were made):
+## 2. CPU and core scaling
 
-| Tiles per second | Median | p99 | Errors |
+<p align="center">
+  <img src="../assets/bench-concurrency-overload.png" alt="Throughput, median latency, CPU cost per 1,000 tiles and memory for cogzilla and TiTiler 2.5 as cores scale from 1 to 48" width="100%" />
+</p>
+
+**What was run.** A 3-band 8-bit UTM satellite fixture on local disk, tiles drawn at random from zooms 11–13, caches warm (this is the best case: no network). The server was pinned to 1, 4, 16 or 48 cores with `taskset`, and TiTiler was given the same number of workers. `oha` drove 8 seconds of load with 4 clients at 1 core and 32 clients otherwise. `cogzilla` ran with the GPU off.
+
+**256² RGB Bilinear PNG.**
+
+| Cores | `cogzilla` req/s | TiTiler req/s | Ratio | p50 ms (c / T) | CPU-s per 1k (c / T) | RSS MiB (c / T) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | **587 (587–588)** | 28 (28–28) | 20.9× | 8.0 / 134.0 | 1.7 / 35.6 | 92 / 263 |
+| 4 | **2,298 (2,290–2,301)** | 98 (97–99) | 23.5× | 13.9 / 328.6 | 1.7 / 39.3 | 112 / 1,313 |
+| 16 | **9,147 (8,994–9,219)** | 375 (373–378) | 24.4× | 3.5 / 40.1 | 1.7 / 39.1 | 154 / 3,597 |
+| 48 | **12,283 (12,256–12,285)** | 556 (554–562) | 22.1× | 2.6 / 42.5 | 2.2 / 49.6 | 201 / 9,284 (9.1 GiB) |
+
+**512² RGB Lanczos3 JPEG.**
+
+| Cores | `cogzilla` req/s | TiTiler req/s | Ratio | p50 ms (c / T) | CPU-s per 1k (c / T) | RSS MiB (c / T) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | **214 (213–215)** | 30 (29–30) | 7.2× | 19.9 / 127.9 | 4.6 / 33.5 | 88 / 268 |
+| 4 | **721 (717–725)** | 99 (98–100) | 7.3× | 45.8 / 64.1 | 4.4 / 39.6 | 128 / 1,300 |
+| 16 | **2,546 (2,546–2,552)** | 311 (308–311) | 8.2× | 12.8 / 58.4 | 5.0 / 48.1 | 225 / 3,630 |
+| 48 | **4,312 (4,304–4,325)** | 325 (324–326) | 13.2× | 7.8 / 86.4 | 6.5 / 91.8 | 262 / 9,368 (9.1 GiB) |
+
+**Reading it.**
+
+- `cogzilla` uses about 2–7 CPU-seconds per 1,000 tiles; TiTiler uses 33–92. That gap is the whole story behind the throughput gap.
+- Memory: at 48 cores `cogzilla` holds 201 MiB (PNG) and 262 MiB (JPEG) while TiTiler's 48 workers hold 9.1 GiB each (9,284 and 9,368 MiB), 36–46× less summed worker RSS. Counting PSS (which does not double-count pages shared between workers) the ratio is about 23–31× less at 48 hardware threads.
+- Scaling is not linear. PNG throughput goes from 587 req/s on one core to 12,283 on 48 (21×), and JPEG from 214 to 4,312 (20×). Going from 16 to 48 cores adds 34% for PNG (JPEG scales 69% from 16 to 48 threads). The 48 threads are 24 physical cores with two threads each, and the load generator shares the machine.
+
+## 3. Memory, overload and resource knobs
+
+<p align="center">
+  <img src="../assets/bench-aimd-knobs.png" alt="Overload protection on vs off from 4 to 256 clients, throughput and memory against the cache-size setting, and the working-memory cap" width="100%" />
+</p>
+
+### Overload protection (AIMD)
+
+A 4-core `cogzilla` serves 512² Lanczos3 JPEG tiles while the number of clients grows from 4 to 256. Protection is `COGZILLA_AIMD=on` with an 80 ms latency target and a minimum limit of 4. Served req/s counts only `200` responses; `429`/`503` are counted as rejected.
+
+| Clients | Protection | Served req/s | Rejected (`429`/`503`) | p50 ms | p99 ms | `/healthz` p99 ms | Peak RSS MiB |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | off | 630 | 0.0% | 5.6 | 11.6 (11.5–11.7) | 2.0 | 121 |
+| 4 | on | 634 | 0.0% | 5.6 | 11.5 (11.5–11.6) | 2.1 | 124 |
+| 16 | off | 642 | 0.0% | 24.8 | 33.5 (32.8–33.5) | 2.2 | 135 |
+| 16 | on | 639 | 0.0% | 24.9 | 32.9 (32.8–33.0) | 1.6 | 132 |
+| 64 | off | 646 | 0.0% | 100.2 | 113.2 (112.6–113.6) | 2.1 | 136 |
+| 64 | on | 667 | 97.5% | 71.8 | 96.1 (95.8–98.1) | 2.5 | 138 |
+| 128 | off | 659 | 0.0% | 199.3 | 215.4 (214.9–215.6) | 2.5 | 146 |
+| 128 | on | 646 | 98.3% | 73.6 | 100.7 (98.7–101.4) | 4.5 | 137 |
+| 256 | off | 955 | 0.0% | 275.5 | 361.1 (334.7–366.8) | 3.3 | 154 |
+| 256 | on | 640 | 98.5% | 76.2 | 103.8 (102.6–106.3) | 9.7 | 143 |
+
+- Up to 16 clients the server is not overloaded, and protection changes nothing.
+- From 64 clients the server can only finish about 640–660 tiles per second under AIMD. Without protection the extra clients just wait in line, so p99 grows with the client count (113 → 215 → 361 ms). With protection the limit holds served p99 near 100 ms, and rejects 97–98% of attempts quickly.
+- This is a trade, not free capacity. Clients must handle `429`s (retry, or fall back to a cached tile). At 256 clients the unprotected server served more requests per second (955 against 640, with a wide spread) and the protected server answered `/healthz` more slowly (9.7 against 3.3 ms p99), because turning requests away still costs work.
+- Memory under protection is a little lower at 256 clients (143 against 154 MiB).
+
+### `--cache-mb`
+
+The decoded-block cache, swept on 8 cores with the 256² PNG workload at 32 clients.
+
+| `--cache-mb` | req/s | p50 ms | Steady RSS MiB |
 | ---: | ---: | ---: | ---: |
-| **3,372** | 9.3 ms | 19.5 ms | 0 |
+| 0 | 2,094 (2,063–2,098) | 14.8 | 177 |
+| 16 | 2,290 (2,285–2,294) | 13.6 | 174 |
+| 64 | 4,675 (4,642–4,675) | 6.9 | 128 |
+| 256 | 4,676 (4,656–4,679) | 6.9 | 127 |
 
-This is `cogzilla` alone: TiTiler was not run on this workload, so there is no multiple to quote.
+Once the cache holds the working set (64 MiB here) throughput more than doubles and steady memory is lower, not higher, because the server stops re-decoding and re-allocating. This fixture is small; size the cache to your own hot data.
 
-## Live HTTP Core / Worker Scaling (`cogzilla` vs. TiTiler 2.4)
+### `COGZILLA_MAX_WORKING_MEM_MB`
 
-Measured as **3-run medians** at commit `3787b88` on the exact same `2048×2048` 3-band F32 EPSG:4326 tiled COG (`726`-tile `z=9..12` Web Mercator pool, `--tile-cache-mb 0` on `cogzilla`, TiTiler 2.4 with `uvicorn --loop uvloop --workers W`):
+A hard cap on memory used by in-flight requests, tested with 8 clients sending 2048² Lanczos3 crops for 6 seconds.
 
-### Apple M5 (`10 cores`: 4P + 6E, `16 GiB` unified RAM, refreshed at `f0aa40e`)
-| Concurrency / Workers | `256²` RGB Bilinear PNG (`cogzilla` vs TiTiler) | `512²` RGB Lanczos3 JPEG (`cogzilla` vs TiTiler) | RSS (`cogzilla` vs TiTiler) |
+| `COGZILLA_MAX_WORKING_MEM_MB` | Requests served (`200`) | Requests refused (`413`/`503`) | Peak RSS MiB |
 | ---: | ---: | ---: | ---: |
-| `1` | **1,610** vs 119 req/s (**13.6×**) | **1,146** vs 26 req/s (**43.7×**) | **206** vs 174 MiB |
-| `2` | **1,819** vs 236 req/s (**7.7×**) | **2,171** vs 49 req/s (**44.3×**) | **207** vs 338 MiB |
-| `4` | **4,672** vs 246 req/s (**19.0×**) | **3,387** vs 73 req/s (**46.6×**) | **209** vs 647 MiB |
-| `8` | **7,515** vs 373 req/s (**20.1×**) | **5,004** vs 92 req/s (**54.4×**) | **216** vs 1,246 MiB |
-| `10` | **8,427** vs 419 req/s (**20.1×**) | **5,463** vs 100 req/s (**54.6×**) | **232** vs 1,543 MiB (**6.7× less**) |
+| 64 | 0 | 491,804 | 21 |
+| 256 | 45 | 312,029 | 250 |
+| 1024 | 45 | 303,892 | 254 |
 
-### Linux x86-64: AMD Ryzen Threadripper 3960X (`24 cores / 48 threads`)
-| Concurrency / Workers | `256²` RGB Bilinear PNG (`cogzilla` vs TiTiler) | `512²` RGB Lanczos3 JPEG (`cogzilla` vs TiTiler) | RSS (`cogzilla` vs TiTiler) |
+At 64 MiB the cap is smaller than one request, so every request is refused before allocation (`413`) and peak RSS stays at 21 MiB. At 256 MiB and 1024 MiB the same 45 requests were served; the roughly 300,000 `503` refusals there come from `COGZILLA_MAX_BULK_EXPORTS`, which limits concurrent exports larger than 1024², not from the memory cap. Peak memory was about 250 MiB in both. This test shows pre-allocation rejection at 64 MiB; it does not show how throughput changes between 256 and 1024 MiB.
+
+### Request merging on a local origin
+
+One cold 4×4 view against a local origin with 25 ms of added latency:
+
+| `COGZILLA_RANGE_COALESCE_MS` | Cold view ms | Origin requests | Egress KiB |
 | ---: | ---: | ---: | ---: |
-| `1` | **547** vs 46 req/s (**11.9×**) | **263** vs 13 req/s (**20.2×**) | **185** vs 154 MiB |
-| `2` | **1,045** vs 70 req/s (**14.9×**) | **497** vs 24 req/s (**20.5×**) | **185** vs 349 MiB |
-| `4` | **1,939** vs 207 req/s (**9.4×**) | **944** vs 45 req/s (**20.9×**) | **185** vs 644 MiB |
-| `8` | **3,421** vs 267 req/s (**12.8×**) | **1,708** vs 85 req/s (**20.1×**) | **187** vs 1,186 MiB |
-| `16` | **5,552** vs 407 req/s (**13.6×**) | **2,935** vs 157 req/s (**18.8×**) | **223** vs 2,328 MiB |
-| `24` | **6,985** vs 545 req/s (**12.8×**) | **4,090** vs 203 req/s (**20.1×**) | **284** vs 3,490 MiB |
-| `48` | **7,622** vs 952 req/s (**8.0×**) | **5,685** vs 271 req/s (**20.9×**) | **428** vs 7,021 MiB (**16.4× less**) |
+| 0 | 113 | 9 | 14,621 |
+| 1 | 114 | 8 | 14,621 |
+| 2 | 115 | 9 | 14,621 |
+| 5 | 117 | 8 | 14,621 |
 
-*(On `512²` RGB Lanczos3 JPEG at `c=32`, `cogzilla` reaches **7,908 req/s** on Threadripper 3960X at `3787b88` and **5,502 req/s** (`p50=5.4 ms`, `p99=15.1 ms`, `343 MiB` RSS) on Apple M5 at `f0aa40e` with `mozjpeg` NEON SIMD + bounded FIFO scheduling.)*
+Merging made no difference here; the view already needed only 8–9 requests. The benefit seen in section 1 appears only on files with many small adjacent reads.
 
-## Live TiTiler 2.4 differential oracle (endpoint latency & parity)
+## 4. Honest caveats: where we are close or slower
 
-Single-request (**1 core**) warm loopback HTTP measurements from [benches/titiler_diff_oracle.py](../benches/titiler_diff_oracle.py) against a live TiTiler 2.4 instance on Apple M5 (`10-core CPU`) at commit `2bc38e1` (**39/39 checks passed**, local fixtures, no network):
-
-| Endpoint | `cogzilla` | TiTiler 2.4 | Gain | Parity |
-| :--- | ---: | ---: | ---: | :--- |
-| `GET /cog/tiles/WebMercatorQuad/...` (3-band UTM RGB PNG) | **1.17 ms** | 50.30 ms | **43.0×** | `mask=100%`, `PSNR=54.0 dB` |
-| `GET /cog/tiles/...?expression=(b1-b2)/(b1+b2)` | **0.86 ms** | 32.51 ms | **38.0×** | `mask=100%`, `PSNR=53.5 dB` |
-| `GET /stac/tiles/...?expression=(b1-b2)/(b1+b2)` (3-asset) | **0.96 ms** | 44.64 ms | **46.5×** | `mask=100%`, `PSNR=40.0 dB` |
-| `GET /cog/tiles/...?color_formula=Gamma RGB 1.5` | **1.41 ms** | 49.11 ms | **34.7×** | `mask=100%`, `PSNR=49.8 dB` |
-| `GET /cog/tiles/...?return_mask=false` | **1.26 ms** | 46.86 ms | **37.2×** | `mask=100%`, `PSNR=54.0 dB` |
-| `GET /cog/tiles/WorldCRS84Quad/...` | **1.84 ms** | 37.12 ms | **20.2×** | `mask=100%`, `PSNR=55.1 dB` |
-| `GET /cog/preview` / `/cog/bbox` / `POST /cog/feature` | **1.80–2.12 ms** | 21.1–28.0 ms | **11.7–14.5×** | `PSNR=44.2–52.5 dB` |
-| `GET /cog/statistics?max_size=512` | **2.95 ms** | 54.00 ms | **18.3×** | `mean_err=0.00000` |
-| `POST /cog/statistics` (GeoJSON polygon clip) | **1.49 ms** | 111.95 ms | **75.0×** | `mean_err=0.00003` |
-| `GET /stac/point/{lon},{lat}` (3-asset) | **0.24 ms** | 18.00 ms | **75.6×** | `max_val_err=0.0000000` |
-
-## Sources
-
-- [docs/gpu-benchmarks.md](gpu-benchmarks.md): GPU acceleration & sustained realistic map-server soak benchmarks (RTX 3090 Ti Vulkan & Apple M5 Metal — staggered pan/zoom, 32-client tile flood, live tiles + `2048²` analytics contention, concurrency scaling, and `GpuCoalescer` telemetry).
-- [benches/S3_BENCHMARK.md](../benches/S3_BENCHMARK.md): real COGs on S3 against a tuned TiTiler, covering time, memory and cost, with caveats and reproduction steps. This is the source of the S3 table above.
-- [benches/COGMARK.md](../benches/COGMARK.md): the local `BM-01` to `BM-11` suite against GDAL, `rio-tiler` and TiTiler on synthetic fixtures, on an Apple M5 and on a Linux x86-64 runner, with reproduction steps. This is the source of the local table, and it is the best case: no network and a warm cache. The Linux numbers come from the manually triggered [COGMark workflow](../.github/workflows/bench.yml).
+- **Network-bound cloud reads.** On the Copernicus DEM (the slowest source from this host) the first view is 2,458 ms (3 ms) / 2,712 ms (0 ms) against TiTiler's 2,678 ms, and the pan is 4,628 ms (3 ms) / 3,311 ms (0 ms; p25–p75 1,935–4,003 ms) against 3,111 ms. The spread is very wide, so this is a tie (TiTiler's fetched bytes were not measured; the wait for the network dominates). `cogzilla` still uses 141 MiB against 2.0–2.1 GiB.
+- **Merging is not always faster.** On the 3DEP pan the 3 ms setting was slower than 0 ms (651 against 555 ms), and on Copernicus the pans are inside the noise.
+- **Local tests are a best case.** Section 2 has no network and a warm cache. Quote the cloud section for first-view latency.
+- **Rejecting load is a policy choice.** See the overload section: protection trades rejected requests for bounded latency.
+- **GPU is not a universal win.** On 512² Lanczos3 JPEG the GPU matches the 48-thread CPU and adds 457–558 MiB of additional process RSS ([gpu-benchmarks.md](gpu-benchmarks.md)).
+- **One GPU test was invalid and is left out.** The 2048² crop test in `gpu.json` returned an error for nearly every request on both CPU and GPU, so it says nothing about speed.
+- **Not measured at this commit.** GCS/Azure/HTTP behaviour other than the datasets above, Apple Silicon, small cloud instances, and Zarr v3 against a TiTiler baseline. Earlier results for those were removed rather than mixed with these.
+- **Pixel agreement.** Output is the same picture as TiTiler, not the same bytes; see [titiler-divergences.md](titiler-divergences.md).

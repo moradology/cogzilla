@@ -1,491 +1,530 @@
-#!/usr/bin/env -S uv run --script
-# /// script
-# requires-python = ">=3.11"
-# dependencies = ["matplotlib>=3.9", "numpy>=1.26"]
-# ///
-"""Generate 3 publication-grade benchmark charts for docs/benchmarks.md and docs/gpu-benchmarks.md.
+#!/usr/bin/env python3
+"""Plot the v0.15 benchmark charts straight from benches/v015_bench_suite.py JSON output.
 
-Run with zero global installs:
-    uv run benches/plot_benchmarks.py
+Nothing here is hardcoded benchmark data: every number, provenance string and takeaway comes from
+manifest.json / io.json / cpu.json / aimd.json / knobs.json / gpu.json. Charts whose JSON file is
+missing are skipped with a message, so partial runs still plot cleanly.
+
+Every point is the median of the raw trials with asymmetric IQR whiskers ([median-p25, p75-median]).
+Points whose IQR exceeds 5% of the median (`noisy`) are marked with '*' and called out in the footer.
+
+Usage: python3 benches/plot_benchmarks.py [--results benches/results/v0.15-thales] [--out assets]
 """
+from __future__ import annotations
 
+import argparse
+import json
+import math
+import textwrap
 from pathlib import Path
-import numpy as np
+
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import matplotlib.ticker as ticker
+import numpy as np
 from matplotlib.lines import Line2D
+from matplotlib.ticker import FuncFormatter
 
 ROOT = Path(__file__).resolve().parent.parent
-ASSETS = ROOT / "assets"
+DPI = 220
 
-BG = "#0d1117"
-PANEL = "#131922"
-SPINE = "#30363d"
-GRID = "#21262d"
-TEXT = "#e6edf3"
-TITLE = "#f0f6fc"
-MUTED = "#8b949e"
-
-# Colorblind-safe, high-contrast dark-mode palette
-C_BLUE   = "#58a6ff"   # cogzilla — Threadripper 3960X / RTX 3090 Ti
-C_GREEN  = "#3fb950"   # cogzilla — Apple M5 (CPU / Metal)
-C_AMBER  = "#f0883e"   # TiTiler 2.4 — Threadripper 3960X / CPU baseline
-C_RED    = "#f85149"   # TiTiler 2.4 — Apple M5 / AIMD OFF
-C_PURPLE = "#bc8cff"   # Apple M5 1-core CPU baseline
-C_GRAY   = "#6e7681"   # Neutral baseline
+# Palette: cogzilla primary / opt-in (GPU, coalescing) / TiTiler / neutral.
+BLUE, TEAL, AMBER, RED, SLATE = "#1D4ED8", "#0D9488", "#D97706", "#DC2626", "#475569"
+GRID, INK, MUTED = "#E2E8F0", "#0F172A", "#64748B"
 
 plt.rcParams.update({
-    "figure.facecolor": BG,
-    "axes.facecolor": PANEL,
-    "axes.edgecolor": SPINE,
-    "axes.linewidth": 0.9,
-    "axes.labelcolor": TEXT,
-    "axes.titlecolor": TITLE,
-    "axes.titlepad": 10,
-    "xtick.color": MUTED,
-    "ytick.color": MUTED,
-    "xtick.major.size": 4,
-    "ytick.major.size": 4,
-    "xtick.minor.size": 0,
-    "ytick.minor.size": 0,
-    "text.color": TEXT,
-    "grid.color": GRID,
-    "grid.linewidth": 0.8,
-    "legend.facecolor": BG,
-    "legend.edgecolor": SPINE,
-    "font.family": "DejaVu Sans",
-    "font.size": 10,
-    "axes.titlesize": 11.5,
-    "axes.titleweight": "bold",
-    "axes.labelsize": 10,
+    "font.family": "sans-serif",
+    "font.sans-serif": ["Inter", "Helvetica Neue", "Helvetica", "Arial", "DejaVu Sans"],
+    "font.size": 9.5,
+    "axes.edgecolor": "#94A3B8", "axes.linewidth": 0.8,
+    "axes.spines.top": False, "axes.spines.right": False,
+    "axes.titlesize": 10.5, "axes.titleweight": "bold", "axes.titlelocation": "left",
+    "axes.labelcolor": SLATE, "axes.labelsize": 9,
+    "xtick.color": SLATE, "ytick.color": SLATE, "xtick.labelsize": 8.5, "ytick.labelsize": 8.5,
+    "axes.grid": True, "axes.axisbelow": True, "grid.color": GRID, "grid.linewidth": 0.7,
+    "legend.frameon": False, "legend.fontsize": 8.5,
+    "savefig.facecolor": "white", "figure.facecolor": "white",
 })
 
+# Friendly names for known fixtures / workloads; unknown keys fall back to the raw key.
+IO_NAMES = {
+    "mercator_4k_zstd_p3.tif": "Mercator 4K COG", "satellite_utm10n_rgb_zstd_p3.tif": "UTM RGB COG",
+    "albers5070_2k_zstd_p3.tif": "Albers 2K COG", "zarr_v2": "Zarr v2", "zarr_v3": "Zarr v3",
+}
+CPU_NAMES = {"png256_bilinear": "256² RGB Bilinear PNG", "jpeg512_lanczos3": "512² RGB Lanczos3 JPEG"}
+GPU_NAMES = {
+    "rgb512_lanczos3_jpeg": "512² RGB Lanczos3 JPEG", "expr512_viridis_png": "512² Band-Math Expression PNG",
+    "bbox2048_lanczos3_jpeg": "2048² bbox JPEG",
+}
+CLOUD_NAMES = {
+    "s2_b08": "Sentinel-2 B08", "s2_tci": "Sentinel-2 TCI", "dem_3dep": "USGS 3DEP DEM", "dem_cop30": "Copernicus GLO-30",
+    "zarr_v2_arco_era5": "ARCO-ERA5\nZarr v2", "zarr_v3_gfs": "NOAA GFS\nZarr v3",
+}
 
-def style_ax(ax: plt.Axes, grid_axis: str = "y") -> None:
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.grid(True, axis=grid_axis, which="major", alpha=0.45)
-    ax.set_axisbelow(True)
+
+# ---------------------------------------------------------------- data access
+class Run:
+    """Loaded results directory plus bookkeeping for the footer (noisy points, trial counts)."""
+
+    def __init__(self, results: Path):
+        self.dir = results
+        self.manifest = self.load("manifest") or {}
+        self.noisy = 0
+        self.ns: list[int] = []
+
+    def load(self, name: str):
+        p = self.dir / f"{name}.json"
+        if not p.exists():
+            return None
+        return json.loads(p.read_text())
+
+    def use(self, s) -> dict | None:
+        """Register a summary for footer stats; return None if it has no data."""
+        if not s or s.get("median") is None:
+            return None
+        self.ns.append(int(s.get("n") or 0))
+        self.noisy += bool(s.get("noisy"))
+        return s
+
+    def provenance(self, gpu: bool = False) -> str:
+        m = self.manifest
+        if not m:
+            return "manifest.json not found - provenance unavailable"
+        parts = []
+        cpu = m.get("cpu_model")
+        if cpu:
+            parts.append(f"CPU: {cpu}" + (f" ({m['cpu_cores']} threads)" if m.get("cpu_cores") else ""))
+        if m.get("gpu") and gpu:
+            parts.append("GPU: " + ", ".join(dict.fromkeys(m["gpu"].splitlines())))
+        if m.get("git_commit"):
+            parts.append(f"commit {m['git_commit'][:8]}")
+        n = min((x for x in self.ns if x), default=m.get("trials"))
+        if n:
+            parts.append(f"N={n} trials")
+        if m.get("titiler.core"):
+            parts.append(f"TiTiler {m['titiler.core']}")
+        if m.get("utc"):
+            parts.append(str(m["utc"])[:10])
+        return " · ".join(parts)
 
 
-def render_titiler_scaling() -> None:
-    """Chart 1 (2x2): Apples-to-apples cogzilla vs TiTiler 2.4 throughput & latency scaling
-    on 256x256 RGB Bilinear PNG (top) and 512x512 RGB Lanczos3 JPEG (bottom).
-    All numbers are 3-run medians at commit 3787b88 with encoded-tile cache disabled."""
-    fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(14.2, 9.6), dpi=220)
-    fig.suptitle(
-        "cogzilla vs. TiTiler 2.4 — Throughput & Latency Scaling",
-        fontsize=15, fontweight="bold", y=0.975, color=TITLE,
-    )
-    fig.text(
-        0.5, 0.942,
-        "Same 2048×2048 3-band F32 COG, 726-tile Web Mercator pool, encoded-tile cache OFF, 3-run medians (3960X: 3787b88, M5: f0aa40e)",
-        ha="center", fontsize=9.8, color=MUTED,
-    )
+def S(d, *path):
+    """Nested lookup tolerant of missing keys."""
+    for k in path:
+        if not isinstance(d, dict) or k not in d:
+            return None
+        d = d[k]
+    return d
 
-    # Shared legend cleanly placed above the 2x2 grid
-    handles = [
-        Line2D([0], [0], color=C_BLUE,  marker="o", lw=2.5, ms=6.5, label="cogzilla — Threadripper 3960X 24C/48T (185–428 MiB RSS)"),
-        Line2D([0], [0], color=C_GREEN, marker="s", lw=2.5, ms=6.5, label="cogzilla — Apple M5 10C (206–343 MiB RSS)"),
-        Line2D([0], [0], color=C_AMBER, marker="^", lw=2.2, ms=6.5, ls="--", label="TiTiler 2.4 — Threadripper 3960X 1–48w (154–7,021 MiB RSS)"),
-        Line2D([0], [0], color=C_RED,   marker="D", lw=2.2, ms=6.0, ls="--", label="TiTiler 2.4 — Apple M5 1–10w (174–1,543 MiB RSS)"),
-    ]
-    fig.legend(
-        handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.922),
-        ncol=2, frameon=True, fontsize=8.8, handlelength=2.4, columnspacing=1.8,
-    )
 
-    # --- Top row: HTTP 256x256 RGB Bilinear PNG (1..48 cores/workers) ---
-    w_tr = np.array([1, 2, 4, 8, 16, 24, 32, 48])
-    cz_tr_rps = np.array([547.4, 1044.9, 1939.2, 3421.4, 5551.8, 6985.4, 7784.4, 7622.1])
-    cz_tr_p50 = np.array([1.48,  1.60,   1.80,   2.11,   2.67,   3.24,   3.87,   5.31])
+def med(s):
+    return s["median"] if s else float("nan")
 
-    w_tt_tr = np.array([1, 2, 4, 8, 16, 24, 48])
-    tt_tr_rps = np.array([45.9,  69.9,  206.5, 267.4, 407.4, 544.5, 951.8])
-    tt_tr_p50 = np.array([19.31, 27.23, 17.77, 26.80, 36.29, 40.35, 36.18])
 
-    w_m5 = np.array([1, 2, 4, 8, 10])
-    cz_m5_rps = np.array([1610.0, 1818.5, 4671.9, 7514.8, 8427.3])
-    cz_m5_p50 = np.array([0.55,   1.06,   0.81,   0.98,   1.07])
-    tt_m5_rps = np.array([118.8,  236.4,  245.5,  373.0,  418.6])
-    tt_m5_p50 = np.array([7.69,   18.98,  29.23,  34.85,  50.44])
+def ratio(a, b):
+    """a/b of two summaries' medians, or None."""
+    if not a or not b or not b["median"] or a["median"] is None:
+        return None
+    return a["median"] / b["median"]
 
-    # Panel A: 256^2 Throughput
-    ax1.plot(w_tr,    cz_tr_rps, "-o",  color=C_BLUE,  lw=2.5, ms=6)
-    ax1.plot(w_m5,    cz_m5_rps, "-s",  color=C_GREEN, lw=2.5, ms=6)
-    ax1.plot(w_tt_tr, tt_tr_rps, "--^", color=C_AMBER, lw=2.1, ms=6)
-    ax1.plot(w_m5,    tt_m5_rps, "--D", color=C_RED,   lw=2.1, ms=5.5)
-    ax1.set_xscale("log", base=2)
-    ax1.set_yscale("log")
-    ax1.set_xticks([1, 2, 4, 8, 10, 16, 24, 32, 48])
-    ax1.get_xaxis().set_major_formatter(ticker.ScalarFormatter())
-    ax1.set_xlim(0.85, 76)
-    ax1.set_ylim(30, 16000)
-    ax1.set_xlabel("Concurrency / TiTiler Worker Processes")
-    ax1.set_ylabel("Throughput (req/s, higher is better)")
-    ax1.set_title("A. 256×256 RGB Bilinear PNG — Throughput")
-    style_ax(ax1, "both")
-    ax1.text(48 * 1.08, 7622, "7,622 r/s\n(8.0×)", color=C_BLUE,  fontsize=8.3, fontweight="bold", va="center")
-    ax1.text(10 * 1.12, 8427, "8,427 r/s (20.1×)",  color=C_GREEN, fontsize=8.3, fontweight="bold", va="bottom")
-    ax1.text(48 * 1.08, 952,  "952 r/s",            color=C_AMBER, fontsize=8.2, va="center")
-    ax1.text(10 * 1.12, 419,  "419 r/s",            color=C_RED,   fontsize=8.2, va="center")
 
-    # Panel B: 256^2 Median Latency
-    ax2.plot(w_tt_tr, tt_tr_p50, "--^", color=C_AMBER, lw=2.1, ms=6)
-    ax2.plot(w_m5,    tt_m5_p50, "--D", color=C_RED,   lw=2.1, ms=5.5)
-    ax2.plot(w_tr,    cz_tr_p50, "-o",  color=C_BLUE,  lw=2.5, ms=6)
-    ax2.plot(w_m5,    cz_m5_p50, "-s",  color=C_GREEN, lw=2.5, ms=6)
-    ax2.set_xscale("log", base=2)
-    ax2.set_yscale("log")
-    ax2.set_xticks([1, 2, 4, 8, 10, 16, 24, 32, 48])
-    ax2.get_xaxis().set_major_formatter(ticker.ScalarFormatter())
-    ax2.set_xlim(0.85, 76)
-    ax2.set_ylim(0.35, 95)
-    ax2.set_xlabel("Concurrency / TiTiler Worker Processes")
-    ax2.set_ylabel("Median Latency p50 (ms, lower is better)")
-    ax2.set_title("B. 256×256 RGB Bilinear PNG — Median Latency")
-    style_ax(ax2, "both")
-    ax2.text(10 * 1.12, 50.4, "50.4 ms",            color=C_RED,   fontsize=8.2, va="center")
-    ax2.text(48 * 1.08, 36.2, "36.2 ms",            color=C_AMBER, fontsize=8.2, va="center")
-    ax2.text(48 * 1.08, 5.31, "5.3 ms\n(6.8×)",     color=C_BLUE,  fontsize=8.3, fontweight="bold", va="center")
-    ax2.text(10 * 1.12, 1.07, "1.1 ms (47× lower)", color=C_GREEN, fontsize=8.3, fontweight="bold", va="center")
+def fx(r):
+    return "n/a" if r is None else f"{r:.1f}×"
 
-    # --- Bottom row: 512x512 RGB Lanczos3 JPEG (c = 1, 4, 16, 32 — single harness, zero mixing) ---
-    c4 = np.array([1, 4, 16, 32])
-    tr_512_rps = np.array([349, 1381, 5299, 7908])
-    m5_512_rps = np.array([1146, 3387, 5432, 5502])
-    tt_tr_512_rps = np.array([12.9, 44.8, 155.6, 239.9])
-    tt_m5_512_rps = np.array([26.2, 72.7, 99.5,  103.8])
 
-    tr_512_p50 = np.array([2.6, 2.6, 2.7, 4.2])
-    tr_512_p99 = np.array([8.1, 8.2, 8.7, 12.8])
-    m5_512_p50 = np.array([0.7, 1.0, 2.4, 5.4])
-    m5_512_p99 = np.array([3.1, 4.2, 12.2, 15.1])
-    tt_tr_512_p50 = np.array([89.0, 91.6, 101.1, 129.6])
-    tt_tr_512_p99 = np.array([126.3, 121.8, 137.1, 194.3])
-    tt_m5_512_p50 = np.array([42.1, 59.0, 158.2, 309.7])
-    tt_m5_512_p99 = np.array([53.2, 72.1, 245.0, 415.3])
+def rng(v):
+    lo, hi = min(v), max(v)
+    return f"{lo:.1f}×" if f"{lo:.1f}" == f"{hi:.1f}" else f"{lo:.1f}–{hi:.1f}×"
 
-    # Panel C: 512^2 Lanczos3 Throughput
-    ax3.plot(c4, tr_512_rps,    "-o",  color=C_BLUE,  lw=2.5, ms=6.5)
-    ax3.plot(c4, m5_512_rps,    "-s",  color=C_GREEN, lw=2.5, ms=6.5)
-    ax3.plot(c4, tt_tr_512_rps, "--^", color=C_AMBER, lw=2.1, ms=6.5)
-    ax3.plot(c4, tt_m5_512_rps, "--D", color=C_RED,   lw=2.1, ms=6.0)
-    ax3.set_xscale("log", base=2)
-    ax3.set_yscale("log")
-    ax3.set_xticks([1, 4, 16, 32])
-    ax3.get_xaxis().set_major_formatter(ticker.ScalarFormatter())
-    ax3.set_xlim(0.85, 58)
-    ax3.set_ylim(8, 18000)
-    ax3.set_xlabel("Concurrent Clients (1 = single core)")
-    ax3.set_ylabel("Throughput (req/s, higher is better)")
-    ax3.set_title("C. 512×512 RGB Lanczos3 JPEG — Throughput")
-    style_ax(ax3, "both")
-    ax3.text(32 * 1.08, 7908, "7,908 r/s\n(33×)", color=C_BLUE,  fontsize=8.3, fontweight="bold", va="bottom")
-    ax3.text(32 * 1.08, 5502, "5,502 r/s\n(53×)", color=C_GREEN, fontsize=8.3, fontweight="bold", va="top")
-    ax3.text(32 * 1.08, 240,  "240 r/s",          color=C_AMBER, fontsize=8.2, va="center")
-    ax3.text(32 * 1.08, 104,  "104 r/s",          color=C_RED,   fontsize=8.2, va="center")
 
-    # Panel D: 512^2 Lanczos3 Latency (p50 solid + shaded p50->p99 band)
-    for x, p50, p99, col, sty, mk in [
-        (c4, tt_m5_512_p50, tt_m5_512_p99, C_RED,   "--", "D"),
-        (c4, tt_tr_512_p50, tt_tr_512_p99, C_AMBER, "--", "^"),
-        (c4, tr_512_p50,    tr_512_p99,    C_BLUE,  "-",  "o"),
-        (c4, m5_512_p50,    m5_512_p99,    C_GREEN, "-",  "s"),
-    ]:
-        ax4.fill_between(x, p50, p99, color=col, alpha=0.14)
-        ax4.plot(x, p50, linestyle=sty, marker=mk, color=col, lw=2.4 if sty == "-" else 2.1, ms=6)
-    ax4.set_xscale("log", base=2)
-    ax4.set_yscale("log")
-    ax4.set_xticks([1, 4, 16, 32])
-    ax4.get_xaxis().set_major_formatter(ticker.ScalarFormatter())
-    ax4.set_xlim(0.85, 76)
-    ax4.set_ylim(0.5, 700)
-    ax4.set_xlabel("Concurrent Clients (1 = single core)")
-    ax4.set_ylabel("Latency (ms, lower is better)")
-    ax4.set_title("D. 512×512 RGB Lanczos3 JPEG — Latency (p50 Line, p99 Shaded)")
-    style_ax(ax4, "both")
-    ax4.text(32 * 1.08, 310, "310 ms",            color=C_RED,   fontsize=8.2, va="center")
-    ax4.text(32 * 1.08, 130, "130 ms",            color=C_AMBER, fontsize=8.2, va="center")
-    ax4.text(32 * 1.08, 6.2, "5.4 ms\n(p99 15ms)", color=C_GREEN, fontsize=8.1, fontweight="bold", va="bottom")
-    ax4.text(32 * 1.08, 3.6, "4.2 ms\n(p99 13ms)", color=C_BLUE,  fontsize=8.1, fontweight="bold", va="top")
+def err(s):
+    return [[max(s["median"] - s["p25"], 0.0)], [max(s["p75"] - s["median"], 0.0)]]
 
-    fig.text(
-        0.5, 0.012,
-        "TiTiler 2.4 uses uvicorn + uvloop (10w on M5 = 1.5 GiB RSS; 48w on 3960X = 7.0–7.7 GiB RSS). "
-        "cogzilla uses a single process (168–428 MiB RSS — up to 16.4× less RAM).",
-        ha="center", fontsize=8.6, color=MUTED,
-    )
-    fig.tight_layout(rect=[0, 0.032, 1, 0.855])
-    fig.savefig(ASSETS / "bench-concurrency-overload.png", dpi=220)
+
+def num_key(k: str) -> float:
+    digits = "".join(c for c in k if c.isdigit() or c == ".")
+    return float(digits) if digits else math.inf
+
+
+# ---------------------------------------------------------------- drawing helpers
+def new_fig(nrows, ncols, w, h, head_in=1.75, foot_in=0.65):
+    fig, axes = plt.subplots(nrows, ncols, figsize=(w, h), layout="constrained", squeeze=False)
+    fig.get_layout_engine().set(rect=(0, foot_in / h, 1, 1 - head_in / h), w_pad=0.15, h_pad=0.12)
+    fig._head_in, fig._foot_in, fig._h = head_in, foot_in, h
+    return fig, axes
+
+
+def finish(fig, run: Run, name: str, out: Path, title: str, subtitle: str, gpu=False):
+    h = fig._h
+    fig.text(0.012, 1 - 0.28 / h, title, fontsize=15, fontweight="bold", color=INK, va="top")
+    fig.text(0.012, 1 - 0.62 / h, textwrap.fill(subtitle, 135), fontsize=10, color=SLATE, va="top")
+    foot = run.provenance(gpu) + "\nBars/points = median of trials; whiskers = IQR (p25–p75)."
+    if run.noisy:
+        foot += f"  * = noisy point (IQR > 5% of median), {run.noisy} in this chart."
+    else:
+        foot += "  No points exceeded the 5% IQR noise threshold."
+    fig.text(0.012, 0.18 / h, "\n".join(textwrap.fill(l, 190) for l in foot.split("\n")),
+             fontsize=7.5, color=MUTED, va="bottom", linespacing=1.4)
+    path = out / name
+    fig.savefig(path, dpi=DPI)
     plt.close(fig)
+    print(f"wrote {path}")
 
 
-def render_gpu_and_overload() -> None:
-    """Chart 2 (2x2): GPU acceleration (horizontal dumbbell for heavy endpoints + p50 soak
-    comparison) and live HTTP AIMD overload protection (goodput preserved + tail latency)."""
-    fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(14.4, 9.8), dpi=220)
-    fig.suptitle(
-        "GPU Acceleration (wgpu Metal & Vulkan) & Live HTTP AIMD Overload Protection",
-        fontsize=15, fontweight="bold", y=0.978, color=TITLE,
-    )
-    fig.text(
-        0.5, 0.946,
-        "Heavy single-request GPU endpoints (1-core CPU vs. GPU), sustained soak p50 latency, and 128–256c HTTP overload (3-run medians at 3787b88)",
-        ha="center", fontsize=9.6, color=MUTED,
-    )
-
-    # --- Panel A (Top-Left): Horizontal Dumbbell — Heavy Single-Request Endpoints ---
-    # Sorted by RTX 3090 Ti latency; excludes pre-PR#571 4096^2 RGB Lanczos3 baseline.
-    endpoints = [
-        "4096² UTM→WGS84\nGrid2D Stats",
-        "2048² 4-Band F32\n/cog/statistics",
-        "4096² Polygon\nMasked Stats",
-        "2048²×12 Median\nMosaic → JPEG",
-        "2048² Exact\n4-Band Zonal",
-    ]
-    rtx_ms    = np.array([1.33, 1.37, 4.36, 31.12, 36.29])
-    tr_cpu_ms = np.array([934.3, 581.6, 372.8, 239.6, 341.1])
-    m5g_ms    = np.array([8.93, 5.28, 7.64, 33.12, 17.66])
-    m5_cpu_ms = np.array([379.5, 251.9, 180.3, 145.7, 102.4])
-
-    y = np.arange(len(endpoints))
-    dy = 0.17
-
-    for i in range(len(endpoints)):
-        # Top track: 3960X CPU -> RTX 3090 Ti
-        ax1.plot([rtx_ms[i], tr_cpu_ms[i]], [y[i] - dy, y[i] - dy], color=C_BLUE, lw=2.2, alpha=0.75)
-        # Bottom track: M5 CPU -> M5 Metal
-        ax1.plot([m5g_ms[i], m5_cpu_ms[i]], [y[i] + dy, y[i] + dy], color=C_GREEN, lw=2.2, alpha=0.75)
-
-    ax1.scatter(tr_cpu_ms, y - dy, color=C_AMBER,  s=52, zorder=4, marker="^", label="3960X CPU (1 core)")
-    ax1.scatter(rtx_ms,    y - dy, color=C_BLUE,   s=58, zorder=5, marker="o", label="RTX 3090 Ti (Vulkan)")
-    ax1.scatter(m5_cpu_ms, y + dy, color=C_PURPLE, s=48, zorder=4, marker="D", label="Apple M5 CPU (1 core)")
-    ax1.scatter(m5g_ms,    y + dy, color=C_GREEN,  s=56, zorder=5, marker="s", label="Apple M5 GPU (Metal)")
-
-    for i in range(len(endpoints)):
-        sp_rtx = tr_cpu_ms[i] / rtx_ms[i]
-        sp_m5  = m5_cpu_ms[i] / m5g_ms[i]
-        mid_rtx = np.sqrt(rtx_ms[i] * tr_cpu_ms[i])
-        mid_m5  = np.sqrt(m5g_ms[i] * m5_cpu_ms[i])
-        lbl_rtx = f"{sp_rtx:.0f}×" if sp_rtx >= 10 else f"{sp_rtx:.1f}×"
-        lbl_m5  = f"{sp_m5:.0f}×" if sp_m5 >= 10 else f"{sp_m5:.1f}×"
-        ax1.text(mid_rtx, y[i] - dy - 0.08, lbl_rtx, ha="center", va="bottom",
-                 fontsize=7.8, color="#79c0ff", fontweight="bold")
-        ax1.text(mid_m5,  y[i] + dy + 0.09, lbl_m5,  ha="center", va="top",
-                 fontsize=7.6, color="#7ee787", fontweight="bold")
-
-    ax1.set_xscale("log")
-    ax1.set_xlim(0.7, 2200)
-    ax1.set_ylim(4.65, -0.55)
-    ax1.set_yticks(y)
-    ax1.set_yticklabels(endpoints, fontsize=8.5)
-    ax1.set_xlabel("Single-Request Latency (ms, log₁₀, lower is better)")
-    ax1.set_title("A. Heavy Endpoints: 1-Core CPU → GPU Speedup")
-    style_ax(ax1, "x")
-    ax1.legend(loc="lower left", fontsize=7.6, ncol=1, framealpha=0.92)
-
-    # --- Panel B (Top-Right): Sustained Soak p50 Latency ONLY (consistent metric!) ---
-    soak_cases = [
-        "Apple M5\nHeavy 2048²\n(under 12c load)",
-        "3960X + 3090 Ti\nHeavy 2048²\n(under 12c load)",
-        "3960X + 3090 Ti\nMixed Flood\n(32c, 0ms think)",
-        "3960X + 3090 Ti\nPan & Zoom\n(16c mixed)",
-    ]
-    soak_cpu_p50 = [120.2, 237.7, 3.0, 2.8]
-    soak_gpu_p50 = [34.6,  46.4,  2.5, 2.3]
-    soak_gpu_rps = ["56 vs 11 r/s", "45 vs 7 r/s", "11,197 vs 8,400", "2,560 vs 2,215"]
-
-    xb = np.arange(len(soak_cases))
-    wb = 0.34
-    ax2.bar(xb - wb / 2, soak_cpu_p50, width=wb, color=C_AMBER, alpha=0.88, label="CPU-Only (all cores) — p50")
-    ax2.bar(xb + wb / 2, soak_gpu_p50, width=wb, color=C_BLUE,  alpha=0.92, label="GPU auto (coalesced) — p50")
-    ax2.set_yscale("log")
-    ax2.set_ylim(1, 700)
-    ax2.set_xticks(xb)
-    ax2.set_xticklabels(soak_cases, fontsize=8.3)
-    ax2.set_ylabel("Median Latency p50 (ms, log₁₀, lower is better)")
-    ax2.set_title("B. Sustained Map-Server Soak — Median Latency (p50)")
-    style_ax(ax2, "y")
-
-    for i in range(len(soak_cases)):
-        ax2.text(xb[i] - wb / 2, soak_cpu_p50[i] * 1.12, f"{soak_cpu_p50[i]:.1f}ms",
-                 ha="center", va="bottom", fontsize=8.0, color="#ffa657")
-        gain = soak_cpu_p50[i] / soak_gpu_p50[i]
-        ax2.text(xb[i] + wb / 2, soak_gpu_p50[i] * 1.12, f"{soak_gpu_p50[i]:.1f}ms\n({gain:.1f}×)",
-                 ha="center", va="bottom", fontsize=8.0, color="#79c0ff", fontweight="bold")
-        ax2.text(xb[i], 1.25, soak_gpu_rps[i], ha="center", va="bottom",
-                 fontsize=7.4, color=MUTED, bbox=dict(boxstyle="round,pad=0.18", fc=BG, ec=SPINE, alpha=0.9))
-    ax2.legend(loc="upper right", fontsize=8.2, framealpha=0.92)
-
-    # --- Panel C (Bottom-Left): Live HTTP AIMD Overload — 200 OK Goodput Preserved ---
-    hosts = [
-        "Apple M5\nCPU (10C)\n128 clients",
-        "Apple M5\nGPU auto\n256 clients",
-        "Threadripper\n3960X (48T)\n128 clients",
-        "RTX 3090 Ti\n+ 3960X\n256 clients",
-    ]
-    goodput_off = [3657.4, 3711.8, 7934.2, 8034.0]
-    goodput_on  = [3619.2, 3508.0, 7834.3, 7675.1]
-
-    xh = np.arange(len(hosts))
-    ax3.bar(xh - wb / 2, goodput_off, width=wb, color=C_GRAY,  alpha=0.85, label="AIMD OFF — 200 OK Goodput")
-    ax3.bar(xh + wb / 2, goodput_on,  width=wb, color=C_GREEN, alpha=0.92, label="AIMD ON — 200 OK Goodput")
-    ax3.set_ylim(0, 10200)
-    ax3.set_xticks(xh)
-    ax3.set_xticklabels(hosts, fontsize=8.5)
-    ax3.set_ylabel("Goodput (200 OK req/s, higher is better)")
-    ax3.set_title("C. Live HTTP Overload — Goodput Preserved (95–99%)")
-    style_ax(ax3, "y")
-
-    for i in range(len(hosts)):
-        pct = 100.0 * goodput_on[i] / goodput_off[i]
-        ax3.text(xh[i] - wb / 2, goodput_off[i] + 160, f"{goodput_off[i]:,.0f}",
-                 ha="center", va="bottom", fontsize=8.0, color="#c9d1d9")
-        ax3.text(xh[i] + wb / 2, goodput_on[i] + 160, f"{goodput_on[i]:,.0f}\n({pct:.0f}%)",
-                 ha="center", va="bottom", fontsize=8.0, color="#7ee787", fontweight="bold")
-    ax3.legend(loc="upper left", fontsize=8.2, framealpha=0.92)
-
-    # --- Panel D (Bottom-Right): Live HTTP AIMD Overload — Latency (zero box over bars!) ---
-    p99_off = [290.3, 448.9, 33.4, 69.9]
-    p99_on  = [97.5,  181.0, 33.8, 56.8]
-    p50_on  = [5.5,   10.5,  17.4, 26.9]
-
-    w3 = 0.26
-    ax4.bar(xh - w3, p99_off, width=w3, color=C_RED,   alpha=0.85, label="AIMD OFF — 200 OK p99")
-    ax4.bar(xh,      p99_on,  width=w3, color=C_BLUE,  alpha=0.92, label="AIMD ON — 200 OK p99")
-    ax4.bar(xh + w3, p50_on,  width=w3, color=C_GREEN, alpha=0.92, label="AIMD ON — 200 OK p50")
-    ax4.axhline(100.0, color=MUTED, ls=":", lw=1.1, alpha=0.7)
-    ax4.text(2.42, 110, "100 ms target", ha="center", va="bottom", fontsize=7.6, color=MUTED)
-
-    ax4.set_yscale("log")
-    ax4.set_ylim(2, 1300)
-    ax4.set_xticks(xh)
-    ax4.set_xticklabels(hosts, fontsize=8.5)
-    ax4.set_ylabel("Latency (ms, log₁₀, lower is better)")
-    ax4.set_title("D. Live HTTP Overload — Tail (p99) & Median (p50) Latency")
-    style_ax(ax4, "y")
-
-    for i in range(len(hosts)):
-        gain = p99_off[i] / p99_on[i]
-        lbl = f"{p99_on[i]:.0f}ms\n({gain:.1f}×)" if gain >= 1.15 else f"{p99_on[i]:.0f}ms"
-        ax4.text(xh[i], p99_on[i] * 1.14, lbl,
-                 ha="center", va="bottom", fontsize=8.0, color="#79c0ff", fontweight="bold")
-        ax4.text(xh[i] - w3, p99_off[i] * 1.09, f"{p99_off[i]:.0f}ms",
-                 ha="center", va="bottom", fontsize=7.8, color="#ffa198")
-        ax4.text(xh[i] + w3, p50_on[i] * 1.10, f"{p50_on[i]:.1f}ms",
-                 ha="center", va="bottom", fontsize=7.8, color="#7ee787")
-    ax4.legend(loc="upper right", fontsize=8.2, framealpha=0.92)
-
-    fig.text(
-        0.5, 0.012,
-        "AIMD sheds excess overload with HTTP 429 in 0.3–3.4 ms while keeping /healthz p99 at 1.9–40.1 ms. "
-        "All soak & AIMD rows are 3-run medians on 512² Lanczos3 / mixed map traffic (tile cache OFF).",
-        ha="center", fontsize=8.6, color=MUTED,
-    )
-    fig.tight_layout(rect=[0, 0.032, 1, 0.928])
-    fig.savefig(ASSETS / "bench-workload-contention.png", dpi=220)
-    plt.close(fig)
+def top_legend(ax, handles, labels, title, ncol=2):
+    rows = math.ceil(len(handles) / ncol)
+    ax.set_title(title, pad=10 + 14 * rows)
+    ax.legend(handles, labels, loc="lower left", bbox_to_anchor=(0, 1.0), ncol=ncol, borderaxespad=0.2,
+              handlelength=1.8, columnspacing=1.4)
 
 
-def render_s3_cache_scaling() -> None:
-    """Chart 3 (1x2): Real S3 COGs measured cold vs warm CPU cost (left) and controlled
-    HTTP Range origin verification of GDAL/TiTiler caching vs cogzilla (right)."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.2, 5.8), dpi=220, gridspec_kw={"width_ratios": [1.22, 1.0]})
-    fig.suptitle(
-        "Cloud Storage Caching — Real S3 COGs & Verified GDAL Range-Request Behavior",
-        fontsize=14.5, fontweight="bold", y=0.975, color=TITLE,
-    )
-    fig.text(
-        0.5, 0.925,
-        "Apple M5 (10 cores) — TiTiler tuned with GDAL_CACHEMAX=200, CPL_VSIL_CURL_CACHE_SIZE=200MB, VSI_CACHE=TRUE",
-        ha="center", fontsize=9.4, color=MUTED,
-    )
+def star(ax, x, y, s):
+    if s and s.get("noisy"):
+        ax.annotate("*", (x, y), xytext=(0, 1), textcoords="offset points", ha="center", va="bottom",
+                    fontsize=12, fontweight="bold", color=RED)
 
-    # --- Panel A (Left): Measured Real S3 COGs Cold Miss vs Warm Cache (Horizontal Grouped Bars) ---
-    workloads = [
-        "Equal Mix\n(5 S3 COGs)",
-        "3-Asset STAC\nRGB Composite",
-        "USGS 3DEP\nLZW DEM",
-        "Sentinel-2\nB08 Viridis",
-        "Sentinel-2\nTCI JPEG",
-    ]
-    tt_miss = [56.0, 116.0, 66.0, 36.3, 30.8]
-    tt_hot  = [55.3, 120.0, 70.0, 32.8, 26.5]
-    cz_miss = [13.2, 25.4,  13.7, 8.6,  14.4]
-    cz_hot  = [1.7,  2.8,   1.1,  1.6,  2.1]
 
-    y = np.arange(len(workloads))
-    h = 0.20
-    ax1.barh(y - 1.5 * h, tt_miss, height=h, color=C_RED,   alpha=0.55, label="TiTiler — Cold Miss (0% cache)")
-    ax1.barh(y - 0.5 * h, tt_hot,  height=h, color=C_RED,   alpha=0.92, label="TiTiler — Repeated Tiles (hot)")
-    ax1.barh(y + 0.5 * h, cz_miss, height=h, color=C_BLUE,  alpha=0.60, label="cogzilla — Cold Miss (0% cache)")
-    ax1.barh(y + 1.5 * h, cz_hot,  height=h, color=C_GREEN, alpha=0.95, label="cogzilla — Cached Blocks (hot)")
+def line(ax, xs, sums, color, label=None, ls="-", marker="o", run: Run | None = None):
+    pts = [(x, run.use(s) if run else s) for x, s in zip(xs, sums)]
+    pts = [(x, s) for x, s in pts if s]
+    if not pts:
+        return None
+    x = np.array([p[0] for p in pts], float)
+    m = np.array([p[1]["median"] for p in pts])
+    lo = np.maximum(m - np.array([p[1]["p25"] for p in pts]), 0)
+    hi = np.maximum(np.array([p[1]["p75"] for p in pts]) - m, 0)
+    ax.errorbar(x, m, yerr=[lo, hi], color=color, ls=ls, marker=marker, ms=5.5, lw=2, capsize=3, elinewidth=1.2,
+                mec="white", mew=0.8, label=label, zorder=3)
+    for xi, mi, (_, s) in zip(x, m + hi, pts):
+        star(ax, xi, mi, s)
+    return Line2D([], [], color=color, ls=ls, marker=marker, lw=2, ms=5.5, mec="white")
 
-    ax1.set_xscale("log")
-    ax1.set_xlim(0.7, 320)
-    ax1.set_yticks(y)
-    ax1.set_yticklabels(workloads, fontsize=8.8)
-    ax1.invert_yaxis()
-    ax1.set_xlabel("CPU-Seconds per 1,000 Tiles (log₁₀, lower is better)")
-    ax1.set_title("A. Real S3 COGs: Measured Cold Miss vs. Warm Cache")
-    style_ax(ax1, "x")
 
-    for i in range(len(workloads)):
-        ratio_hot = tt_hot[i] / cz_hot[i]
-        ax1.text(tt_hot[i] * 1.09, y[i] - 0.5 * h, f"{tt_hot[i]:.1f}", va="center", fontsize=7.8, color="#ffa198")
-        ax1.text(cz_miss[i] * 1.09, y[i] + 0.5 * h, f"{cz_miss[i]:.1f}", va="center", fontsize=7.8, color="#79c0ff")
-        ax1.text(cz_hot[i] * 1.12, y[i] + 1.5 * h, f"{cz_hot[i]:.1f} ({ratio_hot:.0f}× less)",
-                 va="center", fontsize=8.0, color="#7ee787", fontweight="bold")
-    ax1.legend(loc="lower right", fontsize=7.8, framealpha=0.92)
+def bars(ax, gx, width, offset, sums, color, fmt, run: Run):
+    for x, s in zip(gx, sums):
+        s = run.use(s)
+        if not s:
+            continue
+        ax.bar(x + offset, s["median"], width, color=color, zorder=3)
+        ax.errorbar(x + offset, s["median"], yerr=err(s), color=INK, capsize=2.5, lw=1, capthick=1, zorder=4)
+        ax.annotate(fmt(s["median"]) + ("*" if s.get("noisy") else ""),
+                    (x + offset, s["median"] + err(s)[1][0]), xytext=(0, 2), textcoords="offset points",
+                    ha="center", va="bottom", fontsize=7.5, color=RED if s.get("noisy") else INK)
 
-    # --- Panel B (Right): Controlled HTTP Range Origin Verification (3.12 MiB DEFLATE COG, c=8) ---
-    cfgs = [
-        "TiTiler 2.4\nMERGE_RANGES=YES\n(docs default)",
-        "TiTiler 2.4\nMERGE_RANGES=NO\n(/vsicurl/ cache)",
-        "cogzilla CPU\n--cache-mb 512\n(tile-cache=0)",
-    ]
-    hot_cpu  = [25.0, 25.9, 0.7]
-    hot_reqs = [4.19, 4.17, 0.007]
 
-    xr = np.arange(len(cfgs))
-    w = 0.34
-    ax2.bar(xr - w / 2, hot_cpu,  width=w, color=C_BLUE,  alpha=0.92, label="Hot CPU-s / 1,000 tiles")
-    ax2.bar(xr + w / 2, hot_reqs, width=w, color=C_AMBER, alpha=0.92, label="Origin HTTP Range Reqs / tile (hot)")
-    ax2.set_yscale("log")
-    ax2.set_ylim(0.004, 110)
-    ax2.set_xticks(xr)
-    ax2.set_xticklabels(cfgs, fontsize=8.4)
-    ax2.set_ylabel("Value (log₁₀, lower is better)")
-    ax2.set_title("B. Counting Origin Proof (3.12 MiB DEFLATE COG)")
-    style_ax(ax2, "y")
+def grouped(ax, keys, variants, getter, run: Run, fmt, ylabel, ticklabels):
+    """variants: [(id, label, color)] -> grouped bars over keys."""
+    width = 0.8 / len(variants)
+    gx = np.arange(len(keys))
+    for i, (vid, _, color) in enumerate(variants):
+        off = (i - (len(variants) - 1) / 2) * width
+        bars(ax, gx, width, off, [getter(k, vid) for k in keys], color, fmt, run)
+    ax.set_xticks(gx, ticklabels, fontsize=8)
+    ax.set_ylabel(ylabel)
+    ax.margins(y=0.16)
+    ax.set_ylim(bottom=0)
+    ax.grid(axis="x", visible=False)
+    ax.set_xlim(-0.6, len(keys) - 0.4)
 
-    for i in range(len(cfgs)):
-        cpu_lbl = f"{hot_cpu[i]:.1f}\n(36× less)" if i == 2 else f"{hot_cpu[i]:.1f}"
-        req_lbl = f"{hot_reqs[i]:.3f}" if i == 2 else f"{hot_reqs[i]:.2f}"
-        ax2.text(xr[i] - w / 2, hot_cpu[i] * 1.15, cpu_lbl, ha="center", va="bottom",
-                 fontsize=8.2, color="#79c0ff", fontweight="bold")
-        ax2.text(xr[i] + w / 2, hot_reqs[i] * 1.18, f"{req_lbl}\nreqs/tile", ha="center", va="bottom",
-                 fontsize=8.0, color="#ffa657", fontweight="bold")
-    ax2.legend(loc="upper right", fontsize=8.0, framealpha=0.92)
 
-    fig.text(
-        0.5, 0.015,
-        "GDAL caches COG headers (miss→hot drops 36.9→25.0 CPU-s/1k on the 3.12 MiB COG), but rio-tiler closes rasterio.open() per request "
-        "(flushing GDAL_CACHEMAX & per-handle VSI_CACHE) and GTiff multi-range reads bypass /vsicurl/.",
-        ha="center", fontsize=8.3, color=MUTED,
-    )
-    fig.tight_layout(rect=[0, 0.045, 1, 0.895])
-    fig.savefig(ASSETS / "bench-s3-cache-scaling.png", dpi=220)
-    plt.close(fig)
+def swatches(variants):
+    return [Line2D([], [], marker="s", ls="", ms=9, color=c) for _, _, c in variants], [l for _, l, _ in variants]
+
+
+def callout(ax, text, loc):
+    x, y, ha, va = {"ul": (0.02, 0.97, "left", "top"), "ur": (0.98, 0.97, "right", "top")}[loc]
+    ax.text(x, y, text, transform=ax.transAxes, ha=ha, va=va, fontsize=8.5, color=INK, linespacing=1.4,
+            bbox=dict(boxstyle="round,pad=0.4", fc="#F1F5F9", ec="#CBD5E1", lw=0.7), zorder=6)
+
+
+# ---------------------------------------------------------------- chart 1: cold remote IO
+def fmt_mem(v):
+    return f"{v / 1024:.1f} GiB" if v >= 1024 else f"{v:.0f} MiB"
+
+
+def chart_io(run: Run, out: Path):
+    if run.load("real_cloud_io"):
+        return chart_io_cloud(run, out)
+    return chart_io_synthetic(run, out)
+
+
+def chart_io_cloud(run: Run, out: Path):
+    """Real S3/GCS workloads: cold 4x4 viewport latency (left), total CPU-seconds + peak RSS (right)."""
+    d = run.load("real_cloud_io")
+    keys = [k for k in d if not k.startswith("_") and S(d, k, "variants", "cogzilla_c0", "viewport_ms")]
+    if not keys:
+        return print("skip bench-io-cold-remote.png: real_cloud_io.json has no viewport data")
+    variants = [("cogzilla_c0", "cogzilla (default, 0 ms coalesce)", BLUE),
+                ("cogzilla_c3", "cogzilla (3 ms coalesce)", TEAL),
+                ("titiler", f"TiTiler {run.manifest.get('titiler.core') or ''} (10 workers)".replace("  ", " "), AMBER)]
+    get = lambda k, v, m: S(d, k, "variants", v, m)
+    cpu_x, rss_x, lat_x = [], [], []
+    lat_lbl, res_lbl = [], []
+    for k in keys:
+        name = CLOUD_NAMES.get(k, k)
+        t_cpu, c_cpu = get(k, "titiler", "cpu_s"), get(k, "cogzilla_c0", "cpu_s")
+        t_rss, c_rss = get(k, "titiler", "rss_peak_mib"), get(k, "cogzilla_c0", "rss_peak_mib")
+        r_cpu, r_rss, r_lat = ratio(t_cpu, c_cpu), ratio(t_rss, c_rss), ratio(get(k, "titiler", "viewport_ms"), get(k, "cogzilla_c0", "viewport_ms"))
+        for lst, r in ((cpu_x, r_cpu), (rss_x, r_rss), (lat_x, r_lat)):
+            if r:
+                lst.append(r)
+        lat_lbl.append(f"{name}\n{fx(r_lat)} faster" if r_lat else f"{name}\nno TiTiler run")
+        if t_rss and c_rss:
+            res_lbl.append(f"{name}\n{fmt_mem(med(c_rss))} vs {fmt_mem(med(t_rss))}\n{fx(r_cpu)} CPU\n{fx(r_rss)} RAM")
+        else:
+            res_lbl.append(f"{name}\n{fmt_mem(med(c_rss))} peak RSS\nno TiTiler run\n")
+    fig, axes = new_fig(1, 2, 16, 6.8)
+    ax = axes[0, 0]
+    grouped(ax, keys, variants, lambda k, v: get(k, v, "viewport_ms"), run, lambda v: f"{v:.0f}",
+            "Cold 4×4 viewport latency (ms)", lat_lbl)
+    h, l = swatches(variants)
+    top_legend(ax, h, l, "Cold 4×4 viewport latency (ms)", ncol=1)
+    ax = axes[0, 1]
+    grouped(ax, keys, variants, lambda k, v: get(k, v, "cpu_s"), run, lambda v: f"{v:.2f}",
+            "Total CPU-seconds (log scale)", res_lbl)
+    ax.set_yscale("log")
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+    ax.set_ylim(0.04, 40)
+    top_legend(ax, h, l, "Total CPU-seconds for the cold viewport + pan (log) · peak RSS below", ncol=1)
+    sub = "Cold 4×4 viewport (z11 COG / z4 Zarr, 16 tiles) then an 8-tile pan against public S3/GCS data, fresh process per trial."
+    if cpu_x and rss_x:
+        sub = (f"Real cloud data: cogzilla uses {rng(cpu_x)} less CPU and {rng(rss_x)} less peak RSS than TiTiler"
+               + (f", with {rng(lat_x)} lower cold-viewport latency. " if lat_x and min(lat_x) >= 1 else ". ")
+               + sub)
+    finish(fig, run, "bench-io-cold-remote.png", out, "Cold remote reads on real S3/GCS data", sub)
+
+
+def chart_io_synthetic(run: Run, out: Path):
+    io = run.load("io")
+    if not io:
+        return print("skip bench-io-cold-remote.png: io.json not found")
+    keys = [k for k in io if S(io, k, "cogzilla_coalesce0", "viewport_ms")]
+    if not keys:
+        return print("skip bench-io-cold-remote.png: io.json has no viewport data")
+    variants = [("cogzilla_coalesce0", "cogzilla (default)", BLUE),
+                ("cogzilla_coalesce1", "cogzilla COGZILLA_RANGE_COALESCE_MS=1", TEAL),
+                ("titiler", f"TiTiler {run.manifest.get('titiler.core') or ''}".strip(), AMBER)]
+    fig, axes = new_fig(1, 2, 14, 6.4)
+    sp, rq = [], []  # per-key (default speedup, opt-in speedup) / request reduction
+    for metric, ax, ylabel, fmt, lst in (("viewport_ms", axes[0, 0], "Cold 4×4 viewport latency (ms)", lambda v: f"{v:.0f}", sp),
+                                          ("viewport_reqs", axes[0, 1], "Origin HTTP requests (exact count)", lambda v: f"{v:.0f}", rq)):
+        get = lambda k, v, m=metric: S(io, k, v, m)
+        tl = []
+        for k in keys:
+            t = S(io, k, "titiler", metric)
+            r0, r1 = ratio(t, get(k, "cogzilla_coalesce0")), ratio(t, get(k, "cogzilla_coalesce1"))
+            lst.append((r0, r1))
+            word = "faster" if metric == "viewport_ms" else "fewer"
+            tl.append(f"{IO_NAMES.get(k, k)}\n{fx(r0)} {word}\n({fx(r1)} opt-in)" if t else f"{IO_NAMES.get(k, k)}\nno TiTiler ref")
+        grouped(ax, keys, variants, get, run, fmt, ylabel, tl)
+        h, l = swatches(variants)
+        top_legend(ax, h, l, ylabel, ncol=1)
+    r_ms = [r[0] for r in sp if r[0]]
+    r_rq = [r[0] for r in rq if r[0]]
+    sub = "cogzilla vs TiTiler on a cold start (fresh process, 25 ms RTT origin, nothing cached)."
+    if r_ms:
+        sub = (f"Cold 4×4 viewport is {rng(r_ms)} faster than TiTiler"
+               + (f" with {rng(r_rq)} fewer origin requests" if r_rq else "")
+               + " (fresh process, 25 ms RTT origin, nothing cached).")
+    finish(fig, run, "bench-io-cold-remote.png", out, "Cold remote reads: fewer round-trips, faster first paint", sub)
+
+
+# ---------------------------------------------------------------- chart 2: core scaling
+def chart_cpu(run: Run, out: Path):
+    cpu = run.load("cpu")
+    if not cpu:
+        return print("skip bench-concurrency-overload.png: cpu.json not found")
+    wls = list(dict.fromkeys(k.split("/")[0] for k in cpu))
+    fig, axes = new_fig(len(wls), 2, 13, 4.9 * len(wls) + 1.3)
+    variants = [("cogzilla", "cogzilla", BLUE), ("titiler", "TiTiler", AMBER)]
+    speed_txt = []
+    for r, wl in enumerate(wls):
+        cores = sorted({int(k.split("=")[1]) for k in cpu if k.startswith(wl + "/")})
+        key = lambda c: f"{wl}/cores={c}"
+        cmax = cores[-1]
+        for ci, (metric, ylabel) in enumerate((("req_per_s", "Throughput (req/s)"), ("p50_ms", "p50 latency (ms)"))):
+            ax = axes[r, ci]
+            hs, ls = [], []
+            for vid, name, color in variants:
+                h = line(ax, range(len(cores)), [S(cpu, key(c), vid, metric) for c in cores], color, run=run,
+                         marker="o" if vid == "cogzilla" else "s")
+                rss, cs = S(cpu, key(cmax), vid, "steady_rss_mib"), S(cpu, key(cmax), vid, "cpu_s_per_1k_tiles")
+                if h:
+                    hs.append(h)
+                    stats = (f"{med(rss):.0f} MiB RSS, {med(cs):.1f} CPU-s/1k" if rss and cs else "")
+                    ls.append(f"{name} @ {cmax} cores: {stats}" if stats else name)
+            ax.set_xticks(range(len(cores)), [str(c) for c in cores])
+            ax.set_xlabel("Cores pinned (taskset) · TiTiler workers = cores")
+            ax.set_ylabel(ylabel)
+            ax.margins(x=0.06, y=0.18)
+            ax.set_ylim(0, ax.get_ylim()[1] * 1.4)  # headroom so the callout never covers the 1..48-core curves
+            top_legend(ax, hs, ls, f"{CPU_NAMES.get(wl, wl)} — {ylabel.split(' (')[0].lower()}", ncol=1)
+            rr = ratio(S(cpu, key(cmax), "cogzilla", metric), S(cpu, key(cmax), "titiler", metric))
+            if rr:
+                if metric == "req_per_s":
+                    callout(ax, f"{cmax} cores: {fx(rr)} TiTiler throughput", "ul")
+                    speed_txt.append(rr)
+                else:
+                    callout(ax, f"{cmax} cores: {fx(1 / rr)} lower p50 vs TiTiler" if rr < 1 else f"{cmax} cores: {fx(rr)} TiTiler p50", "ul")
+    sub = "Throughput and p50 latency as cores scale, cogzilla vs TiTiler (uvicorn workers = cores), warm tiles, closed-loop load."
+    if speed_txt:
+        sub = f"At the largest core count cogzilla serves {rng(speed_txt)} TiTiler's throughput. " + sub
+    finish(fig, run, "bench-concurrency-overload.png", out, "Core scaling: throughput, latency, memory and CPU cost", sub)
+
+
+# ---------------------------------------------------------------- chart 3: AIMD + knobs
+def chart_aimd_knobs(run: Run, out: Path):
+    aimd, knobs = run.load("aimd"), run.load("knobs")
+    if not aimd and not knobs:
+        return print("skip bench-aimd-knobs.png: aimd.json and knobs.json not found")
+    fig, axes = new_fig(2, 2, 13, 9.2)
+    missing = []
+    variants = [("aimd_off", "AIMD off", SLATE), ("aimd_on", "AIMD on", BLUE)]
+
+    if aimd:
+        ks = sorted(aimd, key=num_key)
+        xs = list(range(len(ks)))
+        xl = [k.split("=")[-1] for k in ks]
+
+        def aimd_panel(ax, left, right, ttl, yl, yr, logy):
+            hs, ls = [], []
+            for vid, name, c in variants:
+                h = line(ax, xs, [S(aimd, k, vid, left) for k in ks], c, run=run, marker="o")
+                if h:
+                    hs.append(h); ls.append(f"{name} · {yl.split(' (')[0]}")
+            ax2 = ax.twinx()
+            ax2.spines["right"].set_visible(True)
+            ax2.grid(False)
+            for vid, name, c in variants:
+                h = line(ax2, xs, [S(aimd, k, vid, right) for k in ks], c, ls="--", marker="s", run=run)
+                if h:
+                    hs.append(h); ls.append(f"{name} · {yr.split(' (')[0]}")
+            ax.set_xticks(xs, xl)
+            ax.set_xlabel("Offered concurrency (closed-loop clients)")
+            ax.set_ylabel(yl + "  (solid)")
+            ax2.set_ylabel(yr + "  (dashed)")
+            if logy:
+                ax.set_yscale("log"); ax2.set_yscale("log")
+                for a in (ax, ax2):
+                    a.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+            else:
+                ax.set_ylim(bottom=0); ax2.set_ylim(bottom=0)
+            ax.margins(x=0.06, y=0.15); ax2.margins(y=0.15)
+            top_legend(ax, hs, ls, ttl, ncol=2)
+
+        aimd_panel(axes[0, 0], "p99_ms", "healthz_p99_ms", "A · Tail latency under overload", "Accepted-200 p99 (ms)", "/healthz p99 (ms)", True)
+        aimd_panel(axes[0, 1], "accepted_rps", "shed_pct", "B · Goodput vs load shedding", "Accepted 200 (req/s)", "429/503 shed (%)", False)
+    else:
+        missing.append("aimd.json")
+        for ax in axes[0]:
+            ax.axis("off")
+
+    cache, wmem = S(knobs, "cache_mb"), S(knobs, "working_mem_mb")
+
+    def cap_overlay(ax, xs, ks):
+        for x, k in zip(xs, ks):
+            pk, ok = S(wmem, k, "peak_rss_mib"), S(wmem, k, "ok_200")
+            if not pk:
+                continue
+            rejected = ok and med(ok) == 0
+            note = f"{med(pk):.0f} MiB" + ("\nrejected pre-alloc" if rejected else "")
+            ax.annotate(note, (x, med(pk)), xytext=(12, -6) if rejected else (0, -16), textcoords="offset points",
+                        ha="left" if rejected else "center", va="top", fontsize=7.5, color=INK)
+        return []
+
+    def knob_panel(ax, section, left, right, ttl, xlabel, yl, yr, lc, rc, xfmt, extra=None):
+        ks = sorted(section, key=num_key)
+        xs = list(range(len(ks)))
+        h1 = line(ax, xs, [S(section, k, *left) for k in ks], lc, run=run, marker="o")
+        ax2 = ax.twinx()
+        ax2.spines["right"].set_visible(True)
+        ax2.grid(False)
+        h2 = line(ax2, xs, [S(section, k, *right) for k in ks], rc, ls="--", marker="s", run=run)
+        ax.set_xticks(xs, [xfmt(k) for k in ks])
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel(yl + "  (solid)", color=lc)
+        ax2.set_ylabel(yr + "  (dashed)", color=rc)
+        ax.set_ylim(bottom=0); ax2.set_ylim(bottom=0)
+        ax.margins(x=0.08, y=0.15); ax2.margins(y=0.15)
+        if extra:
+            extra(ax, xs, ks)
+        top_legend(ax, [h for h in (h1, h2) if h], [l for h, l in ((h1, yl), (h2, yr)) if h], ttl, ncol=2)
+        return ax2
+
+    if cache:
+        knob_panel(axes[1, 0], cache, ("req_per_s",), ("steady_rss_mib",), "C · --cache-mb sweep", "--cache-mb",
+                   "Throughput (req/s)", "Steady RSS (MiB)", BLUE, SLATE, lambda k: "off" if num_key(k) == 0 else k)
+    else:
+        missing.append("knobs.json[cache_mb]"); axes[1, 0].axis("off")
+    if wmem:
+        ax2 = knob_panel(axes[1, 1], wmem, ("peak_rss_mib",), ("backpressure_413_503",), "D · working-memory cap vs peak RSS under bulk flood",
+                         "Working-memory cap (MiB)", "Peak RSS (MiB)", "Rejected 413/503 (requests)", BLUE, RED,
+                         lambda k: f"{k} MiB", extra=cap_overlay)
+        ax2.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 1000:g}k"))
+    else:
+        missing.append("knobs.json[working_mem_mb]"); axes[1, 1].axis("off")
+    if missing:
+        print(f"note: bench-aimd-knobs.png missing {', '.join(missing)} - those panels left blank")
+
+    sub = "Adaptive concurrency limiting (A, B) and the cache and working-memory knobs (C, D), cogzilla only, 4-core pin for AIMD."
+    if aimd:
+        hi = sorted(aimd, key=num_key)[-1]
+        off, on = S(aimd, hi, "aimd_off", "healthz_p99_ms"), S(aimd, hi, "aimd_on", "healthz_p99_ms")
+        r = ratio(off, on)
+        if r and r > 1:
+            sub = f"At {hi.split('=')[-1]} offered clients AIMD keeps /healthz p99 {fx(r)} lower ({med(on):.0f} vs {med(off):.0f} ms). " + sub
+    finish(fig, run, "bench-aimd-knobs.png", out, "Overload control and tuning knobs", sub)
+
+
+# ---------------------------------------------------------------- chart 4: GPU vs CPU
+def chart_gpu(run: Run, out: Path):
+    gpu = run.load("gpu")
+    if not gpu:
+        return print("skip bench-gpu-vs-cpu.png: gpu.json not found")
+    # Drop degenerate workloads (e.g. a bad bbox URL returning an error page in <0.5 ms).
+    keys = [k for k, v in gpu.items()
+            if min((med(S(v, vid, "p50_ms")) for vid in v), default=0) >= 0.5]
+    if not keys:
+        return print("skip bench-gpu-vs-cpu.png: no workload with median p50 >= 0.5 ms")
+    gname = (run.manifest.get("gpu") or "GPU").splitlines()[0]
+    cname = (run.manifest.get("cpu_model") or "CPU").replace("AMD ", "").replace(" 24-Core Processor", "").replace("-Core Processor", "")
+    variants = [("gpu_never", f"CPU ({cname})", SLATE), ("gpu_auto", f"{gname} (Vulkan)", TEAL)]
+    fig, axes = new_fig(1, 2, 13, 6.2)
+    sp = []
+    for ax, metric, ylabel, fmt, up in ((axes[0, 0], "req_per_s", "Throughput (req/s)", lambda v: f"{v:.0f}", True),
+                                         (axes[0, 1], "p99_ms", "p99 latency (ms)", lambda v: f"{v:.0f}", False)):
+        get = lambda k, v, m=metric: S(gpu, k, v, m)
+        tl = []
+        for k in keys:
+            g, c = get(k, "gpu_auto"), get(k, "gpu_never")
+            r = ratio(g, c) if up else ratio(c, g)
+            if up and r:
+                sp.append(r)
+            tl.append(f"{GPU_NAMES.get(k, k)}\n{fx(r)} {'throughput' if up else 'lower p99'}")
+        grouped(ax, keys, variants, get, run, fmt, ylabel, tl)
+        h, l = swatches(variants)
+        top_legend(ax, h, l, ylabel, ncol=1)
+    sub = "cogzilla-server with COGZILLA_GPU_POLICY=auto vs never on the same host, warm tiles."
+    if sp:
+        sub = f"GPU delivers {rng(sp)} the CPU throughput across these workloads. " + sub
+    finish(fig, run, "bench-gpu-vs-cpu.png", out, "GPU (Vulkan) vs CPU rendering", sub, gpu=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--results", type=Path, default=ROOT / "benches/results/v0.15-thales")
+    ap.add_argument("--out", type=Path, default=ROOT / "assets")
+    a = ap.parse_args()
+    if not a.results.is_dir():
+        ap.error(f"results directory not found: {a.results}")
+    a.out.mkdir(parents=True, exist_ok=True)
+    if not (a.results / "manifest.json").exists():
+        print("warning: manifest.json missing; footers will lack provenance")
+    for fn in (chart_io, chart_cpu, chart_aimd_knobs, chart_gpu):
+        run = Run(a.results)  # fresh counters per chart
+        fn(run, a.out)
 
 
 if __name__ == "__main__":
-    ASSETS.mkdir(parents=True, exist_ok=True)
-    render_titiler_scaling()
-    render_gpu_and_overload()
-    render_s3_cache_scaling()
-    print(f"Wrote 3 publication-grade benchmark charts to {ASSETS}")
+    main()

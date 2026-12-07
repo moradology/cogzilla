@@ -2,7 +2,7 @@
 
 Async range-read storage backends (HTTP/2, S3, GCS, Azure Blob, local `mmap`), request coalescing, adaptive AIMD concurrency limiting, and multi-tier byte/disk caching for [Cogzilla](https://github.com/moradology/cogzilla).
 
-Powers zero-copy remote and local Cloud Optimized GeoTIFF (COG) and object-store reads across `cogzilla-tiler`, `cogzilla-catalog`, `cogzilla-zonal`, and `cogzilla-server`, with a target-portable `ByteStore` trait that also supports `wasm32`.
+Powers zero-copy remote and local Cloud Optimized GeoTIFF (COG) and object-store reads across `cogzilla-tiler`, `cogzilla-catalog`, and `cogzilla-server`, with a target-portable `ByteStore` trait that also supports `wasm32`.
 
 ## Main Public Entry Points
 

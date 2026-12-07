@@ -1,7 +1,9 @@
 /target
 /benches/.venv
 /benches/fixtures
-/benches/results
+/benches/results/*
+!/benches/results/v0.15-thales/
+!/benches/results/v0.15-thales/*.json
 /examples/wasm-demo/pkg
 crates/cogzilla-py/python/cogzilla/*.so
 crates/cogzilla-py/python/cogzilla/*.pyd

@@ -16,7 +16,7 @@ cargo build --release -p cogzilla-server
 | Flag | Default | Meaning |
 | :--- | :--- | :--- |
 | `--bind` | `127.0.0.1:8080` | Listen address. The Docker image fixes this to `0.0.0.0:8080`; remap the port with `-p`. |
-| `--cache-mb` | `256` | Decoded-block cache size in MiB (Tier 1, RAM; overrides `COGZILLA_CACHE_MB`). Also sizes the Tier 1.5 compressed-in-RAM `RawBlockCache` to `cache_mb / 2` — see [cache-tiers.md](cache-tiers.md) and [the cache note](benchmarks.md#what-these-numbers-do-and-dont-say). |
+| `--cache-mb` | `256` | Decoded-block cache size in MiB (Tier 1, RAM; overrides `COGZILLA_CACHE_MB`). Also sizes the Tier 1.5 compressed-in-RAM `RawBlockCache` to `cache_mb / 2` — see [cache-tiers.md](cache-tiers.md) and [the cache note](benchmarks.md#3-memory-overload-and-resource-knobs). |
 | `--tile-cache-mb` | `0` | Optional encoded-tile LRU micro-cache in MiB (Tier 0, RAM; overrides `COGZILLA_TILE_CACHE_MB`; `0` keeps request-level singleflight deduplication enabled with no retention). |
 | `--disk-cache-dir` | | Directory for persistent compressed-block cache (Tier 2, local disk/NVMe; overrides `COGZILLA_DISK_CACHE_DIR`). |
 | `--disk-cache-mb` | `0` | Maximum Tier 2 disk cache size in MiB (overrides `COGZILLA_DISK_CACHE_MB`; `0` disables Tier 2). |

@@ -10,38 +10,53 @@
 
 **A COG, STAC, MosaicJSON & Zarr tile server that speaks TiTiler's API, without GDAL.** Written in Rust. Point your map client at a new base URL and keep everything else.
 
-| Against TiTiler 2.4 / `titiler.xarray` (CPU-only, encoded-tile cache off) | `cogzilla` | TiTiler (`10w`) | Gain & source |
+## Benchmarks at a glance
+
+Every number below comes from one commit (`c1152078`) on one machine (AMD Threadripper 3960X, 24 cores / 48 threads, plus an RTX 3090 Ti), measured against TiTiler 2.5.0. Each cell is the median of 5 interleaved runs with the middle-half spread (p25–p75) in brackets. Cold cloud rows use a fresh process with empty caches; warm local CPU, GPU and AIMD rows use a pre-warmed block cache and `--tile-cache-mb 0`. Method, raw data and the places we are close or slower are in [docs/benchmarks.md](docs/benchmarks.md).
+
+| What we measured | `cogzilla` | TiTiler 2.5 | Result |
 | :--- | ---: | ---: | :--- |
-| **Cold 4×4 COG viewport** (16 tiles, 25 ms S3 RTT, 4 fixtures) | **80–86 ms** (`7–35` reqs) | 261–318 ms (`42–108` reqs) | **3.1–3.7× faster, 3–6× fewer reqs** ([25 ms blobstore](docs/benchmarks.md#cold-remote-blobstore-25-ms-s3gcs-rtt-cog--zarr)) |
-| **Cold 4×4 COG viewport** *(opt-in `COALESCE_MS=1`)* | **78–87 ms** (`2–17` reqs) | 261–318 ms (`42–108` reqs) | **3.0–3.9× faster, 6–32× fewer reqs** ([25 ms blobstore](docs/benchmarks.md#cold-remote-blobstore-25-ms-s3gcs-rtt-cog--zarr)) |
-| **Interactive COG pan** (8 edge tiles, 25 ms RTT, 4 fixtures) | **8–78 ms** (`0–6` reqs) | 88–242 ms (`13–34` reqs) | **up to 30× faster, 2.5–9.3× less egress** ([25 ms blobstore](docs/benchmarks.md#cold-remote-blobstore-25-ms-s3gcs-rtt-cog--zarr)) |
-| **Cold 4×4 Remote Zarr v2** viewport / pan (25 ms RTT, vs `titiler.xarray`) | **31 reqs / 80 ms pan** | 160 reqs / 193 ms pan | **5.2× fewer reqs, 2.4× faster pan** ([Zarr blobstore](docs/benchmarks.md#remote-zarr-v2--zarr-v3-sharded-25-ms-blobstore-rtt)) |
-| CPU per 1,000 tiles, cold miss (real S3 COGs, Apple M5) | **13.2 CPU-s** | 56.0 CPU-s | **4.3× less** ([S3](docs/benchmarks.md#real-cogs-on-s3)) |
-| CPU per 1,000 tiles, cached blocks (real S3 COGs, Apple M5) | **1.7 CPU-s** | 55.3 CPU-s | **32× less** ([S3](docs/benchmarks.md#real-cogs-on-s3)) |
-| Warm `256²` Mercator PNG over HTTP (Apple M5 `10C` / Linux `4 vCPU`, `c=32`) | **13,195 / 3,363 req/s** | 180 / 85 req/s | **73.4× / 39.8×** ([COGMARK](docs/benchmarks.md#local-fixtures-warm-cache)) |
-| Warm `256²` RGB Bilinear PNG over HTTP (3960X `48T` / M5 `10C`) | **7,622 / 8,427 req/s** | 952 / 419 req/s | **8–20×** ([core scaling](docs/benchmarks.md#live-http-core--worker-scaling-cogzilla-vs-titiler-24)) |
-| Warm `512²` RGB Lanczos3 JPEG (`c=32`, 3960X `48T` / M5 `10C`) | **7,908 / 5,502 req/s** | 240 / 104 req/s | **33–53×** ([core scaling](docs/benchmarks.md#live-http-core--worker-scaling-cogzilla-vs-titiler-24)) |
-| Reprojected UTM RGB / STAC band-math tile (M5, 1 core, warm) | **1.17 / 0.96 ms** | 50.30 / 44.64 ms | **43× / 46.5×** ([diff oracle](docs/benchmarks.md#live-titiler-24-differential-oracle-endpoint-latency--parity)) |
-| GeoJSON polygon statistics / 3-asset STAC point (M5, 1 core, warm) | **1.49 / 0.24 ms** | 111.95 / 18.00 ms | **75× / 75.6×** ([diff oracle](docs/benchmarks.md#live-titiler-24-differential-oracle-endpoint-latency--parity)) |
-| Memory at idle (M5, 1 process vs 10 TiTiler workers) | **4 MiB** | 1,112 MiB | **278× less** ([S3](docs/benchmarks.md#real-cogs-on-s3)) |
+| **Cold real S3 COGs**: first 4×4 view and pan, Sentinel-2 TCI / USGS 3DEP (3 ms request merging, opt-in via `COGZILLA_RANGE_COALESCE_MS=3`) | view **1,229** [1,131–1,301] / **1,186** [1,163–1,230] ms; pan **262** / **651** ms | view 1,962 / 2,651 ms; pan 736 / 1,605 ms | **1.6–2.2× faster views, 2.5–2.8× faster pans** |
+| **Cold real cloud Zarr v2**: Google ARCO-ERA5 on GCS, first 4×4 view and pan (0 ms merging, the default) | view **658** [655–663] ms; pan **41** [38–41] ms | view 1,963 ms; pan 795 ms | **3.0× faster view, about 20× faster pan** |
+| **Warm 256² RGB Bilinear PNG**, 48 cores | **12,283** req/s, **2.2** CPU-s per 1k tiles | 556 req/s, 49.6 CPU-s per 1k | **22× the throughput, 23× less CPU per tile** |
+| **Warm 512² RGB Lanczos3 JPEG**, 48 cores | **4,312** req/s, **6.5** CPU-s per 1k tiles | 325 req/s, 91.8 CPU-s per 1k | **13× the throughput, 14× less CPU per tile** |
+| **Memory under load** | 201–262 MiB (48 cores); 62–141 MiB (real cloud cold, datasets with a TiTiler baseline; 158–159 MiB on NOAA GFS) | 9.1 GiB (48 cores); 2.0–2.3 GiB (real cloud cold, datasets with a TiTiler baseline) | **about 36–46× (summed worker RSS) less** at 48 cores |
+| **Overload**: 256 clients on 4 cores, p99 latency of served requests, protection on vs off | **104** ms with protection on | 361 ms with protection off (`cogzilla`, not TiTiler) | **3.5× lower tail**; trade-off: AIMD sheds 98.5% of excess attempts and holds goodput at 640 req/s (unprotected p99 361 ms) |
+| **GPU band math** (512² expression PNG, RTX 3090 Ti vs 48-thread CPU) | **7,412** req/s with GPU | 4,807 req/s CPU only (`cogzilla`, not TiTiler) | **1.5× throughput** |
 
-The wins are **not** just on already-cached data. On cold remote blobstore reads (`25 ms` S3/GCS RTT), `cogzilla` cuts viewport latency **3–4×**, origin HTTP requests **3–32×**, and cloud egress **2.5–9.3×** through single-process shared singleflight, `32 KiB` range-gap coalescing with L2 gap-block stashing, exponential IFD prefetch, 1-RTT Zarr v3 suffix reads (`Range: bytes=-N`), and opt-in cross-request range coalescing (`COGZILLA_RANGE_COALESCE_MS=1`). For CPU capacity planning behind a CDN on uncached misses, budget with the **4.3×** CPU row; the larger **20–73×** throughput multiples need the block cache to hold your working set. Full tables, commit SHAs, hardware specs, reproduction commands (`benches/cogmark`, `benches/titiler_diff_oracle.py`, `e2e_realistic_workload_bench`), and caveats are in [docs/benchmarks.md](docs/benchmarks.md) and [docs/gpu-benchmarks.md](docs/gpu-benchmarks.md).
+The last two rows compare `cogzilla` with itself (feature on vs off), not with TiTiler.
+
+### Why I/O stays lean
+
+The slowest part of a tile server on cloud data is waiting for the network. `cogzilla` asks for fewer, larger pieces of a file, shares in-flight downloads between requests so the same bytes are never fetched twice, and can optionally merge nearby requests that arrive within a few milliseconds (`COGZILLA_RANGE_COALESCE_MS`). On real public data, first views are 1.4–3.0× faster and later pans 2.5–20× faster. The Copernicus DEM bucket is the exception: the network dominates and both servers are about equal ([details](docs/benchmarks.md#4-honest-caveats-where-we-are-close-or-slower)).
 
 <p align="center">
-  <img src="assets/bench-concurrency-overload.png" alt="cogzilla vs TiTiler 2.4 throughput and latency scaling on 256x256 RGB Bilinear PNG and 512x512 RGB Lanczos3 JPEG across Apple M5 and Threadripper 3960X" width="100%" />
+  <img src="assets/bench-io-cold-remote.png" alt="Cold first view and pan on real public S3 COGs, Google ARCO-ERA5 Zarr v2 and NOAA GFS Zarr v3: cogzilla with 0 ms and 3 ms request merging against TiTiler 2.5" width="100%" />
+</p>
+
+### Why CPU stays fast
+
+Every tile is decoded, resampled and encoded in native Rust code with no Python or GDAL in the request path, and results for neighbouring tiles share work. A tile costs about 2–7 CPU-seconds per 1,000 tiles instead of 33–92, and adding cores keeps adding throughput: from 1 to 48 hardware threads `cogzilla` goes from 587 to 12,283 PNG tiles per second.
+
+<p align="center">
+  <img src="assets/bench-concurrency-overload.png" alt="Throughput, median latency, CPU cost per 1,000 tiles and memory for cogzilla and TiTiler 2.5 as cores scale from 1 to 48" width="100%" />
+</p>
+
+### Why memory and tail latency stay flat
+
+`cogzilla` is one process whose memory use is set by its caches, while TiTiler runs one worker per core and each worker holds its own copy of everything. When more requests arrive than the server can finish, an adaptive limit (AIMD) turns the excess away early with `429` instead of queueing it, so requests that are accepted stay fast. Two settings bound memory: `--cache-mb` limits the block cache and `COGZILLA_MAX_WORKING_MEM_MB` limits transient working-memory reservations (neither is a cap on total OS RSS).
+
+<p align="center">
+  <img src="assets/bench-aimd-knobs.png" alt="Overload protection on vs off from 4 to 256 clients, throughput and memory against the cache-size setting, and the working-memory cap" width="100%" />
 </p>
 
 <details>
-<summary><strong>GPU Acceleration (wgpu Metal &amp; Vulkan) &amp; Live HTTP AIMD Overload Protection</strong></summary>
-<p align="center">
-  <img src="assets/bench-workload-contention.png" alt="GPU acceleration across heavy single-request endpoints, sustained soak p50 latency, and live HTTP AIMD overload goodput and latency" width="100%" />
-</p>
-</details>
+<summary><strong>GPU (Vulkan / Metal)</strong>: where it helps and where the CPU already matches it</summary>
 
-<details>
-<summary><strong>Cloud Storage Caching — Real S3 COGs &amp; Verified GDAL Range-Request Behavior</strong></summary>
+The GPU is used automatically when a hardware adapter is found, and the server falls back to the CPU otherwise. On this host it speeds up band-math tiles by 1.5× and does not change 512² JPEG tiles, where the 48-thread CPU is already as fast; it also adds 457–558 MiB of additional process RSS. Full results in [docs/gpu-benchmarks.md](docs/gpu-benchmarks.md).
+
 <p align="center">
-  <img src="assets/bench-s3-cache-scaling.png" alt="Real S3 COGs measured cold miss vs warm cache CPU cost and controlled HTTP Range origin verification" width="100%" />
+  <img src="assets/bench-gpu-vs-cpu.png" alt="RTX 3090 Ti Vulkan against 48-thread Threadripper CPU on 512 by 512 JPEG and band-math tiles" width="100%" />
 </p>
 </details>
 
@@ -49,7 +64,7 @@ The wins are **not** just on already-cached data. On cold remote blobstore reads
   <img src="assets/terrain-gallery.jpg" alt="Mt. Rainier rendered six ways by cogzilla: colormapped elevation, hillshade, slope, aspect, Terrarium RGB and Mapbox Terrain-RGB" width="100%" />
 </p>
 
-Mt. Rainier from the public Copernicus 30 m DEM on S3, six ways from one file: colormapped elevation, hillshade, slope, aspect, and the Terrarium and Mapbox Terrain-RGB encodings that drive 3D terrain in MapLibre. Nothing is pre-rendered: every tile is resampled, shaded, colormapped and encoded when it is requested — measured at **3,372 hillshade tiles/s** (`9.3 ms` median, `19.5 ms` p99 at `c=32`, encoded-tile cache off) on an Apple M5 once source blocks are cached ([terrain benchmark](docs/benchmarks.md#terrain-rendering-throughput)).
+Mt. Rainier from the public Copernicus 30 m DEM on S3, six ways from one file: colormapped elevation, hillshade, slope, aspect, and the Terrarium and Mapbox Terrain-RGB encodings that drive 3D terrain in MapLibre. Nothing is pre-rendered: every tile is resampled, shaded, colormapped and encoded when it is requested.
 
 ## Try the demo
 
@@ -75,7 +90,7 @@ Request tiles from any COG over HTTP, S3, GCS or Azure Blob:
 GET http://localhost:8080/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url=s3://your-bucket/your.tif
 ```
 
-Prebuilt binaries for Linux and macOS (x86_64 and arm64) and native **AWS Lambda** `bootstrap` zips (`provided.al2023`, arm64 & x86_64 — see the [AWS Lambda deploy guide](deploy/lambda/README.md)) are on the [releases page](https://github.com/moradology/cogzilla/releases/latest).
+Prebuilt binaries for Linux and macOS (x86_64 and arm64) and ready-to-deploy **AWS Lambda** zips (see the [AWS Lambda deploy guide](deploy/lambda/README.md)) are on the [releases page](https://github.com/moradology/cogzilla/releases/latest).
 
 ### Install with Cargo
 
@@ -111,6 +126,17 @@ cogzilla-ml inspect /path/to/local-or-remote.tif --json
 
 **Building from a source checkout:** Run `cargo build --release -p cogzilla-server` (or `-p cogzilla-lambda`, `-p cogzilla-ml`). Note that [`.cargo/config.toml`](.cargo/config.toml) sets `-C target-cpu=native` for local workspace builds, so binaries built from a checkout are tuned to the build host and are **not portable** to older CPUs; for portable binaries, override `RUSTFLAGS=""` (or set an explicit `-C target-cpu=...`) or build via the `Dockerfile`.
 
+## Embed as a library
+
+The HTTP layer is a normal Rust crate, so you can mount the same routes inside your own `axum` or `tower` app instead of running a separate server:
+
+```toml
+[dependencies]
+cogzilla-api = "0.14"
+```
+
+See [`crates/cogzilla-api`](crates/cogzilla-api/README.md) for the `Api` and `TileEngine` entry points and slim feature sets (no GPU, no pgSTAC).
+
 ## What it does
 
 - **TiTiler's routes**: `/cog` (including `/cog/wms` & `/cog/viewer`), `/stac`, `/mosaicjson`, `/mosaic` (STAC-GeoParquet), `/zarr` (Zarr v2 & v3, sharding, Icechunk, Kerchunk JSON/Parquet, Blosc/zstd/gzip/zlib/lz4/pcodec, CF `grid_mapping` & time `sel`, GeoZarr/OME-Zarr multiscales), `/pmtiles`, `/algorithms` (35 algorithms), `/colorMaps`, `/tileMatrixSets`, and optional [pgSTAC](docs/api.md#pgstac) (`/searches`, `/collections`), with tiles, TileJSON, WMTS, WMS, previews, crops, point/profile queries, OGC Maps, and statistics.
@@ -118,11 +144,11 @@ cogzilla-ml inspect /path/to/local-or-remote.tif --json
 - **Rendering per request**: rescaling, all 211 `rio-tiler` colormaps, all 15 GDAL resampling methods, band math (`expression=` or presets such as `ndvi`), multi-file composites and mosaics, plus automatic `wgpu` GPU acceleration (Metal/Vulkan) with silent CPU fallback.
 - **Terrain**: hillshade, multidirectional hillshade, shaded relief, slope, aspect, curvature, TRI/roughness/TPI, sky-view factor, openness, cast shadows, and vector contours/isobands/polygonize, plus Terrarium and Terrain-RGB tiles for 3D maps.
 - **Cloud storage**: S3, GCS, Azure Blob and plain HTTP, configured with the same environment variables as GDAL.
-- **Operations & runtimes**: a 22-crate modular Rust workspace (`cogzilla-tiler` core facade powering the embeddable `cogzilla-api` HTTP library, `cogzilla-server`, `cogzilla-lambda`, `cogzilla-wasm` browser/WASM renderer, `cogzilla-ml` GeoAI CLI, and `cogzilla-py` Python bindings with NumPy/DLPack/Arrow C Stream) with no GDAL or Python required at runtime, multi-tier RAM/disk caching, lock-free AIMD admission control, `ETag` and `Cache-Control` headers, and Prometheus metrics.
+- **Operations & runtimes**: a 23-crate Rust workspace that builds a server, an AWS Lambda function, a browser (WASM) renderer, a GeoAI command-line tool and Python bindings. None of them need GDAL or Python at runtime. It also has RAM and disk caches, automatic overload protection, `ETag` and `Cache-Control` headers, and Prometheus metrics.
 
 ## Coming from TiTiler
 
-Change the base URL. The `/cog`, `/stac`, `/mosaicjson`, `/zarr`, `/algorithms`, `/colorMaps`, and `/tileMatrixSets` routes pass **1,462** live reference-compared differential checks against pinned TiTiler 2.4.1 (`rio-tiler 9.4.14`), `titiler.xarray`, and `titiler.mosaic` (**193** in `benches/titiler_diff_oracle.py` + **1,269** in `benches/adversarial_diff_oracle.py`), plus **297** structural/self-checked cases (**1,759** total in nightly CI). Outputs are the same picture, not necessarily the same bytes.
+Change the base URL. The `/cog`, `/stac`, `/mosaicjson`, `/zarr`, `/algorithms`, `/colorMaps` and `/tileMatrixSets` routes pass 1,462 live comparison checks against TiTiler 2.4.1, `titiler.xarray` and `titiler.mosaic` (plus 297 self-checks, run nightly). Outputs are the same picture, not necessarily the same bytes.
 
 `cogzilla` is not a general replacement. Its [pgSTAC support](docs/api.md#pgstac) covers titiler-pgstac's search, collection and item routes with [some options still missing](docs/api.md#not-there-yet), it has no custom Python algorithms or readers, and it only reads GeoTIFFs in the [coordinate systems it can place exactly](docs/api.md#coordinate-systems). For anything else, use TiTiler. A TiTiler option that `cogzilla` does not implement returns a `400` or `422` rather than being ignored; intentional differences are documented in [docs/titiler-divergences.md](docs/titiler-divergences.md) and [docs/api.md](docs/api.md#notes-on-titiler-compatibility).
 
@@ -137,9 +163,9 @@ Change the base URL. The `/cog`, `/stac`, `/mosaicjson`, `/zarr`, `/algorithms`,
 | [Running and configuring](docs/configuration.md) | Flags, cache sizing, GPU/AIMD tuning, cloud credentials, pgSTAC, and operational endpoints |
 | [HA Docker Compose + NGINX](examples/ha-nginx/README.md) | Two-node cluster with consistent-hash routing on `?url=` and automatic failover |
 | [AWS Lambda](deploy/lambda/README.md) | One-command deploy script, SAM template, and Terraform snippet |
-| [Benchmarks](docs/benchmarks.md) | Where each number comes from and what it does not show |
-| [GPU benchmarks](docs/gpu-benchmarks.md) | Metal/Vulkan GPU continuous batching and sustained map-server soak benchmarks |
-| [How it works](docs/architecture.md) | Why there is no GDAL, the 22-crate workspace graph, `DatasetReader`, CI boundary checks, and pipeline stages |
+| [Benchmarks](docs/benchmarks.md) | Method, raw results and honest caveats for every number above |
+| [GPU benchmarks](docs/gpu-benchmarks.md) | RTX 3090 Ti Vulkan against the 48-thread CPU, and how GPU batching works |
+| [How it works](docs/architecture.md) | Why there is no GDAL, the 23-crate workspace graph, `DatasetReader`, CI boundary checks, and pipeline stages |
 | [Glossary & naming conventions](docs/glossary.md) | Canonical vocabulary (block/tile/strip, slab, window, store, source, bounds, CRS/GeoBox) and public type suffix rules |
 | [Cache architecture](docs/cache-tiers.md) | Tier 0–2 block/tile caches, Zarr/PMTiles/catalog/GPU caches, freshness, and invalidation |
 | [Zarr integration](docs/zarr-integration.md) | Zarr v2/v3, sharding, Icechunk, Kerchunk JSON/Parquet, curvilinear grids, and safety caps |
