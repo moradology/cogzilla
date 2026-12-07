@@ -27,14 +27,14 @@ impl std::fmt::Debug for CachedZarrStore {
     }
 }
 
-pub(crate) type HierarchyFlightGuard<'a> = crate::epoch_guard::EpochFlight<'a, String>;
+pub(crate) type HierarchyFlightGuard<'a> = cogzilla_io::EpochFlight<'a, String>;
 
 /// `EntryBudget`/`EvictTarget`-bounded + singleflight-deduplicated Zarr hierarchy cache.
 pub struct ZarrHierarchyCache {
     map: SyncMap<String, CachedZarrStore>,
     /// Serializes miss-path epoch-checked publication against `clear()` without touching the
     /// warm hit path (#1663).
-    epoch_guard: crate::epoch_guard::EpochGuard<String>,
+    epoch_gate: cogzilla_io::EpochGate<String>,
     budget: EntryBudget,
 }
 
@@ -56,7 +56,7 @@ impl ZarrHierarchyCache {
     pub fn new() -> Self {
         Self {
             map: SyncMap::new(),
-            epoch_guard: crate::epoch_guard::EpochGuard::new(),
+            epoch_gate: cogzilla_io::EpochGate::new(),
             budget: EntryBudget::new(crate::block_store::DEFAULT_MAX_OPEN_URIS as u64),
         }
     }
@@ -73,16 +73,16 @@ impl ZarrHierarchyCache {
 
     #[inline(always)]
     pub fn inflight_len(&self) -> usize {
-        self.epoch_guard.inflight_len()
+        self.epoch_gate.inflight_len()
     }
 
     #[inline(always)]
     pub(crate) fn clear_epoch(&self) -> u64 {
-        self.epoch_guard.epoch()
+        self.epoch_gate.epoch()
     }
 
     pub fn clear(&self) {
-        self.epoch_guard.clear_with(|| self.map.clear());
+        self.epoch_gate.clear_with(|| self.map.clear());
     }
 
     /// Remove a single cached hierarchy entry by store URL without flushing unrelated stores (#1686).
@@ -104,13 +104,13 @@ impl ZarrHierarchyCache {
         entry: CachedZarrStore,
         max_entries: usize,
     ) -> bool {
-        self.epoch_guard
-            .publish_if_epoch(expected_epoch, || self.insert_and_evict(key, entry, max_entries))
+        self.epoch_gate
+            .publish_if(expected_epoch, || self.insert_and_evict(key, entry, max_entries))
             .is_some()
     }
 
     pub(crate) async fn lock_inflight(&self, url: &str) -> HierarchyFlightGuard<'_> {
-        self.epoch_guard.lock_inflight(&url.to_string()).await
+        self.epoch_gate.lock_flight(&url.to_string()).await
     }
 
     pub(crate) fn commit_revalidated_refs<R>(
