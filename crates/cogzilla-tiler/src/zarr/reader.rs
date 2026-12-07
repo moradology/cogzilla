@@ -404,6 +404,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             nodata: self.asset.meta.effective_nodata(),
             band_descriptions: vec![self.asset.variable.clone()],
             crs: Some(self.asset.geo.crs.model.clone()),
+            native_affine: None,
         }
     }
 

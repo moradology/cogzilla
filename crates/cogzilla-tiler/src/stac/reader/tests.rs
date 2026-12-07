@@ -13,6 +13,7 @@ fn sample_info(bounds: [f64; 4], sample_type: SampleType, width: u32, height: u3
         nodata: Some(-9999.0),
         band_descriptions: vec!["raw".into()],
         crs: Some(CrsModel::Geographic),
+        native_affine: None,
     }
 }
 

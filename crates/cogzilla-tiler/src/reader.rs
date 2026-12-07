@@ -198,6 +198,10 @@ impl<S: DatasetStore> DatasetReader for Dataset<S> {
         dispatch_dataset!(self, r => r.render(geobox, plan).await)
     }
 
+    async fn render_target(&self, target: &Target, plan: &RenderPlan) -> Result<EncodedOutput, TilerError> {
+        dispatch_dataset!(self, r => r.render_target(target, plan).await)
+    }
+
     async fn point(&self, lon: f64, lat: f64, opts: &PointOpts) -> Result<PointResult, TilerError> {
         dispatch_dataset!(self, r => r.point(lon, lat, opts).await)
     }
@@ -230,6 +234,14 @@ impl<R: DatasetReader> DatasetReader for Arc<R> {
         plan: &RenderPlan,
     ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
         (**self).render(geobox, plan)
+    }
+
+    fn render_target(
+        &self,
+        target: &Target,
+        plan: &RenderPlan,
+    ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
+        (**self).render_target(target, plan)
     }
 
     fn point(

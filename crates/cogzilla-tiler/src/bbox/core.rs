@@ -319,11 +319,11 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
 ) -> Result<BboxRenderOutput, TilerError> {
     let BboxRenderRequest {
         ref mut bbox,
-        dst_crs,
+        mut dst_crs,
         native_preview,
         width,
         height,
-        poly_mask,
+        mut poly_mask,
         style: bands,
         resample,
         format,
@@ -340,7 +340,11 @@ async fn render_bbox_core_with_ortho_inner<S: CogBlockStore>(
             cogs.len()
         )));
     }
-    if !native_preview {
+    if native_preview {
+        // CRS and polygon mask do not apply in native preview; ignore setter order.
+        dst_crs = &WGS84;
+        poly_mask = None;
+    } else {
         *bbox = crate::geo::normalize_render_bbox(*bbox, dst_crs)?;
     }
     let _ = crate::output::product::ValidatedProduct::classify(

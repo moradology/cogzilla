@@ -302,6 +302,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 nodata: None,
                 band_descriptions: Vec::new(),
                 crs: None,
+                native_affine: None,
             };
         };
         let ortho = crate::ortho::OrthoOptions::default();
@@ -602,6 +603,7 @@ fn build_multi_cog_dataset_info(
         nodata: primary.index.nodata.map(f64::from),
         band_descriptions,
         crs,
+        native_affine: None,
     }
 }
 

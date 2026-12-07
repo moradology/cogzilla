@@ -336,7 +336,7 @@ pub async fn render_stac_bbox_opt_with_ortho<S: CogBlockStore>(
     if let Some(ab) = slot_bands {
         render_multi_asset_bbox_with_ortho(tiler, cogs, ab, req).await
     } else if req.native_preview {
-        render_bbox_with_request(tiler, cogs, &req.native_preview()).await
+        render_bbox_with_request(tiler, cogs, &req.native_preview().ortho(&crate::ortho::OrthoOptions::default())).await
     } else {
         render_bbox_with_request(tiler, cogs, req).await
     }

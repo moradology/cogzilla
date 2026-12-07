@@ -808,9 +808,13 @@ impl RenderPlan {
         })
     }
 
-    /// Raw multi-band selection of 1-based `bands_1based` (numeric / GeoTIFF / NPY outputs).
+    /// Raw multi-band selection of 1-based `bands_1based` (numeric / GeoTIFF / NPY outputs);
+    /// defaults to NPY since `MultiBand` rejects image formats.
     pub fn multi_band(bands_1based: Vec<u16>) -> Self {
-        Self::styled(RenderStyle::MultiBand { bands_1based })
+        Self::new(
+            RenderStyle::MultiBand { bands_1based },
+            TilerOutputFormat::Raster(OutputFormat::Npy),
+        )
     }
 
     /// Custom band-math `program`, rescaled from `0.0..=1.0` to grayscale.
@@ -853,7 +857,10 @@ impl RenderPlan {
             | RenderStyle::Dem { colormap, .. }
             | RenderStyle::Speckle { colormap, .. }
             | RenderStyle::Complex { colormap, .. }
-            | RenderStyle::ComplexCoherence { colormap, .. } => *colormap = name,
+            | RenderStyle::ComplexCoherence { colormap, .. } => {
+                *colormap = name;
+                self.custom_colormap = None;
+            }
             _ => {}
         }
         self
@@ -870,10 +877,12 @@ impl RenderPlan {
     pub fn png(self) -> Self {
         self.with_format(TilerOutputFormat::Raster(OutputFormat::Png))
     }
+    /// Aligned source tiles may still use zero-decode passthrough when eligible.
     pub fn jpeg(self, quality: u8) -> Self {
         self.with_format(TilerOutputFormat::Raster(OutputFormat::Jpeg { quality }))
     }
-    /// Lossless WebP when `quality` is `None`.
+    /// Lossless WebP when `quality` is `None`. Aligned source tiles may still use zero-decode
+    /// passthrough when eligible.
     pub fn webp(self, quality: Option<f32>) -> Self {
         self.with_format(TilerOutputFormat::Raster(OutputFormat::Webp { quality }))
     }
@@ -949,15 +958,40 @@ impl Target {
                     return Err(TilerError::BadRequest("preview max_size must be non-zero".into()));
                 }
                 let info = info()?;
-                let scale =
-                    (f64::from(*max_size) / f64::from(info.width.max(info.height))).min(1.0);
-                let dim = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
-                Ok(GeoBox::from_bbox(
-                    info.bounds_wgs84,
-                    CrsModel::Geographic,
-                    dim(info.width),
-                    dim(info.height),
-                )?)
+                let max = f64::from(*max_size);
+                if info.width > 0
+                    && info.height > 0
+                    && let (Some(crs), Some(affine)) = (&info.crs, info.native_affine)
+                {
+                    let scale = (max / f64::from(info.width.max(info.height))).min(1.0);
+                    let dim = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
+                    let (w, h) = (dim(info.width), dim(info.height));
+                    let (sx, sy) = (f64::from(info.width) / f64::from(w), f64::from(info.height) / f64::from(h));
+                    let scaled = cogzilla_raster::Affine2D {
+                        a: affine.a * sx,
+                        b: affine.b * sy,
+                        c: affine.c,
+                        d: affine.d * sx,
+                        e: affine.e * sy,
+                        f: affine.f,
+                    };
+                    return Ok(GeoBox::new(crs.clone(), scaled, w, h)?);
+                }
+                let (w, h) = if info.width > 0 && info.height > 0 {
+                    let scale = (max / f64::from(info.width.max(info.height))).min(1.0);
+                    let dim = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
+                    (dim(info.width), dim(info.height))
+                } else {
+                    // Virtual mosaic: aspect ratio of the (normalised) WGS84 bounds.
+                    let b = info.bounds_wgs84;
+                    let (bw, bh) = ((b[2] - b[0]).abs(), (b[3] - b[1]).abs());
+                    if !(bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0) {
+                        return Err(TilerError::BadRequest("preview needs non-empty WGS84 bounds".into()));
+                    }
+                    let dim = |r: f64| ((max * r.min(1.0)).round() as u32).max(1);
+                    (dim(bw / bw.max(bh)), dim(bh / bw.max(bh)))
+                };
+                Ok(GeoBox::from_bbox(info.bounds_wgs84, CrsModel::Geographic, w, h)?)
             }
         }
     }
@@ -1135,6 +1169,9 @@ pub struct DatasetInfo {
     pub band_descriptions: Vec<String>,
     /// Coordinate reference system of the dataset, when known.
     pub crs: Option<CrsModel>,
+    /// Native pixel→CRS affine of the full-resolution grid (in [`Self::crs`]), when the dataset
+    /// has a single regular georeferenced grid (`None` for virtual mosaics, RPC/GCP, Zarr, ...).
+    pub native_affine: Option<cogzilla_raster::Affine2D>,
 }
 
 impl Default for DatasetInfo {
@@ -1150,6 +1187,7 @@ impl Default for DatasetInfo {
             nodata: None,
             band_descriptions: Vec::new(),
             crs: None,
+            native_affine: None,
         }
     }
 }
