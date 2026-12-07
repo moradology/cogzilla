@@ -85,6 +85,32 @@ class TestCheckWiki(unittest.TestCase):
             self.assertEqual(warnings, [])
             self.assertEqual(len(pages), 2)
 
+    def test_crate_and_index_kinds_validate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _scaffold_repo(root)
+            (root / "docs" / "engineering" / "crates").mkdir(parents=True)
+            (root / "docs" / "engineering" / "crates.md").write_text(
+                "---\n"
+                "title: Workspace crates\n"
+                "kind: index\n"
+                "paths: [Cargo.toml]\n"
+                "---\n\nSee [cogzilla-io](crates/cogzilla-io.md).\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "engineering" / "crates" / "cogzilla-io.md").write_text(
+                "---\n"
+                "title: cogzilla-io\n"
+                "kind: crate\n"
+                "crates: [cogzilla-io]\n"
+                "paths: [crates/cogzilla-io]\n"
+                "---\n\nInternal map.\n",
+                encoding="utf-8",
+            )
+            pages, errors, _ = check_wiki.load_and_validate_repo(root)
+            self.assertEqual(errors, [])
+            self.assertEqual(len(pages), 4)
+
     def test_ignores_links_in_fences_and_inline_code(self) -> None:
         md = (
             "Normal [real](a.md) and `[fake](nope.md)` and ``[fake2](nope2.md)``.\n"

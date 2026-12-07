@@ -1,0 +1,53 @@
+---
+title: cogzilla-zarr
+kind: crate
+crates:
+  - cogzilla-zarr
+paths:
+  - crates/cogzilla-zarr
+---
+
+# `cogzilla-zarr`
+
+Owns Zarr v2 and v3 array access: metadata and hierarchy parsing, chunk addressing and the codec pipeline, CF/GeoZarr georeferencing, N-D selection, and window/temporal reads that feed `cogzilla_kernel::BandSource`. It does not own remote transport (S3/GCS/Azure/HTTP live in `cogzilla-io`) or the render pipeline itself (resampling, colour maps, and so on live in the kernel).
+
+## Module map
+
+- `src/array.rs` — `ZarrArray`, `ZarrWindow`, `ZarrWindowData`, dimension pinning
+- `src/meta.rs`, `src/hierarchy.rs` — array metadata, `.zarray`/`zarr.json`, group walking
+- `src/dtype.rs`, `src/fill.rs`, `src/validity.rs` — dtype parsing, fill values, validity masks
+- `src/codecs.rs`, `src/codec_primitives/` — codec chain, `SUPPORTED_CODECS`, CRC32C/shuffle
+- `src/blosc.rs`, `src/scientific.rs` — Blosc and scientific filters
+- `src/sharding.rs` — v3 `sharding_indexed` inner-chunk and index cache
+- `src/decode_pool.rs` — parallel chunk decode pool
+- `src/store.rs`, `src/kerchunk.rs`, `src/icechunk.rs`, `src/virtual_store.rs` — `ZarrStore`, Kerchunk and Icechunk virtual stores
+- `src/sel.rs`, `src/select.rs` — `sel=` index/coordinate resolution, variable selection
+- `src/reader.rs` — chunk window reads, `ZarrCaps` safety caps
+- `src/temporal.rs` — streaming temporal reductions
+- `src/crs.rs`, `src/geo.rs`, `src/curvilinear.rs` — CRS resolution, affine/rectilinear/curvilinear grids
+- `src/multiscales.rs` — multiscale pyramids
+- `src/error.rs`, `src/fixture.rs`, `src/tests.rs` — error kinds, fixtures, unit tests
+- `tests/` — integration tests (Blosc, LZ4, window oracle, issue coherence)
+
+## Key types and entrypoints
+
+- `ZarrArray::open` — open a v2/v3 array inside any `ZarrStore`
+- `ZarrArray::select_index` / `select_coord` — pin non-spatial dimensions
+- `ZarrArray::read_window` / `read_cf_window` — 2-D pixel windows (raw or CF-masked)
+- `ZarrStore` trait with `MemoryStore`, `FsStore`, `KerchunkStore`, `IcechunkStore`
+- `decode_chunk_bytes`, `CodecSpec`, `SUPPORTED_CODECS` — codec pipeline
+- `read_chunk_window`, `ChunkWindowRequest`, `ZarrCaps` — bounded window reads
+- `read_temporal_window_with_caps`, `TemporalOp` — streaming temporal reductions
+- `resolve_crs`, `resolve_geo`, `ZarrGrid` — georeferencing
+- `ZarrError`, `ZarrErrorKind` — error classification
+
+## Related invariants
+
+- [Zarr v2 vs. v3 fill_value and nodata semantics](../invariants/zarr-fill-value-and-nodata.md)
+- [Zarr coordinate selection index order and nearest tie-breaking](../invariants/zarr-sel-index-and-tie-breaking.md)
+
+## Verify
+
+```bash
+RUST_MIN_STACK=8388608 cargo test -p cogzilla-zarr --locked
+```
