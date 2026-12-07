@@ -24,6 +24,7 @@ pub mod future;
 #[doc(hidden)]
 pub mod telemetry;
 pub mod text;
+pub mod uri;
 pub mod work;
 
 pub use fs_identity::LocalFileIdentity;
@@ -67,27 +68,10 @@ pub enum ErrorKind {
 /// Returns `true` if `uri` is NOT an explicit remote/VSI protocol URI (covering `file://`,
 /// bare filesystem paths, relative paths, or unknown schemes like `ftp://`).
 ///
-/// Remote schemes (`http`, `https`, `s3`, `gs`, `az`, `abfs`, `abfss`) are matched
-/// case-insensitively per RFC 3986; GDAL `/vsicurl/http(s)://`, `/vsis3/`, `/vsigs/`, `/vsiaz/`
-/// paths are treated as remote (`/vsicurl/file://` is local). Mirrors
-/// `cogzilla_raster::uri::is_remote_uri`. Remote manifests must never resolve targets pointing at local
-/// files even when `COGZILLA_ALLOWED_URL_PREFIXES` is unset.
+/// Remote manifests must never resolve targets pointing at local files even when
+/// `COGZILLA_ALLOWED_URL_PREFIXES` is unset.
 pub fn is_local_or_non_remote_uri(uri: &str) -> bool {
-    let trimmed = uri.trim();
-    if let Some(rest) = trimmed.strip_prefix("/vsicurl/") {
-        let starts = |p: &str| rest.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
-        return !(starts("http://") || starts("https://"));
-    }
-    if ["/vsis3/", "/vsigs/", "/vsiaz/"].iter().any(|p| trimmed.starts_with(p)) {
-        return false;
-    }
-    let Some(scheme_end) = trimmed.find("://") else {
-        return true;
-    };
-    let scheme = &trimmed[..scheme_end];
-    !["http", "https", "s3", "gs", "az", "abfs", "abfss"]
-        .iter()
-        .any(|s| scheme.eq_ignore_ascii_case(s))
+    !uri::is_remote_uri(uri)
 }
 
 #[cfg(test)]

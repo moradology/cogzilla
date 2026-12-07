@@ -297,8 +297,8 @@ pub struct MosaicItem {
     pub self_href: Option<String>,
 }
 
-pub use cogzilla_raster::uri::is_remote_uri;
-pub(crate) use cogzilla_raster::uri::{
+pub use cogzilla_rt::uri::is_remote_uri;
+pub(crate) use cogzilla_rt::uri::{
     UriBase as AssetBase, classify_uri_base as classify_asset_base, href_is_absolute,
     resolve_against_base,
 };

@@ -75,7 +75,6 @@ pub mod pansharpen;
 pub mod slab;
 pub mod speckle;
 pub mod temporal;
-pub mod uri;
 pub mod vocab;
 pub mod wkb;
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};

@@ -166,7 +166,7 @@ pub fn strip_file_uri_prefix(uri: &str) -> Result<Option<&str>, NonLocalFileUriE
 /// `gs://`, `az://`, `abfs://`, `abfss://`, `/vsicurl/http(s)://`, `/vsis3/`, `/vsigs/`, `/vsiaz/`),
 /// matching URI schemes case-insensitively per RFC 3986.
 pub fn is_remote_uri(uri: &str) -> bool {
-    cogzilla_raster::uri::is_remote_uri(uri)
+    cogzilla_rt::uri::is_remote_uri(uri)
 }
 
 pub use cogzilla_rt::is_local_or_non_remote_uri;

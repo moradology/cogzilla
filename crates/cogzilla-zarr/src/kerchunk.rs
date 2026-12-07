@@ -475,8 +475,8 @@ pub fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, Za
         return Ok(trimmed.to_string());
     }
 
-    if let Some(base) = cogzilla_raster::uri::classify_uri_base(manifest_uri)
-        && let Some(resolved) = cogzilla_raster::uri::resolve_against_base(base, trimmed)
+    if let Some(base) = cogzilla_rt::uri::classify_uri_base(manifest_uri)
+        && let Some(resolved) = cogzilla_rt::uri::resolve_against_base(base, trimmed)
     {
         return Ok(resolved);
     }

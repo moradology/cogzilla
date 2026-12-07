@@ -201,10 +201,10 @@ fn normalize_remote_path(base_dir: &str, href: &str) -> String {
 /// Resolve a relative asset HREF against a STAC Item URI (supporting local paths, `file://`,
 /// `http(s)://`, `s3://`, `gs://`, `az://`, `abfs(s)://`, `mem://`, and GDAL `/vsi*` prefixes).
 pub fn resolve_href(item_uri: &str, href: &str) -> String {
-    if cogzilla_raster::uri::href_is_absolute(href) {
+    if cogzilla_rt::uri::href_is_absolute(href) {
         return href.to_string();
     }
-    if let Some((origin, item_path)) = cogzilla_raster::uri::split_remote_origin_and_path(item_uri)
+    if let Some((origin, item_path)) = cogzilla_rt::uri::split_remote_origin_and_path(item_uri)
     {
         let base_dir = match item_path.rfind('/') {
             Some(idx) => &item_path[..=idx],

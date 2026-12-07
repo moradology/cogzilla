@@ -75,9 +75,9 @@ pub(super) fn resolve_child_uri(base_uri: &str, child: &str) -> String {
     if trimmed.contains("://") || trimmed.starts_with('/') {
         return trimmed.to_string();
     }
-    if let Some(base) = cogzilla_raster::uri::classify_uri_base(base_uri)
-        && !matches!(base, cogzilla_raster::uri::UriBase::Filesystem { .. })
-        && let Some(resolved) = cogzilla_raster::uri::resolve_against_base(base, trimmed)
+    if let Some(base) = cogzilla_rt::uri::classify_uri_base(base_uri)
+        && !matches!(base, cogzilla_rt::uri::UriBase::Filesystem { .. })
+        && let Some(resolved) = cogzilla_rt::uri::resolve_against_base(base, trimmed)
     {
         return resolved;
     }
