@@ -112,7 +112,7 @@ pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
         }
         ZarrError::MissingChunk { chunk_key } => {
             let safe = cogzilla_io::redact_http_url(&chunk_key);
-            TilerError::BadGateway(format!(
+            TilerError::Upstream(format!(
                 "chunk '{safe}' is missing and array has no fill value"
             ))
         }
@@ -122,11 +122,11 @@ pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
             detail,
         } => {
             let safe = cogzilla_io::redact_http_url(&chunk_key);
-            TilerError::BadGateway(format!("codec {codec:?} failed on chunk '{safe}': {detail}"))
+            TilerError::Upstream(format!("codec {codec:?} failed on chunk '{safe}': {detail}"))
         }
         ZarrError::Io { key, message } => {
             let safe = cogzilla_io::redact_http_url(&key);
-            TilerError::BadGateway(format!(
+            TilerError::Upstream(format!(
                 "store I/O error on key '{safe}': {}",
                 redact_urls_in_text(&message)
             ))
@@ -137,7 +137,7 @@ pub fn zarr_err_to_tiler_err(err: ZarrError) -> TilerError {
         ZarrError::Work(err) => TilerError::Work(err),
         ZarrError::UpstreamError { key, detail } => {
             let safe = cogzilla_io::redact_http_url(&key);
-            TilerError::BadGateway(format!(
+            TilerError::Upstream(format!(
                 "Zarr upstream error for '{safe}': {}",
                 redact_urls_in_text(&detail)
             ))

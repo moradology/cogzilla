@@ -239,7 +239,7 @@ fn check_item_band_math_names_accepts_valid_and_rejects_invalid_expressions() {
     for bad in ["", "b0", "foo+bar", "b1+"] {
         let err = check_item_band_math_names(bad).unwrap_err();
         assert!(
-            matches!(err, EngineError::BadRequest(_)),
+            matches!(err, TilerError::BadRequest(_)),
             "expected BadRequest for {bad:?}, got {err:?}"
         );
     }

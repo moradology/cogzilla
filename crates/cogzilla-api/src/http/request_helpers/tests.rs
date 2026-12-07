@@ -84,9 +84,9 @@ fn build_tile_geobox_handles_integer_fractional_named_tms_and_oob() {
     let p_crs84 = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 0, 0, 256, 0.5).unwrap();
     assert_eq!(p_crs84.geobox.epsg, Some(crs84.epsg));
     let err = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 99, 0, 256, 0.0).err().unwrap();
-    assert!(matches!(err, EngineError::NotFound(_)));
+    assert!(matches!(err, TilerError::NotFound(_)));
     let err_frac = build_tile_geobox(crs84, "WorldCRS84Quad", 0, 99, 0, 256, 0.5).err().unwrap();
-    assert!(matches!(err_frac, EngineError::NotFound(_)));
+    assert!(matches!(err_frac, TilerError::NotFound(_)));
 }
 
 #[test]
@@ -121,7 +121,7 @@ fn resolve_custom_lut_opt_handles_none_valid_and_invalid_json() {
     let mut pq_invalid = crate::http::query::parse_query(None);
     pq_invalid.custom_colormap_json = Some("{not-valid-json".into());
     let err = resolve_custom_lut_opt(&pq_invalid, None, &style).unwrap_err();
-    assert!(matches!(err, EngineError::BadRequest(_)));
+    assert!(matches!(err, TilerError::BadRequest(_)));
 }
 
 #[tokio::test]
@@ -165,7 +165,7 @@ fn check_feature_collection_len_enforces_configured_cap() {
     if cap > 0 {
         let err = check_feature_collection_len(cap + 1).unwrap_err();
         match err {
-            EngineError::BadRequest(msg) => {
+            TilerError::BadRequest(msg) => {
                 assert!(msg.contains(&cap.to_string()), "unexpected msg: {msg}");
                 assert!(msg.contains(&(cap + 1).to_string()), "unexpected msg: {msg}");
             }
@@ -209,20 +209,20 @@ fn parse_feature_mask_or_null_handles_null_valid_and_invalid_geometries() {
 #[test]
 fn wrap_feature_error_formats_string_numeric_and_missing_ids() {
     let feat_str = serde_json::json!({ "id": "parcel-7" });
-    let err = wrap_feature_error(2, &feat_str, EngineError::BadRequest("bad ring".into()));
-    assert!(matches!(err, EngineError::BadRequest(ref s) if s == "features[2] (id=\"parcel-7\"): bad ring"));
+    let err = wrap_feature_error(2, &feat_str, TilerError::BadRequest("bad ring".into()));
+    assert!(matches!(err, TilerError::BadRequest(ref s) if s == "features[2] (id=\"parcel-7\"): bad ring"));
 
     let feat_num = serde_json::json!({ "id": 42 });
-    let err = wrap_feature_error(0, &feat_num, EngineError::BadRequest("empty".into()));
-    assert!(matches!(err, EngineError::BadRequest(ref s) if s == "features[0] (id=42): empty"));
+    let err = wrap_feature_error(0, &feat_num, TilerError::BadRequest("empty".into()));
+    assert!(matches!(err, TilerError::BadRequest(ref s) if s == "features[0] (id=42): empty"));
 
     let feat_null = serde_json::json!({ "id": null });
-    let err = wrap_feature_error(1, &feat_null, EngineError::BadRequest("oops".into()));
-    assert!(matches!(err, EngineError::BadRequest(ref s) if s == "features[1]: oops"));
+    let err = wrap_feature_error(1, &feat_null, TilerError::BadRequest("oops".into()));
+    assert!(matches!(err, TilerError::BadRequest(ref s) if s == "features[1]: oops"));
 
     let feat_none = serde_json::json!({});
-    let passthrough = wrap_feature_error(3, &feat_none, EngineError::PayloadTooLarge("big".into()));
-    assert!(matches!(passthrough, EngineError::PayloadTooLarge(ref s) if s == "big"));
+    let passthrough = wrap_feature_error(3, &feat_none, TilerError::LimitExceeded("big".into()));
+    assert!(matches!(passthrough, TilerError::LimitExceeded(ref s) if s == "big"));
 }
 
 #[test]
@@ -276,7 +276,7 @@ async fn run_feature_collection_stats_handles_single_multi_null_and_errors() {
     })
     .await
     .unwrap_err();
-    assert!(matches!(err, EngineError::BadRequest(ref s) if s.contains("missing 'features'")));
+    assert!(matches!(err, TilerError::BadRequest(ref s) if s.contains("missing 'features'")));
 
     // Single-feature sequential path.
     let mut single = serde_json::json!({
@@ -322,14 +322,14 @@ async fn run_feature_collection_stats_handles_single_multi_null_and_errors() {
     });
     let err = run_feature_collection_stats(&mut failing, None, |_mask, bbox| async move {
         if bbox[0] > 2.0 {
-            Err(EngineError::BadRequest("bad area".into()))
+            Err(TilerError::BadRequest("bad area".into()))
         } else {
             Ok((serde_json::json!({}), ()))
         }
     })
     .await
     .unwrap_err();
-    assert!(matches!(err, EngineError::BadRequest(ref s) if s == "features[1] (id=\"boom\"): bad area"));
+    assert!(matches!(err, TilerError::BadRequest(ref s) if s == "features[1] (id=\"boom\"): bad area"));
 }
 
 #[tokio::test]
@@ -350,7 +350,7 @@ async fn read_limited_body_enforces_exact_byte_kib_and_mib_limits() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err_bytes, EngineError::PayloadTooLarge(ref s) if s.contains("5 byte limit")));
+    assert!(matches!(err_bytes, TilerError::LimitExceeded(ref s) if s.contains("5 byte limit")));
 
     let err_kib = read_limited_body_with_limit_and_timeout(
         Full::new(Bytes::from(vec![0u8; 2049])),
@@ -359,7 +359,7 @@ async fn read_limited_body_enforces_exact_byte_kib_and_mib_limits() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err_kib, EngineError::PayloadTooLarge(ref s) if s.contains("2 KiB limit")));
+    assert!(matches!(err_kib, TilerError::LimitExceeded(ref s) if s.contains("2 KiB limit")));
 
     let err_mib = read_limited_body_with_limit_and_timeout(
         Full::new(Bytes::from(vec![0u8; 1024 * 1024 + 1])),
@@ -368,7 +368,7 @@ async fn read_limited_body_enforces_exact_byte_kib_and_mib_limits() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err_mib, EngineError::PayloadTooLarge(ref s) if s.contains("1 MiB limit")));
+    assert!(matches!(err_mib, TilerError::LimitExceeded(ref s) if s.contains("1 MiB limit")));
 }
 
 #[tokio::test]
@@ -376,14 +376,14 @@ async fn open_query_urls_and_first_mosaic_validate_input_bounds() {
     let engine = TileEngine::new(1024 * 1024);
 
     let err_empty = open_query_urls(&engine, &[], None).await.unwrap_err();
-    assert!(matches!(err_empty, EngineError::BadRequest(ref s) if s.contains("missing ?url=")));
+    assert!(matches!(err_empty, TilerError::BadRequest(ref s) if s.contains("missing ?url=")));
 
     let too_many: Vec<String> = (0..17).map(|i| format!("file:///tmp/a{i}.tif")).collect();
     let err_many = open_query_urls(&engine, &too_many, None).await.unwrap_err();
-    assert!(matches!(err_many, EngineError::BadRequest(ref s) if s.contains("too many ?url=")));
+    assert!(matches!(err_many, TilerError::BadRequest(ref s) if s.contains("too many ?url=")));
 
     let err_mosaic = open_first_mosaic_cog(&engine, &[]).await.unwrap_err();
-    assert!(matches!(err_mosaic, EngineError::BadGateway(ref s) if s.contains("no readable scenes")));
+    assert!(matches!(err_mosaic, TilerError::Upstream(ref s) if s.contains("no readable scenes")));
 }
 
 #[test]
@@ -391,10 +391,10 @@ fn preflight_geojson_bytes_rejects_excess_features_and_vertices_1690() {
     let fc = br#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}},{"type":"Feature","geometry":null},{"type":"Feature","geometry":null}]}"#;
     preflight_geojson_bytes(fc, 3, 16).expect("within limits");
     let err_feat = preflight_geojson_bytes(fc, 2, 16).unwrap_err();
-    assert!(matches!(err_feat, EngineError::BadRequest(ref s) if s.contains("exceeds max 2 features")));
+    assert!(matches!(err_feat, TilerError::BadRequest(ref s) if s.contains("exceeds max 2 features")));
 
     let err_vert = preflight_geojson_bytes(fc, 10, 4).unwrap_err();
-    assert!(matches!(err_vert, EngineError::BadRequest(ref s) if s.contains("maximum vertex limit")));
+    assert!(matches!(err_vert, TilerError::BadRequest(ref s) if s.contains("maximum vertex limit")));
 }
 
 #[tokio::test]
@@ -443,7 +443,7 @@ async fn feature_collection_adapts_parallelism_on_working_mem_busy_and_sheds_whe
     })
     .await
     .unwrap_err();
-    assert!(matches!(err, EngineError::Work(WorkError::Busy { .. })));
+    assert!(matches!(err, TilerError::Work(WorkError::Busy { .. })));
 }
 
 #[tokio::test]
@@ -462,7 +462,7 @@ async fn dropping_feature_collection_request_aborts_workers_and_signals_their_pr
                 let (exited, exit) = tokio::sync::oneshot::channel::<()>();
                 entered.send((cogzilla_tiler::cancellation::current_probe(), exit)).unwrap();
                 let _on_drop = exited;
-                std::future::pending::<Result<(serde_json::Value, ()), EngineError>>().await
+                std::future::pending::<Result<(serde_json::Value, ()), TilerError>>().await
             }
         }).await
     }));

@@ -1,5 +1,6 @@
 use super::{StacRouteMode, stats_input};
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::query::ParsedQuery;
 use crate::stac::StacSource;
 use bytes::Bytes;
@@ -10,7 +11,7 @@ pub(super) async fn handle_asset_statistics(
     engine: &Arc<TileEngine>,
     source: &StacSource,
     pq: &ParsedQuery,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     statistics(engine, source.clone(), StacRouteMode::Stac, pq.clone(), StatsRoute::Asset).await
 }
 
@@ -19,7 +20,7 @@ pub(super) async fn handle_get_statistics(
     source: StacSource,
     mode: StacRouteMode<'_>,
     pq: ParsedQuery,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     statistics(engine, source, mode, pq, StatsRoute::Summary).await
 }
 
@@ -29,7 +30,7 @@ async fn statistics(
     mode: StacRouteMode<'_>,
     pq: ParsedQuery,
     route: StatsRoute,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let input = stats_input::resolve(engine, source, mode, pq, route).await?;
     let value = input.summary(&engine.tiler).await?;
     Ok((Bytes::from(value.to_string()), "application/json"))

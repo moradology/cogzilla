@@ -7,7 +7,7 @@ use crate::pgstac_http::query_params::{own_size_error, query_value};
 use crate::pgstac_http::search_meta::bbox_polygon;
 use cogzilla_tiler::deps::raster::SampleType;
 use cogzilla_tiler::pgstac_ops::{CrsMosaicParams, Look, MosaicColormap, PartSize, PlanesTile, Window, as_geotiff, burn_polygon_mask, compute_part_planes_dims, open_first_scene_cogs, polygons_of_collection, render_crs_bbox_mosaic};
-use crate::engine::EngineError;
+use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::array_type::ArrayRule;
 use crate::http::band_request::to_style_inputs;
@@ -93,17 +93,17 @@ pub(super) async fn part_image_of(
 
         let engine = ctx.engine;
         let made: (Bytes, &'static str) = async {
-            let formula = pq.color_formula.as_deref().map(cogzilla_tiler::deps::kernel::ColorFormula::parse).transpose().map_err(EngineError::BadRequest)?;
+            let formula = pq.color_formula.as_deref().map(cogzilla_tiler::deps::kernel::ColorFormula::parse).transpose().map_err(TilerError::BadRequest)?;
             let (first, alpha) = open_first_scene_cogs(&engine.tiler, &scenes[0], pq.nodata).await?;
             if mercator && alpha && !planes_needed && mask.is_some() {
-                return Err(EngineError::BadRequest("dst_crs 'epsg:3857' is not supported for a posted shape over a raster with an alpha band, or of two bands or more than three asked for whole".into()));
+                return Err(TilerError::BadRequest("dst_crs 'epsg:3857' is not supported for a posted shape over a raster with an alpha band, or of two bands or more than three asked for whole".into()));
             }
             if arbitrary_crs && !cogzilla_tiler::mosaic::engine::on_one_grid(&first) {
-                return Err(EngineError::BadRequest(format!("multi-asset scenes on different grids are not supported with dst_crs 'epsg:{drawn_epsg}'")));
+                return Err(TilerError::BadRequest(format!("multi-asset scenes on different grids are not supported with dst_crs 'epsg:{drawn_epsg}'")));
             }
             let renderer_in_mercator = mercator && mask.is_none() && !planes_needed && (pq.algorithm.is_some() || !planes_can || alpha);
             if !arbitrary_crs && ((mercator && !renderer_in_mercator) || planes_needed || !cogzilla_tiler::mosaic::engine::on_one_grid(&first) || (planes_preferred && !alpha)) {
-                if pq.algorithm.is_some() { return Err(EngineError::BadRequest("`algorithm` is not supported with these assets and options yet".into())); }
+                if pq.algorithm.is_some() { return Err(TilerError::BadRequest("`algorithm` is not supported with these assets and options yet".into())); }
                 let (w, h) = compute_part_planes_dims(&engine.tiler, &first, mercator, size, bbox)?;
                 let job = PlanesTile {
                     assets: query.assets.clone(), as_band: query.asset_as_band, expression: expression.clone(),

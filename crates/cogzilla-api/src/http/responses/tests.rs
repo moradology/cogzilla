@@ -138,17 +138,17 @@ async fn cached_tile_with_failed_assets_sets_no_store_and_omits_etag() {
 #[test]
 fn work_error_maps_to_413_and_503_with_retry_after_1755() {
     use cogzilla_tiler::deps::rt::WorkError;
-    let cancelled = error_to_full_http_response(&EngineError::Work(WorkError::Cancelled));
+    let cancelled = error_to_full_http_response(&TilerError::Work(WorkError::Cancelled));
     assert_eq!(cancelled.status().as_u16(), 499);
     assert!(!cancelled.headers().contains_key(hyper::header::RETRY_AFTER));
 
-    let too_large = error_to_full_http_response(&EngineError::Work(WorkError::TooLarge {
+    let too_large = error_to_full_http_response(&TilerError::Work(WorkError::TooLarge {
         needed: 512,
         limit: 256,
     }));
     assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
-    let busy = error_to_full_http_response(&EngineError::Work(WorkError::Busy {
+    let busy = error_to_full_http_response(&TilerError::Work(WorkError::Busy {
         needed: 128,
         available: 64,
         limit: 256,

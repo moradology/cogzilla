@@ -126,7 +126,7 @@ async fn open_scene_cogs_with_headers<S: CogBlockStore>(
             Err(e) => {
                 first_err.get_or_insert((
                     usize::MAX,
-                    TilerError::BadGateway(format!("scene open task failed: {e}")),
+                    TilerError::Upstream(format!("scene open task failed: {e}")),
                 ));
             }
         }
@@ -152,7 +152,7 @@ pub async fn open_first_mosaic_scene_cogs<S: CogBlockStore>(
         }
     }
     Err(last_err
-        .unwrap_or_else(|| TilerError::BadGateway("mosaic contains no readable scenes".into())))
+        .unwrap_or_else(|| TilerError::Upstream("mosaic contains no readable scenes".into())))
 }
 
 /// Open one scene's COGs using the unified mosaic error policy: skippable per-scene errors

@@ -5,7 +5,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use hyper::StatusCode;
 
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use cogzilla_tiler::bbox::{BboxRenderRequest, render_bbox_with_request};
 use cogzilla_tiler::deps::kernel::OutputFormat;
 use cogzilla_tiler::deps::raster::SampleType;
@@ -86,7 +87,7 @@ async fn handle_cog_wms_inner(
     raw_query: &str,
     pq: &ParsedQuery,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-) -> Result<WmsOutcome, EngineError> {
+) -> Result<WmsOutcome, TilerError> {
     let mut wms_request: Option<String> = None;
     let mut wms_version: Option<String> = None;
     let mut wms_wmtver: Option<String> = None;
@@ -260,7 +261,7 @@ async fn handle_cog_wms_inner(
                 };
                 let body = match super::cog::cog_point_json(engine, pq, cogs, (x, y), Some(&dst_crs)).await {
                     Ok(json) => feature_info_text(&json, kind),
-                    Err(EngineError::NotFound(why)) if why.contains("is outside dataset bounds") => {
+                    Err(TilerError::NotFound(why)) if why.contains("is outside dataset bounds") => {
                         vec!["nan"; bands.max(1)].join(",")
                     }
                     Err(e) => return Err(e),
@@ -319,7 +320,7 @@ async fn handle_cog_wms_inner(
             // §7.3.3.6; WMS 1.1.1 §6.5.6 says "should".) The renderer refuses such a box.
             let rendered = match rendered {
                 Ok(data) => Some(data),
-                Err(EngineError::NotFound(why)) if why.contains("is outside dataset bounds") => None,
+                Err(TilerError::NotFound(why)) if why.contains("is outside dataset bounds") => None,
                 Err(e) => return Err(e),
             };
             let pixels = out_w as usize * out_h as usize;
@@ -329,7 +330,7 @@ async fn handle_cog_wms_inner(
                 rendered if picture => {
                     let mut rgba = rendered.map_or_else(|| vec![0u8; pixels * 4], Vec::from);
                     if rgba.len() != pixels * 4 {
-                        return Err(EngineError::NotImplemented("an opaque WMS map of this style (not an RGBA picture of the requested size)".into()));
+                        return Err(TilerError::NotImplemented("an opaque WMS map of this style (not an RGBA picture of the requested size)".into()));
                     }
                     if opaque {
                         lay_on_background(&mut rgba, bgcolor);

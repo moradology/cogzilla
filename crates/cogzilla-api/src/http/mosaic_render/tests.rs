@@ -72,7 +72,7 @@ fn validate_mosaic_tile_params_enforces_min_and_max_bounds() {
     for bad in [0, 1, 63, u32::MAX] {
         let err = validate_mosaic_tile_params(&pq, bad).unwrap_err();
         assert!(
-            matches!(err, EngineError::BadRequest(_)),
+            matches!(err, TilerError::BadRequest(_)),
             "tile_size={bad} should return BadRequest, got {err:?}"
         );
     }
@@ -108,5 +108,5 @@ fn paint_rescales_respects_selected_band_count() {
     // Unused 2nd channel percentile does not fail a 1-band gray selection, but fails 3-band RGB.
     let pq_extra_pct = parse_query(Some("rescale=0,100&rescale=p2,p98"));
     assert_eq!(render_ops::paint_rescales(&pq_extra_pct.rescale, &style, 1).unwrap(), vec![(0.0, 100.0)]);
-    assert!(matches!(render_ops::paint_rescales(&pq_extra_pct.rescale, &style, 3), Err(EngineError::BadRequest(_))));
+    assert!(matches!(render_ops::paint_rescales(&pq_extra_pct.rescale, &style, 3), Err(TilerError::BadRequest(_))));
 }

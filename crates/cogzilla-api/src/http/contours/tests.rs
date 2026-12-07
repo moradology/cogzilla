@@ -46,7 +46,7 @@ fn vector_tile_plan_unifies_tile_size_aliases_with_raster() {
         VectorTileFormat::Mvt,
     )
     .unwrap_err();
-    assert!(matches!(err_scale, EngineError::BadRequest(_)));
+    assert!(matches!(err_scale, TilerError::BadRequest(_)));
 
     // `size=1&buffer=256` and `tile_size=1&buffer=256` must both be rejected with 400.
     for qs in [
@@ -63,7 +63,7 @@ fn vector_tile_plan_unifies_tile_size_aliases_with_raster() {
         )
         .unwrap_err();
         assert!(
-            matches!(err, EngineError::BadRequest(_)),
+            matches!(err, TilerError::BadRequest(_)),
             "expected BadRequest for {qs}, got {err:?}"
         );
     }
@@ -177,7 +177,7 @@ async fn stac_contours_preserves_exact_f64_precision_and_rejects_complex() {
     )
     .unwrap_err();
     assert!(
-        matches!(err, EngineError::BadRequest(_)),
+        matches!(err, TilerError::BadRequest(_)),
         "expected BadRequest for complex band in contours, got {err:?}"
     );
 

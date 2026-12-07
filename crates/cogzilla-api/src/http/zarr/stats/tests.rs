@@ -28,7 +28,7 @@ async fn handlers_reject_unsupported_algorithms_and_invalid_inputs_early() {
     let err = handle_statistics(&engine, &Method::GET, &q_alg, None, Bytes::new())
         .await
         .unwrap_err();
-    assert!(matches!(err, EngineError::BadRequest(ref msg) if msg.contains("/zarr/statistics")));
+    assert!(matches!(err, TilerError::BadRequest(ref msg) if msg.contains("/zarr/statistics")));
 
     // handle_statistics rejects invalid expression syntax before opening store.
     let q_expr = parse_zarr_q("url=file:///nonexistent.zarr&expression=b1+");
@@ -45,22 +45,22 @@ async fn handlers_reject_unsupported_algorithms_and_invalid_inputs_early() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err_zones, EngineError::BadRequest(_)));
+    assert!(matches!(err_zones, TilerError::BadRequest(_)));
 
     // handle_post_points rejects algorithm=...
     let err_pts = handle_post_points(&engine, &q_alg, Bytes::new()).await.unwrap_err();
-    assert!(matches!(err_pts, EngineError::BadRequest(ref msg) if msg.contains("POST /zarr/points")));
+    assert!(matches!(err_pts, TilerError::BadRequest(ref msg) if msg.contains("POST /zarr/points")));
 
     // handle_post_profile rejects algorithm=...
     let err_prof = handle_post_profile(&engine, &q_alg, Bytes::new()).await.unwrap_err();
-    assert!(matches!(err_prof, EngineError::BadRequest(ref msg) if msg.contains("POST /zarr/profile")));
+    assert!(matches!(err_prof, TilerError::BadRequest(ref msg) if msg.contains("POST /zarr/profile")));
 
     // handle_post_feature rejects multiple bidx, invalid JSON, and unsupported coord_crs.
     let q_multi = parse_zarr_q("url=file:///nonexistent.zarr&bidx=1&bidx=2");
     let err_multi = handle_post_feature(&engine, &q_multi, None, Some("png"), Bytes::from_static(b"{}"))
         .await
         .unwrap_err();
-    assert!(matches!(err_multi, EngineError::Zarr(ZarrError::InvalidSelection { .. })));
+    assert!(matches!(err_multi, TilerError::Zarr(ZarrError::InvalidSelection { .. })));
 
     let q_plain = parse_zarr_q("url=file:///nonexistent.zarr");
     assert!(handle_post_feature(&engine, &q_plain, None, Some("png"), Bytes::from_static(b"not-json")).await.is_err());
@@ -76,7 +76,7 @@ async fn handlers_reject_unsupported_algorithms_and_invalid_inputs_early() {
     let err_crs = handle_post_feature(&engine, &q_bad_crs, None, Some("png"), poly)
         .await
         .unwrap_err();
-    assert!(matches!(err_crs, EngineError::Zarr(ZarrError::UnsupportedCrs { .. })));
+    assert!(matches!(err_crs, TilerError::Zarr(ZarrError::UnsupportedCrs { .. })));
 }
 
 #[tokio::test]
@@ -103,7 +103,7 @@ async fn handle_statistics_supports_get_feature_feature_collection_ndjson_and_re
     let err_json = handle_statistics(&engine, &Method::POST, &q, None, Bytes::from_static(b"{bad"))
         .await
         .unwrap_err();
-    assert!(matches!(err_json, EngineError::BadRequest(ref msg) if msg.contains("invalid GeoJSON")));
+    assert!(matches!(err_json, TilerError::BadRequest(ref msg) if msg.contains("invalid GeoJSON")));
 
     // 3. POST single GeoJSON Feature.
     let feature_body = Bytes::from(

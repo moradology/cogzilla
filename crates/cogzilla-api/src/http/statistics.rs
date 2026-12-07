@@ -12,7 +12,8 @@ use cogzilla_tiler::zonal_ext::zones as core_zones;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{fc_worker_count, plain_resp, read_limited_body};
 use crate::stats::PolygonMask;
@@ -55,7 +56,7 @@ pub(super) async fn prepare_statistics_request<B>(
     method: &Method,
     pq: &ParsedQuery,
     req: Request<B>,
-) -> Result<(bool, Bytes), EngineError>
+) -> Result<(bool, Bytes), TilerError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
@@ -100,10 +101,10 @@ pub(super) async fn dispatch_zones_or_geojson_stats<F, Fut>(
     attach_assets: bool,
     failed_sink: Option<&FailedAssetSink>,
     compute_for_mask: Arc<F>,
-) -> Result<Resp, EngineError>
+) -> Result<Resp, TilerError>
 where
     F: Fn(Arc<PolygonMask>, [f64; 4]) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<(serde_json::Value, Vec<String>), EngineError>>
+    Fut: std::future::Future<Output = Result<(serde_json::Value, Vec<String>), TilerError>>
         + Send
         + 'static,
 {
@@ -157,10 +158,10 @@ pub(super) async fn dispatch_geojson_stats<F, Fut>(
     ndjson: bool,
     attach_assets: bool,
     compute_for_mask: Arc<F>,
-) -> Result<Resp, EngineError>
+) -> Result<Resp, TilerError>
 where
     F: Fn(Arc<PolygonMask>, [f64; 4]) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<(serde_json::Value, Vec<String>), EngineError>>
+    Fut: std::future::Future<Output = Result<(serde_json::Value, Vec<String>), TilerError>>
         + Send
         + 'static,
 {
@@ -191,10 +192,10 @@ pub(super) async fn execute_zones_statistics<F, Fut>(
     dataset_wgs84_bounds: Option<[f64; 4]>,
     ndjson: bool,
     compute: F,
-) -> Result<Resp, EngineError>
+) -> Result<Resp, TilerError>
 where
     F: Fn(Arc<PolygonMask>, [f64; 4]) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<(serde_json::Value, Vec<String>), EngineError>>
+    Fut: std::future::Future<Output = Result<(serde_json::Value, Vec<String>), TilerError>>
         + Send
         + 'static,
 {

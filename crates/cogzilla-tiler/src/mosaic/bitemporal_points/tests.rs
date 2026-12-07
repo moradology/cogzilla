@@ -269,7 +269,7 @@ async fn query_temporal_mosaic_point_selection_modes_union_and_errors() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, TilerError::NoContent));
+    assert!(matches!(err, TilerError::Empty));
 
     // 2. Union mode with missing window 2 -> evaluates mean(10, 30) = 20 via fallback branch.
     let (val_union, _, _) = query_temporal_mosaic_point_native(
@@ -346,7 +346,7 @@ async fn query_temporal_mosaic_point_selection_modes_union_and_errors() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, TilerError::NoContent));
+    assert!(matches!(err, TilerError::Empty));
 }
 
 #[tokio::test]

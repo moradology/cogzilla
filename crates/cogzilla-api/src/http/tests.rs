@@ -4,7 +4,8 @@ use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::{ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_tiler::deps::kernel::pixel_selection::{Fold, Selected, Selection};
 use cogzilla_tiler::RenderStyle;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::array_resolve::{ArrayAsked, array_asked, attach_x_assets, attach_x_failed_assets, shown_array};
 use crate::http::band_request::{algorithm_over_expression, aspect_preserving_dims, build_render_style, default_rescale_for_dtype};
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, wants_f32_geotiff, wants_u16_png, wrap_geotiff_fmt};
@@ -63,7 +64,7 @@ fn paint_selected_from_pq(
     bands: &RenderStyle,
     pq: &crate::http::query::ParsedQuery,
     custom: Option<&CustomColormap>,
-) -> Result<Vec<u8>, EngineError> {
+) -> Result<Vec<u8>, TilerError> {
     let formula = pq.parse_color_formula()?;
     let rescales = cogzilla_tiler::mosaic::render_ops::paint_rescales(&pq.rescale, bands, selected.bands)?;
     Ok(cogzilla_tiler::mosaic::render_ops::paint_selected(
@@ -201,7 +202,7 @@ fn a_pixel_selection_takes_a_colour_formula_before_the_colour_map() {
     assert_eq!(rgba, mapped);
 
     let bad = parse_query(Some("color_formula=nonsense"));
-    assert!(matches!(paint_selected_from_pq(selected(1, &[1.0]), 1, &single((0.0, 255.0), ColormapName::Grayscale), &bad, None), Err(EngineError::BadRequest(_))));
+    assert!(matches!(paint_selected_from_pq(selected(1, &[1.0]), 1, &single((0.0, 255.0), ColormapName::Grayscale), &bad, None), Err(TilerError::BadRequest(_))));
 }
 
 #[test]
@@ -258,7 +259,7 @@ fn unrescaled_uint16_png_emits_16_bit_png_and_clamps_overshoot() {
     assert_eq!(decoded, vec![(0, 65535), (124, 65535), (65535, 65535), (0, 0)]);
 
     let res = build_tile_request_for_tms(None, &parse_query(Some("bidx=1&bidx=2")), &TileRequestParams { tile: TileCoord { z: 0, x: 0, y: 0 }, scale_opt: None, ext_opt: Some("png"), default_bands: 2, sample_type: T::Uint16 }, "WebMercatorQuad", None, false);
-    assert!(matches!(res, Err(EngineError::BadRequest(_))), "got: {res:?}");
+    assert!(matches!(res, Err(TilerError::BadRequest(_))), "got: {res:?}");
 }
 
 #[test]
@@ -340,7 +341,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
 
     for (x, y, crs84, ok) in [(3, 3, false, true), (4, 0, false, false), (0, 4, false, false), (7, 3, true, true), (8, 0, true, false), (0, 4, true, false)] {
         let r = build_tile_request(None, &pq, &TileRequestParams { tile: TileCoord { z: 2, x, y }, scale_opt: None, ext_opt: Some("png"), default_bands: 3, sample_type: T::Uint8 }, crs84, None);
-        if ok { assert!(r.is_ok()); } else { assert!(matches!(r, Err(EngineError::NotFound(_)))); }
+        if ok { assert!(r.is_ok()); } else { assert!(matches!(r, Err(TilerError::NotFound(_)))); }
     }
 
     let pq_rp = parse_query(Some("resampling=bilinear&reproject=cubic"));
@@ -402,7 +403,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
         (cogzilla_tiler::deps::io::IoError::ResponseTooLarge { limit: 1024, actual: Some(2048) }, StatusCode::BAD_GATEWAY),
         (cogzilla_tiler::deps::io::IoError::UpstreamTimeout("fetch deadline exceeded".into()), StatusCode::GATEWAY_TIMEOUT),
     ] {
-        assert_eq!(error_to_http_response(&EngineError::Io(io_err)).status(), want);
+        assert_eq!(error_to_http_response(&TilerError::Io(io_err)).status(), want);
     }
     assert_eq!(zarr::zarr_error_status(&cogzilla_tiler::deps::zarr::ZarrError::UnsupportedCodec { chunk_key: "0.0".into(), codec: "jpeg2000".into(), supported: "gzip, zstd" }), StatusCode::NOT_IMPLEMENTED);
 

@@ -9,7 +9,8 @@ use cogzilla_tiler::deps::kernel::{OutputFormat, pixel_selection::Selection};
 use cogzilla_tiler::mosaic::engine::MAX_MOSAIC_SCENES_PER_TILE;
 use cogzilla_tiler::deps::proj::TileCoord;
 use cogzilla_tiler::deps::raster::SampleType;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::Resp;
 use crate::http::array_resolve::{ArrayAsked, array_asked, finalize_image_output_with_nodata, mosaic_array_in_its_type};
 use crate::http::format::wrap_geotiff_fmt;
@@ -84,7 +85,7 @@ fn handle_empty_mosaic_tile(
     bands: &RenderStyle,
     pq: &ParsedQuery,
     output_dtype: Option<SampleType>,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let EmptyMosaicTileSpec { tms, tile, tile_wgs, empty_as_200, fmt, ct, auto_fmt, out_dim, bbox, epsg } = *spec;
     if !empty_as_200 { return Err(empty_mosaic_tile_error(mosaic, tms, tile.z, tile.x, tile.y, tile_wgs)); }
     if let Some(kind) = output_dtype {
@@ -143,14 +144,14 @@ pub(super) async fn render_mosaic_endpoint_tile(
     let Some((z, x, y, sc, ext)) = parse_tile_path(zs, xs, ys) else {
         return to_http_response(
             engine,
-            Err(EngineError::BadRequest(format!("invalid /{}/tiles coordinate path", endpoint.prefix()))),
+            Err(TilerError::BadRequest(format!("invalid /{}/tiles coordinate path", endpoint.prefix()))),
             if_none_match,
         );
     };
     if z > 30 {
         return to_http_response(
             engine,
-            Err(EngineError::NotFound(format!("invalid zoom level z={z} (expected 0..=30)"))),
+            Err(TilerError::NotFound(format!("invalid zoom level z={z} (expected 0..=30)"))),
             if_none_match,
         );
     }
@@ -164,7 +165,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
         && crate::http::mosaic_render::numeric_mosaic_tile(pq, ext);
     let native_dtype = output_dtype.or_else(|| (infer_first && pq.unscale).then_some(SampleType::Float32));
     let Some(tms_def) = cogzilla_tiler::deps::tms::lookup_tms(tms) else {
-        return to_http_response(engine, Err(EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'"))), if_none_match);
+        return to_http_response(engine, Err(TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'"))), if_none_match);
     };
     let base_ts = if tms == "WebMercatorQuad" { 256 } else { tms_def.matrix(z).map_or(256, |m| m.tile_width.clamp(64, 4096)) };
     let eff_ts = match sc {
@@ -174,7 +175,7 @@ pub(super) async fn render_mosaic_endpoint_tile(
     };
     let grid = match build_tile_geobox(tms_def, tms, z, x, y, eff_ts, pq.buffer) {
         Ok(g) => g,
-        Err(EngineError::NotFound(_)) => return to_http_response(engine, Err(EngineError::NotFound(format!("tile coordinate ({z}/{x}/{y}) out of range for TileMatrixSet '{tms}'"))), if_none_match),
+        Err(TilerError::NotFound(_)) => return to_http_response(engine, Err(TilerError::NotFound(format!("tile coordinate ({z}/{x}/{y}) out of range for TileMatrixSet '{tms}'"))), if_none_match),
         Err(e) => return to_http_response(engine, Err(e), if_none_match),
     };
 
@@ -418,7 +419,7 @@ pub(super) async fn finalize_mosaic_tile_output<I: Iterator<Item = String>>(
 
 pub(super) async fn handle_mosaic_statistics<B>(
     engine: &Arc<TileEngine>, endpoint: &MosaicEndpoint, method: &Method, pq: ParsedQuery, req: Request<B>,
-) -> Result<Resp, EngineError>
+) -> Result<Resp, TilerError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,

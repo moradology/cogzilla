@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub(super) fn point_asset_math(
     doc: &mut Value,
     pairs: &[(String, String)],
-) -> Result<(), crate::engine::EngineError> {
+) -> Result<(), cogzilla_tiler::TilerError> {
     if !asset_math_asked(pairs) {
         return Ok(());
     }

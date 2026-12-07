@@ -3,7 +3,8 @@
 
 use crate::http::analytics;
 use cogzilla_tiler::deps::catalog::catalog::SceneCatalog;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::{RequestCtx, Resp};
 use crate::http::ogc::method_not_allowed_resp;
 use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
@@ -71,10 +72,10 @@ impl MosaicEndpoint {
     /// Resolve the mosaic backend together with its tile-cache source identity suffix so a
     /// concurrent MosaicJSON reload or catalog swap can never pair revision A's scenes with
     /// revision B's cache key (#1631).
-    async fn resolve_with_source_id(&self, engine: &TileEngine) -> Result<(ResolvedMosaic, String, Option<cogzilla_tiler::deps::raster::SampleType>), EngineError> {
+    async fn resolve_with_source_id(&self, engine: &TileEngine) -> Result<(ResolvedMosaic, String, Option<cogzilla_tiler::deps::raster::SampleType>), TilerError> {
         match self {
             Self::MosaicJson { url } => {
-                let u = url.as_deref().ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
+                let u = url.as_deref().ok_or_else(|| TilerError::BadRequest("missing ?url=".into()))?;
                 let (cat, hash) = load_mosaicjson_with_hash(engine, u).await?;
                 Ok((ResolvedMosaic::MosaicJson(cat), format!("#mj={hash:016x}"), None))
             }
@@ -82,7 +83,7 @@ impl MosaicEndpoint {
                 let (catalog, output_dtype) = engine
                     .resolve_catalog_with_dtype(name)
                     .await?
-                    .ok_or_else(|| EngineError::NotFound(format!("mosaic catalog '{name}'")))?;
+                    .ok_or_else(|| TilerError::NotFound(format!("mosaic catalog '{name}'")))?;
                 let source_id = format!(
                     "#cat={:x}:g{:x}",
                     Arc::as_ptr(&catalog) as *const () as usize,
@@ -106,10 +107,10 @@ impl MosaicEndpoint {
             }
         }
     }
-    async fn resolve(&self, engine: &TileEngine) -> Result<ResolvedMosaic, EngineError> {
+    async fn resolve(&self, engine: &TileEngine) -> Result<ResolvedMosaic, TilerError> {
         self.resolve_with_source_id(engine).await.map(|(m, _, _)| m)
     }
-    async fn resolve_optional(&self, engine: &TileEngine) -> Result<Option<ResolvedMosaic>, EngineError> {
+    async fn resolve_optional(&self, engine: &TileEngine) -> Result<Option<ResolvedMosaic>, TilerError> {
         match self {
             Self::MosaicJson { url: None } => Ok(None),
             Self::MosaicJson { url: Some(u) } => Ok(crate::engine::tolerate_asset_failure(load_mosaicjson(engine, u).await)?.map(ResolvedMosaic::MosaicJson)),
@@ -118,11 +119,11 @@ impl MosaicEndpoint {
     }
 }
 
-async fn query_scenes_wgs84(mosaic: &ResolvedMosaic, wgs_bbox: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_tiler::deps::catalog::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), EngineError> {
+async fn query_scenes_wgs84(mosaic: &ResolvedMosaic, wgs_bbox: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_tiler::deps::catalog::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), TilerError> {
     tiler_query_wgs84(mosaic, wgs_bbox, &filter_params_from_pq(pq), grid).await
 }
 
-async fn query_scenes_3857(mosaic: &ResolvedMosaic, bbox_3857: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_tiler::deps::catalog::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), EngineError> {
+async fn query_scenes_3857(mosaic: &ResolvedMosaic, bbox_3857: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_tiler::deps::catalog::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), TilerError> {
     tiler_query_3857(mosaic, bbox_3857, &filter_params_from_pq(pq), grid).await
 }
 
@@ -147,19 +148,19 @@ where
 {
     let RequestCtx { engine, path, raw_query, if_none_match, .. } = ctx;
     if let Err(e) = super::mosaic_bitemporal::parse_window_specs(&pq) { return to_http_response(engine, Err(e), if_none_match); }
-    let (cat_res, sub): (Result<Arc<dyn SceneCatalog>, EngineError>, &[&str]) = match segs {
+    let (cat_res, sub): (Result<Arc<dyn SceneCatalog>, TilerError>, &[&str]) = match segs {
         ["mosaicjson", rest @ ..] => (match pq.urls.first() {
             Some(u) => super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(engine, u, &pq).await,
-            None => Err(EngineError::BadRequest("missing ?url=".into())),
+            None => Err(TilerError::BadRequest("missing ?url=".into())),
         }, rest),
         ["mosaic", "tiles", ..] => (if pq.urls.len() == 1 {
             super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(engine, &pq.urls[0], &pq).await
-        } else { Err(EngineError::BadRequest("temporal mosaic differencing requires a single ?url= catalog".into())) }, &segs[1..]),
+        } else { Err(TilerError::BadRequest("temporal mosaic differencing requires a single ?url= catalog".into())) }, &segs[1..]),
         ["mosaic", cat_name, rest @ ..] => (
             engine
                 .resolve_catalog(cat_name)
                 .await
-                .and_then(|opt| opt.ok_or_else(|| EngineError::NotFound(format!("unknown mosaic catalog '{cat_name}'")))),
+                .and_then(|opt| opt.ok_or_else(|| TilerError::NotFound(format!("unknown mosaic catalog '{cat_name}'")))),
             rest,
         ),
         _ => unreachable!(),
@@ -171,7 +172,7 @@ where
         _ => None,
     } {
         let (Some(z), Some(x), Some((y, sc, ext))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)) else {
-            return to_http_response(engine, Err(EngineError::BadRequest("invalid mosaic tile coord".into())), if_none_match);
+            return to_http_response(engine, Err(TilerError::BadRequest("invalid mosaic tile coord".into())), if_none_match);
         };
         return super::mosaic_bitemporal::render_temporal_mosaic_tile(
             engine,
@@ -191,7 +192,7 @@ where
     let RequestCtx { engine, path, raw_query, forwarded_prefix, if_none_match, .. } = ctx;
     let engine = Arc::clone(engine);
     if pq.has_percentile_rescale() {
-        return error_to_http_response(&EngineError::BadRequest("rescale=auto / percentile rescale is not supported on multi-scene /mosaicjson or /mosaic routes; supply numeric min,max".into()));
+        return error_to_http_response(&TilerError::BadRequest("rescale=auto / percentile rescale is not supported on multi-scene /mosaicjson or /mosaic routes; supply numeric min,max".into()));
     }
     if pq.has_temporal_windows() && is_temporal_mosaic_route(&method, segs) {
         return Box::pin(handle_temporal_mosaic(ctx, method, segs, pq, req)).await;
@@ -265,7 +266,7 @@ fn method_not_allowed_for_sub(endpoint: &MosaicEndpoint, sub: &[&str]) -> Resp {
     })
 }
 
-async fn resolve_geoparquet_catalog(engine: &TileEngine, url: &str, opts: cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions) -> Result<Arc<cogzilla_tiler::deps::catalog::geoparquet::GeoparquetCatalog>, EngineError> {
+async fn resolve_geoparquet_catalog(engine: &TileEngine, url: &str, opts: cogzilla_tiler::deps::catalog::geoparquet::GeoparquetOptions) -> Result<Arc<cogzilla_tiler::deps::catalog::geoparquet::GeoparquetCatalog>, TilerError> {
     resolve_geoparquet_catalog_cached(&engine.geoparquet_cache, &engine.store, url, opts).await
 }
 

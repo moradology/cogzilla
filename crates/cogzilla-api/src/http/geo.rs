@@ -2,7 +2,8 @@
 
 use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
 
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 
 pub(crate) use cogzilla_tiler::geo::parse_coord_crs_with_epsg;
 pub(super) use cogzilla_tiler::geo::{
@@ -29,7 +30,7 @@ pub(super) fn dataset_native_crs_and_bounds_with_ortho(
     engine: &TileEngine,
     cog: &cogzilla_tiler::deps::io::OpenedCog,
     ortho: &cogzilla_tiler::ortho::OrthoOptions,
-) -> Result<(CrsModel, Option<u16>, [f64; 4]), EngineError> {
+) -> Result<(CrsModel, Option<u16>, [f64; 4]), TilerError> {
     cogzilla_tiler::geo::dataset_native_crs_and_bounds_with_ortho(&engine.tiler, cog, ortho)
 }
 
@@ -41,7 +42,7 @@ pub(super) fn tile_intersects_cog_with_ortho(
     buffer: f32,
     tile_size: u32,
     ortho: &cogzilla_tiler::ortho::OrthoOptions,
-) -> Result<bool, EngineError> {
+) -> Result<bool, TilerError> {
     cogzilla_tiler::geo::tile_intersects_cog_with_ortho(
         &engine.tiler,
         cog,

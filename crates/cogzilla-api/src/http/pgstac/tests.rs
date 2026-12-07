@@ -667,7 +667,7 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
         let (plan, described) = asset_bands(s, 3, as_band)?;
         let mut out = Vec::new();
         plan.pixel(&[109.0, 79.0, 46.0], &mut out);
-        Ok::<_, EngineError>((out, described))
+        Ok::<_, TilerError>((out, described))
     };
     assert_eq!(pixel(&spec("visual", None, None), false).unwrap(), (vec![109.0, 79.0, 46.0], strs(&["visual_b1", "visual_b2", "visual_b3"])));
     assert_eq!(pixel(&spec("visual", Some(vec![3, 1]), None), false).unwrap(), (vec![46.0, 109.0], strs(&["visual_b3", "visual_b1"])));
@@ -1409,7 +1409,7 @@ async fn issue_1286_pgstac_asset_bidx_and_bidx_e2e_pixels_and_oob() {
         let err = sample_mosaic_points(
             Arc::clone(&engine.tiler), jobs, 8.5, 45.5, false, None, false, None, 4,
         ).await.unwrap_err();
-        assert!(matches!(err, EngineError::BadRequest(_)), "point {bad_q}: {err:?}");
+        assert!(matches!(err, TilerError::BadRequest(_)), "point {bad_q}: {err:?}");
     }
 
     // 2. Collection/search bbox/part (PlanesTile): asset_bidx=data|2 and bidx=2 produce 1-band + mask NPY (shape (2, 2, 2)); band 9 -> BadRequest (400).
@@ -1471,7 +1471,7 @@ async fn issue_1286_pgstac_asset_bidx_and_bidx_e2e_pixels_and_oob() {
             index: false,
         };
         let err = job.picture(&engine.tiler, &scenes, 2, 2, &look, |w, m| job.array_kind(w, m)).await.unwrap_err();
-        assert!(matches!(err, EngineError::BadRequest(_)), "bbox {bad_q}: {err:?}");
+        assert!(matches!(err, TilerError::BadRequest(_)), "bbox {bad_q}: {err:?}");
     }
 
     let _ = std::fs::remove_file(&tmp);

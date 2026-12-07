@@ -264,14 +264,14 @@ async fn assemble_grid_neighbor_fetch_clamping_filtering_and_error_propagation()
             needs_neighbors: true,
         },
         &params,
-        |_, _| async { Err(TilerError::BadGateway("neighbor io failure".into())) },
+        |_, _| async { Err(TilerError::Upstream("neighbor io failure".into())) },
         |_, _| true,
         |_| 1024,
         MAX_PMTILES_GRID_DECODED_BYTES,
     )
     .await
     .expect_err("neighbor error should propagate");
-    assert!(matches!(err, TilerError::BadGateway(_)));
+    assert!(matches!(err, TilerError::Upstream(_)));
 }
 
 #[tokio::test]
@@ -304,7 +304,7 @@ async fn render_decoded_missing_encoding_and_tile_holes_increment_metrics() {
     })
     .await
     .unwrap_err();
-    assert!(matches!(err_t, TilerError::NoContent));
+    assert!(matches!(err_t, TilerError::Empty));
     assert_eq!(pmtiles.metrics.tile_holes.load(Ordering::Relaxed), 1);
 
     // 3. Raster tile hole -> NoContent + tile_holes incremented
@@ -320,7 +320,7 @@ async fn render_decoded_missing_encoding_and_tile_holes_increment_metrics() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err_r, TilerError::NoContent));
+    assert!(matches!(err_r, TilerError::Empty));
     assert_eq!(pmtiles.metrics.tile_holes.load(Ordering::Relaxed), 2);
 }
 

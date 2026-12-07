@@ -9,7 +9,8 @@ use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::OutputFormat;
 #[cfg(feature = "pgstac")]
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::array_resolve::array_asked;
 use crate::http::ogc::method_not_allowed_resp;
 use crate::http::parsing::{normalize_mosaic_segs, parse_tile_path, route_applies_algorithm, route_supports_pixel_selection, validate_query};
@@ -276,27 +277,27 @@ async fn handle_registered_tile(
     let ds = segs[1];
     let parsed_xyz = parse_tile_path(segs[2], segs[3], segs[4]);
     let Some((z, ..)) = parsed_xyz else {
-        return to_http_response(engine, Err(EngineError::BadRequest("expected /tiles/{dataset}/{z}/{x}/{y}.{png|webp|f32}".into())), if_none_match);
+        return to_http_response(engine, Err(TilerError::BadRequest("expected /tiles/{dataset}/{z}/{x}/{y}.{png|webp|f32}".into())), if_none_match);
     };
     if z > 30 {
-        return to_http_response(engine, Err(EngineError::BadRequest(format!("invalid zoom level z={z} (expected 0..=30)"))), if_none_match);
+        return to_http_response(engine, Err(TilerError::BadRequest(format!("invalid zoom level z={z} (expected 0..=30)"))), if_none_match);
     }
     if engine.tile_cache.max_bytes() > 0
         && let Some(dem_url) = pq.dem_url.as_deref()
         && let Err(e) = crate::http::request_helpers::ensure_sources_fresh_for_cache(engine, &[], Some(dem_url)).await
     {
-        return to_http_response(engine, Err(EngineError::Io(e)), if_none_match);
+        return to_http_response(engine, Err(TilerError::Io(e)), if_none_match);
     }
     let cogs: Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>> = match engine.get_scene_fresh(ds) {
         Ok(Some(scene)) => scene,
         Ok(None) => match engine.store.get_registered_fresh(ds) {
             Ok(Some(cog)) => vec![cog],
             Ok(None) => {
-                return to_http_response(engine, Err(EngineError::NotFound(ds.to_string())), if_none_match);
+                return to_http_response(engine, Err(TilerError::NotFound(ds.to_string())), if_none_match);
             }
             Err(e) => {
                 engine.sync_tile_cache_epoch();
-                return to_http_response(engine, Err(EngineError::Io(e)), if_none_match);
+                return to_http_response(engine, Err(TilerError::Io(e)), if_none_match);
             }
         },
         Err(e) => {
@@ -448,7 +449,7 @@ fn handle_catalog_route<B>(req_ctx: RequestCtx<'_>, segs: &[&str], pq: &ParsedQu
                     "png" => Ok((OutputFormat::Png, "image/png")),
                     "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: pq.jpeg_quality }, "image/jpeg")),
                     "webp" => Ok((OutputFormat::Webp { quality: pq.webp_quality }, "image/webp")),
-                    other => Err(EngineError::BadRequest(format!(
+                    other => Err(TilerError::BadRequest(format!(
                         "unsupported colormap format '{other}' (use json, html, npy, png, jpg, or webp)"
                     ))),
                 }
@@ -461,7 +462,7 @@ fn handle_catalog_route<B>(req_ctx: RequestCtx<'_>, segs: &[&str], pq: &ParsedQu
         ["tileMatrixSets", id] => get_tms_json(id).map(|v| (Bytes::from(v.to_string()), "application/json")),
         ["algorithms"] => Ok((Bytes::from(list_algorithms_json(req_ctx.host).to_string()), "application/json")),
         ["algorithms", id] => get_algorithm_json(id).map(|v| (Bytes::from(v.to_string()), "application/json")),
-        _ => Err(EngineError::NotFound(req_ctx.path.to_string())),
+        _ => Err(TilerError::NotFound(req_ctx.path.to_string())),
     };
     to_http_response(req_ctx.engine, res, req_ctx.if_none_match)
 }

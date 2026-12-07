@@ -1217,7 +1217,7 @@ fn parse_temporal_windows_native_validation_and_defaults() {
         Selection::First,
     )
     .expect_err("invalid datetime should fail");
-    assert!(matches!(err_dt, TilerError::BadRequest(_)), "got {err_dt:?}");
+    assert!(matches!(err_dt, TilerError::Catalog(_)), "got {err_dt:?}");
 }
 
 #[tokio::test]

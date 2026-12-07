@@ -14,7 +14,7 @@
 //! |---|---|
 //! | Embed the HTTP API or mount as a `tower` / `axum` service | [`Api`], [`Api::handle`], [`ApiBody`], [`service`] *(enable `tower` for `tower_service::Service`)* |
 //! | Boot an engine from env/CLI config and register mosaic catalogs | [`boot_engine`], [`BootError`], [`Config`], [`CliOverrides`], [`EngineBootConfig`], [`config`] |
-//! | Configure engine caches, URL policies, and catalog registries | [`TileEngine`], [`EngineStats`], [`EngineError`], [`TileRequest`], [`RenderStyle`], [`engine`] |
+//! | Configure engine caches, URL policies, and catalog registries | [`TileEngine`], [`EngineStats`], [`TilerError`], [`TileRequest`], [`RenderStyle`], [`engine`] |
 //! | Dispatch raw `hyper` or buffered-bytes HTTP requests | [`handle_request`], [`handle_bytes_request`], [`http`] |
 //! | Cache rendered HTTP tiles with ETag/singleflight deduplication | [`TileCache`], [`CachedTile`], [`is_binary_content_type`], [`tile_cache`] |
 //! | Enforce class-aware AIMD HTTP admission control | [`AimdLimiter`], [`AimdPermit`], [`AimdSnapshot`], [`WorkloadClass`], [`aimd`] |
@@ -98,8 +98,9 @@ pub use cogzilla_tiler::deps::catalog::catalog::{
     load_catalog_json_file, load_catalog_json_str, tile_to_quadkey, wgs84_bbox_to_3857,
 };
 pub use engine::{
-    EngineBootConfig, EngineError, EngineStats, RenderStyle, TileEngine, TileRequest,
+    EngineBootConfig, EngineStats, RenderStyle, TileEngine, TileRequest,
 };
+pub use cogzilla_tiler::TilerError;
 pub use http::{handle_bytes_request, handle_request};
 pub use service::{Api, ApiBody};
 pub use tile_cache::{CachedTile, TileCache, is_binary_content_type};

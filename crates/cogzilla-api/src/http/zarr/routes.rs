@@ -6,7 +6,7 @@ use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 
-use crate::engine::EngineError;
+use cogzilla_tiler::TilerError;
 use crate::http::parsing::percent_decode;
 use super::metadata::{
     handle_bounds, handle_dataset_coordinate, handle_dataset_dict, handle_dataset_dimensions,
@@ -21,18 +21,18 @@ use super::record_zarr_cap_refusal;
 
 fn record_engine_zarr_cap_refusal(
     caches: &cogzilla_tiler::zarr::ZarrCaches,
-    err: &EngineError,
+    err: &TilerError,
 ) {
     match err {
-        EngineError::Zarr(z) => record_zarr_cap_refusal(caches, z),
-        EngineError::Shared(inner) => record_engine_zarr_cap_refusal(caches, inner),
+        TilerError::Zarr(z) => record_zarr_cap_refusal(caches, z),
+        TilerError::Shared(inner) => record_engine_zarr_cap_refusal(caches, inner),
         _ => {}
     }
 }
 
 fn finish_engine_resp(
     caches: &cogzilla_tiler::zarr::ZarrCaches,
-    res: Result<super::super::Resp, EngineError>,
+    res: Result<super::super::Resp, TilerError>,
 ) -> super::super::Resp {
     res.unwrap_or_else(|e| {
         record_engine_zarr_cap_refusal(caches, &e);
@@ -99,7 +99,7 @@ where
         return finish_engine_resp(caches, r);
     }
 
-    let result: Result<Response<Full<Bytes>>, EngineError> = match (method, sub) {
+    let result: Result<Response<Full<Bytes>>, TilerError> = match (method, sub) {
         (Method::GET, ["info"]) => handle_info(engine, &q, false).await.map_err(Into::into),
         (Method::GET, ["info.geojson"]) => handle_info(engine, &q, true).await.map_err(Into::into),
         (Method::GET, ["bounds"]) => handle_bounds(engine, &q).await.map_err(Into::into),

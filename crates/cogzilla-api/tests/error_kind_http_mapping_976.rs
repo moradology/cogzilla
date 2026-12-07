@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use cogzilla_api::{Api, ApiBody, EngineError, TileEngine};
+use cogzilla_api::{Api, ApiBody, TileEngine};
 use cogzilla_tiler::deps::catalog::CatalogError;
 use cogzilla_tiler::CodecError;
 use cogzilla_tiler::deps::io::{CogStore, ErrorKind as IoErrorKind, IoError, UrlAllowlist};
@@ -520,16 +520,16 @@ async fn limit_exceeded_maps_to_400_or_413_payload_too_large() {
         "oversized POST body must return 413 Payload Too Large, body={body}"
     );
 
-    // 3. `IoError::LimitExceeded` and `EngineError::PayloadTooLarge` classify as `LimitExceeded`.
+    // 3. `IoError::LimitExceeded` and `TilerError::LimitExceeded` classify as `LimitExceeded`.
     let io_limit = IoError::LimitExceeded {
         what: "source blocks per operation",
         limit: 512,
         actual: 513,
     };
     assert_eq!(io_limit.kind(), IoErrorKind::LimitExceeded);
-    assert_eq!(EngineError::Io(io_limit).kind(), TilerErrorKind::LimitExceeded);
+    assert_eq!(TilerError::Io(io_limit).kind(), TilerErrorKind::LimitExceeded);
     assert_eq!(
-        EngineError::PayloadTooLarge("exceeded pixel budget".into()).kind(),
+        TilerError::LimitExceeded("exceeded pixel budget".into()).kind(),
         TilerErrorKind::LimitExceeded
     );
 }
@@ -648,7 +648,7 @@ fn error_kind_alignment_matrix_across_crates() {
         .kind(),
         ErrorKind::OutOfBounds
     );
-    assert_eq!(TilerError::NoContent.kind(), ErrorKind::OutOfBounds);
+    assert_eq!(TilerError::Empty.kind(), ErrorKind::OutOfBounds);
     assert_eq!(ZarrError::OutOfBounds { detail: "outside".into() }.kind(), ErrorKind::OutOfBounds);
     assert_eq!(
         TmsError::InvalidTileCoord {
@@ -728,7 +728,7 @@ fn error_kind_alignment_matrix_across_crates() {
         .kind(),
         ErrorKind::LimitExceeded
     );
-    assert_eq!(TilerError::PayloadTooLarge("too big".into()).kind(), ErrorKind::LimitExceeded);
+    assert_eq!(TilerError::LimitExceeded("too big".into()).kind(), ErrorKind::LimitExceeded);
     assert_eq!(
         ZarrError::CapExceeded {
             kind: "pixels",
@@ -764,7 +764,7 @@ fn error_kind_alignment_matrix_across_crates() {
         .kind(),
         ErrorKind::Upstream
     );
-    assert_eq!(TilerError::BadGateway("502".into()).kind(), ErrorKind::Upstream);
+    assert_eq!(TilerError::Upstream("502".into()).kind(), ErrorKind::Upstream);
     assert_eq!(
         ZarrError::UpstreamError {
             key: "0.0".into(),
@@ -802,21 +802,21 @@ fn error_kind_alignment_matrix_across_crates() {
         ErrorKind::Corrupt
     );
 
-    // 11. `From` conversions into `EngineError` (`TilerError`) preserve semantic `ErrorKind`.
-    let from_zonal_limit: EngineError = ZonalError::AllocationLimitExceeded {
+    // 11. `From` conversions into `TilerError` preserve semantic `ErrorKind`.
+    let from_zonal_limit: TilerError = ZonalError::AllocationLimitExceeded {
         requested_bytes: 4096,
         max_bytes: 1024,
     }
     .into();
     assert_eq!(from_zonal_limit.kind(), ErrorKind::LimitExceeded);
 
-    let from_catalog_not_found: EngineError = CatalogError::NotFound("no scene".into()).into();
+    let from_catalog_not_found: TilerError = CatalogError::NotFound("no scene".into()).into();
     assert_eq!(from_catalog_not_found.kind(), ErrorKind::NotFound);
 
-    let from_tms_unknown: EngineError = TmsError::UnknownTileMatrixSet("GhostGrid".into()).into();
+    let from_tms_unknown: TilerError = TmsError::UnknownTileMatrixSet("GhostGrid".into()).into();
     assert_eq!(from_tms_unknown.kind(), ErrorKind::NotFound);
 
-    let from_zarr_forbidden: EngineError = ZarrError::Forbidden("denied".into()).into();
+    let from_zarr_forbidden: TilerError = ZarrError::Forbidden("denied".into()).into();
     assert_eq!(from_zarr_forbidden.kind(), ErrorKind::Forbidden);
     assert!(from_zarr_forbidden.is_fatal());
 }

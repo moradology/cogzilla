@@ -165,7 +165,7 @@ async fn handle_point_and_tile_and_bbox_validate_inputs_before_opening_store() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err_tms, EngineError::Zarr(ZarrError::InvalidSelection { .. })));
+    assert!(matches!(err_tms, TilerError::Zarr(ZarrError::InvalidSelection { .. })));
 
     let err_coord = handle_tile(
         &engine,
@@ -182,7 +182,7 @@ async fn handle_point_and_tile_and_bbox_validate_inputs_before_opening_store() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err_coord, EngineError::Zarr(ZarrError::InvalidSelection { .. })));
+    assert!(matches!(err_coord, TilerError::Zarr(ZarrError::InvalidSelection { .. })));
 
     let err_zoom = handle_tile(
         &engine,
@@ -199,7 +199,7 @@ async fn handle_point_and_tile_and_bbox_validate_inputs_before_opening_store() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err_zoom, EngineError::Zarr(ZarrError::NotFound { .. })));
+    assert!(matches!(err_zoom, TilerError::Zarr(ZarrError::NotFound { .. })));
 
     let q_multi_bidx = parse_zarr_q("url=file:///nonexistent.zarr&bidx=1&bidx=2");
     let err_bidx = handle_tile(
@@ -217,13 +217,13 @@ async fn handle_point_and_tile_and_bbox_validate_inputs_before_opening_store() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err_bidx, EngineError::Zarr(ZarrError::InvalidSelection { .. })));
+    assert!(matches!(err_bidx, TilerError::Zarr(ZarrError::InvalidSelection { .. })));
 
     // handle_bbox rejects malformed bbox string before opening store.
     let err_bbox = handle_bbox(&engine, &q_ok, "1,2,3", None, Some("png"), "", None)
         .await
         .unwrap_err();
-    assert!(matches!(err_bbox, EngineError::Zarr(ZarrError::InvalidSelection { .. })));
+    assert!(matches!(err_bbox, TilerError::Zarr(ZarrError::InvalidSelection { .. })));
 }
 
 #[tokio::test]

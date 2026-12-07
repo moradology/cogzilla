@@ -81,7 +81,7 @@ fn handle_empty_mosaic_tile_errors_when_not_empty_as_200_and_encodes_png_geotiff
         epsg: 3857,
     };
     let err_in = handle_empty_mosaic_tile(&mj, &err_spec, &default_rgb_style(), &pq, None).unwrap_err();
-    assert!(matches!(err_in, EngineError::NoContent), "expected NoContent inside bounds, got {err_in:?}");
+    assert!(matches!(err_in, TilerError::Empty), "expected NoContent inside bounds, got {err_in:?}");
 
     let small_mj = ResolvedMosaic::MosaicJson(Arc::new(
         MosaicJsonCatalog::from_json_str(
@@ -95,7 +95,7 @@ fn handle_empty_mosaic_tile_errors_when_not_empty_as_200_and_encodes_png_geotiff
         ..err_spec
     };
     let err_oob = handle_empty_mosaic_tile(&small_mj, &oob_spec, &default_rgb_style(), &pq, None).unwrap_err();
-    assert!(matches!(err_oob, EngineError::NotFound(_)), "expected NotFound outside bounds, got {err_oob:?}");
+    assert!(matches!(err_oob, TilerError::NotFound(_)), "expected NotFound outside bounds, got {err_oob:?}");
 
     let cat = empty_resolved_mosaic();
 
@@ -385,7 +385,7 @@ async fn handle_mosaic_statistics_error_paths_and_empty_catalog_geojson() {
     let err = handle_mosaic_statistics(&engine, &cat_ep, &Method::POST, pq_zones, req_both)
         .await
         .unwrap_err();
-    assert!(matches!(err, EngineError::BadRequest(_)), "expected BadRequest, got {err:?}");
+    assert!(matches!(err, TilerError::BadRequest(_)), "expected BadRequest, got {err:?}");
 
     // 2. Missing ?url= for MosaicJson returns BadRequest.
     let req_mj = Request::builder()
@@ -402,7 +402,7 @@ async fn handle_mosaic_statistics_error_paths_and_empty_catalog_geojson() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, EngineError::BadRequest(_)), "expected BadRequest, got {err:?}");
+    assert!(matches!(err, TilerError::BadRequest(_)), "expected BadRequest, got {err:?}");
 
     // 3. Unknown named catalog returns NotFound.
     let req_missing = Request::builder()
@@ -419,7 +419,7 @@ async fn handle_mosaic_statistics_error_paths_and_empty_catalog_geojson() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, EngineError::NotFound(_)), "expected NotFound, got {err:?}");
+    assert!(matches!(err, TilerError::NotFound(_)), "expected NotFound, got {err:?}");
 
     // 4. POST with malformed JSON body returns BadRequest.
     let req_bad_json = Request::builder()
@@ -436,7 +436,7 @@ async fn handle_mosaic_statistics_error_paths_and_empty_catalog_geojson() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, EngineError::BadRequest(_)), "expected BadRequest, got {err:?}");
+    assert!(matches!(err, TilerError::BadRequest(_)), "expected BadRequest, got {err:?}");
 
     // 5. POST with valid GeoJSON Feature on empty catalog exercises empty-polygon stats path.
     let feature = serde_json::json!({

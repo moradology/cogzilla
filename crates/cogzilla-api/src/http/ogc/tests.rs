@@ -163,7 +163,7 @@ fn finalize_prepared_render_style_to_render_plan_and_finalize_output() {
     )
     .err()
     .unwrap();
-    assert!(matches!(err, EngineError::BadRequest(_)));
+    assert!(matches!(err, TilerError::BadRequest(_)));
 }
 
 #[test]
@@ -197,14 +197,14 @@ fn build_tile_request_and_for_tms_validate_tms_format_and_max_tilesize() {
     // Out-of-range scale_opt is rejected.
     let params_bad_scale = TileRequestParams { scale_opt: Some(9), ..params };
     let err_scale = build_tile_request(None, &pq, &params_bad_scale, false, None).unwrap_err();
-    assert!(matches!(err_scale, EngineError::BadRequest(_)));
+    assert!(matches!(err_scale, TilerError::BadRequest(_)));
 
     // Tile size exceeding global max_tilesize is rejected with BadRequest.
     let mut pq_big = parse_query(Some("tilesize=256"));
     pq_big.tile_size = crate::config::Config::global().max_tilesize + 1;
     let err_big = build_tile_request(None, &pq_big, &params, false, None).unwrap_err();
     assert!(
-        matches!(&err_big, EngineError::BadRequest(msg) if msg.contains("exceeds maximum")),
+        matches!(&err_big, TilerError::BadRequest(msg) if msg.contains("exceeds maximum")),
         "expected max tilesize error, got {err_big:?}"
     );
 }
@@ -260,7 +260,7 @@ fn build_style_for_output_respects_hints_that_disable_multiband_upgrade() {
         "image/tiff; application=geotiff",
     )
     .unwrap_err();
-    assert!(matches!(err_cm, EngineError::BadRequest(_)));
+    assert!(matches!(err_cm, TilerError::BadRequest(_)));
 
     // When explicit rescale, expression, or color_formula is set on a 4-band
     // GeoTIFF request, maybe_upgrade_multiband_default does not auto-upgrade to all 4 bands.
@@ -350,7 +350,7 @@ async fn finalize_prepared_render_style_handles_non_auto_fmt_unscale_and_custom_
     )
     .err()
     .unwrap();
-    assert!(matches!(err, EngineError::BadRequest(_)));
+    assert!(matches!(err, TilerError::BadRequest(_)));
 }
 
 #[tokio::test]
@@ -461,7 +461,7 @@ async fn build_resolved_tile_request_for_tms_handles_scale_typed_arrays_and_erro
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, EngineError::BadRequest(_)));
+    assert!(matches!(err, TilerError::BadRequest(_)));
 }
 
 #[test]

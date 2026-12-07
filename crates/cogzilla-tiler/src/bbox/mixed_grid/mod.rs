@@ -819,7 +819,7 @@ pub(crate) async fn render_asset_slots_bbox_with_ortho_and_affine<
     check_slot_dims(w, h, "mixed-grid render")?;
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))
-            .map_err(|e| TilerError::PayloadTooLarge(e.to_string()))?;
+            .map_err(|e| TilerError::LimitExceeded(e.to_string()))?;
     }
 
     if let RenderStyle::Dem {

@@ -95,11 +95,11 @@ async fn cog_unknown_routes_and_tms_return_expected_errors() {
     let pq = crate::http::query::parse_query(Some("url=dummy.tif"));
     assert!(matches!(
         handle_cog_tileset(&engine, &pq, "localhost", "", "NoSuchTMS", "url=dummy.tif").await,
-        Err(EngineError::NotFound(_))
+        Err(TilerError::NotFound(_))
     ));
     assert!(matches!(
         handle_cog_wmts(&engine, &pq, "localhost", "url=dummy.tif", Some("NoSuchTMS")).await,
-        Err(EngineError::NotFound(_))
+        Err(TilerError::NotFound(_))
     ));
 }
 

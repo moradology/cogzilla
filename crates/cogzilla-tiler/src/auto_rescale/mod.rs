@@ -564,7 +564,7 @@ fn tiler_err_to_zarr(e: &TilerError) -> ZarrError {
             key: String::new(),
             detail: detail.clone(),
         },
-        TilerError::BadGateway(detail) => ZarrError::UpstreamError {
+        TilerError::Upstream(detail) => ZarrError::UpstreamError {
             key: String::new(),
             detail: detail.clone(),
         },

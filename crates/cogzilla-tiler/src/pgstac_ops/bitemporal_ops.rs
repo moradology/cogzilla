@@ -96,7 +96,7 @@ pub async fn composite_windows_raster<S: CogBlockStore>(
         out_h: p.out_h,
         poly_mask: p.poly_mask,
         limits,
-        empty_err: || TilerError::NoContent,
+        empty_err: || TilerError::Empty,
     };
     composite_temporal_raster_core(
         tiler,
@@ -138,7 +138,7 @@ pub async fn composite_windows_point<S: CogBlockStore>(
         quality_expr,
     )?;
     let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
-        return Err(TilerError::NoContent);
+        return Err(TilerError::Empty);
     };
     let ortho = OrthoOptions::default();
     let mut per_win_vals: Vec<Option<Vec<f64>>> = Vec::with_capacity(windows.len());

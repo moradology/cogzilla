@@ -1584,8 +1584,8 @@ async fn render_bbox_polygon_mask_clips_pixels_and_enforces_work_budget() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, TilerError::BadRequest(_)),
-        "expected BadRequest from polygon work budget, got {err:?}"
+        matches!(err, TilerError::Zonal(_)),
+        "expected Zonal error from polygon work budget, got {err:?}"
     );
 }
 

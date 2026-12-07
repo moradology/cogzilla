@@ -23,7 +23,8 @@ use cogzilla_tiler::mosaic::catalog_ops::{
 use hyper::Method;
 
 use cogzilla_tiler::RenderStyle;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::stats::PolygonMask;
 use crate::tile_cache::TileHeaders;
 
@@ -41,7 +42,7 @@ use crate::http::responses::{MosaicResponseMeta, attach_tile_geo_headers, finish
 use crate::http::stac::helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
 use crate::stats::{encode_rgba_output, encode_rgba_output_colour};
 
-pub(super) async fn resolve_mosaic_catalog_for_url(engine: &TileEngine, uri: &str, pq: &ParsedQuery) -> Result<Arc<dyn SceneCatalog>, EngineError> {
+pub(super) async fn resolve_mosaic_catalog_for_url(engine: &TileEngine, uri: &str, pq: &ParsedQuery) -> Result<Arc<dyn SceneCatalog>, TilerError> {
     let opts = super::mosaic_render::geoparquet_opts_from_pq(pq);
     resolve_catalog_from_uri(&engine.geoparquet_cache, &engine.store, uri, opts).await
 }
@@ -90,14 +91,14 @@ pub(in crate::http) fn validate_bitemporal_quality_selection(
     Ok(())
 }
 
-pub(super) fn parse_window_specs(pq: &ParsedQuery) -> Result<Vec<TemporalWindow>, EngineError> {
+pub(super) fn parse_window_specs(pq: &ParsedQuery) -> Result<Vec<TemporalWindow>, TilerError> {
     if pq.algorithm.is_some() {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "algorithm is not supported on dual-window mosaic differencing".into(),
         ));
     }
     let raw: Vec<_> = pq.temporal_windows()?.into_iter().map(|w| (w.datetime, w.pixel_selection)).collect();
-    validate_bitemporal_quality_selection(pq, raw.len()).map_err(EngineError::BadRequest)?;
+    validate_bitemporal_quality_selection(pq, raw.len()).map_err(TilerError::BadRequest)?;
     cogzilla_tiler::stac::route_ops::parse_temporal_windows_native(
         pq.has_percentile_rescale(),
         pq.expr_raw.is_some(),
@@ -106,8 +107,8 @@ pub(super) fn parse_window_specs(pq: &ParsedQuery) -> Result<Vec<TemporalWindow>
     )
 }
 
-pub(super) fn temporal_raster_opts(pq: &ParsedQuery) -> Result<TemporalRasterOpts<'_>, EngineError> {
-    let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| EngineError::BadRequest("dual-window mosaic differencing requires ?expression= (e.g. t2_b1-t1_b1)".into()))?;
+pub(super) fn temporal_raster_opts(pq: &ParsedQuery) -> Result<TemporalRasterOpts<'_>, TilerError> {
+    let expr_raw = pq.expr_raw.as_deref().ok_or_else(|| TilerError::BadRequest("dual-window mosaic differencing requires ?expression= (e.g. t2_b1-t1_b1)".into()))?;
     Ok(TemporalRasterOpts {
         expr_raw, bidx: &pq.bidx, assets: &pq.assets, unscale: pq.unscale, nodata: pq.nodata,
         quality_expr: pq.quality_expr.as_deref(), max_median_buffer_bytes: MAX_MEDIAN_BUFFER_BYTES,
@@ -129,14 +130,14 @@ pub(in crate::http) fn encode_temporal_selected_output(
     selected: Selected,
     spec: &TemporalOutputSpec,
     pq: &ParsedQuery,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let TemporalOutputSpec { out_w, out_h, bbox, epsg, fmt, ct, auto_fmt } = *spec;
     if matches!(fmt, OutputFormat::RawF32 | OutputFormat::Npy) {
         let data = encode_temporal_raw_f32_or_npy(&selected, out_w, out_h, matches!(fmt, OutputFormat::Npy), pq.return_mask);
         return Ok((wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, bbox, epsg, pq.return_mask, pq.geotiff_write_options()), ct));
     }
     if !(selected.bands == 1 || selected.bands == 3) {
-        return Err(EngineError::BadRequest(format!("unsupported expression band count {} for visual output (expected 1 or 3; use .tif, .npy, or .f32)", selected.bands)));
+        return Err(TilerError::BadRequest(format!("unsupported expression band count {} for visual output (expected 1 or 3; use .tif, .npy, or .f32)", selected.bands)));
     }
     let is_rgb = selected.bands == 3;
     let dummy_bands = RenderStyle::MultiBand { bands_1based: (1..=selected.bands as u16).collect() };
@@ -207,7 +208,7 @@ pub(super) async fn render_temporal_mosaic_tile(
         let opts = temporal_raster_opts(&pq_owned)?;
         let comp = composite_temporal_windows_raster(
             &engine.tiler, &opts, &windows_owned, &urls_owned, buf_bbox, &dst_crs, out_dim, out_dim, None,
-            || cogzilla_tiler::TilerError::NoContent,
+            || cogzilla_tiler::TilerError::Empty,
             |cog| resolve_resample(Some(engine), &pq_owned, Some(cog), dst_epsg),
             |b, cogs| apply_unscale_cogs(b, cogs, None),
         ).await?;
@@ -250,7 +251,7 @@ async fn render_temporal_mosaic_bbox(
     target: &TemporalBboxTarget<'_>,
     pq: &ParsedQuery,
     meta: &mut MosaicResponseMeta,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let TemporalBboxTarget { out_bbox, wgs_bbox, dst_crs, dst_epsg, out_w, out_h, poly_mask, ext } = *target;
     let windows = parse_window_specs(pq)?;
     let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
@@ -301,7 +302,7 @@ where
     }
 
     let mut meta = MosaicResponseMeta::default();
-    let res: Result<(Bytes, &'static str), EngineError> = match (&method, sub) {
+    let res: Result<(Bytes, &'static str), TilerError> = match (&method, sub) {
         (&Method::GET, ["point", coord]) => points::handle_temporal_mosaic_point(&engine, catalog.as_ref(), coord, &pq, &mut meta).await,
         (&Method::POST, ["points"]) => async {
             points::handle_temporal_mosaic_points(&engine, &pq, catalog.as_ref(), &read_limited_body(req.into_body()).await?, &mut meta).await
@@ -310,7 +311,7 @@ where
             points::handle_temporal_mosaic_profile(&engine, &pq, catalog.as_ref(), raw_query, &read_limited_body(req.into_body()).await?, &mut meta).await
         }.await,
         (&Method::GET, ["bbox", bbox_seg]) | (&Method::GET, ["bbox", bbox_seg, _]) => async {
-            let Some((raw_bbox, bbox_ext)) = crate::http::parsing::parse_bbox4(bbox_seg) else { return Err(EngineError::BadRequest("invalid bbox".into())); };
+            let Some((raw_bbox, bbox_ext)) = crate::http::parsing::parse_bbox4(bbox_seg) else { return Err(TilerError::BadRequest("invalid bbox".into())); };
             let (bbox, (explicit_dims, ext_opt)) = (resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?, parse_dims_and_ext(sub.get(2).copied(), bbox_ext)?);
             let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
             let (dst_crs, dst_epsg, out_bbox, out_w, out_h) = resolve_mosaic_bbox_grid(bbox, wgs_bbox, resolve_bbox_dst_crs(&pq), pq.coord_crs_epsg, pq.coord_crs_3857, explicit_dims, pq.max_size, pq.width, pq.height)?;
@@ -324,7 +325,7 @@ where
         }.await,
         (&Method::POST, [s]) if *s == "feature" || s.starts_with("feature.") => handle_temporal_feature(&engine, catalog.as_ref(), &pq, (None, s.strip_prefix("feature.")), req, &mut meta).await,
         (&Method::POST, ["feature", dims_ext]) => handle_temporal_feature(&engine, catalog.as_ref(), &pq, (Some(dims_ext), None), req, &mut meta).await,
-        _ => Err(EngineError::NotFound(path.to_string())),
+        _ => Err(TilerError::NotFound(path.to_string())),
     };
     finish_mosaic_response(&engine, res, if_none_match, meta)
 }
@@ -333,7 +334,7 @@ async fn handle_temporal_feature<B>(
     engine: &TileEngine, catalog: &dyn SceneCatalog, pq: &ParsedQuery,
     (dims_ext_opt, feat_ext_opt): (Option<&str>, Option<&str>), req: hyper::Request<B>,
     meta: &mut MosaicResponseMeta,
-) -> Result<(Bytes, &'static str), EngineError>
+) -> Result<(Bytes, &'static str), TilerError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,

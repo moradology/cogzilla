@@ -144,22 +144,6 @@ async fn db_error_maps_readonly_unavailable_config_and_fallback_variants() {
 
 #[tokio::test]
 async fn engine_error_and_response_helpers() {
-    // MethodNotAllowed with GET -> 405 Allow: GET
-    let (st, hdrs, _) = read_body_json(engine_error(&EngineError::MethodNotAllowed("GET, HEAD"))).await;
-    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(hdrs.get("allow").and_then(|v| v.to_str().ok()), Some("GET"));
-
-    // MethodNotAllowed with POST -> 405 Allow: POST
-    let (st, hdrs, _) = read_body_json(engine_error(&EngineError::MethodNotAllowed("POST"))).await;
-    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(hdrs.get("allow").and_then(|v| v.to_str().ok()), Some("POST"));
-
-    // EngineError::Shared unwraps recursively
-    let shared = EngineError::Shared(Arc::new(EngineError::MethodNotAllowed("GET")));
-    let (st, hdrs, _) = read_body_json(engine_error(&shared)).await;
-    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(hdrs.get("allow").and_then(|v| v.to_str().ok()), Some("GET"));
-
     // no_content -> 204
     assert_eq!(no_content().status(), StatusCode::NO_CONTENT);
 
@@ -284,5 +268,5 @@ fn band_algorithm_parse_ext_validates_params() {
 
     // Known algorithm with malformed/invalid params fails with BadRequest.
     let err = BandAlgorithm::parse("hillshade", Some(r#"{"azimuth": "not_a_number"}"#)).unwrap_err();
-    assert!(matches!(err, EngineError::BadRequest(_)));
+    assert!(matches!(err, TilerError::BadRequest(_)));
 }

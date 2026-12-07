@@ -44,7 +44,7 @@ fn stac_source_from_urls_enforces_max_epochs_and_accessors() {
 
     let over_cap: Vec<String> = (0..=MAX_STAC_EPOCHS).map(|i| format!("https://example.com/{i}.json")).collect();
     let err = StacSource::from_urls(over_cap).unwrap_err();
-    assert!(matches!(err, EngineError::BadRequest(ref s) if s.contains("too many STAC ?url=")));
+    assert!(matches!(err, TilerError::BadRequest(ref s) if s.contains("too many STAC ?url=")));
 
     let item_src = StacSource::Item(sample_stac_item("item-1"));
     assert!(item_src.urls().is_empty());
@@ -64,13 +64,13 @@ async fn stac_source_load_and_load_epochs_handle_in_memory_and_error_cases() {
     assert_eq!(epochs[0].id, "in-mem-1");
 
     let err_empty = StacSource::Urls(vec![]).load(&engine).await.unwrap_err();
-    assert!(matches!(err_empty, EngineError::BadRequest(ref s) if s.contains("missing ?url=")));
+    assert!(matches!(err_empty, TilerError::BadRequest(ref s) if s.contains("missing ?url=")));
 
     let err_multi = StacSource::Urls(vec!["a.json".into(), "b.json".into()])
         .load(&engine)
         .await
         .unwrap_err();
-    assert!(matches!(err_multi, EngineError::BadRequest(ref s) if s.contains("requires a single STAC ?url=")));
+    assert!(matches!(err_multi, TilerError::BadRequest(ref s) if s.contains("requires a single STAC ?url=")));
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn plan_multi_epoch_stac_builds_plan_for_two_epochs() {
 
     // Unqualified asset name in multi-epoch expression must fail.
     let err = plan_multi_epoch_stac(&items, &entries, &[], Some("red - nir"), &[]).unwrap_err();
-    assert!(matches!(err, EngineError::BadRequest(ref s) if s.contains("epoch prefix")));
+    assert!(matches!(err, TilerError::BadRequest(ref s) if s.contains("epoch prefix")));
 }
 
 #[test]

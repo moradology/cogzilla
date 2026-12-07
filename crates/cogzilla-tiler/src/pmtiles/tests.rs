@@ -193,7 +193,7 @@ fn map_pmtiles_err_classifies_all_variants() {
 
     let err = map_pmtiles_err(PmTilesError::Decompress("corrupt gzip stream".into()));
     assert!(
-        matches!(err, TilerError::BadGateway(ref msg) if msg.contains("corrupt gzip stream")),
+        matches!(err, TilerError::Upstream(ref msg) if msg.contains("corrupt gzip stream")),
         "expected BadGateway, got {err:?}"
     );
 
@@ -260,7 +260,7 @@ fn is_source_changed_unwraps_shared_wrappers_and_rejects_others() {
         url: "https://example.com/missing.pmtiles".into(),
     })));
     assert!(!is_source_changed(&TilerError::BadRequest("bad".into())));
-    assert!(!is_source_changed(&TilerError::NoContent));
+    assert!(!is_source_changed(&TilerError::Empty));
     assert!(!is_source_changed(&TilerError::Shared(Arc::new(
         TilerError::BadRequest("wrapped".into())
     ))));

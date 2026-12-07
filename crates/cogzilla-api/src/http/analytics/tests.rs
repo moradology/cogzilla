@@ -118,8 +118,8 @@ fn parse_points_and_normalized_points_handle_crs_and_errors() {
     assert!((lonlat_m[0].1 - (-3.5)).abs() < 1e-5);
 
     // Malformed JSON and empty body are rejected with BadRequest.
-    assert!(matches!(parse_points_body(b"not-json"), Err(EngineError::BadRequest(_))));
-    assert!(matches!(parse_points_body(b"{}"), Err(EngineError::BadRequest(_))));
+    assert!(matches!(parse_points_body(b"not-json"), Err(TilerError::BadRequest(_))));
+    assert!(matches!(parse_points_body(b"{}"), Err(TilerError::BadRequest(_))));
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn parse_normalized_profile_and_discretize_non_native_cover_resampling_and_multi
     // Malformed profile body returns BadRequest.
     assert!(matches!(
         parse_normalized_profile(&pq_explicit, q_explicit, b"invalid"),
-        Err(EngineError::BadRequest(_))
+        Err(TilerError::BadRequest(_))
     ));
 }
 
@@ -251,7 +251,7 @@ async fn handle_cog_points_and_profile_sample_synthetic_geotiff_offline() {
     assert!(handle_cog_points(&engine, &pq_no_url, &pts_body).await.is_err());
     assert!(matches!(
         handle_cog_points(&engine, &pq_expr, b"not-json").await,
-        Err(EngineError::BadRequest(_))
+        Err(TilerError::BadRequest(_))
     ));
 }
 
@@ -322,7 +322,7 @@ async fn handle_stac_points_and_profile_cover_single_and_multi_epoch() {
     let pq_me_unqual = parse_query(Some("assets=red&expression=b2-b1"));
     assert!(matches!(
         handle_stac_points(&engine, StacSource::Urls(multi_urls.clone()), "/stac", &pq_me_unqual, &pts_body).await,
-        Err(EngineError::BadRequest(ref m)) if m.contains("epoch prefix")
+        Err(TilerError::BadRequest(ref m)) if m.contains("epoch prefix")
     ));
 
     // Epoch-qualified multi-epoch expression succeeds and computes epoch2 - epoch1 = 25 - 10 = 15.
@@ -436,7 +436,7 @@ async fn handle_mosaic_catalog_points_and_profile_cover_in_and_out_of_bounds() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, EngineError::NotFound(ref msg) if msg.contains("completely outside mosaic bounds")),
+        matches!(err, TilerError::NotFound(ref msg) if msg.contains("completely outside mosaic bounds")),
         "expected NotFound outside mosaic bounds, got {err:?}"
     );
 
@@ -446,7 +446,7 @@ async fn handle_mosaic_catalog_points_and_profile_cover_in_and_out_of_bounds() {
         .await
         .unwrap_err();
     assert!(
-        matches!(empty_err, EngineError::NotFound(ref msg) if msg.contains("completely outside mosaic bounds")),
+        matches!(empty_err, TilerError::NotFound(ref msg) if msg.contains("completely outside mosaic bounds")),
         "expected NotFound outside mosaic bounds, got {empty_err:?}"
     );
 }
@@ -489,7 +489,7 @@ async fn zarr_points_and_profile_helpers_sample_memory_store_end_to_end() {
     // Invalid body fails before store access.
     assert!(matches!(
         handle_zarr_points_from_parts(&src, None, ResampleMode::Nearest, false, None, None, b"bad").await,
-        Err(EngineError::BadRequest(_))
+        Err(TilerError::BadRequest(_))
     ));
 
     // prepare_zarr_profile + finish_zarr_profile: both NativeGrid and Count(4).

@@ -58,14 +58,14 @@ fn build_render_style_and_band_request_cover_single_rgb_expr_and_errors() {
     let pq_bad_expr = parse_query(Some("expression=(b1*b2"));
     assert!(matches!(
         build_render_style(&pq_bad_expr, 2, SampleType::Float32),
-        Err(EngineError::BadRequest(_))
+        Err(TilerError::BadRequest(_))
     ));
 
     // Invalid complex_mode -> BadRequest.
     let pq_bad_complex = parse_query(Some("complex_mode=invalid_mode"));
     assert!(matches!(
         build_render_style(&pq_bad_complex, 1, SampleType::CFloat32),
-        Err(EngineError::BadRequest(_))
+        Err(TilerError::BadRequest(_))
     ));
 }
 

@@ -1,9 +1,9 @@
 
 use bytes::Bytes;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::{Resp, RespBody};
 use crate::http::array_resolve::attach_x_assets;
-use crate::http::ogc::method_not_allowed_opt;
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{plain_full_resp, plain_resp, web_mercator_buffered_3857_bbox};
 use http_body_util::Full;
@@ -183,7 +183,7 @@ pub(super) struct MosaicResponseMeta {
 /// with `X-Failed-Assets`, `Cache-Control: no-store`, and no `ETag`, never a `304`.
 pub(super) fn finish_mosaic_response(
     engine: &TileEngine,
-    res: Result<(Bytes, &'static str), EngineError>,
+    res: Result<(Bytes, &'static str), TilerError>,
     if_none_match: Option<&str>,
     meta: MosaicResponseMeta,
 ) -> Resp {
@@ -212,7 +212,7 @@ pub(super) fn json_ok(val: &serde_json::Value, content_type: &'static str) -> Re
 }
 
 #[inline]
-pub(super) fn json_payload_ok(body: serde_json::Value) -> Result<(Bytes, &'static str), EngineError> {
+pub(super) fn json_payload_ok(body: serde_json::Value) -> Result<(Bytes, &'static str), TilerError> {
     Ok((Bytes::from(body.to_string()), "application/json"))
 }
 
@@ -258,7 +258,7 @@ pub(in crate::http) fn tagged_binary_response(
 
 pub(super) fn to_http_response(
     _engine: &TileEngine,
-    res: Result<(Bytes, &'static str), EngineError>,
+    res: Result<(Bytes, &'static str), TilerError>,
     if_none_match: Option<&str>,
 ) -> Resp {
     match res {
@@ -273,7 +273,7 @@ pub(super) fn to_http_response(
 
 pub(super) fn to_http_response_cached(
     _engine: &TileEngine,
-    res: Result<crate::tile_cache::CachedTile, EngineError>,
+    res: Result<crate::tile_cache::CachedTile, TilerError>,
     if_none_match: Option<&str>,
 ) -> Resp {
     match res {
@@ -391,28 +391,27 @@ pub(crate) fn classify_io_error(io_e: &cogzilla_tiler::deps::io::IoError) -> Htt
     }
 }
 
-pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<Bytes>> {
+pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Bytes>> {
     match err {
-        EngineError::Shared(inner) => error_to_full_http_response(inner),
-        EngineError::NoContent => {
+        TilerError::Shared(inner) => error_to_full_http_response(inner),
+        TilerError::Empty => {
             let mut resp = Response::new(Full::new(Bytes::new()));
             *resp.status_mut() = StatusCode::NO_CONTENT;
             resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             resp
         }
-        EngineError::MethodNotAllowed(allow) => method_not_allowed_opt(Some(allow)).map(|b| match b {
-            RespBody::Full(f) => f,
-            RespBody::Stream(_) => Full::new(Bytes::new()),
-        }),
-        EngineError::NotFound(msg)
-        | EngineError::NotImplemented(msg)
-        | EngineError::BadGateway(msg)
-        | EngineError::BadRequest(msg)
-        | EngineError::PayloadTooLarge(msg) => {
+        TilerError::NotFound(msg)
+        | TilerError::NotImplemented(msg)
+        | TilerError::Upstream(msg)
+        | TilerError::BadRequest(msg)
+        | TilerError::LimitExceeded(msg) => {
             json_error_full_resp(HttpErrorClass::from_kind(err.kind()).status(), msg)
         }
-        EngineError::RequestTimeout(msg) => json_error_full_resp(StatusCode::REQUEST_TIMEOUT, msg),
-        EngineError::Work(work_err) => match work_err {
+        TilerError::Zonal(_) | TilerError::Catalog(_) => {
+            json_error_full_resp(HttpErrorClass::from_kind(err.kind()).status(), &err.to_string())
+        }
+        TilerError::RequestTimeout(msg) => json_error_full_resp(StatusCode::REQUEST_TIMEOUT, msg),
+        TilerError::Work(work_err) => match work_err {
             cogzilla_tiler::WorkError::Cancelled => {
                 json_error_full_resp(HttpErrorClass::ClientClosed.status(), &work_err.to_string())
             }
@@ -429,13 +428,13 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
                 resp
             }
         },
-        EngineError::Proj(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
-        EngineError::Tms(e @ cogzilla_tiler::deps::tms::TmsError::UnknownTileMatrixSet(_)) => {
+        TilerError::Proj(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
+        TilerError::Tms(e @ cogzilla_tiler::deps::tms::TmsError::UnknownTileMatrixSet(_)) => {
             json_error_full_resp(HttpErrorClass::NotFound.status(), &e.to_string())
         }
-        EngineError::Tms(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
-        EngineError::Zarr(e) => super::zarr::zarr_error_to_response(e),
-        EngineError::Io(io_e) => {
+        TilerError::Tms(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
+        TilerError::Zarr(e) => super::zarr::zarr_error_to_response(e),
+        TilerError::Io(io_e) => {
             let class = classify_io_error(io_e);
             let status = class.status();
             match io_e.root() {
@@ -471,7 +470,7 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
     }
 }
 
-pub(super) fn error_to_http_response(err: &EngineError) -> Resp {
+pub(super) fn error_to_http_response(err: &TilerError) -> Resp {
     error_to_full_http_response(err).map(RespBody::Full)
 }
 

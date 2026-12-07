@@ -4,7 +4,7 @@ use cogzilla_tiler::deps::kernel::{CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_tiler::pmtiles::{TerrainEncoding, TileType};
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesPointValues, PmTilesRenderParams, PmTilesState, ext_matches_tile_type, fetch_passthrough_tile, is_source_changed, open_pmtiles, render_pmtiles_decoded, sample_pmtiles_point, tile_type_image_hint};
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, geotiff_render_format};
 use crate::http::geo::reproject_wgs84_bounds;
 use crate::http::ogc::apply_point_filters;
@@ -377,7 +377,7 @@ struct PmTileCacheMeta<'a> {
 
 fn finish_cached_tile(
     engine: &TileEngine,
-    rendered: Result<crate::tile_cache::CachedTile, EngineError>,
+    rendered: Result<crate::tile_cache::CachedTile, TilerError>,
     meta: &PmTileCacheMeta<'_>,
     pq: &ParsedQuery,
 ) -> Result<super::super::Resp, TilerError> {

@@ -696,7 +696,7 @@ fn issue_937_tiler_err_preserves_upstream_and_not_implemented_statuses() {
     use cogzilla_tiler::TilerError;
 
     let cases: Vec<(TilerError, StatusCode, &str)> = vec![
-        (TilerError::BadGateway("upstream 502".into()), StatusCode::BAD_GATEWAY, "BadGateway"),
+        (TilerError::Upstream("upstream 502".into()), StatusCode::BAD_GATEWAY, "BadGateway"),
         (TilerError::RequestTimeout("upstream timed out".into()), StatusCode::REQUEST_TIMEOUT, "RequestTimeout"),
         (TilerError::NotImplemented("unsupported codec".into()), StatusCode::NOT_IMPLEMENTED, "NotImplemented"),
         (TilerError::NotFound("missing".into()), StatusCode::NOT_FOUND, "NotFound"),
@@ -710,7 +710,7 @@ fn issue_937_tiler_err_preserves_upstream_and_not_implemented_statuses() {
             "Io(TimedOut)",
         ),
         (
-            TilerError::Shared(Arc::new(TilerError::BadGateway("shared 502".into()))),
+            TilerError::Shared(Arc::new(TilerError::Upstream("shared 502".into()))),
             StatusCode::BAD_GATEWAY,
             "Shared(BadGateway)",
         ),

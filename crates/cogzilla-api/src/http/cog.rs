@@ -10,13 +10,14 @@ use cogzilla_tiler::bbox::{BboxStatsRequest, render_wgs84_bbox_stats_style_with_
 use crate::api::metadata::build_tilejson_with_ortho;
 use cogzilla_tiler::metadata::{build_cog_info_geojson_with_ortho, build_cog_info_with_ortho, build_cog_validate};
 use cogzilla_tiler::statistics::compute_statistics_with_options_and_ortho;
-use crate::engine::{RenderStyle, EngineError, TileEngine};
+use crate::engine::{RenderStyle, TileEngine};
+use cogzilla_tiler::TilerError;
 use crate::http::{RequestCtx, Resp};
 use crate::http::array_resolve::{ArrayAsked, array_asked, cog_array_in_its_type, cog_tile_in_its_type, finalize_image_output_with_nodata, geotiff_stage_options};
 use crate::http::band_request::{BboxDimsQuery, apply_unscale_cogs, aspect_preserving_dims, build_render_style, resolve_bbox_query_dims_with_ortho, resolve_resample};
 use crate::http::format::{GEOTIFF_CONTENT_TYPE, data_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type, wrap_geotiff_fmt_with_nodata};
 use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds, tile_intersects_cog_with_ortho};
-use crate::http::ogc::{FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, build_wmts_params, effective_bbox_max_size, finalize_prepared_render_style, lookup_tms_or_404, ogc_tileset_resp, ogc_tilesets_list_resp, reads_type, resolve_geotiff_nodata, utc_now_rfc3339};
+use crate::http::ogc::{FinalizeOutputSpec, OutputStyleSpec, PreparedRenderStyle, PreparedStyleSpec, TileRequestParams, apply_point_filters, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, build_wmts_params, effective_bbox_max_size, finalize_prepared_render_style, lookup_tms_or_404, method_not_allowed_resp, ogc_tileset_resp, ogc_tilesets_list_resp, reads_type, resolve_geotiff_nodata, utc_now_rfc3339};
 use crate::http::parsing::{apply_info_bounds_crs_with_native, apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_tile_path, ParsedTilePath, parse_wxh_ext, percent_decode, project_bounds_to_crs, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{CogSource, TileGridPlan, build_tile_geobox, ensure_sources_fresh_for_cache, open_query_urls, open_query_urls_exact, plain_resp, read_feature_polygon_mask, read_limited_body, resolve_custom_lut};
@@ -60,7 +61,7 @@ pub(super) fn effective_nodata_override(
     if all_match { None } else { Some(nd) }
 }
 
-fn cog_bounds(engine: &TileEngine, cog: &Arc<cogzilla_tiler::deps::io::OpenedCog>, ortho: &cogzilla_tiler::OrthoOptions) -> Result<[f64; 4], EngineError> {
+fn cog_bounds(engine: &TileEngine, cog: &Arc<cogzilla_tiler::deps::io::OpenedCog>, ortho: &cogzilla_tiler::OrthoOptions) -> Result<[f64; 4], TilerError> {
     Ok(cog_reader(engine, cog).info_with_ortho(ortho)?.bounds_wgs84)
 }
 
@@ -70,7 +71,7 @@ fn cog_native_crs_and_bounds_opt(
     engine: &TileEngine,
     cog: &cogzilla_tiler::deps::io::OpenedCog,
     ortho: &cogzilla_tiler::OrthoOptions,
-) -> Result<Option<NativeCrsAndBounds>, EngineError> {
+) -> Result<Option<NativeCrsAndBounds>, TilerError> {
     if cog.index.full_res().gcp_poly.is_some() {
         return Ok(None);
     }
@@ -79,7 +80,7 @@ fn cog_native_crs_and_bounds_opt(
 
 async fn render_cogs_with_plan(
     engine: &TileEngine, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>], geobox: &GeoBox, plan: &RenderPlan,
-) -> Result<Bytes, EngineError> {
+) -> Result<Bytes, TilerError> {
     let out = if cogs.len() == 1 {
         cog_reader(engine, &cogs[0]).render(geobox, plan).await?
     } else {
@@ -105,7 +106,7 @@ struct BboxRenderTarget {
 impl PreparedCogRender {
     async fn render_bbox(
         &self, engine: &TileEngine, pq: &ParsedQuery, target: BboxRenderTarget, resample: ResampleMode,
-    ) -> Result<Bytes, EngineError> {
+    ) -> Result<Bytes, TilerError> {
         let geobox = GeoBox::from_bbox(target.bbox, target.crs, target.w, target.h)?;
         let plan = self.render.to_render_plan(
             pq,
@@ -119,7 +120,7 @@ impl PreparedCogRender {
 
 async fn prepare_cog_render(
     engine: &TileEngine, pq: &mut ParsedQuery, ext_opt: Option<&str>, auto_fmt: bool,
-) -> Result<PreparedCogRender, EngineError> {
+) -> Result<PreparedCogRender, TilerError> {
     let ortho = pq.ortho_options();
     let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
@@ -164,7 +165,7 @@ where
             Err(e) => error_to_http_response(&e),
         };
     }
-    let res: Result<(Bytes, &'static str), EngineError> = match (method.clone(), sub) {
+    let res: Result<(Bytes, &'static str), TilerError> = match (method.clone(), sub) {
         (Method::GET, ["info"]) => handle_cog_info(&engine, &pq, false).await,
         (Method::GET, ["info.geojson"]) => handle_cog_info(&engine, &pq, true).await,
         (Method::GET, ["bounds"]) => async {
@@ -235,31 +236,31 @@ where
         }
         (Method::GET, ["preview", dims_ext]) => match parse_wxh_ext(dims_ext) {
             Ok((w, h, ext_opt)) => handle_cog_preview(&engine, &mut pq, ext_opt, Some((w, h)), cog_has_typed_retype, &mut geo_meta).await,
-            Err(e) => Err(EngineError::BadRequest(e.to_string())),
+            Err(e) => Err(TilerError::BadRequest(e.to_string())),
         },
         (Method::GET, ["bbox", bbox_seg]) => match parse_bbox4(bbox_seg) {
             Some((raw_bbox, ext_opt)) => handle_cog_bbox(&engine, &mut pq, raw_bbox, ext_opt, None, cog_has_typed_retype, &mut geo_meta).await,
-            None => Err(EngineError::BadRequest("expected /cog/bbox/{minx},{miny},{maxx},{maxy}.{ext}".into())),
+            None => Err(TilerError::BadRequest("expected /cog/bbox/{minx},{miny},{maxx},{maxy}.{ext}".into())),
         },
         (Method::GET, ["bbox", bbox_seg, dims_ext]) => match (parse_bbox4(bbox_seg), parse_wxh_ext(dims_ext)) {
             (Some((raw_bbox, _)), Ok((w, h, ext_opt))) => handle_cog_bbox(&engine, &mut pq, raw_bbox, ext_opt, Some((w, h)), cog_has_typed_retype, &mut geo_meta).await,
-            (None, _) => Err(EngineError::BadRequest("invalid bbox coordinates".into())),
-            (_, Err(e)) => Err(EngineError::BadRequest(e.to_string())),
+            (None, _) => Err(TilerError::BadRequest("invalid bbox coordinates".into())),
+            (_, Err(e)) => Err(TilerError::BadRequest(e.to_string())),
         },
         (Method::POST, [f]) if *f == "feature" || f.starts_with("feature.") => {
             handle_cog_feature(&engine, &mut pq, req, f.strip_prefix("feature."), None, cog_has_typed_retype, &mut geo_meta).await
         }
         (Method::POST, ["feature", dims_ext]) => match parse_wxh_ext(dims_ext) {
             Ok((w, h, ext_opt)) => handle_cog_feature(&engine, &mut pq, req, ext_opt, Some((w, h)), cog_has_typed_retype, &mut geo_meta).await,
-            Err(e) => Err(EngineError::BadRequest(e.to_string())),
+            Err(e) => Err(TilerError::BadRequest(e.to_string())),
         },
-        (_, ["statistics"]) => Err(EngineError::MethodNotAllowed("GET, POST, HEAD")),
-        (_, [f]) if *f == "feature" || f.starts_with("feature.") => Err(EngineError::MethodNotAllowed("POST")),
-        (_, ["feature", _]) | (_, ["points"]) | (_, ["profile"]) => Err(EngineError::MethodNotAllowed("POST")),
+        (_, ["statistics"]) => return method_not_allowed_resp("GET, POST, HEAD"),
+        (_, [f]) if *f == "feature" || f.starts_with("feature.") => return method_not_allowed_resp("POST"),
+        (_, ["feature", _]) | (_, ["points"]) | (_, ["profile"]) => return method_not_allowed_resp("POST"),
         (_, ["info"] | ["info.geojson"] | ["bounds"] | ["validate"] | ["stac"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["wms"] | ["viewer"] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
-            Err(EngineError::MethodNotAllowed("GET, HEAD"))
+            return method_not_allowed_resp("GET, HEAD");
         }
-        _ => Err(EngineError::NotFound(path.to_string())),
+        _ => Err(TilerError::NotFound(path.to_string())),
     };
     let res = match res {
         Ok((data, ct)) => Ok((cog_array_in_its_type(&engine, cog_array, CogSource::Urls(&pq.urls), data).await, ct)),
@@ -272,7 +273,7 @@ where
     resp
 }
 
-async fn handle_cog_info(engine: &Arc<TileEngine>, pq: &ParsedQuery, as_geojson: bool) -> Result<(Bytes, &'static str), EngineError> {
+async fn handle_cog_info(engine: &Arc<TileEngine>, pq: &ParsedQuery, as_geojson: bool) -> Result<(Bytes, &'static str), TilerError> {
     let ortho = pq.ortho_options();
     let cogs = open_query_urls(engine, &pq.urls, None).await?;
     let mut json = if as_geojson {
@@ -292,7 +293,7 @@ async fn handle_cog_info(engine: &Arc<TileEngine>, pq: &ParsedQuery, as_geojson:
 
 async fn handle_cog_tileset(
     engine: &Arc<TileEngine>, pq: &ParsedQuery, host: &str, forwarded_prefix: &str, tms: &str, raw_query: &str,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let ortho = pq.ortho_options();
     let tms_def = lookup_tms_or_404(tms)?;
     let (bounds, minz, maxz) = if !pq.urls.is_empty()
@@ -336,7 +337,7 @@ pub(super) async fn handle_cog_tile(
         && engine.tile_cache.max_bytes() > 0
         && let Err(e) = ensure_sources_fresh_for_cache(engine, urls, pq.dem_url.as_deref()).await
     {
-        return error_to_http_response(&EngineError::Io(e));
+        return error_to_http_response(&TilerError::Io(e));
     }
     if let Some((z, x, y, sc, Some(ext))) = parsed_xyz
         && let Some(vfmt) = cogzilla_tiler::vector::VectorTileFormat::from_ext(ext)
@@ -365,10 +366,10 @@ async fn render_cog_raster_tile(
     parsed_xyz: Option<ParsedTilePath<'_>>,
     cog_has_typed_retype: bool,
     source: CogSource<'_>,
-) -> Result<(Bytes, &'static str, Option<String>), EngineError> {
+) -> Result<(Bytes, &'static str, Option<String>), TilerError> {
     let cogs = source.open(engine, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let Some((z, x, y, sc, ext)) = parsed_xyz else {
-        return Err(EngineError::BadRequest("invalid z/x/y tile coord".into()));
+        return Err(TilerError::BadRequest("invalid z/x/y tile coord".into()));
     };
     let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
     let st = widest_sample_type(&cogs);
@@ -392,7 +393,7 @@ async fn render_cog_raster_tile(
         }
         if !any_intersects {
             let b = cog_bounds(engine, &cogs[0], &ortho).unwrap_or([-180.0, -90.0, 180.0, 90.0]);
-            return Err(EngineError::NotFound(format!("Tile {tms}/{z}/{x}/{y} is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]", b[0], b[1], b[2], b[3])));
+            return Err(TilerError::NotFound(format!("Tile {tms}/{z}/{x}/{y} is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]", b[0], b[1], b[2], b[3])));
         }
     }
 
@@ -406,7 +407,7 @@ async fn render_cog_raster_tile(
     let custom_lut = resolve_custom_lut(&pq, &cogs[0], &treq.style)?;
     let cf = pq.parse_color_formula()?;
     let tms_def = cogzilla_tiler::deps::tms::lookup_tms(tms)
-        .ok_or_else(|| EngineError::BadRequest(format!("unsupported TMS '{tms}'")))?;
+        .ok_or_else(|| TilerError::BadRequest(format!("unsupported TMS '{tms}'")))?;
 
     let TileGridPlan { geobox, buffer_px, out_dim, out_bbox } =
         build_tile_geobox(tms_def, tms, z, x, y, treq.tile_size, pq.buffer)?;
@@ -443,7 +444,7 @@ async fn render_cog_raster_tile(
     Ok((out_bytes, out_ct, auto_etag))
 }
 
-async fn handle_cog_stac(engine: &Arc<TileEngine>, pq: &ParsedQuery, raw_query: &str) -> Result<(Bytes, &'static str), EngineError> {
+async fn handle_cog_stac(engine: &Arc<TileEngine>, pq: &ParsedQuery, raw_query: &str) -> Result<(Bytes, &'static str), TilerError> {
     let ortho = pq.ortho_options();
     let cogs = open_query_urls(engine, &pq.urls, None).await?;
     let mut opts = CogStacItemOpts {
@@ -463,9 +464,9 @@ async fn handle_cog_stac(engine: &Arc<TileEngine>, pq: &ParsedQuery, raw_query: 
             "asset_roles" => opts.asset_roles.extend(dec.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from)),
             "extensions" => opts.extensions.extend(dec.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from)),
             "datetime" if !dec.is_empty() => opts.datetime = dec,
-            "with_proj" => opts.with_proj = parse_bool_param(v).ok_or_else(|| EngineError::BadRequest(format!("invalid with_proj={dec}: expected boolean")))?,
-            "with_raster" => opts.with_raster = parse_bool_param(v).ok_or_else(|| EngineError::BadRequest(format!("invalid with_raster={dec}: expected boolean")))?,
-            "with_eo" => opts.with_eo = parse_bool_param(v).ok_or_else(|| EngineError::BadRequest(format!("invalid with_eo={dec}: expected boolean")))?,
+            "with_proj" => opts.with_proj = parse_bool_param(v).ok_or_else(|| TilerError::BadRequest(format!("invalid with_proj={dec}: expected boolean")))?,
+            "with_raster" => opts.with_raster = parse_bool_param(v).ok_or_else(|| TilerError::BadRequest(format!("invalid with_raster={dec}: expected boolean")))?,
+            "with_eo" => opts.with_eo = parse_bool_param(v).ok_or_else(|| TilerError::BadRequest(format!("invalid with_eo={dec}: expected boolean")))?,
             _ => {}
         }
     }
@@ -478,7 +479,7 @@ async fn handle_cog_stac(engine: &Arc<TileEngine>, pq: &ParsedQuery, raw_query: 
 async fn handle_cog_map(
     engine: &Arc<TileEngine>, pq: &mut ParsedQuery, cog_has_typed_retype: bool,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let r = prepare_cog_render(engine, pq, None, false).await?;
     let rpc_active = cogzilla_tiler::ortho::resolve_cog_rpc(&r.cogs[0], &r.ortho)?.is_some();
     let full = r.cogs[0].index.full_res();
@@ -517,7 +518,7 @@ async fn handle_cog_map(
 
 async fn handle_cog_wmts(
     engine: &Arc<TileEngine>, pq: &ParsedQuery, host: &str, raw_query: &str, explicit_tms: Option<&str>,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let ortho = pq.ortho_options();
     if let Some(tms) = explicit_tms {
         lookup_tms_or_404(tms)?;
@@ -542,10 +543,10 @@ async fn handle_cog_wmts(
     Ok((Bytes::from(xml), "application/xml"))
 }
 
-async fn handle_cog_point(engine: &Arc<TileEngine>, pq: &ParsedQuery, coord: &str) -> Result<(Bytes, &'static str), EngineError> {
+async fn handle_cog_point(engine: &Arc<TileEngine>, pq: &ParsedQuery, coord: &str) -> Result<(Bytes, &'static str), TilerError> {
     let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let Some((x, y)) = parse_point_coord(coord) else {
-        return Err(EngineError::BadRequest("expected /cog/point/{lon},{lat}".into()));
+        return Err(TilerError::BadRequest("expected /cog/point/{lon},{lat}".into()));
     };
     let json = cog_point_json(engine, pq, cogs, (x, y), pq.coord_crs.as_ref()).await?;
     Ok((Bytes::from(json.to_string()), "application/json"))
@@ -559,7 +560,7 @@ pub(super) async fn cog_point_json(
     cogs: Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>,
     (x, y): (f64, f64),
     coord_crs: Option<&cogzilla_tiler::deps::proj::CrsModel>,
-) -> Result<serde_json::Value, EngineError> {
+) -> Result<serde_json::Value, TilerError> {
     let (lon, lat) = coord_to_lonlat(x, y, coord_crs)?;
     let opts = PointOpts { unscale: pq.unscale, nodata_override: effective_nodata_override(&cogs, pq.nodata), ortho: pq.ortho_options() };
     let pt = if cogs.len() == 1 {
@@ -580,7 +581,7 @@ pub(super) async fn cog_point_json(
 async fn handle_cog_preview(
     engine: &Arc<TileEngine>, pq: &mut ParsedQuery, ext_opt: Option<&str>, explicit_dims: Option<(u32, u32)>,
     cog_has_typed_retype: bool, geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
     let grid_cog = target_grid_cog(&r.cogs, &r.render.style);
@@ -612,7 +613,7 @@ async fn handle_cog_preview(
         let north_up = full.pixel_to_crs.is_axis_aligned() && full.pixel_to_crs.a > 0.0 && full.pixel_to_crs.e < 0.0;
         if !is_georef {
             if r.render.ct == GEOTIFF_CONTENT_TYPE {
-                return Err(EngineError::BadRequest("GeoTIFF output requires a georeferenced dataset; use .png, .jpg, .webp, or .npy".into()));
+                return Err(TilerError::BadRequest("GeoTIFF output requires a georeferenced dataset; use .png, .jpg, .webp, or .npy".into()));
             }
             let d = cogzilla_tiler::bbox::render_bbox_with_request(
                 &engine.tiler,
@@ -632,7 +633,7 @@ async fn handle_cog_preview(
             (d, bbox, out_w, out_h, 4326)
         } else if r.render.ct == GEOTIFF_CONTENT_TYPE && !north_up {
             let crs = crs_opt.ok_or_else(|| {
-                EngineError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other(
+                TilerError::Io(cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::other(
                     "expected CRS for georeferenced GeoTIFF render",
                 )))
             })?;
@@ -664,7 +665,7 @@ async fn handle_cog_bbox(
     engine: &Arc<TileEngine>, pq: &mut ParsedQuery, raw_bbox: [f64; 4], ext_opt: Option<&str>,
     explicit_dims: Option<(u32, u32)>, cog_has_typed_retype: bool,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let bbox = resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?;
     let auto_fmt = explicit_dims.is_none() && ext_opt.is_none() && pq.format_param.is_none();
     let r = prepare_cog_render(engine, pq, ext_opt, auto_fmt).await?;
@@ -686,7 +687,7 @@ async fn handle_cog_feature<B>(
     engine: &Arc<TileEngine>, pq: &mut ParsedQuery, req: Request<B>, ext_opt: Option<&str>,
     explicit_dims: Option<(u32, u32)>, cog_has_typed_retype: bool,
     geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
-) -> Result<(Bytes, &'static str), EngineError>
+) -> Result<(Bytes, &'static str), TilerError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
@@ -733,7 +734,7 @@ where
     Ok(r.render.finalize_output(pq, data, FinalizeOutputSpec { out_w, out_h, out_bbox, out_epsg, has_typed_retype: cog_has_typed_retype, set_geo_meta: true }, geo_meta))
 }
 
-fn build_dem_bands(pq: &ParsedQuery, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>]) -> Result<RenderStyle, EngineError> {
+fn build_dem_bands(pq: &ParsedQuery, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>]) -> Result<RenderStyle, TilerError> {
     let full = cogs[0].index.full_res();
     let mut style = build_render_style(pq, data_band_count(full), full.sample_type)?;
     if pq.unscale {
@@ -746,7 +747,7 @@ fn build_dem_bands(pq: &ParsedQuery, cogs: &[Arc<cogzilla_tiler::deps::io::Opene
 async fn prepare_cog_stats_inputs(
     engine: &Arc<TileEngine>,
     pq: &ParsedQuery,
-) -> Result<(Vec<Arc<cogzilla_tiler::OpenedCog>>, u16, bool), EngineError> {
+) -> Result<(Vec<Arc<cogzilla_tiler::OpenedCog>>, u16, bool), TilerError> {
     let cogs = open_query_urls_exact(engine, &pq.urls, pq.nodata, pq.nodata_i64, pq.nodata_u64).await?;
     let db = data_band_count(cogs[0].index.full_res());
     let (_, is_dem_alg) =
@@ -757,7 +758,7 @@ async fn prepare_cog_stats_inputs(
 async fn compute_whole_cog_statistics_json(
     engine: &Arc<TileEngine>,
     pq: &ParsedQuery,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let (cogs, db, is_dem_alg) = prepare_cog_stats_inputs(engine, pq).await?;
     let full = cogs[0].index.full_res();
     let ortho = pq.ortho_options();
@@ -807,7 +808,7 @@ async fn compute_whole_cog_statistics_json(
 async fn handle_cog_statistics<B>(
     engine: &Arc<TileEngine>, method: &Method, pq: ParsedQuery, req: Request<B>,
     path: &str, raw_query: &str, if_none_match: Option<&str>,
-) -> Result<Resp, EngineError>
+) -> Result<Resp, TilerError>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
@@ -819,7 +820,7 @@ where
     if *method == Method::GET && pq.zones_url.is_none() {
         ensure_sources_fresh_for_cache(engine, &pq.urls, pq.dem_url.as_deref())
             .await
-            .map_err(EngineError::Io)?;
+            .map_err(TilerError::Io)?;
         let generation = engine.store.invalidation_epoch.load(std::sync::atomic::Ordering::Acquire);
         let cache_key = format!("GET:{path}?{raw_query}#repr=application/json#gen={generation}");
         let cached = engine

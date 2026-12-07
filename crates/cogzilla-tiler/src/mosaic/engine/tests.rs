@@ -196,11 +196,11 @@ fn skippable_scene_error_policy_classifies_variants_consistently() {
     assert!(is_skippable_scene_error(&TilerError::Io(IoError::from(
         std::io::Error::new(std::io::ErrorKind::NotFound, "missing")
     ))));
-    assert!(is_skippable_scene_error(&TilerError::BadGateway("upstream 502".into())));
+    assert!(is_skippable_scene_error(&TilerError::Upstream("upstream 502".into())));
     assert!(is_skippable_scene_error(&TilerError::RequestTimeout("timed out".into())));
     assert!(is_skippable_scene_error(&TilerError::NotFound("no overlap".into())));
     assert!(is_skippable_scene_error(&TilerError::Shared(Arc::new(
-        TilerError::BadGateway("shared 502".into())
+        TilerError::Upstream("shared 502".into())
     ))));
 
     // Non-skippable fatal or client/request errors:
@@ -209,9 +209,8 @@ fn skippable_scene_error_policy_classifies_variants_consistently() {
         TilerError::Io(IoError::Forbidden("ssrf".into()))
     ))));
     assert!(!is_skippable_scene_error(&TilerError::BadRequest("band out of range".into())));
-    assert!(!is_skippable_scene_error(&TilerError::PayloadTooLarge("budget".into())));
+    assert!(!is_skippable_scene_error(&TilerError::LimitExceeded("budget".into())));
     assert!(!is_skippable_scene_error(&TilerError::NotImplemented("unsupported".into())));
-    assert!(!is_skippable_scene_error(&TilerError::MethodNotAllowed("POST")));
 }
 
 #[test]

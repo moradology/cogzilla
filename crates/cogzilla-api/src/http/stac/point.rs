@@ -2,7 +2,8 @@
 
 use crate::http::stac::helpers::{resolve_stac_epochs_raw, stac_reader_from_assets};
 use bytes::Bytes;
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::http::geo::coord_to_lonlat;
 use crate::http::parsing::parse_point_coord;
 use crate::http::query::ParsedQuery;
@@ -16,10 +17,10 @@ use cogzilla_tiler::stac::server_ops::fanout_stac_point_queries;
 
 pub(super) async fn handle_point(
     engine: &Arc<TileEngine>, stac_source: &StacSource, stac_prefix: &str, pq: &ParsedQuery, coord: &str,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str), TilerError> {
     let ortho = pq.ortho_options();
     let Some((x, y)) = parse_point_coord(coord) else {
-        return Err(EngineError::BadRequest("expected /stac/point/{lon},{lat}".into()));
+        return Err(TilerError::BadRequest("expected /stac/point/{lon},{lat}".into()));
     };
     let (lon, lat) = coord_to_lonlat(x, y, pq.coord_crs.as_ref())?;
     match resolve_stac_epochs_raw(engine, stac_source, pq, pq.expr_raw.as_deref(), pq.nodata, true).await? {

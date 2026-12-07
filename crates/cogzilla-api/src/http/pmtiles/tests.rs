@@ -42,12 +42,12 @@ fn pmtiles_error_to_response_preserves_lossless_io_and_tiler_statuses() {
             false,
         ),
         (
-            TilerError::PayloadTooLarge("tile payload too large".into()),
+            TilerError::LimitExceeded("tile payload too large".into()),
             StatusCode::PAYLOAD_TOO_LARGE,
             false,
         ),
         (
-            TilerError::BadGateway("upstream 502".into()),
+            TilerError::Upstream("upstream 502".into()),
             StatusCode::BAD_GATEWAY,
             false,
         ),
@@ -386,7 +386,7 @@ async fn pmtiles_http_source_changed_retries_terrain_encoding_and_shared_singlef
     cold_srv.abort();
 
     // 2. Swapping A -> B with two concurrent identical requests so one waiter receives
-    //    `EngineError::Shared(IoError::SourceChanged)` from `TileCache` singleflight.
+    //    `TilerError::Shared(IoError::SourceChanged)` from `TileCache` singleflight.
     let (swap_url, swap_srv) = spawn_swapping_pmtiles_http_server(
         bytes_a,
         "\"v1\"",

@@ -16,7 +16,8 @@ use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Response, StatusCode};
 use serde_json::Value;
 
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use crate::stats::{PolygonMask, StatsOptions};
 
 use super::query::{
@@ -46,7 +47,7 @@ struct ZarrMaskRunner {
 }
 
 impl ZarrMaskRunner {
-    async fn run(self, mask: Arc<PolygonMask>) -> Result<Value, EngineError> {
+    async fn run(self, mask: Arc<PolygonMask>) -> Result<Value, TilerError> {
         Ok(self
             .reader
             .mask_statistics_bands_json(
@@ -69,9 +70,9 @@ pub(super) async fn handle_statistics(
     q: &ZarrQuery,
     accept_hdr: Option<&str>,
     body_bytes: Bytes,
-) -> Result<super::super::Resp, EngineError> {
+) -> Result<super::super::Resp, TilerError> {
     if let Some(ref alg) = q.common.algorithm {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "algorithm '{alg}' is not supported on /zarr/statistics"
         )));
     }
@@ -132,9 +133,9 @@ pub(super) async fn handle_post_points(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     body: Bytes,
-) -> Result<super::super::Resp, EngineError> {
+) -> Result<super::super::Resp, TilerError> {
     if let Some(ref alg) = q.common.algorithm {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "algorithm '{alg}' is not supported on POST /zarr/points"
         )));
     }
@@ -172,9 +173,9 @@ pub(super) async fn handle_post_profile(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     body: Bytes,
-) -> Result<super::super::Resp, EngineError> {
+) -> Result<super::super::Resp, TilerError> {
     if let Some(ref alg) = q.common.algorithm {
-        return Err(EngineError::BadRequest(format!(
+        return Err(TilerError::BadRequest(format!(
             "algorithm '{alg}' is not supported on POST /zarr/profile"
         )));
     }
@@ -242,7 +243,7 @@ pub(super) async fn handle_post_feature(
     dims: Option<(u32, u32)>,
     ext: Option<&str>,
     body: Bytes,
-) -> Result<Response<Full<Bytes>>, EngineError> {
+) -> Result<Response<Full<Bytes>>, TilerError> {
     q.validate_single_band_bidx()?;
     let geojson: Value = serde_json::from_slice(&body).map_err(ZarrError::from)?;
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;

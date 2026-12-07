@@ -15,19 +15,20 @@ use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::Response;
 use serde_json::Value;
 
-use crate::engine::{EngineError, TileEngine};
+use crate::engine::TileEngine;
+use cogzilla_tiler::TilerError;
 use cogzilla_tiler::point_batch::{PointResample, normalize_batch_coords};
 
 use super::query::{ZarrQuery, open_zarr_reader, resolve_temporal_axis_and_slices};
 
-fn validate_timeseries_query(q: &ZarrQuery) -> Result<(), EngineError> {
+fn validate_timeseries_query(q: &ZarrQuery) -> Result<(), TilerError> {
     if q.zp.temporal_op.is_some() {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "parameter 'temporal_op' is not supported on /zarr/timeseries (returns full per-timestep series)".into(),
         ));
     }
     if q.zp.trend_unit.is_some() {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "parameter 'trend_unit' is not supported on /zarr/timeseries".into(),
         ));
     }
@@ -59,7 +60,7 @@ pub(super) async fn handle_get_timeseries_point(
     q: &ZarrQuery,
     coords: &str,
     accept_hdr: Option<&str>,
-) -> Result<super::super::Resp, EngineError> {
+) -> Result<super::super::Resp, TilerError> {
     validate_timeseries_query(q)?;
     let ndjson = super::super::statistics::wants_ndjson(accept_hdr, q.common.format_param.as_deref());
     let (px, py) = parse_lon_lat_pair(coords, "/zarr/timeseries/{lon},{lat}")?;
@@ -89,16 +90,16 @@ pub(super) async fn handle_post_timeseries(
     q: &ZarrQuery,
     accept_hdr: Option<&str>,
     body_bytes: Bytes,
-) -> Result<super::super::Resp, EngineError> {
+) -> Result<super::super::Resp, TilerError> {
     validate_timeseries_query(q)?;
     let ndjson = super::super::statistics::wants_ndjson(accept_hdr, q.common.format_param.as_deref());
     if body_bytes.is_empty() {
-        return Err(EngineError::BadRequest(
+        return Err(TilerError::BadRequest(
             "expected JSON body with GeoJSON Point/MultiPoint/Polygon/MultiPolygon/Feature/FeatureCollection or {\"coordinates\": [...]}".into(),
         ));
     }
     let body_json: Value = serde_json::from_slice(&body_bytes)
-        .map_err(|e| EngineError::BadRequest(format!("invalid JSON body: {e}")))?;
+        .map_err(|e| TilerError::BadRequest(format!("invalid JSON body: {e}")))?;
 
     let reader = open_zarr_reader(engine, q, false, true).await?;
     let sel_var = reader.asset.selected_variable();
@@ -111,7 +112,7 @@ pub(super) async fn handle_post_timeseries(
         .coord_crs
         .map(|code| {
             CrsModel::from_epsg(code)
-                .map_err(|e| EngineError::BadRequest(format!("unsupported coord_crs EPSG:{code}: {e}")))
+                .map_err(|e| TilerError::BadRequest(format!("unsupported coord_crs EPSG:{code}: {e}")))
         })
         .transpose()?;
     let plan = build_timeseries_plan(sel_var.meta, &sel_var.dims, &resolved, q.common.nodata, q.common.unscale)?;

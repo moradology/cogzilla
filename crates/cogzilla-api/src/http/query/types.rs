@@ -2,7 +2,7 @@
 use cogzilla_tiler::deps::kernel::{ColorFormula, ColormapName, ResampleMode};
 use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
 pub(crate) use crate::api::parsing::{QueryErrorKind, QueryParseError};
-use crate::engine::EngineError;
+use cogzilla_tiler::TilerError;
 use crate::http::parsing::percent_decode;
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::http) enum HistogramBinsSpec {
@@ -189,7 +189,7 @@ impl ParsedQuery {
             || self.datetimes.len() > 1
     }
 
-    pub(crate) fn temporal_windows(&self) -> Result<Vec<EpochWindow>, EngineError> {
+    pub(crate) fn temporal_windows(&self) -> Result<Vec<EpochWindow>, TilerError> {
         let slots = [
             (self.datetime_a.as_deref(), self.pixel_selection_a),
             (self.datetime_b.as_deref(), self.pixel_selection_b),
@@ -198,7 +198,7 @@ impl ParsedQuery {
         ];
         let has_named = slots.iter().any(|(d, _)| d.is_some());
         if has_named && self.datetimes.len() > 1 {
-            return Err(EngineError::BadRequest(
+            return Err(TilerError::BadRequest(
                 "cannot mix datetime_a/datetime_b with repeatable datetime= parameters".into(),
             ));
         }
@@ -208,7 +208,7 @@ impl ParsedQuery {
             for (dt_opt, pixel_selection) in slots {
                 match dt_opt {
                     Some(_) if saw_none => {
-                        return Err(EngineError::BadRequest(
+                        return Err(TilerError::BadRequest(
                             "temporal windows datetime_a..datetime_d must be contiguous without gaps".into(),
                         ));
                     }
@@ -217,7 +217,7 @@ impl ParsedQuery {
                 }
             }
             if windows.len() < 2 {
-                return Err(EngineError::BadRequest(
+                return Err(TilerError::BadRequest(
                     "dual-window mosaic differencing requires both datetime_a and datetime_b".into(),
                 ));
             }
@@ -225,7 +225,7 @@ impl ParsedQuery {
         }
         if self.datetimes.len() > 1 {
             if self.datetimes.len() > 4 {
-                return Err(EngineError::BadRequest(format!(
+                return Err(TilerError::BadRequest(format!(
                     "too many temporal windows ({}; max 4)",
                     self.datetimes.len()
                 )));
@@ -236,7 +236,7 @@ impl ParsedQuery {
                 .enumerate()
                 .map(|(idx, dt)| {
                     if !validate_stac_datetime_range(dt) {
-                        return Err(EngineError::BadRequest(format!(
+                        return Err(TilerError::BadRequest(format!(
                             "invalid datetime='{dt}' for temporal window t{}",
                             idx + 1
                         )));
@@ -269,12 +269,12 @@ impl ParsedQuery {
         }
     }
 
-    pub(in crate::http) fn parse_color_formula(&self) -> Result<Option<ColorFormula>, EngineError> {
+    pub(in crate::http) fn parse_color_formula(&self) -> Result<Option<ColorFormula>, TilerError> {
         self.color_formula
             .as_deref()
             .map(ColorFormula::parse)
             .transpose()
-            .map_err(EngineError::BadRequest)
+            .map_err(TilerError::BadRequest)
     }
 
     #[inline]
@@ -282,7 +282,7 @@ impl ParsedQuery {
         self.rescale.iter().any(RescaleSpec::is_percentile)
     }
 
-    pub(in crate::http) fn numeric_rescales(&self) -> Result<Vec<(f32, f32)>, EngineError> {
+    pub(in crate::http) fn numeric_rescales(&self) -> Result<Vec<(f32, f32)>, TilerError> {
         cogzilla_tiler::style::resolve::numeric_rescales(&self.rescale)
     }
 

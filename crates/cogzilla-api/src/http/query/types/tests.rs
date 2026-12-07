@@ -197,7 +197,7 @@ fn parse_color_formula_accepts_valid_and_rejects_invalid() {
     assert!(pq.parse_color_formula().unwrap().is_some());
 
     pq.color_formula = Some("NotARealOp RGB 1.5".into());
-    assert!(matches!(pq.parse_color_formula(), Err(EngineError::BadRequest(_))));
+    assert!(matches!(pq.parse_color_formula(), Err(TilerError::BadRequest(_))));
 }
 
 #[test]
@@ -219,8 +219,8 @@ fn numeric_rescale_extractors_handle_empty_numeric_and_percentile() {
     pq.rescale = vec![RescaleSpec::Numeric(0.0, 100.0), RescaleSpec::Percentile(2.0, 98.0)];
     assert!(pq.has_percentile_rescale());
     assert_eq!(numeric_rescale_at(&pq.rescale, 0).unwrap(), Some((0.0, 100.0)));
-    assert!(matches!(numeric_rescale_at(&pq.rescale, 1), Err(EngineError::BadRequest(_))));
-    assert!(matches!(pq.numeric_rescales(), Err(EngineError::BadRequest(_))));
+    assert!(matches!(numeric_rescale_at(&pq.rescale, 1), Err(TilerError::BadRequest(_))));
+    assert!(matches!(pq.numeric_rescales(), Err(TilerError::BadRequest(_))));
     assert_eq!(pq.numeric_rescale_pairs().unwrap_err(), PERCENTILE_RESCALE_ERR);
 }
 
