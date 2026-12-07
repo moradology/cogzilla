@@ -109,11 +109,11 @@ In addition to the configurable environment variables above, `cogzilla` enforces
 | Zarr unconsolidated hierarchy node cap | `4,096` nodes | `400 Bad Request` (`{"detail": "..."}`) during unconsolidated directory-walk discovery. |
 | Zarr unconsolidated hierarchy metadata cap | `64 MiB` | `400 Bad Request` (`{"detail": "..."}`) when cumulative raw metadata during unconsolidated discovery exceeds 64 MiB. |
 | Zarr implicit time-slice cap | `65,536` slices | `400 Bad Request` (`{"detail": "..."}`) when an implicit coordinate-free time axis exceeds 65,536 slices. |
-| `f64` `First` mosaic working-set cap | `512 MiB` | `400 Bad Request` (`{"detail": "..."}`); reduce output width, height, or band count. |
-| Mosaic / pgSTAC pixel-selection working cap | `512 MiB` | `400 Bad Request` (`{"detail": "..."}`) for pixel-selection accumulators exceeding 512 MiB. |
-| Mosaic / pgSTAC held-scene buffer cap | `256 MiB` | `400 Bad Request` (`{"detail": "..."}`) for stateful selections (`median`, `percentile`, `medoid`, etc.) holding > 256 MiB of scene buffers. |
+| `f64` `First` mosaic working-set cap | `512 MiB` | `400 Bad Request` (`{"detail": "..."}`) when `COGZILLA_MAX_WORKING_MEM_MB` is unset; when configured, the working-memory budget (`413` / `503`) governs and this static cap is lifted. |
+| Mosaic / pgSTAC pixel-selection working cap | `512 MiB` | `400 Bad Request` (`{"detail": "..."}`) for pixel-selection accumulators exceeding 512 MiB when `COGZILLA_MAX_WORKING_MEM_MB` is unset; when configured, the working-memory budget (`413` / `503`) governs and this static cap is lifted. |
+| Mosaic / pgSTAC held-scene buffer cap | `256 MiB` | `400 Bad Request` (`{"detail": "..."}`) for stateful selections (`median`, `percentile`, `medoid`, etc.) holding > 256 MiB of scene buffers (applies regardless of `COGZILLA_MAX_WORKING_MEM_MB`). |
 | Mosaic wide-dtype prescan scene cap | `63` additional scenes | No error; up to 63 scenes after the first (64 total, 8 concurrent opens) are probed when inferring widened output sample types (`f32`/`f64`/`u16` PNG). |
-| Thread-local scratch retention trims | `8 MiB` (expression VM), `4 MiB` (focal / encoder) | No client error; thread-local scratch buffers exceeding these thresholds are dropped after the render rather than retained in TLS. |
+| Thread-local scratch retention trims | `8 MiB` (expression VM, GeoTIFF tile scratch), `4 MiB` (focal / encoder) | No client error; thread-local scratch buffers exceeding these thresholds are dropped after the render rather than retained in TLS. |
 
 ### pgSTAC database
 
