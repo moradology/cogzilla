@@ -9,7 +9,7 @@
 #   COGZILLA_IMAGE=cogzilla:local docker compose up -d
 
 x-cogzilla-common: &cogzilla-common
-  image: ${COGZILLA_IMAGE:-ghcr.io/moradology/cogzilla:0.14.0}
+  image: ${COGZILLA_IMAGE:-ghcr.io/moradology/cogzilla:0.15.0}
   restart: unless-stopped
   command:
     - "--cache-mb"
