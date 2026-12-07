@@ -413,7 +413,7 @@ async fn pgstac_ops_preserve_f64_nodata_and_replace_semantics() {
         "type": "Polygon",
         "coordinates": [[[0.0, 0.0], [3.0, 0.0], [3.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
     });
-    let (poly_mask, _) = cogzilla_tiler::deps::zonal::PolygonMask::from_geojson(&poly_json).unwrap();
+    let (poly_mask, _) = cogzilla_tiler::PolygonMask::from_geojson(&poly_json).unwrap();
     for (nodata, expected_valid) in [
         (Some(f64::from(HIGH_VAL)), [false, true, true]),
         (Some(0.0), [true, true, false]),

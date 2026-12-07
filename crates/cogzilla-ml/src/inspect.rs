@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use cogzilla_tiler::parquet::{
+use cogzilla_parquet::{
     SPECULATIVE_FOOTER_BYTES, aggregate_spatial_bounds, extract_rg_bbox_evidence_with_meta,
     find_bbox_cols, is_geoparquet_path, parse_footer_with_fetch, parse_geo_metadata,
 };
@@ -231,7 +231,7 @@ async fn inspect_parquet<S: ByteStore>(store: &S, uri: &str) -> Result<Value, Ml
         .and_then(|g| g.primary())
         .and_then(|c| c.covering_bbox.as_ref());
     let bbox_cols = find_bbox_cols(&meta, covering);
-    let rg_bounds: Vec<cogzilla_tiler::parquet::SpatialBoundEvidence> = meta
+    let rg_bounds: Vec<cogzilla_parquet::SpatialBoundEvidence> = meta
         .row_groups
         .iter()
         .map(|rg| extract_rg_bbox_evidence_with_meta(rg, bbox_cols, &meta))

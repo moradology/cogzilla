@@ -406,7 +406,7 @@ fn query_dialect_enforces_standard_vs_strict_titiler_rules() {
 fn pmtiles_single_pass_parses_encoding_zoom_and_error_recovery() {
     let req = parse_pmtiles_request("encoding=bogus&terrain_encoding=terrarium&z=12&bidx=1");
     let FamilyParams::PmTiles(pp) = req.family else { unreachable!() };
-    assert_eq!(pp.terrain_encoding, Some(Ok(cogzilla_tiler::deps::pmtiles::TerrainEncoding::Terrarium)));
+    assert_eq!(pp.terrain_encoding, Some(Ok(cogzilla_tiler::pmtiles::TerrainEncoding::Terrarium)));
     assert_eq!(pp.z, Some(Ok(12)));
     assert_eq!(req.common.bidx, vec![1]);
 

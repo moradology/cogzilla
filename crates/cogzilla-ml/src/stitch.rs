@@ -4,7 +4,7 @@
 //! - Strictly-positive raised-cosine Hann blending (`--blend hann`) with nodata-aware `num/den`
 //!   normalization (zero border vignetting, zero NaN dilution)
 //! - Exact discrete class selection (`--blend center-crop`, $L_\infty$ distance to patch center)
-//! - Bounded-RAM tile-strip streaming into compressed tiled COG (`cogzilla_tiler::geotiff`)
+//! - Bounded-RAM tile-strip streaming into compressed tiled COG (`cogzilla_tiff::geotiff`)
 //! - Discrete polygonization (`polygonize_grid`) & isobands (`march_isobands`) to GeoParquet v1.1
 //!   (`.parquet`), GeoJSONSeq (`.geojsonl`), or GeoJSON (`.geojson`).
 
@@ -12,11 +12,11 @@ use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
 
-use cogzilla_tiler::geotiff::{
+use cogzilla_tiff::geotiff::{
     BigTiffMode, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
     GeoTiffWriteOptions, try_write_geotiff_tiled_with_options,
 };
-use cogzilla_tiler::parquet::writer::{
+use cogzilla_parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData, encode_wkb_multipolygon,
     encode_wkb_polygon, write_geoparquet,
 };

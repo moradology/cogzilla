@@ -394,9 +394,9 @@ fn xyz_bounds_and_http_error_status_mapping() {
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedPredictor(99)), StatusCode::NOT_IMPLEMENTED),
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedSampleFormat { format: 4, bits: 32 }), StatusCode::NOT_IMPLEMENTED),
         (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::UnsupportedGcpGeoreferencing(2)), StatusCode::NOT_IMPLEMENTED),
-        (cogzilla_tiler::deps::io::IoError::Codec(cogzilla_tiler::deps::codec::CodecError::Deflate("corrupt deflate payload".into())), StatusCode::BAD_GATEWAY),
-        (cogzilla_tiler::deps::io::IoError::Codec(cogzilla_tiler::deps::codec::CodecError::OutputLimitExceeded { limit: 1024 }), StatusCode::BAD_GATEWAY),
-        (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::Codec(cogzilla_tiler::deps::codec::CodecError::OutputLimitExceeded { limit: 1024 })), StatusCode::BAD_REQUEST),
+        (cogzilla_tiler::deps::io::IoError::Codec(cogzilla_tiler::CodecError::Deflate("corrupt deflate payload".into())), StatusCode::BAD_GATEWAY),
+        (cogzilla_tiler::deps::io::IoError::Codec(cogzilla_tiler::CodecError::OutputLimitExceeded { limit: 1024 }), StatusCode::BAD_GATEWAY),
+        (cogzilla_tiler::deps::io::IoError::Tiff(cogzilla_tiler::deps::tiff::TiffError::Codec(cogzilla_tiler::CodecError::OutputLimitExceeded { limit: 1024 })), StatusCode::BAD_REQUEST),
         (cogzilla_tiler::deps::io::IoError::Fs(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")), StatusCode::INTERNAL_SERVER_ERROR),
         (cogzilla_tiler::deps::io::IoError::RangeNotSupported { url: "https://example.com/a.tif".into() }, StatusCode::BAD_GATEWAY),
         (cogzilla_tiler::deps::io::IoError::ResponseTooLarge { limit: 1024, actual: Some(2048) }, StatusCode::BAD_GATEWAY),
@@ -848,8 +848,8 @@ async fn landing_page_preserves_templates_and_organized_gallery_invariants() {
 
 #[tokio::test]
 async fn jxl_cog_serves_info_tiles_point_statistics_and_501_502_mapping() {
-    assert_eq!(classify_io_error(&cogzilla_tiler::deps::io::IoError::Codec(cogzilla_tiler::deps::codec::CodecError::Unsupported("CMYK JXL".into()))).status(), StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(classify_io_error(&cogzilla_tiler::deps::io::IoError::Codec(cogzilla_tiler::deps::codec::CodecError::Jxl("corrupt JXL frame".into()))).status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(classify_io_error(&cogzilla_tiler::deps::io::IoError::Codec(cogzilla_tiler::CodecError::Unsupported("CMYK JXL".into()))).status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(classify_io_error(&cogzilla_tiler::deps::io::IoError::Codec(cogzilla_tiler::CodecError::Jxl("corrupt JXL frame".into()))).status(), StatusCode::BAD_GATEWAY);
 
     fn pack_jxl_2x2_f32(vals: [f32; 4]) -> Vec<u8> {
         struct Bw(Vec<u8>, u64, usize);

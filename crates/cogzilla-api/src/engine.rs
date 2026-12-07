@@ -299,7 +299,7 @@ fn parse_json_catalog_bytes(
     let decoded_buf: Vec<u8>;
     let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
         decoded_buf =
-            cogzilla_tiler::deps::codec::decompress_gzip_limited(bytes, MAX_NAMED_JSON_CATALOG_BYTES)?;
+            cogzilla_tiler::decompress_gzip_limited(bytes, MAX_NAMED_JSON_CATALOG_BYTES)?;
         &decoded_buf
     } else {
         bytes

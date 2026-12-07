@@ -101,7 +101,7 @@ pub(super) fn apply_zarr_param(zp: &mut ZarrParams, k: &str, v: &str) {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PmTilesParams {
-    pub(super) terrain_encoding: Option<Result<cogzilla_tiler::deps::pmtiles::TerrainEncoding, String>>,
+    pub(super) terrain_encoding: Option<Result<cogzilla_tiler::pmtiles::TerrainEncoding, String>>,
     pub(super) z: Option<Result<u8, String>>,
 }
 
@@ -109,7 +109,7 @@ pub(super) fn apply_pmtiles_param(pp: &mut PmTilesParams, k: &str, v: &str) {
     match k {
         "terrain_encoding" | "encoding" => {
             let dec = percent_decode(v);
-            pp.terrain_encoding = Some(cogzilla_tiler::deps::pmtiles::TerrainEncoding::parse(&dec).ok_or_else(|| {
+            pp.terrain_encoding = Some(cogzilla_tiler::pmtiles::TerrainEncoding::parse(&dec).ok_or_else(|| {
                 format!("unsupported {k} '{dec}' (expected 'terrarium' or 'terrainrgb')")
             }));
         }

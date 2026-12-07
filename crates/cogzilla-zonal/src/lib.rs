@@ -138,7 +138,8 @@ pub use self::histogram::{
     unsorted_weighted_counts,
 };
 pub use self::polygon::{
-    PolygonMask, extract_geojson_crs, zone_geometry_to_geojson, zone_value_to_json,
+    MAX_POLYGON_VERTICES, PolygonMask, extract_geojson_crs, zone_geometry_to_geojson,
+    zone_value_to_json,
 };
 pub use self::reducers::{
     PreparedZonalGeom, StreamingZonalAcc, WeightedGeom, WeightedStatsParams,

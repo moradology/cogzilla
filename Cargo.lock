@@ -664,6 +664,8 @@ version = "0.14.0"
 dependencies = [
  "bytes",
  "clap",
+ "cogzilla-parquet",
+ "cogzilla-tiff",
  "cogzilla-tiler",
  "futures-util",
  "serde",

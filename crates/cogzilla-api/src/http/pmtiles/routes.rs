@@ -1,7 +1,7 @@
 
 use bytes::Bytes;
 use cogzilla_tiler::deps::kernel::{CustomColormap, OutputFormat, ResampleMode};
-use cogzilla_tiler::deps::pmtiles::{TerrainEncoding, TileType};
+use cogzilla_tiler::pmtiles::{TerrainEncoding, TileType};
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesPointValues, PmTilesRenderParams, PmTilesState, ext_matches_tile_type, fetch_passthrough_tile, is_source_changed, open_pmtiles, render_pmtiles_decoded, sample_pmtiles_point, tile_type_image_hint};
 use crate::engine::{EngineError, TileEngine};
@@ -92,7 +92,7 @@ fn require_pmtiles_tms(tms_id: &str) -> Result<(), TilerError> {
     Ok(())
 }
 
-fn optional_meta(meta: &cogzilla_tiler::deps::pmtiles::PmTilesMetadata, include_name: bool) -> Vec<(&'static str, Value)> {
+fn optional_meta(meta: &cogzilla_tiler::pmtiles::PmTilesMetadata, include_name: bool) -> Vec<(&'static str, Value)> {
     let mut fields = Vec::new();
     if include_name && let Some(ref name) = meta.name { fields.push(("name", json!(name))); }
     if let Some(ref desc) = meta.description { fields.push(("description", json!(desc))); }
@@ -105,7 +105,7 @@ async fn open_archive_and_metadata(
     io: &cogzilla_tiler::deps::io::CogStore,
     pmtiles: &PmTilesState,
     url: &str,
-) -> Result<(Arc<OpenedPmTiles>, Arc<cogzilla_tiler::deps::pmtiles::PmTilesMetadata>), TilerError> {
+) -> Result<(Arc<OpenedPmTiles>, Arc<cogzilla_tiler::pmtiles::PmTilesMetadata>), TilerError> {
     for attempt in 0..2 {
         let archive = match open_pmtiles(io, pmtiles, url).await {
             Ok(a) => a,

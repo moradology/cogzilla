@@ -215,6 +215,12 @@ pub mod gpu {
     pub use crate::gpu_zonal::{
         GpuWeightedExprParams, try_gpu_weighted_polygon_bands, try_gpu_weighted_polygon_exprs,
     };
+    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+    pub use cogzilla_gpu::{
+        COALESCER_BATCH_SIZE_BOUNDS, COALESCER_QUEUE_WAIT_US_BOUNDS, COALESCER_READBACK_US_BOUNDS,
+        CoalescerRejectionReason, CoalescerTelemetrySnapshot, GPU_POLICY_ENV, PolicyOverride,
+        ReadbackFailureReason, StagingEvent,
+    };
 }
 
 #[cfg(not(feature = "server-compat"))]
@@ -232,13 +238,8 @@ pub(crate) mod gpu {
 pub mod deps {
     #[cfg(feature = "mosaic")]
     pub use cogzilla_catalog as catalog;
-    pub use cogzilla_codec as codec;
-    #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-    pub use cogzilla_gpu as gpu;
     pub use cogzilla_io as io;
     pub use cogzilla_kernel as kernel;
-    #[cfg(feature = "pmtiles")]
-    pub use cogzilla_pmtiles as pmtiles;
     pub use cogzilla_proj as proj;
     pub use cogzilla_raster as raster;
     pub use cogzilla_rt as rt;
@@ -246,7 +247,6 @@ pub mod deps {
     pub use cogzilla_tms as tms;
     #[cfg(feature = "zarr")]
     pub use cogzilla_zarr as zarr;
-    pub use cogzilla_zonal as zonal;
 }
 
 pub use bytes::Bytes;
@@ -279,6 +279,10 @@ pub use cogzilla_io::{
     parse_content_range_total_str, redact_http_url, slice_bytes_range, slice_bytes_suffix,
     validate_content_range_headers,
 };
+pub use cogzilla_codec::{
+    CodecError, compress_brotli, compress_gzip, compress_zlib, compress_zstd, decode_png_image,
+    decode_png_rgba, decompress_gzip_limited,
+};
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 pub use cogzilla_kernel::pixel_selection::{PixelSelectionError, Selection};
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
@@ -286,8 +290,6 @@ pub use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, LuptonParams,
     OutputFormat, PansharpenParams, ResampleMode, SpectralExpr,
 };
-#[cfg(feature = "parquet")]
-pub use cogzilla_parquet as parquet;
 pub use cogzilla_proj::{Crs, CrsModel, LonSpan, ProjError, TileCoord, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodeMask, DecodedTile, OpennessKind,
@@ -311,7 +313,7 @@ pub use cogzilla_zarr::{
 #[cfg(feature = "parquet")]
 pub use cogzilla_zonal::wkb_to_zone_geometry;
 pub use cogzilla_zonal::{
-    BurnMerge, BurnMode, BurnedLabels, PolygonMask, StatsOptions, ZonalError, burn_zones_to_grid,
+    BurnMerge, BurnMode, BurnedLabels, MAX_POLYGON_VERTICES, PolygonMask, StatsOptions, ZonalError, burn_zones_to_grid,
     compute_f32_band_stats, extract_geojson_crs, quantile_linear_type7_f32, zone_value_to_json,
     zones,
 };

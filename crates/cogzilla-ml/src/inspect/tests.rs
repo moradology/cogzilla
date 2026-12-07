@@ -1,6 +1,6 @@
 use super::*;
 use cogzilla_tiler::MemoryByteStore;
-use cogzilla_tiler::parquet::writer::{
+use cogzilla_parquet::writer::{
     GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
     encode_wkb_bbox_polygon, write_geoparquet,
 };
@@ -110,7 +110,7 @@ fn is_zarr_uri_detects_all_zarr_conventions() {
 #[tokio::test]
 async fn inspect_temp_geotiff_on_disk_reports_exact_metadata_and_cleans_up() {
     use cogzilla_tiler::CogStore;
-    use cogzilla_tiler::geotiff::{
+    use cogzilla_tiff::geotiff::{
         BigTiffMode, GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
         GeoTiffWriteOptions, write_geotiff_tiled_with_options,
     };

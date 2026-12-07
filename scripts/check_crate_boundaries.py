@@ -58,6 +58,8 @@ FRONTEND_CRATES = (
     "cogzilla-ml",
 )
 ALLOWED_FRONTEND_DEPS = frozenset({"cogzilla-api", "cogzilla-tiler", "cogzilla-pgstac"})
+# `cogzilla-ml` is a standalone CLI that writes GeoParquet/GeoTIFF directly (L1 format writers).
+FRONTEND_EXTRA_DEPS = {"cogzilla-ml": frozenset({"cogzilla-parquet", "cogzilla-tiff"})}
 
 FN_HEAD_RE = re.compile(
     r"(?m)^[ \t]*(?P<vis>pub(?:\s*\([^)]*\))?\s+)?"
@@ -405,7 +407,7 @@ def measure_frontend_direct_lower_crate_deps(meta: dict[str, Any]) -> list[str]:
             }
         )
         for dep in deps:
-            if dep not in ALLOWED_FRONTEND_DEPS:
+            if dep not in ALLOWED_FRONTEND_DEPS | FRONTEND_EXTRA_DEPS.get(name, frozenset()):
                 hits.append(f"{name} -> {dep}")
     return hits
 

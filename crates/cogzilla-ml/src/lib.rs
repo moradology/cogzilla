@@ -59,7 +59,7 @@ pub enum MlError {
     #[error("zonal error: {0}")]
     Zonal(#[from] cogzilla_tiler::ZonalError),
     #[error("parquet error: {0}")]
-    Parquet(#[from] cogzilla_tiler::parquet::ParquetError),
+    Parquet(#[from] cogzilla_parquet::ParquetError),
     #[error("tensor framing error: {0}")]
     Tensor(#[from] crate::tensor::TensorError),
     #[error("JSON error: {0}")]
