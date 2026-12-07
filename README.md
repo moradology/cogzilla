@@ -168,6 +168,10 @@ Change the base URL. The `/cog`, `/stac`, `/mosaicjson`, `/zarr`, `/algorithms`,
 | [Releasing](docs/releasing.md) | Version bumps, tagging, crates.io Trusted Publishing, dry-runs, and partial-release recovery |
 | [Security policy](SECURITY.md) | Supported versions, private vulnerability reporting, and deployment hardening |
 
+## Acknowledgments
+
+`cogzilla` started as an exercise in seeing how much performance we could squeeze out of modern hardware for cloud-native raster tiling, and quickly ran into hard questions about HTTP API design, query semantics, colormaps, and tile-serving conventions. [TiTiler](https://github.com/developmentseed/titiler) and [rio-tiler](https://github.com/cogeotiff/rio-tiler) (and the Development Seed / cogeotiff contributors behind them) had already made nearly perfect decisions on those fronts. We followed their API and conventions closely, and owe both projects a great deal.
+
 ## License
 
 [MIT](LICENSE) — see [NOTICE](NOTICE) for third-party library, colormap (`rio-tiler`), and EPSG/PROJ attributions.
