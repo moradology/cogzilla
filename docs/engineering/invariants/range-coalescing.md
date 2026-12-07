@@ -11,6 +11,8 @@ paths:
   - crates/cogzilla-io/src/store.rs
   - crates/cogzilla-wasm/src/coalescer.rs
   - crates/cogzilla-wasm/src/coalescer/tests.rs
+  - examples/wasm-demo/shared-fetch-pool.js
+  - examples/wasm-demo/worker-pool.js
 enforced_by:
   - crates/cogzilla-io/src/byte_store/tests.rs::get_ranges_rejects_known_total_truncation_and_honors_eof_1685
   - crates/cogzilla-io/src/byte_store/tests.rs::explicit_suffix_range_and_validator_matching_1401
@@ -24,6 +26,8 @@ enforced_by:
   - crates/cogzilla-io/src/coalescer/tests.rs::uri_coalescer_tracks_upstream_wait_on_delayed_get
   - crates/cogzilla-io/src/store/tests.rs::byte_store_validated_ranges_use_configured_gap_and_span
   - crates/cogzilla-wasm/src/coalescer/tests.rs::coalescing_near_u64_max_does_not_wrap_or_panic_1665
+  - examples/wasm-demo/test_shared_fetch_pool.mjs
+  - benches/wasm/test_fetch_pool_adversarial.mjs
   - unenforced
 ---
 
@@ -49,14 +53,19 @@ Both native (`cogzilla-io`) and browser (`cogzilla-wasm`) coalescers merge concu
 5. **Configured `ByteStore` range coalescing:** `CogStore`'s `ByteStore` range methods (`get_ranges` / `get_ranges_validated`) honour `COGZILLA_RANGE_*` gap, span, and coalesce-window settings.
 6. **Default-on adaptive server window, sparse bypass, cold span cap, and cancel pruning:** The server defaults to an adaptive `3 ms` / `10 ms` sliding window (`COGZILLA_RANGE_COALESCE_MS=3`, `COGZILLA_RANGE_COALESCE_MAX_MS=10`; library `CogStore::new()` stays `0 ms`). Per-origin telemetry bypasses quiet solo streams (`>= 20 ms` idle) and `< 6 ms` low-RTT origins at 0 ms wait, caps cold tracked origins (`ewma_rtt_us == 0`) to `2 MiB` spans until warm, prunes `tx.is_closed()` waiters on enqueue, and charges coalesced URI/indexed receiver waits to `upstream_wait`.
 
-## WASM (`cogzilla-wasm`)
+## WASM (`cogzilla-wasm` & `examples/wasm-demo/shared-fetch-pool.js`)
 
 1. **Abort only when the last live waiter cancels:** `SpanFlight.live_waiters` tracks how many tiles share a merged span. `release_one(cancelled=true)` must call `AbortController.abort()` only when the count hits zero—aborting on the first cancel starves neighbouring viewport tiles sharing that span, while never aborting leaks network fetches for obsolete tiles.
 2. **Prune cancelled callers before dispatch:** Callers cancelled during the batch window must be removed before building merged spans so they neither widen a span nor keep an unneeded merge alive; `WaiterState::Cancelled` must never be promoted to `Ready`.
+3. **Disjoint wire spans & oversized isolation:** Wave-packer splitting partitions merged ranges into strictly disjoint wire spans (zero duplicate bytes over the wire) and keeps individual requests exceeding `maxSpanBytes` isolated on the single-fetch path.
+4. **Strong ETag identity for split reassembly:** Reassembling an item across multiple split wire spans requires a matching strong `ETag` (rejecting weak `W/` tags and `Last-Modified`-only responses). Missing strong ETags fall back to a plain single GET and disable future splitting for that URL; mismatched strong ETags invalidate the URL and fall back to a `cache: 'reload'` GET.
+5. **Per-origin 6-socket hedge budget:** Speculative header and stalled-body hedges count active flights plus active hedges per origin against `MAX_ORIGIN_CONNECTIONS` (6), and retryable hedge HTTP errors (`429` / `5xx`) never abort a live primary.
 
 ## Verify
 
 ```bash
 cargo test -p cogzilla-io --locked
 RUST_MIN_STACK=8388608 cargo test -p cogzilla-wasm --locked coalescing
+node --test examples/wasm-demo/test_shared_fetch_pool.mjs
+node benches/wasm/test_fetch_pool_adversarial.mjs
 ```

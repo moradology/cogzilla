@@ -484,6 +484,12 @@ async function main() {
           },
         ];
 
+  const W1_STRATEGY = {
+    name: 'W1_wave_pack',
+    wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
+    poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, balanceSpans: true, minSplitSpanBytes: 3500 * 1024, headerFastPath: true, streaming: true, hedgeMs: 1000, bodyStallMs: 700, bodyMinBytesPerSec: 600 * 1024, bodyRelativeRatio: 0.35 },
+    strips: false,
+  };
   const strategies =
     suite === 'stage9'
       ? [
@@ -573,6 +579,22 @@ async function main() {
             strips: false,
           },
         ]
+      : suite === 'w1'
+      ? [
+          {
+            name: 'S0_base_off',
+            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
+            poolAdaptive: null,
+            strips: false,
+          },
+          {
+            name: 'S2_stream_4M',
+            wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
+            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, balanceSpans: false, headerFastPath: false, streaming: true },
+            strips: false,
+          },
+          W1_STRATEGY,
+        ]
       : [
           {
             name: 'S0_base_off',
@@ -589,19 +611,20 @@ async function main() {
           {
             name: 'S2_buf_4M',
             wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, streaming: false },
+            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, balanceSpans: false, headerFastPath: false, streaming: false },
             strips: false,
           },
           {
             name: 'S2_stream_4M',
             wasmCoalesce: [false, 0, 32768, 2 * 1024 * 1024],
-            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, streaming: true },
+            poolAdaptive: { initialMs: 3, extendMs: 2, maxDeadlineMs: 12, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, balanceSpans: false, headerFastPath: false, streaming: true },
             strips: false,
           },
+          W1_STRATEGY,
           {
             name: 'S5_strips_stream_4M',
             wasmCoalesce: [false, 0, 32768, 4 * 1024 * 1024],
-            poolAdaptive: { initialMs: 2, extendMs: 2, maxDeadlineMs: 8, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, streaming: true },
+            poolAdaptive: { initialMs: 2, extendMs: 2, maxDeadlineMs: 8, maxGapBytes: 32768, maxSpanBytes: 4 * 1024 * 1024, targetParallelSpans: 4, balanceSpans: false, headerFastPath: false, streaming: true },
             strips: true,
           },
         ];
