@@ -33,7 +33,7 @@ use super::render::{
     ZarrBandSelection, ZarrNonSpatialSliceParams, effective_zarr_nodata,
     resolve_non_spatial_slices_parts,
 };
-use super::store_adapter::{ByteStoreZarrAdapter, ZarrByteStore, zarr_err_to_tiler_err};
+use super::store_adapter::{ByteStoreZarrAdapter, zarr_err_to_tiler_err};
 use super::store_open::open_store_and_hierarchy_url;
 use super::zonal::{ZarrMaskStatsRequest, compute_zarr_mask_stats_bands_with_ctx};
 
@@ -258,7 +258,7 @@ pub struct ZarrAssetOpenOpts<'a> {
 }
 
 /// Open a Zarr asset via [`ZarrCaches`] (caching hierarchy, virtual manifest, and `ZarrGeo` BVH).
-pub async fn open_zarr_asset<S: ZarrByteStore>(
+pub async fn open_zarr_asset<S: ByteStore>(
     store: &S,
     caches: &Arc<ZarrCaches>,
     href: &str,
@@ -433,7 +433,7 @@ pub fn zarr_asset_covers_bbox<S: ByteStore>(
 
 /// Sample an [`OpenedZarrAsset`] into an `(out_w * out_h)` `f32` plane over `(dst_bounds, dst_crs)`.
 #[allow(clippy::too_many_arguments)]
-pub async fn sample_zarr_plane<S: ZarrByteStore>(
+pub async fn sample_zarr_plane<S: ByteStore>(
     z: &OpenedZarrAsset<S>,
     dst_bounds: [f64; 4],
     dst_crs: &CrsModel,
@@ -474,7 +474,7 @@ pub fn sample_zarr_footprint<S: ByteStore>(
 }
 
 /// Exact single-point query against an [`OpenedZarrAsset`].
-pub async fn query_zarr_point_value<S: ZarrByteStore>(
+pub async fn query_zarr_point_value<S: ByteStore>(
     z: &OpenedZarrAsset<S>,
     lon: f64,
     lat: f64,
@@ -530,7 +530,7 @@ pub async fn query_zarr_point_value<S: ZarrByteStore>(
     })
 }
 
-async fn read_asset_window<S: ZarrByteStore>(
+async fn read_asset_window<S: ByteStore>(
     z: &OpenedZarrAsset<S>,
     x0: u32,
     y0: u32,
@@ -565,7 +565,7 @@ fn asset_band_source<'a>(
 }
 
 /// Compute single-asset statistics JSON `{ "b1": ... }` for an [`OpenedZarrAsset`].
-pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
+pub async fn compute_zarr_asset_stats_json<S: ByteStore>(
     gpu: Option<&GpuBackend>,
     stats: Option<&EngineStats>,
     z: &OpenedZarrAsset<S>,
@@ -643,7 +643,7 @@ pub async fn compute_zarr_asset_stats_json<S: ZarrByteStore>(
 }
 
 /// Compute typed [`DatasetStatistics`] for an [`OpenedZarrAsset`].
-pub async fn compute_zarr_asset_stats_typed<S: ZarrByteStore>(
+pub async fn compute_zarr_asset_stats_typed<S: ByteStore>(
     gpu: Option<&GpuBackend>,
     stats: Option<&EngineStats>,
     z: &OpenedZarrAsset<S>,
@@ -670,7 +670,7 @@ pub async fn compute_zarr_asset_stats_typed<S: ZarrByteStore>(
 
 /// Exact analytical coverage-weighted zonal statistics JSON for an [`OpenedZarrAsset`].
 #[allow(clippy::too_many_arguments)]
-pub async fn compute_zarr_polygon_stats<S: ZarrByteStore>(
+pub async fn compute_zarr_polygon_stats<S: ByteStore>(
     gpu: Option<&GpuBackend>,
     stats: Option<&EngineStats>,
     z: &OpenedZarrAsset<S>,

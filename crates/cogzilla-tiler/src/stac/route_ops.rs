@@ -227,7 +227,7 @@ pub fn check_stac_tile_bounds_native<S: CogBlockStore>(
 /// Dispatch POST `/stac/statistics` per-polygon evaluation (DEM alg, compiled expressions, or
 /// per-asset fanout + merge).
 #[allow(clippy::too_many_arguments)]
-pub async fn eval_stac_post_polygon_stats_native<S: CogBlockStore + crate::stac::ZarrByteStore>(
+pub async fn eval_stac_post_polygon_stats_native<S: CogBlockStore>(
     tiler: &Arc<TilerContext<S>>,
     assets: &[NativeStacAsset<S>],
     cogs_opt: Option<&[Arc<OpenedCog>]>,
@@ -382,7 +382,7 @@ pub enum ResolvedStacRaw<S: ByteStore = cogzilla_io::CogStore> {
 
 /// Open selected assets for one item or a planned stack of epochs.
 #[allow(clippy::too_many_arguments)]
-pub async fn resolve_epoch_assets<S: CogBlockStore + crate::stac::ZarrByteStore>(
+pub async fn resolve_epoch_assets<S: CogBlockStore>(
     ctx: &TilerContext<S>, store: &Arc<S>,
     items: Vec<Arc<crate::stac::StacItem>>, names: &[String],
     open: crate::stac::OpenStacAssetsOpts<'_>,

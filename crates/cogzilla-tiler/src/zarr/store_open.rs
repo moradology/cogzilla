@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use cogzilla_io::ByteStore;
+
 use cogzilla_zarr::{
     IcechunkRef, IcechunkStore, RefsGeneration, ZarrError, ZarrHierarchy, ZarrStore,
 };
@@ -17,7 +19,7 @@ use super::kerchunk_parquet::ParquetRefsRevalidator;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use super::store_adapter::local_path_stamp;
 use super::store_adapter::{
-    ByteStoreZarrAdapter, ZarrByteStore, map_io_err,
+    ByteStoreZarrAdapter, map_io_err,
 };
 
 type OpenedHierarchy = (
@@ -276,7 +278,7 @@ fn read_local_file_capped(
     read_capped(file, key, cap, hint)
 }
 
-async fn maybe_upgrade_kerchunk_parquet<S: ZarrByteStore>(
+async fn maybe_upgrade_kerchunk_parquet<S: ByteStore>(
     store: &ByteStoreZarrAdapter<S>,
     manifest_uri: &str,
     hierarchy: Arc<ZarrHierarchy>,
@@ -309,7 +311,7 @@ async fn maybe_upgrade_kerchunk_parquet<S: ZarrByteStore>(
     Ok((hierarchy, None, None))
 }
 
-async fn open_byte_store_hierarchy<S: ZarrByteStore>(
+async fn open_byte_store_hierarchy<S: ByteStore>(
     adapter: &ByteStoreZarrAdapter<S>,
     base_uri: &str,
     store: &S,
@@ -338,7 +340,7 @@ async fn open_byte_store_hierarchy<S: ZarrByteStore>(
 
 /// Fetch an Icechunk repository's mutable `config.yaml` bytes (uncached) and derive its
 /// deterministic digest from those exact bytes so policy parsing and cache keys stay atomic.
-async fn fetch_icechunk_config_bytes_and_digest<S: ZarrByteStore>(
+async fn fetch_icechunk_config_bytes_and_digest<S: ByteStore>(
     backing: &ByteStoreZarrAdapter<S>,
 ) -> Result<(Option<Vec<u8>>, Option<Arc<str>>), ZarrError> {
     let bytes = backing.uncached().get("config.yaml").await?;
@@ -350,14 +352,14 @@ async fn fetch_icechunk_config_bytes_and_digest<S: ZarrByteStore>(
 
 /// Open an Icechunk repository at `ice_ref`, caching both ref resolution (`ZarrRefCache`) and
 /// snapshot hierarchies (`ZarrHierarchyCache`).
-pub async fn open_icechunk_store<S: ZarrByteStore>(
+pub async fn open_icechunk_store<S: ByteStore>(
     store: &S,
     caches: &Arc<ZarrCaches>,
     url: &str,
     backing: ByteStoreZarrAdapter<S>,
     ice_ref: &IcechunkRef,
 ) -> Result<(ByteStoreZarrAdapter<S>, Arc<ZarrHierarchy>, ZarrSourceRevision), ZarrError> {
-    let ttl = store.zarr_remote_cache_ttl();
+    let ttl = store.remote_cache_ttl();
 
     let snapshot_id = match ice_ref {
         IcechunkRef::Snapshot(s) => s.clone(),
@@ -457,13 +459,13 @@ pub async fn open_icechunk_store<S: ZarrByteStore>(
             fetched_at: Timestamp::now(),
             last_used: AtomicU64::new(stamp),
         },
-        store.zarr_max_open_uris(),
+        store.max_open_uris(),
     );
     Ok((ByteStoreZarrAdapter::Virtual(vstore), hierarchy, revision))
 }
 
 /// Open a Zarr store, its [`ZarrHierarchy`], and its typed [`ZarrSourceRevision`] using `caches`.
-pub async fn open_store_and_hierarchy_url<S: ZarrByteStore>(
+pub async fn open_store_and_hierarchy_url<S: ByteStore>(
     store: &S,
     caches: &Arc<ZarrCaches>,
     url: &str,
@@ -472,7 +474,7 @@ pub async fn open_store_and_hierarchy_url<S: ZarrByteStore>(
 }
 
 /// Open a Zarr store with an optional [`IcechunkRef`], caching hierarchies & virtual manifests.
-pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
+pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
     store: &S,
     caches: &Arc<ZarrCaches>,
     url: &str,
@@ -624,7 +626,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                     fetched_at: Timestamp::now(),
                     last_used: AtomicU64::new(stamp),
                 },
-                store.zarr_max_open_uris(),
+                store.max_open_uris(),
             );
             Ok((out_store, hierarchy, revision))
         }
@@ -634,7 +636,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
             is_remote,
             ..
         } => {
-            let ttl = inner_store.zarr_remote_cache_ttl();
+            let ttl = inner_store.remote_cache_ttl();
             let default_rkey = format!("{url}#ref:{}", ice_ref.cache_key_suffix());
             if caches.refs.get_fresh(&default_rkey, *is_remote, ttl).is_some() {
                 return Box::pin(open_icechunk_store(store, caches, url, adapter, ice_ref)).await;
@@ -670,7 +672,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
             let mut remote_root: Option<ZarrRootRevision> = None;
             if *is_remote {
                 if cogzilla_zarr::is_kerchunk_json_path(base_uri) {
-                    if let Some(v) = inner_store.zarr_head_validator(base_uri).await {
+                    if let Some(v) = inner_store.head_validator(base_uri).await {
                         remote_root = Some(ZarrRootRevision::Remote {
                             object: RootObject::KerchunkManifest,
                             validator: Arc::from(v),
@@ -682,7 +684,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
                         (".zmetadata", RootObject::ConsolidatedMetadata),
                     ] {
                         if let Some(v) = inner_store
-                            .zarr_head_validator(&format!("{base_uri}/{meta_name}"))
+                            .head_validator(&format!("{base_uri}/{meta_name}"))
                             .await
                         {
                             remote_root = Some(ZarrRootRevision::Remote {
@@ -807,7 +809,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
             } else {
                 root_or_parquet_revision(base_root, parquet_revalidator.as_ref())
             };
-            let max_open = inner_store.zarr_max_open_uris();
+            let max_open = inner_store.max_open_uris();
             let out_store = match &virtual_store {
                 Some(vs) => ByteStoreZarrAdapter::Virtual(Arc::clone(vs)),
                 None => scoped_adapter,
@@ -836,7 +838,7 @@ pub async fn open_store_and_hierarchy_with_ref<S: ZarrByteStore>(
 /// Collect current freshness revision keys for cached/live Zarr store URIs, paired with whether
 /// any resolved store is local-mutable (so Tier-0 tile caches can bypass retention without parsing
 /// serialized keys).
-pub async fn zarr_validators_hash<S: ZarrByteStore>(
+pub async fn zarr_validators_hash<S: ByteStore>(
     store: &S,
     caches: &Arc<ZarrCaches>,
     urls: &[String],

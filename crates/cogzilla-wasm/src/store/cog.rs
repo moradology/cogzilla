@@ -133,4 +133,3 @@ impl CogBlockStore for WasmByteStore {
         Ok(cog)
     }
 }
-impl ZarrByteStore for WasmByteStore {}

@@ -98,14 +98,7 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
 }
 
 /// Store bound shared by every [`Dataset`] variant.
-#[cfg(feature = "zarr")]
-pub trait DatasetStore: crate::block_store::CogBlockStore + crate::zarr::ZarrByteStore {}
-#[cfg(feature = "zarr")]
-impl<T: crate::block_store::CogBlockStore + crate::zarr::ZarrByteStore> DatasetStore for T {}
-/// Store bound shared by every [`Dataset`] variant.
-#[cfg(not(feature = "zarr"))]
 pub trait DatasetStore: crate::block_store::CogBlockStore {}
-#[cfg(not(feature = "zarr"))]
 impl<T: crate::block_store::CogBlockStore> DatasetStore for T {}
 
 /// Concrete sum of every live reader, itself a [`DatasetReader`]. Cloning is an `Arc` bump.

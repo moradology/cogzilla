@@ -14,6 +14,10 @@ use cogzilla_io::{
 };
 use cogzilla_tiff::PlanarConfig;
 
+#[cfg(any(
+    feature = "zarr",
+    all(feature = "pmtiles", feature = "native-io", not(target_arch = "wasm32"))
+))]
 pub(crate) const DEFAULT_MAX_OPEN_URIS: usize = 1024;
 
 /// Allocate a process-unique [`OpenedCog::id`] for generic [`CogBlockStore`] views and
@@ -260,16 +264,6 @@ pub trait CogBlockStore: ByteStore {
         Ok(None)
     }
 
-    /// Remote metadata/archive cache revalidation TTL (defaults to zero for generic stores).
-    fn remote_cache_ttl(&self) -> std::time::Duration {
-        std::time::Duration::ZERO
-    }
-
-    /// Maximum number of open archive/dataset handles retained in downstream caches.
-    fn max_open_uris(&self) -> usize {
-        DEFAULT_MAX_OPEN_URIS
-    }
-
     /// Return a view of `cog` with `nodata` replacing its own `GDAL_NODATA` (or `cog` itself
     /// when `nodata` is `None` or matches the file's nodata).
     fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f64>) -> Arc<OpenedCog> {
@@ -464,14 +458,6 @@ impl<T: CogBlockStore> CogBlockStore for Arc<T> {
         (**self).try_open_native_source(uri)
     }
 
-    fn remote_cache_ttl(&self) -> std::time::Duration {
-        (**self).remote_cache_ttl()
-    }
-
-    fn max_open_uris(&self) -> usize {
-        (**self).max_open_uris()
-    }
-
     fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f64>) -> Arc<OpenedCog> {
         (**self).with_nodata(cog, nodata)
     }
@@ -593,14 +579,6 @@ impl CogBlockStore for cogzilla_io::CogStore {
 
     fn try_open_native_source(&self, uri: &str) -> Result<Option<cogzilla_io::CogSource>, IoError> {
         self.open_source(uri).map(Some)
-    }
-
-    fn remote_cache_ttl(&self) -> std::time::Duration {
-        cogzilla_io::CogStore::remote_cache_ttl(self)
-    }
-
-    fn max_open_uris(&self) -> usize {
-        cogzilla_io::CogStore::max_open_uris(self)
     }
 
     fn with_nodata(&self, cog: &Arc<OpenedCog>, nodata: Option<f64>) -> Arc<OpenedCog> {

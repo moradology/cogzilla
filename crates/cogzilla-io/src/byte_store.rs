@@ -322,6 +322,51 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
         }
     }
 
+    /// Cheap freshness validator probe (`ETag` / `Last-Modified` via HEAD); `None` if unsupported.
+    fn head_validator(&self, _uri: &str) -> impl Future<Output = Option<String>> + MaybeSend {
+        async { None }
+    }
+
+    /// Read a whole object (`<= max_bytes`), unless the copy that had `validator` is still current.
+    fn get_object_conditional(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+        _validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<crate::ConditionalBytes, IoError>> + MaybeSend {
+        let fut = self.get_bytes_capped(uri, max_bytes);
+        async move {
+            Ok(crate::ConditionalBytes::Modified {
+                bytes: fut.await?,
+                validator: None,
+            })
+        }
+    }
+
+    /// Whether the origin confirms that `uri` still has `validator`.
+    fn is_unchanged(
+        &self,
+        _uri: &str,
+        _validator: &RemoteValidator,
+    ) -> impl Future<Output = bool> + MaybeSend {
+        async { false }
+    }
+
+    /// Remote metadata cache TTL (`Duration::ZERO` disables TTL short-circuiting).
+    fn remote_cache_ttl(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+
+    /// Maximum cached open hierarchies a consumer should keep for this store.
+    fn max_open_uris(&self) -> usize {
+        1024
+    }
+
+    /// Whether non-remote URIs should resolve against the local OS filesystem.
+    fn is_local_fs(&self) -> bool {
+        false
+    }
+
     /// Process-unique identifier for cache isolation (preserved across `Clone`).
     ///
     /// Downstream caches (such as PMTiles archive/tile caches) key entries by `store_id()` so
@@ -455,6 +500,39 @@ impl<T: ByteStore> ByteStore for Arc<T> {
         max_keys: usize,
     ) -> impl Future<Output = Result<Vec<String>, IoError>> + MaybeSend {
         (**self).list_prefix(uri_prefix, max_keys)
+    }
+
+    fn head_validator(&self, uri: &str) -> impl Future<Output = Option<String>> + MaybeSend {
+        (**self).head_validator(uri)
+    }
+
+    fn get_object_conditional(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<crate::ConditionalBytes, IoError>> + MaybeSend {
+        (**self).get_object_conditional(uri, max_bytes, validator)
+    }
+
+    fn is_unchanged(
+        &self,
+        uri: &str,
+        validator: &RemoteValidator,
+    ) -> impl Future<Output = bool> + MaybeSend {
+        (**self).is_unchanged(uri, validator)
+    }
+
+    fn remote_cache_ttl(&self) -> std::time::Duration {
+        (**self).remote_cache_ttl()
+    }
+
+    fn max_open_uris(&self) -> usize {
+        (**self).max_open_uris()
+    }
+
+    fn is_local_fs(&self) -> bool {
+        (**self).is_local_fs()
     }
 
     fn store_id(&self) -> u64 {

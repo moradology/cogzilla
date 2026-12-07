@@ -1,4 +1,4 @@
-//! Browser/WASM [`ByteStore`] + [`CogBlockStore`] + [`ZarrByteStore`] implementation.
+//! Browser/WASM [`ByteStore`] + [`CogBlockStore`] implementation.
 //!
 //! - On `wasm32`: wraps `cogzilla_tiler::FetchByteStore` with single-flight `Promise` coalescing
 //!   for concurrent MapLibre tile fetches, a `local://` in-memory drag-and-drop overlay, and
@@ -18,7 +18,7 @@ use bytes::Bytes;
 #[cfg(target_arch = "wasm32")]
 use cogzilla_tiler::RemoteValidator;
 use cogzilla_tiler::{
-    ByteStore, CogBlockStore, IoError, MaybeSend, RangeResponse, ZarrByteStore, check_bytes_capped,
+    ByteStore, CogBlockStore, IoError, MaybeSend, RangeResponse, check_bytes_capped,
     slice_bytes_range, slice_bytes_suffix,
 };
 

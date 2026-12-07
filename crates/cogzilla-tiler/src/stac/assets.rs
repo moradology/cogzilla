@@ -1,5 +1,5 @@
 //! Format-polymorphic STAC raster asset handles (`Cog(Arc<OpenedCog>) | Zarr(Arc<OpenedZarrAsset<S>>)`)
-//! and concurrent multi-asset / multi-epoch opening over any [`CogBlockStore`] + [`ZarrByteStore`].
+//! and concurrent multi-asset / multi-epoch opening over any [`CogBlockStore`] + [`ByteStore`].
 
 use std::sync::Arc;
 
@@ -15,7 +15,6 @@ use crate::stac::item::{
     AssetFormat, EpochAssetSelection, MultiEpochPlan, StacAssetMeta, StacItem, StacZarrSlotOpts,
     bind_multi_epoch_slots, rewrite_stac_expr, select_stac_asset_names,
 };
-use crate::stac::ZarrByteStore;
 #[cfg(feature = "zarr")]
 use crate::zarr::{OpenedZarrAsset, ZarrAssetOpenOpts, open_zarr_asset, zarr_zoom_range};
 
@@ -274,7 +273,7 @@ struct OpenOneAssetOpts<'a> {
     nodata: Option<f64>,
 }
 
-async fn open_one_asset_for<S: CogBlockStore, B: ZarrByteStore>(
+async fn open_one_asset_for<S: CogBlockStore, B: ByteStore>(
     ctx: &TilerContext<S>,
     zarr_store: &B,
     meta: &StacAssetMeta,
@@ -388,7 +387,7 @@ impl Default for OpenStacAssetsOpts<'_> {
 
 /// Resolve requested STAC asset names and open all referenced COG and Zarr assets concurrently
 /// via `try_join_all` (works identically on native and `wasm32`).
-pub async fn open_stac_assets<S: CogBlockStore + ZarrByteStore>(
+pub async fn open_stac_assets<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     item: &StacItem,
     requested_assets: &[String],
@@ -398,7 +397,7 @@ pub async fn open_stac_assets<S: CogBlockStore + ZarrByteStore>(
 }
 
 /// Like [`open_stac_assets`], binding opened Zarr assets to an explicit `zarr_store` (e.g. `Arc<S>`).
-pub async fn open_stac_assets_with_store<S: CogBlockStore, B: ZarrByteStore>(
+pub async fn open_stac_assets_with_store<S: CogBlockStore, B: ByteStore>(
     ctx: &TilerContext<S>,
     zarr_store: &B,
     item: &StacItem,
@@ -453,7 +452,7 @@ pub async fn open_stac_assets_with_store<S: CogBlockStore, B: ZarrByteStore>(
 }
 
 /// Concurrently open all selected COG/Zarr assets across `1..=4` epochs via `try_join_all`.
-pub async fn open_multi_epoch_assets<S: CogBlockStore + ZarrByteStore>(
+pub async fn open_multi_epoch_assets<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     items: &[Arc<StacItem>],
     plan: &MultiEpochPlan,
@@ -478,7 +477,7 @@ pub async fn open_multi_epoch_assets<S: CogBlockStore + ZarrByteStore>(
 
 /// Concurrently open all selected COG/Zarr assets across `1..=4` epochs using full [`OpenStacAssetsOpts`]
 /// and an explicit `zarr_store` (e.g. `Arc<S>`).
-pub async fn open_multi_epoch_assets_with_store<S: CogBlockStore, B: ZarrByteStore>(
+pub async fn open_multi_epoch_assets_with_store<S: CogBlockStore, B: ByteStore>(
     ctx: &TilerContext<S>,
     zarr_store: &B,
     items: &[Arc<StacItem>],

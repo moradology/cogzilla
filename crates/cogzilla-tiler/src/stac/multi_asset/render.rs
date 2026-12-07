@@ -30,7 +30,7 @@ pub async fn render_multi_asset_bbox_with_ortho<S: CogBlockStore>(
 /// (CPU + GPU), and HPM pansharpening (CPU + GPU) (#715, #856).
 pub async fn render_mixed_raster_bbox_with_ortho<
     S: CogBlockStore,
-    Z: crate::stac::ZarrByteStore,
+    Z: cogzilla_io::ByteStore,
 >(
     ctx: &TilerContext<S>,
     assets: &[StacRasterAsset<Z>],

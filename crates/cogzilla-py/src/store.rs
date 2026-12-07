@@ -12,7 +12,7 @@ use bytes::Bytes;
 use cogzilla_tiler::{
     ByteStore, CoarseBlockSample, CogBlockStore, CogStore, DecodedTile, IoError, MaybeSend,
     MemoryByteStore, OpenedCog, RangeResponse, RawBlockCache, RemoteValidator,
-    SingleflightBlockCache, TileByteReq, ZarrByteStore,
+    SingleflightBlockCache, TileByteReq,
 };
 
 /// Concrete `ByteStore` + `CogBlockStore` for PyO3 classes.
@@ -157,6 +157,44 @@ impl ByteStore for PyByteStore {
         async move { dispatch_store!(this, s => s.list_prefix(&prefix, max_keys).await) }
     }
 
+    fn head_validator(&self, uri: &str) -> impl Future<Output = Option<String>> + MaybeSend {
+        let (this, uri) = (self.clone(), uri.to_string());
+        async move { dispatch_store!(this, s => s.head_validator(&uri).await) }
+    }
+
+    fn get_object_conditional(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<cogzilla_tiler::ConditionalBytes, IoError>> + MaybeSend {
+        let (this, uri, val) = (self.clone(), uri.to_string(), validator.cloned());
+        async move {
+            dispatch_store!(this, s => s.get_object_conditional(&uri, max_bytes, val.as_ref()).await)
+        }
+    }
+
+    fn is_unchanged(
+        &self,
+        uri: &str,
+        validator: &RemoteValidator,
+    ) -> impl Future<Output = bool> + MaybeSend {
+        let (this, uri, val) = (self.clone(), uri.to_string(), validator.clone());
+        async move { dispatch_store!(this, s => s.is_unchanged(&uri, &val).await) }
+    }
+
+    fn remote_cache_ttl(&self) -> Duration {
+        dispatch_store!(self, s => s.remote_cache_ttl())
+    }
+
+    fn max_open_uris(&self) -> usize {
+        dispatch_store!(self, s => s.max_open_uris())
+    }
+
+    fn is_local_fs(&self) -> bool {
+        dispatch_store!(self, s => s.is_local_fs())
+    }
+
     fn store_id(&self) -> u64 {
         dispatch_store!(self, s => s.store_id())
     }
@@ -245,77 +283,6 @@ impl CogBlockStore for PyByteStore {
         rpc: cogzilla_tiler::RpcCoeffs,
     ) -> Arc<OpenedCog> {
         dispatch_store!(cog_block self, s => with_rpc(cog, rpc))
-    }
-}
-
-/// Explicitly forward [`ZarrByteStore`] methods so `ZarrReader<PyByteStore>` hits `CogStore`'s
-/// tuned native range/prefix/validator paths and `MemoryByteStore`'s in-memory path.
-impl ZarrByteStore for PyByteStore {
-    fn zarr_list_prefix(
-        &self,
-        uri_prefix: &str,
-        max_keys: usize,
-    ) -> impl Future<Output = Result<Option<Vec<String>>, IoError>> + MaybeSend {
-        let (this, prefix) = (self.clone(), uri_prefix.to_string());
-        async move { dispatch_store!(this, s => s.zarr_list_prefix(&prefix, max_keys).await) }
-    }
-
-    fn zarr_head_validator(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Option<String>> + MaybeSend {
-        let (this, uri) = (self.clone(), uri.to_string());
-        async move { dispatch_store!(this, s => s.zarr_head_validator(&uri).await) }
-    }
-
-    fn zarr_remote_cache_ttl(&self) -> Duration {
-        dispatch_store!(self, s => s.zarr_remote_cache_ttl())
-    }
-
-    fn zarr_max_open_uris(&self) -> usize {
-        dispatch_store!(self, s => s.zarr_max_open_uris())
-    }
-
-    fn zarr_is_local_fs(&self) -> bool {
-        dispatch_store!(self, s => s.zarr_is_local_fs())
-    }
-
-    fn zarr_fetch_ranges(
-        &self,
-        uri: &str,
-        ranges: &[(u64, u64)],
-    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
-        let (this, uri, reqs) = (self.clone(), uri.to_string(), ranges.to_vec());
-        async move { dispatch_store!(this, s => s.zarr_fetch_ranges(&uri, &reqs).await) }
-    }
-
-    fn zarr_fetch_suffix_with_size(
-        &self,
-        uri: &str,
-        suffix_bytes: u64,
-    ) -> impl Future<Output = Result<Option<(Bytes, u64)>, IoError>> + MaybeSend {
-        let (this, uri) = (self.clone(), uri.to_string());
-        async move {
-            dispatch_store!(this, s => s.zarr_fetch_suffix_with_size(&uri, suffix_bytes).await)
-        }
-    }
-
-    fn zarr_fetch_size(
-        &self,
-        uri: &str,
-    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
-        let (this, uri) = (self.clone(), uri.to_string());
-        async move { dispatch_store!(this, s => s.zarr_fetch_size(&uri).await) }
-    }
-
-    fn zarr_fetch_range(
-        &self,
-        uri: &str,
-        start: u64,
-        end: u64,
-    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
-        let (this, uri) = (self.clone(), uri.to_string());
-        async move { dispatch_store!(this, s => s.zarr_fetch_range(&uri, start, end).await) }
     }
 }
 

@@ -566,7 +566,6 @@ impl ByteStore for PendingStore {
 }
 
 impl CogBlockStore for PendingStore {}
-impl ZarrByteStore for PendingStore {}
 
 #[tokio::test]
 async fn run_chip_webdataset_tar_drop_cancels_cleanly_and_unlinks_part_file() {
