@@ -37,7 +37,9 @@ fn defaults_and_zarr_cache_control_fallback() {
     assert!(!cfg.trust_proxy_headers);
     assert_eq!(cfg.public_url, None);
     assert!(!cfg.disable_html_ui);
-    assert_eq!(cfg.effective_entries().len(), 25);
+    assert_eq!(cfg.range_coalesce_ms, DEFAULT_RANGE_COALESCE_MS);
+    assert_eq!(cfg.range_coalesce_max_ms, DEFAULT_RANGE_COALESCE_MAX_MS);
+    assert_eq!(cfg.effective_entries().len(), 27);
 }
 
 #[test]
@@ -457,6 +459,36 @@ fn working_memory_budget_env_and_auto_sizing_tiers_1755() {
     assert!(warnings.is_empty());
     assert_eq!(cfg.max_working_mem_mb, Some(2048));
     assert_eq!(cfg.engine_boot_config().max_working_mem_mb, Some(2048));
+}
+
+#[test]
+fn range_coalesce_defaults_disable_and_clamping() {
+    let (def, w0) = lookup(&[]);
+    assert!(w0.is_empty());
+    assert_eq!(def.range_coalesce_ms, 3);
+    assert_eq!(def.range_coalesce_max_ms, 10);
+    assert_eq!(def.engine_boot_config().range_coalesce_ms, 3);
+    assert_eq!(def.engine_boot_config().range_coalesce_max_ms, 10);
+
+    // Explicit 0 disables cleanly.
+    let (off, w1) = lookup(&[(RANGE_COALESCE_MS_ENV, "0")]);
+    assert!(w1.is_empty());
+    assert_eq!(off.range_coalesce_ms, 0);
+    assert_eq!(off.range_coalesce_max_ms, 0);
+
+    // Max window clamps to [window, 50]; base window clamps to <= 25.
+    let (clamped, w2) = lookup(&[
+        (RANGE_COALESCE_MS_ENV, "99"),
+        (RANGE_COALESCE_MAX_MS_ENV, "5"),
+    ]);
+    assert!(w2.is_empty());
+    assert_eq!(clamped.range_coalesce_ms, 25);
+    assert_eq!(clamped.range_coalesce_max_ms, 25);
+
+    let (bad, w3) = lookup(&[(RANGE_COALESCE_MS_ENV, "nope")]);
+    assert_eq!(w3.len(), 1);
+    assert_eq!(w3[0].var, RANGE_COALESCE_MS_ENV);
+    assert_eq!(bad.range_coalesce_ms, 3);
 }
 
 #[test]

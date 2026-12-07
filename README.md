@@ -24,7 +24,7 @@ Measured against TiTiler 2.5.0 on a 24-core / 48-thread Threadripper 3960X + RTX
 
 ### Lean cloud I/O
 
-`cogzilla` coalesces range reads, deduplicates in-flight fetches across concurrent tiles, and supports an optional short batching window (`COGZILLA_RANGE_COALESCE_MS=3`) for fragmented cloud files. On public S3/GCS datasets, first views are 1.4–3.0× faster and pans are 2.5–20× faster, using 15–32× less memory and 15–49× less CPU.
+`cogzilla` coalesces range reads, deduplicates in-flight fetches across concurrent tiles, and batches remote misses across requests. The server defaults to a 3 ms adaptive window with a 10 ms maximum. Set `COGZILLA_RANGE_COALESCE_MS=0` to disable it, the default for `CogStore::new()`. On public S3/GCS datasets, first views are 1.4–3.0× faster and pans are 2.5–20× faster, using 15–32× less memory and 15–49× less CPU.
 
 <p align="center">
   <img src="assets/bench-io-cold-remote.png" alt="Cold first view and pan on real public S3 COGs, Google ARCO-ERA5 Zarr v2 and AlphaEarth S3 Zarr v3 against TiTiler 2.5" width="100%" />

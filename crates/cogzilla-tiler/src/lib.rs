@@ -246,6 +246,11 @@ pub use cogzilla_io::env_parse::{env_truthy, parse_bool_str};
 pub use cogzilla_io::store::{RANGE_GAP_KB_ENV, range_gap_threshold_bytes_from_lookup};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cogzilla_io::{
+    DEFAULT_SERVER_COALESCE_MAX_MS, DEFAULT_SERVER_COALESCE_MS, MAX_COALESCE_MAX_MS,
+    MAX_COALESCE_MS, RANGE_COALESCE_MAX_MS_ENV, RANGE_COALESCE_MS_ENV,
+};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use cogzilla_io::{
     CogSourceVersion, EvictTarget, InvalidationDelta, SampledCandidates, SyncMap,
     UPSTREAM_PERMIT_WAIT_US_BOUNDS, UpstreamPermitTimeoutPhase, UpstreamPermitWaitOutcome,
     UpstreamWaitObserver, UpstreamWaitTracker, UriFreshness, check_uri_allowed,

@@ -78,6 +78,8 @@ fn boot_cfg_64mb() -> cogzilla_api::EngineBootConfig {
         trust_proxy_headers: false,
         public_url: None,
         disable_html_ui: false,
+        range_coalesce_ms: 0,
+        range_coalesce_max_ms: 0,
     }
 }
 

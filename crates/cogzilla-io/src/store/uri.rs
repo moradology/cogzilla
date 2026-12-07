@@ -259,14 +259,25 @@ impl CogStore {
             && len > 0
             && len <= u32::MAX as u64
         {
-            let mut results = self
-                .range_coalescer
-                .fetch_uri_ranges(source, None, &[(start, len as u32)], None)
-                .await;
-            return results
-                .pop()
-                .unwrap_or_else(|| Ok(bytes::Bytes::new()))
-                .map_err(IoError::Shared);
+            match self.range_coalescer.try_bypass_sparse(&source) {
+                Ok(bypass) => {
+                    let resp = source.fetch_range_with_meta(start, end, None).await?;
+                    let item = crate::backend::TileByteReq { slot: 0, offset: start, len: len as u32 };
+                    let bytes = crate::byte_store::slice_coalesced_span_item(uri, start, end, item, &resp)?;
+                    bypass.finish_ok();
+                    return Ok(bytes);
+                }
+                Err(origin) => {
+                    let mut results = self
+                        .range_coalescer
+                        .fetch_uri_ranges(source, None, &[(start, len as u32)], None, origin)
+                        .await;
+                    return results
+                        .pop()
+                        .unwrap_or_else(|| Ok(bytes::Bytes::new()))
+                        .map_err(IoError::Shared);
+                }
+            }
         }
         source.fetch_range(start, end).await
     }
@@ -286,7 +297,8 @@ impl CogStore {
 
     /// Fetch multiple `(offset, len)` byte ranges from `uri` in caller order, coalescing
     /// nearby ranges into fewer upstream `Range` GETs via [`crate::backend::coalesce_ranges`]
-    /// even when cross-request `COGZILLA_RANGE_COALESCE_MS` is disabled (`0`).
+    /// even when cross-request batching is disabled (`COGZILLA_RANGE_COALESCE_MS=0`, the
+    /// library default). The server defaults to a 3 ms adaptive window and a 10 ms maximum.
     ///
     /// Note: each element of `ranges` is `(offset, len)` (byte offset + byte length, matching
     /// [`ByteStore::get_range`]), NOT half-open `[start, end)` like [`Self::fetch_uri_range`].
@@ -349,23 +361,33 @@ impl CogStore {
 
         let source = self.cached_or_open_source(uri)?;
 
+        let mut sparse_bypass = None;
         if !source.is_local() && ranges.len() == 1 && self.range_coalescer.is_enabled() {
             let (offset, len) = to_offset_len(&ranges[0]);
             if len == 0 {
                 return Ok(vec![bytes::Bytes::new()]);
             }
             if len <= u32::MAX as u64 && offset.checked_add(len).is_some() {
-                let mut results = {
-                    let _upstream_wait = crate::upstream_wait::track_upstream_wait();
-                    self.range_coalescer
-                        .fetch_uri_ranges(source, validator.cloned(), &[(offset, len as u32)], None)
-                        .await
-                };
-                let res = results
-                    .pop()
-                    .unwrap_or_else(|| Ok(bytes::Bytes::new()))
-                    .map_err(IoError::Shared)?;
-                return Ok(vec![res]);
+                match self.range_coalescer.try_bypass_sparse(&source) {
+                    Ok(bypass) => sparse_bypass = Some(bypass),
+                    Err(origin) => {
+                        let mut results = self
+                            .range_coalescer
+                            .fetch_uri_ranges(
+                                source,
+                                validator.cloned(),
+                                &[(offset, len as u32)],
+                                None,
+                                origin,
+                            )
+                            .await;
+                        let res = results
+                            .pop()
+                            .unwrap_or_else(|| Ok(bytes::Bytes::new()))
+                            .map_err(IoError::Shared)?;
+                        return Ok(vec![res]);
+                    }
+                }
             }
         }
 
@@ -457,6 +479,9 @@ impl CogStore {
             };
         }
 
+        if let Some(bypass) = sparse_bypass {
+            bypass.finish_ok();
+        }
         Ok(out)
     }
 

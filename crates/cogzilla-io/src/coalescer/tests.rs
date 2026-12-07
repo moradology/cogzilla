@@ -52,7 +52,7 @@ async fn coalesces_concurrent_adjacent_ranges_and_prunes_pending_slot() {
 
     // #1997: URI reads clamp at EOF using RangeResponse.total_size; indexed TIFF blocks still require exact length.
     let eof_uri = coalescer
-        .fetch_uri_ranges(src.clone(), None, &[(65_500, 100)], None)
+        .fetch_uri_ranges(src.clone(), None, &[(65_500, 100)], None, None)
         .await;
     assert_eq!(eof_uri[0].as_ref().unwrap().as_ref(), &payload[65_500..]);
     let eof_tiff = coalescer
@@ -538,4 +538,137 @@ async fn concurrent_ranges_from_distinct_objects_keep_their_own_bytes() {
     std::fs::remove_file(second).unwrap();
     assert_eq!(a[0].as_ref().unwrap().as_ref(), b"aaaa");
     assert_eq!(b[0].as_ref().unwrap().as_ref(), b"bbbb");
+}
+
+#[test]
+fn adaptive_defaults_and_disable() {
+    let lib_default = RemoteRangeCoalescer::from_lookup(&|_| None, 32 * 1024, 4 * 1024 * 1024);
+    assert!(!lib_default.is_enabled(), "library default must stay 0ms (off)");
+    let off = RemoteRangeCoalescer::new_adaptive(Duration::ZERO, Duration::from_millis(10), 32 * 1024, 4 * 1024 * 1024);
+    assert!(!off.is_enabled());
+    let srv = RemoteRangeCoalescer::new_adaptive(Duration::from_millis(3), Duration::from_millis(10), 32 * 1024, 4 * 1024 * 1024);
+    assert!(srv.is_enabled());
+    let clamped = RemoteRangeCoalescer::new_adaptive(Duration::MAX, Duration::MAX, 32 * 1024, 4 * 1024 * 1024);
+    assert_eq!(clamped.window, MAX_BUILDER_WINDOW);
+    assert_eq!(clamped.max_window, MAX_BUILDER_WINDOW);
+}
+
+#[tokio::test]
+async fn adaptive_bypasses_sparse_idle_and_coalesces_staggered_bursts() {
+    let payload: Arc<Vec<u8>> = Arc::new((0..16_384u32).map(|i| (i & 0xff) as u8).collect());
+    let gets = Arc::new(AtomicUsize::new(0));
+    let (p_srv, g_srv) = (Arc::clone(&payload), Arc::clone(&gets));
+    let srv = MockHttpServer::spawn(move |req| {
+        let (start, end) = req.range_span(p_srv.len()).unwrap_or((0, p_srv.len() - 1));
+        g_srv.fetch_add(1, Ordering::SeqCst);
+        MockResponse::partial(&p_srv[start..=end], start, end, p_srv.len())
+    }).await;
+    let src = CogSource::open_remote(&format!("http://{}/adapt.tif", srv.addr()), reqwest::Client::new(), None, Arc::new(crate::backend::IoMetrics::default())).unwrap();
+    let coalescer = Arc::new(RemoteRangeCoalescer::new_adaptive(Duration::from_millis(20), Duration::from_millis(50), 64 * 1024, 4 * 1024 * 1024));
+
+    assert!(coalescer.try_bypass_sparse(&src).is_err());
+    let r0 = coalescer.fetch_ranges(1, src.clone(), None, &[(0, 256)], None).await;
+    assert_eq!(r0[0].as_ref().unwrap().as_ref(), &payload[0..256]);
+    assert_eq!(gets.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    coalescer.try_bypass_sparse(&src).ok().expect("idle sparse request must bypass").finish_ok();
+    assert!(coalescer.try_bypass_sparse(&src).is_err());
+
+    let (c_a, s_a, c_b, s_b) = (coalescer.clone(), src.clone(), coalescer.clone(), src.clone());
+    let h_a = tokio::spawn(async move { c_a.fetch_ranges(2, s_a, None, &[(1024, 256)], None).await });
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let h_b = tokio::spawn(async move { c_b.fetch_ranges(2, s_b, None, &[(1280, 256)], None).await });
+    let (ra, rb) = tokio::join!(h_a, h_b);
+    assert_eq!(ra.unwrap()[0].as_ref().unwrap().as_ref(), &payload[1024..1280]);
+    assert_eq!(rb.unwrap()[0].as_ref().unwrap().as_ref(), &payload[1280..1536]);
+    assert_eq!(gets.load(Ordering::SeqCst), 2, "burst ranges must coalesce into 1 GET");
+    assert_eq!(coalescer.pending_len(), 0);
+    srv.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn adaptive_window_extends_on_near_deadline_arrival_and_caps_at_max_window() {
+    let path = std::env::temp_dir().join(format!("cogzilla-adaptive-win-{}", std::process::id()));
+    let payload: Vec<u8> = (0..4096u32).map(|i| (i & 0xff) as u8).collect();
+    std::fs::write(&path, &payload).unwrap();
+    let src = CogSource::open_local(&path).unwrap();
+
+    // window=10ms, burst_idle=5ms, max_window=25ms.
+    let coalescer = RemoteRangeCoalescer::new_adaptive(
+        Duration::from_millis(10),
+        Duration::from_millis(25),
+        64 * 1024,
+        4 * 1024 * 1024,
+    );
+
+    // 1) Arrival at 8ms extends idle deadline to 13ms (past fixed 10ms) to admit a 3rd range at 11ms.
+    let mut rxs = coalescer.fetch_ranges_streaming(1, src.clone(), None, &[(0, 64)], None, None);
+    tokio::time::advance(Duration::from_millis(8)).await;
+    rxs.extend(coalescer.fetch_ranges_streaming(1, src.clone(), None, &[(64, 64)], None, None));
+    tokio::time::advance(Duration::from_millis(3)).await; // t=11ms > 10ms fixed window
+    assert_eq!(coalescer.pending_len(), 1, "adaptive window must extend past initial 10ms");
+    rxs.extend(coalescer.fetch_ranges_streaming(1, src.clone(), None, &[(128, 64)], None, None));
+    tokio::time::advance(Duration::from_millis(6)).await; // t=17ms > 16ms extended deadline
+    tokio::task::yield_now().await;
+    assert_eq!(coalescer.pending_len(), 0, "batch must flush after extended idle deadline");
+    for (i, rx) in rxs.into_iter().enumerate() {
+        assert_eq!(recv_coalesced(rx.await).unwrap().as_ref(), &payload[i * 64..(i + 1) * 64]);
+    }
+
+    // 2) Sustained arrivals every 4ms must still flush at hard max_window (25ms).
+    let mut cap_rxs = coalescer.fetch_ranges_streaming(2, src.clone(), None, &[(0, 32)], None, None);
+    for step in 1..=6u64 {
+        tokio::time::advance(Duration::from_millis(4)).await;
+        cap_rxs.extend(coalescer.fetch_ranges_streaming(2, src.clone(), None, &[(step * 32, 32)], None, None));
+    }
+    assert_eq!(coalescer.pending_len(), 1, "still within 25ms hard cap at t=24ms");
+    tokio::time::advance(Duration::from_millis(2)).await; // t=26ms > 25ms max_window
+    tokio::task::yield_now().await;
+    assert_eq!(coalescer.pending_len(), 0, "sustained arrivals must flush at max_window");
+    for (i, rx) in cap_rxs.into_iter().enumerate() {
+        assert_eq!(recv_coalesced(rx.await).unwrap().as_ref(), &payload[i * 32..(i + 1) * 32]);
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn uri_coalescer_tracks_upstream_wait_on_delayed_get() {
+    let payload: Arc<Vec<u8>> = Arc::new(vec![0x5a; 4096]);
+    let p_srv = Arc::clone(&payload);
+    let srv = MockHttpServer::spawn_async(move |req| {
+        let p = Arc::clone(&p_srv);
+        async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let (start, end) = req.range_span(p.len()).unwrap_or((0, p.len() - 1));
+            MockResponse::partial(&p[start..=end], start, end, p.len())
+        }
+    })
+    .await;
+    let src = CogSource::open_remote(
+        &format!("http://{}/slow.bin", srv.addr()),
+        reqwest::Client::new(),
+        None,
+        Arc::new(crate::backend::IoMetrics::default()),
+    )
+    .unwrap();
+    let coalescer = RemoteRangeCoalescer::new_adaptive(
+        Duration::from_millis(2),
+        Duration::from_millis(10),
+        64 * 1024,
+        4 * 1024 * 1024,
+    );
+    let tracker = Arc::new(crate::upstream_wait::UpstreamWaitTracker::new());
+    let res = crate::upstream_wait::scope_upstream_wait(
+        Arc::clone(&tracker),
+        coalescer.fetch_uri_ranges(src, None, &[(0, 256)], None, None),
+    )
+    .await;
+    assert_eq!(res[0].as_ref().unwrap().as_ref(), &payload[..256]);
+    assert!(
+        tracker.elapsed() >= Duration::from_millis(30),
+        "URI coalescer must charge delayed GET to upstream wait, got {:?}",
+        tracker.elapsed()
+    );
+    srv.abort();
 }
