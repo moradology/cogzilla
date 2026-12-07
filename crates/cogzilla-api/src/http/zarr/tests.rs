@@ -4,8 +4,8 @@ use super::metadata::require_tms;
 use super::query::{parse_output_format, zarr_render_spec_from_query};
 use super::render::{encode_zarr_plane, reproject_bbox_between_crs, resolve_zarr_tile_size};
 use super::*;
-use cogzilla_tiler::deps::kernel::OutputFormat;
-use cogzilla_tiler::deps::proj::CrsModel;
+use cogzilla_tiler::OutputFormat;
+use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::zarr::multiscale_downsample_factor;
 use cogzilla_tiler::zarr::render::encode_zarr_npy;
 use cogzilla_zarr::SUPPORTED_CODECS;
@@ -54,9 +54,9 @@ pub(super) async fn spawn_mock_http_server(
 ) -> (
     std::net::SocketAddr,
     Arc<HashMap<String, Vec<u8>>>,
-    cogzilla_tiler::deps::io::test_http::MockHttpServer,
+    cogzilla_io::test_http::MockHttpServer,
 ) {
-    use cogzilla_tiler::deps::io::test_http::{MockHttpServer, MockResponse};
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
     let routes_out = Arc::new(std::sync::Mutex::new(None));
     let routes_out_c = Arc::clone(&routes_out);
     let srv = MockHttpServer::spawn_with_addr(move |addr| {
@@ -150,7 +150,7 @@ async fn zarr_remote_chunk_cache_singleflights_16_concurrent_misses() {
 fn encode_zarr_npy_writes_valid_header_and_rio_tiler_f32_mask() {
     let plane = [12.5f32, f32::NAN, -3.25, 0.0];
     let with_mask = encode_zarr_npy(&plane, 2, 2, true);
-    assert_eq!(cogzilla_tiler::deps::kernel::f32_npy_shape(&with_mask).unwrap().0, vec![2, 2, 2]);
+    assert_eq!(cogzilla_kernel::f32_npy_shape(&with_mask).unwrap().0, vec![2, 2, 2]);
     let vals = read_npy_f32(&with_mask);
     assert_eq!(vals[0], 12.5);
     assert!(vals[1].is_nan());
@@ -158,7 +158,7 @@ fn encode_zarr_npy_writes_valid_header_and_rio_tiler_f32_mask() {
     assert_eq!(&vals[4..8], &[f32::MAX, f32::MIN, f32::MAX, f32::MAX]);
 
     let no_mask = encode_zarr_npy(&plane, 2, 2, false);
-    assert_eq!(cogzilla_tiler::deps::kernel::f32_npy_shape(&no_mask).unwrap().0, vec![1, 2, 2]);
+    assert_eq!(cogzilla_kernel::f32_npy_shape(&no_mask).unwrap().0, vec![1, 2, 2]);
     let no_mask_vals = read_npy_f32(&no_mask);
     assert_eq!(no_mask_vals[0], 12.5);
     assert!(no_mask_vals[1].is_nan());
@@ -692,7 +692,7 @@ fn issue_937_zarr_err_to_tiler_err_and_classify_zarr_error_agree() {
 
 #[test]
 fn issue_937_tiler_err_preserves_upstream_and_not_implemented_statuses() {
-    use cogzilla_tiler::deps::io::IoError;
+    use cogzilla_tiler::IoError;
     use cogzilla_tiler::TilerError;
 
     let cases: Vec<(TilerError, StatusCode, &str)> = vec![

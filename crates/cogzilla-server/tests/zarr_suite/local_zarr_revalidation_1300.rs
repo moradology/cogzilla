@@ -29,7 +29,7 @@ fn f32_le(vals: &[f32]) -> Vec<u8> {
 
 fn engine_with_64mb_tile_cache() -> Arc<TileEngine> {
     Arc::new(TileEngine::with_store_and_tile_cache(
-        Arc::new(cogzilla_tiler::deps::io::CogStore::new(16 * 1024 * 1024)),
+        Arc::new(cogzilla_tiler::CogStore::new(16 * 1024 * 1024)),
         64 * 1024 * 1024,
     ))
 }

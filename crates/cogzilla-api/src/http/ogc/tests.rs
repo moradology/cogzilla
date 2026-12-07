@@ -1,7 +1,7 @@
 use super::*;
 use crate::http::query::parse_query;
-use cogzilla_tiler::deps::kernel::ResampleMode;
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::ResampleMode;
+use cogzilla_tiler::SampleType;
 use http_body_util::BodyExt;
 use hyper::header::{ALLOW, CONTENT_TYPE};
 
@@ -77,7 +77,7 @@ fn build_style_for_output_handles_multiband_upgrade_and_algorithm_bands() {
 fn finalize_prepared_render_style_to_render_plan_and_finalize_output() {
     let pq = parse_query(Some("color_formula=Gamma RGB 1.5&unscale=false&return_mask=false"));
     let style = build_style_for_output(&pq, 3, SampleType::Uint8, OutputFormat::Png, "image/png").unwrap();
-    let assets: [Arc<cogzilla_tiler::deps::io::OpenedCog>; 0] = [];
+    let assets: [Arc<cogzilla_tiler::OpenedCog>; 0] = [];
     let prepared = finalize_prepared_render_style(
         &pq,
         &assets,
@@ -476,7 +476,7 @@ fn resolve_geotiff_nodata_and_finalize_output_propagate_gdal_nodata() {
         style: RenderStyle::SingleBand {
             band_1based: 1,
             rescale: (0.0, 255.0),
-            colormap: cogzilla_tiler::deps::kernel::ColormapName::Grayscale,
+            colormap: cogzilla_tiler::ColormapName::Grayscale,
         },
         fmt: OutputFormat::NpyF64,
         ct: crate::http::format::GEOTIFF_CONTENT_TYPE,
@@ -485,7 +485,7 @@ fn resolve_geotiff_nodata_and_finalize_output_propagate_gdal_nodata() {
         cf: None,
         geotiff_nodata: resolve_geotiff_nodata(&pq_i64, None),
     };
-    let mut npy = cogzilla_tiler::deps::kernel::encode_npy_header("<i8", &[1, 2, 2]);
+    let mut npy = cogzilla_kernel::encode_npy_header("<i8", &[1, 2, 2]);
     npy.extend_from_slice(&9_007_199_254_740_993i64.to_le_bytes().repeat(4));
     let mut geo_meta = None;
     let (tif, ct) = prepared.finalize_output(

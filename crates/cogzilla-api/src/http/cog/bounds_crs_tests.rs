@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::proj::CrsModel;
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::CrsModel;
+use cogzilla_tiler::SampleType;
 use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};

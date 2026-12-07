@@ -105,7 +105,7 @@ async fn validate_request_query_preserves_status_and_loc_across_message_rewordin
 
 #[tokio::test]
 async fn registered_tile_geotiff_propagates_nodata_tag() {
-    use cogzilla_tiler::deps::raster::SampleType;
+    use cogzilla_tiler::SampleType;
     use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
     use http_body_util::{BodyExt, Full};
 
@@ -147,7 +147,7 @@ async fn registered_tile_geotiff_propagates_nodata_tag() {
 #[tokio::test]
 async fn registered_and_url_tiles_share_nodata_ortho_and_vector_rendering() {
     use crate::http::test_support::{TempTestFile, send_req};
-    use cogzilla_tiler::deps::raster::SampleType;
+    use cogzilla_tiler::SampleType;
 
     let scene = TempTestFile::write_geotiff("registered_parity", 4326, [-180., -85., 180., 85.],
         1, SampleType::Uint8, &[10., 20., 30., 40.], 2, 2);

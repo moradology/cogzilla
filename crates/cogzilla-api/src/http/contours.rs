@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::io::OpenedCog;
-use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
-use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
+use cogzilla_tiler::OpenedCog;
+use cogzilla_tiler::{OutputFormat, ResampleMode};
+use cogzilla_tiler::{CrsModel, TileCoord};
 use cogzilla_tiler::contours::{
     PixelCenterContourRequest, decode_scalar_f32_bytes, encode_pixel_center_contours,
     extract_cog_contours, extract_cog_vector_tile, resolve_contour_wgs_and_dst_bbox,
@@ -242,7 +242,7 @@ async fn render_stac_scalar_grid(
                 resample,
                 nodata_override: None,
                 unscale: stac.pq.unscale,
-                out_kind: cogzilla_tiler::deps::raster::SampleType::Float64,
+                out_kind: cogzilla_tiler::SampleType::Float64,
                 return_mask: false,
                 as_raw_f64: true,
                 allow_empty: true,

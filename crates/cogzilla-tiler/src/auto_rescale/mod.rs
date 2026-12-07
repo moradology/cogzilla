@@ -10,15 +10,15 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-#[cfg(all(feature = "zarr", feature = "server-compat"))]
+#[cfg(feature = "zarr")]
 use cogzilla_zarr::{
     MultiscalePyramid, SelectedVariable, ZarrCaps, ZarrError, ZarrHierarchy, ZarrStore,
     read_strided_chunk_sample_with_nodata_and_probe,
 };
-#[cfg(all(feature = "zarr", feature = "server-compat"))]
+#[cfg(feature = "zarr")]
 use cogzilla_kernel::ExprProgram;
 
-#[cfg(all(feature = "zarr", feature = "server-compat"))]
+#[cfg(feature = "zarr")]
 use crate::algorithms::{AlgorithmId, lookup_algorithm};
 use crate::error::TilerError;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -322,7 +322,7 @@ pub(crate) fn nodata_key_fragment(nodata: Option<f64>) -> String {
     }
 }
 
-#[cfg(all(feature = "zarr", any(feature = "server-compat", test)))]
+#[cfg(feature = "zarr")]
 #[allow(clippy::too_many_arguments)]
 fn zarr_rescale_cache_key(
     validator: &str,
@@ -382,7 +382,7 @@ pub fn range_from_sketch(
 
 /// Store-generic Zarr percentile rescale resolver accepting `&dyn ZarrStore` (zero back-edges to
 /// `cogzilla-server`). Returns `(lo, hi, etag_salt)`.
-#[cfg(all(feature = "zarr", feature = "server-compat"))]
+#[cfg(feature = "zarr")]
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_zarr_rescale(
@@ -554,7 +554,7 @@ pub async fn resolve_zarr_rescale(
     Ok((lo, hi, etag_salt))
 }
 
-#[cfg(all(feature = "zarr", feature = "server-compat"))]
+#[cfg(feature = "zarr")]
 fn tiler_err_to_zarr(e: &TilerError) -> ZarrError {
     match e {
         TilerError::Shared(inner) => tiler_err_to_zarr(inner),
@@ -576,13 +576,11 @@ fn tiler_err_to_zarr(e: &TilerError) -> ZarrError {
 }
 
 pub mod cog;
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub mod resolve;
 pub use self::cog::{
     AutoChannel, cog_validator_tag, resolve_stack_slot, sample_channel_from_preloaded,
 };
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use self::resolve::{AutoChannelQuery, RescaleInput, resolve_cog_rescale_core};
 

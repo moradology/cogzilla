@@ -379,9 +379,9 @@ pub(crate) fn classify_tiff_error(err: &cogzilla_tiler::TiffError) -> HttpErrorC
     }
 }
 
-pub(crate) fn classify_io_error(io_e: &cogzilla_tiler::deps::io::IoError) -> HttpErrorClass {
+pub(crate) fn classify_io_error(io_e: &cogzilla_tiler::IoError) -> HttpErrorClass {
     use cogzilla_tiler::CodecError;
-    use cogzilla_tiler::deps::io::IoError;
+    use cogzilla_tiler::IoError;
     match io_e.root() {
         IoError::Tiff(e) => classify_tiff_error(e),
         IoError::Fs(e) if e.kind() == std::io::ErrorKind::PermissionDenied => HttpErrorClass::Internal,
@@ -438,16 +438,16 @@ pub(super) fn error_to_full_http_response(err: &TilerError) -> Response<Full<Byt
             let class = classify_io_error(io_e);
             let status = class.status();
             match io_e.root() {
-                cogzilla_tiler::deps::io::IoError::HttpStatus { status: code @ (401 | 403), url } => {
+                cogzilla_tiler::IoError::HttpStatus { status: code @ (401 | 403), url } => {
                     json_error_full_resp(status, &format!("origin refused access (HTTP {code}) fetching {url}"))
                 }
-                e @ cogzilla_tiler::deps::io::IoError::SourceChanged { .. } => {
+                e @ cogzilla_tiler::IoError::SourceChanged { .. } => {
                     let mut r = json_error_full_resp(status, &e.to_string());
                     r.headers_mut().insert("x-cogzilla-retry", HeaderValue::from_static("1"));
                     r
                 }
-                e @ cogzilla_tiler::deps::io::IoError::Http(req_err) => {
-                    if let Some(forb) = cogzilla_tiler::deps::io::find_forbidden_source(req_err) {
+                e @ cogzilla_tiler::IoError::Http(req_err) => {
+                    if let Some(forb) = cogzilla_tiler::find_forbidden_source(req_err) {
                         json_error_full_resp(status, &forb.to_string())
                     } else if req_err.is_timeout() {
                         json_error_full_resp(status, &format!("upstream timeout: {e}"))

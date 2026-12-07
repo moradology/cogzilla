@@ -5,7 +5,7 @@ use super::StacRouteMode;
 use crate::http::stac::helpers::{build_resolved_style_for_assets, check_epochs_intersect_wgs84, compute_epochs_wgs84_bounds, primary_query_dims_with_ortho, primary_resample, render_stac_with_plan, resolve_stac_epochs_for_render, target_grid_asset};
 use crate::stac::StacRasterAsset;
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::ResampleMode;
+use cogzilla_tiler::ResampleMode;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::band_request::{BboxDimsQuery, aspect_preserving_dims};
@@ -68,7 +68,7 @@ struct StacFinalizeSource<'a> {
 struct StacFinalizeTarget<'a> {
     render_bbox: [f64; 4],
     out_bbox: [f64; 4],
-    dst_crs: &'a cogzilla_tiler::deps::proj::CrsModel,
+    dst_crs: &'a cogzilla_tiler::CrsModel,
     native_preview: bool,
     out_w: u32,
     out_h: u32,
@@ -141,7 +141,7 @@ pub(super) async fn handle_map(
 ) -> Result<(Bytes, &'static str), TilerError> {
     let ortho = pq.ortho_options();
     let r = resolve_stac_epochs_for_render(engine, stac_source, &mut pq, route_mode, true).await?;
-    let (dst_crs, dst_epsg) = pq.dst_crs.clone().or_else(|| pq.bounds_crs.clone()).unwrap_or((cogzilla_tiler::deps::proj::CrsModel::Geographic, 4326));
+    let (dst_crs, dst_epsg) = pq.dst_crs.clone().or_else(|| pq.bounds_crs.clone()).unwrap_or((cogzilla_tiler::CrsModel::Geographic, 4326));
     let out_bbox = if let Some(raw_bbox) = pq.bbox_param {
         let raw_bbox = resolve_input_bbox(raw_bbox, pq.bbox_crs.as_ref().map(|(c, _)| c))?;
         let wb = bbox_to_wgs84(raw_bbox, pq.bbox_crs.as_ref().map(|(c, _)| c))?;
@@ -238,7 +238,7 @@ where
     let grid_asset = target_grid_asset(&r.assets, &style.style);
     let (dst_crs, out_bbox, out_epsg) = match resolve_bbox_dst_crs(&pq) {
         Some((c, e)) => (c.clone(), reproject_wgs84_bounds(bbox, &c)?, e),
-        None => (cogzilla_tiler::deps::proj::CrsModel::Geographic, bbox, 4326u16),
+        None => (cogzilla_tiler::CrsModel::Geographic, bbox, 4326u16),
     };
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| primary_query_dims_with_ortho(engine, grid_asset, &BboxDimsQuery { dst_crs: &dst_crs, wgs_bbox: bbox, dst_bbox: out_bbox, max_dim: effective_bbox_max_size(&pq), q_w: pq.width, q_h: pq.height, ortho: &ortho }));
     render_and_finalize(

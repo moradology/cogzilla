@@ -1,7 +1,7 @@
 use super::*;
-use cogzilla_tiler::deps::kernel::ResampleMode;
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::ResampleMode;
+use cogzilla_tiler::Selection;
+use cogzilla_tiler::SampleType;
 use cogzilla_tiler::pgstac_ops::{PlanesTile, Window};
 use http_body_util::BodyExt;
 

@@ -1026,7 +1026,7 @@ async fn lean_lookup_preserves_order_across_512_row_boundary_and_empty_leading_c
 /// `/openapi.json` accepts exactly the values it advertises (#1985).
 #[tokio::test]
 async fn pgstac_routes_accept_exactly_what_openapi_advertises() {
-    use cogzilla_tiler::deps::raster::SampleType;
+    use cogzilla_tiler::SampleType;
     use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
 
     let Ok(url) = std::env::var("COGZILLA_TEST_DATABASE_URL") else {

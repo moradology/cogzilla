@@ -90,7 +90,7 @@ fn zarr_render_spec_from_query_rejects_query_parse_errors() {
 #[test]
 fn zarr_query_distinguishes_omitted_vs_explicit_nearest_resample_and_wide_bidx() {
     use crate::http::query::{FamilyParams, parse_zarr_request};
-    use cogzilla_tiler::deps::kernel::ResampleMode;
+    use cogzilla_tiler::ResampleMode;
 
     let to_zq = |qs: &str| {
         let req = parse_zarr_request(qs);

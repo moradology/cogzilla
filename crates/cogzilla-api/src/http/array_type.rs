@@ -1,6 +1,6 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::array_type`].
 
-use cogzilla_tiler::deps::kernel::ResampleMode;
+use cogzilla_tiler::ResampleMode;
 
 #[cfg(any(feature = "pgstac", test))]
 pub(super) use cogzilla_tiler::array_type::ArrayRule;

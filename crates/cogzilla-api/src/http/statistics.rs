@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::proj::CrsModel;
+use cogzilla_tiler::CrsModel;
 use crate::api::statistics as core_stats;
 use cogzilla_tiler::zonal_ext::ZoneStreamOptions;
 use cogzilla_tiler::zonal_ext::zones as core_zones;

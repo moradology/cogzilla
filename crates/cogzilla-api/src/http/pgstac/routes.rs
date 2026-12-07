@@ -3,7 +3,7 @@ use cogzilla_pgstac::PgStac;
 use crate::pgstac_http::item_meta::{applies_algorithm, item_applies_algorithm, item_route_methods};
 use crate::pgstac_http::query_params::{is_known_format, parse_part_size_from_query, py_whole, query_value, sample_grid_for_part};
 use crate::pgstac_http::search_meta::{bbox_polygon, layer_queries};
-use cogzilla_tiler::deps::proj::mercator_to_lonlat_deg;
+use cogzilla_tiler::mercator_to_lonlat_deg;
 use cogzilla_tiler::pgstac_ops::posted_geojson_3857_to_4326;
 use crate::http::Resp;
 use crate::http::parsing::{parse_bbox4, parse_y_scale_ext};

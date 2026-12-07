@@ -1,7 +1,7 @@
 use crate::pgstac_http::search_meta::register_links;
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, SampleGrid, SearchLimits, SearchRecord};
 use crate::pgstac_http::query_params::query_value;
-use cogzilla_tiler::deps::proj::TileCoord;
+use cogzilla_tiler::TileCoord;
 use cogzilla_tiler::pgstac_ops::{tile_polygon_wgs84, tms_tile_polygon_wgs84};
 use crate::http::Resp;
 use crate::http::pgstac::{Ctx, MosaicSource, PixelItemsQuery, db_error, detail, engine_error, invalid_param, json_resp, param_error};

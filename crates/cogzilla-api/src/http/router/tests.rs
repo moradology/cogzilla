@@ -188,7 +188,7 @@ fn append_vary_accept_encoding_adds_once_case_insensitively() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compress_body_sync_and_async_respect_encoding_and_threshold() {
-    let store = cogzilla_tiler::deps::io::CogStore::new(1024 * 1024);
+    let store = cogzilla_tiler::CogStore::new(1024 * 1024);
     let small = Bytes::from(vec![b'a'; 1024]);
     assert!(compress_body_sync(&small, PreferredEncoding::None).is_none());
     let (gz, gz_name) = compress_body(&store, small.clone(), PreferredEncoding::Gzip, None, None, None).await.unwrap();

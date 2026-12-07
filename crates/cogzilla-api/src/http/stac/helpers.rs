@@ -3,7 +3,7 @@
 use super::StacRouteMode;
 use crate::stac::{EpochFootprintMode, StacRasterAsset, select_stac_asset_names};
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::ResampleMode;
+use cogzilla_tiler::ResampleMode;
 use cogzilla_tiler::RenderStyle;
 use cogzilla_tiler::metadata::build_cog_info_with_ortho;
 use crate::engine::TileEngine;
@@ -69,7 +69,7 @@ pub(in crate::http) fn expand_stac_asset_bidx<A: StacAssetLike>(
 ) -> Result<(Vec<A>, Option<Vec<u16>>), TilerError> {
     let options = stac_entry_options(pq, names);
     let band_counts: Vec<u16> = cogs.iter().map(StacAssetLike::asset_band_count).collect();
-    let sample_types: Vec<cogzilla_tiler::deps::raster::SampleType> = cogs.iter().map(StacAssetLike::asset_sample_type).collect();
+    let sample_types: Vec<cogzilla_tiler::SampleType> = cogs.iter().map(StacAssetLike::asset_sample_type).collect();
     let plan = tile_helpers::expand_stac_asset_bidx_plan(
         names, &band_counts, &sample_types, &options, pq.expr_raw.clone(), rewritten,
         pq.asset_as_band, pq.unscale, pq.bidx.is_empty(), read_names,
@@ -94,7 +94,7 @@ pub(in crate::http) fn expand_stac_asset_bidx<A: StacAssetLike>(
     Ok((expanded_cogs, Some(slot_bands)))
 }
 
-pub(in crate::http) fn resolve_bbox_dst_crs(pq: &ParsedQuery) -> Option<(cogzilla_tiler::deps::proj::CrsModel, u16)> {
+pub(in crate::http) fn resolve_bbox_dst_crs(pq: &ParsedQuery) -> Option<(cogzilla_tiler::CrsModel, u16)> {
     pq.dst_crs.clone().or_else(|| pq.coord_crs.clone().zip(pq.coord_crs_epsg))
 }
 
@@ -117,7 +117,7 @@ pub(in crate::http) fn parse_dims_and_ext<'a>(
     }
 }
 
-type NativeStacReader = StacReader<cogzilla_tiler::deps::io::CogStore, Arc<cogzilla_tiler::deps::io::CogStore>>;
+type NativeStacReader = StacReader<cogzilla_tiler::CogStore, Arc<cogzilla_tiler::CogStore>>;
 
 pub(super) fn stac_reader_from_assets(
     engine: &TileEngine,
@@ -190,7 +190,7 @@ pub(super) async fn build_resolved_style_for_assets(
 }
 
 pub(super) fn asset_info_json(
-    engine: &TileEngine, asset: &StacRasterAsset, bounds_crs: Option<&(cogzilla_tiler::deps::proj::CrsModel, u16)>, ortho: &cogzilla_tiler::ortho::OrthoOptions,
+    engine: &TileEngine, asset: &StacRasterAsset, bounds_crs: Option<&(cogzilla_tiler::CrsModel, u16)>, ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, TilerError> {
     let (mut info, wgs84, native) = match asset {
         StacRasterAsset::Cog(cog) => {

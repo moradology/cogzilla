@@ -148,7 +148,7 @@ fn parse_pixel_selection_matches_canonical_fromstr() {
 
 #[test]
 fn project_bounds_to_crs_preserves_exact_native_bounds_and_avoids_wgs84_inflation() {
-    use cogzilla_tiler::deps::proj::CrsModel;
+    use cogzilla_tiler::CrsModel;
 
     let cases: &[(u16, [f64; 4], u16)] = &[
         // EPSG:3035 (ETRS89-LAEA Europe) -> also test reprojection to UTM 32N

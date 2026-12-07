@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cogzilla_tiler::deps::io::OpenedCog;
+use cogzilla_tiler::OpenedCog;
 use cogzilla_tiler::stac::{
     OpenStacAssetsOpts, open_multi_epoch_assets_with_store as tiler_open_multi_epoch_assets,
     open_stac_assets_with_store as tiler_open_stac_assets,

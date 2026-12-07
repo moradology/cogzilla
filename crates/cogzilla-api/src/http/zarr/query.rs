@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use cogzilla_tiler::deps::kernel::OutputFormat;
-use cogzilla_tiler::deps::proj::CrsModel;
+use cogzilla_tiler::OutputFormat;
+use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::algorithms::DemParams;
 use cogzilla_tiler::zarr::{
     ResolvedTemporalAxis, ZarrBandSelection, ZarrOpenOpts, ZarrRenderOpts, ZarrRenderSpec,

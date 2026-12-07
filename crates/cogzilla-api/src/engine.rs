@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 
-use cogzilla_tiler::deps::io::env_parse::env_truthy;
-use cogzilla_tiler::deps::io::{ByteBudget, CogStore, EvictTarget, OpenedCog};
-use cogzilla_tiler::deps::proj::CrsModel;
+use cogzilla_tiler::env_truthy;
+use cogzilla_tiler::{ByteBudget, CogStore, EvictTarget, OpenedCog};
+use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::TilerContext;
 use dashmap::DashMap;
 
@@ -224,10 +224,10 @@ pub struct LocalFileStamp {
 
 /// Stat a local filesystem path or `file://` URI, returning `None` for remote URIs or missing files.
 pub(crate) fn local_file_stamp(uri: &str) -> Option<LocalFileStamp> {
-    if cogzilla_tiler::deps::io::is_remote_uri(uri) {
+    if cogzilla_tiler::is_remote_uri(uri) {
         return None;
     }
-    let path = match cogzilla_tiler::deps::io::strip_file_uri_prefix(uri) {
+    let path = match cogzilla_tiler::strip_file_uri_prefix(uri) {
         Ok(Some(p)) => p,
         Ok(None) => uri,
         Err(_) => return None,
@@ -250,7 +250,7 @@ enum JsonCatalogValidator {
     Local(LocalFileStamp),
     Remote {
         fetched_at: Instant,
-        validator: Option<cogzilla_tiler::deps::io::RemoteValidator>,
+        validator: Option<cogzilla_tiler::RemoteValidator>,
     },
 }
 
@@ -264,7 +264,7 @@ impl JsonCatalogCacheEntry {
     fn new(
         catalog: Arc<dyn SceneCatalog>,
         pre_stamp: Option<LocalFileStamp>,
-        remote_validator: Option<cogzilla_tiler::deps::io::RemoteValidator>,
+        remote_validator: Option<cogzilla_tiler::RemoteValidator>,
         cache_epoch: u64,
     ) -> Self {
         let validator = match pre_stamp {
@@ -332,7 +332,7 @@ pub struct MosaicJsonCacheEntry {
 struct CatalogEntry {
     catalog: Arc<dyn SceneCatalog>,
     source: Option<NamedCatalogSource>,
-    output_dtype: Option<cogzilla_tiler::deps::raster::SampleType>,
+    output_dtype: Option<cogzilla_tiler::SampleType>,
     is_startup: bool,
     dynamic_bytes: Option<u64>,
     generation: u64,
@@ -759,7 +759,7 @@ impl TileEngine {
             let dir = cfg
                 .disk_cache_dir
                 .unwrap_or_else(|| std::env::temp_dir().join("cogzilla-disk-cache"));
-            match cogzilla_tiler::deps::io::DiskBlockCache::open(
+            match cogzilla_tiler::DiskBlockCache::open(
                 &dir,
                 cfg.disk_cache_mb.saturating_mul(1024 * 1024),
             ) {
@@ -841,15 +841,15 @@ impl TileEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let seen = self.tile_cache_epoch.load(Ordering::Acquire);
         match self.store.drain_invalidations_since(seen) {
-            cogzilla_tiler::deps::io::InvalidationDelta::None => {}
-            cogzilla_tiler::deps::io::InvalidationDelta::FullFlush { new_epoch } => {
+            cogzilla_tiler::InvalidationDelta::None => {}
+            cogzilla_tiler::InvalidationDelta::FullFlush { new_epoch } => {
                 self.tile_cache.clear();
                 self.auto_rescale_cache.clear();
                 self.tiler.clear_cog_cache();
                 self.clear_gpu_caches();
                 self.tile_cache_epoch.store(new_epoch, Ordering::Release);
             }
-            cogzilla_tiler::deps::io::InvalidationDelta::Scoped { new_epoch, sources } => {
+            cogzilla_tiler::InvalidationDelta::Scoped { new_epoch, sources } => {
                 let uri_refs: Vec<&str> = sources.iter().map(|s| s.uri.as_str()).collect();
                 self.tile_cache.evict_uris(&uri_refs);
                 self.auto_rescale_cache.evict_uris(&uri_refs);
@@ -935,10 +935,10 @@ impl TileEngine {
             .fetch_uri_bytes_conditional(&uri, MAX_NAMED_JSON_CATALOG_BYTES, None)
             .await?;
         let (bytes, remote_validator) = match fetched {
-            cogzilla_tiler::deps::io::ConditionalBytes::Modified { bytes, validator } => {
+            cogzilla_tiler::ConditionalBytes::Modified { bytes, validator } => {
                 (bytes, validator)
             }
-            cogzilla_tiler::deps::io::ConditionalBytes::NotModified => {
+            cogzilla_tiler::ConditionalBytes::NotModified => {
                 unreachable!("unconditional fetch cannot return 304 Not Modified")
             }
         };
@@ -1028,7 +1028,7 @@ impl TileEngine {
             String,
             cogzilla_tiler::GeoparquetOptions,
         )>,
-        output_dtype: Option<cogzilla_tiler::deps::raster::SampleType>,
+        output_dtype: Option<cogzilla_tiler::SampleType>,
     ) -> Result<bool, RegisterCatalogError> {
         let displaced = {
             let _guard = self
@@ -1137,7 +1137,7 @@ impl TileEngine {
     pub(crate) async fn resolve_catalog_with_dtype(
         &self,
         name: &str,
-    ) -> Result<Option<(Arc<dyn SceneCatalog>, Option<cogzilla_tiler::deps::raster::SampleType>)>, TilerError> {
+    ) -> Result<Option<(Arc<dyn SceneCatalog>, Option<cogzilla_tiler::SampleType>)>, TilerError> {
         let entry = self
             .catalogs
             .get(name)
@@ -1219,7 +1219,7 @@ impl TileEngine {
             .fetch_uri_bytes_conditional(uri, MAX_NAMED_JSON_CATALOG_BYTES, prev_remote_validator)
             .await?
         {
-            cogzilla_tiler::deps::io::ConditionalBytes::NotModified => {
+            cogzilla_tiler::ConditionalBytes::NotModified => {
                 let existing_validator = match &guard.validator {
                     JsonCatalogValidator::Remote { validator, .. } => validator.clone(),
                     JsonCatalogValidator::Local(_) => None,
@@ -1231,7 +1231,7 @@ impl TileEngine {
                 guard.cache_epoch = cur_epoch;
                 Ok(Arc::clone(&guard.catalog))
             }
-            cogzilla_tiler::deps::io::ConditionalBytes::Modified { bytes, validator } => {
+            cogzilla_tiler::ConditionalBytes::Modified { bytes, validator } => {
                 let new_cat = parse_json_catalog_bytes(&bytes, uri)?;
                 *guard = JsonCatalogCacheEntry::new(Arc::clone(&new_cat), pre_stamp, validator, cur_epoch);
                 self.publish_refreshed_catalog(name, expected_generation, &new_cat);

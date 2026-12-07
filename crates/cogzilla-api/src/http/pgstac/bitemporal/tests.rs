@@ -95,7 +95,7 @@ fn build_window_scenes_preserves_selections_caps_items_and_handles_strict_and_fo
     assert!(
         matches!(
             err_forbidden,
-            TilerError::Io(cogzilla_tiler::deps::io::IoError::Forbidden(_))
+            TilerError::Io(cogzilla_tiler::IoError::Forbidden(_))
         ),
         "expected IoError::Forbidden, got {err_forbidden:?}"
     );

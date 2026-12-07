@@ -6,12 +6,8 @@ pub(crate) mod op;
 pub(crate) mod stack;
 #[cfg(feature = "mosaic")]
 pub mod temporal;
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub mod tile;
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports, dead_code, unreachable_pub)]
-pub(crate) mod tile;
 
 #[cfg(feature = "mosaic")]
 pub use self::temporal::TemporalWindow;

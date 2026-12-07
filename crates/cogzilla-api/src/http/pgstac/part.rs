@@ -1,11 +1,11 @@
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+use cogzilla_tiler::{OutputFormat, ResampleMode};
+use cogzilla_tiler::Selection;
 use cogzilla_pgstac::PgStac;
 use crate::pgstac_http::query_params::{own_size_error, query_value};
 use crate::pgstac_http::search_meta::bbox_polygon;
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::SampleType;
 use cogzilla_tiler::pgstac_ops::{CrsMosaicParams, Look, MosaicColormap, PartSize, PlanesTile, Window, as_geotiff, burn_polygon_mask, compute_part_planes_dims, open_first_scene_cogs, polygons_of_collection, render_crs_bbox_mosaic};
 use cogzilla_tiler::TilerError;
 use crate::http::Resp;
@@ -93,7 +93,7 @@ pub(super) async fn part_image_of(
 
         let engine = ctx.engine;
         let made: (Bytes, &'static str) = async {
-            let formula = pq.color_formula.as_deref().map(cogzilla_tiler::deps::kernel::ColorFormula::parse).transpose().map_err(TilerError::BadRequest)?;
+            let formula = pq.color_formula.as_deref().map(cogzilla_tiler::ColorFormula::parse).transpose().map_err(TilerError::BadRequest)?;
             let (first, alpha) = open_first_scene_cogs(&engine.tiler, &scenes[0], pq.nodata).await?;
             if mercator && alpha && !planes_needed && mask.is_some() {
                 return Err(TilerError::BadRequest("dst_crs 'epsg:3857' is not supported for a posted shape over a raster with an alpha band, or of two bands or more than three asked for whole".into()));

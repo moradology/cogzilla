@@ -364,7 +364,7 @@ impl<'a> EnvReader<'a> {
     fn bool_enabled(&mut self, var: &'static str, default: bool, src: &mut ConfigSource) -> bool {
         self.parse(var, default, src, |s| {
             let lower = s.to_ascii_lowercase();
-            if let Some(b) = cogzilla_tiler::deps::io::env_parse::parse_bool_str(&lower) {
+            if let Some(b) = cogzilla_tiler::parse_bool_str(&lower) {
                 return Ok(b);
             }
             match lower.as_str() {
@@ -818,7 +818,7 @@ pub fn library_entries_with_sources_from_lookup(
     get: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<(&'static str, String, ConfigSource)> {
     let caps = cogzilla_tiler::ZarrCaps::from_lookup(get);
-    let range_gap_kb = cogzilla_tiler::deps::io::store::range_gap_threshold_bytes_from_lookup(get) / 1024;
+    let range_gap_kb = cogzilla_tiler::range_gap_threshold_bytes_from_lookup(get) / 1024;
     let entries = vec![
         (
             cogzilla_tiler::ZARR_MAX_CHUNKS_PER_REQUEST_ENV,
@@ -841,9 +841,9 @@ pub fn library_entries_with_sources_from_lookup(
             positive_usize_env_source(get, cogzilla_tiler::ZARR_MAX_TIMESERIES_CHUNKS_ENV),
         ),
         (
-            cogzilla_tiler::deps::io::store::RANGE_GAP_KB_ENV,
+            cogzilla_tiler::RANGE_GAP_KB_ENV,
             range_gap_kb.to_string(),
-            u64_env_source(get, cogzilla_tiler::deps::io::store::RANGE_GAP_KB_ENV),
+            u64_env_source(get, cogzilla_tiler::RANGE_GAP_KB_ENV),
         ),
     ];
     #[cfg(feature = "gpu")]

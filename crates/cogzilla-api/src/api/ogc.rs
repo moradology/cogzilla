@@ -122,7 +122,7 @@ pub fn strip_null_object_fields(mut v: serde_json::Value) -> serde_json::Value {
 }
 
 pub fn utc_now_rfc3339() -> String {
-    use cogzilla_tiler::deps::raster::datetime::{NS_PER_SEC, format_utc_ns_rfc3339};
+    use cogzilla_tiler::datetime::{NS_PER_SEC, format_utc_ns_rfc3339};
     #[cfg(not(target_arch = "wasm32"))]
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -153,7 +153,6 @@ fn weighted_gpu_stats_to_json(
 
 /// Try GPU-accelerated coverage- and area-weighted zonal stats over raw `f32` band planes.
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
 pub fn try_gpu_weighted_polygon_bands(
     gpu: &GpuBackend,
     bands: &[(&str, &[f32])],
@@ -210,7 +209,6 @@ pub fn try_gpu_weighted_polygon_bands(
 
 /// Parameters for [`try_gpu_weighted_polygon_exprs`].
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
 pub struct GpuWeightedExprParams<'a> {
     /// Per-pixel polygon coverage weights.
     pub cov: &'a [f64],
@@ -229,7 +227,6 @@ pub struct GpuWeightedExprParams<'a> {
 }
 
 /// Try GPU-accelerated coverage- and area-weighted zonal stats over `ExprProgram` expressions.
-#[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
 pub fn try_gpu_weighted_polygon_exprs(
     gpu: &GpuBackend,
     band_bufs: &[(u16, Vec<f32>)],

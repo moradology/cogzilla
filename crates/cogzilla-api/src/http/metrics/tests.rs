@@ -296,7 +296,7 @@ async fn http_telemetry_records_classes_outcomes_probes_bypass_and_compression_d
     // 4. Optional compression denial under tight working memory: uncompressed response served,
     //    only optional denial increments (mandatory working-memory denials stay 0).
     let tight_store = Arc::new(
-        cogzilla_tiler::deps::io::CogStore::new(1024 * 1024).with_working_mem(Arc::new(
+        cogzilla_tiler::CogStore::new(1024 * 1024).with_working_mem(Arc::new(
             cogzilla_rt::WorkingMemoryBudget::new(1024),
         )),
     );

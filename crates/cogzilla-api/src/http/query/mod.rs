@@ -2,8 +2,8 @@
 //! (`/cog`, `/stac`, `/mosaicjson`, `/searches`, and `/zarr`).
 
 #[cfg(test)]
-use cogzilla_tiler::deps::kernel::ColormapName;
-use cogzilla_tiler::deps::kernel::ResampleMode;
+use cogzilla_tiler::ColormapName;
+use cogzilla_tiler::ResampleMode;
 
 use super::parse_coord_crs_with_epsg;
 use crate::http::parsing::{parse_u8_like, percent_decode};

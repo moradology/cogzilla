@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
-use cogzilla_tiler::deps::proj::{CrsModel, TileCoord};
+use cogzilla_tiler::{OutputFormat, ResampleMode};
+use cogzilla_tiler::{CrsModel, TileCoord};
 #[cfg(test)]
-use cogzilla_tiler::deps::kernel::ColormapName;
+use cogzilla_tiler::ColormapName;
 #[cfg(test)]
-use cogzilla_tiler::deps::raster::ComplexMode;
+use cogzilla_tiler::ComplexMode;
 use cogzilla_tiler::zarr::{
     ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec, compile_zarr_pointwise_expressions,
     compute_contour_grid_dims, eval_scalar_plane_expr_f64, parse_lon_lat_pair,
@@ -199,7 +199,7 @@ pub(super) fn encode_zarr_plane(
 ) -> Bytes {
     cogzilla_tiler::zarr::encode_zarr_plane_typed(
         plane, dims.0, dims.1, dst_bounds, dst_epsg, &q.to_render_opts(), spec, fmt,
-        cogzilla_tiler::deps::raster::SampleType::Float32, false,
+        cogzilla_tiler::SampleType::Float32, false,
     )
 }
 

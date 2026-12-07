@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::proj::CrsModel;
+use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::zarr::{
     TimeseriesOutput, build_timeseries_plan, is_points_geojson, parse_lon_lat_pair,
     run_batch_points_timeseries, run_point_timeseries, run_zones_timeseries,

@@ -46,7 +46,6 @@ where
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-#[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
 pub(crate) mod headers {
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;

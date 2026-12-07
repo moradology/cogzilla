@@ -4,9 +4,9 @@
 use cogzilla_tiler::mosaic::catalog_ops::{ResolvedMosaic, flatten_grouped_hrefs};
 use crate::http::mosaic_render::filter_params_from_pq;
 use crate::http::mosaicjson::{MosaicEndpoint, mosaic_reader, query_scenes_wgs84, tiles};
-use cogzilla_tiler::deps::proj::TileCoord;
+use cogzilla_tiler::TileCoord;
 use bytes::Bytes;
-use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_tiler::lonlat_deg_to_mercator;
 use crate::engine::{RegisterCatalogError, TileEngine};
 use cogzilla_tiler::TilerError;
 use crate::http::Resp;
@@ -220,7 +220,7 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
     };
     if let Err(e) = validate_dynamic_mosaic_tile_urls(z, &pq.urls) { return to_http_response(engine, Err(e), if_none_match); }
     if let Err(e) = ensure_sources_fresh_for_cache(engine, &pq.urls, pq.dem_url.as_deref()).await
-        && !matches!(e.root(), cogzilla_tiler::deps::io::IoError::Fs(io) if io.kind() == std::io::ErrorKind::NotFound)
+        && !matches!(e.root(), cogzilla_tiler::IoError::Fs(io) if io.kind() == std::io::ErrorKind::NotFound)
     {
         return to_http_response(engine, Err(TilerError::Io(e)), if_none_match);
     }
@@ -282,7 +282,7 @@ where
 
 struct MosaicCompositeReq<'a> {
     out_bbox: [f64; 4],
-    dst_crs: &'a cogzilla_tiler::deps::proj::CrsModel,
+    dst_crs: &'a cogzilla_tiler::CrsModel,
     dst_epsg: u16,
     out_w: u32,
     out_h: u32,

@@ -1,6 +1,6 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::style::resolve`] and [`cogzilla_tiler::plan::dims`].
 
-use cogzilla_tiler::deps::kernel::ResampleMode;
+use cogzilla_tiler::ResampleMode;
 use cogzilla_tiler::RenderStyle;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
@@ -72,7 +72,7 @@ pub(super) fn to_style_inputs(pq: &ParsedQuery) -> core_style::StyleInputs<'_> {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct BboxDimsQuery<'a> {
-    pub(super) dst_crs: &'a cogzilla_tiler::deps::proj::CrsModel,
+    pub(super) dst_crs: &'a cogzilla_tiler::CrsModel,
     pub(super) wgs_bbox: [f64; 4],
     pub(super) dst_bbox: [f64; 4],
     pub(super) max_dim: u32,
@@ -83,7 +83,7 @@ pub(super) struct BboxDimsQuery<'a> {
 
 pub(super) fn resolve_bbox_query_dims_with_ortho(
     engine: &TileEngine,
-    cog: &cogzilla_tiler::deps::io::OpenedCog,
+    cog: &cogzilla_tiler::OpenedCog,
     query: &BboxDimsQuery<'_>,
 ) -> (u32, u32) {
     core_dims::resolve_bbox_query_dims_with_ortho(
@@ -102,7 +102,7 @@ pub(super) fn resolve_bbox_query_dims_with_ortho(
 #[cfg(test)]
 pub(super) fn algorithm_over_expression(
     pq: &ParsedQuery,
-    read: Option<cogzilla_tiler::deps::raster::SampleType>,
+    read: Option<cogzilla_tiler::SampleType>,
 ) -> Result<Option<ParsedQuery>, TilerError> {
     let Some(c) = core_style::compose_algorithm_over_expression(
         pq.algorithm.as_deref(),
@@ -131,7 +131,7 @@ pub(super) fn algorithm_over_expression(
 pub(super) fn build_render_style(
     pq: &ParsedQuery,
     default_bands: u16,
-    sample_type: cogzilla_tiler::deps::raster::SampleType,
+    sample_type: cogzilla_tiler::SampleType,
 ) -> Result<RenderStyle, TilerError> {
     let inputs = to_style_inputs(pq);
     core_style::build_render_style(&inputs, default_bands, sample_type)
@@ -141,7 +141,7 @@ pub(super) fn build_render_style(
 pub(super) fn resolve_resample(
     engine: Option<&TileEngine>,
     pq: &ParsedQuery,
-    source_cog: Option<&cogzilla_tiler::deps::io::OpenedCog>,
+    source_cog: Option<&cogzilla_tiler::OpenedCog>,
     target_epsg: u16,
 ) -> ResampleMode {
     core_dims::resolve_resample(

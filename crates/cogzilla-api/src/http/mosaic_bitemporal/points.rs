@@ -19,7 +19,7 @@ use super::super::analytics::{
     apply_batch_expression, build_points_response_json, build_profile_response_json,
     parse_points_body,
 };
-use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_tiler::lonlat_deg_to_mercator;
 use crate::http::geo::coord_to_lonlat;
 use crate::http::parsing::parse_point_coord;
 use crate::http::query::ParsedQuery;

@@ -1,10 +1,10 @@
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::point_expr::Program;
+use cogzilla_tiler::PointExprProgram as Program;
 use cogzilla_pgstac::SearchRecord;
 use crate::pgstac_http::item_meta::{ProjGrid, edge_points, item_proj_grid, item_render_json, item_renders, item_route_needs_assets, readable_assets, urlencode_doseq};
 use crate::pgstac_http::query_params::error_parameter;
-use cogzilla_tiler::deps::proj::{CrsModel, TileCoord, tile_bounds_3857};
-use cogzilla_tiler::deps::proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_tiler::{CrsModel, TileCoord, tile_bounds_3857};
+use cogzilla_tiler::lonlat_deg_to_mercator;
 use cogzilla_tiler::pgstac_ops::{MAX_BANDS_PER_ITEM, MAX_PART_SIDE, grid_extent_wgs84_mercator, point_expression, resolve_item_bbox_placed};
 use cogzilla_tiler::TilerError;
 use crate::http::Resp;

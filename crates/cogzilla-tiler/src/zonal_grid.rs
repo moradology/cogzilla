@@ -195,7 +195,6 @@ pub fn shape_cover_counts(
 const MAX_EDGE_CELLS: u64 = 16_000_000;
 const MAX_ROW_CHECKS: u64 = 1_000_000_000;
 
-#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 mod compat {
     use serde_json::Value;
 
@@ -271,12 +270,8 @@ mod compat {
     }
 }
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use compat::{Bins, StatsOptions, band_statistics};
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports, dead_code, unreachable_pub)]
-pub(crate) use compat::{Bins, StatsOptions, band_statistics};
 
 #[cfg(test)]
 mod tests;

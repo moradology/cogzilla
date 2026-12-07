@@ -521,7 +521,7 @@ fn append_http_budget_origin_zarr_metrics(
 ) {
     use crate::aimd::{HTTP_DURATION_US_BOUNDS, WorkloadClass};
     use crate::engine::{HttpOutcome, OptionalDenialReason};
-    use cogzilla_tiler::deps::io::{
+    use cogzilla_tiler::{
         UPSTREAM_PERMIT_WAIT_US_BOUNDS, UpstreamPermitTimeoutPhase, UpstreamPermitWaitOutcome,
     };
     use cogzilla_tiler::WorkingMemorySite;

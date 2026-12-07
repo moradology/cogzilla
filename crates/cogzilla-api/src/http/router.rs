@@ -144,7 +144,7 @@ fn compress_body_sync(raw: &[u8], enc: PreferredEncoding) -> Option<(Vec<u8>, &'
 }
 
 async fn compress_body(
-    store: &cogzilla_tiler::deps::io::CogStore,
+    store: &cogzilla_tiler::CogStore,
     raw: Bytes,
     enc: PreferredEncoding,
     permit: Option<crate::aimd::OwnedAimdPermit>,
@@ -356,7 +356,7 @@ where
         std::array::from_fn::<Option<HeaderValue>, 6, _>(|i| hdrs.get(&RETRY_HEADER_NAMES[i]).cloned())
     });
     let mut resp = match upstream_wait.clone() {
-        Some(t) => Box::pin(cogzilla_tiler::deps::io::scope_upstream_wait(
+        Some(t) => Box::pin(cogzilla_tiler::scope_upstream_wait(
             t,
             handle_request_inner(&engine, req, is_head),
         ))
@@ -376,7 +376,7 @@ where
             }
         }
         resp = match upstream_wait {
-            Some(t) => Box::pin(cogzilla_tiler::deps::io::scope_upstream_wait(
+            Some(t) => Box::pin(cogzilla_tiler::scope_upstream_wait(
                 t,
                 handle_request_inner(&engine, retry_req, is_head),
             ))

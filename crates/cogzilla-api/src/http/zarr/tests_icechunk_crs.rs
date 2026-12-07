@@ -258,8 +258,8 @@ async fn zarr_info_point_tiles_support_geos_rad_m_omerc_rotated_pole_and_krovak(
     let y_rad: Vec<f64> = (0..n).map(|i| 0.151_872 - (i as f64 + 0.5) * dx).collect();
     let d_geos: Vec<f32> = (0..(n * n)).map(|i| (i as f32) + 10.0).collect();
 
-    let (jx, jy) = cogzilla_tiler::deps::proj::CrsModel::from_epsg(26931).unwrap().from_lonlat_deg(-134.42, 58.30);
-    let (kx, ky) = cogzilla_tiler::deps::proj::CrsModel::from_epsg(5514).unwrap().from_lonlat_deg(14.42, 50.08);
+    let (jx, jy) = cogzilla_tiler::CrsModel::from_epsg(26931).unwrap().from_lonlat_deg(-134.42, 58.30);
+    let (kx, ky) = cogzilla_tiler::CrsModel::from_epsg(5514).unwrap().from_lonlat_deg(14.42, 50.08);
     let grid500 = |cx: f64, cy: f64| -> (Vec<f64>, Vec<f64>) {
         ((0..n).map(|i| cx - 16_000.0 + (i as f64 + 0.5) * 500.0).collect(),
          (0..n).map(|i| cy + 16_000.0 - (i as f64 + 0.5) * 500.0).collect())
@@ -303,7 +303,7 @@ async fn zarr_info_point_tiles_support_geos_rad_m_omerc_rotated_pole_and_krovak(
 
 #[tokio::test]
 async fn reopen_same_icechunk_snapshot_after_config_yaml_change_sees_updated_config_1703() {
-    use cogzilla_tiler::deps::io::test_http::{MockHttpServer, MockResponse};
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
     use cogzilla_zarr::ZarrStore as _;
     use cogzilla_zarr::icechunk::{IcechunkRef, encode_crockford};
     use cogzilla_tiler::zarr::{ZarrCaches, open_store_and_hierarchy_with_ref};
@@ -381,7 +381,7 @@ async fn reopen_same_icechunk_snapshot_after_config_yaml_change_sees_updated_con
     })
     .await;
 
-    let mut store = cogzilla_tiler::deps::io::CogStore::new(1024 * 1024);
+    let mut store = cogzilla_tiler::CogStore::new(1024 * 1024);
     store.remote_cache_ttl = std::time::Duration::ZERO;
     let caches = Arc::new(ZarrCaches::default());
     let repo_url = format!("{}/ice", srv.url());
@@ -439,7 +439,7 @@ async fn reopen_same_icechunk_snapshot_after_config_yaml_change_sees_updated_con
 /// same `snapshot_id` MUST deny access instead of serving a stale decoded-chunk cache hit.
 #[tokio::test]
 async fn icechunk_revoked_config_does_not_hit_stale_decoded_chunk_cache_1703() {
-    use cogzilla_tiler::deps::io::test_http::{MockHttpServer, MockResponse};
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
     use cogzilla_zarr::icechunk::{IcechunkRef, encode_crockford};
     use cogzilla_zarr::read_chunk_window;
     use cogzilla_tiler::zarr::{ZarrCaches, open_store_and_hierarchy_with_ref};
@@ -523,7 +523,7 @@ async fn icechunk_revoked_config_does_not_hit_stale_decoded_chunk_cache_1703() {
         );
     }
 
-    let mut store = cogzilla_tiler::deps::io::CogStore::new(1024 * 1024);
+    let mut store = cogzilla_tiler::CogStore::new(1024 * 1024);
     store.remote_cache_ttl = std::time::Duration::ZERO;
     let caches = Arc::new(ZarrCaches::default());
     let repo_url = format!("{}/ice", srv.url());

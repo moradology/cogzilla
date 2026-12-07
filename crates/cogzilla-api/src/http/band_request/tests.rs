@@ -1,7 +1,7 @@
 use super::*;
 use crate::http::query::parse_query;
-use cogzilla_tiler::deps::kernel::ColormapName;
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::ColormapName;
+use cogzilla_tiler::SampleType;
 
 #[test]
 fn to_style_inputs_maps_query_fields_and_explicit_resampling() {

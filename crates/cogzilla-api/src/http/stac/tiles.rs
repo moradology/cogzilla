@@ -7,11 +7,11 @@ use crate::http::stac::helpers::{
     render_stac_with_plan,
 };
 use crate::stac::StacRasterAsset;
-use cogzilla_tiler::deps::proj::TileCoord;
+use cogzilla_tiler::TileCoord;
 use crate::http::{contours, zarr};
 #[cfg(feature = "pgstac")]
 use crate::http::pgstac;
-use cogzilla_tiler::deps::kernel::OutputFormat;
+use cogzilla_tiler::OutputFormat;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::Resp;

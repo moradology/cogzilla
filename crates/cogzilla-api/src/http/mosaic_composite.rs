@@ -1,7 +1,7 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::composite_ops`].
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::OutputFormat;
+use cogzilla_tiler::OutputFormat;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
 use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options};
@@ -15,7 +15,7 @@ use cogzilla_tiler::mosaic::composite_ops::{self, MosaicBboxCompositeOpts, Mosai
 
 pub(super) struct MosaicCompositeTarget<'a> {
     pub(super) bbox: [f64; 4],
-    pub(super) dst_crs: &'a cogzilla_tiler::deps::proj::CrsModel,
+    pub(super) dst_crs: &'a cogzilla_tiler::CrsModel,
     pub(super) out_w: u32,
     pub(super) out_h: u32,
     pub(super) poly_mask: Option<&'a PolygonMask>,
@@ -29,7 +29,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     scenes: &[Vec<String>],
     target: &MosaicCompositeTarget<'_>,
     pq: &ParsedQuery,
-    output_dtype: Option<cogzilla_tiler::deps::raster::SampleType>,
+    output_dtype: Option<cogzilla_tiler::SampleType>,
 ) -> Result<(Bytes, Vec<String>, Vec<String>), TilerError> {
     let MosaicCompositeTarget { bbox, dst_crs, out_w, out_h, poly_mask, fmt, ct, epsg } = *target;
     let eff_pq = prepare_mosaic_pq(pq)?;
@@ -47,7 +47,7 @@ pub(super) async fn render_mosaic_scenes_bbox_composite(
     composite_ops::render_mosaic_scenes_bbox_composite(
         &engine.tiler, scenes, bbox, dst_crs, out_w, out_h, poly_mask, &opts, fmt, ct,
         |db, st| {
-            if pq.pixel_selection.by_last_band() || pq.pixel_selection == cogzilla_tiler::deps::kernel::pixel_selection::Selection::Count {
+            if pq.pixel_selection.by_last_band() || pq.pixel_selection == cogzilla_tiler::Selection::Count {
                 cogzilla_tiler::style::resolve::build_selection_read_style(&to_style_inputs(pq), db, st, pq.pixel_selection)
             } else {
                 build_style_for_output(pq, db, st, fmt, ct)
@@ -113,6 +113,6 @@ pub(super) async fn compute_mosaic_scenes_statistics_with_fold(
     composite_ops::compute_mosaic_scenes_statistics_with_fold(
         &engine.tiler, scenes, wgs_bbox, poly_mask, &opts, stats_opts,
         |db, st| build_style_for_output(pq, db, st, OutputFormat::RawF32, "application/octet-stream"),
-        |cog, eff_bbox, cap| resolve_bbox_query_dims_with_ortho(engine, cog, &BboxDimsQuery { dst_crs: &cogzilla_tiler::deps::proj::CrsModel::Geographic, wgs_bbox: eff_bbox, dst_bbox: eff_bbox, max_dim: cap, q_w: pq.width, q_h: pq.height, ortho: &cogzilla_tiler::ortho::OrthoOptions::default() }),
+        |cog, eff_bbox, cap| resolve_bbox_query_dims_with_ortho(engine, cog, &BboxDimsQuery { dst_crs: &cogzilla_tiler::CrsModel::Geographic, wgs_bbox: eff_bbox, dst_bbox: eff_bbox, max_dim: cap, q_w: pq.width, q_h: pq.height, ortho: &cogzilla_tiler::ortho::OrthoOptions::default() }),
     ).await
 }

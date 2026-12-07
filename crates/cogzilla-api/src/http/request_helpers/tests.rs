@@ -94,7 +94,7 @@ fn resolve_custom_lut_opt_handles_none_valid_and_invalid_json() {
     let pq_none = crate::http::query::parse_query(None);
     let style = RenderStyle::SingleBand {
         band_1based: 1,
-        colormap: cogzilla_tiler::deps::kernel::ColormapName::Grayscale,
+        colormap: cogzilla_tiler::ColormapName::Grayscale,
         rescale: (0.0, 255.0),
     };
     assert!(resolve_custom_lut_opt(&pq_none, None, &style).unwrap().is_none());

@@ -77,7 +77,7 @@ async fn stac_url_tile_revalidates_edited_item_and_busts_tile_cache() {
     std::fs::write(&item_path, make_item("item-old", &old_tif).to_string()).unwrap();
 
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(
-        Arc::new(cogzilla_tiler::deps::io::CogStore::new(16 * 1024 * 1024)),
+        Arc::new(cogzilla_tiler::CogStore::new(16 * 1024 * 1024)),
         4 * 1024 * 1024,
     ));
     let stac_uri = format!(

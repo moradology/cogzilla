@@ -198,7 +198,7 @@ async fn startup_mosaic_is_protected_unless_explicitly_opted_in() {
 #[tokio::test]
 async fn registering_new_mosaic_preserves_tile_cache_while_replace_clears_it() {
     let engine = Arc::new(TileEngine::with_store_and_tile_cache(
-        Arc::new(cogzilla_tiler::deps::io::CogStore::new(1024 * 1024)),
+        Arc::new(cogzilla_tiler::CogStore::new(1024 * 1024)),
         1024 * 1024,
     ));
     engine.tile_cache.insert(
@@ -822,7 +822,7 @@ async fn route_error_404_405_and_dynamic_tiles_validation_paths() {
 #[tokio::test]
 async fn geoparquet_polar_mosaic_geographic_endpoints_and_polar_tms_1884() {
     use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
-    use cogzilla_tiler::deps::raster::SampleType;
+    use cogzilla_tiler::SampleType;
     use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
 
     let nanos = std::time::SystemTime::now()
@@ -1064,7 +1064,7 @@ async fn geoparquet_polar_mosaic_geographic_endpoints_and_polar_tms_1884() {
 async fn geoparquet_first_valid_preserves_rear_scene_when_return_mask_false_1883() {
     use cogzilla_catalog::geoparquet::test_fixtures::build_custom_stac_geoparquet;
     use cogzilla_codec::decode_png_rgba;
-    use cogzilla_tiler::deps::raster::SampleType;
+    use cogzilla_tiler::SampleType;
     use cogzilla_tiff::geotiff::{
         GeoTiffGridSpec, write_geotiff_typed_f64_with_nodata_and_options,
     };

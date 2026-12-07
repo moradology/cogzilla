@@ -1,6 +1,6 @@
 //! OGC WMS 1.1.1 / 1.3.0 capabilities XML builders, version negotiation and format parser.
 
-use cogzilla_tiler::deps::kernel::OutputFormat;
+use cogzilla_tiler::OutputFormat;
 
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::output::select::parse_ext_format;

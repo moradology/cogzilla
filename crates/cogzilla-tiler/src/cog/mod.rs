@@ -12,17 +12,11 @@ use cogzilla_proj::{CoordPlan, TileCoord};
 
 pub(crate) use render::TileSourceKind;
 pub(crate) use crate::context::TilerContext;
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use crate::engine_stats::EngineStats;
-#[cfg(not(feature = "server-compat"))]
-pub(crate) use crate::engine_stats::EngineStats;
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use compat::block_in_place_if_multithread;
-#[cfg(not(feature = "server-compat"))]
-pub(crate) use compat::block_in_place_if_multithread;
 
 /// Parameters for rendering a single Web Mercator XYZ tile from an opened COG.
 #[derive(Debug, Clone)]
@@ -122,7 +116,6 @@ pub fn format_float_tile(raw_f32: Bytes, bands: usize, tile_size: u32, fmt: Outp
     }
 }
 
-#[cfg_attr(not(feature = "server-compat"), allow(unreachable_pub))]
 mod compat {
     /// Run a synchronous CPU-heavy closure via `tokio::task::block_in_place` when `should_offload` is
     /// true and we are on a multi-threaded Tokio worker thread. Falls back to inline execution inside

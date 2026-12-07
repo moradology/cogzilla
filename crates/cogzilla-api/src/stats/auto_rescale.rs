@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use cogzilla_tiler::deps::io::OpenedCog;
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::OpenedCog;
+use cogzilla_tiler::SampleType;
 use cogzilla_tiler::{SelectedVariable, ZarrError, ZarrHierarchy};
 
 pub use cogzilla_tiler::auto_rescale::{

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::proj::CrsModel;
+use cogzilla_tiler::CrsModel;
 use cogzilla_tiler::DatasetReader;
 use cogzilla_tiler::zarr::{
     ZarrBandSelection, compile_zarr_pointwise_expressions, resolve_zarr_feature_bounds,

@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use cogzilla_tiler::deps::kernel::{CustomColormap, OutputFormat};
+use cogzilla_tiler::{CustomColormap, OutputFormat};
 use cogzilla_tiler::geotiff::GeoTiffWriteOptions;
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
@@ -26,7 +26,7 @@ pub(super) fn array_asked(pq: &ParsedQuery, last: Option<&&str>) -> Option<Array
     tiler_ar::build_array_asked(pq, last, pq.assets.clone(), pq.expr_raw.clone(), pq.return_mask, pq.asset_math_stages.clone(), pq.nodata, pq.format_param.as_deref())
 }
 
-pub(super) fn shown_array(pq: &ParsedQuery, first: Option<&cogzilla_tiler::deps::io::OpenedCog>, data: &[u8]) -> Option<Bytes> {
+pub(super) fn shown_array(pq: &ParsedQuery, first: Option<&cogzilla_tiler::OpenedCog>, data: &[u8]) -> Option<Bytes> {
     let spec = tiler_ar::ShownPaintSpec {
         return_mask: pq.return_mask, colormap: pq.colormap, has_expr: pq.expr_raw.is_some() || !pq.asset_exprs.is_empty(),
         has_rescale: !pq.rescale.is_empty(), rescale_ranges: pq.numeric_rescales().unwrap_or_default(), color_formula: pq.color_formula.as_deref(),
@@ -37,7 +37,7 @@ pub(super) fn shown_array(pq: &ParsedQuery, first: Option<&cogzilla_tiler::deps:
     })
 }
 
-async fn resolve_shown(engine: &TileEngine, asked: ArrayAsked, cogs: &[Arc<cogzilla_tiler::deps::io::OpenedCog>], slot_bands: Option<&[u16]>) -> ArrayAsked {
+async fn resolve_shown(engine: &TileEngine, asked: ArrayAsked, cogs: &[Arc<cogzilla_tiler::OpenedCog>], slot_bands: Option<&[u16]>) -> ArrayAsked {
     let ArrayAsked::Shown(mut pq) = asked else { return asked; };
     if pq.has_percentile_rescale() && !cogs.is_empty() {
         let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
@@ -80,7 +80,7 @@ pub(super) async fn mosaic_array_in_its_type(
     engine: &TileEngine,
     asked: Option<ArrayAsked>,
     urls: &[String],
-    sel: cogzilla_tiler::deps::kernel::pixel_selection::Selection,
+    sel: cogzilla_tiler::Selection,
     data: Bytes,
     headers: Option<&cogzilla_tiler::mosaic::render_ops::MosaicHeaders>,
 ) -> Bytes {

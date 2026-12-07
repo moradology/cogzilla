@@ -35,7 +35,7 @@ use self::pansharpen::{PansharpenStripParams, render_pansharpen_strips};
 
 /// Choose which asset index supplies the target native grid (the panchromatic band for
 /// pansharpening, otherwise asset `0`).
-#[cfg_attr(not(all(feature = "stac", feature = "server-compat")), allow(unreachable_pub))]
+#[cfg_attr(not(feature = "stac"), allow(unreachable_pub))]
 pub fn target_grid_asset_index(asset_count: usize, style: &RenderStyle) -> usize {
     if let RenderStyle::Pansharpen {
         bands_1based,
@@ -757,8 +757,8 @@ pub(crate) async fn try_render_exact_f64_multi_cog_bbox<S: CogBlockStore>(
 }
 
 /// Render a multi-COG bbox request when input COGs do not share the same native grid.
-#[cfg_attr(not(all(feature = "stac", feature = "server-compat")), allow(unreachable_pub))]
 #[cfg_attr(not(any(feature = "stac", feature = "mosaic")), allow(dead_code))]
+#[cfg_attr(not(feature = "stac"), allow(unreachable_pub))]
 pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
     ctx: &TilerContext<S>,
     cogs: &[Arc<OpenedCog>],

@@ -2,7 +2,7 @@
 //! [`QueryDialect`](super::QueryDialect) parses, the defaults the parser starts from, and the
 //! OpenAPI parameters each route surface advertises.
 
-use cogzilla_tiler::deps::kernel::ResampleMode;
+use cogzilla_tiler::ResampleMode;
 use cogzilla_tiler::point_batch::PointResample;
 use serde_json::{Value, json};
 

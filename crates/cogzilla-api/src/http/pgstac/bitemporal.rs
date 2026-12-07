@@ -4,15 +4,15 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_tiler::DatetimeRange;
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
-use cogzilla_tiler::deps::kernel::OutputFormat;
+use cogzilla_tiler::Selection;
+use cogzilla_tiler::OutputFormat;
 use crate::pgstac_http::mosaic_meta::{
     build_statistics_feature, collect_window_hrefs,
     extract_window_scenes, query_temporal_window_items, register_temporal_windows,
 };
 use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, SampleGrid, SearchLimits, SearchRecord};
-use cogzilla_tiler::deps::proj::{CrsModel, TileCoord, tile_bounds_3857};
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::{CrsModel, TileCoord, tile_bounds_3857};
+use cogzilla_tiler::SampleType;
 use cogzilla_tiler::pgstac_ops::{
     TemporalRasterParams, TemporalWindowScenes, composite_windows_point, composite_windows_raster,
     compute_temporal_feature_stats, pad_degenerate_wgs84_bbox,
@@ -134,7 +134,7 @@ fn build_window_scenes(
     let raw = extract_window_scenes(per_win_items, asset_names, per_win_cap, strict)
         .map_err(|e| match e {
             crate::pgstac_http::query_params::ParamError::Forbidden(msg) => {
-                TilerError::Io(cogzilla_tiler::deps::io::IoError::Forbidden(msg))
+                TilerError::Io(cogzilla_tiler::IoError::Forbidden(msg))
             }
             other => TilerError::BadRequest(other.to_string()),
         })?;

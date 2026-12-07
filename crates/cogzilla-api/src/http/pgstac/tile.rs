@@ -1,9 +1,9 @@
 
-use cogzilla_tiler::deps::kernel::{OutputFormat, ResampleMode};
-use cogzilla_tiler::deps::kernel::pixel_selection::Selection;
+use cogzilla_tiler::{OutputFormat, ResampleMode};
+use cogzilla_tiler::Selection;
 use cogzilla_pgstac::PgStac;
-use cogzilla_tiler::deps::proj::{TileCoord, tile_bounds_3857};
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::{TileCoord, tile_bounds_3857};
+use cogzilla_tiler::SampleType;
 use cogzilla_tiler::pgstac_ops::{CrsMosaicParams, MosaicColormap, PartSize, WebMercatorTileParams, render_crs_bbox_mosaic, render_web_mercator_mosaic_tile};
 use crate::engine::TileEngine;
 use cogzilla_tiler::TilerError;
@@ -89,7 +89,7 @@ pub(super) async fn render_non_mercator_tms_tile(
         let _index = normalized_index_as_band_math(&mut pq, ext_opt);
         let query = check_mosaic_query(&pq, pairs)?;
         let custom_lut = pq.custom_colormap_json.as_deref()
-            .map(|j| cogzilla_tiler::deps::kernel::CustomColormap::parse_opt(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
+            .map(|j| cogzilla_tiler::CustomColormap::parse_opt(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
             .transpose().map_err(|e| detail(StatusCode::BAD_REQUEST, e))?
             .flatten();
         let has_expr = pq.expr_raw.is_some();

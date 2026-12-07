@@ -138,10 +138,10 @@ fn is_startup_geoparquet_source(path: &str) -> bool {
     if cogzilla_tiler::is_geoparquet_catalog_uri(path) {
         return true;
     }
-    if cogzilla_tiler::deps::io::is_remote_uri(path) {
+    if cogzilla_tiler::is_remote_uri(path) {
         return false;
     }
-    let local = match cogzilla_tiler::deps::io::strip_file_uri_prefix(path) {
+    let local = match cogzilla_tiler::strip_file_uri_prefix(path) {
         Ok(Some(p)) => p,
         Ok(None) => path,
         Err(_) => return false,

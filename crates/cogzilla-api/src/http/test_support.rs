@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::SampleType;
 use cogzilla_tiff::geotiff::{GeoTiffGridSpec, write_geotiff_typed_f64};
 use hyper::{HeaderMap, Method, Request, StatusCode};
 

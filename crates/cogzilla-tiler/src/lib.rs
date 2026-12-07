@@ -52,7 +52,7 @@
 //! - `native-io` — Tokio/DashMap async I/O and concurrent caches (disable for `wasm32`)
 //! - `full-codecs` — all pure-Rust codecs across `cogzilla-codec`, `cogzilla-tiff`, `cogzilla-kernel`, `cogzilla-zarr`, and `cogzilla-parquet`
 //! - `c-codecs` / `mozjpeg` — C-accelerated codecs and MozJPEG SIMD encoder (requires a C compiler, plus `nasm` on x86/x86_64)
-//! - Format features: `zarr`, `pmtiles`, `stac`, `mosaic`, `parquet`, `server-compat`
+//! - Format features: `zarr`, `pmtiles`, `stac`, `mosaic`, `parquet`
 //! - `gpu` *(opt-in)* — optional wgpu/Metal/Vulkan compute acceleration via [`GpuBackend`]
 //!
 //! ## Default vs. Slim Downstream Configurations
@@ -124,21 +124,6 @@
 #![warn(unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
-macro_rules! server_compat_mod {
-    ($( $(#[$meta:meta])* $name:ident ),* $(,)?) => {
-        $(
-            $(#[$meta])*
-            #[cfg(feature = "server-compat")]
-            #[doc(hidden)]
-            pub mod $name;
-            $(#[$meta])*
-            #[cfg(not(feature = "server-compat"))]
-            #[allow(unused_imports, dead_code, unreachable_pub)]
-            pub(crate) mod $name;
-        )*
-    };
-}
-
 // Purely internal modules (never exposed outside `cogzilla-tiler`).
 pub(crate) mod block_store;
 pub(crate) mod buffer;
@@ -147,15 +132,12 @@ pub(crate) mod context;
 pub(crate) mod engine_stats;
 pub(crate) mod error;
 pub(crate) mod exact_f64;
-#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 #[path = "gpu_backend/types.rs"]
 pub(crate) mod gpu_types;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 #[path = "gpu_backend/mod.rs"]
 pub(crate) mod gpu_impl;
 #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
-#[cfg_attr(not(feature = "server-compat"), allow(unused_imports, dead_code, unreachable_pub))]
 #[path = "gpu_stub.rs"]
 pub(crate) mod gpu_impl;
 pub(crate) mod gpu_zonal;
@@ -199,16 +181,13 @@ pub mod zarr;
 pub mod zonal_ext;
 pub mod zonal_grid;
 
-// Server-compatibility bridge modules: hidden from public docs and only `pub` when
-// `feature = "server-compat"` is enabled (used exclusively by `cogzilla-server`).
-server_compat_mod!(
-    #[cfg(feature = "mosaic")]
-    pgstac_ops,
-);
+// Server-bridge module: hidden from public docs.
+#[cfg(feature = "mosaic")]
+#[doc(hidden)]
+pub mod pgstac_ops;
 
 /// Unified GPU backend module re-exporting `GpuBackend` (hardware or CPU stub) plus
 /// GPU-accelerated weighted polygon zonal stats helpers for `#855` & `#856`.
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub mod gpu {
     pub use crate::gpu_impl::*;
@@ -221,25 +200,6 @@ pub mod gpu {
         CoalescerRejectionReason, CoalescerTelemetrySnapshot, GPU_POLICY_ENV, PolicyOverride,
         ReadbackFailureReason, StagingEvent,
     };
-}
-
-#[cfg(not(feature = "server-compat"))]
-pub(crate) mod gpu {
-    pub(crate) use crate::gpu_impl::*;
-    pub(crate) use crate::gpu_zonal::{
-        GpuWeightedExprParams, try_gpu_weighted_polygon_bands, try_gpu_weighted_polygon_exprs,
-    };
-}
-
-/// Internal lower-crate re-exports for `cogzilla-api` so HTTP/frontend crates depend only on
-/// `cogzilla-tiler` rather than reaching around the tiler facade (issue `#1013`).
-#[cfg(feature = "server-compat")]
-#[doc(hidden)]
-pub mod deps {
-    pub use cogzilla_io as io;
-    pub use cogzilla_kernel as kernel;
-    pub use cogzilla_proj as proj;
-    pub use cogzilla_raster as raster;
 }
 
 pub use bytes::Bytes;
@@ -262,26 +222,44 @@ pub use cogzilla_catalog::{
 pub use cogzilla_io::{CogStore, DiskBlockCache};
 #[cfg(target_arch = "wasm32")]
 pub use cogzilla_io::{FetchByteStore, WebResponseStreamReader};
+pub use cogzilla_io::env_parse::{env_truthy, parse_bool_str};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use cogzilla_io::store::{RANGE_GAP_KB_ENV, range_gap_threshold_bytes_from_lookup};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use cogzilla_io::{
+    CogSourceVersion, EvictTarget, InvalidationDelta, SampledCandidates, SyncMap,
+    UPSTREAM_PERMIT_WAIT_US_BOUNDS, UpstreamPermitTimeoutPhase, UpstreamPermitWaitOutcome,
+    UpstreamWaitObserver, UpstreamWaitTracker, UriFreshness, check_uri_allowed,
+    current_upstream_wait_tracker, find_forbidden_source, is_remote_uri,
+    maybe_scope_upstream_wait, scope_upstream_wait, strip_file_uri_prefix, track_upstream_wait,
+};
 pub use cogzilla_io::{PinnedTailReader, ReadBudget};
 #[cfg(target_arch = "wasm32")]
 pub use cogzilla_io::byte_store::{BrowserResponseHeaders, ignored_range_200_cap};
 pub use cogzilla_io::{
-    ByteStore, CoarseBlockSample, CoalescedSpan, ConditionalBytes, IoError, MaybeSend,
+    ByteBudget, ByteStore, CoarseBlockSample, CoalescedSpan, ConditionalBytes, IoError, MaybeSend,
     MemoryByteStore, OpenedCog,
     PinPolicy, RangeResponse, RawBlockCache, ReadDecision, ReadShape, ReadSpec, RemoteValidator,
     SingleflightBlockCache, TileByteReq, check_bytes_capped, classify_read, coalesce_ranges,
     INITIAL_HEADER_FETCH_BYTES, open_cog_from_header, open_cog_with_store,
-    parse_content_range_total_str, redact_http_url, slice_bytes_range, slice_bytes_suffix,
+    parse_content_range_total_str, redact_http_url, redact_urls_in_text, slice_bytes_range, slice_bytes_suffix,
     validate_content_range_headers,
 };
 pub use cogzilla_codec::{CodecError, compress_brotli, compress_gzip, decompress_gzip_limited};
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
-pub use cogzilla_kernel::pixel_selection::{PixelSelectionError, Selection};
+pub use cogzilla_kernel::pixel_selection::{PixelSelectionError, Selected, Selection};
+pub use cogzilla_kernel::point_expr::Program as PointExprProgram;
+pub use cogzilla_kernel::{
+    empty_terrain_tile_bytes, empty_tile_bytes, encode_npy_typed_f64,
+    wrap_raw_f32_as_npy_with_mask,
+};
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, LuptonParams,
     OutputFormat, PansharpenParams, ResampleMode, SpectralExpr,
 };
+pub use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+pub use cogzilla_proj::{mercator_to_lonlat_deg, normalize_geographic_lon, tile_bounds_3857};
 pub use cogzilla_proj::{Crs, CrsModel, LonSpan, ProjError, TileCoord, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodeMask, DecodedTile, OpennessKind,
@@ -336,7 +314,6 @@ pub use crate::work::cancellation;
 pub use crate::context::{
     TilerCacheStats, TilerContext, WORKING_MEM_RESERVE_THRESHOLD, attach_lease_to_bytes,
 };
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use crate::work::run_batch_with_busy_fallback;
 pub use crate::dispatch::{ExecutionReceipt, GpuDecision, PathChoice};

@@ -1,9 +1,9 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::render_ops`].
 
-use cogzilla_tiler::deps::io::OpenedCog;
-use cogzilla_tiler::deps::kernel::ColorFormula;
-use cogzilla_tiler::deps::kernel::{OutputFormat, pixel_selection::Selection};
-use cogzilla_tiler::deps::raster::SampleType;
+use cogzilla_tiler::OpenedCog;
+use cogzilla_tiler::ColorFormula;
+use cogzilla_tiler::{OutputFormat, Selection};
+use cogzilla_tiler::SampleType;
 use cogzilla_tiler::output::select::u16_png_render_format;
 use cogzilla_tiler::plan::tile::ResolvedTileRequest;
 use crate::engine::TileEngine;
@@ -62,7 +62,7 @@ pub(super) fn filter_params_from_pq(pq: &ParsedQuery) -> cogzilla_tiler::mosaic:
         filter_lang: pq.filter_lang.clone(),
         scan_limit: pq.scan_limit,
         sort_by_datetime: pq.sort_by_datetime,
-        allow_coverage_pruning: pq.pixel_selection == cogzilla_tiler::deps::kernel::pixel_selection::Selection::First,
+        allow_coverage_pruning: pq.pixel_selection == cogzilla_tiler::Selection::First,
     }
 }
 
@@ -109,7 +109,7 @@ pub(super) fn prepare_mosaic_pq(pq: &ParsedQuery) -> Result<Cow<'_, ParsedQuery>
     Ok(Cow::Borrowed(pq))
 }
 
-pub(super) async fn open_first_mosaic_scene_cogs(engine: &TileEngine, scenes: &[Vec<String>]) -> Result<Vec<Arc<cogzilla_tiler::deps::io::OpenedCog>>, TilerError> {
+pub(super) async fn open_first_mosaic_scene_cogs(engine: &TileEngine, scenes: &[Vec<String>]) -> Result<Vec<Arc<cogzilla_tiler::OpenedCog>>, TilerError> {
     render_ops::open_first_mosaic_scene_cogs(&engine.store, scenes).await
 }
 

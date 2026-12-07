@@ -41,7 +41,7 @@ async fn extensionless_mosaic_tile_selects_format_from_coverage() {
 async fn neighboring_first_tiles_use_declared_or_inferred_dtype_without_opening_the_tail() {
     use bytes::Bytes;
     use cogzilla_pgstac::{MosaicItem, PgStacConfig, SearchRecord};
-    use cogzilla_tiler::deps::io::test_http::{MockHttpServer, MockResponse};
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
     use cogzilla_tiff::fixture::GeoTiffBuilder;
     use http_body_util::{BodyExt, Full};
     use hyper::{Method, Request};
@@ -186,7 +186,7 @@ async fn neighboring_first_tiles_use_declared_or_inferred_dtype_without_opening_
 #[tokio::test]
 async fn first_tile_revalidates_only_the_versions_used_to_render_it() {
     use cogzilla_pgstac::{MosaicItem, PgStacConfig, SearchRecord};
-    use cogzilla_tiler::deps::io::{CogStore, test_http::{MockHttpServer, MockResponse}};
+    use cogzilla_io::{CogStore, test_http::{MockHttpServer, MockResponse}};
     use cogzilla_tiff::fixture::GeoTiffBuilder;
     use http_body_util::BodyExt;
     use hyper::header::ETAG;

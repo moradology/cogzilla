@@ -16,12 +16,8 @@ use crate::plan::RenderStyle;
 /// Canonical HTTP `Content-Type` for a GeoTIFF output.
 pub const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
 
-#[cfg(feature = "server-compat")]
 #[doc(hidden)]
 pub use compat::{EncodePictureOptions, as_geotiff, encode_auto_image, encode_picture};
-#[cfg(not(feature = "server-compat"))]
-#[allow(unused_imports)]
-pub(crate) use compat::{EncodePictureOptions, as_geotiff, encode_auto_image, encode_picture};
 
 /// Pack a slice of `f64` values as little-endian bytes.
 #[inline]
@@ -442,7 +438,6 @@ pub fn npy_as_geotiff(
     cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_options(npy, bounds, epsg, mask, options)
 }
 
-#[cfg_attr(not(feature = "server-compat"), allow(dead_code, unreachable_pub))]
 mod compat {
     use bytes::Bytes;
     use cogzilla_kernel::jpeg_fast::encode_jpeg_gray;

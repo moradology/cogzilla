@@ -8,12 +8,9 @@ pub mod dataset;
 pub mod native;
 #[cfg(feature = "zones")]
 pub mod stream;
-#[cfg(all(feature = "zones", feature = "server-compat"))]
+#[cfg(feature = "zones")]
 #[doc(hidden)]
 pub mod zones;
-#[cfg(all(feature = "zones", not(feature = "server-compat")))]
-#[allow(unused_imports, dead_code, unreachable_pub)]
-pub(crate) mod zones;
 
 #[cfg(feature = "mosaic")]
 pub use native::{MosaicFoldStatsParams, compute_native_exact_mosaic_fold_stats};
