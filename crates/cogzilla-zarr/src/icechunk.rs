@@ -16,6 +16,7 @@
 //!   `virtual_chunk_containers`, `COGZILLA_ALLOWED_URL_PREFIXES`, and remote-to-local SSRF blocks.
 
 use cogzilla_raster::hash::fnv1a64;
+#[cfg(target_arch = "wasm32")]
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
@@ -23,9 +24,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 #[cfg(target_arch = "wasm32")]
-type IcechunkStrMap<V> = FxHashMap<String, V>;
+type IcechunkMap<K, V> = FxHashMap<K, V>;
 #[cfg(not(target_arch = "wasm32"))]
-type IcechunkStrMap<V> = HashMap<String, V>;
+type IcechunkMap<K, V> = HashMap<K, V>;
 
 use serde_json::{Map, Value};
 
@@ -296,12 +297,12 @@ enum DecodedChunkRef {
 struct ParsedSnapshot {
     snapshot_id: String,
     nodes: BTreeMap<String, ZarrNode>,
-    array_docs: IcechunkStrMap<Value>,
-    array_node_ids: IcechunkStrMap<[u8; 8]>,
-    array_manifests: IcechunkStrMap<Vec<ManifestRefEntry>>,
+    array_docs: IcechunkMap<String, Value>,
+    array_node_ids: IcechunkMap<String, [u8; 8]>,
+    array_manifests: IcechunkMap<String, Vec<ManifestRefEntry>>,
 }
 
-type NodeChunkMap = FxHashMap<[u8; 8], FxHashMap<Vec<u32>, DecodedChunkRef>>;
+type NodeChunkMap = IcechunkMap<[u8; 8], IcechunkMap<Vec<u32>, DecodedChunkRef>>;
 
 fn normalize_icechunk_node_path(raw: &str) -> String {
     raw.trim_matches('/').to_string()
@@ -382,9 +383,9 @@ fn parse_snapshot_bytes(raw: &[u8]) -> Result<ParsedSnapshot, ZarrError> {
     let snapshot_id = encode_crockford(&id_bytes);
 
     let mut nodes = BTreeMap::new();
-    let mut array_docs = IcechunkStrMap::default();
-    let mut array_node_ids = IcechunkStrMap::default();
-    let mut array_manifests = IcechunkStrMap::default();
+    let mut array_docs = IcechunkMap::default();
+    let mut array_node_ids = IcechunkMap::default();
+    let mut array_manifests = IcechunkMap::default();
 
     for node_tab in root.get_table_vec(2)? {
         let node_id = node_tab
@@ -473,13 +474,13 @@ fn parse_snapshot_bytes(raw: &[u8]) -> Result<ParsedSnapshot, ZarrError> {
 fn parse_manifest_bytes(raw: &[u8]) -> Result<NodeChunkMap, ZarrError> {
     let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_MANIFEST)?;
     let root = FbTable::root(&decoded)?;
-    let mut out: NodeChunkMap = FxHashMap::default();
+    let mut out: NodeChunkMap = IcechunkMap::default();
 
     for arr_tab in root.get_table_vec(1)? {
         let node_id = arr_tab
             .get_bytes_inline::<8>(0)?
             .ok_or_else(|| fb_err("ArrayManifest missing node_id"))?;
-        let mut chunks = FxHashMap::default();
+        let mut chunks = IcechunkMap::default();
         for cref in arr_tab.get_table_vec(1)? {
             let coords = cref.get_u32_vec(0)?;
             let payload = if let Some(inline) = cref.get_bytes_vec(1)? {

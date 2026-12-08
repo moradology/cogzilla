@@ -1041,7 +1041,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         bands_1based: &[u16],
         resample: ResampleMode,
         unscale: bool,
-    ) -> Result<Option<cogzilla_codec::AlignedF32Slab>, TilerError> {
+    ) -> Result<
+        Option<(cogzilla_codec::AlignedF32Slab, cogzilla_rt::WorkingMemoryLease)>,
+        TilerError,
+    > {
         #[cfg(not(target_arch = "wasm32"))]
         match tile_size {
             256 => self.read_xyz_bands_to_slab_sized::<256>(cog, tile, bands_1based, resample, unscale).await,
@@ -1062,7 +1065,10 @@ impl<S: CogBlockStore> TilerContext<S> {
         bands_1based: &[u16],
         resample: ResampleMode,
         unscale: bool,
-    ) -> Result<Option<cogzilla_codec::AlignedF32Slab>, TilerError> {
+    ) -> Result<
+        Option<(cogzilla_codec::AlignedF32Slab, cogzilla_rt::WorkingMemoryLease)>,
+        TilerError,
+    > {
         if bands_1based.is_empty()
             || crate::ortho::resolve_cog_rpc(cog, &crate::ortho::OrthoOptions::default())?.is_some()
         {
@@ -1075,7 +1081,6 @@ impl<S: CogBlockStore> TilerContext<S> {
         if ifd.sample_type.is_complex() {
             return Ok(None);
         }
-        self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         for &b1 in bands_1based {
             if b1 == 0 || b1 > ifd.samples_per_pixel {
                 return Err(TilerError::band_out_of_range(
@@ -1085,7 +1090,30 @@ impl<S: CogBlockStore> TilerContext<S> {
             }
         }
         let npix = N * N;
-        let total = bands_1based.len() * npix;
+        let (total, est_working_bytes) = (|| {
+            let total = bands_1based.len().checked_mul(npix)?;
+            let slab_bytes_usize = total.checked_mul(std::mem::size_of::<f32>())?;
+            let slab_bytes = u64::try_from(slab_bytes_usize).ok()?;
+            // Match `estimate_bbox_working_bytes_with_mask_width` (`2×` plane bytes + 1-byte mask)
+            // so repeated-band XYZ reads enforce the exact same working-memory budget as `bbox`.
+            let est = slab_bytes.checked_mul(2)?.checked_add(npix as u64)?;
+            Some((total, est))
+        })()
+        .ok_or_else(|| {
+            TilerError::Work(self.working_mem.reject_too_large_at(
+                cogzilla_rt::WorkingMemorySite::BboxRender,
+                u64::MAX,
+            ))
+        })?;
+        let lease = if est_working_bytes > crate::context::WORKING_MEM_RESERVE_THRESHOLD {
+            self.working_mem.try_acquire_at(
+                cogzilla_rt::WorkingMemorySite::BboxRender,
+                crate::bbox::core::uncovered_scene_bytes(est_working_bytes),
+            )?
+        } else {
+            cogzilla_rt::WorkingMemoryLease::inert()
+        };
+        self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         let Some(plan) = CoordPlan::<N>::build(
             &crs,
             &ifd.crs_to_pixel,
@@ -1097,7 +1125,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
             let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(total);
             slab.as_mut_slice().fill(f32::NAN);
-            return Ok(Some(slab));
+            return Ok(Some((slab, lease)));
         };
         let tile_range = tile_fetch_range_for_plan(&plan, resample, 0, ifd);
         let fetched = self
@@ -1129,7 +1157,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 slab
             })
             .await;
-        Ok(Some(slab))
+        Ok(Some((slab, lease)))
     }
 }
 

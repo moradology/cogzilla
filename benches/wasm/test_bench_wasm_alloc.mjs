@@ -38,3 +38,38 @@ test('instrumentWasmMemoryGrow counts exact memory.grow opcodes and preserves re
   assert.equal(__cogzilla_mem_grow_count.value, 2);
   assert.equal(memory.buffer.byteLength, 5 * 65536);
 });
+
+test('instrumentWasmMemoryGrow ignores literal 0x40 immediates and throws on unknown opcodes', () => {
+  const sec = (id, bytes) => [id, bytes.length, ...bytes];
+  // `block (empty=0x40); i32.const 64 (0x41 0xc0 0x00 / 0x40); drop; end; end` -> 0 grow sites.
+  const safeBody = [0x00, 0x02, 0x40, 0x41, 0xc0, 0x00, 0x1a, 0x0b, 0x0b];
+  const safeWasm = Uint8Array.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...sec(0x01, [0x01, 0x60, 0x00, 0x00]),
+    ...sec(0x03, [0x01, 0x00]),
+    ...sec(0x0a, [0x01, safeBody.length, ...safeBody]),
+  ]);
+  assert.equal(WebAssembly.validate(safeWasm), true);
+  const res = instrumentWasmMemoryGrow(safeWasm);
+  assert.equal(res.growSitesFound, 0);
+  assert.equal(WebAssembly.validate(res.instrumented), true);
+
+  // Unknown primary opcode `0xff` and unknown `0xfc` sub-opcode `99` must throw explicitly.
+  const badPrimaryBody = [0x00, 0xff, 0x0b];
+  const badPrimaryWasm = Uint8Array.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...sec(0x01, [0x01, 0x60, 0x00, 0x00]),
+    ...sec(0x03, [0x01, 0x00]),
+    ...sec(0x0a, [0x01, badPrimaryBody.length, ...badPrimaryBody]),
+  ]);
+  assert.throws(() => instrumentWasmMemoryGrow(badPrimaryWasm), /Unsupported WASM opcode 0xff/);
+
+  const badFcBody = [0x00, 0xfc, 0x63, 0x0b];
+  const badFcWasm = Uint8Array.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...sec(0x01, [0x01, 0x60, 0x00, 0x00]),
+    ...sec(0x03, [0x01, 0x00]),
+    ...sec(0x0a, [0x01, badFcBody.length, ...badFcBody]),
+  ]);
+  assert.throws(() => instrumentWasmMemoryGrow(badFcWasm), /Unsupported WASM 0xfc sub-opcode/);
+});

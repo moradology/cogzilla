@@ -889,11 +889,13 @@ mod scratch_reuse_tests {
             })
             .collect();
         let ihdr = build_ihdr(256, 256, 8, 6);
+        let mut expected_rgba = Vec::new();
+        encode_filtered_png_into(256, 256, 6, &rgba_filtered, &mut expected_rgba);
         let first = encode_png_pooled(PNG_SIG.len() + 25, &rgba_filtered, |dst| {
             write_chunk(dst, *b"IHDR", &ihdr);
         });
         let first_ptr = first.as_ptr();
-        assert_eq!(first.as_ref(), encode_filtered_png(256, 256, 6, &rgba_filtered).as_ref());
+        assert_eq!(first.as_ref(), expected_rgba.as_slice());
         drop(first);
         assert_eq!(WASM_PNG_OUT_POOL.with(|cell| cell.borrow().len()), 1);
 
@@ -908,21 +910,25 @@ mod scratch_reuse_tests {
         // while tiny <16 KiB thumbnails allocate exact unpooled buffers without pinning 264 KiB.
         let gray256_filtered = vec![0u8; 256 * (1 + 256)];
         let gray256_ihdr = build_ihdr(256, 256, 8, 0);
+        let mut expected_gray = Vec::new();
+        encode_filtered_png_into(256, 256, 0, &gray256_filtered, &mut expected_gray);
         let gray256 = encode_png_pooled(PNG_SIG.len() + 25, &gray256_filtered, |dst| {
             write_chunk(dst, *b"IHDR", &gray256_ihdr);
         });
         assert_eq!(gray256.as_ptr(), first_ptr);
-        assert_eq!(gray256.as_ref(), encode_filtered_png(256, 256, 0, &gray256_filtered).as_ref());
+        assert_eq!(gray256.as_ref(), expected_gray.as_slice());
         drop(gray256);
         assert_eq!(WASM_PNG_OUT_POOL.with(|cell| cell.borrow().len()), 1);
 
         let tiny_filtered = vec![0u8; 4 * (1 + 4)];
         let tiny_ihdr = build_ihdr(4, 4, 8, 0);
+        let mut expected_tiny = Vec::new();
+        encode_filtered_png_into(4, 4, 0, &tiny_filtered, &mut expected_tiny);
         let tiny = encode_png_pooled(PNG_SIG.len() + 25, &tiny_filtered, |dst| {
             write_chunk(dst, *b"IHDR", &tiny_ihdr);
         });
         assert_ne!(tiny.as_ptr(), first_ptr);
-        assert_eq!(tiny.as_ref(), encode_filtered_png(4, 4, 0, &tiny_filtered).as_ref());
+        assert_eq!(tiny.as_ref(), expected_tiny.as_slice());
         assert_eq!(WASM_PNG_OUT_POOL.with(|cell| cell.borrow().len()), 1);
         drop(tiny);
 

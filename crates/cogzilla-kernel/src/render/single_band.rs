@@ -1354,21 +1354,22 @@ pub fn sample_bands_into<const N: usize>(
         && srcs[0].ifd_h() == srcs[2].ifd_h()
         && srcs.iter().all(|s| s.nodata_override().is_none() && s.scale_offset().is_none())
     {
-        let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-        let clean = plan.all_in_bounds()
-            && srcs[0].is_clean_inbounds(c0, c1, r0, r1)
-            && srcs[1].is_clean_inbounds(c0, c1, r0, r1)
-            && srcs[2].is_clean_inbounds(c0, c1, r0, r1);
         if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
             dst[..needed].fill(f32::NAN);
             return;
         }
-        if clean {
-            sample_rgb_bands_bilinear_separable::<N, true>(u, v, srcs, &mut dst[..needed]);
-        } else {
-            sample_rgb_bands_bilinear_separable::<N, false>(u, v, srcs, &mut dst[..needed]);
+        let (c0, c1, r0, r1) = plan.src_pixel_bounds();
+        let c0_clean = plan.all_in_bounds() && srcs[0].is_clean_inbounds(c0, c1, r0, r1);
+        let c1_clean = plan.all_in_bounds() && srcs[1].is_clean_inbounds(c0, c1, r0, r1);
+        let c2_clean = plan.all_in_bounds() && srcs[2].is_clean_inbounds(c0, c1, r0, r1);
+        if c0_clean == c1_clean && c1_clean == c2_clean {
+            if c0_clean {
+                sample_rgb_bands_bilinear_separable::<N, true>(u, v, srcs, &mut dst[..needed]);
+            } else {
+                sample_rgb_bands_bilinear_separable::<N, false>(u, v, srcs, &mut dst[..needed]);
+            }
+            return;
         }
-        return;
     }
     for (b, src) in srcs.iter().enumerate() {
         sample_single_band_into::<N>(plan, src, resample, &mut dst[b * npix..(b + 1) * npix]);

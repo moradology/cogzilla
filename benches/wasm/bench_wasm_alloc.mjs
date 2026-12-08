@@ -13,7 +13,8 @@
  *   - Phase D: 64 `colorize_f32_tile_png` client-side restyle frames (PNG output scratch reuse)
  */
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { deflateSync, gzipSync, brotliCompressSync, constants as zlibConstants } from 'node:zlib';
@@ -39,7 +40,7 @@ function parseArgs(argv) {
     else if (a === '--help' || a === '-h') {
       console.log(`Usage: node benches/wasm/bench_wasm_alloc.mjs [options]
   --pkg <dir>            wasm-bindgen --target web output directory
-  --wasm <file.wasm>     compile pkg into /tmp/cogzilla-wasm-alloc-pkg via wasm-bindgen
+  --wasm <file.wasm>     compile pkg into a unique temporary directory via wasm-bindgen
   --json <path>          write JSON report to path
   --compare <base.json>  compare against a baseline JSON report
   --quiet                suppress human-readable table`);
@@ -52,15 +53,19 @@ function parseArgs(argv) {
 }
 
 function resolvePkgDir(args) {
-  if (args.pkg) return resolve(args.pkg);
+  if (args.pkg) return { pkgDir: resolve(args.pkg), tempDir: null };
   if (args.wasm) {
     const wasmPath = resolve(args.wasm);
-    const outDir = '/tmp/cogzilla-wasm-alloc-pkg';
-    mkdirSync(outDir, { recursive: true });
-    execFileSync('wasm-bindgen', ['--target', 'web', '--out-dir', outDir, wasmPath], {
-      stdio: 'inherit',
-    });
-    return outDir;
+    const outDir = mkdtempSync(join(tmpdir(), 'cogzilla-wasm-alloc-'));
+    try {
+      execFileSync('wasm-bindgen', ['--target', 'web', '--out-dir', outDir, wasmPath], {
+        stdio: 'inherit',
+      });
+    } catch (err) {
+      rmSync(outDir, { recursive: true, force: true });
+      throw err;
+    }
+    return { pkgDir: outDir, tempDir: outDir };
   }
   const defaultWasm = resolve('target/wasm32-unknown-unknown/release/cogzilla_wasm.wasm');
   if (existsSync(defaultWasm)) {
@@ -195,8 +200,11 @@ export function instrumentWasmMemoryGrow(rawBytes) {
     while (p < end) {
       const opPos = p;
       const op = body[p++];
-      if (op === 0x00 || op === 0x01 || op === 0x05 || op === 0x0b || op === 0x0f || op === 0x1a || op === 0x1b) {
-        // no immediates
+      if (
+        op === 0x00 || op === 0x01 || op === 0x05 || op === 0x0b || op === 0x0f ||
+        op === 0x1a || op === 0x1b || (op >= 0x45 && op <= 0xc4) || op === 0xd1
+      ) {
+        // zero-immediate control, stack, numeric, conversion, sign-ext, and ref.is_null opcodes
       } else if (op === 0x02 || op === 0x03 || op === 0x04) {
         if (p < end && [0x40, 0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x70, 0x6f].includes(body[p])) p += 1;
         else [, p] = readSleb(body, p);
@@ -228,11 +236,15 @@ export function instrumentWasmMemoryGrow(rawBytes) {
       } else if (op === 0xfc) {
         let sub;
         [sub, p] = readUleb(body, p);
-        if (sub === 8 || sub === 10 || sub === 12 || sub === 14) {
+        if (sub <= 7) {
+          // trunc_sat_* (0 immediates)
+        } else if (sub === 8 || sub === 10 || sub === 12 || sub === 14) {
           [, p] = readUleb(body, p);
           [, p] = readUleb(body, p);
         } else if (sub === 9 || sub === 11 || sub === 13 || sub === 15 || sub === 16 || sub === 17) {
           [, p] = readUleb(body, p);
+        } else {
+          throw new Error(`Unsupported WASM 0xfc sub-opcode ${sub} at body offset ${opPos}`);
         }
       } else if (op === 0xfd) {
         let sub;
@@ -241,11 +253,21 @@ export function instrumentWasmMemoryGrow(rawBytes) {
         else if (sub === 12 || sub === 13) p += 16;
         else if (sub >= 21 && sub <= 34) p += 1;
         else if (sub >= 84 && sub <= 91) { p = skipMemarg(body, p); p += 1; }
+        else if ((sub >= 14 && sub <= 20) || (sub >= 35 && sub <= 83) || (sub >= 94 && sub <= 282)) {
+          // SIMD128 / Relaxed-SIMD register ops (0 immediates)
+        } else {
+          throw new Error(`Unsupported WASM 0xfd sub-opcode ${sub} at body offset ${opPos}`);
+        }
       } else if (op === 0xfe) {
         let sub;
         [sub, p] = readUleb(body, p);
         if (sub === 3) p += 1;
-        else p = skipMemarg(body, p);
+        else if (sub <= 2 || (sub >= 0x10 && sub <= 0x4e)) p = skipMemarg(body, p);
+        else throw new Error(`Unsupported WASM 0xfe sub-opcode ${sub} at body offset ${opPos}`);
+      } else {
+        throw new Error(
+          `Unsupported WASM opcode 0x${op.toString(16).padStart(2, '0')} at body offset ${opPos}`
+        );
       }
     }
     if (edits.length === 0) return body;
@@ -551,92 +573,96 @@ async function runStressSuite(pkgDir, rawWasm, fixtures, { instrument = false, c
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const pkgDir = resolvePkgDir(args);
-  const wasmPath = join(pkgDir, 'cogzilla_wasm_bg.wasm');
-  const rawWasm = readFileSync(wasmPath);
-  const binarySizes = measureBinarySizes(rawWasm);
+  const { pkgDir, tempDir } = resolvePkgDir(args);
+  try {
+    const wasmPath = join(pkgDir, 'cogzilla_wasm_bg.wasm');
+    const rawWasm = readFileSync(wasmPath);
+    const binarySizes = measureBinarySizes(rawWasm);
 
-  const samplePlane = new Float32Array(256 * 256);
-  for (let i = 0; i < samplePlane.length; i++) {
-    samplePlane[i] = (i % 19 === 0) ? NaN : (i * 0.05);
-  }
-  const fixtures = {
-    dems: Array.from({ length: 8 }, (_, i) =>
-      buildSyntheticCog({ width: 1024, height: 1024, isF32: true, bands: 1, seed: i + 1 })
-    ),
-    rgbs: Array.from({ length: 4 }, (_, i) =>
-      buildSyntheticCog({ width: 1024, height: 1024, isF32: false, bands: 3, seed: 20 + i })
-    ),
-    zarrFiles: buildShardedZarrV3Fixture('/zarr'),
-    samplePlane,
-  };
-
-  // Pre-compile WebAssembly.Module once and take the median of 3 fresh-instance runs to
-  // eliminate V8 background Liftoff -> TurboFan tier-up variance while preserving cold WASM heap/caches.
-  const compiledUninst = await WebAssembly.compile(rawWasm);
-  const runs = [];
-  for (let r = 0; r < 3; r++) {
-    runs.push(await runStressSuite(pkgDir, rawWasm, fixtures, {
-      instrument: false,
-      compiledModule: compiledUninst,
-      runIdx: r,
-    }));
-  }
-  runs.sort((a, b) => a.total_ms - b.total_ms);
-  const timed = runs[1];
-  const counted = await runStressSuite(pkgDir, rawWasm, fixtures, { instrument: true, runIdx: 99 });
-
-  const report = {
-    pkg: pkgDir,
-    binary_sizes: binarySizes,
-    tiles_rendered: timed.tiles_rendered,
-    total_ms: timed.total_ms,
-    ms_per_tile: timed.ms_per_tile,
-    grow_sites_in_binary: counted.grow_sites_in_binary,
-    pages: timed.pages,
-    exact_memory_grows: counted.exact_memory_grows,
-  };
-
-  if (args.json) {
-    writeFileSync(resolve(args.json), `${JSON.stringify(report, null, 2)}\n`);
-  }
-
-  if (!args.quiet) {
-    console.log('========================================================================');
-    console.log(`  cogzilla-wasm Allocator & Exact memory.grow Stress Report (#1326)`);
-    console.log('========================================================================');
-    console.log(`  Package:      ${pkgDir}`);
-    console.log(
-      `  Binary size:  raw ${(binarySizes.raw_bytes / 1048576).toFixed(2)} MiB (${binarySizes.raw_bytes} B) | ` +
-      `gzip-9 ${(binarySizes.gzip_9_bytes / 1048576).toFixed(2)} MiB | ` +
-      `brotli-11 ${(binarySizes.brotli_11_bytes / 1048576).toFixed(2)} MiB (${binarySizes.brotli_11_bytes} B)`
-    );
-    console.log(`  Workload:     ${report.tiles_rendered} tiles (96 COG + 16 4x-Mosaic + 32 Sharded-Zarr + 64 restyle)`);
-    console.log(`  Throughput:   ${report.total_ms.toFixed(2)} ms total (${report.ms_per_tile.toFixed(3)} ms/tile)`);
-    console.log(
-      `  Linear mem:   ${report.pages.init} -> ${report.pages.final_208} pages ` +
-      `(${report.pages.peak_mib.toFixed(2)} MiB peak, +${report.pages.added_pages} pages; ` +
-      `post_reg=${report.pages.post_register}, cog=${report.pages.after_cog_96}, ` +
-      `mosaic=${report.pages.after_mosaic_112}, zarr=${report.pages.after_zarr_144})`
-    );
-    console.log(
-      `  Exact grows:  ${report.exact_memory_grows.final_208} calls ` +
-      `(post_reg=${report.exact_memory_grows.post_register}, cog=${report.exact_memory_grows.after_cog_96}, ` +
-      `mosaic=${report.exact_memory_grows.after_mosaic_112}, zarr=${report.exact_memory_grows.after_zarr_144})`
-    );
-    if (args.compare) {
-      const base = JSON.parse(readFileSync(resolve(args.compare), 'utf8'));
-      const dPages = report.pages.final_208 - base.pages.final_208;
-      const dGrows = report.exact_memory_grows.final_208 - base.exact_memory_grows.final_208;
-      const dMsPct = ((report.total_ms - base.total_ms) / base.total_ms) * 100;
-      console.log('------------------------------------------------------------------------');
-      console.log(
-        `  vs baseline:  pages ${dPages >= 0 ? '+' : ''}${dPages} (${(dPages * 64 / 1024).toFixed(2)} MiB) | ` +
-        `exact grows ${dGrows >= 0 ? '+' : ''}${dGrows} | ` +
-        `time ${dMsPct >= 0 ? '+' : ''}${dMsPct.toFixed(1)}%`
-      );
+    const samplePlane = new Float32Array(256 * 256);
+    for (let i = 0; i < samplePlane.length; i++) {
+      samplePlane[i] = (i % 19 === 0) ? NaN : (i * 0.05);
     }
-    console.log('========================================================================');
+    const fixtures = {
+      dems: Array.from({ length: 8 }, (_, i) =>
+        buildSyntheticCog({ width: 1024, height: 1024, isF32: true, bands: 1, seed: i + 1 })
+      ),
+      rgbs: Array.from({ length: 4 }, (_, i) =>
+        buildSyntheticCog({ width: 1024, height: 1024, isF32: false, bands: 3, seed: 20 + i })
+      ),
+      zarrFiles: buildShardedZarrV3Fixture('/zarr'),
+      samplePlane,
+    };
+
+    // Pre-compile WebAssembly.Module once and take the median of 3 fresh-instance runs to
+    // eliminate V8 background Liftoff -> TurboFan tier-up variance while preserving cold WASM heap/caches.
+    const compiledUninst = await WebAssembly.compile(rawWasm);
+    const runs = [];
+    for (let r = 0; r < 3; r++) {
+      runs.push(await runStressSuite(pkgDir, rawWasm, fixtures, {
+        instrument: false,
+        compiledModule: compiledUninst,
+        runIdx: r,
+      }));
+    }
+    runs.sort((a, b) => a.total_ms - b.total_ms);
+    const timed = runs[1];
+    const counted = await runStressSuite(pkgDir, rawWasm, fixtures, { instrument: true, runIdx: 99 });
+
+    const report = {
+      pkg: pkgDir,
+      binary_sizes: binarySizes,
+      tiles_rendered: timed.tiles_rendered,
+      total_ms: timed.total_ms,
+      ms_per_tile: timed.ms_per_tile,
+      grow_sites_in_binary: counted.grow_sites_in_binary,
+      pages: timed.pages,
+      exact_memory_grows: counted.exact_memory_grows,
+    };
+
+    if (args.json) {
+      writeFileSync(resolve(args.json), `${JSON.stringify(report, null, 2)}\n`);
+    }
+
+    if (!args.quiet) {
+      console.log('========================================================================');
+      console.log(`  cogzilla-wasm Allocator & Exact memory.grow Stress Report (#1326)`);
+      console.log('========================================================================');
+      console.log(`  Package:      ${pkgDir}`);
+      console.log(
+        `  Binary size:  raw ${(binarySizes.raw_bytes / 1048576).toFixed(2)} MiB (${binarySizes.raw_bytes} B) | ` +
+        `gzip-9 ${(binarySizes.gzip_9_bytes / 1048576).toFixed(2)} MiB | ` +
+        `brotli-11 ${(binarySizes.brotli_11_bytes / 1048576).toFixed(2)} MiB (${binarySizes.brotli_11_bytes} B)`
+      );
+      console.log(`  Workload:     ${report.tiles_rendered} tiles (96 COG + 16 4x-Mosaic + 32 Sharded-Zarr + 64 restyle)`);
+      console.log(`  Throughput:   ${report.total_ms.toFixed(2)} ms total (${report.ms_per_tile.toFixed(3)} ms/tile)`);
+      console.log(
+        `  Linear mem:   ${report.pages.init} -> ${report.pages.final_208} pages ` +
+        `(${report.pages.peak_mib.toFixed(2)} MiB peak, +${report.pages.added_pages} pages; ` +
+        `post_reg=${report.pages.post_register}, cog=${report.pages.after_cog_96}, ` +
+        `mosaic=${report.pages.after_mosaic_112}, zarr=${report.pages.after_zarr_144})`
+      );
+      console.log(
+        `  Exact grows:  ${report.exact_memory_grows.final_208} calls ` +
+        `(post_reg=${report.exact_memory_grows.post_register}, cog=${report.exact_memory_grows.after_cog_96}, ` +
+        `mosaic=${report.exact_memory_grows.after_mosaic_112}, zarr=${report.exact_memory_grows.after_zarr_144})`
+      );
+      if (args.compare) {
+        const base = JSON.parse(readFileSync(resolve(args.compare), 'utf8'));
+        const dPages = report.pages.final_208 - base.pages.final_208;
+        const dGrows = report.exact_memory_grows.final_208 - base.exact_memory_grows.final_208;
+        const dMsPct = ((report.total_ms - base.total_ms) / base.total_ms) * 100;
+        console.log('------------------------------------------------------------------------');
+        console.log(
+          `  vs baseline:  pages ${dPages >= 0 ? '+' : ''}${dPages} (${(dPages * 64 / 1024).toFixed(2)} MiB) | ` +
+          `exact grows ${dGrows >= 0 ? '+' : ''}${dGrows} | ` +
+          `time ${dMsPct >= 0 ? '+' : ''}${dMsPct.toFixed(1)}%`
+        );
+      }
+      console.log('========================================================================');
+    }
+  } finally {
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   }
 }
 

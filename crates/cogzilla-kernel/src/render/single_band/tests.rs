@@ -1461,4 +1461,44 @@ fn bilinear_preserves_negative_zero_bits_and_handles_i32_max_saturated_coords() 
     let mut rgb_out = [0.0f32; 3 * 16];
     sample_bands_into::<4>(&extreme_plan, &rgb_srcs, ResampleMode::Bilinear, &mut rgb_out);
     assert!(rgb_out.iter().all(|v| v.is_nan()));
+
+    // 3. Mixed per-band cleanliness (band 0 clean `-0.0f32`, band 1 clean finite ramp, band 2 dirty
+    //    with NaN) must preserve per-band cleanliness (`-0.0` sign bits and `f64` clean lerp
+    //    rounding on clean bands 0..1) bit-for-bit identically to `sample_single_band_into`.
+    let clean_ramp = f32_band(8, 8, true, |x, y| (x as f32) * 0.37 + (y as f32) * 1.13 + 0.1);
+    let dirty_nan = f32_band(8, 8, false, |x, y| {
+        if (x + y) % 3 == 0 { f32::NAN } else { (x + y) as f32 }
+    });
+    let r_b0 = [Some(&neg_zero_band)];
+    let r_b1 = [Some(&clean_ramp)];
+    let r_b2 = [Some(&dirty_nan)];
+    let mixed_srcs = [
+        BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r_b0),
+        BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r_b1),
+        BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r_b2),
+    ];
+    for plan in [
+        exact_int_plan,
+        sep_plan::<4>(|i| 0.3 + (i as f32) * 1.4, |i| 0.7 + (i as f32) * 1.2, (0, 6, 0, 6), true),
+    ] {
+        // Re-clamp `exact_int_plan` coordinates inside `8x8` for the `1x1` grid test.
+        let p = if plan.src_pixel_bounds().1 >= 8 {
+            sep_plan::<4>(|i| i as f32, |i| i as f32, (0, 3, 0, 3), true)
+        } else {
+            plan
+        };
+        let mut got_mixed = [0.0f32; 3 * 16];
+        sample_bands_into::<4>(&p, &mixed_srcs, ResampleMode::Bilinear, &mut got_mixed);
+        for (ch, src_ch) in mixed_srcs.iter().enumerate() {
+            let mut want_ch = [0.0f32; 16];
+            sample_single_band_into::<4>(&p, src_ch, ResampleMode::Bilinear, &mut want_ch);
+            for i in 0..16 {
+                assert_eq!(
+                    got_mixed[ch * 16 + i].to_bits(),
+                    want_ch[i].to_bits(),
+                    "mixed cleanliness mismatch ch={ch} i={i}"
+                );
+            }
+        }
+    }
 }

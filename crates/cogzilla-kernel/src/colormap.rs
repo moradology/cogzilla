@@ -1,6 +1,5 @@
+use std::collections::HashMap;
 use std::sync::OnceLock;
-
-use rustc_hash::FxHashMap;
 
 /// Parse a single RGBA channel from JSON: integer or integral float in `0..=255`.
 fn parse_json_channel(v: &serde_json::Value) -> Option<u8> {
@@ -80,7 +79,7 @@ fn truncate_key_for_error(k: &str) -> std::borrow::Cow<'_, str> {
 pub enum CustomColormap {
     Discrete {
         lut: Box<ColormapLut>,
-        extra: FxHashMap<i64, [u8; 4]>,
+        extra: HashMap<i64, [u8; 4]>,
         /// When true (no explicit rescale was supplied), look up raw integer values directly
         /// instead of rescaling by the dtype range (preserves classified `Uint16`/`Int16`/`Float32` rasters).
         direct_lookup: bool,
@@ -104,7 +103,7 @@ impl CustomColormap {
     pub fn from_rgba_palette(entries: &[[u8; 4]]) -> Self {
         let mut rgba_u32 = [0u32; 256];
         let mut rgb = [[0u8; 3]; 256];
-        let mut extra = FxHashMap::default();
+        let mut extra = HashMap::new();
         for (idx, &[r, g, b, a]) in entries.iter().enumerate() {
             if idx < 256 {
                 rgb[idx] = [r, g, b];
@@ -197,7 +196,7 @@ impl CustomColormap {
             }
             let mut rgba_u32 = [0u32; 256];
             let mut rgb = [[0u8; 3]; 256];
-            let mut extra = FxHashMap::default();
+            let mut extra = HashMap::new();
             for (k, v) in obj {
                 let key = k.trim().parse::<i64>().map_err(|_| {
                     format!(

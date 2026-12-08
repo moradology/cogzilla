@@ -798,7 +798,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 && nodata_f32.is_none()
                 && opts.ortho == OrthoOptions::default()
                 && let Some(tile) = grid.webmercator_xyz()
-                && let Some(slab) = ctx
+                && let Some((slab, _lease)) = ctx
                     .read_xyz_bands_to_slab(
                         &cog,
                         tile,

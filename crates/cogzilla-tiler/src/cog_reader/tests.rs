@@ -1184,3 +1184,51 @@ async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_ma
         }
     }
 }
+
+#[tokio::test]
+async fn read_xyz_bands_to_slab_enforces_working_mem_budget_before_fetch_or_empty_slab() {
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_tiff::fixture::GeoTiffBuilder;
+
+    let store = MemoryByteStore::new();
+    store.insert(
+        "mem://small_bounds.tif",
+        GeoTiffBuilder::new(32, 32)
+            .bounds([0.0, 0.0, 2.0, 2.0])
+            .build_f32_fn(1, |_, x, y| (x + y) as f32),
+    );
+    let budget = Arc::new(cogzilla_rt::WorkingMemoryBudget::new(4 * 1024 * 1024));
+    let ctx = Arc::new(
+        TilerContext::new(store, 4 * 1024 * 1024).with_working_mem(Arc::clone(&budget)),
+    );
+    let reader = CogReader::open(Arc::clone(&ctx), "mem://small_bounds.tif")
+        .await
+        .unwrap();
+    let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
+
+    // 40 repeated bands * 256^2 * 4 * 2 = ~20 MiB > WORKING_MEM_RESERVE_THRESHOLD (8 MiB) > 4 MiB budget.
+    let repeated_opts = ReadOpts {
+        bands: crate::BandSelection::Indices(vec![1u16; 40]),
+        ..ReadOpts::default()
+    };
+
+    // 1. Overlapping XYZ tile fails fast BEFORE fetching blocks.
+    let in_bounds_xyz = GeoBox::from_tms_tile(tms, 1, 1, 0, Some(256)).unwrap();
+    let err_in = reader.read(&in_bounds_xyz, &repeated_opts).await.unwrap_err();
+    assert!(
+        matches!(err_in, TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })),
+        "expected WorkError::TooLarge on overlapping XYZ tile, got {err_in:?}"
+    );
+    assert_eq!(ctx.block_cache.misses.load(Ordering::Relaxed), 0);
+    assert_eq!(budget.snapshot().live_bytes, 0);
+
+    // 2. Disjoint (empty-short-circuit) XYZ tile ALSO rejects before allocating the NaN slab.
+    let empty_xyz = GeoBox::from_tms_tile(tms, 4, 0, 0, Some(256)).unwrap();
+    let err_empty = reader.read(&empty_xyz, &repeated_opts).await.unwrap_err();
+    assert!(
+        matches!(err_empty, TilerError::Work(cogzilla_rt::WorkError::TooLarge { .. })),
+        "expected WorkError::TooLarge on empty XYZ tile, got {err_empty:?}"
+    );
+    assert_eq!(ctx.stats.tiles_served.load(Ordering::Relaxed), 0);
+    assert_eq!(budget.snapshot().live_bytes, 0);
+}
