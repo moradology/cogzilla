@@ -260,6 +260,32 @@ fn add_tilejson_map_wmts(
     get(paths, format!("{prefix}/{{tileMatrixSetId}}/WMTSCapabilities.xml"), tag, format!("{tag} OGC WMTS Capabilities"), concat(&[&tms_p, wmts_q]), "application/xml");
 }
 
+/// The WMS protocol parameters every `{prefix}/wms` route takes.
+fn wms_params() -> Vec<Value> {
+    ps(&[
+            P::ReqStr("REQUEST", "WMS request type (GetCapabilities, GetMap or GetFeatureInfo)"),
+            P::Str("SERVICE", "WMS; required by GetCapabilities"),
+            P::Str("VERSION", "WMS version (1.3.0 or 1.1.1); required by GetMap and GetFeatureInfo"),
+            P::Str("LAYERS", "Layers for GetMap (required): the one layer, named in the capabilities"),
+            P::Str("STYLES", "Styles for GetMap (required); empty for the default style, the only one"),
+            P::Str("CRS", "CRS for a 1.3.0 GetMap (required): one the layer lists, which are CRS:84, EPSG:4326, EPSG:3857, the dataset's own (COG) and those of the TileMatrixSets; EPSG:4326, EPSG:3035, EPSG:5482 and EPSG:2193 take BBOX northing or latitude first"),
+            P::Str("SRS", "SRS for a 1.1.1 GetMap (required): one the layer lists, which are EPSG:4326, EPSG:3857, the dataset's own and those of the TileMatrixSets"),
+            P::Str("BBOX", "Bounding box for GetMap (required): minx,miny,maxx,maxy in the axis order of the CRS; where it lies outside the layer the map is blank"),
+            P::Int("WIDTH", "Output image width for GetMap (required; 1..4096)"),
+            P::Int("HEIGHT", "Output image height for GetMap (required; 1..4096)"),
+            P::Str("FORMAT", "Output format for GetMap (required: image/png, image/jpeg, image/webp, image/tiff); for a 1.3.0 GetCapabilities, text/xml or application/xml"),
+            P::Str("TRANSPARENT", "TRUE or FALSE (default FALSE): whether pixels without data are transparent, in the formats that can be"),
+            P::Str("BGCOLOR", "Background of an opaque map as 0xRRGGBB (default 0xFFFFFF)"),
+            P::Str("QUERY_LAYERS", "Layers for GetFeatureInfo (required): the one layer"),
+            P::Str("INFO_FORMAT", "Format of a GetFeatureInfo answer: text/html, text/plain, application/json or application/geo+json (required in 1.3.0)"),
+            P::Int("I", "Pixel column of a 1.3.0 GetFeatureInfo (required; 0..WIDTH-1)"),
+            P::Int("J", "Pixel row of a 1.3.0 GetFeatureInfo (required; 0..HEIGHT-1)"),
+            P::Int("X", "Pixel column of a 1.1.1 GetFeatureInfo (required; 0..WIDTH-1)"),
+            P::Int("Y", "Pixel row of a 1.1.1 GetFeatureInfo (required; 0..HEIGHT-1)"),
+            P::Int("FEATURE_COUNT", "Accepted for GetFeatureInfo; the layer has one value set per point"),
+    ])
+}
+
 #[derive(Clone, Copy)]
 struct FamilyCaps {
     assets: bool,
@@ -360,29 +386,32 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     let tj_q = concat(&[&extra_render, &tms_tilejson_params()]);
     let wmts_q = concat(&[&extra_render, &wmts_params()]);
     add_tilejson_map_wmts(paths, prefix, tag, TMS_DESC, "all TMS", &tj_q, &wmts_q);
+    let wms_summary = format!("{tag} OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)");
+    let mut wms_q = concat(&[&extra_render, &wms_params()]);
+    if prefix == "/zarr" {
+        wms_q.extend(ps(&[
+            P::Str("TIME", "One value of the time dimension, as sel=time=<value> (an interval is an InvalidDimensionValue report)"),
+            P::Str("ELEVATION", "One value of the vertical dimension, as sel=<elevation_dim>=<value>"),
+            P::Str("time_dim", "Dimension TIME selects (default time)"),
+            P::Str("elevation_dim", "Dimension ELEVATION selects (default elevation)"),
+        ]));
+    }
+    get(paths, format!("{prefix}/wms"), tag, wms_summary, wms_q, "image/png");
+    if matches!(prefix, "/cog" | "/zarr") {
+        let mut cov_q = concat(&[&extra_render, &ps(&[
+            P::Str("subset", "OGC API - Coverages subset: x(min:max),y(min:max) (or Lon/Lat) in CRS84 or subset-crs; on Zarr, another axis such as time(\"2024-01-01\") selects one slice"),
+            P::Str("bbox", "Bounding box minx,miny,maxx,maxy (CRS84 or bbox-crs)"),
+            P::Str("subset-crs", "CRS of subset coordinates (default CRS84)"),
+            P::Str("bbox-crs", "CRS of bbox coordinates (default CRS84)"),
+            P::Str("f", "Output format: tif (default), png or npy; else from Accept"),
+        ])]);
+        cov_q.retain(|p| p["name"] != "format");
+        get(paths, format!("{prefix}/coverage"), tag, format!("{tag} OGC API - Coverages 2-D coverage (GeoTIFF, PNG or NPY)"), cov_q, "image/tiff");
+    }
     if prefix == "/cog" {
-        get(paths, "/cog/wms", tag, "COG OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)", concat(&[&extra_render, &ps(&[
-            P::ReqStr("REQUEST", "WMS request type (GetCapabilities, GetMap or GetFeatureInfo)"),
-            P::Str("SERVICE", "WMS; required by GetCapabilities"),
-            P::Str("VERSION", "WMS version (1.3.0 or 1.1.1); required by GetMap and GetFeatureInfo"),
-            P::Str("LAYERS", "Layers for GetMap (required): cog"),
-            P::Str("STYLES", "Styles for GetMap (required); empty for the default style, the only one"),
-            P::Str("CRS", "CRS for a 1.3.0 GetMap (required): one the layer lists, which are CRS:84, EPSG:4326, EPSG:3857, the dataset's own and those of the TileMatrixSets; EPSG:4326, EPSG:3035, EPSG:5482 and EPSG:2193 take BBOX northing or latitude first"),
-            P::Str("SRS", "SRS for a 1.1.1 GetMap (required): one the layer lists, which are EPSG:4326, EPSG:3857, the dataset's own and those of the TileMatrixSets"),
-            P::Str("BBOX", "Bounding box for GetMap (required): minx,miny,maxx,maxy in the axis order of the CRS; where it lies outside the layer the map is blank"),
-            P::Int("WIDTH", "Output image width for GetMap (required; 1..4096)"),
-            P::Int("HEIGHT", "Output image height for GetMap (required; 1..4096)"),
-            P::Str("FORMAT", "Output format for GetMap (required: image/png, image/jpeg, image/webp, image/tiff); for a 1.3.0 GetCapabilities, text/xml or application/xml"),
-            P::Str("TRANSPARENT", "TRUE or FALSE (default FALSE): whether pixels without data are transparent, in the formats that can be"),
-            P::Str("BGCOLOR", "Background of an opaque map as 0xRRGGBB (default 0xFFFFFF)"),
-            P::Str("QUERY_LAYERS", "Layers for GetFeatureInfo (required): cog"),
-            P::Str("INFO_FORMAT", "Format of a GetFeatureInfo answer: text/html (required in 1.3.0)"),
-            P::Int("I", "Pixel column of a 1.3.0 GetFeatureInfo (required; 0..WIDTH-1)"),
-            P::Int("J", "Pixel row of a 1.3.0 GetFeatureInfo (required; 0..HEIGHT-1)"),
-            P::Int("X", "Pixel column of a 1.1.1 GetFeatureInfo (required; 0..WIDTH-1)"),
-            P::Int("Y", "Pixel row of a 1.1.1 GetFeatureInfo (required; 0..HEIGHT-1)"),
-            P::Int("FEATURE_COUNT", "Accepted for GetFeatureInfo; the layer has one value set per point"),
-        ])]), "image/png");
+        let url_only = ps(&[P::ReqStr("url", url_desc)]);
+        get(paths, "/cog/coverage/domainset", tag, "COG OGC API - Coverages domain set (CRS84 grid)", url_only.clone(), "application/json");
+        get(paths, "/cog/coverage/rangetype", tag, "COG OGC API - Coverages range type (one field per band)", url_only, "application/json");
     }
 
     // Point
@@ -721,6 +750,12 @@ pub(crate) fn pgstac_paths() -> Value {
                 image(&mut names); names.extend(source(true));
                 if !tail.starts_with("preview") { names.push("coord_crs"); }
                 names.push("dst_crs"); names.extend(LAYER); names.extend(selection); size(&mut names); names.extend(RENDER);
+                (assets, content_type) = (Some(true), "image/png");
+            }
+            "wms" => {
+                names.extend(source(true)); names.extend(LAYER); names.extend(selection); names.extend(RENDER);
+                params.extend(wms_params());
+                params.extend(ps(&[P::Str("TIME", "Item datetime instant or interval, as datetime=")]));
                 (assets, content_type) = (Some(true), "image/png");
             }
             other => panic!("pgSTAC route {path} ({other}) has no documented parameters"),

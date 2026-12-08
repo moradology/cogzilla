@@ -15,6 +15,7 @@ mod asset_query_pins;
 mod band_request;
 mod cog;
 mod contours;
+mod coverages;
 pub mod dataset;
 mod dispatch;
 mod format;
