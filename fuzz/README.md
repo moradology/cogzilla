@@ -21,6 +21,7 @@ AddressSanitizer. They need a nightly toolchain and are not part of the workspac
 | `expr_row` | Differential: the tile VM's vectorised scanline evaluator against its one-pixel evaluator |
 | `expr_engines` | Differential: the `expression=` point evaluator (f64) against the tile VM (f32) |
 | `predictor` | Differential: TIFF predictor 2 and 3 reconstruction (AVX2, NEON) against a plain reference, and encode then decode |
+| `jxl_encode` | Differential: pure-Rust Modular JPEG-XL encoder (`uint8`/`uint12`/`uint16`/`float32`, 1–10 bands, Level 10, multi-group, lossless & near-lossless) round-tripped through `jxl-oxide` (and `djxl` when `COGZILLA_FUZZ_DJXL=1`) |
 
 ## Running
 
@@ -62,6 +63,11 @@ cargo +nightly fuzz run -O parquet_footer seeds/parquet_footer -- -runs=0
   A rejection for size (ops in the VM, bytes in the point evaluator) is not a difference.
 - `predictor` covers widths 1 to 80 and 1 to 5 samples per pixel, which reaches every vector
   width, its remainder and each stride.
+- `jxl_encode` encodes fuzzed visual (RGBA8/RGB8/Gray8/GrayAlpha8, lossless and near-lossless)
+  and scientific (Uint8/Uint12/Uint16/Float32, 1–10 bands, Level 10 box, multi-group >1024px)
+  rasters and checks bit-exact (or bounded near-lossless) decode through `jxl-oxide`. Set
+  `COGZILLA_FUZZ_DJXL=1` (with `djxl` from `libjxl-tools` on `PATH`) to also cross-check every
+  codestream against `libjxl` (CI runs seed replay with `COGZILLA_FUZZ_DJXL=1`).
 
 The kernels pick AVX2 or NEON from the machine they run on, so a run covers only that machine's
 paths. CI runs on x86-64; run `predictor` and `expr_row` on an ARM machine to cover NEON.
