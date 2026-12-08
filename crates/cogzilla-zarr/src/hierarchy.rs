@@ -65,6 +65,26 @@ impl ZarrHierarchy {
         }
     }
 
+    /// Open a Zarr v3 hierarchy from already-fetched root `zarr.json` bytes.
+    pub async fn open_v3_from_bytes(
+        store: &dyn ZarrStore,
+        raw: &[u8],
+    ) -> Result<Self, ZarrError> {
+        let root_val: Value = serde_json::from_slice(raw)?;
+        Self::open_v3(store, &root_val).await
+    }
+
+    /// Open a consolidated Zarr v2 hierarchy from already-fetched `.zmetadata` bytes.
+    pub fn open_v2_consolidated_from_bytes(raw: &[u8]) -> Result<Self, ZarrError> {
+        let cons_val: Value = serde_json::from_slice(raw)?;
+        let hierarchy = Self::parse_v2_consolidated(&cons_val)?;
+        crate::trace_debug!(
+            nodes = hierarchy.nodes.len(),
+            "opened Zarr v2 hierarchy via consolidated .zmetadata"
+        );
+        Ok(hierarchy)
+    }
+
     /// Open a Zarr store by inspecting its root metadata keys rather than trusting the URL.
     ///
     /// Order of probes:
@@ -78,19 +98,12 @@ impl ZarrHierarchy {
     pub async fn open(store: &dyn ZarrStore) -> Result<Self, ZarrError> {
         // 1. Try v3 `zarr.json`
         if let Some(raw) = store.get("zarr.json").await? {
-            let root_val: Value = serde_json::from_slice(&raw)?;
-            return Self::open_v3(store, &root_val).await;
+            return Self::open_v3_from_bytes(store, &raw).await;
         }
 
         // 2. Try v2 `.zmetadata` (consolidated)
         if let Some(raw) = store.get(".zmetadata").await? {
-            let cons_val: Value = serde_json::from_slice(&raw)?;
-            let hierarchy = Self::parse_v2_consolidated(&cons_val)?;
-            crate::trace_debug!(
-                nodes = hierarchy.nodes.len(),
-                "opened Zarr v2 hierarchy via consolidated .zmetadata"
-            );
-            return Ok(hierarchy);
+            return Self::open_v2_consolidated_from_bytes(&raw);
         }
 
         // 3. Try v2 `.zgroup` (unconsolidated group)

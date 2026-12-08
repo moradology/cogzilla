@@ -196,4 +196,13 @@ impl ZarrHierarchyCache {
             })
             .flatten()
     }
+
+    pub(crate) fn cached_remote_root_object(&self, url: &str) -> Option<super::RootObject> {
+        self.map
+            .with_value(url, |entry| match entry.revision.root() {
+                Some(super::ZarrRootRevision::Remote { object, .. }) => Some(*object),
+                _ => None,
+            })
+            .flatten()
+    }
 }

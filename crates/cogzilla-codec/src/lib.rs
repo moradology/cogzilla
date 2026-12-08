@@ -1199,13 +1199,254 @@ pub fn zstd_into(_src: &[u8], _dst: &mut [u8]) -> Result<usize, CodecError> {
 }
 
 /// Validate Zstd header/content-size, allocate at most `expected` bytes, and decompress into an
-/// owned `Vec<u8>` without an intermediate scratch copy.
+/// owned `Vec<u8>` without an intermediate scratch copy or redundant zero-fill.
 pub fn zstd_to_vec(src: &[u8], expected: usize) -> Result<Vec<u8>, CodecError> {
     validate_zstd_header(src, expected)?;
-    let mut dst = vec![0u8; expected];
-    let n = zstd_into(src, &mut dst)?;
-    dst.truncate(n);
-    Ok(dst)
+    #[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
+    {
+        let mut dst: Vec<u8> = Vec::with_capacity(expected);
+        let n = CODEC_STATE.with(|cell| {
+            let state = cell.borrow_mut();
+            // SAFETY: `state.zstd_dctx` is a valid thread-local `ZSTD_DCtx`, `dst` has writable
+            // capacity for `expected` bytes, and `src` is readable for `src.len()` bytes.
+            let rc = unsafe {
+                zstd_sys::ZSTD_decompressDCtx(
+                    state.zstd_dctx,
+                    dst.as_mut_ptr().cast(),
+                    expected,
+                    src.as_ptr().cast(),
+                    src.len(),
+                )
+            };
+            // SAFETY: `ZSTD_isError` inspects the return code only.
+            if unsafe { zstd_sys::ZSTD_isError(rc) } != 0 {
+                return Err(CodecError::Zstd(rc));
+            }
+            Ok(rc)
+        })?;
+        debug_assert!(n <= expected);
+        // SAFETY: `ZSTD_decompressDCtx` initialized exactly `n <= expected` bytes of `dst`.
+        unsafe { dst.set_len(n) };
+        Ok(dst)
+    }
+    #[cfg(not(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32"))))]
+    {
+        let mut dst = vec![0u8; expected];
+        let n = zstd_into(src, &mut dst)?;
+        dst.truncate(n);
+        Ok(dst)
+    }
+}
+
+#[cfg(feature = "zstd")]
+fn check_zstd_prefix_bounds(
+    fcs: u64,
+    dst_len: usize,
+    expected_frame_size: Option<usize>,
+) -> Result<bool, CodecError> {
+    if let Some(exp) = expected_frame_size {
+        if fcs > exp as u64 {
+            return Err(CodecError::SizeMismatch {
+                expected: exp,
+                got: usize::try_from(fcs).unwrap_or(usize::MAX),
+            });
+        }
+        if fcs < exp as u64 {
+            // Could be the first frame of a concatenated multi-frame stream: fall back.
+            return Ok(false);
+        }
+    }
+    Ok((dst_len as u64) <= fcs)
+}
+
+/// Whether the active Zstd backend supports streaming prefix decoding without downloading
+/// trailing compressed blocks (supported on both native `zstd-sys` and pure-Rust `ruzstd`
+/// via [`ruzstd::decoding::FrameDecoder`]).
+pub const fn zstd_prefix_supported() -> bool {
+    cfg!(feature = "zstd")
+}
+
+#[cfg(feature = "zstd")]
+fn zstd_prefix_header_ready(src: &[u8]) -> bool {
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+    if src.len() < 5 || src[0..4] != ZSTD_MAGIC {
+        return false;
+    }
+    let desc = src[4];
+    // Reject checksummed frames (bit 2) and non-zero reserved bit (bit 3, RFC 8878 §3.1.1.1.1).
+    if (desc & 0x0C) != 0 {
+        return false;
+    }
+    let single_seg = (desc & 0x20) != 0;
+    let dict_id_bytes = match desc & 0x03 {
+        0 => 0usize,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let fcs_bytes = match desc >> 6 {
+        0 => usize::from(single_seg),
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let header_len = 5 + usize::from(!single_seg) + dict_id_bytes + fcs_bytes;
+    src.len() >= header_len
+}
+
+/// Stream-decompress the first `dst.len()` uncompressed bytes from a compressed prefix `src` of a
+/// single Zstd data frame without content checksums (`Content_Checksum_flag == 0`).
+///
+/// Returns `Ok(Some(dst.len()))` when filled, `Ok(None)` when the frame cannot be satisfied from
+/// a prefix (skippable/multi-frame, checksummed, incomplete header, window too large, or truncated
+/// prefix), or `Err(_)` on corrupt data.
+#[cfg(all(feature = "zstd", feature = "c-codecs", not(target_arch = "wasm32")))]
+pub fn zstd_prefix_into(
+    src: &[u8],
+    dst: &mut [u8],
+    expected_frame_size: Option<usize>,
+) -> Result<Option<usize>, CodecError> {
+    if !zstd_prefix_header_ready(src) {
+        return Ok(None);
+    }
+    // SAFETY: `src` contains a complete Zstd frame header starting with `ZSTD_MAGIC`.
+    let fcs = unsafe { zstd_sys::ZSTD_getFrameContentSize(src.as_ptr().cast(), src.len()) };
+    if fcs == zstd_sys::ZSTD_CONTENTSIZE_ERROR as u64 {
+        return Err(CodecError::ZstdHeader("corrupt zstd frame header"));
+    }
+    if fcs != zstd_sys::ZSTD_CONTENTSIZE_UNKNOWN as u64
+        && !check_zstd_prefix_bounds(fcs, dst.len(), expected_frame_size)?
+    {
+        return Ok(None);
+    }
+    if dst.is_empty() {
+        return Ok(Some(0));
+    }
+    CODEC_STATE.with(|cell| {
+        let state = cell.borrow_mut();
+        struct ResetGuard(*mut zstd_sys::ZSTD_DCtx);
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` is the live thread-local `ZSTD_DCtx`.
+                unsafe {
+                    zstd_sys::ZSTD_DCtx_reset(
+                        self.0,
+                        zstd_sys::ZSTD_ResetDirective::ZSTD_reset_session_only,
+                    );
+                }
+            }
+        }
+        // SAFETY: `state.zstd_dctx` is a valid thread-local `ZSTD_DCtx`.
+        unsafe {
+            zstd_sys::ZSTD_DCtx_reset(
+                state.zstd_dctx,
+                zstd_sys::ZSTD_ResetDirective::ZSTD_reset_session_only,
+            );
+        }
+        let _guard = ResetGuard(state.zstd_dctx);
+        let mut input = zstd_sys::ZSTD_inBuffer { src: src.as_ptr().cast(), size: src.len(), pos: 0 };
+        let mut output = zstd_sys::ZSTD_outBuffer { dst: dst.as_mut_ptr().cast(), size: dst.len(), pos: 0 };
+        while output.pos < dst.len() {
+            let (prev_in, prev_out) = (input.pos, output.pos);
+            // SAFETY: `state.zstd_dctx`, `output.dst[..dst.len()]`, and `input.src[..src.len()]` are valid.
+            let rc = unsafe { zstd_sys::ZSTD_decompressStream(state.zstd_dctx, &mut output, &mut input) };
+            // SAFETY: `ZSTD_isError` and `ZSTD_getErrorCode` inspect the return code only.
+            if unsafe { zstd_sys::ZSTD_isError(rc) } != 0 {
+                if unsafe { zstd_sys::ZSTD_getErrorCode(rc) }
+                    == zstd_sys::ZSTD_ErrorCode::ZSTD_error_frameParameter_windowTooLarge
+                {
+                    return Ok(None);
+                }
+                return Err(CodecError::Zstd(rc));
+            }
+            if output.pos == dst.len() {
+                return Ok(Some(output.pos));
+            }
+            if rc == 0 || (input.pos == prev_in && output.pos == prev_out) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(output.pos))
+    })
+}
+
+/// Pure-Rust `ruzstd` implementation of [`zstd_prefix_into`] using [`ruzstd::decoding::FrameDecoder`]
+/// block-level decoding so single-segment frames yield their leading prefix after decoding only
+/// the blocks covering `dst.len()` (enabling sub-chunk prefix Range GETs on `wasm32` too).
+#[cfg(all(
+    feature = "zstd",
+    not(all(feature = "c-codecs", not(target_arch = "wasm32")))
+))]
+pub fn zstd_prefix_into(
+    src: &[u8],
+    dst: &mut [u8],
+    expected_frame_size: Option<usize>,
+) -> Result<Option<usize>, CodecError> {
+    use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
+    if !zstd_prefix_header_ready(src) {
+        return Ok(None);
+    }
+    let mut cursor = src;
+    let mut dec = FrameDecoder::new();
+    // Cap `max_window_size` BEFORE `init()` so a hostile 9-byte header cannot reserve 100 MiB
+    // inside `DecodeBuffer::reset` before `check_zstd_prefix_bounds` runs (important on wasm32).
+    let window_cap = expected_frame_size
+        .unwrap_or(dst.len())
+        .max(dst.len())
+        .max(128 * 1024) as u64;
+    dec.set_max_window_size(window_cap);
+    if dec.init(&mut cursor).is_err() {
+        return Ok(None);
+    }
+    let has_fcs = (src[4] >> 6) != 0 || (src[4] & 0x20) != 0;
+    let declared_fcs = dec.content_size();
+    if has_fcs && !check_zstd_prefix_bounds(declared_fcs, dst.len(), expected_frame_size)? {
+        return Ok(None);
+    }
+    if dst.is_empty() {
+        return Ok(Some(0));
+    }
+    let Ok(finished) = dec.decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBytes(dst.len()))
+    else {
+        return Ok(None);
+    };
+    if !finished {
+        // `FrameDecoder::collect` retains `window_size` bytes (the full FCS on single-segment
+        // frames) while `!is_finished()`. Since `zstd_prefix_header_ready` already verified
+        // `Content_Checksum_flag == 0`, feeding a 3-byte empty `Last_Block=1, Raw, Size=0`
+        // header cleanly finalizes the decoder so `collect()` drains the decoded prefix.
+        debug_assert_eq!(src[4] & 0x04, 0, "synthetic last block requires no checksum");
+        const EMPTY_LAST_RAW_BLOCK: [u8; 3] = [0x01, 0x00, 0x00];
+        if dec
+            .decode_blocks(&EMPTY_LAST_RAW_BLOCK[..], BlockDecodingStrategy::UptoBlocks(1))
+            .is_err()
+        {
+            return Ok(None);
+        }
+    }
+    let Some(buf) = dec.collect() else {
+        return Ok(None);
+    };
+    if finished && has_fcs && buf.len() as u64 != declared_fcs {
+        return Err(CodecError::SizeMismatch {
+            expected: usize::try_from(declared_fcs).unwrap_or(usize::MAX),
+            got: buf.len(),
+        });
+    }
+    if buf.len() < dst.len() {
+        return Ok(None);
+    }
+    dst.copy_from_slice(&buf[..dst.len()]);
+    Ok(Some(dst.len()))
+}
+
+#[cfg(not(feature = "zstd"))]
+pub fn zstd_prefix_into(
+    _src: &[u8],
+    _dst: &mut [u8],
+    _expected_frame_size: Option<usize>,
+) -> Result<Option<usize>, CodecError> {
+    Ok(None)
 }
 
 /// Decompress a Brotli stream into an owned `Vec<u8>`, enforcing an upper cap of `max_bytes`.

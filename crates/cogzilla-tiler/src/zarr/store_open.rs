@@ -303,7 +303,25 @@ async fn maybe_upgrade_kerchunk_parquet<S: ByteStore>(
 ) -> Result<OpenedHierarchy, ZarrError> {
     if hierarchy.open_mode == cogzilla_zarr::OpenMode::V2Consolidated
         && let Some(zmeta_bytes) = store.get(".zmetadata").await?
-        && is_kerchunk_parquet_store(manifest_uri, &zmeta_bytes)
+    {
+        return maybe_upgrade_kerchunk_parquet_from_bytes(
+            store,
+            manifest_uri,
+            hierarchy,
+            &zmeta_bytes,
+        );
+    }
+    Ok((hierarchy, None, None))
+}
+
+fn maybe_upgrade_kerchunk_parquet_from_bytes<S: ByteStore>(
+    store: &ByteStoreZarrAdapter<S>,
+    manifest_uri: &str,
+    hierarchy: Arc<ZarrHierarchy>,
+    zmeta_bytes: &[u8],
+) -> Result<OpenedHierarchy, ZarrError> {
+    if hierarchy.open_mode == cogzilla_zarr::OpenMode::V2Consolidated
+        && is_kerchunk_parquet_store(manifest_uri, zmeta_bytes)
     {
         #[cfg(not(feature = "parquet"))]
         return Err(ZarrError::UnsupportedOperation { detail: "Kerchunk Parquet reference stores require the parquet feature".into() });
@@ -315,7 +333,7 @@ async fn maybe_upgrade_kerchunk_parquet<S: ByteStore>(
             let mut pstore = super::kerchunk_parquet::ParquetRefStore::from_zmetadata_bytes(
                     inner,
                     manifest_uri,
-                    &zmeta_bytes,
+                    zmeta_bytes,
                 )?
                 .with_key_validator(validator);
             pstore.working_mem = match store {
@@ -332,6 +350,43 @@ async fn maybe_upgrade_kerchunk_parquet<S: ByteStore>(
         }
     }
     Ok((hierarchy, None, None))
+}
+
+fn format_conditional_root_validator(
+    uri: &str,
+    validator: Option<&cogzilla_io::RemoteValidator>,
+    byte_len: usize,
+) -> Option<String> {
+    let v = validator.filter(|v| v.is_present())?;
+    let http_uri = uri.strip_prefix("/vsicurl/").unwrap_or(uri);
+    let scheme = if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
+        "http"
+    } else {
+        "cloud"
+    };
+    let et = v.etag.as_deref().unwrap_or("");
+    let lm = v.last_modified.as_deref().unwrap_or("");
+    Some(format!("{scheme}:{et}:{lm}:{byte_len}"))
+}
+
+async fn fetch_cold_root_meta<S: ByteStore>(
+    store: &S,
+    uri: &str,
+    key: &str,
+) -> Result<Option<(bytes::Bytes, Option<cogzilla_io::RemoteValidator>)>, ZarrError> {
+    match store
+        .get_object_conditional(uri, cogzilla_zarr::MAX_DECODED_CHUNK_BYTES, None)
+        .await
+    {
+        Ok(cogzilla_io::ConditionalBytes::Modified { bytes, validator }) => {
+            Ok(Some((bytes, validator)))
+        }
+        Ok(cogzilla_io::ConditionalBytes::NotModified) => Err(ZarrError::UpstreamError {
+            key: cogzilla_io::redact_http_url(uri),
+            detail: "304 Not Modified for an unconditional read".into(),
+        }),
+        Err(err) => map_io_err(key.to_string(), err),
+    }
 }
 
 async fn open_byte_store_hierarchy<S: ByteStore>(
@@ -693,6 +748,8 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
             }
 
             let mut remote_root: Option<ZarrRootRevision> = None;
+            let mut prefetched_root: Option<(RootObject, bytes::Bytes)> = None;
+            let has_cached_entry = caches.hierarchies.contains(url);
             if *is_remote {
                 if cogzilla_zarr::is_kerchunk_json_path(base_uri) {
                     if let Some(v) = inner_store.head_validator(base_uri).await {
@@ -701,21 +758,90 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                             validator: Arc::from(v),
                         });
                     }
-                } else {
-                    for (meta_name, object) in [
-                        ("zarr.json", RootObject::ZarrJson),
-                        (".zmetadata", RootObject::ConsolidatedMetadata),
-                    ] {
-                        if let Some(v) = inner_store
-                            .head_validator(&format!("{base_uri}/{meta_name}"))
-                            .await
+                } else if has_cached_entry {
+                    let zarr_uri = format!("{base_uri}/zarr.json");
+                    let zmeta_uri = format!("{base_uri}/.zmetadata");
+                    // Only short-circuit with a single HEAD when the cached root is already v3
+                    // (`zarr.json`, highest precedence). For cached v2 stores, probe both in
+                    // parallel so a v2->v3 migration is never hidden across TTLs.
+                    if caches.hierarchies.cached_remote_root_object(url)
+                        == Some(RootObject::ZarrJson)
+                    {
+                        for (uri_cand, object) in [
+                            (zarr_uri.as_str(), RootObject::ZarrJson),
+                            (zmeta_uri.as_str(), RootObject::ConsolidatedMetadata),
+                        ] {
+                            if let Some(v) = inner_store.head_validator(uri_cand).await {
+                                remote_root = Some(ZarrRootRevision::Remote {
+                                    object,
+                                    validator: Arc::from(v),
+                                });
+                                break;
+                            }
+                        }
+                    } else {
+                        let (v_zarr, v_zmeta) = Box::pin(futures_util::future::join(
+                            inner_store.head_validator(&zarr_uri),
+                            inner_store.head_validator(&zmeta_uri),
+                        ))
+                        .await;
+                        if let Some((object, v)) = v_zarr
+                            .map(|v| (RootObject::ZarrJson, v))
+                            .or_else(|| v_zmeta.map(|v| (RootObject::ConsolidatedMetadata, v)))
                         {
                             remote_root = Some(ZarrRootRevision::Remote {
                                 object,
                                 validator: Arc::from(v),
                             });
-                            break;
                         }
+                    }
+                } else {
+                    // Cold remote open: race GET zarr.json + GET .zmetadata in a single RTT,
+                    // extracting the root validator from GET headers. Fall through from a
+                    // `zarr.json` error to `.zmetadata` only on auth/forbidden (e.g. S3 v2 store
+                    // without ListBucket returning 403 for missing keys), never on 5xx/timeout.
+                    let zarr_uri = format!("{base_uri}/zarr.json");
+                    let zmeta_uri = format!("{base_uri}/.zmetadata");
+                    let (r_zarr, r_zmeta) = Box::pin(futures_util::future::join(
+                        fetch_cold_root_meta(inner_store, &zarr_uri, "zarr.json"),
+                        fetch_cold_root_meta(inner_store, &zmeta_uri, ".zmetadata"),
+                    ))
+                    .await;
+                    let is_auth_fallthrough = |e: &ZarrError| {
+                        matches!(
+                            e,
+                            ZarrError::UpstreamRefused {
+                                status: 401 | 403,
+                                ..
+                            } | ZarrError::Forbidden(_)
+                        )
+                    };
+                    let winner = match (r_zarr, r_zmeta) {
+                        (Ok(Some(hit)), _) => Some((RootObject::ZarrJson, zarr_uri.as_str(), hit)),
+                        (Ok(None), Ok(Some(hit))) => {
+                            Some((RootObject::ConsolidatedMetadata, zmeta_uri.as_str(), hit))
+                        }
+                        (Err(e), Ok(Some(hit))) if is_auth_fallthrough(&e) => {
+                            Some((RootObject::ConsolidatedMetadata, zmeta_uri.as_str(), hit))
+                        }
+                        (Err(e), _) | (Ok(None), Err(e)) => return Err(e),
+                        (Ok(None), Ok(None)) => None,
+                    };
+                    if let Some((object, meta_uri, (bytes, val))) = winner {
+                        // Only attach a validator obtained from the same GET response as `bytes`
+                        // so a concurrent mutation between GET and a separate HEAD cannot pair
+                        // old metadata with a new validator.
+                        if let Some(v) = format_conditional_root_validator(
+                            meta_uri,
+                            val.as_ref(),
+                            bytes.len(),
+                        ) {
+                            remote_root = Some(ZarrRootRevision::Remote {
+                                object,
+                                validator: Arc::from(v),
+                            });
+                        }
+                        prefetched_root = Some((object, bytes));
                     }
                 }
             }
@@ -803,8 +929,28 @@ pub async fn open_store_and_hierarchy_with_ref<S: ByteStore>(
                 data_generation: cold_mgen,
             };
             let scoped_adapter = adapter.with_revision(&mutable_revision);
-            let open_res =
-                Box::pin(open_byte_store_hierarchy(&scoped_adapter, base_uri, inner_store)).await;
+            let open_res = match prefetched_root {
+                Some((RootObject::ZarrJson, bytes)) => {
+                    Box::pin(ZarrHierarchy::open_v3_from_bytes(&scoped_adapter, &bytes))
+                        .await
+                        .map(|h| (Arc::new(h), None, None))
+                }
+                Some((RootObject::ConsolidatedMetadata, bytes)) => {
+                    match ZarrHierarchy::open_v2_consolidated_from_bytes(&bytes) {
+                        Ok(h) => maybe_upgrade_kerchunk_parquet_from_bytes(
+                            &scoped_adapter,
+                            base_uri,
+                            Arc::new(h),
+                            &bytes,
+                        ),
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => {
+                    Box::pin(open_byte_store_hierarchy(&scoped_adapter, base_uri, inner_store))
+                        .await
+                }
+            };
             let (hierarchy, virtual_store, parquet_revalidator) = match open_res {
                 Ok(triple) => triple,
                 Err(ZarrError::NotAZarrStore { .. })

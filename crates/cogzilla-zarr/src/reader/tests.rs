@@ -3501,3 +3501,299 @@ async fn unsharded_decoded_cache_rejects_mismatched_payload_len_and_refetches() 
         );
     }
 }
+
+#[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn large_nd_zstd_chunk_caches_plane_only_and_separates_slices() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingDecodedStore {
+        inner: MemoryStore,
+        gets: AtomicUsize,
+        decoded: Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
+    }
+    impl ZarrStore for CountingDecodedStore {
+        fn get<'a>(&'a self, key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            self.gets.fetch_add(1, Ordering::Relaxed);
+            self.inner.get(key)
+        }
+        fn has_decoded_chunk_cache(&self) -> bool {
+            true
+        }
+        fn get_decoded_chunk_at(
+            &self,
+            key: &str,
+            _token: crate::DecodedChunkToken,
+        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
+            self.decoded.lock().unwrap().get(key).cloned()
+        }
+        fn put_decoded_chunk_at(
+            &self,
+            key: &str,
+            _token: crate::DecodedChunkToken,
+            entry: Arc<crate::ValidatedChunkEntry>,
+        ) {
+            self.decoded.lock().unwrap().insert(key.to_string(), entry);
+        }
+    }
+
+    // 4-D chunk [1, 16, 256, 128] int8 = 512 KiB decoded; 2-D plane = 32 KiB (1/16th).
+    let meta = ArrayMeta::from_v3_value(&serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [1, 16, 256, 128],
+        "data_type": "int8",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 16, 256, 128]}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "codecs": [
+            {"name": "bytes"},
+            {"name": "zstd", "configuration": {"level": 1, "checksum": false}}
+        ],
+        "fill_value": 0,
+        "dimension_names": ["time", "band", "y", "x"]
+    }))
+    .unwrap();
+
+    let plane_len = 256 * 128;
+    let mut raw_chunk = vec![0u8; 16 * plane_len];
+    for band in 0..16usize {
+        let val = (band as i8 + 1) as u8;
+        raw_chunk[band * plane_len..(band + 1) * plane_len].fill(val);
+    }
+    let compressed = cogzilla_codec::compress_zstd(&raw_chunk, 1).unwrap();
+    let mut inner = MemoryStore::new();
+    inner.insert("c/0/0/0/0", compressed);
+    let store = CountingDecodedStore {
+        inner,
+        gets: AtomicUsize::new(0),
+        decoded: Mutex::new(HashMap::new()),
+    };
+    let dims = arrange_dims(&meta).unwrap();
+    let grid = ChunkGridDims {
+        ifd_w: 128,
+        ifd_h: 256,
+        tile_w: 128,
+        tile_h: 256,
+    };
+    let caps = ZarrCaps::default();
+    let req = ChunkCoordsReadRequest {
+        array_prefix: "",
+        meta: &meta,
+        grid,
+        coords: &[(0, 0)],
+        max_concurrency: 4,
+        caps: &caps,
+        nodata_override: None,
+    };
+
+    // Read band 0: caches only the 32 KiB plane (not the full 512 KiB chunk).
+    let b0 = read_chunk_coords_with_slices_and_caps(
+        &store,
+        &req,
+        &dims,
+        &[(0, 0), (1, 0)],
+        &CancelProbe::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(b0[0].as_ref().unwrap().data.as_f32_slice().unwrap()[0], 1.0);
+    assert_eq!(store.gets.load(Ordering::Relaxed), 1);
+    {
+        let map = store.decoded.lock().unwrap();
+        assert_eq!(map.len(), 1);
+        let entry = map.values().next().unwrap();
+        assert_eq!(entry.payload.len(), plane_len);
+    }
+
+    // Re-read band 0: served from plane-scoped decoded cache with 0 additional fetches.
+    let b0_warm = read_chunk_coords_with_slices_and_caps(
+        &store,
+        &req,
+        &dims,
+        &[(0, 0), (1, 0)],
+        &CancelProbe::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(b0_warm[0].as_ref().unwrap().data.as_f32_slice().unwrap()[0], 1.0);
+    assert_eq!(store.gets.load(Ordering::Relaxed), 1);
+
+    // Read band 5: distinct slice key, returns band 5 values without colliding with band 0.
+    let b5 = read_chunk_coords_with_slices_and_caps(
+        &store,
+        &req,
+        &dims,
+        &[(0, 0), (1, 5)],
+        &CancelProbe::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(b5[0].as_ref().unwrap().data.as_f32_slice().unwrap()[0], 6.0);
+    assert_eq!(store.decoded.lock().unwrap().len(), 2);
+}
+
+#[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn sharded_zstd_prefix_populates_plane_cache_and_saves_range_bytes() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Build a 1-inner-chunk sharded v3 file ([1, 64, 128, 128] int8 = 1 MiB decoded, > 256 KiB compressed).
+    let plane_len = 128 * 128;
+    let mut raw_inner = vec![0u8; 64 * plane_len];
+    raw_inner[..plane_len].fill(42u8);
+    let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+    for byte in &mut raw_inner[plane_len..] {
+        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        *byte = (z ^ (z >> 31)) as u8;
+    }
+    let compressed = cogzilla_codec::compress_zstd(&raw_inner, 1).unwrap();
+    assert!(compressed.len() > 512 * 1024, "test inner chunk must exceed 512 KiB compressed");
+
+    let mut shard = compressed.clone();
+    let mut index = Vec::with_capacity(20);
+    index.extend_from_slice(&0u64.to_le_bytes());
+    index.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+    let crc = crc32c::crc32c(&index);
+    index.extend_from_slice(&crc.to_le_bytes());
+    shard.extend_from_slice(&index);
+
+    struct PrefixTrackingShardStore {
+        shard: Vec<u8>,
+        range_bytes: AtomicU64,
+        decoded: Mutex<HashMap<String, Arc<crate::ValidatedChunkEntry>>>,
+    }
+    impl ZarrStore for PrefixTrackingShardStore {
+        fn get<'a>(&'a self, _key: &'a str) -> crate::BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+            Box::pin(async { Ok(Some(self.shard.clone())) })
+        }
+        fn get_suffix_with_size_and_validator<'a>(
+            &'a self,
+            _key: &'a str,
+            suffix_bytes: u64,
+        ) -> crate::BoxFuture<'a, Result<Option<crate::store::SuffixWithSizeAndValidator>, ZarrError>> {
+            let total = self.shard.len() as u64;
+            let keep = (suffix_bytes as usize).min(self.shard.len());
+            let tail = self.shard[self.shard.len() - keep..].to_vec();
+            Box::pin(async move { Ok(Some((tail, total, Some("v1".into())))) })
+        }
+        fn get_ranges_for_key_validated<'a>(
+            &'a self,
+            _key: &'a str,
+            ranges: &'a [(u64, u64)],
+            _validator: Option<&'a str>,
+        ) -> crate::BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+            let mut out = Vec::with_capacity(ranges.len());
+            for &(s, len) in ranges {
+                self.range_bytes.fetch_add(len, Ordering::Relaxed);
+                out.push(Some(self.shard[s as usize..(s + len) as usize].to_vec()));
+            }
+            Box::pin(async move { Ok(out) })
+        }
+        fn has_decoded_chunk_cache(&self) -> bool {
+            true
+        }
+        fn get_decoded_chunk_at(
+            &self,
+            key: &str,
+            _token: crate::DecodedChunkToken,
+        ) -> Option<Arc<crate::ValidatedChunkEntry>> {
+            self.decoded.lock().unwrap().get(key).cloned()
+        }
+        fn put_decoded_chunk_at(
+            &self,
+            key: &str,
+            _token: crate::DecodedChunkToken,
+            entry: Arc<crate::ValidatedChunkEntry>,
+        ) {
+            self.decoded.lock().unwrap().insert(key.to_string(), entry);
+        }
+    }
+
+    let meta = ArrayMeta::from_v3_value(&serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [1, 64, 128, 128],
+        "data_type": "int8",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 64, 128, 128]}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "codecs": [{
+            "name": "sharding_indexed",
+            "configuration": {
+                "chunk_shape": [1, 64, 128, 128],
+                "codecs": [
+                    {"name": "bytes"},
+                    {"name": "zstd", "configuration": {"level": 1, "checksum": false}}
+                ],
+                "index_codecs": [
+                    {"name": "bytes", "configuration": {"endian": "little"}},
+                    {"name": "crc32c"}
+                ],
+                "index_location": "end"
+            }
+        }],
+        "fill_value": 0,
+        "dimension_names": ["time", "band", "y", "x"]
+    }))
+    .unwrap();
+
+    let store = PrefixTrackingShardStore {
+        shard,
+        range_bytes: AtomicU64::new(0),
+        decoded: Mutex::new(HashMap::new()),
+    };
+    let dims = arrange_dims(&meta).unwrap();
+    let req = ChunkCoordsReadRequest {
+        array_prefix: "",
+        meta: &meta,
+        grid: ChunkGridDims { ifd_w: 128, ifd_h: 128, tile_w: 128, tile_h: 128 },
+        coords: &[(0, 0)],
+        max_concurrency: 4,
+        caps: &ZarrCaps::default(),
+        nodata_override: None,
+    };
+
+    // Cold read fetches only the ~128 KiB prefix (< compressed.len() / 2) and caches the 16 KiB plane.
+    let b0 = read_chunk_coords_with_slices_and_caps(
+        &store,
+        &req,
+        &dims,
+        &[(0, 0), (1, 0)],
+        &CancelProbe::default(),
+    )
+    .await
+    .unwrap();
+    assert!(b0[0].as_ref().unwrap().data.as_f32_slice().unwrap().iter().all(|&v| v == 42.0));
+    let fetched = store.range_bytes.load(Ordering::Relaxed);
+    assert!(
+        fetched > 0 && fetched < (compressed.len() as u64) / 2,
+        "expected sub-chunk prefix read, fetched {fetched} vs full {}",
+        compressed.len()
+    );
+    {
+        let map = store.decoded.lock().unwrap();
+        assert_eq!(map.len(), 1);
+        let entry = map.values().next().unwrap();
+        assert_eq!(entry.payload.len(), plane_len);
+        assert_eq!(entry.validator.as_deref(), Some("v1"));
+    }
+
+    // Second read hits the plane-scoped decoded cache with 0 additional range bytes!
+    let b0_warm = read_chunk_coords_with_slices_and_caps(
+        &store,
+        &req,
+        &dims,
+        &[(0, 0), (1, 0)],
+        &CancelProbe::default(),
+    )
+    .await
+    .unwrap();
+    assert!(b0_warm[0].as_ref().unwrap().data.as_f32_slice().unwrap().iter().all(|&v| v == 42.0));
+    assert_eq!(store.range_bytes.load(Ordering::Relaxed), fetched);
+}

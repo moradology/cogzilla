@@ -87,6 +87,43 @@ impl<S: ByteStore> ZarrStore for ByteStoreZarrAdapter<S> {
         }
     }
 
+    fn claim_decoded_chunks_at<'a>(
+        &'a self,
+        keys: &[String],
+        token: DecodedChunkToken,
+    ) -> Option<Vec<cogzilla_zarr::DecodedChunkClaim<'a>>> {
+        match self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::Local { .. } => None,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            Self::ByteStore {
+                base_uri,
+                caches,
+                revision,
+                ..
+            } => {
+                if !caches.decoded_chunks.is_enabled() {
+                    return None;
+                }
+                let scope = revision.as_deref().map(ZarrSourceRevision::cache_scope_key);
+                let group = scoped_cache_key(base_uri, scope.as_deref());
+                let scoped_keys: Vec<Arc<str>> = keys
+                    .iter()
+                    .map(|key| {
+                        let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                        Arc::from(scoped_cache_key(&uri, scope.as_deref()))
+                    })
+                    .collect();
+                caches
+                    .decoded_chunks
+                    .claim_many(&group, &scoped_keys, token.clear_epoch)
+            }
+            #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+            Self::ByteStore { .. } => None,
+            Self::Virtual(vs) => vs.claim_decoded_chunks_at(keys, token),
+        }
+    }
+
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         match self {
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

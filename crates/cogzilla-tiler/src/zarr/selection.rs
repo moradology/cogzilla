@@ -372,6 +372,13 @@ fn parse_and_validate_sel(
     Ok(specs)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ZarrCoordCacheCtx<'a> {
+    pub(crate) caches: &'a crate::zarr::cache::ZarrCaches,
+    pub(crate) url: Option<&'a str>,
+    pub(crate) revision: &'a crate::zarr::cache::ZarrSourceRevision,
+}
+
 async fn resolve_pinned_dim_index<Z: ZarrStore>(
     store: &Z,
     hierarchy: &ZarrHierarchy,
@@ -379,6 +386,7 @@ async fn resolve_pinned_dim_index<Z: ZarrStore>(
     spec: &cogzilla_zarr::SelDimSpec,
     decode_times: bool,
     multi_err_suffix: &str,
+    cache_ctx: Option<ZarrCoordCacheCtx<'_>>,
 ) -> Result<u64, ZarrError> {
     let dim = &spec.dim;
     let (coord_meta, coord_prefix) = find_coord_meta(hierarchy, group, dim);
@@ -388,7 +396,14 @@ async fn resolve_pinned_dim_index<Z: ZarrStore>(
             spec.values
         ),
     })?;
-    let vals = read_coord_1d_values(store, &coord_prefix, coord_meta).await?;
+    let vals = match cache_ctx {
+        Some(ctx) => {
+            ctx.caches
+                .read_coord_1d_cached(ctx.url, ctx.revision, store, &coord_prefix, coord_meta)
+                .await?
+        }
+        None => std::sync::Arc::new(read_coord_1d_values(store, &coord_prefix, coord_meta).await?),
+    };
     let cf = if decode_times && !coord_meta.is_string() {
         CfTimeUnits::from_meta(coord_meta)?
     } else {
@@ -435,6 +450,14 @@ pub(crate) async fn resolve_non_spatial_slices_with_pins<Z: ZarrStore>(
     params: &ZarrNonSpatialSliceParams<'_, Z>,
     pinned_indices: &[(String, u64)],
 ) -> Result<Vec<(usize, u64)>, ZarrError> {
+    resolve_non_spatial_slices_with_pins_cached(params, pinned_indices, None).await
+}
+
+pub(crate) async fn resolve_non_spatial_slices_with_pins_cached<Z: ZarrStore>(
+    params: &ZarrNonSpatialSliceParams<'_, Z>,
+    pinned_indices: &[(String, u64)],
+    cache_ctx: Option<ZarrCoordCacheCtx<'_>>,
+) -> Result<Vec<(usize, u64)>, ZarrError> {
     let ZarrNonSpatialSliceParams {
         store,
         hierarchy,
@@ -475,7 +498,11 @@ pub(crate) async fn resolve_non_spatial_slices_with_pins<Z: ZarrStore>(
         return Ok(Vec::new());
     }
 
-    let mut pinned = Vec::with_capacity(dims.non_spatial.len());
+    enum DimPlan<'a> {
+        Fixed(usize, u64),
+        Resolve(usize, &'a cogzilla_zarr::SelDimSpec),
+    }
+    let mut plans = Vec::with_capacity(dims.non_spatial.len());
     let mut missing: Vec<(String, u64)> = Vec::new();
     for ns in &dims.non_spatial {
         if let Some(&(_, idx)) = ns
@@ -492,22 +519,13 @@ pub(crate) async fn resolve_non_spatial_slices_with_pins<Z: ZarrStore>(
                     ),
                 });
             }
-            pinned.push((ns.axis, idx));
+            plans.push(DimPlan::Fixed(ns.axis, idx));
         } else if let Some(spec) = ns.name.as_deref().and_then(|d| specs.iter().find(|s| s.dim == d)) {
-            let idx = resolve_pinned_dim_index(
-                store,
-                hierarchy,
-                group,
-                spec,
-                decode_times,
-                "via 'sel'; single-band raster operation requires a single pinned value",
-            )
-            .await?;
-            pinned.push((ns.axis, idx));
+            plans.push(DimPlan::Resolve(ns.axis, spec));
         } else if rank == 3 {
-            pinned.push((ns.axis, bidx_0based.unwrap_or(0)));
+            plans.push(DimPlan::Fixed(ns.axis, bidx_0based.unwrap_or(0)));
         } else if ns.len == 1 {
-            pinned.push((ns.axis, 0));
+            plans.push(DimPlan::Fixed(ns.axis, 0));
         } else {
             missing.push((ns.name.clone().unwrap_or_else(|| format!("axis_{}", ns.axis)), ns.len));
         }
@@ -517,7 +535,26 @@ pub(crate) async fn resolve_non_spatial_slices_with_pins<Z: ZarrStore>(
             format_missing_pins_err(store, group, rank, var_name, &missing, decode_times, "non-spatial").await,
         );
     }
-    Ok(pinned)
+    let resolved = futures_util::future::try_join_all(plans.into_iter().map(|plan| async move {
+        match plan {
+            DimPlan::Fixed(axis, idx) => Ok::<_, ZarrError>((axis, idx)),
+            DimPlan::Resolve(axis, spec) => {
+                let idx = resolve_pinned_dim_index(
+                    store,
+                    hierarchy,
+                    group,
+                    spec,
+                    decode_times,
+                    "via 'sel'; single-band raster operation requires a single pinned value",
+                    cache_ctx,
+                )
+                .await?;
+                Ok((axis, idx))
+            }
+        }
+    }))
+    .await?;
+    Ok(resolved)
 }
 
 pub fn find_coord_meta<'a>(
@@ -641,6 +678,7 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
                 spec,
                 decode_times,
                 "via sel=; non-temporal dimensions require a single pinned value",
+                None,
             )
             .await?;
             pinned.push((ns.axis, idx));
@@ -844,6 +882,14 @@ pub(crate) async fn resolve_zarr_selection_with_pins<Z: ZarrStore>(
     params: &ZarrSelectionParams<'_, Z>,
     pinned_indices: &[(String, u64)],
 ) -> Result<ZarrBandSelection, ZarrError> {
+    resolve_zarr_selection_with_pins_cached(params, pinned_indices, None).await
+}
+
+pub(crate) async fn resolve_zarr_selection_with_pins_cached<Z: ZarrStore>(
+    params: &ZarrSelectionParams<'_, Z>,
+    pinned_indices: &[(String, u64)],
+    cache_ctx: Option<ZarrCoordCacheCtx<'_>>,
+) -> Result<ZarrBandSelection, ZarrError> {
     let ZarrSelectionParams {
         store,
         hierarchy,
@@ -865,7 +911,7 @@ pub(crate) async fn resolve_zarr_selection_with_pins<Z: ZarrStore>(
                 detail: "parameter 'trend_unit' requires 'temporal_op'".into(),
             });
         }
-        let pinned = resolve_non_spatial_slices_with_pins(
+        let pinned = resolve_non_spatial_slices_with_pins_cached(
             &ZarrNonSpatialSliceParams {
                 store,
                 hierarchy,
@@ -878,6 +924,7 @@ pub(crate) async fn resolve_zarr_selection_with_pins<Z: ZarrStore>(
                 decode_times,
             },
             pinned_indices,
+            cache_ctx,
         )
         .await?;
         return Ok(ZarrBandSelection::Single(pinned));

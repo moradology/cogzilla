@@ -1057,6 +1057,15 @@ impl ZarrStore for IcechunkStore {
             .put_decoded_chunk_at(&self.decoded_cache_key(key), token, entry);
     }
 
+    fn claim_decoded_chunks_at<'a>(
+        &'a self,
+        keys: &[String],
+        token: crate::DecodedChunkToken,
+    ) -> Option<Vec<crate::DecodedChunkClaim<'a>>> {
+        let scoped: Vec<String> = keys.iter().map(|k| self.decoded_cache_key(k)).collect();
+        self.backing.claim_decoded_chunks_at(&scoped, token)
+    }
+
     fn get_resolved_store_key<'a>(
         &'a self,
         key: &'a str,
