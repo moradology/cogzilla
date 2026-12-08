@@ -452,3 +452,98 @@ fn lzw_12bit_batch_path_matches_single_code_reference() {
         assert_eq!(out_trunc.as_slice(), &expected[..trunc]);
     }
 }
+
+/// Minimal TIFF MSB-first (early-change) LZW encoder for property testing.
+fn encode_tiff_lzw(data: &[u8]) -> Vec<u8> {
+    use std::collections::HashMap;
+    let mut codes: Vec<(u16, u8)> = Vec::with_capacity(data.len() + 2);
+    let mut table: HashMap<(u16, u8), u16> = HashMap::new();
+    let mut width: u8 = 9;
+    let mut next_code: u16 = FIRST_CODE;
+
+    codes.push((CLEAR_CODE, width));
+    if let Some((&first, rest)) = data.split_first() {
+        let mut prefix = first as u16;
+        for &byte in rest {
+            if let Some(&existing) = table.get(&(prefix, byte)) {
+                prefix = existing;
+            } else {
+                codes.push((prefix, width));
+                table.insert((prefix, byte), next_code);
+                next_code += 1;
+                // Decoder inserts one code behind the encoder, so early-change bumps
+                // width after the encoder inserts `(1 << width) - 1` (next_code == 1 << width).
+                if next_code == (1u16 << width) && width < 12 {
+                    width += 1;
+                } else if next_code == (MAX_TABLE as u16) - 1 {
+                    codes.push((CLEAR_CODE, width));
+                    table.clear();
+                    width = 9;
+                    next_code = FIRST_CODE;
+                }
+                prefix = byte as u16;
+            }
+        }
+        codes.push((prefix, width));
+    }
+    codes.push((EOI_CODE, width));
+    pack_lzw_codes(&codes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn lzw_payload_strategy() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            // Arbitrary byte payloads (short to medium)
+            proptest::collection::vec(any::<u8>(), 0..=512),
+            // Repetitive / structured payloads that build long dictionary chains and 12-bit codes
+            (
+                proptest::collection::vec(any::<u8>(), 1..=16),
+                1usize..=64,
+            )
+                .prop_map(|(pat, reps)| {
+                    let mut out = Vec::with_capacity(pat.len() * reps);
+                    for i in 0..reps {
+                        for &b in &pat {
+                            out.push(b.wrapping_add((i & 3) as u8));
+                        }
+                    }
+                    out
+                }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn lzw_encode_decode_roundtrip_matches_reference(data in lzw_payload_strategy()) {
+            let encoded = encode_tiff_lzw(&data);
+            let mut dec = LzwDecoder::new();
+            let mut out = vec![0xAAu8; data.len()];
+            let got = dec.decode_into(&encoded, &mut out, false)
+                .expect("valid TIFF LZW stream must decode");
+            prop_assert_eq!(got, data.len());
+            prop_assert_eq!(&out, &data);
+
+            let ref_out = reference_lzw_decode_single_code(&encoded, data.len().max(1))
+                .expect("reference single-code decoder must succeed");
+            prop_assert_eq!(&ref_out, &data);
+        }
+
+        #[test]
+        fn lzw_hostile_random_streams_never_panic_or_oob(
+            src in proptest::collection::vec(any::<u8>(), 0..=256),
+            out_len in 0usize..=512,
+        ) {
+            let mut dec = LzwDecoder::new();
+            let mut out = vec![0x5Au8; out_len];
+            match dec.decode(&src, &mut out) {
+                Ok(n) => prop_assert!(n <= out_len),
+                Err(CodecError::Lzw(_)) => {}
+                Err(other) => prop_assert!(false, "unexpected error: {other:?}"),
+            }
+        }
+    }
+}

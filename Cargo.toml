@@ -175,6 +175,7 @@ wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Blob", "Window", "WorkerGlobalScope", "Headers", "Request", "RequestCache", "RequestInit", "RequestMode", "Response"] }
+proptest = "1"
 
 [profile.release]
 opt-level = 3

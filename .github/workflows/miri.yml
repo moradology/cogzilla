@@ -1,0 +1,46 @@
+name: Miri
+
+# Nightly undefined-behavior check over the pure-Rust unsafe decode and render code
+# (LZW decoder, predictors, slab allocators, and pixel/terrain kernels).
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: miri-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: ""
+  # Override root rust-toolchain.toml (1.100.1) so Miri runs on nightly.
+  RUSTUP_TOOLCHAIN: nightly
+  # Disable Miri's filesystem/env isolation (used by proptest/test harness) and keep
+  # property test case counts fast under interpretation.
+  MIRIFLAGS: "-Zmiri-disable-isolation"
+  PROPTEST_CASES: "8"
+
+jobs:
+  miri:
+    name: Miri (cogzilla-codec & cogzilla-kernel pure-Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: miri
+      - name: Setup Miri sysroot
+        run: cargo miri setup
+      - name: Miri test cogzilla-codec (--no-default-features)
+        run: cargo miri test -p cogzilla-codec --no-default-features --lib --locked
+      - name: Miri test cogzilla-kernel (--no-default-features)
+        run: cargo miri test -p cogzilla-kernel --no-default-features --lib --locked

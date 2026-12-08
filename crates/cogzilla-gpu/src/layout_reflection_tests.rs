@@ -25,8 +25,17 @@ use crate::stats::{PartialStats, ResolvedStats, StatsParams};
 use wgpu::naga::{self, ScalarKind, TypeInner};
 
 fn parse_shader(name: &str, source: &str) -> naga::Module {
-    naga::front::wgsl::parse_str(source)
-        .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)))
+    let module = naga::front::wgsl::parse_str(source)
+        .unwrap_or_else(|error| panic!("{name}: {}", error.emit_to_string(source)));
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::default(),
+    )
+    .validate(&module)
+    .unwrap_or_else(|error| {
+        panic!("{name}: naga validation failed: {}", error.emit_to_string(source))
+    });
+    module
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,4 +376,24 @@ layout_tests! {
     layout_gpu_instr: GpuInstr { opcode, imm_u32, imm_f32, _pad }
         => EXPR_WGSL(0, 4), WEIGHTED_EXPR_WGSL(0, 3);
     layout_jpeg_params: JpegParams { width, height, mcu_w, mcu_h } => JPEG_DCT_WGSL(0, 0);
+}
+
+#[test]
+fn all_composed_wgsl_shaders_pass_naga_validator() {
+    let shaders: [(&str, &str); 11] = [
+        ("COLORMAP_WGSL", crate::shaders::COLORMAP_WGSL),
+        ("BATCH_TILE_WGSL", crate::shaders::BATCH_TILE_WGSL),
+        ("TERRAIN_WGSL", crate::shaders::TERRAIN_WGSL),
+        ("EXPR_WGSL", crate::shaders::EXPR_WGSL.as_str()),
+        ("SPECKLE_WGSL", crate::shaders::SPECKLE_WGSL),
+        ("MOSAIC_WGSL", crate::shaders::MOSAIC_WGSL),
+        ("WEIGHTED_EXPR_WGSL", crate::shaders::WEIGHTED_EXPR_WGSL.as_str()),
+        ("JPEG_DCT_WGSL", crate::shaders::JPEG_DCT_WGSL),
+        ("STATS_WGSL", crate::shaders::STATS_WGSL),
+        ("WEIGHTED_STATS_WGSL", crate::shaders::WEIGHTED_STATS_WGSL),
+        ("TEMPORAL_WELFORD_WGSL", crate::shaders::TEMPORAL_WELFORD_WGSL),
+    ];
+    for (name, source) in shaders {
+        let _ = parse_shader(name, source);
+    }
 }
