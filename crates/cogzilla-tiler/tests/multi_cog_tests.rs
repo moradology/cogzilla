@@ -219,7 +219,19 @@ async fn multi_cog_tile_render_formats_png_raw_f32_raw_f64_and_npy() {
         })
         .await
         .unwrap();
-    assert!(png.starts_with(b"\x89PNG"));
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let (pw, ph, rgba) =
+        cogzilla_codec::png::decode_png_rgba(&png).expect("PNG tile should decode cleanly");
+    assert_eq!((pw, ph), (256, 256), "unexpected PNG tile dimensions");
+    assert_eq!(rgba.len(), 256 * 256 * 4);
+    // R=50, G=100, B=150 rescaled linearly across [0, 255] -> exact RGBA [50, 100, 150, 255].
+    for (idx, px) in rgba.chunks_exact(4).enumerate() {
+        assert_eq!(
+            px,
+            [50, 100, 150, 255],
+            "decoded PNG pixel {idx} mismatch"
+        );
+    }
 
     // RawF64 MultiBand tile (3 bands * 256*256 * 8 bytes)
     let raw_f64 = reader

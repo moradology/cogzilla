@@ -48,14 +48,35 @@ fn compute_f32_band_stats_with_context_matches_analytical_values() {
 fn compute_f32_band_stats_with_gpu_none_handles_all_nan_and_empty() {
     let opts = default_opts();
 
-    // All-NaN / non-finite input produces empty band stats with all pixels masked.
-    let all_nan = compute_f32_band_stats_with_gpu(None, &[f32::NAN, f32::INFINITY], "b2", &opts);
-    assert_eq!(all_nan["valid_pixels"], 0);
-    assert_eq!(all_nan["masked_pixels"], 2);
-    assert_eq!(all_nan["valid_percent"], 0.0);
-    assert!(all_nan["min"].is_null());
-    assert!(all_nan["std"].is_null());
-    assert_eq!(all_nan["description"], "b2");
+    // Non-finite IEEE-754 samples (NaN, +Inf, -Inf) are treated as masked/invalid pixels
+    // (consistent with `f32::is_finite()` filtering in raster statistics), so an all-non-finite
+    // band produces 0 valid pixels and null summary moments.
+    let all_non_finite = compute_f32_band_stats_with_gpu(
+        None,
+        &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+        "b2",
+        &opts,
+    );
+    assert_eq!(all_non_finite["valid_pixels"], 0);
+    assert_eq!(all_non_finite["masked_pixels"], 3);
+    assert_eq!(all_non_finite["valid_percent"], 0.0);
+    assert!(all_non_finite["min"].is_null());
+    assert!(all_non_finite["std"].is_null());
+    assert_eq!(all_non_finite["description"], "b2");
+
+    // Mixed finite + non-finite input excludes +Inf/-Inf/NaN from statistics and counts them as masked.
+    let mixed = compute_f32_band_stats_with_gpu(
+        None,
+        &[10.0, f32::INFINITY, 30.0, f32::NEG_INFINITY, f32::NAN],
+        "b2_mixed",
+        &opts,
+    );
+    assert_eq!(mixed["valid_pixels"], 2);
+    assert_eq!(mixed["masked_pixels"], 3);
+    assert_eq!(mixed["valid_percent"], 40.0);
+    assert_eq!(mixed["min"], 10.0);
+    assert_eq!(mixed["max"], 30.0);
+    assert_eq!(mixed["mean"], 20.0);
 
     // Empty slice.
     let empty = compute_f32_band_stats_with_gpu(None, &[], "empty", &opts);
