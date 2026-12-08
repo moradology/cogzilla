@@ -27,7 +27,10 @@ pub const MOSAIC_SCENES_AHEAD: usize = cogzilla_tiler::MOSAIC_SCENES_AHEAD;
 
 
 /// Shared startup configuration for `cogzilla-server` and `cogzilla-lambda`.
-#[derive(Debug, Clone)]
+/// `Default` is an all-empty configuration for struct-update syntax
+/// (`EngineBootConfig { proj_network: true, ..Default::default() }`); servers should start from
+/// `Config::engine_boot_config`.
+#[derive(Debug, Clone, Default)]
 pub struct EngineBootConfig {
     pub cache_mb: usize,
     pub tile_cache_mb: usize,
@@ -1416,7 +1419,7 @@ fn load_proj_grids(cfg: &EngineBootConfig) -> (cogzilla_tiler::shift_grid::Shift
     let network = if cfg.proj_network {
         let store = match cfg.proj_network_url.as_deref() {
             Some(url) => ProjGridStore::with_base(url).map_err(|e| errors.push(e.to_string())).ok(),
-            None => Some(ProjGridStore::cdn()),
+            None => ProjGridStore::cdn().map_err(|e| errors.push(e.to_string())).ok(),
         };
         store.map(|s| Arc::new(RemoteGtg::new(s)))
     } else {

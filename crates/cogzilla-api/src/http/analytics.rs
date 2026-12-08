@@ -315,6 +315,7 @@ pub(super) async fn handle_mosaic_catalog_profile(
             } else { None }
             .ok_or_else(|| TilerError::NotFound("profile transect is completely outside mosaic bounds".into()))?;
             let cog = engine.store.open_uri(&first_url).await.map_err(|e| crate::engine::asset_fetch_error(&first_url, e))?;
+            engine.tiler.prepare_grids(&cog).await;
             discretize_cog_profile(&engine.tiler, &cog, &norm_parts, is_multi, &ProfileSampling::NativeGrid)?
         }
         ref sampling => discretize_non_native(&norm_parts, is_multi, sampling)?,

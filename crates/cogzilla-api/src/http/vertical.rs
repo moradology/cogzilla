@@ -1,20 +1,27 @@
 //! `?vertical_datum=` on DEM outputs (#789): heights of terrain-encoded tiles, raw elevation
 //! `.tif` / `.npy` tiles, and `/point` values move from the dataset's vertical datum to the
 //! requested one. Requests without the parameter never reach this module.
+//!
+//! The correction applies to one identified elevation band of one dataset, in that band's own
+//! units: feet and scaled (`unscale=false`) integer counts get the delta converted, never a
+//! raw metre value added.
 
 use crate::engine::TileEngine;
 use crate::http::query::ParsedQuery;
 use bytes::Bytes;
-use cogzilla_tiler::vertical::{ElevationOutput, dataset_vertical_datum, shift_elevation_output};
+use cogzilla_tiler::vertical::{ElevationOutput, ShiftOptions, SourceHeights, dataset_heights, shift_elevation_output};
 use cogzilla_tiler::{CrsModel, OpenedCog, OutputFormat, TilerError, VerticalDatum};
+use std::sync::Arc;
+
+fn refuse(msg: &str) -> TilerError {
+    TilerError::BadRequest(format!("vertical_datum: {msg}"))
+}
 
 /// Which elevation output a tile request renders, or `400` when it renders something else.
 pub(super) fn tile_elevation_output(pq: &ParsedQuery, fmt: OutputFormat, ct: &str, auto_fmt: bool) -> Result<ElevationOutput, TilerError> {
     use cogzilla_tiler::algorithms::AlgorithmId;
     let unsupported = || {
-        TilerError::BadRequest(
-            "vertical_datum applies to elevation outputs only: algorithm=terrarium|terrainrgb as .png, raw .tif / .npy tiles, and /point".into(),
-        )
+        refuse("applies to elevation outputs only: algorithm=terrarium|terrainrgb as .png, raw .tif / .npy tiles, and /point")
     };
     if auto_fmt {
         return Err(unsupported());
@@ -33,21 +40,47 @@ pub(super) fn tile_elevation_output(pq: &ParsedQuery, fmt: OutputFormat, ct: &st
     }
 }
 
-/// Lon/lat box of `bbox` in `crs`, sampled on a 9×9 lattice with a small margin.
-fn lonlat_box(crs: &CrsModel, bbox: [f64; 4]) -> Option<[f64; 4]> {
-    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    for i in 0..=8 {
-        for j in 0..=8 {
-            let x = bbox[0] + (bbox[2] - bbox[0]) * f64::from(i) / 8.0;
-            let y = bbox[1] + (bbox[3] - bbox[1]) * f64::from(j) / 8.0;
-            let (lon, lat) = crs.to_lonlat_deg(x, y);
-            if lon.is_finite() && lat.is_finite() {
-                b = [b[0].min(lon), b[1].min(lat), b[2].max(lon), b[3].max(lat)];
-            }
-        }
+/// The one elevation band a `vertical_datum` request corrects, with the conversion from metres
+/// to that band's output units.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Elevation {
+    /// 0-based band of the dataset.
+    pub(super) band: usize,
+    heights: SourceHeights,
+    /// Output units per metre: `1 / (unit_m · scale)` (scale only when not unscaled).
+    per_metre: f64,
+}
+
+/// Identify the elevation band: one dataset, no band math, and one band (the only band, or
+/// the single `bidx`). Mixed or derived values would otherwise get the wrong correction.
+pub(super) fn elevation_band(pq: &ParsedQuery, cogs: &[Arc<OpenedCog>]) -> Result<Elevation, TilerError> {
+    let [cog] = cogs else {
+        return Err(refuse("needs exactly one dataset (one url)"));
+    };
+    if pq.expr_raw.is_some() {
+        return Err(refuse("cannot be combined with expression (the correction applies to a source band before band math)"));
     }
-    let m = 0.01;
-    b[0].is_finite().then_some([b[0] - m, b[1] - m, b[2] + m, b[3] + m])
+    let data_bands = crate::http::format::data_band_count(cog.index.full_res()) as usize;
+    let band = match pq.bidx[..] {
+        [] if data_bands == 1 => 0,
+        [b] if b >= 1 && usize::from(b) <= data_bands => usize::from(b) - 1,
+        _ => return Err(refuse("needs a single elevation band: a one-band dataset, or bidx=<band>")),
+    };
+    let heights = dataset_heights(&cog.index.geo_keys)?;
+    let scale = if pq.unscale { 1.0 } else { cog.index.scales_f64.get(band).copied().unwrap_or(1.0) };
+    if !scale.is_finite() || scale == 0.0 {
+        return Err(refuse("the band's scale is zero or not finite"));
+    }
+    Ok(Elevation { band, heights, per_metre: 1.0 / (heights.unit_m * scale) })
+}
+
+/// Lon/lat of the centres of a `w`×`h` grid over `bbox` in `crs`, row-major.
+fn pixel_lonlats(crs: &CrsModel, bbox: [f64; 4], w: usize, h: usize) -> Vec<(f64, f64)> {
+    let (sx, sy) = ((bbox[2] - bbox[0]) / w as f64, (bbox[3] - bbox[1]) / h as f64);
+    (0..h)
+        .flat_map(|r| (0..w).map(move |c| (c, r)))
+        .map(|(c, r)| crs.to_lonlat_deg(bbox[0] + (c as f64 + 0.5) * sx, bbox[3] - (r as f64 + 0.5) * sy))
+        .collect()
 }
 
 /// Shift the elevations of a rendered `w`×`h` tile covering `bbox` (in `epsg`) from the
@@ -55,47 +88,40 @@ fn lonlat_box(crs: &CrsModel, bbox: [f64; 4]) -> Option<[f64; 4]> {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn shift_tile(
     engine: &TileEngine,
-    cog: &OpenedCog,
+    elevation: Elevation,
     to: VerticalDatum,
     kind: ElevationOutput,
     data: Bytes,
     (w, h): (u32, u32),
     bbox: [f64; 4],
     epsg: u16,
-    nodata: Option<f64>,
+    opts: ShiftOptions,
 ) -> Result<Bytes, TilerError> {
-    let from = dataset_vertical_datum(&cog.index.geo_keys);
     let crs = CrsModel::from_epsg(epsg)?;
-    let area = lonlat_box(&crs, bbox).ok_or_else(|| TilerError::BadRequest("vertical_datum: tile has no lon/lat extent".into()))?;
-    let Some(shift) = engine.tiler.shift_grids().vertical_shift(from, to, area).await? else {
+    let (w, h) = (w as usize, h as usize);
+    let points = pixel_lonlats(&crs, bbox, w, h);
+    let Some(deltas) = engine.tiler.shift_grids().vertical_shift(elevation.heights, to, &points).await? else {
         return Ok(data);
     };
-    let (sx, sy) = ((bbox[2] - bbox[0]) / f64::from(w), (bbox[3] - bbox[1]) / f64::from(h));
-    let delta = |c: usize, r: usize| {
-        let x = bbox[0] + (c as f64 + 0.5) * sx;
-        let y = bbox[3] - (r as f64 + 0.5) * sy;
-        let (lon, lat) = crs.to_lonlat_deg(x, y);
-        shift.delta(lon, lat)
-    };
-    shift_elevation_output(data, kind, w as usize, h as usize, nodata, &delta)
+    let k = elevation.per_metre;
+    let delta = |c: usize, r: usize| deltas.get(r * w + c).copied().flatten().map(|d| d * k);
+    shift_elevation_output(data, kind, w, h, opts, &delta)
 }
 
-/// Shift `/point` values at `(lon, lat)` from the dataset's vertical datum to `to`.
+/// Shift the elevation band's `/point` value at `(lon, lat)` from the dataset's vertical datum
+/// to `to`; `None` where the geoid grid has no value.
 pub(super) async fn shift_point(
     engine: &TileEngine,
-    cog: &OpenedCog,
+    elevation: Elevation,
     to: VerticalDatum,
     (lon, lat): (f64, f64),
     values: &mut [Option<f64>],
 ) -> Result<(), TilerError> {
-    let from = dataset_vertical_datum(&cog.index.geo_keys);
-    let area = [lon - 0.01, lat - 0.01, lon + 0.01, lat + 0.01];
-    let Some(shift) = engine.tiler.shift_grids().vertical_shift(from, to, area).await? else {
+    let Some(deltas) = engine.tiler.shift_grids().vertical_shift(elevation.heights, to, &[(lon, lat)]).await? else {
         return Ok(());
     };
-    let d = shift.delta(lon, lat);
-    for v in values.iter_mut() {
-        *v = v.and_then(|x| d.map(|d| x + d));
+    if let Some(v) = values.get_mut(elevation.band) {
+        *v = v.and_then(|x| deltas[0].map(|d| x + d * elevation.per_metre));
     }
     Ok(())
 }

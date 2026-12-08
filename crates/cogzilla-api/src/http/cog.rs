@@ -165,15 +165,15 @@ where
     let vector_field = pq.algorithm.as_deref().and_then(cogzilla_tiler::vector_field_algorithm).is_some();
     let cog_array = if vector_field { None } else { array_asked(&pq, sub.last()) };
     let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
+    // `vertical_datum` shifts DEM tiles and points only; elsewhere it would be silently ignored.
+    if pq.vertical_datum.is_some() && !matches!(sub, ["tiles", ..] | ["point", _]) {
+        return error_to_http_response(&TilerError::BadRequest("vertical_datum applies to /cog/tiles and /cog/point only".into()));
+    }
     if (method == Method::GET || method == Method::POST) && sub == ["statistics"] {
         return match handle_cog_statistics(&engine, &method, pq, req, path, raw_query, if_none_match).await {
             Ok(r) => r,
             Err(e) => error_to_http_response(&e),
         };
-    }
-    // `vertical_datum` shifts DEM tiles and points only; elsewhere it would be silently ignored.
-    if pq.vertical_datum.is_some() && !matches!(sub, ["tiles", ..] | ["point", _]) {
-        return error_to_http_response(&TilerError::BadRequest("vertical_datum applies to /cog/tiles and /cog/point only".into()));
     }
     let res: Result<(Bytes, &'static str), TilerError> = match (method.clone(), sub) {
         (Method::GET, ["info"]) => handle_cog_info(&engine, &pq, false).await,
@@ -342,7 +342,11 @@ pub(super) async fn handle_cog_tile(
     cog_array: Option<ArrayAsked>, source: CogSource<'_>,
 ) -> Resp {
     let CogTileReq { tms, parsed_xyz, path, raw_query, if_none_match } = *req;
-    let cache_key = format!("{path}?{raw_query}");
+    // Shifted heights depend on the grid files too: a changed network grid gets new keys.
+    let cache_key = match pq.vertical_datum {
+        Some(_) => format!("{path}?{raw_query}#grids={}", engine.tiler.shift_grids().generation()),
+        None => format!("{path}?{raw_query}"),
+    };
     // When the encoded tile cache is enabled, validate freshness before looking up a warm entry
     // so overwritten/deleted local files and TTL-expired remote sources invalidate cached tiles.
     // When tile caching is disabled (max_bytes == 0), every request renders via `open_query_urls`,
@@ -447,7 +451,11 @@ async fn render_cog_raster_tile(
         treq.format = cogzilla_tiler::output::select::u16_png_render_format(Some(&cogs[0]), pq.return_mask);
     }
     let vertical = match pq.vertical_datum {
-        Some(d) => Some((d, crate::http::vertical::tile_elevation_output(&pq, treq.format, ct, auto_fmt)?)),
+        Some(d) => Some((
+            d,
+            crate::http::vertical::tile_elevation_output(&pq, treq.format, ct, auto_fmt)?,
+            crate::http::vertical::elevation_band(&pq, &cogs)?,
+        )),
         None => None,
     };
     let custom_lut = resolve_custom_lut(&pq, &cogs[0], &treq.style)?;
@@ -496,9 +504,13 @@ async fn render_cog_raster_tile(
     let data = render_cogs_with_plan(engine, &cogs, &geobox, &plan).await?;
     let geotiff_nodata = resolve_geotiff_nodata(&pq, cogs.first().map(Arc::as_ref));
     let data = match vertical {
-        Some((datum, kind)) => {
-            let nodata = geotiff_nodata.as_deref().and_then(|s| s.trim().parse::<f64>().ok());
-            crate::http::vertical::shift_tile(engine, &cogs[0], datum, kind, data, (out_dim, out_dim), out_bbox, tms_def.epsg, nodata).await?
+        Some((datum, kind, elevation)) => {
+            let opts = cogzilla_tiler::vertical::ShiftOptions {
+                nodata: geotiff_nodata.as_deref().and_then(|s| s.trim().parse::<f64>().ok()),
+                mask_plane: pq.return_mask,
+                terrain_nodata: pq.nodata_height.map(f64::from),
+            };
+            crate::http::vertical::shift_tile(engine, elevation, datum, kind, data, (out_dim, out_dim), out_bbox, tms_def.epsg, opts).await?
         }
         None => data,
     };
@@ -654,14 +666,17 @@ pub(super) async fn cog_point_json(
 ) -> Result<serde_json::Value, TilerError> {
     let (lon, lat) = coord_to_lonlat(x, y, coord_crs)?;
     let opts = PointOpts { unscale: pq.unscale, nodata_override: effective_nodata_override(&cogs, pq.nodata), ortho: pq.ortho_options() };
-    let first = Arc::clone(&cogs[0]);
+    let elevation = match pq.vertical_datum {
+        Some(_) => Some(crate::http::vertical::elevation_band(pq, &cogs)?),
+        None => None,
+    };
     let mut pt = if cogs.len() == 1 {
         cog_reader(engine, &cogs[0]).point(lon, lat, &opts).await?
     } else {
         MultiCogReader::new(Arc::clone(&engine.tiler), cogs).point(lon, lat, &opts).await?
     };
-    if let Some(datum) = pq.vertical_datum {
-        crate::http::vertical::shift_point(engine, &first, datum, (lon, lat), &mut pt.values).await?;
+    if let (Some(datum), Some(elevation)) = (pq.vertical_datum, elevation) {
+        crate::http::vertical::shift_point(engine, elevation, datum, (lon, lat), &mut pt.values).await?;
     }
     let mut json = crate::http::request_helpers::point_result_json(
         if coord_crs.is_some() { [x, y] } else { pt.coordinates },

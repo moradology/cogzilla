@@ -468,6 +468,7 @@ fn parse_geo_keys(
             3095 => gk.straight_vert_pole_long = get_double(),
             3096 => gk.rectified_grid_angle = get_double(),
             4096 if tiff_tag_loc == 0 => gk.vertical_type = Some(val_or_offset),
+            4099 if tiff_tag_loc == 0 => gk.vertical_units = Some(val_or_offset),
             _ => {}
         }
     }

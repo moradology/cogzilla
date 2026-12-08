@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// `west`/`north` locate pixel `(0, 0)` as in the GeoTIFF tiepoint: its centre for
 /// `PixelIsPoint`, its outer corner for `PixelIsArea`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Lattice {
+pub struct Lattice {
     west: f64,
     north: f64,
     step_lon: f64,
@@ -23,6 +23,26 @@ struct Lattice {
 }
 
 impl Lattice {
+    /// A lattice of `width`×`height` nodes; `None` unless at least 2×2 with finite, positive
+    /// steps. `west`/`north` place pixel `(0, 0)` as in the GeoTIFF tiepoint.
+    pub fn new(west: f64, north: f64, step_lon: f64, step_lat: f64, width: usize, height: usize, pixel_is_point: bool) -> Option<Self> {
+        let l = Self { west, north, step_lon, step_lat, width, height, pixel_is_point };
+        l.valid().then_some(l)
+    }
+
+    /// The four row-major node indices and bilinear weights at a point (with ±360° longitude
+    /// wrapping), or `None` outside the lattice.
+    #[inline]
+    pub fn nodes(&self, lon: f64, lat: f64) -> Option<([usize; 4], [f64; 4])> {
+        self.locate(lon, lat)
+    }
+
+    /// Cell area in square degrees.
+    #[inline]
+    pub fn cell_area(&self) -> f64 {
+        self.cell()
+    }
+
     fn valid(&self) -> bool {
         self.width >= 2
             && self.height >= 2
@@ -386,7 +406,11 @@ impl ShiftGrid {
         let (mut lon, mut lat) = first.clamp(lon_deg, lat_deg);
         for _ in 0..Self::MAX_INVERSE_ITERS {
             let ([dlon, dlat], lattice) = self.0.sample(lon, lat)?;
-            let (nlon, nlat) = lattice.clamp(lon_deg - dlon, lat_deg - dlat);
+            // A candidate some grid covers is kept as is, so iterates can cross from a child
+            // into its parent; only uncovered candidates are pulled back into the last grid.
+            let (clon, clat) = (lon_deg - dlon, lat_deg - dlat);
+            let (nlon, nlat) =
+                if self.0.sample(clon, clat).is_some() { (clon, clat) } else { lattice.clamp(clon, clat) };
             let done = (nlon - lon).abs() <= Self::INVERSE_TOL_DEG
                 && (nlat - lat).abs() <= Self::INVERSE_TOL_DEG;
             (lon, lat) = (nlon, nlat);

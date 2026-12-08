@@ -215,3 +215,40 @@ fn vertical_datum_names() {
     assert_eq!(VerticalDatum::from_vertical_epsg(3855), Some(VerticalDatum::Egm2008));
     assert!(VerticalDatum::Ellipsoid.grid_name().is_none());
 }
+
+
+#[test]
+fn inverse_crosses_from_child_into_parent() {
+    // Same constant shift in parent and child: a parent point just west of the child maps
+    // inside the child, and the inverse must step back out into the parent.
+    let parent = flat(0.0, 10.0, 1.0, 11, 11, (1e-3, 0.0));
+    let child = flat(2.0, 8.0, 0.25, 9, 9, (1e-3, 0.0));
+    let g = parent.with_subgrids([child]);
+    let (x, y) = g.forward(1.9995, 7.0).unwrap();
+    assert!((x - 2.0005).abs() < 1e-12);
+    let (bl, bt) = g.inverse(x, y).unwrap();
+    assert!((bl - 1.9995).abs() < 1e-12 && (bt - 7.0).abs() < 1e-12, "{bl},{bt}");
+}
+
+#[test]
+fn strict_grid_model_has_no_fallback() {
+    let g = Arc::new(flat(0.0, 10.0, 1.0, 11, 11, (1e-3, 0.0)));
+    let nad27 = CrsModel::from_epsg(4267).unwrap();
+    let lax = nad27.clone().with_shift_grid(Arc::clone(&g));
+    let strict = nad27.clone().with_strict_shift_grid(g);
+    assert_eq!(strict.to_lonlat_deg(5.0, 5.0), lax.to_lonlat_deg(5.0, 5.0));
+    assert_eq!(lax.to_lonlat_deg(-100.0, 40.0), nad27.to_lonlat_deg(-100.0, 40.0));
+    let (lon, lat) = strict.to_lonlat_deg(-100.0, 40.0);
+    assert!(lon.is_nan() && lat.is_nan());
+    assert!(strict.from_lonlat_deg(-100.0, 40.0).0.is_nan());
+}
+
+#[test]
+fn datum_codes_from_epsg_definitions() {
+    use crate::geodetic_datum_epsg as d;
+    assert_eq!(d(26723), Some(6267)); // NAD27 UTM 23N
+    assert_eq!(d(32118), None); // NAD83 New York Long Island: never NAD27
+    assert_eq!(d(28355), Some(6283));
+    assert_eq!(d(21781), Some(6149));
+    assert_eq!(d(2056), Some(6150)); // CH1903+, not CH1903
+}

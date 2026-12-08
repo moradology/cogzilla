@@ -12,8 +12,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+mod points;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 mod remote;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use points::GeoidPlan;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use remote::RemoteGtg;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -43,7 +46,7 @@ pub enum Blocks<'a> {
 }
 
 impl Blocks<'_> {
-    fn get(&self, off: u64, len: u64) -> Option<&[u8]> {
+    pub fn get(&self, off: u64, len: u64) -> Option<&[u8]> {
         match self {
             Self::Whole(b) => b.get(usize::try_from(off).ok()?..usize::try_from(off.checked_add(len)?).ok()?),
             Self::Fetched(m) => m.get(&off).map(|b| &b[..]).filter(|b| b.len() as u64 >= len),
@@ -142,7 +145,23 @@ impl GtgHeader {
         if own_named { find(g) } else { find(g).or_else(|| find(self.base())) }
     }
 
+    /// Band layout of grid `g`, checked against its own `SamplesPerPixel` (inherited band
+    /// positions may not exist in a smaller child grid).
     fn bands(&self, g: &GridIfd, want_geoid: bool) -> Result<Bands, TilerError> {
+        let bands = self.bands_unchecked(g, want_geoid)?;
+        let n = usize::from(g.index.ifds[0].samples_per_pixel);
+        let used: Vec<usize> = match bands {
+            Bands::Angular { lat, lon, .. } => vec![lat, lon],
+            Bands::Metres { east, north } => vec![east, north],
+            Bands::Geoid { band } => vec![band],
+        };
+        if used.iter().any(|&b| b >= n) {
+            return Err(bad(format!("a grid has {n} band(s) but its offsets are described on band {}", used.iter().max().map_or(0, |b| b + 1))));
+        }
+        Ok(bands)
+    }
+
+    fn bands_unchecked(&self, g: &GridIfd, want_geoid: bool) -> Result<Bands, TilerError> {
         if want_geoid {
             return match self.band(g, "geoid_undulation") {
                 Some(band) => {
@@ -521,14 +540,14 @@ pub fn default_grid_for(geographic_epsg: u16) -> Option<&'static str> {
     }
 }
 
-/// The geographic datum of a projected EPSG code whose default grid we know.
+/// The geographic CRS of the geodetic datum of `code` (from its EPSG definition), for the
+/// datums that have a default grid. NAD83 codes never resolve to NAD27, CH1903+ never to CH1903.
 fn base_geographic(code: u16) -> Option<u16> {
-    match code {
-        27700 => Some(4277),
-        21781 => Some(4149),
-        28348..=28358 => Some(4283),
-        26701..=26722 | 26729..=26799 | 32001..=32161 => Some(4267),
-        c if default_grid_for(c).is_some() => Some(c),
+    match cogzilla_proj::geodetic_datum_epsg(code)? {
+        6267 => Some(4267),
+        6277 => Some(4277),
+        6149 => Some(4149),
+        6283 => Some(4283),
         _ => None,
     }
 }
@@ -541,7 +560,8 @@ pub struct GridSources {
     /// `COGZILLA_PROJ_NETWORK=true`: range-read missing grids from this trusted store.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub network: Option<Arc<RemoteGtg>>,
-    /// `COGZILLA_PROJ_STRICT_GRIDS=true`: no Helmert fallback when a datum's grid is missing.
+    /// `COGZILLA_PROJ_STRICT_GRIDS=true`: no Helmert fallback where a datum's grid is missing,
+    /// whether the grid file is absent or only fails to cover a point.
     pub strict: bool,
 }
 
@@ -570,18 +590,30 @@ impl GridSources {
 /// Maximum datasets whose fetched grid windows are remembered.
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 const MAX_PREPARED: usize = 1024;
+/// Wait before refetching a grid window whose fetch failed.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+const PREPARE_RETRY: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 0 } else { 30 });
+
+/// Network grid windows per dataset id.
+#[derive(Debug, Default)]
+struct Prepared {
+    /// Fetched (`None`: the grid has no coverage there).
+    done: HashMap<u64, Option<Arc<ShiftGrid>>>,
+    /// Last failed fetch, retried after [`PREPARE_RETRY`]; a failure is never a final answer.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    failed: HashMap<u64, std::time::Instant>,
+}
 
 /// Horizontal shift grids keyed by the source CRS EPSG code they bridge to WGS84, plus the
-/// vertical geoid grids, and where to find more.
-#[derive(Debug, Default)]
+/// vertical geoid grids, and where to find more. Clones share their fetched-grid caches.
+#[derive(Debug, Default, Clone)]
 pub struct ShiftGridRegistry {
     grids: HashMap<u16, Arc<ShiftGrid>>,
-    /// Explicit `EPSG=file` entries not loaded locally (fetched lazily when networked).
+    /// Explicit or default `EPSG=file` entries not loaded locally (fetched lazily when networked).
     remote: HashMap<u16, String>,
     sources: GridSources,
-    /// Network windows fetched per dataset id (`None`: tried, no grid there).
-    prepared: Mutex<HashMap<u64, Option<Arc<ShiftGrid>>>>,
-    pub(crate) vertical: crate::vertical::GeoidRegistry,
+    prepared: Arc<Mutex<Prepared>>,
+    pub(crate) vertical: Arc<crate::vertical::GeoidRegistry>,
 }
 
 impl ShiftGridRegistry {
@@ -600,6 +632,16 @@ impl ShiftGridRegistry {
     /// Grid sources in effect.
     pub fn sources(&self) -> &GridSources {
         &self.sources
+    }
+
+    /// Changes whenever a network grid file changed generation; fold it into cached outputs
+    /// that depend on grids.
+    pub fn generation(&self) -> u64 {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        if let Some(n) = &self.sources.network {
+            return n.generation();
+        }
+        0
     }
 
     /// Load each `(epsg, file)` entry, resolving relative files against `proj_data`. Entries
@@ -650,7 +692,8 @@ impl ShiftGridRegistry {
         (reg, errors)
     }
 
-    /// The EPSG code (dataset geographic, projected, or model code) a grid is registered for.
+    /// The EPSG code (dataset geographic, projected, or model code, or the geographic CRS of
+    /// their datum) a grid is registered for.
     fn grid_code(&self, model: &CrsModel, gk: &GeoKeys, has: impl Fn(u16) -> bool) -> Option<u16> {
         let codes = [gk.geographic_type, gk.projected_cs_type, model.epsg()];
         codes
@@ -661,19 +704,22 @@ impl ShiftGridRegistry {
             .or_else(|| codes.iter().flatten().filter_map(|&c| base_geographic(c)).find(|&c| has(c)))
     }
 
-    /// Whether `prepare` would fetch anything for this dataset.
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    fn remote_file_for(&self, model: &CrsModel, gk: &GeoKeys) -> Option<(u16, String)> {
-        self.sources.network.as_ref()?;
-        if self.grid_code(model, gk, |c| self.grids.contains_key(&c)).is_some() {
+    /// The network grid file this dataset needs, when no local grid serves it.
+    fn remote_code(&self, model: &CrsModel, gk: &GeoKeys) -> Option<u16> {
+        if !self.sources.network_enabled() || self.grid_code(model, gk, |c| self.grids.contains_key(&c)).is_some() {
             return None;
         }
-        let code = self.grid_code(model, gk, |c| self.remote.contains_key(&c))?;
-        Some((code, self.remote[&code].clone()))
+        self.grid_code(model, gk, |c| self.remote.contains_key(&c))
+    }
+
+    /// Whether dataset `cog_id` needs a network grid window that has not been fetched yet
+    /// (the CRS built meanwhile must not be cached).
+    pub fn awaiting_grid(&self, model: &CrsModel, gk: &GeoKeys, cog_id: u64) -> bool {
+        self.remote_code(model, gk).is_some() && self.prepared.lock().is_ok_and(|p| !p.done.contains_key(&cog_id))
     }
 
     /// Fetch (over the network store) the grid window covering a dataset, once per dataset.
-    /// Failures are logged and leave the Helmert fallback (or the strict-mode error) in place.
+    /// A failed fetch is retried on a later open after a short wait, never pinned.
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub async fn prepare(&self, cog: &cogzilla_io::OpenedCog) {
         let gk = &cog.index.geo_keys;
@@ -681,52 +727,83 @@ impl ShiftGridRegistry {
             return;
         }
         let Ok(model) = CrsModel::from_geo_keys(gk) else { return };
-        let Some((_, file)) = self.remote_file_for(&model, gk) else { return };
-        if self.prepared.lock().is_ok_and(|m| m.contains_key(&cog.id)) {
+        let Some(code) = self.remote_code(&model, gk) else { return };
+        let Some(network) = self.sources.network.as_ref() else { return };
+        let skip = self.prepared.lock().map_or(true, |p| {
+            p.done.contains_key(&cog.id) || p.failed.get(&cog.id).is_some_and(|t| t.elapsed() < PREPARE_RETRY)
+        });
+        if skip {
             return;
         }
-        let Some(network) = self.sources.network.as_ref() else { return };
-        let bbox = dataset_lonlat_box(cog, model.unshifted());
-        let grid = match bbox {
-            Some(b) => match network.horizontal(&file, b).await {
-                Ok(g) => g.map(Arc::new),
-                // A failed fetch leaves the Helmert fallback (or the strict-mode error).
-                Err(_) => None,
-            },
-            None => None,
-        };
-        if let Ok(mut m) = self.prepared.lock() {
-            if m.len() >= MAX_PREPARED {
-                m.clear();
+        let Some(bbox) = dataset_lonlat_box(&cog.index, model.unshifted(), 0.25) else { return };
+        let result = network.horizontal(&self.remote[&code], bbox).await;
+        if let Ok(mut p) = self.prepared.lock() {
+            if p.done.len() >= MAX_PREPARED {
+                p.done.clear();
             }
-            m.insert(cog.id, grid);
+            match result {
+                Ok(g) => {
+                    p.failed.remove(&cog.id);
+                    p.done.insert(cog.id, g.map(Arc::new));
+                }
+                Err(_) => {
+                    p.failed.insert(cog.id, std::time::Instant::now());
+                }
+            }
         }
     }
 
     /// Attach the grid registered for the dataset's geographic, projected, or model EPSG code
-    /// (or a grid fetched for dataset `cog_id`). Without a grid, strict mode rejects datums
-    /// that would otherwise fall back to a Helmert approximation.
-    pub fn attach_for(&self, model: CrsModel, gk: &GeoKeys, cog_id: Option<u64>) -> Result<CrsModel, ProjError> {
+    /// (or a grid fetched for dataset `cog_id`).
+    ///
+    /// In strict mode nothing falls back to a Helmert approximation: a datum with a Helmert
+    /// shift but no grid is rejected, a dataset whose `footprint` (lon/lat, own datum) the
+    /// grid does not fully cover is rejected, and points outside the grid have no position.
+    pub fn attach_for(
+        &self,
+        model: CrsModel,
+        gk: &GeoKeys,
+        cog_id: Option<u64>,
+        footprint: Option<LonLatBox>,
+    ) -> Result<CrsModel, ProjError> {
         if self.is_empty() {
             return Ok(model);
         }
         let local = self.grid_code(&model, gk, |c| self.grids.contains_key(&c)).and_then(|c| self.grids.get(&c).cloned());
-        let fetched = || cog_id.and_then(|id| self.prepared.lock().ok()?.get(&id).cloned().flatten());
+        let fetched = || cog_id.and_then(|id| self.prepared.lock().ok()?.done.get(&id).cloned().flatten());
+        let refuse = |reason: &str| ProjError::UnsupportedCrs {
+            reason: format!("{reason} and COGZILLA_PROJ_STRICT_GRIDS=true forbids the Helmert fallback"),
+            projected: gk.projected_cs_type,
+            geographic: gk.geographic_type,
+            coord_trans: gk.proj_coord_trans,
+        };
         match local.or_else(fetched) {
+            Some(g) if self.sources.strict => {
+                if let Some([w, s, e, n]) = footprint {
+                    let covered = (0..=8).all(|i| {
+                        (0..=8).all(|j| {
+                            let lon = w + (e - w) * f64::from(i) / 8.0;
+                            let lat = s + (n - s) * f64::from(j) / 8.0;
+                            g.forward(lon, lat).is_some()
+                        })
+                    });
+                    if !covered {
+                        return Err(refuse("the datum shift grid does not cover the whole dataset"));
+                    }
+                }
+                Ok(model.with_strict_shift_grid(g))
+            }
             Some(g) => Ok(model.with_shift_grid(g)),
-            None if self.sources.strict && matches!(model, CrsModel::DatumShifted { .. }) => Err(ProjError::UnsupportedCrs {
-                reason: "no datum shift grid available and COGZILLA_PROJ_STRICT_GRIDS=true forbids the Helmert fallback".into(),
-                projected: gk.projected_cs_type,
-                geographic: gk.geographic_type,
-                coord_trans: gk.proj_coord_trans,
-            }),
+            None if self.sources.strict && matches!(model, CrsModel::DatumShifted { .. }) => {
+                Err(refuse("no datum shift grid is available"))
+            }
             None => Ok(model),
         }
     }
 
-    /// [`Self::attach_for`] without a dataset id, keeping the model when strict mode rejects it.
+    /// [`Self::attach_for`] without a dataset, keeping the model when strict mode rejects it.
     pub fn attach(&self, model: CrsModel, gk: &GeoKeys) -> CrsModel {
-        match self.attach_for(model.clone(), gk, None) {
+        match self.attach_for(model.clone(), gk, None, None) {
             Ok(m) => m,
             Err(_) => model,
         }
@@ -734,16 +811,18 @@ impl ShiftGridRegistry {
 
     /// Drop the fetched window of a dataset (on eviction).
     pub fn forget(&self, cog_id: u64) {
-        if let Ok(mut m) = self.prepared.lock() {
-            m.remove(&cog_id);
+        if let Ok(mut p) = self.prepared.lock() {
+            p.done.remove(&cog_id);
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            p.failed.remove(&cog_id);
         }
     }
 }
 
-/// Lon/lat box (in the dataset's own datum) of a dataset's footprint, with a 0.25° margin.
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-fn dataset_lonlat_box(cog: &cogzilla_io::OpenedCog, model: &CrsModel) -> Option<LonLatBox> {
-    let ifd = cog.index.ifds.first()?;
+/// Lon/lat box (in the dataset's own datum, from `model`) of a dataset's footprint, widened by
+/// `margin` degrees.
+pub fn dataset_lonlat_box(index: &cogzilla_tiff::CogIndex, model: &CrsModel, margin: f64) -> Option<LonLatBox> {
+    let ifd = index.ifds.first()?;
     let t = ifd.pixel_to_crs;
     let (w, h) = (f64::from(ifd.width), f64::from(ifd.height));
     let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
@@ -757,7 +836,7 @@ fn dataset_lonlat_box(cog: &cogzilla_io::OpenedCog, model: &CrsModel) -> Option<
             }
         }
     }
-    b[0].is_finite().then_some([b[0] - 0.25, b[1] - 0.25, b[2] + 0.25, b[3] + 0.25])
+    b[0].is_finite().then_some([b[0] - margin, b[1] - margin, b[2] + margin, b[3] + margin])
 }
 
 #[cfg(test)]

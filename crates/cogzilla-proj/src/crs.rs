@@ -149,24 +149,50 @@ pub enum CrsModel {
         helmert: HelmertTransform,
     },
     /// Any CRS bridged to WGS84 through a horizontal shift grid (#789). Outside the grid the
-    /// `helmert` fallback (or no shift, when `None`) applies.
+    /// `helmert` fallback (or no shift, when `None`) applies, unless `strict`: then points the
+    /// grid does not cover have no position (NaN).
     GridShifted {
         inner: Box<CrsModel>,
         grid: Arc<ShiftGrid>,
         helmert: Option<HelmertTransform>,
+        strict: bool,
     },
 }
 
-fn grid_to_wgs84(grid: &ShiftGrid, helmert: Option<&HelmertTransform>, lon: f64, lat: f64) -> (f64, f64) {
-    grid.forward(lon, lat)
-        .or_else(|| helmert.map(|h| h.datum_to_wgs84_deg(lon, lat)))
-        .unwrap_or((lon, lat))
+fn grid_to_wgs84(grid: &ShiftGrid, helmert: Option<&HelmertTransform>, strict: bool, lon: f64, lat: f64) -> (f64, f64) {
+    match grid.forward(lon, lat) {
+        Some(p) => p,
+        None if strict => (f64::NAN, f64::NAN),
+        None => helmert.map_or((lon, lat), |h| h.datum_to_wgs84_deg(lon, lat)),
+    }
 }
 
-fn wgs84_to_grid(grid: &ShiftGrid, helmert: Option<&HelmertTransform>, lon: f64, lat: f64) -> (f64, f64) {
-    grid.inverse(lon, lat)
-        .or_else(|| helmert.map(|h| h.wgs84_to_datum_deg(lon, lat)))
-        .unwrap_or((lon, lat))
+fn wgs84_to_grid(grid: &ShiftGrid, helmert: Option<&HelmertTransform>, strict: bool, lon: f64, lat: f64) -> (f64, f64) {
+    match grid.inverse(lon, lat) {
+        Some(p) => p,
+        None if strict => (f64::NAN, f64::NAN),
+        None => helmert.map_or((lon, lat), |h| h.wgs84_to_datum_deg(lon, lat)),
+    }
+}
+
+/// EPSG geodetic datum code of a geographic or projected EPSG CRS where it is known: the
+/// datums with built-in shifts (NAD27, OSGB36, CH1903, CH1903+, Amersfoort), GDA94 / GDA2020,
+/// NAD83, NAD83(2011), WGS84, and every code of the extended EPSG table. `None` otherwise.
+pub fn geodetic_datum_epsg(code: u16) -> Option<u16> {
+    let known = match code {
+        4267 | 26701..=26723 => Some(6267),
+        4277 | 27700 => Some(6277),
+        4149 | 21781 => Some(6149),
+        4150 | 2056 => Some(6150),
+        4289 | 28992 => Some(6289),
+        4283 | 28348..=28358 => Some(6283),
+        7844 | 7846..=7859 => Some(1168),
+        4269 => Some(6269),
+        6318 | 6319 => Some(1116),
+        4326 | 4979 => Some(6326),
+        _ => None,
+    };
+    known.or_else(|| crate::epsg_extended::lookup_datum_epsg(code))
 }
 
 /// Well-known projected EPSG codes outside the WGS84-like table:
@@ -431,12 +457,22 @@ impl CrsModel {
     /// Bridge this CRS's datum to WGS84 through `grid` (#789), keeping any Helmert shift as the
     /// fallback outside the grid. Replaces a previously attached grid.
     pub fn with_shift_grid(self, grid: Arc<ShiftGrid>) -> Self {
+        self.with_grid(grid, false)
+    }
+
+    /// [`Self::with_shift_grid`] without the Helmert fallback: points outside the grid, or in
+    /// its holes, transform to NaN (`COGZILLA_PROJ_STRICT_GRIDS`).
+    pub fn with_strict_shift_grid(self, grid: Arc<ShiftGrid>) -> Self {
+        self.with_grid(grid, true)
+    }
+
+    fn with_grid(self, grid: Arc<ShiftGrid>, strict: bool) -> Self {
         let (inner, helmert) = match self {
             Self::DatumShifted { inner, helmert } => (inner, Some(helmert)),
             Self::GridShifted { inner, helmert, .. } => (inner, helmert),
             other => (Box::new(other), None),
         };
-        Self::GridShifted { inner, grid, helmert }
+        Self::GridShifted { inner, grid, helmert, strict }
     }
 
     /// The model with any attached shift grid removed (the Helmert-only or unshifted CRS).
@@ -584,10 +620,11 @@ impl CrsModel {
                         inner: Box::new(inner.with_linear_unit(new_unit)),
                         helmert,
                     },
-                    Self::GridShifted { inner, grid, helmert } => Self::GridShifted {
+                    Self::GridShifted { inner, grid, helmert, strict } => Self::GridShifted {
                         inner: Box::new(inner.with_linear_unit(new_unit)),
                         grid,
                         helmert,
+                        strict,
                     },
                 }
             };
@@ -1152,9 +1189,9 @@ impl CrsModel {
                 let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon, lat);
                 inner.from_lonlat_deg(dlon, dlat)
             }
-            Self::GridShifted { inner, grid, helmert } => {
+            Self::GridShifted { inner, grid, helmert, strict } => {
                 let (lon, lat) = mercator_to_lonlat_deg(mx, my);
-                let (dlon, dlat) = wgs84_to_grid(grid, helmert.as_ref(), lon, lat);
+                let (dlon, dlat) = wgs84_to_grid(grid, helmert.as_ref(), *strict, lon, lat);
                 inner.from_lonlat_deg(dlon, dlat)
             }
         })
@@ -1225,8 +1262,8 @@ impl CrsModel {
                 let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon_deg, lat_deg);
                 inner.from_lonlat_deg(dlon, dlat)
             }
-            Self::GridShifted { inner, grid, helmert } => {
-                let (dlon, dlat) = wgs84_to_grid(grid, helmert.as_ref(), lon_deg, lat_deg);
+            Self::GridShifted { inner, grid, helmert, strict } => {
+                let (dlon, dlat) = wgs84_to_grid(grid, helmert.as_ref(), *strict, lon_deg, lat_deg);
                 inner.from_lonlat_deg(dlon, dlat)
             }
         })
@@ -1276,9 +1313,9 @@ impl CrsModel {
                 let (dlon, dlat) = inner.to_lonlat_deg(x, y);
                 helmert.datum_to_wgs84_deg(dlon, dlat)
             }
-            Self::GridShifted { inner, grid, helmert } => {
+            Self::GridShifted { inner, grid, helmert, strict } => {
                 let (dlon, dlat) = inner.to_lonlat_deg(x, y);
-                grid_to_wgs84(grid, helmert.as_ref(), dlon, dlat)
+                grid_to_wgs84(grid, helmert.as_ref(), *strict, dlon, dlat)
             }
         });
         let norm_lon = if lon.is_finite() && !(-180.0..=180.0).contains(&lon) {
@@ -1306,8 +1343,8 @@ impl CrsModel {
                 let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon_deg, lat_deg);
                 return inner.project_lonlat_deg_checked(dlon, dlat);
             }
-            Self::GridShifted { inner, grid, helmert } => {
-                let (dlon, dlat) = wgs84_to_grid(grid, helmert.as_ref(), lon_deg, lat_deg);
+            Self::GridShifted { inner, grid, helmert, strict } => {
+                let (dlon, dlat) = wgs84_to_grid(grid, helmert.as_ref(), *strict, lon_deg, lat_deg);
                 return inner.project_lonlat_deg_checked(dlon, dlat);
             }
             Self::WorldMercator => Mercator::new_1sp(Ellipsoid::WGS84, 0.0, 1.0, 0.0, 0.0)

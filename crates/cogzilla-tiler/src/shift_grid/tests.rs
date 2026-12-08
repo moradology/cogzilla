@@ -232,11 +232,11 @@ mod multi_grid {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(errs.is_empty(), "{errs:?}");
         let gk = GeoKeys { geographic_type: Some(4267), ..GeoKeys::default() };
-        let m = reg.attach_for(CrsModel::from_epsg(4267).unwrap(), &gk, None).unwrap();
+        let m = reg.attach_for(CrsModel::from_epsg(4267).unwrap(), &gk, None, None).unwrap();
         check_analytic(m.shift_grid().unwrap());
         // A NAD27 UTM zone finds the NAD27 grid too.
         let utm = GeoKeys { projected_cs_type: Some(26715), ..GeoKeys::default() };
-        assert!(reg.attach_for(CrsModel::from_epsg(26715).unwrap(), &utm, None).unwrap().shift_grid().is_some());
+        assert!(reg.attach_for(CrsModel::from_epsg(26715).unwrap(), &utm, None, None).unwrap().shift_grid().is_some());
     }
 
     #[test]
@@ -244,14 +244,14 @@ mod multi_grid {
         let gk = GeoKeys { geographic_type: Some(4267), ..GeoKeys::default() };
         let nad27 = CrsModel::from_epsg(4267).unwrap();
         let lax = ShiftGridRegistry::default();
-        assert_eq!(lax.attach_for(nad27.clone(), &gk, None).unwrap(), nad27);
+        assert_eq!(lax.attach_for(nad27.clone(), &gk, None, None).unwrap(), nad27);
         let (strict, _) = ShiftGridRegistry::load_with(GridSources { strict: true, ..GridSources::default() }, &[]);
-        let err = strict.attach_for(nad27, &gk, None).unwrap_err();
+        let err = strict.attach_for(nad27, &gk, None, None).unwrap_err();
         assert!(matches!(err, cogzilla_proj::ProjError::UnsupportedCrs { .. }));
         assert_eq!(crate::TilerError::from(err).kind(), cogzilla_proj::ErrorKind::Unsupported);
         // Datums with no Helmert approximation are unaffected.
         let wgs = GeoKeys { geographic_type: Some(4326), ..GeoKeys::default() };
-        assert!(strict.attach_for(CrsModel::Geographic, &wgs, None).is_ok());
+        assert!(strict.attach_for(CrsModel::Geographic, &wgs, None, None).is_ok());
     }
 
     /// Serve `data` with HTTP ranges, recording each requested `(start, end_inclusive)`.
@@ -326,9 +326,131 @@ mod multi_grid {
         let (reg, errs) = ShiftGridRegistry::load_with(GridSources::default(), &[(4267, "us_noaa_conus.tif".into())]);
         assert!(errs[0].contains("not found"), "{errs:?}");
         let gk = GeoKeys { geographic_type: Some(4267), ..GeoKeys::default() };
-        let m = reg.attach_for(CrsModel::from_epsg(4267).unwrap(), &gk, Some(1)).unwrap();
+        let m = reg.attach_for(CrsModel::from_epsg(4267).unwrap(), &gk, Some(1), None).unwrap();
         assert!(m.shift_grid().is_none());
-        assert!(reg.geoid(cogzilla_proj::VerticalDatum::Egm2008, [0.0, 0.0, 1.0, 1.0]).await.is_err());
+        assert!(reg.geoid_undulations(cogzilla_proj::VerticalDatum::Egm2008, &[(0.5, 0.5)]).await.is_err());
         assert!(seen.lock().unwrap().is_empty());
+    }
+}
+
+mod review_fixes {
+    use super::multi_grid::{check_analytic, fixture};
+    use super::*;
+    use cogzilla_io::ProjGridStore;
+    use cogzilla_io::test_http::{MockHttpServer, MockResponse};
+    use cogzilla_tiff::fixture_gtg::{GtgGridSpec, build_gtg};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn proj_data_with_conus() -> (ShiftGridRegistry, ShiftGridRegistry) {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!("cgz_review_{}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("us_noaa_conus.tif"), fixture()).unwrap();
+        let lax = ShiftGridRegistry::load(Some(&dir), &[]).0;
+        let strict = ShiftGridRegistry::load_with(GridSources { proj_data: Some(dir.clone()), strict: true, ..GridSources::default() }, &[]).0;
+        std::fs::remove_dir_all(&dir).unwrap();
+        (lax, strict)
+    }
+
+    #[test]
+    fn datum_comes_from_the_epsg_definition() {
+        let (reg, _) = proj_data_with_conus();
+        // NAD83 / New York Long Island: never a NAD27 grid.
+        let ny = GeoKeys { projected_cs_type: Some(32118), ..GeoKeys::default() };
+        if let Ok(m) = CrsModel::from_epsg(32118) {
+            assert!(reg.attach_for(m, &ny, None, None).unwrap().shift_grid().is_none());
+        }
+        // NAD27 / UTM 23N is NAD27.
+        let z23 = GeoKeys { projected_cs_type: Some(26723), ..GeoKeys::default() };
+        assert!(reg.attach_for(CrsModel::from_epsg(26723).unwrap(), &z23, None, None).unwrap().shift_grid().is_some());
+    }
+
+    #[test]
+    fn strict_mode_needs_full_coverage_and_has_no_fallback() {
+        let (lax, strict) = proj_data_with_conus();
+        let gk = GeoKeys { geographic_type: Some(4267), ..GeoKeys::default() };
+        let nad27 = CrsModel::from_epsg(4267).unwrap();
+        let inside = Some([-97.9, 42.1, -97.4, 42.6]);
+        let outside = Some([-120.0, 42.1, -97.4, 42.6]);
+        assert!(lax.attach_for(nad27.clone(), &gk, None, outside).is_ok());
+        assert!(strict.attach_for(nad27.clone(), &gk, None, outside).is_err());
+        let m = strict.attach_for(nad27, &gk, None, inside).unwrap();
+        check_analytic(m.shift_grid().unwrap());
+        let (lon, _) = m.to_lonlat_deg(-120.0, 40.0);
+        assert!(lon.is_nan(), "no Helmert fallback outside the grid in strict mode");
+    }
+
+    #[test]
+    fn child_band_positions_are_checked_against_its_samples() {
+        let child = GtgGridSpec::from_fn(16, 16, -98.0, 43.0, 1.0 / 16.0, true, &[("", "arc-second")], |_, _, _| 0.0);
+        let parent = GtgGridSpec::from_fn(32, 16, -100.0, 45.0, 0.5, false, &[("latitude_offset", "arc-second"), ("longitude_offset", "arc-second")], |_, _, _| 1.0)
+            .child(child);
+        match load_gtg_horizontal_grid(&build_gtg(&[parent])) {
+            Err(TilerError::BadRequest(m)) => assert!(m.contains("band"), "{m}"),
+            other => panic!("expected a format error, got {other:?}"),
+        }
+    }
+
+    fn nad27_cog() -> Vec<u8> {
+        let keys: Vec<u8> = [1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4267].iter().flat_map(|v| v.to_le_bytes()).collect();
+        RawTiffBuilder::new(8, 8)
+            .scale_tiepoint([0.1, 0.125, 0.0], vec![0.0, 0.0, 0.0, -98.2, 42.6, 0.0])
+            .extra_tag(34735, 3, 12, keys)
+            .pixels_u8(&[1; 64])
+            .build()
+    }
+
+    #[tokio::test]
+    async fn transient_fetch_failure_is_retried_not_pinned() {
+        let data = fixture();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        let srv = MockHttpServer::spawn(move |req| {
+            if h.fetch_add(1, Ordering::SeqCst) == 0 { MockResponse::status(503, []) } else { MockResponse::range_bytes(&req, &data) }
+        })
+        .await;
+        let net = Arc::new(RemoteGtg::new(ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap()));
+        let (reg, _) = ShiftGridRegistry::load_with(GridSources { network: Some(net), strict: true, ..GridSources::default() }, &[]);
+        let store = cogzilla_io::MemoryByteStore::new();
+        store.insert("mem://nad27.tif", nad27_cog());
+        let ctx = crate::TilerContext::new(store, 1 << 20).with_shift_grids(Arc::new(reg));
+        let cog = ctx.open_cog("mem://nad27.tif").await.unwrap();
+        // The outage leaves no grid: strict mode refuses, and nothing is cached.
+        assert!(ctx.get_or_build_crs_arc(&cog).is_err());
+        // Once the mirror is back, the next open fetches it (retry wait is zero in tests).
+        let cog = ctx.open_cog("mem://nad27.tif").await.unwrap();
+        check_analytic(ctx.get_or_build_crs_arc(&cog).unwrap().shift_grid().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_changed_grid_file_is_never_mixed_with_its_old_blocks() {
+        let old = fixture();
+        // Same layout, every offset doubled: a new generation of the file.
+        let child = GtgGridSpec::from_fn(33, 33, -98.0, 43.0, 1.0 / 32.0, true, &[("easting_offset", "metre"), ("northing_offset", "metre")], |_, _, _| 0.0);
+        let new = build_gtg(&[GtgGridSpec::from_fn(64, 32, -100.0, 45.0, 0.25, false, &[("latitude_offset", "arc-second"), ("longitude_offset", "arc-second")], |_, _, _| 7.2)
+            .epsg(4267)
+            .item("TYPE", "HORIZONTAL_OFFSET")
+            .item("target_crs_epsg_code", "4326")
+            .child(child)]);
+        assert_eq!(old.len(), new.len());
+        let swapped = Arc::new(AtomicUsize::new(0));
+        let sw = Arc::clone(&swapped);
+        let srv = MockHttpServer::spawn(move |req| {
+            let v = sw.load(Ordering::SeqCst);
+            let body = if v == 0 { &old } else { &new };
+            MockResponse::range_bytes(&req, body).header("ETag", format!("\"g{v}\""))
+        })
+        .await;
+        let net = RemoteGtg::new(ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap());
+        let a = [-97.9, 42.1, -97.4, 42.6];
+        check_analytic(&net.horizontal("g.tif", a).await.unwrap().unwrap());
+        assert_eq!(net.generation(), 0);
+        swapped.store(1, Ordering::SeqCst);
+        // A window needing new blocks sees the new ETag: the old header is dropped and the
+        // whole window is re-read from the new file.
+        let g = net.horizontal("g.tif", [-90.0, 38.0, -89.0, 39.0]).await.unwrap().unwrap();
+        assert_eq!(net.generation(), 1);
+        let (dlon, dlat) = g.sample(-89.5, 38.5).unwrap();
+        assert!((dlon - 0.002).abs() < 1e-9 && (dlat - 0.002).abs() < 1e-9, "{dlon} {dlat}");
     }
 }
