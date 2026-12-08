@@ -195,6 +195,9 @@ pub enum OutputFormat {
     Webp { quality: Option<f32> },
     /// JPEG (lossy quality `1..=100`, default `85`).
     Jpeg { quality: u8 },
+    /// AVIF (AV1 still image; `quality` `1..=100`, default `65`; rav1e `speed` `1..=10`,
+    /// default `8`). Encodes only with the `avif-encode` feature.
+    Avif { quality: u8, speed: u8 },
     RawF32,
     /// Raw CHW little-endian `f64` array (`8` bytes/sample), used for unstyled wide-dtype GeoTIFFs.
     RawF64,
@@ -212,6 +215,7 @@ impl OutputFormat {
             Self::Png => "png",
             Self::Webp { .. } => "webp",
             Self::Jpeg { .. } => "jpeg",
+            Self::Avif { .. } => "avif",
             Self::RawF32 => "raw_f32",
             Self::RawF64 => "raw_f64",
             Self::Npy => "npy",
@@ -235,13 +239,18 @@ impl std::str::FromStr for OutputFormat {
             "png" => Ok(Self::Png),
             "webp" => Ok(Self::Webp { quality: Some(82.0) }),
             "jpeg" | "jpg" => Ok(Self::Jpeg { quality: 85 }),
+            #[cfg(feature = "avif-encode")]
+            "avif" => Ok(Self::Avif {
+                quality: crate::avif::DEFAULT_AVIF_QUALITY,
+                speed: crate::avif::DEFAULT_AVIF_SPEED,
+            }),
             "raw_f32" => Ok(Self::RawF32),
             "raw_f64" => Ok(Self::RawF64),
             "npy" => Ok(Self::Npy),
             "npy_f64" => Ok(Self::NpyF64),
             "raw_rgba" => Ok(Self::RawRgba),
             _ => Err(cogzilla_raster::ParseEnumError(format!(
-                "unknown output format '{s}' (expected one of: png, webp, jpeg, raw_f32, raw_f64, npy, npy_f64, raw_rgba)"
+                "unknown output format '{s}' (expected one of: png, webp, jpeg, avif, raw_f32, raw_f64, npy, npy_f64, raw_rgba)"
             ))),
         }
     }
@@ -1790,6 +1799,7 @@ pub fn empty_tile_bytes(tile_size: u32, format: OutputFormat, num_bands: usize) 
         OutputFormat::Png => empty_transparent_png(tile_size),
         OutputFormat::Webp { .. } => empty_transparent_webp(tile_size),
         OutputFormat::Jpeg { .. } => empty_black_jpeg(tile_size),
+        OutputFormat::Avif { .. } => crate::avif::empty_transparent_avif(tile_size),
         OutputFormat::RawF64 => {
             let count = (tile_size as usize) * (tile_size as usize) * num_bands;
             let mut buf = BytesMut::with_capacity(count * 8);
@@ -1872,6 +1882,9 @@ pub(super) fn encode_rgba_or_rgb_tail_wh(
         match format {
             OutputFormat::Jpeg { quality } => encode_jpeg_rgb(width, height, buf, quality),
             OutputFormat::Webp { quality } => encode_webp_rgb(width, height, buf, quality),
+            OutputFormat::Avif { quality, speed } => {
+                crate::avif::encode_avif_rgb(width, height, buf, quality, speed)
+            }
             OutputFormat::RawRgba => rgb_to_rgba_bytes(buf),
             _ => unreachable!(),
         }
@@ -1879,6 +1892,9 @@ pub(super) fn encode_rgba_or_rgb_tail_wh(
         match format {
             OutputFormat::Jpeg { quality } => encode_jpeg_rgba(width, height, buf, quality),
             OutputFormat::Webp { quality } => encode_webp_rgba(width, height, buf, quality),
+            OutputFormat::Avif { quality, speed } => {
+                crate::avif::encode_avif_rgba(width, height, buf, quality, speed)
+            }
             OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
             _ => unreachable!(),
         }
@@ -1952,6 +1968,9 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
         }
         OutputFormat::Webp { quality } => encode_webp_rgba(size, size, rgba, quality),
         OutputFormat::Jpeg { quality } => encode_jpeg_rgba(size, size, rgba, quality),
+        OutputFormat::Avif { quality, speed } => {
+            crate::avif::encode_avif_rgba(size, size, rgba, quality, speed)
+        }
         OutputFormat::RawRgba | OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
             Bytes::copy_from_slice(rgba)
         }

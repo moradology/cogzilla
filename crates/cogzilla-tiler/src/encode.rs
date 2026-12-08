@@ -62,6 +62,7 @@ pub const fn raster_content_type(format: OutputFormat) -> &'static str {
         OutputFormat::Png => "image/png",
         OutputFormat::Webp { .. } => "image/webp",
         OutputFormat::Jpeg { .. } => "image/jpeg",
+        OutputFormat::Avif { .. } => "image/avif",
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::RawRgba => "application/octet-stream",
         OutputFormat::Npy | OutputFormat::NpyF64 => "application/x-binary",
     }
@@ -304,6 +305,18 @@ fn encode_rgba_output_as(
                 encode_webp_rgb(w as u32, h as u32, &rgb, quality)
             } else {
                 encode_webp_rgba(w as u32, h as u32, rgba, quality)
+            }
+        }
+        OutputFormat::Avif { quality, speed } => {
+            let rgba = &rgba[..w * h * 4];
+            if return_mask {
+                cogzilla_kernel::avif::encode_avif_rgba(w as u32, h as u32, rgba, quality, speed)
+            } else {
+                let rgb: Vec<u8> = rgba
+                    .chunks_exact(4)
+                    .flat_map(|p| if p[3] == 0 { [0; 3] } else { [p[0], p[1], p[2]] })
+                    .collect();
+                cogzilla_kernel::avif::encode_avif_rgb(w as u32, h as u32, &rgb, quality, speed)
             }
         }
         OutputFormat::Jpeg { quality } if grey_if_grey => encode_jpeg_rgba(w as u32, h as u32, rgba, quality),

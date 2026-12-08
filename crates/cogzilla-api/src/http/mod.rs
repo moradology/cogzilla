@@ -6,6 +6,7 @@ use hyper::Response;
 
 use crate::engine::TileEngine;
 
+mod accept;
 mod algorithm_params;
 mod analytics;
 mod array_resolve;

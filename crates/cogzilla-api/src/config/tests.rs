@@ -39,7 +39,7 @@ fn defaults_and_zarr_cache_control_fallback() {
     assert!(!cfg.disable_html_ui);
     assert_eq!(cfg.range_coalesce_ms, DEFAULT_RANGE_COALESCE_MS);
     assert_eq!(cfg.range_coalesce_max_ms, DEFAULT_RANGE_COALESCE_MAX_MS);
-    assert_eq!(cfg.effective_entries().len(), 27);
+    assert_eq!(cfg.effective_entries().len(), 28);
 }
 
 #[test]
@@ -415,6 +415,16 @@ fn disable_html_ui_parsing_and_override() {
         .find(|(k, _, _)| *k == DISABLE_HTML_UI_ENV)
         .unwrap();
     assert_eq!((entry.1.as_str(), entry.2), ("false", ConfigSource::Flag));
+}
+
+#[test]
+fn accept_negotiation_env_defaults_off() {
+    let (def, _) = lookup(&[]);
+    assert!(!def.accept_negotiation && !def.engine_boot_config().accept_negotiation);
+    let (on, w) = lookup(&[(ACCEPT_NEGOTIATION_ENV, "true")]);
+    assert!(w.is_empty() && on.engine_boot_config().accept_negotiation);
+    let entry = on.effective_entries_with_sources().into_iter().find(|(k, _, _)| *k == ACCEPT_NEGOTIATION_ENV).unwrap();
+    assert_eq!((entry.1.as_str(), entry.2), ("true", ConfigSource::Env));
 }
 
 #[test]

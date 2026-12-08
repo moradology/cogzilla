@@ -2179,3 +2179,43 @@ fn custom_colormap_empty_returns_200_and_malformed_returns_400() {
         .join()
         .unwrap();
 }
+
+#[cfg(feature = "avif-encode")]
+#[tokio::test]
+async fn avif_tile_and_opt_in_accept_negotiation_791() {
+    let world = 20_037_508.342_789_244;
+    let raw: Vec<u8> = (0..32 * 32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+    let tmp = std::env::temp_dir().join(format!("cogzilla_avif_791_{}.tif", std::process::id()));
+    std::fs::write(&tmp, cogzilla_tiff::geotiff::encode_geotiff_f32(32, 32, &raw, [-world, -world, world, world], 3857, false)).unwrap();
+    let base = format!("/cog/tiles/WebMercatorQuad/0/0/0?url={}&rescale=0,1024", tmp.display());
+    let is_avif = |b: &[u8]| b.len() > 12 && &b[4..8] == b"ftyp" && &b[8..12] == b"avif";
+    let ct = |h: &hyper::HeaderMap| h.get(CONTENT_TYPE).unwrap().to_str().unwrap().to_string();
+    let vary_accept = |h: &hyper::HeaderMap| h.get_all(hyper::header::VARY).iter().any(|v| v.to_str().unwrap().contains("Accept"));
+
+    let cached = || TileEngine::with_store_and_tile_cache(Arc::new(cogzilla_tiler::CogStore::new(16 << 20)), 4 << 20);
+    let off = Arc::new(cached());
+    let (st, h, b) = get_req(&off, &base.replacen("/0/0/0?", "/0/0/0.avif?", 1)).await;
+    assert_eq!((st, ct(&h).as_str()), (StatusCode::OK, "image/avif"));
+    assert!(is_avif(&b));
+    // Negotiation is off by default: `Accept` does not change the auto-selected format.
+    let (_, h, default_body) = get_req(&off, &base).await;
+    let default_ct = ct(&h);
+    assert_ne!(default_ct, "image/avif");
+    let (_, h, _) = send_req(&off, Method::GET, &base, &[("accept", "image/avif")], Bytes::new()).await;
+    assert_eq!(ct(&h), default_ct);
+
+    let on = Arc::new(cached().with_accept_negotiation(true));
+    let avif_accept = [("accept", "image/avif, image/webp, image/png")];
+    let (st, h, b) = send_req(&on, Method::GET, &base, &avif_accept, Bytes::new()).await;
+    assert_eq!((st, ct(&h).as_str()), (StatusCode::OK, "image/avif"));
+    assert!(is_avif(&b) && vary_accept(&h));
+    let etag = h.get(hyper::header::ETAG).unwrap().to_str().unwrap().to_string();
+    // The cached AVIF must not be served to a `*/*` client, which keeps the default output.
+    let (st, h, b) = send_req(&on, Method::GET, &base, &[("accept", "*/*")], Bytes::new()).await;
+    assert_eq!((st, ct(&h)), (StatusCode::OK, default_ct));
+    assert!(b == default_body && vary_accept(&h));
+    let (st, h, _) = send_req(&on, Method::GET, &base, &[avif_accept[0], ("if-none-match", etag.as_str())], Bytes::new()).await;
+    assert_eq!(st, StatusCode::NOT_MODIFIED);
+    assert!(vary_accept(&h));
+    let _ = std::fs::remove_file(&tmp);
+}

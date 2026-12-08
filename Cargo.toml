@@ -171,6 +171,7 @@ webpki-roots = "1"
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 image-webp = "0.2"
+ravif = { version = "0.11", default-features = false }
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"

@@ -790,7 +790,7 @@ where
     } = query::parse_family_request(path, segs.first().copied(), raw_query_orig);
     #[cfg(not(feature = "pgstac"))]
     let query::FamilyRequestParams {
-        common: pq,
+        common: mut pq,
         family: req_family,
         dialect: req_dialect,
     } = query::parse_family_request(path, segs.first().copied(), raw_query_orig);
@@ -798,6 +798,24 @@ where
     let raw_query: &str = normalized_query.as_deref().unwrap_or(raw_query_orig);
     #[cfg(not(feature = "pgstac"))]
     let raw_query: &str = raw_query_orig;
+    // Opt-in `Accept` negotiation: an extensionless tile with no `format` picks AVIF/WebP only
+    // when explicitly accepted; the cache key (built from `path`) is salted with the winner.
+    let negotiable = engine.accept_negotiation()
+        && pq.format_param.is_none()
+        && crate::http::accept::is_extensionless_tile(&segs);
+    let salted_path;
+    let path = match negotiable
+        .then(|| req.headers().get(hyper::header::ACCEPT)?.to_str().ok())
+        .flatten()
+        .and_then(crate::http::accept::negotiate)
+    {
+        Some(fmt) => {
+            pq.format_param = Some(fmt.to_string());
+            salted_path = format!("{path}|accept={fmt}");
+            salted_path.as_str()
+        }
+        None => path,
+    };
     let req_ctx = RequestCtx {
         engine, path, raw_query,
         #[cfg(feature = "pgstac")]
@@ -851,6 +869,9 @@ where
         pgstac_item_extent,
     };
     let mut resp = dispatch_family_route(req_ctx, method, &segs, pq, req_family, stac_ctx, req).await;
+    if negotiable {
+        resp.headers_mut().append(hyper::header::VARY, HeaderValue::from_static("Accept"));
+    }
     if host_and_prefix.is_some() {
         append_host_vary(resp.headers_mut(), engine);
     }

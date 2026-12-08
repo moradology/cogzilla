@@ -59,6 +59,9 @@ pub const PUBLIC_URL_ENV: &str = "COGZILLA_PUBLIC_URL";
 /// `*/viewer`, and `f=html` representations), returning `404 Not Found` while keeping
 /// `/openapi.json`, `/healthz`, and all raster/API endpoints active (default `false`).
 pub const DISABLE_HTML_UI_ENV: &str = "COGZILLA_DISABLE_HTML_UI";
+/// Negotiate the image format of extensionless tile requests from the `Accept` header
+/// (`image/avif` > `image/webp` > PNG, only when explicitly accepted; default `false`).
+pub const ACCEPT_NEGOTIATION_ENV: &str = "COGZILLA_ACCEPT_NEGOTIATION";
 /// Base cross-request remote range coalescing idle window in milliseconds (`0` disables; server
 /// default `3`, clamped to `0..=25`).
 pub const RANGE_COALESCE_MS_ENV: &str = cogzilla_tiler::RANGE_COALESCE_MS_ENV;
@@ -80,6 +83,8 @@ pub const DEFAULT_DISK_CACHE_MB: u64 = 0;
 pub const DEFAULT_TRUST_PROXY_HEADERS: bool = false;
 /// Default for [`DISABLE_HTML_UI_ENV`] (`false`).
 pub const DEFAULT_DISABLE_HTML_UI: bool = false;
+/// Default for [`ACCEPT_NEGOTIATION_ENV`] (`false`).
+pub const DEFAULT_ACCEPT_NEGOTIATION: bool = false;
 /// Default server-side adaptive range coalescing idle window in milliseconds (`3 ms`).
 pub const DEFAULT_RANGE_COALESCE_MS: u64 = cogzilla_tiler::DEFAULT_SERVER_COALESCE_MS;
 /// Default server-side adaptive range coalescing maximum hold window in milliseconds (`10 ms`).
@@ -192,6 +197,7 @@ struct ConfigSources {
     trust_proxy_headers: ConfigSource,
     public_url: ConfigSource,
     disable_html_ui: ConfigSource,
+    accept_negotiation: ConfigSource,
     range_coalesce_ms: ConfigSource,
     range_coalesce_max_ms: ConfigSource,
 }
@@ -234,6 +240,9 @@ pub struct Config {
     /// Whether HTML UI pages (`/`, `/docs`, `*/map.html`, `*/viewer`, etc.) are disabled
     /// (from `COGZILLA_DISABLE_HTML_UI`, default `false`).
     pub disable_html_ui: bool,
+    /// Whether extensionless tile requests negotiate AVIF/WebP from `Accept`
+    /// (from `COGZILLA_ACCEPT_NEGOTIATION`, default `false`).
+    pub accept_negotiation: bool,
     /// Base cross-request remote range coalescing idle window in ms (`0` disables; server default `3`).
     pub range_coalesce_ms: u64,
     /// Maximum adaptive cross-request remote range coalescing hold window in ms (server default `10`).
@@ -271,6 +280,7 @@ impl fmt::Debug for Config {
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("public_url", &self.public_url)
             .field("disable_html_ui", &self.disable_html_ui)
+            .field("accept_negotiation", &self.accept_negotiation)
             .field("range_coalesce_ms", &self.range_coalesce_ms)
             .field("range_coalesce_max_ms", &self.range_coalesce_max_ms)
             .field("cache_control", &self.cache_control)
@@ -525,6 +535,7 @@ impl Config {
                 .map_err(|reason| format!("{reason}; ignoring {PUBLIC_URL_ENV}"))
         });
         let disable_html_ui = r.bool_enabled(DISABLE_HTML_UI_ENV, DEFAULT_DISABLE_HTML_UI, &mut sources.disable_html_ui);
+        let accept_negotiation = r.bool_enabled(ACCEPT_NEGOTIATION_ENV, DEFAULT_ACCEPT_NEGOTIATION, &mut sources.accept_negotiation);
         let range_coalesce_ms = r
             .uint(RANGE_COALESCE_MS_ENV, DEFAULT_RANGE_COALESCE_MS, &mut sources.range_coalesce_ms)
             .min(cogzilla_tiler::MAX_COALESCE_MS);
@@ -565,6 +576,7 @@ impl Config {
             trust_proxy_headers,
             public_url,
             disable_html_ui,
+            accept_negotiation,
             range_coalesce_ms,
             range_coalesce_max_ms,
             cache_control: format_cache_control(cache_control_max_age_secs),
@@ -642,6 +654,7 @@ impl Config {
             trust_proxy_headers: self.trust_proxy_headers,
             public_url: self.public_url.clone(),
             disable_html_ui: self.disable_html_ui,
+            accept_negotiation: self.accept_negotiation,
             range_coalesce_ms: self.range_coalesce_ms,
             range_coalesce_max_ms: self.range_coalesce_max_ms,
         }
@@ -689,6 +702,7 @@ impl Config {
             (TRUST_PROXY_HEADERS_ENV, self.trust_proxy_headers.to_string(), s.trust_proxy_headers),
             (PUBLIC_URL_ENV, self.public_url.clone().unwrap_or_else(|| "none".into()), s.public_url),
             (DISABLE_HTML_UI_ENV, self.disable_html_ui.to_string(), s.disable_html_ui),
+            (ACCEPT_NEGOTIATION_ENV, self.accept_negotiation.to_string(), s.accept_negotiation),
             (RANGE_COALESCE_MS_ENV, self.range_coalesce_ms.to_string(), s.range_coalesce_ms),
             (RANGE_COALESCE_MAX_MS_ENV, self.range_coalesce_max_ms.to_string(), s.range_coalesce_max_ms),
         ]

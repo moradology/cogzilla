@@ -754,7 +754,7 @@ pub(super) fn encode_opaque_u8_index_rows_wh(
             }
             encode_opaque_filtered_png(width as u32, height as u32, style.colormap, &img_buf[..total])
         }
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Webp { .. } | OutputFormat::Avif { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
             let lut: &ColormapLut = style.colormap.lut();
             let total = width * height * 3;
             if img_buf.len() < total {
@@ -887,7 +887,7 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                 )
             }
         }
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Webp { .. } | OutputFormat::Avif { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
             let total = width * height * 4;
             if img_buf.len() < total {
                 img_buf.resize(total, 0);
@@ -1031,7 +1031,7 @@ pub(super) fn render_single_specialized<const N: usize, const BILINEAR: bool, co
                     });
                 }
                 OutputFormat::Png
-                | OutputFormat::Webp { .. }
+                | OutputFormat::Webp { .. } | OutputFormat::Avif { .. }
                 | OutputFormat::Jpeg { .. }
                 | OutputFormat::RawRgba => {
                     return SCRATCH.with(|cell| {
