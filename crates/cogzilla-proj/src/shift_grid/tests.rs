@@ -1,4 +1,4 @@
-use super::ShiftGrid;
+use super::{GeoidGrid, ShiftGrid, VerticalDatum, metres_to_degrees};
 use crate::CrsModel;
 use std::sync::Arc;
 
@@ -131,4 +131,124 @@ fn crs_model_with_grid() {
     let utm_g = CrsModel::from_epsg(32633).unwrap().with_shift_grid(g);
     assert!(matches!(utm_g.unshifted(), CrsModel::TransverseMercator(_)));
     assert_eq!(utm_g.linear_unit_metres(), 1.0);
+}
+
+/// Constant-offset point grid of `w`×`h` nodes.
+fn flat(west: f64, north: f64, step: f64, w: usize, h: usize, d: (f64, f64)) -> ShiftGrid {
+    ShiftGrid::new(west, north, step, step, w, h, true, vec![d.0; w * h], vec![d.1; w * h]).unwrap()
+}
+
+#[test]
+fn finest_covering_subgrid_wins_then_parent() {
+    let parent = flat(0.0, 10.0, 1.0, 11, 11, (1e-4, 1e-4));
+    let child = flat(2.0, 8.0, 0.25, 9, 9, (2e-4, 2e-4));
+    let mut grandchild_vals = vec![3e-4; 25];
+    grandchild_vals[12] = f64::NAN; // centre node
+    let grandchild =
+        ShiftGrid::new(3.0, 7.0, 0.125, 0.125, 5, 5, true, grandchild_vals.clone(), grandchild_vals).unwrap();
+    let g = parent.clone().with_subgrids([child.with_subgrids([grandchild])]);
+    assert_eq!(g.subgrid_count(), 2);
+    assert_ne!(g, parent);
+    assert_eq!(g.sample(3.05, 6.95), Some((3e-4, 3e-4))); // grandchild
+    assert_eq!(g.sample(3.25, 6.75), Some((2e-4, 2e-4))); // grandchild hole -> child
+    assert_eq!(g.sample(2.5, 6.5), Some((2e-4, 2e-4))); // child only
+    assert_eq!(g.sample(9.0, 1.0), Some((1e-4, 1e-4))); // parent only
+    assert!(g.sample(11.0, 1.0).is_none());
+    // Round trip through every level to 1e-12 rad.
+    for (lon, lat) in [(3.05, 6.95), (2.5, 6.5), (9.0, 1.0)] {
+        let (x, y) = g.forward(lon, lat).unwrap();
+        let (bl, bt) = g.inverse(x, y).unwrap();
+        assert!((bl - lon).to_radians().abs() < 1e-12 && (bt - lat).to_radians().abs() < 1e-12);
+    }
+}
+
+#[test]
+fn disjoint_sibling_grids_invert_in_their_own_domain() {
+    let a = flat(0.0, 10.0, 1.0, 4, 4, (1e-3, 0.0));
+    let b = flat(50.0, 10.0, 0.5, 4, 4, (-1e-3, 2e-3));
+    let g = a.with_subgrids([b]);
+    let (x, y) = g.forward(51.0, 9.0).unwrap();
+    assert_eq!((x, y), (51.0 - 1e-3, 9.0 + 2e-3));
+    let (bl, bt) = g.inverse(x, y).unwrap();
+    assert!((bl - 51.0).abs() < 1e-12 && (bt - 9.0).abs() < 1e-12);
+}
+
+#[test]
+fn metre_offsets_follow_grs80_radii() {
+    // 1 m east / north at 45° on GRS80, from closed-form radii.
+    let (a, e2) = (6_378_137.0f64, 0.006_694_380_022_900_787f64);
+    let s2 = 45f64.to_radians().sin().powi(2);
+    let n = a / (1.0 - e2 * s2).sqrt();
+    let m = a * (1.0 - e2) / (1.0 - e2 * s2).powf(1.5);
+    let (dlon, dlat) = metres_to_degrees(45.0, 1.0, 1.0);
+    assert!((dlon - (1.0 / (n * 45f64.to_radians().cos())).to_degrees()).abs() < 1e-18);
+    assert!((dlat - (1.0 / m).to_degrees()).abs() < 1e-18);
+    // A metre grid shifts the point by the converted offsets (< 0.1 mm error).
+    let g = ShiftGrid::from_metres(44.0, 46.0, 1.0, 1.0, 3, 3, true, vec![10.0; 9], vec![-20.0; 9]).unwrap();
+    let (lon, lat) = g.forward(45.0, 45.0).unwrap();
+    let back_e = (lon - 45.0).to_radians() * n * 45f64.to_radians().cos();
+    let back_n = (lat - 45.0).to_radians() * m;
+    assert!((back_e - 10.0).abs() < 1e-4 && (back_n + 20.0).abs() < 1e-4, "{back_e} {back_n}");
+}
+
+#[test]
+fn geoid_grid_wraps_0_360_and_interpolates() {
+    // Nodes every 90° from 0 to 270 (periodic), N = lon/10 + lat.
+    let vals: Vec<f64> = (0..3).flat_map(|r| (0..4).map(move |c| f64::from(c * 9) + f64::from(10 - 10 * r))).collect();
+    let g = GeoidGrid::new(0.0, 10.0, 90.0, 10.0, 4, 3, true, vals).unwrap();
+    assert!((g.undulation(45.0, 5.0).unwrap() - (4.5 + 5.0)).abs() < 1e-12);
+    assert_eq!(g.undulation(-90.0, 0.0), g.undulation(270.0, 0.0));
+    // Across the seam: halfway between 270 (27) and 360 = 0 (0).
+    assert!((g.undulation(-45.0, 0.0).unwrap() - 13.5).abs() < 1e-12);
+    assert!(g.undulation(0.0, 30.0).is_none());
+    let fine = GeoidGrid::new(10.0, 5.0, 1.0, 1.0, 2, 2, true, vec![100.0; 4]).unwrap();
+    assert_eq!(g.with_subgrids([fine]).undulation(10.5, 4.5), Some(100.0));
+}
+
+#[test]
+fn vertical_datum_names() {
+    for name in VerticalDatum::NAMES {
+        assert_eq!(VerticalDatum::parse(name).unwrap().as_str(), name);
+    }
+    assert_eq!(VerticalDatum::parse("EGM2008"), Some(VerticalDatum::Egm2008));
+    assert!(VerticalDatum::parse("egm84").is_none());
+    assert_eq!(VerticalDatum::from_vertical_epsg(3855), Some(VerticalDatum::Egm2008));
+    assert!(VerticalDatum::Ellipsoid.grid_name().is_none());
+}
+
+
+#[test]
+fn inverse_crosses_from_child_into_parent() {
+    // Same constant shift in parent and child: a parent point just west of the child maps
+    // inside the child, and the inverse must step back out into the parent.
+    let parent = flat(0.0, 10.0, 1.0, 11, 11, (1e-3, 0.0));
+    let child = flat(2.0, 8.0, 0.25, 9, 9, (1e-3, 0.0));
+    let g = parent.with_subgrids([child]);
+    let (x, y) = g.forward(1.9995, 7.0).unwrap();
+    assert!((x - 2.0005).abs() < 1e-12);
+    let (bl, bt) = g.inverse(x, y).unwrap();
+    assert!((bl - 1.9995).abs() < 1e-12 && (bt - 7.0).abs() < 1e-12, "{bl},{bt}");
+}
+
+#[test]
+fn strict_grid_model_has_no_fallback() {
+    let g = Arc::new(flat(0.0, 10.0, 1.0, 11, 11, (1e-3, 0.0)));
+    let nad27 = CrsModel::from_epsg(4267).unwrap();
+    let lax = nad27.clone().with_shift_grid(Arc::clone(&g));
+    let strict = nad27.clone().with_strict_shift_grid(g);
+    assert_eq!(strict.to_lonlat_deg(5.0, 5.0), lax.to_lonlat_deg(5.0, 5.0));
+    assert_eq!(lax.to_lonlat_deg(-100.0, 40.0), nad27.to_lonlat_deg(-100.0, 40.0));
+    let (lon, lat) = strict.to_lonlat_deg(-100.0, 40.0);
+    assert!(lon.is_nan() && lat.is_nan());
+    assert!(strict.from_lonlat_deg(-100.0, 40.0).0.is_nan());
+}
+
+#[test]
+fn datum_codes_from_epsg_definitions() {
+    use crate::geodetic_datum_epsg as d;
+    assert_eq!(d(26723), Some(6267)); // NAD27 UTM 23N
+    assert_eq!(d(32118), None); // NAD83 New York Long Island: never NAD27
+    assert_eq!(d(28355), Some(6283));
+    assert_eq!(d(21781), Some(6149));
+    assert_eq!(d(2056), Some(6150)); // CH1903+, not CH1903
 }

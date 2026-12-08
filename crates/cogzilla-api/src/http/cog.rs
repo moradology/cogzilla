@@ -39,7 +39,6 @@ use cogzilla_tiler::{
 use cogzilla_tiler::GeoBox;
 
 pub(super) mod bake;
-mod vector_field;
 
 
 fn cog_reader(engine: &TileEngine, cog: &Arc<cogzilla_tiler::OpenedCog>) -> CogReader<cogzilla_tiler::CogStore> {
@@ -81,7 +80,7 @@ fn cog_native_crs_and_bounds_opt(
     Ok(Some(dataset_native_crs_and_bounds_with_ortho(engine, cog, ortho)?))
 }
 
-async fn render_cogs_with_plan(
+pub(in crate::http) async fn render_cogs_with_plan(
     engine: &TileEngine, cogs: &[Arc<cogzilla_tiler::OpenedCog>], geobox: &GeoBox, plan: &RenderPlan,
 ) -> Result<Bytes, TilerError> {
     let out = if cogs.len() == 1 {
@@ -165,6 +164,10 @@ where
     let vector_field = pq.algorithm.as_deref().and_then(cogzilla_tiler::vector_field_algorithm).is_some();
     let cog_array = if vector_field { None } else { array_asked(&pq, sub.last()) };
     let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
+    // `vertical_datum` shifts DEM tiles and points only; elsewhere it would be silently ignored.
+    if pq.vertical_datum.is_some() && !matches!(sub, ["tiles", ..] | ["point", _]) {
+        return error_to_http_response(&TilerError::BadRequest("vertical_datum applies to /cog/tiles and /cog/point only".into()));
+    }
     if (method == Method::GET || method == Method::POST) && sub == ["statistics"] {
         return match handle_cog_statistics(&engine, &method, pq, req, path, raw_query, if_none_match).await {
             Ok(r) => r,
@@ -338,7 +341,11 @@ pub(super) async fn handle_cog_tile(
     cog_array: Option<ArrayAsked>, source: CogSource<'_>,
 ) -> Resp {
     let CogTileReq { tms, parsed_xyz, path, raw_query, if_none_match } = *req;
-    let cache_key = format!("{path}?{raw_query}");
+    // Shifted heights depend on the grid files too: a changed network grid gets new keys.
+    let cache_key = match pq.vertical_datum {
+        Some(_) => format!("{path}?{raw_query}#grids={}", engine.tiler.shift_grids().generation()),
+        None => format!("{path}?{raw_query}"),
+    };
     // When the encoded tile cache is enabled, validate freshness before looking up a warm entry
     // so overwritten/deleted local files and TTL-expired remote sources invalidate cached tiles.
     // When tile caching is disabled (max_bytes == 0), every request renders via `open_query_urls`,
@@ -349,6 +356,12 @@ pub(super) async fn handle_cog_tile(
         && let Err(e) = ensure_sources_fresh_for_cache(engine, urls, pq.dem_url.as_deref()).await
     {
         return error_to_http_response(&TilerError::Io(e));
+    }
+    if pq.vertical_datum.is_some()
+        && let Some((_, _, _, _, Some(ext))) = parsed_xyz
+        && (ext == "terrain" || cogzilla_tiler::vector::VectorTileFormat::from_ext(ext).is_some())
+    {
+        return error_to_http_response(&TilerError::BadRequest(format!("vertical_datum is not supported for .{ext} tiles")));
     }
     if let Some((z, x, y, None, Some("terrain"))) = parsed_xyz {
         let cached = engine.tile_cache.get_or_render(cache_key, || {
@@ -405,7 +418,7 @@ async fn render_cog_raster_tile(
         return Err(TilerError::BadRequest("colormap_2d requires .png, .webp, or .jpg output".into()));
     }
     if let Some(alg) = vector_alg {
-        vector_field::check_output(alg, treq.format, ct)?;
+        crate::http::vector_field::check_output(alg, treq.format, ct)?;
     }
     let vector_fmt = vector_alg.map(|alg| (alg, treq.format));
     if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
@@ -436,6 +449,14 @@ async fn render_cog_raster_tile(
     } else if wants_u16_png(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st) {
         treq.format = cogzilla_tiler::output::select::u16_png_render_format(Some(&cogs[0]), pq.return_mask);
     }
+    let vertical = match pq.vertical_datum {
+        Some(d) => Some((
+            d,
+            crate::http::vertical::tile_elevation_output(&pq, treq.format, ct, auto_fmt)?,
+            crate::http::vertical::elevation_band(&pq, &cogs)?,
+        )),
+        None => None,
+    };
     let custom_lut = resolve_custom_lut(&pq, &cogs[0], &treq.style)?;
     let cf = pq.parse_color_formula()?;
     let tms_def = cogzilla_tiler::lookup_tms(tms)
@@ -457,12 +478,10 @@ async fn render_cog_raster_tile(
         ortho,
     };
     if let Some((alg, fmt)) = vector_fmt {
-        // Stencils read one pixel past the tile; that halo is rendered and cropped away.
-        let halo = u32::from(alg.needs_halo());
-        let TileGridPlan { geobox, buffer_px, .. } = build_tile_geobox(tms_def, tms, z, x, y, treq.tile_size, pq.buffer + halo as f32)?;
-        let grid = if buffer_px > 0 { geobox.pad_pixels(buffer_px)? } else { geobox.clone() };
-        plan.buffer_px = buffer_px;
-        let (out, ct) = vector_field::render_vector_field_tile(engine, &cogs, &geobox, &grid, halo as usize, plan, &pq, alg, fmt).await?;
+        let (out, ct) = crate::http::vector_field::render_cog_vector_tile(
+            engine, &cogs, tms_def, (tms, z, x, y, treq.tile_size), pq.buffer, plan, &pq, alg, fmt,
+            async |geobox, plan| render_cogs_with_plan(engine, &cogs, &geobox, &plan).await,
+        ).await?;
         return Ok((out, ct, auto_etag));
     }
     if let (Some(colormap), Some((fmt, ct))) = (pq.colormap_2d, bivariate_fmt) {
@@ -481,6 +500,17 @@ async fn render_cog_raster_tile(
     }
     let data = render_cogs_with_plan(engine, &cogs, &geobox, &plan).await?;
     let geotiff_nodata = resolve_geotiff_nodata(&pq, cogs.first().map(Arc::as_ref));
+    let data = match vertical {
+        Some((datum, kind, elevation)) => {
+            let opts = cogzilla_tiler::vertical::ShiftOptions {
+                nodata: geotiff_nodata.as_deref().and_then(|s| s.trim().parse::<f64>().ok()),
+                mask_plane: pq.return_mask,
+                terrain_nodata: pq.nodata_height.map(f64::from),
+            };
+            crate::http::vertical::shift_tile(engine, elevation, datum, kind, data, (out_dim, out_dim), out_bbox, tms_def.epsg, opts).await?
+        }
+        None => data,
+    };
     let (out_bytes, out_ct) = finalize_image_output_with_nodata(
         data, ct, treq.format, auto_fmt, out_dim, out_dim, out_bbox, tms_def.epsg,
         pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(), geotiff_opts,
@@ -633,11 +663,18 @@ pub(super) async fn cog_point_json(
 ) -> Result<serde_json::Value, TilerError> {
     let (lon, lat) = coord_to_lonlat(x, y, coord_crs)?;
     let opts = PointOpts { unscale: pq.unscale, nodata_override: effective_nodata_override(&cogs, pq.nodata), ortho: pq.ortho_options() };
-    let pt = if cogs.len() == 1 {
+    let elevation = match pq.vertical_datum {
+        Some(_) => Some(crate::http::vertical::elevation_band(pq, &cogs)?),
+        None => None,
+    };
+    let mut pt = if cogs.len() == 1 {
         cog_reader(engine, &cogs[0]).point(lon, lat, &opts).await?
     } else {
         MultiCogReader::new(Arc::clone(&engine.tiler), cogs).point(lon, lat, &opts).await?
     };
+    if let (Some(datum), Some(elevation)) = (pq.vertical_datum, elevation) {
+        crate::http::vertical::shift_point(engine, elevation, datum, (lon, lat), &mut pt.values).await?;
+    }
     let mut json = crate::http::request_helpers::point_result_json(
         if coord_crs.is_some() { [x, y] } else { pt.coordinates },
         &pt.values,

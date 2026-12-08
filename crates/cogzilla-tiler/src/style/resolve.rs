@@ -687,7 +687,8 @@ pub fn build_render_style(
                     def.name
                 )));
             }
-            AlgorithmId::Divergence | AlgorithmId::Vorticity | AlgorithmId::ShearStrain | AlgorithmId::WindPng => {
+            AlgorithmId::Divergence | AlgorithmId::Vorticity | AlgorithmId::ShearStrain | AlgorithmId::WindPng
+            | AlgorithmId::WindBarbs | AlgorithmId::Quiver => {
                 return vector_field_style(def.name, pq.bidx, pq.expr_raw.is_some(), default_bands);
             }
             AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {

@@ -211,7 +211,9 @@ pub use render::{
     speckle_filter_unpadded, widened_kernel_radius, wrap_raw_f32_as_npy, WidenedSampler,
     separable_axes, wrap_raw_f32_as_npy_with_alpha_mask, wrap_raw_f32_as_npy_with_mask,
     UvFrame, VectorAlgorithm, compute_kinematics, pack_wind_png_rgba, rotate_uv_grid_to_earth,
-    DEFAULT_WIND_PNG_RANGE,
+    DEFAULT_WIND_PNG_RANGE, BarbShape, DEFAULT_GLYPH_LINE_WIDTH, DEFAULT_GLYPH_SPACING, DEFAULT_QUIVER_SCALE,
+    GLYPH_SPACING_RANGE, GlyphKind, GlyphStyle, GlyphVector, KNOTS_PER_MPS, MAX_BARB_KNOTS, MIN_GLYPH_HALO, SpeedUnits,
+    barb_shape, barb_staff_bearing_deg, quiver_bearing_deg, render_wind_glyphs,
 };
 #[cfg(feature = "expr-vm")]
 pub use render::render_expr_vm;

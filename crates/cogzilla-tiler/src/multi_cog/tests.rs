@@ -75,9 +75,13 @@ async fn exercise_dataset_reader<R: DatasetReader>(reader: &R, geobox: &GeoBox) 
         .await
         .expect("render");
     assert_eq!(rendered.content_type, "image/png");
-    let rgba = decode_png_rgba_checked(&rendered.bytes, 8, 8);
-    assert_all_opaque(&rgba, "exercise_dataset_reader rgb");
-    assert_rgb_close(rgba_pixel(&rgba, 8, 4, 4), [26, 51, 77], 1, "exercise_dataset_reader rgb center");
+    assert!(rendered.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    #[cfg(feature = "deflate")]
+    {
+        let rgba = decode_png_rgba_checked(&rendered.bytes, 8, 8);
+        assert_all_opaque(&rgba, "exercise_dataset_reader rgb");
+        assert_rgb_close(rgba_pixel(&rgba, 8, 4, 4), [26, 51, 77], 1, "exercise_dataset_reader rgb center");
+    }
 
     let pt = reader
         .point(-9.5, 40.5, &PointOpts::default())
@@ -101,7 +105,6 @@ async fn exercise_dataset_reader<R: DatasetReader>(reader: &R, geobox: &GeoBox) 
     }
 }
 
-#[cfg(feature = "deflate")]
 #[tokio::test]
 async fn multi_cog_reader_implements_dataset_reader() {
     let store = MemoryByteStore::new();
@@ -196,6 +199,7 @@ where
     (ctx, cogs)
 }
 
+#[cfg(feature = "deflate")]
 fn decode_png_rgba_checked(bytes: &[u8], expected_w: u32, expected_h: u32) -> Vec<u8> {
     assert!(
         bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
@@ -923,7 +927,7 @@ async fn render_multi_cog_tile_single_rgb_sar_rgb_and_lupton_rgb() {
     }
 }
 
-#[cfg(feature = "expr-vm")]
+#[cfg(all(feature = "expr-vm", feature = "deflate"))]
 #[tokio::test]
 async fn render_multi_cog_tile_spectral_and_expr_vm_math() {
     let band_val = |b: usize, x: u32, y: u32| -> f32 {
@@ -1059,7 +1063,7 @@ async fn render_multi_cog_tile_spectral_and_expr_vm_math() {
     }
 }
 
-#[cfg(feature = "expr-vm")]
+#[cfg(all(feature = "expr-vm", feature = "deflate"))]
 #[tokio::test]
 async fn render_multi_cog_tile_dem_terrain_and_speckle_with_and_without_math() {
     let dem1_val = |x: u32, y: u32| -> f32 { 100.0 + (x * 5 + y * 3) as f32 };
@@ -1635,7 +1639,6 @@ async fn read_supports_indices_single_expr_expr_multi_speckle_pansharpen_and_nod
     assert!(mask.iter().all(|&m| m == 0), "all pixels should be masked by nodata_override");
 }
 
-#[cfg(feature = "deflate")]
 #[tokio::test]
 async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
     let (ctx, cogs) = make_3857_stack(&[10.0, 20.0, 30.0]).await;
@@ -1652,7 +1655,7 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
                 rescale: (0.0, 100.0),
                 colormap: cogzilla_kernel::ColormapName::Grayscale,
             },
-            TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
+            TilerOutputFormat::GeoTiff(crate::shims::GeoTiffWriteOptions::default()),
         );
         let gt = reader.render(&small_box, &gt_plan).await.expect("geotiff render");
         assert_eq!(gt.content_type, "image/tiff; application=geotiff");
@@ -1671,13 +1674,17 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
     auto_plan.buffer_px = 4;
     let auto_out = reader.render(&small_box, &auto_plan).await.expect("auto+buffer render");
     assert_eq!(auto_out.content_type, "image/png");
-    let auto_rgba = decode_png_rgba_checked(&auto_out.bytes, 24, 24);
-    assert_rgb_close(
-        rgba_pixel(&auto_rgba, 24, 12, 12),
-        [26, 51, 77],
-        1,
-        "auto+buffer interior pixel",
-    );
+    assert!(auto_out.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    #[cfg(feature = "deflate")]
+    {
+        let auto_rgba = decode_png_rgba_checked(&auto_out.bytes, 24, 24);
+        assert_rgb_close(
+            rgba_pixel(&auto_rgba, 24, 12, 12),
+            [26, 51, 77],
+            1,
+            "auto+buffer interior pixel",
+        );
+    }
 
     // Exact 256x256 WebMercator XYZ tile GeoBox hits the XYZ fast path.
     let xyz_box = GeoBox::from_bbox(bbox, CrsModel::Epsg3857, 256, 256).unwrap();
@@ -1692,14 +1699,18 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
     let served_before = ctx.stats.tiles_served.load(Ordering::Relaxed);
     let xyz_out = reader.render(&xyz_box, &xyz_plan).await.expect("xyz fast path render");
     assert_eq!(xyz_out.content_type, "image/png");
-    let xyz_rgba = decode_png_rgba_checked(&xyz_out.bytes, 256, 256);
-    assert_all_opaque(&xyz_rgba, "xyz fast path rgb");
-    assert_rgb_close(
-        rgba_pixel(&xyz_rgba, 256, 128, 128),
-        [26, 51, 77],
-        1,
-        "xyz fast path rgb center",
-    );
+    assert!(xyz_out.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    #[cfg(feature = "deflate")]
+    {
+        let xyz_rgba = decode_png_rgba_checked(&xyz_out.bytes, 256, 256);
+        assert_all_opaque(&xyz_rgba, "xyz fast path rgb");
+        assert_rgb_close(
+            rgba_pixel(&xyz_rgba, 256, 128, 128),
+            [26, 51, 77],
+            1,
+            "xyz fast path rgb center",
+        );
+    }
     assert_eq!(
         ctx.stats.tiles_served.load(Ordering::Relaxed),
         served_before + 1,
@@ -1707,7 +1718,7 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
     );
 }
 
-#[cfg(all(feature = "expr-vm", feature = "vector"))]
+#[cfg(all(feature = "vector", feature = "expr-vm"))]
 #[tokio::test]
 async fn render_vector_geojson_mvt_corner_lattice_math_and_format_errors() {
     let store = MemoryByteStore::new();
@@ -1913,8 +1924,7 @@ async fn point_and_statistics_handle_oob_non_finite_and_nodata_override() {
     assert!((stats.bands["b2"].mean.unwrap() - 20.0).abs() < 1e-3);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(feature = "vector")]
+#[cfg(all(feature = "vector", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn multi_cog_render_vector_allows_axis_aligned_and_rejects_rotated() {
     let store = MemoryByteStore::new();
@@ -2115,7 +2125,7 @@ async fn dem_constant_expression_returns_bad_request_without_panicking() {
     );
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "writer", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn multi_cog_render_geotiff_rejects_dimensions_over_4096() {
     let store = MemoryByteStore::new();

@@ -102,5 +102,5 @@ pub fn finalize_image_output_with_nodata(
     }
 }
 
-#[cfg(all(test, feature = "writer"))]
+#[cfg(test)]
 mod tests;

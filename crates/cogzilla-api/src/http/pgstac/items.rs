@@ -77,6 +77,7 @@ async fn item_extent(ctx: &Ctx<'_>, doc: &Value, item: &StacItem, readable: &[St
     }.ok_or_else(|| detail(StatusCode::NOT_FOUND, "the item has no readable raster asset"))?;
     let crs = async {
         let cog = ctx.engine.store.open_uri(href).await?;
+        ctx.engine.tiler.prepare_grids(&cog).await;
         ctx.engine.get_or_build_crs(&cog)
     }.await.map_err(|e| engine_error(&e))?;
     Ok(grid_extent(&crs, grid))

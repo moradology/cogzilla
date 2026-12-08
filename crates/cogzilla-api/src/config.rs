@@ -67,6 +67,14 @@ pub const PROJ_DATA_ENV: &str = "COGZILLA_PROJ_DATA";
 /// Comma-separated `EPSG=file` PROJ GeoTIFF horizontal shift grids, e.g.
 /// `4267=us_noaa_conus.tif,4283=au_icsm_GDA94_GDA2020_conformal.tif` (#789).
 pub const DATUM_GRIDS_ENV: &str = "COGZILLA_DATUM_GRIDS";
+/// Range-read PROJ grids missing from `COGZILLA_PROJ_DATA` from `cdn.proj.org` (default
+/// `false`: no outbound grid requests at all) (#789).
+pub const PROJ_NETWORK_ENV: &str = "COGZILLA_PROJ_NETWORK";
+/// Override the trusted PROJ grid base URL (e.g. a local mirror); only used when
+/// [`PROJ_NETWORK_ENV`] is on, and independent of `COGZILLA_ALLOWED_URL_PREFIXES` (#789).
+pub const PROJ_NETWORK_URL_ENV: &str = "COGZILLA_PROJ_NETWORK_URL";
+/// Refuse Helmert fallbacks (`400`) when a datum's shift grid is unavailable (default `false`) (#789).
+pub const PROJ_STRICT_GRIDS_ENV: &str = "COGZILLA_PROJ_STRICT_GRIDS";
 /// Base cross-request remote range coalescing idle window in milliseconds (`0` disables; server
 /// default `3`, clamped to `0..=25`).
 pub const RANGE_COALESCE_MS_ENV: &str = cogzilla_tiler::RANGE_COALESCE_MS_ENV;
@@ -207,6 +215,9 @@ struct ConfigSources {
     range_coalesce_max_ms: ConfigSource,
     proj_data_dir: ConfigSource,
     datum_grids: ConfigSource,
+    proj_network: ConfigSource,
+    proj_network_url: ConfigSource,
+    proj_strict_grids: ConfigSource,
 }
 
 /// Effective server configuration, parsed once at startup.
@@ -258,6 +269,12 @@ pub struct Config {
     pub proj_data_dir: Option<std::path::PathBuf>,
     /// `(source EPSG, grid file)` horizontal shift grids (from `COGZILLA_DATUM_GRIDS`).
     pub datum_grids: Vec<(u16, String)>,
+    /// Range-read missing grids from the PROJ CDN (from `COGZILLA_PROJ_NETWORK`).
+    pub proj_network: bool,
+    /// Trusted grid base URL override (from `COGZILLA_PROJ_NETWORK_URL`).
+    pub proj_network_url: Option<String>,
+    /// No Helmert fallback without a grid (from `COGZILLA_PROJ_STRICT_GRIDS`).
+    pub proj_strict_grids: bool,
     cache_control: HeaderValue,
     zarr_cache_control: HeaderValue,
     sources: ConfigSources,
@@ -296,6 +313,9 @@ impl fmt::Debug for Config {
             .field("range_coalesce_max_ms", &self.range_coalesce_max_ms)
             .field("proj_data_dir", &self.proj_data_dir)
             .field("datum_grids", &self.datum_grids)
+            .field("proj_network", &self.proj_network)
+            .field("proj_network_url", &self.proj_network_url)
+            .field("proj_strict_grids", &self.proj_strict_grids)
             .field("cache_control", &self.cache_control)
             .field("zarr_cache_control", &self.zarr_cache_control)
             .field("sources", &self.sources)
@@ -547,6 +567,9 @@ impl Config {
         let disk_cache_dir = r.nonempty(DISK_CACHE_DIR_ENV, &mut sources.disk_cache_dir).map(std::path::PathBuf::from);
         let proj_data_dir = r.nonempty(PROJ_DATA_ENV, &mut sources.proj_data_dir).map(std::path::PathBuf::from);
         let datum_grids = r.parse(DATUM_GRIDS_ENV, Vec::new(), &mut sources.datum_grids, parse_datum_grids);
+        let proj_network = r.bool_enabled(PROJ_NETWORK_ENV, false, &mut sources.proj_network);
+        let proj_network_url = r.nonempty(PROJ_NETWORK_URL_ENV, &mut sources.proj_network_url);
+        let proj_strict_grids = r.bool_enabled(PROJ_STRICT_GRIDS_ENV, false, &mut sources.proj_strict_grids);
         let max_working_mem_mb = r.opt_usize(
             MAX_WORKING_MEM_MB_ENV,
             "expected non-negative integer MiB (using auto-sized default)",
@@ -612,6 +635,9 @@ impl Config {
             range_coalesce_max_ms,
             proj_data_dir,
             datum_grids,
+            proj_network,
+            proj_network_url,
+            proj_strict_grids,
             cache_control: format_cache_control(cache_control_max_age_secs),
             zarr_cache_control: format_cache_control(zarr_cache_control_max_age_secs),
             sources,
@@ -692,6 +718,9 @@ impl Config {
             range_coalesce_max_ms: self.range_coalesce_max_ms,
             proj_data_dir: self.proj_data_dir.clone(),
             datum_grids: self.datum_grids.clone(),
+            proj_network: self.proj_network,
+            proj_network_url: self.proj_network_url.clone(),
+            proj_strict_grids: self.proj_strict_grids,
         }
     }
 
@@ -742,6 +771,9 @@ impl Config {
             (RANGE_COALESCE_MAX_MS_ENV, self.range_coalesce_max_ms.to_string(), s.range_coalesce_max_ms),
             (PROJ_DATA_ENV, self.proj_data_dir.as_ref().map_or_else(|| "none".into(), |p| p.display().to_string()), s.proj_data_dir),
             (DATUM_GRIDS_ENV, if self.datum_grids.is_empty() { "none".into() } else { self.datum_grids.iter().map(|(c, f)| format!("{c}={f}")).collect::<Vec<_>>().join(",") }, s.datum_grids),
+            (PROJ_NETWORK_ENV, self.proj_network.to_string(), s.proj_network),
+            (PROJ_NETWORK_URL_ENV, self.proj_network_url.clone().unwrap_or_else(|| "none".into()), s.proj_network_url),
+            (PROJ_STRICT_GRIDS_ENV, self.proj_strict_grids.to_string(), s.proj_strict_grids),
         ]
     }
 }

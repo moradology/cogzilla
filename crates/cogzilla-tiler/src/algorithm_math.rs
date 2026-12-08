@@ -334,5 +334,5 @@ pub fn over_results(
     Ok(Some(Composed { outputs: vec![(desc, compose_over_results(&expr, &texts)?)], max_ops, kind }))
 }
 
-#[cfg(all(test, feature = "expr-vm"))]
+#[cfg(test)]
 mod tests;

@@ -170,6 +170,10 @@ pub(super) fn parse_extended_param(
             }
         }
         "unscale" => set_bool(&mut pq.unscale, v, &mut bad),
+        "vertical_datum" => match cogzilla_tiler::VerticalDatum::parse(&percent_decode(v)) {
+            Some(d) => pq.vertical_datum = Some(d),
+            None => bad("expected one of egm2008, egm96, geoid18, ellipsoid"),
+        },
         "strict" => set_bool(&mut pq.strict, v, &mut bad),
         "return_mask" => set_bool(&mut pq.return_mask, v, &mut bad),
         "return_geometry" => set_bool(&mut pq.return_geometry, v, &mut bad),

@@ -1,10 +1,13 @@
 use super::*;
+#[cfg(feature = "expr-vm")]
 use cogzilla_kernel::ExprProgram;
 
+#[cfg(feature = "expr-vm")]
 fn eval(expr: &str, values: &[f32]) -> f32 {
     ExprProgram::compile_with_limit(expr, 1024).unwrap().eval(values)
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn cast_ceil_and_floor_wrap_into_uint8_as_astype_does() {
     use SampleType as T;
@@ -28,6 +31,7 @@ fn cast_ceil_and_floor_wrap_into_uint8_as_astype_does() {
     assert_eq!(integer_band("cast", 1, None, Some("float32")), ("b1".to_string(), None));
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn signed_unsigned_32_bit_casts_wrap_in_f64() {
     assert_eq!(eval(&integer_band("cast", 1, None, Some("int32")).0, &[-1.5]), -1.0);
@@ -41,6 +45,7 @@ fn signed_unsigned_32_bit_casts_wrap_in_f64() {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn std_and_var_spread_over_a_sample() {
     let var = band_math("var", &[1, 2, 3], None, None, 127.0).unwrap();
@@ -51,6 +56,7 @@ fn std_and_var_spread_over_a_sample() {
     assert!(eval(&var, &[1.0, f32::NAN, 6.0]).is_nan());
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn grayscale_truncates_whole_numbers_back() {
     use SampleType as T;
@@ -80,6 +86,7 @@ fn other_algorithms_are_their_band_math() {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn an_algorithm_works_over_band_math_results() {
     let parts = |exprs: &[&str]| exprs.iter().map(|e| (e.to_string(), e.to_string())).collect::<Vec<_>>();

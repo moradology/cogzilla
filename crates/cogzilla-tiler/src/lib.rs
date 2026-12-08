@@ -168,6 +168,7 @@ pub mod dispatch;
 pub mod encode;
 pub mod geo;
 pub mod shift_grid;
+pub mod vertical;
 pub mod metadata;
 #[cfg(feature = "mosaic")]
 pub mod mosaic;
@@ -290,12 +291,13 @@ pub use cogzilla_kernel::{
     ColorFormula, Colormap2dName, ColormapName, ColormapSpace, CustomColormap, DemAlgorithm, LuptonParams,
     render_legend_png, UvFrame, VectorAlgorithm, DEFAULT_WIND_PNG_RANGE, compute_kinematics,
     pack_wind_png_rgba, rotate_uv_grid_to_earth,
+    GlyphKind, GlyphStyle, GlyphVector, SpeedUnits, render_wind_glyphs, GLYPH_SPACING_RANGE,
     OutputFormat, PansharpenParams, ResampleMode, SpectralExpr,
 };
 pub use crate::shims::{ExprProgram, GeoTiffWriteOptions};
 pub use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 pub use cogzilla_proj::{mercator_to_lonlat_deg, normalize_geographic_lon, tile_bounds_3857};
-pub use cogzilla_proj::{Crs, CrsModel, LonSpan, ProjError, TileCoord, WEB_MERCATOR_MAX_LAT};
+pub use cogzilla_proj::{Crs, CrsModel, LonSpan, ProjError, TileCoord, VerticalDatum, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodeMask, DecodedTile, OpennessKind,
     PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,
@@ -317,7 +319,7 @@ pub use cogzilla_zarr::{
     ArrayMeta, ArrangedDims, CfTimeUnits, CoordValues, GroupView, IcechunkRef, OpenMode, SelectedVariable,
     ShardIndexTail, TemporalParams, TemporalSlice, VirtualChunkResolver, ZarrCaps, ZarrError,
     ZarrErrorKind, ZarrGeo, ZarrHierarchy, ZarrNode, ZarrStore, parse_sel_params,
-    read_coord_1d_values, resolve_sel_indices_values, select_variable,
+    read_coord_1d_values, resolve_sel_indices_values, select_variable, check_vector_pair,
     ZARR_MAX_CHUNKS_PER_REQUEST_ENV, ZARR_MAX_COORD_BYTES_ENV, ZARR_MAX_DECODED_WINDOW_BYTES_ENV,
     ZARR_MAX_TIMESERIES_CHUNKS_ENV,
 };

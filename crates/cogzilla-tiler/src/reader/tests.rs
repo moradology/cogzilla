@@ -239,11 +239,15 @@ async fn render_via_read_and_encode_reject_unsupported_styles_instead_of_grey() 
         "expected NotImplemented from encode_raster_buffer for Dem style, got {encode_err:?}"
     );
 
-    for (style, fmt) in [
+    let mut bad_cases = vec![
         (RenderStyle::MultiBand { bands_1based: vec![1] }, TilerOutputFormat::Raster(OutputFormat::Png)),
-        #[cfg(feature = "expr-vm")]
-        (RenderStyle::ExprMulti { progs: vec![cogzilla_kernel::ExprProgram::compile("b1").unwrap()] }, TilerOutputFormat::Auto),
-    ] {
+    ];
+    #[cfg(feature = "expr-vm")]
+    bad_cases.push((
+        RenderStyle::ExprMulti { progs: vec![cogzilla_kernel::ExprProgram::compile("b1").unwrap()] },
+        TilerOutputFormat::Auto,
+    ));
+    for (style, fmt) in bad_cases {
         let bad = RenderPlan::new(style, fmt);
         assert!(matches!(render_via_read(&reader, &geobox, &bad).await, Err(TilerError::BadRequest(_))));
         assert!(matches!(encode_raster_buffer(&buf, &bad), Err(TilerError::BadRequest(_))));

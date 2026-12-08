@@ -70,6 +70,8 @@ pub enum AlgorithmId {
     Vorticity,
     ShearStrain,
     WindPng,
+    WindBarbs,
+    Quiver,
 }
 
 impl AlgorithmId {
@@ -89,6 +91,8 @@ impl AlgorithmId {
             Self::Vorticity => Some(V::Vorticity),
             Self::ShearStrain => Some(V::ShearStrain),
             Self::WindPng => Some(V::WindPng),
+            Self::WindBarbs => Some(V::WindBarbs),
+            Self::Quiver => Some(V::Quiver),
             _ => None,
         }
     }
@@ -347,9 +351,9 @@ impl AlgorithmDef {
         matches!(self.out_bands, Some(3)) && matches!(self.out_dtype, OutputDtype::Fixed(SampleType::Uint8))
     }
 
-    /// True for visual cartographic RGB composites whose outputs are not quantitative inputs for `/statistics`.
+    /// True for visual cartographic RGB composites and glyph overlays whose outputs are not quantitative inputs for `/statistics`.
     pub const fn is_visual_only(&self) -> bool {
-        matches!(self.id, AlgorithmId::ShadedRelief)
+        matches!(self.id, AlgorithmId::ShadedRelief | AlgorithmId::WindBarbs | AlgorithmId::Quiver)
     }
 
     /// True for terrain/DEM algorithms that do not support `rescale=auto` / percentile rescaling.

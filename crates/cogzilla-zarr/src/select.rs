@@ -165,6 +165,21 @@ pub fn select_variables<'a>(
     Ok(out)
 }
 
+/// Check that the two `(U, V)` variables a vector field reads (`variables=u,v`), as their readers
+/// selected them (after any multiscale level resolution), lie on the same grid: same shape and
+/// dimension names.
+pub fn check_vector_pair(u: &SelectedVariable<'_>, v: &SelectedVariable<'_>) -> Result<(), ZarrError> {
+    if u.meta.shape != v.meta.shape || u.meta.dimension_names != v.meta.dimension_names {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "variables '{}' {:?} and '{}' {:?} are not on the same grid",
+                u.name, u.meta.shape, v.name, v.meta.shape
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn build_selected<'a>(
     name: String,
     store_prefix: String,

@@ -567,7 +567,6 @@ fn resolve_input_bbox_validates_normalizes_and_handles_antimeridian_and_projecte
     assert!(resolve_input_bbox([170.0, -10.0, -170.0, 10.0], Some(&CrsModel::Epsg3857)).is_err());
 }
 
-#[cfg(feature = "expr-vm")]
 #[test]
 fn reads_whole_numbers_checks_unscale_style_and_sample_type() {
     let single = RenderStyle::SingleBand {
@@ -589,6 +588,7 @@ fn reads_whole_numbers_checks_unscale_style_and_sample_type() {
         rescale: (-1.0, 1.0),
         colormap: ColormapName::Viridis,
     };
+    #[cfg(feature = "expr-vm")]
     let expr_vm = RenderStyle::ExprVm {
         prog: ExprProgram::compile("b1 + 1").expect("valid expr"),
         rescale: (0.0, 255.0),
@@ -610,6 +610,7 @@ fn reads_whole_numbers_checks_unscale_style_and_sample_type() {
         assert!(reads_whole_numbers(false, &multi, st));
         assert!(!reads_whole_numbers(true, &single, st));
         assert!(!reads_whole_numbers(false, &spectral, st));
+        #[cfg(feature = "expr-vm")]
         assert!(!reads_whole_numbers(false, &expr_vm, st));
     }
 

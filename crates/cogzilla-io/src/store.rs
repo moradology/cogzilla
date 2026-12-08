@@ -2,7 +2,7 @@
 mod block_fetch;
 mod blocks;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-mod builder;
+pub(crate) mod builder;
 mod header;
 mod opened;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
