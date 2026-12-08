@@ -186,10 +186,13 @@ class DatasetReader:
         geobox: GeoBox,
         bands: Sequence[int] | None = None,
         expression: str | None = None,
-        resample: str = "bilinear",
+        resample: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
         ortho_dem: str | None = None,
+        *,
+        bidx: int | Sequence[int] | None = None,
+        resampling: str | None = None,
     ) -> RasterArray: ...
     def read_tile(
         self,
@@ -200,10 +203,13 @@ class DatasetReader:
         tile_size: int = 256,
         bands: Sequence[int] | None = None,
         expression: str | None = None,
-        resample: str = "bilinear",
+        resample: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
         ortho_dem: str | None = None,
+        *,
+        bidx: int | Sequence[int] | None = None,
+        resampling: str | None = None,
     ) -> RasterArray: ...
     def render(
         self,
@@ -211,12 +217,17 @@ class DatasetReader:
         format: str = "png",
         bands: Sequence[int] | None = None,
         expression: str | None = None,
-        resample: str = "bilinear",
+        resample: str | None = None,
         rescale: tuple[float, float] | None = None,
         colormap: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
         ortho_dem: str | None = None,
+        *,
+        bidx: int | Sequence[int] | None = None,
+        resampling: str | None = None,
+        colormap_name: str | None = None,
+        return_mask: bool | None = None,
     ) -> bytes: ...
     def render_tile(
         self,
@@ -228,12 +239,17 @@ class DatasetReader:
         format: str = "png",
         bands: Sequence[int] | None = None,
         expression: str | None = None,
-        resample: str = "bilinear",
+        resample: str | None = None,
         rescale: tuple[float, float] | None = None,
         colormap: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
         ortho_dem: str | None = None,
+        *,
+        bidx: int | Sequence[int] | None = None,
+        resampling: str | None = None,
+        colormap_name: str | None = None,
+        return_mask: bool | None = None,
     ) -> bytes: ...
     def read_batch(
         self,
@@ -241,10 +257,13 @@ class DatasetReader:
         max_concurrency: int = 32,
         bands: Sequence[int] | None = None,
         expression: str | None = None,
-        resample: str = "bilinear",
+        resample: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
         ortho_dem: str | None = None,
+        *,
+        bidx: int | Sequence[int] | None = None,
+        resampling: str | None = None,
     ) -> list[RasterArray]: ...
     def point(
         self,
@@ -261,10 +280,13 @@ class DatasetReader:
         percentiles: Sequence[float] | None = None,
         histogram_bins: int | None = None,
         categorical: bool = False,
-        resample: str = "nearest",
+        resample: str | None = None,
         unscale: bool = False,
         nodata: float | None = None,
         ortho_dem: str | None = None,
+        *,
+        bidx: int | Sequence[int] | None = None,
+        resampling: str | None = None,
     ) -> dict[str, dict[str, Any]]: ...
     def close(self) -> None: ...
     def __enter__(self: _R) -> _R: ...
@@ -290,6 +312,8 @@ class Catalog:
         filter: str | None = None,
         assets: Sequence[str] | None = None,
         limit: int | None = None,
+        *,
+        scan_limit: int | None = None,
     ) -> Table: ...
 
 class MosaicReader(DatasetReader):
@@ -301,8 +325,10 @@ class MosaicReader(DatasetReader):
         filter: str | None = None,
         datetime: str | None = None,
         collections: Sequence[str] | None = None,
-        max_scenes: int = 64,
+        max_scenes: int | None = None,
         ctx: Context | None = None,
+        *,
+        scan_limit: int | None = None,
     ) -> None: ...
 
 def open_cog(
@@ -338,10 +364,13 @@ def read_batch(
     max_concurrency: int = 32,
     bands: Sequence[int] | None = None,
     expression: str | None = None,
-    resample: str = "bilinear",
+    resample: str | None = None,
     unscale: bool = False,
     nodata: float | None = None,
     ortho_dem: str | None = None,
+    *,
+    bidx: int | Sequence[int] | None = None,
+    resampling: str | None = None,
 ) -> list[RasterArray]: ...
 @overload
 def read_batch(
@@ -350,10 +379,13 @@ def read_batch(
     max_concurrency: int = 32,
     bands: Sequence[int] | None = None,
     expression: str | None = None,
-    resample: str = "bilinear",
+    resample: str | None = None,
     unscale: bool = False,
     nodata: float | None = None,
     ortho_dem: str | None = None,
+    *,
+    bidx: int | Sequence[int] | None = None,
+    resampling: str | None = None,
 ) -> list[RasterArray]: ...
 
 def burn_zones(
@@ -382,7 +414,10 @@ def zonal_stats(
     max_size: int = 1024,
     id_field: str | None = None,
     ctx: Context | None = None,
-    resample: str = "nearest",
+    resample: str | None = None,
+    *,
+    bidx: int | Sequence[int] | None = None,
+    resampling: str | None = None,
 ) -> Table: ...
 
 def colormaps() -> list[str]: ...

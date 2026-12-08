@@ -172,8 +172,9 @@ pub struct RenderOptions {
     pub rescale_rgb: Option<[[f32; 2]; 3]>,
     /// Resampling filter (`nearest`, `bilinear`, `cubic`, `cubic_spline`, `lanczos`, `average`,
     /// `mode`, `gauss`, `rms`, `min`, `max`, `med`, `q1`, `q3`, `sum`, plus canonical aliases).
-    #[serde(alias = "resample")]
-    pub reproject: Option<String>,
+    /// Legacy spellings `reproject` and `resample` are accepted as deprecated aliases (#973).
+    #[serde(alias = "reproject", alias = "resample")]
+    pub resampling: Option<String>,
     /// 1-based band index (`2`) or list (`[4, 3, 2]`) for band selection (defaults to 1 or RGB).
     #[serde(alias = "bands")]
     pub bidx: Option<BandIndexInput>,
@@ -203,7 +204,7 @@ pub struct RenderOptions {
     pub radius: Option<u8>,
     #[serde(alias = "tpi_radius_m")]
     pub radius_m: Option<f32>,
-    #[serde(alias = "contour_increment")]
+    #[serde(alias = "contour_increment", alias = "increment")]
     pub interval: Option<f32>,
     pub contour_thickness: Option<u32>,
     pub contour_minz: Option<f32>,
@@ -260,8 +261,9 @@ pub struct ZarrRenderOptions {
     pub rescale: Option<[f32; 2]>,
     /// Resampling filter (`nearest`, `bilinear`, `cubic`, `cubic_spline`, `lanczos`, `average`,
     /// `mode`, `gauss`, `rms`, `min`, `max`, `med`, `q1`, `q3`, `sum`, plus canonical aliases).
-    #[serde(alias = "resample")]
-    pub reproject: Option<String>,
+    /// Legacy spellings `reproject` and `resample` are accepted as deprecated aliases (#973).
+    #[serde(alias = "reproject", alias = "resample")]
+    pub resampling: Option<String>,
     /// Optional TileMatrixSet identifier (defaults to `WebMercatorQuad`).
     pub tms: Option<String>,
     /// Optional nodata override value (number, numeric string, or `"nan"` / `"inf"` / `"+inf"` / `"-inf"`).
@@ -461,7 +463,7 @@ fn to_tiler_options(opts: &RenderOptions) -> Result<TilerRenderOptions, String> 
         color_formula: non_empty_trimmed(opts.color_formula.as_deref()).map(str::to_string),
         nodata: opts.nodata,
         unscale: opts.unscale,
-        resample: non_empty_trimmed(opts.reproject.as_deref()).map(str::to_string),
+        resample: non_empty_trimmed(opts.resampling.as_deref()).map(str::to_string),
         format: Some("png".to_string()),
         ..Default::default()
     })

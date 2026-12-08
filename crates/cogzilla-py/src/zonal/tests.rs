@@ -45,7 +45,9 @@ fn zonal_stats_honours_exact_and_resample() {
             16,
             None,
             None,
-            "nearest",
+            Some("nearest"),
+            None,
+            None,
         )
         .unwrap();
         let approx_tbl = zonal_stats(
@@ -61,7 +63,9 @@ fn zonal_stats_honours_exact_and_resample() {
             16,
             None,
             None,
-            "bilinear",
+            Some("bilinear"),
+            None,
+            None,
         )
         .unwrap();
 
@@ -91,7 +95,9 @@ fn zonal_stats_honours_exact_and_resample() {
             16,
             None,
             None,
-            "not_a_resample_mode",
+            Some("not_a_resample_mode"),
+            None,
+            None,
         );
         assert!(bad_resample.is_err());
         assert!(bad_resample.err().unwrap().is_instance_of::<PyValueError>(py));

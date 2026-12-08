@@ -422,7 +422,7 @@ fn attach_custom_colormap(
 
 /// Auto-apply an embedded TIFF RGBA palette when no explicit colormap/rescale was supplied and
 /// output is a single-band visual raster (skipping `RawF32`), forcing `ResampleMode::Nearest`
-/// unless `opts.reproject` was explicitly specified.
+/// unless `opts.resampling` was explicitly specified.
 fn apply_embedded_palette_if_applicable(
     plan: &mut RenderPlan,
     opts: &RenderOptions,
@@ -441,7 +441,7 @@ fn apply_embedded_palette_if_applicable(
     }
     if let Some(pal) = embedded_palette {
         plan.custom_colormap = Some(CustomColormap::from_rgba_palette(pal));
-        if non_empty_trimmed(opts.reproject.as_deref()).is_none() {
+        if non_empty_trimmed(opts.resampling.as_deref()).is_none() {
             plan.resample = ResampleMode::Nearest;
         }
     }
@@ -927,7 +927,7 @@ impl WasmEngine {
         #[cfg(feature = "mosaic")]
         let pixel_selection = parse_pixel_selection(opts.pixel_selection.as_deref())
             .map_err(WasmError::bad_request)?;
-        let _ = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
+        let _ = parse_resample(opts.resampling.as_deref()).map_err(WasmError::bad_request)?;
         let _ = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Grayscale)
             .map_err(WasmError::bad_request)?;
         let custom_colormap = call
@@ -1344,7 +1344,7 @@ impl WasmEngine {
             .map_err(WasmError::bad_request)?;
         let colormap = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Viridis)
             .map_err(WasmError::bad_request)?;
-        let resample = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
+        let resample = parse_resample(opts.resampling.as_deref()).map_err(WasmError::bad_request)?;
         let custom_colormap = call
             .resolve_custom_colormap(|o| (o.custom_colormap.as_deref(), o.rescale.is_some()))?;
 
@@ -1479,7 +1479,7 @@ impl WasmEngine {
     pub fn compile_zarr_options(&self, opts: ZarrRenderOptions) -> Result<u32, WasmError> {
         let _ = parse_colormap(opts.colormap_name.as_deref(), ColormapName::Viridis)
             .map_err(WasmError::bad_request)?;
-        let _ = parse_resample(opts.reproject.as_deref()).map_err(WasmError::bad_request)?;
+        let _ = parse_resample(opts.resampling.as_deref()).map_err(WasmError::bad_request)?;
         let custom_colormap =
             parse_custom_colormap(opts.custom_colormap.as_deref(), opts.rescale.is_some())?;
         let h = next_option_handle();

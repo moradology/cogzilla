@@ -145,3 +145,117 @@ fn cli_parses_sample_chip_pipe_stats_stitch_subcommands() {
         }
     ));
 }
+
+#[test]
+fn ml_cli_canonical_option_names_table_parity_973() {
+    use cogzilla_tiler::CANONICAL_OPTION_NAMES;
+
+    for spec in CANONICAL_OPTION_NAMES {
+        match spec.concept {
+            "scan_limit" => {
+                let canonical_flag = format!("--{}", spec.canonical.replace('_', "-"));
+                for flag in [canonical_flag.as_str(), "--max-patches"] {
+                    let s = Cli::try_parse_from([
+                        "cogzilla-ml",
+                        "sample",
+                        "--catalog",
+                        "cat.parquet",
+                        flag,
+                        "25",
+                        "--out",
+                        "m.parquet",
+                    ])
+                    .unwrap_or_else(|e| panic!("sample {flag} failed: {e}"));
+                    assert!(matches!(
+                        s.command,
+                        Commands::Sample {
+                            max_patches: Some(25),
+                            ..
+                        }
+                    ));
+
+                    let st = Cli::try_parse_from([
+                        "cogzilla-ml",
+                        "stats",
+                        "--manifest",
+                        "m.parquet",
+                        "--input",
+                        "s.tif",
+                        flag,
+                        "12",
+                    ])
+                    .unwrap_or_else(|e| panic!("stats {flag} failed: {e}"));
+                    assert!(matches!(
+                        st.command,
+                        Commands::Stats {
+                            max_patches: Some(12),
+                            ..
+                        }
+                    ));
+                }
+            }
+            "nodata" => {
+                let flag = format!("--{}", spec.canonical);
+                let st = Cli::try_parse_from([
+                    "cogzilla-ml",
+                    "stitch",
+                    "--input",
+                    "preds",
+                    "--out",
+                    "mosaic.tif",
+                    &flag,
+                    "-9999",
+                ])
+                .unwrap();
+                assert!(matches!(
+                    st.command,
+                    Commands::Stitch {
+                        nodata: Some(v),
+                        ..
+                    } if (v + 9999.0).abs() < 1e-3
+                ));
+            }
+            "bands" | "resampling" | "colormap" | "rescale" | "return_mask" => {
+                // Not top-level CLI flags (`bands` and `resampling` live in ML recipes).
+            }
+            other => panic!("unhandled concept '{other}' in ML CLI parity test"),
+        }
+    }
+
+    // Also verify legacy vs canonical CLI aliases called out in #973 (`--tile-size`/`--patch-size`,
+    // `--increment`/`--interval`/`--isobands`).
+    for flag in ["--tile-size", "--patch-size"] {
+        let s = Cli::try_parse_from([
+            "cogzilla-ml",
+            "sample",
+            "--catalog",
+            "cat.parquet",
+            flag,
+            "128",
+            "--out",
+            "m.parquet",
+        ])
+        .unwrap();
+        assert!(matches!(s.command, Commands::Sample { patch_size: 128, .. }));
+    }
+    for flag in ["--increment", "--interval", "--isobands"] {
+        let st = Cli::try_parse_from([
+            "cogzilla-ml",
+            "stitch",
+            "--input",
+            "preds",
+            "--out",
+            "contours.geojson",
+            flag,
+            "10.5",
+        ])
+        .unwrap();
+        assert!(matches!(
+            st.command,
+            Commands::Stitch {
+                isobands: Some(v),
+                ..
+            } if (v - 10.5).abs() < 1e-4
+        ));
+    }
+}

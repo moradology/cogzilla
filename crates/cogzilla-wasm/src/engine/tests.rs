@@ -565,7 +565,7 @@ fn embedded_palette_forces_nearest_by_default_and_skips_raw_f32() {
     let blank_opts = RenderOptions {
         colormap_name: Some("  ".into()),
         custom_colormap: Some("".into()),
-        reproject: Some("  ".into()),
+        resampling: Some("  ".into()),
         ..Default::default()
     };
     let mut blank_plan = build_render_plan(&blank_opts, 1, 1).unwrap();
@@ -603,7 +603,7 @@ fn embedded_palette_forces_nearest_by_default_and_skips_raw_f32() {
 
     // Explicit reproject is preserved even when palette is auto-applied.
     let explicit_resamp = RenderOptions {
-        reproject: Some("bilinear".into()),
+        resampling: Some("bilinear".into()),
         ..Default::default()
     };
     let mut resamp_plan = build_render_plan(&explicit_resamp, 1, 1).unwrap();
