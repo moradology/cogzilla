@@ -1072,6 +1072,28 @@ fn fast_tan_asin_acos_hyperbolics_accuracy_and_edge_cases_1324() {
     assert!(fast_tan_f32(f32::NEG_INFINITY).is_nan());
     assert!((fast_tan_f32(10_000.0) - 10_000.0_f32.tan()).abs() < 1e-6);
 
+    // Near-pole precision for tan(x): nearest f32 values on both sides of poles.
+    let pole_cases = [
+        core::f32::consts::FRAC_PI_2.next_down(),
+        core::f32::consts::FRAC_PI_2,
+        core::f32::consts::FRAC_PI_2.next_up(),
+        (-core::f32::consts::FRAC_PI_2).next_down(),
+        (-core::f32::consts::FRAC_PI_2).next_up(),
+        252.898_21_f32.next_down(),
+        252.898_21_f32, // 252.89820861816406_f32, ~4.19e-9 past 161*pi/2
+        252.898_21_f32.next_up(),
+        -252.898_21_f32,
+    ];
+    for x in pole_cases {
+        let got = fast_tan_f32(x) as f64;
+        let want = (x as f64).tan();
+        let rel = (got - want).abs() / want.abs();
+        assert!(
+            rel < 1e-6,
+            "fast_tan_f32({x:?}) near pole: got={got} want={want} rel={rel:.3e}"
+        );
+    }
+
     // 2. asin(x) and acos(x): dense sweep across [-1, 1] + domain/special values
     let mut max_asin_err = 0.0f64;
     let mut max_acos_err = 0.0f64;
@@ -1163,6 +1185,25 @@ fn fast_tan_asin_acos_hyperbolics_accuracy_and_edge_cases_1324() {
     assert_eq!(fast_tanh_f32(f32::INFINITY), 1.0);
     assert_eq!(fast_tanh_f32(f32::NEG_INFINITY), -1.0);
     assert!(fast_tanh_f32(f32::NAN).is_nan());
+
+    // Monotonicity of tanh(x) for adjacent f32 values approaching saturation around 8.5.
+    let mut x = 8.4_f32;
+    let mut prev = fast_tanh_f32(x);
+    for _ in 0..200_000 {
+        let next_x = x.next_up();
+        let next_v = fast_tanh_f32(next_x);
+        assert!(
+            next_v >= prev,
+            "fast_tanh_f32 non-monotonic: tanh({x:?})={prev:?} > tanh({next_x:?})={next_v:?}"
+        );
+        x = next_x;
+        prev = next_v;
+        if x > 9.1_f32 {
+            break;
+        }
+    }
+    assert_eq!(fast_tanh_f32(8.5_f32), 0.999_999_94_f32);
+    assert_eq!(fast_tanh_f32(8.5_f32.next_up()), 0.999_999_94_f32);
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

@@ -770,7 +770,16 @@ pub(crate) fn fast_tan_f32(x: f32) -> f32 {
     let pio2_hi = f32::from_bits(0x3fc9_0000);
     let pio2_mid = f32::from_bits(0x39fd_a000);
     let pio2_lo = f32::from_bits(0x33a2_2168);
-    let r = ((x - kf * pio2_hi) - kf * pio2_mid) - kf * pio2_lo;
+    let mut r = ((x - kf * pio2_hi) - kf * pio2_mid) - kf * pio2_lo;
+    // Near poles or non-zero multiples of pi/2, f32 Cody-Waite reduction loses relative
+    // precision when |r| is tiny; refine with a 2-part exact-product f64 split of pi/2 (~90 bits).
+    if kf != 0.0_f32 && r.abs() < 1e-4_f32 {
+        let kf64 = f64::from(kf);
+        // 37-bit mantissa (16 trailing zero bits) => `kf64 * pio2_64_hi` is exact for |kf| <= 4096.
+        let pio2_64_hi = f64::from_bits(0x3ff9_21fb_5444_0000);
+        let pio2_64_lo = 2.563_344_144_979_565_5e-12_f64;
+        r = ((f64::from(x) - kf64 * pio2_64_hi) - kf64 * pio2_64_lo) as f32;
+    }
     let r2 = r * r;
 
     let sp = (-1.983_933_5e-4_f32 * r2 + 8.333_319_e-3_f32) * r2 - 1.666_666_6e-1_f32;
@@ -800,7 +809,7 @@ fn fast_asin_poly_f32(z: f32) -> f32 {
 }
 
 /// Fast scalar `asin(x)` for `f32` using half-angle reduction at `|x| = 0.5` and Cephes minimax
-/// polynomial (`< 2e-7` rad across `[-1, 1]`; `NaN` for `|x| > 1` or `NaN`, #1324).
+/// polynomial (`< 5e-7` rad across `[-1, 1]`; `NaN` for `|x| > 1` or `NaN`, #1324).
 #[inline(always)]
 pub(crate) fn fast_asin_f32(x: f32) -> f32 {
     let a = x.abs();
@@ -820,7 +829,7 @@ pub(crate) fn fast_asin_f32(x: f32) -> f32 {
 }
 
 /// Fast scalar `acos(x)` for `f32` using half-angle reduction at `|x| = 0.5` and Cephes minimax
-/// polynomial (`< 2e-7` rad across `[-1, 1]`, cancellation-free near `x = 1.0`; `NaN` for
+/// polynomial (`< 5e-7` rad across `[-1, 1]`, cancellation-free near `x = 1.0`; `NaN` for
 /// `|x| > 1` or `NaN`, #1324).
 #[inline(always)]
 pub(crate) fn fast_acos_f32(x: f32) -> f32 {
@@ -857,7 +866,7 @@ pub(crate) fn fast_sinh_f32(x: f32) -> f32 {
         let x2 = a * a;
         let p = (((1.0 / 362_880.0_f32) * x2 + (1.0 / 5_040.0_f32)) * x2 + (1.0 / 120.0_f32)) * x2
             + (1.0 / 6.0_f32);
-        a + a * x2 * p
+        a + a * (x2 * p)
     } else if a <= 88.0_f32 {
         let e = fast_exp_f32(a);
         0.5_f32 * (e - e.recip())
@@ -890,8 +899,8 @@ pub(crate) fn fast_cosh_f32(x: f32) -> f32 {
 }
 
 /// Fast scalar `tanh(x)` for `f32`: Padé [5/4] rational on `|x| < 0.5` (`< 1e-10` error, zero
-/// cancellation), `(e^(2|x|) - 1) / (e^(2|x|) + 1)` on `[0.5, 9.02)`, and exact `±1.0` for
-/// `|x| >= 9.02` (including `±inf`; `NaN` propagated, #1324).
+/// cancellation), `1 - 2 / (e^(2|x|) + 1)` on `[0.5, 9.02)` (monotonic up to saturation), and
+/// exact `±1.0` for `|x| >= 9.02` (including `±inf`; `NaN` propagated, #1324).
 #[inline(always)]
 pub(crate) fn fast_tanh_f32(x: f32) -> f32 {
     if x.is_nan() {
@@ -905,14 +914,15 @@ pub(crate) fn fast_tanh_f32(x: f32) -> f32 {
         a * (num / den)
     } else if a < 9.02_f32 {
         let e2 = fast_exp_f32(2.0_f32 * a);
-        (e2 - 1.0_f32) / (e2 + 1.0_f32)
+        1.0_f32 - 2.0_f32 / (e2 + 1.0_f32)
     } else {
         1.0_f32
     };
     r.copysign(x)
 }
 
-/// Internal 4-wide `wasm32` `simd128` `exp(x)` for lanes guaranteed finite with `|x| <= 88.0`.
+/// Internal 4-wide `wasm32` `simd128` `exp(x)` for finite lanes in the normal-output range
+/// (`x ∈ [-87.3, 88.0]`, so `round(x * log2(e)) ∈ [-126, 127]` and `2^k` is a normal `f32`).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 unsafe fn fast_exp_f32x4(x: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
@@ -953,6 +963,7 @@ fn eval_tan_row_wasm(s: &mut [f32]) {
     let v_pio2_mid = f32x4_splat(f32::from_bits(0x39fd_a000));
     let v_pio2_lo = f32x4_splat(f32::from_bits(0x33a2_2168));
     let v_max_x = f32x4_splat(6_400.0_f32);
+    let v_pole_eps = f32x4_splat(1e-4_f32);
     let v_zero = f32x4_splat(0.0);
     let v_one = f32x4_splat(1.0);
     let v_i1 = i32x4_splat(1);
@@ -983,6 +994,14 @@ fn eval_tan_row_wasm(s: &mut [f32]) {
             let r = f32x4_sub(x, f32x4_mul(kf, v_pio2_hi));
             let r = f32x4_sub(r, f32x4_mul(kf, v_pio2_mid));
             let r = f32x4_sub(r, f32x4_mul(kf, v_pio2_lo));
+            let near_axis = v128_and(f32x4_ne(kf, v_zero), f32x4_lt(f32x4_abs(r), v_pole_eps));
+            if v128_any_true(near_axis) {
+                for v in &mut s[i..i + 4] {
+                    *v = fast_tan_f32(*v);
+                }
+                i += 4;
+                continue;
+            }
             let r2 = f32x4_mul(r, r);
 
             let sp = f32x4_add(f32x4_mul(s7, r2), s5);
@@ -1248,8 +1267,7 @@ fn eval_cosh_row_wasm(s: &mut [f32]) {
 }
 
 /// 4-wide `wasm32` `simd128` vectorized `tanh(x)` (100% branchless; Padé [5/4] for `|x| < 0.5`,
-/// `(e^(2|x|) - 1)/(e^(2|x|) + 1)` on `[0.5, 9.02)`, exact `±1.0` beyond, `NaN` propagated,
-/// #1324).
+/// `1 - 2 / (e^(2|x|) + 1)` on `[0.5, 9.02)`, exact `±1.0` beyond, `NaN` propagated, #1324).
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
 fn eval_tanh_row_wasm(s: &mut [f32]) {
@@ -1283,7 +1301,7 @@ fn eval_tanh_row_wasm(s: &mut [f32]) {
 
             let a_clamped = f32x4_pmin(a, v_sat);
             let e2 = fast_exp_f32x4(f32x4_mul(v_two, a_clamped));
-            let r_mid = f32x4_div(f32x4_sub(e2, v_one), f32x4_add(e2, v_one));
+            let r_mid = f32x4_sub(v_one, f32x4_div(v_two, f32x4_add(e2, v_one)));
 
             let r = v128_bitselect(r_small, r_mid, is_small);
             let r = v128_bitselect(v_one, r, is_sat);
