@@ -12,7 +12,7 @@ categories = ["science::geo", "multimedia::images", "asynchronous"]
 
 [package.metadata.docs.rs]
 no-default-features = true
-features = ["native-io", "full-codecs", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet", "gpu"]
+features = ["native-io", "full-codecs", "zarr", "pmtiles", "stac", "mosaic", "zones", "zonal", "parquet", "gpu", "vector", "expr-vm", "writer"]
 targets = ["x86_64-unknown-linux-gnu"]
 rustdoc-args = ["--cfg", "docsrs"]
 

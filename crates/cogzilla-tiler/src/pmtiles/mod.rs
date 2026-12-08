@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cogzilla_codec::{BandData, DecodedBand, ImageFormatHint};
 use cogzilla_io::IoError;
-use cogzilla_kernel::ExprProgram;
+use crate::ExprProgram;
 pub use cogzilla_pmtiles::{
     Compression, DirEntry, ErrorKind, PmTilesError, PmTilesHeader, PmTilesMetadata,
     TerrainEncoding, TileType,
