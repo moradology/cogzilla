@@ -176,7 +176,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"Fixed geodesic sample interval in metres (capped at 10,000 samples; always includes final endpoint)\",\"in\":\"query\",\"name\":\"step_m\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Fixed sample dtype for numeric NPY or GeoTIFF tiles, for example float64. Defaults to the mosaic declaration or per-tile inference.\",\"in\":\"query\",\"name\":\"output_dtype\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Format of a GetFeatureInfo answer: text/html, text/plain, application/json or application/geo+json (required in 1.3.0)\",\"in\":\"query\",\"name\":\"INFO_FORMAT\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
-    "{\"description\":\"Frame of (U, V) for the /cog/tiles vector-field algorithms divergence, vorticity, shear_strain, wind_png: auto (grid on projected CRSes), earth, or grid\",\"in\":\"query\",\"name\":\"uv_frame\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Frame of (U, V) for the vector-field algorithms divergence, vorticity, shear_strain, wind_png, wind_barbs, quiver: auto (grid on projected CRSes), earth, or grid\",\"in\":\"query\",\"name\":\"uv_frame\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"GeoTIFF compression codec (none, deflate, zlib, zstd)\",\"in\":\"query\",\"name\":\"tiff_compression\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Group subtree path\",\"in\":\"query\",\"name\":\"group\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Histogram bin count or comma-separated edges\",\"in\":\"query\",\"name\":\"histogram_bins\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
@@ -278,7 +278,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"RFC 3339 timestamp or interval\",\"in\":\"query\",\"name\":\"datetime\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"RFC 3339 timestamp or start/end interval filter\",\"in\":\"query\",\"name\":\"datetime\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"RFC3339 datetime\",\"in\":\"query\",\"name\":\"datetime\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
-    "{\"description\":\"Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...; /cog/tiles only: divergence, vorticity, shear_strain, wind_png)\",\"in\":\"query\",\"name\":\"algorithm\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...; /cog, /stac, /zarr tiles only: divergence, vorticity, shear_strain, wind_png, wind_barbs, quiver)\",\"in\":\"query\",\"name\":\"algorithm\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Registered mosaic catalog name\",\"in\":\"path\",\"name\":\"name\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Render identifier\",\"in\":\"path\",\"name\":\"render_id\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Repeatable numeric min,max rescale range(s) (comma- or semicolon-separated, optional brackets), or overview-backed quantile stretch 'auto' / p<lo>,p<hi> (e.g. p2,p98) on /cog, /stac, and /zarr\",\"examples\":{\"auto_stretch\":{\"summary\":\"Automatic 2-98% overview percentile stretch (/cog, /stac, /zarr)\",\"value\":[\"auto\"]},\"percentile_stretch\":{\"summary\":\"Explicit percentile stretch (/cog, /stac, /zarr)\",\"value\":[\"p2,p98\"]},\"repeated_ranges\":{\"summary\":\"Repeated numeric ranges (one per RGB band)\",\"value\":[\"0,10\",\"20,30\",\"40,50\"]},\"semicolon_groups\":{\"summary\":\"Semicolon-separated groups with optional brackets\",\"value\":[\"[0,10];20,30;40,50\"]},\"single_range\":{\"summary\":\"Single numeric range\",\"value\":[\"0,10\"]}},\"explode\":true,\"in\":\"query\",\"name\":\"rescale\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"style\":\"form\"}",
@@ -329,6 +329,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
     "{\"description\":\"Time denominator for trend_slope / harmonic reducers (year, day, step)\",\"in\":\"query\",\"name\":\"trend_unit\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Treat each asset as a single band in expressions\",\"in\":\"query\",\"name\":\"asset_as_band\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
     "{\"description\":\"Treat warnings as validation errors\",\"in\":\"query\",\"name\":\"strict\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Two (U, V) variable names, repeated or comma-separated, for the vector-field algorithms on /zarr tiles and bbox\",\"in\":\"query\",\"name\":\"variables\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
     "{\"description\":\"Uniform geodesic sample count (2..=4096, default 256)\",\"in\":\"query\",\"name\":\"samples\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Use RPC00B sensor model instead of GeoTransform/GCPs when both exist\",\"in\":\"query\",\"name\":\"rpc\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
     "{\"description\":\"Variable name\",\"in\":\"query\",\"name\":\"variable\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
@@ -1465,7 +1466,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding uv_frame format",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render SpatioTemporal Asset Catalog tile (auto format)",
       "tags": [
@@ -1473,7 +1474,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding uv_frame",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render SpatioTemporal Asset Catalog tile",
       "tags": [
@@ -1481,7 +1482,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding uv_frame format",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render SpatioTemporal Asset Catalog scaled tile (auto format)",
       "tags": [
@@ -1489,7 +1490,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /stac/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x.{format}": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {format}* url* assets asset_as_band asset_bidx asset_expression rpc rpc_height dem_url rpc_height_offset bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding uv_frame",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render SpatioTemporal Asset Catalog scaled tile",
       "tags": [
@@ -1553,7 +1554,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/WMTSCapabilities.xml": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
       "responses": "200 application/xml | 400 | 404 | 422 application/json",
       "summary": "Zarr OGC WMTS Capabilities (all TMS)",
       "tags": [
@@ -1561,7 +1562,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/bbox/{minx},{miny},{maxx},{maxy}.{format}": {
-      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {format}* url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Zarr bounding-box crop",
       "tags": [
@@ -1569,7 +1570,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}": {
-      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{minx}* {miny}* {maxx}* {maxy}* {width}* {height}* {format}* url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render sized Zarr bounding-box crop",
       "tags": [
@@ -1585,7 +1586,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/contours": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews bbox coord_crs dst_crs format max_size width height increment minz maxz",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews bbox coord_crs dst_crs format max_size width height increment minz maxz",
       "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
       "summary": "Pure-Rust vector contours, filled isobands, or discrete polygonize (GeoJSON or MVT) on Zarr",
       "tags": [
@@ -1593,7 +1594,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/coverage": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews subset bbox subset-crs bbox-crs f",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews subset bbox subset-crs bbox-crs f",
       "responses": "200 image/tiff | 400 | 404 | 422 application/json",
       "summary": "Zarr OGC API - Coverages 2-D coverage (GeoTIFF, PNG or NPY)",
       "tags": [
@@ -1641,7 +1642,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/info": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold",
       "responses": "200 application/json | 400 | 404 | 422 application/json",
       "summary": "Zarr metadata",
       "tags": [
@@ -1649,7 +1650,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/info.geojson": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold crs",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold crs",
       "responses": "200 application/geo+json | 400 | 404 | 422 application/json",
       "summary": "Zarr GeoJSON metadata",
       "tags": [
@@ -1657,7 +1658,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/map.html": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
       "responses": "200 text/html | 400 | 404 | 422 application/json",
       "summary": "Zarr interactive map viewer (WebMercatorQuad)",
       "tags": [
@@ -1665,7 +1666,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/point/{lon},{lat}": {
-      "parameters": "{lon}* {lat}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject coord_crs",
+      "parameters": "{lon}* {lat}* url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject coord_crs",
       "responses": "200 application/json | 400 | 404 | 422 application/json",
       "summary": "Sample Zarr pixel values at point",
       "tags": [
@@ -1673,7 +1674,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/preview": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs format",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs format",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Zarr preview (auto format)",
       "tags": [
@@ -1681,7 +1682,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/preview.{format}": {
-      "parameters": "{format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "parameters": "{format}* url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Zarr preview",
       "tags": [
@@ -1689,7 +1690,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/preview/{width}x{height}.{format}": {
-      "parameters": "{width}* {height}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
+      "parameters": "{width}* {height}* {format}* url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews max_size width height dst_crs",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render sized Zarr preview",
       "tags": [
@@ -1697,7 +1698,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/statistics": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs coord_crs area_weighted zones_url id_field columns bbox bbox_crs return_geometry f",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs coord_crs area_weighted zones_url id_field columns bbox bbox_crs return_geometry f",
       "responses": "200 application/json | 400 | 404 | 422 application/json",
       "summary": "Zarr raster statistics (supports ?zones_url= FlatGeobuf/GeoParquet & Accept: application/x-ndjson)",
       "tags": [
@@ -1705,7 +1706,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/tilejson.json": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
       "responses": "200 application/json | 400 | 404 | 422 application/json",
       "summary": "Zarr TileJSON 3.0 (WebMercatorQuad)",
       "tags": [
@@ -1713,7 +1714,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/tiles": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold crs f",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold crs f",
       "responses": "200 application/json | 400 | 404 | 422 application/json",
       "summary": "List Zarr tilesets",
       "tags": [
@@ -1721,7 +1722,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/tiles/{tileMatrixSetId}": {
-      "parameters": "{tileMatrixSetId}* url* variable group sel decode_times temporal_op trend_unit threshold crs f minzoom maxzoom",
+      "parameters": "{tileMatrixSetId}* url* variable variables group sel decode_times temporal_op trend_unit threshold crs f minzoom maxzoom",
       "responses": "200 application/json | 400 | 404 | 422 application/json",
       "summary": "Zarr tileset metadata",
       "tags": [
@@ -1729,7 +1730,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/tiles/{tileMatrixSetId}/{z}/{x}/{y}": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding uv_frame format",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Zarr tile (auto format)",
       "tags": [
@@ -1737,7 +1738,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/tiles/{tileMatrixSetId}/{z}/{x}/{y}.{format}": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {format}* url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding uv_frame",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Zarr tile",
       "tags": [
@@ -1745,7 +1746,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding format",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding uv_frame format",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Zarr scaled tile (auto format)",
       "tags": [
@@ -1753,7 +1754,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/tiles/{tileMatrixSetId}/{z}/{x}/{y}@{scale}x.{format}": {
-      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding",
+      "parameters": "{tileMatrixSetId}* {z}* {x}* {y}* {scale}* {format}* url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews tilesize buffer padding uv_frame",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Render Zarr scaled tile",
       "tags": [
@@ -1777,7 +1778,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/wms": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews REQUEST* SERVICE VERSION LAYERS STYLES CRS SRS BBOX WIDTH HEIGHT FORMAT TRANSPARENT BGCOLOR QUERY_LAYERS INFO_FORMAT I J X Y FEATURE_COUNT TIME ELEVATION time_dim elevation_dim",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews REQUEST* SERVICE VERSION LAYERS STYLES CRS SRS BBOX WIDTH HEIGHT FORMAT TRANSPARENT BGCOLOR QUERY_LAYERS INFO_FORMAT I J X Y FEATURE_COUNT TIME ELEVATION time_dim elevation_dim",
       "responses": "200 image/png | 400 | 404 | 422 application/json",
       "summary": "Zarr OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)",
       "tags": [
@@ -1785,7 +1786,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/{tileMatrixSetId}/WMTSCapabilities.xml": {
-      "parameters": "{tileMatrixSetId}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
+      "parameters": "{tileMatrixSetId}* url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom zooms tile_format tile_scale buffer padding use_epsg",
       "responses": "200 application/xml | 400 | 404 | 422 application/json",
       "summary": "Zarr OGC WMTS Capabilities",
       "tags": [
@@ -1793,7 +1794,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/{tileMatrixSetId}/map.html": {
-      "parameters": "{tileMatrixSetId}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "parameters": "{tileMatrixSetId}* url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
       "responses": "200 text/html | 400 | 404 | 422 application/json",
       "summary": "Zarr interactive map viewer",
       "tags": [
@@ -1801,7 +1802,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "GET /zarr/{tileMatrixSetId}/tilejson.json": {
-      "parameters": "{tileMatrixSetId}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
+      "parameters": "{tileMatrixSetId}* url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews minzoom maxzoom tile_format tile_scale tilesize buffer padding",
       "responses": "200 application/json | 400 | 404 | 422 application/json",
       "summary": "Zarr TileJSON 3.0",
       "tags": [
@@ -2277,7 +2278,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "POST /zarr/feature": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height format",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height format",
       "requestBody": {
         "content": {
           "application/json": {
@@ -2295,7 +2296,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "POST /zarr/feature.{format}": {
-      "parameters": "{format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{format}* url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
       "requestBody": {
         "content": {
           "application/json": {
@@ -2313,7 +2314,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "POST /zarr/feature/{width}x{height}.{format}": {
-      "parameters": "{width}* {height}* {format}* url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
+      "parameters": "{width}* {height}* {format}* url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews coord_crs dst_crs max_size width height",
       "requestBody": {
         "content": {
           "application/json": {
@@ -2331,7 +2332,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "POST /zarr/points": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression coord_crs resampling unscale nodata",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression coord_crs resampling unscale nodata",
       "requestBody": {
         "content": {
           "application/json": {
@@ -2349,7 +2350,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "POST /zarr/profile": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression coord_crs resampling unscale nodata samples step_m mode",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression coord_crs resampling unscale nodata samples step_m mode",
       "requestBody": {
         "content": {
           "application/json": {
@@ -2367,7 +2368,7 @@ expression: "openapi_digest(&spec, |path| !is_pgstac_path(path))"
       ]
     },
     "POST /zarr/statistics": {
-      "parameters": "url* variable group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs coord_crs area_weighted zones_url id_field columns bbox bbox_crs return_geometry f cover_scale all_touched",
+      "parameters": "url* variable variables group sel decode_times temporal_op trend_unit threshold bidx expression nodata unscale resampling reproject rescale color_formula colormap_name colormap colormap_type colormap_space return_mask algorithm algorithm_params complex_mode tiff_compression tiff_predictor tiff_tiled tiff_tile_size tiff_overviews categorical c p histogram_bins histogram_range max_size width height dst_crs coord_crs area_weighted zones_url id_field columns bbox bbox_crs return_geometry f cover_scale all_touched",
       "requestBody": {
         "content": {
           "application/json": {

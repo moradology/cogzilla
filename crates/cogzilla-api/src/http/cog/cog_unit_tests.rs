@@ -434,6 +434,54 @@ async fn vector_field_grid_uv_rotates_by_source_convergence_in_a_projected_tms()
 }
 
 #[tokio::test]
+async fn wind_glyphs_render_on_cog_and_stac_and_are_refused_by_statistics() {
+    // A 50 kt (25.72 m/s) westerly as one 2-band COG and as two 1-band STAC assets.
+    let bounds = [-90.0, -45.0, 90.0, 45.0];
+    let values: Vec<f64> = (0..32).map(|i| if i < 16 { 25.72 } else { 0.0 }).collect();
+    let uv = TempTestFile::write_geotiff("uv_glyph", 4326, bounds, 2, SampleType::Float32, &values, 4, 4);
+    let u = TempTestFile::write_geotiff("u_glyph", 4326, bounds, 1, SampleType::Float32, &values[..16], 4, 4);
+    let v = TempTestFile::write_geotiff("v_glyph", 4326, bounds, 1, SampleType::Float32, &values[16..], 4, 4);
+    let asset = |f: &TempTestFile| serde_json::json!({ "href": f.path_str(), "type": "image/tiff; application=geotiff" });
+    let item = TempTestFile::write_json("uv_item", &serde_json::json!({
+        "type": "Feature", "stac_version": "1.0.0", "id": "uv",
+        "geometry": { "type": "Polygon", "coordinates": [[[-90.0, -45.0], [90.0, -45.0], [90.0, 45.0], [-90.0, 45.0], [-90.0, -45.0]]] },
+        "bbox": bounds, "properties": { "datetime": "2025-01-01T00:00:00Z" },
+        "assets": { "u": asset(&u), "v": asset(&v) },
+    }));
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let get = async |uri: String| send_req(&engine, Method::GET, &uri, b"", &[]).await;
+    for alg in ["wind_barbs", "quiver"] {
+        let (st, hdrs, png) = get(format!("/cog/tiles/WebMercatorQuad/1/0/0.png?url={}&algorithm={alg}", uv.url())).await;
+        assert_eq!(st, StatusCode::OK, "{alg}: {}", String::from_utf8_lossy(&png));
+        assert_eq!(hdrs[hyper::header::CONTENT_TYPE], "image/png");
+        let (w, _, rgba) = cogzilla_codec::decode_png_rgba(&png).unwrap();
+        assert_eq!(w, 256);
+        assert!(rgba.chunks_exact(4).any(|p| p == [0, 0, 0, 255]) && rgba.chunks_exact(4).any(|p| p == [0, 0, 0, 0]), "{alg}");
+        let (st, _, stac) = get(format!("/stac/tiles/WebMercatorQuad/1/0/0.png?url={}&assets=u&assets=v&algorithm={alg}", item.path_str())).await;
+        assert_eq!(st, StatusCode::OK, "{alg}: {}", String::from_utf8_lossy(&stac));
+        assert_eq!(cogzilla_codec::decode_png_rgba(&stac).unwrap().2, rgba, "{alg}: /stac draws what /cog draws");
+        let (st, _, webp) = get(format!("/cog/tiles/WebMercatorQuad/1/0/0.webp?url={}&algorithm={alg}", uv.url())).await;
+        assert_eq!((st, &webp[8..12]), (StatusCode::OK, &b"WEBP"[..]));
+    }
+    let tile = |q: &str| format!("/cog/tiles/WebMercatorQuad/1/0/0.png?url={}&{q}", uv.url());
+    for bad in [
+        tile("algorithm=wind_barbs&algorithm_params=%7B%22spacing%22%3A4%7D"),
+        tile("algorithm=wind_barbs&algorithm_params=%7B%22units%22%3A%22mph%22%7D"),
+        tile("algorithm=quiver&algorithm_params=%7B%22uv_frame%22%3A%22sideways%22%7D"),
+        format!("/cog/tiles/WebMercatorQuad/1/0/0.npy?url={}&algorithm=wind_barbs", uv.url()),
+        format!("/cog/tiles/WebMercatorQuad/1/0/0.jpg?url={}&algorithm=quiver", uv.url()),
+        format!("/cog/statistics?url={}&algorithm=wind_barbs", uv.url()),
+        format!("/cog/statistics?url={}&algorithm=quiver", uv.url()),
+        format!("/stac/statistics?url={}&assets=u&assets=v&algorithm=wind_barbs", item.path_str()),
+    ] {
+        let (st, _, body) = get(bad.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {}", String::from_utf8_lossy(&body));
+    }
+    let (st, _, _) = get(tile("algorithm=quiver&algorithm_params=%7B%22units%22%3A%22kt%22%2C%22spacing%22%3A64%2C%22scale%22%3A30%2C%22line_width%22%3A2%7D")).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn colormaps_2d_routes_list_and_draw_legends() {
     let engine = Arc::new(TileEngine::new(1024 * 1024));
     let (status, _, body) = send_req(&engine, Method::GET, "/colorMaps2d", b"", &[]).await;

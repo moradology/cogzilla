@@ -208,7 +208,7 @@ pub use sel::{
 };
 pub use select::{
     ArrangedDims, NonSpatialAxis, SelectedVariable, arrange_dims, select_variable,
-    select_variables, valid_min_max,
+    select_variables, select_vector_pair, valid_min_max,
 };
 pub use sharding::{IndexLocation, ShardIndex, ShardIndexCache, ShardingConfig};
 pub use temporal::{

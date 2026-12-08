@@ -21,6 +21,7 @@ mod render;
 mod routes;
 mod stats;
 mod timeseries;
+mod vector_field;
 
 #[cfg(test)]
 mod tests;
@@ -28,6 +29,8 @@ mod tests;
 mod tests_icechunk_crs;
 #[cfg(test)]
 mod tests_kerchunk;
+#[cfg(test)]
+mod tests_vector;
 
 pub(crate) use self::bridge::{build_zarr_asset_info_value, zarr_zoom_range};
 pub(super) use self::routes::handle;

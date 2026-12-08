@@ -165,6 +165,32 @@ pub fn select_variables<'a>(
     Ok(out)
 }
 
+/// Select the two `(U, V)` variables of a vector field (`variables=u,v`): exactly two names, both
+/// in the group, on the same grid (shape and dimension names).
+pub fn select_vector_pair<'a>(
+    hierarchy: &'a ZarrHierarchy,
+    group_path: Option<&str>,
+    variables: &[String],
+) -> Result<[SelectedVariable<'a>; 2], ZarrError> {
+    if variables.len() != 2 {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("variables= names exactly two (U, V) variables (got {})", variables.len()),
+        });
+    }
+    let [u, v]: [SelectedVariable<'a>; 2] = select_variables(hierarchy, group_path, variables)?
+        .try_into()
+        .map_err(|_| ZarrError::InvalidSelection { detail: "variables= did not resolve two variables".into() })?;
+    if u.meta.shape != v.meta.shape || u.meta.dimension_names != v.meta.dimension_names {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "variables '{}' {:?} and '{}' {:?} are not on the same grid",
+                u.name, u.meta.shape, v.name, v.meta.shape
+            ),
+        });
+    }
+    Ok([u, v])
+}
+
 fn build_selected<'a>(
     name: String,
     store_prefix: String,
