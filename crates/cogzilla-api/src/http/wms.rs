@@ -323,7 +323,7 @@ async fn handle_cog_wms_inner(
                     }
                     Err(e) => return Err(e),
                 };
-                let body = feature_info_body(&point, kind, info_format, (x, y));
+                let body = feature_info_body(&point, kind, info_format, dst_crs.to_lonlat_deg(x, y));
                 return Ok(WmsOutcome::Payload(Bytes::from(body), info_format));
             }
             let full = cogs[0].index.full_res();
@@ -490,7 +490,11 @@ fn check_crs_is_offered(
     cog: &cogzilla_tiler::OpenedCog,
     version: WmsVersion,
 ) -> Result<(), WmsFault> {
-    let offered = wms_layer_crs(wms_native_crs(cog), version);
+    check_crs_in(requested, &wms_layer_crs(wms_native_crs(cog), version), version)
+}
+
+/// [`check_crs_is_offered`] against a given list of offered CRSs.
+fn check_crs_in(requested: &str, offered: &[String], version: WmsVersion) -> Result<(), WmsFault> {
     if offered.iter().any(|crs| crs.eq_ignore_ascii_case(requested.trim())) {
         return Ok(());
     }
@@ -596,6 +600,7 @@ fn feature_info_text(point: &serde_json::Value, kind: SampleType) -> String {
 /// The body of a GetFeatureInfo answer in `info_format`: the values as text (see
 /// [`feature_info_text`]), or for JSON a GeoJSON FeatureCollection with one Point feature at
 /// `at` (in the request CRS) whose properties are the point answer's fields.
+/// `at` is the sampled pixel centre as WGS84 `(lon, lat)` degrees (RFC 7946 §4).
 fn feature_info_body(point: &serde_json::Value, kind: SampleType, info_format: &str, at: (f64, f64)) -> String {
     if !info_format.contains("json") {
         return feature_info_text(point, kind);

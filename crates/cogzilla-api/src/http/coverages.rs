@@ -36,20 +36,60 @@ fn bad(msg: impl AsRef<str>) -> Box<Resp> {
     Box::new(json_error_resp(StatusCode::BAD_REQUEST, msg.as_ref()))
 }
 
-/// One axis of `subset=`: its name and a value or `low:high` interval, quotes removed.
+/// The byte offsets of `sep` in `s` that fall outside `"..."` and `'...'` quotes.
+fn unquoted(s: &str, sep: char) -> Vec<usize> {
+    let mut quote = None;
+    let mut at = Vec::new();
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == sep => at.push(i),
+            None => {}
+        }
+    }
+    at
+}
+
+/// `s` split at `sep` outside quotes.
+fn split_unquoted(s: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for i in unquoted(s, sep) {
+        parts.push(&s[start..i]);
+        start = i + sep.len_utf8();
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// Each axis of `subset=`: its name and a value or `low:high` interval, quotes removed. `:` and
+/// `,` inside quotes are part of the value (`time("2024-01-01T12:30:00Z")`).
 fn parse_subset(raw: &str) -> Result<Vec<(String, Vec<String>)>, Box<Resp>> {
     let mut axes = Vec::new();
     let mut rest = raw.trim();
     while !rest.is_empty() {
         let open = rest.find('(').ok_or_else(|| bad(format!("invalid subset '{raw}' (expected axis(low:high))")))?;
-        let close = rest.find(')').filter(|c| *c > open).ok_or_else(|| bad(format!("invalid subset '{raw}'")))?;
+        let close = unquoted(rest, ')')
+            .into_iter()
+            .find(|c| *c > open)
+            .ok_or_else(|| bad(format!("invalid subset '{raw}'")))?;
         let name = rest[..open].trim().to_string();
-        let values = rest[open + 1..close].split(':').map(|v| v.trim().trim_matches('"').to_string()).collect::<Vec<_>>();
+        let values = split_unquoted(&rest[open + 1..close], ':')
+            .into_iter()
+            .map(|v| v.trim().trim_matches(['"', '\'']).to_string())
+            .collect::<Vec<_>>();
         if name.is_empty() || values.len() > 2 || values.iter().any(String::is_empty) {
             return Err(bad(format!("invalid subset '{raw}' (expected axis(low:high) or axis(value))")));
         }
         axes.push((name, values));
-        rest = rest[close + 1..].trim_start().trim_start_matches(',').trim_start();
+        rest = rest[close + 1..].trim_start();
+        if let Some(next) = rest.strip_prefix(',') {
+            rest = next.trim_start();
+        } else if !rest.is_empty() {
+            return Err(bad(format!("invalid subset '{raw}' (axes are separated by ',')")));
+        }
     }
     Ok(axes)
 }
@@ -64,8 +104,10 @@ async fn coverage(engine: &Arc<TileEngine>, family: &str, raw_query: &str, accep
             "f" => format = Some(v),
             "subset-crs" | "bbox-crs" => crs = Some(v),
             "bbox" => {
-                let n: Vec<f64> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-                let [x0, y0, x1, y1] = n[..] else { return Err(bad(format!("invalid bbox '{v}'"))) };
+                let n = v.split(',').map(|s| s.trim().parse::<f64>().ok().filter(|f| f.is_finite())).collect::<Option<Vec<_>>>();
+                let Some([x0, y0, x1, y1]) = n.as_deref().and_then(|n| <[f64; 4]>::try_from(n).ok()) else {
+                    return Err(bad(format!("invalid bbox '{v}' (expected four numbers minx,miny,maxx,maxy)")));
+                };
                 (x, y) = (Some([x0, x1]), Some([y0, y1]));
             }
             "subset" => {
@@ -102,15 +144,22 @@ async fn coverage(engine: &Arc<TileEngine>, family: &str, raw_query: &str, accep
         Some("npy" | "application/x-npy") => "npy",
         Some(other) => return Err(bad(format!("unsupported coverage format '{other}' (use tif, png or npy)"))),
     };
-    let mut query = passed.join("&");
-    if let Some(crs) = crs {
-        query.push_str(&format!("&coord_crs={}", encode_component(crs.trim())));
-    }
-    // An axis not subset spans the coverage.
+    let passed = passed.join("&");
+    let crs = crs.map(|c| encode_component(c.trim()));
+    let query = match &crs {
+        Some(crs) => format!("{passed}&coord_crs={crs}"),
+        None => passed.clone(),
+    };
+    // An axis not subset spans the coverage, in the CRS the other axis was given in.
     let (x, y) = match (x, y) {
         (Some(x), Some(y)) => (x, y),
         _ => {
-            let bounds = bounds_of(engine, family, &query).await?;
+            let bounds_query = match &crs {
+                // `/bounds` takes its output CRS as `crs=` (and refuses `coord_crs`).
+                Some(crs) => format!("{passed}&crs={crs}"),
+                None => passed,
+            };
+            let bounds = bounds_of(engine, family, &bounds_query).await?;
             (x.unwrap_or([bounds[0], bounds[2]]), y.unwrap_or([bounds[1], bounds[3]]))
         }
     };
@@ -119,7 +168,6 @@ async fn coverage(engine: &Arc<TileEngine>, family: &str, raw_query: &str, accep
 
 async fn bounds_of(engine: &Arc<TileEngine>, family: &str, query: &str) -> Result<[f64; 4], Box<Resp>> {
     let doc = fetch_json(engine, &format!("/{family}/bounds?{query}")).await?;
-    let _: &Value = &doc;
     serde_json::from_value(doc["bounds"].clone()).map_err(|_| bad("the dataset has no bounds"))
 }
 
@@ -132,7 +180,7 @@ async fn fetch_json(engine: &Arc<TileEngine>, uri: &str) -> Result<Value, Box<Re
     Ok(serde_json::from_slice(&body).unwrap_or_default())
 }
 
-/// `domainset` (the CRS84 grid) or `rangetype` (one field per band) of a COG.
+/// `domainset` (the raster's own grid) or `rangetype` (one field per band) of a COG.
 async fn description(engine: &Arc<TileEngine>, part: &str, raw_query: &str) -> Result<Resp, Box<Resp>> {
     let info = fetch_json(engine, &format!("/cog/info?{raw_query}")).await?;
     let doc = if part == "rangetype" {
@@ -153,19 +201,27 @@ async fn description(engine: &Arc<TileEngine>, part: &str, raw_query: &str) -> R
             .collect();
         json!({ "type": "DataRecord", "field": fields })
     } else {
-        let [w, s, e, n] = bounds_of(engine, "cog", raw_query).await?;
+        // The grid is the source raster's: its own CRS and extent, one cell per pixel. A
+        // rotated or GCP-placed raster is reported by its envelope in that CRS.
+        let native = serde_json::from_value::<[f64; 4]>(info["bounds"].clone()).ok().zip(info["crs"].as_str().map(str::to_string));
+        let ([w, s, e, n], srs) = match native {
+            Some(native) => native,
+            None => (bounds_of(engine, "cog", raw_query).await?, CRS84.to_string()),
+        };
+        let geographic = srs == CRS84 || srs.ends_with("/EPSG/0/4326");
+        let (labels, uom) = if geographic { (["Lon", "Lat"], "deg") } else { (["E", "N"], "m") };
         let (width, height) = (info["width"].as_f64().unwrap_or(1.0), info["height"].as_f64().unwrap_or(1.0));
         let axis = |label: &str, lo: f64, hi: f64, res: f64| {
-            json!({ "type": "RegularAxis", "axisLabel": label, "lowerBound": lo, "upperBound": hi, "uomLabel": "deg", "resolution": res })
+            json!({ "type": "RegularAxis", "axisLabel": label, "lowerBound": lo, "upperBound": hi, "uomLabel": uom, "resolution": res })
         };
         let index = |label: &str, size: f64| json!({ "type": "IndexAxis", "axisLabel": label, "lowerBound": 0, "upperBound": size - 1.0 });
         json!({
             "type": "DomainSet",
             "generalGrid": {
                 "type": "GeneralGridCoverage",
-                "srsName": CRS84,
-                "axisLabels": ["Lon", "Lat"],
-                "axis": [axis("Lon", w, e, (e - w) / width), axis("Lat", s, n, -(n - s) / height)],
+                "srsName": srs,
+                "axisLabels": labels,
+                "axis": [axis(labels[0], w, e, (e - w) / width), axis(labels[1], s, n, -(n - s) / height)],
                 "gridLimits": {
                     "type": "GridLimits",
                     "srsName": "http://www.opengis.net/def/crs/OGC/0/Index2D",
@@ -176,4 +232,18 @@ async fn description(engine: &Arc<TileEngine>, part: &str, raw_query: &str) -> R
         })
     };
     Ok(plain_resp(StatusCode::OK, Bytes::from(doc.to_string()), "application/json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_subset;
+
+    #[test]
+    fn subset_keeps_colons_and_commas_inside_quotes() {
+        let axes = parse_subset(r#"time("2024-01-01T12:30:00Z"),Lon(-1:2),band('a,b')"#).unwrap();
+        assert_eq!(axes[0], ("time".into(), vec!["2024-01-01T12:30:00Z".to_string()]));
+        assert_eq!(axes[1], ("Lon".into(), vec!["-1".to_string(), "2".to_string()]));
+        assert_eq!(axes[2], ("band".into(), vec!["a,b".to_string()]));
+        assert_eq!(parse_subset(r#"t("2024-01-01T00:00:00Z":"2024-02-01T00:00:00Z")"#).unwrap()[0].1.len(), 2);
+    }
 }

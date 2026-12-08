@@ -1020,13 +1020,76 @@ async fn cog_coverage_subsets_and_describes_the_grid() {
     let png = get(&engine, &format!("/cog/coverage?url={url}&subset=x(-122.98:-122.86),y(37.93:38.03)&f=png&bidx=1&rescale=0,1")).await;
     assert!(is_png(&png), "{}", text(&png));
     assert_eq!(get(&engine, &format!("/cog/coverage?url={url}&subset=x(1)")).await.status, StatusCode::BAD_REQUEST);
+    // One axis in EPSG:3857 metres: the other spans the coverage in the same CRS.
+    let one_axis = get(&engine, &format!("/cog/coverage?url={url}&subset-crs=EPSG:3857&subset=x(-13690070:-13676712)&f=png&bidx=1&rescale=0,1")).await;
+    assert!(is_png(&one_axis), "{}", text(&one_axis));
+    let (w, h, _) = decode_png_rgba(&one_axis.body);
+    assert!(h > w, "a narrow strip spanning the full height, got {w}x{h}");
+    for bbox in ["-122.98,bad,-122.86,38.03", "-122.98,37.93,-122.86", "-122.98,37.93,-122.86,38.03,1"] {
+        assert_eq!(get(&engine, &format!("/cog/coverage?url={url}&bbox={bbox}")).await.status, StatusCode::BAD_REQUEST, "{bbox}");
+    }
 
     let domain = get(&engine, &format!("/cog/coverage/domainset?url={url}")).await.json();
     assert_eq!(domain["type"], "DomainSet");
-    assert_eq!(domain["generalGrid"]["axisLabels"], serde_json::json!(["Lon", "Lat"]));
+    // The source grid: EPSG:32610 metres from the corner at (500000, 4211440), 30 m a pixel.
+    assert_eq!(domain["generalGrid"]["srsName"], "http://www.opengis.net/def/crs/EPSG/0/32610");
+    assert_eq!(domain["generalGrid"]["axisLabels"], serde_json::json!(["E", "N"]));
+    assert_eq!(domain["generalGrid"]["axis"][0]["lowerBound"], 500_000.0);
+    assert_eq!(domain["generalGrid"]["axis"][0]["resolution"], 30.0);
     assert_eq!(domain["generalGrid"]["gridLimits"]["axis"][0]["upperBound"], 511.0);
     let range = get(&engine, &format!("/cog/coverage/rangetype?url={url}")).await.json();
     assert_eq!(range["type"], "DataRecord");
     assert_eq!(range["field"].as_array().map(Vec::len), Some(3), "{range}");
     assert_eq!(range["field"][0]["encodingInfo"]["dataType"], "http://www.opengis.net/def/dataType/OGC/0/float32");
+}
+
+// The route adapter: GetFeatureInfo GeoJSON in WGS84 whatever the request CRS (RFC 7946 §4),
+// an opaque map composited on BGCOLOR even when the caller turned the mask off, a trailing
+// slash, the CRS checked before the dataset, and TIME/ELEVATION dimension names and conflicts.
+#[tokio::test]
+async fn route_wms_reports_wgs84_points_bgcolor_and_bad_dimensions() {
+    let engine = test_engine();
+    let (_temp, zarr, _) = multiroute_fixture(&engine).await;
+    let dataset = format!("url={zarr}&variable=temp&sel=time=0&sel=level=500");
+    let info = "VERSION=1.3.0&REQUEST=GetFeatureInfo&LAYERS=zarr&QUERY_LAYERS=zarr&STYLES=&CRS=EPSG:3857&BBOX=1168854,2332357,1280174,2451599&WIDTH=8&HEIGHT=8&FORMAT=image/png&INFO_FORMAT=application/json&I=4&J=4";
+    let doc = get(&engine, &format!("/zarr/wms?{dataset}&{info}")).await.json();
+    let [lon, lat] = [0, 1].map(|i| doc["features"][0]["geometry"]["coordinates"][i].as_f64().unwrap());
+    assert!((10.5..11.5).contains(&lon) && (20.5..21.5).contains(&lat), "{doc}");
+
+    // Half the box is off the cube; those pixels take BGCOLOR.
+    let map = get(&engine, &format!("/zarr/wms/?{dataset}&VERSION=1.3.0&REQUEST=GetMap&LAYERS=zarr&STYLES=&CRS=CRS:84&BBOX=11,21,13,23&WIDTH=8&HEIGHT=8&FORMAT=image/png&TRANSPARENT=FALSE&BGCOLOR=0xFF0000&return_mask=false&rescale=0,2000")).await;
+    assert!(is_png(&map), "{}", text(&map));
+    let (_, _, rgba) = decode_png_rgba(&map.body);
+    assert_eq!(&rgba[(7 * 8 + 7) * 4..][..4], &[255, 0, 0, 255], "the off-cube corner is the background");
+    assert!(rgba.chunks(4).all(|p| p[3] == 255));
+
+    let unoffered = get(&engine, "/zarr/wms?url=/no/such.zarr&variable=temp&VERSION=1.3.0&REQUEST=GetMap&LAYERS=zarr&STYLES=&CRS=EPSG:32611&BBOX=0,0,1,1&WIDTH=8&HEIGHT=8&FORMAT=image/png").await;
+    assert_exception(&unoffered, "1.3.0", Some("InvalidCRS"));
+
+    let getmap = "VERSION=1.3.0&REQUEST=GetMap&LAYERS=zarr&STYLES=&CRS=CRS:84&BBOX=10,20,12,22&WIDTH=8&HEIGHT=8&FORMAT=image/png";
+    for (more, word) in [
+        ("&sel=level=500&elevation_dim=le%20vel&ELEVATION=500", "elevation_dim"),
+        ("&sel=level=500&time_dim=&TIME=0", "time_dim"),
+        ("&sel=time=1&sel=level=500&TIME=0", "conflicts"),
+    ] {
+        let response = get(&engine, &format!("/zarr/wms?url={zarr}&variable=temp{more}&{getmap}")).await;
+        let message = assert_exception(&response, "1.3.0", Some("InvalidDimensionValue"));
+        assert!(message.contains(word), "{more}: {message}");
+    }
+    #[cfg(feature = "pgstac")]
+    {
+        let search = get(&engine, &format!("/searches/abc/wms?{getmap}&LAYERS=abc&TIME=2024-01-01")).await;
+        assert!(assert_exception(&search, "1.3.0", Some("InvalidDimensionValue")).contains("TIME"));
+    }
+}
+
+// The COG WMS: a GetFeatureInfo point asked in EPSG:3857 is written in WGS84 degrees.
+#[tokio::test]
+async fn cog_wms_feature_info_point_is_wgs84() {
+    let (_temp, url) = fixture();
+    let engine = test_engine();
+    let query = "VERSION=1.3.0&REQUEST=GetFeatureInfo&LAYERS=cog&QUERY_LAYERS=cog&STYLES=&CRS=EPSG:3857&BBOX=-13690070,4569541,-13676712,4583664&WIDTH=8&HEIGHT=8&FORMAT=image/png&INFO_FORMAT=application/json&I=4&J=4";
+    let doc = wms(&engine, &url, query).await.json();
+    let [lon, lat] = [0, 1].map(|i| doc["features"][0]["geometry"]["coordinates"][i].as_f64().unwrap());
+    assert!((-122.98..-122.86).contains(&lon) && (37.93..38.03).contains(&lat), "{doc}");
 }
