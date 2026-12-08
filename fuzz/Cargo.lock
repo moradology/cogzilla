@@ -234,6 +234,7 @@ dependencies = [
  "cogzilla-codec",
  "cogzilla-kernel",
  "cogzilla-parquet",
+ "cogzilla-raster",
  "cogzilla-tiff",
  "cogzilla-zarr",
  "hyper",
