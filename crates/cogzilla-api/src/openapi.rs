@@ -787,6 +787,19 @@ pub fn build_openapi_spec() -> Value {
         FamilyCaps { assets: false, mosaic: false, viewer: true, ogc_maps: true, requires_url: true, catalog_filters: false });
     get(&mut paths, "/cog/validate", cog_tag, "Validate COG structure and layout",
         ps(&[P::ReqStr("url", "Dataset URL"), P::Bool("strict", "Treat warnings as validation errors")]), "application/json");
+    get(&mut paths, "/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}.terrain", cog_tag,
+        "Cesium Quantized-Mesh 1.0 terrain tile (Martini RTIN; WorldCRS84Quad only; 204 when all nodata)", ps(&[
+        P::Path("tileMatrixSetId", "string", "TileMatrixSet (WorldCRS84Quad)"), P::Path("z", "integer", "Zoom"),
+        P::Path("x", "integer", "Column"), P::Path("y", "integer", "Row"), P::ReqStr("url", "Dataset URL"),
+        P::Str("scheme", "Row addressing: xyz (default, north origin) or tms (south origin)"),
+        P::Num("mesh_error", "Maximum mesh error in metres (default 1.0; 0 = full lattice)"),
+        P::Int("grid_size", "Elevation lattice size per side: 17, 33, 65 (default), 129 or 257"),
+        P::Arr("bidx", "integer", "Elevation band"), P::Str("expression", "Scalar elevation expression"),
+        P::Num("nodata", "Nodata override"), P::Bool("unscale", "Apply band scale/offset"),
+    ]), "application/vnd.quantized-mesh");
+    get(&mut paths, "/cog/layer.json", cog_tag, "Cesium quantized-mesh terrain layer.json", ps(&[
+        P::ReqStr("url", "Dataset URL"), P::Int("maxzoom", "Override maximum zoom"),
+    ]), "application/json");
     get(&mut paths, "/cog/stac", cog_tag, "Generate STAC 1.1.0 Item for COG", ps(&[
         P::ReqStr("url", "Dataset URL"), P::Str("id", "STAC Item ID"), P::Str("collection", "STAC Collection ID"),
         P::Str("collection_url", "STAC Collection link URL"), P::Str("datetime", "RFC3339 datetime"),

@@ -32,6 +32,7 @@ pub fn is_binary_content_type(ct: &str) -> bool {
                 | "application/x-npy"
                 | "application/vnd.mapbox-vector-tile"
                 | "application/x-protobuf"
+                | "application/vnd.quantized-mesh"
         )
 }
 

@@ -184,6 +184,8 @@ pub mod stac;
 pub mod statistics;
 pub mod style;
 #[cfg(feature = "vector")]
+pub mod terrain;
+#[cfg(feature = "vector")]
 pub mod vector;
 #[cfg(feature = "zarr")]
 pub mod zarr;

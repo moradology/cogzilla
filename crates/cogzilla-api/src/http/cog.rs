@@ -206,6 +206,7 @@ where
                 CogSource::Urls(&pq.urls),
             ).await;
         }
+        (Method::GET, ["layer.json"]) => terrain::handle_cog_layer_json(&engine, &pq, host, forwarded_prefix, raw_query).await,
         (Method::GET, [_, "tilejson.json"]) | (Method::GET, ["tilejson.json"]) => async {
             let tms = if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" };
             let cogs = open_query_urls(&engine, &pq.urls, None).await?;
@@ -257,7 +258,7 @@ where
         (_, ["statistics"]) => return method_not_allowed_resp("GET, POST, HEAD"),
         (_, [f]) if *f == "feature" || f.starts_with("feature.") => return method_not_allowed_resp("POST"),
         (_, ["feature", _]) | (_, ["points"]) | (_, ["profile"]) => return method_not_allowed_resp("POST"),
-        (_, ["info"] | ["info.geojson"] | ["bounds"] | ["validate"] | ["stac"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["wms"] | ["viewer"] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
+        (_, ["info"] | ["info.geojson"] | ["bounds"] | ["validate"] | ["stac"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["wms"] | ["viewer"] | ["layer.json"] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
             return method_not_allowed_resp("GET, HEAD");
         }
         _ => Err(TilerError::NotFound(path.to_string())),
@@ -338,6 +339,12 @@ pub(super) async fn handle_cog_tile(
         && let Err(e) = ensure_sources_fresh_for_cache(engine, urls, pq.dem_url.as_deref()).await
     {
         return error_to_http_response(&TilerError::Io(e));
+    }
+    if let Some((z, x, y, None, Some("terrain"))) = parsed_xyz {
+        let cached = engine.tile_cache.get_or_render(cache_key, || {
+            Box::pin(terrain::handle_cog_terrain_tile(engine, pq, raw_query, tms, z, x, y))
+        }).await;
+        return to_http_response_cached(engine, cached, if_none_match);
     }
     if let Some((z, x, y, sc, Some(ext))) = parsed_xyz
         && let Some(vfmt) = cogzilla_tiler::vector::VectorTileFormat::from_ext(ext)
@@ -912,6 +919,8 @@ where
     )
     .await
 }
+
+mod terrain;
 
 #[cfg(test)]
 mod bounds_crs_tests;
