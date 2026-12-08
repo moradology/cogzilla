@@ -15,8 +15,9 @@
 #   WASM_BROTLI             Emit quality-11 .wasm.br via brotli CLI: 1|0 (default: 1)
 #   WASM_SIZE_OPT           Opt-in nightly build-std size optimization: 1|0 (default: 0)
 #                           Uses -Z build-std=std,panic_abort,
-#                           -Z build-std-features=panic_immediate_abort,optimize_for_size,
-#                           and RUSTFLAGS="-Z location-detail=none -Z fmt-debug=none".
+#                           -Z build-std-features=optimize_for_size, and
+#                           RUSTFLAGS="-Zunstable-options -Cpanic=immediate-abort
+#                           -Z location-detail=none -Z fmt-debug=none".
 #   WASM_NIGHTLY_TOOLCHAIN  Nightly toolchain for WASM_SIZE_OPT=1 (default: nightly)
 set -euo pipefail
 
@@ -29,23 +30,21 @@ WASM_SIZE_OPT="${WASM_SIZE_OPT:-0}"
 WASM_NIGHTLY_TOOLCHAIN="${WASM_NIGHTLY_TOOLCHAIN:-nightly}"
 
 validate_size_opt_toolchain() {
-  local has_toolchain=0
+  local sysroot=""
   if command -v rustup >/dev/null 2>&1; then
-    # Check rustup toolchain list without triggering an implicit toolchain download.
-    if rustup toolchain list 2>/dev/null | awk '{print $1}' | grep -Eq "^${WASM_NIGHTLY_TOOLCHAIN}(-|$)"; then
-      has_toolchain=1
+    # Verify the exact requested toolchain is installed without triggering an implicit download.
+    if ! sysroot="$(rustup run "$WASM_NIGHTLY_TOOLCHAIN" rustc --print sysroot 2>/dev/null)"; then
+      echo "ERROR: WASM_SIZE_OPT=1 requires a Rust nightly toolchain ('$WASM_NIGHTLY_TOOLCHAIN'), which is not installed." >&2
+      echo "Install it with: rustup toolchain install $WASM_NIGHTLY_TOOLCHAIN --component rust-src --target wasm32-unknown-unknown" >&2
+      echo "Or omit WASM_SIZE_OPT=1 to build with the default stable toolchain (profile=$PROFILE)." >&2
+      exit 1
     fi
-  elif cargo "+$WASM_NIGHTLY_TOOLCHAIN" --version >/dev/null 2>&1; then
-    has_toolchain=1
-  fi
-  if [ "$has_toolchain" -ne 1 ]; then
+  elif ! sysroot="$(rustc "+$WASM_NIGHTLY_TOOLCHAIN" --print sysroot 2>/dev/null)"; then
     echo "ERROR: WASM_SIZE_OPT=1 requires a Rust nightly toolchain ('$WASM_NIGHTLY_TOOLCHAIN'), which is not installed." >&2
     echo "Install it with: rustup toolchain install $WASM_NIGHTLY_TOOLCHAIN --component rust-src --target wasm32-unknown-unknown" >&2
     echo "Or omit WASM_SIZE_OPT=1 to build with the default stable toolchain (profile=$PROFILE)." >&2
     exit 1
   fi
-  local sysroot
-  sysroot="$(rustc "+$WASM_NIGHTLY_TOOLCHAIN" --print sysroot 2>/dev/null || true)"
   if [ -z "$sysroot" ] || [ ! -f "$sysroot/lib/rustlib/src/rust/library/std/Cargo.toml" ]; then
     echo "ERROR: WASM_SIZE_OPT=1 requires the 'rust-src' component on toolchain '$WASM_NIGHTLY_TOOLCHAIN' (for -Z build-std)." >&2
     echo "Install it with: rustup component add rust-src --toolchain $WASM_NIGHTLY_TOOLCHAIN" >&2
@@ -152,9 +151,9 @@ build_one() {
     cargo_cmd=(cargo "+$WASM_NIGHTLY_TOOLCHAIN")
     cargo_extra_args=(
       -Z build-std=std,panic_abort
-      -Z build-std-features=panic_immediate_abort,optimize_for_size
+      -Z build-std-features=optimize_for_size
     )
-    rustflags="${rustflags:+$rustflags }-Z location-detail=none -Z fmt-debug=none"
+    rustflags="${rustflags:+$rustflags }-Zunstable-options -Cpanic=immediate-abort -Z location-detail=none -Z fmt-debug=none"
   fi
 
   local cargo_features=()

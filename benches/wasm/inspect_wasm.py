@@ -430,31 +430,24 @@ def inspect_wasm(path: Path, run_external_tools: bool = True) -> dict[str, Any]:
     gz_bytes = len(gzip.compress(raw, compresslevel=9, mtime=0))
     sha256_hex = hashlib.sha256(raw).hexdigest()
     br_bytes = None
-    sibling_br = Path(f"{path}.br")
     try:
-        if sibling_br.is_file() and sibling_br.stat().st_mtime >= path.stat().st_mtime:
-            br_bytes = sibling_br.stat().st_size
-    except OSError:
-        pass
-    if br_bytes is None:
-        try:
-            import brotli  # type: ignore[import-not-found]
+        import brotli  # type: ignore[import-not-found]
 
-            br_bytes = len(brotli.compress(raw, quality=11))
-        except Exception:
-            if shutil.which("brotli"):
-                try:
-                    proc = subprocess.run(
-                        ["brotli", "-q", "11", "-c"],
-                        input=raw,
-                        capture_output=True,
-                        check=False,
-                        timeout=60,
-                    )
-                    if proc.returncode == 0:
-                        br_bytes = len(proc.stdout)
-                except Exception:
-                    pass
+        br_bytes = len(brotli.compress(raw, quality=11))
+    except Exception:
+        if run_external_tools and shutil.which("brotli"):
+            try:
+                proc = subprocess.run(
+                    ["brotli", "-q", "11", "-c"],
+                    input=raw,
+                    capture_output=True,
+                    check=False,
+                    timeout=60,
+                )
+                if proc.returncode == 0:
+                    br_bytes = len(proc.stdout)
+            except Exception:
+                pass
 
     imports_by_module: dict[str, int] = {}
     for imp in imports:
