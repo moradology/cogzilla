@@ -39,6 +39,7 @@ mod rgb;
 mod scalar_color;
 mod single_band;
 mod speckle;
+mod viewshed;
 mod stencil;
 mod support;
 mod widened;
@@ -72,6 +73,10 @@ pub use self::horizon::{
 pub use self::pansharpen::{
     PansharpenMethod, PansharpenParams, lowpass_pan_box_into, pansharpen_hpm_strip,
     pansharpen_pixel, pansharpen_scanline,
+};
+pub use self::viewshed::{
+    VIEWSHED_NODATA, VIEWSHED_OCCLUDED, VIEWSHED_VISIBLE, ViewshedError, ViewshedParams,
+    compute_viewshed,
 };
 pub use self::speckle::{
     SpeckleAlgorithm, apply_speckle_post_planes, render_speckle_tile, speckle_filter_plane,

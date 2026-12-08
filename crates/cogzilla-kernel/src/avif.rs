@@ -39,7 +39,7 @@ pub fn empty_transparent_avif(size: u32) -> Bytes {
     }
 }
 
-#[cfg(feature = "avif-encode")]
+#[cfg(all(feature = "avif-encode", not(target_arch = "wasm32")))]
 mod imp {
     use bytes::Bytes;
     use ravif::{AlphaColorMode, Encoder, Img, RGB8, RGBA8};
@@ -78,7 +78,7 @@ mod imp {
     }
 }
 
-#[cfg(not(feature = "avif-encode"))]
+#[cfg(not(all(feature = "avif-encode", not(target_arch = "wasm32"))))]
 mod imp {
     use bytes::Bytes;
 
@@ -87,7 +87,7 @@ mod imp {
     }
 }
 
-#[cfg(all(test, feature = "avif-encode"))]
+#[cfg(all(test, feature = "avif-encode", not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::render::OutputFormat;
@@ -98,11 +98,18 @@ mod tests {
         assert_eq!(&b[8..12], b"avif");
     }
 
+    /// An alpha auxiliary image is signalled by an `auxC` property box.
+    fn has_alpha_item(b: &[u8]) -> bool {
+        b.windows(4).any(|w| w == b"auxC")
+    }
+
     #[test]
     fn avif_encodes_opaque_and_transparent_rgba() {
         let n = 32usize;
         let mut rgba: Vec<u8> = (0..n * n).flat_map(|i| [(i % 251) as u8, 90, 200, 255]).collect();
-        assert_avif(&encode_avif_rgba(32, 32, &rgba, 65, 8));
+        let opaque = encode_avif_rgba(32, 32, &rgba, 65, 8);
+        assert_avif(&opaque);
+        assert!(!has_alpha_item(&opaque), "opaque RGBA must drop the alpha plane");
         // Transparent border with garbage RGB under alpha == 0.
         for y in 0..n {
             for x in 0..n {
@@ -111,7 +118,9 @@ mod tests {
                 }
             }
         }
-        assert_avif(&encode_avif_rgba(32, 32, &rgba, 65, 8));
+        let transparent = encode_avif_rgba(32, 32, &rgba, 65, 8);
+        assert_avif(&transparent);
+        assert!(has_alpha_item(&transparent), "transparent RGBA must carry an alpha item");
         assert_avif(&empty_transparent_avif(256));
     }
 

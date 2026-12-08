@@ -111,6 +111,7 @@ fn route_needs_host_and_prefix(segs: &[&str]) -> bool {
         ] => false,
         ["cog" | "stac" | "mosaicjson" | "mosaic" | "zarr", first, ..]
             if *first == "preview"
+                || first.starts_with("viewshed")
                 || first.starts_with("preview.")
                 || *first == "feature"
                 || first.starts_with("feature.") =>
@@ -567,6 +568,10 @@ where
     }
 }
 
+pub(super) fn is_viewshed_route(segs: &[&str]) -> bool {
+    matches!(segs, ["cog", v] if *v == "viewshed" || v.starts_with("viewshed."))
+}
+
 fn validate_request_query(
     segs: &[&str],
     pq: &ParsedQuery,
@@ -802,12 +807,12 @@ where
     // when explicitly accepted; the cache key (built from `path`) is salted with the winner.
     let negotiable = engine.accept_negotiation()
         && pq.format_param.is_none()
-        && crate::http::accept::is_extensionless_tile(&segs);
+        && crate::http::accept::is_negotiable_tile_path(&segs);
     let salted_path;
     let path = match negotiable
-        .then(|| req.headers().get(hyper::header::ACCEPT)?.to_str().ok())
+        .then(|| crate::http::accept::joined_accept(req.headers()))
         .flatten()
-        .and_then(crate::http::accept::negotiate)
+        .and_then(|a| crate::http::accept::negotiate(&a))
     {
         Some(fmt) => {
             pq.format_param = Some(fmt.to_string());
@@ -816,6 +821,10 @@ where
         }
         None => path,
     };
+    if is_viewshed_route(&segs) {
+        // `/cog/viewshed` reads `radius` as metres, not as the 1..=64 algorithm pixel radius.
+        pq.errors.retain(|e| e.param.as_deref() != Some("radius"));
+    }
     let req_ctx = RequestCtx {
         engine, path, raw_query,
         #[cfg(feature = "pgstac")]

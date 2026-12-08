@@ -293,6 +293,7 @@ fn canonical_output_format_and_tiler_output_format_roundtrip_and_rejections() {
         OutputFormat::Png,
         OutputFormat::Webp { quality: Some(82.0) },
         OutputFormat::Jpeg { quality: 85 },
+        #[cfg(feature = "avif-encode")]
         OutputFormat::Avif { quality: 65, speed: 8 },
         OutputFormat::RawF32,
         OutputFormat::RawF64,

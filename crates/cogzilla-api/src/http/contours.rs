@@ -82,7 +82,7 @@ fn resolve_contour_bbox_dims(
     Ok((dst_bbox, dst_crs, raw_w.clamp(2, 4096), raw_h.clamp(2, 4096)))
 }
 
-fn scalar_band_request_for_contours(
+pub(super) fn scalar_band_request_for_contours(
     pq: &ParsedQuery,
     cogs: &[Arc<OpenedCog>],
     slot_bands: Option<&[u16]>,

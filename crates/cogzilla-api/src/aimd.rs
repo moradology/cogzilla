@@ -176,6 +176,7 @@ impl WorkloadClass {
                 | "profile"
                 | "contours"
         ) || op.starts_with("preview")
+            || op.starts_with("viewshed")
             || op.starts_with("feature.")
         {
             return Self::Heavy;

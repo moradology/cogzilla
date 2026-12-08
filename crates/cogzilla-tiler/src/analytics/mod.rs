@@ -9,6 +9,9 @@ pub mod parse;
 #[doc(hidden)]
 pub mod sample;
 
+#[cfg(feature = "vector")]
+pub mod viewshed;
+
 #[cfg(feature = "zonal")]
 pub use cog_ops::{CogStacItemOpts, build_cog_stac_item, compute_cog_whole_dem_stats};
 #[doc(hidden)]
