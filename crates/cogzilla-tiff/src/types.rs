@@ -301,6 +301,24 @@ impl IfdMeta {
         }
     }
 
+    /// Checked linear tile index in `tile_offsets` / `tile_byte_counts`, returning `None` if
+    /// intermediate `usize` arithmetic overflows (e.g. large planar grids on 32-bit targets).
+    #[inline]
+    fn checked_tile_index(&self, tx: u32, ty: u32, band: u16) -> Option<usize> {
+        let tiles_across = usize::try_from(self.tiles_across).ok()?;
+        let tiles_down = usize::try_from(self.tiles_down).ok()?;
+        let tx = usize::try_from(tx).ok()?;
+        let ty = usize::try_from(ty).ok()?;
+        let xy = ty.checked_mul(tiles_across)?.checked_add(tx)?;
+        match self.layout.planar_config {
+            PlanarConfig::Chunky => Some(xy),
+            PlanarConfig::Planar => {
+                let per_plane = tiles_across.checked_mul(tiles_down)?;
+                usize::from(band).checked_mul(per_plane)?.checked_add(xy)
+            }
+        }
+    }
+
     /// Return `(offset, len)` for a populated tile `(tx, ty, band)` (0-based `band`), or `None`
     /// when out of bounds or sparse (`byte_count == 0`).
     ///
@@ -311,7 +329,7 @@ impl IfdMeta {
         if tx >= self.tiles_across || ty >= self.tiles_down || band >= self.samples_per_pixel {
             return None;
         }
-        let idx = self.tile_index(tx, ty, band);
+        let idx = self.checked_tile_index(tx, ty, band)?;
         let count = *self.tile_byte_counts.get(idx)?;
         if count == 0 {
             return None;
@@ -321,7 +339,8 @@ impl IfdMeta {
     }
 
     /// Return the checked half-open [`cogzilla_raster::ByteRange`] for a populated tile
-    /// `(tx, ty, band)` (0-based `band`), or `None` when out of bounds, sparse, or overflowing `u64`.
+    /// `(tx, ty, band)` (0-based `band`), or `None` when out of bounds, sparse, or when tile-index
+    /// or `offset + len` arithmetic overflows.
     #[inline]
     pub fn tile_byte_range_checked(
         &self,

@@ -213,3 +213,39 @@ fn tiff_error_kind_classifies_every_variant() {
     let root_kind: crate::ErrorKind = ErrorKind::OutOfBounds;
     assert_eq!(root_kind, ErrorKind::OutOfBounds);
 }
+
+#[test]
+fn tile_byte_range_checked_handles_valid_sparse_and_overflow() {
+    use cogzilla_raster::ByteRange;
+
+    let ifd = sample_ifd(
+        PlanarConfig::Chunky,
+        1,
+        vec![100, 0, u64::MAX - 4, 500],
+        vec![64, 0, 16, 128],
+    );
+    assert_eq!(
+        ifd.tile_byte_range_checked(0, 0, 0),
+        ByteRange::from_offset_len(100, 64)
+    );
+    assert_eq!(ifd.tile_byte_range_checked(1, 0, 0), None); // sparse
+    assert_eq!(ifd.tile_byte_range_checked(0, 1, 0), None); // offset + len u64 overflow
+    assert_eq!(
+        ifd.tile(0, 0, 0).unwrap().byte_range(),
+        ByteRange::from_offset_len(100, 64)
+    );
+    assert_eq!(ifd.tile(1, 0, 0).unwrap().byte_range(), None);
+
+    // Planar grid whose `band * (tiles_across * tiles_down)` overflows `usize` on both
+    // 32-bit (wasm32) and 64-bit targets must return `None` instead of panicking or wrapping.
+    let mut huge_planar = sample_ifd(PlanarConfig::Planar, u16::MAX, vec![10], vec![20]);
+    huge_planar.tiles_across = u32::MAX;
+    huge_planar.tiles_down = u32::MAX;
+    assert_eq!(huge_planar.tile_byte_range_checked(0, 0, 2), None);
+
+    // Also verify 65_536 x 65_536 planar grid (wasm32 usize overflow) never panics.
+    let mut wasm_overflow_grid = sample_ifd(PlanarConfig::Planar, 2, vec![10], vec![20]);
+    wasm_overflow_grid.tiles_across = 65_536;
+    wasm_overflow_grid.tiles_down = 65_536;
+    assert_eq!(wasm_overflow_grid.tile_byte_range_checked(0, 0, 1), None);
+}

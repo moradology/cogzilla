@@ -290,8 +290,12 @@ pub fn quantile_linear_type7<T: Copy + Into<f64>>(sorted: &[T], p: f64) -> f64 {
     }
 }
 
-/// Interpolate a type-7 percentile (`numpy.nanpercentile` / Hyndman-Fan type 7) on a sorted
-/// non-empty slice for percentage `p_pct` in `[0.0, 100.0]` (clamped).
+/// Interpolate a type-7 percentile (Hyndman-Fan type 7, linear interpolation matching
+/// `numpy.percentile` / `numpy.nanpercentile` on pre-filtered input) for percentage `p_pct`
+/// in `[0.0, 100.0]` (clamped).
+///
+/// Precondition: `sorted` must be non-empty, sorted in ascending order, and contain only finite
+/// values (unlike `numpy.nanpercentile`, this helper does not filter `NaN`s itself).
 ///
 /// Explicit 0–100 companion to [`quantile_linear_type7`] (which takes probability `p` in `[0.0, 1.0]`).
 #[inline]

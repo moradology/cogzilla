@@ -687,6 +687,16 @@ async fn byte_range_conversions_with_memory_byte_store_and_cog_store() {
         assert_eq!(&typed.bytes[..], expected);
         assert_eq!(&validated.bytes[..], expected);
     }
+    // Reversed ByteRange (constructed via pub fields) is rejected consistently with ZarrStore
+    let reversed = ByteRange { start: 8, end: 4 };
+    assert!(matches!(
+        mem.get_byte_range("mem://blob.bin", reversed).await,
+        Err(IoError::InvalidUri(ref msg)) if msg.contains("reversed")
+    ));
+    assert!(matches!(
+        mem.get_byte_range_validated("mem://blob.bin", reversed, None).await,
+        Err(IoError::InvalidUri(ref msg)) if msg.contains("reversed")
+    ));
 
     // 2. CogStore fetch_uri_byte_range & fetch_uri_byte_ranges on a local file
     let tmp_path = std::env::temp_dir().join(format!(

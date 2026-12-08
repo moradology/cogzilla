@@ -216,15 +216,25 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
 
     /// Fetch a typed half-open [`crate::ByteRange`] (`[range.start, range.end)`) from `uri`.
     ///
-    /// Zero-overhead default helper around [`ByteStore::get_range`] that converts `range` via
-    /// [`crate::ByteRange::to_offset_len`], preventing `(offset, len)` vs `[start, end)` mistakes.
+    /// Rejects reversed ranges (`range.start > range.end`) with [`IoError::InvalidUri`]
+    /// (consistent with `ZarrStore::get_range`), while preserving valid empty ranges
+    /// (`range.start == range.end`). Converts valid ranges via [`crate::ByteRange::to_offset_len`],
+    /// preventing `(offset, len)` vs `[start, end)` mistakes.
     fn get_byte_range(
         &self,
         uri: &str,
         range: crate::ByteRange,
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        let (offset, len) = range.to_offset_len();
-        self.get_range(uri, offset, len)
+        async move {
+            if range.start > range.end {
+                return Err(IoError::InvalidUri(format!(
+                    "invalid reversed byte range {}..{} for {uri}",
+                    range.start, range.end
+                )));
+            }
+            let (offset, len) = range.to_offset_len();
+            self.get_range(uri, offset, len).await
+        }
     }
 
     /// Optional validator-aware range fetch (response `ETag` / `Last-Modified` check; native
@@ -251,7 +261,8 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
         }
     }
 
-    /// Validator-aware typed [`crate::ByteRange`] fetch, delegating to
+    /// Validator-aware typed [`crate::ByteRange`] fetch, rejecting reversed ranges
+    /// (`range.start > range.end`) with [`IoError::InvalidUri`] and delegating valid ranges to
     /// [`ByteStore::get_range_validated`] via [`crate::ByteRange::to_offset_len`].
     fn get_byte_range_validated(
         &self,
@@ -259,8 +270,16 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
         range: crate::ByteRange,
         validator: Option<&RemoteValidator>,
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
-        let (offset, len) = range.to_offset_len();
-        self.get_range_validated(uri, offset, len, validator)
+        async move {
+            if range.start > range.end {
+                return Err(IoError::InvalidUri(format!(
+                    "invalid reversed byte range {}..{} for {uri}",
+                    range.start, range.end
+                )));
+            }
+            let (offset, len) = range.to_offset_len();
+            self.get_range_validated(uri, offset, len, validator).await
+        }
     }
 
     /// Fetch up to the last `suffix_len` bytes of `uri` in 1 RTT (e.g. `Range: bytes=-N`),
