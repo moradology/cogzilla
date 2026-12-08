@@ -46,6 +46,12 @@ cargo clippy -p cogzilla-lambda --all-targets --locked -- -D warnings -A clippy:
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 ```
 
+Pull requests also compile the test targets under each reduced feature set (`feature-matrix` job in [.github/workflows/ci.yml](../../../.github/workflows/ci.yml); `main` runs them). A test that needs an optional feature must be gated on it. The largest set:
+
+```bash
+cargo check -p cogzilla-tiler --no-default-features --features full-codecs,expr-vm,vector,writer --tests --locked
+```
+
 ## 4. Python bindings (`cogzilla-py`)
 
 ```bash

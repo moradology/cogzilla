@@ -38,9 +38,9 @@ jobs:
       wiki: ${{ steps.filter.outputs.wiki || (github.event_name != 'pull_request' && 'true' || 'false') }}
     steps:
       # On pull requests, dorny/paths-filter queries the GitHub API directly
-      # without checking out the repository. PRs run core Test + Clippy plus
-      # path-scoped jobs for touched subsystems; pushes to main and merge_group
-      # always run the full 13-job swath.
+      # without checking out the repository. PRs run core Test + Clippy, a
+      # compile-only pass of the feature matrix, and path-scoped jobs for touched
+      # subsystems; pushes to main and merge_group always run the full 13-job swath.
       - name: Classify pull request changes
         if: github.event_name == 'pull_request'
         id: filter
@@ -305,7 +305,7 @@ jobs:
   feature-matrix:
     name: Pure-Rust Feature Matrix
     needs: changes
-    if: needs.changes.outputs.code == 'true' && github.event_name != 'pull_request'
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -316,16 +316,20 @@ jobs:
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@v2
-      - name: Test pure-Rust fallbacks (--no-default-features)
+      # Pull requests only type-check the test targets, which catches a test that needs a
+      # feature the set leaves out; pushes to main and merge_group run them.
+      - name: ${{ github.event_name == 'pull_request' && 'Compile' || 'Test' }} pure-Rust fallbacks (--no-default-features)
         env:
+          TEST_CMD: ${{ github.event_name == 'pull_request' && 'check --tests' || 'test' }}
           RUST_MIN_STACK: "16777216"
           # This job intentionally does not generate Python fixtures in benches/fixtures.
           COGZILLA_ALLOW_MISSING_FIXTURES: "1"
         run: |
-          cargo test -p cogzilla-codec --no-default-features --locked
-          cargo test -p cogzilla-kernel --no-default-features --locked
+          # $TEST_CMD is left unquoted so that "check --tests" splits into two arguments.
+          cargo $TEST_CMD -p cogzilla-codec --no-default-features --locked
+          cargo $TEST_CMD -p cogzilla-kernel --no-default-features --locked
           cargo check -p cogzilla-tiler --no-default-features --locked
-          cargo test -p cogzilla-tiler --no-default-features --features full-codecs,expr-vm,vector,writer --locked
+          cargo $TEST_CMD -p cogzilla-tiler --no-default-features --features full-codecs,expr-vm,vector,writer --locked
           cargo check -p cogzilla-tiler --no-default-features --features pmtiles --locked
           cargo check -p cogzilla-tiler --no-default-features --features native-io --locked
           if cargo tree -p cogzilla-tiler --no-default-features --features native-io --locked | grep -E "cogzilla-(zarr|pmtiles|catalog|parquet)"; then
@@ -334,14 +338,19 @@ jobs:
           fi
           # Run cogzilla-zarr pure-Rust tests (skipping the 6 test-setup helpers that call zstd compress,
           # which requires `c-codecs`), plus full check of cogzilla-zarr and cogzilla-io without default features.
-          cargo test -p cogzilla-zarr --no-default-features --locked -- \
-            --skip three_codec_chain_bytes_shuffle_zstd_decodes_exact_samples \
-            --skip decodes_fixed_bytes_utf32_and_vlen_utf8_string_chunks \
-            --skip parquet_ref_store_reads_single_row_group_lazily_and_decodes_virtual_chunks \
-            --skip parquet_ref_store_blocks_remote_local_ssrf \
-            --skip icechunk_rejects_oversized_native_and_virtual_chunk_lengths \
+          skips=(
+            --
+            --skip three_codec_chain_bytes_shuffle_zstd_decodes_exact_samples
+            --skip decodes_fixed_bytes_utf32_and_vlen_utf8_string_chunks
+            --skip parquet_ref_store_reads_single_row_group_lazily_and_decodes_virtual_chunks
+            --skip parquet_ref_store_blocks_remote_local_ssrf
+            --skip icechunk_rejects_oversized_native_and_virtual_chunk_lengths
             --skip icechunk_time_travel_lazy_manifests_and_vcc_security
-          cargo test -p cogzilla-zarr --no-default-features --features c-codecs --locked
+          )
+          # Test filters mean nothing to `cargo check`.
+          if [ "$TEST_CMD" != test ]; then skips=(); fi
+          cargo $TEST_CMD -p cogzilla-zarr --no-default-features --locked "${skips[@]}"
+          cargo $TEST_CMD -p cogzilla-zarr --no-default-features --features c-codecs --locked
           cargo check -p cogzilla-io --no-default-features --locked
 
   arm64-neon:
