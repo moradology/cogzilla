@@ -16,7 +16,8 @@
 //!   `virtual_chunk_containers`, `COGZILLA_ALLOWED_URL_PREFIXES`, and remote-to-local SSRF blocks.
 
 use cogzilla_raster::hash::fnv1a64;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use rustc_hash::FxHashMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
@@ -288,12 +289,12 @@ enum DecodedChunkRef {
 struct ParsedSnapshot {
     snapshot_id: String,
     nodes: BTreeMap<String, ZarrNode>,
-    array_docs: HashMap<String, Value>,
-    array_node_ids: HashMap<String, [u8; 8]>,
-    array_manifests: HashMap<String, Vec<ManifestRefEntry>>,
+    array_docs: FxHashMap<String, Value>,
+    array_node_ids: FxHashMap<String, [u8; 8]>,
+    array_manifests: FxHashMap<String, Vec<ManifestRefEntry>>,
 }
 
-type NodeChunkMap = HashMap<[u8; 8], HashMap<Vec<u32>, DecodedChunkRef>>;
+type NodeChunkMap = FxHashMap<[u8; 8], FxHashMap<Vec<u32>, DecodedChunkRef>>;
 
 fn normalize_icechunk_node_path(raw: &str) -> String {
     raw.trim_matches('/').to_string()
@@ -374,9 +375,9 @@ fn parse_snapshot_bytes(raw: &[u8]) -> Result<ParsedSnapshot, ZarrError> {
     let snapshot_id = encode_crockford(&id_bytes);
 
     let mut nodes = BTreeMap::new();
-    let mut array_docs = HashMap::new();
-    let mut array_node_ids = HashMap::new();
-    let mut array_manifests = HashMap::new();
+    let mut array_docs = FxHashMap::default();
+    let mut array_node_ids = FxHashMap::default();
+    let mut array_manifests = FxHashMap::default();
 
     for node_tab in root.get_table_vec(2)? {
         let node_id = node_tab
@@ -465,13 +466,13 @@ fn parse_snapshot_bytes(raw: &[u8]) -> Result<ParsedSnapshot, ZarrError> {
 fn parse_manifest_bytes(raw: &[u8]) -> Result<NodeChunkMap, ZarrError> {
     let (_, decoded) = unwrap_icechunk_file(raw, FILE_TYPE_MANIFEST)?;
     let root = FbTable::root(&decoded)?;
-    let mut out: NodeChunkMap = HashMap::new();
+    let mut out: NodeChunkMap = FxHashMap::default();
 
     for arr_tab in root.get_table_vec(1)? {
         let node_id = arr_tab
             .get_bytes_inline::<8>(0)?
             .ok_or_else(|| fb_err("ArrayManifest missing node_id"))?;
-        let mut chunks = HashMap::new();
+        let mut chunks = FxHashMap::default();
         for cref in arr_tab.get_table_vec(1)? {
             let coords = cref.get_u32_vec(0)?;
             let payload = if let Some(inline) = cref.get_bytes_vec(1)? {

@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 use crate::fixture::ZarrFixtureBuilder;
 use serde_json::json;
 use crate::{ChunkKeyEncoding, Endianness, MemoryStore, ZarrVersion};

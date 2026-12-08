@@ -5,10 +5,14 @@
 //! Zarr datasets flow through `cogzilla`'s single Zarr pipeline without `libhdf5` or duplicating
 //! metadata/chunk-decoding logic.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use base64::Engine as _;
+#[cfg(target_arch = "wasm32")]
+use rustc_hash::FxHashMap as KerchunkMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap as KerchunkMap;
 use serde_json::Value;
 
 use crate::hierarchy::{BoxFuture, ZarrHierarchy, ZarrStore};
@@ -26,8 +30,8 @@ pub const MAX_KERCHUNK_MANIFEST_BYTES: usize = 128 * 1024 * 1024;
 /// [`ZarrStore::get_external_object`].
 pub struct KerchunkStore<S> {
     inner: S,
-    refs: HashMap<String, ChunkLocation>,
-    dirs: HashMap<String, Vec<String>>,
+    refs: KerchunkMap<String, ChunkLocation>,
+    dirs: KerchunkMap<String, Vec<String>>,
     v2_meta_inline: Vec<(String, Value)>,
     has_external_meta: bool,
     has_v3_root: bool,
@@ -85,7 +89,7 @@ impl<S: ZarrStore> KerchunkStore<S> {
             None => return Err(ZarrError::MissingField { field: "version" }),
         }
 
-        let mut templates: HashMap<String, String> = HashMap::new();
+        let mut templates: KerchunkMap<String, String> = KerchunkMap::default();
         if let Some(tval) = obj.get("templates")
             && !tval.is_null()
         {
@@ -109,8 +113,9 @@ impl<S: ZarrStore> KerchunkStore<S> {
             .and_then(Value::as_object)
             .ok_or(ZarrError::MissingField { field: "refs" })?;
 
-        let mut uri_interner: HashMap<String, Arc<str>> = HashMap::new();
-        let mut refs: HashMap<String, ChunkLocation> = HashMap::with_capacity(refs_obj.len());
+        let mut uri_interner: KerchunkMap<String, Arc<str>> = KerchunkMap::default();
+        let mut refs: KerchunkMap<String, ChunkLocation> =
+            KerchunkMap::with_capacity_and_hasher(refs_obj.len(), Default::default());
         let mut dir_sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut v2_meta_inline: Vec<(String, Value)> = Vec::new();
         let mut has_external_meta = false;
@@ -168,7 +173,7 @@ impl<S: ZarrStore> KerchunkStore<S> {
             refs.insert(key, loc);
         }
 
-        let dirs: HashMap<String, Vec<String>> = dir_sets
+        let dirs: KerchunkMap<String, Vec<String>> = dir_sets
             .into_iter()
             .map(|(dir, set)| (dir, set.into_iter().collect()))
             .collect();
@@ -330,8 +335,8 @@ fn parse_ref_entry(
     key: &str,
     val: &Value,
     manifest_uri: &str,
-    templates: &HashMap<String, String>,
-    interner: &mut HashMap<String, Arc<str>>,
+    templates: &KerchunkMap<String, String>,
+    interner: &mut KerchunkMap<String, Arc<str>>,
 ) -> Result<ChunkLocation, ZarrError> {
     match val {
         Value::String(s) => {
@@ -419,7 +424,7 @@ fn decode_base64_str(raw: &str, key: &str) -> Result<Vec<u8>, ZarrError> {
 
 fn expand_templates(
     input: &str,
-    templates: &HashMap<String, String>,
+    templates: &KerchunkMap<String, String>,
     key: &str,
 ) -> Result<String, ZarrError> {
     if !input.contains("{{") {
@@ -450,7 +455,7 @@ fn expand_templates(
     Ok(out)
 }
 
-fn intern_uri(interner: &mut HashMap<String, Arc<str>>, uri: String) -> Arc<str> {
+fn intern_uri(interner: &mut KerchunkMap<String, Arc<str>>, uri: String) -> Arc<str> {
     if let Some(existing) = interner.get(&uri) {
         return Arc::clone(existing);
     }

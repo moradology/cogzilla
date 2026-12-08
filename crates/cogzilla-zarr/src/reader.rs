@@ -6,7 +6,7 @@
 //! construct a `BandSource` with sparse all-nodata fast paths.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -14,6 +14,7 @@ use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 pub use cogzilla_raster::PixelWindow;
 use cogzilla_raster::{exact_i64_from_f64, exact_u64_from_f64};
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::codecs::{PlaneSlicePlan, max_decoded_bytes_per_sample};
 use cogzilla_rt::work::CancelProbe;
@@ -1078,7 +1079,7 @@ pub struct ZarrSparseChunks {
     pub tile_w: u32,
     pub tile_h: u32,
     pub scale_offset: Option<(f64, f64)>,
-    pub chunks: HashMap<(u32, u32), Option<DecodedBand>>,
+    pub chunks: std::collections::HashMap<(u32, u32), Option<DecodedBand>>,
 }
 
 /// Request parameters for reading an explicit list of `(tx, ty)` chunks for a 2-D/3-D Zarr array.
@@ -1159,7 +1160,7 @@ impl<'a> SparseChunksRequest<'a> {
         let probe = ChunkWindow::from_pixel_window(self.meta, 0, 0, 1, 1)?;
         let scale_offset = self.meta.scale_offset_f64();
         let chunks = if self.chunks.is_empty() {
-            HashMap::new()
+            std::collections::HashMap::new()
         } else {
             let blocks = read_chunk_coords_for_band_with_caps(
                 store,
@@ -1940,7 +1941,7 @@ where
 
         let to_fetched = |job: ShardedJob,
                           raw_opt: Option<ShardedRawChunk>,
-                          shard_meta: &HashMap<String, crate::sharding::ShardFetchMeta>| {
+                          shard_meta: &FxHashMap<String, crate::sharding::ShardFetchMeta>| {
             raw_opt.map(|chunk| {
                 let validator = shard_meta
                     .get(&job.shard_key)
@@ -1958,8 +1959,8 @@ where
             })
         };
 
-        let mut warm_by_shard: HashMap<String, Vec<WarmShardedHit<T>>> = HashMap::new();
-        let mut revisions: HashMap<String, Option<String>> = HashMap::new();
+        let mut warm_by_shard: FxHashMap<String, Vec<WarmShardedHit<T>>> = FxHashMap::default();
+        let mut revisions: FxHashMap<String, Option<String>> = FxHashMap::default();
 
         while !pending.is_empty() {
             probe.check()?;
@@ -2065,8 +2066,7 @@ where
                 crate::sharding::check_batch_revisions(&mut revisions, &shard_meta)?;
                 // Any shard whose cold fetch observed a replacement or a different revision than its
                 // provisional warm siblings (#1703) falls straight through to one whole-group refetch.
-                let mut conflicted: std::collections::HashSet<&str> =
-                    std::collections::HashSet::new();
+                let mut conflicted: FxHashSet<&str> = FxHashSet::default();
                 for (shard_key, smeta) in &shard_meta {
                     let conflict = warm_by_shard.get(shard_key).is_some_and(|hits| {
                         smeta.replaced || hits.iter().any(|w| w.validator != smeta.validator)
@@ -2079,7 +2079,7 @@ where
 
                 let mut consistent_fetched: Vec<FetchedChunkItem> = Vec::new();
                 let mut consistent_leaders = Vec::new();
-                let mut prefix_jobs: HashMap<usize, ShardedJob> = HashMap::new();
+                let mut prefix_jobs: FxHashMap<usize, ShardedJob> = FxHashMap::default();
                 for ((job, leader), raw_opt) in batch.into_iter().zip(raw_slots) {
                     if conflicted.contains(job.shard_key.as_str()) {
                         drop(leader);
@@ -2752,7 +2752,7 @@ pub async fn read_timeseries_tz_slab_with_probe(
     let sharding = plan.sharding.as_deref();
     let mut chunks = vec![None; spatial_coords.len()];
     let batch_size = crate::virtual_store::chunk_batch_size(concurrency, plan.chunk_bytes);
-    let mut revisions = HashMap::new();
+    let mut revisions = FxHashMap::default();
     for (batch, coords) in spatial_coords.chunks(batch_size).enumerate() {
         probe.check()?;
         let indices: Vec<_> = coords

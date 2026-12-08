@@ -8,7 +8,7 @@
 //!   fetches ONLY the projected `(path, offset, size, raw)` column ranges for that RowGroup via
 //!   [`ZarrStore::get_ranges_for_key`], and caches decoded RowGroup locations for nearby tile chunks.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -16,6 +16,7 @@ use cogzilla_parquet::{
     ParquetError, SPECULATIVE_FOOTER_BYTES, decode_admitted_row_group_with_probe, parse_footer_with_fetch,
     plan_row_group_leaves,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
 use cogzilla_zarr::hierarchy::{BoxFuture, MaybeSend, MaybeSync, ZarrHierarchy, ZarrNode, ZarrStore};
@@ -57,7 +58,7 @@ struct CachedFooter {
 struct BoundedCache<K, V> {
     cap: usize,
     order: VecDeque<K>,
-    map: HashMap<K, V>,
+    map: FxHashMap<K, V>,
 }
 
 impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
@@ -65,7 +66,7 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
         Self {
             cap: cap.max(1),
             order: VecDeque::new(),
-            map: HashMap::new(),
+            map: FxHashMap::default(),
         }
     }
 
@@ -229,8 +230,8 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entries_snapshot();
-        let mut stale: HashSet<String> = HashSet::new();
-        let mut drop_negatives: HashSet<String> = HashSet::new();
+        let mut stale: FxHashSet<String> = FxHashSet::default();
+        let mut drop_negatives: FxHashSet<String> = FxHashSet::default();
         for (parq_key, footer) in snapshot {
             match footer.as_ref() {
                 Some(f) => {
@@ -512,7 +513,7 @@ impl<S: ZarrStore> ParquetRefStore<S> {
             return Ok(Arc::new(Vec::new()));
         }
 
-        let mut uri_interner: HashMap<String, Arc<str>> = HashMap::new();
+        let mut uri_interner: FxHashMap<String, Arc<str>> = FxHashMap::default();
         let mut locations = Vec::with_capacity(n_rows);
         for i in 0..n_rows {
             let p_opt = paths.as_deref().and_then(|v| v.get(i)).and_then(|o| o.as_deref());
@@ -584,7 +585,7 @@ impl<S: ZarrStore> VirtualChunkResolver for ParquetRefStore<S> {
         Box::pin(async move {
             let mut out: Vec<Option<ChunkLocation>> = vec![None; keys.len()];
             // Map each requested key to (candidates, row_in_file).
-            let mut file_groups: HashMap<Vec<String>, Vec<(usize, u64)>> = HashMap::new();
+            let mut file_groups: FxHashMap<Vec<String>, Vec<(usize, u64)>> = FxHashMap::default();
             for (slot, key) in keys.iter().enumerate() {
                 let Some((var_prefix, grid, coords)) = self.split_chunk_key(key) else {
                     continue;
@@ -647,7 +648,7 @@ impl<S: ZarrStore> VirtualChunkResolver for ParquetRefStore<S> {
                     .iter()
                     .map(|rg| rg.num_rows.max(0) as u64)
                     .sum();
-                let mut by_rg: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+                let mut by_rg: FxHashMap<usize, Vec<(usize, usize)>> = FxHashMap::default();
                 for (slot, row_in_file) in slots {
                     if row_in_file >= total_rows {
                         continue;

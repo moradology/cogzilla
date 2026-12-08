@@ -533,6 +533,15 @@ fn bilinear_typed_loop<const CLEAN: bool, T: Copy>(
         sc_off,
     } = run;
     if nd_ov.is_none() && sc_off.is_none() {
+        if CLEAN && fy == 0.0 && fx.iter().all(|&f| f == 0.0) {
+            for i in 0..dst.len() {
+                let x = lx[i] as usize;
+                // SAFETY: caller sliced `row0` to `max_lx + 2` and `x <= max_lx`.
+                // `+ 0.0` canonicalizes `-0.0 -> +0.0` to match `blend_clean_quad` bit-for-bit.
+                dst[i] = to_f32(unsafe { *row0.get_unchecked(x) }) + 0.0;
+            }
+            return;
+        }
         for i in 0..dst.len() {
             let x = lx[i] as usize;
             // SAFETY: caller sliced `row0`/`row1` to `max_lx + 2` and `x <= max_lx`.
@@ -650,8 +659,22 @@ fn sample_bilinear_block_run<const CLEAN: bool>(
             nodata,
         } => {
             let row0 = &rgb[row0_off * 3..(row0_off + span) * 3];
-            let row1 = &rgb[row1_off * 3..(row1_off + span) * 3];
             let ch = *channel as usize;
+            if CLEAN
+                && nodata.is_none()
+                && nd_ov.is_none()
+                && sc_off.is_none()
+                && fy == 0.0
+                && fx.iter().all(|&f| f == 0.0)
+            {
+                for i in 0..dst.len() {
+                    let x3 = (lx[i] as usize) * 3 + ch;
+                    // SAFETY: `row0` has `(max_lx + 2) * 3` bytes, `lx[i] <= max_lx`, and `ch < 3`.
+                    dst[i] = unsafe { *row0.get_unchecked(x3) } as f32;
+                }
+                return;
+            }
+            let row1 = &rgb[row1_off * 3..(row1_off + span) * 3];
             let to_f32 = |v: u8| match *nodata {
                 Some(nd) if v == nd => f32::NAN,
                 _ => v as f32,
@@ -990,6 +1013,7 @@ fn encode_single_rows<const N: usize, const CLEAN: bool>(
 
 /// Generic per-pixel single-band renderer used for non-separable coordinate plans and as the
 /// bit-exact reference oracle in unit tests.
+#[cfg(test)]
 pub(super) fn render_single_generic<const N: usize, const BILINEAR: bool, const CLEAN: bool>(
     plan: &CoordPlan<N>,
     src: &BandSource<'_>,
@@ -1006,101 +1030,165 @@ pub(super) fn render_single_generic<const N: usize, const BILINEAR: bool, const 
 // Monomorphized Single-Band Fused Kernels (with SIMD Flat-Block Fast Path!)
 // ============================================================================
 
+enum SingleBandSink<'a> {
+    Bytes(&'a SingleBandStyle),
+    Slice(&'a mut [f32]),
+}
+
+#[inline(always)]
+fn write_single_rows_into<const N: usize>(
+    dst: &mut [f32],
+    mut sample_row: impl FnMut(usize, &mut [f32; N]),
+) {
+    for (py, row_slice) in dst.chunks_exact_mut(N).take(N).enumerate() {
+        if let Some(row_f32) = row_slice.first_chunk_mut::<N>() {
+            sample_row(py, row_f32);
+        }
+    }
+}
+
+#[inline(always)]
+fn finish_single_rows<const N: usize, const CLEAN: bool>(
+    sink: SingleBandSink<'_>,
+    sample_row: impl FnMut(usize, &mut [f32; N]),
+) -> Option<Bytes> {
+    match sink {
+        SingleBandSink::Bytes(style) => Some(render_single_from_rows::<N, CLEAN>(style, sample_row)),
+        SingleBandSink::Slice(dst) => {
+            write_single_rows_into::<N>(dst, sample_row);
+            None
+        }
+    }
+}
+
 pub(super) fn render_single_specialized<const N: usize, const BILINEAR: bool, const CLEAN: bool>(
     plan: &CoordPlan<N>,
     src: &BandSource<'_>,
     style: &SingleBandStyle,
 ) -> Bytes {
-    let range = safe_rescale_denom(style.rescale_min, style.rescale_max);
-    let inv_range = 255.0 / range;
-    let min_val = style.rescale_min;
+    match render_single_specialized_sink::<N, BILINEAR, CLEAN>(
+        plan,
+        src,
+        SingleBandSink::Bytes(style),
+    ) {
+        Some(bytes) => bytes,
+        None => unreachable!("SingleBandSink::Bytes always yields Bytes"),
+    }
+}
 
+fn render_single_specialized_sink<const N: usize, const BILINEAR: bool, const CLEAN: bool>(
+    plan: &CoordPlan<N>,
+    src: &BandSource<'_>,
+    sink: SingleBandSink<'_>,
+) -> Option<Bytes> {
     // Ultra-hot Nearest path: Separable1D + Nearest + CleanFastPath + Single-Block (F32/U16/U8)!
     // Hoists `[usize; N]` X-indices once outside `for py in 0..N` for direct flat slice indexing.
-    if !BILINEAR && CLEAN
-        && let (CoordPlan::Separable1D { u, v, .. }, Some(blk)) =
-            (plan, SingleBlockRef::from_source(src))
-        {
-            let x_idx = blk.precompute_nearest_x(u);
-            let max_y = (blk.height() as i32 - 1).max(0);
-            let br = blk.base_row();
-            match style.format {
-                OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-                    return encode_single_band_raw_rows::<N>(|py, row_f32| {
-                        blk.sample_nearest_row_f32(&x_idx, v[py], row_f32);
-                    });
-                }
-                OutputFormat::Png
-                | OutputFormat::Webp { .. } | OutputFormat::Avif { .. }
-                | OutputFormat::Jpeg { .. }
-                | OutputFormat::RawRgba => {
-                    return SCRATCH.with(|cell| {
-                        let mut guard = cell.borrow_mut();
-                        let sc = &mut *guard;
-                        let y_row = |py: usize| -> usize {
-                            nearest_block_index(v[py], br, max_y)
-                        };
-                        match blk {
-                            SingleBlockRef::F32(flat, _, _, row_stride) => {
-                                encode_opaque_u8_index_rows::<N>(
-                                    style,
-                                    &mut sc.img_buf,
-                                    &mut sc.row_buf,
-                                    |py, row_idx| {
-                                        let row = &flat[y_row(py) * row_stride..];
-                                        for px in 0..N {
-                                            row_idx[px] =
-                                                rescale_u8(row[x_idx[px]], inv_range, min_val);
-                                        }
-                                    },
-                                )
-                            }
-                            SingleBlockRef::U16(flat, _, _, row_stride) => {
-                                encode_opaque_u8_index_rows::<N>(
-                                    style,
-                                    &mut sc.img_buf,
-                                    &mut sc.row_buf,
-                                    |py, row_idx| {
-                                        let row = &flat[y_row(py) * row_stride..];
-                                        for px in 0..N {
-                                            row_idx[px] = rescale_u8(
-                                                row[x_idx[px]] as f32,
-                                                inv_range,
-                                                min_val,
-                                            );
-                                        }
-                                    },
-                                )
-                            }
-                            SingleBlockRef::U8(flat, _, _, row_stride) => {
-                                let mut u8_lut = [0u8; 256];
-                                for i in 0..256 {
-                                    u8_lut[i] = rescale_u8(i as f32, inv_range, min_val);
-                                }
-                                encode_opaque_u8_index_rows::<N>(
-                                    style,
-                                    &mut sc.img_buf,
-                                    &mut sc.row_buf,
-                                    |py, row_idx| {
-                                        let row = &flat[y_row(py) * row_stride..];
-                                        for px in 0..N {
-                                            row_idx[px] = u8_lut[row[x_idx[px]] as usize];
-                                        }
-                                    },
-                                )
-                            }
-                        }
-                    });
-                }
-            }
-        }
-
-    // Ultra-hot SIMD path: Separable1D + Bilinear + CleanFastPath + Single-Block (F32/U16/U8)!
-    if BILINEAR && CLEAN
+    if !BILINEAR
+        && CLEAN
         && let (CoordPlan::Separable1D { u, v, .. }, Some(blk)) =
             (plan, SingleBlockRef::from_source(src))
     {
-        return render_single_from_rows::<N, true>(style, |py, row_f32| {
+        let x_idx = blk.precompute_nearest_x(u);
+        match sink {
+            SingleBandSink::Slice(dst) => {
+                write_single_rows_into::<N>(dst, |py, row_f32| {
+                    blk.sample_nearest_row_f32(&x_idx, v[py], row_f32);
+                });
+                return None;
+            }
+            SingleBandSink::Bytes(style) => {
+                let range = safe_rescale_denom(style.rescale_min, style.rescale_max);
+                let inv_range = 255.0 / range;
+                let min_val = style.rescale_min;
+                let max_y = (blk.height() as i32 - 1).max(0);
+                let br = blk.base_row();
+                match style.format {
+                    OutputFormat::RawF32
+                    | OutputFormat::RawF64
+                    | OutputFormat::Npy
+                    | OutputFormat::NpyF64 => {
+                        return Some(encode_single_band_raw_rows::<N>(|py, row_f32| {
+                            blk.sample_nearest_row_f32(&x_idx, v[py], row_f32);
+                        }));
+                    }
+                    OutputFormat::Png
+                    | OutputFormat::Webp { .. }
+                    | OutputFormat::Avif { .. }
+                    | OutputFormat::Jpeg { .. }
+                    | OutputFormat::RawRgba => {
+                        return Some(SCRATCH.with(|cell| {
+                            let mut guard = cell.borrow_mut();
+                            let sc = &mut *guard;
+                            let y_row = |py: usize| -> usize {
+                                nearest_block_index(v[py], br, max_y)
+                            };
+                            match blk {
+                                SingleBlockRef::F32(flat, _, _, row_stride) => {
+                                    encode_opaque_u8_index_rows::<N>(
+                                        style,
+                                        &mut sc.img_buf,
+                                        &mut sc.row_buf,
+                                        |py, row_idx| {
+                                            let row = &flat[y_row(py) * row_stride..];
+                                            for px in 0..N {
+                                                row_idx[px] = rescale_u8(
+                                                    row[x_idx[px]],
+                                                    inv_range,
+                                                    min_val,
+                                                );
+                                            }
+                                        },
+                                    )
+                                }
+                                SingleBlockRef::U16(flat, _, _, row_stride) => {
+                                    encode_opaque_u8_index_rows::<N>(
+                                        style,
+                                        &mut sc.img_buf,
+                                        &mut sc.row_buf,
+                                        |py, row_idx| {
+                                            let row = &flat[y_row(py) * row_stride..];
+                                            for px in 0..N {
+                                                row_idx[px] = rescale_u8(
+                                                    row[x_idx[px]] as f32,
+                                                    inv_range,
+                                                    min_val,
+                                                );
+                                            }
+                                        },
+                                    )
+                                }
+                                SingleBlockRef::U8(flat, _, _, row_stride) => {
+                                    let mut u8_lut = [0u8; 256];
+                                    for i in 0..256 {
+                                        u8_lut[i] = rescale_u8(i as f32, inv_range, min_val);
+                                    }
+                                    encode_opaque_u8_index_rows::<N>(
+                                        style,
+                                        &mut sc.img_buf,
+                                        &mut sc.row_buf,
+                                        |py, row_idx| {
+                                            let row = &flat[y_row(py) * row_stride..];
+                                            for px in 0..N {
+                                                row_idx[px] = u8_lut[row[x_idx[px]] as usize];
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    // Ultra-hot SIMD path: Separable1D + Bilinear + CleanFastPath + Single-Block (F32/U16/U8)!
+    if BILINEAR
+        && CLEAN
+        && let (CoordPlan::Separable1D { u, v, .. }, Some(blk)) =
+            (plan, SingleBlockRef::from_source(src))
+    {
+        return finish_single_rows::<N, true>(sink, |py, row_f32| {
             blk.sample_bilinear_row_f32(u, v[py], row_f32);
         });
     }
@@ -1110,18 +1198,359 @@ pub(super) fn render_single_specialized<const N: usize, const BILINEAR: bool, co
     if let CoordPlan::Separable1D { u, v, .. } = plan {
         if !BILINEAR {
             let x_plan = SeparableNearestPlan::<N>::build::<CLEAN>(u, src);
-            return render_single_from_rows::<N, CLEAN>(style, |py, row_f32| {
+            return finish_single_rows::<N, CLEAN>(sink, |py, row_f32| {
                 x_plan.sample_row::<CLEAN>(src, v[py], row_f32);
             });
         } else {
             let x_plan = SeparableBilinearPlan::<N>::build(u, src);
-            return render_single_from_rows::<N, CLEAN>(style, |py, row_f32| {
+            return finish_single_rows::<N, CLEAN>(sink, |py, row_f32| {
                 x_plan.sample_row::<CLEAN>(src, u, v[py], row_f32);
             });
         }
     }
 
-    render_single_generic::<N, BILINEAR, CLEAN>(plan, src, style)
+    finish_single_rows::<N, CLEAN>(sink, |py, row_f32| {
+        for_each_pixel_in_row(plan, py, |px, u, v| {
+            row_f32[px] = sample_val::<BILINEAR, CLEAN>(src, u, v);
+        });
+    })
+}
+
+/// Sample a single band directly into an `N * N` contiguous `f32` slice (`dst`), bypassing
+/// `OutputFormat::RawF32` byte serialization and intermediate buffer allocations.
+pub fn sample_single_band_into<const N: usize>(
+    plan: &CoordPlan<N>,
+    src: &BandSource<'_>,
+    resample: ResampleMode,
+    dst: &mut [f32],
+) {
+    let len = N * N;
+    assert!(
+        dst.len() >= len,
+        "sample_single_band_into destination too small ({} < {})",
+        dst.len(),
+        len
+    );
+    let dst = &mut dst[..len];
+    if src.all_nodata() {
+        dst.fill(f32::NAN);
+        return;
+    }
+    if src.is_complex() {
+        let style = SingleBandStyle {
+            rescale_min: 0.0,
+            rescale_max: 1.0,
+            colormap: crate::colormap::ColormapName::Grayscale,
+            resample,
+            format: OutputFormat::RawF32,
+        };
+        let raw = super::complex::render_complex_tile(
+            plan,
+            src,
+            &style,
+            cogzilla_raster::ComplexMode::Amplitude,
+        );
+        for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+            *out = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        return;
+    }
+    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
+    let clean = plan.all_in_bounds() && src.is_clean_inbounds(c0, c1, r0, r1);
+
+    match (resample, clean) {
+        (ResampleMode::Nearest, true) => {
+            let _ = render_single_specialized_sink::<N, false, true>(
+                plan,
+                src,
+                SingleBandSink::Slice(dst),
+            );
+        }
+        (ResampleMode::Nearest, false) => {
+            let _ = render_single_specialized_sink::<N, false, false>(
+                plan,
+                src,
+                SingleBandSink::Slice(dst),
+            );
+        }
+        (mode, _) if plan_separable_conv_scale(plan, mode).is_some() => {
+            let (sx, sy) = coord_plan_scale(plan);
+            if let CoordPlan::Separable1D { u, v, .. } = plan {
+                let cols = AxisTapTable::build(mode, &u[..], sx, src.ifd_w());
+                let rows = AxisTapTable::build(mode, &v[..], sy, src.ifd_h());
+                widened_plane_separable_into_with_tables(
+                    &u[..],
+                    &v[..],
+                    src,
+                    SeparableTables {
+                        mode,
+                        scale_x: sx,
+                        scale_y: sy,
+                        cols: &cols,
+                        rows: &rows,
+                    },
+                    dst,
+                );
+            } else {
+                let plane = widened_plane(plan, src, mode, sx, sy);
+                dst.copy_from_slice(&plane[..len]);
+            }
+        }
+        (ResampleMode::Bilinear, true) => {
+            let _ = render_single_specialized_sink::<N, true, true>(
+                plan,
+                src,
+                SingleBandSink::Slice(dst),
+            );
+        }
+        (ResampleMode::Bilinear, false) => {
+            let _ = render_single_specialized_sink::<N, true, false>(
+                plan,
+                src,
+                SingleBandSink::Slice(dst),
+            );
+        }
+        (ResampleMode::Cubic, _) => {
+            let _ = finish_single_rows::<N, false>(SingleBandSink::Slice(dst), |py, row_f32| {
+                for_each_pixel_in_row(plan, py, |px, u, v| {
+                    row_f32[px] = sample_cubic(src, u, v);
+                });
+            });
+        }
+        (other, _) => {
+            let (sx, sy) = coord_plan_scale(plan);
+            let _ = finish_single_rows::<N, false>(SingleBandSink::Slice(dst), |py, row_f32| {
+                for_each_pixel_in_row(plan, py, |px, u, v| {
+                    row_f32[px] = sample_general_unwidened(src, u, v, sx, sy, other);
+                });
+            });
+        }
+    }
+}
+
+/// Sample `srcs.len()` bands directly into a contiguous CHW `f32` slice (`srcs.len() * N * N`),
+/// fusing 3-band aligned RGB bilinear resampling into a single pass over shared interleaved
+/// `RgbU8Channel` blocks and hoisted `SeparableBilinearPlan`.
+pub fn sample_bands_into<const N: usize>(
+    plan: &CoordPlan<N>,
+    srcs: &[BandSource<'_>],
+    resample: ResampleMode,
+    dst: &mut [f32],
+) {
+    let npix = N * N;
+    let needed = srcs.len() * npix;
+    assert!(
+        dst.len() >= needed,
+        "sample_bands_into destination too small ({} < {})",
+        dst.len(),
+        needed
+    );
+    if srcs.len() == 3
+        && resample == ResampleMode::Bilinear
+        && plan_separable_conv_scale(plan, resample).is_none()
+        && let CoordPlan::Separable1D { u, v, .. } = plan
+        && !srcs[0].is_complex()
+        && !srcs[1].is_complex()
+        && !srcs[2].is_complex()
+        && srcs[0].same_grid_as(&srcs[1])
+        && srcs[0].same_grid_as(&srcs[2])
+        && srcs[0].ifd_w() == srcs[1].ifd_w()
+        && srcs[0].ifd_w() == srcs[2].ifd_w()
+        && srcs[0].ifd_h() == srcs[1].ifd_h()
+        && srcs[0].ifd_h() == srcs[2].ifd_h()
+        && srcs.iter().all(|s| s.nodata_override().is_none() && s.scale_offset().is_none())
+    {
+        let (c0, c1, r0, r1) = plan.src_pixel_bounds();
+        let clean = plan.all_in_bounds()
+            && srcs[0].is_clean_inbounds(c0, c1, r0, r1)
+            && srcs[1].is_clean_inbounds(c0, c1, r0, r1)
+            && srcs[2].is_clean_inbounds(c0, c1, r0, r1);
+        if srcs[0].all_nodata() && srcs[1].all_nodata() && srcs[2].all_nodata() {
+            dst[..needed].fill(f32::NAN);
+            return;
+        }
+        if clean {
+            sample_rgb_bands_bilinear_separable::<N, true>(u, v, srcs, &mut dst[..needed]);
+        } else {
+            sample_rgb_bands_bilinear_separable::<N, false>(u, v, srcs, &mut dst[..needed]);
+        }
+        return;
+    }
+    for (b, src) in srcs.iter().enumerate() {
+        sample_single_band_into::<N>(plan, src, resample, &mut dst[b * npix..(b + 1) * npix]);
+    }
+}
+
+fn sample_rgb_bands_bilinear_separable<const N: usize, const CLEAN: bool>(
+    u: &[f32; N],
+    v: &[f32; N],
+    srcs: &[BandSource<'_>],
+    dst: &mut [f32],
+) {
+    let npix = N * N;
+    let bplan = SeparableBilinearPlan::<N>::build(u, &srcs[0]);
+    let (dst_r, rest) = dst.split_at_mut(npix);
+    let (dst_g, dst_b) = rest.split_at_mut(npix);
+    let tile_h = srcs[0].tile_h();
+    let shift_y = tile_h.is_power_of_two().then(|| tile_h.trailing_zeros());
+    let mask_y = tile_h.wrapping_sub(1);
+    let tw = srcs[0].tile_w() as usize;
+    let gw = srcs[0].grid_w();
+
+    for py in 0..N {
+        let vy = v[py];
+        let rr_row = &mut dst_r[py * N..(py + 1) * N];
+        let rg_row = &mut dst_g[py * N..(py + 1) * N];
+        let rb_row = &mut dst_b[py * N..(py + 1) * N];
+        if !CLEAN && !BandSource::axis_contains_sample(vy, srcs[0].ifd_h()) {
+            rr_row.fill(f32::NAN);
+            rg_row.fill(f32::NAN);
+            rb_row.fill(f32::NAN);
+            continue;
+        }
+        let (y0, fy) = fast_floor_i32(vy);
+        let interior_y = if y0 >= 0 && y0 + 1 < srcs[0].ifd_h() {
+            let (ty, ly) = div_mod(y0 as u32, tile_h, shift_y, mask_y);
+            let gy = ty.wrapping_sub(srcs[0].ty0());
+            (ly + 1 < tile_h && gy < gw).then_some((gy, ly))
+        } else {
+            None
+        };
+        let Some((gy, ly)) = interior_y else {
+            for px in 0..N {
+                let ux = u[px];
+                rr_row[px] = sample_bilinear_outlined::<CLEAN>(&srcs[0], ux, vy);
+                rg_row[px] = sample_bilinear_outlined::<CLEAN>(&srcs[1], ux, vy);
+                rb_row[px] = sample_bilinear_outlined::<CLEAN>(&srcs[2], ux, vy);
+            }
+            continue;
+        };
+        let row0_off = (ly as usize) * tw;
+        let row1_off = row0_off + tw;
+        let base_idx = (gy * gw) as usize;
+        let b0_row = &srcs[0].blocks()[base_idx..];
+        let b1_row = &srcs[1].blocks()[base_idx..];
+        let b2_row = &srcs[2].blocks()[base_idx..];
+
+        for run in &bplan.runs {
+            let (s, e) = (run.start, run.end);
+            if run.gx == u32::MAX {
+                for px in s..e {
+                    let ux = u[px];
+                    rr_row[px] = sample_bilinear_outlined::<CLEAN>(&srcs[0], ux, vy);
+                    rg_row[px] = sample_bilinear_outlined::<CLEAN>(&srcs[1], ux, vy);
+                    rb_row[px] = sample_bilinear_outlined::<CLEAN>(&srcs[2], ux, vy);
+                }
+                continue;
+            }
+            let gx = run.gx as usize;
+            match (b0_row[gx], b1_row[gx], b2_row[gx]) {
+                (None, None, None) => {
+                    rr_row[s..e].fill(f32::NAN);
+                    rg_row[s..e].fill(f32::NAN);
+                    rb_row[s..e].fill(f32::NAN);
+                }
+                (Some(k0), Some(k1), Some(k2))
+                    if ly + 1 < k0.height
+                        && run.max_lx + 1 < k0.width
+                        && (k1.width, k1.height) == (k0.width, k0.height)
+                        && (k2.width, k2.height) == (k0.width, k0.height) =>
+                {
+                    if let (
+                        BandData::RgbU8Channel {
+                            rgb: rgb0,
+                            channel: 0,
+                            nodata: None,
+                        },
+                        BandData::RgbU8Channel {
+                            rgb: rgb1,
+                            channel: 1,
+                            nodata: None,
+                        },
+                        BandData::RgbU8Channel {
+                            rgb: rgb2,
+                            channel: 2,
+                            nodata: None,
+                        },
+                    ) = (&k0.data, &k1.data, &k2.data)
+                        && std::ptr::eq(rgb0.as_ptr(), rgb1.as_ptr())
+                        && std::ptr::eq(rgb0.as_ptr(), rgb2.as_ptr())
+                    {
+                        let span = (run.max_lx as usize) + 2;
+                        let row0 = &rgb0[row0_off * 3..(row0_off + span) * 3];
+                        let row1 = &rgb0[row1_off * 3..(row1_off + span) * 3];
+                        let lx = &bplan.lx[s..e];
+                        let fx = &bplan.fx[s..e];
+                        let rr = &mut rr_row[s..e];
+                        let rg = &mut rg_row[s..e];
+                        let rb = &mut rb_row[s..e];
+                        for i in 0..rr.len() {
+                            let x3 = (lx[i] as usize) * 3;
+                            let f = fx[i];
+                            // SAFETY: `row0`/`row1` hold `(max_lx + 2) * 3` bytes and `lx[i] <= max_lx`.
+                            unsafe {
+                                let r00 = *row0.get_unchecked(x3) as f32;
+                                let g00 = *row0.get_unchecked(x3 + 1) as f32;
+                                let b00 = *row0.get_unchecked(x3 + 2) as f32;
+                                let r10 = *row0.get_unchecked(x3 + 3) as f32;
+                                let g10 = *row0.get_unchecked(x3 + 4) as f32;
+                                let b10 = *row0.get_unchecked(x3 + 5) as f32;
+                                let r01 = *row1.get_unchecked(x3) as f32;
+                                let g01 = *row1.get_unchecked(x3 + 1) as f32;
+                                let b01 = *row1.get_unchecked(x3 + 2) as f32;
+                                let r11 = *row1.get_unchecked(x3 + 3) as f32;
+                                let g11 = *row1.get_unchecked(x3 + 4) as f32;
+                                let b11 = *row1.get_unchecked(x3 + 5) as f32;
+                                rr[i] = super::blend_clean_quad(r00, r10, r01, r11, f, fy);
+                                rg[i] = super::blend_clean_quad(g00, g10, g01, g11, f, fy);
+                                rb[i] = super::blend_clean_quad(b00, b10, b01, b11, f, fy);
+                            }
+                        }
+                    } else {
+                        let params = BilinearRunParams {
+                            lx: &bplan.lx[s..e],
+                            fx: &bplan.fx[s..e],
+                            fy,
+                            nd_ov: None,
+                            sc_off: None,
+                        };
+                        sample_bilinear_block_run::<CLEAN>(
+                            &k0.data,
+                            row0_off,
+                            row1_off,
+                            run.max_lx as usize,
+                            params,
+                            &mut rr_row[s..e],
+                        );
+                        sample_bilinear_block_run::<CLEAN>(
+                            &k1.data,
+                            row0_off,
+                            row1_off,
+                            run.max_lx as usize,
+                            params,
+                            &mut rg_row[s..e],
+                        );
+                        sample_bilinear_block_run::<CLEAN>(
+                            &k2.data,
+                            row0_off,
+                            row1_off,
+                            run.max_lx as usize,
+                            params,
+                            &mut rb_row[s..e],
+                        );
+                    }
+                }
+                _ => {
+                    for px in s..e {
+                        let ux = u[px];
+                        rr_row[px] = sample_bilinear_outlined::<CLEAN>(&srcs[0], ux, vy);
+                        rg_row[px] = sample_bilinear_outlined::<CLEAN>(&srcs[1], ux, vy);
+                        rb_row[px] = sample_bilinear_outlined::<CLEAN>(&srcs[2], ux, vy);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn render_single_band<const N: usize>(

@@ -1,12 +1,39 @@
 use super::*;
 
+pub(super) struct CompositedPlanes {
+    pub(super) bands: usize,
+    pub(super) values: Vec<f32>,
+    pub(super) mask: RasterMask,
+    pub(super) band_meta: Vec<BandMeta>,
+}
+
+pub(super) fn encode_mosaic_composited_planes(
+    geobox: &GeoBox,
+    composited: &CompositedPlanes,
+    plan: &RenderPlan,
+    product: crate::output::product::ValidatedProduct,
+) -> Result<EncodedOutput, TilerError> {
+    let n = (geobox.width as usize) * (geobox.height as usize);
+    let c = composited.bands.max(1);
+    let plane_slices: Vec<&[f32]> = (0..c)
+        .map(|b| &composited.values[b * n..(b + 1) * n])
+        .collect();
+    encode_mosaic_planes_inner(
+        geobox,
+        &plane_slices,
+        &composited.mask,
+        &composited.band_meta,
+        plan,
+        product,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn encode_mosaic_composited_buffer(
     buf: &RasterBuffer,
     plan: &RenderPlan,
     product: crate::output::product::ValidatedProduct,
 ) -> Result<EncodedOutput, TilerError> {
-    let w = buf.width();
-    let h = buf.height();
     let n = buf.pixels();
     let c = buf.bands().max(1);
     let owned_planes: Vec<Vec<f32>>;
@@ -30,13 +57,33 @@ pub(super) fn encode_mosaic_composited_buffer(
         owned_planes = ps;
         owned_planes.iter().map(Vec::as_slice).collect()
     };
-    let planes = &plane_slices;
+    encode_mosaic_planes_inner(
+        &buf.geobox,
+        &plane_slices,
+        &buf.mask,
+        &buf.band_meta,
+        plan,
+        product,
+    )
+}
+
+fn encode_mosaic_planes_inner(
+    geobox: &GeoBox,
+    planes: &[&[f32]],
+    mask: &RasterMask,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] band_meta: &[BandMeta],
+    plan: &RenderPlan,
+    product: crate::output::product::ValidatedProduct,
+) -> Result<EncodedOutput, TilerError> {
+    let w = geobox.width as usize;
+    let h = geobox.height as usize;
+    let n = w * h;
     let owned_alpha: Vec<u8>;
-    let alpha_slice: Option<&[u8]> = match &buf.mask {
+    let alpha_slice: Option<&[u8]> = match mask {
         RasterMask::AllValid => None,
         RasterMask::AlphaU8(a) if a.len() == n => Some(a.as_slice()),
         _ => {
-            owned_alpha = buf.mask.to_alpha_vec(n);
+            owned_alpha = mask.to_alpha_vec(n);
             Some(owned_alpha.as_slice())
         }
     };
@@ -86,7 +133,14 @@ pub(super) fn encode_mosaic_composited_buffer(
             }
             Some(vec![r, g, b])
         }
-        RenderStyle::LuptonRgb { params, .. } if planes.len() >= 3 => {
+        RenderStyle::LuptonRgb { params, .. }
+            if planes.len() >= 3
+                && matches!(
+                    product,
+                    crate::output::product::ValidatedProduct::GeoTiff(_)
+                        | crate::output::product::ValidatedProduct::Numeric(_)
+                ) =>
+        {
             let mut r = vec![f32::NAN; n];
             let mut g = vec![f32::NAN; n];
             let mut b = vec![f32::NAN; n];
@@ -133,7 +187,7 @@ pub(super) fn encode_mosaic_composited_buffer(
     };
     let raw_planes: Vec<&[f32]> = match derived_raw_planes.as_ref() {
         Some(v) => v.iter().map(Vec::as_slice).collect(),
-        None => planes.clone(),
+        None => planes.to_vec(),
     };
 
     use crate::output::product::ValidatedProduct;
@@ -146,9 +200,8 @@ pub(super) fn encode_mosaic_composited_buffer(
         }
         #[cfg(not(target_arch = "wasm32"))]
         ValidatedProduct::GeoTiff(gt_opts) => {
-            let epsg = geobox_geotiff_epsg(&buf.geobox)?;
-            let nodata_str = buf
-                .band_meta
+            let epsg = geobox_geotiff_epsg(geobox)?;
+            let nodata_str = band_meta
                 .first()
                 .and_then(|m| m.nodata)
                 .map(|nd| if nd.is_nan() { "nan".to_string() } else { nd.to_string() });
@@ -166,7 +219,7 @@ pub(super) fn encode_mosaic_composited_buffer(
             let extra: Vec<u16> = (1..total_bands)
                 .map(|b| if plan.return_mask && b + 1 == total_bands { 2 } else { 0 })
                 .collect();
-            let a = buf.geobox.affine;
+            let a = geobox.affine;
             let affine = [a.a, a.b, a.c, a.d, a.e, a.f];
             let spec = cogzilla_tiff::geotiff::GeoTiffSpec {
                 width: w as u32,
@@ -178,7 +231,7 @@ pub(super) fn encode_mosaic_composited_buffer(
                 photometric: cogzilla_tiff::geotiff::GeoTiffPhotometric::MinIsBlack,
                 extra_samples: &extra,
                 nodata: nodata_str.as_deref(),
-                bbox: buf.geobox.bounds(),
+                bbox: geobox.bounds(),
                 epsg,
             };
             let bytes = cogzilla_tiff::geotiff::try_write_geotiff_affine_with_options(
@@ -313,17 +366,27 @@ pub(super) fn encode_mosaic_composited_buffer(
             let (p0, p1, p2) = (planes[0], planes[1], planes[2]);
             let (r0, g0, b0) = (rescale_min[0], rescale_min[1], rescale_min[2]);
             let (ir, ig, ib) = (inv[0], inv[1], inv[2]);
-            for i in 0..n {
-                let a = alpha_at(i);
-                if a == 0 {
-                    continue;
+            if let Some(alpha) = alpha_slice {
+                for i in 0..n {
+                    let a = alpha[i];
+                    if a == 0 {
+                        continue;
+                    }
+                    let (vr, vg, vb) = (p0[i], p1[i], p2[i]);
+                    let dst = &mut rgba[i * 4..i * 4 + 4];
+                    dst[0] = if vr.is_finite() { ((vr - r0) * ir).clamp(0.0, 255.0) as u8 } else { 0 };
+                    dst[1] = if vg.is_finite() { ((vg - g0) * ig).clamp(0.0, 255.0) as u8 } else { 0 };
+                    dst[2] = if vb.is_finite() { ((vb - b0) * ib).clamp(0.0, 255.0) as u8 } else { 0 };
+                    dst[3] = a;
                 }
-                let (vr, vg, vb) = (p0[i], p1[i], p2[i]);
-                let dst = &mut rgba[i * 4..i * 4 + 4];
-                dst[0] = if vr.is_finite() { ((vr - r0) * ir).clamp(0.0, 255.0) as u8 } else { 0 };
-                dst[1] = if vg.is_finite() { ((vg - g0) * ig).clamp(0.0, 255.0) as u8 } else { 0 };
-                dst[2] = if vb.is_finite() { ((vb - b0) * ib).clamp(0.0, 255.0) as u8 } else { 0 };
-                dst[3] = a;
+            } else {
+                for (i, dst) in rgba.chunks_exact_mut(4).take(n).enumerate() {
+                    let (vr, vg, vb) = (p0[i], p1[i], p2[i]);
+                    dst[0] = if vr.is_finite() { ((vr - r0) * ir).clamp(0.0, 255.0) as u8 } else { 0 };
+                    dst[1] = if vg.is_finite() { ((vg - g0) * ig).clamp(0.0, 255.0) as u8 } else { 0 };
+                    dst[2] = if vb.is_finite() { ((vb - b0) * ib).clamp(0.0, 255.0) as u8 } else { 0 };
+                    dst[3] = 255;
+                }
             }
         }
         RenderStyle::SarRgb {

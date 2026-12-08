@@ -1,4 +1,8 @@
-#[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
+#[cfg(any(
+    all(feature = "c-codecs", not(target_arch = "wasm32")),
+    target_arch = "wasm32",
+    test
+))]
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
@@ -9,8 +13,30 @@ use libdeflater::{CompressionLvl, Compressor};
 const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const PNG_IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
 
-#[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
+#[cfg(any(
+    all(feature = "c-codecs", not(target_arch = "wasm32")),
+    target_arch = "wasm32",
+    test
+))]
 const MAX_RETAINED_PNG_SCRATCH_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(any(target_arch = "wasm32", test))]
+const MAX_POOLED_PNG_BUFS: usize = 1;
+
+/// Minimum encoded PNG byte size eligible for `WASM_PNG_OUT_POOL` (`16 KiB`), so tiny 1×1 /
+/// thumbnail PNGs allocate exact buffers without pinning a tile-sized pooled buffer.
+#[cfg(any(target_arch = "wasm32", test))]
+const MIN_POOLED_PNG_CAP_BYTES: usize = 16 * 1024;
+
+/// Canonical pooled capacity tier (`68 KiB`) for 256×256 8-bit grayscale (`65,833 B`) and indexed
+/// palette (`~66,645..66,800 B`) stored-block PNG tiles.
+#[cfg(any(target_arch = "wasm32", test))]
+const INDEXED_TILE_PNG_CAP_BYTES: usize = 68 * 1024;
+
+/// Canonical pooled capacity tier (`264 KiB`) for 256×256 GrayAlpha8 / RGB8 (`196,947 B`) / RGBA8
+/// (`262,488 B`) stored-block PNG tiles, avoiding stepwise `197 KiB -> 262 KiB` reallocations.
+#[cfg(any(target_arch = "wasm32", test))]
+const RGBA_TILE_PNG_CAP_BYTES: usize = 264 * 1024;
 
 #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
 struct PngTlsState {
@@ -26,6 +52,69 @@ thread_local! {
     });
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+thread_local! {
+    static WASM_PNG_OUT_POOL: RefCell<Vec<Vec<u8>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+struct PooledPngBuf(Vec<u8>);
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl AsRef<[u8]> for PooledPngBuf {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl Drop for PooledPngBuf {
+    #[inline]
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.0);
+        if buf.capacity() == 0 || buf.capacity() > MAX_RETAINED_PNG_SCRATCH_BYTES {
+            return;
+        }
+        buf.clear();
+        let _ = WASM_PNG_OUT_POOL.try_with(|cell| {
+            if let Ok(mut pool) = cell.try_borrow_mut()
+                && pool.len() < MAX_POOLED_PNG_BUFS
+            {
+                pool.push(buf);
+            }
+        });
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+fn pop_pooled_png_buf(min_cap: usize) -> Vec<u8> {
+    WASM_PNG_OUT_POOL
+        .try_with(|cell| {
+            let Ok(mut pool) = cell.try_borrow_mut() else {
+                return Vec::new();
+            };
+            if let Some(idx) = pool.iter().rposition(|b| b.capacity() >= min_cap) {
+                return pool.swap_remove(idx);
+            }
+            if let Some((idx, _)) = pool.iter().enumerate().max_by_key(|(_, b)| b.capacity()) {
+                return pool.swap_remove(idx);
+            }
+            Vec::new()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+fn stored_png_exact_len(header_len: usize, filtered_len: usize) -> usize {
+    let blocks = filtered_len.div_ceil(65_535).max(1);
+    let zlib_len = 2 + blocks * 5 + filtered_len + 4;
+    header_len + 8 + zlib_len + 4 + PNG_IEND.len()
+}
+
 #[inline(always)]
 fn write_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -37,9 +126,139 @@ fn write_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&hasher.finalize().to_be_bytes());
 }
 
+/// Frame `filtered` PNG scanlines directly into caller-owned `out` (clearing any previous bytes
+/// while reusing `out`'s existing heap capacity).
+#[inline]
+fn encode_png_direct_into(
+    header_len: usize,
+    filtered: &[u8],
+    out: &mut Vec<u8>,
+    write_headers: impl FnOnce(&mut Vec<u8>),
+) {
+    out.clear();
+    #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
+    {
+        let compress_with = |compressor: &mut Compressor, dst: &mut Vec<u8>| {
+            let bound = compressor.zlib_compress_bound(filtered.len());
+            let needed = header_len + 8 + bound + 4 + PNG_IEND.len();
+            if dst.capacity() < needed {
+                dst.reserve(needed - dst.len());
+            }
+            dst.extend_from_slice(&PNG_SIG);
+            write_headers(dst);
+
+            let idat_hdr = dst.len();
+            dst.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
+            let data_start = dst.len();
+            dst.resize(data_start + bound, 0);
+
+            #[allow(clippy::expect_used)] // invariant: dst slice length equals compressor.zlib_compress_bound(filtered.len())
+            let written = compressor
+                .zlib_compress(filtered, &mut dst[data_start..data_start + bound])
+                .expect("invariant: libdeflate zlib_compress_bound guarantees sufficient space");
+            dst.truncate(data_start + written);
+
+            dst[idat_hdr..idat_hdr + 4].copy_from_slice(&(written as u32).to_be_bytes());
+            let crc = crc32fast::hash(&dst[idat_hdr + 4..data_start + written]);
+            dst.extend_from_slice(&crc.to_be_bytes());
+            dst.extend_from_slice(&PNG_IEND);
+        };
+        PNG_TLS.with(|cell| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                compress_with(&mut state.compressor, out);
+            } else {
+                let mut fallback = Compressor::new(CompressionLvl::new(1).unwrap_or_default());
+                compress_with(&mut fallback, out);
+            }
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Browser/WASM tiles stay local in memory and never cross a network, so emit an RFC 1950 /
+        // RFC 1951 stored-block zlib stream directly into `out` without allocating a 32 KiB+
+        // `flate2`/`zlib-rs` compressor state per tile.
+        let needed = stored_png_exact_len(header_len, filtered.len());
+        if out.capacity() < needed {
+            out.reserve_exact(needed - out.len());
+        }
+        out.extend_from_slice(&PNG_SIG);
+        write_headers(out);
+
+        let idat_hdr = out.len();
+        out.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
+        let data_start = out.len();
+        write_zlib_stored(out, filtered);
+        let written = out.len() - data_start;
+
+        out[idat_hdr..idat_hdr + 4].copy_from_slice(&(written as u32).to_be_bytes());
+        let crc = crc32fast::hash(&out[idat_hdr + 4..data_start + written]);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&PNG_IEND);
+    }
+    #[cfg(not(any(all(feature = "c-codecs", not(target_arch = "wasm32")), target_arch = "wasm32")))]
+    {
+        use std::io::Write;
+        let needed = header_len + 8 + filtered.len() + 64 + 4 + PNG_IEND.len();
+        if out.capacity() < needed {
+            out.reserve(needed - out.len());
+        }
+        out.extend_from_slice(&PNG_SIG);
+        write_headers(out);
+
+        let idat_hdr = out.len();
+        out.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
+        let data_start = out.len();
+        {
+            let mut enc = flate2::write::ZlibEncoder::new(&mut *out, flate2::Compression::fast());
+            #[allow(clippy::expect_used)] // invariant: io::Write for Vec<u8> is infallible
+            enc.write_all(filtered)
+                .expect("invariant: flate2 write to Vec<u8> is infallible");
+            #[allow(clippy::expect_used)] // invariant: io::Write for Vec<u8> is infallible
+            enc.finish()
+                .expect("invariant: flate2 finish to Vec<u8> is infallible");
+        }
+        let written = out.len() - data_start;
+
+        out[idat_hdr..idat_hdr + 4].copy_from_slice(&(written as u32).to_be_bytes());
+        let crc = crc32fast::hash(&out[idat_hdr + 4..data_start + written]);
+        out.extend_from_slice(&crc.to_be_bytes());
+        out.extend_from_slice(&PNG_IEND);
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+#[inline]
+fn encode_png_pooled(
+    header_len: usize,
+    filtered: &[u8],
+    write_headers: impl FnOnce(&mut Vec<u8>),
+) -> Bytes {
+    let min_cap = stored_png_exact_len(header_len, filtered.len());
+    if !(MIN_POOLED_PNG_CAP_BYTES..=MAX_RETAINED_PNG_SCRATCH_BYTES).contains(&min_cap) {
+        let mut out = Vec::with_capacity(min_cap);
+        encode_png_direct_into(header_len, filtered, &mut out, write_headers);
+        return Bytes::from(out);
+    }
+    let target_cap = if min_cap <= INDEXED_TILE_PNG_CAP_BYTES {
+        INDEXED_TILE_PNG_CAP_BYTES
+    } else if min_cap <= RGBA_TILE_PNG_CAP_BYTES {
+        RGBA_TILE_PNG_CAP_BYTES
+    } else {
+        min_cap
+    };
+    let mut out = pop_pooled_png_buf(target_cap);
+    if out.capacity() < target_cap {
+        out.reserve_exact(target_cap - out.len());
+    }
+    encode_png_direct_into(header_len, filtered, &mut out, write_headers);
+    Bytes::from_owner(PooledPngBuf(out))
+}
+
 /// Compress `filtered` into a reusable bounded TLS scratch buffer and return an exact-sized
-/// `Bytes` (`capacity == len`) so downstream byte-budgeted caches (e.g. `TileCache`) never
-/// silently pin 12×–52× unused `zlib_compress_bound` capacity in heap RAM.
+/// `Bytes` (`capacity == len`) on native servers (so downstream byte-budgeted caches like
+/// `TileCache` never pin 12×–52× unused `zlib_compress_bound` capacity), or lease a pooled
+/// reusable output `Vec<u8>` via [`Bytes::from_owner`] on `wasm32` where tiles are copied out
+/// to a JS `Uint8Array` and dropped immediately.
 #[inline]
 fn encode_png_direct(
     header_len: usize,
@@ -86,52 +305,12 @@ fn encode_png_direct(
     }
     #[cfg(target_arch = "wasm32")]
     {
-        // Browser/WASM tiles stay local in memory and never cross a network, so emit an RFC 1950 /
-        // RFC 1951 stored-block zlib stream directly into `out` without allocating a 32 KiB+
-        // `flate2`/`zlib-rs` compressor state per tile.
-        let blocks = filtered.len().div_ceil(65_535).max(1);
-        let zlib_len = 2 + blocks * 5 + filtered.len() + 4;
-        let mut out = Vec::with_capacity(header_len + 8 + zlib_len + 4 + PNG_IEND.len());
-        out.extend_from_slice(&PNG_SIG);
-        write_headers(&mut out);
-
-        let idat_hdr = out.len();
-        out.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
-        let data_start = out.len();
-        write_zlib_stored(&mut out, filtered);
-        let written = out.len() - data_start;
-
-        out[idat_hdr..idat_hdr + 4].copy_from_slice(&(written as u32).to_be_bytes());
-        let crc = crc32fast::hash(&out[idat_hdr + 4..data_start + written]);
-        out.extend_from_slice(&crc.to_be_bytes());
-        out.extend_from_slice(&PNG_IEND);
-        Bytes::from(out)
+        encode_png_pooled(header_len, filtered, write_headers)
     }
     #[cfg(not(any(all(feature = "c-codecs", not(target_arch = "wasm32")), target_arch = "wasm32")))]
     {
-        use std::io::Write;
-        let mut out = Vec::with_capacity(header_len + 8 + filtered.len() + 64 + 4 + PNG_IEND.len());
-        out.extend_from_slice(&PNG_SIG);
-        write_headers(&mut out);
-
-        let idat_hdr = out.len();
-        out.extend_from_slice(&[0, 0, 0, 0, b'I', b'D', b'A', b'T']);
-        let data_start = out.len();
-        {
-            let mut enc = flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::fast());
-            #[allow(clippy::expect_used)] // invariant: io::Write for Vec<u8> is infallible
-            enc.write_all(filtered)
-                .expect("invariant: flate2 write to Vec<u8> is infallible");
-            #[allow(clippy::expect_used)] // invariant: io::Write for Vec<u8> is infallible
-            enc.finish()
-                .expect("invariant: flate2 finish to Vec<u8> is infallible");
-        }
-        let written = out.len() - data_start;
-
-        out[idat_hdr..idat_hdr + 4].copy_from_slice(&(written as u32).to_be_bytes());
-        let crc = crc32fast::hash(&out[idat_hdr + 4..data_start + written]);
-        out.extend_from_slice(&crc.to_be_bytes());
-        out.extend_from_slice(&PNG_IEND);
+        let mut out = Vec::new();
+        encode_png_direct_into(header_len, filtered, &mut out, write_headers);
         Bytes::copy_from_slice(&out)
     }
 }
@@ -309,6 +488,66 @@ pub fn filter_sub_ga_row(src_ga: &[u8], dst_filtered: &mut [u8]) {
     filter_sub_row::<2, 14>(src_ga, dst_filtered);
 }
 
+#[inline(always)]
+fn build_ihdr(width: u32, height: u32, bit_depth: u8, color_type: u8) -> [u8; 13] {
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = bit_depth;
+    ihdr[9] = color_type;
+    ihdr
+}
+
+/// Compress already-filtered PNG scanlines in a single whole-buffer `libdeflate` (native) or
+/// stored-block (WASM) call directly into caller-owned `out`, reusing `out`'s heap capacity.
+/// `color_type`: `0` = Gray8 (`L`), `2` = RGB8, `4` = GrayAlpha8 (`LA`), `6` = RGBA8.
+pub fn encode_filtered_png_into(
+    width: u32,
+    height: u32,
+    color_type: u8,
+    filtered: &[u8],
+    out: &mut Vec<u8>,
+) {
+    encode_filtered_png_depth_into(width, height, color_type, 8, filtered, out);
+}
+
+/// [`encode_filtered_png_into`] for samples of `bit_depth` bits (`8` or big-endian `16`).
+pub fn encode_filtered_png_depth_into(
+    width: u32,
+    height: u32,
+    color_type: u8,
+    bit_depth: u8,
+    filtered: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let ihdr = build_ihdr(width, height, bit_depth, color_type);
+    encode_png_direct_into(PNG_SIG.len() + 25, filtered, out, |dst| {
+        write_chunk(dst, *b"IHDR", &ihdr);
+    });
+}
+
+/// Compress already-filtered 8-bit indexed (`color_type = 3`) PNG scanlines with a `PLTE`
+/// palette chunk and optional `tRNS` transparency chunk directly into caller-owned `out`,
+/// reusing `out`'s existing heap capacity.
+pub fn encode_indexed_png_into(
+    width: u32,
+    height: u32,
+    plte: &[u8],
+    trns: Option<&[u8]>,
+    filtered: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let ihdr = build_ihdr(width, height, 8, 3);
+    let extra = 12 + plte.len() + trns.map(|t| 12 + t.len()).unwrap_or(0);
+    encode_png_direct_into(PNG_SIG.len() + 25 + extra, filtered, out, |dst| {
+        write_chunk(dst, *b"IHDR", &ihdr);
+        write_chunk(dst, *b"PLTE", plte);
+        if let Some(t) = trns {
+            write_chunk(dst, *b"tRNS", t);
+        }
+    });
+}
+
 /// Compress already-filtered PNG scanlines in a single whole-buffer `libdeflate` call
 /// and frame into a complete valid PNG `Bytes` buffer.
 /// `color_type`: `0` = Gray8 (`L`), `2` = RGB8, `4` = GrayAlpha8 (`LA`), `6` = RGBA8.
@@ -319,14 +558,7 @@ pub fn encode_filtered_png(width: u32, height: u32, color_type: u8, filtered: &[
 /// [`encode_filtered_png`] for samples of `bit_depth` bits: 8, or 16 with each sample
 /// big-endian as PNG has them. The scanlines are filtered already, a filter byte before each.
 pub fn encode_filtered_png_depth(width: u32, height: u32, color_type: u8, bit_depth: u8, filtered: &[u8]) -> Bytes {
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = bit_depth;
-    ihdr[9] = color_type;
-    ihdr[10] = 0;
-    ihdr[11] = 0;
-    ihdr[12] = 0;
+    let ihdr = build_ihdr(width, height, bit_depth, color_type);
     encode_png_direct(PNG_SIG.len() + 25, filtered, |out| {
         write_chunk(out, *b"IHDR", &ihdr);
     })
@@ -342,14 +574,7 @@ pub fn encode_indexed_png(
     trns: Option<&[u8]>,
     filtered: &[u8],
 ) -> Bytes {
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // 8-bit palette index
-    ihdr[9] = 3; // color_type = 3 (Indexed-color)
-    ihdr[10] = 0;
-    ihdr[11] = 0;
-    ihdr[12] = 0;
+    let ihdr = build_ihdr(width, height, 8, 3);
     let extra = 12 + plte.len() + trns.map(|t| 12 + t.len()).unwrap_or(0);
     encode_png_direct(PNG_SIG.len() + 25 + extra, filtered, |out| {
         write_chunk(out, *b"IHDR", &ihdr);
@@ -362,34 +587,134 @@ pub fn encode_indexed_png(
 
 /// Pre-encoded static transparent RGBA8 PNG for instant `<200ns` empty/nodata tile responses.
 pub fn empty_transparent_png(size: u32) -> Bytes {
+    let build_exact = |dim: u32| -> Bytes {
+        let raw = vec![0u8; (dim as usize) * (1 + (dim as usize) * 4)];
+        let mut out = Vec::new();
+        encode_filtered_png_into(dim, dim, 6, &raw, &mut out);
+        out.shrink_to_fit();
+        Bytes::from(out)
+    };
     match size {
         256 => {
             static PNG_256: OnceLock<Bytes> = OnceLock::new();
-            PNG_256
-                .get_or_init(|| {
-                    let raw = vec![0u8; 256 * (1 + 256 * 4)];
-                    encode_filtered_png(256, 256, 6, &raw)
-                })
-                .clone()
+            PNG_256.get_or_init(|| build_exact(256)).clone()
         }
         512 => {
             static PNG_512: OnceLock<Bytes> = OnceLock::new();
-            PNG_512
-                .get_or_init(|| {
-                    let raw = vec![0u8; 512 * (1 + 512 * 4)];
-                    encode_filtered_png(512, 512, 6, &raw)
-                })
-                .clone()
+            PNG_512.get_or_init(|| build_exact(512)).clone()
         }
-        other => {
-            let raw = vec![0u8; (other as usize) * (1 + (other as usize) * 4)];
-            encode_filtered_png(other, other, 6, &raw)
-        }
+        other => build_exact(other),
     }
 }
 
 #[cfg(test)]
 mod depth_tests;
+
+#[cfg(test)]
+mod scratch_reuse_tests {
+    use super::*;
+
+    #[test]
+    fn encode_into_matches_owned_and_reuses_buffer_capacity() {
+        let mut out = Vec::with_capacity(512 * 1024);
+        let orig_ptr = out.as_ptr();
+        let orig_cap = out.capacity();
+
+        let rgba_filtered: Vec<u8> = (0usize..(256 * (1 + 256 * 4)))
+            .map(|i| if i % (1 + 256 * 4) == 0 { 1 } else { (i.wrapping_mul(37) & 0xFF) as u8 })
+            .collect();
+        encode_filtered_png_into(256, 256, 6, &rgba_filtered, &mut out);
+        assert_eq!(out.as_slice(), encode_filtered_png(256, 256, 6, &rgba_filtered).as_ref());
+        assert_eq!(out.as_ptr(), orig_ptr);
+        assert_eq!(out.capacity(), orig_cap);
+
+        let idx_filtered: Vec<u8> = (0usize..(256 * (1 + 256)))
+            .map(|i| if i % (1 + 256) == 0 { 1 } else { (i.wrapping_mul(19) & 0xFF) as u8 })
+            .collect();
+        let plte: Vec<u8> = (0..256).flat_map(|i| [i as u8, (255 - i) as u8, (i / 2) as u8]).collect();
+        encode_indexed_png_into(256, 256, &plte, Some(&[0u8]), &idx_filtered, &mut out);
+        assert_eq!(
+            out.as_slice(),
+            encode_indexed_png(256, 256, &plte, Some(&[0u8]), &idx_filtered).as_ref()
+        );
+        assert_eq!(out.as_ptr(), orig_ptr);
+        assert_eq!(out.capacity(), orig_cap);
+
+        let gray16_filtered: Vec<u8> = (0..(32 * (1 + 32 * 2)))
+            .map(|i| if i % (1 + 32 * 2) == 0 { 0 } else { (i & 0xFF) as u8 })
+            .collect();
+        encode_filtered_png_depth_into(32, 32, 0, 16, &gray16_filtered, &mut out);
+        assert_eq!(
+            out.as_slice(),
+            encode_filtered_png_depth(32, 32, 0, 16, &gray16_filtered).as_ref()
+        );
+        assert_eq!(out.as_ptr(), orig_ptr);
+    }
+
+    #[test]
+    fn pooled_png_bytes_recycles_and_trims_oversized_buffers() {
+        WASM_PNG_OUT_POOL.with(|cell| cell.borrow_mut().clear());
+
+        // Pseudo-random incompressible scanlines so native `libdeflate` output (> 262 KiB) also
+        // stays above the `capacity > len * 2` slack guard and exercises `Bytes::from_owner`.
+        let mut s = 0x9E37_79B9_u32;
+        let rgba_filtered: Vec<u8> = (0usize..(256 * (1 + 256 * 4)))
+            .map(|i| {
+                if i % (1 + 256 * 4) == 0 {
+                    1
+                } else {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    (s & 0xFF) as u8
+                }
+            })
+            .collect();
+        let ihdr = build_ihdr(256, 256, 8, 6);
+        let first = encode_png_pooled(PNG_SIG.len() + 25, &rgba_filtered, |dst| {
+            write_chunk(dst, *b"IHDR", &ihdr);
+        });
+        let first_ptr = first.as_ptr();
+        assert_eq!(first.as_ref(), encode_filtered_png(256, 256, 6, &rgba_filtered).as_ref());
+        drop(first);
+        assert_eq!(WASM_PNG_OUT_POOL.with(|cell| cell.borrow().len()), 1);
+
+        // Next full-sized tile encode must reuse the exact underlying heap buffer after `Bytes` drop.
+        let second = encode_png_pooled(PNG_SIG.len() + 25, &rgba_filtered, |dst| {
+            write_chunk(dst, *b"IHDR", &ihdr);
+        });
+        assert_eq!(second.as_ptr(), first_ptr);
+        drop(second);
+
+        // 256x256 indexed/grayscale tile (~66 KiB) must also reuse the pooled buffer directly,
+        // while tiny <16 KiB thumbnails allocate exact unpooled buffers without pinning 264 KiB.
+        let gray256_filtered = vec![0u8; 256 * (1 + 256)];
+        let gray256_ihdr = build_ihdr(256, 256, 8, 0);
+        let gray256 = encode_png_pooled(PNG_SIG.len() + 25, &gray256_filtered, |dst| {
+            write_chunk(dst, *b"IHDR", &gray256_ihdr);
+        });
+        assert_eq!(gray256.as_ptr(), first_ptr);
+        assert_eq!(gray256.as_ref(), encode_filtered_png(256, 256, 0, &gray256_filtered).as_ref());
+        drop(gray256);
+        assert_eq!(WASM_PNG_OUT_POOL.with(|cell| cell.borrow().len()), 1);
+
+        let tiny_filtered = vec![0u8; 4 * (1 + 4)];
+        let tiny_ihdr = build_ihdr(4, 4, 8, 0);
+        let tiny = encode_png_pooled(PNG_SIG.len() + 25, &tiny_filtered, |dst| {
+            write_chunk(dst, *b"IHDR", &tiny_ihdr);
+        });
+        assert_ne!(tiny.as_ptr(), first_ptr);
+        assert_eq!(tiny.as_ref(), encode_filtered_png(4, 4, 0, &tiny_filtered).as_ref());
+        assert_eq!(WASM_PNG_OUT_POOL.with(|cell| cell.borrow().len()), 1);
+        drop(tiny);
+
+        // Oversized (> MAX_RETAINED_PNG_SCRATCH_BYTES) buffer must be dropped rather than retained.
+        WASM_PNG_OUT_POOL.with(|cell| cell.borrow_mut().clear());
+        let huge = Vec::with_capacity(MAX_RETAINED_PNG_SCRATCH_BYTES + 4096);
+        drop(Bytes::from_owner(PooledPngBuf(huge)));
+        assert_eq!(WASM_PNG_OUT_POOL.with(|cell| cell.borrow().len()), 0);
+    }
+}
 
 #[cfg(test)]
 mod filter_sub_tests {

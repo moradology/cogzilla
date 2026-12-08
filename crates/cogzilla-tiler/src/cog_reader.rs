@@ -250,6 +250,35 @@ pub(crate) fn match_webmercator_xyz_tile(geobox: &GeoBox) -> Option<TileCoord> {
 }
 
 
+/// Derive a [`RasterMask`] from a contiguous CHW `f32` slab (`AlphaU8` allocated lazily only when
+/// at least one pixel is non-finite across all bands; `AllValid` allocates zero bytes).
+pub(crate) fn derive_slab_finite_mask(
+    slab: &[f32],
+    bands: usize,
+    pixels: usize,
+    return_mask: bool,
+) -> RasterMask {
+    if !return_mask || bands == 0 {
+        return RasterMask::AllValid;
+    }
+    let pixel_valid = |px: usize| -> bool {
+        (0..bands).any(|b| slab[b * pixels + px].is_finite())
+    };
+    for px in 0..pixels {
+        if !pixel_valid(px) {
+            let mut alpha = vec![255u8; pixels];
+            alpha[px] = 0;
+            for (rem, a) in alpha[(px + 1)..].iter_mut().enumerate() {
+                if !pixel_valid(px + 1 + rem) {
+                    *a = 0;
+                }
+            }
+            return RasterMask::AlphaU8(alpha);
+        }
+    }
+    RasterMask::AllValid
+}
+
 /// Convert raw little-endian `f32` bytes (`C * H * W * 4`) into a single contiguous `AlignedF32Slab`
 /// and derive the validity mask (`AlphaU8` when any pixel is NaN across bands, else `AllValid`).
 pub(crate) fn raw_f32_bytes_to_contiguous_slab(
@@ -271,30 +300,7 @@ pub(crate) fn raw_f32_bytes_to_contiguous_slab(
     for (out, chunk) in dst.iter_mut().zip(raw.chunks_exact(4)) {
         *out = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
-    let mask = if !return_mask {
-        RasterMask::AllValid
-    } else {
-        let mut alpha = vec![255u8; pixels];
-        let mut any_invalid = false;
-        for px in 0..pixels {
-            let mut valid = false;
-            for b in 0..bands {
-                if dst[b * pixels + px].is_finite() {
-                    valid = true;
-                    break;
-                }
-            }
-            if !valid {
-                alpha[px] = 0;
-                any_invalid = true;
-            }
-        }
-        if any_invalid {
-            RasterMask::AlphaU8(alpha)
-        } else {
-            RasterMask::AllValid
-        }
-    };
+    let mask = derive_slab_finite_mask(dst, bands, pixels, return_mask);
     Ok((slab, mask))
 }
 
@@ -780,6 +786,41 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 full.samples_per_pixel.max(1),
                 |indices| band_meta_builder.build_band_meta(indices),
             )?;
+
+            let has_extra_alpha = cogzilla_codec::alpha_channel_index(
+                full.samples_per_pixel as usize,
+                &full.extra_samples,
+            )
+            .is_some();
+            if let Some(bands_1based) = style.direct_band_indices()
+                && opts.return_mask
+                && !has_extra_alpha
+                && nodata_f32.is_none()
+                && opts.ortho == OrthoOptions::default()
+                && let Some(tile) = grid.webmercator_xyz()
+                && let Some(slab) = ctx
+                    .read_xyz_bands_to_slab(
+                        &cog,
+                        tile,
+                        w,
+                        bands_1based,
+                        opts.resample,
+                        opts.unscale,
+                    )
+                    .await?
+            {
+                let mask =
+                    derive_slab_finite_mask(slab.as_slice(), out_bands, pixels, opts.return_mask);
+                return Ok(RasterBuffer {
+                    geobox,
+                    storage: RasterStorage::ContiguousChw {
+                        bands: out_bands,
+                        data: RasterPlanes::F32(slab),
+                    },
+                    mask,
+                    band_meta,
+                });
+            }
 
             let raw = if matches!(style, RenderStyle::SingleBand { .. })
                 && nodata_f32.is_none()

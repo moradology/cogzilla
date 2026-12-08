@@ -1350,7 +1350,7 @@ pub async fn read_coord_1d_values_with_caps(
     });
     let decode_meta = inner_meta.as_ref().unwrap_or(meta);
     let index_cache = crate::ShardIndexCache::new();
-    let mut revisions = std::collections::HashMap::new();
+    let mut revisions = rustc_hash::FxHashMap::default();
     for (batch, keys) in keys.chunks(batch_size).enumerate() {
         let start = batch * batch_size;
         let payloads = if let Some(cfg) = &sharding {

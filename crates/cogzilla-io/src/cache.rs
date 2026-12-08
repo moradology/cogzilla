@@ -9,7 +9,6 @@ use std::cell::RefCell;
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use std::sync::Mutex;
 use std::borrow::Borrow;
-use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +17,10 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use cogzilla_codec::DecodedTile;
+#[cfg(target_arch = "wasm32")]
+use rustc_hash::FxHashMap as FlightMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap as FlightMap;
 
 use crate::backend::IoError;
 use crate::budget::{ByteBudget, EvictTarget, SampledCandidates, StampedMapEvictTarget};
@@ -279,7 +282,7 @@ pub enum BroadcastClaim<V, E> {
 /// Broadcast-on-error singleflight registry with one authoritative `clear_epoch` and canonical
 /// lock order (`flights` lock -> caller ready map -> `cell.outcome`; notifications after unlock).
 pub struct BroadcastFlight<K, V, E> {
-    flights: RwLock<HashMap<K, Arc<FlightCell<V, E>>>>,
+    flights: RwLock<FlightMap<K, Arc<FlightCell<V, E>>>>,
     clear_epoch: AtomicU64,
 }
 
@@ -300,7 +303,7 @@ impl<K, V, E> std::fmt::Debug for BroadcastFlight<K, V, E> {
 
 impl<K, V, E> BroadcastFlight<K, V, E> {
     pub fn new() -> Self {
-        Self { flights: RwLock::new(HashMap::new()), clear_epoch: AtomicU64::new(0) }
+        Self { flights: RwLock::new(FlightMap::default()), clear_epoch: AtomicU64::new(0) }
     }
 
     #[inline]

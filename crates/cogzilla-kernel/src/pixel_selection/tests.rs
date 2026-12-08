@@ -538,3 +538,74 @@ fn last_band_scores_compare_signed_unsigned_and_float_without_rounding() {
     assert_eq!(Signed(-1).compare(Unsigned(0)), Some(Less));
     assert_eq!(Signed(0).compare(Float(-0.0)), Some(Equal));
 }
+
+#[test]
+fn add_f32_slice_matches_generic_add_across_selections_and_nan_signed_zero() {
+    // Non-multiple-of-4 total length (3 * 19 = 57) exercises 4-wide SIMD lanes + scalar tail,
+    // NaN handling, signed zero (+0.0 vs -0.0), and +/-INFINITY.
+    let bands = 3usize;
+    let pixels = 19usize;
+    let len = bands * pixels;
+    let scenes: Vec<Vec<f32>> = (0..5)
+        .map(|s| {
+            (0..len)
+                .map(|i| match (s + i * 3) % 11 {
+                    0 => f32::NAN,
+                    1 => 0.0,
+                    2 => -0.0,
+                    3 => f32::INFINITY,
+                    4 => f32::NEG_INFINITY,
+                    k => (k as f32 - 5.5) * (s as f32 + 1.25) + (i as f32) * 0.125,
+                })
+                .collect()
+        })
+        .collect();
+
+    let methods = [
+        (Selection::First, None),
+        (Selection::Lowest, None),
+        (Selection::Highest, None),
+        (Selection::Mean, None),
+        (Selection::Median, None),
+        (Selection::Stdev, None),
+        (Selection::Count, None),
+        (Selection::LastBandLow, None),
+        (Selection::LastBandHigh, None),
+        (Selection::Percentile(25), None),
+        (Selection::Iqr, None),
+        (Selection::Medoid, None),
+        (Selection::QualityHigh, Some("b1 - b2 + 0.5 * b3")),
+        (Selection::QualityLow, Some("b2 * 2.0 - b1")),
+    ];
+
+    for integer in [false, true] {
+        for (sel, qexpr) in methods {
+            let mut f_slice = Fold::<f32>::try_new(sel, bands, pixels, qexpr).unwrap();
+            let mut f_iter = Fold::<f32>::try_new(sel, bands, pixels, qexpr).unwrap();
+            for sc in &scenes {
+                f_slice.add_f32_slice(sc, integer);
+                f_iter.add(sc.iter().copied(), integer);
+            }
+            let got = f_slice.finish().unwrap();
+            let want = f_iter.finish().unwrap();
+            assert_eq!(got.bands, want.bands, "bands mismatch for {sel} integer={integer}");
+            assert_eq!(
+                got.values.len(),
+                want.values.len(),
+                "len mismatch for {sel} integer={integer}"
+            );
+            for (idx, (&g, &w)) in got.values.iter().zip(want.values.iter()).enumerate() {
+                if w.is_nan() {
+                    assert!(g.is_nan(), "{sel}[{idx}] integer={integer}: expected NaN, got {g}");
+                } else {
+                    assert!(
+                        (g - w).abs() <= 1e-6 || (g == w),
+                        "{sel}[{idx}] integer={integer}: got {g} ({:#010x}), want {w} ({:#010x})",
+                        g.to_bits(),
+                        w.to_bits()
+                    );
+                }
+            }
+        }
+    }
+}

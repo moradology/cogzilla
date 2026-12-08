@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashMap;
 use cogzilla_parquet::CompressionCodec;
 use cogzilla_parquet::writer::{
     ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,

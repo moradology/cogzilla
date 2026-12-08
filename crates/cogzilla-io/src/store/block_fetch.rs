@@ -15,6 +15,7 @@ use crate::cache::{BlockKey, InFlightGuard, LookupResult};
 use crate::disk_cache::DiskBlockCache;
 use cogzilla_codec::DecodedTile;
 use cogzilla_tiff::{IfdMeta, PlanarConfig, TiffError};
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -101,7 +102,7 @@ impl CogStore {
                             Some(tile_idx),
                             rows,
                         )?;
-                        let mut decoded_mask_cache = HashMap::new();
+                        let mut decoded_mask_cache = FxHashMap::default();
                         apply_local_sidecar_to_tile(
                             &mut decoded,
                             cog_src,
@@ -442,7 +443,7 @@ impl CogStore {
         // uncompressed blocks, and local COGs with an internal mask_ifd).
         let byte_order = ctx.cog.index.byte_order;
         let nodata = cog_tile_nodata(&ctx.cog.index);
-        let mut decoded_mask_cache: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut decoded_mask_cache: FxHashMap<usize, Vec<u8>> = FxHashMap::default();
         for item in owned.drain(..) {
             let decode_res: Result<DecodedTile, IoError> = (|| {
                 let bytes = read_local_block_bytes(ctx.cog_source, item.offset, item.count)?;

@@ -296,3 +296,46 @@ fn band_math_type_is_case_insensitive_for_minimum_maximum_and_int_fns() {
         );
     }
 }
+
+#[test]
+fn round_ties_away_f32_is_bit_identical_to_std_round_across_edge_cases() {
+    let cases = [
+        0.0f32,
+        -0.0,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        0.5f32.next_down(),
+        -0.5f32.next_down(),
+        0.5,
+        -0.5,
+        0.5f32.next_up(),
+        -0.5f32.next_up(),
+        1.5f32.next_down(),
+        1.5,
+        -1.5,
+        2.5,
+        -2.5,
+        254.5,
+        255.49998,
+        8_388_607.5,
+        -8_388_607.5,
+        8_388_608.0,
+        -8_388_608.0,
+        f32::MAX,
+        f32::MIN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for x in cases {
+        let got = round_ties_away_f32(x);
+        let want = x.round();
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "round_ties_away_f32({x:?}): got {got} ({:#010x}), want {want} ({:#010x})",
+            got.to_bits(),
+            want.to_bits()
+        );
+    }
+    assert!(round_ties_away_f32(f32::NAN).is_nan());
+}

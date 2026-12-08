@@ -695,7 +695,7 @@ fn color_formula_and_custom_lut_folding_match_cpu() {
             std::array::from_fn(|i| u32::from_le_bytes(entries[i])),
             std::array::from_fn(|i| [entries[i][0], entries[i][1], entries[i][2]]),
         )),
-        extra: std::collections::HashMap::new(),
+        extra: Default::default(),
         direct_lookup: false,
     };
     let folded = GpuBackend::resolve_styled_rgb_lut(

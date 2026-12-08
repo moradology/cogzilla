@@ -204,6 +204,7 @@ pub use render::{
     pansharpen_scanline, render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3,
     render_bandmath4, render_dem_algorithm, render_lupton_rgb, render_rgb_bands,
     render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
+    sample_bands_into, sample_single_band_into,
     empty_terrain_tile_bytes, terrain_missing_planes, terrain_missing_rgba, terrain_sample_f32,
     terrain_sample_rgba, write_terrain_plane_rgba, safe_rescale_denom, sample_cubic, kernel_widens, sample_f64_general, sample_f64_kernel_widened, sample_f64_scaled,
     sample_general, sample_general_scaled, sample_general_unwidened, sample_kernel_widened,

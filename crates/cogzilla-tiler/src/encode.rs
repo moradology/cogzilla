@@ -288,9 +288,24 @@ fn encode_rgba_output_as(
     match format {
         OutputFormat::Png => {
             let pixels = w.saturating_mul(h);
-            let is_gray = grey_if_grey
-                && rgba.chunks_exact(4).take(pixels).all(|p| p[3] == 0 || (p[0] == p[1] && p[1] == p[2]));
-            let all_opaque = return_mask && rgba.chunks_exact(4).take(pixels).all(|p| p[3] == 255);
+            let mut is_gray = grey_if_grey;
+            let mut all_opaque = return_mask;
+            if is_gray || all_opaque {
+                for p in rgba.chunks_exact(4).take(pixels) {
+                    if is_gray && p[3] != 0 && (p[0] != p[1] || p[1] != p[2]) {
+                        is_gray = false;
+                        if !all_opaque {
+                            break;
+                        }
+                    }
+                    if all_opaque && p[3] != 255 {
+                        all_opaque = false;
+                        if !is_gray {
+                            break;
+                        }
+                    }
+                }
+            }
             let alpha = return_mask && !(is_gray && all_opaque);
             encode_png_rgba_impl(w, h, rgba, is_gray, alpha)
         }

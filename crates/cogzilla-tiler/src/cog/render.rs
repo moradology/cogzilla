@@ -1029,6 +1029,204 @@ impl<S: CogBlockStore> TilerContext<S> {
             }
         }
     }
+
+    /// Sample direct source bands (`SingleBand` / `Rgb` / `MultiBand`) for a WebMercator XYZ tile
+    /// directly into caller-owned `dst` (resized to `bands_1based.len() * tile_size^2`), returning
+    /// `Ok(true)` when handled on the fast XYZ path and `Ok(false)` when caller should fall back.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn read_xyz_bands_into_vec(
+        &self,
+        cog: &OpenedCog,
+        tile: cogzilla_proj::TileCoord,
+        tile_size: u32,
+        bands_1based: &[u16],
+        resample: ResampleMode,
+        unscale: bool,
+        dst: &mut Vec<f32>,
+    ) -> Result<bool, TilerError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        match tile_size {
+            256 => self.read_xyz_bands_into_vec_sized::<256>(cog, tile, bands_1based, resample, unscale, dst).await,
+            512 => self.read_xyz_bands_into_vec_sized::<512>(cog, tile, bands_1based, resample, unscale, dst).await,
+            _ => Ok(false),
+        }
+        #[cfg(target_arch = "wasm32")]
+        match tile_size {
+            256 => self.read_xyz_bands_into_vec_sized::<256>(cog, tile, bands_1based, resample, unscale, dst).await,
+            _ => Ok(false),
+        }
+    }
+
+    /// Sample direct source bands (`SingleBand` / `Rgb` / `MultiBand`) for a WebMercator XYZ tile
+    /// directly into a pooled [`cogzilla_codec::AlignedF32Slab`], avoiding intermediate
+    /// `OutputFormat::RawF32` byte buffers and `to_le_bytes`/`from_le_bytes` passes.
+    pub(crate) async fn read_xyz_bands_to_slab(
+        &self,
+        cog: &OpenedCog,
+        tile: cogzilla_proj::TileCoord,
+        tile_size: u32,
+        bands_1based: &[u16],
+        resample: ResampleMode,
+        unscale: bool,
+    ) -> Result<Option<cogzilla_codec::AlignedF32Slab>, TilerError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        match tile_size {
+            256 => self.read_xyz_bands_to_slab_sized::<256>(cog, tile, bands_1based, resample, unscale).await,
+            512 => self.read_xyz_bands_to_slab_sized::<512>(cog, tile, bands_1based, resample, unscale).await,
+            _ => Ok(None),
+        }
+        #[cfg(target_arch = "wasm32")]
+        match tile_size {
+            256 => self.read_xyz_bands_to_slab_sized::<256>(cog, tile, bands_1based, resample, unscale).await,
+            _ => Ok(None),
+        }
+    }
+
+    async fn read_xyz_bands_into_vec_sized<const N: usize>(
+        &self,
+        cog: &OpenedCog,
+        tile: cogzilla_proj::TileCoord,
+        bands_1based: &[u16],
+        resample: ResampleMode,
+        unscale: bool,
+        dst: &mut Vec<f32>,
+    ) -> Result<bool, TilerError> {
+        if bands_1based.is_empty()
+            || crate::ortho::resolve_cog_rpc(cog, &crate::ortho::OrthoOptions::default())?.is_some()
+        {
+            return Ok(false);
+        }
+        let crs = self.get_or_build_crs_arc(cog)?;
+        let (target_rx, target_ry) = crs.target_resolution_for_tile(tile, N as u32);
+        let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
+        let ifd = &cog.index.ifds[ifd_idx];
+        if ifd.sample_type.is_complex() {
+            return Ok(false);
+        }
+        self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
+        for &b1 in bands_1based {
+            if b1 == 0 || b1 > ifd.samples_per_pixel {
+                return Err(TilerError::band_out_of_range(
+                    usize::from(b1),
+                    usize::from(ifd.samples_per_pixel),
+                ));
+            }
+        }
+        let npix = N * N;
+        let total = bands_1based.len() * npix;
+        if dst.len() != total {
+            dst.resize(total, f32::NAN);
+        }
+        let Some(plan) = CoordPlan::<N>::build(
+            &crs,
+            &ifd.crs_to_pixel,
+            ifd.gcp_poly.as_deref(),
+            ifd.width,
+            ifd.height,
+            tile,
+        ) else {
+            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+            dst.fill(f32::NAN);
+            return Ok(true);
+        };
+        let tile_range = tile_fetch_range_for_plan(&plan, resample, 0, ifd);
+        let fetched = self
+            .fetch_tile_bands(cog, ifd_idx, tile_range, bands_1based, true, false)
+            .await?;
+        let (tx0, tx1, ty0, ty1) = tile_range;
+        let grid = BandSourceGrid {
+            ifd,
+            tx0,
+            ty0,
+            grid_w: tx1 - tx0 + 1,
+            grid_h: ty1 - ty0 + 1,
+            cog,
+        };
+        let refs = fetched.band_refs();
+        let srcs = fetched.band_sources(grid, &refs, unscale);
+        if srcs.iter().all(BandSource::all_nodata) {
+            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+        }
+        cogzilla_kernel::sample_bands_into::<N>(&plan, &srcs, resample, dst.as_mut_slice());
+        Ok(true)
+    }
+
+    async fn read_xyz_bands_to_slab_sized<const N: usize>(
+        &self,
+        cog: &OpenedCog,
+        tile: cogzilla_proj::TileCoord,
+        bands_1based: &[u16],
+        resample: ResampleMode,
+        unscale: bool,
+    ) -> Result<Option<cogzilla_codec::AlignedF32Slab>, TilerError> {
+        if bands_1based.is_empty()
+            || crate::ortho::resolve_cog_rpc(cog, &crate::ortho::OrthoOptions::default())?.is_some()
+        {
+            return Ok(None);
+        }
+        let crs = self.get_or_build_crs_arc(cog)?;
+        let (target_rx, target_ry) = crs.target_resolution_for_tile(tile, N as u32);
+        let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
+        let ifd = &cog.index.ifds[ifd_idx];
+        if ifd.sample_type.is_complex() {
+            return Ok(None);
+        }
+        self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
+        for &b1 in bands_1based {
+            if b1 == 0 || b1 > ifd.samples_per_pixel {
+                return Err(TilerError::band_out_of_range(
+                    usize::from(b1),
+                    usize::from(ifd.samples_per_pixel),
+                ));
+            }
+        }
+        let npix = N * N;
+        let total = bands_1based.len() * npix;
+        let Some(plan) = CoordPlan::<N>::build(
+            &crs,
+            &ifd.crs_to_pixel,
+            ifd.gcp_poly.as_deref(),
+            ifd.width,
+            ifd.height,
+            tile,
+        ) else {
+            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+            let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(total);
+            slab.as_mut_slice().fill(f32::NAN);
+            return Ok(Some(slab));
+        };
+        let tile_range = tile_fetch_range_for_plan(&plan, resample, 0, ifd);
+        let fetched = self
+            .fetch_tile_bands(cog, ifd_idx, tile_range, bands_1based, true, false)
+            .await?;
+        let (tx0, tx1, ty0, ty1) = tile_range;
+        let grid = BandSourceGrid {
+            ifd,
+            tx0,
+            ty0,
+            grid_w: tx1 - tx0 + 1,
+            grid_h: ty1 - ty0 + 1,
+            cog,
+        };
+        let refs = fetched.band_refs();
+        let srcs = fetched.band_sources(grid, &refs, unscale);
+        if srcs.iter().all(BandSource::all_nodata) {
+            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+        }
+        let slab = self
+            .run_cpu_render(N, resample, || {
+                let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(total);
+                cogzilla_kernel::sample_bands_into::<N>(
+                    &plan,
+                    &srcs,
+                    resample,
+                    slab.as_mut_slice(),
+                );
+                slab
+            })
+            .await;
+        Ok(Some(slab))
+    }
 }
 
 #[cfg(test)]

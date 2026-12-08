@@ -13,7 +13,7 @@ use cogzilla_tiff::{
     CogIndex, IfdMeta, MaskBlockPlan, MaskOverlapPiece, PlanarConfig, SidecarTileRange, TiffError,
     ValiditySidecar,
 };
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
 #[inline]
@@ -191,7 +191,7 @@ pub(super) fn validate_block_request_caps(
         });
     }
     let sidecar = ifd.validity_sidecar(true);
-    let mut seen_mask_indices: Option<std::collections::HashSet<usize>> = None;
+    let mut seen_mask_indices: Option<FxHashSet<usize>> = None;
     let mut total_compressed: u64 = 0;
     for tidx in active_tile_indices {
         let bc = ifd
@@ -214,7 +214,7 @@ pub(super) fn validate_block_request_caps(
                         ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
                     let mask_idx = (tidx as usize) % per_plane;
                     if seen_mask_indices
-                        .get_or_insert_with(std::collections::HashSet::new)
+                        .get_or_insert_with(FxHashSet::default)
                         .insert(mask_idx)
                     {
                         if sbc > MAX_COMPRESSED_TILE_BYTES {
@@ -228,7 +228,7 @@ pub(super) fn validate_block_request_caps(
                     }
                 }
                 Some(MaskBlockPlan::Stitched { pieces, .. }) => {
-                    let seen = seen_mask_indices.get_or_insert_with(std::collections::HashSet::new);
+                    let seen = seen_mask_indices.get_or_insert_with(FxHashSet::default);
                     for piece in pieces {
                         if !seen.insert(piece.mask_idx) {
                             continue;
@@ -329,11 +329,11 @@ pub(super) enum BatchRangeTarget {
 pub(super) struct SidecarBatch {
     pub(super) sparse_transparent: Vec<bool>,
     stitched_plans: Vec<Option<(u32, u32, Vec<MaskOverlapPiece>)>>,
-    unique_mask_seen: HashSet<usize>,
+    unique_mask_seen: FxHashSet<usize>,
     mask_bytes: Vec<Option<bytes::Bytes>>,
     alpha_bytes: Vec<Option<bytes::Bytes>>,
-    unique_mask_bytes: HashMap<usize, bytes::Bytes>,
-    decoded_mask_cache: HashMap<usize, Vec<u8>>,
+    unique_mask_bytes: FxHashMap<usize, bytes::Bytes>,
+    decoded_mask_cache: FxHashMap<usize, Vec<u8>>,
 }
 
 impl SidecarBatch {
@@ -341,11 +341,11 @@ impl SidecarBatch {
         Self {
             sparse_transparent: vec![false; slots],
             stitched_plans: vec![None; slots],
-            unique_mask_seen: HashSet::new(),
+            unique_mask_seen: FxHashSet::default(),
             mask_bytes: vec![None; slots],
             alpha_bytes: vec![None; slots],
-            unique_mask_bytes: HashMap::new(),
-            decoded_mask_cache: HashMap::new(),
+            unique_mask_bytes: FxHashMap::default(),
+            decoded_mask_cache: FxHashMap::default(),
         }
     }
 
@@ -506,7 +506,7 @@ pub(super) fn apply_local_sidecar_to_tile(
     tile_idx: u32,
     rows: u32,
     _alpha_plane: Option<usize>,
-    decoded_mask_cache: &mut HashMap<usize, Vec<u8>>,
+    decoded_mask_cache: &mut FxHashMap<usize, Vec<u8>>,
 ) -> Result<(), IoError> {
     let mut sparse_transparent = false;
     let mut mask_buf: Option<Vec<u8>> = None;
