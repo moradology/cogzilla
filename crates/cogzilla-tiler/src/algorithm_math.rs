@@ -7,7 +7,7 @@
 //! (an integer type, not unscaled), and `None` when they may have fractions (a float
 //! raster, unscaled values, or a type not known): only then do they need rounding.
 
-use cogzilla_kernel::expr_vm::ExprProgram;
+use crate::shims::ExprProgram;
 use cogzilla_raster::SampleType;
 
 use crate::array_type::cast_type;
@@ -18,6 +18,7 @@ pub fn compile_expr_or_preset(
     max_ops: usize,
     bidx: &[u16],
 ) -> Result<ExprProgram, TilerError> {
+    #[cfg(feature = "expr-vm")]
     if let Some(preset) = cogzilla_kernel::SpectralExpr::from_str_opt(text.trim())
         && let Some(ops) = preset.to_ops()
     {
@@ -26,6 +27,8 @@ pub fn compile_expr_or_preset(
             if bidx.len() >= n { bidx[..n].to_vec() } else { (1..=n as u16).collect() };
         return Ok(ExprProgram::from_pointwise_ops(ops.to_vec(), used_bands, 8));
     }
+    #[cfg(not(feature = "expr-vm"))]
+    let _ = bidx;
     ExprProgram::compile_with_limit(text, max_ops).map_err(TilerError::BadRequest)
 }
 
@@ -304,7 +307,7 @@ pub fn over_results(
     }
     let mut ops = 0usize;
     for (_, text) in parts {
-        ops += cogzilla_kernel::ExprProgram::compile(text).map_err(TilerError::BadRequest)?.op_count();
+        ops += ExprProgram::compile(text).map_err(TilerError::BadRequest)?.op_count();
     }
     let max_ops = 2 * ops + 64;
     let whole = typed.and_then(|kind| whole_numbers(kind, false));

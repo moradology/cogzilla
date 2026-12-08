@@ -138,7 +138,7 @@ fn encode_png_direct(
 
 /// Append an RFC 1950 / RFC 1951 uncompressed (stored-block) zlib stream for `data` directly into
 /// `out` with zero intermediate heap allocations.
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", all(test, feature = "deflate")))]
 fn write_zlib_stored(out: &mut Vec<u8>, data: &[u8]) {
     // Zlib header: CMF = 0x78 (deflate, 32 KiB window), FLG = 0x01 ((0x7801 % 31) == 0).
     out.extend_from_slice(&[0x78, 0x01]);

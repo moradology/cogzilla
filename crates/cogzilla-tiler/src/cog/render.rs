@@ -6,9 +6,10 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
+use crate::shims::render_expr_vm;
 use cogzilla_kernel::{
     BandSource, ResampleMode, RgbStyle, SingleBandStyle, render_bandmath,
-    render_complex_coherence_tile, render_complex_tile, render_dem_algorithm, render_expr_vm,
+    render_complex_coherence_tile, render_complex_tile, render_dem_algorithm,
     render_lupton_rgb, render_rgb_bands, render_sar_rgb, render_single_band, render_speckle_tile,
     render_terrain_tile,
 };
@@ -60,7 +61,7 @@ enum ElevationMode {
 
 struct ElevationDispatch<'a> {
     band_1based: u16,
-    math: Option<&'a cogzilla_kernel::ExprProgram>,
+    math: Option<&'a crate::shims::ExprProgram>,
     mode: ElevationMode,
 }
 
@@ -480,7 +481,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         inputs.push((&all_refs[idx][..], None, scale_offset));
                     }
                     super::block_in_place_if_multithread(true, || {
-                        cogzilla_kernel::band_math_blocks(prog, &inputs)
+                        crate::shims::band_math_blocks(prog, &inputs)
                     })
                 }
             })
@@ -577,7 +578,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         cache_key: Option<crate::gpu::MultiBandCacheKey>,
         plan: &CoordPlan<N>,
         srcs: &[BandSource<'_>],
-        prog: &cogzilla_kernel::ExprProgram,
+        prog: &crate::shims::ExprProgram,
         req: TileDispatch<'_>,
         mode: &ElevationMode,
     ) -> Option<Bytes> {

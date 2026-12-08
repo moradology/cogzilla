@@ -27,7 +27,7 @@ pub fn project_complex(re: f32, im: f32, mode: ComplexMode) -> f32 {
         ComplexMode::Amplitude | ComplexMode::Coherence => re.hypot(im),
         ComplexMode::Intensity => re * re + im * im,
         ComplexMode::Db => project_complex_f64(re.into(), im.into(), mode) as f32,
-        ComplexMode::Phase => crate::expr_vm::fast_atan2_f32(im, re),
+        ComplexMode::Phase => crate::math_fast::fast_atan2_f32(im, re),
         ComplexMode::Real => re,
         ComplexMode::Imag => im,
     }

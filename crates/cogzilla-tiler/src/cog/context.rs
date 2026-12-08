@@ -5,8 +5,9 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
+use crate::shims::ExprProgram;
 use cogzilla_kernel::{
-    BandSource, ColormapName, ExprProgram, OutputFormat, ResampleMode, SingleBandStyle,
+    BandSource, ColormapName, OutputFormat, ResampleMode, SingleBandStyle,
     render_single_band,
 };
 use cogzilla_proj::{CoordPlan, CrsModel, RpcPlanSpec, tile_bounds_3857};
@@ -65,7 +66,7 @@ impl TerrainBlocks {
             .zip(&refs)
             .map(|(&b, r)| (&r[..], None, unscale.then(|| band_scale_offset(cog, b))))
             .collect();
-        block_in_place_if_multithread(true, || cogzilla_kernel::band_math_blocks(prog, &inputs))
+        block_in_place_if_multithread(true, || crate::shims::band_math_blocks(prog, &inputs))
     }
 }
 

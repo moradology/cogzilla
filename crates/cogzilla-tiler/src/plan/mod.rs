@@ -13,9 +13,9 @@ pub mod tile;
 pub use self::temporal::TemporalWindow;
 
 use bytes::Bytes;
-use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+use crate::shims::{ExprProgram, GeoTiffWriteOptions};
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, ComplexMode, CustomColormap, DemAlgorithm, ExprProgram,
+    ColorFormula, ColormapName, ComplexMode, CustomColormap, DemAlgorithm,
     LuptonParams, OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
 };
 use cogzilla_proj::{CrsModel, TileCoord};
@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ortho::OrthoOptions;
 
-pub use crate::vector::MAX_CONTOUR_LEVELS;
+pub use crate::shims::MAX_CONTOUR_LEVELS;
 
 /// Band or derived-band selection for [`crate::DatasetReader::read`].
 #[derive(Debug, Clone, Default)]
@@ -212,7 +212,7 @@ impl ContourExtractSpec {
         maxz: Option<f64>,
     ) -> Result<Self, TilerError> {
         let spec = Self {
-            increment: increment.unwrap_or(crate::vector::DEFAULT_CONTOUR_INCREMENT),
+            increment: increment.unwrap_or(crate::shims::DEFAULT_CONTOUR_INCREMENT),
             minz,
             maxz,
             max_levels: MAX_CONTOUR_LEVELS,

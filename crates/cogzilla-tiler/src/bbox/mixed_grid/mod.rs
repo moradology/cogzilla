@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_io::{MaybeSend, MaybeSync, OpenedCog};
+use crate::shims::ExprProgram;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, ExprProgram, OutputFormat, ResampleMode,
+    ColorFormula, ColormapName, CustomColormap, OutputFormat, ResampleMode,
 };
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;

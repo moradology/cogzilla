@@ -5,7 +5,7 @@ use std::future::Future;
 
 use bytes::Bytes;
 use cogzilla_kernel::pixel_selection::{Selected, Selection};
-use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+use crate::shims::GeoTiffWriteOptions;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, encode_npy_header, f32_npy_shape,
 };
@@ -42,7 +42,13 @@ impl<Q> ArrayAsked<Q> {
     /// Finish a typed TIFF when source or dtype resolution could not complete.
     pub fn fallback(&self, data: Bytes, options: impl FnOnce(&Q) -> GeoTiffWriteOptions) -> Bytes {
         match self {
+            #[cfg(feature = "writer")]
             Self::Typed(.., pq) => cogzilla_tiff::geotiff::reencode_staged_geotiff_if_needed(data, options(pq)),
+            #[cfg(not(feature = "writer"))]
+            Self::Typed(.., pq) => {
+                let _ = options(pq);
+                data
+            }
             Self::Shown(_) => data,
         }
     }

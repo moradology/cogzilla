@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(feature = "expr-vm")]
 use crate::expr_ast::ParseOptions;
 use crate::pixel_selection::Selection;
 
@@ -130,6 +131,7 @@ fn debug_and_default_on_kernel_handles() {
     assert!(src_dbg.contains("BandSource"));
     assert!(src_dbg.contains("ifd_w: 256"));
 
+    #[cfg(feature = "expr-vm")]
     assert_eq!(ParseOptions::default(), ParseOptions::expr_vm());
 
     let sb = SingleBandStyle::default()

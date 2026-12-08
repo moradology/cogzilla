@@ -5,8 +5,9 @@
 //! CPU-only) builds so request/result types can never drift between `gpu_backend` and `gpu_stub`.
 
 use bytes::Bytes;
+use crate::shims::{ExprOp, ExprProgram};
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, DemAlgorithm, ExprProgram,
+    BandSource, ColorFormula, ColormapName, DemAlgorithm,
     LuptonParams, OutputFormat, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle,
     SpeckleAlgorithm, SpectralExpr,
 };
@@ -93,7 +94,7 @@ pub enum GpuExprFallback {
     TooManyOps { count: usize, max: usize },
     /// Expression contains a VM opcode without a GPU WGSL implementation (e.g. `IsFinite`,
     /// `IsNan`, `IsInf`, `Median`, `Std`, `Var`, `LoadStage`).
-    UnsupportedOp(cogzilla_kernel::expr_vm::Op),
+    UnsupportedOp(ExprOp),
     /// Compiled without the `gpu` Cargo feature.
     GpuDisabled,
 }

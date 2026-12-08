@@ -1686,6 +1686,7 @@ pub fn band_math_nan_to_num_f64(v: f64) -> f64 {
 }
 
 /// Per-band input tuple for [`band_math_blocks`]: `(blocks, nodata, scale_offset)`.
+#[cfg(feature = "expr-vm")]
 pub type BandMathBlockInput<'a> = (&'a [Option<&'a DecodedBand>], Option<f64>, Option<(f32, f32)>);
 
 /// One band of band math, block by block: for a terrain algorithm (hillshade, slope, ...)
@@ -1693,6 +1694,7 @@ pub type BandMathBlockInput<'a> = (&'a [Option<&'a DecodedBand>], Option<f64>, O
 /// each band `prog` reads, in its slot order (`prog.used_bands`), each with the request's
 /// `nodata` and the band's scale and offset; a pixel missing in any band is missing in the
 /// result (`NaN`), as rio-tiler masks band math. Blocks missing in every band stay missing.
+#[cfg(feature = "expr-vm")]
 pub fn band_math_blocks(
     prog: &crate::expr_vm::ExprProgram,
     inputs: &[BandMathBlockInput<'_>],

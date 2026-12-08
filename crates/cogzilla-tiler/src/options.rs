@@ -5,8 +5,9 @@
 //! resampling modes, and output formats resolve through a single source of truth so front ends
 //! cannot drift.
 
+use crate::shims::ExprProgram;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, ExprProgram, OutputFormat, ResampleMode, SpeckleAlgorithm,
+    ColorFormula, ColormapName, OutputFormat, ResampleMode, SpeckleAlgorithm,
     SpectralExpr,
 };
 

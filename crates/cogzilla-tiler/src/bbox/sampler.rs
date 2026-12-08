@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use cogzilla_codec::{DecodedBand, DecodedTile};
+use crate::shims::ExprProgram;
 use cogzilla_kernel::{
-    BandSource, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, PansharpenMethod,
+    BandSource, ColormapName, CustomColormap, DemAlgorithm, PansharpenMethod,
     PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr, WidenedSampler,
 };
 
@@ -497,7 +498,7 @@ impl<'a> BboxSampler<'a> {
                     )
                 })
                 .collect();
-            cogzilla_kernel::band_math_blocks(prog, &inputs)
+            crate::shims::band_math_blocks(prog, &inputs)
         });
         Some(blocks.iter().map(Option::as_ref).collect())
     }

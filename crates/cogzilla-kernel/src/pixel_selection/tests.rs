@@ -368,6 +368,7 @@ fn medoid_preserves_scene_tuples_excludes_partial_nodata_and_breaks_ties_earlies
     assert!(got.values[2].is_nan() && got.values[5].is_nan() && got.values[8].is_nan());
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn quality_high_and_low_stream_in_o1_and_validate_expr() {
     // 2 bands [Red, NIR], 2 pixels, 3 scenes:
@@ -442,6 +443,7 @@ fn fold_set_non_integer_prevents_order_dependent_truncation() {
     assert_eq!(got_int_first.values, got_float_first.values);
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn quality_raw_score_skips_all_nan_output_pixels() {
     // Case 1: expression=(b1-b2)/(b1+b2), quality_expr=b1, quality_low.

@@ -349,6 +349,7 @@ enum State<T> {
     /// together with the validated scalar quality-score program and the number of
     /// input bands `program` indexes (normally `bands`, or raw scene bands when an
     /// expression transforms the output planes before folding).
+    #[cfg(feature = "expr-vm")]
     Scored { kept: Vec<T>, scores: Vec<f64>, program: crate::point_expr::Program, score_bands: usize },
     /// `mean` and `stdev`: the sum, the sum of squared distances from the mean and how many
     /// values went into them.
@@ -403,24 +404,35 @@ impl<T: Sample> Fold<T> {
         let len = bands * pixels;
         let state = match method {
             Selection::QualityHigh | Selection::QualityLow => {
-                let Some(expr_str) = quality_expr else {
+                #[cfg(feature = "expr-vm")]
+                {
+                    let Some(expr_str) = quality_expr else {
+                        return Err(PixelSelectionError(format!(
+                            "pixel_selection={} requires ?quality_expr=...",
+                            method.name()
+                        )));
+                    };
+                    let program = crate::point_expr::Program::parse(expr_str, score_bands)
+                        .map_err(PixelSelectionError)?;
+                    if program.len() != 1 {
+                        return Err(PixelSelectionError(
+                            "quality_expr must evaluate to a single scalar expression".into(),
+                        ));
+                    }
+                    State::Scored {
+                        kept: vec![T::NAN; len],
+                        scores: vec![f64::NAN; pixels],
+                        program,
+                        score_bands,
+                    }
+                }
+                #[cfg(not(feature = "expr-vm"))]
+                {
+                    let _ = (score_bands, len);
                     return Err(PixelSelectionError(format!(
-                        "pixel_selection={} requires ?quality_expr=...",
+                        "pixel_selection={} requires the `expr-vm` feature",
                         method.name()
                     )));
-                };
-                let program = crate::point_expr::Program::parse(expr_str, score_bands)
-                    .map_err(PixelSelectionError)?;
-                if program.len() != 1 {
-                    return Err(PixelSelectionError(
-                        "quality_expr must evaluate to a single scalar expression".into(),
-                    ));
-                }
-                State::Scored {
-                    kept: vec![T::NAN; len],
-                    scores: vec![f64::NAN; pixels],
-                    program,
-                    score_bands,
                 }
             }
             _ => {
@@ -486,6 +498,7 @@ impl<T: Sample> Fold<T> {
     /// How many raw input bands `quality_expr` expects per scene (`bands` for non-scored folds).
     pub fn score_bands(&self) -> usize {
         match &self.state {
+            #[cfg(feature = "expr-vm")]
             State::Scored { score_bands, .. } => *score_bands,
             _ => self.bands,
         }
@@ -646,6 +659,7 @@ impl<T: Sample> Fold<T> {
                     }
                 }
             }
+            #[cfg(feature = "expr-vm")]
             State::Scored { kept, scores, program, score_bands } => {
                 let high = self.method != Selection::QualityLow;
                 let pixels = self.pixels;
@@ -716,7 +730,10 @@ impl<T: Sample> Fold<T> {
         score_scene: &[T],
         integer: bool,
     ) {
+        #[cfg(not(feature = "expr-vm"))]
+        let _ = score_scene;
         match &mut self.state {
+            #[cfg(feature = "expr-vm")]
             State::Scored { kept, scores, program, score_bands } => {
                 self.scenes += 1;
                 self.integer &= integer;
@@ -753,7 +770,10 @@ impl<T: Sample> Fold<T> {
         score_planes: &[P],
         integer: bool,
     ) {
+        #[cfg(not(feature = "expr-vm"))]
+        let _ = score_planes;
         match &mut self.state {
+            #[cfg(feature = "expr-vm")]
             State::Scored { kept, scores, program, score_bands } => {
                 self.scenes += 1;
                 self.integer &= integer;
@@ -783,6 +803,7 @@ impl<T: Sample> Fold<T> {
         }
     }
 
+    #[cfg(feature = "expr-vm")]
     #[allow(clippy::too_many_arguments)]
     fn score_and_keep(
         high: bool,
@@ -808,6 +829,7 @@ impl<T: Sample> Fold<T> {
         );
     }
 
+    #[cfg(feature = "expr-vm")]
     #[allow(clippy::too_many_arguments)]
     fn score_and_keep_with(
         high: bool,
@@ -911,6 +933,7 @@ impl<T: Sample> Fold<T> {
                 kept.truncate(len - self.pixels);
                 return Some(Selected { bands: self.bands - 1, values: kept });
             }
+            #[cfg(feature = "expr-vm")]
             State::Scored { kept, .. } => kept,
             State::Moments { sum, squares, count, .. } => {
                 let mut values = vec![T::NAN; len];

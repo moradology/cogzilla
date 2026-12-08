@@ -1,6 +1,7 @@
 use super::*;
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn band_math_blocks_read_as_one_band() {
     let block = |vals: &[f32]| {
