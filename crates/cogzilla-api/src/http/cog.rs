@@ -38,6 +38,8 @@ use cogzilla_tiler::{
 };
 use cogzilla_tiler::GeoBox;
 
+pub(super) mod bake;
+
 
 fn cog_reader(engine: &TileEngine, cog: &Arc<cogzilla_tiler::OpenedCog>) -> CogReader<cogzilla_tiler::CogStore> {
     CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog))
@@ -385,9 +387,18 @@ async fn render_cog_raster_tile(
         &TileRequestParams { tile: TileCoord { z, x, y }, scale_opt: sc, ext_opt: ext, default_bands: db, sample_type: st },
         tms, true,
     ).await?;
+    // Check before `.tif` is rewritten into an RGBA render below.
+    if pq.colormap_2d.is_some()
+        && (ct == GEOTIFF_CONTENT_TYPE
+            || matches!(treq.format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64))
+    {
+        return Err(TilerError::BadRequest("colormap_2d requires .png, .webp, or .jpg output".into()));
+    }
     if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
         treq.format = geotiff_render_format(treq.format, ct, &pq, Some(&cogs[0]), &treq.style, st, true);
     }
+    // A 2D colormap paints the two channels itself: never an indexed or 16-bit PNG.
+    let bivariate_fmt = pq.colormap_2d.map(|_| (treq.format, ct));
     let ortho = pq.ortho_options();
     // Registered tiles historically render empty coverage outside the scene.
     if matches!(source, CogSource::Urls(_)) {
@@ -431,6 +442,9 @@ async fn render_cog_raster_tile(
         color_formula: cf,
         ortho,
     };
+    if let (Some(colormap), Some((fmt, ct))) = (pq.colormap_2d, bivariate_fmt) {
+        return render_bivariate_tile(engine, &cogs, &geobox, out_dim, plan, &pq, colormap, (fmt, ct), auto_etag).await;
+    }
     if auto_fmt
         && cogs.len() == 1
         && let Some(out) = cog_reader(engine, &cogs[0])
@@ -449,6 +463,32 @@ async fn render_cog_raster_tile(
         pq.jpeg_quality, pq.return_mask, geotiff_nodata.as_deref(), geotiff_opts,
     );
     Ok((out_bytes, out_ct, auto_etag))
+}
+
+/// Render the two channels of a `colormap_2d` tile as a masked `.npy` on the CPU path, then
+/// paint them through the 2D colormap into a true-colour image.
+#[allow(clippy::too_many_arguments)]
+async fn render_bivariate_tile(
+    engine: &TileEngine, cogs: &[Arc<cogzilla_tiler::OpenedCog>], geobox: &GeoBox, out_dim: u32, mut plan: RenderPlan,
+    pq: &ParsedQuery, colormap: cogzilla_tiler::Colormap2dName, (fmt, ct): (OutputFormat, &'static str),
+    auto_etag: Option<String>,
+) -> Result<(Bytes, &'static str, Option<String>), TilerError> {
+    let rescales = cogzilla_tiler::style::resolve::numeric_rescales(&pq.rescale)?;
+    if rescales.len() > 2 {
+        return Err(TilerError::BadRequest(format!("colormap_2d takes 1 or 2 rescale ranges, got {}", rescales.len())));
+    }
+    let r = |i: usize| rescales.get(i).or(rescales.first()).copied().unwrap_or((0.0, 255.0));
+    let paint = cogzilla_tiler::style::paint::Paint::Bivariate { min: [r(0).0, r(1).0], max: [r(0).1, r(1).1], colormap };
+    let (fmt, ct) = if fmt == OutputFormat::RawRgba { (OutputFormat::Png, "image/png") } else { (fmt, ct) };
+    plan.format = TilerOutputFormat::Raster(OutputFormat::Npy);
+    plan.return_mask = true;
+    plan.custom_colormap = None;
+    let npy = render_cogs_with_plan(engine, cogs, geobox, &plan).await?;
+    // With `buffer`, the render is `out_dim × out_dim`, not the geobox's tile size.
+    let (w, h) = (out_dim as usize, out_dim as usize);
+    let rgba = cogzilla_tiler::style::paint::paint_masked_npy(&npy, w * h, &paint)?;
+    let out = cogzilla_tiler::encode::encode_rgba_output_colour(w, h, &rgba, fmt, pq.return_mask);
+    Ok((out, ct, auto_etag))
 }
 
 async fn handle_cog_stac(engine: &Arc<TileEngine>, pq: &ParsedQuery, raw_query: &str) -> Result<(Bytes, &'static str), TilerError> {

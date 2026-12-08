@@ -391,6 +391,14 @@ pub(super) fn parse_extended_param(
             "explicit" | "discrete" | "" => pq.colormap_type_linear = false,
             _ => bad("expected colormap_type=explicit or linear"),
         },
+        "colormap_2d" => match percent_decode(v).parse() {
+            Ok(name) => pq.colormap_2d = Some(name),
+            Err(e) => bad(&format!("{e} (see /colorMaps2d)")),
+        },
+        "colormap_space" => match percent_decode(v).parse() {
+            Ok(space) => pq.colormap_space = space,
+            Err(e) => bad(&e.to_string()),
+        },
         "group" => pq.zarr_group = Some(percent_decode(v)),
         "sel" => push_sel_spec(&mut pq.zarr_sel, &percent_decode(v)),
         "decode_times" => if let Some(b) = parse_bool_encoded(v) { pq.zarr_decode_times = b; },

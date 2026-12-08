@@ -8,16 +8,22 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use clap::Parser;
-use cogzilla_server::{CliOverrides, Config, ConfigWarning, boot_engine, serve};
+use clap::{Parser, Subcommand, ValueEnum};
+use cogzilla_server::{
+    BakeRequest, CliOverrides, Config, ConfigWarning, bake_cog_pmtiles, boot_engine, serve,
+};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "cogzilla-server",
     version,
-    about = "Ultra-fast COG & STAC tile server"
+    about = "Ultra-fast COG & STAC tile server",
+    args_conflicts_with_subcommands = true
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
     /// Address to bind HTTP server
     #[arg(long, default_value = "127.0.0.1:8080")]
     bind: SocketAddr,
@@ -73,6 +79,73 @@ struct Args {
     /// Print effective configuration (after applying CLI flags over env vars and defaults) and exit
     #[arg(long)]
     print_config: bool,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Bake a COG into a static PMTiles v3 archive (WebMercatorQuad)
+    Bake(BakeArgs),
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum BakeFormat {
+    Png,
+    Webp,
+    Jpeg,
+}
+
+#[derive(clap::Args, Debug)]
+struct BakeArgs {
+    /// Input COG path or URL
+    input: String,
+    /// Output `.pmtiles` path (written atomically)
+    #[arg(long, short)]
+    output: PathBuf,
+    #[arg(long, default_value_t = 0)]
+    min_zoom: u8,
+    #[arg(long)]
+    max_zoom: u8,
+    #[arg(long, value_enum, default_value_t = BakeFormat::Png)]
+    format: BakeFormat,
+    /// Tiles rendered concurrently (default: available CPU cores)
+    #[arg(long)]
+    concurrency: Option<usize>,
+    /// `/cog/tiles` query string for render options, e.g. "bidx=1&rescale=0,3000&colormap_name=viridis"
+    #[arg(long)]
+    query: Option<String>,
+}
+
+impl BakeArgs {
+    fn into_request(self, cores: usize) -> BakeRequest {
+        BakeRequest {
+            input: self.input,
+            output: self.output,
+            min_zoom: self.min_zoom,
+            max_zoom: self.max_zoom,
+            format: format!("{:?}", self.format).to_ascii_lowercase(),
+            concurrency: self.concurrency.unwrap_or(cores).max(1),
+            query: self.query,
+        }
+    }
+}
+
+async fn run_bake(args: BakeArgs) {
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let req = args.into_request(cores);
+    let engine = cogzilla_server::TileEngine::boot(Config::global().engine_boot_config());
+    match bake_cog_pmtiles(&engine, &req).await {
+        Ok(s) => eprintln!(
+            "baked {} of {} tiles into {} ({} bytes)",
+            s.tiles_written,
+            s.tiles_rendered,
+            req.output.display(),
+            s.archive_bytes
+        ),
+        Err(e) => {
+            eprintln!("bake failed: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 impl Args {
@@ -174,7 +247,10 @@ async fn async_main() {
         )
         .init();
 
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if let Some(Commands::Bake(bake)) = args.command.take() {
+        return run_bake(bake).await;
+    }
     if let Some(ref raw_url) = args.public_url
         && let Err(reason) = cogzilla_server::config::normalize_public_url(raw_url)
     {
