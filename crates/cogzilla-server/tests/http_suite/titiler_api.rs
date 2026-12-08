@@ -980,7 +980,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
             assert!(ts_one["links"].as_array().is_some_and(|l| l.len() >= 3) && ts_one["boundingBox"]["lowerLeft"].is_array() && ts_one["tileMatrixSetLimits"].as_array().is_some_and(|l| !l.is_empty()) && ts_one["accessConstraints"] == "unclassified");
             let tms_one = srv.get_json("/tileMatrixSets/WebMercatorQuad").await;
             assert!(tms_one["uri"].as_str().is_some_and(|s| s.contains("WebMercatorQuad")) && tms_one["wellKnownScaleSet"].as_str().is_some_and(|s| s.contains("GoogleMapsCompatible")));
-            assert_eq!(srv.get_json("/conformance").await["conformsTo"].as_array().unwrap().len(), 23);
+            assert_eq!(srv.get_json("/conformance").await["conformsTo"].as_array().unwrap().len(), 26);
 
             let mna1 = client.post(format!("{base}/cog/info?url={sat_url}")).send().await.unwrap();
             assert!(mna1.status() == 405 && mna1.headers().get("allow").is_some());
