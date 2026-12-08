@@ -882,115 +882,48 @@ pub(super) fn encode_planes_scientific_jxl(
             JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes,
         };
 
-        let pixels = width.saturating_mul(height);
-        if pixels == 0 || bands == 0 || values.len() < bands.saturating_mul(pixels) {
-            return Err(TilerError::BadRequest(format!(
+        let invalid_dimensions = || {
+            TilerError::BadRequest(format!(
                 "invalid PlanesTile dimensions ({bands},{height},{width}) for JPEG-XL encoding"
-            )));
-        }
-        let w = width as u32;
-        let h = height as u32;
+            ))
+        };
+        let w = u32::try_from(width).map_err(|_| invalid_dimensions())?;
+        let h = u32::try_from(height).map_err(|_| invalid_dimensions())?;
+        let pixels = width
+            .checked_mul(height)
+            .filter(|&n| n > 0)
+            .ok_or_else(invalid_dimensions)?;
+        let len = bands
+            .checked_mul(pixels)
+            .filter(|&n| n > 0)
+            .ok_or_else(invalid_dimensions)?;
+        let values = values.get(..len).ok_or_else(invalid_dimensions)?;
 
         match kind {
             SampleType::Uint8 if matches!(bands, 1 | 3) => Ok(None),
-            SampleType::Uint8 => {
-                if bands + usize::from(return_mask) > 259 {
-                    return Err(TilerError::BadRequest(format!(
-                        "band count {bands} exceeds JPEG-XL 259-channel limit"
-                    )));
-                }
-                let nodata_u8 = nodata
-                    .filter(|v| v.is_finite())
-                    .map_or(0u8, |v| v.round().clamp(0.0, 255.0) as u8);
-                let mut u8_planes: Vec<Vec<u8>> =
-                    (0..bands).map(|_| Vec::with_capacity(pixels)).collect();
-                let mut alpha_u8 = if return_mask {
-                    Vec::with_capacity(pixels)
-                } else {
-                    Vec::new()
-                };
-                let mut any_transparent = false;
-                for i in 0..pixels {
-                    let any_valid = (0..bands).any(|b| values[b * pixels + i].is_finite());
-                    let a8 = if any_valid { 255u8 } else { 0u8 };
-                    if a8 == 0 {
-                        any_transparent = true;
-                    }
-                    if return_mask {
-                        alpha_u8.push(a8);
-                    }
-                    for (b, dst) in u8_planes.iter_mut().enumerate() {
-                        let v = values[b * pixels + i];
-                        dst.push(if !v.is_finite() || a8 == 0 {
-                            nodata_u8
-                        } else {
-                            v.round().clamp(0.0, 255.0) as u8
-                        });
-                    }
-                }
-                let mut opts = JxlEncodeOptions::lossless();
-                if return_mask && any_transparent {
-                    u8_planes.push(alpha_u8);
-                    opts.has_alpha = true;
-                }
-                let refs: Vec<&[u8]> = u8_planes.iter().map(Vec::as_slice).collect();
-                encode_jxl_planes(JxlPlanes::U8(&refs), w, h, JxlBitDepth::Uint8, opts)
-                    .map(|b| Some(Bytes::from(b)))
-                    .map_err(|e| TilerError::Io(e.into()))
-            }
-            SampleType::Bool
+            SampleType::Uint8
+            | SampleType::Bool
             | SampleType::Uint1
             | SampleType::Uint4
             | SampleType::Uint12
             | SampleType::Uint16 => {
+                use crate::output::scientific_jxl::{IntegerDepth, encode_integer_planes};
                 if bands + usize::from(return_mask) > 259 {
                     return Err(TilerError::BadRequest(format!(
                         "band count {bands} exceeds JPEG-XL 259-channel limit"
                     )));
                 }
-                let nodata_u16 = nodata
-                    .filter(|v| v.is_finite())
-                    .map_or(0u16, |v| v.round().clamp(0.0, 65_535.0) as u16);
-                let mut u16_planes: Vec<Vec<u16>> =
-                    (0..bands).map(|_| Vec::with_capacity(pixels)).collect();
-                let mut alpha_u16 = if return_mask {
-                    Vec::with_capacity(pixels)
+                let depth = if kind == SampleType::Uint8 {
+                    IntegerDepth::U8
                 } else {
-                    Vec::new()
+                    IntegerDepth::U16
                 };
-                let mut any_transparent = false;
-                for i in 0..pixels {
-                    let any_valid = (0..bands).any(|b| values[b * pixels + i].is_finite());
-                    let a16 = if any_valid { u16::MAX } else { 0u16 };
-                    if a16 == 0 {
-                        any_transparent = true;
-                    }
-                    if return_mask {
-                        alpha_u16.push(a16);
-                    }
-                    for (b, dst) in u16_planes.iter_mut().enumerate() {
-                        let v = values[b * pixels + i];
-                        dst.push(if !v.is_finite() || a16 == 0 {
-                            nodata_u16
-                        } else {
-                            v.round().clamp(0.0, 65_535.0) as u16
-                        });
-                    }
-                }
-                let mut opts = JxlEncodeOptions::lossless();
-                if return_mask && any_transparent {
-                    u16_planes.push(alpha_u16);
-                    opts.has_alpha = true;
-                }
-                let refs: Vec<&[u16]> = u16_planes.iter().map(Vec::as_slice).collect();
-                encode_jxl_planes(JxlPlanes::U16(&refs), w, h, JxlBitDepth::Uint16, opts)
+                let refs: Vec<_> = values.chunks_exact(pixels).collect();
+                encode_integer_planes(&refs, (w, h), depth, None, return_mask, nodata)
                     .map(|b| Some(Bytes::from(b)))
                     .map_err(|e| TilerError::Io(e.into()))
             }
-            SampleType::Int8
-            | SampleType::Int16
-            | SampleType::Float16
-            | SampleType::Float32 => {
+            SampleType::Int8 | SampleType::Int16 | SampleType::Float16 | SampleType::Float32 => {
                 if bands > 259 {
                     return Err(TilerError::BadRequest(format!(
                         "band count {bands} exceeds JPEG-XL 259-channel limit"

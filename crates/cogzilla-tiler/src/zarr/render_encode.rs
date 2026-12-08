@@ -717,51 +717,15 @@ fn encode_zarr_scientific_jxl(
     use cogzilla_codec::jxl_encode::{JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes};
 
     let encoded = if jxl_kind == ScientificJxlKind::Uint16 {
-        let nodata_u16 = opts
-            .nodata
-            .filter(|v| v.is_finite())
-            .map_or(0u16, |v| v.round().clamp(0.0, 65_535.0) as u16);
-        let n_px = (out_w as usize) * (out_h as usize);
-        let mut u16_plane = Vec::with_capacity(n_px);
-        let mut alpha_u16 = if opts.return_mask {
-            Vec::with_capacity(n_px)
-        } else {
-            Vec::new()
-        };
-        let mut any_transparent = false;
-        for &v in final_plane.iter().take(n_px) {
-            if v.is_finite() {
-                u16_plane.push(v.round().clamp(0.0, 65_535.0) as u16);
-                if opts.return_mask {
-                    alpha_u16.push(u16::MAX);
-                }
-            } else {
-                any_transparent = true;
-                u16_plane.push(nodata_u16);
-                if opts.return_mask {
-                    alpha_u16.push(0);
-                }
-            }
-        }
-        let mut jxl_opts = JxlEncodeOptions::lossless();
-        if opts.return_mask && any_transparent {
-            jxl_opts.has_alpha = true;
-            encode_jxl_planes(
-                JxlPlanes::U16(&[&u16_plane, &alpha_u16]),
-                out_w,
-                out_h,
-                JxlBitDepth::Uint16,
-                jxl_opts,
-            )
-        } else {
-            encode_jxl_planes(
-                JxlPlanes::U16(&[&u16_plane]),
-                out_w,
-                out_h,
-                JxlBitDepth::Uint16,
-                jxl_opts,
-            )
-        }
+        use crate::output::scientific_jxl::{IntegerDepth, encode_integer_planes};
+        encode_integer_planes(
+            &[final_plane],
+            (out_w, out_h),
+            IntegerDepth::U16,
+            None,
+            opts.return_mask,
+            opts.nodata,
+        )
     } else {
         encode_jxl_planes(
             JxlPlanes::F32(&[final_plane]),

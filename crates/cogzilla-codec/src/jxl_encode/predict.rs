@@ -271,12 +271,7 @@ impl ChannelPredictorState {
             PredictorId::Zero => 0,
             PredictorId::West => self.w,
             PredictorId::North => self.n,
-            PredictorId::Gradient => {
-                let n = i64::from(self.n);
-                let w = i64::from(self.w);
-                let nw = i64::from(self.nw);
-                (n + w - nw).clamp(w.min(n), w.max(n)) as i32
-            }
+            PredictorId::Gradient => super::ma_tree::grad_i32(self.n, self.w, self.nw),
             PredictorId::SelfCorrecting => {
                 let p = sc_pred.map(|s| s.prediction).unwrap_or(0);
                 ((p + 3) >> 3) as i32

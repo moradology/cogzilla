@@ -7,6 +7,8 @@ pub mod array;
 pub mod finalize;
 
 pub(crate) mod product;
+#[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
+pub(crate) mod scientific_jxl;
 pub mod select;
 
 pub use select::{

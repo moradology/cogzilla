@@ -954,10 +954,16 @@ mod compat {
             .checked_mul(h as usize)
             .filter(|&n| n > 0)
             .ok_or_else(|| jxl_err(format!("invalid scientific JXL dimensions {w}x{h}")))?;
-        let nodata_u16 = nodata
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-            .map_or(0u16, |v| v.round().clamp(0.0, 65_535.0) as u16);
+        use crate::output::scientific_jxl::{IntegerDepth, encode_integer_planes};
+        let integer = |vals: &[f32], alpha: Option<&[f32]>| {
+            let bands: Vec<_> = vals.chunks_exact(n_px).collect();
+            encode_integer_planes(
+                &bands, (w, h), IntegerDepth::U16, alpha, return_mask,
+                nodata.and_then(|s| s.parse().ok()),
+            )
+            .map(Bytes::from)
+            .map_err(map_codec)
+        };
 
         match stage_fmt {
             OutputFormat::Npy => {
@@ -1003,15 +1009,7 @@ mod compat {
                 match kind {
                     ScientificJxlKind::Uint16 => {
                         let alpha_src = has_alpha_plane.then(|| &vals[n_bands * n_px..]);
-                        try_encode_u16_jxl_from_f32_vals(
-                            &vals[..n_bands * n_px],
-                            alpha_src,
-                            n_bands,
-                            w,
-                            h,
-                            return_mask,
-                            nodata_u16,
-                        )
+                        integer(&vals[..n_bands * n_px], alpha_src)
                     }
                     ScientificJxlKind::Float32 => {
                         let mut opts = JxlEncodeOptions::lossless();
@@ -1105,15 +1103,7 @@ mod compat {
                         .map(Bytes::from)
                         .map_err(map_codec)
                     }
-                    ScientificJxlKind::Uint16 => try_encode_u16_jxl_from_f32_vals(
-                        &vals,
-                        None,
-                        n_bands,
-                        w,
-                        h,
-                        return_mask,
-                        nodata_u16,
-                    ),
+                    ScientificJxlKind::Uint16 => integer(&vals, None),
                 }
             }
             other => Err(jxl_err(format!(
@@ -1135,80 +1125,6 @@ mod compat {
         Err(TilerError::NotImplemented(
             "JPEG-XL encoding is not enabled in this build".into(),
         ))
-    }
-
-    #[cfg(all(feature = "jxl-encode", not(target_arch = "wasm32")))]
-    fn try_encode_u16_jxl_from_f32_vals(
-        vals: &[f32],
-        alpha_plane: Option<&[f32]>,
-        n_bands: usize,
-        w: u32,
-        h: u32,
-        return_mask: bool,
-        nodata_u16: u16,
-    ) -> Result<Bytes, TilerError> {
-        use cogzilla_codec::jxl_encode::{
-            JxlBitDepth, JxlEncodeOptions, JxlPlanes, encode_jxl_planes,
-        };
-
-        let n_px = (w as usize) * (h as usize);
-        let mut u16_planes: Vec<Vec<u16>> = (0..n_bands)
-            .map(|_| Vec::with_capacity(n_px))
-            .collect();
-        let can_attach_alpha = return_mask;
-        let mut alpha_u16 = if can_attach_alpha {
-            Vec::with_capacity(n_px)
-        } else {
-            Vec::new()
-        };
-        let mut any_transparent = false;
-        for i in 0..n_px {
-            let mut any_valid = false;
-            for b in 0..n_bands {
-                let v = vals[b * n_px + i];
-                if v.is_finite() {
-                    any_valid = true;
-                }
-            }
-            let a16 = if !any_valid {
-                0u16
-            } else if let Some(ap) = alpha_plane {
-                let av = ap.get(i).copied().unwrap_or(0.0);
-                if !av.is_finite() || av <= 0.0 {
-                    0u16
-                } else if av >= 255.0 {
-                    u16::MAX
-                } else {
-                    (f64::from(av) * (f64::from(u16::MAX) / 255.0)).round() as u16
-                }
-            } else {
-                u16::MAX
-            };
-            if a16 < u16::MAX {
-                any_transparent = true;
-            }
-            if can_attach_alpha {
-                alpha_u16.push(a16);
-            }
-            for (b, dst) in u16_planes.iter_mut().enumerate() {
-                let v = vals[b * n_px + i];
-                let sample = if !v.is_finite() || a16 == 0 {
-                    nodata_u16
-                } else {
-                    v.round().clamp(0.0, 65_535.0) as u16
-                };
-                dst.push(sample);
-            }
-        }
-        let mut opts = JxlEncodeOptions::lossless();
-        if can_attach_alpha && any_transparent {
-            u16_planes.push(alpha_u16);
-            opts.has_alpha = true;
-        }
-        let refs: Vec<&[u16]> = u16_planes.iter().map(Vec::as_slice).collect();
-        encode_jxl_planes(JxlPlanes::U16(&refs), w, h, JxlBitDepth::Uint16, opts)
-            .map(Bytes::from)
-            .map_err(|e| TilerError::Io(e.into()))
     }
 
     fn png16_from_raw_f32(data: &[u8], w: u32, h: u32, return_mask: bool) -> Option<Bytes> {
