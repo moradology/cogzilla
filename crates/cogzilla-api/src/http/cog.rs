@@ -160,7 +160,10 @@ where
     let RequestCtx { engine, path, raw_query, host, forwarded_prefix, if_none_match, .. } = ctx;
     let engine = Arc::clone(engine);
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
-    let cog_array = array_asked(&pq, sub.last());
+    // Vector-field algorithms encode their own `.npy` planes (wind_png's are float (U, V), not its
+    // PNG's bytes); retyping them to the algorithm's declared dtype would truncate them.
+    let vector_field = pq.algorithm.as_deref().and_then(cogzilla_tiler::vector_field_algorithm).is_some();
+    let cog_array = if vector_field { None } else { array_asked(&pq, sub.last()) };
     let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     if (method == Method::GET || method == Method::POST) && sub == ["statistics"] {
         return match handle_cog_statistics(&engine, &method, pq, req, path, raw_query, if_none_match).await {

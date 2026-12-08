@@ -351,7 +351,8 @@ async fn vector_field_algorithms_render_uv_tiles() {
     assert!(rgba.chunks_exact(4).any(|p| p == [153, 128, 0, 255]));
     assert!(rgba.chunks_exact(4).filter(|p| p[3] != 255).all(|p| p == [0, 0, 0, 0]));
     let (_, npy) = ok(tile("npy", "algorithm=wind_png")).await;
-    assert!(String::from_utf8_lossy(&npy[..128]).contains("(3, 256, 256)"));
+    let hdr = String::from_utf8_lossy(&npy[..128]);
+    assert!(hdr.contains("(3, 256, 256)") && hdr.contains("<f4"), "{hdr}");
 
     let status = |uri: String| { let engine = &engine; async move { send_req(engine, Method::GET, &uri, b"", &[]).await.0 } };
     assert_eq!(status(tile("png", "algorithm=vorticity&uv_frame=bogus")).await, StatusCode::UNPROCESSABLE_ENTITY);
@@ -359,6 +360,35 @@ async fn vector_field_algorithms_render_uv_tiles() {
     let one = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={}&algorithm=vorticity", one.url());
     assert_eq!(status(one).await, StatusCode::BAD_REQUEST);
     assert_eq!(status(tile("jpg", "algorithm=wind_png")).await, StatusCode::BAD_REQUEST);
+    assert_eq!(status(tile("tif", "algorithm=wind_png&rescale=-50,50")).await, StatusCode::BAD_REQUEST);
+    let utm = format!("/cog/tiles/UTM31WGS84Quad/1/0/0.png?url={}&algorithm=vorticity", tif.url());
+    assert_eq!(status(utm).await, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn vector_field_grid_uv_rotates_by_source_convergence_in_a_projected_tms() {
+    // Grid-relative due "north" (U = 0, V = 10) in UTM 31N, rendered on that same UTM grid: earth
+    // (East, North) differs by the source convergence, which is large far from the meridian.
+    let values: Vec<f64> = (0..32).map(|i| if i < 16 { 0.0 } else { 10.0 }).collect();
+    let tif = TempTestFile::write_geotiff("uv_utm", 32631, [-500.0e3, 3.0e6, 1.5e6, 6.0e6], 2, SampleType::Float32, &values, 4, 4);
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let uri = format!("/cog/tiles/UTM31WGS84Quad/1/0/0.npy?url={}&algorithm=wind_png&uv_frame=grid", tif.url());
+    let (status, _, npy) = send_req(&engine, Method::GET, &uri, b"", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&npy));
+    let data = 10 + u16::from_le_bytes([npy[8], npy[9]]) as usize;
+    let plane = |k: usize, p: usize| f32::from_le_bytes(npy[data + 4 * (k * 65536 + p)..][..4].try_into().unwrap());
+
+    let source = cogzilla_tiler::CrsModel::from_epsg(32631).unwrap();
+    let cell = 78140.3572602559;
+    let mut checked = 0;
+    for p in (0..65536).filter(|&p| plane(2, p) > 0.0) {
+        let (x, y) = (-9501965.72931276 + (p % 256) as f64 * cell + cell / 2.0, 20003931.4586255 - (p / 256) as f64 * cell - cell / 2.0);
+        let gamma = source.local_frame(x, y).unwrap().grid_convergence_rad;
+        let (eu, ev) = cogzilla_tiler::rotate_uv_grid_to_earth(0.0, 10.0, gamma);
+        assert!((plane(0, p) - eu).abs() < 0.05 && (plane(1, p) - ev).abs() < 0.05, "pixel {p}: ({}, {}) vs ({eu}, {ev})", plane(0, p), plane(1, p));
+        checked += usize::from(eu.abs() > 1.0);
+    }
+    assert!(checked > 0, "some pixels have a convergence large enough to tell the frames apart");
 }
 
 #[tokio::test]
