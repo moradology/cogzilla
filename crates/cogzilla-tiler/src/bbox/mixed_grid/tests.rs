@@ -217,6 +217,7 @@ fn pure_array_bbox_mask_crop_and_wrap_helpers() {
     );
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn collect_needed_bands_covers_all_styles_dedup_and_bounds() {
     let p_b2_b1 = ExprProgram::compile("b2 + b1").unwrap();
@@ -578,6 +579,7 @@ async fn cog_native_crs_and_bbox_and_exact_f64_multi_cog_guards_and_roundtrip() 
     assert!(npy_f64.starts_with(b"\x93NUMPY"));
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn render_mixed_grid_bbox_with_ortho_evaluates_spectral_expr_terrain_pansharpen_and_png() {
     let (ctx, c1, c2, c3, c4) = setup_mixed_cogs().await;

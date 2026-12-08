@@ -10,6 +10,7 @@ use crate::point_batch::PointResample;
 use crate::profile::{DEFAULT_PROFILE_SAMPLES, ProfileParams, ProfileSampling};
 #[cfg(feature = "stac")]
 use crate::stac::{AssetFormat, EpochFootprintMode};
+#[cfg(feature = "vector")]
 use crate::vector::VectorTileFormat;
 #[cfg(feature = "zarr")]
 use crate::zarr::{ZarrCaches, ZarrOpenOpts};
@@ -72,11 +73,14 @@ fn tiler_enums_display_and_from_str_roundtrip() {
     }
     assert!("bogus".parse::<VectorExtractMode>().unwrap_err().to_string().contains("contours"));
 
-    for vfmt in [VectorTileFormat::GeoJson, VectorTileFormat::Mvt] {
-        assert_eq!(vfmt.to_string().parse::<VectorTileFormat>().unwrap(), vfmt);
+    #[cfg(feature = "vector")]
+    {
+        for vfmt in [VectorTileFormat::GeoJson, VectorTileFormat::Mvt] {
+            assert_eq!(vfmt.to_string().parse::<VectorTileFormat>().unwrap(), vfmt);
+        }
+        assert_eq!("pbf".parse::<VectorTileFormat>().unwrap(), VectorTileFormat::Mvt);
+        assert!("bogus".parse::<VectorTileFormat>().unwrap_err().to_string().contains("geojson"));
     }
-    assert_eq!("pbf".parse::<VectorTileFormat>().unwrap(), VectorTileFormat::Mvt);
-    assert!("bogus".parse::<VectorTileFormat>().unwrap_err().to_string().contains("geojson"));
 
     for pr in [PointResample::Nearest, PointResample::Bilinear, PointResample::Cubic] {
         assert_eq!(pr.to_string().parse::<PointResample>().unwrap(), pr);

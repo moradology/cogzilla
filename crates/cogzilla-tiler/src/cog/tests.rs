@@ -233,6 +233,7 @@ fn tile_fetch_range_for_plan_pads_large_footprint() {
     assert_eq!(tpi_ty0, 0, "TPI r=16 scale=2.0 at v=265 must fetch top neighbor tile 0");
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn value_bands_covers_custom_expr_and_terrain() {
     let p = cogzilla_kernel::ExprProgram::compile("b1").unwrap();
@@ -443,6 +444,7 @@ fn make_gpu_forced_ctx(
     ctx
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn dem_with_expr_gpu_cpu_parity_at_high_latitude() {
     // ~60.5°N where Web Mercator metres differ from ground metres by ~2x.
@@ -647,43 +649,48 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
     )
     .await
     .expect("render 16-bit MinIsWhite PNG");
-    let (w, h, rgba) = cogzilla_codec::png::decode_png_rgba(&png).expect("decode PNG");
-    assert_eq!((w, h), (2, 2));
-    // Pixel (0,0)=0 -> white (255), (1,0)=65535 -> black (0),
-    // (0,1)=16384 -> lighter gray (~191), (1,1)=49151 -> darker gray (~63-64).
-    let grays: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0]).collect();
-    assert_eq!(grays[0], 255, "0 must render white, got {grays:?}");
-    assert_eq!(grays[1], 0, "65535 must render black, got {grays:?}");
-    assert!(
-        (190..=192).contains(&grays[2]),
-        "16384 must render ~191, got {grays:?}"
-    );
-    assert!(
-        (63..=64).contains(&grays[3]),
-        "49151 must render ~63-64, got {grays:?}"
-    );
-    // R == G == B for grayscale pixels.
-    for px in rgba.chunks_exact(4) {
-        assert_eq!(px[0], px[1]);
-        assert_eq!(px[1], px[2]);
-        assert_eq!(px[3], 255);
-    }
+#[cfg(feature = "deflate")]
+    {
+        let (w, h, rgba) = cogzilla_codec::png::decode_png_rgba(&png).expect("decode PNG");
+        assert_eq!((w, h), (2, 2));
+        // Pixel (0,0)=0 -> white (255), (1,0)=65535 -> black (0),
+        // (0,1)=16384 -> lighter gray (~191), (1,1)=49151 -> darker gray (~63-64).
+        let grays: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(grays[0], 255, "0 must render white, got {grays:?}");
+        assert_eq!(grays[1], 0, "65535 must render black, got {grays:?}");
+        assert!(
+            (190..=192).contains(&grays[2]),
+            "16384 must render ~191, got {grays:?}"
+        );
+        assert!(
+            (63..=64).contains(&grays[3]),
+            "49151 must render ~63-64, got {grays:?}"
+        );
+        // R == G == B for grayscale pixels.
+        for px in rgba.chunks_exact(4) {
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+            assert_eq!(px[3], 255);
+        }
 
-    // 2. GPU vs CPU parity (when built with --features gpu and an adapter is present).
-    let gpu_ctx = make_gpu_forced_ctx(store, 8 * 1024 * 1024);
-    if gpu_ctx.gpu.is_some() {
-        let gpu_png = crate::bbox::render_bbox_with_request(
-            &gpu_ctx,
-            std::slice::from_ref(&cog),
-            &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 2.0, 2.0], 2, 2, &style, OutputFormat::Png)
-                .dst_crs(&CrsModel::Geographic)
-                .resample(ResampleMode::Nearest),
-        )
-        .await
-        .expect("GPU render 16-bit MinIsWhite PNG");
-        let (_, _, gpu_rgba) = cogzilla_codec::png::decode_png_rgba(&gpu_png).expect("decode GPU PNG");
-        assert_eq!(gpu_rgba, rgba, "GPU and CPU 16-bit MinIsWhite renders must match");
+        // 2. GPU vs CPU parity (when built with --features gpu and an adapter is present).
+        let gpu_ctx = make_gpu_forced_ctx(store, 8 * 1024 * 1024);
+        if gpu_ctx.gpu.is_some() {
+            let gpu_png = crate::bbox::render_bbox_with_request(
+                &gpu_ctx,
+                std::slice::from_ref(&cog),
+                &crate::bbox::BboxRenderRequest::new([0.0, 0.0, 2.0, 2.0], 2, 2, &style, OutputFormat::Png)
+                    .dst_crs(&CrsModel::Geographic)
+                    .resample(ResampleMode::Nearest),
+            )
+            .await
+            .expect("GPU render 16-bit MinIsWhite PNG");
+            let (_, _, gpu_rgba) = cogzilla_codec::png::decode_png_rgba(&gpu_png).expect("decode GPU PNG");
+            assert_eq!(gpu_rgba, rgba, "GPU and CPU 16-bit MinIsWhite renders must match");
+        }
     }
+    #[cfg(not(feature = "deflate"))]
+    let _ = (&png, &store);
 
     // 3. Raw .npy read must preserve exact stored samples [0, 65535, 16384, 49151] (#627).
     let npy = crate::bbox::render_bbox_with_request(
@@ -756,10 +763,14 @@ async fn miniswhite_u8_control_fixture_maps_zero_white_and_255_black() {
     )
     .await
     .expect("render 8-bit MinIsWhite PNG");
-    let (w, h, rgba) = cogzilla_codec::png::decode_png_rgba(&png).expect("decode 8-bit PNG");
-    assert_eq!((w, h), (2, 2));
-    let grays: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0]).collect();
-    assert_eq!(grays, vec![255, 0, 0, 255]);
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    #[cfg(feature = "deflate")]
+    {
+        let (w, h, rgba) = cogzilla_codec::png::decode_png_rgba(&png).expect("decode 8-bit PNG");
+        assert_eq!((w, h), (2, 2));
+        let grays: Vec<u8> = rgba.chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(grays, vec![255, 0, 0, 255]);
+    }
 
     let npy = crate::bbox::render_bbox_with_request(
         &cpu_ctx,
@@ -1123,7 +1134,7 @@ async fn cpu_render_with_semaphore_gates_heavy_and_bypasses_lightweight_renders(
     assert_eq!(sem.available_permits(), 1);
 }
 
-#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "native-io", feature = "expr-vm", not(target_arch = "wasm32")))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expr_vm_256_nearest_render_acquires_cpu_render_semaphore() {
     use std::time::Duration;

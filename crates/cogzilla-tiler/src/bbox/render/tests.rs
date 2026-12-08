@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use cogzilla_io::MemoryByteStore;
+#[cfg(feature = "expr-vm")]
+use cogzilla_kernel::ExprProgram;
 use cogzilla_kernel::{
-    ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat, PansharpenParams,
+    ColormapName, DemAlgorithm, LuptonParams, OutputFormat, PansharpenParams,
     ResampleMode, SpeckleAlgorithm, SpectralExpr,
 };
 use cogzilla_proj::CrsModel;
@@ -74,6 +76,7 @@ fn bytes_to_f32s(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn validate_and_collect_planar_bands_covers_all_styles_dedup_and_bounds() {
     // Non-planar returns empty vec when valid.
@@ -407,6 +410,7 @@ async fn render_bbox_with_geom_single_band_raw_npy_rgba_and_band_validation() {
     assert!(matches!(err, Err(TilerError::BadRequest(_))));
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn render_bbox_with_geom_zero_band_expr_skips_tile_fetch() {
     let store = MemoryByteStore::new();

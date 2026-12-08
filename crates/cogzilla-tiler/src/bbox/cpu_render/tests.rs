@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use cogzilla_codec::{DecodedBand, DecodedTile};
+#[cfg(feature = "expr-vm")]
+use cogzilla_kernel::ExprProgram;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, LuptonParams,
+    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, LuptonParams,
     OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
     fast_db_from_power,
 };
@@ -210,6 +212,7 @@ fn render_cpu_raw_f32_single_multi_rgb_and_vector_styles() {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn render_cpu_raw_f32_dem_scalar_shaded_and_terrain_with_math() {
     let elev = make_f32_band(2, 2, &[100.0, 110.0, 120.0, f32::NAN]);
@@ -274,6 +277,7 @@ fn render_cpu_raw_f32_dem_scalar_shaded_and_terrain_with_math() {
     assert_eq!([tm_vals[0], tm_vals[4], tm_vals[8]], [mr2 as f32, mg2 as f32, mb2 as f32]);
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn render_cpu_raw_f32_expr_spectral_lupton_sar_speckle_pansharpen_and_complex() {
     let b1 = make_f32_band(2, 2, &[10.0, 20.0, f32::NAN, f32::NAN]);
@@ -598,6 +602,7 @@ fn render_cpu_rgba_rgb_sar_lupton_terrain_and_dem() {
     assert_eq!(dr_rgba[15], 0);
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn render_cpu_rgba_expr_rgb_multi_run_halo_and_remaining_styles() {
     // 10x8 = 80 pixels (> RUN=64) to exercise multiple chunks in paint_rgb_band_math.

@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn expr_cache_returns_identical_program_and_respects_budget() {
     let expr = "(b1 - b2) / (b1 + b2)";
@@ -53,6 +54,7 @@ fn parse_trivial_band_ref_accepts_and_rejects_strictly() {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn build_render_style_routes_trivial_exprs_and_preserves_semantics() {
     // 1. Single trivial `b1` on Float32 -> SingleBand with ExprVm default rescale (-1, 1).
@@ -184,6 +186,7 @@ fn build_render_style_routes_trivial_exprs_and_preserves_semantics() {
     ));
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn direct_band_fast_path_is_bit_identical_to_expr_vm() {
     use std::sync::Arc;
@@ -351,6 +354,7 @@ fn split_expression_outputs_and_resolve_preset() {
     assert_eq!(resolve_expression_preset("b1 + b2"), None);
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn expr_cache_evicts_lru_without_clear_all_storm() {
     let cache: ExprCache<String> = ExprCache::new(MAX_EXPR_CACHE_ENTRIES);

@@ -917,6 +917,7 @@ async fn cog_reader_read_respects_south_up_and_rotated_geobox_affines() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "writer")]
 #[tokio::test]
 async fn cog_reader_render_geotiff_roundtrips_south_up_and_rotated_ramps_with_mask_and_overviews() {
     use cogzilla_raster::Affine2D;

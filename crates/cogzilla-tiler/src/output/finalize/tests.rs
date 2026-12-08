@@ -1,6 +1,7 @@
 use super::*;
 use crate::encode::GEOTIFF_CONTENT_TYPE;
 
+#[cfg(feature = "writer")]
 #[test]
 fn staged_geotiff_preserves_encoding_when_retype_returns_input() {
     use crate::output::select::array_in_its_type;
@@ -52,6 +53,7 @@ fn staged_geotiff_preserves_encoding_when_retype_returns_input() {
     }
 }
 
+#[cfg(feature = "writer")]
 #[test]
 fn typed_retype_from_single_strip_writes_exact_tiled_pyramid() {
     use crate::output::select::array_in_its_type;
@@ -150,6 +152,7 @@ fn finalize_image_output_auto_fmt_picks_jpeg_when_opaque_and_png_when_transparen
     assert!(png_bytes.starts_with(b"\x89PNG"));
 }
 
+#[cfg(feature = "writer")]
 #[test]
 fn finalize_image_output_non_auto_wraps_geotiff_and_passes_through_png() {
     let rgba = Bytes::from([10u8, 20, 30, 255].repeat(4));
@@ -187,6 +190,7 @@ fn finalize_image_output_non_auto_wraps_geotiff_and_passes_through_png() {
     assert_eq!(passed, fake_png);
 }
 
+#[cfg(feature = "writer")]
 #[test]
 fn finalize_image_output_with_nodata_writes_gdal_nodata_for_typed_npy_dtypes() {
     for (descr, payload, nd_str, exp_i64, exp_f64) in [
