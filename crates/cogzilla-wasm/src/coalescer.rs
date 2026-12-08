@@ -511,10 +511,8 @@ pub(crate) mod wasm_impl {
                     return Ok(true);
                 }
                 let u8arr = js_sys::Uint8Array::new(&ab);
-                let mut vec = vec![0u8; u8arr.length() as usize];
-                u8arr.copy_to(&mut vec);
                 let rr = RangeResponse {
-                    bytes: Bytes::from(vec),
+                    bytes: Bytes::from(u8arr.to_vec()),
                     etag,
                     last_modified,
                     total_size,
@@ -579,6 +577,7 @@ pub(crate) mod wasm_impl {
         let mut active = slots.len();
         let mut stream_pos = span_start;
         let mut clean_eof = false;
+        let mut chunk_buf = Vec::new();
 
         loop {
             if active == 0 || flight.is_aborted() {
@@ -593,7 +592,7 @@ pub(crate) mod wasm_impl {
             if chunk_len == 0 {
                 continue;
             }
-            let mut chunk_buf = vec![0u8; chunk_len];
+            chunk_buf.resize(chunk_len, 0);
             u8arr.copy_to(&mut chunk_buf);
 
             let chunk_start = stream_pos;

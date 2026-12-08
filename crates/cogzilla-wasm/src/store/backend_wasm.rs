@@ -143,9 +143,7 @@ async fn read_blob_slice(
         .await
         .map_err(|err| IoError::Transport(format!("Blob.arrayBuffer() failed: {err:?}")))?;
     let u8arr = js_sys::Uint8Array::new(&buf);
-    let mut vec = vec![0u8; u8arr.length() as usize];
-    u8arr.copy_to(&mut vec);
-    Ok(Bytes::from(vec))
+    Ok(Bytes::from(u8arr.to_vec()))
 }
 
 impl WasmByteStore {

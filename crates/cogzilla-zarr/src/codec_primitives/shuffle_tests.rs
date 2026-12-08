@@ -229,3 +229,28 @@ fn bench_unshuffle_unbitshuffle() {
         );
     }
 }
+
+#[test]
+fn unshuffle_and_unbitshuffle_bytes_into_reuse_dst_without_stale_bytes() {
+    let mut dst = Vec::with_capacity(2048);
+    let initial_ptr = dst.as_ptr();
+    let mut bit_scratch = Vec::new();
+
+    // First decode into dst (larger payload), then smaller payload, verifying buffer reuse and exactness.
+    for len in [1024usize, 256, 513] {
+        let src = xorshift_bytes(len);
+        for elem_size in [1usize, 2, 3, 4, 8] {
+            super::unshuffle_bytes_into(&src, &mut dst, elem_size, CHUNK_KEY).unwrap();
+            assert_eq!(dst.as_ptr(), initial_ptr);
+            assert_eq!(dst, legacy_unshuffle_bytes(&src, elem_size, CHUNK_KEY).unwrap());
+
+            super::unbitshuffle_bytes_into(&src, &mut dst, &mut bit_scratch, elem_size, CHUNK_KEY)
+                .unwrap();
+            assert_eq!(dst.as_ptr(), initial_ptr);
+            assert_eq!(
+                dst,
+                legacy_unbitshuffle_bytes(&src, elem_size, CHUNK_KEY).unwrap()
+            );
+        }
+    }
+}

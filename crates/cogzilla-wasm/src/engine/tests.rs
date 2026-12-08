@@ -1,4 +1,5 @@
 use super::*;
+use crate::build_render_plan;
 
 #[cfg(feature = "zarr")]
 #[test]
@@ -684,6 +685,50 @@ fn compile_options_accepts_raw_json_object_and_array_custom_colormap() {
                 entry.custom_colormap,
                 Some(CustomColormap::Discrete { .. })
             ));
+        });
+    }
+}
+
+#[test]
+fn compiled_handles_preparse_resample_colormap_and_pixel_selection() {
+    let engine = WasmEngine::default();
+
+    let opts: RenderOptions = serde_json::from_str(
+        r#"{"reproject":"lanczos","colormap_name":"inferno","pixel_selection":"medoid"}"#,
+    )
+    .unwrap();
+    let h = engine.compile_render_options(opts).unwrap();
+    engine.with_tables(|t| {
+        let entry = t.compiled_render_opts.get(&h).unwrap();
+        assert_eq!(entry.resample, ResampleMode::Lanczos);
+        assert_eq!(entry.colormap, Some(ColormapName::Inferno));
+        #[cfg(feature = "mosaic")]
+        assert_eq!(entry.pixel_selection, Some(Selection::Medoid));
+    });
+
+    // Omitted colormap stays None so automatic RGB selection is preserved.
+    let h_default = engine.compile_render_options(RenderOptions::default()).unwrap();
+    engine.with_tables(|t| {
+        let entry = t.compiled_render_opts.get(&h_default).unwrap();
+        assert_eq!(entry.colormap, None);
+    });
+
+    // Invalid colormap fails fast at compile time even for multi-band RGB options.
+    let bad_rgb: RenderOptions =
+        serde_json::from_str(r#"{"bidx":[1,2,3],"colormap_name":"not_a_colormap"}"#).unwrap();
+    assert!(engine.compile_render_options(bad_rgb).is_err());
+
+    #[cfg(feature = "zarr")]
+    {
+        let z_opts: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","reproject":"cubic","colormap_name":"plasma"}"#,
+        )
+        .unwrap();
+        let zh = engine.compile_zarr_options(z_opts).unwrap();
+        engine.with_tables(|t| {
+            let entry = t.compiled_zarr_opts.get(&zh).unwrap();
+            assert_eq!(entry.resample, ResampleMode::Cubic);
+            assert_eq!(entry.colormap, Some(ColormapName::Plasma));
         });
     }
 }

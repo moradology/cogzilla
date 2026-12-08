@@ -294,6 +294,16 @@ impl RenderOptions {
             .filter(|s| !s.is_empty())
             .map(parse_colormap)
             .transpose()?;
+        self.resolve_style_with_colormap(band_count, explicit_colormap)
+    }
+
+    /// Resolve a [`RenderStyle`] using a pre-parsed optional explicit [`ColormapName`],
+    /// skipping string parsing of `self.colormap`.
+    pub fn resolve_style_with_colormap(
+        &self,
+        band_count: impl FnOnce() -> u16,
+        explicit_colormap: Option<ColormapName>,
+    ) -> Result<RenderStyle, TilerError> {
 
         match self.bind_op(OpTarget::Render)? {
             BoundOp::Algorithm(def) => {
@@ -441,16 +451,13 @@ impl RenderOptions {
         &self,
         band_count: impl FnOnce() -> u16,
     ) -> Result<RenderPlan, TilerError> {
-        let style = self.resolve_style(band_count)?;
-        let format = match self
-            .format
+        let explicit_colormap = self
+            .colormap
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            Some(fmt) => parse_output_format_with_quality(fmt, self.jpeg_quality, self.webp_quality)?,
-            None => TilerOutputFormat::Raster(OutputFormat::Png),
-        };
+            .map(parse_colormap)
+            .transpose()?;
         let resample = match self
             .resample
             .as_deref()
@@ -459,6 +466,27 @@ impl RenderOptions {
         {
             Some(r) => parse_resample_mode(r)?,
             None => DEFAULT_RESAMPLE_MODE,
+        };
+        self.into_render_plan_with_parsed(band_count, explicit_colormap, resample)
+    }
+
+    /// Build a [`RenderPlan`] using pre-parsed `explicit_colormap` and `resample`, skipping
+    /// repeated string parsing of `self.colormap` and `self.resample`.
+    pub fn into_render_plan_with_parsed(
+        &self,
+        band_count: impl FnOnce() -> u16,
+        explicit_colormap: Option<ColormapName>,
+        resample: ResampleMode,
+    ) -> Result<RenderPlan, TilerError> {
+        let style = self.resolve_style_with_colormap(band_count, explicit_colormap)?;
+        let format = match self
+            .format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(fmt) => parse_output_format_with_quality(fmt, self.jpeg_quality, self.webp_quality)?,
+            None => TilerOutputFormat::Raster(OutputFormat::Png),
         };
         let color_formula = self
             .color_formula
