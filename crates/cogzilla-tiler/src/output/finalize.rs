@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use cogzilla_kernel::OutputFormat;
-use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+use crate::shims::GeoTiffWriteOptions;
 
 use crate::encode::{GEOTIFF_CONTENT_TYPE, encode_auto_image};
 use crate::output::select::wrap_geotiff_fmt_with_nodata;

@@ -145,6 +145,7 @@ pub(crate) mod gpu_impl;
 pub(crate) mod gpu_zonal;
 pub(crate) mod options;
 pub(crate) mod reader;
+pub(crate) mod shims;
 pub(crate) mod work;
 #[cfg(feature = "zonal")]
 pub(crate) mod zonal_native;
@@ -161,6 +162,7 @@ pub mod band_stats;
 pub use band_stats::CoverageModel;
 pub mod bbox;
 pub mod cog;
+#[cfg(feature = "vector")]
 pub mod contours;
 pub mod dispatch;
 pub mod encode;
@@ -181,6 +183,7 @@ pub mod stac;
 #[cfg(feature = "zonal")]
 pub mod statistics;
 pub mod style;
+#[cfg(feature = "vector")]
 pub mod vector;
 #[cfg(feature = "zarr")]
 pub mod zarr;
@@ -272,16 +275,19 @@ pub use cogzilla_io::{
 pub use cogzilla_codec::{CodecError, compress_brotli, compress_gzip, decompress_gzip_limited};
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 pub use cogzilla_kernel::pixel_selection::{PixelSelectionError, Selected, Selection};
+#[cfg(feature = "expr-vm")]
 pub use cogzilla_kernel::point_expr::Program as PointExprProgram;
 pub use cogzilla_kernel::{
     empty_terrain_tile_bytes, empty_tile_bytes, encode_npy_typed_f64,
     wrap_raw_f32_as_npy_with_mask,
 };
+#[cfg(feature = "vector")]
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, LuptonParams,
+    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, LuptonParams,
     OutputFormat, PansharpenParams, ResampleMode, SpectralExpr,
 };
+pub use crate::shims::{ExprProgram, GeoTiffWriteOptions};
 pub use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 pub use cogzilla_proj::{mercator_to_lonlat_deg, normalize_geographic_lon, tile_bounds_3857};
 pub use cogzilla_proj::{Crs, CrsModel, LonSpan, ProjError, TileCoord, WEB_MERCATOR_MAX_LAT};
@@ -292,7 +298,9 @@ pub use cogzilla_raster::{
 };
 pub use cogzilla_rt::work::CancelTrigger;
 pub use cogzilla_rt::{WorkingMemoryBudget, WorkingMemoryLease, WorkingMemorySite, telemetry, text};
-pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, TiffError, geotiff};
+pub use cogzilla_tiff::{Compression, IfdMeta, Predictor, RpcCoeffs, TiffError};
+#[cfg(feature = "writer")]
+pub use cogzilla_tiff::geotiff;
 pub use cogzilla_tms::{
     ALL_TMS, GeoBox, TileMatrixDef, TmsDef, TmsError, auto_utm_epsg, get_tms_def_json, lookup_tms,
     lookup_tms_or_err,

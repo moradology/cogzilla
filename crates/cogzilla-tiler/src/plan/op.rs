@@ -1,6 +1,7 @@
 //! Single-source-of-truth operation metadata for [`crate::plan::RenderStyle`].
 
-use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, SpectralExpr};
+use crate::shims::ExprProgram;
+use cogzilla_kernel::{ColormapName, OutputFormat, SpectralExpr};
 
 use crate::plan::RenderStyle;
 

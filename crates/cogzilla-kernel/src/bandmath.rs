@@ -240,5 +240,5 @@ fn preset_ops(expr: &str) -> Option<Vec<crate::expr_vm::Op>> {
     crate::expr_vm::ExprProgram::compile(expr).ok().map(|program| program.ops)
 }
 
-#[cfg(all(test, feature = "expr-vm"))]
+#[cfg(test)]
 mod tests;

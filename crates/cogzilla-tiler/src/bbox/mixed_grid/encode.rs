@@ -5,7 +5,8 @@
 use std::sync::atomic::Ordering;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use cogzilla_kernel::{ColorFormula, CustomColormap, ExprProgram, OutputFormat};
+use crate::shims::ExprProgram;
+use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat};
 
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;

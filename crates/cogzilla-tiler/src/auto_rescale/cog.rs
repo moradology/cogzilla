@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use cogzilla_io::{CoarseBlockSample, OpenedCog};
-use cogzilla_kernel::{ExprProgram, SpectralExpr};
+use crate::shims::{ExprProgram, expr_has_where};
+use cogzilla_kernel::SpectralExpr;
 
 use super::{MAX_SKETCH_SAMPLES, apply_unscale_val};
 use crate::error::TilerError;
@@ -317,7 +318,7 @@ fn eval_channel_from_band_vals(ch: &AutoChannel, stack_vals: &[Option<f64>]) -> 
             }
         }
         AutoChannel::Expr { prog, .. } => {
-            let allow_missing = prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where);
+            let allow_missing = expr_has_where(prog);
             let max_b = prog.used_bands.iter().copied().max().unwrap_or(0) as usize;
             let mut args = vec![f32::NAN; max_b];
             let mut any_valid = false;
@@ -467,7 +468,7 @@ pub fn sample_channel_from_preloaded(
 
     let allow_missing = matches!(
         ch,
-        AutoChannel::Expr { prog, .. } if prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where)
+        AutoChannel::Expr { prog, .. } if expr_has_where(prog)
     );
     let max_stack_b = band_map.iter().map(|&(sb, _, _)| sb).max().unwrap_or(0) as usize;
     let mut stack_vals = vec![None; max_stack_b];

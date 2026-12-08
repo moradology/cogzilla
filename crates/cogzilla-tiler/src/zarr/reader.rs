@@ -610,6 +610,15 @@ impl<S: ByteStore> ZarrReader<S> {
     ) -> Result<EncodedOutput, TilerError> {
         let target_geobox = ValidatedGrid::try_new(geobox)?.padded_geobox(plan.buffer_px)?;
         ValidatedGrid::try_new(&target_geobox)?.require_north_up("ZarrReader::render")?;
+        #[cfg(not(feature = "vector"))]
+        {
+            let _ = (target_geobox, geojson_crs);
+            return Err(TilerError::BadRequest(
+                "vector/contour extraction requires the `vector` feature".into(),
+            ));
+        }
+        #[cfg(feature = "vector")]
+        {
         let Some(vector) = crate::vector::extract_vector_spec(plan) else {
             return Err(TilerError::BadRequest(
                 "render_vector_in_crs requires RenderStyle::Vector".into(),
@@ -645,6 +654,7 @@ impl<S: ByteStore> ZarrReader<S> {
             &sample_geobox,
             geojson_crs,
         )
+        }
     }
 
     /// Render a [`RenderStyle::Vector`] plan, encoding GeoJSON coordinates in `geojson_crs`

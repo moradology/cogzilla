@@ -24,7 +24,7 @@ use crate::band_stats::{compute_f32_band_stats_with_gpu, gpu_band_stats_to_json}
 use crate::gpu::{BboxCoordSource, GpuBboxBands, GpuBboxOutput, GpuBboxResult};
 use crate::plan::{PointResult, RenderPath};
 use crate::point_batch::ZarrPointProjection;
-use crate::vector::DEFAULT_CONTOUR_MAX_SIZE;
+use crate::shims::DEFAULT_CONTOUR_MAX_SIZE;
 use crate::zarr::ctx::{ZarrExecCtx, ZarrVarCtx};
 use crate::zarr::grid_plan::build_zarr_tile_plan;
 #[cfg(feature = "zonal")]

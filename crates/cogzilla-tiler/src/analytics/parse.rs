@@ -1,7 +1,7 @@
 //! Body parsing, expression evaluation, band selection, and response assembly for batch
 //! point and profile endpoints.
 
-use cogzilla_kernel::point_expr::Program as PointProgram;
+use crate::shims::PointProgram;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::SpectralExpr;
 

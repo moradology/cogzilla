@@ -7,15 +7,19 @@ use std::sync::Arc;
 use cogzilla_io::{MaybeSend, MaybeSync};
 use cogzilla_kernel::{ColormapName, ComplexMode, OutputFormat};
 use cogzilla_raster::SampleType;
+#[cfg(feature = "writer")]
 use cogzilla_tiff::geotiff::{
-    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
+    GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec,
     try_write_geotiff_affine_with_options,
 };
+use crate::shims::GeoTiffWriteOptions;
 use cogzilla_tms::GeoBox;
 #[cfg(feature = "zonal")]
 use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
 
-use crate::buffer::{BandBuffer, BandMeta, RasterBuffer, RasterPlanes, RasterStorage};
+#[cfg(feature = "writer")]
+use crate::buffer::{BandBuffer, RasterStorage};
+use crate::buffer::{BandMeta, RasterBuffer, RasterPlanes};
 use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
 use crate::error::TilerError;
 use crate::output::product::ValidatedProduct;
@@ -455,6 +459,15 @@ pub(crate) fn encode_geotiff_f32_chw_output(
     options: GeoTiffWriteOptions,
     path: RenderPath,
 ) -> Result<EncodedOutput, TilerError> {
+    #[cfg(not(feature = "writer"))]
+    {
+        let _ = (geobox, bbox, epsg, raw, sample_type, nodata, return_mask, options, path);
+        return Err(TilerError::BadRequest(
+            "GeoTIFF encoding requires the `writer` feature".into(),
+        ));
+    }
+    #[cfg(feature = "writer")]
+    {
     let grid_spec = cogzilla_tiff::geotiff::GeoTiffGridSpec {
         width: geobox.width,
         height: geobox.height,
@@ -490,10 +503,11 @@ pub(crate) fn encode_geotiff_f32_chw_output(
         content_type: crate::encode::GEOTIFF_CONTENT_TYPE,
         path,
     })
+    }
 }
 
 /// Encode raw little-endian CHW `f64` bytes into a typed GeoTIFF [`EncodedOutput`].
-#[cfg(feature = "stac")]
+#[cfg(all(feature = "stac", feature = "writer"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_geotiff_f64_chw_output(
     geobox: &GeoBox,
@@ -551,6 +565,15 @@ pub(crate) fn prepare_vector_read(
     target_geobox: &GeoBox,
     plan: &RenderPlan,
 ) -> Result<(GeoBox, ReadOpts), TilerError> {
+    #[cfg(not(feature = "vector"))]
+    {
+        let _ = (target_geobox, plan);
+        return Err(TilerError::BadRequest(
+            "vector/contour extraction requires the `vector` feature".into(),
+        ));
+    }
+    #[cfg(feature = "vector")]
+    {
     let Some(vector) = crate::vector::extract_vector_spec(plan) else {
         unreachable!("prepare_vector_read called with non-Vector RenderStyle");
     };
@@ -568,6 +591,7 @@ pub(crate) fn prepare_vector_read(
         ortho: plan.ortho.clone(),
     };
     Ok((sample_geobox, read_opts))
+    }
 }
 
 /// Encode a single-band [`RasterBuffer`] into MVT / GeoJSON vector output for `plan`.
@@ -582,6 +606,15 @@ pub(crate) fn encode_vector_from_buffer(
     sample_geobox: &GeoBox,
     plan: &RenderPlan,
 ) -> Result<EncodedOutput, TilerError> {
+    #[cfg(not(feature = "vector"))]
+    {
+        let _ = (buf, target_geobox, clip_bbox, sample_geobox, plan);
+        return Err(TilerError::BadRequest(
+            "vector/contour extraction requires the `vector` feature".into(),
+        ));
+    }
+    #[cfg(feature = "vector")]
+    {
     let Some(vector) = crate::vector::extract_vector_spec(plan) else {
         unreachable!("encode_vector_from_buffer called with non-Vector RenderStyle");
     };
@@ -590,6 +623,7 @@ pub(crate) fn encode_vector_from_buffer(
         .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
     let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
     vector.encode(grid_vals, target_geobox, clip_bbox, sample_geobox, None)
+    }
 }
 
 /// Reject render requests whose dimensions exceed [`MAX_GEOTIFF_RENDER_DIM`].
@@ -621,6 +655,7 @@ pub(crate) fn geobox_geotiff_epsg(geobox: &GeoBox) -> Result<u16, TilerError> {
     })
 }
 
+#[cfg(feature = "writer")]
 fn raster_planes_geotiff_sample(planes: &RasterPlanes) -> Result<GeoTiffSample, TilerError> {
     match planes {
         RasterPlanes::Bool(_) | RasterPlanes::U8(_) => Ok(GeoTiffSample::U8),
@@ -651,6 +686,7 @@ fn write_raster_planes_le(out: &mut bytes::BytesMut, planes: &RasterPlanes, coun
     }
 }
 
+#[cfg(feature = "writer")]
 fn write_mask_plane_le(out: &mut bytes::BytesMut, alpha: &[u8], sample: GeoTiffSample) {
     match sample {
         GeoTiffSample::U8 => {
@@ -711,6 +747,15 @@ fn encode_geotiff_from_buffer(
     opts: GeoTiffWriteOptions,
     return_mask: bool,
 ) -> Result<EncodedOutput, TilerError> {
+    #[cfg(not(feature = "writer"))]
+    {
+        let _ = (buf, opts, return_mask);
+        return Err(TilerError::BadRequest(
+            "GeoTIFF encoding requires the `writer` feature".into(),
+        ));
+    }
+    #[cfg(feature = "writer")]
+    {
     let w = buf.width();
     let h = buf.height();
     let n = buf.pixels();
@@ -835,6 +880,7 @@ fn encode_geotiff_from_buffer(
         content_type: "image/tiff; application=geotiff",
         path: RenderPath::Generic,
     })
+    }
 }
 
 /// Generic fallback encoder turning a [`RasterBuffer`] into [`EncodedOutput`] according to `plan`.

@@ -17,7 +17,7 @@ use super::sampler::BboxSampler;
 /// channel without a value is left as it is. Kept out of line, away from the other renders.
 #[inline(never)]
 fn paint_rgb_band_math(
-    progs: &[cogzilla_kernel::ExprProgram; 3],
+    progs: &[crate::shims::ExprProgram; 3],
     all_srcs: &[Vec<BandSource<'_>>],
     sampler: &BboxSampler<'_>,
     rescale_min: [f32; 3],
@@ -129,7 +129,7 @@ impl<'a> ThreePlaneWriter<'a> {
 fn with_dem_src<R>(
     sampler: &BboxSampler<'_>,
     band_1based: u16,
-    math: Option<&cogzilla_kernel::ExprProgram>,
+    math: Option<&crate::shims::ExprProgram>,
     f: impl FnOnce(&cogzilla_kernel::BandSource<'_>) -> R,
 ) -> R {
     let refs = sampler.band_refs(band_1based);

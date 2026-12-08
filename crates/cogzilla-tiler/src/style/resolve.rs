@@ -4,7 +4,8 @@ use std::borrow::Cow;
 #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 use std::sync::OnceLock;
 
-use cogzilla_kernel::{ColormapName, ExprProgram, ResampleMode, SpectralExpr};
+use crate::shims::ExprProgram;
+use cogzilla_kernel::{ColormapName, ResampleMode, SpectralExpr};
 use cogzilla_raster::{ComplexMode, SampleType};
 
 use crate::algorithms::{AlgorithmDef, AlgorithmId, DemParams, lookup_algorithm, resolve_dem_spec};
@@ -82,12 +83,20 @@ pub(crate) fn resolve_expression_preset(raw: &str) -> Option<SpectralExpr> {
 /// Lower a single-output [`SpectralExpr`] preset into a compiled [`ExprProgram`].
 /// Returns `None` for multi-output presets (e.g. `SarRgb`).
 pub(crate) fn preset_program(preset: SpectralExpr) -> Option<ExprProgram> {
-    let ops = preset.to_ops()?;
-    Some(ExprProgram::from_pointwise_ops(
-        ops.to_vec(),
-        (1..=preset.required_bands() as u16).collect(),
-        16,
-    ))
+    #[cfg(feature = "expr-vm")]
+    {
+        let ops = preset.to_ops()?;
+        Some(ExprProgram::from_pointwise_ops(
+            ops.to_vec(),
+            (1..=preset.required_bands() as u16).collect(),
+            16,
+        ))
+    }
+    #[cfg(not(feature = "expr-vm"))]
+    {
+        let _ = preset;
+        None
+    }
 }
 
 /// Split a `;`-delimited multi-output expression into trimmed, non-empty sub-expressions,

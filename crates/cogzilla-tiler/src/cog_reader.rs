@@ -31,7 +31,7 @@ use crate::reader::DatasetReader;
 use crate::{plan::{DatasetStatistics, DatasetStatsOpts}, reader::json_to_band_stats};
 #[cfg(feature = "zonal")]
 use crate::statistics::compute_statistics_with_options_and_ortho;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "vector", not(target_arch = "wasm32")))]
 use crate::vector::sample_cog_scalar_grid_with_ortho;
 
 /// Cheaply cloneable COG dataset reader backed by any [`CogBlockStore`] (`CogStore`,
@@ -563,6 +563,15 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
     plan: &RenderPlan,
     nodata_override: Option<f64>,
 ) -> Result<EncodedOutput, TilerError> {
+    #[cfg(not(feature = "vector"))]
+    {
+        let _ = (ctx, cogs, geobox, tile_bbox, plan, nodata_override);
+        Err(TilerError::BadRequest(
+            "vector/contour extraction requires the `vector` feature".into(),
+        ))
+    }
+    #[cfg(feature = "vector")]
+    {
     let Some(vector) = crate::vector::extract_vector_spec(plan) else {
         unreachable!("ValidatedProduct::Vector* guarantees RenderStyle::Vector");
     };
@@ -596,6 +605,7 @@ pub(crate) async fn render_cog_vector<S: CogBlockStore>(
     )
     .await?;
     vector.encode(grid_vals, geobox, tile_bbox, &sample_geobox, None)
+    }
 }
 
 impl<S: CogBlockStore> DatasetReader for CogReader<S> {

@@ -9,7 +9,7 @@ use cogzilla_kernel::png_fast::{
 };
 use cogzilla_kernel::webp_fast::{encode_webp_rgb, encode_webp_rgba};
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+use crate::shims::GeoTiffWriteOptions;
 
 use crate::plan::RenderStyle;
 
@@ -435,14 +435,22 @@ pub fn npy_as_geotiff(
     mask: bool,
     options: GeoTiffWriteOptions,
 ) -> Option<Bytes> {
-    cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_options(npy, bounds, epsg, mask, options)
+    #[cfg(feature = "writer")]
+    {
+        cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_options(npy, bounds, epsg, mask, options)
+    }
+    #[cfg(not(feature = "writer"))]
+    {
+        let _ = (npy, bounds, epsg, mask, options);
+        None
+    }
 }
 
 mod compat {
     use bytes::Bytes;
     use cogzilla_kernel::jpeg_fast::encode_jpeg_gray;
     use cogzilla_kernel::{ColorFormula, OutputFormat};
-    use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+    use crate::shims::GeoTiffWriteOptions;
 
     use super::{
         GEOTIFF_CONTENT_TYPE, encode_rgba_output, encode_rgba_output_colour, grey_png,

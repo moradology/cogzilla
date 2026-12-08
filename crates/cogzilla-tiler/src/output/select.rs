@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_raster::SampleType;
-use cogzilla_tiff::geotiff::GeoTiffWriteOptions;
+use crate::shims::GeoTiffWriteOptions;
 
 use crate::algorithm_math::expression_parts;
 use crate::array_type::astype;
@@ -150,21 +150,34 @@ pub fn array_in_its_type_rounded(
     rounding: Option<fn(f64) -> f64>,
     tiff_options: GeoTiffWriteOptions,
 ) -> Bytes {
+    #[cfg(feature = "writer")]
     let fallback = |data| cogzilla_tiff::geotiff::reencode_staged_geotiff_if_needed(data, tiff_options);
+    #[cfg(not(feature = "writer"))]
+    let fallback = |data| {
+        let _ = tiff_options;
+        data
+    };
     let Some(kind) = kind else { return fallback(data) };
     let prepare = |v: f64| match rounding {
         Some(round) => astype(kind, round(v)),
         None => v,
     };
     let typed = if data.starts_with(b"II*\0") || data.starts_with(b"II+\0") {
-        cogzilla_tiff::geotiff::retype_f32_geotiff_with_options(
-            &data,
-            kind,
-            mask,
-            nodata_fill,
-            prepare,
-            tiff_options,
-        )
+        #[cfg(feature = "writer")]
+        {
+            cogzilla_tiff::geotiff::retype_f32_geotiff_with_options(
+                &data,
+                kind,
+                mask,
+                nodata_fill,
+                prepare,
+                tiff_options,
+            )
+        }
+        #[cfg(not(feature = "writer"))]
+        {
+            None
+        }
     } else {
         cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, prepare)
     };
@@ -227,8 +240,10 @@ mod compat {
     use bytes::Bytes;
     use cogzilla_kernel::{OutputFormat, ResampleMode};
     use cogzilla_raster::SampleType;
+    use crate::shims::GeoTiffWriteOptions;
+    #[cfg(feature = "writer")]
     use cogzilla_tiff::geotiff::{
-        GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
+        encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
     };
 
     use super::{data_band_count, miniswhite_visual_max, supports_exact_f64_resample};
@@ -558,6 +573,12 @@ mod compat {
         tiff_options: GeoTiffWriteOptions,
     ) -> Bytes {
         if ct == GEOTIFF_CONTENT_TYPE {
+            #[cfg(not(feature = "writer"))]
+            {
+                let _ = (data, fmt, w, h, bbox, epsg, return_mask, nodata, tiff_options);
+                return Bytes::new();
+            }
+            #[cfg(feature = "writer")]
             if matches!(fmt, OutputFormat::NpyF64) {
                 cogzilla_tiff::geotiff::encode_geotiff_from_npy_with_nodata_and_options(
                     &data,

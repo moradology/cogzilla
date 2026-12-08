@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use cogzilla_io::{CoarseBlockSample, OpenedCog};
-use cogzilla_kernel::{ExprProgram, SpectralExpr};
+use crate::shims::ExprProgram;
+use cogzilla_kernel::SpectralExpr;
 use cogzilla_raster::SampleType;
 
 use crate::algorithms::lookup_algorithm;

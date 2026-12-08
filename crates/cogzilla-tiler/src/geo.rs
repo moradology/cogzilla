@@ -707,9 +707,7 @@ impl PixelFootprint {
                 // Clip in cell-local coordinates to avoid cancellation at large raster offsets.
                 let ring =
                     corners.map(|[x, y]| [x + (u - f64::from(col)) + 0.5, y + (v - f64::from(row)) + 0.5]);
-                let clipped =
-                    cogzilla_kernel::vector::mvt::sutherland_hodgman_clip_ring(&ring, 0., 0., 1., 1.);
-                let area = 0.5 * cogzilla_kernel::vector::shoelace_2x_f64(&clipped).abs();
+                let area = unit_square_overlap_area(&ring);
                 (area > 0.0).then_some((col, row, area))
             })
         })
@@ -864,6 +862,55 @@ pub(crate) fn project_dst_to_ifd_uv(
     } else {
         (f64::NAN, f64::NAN)
     }
+}
+
+#[cfg(feature = "vector")]
+#[inline]
+fn unit_square_overlap_area(ring: &[[f64; 2]]) -> f64 {
+    let clipped = cogzilla_kernel::vector::mvt::sutherland_hodgman_clip_ring(ring, 0., 0., 1., 1.);
+    0.5 * cogzilla_kernel::vector::shoelace_2x_f64(&clipped).abs()
+}
+
+#[cfg(not(feature = "vector"))]
+fn unit_square_overlap_area(ring: &[[f64; 2]]) -> f64 {
+    let mut poly: Vec<[f64; 2]> = ring.to_vec();
+    let clip_axis = |pts: &[[f64; 2]], inside: &dyn Fn([f64; 2]) -> bool, intersect: &dyn Fn([f64; 2], [f64; 2]) -> [f64; 2]| -> Vec<[f64; 2]> {
+        if pts.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(pts.len() + 1);
+        let mut prev = *pts.last().unwrap_or(&pts[0]);
+        let mut prev_in = inside(prev);
+        for &curr in pts {
+            let curr_in = inside(curr);
+            if curr_in {
+                if !prev_in {
+                    out.push(intersect(prev, curr));
+                }
+                out.push(curr);
+            } else if prev_in {
+                out.push(intersect(prev, curr));
+            }
+            prev = curr;
+            prev_in = curr_in;
+        }
+        out
+    };
+    let lerp = |a: [f64; 2], b: [f64; 2], t: f64| [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+    poly = clip_axis(&poly, &|p| p[0] >= 0.0, &|a, b| lerp(a, b, (0.0 - a[0]) / (b[0] - a[0])));
+    poly = clip_axis(&poly, &|p| p[0] <= 1.0, &|a, b| lerp(a, b, (1.0 - a[0]) / (b[0] - a[0])));
+    poly = clip_axis(&poly, &|p| p[1] >= 0.0, &|a, b| lerp(a, b, (0.0 - a[1]) / (b[1] - a[1])));
+    poly = clip_axis(&poly, &|p| p[1] <= 1.0, &|a, b| lerp(a, b, (1.0 - a[1]) / (b[1] - a[1])));
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    0.5 * sum.abs()
 }
 
 #[cfg(test)]
