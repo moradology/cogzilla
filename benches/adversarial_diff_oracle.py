@@ -73,20 +73,16 @@ from oracle_lib import (
     compare_geotiffs,
     compare_images,
     compare_npy,
+    ensure_dtype_fixtures,
     first_json_diff,
     geometry_stats_checks,
     lonlat_to_tile,
+    pick_free_port,
     read_with_validity_band,
     require_nonzero_cases,
     same_place,
     wait_ready,
 )
-
-
-def pick_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
 
 
 def q(path: Path) -> str:
@@ -3147,7 +3143,7 @@ def start_cogzilla(bin_path: Path, port: int, cpu_only: bool) -> subprocess.Pope
     env.setdefault("COGZILLA_TRUST_PROXY_HEADERS", "true")
     if cpu_only:
         env["COGZILLA_GPU_POLICY"] = "never"
-    else:
+    elif env.get("COGZILLA_GPU_POLICY", "").lower() == "never":
         env.pop("COGZILLA_GPU_POLICY", None)
     return subprocess.Popen(
         [str(bin_path), "--bind", f"127.0.0.1:{port}", "--cache-mb", "256"],
@@ -10736,6 +10732,7 @@ def main() -> int:
                 tiled=True, blockxsize=256, blockysize=256,
             ) as dst:
                 dst.write(g360_data, 1)
+        ensure_dtype_fixtures(DTYPES)
         s = build_synthetic_fixtures(tmp_dir / "synth")
         tt_app = tmp_dir / "_tt_app.py"
         tt_app.write_text(

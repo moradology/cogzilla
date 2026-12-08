@@ -52,13 +52,13 @@ import mercantile
 import psutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oracle_lib import measure_images, wait_ready
+from oracle_lib import measure_images, pick_free_port, wait_ready
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "benches" / "results" / "s3"
 COGZILLA_BIN = ROOT / "target" / "release" / "cogzilla-server"
 
-PORTS = {"cogzilla": 18811, "titiler": 18812}
+PORTS: dict[str, int] = {}
 
 S2 = "s3://sentinel-cogs/sentinel-s2-l2a-cogs/13/T/EE/2024/9/S2A_13TEE_20240929_0_L2A"
 S2_ITEM = (
@@ -612,8 +612,16 @@ def main():
     ap.add_argument("--duration", type=float, default=8.0, help="seconds per hot load step")
     ap.add_argument("--titiler-workers", type=int, default=os.cpu_count())
     ap.add_argument("--cache-mb", type=int, default=512, help="cogzilla --cache-mb")
+    ap.add_argument("--port-cw", type=int, default=None, help="cogzilla port (default: COGZILLA_PORT env or free port)")
+    ap.add_argument("--port-tt", type=int, default=None, help="TiTiler port (default: TITILER_PORT env or free port)")
     ap.add_argument("--run-id", default=time.strftime("%Y%m%d-%H%M%S"))
     args = ap.parse_args()
+    PORTS["cogzilla"] = args.port_cw or (
+        int(os.environ["COGZILLA_PORT"]) if os.environ.get("COGZILLA_PORT") else pick_free_port()
+    )
+    PORTS["titiler"] = args.port_tt or (
+        int(os.environ["TITILER_PORT"]) if os.environ.get("TITILER_PORT") else pick_free_port()
+    )
     args.workloads = [w for w in args.workloads.split(",") if w]
     args.servers = [x for x in args.servers.split(",") if x]
     args.concurrency = [int(c) for c in args.concurrency.split(",")]

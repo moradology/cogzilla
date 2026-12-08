@@ -1146,16 +1146,17 @@ class OracleLibTests(unittest.TestCase):
     def test_bench_scripts_reuse_shared_oracle_lib_helpers(self):
         benches_dir = Path(__file__).resolve().parent
         expectations = {
-            "parity_gauntlet.py": ("lonlat_to_tile", "measure_images", "time_request", "write_cog"),
+            "parity_gauntlet.py": ("lonlat_to_tile", "measure_images", "pick_free_port", "time_request", "write_cog"),
             "pgstac_baseline.py": ("measure_images", "sample_tiles"),
             "pgstac_lean_check.py": ("sample_tiles",),
-            "s3_bench.py": ("measure_images", "wait_ready"),
-            "adversarial_diff_oracle.py": ("lonlat_to_tile",),
+            "projection_oracle.py": ("pick_free_port", "wait_ready"),
+            "s3_bench.py": ("measure_images", "pick_free_port", "wait_ready"),
+            "adversarial_diff_oracle.py": ("ensure_dtype_fixtures", "lonlat_to_tile", "pick_free_port"),
             "zarr_parity_oracle.py": ("http_request",),
             "zarr_bench.py": ("http_request",),
             "generate_fixtures.py": ("write_cog",),
             "generate_landsat_sar_fixtures.py": ("write_cog",),
-            "titiler_diff_oracle.py": ("write_cog",),
+            "titiler_diff_oracle.py": ("ensure_dtype_fixtures", "pick_free_port"),
         }
         for filename, symbols in expectations.items():
             src = (benches_dir / filename).read_text()
@@ -1295,6 +1296,120 @@ class OracleLibTests(unittest.TestCase):
         off[:, :, 4:] = 900.0
         ok_off, _ = olib.compare_arrays(npy(off), npy(ref), masked=False)
         self.assertFalse(ok_off)
+
+    @unittest.skipIf(toracle is None or np is None or Image is None, "titiler_diff_oracle, numpy, or PIL not installed")
+    def test_titiler_png_mask_rejects_wrong_pixels_with_matching_alpha(self):
+        # Negative control (#950): identical shape and opaque alpha mask, but wrong RGB pixels
+        # must fail `png_mask` (previously min_psnr=0.0 ignored pixel content completely).
+        def to_resp(rgb):
+            arr = np.full((16, 16, 4), [*rgb, 255], dtype=np.uint8)
+            buf = io.BytesIO()
+            Image.fromarray(arr, mode="RGBA").save(buf, format="PNG")
+            return SimpleNamespace(content=buf.getvalue(), headers={})
+
+        good_a = to_resp([40, 80, 120])
+        good_b = to_resp([40, 80, 120])
+        wrong = to_resp([200, 10, 10])
+
+        ok_same, note_same = toracle.evaluate_response("png_mask", "/cog/tiles/12/657/1582.png", good_a, good_b)
+        self.assertTrue(ok_same, note_same)
+
+        ok_wrong, note_wrong = toracle.evaluate_response("png_mask", "/cog/tiles/12/657/1582.png", good_a, wrong)
+        self.assertFalse(ok_wrong, f"expected wrong-pixel PNG to fail png_mask, got pass: {note_wrong}")
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_compare_arrays_tightened_tolerances_and_negative_controls(self):
+        def npy(arr: np.ndarray) -> bytes:
+            buf = io.BytesIO()
+            np.save(buf, arr)
+            return buf.getvalue()
+
+        # Float band mean: 1.5% drift fails tightened default rtol=0.01 (used to pass at 0.02).
+        fa = np.full((1, 8, 8), 100.0, dtype=np.float32)
+        fb = np.full((1, 8, 8), 101.5, dtype=np.float32)
+        self.assertFalse(olib.compare_arrays(npy(fa), npy(fb), masked=False)[0])
+        # Explicit looser rtol still works when justified by caller.
+        self.assertTrue(olib.compare_arrays(npy(fa), npy(fb), masked=False, rtol=0.02)[0])
+
+        # Integer band: 85% equal (15% wrong) fails tightened default min_same_pct=95.0 (used to pass at 75%).
+        ia = np.full((2, 10, 10), 50, dtype=np.uint8)
+        ia[1] = 255
+        ib = ia.copy()
+        ib[0, :15 // 10, :] = 120  # 10 pixels wrong
+        ib[0, 1, :5] = 120  # 15/100 pixels wrong -> 85% equal
+        self.assertFalse(olib.compare_arrays(npy(ia), npy(ib))[0])
+        self.assertTrue(olib.compare_arrays(npy(ia), npy(ib), min_same_pct=80.0)[0])
+
+        # Smooth integer band: 7% relative MAE fails tightened default smooth_max_pct=5.0 (used to pass at 10%).
+        sa = np.full((2, 10, 10), 100, dtype=np.uint8)
+        sa[1] = 255
+        sb = sa.copy()
+        sb[0] = 107
+        self.assertFalse(olib.compare_arrays(npy(sa), npy(sb), smooth=True)[0])
+        self.assertTrue(olib.compare_arrays(npy(sa), npy(sb), smooth=True, smooth_max_pct=10.0)[0])
+
+    def test_stats_diff_tightened_tolerances_and_negative_controls(self):
+        base = {
+            "b1": {
+                "mean": 100.0,
+                "std": 10.0,
+                "count": 1000,
+                "valid_pixels": 1000,
+                "masked_pixels": 200,
+                "valid_percent": 83.33,
+                "histogram": [[500, 500], [0.0, 50.0, 100.0]],
+            }
+        }
+        # 3.5% mean drift fails tightened default rel_tol=0.02 (used to pass at 5%).
+        drift_mean = json.loads(json.dumps(base))
+        drift_mean["b1"]["mean"] = 103.5
+        self.assertIsNotNone(olib.stats_diff(drift_mean, base))
+        self.assertIsNone(olib.stats_diff(drift_mean, base, rel_tol=0.05))
+
+        # 1.5-unit drift on a small value fails tightened default abs_tol=1.0 (used to pass at 2.0).
+        small_ref = {"b1": {"mean": 0.0}}
+        small_bad = {"b1": {"mean": 1.5}}
+        self.assertIsNotNone(olib.stats_diff(small_bad, small_ref))
+        self.assertIsNone(olib.stats_diff(small_bad, small_ref, abs_tol=2.0))
+
+        # Histogram L1 = 0.07 fails tightened default hist_l1_tol=0.05 (used to pass at 0.08).
+        drift_hist = json.loads(json.dumps(base))
+        drift_hist["b1"]["histogram"] = [[535, 465], [0.0, 50.0, 100.0]]
+        self.assertIsNotNone(olib.stats_diff(drift_hist, base))
+        self.assertIsNone(olib.stats_diff(drift_hist, base, hist_l1_tol=0.08))
+
+    def test_pick_free_port_and_issue_950_invariants(self):
+        port = olib.pick_free_port()
+        self.assertIsInstance(port, int)
+        self.assertGreater(port, 0)
+        self.assertLess(port, 65536)
+
+        benches_dir = Path(__file__).resolve().parent
+        # No remaining hardcoded 18811/18812/18801/18802 ports in the oracle/bench scripts.
+        for name in (
+            "projection_oracle.py",
+            "s3_bench.py",
+            "parity_gauntlet.py",
+            "titiler_diff_oracle.py",
+            "adversarial_diff_oracle.py",
+        ):
+            src = (benches_dir / name).read_text()
+            for legacy_port in ("18811", "18812", "18801", "18802"):
+                self.assertNotIn(legacy_port, src, f"Hardcoded port {legacy_port} found in {name}")
+
+        # titiler_diff_oracle.py must not use min_psnr=0.0 or a status_4xx case.
+        tt_src = (benches_dir / "titiler_diff_oracle.py").read_text()
+        self.assertNotIn("min_psnr=0.0", tt_src)
+        self.assertNotIn(', "status_4xx")', tt_src)
+
+        # adversarial_diff_oracle.py must generate its own dtypes/ fixtures.
+        adv_src = (benches_dir / "adversarial_diff_oracle.py").read_text()
+        self.assertIn("ensure_dtype_fixtures(DTYPES)", adv_src)
+
+        # diff-oracle CI workflow must run --check-cpu-vs-gpu.
+        wf_path = benches_dir.parent / ".github" / "workflows" / "diff-oracle.yml"
+        wf_src = wf_path.read_text()
+        self.assertIn("--check-cpu-vs-gpu", wf_src)
 
 
 if __name__ == "__main__":

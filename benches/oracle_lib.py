@@ -13,6 +13,7 @@ import io
 import json
 import math
 import os
+import socket
 import time
 import urllib.error
 import urllib.request
@@ -26,6 +27,13 @@ from urllib.parse import quote
 Diff = tuple[bool, str]
 
 DEFAULT_VOLATILE_KEYS: frozenset[str] = frozenset({"lastused", "usecount"})
+
+
+def pick_free_port(host: str = "127.0.0.1") -> int:
+    """Bind an ephemeral socket on `host` and return an available TCP port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
 
 
 def dsn_from_env(environ: Mapping[str, str] | None = None) -> str:
@@ -348,6 +356,52 @@ def write_cog(
     return out_path
 
 
+def ensure_dtype_fixtures(out_dir: Path | str) -> dict[str, tuple[str, str]]:
+    """Generate 1024x1024 DEFLATE COG fixtures for ALL 8 standard GDAL numeric dtypes.
+
+    Existing files are preserved (`overwrite=False`), so callers can safely invoke this
+    before reading `dtypes/dtype_*.tif` without depending on another script having run first.
+    """
+    import numpy as np
+    from rasterio.crs import CRS
+    from rasterio.transform import from_bounds
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    y = np.linspace(0.0, 4.0 * np.pi, 1024, dtype=np.float64)[:, None]
+    x = np.linspace(0.0, 4.0 * np.pi, 1024, dtype=np.float64)[None, :]
+    norm = 0.5 + 0.45 * np.sin(x * 0.9) * np.cos(y * 0.7)  # [0.05, 0.95]
+    transform = from_bounds(-13650000.0, 4500000.0, -13550000.0, 4600000.0, 1024, 1024)
+    crs = CRS.from_epsg(3857)
+
+    specs = [
+        ("uint8", (norm * 240 + 5).astype(np.uint8), 2, "0,255"),
+        ("int8", (norm * 200 - 100).astype(np.int8), 2, "-100,100"),
+        ("uint16", (norm * 50000 + 1000).astype(np.uint16), 2, "0,60000"),
+        ("int16", (norm * 20000 - 10000).astype(np.int16), 2, "-10000,10000"),
+        ("uint32", (norm * 100000 + 500).astype(np.uint32), 2, "0,110000"),
+        ("int32", (norm * 100000 - 50000).astype(np.int32), 2, "-50000,50000"),
+        ("float32", (norm * 1000.0).astype(np.float32), 3, "0,1000"),
+        ("float64", (norm * 1000.0).astype(np.float64), 3, "0,1000"),
+    ]
+    paths: dict[str, tuple[str, str]] = {}
+    for dtype_name, arr, pred, rescale in specs:
+        p = out_path / f"dtype_{dtype_name}.tif"
+        write_cog(
+            p,
+            arr,
+            crs,
+            transform=transform,
+            dtype=dtype_name,
+            compress="DEFLATE",
+            predictor=pred,
+            blocksize=512,
+            overwrite=False,
+        )
+        paths[dtype_name] = (str(p.resolve()), rescale)
+    return paths
+
+
 def _compare_data_bands(
     data_a: Any,
     data_b: Any,
@@ -357,16 +411,20 @@ def _compare_data_bands(
     shape_label: tuple[int, ...],
     tops: bool = True,
     smooth: bool = False,
-    rtol: float = 0.02,
+    rtol: float = 0.01,
     atol: float = 1e-9,
     min_mask_pct: float = 99.0,
-    min_same_pct: float = 75.0,
-    smooth_max_pct: float = 10.0,
+    min_same_pct: float = 95.0,
+    smooth_max_pct: float = 5.0,
 ) -> Diff:
     """Compare data bands on valid pixels (`ma & mb`), keeping integer dtypes native.
 
+    Default tolerances (`rtol=0.01`, `min_same_pct=95.0`, `min_mask_pct=99.0`) accommodate
+    sub-pixel footprint-edge and overview-selection differences against GDAL while rejecting
+    broad numeric drift. Callers checking exact/native outputs may pass stricter values
+    (e.g. `rtol=1e-5`, `min_same_pct=100.0`, `min_mask_pct=100.0`).
     With `smooth`, integer bands pass when their mean absolute difference is at most
-    `smooth_max_pct` percent of the reference mean.
+    `smooth_max_pct` percent (default 5.0%) of the reference mean.
     """
     import numpy as np
 
@@ -485,10 +543,11 @@ def compare_arrays(
     *,
     smooth: bool = False,
     masked: bool = True,
-    rtol: float = 0.02,
+    rtol: float = 0.01,
     atol: float = 1e-9,
     min_mask_pct: float = 99.0,
-    min_same_pct: float = 75.0,
+    min_same_pct: float = 95.0,
+    smooth_max_pct: float = 5.0,
 ) -> Diff:
     """Compare two `.npy` raster arrays: dtype, shape, mask band agreement, and numeric tolerance.
 
@@ -535,6 +594,7 @@ def compare_arrays(
         atol=atol,
         min_mask_pct=min_mask_pct,
         min_same_pct=min_same_pct,
+        smooth_max_pct=smooth_max_pct,
     )
 
 
@@ -545,8 +605,11 @@ def compare_npy(
     check_values: bool = True,
     smooth: bool = False,
     masked: bool = True,
+    rtol: float = 0.01,
+    atol: float = 1e-9,
     min_mask_pct: float = 99.0,
-    min_same_pct: float = 75.0,
+    min_same_pct: float = 95.0,
+    smooth_max_pct: float = 5.0,
 ) -> Diff:
     """Compare two `.npy` payloads (full pixel/mask check by default, or shape-only when `check_values=False`)."""
     if check_values:
@@ -555,8 +618,11 @@ def compare_npy(
             b_bytes,
             smooth=smooth,
             masked=masked,
+            rtol=rtol,
+            atol=atol,
             min_mask_pct=min_mask_pct,
             min_same_pct=min_same_pct,
+            smooth_max_pct=smooth_max_pct,
         )
     import numpy as np
 
@@ -641,9 +707,11 @@ def compare_geotiffs(
     smooth: bool = False,
     masked: bool = True,
     bounds_rel_tol: float = 1e-3,
+    rtol: float = 0.01,
+    atol: float = 1e-9,
     min_mask_pct: float = 99.0,
-    min_same_pct: float = 75.0,
-    smooth_max_pct: float = 10.0,
+    min_same_pct: float = 95.0,
+    smooth_max_pct: float = 5.0,
 ) -> Diff:
     """Compare two GeoTIFFs.
 
@@ -683,6 +751,8 @@ def compare_geotiffs(
                 vb,
                 shape_label=da.shape,
                 smooth=smooth,
+                rtol=rtol,
+                atol=atol,
                 min_mask_pct=min_mask_pct,
                 min_same_pct=min_same_pct,
                 smooth_max_pct=smooth_max_pct,
@@ -719,6 +789,8 @@ def compare_geotiffs(
                 shape_label=ga.data.shape,
                 tops=tops,
                 smooth=smooth,
+                rtol=rtol,
+                atol=atol,
                 smooth_max_pct=smooth_max_pct,
                 min_mask_pct=min_mask_pct,
                 min_same_pct=min_same_pct,
@@ -739,6 +811,8 @@ def compare_geotiffs(
             shape_label=ga.data.shape,
             tops=True,
             smooth=smooth,
+            rtol=rtol,
+            atol=atol,
             smooth_max_pct=smooth_max_pct,
             min_mask_pct=min_mask_pct,
             min_same_pct=min_same_pct,
@@ -1108,8 +1182,16 @@ def check_stats_coverage(
     return None
 
 
-def _histogram_diff(ha: Any, hb: Any, path: str) -> str | None:
-    """Compare `[counts, edges]` histogram pairs (2% edge rel tol, 5%/2-unit sum tol, L1 <= 0.08)."""
+def _histogram_diff(
+    ha: Any,
+    hb: Any,
+    path: str,
+    *,
+    edge_rel_tol: float = 0.02,
+    sum_rel_tol: float = 0.03,
+    l1_tol: float = 0.05,
+) -> str | None:
+    """Compare `[counts, edges]` histogram pairs (2% edge rel tol, 3%/2-unit sum tol, L1 <= 0.05)."""
     if ha is None and hb is None:
         return None
     if not (isinstance(ha, list) and isinstance(hb, list) and len(ha) == 2 and len(hb) == 2):
@@ -1125,7 +1207,7 @@ def _histogram_diff(ha: Any, hb: Any, path: str) -> str | None:
             return f"{path}: non-numeric or non-finite edges"
         edge_err = max(abs(float(x) - float(y)) for x, y in zip(ea_h, eb_h))
         edge_scale = max(1.0, max(abs(float(y)) for y in eb_h))
-        if edge_err / edge_scale > 2e-2:
+        if edge_err / edge_scale > edge_rel_tol:
             return f"{path}: edges err={edge_err:.4g} (scale={edge_scale:.4g})"
     if not (all(_is_finite_number(x) for x in ca_h) and all(_is_finite_number(y) for y in cb_h)):
         return f"{path}: non-numeric or non-finite counts"
@@ -1134,27 +1216,45 @@ def _histogram_diff(ha: Any, hb: Any, path: str) -> str | None:
     if sb_h > 0.0:
         if sa_h <= 0.0:
             return f"{path}: sum cw={sa_h:.1f} vs tt={sb_h:.1f}"
-        if abs(sa_h - sb_h) > max(2.0, 0.05 * sb_h):
+        if abs(sa_h - sb_h) > max(2.0, sum_rel_tol * sb_h):
             return f"{path}: sum cw={sa_h:.1f} vs tt={sb_h:.1f}"
         l1 = sum(abs(float(x) / sa_h - float(y) / sb_h) for x, y in zip(ca_h, cb_h))
-        if l1 > 0.08:
-            return f"{path}: counts L1={l1:.3f} > 0.08"
+        if l1 > l1_tol:
+            return f"{path}: counts L1={l1:.3f} > {l1_tol}"
     elif sa_h > 0.0:
         return f"{path}: sum cw={sa_h:.1f} vs tt=0"
     return None
 
 
-def stats_diff(a: Any, b: Any, path: str = "$") -> str | None:
+def stats_diff(
+    a: Any,
+    b: Any,
+    path: str = "$",
+    *,
+    rel_tol: float = 0.02,
+    abs_tol: float = 1.0,
+    valid_percent_tol: float = 1.0,
+    count_rel_tol: float = 0.03,
+    hist_edge_rel_tol: float = 0.02,
+    hist_l1_tol: float = 0.05,
+) -> str | None:
     """Compare statistics JSON structurally and numerically.
 
-    Checks `valid_percent` within 1.0 percentage point, `count`/`valid_pixels`/`masked_pixels`
-    within 3% or 2 units, `histogram` edges/sum/normalized L1 (<= 0.08), and other summary
-    numbers within 5% of reference or 2 units.
+    Checks `valid_percent` within `valid_percent_tol` percentage points (default 1.0),
+    `count`/`valid_pixels`/`masked_pixels` within `count_rel_tol` (default 3%) or 2 units,
+    `histogram` edges/sum/normalized L1 (<= `hist_l1_tol`, default 0.05), and other summary
+    numbers within `rel_tol` (default 2%) of reference or `abs_tol` (default 1.0 unit).
     """
     if isinstance(b, dict):
         if not isinstance(a, dict) or set(a) != set(b):
             return f"{path}: keys differ: {sorted(set(a) ^ set(b)) if isinstance(a, dict) else type(a).__name__}"
-        cov = check_stats_coverage(a, b, path)
+        cov = check_stats_coverage(
+            a,
+            b,
+            path,
+            valid_percent_tol=valid_percent_tol,
+            count_rel_tol=count_rel_tol,
+        )
         if cov:
             return cov
         for k in b:
@@ -1162,11 +1262,28 @@ def stats_diff(a: Any, b: Any, path: str = "$") -> str | None:
                 continue
             va, vb = a[k], b[k]
             if k == "histogram":
-                d = _histogram_diff(va, vb, f"{path}.{k}")
+                d = _histogram_diff(
+                    va,
+                    vb,
+                    f"{path}.{k}",
+                    edge_rel_tol=hist_edge_rel_tol,
+                    sum_rel_tol=count_rel_tol,
+                    l1_tol=hist_l1_tol,
+                )
                 if d:
                     return d
                 continue
-            d = stats_diff(va, vb, f"{path}.{k}")
+            d = stats_diff(
+                va,
+                vb,
+                f"{path}.{k}",
+                rel_tol=rel_tol,
+                abs_tol=abs_tol,
+                valid_percent_tol=valid_percent_tol,
+                count_rel_tol=count_rel_tol,
+                hist_edge_rel_tol=hist_edge_rel_tol,
+                hist_l1_tol=hist_l1_tol,
+            )
             if d:
                 return d
         return None
@@ -1176,7 +1293,7 @@ def stats_diff(a: Any, b: Any, path: str = "$") -> str | None:
         fa, fb = float(a), float(b)
         if not (math.isfinite(fa) and math.isfinite(fb)):
             return None if fa == fb else f"{path}: {a} vs {b}"
-        if abs(fa - fb) > max(2.0, 0.05 * abs(fb)):
+        if abs(fa - fb) > max(abs_tol, rel_tol * abs(fb)):
             return f"{path}: {a} vs {b}"
         return None
     return None if a == b else f"{path}: {a!r} vs {b!r}"
@@ -1222,10 +1339,11 @@ def compare_response(content_type: str, a: bytes, b: bytes, **kw: Any) -> Diff:
             b,
             smooth=kw.get("smooth", False),
             masked=kw.get("masked", True),
-            rtol=kw.get("rtol", 0.02),
+            rtol=kw.get("rtol", 0.01),
             atol=kw.get("atol", 1e-9),
             min_mask_pct=kw.get("min_mask_pct", 99.0),
-            min_same_pct=kw.get("min_same_pct", 75.0),
+            min_same_pct=kw.get("min_same_pct", 95.0),
+            smooth_max_pct=kw.get("smooth_max_pct", 5.0),
         )
     tiff_magic = (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")
     if a[:4] in tiff_magic or b[:4] in tiff_magic or "tiff" in ct:
@@ -1236,8 +1354,11 @@ def compare_response(content_type: str, a: bytes, b: bytes, **kw: Any) -> Diff:
             smooth=kw.get("smooth", False),
             masked=kw.get("masked", True),
             bounds_rel_tol=kw.get("bounds_rel_tol", 1e-3),
+            rtol=kw.get("rtol", 0.01),
+            atol=kw.get("atol", 1e-9),
             min_mask_pct=kw.get("min_mask_pct", 99.0),
-            min_same_pct=kw.get("min_same_pct", 75.0),
+            min_same_pct=kw.get("min_same_pct", 95.0),
+            smooth_max_pct=kw.get("smooth_max_pct", 5.0),
         )
     if ct.startswith("image/"):
         ok, note = compare_images(
