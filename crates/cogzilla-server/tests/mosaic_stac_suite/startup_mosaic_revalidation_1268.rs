@@ -80,6 +80,8 @@ fn boot_cfg_64mb() -> cogzilla_api::EngineBootConfig {
         disable_html_ui: false,
         range_coalesce_ms: 0,
         range_coalesce_max_ms: 0,
+        proj_data_dir: None,
+        datum_grids: Vec::new(),
     }
 }
 
