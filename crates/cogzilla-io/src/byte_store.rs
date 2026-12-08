@@ -204,12 +204,38 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
     }
 
     /// Fetch exact byte slice `[offset .. offset + len)` from `uri`.
+    ///
+    /// Prefer [`ByteStore::get_byte_range`] with [`crate::ByteRange`] to avoid mixing up
+    /// `(offset, len)` with half-open `[start, end)` bounds.
     fn get_range(
         &self,
         uri: &str,
         offset: u64,
         len: u64,
     ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend;
+
+    /// Fetch a typed half-open [`crate::ByteRange`] (`[range.start, range.end)`) from `uri`.
+    ///
+    /// Rejects reversed ranges (`range.start > range.end`) with [`IoError::InvalidUri`]
+    /// (consistent with `ZarrStore::get_range`), while preserving valid empty ranges
+    /// (`range.start == range.end`). Converts valid ranges via [`crate::ByteRange::to_offset_len`],
+    /// preventing `(offset, len)` vs `[start, end)` mistakes.
+    fn get_byte_range(
+        &self,
+        uri: &str,
+        range: crate::ByteRange,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        async move {
+            if range.start > range.end {
+                return Err(IoError::InvalidUri(format!(
+                    "invalid reversed byte range {}..{} for {uri}",
+                    range.start, range.end
+                )));
+            }
+            let (offset, len) = range.to_offset_len();
+            self.get_range(uri, offset, len).await
+        }
+    }
 
     /// Optional validator-aware range fetch (response `ETag` / `Last-Modified` check; native
     /// backends may also send `If-Match`, while browser `fetch()` relies on response-header
@@ -232,6 +258,27 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
                 v.check_response(&uri_owned, &resp)?;
             }
             Ok(resp)
+        }
+    }
+
+    /// Validator-aware typed [`crate::ByteRange`] fetch, rejecting reversed ranges
+    /// (`range.start > range.end`) with [`IoError::InvalidUri`] and delegating valid ranges to
+    /// [`ByteStore::get_range_validated`] via [`crate::ByteRange::to_offset_len`].
+    fn get_byte_range_validated(
+        &self,
+        uri: &str,
+        range: crate::ByteRange,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        async move {
+            if range.start > range.end {
+                return Err(IoError::InvalidUri(format!(
+                    "invalid reversed byte range {}..{} for {uri}",
+                    range.start, range.end
+                )));
+            }
+            let (offset, len) = range.to_offset_len();
+            self.get_range_validated(uri, offset, len, validator).await
         }
     }
 

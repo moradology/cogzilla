@@ -636,8 +636,11 @@ impl CurvilinearGrid2D {
             .is_some()
     }
 
-    /// Return conservative covering pixel bounds `[x0, y0, x1, y1]` for a CRS bbox by traversing
-    /// the BVH over `16×16` patches.
+    /// Return conservative half-open covering pixel bounds `[x0, y0, x1, y1]`
+    /// (`[x0..x1) × [y0..y1)`) for a CRS bbox by traversing the BVH over `16×16` patches.
+    ///
+    /// Prefer [`Self::covering_pixel_window_for_crs_bbox`] for a typed
+    /// [`cogzilla_raster::PixelWindow`].
     pub fn covering_pixel_bounds_for_crs_bbox(
         &self,
         min_x: f64,
@@ -707,6 +710,19 @@ impl CurvilinearGrid2D {
         }
 
         any.then_some([x0, y0, x1, y1])
+    }
+
+    /// Return the checked half-open covering [`cogzilla_raster::PixelWindow`] for a CRS bbox.
+    #[inline]
+    pub fn covering_pixel_window_for_crs_bbox(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    ) -> Option<cogzilla_raster::PixelWindow> {
+        self.covering_pixel_bounds_for_crs_bbox(min_x, min_y, max_x, max_y)
+            .and_then(cogzilla_raster::PixelWindow::from_xy_bounds)
     }
 
     /// Outer WGS84 bounding box `[min_lon, min_lat, max_lon, max_lat]`.

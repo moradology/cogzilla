@@ -583,6 +583,7 @@ impl BandStatsAcc {
 /// Optional statistics customization matching TiTiler's `/statistics` query parameters.
 #[derive(Debug, Clone)]
 pub struct StatsOptions {
+    /// Requested percentiles on the `0.0..=100.0` percentage scale (default `[2.0, 98.0]`).
     pub percentiles: Vec<f64>,
     pub histogram_bins: usize,
     pub histogram_edges: Option<Vec<f64>>,
@@ -799,6 +800,8 @@ pub struct BandStats {
     pub majority: Option<StatScalar>,
     pub minority: Option<StatScalar>,
     pub unique: StatCount,
+    /// Percentage of valid pixels on the `0.0..=100.0` scale (TiTiler `valid_percent` wire field).
+    /// Use [`Self::valid_fraction`] for the normalized `[0.0, 1.0]` fraction.
     pub valid_percent: f64,
     pub masked_pixels: StatCount,
     pub valid_pixels: StatCount,
@@ -814,6 +817,12 @@ pub struct BandStats {
 }
 
 impl BandStats {
+    /// Fraction of valid pixels normalized to `[0.0, 1.0]` (`valid_percent / 100.0`, clamped).
+    #[inline]
+    pub fn valid_fraction(&self) -> f64 {
+        (self.valid_percent / 100.0).clamp(0.0, 1.0)
+    }
+
     /// Construct an empty (all-masked / zero-valid-pixel) band statistics struct.
     pub fn empty(
         masked_pixels: StatCount,
@@ -924,6 +933,8 @@ pub fn quantile_rank(n: usize, q: f64) -> usize {
 
 /// Linear-interpolated quantile (NumPy default / Hyndman-Fan type 7) on a sorted non-empty
 /// slice of finite values, with probability `p` clamped to `[0.0, 1.0]`.
+///
+/// For 0–100 percentage inputs, use [`cogzilla_raster::quantile_linear_type7_percent`].
 ///
 /// # Quantile rules across the workspace
 ///

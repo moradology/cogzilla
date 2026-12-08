@@ -424,8 +424,11 @@ impl ZarrGeo {
         self.crs_to_pixel(sx, sy)
     }
 
-    /// Compute covering pixel rectangle `[x0, y0, x1, y1]` (clamped to `[0..width, 0..height]`)
-    /// for a bounding box in this grid's native CRS.
+    /// Compute half-open covering pixel rectangle `[x0, y0, x1, y1]` (`[x0..x1) × [y0..y1)`,
+    /// clamped to `[0..width, 0..height]`) for a bounding box in this grid's native CRS.
+    ///
+    /// Prefer [`Self::covering_pixel_window_for_crs_bbox`] for a typed
+    /// [`cogzilla_raster::PixelWindow`].
     pub fn covering_pixel_bounds_for_crs_bbox(
         &self,
         min_x: f64,
@@ -460,6 +463,20 @@ impl ZarrGeo {
         }
         let domain = self.lon_domain();
         self.cover_unwrapped(domain.wrap_lon_into_domain(min_x), min_y, domain.wrap_lon_into_domain(max_x), max_y)
+    }
+
+    /// Compute the checked half-open covering [`cogzilla_raster::PixelWindow`] for a bounding box
+    /// in this grid's native CRS.
+    #[inline]
+    pub fn covering_pixel_window_for_crs_bbox(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    ) -> Option<cogzilla_raster::PixelWindow> {
+        self.covering_pixel_bounds_for_crs_bbox(min_x, min_y, max_x, max_y)
+            .and_then(cogzilla_raster::PixelWindow::from_xy_bounds)
     }
 
     fn cover_unwrapped(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Option<[u32; 4]> {

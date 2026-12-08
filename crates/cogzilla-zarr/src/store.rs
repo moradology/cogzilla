@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use cogzilla_raster::ByteRange;
 use futures_util::stream::{self, StreamExt};
 
 use crate::ZarrError;
@@ -245,7 +246,11 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         self.get(key)
     }
 
-    /// Fetch byte range `[start..end)` of `key`. Default falls back to `get(key)` and slices.
+    /// Fetch half-open byte range `[start..end)` of `key`. Default falls back to `get(key)` and slices.
+    ///
+    /// Note: takes half-open `[start, end)` bounds (unlike `cogzilla_io::ByteStore::get_range`,
+    /// which takes `(offset, len)`). Prefer [`Self::get_byte_range`] with [`ByteRange`] to avoid
+    /// mixing up the two conventions.
     fn get_range<'a>(
         &'a self,
         key: &'a str,
@@ -266,6 +271,18 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
             }
             Ok(Some(all[s..e].to_vec()))
         })
+    }
+
+    /// Fetch a typed half-open [`ByteRange`] (`[range.start, range.end)`) of `key`.
+    ///
+    /// Zero-overhead default helper around [`Self::get_range`] that eliminates ambiguity between
+    /// half-open `[start, end)` bounds and `(offset, len)` pairs.
+    fn get_byte_range<'a>(
+        &'a self,
+        key: &'a str,
+        range: ByteRange,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.get_range(key, range.start, range.end)
     }
 
     /// Fetch byte range `[start..end)` of `key`, optionally returning an object revision
@@ -289,6 +306,16 @@ pub trait ZarrStore: MaybeSend + MaybeSync {
         _validator: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         self.get_range(key, start, end)
+    }
+
+    /// Validator-aware typed [`ByteRange`] fetch, delegating to [`Self::get_range_validated`].
+    fn get_byte_range_validated<'a>(
+        &'a self,
+        key: &'a str,
+        range: ByteRange,
+        validator: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        self.get_range_validated(key, range.start, range.end, validator)
     }
 
     /// Return the byte length of `key`, or `Ok(None)` if missing.

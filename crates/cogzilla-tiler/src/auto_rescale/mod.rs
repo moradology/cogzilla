@@ -297,9 +297,12 @@ impl AutoRescaleCache {
 
 /// Linear-interpolated quantile (`numpy.nanpercentile` / Hyndman-Fan type 7) on a sorted non-empty
 /// slice of finite values, with percentile `p_pct` in `[0.0, 100.0]`.
+///
+/// Delegates to [`cogzilla_raster::quantile_linear_type7_percent`] (the 0–100 companion to
+/// [`cogzilla_raster::quantile_linear_type7`], which takes a 0–1 probability).
 #[inline]
 pub fn quantile_from_sorted(sorted: &[f64], p_pct: f64) -> f64 {
-    cogzilla_raster::quantile_linear_type7(sorted, p_pct / 100.0)
+    cogzilla_raster::quantile_linear_type7_percent(sorted, p_pct)
 }
 
 #[inline]

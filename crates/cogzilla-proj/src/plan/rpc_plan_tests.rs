@@ -502,6 +502,17 @@ fn coord_plan_debug_variants_and_zero_size_adaptive_grid() {
     assert!(format!("{exact_plan:?}").contains("CoordPlan::Exact2D"));
     assert!(!grid_plan.all_in_bounds());
     assert_eq!(exact_plan.src_pixel_bounds(), (1, 2, 1, 2));
+    assert_eq!(
+        exact_plan.src_pixel_window(10, 10),
+        cogzilla_raster::PixelWindow::new(1..3, 1..3)
+    );
+    // Clamps to raster size and rejects zero-sized rasters
+    assert_eq!(
+        exact_plan.src_pixel_window(2, 2),
+        cogzilla_raster::PixelWindow::new(1..2, 1..2)
+    );
+    assert_eq!(exact_plan.src_pixel_window(1, 10), None);
+    assert_eq!(exact_plan.src_pixel_window(0, 10), None);
 
     // Zero-sized adaptive grid returns empty default bounds without panicking
     let cfg = AdaptiveGridConfig {

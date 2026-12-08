@@ -437,10 +437,12 @@ impl ColumnMetaData {
         Ok(range)
     }
 
-    /// Byte span `[start, end)` needed to read all pages (dictionary + data) of this column chunk.
+    /// Half-open byte span `(start, end)` (`[start, end)`) needed to read all pages
+    /// (dictionary + data) of this column chunk.
     ///
     /// Delegates to [`Self::checked_byte_range`] so negative offsets, overflow, and out-of-bounds
-    /// ranges past `file_size` are rejected consistently.
+    /// ranges past `file_size` are rejected consistently. Prefer [`Self::checked_byte_range`] for
+    /// a typed [`crate::ByteRange`].
     pub fn byte_range(&self, file_size: u64) -> Result<(u64, u64), ParquetError> {
         let range = self.checked_byte_range(file_size)?;
         Ok((range.start, range.end))
