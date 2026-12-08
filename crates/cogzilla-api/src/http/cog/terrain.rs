@@ -126,6 +126,12 @@ mod tests {
         assert!(j["tiles"][0].as_str().unwrap().contains("/cog/tiles/WorldCRS84Quad/{z}/{x}/{y}.terrain?url="));
         assert!(!j["available"].as_array().unwrap().is_empty());
 
+        let (status, _, body) = get(format!("/cog/layer.json?url={url}&maxzoom=4")).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!((j["maxzoom"].as_u64(), j["available"].as_array().unwrap().len()), (Some(4), 5));
+        assert!(!j["tiles"][0].as_str().unwrap().contains("maxzoom"));
+
         for uri in ["/cog/layer.json", "/cog/tiles/WorldCRS84Quad/0/0/0.terrain"] {
             assert_eq!(get(uri.to_string()).await.0, StatusCode::BAD_REQUEST, "{uri}");
         }

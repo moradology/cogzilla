@@ -797,6 +797,7 @@ pub fn build_openapi_spec() -> Value {
         P::Arr("bidx", "integer", "Elevation band"), P::Str("expression", "Scalar elevation expression"),
         P::Num("nodata", "Nodata override"), P::Bool("unscale", "Apply band scale/offset"),
     ]), "application/vnd.quantized-mesh");
+    paths["/cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}.terrain"]["get"]["responses"]["204"] = json!({ "description": "No Content (tile outside the data or all nodata)" });
     get(&mut paths, "/cog/layer.json", cog_tag, "Cesium quantized-mesh terrain layer.json", ps(&[
         P::ReqStr("url", "Dataset URL"), P::Int("maxzoom", "Override maximum zoom"),
     ]), "application/json");

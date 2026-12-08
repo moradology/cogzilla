@@ -8,6 +8,12 @@ pub const DEFAULT_MESH_MAX_ERROR: f32 = 1.0;
 
 const QMAX: f64 = 32767.0;
 
+/// Tiles spanning at least this many degrees on either axis get a minimum subdivision depth.
+const WIDE_TILE_DEG: f64 = 45.0;
+/// Minimum RTIN split depth for wide tiles: 4 splits per root = a 4×4-quad, 32-triangle mesh,
+/// so curvature is represented and zoom-0/1 corners do not collapse onto the poles.
+const WIDE_TILE_MIN_DEPTH: u32 = 4;
+
 #[derive(Debug)]
 /// Martini RTIN over a `(2^k + 1) × (2^k + 1)` row-major (north-up) height grid.
 pub struct Martini {
@@ -52,18 +58,21 @@ impl Martini {
 
     /// Extract the adaptive mesh: `(vertex grid indices, triangles as vertex indices)`.
     /// Triangles are split while the hypotenuse-midpoint error exceeds `max_error`;
-    /// `max_error <= 0` yields the full lattice mesh.
-    pub fn mesh(&self, max_error: f32) -> (Vec<u32>, Vec<[u32; 3]>) {
+    /// `max_error <= 0` yields the full lattice mesh. Every triangle is also split at least
+    /// `min_depth` times (lattice permitting), regardless of error.
+    pub fn mesh(&self, max_error: f32, min_depth: u32) -> (Vec<u32>, Vec<[u32; 3]>) {
         let mut vmap = vec![u32::MAX; self.size * self.size];
         let mut verts = Vec::new();
         let mut tris = Vec::new();
         let m = self.size - 1;
-        let mut stack = vec![[0, 0, m, m, m, 0], [m, m, 0, 0, 0, m]];
-        while let Some([ax, ay, bx, by, cx, cy]) = stack.pop() {
+        let mut stack = vec![([0, 0, m, m, m, 0], 0u32), ([m, m, 0, 0, 0, m], 0)];
+        while let Some(([ax, ay, bx, by, cx, cy], depth)) = stack.pop() {
             let (mx, my) = ((ax + bx) >> 1, (ay + by) >> 1);
-            if ax.abs_diff(cx) + ay.abs_diff(cy) > 1 && (max_error <= 0.0 || self.errors[my * self.size + mx] > max_error) {
-                stack.push([bx, by, cx, cy, mx, my]);
-                stack.push([cx, cy, ax, ay, mx, my]);
+            if ax.abs_diff(cx) + ay.abs_diff(cy) > 1
+                && (depth < min_depth || max_error <= 0.0 || self.errors[my * self.size + mx] > max_error)
+            {
+                stack.push(([bx, by, cx, cy, mx, my], depth + 1));
+                stack.push(([cx, cy, ax, ay, mx, my], depth + 1));
                 continue;
             }
             let mut id = |x: usize, y: usize| {
@@ -117,11 +126,15 @@ fn zigzag(v: i32) -> u16 {
 /// (no extensions). Returns `None` when the grid is invalid or entirely nodata.
 pub fn encode_quantized_mesh(heights: &[f32], grid: usize, bounds: [f64; 4], max_error: f32) -> Option<Vec<u8>> {
     let martini = Martini::new(heights, grid)?;
-    let (verts, tris) = martini.mesh(max_error.max(0.0));
+    let [w, s, e, n] = bounds;
+    let min_depth = if (e - w).abs() >= WIDE_TILE_DEG || (n - s).abs() >= WIDE_TILE_DEG { WIDE_TILE_MIN_DEPTH } else { 0 };
+    let (verts, tris) = martini.mesh(max_error.max(0.0), min_depth);
     let h = &martini.heights;
-    let (min_h, max_h) = verts.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &g| {
-        (lo.min(h[g as usize]), hi.max(h[g as usize]))
-    });
+    // Header range covers the whole sampled lattice, so simplified-away peaks still count.
+    let (min_h, max_h) = heights
+        .iter()
+        .filter(|v| v.is_finite())
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
     let span = f64::from(max_h) - f64::from(min_h);
     let m = (grid - 1) as f64;
     let quv = |g: u32| {
@@ -132,11 +145,10 @@ pub fn encode_quantized_mesh(heights: &[f32], grid: usize, bounds: [f64; 4], max
         .iter()
         .map(|&g| {
             let (u, v) = quv(g);
-            let hq = if span > 0.0 { ((f64::from(h[g as usize]) - f64::from(min_h)) / span * QMAX).round() as i32 } else { 0 };
+            let hq = if span > 0.0 { ((f64::from(h[g as usize]) - f64::from(min_h)) / span * QMAX).round().clamp(0.0, QMAX) as i32 } else { 0 };
             [u, v, hq]
         })
         .collect();
-    let [w, s, e, n] = bounds;
     let ell = Ellipsoid::WGS84;
     let ecef: Vec<[f64; 3]> = uvh
         .iter()
@@ -152,7 +164,7 @@ pub fn encode_quantized_mesh(heights: &[f32], grid: usize, bounds: [f64; 4], max
         .iter()
         .map(|p| ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2)).sqrt())
         .fold(0.0, f64::max);
-    let occlusion = ell.horizon_occlusion_point(&ecef, center).unwrap_or([0.0; 3]);
+    let occlusion = ell.horizon_occlusion_point(&ecef, center).unwrap_or_else(|| fallback_occlusion_point(&ell, center, radius));
 
     let nv = verts.len();
     let wide = nv > 65536;
@@ -208,6 +220,22 @@ pub fn encode_quantized_mesh(heights: &[f32], grid: usize, bounds: [f64; 4], max
     // Vertex ids are assigned in first-use order, so the high-water mark visits all of them.
     debug_assert_eq!(highest as usize, nv);
     Some(out)
+}
+
+/// Occlusion point for tiles where no finite point on the centre ray occludes every vertex
+/// (hemisphere-spanning tiles). Such tiles cannot be conservatively horizon-culled by a single
+/// finite point; never emit the origin (which is below every exterior camera's horizon and would
+/// cull the tile everywhere). Instead return a point on the centre ray outside the bounding sphere
+/// in ellipsoid-scaled space, or the scaled centre itself when it is already not inside the ellipsoid.
+fn fallback_occlusion_point(ell: &Ellipsoid, center: [f64; 3], radius: f64) -> [f64; 3] {
+    let cs = [center[0] / ell.a, center[1] / ell.a, center[2] / ell.b()];
+    let len = (cs[0] * cs[0] + cs[1] * cs[1] + cs[2] * cs[2]).sqrt();
+    if len >= 1.0 {
+        return cs;
+    }
+    let dir = if len > 0.0 && len.is_finite() { cs.map(|c| c / len) } else { [1.0, 0.0, 0.0] };
+    let r_scaled = radius / ell.b();
+    dir.map(|d| d * (1.0 + r_scaled))
 }
 
 /// Decoded Quantized-Mesh 1.0 tile (test helper).
@@ -358,6 +386,37 @@ mod tests {
         assert_eq!(d.uvh.len(), 257 * 257);
         assert_eq!(d.tris.len(), 256 * 256 * 2);
         assert!(d.tris.iter().flatten().all(|&i| (i as usize) < d.uvh.len()));
+    }
+
+    #[test]
+    fn flat_world_root_tile_is_subdivided() {
+        let h = vec![0.0; 65 * 65];
+        let d = check(&encode_quantized_mesh(&h, 65, [-180.0, -90.0, 0.0, 90.0], 1.0).unwrap(), &h, 65, 1.0);
+        assert!(d.uvh.len() > 4);
+        assert_eq!(d.tris.len(), 32);
+        let ell = Ellipsoid::WGS84;
+        let p = |v: &[u16; 3]| ell.geodetic_to_ecef(-180.0 + 180.0 * f64::from(v[0]) / QMAX, -90.0 + 180.0 * f64::from(v[1]) / QMAX, 0.0);
+        let area = |t: &[u32; 3]| {
+            let [a, b, c] = t.map(|i| p(&d.uvh[i as usize]));
+            let (u, v) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]));
+            let x = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt() * 0.5
+        };
+        // Pole-row triangles may have a collapsed edge; the remaining triangles must not.
+        let non_degenerate = d.tris.iter().filter(|t| area(t) > 1e6).count();
+        assert!(non_degenerate >= 16, "{non_degenerate}");
+        // Hemisphere tile: occlusion point is finite, off-origin and not inside the ellipsoid.
+        let o = &d.header[7..];
+        assert!((o[0] * o[0] + o[1] * o[1] + o[2] * o[2]).sqrt() >= 1.0 - 1e-9);
+    }
+
+    #[test]
+    fn header_heights_include_simplified_peak() {
+        let mut h = vec![0.0; 65 * 65];
+        h[31 * 65 + 31] = 50.0;
+        let d = decode_quantized_mesh(&encode_quantized_mesh(&h, 65, B, 100.0).unwrap());
+        assert_eq!(d.tris.len(), 2);
+        assert_eq!((d.min_h, d.max_h), (0.0, 50.0));
     }
 
     #[test]

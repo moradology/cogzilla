@@ -110,7 +110,12 @@ pub fn terrain_layer_json(bounds: [f64; 4], maxzoom: u8, tiles_url: String) -> V
             let (cols, rows) = (2f64 * f64::from(1u32 << z), f64::from(1u32 << z));
             let col = |lon: f64| (((lon + 180.0) / 360.0 * cols).floor()).clamp(0.0, cols - 1.0) as u64;
             let row = |lat: f64| (((lat + 90.0) / 180.0 * rows).floor()).clamp(0.0, rows - 1.0) as u64;
-            json!([{ "startX": col(w), "startY": row(s), "endX": col(e), "endY": row(n) }])
+            // Exclusive end: an east/north edge exactly on a tile boundary does not spill over.
+            let end = |v: f64, n: f64, start: u64| ((v.ceil() as i64 - 1).max(start as i64) as u64).min(n as u64 - 1);
+            let (sx, sy) = (col(w), row(s));
+            let ex = end((e + 180.0) / 360.0 * cols, cols, sx);
+            let ey = end((n + 90.0) / 180.0 * rows, rows, sy);
+            json!([{ "startX": sx, "startY": sy, "endX": ex, "endY": ey }])
         })
         .collect();
     json!({
@@ -138,6 +143,8 @@ mod tests {
         let j = terrain_layer_json([-10.0, -5.0, 10.0, 5.0], 1, "t".into());
         assert_eq!(j["available"][0][0], json!({ "startX": 0, "startY": 0, "endX": 1, "endY": 0 }));
         assert_eq!(j["available"][1][0], json!({ "startX": 1, "startY": 0, "endX": 2, "endY": 1 }));
+        let j = terrain_layer_json([-180.0, -90.0, 0.0, 0.0], 1, "t".into());
+        assert_eq!(j["available"][1][0], json!({ "startX": 0, "startY": 0, "endX": 1, "endY": 0 }));
         assert_eq!(terrain_flip_y(1, 0).unwrap(), 1);
         assert!(terrain_flip_y(0, 1).is_err());
     }

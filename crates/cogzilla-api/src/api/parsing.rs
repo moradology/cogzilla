@@ -498,13 +498,13 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
     let last_seg = segs.last().copied().unwrap_or("");
     if !matches!(
         last_seg,
-        "tilejson.json" | "map.html" | "WMTSCapabilities.xml"
+        "tilejson.json" | "map.html" | "WMTSCapabilities.xml" | "layer.json"
     ) && !is_tileset_meta
     {
         if let Some(k) = has(&["minzoom", "maxzoom", "tile_format", "tile_scale"]) {
             return Err(only_on(
                 k,
-                "tilejson.json, map.html, tiles, and WMTSCapabilities.xml routes",
+                "tilejson.json, map.html, tiles, WMTSCapabilities.xml, and layer.json routes",
             ));
         }
     } else if let (Some(minz), Some(maxz)) = (pq.minzoom, pq.maxzoom)
