@@ -16,9 +16,16 @@
 //!   `virtual_chunk_containers`, `COGZILLA_ALLOWED_URL_PREFIXES`, and remote-to-local SSRF blocks.
 
 use cogzilla_raster::hash::fnv1a64;
-use std::collections::BTreeMap;
 use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+#[cfg(target_arch = "wasm32")]
+type IcechunkStrMap<V> = FxHashMap<String, V>;
+#[cfg(not(target_arch = "wasm32"))]
+type IcechunkStrMap<V> = HashMap<String, V>;
 
 use serde_json::{Map, Value};
 
@@ -289,9 +296,9 @@ enum DecodedChunkRef {
 struct ParsedSnapshot {
     snapshot_id: String,
     nodes: BTreeMap<String, ZarrNode>,
-    array_docs: FxHashMap<String, Value>,
-    array_node_ids: FxHashMap<String, [u8; 8]>,
-    array_manifests: FxHashMap<String, Vec<ManifestRefEntry>>,
+    array_docs: IcechunkStrMap<Value>,
+    array_node_ids: IcechunkStrMap<[u8; 8]>,
+    array_manifests: IcechunkStrMap<Vec<ManifestRefEntry>>,
 }
 
 type NodeChunkMap = FxHashMap<[u8; 8], FxHashMap<Vec<u32>, DecodedChunkRef>>;
@@ -375,9 +382,9 @@ fn parse_snapshot_bytes(raw: &[u8]) -> Result<ParsedSnapshot, ZarrError> {
     let snapshot_id = encode_crockford(&id_bytes);
 
     let mut nodes = BTreeMap::new();
-    let mut array_docs = FxHashMap::default();
-    let mut array_node_ids = FxHashMap::default();
-    let mut array_manifests = FxHashMap::default();
+    let mut array_docs = IcechunkStrMap::default();
+    let mut array_node_ids = IcechunkStrMap::default();
+    let mut array_manifests = IcechunkStrMap::default();
 
     for node_tab in root.get_table_vec(2)? {
         let node_id = node_tab

@@ -8,8 +8,8 @@ pub use cogzilla_raster::coord_scale::{exact_coord_scale, grid_coord_scale, sepa
 use crate::colormap::{ColormapLut, ColormapName};
 use crate::jpeg_fast::{empty_black_jpeg, encode_jpeg_rgb, encode_jpeg_rgba};
 use crate::png_fast::{
-    empty_transparent_png, encode_filtered_png, filter_sub_ga_row,
-    filter_sub_rgb_row, filter_sub_rgba_row, filter_sub_u8_row,
+    empty_transparent_png, encode_filtered_png_from_scratch, filter_sub_ga_row,
+    filter_sub_rgb_row, filter_sub_rgba_row, filter_sub_u8_row, prepare_png_scratch,
 };
 
 #[inline]
@@ -1945,9 +1945,7 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
                 if all_opaque {
                     let row_len = n * 3 + 1;
                     let total = n * row_len;
-                    if filtered.len() < total {
-                        filtered.resize(total, 0);
-                    }
+                    prepare_png_scratch(filtered, total);
                     if rgb_row.len() < n * 3 {
                         rgb_row.resize(n * 3, 0);
                     }
@@ -1964,18 +1962,16 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
                             &mut filtered[y * row_len..(y + 1) * row_len],
                         );
                     }
-                    encode_filtered_png(size, size, 2, &filtered[..total])
+                    encode_filtered_png_from_scratch(size, size, 2, filtered, total)
                 } else {
                     let row_len = n * 4 + 1;
                     let total = n * row_len;
-                    if filtered.len() < total {
-                        filtered.resize(total, 0);
-                    }
+                    prepare_png_scratch(filtered, total);
                     for y in 0..n {
                         let src = &rgba[y * n * 4..(y + 1) * n * 4];
                         filter_sub_rgba_row(src, &mut filtered[y * row_len..(y + 1) * row_len]);
                     }
-                    encode_filtered_png(size, size, 6, &filtered[..total])
+                    encode_filtered_png_from_scratch(size, size, 6, filtered, total)
                 }
             };
             SCRATCH.with(|cell| {
@@ -2014,9 +2010,7 @@ pub fn encode_grey_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: O
             let total = n * row_len;
             let row_need = n * channels;
             let encode_with = |filtered: &mut Vec<u8>, row: &mut Vec<u8>| -> Bytes {
-                if filtered.len() < total {
-                    filtered.resize(total, 0);
-                }
+                prepare_png_scratch(filtered, total);
                 if row.len() < row_need {
                     row.resize(row_need, 0);
                 }
@@ -2037,7 +2031,13 @@ pub fn encode_grey_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: O
                         filter_sub_ga_row(row_buf, dst);
                     }
                 }
-                encode_filtered_png(size, size, if all_opaque { 0 } else { 4 }, &filtered[..total])
+                encode_filtered_png_from_scratch(
+                    size,
+                    size,
+                    if all_opaque { 0 } else { 4 },
+                    filtered,
+                    total,
+                )
             };
             SCRATCH.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {

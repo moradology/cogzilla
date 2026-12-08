@@ -606,3 +606,78 @@ fn read_row_segment_minimally_backed_partial_block_beyond_width_returns_nan() {
     assert_eq!(row1[1], 6.0);
     assert!(row1[2].is_nan() && row1[3].is_nan());
 }
+
+#[cfg(feature = "expr-vm")]
+#[test]
+fn band_math_blocks_chunk_boundaries_atan2_and_over_16_bands_fallback() {
+    use crate::expr_vm::ExprProgram;
+
+    let prog = ExprProgram::compile("arctan2(b2, b1)").unwrap();
+    for len in [63u32, 64, 65, 130] {
+        let mut s1 = AlignedF32Slab::new_uninit(len as usize);
+        let mut s2 = AlignedF32Slab::new_uninit(len as usize);
+        for i in 0..len as usize {
+            s1.as_mut_slice()[i] = if i % 17 == 0 { f32::NAN } else { (i as f32) * 0.5 - 10.0 };
+            s2.as_mut_slice()[i] = if i % 29 == 0 { f32::NAN } else { 15.0 - (i as f32) * 0.25 };
+        }
+        let b1 = DecodedBand {
+            width: len,
+            height: 1,
+            data: BandData::F32(s1),
+            stats: BlockStats { min: -10.0, max: 60.0, all_nodata: false, no_nodata: false },
+        };
+        let b2 = DecodedBand {
+            width: len,
+            height: 1,
+            data: BandData::F32(s2),
+            stats: BlockStats { min: -20.0, max: 15.0, all_nodata: false, no_nodata: false },
+        };
+        let arr1 = [Some(&b1)];
+        let arr2 = [Some(&b2)];
+        let inputs = [(arr1.as_slice(), None, None), (arr2.as_slice(), None, None)];
+        let res = band_math_blocks(&prog, &inputs);
+        let out_band = res[0].as_ref().unwrap();
+        let BandData::F32(ref out_slab) = out_band.data else { panic!("expected F32") };
+        let BandData::F32(ref in1) = b1.data else { unreachable!() };
+        let BandData::F32(ref in2) = b2.data else { unreachable!() };
+        for i in 0..len as usize {
+            let (x, y) = (in1[i], in2[i]);
+            let got = out_slab[i];
+            if x.is_nan() || y.is_nan() {
+                assert!(got.is_nan(), "len={len} i={i}: expected NaN, got {got}");
+            } else {
+                let want = band_math_nan_to_num(prog.eval(&[x, y]));
+                assert!(
+                    (got - want).abs() <= 1e-6,
+                    "len={len} i={i}: got {got}, want {want}"
+                );
+            }
+        }
+    }
+
+    // >16 input slots in `inputs` must fall back to scalar `prog.eval(&vals)` without truncating.
+    let prog_sum = ExprProgram::compile("b1 + b2").unwrap();
+    let bands: Vec<DecodedBand> = (0..17)
+        .map(|k| {
+            let mut s = AlignedF32Slab::new_uninit(4);
+            s.as_mut_slice().fill((k + 1) as f32);
+            DecodedBand {
+                width: 2,
+                height: 2,
+                data: BandData::F32(s),
+                stats: BlockStats {
+                    min: (k + 1) as f32,
+                    max: (k + 1) as f32,
+                    all_nodata: false,
+                    no_nodata: true,
+                },
+            }
+        })
+        .collect();
+    let slots: Vec<[Option<&DecodedBand>; 1]> = bands.iter().map(|b| [Some(b)]).collect();
+    let many_inputs: Vec<BandMathBlockInput<'_>> =
+        slots.iter().map(|s| (s.as_slice(), None, None)).collect();
+    let many_out = band_math_blocks(&prog_sum, &many_inputs);
+    let BandData::F32(ref s) = many_out[0].as_ref().unwrap().data else { panic!("expected F32") };
+    assert_eq!(s.as_slice(), &[3.0, 3.0, 3.0, 3.0]);
+}

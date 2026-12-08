@@ -5,7 +5,10 @@ use bytes::Bytes;
 use cogzilla_proj::CoordPlan;
 
 use crate::colormap::{CustomColormap, nodata_index};
-use crate::png_fast::{encode_indexed_png, filter_sub_u8_row};
+use crate::png_fast::{
+    encode_filtered_png_from_scratch, encode_indexed_png_from_scratch, filter_sub_rgb_row,
+    filter_sub_rgba_row, filter_sub_u8_row, prepare_png_scratch,
+};
 use crate::source::BandSource;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -13,7 +16,8 @@ use super::sample_bilinear;
 #[cfg(target_arch = "wasm32")]
 use super::sample_bilinear_outlined as sample_bilinear;
 use super::single_band::{
-    encode_opaque_filtered_png, encode_opaque_u8_index_rows, encode_single_band_rows_with_scratch,
+    encode_opaque_filtered_png_from_scratch, encode_opaque_u8_index_rows,
+    encode_single_band_rows_with_scratch,
 };
 use super::{
     OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, WidenedSampler,
@@ -2203,9 +2207,7 @@ where
     let lut = style.colormap.lut();
     let stride = 1 + N;
     let total = N * stride;
-    if img_buf.len() < total {
-        img_buf.resize(total, 0);
-    }
+    prepare_png_scratch(img_buf, total);
     if row_buf.len() < N {
         row_buf.resize(N, 0);
     }
@@ -2228,7 +2230,13 @@ where
         filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
     }
     if !has_nodata && is_opaque_dem {
-        encode_opaque_filtered_png(N as u32, N as u32, style.colormap, &img_buf[..total])
+        encode_opaque_filtered_png_from_scratch(
+            N as u32,
+            N as u32,
+            style.colormap,
+            img_buf,
+            total,
+        )
     } else if is_opaque_dem && has_nodata {
         encode_single_band_rows_with_scratch::<N, false>(style, img_buf, row_buf, |py, row_f32| {
             for px in 0..N {
@@ -2237,7 +2245,7 @@ where
         })
     } else {
         let trns = has_nodata.then_some(&[0u8][..]);
-        encode_indexed_png(N as u32, N as u32, nodata_plte, trns, &img_buf[..total])
+        encode_indexed_png_from_scratch(N as u32, N as u32, nodata_plte, trns, img_buf, total)
     }
 }
 
@@ -2316,6 +2324,61 @@ pub fn render_dem_algorithm<const N: usize>(
                         };
                         if a == 0 { [f32::NAN; 3] } else { [r, g, b].map(f32::from) }
                     })
+                }
+                OutputFormat::Png => {
+                    let filtered_rgba_total = N * (N * 4 + 1);
+                    prepare_png_scratch(&mut sc.img_buf, filtered_rgba_total);
+                    let sr_opaque = eval_shaded_relief_into(
+                        elev,
+                        grid,
+                        sr_style,
+                        halo_clean,
+                        &mut sc.img_buf[..N * N * 4],
+                    );
+                    let all_opaque = clean && sr_opaque;
+                    if all_opaque {
+                        let row_len = N * 3 + 1;
+                        let total = N * row_len;
+                        if sc.row_buf.len() < N * 3 {
+                            sc.row_buf.resize(N * 3, 0);
+                        }
+                        let row_buf = &mut sc.row_buf[..N * 3];
+                        for y in 0..N {
+                            let src_off = y * N * 4;
+                            for x in 0..N {
+                                row_buf[x * 3] = sc.img_buf[src_off + x * 4];
+                                row_buf[x * 3 + 1] = sc.img_buf[src_off + x * 4 + 1];
+                                row_buf[x * 3 + 2] = sc.img_buf[src_off + x * 4 + 2];
+                            }
+                            // Safe forward in-place: `(y + 1) * (3*N + 1) <= (y + 1) * 4*N` for `N >= 1`.
+                            filter_sub_rgb_row(
+                                row_buf,
+                                &mut sc.img_buf[y * row_len..(y + 1) * row_len],
+                            );
+                        }
+                        encode_filtered_png_from_scratch(N as u32, N as u32, 2, &mut sc.img_buf, total)
+                    } else {
+                        let row_len = N * 4 + 1;
+                        if sc.row_buf.len() < N * 4 {
+                            sc.row_buf.resize(N * 4, 0);
+                        }
+                        let row_buf = &mut sc.row_buf[..N * 4];
+                        for y in (0..N).rev() {
+                            row_buf.copy_from_slice(&sc.img_buf[y * N * 4..(y + 1) * N * 4]);
+                            // Safe reverse in-place: `y * (4*N + 1) >= y * 4*N`.
+                            filter_sub_rgba_row(
+                                row_buf,
+                                &mut sc.img_buf[y * row_len..(y + 1) * row_len],
+                            );
+                        }
+                        encode_filtered_png_from_scratch(
+                            N as u32,
+                            N as u32,
+                            6,
+                            &mut sc.img_buf,
+                            filtered_rgba_total,
+                        )
+                    }
                 }
                 _ => {
                     let total = N * N * 4;

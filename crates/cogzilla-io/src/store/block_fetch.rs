@@ -16,7 +16,6 @@ use crate::disk_cache::DiskBlockCache;
 use cogzilla_codec::DecodedTile;
 use cogzilla_tiff::{IfdMeta, PlanarConfig, TiffError};
 use rustc_hash::FxHashMap;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 impl CogStore {
@@ -285,7 +284,7 @@ impl CogStore {
         let mut results: Vec<Option<Arc<DecodedTile>>> = vec![None; tile_indices.len()];
         let mut owned: Vec<OwnedBlockSlot> = Vec::new();
         let mut waiters: Vec<BlockWaiter> = Vec::new();
-        let mut seen_owned: HashMap<u32, usize> = HashMap::new();
+        let mut seen_owned: FxHashMap<u32, usize> = FxHashMap::default();
 
         for (slot, &opt_idx) in tile_indices.iter().enumerate() {
             let Some(tile_idx) = opt_idx else { continue };
@@ -1476,7 +1475,7 @@ struct BlockProbeOutcome {
     owned: Vec<OwnedBlockSlot>,
     waiters: Vec<BlockWaiter>,
     /// Deduplicates identical `tile_indices` within a single `get_blocks_inner` call.
-    seen_owned: HashMap<u32, usize>,
+    seen_owned: FxHashMap<u32, usize>,
 }
 
 struct RemoteSpanPayload {

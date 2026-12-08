@@ -1701,11 +1701,14 @@ pub fn band_math_blocks(
 ) -> Vec<Option<DecodedBand>> {
     use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats};
     const RUN: usize = 64;
+    let use_row_vm = inputs.len() <= crate::expr_ast::MAX_EXPR_BANDS && prog.halo_pixels() == 0;
     let blocks = inputs.iter().map(|(b, _, _)| b.len()).max().unwrap_or(0);
     let mut planes: Vec<Vec<f32>> = vec![Vec::new(); inputs.len()];
-    let mut band_rows: Vec<[f32; RUN]> = vec![[0.0f32; RUN]; inputs.len()];
+    let mut band_rows: Vec<[f32; RUN]> =
+        vec![[0.0f32; RUN]; if use_row_vm { inputs.len() } else { 0 }];
     let mut vm_scratch: Vec<[f32; RUN]> = Vec::new();
     let mut out_row = [0.0f32; RUN];
+    let mut vals = vec![0.0f32; if use_row_vm { 0 } else { inputs.len() }];
     (0..blocks)
         .map(|i| {
             let shape = inputs
@@ -1715,7 +1718,8 @@ pub fn band_math_blocks(
             let (w, h) = (shape.0 as usize, shape.1 as usize);
             let n = w * h;
             let mut out = AlignedF32Slab::new_uninit(n);
-            if !inputs.is_empty()
+            if use_row_vm
+                && !inputs.is_empty()
                 && inputs
                     .iter()
                     .any(|(b, _, _)| b.get(i).copied().flatten().is_none_or(|band| band.stats.all_nodata))
@@ -1753,42 +1757,60 @@ pub fn band_math_blocks(
             let (mut min, mut max, mut any, mut all) =
                 (f32::INFINITY, f32::NEG_INFINITY, false, true);
             let dst_all = out.as_mut_slice();
-            for start in (0..n).step_by(RUN) {
-                let chunk = RUN.min(n - start);
-                let mut valid_mask: u64 = if chunk == 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << chunk) - 1
-                };
-                for (row, plane) in band_rows.iter_mut().zip(&planes) {
-                    let src_chunk = &plane[start..start + chunk];
-                    row[..chunk].copy_from_slice(src_chunk);
-                    for (t, &v) in src_chunk.iter().enumerate() {
+            if use_row_vm {
+                for start in (0..n).step_by(RUN) {
+                    let chunk = RUN.min(n - start);
+                    let mut valid_mask: u64 = if chunk == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << chunk) - 1
+                    };
+                    for (row, plane) in band_rows.iter_mut().zip(&planes) {
+                        let src_chunk = &plane[start..start + chunk];
+                        row[..chunk].copy_from_slice(src_chunk);
+                        for (t, &v) in src_chunk.iter().enumerate() {
+                            if v.is_nan() {
+                                valid_mask &= !(1u64 << t);
+                            }
+                        }
+                    }
+                    let dst_chunk = &mut dst_all[start..start + chunk];
+                    if valid_mask == 0 {
+                        dst_chunk.fill(f32::NAN);
+                        all = false;
+                        continue;
+                    }
+                    prog.eval_row_with_scratch::<RUN>(&band_rows, &mut vm_scratch, &mut out_row);
+                    for (t, o) in dst_chunk.iter_mut().enumerate() {
+                        let v = if ((valid_mask >> t) & 1) == 0 {
+                            f32::NAN
+                        } else {
+                            band_math_nan_to_num(out_row[t])
+                        };
+                        *o = v;
                         if v.is_nan() {
-                            valid_mask &= !(1u64 << t);
+                            all = false;
+                        } else {
+                            any = true;
+                            min = min.min(v);
+                            max = max.max(v);
                         }
                     }
                 }
-                let dst_chunk = &mut dst_all[start..start + chunk];
-                if valid_mask == 0 {
-                    dst_chunk.fill(f32::NAN);
-                    all = false;
-                    continue;
-                }
-                prog.eval_row_with_scratch::<RUN>(&band_rows, &mut vm_scratch, &mut out_row);
-                for (t, o) in dst_chunk.iter_mut().enumerate() {
-                    let v = if ((valid_mask >> t) & 1) == 0 {
-                        f32::NAN
-                    } else {
-                        band_math_nan_to_num(out_row[t])
-                    };
-                    *o = v;
-                    if v.is_nan() {
+            } else {
+                for (px, o) in dst_all.iter_mut().enumerate() {
+                    let mut missing = false;
+                    for (v, plane) in vals.iter_mut().zip(&planes) {
+                        *v = plane[px];
+                        missing |= v.is_nan();
+                    }
+                    *o = if missing { f32::NAN } else { band_math_nan_to_num(prog.eval(&vals)) };
+                    if o.is_nan() {
                         all = false;
                     } else {
                         any = true;
-                        min = min.min(v);
-                        max = max.max(v);
+                        min = min.min(*o);
+                        max = max.max(*o);
                     }
                 }
             }

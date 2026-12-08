@@ -396,48 +396,34 @@ impl Fold<f32> {
                 }
                 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
                 {
-                    use core::arch::wasm32::*;
-                    let k_ptr = kept.as_mut_ptr();
-                    let s_ptr = scene.as_ptr();
-                    let mut i = 0usize;
-                    match self.method {
-                        Selection::Lowest => {
-                            while i + 4 <= n {
-                                // SAFETY: `i + 4 <= n == kept.len() == scene.len()`.
-                                unsafe {
-                                    let k = v128_load(k_ptr.add(i) as *const v128);
-                                    let s = v128_load(s_ptr.add(i) as *const v128);
-                                    let take_s = v128_or(f32x4_ne(k, k), f32x4_lt(s, k));
-                                    v128_store(k_ptr.add(i) as *mut v128, v128_bitselect(s, k, take_s));
-                                }
-                                i += 4;
+                    #[inline(always)]
+                    fn fold_kept_simd128<const MODE: u8>(kept: &mut [f32], scene: &[f32]) -> usize {
+                        use core::arch::wasm32::*;
+                        let n = kept.len();
+                        let k_ptr = kept.as_mut_ptr();
+                        let s_ptr = scene.as_ptr();
+                        let mut i = 0usize;
+                        while i + 4 <= n {
+                            // SAFETY: `i + 4 <= n == kept.len() == scene.len()`.
+                            unsafe {
+                                let k = v128_load(k_ptr.add(i) as *const v128);
+                                let s = v128_load(s_ptr.add(i) as *const v128);
+                                let take_s = match MODE {
+                                    1 => v128_or(f32x4_ne(k, k), f32x4_lt(s, k)),
+                                    2 => v128_or(f32x4_ne(k, k), f32x4_gt(s, k)),
+                                    _ => f32x4_ne(k, k),
+                                };
+                                v128_store(k_ptr.add(i) as *mut v128, v128_bitselect(s, k, take_s));
                             }
+                            i += 4;
                         }
-                        Selection::Highest => {
-                            while i + 4 <= n {
-                                // SAFETY: `i + 4 <= n == kept.len() == scene.len()`.
-                                unsafe {
-                                    let k = v128_load(k_ptr.add(i) as *const v128);
-                                    let s = v128_load(s_ptr.add(i) as *const v128);
-                                    let take_s = v128_or(f32x4_ne(k, k), f32x4_gt(s, k));
-                                    v128_store(k_ptr.add(i) as *mut v128, v128_bitselect(s, k, take_s));
-                                }
-                                i += 4;
-                            }
-                        }
-                        _ => {
-                            while i + 4 <= n {
-                                // SAFETY: `i + 4 <= n == kept.len() == scene.len()`.
-                                unsafe {
-                                    let k = v128_load(k_ptr.add(i) as *const v128);
-                                    let s = v128_load(s_ptr.add(i) as *const v128);
-                                    let take_s = f32x4_ne(k, k);
-                                    v128_store(k_ptr.add(i) as *mut v128, v128_bitselect(s, k, take_s));
-                                }
-                                i += 4;
-                            }
-                        }
+                        i
                     }
+                    let i = match self.method {
+                        Selection::Lowest => fold_kept_simd128::<1>(kept, scene),
+                        Selection::Highest => fold_kept_simd128::<2>(kept, scene),
+                        _ => fold_kept_simd128::<0>(kept, scene),
+                    };
                     for (k, &v) in kept[i..].iter_mut().zip(&scene[i..]) {
                         let beyond = match self.method {
                             Selection::Highest => v > *k,

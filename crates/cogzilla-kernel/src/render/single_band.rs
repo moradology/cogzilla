@@ -8,7 +8,8 @@ use cogzilla_proj::CoordPlan;
 
 use crate::colormap::{ColormapLut, nodata_index};
 use crate::png_fast::{
-    encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_u8_row,
+    encode_filtered_png_from_scratch, encode_indexed_png_from_scratch, filter_sub_ga_row,
+    filter_sub_u8_row, prepare_png_scratch,
 };
 use crate::source::BandSource;
 
@@ -347,7 +348,7 @@ impl<const N: usize> SeparableBilinearPlan<N> {
                 (u32::MAX, 0, 0.0)
             } else {
                 let (x0, fx) = fast_floor_i32(u[px]);
-                if x0 < 0 || x0 + 1 >= ifd_w {
+                if x0 < 0 || x0.saturating_add(1) >= ifd_w {
                     (u32::MAX, 0, fx)
                 } else {
                     let (tx, lx) = div_mod(x0 as u32, tile_w, shift_x, mask_x);
@@ -401,7 +402,7 @@ impl<const N: usize> SeparableBilinearPlan<N> {
         let shift_y = tile_h.is_power_of_two().then(|| tile_h.trailing_zeros());
         let mask_y = tile_h.wrapping_sub(1);
 
-        let interior_y = if y0 >= 0 && y0 + 1 < src.ifd_h() {
+        let interior_y = if y0 >= 0 && y0.saturating_add(1) < src.ifd_h() {
             let (ty, ly) = div_mod(y0 as u32, tile_h, shift_y, mask_y);
             let gy = ty.wrapping_sub(src.ty0());
             if ly + 1 < tile_h && gy < src.grid_h() {
@@ -533,15 +534,6 @@ fn bilinear_typed_loop<const CLEAN: bool, T: Copy>(
         sc_off,
     } = run;
     if nd_ov.is_none() && sc_off.is_none() {
-        if CLEAN && fy == 0.0 && fx.iter().all(|&f| f == 0.0) {
-            for i in 0..dst.len() {
-                let x = lx[i] as usize;
-                // SAFETY: caller sliced `row0` to `max_lx + 2` and `x <= max_lx`.
-                // `+ 0.0` canonicalizes `-0.0 -> +0.0` to match `blend_clean_quad` bit-for-bit.
-                dst[i] = to_f32(unsafe { *row0.get_unchecked(x) }) + 0.0;
-            }
-            return;
-        }
         for i in 0..dst.len() {
             let x = lx[i] as usize;
             // SAFETY: caller sliced `row0`/`row1` to `max_lx + 2` and `x <= max_lx`.
@@ -735,17 +727,18 @@ fn encode_single_band_raw_rows<const N: usize>(
 
 /// Encode a pre-filtered opaque `u8` PNG as Grayscale-0 or opaque Indexed-3 depending on `colormap`.
 #[inline]
-pub(super) fn encode_opaque_filtered_png(
+pub(super) fn encode_opaque_filtered_png_from_scratch(
     width: u32,
     height: u32,
     colormap: crate::colormap::ColormapName,
-    filtered: &[u8],
+    scratch: &mut Vec<u8>,
+    filtered_len: usize,
 ) -> Bytes {
     if matches!(colormap, crate::colormap::ColormapName::Grayscale) {
-        encode_filtered_png(width, height, 0, filtered)
+        encode_filtered_png_from_scratch(width, height, 0, scratch, filtered_len)
     } else {
         let plte = build_plte_opaque(colormap.lut());
-        encode_indexed_png(width, height, plte, None, filtered)
+        encode_indexed_png_from_scratch(width, height, plte, None, scratch, filtered_len)
     }
 }
 
@@ -764,9 +757,7 @@ pub(super) fn encode_opaque_u8_index_rows_wh(
         OutputFormat::Png => {
             let stride = 1 + width;
             let total = height * stride;
-            if img_buf.len() < total {
-                img_buf.resize(total, 0);
-            }
+            prepare_png_scratch(img_buf, total);
             if row_buf.len() < width {
                 row_buf.resize(width, 0);
             }
@@ -775,7 +766,13 @@ pub(super) fn encode_opaque_u8_index_rows_wh(
                 fill_u8_row(py, row_idx);
                 filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
             }
-            encode_opaque_filtered_png(width as u32, height as u32, style.colormap, &img_buf[..total])
+            encode_opaque_filtered_png_from_scratch(
+                width as u32,
+                height as u32,
+                style.colormap,
+                img_buf,
+                total,
+            )
         }
         OutputFormat::Webp { .. } | OutputFormat::Avif { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
             let lut: &ColormapLut = style.colormap.lut();
@@ -855,9 +852,7 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
             if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
                 let ga_stride = 1 + width * 2;
                 let ga_total = height * ga_stride;
-                if img_buf.len() < ga_total {
-                    img_buf.resize(ga_total, 0);
-                }
+                prepare_png_scratch(img_buf, ga_total);
                 if row_buf.len() < width * 2 {
                     row_buf.resize(width * 2, 0);
                 }
@@ -877,13 +872,11 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                     }
                     filter_sub_ga_row(row_ga, &mut img_buf[py * ga_stride..(py + 1) * ga_stride]);
                 }
-                encode_filtered_png(width as u32, height as u32, 4, &img_buf[..ga_total])
+                encode_filtered_png_from_scratch(width as u32, height as u32, 4, img_buf, ga_total)
             } else {
                 let stride = 1 + width;
                 let total = height * stride;
-                if img_buf.len() < total {
-                    img_buf.resize(total, 0);
-                }
+                prepare_png_scratch(img_buf, total);
                 if row_buf.len() < width {
                     row_buf.resize(width, 0);
                 }
@@ -901,12 +894,13 @@ pub(super) fn encode_single_band_f32_rows_wh<const CLEAN: bool>(
                     }
                     filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
                 }
-                encode_indexed_png(
+                encode_indexed_png_from_scratch(
                     width as u32,
                     height as u32,
                     plte,
                     Some(&[0u8]),
-                    &img_buf[..total],
+                    img_buf,
+                    total,
                 )
             }
         }
@@ -1396,6 +1390,7 @@ fn sample_rgb_bands_bilinear_separable<const N: usize, const CLEAN: bool>(
     let mask_y = tile_h.wrapping_sub(1);
     let tw = srcs[0].tile_w() as usize;
     let gw = srcs[0].grid_w();
+    let gh = srcs[0].grid_h();
 
     for py in 0..N {
         let vy = v[py];
@@ -1409,10 +1404,10 @@ fn sample_rgb_bands_bilinear_separable<const N: usize, const CLEAN: bool>(
             continue;
         }
         let (y0, fy) = fast_floor_i32(vy);
-        let interior_y = if y0 >= 0 && y0 + 1 < srcs[0].ifd_h() {
+        let interior_y = if y0 >= 0 && y0.saturating_add(1) < srcs[0].ifd_h() {
             let (ty, ly) = div_mod(y0 as u32, tile_h, shift_y, mask_y);
             let gy = ty.wrapping_sub(srcs[0].ty0());
-            (ly + 1 < tile_h && gy < gw).then_some((gy, ly))
+            (ly + 1 < tile_h && gy < gh).then_some((gy, ly))
         } else {
             None
         };
@@ -1487,23 +1482,22 @@ fn sample_rgb_bands_bilinear_separable<const N: usize, const CLEAN: bool>(
                         for i in 0..rr.len() {
                             let x3 = (lx[i] as usize) * 3;
                             let f = fx[i];
-                            // SAFETY: `row0`/`row1` hold `(max_lx + 2) * 3` bytes and `lx[i] <= max_lx`.
-                            unsafe {
-                                let r00 = *row0.get_unchecked(x3) as f32;
-                                let g00 = *row0.get_unchecked(x3 + 1) as f32;
-                                let b00 = *row0.get_unchecked(x3 + 2) as f32;
-                                let r10 = *row0.get_unchecked(x3 + 3) as f32;
-                                let g10 = *row0.get_unchecked(x3 + 4) as f32;
-                                let b10 = *row0.get_unchecked(x3 + 5) as f32;
-                                let r01 = *row1.get_unchecked(x3) as f32;
-                                let g01 = *row1.get_unchecked(x3 + 1) as f32;
-                                let b01 = *row1.get_unchecked(x3 + 2) as f32;
-                                let r11 = *row1.get_unchecked(x3 + 3) as f32;
-                                let g11 = *row1.get_unchecked(x3 + 4) as f32;
-                                let b11 = *row1.get_unchecked(x3 + 5) as f32;
-                                rr[i] = super::blend_clean_quad(r00, r10, r01, r11, f, fy);
-                                rg[i] = super::blend_clean_quad(g00, g10, g01, g11, f, fy);
-                                rb[i] = super::blend_clean_quad(b00, b10, b01, b11, f, fy);
+                            if let (
+                                Some(&[r00, g00, b00, r10, g10, b10]),
+                                Some(&[r01, g01, b01, r11, g11, b11]),
+                            ) = (
+                                row0.get(x3..).and_then(|r| r.first_chunk::<6>()),
+                                row1.get(x3..).and_then(|r| r.first_chunk::<6>()),
+                            ) {
+                                rr[i] = super::blend_clean_quad(
+                                    r00 as f32, r10 as f32, r01 as f32, r11 as f32, f, fy,
+                                );
+                                rg[i] = super::blend_clean_quad(
+                                    g00 as f32, g10 as f32, g01 as f32, g11 as f32, f, fy,
+                                );
+                                rb[i] = super::blend_clean_quad(
+                                    b00 as f32, b10 as f32, b01 as f32, b11 as f32, f, fy,
+                                );
                             }
                         }
                     } else {

@@ -876,3 +876,40 @@ async fn unexposed_cog_validator_preserves_warm_blocks_until_size_changes() {
     store.insert_remote(url, remote_cog_fixture(512, 187));
     assert_eq!(engine.open_cog(url).await.unwrap().width, 512);
 }
+
+#[tokio::test]
+async fn register_local_cog_overwrite_evicts_superseded_opened_cog_and_blocks() {
+    let store = WasmByteStore::new();
+    let engine = WasmEngine::new(store);
+    let url = "local://overwrite.tif";
+    let opts = RenderOptions {
+        rescale: Some([0., 255.]),
+        ..Default::default()
+    };
+
+    engine.register_local_cog(url.to_string(), remote_cog_fixture(1024, 17));
+    assert_eq!(engine.open_cog(url).await.unwrap().width, 1024);
+    assert_eq!(&engine.render_tile_rgba(url, 0, 0, 0, &opts).await.unwrap()[..4], &[17, 17, 17, 255]);
+    let first_stats = engine.cache_stats();
+    assert_eq!(first_stats.opened_cogs, 1);
+
+    for v in [42u8, 99, 187] {
+        engine.register_local_cog(url.to_string(), remote_cog_fixture(512, v));
+        assert_eq!(engine.open_cog(url).await.unwrap().width, 512);
+        assert_eq!(
+            &engine.render_tile_rgba(url, 0, 0, 0, &opts).await.unwrap()[..4],
+            &[v, v, v, 255]
+        );
+        let stats = engine.cache_stats();
+        assert_eq!(
+            stats.opened_cogs, 1,
+            "re-registering local COG must evict superseded #gen=N OpenedCog entries"
+        );
+        assert!(
+            stats.cached_blocks <= first_stats.cached_blocks,
+            "re-registering local COG must not accumulate zombie decoded blocks ({} > {})",
+            stats.cached_blocks,
+            first_stats.cached_blocks
+        );
+    }
+}

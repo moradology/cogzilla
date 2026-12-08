@@ -1346,6 +1346,53 @@ fn sample_single_band_into_matches_raw_f32_and_exact_integer_grid_bilinear() {
     let mut out_half = [0.0f32; 12];
     sample_bands_into::<2>(&plan_half, &srcs_half, ResampleMode::Bilinear, &mut out_half);
     assert_eq!(out_half[0], 9.5f32);
+
+    // 5. Non-square tile grids (`2x1` with `gy >= grid_h` and `1x2` with `gy = 1`) must never
+    //    index out of bounds and must match `sample_single_band_into` bit-for-bit.
+    //    2x1 sub-grid inside a 16x16 IFD (only row gy=0 fetched; v reaches y=9 -> ty=1, gy=1 >= grid_h=1).
+    let srcs_2x1 = [
+        BandSource::new(16, 16, 8, 8, 0, 0, 2, 1, &blks_r),
+        BandSource::new(16, 16, 8, 8, 0, 0, 2, 1, &blks_g),
+        BandSource::new(16, 16, 8, 8, 0, 0, 2, 1, &blks_b),
+    ];
+    let plan_2x1_oob_y = sep_plan::<8>(
+        |i| 0.5 + (i as f32) * 1.8,
+        |i| 1.25 + (i as f32) * 1.5,
+        (0, 14, 1, 12),
+        false,
+    );
+    let mut out_2x1 = [0.0f32; 3 * 64];
+    sample_bands_into::<8>(&plan_2x1_oob_y, &srcs_2x1, ResampleMode::Bilinear, &mut out_2x1);
+    for (ch, src_ch) in srcs_2x1.iter().enumerate() {
+        let mut want = [0.0f32; 64];
+        sample_single_band_into::<8>(&plan_2x1_oob_y, src_ch, ResampleMode::Bilinear, &mut want);
+        for i in 0..64 {
+            assert_eq!(out_2x1[ch * 64 + i].to_bits(), want[i].to_bits(), "2x1 ch={ch} i={i}");
+        }
+    }
+
+    //    1x2 grid (`grid_w = 1, grid_h = 2`, `8x16` IFD): row `gy = 1` (`y in 8..15`) must take
+    //    the fast interior block path and match `sample_single_band_into` bit-for-bit.
+    let srcs_1x2 = [
+        BandSource::new(8, 16, 8, 8, 0, 0, 1, 2, &blks_r),
+        BandSource::new(8, 16, 8, 8, 0, 0, 1, 2, &blks_g),
+        BandSource::new(8, 16, 8, 8, 0, 0, 1, 2, &blks_b),
+    ];
+    let plan_1x2 = sep_plan::<8>(
+        |i| 0.25 + (i as f32) * 0.85,
+        |i| 0.5 + (i as f32) * 1.9,
+        (0, 6, 0, 14),
+        true,
+    );
+    let mut out_1x2 = [0.0f32; 3 * 64];
+    sample_bands_into::<8>(&plan_1x2, &srcs_1x2, ResampleMode::Bilinear, &mut out_1x2);
+    for (ch, src_ch) in srcs_1x2.iter().enumerate() {
+        let mut want = [0.0f32; 64];
+        sample_single_band_into::<8>(&plan_1x2, src_ch, ResampleMode::Bilinear, &mut want);
+        for i in 0..64 {
+            assert_eq!(out_1x2[ch * 64 + i].to_bits(), want[i].to_bits(), "1x2 ch={ch} i={i}");
+        }
+    }
 }
 
 fn mk_ch_wh(rgb: &Arc<[u8]>, width: u32, height: u32, channel: u8) -> DecodedBand {
@@ -1359,4 +1406,59 @@ fn mk_ch_wh(rgb: &Arc<[u8]>, width: u32, height: u32, channel: u8) -> DecodedBan
         },
         stats: clean_stats(0.0, 255.0),
     }
+}
+
+#[test]
+fn bilinear_preserves_negative_zero_bits_and_handles_i32_max_saturated_coords() {
+    // 1. Multi-block (`2x2`) all-`-0.0f32` grid sampled at exact integer coordinates (`fx = fy = 0.0`)
+    //    must preserve `-0.0` sign bit identically to `blend_clean_quad` / `sample_bilinear_outlined`.
+    let neg_zero_band = f32_band(8, 8, true, |_, _| -0.0f32);
+    let blks_2x2 = [
+        Some(&neg_zero_band),
+        Some(&neg_zero_band),
+        Some(&neg_zero_band),
+        Some(&neg_zero_band),
+    ];
+    let src_2x2 = BandSource::new(16, 16, 8, 8, 0, 0, 2, 2, &blks_2x2);
+    let exact_int_plan =
+        sep_plan::<4>(|i| (6 + i) as f32, |i| (6 + i) as f32, (6, 9, 6, 9), true);
+    let mut out = [0.0f32; 16];
+    sample_single_band_into::<4>(&exact_int_plan, &src_2x2, ResampleMode::Bilinear, &mut out);
+    for (idx, &val) in out.iter().enumerate() {
+        let u = (6 + (idx % 4)) as f32;
+        let v = (6 + (idx / 4)) as f32;
+        let want = sample_bilinear_outlined::<true>(&src_2x2, u, v);
+        assert_eq!(val.to_bits(), want.to_bits(), "expected -0.0 bit-identity at idx={idx}");
+        assert_eq!(val.to_bits(), (-0.0f32).to_bits(), "expected -0.0 at idx={idx}");
+    }
+
+    let blks = [Some(&neg_zero_band)];
+    let src = BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &blks);
+
+    // 2. Finite extreme out-of-bounds coordinates (`2^31`, `-2^31`) that saturate `as i32` to
+    //    `i32::MAX` / `i32::MIN` must not overflow `x0 + 1` / `y0 + 1` in debug builds.
+    let extreme_plan = sep_plan::<4>(
+        |i| if i % 2 == 0 { 2_147_483_648.0f32 } else { -2_147_483_648.0f32 },
+        |i| if i < 2 { 2_147_483_648.0f32 } else { 1.5f32 },
+        (0, 7, 0, 7),
+        false,
+    );
+    sample_single_band_into::<4>(&extreme_plan, &src, ResampleMode::Bilinear, &mut out);
+    assert!(out.iter().all(|v| v.is_nan()));
+
+    let rgb: Arc<[u8]> = Arc::from(vec![42u8; 8 * 8 * 3]);
+    let b0 = mk_ch_wh(&rgb, 8, 8, 0);
+    let b1 = mk_ch_wh(&rgb, 8, 8, 1);
+    let b2 = mk_ch_wh(&rgb, 8, 8, 2);
+    let r0 = [Some(&b0)];
+    let r1 = [Some(&b1)];
+    let r2 = [Some(&b2)];
+    let rgb_srcs = [
+        BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r0),
+        BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r1),
+        BandSource::new(8, 8, 8, 8, 0, 0, 1, 1, &r2),
+    ];
+    let mut rgb_out = [0.0f32; 3 * 16];
+    sample_bands_into::<4>(&extreme_plan, &rgb_srcs, ResampleMode::Bilinear, &mut rgb_out);
+    assert!(rgb_out.iter().all(|v| v.is_nan()));
 }

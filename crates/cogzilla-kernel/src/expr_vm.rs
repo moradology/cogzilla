@@ -1429,13 +1429,16 @@ fn eval_arctan2_row_scalar_f32(a: f32, b: f32) -> f32 {
 
 macro_rules! pilot_row_arm_body {
     (Unary, Elementwise($func:path), $stack:ident, $sp:ident, $n:ident) => {{
-        let Some(s) = vm_top1($stack, $sp) else { return; };
+        let s = &mut $stack[$sp - 1];
         for i in 0..$n {
             s[i] = $func(s[i]);
         }
     }};
     (Binary, Elementwise($func:path), $stack:ident, $sp:ident, $n:ident) => {{
-        let Some((lhs, rhs)) = vm_pop2($stack, &mut $sp) else { return; };
+        $sp -= 1;
+        let (lo, hi) = $stack.split_at_mut($sp);
+        let lhs = &mut lo[$sp - 1];
+        let rhs = &hi[0];
         for i in 0..$n {
             lhs[i] = $func(lhs[i], rhs[i]);
         }
@@ -1447,7 +1450,7 @@ macro_rules! pilot_row_arm_body {
         $sp:ident,
         $n:ident
     ) => {{
-        let Some(s) = vm_top1($stack, $sp) else { return; };
+        let s = &mut $stack[$sp - 1];
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         $wasm_fn(s);
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -1462,7 +1465,10 @@ macro_rules! pilot_row_arm_body {
         $sp:ident,
         $n:ident
     ) => {{
-        let Some((lhs, rhs)) = vm_pop2($stack, &mut $sp) else { return; };
+        $sp -= 1;
+        let (lo, hi) = $stack.split_at_mut($sp);
+        let lhs = &mut lo[$sp - 1];
+        let rhs = &hi[0];
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         $wasm_fn(lhs, rhs);
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -2188,66 +2194,9 @@ fn row_source_band<'a, const N: usize>(
         RowSource::Array(band_rows) => band_rows.get(slot as usize),
         RowSource::Slices { bands, x_off, .. } => bands
             .get(slot as usize)
-            .and_then(|r| r.get(*x_off..)?.first_chunk::<N>()),
+            .and_then(|r| r.get(*x_off..))
+            .and_then(|r| r.first_chunk::<N>()),
     }
-}
-
-#[inline(always)]
-fn row_source_stage<'a, const N: usize>(
-    src: &'a RowSource<'_, N>,
-    stage_idx: u8,
-) -> Option<&'a [f32; N]> {
-    match src {
-        RowSource::Array(_) => None,
-        RowSource::Slices { stages, x_off, .. } => stages
-            .get(stage_idx as usize)
-            .and_then(|r| r.get(*x_off..)?.first_chunk::<N>()),
-    }
-}
-
-#[inline(always)]
-fn vm_push_slot<'a, const N: usize>(
-    stack: &'a mut [[f32; N]],
-    sp: &mut usize,
-) -> Option<&'a mut [f32; N]> {
-    let cur = *sp;
-    let slot = stack.get_mut(cur)?;
-    *sp = cur + 1;
-    Some(slot)
-}
-
-#[inline(always)]
-fn vm_top1<const N: usize>(stack: &mut [[f32; N]], sp: usize) -> Option<&mut [f32; N]> {
-    stack.get_mut(sp.checked_sub(1)?)
-}
-
-#[inline(always)]
-fn vm_pop2<'a, const N: usize>(
-    stack: &'a mut [[f32; N]],
-    sp: &mut usize,
-) -> Option<(&'a mut [f32; N], &'a [f32; N])> {
-    let top = *sp;
-    if top < 2 || top > stack.len() {
-        return None;
-    }
-    *sp = top - 1;
-    let (lo, hi) = stack.split_at_mut(top - 1);
-    Some((&mut lo[top - 2], &hi[0]))
-}
-
-#[inline(always)]
-fn vm_pop3<'a, const N: usize>(
-    stack: &'a mut [[f32; N]],
-    sp: &mut usize,
-) -> Option<(&'a mut [f32; N], &'a [f32; N], &'a [f32; N])> {
-    let top = *sp;
-    if top < 3 || top > stack.len() {
-        return None;
-    }
-    *sp = top - 2;
-    let (lo, hi) = stack.split_at_mut(top - 2);
-    let (mid, tail) = hi.split_at(1);
-    Some((&mut lo[top - 3], &mid[0], &tail[0]))
 }
 
 // Share one interpreter between array and plane sources at width 64 on wasm.
@@ -2277,13 +2226,13 @@ fn eval_ops_row_with_slice<const N: usize>(
         let op = ops[pc];
         // Peephole 1: LoadBand(s1), LoadBand(s2), {Add|Sub|Mul|Div} -> single pass, zero copies
         if let Op::LoadBand(s1) = op
-            && let Some(&[Op::LoadBand(s2), op2]) =
-                ops.get(pc + 1..).and_then(|s| s.first_chunk::<2>())
-            && matches!(op2, Op::Add | Op::Sub | Op::Mul | Op::Div)
+            && pc + 2 < len
+            && let Op::LoadBand(s2) = ops[pc + 1]
+            && matches!(ops[pc + 2], Op::Add | Op::Sub | Op::Mul | Op::Div)
             && let (Some(r1), Some(r2)) = (row_source_band(&src, s1), row_source_band(&src, s2))
         {
-            let Some(dst) = vm_push_slot(stack, &mut sp) else { return; };
-            match op2 {
+            let dst = &mut stack[sp];
+            match ops[pc + 2] {
                 Op::Add => {
                     for i in 0..N {
                         dst[i] = r1[i] + r2[i];
@@ -2305,19 +2254,21 @@ fn eval_ops_row_with_slice<const N: usize>(
                         dst[i] = if d.abs() < DIV_EPSILON { f32::NAN } else { r1[i] / d };
                     }
                 }
-                _ => {}
+                _ => unreachable!(),
             }
+            sp += 1;
             pc += 3;
             continue;
         }
         // Peephole 2: LoadBand(s), {Add|Sub|Mul|Div} -> operate directly on stack[sp-1], zero copy
         if let Op::LoadBand(s) = op
-            && let Some(&op1) = ops.get(pc + 1)
-            && matches!(op1, Op::Add | Op::Sub | Op::Mul | Op::Div)
+            && pc + 1 < len
+            && sp > 0
+            && matches!(ops[pc + 1], Op::Add | Op::Sub | Op::Mul | Op::Div)
             && let Some(rhs) = row_source_band(&src, s)
-            && let Some(lhs) = vm_top1(stack, sp)
         {
-            match op1 {
+            let lhs = &mut stack[sp - 1];
+            match ops[pc + 1] {
                 Op::Add => {
                     for i in 0..N {
                         lhs[i] += rhs[i];
@@ -2339,16 +2290,17 @@ fn eval_ops_row_with_slice<const N: usize>(
                         lhs[i] = if d.abs() < DIV_EPSILON { f32::NAN } else { lhs[i] / d };
                     }
                 }
-                _ => {}
+                _ => unreachable!(),
             }
             pc += 2;
             continue;
         }
         // Peephole 3: PushConst(c), {Add|Sub|Mul|Div|Lt|Le|Gt|Ge|Eq|Ne} -> scalar op, zero fill
         if let Op::PushConst(c) = op
-            && let Some(&op1) = ops.get(pc + 1)
+            && pc + 1 < len
+            && sp > 0
             && matches!(
-                op1,
+                ops[pc + 1],
                 Op::Add
                     | Op::Sub
                     | Op::Mul
@@ -2360,9 +2312,9 @@ fn eval_ops_row_with_slice<const N: usize>(
                     | Op::Eq
                     | Op::Ne
             )
-            && let Some(lhs) = vm_top1(stack, sp)
         {
-            match op1 {
+            let lhs = &mut stack[sp - 1];
+            match ops[pc + 1] {
                 Op::Add => {
                     for v in lhs.iter_mut() {
                         *v += c;
@@ -2453,7 +2405,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                         }
                     }
                 }
-                _ => {}
+                _ => unreachable!(),
             }
             pc += 2;
             continue;
@@ -2461,54 +2413,73 @@ fn eval_ops_row_with_slice<const N: usize>(
         pc += 1;
         dispatch_vm_row!(op, stack, sp, N, {
             Op::PushConst(c) => {
-                let Some(slot_dst) = vm_push_slot(stack, &mut sp) else { return; };
-                slot_dst.fill(c);
+                stack[sp].fill(c);
+                sp += 1;
             }
             Op::LoadBand(slot) => {
-                let row = row_source_band(&src, slot);
-                let Some(slot_dst) = vm_push_slot(stack, &mut sp) else { return; };
-                if let Some(r) = row {
-                    *slot_dst = *r;
+                if let Some(row) = row_source_band(&src, slot) {
+                    stack[sp] = *row;
                 } else {
-                    slot_dst.fill(f32::NAN);
+                    stack[sp].fill(f32::NAN);
                 }
+                sp += 1;
             }
             Op::LoadStage(stage_idx) => {
-                let row = row_source_stage(&src, stage_idx);
-                let Some(slot_dst) = vm_push_slot(stack, &mut sp) else { return; };
-                if let Some(r) = row {
-                    *slot_dst = *r;
-                } else {
-                    slot_dst.fill(f32::NAN);
+                match &src {
+                    RowSource::Array(_) => stack[sp].fill(f32::NAN),
+                    RowSource::Slices { stages, x_off, .. } => {
+                        if let Some(row) = stages
+                            .get(stage_idx as usize)
+                            .and_then(|r| r.get(*x_off..))
+                            .and_then(|r| r.first_chunk::<N>())
+                        {
+                            stack[sp] = *row;
+                        } else {
+                            stack[sp].fill(f32::NAN);
+                        }
+                    }
                 }
+                sp += 1;
             }
                 Op::Add => {
-                    let Some((lhs, rhs)) = vm_pop2(stack, &mut sp) else { return; };
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
                     for i in 0..N {
                         lhs[i] += rhs[i];
                     }
                 }
                 Op::Sub => {
-                    let Some((lhs, rhs)) = vm_pop2(stack, &mut sp) else { return; };
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
                     for i in 0..N {
                         lhs[i] -= rhs[i];
                     }
                 }
                 Op::Mul => {
-                    let Some((lhs, rhs)) = vm_pop2(stack, &mut sp) else { return; };
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
                     for i in 0..N {
                         lhs[i] *= rhs[i];
                     }
                 }
                 Op::Div => {
-                    let Some((lhs, rhs)) = vm_pop2(stack, &mut sp) else { return; };
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
                     for i in 0..N {
                         let d = rhs[i];
                         lhs[i] = if d.abs() < DIV_EPSILON { f32::NAN } else { lhs[i] / d };
                     }
                 }
                 Op::ModPow2(c) => {
-                    let Some(s) = vm_top1(stack, sp) else { return; };
+                    let s = &mut stack[sp - 1];
                     let r = c.recip();
                     for v in s.iter_mut() {
                         let a = *v;
@@ -2516,7 +2487,10 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::Mod => {
-                    let Some((lhs, rhs)) = vm_pop2(stack, &mut sp) else { return; };
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
                     for i in 0..N {
                         let a = lhs[i];
                         let b = rhs[i];
@@ -2535,7 +2509,10 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::Pow => {
-                    let Some((lhs, rhs)) = vm_pop2(stack, &mut sp) else { return; };
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
                     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
                     eval_pow_row_wasm(lhs, rhs);
                     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -2544,7 +2521,7 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::BitNot => {
-                    let Some(s) = vm_top1(stack, sp) else { return; };
+                    let s = &mut stack[sp - 1];
                     for i in 0..N {
                         let x = s[i];
                         s[i] = if x.is_nan() {
@@ -2558,17 +2535,17 @@ fn eval_ops_row_with_slice<const N: usize>(
                 }
                 Op::In(n) => {
                     let k = n as usize;
-                    let Some(base) = sp.checked_sub(k + 1) else { return; };
-                    let Some(window) = stack.get_mut(base..sp) else { return; };
-                    let Some((lhs, hi)) = window.split_first_mut() else { return; };
+                    let base = sp - (k + 1);
+                    let (lo, hi) = stack.split_at_mut(base + 1);
+                    let lhs = &mut lo[base];
                     for i in 0..N {
                         let x = lhs[i];
                         lhs[i] = if x.is_nan() {
                             f32::NAN
                         } else {
                             let mut matched = 0.0;
-                            for row in hi.iter() {
-                                if x == row[i] {
+                            for j in 0..k {
+                                if x == hi[j][i] {
                                     matched = 1.0;
                                     break;
                                 }
@@ -2579,13 +2556,16 @@ fn eval_ops_row_with_slice<const N: usize>(
                     sp = base + 1;
                 }
                 Op::Neg => {
-                    let Some(s) = vm_top1(stack, sp) else { return; };
+                    let s = &mut stack[sp - 1];
                     for i in 0..N {
                         s[i] = -s[i];
                     }
                 }
                 Op::Clip => {
-                    let Some((target, lo_v, hi_v)) = vm_pop3(stack, &mut sp) else { return; };
+                    let (lo_part, hi_part) = stack.split_at_mut(sp - 2);
+                    let target = &mut lo_part[sp - 3];
+                    let lo_v = &hi_part[0];
+                    let hi_v = &hi_part[1];
                     for i in 0..N {
                         let x = target[i];
                         let a = lo_v[i];
@@ -2597,9 +2577,13 @@ fn eval_ops_row_with_slice<const N: usize>(
                             x.clamp(lo, hi)
                         };
                     }
+                    sp -= 2;
                 }
                 Op::Lt => {
-                    let Some((lhs, rhs)) = vm_pop2(stack, &mut sp) else { return; };
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
                     for i in 0..N {
                         let a = lhs[i];
                         let b = rhs[i];
@@ -2608,7 +2592,10 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::Le => {
-                    let Some((lhs, rhs)) = vm_pop2(stack, &mut sp) else { return; };
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
                     for i in 0..N {
                         let a = lhs[i];
                         let b = rhs[i];
@@ -2617,7 +2604,10 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::Gt => {
-                    let Some((lhs, rhs)) = vm_pop2(stack, &mut sp) else { return; };
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
                     for i in 0..N {
                         let a = lhs[i];
                         let b = rhs[i];
@@ -2626,7 +2616,10 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::Ge => {
-                    let Some((lhs, rhs)) = vm_pop2(stack, &mut sp) else { return; };
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
                     for i in 0..N {
                         let a = lhs[i];
                         let b = rhs[i];
@@ -2635,7 +2628,10 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::Eq => {
-                    let Some((lhs, rhs)) = vm_pop2(stack, &mut sp) else { return; };
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
                     for i in 0..N {
                         let a = lhs[i];
                         let b = rhs[i];
@@ -2644,7 +2640,10 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::Ne => {
-                    let Some((lhs, rhs)) = vm_pop2(stack, &mut sp) else { return; };
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
                     for i in 0..N {
                         let a = lhs[i];
                         let b = rhs[i];
@@ -2653,49 +2652,50 @@ fn eval_ops_row_with_slice<const N: usize>(
                     }
                 }
                 Op::Where => {
-                    let Some((cond, a_v, b_v)) = vm_pop3(stack, &mut sp) else { return; };
+                    let (lo_part, hi_part) = stack.split_at_mut(sp - 2);
+                    let cond = &mut lo_part[sp - 3];
+                    let a_v = &hi_part[0];
+                    let b_v = &hi_part[1];
                     for i in 0..N {
                         let c = cond[i];
                         let v = if c != 0.0 { a_v[i] } else { b_v[i] };
                         cond[i] = if c.is_nan() { f32::NAN } else { v };
                     }
+                    sp -= 2;
                 }
                 Op::IsFinite => {
-                    let Some(s) = vm_top1(stack, sp) else { return; };
+                    let s = &mut stack[sp - 1];
                     for i in 0..N {
                         s[i] = if s[i].is_finite() { 1.0 } else { 0.0 };
                     }
                 }
                 Op::IsNan => {
-                    let Some(s) = vm_top1(stack, sp) else { return; };
+                    let s = &mut stack[sp - 1];
                     for i in 0..N {
                         s[i] = if s[i].is_nan() { 1.0 } else { 0.0 };
                     }
                 }
                 Op::IsInf => {
-                    let Some(s) = vm_top1(stack, sp) else { return; };
+                    let s = &mut stack[sp - 1];
                     for i in 0..N {
                         s[i] = if s[i].is_infinite() { 1.0 } else { 0.0 };
                     }
                 }
                 Op::Median(n) => {
                     let k = n as usize;
-                    let Some(base) = sp.checked_sub(k) else { return; };
-                    let Some(window) = stack.get_mut(base..sp) else { return; };
+                    let base = sp - k;
                     let mut tmp = [0.0f32; MAX_EXPR_BANDS];
                     for i in 0..N {
                         let mut has_nan = false;
-                        for (j, row) in window.iter().enumerate() {
-                            let v = row[i];
+                        for j in 0..k {
+                            let v = stack[base + j][i];
                             if v.is_nan() {
                                 has_nan = true;
                                 break;
                             }
-                            if let Some(slot) = tmp.get_mut(j) {
-                                *slot = v;
-                            }
+                            tmp[j] = v;
                         }
-                        let res = if has_nan || k == 0 || k > MAX_EXPR_BANDS {
+                        stack[base][i] = if has_nan || k == 0 {
                             f32::NAN
                         } else {
                             let slice = &mut tmp[..k];
@@ -2706,53 +2706,46 @@ fn eval_ops_row_with_slice<const N: usize>(
                                 slice[k / 2 - 1].midpoint(slice[k / 2])
                             }
                         };
-                        if let Some(first) = window.first_mut() {
-                            first[i] = res;
-                        }
                     }
                     sp = base + 1;
                 }
                 Op::Var(n) | Op::Std(n) => {
                     let k = n as usize;
-                    let Some(base) = sp.checked_sub(k) else { return; };
-                    let Some(window) = stack.get_mut(base..sp) else { return; };
+                    let base = sp - k;
                     let is_std = matches!(op, Op::Std(_));
                     for i in 0..N {
                         let mut sum = 0.0f64;
                         let mut has_nan = false;
-                        for row in window.iter() {
-                            let v = row[i];
+                        for j in 0..k {
+                            let v = stack[base + j][i];
                             if v.is_nan() {
                                 has_nan = true;
                                 break;
                             }
                             sum += v as f64;
                         }
-                        let res = if has_nan || k == 0 {
+                        stack[base][i] = if has_nan || k == 0 {
                             f32::NAN
                         } else if k == 1 {
                             0.0
                         } else {
                             let mean = sum / (k as f64);
                             let mut sq = 0.0f64;
-                            for row in window.iter() {
-                                let d = row[i] as f64 - mean;
+                            for j in 0..k {
+                                let d = stack[base + j][i] as f64 - mean;
                                 sq += d * d;
                             }
                             let var = sq / (k as f64);
                             if is_std { var.sqrt() as f32 } else { var as f32 }
                         };
-                        if let Some(first) = window.first_mut() {
-                            first[i] = res;
-                        }
                     }
                     sp = base + 1;
                 }
         });
     }
 
-        if let Some(top) = vm_top1(stack, sp) {
-            *out = *top;
+        if sp > 0 {
+            *out = stack[sp - 1];
         } else {
             out.fill(f32::NAN);
         }
