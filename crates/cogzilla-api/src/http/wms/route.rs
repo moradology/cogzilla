@@ -114,14 +114,25 @@ pub(in crate::http) async fn handle_route_wms(
             };
             // An opaque map is drawn as a masked PNG and laid on the background (§7.3.3.9).
             let render_ext = if opaque { "png" } else { ext };
-            // The background is laid where the mask is clear, so an opaque map always asks for it.
+            // The background is laid where the mask is clear, so an opaque map always asks for it,
+            // while keeping any invalid `return_mask` value so validation still rejects it.
             let render_query = if opaque {
+                let mut invalid_mask = false;
                 let kept = query
                     .split('&')
-                    .filter(|pair| !query_key(pair.split_once('=').map_or(*pair, |(k, _)| k)).eq_ignore_ascii_case("return_mask"))
+                    .filter(|pair| {
+                        let (k, v) = pair.split_once('=').unwrap_or((*pair, ""));
+                        if query_key(k).eq_ignore_ascii_case("return_mask") {
+                            if parse_bool_param(v).is_some() {
+                                return false;
+                            }
+                            invalid_mask = true;
+                        }
+                        true
+                    })
                     .collect::<Vec<_>>()
                     .join("&");
-                format!("{kept}&return_mask=true")
+                if invalid_mask { kept } else { format!("{kept}&return_mask=true") }
             } else {
                 query.clone()
             };

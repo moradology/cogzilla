@@ -1063,6 +1063,10 @@ async fn route_wms_reports_wgs84_points_bgcolor_and_bad_dimensions() {
     assert_eq!(&rgba[(7 * 8 + 7) * 4..][..4], &[255, 0, 0, 255], "the off-cube corner is the background");
     assert!(rgba.chunks(4).all(|p| p[3] == 255));
 
+    // Invalid return_mask on an opaque map must still be rejected rather than silently stripped.
+    let bad_mask = get(&engine, &format!("/zarr/wms?{dataset}&VERSION=1.3.0&REQUEST=GetMap&LAYERS=zarr&STYLES=&CRS=CRS:84&BBOX=10,20,12,22&WIDTH=8&HEIGHT=8&FORMAT=image/png&TRANSPARENT=FALSE&return_mask=maybe")).await;
+    assert!(bad_mask.status.is_client_error(), "expected 4xx for return_mask=maybe, got {}", bad_mask.status);
+
     let unoffered = get(&engine, "/zarr/wms?url=/no/such.zarr&variable=temp&VERSION=1.3.0&REQUEST=GetMap&LAYERS=zarr&STYLES=&CRS=EPSG:32611&BBOX=0,0,1,1&WIDTH=8&HEIGHT=8&FORMAT=image/png").await;
     assert_exception(&unoffered, "1.3.0", Some("InvalidCRS"));
 
