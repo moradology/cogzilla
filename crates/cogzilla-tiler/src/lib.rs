@@ -284,7 +284,8 @@ pub use cogzilla_kernel::{
 #[cfg(feature = "vector")]
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, LuptonParams,
+    ColorFormula, Colormap2dName, ColormapName, ColormapSpace, CustomColormap, DemAlgorithm, LuptonParams,
+    render_legend_png,
     OutputFormat, PansharpenParams, ResampleMode, SpectralExpr,
 };
 pub use crate::shims::{ExprProgram, GeoTiffWriteOptions};

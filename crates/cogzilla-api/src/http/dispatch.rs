@@ -118,7 +118,7 @@ fn route_needs_host_and_prefix(segs: &[&str]) -> bool {
             false
         }
         ["tiles", _, _, _, _] => false,
-        ["colorMaps" | "tileMatrixSets" | "algorithms", _, ..] => false,
+        ["colorMaps" | "colorMaps2d" | "tileMatrixSets" | "algorithms", _, ..] => false,
         _ => true,
     }
 }
@@ -461,6 +461,16 @@ fn handle_catalog_route<B>(req_ctx: RequestCtx<'_>, segs: &[&str], pq: &ParsedQu
                 }),
             }
         }
+        ["colorMaps2d"] => Ok((Bytes::from(crate::api::list_colormaps_2d_json(req_ctx.host).to_string()), "application/json")),
+        ["colorMaps2d", id] => id
+            .strip_suffix(".png")
+            .unwrap_or(id)
+            .parse::<cogzilla_tiler::Colormap2dName>()
+            .map_err(|e| TilerError::NotFound(e.to_string()))
+            .and_then(|name| {
+                cogzilla_tiler::render_legend_png(name.lut(), pq.width.unwrap_or(256)).map_err(TilerError::BadRequest)
+            })
+            .map(|png| (png, "image/png")),
         ["tileMatrixSets"] => Ok((Bytes::from(list_tms_json(req_ctx.host).to_string()), "application/json")),
         ["tileMatrixSets", id] => get_tms_json(id).map(|v| (Bytes::from(v.to_string()), "application/json")),
         ["algorithms"] => Ok((Bytes::from(list_algorithms_json(req_ctx.host).to_string()), "application/json")),
@@ -653,7 +663,7 @@ fn method_not_allowed_or_not_found(path: &str, segs: &[&str]) -> Resp {
         path,
         "/" | "/index.html" | "/healthz" | "/readyz" | "/metrics" | "/conformance" | "/conformance/"
             | "/openapi.json" | "/api" | "/docs" | "/api.html"
-    ) || matches!(segs.first().copied(), Some("algorithms" | "colorMaps" | "tileMatrixSets" | "mosaicjson" | "mosaic"))
+    ) || matches!(segs.first().copied(), Some("algorithms" | "colorMaps" | "colorMaps2d" | "tileMatrixSets" | "mosaicjson" | "mosaic"))
     {
         let norm = normalize_mosaic_segs(segs);
         let allow = if matches!(norm.as_ref(), ["mosaic", "register"] | ["mosaicjson" | "mosaic", "validate" | "feature" | "points" | "profile", ..]) {
@@ -708,7 +718,7 @@ where
         (Some("tiles"), _) if method == Method::GET && segs.len() == 5 => {
             Box::pin(handle_registered_tile(req_ctx.engine, req_ctx.path, req_ctx.raw_query, segs, &pq, req_ctx.if_none_match)).await
         }
-        (Some("colorMaps" | "tileMatrixSets" | "algorithms"), _) if method == Method::GET => {
+        (Some("colorMaps" | "colorMaps2d" | "tileMatrixSets" | "algorithms"), _) if method == Method::GET => {
             handle_catalog_route(req_ctx, segs, &pq, &req)
         }
         (Some("stac"), _) => {

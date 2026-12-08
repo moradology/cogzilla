@@ -132,6 +132,8 @@ pub struct TileInputs<'a> {
     pub has_asset_exprs: bool,
     pub has_color_formula: bool,
     pub return_mask: bool,
+    /// `colormap_2d=`: the only way two channels may become a visual image.
+    pub colormap_2d: Option<cogzilla_kernel::Colormap2dName>,
 }
 
 /// Resolved tile coordinate, dimensions, and [`RenderStyle`] produced by [`build_tile_request_for_tms`].
@@ -248,10 +250,16 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         sample_type,
         false,
     );
-    if !changes_layout && !matches!(
+    let numeric = matches!(
         format,
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64
-    ) {
+    );
+    let style = if q.colormap_2d.is_some() {
+        bivariate_style(style, bq.bidx.is_empty() && bq.expr_raw.is_none(), eff_default_bands, numeric)?
+    } else {
+        style
+    };
+    if !changes_layout && !numeric && q.colormap_2d.is_none() {
         match style {
             RenderStyle::MultiBand { .. } =>
             {
@@ -311,6 +319,27 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         },
         content_type,
     ))
+}
+
+/// The two-channel style a `colormap_2d` request reads: two `bidx` bands, two `;`-separated
+/// expressions, or both bands of a 2-band source when neither is given.
+fn bivariate_style(
+    style: RenderStyle,
+    default_selection: bool,
+    default_bands: u16,
+    numeric: bool,
+) -> Result<RenderStyle, TilerError> {
+    if numeric {
+        return Err(TilerError::BadRequest("colormap_2d requires .png, .webp, or .jpg output".into()));
+    }
+    match style {
+        RenderStyle::MultiBand { ref bands_1based } if bands_1based.len() == 2 => Ok(style),
+        RenderStyle::ExprMulti { ref progs } if progs.len() == 2 => Ok(style),
+        _ if default_selection && default_bands == 2 => Ok(RenderStyle::MultiBand { bands_1based: vec![1, 2] }),
+        _ => Err(TilerError::BadRequest(
+            "colormap_2d requires exactly 2 channels (bidx=a&bidx=b or expression=a;b)".into(),
+        )),
+    }
 }
 
 #[cfg(test)]

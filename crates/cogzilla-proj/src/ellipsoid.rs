@@ -17,6 +17,7 @@
 mod conformal;
 mod cylindrical;
 mod equal_area;
+mod geocentric;
 mod geostationary;
 mod helmert;
 mod oblique;

@@ -16,6 +16,7 @@
 //! | Boot an engine from env/CLI config and register mosaic catalogs | [`boot_engine`], [`BootError`], [`Config`], [`CliOverrides`], [`EngineBootConfig`], [`config`] |
 //! | Configure engine caches, URL policies, and catalog registries | [`TileEngine`], [`EngineStats`], [`TilerError`], [`TileRequest`], [`RenderStyle`], [`engine`] |
 //! | Dispatch raw `hyper` or buffered-bytes HTTP requests | [`handle_request`], [`handle_bytes_request`], [`http`] |
+//! | Bake a COG into a streaming PMTiles v3 archive | [`bake_cog_pmtiles`], [`BakeRequest`], [`BakeSummary`] |
 //! | Cache rendered HTTP tiles with ETag/singleflight deduplication | [`TileCache`], [`CachedTile`], [`is_binary_content_type`], [`tile_cache`] |
 //! | Enforce class-aware AIMD HTTP admission control | [`AimdLimiter`], [`AimdPermit`], [`AimdSnapshot`], [`WorkloadClass`], [`aimd`] |
 //! | Build OGC/WMTS/WMS, TileJSON, HTML viewer, and OpenAPI documents | [`api`], [`openapi`], [`stats`] |
@@ -101,7 +102,8 @@ pub use engine::{
     EngineBootConfig, EngineStats, RenderStyle, TileEngine, TileRequest,
 };
 pub use cogzilla_tiler::TilerError;
-pub use http::{handle_bytes_request, handle_request};
+pub use cogzilla_tiler::pmtiles::bake::BakeSummary;
+pub use http::{BakeRequest, bake_cog_pmtiles, handle_bytes_request, handle_request};
 pub use service::{Api, ApiBody};
 pub use tile_cache::{CachedTile, TileCache, is_binary_content_type};
 
