@@ -1351,8 +1351,9 @@ pub fn zstd_prefix_into(
     let Ok(mut dec) = ruzstd::decoding::StreamingDecoder::new(src) else {
         return Ok(None);
     };
-    if let Some(fcs) = dec.frame_header().frame_content_size()
-        && !check_zstd_prefix_bounds(fcs, dst.len(), expected_frame_size)?
+    let has_fcs = (src[4] >> 6) != 0 || (src[4] & 0x20) != 0;
+    if has_fcs
+        && !check_zstd_prefix_bounds(dec.decoder.content_size(), dst.len(), expected_frame_size)?
     {
         return Ok(None);
     }
