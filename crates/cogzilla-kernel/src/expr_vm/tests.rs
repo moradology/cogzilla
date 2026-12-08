@@ -1046,3 +1046,173 @@ fn expr_capabilities_contract_and_modpow2_overflow_parity() {
     assert!(out_nan.iter().all(|v| v.is_nan()));
     assert!(out_ok.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn fast_tan_asin_acos_hyperbolics_accuracy_and_edge_cases_1324() {
+    // 1. tan(x): dense sweep across [-100, 100] + special values
+    let mut max_tan_rel = 0.0f64;
+    for i in -20_000..=20_000 {
+        let x = (i as f32) * 0.005_03;
+        let want = (x as f64).tan();
+        if want.abs() > 1e4 {
+            continue;
+        }
+        let got = fast_tan_f32(x) as f64;
+        let denom = want.abs().max(1.0);
+        max_tan_rel = max_tan_rel.max((got - want).abs() / denom);
+    }
+    assert!(
+        max_tan_rel < 2e-6,
+        "fast_tan_f32 max relative error {max_tan_rel:.3e} >= 2e-6"
+    );
+    assert_eq!(fast_tan_f32(0.0).to_bits(), 0.0f32.to_bits());
+    assert_eq!(fast_tan_f32(-0.0).to_bits(), (-0.0f32).to_bits());
+    assert!(fast_tan_f32(f32::NAN).is_nan());
+    assert!(fast_tan_f32(f32::INFINITY).is_nan());
+    assert!(fast_tan_f32(f32::NEG_INFINITY).is_nan());
+    assert!((fast_tan_f32(10_000.0) - 10_000.0_f32.tan()).abs() < 1e-6);
+
+    // 2. asin(x) and acos(x): dense sweep across [-1, 1] + domain/special values
+    let mut max_asin_err = 0.0f64;
+    let mut max_acos_err = 0.0f64;
+    for i in -20_000..=20_000 {
+        let x = (i as f32) / 20_000.0;
+        let got_asin = fast_asin_f32(x) as f64;
+        let want_asin = (x as f64).asin();
+        max_asin_err = max_asin_err.max((got_asin - want_asin).abs());
+
+        let got_acos = fast_acos_f32(x) as f64;
+        let want_acos = (x as f64).acos();
+        max_acos_err = max_acos_err.max((got_acos - want_acos).abs());
+    }
+    assert!(
+        max_asin_err < 5e-7,
+        "fast_asin_f32 max error {max_asin_err:.3e} >= 5e-7"
+    );
+    assert!(
+        max_acos_err < 5e-7,
+        "fast_acos_f32 max error {max_acos_err:.3e} >= 5e-7"
+    );
+    assert_eq!(fast_asin_f32(0.0).to_bits(), 0.0f32.to_bits());
+    assert_eq!(fast_asin_f32(-0.0).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(fast_asin_f32(1.0), core::f32::consts::FRAC_PI_2);
+    assert_eq!(fast_asin_f32(-1.0), -core::f32::consts::FRAC_PI_2);
+    assert_eq!(fast_acos_f32(1.0), 0.0);
+    assert_eq!(fast_acos_f32(-1.0), core::f32::consts::PI);
+    assert_eq!(fast_acos_f32(0.0), core::f32::consts::FRAC_PI_2);
+    for oob in [-1.0001_f32, 1.0001, -2.0, 2.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        assert!(fast_asin_f32(oob).is_nan(), "asin({oob}) should be NaN");
+        assert!(fast_acos_f32(oob).is_nan(), "acos({oob}) should be NaN");
+    }
+
+    // 3. sinh(x) and cosh(x): sweep across [-89.4, 89.4] + overflow/special values
+    let mut max_sinh_rel = 0.0f64;
+    let mut max_cosh_rel = 0.0f64;
+    for i in -17_880..=17_880 {
+        let x = (i as f32) * 0.005;
+        let got_s = fast_sinh_f32(x) as f64;
+        let want_s = (x as f64).sinh();
+        let denom_s = want_s.abs().max(1e-7);
+        max_sinh_rel = max_sinh_rel.max((got_s - want_s).abs() / denom_s);
+
+        let got_c = fast_cosh_f32(x) as f64;
+        let want_c = (x as f64).cosh();
+        max_cosh_rel = max_cosh_rel.max((got_c - want_c).abs() / want_c.abs());
+    }
+    assert!(
+        max_sinh_rel < 2e-6,
+        "fast_sinh_f32 max relative error {max_sinh_rel:.3e} >= 2e-6"
+    );
+    assert!(
+        max_cosh_rel < 2e-6,
+        "fast_cosh_f32 max relative error {max_cosh_rel:.3e} >= 2e-6"
+    );
+    assert_eq!(fast_sinh_f32(0.0).to_bits(), 0.0f32.to_bits());
+    assert_eq!(fast_sinh_f32(-0.0).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(fast_cosh_f32(0.0), 1.0);
+    assert_eq!(fast_cosh_f32(-0.0), 1.0);
+    assert!(fast_sinh_f32(89.0).is_finite());
+    assert!(fast_cosh_f32(89.0).is_finite());
+    assert_eq!(fast_sinh_f32(100.0), f32::INFINITY);
+    assert_eq!(fast_sinh_f32(-100.0), f32::NEG_INFINITY);
+    assert_eq!(fast_sinh_f32(f32::INFINITY), f32::INFINITY);
+    assert_eq!(fast_sinh_f32(f32::NEG_INFINITY), f32::NEG_INFINITY);
+    assert!(fast_sinh_f32(f32::NAN).is_nan());
+    assert_eq!(fast_cosh_f32(100.0), f32::INFINITY);
+    assert_eq!(fast_cosh_f32(-100.0), f32::INFINITY);
+    assert_eq!(fast_cosh_f32(f32::INFINITY), f32::INFINITY);
+    assert_eq!(fast_cosh_f32(f32::NEG_INFINITY), f32::INFINITY);
+    assert!(fast_cosh_f32(f32::NAN).is_nan());
+
+    // 4. tanh(x): sweep across [-20, 20] + saturation/special values
+    let mut max_tanh_err = 0.0f64;
+    for i in -20_000..=20_000 {
+        let x = (i as f32) * 0.001;
+        let got = fast_tanh_f32(x) as f64;
+        let want = (x as f64).tanh();
+        max_tanh_err = max_tanh_err.max((got - want).abs());
+    }
+    assert!(
+        max_tanh_err < 5e-7,
+        "fast_tanh_f32 max error {max_tanh_err:.3e} >= 5e-7"
+    );
+    assert_eq!(fast_tanh_f32(0.0).to_bits(), 0.0f32.to_bits());
+    assert_eq!(fast_tanh_f32(-0.0).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(fast_tanh_f32(20.0), 1.0);
+    assert_eq!(fast_tanh_f32(-20.0), -1.0);
+    assert_eq!(fast_tanh_f32(f32::INFINITY), 1.0);
+    assert_eq!(fast_tanh_f32(f32::NEG_INFINITY), -1.0);
+    assert!(fast_tanh_f32(f32::NAN).is_nan());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn transcendental_rows_match_scalar_and_edge_cases_1324() {
+    let inputs: [f32; 17] = [
+        0.0,
+        -0.0,
+        0.25,
+        -0.25,
+        0.5,
+        -0.5,
+        0.999,
+        -0.999,
+        1.0,
+        -1.0,
+        1.5,
+        -1.5,
+        89.0,
+        100.0,
+        -100.0,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+    for expr in [
+        "tan(b1)",
+        "asin(b1)",
+        "acos(b1)",
+        "atan(b1)",
+        "sinh(b1)",
+        "cosh(b1)",
+        "tanh(b1)",
+    ] {
+        let prog = ExprProgram::compile(expr).unwrap();
+        let mut row_out = [0.0f32; 17];
+        prog.eval_row::<17>(&[inputs], &mut row_out);
+        for (i, &x) in inputs.iter().enumerate() {
+            let scalar = prog.eval(&[x]);
+            let row = row_out[i];
+            if scalar.is_nan() {
+                assert!(row.is_nan(), "{expr}({x}): expected NaN, got {row}");
+            } else if scalar.is_infinite() {
+                assert_eq!(row, scalar, "{expr}({x}): inf mismatch");
+            } else {
+                let tol = 2e-6 * scalar.abs().max(1.0);
+                assert!(
+                    (row - scalar).abs() <= tol && row.is_sign_negative() == scalar.is_sign_negative(),
+                    "{expr}({x}): row={row} vs scalar={scalar}"
+                );
+            }
+        }
+    }
+}

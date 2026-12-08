@@ -91,14 +91,16 @@ macro_rules! with_pilot_expr_ops {
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Tan: "tan", [], Unary, AlwaysDouble, true,
-                UnaryFn(f64::tan), Scalar::tan, Elementwise(f32::tan), 17, "select(nan_f32(), tan(a), is_finite_f32(a))", cases[
+                UnaryFn(f64::tan), eval_tan_scalar,
+                Specialized(wasm_simd = eval_tan_row_wasm, fallback = fast_tan_f32), 17, "select(nan_f32(), tan(a), is_finite_f32(a))", cases[
                     [0.0] => 0.0, 0.0;
                     [0.5] => 0.546_302_489_843_790_5, 0.546_302_5;
                     [-0.5] => -0.546_302_489_843_790_5, -0.546_302_5;
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Arcsin: "arcsin", ["asin"], Unary, AlwaysDouble, true,
-                UnaryFn(f64::asin), eval_arcsin_scalar, Elementwise(eval_arcsin_f32), 39, "select(nan_f32(), asin(a), !is_nan_f32(a) && a >= -1.0 && a <= 1.0)", cases[
+                UnaryFn(f64::asin), eval_arcsin_scalar,
+                Specialized(wasm_simd = eval_asin_row_wasm, fallback = fast_asin_f32), 39, "select(nan_f32(), asin(a), !is_nan_f32(a) && a >= -1.0 && a <= 1.0)", cases[
                     [0.0] => 0.0, 0.0;
                     [0.5] => core::f64::consts::FRAC_PI_6, core::f32::consts::FRAC_PI_6;
                     [-1.0] => -core::f64::consts::FRAC_PI_2, -core::f32::consts::FRAC_PI_2;
@@ -106,7 +108,8 @@ macro_rules! with_pilot_expr_ops {
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Arccos: "arccos", ["acos"], Unary, AlwaysDouble, true,
-                UnaryFn(f64::acos), eval_arccos_scalar, Elementwise(eval_arccos_f32), 40, "select(nan_f32(), acos(a), !is_nan_f32(a) && a >= -1.0 && a <= 1.0)", cases[
+                UnaryFn(f64::acos), eval_arccos_scalar,
+                Specialized(wasm_simd = eval_acos_row_wasm, fallback = fast_acos_f32), 40, "select(nan_f32(), acos(a), !is_nan_f32(a) && a >= -1.0 && a <= 1.0)", cases[
                     [1.0] => 0.0, 0.0;
                     [0.5] => core::f64::consts::FRAC_PI_3, core::f32::consts::FRAC_PI_3;
                     [-1.0] => core::f64::consts::PI, core::f32::consts::PI;
@@ -114,28 +117,32 @@ macro_rules! with_pilot_expr_ops {
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Arctan: "arctan", ["atan"], Unary, AlwaysDouble, true,
-                UnaryFn(f64::atan), Scalar::atan, Elementwise(fast_atan_f32), 41, "atan(a)", cases[
+                UnaryFn(f64::atan), eval_arctan_scalar,
+                Specialized(wasm_simd = eval_atan_row_wasm, fallback = fast_atan_f32), 41, "atan(a)", cases[
                     [0.0] => 0.0, 0.0;
                     [1.0] => core::f64::consts::FRAC_PI_4, core::f32::consts::FRAC_PI_4;
                     [-1.0] => -core::f64::consts::FRAC_PI_4, -core::f32::consts::FRAC_PI_4;
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Sinh: "sinh", [], Unary, AlwaysDouble, false,
-                UnaryFn(f64::sinh), Scalar::sinh, Elementwise(f32::sinh), 43, "sinh(a)", cases[
+                UnaryFn(f64::sinh), eval_sinh_scalar,
+                Specialized(wasm_simd = eval_sinh_row_wasm, fallback = fast_sinh_f32), 43, "sinh(a)", cases[
                     [0.0] => 0.0, 0.0;
                     [1.0] => 1.175_201_193_643_801_4, 1.175_201_2;
                     [-1.0] => -1.175_201_193_643_801_4, -1.175_201_2;
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Cosh: "cosh", [], Unary, AlwaysDouble, false,
-                UnaryFn(f64::cosh), Scalar::cosh, Elementwise(f32::cosh), 44, "cosh(a)", cases[
+                UnaryFn(f64::cosh), eval_cosh_scalar,
+                Specialized(wasm_simd = eval_cosh_row_wasm, fallback = fast_cosh_f32), 44, "cosh(a)", cases[
                     [0.0] => 1.0, 1.0;
                     [1.0] => 1.543_080_634_815_243_7, 1.543_080_6;
                     [-1.0] => 1.543_080_634_815_243_7, 1.543_080_6;
                     [f64::NAN] => f64::NAN, f32::NAN;
                 ];
             Tanh: "tanh", [], Unary, AlwaysDouble, false,
-                UnaryFn(f64::tanh), Scalar::tanh, Elementwise(f32::tanh), 45, "tanh(a)", cases[
+                UnaryFn(f64::tanh), eval_tanh_scalar,
+                Specialized(wasm_simd = eval_tanh_row_wasm, fallback = fast_tanh_f32), 45, "tanh(a)", cases[
                     [0.0] => 0.0, 0.0;
                     [1.0] => 0.761_594_155_955_764_9, 0.761_594_2;
                     [-1.0] => -0.761_594_155_955_764_9, -0.761_594_2;
