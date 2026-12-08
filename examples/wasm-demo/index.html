@@ -334,6 +334,7 @@ const S1_SEA_BASE   = 'https://sentinel-s1-rtc-indigo.s3.us-west-2.amazonaws.com
 const S1_SEA_VV     = S1_SEA_BASE + '/Gamma0_VV.tif';
 const S1_SEA_VH     = S1_SEA_BASE + '/Gamma0_VH.tif';
 const GFS_ZARR      = 'https://data.dynamical.org/noaa/gfs/forecast/latest.zarr';
+const AEF_ZARR      = 'https://s3.us-west-2.amazonaws.com/us-west-2.opendata.source.coop/tge-labs/aef-mosaic';
 
 const PUGET_MOSAIC_URLS = [
   S2_SEA_CLOUDY + '/TCI.tif',
@@ -349,7 +350,7 @@ const US_GFS  = { center: [-95, 38], zoom: 4.2 };
 
 const CATS = [
   { id: 'all', label: 'All' },
-  { id: 'zarr', label: 'Zarr v3' },
+  { id: 'zarr', label: 'Zarr' },
   { id: 'terrain', label: 'Terrain' },
   { id: 'optical', label: 'Optical' },
   { id: 'sar', label: 'SAR' },
@@ -386,6 +387,13 @@ const DEMOS = [
     url: GFS_ZARR, variable: 'pressure_reduced_to_mean_sea_level', sel: ['init_time=latest', 'lead_time=first'],
     opts: { variable: 'pressure_reduced_to_mean_sea_level', sel: ['init_time=latest', 'lead_time=first'], rescale: [98000, 104000], colormap_name: 'coolwarm', reproject: 'bilinear' },
     view: { center: [-95, 40], zoom: 4.2 }, tags: 'zarr v3 noaa gfs pressure mslp weather',
+  },
+  {
+    id: 'zarr-aef-a00', cat: 'zarr', kind: 'zarr', badge: 'Zarr v3',
+    name: 'AlphaEarth Foundations (AEF Band A00)', desc: 'Sharded Zarr v3 (64-band Zstd) with GeoZarr spatial:transform & prefix I/O',
+    url: AEF_ZARR, variable: 'embeddings', sel: ['time=2024', 'band=A00'],
+    opts: { variable: 'embeddings', sel: ['time=2024', 'band=A00'], rescale: [-127, 127], colormap_name: 'viridis', reproject: 'bilinear' },
+    view: { center: [-104.38, 40.15], zoom: 12 }, tags: 'zarr v3 aef alphaearth embeddings sharded zstd geozarr',
   },
 
   // --- Terrain / DEM ---
