@@ -3,10 +3,6 @@
 
 use super::Ellipsoid;
 
-/// Fallback scaled-space magnitude for an occlusion point when no finite point can occlude the
-/// whole vertex set. Far enough out that horizon culling effectively never hides the tile.
-const NEVER_OCCLUDED_MAGNITUDE: f64 = 1e6;
-
 impl Ellipsoid {
     /// Semi-minor axis `b = a * (1 - f)`.
     #[inline]
@@ -48,13 +44,15 @@ impl Ellipsoid {
     /// lies on the ray through `center_ecef`, and is the nearest such point from which every
     /// vertex is at or above the horizon: if the point is below a viewer's horizon, so is the tile.
     ///
-    /// Never returns NaN:
-    /// - no finite vertices → the scaled `center_ecef`;
-    /// - zero or non-finite `center_ecef` → direction falls back to the vertex centroid
-    ///   (and to `+X` if that is degenerate too);
-    /// - a vertex that no finite point on the ray can cover (more than 90° of horizon away)
-    ///   → a far point (`1e6` scaled units) that is effectively never culled.
-    pub fn horizon_occlusion_point(&self, vertices_ecef: &[[f64; 3]], center_ecef: [f64; 3]) -> [f64; 3] {
+    /// Returns `None` when no finite point on the centre ray can occlude the vertex set (for
+    /// example when a vertex lies more than 90° of horizon away from `center_ecef`, or when
+    /// `vertices_ecef` has no finite vertices and `center_ecef` is degenerate), matching Cesium's
+    /// `undefined` return so callers skip horizon culling instead of culling visible terrain.
+    pub fn horizon_occlusion_point(
+        &self,
+        vertices_ecef: &[[f64; 3]],
+        center_ecef: [f64; 3],
+    ) -> Option<[f64; 3]> {
         let inv = [1.0 / self.a, 1.0 / self.a, 1.0 / self.b()];
         let scale = |p: [f64; 3]| [p[0] * inv[0], p[1] * inv[1], p[2] * inv[2]];
         let finite = |p: &[f64; 3]| p.iter().all(|c| c.is_finite());
@@ -67,10 +65,10 @@ impl Ellipsoid {
         }
         let center_ok = finite(&center_ecef) && norm(center_ecef) > 0.0;
         if n == 0 {
-            return if center_ok { scale(center_ecef) } else { [0.0; 3] };
+            return center_ok.then(|| scale(center_ecef));
         }
         let dir_src = if center_ok { center_ecef } else { sum.map(|s| s / n as f64) };
-        let dir = normalize(scale(dir_src)).unwrap_or([1.0, 0.0, 0.0]);
+        let dir = normalize(scale(dir_src))?;
 
         let mut max_mag = 0.0_f64;
         for v in vertices_ecef.iter().filter(|v| finite(v)) {
@@ -84,13 +82,17 @@ impl Ellipsoid {
             let cos_beta = 1.0 / mag;
             let sin_beta = (mag_sq - 1.0).sqrt() * cos_beta;
             let denom = cos_alpha * cos_beta - sin_alpha * sin_beta;
-            if denom <= 0.0 {
-                return dir.map(|d| d * NEVER_OCCLUDED_MAGNITUDE);
+            if denom <= 0.0 || !denom.is_finite() {
+                return None;
             }
-            max_mag = max_mag.max(1.0 / denom);
+            let cand = 1.0 / denom;
+            if !cand.is_finite() {
+                return None;
+            }
+            max_mag = max_mag.max(cand);
         }
-        let max_mag = if max_mag.is_finite() { max_mag.min(NEVER_OCCLUDED_MAGNITUDE) } else { NEVER_OCCLUDED_MAGNITUDE };
-        dir.map(|d| d * max_mag)
+        let out = dir.map(|d| d * max_mag);
+        out.iter().all(|c| c.is_finite()).then_some(out)
     }
 }
 
@@ -165,7 +167,7 @@ mod tests {
             }
         }
         let center = W.geodetic_to_ecef(10.5, 45.5, 0.0);
-        let p = W.horizon_occlusion_point(&verts, center);
+        let p = W.horizon_occlusion_point(&verts, center).unwrap();
         assert!(p.iter().all(|c| c.is_finite()));
         let sc = [center[0] / W.a, center[1] / W.a, center[2] / W.b()];
         assert!(norm(p) >= norm(sc));
@@ -174,14 +176,17 @@ mod tests {
         assert!(norm(p) < 1.01);
 
         // Flat single-point and empty inputs stay finite.
-        let flat = W.horizon_occlusion_point(&[center; 3], center);
+        let flat = W.horizon_occlusion_point(&[center; 3], center).unwrap();
         assert!(flat.iter().all(|c| c.is_finite()) && close(norm(flat), 1.0, 1e-9));
-        let empty = W.horizon_occlusion_point(&[], center);
+        let empty = W.horizon_occlusion_point(&[], center).unwrap();
         assert!(empty.iter().all(|c| c.is_finite()));
-        let zero = W.horizon_occlusion_point(&verts, [0.0; 3]);
+        assert!(W.horizon_occlusion_point(&[], [0.0; 3]).is_none());
+        let zero = W.horizon_occlusion_point(&verts, [0.0; 3]).unwrap();
         assert!(zero.iter().all(|c| c.is_finite()) && norm(zero) >= 1.0);
-        // Antipodal vertices cannot be occluded by any finite point.
-        let anti = W.horizon_occlusion_point(&[W.geodetic_to_ecef(-169.5, -45.5, 0.0)], center);
-        assert!(anti.iter().all(|c| c.is_finite()));
+        // Antipodal vertices cannot be occluded by any finite point → returns None so callers skip culling.
+        assert!(
+            W.horizon_occlusion_point(&[W.geodetic_to_ecef(-169.5, -45.5, 0.0)], center)
+                .is_none()
+        );
     }
 }

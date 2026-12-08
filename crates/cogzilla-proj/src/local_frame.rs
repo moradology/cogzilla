@@ -40,10 +40,13 @@ impl CrsModel {
             (lon.is_finite() && lat.is_finite() && lat.abs() <= 90.0).then_some((lon, lat))
         };
         let (lon, lat) = ll(x, y)?;
-        let h = 1e-7 * x.abs().max(y.abs()).max(1.0);
-        let wrap = |d: f64| (d + 180.0).rem_euclid(360.0) - 180.0;
+        let h = if self.is_geographic() {
+            1e-5_f64
+        } else {
+            (1e-6 * x.abs().max(y.abs())).max(1.0)
+        };
         let diff = |a: (f64, f64), b: (f64, f64)| {
-            (wrap(a.0 - b.0) / (2.0 * h), (a.1 - b.1) / (2.0 * h))
+            (wrap_delta_lon_deg(a.0 - b.0) / (2.0 * h), (a.1 - b.1) / (2.0 * h))
         };
         let (dlon_dx, dlat_dx) = diff(ll(x + h, y)?, ll(x - h, y)?);
         let (dlon_dy, dlat_dy) = diff(ll(x, y + h)?, ll(x, y - h)?);
@@ -71,6 +74,17 @@ impl CrsModel {
             meters_per_unit_y: my,
             enu_per_unit: j,
         })
+    }
+}
+
+/// Wrap a raw longitude difference in degrees into `(-180, 180]` without perturbing small
+/// in-range deltas via `±180.0` rounding cancellation.
+#[inline]
+fn wrap_delta_lon_deg(d: f64) -> f64 {
+    if d.abs() <= 180.0 {
+        d
+    } else {
+        (d + 180.0).rem_euclid(360.0) - 180.0
     }
 }
 
@@ -104,10 +118,17 @@ mod tests {
         let f = frame(3857, -122.0, 37.0);
         assert!(f.grid_convergence_rad.abs() < 1e-9);
         assert!((f.lon_deg + 122.0).abs() < 1e-9 && (f.lat_deg - 37.0).abs() < 1e-9);
+        // Projected origin (0, 0) in EPSG:3857 must not lose precision on small deltas:
+        // spherical Mercator has dE/dx = 1.0 and dN/dy = M(0)/a = 1 - e² on WGS84.
+        let origin = CrsModel::Epsg3857.local_frame(0.0, 0.0).unwrap();
+        assert!((origin.meters_per_unit_x - 1.0).abs() < 1e-7);
+        assert!((origin.meters_per_unit_y - (1.0 - Ellipsoid::WGS84.e2)).abs() < 1e-7);
     }
 
     #[test]
     fn antimeridian_and_pole() {
+        assert!((wrap_delta_lon_deg(-179.999 - 179.999) - 0.002).abs() < 1e-12);
+        assert!((wrap_delta_lon_deg(179.999 - (-179.999)) + 0.002).abs() < 1e-12);
         let f = CrsModel::Geographic.local_frame(180.0, 10.0).unwrap();
         assert!(f.grid_convergence_rad.abs() < 1e-9 && f.meters_per_unit_x > 1e5);
         assert!(CrsModel::Geographic.local_frame(0.0, 90.0).is_none());
