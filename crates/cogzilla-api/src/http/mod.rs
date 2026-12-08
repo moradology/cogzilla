@@ -6,6 +6,7 @@ use hyper::Response;
 
 use crate::engine::TileEngine;
 
+mod accept;
 mod algorithm_params;
 mod analytics;
 mod array_resolve;
@@ -15,6 +16,7 @@ mod asset_query_pins;
 mod band_request;
 mod cog;
 mod contours;
+mod coverages;
 pub mod dataset;
 mod dispatch;
 mod format;
@@ -37,6 +39,7 @@ mod responses;
 mod router;
 mod stac;
 mod statistics;
+mod viewshed;
 mod wms;
 pub(crate) mod zarr;
 #[cfg(test)]

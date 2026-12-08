@@ -5,6 +5,7 @@ pub mod contours;
 pub mod isobands;
 pub mod mvt;
 pub mod polygonize;
+pub mod quantized_mesh;
 
 pub use contours::{
     ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, march_contours,

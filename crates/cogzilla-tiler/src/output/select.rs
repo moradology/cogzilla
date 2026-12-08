@@ -223,6 +223,7 @@ pub(crate) fn apply_miniswhite_visual_rescale(
             format,
             OutputFormat::Png
                 | OutputFormat::Webp { .. }
+                | OutputFormat::Avif { .. }
                 | OutputFormat::Jpeg { .. }
                 | OutputFormat::RawRgba
         )
@@ -267,13 +268,21 @@ mod compat {
                 "image/webp",
             )),
             "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: jpeg_quality }, "image/jpeg")),
+            #[cfg(feature = "avif-encode")]
+            "avif" => Ok((
+                OutputFormat::Avif {
+                    quality: cogzilla_kernel::avif::DEFAULT_AVIF_QUALITY,
+                    speed: cogzilla_kernel::avif::DEFAULT_AVIF_SPEED,
+                },
+                "image/avif",
+            )),
             "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
             "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
             "" => Err(TilerError::BadRequest(
-                "format must not be empty (use png, webp, jpg, f32, npy, or tif)".into(),
+                "format must not be empty (use png, webp, jpg, avif, f32, npy, or tif)".into(),
             )),
             other => Err(TilerError::BadRequest(format!(
-                "unsupported format '.{other}' (use .png, .webp, .jpg, or .f32)"
+                "unsupported format '.{other}' (use .png, .webp, .jpg, .avif, or .f32)"
             ))),
         }
     }

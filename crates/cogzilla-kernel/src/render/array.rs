@@ -49,7 +49,7 @@ fn ensure_visual_format(format: OutputFormat) -> Result<(), CodecError> {
             )))
         }
         OutputFormat::Png
-        | OutputFormat::Webp { .. }
+        | OutputFormat::Webp { .. } | OutputFormat::Avif { .. }
         | OutputFormat::Jpeg { .. }
         | OutputFormat::RawRgba => Ok(()),
     }
@@ -207,6 +207,11 @@ pub fn render_f32_array(
             OutputFormat::Jpeg { .. } => {
                 return Err(CodecError::Unsupported(format!(
                     "JPEG encoder rejected {width}x{height} image"
+                )));
+            }
+            OutputFormat::Avif { .. } => {
+                return Err(CodecError::Unsupported(format!(
+                    "AVIF encoder rejected {width}x{height} image"
                 )));
             }
             _ => {}

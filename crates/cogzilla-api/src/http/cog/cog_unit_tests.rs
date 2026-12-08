@@ -286,6 +286,48 @@ async fn cog_preview_bbox_map_feature_render_png_and_oob_tile_returns_404() {
 }
 
 #[tokio::test]
+async fn cog_viewshed_route_encodes_and_validates() {
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let dem: Vec<f64> = (0..256).map(|i| f64::from((i % 16) * 3 + (i / 16) * 2)).collect();
+    let tif = TempTif::create_wgs84([9.9, 44.9, 10.1, 45.1], &dem, 16, 16);
+    let url = tif.url();
+    let get = |q: String| {
+        let engine = Arc::clone(&engine);
+        async move { send_req(&engine, Method::GET, &q, b"", &[]).await }
+    };
+    let base = format!("url={url}&lon=10&lat=45&width=64&height=64");
+
+    let (s, h, body) = get(format!("/cog/viewshed.png?{base}&radius=5000")).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(h["content-type"], "image/png");
+    assert_eq!(&body[..8], b"\x89PNG\r\n\x1a\n");
+
+    let (s, h, body) = get(format!("/cog/viewshed.npy?{base}&max_distance=5000&observer_height=10")).await;
+    assert_eq!(s, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(h["content-type"], "application/x-binary");
+    assert_eq!(&body[..6], b"\x93NUMPY");
+    let data = &body[body.len() - 64 * 64..];
+    assert!(data.contains(&1) && data.contains(&255) && data.iter().all(|v| matches!(v, 0 | 1 | 255)));
+
+    let (s, _, body) = get(format!("/cog/viewshed.tif?{base}&radius=5000")).await;
+    assert_eq!((s, &body[..2]), (StatusCode::OK, &b"II"[..]));
+
+    let (s, _, _) = get(format!("/cog/viewshed?url={url}&lon=50&lat=45&radius=5000")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    for q in [
+        "lon=10&lat=45&radius=5000".to_string(),
+        format!("url={url}&lat=45&radius=5000"),
+        format!("url={url}&lon=10&radius=5000"),
+        format!("url={url}&lon=10&lat=45"),
+        format!("url={url}&lon=10&lat=45&radius=500000"),
+        "url=/missing.tif&lon=10&lat=45".to_string(),
+    ] {
+        let (s, _, body) = get(format!("/cog/viewshed.png?{q}")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{q}: {}", String::from_utf8_lossy(&body));
+    }
+}
+
+#[tokio::test]
 async fn colormap_2d_paints_two_bands_and_plain_two_band_png_stays_400() {
     let values: Vec<f64> = (0..32).map(|i| f64::from(i % 16) * 6.0).collect();
     let tif = TempTestFile::write_geotiff("bivariate", 4326, [-90.0, -45.0, 90.0, 45.0], 2, SampleType::Float32, &values, 4, 4);

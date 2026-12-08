@@ -130,6 +130,7 @@
 //! ```
 
 pub(crate) mod bandmath;
+pub mod avif;
 pub mod color_formula;
 pub mod colormap;
 pub mod colormap_catalog;

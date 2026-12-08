@@ -5,12 +5,16 @@ expression: digest
 {
   "distinct_parameters": [
     "{\"description\":\"Accepted (0..=64) for TiTiler compatibility (no-op; ignored)\",\"in\":\"query\",\"name\":\"padding\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Accepted for GetFeatureInfo; the layer has one value set per point\",\"in\":\"query\",\"name\":\"FEATURE_COUNT\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Accepted for TiTiler compatibility (no-op; exact analytical coverage needs no supersampling)\",\"in\":\"query\",\"name\":\"cover_scale\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Apply dataset internal scale/offset\",\"in\":\"query\",\"name\":\"unscale\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Background of an opaque map as 0xRRGGBB (default 0xFFFFFF)\",\"in\":\"query\",\"name\":\"BGCOLOR\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Band math expression (e.g. (b1-b2)/(b1+b2))\",\"in\":\"query\",\"name\":\"expression\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Bounding box filter minx,miny,maxx,maxy\",\"in\":\"query\",\"name\":\"bbox\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Bounding box for GetMap (required): minx,miny,maxx,maxy in the axis order of the CRS; where it lies outside the layer the map is blank\",\"in\":\"query\",\"name\":\"BBOX\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"CQL2 filter language ('cql2-text' or 'cql2-json')\",\"in\":\"query\",\"name\":\"filter-lang\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"CQL2 predicate filter (cql2-text or cql2-json)\",\"in\":\"query\",\"name\":\"filter\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"CRS for a 1.3.0 GetMap (required): one the layer lists, which are CRS:84, EPSG:4326, EPSG:3857, the dataset's own (COG) and those of the TileMatrixSets; EPSG:4326, EPSG:3035, EPSG:5482 and EPSG:2193 take BBOX northing or latitude first\",\"in\":\"query\",\"name\":\"CRS\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"CRS of the input coordinates (default EPSG:4326)\",\"in\":\"query\",\"name\":\"coord_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Category values to count\",\"in\":\"query\",\"name\":\"c\",\"required\":false,\"schema\":{\"items\":{\"type\":\"number\"},\"type\":\"array\"}}",
     "{\"description\":\"Comma-separated item IDs\",\"in\":\"query\",\"name\":\"ids\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
@@ -20,12 +24,16 @@ expression: digest
     "{\"description\":\"Explicit output width\",\"in\":\"query\",\"name\":\"width\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Filter or target CRS\",\"in\":\"query\",\"name\":\"crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Fixed sample dtype for numeric NPY or GeoTIFF tiles, for example float64. Defaults to the registered search declaration or per-tile inference.\",\"in\":\"query\",\"name\":\"output_dtype\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Format of a GetFeatureInfo answer: text/html, text/plain, application/json or application/geo+json (required in 1.3.0)\",\"in\":\"query\",\"name\":\"INFO_FORMAT\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Histogram bin count or comma-separated edges\",\"in\":\"query\",\"name\":\"histogram_bins\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Include alpha/validity mask in output (default true; accepts true/false, 1/0, yes/no, on/off, t/f, y/n)\",\"example\":false,\"explode\":true,\"in\":\"query\",\"name\":\"return_mask\",\"required\":false,\"schema\":{\"default\":true,\"type\":\"boolean\"},\"style\":\"form\"}",
+    "{\"description\":\"Item datetime instant or interval, as datetime=\",\"in\":\"query\",\"name\":\"TIME\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"JSON-encoded STAC API query extension filter\",\"in\":\"query\",\"name\":\"query\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"JSON-encoded algorithm parameters\",\"in\":\"query\",\"name\":\"algorithm_params\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"JSON-encoded custom discrete or interval colormap\",\"in\":\"query\",\"name\":\"colormap\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Latitude or Y coordinate\",\"in\":\"path\",\"name\":\"lat\",\"required\":true,\"schema\":{\"type\":\"number\"}}",
+    "{\"description\":\"Layers for GetFeatureInfo (required): the one layer\",\"in\":\"query\",\"name\":\"QUERY_LAYERS\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Layers for GetMap (required): the one layer, named in the capabilities\",\"in\":\"query\",\"name\":\"LAYERS\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Longitude or X coordinate\",\"in\":\"path\",\"name\":\"lon\",\"required\":true,\"schema\":{\"type\":\"number\"}}",
     "{\"description\":\"Maximum X\",\"in\":\"path\",\"name\":\"maxx\",\"required\":true,\"schema\":{\"type\":\"number\"}}",
     "{\"description\":\"Maximum Y\",\"in\":\"path\",\"name\":\"maxy\",\"required\":true,\"schema\":{\"type\":\"number\"}}",
@@ -39,15 +47,22 @@ expression: digest
     "{\"description\":\"Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, lastbandlow, lastbandhigh, count)\",\"in\":\"query\",\"name\":\"pixel_selection\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Named rio-tiler colormap\",\"in\":\"query\",\"name\":\"colormap_name\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Number of searches skipped\",\"in\":\"query\",\"name\":\"offset\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Output format for GetMap (required: image/png, image/jpeg, image/webp, image/tiff); for a 1.3.0 GetCapabilities, text/xml or application/xml\",\"in\":\"query\",\"name\":\"FORMAT\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Output height\",\"in\":\"path\",\"name\":\"height\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Output image format override\",\"in\":\"query\",\"name\":\"format\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Output image format\",\"in\":\"path\",\"name\":\"format\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"Output image height for GetMap (required; 1..4096)\",\"in\":\"query\",\"name\":\"HEIGHT\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Output image width for GetMap (required; 1..4096)\",\"in\":\"query\",\"name\":\"WIDTH\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Output width\",\"in\":\"path\",\"name\":\"width\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Override internal nodata value (number or 'nan')\",\"in\":\"query\",\"name\":\"nodata\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Override maximum zoom level\",\"in\":\"query\",\"name\":\"maxzoom\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Override minimum zoom level\",\"in\":\"query\",\"name\":\"minzoom\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"Per-TMS zoom overrides\",\"in\":\"query\",\"name\":\"zooms\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
     "{\"description\":\"Percentiles to compute (0..100)\",\"in\":\"query\",\"name\":\"p\",\"required\":false,\"schema\":{\"items\":{\"type\":\"number\"},\"type\":\"array\"}}",
+    "{\"description\":\"Pixel column of a 1.1.1 GetFeatureInfo (required; 0..WIDTH-1)\",\"in\":\"query\",\"name\":\"X\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Pixel column of a 1.3.0 GetFeatureInfo (required; 0..WIDTH-1)\",\"in\":\"query\",\"name\":\"I\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Pixel row of a 1.1.1 GetFeatureInfo (required; 0..HEIGHT-1)\",\"in\":\"query\",\"name\":\"Y\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
+    "{\"description\":\"Pixel row of a 1.3.0 GetFeatureInfo (required; 0..HEIGHT-1)\",\"in\":\"query\",\"name\":\"J\",\"required\":false,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"RFC 3339 timestamp or start/end interval filter\",\"in\":\"query\",\"name\":\"datetime\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...; /cog/tiles only: divergence, vorticity, shear_strain, wind_png)\",\"in\":\"query\",\"name\":\"algorithm\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Registered pgSTAC search hash\",\"in\":\"path\",\"name\":\"search_id\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
@@ -60,6 +75,7 @@ expression: digest
     "{\"description\":\"Resampling method (lowercase; default 'nearest')\",\"example\":\"bilinear\",\"explode\":true,\"in\":\"query\",\"name\":\"resampling\",\"required\":false,\"schema\":{\"default\":\"nearest\",\"enum\":[\"nearest\",\"bilinear\",\"cubic\",\"cubic_spline\",\"lanczos\",\"average\",\"mode\",\"gauss\",\"rms\"],\"type\":\"string\"},\"style\":\"form\"}",
     "{\"description\":\"Response format (json or html)\",\"in\":\"query\",\"name\":\"f\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Return categorical pixel counts\",\"in\":\"query\",\"name\":\"categorical\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"SRS for a 1.1.1 GetMap (required): one the layer lists, which are EPSG:4326, EPSG:3857, the dataset's own and those of the TileMatrixSets\",\"in\":\"query\",\"name\":\"SRS\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"STAC asset names (optionally with |bidx= or |expression=)\",\"in\":\"query\",\"name\":\"assets\",\"required\":false,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
     "{\"description\":\"STAC asset names (optionally with |bidx= or |expression=)\",\"in\":\"query\",\"name\":\"assets\",\"required\":true,\"schema\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}}",
     "{\"description\":\"STAC collection ID\",\"in\":\"path\",\"name\":\"collection_id\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
@@ -67,6 +83,8 @@ expression: digest
     "{\"description\":\"Skip items fully covered by earlier ones (default true)\",\"in\":\"query\",\"name\":\"skipcovered\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
     "{\"description\":\"Sort fields, each with an optional + or - prefix\",\"in\":\"query\",\"name\":\"sortby\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Stop scanning once the geometry is fully covered (default true)\",\"in\":\"query\",\"name\":\"exitwhenfull\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"Styles for GetMap (required); empty for the default style, the only one\",\"in\":\"query\",\"name\":\"STYLES\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"TRUE or FALSE (default FALSE): whether pixels without data are transparent, in the formats that can be\",\"in\":\"query\",\"name\":\"TRANSPARENT\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Target CRS for statistics resampling\",\"in\":\"query\",\"name\":\"dst_crs\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Tile buffer in pixels\",\"in\":\"query\",\"name\":\"buffer\",\"required\":false,\"schema\":{\"type\":\"number\"}}",
     "{\"description\":\"Tile column\",\"in\":\"path\",\"name\":\"x\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
@@ -76,6 +94,9 @@ expression: digest
     "{\"description\":\"Tile zoom level\",\"in\":\"path\",\"name\":\"z\",\"required\":true,\"schema\":{\"type\":\"integer\"}}",
     "{\"description\":\"TileMatrixSet identifier\",\"in\":\"path\",\"name\":\"tileMatrixSetId\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Treat each asset as a single band in expressions\",\"in\":\"query\",\"name\":\"asset_as_band\",\"required\":false,\"schema\":{\"type\":\"boolean\"}}",
+    "{\"description\":\"WMS request type (GetCapabilities, GetMap or GetFeatureInfo)\",\"in\":\"query\",\"name\":\"REQUEST\",\"required\":true,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"WMS version (1.3.0 or 1.1.1); required by GetMap and GetFeatureInfo\",\"in\":\"query\",\"name\":\"VERSION\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
+    "{\"description\":\"WMS; required by GetCapabilities\",\"in\":\"query\",\"name\":\"SERVICE\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"Warp resampling method\",\"in\":\"query\",\"name\":\"reproject\",\"required\":false,\"schema\":{\"type\":\"string\"}}",
     "{\"description\":\"rio-color formula (e.g. Gamma RGB 1.5)\",\"in\":\"query\",\"name\":\"color_formula\",\"required\":false,\"schema\":{\"type\":\"string\"}}"
   ],
@@ -346,6 +367,14 @@ expression: digest
         "pgSTAC Collections"
       ]
     },
+    "GET /collections/{collection_id}/wms": {
+      "parameters": "{collection_id}* REQUEST* SERVICE VERSION LAYERS STYLES CRS SRS BBOX WIDTH HEIGHT FORMAT TRANSPARENT BGCOLOR QUERY_LAYERS INFO_FORMAT I J X Y FEATURE_COUNT TIME assets* ids bbox datetime query sortby filter filter-lang scan_limit items_limit time_limit exitwhenfull skipcovered expression asset_as_band nodata unscale resampling reproject pixel_selection algorithm algorithm_params colormap_name colormap rescale color_formula return_mask",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "pgSTAC collection OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)",
+      "tags": [
+        "pgSTAC Collections"
+      ]
+    },
     "GET /collections/{collection_id}/{tileMatrixSetId}/map.html": {
       "parameters": "{collection_id}* {tileMatrixSetId}* assets* tilesize tile_format minzoom maxzoom ids bbox datetime query sortby filter filter-lang scan_limit items_limit time_limit exitwhenfull skipcovered expression asset_as_band nodata unscale resampling reproject pixel_selection buffer padding algorithm algorithm_params colormap_name colormap rescale color_formula return_mask",
       "responses": "200 text/html | 400 | 404 | 422 application/json",
@@ -470,6 +499,14 @@ expression: digest
       "parameters": "{search_id}* {tileMatrixSetId}* {z}* {x}* {y}* scan_limit items_limit time_limit exitwhenfull skipcovered",
       "responses": "200 application/json | 400 | 404 | 422 application/json",
       "summary": "Items covering a tile",
+      "tags": [
+        "pgSTAC Searches"
+      ]
+    },
+    "GET /searches/{search_id}/wms": {
+      "parameters": "{search_id}* REQUEST* SERVICE VERSION LAYERS STYLES CRS SRS BBOX WIDTH HEIGHT FORMAT TRANSPARENT BGCOLOR QUERY_LAYERS INFO_FORMAT I J X Y FEATURE_COUNT TIME assets* scan_limit items_limit time_limit exitwhenfull skipcovered expression asset_as_band nodata unscale resampling reproject pixel_selection algorithm algorithm_params colormap_name colormap rescale color_formula return_mask",
+      "responses": "200 image/png | 400 | 404 | 422 application/json",
+      "summary": "pgSTAC search OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)",
       "tags": [
         "pgSTAC Searches"
       ]

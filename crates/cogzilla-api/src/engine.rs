@@ -48,10 +48,16 @@ pub struct EngineBootConfig {
     /// Whether to disable all HTML UI pages (`/`, `/docs`, `*/map.html`, `*/viewer`, etc.),
     /// returning `404 Not Found` while keeping JSON/API/raster routes active (default `false`).
     pub disable_html_ui: bool,
+    /// Whether extensionless tile requests negotiate AVIF/WebP from `Accept` (default `false`).
+    pub accept_negotiation: bool,
     /// Base cross-request remote range coalescing idle window in ms (`0` disables; server default `3`).
     pub range_coalesce_ms: u64,
     /// Maximum adaptive cross-request remote range coalescing hold window in ms (server default `10`).
     pub range_coalesce_max_ms: u64,
+    /// Directory that relative `datum_grids` files resolve against.
+    pub proj_data_dir: Option<std::path::PathBuf>,
+    /// `(source EPSG, file)` PROJ GeoTIFF horizontal shift grids loaded at boot (#789).
+    pub datum_grids: Vec<(u16, String)>,
 }
 
 /// Default byte budget for the per-engine MosaicJSON document cache (32 MiB).
@@ -519,6 +525,7 @@ pub struct TileEngine {
     trust_proxy_headers: bool,
     public_url: Option<String>,
     disable_html_ui: bool,
+    accept_negotiation: bool,
 }
 
 impl std::fmt::Debug for TileEngine {
@@ -540,6 +547,7 @@ impl std::fmt::Debug for TileEngine {
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("public_url", &self.public_url)
             .field("disable_html_ui", &self.disable_html_ui)
+            .field("accept_negotiation", &self.accept_negotiation)
             .finish_non_exhaustive()
     }
 }
@@ -612,6 +620,7 @@ impl TileEngine {
             trust_proxy_headers: false,
             public_url: None,
             disable_html_ui: false,
+            accept_negotiation: false,
         }
     }
 
@@ -738,6 +747,18 @@ impl TileEngine {
         self.disable_html_ui
     }
 
+    /// Configure `Accept`-header format negotiation for extensionless tile routes (default `false`).
+    pub fn with_accept_negotiation(mut self, enabled: bool) -> Self {
+        self.accept_negotiation = enabled;
+        self
+    }
+
+    /// Whether extensionless tile routes negotiate AVIF/WebP from `Accept`.
+    #[inline]
+    pub fn accept_negotiation(&self) -> bool {
+        self.accept_negotiation
+    }
+
     /// Returns the active GPU backend when the `gpu` feature is enabled and hardware initialized,
     /// or `None` on CPU-only builds / hosts without a usable GPU.
     #[inline]
@@ -806,18 +827,28 @@ impl TileEngine {
                 }
             }
         }
+        let (shift_grids, grid_errors) = cogzilla_tiler::shift_grid::ShiftGridRegistry::load(
+            cfg.proj_data_dir.as_deref(),
+            &cfg.datum_grids,
+        );
+        for error in &grid_errors {
+            tracing::warn!(%error, "skipping datum shift grid");
+        }
         Arc::new(
             Self::with_tiler(
                 Arc::new(store.clone()),
-                TilerContext::from_cog_store(store).with_zarr_pmtiles_cache_bytes(
-                    (cfg.zarr_cache_mb as u64).saturating_mul(1024 * 1024),
-                    (cfg.pmtiles_cache_mb as u64).saturating_mul(1024 * 1024),
-                ),
+                TilerContext::from_cog_store(store)
+                    .with_zarr_pmtiles_cache_bytes(
+                        (cfg.zarr_cache_mb as u64).saturating_mul(1024 * 1024),
+                        (cfg.pmtiles_cache_mb as u64).saturating_mul(1024 * 1024),
+                    )
+                    .with_shift_grids(Arc::new(shift_grids)),
                 cfg.tile_cache_mb.saturating_mul(1024 * 1024),
             )
             .with_trust_proxy_headers(cfg.trust_proxy_headers)
             .with_public_url(cfg.public_url)
-            .with_disable_html_ui(cfg.disable_html_ui),
+            .with_disable_html_ui(cfg.disable_html_ui)
+            .with_accept_negotiation(cfg.accept_negotiation),
         )
     }
 

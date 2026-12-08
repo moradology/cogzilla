@@ -167,6 +167,7 @@ pub mod contours;
 pub mod dispatch;
 pub mod encode;
 pub mod geo;
+pub mod shift_grid;
 pub mod metadata;
 #[cfg(feature = "mosaic")]
 pub mod mosaic;
@@ -183,6 +184,8 @@ pub mod stac;
 #[cfg(feature = "zonal")]
 pub mod statistics;
 pub mod style;
+#[cfg(feature = "vector")]
+pub mod terrain;
 #[cfg(feature = "vector")]
 pub mod vector;
 #[cfg(feature = "zarr")]
@@ -272,7 +275,7 @@ pub use cogzilla_io::{
     parse_content_range_total_str, redact_http_url, redact_urls_in_text, slice_bytes_range, slice_bytes_suffix,
     validate_content_range_headers,
 };
-pub use cogzilla_codec::{CodecError, compress_brotli, compress_gzip, decompress_gzip_limited};
+pub use cogzilla_codec::{CodecError, compress_brotli, compress_gzip, decode_png_rgba, decompress_gzip_limited};
 pub use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 pub use cogzilla_kernel::pixel_selection::{PixelSelectionError, Selected, Selection};
 #[cfg(feature = "expr-vm")]

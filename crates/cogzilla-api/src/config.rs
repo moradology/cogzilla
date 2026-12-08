@@ -59,6 +59,14 @@ pub const PUBLIC_URL_ENV: &str = "COGZILLA_PUBLIC_URL";
 /// `*/viewer`, and `f=html` representations), returning `404 Not Found` while keeping
 /// `/openapi.json`, `/healthz`, and all raster/API endpoints active (default `false`).
 pub const DISABLE_HTML_UI_ENV: &str = "COGZILLA_DISABLE_HTML_UI";
+/// Negotiate the image format of extensionless tile requests from the `Accept` header
+/// (`image/avif` > `image/webp` > PNG, only when explicitly accepted; default `false`).
+pub const ACCEPT_NEGOTIATION_ENV: &str = "COGZILLA_ACCEPT_NEGOTIATION";
+/// Directory that relative [`DATUM_GRIDS_ENV`] files resolve against (#789).
+pub const PROJ_DATA_ENV: &str = "COGZILLA_PROJ_DATA";
+/// Comma-separated `EPSG=file` PROJ GeoTIFF horizontal shift grids, e.g.
+/// `4267=us_noaa_conus.tif,4283=au_icsm_GDA94_GDA2020_conformal.tif` (#789).
+pub const DATUM_GRIDS_ENV: &str = "COGZILLA_DATUM_GRIDS";
 /// Base cross-request remote range coalescing idle window in milliseconds (`0` disables; server
 /// default `3`, clamped to `0..=25`).
 pub const RANGE_COALESCE_MS_ENV: &str = cogzilla_tiler::RANGE_COALESCE_MS_ENV;
@@ -80,6 +88,8 @@ pub const DEFAULT_DISK_CACHE_MB: u64 = 0;
 pub const DEFAULT_TRUST_PROXY_HEADERS: bool = false;
 /// Default for [`DISABLE_HTML_UI_ENV`] (`false`).
 pub const DEFAULT_DISABLE_HTML_UI: bool = false;
+/// Default for [`ACCEPT_NEGOTIATION_ENV`] (`false`).
+pub const DEFAULT_ACCEPT_NEGOTIATION: bool = false;
 /// Default server-side adaptive range coalescing idle window in milliseconds (`3 ms`).
 pub const DEFAULT_RANGE_COALESCE_MS: u64 = cogzilla_tiler::DEFAULT_SERVER_COALESCE_MS;
 /// Default server-side adaptive range coalescing maximum hold window in milliseconds (`10 ms`).
@@ -192,8 +202,11 @@ struct ConfigSources {
     trust_proxy_headers: ConfigSource,
     public_url: ConfigSource,
     disable_html_ui: ConfigSource,
+    accept_negotiation: ConfigSource,
     range_coalesce_ms: ConfigSource,
     range_coalesce_max_ms: ConfigSource,
+    proj_data_dir: ConfigSource,
+    datum_grids: ConfigSource,
 }
 
 /// Effective server configuration, parsed once at startup.
@@ -234,10 +247,17 @@ pub struct Config {
     /// Whether HTML UI pages (`/`, `/docs`, `*/map.html`, `*/viewer`, etc.) are disabled
     /// (from `COGZILLA_DISABLE_HTML_UI`, default `false`).
     pub disable_html_ui: bool,
+    /// Whether extensionless tile requests negotiate AVIF/WebP from `Accept`
+    /// (from `COGZILLA_ACCEPT_NEGOTIATION`, default `false`).
+    pub accept_negotiation: bool,
     /// Base cross-request remote range coalescing idle window in ms (`0` disables; server default `3`).
     pub range_coalesce_ms: u64,
     /// Maximum adaptive cross-request remote range coalescing hold window in ms (server default `10`).
     pub range_coalesce_max_ms: u64,
+    /// Directory for relative datum grid files (from `COGZILLA_PROJ_DATA`).
+    pub proj_data_dir: Option<std::path::PathBuf>,
+    /// `(source EPSG, grid file)` horizontal shift grids (from `COGZILLA_DATUM_GRIDS`).
+    pub datum_grids: Vec<(u16, String)>,
     cache_control: HeaderValue,
     zarr_cache_control: HeaderValue,
     sources: ConfigSources,
@@ -271,8 +291,11 @@ impl fmt::Debug for Config {
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("public_url", &self.public_url)
             .field("disable_html_ui", &self.disable_html_ui)
+            .field("accept_negotiation", &self.accept_negotiation)
             .field("range_coalesce_ms", &self.range_coalesce_ms)
             .field("range_coalesce_max_ms", &self.range_coalesce_max_ms)
+            .field("proj_data_dir", &self.proj_data_dir)
+            .field("datum_grids", &self.datum_grids)
             .field("cache_control", &self.cache_control)
             .field("zarr_cache_control", &self.zarr_cache_control)
             .field("sources", &self.sources)
@@ -422,6 +445,22 @@ impl<'a> EnvReader<'a> {
     }
 }
 
+/// Parse `COGZILLA_DATUM_GRIDS` (`EPSG=file[,EPSG=file...]`).
+fn parse_datum_grids(raw: &str) -> Result<Vec<(u16, String)>, String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(|entry| {
+            let (code, file) = entry.split_once('=').ok_or_else(|| format!("expected EPSG=file, got '{entry}'; ignoring all grids"))?;
+            let code = code.trim().trim_start_matches("EPSG:").parse::<u16>().ok().filter(|c| *c != 0);
+            match (code, file.trim()) {
+                (Some(c), f) if !f.is_empty() => Ok((c, f.to_string())),
+                _ => Err(format!("invalid entry '{entry}'; ignoring all grids")),
+            }
+        })
+        .collect()
+}
+
 fn apply_override<T>(dst: &mut T, src: &mut ConfigSource, val: Option<T>) {
     if let Some(v) = val {
         *dst = v;
@@ -506,6 +545,8 @@ impl Config {
         let pmtiles_cache_mb = r.uint(PMTILES_CACHE_MB_ENV, DEFAULT_PMTILES_CACHE_MB, &mut sources.pmtiles_cache_mb);
         let disk_cache_mb = r.uint(DISK_CACHE_MB_ENV, DEFAULT_DISK_CACHE_MB, &mut sources.disk_cache_mb);
         let disk_cache_dir = r.nonempty(DISK_CACHE_DIR_ENV, &mut sources.disk_cache_dir).map(std::path::PathBuf::from);
+        let proj_data_dir = r.nonempty(PROJ_DATA_ENV, &mut sources.proj_data_dir).map(std::path::PathBuf::from);
+        let datum_grids = r.parse(DATUM_GRIDS_ENV, Vec::new(), &mut sources.datum_grids, parse_datum_grids);
         let max_working_mem_mb = r.opt_usize(
             MAX_WORKING_MEM_MB_ENV,
             "expected non-negative integer MiB (using auto-sized default)",
@@ -525,6 +566,7 @@ impl Config {
                 .map_err(|reason| format!("{reason}; ignoring {PUBLIC_URL_ENV}"))
         });
         let disable_html_ui = r.bool_enabled(DISABLE_HTML_UI_ENV, DEFAULT_DISABLE_HTML_UI, &mut sources.disable_html_ui);
+        let accept_negotiation = r.bool_enabled(ACCEPT_NEGOTIATION_ENV, DEFAULT_ACCEPT_NEGOTIATION, &mut sources.accept_negotiation);
         let range_coalesce_ms = r
             .uint(RANGE_COALESCE_MS_ENV, DEFAULT_RANGE_COALESCE_MS, &mut sources.range_coalesce_ms)
             .min(cogzilla_tiler::MAX_COALESCE_MS);
@@ -565,8 +607,11 @@ impl Config {
             trust_proxy_headers,
             public_url,
             disable_html_ui,
+            accept_negotiation,
             range_coalesce_ms,
             range_coalesce_max_ms,
+            proj_data_dir,
+            datum_grids,
             cache_control: format_cache_control(cache_control_max_age_secs),
             zarr_cache_control: format_cache_control(zarr_cache_control_max_age_secs),
             sources,
@@ -642,8 +687,11 @@ impl Config {
             trust_proxy_headers: self.trust_proxy_headers,
             public_url: self.public_url.clone(),
             disable_html_ui: self.disable_html_ui,
+            accept_negotiation: self.accept_negotiation,
             range_coalesce_ms: self.range_coalesce_ms,
             range_coalesce_max_ms: self.range_coalesce_max_ms,
+            proj_data_dir: self.proj_data_dir.clone(),
+            datum_grids: self.datum_grids.clone(),
         }
     }
 
@@ -689,8 +737,11 @@ impl Config {
             (TRUST_PROXY_HEADERS_ENV, self.trust_proxy_headers.to_string(), s.trust_proxy_headers),
             (PUBLIC_URL_ENV, self.public_url.clone().unwrap_or_else(|| "none".into()), s.public_url),
             (DISABLE_HTML_UI_ENV, self.disable_html_ui.to_string(), s.disable_html_ui),
+            (ACCEPT_NEGOTIATION_ENV, self.accept_negotiation.to_string(), s.accept_negotiation),
             (RANGE_COALESCE_MS_ENV, self.range_coalesce_ms.to_string(), s.range_coalesce_ms),
             (RANGE_COALESCE_MAX_MS_ENV, self.range_coalesce_max_ms.to_string(), s.range_coalesce_max_ms),
+            (PROJ_DATA_ENV, self.proj_data_dir.as_ref().map_or_else(|| "none".into(), |p| p.display().to_string()), s.proj_data_dir),
+            (DATUM_GRIDS_ENV, if self.datum_grids.is_empty() { "none".into() } else { self.datum_grids.iter().map(|(c, f)| format!("{c}={f}")).collect::<Vec<_>>().join(",") }, s.datum_grids),
         ]
     }
 }

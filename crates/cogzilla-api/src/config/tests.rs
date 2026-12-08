@@ -39,7 +39,7 @@ fn defaults_and_zarr_cache_control_fallback() {
     assert!(!cfg.disable_html_ui);
     assert_eq!(cfg.range_coalesce_ms, DEFAULT_RANGE_COALESCE_MS);
     assert_eq!(cfg.range_coalesce_max_ms, DEFAULT_RANGE_COALESCE_MAX_MS);
-    assert_eq!(cfg.effective_entries().len(), 27);
+    assert_eq!(cfg.effective_entries().len(), 30);
 }
 
 #[test]
@@ -418,6 +418,16 @@ fn disable_html_ui_parsing_and_override() {
 }
 
 #[test]
+fn accept_negotiation_env_defaults_off() {
+    let (def, _) = lookup(&[]);
+    assert!(!def.accept_negotiation && !def.engine_boot_config().accept_negotiation);
+    let (on, w) = lookup(&[(ACCEPT_NEGOTIATION_ENV, "true")]);
+    assert!(w.is_empty() && on.engine_boot_config().accept_negotiation);
+    let entry = on.effective_entries_with_sources().into_iter().find(|(k, _, _)| *k == ACCEPT_NEGOTIATION_ENV).unwrap();
+    assert_eq!((entry.1.as_str(), entry.2), ("true", ConfigSource::Env));
+}
+
+#[test]
 fn working_memory_budget_env_and_auto_sizing_tiers_1755() {
     let mib = 1024 * 1024;
     // 512 MiB Lambda with 64 MiB cache + 224 MiB Zarr/PMTiles + 32 MiB reserve:
@@ -540,4 +550,29 @@ fn zarr_and_pmtiles_budgets_reach_tiler_context_1022() {
     assert_eq!(engine.tiler.zarr_caches.shard_indexes.max_bytes(), 0);
     assert_eq!(engine.tiler.pmtiles.leaf_dir_cache.max_bytes(), 0);
     assert_eq!(engine.tiler.pmtiles.decoded_tile_cache.max_bytes(), 0);
+}
+
+#[test]
+fn proj_data_and_datum_grids() {
+    let (cfg, warnings) = lookup(&[]);
+    assert!(warnings.is_empty());
+    assert_eq!((cfg.proj_data_dir, cfg.datum_grids), (None, Vec::new()));
+
+    let (cfg, warnings) = lookup(&[
+        (PROJ_DATA_ENV, " /opt/proj "),
+        (DATUM_GRIDS_ENV, "4267=us_noaa_conus.tif, EPSG:4283 = au_icsm_GDA94_GDA2020_conformal.tif,"),
+    ]);
+    assert!(warnings.is_empty());
+    assert_eq!(cfg.proj_data_dir, Some(PathBuf::from("/opt/proj")));
+    assert_eq!(
+        cfg.datum_grids,
+        vec![(4267, "us_noaa_conus.tif".into()), (4283, "au_icsm_GDA94_GDA2020_conformal.tif".into())]
+    );
+    assert_eq!(cfg.engine_boot_config().datum_grids, cfg.datum_grids);
+
+    for bad in ["4267", "abc=x.tif", "4267="] {
+        let (cfg, warnings) = lookup(&[(DATUM_GRIDS_ENV, bad)]);
+        assert!(cfg.datum_grids.is_empty());
+        assert_eq!(warnings[0].var, DATUM_GRIDS_ENV, "{bad}");
+    }
 }
