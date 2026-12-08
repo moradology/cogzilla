@@ -288,7 +288,8 @@ pub use cogzilla_kernel::{
 pub use cogzilla_kernel::vector::{ContourGrid, march_isobands, polygonize_grid};
 pub use cogzilla_kernel::{
     ColorFormula, Colormap2dName, ColormapName, ColormapSpace, CustomColormap, DemAlgorithm, LuptonParams,
-    render_legend_png,
+    render_legend_png, UvFrame, VectorAlgorithm, DEFAULT_WIND_PNG_RANGE, compute_kinematics,
+    pack_wind_png_rgba, rotate_uv_grid_to_earth,
     OutputFormat, PansharpenParams, ResampleMode, SpectralExpr,
 };
 pub use crate::shims::{ExprProgram, GeoTiffWriteOptions};
@@ -334,7 +335,7 @@ pub use cogzilla_zonal::{
 pub use crate::algorithms::{
     ALGORITHMS, AlgorithmDef, AlgorithmId, AlgorithmKind, DemDefaults, DemParams, OutputDtype,
     ParamDef, ParamDefault, ParamKind, SUPPORTED_ALGORITHMS, dem_defaults, get_algorithm_json,
-    is_supported_algorithm, lookup_algorithm, resolve_dem_algorithm,
+    is_supported_algorithm, lookup_algorithm, resolve_dem_algorithm, vector_field_algorithm,
     resolve_dem_spec,
 };
 pub use crate::auto_rescale::AutoRescaleCache;

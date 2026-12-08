@@ -605,6 +605,18 @@ pub fn build_selection_read_style(
     build_render_style(&read, default_bands, sample_type)
 }
 
+/// The `(U, V)` read of a vector-field algorithm: two `bidx` bands, or both bands of a 2-band source.
+fn vector_field_style(name: &str, bidx: &[u16], has_expr: bool, default_bands: u16) -> Result<RenderStyle, TilerError> {
+    match bidx {
+        [u, v] if !has_expr => Ok(RenderStyle::MultiBand { bands_1based: vec![*u, *v] }),
+        [] if !has_expr && default_bands == 2 => Ok(RenderStyle::MultiBand { bands_1based: vec![1, 2] }),
+        _ => Err(TilerError::BadRequest(format!(
+            "algorithm '{name}' requires exactly 2 (U, V) bands: a 2-band source or bidx=u&bidx=v (got {} band(s))",
+            if bidx.is_empty() { default_bands as usize } else { bidx.len() }
+        ))),
+    }
+}
+
 pub fn build_render_style(
     pq: &StyleInputs<'_>,
     default_bands: u16,
@@ -674,6 +686,9 @@ pub fn build_render_style(
                     "algorithm '{}' is only supported on vector outputs (.mvt, .pbf, .geojson, or /contours)",
                     def.name
                 )));
+            }
+            AlgorithmId::Divergence | AlgorithmId::Vorticity | AlgorithmId::ShearStrain | AlgorithmId::WindPng => {
+                return vector_field_style(def.name, pq.bidx, pq.expr_raw.is_some(), default_bands);
             }
             AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
                 let Some(algorithm) = def

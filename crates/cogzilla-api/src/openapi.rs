@@ -123,7 +123,7 @@ fn common_band_render_params() -> Vec<Value> {
         P::Str("colormap_type", "Colormap type (explicit or linear)"),
         P::Str("colormap_space", "Interpolation space for linear colormaps (srgb or oklab)"),
         P::Bool("return_mask", ""),
-        P::Str("algorithm", "Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...)"),
+        P::Str("algorithm", "Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...; /cog/tiles only: divergence, vorticity, shear_strain, wind_png)"),
         P::Str("algorithm_params", "JSON-encoded algorithm parameters"),
         P::Str("complex_mode", "Complex SAR projection (amplitude, intensity, db, phase, real, imag, coherence)"),
         P::Str("tiff_compression", "GeoTIFF compression codec (none, deflate, zlib, zstd)"),
@@ -365,6 +365,7 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     // Only the COG tile routes paint two channels through a 2D colormap.
     if prefix == "/cog" {
         tile_q.push(P::Str("colormap_2d", "Built-in 2D colormap for two-channel images (see /colorMaps2d)").to_json());
+        tile_q.push(P::Str("uv_frame", "Frame of (U, V) for the /cog/tiles vector-field algorithms divergence, vorticity, shear_strain, wind_png: auto (grid on projected CRSes), earth, or grid").to_json());
     }
     if caps.mosaic {
         tile_q.push(P::Str("output_dtype", "Fixed sample dtype for numeric NPY or GeoTIFF tiles, for example float64. Defaults to the mosaic declaration or per-tile inference.").to_json());

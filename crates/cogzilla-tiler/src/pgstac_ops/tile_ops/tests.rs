@@ -76,6 +76,7 @@ fn base_params<'a>(
             has_color_formula: false,
             return_mask: true,
             colormap_2d: None,
+            vector_field: false,
         },
     }
 }

@@ -131,6 +131,10 @@ pub(crate) struct ParsedQuery {
     pub(in crate::http) colormap_2d: Option<cogzilla_tiler::Colormap2dName>,
     /// `colormap_space=`: colour space for `colormap_type=linear` ramps.
     pub(in crate::http) colormap_space: cogzilla_tiler::ColormapSpace,
+    /// `uv_frame=`: frame of a vector-field algorithm's `(U, V)` components.
+    pub(in crate::http) uv_frame: cogzilla_tiler::UvFrame,
+    /// Set by `/cog/tiles`, the only route that renders vector-field algorithms.
+    pub(in crate::http) vector_field_route: bool,
     pub(in crate::http) max_size_zero: bool,
     pub(in crate::http) zarr_variable: Option<String>,
     pub(in crate::http) zarr_group: Option<String>,

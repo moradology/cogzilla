@@ -399,6 +399,10 @@ pub(super) fn parse_extended_param(
             Ok(space) => pq.colormap_space = space,
             Err(e) => bad(&e.to_string()),
         },
+        "uv_frame" => match percent_decode(v).parse() {
+            Ok(frame) => pq.uv_frame = frame,
+            Err(e) => bad(&e),
+        },
         "group" => pq.zarr_group = Some(percent_decode(v)),
         "sel" => push_sel_spec(&mut pq.zarr_sel, &percent_decode(v)),
         "decode_times" => if let Some(b) = parse_bool_encoded(v) { pq.zarr_decode_times = b; },

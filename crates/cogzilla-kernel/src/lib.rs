@@ -210,6 +210,8 @@ pub use render::{
     speckle_filter_plane, speckle_filter_plane_f64_cropped, speckle_filter_plane_into,
     speckle_filter_unpadded, widened_kernel_radius, wrap_raw_f32_as_npy, WidenedSampler,
     separable_axes, wrap_raw_f32_as_npy_with_alpha_mask, wrap_raw_f32_as_npy_with_mask,
+    UvFrame, VectorAlgorithm, compute_kinematics, pack_wind_png_rgba, rotate_uv_grid_to_earth,
+    DEFAULT_WIND_PNG_RANGE,
 };
 #[cfg(feature = "expr-vm")]
 pub use render::render_expr_vm;
