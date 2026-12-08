@@ -63,6 +63,8 @@ pub(crate) struct ParsedQuery {
     pub(crate) nodata_i64: Option<i64>,
     pub(crate) nodata_u64: Option<u64>,
     pub(crate) unscale: bool,
+    /// `?vertical_datum=`: heights of DEM outputs referred to this datum (#789).
+    pub(crate) vertical_datum: Option<cogzilla_tiler::VerticalDatum>,
     pub(in crate::http) strict: bool,
     pub(in crate::http) return_mask: bool,
     pub(in crate::http) return_geometry: bool,

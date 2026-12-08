@@ -369,6 +369,7 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     // Only the COG tile routes paint two channels through a 2D colormap.
     if prefix == "/cog" {
         tile_q.push(P::Str("colormap_2d", "Built-in 2D colormap for two-channel images (see /colorMaps2d)").to_json());
+        tile_q.push(P::Str("vertical_datum", "Refer DEM heights to egm2008, egm96, geoid18 or ellipsoid (from the dataset's VerticalCSTypeGeoKey, else ellipsoidal; in its vertical units and band scale): one url, one elevation band (bidx on multi-band files), no expression; terrarium/terrainrgb .png, raw .tif/.npy tiles and /cog/point only. GEOID18 converts only NAD83(2011)/NAVD88 heights").to_json());
     }
     if prefix == "/zarr" {
         tile_q.push(ZARR_VARIABLES.to_json());
@@ -425,8 +426,9 @@ fn add_family_routes(paths: &mut Map<String, Value>, prefix: &str, tag: &str, ur
     }
 
     // Point
+    let point_vd = if prefix == "/cog" { ps(&[P::Str("vertical_datum", "Refer DEM heights to egm2008, egm96, geoid18 or ellipsoid (from the dataset's VerticalCSTypeGeoKey, else ellipsoidal; in its vertical units and band scale): one url, one elevation band (bidx on multi-band files), no expression; terrarium/terrainrgb .png, raw .tif/.npy tiles and /cog/point only. GEOID18 converts only NAD83(2011)/NAVD88 heights")]) } else { Vec::new() };
     get(paths, format!("{prefix}/point/{{lon}},{{lat}}"), tag, format!("Sample {tag} pixel values at point"),
-        concat(&[&ps(&[P::Path("lon", "number", "Longitude or X coordinate"), P::Path("lat", "number", "Latitude or Y coordinate")]), &extra, &declared(ps(&[
+        concat(&[&ps(&[P::Path("lon", "number", "Longitude or X coordinate"), P::Path("lat", "number", "Latitude or Y coordinate")]), &extra, &point_vd, &declared(ps(&[
             P::Arr("bidx", "integer", "1-based band indexes"), P::Str("expression", "Band math expression"),
             P::Str("nodata", "Override nodata value"), P::Bool("unscale", "Apply dataset scale/offset"),
             P::Str("resampling", ""), P::Str("reproject", "Warp resampling method"),

@@ -81,7 +81,7 @@ pub(super) fn load_custom_ca_certs_from_paths(
     (certs, warnings)
 }
 
-fn load_custom_ca_certs_from_env() -> Vec<reqwest::Certificate> {
+pub(crate) fn load_custom_ca_certs_from_env() -> Vec<reqwest::Certificate> {
     let paths = custom_ca_bundle_paths_from(|var| std::env::var(var).ok());
     let (certs, warnings) = load_custom_ca_certs_from_paths(&paths);
     for warning in warnings {
@@ -90,7 +90,7 @@ fn load_custom_ca_certs_from_env() -> Vec<reqwest::Certificate> {
     certs
 }
 
-pub(super) fn apply_custom_ca_certs(
+pub(crate) fn apply_custom_ca_certs(
     mut builder: reqwest::ClientBuilder,
     certs: &[reqwest::Certificate],
 ) -> reqwest::ClientBuilder {

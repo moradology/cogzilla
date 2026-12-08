@@ -168,6 +168,7 @@ pub mod dispatch;
 pub mod encode;
 pub mod geo;
 pub mod shift_grid;
+pub mod vertical;
 pub mod metadata;
 #[cfg(feature = "mosaic")]
 pub mod mosaic;
@@ -296,7 +297,7 @@ pub use cogzilla_kernel::{
 pub use crate::shims::{ExprProgram, GeoTiffWriteOptions};
 pub use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 pub use cogzilla_proj::{mercator_to_lonlat_deg, normalize_geographic_lon, tile_bounds_3857};
-pub use cogzilla_proj::{Crs, CrsModel, LonSpan, ProjError, TileCoord, WEB_MERCATOR_MAX_LAT};
+pub use cogzilla_proj::{Crs, CrsModel, LonSpan, ProjError, TileCoord, VerticalDatum, WEB_MERCATOR_MAX_LAT};
 pub use cogzilla_raster::{
     Affine2D, AlignedF32Slab, ComplexMode, CurvatureKind, DecodeMask, DecodedTile, OpennessKind,
     PansharpenMethod, ParseEnumError, SampleType, SpeckleAlgorithm, TemporalOp, bboxes_intersect,

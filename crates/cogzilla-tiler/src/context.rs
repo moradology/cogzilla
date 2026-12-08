@@ -773,6 +773,23 @@ impl<S: CogBlockStore> TilerContext<S> {
         self
     }
 
+    /// Fetch the network datum grid window `cog` needs before its CRS is built (#789). A no-op
+    /// unless `COGZILLA_PROJ_NETWORK` configured a grid store; every path that opens a COG
+    /// without [`Self::open_cog`] must call it.
+    pub async fn prepare_grids(&self, cog: &OpenedCog) {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        if !self.shift_grids.is_empty() {
+            self.shift_grids.prepare(cog).await;
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        let _ = cog;
+    }
+
+    /// Datum shift and geoid grids (#789).
+    pub fn shift_grids(&self) -> &Arc<crate::shift_grid::ShiftGridRegistry> {
+        &self.shift_grids
+    }
+
     /// Attach a shared transient [`cogzilla_rt::WorkingMemoryBudget`] to this context (#1746).
     pub fn with_working_mem(
         mut self,
@@ -858,6 +875,14 @@ impl<S: CogBlockStore> TilerContext<S> {
     }
 
     pub(crate) async fn open_cog_io(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
+        let cog = self.open_cog_io_uncached_grids(uri).await?;
+        // Fetch the datum grid window this dataset needs before its CRS is built (#789);
+        // a no-op unless `COGZILLA_PROJ_NETWORK` configured a grid store.
+        self.prepare_grids(&cog).await;
+        Ok(cog)
+    }
+
+    async fn open_cog_io_uncached_grids(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
         if self.store.caches_opened_cogs() {
             let id = cogzilla_io::next_dataset_id();
             return self.store.open_cog(uri, id).await;
@@ -981,6 +1006,7 @@ impl<S: CogBlockStore> TilerContext<S> {
     }
 
     fn evict_cog_data(&self, id: u64) {
+        self.shift_grids.forget(id);
         self.block_cache.evict_dataset(id);
         self.raw_block_cache.evict_dataset(id);
         self.crs_cache.remove(&id);
@@ -1219,13 +1245,24 @@ impl<S: CogBlockStore> TilerContext<S> {
         if let Some(c) = self.crs_cache.get(&cog.id) {
             return Ok(c);
         }
+        let mut cacheable = true;
         let crs = Arc::new(if !cog.index.has_geo_transform() && cog.index.rpc.is_some() {
             CrsModel::Geographic
         } else {
             let gk = &cog.index.geo_keys;
-            self.shift_grids.attach(CrsModel::from_geo_keys(gk)?, gk)
+            let model = CrsModel::from_geo_keys(gk)?;
+            if self.shift_grids.is_empty() {
+                model
+            } else {
+                // A model built before its network grid arrived must not stick (#789).
+                cacheable = !self.shift_grids.awaiting_grid(&model, gk, cog.id);
+                let footprint = crate::shift_grid::dataset_lonlat_box(&cog.index, model.unshifted(), 0.0);
+                self.shift_grids.attach_for(model, gk, Some(cog.id), footprint)?
+            }
         });
-        self.crs_cache.insert(cog.id, Arc::clone(&crs));
+        if cacheable {
+            self.crs_cache.insert(cog.id, Arc::clone(&crs));
+        }
         Ok(crs)
     }
 

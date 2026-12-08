@@ -141,6 +141,9 @@ pub mod fork_safe;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod limiter;
 #[forbid(unsafe_code)]
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub mod proj_grids;
+#[forbid(unsafe_code)]
 pub mod range_classify;
 #[forbid(unsafe_code)]
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -221,6 +224,8 @@ pub use limiter::{
 };
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use s3::{AwsCredentials, CredentialError, DynamicCredsCache, S3Config, parse_s3_uri};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use proj_grids::{GridRange, PROJ_CDN_BASE, ProjGridStore};
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use store::{CogSourceVersion, CogStore, CogStoreBuilder, InvalidatedSource, InvalidationDelta};
 pub use store::{

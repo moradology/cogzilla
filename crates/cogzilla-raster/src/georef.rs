@@ -60,6 +60,8 @@ pub struct GeoKeys {
     pub geographic_type: Option<u16>,
     /// VerticalGeoKey (4096), including the 3D geographic CRS for ellipsoidal height.
     pub vertical_type: Option<u16>,
+    /// VerticalUnitsGeoKey (4099): 9001 metre, 9002 foot, 9003 US survey foot.
+    pub vertical_units: Option<u16>,
     pub projected_cs_type: Option<u16>,
     /// ProjectionGeoKey (3074); `32767` is user-defined.
     pub projection_code: Option<u16>,
