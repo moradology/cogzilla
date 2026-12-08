@@ -194,3 +194,66 @@ fn small_max_root_bytes_clamps_and_splits_into_valid_leaf_directories() {
         assert_eq!(desc.decode_payload(stored, 64).unwrap(), vec![i as u8, (i * 3) as u8]);
     }
 }
+
+fn stream_archive(tiles: &[(u64, Vec<u8>)], max_root_bytes: usize) -> (Vec<u8>, PmTilesHeader) {
+    let spill = std::io::Cursor::new(Vec::new());
+    let mut w = PmTilesStreamWriter::new(Vec::new(), spill, TileType::Png)
+        .with_max_root_bytes(max_root_bytes)
+        .with_metadata(serde_json::json!({"name": "stream"}));
+    for (id, data) in tiles {
+        w.add_tile(*id, data).unwrap();
+    }
+    w.finish().unwrap()
+}
+
+#[test]
+fn stream_writer_rejects_out_of_order_and_empty_archives() {
+    let spill = std::io::Cursor::new(Vec::new());
+    let mut w = PmTilesStreamWriter::new(Vec::new(), spill, TileType::Png);
+    w.add_tile(5, b"a").unwrap();
+    w.add_tile(6, b"a").unwrap(); // extends the run 5..=6
+    for bad in [6, 5, 0] {
+        assert!(matches!(w.add_tile(bad, b"b"), Err(PmTilesError::InvalidTileCoord(_))));
+    }
+    w.add_tile(7, b"b").unwrap();
+    assert_eq!(w.addressed_tiles(), 3);
+
+    let empty = PmTilesStreamWriter::new(Vec::new(), std::io::Cursor::new(Vec::new()), TileType::Png);
+    assert!(matches!(empty.finish(), Err(PmTilesError::InvalidHeader(_))));
+}
+
+#[test]
+fn stream_writer_matches_builder_byte_for_byte_with_dedup_and_leaf_dirs() {
+    // Every 3rd tile repeats one payload so dedup and run merging both trigger.
+    let tiles: Vec<(u64, Vec<u8>)> = (0..zoom_base_tile_id_for(6))
+        .map(|id| (id, if id % 3 == 0 { b"same".to_vec() } else { id.to_le_bytes().to_vec() }))
+        .collect();
+    for max_root in [14_336, 64] {
+        let mut b = PmTilesBuilder::new(TileType::Png)
+            .with_max_root_bytes(max_root)
+            .with_metadata(serde_json::json!({"name": "stream"}));
+        for (id, data) in &tiles {
+            let (z, x, y) = crate::hilbert::tile_id_to_zxy(*id).unwrap();
+            b.add_tile(z, x, y, data.clone()).unwrap();
+        }
+        let expected = b.build().unwrap();
+        let (archive, hdr) = stream_archive(&tiles, max_root);
+        assert_eq!(archive, expected);
+        assert_eq!(PmTilesHeader::parse(&archive).unwrap(), hdr);
+        assert_eq!(hdr.leaf_dirs_bytes > 0, max_root == 64);
+        assert_eq!(hdr.addressed_tiles_count, tiles.len() as u64);
+        assert_eq!(hdr.tile_contents_count, tiles.len() as u64 - tiles.len().div_ceil(3) as u64 + 1);
+        for (id, data) in &tiles {
+            let (z, x, y) = crate::hilbert::tile_id_to_zxy(*id).unwrap();
+            let t = hdr
+                .find_tile(TileCoord { z, x, y }, |r| Ok(&archive[r.start as usize..r.end as usize]))
+                .unwrap()
+                .unwrap();
+            assert_eq!(&archive[t.range().start as usize..t.range().end as usize], data);
+        }
+    }
+}
+
+fn zoom_base_tile_id_for(z: u8) -> u64 {
+    crate::hilbert::zoom_base_tile_id(z).unwrap()
+}

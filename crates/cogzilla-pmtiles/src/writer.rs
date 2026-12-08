@@ -5,13 +5,16 @@
 //! `max_root_bytes` (default `14_336` bytes so open fits inside the 16 KiB speculative GET).
 
 use std::collections::HashMap;
+use std::collections::hash_map::{DefaultHasher, Entry};
+use std::hash::Hasher;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use serde_json::Value;
 
 use crate::PmTilesError;
 use crate::directory::{DirEntry, compress_pmtiles_bytes, encode_directory};
 use crate::header::{Compression, PMTILES_HEADER_LEN, PmTilesHeader, TileType, xyz_wgs84_bounds};
-use crate::hilbert::zxy_to_tile_id;
+use crate::hilbert::{tile_id_to_zxy, zxy_to_tile_id};
 
 const MAX_ROOT_BYTES: usize = 16_384 - PMTILES_HEADER_LEN;
 
@@ -144,32 +147,74 @@ impl PmTilesBuilder {
             }
         }
 
-        let tile_entries_count = entries.len() as u64;
-        let meta_json = serde_json::to_vec(&self.metadata)
-            .map_err(|e| PmTilesError::InvalidMetadata(e.to_string()))?;
-        let compressed_meta = compress_pmtiles_bytes(&meta_json, self.internal_compression)?;
+        let tile_contents = if self.deduplicate {
+            content_map.len()
+        } else {
+            addressed_tiles
+        };
+        let layout = ArchiveLayout {
+            internal_compression: self.internal_compression,
+            tile_compression: self.tile_compression,
+            tile_type: self.tile_type,
+            max_root_bytes: self.max_root_bytes,
+            addressed_tiles: addressed_tiles as u64,
+            tile_contents: tile_contents as u64,
+            min_zoom,
+            max_zoom,
+            bounds: [min_lon, min_lat, max_lon, max_lat],
+        };
+        let (_, mut out) = layout.encode(&entries, &self.metadata, tile_data.len() as u64)?;
+        out.extend_from_slice(&tile_data);
+        Ok(out)
+    }
+}
+
+/// Everything except tile payloads needed to lay out a v3 archive.
+struct ArchiveLayout {
+    internal_compression: Compression,
+    tile_compression: Compression,
+    tile_type: TileType,
+    max_root_bytes: usize,
+    addressed_tiles: u64,
+    tile_contents: u64,
+    min_zoom: u8,
+    max_zoom: u8,
+    bounds: [f64; 4],
+}
+
+impl ArchiveLayout {
+    /// Encode `header | root_dir | metadata | leaf_dirs`; tile data (`tile_data_len` bytes)
+    /// must follow immediately.
+    fn encode(
+        &self,
+        entries: &[DirEntry],
+        metadata: &Value,
+        tile_data_len: u64,
+    ) -> Result<(PmTilesHeader, Vec<u8>), PmTilesError> {
+        let comp = self.internal_compression;
+        let meta_json =
+            serde_json::to_vec(metadata).map_err(|e| PmTilesError::InvalidMetadata(e.to_string()))?;
+        let compressed_meta = compress_pmtiles_bytes(&meta_json, comp)?;
 
         // Build root directory; if larger than `max_root_bytes`, split into leaf directories.
         let mut leaf_dirs_bytes = Vec::new();
-        let mut root_bytes = encode_directory(&entries, self.internal_compression)?;
+        let mut root_bytes = encode_directory(entries, comp)?;
         if root_bytes.len() > self.max_root_bytes && entries.len() > 1 {
             let mut leaf_size = entries.len().div_ceil(16).clamp(1, 4096);
             loop {
                 leaf_dirs_bytes.clear();
                 let mut root_entries = Vec::new();
                 for chunk in entries.chunks(leaf_size) {
-                    let leaf_enc = encode_directory(chunk, self.internal_compression)?;
-                    let leaf_off = leaf_dirs_bytes.len() as u64;
-                    let leaf_len = leaf_enc.len() as u64;
-                    leaf_dirs_bytes.extend_from_slice(&leaf_enc);
+                    let leaf_enc = encode_directory(chunk, comp)?;
                     root_entries.push(DirEntry {
                         tile_id: chunk[0].tile_id,
-                        offset: leaf_off,
-                        length: leaf_len,
+                        offset: leaf_dirs_bytes.len() as u64,
+                        length: leaf_enc.len() as u64,
                         run_length: 0,
                     });
+                    leaf_dirs_bytes.extend_from_slice(&leaf_enc);
                 }
-                let candidate_root = encode_directory(&root_entries, self.internal_compression)?;
+                let candidate_root = encode_directory(&root_entries, comp)?;
                 if candidate_root.len() <= self.max_root_bytes || leaf_size >= entries.len() {
                     root_bytes = candidate_root;
                     break;
@@ -179,54 +224,213 @@ impl PmTilesBuilder {
         }
 
         let root_dir_offset = PMTILES_HEADER_LEN as u64;
-        let root_dir_bytes = root_bytes.len() as u64;
-        let json_metadata_offset = root_dir_offset + root_dir_bytes;
-        let json_metadata_bytes = compressed_meta.len() as u64;
-        let leaf_dirs_offset = json_metadata_offset + json_metadata_bytes;
-        let leaf_dirs_len = leaf_dirs_bytes.len() as u64;
-        let tile_data_offset = leaf_dirs_offset + leaf_dirs_len;
-        let tile_data_len = tile_data.len() as u64;
-
-        let tile_contents = if self.deduplicate {
-            content_map.len()
-        } else {
-            addressed_tiles
-        };
+        let json_metadata_offset = root_dir_offset + root_bytes.len() as u64;
+        let leaf_dirs_offset = json_metadata_offset + compressed_meta.len() as u64;
+        let tile_data_offset = leaf_dirs_offset + leaf_dirs_bytes.len() as u64;
+        let [min_lon, min_lat, max_lon, max_lat] = self.bounds;
         let header = PmTilesHeader {
             root_dir_offset,
-            root_dir_bytes,
+            root_dir_bytes: root_bytes.len() as u64,
             json_metadata_offset,
-            json_metadata_bytes,
+            json_metadata_bytes: compressed_meta.len() as u64,
             leaf_dirs_offset,
-            leaf_dirs_bytes: leaf_dirs_len,
+            leaf_dirs_bytes: leaf_dirs_bytes.len() as u64,
             tile_data_offset,
             tile_data_bytes: tile_data_len,
-            addressed_tiles_count: addressed_tiles as u64,
-            tile_entries_count,
-            tile_contents_count: tile_contents as u64,
+            addressed_tiles_count: self.addressed_tiles,
+            tile_entries_count: entries.len() as u64,
+            tile_contents_count: self.tile_contents,
             clustered: true,
-            internal_compression: self.internal_compression,
+            internal_compression: comp,
             tile_compression: self.tile_compression,
             tile_type: self.tile_type,
-            min_zoom,
-            max_zoom,
+            min_zoom: self.min_zoom,
+            max_zoom: self.max_zoom,
             min_lon_e7: (min_lon * 1e7).floor() as i32,
             min_lat_e7: (min_lat * 1e7).floor() as i32,
             max_lon_e7: (max_lon * 1e7).ceil() as i32,
             max_lat_e7: (max_lat * 1e7).ceil() as i32,
-            center_zoom: ((min_zoom as u16 + max_zoom as u16) / 2) as u8,
+            center_zoom: ((self.min_zoom as u16 + self.max_zoom as u16) / 2) as u8,
             center_lon_e7: (0.5 * (min_lon + max_lon) * 1e7).round() as i32,
             center_lat_e7: (0.5 * (min_lat + max_lat) * 1e7).round() as i32,
         };
 
-        let total_len = (tile_data_offset + tile_data_len) as usize;
-        let mut out = Vec::with_capacity(total_len);
+        let mut out = Vec::with_capacity(tile_data_offset as usize);
         out.extend_from_slice(&header.encode());
         out.extend_from_slice(&root_bytes);
         out.extend_from_slice(&compressed_meta);
         out.extend_from_slice(&leaf_dirs_bytes);
-        out.extend_from_slice(&tile_data);
-        Ok(out)
+        Ok((header, out))
+    }
+}
+
+/// Streaming PMTiles v3 writer with bounded memory.
+///
+/// Tiles arrive in strictly ascending `tile_id` order and their (tile-compressed) payloads are
+/// appended to the `spill` scratch stream; only directory entries and a 128-bit content hash per
+/// distinct payload stay in RAM. [`finish`](Self::finish) writes the canonical v3 section order
+/// `header | root_dir | metadata | leaf_dirs | tile_data` to `out`, copying tile data from `spill`.
+#[derive(Debug)]
+pub struct PmTilesStreamWriter<W: Write, T: Read + Write + Seek = std::fs::File> {
+    out: W,
+    spill: T,
+    spill_len: u64,
+    entries: Vec<DirEntry>,
+    content: HashMap<[u8; 16], (u64, u32)>,
+    addressed: u64,
+    zooms: Option<(u8, u8)>,
+    extent: [f64; 4],
+    bounds: Option<[f64; 4]>,
+    tile_type: TileType,
+    internal_compression: Compression,
+    tile_compression: Compression,
+    metadata: Value,
+    max_root_bytes: usize,
+}
+
+/// Seeded SipHash-1-3 over `data`; two seeds give a 128-bit content fingerprint.
+fn content_hash(data: &[u8]) -> [u8; 16] {
+    let half = |seed: u64| {
+        let mut h = DefaultHasher::new();
+        h.write_u64(seed);
+        h.write(data);
+        h.finish().to_le_bytes()
+    };
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&half(0x9E37_79B9_7F4A_7C15));
+    out[8..].copy_from_slice(&half(0xC2B2_AE3D_27D4_EB4F));
+    out
+}
+
+impl<W: Write, T: Read + Write + Seek> PmTilesStreamWriter<W, T> {
+    /// Write the archive to `out`, staging tile payloads in the empty scratch stream `spill`.
+    pub fn new(out: W, spill: T, tile_type: TileType) -> Self {
+        Self {
+            out,
+            spill,
+            spill_len: 0,
+            entries: Vec::new(),
+            content: HashMap::new(),
+            addressed: 0,
+            zooms: None,
+            extent: [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+            bounds: None,
+            tile_type,
+            internal_compression: Compression::Gzip,
+            tile_compression: Compression::None,
+            metadata: Value::Object(serde_json::Map::new()),
+            max_root_bytes: 14_336,
+        }
+    }
+
+    pub fn with_internal_compression(mut self, comp: Compression) -> Self {
+        self.internal_compression = comp;
+        self
+    }
+
+    pub fn with_tile_compression(mut self, comp: Compression) -> Self {
+        self.tile_compression = comp;
+        self
+    }
+
+    pub fn with_metadata(mut self, metadata: Value) -> Self {
+        self.metadata = metadata;
+        self
+    }
+
+    /// Header WGS84 bounds `[min_lon, min_lat, max_lon, max_lat]`; defaults to the union of
+    /// added tile extents.
+    pub fn with_bounds(mut self, bounds: [f64; 4]) -> Self {
+        self.bounds = Some(bounds);
+        self
+    }
+
+    /// Set the root splitting threshold in bytes, clamped to `16..=16_257`.
+    pub fn with_max_root_bytes(mut self, max_root_bytes: usize) -> Self {
+        self.max_root_bytes = max_root_bytes.clamp(16, MAX_ROOT_BYTES);
+        self
+    }
+
+    /// Append one tile; `tile_id` must be strictly greater than every previous one.
+    pub fn add_tile(&mut self, tile_id: u64, data: &[u8]) -> Result<(), PmTilesError> {
+        let (z, x, y) = tile_id_to_zxy(tile_id)?;
+        if let Some(last) = self.entries.last()
+            && tile_id < last.tile_id + last.run_length
+        {
+            return Err(PmTilesError::InvalidTileCoord(format!(
+                "tile_id {tile_id} is not strictly ascending (after {})",
+                last.tile_id + last.run_length - 1
+            )));
+        }
+        let stored = compress_pmtiles_bytes(data, self.tile_compression)?;
+        let length = u32::try_from(stored.len()).map_err(|_| PmTilesError::SizeCapExceeded {
+            limit: u32::MAX as usize,
+            actual: stored.len(),
+        })?;
+        let (offset, length) = match self.content.entry(content_hash(&stored)) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                self.spill.write_all(&stored)?;
+                let off = self.spill_len;
+                self.spill_len += u64::from(length);
+                *e.insert((off, length))
+            }
+        };
+        self.addressed += 1;
+        self.zooms = Some(self.zooms.map_or((z, z), |(lo, hi)| (lo.min(z), hi.max(z))));
+        let [w, s, e, n] = xyz_wgs84_bounds(z, x, y);
+        let ext = &mut self.extent;
+        *ext = [ext[0].min(w), ext[1].min(s), ext[2].max(e), ext[3].max(n)];
+        let length = u64::from(length);
+        if let Some(last) = self.entries.last_mut()
+            && last.offset == offset
+            && last.length == length
+            && last.tile_id + last.run_length == tile_id
+        {
+            last.run_length += 1;
+        } else {
+            self.entries.push(DirEntry { tile_id, offset, length, run_length: 1 });
+        }
+        Ok(())
+    }
+
+    /// Number of tiles added so far.
+    pub fn addressed_tiles(&self) -> u64 {
+        self.addressed
+    }
+
+    /// Write directories, metadata, and staged tile data to the output; returns the output
+    /// writer and the encoded header.
+    pub fn finish(mut self) -> Result<(W, PmTilesHeader), PmTilesError> {
+        let Some((min_zoom, max_zoom)) = self.zooms else {
+            return Err(PmTilesError::InvalidHeader(
+                "cannot build an empty PMTiles archive with zero tiles".into(),
+            ));
+        };
+        let layout = ArchiveLayout {
+            internal_compression: self.internal_compression,
+            tile_compression: self.tile_compression,
+            tile_type: self.tile_type,
+            max_root_bytes: self.max_root_bytes,
+            addressed_tiles: self.addressed,
+            tile_contents: self.content.len() as u64,
+            min_zoom,
+            max_zoom,
+            bounds: self.bounds.unwrap_or(self.extent),
+        };
+        let (header, dirs) = layout.encode(&self.entries, &self.metadata, self.spill_len)?;
+        self.out.write_all(&dirs)?;
+        self.spill.flush()?;
+        self.spill.seek(SeekFrom::Start(0))?;
+        let copied = io::copy(&mut (&mut self.spill).take(self.spill_len), &mut self.out)?;
+        if copied != self.spill_len {
+            return Err(PmTilesError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("tile spill truncated: {copied} of {} bytes", self.spill_len),
+            )));
+        }
+        self.out.flush()?;
+        Ok((self.out, header))
     }
 }
 
