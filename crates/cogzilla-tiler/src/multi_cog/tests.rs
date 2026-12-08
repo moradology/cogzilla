@@ -101,6 +101,7 @@ async fn exercise_dataset_reader<R: DatasetReader>(reader: &R, geobox: &GeoBox) 
     }
 }
 
+#[cfg(feature = "deflate")]
 #[tokio::test]
 async fn multi_cog_reader_implements_dataset_reader() {
     let store = MemoryByteStore::new();
@@ -502,6 +503,7 @@ async fn render_multi_cog_tile_rejects_mismatched_grids_and_reexports_work() {
     assert!(reader.render_tile(&req).await.is_err());
 }
 
+#[cfg(feature = "deflate")]
 #[tokio::test]
 async fn render_multi_cog_tile_single_cog_delegates_and_outside_tile_short_circuits() {
     let (ctx, cogs) = make_3857_stack(&[10.0, 20.0]).await;
@@ -738,6 +740,7 @@ async fn render_multi_cog_tile_float_format_fallback_npy_and_cubic_raw_f64() {
     assert_eq!(raw_f64.len(), 3 * 256 * 256 * 8);
 }
 
+#[cfg(feature = "deflate")]
 #[tokio::test]
 async fn render_multi_cog_tile_single_rgb_sar_rgb_and_lupton_rgb() {
     // Spatially varying, X/Y-asymmetric 3-band fixture so flips, transposes,
@@ -920,6 +923,7 @@ async fn render_multi_cog_tile_single_rgb_sar_rgb_and_lupton_rgb() {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn render_multi_cog_tile_spectral_and_expr_vm_math() {
     let band_val = |b: usize, x: u32, y: u32| -> f32 {
@@ -1055,6 +1059,7 @@ async fn render_multi_cog_tile_spectral_and_expr_vm_math() {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn render_multi_cog_tile_dem_terrain_and_speckle_with_and_without_math() {
     let dem1_val = |x: u32, y: u32| -> f32 { 100.0 + (x * 5 + y * 3) as f32 };
@@ -1320,6 +1325,7 @@ async fn render_multi_cog_tile_dem_terrain_and_speckle_with_and_without_math() {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn render_multi_cog_tile_rejects_out_of_range_bands_and_bbox_only_styles() {
     let (ctx, cogs) = make_3857_stack(&[10.0, 20.0]).await;
@@ -1462,6 +1468,7 @@ async fn render_multi_cog_tile_rejects_out_of_range_bands_and_bbox_only_styles()
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn read_supports_indices_single_expr_expr_multi_speckle_pansharpen_and_nodata() {
     let store = MemoryByteStore::new();
@@ -1628,6 +1635,7 @@ async fn read_supports_indices_single_expr_expr_multi_speckle_pansharpen_and_nod
     assert!(mask.iter().all(|&m| m == 0), "all pixels should be masked by nodata_override");
 }
 
+#[cfg(feature = "deflate")]
 #[tokio::test]
 async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
     let (ctx, cogs) = make_3857_stack(&[10.0, 20.0, 30.0]).await;
@@ -1636,17 +1644,20 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
     let small_box = GeoBox::from_bbox(bbox, CrsModel::Epsg3857, 16, 16).unwrap();
 
     // GeoTIFF output
-    let gt_plan = RenderPlan::new(
-        RenderStyle::SingleBand {
-            band_1based: 1,
-            rescale: (0.0, 100.0),
-            colormap: cogzilla_kernel::ColormapName::Grayscale,
-        },
-        TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
-    );
-    let gt = reader.render(&small_box, &gt_plan).await.expect("geotiff render");
-    assert_eq!(gt.content_type, "image/tiff; application=geotiff");
-    assert!(gt.bytes.starts_with(b"II*\0") || gt.bytes.starts_with(b"MM\0*"));
+    #[cfg(feature = "writer")]
+    {
+        let gt_plan = RenderPlan::new(
+            RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 100.0),
+                colormap: cogzilla_kernel::ColormapName::Grayscale,
+            },
+            TilerOutputFormat::GeoTiff(GeoTiffWriteOptions::default()),
+        );
+        let gt = reader.render(&small_box, &gt_plan).await.expect("geotiff render");
+        assert_eq!(gt.content_type, "image/tiff; application=geotiff");
+        assert!(gt.bytes.starts_with(b"II*\0") || gt.bytes.starts_with(b"MM\0*"));
+    }
 
     // Auto output defaults to PNG, with buffer_px > 0
     let mut auto_plan = RenderPlan::new(
@@ -1696,6 +1707,7 @@ async fn render_geotiff_auto_buffer_px_and_xyz_fast_path() {
     );
 }
 
+#[cfg(all(feature = "expr-vm", feature = "vector"))]
 #[tokio::test]
 async fn render_vector_geojson_mvt_corner_lattice_math_and_format_errors() {
     let store = MemoryByteStore::new();
@@ -1902,6 +1914,7 @@ async fn point_and_statistics_handle_oob_non_finite_and_nodata_override() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "vector")]
 #[tokio::test]
 async fn multi_cog_render_vector_allows_axis_aligned_and_rejects_rotated() {
     let store = MemoryByteStore::new();
@@ -1982,6 +1995,7 @@ async fn multi_cog_render_vector_allows_axis_aligned_and_rejects_rotated() {
     assert!(png_out.bytes.starts_with(b"\x89PNG"));
 }
 
+#[cfg(feature = "writer")]
 #[tokio::test]
 async fn multi_cog_south_up_and_rotated_geobox_parity_for_same_and_mixed_grids() {
     use cogzilla_raster::Affine2D;
@@ -2064,6 +2078,7 @@ async fn multi_cog_south_up_and_rotated_geobox_parity_for_same_and_mixed_grids()
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn dem_constant_expression_returns_bad_request_without_panicking() {
     let store = MemoryByteStore::new();

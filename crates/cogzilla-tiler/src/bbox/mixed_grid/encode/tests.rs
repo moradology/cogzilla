@@ -1,6 +1,8 @@
 use cogzilla_io::MemoryByteStore;
+#[cfg(feature = "expr-vm")]
+use cogzilla_kernel::ExprProgram;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, LuptonParams,
+    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, LuptonParams,
     OutputFormat, SpeckleAlgorithm, SpectralExpr, fast_db_from_power,
 };
 use cogzilla_raster::ComplexMode;
@@ -256,6 +258,7 @@ fn encode_raw_or_npy_spectral_lupton_sar_speckle_and_coherence() {
     assert_eq!(coh_raw, vec![0.25, 0.5, 0.75, 1.0]);
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn encode_raw_or_npy_expr_vm_rgb_multi_with_masks_and_halo_outputs() {
     let ctx = empty_ctx();
@@ -561,6 +564,7 @@ fn encode_visual_rgba_rgb_spectral_lupton_sar_speckle_and_coherence() {
     assert!(matches!(err, TilerError::BadRequest(_)));
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn encode_visual_rgba_expr_vm_rgb_halo_and_unsupported_band_count_errors() {
     let ctx = empty_ctx();

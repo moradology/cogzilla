@@ -4,7 +4,9 @@ use crate::bbox::mixed_grid::{
 };
 use crate::ortho::OrthoOptions;
 use cogzilla_io::MemoryByteStore;
-use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, ResampleMode};
+#[cfg(feature = "expr-vm")]
+use cogzilla_kernel::ExprProgram;
+use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
 use cogzilla_raster::{CurvatureKind, OpennessKind, SampleType};
 use cogzilla_tiff::geotiff::{
     GeoTiffGridSpec, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
@@ -122,6 +124,7 @@ async fn try_render_all_cog_dem_returns_none_for_non_dem_styles() {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn try_render_all_cog_dem_validates_band_bounds_and_empty_cogs() {
     let store = MemoryByteStore::new();
@@ -358,6 +361,7 @@ async fn try_render_all_cog_dem_single_band_remapping_formats_nodata_and_poly_ma
     assert!(poly_vals[3 * 4].is_finite(), "inside polygon must be finite");
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn try_render_all_cog_dem_band_math_single_asset_shared_grid_and_error_cases() {
     let store = MemoryByteStore::new();
@@ -492,6 +496,7 @@ impl DemOutput {
     }
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn eval_dem_planes_non_dem_stencil_algorithms_band_math_nan_and_poly_mask() {
     let utm = CrsModel::from_epsg(32610).unwrap();

@@ -374,6 +374,7 @@ fn sample_mode_covers_nonfinite_nearest_bilinear_partial_nan_cubic_widened_and_c
     assert!((sampler_c.sample(&src_c, 0.0, 0.0) - 5.0).abs() < 1e-5);
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn dem_dxy_and_dem_math_refs_cache_and_scale_correctly() {
     let cmap = BboxCoordMap::Separable {
@@ -501,6 +502,7 @@ fn sample_continuous_alpha_detects_binary_vs_intermediate_alpha() {
     assert!((alpha_sep[1] - 127.5).abs() < 1e-3);
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn eval_expr_spectral_dem_complex_speckle_and_pansharpen_planes() {
     // 8x8 tilted elevation ramp z(x,y) = 10*x + 20*y (large enough that halo=2 around [3,4] stays inbounds)

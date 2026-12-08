@@ -189,7 +189,7 @@ async fn data_band_count_excludes_alpha_and_floors_at_one() {
         [0.0, 0.0, 1.0, 1.0],
         4326,
         true,
-        GeoTiffWriteOptions::default(),
+        cogzilla_tiff::geotiff::GeoTiffWriteOptions::default(),
     );
     let store = cogzilla_io::MemoryByteStore::new();
     store.insert("mem://rgba.tif", tif_rgba.to_vec());
@@ -277,6 +277,7 @@ fn wants_u16_png_and_render_output_format_select_raw_f32_for_u16() {
     );
 }
 
+#[cfg(feature = "writer")]
 #[test]
 fn wrap_geotiff_fmt_round_trips_rgba_f32_f64_npy_and_16bit_png() {
     let bbox = [-10.0, 40.0, -9.0, 41.0];
@@ -409,16 +410,19 @@ fn array_in_its_type_retypes_npy_and_geotiff_with_nodata_and_rounding() {
     assert_eq!(&tail[4..], &[255u8, 255, 0, 255]);
 
     // Retype float32 GeoTIFF -> uint16
-    let raw_f32: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let tif_f32 = encode_geotiff_f32_with_options(
-        2,
-        2,
-        &raw_f32,
-        [0.0, 0.0, 1.0, 1.0],
-        4326,
-        false,
-        GeoTiffWriteOptions::default(),
-    );
-    let tif_u16 = array_in_its_type(tif_f32, Some(SampleType::Uint16), false, GeoTiffWriteOptions::default());
-    assert!(tif_u16.starts_with(b"II*\0"));
+    #[cfg(feature = "writer")]
+    {
+        let raw_f32: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tif_f32 = encode_geotiff_f32_with_options(
+            2,
+            2,
+            &raw_f32,
+            [0.0, 0.0, 1.0, 1.0],
+            4326,
+            false,
+            GeoTiffWriteOptions::default(),
+        );
+        let tif_u16 = array_in_its_type(tif_f32, Some(SampleType::Uint16), false, GeoTiffWriteOptions::default());
+        assert!(tif_u16.starts_with(b"II*\0"));
+    }
 }

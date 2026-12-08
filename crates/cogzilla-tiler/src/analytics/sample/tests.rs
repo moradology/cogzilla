@@ -6,6 +6,7 @@ fn make_const_cog(vals_per_band: &[f32], w: u32, h: u32) -> Vec<u8> {
         .build_f32_const(vals_per_band)
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn sample_cog_matrix_single_and_multi_cog_with_bidx_expr_and_nodata() {
     let store = MemoryByteStore::new();

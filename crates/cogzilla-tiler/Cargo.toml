@@ -145,6 +145,18 @@ name = "mosaic_reader"
 required-features = ["native-io", "mosaic"]
 
 [[test]]
+name = "cog_reader_tests"
+required-features = ["expr-vm", "vector", "writer"]
+
+[[test]]
+name = "grid_alignment_tests"
+required-features = ["writer"]
+
+[[test]]
+name = "multi_cog_tests"
+required-features = ["expr-vm"]
+
+[[test]]
 name = "render_path_tests"
 required-features = ["mosaic", "zarr"]
 

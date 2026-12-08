@@ -1,7 +1,9 @@
 use super::*;
 use cogzilla_io::MemoryByteStore;
+#[cfg(feature = "expr-vm")]
+use cogzilla_kernel::ExprProgram;
 use cogzilla_kernel::{
-    ColormapName, DemAlgorithm, ExprProgram, LuptonParams, PansharpenParams, SpeckleAlgorithm,
+    ColormapName, DemAlgorithm, LuptonParams, PansharpenParams, SpeckleAlgorithm,
     SpectralExpr,
 };
 use cogzilla_proj::{CrsModel, RpcCoeffs};
@@ -223,6 +225,7 @@ fn estimate_bbox_counts_real_output_bands_and_exact_f64_width_1759() {
     assert_eq!(f64_est, 80 * 1024 * 1024);
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn render_style_output_bands_covers_all_variants_and_empty_floors() {
     let p = ExprProgram::compile("b1").unwrap();
@@ -460,6 +463,7 @@ fn reserve_multi_asset_planes_working_mem_threshold_budget_and_overflow() {
     assert!(matches!(err, TilerError::Work(_)), "got {err:?}");
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn render_bbox_core_rejects_invalid_assets_bboxes_visual_multiband_and_heterogeneous_grids()
 {
@@ -1043,6 +1047,7 @@ async fn exact_f64_multi_cog_promotes_sample_types_and_encodes_raw_and_npy() {
     );
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn raw_f64_unscale_and_styled_f32_fallbacks() {
     let store = MemoryByteStore::new();

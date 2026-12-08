@@ -233,6 +233,7 @@ fn tile_fetch_range_for_plan_pads_large_footprint() {
     assert_eq!(tpi_ty0, 0, "TPI r=16 scale=2.0 at v=265 must fetch top neighbor tile 0");
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn value_bands_covers_custom_expr_and_terrain() {
     let p = cogzilla_kernel::ExprProgram::compile("b1").unwrap();
@@ -443,6 +444,7 @@ fn make_gpu_forced_ctx(
     ctx
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn dem_with_expr_gpu_cpu_parity_at_high_latitude() {
     // ~60.5°N where Web Mercator metres differ from ground metres by ~2x.
@@ -558,6 +560,7 @@ fn decode_npy_f32_values(npy: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+#[cfg(feature = "deflate")]
 #[tokio::test]
 async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
     // Issue #1274: 2x2 16-bit MinIsWhite GeoTIFF with [[0, 65535], [16384, 49151]].
@@ -721,6 +724,7 @@ async fn miniswhite_u16_visual_png_inverts_and_npy_preserves_raw_samples() {
     );
 }
 
+#[cfg(feature = "deflate")]
 #[tokio::test]
 async fn miniswhite_u8_control_fixture_maps_zero_white_and_255_black() {
     let pixel_bytes: [u8; 4] = [0, 255, 255, 0];

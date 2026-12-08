@@ -1,7 +1,9 @@
 use super::*;
 
 use cogzilla_io::{MemoryByteStore, OpenedCog};
-use cogzilla_kernel::{ColormapName, ExprProgram, SpectralExpr};
+#[cfg(feature = "expr-vm")]
+use cogzilla_kernel::ExprProgram;
+use cogzilla_kernel::{ColormapName, SpectralExpr};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::{Affine2D, SampleType};
 use cogzilla_tiff::GeoKeys;
@@ -565,6 +567,7 @@ fn resolve_input_bbox_validates_normalizes_and_handles_antimeridian_and_projecte
     assert!(resolve_input_bbox([170.0, -10.0, -170.0, 10.0], Some(&CrsModel::Epsg3857)).is_err());
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn reads_whole_numbers_checks_unscale_style_and_sample_type() {
     let single = RenderStyle::SingleBand {

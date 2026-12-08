@@ -11,6 +11,7 @@ fn quantile_from_sorted_matches_linear_interpolation() {
     assert!((quantile_from_sorted(&vals, 12.5) - 5.0).abs() < 1e-12);
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn sketches_respect_tile_edges_expression_order_and_late_blocks() {
     use crate::block_store::CogBlockStore;
@@ -119,6 +120,7 @@ fn resolve_stack_slot_empty_cogs_returns_err() {
     assert!(matches!(err, TilerError::BadRequest(_)));
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn sample_channel_from_preloaded_empty_cogs_and_oob_preloaded_return_err() {
     let band_ch = AutoChannel::Band {
@@ -191,6 +193,7 @@ fn sample_channel_from_preloaded_empty_cogs_and_oob_preloaded_return_err() {
     ));
 }
 
+#[cfg(feature = "expr-vm")]
 #[test]
 fn empty_ifd_cog_and_oob_sample_ifd_idx_return_err() {
     let c1 = synthetic_cog(1, 2);
@@ -300,6 +303,7 @@ async fn singleflight_16_way_coalesces_to_one_sample_call() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(feature = "expr-vm")]
 #[tokio::test]
 async fn expression_pairs_gcps_by_world_position_in_both_directions() {
     use crate::block_store::CogBlockStore;
