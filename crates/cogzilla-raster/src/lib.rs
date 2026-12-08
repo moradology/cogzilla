@@ -64,6 +64,8 @@ pub mod coord_scale;
 pub mod datetime;
 pub mod dem;
 pub mod env_parse;
+#[allow(unsafe_code)]
+pub mod ffi_abi;
 pub mod flatbuffers;
 #[cfg(feature = "geojson")]
 pub mod geojson;

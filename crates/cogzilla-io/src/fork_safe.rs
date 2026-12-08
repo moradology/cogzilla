@@ -126,16 +126,35 @@ mod unit_tests {
 
     #[test]
     fn get_or_init_is_race_safe_across_threads() {
+        use std::sync::{Arc, Barrier};
+
         static CELL: ForkSafeStatic<u64> = ForkSafeStatic::new();
-        let handles: Vec<_> = (0..4)
+        static INIT_ENTERED: AtomicUsize = AtomicUsize::new(0);
+        const THREADS: usize = 4;
+
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
             .map(|i| {
+                let b = Arc::clone(&barrier);
                 std::thread::spawn(move || {
-                    let v = CELL.get_or_init(|| 100 + i as u64);
+                    let v = CELL.get_or_init(|| {
+                        INIT_ENTERED.fetch_add(1, Ordering::SeqCst);
+                        // Hold all racing threads inside `init` until every thread has entered,
+                        // guaranteeing multiple threads race on `compare_exchange` and exercise
+                        // the loser drop path.
+                        b.wait();
+                        100 + i as u64
+                    });
                     (v as *const u64 as usize, *v)
                 })
             })
             .collect();
         let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(
+            INIT_ENTERED.load(Ordering::SeqCst),
+            THREADS,
+            "all threads must have entered the racing initializer concurrently"
+        );
         let first = results[0];
         for r in &results[1..] {
             assert_eq!(*r, first, "all threads must observe the same published &'static value");

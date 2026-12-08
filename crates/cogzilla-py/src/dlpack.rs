@@ -7,80 +7,17 @@
 use std::ffi::{CStr, c_void};
 use std::sync::Arc;
 
+pub use cogzilla_tiler::ffi_abi::{
+    DLDataType, DLDevice, DLManagedTensor, DLManagedTensorVersioned, DLPackVersion, DLTensor,
+    DLPACK_FLAG_BITMASK_IS_COPIED, DLPACK_FLAG_BITMASK_READ_ONLY, DLPACK_MAJOR_VERSION,
+    DLPACK_MINOR_VERSION, K_DL_BOOL, K_DL_COMPLEX, K_DL_CPU, K_DL_FLOAT, K_DL_INT, K_DL_UINT,
+};
+use cogzilla_tiler::ffi_abi::{
+    compute_chw_shape_strides, sample_type_to_dlpack_dtype, validate_dlpack_dtype,
+};
 use cogzilla_tiler::{RasterBuffer, RasterPlanes, RasterStorage};
 use pyo3::exceptions::{PyBufferError, PyValueError};
 use pyo3::prelude::*;
-
-/// DLPack version constants (DLPack 1.0).
-pub const DLPACK_MAJOR_VERSION: u32 = 1;
-pub const DLPACK_MINOR_VERSION: u32 = 0;
-
-/// DLPack 1.0 flag bitmask: exported buffer is read-only (must not be mutated in-place).
-pub const DLPACK_FLAG_BITMASK_READ_ONLY: u64 = 1 << 0;
-
-/// DLPack 1.0 flag bitmask: exported buffer is a copy of the original array.
-pub const DLPACK_FLAG_BITMASK_IS_COPIED: u64 = 1 << 1;
-
-/// DLPack device type: CPU (`kDLCPU = 1`).
-pub const K_DL_CPU: i32 = 1;
-
-/// DLPack data type codes (`DLDataTypeCode`).
-pub const K_DL_INT: u8 = 0;
-pub const K_DL_UINT: u8 = 1;
-pub const K_DL_FLOAT: u8 = 2;
-pub const K_DL_COMPLEX: u8 = 5;
-pub const K_DL_BOOL: u8 = 6;
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DLPackVersion {
-    pub major: u32,
-    pub minor: u32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DLDevice {
-    pub device_type: i32,
-    pub device_id: i32,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DLDataType {
-    pub code: u8,
-    pub bits: u8,
-    pub lanes: u16,
-}
-
-#[repr(C)]
-#[derive(Debug)]
-pub struct DLTensor {
-    pub data: *mut c_void,
-    pub device: DLDevice,
-    pub ndim: i32,
-    pub dtype: DLDataType,
-    pub shape: *mut i64,
-    pub strides: *mut i64,
-    pub byte_offset: u64,
-}
-
-#[repr(C)]
-pub struct DLManagedTensor {
-    pub dl_tensor: DLTensor,
-    pub manager_ctx: *mut c_void,
-    pub deleter: Option<unsafe extern "C" fn(*mut DLManagedTensor)>,
-}
-
-/// DLPack >= 1.0 versioned managed tensor (exact C ABI per `dlpack/dlpack.h`).
-#[repr(C)]
-pub struct DLManagedTensorVersioned {
-    pub version: DLPackVersion,
-    pub manager_ctx: *mut c_void,
-    pub deleter: Option<unsafe extern "C" fn(*mut DLManagedTensorVersioned)>,
-    pub flags: u64,
-    pub dl_tensor: DLTensor,
-}
 
 /// Heap-owned manager context keeping the backing buffer (`Arc<RasterBuffer>` or uniquely-owned
 /// typed `Vec<T>`) and `shape`/`strides` arrays alive until the DLPack consumer invokes `deleter`.
@@ -148,29 +85,8 @@ unsafe extern "C" fn dlpack_deleter<T: DlPackManaged>(self_ptr: *mut T) {
 }
 
 fn sample_type_dlpack_dtype(st: cogzilla_tiler::SampleType) -> DLDataType {
-    use cogzilla_tiler::SampleType;
-    let (code, bits) = match st {
-        SampleType::Bool => (K_DL_BOOL, 8),
-        SampleType::Uint8 => (K_DL_UINT, 8),
-        SampleType::Int8 => (K_DL_INT, 8),
-        SampleType::Uint16 => (K_DL_UINT, 16),
-        SampleType::Int16 => (K_DL_INT, 16),
-        SampleType::Uint32 => (K_DL_UINT, 32),
-        SampleType::Int32 => (K_DL_INT, 32),
-        SampleType::Uint64 => (K_DL_UINT, 64),
-        SampleType::Int64 => (K_DL_INT, 64),
-        SampleType::Float16 => (K_DL_FLOAT, 16),
-        SampleType::Float32 => (K_DL_FLOAT, 32),
-        SampleType::Float64 => (K_DL_FLOAT, 64),
-        SampleType::CFloat32 => (K_DL_COMPLEX, 64),
-        SampleType::CFloat64 => (K_DL_COMPLEX, 128),
-        SampleType::Uint1
-        | SampleType::Uint4
-        | SampleType::Uint12
-        | SampleType::CInt16
-        | SampleType::CInt32 => unreachable!("RasterPlanes does not store {st:?}"),
-    };
-    DLDataType { code, bits, lanes: 1 }
+    sample_type_to_dlpack_dtype(st)
+        .unwrap_or_else(|| unreachable!("RasterPlanes does not store {st:?}"))
 }
 
 struct PreparedTensor {
@@ -183,10 +99,8 @@ fn prepare_dl_tensor(buf: Arc<RasterBuffer>, force_copy: bool) -> Result<Prepare
     let c = buf.bands();
     let h = buf.height();
     let w = buf.width();
-    let expected = c
-        .checked_mul(h)
-        .and_then(|v| v.checked_mul(w))
-        .ok_or_else(|| "raster dimensions overflow".to_string())?;
+    let (shape, strides, expected) =
+        compute_chw_shape_strides(c, h, w).map_err(str::to_string)?;
 
     let (data_ptr, dtype, owner) = match buf.storage() {
         RasterStorage::ContiguousChw { data, .. } => {
@@ -195,6 +109,7 @@ fn prepare_dl_tensor(buf: Arc<RasterBuffer>, force_copy: bool) -> Result<Prepare
                 return Err(format!("contiguous buffer too small: {len} < {expected}"));
             }
             let dtype = sample_type_dlpack_dtype(data.sample_type());
+            validate_dlpack_dtype(dtype).map_err(str::to_string)?;
             if force_copy {
                 let mut copy = data.clone();
                 (
@@ -219,21 +134,15 @@ fn prepare_dl_tensor(buf: Arc<RasterBuffer>, force_copy: bool) -> Result<Prepare
                 flat.extend_from_slice(&plane);
             }
             let ptr = flat.as_mut_ptr().cast::<u8>();
-            (
-                ptr as *const u8,
-                DLDataType {
-                    code: K_DL_FLOAT,
-                    bits: 32,
-                    lanes: 1,
-                },
-                DlPackOwner::OwnedF32(flat),
-            )
+            let dtype = DLDataType {
+                code: K_DL_FLOAT,
+                bits: 32,
+                lanes: 1,
+            };
+            validate_dlpack_dtype(dtype).map_err(str::to_string)?;
+            (ptr as *const u8, dtype, DlPackOwner::OwnedF32(flat))
         }
     };
-
-    let shape = [c as i64, h as i64, w as i64];
-    // DLPack strides are in elements (not bytes).
-    let strides = [(h * w) as i64, w as i64, 1i64];
 
     let flags = match owner {
         DlPackOwner::Raster(_) => DLPACK_FLAG_BITMASK_READ_ONLY,

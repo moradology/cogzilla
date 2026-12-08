@@ -485,9 +485,47 @@ fn encode_tiff_lzw(data: &[u8]) -> Vec<u8> {
             }
         }
         codes.push((prefix, width));
+        // If emitting the final `prefix` causes the decoder to insert code `(1 << width) - 2`
+        // (reaching `next_code == (1 << width) - 1`), early-change bumps `code_bits` before EOI.
+        if next_code == (1u16 << width) - 1 && width < 12 {
+            width += 1;
+        }
     }
     codes.push((EOI_CODE, width));
     pack_lzw_codes(&codes)
+}
+
+#[test]
+fn lzw_encoder_eoi_width_bump_at_bit_width_boundaries_and_12bit() {
+    // 254 distinct bytes hits the exact 9->10 bit early-change boundary right before EOI.
+    let exact_254: Vec<u8> = (0u8..=253).collect();
+    // High-entropy stream crossing 9->10, 10->11, 11->12, and 4096-entry table reset.
+    let mut long_12bit = Vec::with_capacity(4500);
+    let mut s = 0x1234_5678_9ABC_DEF0u64;
+    for _ in 0..4500 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        long_12bit.push((s >> 56) as u8);
+    }
+
+    let mut dec = LzwDecoder::new();
+    for payload in [
+        &exact_254[..253],
+        &exact_254[..254],
+        &long_12bit[..766],
+        &long_12bit[..1790],
+        &long_12bit[..],
+    ] {
+        let encoded = encode_tiff_lzw(payload);
+        let mut out = vec![0xAAu8; payload.len()];
+        let got = dec
+            .decode_into(&encoded, &mut out, false)
+            .unwrap_or_else(|e| panic!("len={} failed: {e:?}", payload.len()));
+        assert_eq!(got, payload.len());
+        assert_eq!(out.as_slice(), payload, "len={} mismatch", payload.len());
+
+        let ref_out = reference_lzw_decode_single_code(&encoded, payload.len().max(1)).unwrap();
+        assert_eq!(ref_out.as_slice(), payload);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -497,9 +535,9 @@ mod proptests {
 
     fn lzw_payload_strategy() -> impl Strategy<Value = Vec<u8>> {
         prop_oneof![
-            // Arbitrary byte payloads (short to medium)
+            // Arbitrary byte payloads (short to medium, including 9->10 boundary)
             proptest::collection::vec(any::<u8>(), 0..=512),
-            // Repetitive / structured payloads that build long dictionary chains and 12-bit codes
+            // Repetitive / structured payloads that build long dictionary chains
             (
                 proptest::collection::vec(any::<u8>(), 1..=16),
                 1usize..=64,
@@ -513,6 +551,18 @@ mod proptests {
                     }
                     out
                 }),
+            // Seeded high-entropy 12-bit-reaching payloads (2100..=2600 bytes)
+            (any::<u64>(), 2100usize..=2600).prop_map(|(seed, len)| {
+                let mut x = seed;
+                (0..len)
+                    .map(|_| {
+                        x = x
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        (x >> 56) as u8
+                    })
+                    .collect()
+            }),
         ]
     }
 
