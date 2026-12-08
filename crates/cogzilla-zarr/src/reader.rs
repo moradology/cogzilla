@@ -1730,12 +1730,13 @@ where
         full_compressed_len: Option<u64>,
     }
     // Compile the plane extraction plan once per request (shared by prefix narrowing and full
-    // decode batches) and derive singleflight claim eligibility from whether results will be cached.
-    let batch_plane_plan = if !cache_decoded
+    // decode batches) without failing before confirming any chunk actually exists (unwritten
+    // chunks >128 MiB must still materialize fill_value without tripping planner errors).
+    let batch_plane_plan_result = if !cache_decoded
         || cache_plane_only
         || decoded_chunk_bytes > MAX_CACHED_DECODED_CHUNK_BYTES
     {
-        PlaneSlicePlan::try_compile(
+        Some(PlaneSlicePlan::try_compile(
             meta,
             effective_chunk_shape,
             effective_codecs,
@@ -1743,14 +1744,16 @@ where
             dims.x_axis,
             &local_non_spatial,
             prefix,
-        )?
+        ))
     } else {
         None
     };
+    let batch_plane_plan = batch_plane_plan_result
+        .as_ref()
+        .and_then(|res| res.as_ref().ok())
+        .and_then(Option::as_ref);
     let sharded_prefix_plan = if sharding.is_some() && (!cache_decoded || cache_plane_only) {
-        batch_plane_plan
-            .as_ref()
-            .filter(|p| p.max_prefix_bytes().is_some())
+        batch_plane_plan.filter(|p| p.max_prefix_bytes().is_some())
     } else {
         None
     };
@@ -1770,8 +1773,19 @@ where
             if fetched.is_empty() {
                 return Ok(Vec::new());
             }
+            if let Some(Err(_)) = &batch_plane_plan_result {
+                let _ = PlaneSlicePlan::try_compile(
+                    meta,
+                    effective_chunk_shape,
+                    effective_codecs,
+                    dims.y_axis,
+                    dims.x_axis,
+                    &local_non_spatial,
+                    &fetched[0].key,
+                )?;
+            }
             let work = DecodeWork::new(effective_codecs, fetched.len(), decoded_chunk_bytes);
-            let plan_ref = batch_plane_plan.as_ref();
+            let plan_ref = batch_plane_plan;
             let prefix_plan_ref = sharded_prefix_plan;
             let sharding_ref = sharding.as_deref();
             let results = decode_parallel(fetched, work, |item| {
