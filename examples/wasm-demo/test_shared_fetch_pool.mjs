@@ -2467,3 +2467,42 @@ test('PR #2662 review fixes: weak ETag fallback, 503 hedge, all-416 split, overs
   for (const fn of releaseOriginA) fn();
   await Promise.all(aPromises);
 });
+
+test('in-flight cache:reload singleflights concurrent callers but never coalesces across invalidation', async () => {
+  const url = 'https://zarr.example/store/zarr.json';
+  let calls = 0;
+  let releaseFirst;
+  const firstEntered = new Promise((r) => { releaseFirst = r; });
+  let resolveFirstFetch;
+  const pool = new SharedFetchPool({
+    preflightGate: false,
+    baseFetch: async () => {
+      calls += 1;
+      if (calls === 1) {
+        releaseFirst();
+        return new Promise((res) => {
+          resolveFirstFetch = () =>
+            res(new Response('{"v":1}', { status: 200, headers: { 'content-type': 'application/json', etag: '"v1"' } }));
+        });
+      }
+      return new Response('{"v":2}', { status: 200, headers: { 'content-type': 'application/json', etag: '"v2"' } });
+    },
+  });
+
+  // Two concurrent reload requests share a single origin GET.
+  const p1 = pool.fetch(url, { cache: 'reload' });
+  await firstEntered;
+  const p2 = pool.fetch(url, { cache: 'reload' });
+  assert.equal(calls, 1, 'concurrent identical cache:reload must singleflight');
+
+  // Explicit invalidation while reload is in flight must prevent a new reload from joining it.
+  pool.invalidateUrl(url);
+  const p3 = pool.fetch(url, { cache: 'reload' });
+  assert.equal(calls, 2, 'post-invalidation cache:reload must dispatch a fresh origin GET');
+
+  resolveFirstFetch();
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+  assert.equal(await r1.text(), '{"v":1}');
+  assert.equal(await r2.text(), '{"v":1}');
+  assert.equal(await r3.text(), '{"v":2}');
+});

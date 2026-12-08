@@ -1084,21 +1084,21 @@ impl WasmEngine {
             // indices (avoiding lossy whole-second CF timestamp string round-trips) while keeping
             // the exact original coordinate value in the freshness fingerprint (#1995).
             //
-            // On revalidation/rollover (`is_reopen`), probe through a fresh temporary `ZarrCaches`
-            // with `cache: "reload"` so updated consolidated metadata (`zarr.json`/`.zmetadata`)
-            // and coordinate chunks are never masked by stale entries (#1150, #1819).
-            // On a cold first-ever open of the store in this worker, reuse `self.ctx.zarr_caches`
-            // and `SharedFetchPool` so all 4 Web Workers share metadata, coordinate, and shard
-            // fetches without a 4× `cache: "reload"` + CORS preflight storm!
-            let is_reopen = is_dynamic && (existing.is_some() || self.ctx.has_zarr_hierarchy(&base_url));
+            // For dynamic (`latest`) selectors:
+            // 1. Probe through a fresh temporary `ZarrCaches` so updated consolidated metadata
+            //    (`zarr.json`/`.zmetadata`) and coordinate chunks at the same URL are never
+            //    masked by stale entries in `self.ctx.zarr_caches` (#1150).
+            // 2. Use `with_cache_reload()` so metadata and coordinate probe fetches set
+            //    `RequestInit.cache = "reload"`, bypassing both `SharedFetchPool` and the
+            //    browser HTTP cache without wiping unrelated immutable data chunks (#1819).
             #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-            let probe_caches = if is_reopen {
+            let probe_caches = if is_dynamic {
                 Some(Arc::new(ZarrCaches::with_budgets(4 * 1024 * 1024, 1024 * 1024)))
             } else {
                 None
             };
             let caches_ref = probe_caches.as_ref().unwrap_or(&self.ctx.zarr_caches);
-            let probe_store = if is_reopen {
+            let probe_store = if is_dynamic {
                 self.ctx.store.with_cache_reload()
             } else {
                 self.ctx.store.without_prefix_reload()
@@ -1222,12 +1222,14 @@ impl WasmEngine {
             }
             if existing.is_some() || self.ctx.has_zarr_hierarchy(&base_url) {
                 // Fingerprint changed OR an evicted `latest` entry is reopening an already-cached
-                // store: clear local Zarr caches and mark the prefix for reload-once so reused
-                // chunk URLs bypass stale shared/HTTP caches (#1686, #1888).
+                // store: clear local Zarr caches so stale chunks/coords/geo are never served (#1686).
                 #[cfg(feature = "zarr")]
                 self.ctx.clear_zarr_caches();
-                self.ctx.store.mark_prefix_needs_reload(&base_url);
             }
+            // Whether this is a rollover, an evicted reopen, or a cold worker opening a `latest`
+            // store whose prior revision may still be cached in `SharedFetchPool`, mark the store
+            // prefix for reload-once so reused chunk URLs bypass stale shared/HTTP caches (#1888).
+            self.ctx.store.mark_prefix_needs_reload(&base_url);
         }
 
         let open_store = if is_dynamic {

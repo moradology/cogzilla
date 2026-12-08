@@ -811,7 +811,7 @@ export class SharedFetchPool {
     let dispatchGen;
     let dispatchExplicitGen;
     const flightOrigin = urlOrigin(url);
-    if (flight && !flight.aborted) {
+    if (flight && !flight.aborted && flight.dispatchGen === this._getUrlGeneration(url)) {
       flightKey = flight.flightKey;
       dispatchGen = flight.dispatchGen;
       dispatchExplicitGen = flight.dispatchExplicitGen;
@@ -1339,6 +1339,7 @@ export class SharedFetchPool {
     this._globalGeneration += 1;
     this._urlGeneration.clear();
     this._urlInvalidationGen.clear();
+    this._inFlightReloads.clear();
     this._cache.clear();
     this._urlSpans.clear();
     this._urlVersion.clear();
