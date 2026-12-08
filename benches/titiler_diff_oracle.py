@@ -43,7 +43,7 @@ from oracle_lib import (
     compare_wmts_xml,
     ensure_dtype_fixtures as _ensure_dtype_fixtures,
     geometry_stats_checks,
-    pick_free_port,
+    pick_distinct_ports,
     require_nonzero_cases,
     time_request,
     wait_ready,
@@ -613,8 +613,13 @@ def main(argv: list[str] | None = None):
     tt_app = RESULTS / "_titiler_oracle_app.py"
     tt_app.write_text("\n".join(app_lines) + "\n")
 
-    port_cw = args.port_cw or (int(os.environ["COGZILLA_PORT"]) if os.environ.get("COGZILLA_PORT") else pick_free_port())
-    port_tt = args.port_tt or (int(os.environ["TITILER_PORT"]) if os.environ.get("TITILER_PORT") else pick_free_port())
+    cw_override = args.port_cw if args.port_cw is not None else (
+        int(os.environ["COGZILLA_PORT"]) if os.environ.get("COGZILLA_PORT") else None
+    )
+    tt_override = args.port_tt if args.port_tt is not None else (
+        int(os.environ["TITILER_PORT"]) if os.environ.get("TITILER_PORT") else None
+    )
+    port_cw, port_tt = pick_distinct_ports(2, overrides=(cw_override, tt_override))
 
     cw_proc = subprocess.Popen(
         [str(COGZILLA_BIN), "--bind", f"127.0.0.1:{port_cw}", "--cache-mb", "512"],
@@ -652,9 +657,9 @@ def main(argv: list[str] | None = None):
     )
 
     try:
-        wait_ready(f"http://127.0.0.1:{port_cw}/healthz")
+        wait_ready(f"http://127.0.0.1:{port_cw}/healthz", proc=cw_proc)
         try:
-            wait_ready(f"http://127.0.0.1:{port_tt}/openapi.json")
+            wait_ready(f"http://127.0.0.1:{port_tt}/openapi.json", proc=tt_proc)
         except Exception:
             tt_stderr_file.flush()
             if tt_stderr_path.exists():

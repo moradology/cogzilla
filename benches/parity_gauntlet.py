@@ -37,7 +37,7 @@ from rasterio.transform import from_bounds
 from rasterio.warp import transform_bounds
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oracle_lib import lonlat_to_tile, measure_images, pick_free_port, time_request, wait_ready, write_cog
+from oracle_lib import lonlat_to_tile, measure_images, pick_distinct_ports, time_request, wait_ready, write_cog
 
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS_DIR = ROOT / "benches" / "fixtures" / "parity_corpus"
@@ -326,8 +326,9 @@ def main():
         "app.include_router(TilerFactory().router, prefix='/cog')\n"
     )
 
-    port_cw = int(os.environ["COGZILLA_PORT"]) if os.environ.get("COGZILLA_PORT") else pick_free_port()
-    port_tt = int(os.environ["TITILER_PORT"]) if os.environ.get("TITILER_PORT") else pick_free_port()
+    cw_override = int(os.environ["COGZILLA_PORT"]) if os.environ.get("COGZILLA_PORT") else None
+    tt_override = int(os.environ["TITILER_PORT"]) if os.environ.get("TITILER_PORT") else None
+    port_cw, port_tt = pick_distinct_ports(2, overrides=(cw_override, tt_override))
 
     cw_proc = subprocess.Popen(
         [str(COGZILLA_BIN), "--bind", f"127.0.0.1:{port_cw}", "--cache-mb", "512"],
@@ -348,8 +349,8 @@ def main():
     )
 
     try:
-        wait_ready(f"http://127.0.0.1:{port_cw}/healthz")
-        wait_ready(f"http://127.0.0.1:{port_tt}/openapi.json")
+        wait_ready(f"http://127.0.0.1:{port_cw}/healthz", proc=cw_proc)
+        wait_ready(f"http://127.0.0.1:{port_tt}/openapi.json", proc=tt_proc)
 
         cw_base = f"http://127.0.0.1:{port_cw}"
         tt_base = f"http://127.0.0.1:{port_tt}"

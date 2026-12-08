@@ -36,6 +36,90 @@ def pick_free_port(host: str = "127.0.0.1") -> int:
         return int(s.getsockname()[1])
 
 
+def pick_distinct_ports(
+    n: int = 2,
+    host: str = "127.0.0.1",
+    *,
+    overrides: Sequence[int | None] | None = None,
+) -> tuple[int, ...]:
+    """Return `n` distinct TCP ports, honoring non-None `overrides` and picking free ports for the rest.
+
+    Raises `ValueError` if two explicit overrides collide or if any override is outside 1..65535.
+    """
+    if n < 0:
+        raise ValueError(f"n must be non-negative, got {n}")
+    ov_list: list[int | None] = list(overrides) if overrides is not None else [None] * n
+    if len(ov_list) != n:
+        raise ValueError(f"Expected {n} port overrides, got {len(ov_list)}")
+    used: set[int] = set()
+    for p in ov_list:
+        if p is not None:
+            if not (1 <= p <= 65535):
+                raise ValueError(f"Port override out of range (1..65535): {p}")
+            if p in used:
+                raise ValueError(f"Duplicate explicit port override: {p}")
+            used.add(p)
+    result: list[int] = []
+    for p in ov_list:
+        if p is not None:
+            result.append(p)
+            continue
+        for _ in range(64):
+            cand = pick_free_port(host)
+            if cand not in used:
+                used.add(cand)
+                result.append(cand)
+                break
+        else:
+            raise RuntimeError(f"Could not find {n} distinct free ports on {host}")
+    return tuple(result)
+
+
+def parse_prometheus_metric(metrics_text: str, metric_name: str) -> float | None:
+    """Extract a scalar Prometheus metric value by exact name (ignoring comments and label suffixes)."""
+    for line in metrics_text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        key = parts[0].split("{", 1)[0]
+        if key == metric_name:
+            try:
+                val = float(parts[1])
+            except ValueError:
+                return None
+            return val if math.isfinite(val) else None
+    return None
+
+
+def verify_gpu_dispatches(gpu_base: str, *, client: Any = None, min_dispatches: int = 1) -> Diff:
+    """Query `/metrics` on `gpu_base` and require `cogzilla_gpu_dispatches_total >= min_dispatches`."""
+    url = f"{gpu_base.rstrip('/')}/metrics"
+    try:
+        if client is None:
+            status, body_bytes, _ = http_request(url, timeout=5.0)
+            text = body_bytes.decode("utf-8", errors="replace")
+        else:
+            r = client.get(url, timeout=5.0)
+            status = r.status_code
+            text = r.text
+    except Exception as exc:  # noqa: BLE001
+        return False, f"failed to query GPU /metrics at {url}: {exc}"
+    if status != 200:
+        return False, f"GPU /metrics returned HTTP {status}"
+    val = parse_prometheus_metric(text, "cogzilla_gpu_dispatches_total")
+    if val is None:
+        return False, "GPU /metrics missing cogzilla_gpu_dispatches_total (GPU backend did not initialize)"
+    if val < min_dispatches:
+        return (
+            False,
+            f"GPU server executed {int(val)} GPU dispatches (expected >= {min_dispatches}; silent CPU fallback?)",
+        )
+    return True, f"GPU server executed {int(val)} GPU dispatches"
+
+
 def dsn_from_env(environ: Mapping[str, str] | None = None) -> str:
     """Build a PostgreSQL DSN from `DATABASE_URL` or `PG*` / `PGSTAC_PORT` environment variables."""
     env = os.environ if environ is None else environ
@@ -128,8 +212,13 @@ def wait_ready(
     poll_s: float = 0.1,
     req_timeout_s: float = 1.0,
     client: Any = None,
+    proc: Any = None,
 ) -> None:
-    """Poll `url` until it returns HTTP 200 or `timeout_s` elapses."""
+    """Poll `url` until it returns HTTP 200 or `timeout_s` elapses.
+
+    When `proc` (a `subprocess.Popen`-like handle) is provided, exits immediately with
+    `RuntimeError` if the child process terminates before becoming ready.
+    """
     if client is None:
         import httpx
 
@@ -139,12 +228,22 @@ def wait_ready(
 
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(
+                f"Server process exited prematurely with code {proc.returncode} while waiting for {url}"
+            )
+        ready = False
         try:
             r = getter(url, timeout=req_timeout_s)
-            if r.status_code == 200:
-                return
+            ready = r.status_code == 200
         except Exception:
             pass
+        if ready:
+            if proc is not None and proc.poll() is not None:
+                raise RuntimeError(
+                    f"Server process exited prematurely with code {proc.returncode} while waiting for {url}"
+                )
+            return
         time.sleep(poll_s)
     raise RuntimeError(f"Server at {url} did not become ready in {timeout_s}s")
 
@@ -235,6 +334,11 @@ def compare_images(
     m, err = measure_images(a, b)
     if err is not None or m is None:
         return False, err or "undecodable image"
+    if not m.has_overlap and (m.valid_pct_a > 0.0 or m.valid_pct_b > 0.0):
+        return (
+            False,
+            f"shape={m.shape[:2]} mask={m.mask_pct:.2f}% NO OVERLAP (valid a={m.valid_pct_a:.2f}% b={m.valid_pct_b:.2f}%)",
+        )
     ok = bool(m.mask_pct >= min_mask_pct and m.psnr >= min_psnr and m.apsnr >= min_psnr)
     alpha_note = f" aMAE={m.amae:.2f} aPSNR={m.apsnr:.1f}dB" if m.amae > 0.0 else ""
     return ok, f"shape={m.shape[:2]} mask={m.mask_pct:.2f}% MAE={m.mae:.2f} PSNR={m.psnr:.1f}dB{alpha_note}"
@@ -436,11 +540,10 @@ def _compare_data_bands(
         return False, f"{data_a.dtype} {shape_label}, no data bands to compare"
     if data_a.dtype.kind == "f":
         va, vb = data_a[:, both].astype(np.float64), data_b[:, both].astype(np.float64)
-        # Band by band: opposite-sign errors across bands cannot cancel out, and
-        # non-finite (NaN / +inf / -inf) masks must match before comparing finite means.
-        close = True
-        worst_pair = (0.0, 0.0)
-        worst_rel = -1.0
+        # Band by band, pixel by pixel: opposite-sign errors cannot cancel out across bands
+        # or within a band, and non-finite (NaN / +inf / -inf) masks must match first.
+        worst_same = 100.0
+        worst_off = 0.0
         for i in range(va.shape[0]):
             ba, bb = va[i], vb[i]
             fin_a, fin_b = np.isfinite(ba), np.isfinite(bb)
@@ -457,19 +560,27 @@ def _compare_data_bands(
             fa, fb = ba[fin_a], bb[fin_b]
             if fa.size == 0:
                 continue
-            # Halved first: FLT_MAX / DBL_MAX sentinel values overflow an unscaled sum.
-            ha, hb = float((fa / 2.0).mean()), float((fb / 2.0).mean())
-            band_close = bool(ha == hb or abs(ha - hb) <= rtol * abs(hb) + atol)
-            rel = abs(ha - hb) / max(abs(hb), atol, 1e-12)
-            if rel > worst_rel:
-                worst_rel = rel
-                worst_pair = (float(fa.mean()), float(fb.mean()))
-            if not band_close:
-                close = False
-        mean_a, mean_b = worst_pair
+            # Halve before subtracting so FLT_MAX / DBL_MAX sentinels never overflow.
+            hfa, hfb = fa / 2.0, fb / 2.0
+            abs_half_diff = np.abs(hfa - hfb)
+            if smooth:
+                denom = float(np.mean(np.abs(hfb))) + max(atol / 2.0, 1e-12)
+                off = float(np.mean(abs_half_diff)) / denom * 100.0
+                if off > worst_off:
+                    worst_off = off
+            else:
+                tol_half = (atol / 2.0) + rtol * np.maximum(np.abs(hfa), np.abs(hfb))
+                band_same = float(np.mean(abs_half_diff <= tol_half)) * 100.0
+                if band_same < worst_same:
+                    worst_same = band_same
+        if smooth:
+            return (
+                bool(mask >= min_mask_pct and tops and worst_off <= smooth_max_pct),
+                f"{data_a.dtype} {shape_label}, mask {mask:.2f}%, paired-pixel MAE {worst_off:.2f}% in the worst band",
+            )
         return (
-            bool(mask >= min_mask_pct and tops and close),
-            f"{data_a.dtype} {shape_label}, mask {mask:.2f}%, mean {mean_a:.5g} vs {mean_b:.5g}",
+            bool(mask >= min_mask_pct and tops and worst_same >= min_same_pct),
+            f"{data_a.dtype} {shape_label}, mask {mask:.2f}%, {worst_same:.1f}% of pixels within tol in the worst band",
         )
     # Compare integer and other non-float dtypes natively without float64 conversion,
     # preserving exact int64/uint64 bit precision above 2**53.

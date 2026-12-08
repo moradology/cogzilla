@@ -77,10 +77,12 @@ from oracle_lib import (
     first_json_diff,
     geometry_stats_checks,
     lonlat_to_tile,
+    pick_distinct_ports,
     pick_free_port,
     read_with_validity_band,
     require_nonzero_cases,
     same_place,
+    verify_gpu_dispatches,
     wait_ready,
 )
 
@@ -10759,8 +10761,11 @@ def main() -> int:
             "app.include_router(AlgorithmFactory().router)\n"
         )
 
-        port_cw = pick_free_port()
-        port_tt = pick_free_port()
+        if args.check_cpu_vs_gpu:
+            port_cw, port_tt, port_gpu = pick_distinct_ports(3)
+        else:
+            port_cw, port_tt = pick_distinct_ports(2)
+            port_gpu = None
         procs: list[subprocess.Popen] = []
 
         try:
@@ -10770,9 +10775,8 @@ def main() -> int:
             cw_proc = start_cogzilla(bin_path, port_cw, cpu_only=primary_cpu_only)
             procs.append(cw_proc)
 
-            port_gpu = None
-            if args.check_cpu_vs_gpu:
-                port_gpu = pick_free_port()
+            gpu_proc: subprocess.Popen | None = None
+            if port_gpu is not None:
                 gpu_proc = start_cogzilla(bin_path, port_gpu, cpu_only=False)
                 procs.append(gpu_proc)
 
@@ -10788,10 +10792,10 @@ def main() -> int:
             )
             procs.append(tt_proc)
 
-            wait_ready(f"http://127.0.0.1:{port_cw}/healthz")
-            wait_ready(f"http://127.0.0.1:{port_tt}/openapi.json")
+            wait_ready(f"http://127.0.0.1:{port_cw}/healthz", proc=cw_proc)
+            wait_ready(f"http://127.0.0.1:{port_tt}/openapi.json", proc=tt_proc)
             if port_gpu is not None:
-                wait_ready(f"http://127.0.0.1:{port_gpu}/healthz")
+                wait_ready(f"http://127.0.0.1:{port_gpu}/healthz", proc=gpu_proc)
             for p in procs:
                 assert p.poll() is None, "child server exited early"
 
@@ -13294,6 +13298,12 @@ def main() -> int:
                     print(f"{'PASS' if ok_w else 'FAIL'} | {lb_wmts:54s} | {det_w}")
 
             total_checks = len(cases) + w7_ran + w8_ran + w14_ran + w15_ran + w17_ran + w26_ran + w28_ran + w29_ran + w30_ran + w110_ran + w111_ran + w112_ran + w113_ran + w18_extra
+
+            if args.check_cpu_vs_gpu and gpu_base is not None:
+                gpu_disp_ok, gpu_disp_msg = verify_gpu_dispatches(gpu_base)
+                print(f"\n[{'PASS' if gpu_disp_ok else 'FAIL'}] GPU dispatch check: {gpu_disp_msg}")
+                if not gpu_disp_ok:
+                    gpu_diffs.append({"label": "GPU-vs-CPU dispatch verification", "detail": gpu_disp_msg})
 
             if gpu_diffs:
                 print("\nCPU-vs-GPU differences:")

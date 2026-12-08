@@ -52,7 +52,7 @@ import mercantile
 import psutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oracle_lib import measure_images, pick_free_port, wait_ready
+from oracle_lib import measure_images, pick_distinct_ports, wait_ready
 
 ROOT = Path(__file__).resolve().parent.parent
 RESULTS = ROOT / "benches" / "results" / "s3"
@@ -213,7 +213,7 @@ class Server:
         )
         url = f"http://127.0.0.1:{PORTS[self.name]}/healthz"
         t0 = time.time()
-        wait_ready(url, timeout_s=60.0, poll_s=0.2, req_timeout_s=1.0)
+        wait_ready(url, timeout_s=60.0, poll_s=0.2, req_timeout_s=1.0, proc=self.proc)
         if self.name == "titiler":
             # every worker must be up before we call the fleet "ready"
             while len(self.procs()) < self.titiler_workers + 1 and time.time() - t0 < 60:
@@ -616,12 +616,13 @@ def main():
     ap.add_argument("--port-tt", type=int, default=None, help="TiTiler port (default: TITILER_PORT env or free port)")
     ap.add_argument("--run-id", default=time.strftime("%Y%m%d-%H%M%S"))
     args = ap.parse_args()
-    PORTS["cogzilla"] = args.port_cw or (
-        int(os.environ["COGZILLA_PORT"]) if os.environ.get("COGZILLA_PORT") else pick_free_port()
+    cw_override = args.port_cw if args.port_cw is not None else (
+        int(os.environ["COGZILLA_PORT"]) if os.environ.get("COGZILLA_PORT") else None
     )
-    PORTS["titiler"] = args.port_tt or (
-        int(os.environ["TITILER_PORT"]) if os.environ.get("TITILER_PORT") else pick_free_port()
+    tt_override = args.port_tt if args.port_tt is not None else (
+        int(os.environ["TITILER_PORT"]) if os.environ.get("TITILER_PORT") else None
     )
+    PORTS["cogzilla"], PORTS["titiler"] = pick_distinct_ports(2, overrides=(cw_override, tt_override))
     args.workloads = [w for w in args.workloads.split(",") if w]
     args.servers = [x for x in args.servers.split(",") if x]
     args.concurrency = [int(c) for c in args.concurrency.split(",")]

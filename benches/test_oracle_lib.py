@@ -1146,17 +1146,17 @@ class OracleLibTests(unittest.TestCase):
     def test_bench_scripts_reuse_shared_oracle_lib_helpers(self):
         benches_dir = Path(__file__).resolve().parent
         expectations = {
-            "parity_gauntlet.py": ("lonlat_to_tile", "measure_images", "pick_free_port", "time_request", "write_cog"),
+            "parity_gauntlet.py": ("lonlat_to_tile", "measure_images", "pick_distinct_ports", "time_request", "write_cog"),
             "pgstac_baseline.py": ("measure_images", "sample_tiles"),
             "pgstac_lean_check.py": ("sample_tiles",),
             "projection_oracle.py": ("pick_free_port", "wait_ready"),
-            "s3_bench.py": ("measure_images", "pick_free_port", "wait_ready"),
-            "adversarial_diff_oracle.py": ("ensure_dtype_fixtures", "lonlat_to_tile", "pick_free_port"),
+            "s3_bench.py": ("measure_images", "pick_distinct_ports", "wait_ready"),
+            "adversarial_diff_oracle.py": ("ensure_dtype_fixtures", "lonlat_to_tile", "pick_distinct_ports", "verify_gpu_dispatches"),
             "zarr_parity_oracle.py": ("http_request",),
             "zarr_bench.py": ("http_request",),
             "generate_fixtures.py": ("write_cog",),
             "generate_landsat_sar_fixtures.py": ("write_cog",),
-            "titiler_diff_oracle.py": ("ensure_dtype_fixtures", "pick_free_port"),
+            "titiler_diff_oracle.py": ("ensure_dtype_fixtures", "pick_distinct_ports"),
         }
         for filename, symbols in expectations.items():
             src = (benches_dir / filename).read_text()
@@ -1410,6 +1410,108 @@ class OracleLibTests(unittest.TestCase):
         wf_path = benches_dir.parent / ".github" / "workflows" / "diff-oracle.yml"
         wf_src = wf_path.read_text()
         self.assertIn("--check-cpu-vs-gpu", wf_src)
+
+    def test_verify_gpu_dispatches_catches_zero_or_missing_metric(self):
+        class FakeClient:
+            def __init__(self, status: int, text: str):
+                self._status = status
+                self._text = text
+
+            def get(self, url, timeout=5.0):
+                return SimpleNamespace(status_code=self._status, text=self._text)
+
+        # Positive control: GPU server executed dispatches.
+        ok, msg = olib.verify_gpu_dispatches(
+            "http://127.0.0.1:9999",
+            client=FakeClient(200, "# HELP cogzilla_gpu_dispatches_total Total.\ncogzilla_gpu_dispatches_total 17\n"),
+        )
+        self.assertTrue(ok, msg)
+        self.assertIn("17", msg)
+
+        # Negative control 1: zero GPU dispatches (silent CPU fallback on Lavapipe).
+        ok_zero, msg_zero = olib.verify_gpu_dispatches(
+            "http://127.0.0.1:9999",
+            client=FakeClient(200, "cogzilla_gpu_dispatches_total 0\n"),
+        )
+        self.assertFalse(ok_zero)
+        self.assertIn("0 GPU dispatches", msg_zero)
+
+        # Negative control 2: metric absent (GPU backend never initialized).
+        ok_missing, msg_missing = olib.verify_gpu_dispatches(
+            "http://127.0.0.1:9999",
+            client=FakeClient(200, "cogzilla_requests_total 50\n"),
+        )
+        self.assertFalse(ok_missing)
+        self.assertIn("missing", msg_missing)
+
+        # Negative control 3: non-200 /metrics.
+        ok_err, _ = olib.verify_gpu_dispatches("http://127.0.0.1:9999", client=FakeClient(500, "err"))
+        self.assertFalse(ok_err)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_compare_arrays_float_rejects_same_mean_swapped_pixels(self):
+        def npy(arr: np.ndarray) -> bytes:
+            buf = io.BytesIO()
+            np.save(buf, arr)
+            return buf.getvalue()
+
+        # Negative control: [1.0, 3.0] vs [3.0, 1.0] has identical band mean (2.0),
+        # so mean-only comparison passed even at rtol=0. Paired-pixel comparison must fail.
+        a = np.array([[[1.0, 3.0], [1.0, 3.0]]], dtype=np.float32)
+        b = np.array([[[3.0, 1.0], [3.0, 1.0]]], dtype=np.float32)
+        self.assertFalse(olib.compare_arrays(npy(a), npy(b), masked=False)[0])
+        self.assertFalse(olib.compare_arrays(npy(a), npy(b), masked=False, rtol=0.0)[0])
+        self.assertFalse(olib.compare_arrays(npy(a), npy(b), masked=False, smooth=True)[0])
+        # Positive control: identical array passes.
+        self.assertTrue(olib.compare_arrays(npy(a), npy(a), masked=False)[0])
+
+    @unittest.skipIf(np is None or Image is None, "numpy or PIL not installed")
+    def test_compare_images_rejects_nonempty_ref_with_empty_overlap(self):
+        def to_png(arr: np.ndarray) -> bytes:
+            buf = io.BytesIO()
+            Image.fromarray(arr, mode="RGBA").save(buf, format="PNG")
+            return buf.getvalue()
+
+        # 16x16 with 1 opaque reference pixel (0.39% valid -> 99.61% mask agreement)
+        # vs all-transparent candidate (0% overlap): must NOT pass via 99 dB placeholder!
+        ref_arr = np.zeros((16, 16, 4), dtype=np.uint8)
+        ref_arr[0, 0] = [255, 0, 0, 255]
+        empty_arr = np.zeros((16, 16, 4), dtype=np.uint8)
+        ref_png, empty_png = to_png(ref_arr), to_png(empty_arr)
+
+        ok, note = olib.compare_images(empty_png, ref_png)
+        self.assertFalse(ok, f"expected empty overlap with non-empty ref to fail, got pass: {note}")
+        self.assertIn("NO OVERLAP", note)
+
+        if toracle is not None:
+            ok_pm, note_pm = toracle.evaluate_response(
+                "png_mask",
+                "/cog/tiles/12/657/1582.png",
+                SimpleNamespace(content=empty_png, headers={}),
+                SimpleNamespace(content=ref_png, headers={}),
+            )
+            self.assertFalse(ok_pm, f"expected png_mask to fail on empty overlap, got pass: {note_pm}")
+
+        # Positive control: both all-transparent still passes.
+        self.assertTrue(olib.compare_images(empty_png, empty_png)[0])
+
+    def test_pick_distinct_ports_and_wait_ready_child_liveness(self):
+        ports = olib.pick_distinct_ports(3)
+        self.assertEqual(len(ports), 3)
+        self.assertEqual(len(set(ports)), 3)
+
+        # Duplicate explicit overrides must fail fast.
+        with self.assertRaises(ValueError):
+            olib.pick_distinct_ports(2, overrides=(18123, 18123))
+        with self.assertRaises(ValueError):
+            olib.pick_distinct_ports(2, overrides=(0, None))
+
+        # wait_ready must fail fast when child proc has already exited (even if another server answers 200).
+        dead_proc = SimpleNamespace(poll=lambda: 1, returncode=1)
+        always_200 = SimpleNamespace(get=lambda url, timeout=1.0: SimpleNamespace(status_code=200))
+        with self.assertRaises(RuntimeError) as ctx:
+            olib.wait_ready("http://127.0.0.1:1/healthz", timeout_s=5.0, client=always_200, proc=dead_proc)
+        self.assertIn("exited prematurely", str(ctx.exception))
 
 
 if __name__ == "__main__":

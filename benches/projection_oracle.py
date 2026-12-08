@@ -175,7 +175,7 @@ def main() -> int:
     server_errors = 0
     print(f"{'CRS':44s} {'result':9s} detail")
     try:
-        wait_ready(f"{base}/healthz", timeout_s=5.0, client=client)
+        wait_ready(f"{base}/healthz", timeout_s=5.0, client=client, proc=srv)
         for i, (label, crs_def, lon, lat, res) in enumerate(CASES):
             path = tmp / f"case_{i:02d}.tif"
             try:
