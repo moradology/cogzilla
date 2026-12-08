@@ -1,10 +1,15 @@
 use super::{ElevationOutput, EllipsoidFrame, ShiftOptions, SourceHeights, dataset_heights, shift_elevation_output};
-use crate::shift_grid::{GridSources, GtgHeader, RemoteGtg, ShiftGridRegistry, load_gtg_geoid_grid};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use crate::shift_grid::RemoteGtg;
+use crate::shift_grid::{GridSources, GtgHeader, ShiftGridRegistry, load_gtg_geoid_grid};
 use bytes::Bytes;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::ProjGridStore;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use cogzilla_io::test_http::{MockHttpServer, MockResponse};
 use cogzilla_proj::{GeoKeys, VerticalDatum};
 use cogzilla_tiff::fixture_gtg::{GtgGridSpec, build_gtg};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::sync::Arc;
 
 /// Linear-in-node undulation on a 0..360 periodic 2° grid (PixelIsPoint, 60 N..60 S).
@@ -64,15 +69,18 @@ async fn geoid_from_proj_data_or_network() {
     assert!(local.vertical_shift(egm, VerticalDatum::Egm2008, &[(10.5, 40.5)]).await.unwrap().is_none());
     assert!(local.vertical_shift(egm, VerticalDatum::Egm96, &[(10.5, 40.5)]).await.is_err());
 
-    let data = bytes.clone();
-    let srv = MockHttpServer::spawn(move |req| MockResponse::range_bytes(&req, &data)).await;
-    let net = Arc::new(RemoteGtg::new(ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap()));
-    let (remote, _) = ShiftGridRegistry::load_with(GridSources { network: Some(Arc::clone(&net)), ..GridSources::default() }, &[]);
-    let n = remote.geoid_undulations(VerticalDatum::Egm2008, &[(-1.0, 10.0)]).await.unwrap();
-    let want = 0.5 * (n_at(358.0, 10.0) + n_at(0.0, 10.0));
-    assert!((n[0].unwrap() - want).abs() < 1e-4);
-    // Header plus the seam's two blocks, not the whole file.
-    assert!(net.store().request_count() <= 3, "{}", net.store().request_count());
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    {
+        let data = bytes.clone();
+        let srv = MockHttpServer::spawn(move |req| MockResponse::range_bytes(&req, &data)).await;
+        let net = Arc::new(RemoteGtg::new(ProjGridStore::with_base(&format!("{}/", srv.url())).unwrap()));
+        let (remote, _) = ShiftGridRegistry::load_with(GridSources { network: Some(Arc::clone(&net)), ..GridSources::default() }, &[]);
+        let n = remote.geoid_undulations(VerticalDatum::Egm2008, &[(-1.0, 10.0)]).await.unwrap();
+        let want = 0.5 * (n_at(358.0, 10.0) + n_at(0.0, 10.0));
+        assert!((n[0].unwrap() - want).abs() < 1e-4);
+        // Header plus the seam's two blocks, not the whole file.
+        assert!(net.store().request_count() <= 3, "{}", net.store().request_count());
+    }
 }
 
 #[tokio::test]

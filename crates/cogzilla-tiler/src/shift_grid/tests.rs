@@ -1,4 +1,6 @@
-use super::{GridSources, GtgHeader, RemoteGtg, ShiftGridRegistry, load_gtg_horizontal_grid};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use super::{GtgHeader, RemoteGtg};
+use super::{GridSources, ShiftGridRegistry, load_gtg_horizontal_grid};
 use crate::TilerError;
 use crate::geo::reproject_wgs84_bounds;
 use cogzilla_proj::{CrsModel, GeoKeys};
@@ -160,9 +162,12 @@ fn registry_load_reports_missing_files() {
 
 mod multi_grid {
     use super::*;
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     use cogzilla_io::ProjGridStore;
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     use cogzilla_io::test_http::{MockHttpServer, MockResponse};
     use cogzilla_tiff::fixture_gtg::{GtgGridSpec, build_gtg};
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     use std::sync::Mutex;
 
     fn parent_arcsec(k: usize, lon: f64, lat: f64) -> f64 {
@@ -255,6 +260,7 @@ mod multi_grid {
     }
 
     /// Serve `data` with HTTP ranges, recording each requested `(start, end_inclusive)`.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub(crate) async fn range_server(data: Vec<u8>) -> (MockHttpServer, Arc<Mutex<Vec<(usize, usize)>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
@@ -268,6 +274,7 @@ mod multi_grid {
         (srv, seen)
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[tokio::test]
     async fn network_fetches_header_and_touched_blocks_only() {
         let bytes = fixture();
@@ -294,6 +301,7 @@ mod multi_grid {
         assert_eq!(remote.store().request_count(), n);
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[tokio::test]
     async fn context_fetches_grid_for_dataset_footprint() {
         use crate::TilerContext;
@@ -319,6 +327,7 @@ mod multi_grid {
         assert!(seen.lock().unwrap().len() >= 2);
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[tokio::test]
     async fn no_requests_when_network_is_off() {
         let (srv, seen) = range_server(fixture()).await;
@@ -336,7 +345,9 @@ mod multi_grid {
 mod review_fixes {
     use super::multi_grid::{check_analytic, fixture};
     use super::*;
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     use cogzilla_io::ProjGridStore;
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     use cogzilla_io::test_http::{MockHttpServer, MockResponse};
     use cogzilla_tiff::fixture_gtg::{GtgGridSpec, build_gtg};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -391,6 +402,7 @@ mod review_fixes {
         }
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     fn nad27_cog() -> Vec<u8> {
         let keys: Vec<u8> = [1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4267].iter().flat_map(|v| v.to_le_bytes()).collect();
         RawTiffBuilder::new(8, 8)
@@ -400,6 +412,7 @@ mod review_fixes {
             .build()
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[tokio::test]
     async fn transient_fetch_failure_is_retried_not_pinned() {
         let data = fixture();
@@ -422,6 +435,7 @@ mod review_fixes {
         check_analytic(ctx.get_or_build_crs_arc(&cog).unwrap().shift_grid().unwrap());
     }
 
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[tokio::test]
     async fn a_changed_grid_file_is_never_mixed_with_its_old_blocks() {
         let old = fixture();
