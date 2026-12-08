@@ -101,7 +101,7 @@ pub enum TileLocation {
 }
 
 impl TileLocation {
-    /// Return the half-open [`ByteRange`] when `self` is [`Self::Data`] and `offset + len` does
+    /// Return the half-open [`ByteRange`](cogzilla_raster::ByteRange) when `self` is [`Self::Data`] and `offset + len` does
     /// not overflow `u64`.
     #[inline]
     pub const fn byte_range(self) -> Option<cogzilla_raster::ByteRange> {
